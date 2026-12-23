@@ -72,7 +72,11 @@ struct PairStages: View {
         name: name, foundCode: foundCode, until: until, problem: problem, isChecking: isChecking, submit: submit, cancel: close)
     case .paired:
       if case .paired(let host) = stage {
-        StagePage(title: "\(host.name) is connected", text: "You have Chat, Work and the engine here now.") { DrawnCheck() } actions: {
+        StagePage(
+          title: "\(host.name) is connected", text: "You have Personal, Chat, Work, Images and the engine here now."
+        ) {
+          DrawnCheck()
+        } actions: {
           Button("Start") { start(host) }.buttonStyle(.portato())
         }
       }

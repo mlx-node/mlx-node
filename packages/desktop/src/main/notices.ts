@@ -9,6 +9,8 @@
  * A `tell`, a message of Personal, follows the same table with its own setting on each device. It waits on Personal's
  * page and not in the Control Panel process, so it outlives that process, and only its end takes it back. A page that is
  * open on a phone holds no push of a tell back: the page can be covered or scrolled away, and only the phone knows that.
+ * The page here can be too, so a tell that came while it was in front comes here once the person is gone from it, unless
+ * it ended: a card that was seen ends its tell.
  *
  * Electron-free: the window, the notification, the idle time and the phones arrive through {@link NoticeRouterDeps}.
  */
@@ -58,6 +60,8 @@ export interface SystemNotice {
   sticky: boolean;
   buttons: readonly SystemNoticeButton[];
   onClick(): void;
+  /** The system did not show it. The word of that comes after {@link NoticeRouterDeps.notify} returned. */
+  onFailed(): void;
 }
 
 export interface NoticeRouterDeps {
@@ -107,6 +111,8 @@ interface Entry {
   /** This computer had its turn: the notification came up, or a rule or a switch kept it back. */
   asked: boolean;
   shown: { close(): void } | null;
+  /** The system did not show a message of Personal: it comes again at {@link retry}. */
+  failed: boolean;
   /** The person looked at it in this window. */
   seen: boolean;
   /** A message that came while a paired device had Personal open: the person is there, so no phone waits. */
@@ -164,7 +170,8 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
     return notice.tookMs === null || notice.tookMs >= MIN_WORK_MS;
   }
 
-  function showHere(notice: Notice): Entry['shown'] {
+  function showHere(entry: Entry): Entry['shown'] {
+    const { notice } = entry;
     const { sound, tells } = deps.settings();
     const { title, body } = notice.kind === 'tell' && tells === 'fixed' ? fixedWords(notice) : notice;
     return deps.notify({
@@ -175,7 +182,23 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
       sticky: notice.needsPerson,
       buttons: buttonsOf(notice),
       onClick: () => attempt(() => clicked(notice), undefined),
+      onFailed: () => {
+        entry.shown = null;
+        entry.failed = notice.kind === 'tell';
+      },
     });
+  }
+
+  /**
+   * The person is at the window or was a moment ago, and may have allowed the notifications since. Only such an event
+   * asks the system again, never the poll or the failure itself: a system that says no would be asked forever.
+   */
+  function retry(): void {
+    for (const entry of live.values()) {
+      if (!entry.failed) continue;
+      entry.failed = false;
+      entry.asked = false;
+    }
   }
 
   function buttonsOf(notice: Notice): SystemNoticeButton[] {
@@ -202,7 +225,7 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
     }
     if (taken || disposed || live.get(notice.subject) !== entry || entry.shown !== null) return;
     if (inFront(notice.subject)) return;
-    entry.shown = attempt(() => showHere(notice), null);
+    entry.shown = attempt(() => showHere(entry), null);
   }
 
   function hideHere(entry: Entry): void {
@@ -251,9 +274,9 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
       entry.seen = true;
       hideHere(entry);
     } else if (!isOpenThere && !entry.asked && tellsHere(notice, away)) {
-      entry.shown = attempt(() => showHere(notice), null);
+      entry.shown = attempt(() => showHere(entry), null);
     }
-    if (!isOpenThere) entry.asked = true;
+    if (!isOpenThere && !(looks && notice.kind === 'tell')) entry.asked = true;
     if (phoneDue(entry, away) === 'now') {
       for (const { deviceId } of missing(entry, targets)) {
         entry.pushed.add(deviceId);
@@ -270,8 +293,9 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
     const waits = [...live.values()].some(
       (entry) =>
         (entry.notice.kind === 'tell' || !openOnPeer(entry.notice.subject)) &&
-        // The person comes back to a window that already shows the subject: no event tells that.
-        ((entry.shown !== null && inFront(entry.notice.subject)) ||
+        // The person comes back to a window that already shows the subject, or leaves the desk while it does: no event
+        // tells that.
+        (((entry.shown !== null || !entry.asked) && inFront(entry.notice.subject)) ||
           (phoneDue(entry, away) === 'later' && missing(entry, targets).length > 0)),
     );
     if (!waits) stopPoll();
@@ -309,7 +333,15 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
     if (before?.notice.id === notice.id) return;
     if (before !== undefined) hideHere(before);
     const openThere = notice.kind === 'tell' && openOnPeer(notice.subject);
-    const entry: Entry = { notice, asked: false, shown: null, seen: false, openThere, pushed: new Set() };
+    const entry: Entry = {
+      notice,
+      asked: false,
+      shown: null,
+      failed: false,
+      seen: false,
+      openThere,
+      pushed: new Set(),
+    };
     live.set(notice.subject, entry);
     pass([entry]);
     if (before !== undefined) end(before, entry.pushed);
@@ -347,7 +379,11 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
             pass(live.values());
         }
       }),
-    windowChanged: () => run(() => pass(live.values())),
+    windowChanged: () =>
+      run(() => {
+        retry();
+        pass(live.values());
+      }),
     locked: () =>
       run(() => {
         screenLocked = true;
@@ -356,6 +392,7 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
     unlocked: () =>
       run(() => {
         screenLocked = false;
+        retry();
         pass(live.values());
       }),
     childGone: () =>

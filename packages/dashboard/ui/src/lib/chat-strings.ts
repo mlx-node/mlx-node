@@ -65,7 +65,7 @@ export const CHAT = {
   modelFooterIdle: 'A model starts with your next message.',
   modelSmall: 'small for Work',
   modelFooter:
-    'One chat model is ready at a time. Another model starts with your next message and replaces {resident}. The change needs memory for both models.',
+    'One chat model is ready at a time. Another model starts with your next message and replaces {resident}.',
   modelSwap: 'A running answer uses {resident}. It waits while the models swap.',
   modelBusy: 'Wait for the answer to finish.',
   modelUnavailable: 'That model is not available.',
@@ -671,8 +671,9 @@ export const CHAT = {
   },
   /** The row of a call that the app refused, in place of the agent's "User rejected" text. */
   refusedCall: {
-    tool: 'Chat does not allow this tool call',
-    arguments: 'Chat could not read the tool input',
+    tool: 'This tool call is not allowed here',
+    arguments: 'The tool input could not be read',
+    app: 'The app did not run it',
   },
   sources: 'Sources',
   sourcesFound: 'Found',

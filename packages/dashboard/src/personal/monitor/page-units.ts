@@ -148,7 +148,7 @@ function folded(text: string): string {
   return text.normalize('NFKC').toLowerCase();
 }
 
-function isWordChar(char: string | undefined): boolean {
+export function isWordChar(char: string | undefined): boolean {
   return char !== undefined && /[\p{L}\p{N}]/u.test(char);
 }
 

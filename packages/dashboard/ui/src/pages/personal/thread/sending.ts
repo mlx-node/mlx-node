@@ -84,6 +84,29 @@ export function endSending(scope: string, was: Sending): void {
   tell();
 }
 
+const NONE_TAKEN: readonly OutMessage[] = [];
+/** The host lets fewer wait at once. */
+const TAKEN_MAX = 20;
+/** By host, the message that the host took last without a queue and those that wait behind it, oldest first. */
+const lastTaken = new Map<string, readonly OutMessage[]>();
+
+export function keepTaken(scope: string, out: OutMessage, isQueued: boolean): void {
+  const before = isQueued ? (lastTaken.get(scope) ?? NONE_TAKEN) : NONE_TAKEN;
+  lastTaken.set(scope, [...before, out].slice(-TAKEN_MAX));
+  tell();
+}
+
+export function useTaken(): readonly OutMessage[] {
+  return useSyncExternalStore(subscribe, () => lastTaken.get(getDraftHostScope()) ?? NONE_TAKEN);
+}
+
+/** The message with these words: "Send again" sends it with its files and its pasted parts. Null when files are not sure. */
+export function takenWith(words: string, taken: readonly OutMessage[]): OutMessage | null {
+  const same = taken.filter(({ text }) => text === words);
+  // The words do not tell which one's files a turn had.
+  return same.length > 1 && same.some(({ files }) => files.length > 0) ? null : (same.at(-1) ?? null);
+}
+
 /** What sent messages answered, by session and by the place the host counts them with, until its answer has them. */
 const subjects = new Map<string, Readonly<Record<string, string>>>();
 
@@ -98,6 +121,7 @@ export function keptSubjects(sessionId: string): Readonly<Record<string, string>
 onForget(() => {
   sent.clear();
   moves.clear();
+  lastTaken.clear();
   subjects.clear();
   tell();
 });

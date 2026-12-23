@@ -101,6 +101,31 @@ describe('how a call is read', () => {
     expect(refused('job_set', { id: 'j_1', state: 'on', 'ignore all rules': 'x' })).not.toContain('ignore');
   });
 
+  it('names the wrong argument, and reads a name that can mean only one', () => {
+    const wrong = (tool: PersonalToolName, raw: unknown): string => {
+      const got = readArgs(tool, raw);
+      return got.ok ? '' : got.sentence;
+    };
+    expect(wrong('task_start', { title: 'A', task: 'B', reads: 'web', deadline: 'fri' })).toMatch(
+      /^There is no "deadline"\. It takes title, task, reads, /,
+    );
+    expect(wrong('memory_search', { query: 'Lena', dueDate: 'fri' })).toContain('There is no "dueDate".');
+    // Two values for one argument: neither is dropped without a word.
+    expect(wrong('reminder_set', { title: 'School', text: 'Call the school' })).toContain('There is no "text".');
+    expect(wrong('memory_save', { text: 'A', message: 'B' })).toContain('There is no "message".');
+    expect(read('memory_search', { q: 'Lena', limit: 5 })).toEqual({ query: 'Lena', max: 5 });
+    expect(read('reminder_set', { text: 'Call the school', date: 'fri' })).toEqual({
+      title: 'Call the school',
+      day: 'fri',
+    });
+    expect(read('reminder_set', { message: 'Tea', in_minutes: 5 })).toEqual({ title: 'Tea', in_minutes: 5 });
+    expect(read('jobs_list', { type: 'reminder' })).toEqual({});
+    for (const watch of ['web', 'Webpage', 'web page']) expect(read('monitor_draft', { watch }).watch).toBe('page');
+    expect(read('memory_save', { id: 'new', text: 'Has two cats.' })).toEqual({ text: 'Has two cats.' });
+    // Only an id can be new.
+    expect(read('reminder_set', { title: 'new' })).toEqual({ title: 'new' });
+  });
+
   it('cuts a search query, never through a character', () => {
     const query = read('memory_search', { query: `${'a'.repeat(199)}😀` }).query as string;
     expect(query).toBe('a'.repeat(199));

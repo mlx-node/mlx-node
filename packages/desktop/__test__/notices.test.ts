@@ -618,6 +618,16 @@ describe('switches', () => {
   });
 });
 
+it('a request or an end that the system did not show does not come again', () => {
+  const h = harness();
+  h.request({ subject: 'a' });
+  h.end({ subject: 'b' });
+  for (const { notice } of h.fake.shown) notice.onFailed();
+  h.focus(true);
+  h.focus(false);
+  expect(h.fake.shown).toHaveLength(2);
+});
+
 describe('a click', () => {
   it.each<[Partial<Notice>, OpenTarget]>([
     [{ mode: 'chat' }, { kind: 'conversation', id: CONV, mode: 'chat' }],
@@ -784,17 +794,73 @@ describe('a message of Personal', () => {
     expect(h.fake.shown).toHaveLength(2);
   });
 
-  it('is not shown while the person looks at the page of Personal, and is while they are on another one', () => {
+  it.each<[string, (h: ReturnType<typeof harness>) => void]>([
+    [
+      'the window goes to another page',
+      (h) => {
+        h.fake.page = '/personal/memory';
+        h.router.windowChanged();
+      },
+    ],
+    ['the window loses the focus', (h) => h.focus(false)],
+    ['the screen locks', (h) => h.router.locked()],
+    ['nobody touches the computer any more', (h) => h.advance(AWAY_IDLE_MS + POLL_MS, 'idle')],
+  ])('waits while its page is in front, and comes once %s, if no card was seen', (_name, go) => {
+    const h = harness({ push: undefined });
+    h.fake.page = '/personal';
+    h.focus(true);
+    const seen = h.tell();
+    const reminder = h.tell({ subject: 'tell:m2' });
+    const report = h.tell({ ...REPORT, subject: 'tell:m3' });
+    h.withdraw(seen);
+    h.advance(PHONE_AFTER_MS);
+    expect(h.fake.shown).toEqual([]);
+    go(h);
+    expect(h.up()).toEqual([reminder.id, report.id]);
+    expect(h.fake.timers).toHaveLength(h.fake.page === '/personal' && h.fake.focused ? 1 : 0);
+    h.focus(true);
+    h.focus(false);
+    expect(h.fake.shown).toHaveLength(2);
+  });
+
+  it('leaves the end of a turn in the thread to the person who had it in front', () => {
     const h = harness();
     h.fake.page = '/personal';
     h.focus(true);
-    h.tell();
-    h.tell({ ...REPORT, subject: 'tell:m2' });
+    h.end({ subject: 'personal', mode: null, title: 'Personal' });
+    h.focus(false);
     expect(h.fake.shown).toEqual([]);
-    h.fake.page = '/personal/memory';
-    h.router.windowChanged();
-    const next = h.tell({ subject: 'tell:m3' });
-    expect(h.up()).toEqual([next.id]);
+  });
+
+  it('that the system did not show comes again when the person is at the window or unlocks, and never by itself', () => {
+    const h = harness();
+    h.fake.phones = [];
+    const told = h.tell();
+    last(h).onFailed();
+    h.advance(PHONE_AFTER_MS);
+    h.viewers({ local: [CONV] });
+    h.router.locked();
+    expect(h.fake.shown).toHaveLength(1);
+    h.router.unlocked();
+    expect(h.fake.shown).toHaveLength(2);
+    last(h).onFailed();
+    h.focus(true);
+    expect(h.fake.shown).toHaveLength(3);
+    h.focus(false);
+    expect(h.fake.shown).toHaveLength(3);
+    expect(last(h).id).toBe(told.id);
+  });
+
+  it('that the system refuses is not asked again by the poll while the person is away from its page', () => {
+    const h = harness({ push: undefined });
+    h.fake.page = '/personal';
+    h.focus(true);
+    h.tell();
+    h.advance(AWAY_IDLE_MS + POLL_MS, 'idle');
+    expect(h.fake.shown).toHaveLength(1);
+    last(h).onFailed();
+    h.advance(POLL_MS * 10, 'idle');
+    expect(h.fake.shown).toHaveLength(1);
   });
 
   it('goes at once to every phone while one has Personal open, since only that phone knows what its page shows', () => {

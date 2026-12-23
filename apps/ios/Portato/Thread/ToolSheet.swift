@@ -18,7 +18,7 @@ struct ToolSheet: View {
     NavigationStack {
       ScrollView {
         if let call {
-          VStack(alignment: .leading, spacing: 20) { sections(call, ToolLabel(call, folder: folder)) }
+          VStack(alignment: .leading, spacing: 20) { sections(call, label(call)) }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -36,14 +36,18 @@ struct ToolSheet: View {
   }
 
   private func title(_ call: ToolCall) -> String {
-    let label = ToolLabel(call, folder: folder)
+    let label = label(call)
     return label.verb(call) ?? label.object
   }
+
+  private var inPersonal: Bool { context.personal != nil }
+  private func label(_ call: ToolCall) -> ToolLabel { ToolLabel(call, folder: folder, inPersonal: inPersonal) }
 
   @ViewBuilder private func sections(_ call: ToolCall, _ label: ToolLabel) -> some View {
     if let fact = call.fact(isOver: !context.isBusy) {
       Badge(tone: fact.tone) { Text(fact.text) }
     }
+    if let quiet = label.quiet { Badge(tone: .neutral) { Text(quiet) } }
     if let blocked = call.blocked, !blocked.isEmpty {
       ProblemLine(text: PlainText.visible(blocked), tone: .warning)
     }
@@ -77,7 +81,8 @@ struct ToolSheet: View {
         TaskEvents(task: task)
       }
     }
-    if call.edits.isEmpty, call.questions.isEmpty { output(call) }
+    // The agent writes there that the person refused the call.
+    if call.edits.isEmpty, call.questions.isEmpty, !call.isRefusedByApp(inPersonal: inPersonal) { output(call) }
   }
 
   @ViewBuilder private func output(_ call: ToolCall) -> some View {

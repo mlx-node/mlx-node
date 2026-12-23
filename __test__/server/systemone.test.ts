@@ -167,19 +167,12 @@ describe('CLEF System One', () => {
       },
     ];
 
-    // 1. Active decision lease prevents freeFirst from dropping aliases or disposing before load.
+    // 1. Active decision lease prevents the switch from dropping aliases or disposing before load.
     const loadBusy = vi.fn(async (path: string) => {
       events.push(`load:${path}`);
       return path === '/clef-2' ? (clef as unknown as import('@mlx-node/lm').LoadableModel) : chat;
     });
-    const busyController = makeSwapController(
-      entries,
-      registry,
-      loadBusy,
-      'clef-2',
-      undefined,
-      (e) => e.name === 'qwen4',
-    );
+    const busyController = makeSwapController(entries, registry, loadBusy, 'clef-2');
     await busyController.resolveModel('clef-2');
     await busyController.resolveModel('alias');
     const lease = registry.decisions.acquire('alias')!;
@@ -204,7 +197,7 @@ describe('CLEF System One', () => {
       events2.push(`load:${path}`);
       return path === '/clef-2' ? (clef2 as unknown as import('@mlx-node/lm').LoadableModel) : chat;
     });
-    const controller2 = makeSwapController(entries, registry2, load2, 'clef-2', undefined, (e) => e.name === 'qwen4');
+    const controller2 = makeSwapController(entries, registry2, load2, 'clef-2');
     await controller2.resolveModel('clef-2');
     const permit = registry2.decisions.lane('clef-2')!.beginPreDispatchAdmission();
     expect(registry2.preDispatchAdmitCount).toBe(1);
@@ -216,7 +209,7 @@ describe('CLEF System One', () => {
     await registry2.settleModelDisposals();
     expect(dispose2).toHaveBeenCalledTimes(1);
 
-    // 3. Idle decision model IS disposed before loadsAlone target loads.
+    // 3. Idle decision model IS disposed before the next model loads.
     const registry3 = new ModelRegistry();
     const events3: string[] = [];
     const dispose3 = vi.fn(async () => {
@@ -227,7 +220,7 @@ describe('CLEF System One', () => {
       events3.push(`load:${path}`);
       return path === '/clef-2' ? (clef3 as unknown as import('@mlx-node/lm').LoadableModel) : chat;
     });
-    const controller3 = makeSwapController(entries, registry3, load3, 'clef-2', undefined, (e) => e.name === 'qwen4');
+    const controller3 = makeSwapController(entries, registry3, load3, 'clef-2');
     await controller3.resolveModel('clef-2');
     await controller3.resolveModel('qwen4');
     expect(events3).toEqual(['load:/clef-2', 'dispose-clef', 'load:/qwen4']);

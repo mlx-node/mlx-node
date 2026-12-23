@@ -17,6 +17,8 @@ export interface PersonalMainDeps {
   /** What the last Control Panel said, also before this start of the app. */
   isOn(): boolean;
   keepOn(on: boolean): void;
+  /** Lets the system ask the person now whether Portato may show notifications. */
+  askToNotify(): void;
   /** Starts the Control Panel when it does not run. */
   start(): void;
   /** False without a Control Panel to take it. */
@@ -76,7 +78,11 @@ export function createPersonalMain(deps: PersonalMainDeps): PersonalMain {
       }
       const { action: _action, ...told } = control;
       state = told;
-      if (deps.isOn() !== told.on) deps.keepOn(told.on);
+      if (deps.isOn() !== told.on) {
+        deps.keepOn(told.on);
+        // The person who turned it on is at the window. The question must not wait for the first reminder.
+        if (told.on) deps.askToNotify();
+      }
       deps.changed();
       settle(true);
     },

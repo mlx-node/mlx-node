@@ -31,6 +31,8 @@ export interface SiteText {
   url: string;
   text: string;
   contentType: string;
+  /** The text is the first part of one that is too big to read whole. */
+  isCut: boolean;
   validators: Validators;
 }
 
@@ -96,6 +98,7 @@ export class SiteReader {
         validators: known,
         wantHeaders: true,
         sniffCharset: true,
+        cut: true,
         signal: request.signal,
       });
       if (request.signal.aborted) return stopped();
@@ -115,6 +118,7 @@ export class SiteReader {
         url,
         text: reply.text,
         contentType: reply.contentType,
+        isCut: reply.isCut === true,
         validators: {
           url,
           etag: sendable(headers?.etag ?? null),
@@ -126,7 +130,7 @@ export class SiteReader {
   }
 
   private async broken(code: 'timeout' | 'offline' | 'provider-error' | 'blocked'): Promise<Failed> {
-    // The transport's own failure: a body over its limit.
+    // A transport that knows no `cut` fails with this for a body over its limit.
     if (code === 'provider-error') return siteFailure('too-big');
     // Without the internet a name can also hang, or lead to the sign-in page of a hotel.
     if (!(await this.options.online())) return siteFailure('offline');

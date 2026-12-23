@@ -93,7 +93,12 @@ public struct PushNotice: Sendable, Equatable {
     let notice = PushNotice(words, host: key.host)
     if notice.role != .clear {
       if let title = words.title, !title.isEmpty { content.title = title }
-      if let body = words.body, !body.isEmpty { content.body = body }
+      if let body = words.body, !body.isEmpty {
+        content.body = body
+      } else if notice.role == .tell {
+        // A reminder on time says all with its title. The service's words would not fit, and a notification needs some.
+        content.body = "Reminder"
+      }
       if keys.count > 1, let name = words.host { content.subtitle = name }
     }
     content.threadIdentifier = notice.host

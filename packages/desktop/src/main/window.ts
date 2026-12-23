@@ -64,6 +64,8 @@ import {
   CONTROL_PANEL_BACKGROUND_GET_CHANNEL,
   CONTROL_PANEL_BROWSER_REQUEST_CHANNEL,
   CONTROL_PANEL_CLOSE_ANSWER_CHANNEL,
+  CONTROL_PANEL_NOTICES_ALLOW_CHANNEL,
+  CONTROL_PANEL_NOTICES_BLOCKED_CHANNEL,
   CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL,
   CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL,
   CONTROL_PANEL_OPEN_AT_LOGIN_SET_CHANNEL,
@@ -84,6 +86,7 @@ import {
   createBrowserAnswer,
   createCloseQuery,
   createFolderPicker,
+  createNoticesAllow,
   createNotificationsGet,
   createNotificationsSet,
   createOpenAtLoginSet,
@@ -598,10 +601,12 @@ export interface ControlPanelWindowOptions {
     get(): boolean;
     set(show: boolean): void;
   };
-  /** Get/set this computer's notification settings in MAIN. */
+  /** This computer's notification settings in MAIN, and what the system says to them. */
   notifications: {
     get(): NotificationSettings;
     set(next: NotificationSettings): void;
+    isBlocked(): boolean;
+    openSystemSettings(): void;
   };
   /** How the app goes on without its window, and the system's login item. */
   background: {
@@ -649,6 +654,8 @@ export interface ControlPanelWindowManager {
   setExternalRenderer(on: boolean): void;
   /** The window does not show a paired computer. */
   showsOwnApp(): boolean;
+  /** `notifications.isBlocked()` answers something else now: tells the page. */
+  noticesBlockedChanged(): void;
 }
 
 export function createControlPanelWindowManager(options: ControlPanelWindowOptions): ControlPanelWindowManager {
@@ -724,9 +731,12 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
     contents: () => (win === null || win.isDestroyed() ? null : win.webContents),
     get: () => options.notifications.get(),
     set: (next: NotificationSettings) => options.notifications.set(next),
+    isBlocked: () => options.notifications.isBlocked(),
+    openSystemSettings: () => options.notifications.openSystemSettings(),
   };
   const onNotificationsGet = createNotificationsGet<WebContents>(notificationsDeps);
   const onNotificationsSet = createNotificationsSet<WebContents>(notificationsDeps);
+  const onNoticesAllow = createNoticesAllow<WebContents>(notificationsDeps);
   const backgroundDeps = {
     contents: () => (win === null || win.isDestroyed() ? null : win.webContents),
     get: () => options.background.get(),
@@ -774,6 +784,7 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
   ipcMain.on(CONTROL_PANEL_STATUS_ICON_SET_CHANNEL, onStatusIconSet);
   ipcMain.on(CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL, onNotificationsGet);
   ipcMain.on(CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL, onNotificationsSet);
+  ipcMain.on(CONTROL_PANEL_NOTICES_ALLOW_CHANNEL, onNoticesAllow);
   ipcMain.on(CONTROL_PANEL_BACKGROUND_GET_CHANNEL, onBackgroundGet);
   ipcMain.on(CONTROL_PANEL_OPEN_AT_LOGIN_SET_CHANNEL, onOpenAtLoginSet);
   ipcMain.on(OPEN_TARGET_READY_CHANNEL, targets.onReady);
@@ -1031,6 +1042,7 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       ipcMain.removeListener(CONTROL_PANEL_STATUS_ICON_SET_CHANNEL, onStatusIconSet);
       ipcMain.removeListener(CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL, onNotificationsGet);
       ipcMain.removeListener(CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL, onNotificationsSet);
+      ipcMain.removeListener(CONTROL_PANEL_NOTICES_ALLOW_CHANNEL, onNoticesAllow);
       ipcMain.removeListener(CONTROL_PANEL_BACKGROUND_GET_CHANNEL, onBackgroundGet);
       ipcMain.removeListener(CONTROL_PANEL_OPEN_AT_LOGIN_SET_CHANNEL, onOpenAtLoginSet);
       ipcMain.removeListener(OPEN_TARGET_READY_CHANNEL, targets.onReady);
@@ -1058,5 +1070,9 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       if (on) targets.drop();
     },
     showsOwnApp: () => !external,
+    noticesBlockedChanged(): void {
+      if (win === null || win.isDestroyed()) return;
+      win.webContents.send(CONTROL_PANEL_NOTICES_BLOCKED_CHANNEL, options.notifications.isBlocked());
+    },
   };
 }

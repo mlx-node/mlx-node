@@ -17,4 +17,6 @@ export function partAddress(sessionId: string): string {
 
 export const PERSONAL_SETTINGS = '/settings?section=personal';
 
+export const MEMORY_ADDRESS = '/personal/memory';
+
 export const MONITORS = '/personal/routines?show=monitor';

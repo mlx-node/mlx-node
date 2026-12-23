@@ -412,6 +412,25 @@ describe('provider requests', () => {
     expect(htmlText('<div role="main"><div><p>First</p></div><p>Second</p></div><p>Outside</p>').text).toBe(
       'First\n\nSecond',
     );
+    const pages = {
+      list: '<h1>Offers</h1><article><h2>Lamp</h2><p>24 euros</p></article><article><h2>Desk</h2><p>90 euros</p></article>',
+      // One article with cards of others under it, and one inside it.
+      story: `<h1>Site</h1><article><h2>Story</h2><p>${'Long text. '.repeat(40)}</p><article>Answer</article></article>
+        <article><p>Read this too</p></article><article><p>And this</p></article>`,
+    };
+    expect(htmlText(pages.list).text).toBe('# Offers\n\n## Lamp\n\n24 euros\n\n## Desk\n\n90 euros');
+    const story = htmlText(pages.story).text;
+    expect(story).toMatch(/^## Story\n\nLong text\./);
+    expect(story).toContain('Answer');
+    expect(story).not.toContain('Read this too');
+    // A form can hold all of a page. Its fields are not text; its buttons are.
+    expect(
+      htmlText(
+        `Mug<form action="/cart"><input name="id" value="7"><p>$24.00</p>
+        <select><option>Red</option><option>Blue</option></select><datalist><option>Ada</option></datalist>
+        <textarea>Your note</textarea><button>Sold out</button></form>After`,
+      ).text,
+    ).toBe('Mug\n\n$24.00\n\nSold out\n\nAfter');
     const nested = `${'<div>'.repeat(10_000)}<p>Deep</p>${'</div>'.repeat(10_000)}`;
     const started = performance.now();
     expect(htmlText(nested).text).toContain('Deep');

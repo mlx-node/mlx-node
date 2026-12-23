@@ -1,6 +1,7 @@
 /** The rows of the store as a client gets them. */
 
 import type { DayClock } from '../day-words.js';
+import { lastRead } from '../monitor/page.js';
 import { planWords } from '../plan.js';
 import type { JobRow, MessageRow } from '../ports.js';
 import type { JobInput, PersonalJob, PersonalMessage, PersonalRun } from '../types.js';
@@ -30,6 +31,7 @@ export function wireJob(job: JobRow, { store, runner, clock, day, live, isOfPage
   const { id, kind, title, task, tellWhen, stopWhen, reads, delivery, plan, target, atNight, proposal } = job;
   const when = (input: JobInput): string => planWords(input.plan, clock.now, clock.zone);
   const isFromPage = job.state === 'draft' ? isOfPage(job) : proposal?.fromPage === true;
+  const read = target?.type === 'page' ? lastRead(target, job.seen) : null;
   return {
     id,
     kind,
@@ -58,6 +60,7 @@ export function wireJob(job: JobRow, { store, runner, clock, day, live, isOfPage
     checkedAt: job.checkedAt,
     changedAt: job.changedAt,
     looksToday: kind === 'monitor' ? store.looksOf(id, day) : 0,
+    ...(read === null ? {} : { lastRead: read }),
     last: store.runsOf(id, LAST_RUNS).find((run) => run.endedAt !== null) ?? null,
     ticks: store.ticks(id).slice(-TICKS_SHOWN),
     neverOn: job.neverOn,

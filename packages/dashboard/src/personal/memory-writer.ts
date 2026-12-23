@@ -3,17 +3,29 @@
  * model only proposes. Code checks each note against the typed words and writes the store.
  */
 
+import { capChars } from '../chat/web/normalize.js';
 import { AskAgain, askWithLess } from './ask-json.js';
 import { readDay } from './day-words.js';
-import { findWords, isIntimate, looksSecret, ownSentence, saidFor, writerEvidence } from './evidence.js';
-import { asksNotToRemember, asksToForget, asksToRemember } from './intent-words.js';
+import {
+  coveredBy,
+  findWords,
+  isIntimate,
+  isMostlyFrom,
+  looksSecret,
+  ownSentence,
+  saidFor,
+  writerEvidence,
+} from './evidence.js';
+import { asksForJob, asksNotToRemember, asksToForget, asksToRemember } from './intent-words.js';
+import { isOrder, saysWish, wishIn } from './job-notes.js';
 import { clipTokens, tokensOf } from './json-text.js';
-import type { AskInput, Asker, PersonalStore, SaidRow } from './ports.js';
+import type { AskInput, Asker, JobRow, PersonalStore, SaidRow } from './ports.js';
 import { MEMORY_WRITER_SYSTEM, memoryWriterUser, oneLine } from './prompts.js';
+import { saidDays } from './said-time.js';
 import { makesNeedless, mayEnd, mayReplace, saysNearlyThat } from './two-notes.js';
 import { NOTE_KINDS, type NoteKind, PERSONAL_LIMITS, type PersonalNote } from './types.js';
 import { tellingWords, wordCount, wordsOf } from './words.js';
-import { dateIn, dayLabel, endOfDay } from './zone-time.js';
+import { addDays, dateIn, dayLabel, endOfDay } from './zone-time.js';
 
 /** The thread is quiet this long after its last message. */
 export const WRITER_QUIET_MS = 90_000;
@@ -33,7 +45,17 @@ const CHANGES_READ = 200;
 export interface MemoryWriterDeps {
   store: Pick<
     PersonalStore,
-    'said' | 'notes' | 'note' | 'noteChanges' | 'searchNotes' | 'addNote' | 'editNote' | 'endNote' | 'meta' | 'setMeta'
+    | 'said'
+    | 'notes'
+    | 'note'
+    | 'noteChanges'
+    | 'searchNotes'
+    | 'addNote'
+    | 'editNote'
+    | 'endNote'
+    | 'jobs'
+    | 'meta'
+    | 'setMeta'
   >;
   asker: Asker;
   /** The setting "Learn from what I type". */
@@ -159,11 +181,13 @@ export class MemoryWriter {
 
   private question(shown: Shown, signal: AbortSignal | undefined): AskInput<WriterNote[]> {
     const zone = this.deps.zone();
+    const today = dateIn(this.deps.now(), zone);
     return {
       need: 'quiet',
       system: MEMORY_WRITER_SYSTEM,
       user: memoryWriterUser({
-        today: dayLabel(dateIn(this.deps.now(), zone)),
+        today: dayLabel(today),
+        nextDays: [1, 2, 3, 4, 5, 6, 7].map((days) => dayLabel(addDays(today, days))),
         notes: shown.notes.map((note) => noteLine(note, zone)),
         messages: shown.rows.map((row) => messageLine(row, zone, shown.messageTokens)),
       }),
@@ -188,11 +212,16 @@ export class MemoryWriter {
     // The old words go only when the new ones say them too, or when the user says that something changed. Else both stay.
     const old = named !== null && mayReplace(named.text, item.text, said) ? named : null;
     const kind = old?.kind === 'rule' ? 'rule' : item.kind;
-    const evidence = writerEvidence({ kind, text: item.text, quote: item.quote }, row.text);
+    const lastDay = this.lastDay(item, kind, row.at);
+    const note = { kind, text: item.text, quote: item.quote };
+    const evidence = writerEvidence({ ...note, lastDay: this.dayInNote(lastDay, row) }, row.text);
     if (evidence === null || isToForget(row.text, item.quote)) return false;
     const words = `${evidence.text}\n${evidence.quote}`;
-    if ((looksSecret(words) || isIntimate(words)) && !asksToRemember(row.text)) return false;
-    const expiresAt = this.expiry(item, kind, row.at);
+    if (!asksToRemember(row.text)) {
+      if (looksSecret(words) || isIntimate(words)) return false;
+      if (this.isJob({ kind, text: evidence.text }, item.quote, row, typed)) return false;
+    }
+    const expiresAt = lastDay === null ? null : endOfDay(lastDay, this.deps.zone());
     if (expiresAt !== null && expiresAt <= this.deps.now()) return false;
     return this.store(old, { kind, ...evidence, expiresAt }, row);
   }
@@ -215,6 +244,35 @@ export class MemoryWriter {
     return true;
   }
 
+  /**
+   * The note says what a job does: the message asks for one, or it made or changed one. "Remind me to call my sister
+   * Lena" gives no note about the call, and may give one about the sister.
+   */
+  private isJob(
+    note: { kind: NoteKind; text: string },
+    quote: string,
+    row: SaidRow,
+    typed: readonly SaidRow[],
+  ): boolean {
+    const isRule = note.kind === 'rule';
+    if (!isRule && isOrder(note.text)) return true;
+    const sentence = ownSentence(row.text, findWords(row.text, quote), quote);
+    if (asksForJob(sentence) && (isRule || saysWish(note, wishIn(sentence)))) return true;
+    return this.jobsOf(row, typed).some(({ title, task, tellWhen }) =>
+      // A rule is the whole sentence of the user.
+      isRule ? isMostlyFrom(note.text, `${title}\n${task}\n${tellWhen}`) : saysWish(note, title),
+    );
+  }
+
+  /** The jobs that this message made, or that changed between it and the next one. */
+  private jobsOf(row: SaidRow, typed: readonly SaidRow[]): JobRow[] {
+    const quote = capChars(row.text.trim(), PERSONAL_LIMITS.quote);
+    const until = typed.find((later) => later.seq > row.seq)?.at ?? Infinity;
+    return this.deps.store
+      .jobs()
+      .filter((job) => job.quote === quote || (job.updatedAt >= row.at && job.updatedAt < until));
+  }
+
   /** The user forgot such a note after this message, so the message is no reason to make it again. */
   private wasForgotten(text: string, row: SaidRow): boolean {
     return this.deps.store
@@ -229,11 +287,17 @@ export class MemoryWriter {
     return note !== null && note.updatedAt === before?.updatedAt ? note : null;
   }
 
-  private expiry(item: WriterNote, kind: NoteKind, saidAt: number): number | null {
+  /** The last day of a plan, counted from the day of the message. */
+  private lastDay(item: WriterNote, kind: NoteKind, saidAt: number): string | null {
     if (kind !== 'plan' || item.expires === '') return null;
-    const zone = this.deps.zone();
-    const day = readDay(item.expires, { now: saidAt, zone });
-    return day === null ? null : endOfDay(day, zone);
+    return readDay(item.expires, { now: saidAt, zone: this.deps.zone() });
+  }
+
+  /** The note may name that day when the message says it: the model can count wrong. */
+  private dayInNote(day: string | null, row: SaidRow): string | null {
+    if (day === null) return null;
+    const days = saidDays(row.text, { now: row.at, zone: this.deps.zone() });
+    return days.has(day) || coveredBy(String(Number(day.slice(-2))), row.text) ? day : null;
   }
 }
 

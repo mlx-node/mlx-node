@@ -109,6 +109,12 @@ function codeOf(text: string): string {
   return headOf(text, 'error').code;
 }
 
+const readId = (text: string): string => {
+  const head = readHead(text);
+  if (head === null || !('id' in head)) throw new Error(`no job: ${text}`);
+  return head.id;
+};
+
 const allJobs = (store: PersonalStore): JobRow[] => store.jobs();
 
 describe('reminder_set', () => {
@@ -153,6 +159,58 @@ describe('reminder_set', () => {
     expect(text).toContain('"2weeks:tue"');
     expect(allJobs(store)).toEqual([]);
     expect(codeOf(await call('reminder_set', { title: 'Drink', repeat: 'every:5' }))).toBe('plan');
+  });
+
+  it('names one form for a repeat it cannot read, and none when no plan has that rhythm', async () => {
+    const { call, store } = setup();
+    const refused = async (repeat: string): Promise<string> => {
+      const text = await call('reminder_set', { title: 'Rent', repeat });
+      expect(codeOf(text)).toBe('repeat');
+      return text.split('\n')[1]!;
+    };
+    expect(await refused('every 3rd day')).toBe('Write "repeat" as "every 3 days".');
+    expect(await refused('every 3 months')).toContain('There is no such repeat.');
+    expect(await refused('monthly')).toContain('"monthly:15"');
+    expect(allJobs(store)).toEqual([]);
+  });
+
+  it('sets the forms that a user says: some days, the last day of the month, some months', async () => {
+    const { call, clock } = setup();
+    const water = await call('reminder_set', { title: 'Water the plants', repeat: 'every 3 days' });
+    expect(water).toContain('"Water the plants", every 3 days, next Tuesday 2026-12-22 09:00.');
+    clock.now += 2 * 60 * MINUTE;
+    const cat = await call('reminder_set', { title: 'Feed the cat', repeat: 'every:2d' });
+    expect(headOf(cat, 'reminder').at).toBe('2026-12-24T09:00');
+    for (const [i, repeat] of ['monthly:last', 'last day of the month'].entries()) {
+      const rent = await call('reminder_set', { title: `Rent ${i}`, repeat });
+      expect(rent).toContain('on the last day of each month at 09:00, next Thursday 2026-12-31 09:00.');
+    }
+    const trial = await call('reminder_set', { title: 'Cancel the trial', day: '+6 months' });
+    expect(headOf(trial, 'reminder').at).toBe('2027-06-22T09:00');
+    expect((await call('reminder_set', { title: 'Trial', day: '+6m' })).split('\n')[1]).toContain('+6 months');
+  });
+
+  it('moves one of every 3 days to another hour or day, and only then', async () => {
+    const { call, store } = setup();
+    const next = (text: string): string => headOf(text, 'reminder').at;
+    await call('reminder_set', { title: 'Water', repeat: 'every 3 days', day: 'thu', time: '18:00' });
+    expect(next(await call('reminder_set', { id: 'j_1', time: '19:00' }))).toBe('2026-12-24T19:00');
+    expect(next(await call('reminder_set', { id: 'j_1', day: 'sat' }))).toBe('2026-12-26T19:00');
+    expect(store.job('j_1')!.nextAt).toBe(Date.UTC(2026, 11, 26, 18));
+    // The whole call once more, for its title.
+    const named = await call('reminder_set', { id: 'j_1', title: 'Water the plants', repeat: 'every 3 days' });
+    expect(next(named)).toBe('2026-12-26T19:00');
+    expect(next(await call('reminder_set', { id: 'j_1', repeat: 'every 2 days' }))).toBe('2026-12-22T19:00');
+    expect(store.job('j_1')).toMatchObject({ nextAt: Date.UTC(2026, 11, 22, 18), plan: { minutes: 2_880 } });
+  });
+
+  it('counts a plan of hours from a new time', async () => {
+    const { call, store } = setup();
+    await call('reminder_set', { title: 'Stretch', repeat: 'every:120' });
+    const text = await call('reminder_set', { id: 'j_1', time: '15:00' });
+    expect(text).toContain('Give "repeat" too, such as "every:120".');
+    await call('reminder_set', { id: 'j_1', repeat: 'every:120', time: '15:00' });
+    expect(store.job('j_1')!.nextAt).toBe(Date.UTC(2026, 11, 22, 14));
   });
 
   it('asks for the date of a birthday instead of taking today', async () => {
@@ -426,6 +484,21 @@ describe('what the agent does after it read a page, a file or a pasted text', ()
     expect(store.job('j_1')).toMatchObject({ state: 'draft', nextAt: null });
   });
 
+  it('keeps the day and the hour of every 3 days on the card, and does not say that a move was made', async () => {
+    const { call, store, turn } = setup();
+    turn.hasRead = true;
+    const card = await call('reminder_set', { title: 'Water', repeat: 'every 3 days', day: 'thu', time: '18:00' });
+    expect(headOf(card, 'draft').id).toBe('j_1');
+    expect(card).toContain('next Thursday 2026-12-24 18:00.');
+    expect(store.job('j_1')).toMatchObject({ state: 'draft', nextAt: Date.UTC(2026, 11, 24, 17) });
+    await call('reminder_set', { id: 'j_1', time: '19:00' });
+    const nextAt = Date.UTC(2026, 11, 24, 18);
+    expect(store.job('j_1')).toMatchObject({ state: 'draft', nextAt });
+    store.patchJob('j_1', { state: 'on' });
+    expect(codeOf(await call('reminder_set', { id: 'j_1', time: '07:00' }))).toBe('not-asked');
+    expect(store.job('j_1')).toMatchObject({ state: 'on', nextAt, proposal: null });
+  });
+
   it.each([
     'Remind me to read this tomorrow',
     'Erinnere mich daran, das morgen zu lesen',
@@ -635,6 +708,24 @@ describe('what the agent does after it read a page, a file or a pasted text', ()
 describe('task_start', () => {
   const task = { title: 'Compare routers', task: 'Compare three quiet routers under 200 euros.', reads: 'web' };
 
+  it("leaves the user's name out of a run that reads the web, unless the user typed it", async () => {
+    const { call, change, says, store } = setup();
+    change({ userName: 'Alex' });
+    const words = 'Compare three quiet routers and tell Alex.';
+    const made = async (typed: string, tool: string, more: Args): Promise<string> => {
+      says(typed);
+      const title = `Routers ${allJobs(store).length}`;
+      return store.job(readId(await call(tool, { ...task, title, task: words, ...more })))!.task;
+    };
+    const plain = 'Compare three quiet routers and tell the user.';
+    expect(await made('Compare routers for me', 'task_start', {})).toBe(plain);
+    expect(await made('Compare routers for me', 'task_start', { reads: 'private' })).toBe(words);
+    expect(await made('Compare routers for Alex', 'task_start', {})).toBe(words);
+    expect(await made('Compare routers each day', 'routine_draft', { repeat: 'daily', time: '08:00' })).toBe(plain);
+    await call('routine_draft', { id: 'j_4', task: 'Tell Alex the best router.' });
+    expect(store.job('j_4')!.task).toBe('Tell the user the best router.');
+  });
+
   it('starts at once, and once for two calls', async () => {
     const { call, store, started } = setup();
     expect((await call('task_start', task)).split('\n')[0]).toBe('TASK_STARTED id=j_1');
@@ -665,6 +756,9 @@ describe('task_start', () => {
     expect(allJobs(store)[0]!.nextAt).toBe(Date.UTC(2026, 11, 23, 5));
     // "today" without a time is now, and not 09:00 that may have passed.
     await call('task_start', { ...task, title: 'Other', day: 'today' });
+    expect(started).toEqual(['j_2']);
+    const soon = await call('task_start', { ...task, title: 'In an hour', in_minutes: 60 });
+    expect(headOf(soon, 'task').at).toBe('2026-12-22T09:14');
     expect(started).toEqual(['j_2']);
   });
 
@@ -715,6 +809,33 @@ describe('routine_draft', () => {
     expect(allJobs(store)[0]).toMatchObject({ state: 'draft', nextAt: null, tellWhen: '', stopWhen: '', by: 'agent' });
     expect(started).toEqual([]);
     expect(codeOf(await call('routine_draft', { ...routine, repeat: 'no' }))).toBe('bad-request');
+  });
+
+  it('keeps the first day and the hour of every 3 days on its card, and moves one that is on', async () => {
+    const { call, store } = setup();
+    const every = { ...routine, repeat: 'every 3 days' };
+    expect(await call('routine_draft', every)).toContain('every 3 days, next Friday 2026-12-25 08:00.');
+    const friday = Date.UTC(2026, 11, 25, 7);
+    expect(store.job('j_1')).toMatchObject({ state: 'draft', nextAt: friday });
+    // A new title says the same time again.
+    expect(await call('routine_draft', { id: 'j_1', title: 'Papers' })).toContain('next Friday 2026-12-25 08:00.');
+    expect(codeOf(await call('routine_draft', { id: 'j_1', repeat: 'every 3 days' }))).toBe('nothing-new');
+    store.patchJob('j_1', { state: 'on' });
+    expect(headOf(await call('routine_draft', { id: 'j_1', time: '09:30' }), 'changed').id).toBe('j_1');
+    expect(store.job('j_1')!.nextAt).toBe(friday + 90 * MINUTE);
+  });
+
+  it('says the time of a change card that the routine gets', async () => {
+    const { call, store, turn } = setup();
+    store.addJob(routineJob({ nextAt: Date.UTC(2026, 11, 25, 7) }));
+    turn.hasRead = true;
+    const late = await call('routine_draft', { id: 'j_1', repeat: 'every 2 days', time: '09:30' });
+    expect(codeOf(late)).toBe('not-asked');
+    expect(store.job('j_1')!.proposal).toBeNull();
+    const text = await call('routine_draft', { id: 'j_1', repeat: 'every 2 days' });
+    expect(headOf(text, 'draft').id).toBe('j_1');
+    // It goes on from its Friday, every second day, and not from the day of this chat.
+    expect(text).toContain('every 2 days, next Wednesday 2026-12-23 08:00.');
   });
 
   it('writes a second try into the same card', async () => {
@@ -940,6 +1061,28 @@ describe('monitor_draft', () => {
 });
 
 describe('jobs_list and job_set', () => {
+  it('says the state in the row of each job', async () => {
+    const { call, store, clock } = setup();
+    const add = (title: string, more: Partial<NewJob>): string => store.addJob(newJob({ title, ...more })).id;
+    add('Papers', { nextAt: FRIDAY_5PM });
+    store.patchJob(add('News', {}), { state: 'paused', pausedUntil: clock.now + 60 * MINUTE });
+    store.patchJob(add('Weather', {}), { state: 'paused' });
+    add('Cinema', { state: 'draft', by: 'agent', nextAt: null });
+    store.patchJob(add('Hotels', { state: 'draft', by: 'agent', nextAt: null }), { state: 'ended' });
+    clock.now += 1;
+    store.patchJob(add('Old', {}), { state: 'ended', nextAt: null });
+    const rows = (await call('jobs_list')).split('\n').filter((line) => line.startsWith('- '));
+    const plan = 'every Friday at 08:00';
+    expect(rows).toEqual([
+      `- j_1, routine, on: "Papers", ${plan}, next Friday 2026-12-25 17:00.`,
+      `- j_2, routine, paused until Tuesday 2026-12-22 09:14: "News", ${plan}.`,
+      `- j_3, routine, paused until the user turns it on again: "Weather", ${plan}.`,
+      `- j_4, routine, off, waits on its card for the user: "Cinema", ${plan}.`,
+      '- j_6, routine, over: "Old"',
+      '- j_5, routine, off, the user said no to its card: "Hotels"',
+    ]);
+  });
+
   it('lists what is on, paused and a draft, and fits with 100 long jobs', async () => {
     const { call, store } = setup();
     expect(await call('jobs_list')).toContain('Morning brief, id brief: on, every day at 08:00.');
@@ -969,6 +1112,25 @@ describe('jobs_list and job_set', () => {
       '2026-12-28T08:00',
     );
     expect(codeOf(await call('job_set', { id: 'j_1', state: 'paused', until: 'yesterday' }))).toBe('past');
+  });
+
+  it('pauses for an hour, and to a time of today', async () => {
+    const { call, store, paused, clock } = setup();
+    store.addJob(newJob());
+    const until = async (words: string): Promise<number> => {
+      headOf(await call('job_set', { id: 'j_1', state: 'paused', until: words }), 'job-set');
+      return store.job('j_1')!.pausedUntil!;
+    };
+    for (const words of ['+1h', 'in 1 hour', '60 minutes', '+60m', 'an hour']) {
+      expect(await until(words), words).toBe(clock.now + 60 * MINUTE);
+    }
+    expect(await until('15:00')).toBe(Date.UTC(2026, 11, 22, 14));
+    await call('job_set', { id: 'all', state: 'paused', until: '+2h' });
+    expect(paused).toEqual([clock.now + 120 * MINUTE]);
+    // A number alone can be hours or minutes.
+    const text = await call('job_set', { id: 'j_1', state: 'paused', until: '60' });
+    expect(codeOf(text)).toBe('day');
+    expect(text).toContain('+1h');
   });
 
   it('ends a job and says what still runs', async () => {
@@ -1024,6 +1186,15 @@ describe('notes', () => {
     expect(store.notes()).toHaveLength(1);
   });
 
+  it('asks for a shorter rule when the long one would lose its "never"', async () => {
+    const { call, says, store } = setup();
+    const steps = 'pay a bill, answer the landlord, move a meeting, cancel a delivery, write to the school, ';
+    says(`Never do any of these before I confirm: ${steps.repeat(4)}book flights, and order food.`);
+    const save = { kind: 'rule', text: 'Book flights only after a yes.', quote: 'book flights' };
+    expect(codeOf(await call('memory_save', save))).toBe('too-long');
+    expect(store.notes()).toEqual([]);
+  });
+
   it('saves nothing that a page said', async () => {
     const { call, says, store } = setup();
     says('Summarise this page for me');
@@ -1071,6 +1242,29 @@ describe('notes', () => {
     expect(codeOf(await call('memory_save', { text: 'The mother of the user visits.', expires: '2026-12-01' }))).toBe(
       'past',
     );
+  });
+
+  it('lets a plan name the date that the user said as a day word, and no other one', async () => {
+    const { call, says, turn, store } = setup();
+    says('Lena has an exam tomorrow');
+    const text = 'Lena has an exam on Wednesday 2026-12-23.';
+    for (const [hasRead, wrong] of [
+      [false, { text: 'Lena has an exam on Thursday 2026-12-24.', expires: 'tomorrow' }],
+      [true, { text: 'Lena has an exam on Thursday 2026-12-24.', expires: '2026-12-24' }],
+    ] as const) {
+      turn.hasRead = hasRead;
+      expect(codeOf(await call('memory_save', { ...wrong, kind: 'plan' }))).toBe('not-your-words');
+    }
+    await call('memory_save', { kind: 'plan', text, expires: 'tomorrow' });
+    expect(store.notes().map((note) => note.text)).toEqual([text]);
+  });
+
+  it('tells the agent to leave a note alone that nobody asked for', async () => {
+    const { call, says } = setup();
+    says('提醒我今晚八点给妈妈打电话');
+    const refused = await call('memory_save', { text: 'The mother gets a call at 20:15.' });
+    expect(codeOf(refused)).toBe('not-your-words');
+    expect(refused).toContain('do nothing more about it and do not mention it');
   });
 
   it('leaves a plan its last day when it is saved again without one', async () => {

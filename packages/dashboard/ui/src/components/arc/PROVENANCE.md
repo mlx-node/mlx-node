@@ -557,7 +557,7 @@ modules, tokens, springs from `arc-x/motion/motion.ts`).
 
 | Upstream file | Here | What changed |
 |---|---|---|
-| `agent-plan.tsx` | `agent-plan.tsx` | Kept: the card with a status glyph, the foot that swaps between a question and its answer, the body that folds. Changed: from a list of steps with progress to one proposal, with its task, times, what it reads, when it tells and when it stops, in four states (waiting, on, not turned on, replaced). Added: the old value under each fact that a change replaces, other words for its times, and no Change button where the caller has none. Gone: the steps with their drag, edit and retry, substeps, streamed text, the rolling count, the simulated run. |
+| `agent-plan.tsx` | `agent-plan.tsx` | Kept: the card with a status glyph, the foot that swaps between a question and its answer, the body that folds. Changed: from a list of steps with progress to one proposal, with its task, times, what it reads, when it tells and when it stops, in five states (waiting, on, done, not turned on, replaced). Added: the old value under each fact that a change replaces, other words for its times, and no Change button where the caller has none. Gone: the steps with their drag, edit and retry, substeps, streamed text, the rolling count, the simulated run. |
 | `agent-plan-parts.tsx` | `agent-plan.tsx`, `auto-height.tsx` | Kept: `StatusGlyph`, in the app's tones, and `AutoHeight`. |
 | `agent-plan.module.css` | `agent-plan.module.css` | Card, glyph and foot rules, new rules for the facts; tokens and `var()` durations. |
 | `agent-plan-data.ts`, `agent-plan-marks.tsx` | none | Not taken. |

@@ -112,7 +112,7 @@ export function needsUser({ kind, question, actBy, read, at }: MessageRow, now: 
 export function messageNeed(message: MessageRow, { now, zone }: DayClock): NeedItem {
   const words = message.question ?? oneLine(message.text, DETAIL_CHARS);
   const day = dayWords(message.at, now, zone);
-  // "Tomorrow" in a text of Tuesday is Wednesday. A reminder names its own day.
+  // "Tomorrow" in a text of Tuesday is Wednesday. A reminder that came late names its own day.
   const hasDay = day === 'today' || message.kind === 'reminder';
   return {
     id: `message:${message.id}`,

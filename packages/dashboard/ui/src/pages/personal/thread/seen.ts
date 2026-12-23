@@ -10,13 +10,13 @@ const AGAIN_MS = 30_000;
 
 /**
  * Marks the new cards under `box` as read once each one was on the screen for a second in front of the user, half of it
- * or half a window of it. `keep` names the new cards that are drawn now; `covered` is how much of the window's foot the
- * message box takes.
+ * or half a window of it. `keep` names the new cards that are drawn now; `under` and `covered` are how much of the
+ * window the rows over the thread and the message box take.
  */
 export function useReadWhenSeen(
   root: HTMLElement | null,
   box: HTMLElement | null,
-  { looking, keep, covered }: { looking: Looking; keep: string; covered: number },
+  { looking, keep, under, covered }: { looking: Looking; keep: string; under: number; covered: number },
 ): void {
   const [round, setRound] = useState(0);
   const waitUntil = useRef(0);
@@ -61,7 +61,7 @@ export function useReadWhenSeen(
         }
         settle();
       },
-      { root, rootMargin: `0px 0px -${covered}px 0px`, threshold: [0, 0.1, 0.25, 0.5, 0.75, 1] },
+      { root, rootMargin: `-${under}px 0px -${covered}px 0px`, threshold: [0, 0.1, 0.25, 0.5, 0.75, 1] },
     );
     for (const card of box.querySelectorAll('[data-message][data-unread]')) observer.observe(card);
 
@@ -76,7 +76,7 @@ export function useReadWhenSeen(
       for (const end of ends) end();
       if (timer !== null) clearTimeout(timer);
     };
-  }, [root, box, looking, keep, covered, round]);
+  }, [root, box, looking, keep, under, covered, round]);
 }
 
 interface Visit {

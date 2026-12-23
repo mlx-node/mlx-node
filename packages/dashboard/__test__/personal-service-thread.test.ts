@@ -55,6 +55,17 @@ describe('which session a message goes to', () => {
     expect(test.thread.calls).toEqual(['create thread-1', 'create thread-2', 'close thread-1']);
   });
 
+  it('goes on with an answer that was too long the next day too', async () => {
+    const test = await testService();
+    await test.talk('Write a long story');
+    await test.at(at(9, 0, 1));
+    await test.talk('continue');
+    expect(reasons(test)).toEqual(['first']);
+    await test.at(at(9, 0, 2));
+    await test.talk('Good morning');
+    expect(reasons(test)).toEqual(['first', 'day']);
+  });
+
   it('starts a new one when the old one is nearly full, or half full after a pause', async () => {
     const test = await testService();
     await test.talk('One');
@@ -371,6 +382,7 @@ describe('an answer that only promised', () => {
       sessionId: 'thread-1',
       text: 'Remind me at 5 to call the school',
       at: START,
+      wish: 'reminder',
     });
     await test.say('Did you set it?');
     expect(test.thread.note).toContain('Your last answer set nothing.');
@@ -403,7 +415,7 @@ describe('an answer that only promised', () => {
       expect(test.service.state().notSet).toBeNull();
     }
     await test.talk('Remember that I have two cats', 'I will remember it.');
-    expect(test.service.state().notSet).not.toBeNull();
+    expect(test.service.state().notSet).toMatchObject({ wish: 'note' });
     const note = { op: 'add', id: '', kind: 'fact', text: 'Has two cats.', quote: 'I have two cats', message: '2' };
     test.answers.push(JSON.stringify({ notes: [{ ...note, expires: '' }] }));
     await test.after(2 * MINUTE);
@@ -457,6 +469,28 @@ describe('a session that has text of a page, a file or a pasted part', () => {
     await test.say('Good morning');
     expect(test.thread.sessions.size).toBe(3);
     expect(await sets(test, 'Pay the fee')).toMatchObject({ kind: 'reminder' });
+  });
+
+  it('moves the reminder that it just set, also when the answer did not name it', async () => {
+    const test = await testService();
+    test.thread.isReading = true;
+    await test.talk('What does the letter say?', 'The school asks for a call.');
+    test.thread.isReading = false;
+    const saturday = { id: 'j_1', day: 'sat', time: '10:00' };
+    const asks = async (words: string, args: Record<string, string>): Promise<unknown> => {
+      await test.after(MINUTE);
+      await test.say(words);
+      const head = readHead(await test.thread.tool('reminder_set', args));
+      await test.thread.answer('Set for 10:00.');
+      return head;
+    };
+    const ferns = { title: 'Water the ferns', day: 'tomorrow', time: '10:00' };
+    expect(await asks('Remind me tomorrow at 10 to water the ferns', ferns)).toMatchObject({ kind: 'reminder' });
+    expect(await asks('actually no, not tomorrow, on Saturday', saturday)).toMatchObject({ kind: 'reminder' });
+    expect(test.service.jobs()).toMatchObject([{ nextAt: at(10, 0, 4) }]);
+    await test.after(MINUTE);
+    await test.talk('How long is the letter?', 'One page.');
+    expect(await asks('no, on Sunday', { ...saturday, day: 'sun' })).toMatchObject(card);
   });
 
   it('does not lose it when a long page fills the session in the middle of the talk', async () => {
@@ -603,6 +637,36 @@ describe('a session that has text of a page, a file or a pasted part', () => {
     expect(service.state().needs).toBe(0);
   });
 
+  it('runs every 3 days at the hour of its card, whenever the user turns it on, and after a pause', async () => {
+    const test = await testService();
+    const { service } = test;
+    await test.say('Every 3 days at 8, tell me how to care for the plants');
+    const text = await test.thread.tool('routine_draft', {
+      title: 'Plants',
+      task: 'Write one tip.',
+      reads: 'nothing',
+      repeat: 'every 3 days',
+      time: '08:00',
+    });
+    // It is 08:14.
+    expect(text).toContain('every 3 days, next Friday 2026-12-25 08:00.');
+    await test.thread.answer('It waits on the card.');
+    await test.at(at(14, 12));
+    const [job] = service.jobs();
+    const shown = await service.previewJob(job!, 'j_1');
+    expect(shown.next).toEqual([at(8, 0, 3), at(8, 0, 6), at(8, 0, 9)]);
+    expect(service.answerProposal('j_1', true, job!.updatedAt)).toMatchObject({ state: 'on', nextAt: at(8, 0, 3) });
+    await test.after(MINUTE);
+    await test.talk('Thanks');
+    expect(test.thread.note).toContain(`Jobs changed since the user's last message: j_1, routine "Plants", is on now`);
+    await test.after(MINUTE);
+    await test.talk('And now?');
+    expect(test.thread.note).not.toContain('Jobs changed');
+    service.setJobState('j_1', 'paused');
+    await test.at(at(22, 40));
+    expect(service.setJobState('j_1', 'on')).toMatchObject({ state: 'on', nextAt: at(8, 0, 3) });
+  });
+
   it('says on the card that its time has passed, and never comes late', async () => {
     const test = await testService();
     const { service } = test;
@@ -636,6 +700,31 @@ describe('a session that has text of a page, a file or a pasted part', () => {
     }
     const [job] = service.jobs();
     expect(service.answerProposal('j_1', true, job!.updatedAt)).toMatchObject({ state: 'on', live: { kind: 'task' } });
+  });
+
+  it('never puts a time on a change card that the job would not get', async () => {
+    const test = await testService();
+    const { service } = test;
+    await test.say('Remind me every Friday at 9 to pay the invoice');
+    const weekly = { title: 'Pay the invoice', repeat: 'fri', time: '09:00' };
+    expect(readHead(await test.thread.tool('reminder_set', weekly))).toMatchObject({ kind: 'reminder', id: 'j_1' });
+    await test.thread.answer('Done.');
+    test.thread.isReading = true;
+    await test.say('What does this letter want?');
+    const change = async (args: Record<string, unknown>): Promise<unknown> =>
+      readHead(await test.thread.tool('reminder_set', { id: 'j_1', ...args }));
+    const refused = { kind: 'error', code: 'not-asked' };
+    expect(await change({ repeat: 'every 3 days', time: '18:00' })).toMatchObject(refused);
+    expect(await change({ repeat: 'every 3 days', day: 'thu' })).toMatchObject(refused);
+    expect(service.jobs()).toMatchObject([{ proposal: null, nextAt: at(9, 0, 3) }]);
+    // At its own hour the change fits on the card.
+    expect(await change({ repeat: 'every 3 days' })).toMatchObject({ ...card, id: 'j_1' });
+    const [job] = service.jobs();
+    expect(service.answerProposal('j_1', true, job!.updatedAt)).toMatchObject({
+      plan: { type: 'every', minutes: 4_320 },
+      nextAt: at(9),
+      proposal: null,
+    });
   });
 
   it('moves a reminder only when the user accepts the change', async () => {

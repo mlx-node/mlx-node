@@ -7,7 +7,9 @@ import { scanAddresses, scanBareHosts } from '../chat/agent/address-ledger.js';
 import { normalizeAddress } from '../chat/web/ledger-file.js';
 import { capChars } from '../chat/web/normalize.js';
 import { asksToRemember } from './intent-words.js';
+import { isCjk } from './json-text.js';
 import { onlyAsks, turnsAround } from './note-doubt.js';
+import { dateNumbers, saidNumbers, withoutDate } from './said-time.js';
 import { type NoteKind, PERSONAL_LIMITS } from './types.js';
 import {
   EMPTY_CJK,
@@ -110,10 +112,11 @@ function withoutZeros(digits: string): string {
   return digits.replace(/^0+(?=\d)/, '');
 }
 
-/** Every number of `text` is in `words`. `18:00` rests on "at 18" and on "6 pm". */
-function numbersCovered(text: string, words: string): boolean {
+/** Every number of `text` is in `words` or in `more`. `18:00` rests on "at 18" and on "6 pm". */
+function numbersCovered(text: string, words: string, more: readonly string[]): boolean {
   const typed = words.normalize('NFKC');
   const known = new Set([
+    ...more,
     ...digitRuns(typed).map((run) => withoutZeros(run.digits)),
     ...numbersIn(typed).map((run) => withoutZeros(run.digits)),
     ...clockHours(typed),
@@ -146,9 +149,12 @@ function addressesIn(text: string): Set<string> {
   return found;
 }
 
-/** Every number, web address and email of `text` is in `words`. */
-export function coveredBy(text: string, words: string): boolean {
-  if (!numbersCovered(text, words)) return false;
+/**
+ * Every number, web address and email of `text` is in `words`. `more`: the numbers that count too, as they are without
+ * another list those that the words say without digits.
+ */
+export function coveredBy(text: string, words: string, more: readonly string[] = saidNumbers(words)): boolean {
+  if (!numbersCovered(text, words, more)) return false;
   const emails = emailsIn(words);
   if (!emailsIn(text).every((email) => emails.includes(email))) return false;
   const addresses = addressesIn(words);
@@ -182,6 +188,8 @@ interface NewNote<Quote = string | null> {
   kind: NoteKind;
   text: string;
   quote: Quote;
+  /** The last day of a plan, `2026-12-24`. The app worked it out from a day word, so the note may name it. */
+  lastDay?: string | null;
 }
 
 /**
@@ -191,6 +199,19 @@ interface NewNote<Quote = string | null> {
  * sentence. Null: not the user's words.
  */
 export function noteEvidence(note: NewNote, typed: readonly string[], hasRead = false): Evidence | null {
+  return withoutLong(weigh(note, typed, hasRead));
+}
+
+/** The user did say it, but in a sentence that is longer than a note, and no part of it says the same for sure. */
+export function isTooLong(note: NewNote, typed: readonly string[], hasRead: boolean): boolean {
+  return weigh(note, typed, hasRead) === 'too-long';
+}
+
+function withoutLong(found: Evidence | 'too-long' | null): Evidence | null {
+  return found === 'too-long' ? null : found;
+}
+
+function weigh(note: NewNote, typed: readonly string[], hasRead: boolean): Evidence | 'too-long' | null {
   const sources = wordsBehind(note.quote, typed);
   const all = sources.join('\n');
   if (!restsOn(note, all)) return null;
@@ -198,16 +219,18 @@ export function noteEvidence(note: NewNote, typed: readonly string[], hasRead = 
   const best = bestOf(sources, note.text);
   if (noteDoubt(note, typed) !== null) return null;
   const found = note.quote === null ? null : findWords(best, note.quote);
-  if (note.kind === 'rule') return asRule(ownSentence(best, found, note.text));
+  if (note.kind === 'rule') return inOwnWords(ownSentence(best, found, note.text));
   const typedWords = withoutAddresses(all);
-  if (hasRead && sharedWords(note.text, typedWords) < realWords(note.text).size) {
+  const told = note.lastDay ? withoutDate(note.text, note.lastDay) : note.text;
+  if (hasRead && sharedWords(told, typedWords) < realWords(told).size) {
     const last = typed.at(-1) ?? '';
     // "I sit at the window when I fly", and after a question of the agent "yes, save that".
     const isAsked = asksToRemember(best) || (isShort(last) && saysYes(last));
     const own = ownSentence(best, found, note.text);
     // "I'm 42" for "The user is 42 years old".
     const isTheirs = isAsked || isMostlyFrom(note.text, typedWords) || isMostlyFrom(own, note.text);
-    return isTheirs ? asRule(own) : null;
+    // A part of a wish can say the opposite: "ask me before you pay a bill, …, or book flights".
+    return isTheirs ? inOwnWords(note.kind === 'preference' ? own : fitting(own, note.quote)) : null;
   }
   const quotes = [ownSentence(best, found, note.text), best];
   if (found !== null) quotes.unshift(best.slice(found.start, found.end));
@@ -234,7 +257,7 @@ export function saidFor(note: Pick<NewNote, 'text' | 'quote'>, typed: readonly s
 
 /**
  * The same for a note of the memory writer, which has to bring the exact words: every number and address of the note is
- * in the quote itself.
+ * in the quote itself, or is of the last day of a plan.
  */
 export function writerEvidence(note: NewNote<string>, message: string): Evidence | null {
   const found = findWords(message, note.quote);
@@ -242,7 +265,7 @@ export function writerEvidence(note: NewNote<string>, message: string): Evidence
   const quote = message.slice(found.start, found.end);
   if (!restsOn(note, quote)) return null;
   if (doubtIn(message, note) !== null) return null;
-  if (note.kind === 'rule') return asRule(ownSentence(message, found, note.text));
+  if (note.kind === 'rule') return withoutLong(inOwnWords(ownSentence(message, found, note.text)));
   return { text: note.text.trim(), quote: clipped(quote, PERSONAL_LIMITS.quote) };
 }
 
@@ -251,7 +274,8 @@ function restsOn(note: NewNote, words: string): boolean {
   const known = realWords(words);
   const hasWord =
     note.kind === 'rule' ? [...realWords(note.text)].some((word) => known.has(word)) : sharesWord(note.text, words);
-  return hasWord && coveredBy(note.text, words);
+  const ofDate = note.lastDay ? dateNumbers(note.lastDay, note.text) : [];
+  return hasWord && coveredBy(note.text, words, [...saidNumbers(words), ...ofDate]);
 }
 
 function bestOf(sources: readonly string[], text: string): string {
@@ -334,10 +358,23 @@ function isShort(message: string): boolean {
   return wordCount(wordsOf(message)) < SHORT_MESSAGE;
 }
 
-function asRule(sentence: string): Evidence | null {
+function inOwnWords(sentence: string): Evidence | 'too-long' | null {
   const words = sentence.trim();
   if (words === '') return null;
-  return { text: clipped(words, PERSONAL_LIMITS.noteText), quote: clipped(words, PERSONAL_LIMITS.quote) };
+  if (words.length > PERSONAL_LIMITS.noteText) return 'too-long';
+  return { text: words, quote: clipped(words, PERSONAL_LIMITS.quote) };
+}
+
+/** Of a sentence that is longer than a note, the parts between its commas that `quote` is in. */
+function fitting(sentence: string, quote: string | null): string {
+  const found = sentence.length > PERSONAL_LIMITS.noteText && quote !== null ? findWords(sentence, quote) : null;
+  if (found === null) return sentence;
+  const isMark = (at: number): boolean =>
+    '，；：、'.includes(sentence[at]) || (',;:'.includes(sentence[at]) && sentence[at + 1] === ' ');
+  let { start, end } = found;
+  while (start > 0 && !isMark(start - 1)) start -= 1;
+  while (end < sentence.length && !isMark(end)) end += 1;
+  return sentence.slice(start, end).trim();
 }
 
 function clipped(text: string, max: number): string {
@@ -475,6 +512,41 @@ export function privateRefusal(why: PrivateWhy): string {
     note: "It repeats a note about the user. The user's notes never go to the web.",
   }[why];
   return `${what} Search with general words, or ask the user to type it.`;
+}
+
+/**
+ * The task of a run that reads the web, with "the user" for their name, in full or its first word. In an address the
+ * name stays, and so does one that is a common word, as "Will".
+ */
+export function withoutUserName(text: string, name: string): string {
+  const full = name.trim();
+  const forms = [full, full.split(' ')[0]].filter((form) => form !== '' && !EMPTY_WORDS.has(form.toLowerCase()));
+  return forms.reduce(withoutName, text);
+}
+
+function withoutName(text: string, name: string): string {
+  const capital = name[0].toUpperCase() + name.slice(1);
+  let out = '';
+  let from = 0;
+  for (let at = 0; at < text.length; at++) {
+    if (!(text.startsWith(name, at) || text.startsWith(capital, at)) || !isWholeName(text, at, at + name.length))
+      continue;
+    out += `${text.slice(from, at)}the user`;
+    from = at + name.length;
+    at = from - 1;
+  }
+  return out + text.slice(from);
+}
+
+const IN_ADDRESS = '/@_-=&%';
+
+function isWholeName(text: string, start: number, end: number): boolean {
+  if (isCjk(text.codePointAt(start) ?? 0)) return true;
+  const isInWord = (sign: string): boolean => wordsOf(sign).some((word) => !word.cjk);
+  const [before, after, next] = [text.slice(0, start).at(-1) ?? '', text[end] ?? '', text[end + 1] ?? ''];
+  if (isInWord(before) || isInWord(after)) return false;
+  if ([before, after].some((sign) => sign !== '' && IN_ADDRESS.includes(sign))) return false;
+  return before !== '.' && !(after === '.' && isInWord(next));
 }
 
 /** The text of an address without its escapes: `Lena%20is` and `Lena+is` are words. */

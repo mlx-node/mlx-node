@@ -47,6 +47,8 @@ export interface DirectRequestOptions {
   wantHeaders?: boolean;
   /** Without a charset in the header: the one the document names, and any encoding the platform can read. */
   sniffCharset?: boolean;
+  /** Of a body over the limit the reply has the first part, with `isCut`. Without it such a body is a failure. */
+  cut?: boolean;
   /** Aborted, the reply is `offline`. */
   signal?: AbortSignal;
 }
@@ -62,7 +64,7 @@ export interface DirectHeaders {
 }
 
 export type DirectTextReply =
-  | { kind: 'response'; status: number; text: string; contentType: string; headers?: DirectHeaders }
+  | { kind: 'response'; status: number; text: string; contentType: string; headers?: DirectHeaders; isCut?: true }
   | { kind: 'failed'; code: 'timeout' | 'offline' | 'provider-error' | 'blocked' };
 
 function ipv4Blocked(address: string): boolean {
@@ -152,6 +154,14 @@ export function publicAddress(address: string): boolean {
   return false;
 }
 
+/**
+ * What a proxy program on this computer (Surge, Clash) answers for every name: an address of 198.18.0.0/15. It looks the
+ * name up itself, so nothing here can see whether the name leads to a private address.
+ */
+export function proxyAddress(address: string): boolean {
+  return isIP(address) === 4 && (address.startsWith('198.18.') || address.startsWith('198.19.'));
+}
+
 function responseType(header: string | string[] | undefined): {
   contentType: string;
   mime: string;
@@ -238,15 +248,31 @@ function socketAddress(socket: { remoteAddress?: string }): string {
   return socket.remoteAddress ?? '';
 }
 
-async function resolvedPublicAddresses(hostname: string, lookup: DirectLookup): Promise<DirectAddress[] | null> {
+interface Resolved {
+  addresses: DirectAddress[];
+  /** The addresses are those of a proxy program. */
+  byProxy: boolean;
+}
+
+/** The addresses a socket may go to, or null. */
+async function resolvedAddresses(hostname: string, lookup: DirectLookup): Promise<Resolved | null> {
   const addresses = await lookup(hostname, { all: true, verbatim: true });
-  if (
-    addresses.length === 0 ||
-    addresses.some(({ address, family }) => family !== isIP(address) || !publicAddress(address))
-  ) {
-    return null;
-  }
-  return addresses;
+  if (addresses.length === 0 || addresses.some(({ address, family }) => family !== isIP(address))) return null;
+  const proxy = addresses.filter(({ address }) => proxyAddress(address));
+  if (proxy.length > 0) return isIP(hostname) === 0 ? { addresses: proxy, byProxy: true } : null;
+  return addresses.every(({ address }) => publicAddress(address)) ? { addresses, byProxy: false } : null;
+}
+
+/**
+ * Behind a proxy program only the certificate of the name proves that the page is not one of the local network, so such a
+ * page is read over https. Null: this address has no https form.
+ */
+function certified(url: URL): URL | null {
+  if (url.protocol === 'https:') return url;
+  if (url.port !== '') return null;
+  const secure = new URL(url);
+  secure.protocol = 'https:';
+  return secure;
 }
 
 function addressKey(address: string): string | null {
@@ -280,12 +306,12 @@ export async function nodeDirectText(request: DirectRequestOptions): Promise<Dir
       ? request.url.hostname.slice(1, -1)
       : request.url.hostname.replace(/\.$/, '');
     if (hostname === '') return { kind: 'failed', code: 'blocked' };
-    let addresses: Array<{ address: string; family: number }> | null;
+    let resolved: Resolved | null;
     let dnsTimer: NodeJS.Timeout | undefined;
     let dnsTimedOut = false;
     try {
-      addresses = await Promise.race([
-        resolvedPublicAddresses(hostname, request.lookup ?? systemLookup),
+      resolved = await Promise.race([
+        resolvedAddresses(hostname, request.lookup ?? systemLookup),
         new Promise<null>((resolve) => {
           dnsTimer = setTimeout(() => {
             dnsTimedOut = true;
@@ -293,13 +319,15 @@ export async function nodeDirectText(request: DirectRequestOptions): Promise<Dir
           }, remaining());
         }),
       ]);
-      if (addresses === null) return { kind: 'failed', code: dnsTimedOut ? 'timeout' : 'blocked' };
+      if (resolved === null) return { kind: 'failed', code: dnsTimedOut ? 'timeout' : 'blocked' };
     } catch {
       return { kind: 'failed', code: 'offline' };
     } finally {
       clearTimeout(dnsTimer);
     }
-    if (!publicAddress(addresses[0]!.address)) return { kind: 'failed', code: 'blocked' };
+    const { addresses, byProxy } = resolved;
+    const url = byProxy ? certified(request.url) : request.url;
+    if (url === null) return { kind: 'failed', code: 'blocked' };
     if (request.dialAddress !== undefined && !loopbackAddress(request.dialAddress)) {
       return { kind: 'failed', code: 'blocked' };
     }
@@ -321,24 +349,26 @@ export async function nodeDirectText(request: DirectRequestOptions): Promise<Dir
       const pinnedLookup: RequestOptions['lookup'] = (_host, options, callback) => {
         const pinned =
           request.dialAddress === undefined
-            ? addresses!
+            ? addresses
             : [{ address: request.dialAddress, family: isIP(request.dialAddress) }];
         if (typeof options === 'object' && options.all === true) callback(null, pinned);
         else callback(null, pinned[0]!.address, pinned[0]!.family);
       };
       const options: HttpsRequestOptions = {
-        protocol: request.url.protocol,
+        protocol: url.protocol,
         hostname,
-        port: portOf(request.url),
+        port: portOf(url),
         method: 'GET',
-        path: `${request.url.pathname}${request.url.search}`,
+        path: `${url.pathname}${url.search}`,
         agent: false,
         headers: requestHeaders(request),
         lookup: pinnedLookup,
         servername: hostname,
+        // Nothing else proves the page here, so no setting of the environment may switch the check off.
+        ...(byProxy ? { rejectUnauthorized: true } : {}),
       };
       try {
-        req = (request.url.protocol === 'https:' ? httpsRequest : httpRequest)(options);
+        req = (url.protocol === 'https:' ? httpsRequest : httpRequest)(options);
       } catch {
         resolve({ kind: 'failed', code: 'offline' });
         return;
@@ -355,7 +385,7 @@ export async function nodeDirectText(request: DirectRequestOptions): Promise<Dir
             remote === '' ||
             (request.dialAddress !== undefined
               ? sameAddress(remote, request.dialAddress)
-              : addresses!.some(({ address }) => sameAddress(remote, address)) && publicAddress(remote));
+              : addresses.some(({ address }) => sameAddress(remote, address)) && (byProxy || publicAddress(remote)));
           if (!valid) finish({ kind: 'failed', code: 'blocked' });
         };
         verifyPeer();
@@ -379,31 +409,33 @@ export async function nodeDirectText(request: DirectRequestOptions): Promise<Dir
           return;
         }
         const declared = Number(response.headers['content-length']);
-        if (Number.isFinite(declared) && declared > BODY_LIMIT) {
+        if (request.cut !== true && Number.isFinite(declared) && declared > BODY_LIMIT) {
           finish({ kind: 'failed', code: 'provider-error' });
           return;
         }
         const chunks: Buffer[] = [];
         let size = 0;
-        response.on('data', (chunk: Buffer | string) => {
-          const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          size += data.byteLength;
-          if (size > BODY_LIMIT) {
-            finish({ kind: 'failed', code: 'provider-error' });
-            return;
-          }
-          chunks.push(data);
-        });
-        response.on('end', () => {
+        const read = (isCut: boolean): void =>
           finish({
             kind: 'response',
             status,
             text:
-              status >= 200 && status < 300 ? bodyText(Buffer.concat(chunks, size), type, request.sniffCharset) : '',
+              status >= 200 && status < 300
+                ? bodyText(Buffer.concat(chunks, Math.min(size, BODY_LIMIT)), type, request.sniffCharset)
+                : '',
             contentType: type.contentType,
+            ...(isCut ? { isCut } : {}),
             ...more,
           });
+        response.on('data', (chunk: Buffer | string) => {
+          const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          size += data.byteLength;
+          chunks.push(data);
+          if (size <= BODY_LIMIT) return;
+          if (request.cut === true) read(true);
+          else finish({ kind: 'failed', code: 'provider-error' });
         });
+        response.on('end', () => read(false));
         response.on('aborted', () => finish({ kind: 'failed', code: timedOut ? 'timeout' : 'offline' }));
         response.on('error', () => finish({ kind: 'failed', code: timedOut ? 'timeout' : 'offline' }));
       });
@@ -464,11 +496,11 @@ export async function fetchDirectText(
         const { done, value } = await reader.read();
         if (done) break;
         size += value.byteLength;
-        if (size > BODY_LIMIT) {
-          await reader.cancel().catch(() => {});
-          return { kind: 'failed', code: 'provider-error' };
-        }
         parts.push(value);
+        if (size <= BODY_LIMIT) continue;
+        await reader.cancel().catch(() => {});
+        if (request.cut !== true) return { kind: 'failed', code: 'provider-error' };
+        break;
       }
     } catch {
       return { kind: 'failed', code: timedOut ? 'timeout' : 'offline' };
@@ -478,9 +510,10 @@ export async function fetchDirectText(
       status: response.status,
       text:
         response.status >= 200 && response.status < 300
-          ? bodyText(Buffer.concat(parts, size), type, request.sniffCharset)
+          ? bodyText(Buffer.concat(parts, Math.min(size, BODY_LIMIT)), type, request.sniffCharset)
           : '',
       contentType: type.contentType,
+      ...(size > BODY_LIMIT ? { isCut: true } : {}),
       ...more,
     };
   } catch {

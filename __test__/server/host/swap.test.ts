@@ -37,6 +37,9 @@ interface FakeRegistry {
   settleModelDisposals: ReturnType<typeof vi.fn<() => Promise<void>>>;
   servedContext: () => undefined;
   reasoningEfforts: () => undefined;
+  /** Not 0: a request runs on the loaded model. */
+  dispatchLeaseCount: number;
+  persistRetainCount: number;
 }
 
 function fakeRegistry(): FakeRegistry {
@@ -60,6 +63,8 @@ function fakeRegistry(): FakeRegistry {
     settleModelDisposals: vi.fn(async () => undefined),
     servedContext: () => undefined,
     reasoningEfforts: () => undefined,
+    dispatchLeaseCount: 0,
+    persistRetainCount: 0,
   };
 }
 
@@ -182,7 +187,8 @@ describe('makeSwapController', () => {
     expect(events).toEqual(['load:/fake/a', 'dispose:a:start', 'dispose:a:end', 'load:/fake/b']);
   });
 
-  it('disposes an aliased resident after re-pointing its aliases', async () => {
+  // Mutation: the aliases of an idle old model stay bound through the load -> `load:/fake/b` comes first -> red.
+  it('disposes an idle aliased resident before the next one loads', async () => {
     const registry = new ModelRegistry();
     const events: string[] = [];
     const a = { dispose: vi.fn(async () => void events.push('dispose:a')) };
@@ -197,8 +203,9 @@ describe('makeSwapController', () => {
     await ctrl.resolveModel('claude-haiku-x');
     await ctrl.resolveModel('b');
 
-    expect(events).toEqual(['load:/fake/a', 'load:/fake/b', 'dispose:a']);
+    expect(events).toEqual(['load:/fake/a', 'dispose:a', 'load:/fake/b']);
     expect(a.dispose).toHaveBeenCalledTimes(1);
+    expect(registry.getAny('claude-haiku-x')).toBe(registry.getAny('b'));
   });
 
   it('deduplicates concurrent calls targeting the same name', async () => {
@@ -274,7 +281,7 @@ describe('makeSwapController', () => {
     expect(aliasRegister?.[1]).toEqual({ marker: '/fake/b' });
   });
 
-  it('carries aliases across a resident swap instead of unregistering them', async () => {
+  it('carries aliases across a swap of a busy resident instead of unregistering them', async () => {
     // Regression: previously we unregistered all aliases before loading
     // the new resident, which raced with any in-flight messages.ts
     // request whose `resolveModel` had just returned but hadn't yet
@@ -289,6 +296,7 @@ describe('makeSwapController', () => {
 
     await ctrl.resolveModel('a');
     await ctrl.resolveModel('claude-haiku-4-5-20251001');
+    reg.dispatchLeaseCount = 1;
     await ctrl.resolveModel('b');
 
     // Only the old resident's NAME is unregistered; the alias is re-pointed.
@@ -351,10 +359,8 @@ describe('makeSwapController', () => {
 
     // 2) Start a swap to b — DO NOT await; b is mid-load.
     const pB = ctrl.resolveModel('b');
-    // Let the .then() body run up to the loader await.
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(pending).toHaveLength(2);
+    // Let the .then() body run up to the loader await, past its yield.
+    await vi.waitFor(() => expect(pending).toHaveLength(2));
     expect(pending[1].path).toBe('/fake/b');
 
     // 3) Concurrently fire an alias request while b is still loading.
@@ -385,7 +391,7 @@ describe('makeSwapController', () => {
     expect(reg.register.mock.calls.filter((c) => c[0] === 'a')).toHaveLength(1);
   });
 
-  it('restores alias state when a swap load fails so a later swap can re-point them', async () => {
+  it('restores the aliases of a busy resident when a swap load fails so a later swap can re-point them', async () => {
     // Regression: previously, when `loadModelFn` threw mid-swap, we had
     // already done `aliases.clear()` + `registry.unregister(oldResident)`.
     // The controller forgot the alias names while the registry's alias
@@ -417,6 +423,7 @@ describe('makeSwapController', () => {
     expect(probe('claude-haiku-x')).toBe(aInstance);
 
     // 2) Attempt a swap to `b` and have it FAIL during load.
+    reg.dispatchLeaseCount = 1;
     shouldFail = true;
     await expect(ctrl.resolveModel('b')).rejects.toThrow(/refusing to load/);
 
@@ -818,7 +825,7 @@ describe('bindLoadedAlias', () => {
   });
 });
 
-describe('makeSwapController, a target that loads alone', () => {
+describe('makeSwapController, an old model with an alias', () => {
   interface Stub {
     path: string;
     disposed: boolean;
@@ -843,13 +850,12 @@ describe('makeSwapController, a target that loads alone', () => {
     return model;
   }
 
-  /** `old` then `flash` (which loads alone) with the alias `mlx-local` bound on `old`. */
-  async function setup(opts: { fail?: (path: string) => boolean; alone?: (name: string) => boolean } = {}) {
+  /** `old` is loaded, with the alias `mlx-local` bound on it. */
+  async function setup(opts: { fail?: (path: string) => boolean } = {}) {
     const registry = new ModelRegistry();
     const events: string[] = [];
     const models = new Map<string, Stub>();
     const seen: Array<{ path: string; local: unknown; old: unknown }> = [];
-    const asked: string[] = [];
     const loader = vi.fn(async (path: string) => {
       seen.push({ path, local: registry.getAny('mlx-local'), old: registry.getAny('old') });
       events.push(`load ${path}`);
@@ -858,22 +864,12 @@ describe('makeSwapController, a target that loads alone', () => {
       models.set(path, model);
       return model as unknown as LoadableModel;
     });
-    const ctrl = makeSwapController(
-      discovered(['flash', 'old', 'other']),
-      registry,
-      loader,
-      'old',
-      undefined,
-      (entry) => {
-        asked.push(entry.name);
-        return (opts.alone ?? ((name) => name === 'flash'))(entry.name);
-      },
-    );
+    const ctrl = makeSwapController(discovered(['flash', 'old']), registry, loader, 'old');
     await ctrl.resolveModel('old');
     await ctrl.resolveModel('mlx-local');
     seen.length = 0;
     events.length = 0;
-    return { registry, events, models, seen, asked, loader, ctrl, old: models.get('/fake/old')! };
+    return { registry, events, models, seen, loader, ctrl, old: models.get('/fake/old')! };
   }
 
   // MUTATION: skip the wait for `settleModelDisposals` -> the loader runs before the dispose resolved -> red.
@@ -969,25 +965,14 @@ describe('makeSwapController, a target that loads alone', () => {
     },
   );
 
-  // MUTATION: the predicate is taken as always true -> the loader sees the alias gone -> red.
-  it('keeps the aliases on the old model until a target that does not load alone has loaded, then disposes it', async () => {
-    const { events, models, seen, ctrl, old, registry } = await setup();
-    await ctrl.resolveModel('other');
-    expect(seen).toEqual([{ path: '/fake/other', local: old, old: undefined }]);
-    expect(events).toEqual(['load /fake/other', 'dispose /fake/old', 'disposed /fake/old']);
-    expect(registry.getAny('mlx-local')).toBe(models.get('/fake/other'));
-  });
-
-  it('asks nothing and disposes nothing on a first load or a load of the same model', async () => {
-    const { events, asked, ctrl, registry, old } = await setup();
-    expect(asked).toEqual([]);
+  it('disposes nothing on a first load or a load of the same model', async () => {
+    const { events, ctrl, registry, old } = await setup();
     await ctrl.resolveModel('old');
     expect(events).toEqual([]);
     expect(old.disposed).toBe(false);
     await ctrl.releaseAll!();
     events.length = 0;
     await ctrl.resolveModel('mlx-local');
-    expect(asked).toEqual([]);
     expect(events).toEqual(['load /fake/old']);
     expect(registry.getAny('mlx-local')).toBe(registry.getAny('old'));
   });
@@ -998,7 +983,7 @@ describe('makeSwapController, a target that loads alone', () => {
   });
 });
 
-describe('makeSwapController, a request resolved just before a switch to a target that loads alone', () => {
+describe('makeSwapController, a request resolved just before a switch', () => {
   interface Stub {
     path: string;
     disposed: boolean;
@@ -1030,14 +1015,7 @@ describe('makeSwapController, a request resolved just before a switch to a targe
       models.set(path, model);
       return model as unknown as LoadableModel;
     });
-    const ctrl = makeSwapController(
-      discovered(['flash', 'old']),
-      registry,
-      loader,
-      'old',
-      undefined,
-      (entry) => entry.name === 'flash',
-    );
+    const ctrl = makeSwapController(discovered(['flash', 'old']), registry, loader, 'old');
     if (!cold) {
       await ctrl.resolveModel('old');
       await ctrl.resolveModel('mlx-local');
@@ -1257,10 +1235,11 @@ describe('makeSwapController setModels', () => {
     expect([answers(HAIKU), loaded]).toEqual(['a', ['b', 'a']]);
   });
 
-  it('a failed load puts the old model back, also when it left the list meanwhile', async () => {
+  it('a failed load puts a busy old model back, also when it left the list meanwhile', async () => {
     const { ctrl, registry, hold, waits, answers } = gated(discovered(['a', 'broken']), 'a');
     await ctrl.resolveModel('a');
     await ctrl.resolveModel(HAIKU);
+    expect(registry.acquireDispatchLease(HAIKU)).toBeDefined();
     hold.add('broken');
     const load = ctrl.resolveModel('broken');
     await vi.waitFor(() => expect(waits.has('broken')).toBe(true));

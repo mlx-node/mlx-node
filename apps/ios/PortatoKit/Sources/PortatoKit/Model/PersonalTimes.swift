@@ -5,14 +5,14 @@ public struct PersonalTimes: Sendable {
   /// The zone of the computer; nil from an older one, which does not say it.
   public var zone: TimeZone?
   public var now: Date
-  /// This phone's.
-  public var calendar: Calendar
+  /// This phone's, with the dates of the computer.
+  public private(set) var calendar: Calendar
   public var locale: Locale
 
   public init(
     zone: TimeZone? = nil, now: Date = .now, calendar: Calendar = .current, locale: Locale = .autoupdatingCurrent
   ) {
-    (self.zone, self.now, self.calendar, self.locale) = (zone, now, calendar, locale)
+    (self.zone, self.now, self.calendar, self.locale) = (zone, now, calendar.gregorian, locale)
   }
 
   private func style(_ time: Date.FormatStyle.TimeStyle? = nil) -> Date.FormatStyle {
@@ -79,13 +79,88 @@ public struct PersonalTimes: Sendable {
   /// `Paused until Friday 16:00 (10:00 here)`. Nil: until the person resumes it.
   public func paused(until date: Date?) -> String { date.map { "Paused until \(planned($0))" } ?? "Paused" }
 
-  /// When a job that is on comes next. The plan of one that comes once says its time already, on the clock of the
-  /// computer. A look takes a moment, and the list has its end within a minute.
+  /// When a job that is on comes next. The plan of one that comes once says its time already. A look takes a moment,
+  /// and the list has its end within a minute.
   public func next(_ job: PersonalJob) -> String? {
     guard job.state == .on, let next = job.nextAt else { return nil }
     let late = now.timeIntervalSince(next)
     if late >= 0 { return job.kind == .monitor && late < 120 ? "Next: in 1 min" : "Due now" }
-    if case .once = job.input.plan { return here(next) }
+    if case .once = job.input.plan { return nil }
     return "Next: \(planned(next))"
+  }
+
+  // MARK: Plans
+
+  /// When a job comes, in words. A task that waits for the person starts with the press, once its time has come.
+  public func when(_ job: PersonalJob) -> String {
+    let isWaiting = job.state == .draft || job.wasNeverOn
+    if job.kind == .task, isWaiting, case .once(let at) = job.input.plan, at <= now { return "At once" }
+    return words(job.input.plan)
+  }
+
+  public func when(_ change: PersonalJob.Proposal) -> String { change.when ?? words(change.input.plan) }
+
+  /// `Weekdays at 16:00`, `Every hour`, `Tomorrow at 17:00 (11:00 here)`: the sentences of `planWords` in
+  /// `packages/dashboard/src/personal/plan.ts`, with the days and the clock in the form of this phone.
+  public func words(_ plan: JobPlan) -> String {
+    switch plan {
+    case .once(let at):
+      let there = there(at) ?? self
+      let words = "\(Self.capital(there.day(at))) at \(there.clock(at))"
+      return here(at).map { "\(words) (\($0))" } ?? words
+    case .every(let minutes): return "Every \(Self.duration(minutes))"
+    case .week(let days, let time, let every, _): return "\(week(days, isSecond: every == 2)) at \(wall(time))"
+    case .month(let day, let time):
+      return "\(day == 31 ? "On the last day of each month" : "Monthly on the \(Self.ordinal(day))") at \(wall(time))"
+    case .year(let month, let day, let time):
+      // A year with a 29 February.
+      let date = onWall.calendar.date(from: DateComponents(year: 2028, month: month, day: day))
+      let name = date.map { $0.formatted(onWall.style().day().month(.wide)) } ?? "\(day)/\(month)"
+      return "Every year on \(name) at \(wall(time))"
+    }
+  }
+
+  /// For a date or a clock time that is no moment: no summer time moves it.
+  private var onWall: PersonalTimes {
+    var wall = self
+    (wall.calendar.timeZone, wall.calendar.locale) = (.gmt, locale)
+    return wall
+  }
+
+  /// `HH:MM` of a plan.
+  private func wall(_ time: String) -> String {
+    PlanEdit.minutes(time).map { onWall.clock(Date(timeIntervalSince1970: Double($0) * 60)) } ?? time
+  }
+
+  private func week(_ given: [Weekday], isSecond: Bool) -> String {
+    let days = Weekday.allCases.filter(given.contains), symbols = onWall.calendar.standaloneWeekdaySymbols
+    let names = days.map { symbols[$0.calendarNumber - 1] }
+    let group: String? =
+      switch Set(days) {
+      case Set(Weekday.allCases): "every day"
+      case Weekday.working: "weekdays"
+      case [.sat, .sun]: "weekends"
+      default: nil
+      }
+    let list = names.count < 2 ? names.joined() : "\(names.dropLast().joined(separator: ", ")) and \(names.last ?? "")"
+    if isSecond {
+      if let group { return "Every second week, \(group)" }
+      return names.count == 1 ? "Every second \(list)" : "Every second week on \(list)"
+    }
+    return group.map(Self.capital) ?? "Every \(list)"
+  }
+
+  private static func capital(_ text: String) -> String { text.prefix(1).uppercased() + text.dropFirst() }
+
+  private static func ordinal(_ number: Int) -> String {
+    let isTeen = (11...13).contains(number % 100)
+    return "\(number)\(isTeen ? "th" : [1: "st", 2: "nd", 3: "rd"][number % 10] ?? "th")"
+  }
+
+  /// What stands after "every": `90 minutes`, `2 hours`, `day`.
+  private static func duration(_ minutes: Int) -> String {
+    let units = [(10_080, "week"), (1_440, "day"), (60, "hour"), (1, "minute")]
+    let (size, unit) = units.first { minutes % $0.0 == 0 } ?? (1, "minute")
+    return minutes == size ? unit : "\(minutes / size) \(unit)s"
   }
 }

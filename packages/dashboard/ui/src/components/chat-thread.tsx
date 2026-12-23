@@ -106,13 +106,14 @@ import {
   subagentAllowedText,
   subagentDeniedText,
 } from '../lib/permission-text';
-import { personalCallOf } from '../lib/personal/tools';
+import { idleRefusals, personalCallOf } from '../lib/personal/tools';
 import { countWords, runCounts, type RunsAt, runsAt, startedPdfs } from '../lib/run-view';
 import { wakeTitle } from '../lib/sessions';
 import { leaveEnd } from '../lib/stick-to-bottom';
 import type { TranscriptEntry, TurnMetric } from '../lib/types';
 import type { UiEntries, UiEntryState } from '../lib/ui-store';
 import {
+  appRefused,
   conversationHosts,
   matchCitations,
   providerName,
@@ -971,7 +972,7 @@ interface ToolRowProps {
   live: boolean;
   folder: string | null;
   tempRoot: string | null;
-  /** Why the app refused this call; null for any call but the turn's refused one. */
+  /** Why the app refused this call: the call that ended the turn, or one that a rule of Personal stopped. Else null. */
   refusal: Refusal | null;
   /** The user did not allow this web or browser call on its card. */
   notAllowed: boolean;
@@ -1125,7 +1126,7 @@ const ToolRunGroup = memo(
     live: boolean;
     active: boolean;
   }): ReactElement {
-    const failed = rows.filter((row) => row.entry.status === 'failed').length;
+    const failed = rows.filter((row) => row.entry.status === 'failed' && row.refusal !== 'app').length;
     const busy = live ? rows.filter((row) => row.entry.status === 'in_progress').length : 0;
     const asking = rows.some((row) => row.asking);
     const target = useContext(JumpContext).target;
@@ -1493,10 +1494,11 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
   const folds = useMemo(() => pictureFolds(turn.entries, turn.start), [turn.entries, turn.start]);
   const loginEnds = useContext(LoginEndsContext);
   const logins = useMemo(() => loginThread(turn.entries, loginEnds), [turn.entries, loginEnds]);
+  const idle = useMemo(() => (mode === 'personal' ? idleRefusals(turn.entries) : null), [mode, turn.entries]);
   // Each drawn entry with its index in the conversation's entries.
   const all: Array<{ entry: TranscriptEntry; at: number }> = [];
   turn.entries.forEach((entry, k) => {
-    if (entry.kind === 'tool' && logins.merged.has(entry)) return;
+    if (entry.kind === 'tool' && (logins.merged.has(entry) || idle?.has(entry) === true)) return;
     if (isDrawn(entry, turn.start + k, mode, places)) all.push({ entry, at: turn.start + k });
   });
   let cut = all.length;
@@ -1551,7 +1553,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
     live: running,
     folder: props.folder,
     tempRoot: props.tempRoot,
-    refusal: tool === refused?.entry ? refused.refusal : null,
+    refusal: tool === refused?.entry ? refused.refusal : mode === 'personal' && appRefused(tool) ? 'app' : null,
     notAllowed: notAllowed.has(tool) || browserDenied.has(tool),
     lastBrowser: tool === lastBrowser,
     allowed: props.turnMarks?.allowed.get(tool.id),

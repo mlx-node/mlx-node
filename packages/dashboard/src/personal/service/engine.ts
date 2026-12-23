@@ -126,6 +126,6 @@ export class EngineDesk {
 
   /** The user's work has ended: what waits for it may start. */
   freed(): void {
-    if (this.core.isAtWork && !this.isThreadBusy()) this.core.room?.runner.pump();
+    if (this.core.isAtWork && !this.isThreadBusy()) this.core.room?.runner.freed();
   }
 }

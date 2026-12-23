@@ -43,7 +43,7 @@ struct RunPage: View {
   @ViewBuilder private func content(_ run: PersonalRun, _ output: RunDetail.Output?) -> some View {
     VStack(alignment: .leading, spacing: 4) {
       Text(PlainText.words(run.title)).font(.display(.title3)).displayTracking(19).accessibilityAddTraits(.isHeader)
-      Text("\(PersonalWords.name(run)) · \(PersonalWords.time(run.at))").font(.ui(.subheadline))
+      Text("\(PersonalWords.name(run)) · \(PersonalWords.line(PersonalWords.time(run.at)))").font(.ui(.subheadline))
         .foregroundStyle(Theme.secondary)
       if !run.why.isEmpty { Text(PlainText.words(run.why)).font(.ui(.subheadline)).foregroundStyle(Theme.secondary) }
     }

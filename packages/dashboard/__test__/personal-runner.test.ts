@@ -1,8 +1,8 @@
-import { describe, expect, test } from 'vite-plus/test';
+import { afterEach, describe, expect, test, vi } from 'vite-plus/test';
 
 import type { NewJob, PersonalStore } from '../src/personal/ports.js';
 import { momentAt } from '../src/personal/zone-time.js';
-import { news, personalParts, put, settle, told, type Parts } from './helpers/personal-fakes.js';
+import { FREE, news, personalParts, put, settle, told, type Parts } from './helpers/personal-fakes.js';
 import { DAY, HOUR, MINUTE, monitor, newJob, newNote, START } from './helpers/personal-store.js';
 
 const at = (text: string): number => momentAt(text.slice(0, 10), text.slice(11), 'Europe/Berlin');
@@ -63,7 +63,7 @@ describe('what a run is given', () => {
     });
     const { input } = parts.host.last;
     expect(input.prompt).not.toContain('IGNORE');
-    expect(input).toMatchObject({ web: true, maxTurns: 12, maxMs: 5 * MINUTE });
+    expect(input).toMatchObject({ web: true, maxTurns: 12, maxMs: 15 * MINUTE });
     expect(input.addresses).toEqual(['https://shop.example/5090', 'https://shop.example/deal']);
     expect(parts.runner.jobData('r_99', 1)).toBeNull();
     const data = parts.runner.jobData(input.runId, 1);
@@ -129,6 +129,27 @@ describe('the end of a run', () => {
     expect(parts.runner.running()).toBeNull();
   });
 
+  test('when the model names no source, the message has the pages that the run read', async () => {
+    const page = (n: number) => ({ title: `Page ${n}`, url: `https://p${n}.example/` });
+    const pages = [1, 2, 3, 4, 5].map(page);
+    const opened = [page(5), page(2), page(3), page(4)];
+    const parts = await personalParts({}, (store) => {
+      store.addJob(task());
+      store.addJob(newJob({ nextAt: START, reads: 'web' }));
+      store.addJob(newJob({ nextAt: START, reads: 'web' }));
+      store.addJob(newJob({ nextAt: START, reads: 'web' }));
+    });
+    await parts.host.last.end({ value: null, text: 'Take the first one.', pages, opened });
+    expect(lastMessage(parts)?.sources).toEqual([page(5), page(2), page(3)]);
+    await parts.host.last.end({ value: told('News.', { sources: [page(1).url] }), pages, opened });
+    expect(lastMessage(parts)?.sources).toEqual([page(1)]);
+    // What a search only listed is no source.
+    await parts.host.last.end({ value: told('More news.'), pages });
+    expect(lastMessage(parts)?.sources).toEqual([]);
+    await parts.host.last.end({ value: { result: 'silent', reason: 'Nothing' }, pages, opened });
+    expect(parts.store.runsOf('j_4', 1)[0]?.sources).toEqual(pages);
+  });
+
   test('a task without a value tells its last text; a run with something to decide has failed', async () => {
     const parts = await personalParts({}, (store) => {
       store.addJob(task());
@@ -176,7 +197,7 @@ describe('the end of a run', () => {
     expect(parts.store.runsOf('j_1', 1)[0]).toMatchObject({ result: 'failed', why: 'It took too many steps.' });
     expect(parts.store.runsOf('j_2', 1)[0]).toMatchObject({
       result: 'failed',
-      why: 'It took longer than 5 minutes.',
+      why: 'It took longer than 15 minutes.',
     });
     expect(parts.store.messages({ limit: 9 })).toHaveLength(0);
     // A whole value in it is no half of one.
@@ -382,6 +403,31 @@ test('a run says what it does by the names of its tools, with their server or wi
   ]);
 });
 
+test('before its first tool call a run says that it loads the model, works, and writes', async () => {
+  const parts = await personalParts();
+  parts.gate.now = { ...FREE, loads: true };
+  parts.store.addJob(task());
+  await parts.after(20_000);
+  const step = (): string | undefined => parts.runner.running()?.step;
+  const { input } = parts.host.last;
+  expect(step()).toBe('Loads the model');
+  input.onPrompt();
+  expect(step()).toBe('Works');
+  input.onText();
+  expect(step()).toBe('Writes');
+  input.onStep('web_search');
+  // Words between two calls, and the second question, do not take the step away.
+  input.onText();
+  input.onPrompt();
+  expect(step()).toBe('Searches the web');
+  await parts.host.last.end({ value: told('Done.') });
+
+  parts.gate.now = FREE;
+  parts.store.addJob(task({ nextAt: parts.clock.now }));
+  await parts.after(20_000);
+  expect(step()).toBe('Starts');
+});
+
 describe('who is next', () => {
   test('one at a time: a task first, then Run now, then the oldest', async () => {
     const parts = await personalParts();
@@ -395,7 +441,7 @@ describe('who is next', () => {
     expect(parts.host.runs).toHaveLength(0);
     expect(parts.runner.waiting()).toEqual({ count: 3, why: 'busy' });
     expect(parts.runner.waitReason('j_1')).toBe('busy');
-    parts.gate.now = { free: true, modelId: 'model-1' };
+    parts.gate.now = FREE;
     const order: string[] = [];
     for (let i = 0; i < 3; i++) {
       await parts.after(20_000);
@@ -477,7 +523,7 @@ describe('who is next', () => {
       await settle();
       expect(parts.runner.running()).toBeNull();
       expect(parts.store.openRuns()).toMatchObject([{ state: 'waiting', sessionId: null }]);
-      parts.gate.now = { free: true, modelId: 'model-1' };
+      parts.gate.now = FREE;
       await parts.after(20_000);
     }
     await parts.host.last.end({ value: told('Done.') });
@@ -503,7 +549,7 @@ describe('who is next', () => {
     const [run] = parts.store.openRuns();
     parts.store.patchJob('j_1', { state: 'paused' });
     parts.runner.dropJob('j_1');
-    parts.gate.now = { free: true, modelId: 'model-1' };
+    parts.gate.now = FREE;
     await parts.after(20_000);
     expect(parts.host.runs).toHaveLength(0);
     expect(parts.store.run(run!.id)).toMatchObject({ result: 'cancelled', why: 'It was stopped.' });
@@ -536,7 +582,7 @@ describe('who is next', () => {
   test('Stop during the question whether it may start', async () => {
     let free: (() => void) | undefined;
     const parts = await personalParts({}, (store) => store.addJob(task()), {
-      mayRun: () => new Promise((resolve) => (free = () => resolve({ free: true, modelId: 'm' }))),
+      mayRun: () => new Promise((resolve) => (free = () => resolve(FREE))),
     });
     parts.runner.stopRun(parts.store.openRuns()[0]!.id);
     free!();
@@ -557,6 +603,92 @@ describe('who is next', () => {
     expect(parts.host.runs).toHaveLength(4);
     expect(lastMessage(parts)?.text).toBe('This did not work. The agent could not start.');
     expect(parts.store.openRuns()).toEqual([]);
+  });
+
+  test('a run that waits for its next try says so, also beside a run at work, and not in a pause', async () => {
+    const parts = await personalParts();
+    parts.host.refuses = true;
+    parts.store.addJob(newJob({ nextAt: START }));
+    await parts.after(20_000);
+    expect(parts.runner.waiting()).toEqual({ count: 1, why: 'retry' });
+    expect(parts.runner.waitReason('j_1')).toBe('retry');
+    parts.isPaused = true;
+    expect(parts.runner.waiting()).toBeNull();
+    expect(parts.runner.waitReason('j_1')).toBeNull();
+    parts.isPaused = false;
+    // Another one waits for the engine: that is the reason of the line, and each row has its own.
+    parts.gate.now = { free: false, why: 'busy' };
+    parts.store.addJob(task({ nextAt: parts.clock.now }));
+    await parts.after(20_000);
+    expect(parts.runner.waiting()).toEqual({ count: 2, why: 'busy' });
+    expect([parts.runner.waitReason('j_1'), parts.runner.waitReason('j_2')]).toEqual(['retry', 'busy']);
+    parts.gate.now = FREE;
+    parts.host.refuses = false;
+    await parts.after(20_000);
+    await parts.host.last.end({ value: told('Done.') });
+    await parts.after(MINUTE);
+    expect(parts.runner.running()?.kind).toBe('routine');
+    expect(parts.runner.waitReason('j_1')).toBeNull();
+  });
+
+  test.each([
+    ['model-load-failed', 'The model did not load.'],
+    ['model-unavailable', 'The model is not there any more.'],
+    ['inference-stopped', 'The engine was off.'],
+    ['no-web', 'Web search was not ready.'],
+    ['agent-crashed', 'The agent could not start.'],
+  ])('after the last try it says what did not start: %s', async (code, words) => {
+    const parts = await personalParts();
+    parts.host.refuses = true;
+    parts.host.startError = code;
+    parts.store.addJob(task());
+    await parts.after(20_000);
+    for (const wait of [MINUTE, 5 * MINUTE, 15 * MINUTE]) await parts.after(wait);
+    expect(lastMessage(parts)?.text).toBe(`This did not work. ${words}`);
+  });
+
+  describe('when the engine is busy', () => {
+    afterEach(() => void vi.useRealTimers());
+
+    test('it looks again every two seconds for half a minute, and again once the user is done', async () => {
+      const parts = await personalParts();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const wait = async (seconds: number): Promise<number> => {
+        const before = parts.gate.asked.length;
+        for (let i = 0; i < seconds; i++) {
+          vi.advanceTimersByTime(1_000);
+          await settle();
+        }
+        return parts.gate.asked.length - before;
+      };
+      parts.gate.now = { free: false, why: 'busy' };
+      parts.store.addJob(task());
+      await parts.after(20_000);
+      expect(await wait(10)).toBe(5);
+      expect(await wait(60)).toBe(10);
+      expect(vi.getTimerCount()).toBe(0);
+      // The answer of the user ended, and the hold after their last key is not over yet.
+      parts.runner.freed();
+      await settle();
+      expect(await wait(4)).toBe(2);
+      parts.gate.now = FREE;
+      await wait(2);
+      expect(parts.runner.running()?.kind).toBe('task');
+    });
+
+    test('it asks no more after a quit, and does not ask for what only a longer wait ends', async () => {
+      const parts = await personalParts();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      parts.gate.now = { free: false, why: 'battery' };
+      parts.store.addJob(task());
+      await parts.after(20_000);
+      expect(vi.getTimerCount()).toBe(0);
+      parts.gate.now = { free: false, why: 'busy' };
+      await parts.after(20_000);
+      expect(vi.getTimerCount()).toBe(1);
+      await parts.runner.close();
+      expect(vi.getTimerCount()).toBe(0);
+    });
   });
 });
 
@@ -669,7 +801,7 @@ describe('monitors', () => {
     expect(parts.store.openRuns()).toEqual([]);
     expect(parts.store.run(run!.id)).toMatchObject({ result: 'quiet' });
     // The same change a day later is a change again.
-    parts.gate.now = { free: true, modelId: 'model-1' };
+    parts.gate.now = FREE;
     parts.checker.answer = () => ({ type: 'news', seen: 'three', news: news('three') });
     await parts.after(HOUR);
     parts.runner.jobData(parts.host.last.input.runId, 1);
@@ -702,7 +834,7 @@ describe('monitors', () => {
     };
     const tells = async (parts: Parts): Promise<void> => {
       const before = parts.store.messages({ limit: 99 }).length;
-      parts.gate.now = { free: true, modelId: 'model-1' };
+      parts.gate.now = FREE;
       parts.host.refuses = false;
       await parts.after(HOUR);
       parts.runner.jobData(parts.host.last.input.runId, 1);

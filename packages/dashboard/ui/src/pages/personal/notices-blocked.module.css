@@ -1,0 +1,22 @@
+/* A strip under the tab row, there however far the user scrolled: the thread opens at its end. */
+.strip {
+  position: sticky;
+  z-index: 3;
+  top: var(--chat-bar-height);
+  display: grid;
+  height: 3.25rem;
+  box-sizing: border-box;
+  align-content: center;
+  padding: 0 var(--space-3);
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+
+/* What the tabs hang under the tab row then hangs under the strip. */
+:has(> .strip) {
+  --tab-row-height: var(--chat-bar-height);
+}
+
+.strip ~ * {
+  --chat-bar-height: calc(var(--tab-row-height) + 3.25rem);
+}

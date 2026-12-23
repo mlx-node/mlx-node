@@ -52,6 +52,13 @@ describe('line 1: what the user asked for by hand', () => {
     }
   });
 
+  test('a run with only a question has no other words', () => {
+    const asks = { message: '', question: 'Which size?' };
+    expect(gate({ byHand: true }, asks)).toMatchObject({ to: 'message', text: '' });
+    const ended = gate({ byHand: true, stopWhen: 'the user chose' }, { ...asks, stop: true });
+    expect(ended).toMatchObject({ text: 'This is what you waited for, so it stops now.' });
+  });
+
   test('they also tell that there is nothing, and what they told before', () => {
     expect(gate({ byHand: true }, { result: 'silent', message: '', reason: 'No change' })).toMatchObject({
       to: 'message',

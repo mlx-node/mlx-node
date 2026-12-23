@@ -3,7 +3,7 @@ import { describe, expect, test, vi } from 'vite-plus/test';
 import type { NewJob } from '../src/personal/ports.js';
 import type { Plan } from '../src/personal/types.js';
 import { momentAt, momentLabel } from '../src/personal/zone-time.js';
-import { news, personalParts, put, settle, told, type Parts } from './helpers/personal-fakes.js';
+import { FREE, news, personalParts, put, settle, told, type Parts } from './helpers/personal-fakes.js';
 import { DAY, HOUR, MINUTE, monitor, newJob, newMessage, START } from './helpers/personal-store.js';
 
 const zone = 'Europe/Berlin';
@@ -20,6 +20,8 @@ const reminder = (title: string, nextAt: number, more: Partial<NewJob> = {}): Ne
 const routine = (time: string, more: Partial<NewJob> = {}): NewJob =>
   newJob({ plan: daily(time), nextAt: at(`2026-12-22T${time}`), reads: 'nothing', ...more });
 const texts = (parts: Parts): string[] => parts.store.messages({ limit: 99 }).map((message) => message.text);
+/** A reminder that is on time says nothing beside its title. */
+const ON_TIME = '';
 const next = (parts: Parts, id = 'j_1'): string | null => {
   const job = parts.store.job(id);
   return job?.nextAt == null ? null : momentLabel(job.nextAt, zone);
@@ -33,11 +35,22 @@ describe('reminders', () => {
     expect(texts(parts)).toEqual([]);
     await parts.after(1);
     await parts.after(20_000);
-    expect(texts(parts)).toEqual(['Reminder for Tue, Dec 22 at 09:14.']);
+    expect(texts(parts)).toEqual([ON_TIME]);
     expect(parts.store.job('j_1')?.state).toBe('ended');
     expect(parts.notices.told).toMatchObject([{ kind: 'reminder', title: 'Call Lena', needsPerson: true }]);
     // No model was asked.
     expect(parts.gate.asked).toEqual([]);
+  });
+
+  test('two minutes after its time it is still on time, and a moment later it says for when it was', async () => {
+    for (const [late, text] of [
+      [2 * MINUTE, ON_TIME],
+      [2 * MINUTE + 1, 'It was for Tue, Dec 22 at 09:14. It comes late.'],
+    ] as const) {
+      const parts = await personalParts({}, (store) => store.addJob(reminder('Call Lena', START + HOUR)));
+      await parts.after(HOUR + late);
+      expect(texts(parts)).toEqual([text]);
+    }
   });
 
   test('after a sleep it says for when it was, and a daily one comes once, not for each day', async () => {
@@ -115,7 +128,7 @@ describe('reminders', () => {
       { nextAt: null },
     );
     await parts.restart(true);
-    expect(texts(parts)).toEqual(['Reminder for Tue, Dec 22 at 08:14.']);
+    expect(texts(parts)).toEqual([ON_TIME]);
     await parts.restart(true);
     expect(texts(parts)).toHaveLength(1);
   });
@@ -137,7 +150,7 @@ describe('a disk that is full', () => {
   const ticks = async (parts: Parts, count: number): Promise<void> => {
     for (let i = 0; i < count; i++) await parts.after(20_000);
   };
-  const FULL = 'Reminder for Tue, Dec 22 at 09:14. Personal cannot save now: the disk may be full.';
+  const FULL = 'Personal cannot save now: the disk may be full.';
 
   test.each(['claimRun', 'finishRun'] as const)(
     'a due reminder is told all the same, once (%s fails)',
@@ -166,9 +179,7 @@ describe('a disk that is full', () => {
       disk.isFull = true;
       await parts.after(HOUR);
       await ticks(parts, 9);
-      expect(parts.notices.told).toMatchObject([
-        { kind: 'reminder', title: 'Pills', text: FULL.replace('09:14', '08:14') },
-      ]);
+      expect(parts.notices.told).toMatchObject([{ kind: 'reminder', title: 'Pills', text: FULL }]);
     },
   );
 
@@ -202,7 +213,7 @@ describe('a disk that is full', () => {
     await parts.after(HOUR);
     disk.isFull = false;
     await ticks(parts, 9);
-    expect(parts.notices.told.map((message) => message.text)).toEqual(['Reminder for Tue, Dec 22 at 09:14.']);
+    expect(parts.notices.told).toMatchObject([{ title: 'Pills', text: ON_TIME }]);
   });
 
   test('one that comes each day is told each day', async () => {
@@ -213,10 +224,7 @@ describe('a disk that is full', () => {
       await parts.at(at(`2026-12-${day}T09:00`));
       await ticks(parts, 9);
     }
-    expect(parts.notices.told.map((message) => message.text)).toEqual([
-      expect.stringContaining('Tue, Dec 22 at 09:00'),
-      expect.stringContaining('Wed, Dec 23 at 09:00'),
-    ]);
+    expect(parts.notices.told.map((message) => message.text)).toEqual([FULL, FULL]);
   });
 });
 
@@ -242,7 +250,7 @@ describe('routines', () => {
     parts.gate.now = { free: false, why: 'engine-off' };
     await parts.at(at('2026-12-22T09:00'));
     expect(parts.store.openRuns()).toHaveLength(1);
-    parts.gate.now = { free: true, modelId: 'model-1' };
+    parts.gate.now = FREE;
     await parts.at(at('2026-12-22T21:30'));
     expect(parts.host.runs).toHaveLength(0);
     expect(parts.store.runsOf('j_1', 1)[0]?.result).toBe('missed');
@@ -559,6 +567,26 @@ describe('chores', () => {
     // Off waits for the question at work.
     await parts.ticker.stop();
     expect(second.signals[0]?.aborted).toBe(true);
+  });
+
+  test('a run that came due beside one starts at its end, and not at the end that Off makes', async () => {
+    const parts = await personalParts({}, (store) => store.addJob(routine('09:00')));
+    const work = chore(() => true);
+    parts.chores.push(work);
+    parts.gate.now = { free: false, why: 'busy' };
+    await parts.at(at('2026-12-22T09:00'));
+    expect([work.signals.length, parts.host.runs.length]).toEqual([1, 0]);
+    parts.gate.now = FREE;
+    await work.end();
+    expect(parts.host.runs).toHaveLength(1);
+
+    await parts.host.last.end(quietEnd);
+    parts.gate.now = { free: false, why: 'busy' };
+    await parts.at(at('2026-12-23T09:00'));
+    parts.gate.now = FREE;
+    await parts.ticker.stop();
+    await settle();
+    expect(parts.host.runs).toHaveLength(1);
   });
 
   test('one that fails does not stop the clock', async () => {

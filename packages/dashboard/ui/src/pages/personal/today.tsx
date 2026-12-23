@@ -210,7 +210,7 @@ export function Today({
                           icon={NEED_ICONS[need.kind]}
                           tone={need.kind === 'problem' ? 'danger' : undefined}
                           text={need.title}
-                          detail={need.detail === need.title ? undefined : need.detail}
+                          detail={need.detail === need.title ? undefined : need.detail || shortMoment(need.at, times)}
                           onOpen={() => openNeed(need)}
                         />
                       </li>

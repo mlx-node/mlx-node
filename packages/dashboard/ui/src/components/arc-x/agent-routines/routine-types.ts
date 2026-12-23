@@ -39,7 +39,8 @@ export type RoutineWait =
   | 'battery'
   | 'offline'
   | 'other-computer'
-  | 'limit';
+  | 'limit'
+  | 'retry';
 
 /** `told`: a message. `brief`: held for the brief. `quiet`: nothing to tell. `missed`: the computer was off or asleep. */
 export type RoutineResult = 'told' | 'brief' | 'quiet' | 'failed' | 'cancelled' | 'missed';

@@ -27,6 +27,7 @@ export const SITE_REASONS = {
   redirect: 'The page sends its visitors on to an address that Portato does not open.',
   'too-big': 'The page is too big to read.',
   'no-text': 'The page has no text that Portato can read. It may work only in a browser.',
+  'sign-in': 'The page asks for a sign-in, so Portato cannot read it.',
 } as const;
 
 export function siteFailure(code: keyof typeof SITE_REASONS): Failed {
@@ -35,7 +36,7 @@ export function siteFailure(code: keyof typeof SITE_REASONS): Failed {
 
 /** The sentence for an answer that is no page. */
 export function statusReason(status: number): string {
-  if (status === 401 || status === 407) return 'The page asks for a sign-in, so Portato cannot read it.';
+  if (status === 401 || status === 407) return SITE_REASONS['sign-in'];
   if (status === 403) return 'The site does not let Portato read this page.';
   if (status === 404 || status === 410) return 'There is no page at this address.';
   if (status === 429) return 'The site asked Portato to come back later.';

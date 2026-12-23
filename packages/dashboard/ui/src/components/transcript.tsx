@@ -17,7 +17,7 @@ import { personalCallOf } from '../lib/personal/tools';
 import { type RunsAt, runsAt, startedPdfs } from '../lib/run-view';
 import { groupTurns, turnTitle, wakeTitle, type TurnGroup } from '../lib/sessions';
 import type { TranscriptEntry, TurnMetric } from '../lib/types';
-import { isWebDeniedNote, notAllowedCalls, webCallOf } from '../lib/web-tools';
+import { appRefused, isWebDeniedNote, notAllowedCalls, type Refusal, webCallOf } from '../lib/web-tools';
 import { visibleText, workCallOf } from '../lib/work-tools';
 import { AgentRow } from './arc-x/agent-row/agent-row';
 import { AttachmentStrip, sentChips } from './arc-x/attachment-strip/attachment-strip';
@@ -280,6 +280,8 @@ interface BodyProps {
   askingCalls?: ReadonlySet<string>;
   /** Sign-in calls (when formattedTools is true): their lines and merged one-time code steps. */
   logins?: LoginThread;
+  /** A run of Personal: nobody was asked, so a call that was refused with a note is one the app refused. */
+  isPersonal?: boolean;
 }
 
 /** Render one tool call with the same formatted Work/Web/Gmail/Login/Generic rows as the Chat thread. */
@@ -291,6 +293,7 @@ function renderFormattedTool(
   notAllowed: boolean,
   asking: boolean,
   login: LoginLine | null,
+  refusal: Refusal | null,
 ): ReactElement {
   if (login !== null) return <LoginRow key={key} entry={tool} line={login} live={live} />;
   const personal = personalCallOf(tool);
@@ -306,7 +309,7 @@ function renderFormattedTool(
         entry={tool}
         browser={browser}
         live={live}
-        refusal={null}
+        refusal={refusal}
         notAllowed={notAllowed}
         asking={asking}
         temp={null}
@@ -325,12 +328,12 @@ function renderFormattedTool(
         call={web.call}
         result={web.result}
         live={live}
-        refusal={null}
+        refusal={refusal}
         notAllowed={notAllowed}
         asking={asking}
       />
     );
-  return <GenericRow key={key} entry={tool} live={live} refusal={null} temp={null} />;
+  return <GenericRow key={key} entry={tool} live={live} refusal={refusal} temp={null} />;
 }
 
 /** An entry a jump lands on: it draws no box of its own. */
@@ -422,6 +425,7 @@ function GroupBody(props: BodyProps): ReactElement {
         run.push(visible[i] as Entry<'tool'>);
         i += 1;
       }
+      const isRefused = (tool: Entry<'tool'>): boolean => props.isPersonal === true && appRefused(tool);
       const calls = run.map((tool) => {
         const key = props.indexOf.get(tool) ?? tool.id;
         if (props.formattedTools) {
@@ -433,6 +437,7 @@ function GroupBody(props: BodyProps): ReactElement {
             props.notAllowed.has(tool),
             props.askingCalls?.has(tool.id) === true,
             props.logins?.lines.get(tool) ?? null,
+            isRefused(tool) ? 'app' : null,
           );
         }
         const mapped = toolStatus(tool.status);
@@ -473,7 +478,7 @@ function GroupBody(props: BodyProps): ReactElement {
       if (run.length === 1) {
         items.push(calls[0]);
       } else {
-        const failed = run.filter((tool) => tool.status === 'failed').length;
+        const failed = run.filter((tool) => tool.status === 'failed' && !isRefused(tool)).length;
         const running = open ? run.filter((tool) => tool.status === 'in_progress').length : 0;
         const asking = props.formattedTools && run.some((tool) => props.askingCalls?.has(tool.id) === true);
         items.push(
@@ -727,6 +732,8 @@ export interface TranscriptStreamProps {
   links?: LinkRule;
   /** Who wrote the prompts. Default "You". */
   promptLabel?: string;
+  /** A run of Personal: nobody was asked, so a call that was refused with a note is one the app refused. */
+  isPersonal?: boolean;
 }
 
 /**
@@ -783,6 +790,7 @@ export function TranscriptStream(props: TranscriptStreamProps): ReactElement {
           logins={logins}
           links={props.links}
           promptLabel={props.promptLabel}
+          isPersonal={props.isPersonal}
         />
       </TaskLiveContext.Provider>
     </PictureScope>

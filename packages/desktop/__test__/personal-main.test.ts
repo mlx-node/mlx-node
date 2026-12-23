@@ -55,6 +55,7 @@ describe('createPersonalMain', () => {
     const fake = {
       on,
       kept: [] as boolean[],
+      asks: 0,
       starts: 0,
       sent: [] as PersonalCommand[],
       /** Whether a Control Panel takes what is sent. */
@@ -67,6 +68,9 @@ describe('createPersonalMain', () => {
       keepOn: (next) => {
         fake.on = next;
         fake.kept.push(next);
+      },
+      askToNotify: () => {
+        fake.asks += 1;
       },
       start: () => {
         fake.starts += 1;
@@ -108,6 +112,17 @@ describe('createPersonalMain', () => {
     h.main.control(state({ on: false }));
     expect(h.fake.kept).toEqual([true, false]);
     expect(h.main.view()).toBeNull();
+  });
+
+  it('has the system ask for the notifications when the person turns Personal on, not at each state and not at Off', () => {
+    const h = harness(false);
+    h.main.control(state({ on: false }));
+    expect(h.fake.asks).toBe(0);
+    h.main.control(state());
+    h.main.control(state({ needs: 1 }));
+    expect(h.fake.asks).toBe(1);
+    h.main.control(state({ on: false }));
+    expect(h.fake.asks).toBe(1);
   });
 
   it('lets the computer sleep once the Control Panel of the run is gone', () => {

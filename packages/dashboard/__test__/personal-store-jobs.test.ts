@@ -92,6 +92,14 @@ describe('jobs', () => {
     expect(store.patchJob(id, { fails: 1, problem: 'x', seen: 's', nextAt: 5 })!.updatedAt).toBe(second);
   });
 
+  it('that wait for a yes get one with a new time too, because it stands on the card', () => {
+    const { store, moves } = testStore();
+    const { id, updatedAt } = store.addJob(newJob({ state: 'draft', nextAt: START + DAY }));
+    moves();
+    expect(store.patchJob(id, { nextAt: START + DAY + HOUR })!.updatedAt).toBeGreaterThan(updatedAt);
+    expect(moves()).toContain('jobs');
+  });
+
   it('do not change by a patch with the same plan in another order of its keys', () => {
     const { store, moves } = testStore();
     const { id, updatedAt } = store.addJob(newJob());

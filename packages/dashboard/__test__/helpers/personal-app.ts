@@ -181,6 +181,8 @@ export async function personalApp(options: PersonalAppOptions): Promise<Personal
             return () => beats.delete(run);
           },
           computerZone: () => 'Europe/Berlin',
+          // The memory of the computer that runs the tests holds no run back.
+          hostPressure: async () => 'normal',
           web: options.web,
         },
       },

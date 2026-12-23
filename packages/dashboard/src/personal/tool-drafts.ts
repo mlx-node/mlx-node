@@ -9,23 +9,27 @@ import { isDeepStrictEqual } from 'node:util';
 
 import type { PersonalArgs } from '../chat/personal/args.js';
 import { fetchAllowed } from '../chat/web/url-policy.js';
-import { nextTime, planProblem } from './plan.js';
+import { firstTime, isEveryDays, planProblem } from './plan.js';
 import type { JobPatch, JobRow } from './ports.js';
 import { addressesOf, isKnownAddress, knownAddresses } from './tool-addresses.js';
 import { answer, numberArg, refuse, refuseCall, textArg, type ToolContext } from './tool-context.js';
 import {
   baseOf,
+  cardTime,
   CLOSED_ADDRESS,
   hasPlanWords,
   inputOf,
   jobToChange,
   limitProblem,
   LIVE_STATES,
+  losesTime,
   newJob,
+  noCard,
   planWordsOf,
   privateText,
   proposalOf,
   sameWords,
+  taskFor,
   timeWords,
   webProblem,
   whenLine,
@@ -87,13 +91,14 @@ function newRoutine(ctx: ToolContext, args: PersonalArgs): Wanted | string {
   }
   const planned = readRepeated(words, ctx.clock);
   if (isRefusal(planned)) return refuse(planned.code, planned.sentence);
+  const reads = textArg(args, 'reads') as JobReads;
   const input: JobInput = {
     kind: 'routine',
     title: textArg(args, 'title')!,
-    task: textArg(args, 'task')!,
+    task: taskFor(ctx, reads, textArg(args, 'task')!),
     tellWhen: '',
     stopWhen: '',
-    reads: textArg(args, 'reads') as JobReads,
+    reads,
     delivery: 'message',
     plan: planned.plan,
     target: null,
@@ -106,11 +111,12 @@ function changedRoutine(ctx: ToolContext, args: PersonalArgs, job: JobRow): Want
   const base = baseOf(job);
   const input: JobInput = { ...base, ...conditions(args) };
   input.title = textArg(args, 'title') ?? base.title;
-  input.task = textArg(args, 'task') ?? base.task;
   input.reads = (textArg(args, 'reads') as JobReads | undefined) ?? base.reads;
+  const task = textArg(args, 'task');
+  if (task !== undefined) input.task = taskFor(ctx, input.reads, task);
   const words = planWordsOf(args);
   if (!hasPlanWords(words)) return { input, lines: [] };
-  const planned = changedPlan(base.plan, words, ctx.clock);
+  const planned = changedPlan(base.plan, words, ctx.clock, job.nextAt);
   if (isRefusal(planned)) return refuse(planned.code, planned.sentence);
   return { input: { ...input, plan: planned.plan }, nextAt: planned.nextAt, lines: [] };
 }
@@ -285,10 +291,11 @@ async function draftJob(ctx: ToolContext, kind: DraftKind, wanted: Wanted): Prom
   // The card may have been answered while the folder was looked at.
   const now = twin === undefined ? null : ctx.store.job(twin.id);
   const { open, hasOther } = addressesOf(input.task, knownAddresses(ctx));
+  const nextAt = cardTime(input.plan, wanted.nextAt ?? null);
   const job =
     now?.state === 'draft'
-      ? ctx.store.patchJob(now.id, { ...input, nextAt: null, addresses: open })
-      : newJob(ctx, input, { state: 'draft', nextAt: null, addresses: open });
+      ? ctx.store.patchJob(now.id, { ...input, nextAt, addresses: open })
+      : newJob(ctx, input, { state: 'draft', nextAt, addresses: open });
   if (job === null) return refuse('not-found', 'The draft is gone. Call the tool again.');
   return draftAnswer(
     ctx,
@@ -301,9 +308,11 @@ async function draftJob(ctx: ToolContext, kind: DraftKind, wanted: Wanted): Prom
 }
 
 async function changeJob(ctx: ToolContext, job: JobRow, args: PersonalArgs, wanted: Wanted): Promise<string> {
-  const { input } = wanted;
+  const { input, nextAt } = wanted;
   const kind = job.kind as DraftKind;
-  if (isDeepStrictEqual(input, baseOf(job)) && job.state !== 'ended') {
+  const next = job.state === 'draft' ? cardTime(input.plan, nextAt ?? null) : nextAt;
+  const isMoved = input.plan.type === 'every' && nextAt !== undefined && next !== job.nextAt;
+  if (isDeepStrictEqual(input, baseOf(job)) && !isMoved && job.state !== 'ended') {
     return refuse('nothing-new', `That is how ${job.id} is already. Give what changes.`);
   }
   // What was over comes back as a new card: the old one stays as the user knew it.
@@ -325,7 +334,7 @@ async function changeJob(ctx: ToolContext, job: JobRow, args: PersonalArgs, want
   const { open, hasOther } = addressesOf(input.task, knownAddresses(ctx));
   const addresses = [...new Set([...job.addresses, ...open])].slice(-ADDRESSES_MAX);
   if (job.state === 'draft') {
-    ctx.store.patchJob(job.id, { ...input, addresses });
+    ctx.store.patchJob(job.id, { ...input, ...(nextAt === undefined ? {} : { nextAt: next }), addresses });
     return draftAnswer(
       ctx,
       job,
@@ -336,18 +345,20 @@ async function changeJob(ctx: ToolContext, job: JobRow, args: PersonalArgs, want
     );
   }
   if (isDeepStrictEqual(input, inputOf(job))) {
+    if (isMoved && job.proposal === null) return noCard(job);
     ctx.store.patchJob(job.id, { proposal: null });
     return answer(
       { kind: 'changed', job: kind, id: job.id },
       'The proposed change is gone. The job goes on as it was.',
     );
   }
+  if (typeof nextAt === 'number' && losesTime(ctx, job, input.plan, nextAt, planWordsOf(args))) return noCard(job);
   ctx.store.patchJob(job.id, { proposal: proposalOf(ctx, input), addresses });
   return draftAnswer(
     ctx,
     job,
     input,
-    wanted,
+    isEveryDays(input.plan) ? { ...wanted, nextAt: undefined } : wanted,
     hasOther,
     'The job goes on as it was until the user accepts the change on the card under your answer.',
   );
@@ -399,7 +410,8 @@ function draftAnswer(
   const kind = job.kind as DraftKind;
   const { now, zone } = ctx.clock;
   // A monitor looks as soon as it is on.
-  const first = kind === 'monitor' ? null : (nextAt ?? nextTime(input.plan, now, zone));
+  const first =
+    kind === 'monitor' ? null : (nextAt ?? firstTime({ ...input, state: job.state, nextAt: job.nextAt }, now, zone));
   return answer(
     { kind: 'draft', job: kind, id: job.id },
     whenLine(ctx, input.title, input.plan, first),

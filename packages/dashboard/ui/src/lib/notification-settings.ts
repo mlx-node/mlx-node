@@ -1,7 +1,7 @@
 /**
  * What this computer tells the person about, in the desktop app. The page posts a request id, the preload asks MAIN,
  * which keeps the settings, and the answer comes back as a window message. Null until MAIN answers, and always outside
- * the desktop app.
+ * the desktop app. MAIN also says whether the system refuses the notifications, after each question and at each change.
  */
 
 import { useSyncExternalStore } from 'react';
@@ -11,6 +11,8 @@ import { webViewAvailable } from './web-view';
 export const NOTIFICATIONS_GET_MESSAGE = 'mlx:notifications-get';
 export const NOTIFICATIONS_SET_MESSAGE = 'mlx:notifications-set';
 export const NOTIFICATIONS_MESSAGE = 'mlx:notifications';
+export const NOTICES_BLOCKED_MESSAGE = 'mlx:notices-blocked';
+export const NOTICES_ALLOW_MESSAGE = 'mlx:notices-allow';
 
 export type NoticeSound = 'needs' | 'all' | 'off';
 /** Messages of Personal: with their own words, with fixed words that say nothing about them, or none. */
@@ -25,6 +27,7 @@ export interface NotificationSettings {
 }
 
 let snapshot: NotificationSettings | null = null;
+let isBlocked = false;
 /** The request whose answer counts; an older answer is dropped. */
 let pending: string | null = null;
 const listeners = new Set<() => void>();
@@ -45,16 +48,26 @@ function readSettings(value: unknown): NotificationSettings | null {
   return { needs, finished, tells, sound };
 }
 
+function changed(): void {
+  for (const listener of listeners) listener();
+}
+
 function keep(next: NotificationSettings): void {
   snapshot = next;
-  for (const listener of listeners) listener();
+  changed();
 }
 
 function onMessage(event: MessageEvent): void {
   if (event.source !== window) return;
   const data: unknown = event.data;
   if (typeof data !== 'object' || data === null) return;
-  const message = data as { type?: unknown; requestId?: unknown; settings?: unknown };
+  const message = data as { type?: unknown; requestId?: unknown; settings?: unknown; blocked?: unknown };
+  if (message.type === NOTICES_BLOCKED_MESSAGE) {
+    if (typeof message.blocked !== 'boolean') return;
+    isBlocked = message.blocked;
+    changed();
+    return;
+  }
   if (message.type !== NOTIFICATIONS_MESSAGE || pending === null || message.requestId !== pending) return;
   const settings = readSettings(message.settings);
   if (settings === null) return;
@@ -85,6 +98,20 @@ export function useNotificationSettings(): NotificationSettings | null {
     () => snapshot,
     () => null,
   );
+}
+
+/** The system does not let Portato show notifications, whatever the settings say. */
+export function useNoticesBlocked(): boolean {
+  return useSyncExternalStore(
+    subscribe,
+    () => isBlocked,
+    () => false,
+  );
+}
+
+/** Opens the system's own settings, where the person allows them. */
+export function openNoticeSettings(): void {
+  window.postMessage({ type: NOTICES_ALLOW_MESSAGE }, '*');
 }
 
 /** Changes the given settings at once and tells MAIN, whose answer is what holds. */

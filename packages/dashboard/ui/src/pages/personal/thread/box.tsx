@@ -13,6 +13,7 @@ import {
 import { useNavigate } from 'react-router-dom';
 
 import { heldImages } from '../../../../../src/chat/attachment-rule.js';
+import { isOtherDay } from '../../../../../src/personal/zone-time.js';
 import { Composer, type ComposerNotice, type ComposerPhase } from '../../../components/arc-x/composer/composer';
 import { IconButton } from '../../../components/arc-x/icon-button/icon-button';
 import { QueueList } from '../../../components/arc-x/queue-list/queue-list';
@@ -58,11 +59,21 @@ import { useChatHost } from '../../chat/use-chat-host';
 import { useNoLocalModels } from '../../chat/use-no-local-models';
 import { PERSONAL_SETTINGS } from '../addresses';
 import styles from './box.module.css';
-import { draftPasted, editDraft, putDraft, setSubject, useDraftText, useSubject } from './draft';
+import { draftPasted, editDraft, putDraft, setSubject, unknownParts, useDraftText, useSubject } from './draft';
 import { isBoxFree, type ModelFacts, useMessageFiles } from './files';
 import { PLACE } from './place';
 import { isOfUser, sentAt } from './rows';
-import { endSending, keepSubject, type OutMessage, type Sending, startSending, takeSending } from './sending';
+import {
+  endSending,
+  keepSubject,
+  keepTaken,
+  type OutMessage,
+  type Sending,
+  startSending,
+  takeSending,
+  takenWith,
+  useTaken,
+} from './sending';
 
 /** The host opens a new session for the next message past this share of the window. */
 const FULL_SHARE = 0.75;
@@ -157,10 +168,10 @@ function useModelFacts(conv: ConversationState | null): ModelFacts {
   const windowTokens = row?.contextTokens ?? null;
   const used = conv?.contextUsed ?? null;
   const lastAt = shape?.at(-1)?.ts ?? 0;
-  // A new day or a full session: the next message begins an empty one.
+  // Another day or a full session: the next message begins an empty one.
   const isFresh =
     lastAt > 0 &&
-    (times.date(lastAt) !== times.date(times.now) ||
+    (isOtherDay(lastAt, times.now, times.zone) ||
       (used !== null && windowTokens !== null && used >= windowTokens * FULL_SHARE));
   return {
     seesImages: row?.images === true,
@@ -174,6 +185,10 @@ function useModelFacts(conv: ConversationState | null): ModelFacts {
 const NOTHING_HELD = { heldPictures: 0, heldImages: 0 };
 
 export interface ThreadBoxProps {
+  /** Sends a message that is not in the box, as the buttons under an answer do. The words in the box stay. */
+  sendRef: RefObject<((text: string) => void) | null>;
+  /** Lets an answer that was too long go on. */
+  goOnRef: RefObject<(() => void) | null>;
   name: string;
   /** The session that took the last message; null before the first one. */
   liveId: string | null;
@@ -192,6 +207,8 @@ export interface ThreadBoxProps {
 
 /** The message box of the thread: the Composer of Chat with files, queue and Stop, and the draft of the place. */
 export function ThreadBox({
+  sendRef,
+  goOnRef,
   name,
   liveId,
   conv,
@@ -206,6 +223,7 @@ export function ThreadBox({
   const text = useDraftText();
   const subject = useSubject();
   const failed = useSyncExternalStore(subscribeDrafts, () => readFailed(PLACE));
+  const taken = useTaken();
   const [strip, setStrip] = useState<StripNotice | null>(null);
   const [seenEnd, setSeenEnd] = useState<ConversationState['lastEnd']>(conv?.lastEnd ?? null);
   const model = useModelFacts(conv);
@@ -264,6 +282,14 @@ export function ThreadBox({
     writeFailedInScope(scope, PLACE, record);
   }, []);
 
+  /** Why the host takes no message now; null when a second try can work. */
+  const refusal = (error: unknown): StripNotice | null => {
+    const { reason, code } = error instanceof DashboardApiError ? error : {};
+    if (reason === undefined && code !== 'E_PAYLOAD_TOO_LARGE') return null;
+    const outcome = sendFailure(reason, code, 'personal', undefined, undefined, host?.agent.canInstall !== false);
+    return 'strip' in outcome ? outcome.strip : { tone: 'warning', text: outcome.toast };
+  };
+
   const send = async (out: OutMessage): Promise<void> => {
     const scope = getDraftHostScope();
     const next: Sending = {
@@ -286,6 +312,7 @@ export function ThreadBox({
         ...(out.inputs.length === 0 ? {} : { attachments: [...out.inputs] }),
         ...(out.about === null ? {} : { about: `message:${out.about.id}` }),
       });
+      keepTaken(scope, out, 'queued' in reply);
       if ('queued' in reply) {
         endSending(scope, next);
         announce(fill(CHAT.queue.status.queued, { n: queue.items.length + 1 }));
@@ -296,18 +323,13 @@ export function ThreadBox({
     } catch (error) {
       endSending(scope, next);
       const problem = personalProblem(error);
-      const reason = error instanceof DashboardApiError ? error.reason : undefined;
-      const code = error instanceof DashboardApiError ? error.code : undefined;
-      let notice: StripNotice;
-      if (reason === undefined && code !== 'E_PAYLOAD_TOO_LARGE') {
+      let notice = refusal(error);
+      if (notice === null) {
         // The message it answers was deleted meanwhile; the words can still go.
         const isAnswerLess = problem === 'gone' && out.about !== null;
         if (isAnswerLess) out = { ...out, about: null };
         const text = isAnswerLess ? THREAD.message.aboutGone : withDetail(THREAD.message.notSent, error);
         notice = { tone: 'danger', text, action: { label: CHAT.tryAgain, kind: 'retry' } };
-      } else {
-        const outcome = sendFailure(reason, code, 'personal', undefined, undefined, host?.agent.canInstall !== false);
-        notice = 'strip' in outcome ? outcome.strip : { tone: 'warning', text: outcome.toast };
       }
       giveBack(scope, out, notice);
       if (!isOpen.current) toast.error(notice.text);
@@ -341,6 +363,31 @@ export function ThreadBox({
     settleFailedInScope(getDraftHostScope(), PLACE, record);
     void send(out);
   };
+  useLayoutEffect(() => {
+    sendRef.current = (words) => {
+      if (blocker !== null || queueFull || phase === 'creating') return;
+      const kept = takenWith(words, taken);
+      void send(kept ?? { text: words, pasted: unknownParts(words), files: [], inputs: [], about: null });
+    };
+  });
+  const isGoingOn = useRef(false);
+  useLayoutEffect(() => {
+    // The word is no message: it has no bubble, and it never comes back into the box.
+    goOnRef.current = () => {
+      if (blocker !== null || isBusy || isGoingOn.current) return;
+      isGoingOn.current = true;
+      setStrip(null);
+      setSeenEnd(conv?.lastEnd ?? null);
+      onSent();
+      postPrompt({ text: CHAT.continuePrompt, pasted: [] })
+        .catch((error: unknown) => {
+          const notice = refusal(error) ?? { tone: 'danger', text: withDetail(THREAD.message.notContinued, error) };
+          if (isOpen.current) setStrip(notice);
+          else toast.error(notice.text);
+        })
+        .finally(() => (isGoingOn.current = false));
+    };
+  });
   const discard = (): void => {
     if (failed === null) return;
     settleFailedInScope(getDraftHostScope(), PLACE, failed);

@@ -2,11 +2,13 @@ import { type ReactElement, useLayoutEffect, useRef, useState } from 'react';
 
 import { CHAT } from '../../lib/chat-strings';
 import { useChanges, useJobs } from '../../lib/personal/lists';
+import { PERSONAL } from '../../lib/personal/personal-strings';
 import { problemWords } from '../../lib/personal/problem-words';
 import { useTimes } from '../../lib/personal/times';
-import { type PersonalCall, personalCallWords } from '../../lib/personal/tools';
+import { noNoteWhy, type PersonalCall, personalCallWords } from '../../lib/personal/tools';
 import { undoChange } from '../../lib/personal/writes';
 import { toast } from '../../lib/toast';
+import { appRefused } from '../../lib/web-tools';
 import { jobAddress } from '../../pages/personal/addresses';
 import { ButtonLink } from '../arc-x/button-link/button-link';
 import { ToolCall, type ToolStatus } from '../arc-x/tool-call/tool-call';
@@ -134,18 +136,24 @@ export function PersonalRow({
 }): ReactElement {
   const times = useTimes();
   const { head } = call;
+  const changes = useChanges().data?.rows;
+  // A note can be stored in the user's own words, not in those of the call.
+  const stored = head?.kind === 'saved' ? changes?.find(({ id }) => id === head.change)?.text : undefined;
   const said = toolStatus(entry.status).status;
   const isOpen = said === 'running' || said === 'pending';
   const isUnfinished = isOpen && !live;
-  const status: ToolStatus = isUnfinished ? 'other' : head?.kind === 'error' ? 'failed' : said;
+  // Quiet: a rule of the app stopped the call or kept a note out, and nothing failed for the user.
+  const isNotRun = appRefused(entry);
+  const quiet = isNotRun ? CHAT.refusedCall.app : noNoteWhy(call);
+  const status: ToolStatus = isUnfinished || quiet !== null ? 'other' : head?.kind === 'error' ? 'failed' : said;
   return (
     <ToolCall
-      name={personalCallWords(call, times.local)}
+      name={isNotRun ? PERSONAL.tools.notRun : personalCallWords(call, times.local)}
       nameStyle="word"
       icon={personalMark(call).icon}
-      title={status === 'failed' ? undefined : subjectOf(call, entry.output)}
+      title={status === 'failed' || quiet !== null ? undefined : (stored ?? subjectOf(call, entry.output))}
       status={status}
-      statusText={isUnfinished ? THREAD.rows.unfinished : undefined}
+      statusText={isUnfinished ? THREAD.rows.unfinished : (quiet ?? undefined)}
       durationMs={isOpen ? null : durationOf(entry)}
       ts={entry.ts}
       defaultOpen={false}

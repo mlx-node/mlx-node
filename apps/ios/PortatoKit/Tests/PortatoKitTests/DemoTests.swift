@@ -365,6 +365,19 @@ import Testing
     #expect(store.thread.live === thread && thread.state.entries.compactMap(\.personalCall).count == 1)
   }
 
+  /// The line above a message that answers a card comes from the computer, in words.
+  @Test func anAnswerSaysWhatItIsAbout() async throws {
+    var scene = DemoScene()
+    scene.personal = .ready
+    let channel = DemoChannel(scene, picture: Data(), pace: 0), path = "/api/personal/thread/\(DemoPersonal.live)"
+    #expect(try await channel.call("GET", path, nil).about == [:])
+    _ = try await channel.call("POST", "/api/personal/prompt", ["text": "The blue one", "about": "message:m_4"])
+    let part = try #require(ThreadPartBody(try await channel.call("GET", path, nil)))
+    let place = part.entries.count(where: \.isFromPerson) - 1
+    let question = try #require(part.messages.first { $0.id == "m_4" })
+    #expect(part.about == [place: question.question ?? ""] && question.state == .done)
+  }
+
   @Test func theButtonsOfPersonalWork() async throws {
     let store = try await personal(.ready)
     let draft = try #require(store.job("j_papers"))

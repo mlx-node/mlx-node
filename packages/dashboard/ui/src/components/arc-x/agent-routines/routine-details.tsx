@@ -17,8 +17,24 @@ import { capital, pastText, placeOf, readsText, ROUTINES, stopsText, targetText,
 /** Runs shown before "Show more runs". */
 const RUNS_SHOWN = 5;
 
+/** The start of what the last look at a page read, so the user sees if it is their page. */
+interface RoutineRead {
+  title: string | null;
+  text: string;
+  /** The page does not have the words to look for. */
+  lacksWords: boolean;
+}
+
+type ReadItem = RoutineItem & { lastRead?: RoutineRead };
+
+const READ = {
+  label: 'It reads',
+  text: ({ title, text }: RoutineRead) => (title === null ? text : `“${title}”: ${text}`),
+  lacksWords: (words: string) => `“${words}”. Not on the page now, so all of it is compared.`,
+};
+
 function factsOf(
-  item: RoutineItem,
+  item: ReadItem,
   now: number,
   home: string | null,
   isBriefOff: boolean,
@@ -26,11 +42,18 @@ function factsOf(
   const { facts } = ROUTINES;
   const rows: Array<{ key: string; label: string; text: string }> = [];
   const add = (key: keyof typeof facts, text: string): void => void rows.push({ key, label: facts[key], text });
+  const { lastRead } = item;
   if (item.quote !== null && item.quote !== '') add('quote', `“${item.quote}”`);
   const { target } = item;
   if (target !== null) {
     add('target', target.type === 'folder' ? tildePath(target.path, home) : targetText(target));
-    if (target.type === 'page') add('lookFor', target.lookFor ?? ROUTINES.allPage);
+    if (target.type === 'page') {
+      const { lookFor } = target;
+      add(
+        'lookFor',
+        lookFor === null ? ROUTINES.allPage : lastRead?.lacksWords === true ? READ.lacksWords(lookFor) : lookFor,
+      );
+    }
   }
   if (item.kind !== 'reminder') {
     add('reads', readsText(item));
@@ -44,6 +67,7 @@ function factsOf(
     const words = [capital(pastText(item.checkedAt, now)), ...(looks > 0 ? [ROUTINES.looksToday(looks)] : [])];
     add('looked', words.join(', '));
   }
+  if (lastRead !== undefined) rows.push({ key: 'read', label: READ.label, text: READ.text(lastRead) });
   if (item.changedAt !== undefined && item.kind === 'monitor') {
     add('changed', item.changedAt === null ? ROUTINES.noChangeYet : capital(pastText(item.changedAt, now)));
   }
@@ -111,7 +135,7 @@ function Answers({ answers, now }: { answers: readonly RoutineAnswer[]; now: num
 }
 
 export interface RoutineDetailsProps {
-  item: RoutineItem;
+  item: ReadItem;
   now: number;
   home: string | null;
   isBriefOff: boolean;

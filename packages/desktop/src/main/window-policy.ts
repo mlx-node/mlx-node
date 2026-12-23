@@ -1064,6 +1064,14 @@ export const CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL = 'mlx:control-panel-notifi
 export const CONTROL_PANEL_NOTIFICATIONS_CHANNEL = 'mlx:control-panel-notifications';
 
 /**
+ * MAIN → renderer: whether the system refuses the notifications of Portato (a boolean), with each answer to
+ * {@link CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL} and at each change. Renderer → MAIN: open the page of the system's
+ * settings where the person allows them. Duplicated as literals in the preload, pinned by `window-policy.test.ts`.
+ */
+export const CONTROL_PANEL_NOTICES_BLOCKED_CHANNEL = 'mlx:control-panel-notices-blocked';
+export const CONTROL_PANEL_NOTICES_ALLOW_CHANNEL = 'mlx:control-panel-notices-allow';
+
+/**
  * The page's notification settings get/set requests and MAIN's answer, as window messages. Keep in sync with
  * `ui/src/lib/notification-settings.ts`.
  */
@@ -1071,12 +1079,20 @@ export const NOTIFICATIONS_GET_MESSAGE = 'mlx:notifications-get';
 export const NOTIFICATIONS_SET_MESSAGE = 'mlx:notifications-set';
 export const NOTIFICATIONS_MESSAGE = 'mlx:notifications';
 
+/** The same two as window messages: `{type: NOTICES_BLOCKED_MESSAGE, blocked}` and `{type: NOTICES_ALLOW_MESSAGE}`. */
+export const NOTICES_BLOCKED_MESSAGE = 'mlx:notices-blocked';
+export const NOTICES_ALLOW_MESSAGE = 'mlx:notices-allow';
+
 /** What the notification settings handlers need from MAIN: the window allowed to ask, and the persisted settings. */
 export interface NotificationsDeps<Sender> {
   /** Our window's `webContents`, or null while there is none. */
   contents(): Sender | null;
   get(): NotificationSettings;
   set(next: NotificationSettings): void;
+  /** The system refuses the notifications of Portato, whatever the settings say. */
+  isBlocked(): boolean;
+  /** Open the system's own settings for them. */
+  openSystemSettings(): void;
 }
 
 /**
@@ -1091,9 +1107,20 @@ export function createNotificationsGet<Sender extends { send(channel: string, ..
     if (contents === null || event.sender !== contents || !isFolderRequestId(requestId)) return;
     try {
       event.sender.send(CONTROL_PANEL_NOTIFICATIONS_CHANNEL, requestId, deps.get());
+      event.sender.send(CONTROL_PANEL_NOTICES_BLOCKED_CHANNEL, deps.isBlocked());
     } catch {
       // The window went away.
     }
+  };
+}
+
+/** The `ipcMain` handler for {@link CONTROL_PANEL_NOTICES_ALLOW_CHANNEL}: only our window may ask. */
+export function createNoticesAllow<Sender extends { send(channel: string, ...args: unknown[]): void }>(
+  deps: NotificationsDeps<Sender>,
+): (event: { sender: Sender }) => void {
+  return (event) => {
+    const contents = deps.contents();
+    if (contents !== null && event.sender === contents) deps.openSystemSettings();
   };
 }
 

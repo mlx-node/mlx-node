@@ -25,6 +25,7 @@ import { useScrollRoot } from '../../shell/scroll-root';
 import { FirstRun } from './first-run';
 import styles from './layout.module.css';
 import { LookAgain } from './look-again';
+import { NoticesBlocked } from './notices-blocked';
 import { Off } from './off';
 import { StoreProblem } from './store-problem';
 
@@ -175,6 +176,7 @@ export function PersonalLayout({ tab, children }: { tab: PersonalTab; children: 
           </TabsList>
           <div ref={setActions} className={styles.actions} />
         </div>
+        <NoticesBlocked />
         <TabsContent key={tab} value={tab} forceMount className={styles.panel}>
           <motion.div
             initial={still ? false : { opacity: 0, y: enter.y }}

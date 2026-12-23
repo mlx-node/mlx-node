@@ -1,6 +1,6 @@
 import { PanelRight } from 'lucide-react';
 import { type ReactElement, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 
 import {
   CHAT_BARE_RAIL_DOCK_WIDTH,
@@ -12,7 +12,7 @@ import { IconButton } from '../../components/arc-x/icon-button/icon-button';
 import { useStaticMotion } from '../../components/arc-x/motion/use-static-motion';
 import { Placeholder } from '../../components/arc-x/placeholder/placeholder';
 import { UndoToast } from '../../components/arc-x/undo-toast/undo-toast';
-import type { ChatThreadProps } from '../../components/chat-thread';
+import type { ChatThreadProps, TurnAction } from '../../components/chat-thread';
 import { newestProposals, type NewestProposals, NewestProposalsContext } from '../../components/personal/proposals';
 import { THREAD } from '../../components/personal/thread-strings';
 import { type MessageHandlers, MessageHandlersContext } from '../../components/personal/use-message-answer';
@@ -29,10 +29,12 @@ import { useStickToBottom } from '../../lib/stick-to-bottom';
 import { toast } from '../../lib/toast';
 import { useScrollRoot } from '../../shell/scroll-root';
 import { useChatHost } from '../chat/use-chat-host';
+import { PERSONAL_SETTINGS } from './addresses';
 import { PersonalBarActions } from './layout';
 import { LoadProblem } from './live-list';
+import { useNoticesStrip } from './notices-blocked';
 import { aimOf, useAim } from './thread/aim';
-import { ThreadBox } from './thread/box';
+import { ThreadBox, useBlocker } from './thread/box';
 import { putDraft, setSubject } from './thread/draft';
 import { EmptyThread } from './thread/empty';
 import { useLooking } from './thread/looking';
@@ -41,11 +43,11 @@ import { NotSet } from './thread/not-set';
 import { type LiveFacts, PartView, withSent } from './thread/part-view';
 import { type ShownPart, useThreadOpen } from './thread/parts';
 import { PauseMenu } from './thread/pause-menu';
-import { lastSaid, sentAt, useKeptRows } from './thread/rows';
+import { isOfUser, lastSaid, sentAt, useKeptRows } from './thread/rows';
 import { useFocusRoom } from './thread/scroll-room';
 import { ThreadSearch } from './thread/search';
 import { useNewSince, useReadWhenSeen } from './thread/seen';
-import { useLiveId, useSending } from './thread/sending';
+import { takenWith, useLiveId, useSending, useTaken } from './thread/sending';
 import { ShowEarlier } from './thread/show-earlier';
 import { StatusLine } from './thread/status';
 import styles from './thread/thread.module.css';
@@ -275,9 +277,16 @@ export default function Thread(): ReactElement {
   const { goTo, isOnTheWay, shown } = useAim({ root, column, parts, earlier, isReady, still, say });
   const statusLine = useRef<HTMLDivElement>(null);
   useFocusRoom(root, columnNode, { top: statusLine, bottom: dock });
+  // The strip over the thread moves the place where the status line stops.
+  const hasStrip = useNoticesStrip();
+  const [under, setUnder] = useState(0);
+  useLayoutEffect(() => {
+    if (statusLine.current !== null) setUnder(Number.parseFloat(getComputedStyle(statusLine.current).top) || 0);
+  }, [columnNode, hasStrip]);
   useReadWhenSeen(root, columnNode, {
     looking,
     keep: isReady ? unread.map(({ id }) => id).join(' ') : '',
+    under,
     covered: dock.current?.offsetHeight ?? 0,
   });
 
@@ -347,9 +356,43 @@ export default function Thread(): ReactElement {
   );
 
   const isSending = sending !== null && (conv === null || sentAt(conv.conversation.id, conv.entries, sending) === -1);
+  const send = useRef<((text: string) => void) | null>(null);
+  const goOn = useRef<(() => void) | null>(null);
+  const navigate = useNavigate();
+  const onTurnAction = useCallback(
+    (action: TurnAction) => {
+      if (action.kind === 'pick-model') void navigate(PERSONAL_SETTINGS);
+      else if (action.kind === 'send-again') send.current?.(action.text);
+      else if (action.kind === 'continue') goOn.current?.();
+    },
+    [navigate],
+  );
+  const blocked = useBlocker()?.reason;
+  const taken = useTaken();
+  const asked = conv?.entries.findLast(isOfUser);
+  const keptFor = asked?.kind === 'user' ? (takenWith(asked.text, taken)?.text ?? null) : null;
   const live = useMemo<LiveFacts>(
-    () => ({ conv, asOfMs: conversation.asOfMs, isSending, ...threadHost, onStatus: announce }),
-    [conv, conversation.asOfMs, isSending, threadHost.host, threadHost.modelSize, announce],
+    () => ({
+      conv,
+      asOfMs: conversation.asOfMs,
+      isSending,
+      ...threadHost,
+      onStatus: announce,
+      onTurnAction,
+      blocked,
+      keptFor,
+    }),
+    [
+      conv,
+      conversation.asOfMs,
+      isSending,
+      threadHost.host,
+      threadHost.modelSize,
+      announce,
+      onTurnAction,
+      blocked,
+      keptFor,
+    ],
   );
 
   let body: ReactElement;
@@ -394,7 +437,7 @@ export default function Thread(): ReactElement {
               live={part.isLive ? live : null}
               end={
                 notSet !== null && notSet.sessionId === part.id && !isSending && conv?.turn == null ? (
-                  <NotSet key={notSet.at} text={notSet.text} onClose={focusBox} />
+                  <NotSet key={notSet.at} text={notSet.text} wish={notSet.wish} onClose={focusBox} />
                 ) : undefined
               }
             />
@@ -464,6 +507,8 @@ export default function Thread(): ReactElement {
                   />
                 </div>
                 <ThreadBox
+                  sendRef={send}
+                  goOnRef={goOn}
                   name={name}
                   liveId={liveId}
                   conv={conv}

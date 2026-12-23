@@ -67,15 +67,15 @@ async function waitForBackpressurePark(
 ): Promise<number> {
   const deadline = Date.now() + timeoutMs;
   let previous = -1;
-  let stableTurns = 0;
+  let stableSince = Date.now();
   while (Date.now() < deadline) {
     await new Promise<void>((resolve) => setImmediate(resolve));
     const current = consumed();
     if (response.writableNeedDrain && current === previous) {
-      stableTurns += 1;
-      if (stableTurns >= 4) return current;
+      // On a busy machine the kernel takes one more block some turns later.
+      if (Date.now() - stableSince >= 100) return current;
     } else {
-      stableTurns = 0;
+      stableSince = Date.now();
     }
     previous = current;
     if (current === TOTAL_CHUNKS) break;

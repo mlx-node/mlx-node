@@ -1,7 +1,7 @@
 /**
  * The result of a background run, checked again: the agent checked its form, and here its values become safe to show.
  * A model can repeat what a page told it, so no address and no link stays in a text, and a source is kept only when a
- * web tool of the run or the monitor returned exactly that address.
+ * web tool of the run or the monitor returned that address.
  */
 
 import { needleList, redactText } from '../chat/redact.js';
@@ -9,6 +9,7 @@ import { capChars, cleanText, oneLineField } from '../chat/web/normalize.js';
 import { readDeadline, type DayClock } from './day-words.js';
 import { isOnlyJson } from './json-text.js';
 import { PERSONAL_LIMITS, type PersonalSource, type RunText } from './types.js';
+import { realWords, sharedWords } from './words.js';
 
 export const QUESTION_CHARS = 300;
 export const REASON_CHARS = 200;
@@ -16,10 +17,13 @@ export const POINT_CHARS = 300;
 export const TITLE_CHARS = 160;
 const SOURCES_MAX = 8;
 export const BRIEF_POINTS = 3;
+/** The part of the words of a title that a text about it has. */
+const ABOUT_LEAST = 0.4;
 
 /** What a run says, ready for the gate. */
 export interface RunOutput {
   result: 'tell' | 'silent' | 'failed';
+  /** Empty when the run has only a question. */
   message: string;
   report: string | null;
   question: string | null;
@@ -76,11 +80,13 @@ export function readRunOutput(value: unknown, context: OutputContext): RunOutput
   if (result !== 'tell' && result !== 'silent' && result !== 'failed') return null;
   const report = shownText(raw.report, PERSONAL_LIMITS.report, context);
   const question = shownLine(raw.question, QUESTION_CHARS, context);
-  const message = shownText(raw.message, PERSONAL_LIMITS.message, context) || firstSentences(report);
+  const words = shownText(raw.message, PERSONAL_LIMITS.message, context) || firstSentences(report);
+  // Some models write their question into both fields.
+  const message = question !== '' && sameWords(words, question) ? '' : words;
   if (result === 'tell' && message === '' && question === '') return null;
   return {
     result,
-    message: message === '' && result === 'tell' ? 'There is a question for you.' : message,
+    message,
     // A report that only repeats the message opens nothing new.
     report: report === '' || sameWords(report, message) ? null : report,
     question: question === '' ? null : question,
@@ -134,11 +140,24 @@ function keptSources(value: unknown, pages: readonly PersonalSource[]): Personal
   if (!Array.isArray(given)) return [];
   const kept: PersonalSource[] = [];
   for (const address of given.slice(0, 50)) {
-    if (typeof address !== 'string' || kept.some((source) => source.url === address)) continue;
-    const page = pages.find((known) => known.url === address);
-    if (page !== undefined) kept.push(cleanSource(page));
+    if (typeof address !== 'string') continue;
+    const page = pages.find((known) => known.url !== null && written(known.url) === written(address));
+    if (page !== undefined && !kept.some((source) => source.url === page.url)) kept.push(cleanSource(page));
   }
   return kept.slice(0, SOURCES_MAX);
+}
+
+/** One form for the ways to write an address, such as a site with and without the slash after it. */
+function written(address: string): string {
+  return URL.parse(address)?.href ?? address;
+}
+
+/** Of many pages the ones that `text` is about go first: a feed has thirty entries, and a message tells of three. */
+export function sourcesAbout(pages: readonly PersonalSource[], text: string, max: number): PersonalSource[] {
+  if (pages.length <= max) return firstSources(pages, max);
+  const said = pages.map(({ title }) => sharedWords(title, text) / Math.max(1, realWords(title).size));
+  const named = pages.filter((_, i) => said[i]! >= ABOUT_LEAST);
+  return firstSources(named.length === 0 ? pages : named, max);
 }
 
 /** The pages themselves, for a run or a message that named none. */

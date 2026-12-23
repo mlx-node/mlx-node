@@ -238,6 +238,16 @@ function authorWords({ by, createdAt, updatedAt }: MemoryNote): string {
   return by === 'person' && updatedAt > createdAt ? MEMORY.changedByPerson : MEMORY.by[by];
 }
 
+const END_MARKS = new Set(['.', '!', '?', '…', ',', ';', ':', '。', '！', '？', '，', '；', '：']);
+
+/** The text without its case, its spaces and its end marks. */
+function plainWords(text: string): string {
+  const words = splitWhitespace(text.toLowerCase()).join('');
+  let end = words.length;
+  while (end > 0 && END_MARKS.has(words[end - 1]!)) end -= 1;
+  return words.slice(0, end);
+}
+
 /** The words of a note. The copy that flies in draws the same face, so it lands exactly on the row. */
 export function MemoryFace<K extends string>({
   note,
@@ -249,8 +259,18 @@ export function MemoryFace<K extends string>({
   words?: readonly string[];
 }): ReactElement {
   const now = Date.now();
+  // The words of the user as the note has them already: the line would say them twice, so the source has their link.
+  const isSaidTwice = note.quote !== null && plainWords(note.quote) === plainWords(note.text);
+  const quote = isSaidTwice ? null : note.quote;
   const facts: ReactNode[] = [
-    authorWords(note),
+    isSaidTwice && note.quoteTo !== undefined && note.quoteTo !== null ? (
+      <Link key="author" className={styles.quoteLink} to={note.quoteTo} title={MEMORY.quoteTip}>
+        {authorWords(note)}
+        <span className={styles.srOnly}>{`. ${MEMORY.quoteTip}`}</span>
+      </Link>
+    ) : (
+      authorWords(note)
+    ),
     <time key="day" dateTime={new Date(note.updatedAt).toISOString()} title={momentWords(note.updatedAt, now, zone)}>
       {dayWords(note.updatedAt, now, zone)}
     </time>,
@@ -272,16 +292,16 @@ export function MemoryFace<K extends string>({
       <p className={styles.rowText}>
         <Matched text={note.text} words={words} />
       </p>
-      {note.quote === null || note.quote === '' ? null : (
+      {quote === null || quote === '' ? null : (
         <p className={styles.rowQuote}>
           {note.quoteTo === undefined || note.quoteTo === null ? (
             <q>
-              <Matched text={note.quote} words={words} />
+              <Matched text={quote} words={words} />
             </q>
           ) : (
             <Link className={styles.quoteLink} to={note.quoteTo} title={MEMORY.quoteTip}>
               <q>
-                <Matched text={note.quote} words={words} />
+                <Matched text={quote} words={words} />
               </q>
               <span className={styles.srOnly}>{`. ${MEMORY.quoteTip}`}</span>
             </Link>

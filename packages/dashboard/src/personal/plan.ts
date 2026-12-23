@@ -10,6 +10,7 @@ import {
   WEEKDAYS,
   type JobInput,
   type JobKind,
+  type JobState,
   type MonitorTarget,
   type Plan,
   type Weekday,
@@ -34,8 +35,9 @@ import {
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 86_400_000;
+export const DAY_MINUTES = 24 * 60;
 /** Longer than this between two runs is a plan with days. */
-export const EVERY_MAX_MINUTES = 7 * 24 * 60;
+export const EVERY_MAX_MINUTES = 7 * DAY_MINUTES;
 const YEARS_AHEAD = 10;
 /** A routine later than this is not made up for. */
 export const ROUTINE_LATE_MAX_MS = DAY_MS / 2;
@@ -48,7 +50,7 @@ export function nextTime(plan: Plan, after: number, zone: string): number | null
     case 'once':
       return plan.at > after ? plan.at : null;
     case 'every':
-      return after + plan.minutes * MINUTE_MS;
+      return onBeat(plan.minutes, after, 1, zone);
     case 'week':
       return nextOfWeek(plan, after, zone);
     case 'month': {
@@ -63,6 +65,25 @@ export function nextTime(plan: Plan, after: number, zone: string): number | null
       return firstAfter(after, 3, (i) => monthDay(year + i, plan.month, plan.day, plan.time, zone));
     }
   }
+}
+
+/** `every` whole days. Its hour is that of its last time: the plan itself has none. */
+export function isEveryDays(plan: Plan): plan is Extract<Plan, { type: 'every' }> {
+  return plan.type === 'every' && plan.minutes % DAY_MINUTES === 0;
+}
+
+/** `steps` times later. Whole days go by the calendar: 09:00 stays 09:00 when summer time begins or ends. */
+function onBeat(minutes: number, from: number, steps: number, zone: string): number {
+  if (steps === 0 || minutes % DAY_MINUTES !== 0) return from + steps * minutes * MINUTE_MS;
+  const { date, time } = localOf(from, zone);
+  return momentAt(addDays(date, (steps * minutes) / DAY_MINUTES), time, zone);
+}
+
+/** The steps from `from` to the first time after `now`. Below zero when that one is before `from`. */
+function stepsTo(minutes: number, from: number, now: number, zone: string): number {
+  let steps = Math.floor((now - from) / (minutes * MINUTE_MS));
+  while (onBeat(minutes, from, steps, zone) <= now) steps++;
+  return steps;
 }
 
 function monthDay(year: number, month: number, day: number, time: string, zone: string): number {
@@ -114,8 +135,7 @@ export function nextTimes(plan: Plan, after: number, zone: string, count = 3): n
 export function lastMissed(plan: Plan, planned: number, now: number, zone: string): number {
   if (plan.type === 'once' || planned > now) return planned;
   if (plan.type === 'every') {
-    const step = plan.minutes * MINUTE_MS;
-    return planned + Math.floor((now - planned) / step) * step;
+    return onBeat(plan.minutes, planned, stepsTo(plan.minutes, planned, now, zone) - 1, zone);
   }
   const window = plan.type === 'week' ? 15 * DAY_MS : plan.type === 'month' ? 63 * DAY_MS : 800 * DAY_MS;
   let last = planned;
@@ -132,11 +152,22 @@ export function timeAfter(plan: Plan, planned: number, now: number, zone: string
   return plan.type === 'every' ? nextTime(plan, lastMissed(plan, planned, now, zone), zone) : nextTime(plan, now, zone);
 }
 
-/** The first time of a job that is turned on now: a monitor looks at once, and a task without a later time starts. */
-export function firstTime(job: Pick<JobInput, 'kind' | 'plan'>, now: number, zone: string): number | null {
+/**
+ * The first time of a job that is turned on now: a monitor looks at once, and a task without a later time starts.
+ * `nextAt`: the time the job had until now, or was made for on its card. A plan of whole days has its hour from it.
+ */
+export function firstTime(
+  job: Pick<JobInput, 'kind' | 'plan'> & { state?: JobState; nextAt?: number | null },
+  now: number,
+  zone: string,
+): number | null {
   if (job.kind === 'monitor') return now;
   if (job.kind === 'task') return job.plan.type === 'once' ? Math.max(job.plan.at, now) : now;
-  return nextTime(job.plan, now, zone);
+  const { plan, state, nextAt = null } = job;
+  if (!isEveryDays(plan) || nextAt === null) return nextTime(plan, now, zone);
+  // On a card it is the first day that the user named. Else a far one is the time of another plan.
+  if (state === 'draft' && nextAt > now) return nextAt;
+  return onBeat(plan.minutes, nextAt, stepsTo(plan.minutes, nextAt, now, zone), zone);
 }
 
 // ---- Checks ------------------------------------------------------------------------------------------------------

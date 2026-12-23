@@ -8,12 +8,14 @@ struct PersonalWordsTests {
   private static func date(_ text: String) throws -> Date { try #require(ISO8601DateFormatter().date(from: text)) }
 
   /// A phone in New York, at noon on Tuesday 2026-12-22.
-  private func times(_ zone: String?, now: String = "2026-12-22T12:00:00-05:00") throws -> PersonalTimes {
+  private func times(
+    _ zone: String?, now: String = "2026-12-22T12:00:00-05:00", locale: String = "en_GB"
+  ) throws -> PersonalTimes {
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = try #require(TimeZone(identifier: "America/New_York"))
     return PersonalTimes(
       zone: zone.flatMap(TimeZone.init(identifier:)), now: try Self.date(now), calendar: calendar,
-      locale: Locale(identifier: "en_GB"))
+      locale: Locale(identifier: locale))
   }
 
   private func job(_ kind: String, _ plan: JSON, nextAt: Date?, state: String = "on", _ more: [String: JSON] = [:]) throws
@@ -70,14 +72,70 @@ struct PersonalWordsTests {
     let friday = try Self.date("2026-12-25T16:00:00+01:00"), every: JSON = ["type": "every", "minutes": 15]
     #expect(away.next(try job("routine", week, nextAt: friday)) == "Next: Friday 16:00 (10:00 here)")
     #expect(away.next(try job("routine", week, nextAt: friday, state: "paused")) == nil)
-    // Its plan says the time already, on the clock of the computer.
+    // Its plan says the time already.
     let once: JSON = ["type": "once", "at": friday.milliseconds]
-    #expect(away.next(try job("reminder", once, nextAt: friday)) == "10:00 here")
-    #expect(try times(nil).next(try job("reminder", once, nextAt: friday)) == nil)
+    #expect(away.next(try job("reminder", once, nextAt: friday)) == nil)
     // A look takes a moment, and the list says its end a little later.
     let looks = try [-30.0, -119, -121].map { try job("monitor", every, nextAt: away.now + $0) }
     #expect(looks.map(away.next) == ["Next: in 1 min", "Next: in 1 min", "Due now"])
     #expect(away.next(try job("routine", week, nextAt: away.now - 30)) == "Due now")
+  }
+
+  /// The sentences of the computer, with the clock of this phone.
+  @Test(arguments: [
+    (["type": "week", "days": ["fri", "wed", "tue", "thu", "mon"], "time": "08:00", "every": 1], "Weekdays at 8:00"),
+    (["type": "week", "days": ["fri"], "time": "16:05", "every": 1], "Every Friday at 16:05"),
+    (["type": "week", "days": ["fri"], "time": "16:05", "every": 2], "Every second Friday at 16:05"),
+    (["type": "week", "days": ["fri", "mon", "wed"], "time": "00:00"], "Every Monday, Wednesday and Friday at 0:00"),
+    (["type": "week", "days": ["sun", "sat"], "time": "10:00", "every": 2], "Every second week, weekends at 10:00"),
+    (
+      ["type": "week", "days": ["mon", "tue"], "time": "9:30", "every": 2],
+      "Every second week on Monday and Tuesday at 9:30"
+    ),
+    (["type": "month", "day": 31, "time": "23:59"], "On the last day of each month at 23:59"),
+    (["type": "month", "day": 22, "time": "09:00"], "Monthly on the 22nd at 9:00"),
+    (["type": "month", "day": 12, "time": "09:00"], "Monthly on the 12th at 9:00"),
+    (["type": "year", "month": 2, "day": 29, "time": "09:00"], "Every year on 29 February at 9:00"),
+    (["type": "every", "minutes": 60], "Every hour"), (["type": "every", "minutes": 90], "Every 90 minutes"),
+    (["type": "every", "minutes": 2_880], "Every 2 days"), (["type": "every", "minutes": 10_080], "Every week"),
+  ] as [(JSON, String)])
+  func aPlanInWords(_ json: JSON, _ words: String) throws {
+    let plan = try #require(JobPlan(json))
+    // The clock of the plan is that of the computer, wherever the phone is.
+    #expect(try times("Asia/Tokyo").words(plan) == words && times(nil).words(plan) == words)
+  }
+
+  @Test func aPlanAndItsNextTimeHaveOneClock() throws {
+    let week: JSON = ["type": "week", "days": ["fri"], "time": "16:00"], here = try times(nil, locale: "en_US")
+    let routine = try job("routine", week, nextAt: try Self.date("2026-12-25T16:00:00-05:00"))
+    // The space before PM is a narrow one.
+    let line = "\(here.when(routine)) · \(here.next(routine) ?? "")".replacing("\u{202F}", with: " ")
+    #expect(line == "Every Friday at 4:00 PM · Next: Friday 4:00 PM")
+  }
+
+  @Test func aPlanThatComesOnce() throws {
+    let friday = try Self.date("2026-12-25T16:00:00+01:00"), once: JSON = ["type": "once", "at": friday.milliseconds]
+    let away = try times("Europe/Ljubljana"), draft = try job("reminder", once, nextAt: nil, state: "draft")
+    #expect(away.when(draft) == "Friday at 16:00 (10:00 here)")
+    #expect(try times(nil).when(draft) == "Friday at 10:00")
+    #expect(try times(nil, now: "2026-12-24T08:00:00-05:00").when(draft) == "Tomorrow at 10:00")
+    // Its time is over: a task on a card starts with the press, and one that ran keeps its time.
+    let late = try times(nil, now: "2026-12-25T11:00:00-05:00")
+    #expect(late.when(draft) == "Today at 10:00")
+    #expect(late.when(try job("task", once, nextAt: nil, state: "draft")) == "At once")
+    #expect(late.when(try job("task", once, nextAt: nil, state: "ended", ["neverOn": true])) == "At once")
+    #expect(late.when(try job("task", once, nextAt: nil, state: "ended")) == "Today at 10:00")
+  }
+
+  @Test func aChangeSaysItsNewPlan() throws {
+    let week: JSON = ["type": "week", "days": ["fri"], "time": "16:00"], every: JSON = ["type": "every", "minutes": 60]
+    func words(_ input: JSON) throws -> String {
+      let job = try job("routine", every, nextAt: nil, ["proposal": ["input": input, "when": "At full moon"]])
+      return try times(nil).when(try #require(job.proposal))
+    }
+    #expect(try words(["kind": "routine", "plan": week]) == "Every Friday at 16:00")
+    // This app does not know such a plan, so the words of the computer stay.
+    #expect(try words(["kind": "routine", "plan": ["type": "moon"]]) == "At full moon")
   }
 
   @Test func untilWhenSomethingCounts() throws {
@@ -162,12 +220,12 @@ struct PersonalWordsTests {
     #expect(try !job("routine", plan, nextAt: nil, state: "on", ["neverOn": true]).wasNeverOn)
   }
 
-  @Test func onlyAReminderThatComesOnceCanPass() throws {
+  @Test func whatComesOnceCanPass() throws {
     let once: JSON = ["type": "once", "at": 1_000]
     func passed(_ kind: String, _ plan: JSON, at seconds: Double) throws -> Bool {
       try job(kind, plan, nextAt: nil, state: "draft").hasPassed(at: Date(timeIntervalSince1970: seconds))
     }
-    #expect(try passed("reminder", once, at: 1) && !passed("reminder", once, at: 0.9))
+    #expect(try passed("reminder", once, at: 1) && !passed("reminder", once, at: 0.9) && passed("routine", once, at: 1))
     // A task whose time is over starts at once.
     #expect(try !passed("task", once, at: 2) && !passed("reminder", ["type": "every", "minutes": 60], at: 2))
   }

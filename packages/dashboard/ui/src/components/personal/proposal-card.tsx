@@ -72,9 +72,19 @@ function useLatestJob(id: string, answered: PersonalJob | null): LatestJob {
   return { job, isGone, failed: job !== null || error === null ? null : { error, reload, isLoading: isRefreshing } };
 }
 
+/** The end of a run and the end that it gives its job are written together. A later end is one by the user or the app. */
+const SAME_WRITE_MS = 1_000;
+
+/** Its last run told the user something, now or with the brief, and that was the end of the job. */
+function didItsWork({ last, updatedAt }: PersonalJob): boolean {
+  if (last === null || last.endedAt === null || (last.result !== 'told' && last.result !== 'brief')) return false;
+  return Math.abs(updatedAt - last.endedAt) < SAME_WRITE_MS;
+}
+
 function stateOf(job: PersonalJob): AgentPlanState {
   if (job.state === 'draft' || job.proposal !== null) return 'waiting';
-  return job.state === 'ended' ? 'discarded' : 'on';
+  if (job.state !== 'ended') return 'on';
+  return didItsWork(job) ? 'done' : 'discarded';
 }
 
 function wordsOf(job: PersonalJob): Partial<AgentPlanWords> {

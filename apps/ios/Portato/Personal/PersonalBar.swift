@@ -5,6 +5,7 @@ import SwiftUI
 struct PersonalBar: View {
   let actions: PersonalActions
   let draft: Draft
+  let typed: () -> Void
   @Environment(Portato.self) private var portato
   @Environment(Navigator.self) private var navigator
   @State private var queued: QueuedMessage?
@@ -17,9 +18,11 @@ struct PersonalBar: View {
   private var state: ThreadState? { live?.state }
   private var isBusy: Bool { state?.isBusy == true || state?.isCompacting == true }
 
-  /// The model of the live session, or the one that the computer starts with.
+  /// The model that takes the next message: the person's choice for Personal, the one of the live session, or the one
+  /// that the computer starts with. A choice can be gone from the computer.
   private var model: ChatModel? {
-    session.state?.model(state?.conversation?.modelId ?? session.state?.defaultModelId)
+    let ids = [store.modelId, state?.conversation?.modelId, session.state?.defaultModelId]
+    return ids.lazy.compactMap { session.state?.model($0) }.first
   }
 
   private var blocked: String? {
@@ -62,7 +65,10 @@ struct PersonalBar: View {
     .motion(Motion.smooth, value: store.unsent.map(\.id))
     .motion(Motion.smooth, value: state?.queue.items.map(\.id))
     .sensoryFeedback(.error, trigger: failures)
-    .onChange(of: draft.text) { store.typing() }
+    .onChange(of: draft.text) {
+      store.typing()
+      typed()
+    }
     .sheet(item: $queued) { item in
       if let live { QueueEdit(store: live, item: item, giveBack: { draft.giveBack($0) }, notice: notice) }
     }

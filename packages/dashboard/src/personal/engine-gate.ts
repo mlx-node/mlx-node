@@ -36,7 +36,7 @@ export interface EngineGateDeps {
   remote: () => boolean;
   /** `ChatService.state()`. */
   state: () => Promise<EngineState>;
-  /** The memory pressure the engine's live file names; null when it names none. */
+  /** The memory pressure of this computer; null when nothing names it. */
   pressure: () => Promise<'normal' | 'warning' | 'critical' | null>;
   /** The Images page makes a picture. */
   pictures: () => boolean;
@@ -86,7 +86,7 @@ export class EngineGate {
     if (!options.mayUseBattery && this.deps.presence()?.onBattery === true) return { free: false, why: 'battery' };
     const now = await this.look();
     if (now.free && this.deps.asks()) return { free: false, why: 'busy' };
-    return now.free ? { free: true, modelId: now.modelId } : now;
+    return now.free ? { free: true, modelId: now.modelId, loads: now.loads } : now;
   }
 
   /** The user is at work: a turn of theirs runs in the thread, an answer gets its view, or they typed a moment ago. */

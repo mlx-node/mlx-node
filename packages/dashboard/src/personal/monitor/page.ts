@@ -2,7 +2,7 @@
 
 import { readableText } from '../../chat/web/html-text.js';
 import type { MonitorLook, MonitorNews } from '../ports.js';
-import type { PersonalSource } from '../types.js';
+import type { LastRead, PersonalSource } from '../types.js';
 import { siteFailure } from './failure.js';
 import {
   labelOf,
@@ -13,8 +13,10 @@ import {
   siftNoise,
   type Streaks,
   unitIds,
+  withoutCutEnd,
 } from './page-diff.js';
-import { lookForTerms, pageUnits, plainUnit, unitsAround } from './page-units.js';
+import { lookForTerms, MAX_UNITS, pageUnits, plainUnit, unitsAround } from './page-units.js';
+import { wallOf } from './page-wall.js';
 import { readValidators, type SiteReader, type SiteText, writeValidators } from './site-reader.js';
 import { changeData, firstData, line, namesOf, quoted, readSeen, shortHash, strings, tagLimit } from './text.js';
 
@@ -22,6 +24,14 @@ const SEEN_VERSION = 1;
 /** Text kept for "Before". Past it a paragraph is known by its key: a change still shows, its old text does not. */
 const KEPT_CHARS = 40_000;
 const ROW_CHARS = 700;
+/** What the open row of a monitor shows: about two lines. */
+const READ_TITLE_CHARS = 50;
+const READ_CHARS = 110;
+
+/** No page has this sign, of the private use area. */
+const CUT_MARK = '\ue000';
+/** Ends the tag, the script or the comment that a cut went through: the mark is then in the text of the part it cut. */
+const CUT_END = `${CUT_MARK}'"></script></style>-->${CUT_MARK}`;
 
 export interface LookContext {
   reader: SiteReader;
@@ -35,7 +45,7 @@ export async function lookAtPage(
   context: LookContext,
 ): Promise<MonitorLook> {
   const terms = lookForTerms(target.lookFor);
-  const of = shortHash(JSON.stringify([target.url, terms]));
+  const of = seenKey(target.url, terms);
   const known = readSeen(seen, SEEN_VERSION, of);
   const reply = await context.reader.read({
     address: target.url,
@@ -48,19 +58,31 @@ export async function lookAtPage(
     // Nothing changed at this look, so no place has changed in each of the last ones.
     return { type: 'same', seen: JSON.stringify({ ...known, streaks: {} }) };
   }
-  const page = readableText(reply.text, reply.contentType, undefined, tagLimit(reply.text));
-  const all = pageUnits(page?.text ?? '');
+  const html = reply.isCut ? reply.text + CUT_END : reply.text;
+  const page = readableText(html, reply.contentType, undefined, tagLimit(html));
+  const read = pageUnits(page?.text ?? '');
+  const all = read.filter((unit) => !unit.includes(CUT_MARK));
   if (page === null || all.length === 0) return siteFailure('no-text');
-  const units = unitsAround(all, terms);
+  const wall = wallOf({ asked: target.url.trim(), got: reply.url, htmlChars: reply.text.length, units: all });
+  if (wall !== null) return siteFailure(wall);
+  // Without the mark the content of the page has its end before the cut.
+  const isCut = all.length < read.length || all.length === MAX_UNITS;
+  const around = unitsAround(all, terms);
+  const isMissing = terms.length > 0 && around.length === 0;
+  const units = isMissing ? all : around;
   const title = line(page.title, 160) === '' ? null : line(page.title, 160);
-  const write = (streaks: Streaks): string => seenText({ of, title, reply, units, streaks });
+  const write = (streaks: Streaks): string => seenText({ of, title, reply, units, streaks, isMissing, isCut });
   const source: PersonalSource = { title: title ?? new URL(reply.url).hostname, url: target.url.trim() };
-  const view: View = { source, wanted: terms.length === 0 ? null : terms.map((words) => words.join(' ')) };
+  const view: View = { source, wanted: terms.map((words) => words.join(' ')), isMissing, isCut };
   if (known === null) return { type: 'first', seen: write({}), title, now: firstNews(units, view) };
 
   const old: PageSide = { ids: strings(known.ids), texts: strings(known.units) };
-  const now = pageSide(units);
-  const { changes, streaks, ignored } = siftNoise(pageChanges(old, now), old, now, streaksOf(known.streaks));
+  // The other side is what the last look kept: all of the page, or the part around the words.
+  const isAll = terms.length === 0 || known.missing === true;
+  const now = pageSide(isAll ? all : around);
+  const found = pageChanges(old, now);
+  const real = isAll ? withoutCutEnd(found, { side: old, isCut: known.cut === true }, { side: now, isCut }) : found;
+  const { changes, streaks, ignored } = siftNoise(real, old, now, streaksOf(known.streaks));
   const nameOf = (item: (typeof ignored)[number]): string => ignoredName(item, old, now);
   const starts = ignored.filter((item) => item.fresh).map(nameOf);
   if (changes.length === 0) {
@@ -69,15 +91,23 @@ export async function lookAtPage(
   return {
     type: 'news',
     seen: write(streaks),
-    news: changeNews({ changes, old, now, view, ignored: ignored.map(nameOf) }),
+    news: changeNews({ changes, old, now, view, isAll, ignored: ignored.map(nameOf) }),
     ...(starts.length === 0 ? {} : { ignored: starts.slice(0, 5) }),
   };
 }
 
 interface View {
   source: PersonalSource;
-  /** The words the person watches for; null: the whole page. */
-  wanted: string[] | null;
+  /** The words the person watches for; none: the whole page. */
+  wanted: string[];
+  /** The page does not have them, so all of it counts until it does. */
+  isMissing: boolean;
+  /** Only the first part of the page was read. */
+  isCut: boolean;
+}
+
+function seenKey(url: string, terms: readonly (readonly string[])[]): string {
+  return shortHash(JSON.stringify([url, terms]));
 }
 
 function seenText(input: {
@@ -86,6 +116,8 @@ function seenText(input: {
   reply: SiteText;
   units: readonly string[];
   streaks: Streaks;
+  isMissing: boolean;
+  isCut: boolean;
 }): string {
   const kept: string[] = [];
   let chars = 0;
@@ -102,7 +134,21 @@ function seenText(input: {
     units: kept,
     ids: unitIds(input.units),
     streaks: input.streaks,
+    missing: input.isMissing,
+    cut: input.isCut,
   });
+}
+
+/** What the last look read, for a person who asks if it is their page. Null: no look of this target ended well yet. */
+export function lastRead(target: { url: string; lookFor: string | null }, seen: string | null): LastRead | null {
+  const known = readSeen(seen, SEEN_VERSION, seenKey(target.url, lookForTerms(target.lookFor)));
+  if (known === null) return null;
+  const start = strings(known.units).slice(0, READ_CHARS).map(plainUnit).join(' · ');
+  return {
+    title: typeof known.title === 'string' ? line(known.title, READ_TITLE_CHARS) : null,
+    text: line(start, READ_CHARS),
+    lacksWords: known.missing === true,
+  };
 }
 
 function streaksOf(value: unknown): Streaks {
@@ -112,18 +158,25 @@ function streaksOf(value: unknown): Streaks {
 
 // ---- Words -------------------------------------------------------------------------------------------------------
 
-function headOf(view: View): string {
-  const title = `Page: ${quoted(view.source.title, 160)}`;
-  return view.wanted === null ? title : `${title}, only the text around ${namesOf(view.wanted, 5, 40)}`;
+/** `isAll`: this look compared all of the page. */
+function headOf({ source, wanted, isMissing }: View, isAll: boolean): string {
+  if (isAll && isMissing) {
+    const words = namesOf(wanted, 3, 30);
+    return `Page: ${quoted(source.title, 100)}. The page does not have ${words}, so all of it is compared.`;
+  }
+  const title = `Page: ${quoted(source.title, 160)}`;
+  return isAll ? title : `${title}, only the text around ${namesOf(wanted, 5, 40)}`;
 }
 
+const CUT_ROW = '- Only the first part of the page is compared.';
+
 function firstNews(units: readonly string[], view: View): MonitorNews {
-  const missing = `- The page does not have ${namesOf(view.wanted ?? [], 5, 40)} now.`;
-  const rows = units.length === 0 ? [missing] : units.map((unit) => `- ${line(plainUnit(unit), ROW_CHARS)}`);
+  const rows = units.map((unit) => `- ${line(plainUnit(unit), ROW_CHARS)}`);
+  if (view.isCut) rows.unshift(CUT_ROW);
   return {
     slot: shortHash(units.join('\n')),
     summary: `First look at ${quoted(view.source.title, 100)}.`,
-    data: firstData({ head: headOf(view), rows }),
+    data: firstData({ head: headOf(view, view.isMissing || view.wanted.length === 0), rows }),
     sources: [view.source],
   };
 }
@@ -141,9 +194,10 @@ function changeNews(input: {
   old: PageSide;
   now: PageSide;
   view: View;
+  isAll: boolean;
   ignored: readonly string[];
 }): MonitorNews {
-  const { old, now, view } = input;
+  const { old, now, view, isAll } = input;
   const changed: string[] = [];
   const before: string[] = [];
   for (const change of input.changes) {
@@ -157,11 +211,14 @@ function changeNews(input: {
     } else changed.push(`- New: ${unitRow(now, change.now)}`);
     if (change.type !== 'new') before.push(`- ${unitRow(old, change.old)}`);
   }
-  if (view.wanted !== null && now.ids.length === 0) {
-    changed.unshift(`- The page does not have ${namesOf(view.wanted, 5, 40)} any more.`);
+  // With words to look for, all of the page counted only because the last look did not find them.
+  if (view.wanted.length > 0 && view.isMissing !== isAll) {
+    const words = namesOf(view.wanted, 5, 40);
+    changed.unshift(view.isMissing ? `- The page does not have ${words} any more.` : `- The page has ${words} now.`);
   }
   if (before.length === 0) before.push('- The page did not have the new text.');
   const slot = shortHash(changed.join('\n'));
+  if (view.isCut) changed.push(CUT_ROW);
   // The model must know it: the price of the user may be the very part that is left out.
   if (input.ignored.length > 0) {
     changed.push(`- Not compared, because it changes at each look: ${namesOf(input.ignored, 2, 60)}.`);
@@ -169,7 +226,7 @@ function changeNews(input: {
   return {
     slot,
     summary: summaryOf(input.changes),
-    data: changeData({ head: headOf(view), changed, before }),
+    data: changeData({ head: headOf(view, isAll), changed, before }),
     sources: [view.source],
   };
 }

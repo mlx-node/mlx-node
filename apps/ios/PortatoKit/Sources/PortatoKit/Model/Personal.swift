@@ -77,6 +77,9 @@ public enum NoteAuthor: String, Sendable {
 }
 
 public struct PersonalNote: Sendable, Equatable, Identifiable {
+  /// `PERSONAL_LIMITS.noteText`
+  public static let maxText = 400
+
   public var id: String
   public var kind: NoteKind
   public var text: String
@@ -249,6 +252,8 @@ public enum WaitReason: String, Sendable {
   case otherComputer = "other-computer"
   /// The day's runs are used up.
   case limit
+  /// It did not start, and it tries again later.
+  case retry
 }
 
 public struct PersonalSource: Sendable, Equatable {
@@ -379,6 +384,12 @@ public struct JobInput: Sendable, Equatable {
     isUnknown = reads == nil || delivery == nil || (hasTarget && target == nil)
   }
 
+  /// Its one time is over: only a new time turns it on. A task starts at once then.
+  public func hasPassed(at now: Date = .now) -> Bool {
+    guard kind != .task, case .once(let at) = plan else { return false }
+    return at <= now
+  }
+
   /// A reminder comes in the quiet hours too: the person chose its time.
   public init(reminder title: String, plan: JobPlan) {
     kind = .reminder
@@ -405,7 +416,8 @@ public struct PersonalJob: Sendable, Equatable, Identifiable {
   /// A change that the agent proposes to a job that is on.
   public struct Proposal: Sendable, Equatable {
     public var input: JobInput
-    public var when: String
+    /// Its plan in the words of the computer, only when this app does not know it.
+    public var when: String?
   }
 
   public var id: String
@@ -413,7 +425,7 @@ public struct PersonalJob: Sendable, Equatable, Identifiable {
   public var state: JobState
   /// The person's own words; nil for a job made on a page.
   public var quote: String?
-  /// The plan in words, from the computer.
+  /// The plan in the words of the computer. ``PersonalTimes/when(_:)`` has it in the form of this phone.
   public var when: String
   public var nextAt: Date?
   public var pausedUntil: Date?
@@ -441,10 +453,15 @@ public struct PersonalJob: Sendable, Equatable, Identifiable {
   public var title: String { input.title }
   /// It waits for the person: a draft, or a change to a job that is on.
   public var isProposed: Bool { state == .draft || proposal != nil }
-  /// A reminder whose one time is over: only a new time turns it on.
-  public func hasPassed(at now: Date = .now) -> Bool {
-    guard kind == .reminder, case .once(let at) = input.plan else { return false }
-    return at <= now
+  /// See ``JobInput/hasPassed(at:)``.
+  public func hasPassed(at now: Date = .now) -> Bool { input.hasPassed(at: now) }
+  /// It is over because its last run told the person something, now or with the brief. The end of a run and the end
+  /// that it gives its job are written together, so a later end is one by the person or the app.
+  public var didItsWork: Bool {
+    guard state == .ended, let last, last.result == .told || last.result == .brief, let end = last.endedAt else {
+      return false
+    }
+    return abs(updatedAt.timeIntervalSince(end)) < 1
   }
 
   init?(_ json: JSON) {
@@ -461,7 +478,7 @@ public struct PersonalJob: Sendable, Equatable, Identifiable {
       let known = JobInput(json.proposal.input)
       var change = known ?? input
       if known == nil { change.isUnknown = true }
-      proposal = Proposal(input: change, when: json.proposal.when.string ?? "")
+      proposal = Proposal(input: change, when: known == nil ? json.proposal.when.string ?? "" : nil)
     }
     live = PersonalRun(json.live)
     waiting = json.waiting.string.flatMap(WaitReason.init)
@@ -707,9 +724,11 @@ public struct PersonalState: Sendable, Equatable {
   }
   /// The person asked for a reminder or a note, and the answer made no record.
   public struct NotSet: Sendable, Equatable {
+    public enum Wish: String, Sendable { case reminder, note }
     public var sessionId: String
     public var text: String
     public var at: Date
+    public var wish: Wish
   }
   /// A list is loaded again when its number moved.
   public struct Revisions: Sendable, Equatable {
@@ -766,7 +785,9 @@ public struct PersonalState: Sendable, Equatable {
     needs = json.needs.int ?? 0
     unread = json.unread.array.compactMap(\.string)
     notSet = json.notSet.sessionId.string.map {
-      NotSet(sessionId: $0, text: json.notSet.text.string ?? "", at: json.notSet.at.date ?? .distantPast)
+      NotSet(
+        sessionId: $0, text: json.notSet.text.string ?? "", at: json.notSet.at.date ?? .distantPast,
+        wish: json.notSet.wish.string.flatMap(NotSet.Wish.init) ?? .reminder)
     }
     keepsNotesBack = json.engineElsewhere.allowed.bool == false
     let rev = json.rev
@@ -862,7 +883,7 @@ public struct ThreadPartBody: Sendable, Equatable {
   public var entries: [TranscriptEntry]
   public var metrics: [TurnMetric]
   public var messages: [PersonalMessage]
-  /// `message:<id>` or `job:<id>` by the place of a message among the person's messages of this part.
+  /// What a message of the person answers or changes, in words, by its place among the person's messages of this part.
   public var about: [Int: String]
   public var transcriptError: String?
 

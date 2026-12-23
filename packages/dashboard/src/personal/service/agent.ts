@@ -4,7 +4,7 @@ import { readHead, refusalText } from '../../chat/personal/result-text.js';
 import { pastedTexts } from '../../chat/typed-words.js';
 import { PersonalBroker } from '../broker.js';
 import { privateForWeb, privateRefusal } from '../evidence.js';
-import { nowBlock } from '../now-block.js';
+import { answeredCards, nowBlock } from '../now-block.js';
 import type { KeyKind, PersonalAgentSource, PersonalStore, PersonalTools, SaidRow, ThreadPrompt } from '../ports.js';
 import { threadSystem } from '../prompts.js';
 import { type PersonalSkill, readPersonalSkills, skillLines } from '../skills.js';
@@ -238,6 +238,10 @@ export class AgentSide implements PersonalAgentSource {
           notes: store.notes(),
         };
     const about = subjectOf(store, prompt.about);
+    const cards = answeredCards(
+      [...store.jobs({ states: ['on', 'paused'] }), ...store.endedJobs(CHANGES_MAX)],
+      lastTyped === 0 ? session.startedAt : lastTyped,
+    );
     const block = nowBlock({
       ...core.clock(),
       web: core.deps.webRules() !== null,
@@ -247,12 +251,15 @@ export class AgentSide implements PersonalAgentSource {
       routines: isOn.length - monitors,
       pasted: pastedTexts(prompt.pasted),
       noteChanges,
+      cards,
       about,
       told: store.messages({ limit: TOLD_ROWS, since: lastTyped }),
       setNothing: parts.thread.notSet !== null,
       first: first ? { user: parts.thread.aboutUser(), earlier: parts.thread.earlierOf(session) } : null,
     });
-    const isOfPage = about?.type === 'job' && parts.jobs.isOfPage(about.job);
+    // The title of a card that the user did not want can still be the words of a page.
+    const named = [...(about?.type === 'job' ? [about.job] : []), ...cards.filter((job) => job.state === 'ended')];
+    const isOfPage = named.some((job) => parts.jobs.isOfPage(job));
     if (isOfPage || block.messages.some((message) => quotesPages(store, message))) parts.thread.markRead(sessionId);
     if (noteChanges !== null) parts.thread.gotNotes([...block.noteIds, ...shownNotes(noteChanges)]);
     return { text: block.text, addresses: block.addresses };

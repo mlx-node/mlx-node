@@ -16,7 +16,8 @@ enum LinkRules {
 
 /// The state of a channel's reconnect loop.
 struct LinkLoop {
-  enum Phase { case paused, running, stopped }
+  /// `closing`: a pause waits for the answers of open changes.
+  enum Phase { case paused, running, closing, stopped }
   var phase = Phase.paused
   var state = LinkState.connecting
   var watchers: [Int: AsyncStream<LinkState>.Continuation] = [:]
@@ -42,6 +43,11 @@ protocol LinkHolder: HostChannel, Actor {
   func check() async -> Bool
   /// Moves an open link to a better way when there is one.
   func improve() async
+  /// Stops reading the streams, then waits for the answers of the open changes, but not for long. False when
+  /// ``readAgain()`` came first.
+  func finishChanges() async -> Bool
+  /// Asks for the streams again on the link that stayed open.
+  func readAgain()
   func drop()
   func endStreams()
   func networkChanged() async
@@ -65,14 +71,28 @@ extension LinkHolder {
   private func forgetWatcher(_ id: Int) { loop.watchers[id] = nil }
 
   func start() {
-    guard loop.phase == .paused else { return }
-    loop.phase = .running
-    loop.attempt = 0
-    loop.task = Task { await run() }
+    switch loop.phase {
+    case .paused:
+      loop.phase = .running
+      loop.attempt = 0
+      loop.task = Task { await run() }
+    case .closing:
+      loop.phase = .running
+      readAgain()
+      // Events were missed, so whoever follows the states reads everything again, as after a reconnect.
+      let state = loop.state
+      if state.isOnline {
+        publish(.connecting)
+        publish(state)
+      }
+    case .running, .stopped: break
+    }
   }
 
-  func pause() {
+  func pause() async {
     guard loop.phase == .running else { return }
+    loop.phase = .closing
+    guard await finishChanges(), loop.phase == .closing else { return }
     loop.phase = .paused
     halt()
     publish(.connecting)

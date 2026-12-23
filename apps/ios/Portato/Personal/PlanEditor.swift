@@ -28,6 +28,8 @@ struct PlanEditor: View {
   @State private var problem: String?
   @State private var isSaving = false
   @State private var failures = 0
+  @FocusState private var isTitleFocused: Bool
+  @Environment(\.dynamicTypeSize) private var type
 
   init(session: HostSession, subject: Subject, saved: @escaping () -> Void) {
     self.session = session
@@ -68,26 +70,29 @@ struct PlanEditor: View {
             GroupLabel(title: kind == .reminder ? "Remind me of" : "Title")
             TextField("", text: $edit.title, prompt: Text("What is it?").foregroundStyle(Theme.tertiary), axis: .vertical)
               .lineLimit(1...4)
+              .focused($isTitleFocused)
               .settingsRow()
               .card(radius: Theme.panelRadius)
               .accessibilityLabel("Title")
           }
-          VStack(alignment: .leading, spacing: 8) {
-            GroupLabel(title: "When")
-            VStack(alignment: .leading, spacing: 0) {
-              if edit.choices.count > 1 {
-                choice("Repeat", $edit.repeats, edit.choices, Self.name)
-                Divider().overlay(Theme.border)
+          VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+              GroupLabel(title: "When")
+              VStack(alignment: .leading, spacing: 0) {
+                if edit.choices.count > 1 {
+                  choice("Repeat", $edit.repeats, edit.choices, Self.name)
+                  Divider().overlay(Theme.border)
+                }
+                plan
               }
-              plan
+              .card(radius: Theme.panelRadius)
+              if edit.repeats != .never, edit.repeats != .minutes {
+                Text("The time is that of \(session.host.name).").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+              }
             }
-            .card(radius: Theme.panelRadius)
-            if edit.repeats != .never, edit.repeats != .minutes {
-              Text("The time is that of \(session.host.name).").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+            if edit.gap == nil {
+              NextTimes(input: input, job: job?.id, store: store, isOnline: session.link.isOnline, gap: 24)
             }
-          }
-          if edit.gap == nil {
-            NextTimes(input: input, job: job?.id, store: store, isOnline: session.link.isOnline)
           }
           if let job, job.state == .ended {
             Text(job.wasNeverOn ? "A new time turns it on." : "It ended. A new time turns it on again.").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
@@ -120,6 +125,7 @@ struct PlanEditor: View {
     // A pull does not lose what the person typed. Cancel does.
     .interactiveDismissDisabled(isSaving || edit != first)
     .sensoryFeedback(.error, trigger: failures)
+    .onAppear { if case .reminder = subject, edit.title.isEmpty { isTitleFocused = true } }
     .onChange(of: edit) {
       problem = nil
       // A notification that the person opens closes this sheet.
@@ -190,7 +196,7 @@ struct PlanEditor: View {
   private func choice<Value: Hashable>(
     _ title: String, _ value: Binding<Value>, _ all: [Value], _ name: @escaping (Value) -> String
   ) -> some View {
-    MenuRow(title: title) {
+    MenuRow(title: title, value: name(value.wrappedValue)) {
       Picker(title, selection: value) { ForEach(all, id: \.self) { Text(name($0)).tag($0) } }
     }
   }
@@ -199,16 +205,19 @@ struct PlanEditor: View {
     // The week starts as on this phone.
     let first = Calendar.current.firstWeekday
     let week = (0..<7).map { Weekday(calendarNumber: (first - 1 + $0) % 7 + 1) }
-    return FlowLayout(spacing: 6) {
+    let isLarge = type.isAccessibilitySize
+    // One row on every phone, and as many as it takes for a large type.
+    let layout = isLarge ? AnyLayout(FlowLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 4))
+    return layout {
       ForEach(week, id: \.self) { day in
         let isOn = edit.days.contains(day)
         Button {
           if isOn { edit.days.remove(day) } else { edit.days.insert(day) }
         } label: {
-          Text(day.short).font(.ui(.footnote, .medium))
+          Text(day.short).font(.ui(.footnote, .medium)).lineLimit(1).minimumScaleFactor(0.8)
             .foregroundStyle(isOn ? Theme.background : Theme.foreground)
-            .padding(.horizontal, 10)
-            .frame(minWidth: 44, minHeight: 44)
+            .padding(.horizontal, isLarge ? 10 : 0)
+            .frame(minWidth: isLarge ? 44 : 0, maxWidth: isLarge ? nil : .infinity, minHeight: 44)
             .background(isOn ? Theme.foreground : Theme.muted, in: .capsule)
             .contentShape(.capsule)
         }

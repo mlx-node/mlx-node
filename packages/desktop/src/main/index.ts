@@ -71,6 +71,7 @@ import { createKeepAwake } from './keep-awake.js';
 import { createLaunchVisibility } from './launch-visibility.js';
 import { argsAfterRestart, createLoginItem } from './login-item.js';
 import { fileMenuTemplate, viewMenuTemplate } from './menu-policy.js';
+import { createNoticeBlock, noticeSettingsUrl } from './notice-block.js';
 import { createNoticeRouter, type NoticeRouter, type SystemNotice } from './notices.js';
 import { electronOnePasswordSpawn } from './onepassword-child.js';
 import { createOnePasswordHost, type OnePasswordHost } from './onepassword-host.js';
@@ -177,6 +178,22 @@ let power: PowerWatch | null = null;
 let shownNotification: Notification | null = null;
 /** Same, for "{device} wants to pair"; separate so one notice never drops the other's handler. */
 let shownPairNotification: Notification | null = null;
+/** Same, for the one of {@link noticeBlock}. */
+let shownProbe: Notification | null = null;
+const noticeBlock = createNoticeBlock({
+  platform: process.platform,
+  changed: () => controlPanel?.noticesBlockedChanged(),
+  probe: () => {
+    shownProbe = new Notification({
+      title: 'Notifications are on',
+      body: 'Reminders and questions can show here now.',
+      silent: true,
+    });
+    sendNotification(shownProbe);
+  },
+  now: () => Date.now(),
+  delay,
+});
 let agentUpdates: AgentUpdater | null = null;
 const launchVisibility = createLaunchVisibility();
 
@@ -932,6 +949,7 @@ async function bootstrap(): Promise<void> {
       settings = { ...settings, personalOn };
       scheduleSave();
     },
+    askToNotify,
     start: () => {
       if (!quitting) broker?.start();
     },
@@ -1128,7 +1146,7 @@ async function bootstrap(): Promise<void> {
           if (shownPairNotification === notification) shownPairNotification = null;
         });
         shownPairNotification = notification;
-        notification.show();
+        sendNotification(notification);
       }
       app.dock?.bounce('informational');
     },
@@ -1156,6 +1174,14 @@ async function bootstrap(): Promise<void> {
         settings = { ...settings, notifications };
         scheduleSave();
       },
+      isBlocked: () => noticeBlock.isBlocked(),
+      openSystemSettings: () => {
+        const url = noticeSettingsUrl(process.platform);
+        if (quitting || url === null) return;
+        void shell.openExternal(url).catch((error: unknown) => {
+          console.error('[mlx] could not open the notification settings of the system:', error);
+        });
+      },
     },
     background: {
       get: () => ({ openAtLogin: loginItem.state(), closingQuits: !livesWithoutWindow() }),
@@ -1163,7 +1189,10 @@ async function bootstrap(): Promise<void> {
         if (!quitting) loginItem.set(on);
       },
     },
-    onWindowChange: () => notices?.windowChanged(),
+    onWindowChange: () => {
+      notices?.windowChanged();
+      if (!quitting && controlPanel?.current()?.isFocused() === true) noticeBlock.check();
+    },
     onBounds: (bounds: WindowBounds) => {
       settings = { ...settings, controlPanelWindow: bounds };
       scheduleSave();
@@ -1233,7 +1262,7 @@ async function bootstrap(): Promise<void> {
         if (shownNotification === notification) shownNotification = null;
       });
       shownNotification = notification;
-      notification.show();
+      sendNotification(notification);
     },
     publish: (state) => broker?.publishAppUpdate(state),
     now: () => Date.now(),
@@ -1292,7 +1321,10 @@ async function bootstrap(): Promise<void> {
     updates.start();
     agentUpdates?.start();
     // Personal works with no window to ask for the Control Panel.
-    if (settings.personalOn) broker.start();
+    if (settings.personalOn) {
+      askToNotify();
+      broker.start();
+    }
   }
 
   try {
@@ -1394,6 +1426,22 @@ function refreshUpdates(): void {
   updateNotice?.changed();
 }
 
+/** macOS asks the person once, when Portato first touches the notifications. Any later call changes nothing. */
+function askToNotify(): void {
+  if (process.platform === 'darwin') Notification.isSupported();
+}
+
+/** Every notification leaves here: what becomes of it is all that tells whether the system lets Portato show any. */
+function sendNotification(notification: Notification): void {
+  notification.on('show', () => noticeBlock.shown());
+  notification.on('failed', (_event, error) => {
+    console.error('[mlx] could not show a notification:', error);
+    noticeBlock.failed(error);
+  });
+  noticeBlock.sent();
+  notification.show();
+}
+
 /** The notice router keeps the result, and with it the notification and its click handler. */
 function showSystemNotice(notice: SystemNotice): { close(): void } | null {
   if (!Notification.isSupported()) return null;
@@ -1410,8 +1458,8 @@ function showSystemNotice(notice: SystemNotice): { close(): void } | null {
   });
   notification.on('action', ({ actionIndex }) => notice.buttons[actionIndex]?.onPress());
   notification.on('click', () => notice.onClick());
-  notification.on('failed', (_event, error) => console.error('[mlx] could not show a notification:', error));
-  notification.show();
+  notification.on('failed', () => notice.onFailed());
+  sendNotification(notification);
   return {
     close: () => {
       notification.close();

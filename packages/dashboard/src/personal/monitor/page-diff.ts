@@ -40,6 +40,9 @@ const MAX_REPLACED = 8;
 /** Changed numbers of one paragraph; a row with more is a table of its own. */
 const MAX_NUMBERS = 20;
 
+/** At the end of a cut page this many paragraphs, or a quarter of them, can come and go without a change. */
+const CUT_EDGE = 20;
+
 /** The key of each paragraph: its text, with the text before it for a short one. */
 export function unitIds(units: readonly string[]): string[] {
   return units.map((unit, i) =>
@@ -72,6 +75,34 @@ export function pageChanges(old: PageSide, now: PageSide): PageChange[] {
   for (const at of rest.fresh) changes.push({ type: 'new', now: at });
   for (const at of rest.gone) changes.push({ type: 'gone', old: at });
   return changes.sort((a, b) => placeOf(a) - placeOf(b));
+}
+
+/**
+ * Without what only moved over the end of a page that is cut: text that goes in further up pushes the last paragraphs
+ * out, and text that goes away there brings more of them in.
+ */
+export function withoutCutEnd(
+  changes: readonly PageChange[],
+  old: { side: PageSide; isCut: boolean },
+  now: { side: PageSide; isCut: boolean },
+): PageChange[] {
+  const gone = new Set(changes.flatMap((change) => (change.type === 'gone' ? [change.old] : [])));
+  const fresh = new Set(changes.flatMap((change) => (change.type === 'new' ? [change.now] : [])));
+  const goneTo = now.isCut ? edgeOf(old.side, gone) : old.side.ids.length;
+  const freshTo = old.isCut ? edgeOf(now.side, fresh) : now.side.ids.length;
+  return changes.filter((change) => {
+    if (change.type === 'gone') return change.old < goneTo;
+    return change.type !== 'new' || change.now < freshTo;
+  });
+}
+
+/** The place after the last paragraph that is in both looks, as far as the edge goes. */
+function edgeOf(side: PageSide, changed: ReadonlySet<number>): number {
+  const count = side.ids.length;
+  const least = count - Math.min(CUT_EDGE, Math.floor(count / 4));
+  let end = count;
+  while (end > least && changed.has(end - 1)) end--;
+  return end;
 }
 
 /** Changes read in the order of the new page; what is gone comes last. */

@@ -784,9 +784,12 @@ export function GenericRow({
   const picturesBelow = useContext(PicturesBelowContext);
   const mapped = toolStatus(entry.status);
   const unfinished = !live && (mapped.status === 'running' || mapped.status === 'pending');
-  const status: ToolStatus = unfinished ? 'other' : mapped.status;
-  const output =
-    refusal !== null
+  // A rule of the app stopped it: nothing failed, and the agent's own text names the user.
+  const isQuiet = refusal === 'app';
+  const status: ToolStatus = unfinished || isQuiet ? 'other' : mapped.status;
+  const output = isQuiet
+    ? undefined
+    : refusal !== null
       ? CHAT.refusedCall[refusal]
       : entry.blocked !== undefined
         ? visibleText(entry.blocked)
@@ -822,7 +825,7 @@ export function GenericRow({
       icon={isMonitorTool(entry) ? MONITOR_MARK : GENERIC_MARK}
       title={entry.name === PLAN_TOOL && entry.title === PLAN_TOOL ? undefined : oneLine(entry.title)}
       status={status}
-      statusText={unfinished ? 'not finished' : mapped.statusText}
+      statusText={unfinished ? 'not finished' : isQuiet ? CHAT.refusedCall.app : mapped.statusText}
       durationMs={durationOf(entry)}
       ts={entry.ts}
       detail={

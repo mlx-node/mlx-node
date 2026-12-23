@@ -33,6 +33,8 @@ export const THREAD = {
     placeholder: 'Message {name}',
     placeholderAnswer: 'Your answer',
     notSent: 'Your message was not sent.',
+    /** Continue under an answer that was too long. */
+    notContinued: 'The answer did not go on.',
     /** One that waits for Try again beside a newer one in the box. */
     keptNotSent: '“{words}” was not sent.',
     discard: 'Discard',
@@ -139,6 +141,10 @@ export const THREAD = {
     form: 'New reminder',
     done: 'Reminder set for {when}',
     doneSoon: 'Reminder set',
+    saveNote: 'Save a note',
+    noteSaved: 'Note saved',
+    noteFailed: 'The note was not saved',
+    openMemory: 'Open Memory',
   },
 
   status: {

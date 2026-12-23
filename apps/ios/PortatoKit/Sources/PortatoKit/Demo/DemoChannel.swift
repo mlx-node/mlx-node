@@ -304,9 +304,11 @@ actor DemoChannel: HostChannel {
       if threads[live] == nil { threads[live] = DemoThread(live, .personal, "Personal") }
       let isBusy = threads[live]?.isBusy == true
       try prompt(live, body)
-      personal.prompt(about: body.about.string)
+      // One that waits comes after the others in the queue.
+      let place = threads[live].map { $0.prompts.count + $0.queue.count - 1 } ?? 0
+      personal.prompt(about: body.about.string, at: place)
       sendPersonal()
-      return ["conversationId": .string(live), "reply": isBusy ? ["queued": true] : ["turnId": "t"]]
+      return ["conversationId": .string(live), "reply": isBusy ? ["queued": "q"] : ["turnId": "t"]]
     default:
       let answer = try personal.answer(method, route, query, body)
       sendPersonal()

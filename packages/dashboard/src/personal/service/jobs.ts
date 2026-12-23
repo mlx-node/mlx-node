@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { ApiError } from '../../api/errors.js';
 import { scanAddresses } from '../../chat/agent/address-ledger.js';
 import { whenAt } from '../day-words.js';
-import { firstTime, nextTimes, planProblem, planWords } from '../plan.js';
+import { firstTime, isEveryDays, nextTimes, planProblem, planWords } from '../plan.js';
 import type { JobPatch, JobRow, MonitorChecker, PersonalApi } from '../ports.js';
 import { jobProblem } from '../route-input.js';
 import {
@@ -91,7 +91,7 @@ export class JobDesk {
 
   // ---- Checks ----------------------------------------------------------------------------------------------------
 
-  async preview(input: JobInput, by: 'person' | 'agent'): Promise<JobPreview> {
+  async preview(input: JobInput, jobId?: string): Promise<JobPreview> {
     const { now, zone } = this.core.clock();
     const plan = startingAt(input.plan, now);
     const wrong = planProblem({ ...input, plan }, now, zone);
@@ -103,13 +103,22 @@ export class JobDesk {
           ? []
           : input.kind === 'task'
             ? [firstTime({ ...input, plan }, now, zone)!]
-            : nextTimes(plan, now, zone),
-      problem: wrong ?? this.webProblem(input) ?? (await this.targetProblem(input, by)),
+            : this.previewTimes({ ...input, plan }, jobId),
+      problem: wrong ?? this.webProblem(input) ?? (await this.targetProblem(input, this.targetBy(input, jobId))),
     };
   }
 
+  /** A plan of whole days has its hour from the time the job has. */
+  private previewTimes(input: JobInput, jobId?: string): number[] {
+    const { now, zone } = this.core.clock();
+    const job = this.core.live().store.job(jobId ?? '');
+    if (job === null || input.kind === 'monitor' || !isEveryDays(input.plan)) return nextTimes(input.plan, now, zone);
+    const first = firstTime({ ...input, state: job.state, nextAt: job.nextAt }, now, zone)!;
+    return [first, ...nextTimes(input.plan, first, zone, 2)];
+  }
+
   /** Whose target it is: one that the agent chose is the person's once they accepted it. */
-  targetBy({ target }: JobInput, jobId?: string): 'person' | 'agent' {
+  private targetBy({ target }: JobInput, jobId?: string): 'person' | 'agent' {
     const job = this.core.live().store.job(jobId ?? '');
     if (job === null || target === null) return 'person';
     const open = [job.state === 'draft' ? job.target : null, job.proposal?.input.target ?? null];

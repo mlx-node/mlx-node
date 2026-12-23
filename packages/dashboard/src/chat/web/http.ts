@@ -92,7 +92,7 @@ export type HttpReply =
   | { kind: 'failed'; code: 'timeout' | 'offline' | 'provider-error' };
 
 export type HttpTextReply =
-  | { kind: 'response'; status: number; text: string; contentType: string; headers?: DirectHeaders }
+  | { kind: 'response'; status: number; text: string; contentType: string; headers?: DirectHeaders; isCut?: true }
   | { kind: 'failed'; code: 'timeout' | 'offline' | 'provider-error' | 'blocked' };
 
 export interface HttpTextRequest extends Omit<HttpRequest, 'body'> {

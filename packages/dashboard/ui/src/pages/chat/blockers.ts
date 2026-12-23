@@ -30,6 +30,7 @@ import type { ChatFailure, ChatFailureCode, ChatHostState, ChatMode } from '../.
 import { storeText } from '../../lib/gmail-view';
 import { parseModelDisplay } from '../../lib/model-display';
 import { scratchShown } from '../../lib/paths';
+import { PERSONAL } from '../../lib/personal/personal-strings';
 import type { TranscriptEntry } from '../../lib/types';
 
 export type BlockActionKind =
@@ -95,9 +96,11 @@ function rowBlocker(
   };
 }
 
-function modeTitle(mode: ChatMode): string {
-  return mode === 'work' ? CHAT.modeWork : CHAT.modeChat;
-}
+const MODE_TITLES: Record<ChatMode, string> = {
+  chat: CHAT.modeChat,
+  work: CHAT.modeWork,
+  personal: PERSONAL.title,
+};
 
 function blockedBy(failure: ChatFailure | null, mode: ChatMode, canInstall = true): Blocker {
   const b = CHAT.blockers;
@@ -113,7 +116,7 @@ function blockedBy(failure: ChatFailure | null, mode: ChatMode, canInstall = tru
       return rowBlocker(b['skill-bundle-corrupt'], 'danger', 'alert', null);
     default: {
       const text = failure?.message ?? b['agent-failed'][1];
-      return rowBlocker([fill(CHAT.blockedTitle, { mode: modeTitle(mode) }), text, '', ''], 'danger', 'alert', null);
+      return rowBlocker([fill(CHAT.blockedTitle, { mode: MODE_TITLES[mode] }), text, '', ''], 'danger', 'alert', null);
     }
   }
 }

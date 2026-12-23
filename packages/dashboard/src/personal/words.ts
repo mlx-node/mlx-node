@@ -41,6 +41,16 @@ export function wordsOf(text: string): Word[] {
   return words;
 }
 
+/** A word without its accents. */
+export function plain(word: string): string {
+  return word
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replaceAll('ß', 'ss')
+    .replaceAll('æ', 'ae')
+    .replaceAll('œ', 'oe');
+}
+
 /** Two characters of Chinese, Japanese or Korean text count as one word. */
 export function wordCount(words: readonly Word[]): number {
   return words.reduce((sum, word) => sum + (word.cjk ? 0.5 : 1), 0);

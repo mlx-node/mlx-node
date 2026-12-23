@@ -29,7 +29,7 @@ struct PersonalStartView: View {
       .readableWidth()
     }
     .scrollDismissesKeyboard(.interactively)
-    .safeAreaBar(edge: .bottom, spacing: 0) { bar }
+    .safeAreaInset(edge: .bottom, spacing: 0) { bar }
     .sensoryFeedback(.error, trigger: failures)
   }
 
@@ -44,6 +44,8 @@ struct PersonalStartView: View {
     .padding(.horizontal, 20)
     .padding(.vertical, 12)
     .readableWidth()
+    .background(Theme.background)
+    .overlay(alignment: .top) { Theme.borderSubtle.frame(height: 1) }
   }
 
   private var gap: String? {
@@ -70,9 +72,9 @@ struct PersonalStartView: View {
         .settingsRow()
         .accessibilityLabel("Your name")
       Divider().overlay(Theme.border)
-      MenuRow(title: "Language of messages") {
-        Picker("Language of messages", selection: $answers.language) {
-          Text("Same as the computer").tag(String?.none)
+      MenuRow(title: "Language", value: answers.language.map(Self.name(ofLanguage:)) ?? Self.sameLanguage) {
+        Picker("Language", selection: $answers.language) {
+          Text(Self.sameLanguage).tag(String?.none)
           ForEach(PersonalStart.languages, id: \.self) { Text(Self.name(ofLanguage: $0)).tag(Optional($0)) }
         }
       }
@@ -81,6 +83,8 @@ struct PersonalStartView: View {
         "For what I write by myself. An answer is in the language you write in. Short lines of the app are in English.")
     }
   }
+
+  private static let sameLanguage = "Same as the computer"
 
   /// In its own words.
   private static func name(ofLanguage tag: String) -> String {
@@ -121,10 +125,9 @@ struct PersonalStartView: View {
         Divider().overlay(Theme.border)
         ClockRow(title: "Time", time: $answers.briefTime)
         Divider().overlay(Theme.border)
-        MenuRow(title: "Days") {
+        MenuRow(title: "Days", value: Self.name(answers.briefDays)) {
           Picker("Days", selection: $answers.briefDays) {
-            Text("Every day").tag(PersonalStart.Days.daily)
-            Text("Monday to Friday").tag(PersonalStart.Days.weekdays)
+            ForEach(PersonalStart.Days.allCases, id: \.self) { Text(Self.name($0)).tag($0) }
           }
         }
       }
@@ -145,6 +148,13 @@ struct PersonalStartView: View {
     }
     .motion(Motion.smooth, value: answers.hasBrief)
     .motion(Motion.smooth, value: answers.isQuietAtNight)
+  }
+
+  private static func name(_ days: PersonalStart.Days) -> String {
+    switch days {
+    case .daily: "Every day"
+    case .weekdays: "Monday to Friday"
+    }
   }
 
   private var notes: some View {
@@ -177,26 +187,35 @@ struct PersonalStartView: View {
   }
 }
 
-/// A name and its menu. With a large type the menu stands below the name.
+/// A name and its choice, which opens the picker as a menu. With a large type the choice stands below the name.
 struct MenuRow<Choice: View>: View {
   let title: String
-  @ViewBuilder let menu: Choice
+  let value: String
+  @ViewBuilder let picker: Choice
   @Environment(\.dynamicTypeSize) private var type
 
   var body: some View {
-    let isLarge = type.isAccessibilitySize
     let layout =
-      isLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0)) : AnyLayout(HStackLayout(spacing: 12))
-    layout {
-      Text(title).frame(maxWidth: .infinity, alignment: .leading)
-      menu
-        .pickerStyle(.menu)
-        .labelsHidden()
-        // The menu button has its own space around the text.
-        .padding(.vertical, -8)
-        .padding(isLarge ? .leading : .trailing, -12)
+      type.isAccessibilitySize
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2)) : AnyLayout(HStackLayout(spacing: 12))
+    Menu {
+      picker.pickerStyle(.inline).labelsHidden()
+    } label: {
+      layout {
+        Text(title).frame(maxWidth: .infinity, alignment: .leading)
+        HStack(spacing: 6) {
+          Text(value)
+          Image(systemName: "chevron.up.chevron.down").font(.ui(.caption)).foregroundStyle(Theme.secondary)
+        }
+        .layoutPriority(1)
+      }
+      .multilineTextAlignment(.leading)
+      .foregroundStyle(Theme.foreground)
+      .settingsRow()
     }
-    .settingsRow()
+    .buttonStyle(.plain)
+    .accessibilityLabel(title)
+    .accessibilityValue(value)
   }
 }
 

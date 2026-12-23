@@ -26,6 +26,9 @@ struct PersonalTests {
     #expect(edit.plan == .week(days: [.thu], time: "10:00", every: 1, from: "2026-12-21"))
     #expect(LocalTime("2026-12-25T17:00")?.date(in: phone) == (try Self.date("2026-12-25T17:00:00+07:00")))
     #expect(phone.gregorian.identifier == .gregorian && phone.gregorian.timeZone == phone.timeZone)
+    let times = PersonalTimes(now: now, calendar: phone, locale: Locale(identifier: "en_GB"))
+    let words = times.words(.once(at: try Self.date("2027-04-28T16:00:00+07:00")))
+    #expect(words == "28 April 2027 at 16:00")
   }
 
   // MARK: The place of a card
@@ -163,11 +166,89 @@ struct PersonalTests {
       ("ROUTINE_CHANGED id=j_4", .changed(job: "j_4")),
       ("JOB_SET id=all state=paused until=2026-12-25T17:00", .jobSet(job: "all", state: .paused, until: at)),
       ("JOB_SET id=j_4 state=off", .jobSet(job: "j_4", state: .off, until: nil)),
-      ("PERSONAL_ERROR repeat\nUse daily.", .refused),
+      ("PERSONAL_ERROR repeat\nUse daily.", .refused(code: "repeat")), ("PERSONAL_ERROR", .refused(code: "")),
       // They read, and make no record.
       ("MEMORY_FOUND 2", nil), ("JOBS 3", nil), ("", nil),
     ]
     for (text, head) in heads { #expect(PersonalHead(text) == head, "\(text)") }
+  }
+
+  /// The computer refuses in words, and the call itself did not fail.
+  @Test func aRefusedCallIsNotDone() throws {
+    func call(_ output: String) throws -> PersonalCall {
+      let entry = TranscriptEntry([
+        "kind": "tool", "id": "c", "name": "mlx_personal__routine_draft", "status": "completed",
+        "output": .string(output),
+      ])
+      return try #require(entry.personalCall)
+    }
+    let refused = try call("PERSONAL_ERROR no-web\nWeb search is off.")
+    #expect(refused.isFailed && refused.refusal == "no-web" && !refused.hasRecord)
+    let draft = try call("ROUTINE_DRAFT shown id=j_3")
+    #expect(!draft.isFailed && draft.refusal == nil && draft.hasRecord)
+    #expect(try call("PERSONAL_ERROR secret").isFailed)
+  }
+
+  private func saving(_ output: String, _ tool: String = "memory_save") -> TranscriptEntry {
+    TranscriptEntry([
+      "kind": "tool", "id": "c", "name": .string("mlx_personal__\(tool)"), "status": "completed",
+      "output": .string(output),
+    ])
+  }
+
+  /// A rule that kept a note out did its work. Any other end of the call without a note is a failure.
+  @Test func aNoteThatARuleKeptOutIsNoFailure() throws {
+    for why in PersonalCall.NoNote.allCases {
+      let call = try #require(saving("PERSONAL_ERROR \(why.rawValue)\nNothing was saved.").personalCall)
+      #expect(call.noNote == why && !call.isFailed && !call.hasRecord, "\(why)")
+    }
+    for code in ["too-many", "not-found", "past", "bad-request", "failed", "a-new-one"] {
+      let call = try #require(saving("PERSONAL_ERROR \(code)").personalCall)
+      #expect(call.noNote == nil && call.isFailed, "\(code)")
+    }
+    let other = try #require(saving("PERSONAL_ERROR said-no", "memory_forget").personalCall)
+    #expect(other.noNote == nil && other.isFailed)
+  }
+
+  @Test func aRefusedNoteHasOneRowInItsTurn() {
+    let ask = TranscriptEntry(["kind": "user", "text": "Hi"])
+    let steer = TranscriptEntry(["kind": "user", "text": "And this", "interjection": true])
+    let words = saving("PERSONAL_ERROR not-your-words\nCopy them."), asked = saving("PERSONAL_ERROR only-asked")
+    let full = saving("PERSONAL_ERROR too-many")
+    let saved = saving("MEMORY_SAVED id=n_1 change=1"), known = saving("MEMORY_KNOWN id=n_1")
+    let cases: [([TranscriptEntry], Set<Int>)] = [
+      ([ask, words, words, asked, words], [2, 4]),
+      // The next turn begins anew.
+      ([ask, words, ask, words], []), ([ask, words, steer, words], [3]),
+      ([ask, words, asked, saved], [1, 2]), ([ask, words, words, known], [1, 2]),
+      // Only what stands before the note goes.
+      ([ask, saved, words], []), ([ask, words, saved, words, words], [1, 4]), ([ask, words, ask, saved], []),
+      // A failure stays.
+      ([ask, full, full, saved], []),
+    ]
+    for (index, item) in cases.enumerated() { #expect(PersonalCall.idle(in: item.0) == item.1, "\(index)") }
+  }
+
+  /// The agent says of each refused call that the person did it. Only in Personal it was a rule of the app.
+  @Test func theAppRefusedTheCall() throws {
+    func call(_ output: String?, _ status: String = "failed") throws -> ToolCall {
+      let entry = TranscriptEntry([
+        "kind": "tool", "id": "c", "name": "use_tool", "status": .string(status),
+        "input": "{\"tool_name\": \"mlx_web__web_fetch\", \"tool_input\": {\"url\": \"https://a.example/x\"}}",
+        "output": output.map(JSON.string) ?? nil,
+      ])
+      guard case .tool(let call) = entry.body else { throw CancellationError() }
+      return call
+    }
+    let note = "The user elected to avoid running the use_tool tool. The tool was not executed."
+    let refused = try call(note)
+    #expect(refused.isRefusedByApp(inPersonal: true) && !refused.isRefusedByApp(inPersonal: false))
+    let others = [
+      try call(note, "completed"), try call("WEB_ERROR offline"), try call("A page: \(note)"), try call(nil),
+    ]
+    for other in others {
+      #expect(!other.isRefusedByApp(inPersonal: true), "\(other.output ?? "")")
+    }
   }
 
   /// The words of a note or a page can stand in a result, and an id goes into the path of a route.
@@ -190,6 +271,7 @@ struct PersonalTests {
     let state = PersonalState(["on": true, "isSetUp": true, "problem": "melted", "now": ["waiting": ["count": 2, "why": "moon"]]])
     #expect(state.problem == .unreadable && state.waiting == PersonalState.Waiting(count: 2, why: nil))
     #expect(!state.isRunning && state.unread.isEmpty && state.rev == PersonalState.Revisions())
+    #expect(PersonalState(["now": ["waiting": ["count": 1, "why": "retry"]]]).waiting?.why == .retry)
     #expect(!PersonalState(.null).isRunning)
     let message = try #require(PersonalMessage(["id": "m", "kind": "poem", "text": "Hi", "state": "folded"]))
     #expect(message.kind == nil && message.text == "Hi" && message.state == .open && message.isRead)
@@ -215,6 +297,37 @@ struct PersonalTests {
     // A change that this app cannot read is still a change.
     let change = try #require(job(["state": "on", "proposal": ["input": ["kind": "dream"], "when": "At night"]]))
     #expect(change.isProposed && change.proposal?.input.isUnknown == true && !change.input.isUnknown)
+  }
+
+  /// "Done" and not "It has ended": its last run told the person something, and that was the end of the job.
+  @Test func aJobThatDidItsWork() throws {
+    func isDone(
+      _ result: String?, state: String = "ended", endedAt: Double? = 5_000, updatedAt: Double = 5_000
+    ) -> Bool? {
+      PersonalJob([
+        "id": "j", "kind": "task", "state": .string(state), "plan": ["type": "once", "at": 0],
+        "updatedAt": .number(updatedAt),
+        "last": result.map {
+          ["id": "r", "result": .string($0), "endedAt": endedAt.map(JSON.number) ?? nil]
+        } ?? nil,
+      ])?.didItsWork
+    }
+    #expect(isDone("told") == true && isDone("brief") == true)
+    #expect(isDone("told", updatedAt: 5_999) == true && isDone("told", updatedAt: 4_001) == true)
+    // The person or the app ended it later.
+    #expect(isDone("told", updatedAt: 6_000) == false)
+    for result in ["quiet", "failed", "cancelled", "missed", "new"] { #expect(isDone(result) == false, "\(result)") }
+    #expect(isDone(nil) == false && isDone("told", endedAt: nil) == false && isDone("told", state: "on") == false)
+  }
+
+  @Test func whatThePersonAskedFor() {
+    func wish(_ json: JSON) -> PersonalState.NotSet.Wish? {
+      PersonalState(["notSet": ["sessionId": "s", "text": "T", "at": 1, "wish": json]]).notSet?.wish
+    }
+    #expect(wish("note") == .note && wish("reminder") == .reminder)
+    #expect(wish(nil) == .reminder && wish("poem") == .reminder)
+    #expect(PersonalState(["notSet": ["sessionId": "s", "text": "T"]]).notSet?.wish == .reminder)
+    #expect(PersonalState(["notSet": nil]).notSet == nil)
   }
 
   /// The same as the first run on the computer.

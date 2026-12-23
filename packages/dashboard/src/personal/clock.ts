@@ -6,7 +6,7 @@
 import { BRIEF_LATE_MAX_MS, briefPlan, nextBriefAt } from './brief.js';
 import { firstTime, lastMissed, nextTime, ROUTINE_LATE_MAX_MS, timeAfter } from './plan.js';
 import type { JobPatch, JobRow, MessageRow, PersonalNotices, PersonalStore } from './ports.js';
-import { plainMessage, plannedAt } from './run-end.js';
+import { LATE_MS, plainMessage, plannedAt, reminderText } from './run-end.js';
 import type { Runner } from './runner.js';
 import { bodyOf, sendDue, sendReturned } from './tell.js';
 import type { PersonalRun, PersonalSettings } from './types.js';
@@ -14,8 +14,6 @@ import { dateIn, startOfDay, storedMoment, zoneOf } from './zone-time.js';
 
 export const TICK_MS = 20_000;
 const MINUTE_MS = 60_000;
-/** Later than this a run is late: the computer was off or asleep, or the job was paused. */
-const LATE_MS = 3 * MINUTE_MS;
 /** The clock of the computer was put back when it is this far behind the last tick. */
 const BACK_MS = 5 * MINUTE_MS;
 /** A reminder that is still not told after so many ticks: the store takes no write. */
@@ -278,7 +276,7 @@ export class Clock {
     this.untold = new Map(due.map(({ id }) => [id, (before.get(id) ?? 0) + 1]));
     for (const { id, title, text } of due) {
       if (this.untold.get(id) !== UNTOLD_TICKS) continue;
-      const words = `${text} Personal cannot save now: the disk may be full.`;
+      const words = `${text} Personal cannot save now: the disk may be full.`.trimStart();
       notices.tell({ id, kind: 'reminder', title, text: words, needsPerson: true, at: now });
     }
     const over = [...before].filter(([id, ticks]) => ticks >= UNTOLD_TICKS && !this.untold.has(id));
@@ -304,7 +302,7 @@ export class Clock {
     // Another message that the user put off is told from here only when its return failed too.
     const isOurs = (message: MessageRow) => message.kind === 'reminder' || this.untold.has(cardOf(message).id);
     const words = (jobId: string | null, slot: string, title: string, madeAt: number) => {
-      const text = `Reminder for ${storedMoment(plannedAt(slot) ?? madeAt, now, this.zone())}.`;
+      const text = reminderText(plannedAt(slot) ?? madeAt, now, this.zone());
       return { id: `${jobId}:${slot}`, title, text };
     };
     return [
@@ -418,6 +416,8 @@ export class Clock {
       .catch(() => this.options.onFault?.('chore'))
       .finally(() => {
         this.chore = null;
+        // A run that came due meanwhile waited for it.
+        if (this.stopTimer !== null) this.options.runner.pump();
       });
     this.chore = { stop, done };
   }

@@ -19,6 +19,7 @@ private final class PersonalHost: HostChannel {
   let isStopped = Mutex(false)
   /// The streams that the phone opened.
   let topics = Mutex<[StreamTopic]>([])
+  private let streams = Mutex<[AsyncStream<JSON>.Continuation]>([])
   private let links: AsyncStream<LinkState>
   let link: AsyncStream<LinkState>.Continuation
 
@@ -52,8 +53,12 @@ private final class PersonalHost: HostChannel {
   }
   func stream(_ topic: StreamTopic) async -> AsyncStream<JSON> {
     topics.withLock { $0.append(topic) }
-    return AsyncStream { _ in }
+    let (stream, events) = AsyncStream<JSON>.makeStream()
+    streams.withLock { $0.append(events) }
+    return stream
   }
+  /// An event on every stream.
+  func say(_ event: JSON) { for stream in streams.withLock({ $0 }) { stream.yield(event) } }
 }
 
 private let gone = RemoteError.refused(message: "It is gone.", code: "E_NOT_FOUND", reason: nil, status: 404)
@@ -476,7 +481,146 @@ private func note(_ id: String, _ text: String = "") -> JSON {
     #expect(store.state?.unread == ["a"])
   }
 
+  /// The line "New" goes above the first card that nobody saw. One that is not on the page does not take it.
+  @Test func theLineAboveWhatIsNew() async {
+    let list = Mutex([message("b", 5)])
+    let host = PersonalHost { route, _ in
+      .success(route == "GET messages" ? ["messages": .array(list.withLock { $0 })] : ["parts": [], "hasMore": false])
+    }
+    let store = store(host)
+    func line() -> String? {
+      store.beginVisit()
+      let rows = store.rows(now: clock.now).map(\.id)
+      return rows.firstIndex(of: "news").map { rows[$0 + 1] }
+    }
+    store.take(state(["messages": 1], ["unread": ["b", "old"]]))
+    let pages = [PersonalStore.List.messages, .thread].map { list in Task { await store.use(list) } }
+    #expect(line() == nil)
+    await rest()
+    #expect(store.thread.isLoaded && line() == "card:b")
+    store.thread.leave()
+    // The page opens again, and the newest card is still on its way.
+    host.held.withLock { $0 = "GET messages" }
+    list.withLock { $0.insert(message("c", 6), at: 0) }
+    store.take(state(["messages": 2], ["unread": ["c", "old"]]))
+    await rest()
+    #expect(!store.hasNewestUnread && line() == nil)
+    host.held.withLock { $0 = nil }
+    await rest()
+    #expect(store.hasNewestUnread && line() == "card:c")
+    // It stays there for this visit.
+    store.take(state(["messages": 2], ["unread": []]))
+    #expect(line() == "card:c")
+    pages.forEach { $0.cancel() }
+  }
+
   // MARK: Thread
+
+  /// The first message of a session waits until its agent runs, and it stands in the thread meanwhile.
+  @Test func aMessageOnItsWayShowsAtOnce() async throws {
+    let turn = Mutex("t")
+    let host = PersonalHost { _, _ in
+      .success(["conversationId": "s", "reply": ["turnId": .string(turn.withLock(\.self))]])
+    }
+    let store = store(host)
+    store.take(state())
+    host.held.withLock { $0 = "POST prompt" }
+    let question = try #require(PersonalMessage(message("m", 5))), file = Attachment(.text(name: "a.txt", text: "x"))
+    let sent = Task { try await store.send("Hello", attachments: [file], pasted: [], about: PersonalSubject(question)) }
+    await rest()
+    #expect(store.sending?.message.text == "Hello" && store.sending?.about == "T")
+    #expect(store.sending?.message.attachments == [.file(name: "a.txt", bytes: 1)])
+    host.held.withLock { $0 = nil }
+    try await sent.value
+    let live = try #require(store.thread.live), page = Task { await live.follow() }
+    await rest()
+    host.say(["type": "sync", "seq": 1, "conversation": ["id": "s"], "entries": [], "turn": ["turnId": "t"]])
+    await rest()
+    #expect(live.state.isBusy && store.sending != nil)
+    let entry: JSON = ["kind": "user", "ts": 1000, "text": "Hello"]
+    host.say(["type": "ops", "seq": 2, "ops": [["op": "push", "entry": entry]]])
+    await rest()
+    #expect(live.state.entries.count == 1 && store.sending == nil)
+    // Its line stays, before the computer says it.
+    #expect(store.thread.subject(of: 0, in: "s") == "T")
+    // One that comes during an answer is in the queue.
+    try await store.send("And now?", pasted: [])
+    #expect(store.sending == nil)
+
+    host.say(["type": "turn", "seq": 3, "turn": nil, "turnId": "t"])
+    await rest()
+    host.failure.withLock { $0 = .disconnected }
+    await #expect(throws: RemoteError.self) { try await store.send("Hello?", pasted: []) }
+    #expect(store.sending == nil)
+    host.failure.withLock { $0 = nil }
+    turn.withLock { $0 = "u" }
+    try await store.send("Again", pasted: [])
+    #expect(store.sending?.message.text == "Again")
+    // The computer ended the turn before the agent had the message.
+    host.say(["type": "turn", "seq": 4, "turn": nil, "turnId": "u"])
+    await rest()
+    #expect(store.sending == nil)
+    page.cancel()
+  }
+
+  /// An answer to a card, before the rows of the thread are here: an older message is not the one that was sent.
+  @Test func aMessageOnItsWayWaitsForItsOwnRow() async throws {
+    let host = PersonalHost { _, _ in .success(["conversationId": "s", "reply": ["turnId": "u"]]) }, store = store(host)
+    store.take(state([:], ["conversationId": "s"]))
+    await rest()
+    let live = try #require(store.thread.live)
+    #expect(!live.state.isLoaded)
+    host.held.withLock { $0 = "POST prompt" }
+    let question = try #require(PersonalMessage(message("m", 5)))
+    let sent = Task { try await store.send("Yes", pasted: [], about: PersonalSubject(question)) }
+    await rest()
+    let page = Task { await live.follow() }
+    await rest()
+    let old: JSON = ["kind": "user", "ts": 1000, "text": "Hello"], answer: JSON = ["kind": "user", "ts": 2000, "text": "Yes"]
+    host.say([
+      "type": "sync", "seq": 1, "conversation": ["id": "s"], "entries": [old], "lastEnd": ["turnId": "t"], "turn": nil,
+    ])
+    await rest()
+    #expect(live.state.entries.count == 1 && store.sending?.message.text == "Yes")
+    #expect(store.thread.subject(of: 0, in: "s") == nil)
+    host.held.withLock { $0 = nil }
+    try await sent.value
+    #expect(store.sending?.message.text == "Yes")
+    host.say(["type": "ops", "seq": 2, "ops": [["op": "push", "entry": answer]]])
+    await rest()
+    #expect(live.state.entries.count == 2 && store.sending == nil)
+    page.cancel()
+  }
+
+  /// The computer began a new part meanwhile, and the message waits there behind another one.
+  @Test func aMessageInTheQueueGivesItsLineToNoOther() async throws {
+    let host = PersonalHost { _, _ in .success(["conversationId": "new", "reply": ["queued": "q1"]]) }
+    let store = store(host)
+    store.take(state([:], ["conversationId": "s"]))
+    await rest()
+    let question = try #require(PersonalMessage(message("m", 5)))
+    try await store.send("Yes", pasted: [], about: PersonalSubject(question))
+    let live = try #require(store.thread.live), page = Task { await live.follow() }
+    await rest()
+    let other: JSON = ["kind": "user", "ts": 1000, "text": "Good morning"]
+    host.say(["type": "sync", "seq": 1, "conversation": ["id": "new"], "entries": [other], "turn": ["turnId": "t"]])
+    await rest()
+    #expect(live.id == "new" && live.state.entries.count == 1)
+    #expect(store.sending == nil && store.thread.subject(of: 0, in: "new") == nil)
+    page.cancel()
+  }
+
+  /// The word that lets an answer go on is no message.
+  @Test func goOnShowsNoMessage() async throws {
+    let host = PersonalHost(), store = store(host)
+    store.take(state([:], ["conversationId": "s"]))
+    host.held.withLock { $0 = "POST prompt" }
+    let sent = Task { try? await store.goOn() }
+    await rest()
+    #expect(store.sending == nil && host.body(of: "POST prompt") == ["text": "continue"])
+    host.held.withLock { $0 = nil }
+    await sent.value
+  }
 
   @Test func theMessageOfThePerson() async throws {
     let host = PersonalHost { _, _ in .success(["conversationId": "s"]) }, store = store(host)
@@ -502,7 +646,6 @@ private func note(_ id: String, _ text: String = "") -> JSON {
     #expect(store.sends == 5)
   }
 
-  /// "Nothing was set" stays away once the person did it here, and comes for the next message.
   /// A button of a view speaks as the person, so Personal asks for no views.
   @Test func theLivePartAsksForNoViews() async {
     let host = PersonalHost(), store = store(host)
@@ -513,6 +656,7 @@ private func note(_ id: String, _ text: String = "") -> JSON {
     page.cancel()
   }
 
+  /// "Nothing was set" stays away once the person did it here, and comes for the next message.
   @Test func nothingWasSetUntilItIs() async {
     func state(_ at: Double) -> JSON {
       self.state([:], ["notSet": ["sessionId": "s", "text": "Remind me", "at": .number(at)]])
@@ -524,6 +668,25 @@ private func note(_ id: String, _ text: String = "") -> JSON {
     #expect(store.notSet == nil)
     store.take(state(6000))
     #expect(store.notSet != nil)
+  }
+
+  @Test func theWordsBecomeTheNoteThatWasNotMade() async throws {
+    let host = PersonalHost(), store = store(host)
+    let text = "Remember: the key is under the pot"
+    store.take(state([:], ["notSet": ["sessionId": "s", "text": .string(text), "at": 5000, "wish": "note"]]))
+    let notSet = try #require(store.notSet)
+    host.failure.withLock { $0 = .disconnected }
+    await #expect(throws: RemoteError.self) { try await store.saveNote(notSet) }
+    #expect(store.notSet != nil)
+    host.failure.withLock { $0 = nil }
+    try await store.saveNote(notSet)
+    #expect(host.routes == ["POST notes"] && store.notSet == nil)
+    #expect(host.body(of: "POST notes") == ["kind": "fact", "text": .string(text)])
+    // A long one, which the person made shorter.
+    store.take(state([:], ["notSet": ["sessionId": "s", "text": .string(text), "at": 6000, "wish": "note"]]))
+    try await store.saveNote(try #require(store.notSet), as: "The key is under the pot", .person)
+    #expect(store.notSet == nil)
+    #expect(host.body(of: "POST notes") == ["kind": "person", "text": "The key is under the pot"])
   }
 
   @Test func aQuestionIsAnsweredByAMessage() async throws {
@@ -556,7 +719,7 @@ private func note(_ id: String, _ text: String = "") -> JSON {
       default:
         .success([
           "part": ["sessionId": .string(String(route.split(separator: "/").last ?? "")), "startedAt": 1],
-          "entries": .array(turn(route, 1)), "about": ["0": "job:j"],
+          "entries": .array(turn(route, 1)), "about": ["0": "New papers: AI"],
         ])
       }
     }
@@ -566,7 +729,7 @@ private func note(_ id: String, _ text: String = "") -> JSON {
     await rest()
     #expect(host.routes == ["GET thread", "GET thread/s9", "GET thread/s8", "GET thread/s7"])
     #expect(store.thread.isLoaded && store.hasEarlier && turns(store) == ["s7", "s8", "s9"])
-    #expect(store.thread.subject(of: 0, in: "s9") == "job:j" && store.thread.subject(of: 1, in: "s9") == nil)
+    #expect(store.thread.subject(of: 0, in: "s9") == "New papers: AI" && store.thread.subject(of: 1, in: "s9") == nil)
     try await store.showEarlier()
     try await store.showEarlier()
     #expect(turns(store) == ["s5", "s6", "s7", "s8", "s9"] && store.hasEarlier)
@@ -645,12 +808,32 @@ private func note(_ id: String, _ text: String = "") -> JSON {
     let page = Task { await store.use(.thread) }
     await rest()
     #expect(host.routes == ["GET thread", "GET thread/s"] && store.thread.subject(of: 0, in: "s") == nil)
-    host.answers { [body = oneTurn(["0": "message:m"])] route, _ in
+    host.answers { [body = oneTurn(["0": "Is it blue?"])] route, _ in
       .success(route == "GET thread" ? ["parts": [["sessionId": "s", "startedAt": 1000]], "hasMore": false] : body)
     }
     store.take(state(["thread": 2], ["conversationId": "s"]))
     await rest()
-    #expect(store.thread.subject(of: 0, in: "s") == "message:m")
+    #expect(store.thread.subject(of: 0, in: "s") == "Is it blue?")
+    page.cancel()
+  }
+
+  /// The card was deleted on the computer meanwhile: the message went without it.
+  @Test func aMessageLosesTheSubjectThatTheComputerDoesNotKnow() async throws {
+    let host = PersonalHost { [body = oneTurn()] route, _ in
+      switch route {
+      case "GET thread": .success(["parts": [["sessionId": "s", "startedAt": 1000]], "hasMore": false])
+      case "POST prompt": .success(["conversationId": "s", "reply": ["turnId": "t"]])
+      default: .success(body)
+      }
+    }
+    let store = store(host)
+    store.take(state(["thread": 1]))
+    let question = try #require(PersonalMessage(message("m", 5)))
+    try await store.send("Hello", pasted: [], about: PersonalSubject(question))
+    store.take(state(["thread": 1], ["conversationId": "s"]))
+    let page = Task { await store.use(.thread) }
+    await rest()
+    #expect(turns(store) == ["s"] && store.thread.subject(of: 0, in: "s") == nil)
     page.cancel()
   }
 
@@ -879,23 +1062,26 @@ private func note(_ id: String, _ text: String = "") -> JSON {
     #expect(store.quieted.isEmpty && host.body(of: "PATCH jobs/j_1") == ["delivery": "message"])
   }
 
-  @Test func aBriefThatIsOffIsKnownAndStaysInTheCopy() async throws {
+  @Test func theSettingsThatThePhoneKeeps() async throws {
     let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: folder) }
-    let host = PersonalHost { _, _ in .success(["settings": ["userName": "Nobody", "brief": ["on": false, "wishes": "Secret"]]]) }
+    let host = PersonalHost { _, _ in
+      .success(["settings": ["userName": "Nobody", "modelId": "m", "brief": ["on": false, "wishes": "Secret"]]])
+    }
     let first = store(host, copies: folder)
     first.take(state(["settings": 1]))
     let page = Task { await first.use(.settings) }
     await rest()
-    #expect(first.isBriefOff && host.routes == ["GET settings"])
+    #expect(first.isBriefOff && first.modelId == "m" && host.routes == ["GET settings"])
     // The other settings do not stay on the phone.
     let words = try await copy(in: folder, with: "\"brief\"", true)
     #expect(!words.contains("Secret") && !words.contains("Nobody"))
-    #expect(store(PersonalHost(), copies: folder).isBriefOff)
+    let next = store(PersonalHost(), copies: folder)
+    #expect(next.isBriefOff && next.modelId == "m")
     host.answers { _, _ in .success(["settings": ["brief": ["on": true]]]) }
     first.take(state(["settings": 2]))
     await rest()
-    #expect(!first.isBriefOff)
+    #expect(!first.isBriefOff && first.modelId == nil)
     page.cancel()
   }
 

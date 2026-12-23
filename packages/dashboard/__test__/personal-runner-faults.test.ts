@@ -4,7 +4,7 @@ import { afterEach, describe, expect, test, vi } from 'vite-plus/test';
 
 import { awakeTimer } from '../src/personal/awake-timer.js';
 import type { HostRunEnd, NewJob } from '../src/personal/ports.js';
-import { type Parts, personalParts, put, settle, told } from './helpers/personal-fakes.js';
+import { FREE, type Parts, personalParts, put, settle, told } from './helpers/personal-fakes.js';
 import { HOUR, MINUTE, monitor, newJob, START } from './helpers/personal-store.js';
 
 const task = (more: Partial<NewJob> = {}): NewJob =>
@@ -62,7 +62,7 @@ describe('the disk is full', () => {
     expect(parts.host.runs).toHaveLength(0);
   });
 
-  test('at a reminder: it needs no model, and comes in its own words when there is room', async () => {
+  test('at a reminder: it needs no model, and comes when there is room', async () => {
     const parts = await personalParts();
     parts.store.addJob(newJob({ kind: 'reminder', title: 'Pills', plan: { type: 'once', at: START } }));
     const free = noRoom(parts, 'startRun');
@@ -72,11 +72,11 @@ describe('the disk is full', () => {
     expect(parts.host.runs).toHaveLength(0);
     free();
     await parts.after(20_000);
-    expect(texts(parts)).toEqual([expect.stringMatching(/^Reminder for .*08:14\.$/)]);
+    expect(parts.store.messages({ limit: 9 })).toMatchObject([{ title: 'Pills', text: '' }]);
     expect(parts.host.runs).toHaveLength(0);
   });
 
-  test('at the end of a reminder, over two restarts: it still comes in its own words', async () => {
+  test('at the end of a reminder, over two restarts: it still comes', async () => {
     const parts = await personalParts();
     parts.store.addJob(newJob({ kind: 'reminder', title: 'Pills', plan: { type: 'once', at: START } }));
     const free = noRoom(parts, 'finishRun');
@@ -90,7 +90,7 @@ describe('the disk is full', () => {
     }
     free();
     await parts.after(20_000);
-    expect(texts(parts)).toEqual([expect.stringMatching(/^Reminder for .*08:14\.$/)]);
+    expect(parts.store.messages({ limit: 9 })).toMatchObject([{ title: 'Pills', text: '' }]);
   });
 
   test('at the mark that a reminder is told: the end of a look throws nothing, and it is told with the next tick', async () => {
@@ -136,7 +136,7 @@ describe('the disk is full', () => {
     let asks = 0;
     const parts = await personalParts({}, undefined, {
       // An end, so that a run without one fails this test and does not hang it.
-      mayRun: () => Promise.resolve(++asks > 9 ? { free: false, why: 'busy' } : { free: true, modelId: 'model-1' }),
+      mayRun: () => Promise.resolve(++asks > 9 ? { free: false, why: 'busy' } : FREE),
     });
     const frees = [noRoom(parts, 'startRun'), noRoom(parts, 'finishRun')];
     parts.store.addJob(routine());

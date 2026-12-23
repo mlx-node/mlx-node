@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from 'vite-plus/test';
 
+import { pressureOf } from '../src/personal/app.js';
 import {
   type AskGate,
   AWAY_SECONDS,
@@ -10,6 +11,7 @@ import {
   type EngineState,
 } from '../src/personal/engine-gate.js';
 import type { Presence, RunGate } from '../src/personal/ports.js';
+import { live, process as liveProcess } from './helpers/observability-fixtures.js';
 
 const NOW = 1_800_000_000_000;
 
@@ -81,6 +83,18 @@ function gate(state: Partial<EngineState> = {}, over: Partial<EngineGateDeps> = 
   });
 }
 
+const engineGovernor = {
+  hostPressure: 'normal' as const,
+  growthAllowed: true,
+  hostSpareBytes: null,
+  hostSpareReserveBytes: 0,
+  hostHeadroomBytes: null,
+  publicationsRefused: 0,
+  diskStatePublications: 0,
+  deniedReservations: 0,
+  metalOutOfMemory: 0,
+};
+
 const whyOf = (result: AskGate | RunGate): string => (result.free ? 'free' : result.why);
 const ask = async (g: EngineGate): Promise<string> => whyOf(await g.forAsk('quiet', false));
 const run = async (g: EngineGate): Promise<string> => whyOf(await g.forRun({ mayUseBattery: false }));
@@ -95,7 +109,7 @@ describe('the user comes first', () => {
       loads: false,
       window: 65_536,
     });
-    expect(await gate().forRun({ mayUseBattery: false })).toEqual({ free: true, modelId: 'big' });
+    expect(await gate().forRun({ mayUseBattery: false })).toEqual({ free: true, modelId: 'big', loads: false });
   });
 
   it('waits for a turn in any mode, a view that is built, a load, a picture, another program and a key just pressed', async () => {
@@ -161,6 +175,7 @@ describe('which model', () => {
     expect(await gate(empty, { modelId: () => 'deleted' }).forRun({ mayUseBattery: false })).toEqual({
       free: true,
       modelId: 'big',
+      loads: true,
     });
     expect(await run(gate({ ...empty, models: [], defaultModelId: null }))).toBe('no-model');
   });
@@ -179,6 +194,29 @@ describe('the computer', () => {
     expect(await ask(gate({}, warning))).toBe('free');
     expect(await run(gate({ resident: [] }, warning))).toBe('memory');
     expect(await ask(gate({}, { pressure: async () => 'critical' }))).toBe('memory');
+  });
+
+  it('asks macOS for the memory while no model is in memory: the engine says nothing then', async () => {
+    const asked: string[] = [];
+    const macOS = async () => (asked.push('macOS'), 'warning' as const);
+    const engine = (more: Parameters<typeof liveProcess>[0]) => ({
+      ...liveProcess(more),
+      models: [],
+      intervalMs: 1_000,
+    });
+    const pressure = (...processes: ReturnType<typeof engine>[]) =>
+      pressureOf({ readNow: async () => ({ ...live(), processes }) }, macOS);
+    const governor = (level: 'normal' | 'critical') => ({ ...engineGovernor, pressure: level });
+    expect(await pressure(engine({ governor: governor('normal') }), engine({ governor: governor('critical') }))).toBe(
+      'critical',
+    );
+    expect(asked).toEqual([]);
+    const idle = engine({ governor: null });
+    expect(await pressure(idle)).toBe('warning');
+    expect(await pressure()).toBe('warning');
+    // An engine that has ended says nothing about now.
+    expect(await pressure(engine({ status: 'dead', governor: governor('normal') }))).toBe('warning');
+    expect(await run(gate({ resident: [] }, { pressure: () => pressure(idle) }))).toBe('memory');
   });
 
   it('keeps runs off the battery unless they may use it', async () => {

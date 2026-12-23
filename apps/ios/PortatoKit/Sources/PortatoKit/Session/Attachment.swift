@@ -83,6 +83,17 @@ public struct Attachment: Sendable, Equatable, Identifiable {
       ? "The pictures and pages are too large for one message. Remove one." : nil
   }
 
+  /// As the transcript has it. A picture has no place on the computer yet.
+  @MainActor var shown: UserAttachment {
+    switch body {
+    case .image(let image): .image(bytes: image.jpeg.count, block: nil)
+    case .text(let name, let text): .file(name: name, bytes: text.utf8.count)
+    case .pdf(let name, let pages): .pdf(name: name, pages: pages.count)
+    case .folder(let name, let path): .folder(name: name, path: path)
+    case .upload(let upload): .file(name: upload.name, bytes: upload.bytes)
+    }
+  }
+
   @MainActor var json: JSON {
     switch body {
     case .image(let image): image.json

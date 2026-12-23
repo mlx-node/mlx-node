@@ -192,7 +192,7 @@ export class Power {
     if (store.messages({ limit: 1 }).length > 0) return;
     const { agentName, learn } = this.core.saved.settings;
     const notes = learn ? 'keep notes of what you tell me' : 'keep the notes you ask me for';
-    const text = `I am ${agentName}. I can remind you, watch a page for you, look things up at a time you choose, and ${notes}. I work only while Portato runs. Your notes stay on this computer.`;
+    const text = `I am ${agentName}. I can remind you, watch a page for you, look things up at a time you choose, and ${notes}. I work only while Portato runs. Your notes stay on your computer.`;
     const now = this.core.now();
     store.readMessages([store.addMessage(plainMessage('hello', 'Hello', text), now).id], now);
   }

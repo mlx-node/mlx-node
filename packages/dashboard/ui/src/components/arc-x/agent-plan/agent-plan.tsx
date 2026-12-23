@@ -13,10 +13,10 @@ import styles from './agent-plan.module.css';
 import { AutoHeight } from './auto-height';
 
 /**
- * waiting: the user has not answered. on: it was turned on. discarded: the user said not now. replaced: a newer
- * proposal took its place.
+ * waiting: the user has not answered. on: it was turned on. done: it did its work and is over. discarded: the user said
+ * not now, or it ended before that. replaced: a newer proposal took its place.
  */
-export type AgentPlanState = 'waiting' | 'on' | 'discarded' | 'replaced';
+export type AgentPlanState = 'waiting' | 'on' | 'done' | 'discarded' | 'replaced';
 export type AgentPlanKind = 'routine' | 'monitor' | 'reminder' | 'task';
 export type AgentPlanReads = 'web' | 'private' | 'nothing';
 
@@ -42,6 +42,7 @@ export interface AgentPlanWords {
   on: string;
   /** The word before the next time of a plan that is on. */
   nextAt: string;
+  done: string;
   discarded: string;
   undo: string;
   replaced: string;
@@ -70,6 +71,7 @@ export const AGENT_PLAN_WORDS: AgentPlanWords = {
   open: 'Open',
   on: 'On',
   nextAt: 'Next:',
+  done: 'Done',
   discarded: 'Not turned on',
   undo: 'Undo',
   replaced: 'Replaced by a newer plan',
@@ -139,13 +141,13 @@ const capital = (text: string): string => text.charAt(0).toUpperCase() + text.sl
 /** One shape for each state, so it never rests on the color alone. The check draws itself when a plan is turned on. */
 function StatusGlyph({ state }: { state: AgentPlanState }): ReactElement {
   const still = useStaticMotion();
-  if (state === 'on')
+  if (state === 'on' || state === 'done')
     return (
       <svg viewBox="0 0 16 16" aria-hidden="true">
-        <circle cx="8" cy="8" r="7" className={styles.doneDisc} />
+        {state === 'on' ? <circle cx="8" cy="8" r="7" className={styles.doneDisc} /> : null}
         <motion.path
-          d="M5 8.25 7.1 10.3 11 6"
-          className={styles.ink}
+          d={state === 'on' ? 'M5 8.25 7.1 10.3 11 6' : 'M3.5 8.5 6.5 11.5 12.5 4.75'}
+          className={state === 'on' ? styles.ink : styles.quietCheck}
           initial={{ pathLength: still ? 1 : 0 }}
           animate={{ pathLength: 1 }}
           transition={
@@ -272,7 +274,7 @@ export function AgentPlan({
   const noticeId = `${id}-notice`;
   const noteId = `${id}-note`;
   const footRef = useRef<HTMLDivElement>(null);
-  const putAway = state === 'discarded' || state === 'replaced';
+  const putAway = state !== 'waiting' && state !== 'on';
   const [shownState, setShownState] = useState(state);
   const [open, setOpen] = useState(!putAway);
   const [said, setSaid] = useState('');
@@ -293,9 +295,9 @@ export function AgentPlan({
       ? first === null
         ? words.on
         : `${words.on}. ${words.nextAt} ${timeText(first)}`
-      : state === 'discarded'
-        ? words.discarded
-        : words.replaced;
+      : state === 'replaced'
+        ? words.replaced
+        : words[state === 'done' ? 'done' : 'discarded'];
 
   if (shownState !== state) {
     setShownState(state);

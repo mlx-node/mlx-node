@@ -1,7 +1,7 @@
 /** The Memory and the Activity page: notes with their changes, the export, and what Personal did. */
 
 import { ApiError } from '../../api/errors.js';
-import { planLabel } from '../plan.js';
+import { isEveryDays, planLabel } from '../plan.js';
 import type { JobRow, PersonalApi, PersonalStore } from '../ports.js';
 import {
   type JobInput,
@@ -126,7 +126,7 @@ export class NoteDesk {
 /** With the day that a plan for every second week cannot say by itself. */
 function stateWords({ state, plan, nextAt, pausedUntil }: JobRow, zone: string): string {
   if (state === 'paused' && pausedUntil !== null) return `paused until ${momentLabel(pausedUntil, zone)}`;
-  const hasDays = plan.type !== 'once' && plan.type !== 'every';
+  const hasDays = plan.type === 'every' ? isEveryDays(plan) : plan.type !== 'once';
   return state === 'on' && hasDays && nextAt !== null ? `on, next ${momentLabel(nextAt, zone)}` : STATES[state];
 }
 

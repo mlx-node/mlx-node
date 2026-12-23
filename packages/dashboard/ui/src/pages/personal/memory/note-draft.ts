@@ -17,6 +17,13 @@ onForget(() => {
   edited.clear();
 });
 
+/** Puts words into the add field, after those that wait there. */
+export function draftNote(text: string): void {
+  const host = getDraftHostScope();
+  const was = added.get(host);
+  added.set(host, { text: was === undefined ? text : `${was.text} ${text}`, kind: was?.kind ?? 'fact' });
+}
+
 export interface NoteDrafts {
   /** The host these are for: with another one the fields start again. */
   host: string;

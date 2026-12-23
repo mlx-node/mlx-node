@@ -27,7 +27,7 @@ struct MessageCard: View {
       if let question = message.question {
         Text(PlainText.words(question)).font(.ui(.body, .medium)).fixedSize(horizontal: false, vertical: true)
       }
-      if let actBy = message.actBy {
+      if isOpen, let actBy = message.actBy {
         Label(PersonalWords.by(actBy), systemImage: "calendar")
           .font(.ui(.footnote)).foregroundStyle(actBy > .now ? Theme.warning : Theme.tertiary)
       }
@@ -54,7 +54,7 @@ struct MessageCard: View {
           if store.isUnread(message.id) {
             Circle().fill(Theme.accentStrong).frame(width: 8, height: 8).accessibilityLabel("New")
           }
-          Text(isWhole ? PersonalWords.time(message.at) : PersonalWords.clock(message.at))
+          Text(isWhole ? PersonalWords.line(PersonalWords.time(message.at)) : PersonalWords.clock(message.at))
             .font(.ui(.caption)).foregroundStyle(Theme.tertiary).monospacedDigit()
         }
         // A long title does not break the time. A large type can.
@@ -247,7 +247,8 @@ struct SourceChips: View {
   let sources: [PersonalSource]
 
   var body: some View {
-    FlowLayout(spacing: 8) {
+    // The touch areas bring the space between the rows.
+    FlowLayout(spacing: 8, lineSpacing: 0) {
       ForEach(Array(sources.enumerated()), id: \.offset) { _, source in
         if let url = source.url {
           Link(destination: url) { chip("safari", name(source, url)) }.buttonStyle(.row)
@@ -257,6 +258,7 @@ struct SourceChips: View {
         }
       }
     }
+    .padding(.vertical, -6)
   }
 
   private func name(_ source: PersonalSource, _ url: URL) -> String {
@@ -271,9 +273,10 @@ struct SourceChips: View {
       Text(text).lineLimit(1)
     }
     .font(.ui(.footnote))
-    .padding(.horizontal, 12)
-    .frame(minHeight: 44)
+    .padding(.horizontal, 11)
+    .frame(minHeight: 32)
     .background(Theme.muted, in: .capsule)
-    .contentShape(.capsule)
+    .frame(minHeight: 44)
+    .contentShape(.rect)
   }
 }

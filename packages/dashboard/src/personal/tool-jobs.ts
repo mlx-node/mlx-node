@@ -7,8 +7,8 @@ import { isDeepStrictEqual } from 'node:util';
 
 import type { PersonalArgs, PersonalToolName } from '../chat/personal/args.js';
 import { capChars } from '../chat/web/normalize.js';
-import { privateForWeb } from './evidence.js';
-import { nextTime, planLabel, planProblem } from './plan.js';
+import { privateForWeb, withoutUserName } from './evidence.js';
+import { firstTime, isEveryDays, nextTime, planLabel, planProblem } from './plan.js';
 import type { JobRow, NewJob, PersonalStore } from './ports.js';
 import { addressesOf, knownAddresses } from './tool-addresses.js';
 import { answer, numberArg, refuse, refuseCall, textArg, typedNow, type ToolContext } from './tool-context.js';
@@ -87,6 +87,11 @@ export function newJob(
     quote: quote === '' ? null : quote,
     sessionId: ctx.sessionId,
   });
+}
+
+/** The first time that a card keeps: only a plan of whole days needs it, for its day and its hour. */
+export function cardTime(plan: Plan, nextAt: number | null): number | null {
+  return isEveryDays(plan) ? nextAt : null;
 }
 
 /** The refusal when no more jobs fit. `isCard`: it would wait for the user as a draft. */
@@ -185,7 +190,9 @@ function newReminder(ctx: ToolContext, title: string, plan: Plan, nextAt: number
     .jobs({ kinds: ['reminder'], states: ['on', 'draft'] })
     .find((job) => sameWords(job.title, title) && isSamePlan(job.plan, plan));
   if (twin?.state === 'on') return reminderAnswer(ctx, twin, twin.nextAt ?? nextAt, 'It was set already.');
-  if (twin !== undefined) return isPlain ? setNow(ctx, twin, { title, plan }, nextAt) : reminderCard(ctx, twin);
+  if (twin !== undefined && isPlain) return setNow(ctx, twin, { title, plan }, nextAt);
+  const first = cardTime(plan, nextAt);
+  if (twin !== undefined) return reminderCard(ctx, ctx.store.patchJob(twin.id, { nextAt: first }));
   const full = limitProblem(ctx, 'reminder', !isPlain);
   if (full !== null) return full;
   const input: JobInput = {
@@ -200,7 +207,7 @@ function newReminder(ctx: ToolContext, title: string, plan: Plan, nextAt: number
     target: null,
     atNight: true,
   };
-  if (!isPlain) return reminderCard(ctx, newJob(ctx, input, { state: 'draft', nextAt: null }));
+  if (!isPlain) return reminderCard(ctx, newJob(ctx, input, { state: 'draft', nextAt: first }));
   return reminderAnswer(ctx, newJob(ctx, input, { state: 'on', nextAt }), nextAt, null);
 }
 
@@ -216,7 +223,7 @@ function changeReminder(ctx: ToolContext, id: string, title: string | undefined,
   let plan = base.plan;
   let nextAt: number;
   if (hasPlanWords(words)) {
-    const planned = changedPlan(base.plan, words, ctx.clock);
+    const planned = changedPlan(base.plan, words, ctx.clock, job.nextAt);
     const at = checked(ctx, planned);
     if (typeof at === 'string') return at;
     nextAt = at;
@@ -231,11 +238,34 @@ function changeReminder(ctx: ToolContext, id: string, title: string | undefined,
   const input = { ...inputOf(base), title: title ?? base.title, plan };
   if (isPlain) return setNow(ctx, job, input, nextAt);
   if (isOver) return newReminder(ctx, input.title, plan, nextAt);
-  if (job.state === 'draft') return reminderCard(ctx, ctx.store.patchJob(job.id, input));
+  if (job.state === 'draft') {
+    return reminderCard(ctx, ctx.store.patchJob(job.id, { ...input, nextAt: cardTime(plan, nextAt) }));
+  }
   if (isDeepStrictEqual(input, inputOf(job))) {
+    if (job.proposal === null && plan.type === 'every' && nextAt !== job.nextAt) return noCard(job);
     return reminderAnswer(ctx, ctx.store.patchJob(job.id, { proposal: null }), nextAt, 'It is so already.');
   }
+  if (losesTime(ctx, job, plan, nextAt, words)) return noCard(job);
   return changeCard(ctx, ctx.store.patchJob(job.id, { proposal: proposalOf(ctx, input) }), input);
+}
+
+/**
+ * A change that waits does not keep its first time, so a plan of whole days goes on from the old one. True when that is
+ * another hour than the call means, or another day than it names.
+ */
+export function losesTime({ clock }: ToolContext, job: JobRow, plan: Plan, nextAt: number, words: PlanWords): boolean {
+  const first = isEveryDays(plan) ? firstTime({ ...job, plan }, clock.now, clock.zone) : nextAt;
+  if (first === nextAt) return false;
+  const hour = (at: number): string => localOf(at, clock.zone).time;
+  return first === null || words.day !== undefined || hour(first) !== hour(nextAt);
+}
+
+/** A change that waits has no place for the next time, and in a plan of minutes nothing else would change. */
+export function noCard({ kind }: JobRow): string {
+  return refuse(
+    'not-asked',
+    `Nothing was changed, and a card cannot say this change. Tell the user to stop this ${kind} on the Routines page and to ask for a new one.`,
+  );
 }
 
 /** The user's plain word counts at once: it turns a card on, and it takes the place of a change that waits. */
@@ -250,7 +280,7 @@ function setNow(
     title,
     plan,
     proposal: null,
-    ...(isOff || !isDeepStrictEqual(plan, job.plan) ? { nextAt } : {}),
+    ...(isOff || plan.type === 'every' || !isDeepStrictEqual(plan, job.plan) ? { nextAt } : {}),
     ...(isOff ? { state: 'on', pausedUntil: null, problem: null, fails: 0 } : {}),
   });
   return reminderAnswer(ctx, now, nextAt, job.state === 'paused' ? IS_PAUSED : null);
@@ -275,7 +305,7 @@ export function reminderCard(ctx: ToolContext, job: JobRow | null): string {
   if (job === null) return refuse('not-found', NO_JOB);
   return answer(
     { kind: 'draft', job: 'reminder', id: job.id },
-    whenLine(ctx, job.title, job.plan, null),
+    whenLine(ctx, job.title, job.plan, job.nextAt),
     `Nothing is set yet. ${NOT_PLAIN}`,
     'The app shows a card for it under your answer, and it comes only after the user pressed Turn on there. Say that in one sentence. Do not say that it is set. To change the card, call reminder_set with its id.',
   );
@@ -314,8 +344,8 @@ const NOW_WORDS = ['now', 'today', 'immediately'];
 
 export function taskStart(ctx: ToolContext, args: PersonalArgs): string {
   const title = textArg(args, 'title')!;
-  const task = textArg(args, 'task')!;
   const reads = textArg(args, 'reads') as JobReads;
+  const task = taskFor(ctx, reads, textArg(args, 'task')!);
   const noWeb = webProblem(ctx, reads);
   if (noWeb !== null) return noWeb;
   const at = startTime(ctx, args);
@@ -354,6 +384,14 @@ export function taskStart(ctx: ToolContext, args: PersonalArgs): string {
   return taskAnswer(ctx, job, at, hasOther && reads === 'web' ? CLOSED_ADDRESS : null);
 }
 
+/** A run that reads the web gets the user's name only when the user typed it in this message: it can be what they look for. */
+export function taskFor(ctx: ToolContext, reads: JobReads, task: string): string {
+  const { userName } = ctx.settings;
+  const typed = typedNow(ctx);
+  const isTheirs = withoutUserName(typed, userName) !== typed;
+  return reads !== 'web' || isTheirs ? task : withoutUserName(task, userName);
+}
+
 /** Why the user has to press first; null when the task may start. */
 function notAtOnce(ctx: ToolContext, title: string, task: string, reads: JobReads): string | null {
   const what = reads === 'web' ? privateText(ctx, `${title}\n${task}`) : null;
@@ -374,11 +412,11 @@ function startNow(ctx: ToolContext, jobId: string): void {
 
 /** The time of a later task; null for now; a refusal as text. */
 function startTime(ctx: ToolContext, args: PersonalArgs): number | null | string {
-  const { day, time } = planWordsOf(args);
+  const { day, time, inMinutes } = planWordsOf(args);
   const isNow = (word: string | undefined): boolean => word === undefined || NOW_WORDS.includes(word.toLowerCase());
-  if (isNow(day) && isNow(time)) return null;
+  if (inMinutes === undefined && isNow(day) && isNow(time)) return null;
   const planned = readOnce(
-    { day: day?.toLowerCase() === 'now' ? undefined : day, time: isNow(time) ? undefined : time },
+    { day: day?.toLowerCase() === 'now' ? undefined : day, time: isNow(time) ? undefined : time, inMinutes },
     ctx.clock,
   );
   return isRefusal(planned) ? refuse(planned.code, planned.sentence) : planned.nextAt;

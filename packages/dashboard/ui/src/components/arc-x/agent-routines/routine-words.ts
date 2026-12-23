@@ -349,7 +349,7 @@ export const ROUTINE_FORM = {
   lookFor: (words: string) => `the part about “${words}”`,
   lookForChoice: 'Only the part about',
   lookForField: 'Words on the page',
-  lookForPlaceholder: 'price, in stock',
+  lookForPlaceholder: 'such as the name of the product',
   onChange: 'What to do with a change (optional)',
   onChangePlaceholder: 'Say what is new and if it matters to me.',
 
@@ -439,8 +439,9 @@ export const MONTHS = [
   'December',
 ] as const;
 
-/** An interval after "every": "hour", "2 hours", "15 minutes". */
+/** An interval after "every": "hour", "2 hours", "15 minutes", "3 days". */
 export function intervalText(minutes: number): string {
+  if (minutes % 1440 === 0) return minutes === 1440 ? 'day' : `${minutes / 1440} days`;
   if (minutes % 60 !== 0) return minutes === 1 ? 'minute' : `${minutes} minutes`;
   return minutes === 60 ? 'hour' : `${minutes / 60} hours`;
 }

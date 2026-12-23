@@ -249,7 +249,7 @@ export class PersonalService implements PersonalApi {
   }
 
   async previewJob(input: JobInput, jobId?: string): ReturnType<PersonalApi['previewJob']> {
-    return this.jobDesk.preview(input, this.jobDesk.targetBy(input, jobId));
+    return this.jobDesk.preview(input, jobId);
   }
 
   patchJob(id: string, patch: Partial<JobInput>): ReturnType<PersonalApi['patchJob']> {

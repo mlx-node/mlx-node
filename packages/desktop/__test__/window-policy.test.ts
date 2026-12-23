@@ -11,6 +11,8 @@ import * as rpcProtocol from '../../dashboard/src/rpc/protocol.js';
 import { DASHBOARD_PORT_MESSAGE } from '../../dashboard/src/rpc/protocol.js';
 import { FILE_PATH_FOUND_MESSAGE, FILE_PATH_MESSAGE } from '../../dashboard/ui/src/lib/attach-file.js';
 import {
+  NOTICES_ALLOW_MESSAGE as UI_NOTICES_ALLOW_MESSAGE,
+  NOTICES_BLOCKED_MESSAGE as UI_NOTICES_BLOCKED_MESSAGE,
   NOTIFICATIONS_GET_MESSAGE as UI_NOTIFICATIONS_GET_MESSAGE,
   NOTIFICATIONS_MESSAGE as UI_NOTIFICATIONS_MESSAGE,
   NOTIFICATIONS_SET_MESSAGE as UI_NOTIFICATIONS_SET_MESSAGE,
@@ -80,6 +82,8 @@ import {
   CONTROL_PANEL_CLOSE_ANSWER_CHANNEL,
   CONTROL_PANEL_CLOSE_QUERY_CHANNEL,
   CONTROL_PANEL_FOLDER_CHANNEL,
+  CONTROL_PANEL_NOTICES_ALLOW_CHANNEL,
+  CONTROL_PANEL_NOTICES_BLOCKED_CHANNEL,
   CONTROL_PANEL_NOTIFICATIONS_CHANNEL,
   CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL,
   CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL,
@@ -95,6 +99,8 @@ import {
   CONTROL_PANEL_STATUS_ICON_SET_CHANNEL,
   CONTROL_PANEL_URL,
   DEV_PARTITION,
+  NOTICES_ALLOW_MESSAGE,
+  NOTICES_BLOCKED_MESSAGE,
   NOTIFICATIONS_GET_MESSAGE,
   NOTIFICATIONS_MESSAGE,
   NOTIFICATIONS_SET_MESSAGE,
@@ -127,6 +133,7 @@ import {
   createBrowserAnswer,
   createCloseQuery,
   createFolderPicker,
+  createNoticesAllow,
   createNotificationsGet,
   createNotificationsSet,
   createOpenAtLoginSet,
@@ -903,17 +910,24 @@ describe('the notification settings handlers', () => {
     const sent: unknown[][] = [];
     const contents = { send: (...args: unknown[]) => sent.push(args) };
     let settings = DEFAULT_SETTINGS.notifications;
+    let opened = 0;
     const deps = {
       contents: () => contents,
       get: () => settings,
       set: (next: NotificationSettings) => {
         settings = next;
       },
+      isBlocked: () => true,
+      openSystemSettings: () => {
+        opened += 1;
+      },
     };
     return {
       sent,
       contents,
       current: () => settings,
+      opened: () => opened,
+      allow: createNoticesAllow<typeof contents>(deps),
       get: createNotificationsGet<typeof contents>(deps),
       set: createNotificationsSet<typeof contents>(deps),
     };
@@ -926,6 +940,7 @@ describe('the notification settings handlers', () => {
     t.set({ sender: t.contents }, 'req-2', next);
     expect(t.sent).toEqual([
       [CONTROL_PANEL_NOTIFICATIONS_CHANNEL, 'req-1', DEFAULT_SETTINGS.notifications],
+      [CONTROL_PANEL_NOTICES_BLOCKED_CHANNEL, true],
       [CONTROL_PANEL_NOTIFICATIONS_CHANNEL, 'req-2', next],
     ]);
     expect(t.current()).toEqual(next);
@@ -942,6 +957,14 @@ describe('the notification settings handlers', () => {
     for (const value of BAD_NOTIFICATIONS) t.set({ sender: t.contents }, 'req-bad', value);
     expect(t.sent).toEqual([]);
     expect(t.current()).toBe(DEFAULT_SETTINGS.notifications);
+  });
+
+  it("opens the system's settings for our window only", () => {
+    const t = setup();
+    t.allow({ sender: { send: (...args: unknown[]) => t.sent.push(args) } });
+    expect(t.opened()).toBe(0);
+    t.allow({ sender: t.contents });
+    expect(t.opened()).toBe(1);
   });
 });
 
@@ -1349,6 +1372,10 @@ describe('the preload contract', () => {
       NOTIFICATIONS_GET_MESSAGE,
       NOTIFICATIONS_SET_MESSAGE,
       NOTIFICATIONS_MESSAGE,
+      CONTROL_PANEL_NOTICES_BLOCKED_CHANNEL,
+      CONTROL_PANEL_NOTICES_ALLOW_CHANNEL,
+      NOTICES_BLOCKED_MESSAGE,
+      NOTICES_ALLOW_MESSAGE,
       CONTROL_PANEL_BACKGROUND_GET_CHANNEL,
       CONTROL_PANEL_OPEN_AT_LOGIN_SET_CHANNEL,
       CONTROL_PANEL_BACKGROUND_CHANNEL,
@@ -1367,6 +1394,8 @@ describe('the preload contract', () => {
     expect(UI_NOTIFICATIONS_GET_MESSAGE).toBe(NOTIFICATIONS_GET_MESSAGE);
     expect(UI_NOTIFICATIONS_SET_MESSAGE).toBe(NOTIFICATIONS_SET_MESSAGE);
     expect(UI_NOTIFICATIONS_MESSAGE).toBe(NOTIFICATIONS_MESSAGE);
+    expect(UI_NOTICES_BLOCKED_MESSAGE).toBe(NOTICES_BLOCKED_MESSAGE);
+    expect(UI_NOTICES_ALLOW_MESSAGE).toBe(NOTICES_ALLOW_MESSAGE);
     expect(UI_OPEN_TARGET_MESSAGE).toBe(OPEN_TARGET_MESSAGE);
     expect(UI_OPEN_TARGET_READY_MESSAGE).toBe(OPEN_TARGET_READY_MESSAGE);
     expect(UI_OPEN_TARGET_TAKEN_MESSAGE).toBe(OPEN_TARGET_TAKEN_MESSAGE);
@@ -1417,6 +1446,19 @@ describe('the preload contract', () => {
       t.fromMain(CONTROL_PANEL_NOTIFICATIONS_CHANNEL, '', GOOD);
       expect(t.sent).toHaveLength(2);
       expect(t.posted).toHaveLength(1);
+    });
+
+    it('passes whether the system refuses the notifications, and the wish to change that without anything else', () => {
+      const t = run();
+      for (const blocked of [true, false, 'yes', 1, null, undefined]) {
+        t.fromMain(CONTROL_PANEL_NOTICES_BLOCKED_CHANNEL, blocked);
+      }
+      expect(t.posted).toEqual([
+        { type: NOTICES_BLOCKED_MESSAGE, blocked: true },
+        { type: NOTICES_BLOCKED_MESSAGE, blocked: false },
+      ]);
+      t.fromPage({ type: NOTICES_ALLOW_MESSAGE, url: 'https://example.com' });
+      expect(t.sent).toEqual([{ channel: CONTROL_PANEL_NOTICES_ALLOW_CHANNEL, args: [] }]);
     });
 
     it('asks MAIN about the background and passes its answer, and only with every field right', () => {
@@ -1515,7 +1557,7 @@ describe('the preload contract', () => {
    * judges whether it is alive. The preload forwards only the pinned page
    * requests below, and none carries that power.
    */
-  it('forwards only the port, folder, browser, two preview, four agent tab, two status icon, two notification settings, two background, two open target and close-query answer messages to MAIN', () => {
+  it('forwards only the port, folder, browser, two preview, four agent tab, two status icon, three notification, two background, two open target and close-query answer messages to MAIN', () => {
     const sends: string[] = [];
     let at = source.indexOf('ipcRenderer.send(');
     while (at >= 0) {
@@ -1539,6 +1581,7 @@ describe('the preload contract', () => {
       'CONTROL_PANEL_STATUS_ICON_SET_CHANNEL',
       'CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL',
       'CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL',
+      'CONTROL_PANEL_NOTICES_ALLOW_CHANNEL',
       'CONTROL_PANEL_BACKGROUND_GET_CHANNEL',
       'CONTROL_PANEL_OPEN_AT_LOGIN_SET_CHANNEL',
       'OPEN_TARGET_READY_CHANNEL',

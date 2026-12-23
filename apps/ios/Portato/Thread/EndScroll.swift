@@ -23,12 +23,22 @@ struct EndScroll<Content: View>: View {
   var atEnd: (Bool) -> Void = { _ in }
   /// Each new number is a wish to see the end.
   var toEnd = 0
+  /// The first rows are still on their way, and the page opens at the end of them.
+  var isLoading = false
+  /// Of a page that scrolls to a row itself.
+  var ownHold: PlaceHold?
   @ViewBuilder let content: Content
   @State private var position = ScrollPosition(edge: .bottom)
   @State private var isAtEnd = true
   @State private var isTouched = false
-  @State private var hold = PlaceHold()
+  @State private var rowHold = PlaceHold()
   @State private var isHeld = false
+  /// Somebody just asked for the end, and the opening asks too. The rows get their heights and the keyboard goes in the
+  /// next moment, which moves the page up and down: only a finger stops it then.
+  @State private var isAsked = true
+  @State private var asks = 0
+  /// When the bar above last changed its height. The system then moves the page down and, in a later frame, back up.
+  @State private var barMoved: ContinuousClock.Instant?
   /// The height changed since the last look at it.
   @State private var isMoving = false
   /// The person writes in a row, for example in an email: the page stays at that field.
@@ -44,6 +54,12 @@ struct EndScroll<Content: View>: View {
   @State private var floor: CGFloat = 0
   @State private var height: CGFloat = 0
   @Environment(\.accessibilityReduceMotion) private var reduce
+  private var hold: PlaceHold { ownHold ?? rowHold }
+
+  private struct Ask: Equatable {
+    var number: Int
+    var isLoading: Bool
+  }
 
   var body: some View {
     ScrollView {
@@ -82,9 +98,15 @@ struct EndScroll<Content: View>: View {
         isMoving = isMoving || isResized
         return
       }
-      // A glide only goes down, so a move up is a person: a finger, VoiceOver or a tap on the status bar.
+      // A glide only goes down, so a move up is a person: a finger, VoiceOver or a tap on the status bar. But the page
+      // also moves up when rows get shorter or when the bar below changes its height.
+      if abs(new.bar - old.bar) > 0.5 { barMoved = .now }
+      let isBarMoving = barMoved.map { $0.duration(to: .now) < .milliseconds(300) } ?? false
       let isLeft =
-        isTouched ? new.top < lowest - 1 : new.top < old.top - 1 && new.content >= old.content && new.room <= old.room
+        isTouched
+        ? new.top < lowest - 1
+        : !isAsked && !isBarMoving && new.top < old.top - 1 && new.content >= old.content
+          && abs(new.room - old.room) < 0.5
       if new.isEnd {
         isAtEnd = true
       } else if isLeft {
@@ -98,14 +120,23 @@ struct EndScroll<Content: View>: View {
         if isAtEnd, !isTouched, !isWriting, !isHeld { goToEnd(animated: new.gap < new.room) }
       }
     }
-    .task {
+    .task(id: isLoading) {
+      guard !isLoading, !isSettled else { return }
       try? await Task.sleep(for: .milliseconds(600))
+      guard !Task.isCancelled else { return }
       isSettled = true
-      if isAtEnd, !isTouched { goToEnd(animated: false) }
+      if isAtEnd, !isTouched, !isHeld { goToEnd(animated: false) }
+    }
+    .task(id: Ask(number: asks, isLoading: isLoading)) {
+      guard !isLoading else { return }
+      try? await Task.sleep(for: .seconds(1))
+      guard !Task.isCancelled else { return }
+      isAsked = false
+      if isAtEnd, !isTouched, !isWriting, !isHeld, let place, abs(place.way) > 1 { goToEnd(animated: true) }
     }
     .task(id: hold.count) {
       guard hold.count > 0 else { return }
-      isHeld = true
+      (isHeld, isAsked) = (true, false)
       // An answer that streams never has one height for long.
       for _ in 0..<4 {
         isMoving = false
@@ -118,10 +149,7 @@ struct EndScroll<Content: View>: View {
     }
     .onChange(of: rows) { if !isAtEnd { hasNews = true } }
     .onChange(of: isAtEnd, initial: true) { atEnd(isAtEnd) }
-    .onChange(of: toEnd) {
-      (isAtEnd, isHeld) = (true, false)
-      goToEnd(animated: true)
-    }
+    .onChange(of: toEnd) { askForEnd() }
     .onChange(of: isRunning) {
       if !isRunning { withAnimation(Motion.pick(Motion.smooth, reduce: reduce)) { floor = 0 } }
     }
@@ -140,6 +168,12 @@ struct EndScroll<Content: View>: View {
     } else if isAtEnd {
       floor = max(floor, height)
     }
+  }
+
+  private func askForEnd() {
+    (isAtEnd, isHeld, isAsked) = (true, false, true)
+    asks += 1
+    goToEnd(animated: true)
   }
 
   private func goToEnd(animated: Bool) {
@@ -174,10 +208,7 @@ struct EndScroll<Content: View>: View {
   }
 
   private var jump: some View {
-    Button {
-      isAtEnd = true
-      goToEnd(animated: true)
-    } label: {
+    Button(action: askForEnd) {
       Image(systemName: "arrow.down").font(.ui(.body, .medium)).frame(width: 44, height: 44)
         .overlay(alignment: .topTrailing) {
           if isNews { Circle().fill(Theme.accentStrong).frame(width: 9, height: 9).offset(x: -4, y: 4) }

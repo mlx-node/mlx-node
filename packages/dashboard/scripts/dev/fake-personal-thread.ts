@@ -12,7 +12,7 @@ import type { PromptReply } from '../../src/chat/service.js';
 import type { ConversationEvent, QueuedMessage, TurnState } from '../../src/chat/types.js';
 import { QUEUE_MAX } from '../../src/chat/types.js';
 import type { PersonalStore, ThreadPrompt } from '../../src/personal/ports.js';
-import type { JobInput } from '../../src/personal/types.js';
+import type { JobInput, PersonalState } from '../../src/personal/types.js';
 import { addDays, dateIn, momentAt } from '../../src/personal/zone-time.js';
 import { HOUR, MINUTE, MODEL, job, localText, source, type FakeSession } from './fake-personal-data.js';
 
@@ -25,16 +25,19 @@ export interface ThreadDeps {
   zone: () => string;
   /** The turn began or ended, or the live session is another one. */
   moved: () => void;
-  notSet: (value: { sessionId: string; text: string; at: number } | null) => void;
+  notSet: (value: PersonalState['notSet']) => void;
   /** Starts the runs that are due. */
   tick: () => void;
 }
 
 /** One call of a tool: `run` changes the records and answers the text of the result. */
 interface Step {
+  /** Of Personal, or the whole name of a tool of another server. */
   tool: string;
   input: object;
   run: () => string;
+  /** A rule of the app stopped the call: the agent ends it as failed. */
+  isRefused?: boolean;
 }
 
 interface Script {
@@ -220,13 +223,14 @@ export class FakeThread {
       const next = script.steps[index];
       if (next === undefined) return answer(0);
       const toolCallId = `${turnId}-${index}`;
-      const title = `mlx_personal__${next.tool}`;
+      const title = next.tool.includes('__') ? next.tool : `mlx_personal__${next.tool}`;
       const rawInput = { tool_name: title, tool_input: next.input };
       const _meta = { 'x.ai/tool': { name: 'use_tool' } };
       this.line({ sessionUpdate: 'tool_call', toolCallId, title, status: 'in_progress', rawInput, _meta });
       this.later(700, () => {
         const content = [{ type: 'content', content: { type: 'text', text: next.run() } }];
-        this.line({ sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', content, _meta });
+        const status = next.isRefused === true ? 'failed' : 'completed';
+        this.line({ sessionUpdate: 'tool_call_update', toolCallId, status, content, _meta });
         this.later(400, () => step(index + 1));
       });
     };
@@ -329,13 +333,25 @@ function scriptOf(text: string, about: string | null, deps: ThreadDeps, sessionI
     store.addJob({ ...input, state, by: 'agent', quote: text.slice(0, 200), sessionId, nextAt }).id;
 
   if (has('notset')) {
+    const wish = has('remember') ? 'note' : 'reminder';
     return {
       steps: [],
-      answer: 'I will remind you.',
-      after: () => deps.notSet({ sessionId, text, at: Date.now() }),
+      answer: wish === 'note' ? 'I will remember it.' : 'I will remind you.',
+      after: () => deps.notSet({ sessionId, text, at: Date.now(), wish }),
     };
   }
   if (has('fail')) return { steps: [], answer: '', fails: true };
+  if (has('refused')) {
+    const note = {
+      tool: 'memory_save',
+      input: { text: 'Drinks tea in the evening.' },
+      run: () => 'PERSONAL_ERROR not-your-words\nThese words are not in a message of the user.',
+    };
+    const page = { tool: 'mlx_web__web_fetch', input: { url: 'https://news.example/a' }, isRefused: true };
+    const refusal =
+      "The user elected to avoid running the use_tool tool. The tool was not executed. Please refer to the user's message for next steps.";
+    return { steps: [{ ...page, run: () => refusal }, note, note], answer: 'I could not open that page.' };
+  }
   if (has('genui')) return { steps: [], answer: VIEW_ANSWER };
   const draft = has('rather') ? store.jobs().findLast((row) => row.state === 'draft') : undefined;
   if (draft !== undefined && draft.kind !== 'reminder') {
@@ -389,6 +405,7 @@ function scriptOf(text: string, about: string | null, deps: ThreadDeps, sessionI
     };
   }
   if (has('background', 'compare')) {
+    const isAsked = has('ask first');
     return {
       steps: [
         {
@@ -396,13 +413,15 @@ function scriptOf(text: string, about: string | null, deps: ThreadDeps, sessionI
           input: { title, reads: 'web' },
           run: () => {
             const plan = { type: 'once', at: 0 } as const;
-            const id = add(job({ kind: 'task', title, task: text, reads: 'web', plan }), 'on', Date.now());
+            const input = job({ kind: 'task', title, task: text, reads: 'web', plan });
+            if (isAsked) return headLine({ kind: 'draft', job: 'task', id: add(input, 'draft', null) });
+            const id = add(input, 'on', Date.now());
             deps.tick();
             return headLine({ kind: 'task', id, at: null });
           },
         },
       ],
-      answer: 'I started. You get a message when it is done.',
+      answer: isAsked ? 'Turn it on when it looks right.' : 'I started. You get a message when it is done.',
     };
   }
   if (has('every')) {

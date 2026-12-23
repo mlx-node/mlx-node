@@ -95,8 +95,8 @@
         },
         {
           "path": "skills/make-a-routine/SKILL.md",
-          "sha256": "fa1eaf4a48ef1148d3db6538fda0b3340181d8dc69bbcb1133ae65ecb7680c52",
-          "bytes": 1784
+          "sha256": "66e0666f3b62339c126b060fc41ce2ae42dc1c8df57f657f1dcfd799253198b3",
+          "bytes": 1812
         },
         {
           "path": "skills/plan-my-day/SKILL.md",
@@ -105,8 +105,8 @@
         },
         {
           "path": "skills/watch-something/SKILL.md",
-          "sha256": "de97d1f4c3bb8d189ac90a3e1d0486d374d9a93c608ac0acf4f3c48f5bc24244",
-          "bytes": 1865
+          "sha256": "8104e77c0d9ca0f1af5a144b3c15f4c995d352970b209a3f662d0c41579ad08a",
+          "bytes": 1976
         }
       ]
     }

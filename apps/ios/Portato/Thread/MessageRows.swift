@@ -3,12 +3,13 @@ import SwiftUI
 
 struct UserRow: View {
   let message: UserMessage
-  let index: Int
-  let context: ThreadContext
+  var index = 0
+  /// Nil for a message that is still on its way.
+  let context: ThreadContext?
 
   var body: some View {
     VStack(alignment: .trailing, spacing: 6) {
-      if !pictures.isEmpty {
+      if let context, !pictures.isEmpty {
         FlowLayout(spacing: 6) {
           ForEach(pictures, id: \.self) { block in
             LoadedPicture { [store = context.store, ref = message.picturesRef ?? ""] in
@@ -28,11 +29,13 @@ struct UserRow: View {
           .contentShape(.contextMenuPreview, .rect(cornerRadius: Theme.panelRadius, style: .continuous))
           .contextMenu {
             Button("Copy", systemImage: "square.on.square") { UIPasteboard.general.string = message.text }
-            Button("Select text", systemImage: "character.cursor.ibeam") { context.selectText(message.text) }
-            if context.canBranch, !message.isInterjection, !message.isNote {
-              Divider()
-              Button("Rewind to here…", systemImage: "arrow.uturn.backward") { context.rewind(index) }
-              Button("Fork with this answer", systemImage: "arrow.triangle.branch") { context.fork(index) }
+            if let context {
+              Button("Select text", systemImage: "character.cursor.ibeam") { context.selectText(message.text) }
+              if context.canBranch, !message.isInterjection, !message.isNote {
+                Divider()
+                Button("Rewind to here…", systemImage: "arrow.uturn.backward") { context.rewind(index) }
+                Button("Fork with this answer", systemImage: "arrow.triangle.branch") { context.fork(index) }
+              }
             }
           }
       }

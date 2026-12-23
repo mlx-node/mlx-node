@@ -131,6 +131,7 @@ export const PERSONAL = {
     offline: 'Waits for the internet',
     'other-computer': 'Waits until Portato uses the engine of this computer',
     limit: "Today's limit is reached",
+    retry: 'It did not start. It tries again soon.',
   },
 
   /** The rows under an answer. */
@@ -173,5 +174,17 @@ export const PERSONAL = {
     jobData: 'Read its data',
     failed: 'That did not work',
     noWeb: 'Web search is off',
+    /** The app did not run the call. */
+    notRun: 'Did not use a tool',
+    /** A rule of the app kept the note out: a guard that worked, and no failure. By the code of the refusal. */
+    noNote: 'No note was saved',
+    noNoteWhy: {
+      'not-your-words': 'Not in your words',
+      'only-asked': 'It was a question',
+      'said-no': 'Against your words',
+      'learn-off': 'Learning is off',
+      secret: 'It looks like a password',
+      'too-long': 'Too long for a note',
+    },
   },
 } as const;

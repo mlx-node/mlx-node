@@ -47,13 +47,39 @@ struct ToolLabel: Equatable {
   var isCode = false
   /// The end of the object says the most, as in a path.
   var keepsEnd = false
+  /// Also a call of Personal that the computer refused.
+  private(set) var isFailed = false
+  /// Why a call of Personal did nothing although nothing failed: a rule of the app stopped it or kept its note out.
+  private(set) var quiet: String?
   /// The whole command, path or query.
   var whole: String?
   var wholeTitle = "Input"
 
-  init(_ tool: ToolCall, folder: String?) {
-    let call = tool.inner
+  init(_ tool: ToolCall, folder: String?, inPersonal: Bool) {
+    let call = tool.inner, own = PersonalCall(tool)
     self = Self.known(call.name, call.input, tool, folder) ?? Self.other(tool, call.name)
+    if tool.isRefusedByApp(inPersonal: inPersonal) {
+      notRun(call.name, isOwn: own != nil)
+    } else if let why = own?.noNote {
+      quiet = PersonalWords.why(why)
+    } else {
+      isFailed = own?.isFailed ?? tool.isFailed
+    }
+  }
+
+  private mutating func notRun(_ name: String, isOwn: Bool) {
+    quiet = "The app did not run it"
+    if isOwn {
+      words?.failed = "Did not use a tool"
+      object = ""
+    } else {
+      icon = .symbol("nosign")
+    }
+    switch name {
+    case "mlx_web__web_search": words?.failed = "Search not sent"
+    case "mlx_web__web_fetch": words?.failed = "Page not opened"
+    default: break
+    }
   }
 
   private init(_ icon: String, _ words: Words?, _ object: String) {
@@ -63,7 +89,7 @@ struct ToolLabel: Equatable {
   }
 
   func verb(_ tool: ToolCall) -> String? {
-    words.map { tool.isRunning ? $0.running : tool.isFailed ? $0.failed : $0.done }
+    words.map { tool.isRunning ? $0.running : isFailed || quiet != nil ? $0.failed : $0.done }
   }
 
   private static func known(_ name: String, _ input: JSON, _ tool: ToolCall, _ folder: String?) -> ToolLabel? {
@@ -130,6 +156,15 @@ struct ToolLabel: Equatable {
 
   /// A call of Personal that runs, failed or only read something. One that made a record is a ``RecordRow``.
   private static func personal(_ call: PersonalCall) -> ToolLabel {
+    var label = plain(call)
+    if call.refusal == "no-web" {
+      label.words?.failed = "Web search is off"
+      label.object = ""
+    }
+    return label
+  }
+
+  private static func plain(_ call: PersonalCall) -> ToolLabel {
     let title = PlainText.wordsLine(String(call.title.prefix { !$0.isNewline }))
     switch call.tool {
     case .searchMemory:

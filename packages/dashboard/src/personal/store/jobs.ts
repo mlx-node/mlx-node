@@ -184,9 +184,13 @@ export function jobStore(db: Database): JobStore {
     if (changed.size === 0) return;
     const set = [...changed.values()].map(([column]) => `${column} = ?`);
     const values = [...changed.values()].map(([, value]) => value);
+    // The next time of a draft stands on its card, which the user says yes to.
+    const isOnCard = before.state === 'draft';
+    const isIn = (kept: ReadonlySet<Patched>, field: Patched): boolean =>
+      kept.has(field) && !(isOnCard && field === 'nextAt');
     const fields = [...changed.keys()];
     if (fields.some((field) => WORK.has(field))) set.push('version = version + 1');
-    if (fields.some((field) => !KEPT.has(field))) {
+    if (fields.some((field) => !isIn(KEPT, field))) {
       // A client sends the `updatedAt` it saw, so two changes never share one, also when the clock went back.
       set.push('updated_at = ?');
       values.push(Math.max(db.now(), before.updated_at + 1));
@@ -201,7 +205,7 @@ export function jobStore(db: Database): JobStore {
       set.push('web_after = (SELECT coalesce(max(runs.n), 0) FROM runs WHERE runs.job = jobs.n)');
     }
     db.run(`UPDATE jobs SET ${set.join(', ')} WHERE n = ?`, ...values, before.n);
-    if (fields.some((field) => !QUIET.has(field))) db.moves('jobs');
+    if (fields.some((field) => !isIn(QUIET, field))) db.moves('jobs');
   }
 
   return {
