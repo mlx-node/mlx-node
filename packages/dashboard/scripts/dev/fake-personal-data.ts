@@ -821,7 +821,8 @@ export function seedPersonal(context: SeedContext): void {
     why: 'Nothing to tidy.',
     tokens: 1_400,
   }));
-  run(now - 3 * HOUR, () => ({
+  // Early in the night three hours ago is yesterday, and that brief is not the one of today.
+  run(Math.max(now - 3 * HOUR, on(0, '00:00')), () => ({
     jobId: null,
     kind: 'brief',
     title: 'Morning brief',

@@ -35,8 +35,12 @@ async function call<T>(world: RpcRuntime, method: string, path: string, body?: u
 
 afterEach(() => void vi.useRealTimers());
 
+const TIMES = ['00:00', '01:24', '12:00', '23:50'];
+
 describe('the fake Personal', () => {
-  it('starts with something for every part of the pages', async () => {
+  // Its messages are minutes and hours old, so the time of day must not change what a page shows.
+  it.each(TIMES)('starts with something for every part of the pages at %s', async (time) => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(`2026-12-23T${time}`) });
     const world = personalWorlds(host)('full');
     const { state } = await call<{ state: PersonalState }>(world, 'GET', 'state');
     const today = await call<PersonalToday>(world, 'GET', 'today');
@@ -50,7 +54,8 @@ describe('the fake Personal', () => {
     expect(part.entries.some(({ kind }) => kind === 'tool')).toBe(true);
   });
 
-  it('has an example of what is rare', async () => {
+  it.each(TIMES)('has an example of what is rare at %s', async (time) => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(`2026-12-23T${time}`) });
     const world = personalWorlds(host)('full:rare');
     const { state } = await call<{ state: PersonalState }>(world, 'GET', 'state');
     expect(state.zone).not.toBe('');
