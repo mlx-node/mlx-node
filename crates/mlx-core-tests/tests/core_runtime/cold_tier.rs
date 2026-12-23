@@ -270,12 +270,12 @@ mod tests {
         // Gemma4 restores full and sliding groups at one exact boundary.
         assert!(cold_restore_supported("gemma4"));
         assert!(resolve_persist_cold("gemma4", Some("1"), Some(true)));
-        assert!(cold_restore_supported("muse_glimmer"));
-        assert!(resolve_persist_cold("muse_glimmer", Some("1"), Some(true)));
-        // A DFlash2 load keeps its cold KV only under a state object of its
-        // own tier (`crate::disk_tier`), never the process tier.
+        // A Gen-2 state-tier load (`crate::disk_tier` / `StateDiskEngine`) keeps
+        // its cold KV under its own model-owned state tier, never the process tier.
         assert!(!cold_restore_supported("qwen3_5"));
         assert!(!cold_restore_supported("qwen3_5_moe"));
+        assert!(!cold_restore_supported("muse_glimmer"));
+        assert!(!resolve_persist_cold("muse_glimmer", Some("1"), Some(true)));
         // LFM2 dense and MoE share the same exact-boundary ShortConv codec.
         assert!(cold_restore_supported("lfm2"));
         assert!(cold_restore_supported("lfm2_moe"));
@@ -305,7 +305,6 @@ mod tests {
             vec![
                 "qwen3".to_string(),
                 "gemma4".to_string(),
-                "muse_glimmer".to_string(),
                 "lfm2".to_string(),
                 "lfm2_moe".to_string()
             ]

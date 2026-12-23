@@ -4171,6 +4171,8 @@ pub mod tests {
 
         if !crate::engine::persistence::paged_kv_backend_available()
             || !crate::accelerator::host_has_metal()
+            || !crate::transformer::paged_kv_cache_adapter::device_prefill_mpp_builds()
+            || !unsafe { mlx_sys::mlx_paged_prefill_swa_supported() }
         {
             return None;
         }
