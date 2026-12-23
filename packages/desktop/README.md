@@ -140,7 +140,11 @@ The [desktop release workflow](../../.github/workflows/desktop-release.yml) prod
   signature (NVIDIA's DLLs already carry one), `Uninstall.exe`, and the final
   setup `.exe` are Authenticode-signed and timestamped through SSL.com eSigner
   (via pinned `CodeSignTool` v1.3.2); without them the installer ships unsigned,
-  with a warning.
+  with a warning. eSigner bills per signed file, so each signed run keeps its signed
+  third-party files and agent as the `mlx-node-desktop-windows-signed-binaries-1`
+  artifact (90 days), and the next one reuses each copy whose signature is still good
+  and whose content is the same (`scripts/reuse-signed.ts`). To sign everything again,
+  raise the number in `SIGNED_BINARIES_ARTIFACT` in the workflow.
 
 Stable Windows ARM64 builds also produce two workflow artifacts (kept off GitHub Releases):
 

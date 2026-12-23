@@ -106,9 +106,13 @@ jobs:
       windows_installer_sha256: ${{ steps.installer_hash.outputs.sha256 }}
     permissions:
       contents: read
+      # Read the signed binaries that an earlier run of this workflow kept.
+      actions: read
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       CMAKE_GENERATOR: Ninja
+      # Raise the number to drop every kept signature and sign all files again.
+      SIGNED_BINARIES_ARTIFACT: mlx-node-desktop-windows-signed-binaries-1
     steps:
       - uses: actions/checkout@v7
         with:
@@ -420,6 +424,78 @@ jobs:
           }
           "enabled=$enabled" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
+      # eSigner bills per signed file, and most of the files below are the same in
+      # every release: the Electron DLLs, OpenBLAS, the npm addons, the agent. Put the
+      # signed copies that an earlier run kept over the files they were made from, so
+      # that the next step finds them signed and leaves them out. The artifact is not
+      # trusted for that: a copy needs a valid, timestamped signature by a certificate
+      # that is not revoked, and reuse-signed.ts uses it only for a file with the same
+      # content. Nothing here can fail a release; a file without a copy is signed.
+      - name: Reuse signed binaries of an earlier run
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          APP: ${{ steps.app.outputs.app }}
+          REPO: ${{ github.repository }}
+          SIGNTOOL: ${{ steps.winenv.outputs.signtool }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $dir = Join-Path $env:RUNNER_TEMP 'signed-reuse'
+          try {
+            Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Path $dir | Out-Null
+            $json = (& gh api "repos/$env:REPO/actions/artifacts?name=$env:SIGNED_BINARIES_ARTIFACT&per_page=100") -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw 'Could not list the workflow artifacts' }
+            # Only this workflow on main or on a release tag, never a fork or a feature branch.
+            $candidates = @(($json | ConvertFrom-Json).artifacts |
+              Where-Object {
+                -not $_.expired -and
+                $_.workflow_run.head_repository_id -eq $_.workflow_run.repository_id -and
+                $_.workflow_run.head_branch -match '^(main|v\d+\.\d+\.\d+.*)$'
+              } |
+              Sort-Object -Property { [long]$_.id } -Descending)
+            $runId = $null
+            foreach ($candidate in $candidates) {
+              $path = (& gh api "repos/$env:REPO/actions/runs/$($candidate.workflow_run.id)" --jq .path) -join ''
+              if ($LASTEXITCODE -eq 0 -and $path -eq '.github/workflows/desktop-release.yml') {
+                $runId = $candidate.workflow_run.id
+                break
+              }
+            }
+            if ($null -eq $runId) {
+              Write-Host 'No earlier run kept signed binaries; eSigner signs every file.'
+              exit 0
+            }
+            Write-Host "Signed binaries kept by run $runId"
+            & gh run download "$runId" --repo $env:REPO --name $env:SIGNED_BINARIES_ARTIFACT --dir $dir
+            if ($LASTEXITCODE -ne 0) { throw "Could not download the signed binaries of run $runId" }
+            foreach ($file in @(Get-ChildItem -LiteralPath $dir -Recurse -File)) {
+              $verifyOut = (@(& $env:SIGNTOOL verify /pa /tw /v $file.FullName 2>&1 | ForEach-Object { $_.ToString() })) -join "`n"
+              $valid = $LASTEXITCODE -eq 0 -and $verifyOut -match 'The signature is timestamped:'
+              if ($valid) {
+                # signtool does not look at revocation. An unknown answer counts as revoked: sign again.
+                $signer = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+                  [System.Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($file.FullName))
+                $chain = [System.Security.Cryptography.X509Certificates.X509Chain]::new()
+                $chain.ChainPolicy.RevocationMode = 'Online'
+                $chain.ChainPolicy.RevocationFlag = 'EndCertificateOnly'
+                $null = $chain.Build($signer)
+                $status = @($chain.ChainStatus | ForEach-Object { $_.Status.ToString() }) -join ', '
+                $valid = $status -notmatch 'Revoked|RevocationStatusUnknown|OfflineRevocation'
+              }
+              if (-not $valid) {
+                Write-Host "Not reusing $($file.Name): its signature is no longer good"
+                Remove-Item -LiteralPath $file.FullName -Force
+              }
+            }
+            yarn oxnode packages/desktop/scripts/reuse-signed.ts --app "$env:APP" --signed "$dir"
+            if ($LASTEXITCODE -ne 0) { throw 'reuse-signed.ts failed' }
+          } catch {
+            Write-Host "::warning title=Windows signatures not reused::$($_.Exception.Message). eSigner signs those files again."
+          }
+          exit 0
+
       # eSigner's batch_sign takes one flat directory (at most 100 files) and only
       # recognises some extensions: `.node` is not one of them, although a `.node`
       # addon is an ordinary PE DLL. Use `signtool verify /pa /tw /v` (no `/a`) so
@@ -706,6 +782,47 @@ jobs:
           Write-Host "Portato.exe signed by: $($exe.SignerCertificate.Subject)"
           Write-Host "All $($pe.Count) PE files (including Uninstall.exe) carry a valid, embedded, timestamped signature"
 
+      # Keep what the next release can reuse: every file that carries the certificate of
+      # this run, except the ones that each build makes anew. Files that still carry an
+      # earlier certificate are left out, so the next release signs them with this one.
+      - name: Select the signed binaries to keep
+        if: steps.signing.outputs.enabled == 'true'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          APP: ${{ steps.app.outputs.app }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'signed-keep'
+          Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $perBuild = @('Portato.exe', 'mlx-core.win32-arm64-msvc.node', 'mlx-genui.win32-arm64-msvc.node')
+          function Get-SignerHash([string] $path) {
+            return [System.Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($path).GetCertHashString()
+          }
+          $current = Get-SignerHash (Join-Path $env:APP 'Portato.exe')
+          $index = 0
+          foreach ($file in @(Get-ChildItem -LiteralPath $env:APP -Recurse -File |
+            Where-Object { $_.Extension -in '.exe', '.dll', '.node' -and $_.Name -notin $perBuild } |
+            Sort-Object FullName)) {
+            if ((Get-SignerHash $file.FullName) -ne $current) { continue }
+            $index += 1
+            Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $dir ('{0:D4}-{1}' -f $index, $file.Name))
+            Write-Host "Keeping $($file.FullName)"
+          }
+          Write-Host "Keeping $index signed file(s) for the next release"
+
+      - name: Keep the signed binaries for the next release
+        if: steps.signing.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.SIGNED_BINARIES_ARTIFACT }}
+          path: ${{ runner.temp }}/signed-keep
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 90
+
       - name: Package Windows ARM64 (NSIS installer + MSIX)
         id: package
         shell: pwsh
@@ -869,6 +986,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           foreach ($path in @(
             (Join-Path $env:RUNNER_TEMP 'esigner'),
+            (Join-Path $env:RUNNER_TEMP 'signed-reuse'),
+            (Join-Path $env:RUNNER_TEMP 'signed-keep'),
             (Join-Path $env:RUNNER_TEMP 'codesigntool'),
             (Join-Path $env:RUNNER_TEMP 'CodeSignTool-v1.3.2.zip')
           )) {
