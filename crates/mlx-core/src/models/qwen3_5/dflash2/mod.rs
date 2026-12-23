@@ -1374,7 +1374,7 @@ impl DFlash2Model {
         }
 
         let mut updated: Vec<(MxArray, MxArray)> = Vec::with_capacity(num_layers);
-        for pair in out_ptrs.chunks_exact(2) {
+        for pair in out_ptrs.as_chunks::<2>().0 {
             updated.push((
                 MxArray::from_handle(pair[0], "dflash2_batched_store:keys")?,
                 MxArray::from_handle(pair[1], "dflash2_batched_store:values")?,
@@ -1424,7 +1424,7 @@ impl DFlash2Model {
                 }
                 return cache.append(self, fused_context, base, token_ids);
             }
-            for (&(layer_idx, _), pair) in wrap_layers.iter().zip(out2.chunks_exact(2)) {
+            for (&(layer_idx, _), pair) in wrap_layers.iter().zip(out2.as_chunks::<2>().0) {
                 updated[layer_idx] = (
                     MxArray::from_handle(pair[0], "dflash2_batched_store_wrap:keys")?,
                     MxArray::from_handle(pair[1], "dflash2_batched_store_wrap:values")?,

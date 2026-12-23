@@ -1473,7 +1473,7 @@ mod q4k_embed_tests {
         let k = 512usize; // divisible by 256
 
         // 1. Standard Q4_K (distinct sub-block scales) — RowMajor + Tiled64
-        let (w_rm, s_rm, b_rm) = make_row_major_q4k(vocab, k, false, 0xA11CE_5EED);
+        let (w_rm, s_rm, b_rm) = make_row_major_q4k(vocab, k, false, 0x000A_11CE_5EED);
         let (w_t64, s_t64, b_t64) = repack_to_tiled64(&w_rm, &s_rm, &b_rm, vocab, k);
 
         let mut emb_rm = Embedding::new_uninitialized(vocab as u32, k as u32).unwrap();

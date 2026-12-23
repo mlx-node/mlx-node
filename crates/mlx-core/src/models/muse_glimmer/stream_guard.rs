@@ -1487,8 +1487,7 @@ impl StreamGuard {
                     };
                     // `"` (0x22) and `>` (0x3E) are ASCII, so their byte positions
                     // and `pos + 1` are always valid UTF-8 char boundaries.
-                    let next_delim = self.pending[..limit]
-                        .as_bytes()
+                    let next_delim = self.pending.as_bytes()[..limit]
                         .iter()
                         .position(|&b| b == b'"' || (!in_quote && b == b'>'));
                     if let Some(pos) = next_delim {

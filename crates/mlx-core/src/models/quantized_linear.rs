@@ -4738,7 +4738,6 @@ impl QuantizedLinear {
     /// weight DRAM). Gated on Apple10+ Metal 4 NAX support and disabled when
     /// `MLX_KQUANT_Q4K_UNIFORM=0`. Returns `Ok(true)` if compacted.
     pub fn try_compact_q4k_uniform(&mut self) -> Result<bool> {
-        use crate::array::DType;
         if self.q4k_uniform
             || self.mode != "q4k@t64"
             || self.bits != 4
@@ -4765,6 +4764,7 @@ impl QuantizedLinear {
         }
         #[cfg(target_os = "macos")]
         {
+            use crate::array::DType;
             // SAFETY: nullary Metal Apple10+ capability query.
             if !unsafe { sys::mlx_kquant_q4k_matrix_nax_supported() } {
                 return Ok(false);

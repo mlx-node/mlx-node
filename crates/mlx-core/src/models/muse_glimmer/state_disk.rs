@@ -1465,9 +1465,11 @@ impl MuseStateDisk {
             governor,
             model_id,
         };
-        let sent = reader.req_tx.as_ref().map(|tx| tx.send(req));
-        match sent {
-            Some(Ok(())) => {
+        let Some(tx) = reader.req_tx.as_ref() else {
+            return BlobReadStart::Unavailable;
+        };
+        match tx.send(req) {
+            Ok(()) => {
                 // Retain any uncollected completed results from earlier tickets
                 // until their owning tickets consume or cancel them; `decode_from`
                 // already copied them out of `staging`.
@@ -1480,11 +1482,10 @@ impl MuseStateDisk {
                 self.counters.async_blob_reads += 1;
                 BlobReadStart::Started { read_id, cancel }
             }
-            Some(Err(send_err)) => {
+            Err(send_err) => {
                 self.engine.staging = Some(send_err.0.staging);
                 BlobReadStart::Unavailable
             }
-            None => BlobReadStart::Unavailable,
         }
     }
 

@@ -1681,9 +1681,8 @@ mod tests {
             top_k: Some(64),
             ..ChatConfig::default()
         });
-        assert_eq!(
-            PagedBackend::admit_paged_speculative_decode(&mut inner, &params).unwrap(),
-            false,
+        assert!(
+            !PagedBackend::admit_paged_speculative_decode(&mut inner, &params).unwrap(),
             "DFlash2 must decline paged barrier speculation cleanly with Ok(false)"
         );
     }

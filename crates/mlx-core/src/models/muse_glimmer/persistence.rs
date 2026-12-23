@@ -233,6 +233,7 @@ pub(super) fn build_projection_tiled(
 /// - `fractional_q4` -> lossless gs=256->64 Tiled64 NAX (`build_fractional_q4_linear_tiled64`)
 /// - `modelopt` NVFP4 -> direct `weight_scale` + `weight_scale_2` (`build_modelopt_nvfp4_linear`)
 /// - MLX quant / GGUF K-quant / BF16 -> `build_projection_tiled`
+///
 /// Plus symmetric Q8 compaction / F32 sidecar promotion for fast LM head & GEMV paths.
 #[allow(clippy::too_many_arguments)]
 fn build_projection_for_format(

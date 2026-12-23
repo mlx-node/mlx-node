@@ -792,9 +792,7 @@ impl MuseGlimmerInner {
                     let maybe_owned_win;
                     let win_ref = if let Some(live) = live_win {
                         Some(live)
-                    } else if let Some(ref packed) =
-                        restored.as_ref().and_then(|r| r.window.as_ref())
-                    {
+                    } else if let Some(packed) = restored.as_ref().and_then(|r| r.window.as_ref()) {
                         maybe_owned_win = Some(packed.to_window()?);
                         maybe_owned_win.as_ref()
                     } else {
@@ -1669,7 +1667,9 @@ impl MuseGlimmerInner {
         }
         let text = &self.config.text_config;
         if text.num_key_value_heads == 0
-            || text.num_attention_heads % text.num_key_value_heads != 0
+            || !text
+                .num_attention_heads
+                .is_multiple_of(text.num_key_value_heads)
             || !matches!(
                 text.num_attention_heads / text.num_key_value_heads,
                 4 | 6 | 8 | 16
@@ -3091,9 +3091,8 @@ impl MuseGlimmerInner {
                                     &kept_tokens,
                                     contiguous,
                                 )
-                                .map(|fused| {
+                                .inspect(|_| {
                                     debug_assert_eq!(ctx.committed_len() as u32, committed);
-                                    fused
                                 })
                             }
                         }

@@ -1445,6 +1445,7 @@ impl MuseGlimmerInner {
         };
 
         let m = lm_in.shape_at(0)?;
+        #[cfg(target_os = "macos")]
         let k = lm_in.shape_at(1)?;
         let in_dtype = lm_in.dtype()?;
 
@@ -2112,7 +2113,7 @@ impl MuseGlimmerInner {
                     } else {
                         let (last_h, normed_full) = last_layer
                             .fuse_post_ffn_with_next_norm(last_pending, &self.final_norm)?;
-                        if wants_last_tap && let Some(t) = tap.as_deref_mut() {
+                        if wants_last_tap && let Some(t) = tap {
                             t.captured.push(last_h);
                         }
                         if last_only {
@@ -2268,7 +2269,7 @@ impl MuseGlimmerInner {
             let last_layer: &MuseGlimmerDecoderLayer =
                 unsafe { &*self.layers.as_ptr().add(last_idx) };
             hidden = last_layer.finish_post_ffn(&pending)?;
-            if let Some(t) = tap.as_deref_mut()
+            if let Some(t) = tap
                 && t.layer_ids.contains(&last_idx)
             {
                 t.captured.push(hidden.clone());
@@ -2519,7 +2520,7 @@ impl MuseGlimmerInner {
         tokens: &[u32],
         first_logical_position: u32,
         compute_logits: bool,
-        mut tap: Option<&mut DsparkTap<'_>>,
+        tap: Option<&mut DsparkTap<'_>>,
     ) -> Result<Option<MxArray>> {
         if tokens.is_empty() {
             return Err(Error::from_reason(
@@ -2549,7 +2550,7 @@ impl MuseGlimmerInner {
             first_logical_position,
             true,
             (!async_no_drain).then_some(MusePagedSettle::Cursor),
-            tap.as_deref_mut(),
+            tap,
             compute_logits.then_some(true),
         )?;
         if async_no_drain {
