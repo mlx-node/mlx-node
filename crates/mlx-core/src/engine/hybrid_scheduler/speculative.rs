@@ -155,6 +155,21 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         result
     }
 
+    pub(super) fn downgrade_missing_draft_owner(
+        &mut self,
+        turn: &mut TurnState<ScheduledTurn<B::PrefixState>>,
+    ) {
+        if turn.payload.scheduled_speculation.is_some()
+            && !self.inner.has_scheduled_draft_owner(turn.seq_id)
+        {
+            self.inner.release_scheduled_speculation(turn.seq_id);
+            turn.payload.scheduled_speculation = None;
+            turn.decode_draft_allowance = 0;
+            turn.recurrent_state_bytes = self.inner.recurrent_state_bytes();
+            turn.scheduled_state_bytes = 0;
+        }
+    }
+
     fn solo_retry_proposal(
         &mut self,
         seq_id: SeqId,
@@ -332,6 +347,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 continue;
             }
             timeline::lane_mark(row.seq_id, Mark::StopChecks);
+            self.downgrade_missing_draft_owner(turn);
             let max_new = turn.payload.params.max_new_tokens.max(0) as usize;
             let remaining = max_new.saturating_sub(turn.payload.generated_tokens.len());
             let mut cap = if turn.payload.scheduled_speculation.is_some() {
@@ -607,6 +623,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                         }
                         crate::array::maybe_clear_cache_for_paged_step(plan.global_step as i32);
                         let turn = &mut running[item_turn_index];
+                        self.downgrade_missing_draft_owner(turn);
                         if tree_out.draft_count >= 1 {
                             turn.payload.profiler.record_mtp_cycle(
                                 tree_out.draft_count,
@@ -1067,6 +1084,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                             }
                             committed_count += 1;
                             let turn = &mut running[item.turn_index];
+                            self.downgrade_missing_draft_owner(turn);
                             if st.tree_out.draft_count >= 1 {
                                 turn.payload.profiler.record_mtp_cycle(
                                     st.tree_out.draft_count,
@@ -2294,38 +2312,47 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                     .collect()
             }
         };
+        let all_draft_owners_intact = active_work.iter().all(|item| {
+            let turn = &running[item.turn_index];
+            turn.payload.scheduled_speculation.is_none()
+                || self.inner.has_scheduled_draft_owner(turn.seq_id)
+        });
         if profiling
             && !fallback
             && committed.iter().all(Result::is_ok)
             && decisions.iter().all(Result::is_ok)
         {
-            match self.inner.complete_scheduled_draft_state(&seq_ids) {
-                Ok(()) => {
-                    let shape = verify_rows
-                        .iter()
-                        .map(|row| row.tokens.len() - 1)
-                        .collect::<Vec<_>>();
-                    if let Some(budget) = self.inner.scheduled_verification_budget() {
-                        budget.record(
-                            &shape,
-                            if zero_probe {
-                                zero_probe_ns
-                            } else {
-                                wave_started.map_or(0, |t| {
-                                    t.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
-                                })
-                            },
-                        );
+            if all_draft_owners_intact {
+                match self.inner.complete_scheduled_draft_state(&seq_ids) {
+                    Ok(()) => {
+                        let shape = verify_rows
+                            .iter()
+                            .map(|row| row.tokens.len() - 1)
+                            .collect::<Vec<_>>();
+                        if let Some(budget) = self.inner.scheduled_verification_budget() {
+                            budget.record(
+                                &shape,
+                                if zero_probe {
+                                    zero_probe_ns
+                                } else {
+                                    wave_started.map_or(0, |t| {
+                                        t.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+                                    })
+                                },
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        for result in &mut committed {
+                            *result = Err(Error::from_reason(error.reason.clone()));
+                        }
+                        if let Some(budget) = self.inner.scheduled_verification_budget() {
+                            budget.clear();
+                        }
                     }
                 }
-                Err(error) => {
-                    for result in &mut committed {
-                        *result = Err(Error::from_reason(error.reason.clone()));
-                    }
-                    if let Some(budget) = self.inner.scheduled_verification_budget() {
-                        budget.clear();
-                    }
-                }
+            } else if let Some(budget) = self.inner.scheduled_verification_budget() {
+                budget.clear();
             }
         }
         let occupancy = active_work.len();
@@ -2349,6 +2376,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                         continue;
                     }
                 };
+            self.downgrade_missing_draft_owner(turn);
             let drafted = item.proposal.draft_ids.len();
             let replaced = item.cut.as_ref().map_or(0, |c| c.replaced(drafted));
             if drafted > replaced {

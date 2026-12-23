@@ -1097,6 +1097,118 @@ mod cuda_prefill_tests {
         assert!(!cleared.is_q8_symmetric_128() && !cleared.has_q8_scales_f16());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_compacted_symmetric_q8_small_m_nax_parity() {
+        use mlx_core::array::DType;
+        use std::sync::atomic::Ordering;
+
+        if !unsafe { sys::mlx_metal_is_available() && sys::mlx_metal_is_nax_available() } {
+            return;
+        }
+
+        let mut rng: u64 = 0x51a8_0008_beef_cafe;
+        let next_u32 = |s: &mut u64| -> u32 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (*s >> 32) as u32
+        };
+
+        let make_compacted_q8 = |n: i64, k: i64, s: &mut u64| -> QuantizedLinear {
+            let n_u32 = (n * (k / 4)) as usize;
+            let n_grp = (n * (k / 32)) as usize;
+            let w_data: Vec<u32> = (0..n_u32).map(|_| next_u32(s)).collect();
+            let s_data: Vec<f32> = (0..n_grp)
+                .map(|_| 0.005 + ((next_u32(s) & 0xFF) as f32) * (0.04 / 255.0))
+                .collect();
+            let weight = MxArray::from_uint32(&w_data, &[n, k / 4]).unwrap();
+            let scales = MxArray::from_float32(&s_data, &[n, k / 32])
+                .unwrap()
+                .astype(DType::Float16)
+                .unwrap();
+            let biases = scales
+                .mul_scalar(-128.0)
+                .unwrap()
+                .astype(DType::Float16)
+                .unwrap();
+            let mut ql = QuantizedLinear::new(
+                weight,
+                scales,
+                Some(biases),
+                None,
+                32,
+                8,
+                DEFAULT_QUANT_MODE.to_string(),
+            );
+            assert!(ql.try_compact_symmetric_q8_f16().unwrap());
+            assert!(ql.is_symmetric_q8());
+            assert!(ql.get_biases().is_none());
+            ql
+        };
+
+        // Cover both `inkling2_q8_sym_matmul_nax_m8_bf16` (N <= 3072) and
+        // `inkling2_q8_sym_matmul_nax_m8_n32_bf16` (N > 3072) alongside `nax_bf16`.
+        for (label, n, k) in [("m8_n16", 1024i64, 1024i64), ("m8_n32", 4096i64, 1024i64)] {
+            let ql = make_compacted_q8(n, k, &mut rng);
+            let ref_w_t = ql
+                .dequantize_current_weight()
+                .unwrap()
+                .astype(DType::Float32)
+                .unwrap()
+                .transpose(Some(&[1, 0]))
+                .unwrap();
+            let x_full = MxArray::random_normal(&[1, 16, k], 0.0, 0.25, Some(DType::Float32))
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            x_full.eval();
+
+            let mut out_by_m: std::collections::HashMap<i64, Vec<u16>> =
+                std::collections::HashMap::new();
+            for m in [1i64, 2, 7, 8, 16] {
+                let x = x_full.slice_axis(1, 0, m).unwrap();
+                x.eval();
+                let before = METAL_SYM_Q8_PREFILL_CALLS.load(Ordering::Relaxed);
+                let got = ql.forward(&x).unwrap();
+                let after = METAL_SYM_Q8_PREFILL_CALLS.load(Ordering::Relaxed);
+                assert!(
+                    after > before,
+                    "{label} M={m}: compacted symmetric Q8_0 must hit Metal NAX BF16-I/O kernel"
+                );
+                assert_eq!(got.dtype().unwrap(), DType::BFloat16);
+                assert_eq!(got.shape().unwrap().as_ref(), [1, m, n]);
+
+                let want = x.astype(DType::Float32).unwrap().matmul(&ref_w_t).unwrap();
+                got.eval();
+                want.eval();
+                let a = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+                let e = want.to_float32().unwrap();
+                let mut err_sq = 0.0f64;
+                let mut ref_sq = 0.0f64;
+                for (&av, &ev) in a.iter().zip(e.iter()) {
+                    assert!(av.is_finite(), "{label} M={m}: non-finite output");
+                    let d = f64::from(av - ev);
+                    err_sq += d * d;
+                    ref_sq += f64::from(ev) * f64::from(ev);
+                }
+                let nrmse = (err_sq / ref_sq.max(1e-12)).sqrt();
+                assert!(nrmse <= 3.5e-3, "{label} M={m}: nrmse={nrmse:.3e} > 3.5e-3");
+                out_by_m.insert(m, got.to_uint16_native().unwrap());
+            }
+
+            // `m8_bf16`, `m8_n32_bf16`, and `nax_bf16` share identical BK=32 KS=4
+            // reduction order -> 0-ULP bit-exact parity across M = 1, 2, 7, 8, 16.
+            let m16 = &out_by_m[&16];
+            for m in [1i64, 2, 7, 8] {
+                let elems = (m * n) as usize;
+                assert_eq!(
+                    out_by_m[&m].as_slice(),
+                    &m16[..elems],
+                    "{label} M={m} must be bit-identical to prefix of M=16 NAX kernel"
+                );
+            }
+        }
+    }
+
     #[test]
     fn bf16_gemm_few_matches_matmul() {
         if !mlx_core::accelerator::cuda_ops_available() {
@@ -3024,7 +3136,13 @@ mod kquant_tiled_tests {
     /// the exact arm; M = 1 and M = 8 differ there too. The CPU reference
     /// is bit-identical on every device.
     fn same_kernel_for_m(m: i64) -> bool {
-        !gpu() || (gpu_gen() >= 17 && matches!(m, 3 | 16 | 64))
+        if !gpu() {
+            return true;
+        }
+        if unsafe { sys::mlx_kquant_q4k_matrix_nax_supported() } {
+            return gpu_gen() >= 17 && m == 64;
+        }
+        gpu_gen() >= 17 && matches!(m, 3 | 16 | 64)
     }
 
     /// Tiling and un-tiling round-trip every K-quant mode's three arrays
@@ -3657,6 +3775,879 @@ mod kquant_tiled_tests {
             bits_of(&ba.forward(&a).unwrap()),
             "slice view of the padded rows differs from the padded ba"
         );
+    }
+
+    /// Build a Q4_K projection whose 8 sub-blocks of every 256-element
+    /// super-block carry identical `(sc, m)` pairs (matching Muse-Glimmer 1.5's
+    /// 418/418 uniform Q4_K tensors).
+    fn build_uniform_q4k(n: i64, k: i64, seed: u32) -> QuantizedLinear {
+        let mut st = seed;
+        let weight_cols = k / 8;
+        let scale_cols = k / 16;
+        let bias_cols = k / 128;
+        let words: Vec<u32> = (0..n * weight_cols).map(|_| lcg(&mut st)).collect();
+        let nsb = (k / 256) as usize;
+        let mut scales = vec![0u8; (n * scale_cols) as usize];
+        for row in 0..n as usize {
+            for sb in 0..nsb {
+                let sc = ((lcg(&mut st) % 62) + 1) as u8;
+                let mn = ((lcg(&mut st) % 62) + 1) as u8;
+                let base = row * scale_cols as usize + sb * 16;
+                for sub in 0..8 {
+                    scales[base + sub * 2] = sc;
+                    scales[base + sub * 2 + 1] = mn;
+                }
+            }
+        }
+        let biases: Vec<u16> = (0..n * bias_cols)
+            .map(|_| 0x2c00 + (lcg(&mut st) % 0x0800) as u16)
+            .collect();
+        QuantizedLinear::new(
+            MxArray::from_uint32(&words, &[n, weight_cols]).unwrap(),
+            MxArray::from_uint8(&scales, &[n, scale_cols]).unwrap(),
+            Some(MxArray::from_float16(&biases, &[n, bias_cols]).unwrap()),
+            None,
+            32,
+            4,
+            "q4k".to_string(),
+        )
+    }
+
+    /// Uniform-subblock `q4ku` lossless compaction: detects 100%-uniform
+    /// `q4k@t64` weights, drops `scales` to a 1-byte `[1]` sentinel, pre-bakes
+    /// `[N, K/128]` Float32 `(d*sc, -dmin*m)` biases, preserves exact
+    /// dequantize / take_dequantized_rows / concat_rows / slice_rows /
+    /// forward (M=1,2,3,7,8,16,32,40 across BF16, F16, F32) / try_q4k_head_f32
+    /// / forward_lanes bitwise invariance, and declines non-uniform `q4k@t64`.
+    #[test]
+    fn q4k_uniform_compaction_lifecycle_and_parity() -> Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if !unsafe { sys::mlx_kquant_q4k_matrix_nax_supported() } {
+                return Ok(());
+            }
+
+            let (n, k) = (256i64, 512i64);
+            let rm_a = build_uniform_q4k(n, k, 0xC101);
+            let rm_b = build_uniform_q4k(n, k, 0xC102);
+            let ref_w_a = rm_a.dequantize_current_weight()?.astype(DType::Float32)?;
+            let ref_w_a_t = ref_w_a.transpose(None)?;
+            ref_w_a_t.eval();
+
+            let mut ql_a = QuantizedLinear::new(
+                rm_a.get_weight().clone(),
+                rm_a.get_scales().clone(),
+                rm_a.get_biases().cloned(),
+                None,
+                32,
+                4,
+                "q4k".to_string(),
+            );
+            assert!(ql_a.tile_kquant_layout()?);
+            assert!(ql_a.is_q4k_uniform(), "uniform q4k@t64 must compact");
+            assert_eq!(ql_a.get_scales().shape()?.as_ref(), &[1]);
+            assert_eq!(ql_a.get_biases().unwrap().dtype()?, DType::Float32);
+            assert_eq!(ql_a.get_biases().unwrap().shape()?.as_ref(), &[n, k / 128]);
+
+            // Non-uniform Q4_K must NOT compact.
+            let mut non_uniform = q4k(n, k, 0xC103);
+            assert!(non_uniform.tile_kquant_layout()?);
+            assert!(!non_uniform.is_q4k_uniform());
+
+            // Dequantize & take_dequantized_rows parity.
+            let got_w_a = ql_a.dequantize_current_weight()?.astype(DType::Float32)?;
+            close(&got_w_a, &ref_w_a, 1e-2, "q4ku dequantize_current_weight");
+            let row_ids = [0u32, 7, 63, 64, 129, 255];
+            let got_rows = ql_a
+                .take_dequantized_rows(&row_ids)?
+                .astype(DType::Float32)?;
+            let ref_rows = ref_w_a.take(&MxArray::from_uint32(&row_ids, &[6])?, 0)?;
+            close(&got_rows, &ref_rows, 1e-2, "q4ku take_dequantized_rows");
+
+            // Forward parity across M=1,2,3,7,8,16,32,40 (BF16) + F16 + F32 + F32 head.
+            let x_all = x(40, k, 0xC104); // shape [1, 40, k]
+            let ref_all = x_all.astype(DType::Float32)?.matmul(&ref_w_a_t)?;
+            for m in [1i64, 2, 3, 7, 8, 16, 32, 40] {
+                let xm = x_all.slice_axis(1, 0, m)?;
+                let rm = ref_all.slice_axis(1, 0, m)?;
+                let got = ql_a.forward(&xm)?.astype(DType::Float32)?;
+                close(&got, &rm, 3e-2, &format!("q4ku bf16 M={m}"));
+                if m <= 32 {
+                    let f32_out = ql_a
+                        .try_q4k_head_f32(&xm)?
+                        .expect("q4ku try_q4k_head_f32 must succeed for M=1..=32");
+                    assert_eq!(f32_out.dtype()?, DType::Float32);
+                    close(&f32_out, &rm, 2e-2, &format!("q4ku f32_head M={m}"));
+                }
+            }
+            for dt in [DType::Float32, DType::Float16] {
+                let xm = x_all.slice_axis(1, 0, 5)?.astype(dt)?;
+                let got = ql_a.forward(&xm)?;
+                assert_eq!(got.dtype()?, dt);
+                let rm = xm.astype(DType::Float32)?.matmul(&ref_w_a_t)?;
+                close(
+                    &got.astype(DType::Float32)?,
+                    &rm,
+                    2e-2,
+                    &format!("q4ku {dt:?}"),
+                );
+            }
+
+            // Lane-tier bitwise invariance across 1..=4 lanes.
+            let x_lanes = x(32, k, 0xC105).reshape(&[4, 8, k])?;
+            let mut single = Vec::new();
+            for l in 0..4i64 {
+                let out = ql_a.forward(&x_lanes.slice_axis(0, l, l + 1)?)?;
+                single.push(bits_of(&out));
+            }
+            for lanes in 2..=4i64 {
+                let got = bits_of(&ql_a.forward_lanes(&x_lanes.slice_axis(0, 0, lanes)?)?);
+                let row = (8 * n) as usize;
+                for l in 0..lanes as usize {
+                    assert_eq!(
+                        &got[l * row..(l + 1) * row],
+                        single[l].as_slice(),
+                        "q4ku forward_lanes lanes={lanes} lane={l} must be bit-identical"
+                    );
+                }
+            }
+
+            // concat_rows_deferred & slice_rows preserve q4k_uniform cleanly.
+            let mut ql_b = QuantizedLinear::new(
+                rm_b.get_weight().clone(),
+                rm_b.get_scales().clone(),
+                rm_b.get_biases().cloned(),
+                None,
+                32,
+                4,
+                "q4k".to_string(),
+            );
+            assert!(ql_b.tile_kquant_layout()?);
+            assert!(ql_b.is_q4k_uniform());
+
+            let mut pending = Vec::new();
+            assert!(
+                ql_a.concat_rows_deferred(&non_uniform, &mut pending)?
+                    .is_none(),
+                "mixed uniform + non-uniform merge must decline cleanly"
+            );
+            let merged = ql_a
+                .concat_rows_deferred(&ql_b, &mut pending)?
+                .expect("two uniform q4ku projections must merge");
+            MxArray::eval_arrays(&pending.iter().collect::<Vec<_>>())?;
+            assert!(merged.is_q4k_uniform());
+            assert_eq!(merged.get_scales().shape()?.as_ref(), &[1]);
+            assert_eq!(merged.get_weight().shape()?.as_ref(), &[2 * n, k / 8]);
+
+            let sliced_a = merged.slice_rows(0, n)?;
+            let sliced_b = merged.slice_rows(n, 2 * n)?;
+            assert!(sliced_a.is_q4k_uniform() && sliced_b.is_q4k_uniform());
+            let xm = x_all.slice_axis(1, 0, 8)?;
+            assert_eq!(
+                bits_of(&sliced_a.forward(&xm)?),
+                bits_of(&ql_a.forward(&xm)?)
+            );
+            assert_eq!(
+                bits_of(&sliced_b.forward(&xm)?),
+                bits_of(&ql_b.forward(&xm)?)
+            );
+            Ok(())
+        }
+    }
+
+    /// Fused `SwiGLU -> INT8` (`try_swiglu_i8out_int8_prefill`) matches
+    /// separate `try_store_epilogue_int8_prefill(Swiglu)` + `PreparedInt8Prefill::try_new`
+    /// BIT-FOR-BIT on `(xq, x_sa, x_ysum)` for both non-uniform `q4k@t64` and
+    /// uniform `q4ku`, across odd/non-aligned M (`65, 96, 97, 128`) and both
+    /// `N = 256` (tail cols in `x_ysum`) and `N = 512`, plus end-to-end
+    /// `MLPVariant::forward_store_residual_with_int8` parity!
+    #[test]
+    fn q4k_int8_prefill_swiglu_i8out_matches_separate_bit_exact() -> Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if !unsafe { sys::mlx_kquant_q4k_matrix_nax_supported() } {
+                return Ok(());
+            }
+
+            let k = 512i64;
+            for uniform in [false, true] {
+                for n in [256i64, 512i64] {
+                    let mut up = if uniform {
+                        build_uniform_q4k(n, k, 0xD201 + n as u32)
+                    } else {
+                        q4k(n, k, 0xD201 + n as u32)
+                    };
+                    assert!(up.tile_kquant_layout()?);
+                    assert_eq!(up.is_q4k_uniform(), uniform);
+
+                    for m in [65i64, 96, 97, 128] {
+                        let inp = x(m, k, 0xD300 + m as u32);
+                        let gate = x(m, n, 0xD400 + m as u32);
+                        let pre = PreparedInt8Prefill::try_new(&inp)?
+                            .expect("PreparedInt8Prefill must succeed on Metal NAX");
+
+                        let bf16_act = up
+                            .try_store_epilogue_int8_prefill(&pre, &gate, StoreEpilogue::Swiglu)?
+                            .expect("swiglu bf16 epilogue must succeed");
+                        let expected = PreparedInt8Prefill::try_new(&bf16_act)?
+                            .expect("separate quantize must succeed");
+                        let fused = up
+                            .try_swiglu_i8out_int8_prefill(&pre, &gate)?
+                            .expect("fused swiglu_i8out must succeed");
+
+                        assert_eq!(fused.orig_shape, expected.orig_shape);
+                        assert_eq!(
+                            fused.xq.to_int8()?,
+                            expected.xq.to_int8()?,
+                            "uniform={uniform} N={n} M={m}: xq mismatch"
+                        );
+                        assert_eq!(
+                            bits_of(&fused.x_sa),
+                            bits_of(&expected.x_sa),
+                            "uniform={uniform} N={n} M={m}: x_sa mismatch"
+                        );
+                        assert_eq!(
+                            bits_of(&fused.x_ysum),
+                            bits_of(&expected.x_ysum),
+                            "uniform={uniform} N={n} M={m}: x_ysum mismatch"
+                        );
+                    }
+                }
+            }
+
+            // End-to-end MLPVariant::forward_store_residual_with_int8 parity (uniform q4ku).
+            let (h, inter, m) = (512i64, 512i64, 97i64);
+            let mut gate_proj = build_uniform_q4k(inter, h, 0xE101);
+            let mut up_proj = build_uniform_q4k(inter, h, 0xE102);
+            let mut down_proj = build_uniform_q4k(h, inter, 0xE103);
+            assert!(gate_proj.tile_kquant_layout()?);
+            assert!(up_proj.tile_kquant_layout()?);
+            assert!(down_proj.tile_kquant_layout()?);
+            let mlp = MLPVariant::Quantized {
+                gate_proj,
+                up_proj,
+                down_proj,
+                gate_up: None,
+            };
+            let inp = x(m, h, 0xE104);
+            let res = x(m, h, 0xE105);
+            let got = mlp.forward_store_residual_with_int8(&inp, &res, true)?;
+            let expected = mlp.forward_store_residual(&inp, &res)?;
+            close(
+                &got.astype(DType::Float32)?,
+                &expected.astype(DType::Float32)?,
+                4e-2,
+                "MLPVariant q4ku forward_store_residual_with_int8",
+            );
+            Ok(())
+        }
+    }
+
+    /// Regression test (Codex finding #1): uniform `q4ku@t64` with
+    /// `MLX_KQUANT_MATRIX_NAX=0` must fail closed on BOTH the lane-tier and
+    /// standard tiled routes rather than falling through to legacy `qmm_m8_nax`
+    /// with the 1-byte sentinel `scales` buffer.
+    #[test]
+    fn q4k_uniform_lane_tier_fails_closed_when_matrix_nax_disabled() -> Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if !unsafe { sys::mlx_metal_is_available() } {
+                return Ok(());
+            }
+            if std::env::var_os("MLX_TEST_Q4KU_LANE_FALLBACK_CHILD").is_none() {
+                let exe = std::env::current_exe().map_err(|e| {
+                    Error::from_reason(format!("failed to locate test binary: {e}"))
+                })?;
+                let output = std::process::Command::new(exe)
+                    .env("MLX_KQUANT_MATRIX_NAX", "0")
+                    .env("MLX_TEST_Q4KU_LANE_FALLBACK_CHILD", "1")
+                    .args([
+                        "--exact",
+                        "models::quantized_linear::kquant_tiled_tests::q4k_uniform_lane_tier_fails_closed_when_matrix_nax_disabled",
+                        "--nocapture",
+                    ])
+                    .output()
+                    .map_err(|e| Error::from_reason(format!("child spawn failed: {e}")))?;
+                assert!(
+                    output.status.success(),
+                    "child test failed (status={:?})\nstdout:\n{}\nstderr:\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return Ok(());
+            }
+
+            let (n, k) = (256i64, 512i64);
+            let weight = MxArray::zeros(&[n, k / 8], Some(DType::Uint32))?;
+            let scales = MxArray::from_uint8(&[0u8], &[1])?;
+            let biases = MxArray::zeros(&[n, k / 128], Some(DType::Float32))?;
+
+            // Lane-tier route (M = 16 = 2 * 8) must fail closed, never touching qmm_m8_nax.
+            let x16 = MxArray::zeros(&[16, k], Some(DType::BFloat16))?;
+            let lane_handle = unsafe {
+                sys::mlx_quantized_matmul_lane_tier(
+                    x16.as_raw_ptr(),
+                    weight.as_raw_ptr(),
+                    scales.as_raw_ptr(),
+                    biases.as_raw_ptr(),
+                    32,
+                    4,
+                    c"q4k@t64".as_ptr(),
+                )
+            };
+            if !lane_handle.is_null() {
+                let out = MxArray::from_handle(lane_handle, "q4ku_lane_tier_disabled")?;
+                let err = MxArray::eval_arrays(&[&out])
+                    .expect_err("q4ku lane tier must fail closed when MLX_KQUANT_MATRIX_NAX=0");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("lane tier") || msg.contains("Uniform q4k@t64"),
+                    "unexpected lane-tier error message: {msg}"
+                );
+            }
+
+            // Plain tiled route (M = 8) must also fail closed cleanly.
+            let x8 = MxArray::zeros(&[8, k], Some(DType::BFloat16))?;
+            let plain_handle = unsafe {
+                sys::mlx_quantized_matmul(
+                    x8.as_raw_ptr(),
+                    weight.as_raw_ptr(),
+                    scales.as_raw_ptr(),
+                    biases.as_raw_ptr(),
+                    true,
+                    32,
+                    4,
+                    c"q4k@t64".as_ptr(),
+                )
+            };
+            if !plain_handle.is_null() {
+                let out = MxArray::from_handle(plain_handle, "q4ku_plain_disabled")?;
+                let err = MxArray::eval_arrays(&[&out])
+                    .expect_err("q4ku tiled route must fail closed when MLX_KQUANT_MATRIX_NAX=0");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("Uniform q4k@t64"),
+                    "unexpected tiled-route error message: {msg}"
+                );
+            }
+            Ok(())
+        }
+    }
+
+    /// Regression test (Codex finding #2): fused uniform `q4ku@t64` argmax must
+    /// return `None` for `M = 1, 2` (so those fall back to FP32 column logits)
+    /// and for `M = 3..=32` match materialized softcapped FP32 logits bit-for-bit,
+    /// including saturated ties (`cap = 20.0`, raw logits `200` vs `220` picking
+    /// the lower token ID both intra-tile and cross-tile).
+    #[test]
+    fn q4k_uniform_fused_argmax_gates_m1_m2_and_matches_softcap_ties() -> Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if !unsafe { sys::mlx_kquant_q4k_matrix_nax_supported() } {
+                return Ok(());
+            }
+
+            let (n, k) = (256i64, 512i64);
+            let mut ql = build_uniform_q4k(n, k, 0xF201);
+            assert!(ql.tile_kquant_layout()?);
+            assert!(ql.is_q4k_uniform());
+
+            let x_all = x(32, k, 0xF202).reshape(&[32, k])?;
+            // M = 1, 2 must return None so caller uses FP32 column logits.
+            for m in [1i64, 2] {
+                let xm = x_all.slice_axis(0, 0, m)?;
+                assert!(
+                    ql.try_q4k_head_argmax(&xm, 0.0)?.is_none(),
+                    "M={m} cap=0.0 must decline fused argmax"
+                );
+                assert!(
+                    ql.try_q4k_head_argmax(&xm, 20.0)?.is_none(),
+                    "M={m} cap=20.0 must decline fused argmax"
+                );
+            }
+            // Invalid softcap values must also return None cleanly.
+            let x8 = x_all.slice_axis(0, 0, 8)?;
+            for bad_cap in [-1.0f32, f32::NAN, f32::INFINITY] {
+                assert!(
+                    ql.try_q4k_head_argmax(&x8, bad_cap)?.is_none(),
+                    "softcap={bad_cap} must decline fused argmax"
+                );
+            }
+
+            // Small-N split-K shape (N = 64, K = 1024 -> q4k_matrix_splits > 1 on
+            // FP32 logits): fused single-split argmax must decline cleanly so
+            // K-reduction order matches the FP32 logits route.
+            let mut ql_split = build_uniform_q4k(64, 1024, 0xF203);
+            assert!(ql_split.tile_kquant_layout()?);
+            assert!(ql_split.is_q4k_uniform());
+            let x_split = x(16, 1024, 0xF204).reshape(&[16, 1024])?;
+            for m in [3i64, 8, 16] {
+                let xm = x_split.slice_axis(0, 0, m)?;
+                assert!(
+                    ql_split.try_q4k_head_f32(&xm)?.is_some(),
+                    "N=64 K=1024 M={m} must still support try_q4k_head_f32"
+                );
+                assert!(
+                    ql_split.try_q4k_head_argmax(&xm, 0.0)?.is_none(),
+                    "N=64 K=1024 M={m} cap=0.0 must decline fused argmax when K splits > 1"
+                );
+                assert!(
+                    ql_split.try_q4k_head_argmax(&xm, 20.0)?.is_none(),
+                    "N=64 K=1024 M={m} cap=20.0 must decline fused argmax when K splits > 1"
+                );
+            }
+
+            // M = 3..=32 parity against materialized F32 logits + inkling2_lm_head_softcap + argmax.
+            for cap in [0.0f32, 20.0f32] {
+                for m in [3i64, 7, 8, 16, 17, 24, 32] {
+                    let xm = x_all.slice_axis(0, 0, m)?;
+                    let got = ql
+                        .try_q4k_head_argmax(&xm, cap)?
+                        .expect("M=3..=32 uniform q4ku fused argmax must engage");
+                    let f32_logits = ql
+                        .try_q4k_head_f32(&xm)?
+                        .expect("M=3..=32 uniform q4ku try_q4k_head_f32 must succeed");
+                    let capped = mlx_core::models::inkling2::kernels::inkling2_lm_head_softcap(
+                        &f32_logits,
+                        None,
+                        n as usize,
+                        cap,
+                        false,
+                    )?;
+                    let expected = capped.argmax(-1, Some(false))?.astype(DType::Int32)?;
+                    MxArray::eval_arrays(&[&got, &expected])?;
+                    assert_eq!(
+                        got.to_int32()?.as_ref(),
+                        expected.to_int32()?.as_ref(),
+                        "q4ku fused argmax mismatch at M={m}, cap={cap}"
+                    );
+                }
+            }
+
+            // Construct exact saturated-tie uniform Q4_K weights:
+            // nibbles = 1 (0x1111_1111), d = 1/128 (exact in f16), dmin = 0, m = 0,
+            // x = ones(M, 512) -> row dot product = 512 * (sc / 128) = 4 * sc.
+            //   sc = 50 -> exact 200.0
+            //   sc = 55 -> exact 220.0
+            //   sc = 60 -> exact 240.0
+            // With cap = 20.0, all three saturate to exact 20.0f so lowest index MUST win!
+            let build_exact_rows = |row_scales: &[(usize, u8)]| -> Result<QuantizedLinear> {
+                let words = vec![0x1111_1111u32; (n * (k / 8)) as usize];
+                let scale_cols = (k / 16) as usize;
+                let nsb = (k / 256) as usize;
+                let mut scales = vec![0u8; n as usize * scale_cols];
+                for &(row, sc) in row_scales {
+                    for sb in 0..nsb {
+                        let base = row * scale_cols + sb * 16;
+                        for sub in 0..8 {
+                            scales[base + sub * 2] = sc;
+                            scales[base + sub * 2 + 1] = 0;
+                        }
+                    }
+                }
+                let d_bits = half::f16::from_f32(1.0 / 128.0).to_bits();
+                let mut biases = vec![0u16; (n * (k / 128)) as usize];
+                for row in 0..n as usize {
+                    for sb in 0..nsb {
+                        biases[row * (k / 128) as usize + sb * 2] = d_bits;
+                        biases[row * (k / 128) as usize + sb * 2 + 1] = 0;
+                    }
+                }
+                let mut proj = QuantizedLinear::new(
+                    MxArray::from_uint32(&words, &[n, k / 8])?,
+                    MxArray::from_uint8(&scales, &[n, k / 16])?,
+                    Some(MxArray::from_float16(&biases, &[n, k / 128])?),
+                    None,
+                    32,
+                    4,
+                    "q4k".to_string(),
+                );
+                assert!(proj.tile_kquant_layout()?);
+                assert!(proj.is_q4k_uniform());
+                Ok(proj)
+            };
+
+            let x_ones_32 = MxArray::ones(&[32, k], Some(DType::BFloat16))?;
+            // Case 1: intra-tile + cross-tile tie (col 17 = 200, col 29 = 220, col 149 = 240).
+            // Case 2: cross-tile-only tie (col 17 = 200, col 149 = 220).
+            for (label, rows, expected_raw, expected_capped) in [
+                (
+                    "intra+cross-tile",
+                    &[(17usize, 50u8), (29, 55), (149, 60)][..],
+                    149i32,
+                    17i32,
+                ),
+                (
+                    "cross-tile",
+                    &[(17usize, 50u8), (149, 55)][..],
+                    149i32,
+                    17i32,
+                ),
+            ] {
+                let tie_ql = build_exact_rows(rows)?;
+                for m in [3i64, 16, 32] {
+                    let xm = x_ones_32.slice_axis(0, 0, m)?;
+                    let raw_ids = tie_ql
+                        .try_q4k_head_argmax(&xm, 0.0)?
+                        .expect("raw argmax must engage");
+                    let cap_ids = tie_ql
+                        .try_q4k_head_argmax(&xm, 20.0)?
+                        .expect("softcap argmax must engage");
+                    let f32_logits = tie_ql
+                        .try_q4k_head_f32(&xm)?
+                        .expect("f32 logits must succeed");
+                    let capped_ref = mlx_core::models::inkling2::kernels::inkling2_lm_head_softcap(
+                        &f32_logits,
+                        None,
+                        n as usize,
+                        20.0,
+                        false,
+                    )?
+                    .argmax(-1, Some(false))?
+                    .astype(DType::Int32)?;
+                    MxArray::eval_arrays(&[&raw_ids, &cap_ids, &capped_ref])?;
+
+                    assert_eq!(
+                        raw_ids.to_int32()?.as_ref(),
+                        vec![expected_raw; m as usize].as_slice(),
+                        "{label} M={m} cap=0.0 must pick highest pre-cap logit"
+                    );
+                    assert_eq!(
+                        cap_ids.to_int32()?.as_ref(),
+                        vec![expected_capped; m as usize].as_slice(),
+                        "{label} M={m} cap=20.0 must break saturated tie by lowest index"
+                    );
+                    assert_eq!(
+                        cap_ids.to_int32()?.as_ref(),
+                        capped_ref.to_int32()?.as_ref(),
+                        "{label} M={m} cap=20.0 must match materialized softcap argmax"
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Regression test (Codex finding #3): zero-width `K == 0` (and `N == 0`)
+    /// uniform `q4ku@t64` operands must be rejected cleanly on BOTH Metal and
+    /// CPU without hitting `x.size() / K` integer divide-by-zero.
+    #[test]
+    fn q4k_uniform_zero_width_k_rejected_without_divide_by_zero() -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if !unsafe { sys::mlx_metal_is_available() } {
+            return Ok(());
+        }
+        let check_current_device = |tag: &str| -> Result<()> {
+            // M = 4, N = 64, K = 0
+            for dt in [DType::BFloat16, DType::Float32] {
+                let x_empty = MxArray::zeros(&[4, 0], Some(dt))?;
+                let w_empty = MxArray::zeros(&[64, 0], Some(DType::Uint32))?;
+                let s_sentinel = MxArray::from_uint8(&[0u8], &[1])?;
+                let b_empty = MxArray::zeros(&[64, 0], Some(DType::Float32))?;
+                let ptr = unsafe {
+                    sys::mlx_quantized_matmul(
+                        x_empty.as_raw_ptr(),
+                        w_empty.as_raw_ptr(),
+                        s_sentinel.as_raw_ptr(),
+                        b_empty.as_raw_ptr(),
+                        true,
+                        32,
+                        4,
+                        c"q4k@t64".as_ptr(),
+                    )
+                };
+                assert!(
+                    ptr.is_null(),
+                    "{tag} ({dt:?}): K == 0 uniform q4k@t64 must be rejected cleanly"
+                );
+            }
+
+            // M = 4, N = 0, K = 256
+            let x_ok = MxArray::zeros(&[4, 256], Some(DType::BFloat16))?;
+            let w_zero_n = MxArray::zeros(&[0, 32], Some(DType::Uint32))?;
+            let s_sentinel = MxArray::from_uint8(&[0u8], &[1])?;
+            let b_zero_n = MxArray::zeros(&[0, 2], Some(DType::Float32))?;
+            let ptr = unsafe {
+                sys::mlx_quantized_matmul(
+                    x_ok.as_raw_ptr(),
+                    w_zero_n.as_raw_ptr(),
+                    s_sentinel.as_raw_ptr(),
+                    b_zero_n.as_raw_ptr(),
+                    true,
+                    32,
+                    4,
+                    c"q4k@t64".as_ptr(),
+                )
+            };
+            assert!(
+                ptr.is_null(),
+                "{tag}: N == 0 uniform q4k@t64 must be rejected cleanly"
+            );
+            Ok(())
+        };
+
+        if std::env::var_os("MLX_TEST_Q4KU_ZERO_K_CPU_CHILD").is_some() {
+            unsafe { sys::mlx_set_default_device(0) };
+            return check_current_device("CPU");
+        }
+
+        // Verify on default device (Metal GPU on macOS).
+        check_current_device("default")?;
+
+        // Also verify explicitly on CPU in an isolated child process so sibling
+        // parallel tests never observe a mutated default device.
+        let exe = std::env::current_exe()
+            .map_err(|e| Error::from_reason(format!("failed to locate test binary: {e}")))?;
+        let output = std::process::Command::new(exe)
+            .env("MLX_TEST_Q4KU_ZERO_K_CPU_CHILD", "1")
+            .args([
+                "--exact",
+                "models::quantized_linear::kquant_tiled_tests::q4k_uniform_zero_width_k_rejected_without_divide_by_zero",
+                "--nocapture",
+            ])
+            .output()
+            .map_err(|e| Error::from_reason(format!("CPU child spawn failed: {e}")))?;
+        assert!(
+            output.status.success(),
+            "CPU child test failed (status={:?})\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    /// Regression test (Codex Round-2 finding #1): uniform `q4ku@t64` INT8
+    /// prefill residual, SwiGLU, and `swiglu_i8out` epilogues must prepare
+    /// strided or misaligned BF16 `aux` views BEFORE binding the compute
+    /// pipeline state, matching an aligned contiguous `aux` bit-for-bit.
+    #[test]
+    fn q4k_uniform_int8_epilogue_handles_strided_and_misaligned_aux() -> Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if !unsafe {
+                sys::mlx_metal_is_available() && sys::mlx_kquant_q4k_matrix_nax_supported()
+            } {
+                return Ok(());
+            }
+
+            let (n, k, m) = (256i64, 512i64, 97i64);
+            let mut proj = build_uniform_q4k(n, k, 0xE501);
+            assert!(proj.tile_kquant_layout()?);
+            assert!(proj.is_q4k_uniform());
+
+            let inp = x(m, k, 0xE502); // [1, m, k]
+            let pre = PreparedInt8Prefill::try_new(&inp)?
+                .expect("PreparedInt8Prefill must succeed on Metal NAX");
+
+            // Build deterministic BF16 aux data in three backing layouts:
+            // 1. Contiguous 16-byte-aligned reference `[1, m, n]`
+            // 2. Strided & non-16B-aligned slice `[1, m, n]` from `[1, m, n + 16]` at col offset 3 (6 bytes)
+            // 3. Row-contiguous non-16B-aligned view `[1, m, n]` from flat `[m * n + 3]` at offset 3 (6 bytes)
+            let mut st = 0xE503u32;
+            let raw_bits: Vec<u16> = (0..(m * n) as usize)
+                .map(|_| {
+                    let v = ((lcg(&mut st) >> 16) as i32 - 32_768) as f32 / 32_768.0;
+                    (v.to_bits() >> 16) as u16
+                })
+                .collect();
+            let aux_contig = MxArray::from_bfloat16(&raw_bits, &[1, m, n])?;
+
+            let wide_cols = (n + 16) as usize;
+            let mut wide_bits = vec![0u16; (m as usize) * wide_cols];
+            for row in 0..m as usize {
+                let dst = row * wide_cols + 3;
+                let src = row * (n as usize);
+                wide_bits[dst..dst + n as usize].copy_from_slice(&raw_bits[src..src + n as usize]);
+            }
+            let wide_buf = MxArray::from_bfloat16(&wide_bits, &[1, m, n + 16])?;
+            wide_buf.eval();
+            let aux_strided = wide_buf.slice_axis(2, 3, 3 + n)?;
+            aux_strided.eval();
+
+            let mut flat_bits = vec![0u16; (m * n) as usize + 3];
+            flat_bits[3..].copy_from_slice(&raw_bits);
+            let flat_buf = MxArray::from_bfloat16(&flat_bits, &[m * n + 3])?;
+            flat_buf.eval();
+            let aux_misaligned = flat_buf.slice_axis(0, 3, 3 + m * n)?.reshape(&[1, m, n])?;
+            aux_misaligned.eval();
+
+            let ref_res = proj
+                .try_store_epilogue_int8_prefill(&pre, &aux_contig, StoreEpilogue::Residual)?
+                .expect("uniform q4ku INT8 residual epilogue must succeed");
+            let ref_swiglu = proj
+                .try_store_epilogue_int8_prefill(&pre, &aux_contig, StoreEpilogue::Swiglu)?
+                .expect("uniform q4ku INT8 swiglu epilogue must succeed");
+            let ref_i8out = proj
+                .try_swiglu_i8out_int8_prefill(&pre, &aux_contig)?
+                .expect("uniform q4ku INT8 swiglu_i8out must succeed");
+
+            for (label, aux_view) in [
+                ("strided+offset", &aux_strided),
+                ("contiguous+misaligned", &aux_misaligned),
+            ] {
+                let got_res = proj
+                    .try_store_epilogue_int8_prefill(&pre, aux_view, StoreEpilogue::Residual)?
+                    .expect("residual epilogue must succeed");
+                assert_eq!(
+                    bits_of(&got_res),
+                    bits_of(&ref_res),
+                    "uniform q4ku INT8 residual mismatch for {label} aux"
+                );
+
+                let got_swiglu = proj
+                    .try_store_epilogue_int8_prefill(&pre, aux_view, StoreEpilogue::Swiglu)?
+                    .expect("swiglu epilogue must succeed");
+                assert_eq!(
+                    bits_of(&got_swiglu),
+                    bits_of(&ref_swiglu),
+                    "uniform q4ku INT8 swiglu mismatch for {label} aux"
+                );
+
+                let got_i8out = proj
+                    .try_swiglu_i8out_int8_prefill(&pre, aux_view)?
+                    .expect("swiglu_i8out must succeed");
+                assert_eq!(
+                    got_i8out.xq.to_int8()?,
+                    ref_i8out.xq.to_int8()?,
+                    "uniform q4ku INT8 swiglu_i8out xq mismatch for {label} aux"
+                );
+                assert_eq!(
+                    bits_of(&got_i8out.x_sa),
+                    bits_of(&ref_i8out.x_sa),
+                    "uniform q4ku INT8 swiglu_i8out x_sa mismatch for {label} aux"
+                );
+                assert_eq!(
+                    bits_of(&got_i8out.x_ysum),
+                    bits_of(&ref_i8out.x_ysum),
+                    "uniform q4ku INT8 swiglu_i8out x_ysum mismatch for {label} aux"
+                );
+            }
+            Ok(())
+        }
+    }
+
+    /// Regression test (Codex Round-2 finding #4): `MLPVariant::swiglu_store`
+    /// must gate `q4k_uniform_swiglu_store` on `gate_up.is_none()`, so
+    /// `forward_store_residual` prefers the populated merged `gate_up` on
+    /// uniform `q4ku` projections instead of bypassing it.
+    #[test]
+    fn q4k_uniform_mlp_residual_prefill_prefers_merged_gate_up() -> Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if !unsafe {
+                sys::mlx_metal_is_available() && sys::mlx_kquant_q4k_matrix_nax_supported()
+            } {
+                return Ok(());
+            }
+
+            let (h, inter) = (512i64, 256i64);
+            let make_uniform = |n: i64, k: i64, seed: u32| -> Result<QuantizedLinear> {
+                let mut proj = build_uniform_q4k(n, k, seed);
+                assert!(proj.tile_kquant_layout()?);
+                assert!(proj.is_q4k_uniform());
+                Ok(proj)
+            };
+
+            // 1. Standard finalize_gate_up() workflow on uniform q4ku:
+            //    forward_store_residual matches residual + forward bit-for-bit.
+            let mut merged_mlp = MLPVariant::Quantized {
+                gate_proj: make_uniform(inter, h, 0xE601)?,
+                up_proj: make_uniform(inter, h, 0xE602)?,
+                down_proj: make_uniform(h, inter, 0xE603)?,
+                gate_up: None,
+            };
+            merged_mlp.finalize_gate_up()?;
+            assert!(
+                matches!(
+                    merged_mlp,
+                    MLPVariant::Quantized {
+                        gate_up: Some(_),
+                        ..
+                    }
+                ),
+                "uniform q4ku MLP must populate gate_up on finalize_gate_up"
+            );
+            for m in [1i64, 2, 8, 16, 65] {
+                let inp = x(m, h, 0xE610 + m as u32);
+                let res = x(m, h, 0xE620 + m as u32);
+                let got = merged_mlp.forward_store_residual(&inp, &res)?;
+                let want = res.add(&merged_mlp.forward(&inp)?)?;
+                assert_eq!(
+                    bits_of(&got),
+                    bits_of(&want),
+                    "finalized uniform q4ku MLP forward_store_residual mismatch at M={m}"
+                );
+            }
+
+            // 2. Direct dispatch proof: populate gate_up with distinct merged
+            //    weights (seed B) while keeping gate_proj/up_proj at seed A.
+            //    forward_store_residual MUST execute gate_up (seed B), NOT
+            //    bypass gate_up into q4k_uniform_swiglu_store(gate_proj, up_proj).
+            let gate_a = make_uniform(inter, h, 0xE701)?;
+            let up_a = make_uniform(inter, h, 0xE702)?;
+            let gate_b = make_uniform(inter, h, 0xE703)?;
+            let up_b = make_uniform(inter, h, 0xE704)?;
+            let merged_b = gate_b
+                .concat_rows(&up_b)?
+                .expect("two uniform q4ku projections must merge");
+            let down_shared = make_uniform(h, inter, 0xE705)?;
+            let unmerged_a = MLPVariant::Quantized {
+                gate_proj: make_uniform(inter, h, 0xE701)?,
+                up_proj: make_uniform(inter, h, 0xE702)?,
+                down_proj: make_uniform(h, inter, 0xE705)?,
+                gate_up: None,
+            };
+            let sentinel_mlp = MLPVariant::Quantized {
+                gate_proj: gate_a,
+                up_proj: up_a,
+                down_proj: down_shared,
+                gate_up: Some(Box::new((merged_b, inter))),
+            };
+            for m in [1i64, 8, 65] {
+                let inp = x(m, h, 0xE710 + m as u32);
+                let res = x(m, h, 0xE720 + m as u32);
+                let got = sentinel_mlp.forward_store_residual(&inp, &res)?;
+                let expected_from_gate_up = res.add(&sentinel_mlp.forward(&inp)?)?;
+                let from_unmerged_a = unmerged_a.forward_store_residual(&inp, &res)?;
+                assert_eq!(
+                    bits_of(&got),
+                    bits_of(&expected_from_gate_up),
+                    "M={m}: forward_store_residual must use populated gate_up"
+                );
+                assert_ne!(
+                    bits_of(&got),
+                    bits_of(&from_unmerged_a),
+                    "M={m}: forward_store_residual must not bypass gate_up into q4k_uniform_swiglu_store"
+                );
+            }
+            Ok(())
+        }
     }
 }
 

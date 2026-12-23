@@ -604,3 +604,213 @@ fn a_page_reads_only_visible_blocks() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+unsafe extern "C" {
+    fn mlx_paged_prefill_test_set_force_no_swa(disable: bool);
+}
+
+struct ResetPagedPrefillNoSwaGuard;
+
+impl Drop for ResetPagedPrefillNoSwaGuard {
+    fn drop(&mut self) {
+        // SAFETY: resets thread-local test hook.
+        unsafe { mlx_paged_prefill_test_set_force_no_swa(false) };
+    }
+}
+
+/// Sliding-window paged prefill honors `sliding_window > 0` against an f64
+/// windowed reference AND refuses `sliding_window > 0` (returning `false` so
+/// callers fall back cleanly) when the loaded `paged_attn.metallib` lacks the
+/// SWA ABI marker (`paged_prefill_attention_swa_abi_v1`).
+#[test]
+fn sliding_window_prefill_honors_window_and_refuses_stale_metallib() {
+    if no_apple_family("sliding_window_prefill_honors_window_and_refuses_stale_metallib") {
+        return;
+    }
+    let committed = 96usize;
+    let rows = 32usize;
+    let window = 32usize;
+    let hq = 24usize;
+    let kv = 4usize;
+    let d = 256usize;
+    let bs = 16usize;
+    let Some(pool) = filled(Format::Bf16, kv, d, bs, committed + rows, 0x5aa1) else {
+        return;
+    };
+    let entries = (committed + rows).div_ceil(bs);
+    let table = from_i32(&pool.table[..entries]);
+    let q_bits = queries(rows, hq, d, 0x9911);
+    let q = from_bf16(&q_bits, &[rows as i64, hq as i64, d as i64]);
+    let splits = prefill_plan::splits(Pass::Prefill, rows as u32, window as u32, 32);
+    let floats_needed = prefill_plan::workspace_floats(rows as u32, splits, hq as u32, d as u32);
+    let workspace =
+        Owned(unsafe { mlx_sys::mlx_array_zeros([floats_needed as i64].as_ptr(), 1, 0) });
+
+    // 1. Fresh metallib exports `paged_prefill_attention_swa_abi_v1`: SWA prefill
+    //    succeeds, matches the f64 windowed reference, and both capability probes pass.
+    assert!(
+        unsafe { mlx_sys::mlx_paged_prefill_mpp_builds() },
+        "base paged prefill pipelines must build on fresh metallib"
+    );
+    assert!(
+        unsafe { mlx_sys::mlx_paged_prefill_swa_supported() },
+        "SWA prefill probe must be true on fresh metallib"
+    );
+    let mut attention = std::ptr::null_mut();
+    let mut workspace_out = std::ptr::null_mut();
+    let ok = unsafe {
+        mlx_sys::mlx_paged_prefill_attention_forward_with_window(
+            q.0,
+            pool.key.0,
+            pool.value.0,
+            pool.key_scales.0,
+            pool.value_scales.0,
+            table.0,
+            workspace.0,
+            committed as i32,
+            splits as i32,
+            Pass::Prefill.max_splits() as i32,
+            bs as i32,
+            hq as i32,
+            kv as i32,
+            d as i32,
+            window as i32,
+            pool.format.code(),
+            false,
+            1.0 / (d as f32).sqrt(),
+            &mut attention,
+            &mut workspace_out,
+        )
+    };
+    assert!(
+        ok,
+        "sliding_window > 0 must succeed with SWA-capable metallib"
+    );
+    let (attention, _workspace) = (Owned(attention), Owned(workspace_out));
+    eval(&[&attention]);
+    let got = floats(&attention);
+
+    let group = hq / kv;
+    let scale = 1.0 / (d as f64).sqrt();
+    for &r in &[0usize, 7, rows / 2, rows - 1] {
+        let causal_end = committed + r + 1;
+        let lower = causal_end.saturating_sub(window);
+        for h in 0..kv {
+            for g in 0..group {
+                let qh = h * group + g;
+                let qrow: Vec<f64> = q_bits[(r * hq + qh) * d..(r * hq + qh + 1) * d]
+                    .iter()
+                    .map(|&b| f64::from(f32_of(b)))
+                    .collect();
+                let mut scores = Vec::with_capacity(causal_end - lower);
+                for t in lower..causal_end {
+                    let dot: f64 = qrow
+                        .iter()
+                        .zip(&pool.keys[h][t * d..(t + 1) * d])
+                        .map(|(a, b)| a * f64::from(*b))
+                        .sum();
+                    scores.push(dot * scale);
+                }
+                let max_s = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let probs: Vec<f64> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+                let sum_p: f64 = probs.iter().sum();
+                for dd in 0..d {
+                    let mut acc = 0.0f64;
+                    let mut mass = 0.0f64;
+                    for (idx, t) in (lower..causal_end).enumerate() {
+                        let v = f64::from(pool.values[h][t * d + dd]);
+                        acc += probs[idx] * v;
+                        mass += probs[idx] * v.abs();
+                    }
+                    let reference = acc / sum_p;
+                    let actual = f64::from(got[(r * hq + qh) * d + dd]);
+                    let bound = mass / sum_p / 256.0 + f64::from(bf16_ulp(reference as f32));
+                    assert!(
+                        (actual - reference).abs() <= bound,
+                        "SWA mismatch at row={r} qh={qh} d={dd}: got={actual} ref={reference} bound={bound}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Simulate a stale `paged_attn.metallib` lacking `paged_prefill_attention_swa_abi_v1`:
+    //    `mlx_paged_prefill_swa_supported()` MUST report false and `sliding_window > 0` MUST
+    //    be refused (`false` + null outputs), while `mlx_paged_prefill_mpp_builds()` stays true
+    //    and `sliding_window == 0` stays permitted.
+    {
+        let _reset = ResetPagedPrefillNoSwaGuard;
+        unsafe { mlx_paged_prefill_test_set_force_no_swa(true) };
+        assert!(
+            unsafe { mlx_sys::mlx_paged_prefill_mpp_builds() },
+            "base full-attention paged prefill pipeline probe must stay true without SWA ABI"
+        );
+        assert!(
+            !unsafe { mlx_sys::mlx_paged_prefill_swa_supported() },
+            "SWA prefill probe must return false when SWA ABI is unavailable"
+        );
+
+        let mut stale_attn = std::ptr::null_mut();
+        let mut stale_ws = std::ptr::null_mut();
+        let ok_swa = unsafe {
+            mlx_sys::mlx_paged_prefill_attention_forward_with_window(
+                q.0,
+                pool.key.0,
+                pool.value.0,
+                pool.key_scales.0,
+                pool.value_scales.0,
+                table.0,
+                workspace.0,
+                committed as i32,
+                splits as i32,
+                Pass::Prefill.max_splits() as i32,
+                bs as i32,
+                hq as i32,
+                kv as i32,
+                d as i32,
+                window as i32,
+                pool.format.code(),
+                false,
+                1.0 / (d as f32).sqrt(),
+                &mut stale_attn,
+                &mut stale_ws,
+            )
+        };
+        assert!(
+            !ok_swa && stale_attn.is_null() && stale_ws.is_null(),
+            "stale metallib lacking SWA ABI must refuse sliding_window > 0"
+        );
+
+        let mut no_win_attn = std::ptr::null_mut();
+        let mut no_win_ws = std::ptr::null_mut();
+        let ok_full = unsafe {
+            mlx_sys::mlx_paged_prefill_attention_forward_with_window(
+                q.0,
+                pool.key.0,
+                pool.value.0,
+                pool.key_scales.0,
+                pool.value_scales.0,
+                table.0,
+                workspace.0,
+                committed as i32,
+                splits as i32,
+                Pass::Prefill.max_splits() as i32,
+                bs as i32,
+                hq as i32,
+                kv as i32,
+                d as i32,
+                0,
+                pool.format.code(),
+                false,
+                1.0 / (d as f32).sqrt(),
+                &mut no_win_attn,
+                &mut no_win_ws,
+            )
+        };
+        assert!(
+            ok_full && !no_win_attn.is_null() && !no_win_ws.is_null(),
+            "sliding_window == 0 should still succeed on a non-SWA metallib"
+        );
+        let (_a, _w) = (Owned(no_win_attn), Owned(no_win_ws));
+    }
+}

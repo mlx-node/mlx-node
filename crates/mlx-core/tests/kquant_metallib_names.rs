@@ -50,7 +50,12 @@ const BASE_NAMES: i64 = MODES * 3 * (39 + 15) + 4 + 2 + AFFINE_MODES * 3 * (1 + 
 // Tiled64 modes add the residual and swiglu store-epilogue GEMMs; standalone
 // Metal 4 BM=128 BF16 prefill adds 17 plain + 14 res/swiglu + 10 bias/gelu
 // + 8 Q6_K/Q5_K LoRA & INT8-out epilogue kernels; standalone Metal 4
-// INT8-activation NAX prefill adds 1 quantizer + 12 GEMM kernels (4 modes x 3 epilogues).
+// INT8-activation NAX prefill adds 1 quantizer + 12 GEMM kernels (4 modes x 3
+// epilogues) + 5 Q4_K swiglu_i8out / uniform q4ku GEMM kernels; standalone
+// Metal 4 MatmulLaneQuads zero-staging Q4_K, uniform q4ku (with UpWithGate
+// SwiGLU & fused argmax), and A4G64 decode adds 31 kernels (12 Q4K/Q4KU
+// matrix + 3 Q4KU swiglu matrix + 3 A4G64 matrix + 4 Q4KU col + 2 Q4KU swiglu
+// col + 2 A4G64 col + 2 Q4KU generic + 3 Q4KU fused argmax).
 const NAX_NAMES: i64 = MODES * 3 * (4 + 1 + 2)
     + MODES * 3
     + 10
@@ -63,7 +68,12 @@ const NAX_NAMES: i64 = MODES * 3 * (4 + 1 + 2)
     + 5 * 2
     + 2 * 4
     + 1
-    + 4 * 3;
+    + 4 * 3
+    + 5
+    + 18
+    + 3
+    + 5
+    + 5;
 /// The GGUF planes kernels (`mlx_gguf_planes.cpp`, Splash's sources in
 /// `src/metal/splash_gguf`): 8 formats x 3 row tiers (8, 16, 32) x {a, r, g,
 /// gate_up}, the fused kernel at 3 row tiers and `gguf_repack`.

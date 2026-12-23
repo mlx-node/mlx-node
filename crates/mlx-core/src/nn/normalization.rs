@@ -193,6 +193,60 @@ impl RMSNorm {
         Some((h, normed))
     }
 
+    /// Fused sandwich norm boundary:
+    ///   `h = x + post_norm.forward(delta)`
+    ///   `normed = self.forward(h)`
+    ///
+    /// Dispatches one fused Metal/CUDA kernel (`mlx_fused_post_norm_add_pre_norm`)
+    /// when both norms use `Native` output policy and GPU acceleration is active,
+    /// keeping `delta` and `h` in registers for `H <= 8192`. Falls back cleanly
+    /// to eager `post_norm.forward(delta)` + `x.add(...)` + `self.forward(&h)`.
+    pub fn forward_post_norm_residual_pre_norm(
+        &self,
+        x: &MxArray,
+        delta: &MxArray,
+        post_norm: &RMSNorm,
+    ) -> Result<(MxArray, MxArray)> {
+        static DISABLE_FUSED_ADD_RMSNORM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let disabled = *DISABLE_FUSED_ADD_RMSNORM
+            .get_or_init(|| std::env::var_os("MLX_DISABLE_FUSED_ADD_RMSNORM").is_some());
+        if !disabled
+            && self.is_native_policy()
+            && post_norm.is_native_policy()
+            && (crate::accelerator::host_has_metal() || crate::accelerator::cuda_ops_available())
+        {
+            let mut h = std::ptr::null_mut();
+            let mut normed = std::ptr::null_mut();
+            let ok = unsafe {
+                sys::mlx_fused_post_norm_add_pre_norm(
+                    x.handle.0,
+                    delta.handle.0,
+                    post_norm.weight.handle.0,
+                    self.weight.handle.0,
+                    post_norm.eps_f32(),
+                    self.eps_f32(),
+                    &mut h,
+                    &mut normed,
+                )
+            };
+            if ok && !h.is_null() && !normed.is_null() {
+                let h = MxArray::from_handle(h, "post_norm_add_pre_norm:h")?;
+                let normed = MxArray::from_handle(normed, "post_norm_add_pre_norm:normed")?;
+                return Ok((h, normed));
+            }
+            if !h.is_null() {
+                unsafe { sys::mlx_array_delete(h) };
+            }
+            if !normed.is_null() {
+                unsafe { sys::mlx_array_delete(normed) };
+            }
+        }
+        let post = post_norm.forward(delta)?;
+        let h = x.add(&post)?;
+        let normed = self.forward(&h)?;
+        Ok((h, normed))
+    }
+
     /// Evaluate RMSNorm in Float32 (casting input and weight to Float32) and
     /// cast the result back to the input dtype.
     pub fn set_precise_f32(&mut self) {

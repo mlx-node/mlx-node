@@ -127,15 +127,58 @@ describe('the name tail', () => {
     ['qwen4-35b-a3b-mxfp8-nvfp4', { base: 'qwen4-35b-a3b', tag: 'MXFP8-NVFP4', qualifiers: [], saysGguf: false }],
     ['NVFP4-MXFP8', { base: '', tag: 'NVFP4-MXFP8', qualifiers: [], saysGguf: false }],
     ['MXFP8-NVFP4', { base: '', tag: 'MXFP8-NVFP4', qualifiers: [], saysGguf: false }],
+    ['Muse-Glimmer-1.5-30B-INT4', { base: 'Muse-Glimmer-1.5-30B', tag: 'INT4', qualifiers: [], saysGguf: false }],
+    [
+      'Muse-Glimmer-1.5-30B-INT4-Q4_K',
+      { base: 'Muse-Glimmer-1.5-30B', tag: 'INT4-Q4_K', qualifiers: [], saysGguf: false },
+    ],
+    [
+      'Muse-Glimmer-1.5-30B-INT4-Q4_K_M',
+      { base: 'Muse-Glimmer-1.5-30B', tag: 'INT4-Q4_K_M', qualifiers: [], saysGguf: false },
+    ],
+    [
+      'Muse-Glimmer-1.5-30B-INT4-Q4_K_S',
+      { base: 'Muse-Glimmer-1.5-30B', tag: 'INT4-Q4_K_S', qualifiers: [], saysGguf: false },
+    ],
+    [
+      'Muse-Glimmer-1.5-30B-INT4-Q4_K_XL',
+      { base: 'Muse-Glimmer-1.5-30B', tag: 'INT4-Q4_K_XL', qualifiers: [], saysGguf: false },
+    ],
+    [
+      'Muse-Glimmer-1.5-30B-INT4-UD-Q4_K_XL',
+      { base: 'Muse-Glimmer-1.5-30B', tag: 'INT4-UD-Q4_K_XL', qualifiers: [], saysGguf: false },
+    ],
+    [
+      'Muse-Glimmer-1.5-30B-INT4-Q8_0',
+      { base: 'Muse-Glimmer-1.5-30B', tag: 'INT4-Q8_0', qualifiers: [], saysGguf: false },
+    ],
+    ['Muse-Glimmer-1.5-30B-NVFP4', { base: 'Muse-Glimmer-1.5-30B', tag: 'NVFP4', qualifiers: [], saysGguf: false }],
+    [
+      'Muse-Glimmer-1.5-30B-NVFP4-Q4_K_M',
+      { base: 'Muse-Glimmer-1.5-30B', tag: 'NVFP4-Q4_K_M', qualifiers: [], saysGguf: false },
+    ],
+    [
+      'Muse-Glimmer-1.5-30B-NVFP4-UD-Q4_K_XL',
+      { base: 'Muse-Glimmer-1.5-30B', tag: 'NVFP4-UD-Q4_K_XL', qualifiers: [], saysGguf: false },
+    ],
   ])('%s', (name, tail) => {
     expect(splitNameTail(name)).toEqual(tail);
   });
 
-  it('normalizes SPARK-4Bit, SPARK-4Bit-Fast, and NVFP4/MXFP8 compound quant tags', () => {
+  it('normalizes SPARK-4Bit, SPARK-4Bit-Fast, INT4/NVFP4 compound GGUF tags, and NVFP4/MXFP8 compound quant tags', () => {
     expect(quantTag('SPARK-4Bit')).toBe('SPARK-4Bit');
     expect(quantTag('spark-4bit-fast')).toBe('SPARK-4Bit-Fast');
     expect(quantTag('nvfp4-mxfp8')).toBe('NVFP4-MXFP8');
     expect(quantTag('MXFP8-NVFP4')).toBe('MXFP8-NVFP4');
+    expect(quantTag('int4')).toBe('INT4');
+    expect(quantTag('int4-q4_k')).toBe('INT4-Q4_K');
+    expect(quantTag('int4-q4_k_m')).toBe('INT4-Q4_K_M');
+    expect(quantTag('int4-q4_k_xl')).toBe('INT4-Q4_K_XL');
+    expect(quantTag('int4-ud-q4_k_xl')).toBe('INT4-UD-Q4_K_XL');
+    expect(quantTag('int4-q8_0')).toBe('INT4-Q8_0');
+    expect(quantTag('nvfp4-q4_k_m')).toBe('NVFP4-Q4_K_M');
+    expect(quantTag('nvfp4-ud-q4_k_xl')).toBe('NVFP4-UD-Q4_K_XL');
+    expect(quantTag('int4-bf16')).toBeUndefined();
     expect(quantTag('4Bit')).toBe('4-bit');
   });
 });
@@ -177,9 +220,37 @@ describe('the config label', () => {
     expect(configQuantLabel({ quantization_config: { quant_method: 'awq', bits: 4 } })).toBeUndefined();
   });
 
-  it('reads modelopt as its algorithm', () => {
+  it('reads modelopt (including MIXED_PRECISION) and fractional_q4 configs cleanly', () => {
     expect(configQuantLabel({ quantization_config: { quant_method: 'modelopt', quant_algo: 'NVFP4' } })).toBe('NVFP4');
     expect(configQuantLabel({ quantization_config: { quant_method: 'modelopt', quant_algo: 'fp8' } })).toBe('FP8');
+    expect(
+      configQuantLabel({
+        quantization_config: {
+          quant_method: 'modelopt',
+          quant_algo: 'MIXED_PRECISION',
+          quantized_layers: {
+            'model.language_model.layers.0.mlp.experts.0.gate_proj': { quant_algo: 'NVFP4' },
+            'model.language_model.layers.0.self_attn.q_proj': { quant_algo: 'FP8' },
+          },
+        },
+      }),
+    ).toBe('NVFP4');
+    expect(
+      configQuantLabel({
+        text_config: {
+          quantization_config: {
+            quant_method: 'modelopt',
+            quant_algo: 'MIXED_PRECISION',
+            config_groups: { g0: { weights: { type: 'float', num_bits: 4 } } },
+          },
+        },
+      }),
+    ).toBe('NVFP4');
+    expect(
+      configQuantLabel({ quantization_config: { quant_method: 'modelopt', quant_algo: 'MIXED_PRECISION' } }),
+    ).toBeUndefined();
+    expect(configQuantLabel({ quantization_config: { quant_method: 'fractional_q4' } })).toBe('INT4');
+    expect(configQuantLabel({ text_config: { quantization_config: { quant_method: 'fractional_q4' } } })).toBe('INT4');
     expect(
       folderVariant('heron-2-mini', {
         torch_dtype: 'bfloat16',
@@ -429,6 +500,38 @@ describe('the pass over the whole scan', () => {
       { name: 'qwen4-35b-a3b-nvfp4-mxfp8', base: 'Qwen4-35B-A3B', variant: 'NVFP4-MXFP8' },
       { name: 'qwen4-35b-a3b-nvfp4', base: 'Qwen4-35B-A3B', variant: 'NVFP4' },
       { name: 'Qwen4-35B-A3B-UD-Q6_K', base: 'Qwen4-35B-A3B', variant: 'UD-Q6_K' },
+    ]);
+  });
+
+  it('groups Muse-Glimmer-1.5-30B BF16, INT4, INT4-<GGUF> variants, UD-Q4_K_XL, and NVFP4 builds under one base', () => {
+    const members = [
+      mlx('Muse-Glimmer-1.5-30B', 'muse_glimmer', { torch_dtype: 'bfloat16' }),
+      mlx('Muse-Glimmer-1.5-30B-INT4', 'muse_glimmer', {
+        torch_dtype: 'bfloat16',
+        quantization_config: { quant_method: 'fractional_q4' },
+      }),
+      mlx('Muse-Glimmer-1.5-30B-NVFP4', 'muse_glimmer', {
+        torch_dtype: 'bfloat16',
+        quantization_config: {
+          quant_method: 'modelopt',
+          quant_algo: 'MIXED_PRECISION',
+          quantized_layers: { 'layers.0.mlp': { quant_algo: 'NVFP4' } },
+        },
+      }),
+      gguf('muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf', 'muse_glimmer'),
+      gguf('muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K_M.gguf', 'muse_glimmer'),
+      gguf('muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-INT4-UD-Q4_K_XL.gguf', 'muse_glimmer'),
+      gguf('muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf', 'muse_glimmer'),
+    ];
+    settleVariants(members);
+    expect(members.map(({ name, base, variant }) => ({ name, base, variant }))).toEqual([
+      { name: 'Muse-Glimmer-1.5-30B', base: 'Muse-Glimmer-1.5-30B', variant: 'BF16' },
+      { name: 'Muse-Glimmer-1.5-30B-INT4', base: 'Muse-Glimmer-1.5-30B', variant: 'INT4' },
+      { name: 'Muse-Glimmer-1.5-30B-NVFP4', base: 'Muse-Glimmer-1.5-30B', variant: 'NVFP4' },
+      { name: 'Muse-Glimmer-1.5-30B-INT4-Q4_K', base: 'Muse-Glimmer-1.5-30B', variant: 'INT4-Q4_K' },
+      { name: 'Muse-Glimmer-1.5-30B-INT4-Q4_K_M', base: 'Muse-Glimmer-1.5-30B', variant: 'INT4-Q4_K_M' },
+      { name: 'Muse-Glimmer-1.5-30B-INT4-UD-Q4_K_XL', base: 'Muse-Glimmer-1.5-30B', variant: 'INT4-UD-Q4_K_XL' },
+      { name: 'Muse-Glimmer-1.5-30B-UD-Q4_K_XL', base: 'Muse-Glimmer-1.5-30B', variant: 'UD-Q4_K_XL' },
     ]);
   });
 

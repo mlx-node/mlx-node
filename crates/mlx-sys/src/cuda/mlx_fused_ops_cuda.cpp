@@ -2553,6 +2553,148 @@ std::optional<mlx::core::array> stacked_gate_bias_cuda(
           default_stream(Device::gpu), is_swiglu, has_bias),
       std::move(ins));
 }
+
+class FusedPostNormAddPreNormCuda final : public mlx::core::Primitive {
+ public:
+  FusedPostNormAddPreNormCuda(
+      mlx::core::Stream stream,
+      float eps_post,
+      float eps_pre)
+      : Primitive(stream), eps_post_(eps_post), eps_pre_(eps_pre) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("FusedPostNormAddPreNormCuda requires CUDA");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs,
+                std::vector<array>& outputs) override {
+    using namespace mlx::core;
+    auto& encoder = cu::get_command_encoder(stream());
+    auto owned = cu::contiguous_inputs(inputs, stream(), encoder);
+    const auto& x = owned[0];
+    const auto& delta = owned[1];
+    const auto& w_post = owned[2];
+    const auto& w_pre = owned[3];
+    const int64_t axis64 = x.shape(-1);
+    const size_t total = x.size();
+    if (x.ndim() < 1 || axis64 < 1 ||
+        axis64 > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+        total == 0 || (total % static_cast<size_t>(axis64)) != 0 ||
+        delta.shape() != x.shape() ||
+        w_post.size() != static_cast<size_t>(axis64) ||
+        w_pre.size() != static_cast<size_t>(axis64)) {
+      throw std::invalid_argument("FusedPostNormAddPreNormCuda: invalid shape");
+    }
+    const size_t rows64 = total / static_cast<size_t>(axis64);
+    if (rows64 < 1 ||
+        rows64 > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+      throw std::invalid_argument("FusedPostNormAddPreNormCuda: invalid rows");
+    }
+    const auto dt = x.dtype();
+    if (delta.dtype() != dt || w_post.dtype() != dt || w_pre.dtype() != dt ||
+        (dt != bfloat16 && dt != float16 && dt != float32)) {
+      throw std::invalid_argument("FusedPostNormAddPreNormCuda: invalid dtype");
+    }
+
+    encoder.set_input_array(x);
+    encoder.set_input_array(delta);
+    encoder.set_input_array(w_post);
+    encoder.set_input_array(w_pre);
+
+    auto& h_out = outputs[0];
+    auto& normed_out = outputs[1];
+    h_out.set_data(cu::malloc_async(h_out.nbytes(), encoder));
+    normed_out.set_data(cu::malloc_async(normed_out.nbytes(), encoder));
+    encoder.set_output_array(h_out);
+    encoder.set_output_array(normed_out);
+
+    const int axis = static_cast<int>(axis64);
+    const int rows = static_cast<int>(rows64);
+    const bool use_256 = axis <= 2048;
+    const int block_size = use_256 ? 256 : 512;
+    const int dt_idx = (dt == bfloat16) ? 0 : (dt == float16 ? 1 : 2);
+    const int bs_idx = use_256 ? 0 : 1;
+    static constexpr const char* kEntries[3][2] = {
+        {"mlx_fused_post_norm_add_pre_norm_cuda_kernel<nv_bfloat16,256>",
+         "mlx_fused_post_norm_add_pre_norm_cuda_kernel<nv_bfloat16,512>"},
+        {"mlx_fused_post_norm_add_pre_norm_cuda_kernel<__half,256>",
+         "mlx_fused_post_norm_add_pre_norm_cuda_kernel<__half,512>"},
+        {"mlx_fused_post_norm_add_pre_norm_cuda_kernel<float,256>",
+         "mlx_fused_post_norm_add_pre_norm_cuda_kernel<float,512>"},
+    };
+    auto kernel = cu::jit_kernel(
+        encoder.device(), add_rmsnorm_cuda_source, kEntries[dt_idx][bs_idx]);
+    cu::KernelArgs args;
+    args.append(x);
+    args.append(delta);
+    args.append(w_post);
+    args.append(w_pre);
+    args.append<float>(eps_post_);
+    args.append<float>(eps_pre_);
+    args.append(h_out);
+    args.append(normed_out);
+    args.append<int32_t>(rows);
+    args.append<int32_t>(axis);
+    encoder.add_kernel_node_raw(
+        kernel, dim3(static_cast<uint32_t>(rows), 1, 1),
+        dim3(static_cast<uint32_t>(block_size), 1, 1), {}, 0, args.args());
+  }
+
+  DEFINE_NAME(FusedPostNormAddPreNormCuda)
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* rhs =
+        dynamic_cast<const FusedPostNormAddPreNormCuda*>(&other);
+    return rhs && rhs->eps_post_ == eps_post_ && rhs->eps_pre_ == eps_pre_;
+  }
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<array>& inputs) override {
+    return {inputs[0].shape(), inputs[0].shape()};
+  }
+
+ private:
+  float eps_post_;
+  float eps_pre_;
+};
+
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+fused_post_norm_add_pre_norm_cuda(
+    const mlx::core::array& x,
+    const mlx::core::array& delta,
+    const mlx::core::array& w_post,
+    const mlx::core::array& w_pre,
+    float eps_post,
+    float eps_pre) {
+  using namespace mlx::core;
+  if (default_device() != Device::gpu) {
+    return std::nullopt;
+  }
+  const auto dt = x.dtype();
+  if (!is_supported_audio_float_dtype(dt) || delta.dtype() != dt ||
+      w_post.dtype() != dt || w_pre.dtype() != dt || x.ndim() < 1 ||
+      delta.shape() != x.shape()) {
+    return std::nullopt;
+  }
+  const int64_t axis = x.shape(-1);
+  const size_t total = x.size();
+  if (axis < 1 ||
+      axis > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+      total == 0 || (total % static_cast<size_t>(axis)) != 0 ||
+      w_post.size() != static_cast<size_t>(axis) ||
+      w_pre.size() != static_cast<size_t>(axis)) {
+    return std::nullopt;
+  }
+  const size_t rows = total / static_cast<size_t>(axis);
+  if (rows < 1 || rows > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+    return std::nullopt;
+  }
+  auto outs = array::make_arrays(
+      {x.shape(), x.shape()},
+      {dt, dt},
+      std::make_shared<FusedPostNormAddPreNormCuda>(
+          default_stream(Device::gpu), eps_post, eps_pre),
+      {x, delta, w_post, w_pre});
+  return std::make_pair(std::move(outs[0]), std::move(outs[1]));
+}
 #else
 std::optional<mlx::core::array> fused_gate_binary_cuda(
     const mlx::core::array&,
@@ -2661,6 +2803,17 @@ std::optional<mlx::core::array> stacked_gate_bias_cuda(
     const mlx::core::array&,
     const mlx::core::array*,
     bool) {
+  return std::nullopt;
+}
+
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+fused_post_norm_add_pre_norm_cuda(
+    const mlx::core::array&,
+    const mlx::core::array&,
+    const mlx::core::array&,
+    const mlx::core::array&,
+    float,
+    float) {
   return std::nullopt;
 }
 #endif

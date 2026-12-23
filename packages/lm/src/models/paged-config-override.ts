@@ -91,12 +91,17 @@ export class PagedConfigOverrideManager {
    * plan, and a source `paged_cache_memory_mb` passes through to that plan's
    * check.
    */
-  async resolve(modelPath: string, canonicalModelType?: string, persistPagedCache?: boolean): Promise<string> {
+  async resolve(
+    modelPath: string,
+    canonicalModelType?: string,
+    persistPagedCache?: boolean,
+    loadCompanionDraft?: boolean,
+  ): Promise<string> {
     if (this.disposed) {
       throw new Error('PagedConfigOverrideManager: resolve() called after cleanup()');
     }
 
-    const operation = this.resolveInternal(modelPath, canonicalModelType, persistPagedCache);
+    const operation = this.resolveInternal(modelPath, canonicalModelType, persistPagedCache, loadCompanionDraft);
     this.activeResolves.add(operation);
     try {
       return await operation;
@@ -109,6 +114,7 @@ export class PagedConfigOverrideManager {
     modelPath: string,
     canonicalModelType: string | undefined,
     persistPagedCache: boolean | undefined,
+    loadCompanionDraft: boolean | undefined,
   ): Promise<string> {
     const sourcePath = isAbsolute(modelPath) ? modelPath : resolve(modelPath);
     if (extname(sourcePath).toLowerCase() === '.gguf') {
@@ -127,10 +133,23 @@ export class PagedConfigOverrideManager {
       // `prepare` protects the assets from stale/debris cleanup with a lease;
       // a resolve failure must release this attempt's reference — the loader is
       // never reached, so the lease would protect them for the process lifetime.
-      const prepared = await prepareMuseGlimmerGguf(sourcePath);
+      let prepared: string;
+      if (loadCompanionDraft === false) {
+        prepared = await prepareMuseGlimmerGguf(sourcePath, false);
+      } else {
+        try {
+          prepared = await prepareMuseGlimmerGguf(sourcePath);
+        } catch {
+          // A malformed/ambiguous optional sibling `dflash-*.gguf` must not abort
+          // host startup before `autoDraftModelPath` or AR fallback can run.
+          // Retry target-only preparation; if the main GGUF itself is broken,
+          // this retry throws and propagates the error.
+          prepared = await prepareMuseGlimmerGguf(sourcePath, false);
+        }
+      }
       let resolved: string;
       try {
-        resolved = await this.resolveInternal(prepared, modelType, persistPagedCache);
+        resolved = await this.resolveInternal(prepared, modelType, persistPagedCache, loadCompanionDraft);
       } catch (error) {
         releaseNativeGgufLease(prepared);
         throw error;

@@ -449,12 +449,10 @@ pub fn sidecar_counter_test_lock() -> std::sync::MutexGuard<'static, ()> {
 ///    The full-attention chain is the authority; a `ColdGroup::SlidingWindow`
 ///    sidecar stores every sliding group at the same exact block boundary. A
 ///    restore installs every group atomically or discards the candidate.
-///  * `muse_glimmer` uses the same grouped hybrid contract: its 13 full layers
-///    own the persisted K/V chain and one sidecar restores all 39 sliding
-///    layers at the reconciled boundary.
-///  * `qwen3_5` / `qwen3_5_moe` are not here: their KV reaches the SSD only
-///    under a DFlash2 state object of the model's own tier
-///    (`crate::disk_tier`), never through this process tier.
+///  * `qwen3_5` / `qwen3_5_moe` / `qwen4_exp` / `inkling2` / `nemochonk` /
+///    `muse_glimmer` are not here: they persist via Gen-2 `crate::disk_tier` /
+///    `StateDiskEngine` (their own model-owned state tier), never through this
+///    process tier.
 ///  * `lfm2` / `lfm2_moe` keep ShortConv recurrent state outside the full-
 ///    attention pool. `ColdGroup::ConvState` serializes that state at the same
 ///    exact boundary as the K/V chain, so missing or malformed auxiliary state
@@ -464,7 +462,7 @@ pub fn sidecar_counter_test_lock() -> std::sync::MutexGuard<'static, ()> {
 /// authorized by exactly one thing: the family's restart-parity gate
 /// (`crates/mlx-core/tests/cold_tier_parity_harness.rs`) passing on real
 /// weights with `hits > 0` and `corruptions == 0`.
-const COLD_RESTORE_FAMILIES: &[&str] = &["qwen3", "gemma4", "muse_glimmer", "lfm2", "lfm2_moe"];
+const COLD_RESTORE_FAMILIES: &[&str] = &["qwen3", "gemma4", "lfm2", "lfm2_moe"];
 
 /// Whether the cold tier may restore persisted paged blocks for `model_type`
 /// (see [`COLD_RESTORE_FAMILIES`]). Fails closed: an unknown or misspelled

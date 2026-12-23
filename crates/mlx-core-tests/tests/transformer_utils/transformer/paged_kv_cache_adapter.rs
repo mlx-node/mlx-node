@@ -14633,6 +14633,210 @@ mod gpu_paged_parity_tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stale_metallib_no_swa_keeps_full_attention_metal_prefill_and_falls_back_swa_cleanly() {
+        unsafe extern "C" {
+            fn mlx_paged_prefill_test_set_force_no_swa(disable: bool);
+        }
+        struct ResetForceNoSwa;
+        impl Drop for ResetForceNoSwa {
+            fn drop(&mut self) {
+                // SAFETY: resets thread-local test hook.
+                unsafe { mlx_paged_prefill_test_set_force_no_swa(false) };
+            }
+        }
+
+        if !gpu_available() || !device_prefill_mpp_builds() {
+            return;
+        }
+        const BS: u32 = 16;
+        const NUM_Q_HEADS: usize = 8;
+        const NUM_KV_HEADS: usize = 2;
+        const HEAD_SIZE: usize = 128;
+        const COMMITTED: u32 = 48;
+        const PREFILL_ROWS: u32 = 24;
+        const WINDOW: u32 = 32;
+        const TOTAL_TOKENS: u32 = COMMITTED + PREFILL_ROWS;
+
+        let make_populated = |sliding_window: u32, seed: u64| {
+            let mut adapter = make_gpu_adapter(
+                BS,
+                NUM_KV_HEADS as u32,
+                HEAD_SIZE as u32,
+                TOTAL_TOKENS.div_ceil(BS) + 4,
+                MetalDtype::BFloat16,
+                PageLayout::default(),
+                sliding_window,
+            );
+            adapter.reset_for_new_request(1).unwrap();
+            let prefix_tokens: Vec<u32> = (0..COMMITTED).map(|t| t + 1).collect();
+            let suffix_tokens: Vec<u32> = (COMMITTED..TOTAL_TOKENS).map(|t| t + 1).collect();
+            adapter.allocate_suffix_blocks(TOTAL_TOKENS).unwrap();
+            let k_raw = splitmix_values(
+                TOTAL_TOKENS as usize * NUM_KV_HEADS * HEAD_SIZE,
+                seed + 1,
+                1.0,
+            );
+            let v_raw = splitmix_values(
+                TOTAL_TOKENS as usize * NUM_KV_HEADS * HEAD_SIZE,
+                seed + 2,
+                1.0,
+            );
+            let q_raw = splitmix_values(
+                PREFILL_ROWS as usize * NUM_Q_HEADS * HEAD_SIZE,
+                seed + 3,
+                1.0,
+            );
+
+            adapter.record_tokens(&prefix_tokens).unwrap();
+            let pre_elems = COMMITTED as usize * NUM_KV_HEADS * HEAD_SIZE;
+            let (k_pre, k_pre_h) = to_io_array_and_host(
+                &k_raw[..pre_elems],
+                &[COMMITTED as i64, NUM_KV_HEADS as i64, HEAD_SIZE as i64],
+                DType::BFloat16,
+            );
+            let (v_pre, v_pre_h) = to_io_array_and_host(
+                &v_raw[..pre_elems],
+                &[COMMITTED as i64, NUM_KV_HEADS as i64, HEAD_SIZE as i64],
+                DType::BFloat16,
+            );
+            adapter
+                .update_keys_values_native(0, &k_pre, &v_pre, 0)
+                .unwrap();
+            adapter.eval_pending_pool_writes().unwrap();
+
+            adapter.record_tokens(&suffix_tokens).unwrap();
+            let (k_suf, k_suf_h) = to_io_array_and_host(
+                &k_raw[pre_elems..],
+                &[PREFILL_ROWS as i64, NUM_KV_HEADS as i64, HEAD_SIZE as i64],
+                DType::BFloat16,
+            );
+            let (v_suf, v_suf_h) = to_io_array_and_host(
+                &v_raw[pre_elems..],
+                &[PREFILL_ROWS as i64, NUM_KV_HEADS as i64, HEAD_SIZE as i64],
+                DType::BFloat16,
+            );
+            adapter
+                .update_keys_values_native(0, &k_suf, &v_suf, COMMITTED)
+                .unwrap();
+            let (q_arr, q_host) = to_io_array_and_host(
+                &q_raw,
+                &[PREFILL_ROWS as i64, NUM_Q_HEADS as i64, HEAD_SIZE as i64],
+                DType::BFloat16,
+            );
+            let mut k_all = k_pre_h;
+            k_all.extend_from_slice(&k_suf_h);
+            let mut v_all = v_pre_h;
+            v_all.extend_from_slice(&v_suf_h);
+            (adapter, q_arr, q_host, k_all, v_all)
+        };
+
+        let (mut full_adapter, q_full, q_full_h, k_full, v_full) = make_populated(0, 7700);
+        let (mut swa_adapter, q_swa, q_swa_h, k_swa, v_swa) = make_populated(WINDOW, 7800);
+        assert!(full_adapter.paged_prefill_attention_supported());
+        assert!(swa_adapter.paged_prefill_attention_supported());
+
+        // Simulate a stale metallib lacking `paged_prefill_attention_swa_abi_v1`.
+        let _reset = ResetForceNoSwa;
+        unsafe { mlx_paged_prefill_test_set_force_no_swa(true) };
+
+        assert!(
+            full_adapter.paged_prefill_attention_supported(),
+            "sliding_window == 0 adapter must stay supported on Metal without SWA ABI"
+        );
+        assert!(
+            !swa_adapter.paged_prefill_attention_supported(),
+            "sliding_window > 0 adapter must report unsupported without SWA ABI"
+        );
+
+        let scale = 1.0f32 / (HEAD_SIZE as f32).sqrt();
+        let group = NUM_Q_HEADS / NUM_KV_HEADS;
+
+        // Full-attention adapter MUST still take the Metal MPP paged-prefill path.
+        let out_full = full_adapter
+            .paged_prefill_attention(0, &q_full, COMMITTED, Pass::Prefill, scale)
+            .expect("full-attention Metal paged prefill must succeed under force_no_swa");
+        let got_full = read_f32(&out_full);
+        let full_launches = full_adapter.tile_query_launches();
+        assert_eq!(
+            full_launches[0] + full_launches[1],
+            1,
+            "full-attention adapter must dispatch Metal MPP prefill, not portable fallback"
+        );
+        assert!(
+            full_adapter.portable_prefill_launches.is_empty(),
+            "full-attention adapter must not use portable fallback under force_no_swa"
+        );
+        let mut expected_full = Vec::with_capacity(PREFILL_ROWS as usize * NUM_Q_HEADS * HEAD_SIZE);
+        for r in 0..PREFILL_ROWS as usize {
+            let causal_end = COMMITTED as usize + r + 1;
+            for h in 0..NUM_Q_HEADS {
+                let base = (r * NUM_Q_HEADS + h) * HEAD_SIZE;
+                expected_full.extend(reference_attention_row(
+                    &q_full_h[base..base + HEAD_SIZE],
+                    &k_full,
+                    &v_full,
+                    h / group,
+                    NUM_KV_HEADS,
+                    HEAD_SIZE,
+                    0,
+                    causal_end,
+                    scale,
+                    0.0,
+                ));
+            }
+        }
+        assert_close(
+            "full_adapter under force_no_swa",
+            &got_full,
+            &expected_full,
+            5.0e-3,
+        );
+
+        // SWA adapter MUST fall back cleanly to portable varlen and match the windowed reference.
+        let out_swa = swa_adapter
+            .paged_prefill_attention(0, &q_swa, COMMITTED, Pass::Prefill, scale)
+            .expect("SWA adapter must fall back cleanly to portable varlen under force_no_swa");
+        let got_swa = read_f32(&out_swa);
+        let swa_launches = swa_adapter.tile_query_launches();
+        assert_eq!(
+            swa_launches,
+            [0, 0],
+            "SWA adapter must not dispatch Metal MPP prefill under force_no_swa"
+        );
+        assert!(
+            !swa_adapter.portable_prefill_launches.is_empty(),
+            "SWA adapter must take portable varlen fallback under force_no_swa"
+        );
+        let mut expected_swa = Vec::with_capacity(PREFILL_ROWS as usize * NUM_Q_HEADS * HEAD_SIZE);
+        for r in 0..PREFILL_ROWS as usize {
+            let causal_end = COMMITTED as usize + r + 1;
+            let start = causal_end.saturating_sub(WINDOW as usize);
+            for h in 0..NUM_Q_HEADS {
+                let base = (r * NUM_Q_HEADS + h) * HEAD_SIZE;
+                expected_swa.extend(reference_attention_row(
+                    &q_swa_h[base..base + HEAD_SIZE],
+                    &k_swa,
+                    &v_swa,
+                    h / group,
+                    NUM_KV_HEADS,
+                    HEAD_SIZE,
+                    start,
+                    causal_end,
+                    scale,
+                    0.0,
+                ));
+            }
+        }
+        assert_close(
+            "swa_adapter portable fallback under force_no_swa",
+            &got_swa,
+            &expected_swa,
+            5.0e-3,
+        );
+    }
+
     #[test]
     fn gpu_paged_index_store_and_query_codes_parity() {
         if !gpu_available() {

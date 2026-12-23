@@ -29,12 +29,15 @@ bool available() {
 bool supported(const std::vector<array>& a) {
   if (a.size() != 3 && a.size() != 4) return false;
   if (a[0].ndim() != 4 || a[1].ndim() != 4) return false;
-  int hq = a[0].shape(1);
-  int hk = a[1].shape(1);
-  if (a[0].shape(0) != 1 || hq <= 0 || (hq % 4) != 0 ||
-      a[0].shape(2) != 8 || a[0].shape(3) != 128 ||
+  const int hq = a[0].shape(1);
+  const int hk = a[1].shape(1);
+  const int q_rows = a[0].shape(2);
+  if (q_rows != 8 && q_rows != 16) return false;
+  const int heads_per_group = 32 / q_rows;
+  if (a[0].shape(0) != 1 || hq <= 0 || (hq % heads_per_group) != 0 ||
+      a[0].shape(3) != 128 ||
       a[1].shape(0) != 1 || hk <= 0 || (hq % hk) != 0 ||
-      ((hq / hk) % 4) != 0 || a[1].shape(2) < 8 ||
+      ((hq / hk) % heads_per_group) != 0 || a[1].shape(2) < q_rows ||
       a[1].shape(2) > 2112 || a[1].shape(3) != 128 || a[2].shape() != a[1].shape())
     return false;
   // MPP operands retain 16-byte row/base alignment. Arbitrary element-offset
@@ -45,10 +48,10 @@ bool supported(const std::vector<array>& a) {
         a[i].offset() % 16 || a[i].strides(1) % 8 || a[i].strides(2) % 8)
       return false;
   }
-  if (a[0].strides(1) != 8 * a[0].strides(2)) return false;
+  if (a[0].strides(1) != q_rows * a[0].strides(2)) return false;
   if (a.size() == 4 && (a[3].dtype() != bool_ ||
-      (a[3].shape() != Shape{1, 1, 8, a[1].shape(2)} &&
-       a[3].shape() != Shape{8, a[1].shape(2)}))) return false;
+      (a[3].shape() != Shape{1, 1, q_rows, a[1].shape(2)} &&
+       a[3].shape() != Shape{q_rows, a[1].shape(2)}))) return false;
   return true;
 }
 
@@ -64,7 +67,7 @@ class DraftAttention : public fast::Custom {
     return scale_ == rhs.scale_ && has_mask_ == rhs.has_mask_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& a) override {
-    return {{1, 8, a[0].shape(1), 128}};
+    return {{1, a[0].shape(2), a[0].shape(1), 128}};
   }
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("DFlash2 tensor-op attention requires Metal");
@@ -78,12 +81,13 @@ class DraftAttention : public fast::Custom {
     auto& enc = metal::get_command_encoder(s);
     auto& out = outputs[0];
     out.set_data(allocator::malloc(out.nbytes()));
+    const int q_rows = a[0].shape(2);
+    const unsigned heads_per_group = static_cast<unsigned>(32 / q_rows);
     const unsigned num_heads = static_cast<unsigned>(a[0].shape(1));
     const unsigned num_kv_heads = static_cast<unsigned>(a[1].shape(1));
-    const unsigned num_q_groups = num_heads / 4;
-    const unsigned q_groups_per_kv = (num_heads / num_kv_heads) / 4;
-    // Four splits x num_q_groups (4 query heads per group). Unlike vector SDPA's
-    // large split grid, every partial remains FP32 (0.51 MiB for 32Q, 0.25 MiB for 16Q).
+    const unsigned num_q_groups = num_heads / heads_per_group;
+    const unsigned q_groups_per_kv = (num_heads / num_kv_heads) / heads_per_group;
+    // Four splits x num_q_groups (4 query heads per group for Q=8, 2 for Q=16).
     array partials({static_cast<int>(num_q_groups), 4, 32 * 128 + 2 * 32}, float32, nullptr, {});
     partials.set_data(allocator::malloc(partials.nbytes()));
     enc.add_temporary(partials);
@@ -108,15 +112,19 @@ class DraftAttention : public fast::Custom {
     p.num_heads = num_heads;
     p.q_groups_per_kv = q_groups_per_kv;
     p.reserved = 0;
+    const char* split_name =
+        q_rows == 16 ? "dflash2_attention_split_r16" : "dflash2_attention_split";
+    const char* reduce_name =
+        q_rows == 16 ? "dflash2_attention_reduce_r16" : "dflash2_attention_reduce";
     enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
-        device, "dflash2_attention", "split", "dflash2_attention_split"));
+        device, "dflash2_attention", "split", split_name));
     for (unsigned i = 0; i < 3; ++i) enc.set_input_array(a[i], i);
     enc.set_input_array(mask, 3);
     enc.set_output_array(partials, 4);
     enc.set_bytes(p, 5);
     enc.dispatch_threadgroups(MTL::Size(num_q_groups, 4, 1), MTL::Size(256, 1, 1));
     enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
-        device, "dflash2_attention", "reduce", "dflash2_attention_reduce"));
+        device, "dflash2_attention", "reduce", reduce_name));
     enc.set_input_array(partials, 0);
     enc.set_output_array(out, 1);
     enc.set_bytes(p, 2);
@@ -166,14 +174,17 @@ bool supported_batched(const std::vector<array>& a, uint32_t num_lanes, uint8_t 
   if (a.size() != 1u + 2u * num_lanes + mask_count) return false;
   const auto& q = a[0];
   if (q.ndim() != 4 || q.shape(0) != static_cast<int>(num_lanes) ||
-      q.shape(2) != 8 || q.shape(3) != 128)
+      q.shape(3) != 128)
     return false;
+  const int q_rows = q.shape(2);
+  if (q_rows != 8 && q_rows != 16) return false;
+  const int heads_per_group = 32 / q_rows;
   const int hq = q.shape(1);
-  if (hq <= 0 || (hq % 4) != 0) return false;
+  if (hq <= 0 || (hq % heads_per_group) != 0) return false;
   if (q.dtype() != bfloat16 || q.strides(3) != 1 ||
       q.strides(2) < 128 || q.strides(2) > std::numeric_limits<int>::max() ||
       q.offset() % 16 || q.strides(1) % 8 || q.strides(2) % 8 ||
-      q.strides(1) != 8 * q.strides(2))
+      q.strides(1) != q_rows * q.strides(2))
     return false;
   if (num_lanes > 1u && (q.strides(0) % 8 != 0)) return false;
 
@@ -187,11 +198,11 @@ bool supported_batched(const std::vector<array>& a, uint32_t num_lanes, uint8_t 
     const int hk = k.shape(1);
     if (b == 0) {
       hk0 = hk;
-      if (hk0 <= 0 || (hq % hk0) != 0 || ((hq / hk0) % 4) != 0) return false;
+      if (hk0 <= 0 || (hq % hk0) != 0 || ((hq / hk0) % heads_per_group) != 0) return false;
     } else if (hk != hk0) {
       return false;
     }
-    if (k.shape(2) < 8 || k.shape(2) > 2112 || k.shape(3) != 128) return false;
+    if (k.shape(2) < q_rows || k.shape(2) > 2112 || k.shape(3) != 128) return false;
     for (const array* kv : {&k, &v}) {
       if (kv->dtype() != bfloat16 || kv->strides(3) != 1 ||
           kv->strides(2) < 128 || kv->strides(2) > std::numeric_limits<int>::max() ||
@@ -201,8 +212,8 @@ bool supported_batched(const std::vector<array>& a, uint32_t num_lanes, uint8_t 
     if ((mask_bitmask >> b) & 1u) {
       const auto& m = a[mask_idx++];
       if (m.dtype() != bool_ ||
-          (m.shape() != Shape{1, 1, 8, k.shape(2)} &&
-           m.shape() != Shape{8, k.shape(2)}))
+          (m.shape() != Shape{1, 1, q_rows, k.shape(2)} &&
+           m.shape() != Shape{q_rows, k.shape(2)}))
         return false;
     }
   }
@@ -223,7 +234,7 @@ class DraftAttentionBatched : public fast::Custom {
         mask_bitmask_ == rhs.mask_bitmask_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& a) override {
-    return {{static_cast<int>(num_lanes_), 8, a[0].shape(1), 128}};
+    return {{static_cast<int>(num_lanes_), a[0].shape(2), a[0].shape(1), 128}};
   }
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("DFlash2 batched tensor-op attention requires Metal");
@@ -237,10 +248,12 @@ class DraftAttentionBatched : public fast::Custom {
     auto& enc = metal::get_command_encoder(s);
     auto& out = outputs[0];
     out.set_data(allocator::malloc(out.nbytes()));
+    const int q_rows = a[0].shape(2);
+    const unsigned heads_per_group = static_cast<unsigned>(32 / q_rows);
     const unsigned num_heads = static_cast<unsigned>(a[0].shape(1));
     const unsigned num_kv_heads = static_cast<unsigned>(a[1].shape(1));
-    const unsigned num_q_groups = num_heads / 4;
-    const unsigned q_groups_per_kv = (num_heads / num_kv_heads) / 4;
+    const unsigned num_q_groups = num_heads / heads_per_group;
+    const unsigned q_groups_per_kv = (num_heads / num_kv_heads) / heads_per_group;
 
     array partials(
         {static_cast<int>(num_lanes_), static_cast<int>(num_q_groups), 4, 32 * 128 + 2 * 32},
@@ -288,8 +301,12 @@ class DraftAttentionBatched : public fast::Custom {
       mask_bound.push_back(a[0]);
     }
 
+    const char* split_name =
+        q_rows == 16 ? "dflash2_attention_split_batched_r16" : "dflash2_attention_split_batched";
+    const char* reduce_name =
+        q_rows == 16 ? "dflash2_attention_reduce_batched_r16" : "dflash2_attention_reduce_batched";
     enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
-        device, "dflash2_attention", "split_batched", "dflash2_attention_split_batched"));
+        device, "dflash2_attention", "split_batched", split_name));
     enc.set_input_array(a[0], 0);
     for (uint32_t b = 0; b < 8u; ++b) {
       enc.set_input_array(a[1u + (b < num_lanes_ ? b : 0u)], 1 + static_cast<int>(b));
@@ -305,7 +322,7 @@ class DraftAttentionBatched : public fast::Custom {
     enc.dispatch_threadgroups(MTL::Size(num_q_groups, 4, num_lanes_), MTL::Size(256, 1, 1));
 
     enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
-        device, "dflash2_attention", "reduce_batched", "dflash2_attention_reduce_batched"));
+        device, "dflash2_attention", "reduce_batched", reduce_name));
     enc.set_input_array(partials, 0);
     enc.set_output_array(out, 1);
     enc.set_bytes(bp, 2);
@@ -338,7 +355,8 @@ extern "C" int mlx_dflash2_attention_with_policy(mlx_array* queries, mlx_array* 
     if (mask) a.push_back(*reinterpret_cast<array*>(mask));
     if (!dflash2_attention::supported(a)) return 0;
     const int hq = a[0].shape(1);
-    auto result = array(Shape{1, 8, hq, 128}, bfloat16,
+    const int q_rows = a[0].shape(2);
+    auto result = array(Shape{1, q_rows, hq, 128}, bfloat16,
         std::make_shared<dflash2_attention::DraftAttention>(to_stream(Device::gpu), scale, mask != nullptr),
         std::move(a));
     // Reduce writes token-major storage so the shared Rust BHQD -> BQHD
@@ -401,8 +419,9 @@ extern "C" int mlx_dflash2_attention_batched_with_policy(
     }
     if (!dflash2_attention::supported_batched(a, n, mask_bitmask)) return 0;
     const int hq = a[0].shape(1);
+    const int q_rows = a[0].shape(2);
     auto result = array(
-        Shape{num_lanes, 8, hq, 128}, bfloat16,
+        Shape{num_lanes, q_rows, hq, 128}, bfloat16,
         std::make_shared<dflash2_attention::DraftAttentionBatched>(
             to_stream(Device::gpu), scale, n, mask_bitmask),
         std::move(a));

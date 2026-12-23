@@ -1,10 +1,25 @@
 #include "mlx_common.h"
 
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
+#include <string>
+#include <typeinfo>
 #include <utility>
+#include <vector>
 
 #ifdef MLX_NODE_METAL_ENABLED
+#include "mlx/allocator.h"
+#include "mlx/backend/metal/device.h"
+#include "mlx/fast_primitives.h"
+#include "mlx/transforms_impl.h"
+#include "mlx_metal_helpers.h"
+
 namespace {
 
 #include "metal/common/snake_beta.metal.inc"
@@ -21,7 +36,7 @@ const char* kCausalIm2colBody =
 #include "metal/common/causal_im2col.metal.inc"
     ;
 
-const char* kSwigluStackedBody =
+const char* kSwigluStackedSource =
 #include "metal/common/swiglu_stacked.metal.inc"
     ;
 
@@ -31,6 +46,10 @@ const char* kAddScaledBiasRmsNormBody =
 
 const char* kStackedGateBiasBody =
 #include "metal/common/stacked_gate_bias.metal.inc"
+    ;
+
+const char* kPostNormAddPreNormSource =
+#include "metal/common/post_norm_add_pre_norm.metal.inc"
     ;
 
 bool metal_gpu_active() {
@@ -140,23 +159,6 @@ mlx::core::fast::CustomKernelFunction& causal_im2col_kernel() {
   return kernel.value();
 }
 
-mlx::core::fast::CustomKernelFunction& swiglu_stacked_kernel() {
-  static std::mutex mtx;
-  static std::optional<mlx::core::fast::CustomKernelFunction> kernel;
-  std::lock_guard<std::mutex> lock(mtx);
-  if (!kernel.has_value()) {
-    kernel = mlx::core::fast::metal_kernel(
-        "mlx_node_swiglu_stacked",
-        {"gate_up", "inter", "rows"},
-        {"out"},
-        kSwigluStackedBody,
-        "",
-        /*ensure_row_contiguous=*/true,
-        /*atomic_outputs=*/false);
-  }
-  return kernel.value();
-}
-
 mlx::core::fast::CustomKernelFunction& add_scaled_bias_rmsnorm_kernel() {
   static std::mutex mtx;
   static std::optional<mlx::core::fast::CustomKernelFunction> kernel;
@@ -195,6 +197,499 @@ bool is_supported_float_dtype(mlx::core::Dtype dt) {
   return dt == mlx::core::float32 || dt == mlx::core::bfloat16 ||
       dt == mlx::core::float16;
 }
+
+uint8_t float_dtype_slot(mlx::core::Dtype dt) {
+  if (dt == mlx::core::bfloat16) return 0u;
+  if (dt == mlx::core::float16) return 1u;
+  return 2u;
+}
+
+uint32_t f32_bits(float v) {
+  uint32_t bits = 0u;
+  std::memcpy(&bits, &v, sizeof(bits));
+  return bits;
+}
+
+struct FusedPipeEntry {
+  MTL::ComputePipelineState* pipe = nullptr;
+  uint32_t max_tg_threads = 0u;
+  uint32_t simd_width = 0u;
+  bool initialized = false;
+};
+
+// ============================================================================
+// Native MLX Custom Primitive: FusedSwigluStacked
+// ============================================================================
+
+struct SwigluStackedParams {
+  uint64_t rows;
+  uint32_t inter;
+  uint32_t _pad0;
+};
+static_assert(
+    sizeof(SwigluStackedParams) == 16,
+    "SwigluStackedParams ABI mismatch");
+
+enum class SwigluStackedKernel : uint8_t {
+  Vec8Bf16 = 0,
+  Vec8F16,
+  Vec8F32,
+  Vec4Bf16,
+  Vec4F16,
+  Vec4F32,
+  ScalarBf16,
+  ScalarF16,
+  ScalarF32,
+  Count,
+};
+
+const char* swiglu_stacked_symbol(SwigluStackedKernel k) {
+  switch (k) {
+    case SwigluStackedKernel::Vec8Bf16:
+      return "mlx_node_swiglu_stacked_vec8_bf16";
+    case SwigluStackedKernel::Vec8F16:
+      return "mlx_node_swiglu_stacked_vec8_f16";
+    case SwigluStackedKernel::Vec8F32:
+      return "mlx_node_swiglu_stacked_vec8_f32";
+    case SwigluStackedKernel::Vec4Bf16:
+      return "mlx_node_swiglu_stacked_vec4_bf16";
+    case SwigluStackedKernel::Vec4F16:
+      return "mlx_node_swiglu_stacked_vec4_f16";
+    case SwigluStackedKernel::Vec4F32:
+      return "mlx_node_swiglu_stacked_vec4_f32";
+    case SwigluStackedKernel::ScalarBf16:
+      return "mlx_node_swiglu_stacked_scalar_bf16";
+    case SwigluStackedKernel::ScalarF16:
+      return "mlx_node_swiglu_stacked_scalar_f16";
+    case SwigluStackedKernel::ScalarF32:
+      return "mlx_node_swiglu_stacked_scalar_f32";
+    case SwigluStackedKernel::Count:
+      break;
+  }
+  return "";
+}
+
+SwigluStackedKernel swiglu_kernel_with_dtype(
+    SwigluStackedKernel bf16_base,
+    mlx::core::Dtype dt) {
+  return static_cast<SwigluStackedKernel>(
+      static_cast<uint8_t>(bf16_base) + float_dtype_slot(dt));
+}
+
+const FusedPipeEntry& try_get_swiglu_pipe_entry(
+    mlx::core::metal::Device& d,
+    SwigluStackedKernel k) {
+  static constexpr size_t kCount =
+      static_cast<size_t>(SwigluStackedKernel::Count);
+  thread_local const void* cached_dev = nullptr;
+  thread_local std::array<FusedPipeEntry, kCount> cache{};
+  const void* cur_dev = static_cast<const void*>(d.mtl_device());
+  if (cached_dev != cur_dev) {
+    cache = {};
+    cached_dev = cur_dev;
+  }
+  auto& entry = cache[static_cast<size_t>(k)];
+  if (!entry.initialized) {
+    MTL::ComputePipelineState* pipe = nullptr;
+    try {
+      auto* lib = d.get_library("mlx_node_swiglu_stacked_v1", [] {
+        return std::string(kSwigluStackedSource);
+      });
+      pipe = d.get_kernel(swiglu_stacked_symbol(k), lib);
+    } catch (const std::exception&) {
+      pipe = nullptr;
+    }
+    entry.pipe = pipe;
+    if (pipe) {
+      entry.max_tg_threads =
+          static_cast<uint32_t>(pipe->maxTotalThreadsPerThreadgroup());
+      entry.simd_width = static_cast<uint32_t>(pipe->threadExecutionWidth());
+    }
+    entry.initialized = true;
+  }
+  return entry;
+}
+
+const FusedPipeEntry* select_swiglu_pipe(
+    mlx::core::metal::Device& d,
+    mlx::core::Dtype dt,
+    uint32_t inter,
+    uint32_t& out_vec_width) {
+  SwigluStackedKernel base = SwigluStackedKernel::ScalarBf16;
+  uint32_t vec_width = 1u;
+  if ((inter % 8u) == 0u) {
+    base = SwigluStackedKernel::Vec8Bf16;
+    vec_width = 8u;
+  } else if ((inter % 4u) == 0u) {
+    base = SwigluStackedKernel::Vec4Bf16;
+    vec_width = 4u;
+  }
+  const auto& entry =
+      try_get_swiglu_pipe_entry(d, swiglu_kernel_with_dtype(base, dt));
+  if (!entry.pipe || entry.max_tg_threads < 32u) {
+    return nullptr;
+  }
+  out_vec_width = vec_width;
+  return &entry;
+}
+
+class FusedSwigluStacked final : public mlx::core::fast::Custom {
+ public:
+  explicit FusedSwigluStacked(mlx::core::Stream s)
+      : Custom(
+            s,
+            [](std::vector<mlx::core::array> in)
+                -> std::vector<mlx::core::array> {
+              using namespace mlx::core;
+              const auto& gu = in[0];
+              const int64_t inter = gu.shape(-1) / 2;
+              Shape start_g(gu.ndim(), 0);
+              Shape end_g = gu.shape();
+              end_g.back() = static_cast<ShapeElem>(inter);
+              Shape start_u(gu.ndim(), 0);
+              start_u.back() = static_cast<ShapeElem>(inter);
+              Shape end_u = gu.shape();
+              auto g = slice(gu, start_g, end_g);
+              auto u = slice(gu, start_u, end_u);
+              return {multiply(multiply(sigmoid(g), g), u)};
+            }) {}
+
+  DEFINE_NAME(FusedSwigluStacked)
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    return typeid(*this) == typeid(other);
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    auto out_shape = inputs[0].shape();
+    out_shape.back() = out_shape.back() / 2;
+    return {std::move(out_shape)};
+  }
+
+  void eval_cpu(
+      const std::vector<mlx::core::array>&,
+      std::vector<mlx::core::array>&) override {
+    throw std::runtime_error("[FusedSwigluStacked] Metal only.");
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    using namespace mlx::core;
+
+    auto& s = stream();
+    auto& d = metal::device(s.device);
+    auto& enc = metal::get_command_encoder(s);
+
+    std::vector<array> scratch;
+    const auto& bound =
+        metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
+
+    auto& out = outputs[0];
+    out.set_data(allocator::malloc(out.nbytes()));
+    if (out.size() == 0) {
+      return;
+    }
+
+    const Dtype dt = bound[0].dtype();
+    const uint32_t last_dim = static_cast<uint32_t>(bound[0].shape(-1));
+    const uint32_t inter = last_dim >> 1u;
+    const uint64_t rows = bound[0].size() / static_cast<uint64_t>(last_dim);
+
+    uint32_t vec_width = 1u;
+    const FusedPipeEntry* chosen = select_swiglu_pipe(d, dt, inter, vec_width);
+    if (!chosen) {
+      throw std::runtime_error("[FusedSwigluStacked] Pipeline unavailable.");
+    }
+
+    const uint32_t width = inter / vec_width;
+    const uint32_t max_tg =
+        std::min<uint32_t>(256u, chosen->max_tg_threads & ~31u);
+    const uint32_t aligned_width = ((width + 31u) / 32u) * 32u;
+    uint32_t tg_x = (rows == 1u)
+        ? std::min<uint32_t>(max_tg, std::min<uint32_t>(64u, aligned_width))
+        : std::min<uint32_t>(max_tg, aligned_width);
+    if (tg_x < 32u) {
+      tg_x = 32u;
+    }
+    const uint32_t tg_y = (rows > 1u && tg_x < max_tg)
+        ? std::max<uint32_t>(
+              1u,
+              std::min<uint32_t>(
+                  static_cast<uint32_t>(std::min<uint64_t>(rows, 65535ull)),
+                  max_tg / tg_x))
+        : 1u;
+    const size_t grid_x = static_cast<size_t>((width + tg_x - 1u) / tg_x);
+    const size_t grid_y = static_cast<size_t>(
+        std::min<uint64_t>((rows + tg_y - 1u) / tg_y, 65535ull));
+
+    const SwigluStackedParams params{rows, inter, 0u};
+
+    enc.set_compute_pipeline_state(chosen->pipe);
+    enc.set_input_array(bound[0], 0);
+    enc.set_output_array(out, 1);
+    enc.set_bytes(params, 2);
+    enc.dispatch_threadgroups(
+        MTL::Size(grid_x, grid_y, 1u), MTL::Size(tg_x, tg_y, 1u));
+  }
+};
+
+// ============================================================================
+// Native MLX Custom Primitive: FusedPostNormAddPreNorm
+// ============================================================================
+
+struct PostNormAddPreNormParams {
+  uint32_t rows;
+  uint32_t axis;
+  float eps_post;
+  float eps_pre;
+};
+static_assert(
+    sizeof(PostNormAddPreNormParams) == 16,
+    "PostNormAddPreNormParams ABI mismatch");
+
+enum class PostNormKernel : uint8_t {
+  Vec8RegBf16 = 0,
+  Vec8RegF16,
+  Vec8RegF32,
+  Vec4RegBf16,
+  Vec4RegF16,
+  Vec4RegF32,
+  Vec4LoopBf16,
+  Vec4LoopF16,
+  Vec4LoopF32,
+  ScalarBf16,
+  ScalarF16,
+  ScalarF32,
+  Count,
+};
+
+const char* post_norm_symbol(PostNormKernel k) {
+  switch (k) {
+    case PostNormKernel::Vec8RegBf16:
+      return "mlx_node_post_norm_add_pre_norm_vec8_reg_bf16";
+    case PostNormKernel::Vec8RegF16:
+      return "mlx_node_post_norm_add_pre_norm_vec8_reg_f16";
+    case PostNormKernel::Vec8RegF32:
+      return "mlx_node_post_norm_add_pre_norm_vec8_reg_f32";
+    case PostNormKernel::Vec4RegBf16:
+      return "mlx_node_post_norm_add_pre_norm_vec4_reg_bf16";
+    case PostNormKernel::Vec4RegF16:
+      return "mlx_node_post_norm_add_pre_norm_vec4_reg_f16";
+    case PostNormKernel::Vec4RegF32:
+      return "mlx_node_post_norm_add_pre_norm_vec4_reg_f32";
+    case PostNormKernel::Vec4LoopBf16:
+      return "mlx_node_post_norm_add_pre_norm_vec4_loop_bf16";
+    case PostNormKernel::Vec4LoopF16:
+      return "mlx_node_post_norm_add_pre_norm_vec4_loop_f16";
+    case PostNormKernel::Vec4LoopF32:
+      return "mlx_node_post_norm_add_pre_norm_vec4_loop_f32";
+    case PostNormKernel::ScalarBf16:
+      return "mlx_node_post_norm_add_pre_norm_scalar_bf16";
+    case PostNormKernel::ScalarF16:
+      return "mlx_node_post_norm_add_pre_norm_scalar_f16";
+    case PostNormKernel::ScalarF32:
+      return "mlx_node_post_norm_add_pre_norm_scalar_f32";
+    case PostNormKernel::Count:
+      break;
+  }
+  return "";
+}
+
+PostNormKernel post_norm_kernel_with_dtype(
+    PostNormKernel bf16_base,
+    mlx::core::Dtype dt) {
+  return static_cast<PostNormKernel>(
+      static_cast<uint8_t>(bf16_base) + float_dtype_slot(dt));
+}
+
+const FusedPipeEntry& try_get_post_norm_pipe_entry(
+    mlx::core::metal::Device& d,
+    PostNormKernel k) {
+  static constexpr size_t kCount = static_cast<size_t>(PostNormKernel::Count);
+  thread_local const void* cached_dev = nullptr;
+  thread_local std::array<FusedPipeEntry, kCount> cache{};
+  const void* cur_dev = static_cast<const void*>(d.mtl_device());
+  if (cached_dev != cur_dev) {
+    cache = {};
+    cached_dev = cur_dev;
+  }
+  auto& entry = cache[static_cast<size_t>(k)];
+  if (!entry.initialized) {
+    MTL::ComputePipelineState* pipe = nullptr;
+    try {
+      auto* lib = d.get_library("mlx_node_post_norm_add_pre_norm_v1", [] {
+        return std::string(kPostNormAddPreNormSource);
+      });
+      pipe = d.get_kernel(post_norm_symbol(k), lib);
+    } catch (const std::exception&) {
+      pipe = nullptr;
+    }
+    entry.pipe = pipe;
+    if (pipe) {
+      entry.max_tg_threads =
+          static_cast<uint32_t>(pipe->maxTotalThreadsPerThreadgroup());
+      entry.simd_width = static_cast<uint32_t>(pipe->threadExecutionWidth());
+    }
+    entry.initialized = true;
+  }
+  return entry;
+}
+
+inline bool post_norm_pipe_ok(
+    const FusedPipeEntry& entry,
+    uint32_t min_tg_threads) {
+  return entry.pipe != nullptr && entry.simd_width == 32u &&
+      entry.max_tg_threads >= min_tg_threads;
+}
+
+const FusedPipeEntry* select_post_norm_pipe(
+    mlx::core::metal::Device& d,
+    mlx::core::Dtype dt,
+    uint32_t axis,
+    uint32_t& out_lsize) {
+  if ((axis % 8u) == 0u && axis <= 8192u) {
+    const uint32_t axis8 = axis >> 3u;
+    const uint32_t want_lsize = ((axis8 + 31u) / 32u) * 32u;
+    const auto& entry = try_get_post_norm_pipe_entry(
+        d, post_norm_kernel_with_dtype(PostNormKernel::Vec8RegBf16, dt));
+    if (post_norm_pipe_ok(entry, want_lsize)) {
+      out_lsize = want_lsize;
+      return &entry;
+    }
+  }
+  if ((axis % 4u) == 0u && axis <= 8192u) {
+    const uint32_t axis4 = axis >> 2u;
+    const uint32_t min_threads = (axis4 <= 1024u) ? axis4 : ((axis4 + 1u) >> 1u);
+    const uint32_t want_lsize = ((min_threads + 31u) / 32u) * 32u;
+    const auto& entry = try_get_post_norm_pipe_entry(
+        d, post_norm_kernel_with_dtype(PostNormKernel::Vec4RegBf16, dt));
+    if (post_norm_pipe_ok(entry, want_lsize)) {
+      out_lsize = want_lsize;
+      return &entry;
+    }
+  }
+  if ((axis % 4u) == 0u) {
+    const auto& entry = try_get_post_norm_pipe_entry(
+        d, post_norm_kernel_with_dtype(PostNormKernel::Vec4LoopBf16, dt));
+    if (post_norm_pipe_ok(entry, 32u)) {
+      const uint32_t max_sgs =
+          std::min<uint32_t>(32u, entry.max_tg_threads / 32u);
+      const uint32_t axis4 = axis >> 2u;
+      const uint32_t want_sgs = std::max<uint32_t>(
+          1u, std::min<uint32_t>(max_sgs, (axis4 + 31u) / 32u));
+      out_lsize = want_sgs * 32u;
+      return &entry;
+    }
+  }
+  const auto& scalar_entry = try_get_post_norm_pipe_entry(
+      d, post_norm_kernel_with_dtype(PostNormKernel::ScalarBf16, dt));
+  if (!post_norm_pipe_ok(scalar_entry, 32u)) {
+    return nullptr;
+  }
+  const uint32_t max_sgs =
+      std::min<uint32_t>(32u, scalar_entry.max_tg_threads / 32u);
+  const uint32_t want_sgs =
+      std::max<uint32_t>(1u, std::min<uint32_t>(max_sgs, (axis + 31u) / 32u));
+  out_lsize = want_sgs * 32u;
+  return &scalar_entry;
+}
+
+class FusedPostNormAddPreNorm final : public mlx::core::fast::Custom {
+ public:
+  FusedPostNormAddPreNorm(mlx::core::Stream s, float eps_post, float eps_pre)
+      : Custom(
+            s,
+            [eps_post, eps_pre](std::vector<mlx::core::array> in)
+                -> std::vector<mlx::core::array> {
+              using namespace mlx::core;
+              auto post = fast::rms_norm(in[1], in[2], eps_post);
+              auto h = add(in[0], post);
+              auto normed = fast::rms_norm(h, in[3], eps_pre);
+              return {std::move(h), std::move(normed)};
+            }),
+        eps_post_(eps_post),
+        eps_pre_(eps_pre) {}
+
+  DEFINE_NAME(FusedPostNormAddPreNorm)
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    if (typeid(*this) != typeid(other)) return false;
+    const auto& rhs = static_cast<const FusedPostNormAddPreNorm&>(other);
+    return f32_bits(eps_post_) == f32_bits(rhs.eps_post_) &&
+        f32_bits(eps_pre_) == f32_bits(rhs.eps_pre_);
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    return {inputs[0].shape(), inputs[0].shape()};
+  }
+
+  void eval_cpu(
+      const std::vector<mlx::core::array>&,
+      std::vector<mlx::core::array>&) override {
+    throw std::runtime_error("[FusedPostNormAddPreNorm] Metal only.");
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    using namespace mlx::core;
+
+    auto& s = stream();
+    auto& d = metal::device(s.device);
+    auto& enc = metal::get_command_encoder(s);
+
+    std::vector<array> scratch;
+    const auto& bound =
+        metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
+
+    if (bound[0].size() == 0) {
+      for (auto& o : outputs) {
+        o.set_data(allocator::malloc(0));
+      }
+      return;
+    }
+
+    // Multi-output `array::make_arrays` retains sibling references on inputs,
+    // so allocate fresh outputs directly.
+    outputs[0].set_data(allocator::malloc(outputs[0].nbytes()));
+    outputs[1].set_data(allocator::malloc(outputs[1].nbytes()));
+
+    const Dtype dt = bound[0].dtype();
+    const uint32_t axis = static_cast<uint32_t>(bound[0].shape(-1));
+    const uint32_t rows =
+        static_cast<uint32_t>(bound[0].size() / static_cast<size_t>(axis));
+
+    uint32_t lsize = 32u;
+    const FusedPipeEntry* chosen = select_post_norm_pipe(d, dt, axis, lsize);
+    if (!chosen) {
+      throw std::runtime_error(
+          "[FusedPostNormAddPreNorm] Pipeline unavailable.");
+    }
+
+    const PostNormAddPreNormParams params{rows, axis, eps_post_, eps_pre_};
+
+    enc.set_compute_pipeline_state(chosen->pipe);
+    enc.set_input_array(bound[0], 0);
+    enc.set_input_array(bound[1], 1);
+    enc.set_input_array(bound[2], 2);
+    enc.set_input_array(bound[3], 3);
+    enc.set_output_array(outputs[0], 4);
+    enc.set_output_array(outputs[1], 5);
+    enc.set_bytes(params, 6);
+
+    const size_t grid_x =
+        static_cast<size_t>(std::min<uint32_t>(rows, 1048576u));
+    enc.dispatch_threadgroups(
+        MTL::Size(grid_x, 1u, 1u), MTL::Size(lsize, 1u, 1u));
+  }
+
+ private:
+  float eps_post_;
+  float eps_pre_;
+};
 
 }  // namespace
 #endif
@@ -521,7 +1016,7 @@ causal_im2col_metal(const mlx::core::array& input,
 std::optional<mlx::core::array> swiglu_from_stacked_metal(
     const mlx::core::array& gate_up) {
   using namespace mlx::core;
-  if (!metal_gpu_active()) {
+  if (!metal_gpu_active() || detail::in_grad_tracing()) {
     return std::nullopt;
   }
   const auto dt = gate_up.dtype();
@@ -535,22 +1030,23 @@ std::optional<mlx::core::array> swiglu_from_stacked_metal(
   }
   const int64_t inter64 = last_dim / 2;
   const uint64_t rows64 = gate_up.size() / static_cast<size_t>(last_dim);
-  if (inter64 > 65535 * 256 || rows64 < 1 ||
-      rows64 > static_cast<uint64_t>(INT32_MAX)) {
+  if (inter64 > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+      rows64 < 1) {
+    return std::nullopt;
+  }
+  auto s = default_stream(Device::gpu);
+  auto& d = metal::device(s.device);
+  uint32_t vec_width = 1u;
+  if (!select_swiglu_pipe(d, dt, static_cast<uint32_t>(inter64), vec_width)) {
     return std::nullopt;
   }
   Shape out_shape = gate_up.shape();
   out_shape.back() = static_cast<ShapeElem>(inter64);
-  const int inter = static_cast<int>(inter64);
-  const int rows_grid = static_cast<int>(std::min<uint64_t>(rows64, 65535));
-  const int tg_x = std::min(256, inter);
-  const int tg_y = tg_x < 256 ? std::min(rows_grid, 256 / tg_x) : 1;
-  auto outs = swiglu_stacked_kernel()(
-      {gate_up, array(inter, int32),
-       array(static_cast<uint32_t>(rows64), uint32)},
-      {std::move(out_shape)}, {dt}, {inter, rows_grid, 1}, {tg_x, tg_y, 1},
-      {{"T", dt}}, std::nullopt, false, default_stream(Device::gpu));
-  return std::move(outs[0]);
+  return array(
+      std::move(out_shape),
+      dt,
+      std::make_shared<FusedSwigluStacked>(s),
+      {gate_up});
 }
 
 std::optional<std::pair<mlx::core::array, mlx::core::array>>
@@ -628,6 +1124,38 @@ std::optional<mlx::core::array> stacked_gate_bias_metal(
       {{"T", dt}, {"IS_SWIGLU", is_swiglu}, {"HAS_BIAS", has_bias}},
       std::nullopt, false, default_stream(Device::gpu));
   return std::move(outs[0]);
+}
+
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+fused_post_norm_add_pre_norm_metal(const mlx::core::array& x,
+                                   const mlx::core::array& delta,
+                                   const mlx::core::array& w_post,
+                                   const mlx::core::array& w_pre,
+                                   float eps_post,
+                                   float eps_pre,
+                                   int rows,
+                                   int axis) {
+  using namespace mlx::core;
+  if (!metal_gpu_active() || detail::in_grad_tracing()) {
+    return std::nullopt;
+  }
+  const auto dt = x.dtype();
+  if (!is_supported_float_dtype(dt) || rows < 1 || axis < 1) {
+    return std::nullopt;
+  }
+  auto s = default_stream(Device::gpu);
+  auto& d = metal::device(s.device);
+  uint32_t lsize = 0u;
+  if (!select_post_norm_pipe(d, dt, static_cast<uint32_t>(axis), lsize)) {
+    return std::nullopt;
+  }
+  auto prim = std::make_shared<FusedPostNormAddPreNorm>(s, eps_post, eps_pre);
+  auto outs = array::make_arrays(
+      {x.shape(), x.shape()},
+      {dt, dt},
+      std::move(prim),
+      {x, delta, w_post, w_pre});
+  return std::make_pair(std::move(outs[0]), std::move(outs[1]));
 }
 #else
 std::optional<std::pair<mlx::core::array, mlx::core::array>>
@@ -713,6 +1241,18 @@ std::optional<mlx::core::array> stacked_gate_bias_metal(
     const mlx::core::array&,
     const mlx::core::array*,
     bool) {
+  return std::nullopt;
+}
+
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+fused_post_norm_add_pre_norm_metal(const mlx::core::array&,
+                                   const mlx::core::array&,
+                                   const mlx::core::array&,
+                                   const mlx::core::array&,
+                                   float,
+                                   float,
+                                   int,
+                                   int) {
   return std::nullopt;
 }
 #endif

@@ -170,6 +170,83 @@ bool metallib_has_prefill_v2_abi(mlx::core::metal::Device& device) {
   return found;
 }
 
+namespace {
+thread_local bool g_paged_prefill_test_force_no_swa = false;
+} // namespace
+
+// Validates that the loaded `paged_attn.metallib` carries the 36-byte
+// `PagedPrefillParams` sliding-window ABI by probing for
+// `paged_prefill_attention_swa_abi_v1`. Cached per `MTL::Library*` so
+// steady-state dispatch pays one pointer check.
+bool metallib_has_prefill_swa_abi(mlx::core::metal::Device& device) {
+  if (g_paged_prefill_test_force_no_swa) {
+    return false;
+  }
+  auto* lib = get_paged_attn_library(device);
+  static std::mutex mu;
+  static MTL::Library* cached_lib = nullptr;
+  static bool cached_result = false;
+  std::lock_guard<std::mutex> lock(mu);
+  if (lib == cached_lib) {
+    return cached_result;
+  }
+  bool found = false;
+  if (lib != nullptr) {
+    auto* names = lib->functionNames();
+    if (names != nullptr) {
+      for (NS::UInteger i = 0; i < names->count(); ++i) {
+        auto* name = names->object<NS::String>(i);
+        if (name != nullptr &&
+            std::string(name->utf8String()) == "paged_prefill_attention_swa_abi_v1") {
+          found = true;
+          break;
+        }
+      }
+    }
+  }
+  cached_lib = lib;
+  cached_result = found;
+  return found;
+}
+
+// Validates that the loaded `paged_attn.metallib` carries the Muse-Glimmer 1.5
+// Round-2 ABI (fused `muse_qkv_prep_*_vllm_d128`, `muse_chunk_attention_*_g16_d128`,
+// and 40-byte `PagedPrefillParams` with `has_tree` + `tree_rows` binding).
+bool metallib_has_muse_round2_abi(mlx::core::metal::Device& device) {
+  auto* lib = get_paged_attn_library(device);
+  static std::mutex mu;
+  static MTL::Library* cached_lib = nullptr;
+  static bool cached_result = false;
+  std::lock_guard<std::mutex> lock(mu);
+  if (lib == cached_lib) {
+    return cached_result;
+  }
+  bool has_qkv_prep = false;
+  bool has_chunk_attn = false;
+  if (lib != nullptr) {
+    auto* names = lib->functionNames();
+    if (names != nullptr) {
+      for (NS::UInteger i = 0; i < names->count(); ++i) {
+        auto* name = names->object<NS::String>(i);
+        if (name != nullptr) {
+          const std::string s(name->utf8String());
+          if (s == "muse_qkv_prep_bf16_vllm_d128") {
+            has_qkv_prep = true;
+          } else if (s == "muse_chunk_attention_bf16_g16_d128") {
+            has_chunk_attn = true;
+          }
+          if (has_qkv_prep && has_chunk_attn) {
+            break;
+          }
+        }
+      }
+    }
+  }
+  cached_lib = lib;
+  cached_result = has_qkv_prep && has_chunk_attn;
+  return cached_result;
+}
+
 MTL::ComputePipelineState* get_prebuilt_kernel(
     mlx::core::metal::Device& device,
     const char* tag,
@@ -426,12 +503,17 @@ const std::string& paged_attention_grouped_kernel_name(
     GroupedPagedAttentionKind kind,
     KvDtype cache_dtype) {
   if (cache_dtype == KvDtype::Int8) {
+    static const std::string d128_int8 =
+        "paged_attention_grouped_int8_hs128_bs16_striped";
     static const std::string qwen35_int8 =
         "paged_attention_grouped_int8_hs256_bs16_striped";
-    if (kind != GroupedPagedAttentionKind::Qwen35D256) {
-      throw std::logic_error("grouped int8 paged attention is D256 only");
+    if (kind == GroupedPagedAttentionKind::D128Direct) {
+      return d128_int8;
     }
-    return qwen35_int8;
+    if (kind == GroupedPagedAttentionKind::Qwen35D256) {
+      return qwen35_int8;
+    }
+    throw std::logic_error("grouped int8 paged attention is D128/D256 only");
   }
   static const std::string qwen35 =
       "paged_attention_grouped_bfloat16_hs256_bs16_striped";
@@ -456,12 +538,17 @@ const std::string& paged_attention_grouped_reduce_kernel_name(
     GroupedPagedAttentionKind kind,
     KvDtype cache_dtype) {
   if (cache_dtype == KvDtype::Int8) {
+    static const std::string d128_int8 =
+        "paged_attention_grouped_int8_hs128_striped_reduce";
     static const std::string qwen35_int8 =
         "paged_attention_grouped_int8_hs256_striped_reduce";
-    if (kind != GroupedPagedAttentionKind::Qwen35D256) {
-      throw std::logic_error("grouped int8 paged attention is D256 only");
+    if (kind == GroupedPagedAttentionKind::D128Direct) {
+      return d128_int8;
     }
-    return qwen35_int8;
+    if (kind == GroupedPagedAttentionKind::Qwen35D256) {
+      return qwen35_int8;
+    }
+    throw std::logic_error("grouped int8 paged attention is D128/D256 only");
   }
   static const std::string qwen35 =
       "paged_attention_grouped_bfloat16_hs256_striped_reduce";
@@ -716,7 +803,8 @@ GroupedPagedAttentionKind select_grouped_paged_attention(
         : GroupedPagedAttentionKind::None;
   }
   if (route_hint == PagedAttentionRouteHint::ForceD128) {
-    return io_dtype == KvDtype::Bf16 && cache_dtype == KvDtype::Bf16 &&
+    return io_dtype == KvDtype::Bf16 &&
+        (cache_dtype == KvDtype::Bf16 || cache_dtype == KvDtype::Int8) &&
         num_seqs == 1 && grouped_d128_heads_supported(num_q_heads, num_kv_heads) &&
         head_size == 128 && block_size == 16 && query_rows == 1 &&
         max_context_len > static_cast<int>(kPartitionSize)
@@ -911,6 +999,11 @@ bool grouped_pipelines_supported(
     static const GroupedPipelineLimits qwen35_limits =
         load_grouped_pipeline_limits(device, kind, KvDtype::Bf16);
     limits_ptr = &qwen35_limits;
+  } else if (kind == GroupedPagedAttentionKind::D128Direct &&
+             cache_dtype == KvDtype::Int8) {
+    static const GroupedPipelineLimits d128_int8_limits =
+        load_grouped_pipeline_limits(device, kind, KvDtype::Int8);
+    limits_ptr = &d128_int8_limits;
   } else if (kind == GroupedPagedAttentionKind::D128Direct) {
     static const GroupedPipelineLimits d128_limits =
         load_grouped_pipeline_limits(device, kind, KvDtype::Bf16);
@@ -1252,6 +1345,50 @@ extern "C" int mlx_paged_grouped_gemma4_shape_guard_for_test(
       max_context_len);
 }
 
+namespace {
+
+// Zero-size shared-buffer alias preserving `arr.offset()` verbatim (MLX
+// computes `new_offset = itemsize * offset + arr.offset()`), Metal residency,
+// intra-encoder RAW/WAR/WAW barriers, cross-CB fences, tracing, and
+// debug-graph verification while charging 0 to `CommandEncoder::buffer_sizes_`
+// and avoiding `restore_input_budget` on repeated bindings in the same CB.
+inline mlx::core::array zero_budget_alias(const mlx::core::array& arr) {
+  mlx::core::array view(mlx::core::Shape{0}, arr.dtype(), nullptr, {});
+  view.copy_shared_buffer(
+      arr, mlx::core::Strides{1}, arr.flags(), /*data_size=*/0,
+      /*offset=*/0);
+  return view;
+}
+
+// Bind an in-place KV pool output without charging the full pool data_size()
+// to CommandEncoder::buffer_sizes_, while preserving intra-encoder
+// WAW/WAR/RAW barriers (`prev_outputs_` & `prev_inputs_`), cross-CB fences,
+// and residency. A zero-size `copy_shared_buffer` alias + `set_output_array`
+// avoids `register_output_array` revoking a `set_input_array_with_budget`
+// discount via `restore_input_budget`.
+inline void bind_inplace_pool_output(
+    mlx::core::metal::CommandEncoder& enc,
+    const mlx::core::array& pool,
+    int slot,
+    int64_t offset = 0) {
+  mlx::core::array view = zero_budget_alias(pool);
+  enc.set_output_array(view, slot, offset);
+}
+
+// Bind a persistent KV pool input with 0 CB budget charge via a zero-size
+// shared-buffer alias while preserving full Metal residency, barriers, and
+// cross-CB fences, and preventing multi-pass / compaction re-bindings in the
+// same CB from triggering `restore_input_budget` on the entire pool.
+inline void bind_pool_input_zero_budget(
+    mlx::core::metal::CommandEncoder& enc,
+    const mlx::core::array& plane,
+    int slot,
+    int64_t offset = 0) {
+  enc.set_input_array(zero_budget_alias(plane), slot, offset);
+}
+
+} // namespace
+
 // =============================================================================
 // dispatch_reshape_and_cache
 // =============================================================================
@@ -1277,23 +1414,6 @@ void dispatch_reshape_and_cache(
     // would refuse anyway.
     return;
   }
-
-  // Bind an in-place KV pool output without charging the full pool data_size()
-  // to CommandEncoder::buffer_sizes_, while preserving intra-encoder
-  // WAW/WAR/RAW barriers (`prev_outputs_` & `prev_inputs_`), cross-CB fences,
-  // and residency. A zero-size `copy_shared_buffer` alias + `set_output_array`
-  // avoids `register_output_array` revoking a `set_input_array_with_budget`
-  // discount via `restore_input_budget`.
-  auto bind_inplace_pool_output =
-      [](mlx::core::metal::CommandEncoder& enc, const mlx::core::array& pool,
-         int slot) {
-        mlx::core::array view(
-            mlx::core::Shape{0}, pool.dtype(), nullptr, {});
-        view.copy_shared_buffer(
-            pool, mlx::core::Strides{1}, pool.flags(), /*data_size=*/0,
-            /*offset=*/0);
-        enc.set_output_array(view, slot);
-      };
 
   if (kv_dtype == KvDtype::Int8) {
     const bool keys_token_major = !values_token_major && k_pool.ndim() == 4;
@@ -1409,19 +1529,31 @@ void bind_pool_planes(
   bind_pool_plane(encoder, v_scale, 7, live_blocks);
 }
 
-// Inkling2's KV pools are persistent resident allocations (pinned in
-// ResidencySets and retained per-op by `eval.cpp::retain_inputs`). Charging
-// `live_blocks` (~223 MiB per Global layer at 114k context) against MLX's
-// 50 MB `max_mb_per_buffer_` threshold forces 8 premature mid-verify command
-// buffer splits; `set_input_array_with_budget(plane, idx, 0)` preserves all
-// Metal binding, intra-encoder barriers, cross-encoder fences, tracing, and
-// debug-graph verification while charging 0 to `buffer_sizes_` (matching
-// `bind_inplace_pool_output` in `mlx_inkling2_ops.cpp`).
+// Persistent resident KV pools (pinned in ResidencySets and retained per-op by
+// `eval.cpp::retain_inputs`): charging `live_blocks` (~223 MiB per Global layer
+// at 114k context) or re-binding across multi-pass prefill / path compaction
+// against MLX's 50 MB `max_mb_per_buffer_` threshold forces premature command
+// buffer splits; a zero-size shared-buffer alias preserves all Metal binding,
+// intra-encoder barriers, cross-encoder fences, tracing, and debug-graph
+// verification while charging 0 to `buffer_sizes_` (matching
+// `bind_inplace_pool_output`).
 void bind_inkling2_pool_plane(
     mlx::core::metal::CommandEncoder& encoder,
     const mlx::core::array& plane,
     int idx) {
-  encoder.set_input_array_with_budget(plane, idx, 0);
+  bind_pool_input_zero_budget(encoder, plane, idx);
+}
+
+void bind_zero_budget_pool_planes(
+    mlx::core::metal::CommandEncoder& encoder,
+    const mlx::core::array& k_pool,
+    const mlx::core::array& v_pool,
+    const mlx::core::array& k_scale,
+    const mlx::core::array& v_scale) {
+  bind_pool_input_zero_budget(encoder, k_pool, 4);
+  bind_pool_input_zero_budget(encoder, v_pool, 5);
+  bind_pool_input_zero_budget(encoder, k_scale, 6);
+  bind_pool_input_zero_budget(encoder, v_scale, 7);
 }
 
 void bind_inkling2_pool_planes(
@@ -1430,10 +1562,7 @@ void bind_inkling2_pool_planes(
     const mlx::core::array& v_pool,
     const mlx::core::array& k_scale,
     const mlx::core::array& v_scale) {
-  bind_inkling2_pool_plane(encoder, k_pool, 4);
-  bind_inkling2_pool_plane(encoder, v_pool, 5);
-  bind_inkling2_pool_plane(encoder, k_scale, 6);
-  bind_inkling2_pool_plane(encoder, v_scale, 7);
+  bind_zero_budget_pool_planes(encoder, k_pool, v_pool, k_scale, v_scale);
 }
 
 // buffer(21) / buffer(22) of the int8 decode-family kernels: the rows' score
@@ -2728,6 +2857,7 @@ std::vector<std::string> paged_prefill_attention_kernel_names() {
   }
   names.push_back(paged_prefill_keys_token_major_split_name(false));
   names.push_back(paged_prefill_keys_token_major_split_name(true));
+  names.push_back("paged_prefill_attention_swa_abi_v1");
   return names;
 }
 
@@ -2763,12 +2893,20 @@ int64_t build_paged_prefill_attention_pipelines(mlx::core::metal::Device& device
   // Splash KernelCalibration: only Apple10 and later score INT8 queries
   // (Apple9's matrix operations share the FP32 pipe), so no other family
   // builds the q8q entries or the decode's query codes.
+  // Do NOT fail the base full-attention pipeline probe on a stale metallib
+  // lacking `paged_prefill_attention_swa_abi_v1`: sliding-window support is
+  // probed separately via `mlx_paged_prefill_swa_supported()` and validated
+  // per call when `sliding_window > 0`.
   const bool int8_queries = paged_prefill_int8_queries_supported(device);
+  const bool has_swa_abi = metallib_has_prefill_swa_abi(device);
   int64_t built = 0;
   for (const auto& name : paged_prefill_attention_kernel_names()) {
     if (!int8_queries &&
         (name.find("_q8q_") != std::string::npos ||
          name.find("_query_codes_") != std::string::npos)) {
+      continue;
+    }
+    if (!has_swa_abi && name == "paged_prefill_attention_swa_abi_v1") {
       continue;
     }
     paged_prefill_pipeline(device, name);
@@ -2818,6 +2956,197 @@ struct Qwen35QkvPrepParams {
 };
 static_assert(sizeof(Qwen35QkvPrepParams) == 64, "matches the Metal struct");
 
+struct MuseQkvPrepParams {
+  uint32_t num_tokens;
+  uint32_t chunk_stride;
+  uint32_t row_stride;
+  uint32_t num_q_heads;
+  uint32_t num_kv_heads;
+  uint32_t block_size;
+  float q_scale;
+  float eps;
+  uint32_t rope_dims;
+  float log2_base;
+  float rope_scale;
+  uint32_t traditional_rope;
+};
+static_assert(sizeof(MuseQkvPrepParams) == 48, "matches the Metal struct");
+
+struct MuseChunkAttnParams {
+  uint32_t committed_tokens;
+  uint32_t rows;
+  uint32_t chunk_stride;
+  uint32_t table_entries;
+  uint32_t split_count;
+  uint32_t kv_heads;
+  uint32_t sliding_window;
+  uint32_t pass;
+  uint32_t passes;
+  uint32_t pass_pages;
+  uint32_t has_gate;
+  uint32_t gate_row_stride;
+};
+static_assert(sizeof(MuseChunkAttnParams) == 48, "matches the Metal struct");
+
+namespace {
+
+MTL::ComputePipelineState* muse_round2_pipeline(
+    mlx::core::metal::Device& device,
+    const char* tag,
+    const std::string& name) {
+  thread_local const void* cached_dev = nullptr;
+  thread_local std::unordered_map<std::string, MTL::ComputePipelineState*> cache;
+  const void* cur_dev = static_cast<const void*>(device.mtl_device());
+  if (cached_dev != cur_dev) {
+    cache.clear();
+    cached_dev = cur_dev;
+  }
+  auto it = cache.find(name);
+  if (it != cache.end()) {
+    return it->second;
+  }
+  auto* pipe = get_prebuilt_kernel(device, tag, tag, name);
+  if (pipe != nullptr) {
+    cache.emplace(name, pipe);
+  }
+  return pipe;
+}
+
+void dispatch_muse_chunk_attention(
+    mlx::core::metal::CommandEncoder& encoder,
+    mlx::core::metal::Device& device,
+    mlx::core::array& out,
+    mlx::core::array& workspace,
+    const mlx::core::array& q_staged,
+    const mlx::core::array& k_pool,
+    const mlx::core::array& v_pool,
+    const mlx::core::array& k_scale,
+    const mlx::core::array& v_scale,
+    const mlx::core::array& block_table,
+    const PagedPrefillParams& params,
+    KvDtype cache_dtype,
+    bool int8_queries,
+    int64_t q_byte_offset,
+    const mlx::core::array* gate,
+    uint32_t gate_row_stride) {
+  constexpr uint32_t kGroup = 16u;
+  constexpr uint32_t kHeadDim = 128u;
+  constexpr uint32_t kPartRows = 32u;
+  constexpr uint32_t kPageTokens = 32u;
+  constexpr uint32_t kStepPages = 4u;
+  constexpr uint32_t kChunkPassBytes = 4u << 20; // Splash 4 MiB SLC pass target
+
+  const uint32_t kv_heads = params.kv_heads;
+  const uint32_t total_fused = params.rows * kGroup;
+  const uint32_t parts = (total_fused + kPartRows - 1u) / kPartRows;
+  const uint32_t first_pos = params.committed_tokens;
+  const uint32_t last_pos = params.committed_tokens + params.rows - 1u;
+  const uint32_t first_page =
+      (params.sliding_window > 0u && first_pos + 1u > params.sliding_window)
+          ? ((first_pos + 1u - params.sliding_window) / kPageTokens)
+          : 0u;
+  const uint32_t last_page = (last_pos + 1u + kPageTokens - 1u) / kPageTokens;
+  const uint32_t total_pages = last_page > first_page ? (last_page - first_page) : 0u;
+
+  uint32_t chunk_splits = std::max(1u, params.split_count);
+  uint32_t passes = 1u;
+  uint32_t pass_pages = 0u;
+  if (params.sliding_window == 0u && chunk_splits == 1u && total_pages > 0u) {
+    const uint32_t elem_bytes = (cache_dtype == KvDtype::Int8) ? 1u : 2u;
+    const uint32_t page_bytes = 2u * kPageTokens * kHeadDim * elem_bytes;
+    const uint32_t target_pages =
+        (kChunkPassBytes / page_bytes) / kStepPages * kStepPages;
+    if (target_pages > 0u && total_pages >= 2u * target_pages) {
+      passes = std::min<uint32_t>(255u, total_pages / target_pages);
+      pass_pages = target_pages;
+    }
+  } else if (total_pages > 0u && chunk_splits > total_pages) {
+    chunk_splits = total_pages;
+  }
+
+  const int64_t total_slots =
+      static_cast<int64_t>(kv_heads) * static_cast<int64_t>(parts) *
+      static_cast<int64_t>(chunk_splits);
+  const int64_t partial_floats = total_slots * kPartRows * kHeadDim;
+  const bool direct_store = (chunk_splits == 1u);
+  const float dummy_zero = 0.0f;
+
+  const char* split_name = (cache_dtype == KvDtype::Int8)
+      ? (int8_queries ? "muse_chunk_attention_q8q_g16_d128"
+                      : "muse_chunk_attention_q8_g16_d128")
+      : "muse_chunk_attention_bf16_g16_d128";
+  auto* split_pipe =
+      muse_round2_pipeline(device, "muse_chunk_attention", split_name);
+
+  MuseChunkAttnParams cparams{
+      params.committed_tokens,
+      params.rows,
+      params.chunk_stride,
+      params.table_entries,
+      chunk_splits,
+      kv_heads,
+      params.sliding_window,
+      /*pass=*/0u,
+      passes,
+      pass_pages,
+      (gate != nullptr) ? 1u : 0u,
+      (gate != nullptr) ? gate_row_stride : 0u};
+
+  const size_t grid_tgs =
+      static_cast<size_t>(kv_heads) * static_cast<size_t>(parts) *
+      static_cast<size_t>(chunk_splits);
+  for (uint32_t p = 0u; p < passes; ++p) {
+    if (p > 0u) {
+      encoder.barrier();
+    }
+    cparams.pass = p;
+    encoder.set_compute_pipeline_state(split_pipe);
+    encoder.set_input_array(q_staged, 0, q_byte_offset);
+    bind_inplace_pool_output(encoder, workspace, 1);
+    bind_inplace_pool_output(encoder, workspace, 2, partial_floats * 4);
+    encoder.set_input_array(block_table, 3);
+    bind_zero_budget_pool_planes(encoder, k_pool, v_pool, k_scale, v_scale);
+    if (direct_store) {
+      encoder.set_output_array(out, 8);
+    } else {
+      encoder.set_bytes(dummy_zero, 8);
+    }
+    if (direct_store && gate != nullptr) {
+      encoder.set_input_array(*gate, 9);
+    } else {
+      encoder.set_bytes(dummy_zero, 9);
+    }
+    encoder.set_bytes(cparams, 10);
+    encoder.dispatch_threadgroups(
+        MTL::Size::Make(grid_tgs, 1, 1),
+        MTL::Size::Make(128, 1, 1));
+  }
+
+  if (direct_store) {
+    return;
+  }
+
+  encoder.barrier();
+  cparams.pass = 0u;
+  auto* reduce_pipe = muse_round2_pipeline(
+      device, "muse_chunk_attention", "muse_chunk_attention_reduce_g16_d128");
+  encoder.set_compute_pipeline_state(reduce_pipe);
+  bind_pool_input_zero_budget(encoder, workspace, 0);
+  bind_pool_input_zero_budget(encoder, workspace, 1, partial_floats * 4);
+  encoder.set_output_array(out, 2);
+  if (gate != nullptr) {
+    encoder.set_input_array(*gate, 3);
+  } else {
+    encoder.set_bytes(dummy_zero, 3);
+  }
+  encoder.set_bytes(cparams, 4);
+  encoder.dispatch_threadgroups(
+      MTL::Size::Make(static_cast<size_t>(kv_heads), static_cast<size_t>(total_fused), 1),
+      MTL::Size::Make(128, 1, 1));
+}
+
+} // namespace
+
 void dispatch_paged_prefill_attention_gated(
     mlx::core::metal::CommandEncoder& encoder,
     mlx::core::metal::Device& device,
@@ -2837,7 +3166,8 @@ void dispatch_paged_prefill_attention_gated(
     int64_t live_blocks,
     int64_t q_row_offset,
     const mlx::core::array* gate,
-    uint32_t gate_row_stride) {
+    uint32_t gate_row_stride,
+    const mlx::core::array* tree_rows = nullptr) {
   const int kv_heads = static_cast<int>(params.kv_heads);
   const int group = num_q_heads / kv_heads;
   const int parts = paged_prefill_tile_parts(group);
@@ -2864,6 +3194,7 @@ void dispatch_paged_prefill_attention_gated(
   }
 
   const float dummy_zero = 0.0f;
+  const uint64_t dummy_tree = 0ull;
   const bool has_v2_abi = metallib_has_prefill_v2_abi(device);
   if (!has_v2_abi && (gate != nullptr || q_row_offset != 0)) {
     throw PrebuiltKernelMissing(
@@ -2871,9 +3202,44 @@ void dispatch_paged_prefill_attention_gated(
         "prefill ABI (missing qwen35_qkv_prep_int8_ktm_d256); rebuild it with "
         "`yarn build:native`.");
   }
-  const bool direct_store = has_v2_abi && params.split_count == 1u;
+  if (params.sliding_window > 0u && !metallib_has_prefill_swa_abi(device)) {
+    throw PrebuiltKernelMissing(
+        "[paged_prefill] Loaded paged_attn.metallib lacks the sliding-window "
+        "prefill ABI (missing paged_prefill_attention_swa_abi_v1); rebuild it "
+        "with `yarn build:native`.");
+  }
+  if (params.has_tree != 0u) {
+    if (!metallib_has_muse_round2_abi(device)) {
+      throw PrebuiltKernelMissing(
+          "[paged_prefill] Loaded paged_attn.metallib lacks the tree-masked "
+          "paged prefill ABI (missing muse_qkv_prep_bf16_vllm_d128); rebuild it "
+          "with `yarn build:native`.");
+    }
+    if (tree_rows == nullptr) {
+      throw std::invalid_argument(
+          "[paged_prefill] has_tree != 0 requires non-null tree_rows");
+    }
+  }
   const int64_t q_byte_offset = q_row_offset * static_cast<int64_t>(group) *
       static_cast<int64_t>(head_size) * static_cast<int64_t>(q_staged.itemsize());
+
+  // Splash 1.9.1 chunk_attention prefill tile for Muse-Glimmer 1.5 (G=16, D=128,
+  // vLLM block_size=16, Apple10+ MatmulLaneQuads, Pass::Prefill, rows >= 32, !has_tree).
+  if (group == 16 && head_size == 128 &&
+      params.max_splits == kPagedPrefillMaxSplits &&
+      params.rows >= 32u && params.has_tree == 0u &&
+      params.block_size == 16u && !keys_token_major &&
+      paged_prefill_int8_queries_supported(device) &&
+      metallib_has_muse_round2_abi(device)) {
+    dispatch_muse_chunk_attention(
+        encoder, device, out, workspace, q_staged, k_pool, v_pool, k_scale,
+        v_scale, block_table, params, cache_dtype, int8_queries,
+        q_byte_offset, gate, gate_row_stride);
+    return;
+  }
+
+  (void)live_blocks;
+  const bool direct_store = has_v2_abi && params.split_count == 1u;
   const PagedPrefillGateParams split_gate_params{
       (direct_store && gate != nullptr) ? 1u : 0u,
       (direct_store && gate != nullptr) ? gate_row_stride : 0u};
@@ -2886,10 +3252,10 @@ void dispatch_paged_prefill_attention_gated(
             : paged_prefill_split_name(cache_dtype, int8_queries, group, head_size));
     encoder.set_compute_pipeline_state(pipeline);
     encoder.set_input_array(q_staged, 0, q_byte_offset);
-    encoder.set_output_array(workspace, 1);
-    encoder.set_output_array(workspace, 2, partial_floats * 4);
+    bind_inplace_pool_output(encoder, workspace, 1);
+    bind_inplace_pool_output(encoder, workspace, 2, partial_floats * 4);
     encoder.set_input_array(block_table, 3);
-    bind_pool_planes(encoder, k_pool, v_pool, k_scale, v_scale, live_blocks);
+    bind_zero_budget_pool_planes(encoder, k_pool, v_pool, k_scale, v_scale);
     encoder.set_bytes(params, 8);
     if (direct_store) {
       encoder.set_output_array(out, 9);
@@ -2902,6 +3268,11 @@ void dispatch_paged_prefill_attention_gated(
       encoder.set_bytes(dummy_zero, 10);
     }
     encoder.set_bytes(split_gate_params, 11);
+    if (params.has_tree != 0u && tree_rows != nullptr) {
+      encoder.set_input_array(*tree_rows, 12);
+    } else {
+      encoder.set_bytes(dummy_tree, 12);
+    }
     encoder.dispatch_threadgroups(
         MTL::Size::Make(
             static_cast<size_t>(kv_heads * parts),
@@ -2920,8 +3291,8 @@ void dispatch_paged_prefill_attention_gated(
         gate != nullptr ? gate_row_stride : 0u};
     auto* pipeline = paged_prefill_pipeline(device, paged_prefill_reduce_name(group, head_size));
     encoder.set_compute_pipeline_state(pipeline);
-    encoder.set_input_array(workspace, 0);
-    encoder.set_input_array(workspace, 1, partial_floats * 4);
+    bind_pool_input_zero_budget(encoder, workspace, 0);
+    bind_pool_input_zero_budget(encoder, workspace, 1, partial_floats * 4);
     encoder.set_output_array(out, 2);
     encoder.set_bytes(params, 3);
     if (gate != nullptr) {
@@ -2955,7 +3326,8 @@ void dispatch_paged_prefill_attention(
     int head_size,
     KvDtype cache_dtype,
     bool int8_queries,
-    int64_t live_blocks) {
+    int64_t live_blocks,
+    const mlx::core::array* tree_rows) {
   dispatch_paged_prefill_attention_gated(
       encoder,
       device,
@@ -2975,7 +3347,53 @@ void dispatch_paged_prefill_attention(
       live_blocks,
       /*q_row_offset=*/0,
       /*gate=*/nullptr,
-      /*gate_row_stride=*/0u);
+      /*gate_row_stride=*/0u,
+      tree_rows);
+}
+
+void dispatch_muse_qkv_prep(
+    mlx::core::metal::CommandEncoder& encoder,
+    mlx::core::metal::Device& device,
+    const mlx::core::array& qkv_gate,
+    const mlx::core::array* offsets,
+    const mlx::core::array& slot_mapping,
+    mlx::core::array& q_staged,
+    mlx::core::array& k_pool,
+    mlx::core::array& v_pool,
+    mlx::core::array& k_scale,
+    mlx::core::array& v_scale,
+    const MuseQkvPrepParams& params,
+    bool is_int8_vllm) {
+  const std::string name = is_int8_vllm ? "muse_qkv_prep_int8_vllm_d128"
+                                        : "muse_qkv_prep_bf16_vllm_d128";
+  auto* pipeline = muse_round2_pipeline(device, "muse_qkv_prep", name);
+  const float dummy_zero = 0.0f;
+  const int32_t dummy_offset = 0;
+  encoder.set_compute_pipeline_state(pipeline);
+  encoder.set_input_array(qkv_gate, 0);
+  if (offsets != nullptr) {
+    encoder.set_input_array(*offsets, 1);
+  } else {
+    encoder.set_bytes(dummy_offset, 1);
+  }
+  encoder.set_input_array(slot_mapping, 2);
+  encoder.set_output_array(q_staged, 3);
+  bind_inplace_pool_output(encoder, k_pool, 4);
+  bind_inplace_pool_output(encoder, v_pool, 5);
+  if (is_int8_vllm) {
+    bind_inplace_pool_output(encoder, k_scale, 6);
+    bind_inplace_pool_output(encoder, v_scale, 7);
+  } else {
+    encoder.set_bytes(dummy_zero, 6);
+    encoder.set_bytes(dummy_zero, 7);
+  }
+  encoder.set_bytes(params, 8);
+  const size_t total_groups =
+      static_cast<size_t>(params.chunk_stride) * params.num_q_heads +
+      2u * static_cast<size_t>(params.num_tokens) * params.num_kv_heads;
+  encoder.dispatch_threadgroups(
+      MTL::Size::Make(total_groups, 1, 1),
+      MTL::Size::Make(128, 1, 1));
 }
 
 void dispatch_qwen35_qkv_prep(
@@ -3021,11 +3439,11 @@ void dispatch_qwen35_qkv_prep(
   encoder.set_input_array(wk, 4);
   encoder.set_input_array(slot_mapping, 5);
   encoder.set_output_array(q_staged, 6);
-  encoder.set_output_array(k_pool, 7);
-  encoder.set_output_array(v_pool, 8);
+  bind_inplace_pool_output(encoder, k_pool, 7);
+  bind_inplace_pool_output(encoder, v_pool, 8);
   if (is_int8_ktm) {
-    encoder.set_output_array(k_scale, 9);
-    encoder.set_output_array(v_scale, 10);
+    bind_inplace_pool_output(encoder, k_scale, 9);
+    bind_inplace_pool_output(encoder, v_scale, 10);
   } else {
     const float dummy_zero = 0.0f;
     encoder.set_bytes(dummy_zero, 9);
@@ -3845,7 +4263,7 @@ void dispatch_inkling2_paged_prefill_attention(
           static_cast<size_t>(tiles_r21) * static_cast<size_t>(kv_heads) *
           kInkling2DirectR21MM * static_cast<size_t>(head_size);
       if (workspace.nbytes() >= q_codes_bytes) {
-        encoder.set_output_array(workspace, 1);
+        bind_inplace_pool_output(encoder, workspace, 1);
       } else {
         const size_t words =
             (q_codes_bytes + sizeof(uint32_t) - 1u) / sizeof(uint32_t);
@@ -3923,8 +4341,8 @@ void dispatch_inkling2_paged_prefill_attention(
     auto* pipeline = paged_prefill_pipeline(device, split_kernel_name);
     encoder.set_compute_pipeline_state(pipeline);
     encoder.set_input_array(q_staged, 0);
-    encoder.set_output_array(workspace, 1);
-    encoder.set_output_array(workspace, 2, partial_floats * 4);
+    bind_inplace_pool_output(encoder, workspace, 1);
+    bind_inplace_pool_output(encoder, workspace, 2, partial_floats * 4);
     encoder.set_input_array(block_table, 3);
     if (cache_dtype == KvDtype::Int8) {
       bind_inkling2_pool_planes(encoder, k_pool, v_pool, k_scale, v_scale);
@@ -3979,8 +4397,8 @@ void dispatch_inkling2_paged_prefill_attention(
     auto* pipeline =
         paged_prefill_pipeline(device, inkling2_prefill_reduce_name(use_r16));
     encoder.set_compute_pipeline_state(pipeline);
-    encoder.set_input_array(workspace, 0);
-    encoder.set_input_array(workspace, 1, partial_floats * 4);
+    bind_pool_input_zero_budget(encoder, workspace, 0);
+    bind_pool_input_zero_budget(encoder, workspace, 1, partial_floats * 4);
     encoder.set_output_array(out, 2);
     if (lse_out != nullptr && params.write_lse != 0u) {
       encoder.set_output_array(*lse_out, 3);
@@ -4033,6 +4451,18 @@ extern "C" bool mlx_paged_prefill_mpp_builds() {
   }
 }
 
+extern "C" bool mlx_paged_prefill_swa_supported() {
+  using namespace mlx::core;
+  try {
+    if (!metal::is_available()) {
+      return false;
+    }
+    return fast::paged::metallib_has_prefill_swa_abi(metal::device(Device::gpu));
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
 extern "C" void mlx_paged_prefill_test_probe_reset() {
   using namespace mlx::core::fast::paged;
   paged_prefill_probe_counter(0).store(0, std::memory_order_relaxed);
@@ -4062,6 +4492,12 @@ extern "C" uint32_t mlx_paged_prefill_test_last_splits() {
 extern "C" uint32_t mlx_paged_prefill_test_last_max_splits() {
   using namespace mlx::core::fast::paged;
   return paged_prefill_probe_last_max_splits().load(std::memory_order_relaxed);
+}
+
+// Test-only thread-local hook to simulate a stale `paged_attn.metallib`
+// lacking `paged_prefill_attention_swa_abi_v1` without affecting other threads.
+extern "C" void mlx_paged_prefill_test_set_force_no_swa(bool disable) {
+  mlx::core::fast::paged::g_paged_prefill_test_force_no_swa = disable;
 }
 
 // Test-only thread-local hook to simulate a metallib missing Inkling2 `_swa`

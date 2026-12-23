@@ -4792,3 +4792,877 @@ fn propose_tree_lattice_batched_matches_solo_across_lanes() {
         );
     }
 }
+
+/// Compacted symmetric Q8_0 (`bits=8, group_size=32, mode="affine",
+/// is_symmetric_q8() == true, biases == None`) passes `kquant_rows_merge`,
+/// merges `qkv_proj` / `gate_up` / cross-layer `context_kv` in
+/// `DFlash2Model::merge_projections`, and produces merged outputs matching
+/// separate projections (0-ULP bit-exact on Metal NAX) across T = 1, 7, 8, 16.
+#[test]
+fn symmetric_q8_kquant_rows_merge_and_merged_draft_parity() {
+    use super::{
+        DFlash2Attention, DFlash2Config, DFlash2Layer, DFlash2Mlp, DFlash2Model,
+        GroupedDynamicCausalConv, kquant_rows_merge,
+    };
+    use mlx_core::models::quantized_linear::QuantizedLinear;
+    use mlx_core::nn::{RMSNorm, RoPE};
+
+    let make_sym_q8 = |out_dim: i64, in_dim: i64, seed: &std::cell::Cell<u64>| -> QuantizedLinear {
+        let mut st = seed.get();
+        let mut next_u32 = || -> u32 {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (st >> 32) as u32
+        };
+        let w_data: Vec<u32> = (0..(out_dim * (in_dim / 4)) as usize)
+            .map(|_| next_u32())
+            .collect();
+        let s_data: Vec<f32> = (0..(out_dim * (in_dim / 32)) as usize)
+            .map(|_| 0.002 + ((next_u32() & 0xFF) as f32) * (0.02 / 255.0))
+            .collect();
+        seed.set(st);
+        let weight = MxArray::from_uint32(&w_data, &[out_dim, in_dim / 4]).unwrap();
+        let scales = MxArray::from_float32(&s_data, &[out_dim, in_dim / 32])
+            .unwrap()
+            .astype(DType::Float16)
+            .unwrap();
+        let biases = scales
+            .mul_scalar(-128.0)
+            .unwrap()
+            .astype(DType::Float16)
+            .unwrap();
+        let mut ql = QuantizedLinear::new(
+            weight,
+            scales,
+            Some(biases),
+            None,
+            32,
+            8,
+            "affine".to_string(),
+        );
+        assert!(ql.try_compact_symmetric_q8_f16().unwrap());
+        ql.eval_packed_arrays("test_sym_q8").unwrap();
+        ql
+    };
+
+    let seed = std::cell::Cell::new(0xD8_0001_55AAu64);
+    let sym = make_sym_q8(64, 128, &seed);
+    assert!(kquant_rows_merge(&sym, &[64, 128]));
+    assert!(!kquant_rows_merge(&sym, &[]));
+    assert!(!kquant_rows_merge(&sym, &[64, 0]));
+
+    // Non-compacted affine Q8 (biases still present) must NOT pass.
+    let uncompacted = QuantizedLinear::new(
+        MxArray::zeros(&[64, 32], Some(DType::Uint32)).unwrap(),
+        MxArray::ones(&[64, 4], Some(DType::Float16)).unwrap(),
+        Some(MxArray::ones(&[64, 4], Some(DType::Float16)).unwrap()),
+        None,
+        32,
+        8,
+        "affine".to_string(),
+    );
+    assert!(!kquant_rows_merge(&uncompacted, &[64]));
+
+    // Build a 2-layer symmetric Q8_0 draft model and verify merged vs unmerged parity.
+    let (hidden, intermediate, heads, kv_heads, head_dim) = (256usize, 512usize, 4i64, 2i64, 64i64);
+    let eps = 1e-6;
+    let q8_proj = |input: usize, output: usize| -> LinearProj {
+        LinearProj::Quantized(make_sym_q8(output as i64, input as i64, &seed))
+    };
+    let norm = |size: i64| {
+        RMSNorm::from_weight(&det_bell_bf16(&[size], 1.0, 0.1, &seed), Some(eps)).unwrap()
+    };
+    let conv = || GroupedDynamicCausalConv {
+        base_kernel: det_bell_bf16(&[2, 2, hidden as i64], 0.0, 0.02, &seed),
+        kernel_projection: q8_proj(hidden, 4 * (hidden / 16)),
+        kernel_size: 2,
+        group_size: 16,
+    };
+    let config = DFlash2Config {
+        block_size: 7,
+        mask_token_id: 0,
+        target_layers: vec![0, 1],
+        target_num_layers: Some(2),
+        hidden_size: hidden,
+        intermediate_size: intermediate,
+        num_hidden_layers: 2,
+        num_attention_heads: heads as usize,
+        num_key_value_heads: kv_heads as usize,
+        head_dim: head_dim as usize,
+        vocab_size: 32,
+        rms_norm_eps: eps,
+        max_position_embeddings: 256,
+        sliding_window: 64,
+        is_causal: false,
+        conv_group_size: 16,
+        conv_kernel_size: 2,
+        selector_rank: 8,
+        selector_top_k: 4,
+        rope_theta: 10_000.0,
+        final_logit_softcapping: None,
+        selector_softcap_mode: None,
+        valid_vocab_size: None,
+        capture_final_norm: None,
+        embedding_normalization: None,
+    };
+    let layers = (0..2)
+        .map(|_| DFlash2Layer {
+            attention: DFlash2Attention {
+                tensor_attention_enabled: false,
+                q_proj: q8_proj(hidden, (heads * head_dim) as usize),
+                k_proj: q8_proj(hidden, (kv_heads * head_dim) as usize),
+                v_proj: q8_proj(hidden, (kv_heads * head_dim) as usize),
+                o_proj: q8_proj((heads * head_dim) as usize, hidden),
+                qkv_proj: None,
+                q_norm: norm(head_dim),
+                k_norm: norm(head_dim),
+                rope: RoPE::new(head_dim as i32, Some(false), Some(10_000.0), Some(1.0)),
+                num_heads: heads,
+                num_kv_heads: kv_heads,
+                head_dim,
+            },
+            mlp: DFlash2Mlp {
+                gate_proj: q8_proj(hidden, intermediate),
+                up_proj: q8_proj(hidden, intermediate),
+                down_proj: q8_proj(intermediate, hidden),
+                gate_up: None,
+            },
+            input_norm: norm(hidden as i64),
+            post_attention_norm: norm(hidden as i64),
+            attention_conv: conv(),
+            mlp_conv: conv(),
+        })
+        .collect();
+    let mut model = DFlash2Model {
+        execution_policy: super::DraftExecutionPolicy::capture(),
+        compiled: Default::default(),
+        config,
+        weight_bytes: 0,
+        fc: q8_proj(hidden * 2, hidden),
+        hidden_norm: norm(hidden as i64),
+        layers,
+        norm: norm(hidden as i64),
+        selector: test_selector(32, 4, 8, hidden),
+        mask_embedding: None,
+        context_kv: None,
+    };
+
+    let heights = [1i64, 7, 8, 16];
+    let inputs: Vec<MxArray> = heights
+        .iter()
+        .map(|&t| det_bell_bf16(&[1, t, hidden as i64], 0.0, 0.5, &seed))
+        .collect();
+    let base = 42;
+
+    // Capture unmerged reference outputs before `merge_projections`.
+    let mut want = Vec::new();
+    for x in &inputs {
+        let mut per_layer = Vec::new();
+        for layer in &model.layers {
+            let (q, k, v) = layer.attention.project_block(x, base, 0).unwrap();
+            let mlp_out = layer.mlp.forward(x, 0).unwrap();
+            per_layer.push((bits(&q), bits(&k), bits(&v), bits(&mlp_out)));
+        }
+        let ctx = model
+            .project_context(x, base)
+            .unwrap()
+            .into_iter()
+            .map(|(k, v)| (bits(&k), bits(&v)))
+            .collect::<Vec<_>>();
+        want.push((per_layer, ctx));
+    }
+
+    model.merge_projections().unwrap();
+    assert!(
+        model.context_kv.is_some(),
+        "symmetric Q8_0 draft must build merged context_kv"
+    );
+    for (i, layer) in model.layers.iter().enumerate() {
+        assert!(
+            layer.attention.qkv_proj.is_some(),
+            "layer {i}: symmetric Q8_0 draft must build merged qkv_proj"
+        );
+        assert!(
+            layer.mlp.gate_up.is_some(),
+            "layer {i}: symmetric Q8_0 draft must build merged gate_up"
+        );
+    }
+
+    let exact_metal_nax =
+        unsafe { mlx_sys::mlx_metal_is_available() && mlx_sys::mlx_metal_is_nax_available() };
+    let max_rows = model.merged_rows();
+    for ((&t, x), (want_layers, want_ctx)) in heights.iter().zip(&inputs).zip(&want) {
+        for (li, (layer, (wq, wk, wv, wmlp))) in
+            model.layers.iter().zip(want_layers.iter()).enumerate()
+        {
+            let (q, k, v) = layer.attention.project_block(x, base, max_rows).unwrap();
+            let mlp_out = layer.mlp.forward(x, max_rows).unwrap();
+            assert_bits_match(&bits(&q), wq, exact_metal_nax, &format!("L{li} T={t} q"));
+            assert_bits_match(&bits(&k), wk, exact_metal_nax, &format!("L{li} T={t} k"));
+            assert_bits_match(&bits(&v), wv, exact_metal_nax, &format!("L{li} T={t} v"));
+            assert_bits_match(
+                &bits(&mlp_out),
+                wmlp,
+                exact_metal_nax,
+                &format!("L{li} T={t} mlp"),
+            );
+        }
+        let got_ctx = model.project_context(x, base).unwrap();
+        for (li, ((gk, gv), (wk, wv))) in got_ctx.iter().zip(want_ctx.iter()).enumerate() {
+            assert_bits_match(
+                &bits(gk),
+                wk,
+                exact_metal_nax,
+                &format!("L{li} T={t} ctx_k"),
+            );
+            assert_bits_match(
+                &bits(gv),
+                wv,
+                exact_metal_nax,
+                &format!("L{li} T={t} ctx_v"),
+            );
+        }
+    }
+}
+
+/// On Metal, 1-lane sampled DFlash2 (`temperature > 0`, `has_traced = true`)
+/// compiles and replays the draft body via `forward_embedded_compiled`
+/// (`compiled.prepared = true`, traced once) and matches eager execution.
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_one_lane_sampled_traced_compiles_draft_body() {
+    if !unsafe { mlx_sys::mlx_metal_is_available() } {
+        return;
+    }
+    let mut model = three_layer_tiny_draft();
+    model.config.block_size = 7;
+    model.config.sliding_window = 32;
+    model.execution_policy = model
+        .execution_policy
+        .with_inkling2_metal_profile(true, false);
+
+    let mut embedding = Embedding::new(32, 64).unwrap();
+    embedding
+        .load_weight(&MxArray::random_normal(&[32, 64], 0.0, 0.5, Some(DType::BFloat16)).unwrap())
+        .unwrap();
+
+    let fused = MxArray::random_normal(&[1, 12, 64], 0.0, 1.0, Some(DType::BFloat16)).unwrap();
+    let toks: Vec<u32> = (0..12).map(|t| 1 + (t % 20)).collect();
+    let mut ctx_compiled = super::DFlash2ContextCache::new(&model.config);
+    let mut ctx_eager = super::DFlash2ContextCache::new(&model.config);
+    ctx_compiled.append(&model, &fused, 0, &toks).unwrap();
+    ctx_eager.append(&model, &fused, 0, &toks).unwrap();
+    ctx_compiled.eval().unwrap();
+    ctx_eager.eval().unwrap();
+
+    let mut view = super::DenseTargetView {
+        embedding: &embedding,
+        lm_head: None,
+    };
+
+    // Cycle 0: warms up and marks `compiled.prepared = true`.
+    let mut rng_warmup = rand::rng();
+    let (p0, _) = model
+        .propose_with(
+            &mut view,
+            &mut ctx_compiled,
+            3,
+            7,
+            1.0,
+            true,
+            None,
+            &mut rng_warmup,
+        )
+        .unwrap();
+    if let SelectorPath::Sampled { ref ids, .. } = p0 {
+        MxArray::eval_arrays(&[ids]).unwrap();
+    }
+    assert!(
+        model.compiled.prepared.load(super::Ordering::Relaxed),
+        "1-lane sampled Metal propose_with must prepare compiled draft body"
+    );
+
+    // Cycle 1 & 2: replay compiled draft body once-traced and match eager KV updates bit-for-bit.
+    model.compiled.traces.store(0, super::Ordering::Relaxed);
+    for anchor in [5u32, 9u32] {
+        let mut rng_c = rand::rng();
+        let (pc, _) = model
+            .propose_with(
+                &mut view,
+                &mut ctx_compiled,
+                anchor,
+                7,
+                1.0,
+                true,
+                None,
+                &mut rng_c,
+            )
+            .unwrap();
+        if let SelectorPath::Sampled { ref ids, .. } = pc {
+            MxArray::eval_arrays(&[ids]).unwrap();
+        }
+
+        model
+            .compiled
+            .disabled
+            .store(true, super::Ordering::Relaxed);
+        let mut rng_e = rand::rng();
+        let (pe, _) = model
+            .propose_with(
+                &mut view,
+                &mut ctx_eager,
+                anchor,
+                7,
+                1.0,
+                true,
+                None,
+                &mut rng_e,
+            )
+            .unwrap();
+        if let SelectorPath::Sampled { ref ids, .. } = pe {
+            MxArray::eval_arrays(&[ids]).unwrap();
+        }
+        model
+            .compiled
+            .disabled
+            .store(false, super::Ordering::Relaxed);
+
+        for (li, (lc, le)) in ctx_compiled
+            .layers
+            .iter()
+            .zip(ctx_eager.layers.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                bits(lc.keys.as_ref().unwrap()),
+                bits(le.keys.as_ref().unwrap()),
+                "anchor {anchor} layer {li}: compiled vs eager K window mismatch"
+            );
+            assert_eq!(
+                bits(lc.values.as_ref().unwrap()),
+                bits(le.values.as_ref().unwrap()),
+                "anchor {anchor} layer {li}: compiled vs eager V window mismatch"
+            );
+        }
+    }
+    assert_eq!(
+        model.compiled.traces.load(super::Ordering::Relaxed),
+        1,
+        "1-lane sampled Metal draft body must trace once and replay"
+    );
+}
+
+#[test]
+fn gguf_q8_draft_requantizes_to_a4g64_and_keeps_selector_dense_with_keep_q8_fallback() {
+    use mlx_core::models::quant_dispatch::{KQuantLayout, PerLayerMode, PerLayerQuant};
+    use mlx_core::models::qwen3_5::dflash2::{
+        DFlash2TargetShape, load_dflash2_from_gguf_params, loader::with_gguf_keep_q8_override,
+    };
+
+    let config = DFlash2Config {
+        num_hidden_layers: 2,
+        vocab_size: 64,
+        selector_rank: 64,
+        selector_top_k: 16,
+        ..checkpoint_inventory_config()
+    };
+    let target = DFlash2TargetShape::new(config.hidden_size, config.vocab_size, 2);
+    let default_plq = PerLayerQuant {
+        bits: 8,
+        group_size: 32,
+        mode: PerLayerMode::Affine,
+        input_amax: None,
+        layout: KQuantLayout::RowMajor,
+    };
+
+    let make_sym_q8 = |rows: usize, cols: usize, seed: u32| -> (MxArray, MxArray) {
+        let mut s = seed;
+        let mut next_u32 = || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            s
+        };
+        let packed_cols = cols / 4;
+        let scale_cols = cols / 32;
+        let mut packed = Vec::with_capacity(rows * packed_cols);
+        for _ in 0..(rows * packed_cols) {
+            let b0 = ((next_u32() >> 24) as u8).clamp(64, 192);
+            let b1 = ((next_u32() >> 24) as u8).clamp(64, 192);
+            let b2 = ((next_u32() >> 24) as u8).clamp(64, 192);
+            let b3 = ((next_u32() >> 24) as u8).clamp(64, 192);
+            packed.push(u32::from_le_bytes([b0, b1, b2, b3]));
+        }
+        let mut scales = Vec::with_capacity(rows * scale_cols);
+        for _ in 0..(rows * scale_cols) {
+            let frac = ((next_u32() >> 16) as f32) / 65536.0;
+            scales.push(0.001 + frac * 0.005);
+        }
+        let w = MxArray::from_uint32(&packed, &[rows as i64, packed_cols as i64]).unwrap();
+        let sc = MxArray::from_float32(&scales, &[rows as i64, scale_cols as i64])
+            .unwrap()
+            .astype(DType::Float16)
+            .unwrap();
+        (w, sc)
+    };
+
+    let make_params = || -> std::collections::HashMap<String, MxArray> {
+        let mut params = std::collections::HashMap::new();
+        for (idx, (name, shape)) in super::expected_tensor_shapes(&config)
+            .into_iter()
+            .enumerate()
+        {
+            let is_linear_weight = name == "fc.weight"
+                || name.ends_with("_proj.weight")
+                || name.ends_with(".kernel_projection.weight")
+                || name == "candidate_selector.hidden_projection.weight";
+            if is_linear_weight {
+                let prefix = name.strip_suffix(".weight").unwrap();
+                let scales_key = format!("{prefix}.scales");
+                let (w, sc) = make_sym_q8(
+                    shape[0] as usize,
+                    shape[1] as usize,
+                    0x51A0_0001u32.wrapping_add(idx as u32 * 97),
+                );
+                params.insert(name, w);
+                params.insert(scales_key, sc);
+            } else {
+                let n = shape.iter().product::<i64>() as usize;
+                let vals: Vec<f32> = (0..n)
+                    .map(|i| (((i * 13 + idx * 7) % 97) as f32 - 48.0) * 1e-3)
+                    .collect();
+                let arr = MxArray::from_float32(&vals, &shape)
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                params.insert(name, arr);
+            }
+        }
+        params
+    };
+
+    let overrides = std::collections::HashMap::new();
+    let (opt_model, opt_bytes) = with_gguf_keep_q8_override(Some(false), || {
+        load_dflash2_from_gguf_params(
+            config.clone(),
+            make_params(),
+            &target,
+            default_plq,
+            &overrides,
+            false,
+        )
+        .unwrap()
+    });
+    let (q8_model, q8_bytes) = with_gguf_keep_q8_override(Some(true), || {
+        load_dflash2_from_gguf_params(
+            config.clone(),
+            make_params(),
+            &target,
+            default_plq,
+            &overrides,
+            false,
+        )
+        .unwrap()
+    });
+
+    assert_eq!(opt_model.weight_bytes, opt_bytes);
+    assert_eq!(q8_model.weight_bytes, q8_bytes);
+
+    // Keep-Q8 opt-out keeps every projection in Q8_0 (bits=8, group_size=32, affine).
+    let assert_q8_affine = |proj: &LinearProj, label: &str| {
+        let LinearProj::Quantized(ql) = proj else {
+            panic!("{label}: keep-Q8 opt-out must stay quantized");
+        };
+        assert_eq!(ql.bits(), 8, "{label}");
+        assert_eq!(ql.group_size(), 32, "{label}");
+        assert_eq!(ql.mode(), "affine", "{label}");
+    };
+    assert_q8_affine(&q8_model.fc, "q8 fc");
+    assert_q8_affine(
+        &q8_model.selector.hidden_projection,
+        "q8 selector.hidden_projection",
+    );
+
+    if mlx_core::accelerator::host_has_metal() {
+        // Default Metal path re-quantizes every tileable GGUF Q8_0 draft linear
+        // to `a4g64@t64` and promotes `selector.hidden_projection` to dense BF16.
+        let hidden = config.hidden_size as i64;
+        let intermediate = config.intermediate_size as i64;
+        let attention = (config.num_attention_heads * config.head_dim) as i64;
+        let kv = (config.num_key_value_heads * config.head_dim) as i64;
+        let conv =
+            (2 * config.conv_kernel_size * (config.hidden_size / config.conv_group_size)) as i64;
+        let taps = config.target_layers.len() as i64;
+        assert_q4_group64(&opt_model.fc, hidden, hidden * taps, "gguf->a4g64 fc");
+        for (li, layer) in opt_model.layers.iter().enumerate() {
+            assert_q4_group64(&layer.attention.q_proj, attention, hidden, "q_proj");
+            assert_q4_group64(&layer.attention.k_proj, kv, hidden, "k_proj");
+            assert_q4_group64(&layer.attention.v_proj, kv, hidden, "v_proj");
+            assert_q4_group64(&layer.attention.o_proj, hidden, attention, "o_proj");
+            assert_q4_group64(&layer.mlp.gate_proj, intermediate, hidden, "gate_proj");
+            assert_q4_group64(&layer.mlp.up_proj, intermediate, hidden, "up_proj");
+            assert_q4_group64(&layer.mlp.down_proj, hidden, intermediate, "down_proj");
+            assert_q4_group64(
+                &layer.attention_conv.kernel_projection,
+                conv,
+                hidden,
+                "attention_conv",
+            );
+            assert_q4_group64(&layer.mlp_conv.kernel_projection, conv, hidden, "mlp_conv");
+            assert!(
+                layer.attention.qkv_proj.is_some(),
+                "layer {li}: q|k|v must merge on a4g64@t64"
+            );
+            assert!(
+                layer.mlp.gate_up.is_some(),
+                "layer {li}: gate|up must merge on a4g64@t64"
+            );
+        }
+        assert!(
+            opt_model.context_kv.is_some(),
+            "cross-layer context_kv must merge on a4g64@t64"
+        );
+        assert!(
+            matches!(
+                opt_model.selector.hidden_projection,
+                LinearProj::Standard(_)
+            ),
+            "selector.hidden_projection must promote to dense BF16 on Metal"
+        );
+        assert_eq!(
+            opt_model
+                .selector
+                .hidden_projection
+                .get_weight()
+                .dtype()
+                .unwrap(),
+            DType::BFloat16
+        );
+        assert!(
+            opt_bytes < q8_bytes,
+            "re-quantized a4g64@t64 footprint ({opt_bytes} B) must be strictly smaller than Q8_0 ({q8_bytes} B)"
+        );
+
+        // Verify end-to-end forward + batched KV store + proposal works seamlessly.
+        let t0 = MxArray::random_normal(&[1, 4, hidden], 0.0, 0.2, Some(DType::BFloat16)).unwrap();
+        let t1 = MxArray::random_normal(&[1, 4, hidden], 0.0, 0.2, Some(DType::BFloat16)).unwrap();
+        let fused_opt = opt_model.fuse_context(&[t0.clone(), t1.clone()]).unwrap();
+        let fused_q8 = q8_model.fuse_context(&[t0, t1]).unwrap();
+        MxArray::eval_arrays(&[&fused_opt, &fused_q8]).unwrap();
+        let fo = fused_opt.to_float32().unwrap();
+        let fq = fused_q8.to_float32().unwrap();
+        assert!(fo.iter().all(|v| v.is_finite()));
+        let max_diff = fo
+            .iter()
+            .zip(fq.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_diff < 0.25,
+            "a4g64@t64 vs Q8_0 fuse_context max_diff={max_diff}"
+        );
+
+        let emb = Embedding::from_weight(
+            &MxArray::random_normal(
+                &[config.vocab_size as i64, hidden],
+                0.0,
+                0.2,
+                Some(DType::BFloat16),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut cache = DFlash2ContextCache::new(&opt_model.config);
+        opt_model
+            .append_context_batched_store(&mut cache, &fused_opt, 0, &[1, 2, 3, 4])
+            .unwrap();
+        let lattice = opt_model
+            .propose_tree_lattice(&emb, None, &mut cache, 5, 4)
+            .unwrap();
+        assert_eq!(lattice.slots, 4);
+        assert_eq!(lattice.top_k, 16);
+        assert_eq!(lattice.ids.len(), 4 * 16);
+    }
+}
+
+#[test]
+fn selector_topk16_without_double_cast_matches_edge_scores_oracle() {
+    let vocab = 64usize;
+    let rank = 256usize;
+    let hidden_dim = 64usize;
+    let length = 4usize;
+    let batch = 2usize;
+
+    let det_bf16 = |shape: &[i64], seed: u64, scale: f32| -> MxArray {
+        let len = shape.iter().product::<i64>() as usize;
+        let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut vals = Vec::with_capacity(len);
+        for _ in 0..len {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((s >> 33) as f32) / ((1u64 << 31) as f32) - 1.0;
+            vals.push(u * scale);
+        }
+        MxArray::from_float32(&vals, shape)
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap()
+    };
+
+    // Distinct BF16 logit values per position so top-16 candidate sets and
+    // ascending value ordering are unique (no cutoff ties).
+    let mut logit_vals = vec![-20.0f32; batch * length * vocab];
+    for b in 0..batch {
+        for pos in 0..length {
+            for r in 0..16usize {
+                let tok = (r * 3 + pos * 5 + b * 7 + 1) % vocab;
+                logit_vals[(b * length + pos) * vocab + tok] = -1.0 + (r as f32) * 0.5;
+            }
+        }
+    }
+    let logits_batched =
+        MxArray::from_float32(&logit_vals, &[batch as i64, length as i64, vocab as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+    let hidden_batched = det_bf16(&[batch as i64, length as i64, hidden_dim as i64], 4201, 0.4);
+
+    let pred_w = det_bf16(&[vocab as i64, rank as i64], 4202, 0.2);
+    let succ_w = det_bf16(&[vocab as i64, rank as i64], 4203, 0.2);
+    let proj_w = det_bf16(&[rank as i64, hidden_dim as i64], 4204, 0.2);
+
+    for softcap in [None, Some(20.0f32)] {
+        let selector = CandidateSelector {
+            predecessor_codebook: Embedding::from_weight(&pred_w).unwrap(),
+            successor_codebook: Embedding::from_weight(&succ_w).unwrap(),
+            hidden_projection: LinearProj::Standard(Linear::from_weights(&proj_w, None).unwrap()),
+            top_k: 16,
+            rank,
+            vocab_size: vocab,
+            valid_vocab_size: None,
+            post_softcap: softcap,
+        };
+
+        // Solo lane 0 vs direct BF16-unary `edge_scores` oracle.
+        let h0 = hidden_batched.slice_axis(0, 0, 1).unwrap();
+        let l0 = logits_batched.slice_axis(0, 0, 1).unwrap();
+        let anchor0 = MxArray::from_int32(&[11], &[1]).unwrap();
+        let (cands, scores) = selector
+            .select_lattice_arrays(&h0, &l0, &anchor0, None)
+            .unwrap();
+        let oracle_unary = l0.take_along_axis(&cands, -1).unwrap();
+        assert_eq!(oracle_unary.dtype().unwrap(), DType::BFloat16);
+        let projected0 = selector
+            .hidden_projection
+            .forward(&h0)
+            .unwrap()
+            .reshape(&[length as i64, 1, rank as i64])
+            .unwrap();
+        let oracle_scores = selector
+            .edge_scores(&cands, &oracle_unary, &projected0, &anchor0, length)
+            .unwrap();
+        MxArray::eval_arrays(&[&scores, &oracle_scores]).unwrap();
+        assert_eq!(
+            scores.to_float32().unwrap().as_ref(),
+            oracle_scores.to_float32().unwrap().as_ref(),
+            "solo select_lattice_arrays must be bit-identical to BF16-unary edge_scores oracle (softcap={softcap:?})"
+        );
+
+        // Batched 2 lanes must match solo lane-by-lane bit-for-bit.
+        let anchors = [11u32, 23u32];
+        let batched_pairs = selector
+            .select_lattice_arrays_batched(&hidden_batched, &logits_batched, &anchors, None)
+            .unwrap();
+        assert_eq!(batched_pairs.len(), batch);
+        for (i, &anchor) in anchors.iter().enumerate() {
+            let hi = hidden_batched
+                .slice_axis(0, i as i64, i as i64 + 1)
+                .unwrap();
+            let li = logits_batched
+                .slice_axis(0, i as i64, i as i64 + 1)
+                .unwrap();
+            let ai = MxArray::from_int32(&[anchor as i32], &[1]).unwrap();
+            let (solo_c, solo_s) = selector.select_lattice_arrays(&hi, &li, &ai, None).unwrap();
+            let (ref bat_c, ref bat_s) = batched_pairs[i];
+            MxArray::eval_arrays(&[&solo_c, &solo_s, bat_c, bat_s]).unwrap();
+            assert_eq!(
+                bat_c.to_int32().unwrap().as_ref(),
+                solo_c.to_int32().unwrap().as_ref(),
+                "batched lane {i} candidates mismatch (softcap={softcap:?})"
+            );
+            assert_eq!(
+                bat_s.to_float32().unwrap().as_ref(),
+                solo_s.to_float32().unwrap().as_ref(),
+                "batched lane {i} scores mismatch (softcap={softcap:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn append_context_batched_store_batches_five_layers_into_one_kv_store_dispatch() {
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-dflash2-batched-kv-store-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let json = serde_json::json!({
+        "architectures": ["DFlash2DraftModel"],
+        "hidden_size": 256,
+        "intermediate_size": 256,
+        "num_hidden_layers": 5,
+        "num_target_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 1,
+        "head_dim": 64,
+        "vocab_size": 64,
+        "rms_norm_eps": 1e-5,
+        "max_position_embeddings": 128,
+        "sliding_window": 16,
+        "layer_types": [
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention"
+        ],
+        "rope_theta": 10_000.0,
+        "dflash_config": {
+            "block_size": 8,
+            "conv_group_size": 16,
+            "conv_kernel_size": 2,
+            "mask_token_id": 0,
+            "selector_rank": 64,
+            "selector_top_k": 4,
+            "target_layer_ids": [0, 1],
+        },
+    });
+    super::write_test_checkpoint(&dir, &json).unwrap();
+    let (model, _) = super::load_dflash2(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(model.layers.len(), 5);
+
+    let mut batched = DFlash2ContextCache::new(&model.config);
+    let mut oracle = DFlash2ContextCache::new(&model.config);
+    let metal_batched =
+        unsafe { mlx_sys::mlx_metal_is_available() && mlx_sys::mlx_kv_store_batched_available() };
+
+    let make_fused = |rows: i64, seed: u64| -> MxArray {
+        let len = (rows * 256) as usize;
+        let mut s = seed;
+        let mut vals = Vec::with_capacity(len);
+        for _ in 0..len {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            vals.push((((s >> 33) as f32) / ((1u64 << 31) as f32) - 1.0) * 0.25);
+        }
+        MxArray::from_float32(&vals, &[1, rows, 256])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap()
+    };
+
+    let assert_caches_match = |label: &str, a: &DFlash2ContextCache, b: &DFlash2ContextCache| {
+        assert_eq!(a.logical_len(), b.logical_len(), "{label}: logical_len");
+        assert_eq!(a.kv_end, b.kv_end, "{label}: kv_end");
+        assert_eq!(a.token_history(), b.token_history(), "{label}: history");
+        for (li, (wa, wb)) in a.layers.iter().zip(b.layers.iter()).enumerate() {
+            assert_eq!(wa.start, wb.start, "{label} layer {li}: start");
+            assert_eq!(wa.end, wb.end, "{label} layer {li}: end");
+            let (ka, va) = wa.view().expect("batched view");
+            let (kb, vb) = wb.view().expect("oracle view");
+            MxArray::eval_arrays(&[&ka, &va, &kb, &vb]).unwrap();
+            assert_eq!(bits(&ka), bits(&kb), "{label} layer {li}: K mismatch");
+            assert_eq!(bits(&va), bits(&vb), "{label} layer {li}: V mismatch");
+        }
+    };
+
+    // Step 1: initial append (allocates ring buffers via fallback).
+    let f1 = make_fused(5, 101);
+    let t1 = [1u32, 2, 3, 4, 5];
+    model
+        .append_context_batched_store(&mut batched, &f1, 0, &t1)
+        .unwrap();
+    oracle.append(&model, &f1, 0, &t1).unwrap();
+    batched.eval().unwrap();
+    oracle.eval().unwrap();
+    assert_caches_match("step1-init", &batched, &oracle);
+
+    // Step 2: linear append `5..9` -> 5 layers MUST coalesce into 1 KvStoreRows!
+    let f2 = make_fused(4, 202);
+    let t2 = [6u32, 7, 8, 9];
+    f2.eval();
+    if metal_batched {
+        unsafe { mlx_sys::mlx_test_kquant_counting(true) };
+    }
+    model
+        .append_context_batched_store(&mut batched, &f2, 5, &t2)
+        .unwrap();
+    batched.eval().unwrap();
+    if metal_batched {
+        let stores = unsafe { mlx_sys::mlx_test_kquant_family_count(c"kv_store_rows".as_ptr()) };
+        unsafe { mlx_sys::mlx_test_kquant_counting(false) };
+        assert_eq!(
+            stores, 1,
+            "5-layer linear append must dispatch 1 batched KvStoreRows, got {stores}"
+        );
+    }
+    oracle.append(&model, &f2, 5, &t2).unwrap();
+    oracle.eval().unwrap();
+    assert_caches_match("step2-linear", &batched, &oracle);
+
+    // Step 3: advance to `14` (`9..14`), then straddle `slots = 16` (`14..19`: first=2, second=3).
+    let f3 = make_fused(5, 303);
+    let t3 = [10u32, 11, 12, 13, 14];
+    model
+        .append_context_batched_store(&mut batched, &f3, 9, &t3)
+        .unwrap();
+    oracle.append(&model, &f3, 9, &t3).unwrap();
+    batched.eval().unwrap();
+    oracle.eval().unwrap();
+    assert_caches_match("step3-prewrap", &batched, &oracle);
+
+    let f4 = make_fused(5, 404);
+    let t4 = [15u32, 16, 17, 18, 19];
+    f4.eval();
+    if metal_batched {
+        unsafe { mlx_sys::mlx_test_kquant_counting(true) };
+    }
+    model
+        .append_context_batched_store(&mut batched, &f4, 14, &t4)
+        .unwrap();
+    batched.eval().unwrap();
+    if metal_batched {
+        let stores = unsafe { mlx_sys::mlx_test_kquant_family_count(c"kv_store_rows".as_ptr()) };
+        unsafe { mlx_sys::mlx_test_kquant_counting(false) };
+        assert_eq!(
+            stores, 2,
+            "5-layer wraparound append must dispatch 2 batched KvStoreRows (not 10), got {stores}"
+        );
+    }
+    oracle.append(&model, &f4, 14, &t4).unwrap();
+    oracle.eval().unwrap();
+    assert_caches_match("step4-wraparound", &batched, &oracle);
+
+    // Step 5: post-wrap linear append `19..23` (slots 3..7) -> 1 KvStoreRows!
+    let f5 = make_fused(4, 505);
+    let t5 = [20u32, 21, 22, 23];
+    f5.eval();
+    if metal_batched {
+        unsafe { mlx_sys::mlx_test_kquant_counting(true) };
+    }
+    model
+        .append_context_batched_store(&mut batched, &f5, 19, &t5)
+        .unwrap();
+    batched.eval().unwrap();
+    if metal_batched {
+        let stores = unsafe { mlx_sys::mlx_test_kquant_family_count(c"kv_store_rows".as_ptr()) };
+        unsafe { mlx_sys::mlx_test_kquant_counting(false) };
+        assert_eq!(
+            stores, 1,
+            "5-layer post-wrap append must dispatch 1 batched KvStoreRows, got {stores}"
+        );
+    }
+    oracle.append(&model, &f5, 19, &t5).unwrap();
+    oracle.eval().unwrap();
+    assert_caches_match("step5-postwrap", &batched, &oracle);
+}

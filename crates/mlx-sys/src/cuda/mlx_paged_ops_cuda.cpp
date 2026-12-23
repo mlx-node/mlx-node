@@ -820,6 +820,7 @@ void validate_paged_prefill_inputs(
     int num_q_heads,
     int num_kv_heads,
     int head_size,
+    int sliding_window,
     KvDtype kv_dtype,
     bool int8_queries,
     float scale,
@@ -885,6 +886,11 @@ void validate_paged_prefill_inputs(
   if (committed_tokens < 0) {
     std::ostringstream msg;
     msg << "[validator] [" << op_name << "] committed_tokens must be >= 0";
+    throw std::invalid_argument(msg.str());
+  }
+  if (sliding_window < 0) {
+    std::ostringstream msg;
+    msg << "[validator] [" << op_name << "] sliding_window must be >= 0";
     throw std::invalid_argument(msg.str());
   }
   if (std::abs(scale * std::sqrt(static_cast<float>(head_size)) - 1.0f) >
@@ -1026,6 +1032,16 @@ void dispatch_paged_attention_cuda(
   const float softcapping = (softcap == 0.0f) ? 1.0f : softcap;
   const bool use_v2 = max_context_len > kPagedPartitionSize;
 
+  const bool use_grouped_gqa16_d128 =
+      (head_size == 128) &&
+      (num_kv_heads > 0) &&
+      ((num_q_heads / num_kv_heads) == 16) &&
+      (cache_mode == 1 || cache_mode == 2 || cache_mode == 3) &&
+      ((cache_mode == 1 && (block_size == 8 || block_size == 16 || block_size == 32)) ||
+       (cache_mode != 1 && (block_size == 16 || block_size == 32))) &&
+      (((reinterpret_cast<uintptr_t>(gpu_ptr<void>(k_pool)) |
+         reinterpret_cast<uintptr_t>(gpu_ptr<void>(v_pool))) & 15u) == 0);
+
   static constexpr const char* kStage1Entries[4][2][2] = {
       {
           {"mlx_paged_attention_cuda<0,false,false>",
@@ -1052,6 +1068,37 @@ void dispatch_paged_attention_cuda(
            "mlx_paged_attention_cuda<3,true,true>"},
       },
   };
+  static constexpr const char* kGroupedGqa16D128Entries[3][2][2] = {
+      {
+          {"mlx_paged_attention_grouped_gqa16_d128_cuda<1,false,false>",
+           "mlx_paged_attention_grouped_gqa16_d128_cuda<1,false,true>"},
+          {"mlx_paged_attention_grouped_gqa16_d128_cuda<1,true,false>",
+           "mlx_paged_attention_grouped_gqa16_d128_cuda<1,true,true>"},
+      },
+      {
+          {"mlx_paged_attention_grouped_gqa16_d128_cuda<2,false,false>",
+           "mlx_paged_attention_grouped_gqa16_d128_cuda<2,false,true>"},
+          {"mlx_paged_attention_grouped_gqa16_d128_cuda<2,true,false>",
+           "mlx_paged_attention_grouped_gqa16_d128_cuda<2,true,true>"},
+      },
+      {
+          {"mlx_paged_attention_grouped_gqa16_d128_cuda<3,false,false>",
+           "mlx_paged_attention_grouped_gqa16_d128_cuda<3,false,true>"},
+          {"mlx_paged_attention_grouped_gqa16_d128_cuda<3,true,false>",
+           "mlx_paged_attention_grouped_gqa16_d128_cuda<3,true,true>"},
+      },
+  };
+  const auto stage1_entry = [&](bool is_v2_kernel) -> const char* {
+    if (use_grouped_gqa16_d128) {
+      return kGroupedGqa16D128Entries[cache_mode - 1][is_varlen ? 1 : 0]
+                                     [is_v2_kernel ? 1 : 0];
+    }
+    return kStage1Entries[cache_mode][is_varlen ? 1 : 0][is_v2_kernel ? 1 : 0];
+  };
+  const uint32_t stage1_grid_y = static_cast<uint32_t>(
+      use_grouped_gqa16_d128 ? num_kv_heads : num_q_heads);
+  const uint32_t stage1_block_x =
+      use_grouped_gqa16_d128 ? 512u : static_cast<uint32_t>(kPagedAttnThreads);
   static constexpr const char* kReduceEntries[3][2] = {
       {"mlx_paged_attention_v2_reduce_cuda<0,false>",
        "mlx_paged_attention_v2_reduce_cuda<0,true>"},
@@ -1083,8 +1130,7 @@ void dispatch_paged_attention_cuda(
     encoder.set_output_array(out);
 
     auto kernel = cu::jit_kernel(
-        encoder.device(), kPagedOpsCudaSrc,
-        kStage1Entries[cache_mode][is_varlen ? 1 : 0][0]);
+        encoder.device(), kPagedOpsCudaSrc, stage1_entry(false));
     cu::KernelArgs args;
     args.append<CUdeviceptr>(0);
     args.append<CUdeviceptr>(0);
@@ -1119,7 +1165,7 @@ void dispatch_paged_attention_cuda(
     args.append<float>(softcapping);
 
     encoder.add_kernel_node_raw(
-        kernel, dim3(num_rows, num_q_heads, 1), dim3(kPagedAttnThreads, 1, 1),
+        kernel, dim3(num_rows, stage1_grid_y, 1), dim3(stage1_block_x, 1, 1),
         {}, 0, args.args());
     return;
   }
@@ -1183,8 +1229,7 @@ void dispatch_paged_attention_cuda(
   }
 
   auto stage1_kernel = cu::jit_kernel(
-      encoder.device(), kPagedOpsCudaSrc,
-      kStage1Entries[cache_mode][is_varlen ? 1 : 0][1]);
+      encoder.device(), kPagedOpsCudaSrc, stage1_entry(true));
   auto stage2_kernel = cu::jit_kernel(
       encoder.device(), kPagedOpsCudaSrc,
       kReduceEntries[out_mode][is_varlen ? 1 : 0]);
@@ -1260,8 +1305,8 @@ void dispatch_paged_attention_cuda(
     stage1_args.append<float>(softcapping);
 
     encoder.add_kernel_node_raw(
-        stage1_kernel, dim3(rows, num_q_heads, max_num_partitions),
-        dim3(kPagedAttnThreads, 1, 1), {}, 0, stage1_args.args());
+        stage1_kernel, dim3(rows, stage1_grid_y, max_num_partitions),
+        dim3(stage1_block_x, 1, 1), {}, 0, stage1_args.args());
 
     // Stage 2: FP32 partition-order reduction into final output.
     // Register scratch buffers with set_output_array (not set_input_array) so
@@ -1974,7 +2019,8 @@ class PagedPrefillAttentionCuda final : public Primitive {
       KvDtype kv_dtype,
       bool int8_queries,
       float scale,
-      bool has_gate = false)
+      bool has_gate = false,
+      int sliding_window = 0)
       : Primitive(stream),
         committed_tokens_(committed_tokens),
         rows_(rows),
@@ -1987,7 +2033,8 @@ class PagedPrefillAttentionCuda final : public Primitive {
         kv_dtype_(kv_dtype),
         int8_queries_(int8_queries),
         scale_(scale),
-        has_gate_(has_gate) {}
+        has_gate_(has_gate),
+        sliding_window_(sliding_window) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("PagedPrefillAttentionCuda requires CUDA");
@@ -2012,8 +2059,8 @@ class PagedPrefillAttentionCuda final : public Primitive {
     validate_paged_prefill_inputs(
         q, k_pool, v_pool, k_scale, v_scale, block_table, workspace,
         committed_tokens_, rows_, splits_, max_splits_, block_size_,
-        num_q_heads_, num_kv_heads_, head_size_, kv_dtype_, int8_queries_,
-        scale_, "PagedPrefillAttentionCuda::eval_gpu");
+        num_q_heads_, num_kv_heads_, head_size_, sliding_window_, kv_dtype_,
+        int8_queries_, scale_, "PagedPrefillAttentionCuda::eval_gpu");
 
     auto& encoder = cu::get_command_encoder(stream());
     std::vector<int32_t> host_table;
@@ -2076,6 +2123,7 @@ class PagedPrefillAttentionCuda final : public Primitive {
         static_cast<int64_t>(head_size_);
 
     const bool use_tc_d256 =
+        sliding_window_ == 0 &&
         !int8_queries_ &&
         encoder.device().compute_capability_major() >= 8 &&
         rows_ >= 17 &&
@@ -2198,6 +2246,7 @@ class PagedPrefillAttentionCuda final : public Primitive {
       split_args.append<int32_t>(num_kv_heads_);
       split_args.append<int32_t>(head_size_);
       split_args.append<float>(scale_);
+      split_args.append<int32_t>(sliding_window_);
 
       encoder.add_kernel_node_raw(
           split_kernel, dim3(num_fused_tiles, num_kv_heads_, splits_),
@@ -2262,7 +2311,8 @@ class PagedPrefillAttentionCuda final : public Primitive {
         num_q_heads_ == rhs->num_q_heads_ &&
         num_kv_heads_ == rhs->num_kv_heads_ && head_size_ == rhs->head_size_ &&
         kv_dtype_ == rhs->kv_dtype_ && int8_queries_ == rhs->int8_queries_ &&
-        scale_ == rhs->scale_ && has_gate_ == rhs->has_gate_;
+        scale_ == rhs->scale_ && has_gate_ == rhs->has_gate_ &&
+        sliding_window_ == rhs->sliding_window_;
   }
 
   DEFINE_NAME(PagedPrefillAttentionCuda);
@@ -2280,6 +2330,7 @@ class PagedPrefillAttentionCuda final : public Primitive {
   bool int8_queries_;
   float scale_;
   bool has_gate_;
+  int sliding_window_;
 };
 
 // =============================================================================
@@ -3298,7 +3349,7 @@ bool mlx_paged_query_codes_forward(
   }
 }
 
-bool mlx_paged_prefill_attention_forward(
+bool mlx_paged_prefill_attention_forward_with_window(
     mlx_array* q_ptr,
     mlx_array* k_pool_ptr,
     mlx_array* v_pool_ptr,
@@ -3313,6 +3364,7 @@ bool mlx_paged_prefill_attention_forward(
     int num_q_heads,
     int num_kv_heads,
     int head_size,
+    int sliding_window,
     uint8_t kv_dtype_raw,
     bool int8_queries,
     float scale,
@@ -3361,7 +3413,7 @@ bool mlx_paged_prefill_attention_forward(
     validate_paged_prefill_inputs(
         q_bf16, k_pool, v_pool, k_scale, v_scale, block_table, workspace,
         committed_tokens, rows, splits, max_splits, block_size, num_q_heads,
-        num_kv_heads, head_size, kv_dtype, int8_queries, scale,
+        num_kv_heads, head_size, sliding_window, kv_dtype, int8_queries, scale,
         "paged_prefill_attention");
     if (!detail::in_tracing()) {
       (void)block_table.is_available();
@@ -3394,7 +3446,8 @@ bool mlx_paged_prefill_attention_forward(
 
     auto primitive = std::make_shared<PagedPrefillAttentionCuda>(
         s, committed_tokens, rows, splits, max_splits, block_size, num_q_heads,
-        num_kv_heads, head_size, kv_dtype, int8_queries, scale, has_gate);
+        num_kv_heads, head_size, kv_dtype, int8_queries, scale, has_gate,
+        sliding_window);
     auto results = array::make_arrays(
         {Shape{rows, num_q_heads, head_size}, workspace.shape()},
         {bfloat16, float32}, std::move(primitive), std::move(inputs));
@@ -3422,7 +3475,38 @@ bool mlx_paged_prefill_attention_forward(
   }
 }
 
+bool mlx_paged_prefill_attention_forward(
+    mlx_array* q_ptr,
+    mlx_array* k_pool_ptr,
+    mlx_array* v_pool_ptr,
+    mlx_array* k_scale_ptr,
+    mlx_array* v_scale_ptr,
+    mlx_array* block_table_ptr,
+    mlx_array* workspace_ptr,
+    int committed_tokens,
+    int splits,
+    int max_splits,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    uint8_t kv_dtype_raw,
+    bool int8_queries,
+    float scale,
+    mlx_array** out_attention,
+    mlx_array** out_workspace) {
+  return mlx_paged_prefill_attention_forward_with_window(
+      q_ptr, k_pool_ptr, v_pool_ptr, k_scale_ptr, v_scale_ptr, block_table_ptr,
+      workspace_ptr, committed_tokens, splits, max_splits, block_size,
+      num_q_heads, num_kv_heads, head_size, /*sliding_window=*/0, kv_dtype_raw,
+      int8_queries, scale, out_attention, out_workspace);
+}
+
 bool mlx_paged_prefill_mpp_builds() {
+  return mlx::core::cu::is_available();
+}
+
+bool mlx_paged_prefill_swa_supported() {
   return mlx::core::cu::is_available();
 }
 

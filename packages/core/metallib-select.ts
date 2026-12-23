@@ -289,6 +289,16 @@ export const BRIDGE_KERNEL_MARKERS = [
 export const KQUANT_NAX_KERNEL_MARKERS = [
   'q4k_qmm_t_nax_bfloat16_t_gs_32_b_4_bm64_bn64_bk64_wm2_wn2_alN_true_batch_0',
   'q6k_qmm_t_nax_float_gs_16_b_6_bm64_bn64_bk64_wm2_wn2_alN_false_batch_1',
+  'q4k_qmm_matrix_nax_t64_m8_bf16',
+  'q4k_qmm_matrix_nax_t64_u_m8_bf16',
+  'q4k_qmm_matrix_nax_t64_u_m8_swiglu_bf16',
+  'q4k_qmm_matrix_nax_t64_u_col_m1_swiglu_bf16',
+  'a4g64_qmm_matrix_nax_t64_m8_bf16',
+  'a4g64_qmm_matrix_nax_t64_col_m1_bf16',
+  'q4k_qmm_matrix_nax_t64_u_m16_argmax_p1',
+  'q4k_qmm_matrix_nax_t64_u_argmax_p2',
+  'q4k_qmm_t_nax_t64_i8_swiglu_i8out_bf16',
+  'q4k_qmm_t_nax_t64_i8_u_swiglu_i8out_bf16',
 ] as const;
 
 /**

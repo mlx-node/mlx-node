@@ -1,10 +1,14 @@
+import { spawn } from 'node:child_process';
 import {
   chmodSync,
+  closeSync,
+  constants,
   type Dir,
   type Dirent,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   rmSync,
   symlinkSync,
@@ -18,6 +22,7 @@ import { MessageChannel } from 'node:worker_threads';
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import {
+  canLockColdSegments,
   clearColdCache,
   clearStateTierScanCache,
   createStateTierScanBudget,
@@ -38,6 +43,29 @@ import { connectDashboardApi, disconnectDashboardApi, mutate } from '../ui/src/l
 import { coldObjectCounts, evictPreview, hitRateSeries, sidecarReading } from '../ui/src/lib/cold-tier.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const DARWIN = process.platform === 'darwin';
+const DARWIN_O_EXLOCK = 0x20;
+const PERL = '/usr/bin/perl';
+const PERL_FLOCK =
+  '$| = 1; use Fcntl ":flock"; open F, "+<", $ARGV[0] or exit 4; flock(F, LOCK_EX|LOCK_NB) or exit 3; print "ok\\n"; <STDIN>';
+
+/** Hold a cross-process `flock(LOCK_EX | LOCK_NB)` on `path` matching native `ColdCacheManager`. */
+function perlFlockExclusive(path: string): Promise<{ result: 'ok' | number; release: () => Promise<void> }> {
+  const child = spawn(PERL, ['-e', PERL_FLOCK, path], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const exited = new Promise<number>((resolve) => child.once('exit', (code) => resolve(code ?? -1)));
+  const release = async (): Promise<void> => {
+    child.stdin.end();
+    await exited;
+  };
+  return new Promise((resolve) => {
+    let out = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      out += chunk.toString();
+      if (out.includes('ok')) resolve({ result: 'ok', release });
+    });
+    void exited.then((code) => resolve({ result: code, release }));
+  });
+}
 
 /** 64-char lowercase-hex block stem (valid canonical filename component). */
 function hexName(index: number): string {
@@ -199,6 +227,156 @@ describe('scanColdCache', () => {
     expect(after.totalBytes).toBe(0);
     expect(after.sidecarBytes).toBe(0);
   });
+
+  it('counts and removes .coldseg segment files in the process cold tier while ignoring lock and temp files', () => {
+    const now = Date.now();
+    stage(now);
+
+    const freshSeg = join(root, `seg-${'0'.repeat(15)}1.coldseg`);
+    writeFileSync(freshSeg, Buffer.alloc(120));
+    const freshWhen = new Date(now - 0.5 * DAY_MS);
+    utimesSync(freshSeg, freshWhen, freshWhen);
+
+    const oldSeg = join(root, `seg-${'0'.repeat(15)}2.coldseg`);
+    writeFileSync(oldSeg, Buffer.alloc(240));
+    const oldWhen = new Date(now - 10 * DAY_MS);
+    utimesSync(oldSeg, oldWhen, oldWhen);
+
+    // Non-canonical segment/lock/temp files and symlinked segments must be ignored.
+    const lockFile = join(root, 'lock');
+    const segTemp = join(root, '.seg-0123456789abcdef.123.456.tmp');
+    const badSeg = join(root, 'seg-0123456789ABCDEF.coldseg');
+    writeFileSync(lockFile, '');
+    writeFileSync(segTemp, Buffer.alloc(500));
+    writeFileSync(badSeg, Buffer.alloc(500));
+    symlinkSync(freshSeg, join(root, `seg-${'f'.repeat(16)}.coldseg`));
+
+    const info = scanColdCache(root);
+    // 4 legacy blocks + 2 real .coldseg segments (symlink + lock + temp + uppercase ignored).
+    expect(info.entryCount).toBe(6);
+    expect(info.sidecarCount).toBe(0);
+    expect(info.totalBytes).toBe(460); // 100 + 120 + 240
+    expect(info.ageHistogram).toEqual([
+      { label: '<1d', count: 2, bytes: 130 },
+      { label: '1-7d', count: 1, bytes: 20 },
+      { label: '7-30d', count: 2, bytes: 270 },
+      { label: '>30d', count: 1, bytes: 40 },
+    ]);
+
+    // Evict preview matches evictOlderThan(7, root) across blocks + unlocked segments when locking is supported.
+    const preview = evictPreview(info.ageHistogram, 7);
+    const evicted = evictOlderThan(7, root);
+    if (canLockColdSegments()) {
+      expect(evicted).toEqual({ removed: 3, freedBytes: 310 }); // 30 + 40 + 240
+      expect(preview).toEqual({ count: evicted.removed, bytes: evicted.freedBytes });
+      expect(existsSync(oldSeg)).toBe(false);
+    } else {
+      expect(evicted).toEqual({ removed: 2, freedBytes: 70 }); // 30 + 40 (segments skipped without OS lock)
+      expect(existsSync(oldSeg)).toBe(true);
+    }
+    expect(existsSync(freshSeg)).toBe(true);
+    expect(existsSync(lockFile)).toBe(true);
+    expect(existsSync(segTemp)).toBe(true);
+    expect(existsSync(badSeg)).toBe(true);
+
+    // clearColdCache removes remaining blocks + unlocked freshSeg while leaving lock/temp/strangers untouched.
+    if (canLockColdSegments()) {
+      expect(clearColdCache(root)).toEqual({ removed: 3, freedBytes: 150 }); // 10 + 20 + 120
+      expect(existsSync(freshSeg)).toBe(false);
+      const after = scanColdCache(root);
+      expect(after.entryCount).toBe(0);
+      expect(after.totalBytes).toBe(0);
+    } else {
+      expect(clearColdCache(root)).toEqual({ removed: 2, freedBytes: 30 }); // 10 + 20
+      expect(existsSync(freshSeg)).toBe(true);
+    }
+    expect(existsSync(lockFile)).toBe(true);
+    expect(existsSync(segTemp)).toBe(true);
+    expect(existsSync(badSeg)).toBe(true);
+    for (const stranger of STRANGERS) expect(existsSync(join(root, stranger))).toBe(true);
+  });
+
+  it('treats a segment-only process cold tier as non-empty and clearable when segment locking is available', () => {
+    const seg = join(root, `seg-${'a'.repeat(16)}.coldseg`);
+    writeFileSync(seg, Buffer.alloc(64));
+
+    const info = scanColdCache(root);
+    expect(info.entryCount).toBe(1);
+    expect(info.totalBytes).toBe(64);
+    expect(coldObjectCounts(info).objects).toBe(1);
+    if (canLockColdSegments()) {
+      expect(clearColdCache(root)).toEqual({ removed: 1, freedBytes: 64 });
+      expect(existsSync(seg)).toBe(false);
+    } else {
+      expect(clearColdCache(root)).toEqual({ removed: 0, freedBytes: 0 });
+      expect(existsSync(seg)).toBe(true);
+    }
+  });
+
+  it('skips .coldseg files when platform segment locking is unavailable while still removing .safetensors objects', () => {
+    const now = Date.now();
+    stage(now);
+    const oldSeg = join(root, `seg-${'0'.repeat(15)}a.coldseg`);
+    writeFileSync(oldSeg, Buffer.alloc(128));
+    const oldWhen = new Date(now - 20 * DAY_MS);
+    utimesSync(oldSeg, oldWhen, oldWhen);
+
+    expect(evictOlderThan(7, root, { canLockSegments: false })).toEqual({ removed: 2, freedBytes: 70 });
+    expect(existsSync(oldSeg)).toBe(true);
+
+    expect(clearColdCache(root, { canLockSegments: false })).toEqual({ removed: 2, freedBytes: 30 });
+    expect(existsSync(oldSeg)).toBe(true);
+  });
+
+  it.runIf(DARWIN)(
+    'never unlinks an active writer .coldseg locked via flock while still cleaning orphaned/inactive .coldseg files',
+    async () => {
+      const now = Date.now();
+      stage(now);
+
+      const activeSeg = join(root, `seg-${'0'.repeat(15)}1.coldseg`);
+      const orphanOldSeg = join(root, `seg-${'0'.repeat(15)}2.coldseg`);
+      const orphanFreshSeg = join(root, `seg-${'0'.repeat(15)}3.coldseg`);
+      writeFileSync(activeSeg, Buffer.alloc(200));
+      writeFileSync(orphanOldSeg, Buffer.alloc(300));
+      writeFileSync(orphanFreshSeg, Buffer.alloc(150));
+
+      const oldWhen = new Date(now - 15 * DAY_MS);
+      const freshWhen = new Date(now - 0.5 * DAY_MS);
+      // Age even the active segment past the cutoff to prove lock protection, not mtime, keeps it alive.
+      utimesSync(activeSeg, oldWhen, oldWhen);
+      utimesSync(orphanOldSeg, oldWhen, oldWhen);
+      utimesSync(orphanFreshSeg, freshWhen, freshWhen);
+
+      // 1. Cross-process exclusive flock (matches native ColdCacheManager's active segment lock).
+      const lock = existsSync(PERL) ? await perlFlockExclusive(activeSeg) : null;
+      const fallbackFd =
+        lock === null
+          ? openSync(activeSeg, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | DARWIN_O_EXLOCK)
+          : undefined;
+      try {
+        if (lock !== null) expect(lock.result).toBe('ok');
+
+        // evictOlderThan removes old blocks + unlocked orphanOldSeg, but leaves locked activeSeg untouched.
+        expect(evictOlderThan(7, root)).toEqual({ removed: 3, freedBytes: 370 }); // 30 + 40 + 300
+        expect(existsSync(activeSeg)).toBe(true);
+        expect(existsSync(orphanOldSeg)).toBe(false);
+        expect(existsSync(orphanFreshSeg)).toBe(true);
+
+        // clearColdCache removes remaining blocks + unlocked orphanFreshSeg, still preserving locked activeSeg.
+        expect(clearColdCache(root)).toEqual({ removed: 3, freedBytes: 180 }); // 10 + 20 + 150
+        expect(existsSync(activeSeg)).toBe(true);
+        expect(existsSync(orphanFreshSeg)).toBe(false);
+      } finally {
+        if (lock !== null) await lock.release();
+        if (fallbackFd !== undefined) closeSync(fallbackFd);
+      }
+
+      // 2. Once the active writer releases its lock (sealed/exited), clearColdCache cleans it up cleanly.
+      expect(clearColdCache(root)).toEqual({ removed: 1, freedBytes: 200 });
+      expect(existsSync(activeSeg)).toBe(false);
+    },
+  );
 
   it('reports exists:false and zero counts for a missing root', () => {
     const missing = join(root, 'does', 'not', 'exist');
@@ -800,9 +978,12 @@ describe('symlinked cold-cache root (Finding 3)', () => {
       // A foreign canonical-looking block behind a symlinked root, aged well past
       // any eviction cutoff so a followed symlink would definitely delete it.
       const block = join(victimBase, hexName(1));
+      const segment = join(victimBase, `seg-${'0'.repeat(15)}1.coldseg`);
       writeFileSync(block, Buffer.alloc(10));
+      writeFileSync(segment, Buffer.alloc(20));
       const old = new Date(Date.now() - 40 * DAY_MS);
       utimesSync(block, old, old);
+      utimesSync(segment, old, old);
 
       const linkRoot = join(root, 'link-to-victim');
       symlinkSync(victimBase, linkRoot);
@@ -812,8 +993,9 @@ describe('symlinked cold-cache root (Finding 3)', () => {
       expect(clearColdCache(linkRoot)).toEqual({ removed: 0, freedBytes: 0 });
       expect(evictOlderThan(7, linkRoot)).toEqual({ removed: 0, freedBytes: 0 });
 
-      // The foreign target survives untouched.
+      // The foreign targets survive untouched.
       expect(existsSync(block)).toBe(true);
+      expect(existsSync(segment)).toBe(true);
     } finally {
       rmSync(victimBase, { recursive: true, force: true });
     }

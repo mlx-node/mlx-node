@@ -1292,63 +1292,829 @@ inkling2_q8_sym_matmul_bf16(
 }
 
 // ============================================================================
-// 19. Apple M5 Max NAX Symmetric Q8_0 (`mpp::tensor_ops::matmul2d`)
-//     Single-pass 0-ULP exact dequant: EVERY int8 (`[-128, 127]`) is 100% BIT-EXACT
-//     in `bfloat16`! 128 threads = 32 rows x 4 groups (1 full 32B Q8_0 group per thread,
-//     4 threads = 128B cacheline per row, ZERO branch for scale load!).
-//     Computes exact FP32 group dot `Dtmp = A_bf16 @ q_i8_bf16^T` via single NAX
-//     `matmul2d(32, 32, 32, mode::multiply)` -> 2x fewer A reads & 2x fewer TGs on lm_head!
-//     FMA `Dacc += Dtmp * scale_f16[n, g]`, 4 SGs split-K (KS=4), 12.5 KB overlaid smem,
-//     0-ULP batch-size invariant across ALL `M in 1..=32`!
+// 19. Apple10+ (M5/M6+) NAX Symmetric Q8_0 (`mpp::tensor_ops::matmul2d`)
+//     Zero-staging, zero-K-loop-barrier, zero-`dextents` `MatmulLaneQuads`
+//     (`KS=8`, 256 threads/TG, 8.25 KB smem):
+//     - Direct `int8_t` right-input cooperative tensor (`bfloat x int8_t -> float`,
+//       ZERO `bfloat()` unpack casts, ZERO TG staging, ZERO K-loop barriers).
+//     - Zero host `x` padding copies across ALL `M = 1..=16384`:
+//       * `TSM=8` and `TSM=16` (and partial `TSM=32` tail tiles with `live < 32`)
+//         load `ct_a` directly via clamped row pointers (`min(r, live - 1)`) so
+//         there are ZERO OOB reads, ZERO `dextents`, and ZERO padding allocations.
+//       * Full `TSM=32` tiles (`live == 32`) use pure static
+//         `metal::extents<int32_t, 32, 32>()` to preserve peak prefill throughput
+//         without register spill pressure.
+//     - Hoisted `full_n` fast path with 1-step software-pipelined weight/scale
+//       prefetch hiding DRAM latency behind NAX execution.
+//     - `M > 16` (`nax_bf16`) adds 8-row-strip (`kGroupM = 8`) 2D SLC tile swizzle
+//       so `M = 805..2048` prefill keeps both `A` and `W` hot in SLC (~46-49 TFLOPS).
+//     - ALL 4 NAX kernels share IDENTICAL `BK=32, KS=8` group accumulation & `s=0..7`
+//       reduction order -> 0-ULP bit-exact parity across ALL `M = 1..=16384` and ALL `N`!
 //
-//     - `inkling2_q8_sym_matmul_nax_bf16`: dense Q8_0 (+ optional BF16 tail) & `lm_head`
+//     - `inkling2_q8_sym_matmul_nax_m8_n32_bf16`: `1 <= M <= 8` (`TSM=8, TSN=32`) & `lm_head`
+//     - `inkling2_q8_sym_matmul_nax_m8_bf16`: `9 <= M <= 16` (`TSM=16, TSN=32`) & `lm_head`
+//     - `inkling2_q8_sym_matmul_nax_bf16`: `17 <= M <= 16384` (`TSM=32, TSN=32`) & `lm_head`
 //     - `inkling2_lm_head_q8_nax_softcap_argmax_p1`: zero-DRAM-logits softcap + argmax p1
 // ============================================================================
-inline void inkling2_stage_sym_q8_16_bf16(uint4 p, threadgroup bfloat *dst) {
-  threadgroup bfloat4 *dst4 = reinterpret_cast<threadgroup bfloat4 *>(dst);
-  dst4[0] = bfloat4(as_type<char4>(p.x ^ 0x80808080u));
-  dst4[1] = bfloat4(as_type<char4>(p.y ^ 0x80808080u));
-  dst4[2] = bfloat4(as_type<char4>(p.z ^ 0x80808080u));
-  dst4[3] = bfloat4(as_type<char4>(p.w ^ 0x80808080u));
+inline ushort2 inkling2_matmul_lane_quads(ushort lane) {
+  return ushort2(
+      ((lane >> 3) & 1) * 8 + (lane & 1) * 4,
+      ((lane >> 4) & 1) * 4 + ((lane >> 1) & 3));
 }
 
-inline void inkling2_stage_zero_16_bf16(threadgroup bfloat *dst) {
-  threadgroup bfloat4 *dst4 = reinterpret_cast<threadgroup bfloat4 *>(dst);
-  const bfloat4 z = bfloat4(bfloat(0.0f));
-  dst4[0] = z;
-  dst4[1] = z;
-  dst4[2] = z;
-  dst4[3] = z;
-}
+// Clamped-row register-`ct_a` `MatmulLaneQuads` exact symmetric Q8_0 tile
+// (`TSM in {8, 16, 32}`, `TSN in {16, 32}`, `BK = 32`, `KS = 8`, 256 threads/TG).
+// Handles ANY `1 <= live <= TSM` with ZERO host `x` padding copies and ZERO
+// `dextents` bounds checks inside the K-loop: inactive row pointers clamp to
+// `live - 1`, and padded rows `[live, TSM)` are never stored in the epilogue.
+// Because Metal 4 MPP requires `descriptor.m == 16 || descriptor.m == 32` when
+// both inputs are cooperative tensors, `TSM=8` runs `kOpM=16` with `ct_a[4..7]`
+// and `ct_a[12..15]` zero-initialized once before the K-loop (zero extra loads,
+// only rows 0..7 accumulated).
+template <int TSM, int TSN, bool PtrStep, class Epilogue>
+inline void inkling2_q8_sym_mlq_nax_tile_cta(
+    device const bfloat *x,
+    device const uint4 *w_u4,
+    device const half *scales,
+    uint m0,
+    uint n0,
+    uint live,
+    uint cols,
+    uint N,
+    uint K,
+    threadgroup float (*parts)[8][TSN + 1],
+    uint lane,
+    uint sg,
+    Epilogue epilogue) {
+  static_assert(TSM == 8 || TSM == 16 || TSM == 32, "MLQ tile supports TSM=8, 16, or 32");
+  static_assert(TSN == 16 || TSN == 32, "MLQ tile supports TSN=16 or TSN=32");
+  constexpr ushort kJ = TSN / 8;
+  constexpr uint kHalves = uint(TSM) / 8u;
+  constexpr int kOpM = (TSM < 16) ? 16 : TSM;
 
-inline void inkling2_stage_sym_q8_32_bf16(uint4 p0, uint4 p1, threadgroup bfloat *dst) {
-  threadgroup bfloat4 *dst4 = reinterpret_cast<threadgroup bfloat4 *>(dst);
-  dst4[0] = bfloat4(as_type<char4>(p0.x ^ 0x80808080u));
-  dst4[1] = bfloat4(as_type<char4>(p0.y ^ 0x80808080u));
-  dst4[2] = bfloat4(as_type<char4>(p0.z ^ 0x80808080u));
-  dst4[3] = bfloat4(as_type<char4>(p0.w ^ 0x80808080u));
-  dst4[4] = bfloat4(as_type<char4>(p1.x ^ 0x80808080u));
-  dst4[5] = bfloat4(as_type<char4>(p1.y ^ 0x80808080u));
-  dst4[6] = bfloat4(as_type<char4>(p1.z ^ 0x80808080u));
-  dst4[7] = bfloat4(as_type<char4>(p1.w ^ 0x80808080u));
-}
+  const uint n_groups = K >> 5u;
+  const ulong row_u32_stride = ulong(n_groups) * 8ul;
+  const device uint *w_u32 = reinterpret_cast<const device uint *>(w_u4);
 
-inline void inkling2_stage_zero_32_bf16(threadgroup bfloat *dst) {
-  threadgroup bfloat4 *dst4 = reinterpret_cast<threadgroup bfloat4 *>(dst);
-  const bfloat4 z = bfloat4(bfloat(0.0f));
+  const ushort2 coord = inkling2_matmul_lane_quads(ushort(lane));
+  const ushort cx = coord.x;
+  const uint chunk = uint(cx) >> 2u;
+
+  constexpr auto desc_mul = matmul2d_descriptor(
+      kOpM,
+      TSN,
+      32,
+      false,
+      true,
+      false,
+      matmul2d_descriptor::mode::multiply);
+  matmul2d<desc_mul, metal::execution_simdgroup> op;
+
+  const device bfloat *x_rows = x + ulong(m0) * ulong(K);
+  auto ct_a = op.template get_left_input_cooperative_tensor<bfloat, int8_t, float>();
+  auto rt = op.template get_right_input_cooperative_tensor<bfloat, int8_t, float>();
+  auto acc = op.template get_destination_cooperative_tensor<
+      decltype(ct_a), decltype(rt), float>();
+  auto tmp = op.template get_destination_cooperative_tensor<
+      decltype(ct_a), decltype(rt), float>();
   #pragma unroll
-  for (uint i = 0u; i < 8u; ++i) {
-    dst4[i] = z;
+  for (uint16_t e = 0u; e < acc.get_capacity(); ++e) {
+    acc[e] = 0.0f;
+  }
+  if constexpr (TSM == 8) {
+    ct_a[4] = bfloat(0.0f);
+    ct_a[5] = bfloat(0.0f);
+    ct_a[6] = bfloat(0.0f);
+    ct_a[7] = bfloat(0.0f);
+    ct_a[12] = bfloat(0.0f);
+    ct_a[13] = bfloat(0.0f);
+    ct_a[14] = bfloat(0.0f);
+    ct_a[15] = bfloat(0.0f);
+  }
+
+  const uint last = live - 1u;
+  const device bfloat *xr0 =
+      x_rows + ulong(min(uint(coord.y) + 0u, last)) * ulong(K) + ulong(cx);
+  const device bfloat *xr1 = (TSM >= 16)
+      ? (x_rows + ulong(min(uint(coord.y) + 8u, last)) * ulong(K) + ulong(cx))
+      : xr0;
+  const device bfloat *xr2 = (TSM >= 32)
+      ? (x_rows + ulong(min(uint(coord.y) + 16u, last)) * ulong(K) + ulong(cx))
+      : xr0;
+  const device bfloat *xr3 = (TSM >= 32)
+      ? (x_rows + ulong(min(uint(coord.y) + 24u, last)) * ulong(K) + ulong(cx))
+      : xr0;
+
+  const bool full_n = (cols == uint(TSN));
+  const uint col_y0 = n0 + uint(coord.y);
+  const device uint *w_base =
+      w_u32 + ulong(min(col_y0, N - 1u)) * row_u32_stride + ulong(chunk);
+  const ulong step8 = 8ul * row_u32_stride;
+  const bool sc_valid = (lane < cols);
+  const device half *sc_row = scales + ulong(min(n0 + lane, N - 1u)) * ulong(n_groups);
+
+  const auto run_step_ptrs = [&](const device bfloat *p0,
+                                 const device bfloat *p1,
+                                 const device bfloat *p2,
+                                 const device bfloat *p3,
+                                 const thread uint (&lo_w)[kJ],
+                                 const thread uint (&hi_w)[kJ],
+                                 float sc_l) __attribute__((always_inline)) {
+    const bfloat4 a0_lo = *reinterpret_cast<const device bfloat4 *>(p0);
+    const bfloat4 a0_hi = *reinterpret_cast<const device bfloat4 *>(p0 + 16u);
+    #pragma unroll
+    for (ushort j = 0; j < kJ; ++j) {
+      const char4 lo = as_type<char4>(lo_w[j] ^ 0x80808080u);
+      const char4 hi = as_type<char4>(hi_w[j] ^ 0x80808080u);
+      #pragma unroll
+      for (ushort i = 0; i < 4; ++i) {
+        rt[4u * j + i] = lo[i];
+        rt[4u * kJ + 4u * j + i] = hi[i];
+      }
+    }
+    ct_a[0] = a0_lo.x;
+    ct_a[1] = a0_lo.y;
+    ct_a[2] = a0_lo.z;
+    ct_a[3] = a0_lo.w;
+    ct_a[8] = a0_hi.x;
+    ct_a[9] = a0_hi.y;
+    ct_a[10] = a0_hi.z;
+    ct_a[11] = a0_hi.w;
+    if constexpr (TSM >= 16) {
+      const bfloat4 a1_lo = *reinterpret_cast<const device bfloat4 *>(p1);
+      const bfloat4 a1_hi = *reinterpret_cast<const device bfloat4 *>(p1 + 16u);
+      ct_a[4] = a1_lo.x;
+      ct_a[5] = a1_lo.y;
+      ct_a[6] = a1_lo.z;
+      ct_a[7] = a1_lo.w;
+      ct_a[12] = a1_hi.x;
+      ct_a[13] = a1_hi.y;
+      ct_a[14] = a1_hi.z;
+      ct_a[15] = a1_hi.w;
+    } else {
+      (void)p1;
+    }
+    if constexpr (TSM >= 32) {
+      const bfloat4 a2_lo = *reinterpret_cast<const device bfloat4 *>(p2);
+      const bfloat4 a2_hi = *reinterpret_cast<const device bfloat4 *>(p2 + 16u);
+      const bfloat4 a3_lo = *reinterpret_cast<const device bfloat4 *>(p3);
+      const bfloat4 a3_hi = *reinterpret_cast<const device bfloat4 *>(p3 + 16u);
+      ct_a[16] = a2_lo.x;
+      ct_a[17] = a2_lo.y;
+      ct_a[18] = a2_lo.z;
+      ct_a[19] = a2_lo.w;
+      ct_a[20] = a3_lo.x;
+      ct_a[21] = a3_lo.y;
+      ct_a[22] = a3_lo.z;
+      ct_a[23] = a3_lo.w;
+      ct_a[24] = a2_hi.x;
+      ct_a[25] = a2_hi.y;
+      ct_a[26] = a2_hi.z;
+      ct_a[27] = a2_hi.w;
+      ct_a[28] = a3_hi.x;
+      ct_a[29] = a3_hi.y;
+      ct_a[30] = a3_hi.z;
+      ct_a[31] = a3_hi.w;
+    } else {
+      (void)p2;
+      (void)p3;
+    }
+
+    op.run(ct_a, rt, tmp);
+
+    const float s0 = simd_shuffle(sc_l, cx + 0);
+    const float s1 = simd_shuffle(sc_l, cx + 1);
+    const float s2 = simd_shuffle(sc_l, cx + 2);
+    const float s3 = simd_shuffle(sc_l, cx + 3);
+    if constexpr (TSM == 8 && TSN == 16) {
+      acc[0] = fma(tmp[0], s0, acc[0]);
+      acc[1] = fma(tmp[1], s1, acc[1]);
+      acc[2] = fma(tmp[2], s2, acc[2]);
+      acc[3] = fma(tmp[3], s3, acc[3]);
+    } else if constexpr (TSM == 8 && TSN == 32) {
+      acc[0] = fma(tmp[0], s0, acc[0]);
+      acc[1] = fma(tmp[1], s1, acc[1]);
+      acc[2] = fma(tmp[2], s2, acc[2]);
+      acc[3] = fma(tmp[3], s3, acc[3]);
+      acc[8]  = fma(tmp[8],  simd_shuffle(sc_l, cx + 16), acc[8]);
+      acc[9]  = fma(tmp[9],  simd_shuffle(sc_l, cx + 17), acc[9]);
+      acc[10] = fma(tmp[10], simd_shuffle(sc_l, cx + 18), acc[10]);
+      acc[11] = fma(tmp[11], simd_shuffle(sc_l, cx + 19), acc[11]);
+    } else if constexpr (TSM == 16 && TSN == 16) {
+      acc[0] = fma(tmp[0], s0, acc[0]);
+      acc[1] = fma(tmp[1], s1, acc[1]);
+      acc[2] = fma(tmp[2], s2, acc[2]);
+      acc[3] = fma(tmp[3], s3, acc[3]);
+      acc[4] = fma(tmp[4], s0, acc[4]);
+      acc[5] = fma(tmp[5], s1, acc[5]);
+      acc[6] = fma(tmp[6], s2, acc[6]);
+      acc[7] = fma(tmp[7], s3, acc[7]);
+    } else if constexpr (TSM == 16 && TSN == 32) {
+      const float s4 = simd_shuffle(sc_l, cx + 16);
+      const float s5 = simd_shuffle(sc_l, cx + 17);
+      const float s6 = simd_shuffle(sc_l, cx + 18);
+      const float s7 = simd_shuffle(sc_l, cx + 19);
+      acc[0]  = fma(tmp[0],  s0, acc[0]);
+      acc[1]  = fma(tmp[1],  s1, acc[1]);
+      acc[2]  = fma(tmp[2],  s2, acc[2]);
+      acc[3]  = fma(tmp[3],  s3, acc[3]);
+      acc[4]  = fma(tmp[4],  s0, acc[4]);
+      acc[5]  = fma(tmp[5],  s1, acc[5]);
+      acc[6]  = fma(tmp[6],  s2, acc[6]);
+      acc[7]  = fma(tmp[7],  s3, acc[7]);
+      acc[8]  = fma(tmp[8],  s4, acc[8]);
+      acc[9]  = fma(tmp[9],  s5, acc[9]);
+      acc[10] = fma(tmp[10], s6, acc[10]);
+      acc[11] = fma(tmp[11], s7, acc[11]);
+      acc[12] = fma(tmp[12], s4, acc[12]);
+      acc[13] = fma(tmp[13], s5, acc[13]);
+      acc[14] = fma(tmp[14], s6, acc[14]);
+      acc[15] = fma(tmp[15], s7, acc[15]);
+    } else {
+      // TSM == 32, TSN == 32
+      const float s4 = simd_shuffle(sc_l, cx + 16);
+      const float s5 = simd_shuffle(sc_l, cx + 17);
+      const float s6 = simd_shuffle(sc_l, cx + 18);
+      const float s7 = simd_shuffle(sc_l, cx + 19);
+      #pragma unroll
+      for (ushort f = 0; f < 2; ++f) {
+        const ushort b = f * 16;
+        acc[b + 0]  = fma(tmp[b + 0],  s0, acc[b + 0]);
+        acc[b + 1]  = fma(tmp[b + 1],  s1, acc[b + 1]);
+        acc[b + 2]  = fma(tmp[b + 2],  s2, acc[b + 2]);
+        acc[b + 3]  = fma(tmp[b + 3],  s3, acc[b + 3]);
+        acc[b + 4]  = fma(tmp[b + 4],  s0, acc[b + 4]);
+        acc[b + 5]  = fma(tmp[b + 5],  s1, acc[b + 5]);
+        acc[b + 6]  = fma(tmp[b + 6],  s2, acc[b + 6]);
+        acc[b + 7]  = fma(tmp[b + 7],  s3, acc[b + 7]);
+        acc[b + 8]  = fma(tmp[b + 8],  s4, acc[b + 8]);
+        acc[b + 9]  = fma(tmp[b + 9],  s5, acc[b + 9]);
+        acc[b + 10] = fma(tmp[b + 10], s6, acc[b + 10]);
+        acc[b + 11] = fma(tmp[b + 11], s7, acc[b + 11]);
+        acc[b + 12] = fma(tmp[b + 12], s4, acc[b + 12]);
+        acc[b + 13] = fma(tmp[b + 13], s5, acc[b + 13]);
+        acc[b + 14] = fma(tmp[b + 14], s6, acc[b + 14]);
+        acc[b + 15] = fma(tmp[b + 15], s7, acc[b + 15]);
+      }
+    }
+  };
+
+  if (full_n) {
+    if constexpr (PtrStep) {
+      if (sg < n_groups) {
+        const device uint *wg = w_base + ulong(sg) * 8ul;
+        const device half *sp = sc_row + sg;
+        const ulong g0_off = ulong(sg) * 32ul;
+        const device bfloat *p0 = xr0 + g0_off;
+        const device bfloat *p1 = xr1 + g0_off;
+        uint lo_cur[kJ], hi_cur[kJ];
+        float sc_cur = float(*sp);
+        #pragma unroll
+        for (ushort j = 0; j < kJ; ++j) {
+          const device uint *wp = wg + ulong(j) * step8;
+          lo_cur[j] = wp[0];
+          hi_cur[j] = wp[4];
+        }
+        const uint n_iters = (n_groups - 1u - sg) >> 3u;
+        for (uint it = 0u; it < n_iters; ++it) {
+          wg += 64u;
+          sp += 8u;
+          uint lo_nxt[kJ], hi_nxt[kJ];
+          const float sc_nxt = float(*sp);
+          #pragma unroll
+          for (ushort j = 0; j < kJ; ++j) {
+            const device uint *wp = wg + ulong(j) * step8;
+            lo_nxt[j] = wp[0];
+            hi_nxt[j] = wp[4];
+          }
+          run_step_ptrs(p0, p1, p0, p0, lo_cur, hi_cur, sc_cur);
+          p0 += 256u;
+          if constexpr (TSM >= 16) {
+            p1 += 256u;
+          }
+          #pragma unroll
+          for (ushort j = 0; j < kJ; ++j) {
+            lo_cur[j] = lo_nxt[j];
+            hi_cur[j] = hi_nxt[j];
+          }
+          sc_cur = sc_nxt;
+        }
+        run_step_ptrs(p0, p1, p0, p0, lo_cur, hi_cur, sc_cur);
+      }
+    } else {
+      if (sg < n_groups) {
+        uint lo_cur[kJ], hi_cur[kJ];
+        float sc_cur = float(sc_row[sg]);
+        {
+          const device uint *wg = w_base + ulong(sg) * 8ul;
+          #pragma unroll
+          for (ushort j = 0; j < kJ; ++j) {
+            const device uint *wp = wg + ulong(j) * step8;
+            lo_cur[j] = wp[0];
+            hi_cur[j] = wp[4];
+          }
+        }
+        for (uint g = sg; g < n_groups; g += 8u) {
+          uint lo_nxt[kJ], hi_nxt[kJ];
+          float sc_nxt = 0.0f;
+          const uint gn = g + 8u;
+          if (gn < n_groups) {
+            sc_nxt = float(sc_row[gn]);
+            const device uint *wg = w_base + ulong(gn) * 8ul;
+            #pragma unroll
+            for (ushort j = 0; j < kJ; ++j) {
+              const device uint *wp = wg + ulong(j) * step8;
+              lo_nxt[j] = wp[0];
+              hi_nxt[j] = wp[4];
+            }
+          }
+          const ulong k_off = ulong(g) * 32ul;
+          run_step_ptrs(
+              xr0 + k_off, xr1 + k_off, xr2 + k_off, xr3 + k_off,
+              lo_cur, hi_cur, sc_cur);
+          #pragma unroll
+          for (ushort j = 0; j < kJ; ++j) {
+            lo_cur[j] = lo_nxt[j];
+            hi_cur[j] = hi_nxt[j];
+          }
+          sc_cur = sc_nxt;
+        }
+      }
+    }
+  } else {
+    for (uint g = sg; g < n_groups; g += 8u) {
+      const float sc_l = sc_valid ? float(sc_row[g]) : 0.0f;
+      uint lo_w[kJ], hi_w[kJ];
+      const ulong g_off = ulong(g) * 8ul + ulong(chunk);
+      #pragma unroll
+      for (ushort j = 0; j < kJ; ++j) {
+        const uint col = col_y0 + 8u * uint(j);
+        if (col < N) {
+          const device uint *wp = w_u32 + ulong(col) * row_u32_stride + g_off;
+          lo_w[j] = wp[0];
+          hi_w[j] = wp[4];
+        } else {
+          lo_w[j] = 0x80808080u;
+          hi_w[j] = 0x80808080u;
+        }
+      }
+      const ulong k_off = ulong(g) * 32ul;
+      run_step_ptrs(
+          xr0 + k_off, xr1 + k_off, xr2 + k_off, xr3 + k_off,
+          lo_w, hi_w, sc_l);
+    }
+  }
+
+  for (uint h = 0u; h < kHalves; ++h) {
+    const uint h_row0 = h * 8u;
+    if (h_row0 >= live) {
+      break;
+    }
+    const uint h_live = min(8u, live - h_row0);
+    if (h > 0u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (uint(coord.y) < h_live) {
+      const uint lr = uint(coord.y);
+      const uint b = (TSM == 32) ? ((h >> 1u) * 16u + (h & 1u) * 4u) : (h * 4u);
+      parts[sg][lr][cx + 0] = acc[b + 0];
+      parts[sg][lr][cx + 1] = acc[b + 1];
+      parts[sg][lr][cx + 2] = acc[b + 2];
+      parts[sg][lr][cx + 3] = acc[b + 3];
+      if constexpr (TSN == 32) {
+        parts[sg][lr][cx + 16] = acc[b + 8];
+        parts[sg][lr][cx + 17] = acc[b + 9];
+        parts[sg][lr][cx + 18] = acc[b + 10];
+        parts[sg][lr][cx + 19] = acc[b + 11];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    epilogue(h, h_row0, h_live);
   }
 }
 
-// Small-M (`1 <= M <= 8`) Apple M5 Max NAX Symmetric Q8_0 matmul (+ optional BF16 tail) & `lm_head`.
-// `TSM=8, TSN=16, BK=32, KS=4`, per-SG staging with register prefetch & `simdgroup_barrier`
-// (ZERO K-loop `threadgroup_barrier`s, 2x more TGs -> saturates all 40 M5 Max cores, 4.8 KB smem!).
-// Identical `BK=32, KS=4` NAX accumulation & SG reduction order as `inkling2_q8_sym_matmul_nax_bf16`
-// -> 0-ULP bit-exact parity across ALL M = 1..=2048!
-// Grid: (ceil(N / 16) + (has_aux ? ceil(N_aux / 16) : 0), 1, 1), TG: (128, 1, 1).
-[[kernel, max_total_threads_per_threadgroup(128)]] void
+// Pure-static `metal::tensor(xp, extents<32, TSM>)` `MatmulLaneQuads` exact
+// symmetric Q8_0 tile used for full `TSM=32` tiles (`live == 32`) so large
+// prefill (`M = 32..16384`) avoids extra `ct_a` register pressure.
+template <int TSM, int TSN, bool PtrStep, class Epilogue>
+inline void inkling2_q8_sym_mlq_nax_tile_tensor(
+    device const bfloat *x,
+    device const uint4 *w_u4,
+    device const half *scales,
+    uint m0,
+    uint n0,
+    uint live,
+    uint cols,
+    uint N,
+    uint K,
+    threadgroup float (*parts)[8][TSN + 1],
+    uint lane,
+    uint sg,
+    Epilogue epilogue) {
+  static_assert(TSM == 8 || TSM == 16 || TSM == 32, "MLQ tile supports TSM=8, 16, or 32");
+  static_assert(TSN == 16 || TSN == 32, "MLQ tile supports TSN=16 or TSN=32");
+  constexpr ushort kJ = TSN / 8;
+  constexpr uint kHalves = uint(TSM) / 8u;
+
+  const uint n_groups = K >> 5u;
+  const ulong row_u32_stride = ulong(n_groups) * 8ul;
+  const device uint *w_u32 = reinterpret_cast<const device uint *>(w_u4);
+
+  const ushort2 coord = inkling2_matmul_lane_quads(ushort(lane));
+  const ushort cx = coord.x;
+  const uint chunk = uint(cx) >> 2u;
+
+  constexpr auto desc_mul = matmul2d_descriptor(
+      TSM,
+      TSN,
+      32,
+      false,
+      true,
+      false,
+      matmul2d_descriptor::mode::multiply);
+  matmul2d<desc_mul, metal::execution_simdgroup> op;
+
+  device bfloat *x_rows = const_cast<device bfloat *>(x) + ulong(m0) * ulong(K);
+  const metal::array<int32_t, 2> x_strides{1, int32_t(K)};
+  auto rt = op.template get_right_input_cooperative_tensor<bfloat, int8_t, float>();
+  auto slice_proto = metal::tensor(x_rows, metal::extents<int32_t, 32, TSM>(), x_strides);
+  auto acc = op.template get_destination_cooperative_tensor<
+      decltype(slice_proto), decltype(rt), float>();
+  auto tmp = op.template get_destination_cooperative_tensor<
+      decltype(slice_proto), decltype(rt), float>();
+  #pragma unroll
+  for (uint16_t e = 0u; e < acc.get_capacity(); ++e) {
+    acc[e] = 0.0f;
+  }
+
+  const bool full_n = (cols == uint(TSN));
+  const uint col_y0 = n0 + uint(coord.y);
+  const device uint *w_base =
+      w_u32 + ulong(min(col_y0, N - 1u)) * row_u32_stride + ulong(chunk);
+  const ulong step8 = 8ul * row_u32_stride;
+  const bool sc_valid = (lane < cols);
+  const device half *sc_row = scales + ulong(min(n0 + lane, N - 1u)) * ulong(n_groups);
+
+  const auto run_step = [&](device bfloat *xp,
+                            const thread uint (&lo_w)[kJ],
+                            const thread uint (&hi_w)[kJ],
+                            float sc_l) __attribute__((always_inline)) {
+    #pragma unroll
+    for (ushort j = 0; j < kJ; ++j) {
+      const char4 lo = as_type<char4>(lo_w[j] ^ 0x80808080u);
+      const char4 hi = as_type<char4>(hi_w[j] ^ 0x80808080u);
+      #pragma unroll
+      for (ushort i = 0; i < 4; ++i) {
+        rt[4u * j + i] = lo[i];
+        rt[4u * kJ + 4u * j + i] = hi[i];
+      }
+    }
+
+    auto a = metal::tensor(xp, metal::extents<int32_t, 32, TSM>(), x_strides);
+    op.run(a, rt, tmp);
+
+    const float s0 = simd_shuffle(sc_l, cx + 0);
+    const float s1 = simd_shuffle(sc_l, cx + 1);
+    const float s2 = simd_shuffle(sc_l, cx + 2);
+    const float s3 = simd_shuffle(sc_l, cx + 3);
+    if constexpr (TSM == 8 && TSN == 16) {
+      acc[0] = fma(tmp[0], s0, acc[0]);
+      acc[1] = fma(tmp[1], s1, acc[1]);
+      acc[2] = fma(tmp[2], s2, acc[2]);
+      acc[3] = fma(tmp[3], s3, acc[3]);
+    } else if constexpr (TSM == 8 && TSN == 32) {
+      acc[0] = fma(tmp[0], s0, acc[0]);
+      acc[1] = fma(tmp[1], s1, acc[1]);
+      acc[2] = fma(tmp[2], s2, acc[2]);
+      acc[3] = fma(tmp[3], s3, acc[3]);
+      acc[8]  = fma(tmp[8],  simd_shuffle(sc_l, cx + 16), acc[8]);
+      acc[9]  = fma(tmp[9],  simd_shuffle(sc_l, cx + 17), acc[9]);
+      acc[10] = fma(tmp[10], simd_shuffle(sc_l, cx + 18), acc[10]);
+      acc[11] = fma(tmp[11], simd_shuffle(sc_l, cx + 19), acc[11]);
+    } else if constexpr (TSM == 16 && TSN == 16) {
+      acc[0] = fma(tmp[0], s0, acc[0]);
+      acc[1] = fma(tmp[1], s1, acc[1]);
+      acc[2] = fma(tmp[2], s2, acc[2]);
+      acc[3] = fma(tmp[3], s3, acc[3]);
+      acc[4] = fma(tmp[4], s0, acc[4]);
+      acc[5] = fma(tmp[5], s1, acc[5]);
+      acc[6] = fma(tmp[6], s2, acc[6]);
+      acc[7] = fma(tmp[7], s3, acc[7]);
+    } else if constexpr (TSM == 16 && TSN == 32) {
+      const float s4 = simd_shuffle(sc_l, cx + 16);
+      const float s5 = simd_shuffle(sc_l, cx + 17);
+      const float s6 = simd_shuffle(sc_l, cx + 18);
+      const float s7 = simd_shuffle(sc_l, cx + 19);
+      acc[0]  = fma(tmp[0],  s0, acc[0]);
+      acc[1]  = fma(tmp[1],  s1, acc[1]);
+      acc[2]  = fma(tmp[2],  s2, acc[2]);
+      acc[3]  = fma(tmp[3],  s3, acc[3]);
+      acc[4]  = fma(tmp[4],  s0, acc[4]);
+      acc[5]  = fma(tmp[5],  s1, acc[5]);
+      acc[6]  = fma(tmp[6],  s2, acc[6]);
+      acc[7]  = fma(tmp[7],  s3, acc[7]);
+      acc[8]  = fma(tmp[8],  s4, acc[8]);
+      acc[9]  = fma(tmp[9],  s5, acc[9]);
+      acc[10] = fma(tmp[10], s6, acc[10]);
+      acc[11] = fma(tmp[11], s7, acc[11]);
+      acc[12] = fma(tmp[12], s4, acc[12]);
+      acc[13] = fma(tmp[13], s5, acc[13]);
+      acc[14] = fma(tmp[14], s6, acc[14]);
+      acc[15] = fma(tmp[15], s7, acc[15]);
+    } else {
+      // TSM == 32, TSN == 32
+      const float s4 = simd_shuffle(sc_l, cx + 16);
+      const float s5 = simd_shuffle(sc_l, cx + 17);
+      const float s6 = simd_shuffle(sc_l, cx + 18);
+      const float s7 = simd_shuffle(sc_l, cx + 19);
+      #pragma unroll
+      for (ushort f = 0; f < 2; ++f) {
+        const ushort b = f * 16;
+        acc[b + 0]  = fma(tmp[b + 0],  s0, acc[b + 0]);
+        acc[b + 1]  = fma(tmp[b + 1],  s1, acc[b + 1]);
+        acc[b + 2]  = fma(tmp[b + 2],  s2, acc[b + 2]);
+        acc[b + 3]  = fma(tmp[b + 3],  s3, acc[b + 3]);
+        acc[b + 4]  = fma(tmp[b + 4],  s0, acc[b + 4]);
+        acc[b + 5]  = fma(tmp[b + 5],  s1, acc[b + 5]);
+        acc[b + 6]  = fma(tmp[b + 6],  s2, acc[b + 6]);
+        acc[b + 7]  = fma(tmp[b + 7],  s3, acc[b + 7]);
+        acc[b + 8]  = fma(tmp[b + 8],  s4, acc[b + 8]);
+        acc[b + 9]  = fma(tmp[b + 9],  s5, acc[b + 9]);
+        acc[b + 10] = fma(tmp[b + 10], s6, acc[b + 10]);
+        acc[b + 11] = fma(tmp[b + 11], s7, acc[b + 11]);
+        acc[b + 12] = fma(tmp[b + 12], s4, acc[b + 12]);
+        acc[b + 13] = fma(tmp[b + 13], s5, acc[b + 13]);
+        acc[b + 14] = fma(tmp[b + 14], s6, acc[b + 14]);
+        acc[b + 15] = fma(tmp[b + 15], s7, acc[b + 15]);
+      }
+    }
+  };
+
+  if (full_n) {
+    if constexpr (PtrStep) {
+      if (sg < n_groups) {
+        const device uint *wg = w_base + ulong(sg) * 8ul;
+        const device half *sp = sc_row + sg;
+        device bfloat *xp = x_rows + ulong(sg) * 32ul;
+        uint lo_cur[kJ], hi_cur[kJ];
+        float sc_cur = float(*sp);
+        #pragma unroll
+        for (ushort j = 0; j < kJ; ++j) {
+          const device uint *wp = wg + ulong(j) * step8;
+          lo_cur[j] = wp[0];
+          hi_cur[j] = wp[4];
+        }
+        const uint n_iters = (n_groups - 1u - sg) >> 3u;
+        for (uint it = 0u; it < n_iters; ++it) {
+          wg += 64u;
+          sp += 8u;
+          uint lo_nxt[kJ], hi_nxt[kJ];
+          const float sc_nxt = float(*sp);
+          #pragma unroll
+          for (ushort j = 0; j < kJ; ++j) {
+            const device uint *wp = wg + ulong(j) * step8;
+            lo_nxt[j] = wp[0];
+            hi_nxt[j] = wp[4];
+          }
+          run_step(xp, lo_cur, hi_cur, sc_cur);
+          xp += 256u;
+          #pragma unroll
+          for (ushort j = 0; j < kJ; ++j) {
+            lo_cur[j] = lo_nxt[j];
+            hi_cur[j] = hi_nxt[j];
+          }
+          sc_cur = sc_nxt;
+        }
+        run_step(xp, lo_cur, hi_cur, sc_cur);
+      }
+    } else {
+      if (sg < n_groups) {
+        uint lo_cur[kJ], hi_cur[kJ];
+        float sc_cur = float(sc_row[sg]);
+        {
+          const device uint *wg = w_base + ulong(sg) * 8ul;
+          #pragma unroll
+          for (ushort j = 0; j < kJ; ++j) {
+            const device uint *wp = wg + ulong(j) * step8;
+            lo_cur[j] = wp[0];
+            hi_cur[j] = wp[4];
+          }
+        }
+        for (uint g = sg; g < n_groups; g += 8u) {
+          uint lo_nxt[kJ], hi_nxt[kJ];
+          float sc_nxt = 0.0f;
+          const uint gn = g + 8u;
+          if (gn < n_groups) {
+            sc_nxt = float(sc_row[gn]);
+            const device uint *wg = w_base + ulong(gn) * 8ul;
+            #pragma unroll
+            for (ushort j = 0; j < kJ; ++j) {
+              const device uint *wp = wg + ulong(j) * step8;
+              lo_nxt[j] = wp[0];
+              hi_nxt[j] = wp[4];
+            }
+          }
+          run_step(x_rows + ulong(g) * 32ul, lo_cur, hi_cur, sc_cur);
+          #pragma unroll
+          for (ushort j = 0; j < kJ; ++j) {
+            lo_cur[j] = lo_nxt[j];
+            hi_cur[j] = hi_nxt[j];
+          }
+          sc_cur = sc_nxt;
+        }
+      }
+    }
+  } else {
+    for (uint g = sg; g < n_groups; g += 8u) {
+      const float sc_l = sc_valid ? float(sc_row[g]) : 0.0f;
+      uint lo_w[kJ], hi_w[kJ];
+      const ulong g_off = ulong(g) * 8ul + ulong(chunk);
+      #pragma unroll
+      for (ushort j = 0; j < kJ; ++j) {
+        const uint col = col_y0 + 8u * uint(j);
+        if (col < N) {
+          const device uint *wp = w_u32 + ulong(col) * row_u32_stride + g_off;
+          lo_w[j] = wp[0];
+          hi_w[j] = wp[4];
+        } else {
+          lo_w[j] = 0x80808080u;
+          hi_w[j] = 0x80808080u;
+        }
+      }
+      run_step(x_rows + ulong(g) * 32ul, lo_w, hi_w, sc_l);
+    }
+  }
+
+  for (uint h = 0u; h < kHalves; ++h) {
+    const uint h_row0 = h * 8u;
+    if (h_row0 >= live) {
+      break;
+    }
+    const uint h_live = min(8u, live - h_row0);
+    if (h > 0u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (uint(coord.y) < h_live) {
+      const uint lr = uint(coord.y);
+      const uint b = (TSM == 32) ? ((h >> 1u) * 16u + (h & 1u) * 4u) : (h * 4u);
+      parts[sg][lr][cx + 0] = acc[b + 0];
+      parts[sg][lr][cx + 1] = acc[b + 1];
+      parts[sg][lr][cx + 2] = acc[b + 2];
+      parts[sg][lr][cx + 3] = acc[b + 3];
+      if constexpr (TSN == 32) {
+        parts[sg][lr][cx + 16] = acc[b + 8];
+        parts[sg][lr][cx + 17] = acc[b + 9];
+        parts[sg][lr][cx + 18] = acc[b + 10];
+        parts[sg][lr][cx + 19] = acc[b + 11];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    epilogue(h, h_row0, h_live);
+  }
+}
+
+// Unified `MatmulLaneQuads` Q8_0 tile dispatcher (zero host `x` padding needed):
+// - `TSM=8` / `TSM=16`: always uses pointer-stepped clamped-row `ct_a` (matches or
+//   beats static `tensor(extents)` at M=8/16 while eliminating all padding copies).
+// - `TSM=32`: full 32-row tiles (`live == 32`) use static `tensor(extents<32, 32>)`
+//   for peak prefill throughput; partial tail tiles (`live < 32`) use clamped `ct_a`.
+template <int TSM, int TSN, bool PtrStep, class Epilogue>
+inline void inkling2_q8_sym_mlq_nax_tile(
+    device const bfloat *x,
+    device const uint4 *w_u4,
+    device const half *scales,
+    uint m0,
+    uint n0,
+    uint live,
+    uint cols,
+    uint N,
+    uint K,
+    threadgroup float (*parts)[8][TSN + 1],
+    uint lane,
+    uint sg,
+    Epilogue epilogue) {
+  if constexpr (TSM == 32) {
+    if (live == 32u) {
+      inkling2_q8_sym_mlq_nax_tile_tensor<TSM, TSN, PtrStep>(
+          x, w_u4, scales, m0, n0, live, cols, N, K, parts, lane, sg, epilogue);
+    } else {
+      inkling2_q8_sym_mlq_nax_tile_cta<TSM, TSN, PtrStep>(
+          x, w_u4, scales, m0, n0, live, cols, N, K, parts, lane, sg, epilogue);
+    }
+  } else {
+    inkling2_q8_sym_mlq_nax_tile_cta<TSM, TSN, PtrStep>(
+        x, w_u4, scales, m0, n0, live, cols, N, K, parts, lane, sg, epilogue);
+  }
+}
+
+// Shared 8-SG (`KS=8, BK_AUX=64`) fused exact-BF16 tail projection (`sink_proj` / `k_conv_proj` /
+// `v_conv_proj`). Uses identical `BK_AUX=64, KS=8` reduction order across `TSM=8/16/32`, `TSN=32`
+// -> 0-ULP bit-exact batch-size invariance across ALL `M = 1..=16384`!
+template <int TSM, int TSN>
+inline void inkling2_bf16_aux_nax_tile(
+    device const bfloat *x,
+    device const bfloat *w_aux,
+    device bfloat *out_aux,
+    uint m0,
+    uint n0,
+    uint rows,
+    uint cols,
+    uint N_aux,
+    uint K,
+    threadgroup float (*parts)[8][TSN + 1],
+    uint tid,
+    uint sg) {
+  using extents_t = metal::dextents<int32_t, 2>;
+  using strides_t = metal::array<int32_t, 2>;
+  using dev_b_t = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
+
+  constexpr int BK_AUX = 64;
+  constexpr int KS = 8;
+  constexpr uint kHalves = uint(TSM) / 8u;
+
+  const bool full_mn = (rows == uint(TSM) && cols == uint(TSN));
+  constexpr auto desc_aux = matmul2d_descriptor(
+      TSM,
+      TSN,
+      BK_AUX,
+      false,
+      true,
+      true,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_aux, metal::execution_simdgroup> op_aux;
+
+  device bfloat *A = const_cast<device bfloat *>(x) + ulong(m0) * ulong(K);
+  device bfloat *B = const_cast<device bfloat *>(w_aux) + ulong(n0) * ulong(K);
+  const strides_t strides_k{1, int32_t(K)};
+  dev_b_t tA(A, extents_t(int32_t(K), int32_t(rows)), strides_k);
+  dev_b_t tB(B, extents_t(int32_t(K), int32_t(cols)), strides_k);
+  auto a_chunk = [&](int32_t k) { return tA.template slice<BK_AUX, TSM>(k, 0); };
+  auto b_chunk = [&](int32_t k) { return tB.template slice<BK_AUX, TSN>(k, 0); };
+  using a_chunk_t = decltype(a_chunk(0));
+  using b_chunk_t = decltype(b_chunk(0));
+
+  auto Dacc = op_aux.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
+  #pragma unroll
+  for (uint16_t i = 0u; i < Dacc.get_capacity(); ++i) {
+    Dacc[i] = 0.0f;
+  }
+  auto Areg = op_aux.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+
+  for (uint k = sg * uint(BK_AUX); k < K; k += uint(KS * BK_AUX)) {
+    if (full_mn && k + uint(BK_AUX) <= K) {
+      auto a = a_chunk(int32_t(k));
+      Areg.load(a);
+      auto b = b_chunk(int32_t(k));
+      op_aux.run(Areg, b, Dacc);
+    } else {
+      const int32_t kk = int32_t(min(uint(BK_AUX), K - k));
+      dev_b_t vA(A + k, extents_t(kk, int32_t(rows)), strides_k);
+      dev_b_t vB(B + k, extents_t(kk, int32_t(cols)), strides_k);
+      op_aux.run(vA, vB, Dacc);
+    }
+  }
+
+  for (uint h = 0u; h < kHalves; ++h) {
+    const uint h_row0 = h * 8u;
+    if (h_row0 >= rows) {
+      break;
+    }
+    const uint h_live = min(8u, rows - h_row0);
+    if (h > 0u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma unroll
+    for (uint16_t e = 0u; e < Dacc.get_capacity(); ++e) {
+      if (!Dacc.is_valid_element(e)) {
+        continue;
+      }
+      const auto idx = Dacc.get_multidimensional_index(e);
+      const uint r_e = uint(idx[1]);
+      const uint c_e = uint(idx[0]);
+      if (r_e >= h_row0 && r_e < h_row0 + h_live && c_e < cols) {
+        parts[sg][r_e - h_row0][c_e] = float(Dacc[e]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint total = h_live * cols;
+    for (uint idx = tid; idx < total; idx += 256u) {
+      const uint lr = idx / cols;
+      const uint lc = idx - lr * cols;
+      float sum = 0.0f;
+      #pragma unroll
+      for (uint s = 0u; s < 8u; ++s) {
+        sum += parts[s][lr][lc];
+      }
+      out_aux[ulong(m0 + h_row0 + lr) * ulong(N_aux) + ulong(n0 + lc)] = bfloat(sum);
+    }
+  }
+}
+
+// Medium-M (`9 <= M <= 16`, zero host `x` padding) Apple10+ NAX
+// Symmetric Q8_0 matmul (+ optional BF16 tail) & `lm_head`.
+// Clamped-row `MatmulLaneQuads` (`TSM=16, TSN=32, BK=32, KS=8`, 8.25 KB smem).
+// Grid: (ceil(N / 32) + (has_aux ? ceil(N_aux / 32) : 0), 1, 1), TG: (256, 1, 1).
+[[kernel, max_total_threads_per_threadgroup(256)]] void
 inkling2_q8_sym_matmul_nax_m8_bf16(
     device const bfloat *x [[buffer(0)]],
     device const uint4 *w_u4 [[buffer(1)]],
@@ -1361,318 +2127,67 @@ inkling2_q8_sym_matmul_nax_m8_bf16(
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-  using extents_t = metal::dextents<int32_t, 2>;
-  using strides_t = metal::array<int32_t, 2>;
-  using dev_b_t = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
-  using tg_b_t = metal::tensor<threadgroup bfloat, extents_t, metal::tensor_inline>;
-  using tg_f_t = metal::tensor<threadgroup float, extents_t, metal::tensor_inline>;
+  constexpr int TSM = 16;
+  constexpr int TSN = 32;
 
-  constexpr int TSM = 8;
-  constexpr int TSN = 16;
-  constexpr int BK = 32;
-  constexpr int KS = 4;
-  constexpr int STAGE_STRIDE = 136; // 128 + 8 bfloat padding -> 0 bank conflicts!
-  constexpr uint BUF_ELEMS = uint(TSN * STAGE_STRIDE); // 2,176 bfloats = 4,352 B/buf
-
-  const int M = int(params.rows);
-  const int N = int(params.out_dim);
-  const int K = int(params.in_dim);
-  const uint n_groups = params.in_dim >> 5u;
-  const uint q8_tgs = (params.out_dim + 15u) >> 4u;
+  const uint M = params.rows;
+  const uint N = params.out_dim;
+  const uint K = params.in_dim;
+  const uint q8_tgs = (N + 31u) >> 5u;
   const uint out_is_f32 = params.flags & 1u;
   const bool has_aux = ((params.flags >> 1u) & 1u) != 0u;
 
-  // 8,704 B shared buffer: double-buffered `stage[2][16 * 136]` bfloat during K-loop
-  // (100% 128B full-cacheline coalesced loads, 1 barrier per 4 groups, overlapped prefetch!)
-  // and `partials[3 * 8 * 16]` float (1,536 B) during KS=4 epilogue reduction!
-  // Plus `stage_s[2][4][16]` float (512 B) -> 9.0 KB total smem!
-  threadgroup float smem_buf[(2 * TSN * STAGE_STRIDE) / 2];
-  threadgroup float stage_s[2][KS][TSN];
-  threadgroup bfloat *stage = reinterpret_cast<threadgroup bfloat *>(smem_buf);
+  threadgroup float parts[8][8][TSN + 1]; // 8,448 B (0 bank conflicts!)
 
   if (tgid_x < q8_tgs) {
-    constexpr auto desc_mul = matmul2d_descriptor(
-        TSM,
-        TSN,
-        BK,
-        false,
-        true,
-        true,
-        matmul2d_descriptor::mode::multiply);
-    matmul2d<desc_mul, metal::execution_simdgroup> op_mul;
-
-    const int n_off = int(tgid_x) * TSN;
-    if (M <= 0 || n_off >= N) {
+    const uint n0 = tgid_x * uint(TSN);
+    if (M == 0u || n0 >= N) {
       return;
     }
-    const int rows = min(TSM, M);
-    const int cols = min(TSN, N - n_off);
-    const ulong row_u4_stride = ulong(n_groups) * 2ul;
-
-    device bfloat *A = const_cast<device bfloat *>(x);
-    dev_b_t tA(A, extents_t(K, rows), strides_t{1, K});
-
-    tg_b_t tB0(stage + int(sg) * BK, extents_t(BK, TSN), strides_t{1, STAGE_STRIDE});
-    tg_b_t tB1(stage + BUF_ELEMS + int(sg) * BK, extents_t(BK, TSN), strides_t{1, STAGE_STRIDE});
-    auto a_chunk = [&](int k) { return tA.template slice<BK, TSM>(k, 0); };
-    auto b_chunk0 = tB0.template slice<BK, TSN>(0, 0);
-    auto b_chunk1 = tB1.template slice<BK, TSN>(0, 0);
-    using a_chunk_t = decltype(a_chunk(0));
-    using b_chunk_t = decltype(b_chunk0);
-
-    auto Dacc = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-    auto Dtmp = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-    #pragma unroll
-    for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-      Dacc[i] = 0.0f;
-    }
-
-    // 128 threads = 16 rows x 8 threads/row: 8 consecutive uint4 loads = 128B full cacheline!
-    const uint r = tid >> 3u;       // 0..15 (16 output rows per TG)
-    const uint c8 = tid & 7u;       // 0..7  (8 consecutive uint4s = 4 Q8_0 groups)
-    const uint g4 = c8 >> 1u;       // 0..3  (group index within 4-group block)
-    const uint half_g = c8 & 1u;    // 0..1  (low/high 16B uint4 of the 32B group)
-    const uint row_idx = uint(n_off) + r;
-    const bool valid_row = row_idx < params.out_dim;
-    const device uint4 *w_row = w_u4 + ulong(row_idx) * row_u4_stride;
-    const device half *s_row = scales + ulong(row_idx) * ulong(n_groups);
-    const uint dst_off = r * uint(STAGE_STRIDE) + g4 * 32u + half_g * 16u;
-
-    const bool full_m = (rows == TSM);
-    if (n_groups > 0u) {
-      if (valid_row && g4 < n_groups) {
-        const uint4 p0 = w_row[g4 * 2u + half_g];
-        inkling2_stage_sym_q8_16_bf16(p0, stage + dst_off);
-        if (half_g == 0u) {
-          stage_s[0][g4][r] = float(s_row[g4]);
-        }
-      } else {
-        inkling2_stage_zero_16_bf16(stage + dst_off);
-        if (half_g == 0u) {
-          stage_s[0][g4][r] = 0.0f;
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    for (uint g_base = 0u, buf = 0u; g_base < n_groups; g_base += 4u, buf ^= 1u) {
-      const uint g_next_base = g_base + 4u;
-      const uint g_next_load = g_next_base + g4;
-      uint4 p_next = uint4(0u);
-      float s_next = 0.0f;
-      if (valid_row && g_next_load < n_groups) {
-        p_next = w_row[g_next_load * 2u + half_g];
-        if (half_g == 0u) {
-          s_next = float(s_row[g_next_load]);
-        }
-      }
-
-      const uint g_sg = g_base + sg;
-      if (g_sg < n_groups) {
-        const int k = int(g_sg * 32u);
-        if (full_m) {
-          auto a = a_chunk(k);
-          if (buf == 0u) {
-            op_mul.run(a, b_chunk0, Dtmp);
-          } else {
-            op_mul.run(a, b_chunk1, Dtmp);
-          }
-        } else {
-          dev_b_t vA(A + k, extents_t(BK, rows), strides_t{1, K});
-          if (buf == 0u) {
-            op_mul.run(vA, b_chunk0, Dtmp);
-          } else {
-            op_mul.run(vA, b_chunk1, Dtmp);
-          }
-        }
-        const threadgroup float *sc_ptr = stage_s[buf][sg];
-        #pragma unroll
-        for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-          const auto idx = Dtmp.get_multidimensional_index(i);
-          Dacc[i] = fma(Dtmp[i], sc_ptr[idx[0]], Dacc[i]);
-        }
-      }
-
-      if (g_next_base < n_groups) {
-        const uint next_buf = buf ^ 1u;
-        threadgroup bfloat *next_dst = stage + next_buf * BUF_ELEMS + dst_off;
-        if (valid_row && g_next_load < n_groups) {
-          inkling2_stage_sym_q8_16_bf16(p_next, next_dst);
-          if (half_g == 0u) {
-            stage_s[next_buf][g4][r] = s_next;
-          }
-        } else {
-          inkling2_stage_zero_16_bf16(next_dst);
-          if (half_g == 0u) {
-            stage_s[next_buf][g4][r] = 0.0f;
-          }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-      }
-    }
-
-    // Ensure all 4 SGs finish reading `stage` before overlaying `partials` in `smem_buf`.
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    constexpr int kBlockSize = TSM * TSN; // 128 floats
-    if (sg > 0u) {
-      tg_f_t tP(smem_buf + (sg - 1u) * kBlockSize, extents_t(TSN, TSM), strides_t{1, TSN});
-      Dacc.store(tP);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const bool needs_scalar_epilogue = (out_is_f32 != 0u || params.softcap > 0.0f);
-    if (sg == 0u) {
-      #pragma unroll
-      for (uint g = 0u; g < uint(KS - 1); ++g) {
-        tg_f_t tP(smem_buf + g * kBlockSize, extents_t(TSN, TSM), strides_t{1, TSN});
-        auto part = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-        part.load(tP);
-        #pragma unroll
-        for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-          Dacc[i] += part[i];
-        }
-      }
-
-      if (!needs_scalar_epilogue) {
-        auto Dout = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, bfloat>();
-        #pragma unroll
-        for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-          Dout[i] = bfloat(Dacc[i]);
-        }
-        device bfloat *D = reinterpret_cast<device bfloat *>(out_raw) + n_off;
-        dev_b_t tD(D, extents_t(cols, rows), strides_t{1, N});
-        if (full_m && cols == TSN) {
-          Dout.store(tD.template slice<TSN, TSM>(0, 0));
-        } else {
-          Dout.store(tD);
-        }
-      } else {
-        tg_f_t tOut(smem_buf, extents_t(TSN, TSM), strides_t{1, TSN});
-        Dacc.store(tOut);
-      }
-    }
-    if (!needs_scalar_epilogue) {
-      return;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    const uint live = min(uint(TSM), M);
+    const uint cols = min(uint(TSN), N - n0);
     const float cap = params.softcap;
-    const uint total = uint(rows) * uint(cols);
-    for (uint idx = tid; idx < total; idx += 128u) {
-      const uint r_out = idx / uint(cols);
-      const uint c_out = idx - r_out * uint(cols);
-      float v = smem_buf[r_out * uint(TSN) + c_out];
-      if (cap > 0.0f) {
-        v = inkling2_softcap(v, cap);
-      }
-      inkling2_q8_sym_store_scalar(
-          out_raw, ulong(r_out) * ulong(N) + ulong(n_off) + ulong(c_out), v, out_is_f32);
-    }
+
+    inkling2_q8_sym_mlq_nax_tile<TSM, TSN, true>(
+        x, w_u4, scales, 0u, n0, live, cols, N, K, parts, lane, sg,
+        [&](uint, uint h_row0, uint h_live) __attribute__((always_inline)) {
+          const uint total = h_live * cols;
+          for (uint idx = tid; idx < total; idx += 256u) {
+            const uint lr = idx / cols;
+            const uint lc = idx - lr * cols;
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint s = 0u; s < 8u; ++s) {
+              sum += parts[s][lr][lc];
+            }
+            if (cap > 0.0f) {
+              sum = inkling2_softcap(sum, cap);
+            }
+            inkling2_q8_sym_store_scalar(
+                out_raw, ulong(h_row0 + lr) * ulong(N) + ulong(n0 + lc), sum, out_is_f32);
+          }
+        });
     return;
   }
 
-  // Optional fused exact-BF16 tail projection (`TSM=8, TSN=16, BK_AUX=64, KS=4`).
   if (!has_aux) {
     return;
   }
-  const int N_aux = int(params.aux_dim);
-  const int n_off = int(tgid_x - q8_tgs) * TSN;
-  if (M <= 0 || n_off >= N_aux) {
+  const uint N_aux = params.aux_dim;
+  const uint n0 = (tgid_x - q8_tgs) * uint(TSN);
+  if (M == 0u || n0 >= N_aux) {
     return;
   }
-  const int rows = min(TSM, M);
-  const int cols = min(TSN, N_aux - n_off);
-  const bool full_mn = (rows == TSM && cols == TSN);
-  constexpr int BK_AUX = 64;
-  constexpr auto desc_aux = matmul2d_descriptor(
-      TSM,
-      TSN,
-      BK_AUX,
-      false,
-      true,
-      true,
-      matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<desc_aux, metal::execution_simdgroup> op_aux;
-
-  device bfloat *A = const_cast<device bfloat *>(x);
-  device bfloat *B = const_cast<device bfloat *>(w_aux) + int64_t(n_off) * K;
-  dev_b_t tA(A, extents_t(K, rows), strides_t{1, K});
-  dev_b_t tB(B, extents_t(K, cols), strides_t{1, K});
-  auto a_chunk = [&](int k) { return tA.template slice<BK_AUX, TSM>(k, 0); };
-  auto b_chunk = [&](int k) { return tB.template slice<BK_AUX, TSN>(k, 0); };
-  using a_chunk_t = decltype(a_chunk(0));
-  using b_chunk_t = decltype(b_chunk(0));
-
-  auto Dacc = op_aux.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-  #pragma unroll
-  for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-    Dacc[i] = 0.0f;
-  }
-  auto Areg = op_aux.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-
-  const int k_iters = ((K + BK_AUX - 1) / BK_AUX + KS - 1) / KS;
-  for (int it = 0; it < k_iters; ++it) {
-    if ((it & 3) == 0) {
-      threadgroup_barrier(mem_flags::mem_none);
-    }
-    const int k = (it * KS + int(sg)) * BK_AUX;
-    if (k >= K) {
-      continue;
-    }
-    if (full_mn && k + BK_AUX <= K) {
-      auto a = a_chunk(k);
-      Areg.load(a);
-      auto b = b_chunk(k);
-      op_aux.run(Areg, b, Dacc);
-    } else {
-      const int kk = min(BK_AUX, K - k);
-      dev_b_t vA(A + k, extents_t(kk, rows), strides_t{1, K});
-      dev_b_t vB(B + k, extents_t(kk, cols), strides_t{1, K});
-      op_aux.run(vA, vB, Dacc);
-    }
-  }
-
-  constexpr int kBlockSize = TSM * TSN; // 128 floats
-  if (sg > 0u) {
-    tg_f_t tP(smem_buf + (sg - 1u) * kBlockSize, extents_t(TSN, TSM), strides_t{1, TSN});
-    Dacc.store(tP);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg != 0u) {
-    return;
-  }
-  #pragma unroll
-  for (uint g = 0u; g < uint(KS - 1); ++g) {
-    tg_f_t tP(smem_buf + g * kBlockSize, extents_t(TSN, TSM), strides_t{1, TSN});
-    auto part = op_aux.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-    part.load(tP);
-    #pragma unroll
-    for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-      Dacc[i] += part[i];
-    }
-  }
-  auto Dout = op_aux.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, bfloat>();
-  #pragma unroll
-  for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-    Dout[i] = bfloat(Dacc[i]);
-  }
-  dev_b_t tD(out_aux + n_off, extents_t(cols, rows), strides_t{1, N_aux});
-  if (full_mn) {
-    Dout.store(tD.template slice<TSN, TSM>(0, 0));
-  } else {
-    Dout.store(tD);
-  }
+  inkling2_bf16_aux_nax_tile<TSM, TSN>(
+      x, w_aux, out_aux, 0u, n0, min(uint(TSM), M), min(uint(TSN), N_aux - n0),
+      N_aux, K, parts, tid, sg);
 }
 
-// Small-M (`1 <= M <= 8`), Wide-N (`N > 3072`, e.g. `qrgkv` [8960, K] & `lm_head` [200704, K])
-// Apple M5 Max NAX Symmetric Q8_0 matmul (+ optional BF16 tail) & `lm_head`.
-// `TSM=8, TSN=32, BK=32, KS=4`, 128B full-cacheline coalesced loads, 9.2 KB smem (vs 12.8 KB),
-// 4x smaller NAX tile than `TSM=32`, half the `A` reads vs `TSN=16`!
-// Identical `BK=32, KS=4` NAX accumulation & SG reduction order as `inkling2_q8_sym_matmul_nax_bf16`
-// -> 0-ULP bit-exact parity across ALL M = 1..=2048!
-// Grid: (ceil(N / 32) + (has_aux ? ceil(N_aux / 32) : 0), 1, 1), TG: (128, 1, 1).
-[[kernel, max_total_threads_per_threadgroup(128)]] void
+// Small-M (`1 <= M <= 8`, zero host `x` padding) Apple10+ NAX
+// Symmetric Q8_0 matmul (+ optional BF16 tail) & `lm_head`.
+// Clamped-row `MatmulLaneQuads` (`TSM=8, TSN=32, BK=32, KS=8`, 8.25 KB smem).
+// Grid: (ceil(N / 32) + (has_aux ? ceil(N_aux / 32) : 0), 1, 1), TG: (256, 1, 1).
+[[kernel, max_total_threads_per_threadgroup(256)]] void
 inkling2_q8_sym_matmul_nax_m8_n32_bf16(
     device const bfloat *x [[buffer(0)]],
     device const uint4 *w_u4 [[buffer(1)]],
@@ -1685,279 +2200,69 @@ inkling2_q8_sym_matmul_nax_m8_n32_bf16(
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-  (void)lane;
-  using extents_t = metal::dextents<int32_t, 2>;
-  using strides_t = metal::array<int32_t, 2>;
-  using dev_b_t = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
-  using tg_b_t = metal::tensor<threadgroup bfloat, extents_t, metal::tensor_inline>;
-  using tg_f_t = metal::tensor<threadgroup float, extents_t, metal::tensor_inline>;
-
   constexpr int TSM = 8;
   constexpr int TSN = 32;
-  constexpr int BK = 32;
-  constexpr int KS = 4;
-  constexpr int STAGE_STRIDE = 136; // 128 + 8 bfloat padding -> 0 bank conflicts!
 
-  const int M = int(params.rows);
-  const int N = int(params.out_dim);
-  const int K = int(params.in_dim);
-  const uint n_groups = params.in_dim >> 5u;
-  const uint q8_tgs = (params.out_dim + 31u) >> 5u;
+  const uint M = params.rows;
+  const uint N = params.out_dim;
+  const uint K = params.in_dim;
+  const uint q8_tgs = (N + 31u) >> 5u;
   const uint out_is_f32 = params.flags & 1u;
   const bool has_aux = ((params.flags >> 1u) & 1u) != 0u;
 
-  // 8,704 B shared buffer: holds `stage[32 * 136]` bfloat (8,704 B) during K-loop
-  // and `partials[3 * 8 * 32]` float (3,072 B) during KS=4 epilogue reduction!
-  // Plus `stage_s[4][32]` float (512 B) -> 9.2 KB total smem!
-  threadgroup float smem_buf[(TSN * STAGE_STRIDE) / 2];
-  threadgroup float stage_s[KS][TSN];
-  threadgroup bfloat *stage = reinterpret_cast<threadgroup bfloat *>(smem_buf);
+  threadgroup float parts[8][8][TSN + 1]; // 8,448 B (0 bank conflicts!)
 
   if (tgid_x < q8_tgs) {
-    constexpr auto desc_mul = matmul2d_descriptor(
-        TSM,
-        TSN,
-        BK,
-        false,
-        true,
-        true,
-        matmul2d_descriptor::mode::multiply);
-    matmul2d<desc_mul, metal::execution_simdgroup> op_mul;
-
-    const int n_off = int(tgid_x) * TSN;
-    if (M <= 0 || n_off >= N) {
+    const uint n0 = tgid_x * uint(TSN);
+    if (M == 0u || n0 >= N) {
       return;
     }
-    const int rows = min(TSM, M);
-    const int cols = min(TSN, N - n_off);
-    const ulong row_u4_stride = ulong(n_groups) * 2ul;
-
-    device bfloat *A = const_cast<device bfloat *>(x);
-    dev_b_t tA(A, extents_t(K, rows), strides_t{1, K});
-
-    tg_b_t tB(stage + int(sg) * BK, extents_t(BK, TSN), strides_t{1, STAGE_STRIDE});
-    auto a_chunk = [&](int k) { return tA.template slice<BK, TSM>(k, 0); };
-    auto b_chunk = tB.template slice<BK, TSN>(0, 0);
-    using a_chunk_t = decltype(a_chunk(0));
-    using b_chunk_t = decltype(b_chunk);
-
-    auto Dacc = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-    auto Dtmp = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-    #pragma unroll
-    for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-      Dacc[i] = 0.0f;
-    }
-
-    const uint r = tid >> 2u;   // 0..31 (32 output rows)
-    const uint g4 = tid & 3u;   // 0..3  (4 consecutive groups = 128B full cacheline!)
-    const uint row_idx = uint(n_off) + r;
-    const bool valid_row = row_idx < params.out_dim;
-    const device uint4 *w_row = w_u4 + ulong(row_idx) * row_u4_stride;
-    const device half *s_row = scales + ulong(row_idx) * ulong(n_groups);
-    const uint dst_off = r * uint(STAGE_STRIDE) + g4 * 32u;
-
-    const bool full_m = (rows == TSM);
-    uint4 p0_cur = uint4(0u);
-    uint4 p1_cur = uint4(0u);
-    float s_cur = 0.0f;
-    if (valid_row && g4 < n_groups) {
-      p0_cur = w_row[g4 * 2u + 0u];
-      p1_cur = w_row[g4 * 2u + 1u];
-      s_cur = float(s_row[g4]);
-    }
-    for (uint g_base = 0u; g_base < n_groups; g_base += 4u) {
-      const uint g_load = g_base + g4;
-      if (valid_row && g_load < n_groups) {
-        inkling2_stage_sym_q8_32_bf16(p0_cur, p1_cur, stage + dst_off);
-        stage_s[g4][r] = s_cur;
-      } else {
-        inkling2_stage_zero_32_bf16(stage + dst_off);
-        stage_s[g4][r] = 0.0f;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      const uint g_next = g_load + 4u;
-      if (valid_row && g_next < n_groups) {
-        p0_cur = w_row[g_next * 2u + 0u];
-        p1_cur = w_row[g_next * 2u + 1u];
-        s_cur = float(s_row[g_next]);
-      }
-
-      const uint g_sg = g_base + sg;
-      if (g_sg < n_groups) {
-        const int k = int(g_sg * 32u);
-        if (full_m) {
-          auto a = a_chunk(k);
-          op_mul.run(a, b_chunk, Dtmp);
-        } else {
-          dev_b_t vA(A + k, extents_t(BK, rows), strides_t{1, K});
-          op_mul.run(vA, b_chunk, Dtmp);
-        }
-        const threadgroup float *sc_ptr = stage_s[sg];
-        #pragma unroll
-        for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-          const auto idx = Dtmp.get_multidimensional_index(i);
-          Dacc[i] = fma(Dtmp[i], sc_ptr[idx[0]], Dacc[i]);
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    constexpr int kBlockSize = TSM * TSN; // 256 floats
-    if (sg > 0u) {
-      tg_f_t tP(smem_buf + (sg - 1u) * kBlockSize, extents_t(TSN, TSM), strides_t{1, TSN});
-      Dacc.store(tP);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const bool needs_scalar_epilogue = (out_is_f32 != 0u || params.softcap > 0.0f);
-    if (sg == 0u) {
-      #pragma unroll
-      for (uint g = 0u; g < uint(KS - 1); ++g) {
-        tg_f_t tP(smem_buf + g * kBlockSize, extents_t(TSN, TSM), strides_t{1, TSN});
-        auto part = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-        part.load(tP);
-        #pragma unroll
-        for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-          Dacc[i] += part[i];
-        }
-      }
-
-      if (!needs_scalar_epilogue) {
-        auto Dout = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, bfloat>();
-        #pragma unroll
-        for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-          Dout[i] = bfloat(Dacc[i]);
-        }
-        device bfloat *D = reinterpret_cast<device bfloat *>(out_raw) + n_off;
-        dev_b_t tD(D, extents_t(cols, rows), strides_t{1, N});
-        if (full_m && cols == TSN) {
-          Dout.store(tD.template slice<TSN, TSM>(0, 0));
-        } else {
-          Dout.store(tD);
-        }
-      } else {
-        tg_f_t tOut(smem_buf, extents_t(TSN, TSM), strides_t{1, TSN});
-        Dacc.store(tOut);
-      }
-    }
-    if (!needs_scalar_epilogue) {
-      return;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    const uint live = min(uint(TSM), M);
+    const uint cols = min(uint(TSN), N - n0);
     const float cap = params.softcap;
-    const uint total = uint(rows) * uint(cols);
-    for (uint idx = tid; idx < total; idx += 128u) {
-      const uint r_out = idx / uint(cols);
-      const uint c_out = idx - r_out * uint(cols);
-      float v = smem_buf[r_out * uint(TSN) + c_out];
-      if (cap > 0.0f) {
-        v = inkling2_softcap(v, cap);
-      }
-      inkling2_q8_sym_store_scalar(
-          out_raw, ulong(r_out) * ulong(N) + ulong(n_off) + ulong(c_out), v, out_is_f32);
-    }
+
+    inkling2_q8_sym_mlq_nax_tile<TSM, TSN, true>(
+        x, w_u4, scales, 0u, n0, live, cols, N, K, parts, lane, sg,
+        [&](uint, uint h_row0, uint h_live) __attribute__((always_inline)) {
+          const uint total = h_live * cols;
+          for (uint idx = tid; idx < total; idx += 256u) {
+            const uint lr = idx / cols;
+            const uint lc = idx - lr * cols;
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint s = 0u; s < 8u; ++s) {
+              sum += parts[s][lr][lc];
+            }
+            if (cap > 0.0f) {
+              sum = inkling2_softcap(sum, cap);
+            }
+            inkling2_q8_sym_store_scalar(
+                out_raw, ulong(h_row0 + lr) * ulong(N) + ulong(n0 + lc), sum, out_is_f32);
+          }
+        });
     return;
   }
 
-  // Optional fused exact-BF16 tail projection (`TSM=8, TSN=32, BK_AUX=64, KS=4`).
   if (!has_aux) {
     return;
   }
-  const int N_aux = int(params.aux_dim);
-  const int n_off = int(tgid_x - q8_tgs) * TSN;
-  if (M <= 0 || n_off >= N_aux) {
+  const uint N_aux = params.aux_dim;
+  const uint n0 = (tgid_x - q8_tgs) * uint(TSN);
+  if (M == 0u || n0 >= N_aux) {
     return;
   }
-  const int rows = min(TSM, M);
-  const int cols = min(TSN, N_aux - n_off);
-  const bool full_mn = (rows == TSM && cols == TSN);
-  constexpr int BK_AUX = 64;
-  constexpr auto desc_aux = matmul2d_descriptor(
-      TSM,
-      TSN,
-      BK_AUX,
-      false,
-      true,
-      true,
-      matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<desc_aux, metal::execution_simdgroup> op_aux;
-
-  device bfloat *A = const_cast<device bfloat *>(x);
-  device bfloat *B = const_cast<device bfloat *>(w_aux) + int64_t(n_off) * K;
-  dev_b_t tA(A, extents_t(K, rows), strides_t{1, K});
-  dev_b_t tB(B, extents_t(K, cols), strides_t{1, K});
-  auto a_chunk = [&](int k) { return tA.template slice<BK_AUX, TSM>(k, 0); };
-  auto b_chunk = [&](int k) { return tB.template slice<BK_AUX, TSN>(k, 0); };
-  using a_chunk_t = decltype(a_chunk(0));
-  using b_chunk_t = decltype(b_chunk(0));
-
-  auto Dacc = op_aux.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-  #pragma unroll
-  for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-    Dacc[i] = 0.0f;
-  }
-  auto Areg = op_aux.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-
-  const int k_iters = ((K + BK_AUX - 1) / BK_AUX + KS - 1) / KS;
-  for (int it = 0; it < k_iters; ++it) {
-    if ((it & 3) == 0) {
-      threadgroup_barrier(mem_flags::mem_none);
-    }
-    const int k = (it * KS + int(sg)) * BK_AUX;
-    if (k >= K) {
-      continue;
-    }
-    if (full_mn && k + BK_AUX <= K) {
-      auto a = a_chunk(k);
-      Areg.load(a);
-      auto b = b_chunk(k);
-      op_aux.run(Areg, b, Dacc);
-    } else {
-      const int kk = min(BK_AUX, K - k);
-      dev_b_t vA(A + k, extents_t(kk, rows), strides_t{1, K});
-      dev_b_t vB(B + k, extents_t(kk, cols), strides_t{1, K});
-      op_aux.run(vA, vB, Dacc);
-    }
-  }
-
-  constexpr int kBlockSize = TSM * TSN; // 256 floats
-  if (sg > 0u) {
-    tg_f_t tP(smem_buf + (sg - 1u) * kBlockSize, extents_t(TSN, TSM), strides_t{1, TSN});
-    Dacc.store(tP);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg != 0u) {
-    return;
-  }
-  #pragma unroll
-  for (uint g = 0u; g < uint(KS - 1); ++g) {
-    tg_f_t tP(smem_buf + g * kBlockSize, extents_t(TSN, TSM), strides_t{1, TSN});
-    auto part = op_aux.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-    part.load(tP);
-    #pragma unroll
-    for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-      Dacc[i] += part[i];
-    }
-  }
-  auto Dout = op_aux.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, bfloat>();
-  #pragma unroll
-  for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-    Dout[i] = bfloat(Dacc[i]);
-  }
-  dev_b_t tD(out_aux + n_off, extents_t(cols, rows), strides_t{1, N_aux});
-  if (full_mn) {
-    Dout.store(tD.template slice<TSN, TSM>(0, 0));
-  } else {
-    Dout.store(tD);
-  }
+  inkling2_bf16_aux_nax_tile<TSM, TSN>(
+      x, w_aux, out_aux, 0u, n0, min(uint(TSM), M), min(uint(TSN), N_aux - n0),
+      N_aux, K, parts, tid, sg);
 }
 
-// Grid: (ceil(N / 32) + (has_aux ? ceil(N_aux / 32) : 0), 1, 1), TG: (128, 1, 1) -> 4 SGs (KS=4).
-// Handles BOTH `inkling2_q8_sym_matmul_bf16` (+ optional fused BF16 tail) AND `inkling2_lm_head_q8_bf16`
-// (BF16 OR FP32 + optional softcap).
-[[kernel, max_total_threads_per_threadgroup(128)]] void
+// Batched / Prefill (`17 <= M <= 16384`, zero host `x` padding)
+// Apple10+ NAX Symmetric Q8_0 matmul (+ optional BF16 tail) & `lm_head`.
+// Pure-static zero-staging `MatmulLaneQuads` `32x32x32` (8 SGs, 8.25 KB smem) with
+// 8-row-strip (`kGroupM = 8`) 2D SLC tile swizzle so large prefill (`M = 805..2048`)
+// keeps both `A` and `W` hot in SLC!
+// Grid: (ceil(M / 32) * ceil(N / 32) + (has_aux ? ceil(M / 32) * ceil(N_aux / 32) : 0), 1, 1), TG: (256, 1, 1).
+[[kernel, max_total_threads_per_threadgroup(256)]] void
 inkling2_q8_sym_matmul_nax_bf16(
     device const bfloat *x [[buffer(0)]],
     device const uint4 *w_u4 [[buffer(1)]],
@@ -1970,279 +2275,89 @@ inkling2_q8_sym_matmul_nax_bf16(
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-  (void)lane;
-  using extents_t = metal::dextents<int32_t, 2>;
-  using strides_t = metal::array<int32_t, 2>;
-  using dev_b_t = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
-  using tg_b_t = metal::tensor<threadgroup bfloat, extents_t, metal::tensor_inline>;
-  using tg_f_t = metal::tensor<threadgroup float, extents_t, metal::tensor_inline>;
-
   constexpr int TSM = 32;
   constexpr int TSN = 32;
-  constexpr int BK = 32;
-  constexpr int KS = 4;
-  constexpr int STAGE_STRIDE = 136; // 128 + 8 bfloat padding -> 0 bank conflicts!
 
-  const int M = int(params.rows);
-  const int N = int(params.out_dim);
-  const int K = int(params.in_dim);
-  const uint n_groups = params.in_dim >> 5u;
-  const uint tiles_m = (params.rows + 31u) >> 5u;
-  const uint tiles_n = (params.out_dim + 31u) >> 5u;
+  const uint M = params.rows;
+  const uint N = params.out_dim;
+  const uint K = params.in_dim;
+  if (M == 0u || N == 0u) {
+    return;
+  }
+  const uint tiles_m = (M + 31u) >> 5u;
+  const uint tiles_n = (N + 31u) >> 5u;
   const uint q8_tgs = tiles_m * tiles_n;
   const uint out_is_f32 = params.flags & 1u;
   const bool has_aux = ((params.flags >> 1u) & 1u) != 0u;
 
-  // 12,288 B shared buffer: holds `stage[32 * 136]` bfloat (8,704 B) during K-loop
-  // and `partials[3 * 32 * 32]` float (12,288 B) during KS=4 epilogue reduction!
-  // Plus `stage_s[4][32]` float (512 B) -> 12.5 KB total smem!
-  threadgroup float smem_buf[(KS - 1) * TSM * TSN];
-  threadgroup float stage_s[KS][TSN];
-  threadgroup bfloat *stage = reinterpret_cast<threadgroup bfloat *>(smem_buf);
+  threadgroup float parts[8][8][TSN + 1]; // 8,448 B (0 bank conflicts!)
 
   if (tgid_x < q8_tgs) {
-    constexpr auto desc_mul = matmul2d_descriptor(
-        TSM,
-        TSN,
-        BK,
-        false,
-        true,
-        true,
-        matmul2d_descriptor::mode::multiply);
-    matmul2d<desc_mul, metal::execution_simdgroup> op_mul;
+    // 8-row-strip (`kGroupM = 8`, 256 rows of `A`) 2D SLC tile swizzle: reduces to
+    // linear `tile_m = 0, tile_n = tgid_x` when `tiles_m == 1` (`M <= 32`)!
+    constexpr uint kGroupM = 8u;
+    const uint tiles_per_group = kGroupM * tiles_n;
+    const uint group_id = tgid_x / tiles_per_group;
+    const uint first_m = group_id * kGroupM;
+    const uint group_m = min(kGroupM, tiles_m - first_m);
+    const uint in_group = tgid_x - group_id * tiles_per_group;
+    const uint tile_m = first_m + (in_group % group_m);
+    const uint tile_n = in_group / group_m;
 
-    const int tile_m = int(tgid_x % tiles_m);
-    const int tile_n = int(tgid_x / tiles_m);
-    const int m_off = tile_m * TSM;
-    const int n_off = tile_n * TSN;
-    if (m_off >= M || n_off >= N) {
+    const uint m0 = tile_m * uint(TSM);
+    const uint n0 = tile_n * uint(TSN);
+    if (m0 >= M || n0 >= N) {
       return;
     }
-    const int rows = min(TSM, M - m_off);
-    const int cols = min(TSN, N - n_off);
-    const ulong row_u4_stride = ulong(n_groups) * 2ul;
-
-    device bfloat *A = const_cast<device bfloat *>(x) + int64_t(m_off) * K;
-    dev_b_t tA(A, extents_t(K, rows), strides_t{1, K});
-
-    tg_b_t tB(stage + int(sg) * BK, extents_t(BK, TSN), strides_t{1, STAGE_STRIDE});
-    auto a_chunk = [&](int k) { return tA.template slice<BK, TSM>(k, 0); };
-    auto b_chunk = tB.template slice<BK, TSN>(0, 0);
-    using a_chunk_t = decltype(a_chunk(0));
-    using b_chunk_t = decltype(b_chunk);
-
-    auto Dacc = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-    auto Dtmp = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-    #pragma unroll
-    for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-      Dacc[i] = 0.0f;
-    }
-
-    const uint r = tid >> 2u;   // 0..31 (32 output rows)
-    const uint g4 = tid & 3u;   // 0..3  (4 consecutive groups = 128B full cacheline!)
-    const uint row_idx = uint(n_off) + r;
-    const bool valid_row = row_idx < params.out_dim;
-    const device uint4 *w_row = w_u4 + ulong(row_idx) * row_u4_stride;
-    const device half *s_row = scales + ulong(row_idx) * ulong(n_groups);
-    const uint dst_off = r * uint(STAGE_STRIDE) + g4 * 32u;
-
-    const bool full_m = (rows == TSM);
-    for (uint g_base = 0u; g_base < n_groups; g_base += 4u) {
-      const uint g_load = g_base + g4;
-      if (valid_row && g_load < n_groups) {
-        const uint4 p0 = w_row[g_load * 2u + 0u];
-        const uint4 p1 = w_row[g_load * 2u + 1u];
-        inkling2_stage_sym_q8_32_bf16(p0, p1, stage + dst_off);
-        stage_s[g4][r] = float(s_row[g_load]);
-      } else {
-        inkling2_stage_zero_32_bf16(stage + dst_off);
-        stage_s[g4][r] = 0.0f;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      const uint g_sg = g_base + sg;
-      if (g_sg < n_groups) {
-        const int k = int(g_sg * 32u);
-        if (full_m) {
-          auto a = a_chunk(k);
-          op_mul.run(a, b_chunk, Dtmp);
-        } else {
-          dev_b_t vA(A + k, extents_t(BK, rows), strides_t{1, K});
-          op_mul.run(vA, b_chunk, Dtmp);
-        }
-        const threadgroup float *sc_ptr = stage_s[sg];
-        #pragma unroll
-        for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-          const auto idx = Dtmp.get_multidimensional_index(i);
-          Dacc[i] = fma(Dtmp[i], sc_ptr[idx[0]], Dacc[i]);
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    constexpr int kBlockSize = TSM * TSN; // 1024 floats
-    if (sg > 0u) {
-      tg_f_t tP(smem_buf + (sg - 1u) * kBlockSize, extents_t(TSN, TSM), strides_t{1, TSN});
-      Dacc.store(tP);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const bool needs_scalar_epilogue = (out_is_f32 != 0u || params.softcap > 0.0f);
-    if (sg == 0u) {
-      #pragma unroll
-      for (uint g = 0u; g < uint(KS - 1); ++g) {
-        tg_f_t tP(smem_buf + g * kBlockSize, extents_t(TSN, TSM), strides_t{1, TSN});
-        auto part = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-        part.load(tP);
-        #pragma unroll
-        for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-          Dacc[i] += part[i];
-        }
-      }
-
-      if (!needs_scalar_epilogue) {
-        auto Dout = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, bfloat>();
-        #pragma unroll
-        for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-          Dout[i] = bfloat(Dacc[i]);
-        }
-        device bfloat *D = reinterpret_cast<device bfloat *>(out_raw) + int64_t(m_off) * N + n_off;
-        dev_b_t tD(D, extents_t(cols, rows), strides_t{1, N});
-        if (full_m && cols == TSN) {
-          Dout.store(tD.template slice<TSN, TSM>(0, 0));
-        } else {
-          Dout.store(tD);
-        }
-      } else {
-        // FP32 or softcap epilogue: dump reduced tile to smem for cooperative write.
-        tg_f_t tOut(smem_buf, extents_t(TSN, TSM), strides_t{1, TSN});
-        Dacc.store(tOut);
-      }
-    }
-    if (!needs_scalar_epilogue) {
-      return;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    const uint live = min(uint(TSM), M - m0);
+    const uint cols = min(uint(TSN), N - n0);
     const float cap = params.softcap;
-    const uint total = uint(rows) * uint(cols);
-    for (uint idx = tid; idx < total; idx += 128u) {
-      const uint r_out = idx / uint(cols);
-      const uint c_out = idx - r_out * uint(cols);
-      float v = smem_buf[r_out * uint(TSN) + c_out];
-      if (cap > 0.0f) {
-        v = inkling2_softcap(v, cap);
-      }
-      inkling2_q8_sym_store_scalar(
-          out_raw, ulong(m_off + int(r_out)) * ulong(N) + ulong(n_off) + ulong(c_out), v, out_is_f32);
-    }
+
+    inkling2_q8_sym_mlq_nax_tile<TSM, TSN, false>(
+        x, w_u4, scales, m0, n0, live, cols, N, K, parts, lane, sg,
+        [&](uint, uint h_row0, uint h_live) __attribute__((always_inline)) {
+          const uint total = h_live * cols;
+          for (uint idx = tid; idx < total; idx += 256u) {
+            const uint lr = idx / cols;
+            const uint lc = idx - lr * cols;
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint s = 0u; s < 8u; ++s) {
+              sum += parts[s][lr][lc];
+            }
+            if (cap > 0.0f) {
+              sum = inkling2_softcap(sum, cap);
+            }
+            inkling2_q8_sym_store_scalar(
+                out_raw, ulong(m0 + h_row0 + lr) * ulong(N) + ulong(n0 + lc), sum, out_is_f32);
+          }
+        });
     return;
   }
 
-  // Optional fused exact-BF16 tail projection (`sink_proj` [24, K], `k_conv_proj`/`v_conv_proj` [32, K])
-  // using identical 4-SG NAX `matmul2d(32, 32, 64)` (1 TG per M-tile covers all 24 or 32 rows!).
   if (!has_aux) {
     return;
   }
-  const int N_aux = int(params.aux_dim);
+  const uint N_aux = params.aux_dim;
   const uint aux_tgp = tgid_x - q8_tgs;
-  const int tile_m = int(aux_tgp % tiles_m);
-  const int tile_n = int(aux_tgp / tiles_m);
-  const int m_off = tile_m * TSM;
-  const int n_off = tile_n * TSN;
-  if (m_off >= M || n_off >= N_aux) {
+  const uint tile_m = aux_tgp % tiles_m;
+  const uint tile_n = aux_tgp / tiles_m;
+  const uint m0 = tile_m * uint(TSM);
+  const uint n0 = tile_n * uint(TSN);
+  if (m0 >= M || n0 >= N_aux) {
     return;
   }
-  const int rows = min(TSM, M - m_off);
-  constexpr int BK_AUX = 64;
-  constexpr auto desc_aux = matmul2d_descriptor(
-      TSM,
-      TSN,
-      BK_AUX,
-      false,
-      true,
-      true,
-      matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<desc_aux, metal::execution_simdgroup> op_aux;
-
-  const int cols = min(TSN, N_aux - n_off);
-  const bool full_mn = (rows == TSM && cols == TSN);
-  device bfloat *A = const_cast<device bfloat *>(x) + int64_t(m_off) * K;
-  device bfloat *B = const_cast<device bfloat *>(w_aux) + int64_t(n_off) * K;
-  dev_b_t tA(A, extents_t(K, rows), strides_t{1, K});
-  dev_b_t tB(B, extents_t(K, cols), strides_t{1, K});
-  auto a_chunk = [&](int k) { return tA.template slice<BK_AUX, TSM>(k, 0); };
-  auto b_chunk = [&](int k) { return tB.template slice<BK_AUX, TSN>(k, 0); };
-  using a_chunk_t = decltype(a_chunk(0));
-  using b_chunk_t = decltype(b_chunk(0));
-
-  auto Dacc = op_aux.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-  #pragma unroll
-  for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-    Dacc[i] = 0.0f;
-  }
-  auto Areg = op_aux.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-
-  const int k_iters = ((K + BK_AUX - 1) / BK_AUX + KS - 1) / KS;
-  for (int it = 0; it < k_iters; ++it) {
-    if ((it & 3) == 0) {
-      threadgroup_barrier(mem_flags::mem_none);
-    }
-    const int k = (it * KS + int(sg)) * BK_AUX;
-    if (k >= K) {
-      continue;
-    }
-    if (full_mn && k + BK_AUX <= K) {
-      auto a = a_chunk(k);
-      Areg.load(a);
-      auto b = b_chunk(k);
-      op_aux.run(Areg, b, Dacc);
-    } else {
-      const int kk = min(BK_AUX, K - k);
-      dev_b_t vA(A + k, extents_t(kk, rows), strides_t{1, K});
-      dev_b_t vB(B + k, extents_t(kk, cols), strides_t{1, K});
-      op_aux.run(vA, vB, Dacc);
-    }
-  }
-
-  constexpr int kBlockSize = TSM * TSN; // 1024 floats
-  if (sg > 0u) {
-    tg_f_t tP(smem_buf + (sg - 1u) * kBlockSize, extents_t(TSN, TSM), strides_t{1, TSN});
-    Dacc.store(tP);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg != 0u) {
-    return;
-  }
-  #pragma unroll
-  for (uint g = 0u; g < uint(KS - 1); ++g) {
-    tg_f_t tP(smem_buf + g * kBlockSize, extents_t(TSN, TSM), strides_t{1, TSN});
-    auto part = op_aux.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-    part.load(tP);
-    #pragma unroll
-    for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-      Dacc[i] += part[i];
-    }
-  }
-  auto Dout = op_aux.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, bfloat>();
-  #pragma unroll
-  for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-    Dout[i] = bfloat(Dacc[i]);
-  }
-  dev_b_t tD(out_aux + int64_t(m_off) * N_aux + n_off, extents_t(cols, rows), strides_t{1, N_aux});
-  if (full_mn) {
-    Dout.store(tD.template slice<TSN, TSM>(0, 0));
-  } else {
-    Dout.store(tD);
-  }
+  inkling2_bf16_aux_nax_tile<TSM, TSN>(
+      x, w_aux, out_aux, m0, n0, min(uint(TSM), M - m0), min(uint(TSN), N_aux - n0),
+      N_aux, K, parts, tid, sg);
 }
 
-// Fused NAX Symmetric Q8_0 `lm_head` + softcap + Stage 1 argmax (ZERO [M, V] DRAM write!).
-// Grid: (num_splits = ceil(out_cols / 64), 1, 1), TG: (128, 1, 1) -> 4 SGs (KS=4), 12.5 KB smem!
-// Processes 2 consecutive 32-row tiles per TG with IDENTICAL `matmul2d(32, 32, 32, mode::multiply)`
-// & `KS=4` reduction as `inkling2_q8_sym_matmul_nax_bf16` -> 0-ULP bit-exact across ALL M=1..=32!
+// Fused Apple10+ NAX Symmetric Q8_0 `lm_head` + softcap + Stage 1 argmax (ZERO [M, V] DRAM write!).
+// Grid: (num_splits = ceil(out_cols / 64), 1, 1), TG: (256, 1, 1) -> 8 SGs (KS=8), 8.25 KB smem!
+// Uses identical `BK=32, KS=8` pure-static NAX accumulation & `s=0..7` reduction as
+// `inkling2_q8_sym_matmul_nax_*` -> 0-ULP bit-exact across ALL M=1..=32!
 // Stage 2 reuses `inkling2_lm_head_softcap_argmax_stage2`.
-[[kernel, max_total_threads_per_threadgroup(128)]] void
+[[kernel, max_total_threads_per_threadgroup(256)]] void
 inkling2_lm_head_q8_nax_softcap_argmax_p1(
     device const bfloat *x [[buffer(0)]],
     device const uint4 *w_u4 [[buffer(1)]],
@@ -2254,180 +2369,100 @@ inkling2_lm_head_q8_nax_softcap_argmax_p1(
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-  using extents_t = metal::dextents<int32_t, 2>;
-  using strides_t = metal::array<int32_t, 2>;
-  using dev_b_t = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
-  using tg_b_t = metal::tensor<threadgroup bfloat, extents_t, metal::tensor_inline>;
-  using tg_f_t = metal::tensor<threadgroup float, extents_t, metal::tensor_inline>;
-
-  constexpr int TSM = 32;
+  (void)tid;
   constexpr int TSN = 32;
-  constexpr int BK = 32;
-  constexpr int KS = 4;
   constexpr int TILES_PER_TG = 2; // 64 vocab rows per TG
-  constexpr int STAGE_STRIDE = 136;
 
   const uint split = tgid_x;
   if (split >= params.num_splits) {
     return;
   }
-  const int M = int(params.rows);
-  const int V = int(params.out_dim);
-  const int K = int(params.in_dim);
-  const uint n_groups = params.in_dim >> 5u;
-  const int base_n = int(split) * (TSN * TILES_PER_TG);
-  if (base_n >= V || M <= 0) {
+  const uint M = params.rows;
+  const uint V = params.out_dim;
+  const uint K = params.in_dim;
+  const uint base_n = split * uint(TSN * TILES_PER_TG);
+  if (base_n >= V || M == 0u) {
     return;
   }
-  const ulong row_u4_stride = ulong(n_groups) * 2ul;
 
-  constexpr auto desc_mul = matmul2d_descriptor(
-      TSM,
-      TSN,
-      BK,
-      false,
-      true,
-      true,
-      matmul2d_descriptor::mode::multiply);
-  matmul2d<desc_mul, metal::execution_simdgroup> op_mul;
+  threadgroup float parts[8][8][TSN + 1]; // 8,448 B (0 bank conflicts!)
 
-  device bfloat *A = const_cast<device bfloat *>(x);
-  dev_b_t tA(A, extents_t(K, M), strides_t{1, K});
-
-  threadgroup float smem_buf[(KS - 1) * TSM * TSN];
-  threadgroup float stage_s[KS][TSN];
-  threadgroup bfloat *stage = reinterpret_cast<threadgroup bfloat *>(smem_buf);
-
-  tg_b_t tB(stage + int(sg) * BK, extents_t(BK, TSN), strides_t{1, STAGE_STRIDE});
-  auto a_chunk = [&](int k) { return tA.template slice<BK, TSM>(k, 0); };
-  auto b_chunk = tB.template slice<BK, TSN>(0, 0);
-  using a_chunk_t = decltype(a_chunk(0));
-  using b_chunk_t = decltype(b_chunk);
-
-  const uint r = tid >> 2u;
-  const uint g4 = tid & 3u;
-  const uint dst_off = r * uint(STAGE_STRIDE) + g4 * 32u;
-  const bool full_m = (M == TSM);
   const float cap = params.softcap;
-
-  float best_v[8];
-  int32_t best_i[8];
+  float best_v[4];
+  int32_t best_i[4];
   #pragma unroll
-  for (uint idx = 0u; idx < 8u; ++idx) {
-    best_v[idx] = -INFINITY;
-    best_i[idx] = -1;
+  for (uint h = 0u; h < 4u; ++h) {
+    best_v[h] = -INFINITY;
+    best_i[h] = -1;
   }
 
-  for (int tile = 0; tile < TILES_PER_TG; ++tile) {
-    const int n_off = base_n + tile * TSN;
-    if (n_off >= V) {
+  for (uint tile = 0u; tile < uint(TILES_PER_TG); ++tile) {
+    const uint n0 = base_n + tile * uint(TSN);
+    if (n0 >= V) {
       break;
     }
-    const int cols = min(TSN, V - n_off);
-    const uint row_idx = uint(n_off) + r;
-    const bool valid_row = row_idx < params.out_dim;
-    const device uint4 *w_row = w_u4 + ulong(row_idx) * row_u4_stride;
-    const device half *s_row = scales + ulong(row_idx) * ulong(n_groups);
-
-    auto Dacc = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-    auto Dtmp = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-    #pragma unroll
-    for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-      Dacc[i] = 0.0f;
-    }
-
-    for (uint g_base = 0u; g_base < n_groups; g_base += 4u) {
-      const uint g_load = g_base + g4;
-      if (valid_row && g_load < n_groups) {
-        const uint4 p0 = w_row[g_load * 2u + 0u];
-        const uint4 p1 = w_row[g_load * 2u + 1u];
-        inkling2_stage_sym_q8_32_bf16(p0, p1, stage + dst_off);
-        stage_s[g4][r] = float(s_row[g_load]);
-      } else {
-        inkling2_stage_zero_32_bf16(stage + dst_off);
-        stage_s[g4][r] = 0.0f;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      const uint g_sg = g_base + sg;
-      if (g_sg < n_groups) {
-        const int k = int(g_sg * 32u);
-        if (full_m) {
-          auto a = a_chunk(k);
-          op_mul.run(a, b_chunk, Dtmp);
-        } else {
-          dev_b_t vA(A + k, extents_t(BK, M), strides_t{1, K});
-          op_mul.run(vA, b_chunk, Dtmp);
-        }
-        const threadgroup float *sc_ptr = stage_s[sg];
-        #pragma unroll
-        for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-          const auto idx = Dtmp.get_multidimensional_index(i);
-          Dacc[i] = fma(Dtmp[i], sc_ptr[idx[0]], Dacc[i]);
-        }
-      }
+    if (tile > 0u) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    const uint cols = min(uint(TSN), V - n0);
 
-    constexpr int kBlockSize = TSM * TSN; // 1024 floats
-    if (sg > 0u) {
-      tg_f_t tP(smem_buf + (sg - 1u) * kBlockSize, extents_t(TSN, TSM), strides_t{1, TSN});
-      Dacc.store(tP);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg == 0u) {
-      #pragma unroll
-      for (uint g = 0u; g < uint(KS - 1); ++g) {
-        tg_f_t tP(smem_buf + g * kBlockSize, extents_t(TSN, TSM), strides_t{1, TSN});
-        auto part = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-        part.load(tP);
+    // All 8 SGs cooperatively reduce `h_live <= 8` rows x `cols <= 32` vocab columns!
+    const auto argmax_half = [&](uint h, uint h_row0, uint h_live) __attribute__((always_inline)) {
+      if (sg < h_live) {
+        float tv = -INFINITY;
+        int32_t ti = -1;
+        if (lane < cols) {
+          float val = 0.0f;
+          #pragma unroll
+          for (uint s = 0u; s < 8u; ++s) {
+            val += parts[s][sg][lane];
+          }
+          if (cap > 0.0f) {
+            val = inkling2_softcap(val, cap);
+          }
+          tv = val;
+          ti = int32_t(n0 + lane);
+        }
         #pragma unroll
-        for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
-          Dacc[i] += part[i];
+        for (ushort off = 16; off >= 1; off >>= 1) {
+          const float ov = simd_shuffle_down(tv, off);
+          const int32_t oi = simd_shuffle_down(ti, off);
+          if (oi >= 0 && (ti < 0 || ov > tv || (ov == tv && oi < ti))) {
+            tv = ov;
+            ti = oi;
+          }
+        }
+        if (lane == 0u && ti >= 0) {
+          if (best_i[h] < 0 || tv > best_v[h] || (tv == best_v[h] && ti < best_i[h])) {
+            best_v[h] = tv;
+            best_i[h] = ti;
+          }
         }
       }
-      tg_f_t tOut(smem_buf, extents_t(TSN, TSM), strides_t{1, TSN});
-      Dacc.store(tOut);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+      (void)h_row0;
+    };
 
-    // All 4 SGs cooperatively softcap + reduce all 32 vocab cols (100% warp utilization!).
-    for (uint idx = 0u, r_m = sg; r_m < uint(M); r_m += 4u, ++idx) {
-      float tv = -INFINITY;
-      int32_t ti = -1;
-      if (lane < uint(cols)) {
-        float val = smem_buf[r_m * uint(TSN) + lane];
-        if (cap > 0.0f) {
-          val = inkling2_softcap(val, cap);
-        }
-        tv = val;
-        ti = int32_t(n_off + int(lane));
-      }
-      #pragma unroll
-      for (ushort off = 16; off >= 1; off >>= 1) {
-        const float ov = simd_shuffle_down(tv, off);
-        const int32_t oi = simd_shuffle_down(ti, off);
-        if (oi >= 0 && (ti < 0 || ov > tv || (ov == tv && oi < ti))) {
-          tv = ov;
-          ti = oi;
-        }
-      }
-      if (lane == 0u && ti >= 0) {
-        if (best_i[idx] < 0 || tv > best_v[idx] || (tv == best_v[idx] && ti < best_i[idx])) {
-          best_v[idx] = tv;
-          best_i[idx] = ti;
-        }
-      }
+    if (M <= 8u) {
+      inkling2_q8_sym_mlq_nax_tile_cta<8, TSN, true>(
+          x, w_u4, scales, 0u, n0, M, cols, V, K, parts, lane, sg, argmax_half);
+    } else if (M <= 16u) {
+      inkling2_q8_sym_mlq_nax_tile_cta<16, TSN, true>(
+          x, w_u4, scales, 0u, n0, M, cols, V, K, parts, lane, sg, argmax_half);
+    } else {
+      inkling2_q8_sym_mlq_nax_tile_cta<32, TSN, false>(
+          x, w_u4, scales, 0u, n0, min(32u, M), cols, V, K, parts, lane, sg, argmax_half);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   if (lane == 0u) {
-    for (uint idx = 0u, r_m = sg; r_m < uint(M); r_m += 4u, ++idx) {
-      const ulong out_slot = ulong(r_m) * ulong(params.num_splits) + ulong(split);
-      partial_vals[out_slot] = best_v[idx];
-      partial_idxs[out_slot] = best_i[idx];
+    const uint num_halves = (M + 7u) >> 3u;
+    for (uint h = 0u; h < num_halves; ++h) {
+      const uint r_m = h * 8u + sg;
+      if (r_m < M) {
+        const ulong out_slot = ulong(r_m) * ulong(params.num_splits) + ulong(split);
+        partial_vals[out_slot] = best_v[h];
+        partial_idxs[out_slot] = best_i[h];
+      }
     }
   }
 }

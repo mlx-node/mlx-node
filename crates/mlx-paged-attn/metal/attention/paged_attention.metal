@@ -599,7 +599,7 @@ inline void combine_int8_partitions(device bfloat16_t *out,
     maximum = max(maximum, maxima[p]);
   }
   for (int p = thread_idx; p < count; p += num_threads) {
-    weights[p] = fast::exp(maxima[p] - maximum);
+    weights[p] = (sums[p] == 0.0f) ? 0.0f : fast::exp(maxima[p] - maximum);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (int i = thread_idx; i < HEAD_SIZE; i += num_threads) {
@@ -809,6 +809,10 @@ inline void paged_attention_impl(
   const int end_token_idx =
       MIN(start_token_idx + num_blocks * BLOCK_SIZE, effective_context_len);
   const int num_tokens = end_token_idx - start_token_idx;
+  const int sliding_lower =
+      (sliding_window > 0 && effective_context_len > sliding_window)
+          ? (effective_context_len - sliding_window)
+          : 0;
 
   constexpr int THREAD_GROUP_SIZE = MAX(NUM_SIMD_LANES / BLOCK_SIZE, 1);
   constexpr int NUM_THREAD_GROUPS =
@@ -823,6 +827,22 @@ inline void paged_attention_impl(
 
   const int head_idx = threadgroup_position_in_grid.x;
   const int num_heads = threadgroups_per_grid.x;
+  if (USE_PARTITIONING && end_token_idx <= sliding_lower) {
+    if (thread_idx == 0) {
+      max_logits[q_row_idx * num_heads * max_num_partitions +
+                 head_idx * max_num_partitions + partition_idx] = -FLT_MAX;
+      exp_sums[q_row_idx * num_heads * max_num_partitions +
+               head_idx * max_num_partitions + partition_idx] = 0.0f;
+    }
+    using Out_T = typename PagedOut<T, CACHE_T, USE_PARTITIONING>::Type;
+    device Out_T *out_ptr =
+        out + q_row_idx * num_heads * max_num_partitions * HEAD_SIZE +
+        head_idx * max_num_partitions * HEAD_SIZE + partition_idx * HEAD_SIZE;
+    for (int i = thread_idx; i < HEAD_SIZE; i += NUM_THREADS) {
+      out_ptr[i] = Out_T(0);
+    }
+    return;
+  }
   const int num_queries_per_kv = num_heads / num_kv_heads;
   const int kv_head_idx = head_idx / num_queries_per_kv;
   const float alibi_slope = !USE_ALIBI ? 0.f : alibi_slopes[head_idx];
@@ -863,6 +883,17 @@ inline void paged_attention_impl(
       block_tables + seq_idx * max_num_blocks_per_seq;
   for (int block_idx = start_block_idx + warp_idx; block_idx < end_block_idx;
        block_idx += NUM_WARPS) {
+    if (sliding_window > 0 && (block_idx + 1) * BLOCK_SIZE <= sliding_lower) {
+      if (thread_group_offset == 0) {
+        for (int i = 0; i < NUM_TOKENS_PER_THREAD_GROUP; i++) {
+          const int physical_block_offset =
+              (thread_group_idx + i * NUM_SIMD_LANES) % BLOCK_SIZE;
+          const int token_idx = block_idx * BLOCK_SIZE + physical_block_offset;
+          logits[token_idx - start_token_idx] = -INFINITY;
+        }
+      }
+      continue;
+    }
     const int page_half = KeysTokenMajor ? (block_idx & 1) : 0;
     const int64_t physical_block_number = static_cast<int64_t>(
         KeysTokenMajor ? block_table[block_idx >> 1] : block_table[block_idx]);
@@ -933,12 +964,8 @@ inline void paged_attention_impl(
       }
 
       if (thread_group_offset == 0) {
-        const int sw = sliding_window;
-        const int sliding_lower =
-            (sw > 0 && effective_context_len > sw)
-                ? (effective_context_len - sw)
-                : 0;
-        const bool sliding_evicted = sw > 0 && token_idx < sliding_lower;
+        const bool sliding_evicted =
+            sliding_window > 0 && token_idx < sliding_lower;
         const bool out_of_context = token_idx >= effective_context_len;
         float stored_logit;
         if (out_of_context) {
@@ -1021,6 +1048,9 @@ inline void paged_attention_impl(
   T zero_value = 0;
   for (int block_idx = start_block_idx + warp_idx; block_idx < end_block_idx;
        block_idx += NUM_WARPS) {
+    if (sliding_window > 0 && (block_idx + 1) * BLOCK_SIZE <= sliding_lower) {
+      continue;
+    }
     const int page_half = KeysTokenMajor ? (block_idx & 1) : 0;
     const int64_t physical_block_number = static_cast<int64_t>(
         KeysTokenMajor ? block_table[block_idx >> 1] : block_table[block_idx]);
@@ -1315,10 +1345,12 @@ template <int HEAD_SIZE, bool STAGE_KV>
   const int half_head = lane & 1;
   const int num_context_blocks =
       DIVIDE_ROUND_UP(int(context_len), BLOCK_SIZE);
+  const int first_active_block = sliding_lower / BLOCK_SIZE;
 
   // Each SIMD row owns one (query row, query head). A pair of lanes evaluates
   // one token: each lane covers half of the head in BF16x8 packs.
-  for (int logical_block = stripe_idx; logical_block < num_context_blocks;
+  for (int logical_block = first_active_block + stripe_idx;
+       logical_block < num_context_blocks;
        logical_block += num_stripes) {
     const int block_start_token = logical_block * BLOCK_SIZE;
     if (block_start_token + BLOCK_SIZE <= sliding_lower) {
@@ -1514,8 +1546,9 @@ template <int HEAD_SIZE>
   float global_sum = 0.0f;
   for (int stripe = int(simd_lid); stripe < num_stripes;
        stripe += NUM_REDUCE_SIMDS) {
-    const float factor = fast::exp(row_maxs[stripe] - global_max);
-    global_sum += factor * row_sums[stripe];
+    const float s = row_sums[stripe];
+    const float factor = (s == 0.0f) ? 0.0f : fast::exp(row_maxs[stripe] - global_max);
+    global_sum += factor * s;
   }
   global_sum = simd_sum(global_sum);
 
@@ -1526,7 +1559,8 @@ template <int HEAD_SIZE>
   }
   for (int stripe = int(simd_gid); stripe < num_stripes;
        stripe += NUM_REDUCE_SIMDS) {
-    const float factor = fast::exp(row_maxs[stripe] - global_max);
+    const float s = row_sums[stripe];
+    const float factor = (s == 0.0f) ? 0.0f : fast::exp(row_maxs[stripe] - global_max);
     const device bfloat16_t *partial =
         row_partials + stripe * HEAD_SIZE + int(simd_lid) * ELEMS_PER_LANE;
 #pragma unroll
@@ -1730,7 +1764,8 @@ inline void paged_attention_v2_reduce_impl(
   for (int i = thread_position_in_threadgroup.x; i < num_partitions;
        i += threads_per_threadgroup.x) {
     float l = shared_max_logits[i];
-    float rescaled_exp_sum = exp_sums_ptr[i] * exp(l - max_logit);
+    const float e = exp_sums_ptr[i];
+    float rescaled_exp_sum = (e == 0.0f) ? 0.0f : e * exp(l - max_logit);
     global_exp_sum += rescaled_exp_sum;
     shared_exp_sums[i] = rescaled_exp_sum;
   }
@@ -2354,8 +2389,10 @@ template <int HEAD_SIZE, bool KeysTokenMajor = false>
   const int half_head = lane & 1;
   const int num_context_blocks =
       DIVIDE_ROUND_UP(int(context_len), BLOCK_SIZE);
-  const int per_stripe = DIVIDE_ROUND_UP(num_context_blocks, num_stripes);
-  const int first_block = stripe_idx * per_stripe;
+  const int first_active_block = sliding_lower / BLOCK_SIZE;
+  const int active_blocks = max(num_context_blocks - first_active_block, 0);
+  const int per_stripe = DIVIDE_ROUND_UP(active_blocks, num_stripes);
+  const int first_block = first_active_block + stripe_idx * per_stripe;
   const int end_block = min(first_block + per_stripe, num_context_blocks);
 
   for (int logical_block = first_block; logical_block < end_block;
@@ -2609,9 +2646,9 @@ template <int HEAD_SIZE>
 instantiate_paged_attention_int8_heads(128);
 instantiate_paged_attention_int8_heads(256);
 
-#define instantiate_grouped_int8_striped(name, ktm)                           \
+#define instantiate_grouped_int8_striped(name, head_size, ktm)                \
   template [[host_name(name)]] [[kernel]] void                                \
-  paged_attention_grouped_int8_bs16_striped<256, ktm>(                        \
+  paged_attention_grouped_int8_bs16_striped<head_size, ktm>(                  \
       device float *exp_sums [[buffer(0)]],                                   \
       device float *max_logits [[buffer(1)]],                                 \
       device float *tmp_out [[buffer(2)]],                                    \
@@ -2641,22 +2678,31 @@ instantiate_paged_attention_int8_heads(256);
       uint simd_lid [[thread_index_in_simdgroup]]);
 
 instantiate_grouped_int8_striped(
-    "paged_attention_grouped_int8_hs256_bs16_striped", false);
+    "paged_attention_grouped_int8_hs128_bs16_striped", 128, false);
 instantiate_grouped_int8_striped(
-    "paged_attention_grouped_int8_hs256_striped_ktm", true);
+    "paged_attention_grouped_int8_hs256_bs16_striped", 256, false);
+instantiate_grouped_int8_striped(
+    "paged_attention_grouped_int8_hs256_striped_ktm", 256, true);
 
-template [[host_name("paged_attention_grouped_int8_hs256_striped_reduce")]]
-[[kernel]] void paged_attention_grouped_int8_striped_reduce<256>(
-    device bfloat16_t *out [[buffer(0)]],
-    const device float *exp_sums [[buffer(1)]],
-    const device float *max_logits [[buffer(2)]],
-    const device float *partials [[buffer(3)]],
-    device const uint32_t *context_lens [[buffer(4)]],
-    const constant int &num_stripes [[buffer(5)]],
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
-    uint3 threadgroups_per_grid [[threadgroups_per_grid]],
-    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
-    uint3 threads_per_threadgroup [[threads_per_threadgroup]]);
+#define instantiate_grouped_int8_striped_reduce(name, head_size)              \
+  template [[host_name(name)]] [[kernel]] void                                \
+  paged_attention_grouped_int8_striped_reduce<head_size>(                     \
+      device bfloat16_t *out [[buffer(0)]],                                   \
+      const device float *exp_sums [[buffer(1)]],                             \
+      const device float *max_logits [[buffer(2)]],                           \
+      const device float *partials [[buffer(3)]],                             \
+      device const uint32_t *context_lens [[buffer(4)]],                      \
+      const constant int &num_stripes [[buffer(5)]],                          \
+      uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],    \
+      uint3 threadgroups_per_grid [[threadgroups_per_grid]],                  \
+      uint3 thread_position_in_threadgroup                                    \
+          [[thread_position_in_threadgroup]],                                 \
+      uint3 threads_per_threadgroup [[threads_per_threadgroup]]);
+
+instantiate_grouped_int8_striped_reduce(
+    "paged_attention_grouped_int8_hs128_striped_reduce", 128);
+instantiate_grouped_int8_striped_reduce(
+    "paged_attention_grouped_int8_hs256_striped_reduce", 256);
 
 #define instantiate_paged_attention_ktm(name, out_type, partition_size)       \
   template [[host_name(name)]] [[kernel]] void                                \

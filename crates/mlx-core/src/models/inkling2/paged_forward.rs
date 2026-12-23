@@ -3696,7 +3696,7 @@ impl Inkling2Inner {
                 }
                 let ws = if use_mpp_prefill {
                     let splits_needed = match mpp_pass {
-                        Pass::Verify => {
+                        Pass::Verify | Pass::VerifyTree => {
                             prefill_plan::inkling2_verify_most_splits(rows, device_gpu_cores())
                         }
                         Pass::Prefill => {
@@ -5862,7 +5862,7 @@ impl Inkling2Inner {
                     ..
                 } => {
                     let max_splits_needed = match mpp_pass {
-                        Pass::Verify => {
+                        Pass::Verify | Pass::VerifyTree => {
                             prefill_plan::inkling2_verify_most_splits(rows, device_gpu_cores())
                         }
                         Pass::Prefill => {
@@ -6871,7 +6871,7 @@ pub fn dispatch_paged_attention_kernel_ex(
                 Error::from_reason("Inkling2 paged prefill: missing 1D block_table")
             })?;
             let splits = match *mpp_pass {
-                Pass::Verify => {
+                Pass::Verify | Pass::VerifyTree => {
                     inkling2_verify_split_count(*rows, *first_pos, swa_u32, page_block_size, cores)
                 }
                 Pass::Prefill => {

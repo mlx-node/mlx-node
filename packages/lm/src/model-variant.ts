@@ -37,6 +37,7 @@ const FLOAT_TAGS: ReadonlyMap<string, string> = new Map([
   ['FP32', 'F32'],
   ['FP8', 'FP8'],
   ['FP8_E4M3', 'FP8'],
+  ['INT4', 'INT4'],
   ['MXFP4', 'MXFP4'],
   ['MXFP8', 'MXFP8'],
   ['NVFP4', 'NVFP4'],
@@ -53,6 +54,8 @@ const COMPOUND_TAGS: ReadonlyArray<readonly [readonly string[], string]> = [
   [['NVFP4', 'MXFP8'], 'NVFP4-MXFP8'],
   [['MXFP8', 'NVFP4'], 'MXFP8-NVFP4'],
 ];
+/** Source-quant prefixes that can precede a GGUF quant tag (e.g. `INT4-Q4_K_M`, `INT4-UD-Q4_K_XL`, `NVFP4-Q8_0`). */
+const COMPOUND_GGUF_PREFIXES: ReadonlySet<string> = new Set(['INT4', 'NVFP4']);
 const DTYPE_TAGS: ReadonlySet<string> = new Set(['BF16', 'F16', 'F32']);
 const TAG_FAMILIES: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['Q', ['', '_0', '_1', '_K', '_K_S', '_K_M', '_K_L', '_K_XL', 'K']],
@@ -67,6 +70,15 @@ function digitsEnd(text: string, start: number): number {
   return index;
 }
 
+function ggufQuantTag(upper: string): string | undefined {
+  for (const [prefix, suffixes] of TAG_FAMILIES) {
+    if (!upper.startsWith(prefix)) continue;
+    const end = digitsEnd(upper, prefix.length);
+    if (end > prefix.length && suffixes.includes(upper.slice(end))) return upper;
+  }
+  return undefined;
+}
+
 /** The normalized quant tag a whole token spells, or undefined. */
 export function quantTag(token: string): string | undefined {
   const upper = token.toUpperCase();
@@ -74,10 +86,21 @@ export function quantTag(token: string): string | undefined {
   if (float !== undefined) return float;
   const bits = digitsEnd(upper, 0);
   if (bits > 0 && upper.slice(bits) === 'BIT') return `${upper.slice(0, bits)}-bit`;
-  for (const [prefix, suffixes] of TAG_FAMILIES) {
-    if (!upper.startsWith(prefix)) continue;
-    const end = digitsEnd(upper, prefix.length);
-    if (end > prefix.length && suffixes.includes(upper.slice(end))) return upper;
+  const gguf = ggufQuantTag(upper);
+  if (gguf !== undefined) return gguf;
+  const hyphen = upper.indexOf('-');
+  if (hyphen > 0) {
+    const prefix = upper.slice(0, hyphen);
+    if (COMPOUND_GGUF_PREFIXES.has(prefix)) {
+      const rest = upper.slice(hyphen + 1);
+      if (rest.startsWith('UD-')) {
+        const inner = ggufQuantTag(rest.slice(3));
+        if (inner !== undefined) return `${prefix}-UD-${inner}`;
+      } else {
+        const inner = ggufQuantTag(rest);
+        if (inner !== undefined) return `${prefix}-${inner}`;
+      }
+    }
   }
   return undefined;
 }
@@ -88,6 +111,21 @@ function matchCompoundTag(tokens: readonly string[]): { count: number; tag: stri
     const start = tokens.length - parts.length;
     if (parts.every((part, i) => tokens[start + i]!.toUpperCase() === part)) {
       return { count: parts.length, tag: normalized };
+    }
+  }
+  const lastGguf = ggufQuantTag(tokens[tokens.length - 1]!.toUpperCase());
+  if (lastGguf !== undefined) {
+    if (tokens.length >= 3 && tokens[tokens.length - 2]!.toUpperCase() === 'UD') {
+      const prefix = tokens[tokens.length - 3]!.toUpperCase();
+      if (COMPOUND_GGUF_PREFIXES.has(prefix)) {
+        return { count: 3, tag: `${prefix}-UD-${lastGguf}` };
+      }
+    }
+    if (tokens.length >= 2) {
+      const prefix = tokens[tokens.length - 2]!.toUpperCase();
+      if (COMPOUND_GGUF_PREFIXES.has(prefix)) {
+        return { count: 2, tag: `${prefix}-${lastGguf}` };
+      }
     }
   }
   return undefined;
@@ -264,6 +302,33 @@ function classOf(block: Record<string, unknown>, top: boolean): QuantClass | und
   return { bits: block.bits, mode, top };
 }
 
+function modeloptMixedPrecisionLabel(foreign: Record<string, unknown>): string | undefined {
+  const algos = new Set<string>();
+  if (isRecord(foreign.quantized_layers)) {
+    for (const layerCfg of Object.values(foreign.quantized_layers)) {
+      if (!isRecord(layerCfg)) continue;
+      if (typeof layerCfg.quant_algo === 'string' && layerCfg.quant_algo !== '') {
+        algos.add(modeWord(layerCfg.quant_algo));
+      }
+    }
+  }
+  if (algos.size === 0 && isRecord(foreign.config_groups)) {
+    for (const group of Object.values(foreign.config_groups)) {
+      if (!isRecord(group) || !isRecord(group.weights)) continue;
+      const { type, num_bits } = group.weights;
+      if (type === 'float' && num_bits === 4) algos.add('NVFP4');
+      else if (type === 'float' && num_bits === 8) algos.add('FP8');
+      else if (type === 'int' && num_bits === 4) algos.add('INT4');
+      else if (type === 'int' && num_bits === 8) algos.add('INT8');
+    }
+  }
+  if (algos.size === 0) return undefined;
+  for (const preferred of ['NVFP4', 'MXFP4', 'INT4', 'MXFP8', 'FP8', 'INT8']) {
+    if (algos.has(preferred)) return preferred;
+  }
+  return [...algos].sort()[0];
+}
+
 /**
  * The build label a `config.json` quantization block states. The top level covers every layer the per-layer entries do
  * not list. A class that is not affine wins, the one with the fewest bits (the top level's on a tie, then by name);
@@ -295,11 +360,18 @@ export function configQuantLabel(config: unknown): string | undefined {
     }
     return low === high ? `${low}-bit` : `${low}–${high}-bit`;
   }
-  const foreign = config.quantization_config;
+  const foreign = isRecord(config.quantization_config)
+    ? config.quantization_config
+    : isRecord(config.text_config) && isRecord(config.text_config.quantization_config)
+      ? config.text_config.quantization_config
+      : undefined;
   if (!isRecord(foreign)) return undefined;
   if (foreign.quant_method === 'gemma' && typeof foreign.num_bits === 'number') return `${foreign.num_bits}-bit`;
+  if (foreign.quant_method === 'fractional_q4') return 'INT4';
   if (foreign.quant_method === 'compressed-tensors' && foreign.format === 'float-quantized') return 'FP8';
   if (foreign.quant_method === 'modelopt' && typeof foreign.quant_algo === 'string' && foreign.quant_algo !== '') {
+    const algo = foreign.quant_algo.toUpperCase();
+    if (algo === 'MIXED_PRECISION') return modeloptMixedPrecisionLabel(foreign);
     return modeWord(foreign.quant_algo);
   }
   return undefined;

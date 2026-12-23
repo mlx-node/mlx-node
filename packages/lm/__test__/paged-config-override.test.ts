@@ -121,6 +121,65 @@ describe('PagedConfigOverrideManager persist-paged-cache', () => {
     expect(prepare).not.toHaveBeenCalled();
   });
 
+  it('retries target-only Muse GGUF preparation when an optional companion fails', async () => {
+    const targetOnlyPrepared = await makeModelDir({ model_type: 'muse_glimmer', use_block_paged_cache: false });
+    const input = join(targetOnlyPrepared, 'Muse-Glimmer-Q4_K_M.gguf');
+    const prepare = vi
+      .spyOn(core, 'prepareMuseGlimmerGguf')
+      .mockRejectedValueOnce(new Error('ambiguous sibling dflash-*.gguf'))
+      .mockResolvedValueOnce(targetOnlyPrepared);
+    const manager = new PagedConfigOverrideManager();
+    cleanups.push(() => manager.cleanup());
+
+    const resolved = await manager.resolve(input, 'muse_glimmer', true);
+    expect(prepare).toHaveBeenCalledTimes(2);
+    expect(prepare).toHaveBeenNthCalledWith(1, input);
+    expect(prepare).toHaveBeenNthCalledWith(2, input, false);
+    expect(resolved).not.toBe(targetOnlyPrepared);
+    expect(await readOverrideConfig(resolved)).toMatchObject({
+      use_block_paged_cache: true,
+      persist_paged_cache: true,
+    });
+    expect(manager.claimPreparedLease(resolved)).toBe(targetOnlyPrepared);
+  });
+
+  it('rethrows when both companion-enabled and target-only Muse GGUF preparation fail', async () => {
+    const input = '/models/broken-muse.gguf';
+    const prepare = vi
+      .spyOn(core, 'prepareMuseGlimmerGguf')
+      .mockRejectedValueOnce(new Error('corrupt main GGUF'))
+      .mockRejectedValueOnce(new Error('corrupt main GGUF (target-only)'));
+    const manager = new PagedConfigOverrideManager();
+    cleanups.push(() => manager.cleanup());
+
+    await expect(manager.resolve(input, 'muse_glimmer')).rejects.toThrow('corrupt main GGUF (target-only)');
+    expect(prepare).toHaveBeenCalledTimes(2);
+    expect(prepare).toHaveBeenNthCalledWith(1, input);
+    expect(prepare).toHaveBeenNthCalledWith(2, input, false);
+  });
+
+  it('calls prepareMuseGlimmerGguf(sourcePath, false) directly once when loadCompanionDraft is false', async () => {
+    const prepared = await makeModelDir({ model_type: 'muse_glimmer', use_block_paged_cache: false });
+    const input = join(prepared, 'Muse-Glimmer-Q4_K_M.gguf');
+    const prepare = vi.spyOn(core, 'prepareMuseGlimmerGguf').mockResolvedValue(prepared);
+    const manager = new PagedConfigOverrideManager();
+    cleanups.push(() => manager.cleanup());
+
+    const resolved = await manager.resolve(input, 'muse_glimmer', undefined, false);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(prepare).toHaveBeenCalledWith(input, false);
+    expect(resolved).not.toBe(prepared);
+    expect(await readOverrideConfig(resolved)).toMatchObject({ use_block_paged_cache: true });
+
+    prepare.mockClear();
+    prepare.mockRejectedValueOnce(new Error('corrupt main GGUF'));
+    await expect(manager.resolve('/models/broken-direct.gguf', 'muse_glimmer', undefined, false)).rejects.toThrow(
+      'corrupt main GGUF',
+    );
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(prepare).toHaveBeenCalledWith('/models/broken-direct.gguf', false);
+  });
+
   it('injects persist_paged_cache into a qwen3 overlay when requested', async () => {
     const source = await makeModelDir({ model_type: 'qwen3' });
     const manager = new PagedConfigOverrideManager();

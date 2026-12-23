@@ -78,6 +78,14 @@ std::optional<mlx::core::array> stacked_gate_bias_cuda(
     const mlx::core::array& stacked,
     const mlx::core::array* bias_opt,
     bool is_swiglu);
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+fused_post_norm_add_pre_norm_cuda(
+    const mlx::core::array& x,
+    const mlx::core::array& delta,
+    const mlx::core::array& w_post,
+    const mlx::core::array& w_pre,
+    float eps_post,
+    float eps_pre);
 #endif
 #ifdef MLX_NODE_METAL_ENABLED
 std::optional<std::pair<mlx::core::array, mlx::core::array>>
@@ -141,6 +149,16 @@ std::optional<mlx::core::array> stacked_gate_bias_metal(
     const mlx::core::array& stacked,
     const mlx::core::array* bias_opt,
     bool is_swiglu);
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+fused_post_norm_add_pre_norm_metal(
+    const mlx::core::array& x,
+    const mlx::core::array& delta,
+    const mlx::core::array& w_post,
+    const mlx::core::array& w_pre,
+    float eps_post,
+    float eps_pre,
+    int rows,
+    int axis);
 #endif
 }  // namespace mlx_node_internal
 
@@ -820,6 +838,100 @@ extern "C" bool mlx_fused_add_rmsnorm(mlx_array* x_handle,
     return false;
   } catch (...) {
     std::cerr << "mlx_fused_add_rmsnorm error: unknown exception" << std::endl;
+    return false;
+  }
+}
+
+// Fused sandwich norm boundary:
+//   h      = x + rms_norm(delta, w_post, eps_post)
+//   normed = rms_norm(h, w_pre, eps_pre)
+// Emits both `h` and `normed` in one Metal/CUDA dispatch. Returns `false` on
+// contract miss or unsupported backend so callers fall back cleanly.
+extern "C" bool mlx_fused_post_norm_add_pre_norm(
+    mlx_array* x_handle,
+    mlx_array* delta_handle,
+    mlx_array* w_post_handle,
+    mlx_array* w_pre_handle,
+    float eps_post,
+    float eps_pre,
+    mlx_array** out_h,
+    mlx_array** out_normed) {
+  if (out_h) *out_h = nullptr;
+  if (out_normed) *out_normed = nullptr;
+  if (!x_handle || !delta_handle || !w_post_handle || !w_pre_handle ||
+      !out_h || !out_normed) {
+    return false;
+  }
+  try {
+    const auto& x = *reinterpret_cast<array*>(x_handle);
+    const auto& delta = *reinterpret_cast<array*>(delta_handle);
+    const auto& w_post = *reinterpret_cast<array*>(w_post_handle);
+    const auto& w_pre = *reinterpret_cast<array*>(w_pre_handle);
+    if (x.ndim() < 1 || delta.shape() != x.shape() ||
+        w_post.size() != static_cast<size_t>(x.shape(-1)) ||
+        w_pre.size() != static_cast<size_t>(x.shape(-1)) ||
+        !std::isfinite(eps_post) || eps_post < 0.0f ||
+        !std::isfinite(eps_pre) || eps_pre < 0.0f) {
+      return false;
+    }
+    const auto dt = x.dtype();
+    if (delta.dtype() != dt || w_post.dtype() != dt || w_pre.dtype() != dt) {
+      return false;
+    }
+    if (dt != mlx::core::bfloat16 && dt != mlx::core::float16 &&
+        dt != mlx::core::float32) {
+      return false;
+    }
+    const int64_t axis64 = x.shape(-1);
+    if (axis64 < 1 || axis64 > INT32_MAX) {
+      return false;
+    }
+    const size_t total = x.size();
+    if (total == 0 || (total % static_cast<size_t>(axis64)) != 0 ||
+        delta.size() != total) {
+      return false;
+    }
+    const size_t rows64 = total / static_cast<size_t>(axis64);
+    if (rows64 < 1 || rows64 > static_cast<size_t>(INT32_MAX)) {
+      return false;
+    }
+    static const bool disable_fused_add_rmsnorm =
+        (std::getenv("MLX_DISABLE_FUSED_ADD_RMSNORM") != nullptr);
+    if (disable_fused_add_rmsnorm) {
+      return false;
+    }
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (auto outs = mlx_node_internal::fused_post_norm_add_pre_norm_cuda(
+            x, delta, w_post, w_pre, eps_post, eps_pre)) {
+      *out_h = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));
+      *out_normed =
+          reinterpret_cast<mlx_array*>(new array(std::move(outs->second)));
+      return true;
+    }
+    return false;
+#elif defined(MLX_NODE_METAL_ENABLED)
+    if (rows64 > 65535) {
+      return false;
+    }
+    if (auto outs = mlx_node_internal::fused_post_norm_add_pre_norm_metal(
+            x, delta, w_post, w_pre, eps_post, eps_pre,
+            static_cast<int>(rows64), static_cast<int>(axis64))) {
+      *out_h = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));
+      *out_normed =
+          reinterpret_cast<mlx_array*>(new array(std::move(outs->second)));
+      return true;
+    }
+    return false;
+#else
+    return false;
+#endif
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_fused_post_norm_add_pre_norm error: " << e.what()
+              << std::endl;
+    return false;
+  } catch (...) {
+    std::cerr << "mlx_fused_post_norm_add_pre_norm error: unknown exception"
+              << std::endl;
     return false;
   }
 }

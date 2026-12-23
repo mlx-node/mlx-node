@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -371,6 +372,60 @@ std::string qmm_t_nax_t64_i8_bf16(Mode m, int epilogue) {
   concatenate(name, mode_name(m), suffix);
   return name;
 }
+std::string q4k_i8_u_bf16(int epilogue) {
+  return epilogue == 0
+             ? "q4k_qmm_t_nax_t64_i8_u_bf16"
+             : (epilogue == 1 ? "q4k_qmm_t_nax_t64_i8_u_res_bf16"
+                              : "q4k_qmm_t_nax_t64_i8_u_swiglu_bf16");
+}
+std::string q4k_i8_swiglu_i8out_bf16(bool uniform) {
+  return uniform ? "q4k_qmm_t_nax_t64_i8_u_swiglu_i8out_bf16"
+                 : "q4k_qmm_t_nax_t64_i8_swiglu_i8out_bf16";
+}
+
+// Standalone Metal 4 MatmulLaneQuads zero-staging decode, UpWithGate SwiGLU,
+// and A4G64 kernels (`kquant_matrix_nax.metal`).
+std::string q4k_matrix_nax_t64(int height, bool uniform, bool out_f32) {
+  std::string name =
+      uniform ? "q4k_qmm_matrix_nax_t64_u_m" : "q4k_qmm_matrix_nax_t64_m";
+  concatenate(name, height, out_f32 ? "_f32" : "_bf16");
+  return name;
+}
+std::string q4k_matrix_nax_u_swiglu_t64(int height) {
+  std::string name = "q4k_qmm_matrix_nax_t64_u_m";
+  concatenate(name, height, "_swiglu_bf16");
+  return name;
+}
+std::string q4k_col_u_t64(int rows, bool out_f32) {
+  std::string name = "q4k_qmm_matrix_nax_t64_u_col_m";
+  concatenate(name, rows, out_f32 ? "_f32" : "_bf16");
+  return name;
+}
+std::string q4k_col_u_swiglu_t64(int rows) {
+  std::string name = "q4k_qmm_matrix_nax_t64_u_col_m";
+  concatenate(name, rows, "_swiglu_bf16");
+  return name;
+}
+std::string a4g64_matrix_nax_t64(int height) {
+  std::string name = "a4g64_qmm_matrix_nax_t64_m";
+  concatenate(name, height, "_bf16");
+  return name;
+}
+std::string a4g64_col_t64(int rows) {
+  std::string name = "a4g64_qmm_matrix_nax_t64_col_m";
+  concatenate(name, rows, "_bf16");
+  return name;
+}
+std::string q4k_generic_u_t64(bool is_f32) {
+  return is_f32 ? "q4k_qmm_t64_u_f32" : "q4k_qmm_t64_u_f16";
+}
+std::string q4k_matrix_nax_u_argmax_p1_t64(int height) {
+  return height <= 16 ? "q4k_qmm_matrix_nax_t64_u_m16_argmax_p1"
+                      : "q4k_qmm_matrix_nax_t64_u_m32_argmax_p1";
+}
+std::string q4k_matrix_nax_u_argmax_p2_t64() {
+  return "q4k_qmm_matrix_nax_t64_u_argmax_p2";
+}
 
 } // namespace kernels
 
@@ -480,13 +535,44 @@ std::vector<KernelName> metal_kernel_names() {
     add(qmm_t_nax_t64_p128_i8out(m, false), true);
     add(qmm_t_nax_t64_p128_i8out(m, true), true);
   }
-  // Standalone Metal 4 INT8-activation NAX prefill kernels (1 quantizer + 12 GEMMs).
+  // Standalone Metal 4 INT8-activation NAX prefill kernels (1 quantizer + 12
+  // existing GEMMs + 5 Q4_K swiglu_i8out / uniform q4ku GEMMs).
   add("kquant_quantize_prefill_int8", true);
   for (Mode m : kInt8PrefillModes) {
     for (int ep : {0, 1, 2}) {
       add(qmm_t_nax_t64_i8_bf16(m, ep), true);
     }
   }
+  add(q4k_i8_swiglu_i8out_bf16(false), true);
+  for (int ep : {0, 1, 2}) {
+    add(q4k_i8_u_bf16(ep), true);
+  }
+  add(q4k_i8_swiglu_i8out_bf16(true), true);
+  // Standalone Metal 4 MatmulLaneQuads zero-staging Q4_K, uniform q4ku (with
+  // UpWithGate SwiGLU & fused argmax), and A4G64 decode kernels (31 kernels:
+  // 12 Q4K/Q4KU matrix + 3 Q4KU swiglu matrix + 3 A4G64 matrix + 4 Q4KU col
+  // + 2 Q4KU swiglu col + 2 A4G64 col + 2 Q4KU generic + 3 Q4KU argmax).
+  for (bool uniform : {false, true}) {
+    for (int h : kM8NaxRows) {
+      add(q4k_matrix_nax_t64(h, uniform, false), true);
+      add(q4k_matrix_nax_t64(h, uniform, true), true);
+    }
+  }
+  for (int h : kM8NaxRows) {
+    add(q4k_matrix_nax_u_swiglu_t64(h), true);
+    add(a4g64_matrix_nax_t64(h), true);
+  }
+  for (int r : {1, 2}) {
+    add(q4k_col_u_t64(r, false), true);
+    add(q4k_col_u_t64(r, true), true);
+    add(q4k_col_u_swiglu_t64(r), true);
+    add(a4g64_col_t64(r), true);
+  }
+  add(q4k_generic_u_t64(true), true);
+  add(q4k_generic_u_t64(false), true);
+  add(q4k_matrix_nax_u_argmax_p1_t64(16), true);
+  add(q4k_matrix_nax_u_argmax_p1_t64(32), true);
+  add(q4k_matrix_nax_u_argmax_p2_t64(), true);
   // Head-only M8 instantiation stores the same tensor-op accumulator as F32.
   add("q6k_head_f32_m8_nax_t64", true);
   add("q4k_gather_t64_m1");
@@ -670,6 +756,12 @@ struct PrefillMetallibCaps {
   bool has_p128_lora = false;
   bool has_p128_i8out = false;
   bool has_int8 = false;
+  bool has_int8_q4k_i8out = false;
+  bool has_int8_q4ku = false;
+  bool has_q4k_matrix = false;
+  bool has_q4k_matrix_swiglu = false;
+  bool has_a4g64_matrix = false;
+  bool has_q4k_matrix_argmax = false;
 };
 
 PrefillMetallibCaps kquant_prefill_caps(metal::Device &d) {
@@ -685,6 +777,12 @@ PrefillMetallibCaps kquant_prefill_caps(metal::Device &d) {
   uint32_t bias_mask = 0u;
   uint8_t lora_mask = 0u;
   uint8_t i8out_mask = 0u;
+  uint8_t q4k_matrix_mask = 0u;
+  uint8_t q4k_swiglu_mask = 0u;
+  uint8_t a4g64_matrix_mask = 0u;
+  uint8_t q4k_argmax_mask = 0u;
+  uint8_t q4ku_i8_mask = 0u;
+  bool has_int8_quantizer = false;
   if (lib != nullptr) {
     auto *names = lib->functionNames();
     if (names != nullptr) {
@@ -733,10 +831,53 @@ PrefillMetallibCaps kquant_prefill_caps(metal::Device &d) {
         } else if (sv == "q5k_qmm_t_nax_t64_p128_w16_lora_bias_gelu_i8out_bf16") {
           i8out_mask |= 8u;
         } else if (sv == "kquant_quantize_prefill_int8") {
-          caps.has_int8 = true;
+          has_int8_quantizer = true;
+        } else if (sv == "q4k_qmm_t_nax_t64_i8_swiglu_i8out_bf16") {
+          caps.has_int8_q4k_i8out = true;
+        } else if (sv == "q4k_qmm_t_nax_t64_i8_u_bf16") {
+          q4ku_i8_mask |= 1u;
+        } else if (sv == "q4k_qmm_t_nax_t64_i8_u_swiglu_i8out_bf16") {
+          q4ku_i8_mask |= 2u;
+        } else if (sv == "q4k_qmm_matrix_nax_t64_m8_bf16") {
+          q4k_matrix_mask |= 1u;
+        } else if (sv == "q4k_qmm_matrix_nax_t64_u_m8_bf16") {
+          q4k_matrix_mask |= 2u;
+        } else if (sv == "q4k_qmm_matrix_nax_t64_u_col_m1_bf16") {
+          q4k_matrix_mask |= 4u;
+        } else if (sv == "q4k_qmm_t64_u_f32") {
+          q4k_matrix_mask |= 8u;
+        } else if (sv == "q4k_qmm_matrix_nax_t64_u_m8_swiglu_bf16") {
+          q4k_swiglu_mask |= 1u;
+        } else if (sv == "q4k_qmm_matrix_nax_t64_u_m16_swiglu_bf16") {
+          q4k_swiglu_mask |= 2u;
+        } else if (sv == "q4k_qmm_matrix_nax_t64_u_m32_swiglu_bf16") {
+          q4k_swiglu_mask |= 4u;
+        } else if (sv == "q4k_qmm_matrix_nax_t64_u_col_m1_swiglu_bf16") {
+          q4k_swiglu_mask |= 8u;
+        } else if (sv == "q4k_qmm_matrix_nax_t64_u_col_m2_swiglu_bf16") {
+          q4k_swiglu_mask |= 16u;
+        } else if (sv == "a4g64_qmm_matrix_nax_t64_m8_bf16") {
+          a4g64_matrix_mask |= 1u;
+        } else if (sv == "a4g64_qmm_matrix_nax_t64_m16_bf16") {
+          a4g64_matrix_mask |= 2u;
+        } else if (sv == "a4g64_qmm_matrix_nax_t64_m32_bf16") {
+          a4g64_matrix_mask |= 4u;
+        } else if (sv == "a4g64_qmm_matrix_nax_t64_col_m1_bf16") {
+          a4g64_matrix_mask |= 8u;
+        } else if (sv == "a4g64_qmm_matrix_nax_t64_col_m2_bf16") {
+          a4g64_matrix_mask |= 16u;
+        } else if (sv == "q4k_qmm_matrix_nax_t64_u_m16_argmax_p1") {
+          q4k_argmax_mask |= 1u;
+        } else if (sv == "q4k_qmm_matrix_nax_t64_u_m32_argmax_p1") {
+          q4k_argmax_mask |= 2u;
+        } else if (sv == "q4k_qmm_matrix_nax_t64_u_argmax_p2") {
+          q4k_argmax_mask |= 4u;
         }
         if (caps.has_p128 && bias_mask == 0x3FFu && lora_mask == 0xFu &&
-            i8out_mask == 0xFu && caps.has_int8) {
+            i8out_mask == 0xFu && has_int8_quantizer &&
+            caps.has_int8_q4k_i8out && q4ku_i8_mask == 0x3u &&
+            q4k_matrix_mask == 0xFu && q4k_swiglu_mask == 0x1Fu &&
+            a4g64_matrix_mask == 0x1Fu && q4k_argmax_mask == 0x7u) {
           break;
         }
       }
@@ -745,6 +886,17 @@ PrefillMetallibCaps kquant_prefill_caps(metal::Device &d) {
   caps.has_p128_bias = (bias_mask == 0x3FFu);
   caps.has_p128_lora = (lora_mask == 0xFu);
   caps.has_p128_i8out = (i8out_mask == 0xFu);
+  caps.has_int8_q4ku = (q4ku_i8_mask == 0x3u);
+  // The rebuilt INT8 prefill metallib changed `kquant_quantize_prefill_int8`
+  // to Even/Odd slot order for all INT8 modes and upgraded `Mode::Q4K` to the
+  // BM=64 / 128-thread ABI. Gate `has_int8` on `has_int8_q4ku` (symbols only
+  // present in the rebuilt metallib) so stale `main`-era metallibs fall back
+  // cleanly instead of launching 128 threads on a 64-thread BM=32 kernel.
+  caps.has_int8 = has_int8_quantizer && caps.has_int8_q4ku;
+  caps.has_q4k_matrix = (q4k_matrix_mask == 0xFu);
+  caps.has_q4k_matrix_swiglu = (q4k_swiglu_mask == 0x1Fu);
+  caps.has_a4g64_matrix = (a4g64_matrix_mask == 0x1Fu);
+  caps.has_q4k_matrix_argmax = (q4k_argmax_mask == 0x7u);
   cached_lib = lib;
   cached = caps;
   return caps;
@@ -1140,13 +1292,16 @@ bool staged_decode_spread(metal::Device& d) {
 // The partials bound and the taller tiers are the affine modes'; the K-quant
 // modes split as they shipped (the Qwen3.8 GGUF verify is bit-for-bit what
 // it was).
-int qmm_m8_nax_splits(Mode mode, int N, int K, int cores, int rows, int bits) {
+int qmm_m8_nax_splits(Mode mode, int N, int K, int cores, int rows, int bits,
+                      bool lane_tier = false) {
   const int64_t tiles = N / kernels::kM8TileCols;
+  const bool apply_partials_cap =
+      is_affine(mode) || (mode == Mode::Q4K && rows > 8 && !lane_tier);
   int splits = 1;
   while (splits < kernels::kM8MaxSplits &&
          tiles * splits < int64_t(6) * cores && K / (2 * splits) >= 512 &&
          (K / 32) % (2 * splits) == 0 &&
-         (!is_affine(mode) ||
+         (!apply_partials_cap ||
           int64_t(2 * splits) * rows * 4 * 8 <= int64_t(K) * bits / 8)) {
     splits *= 2;
   }
@@ -1176,10 +1331,11 @@ int qmm_m8_nax_splits(Mode mode, int N, int K, int cores, int rows, int bits) {
 // shipped; the taller tiers and the grid rule are the affine modes'.
 bool m8_nax_grid_reaches_target(Mode mode, int M, int N, int K, int bits,
                                 metal::Device &d) {
-  if (!is_affine(mode) && mode != Mode::Q6K) {
+  const bool q4k_large_vocab = (mode == Mode::Q4K && N >= 65536);
+  if (!is_affine(mode) && mode != Mode::Q6K && !q4k_large_vocab) {
     return M == 8;
   }
-  if (mode == Mode::Q6K && M == 8) {
+  if ((mode == Mode::Q6K || q4k_large_vocab) && M == 8) {
     return true;
   }
   const int cores = gpu_core_count(d);
@@ -1193,7 +1349,10 @@ bool use_qmm_m8_nax(const Operands &o, int M, int N, int K) {
   if (!metal::is_nax_available()) {
     return false;
   }
-  const int min_m = (o.tiled && o.mode == Mode::Q6K) ? 4 : 8;
+  const int min_m =
+      (o.tiled && (o.mode == Mode::Q6K || (o.mode == Mode::Q4K && N >= 65536)))
+          ? 4
+          : 8;
   if (o.tiled ? (M < min_m || M > kernels::kM8NaxMaxRows)
               : (M != 8 || !kernels::m8_nax_row_major_mode(o.mode))) {
     return false;
@@ -1248,7 +1407,8 @@ array m8_nax_counters(const Stream &s, int tiles) {
 void qmm_m8_nax(const Operands &o, int M, int N, int K, bool lane_tier = false) {
   const int tiles = N / kernels::kM8TileCols;
   const int rows = o.tiled ? kernels::m8_nax_rows(M) : 8;
-  const int splits = qmm_m8_nax_splits(o.mode, N, K, gpu_core_count(o.d), rows, o.bits);
+  const int splits = qmm_m8_nax_splits(o.mode, N, K, gpu_core_count(o.d), rows,
+                                       o.bits, lane_tier);
   if (bridge_testing::counting) {
     bridge_testing::record("qmm_m8_nax_splits" + std::to_string(splits));
   }
@@ -1466,13 +1626,16 @@ int splitk_count(Mode mode, int group_size, int M, int N, int K,
     return 1;
   }
   // Keep M = 18..64 BF16 Tiled64 Q6_K/Q5_K projections (N >= 2048, e.g.
-  // Qwen-Image N=3072 and Qwen2.5-VL N=3584) on Metal 4 NAX qmm_t_nax_t64
-  // instead of dropping off NAX onto legacy non-NAX qmm_t_splitk_t64 + FP32
-  // scratch + accum, while preserving FP32 split-K (no silent TF32) and
-  // Q4_K / affine split-K contracts unchanged.
-  if (tiled && x_dtype == bfloat16 &&
-      (mode == Mode::Q6K || mode == Mode::Q5K) && M >= 18 && N >= 2048 &&
-      (K % 64 == 0) && metal::is_nax_available()) {
+  // Qwen-Image N=3072 and Qwen2.5-VL N=3584) and ragged M = 10..32 BF16
+  // Tiled64 Q4_K projections (N >= 2048, e.g. mixed verify+decode waves) on
+  // Metal 4 NAX qmm_t_nax_t64 instead of dropping off NAX onto legacy non-NAX
+  // qmm_t_splitk_t64 + FP32 scratch + accum, while preserving FP32 / row-major
+  // / M = 40 Q4_K split-K parity tests and affine split-K contracts unchanged
+  // (for M = 33..64, wide N >= 4160 already yields split_k = 1 naturally).
+  if (tiled && x_dtype == bfloat16 && N >= 2048 && (K % 64 == 0) &&
+      metal::is_nax_available() &&
+      (((mode == Mode::Q6K || mode == Mode::Q5K) && M >= 18) ||
+       (mode == Mode::Q4K && M >= 10 && M <= 32))) {
     return 1;
   }
   // Target ~512 threadgroups.
@@ -1745,8 +1908,318 @@ int qmv_vector_limit(int K, int N, bool transpose, metal::Device &d) {
   return vector_limit;
 }
 
-// A K-quant Tiled64 (N, K) whose M = 8 call takes qmm_m8_nax: not the M = 8
-// register output route, and 8 under the GEMM's row limit.
+// Splash 1.9.1 latency-splits law (`KernelSelection.cpp` `latencySplits`) for
+// the 8-SG MatmulLaneQuads Q4_K decode tile (BN = 32, 4608 B in flight/TG).
+// Independent of M so lane-tier M = 8, 16, 24, 32 keep bit-identical K splits.
+int q4k_matrix_splits(int N, int K, int cores) {
+  const int64_t tiles = N / 32;
+  const int64_t have = tiles * 4608;
+  const int64_t need = int64_t(cores) * 8400;
+  int splits = 1;
+  while (splits < kernels::kM8MaxSplits && have * splits < need &&
+         K / (2 * splits) >= 512 && (K / 32) % (2 * splits) == 0) {
+    splits *= 2;
+  }
+  return splits;
+}
+
+bool q4k_matrix_nax_device_ready(metal::Device &d) {
+  if (const char *v = std::getenv("MLX_KQUANT_MATRIX_NAX");
+      v && std::string_view(v) == "0") {
+    return false;
+  }
+  return metal::is_nax_available() &&
+         metal_helpers::supports_apple10_cached(d) &&
+         kquant_prefill_caps(d).has_q4k_matrix;
+}
+
+bool q4k_matrix_swiglu_device_ready(metal::Device &d) {
+  if (const char *v = std::getenv("MLX_KQUANT_MATRIX_NAX");
+      v && std::string_view(v) == "0") {
+    return false;
+  }
+  return metal::is_nax_available() &&
+         metal_helpers::supports_apple10_cached(d) &&
+         kquant_prefill_caps(d).has_q4k_matrix_swiglu;
+}
+
+bool a4g64_matrix_nax_device_ready(metal::Device &d) {
+  if (const char *v = std::getenv("MLX_KQUANT_MATRIX_NAX");
+      v && std::string_view(v) == "0") {
+    return false;
+  }
+  return metal::is_nax_available() &&
+         metal_helpers::supports_apple10_cached(d) &&
+         kquant_prefill_caps(d).has_a4g64_matrix;
+}
+
+bool q4k_matrix_argmax_device_ready(metal::Device &d) {
+  if (const char *v = std::getenv("MLX_KQUANT_MATRIX_NAX");
+      v && std::string_view(v) == "0") {
+    return false;
+  }
+  return metal::is_nax_available() &&
+         metal_helpers::supports_apple10_cached(d) &&
+         kquant_prefill_caps(d).has_q4k_matrix_argmax;
+}
+
+bool use_a4g64_matrix_nax(const Operands &o, int M, int N, int K) {
+  if (!o.tiled || o.mode != Mode::A4G64 ||
+      !a4g64_matrix_nax_device_ready(o.d)) {
+    return false;
+  }
+  if (o.x.dtype() != bfloat16 || o.out.dtype() != bfloat16 || M < 1 ||
+      M > kernels::kM8NaxMaxRows || N % kernels::kM8TileCols != 0 ||
+      K % 256 != 0 || o.out.size() != size_t(M) * N ||
+      o.x.offset() % 8 != 0 || o.scales.offset() % 8 != 0 ||
+      o.biases.offset() % 8 != 0) {
+    return false;
+  }
+  if (M == 1) {
+    return true;
+  }
+  if (const char *v = std::getenv("MLX_KQUANT_A4G64_MATRIX_ALL_M");
+      v && std::string_view(v) == "1") {
+    return true;
+  }
+  // At M = 8..32, require at least one 32-column tile per GPU core so narrow
+  // projections (`N = 1024` on 40-core GPUs) keep `qmv_wide_t64`/`qmm_splitk_t64`
+  // while Muse-Glimmer `conv_proj` (`N = 1664`, 52 tiles) and all wider
+  // projections run 8-SG zero-staging MatmulLaneQuads with Splash's
+  // `q4k_matrix_splits` law. M = 2..7 stays on `qmv_wide_t64` by default so
+  // DFlash2's append-width equivalence classes (`[2, 3, 7]` / `[2, 3, 7, 9]`)
+  // stay intact.
+  return M >= 8 && (N / 32) >= gpu_core_count(o.d);
+}
+
+// Dispatch zero-staging 8-SG MatmulLaneQuads (M = 3..32) or column (M = 1..2)
+// kernel for `a4g64@t64`. At M < 8, holds splits = 1 so merged vs separate
+// projections (e.g. DFlash2 `q|k|v` N=6144 vs `k_proj` N=1024 at T=1..7)
+// preserve bit-exact K-reduction order; at M = 8..32 applies Splash's exact
+// `q4k_matrix_splits(N, K, cores)` latency-splits law (splitting small-N
+// projections such as `conv_proj` N=1664).
+void a4g64_matrix_nax(const Operands &o, int M, int N, int K) {
+  auto &enc = metal::get_command_encoder(o.s);
+  array w = ensure_aligned16_matrix(o.w, o.s);
+  array scales = ensure_aligned16_matrix(o.scales, o.s);
+  array biases = ensure_aligned16_matrix(o.biases, o.s);
+  const int tiles = N / 32;
+
+  if (M == 1 || M == 2) {
+    array x = ensure_aligned16_matrix(o.x, o.s);
+    const int splits = 1;
+    if (bridge_testing::counting) {
+      bridge_testing::record("qmm_m8_nax_splits1");
+    }
+    auto kernel = get_kernel(o.d, "a4g64_matrix_nax_t64_col",
+                             kernels::a4g64_col_t64(M), M, N, K);
+    const uint32_t uK = static_cast<uint32_t>(K);
+    const uint32_t uN = static_cast<uint32_t>(N);
+    const uint32_t uSplits = static_cast<uint32_t>(splits);
+    enc.set_compute_pipeline_state(kernel);
+    set_weights(enc, w, scales, biases);
+    enc.set_input_array(x, 3);
+    enc.set_output_array(o.out, 4);
+    enc.set_output_array(o.out, 5);
+    enc.set_output_array(o.out, 6);
+    enc.set_bytes(uK, 7);
+    enc.set_bytes(uN, 8);
+    enc.set_bytes(uSplits, 9);
+    enc.dispatch_threadgroups(MTL::Size(tiles, splits, 1), MTL::Size(32, 8, 1));
+    return;
+  }
+
+  const int height = kernels::m8_nax_rows(M);
+  const int row_groups = (M + height - 1) / height;
+  const int splits = (M >= 8 && row_groups == 1)
+      ? q4k_matrix_splits(N, K, gpu_core_count(o.d))
+      : 1;
+  if (bridge_testing::counting) {
+    bridge_testing::record("a4g64_matrix_nax_t64");
+    bridge_testing::record("qmm_m8_nax_splits" + std::to_string(splits));
+  }
+  auto kernel = get_kernel(o.d, kernels::qmm_m8_nax_family(true, height),
+                           kernels::a4g64_matrix_nax_t64(height), M, N, K);
+  array partials = o.out;
+  array counters = o.out;
+  if (splits > 1) {
+    partials = array({splits * M * N}, float32, nullptr, {});
+    partials.set_data(allocator::malloc(partials.nbytes()));
+    enc.add_temporary(partials);
+    counters = m8_nax_counters(o.s, tiles * row_groups);
+  }
+  const uint32_t uK = static_cast<uint32_t>(K);
+  const uint32_t uN = static_cast<uint32_t>(N);
+  const uint32_t uSplits = static_cast<uint32_t>(splits);
+  const uint32_t uM = static_cast<uint32_t>(M);
+  enc.set_compute_pipeline_state(kernel);
+  set_weights(enc, w, scales, biases);
+  enc.set_input_array(o.x, 3);
+  enc.set_output_array(o.out, 4);
+  enc.set_output_array(partials, 5);
+  enc.set_output_array(counters, 6);
+  enc.set_bytes(uK, 7);
+  enc.set_bytes(uN, 8);
+  enc.set_bytes(uSplits, 9);
+  enc.set_bytes(uM, 10);
+  enc.dispatch_threadgroups(MTL::Size(tiles, splits, row_groups),
+                            MTL::Size(32, 8, 1));
+}
+
+bool use_q4k_matrix_nax(const Operands &o, int M, int N, int K) {
+  if (!o.tiled || o.mode != Mode::Q4K || !q4k_matrix_nax_device_ready(o.d)) {
+    return false;
+  }
+  if (N % kernels::kM8TileCols != 0 || K % 256 != 0 ||
+      o.out.size() != size_t(M) * N) {
+    return false;
+  }
+  const bool uniform = is_q4k_uniform(o.mode, Layout::Tiled64, o.biases);
+  if (uniform) {
+    return M >= 1 && (o.x.dtype() == bfloat16 || o.x.dtype() == float32 ||
+                      o.x.dtype() == float16);
+  }
+  // Keep non-uniform Q4_K M = 8 on the 2-SG staged `qmm_m8_nax_t64` route so
+  // Qwen3.5 `mlx_mixed_projection` and `gguf_planes` keep 0-ULP bitwise parity
+  // with 8-row Tiled64; still accelerate M = 3..7 (e.g. 7-row draft head) and
+  // M = 9..32 (e.g. 16-row verify trees) ahead of 64-row `qmm_splitk`.
+  return o.x.dtype() == bfloat16 && o.out.dtype() == bfloat16 && M >= 3 &&
+         M != 8 && M <= kernels::kM8NaxMaxRows && o.x.offset() % 8 == 0 &&
+         o.scales.offset() % 2 == 0 && o.biases.offset() % 4 == 0;
+}
+
+// Dispatch zero-staging MatmulLaneQuads Q4_K (or uniform q4ku column/generic,
+// with optional fused `UpWithGate` SwiGLU store epilogue for uniform q4ku BF16)
+// kernel for `o`.
+void q4k_matrix_nax(const Operands &o, int M, int N, int K,
+                    const array *aux_swiglu = nullptr) {
+  const bool uniform = is_q4k_uniform(o.mode, Layout::Tiled64, o.biases);
+  const bool out_f32 = (o.out.dtype() == float32);
+  const bool has_swiglu = (aux_swiglu != nullptr);
+  auto &enc = metal::get_command_encoder(o.s);
+  array w = ensure_aligned16_matrix(o.w, o.s);
+  array scales = uniform ? o.scales : ensure_aligned16_matrix(o.scales, o.s);
+  array biases = ensure_aligned16_matrix(o.biases, o.s);
+
+  if (!has_swiglu && uniform &&
+      (o.x.dtype() == float32 || o.x.dtype() == float16)) {
+    const bool is_f32 = (o.x.dtype() == float32);
+    auto kernel = get_kernel(o.d, "qmm_t64_u_generic",
+                             kernels::q4k_generic_u_t64(is_f32), M, N, K);
+    const uint32_t uK = static_cast<uint32_t>(K);
+    const uint32_t uN = static_cast<uint32_t>(N);
+    const uint32_t uM = static_cast<uint32_t>(M);
+    enc.set_compute_pipeline_state(kernel);
+    set_weights(enc, w, scales, biases);
+    enc.set_input_array(o.x, 3);
+    enc.set_output_array(o.out, 4);
+    enc.set_bytes(uK, 5);
+    enc.set_bytes(uN, 6);
+    enc.set_bytes(uM, 7);
+    enc.dispatch_threadgroups(MTL::Size(N / 32, 1, M), MTL::Size(32, 8, 1));
+    return;
+  }
+
+  if (uniform && (M == 1 || M == 2)) {
+    array x = ensure_aligned16_matrix(o.x, o.s);
+    const int tiles = N / 32;
+    const int splits = q4k_matrix_splits(N, K, gpu_core_count(o.d));
+    if (bridge_testing::counting) {
+      bridge_testing::record("qmm_matrix_nax_t64_u_col");
+      if (has_swiglu) {
+        bridge_testing::record("qmm_matrix_nax_t64_u_swiglu");
+      }
+      bridge_testing::record("qmm_m8_nax_splits" + std::to_string(splits));
+    }
+    auto kernel = get_kernel(
+        o.d,
+        has_swiglu ? "qmm_matrix_nax_t64_u_col_swiglu"
+                   : "qmm_matrix_nax_t64_u_col",
+        has_swiglu ? kernels::q4k_col_u_swiglu_t64(M)
+                   : kernels::q4k_col_u_t64(M, out_f32),
+        M, N, K);
+    array partials = o.out;
+    array counters = o.out;
+    if (splits > 1) {
+      partials = array({splits * M * N}, float32, nullptr, {});
+      partials.set_data(allocator::malloc(partials.nbytes()));
+      enc.add_temporary(partials);
+      counters = m8_nax_counters(o.s, tiles);
+    }
+    const uint32_t uK = static_cast<uint32_t>(K);
+    const uint32_t uN = static_cast<uint32_t>(N);
+    const uint32_t uSplits = static_cast<uint32_t>(splits);
+    enc.set_compute_pipeline_state(kernel);
+    set_weights(enc, w, scales, biases);
+    enc.set_input_array(x, 3);
+    enc.set_output_array(o.out, 4);
+    enc.set_output_array(partials, 5);
+    enc.set_output_array(counters, 6);
+    enc.set_bytes(uK, 7);
+    enc.set_bytes(uN, 8);
+    enc.set_bytes(uSplits, 9);
+    if (has_swiglu) {
+      enc.set_input_array(*aux_swiglu, 10);
+    }
+    enc.dispatch_threadgroups(MTL::Size(tiles, splits, 1), MTL::Size(32, 8, 1));
+    return;
+  }
+
+  const int height = kernels::m8_nax_rows(M);
+  const int row_groups = (M + height - 1) / height;
+  const int tiles = N / 32;
+  const int splits =
+      (row_groups == 1) ? q4k_matrix_splits(N, K, gpu_core_count(o.d)) : 1;
+  if (bridge_testing::counting) {
+    bridge_testing::record("qmm_matrix_nax_t64");
+    if (uniform) {
+      bridge_testing::record("qmm_matrix_nax_t64_u");
+    }
+    if (has_swiglu) {
+      bridge_testing::record("qmm_matrix_nax_t64_u_swiglu");
+    }
+    bridge_testing::record("qmm_m8_nax_splits" + std::to_string(splits));
+  }
+  auto kernel = get_kernel(
+      o.d,
+      has_swiglu ? "qmm_matrix_nax_t64_u_swiglu_mat"
+                 : kernels::qmm_m8_nax_family(true, height),
+      has_swiglu ? kernels::q4k_matrix_nax_u_swiglu_t64(height)
+                 : kernels::q4k_matrix_nax_t64(height, uniform, out_f32),
+      M, N, K);
+  array x = uniform ? ensure_aligned16_matrix(o.x, o.s) : o.x;
+  array partials = o.out;
+  array counters = o.out;
+  if (splits > 1) {
+    partials = array({splits * M * N}, float32, nullptr, {});
+    partials.set_data(allocator::malloc(partials.nbytes()));
+    enc.add_temporary(partials);
+    counters = m8_nax_counters(o.s, tiles * row_groups);
+  }
+  const uint32_t uK = static_cast<uint32_t>(K);
+  const uint32_t uN = static_cast<uint32_t>(N);
+  const uint32_t uSplits = static_cast<uint32_t>(splits);
+  const uint32_t uM = static_cast<uint32_t>(M);
+  enc.set_compute_pipeline_state(kernel);
+  set_weights(enc, w, scales, biases);
+  enc.set_input_array(x, 3);
+  enc.set_output_array(o.out, 4);
+  enc.set_output_array(partials, 5);
+  enc.set_output_array(counters, 6);
+  enc.set_bytes(uK, 7);
+  enc.set_bytes(uN, 8);
+  enc.set_bytes(uSplits, 9);
+  enc.set_bytes(uM, 10);
+  if (has_swiglu) {
+    enc.set_input_array(*aux_swiglu, 11);
+  }
+  enc.dispatch_threadgroups(MTL::Size(tiles, splits, row_groups),
+                            MTL::Size(32, 8, 1));
+}
+
+// A K-quant Tiled64 (N, K) whose M = 8 call takes qmm_m8_nax (or
+// q4k_matrix_nax for uniform q4ku on Apple10+): not the M = 8 register output
+// route, and 8 under the GEMM's row limit.
 bool m8_tier_is_the_eight_row_route(Mode mode, int N, int K, metal::Device &d) {
   return metal::is_nax_available() && !is_affine(mode) &&
          N % kernels::kM8TileCols == 0 && K % 32 == 0 &&
@@ -1758,8 +2231,12 @@ bool m8_tier_is_the_eight_row_route(Mode mode, int N, int K, metal::Device &d) {
 // split count does not depend on the row tier (qmm_m8_nax_splits), so each
 // 8-row block of x is summed in the M = 8 call's order.
 bool lane_tier_fits(const Operands &o, int M, int N, int K) {
-  return (M == 16 || M == 24 || M == 32) && o.tiled &&
-         m8_tier_is_the_eight_row_route(o.mode, N, K, o.d) &&
+  const bool uniform_q4k = is_q4k_uniform(o.mode, Layout::Tiled64, o.biases);
+  const bool eight_row_route = uniform_q4k
+      ? (q4k_matrix_nax_device_ready(o.d) && N % kernels::kM8TileCols == 0 &&
+         K % 256 == 0)
+      : m8_tier_is_the_eight_row_route(o.mode, N, K, o.d);
+  return (M == 16 || M == 24 || M == 32) && o.tiled && eight_row_route &&
          o.x.dtype() == kernels::kSg8Type && o.out.dtype() == kernels::kSg8Type &&
          o.out.size() == size_t(M) * N;
 }
@@ -1779,8 +2256,21 @@ array lane_rows(const array &a, int lane, int cols) {
 
 // The Tiled64 route of x @ w.T without the lane tier.
 void tiled_route(const Operands &o, int M, int N, int K) {
-  // The four measured companion shapes use register MMA by default.
-  // Explicit 1 preserves the broader opt-in; 0 retains the staged route.
+  // Explicit opt-in to the 2-SG register MMA experiment for A4G64; otherwise
+  // Apple10+ zero-staging 8-SG MatmulLaneQuads serves A4G64 M = 1..32 directly.
+  if (o.mode == Mode::A4G64 && M == 8 && N >= 2048 && N % 32 == 0 && K <= 8192 &&
+      o.d.get_architecture_gen() >= 17 && o.x.dtype() == bfloat16 &&
+      o.x.offset() % 8 == 0 && o.scales.offset() % 8 == 0 && o.biases.offset() % 8 == 0) {
+    const char* experiment = std::getenv("MLX_KQUANT_REGISTER_AFFINE");
+    if (experiment && std::string_view(experiment) == "1") {
+      qmv_sg8(o, N, K);
+      return;
+    }
+  }
+  if (use_a4g64_matrix_nax(o, M, N, K)) {
+    a4g64_matrix_nax(o, M, N, K);
+    return;
+  }
   if (o.mode == Mode::A4G64 && M == 8 && N >= 2048 && N % 32 == 0 && K <= 8192 &&
       o.d.get_architecture_gen() >= 17 && o.x.dtype() == bfloat16 &&
       o.x.offset() % 8 == 0 && o.scales.offset() % 8 == 0 && o.biases.offset() % 8 == 0) {
@@ -1788,21 +2278,31 @@ void tiled_route(const Operands &o, int M, int N, int K) {
     const bool measured_shape =
         (K == 2048 && (N == 6144 || N == 12288)) ||
         (N == 2048 && (K == 6144 || K == 4096));
-    if ((!experiment && measured_shape) ||
-        (experiment && std::string_view(experiment) == "1")) {
+    if (!experiment && measured_shape) {
       qmv_sg8(o, N, K);
       return;
     }
   }
   // Keep this default limited to the measured target output projection.
   // The Rust prepared-SG8 eligibility uses the same unset/1/0 policy.
-  if (o.mode == Mode::Q4K && M == 8 && N == 2048 && K == 4096 &&
-      use_qmv_sg8(o, M, N)) {
+  if (o.mode == Mode::Q4K && !is_q4k_uniform(o.mode, Layout::Tiled64, o.biases) &&
+      M == 8 && N == 2048 && K == 4096 && use_qmv_sg8(o, M, N)) {
     const char* experiment = std::getenv("MLX_KQUANT_REGISTER_OUTPUT");
     if (!experiment || std::string_view(experiment) == "1") {
       qmv_sg8(o, N, K);
       return;
     }
+  }
+  // Apple10+ zero-staging MatmulLaneQuads decode tile for Q4_K (`M = 3..32`,
+  // all N) and uniform-subblock compacted Q4_KU (all M and floating dtypes).
+  if (use_q4k_matrix_nax(o, M, N, K)) {
+    q4k_matrix_nax(o, M, N, K);
+    return;
+  }
+  if (is_q4k_uniform(o.mode, Layout::Tiled64, o.biases)) {
+    throw std::runtime_error(
+        "[quantized_matmul] Uniform q4k@t64 requires Apple10+ Metal 4 NAX "
+        "kernels.");
   }
   // The tensor-op tiers cover M = 8..32 ahead of the GEMM: at these
   // heights the GEMM's 64-row tiles stream the weights at 190-210 GB/s
@@ -1810,14 +2310,15 @@ void tiled_route(const Operands &o, int M, int N, int K) {
   // The affine tiers go ahead of the GEMM; a K-quant mode keeps the
   // GEMM ahead of its 8-row tier, as it shipped.
   const bool tier = use_qmm_m8_nax(o, M, N, K);
-  // Plain tiled Q6_K takes the m8/m16/m32 NAX row tiers ahead of qmm_splitk
-  // on large vocabulary projections (N >= 65536, e.g. Qwen4 output.weight
-  // 248320x2048) where 64-row GEMM tiles underfill at M = 12..32 and no fused
-  // MLP store epilogue applies; smaller Q6_K projections (e.g. dense MLPs)
-  // keep qmm_splitk ahead for M >= qmv_vector_limit so store epilogues match
-  // plain linear bit-for-bit (while M = 4..qmv_vector_limit-1 still hit `tier`
-  // below instead of falling back to qmv_wide).
-  if (tier && (is_affine(o.mode) || (o.mode == Mode::Q6K && N >= 65536))) {
+  // Plain tiled Q6_K and Q4_K take the m8/m16/m32 NAX row tiers ahead of
+  // qmm_splitk on large vocabulary projections (N >= 65536, e.g. Qwen4 Q6_K
+  // 248320x2048 and Muse-Glimmer-1.5 Q4_K 202048x6656) where 64-row GEMM tiles
+  // underfill at M = 4..32 and no fused MLP store epilogue applies; smaller
+  // projections (e.g. dense MLPs) keep qmm_splitk ahead for M >= qmv_vector_limit
+  // so store epilogues match plain linear bit-for-bit.
+  if (tier &&
+      (is_affine(o.mode) ||
+       ((o.mode == Mode::Q6K || o.mode == Mode::Q4K) && N >= 65536))) {
     qmm_m8_nax(o, M, N, K);
     return;
   }
@@ -1840,6 +2341,16 @@ void tiled_route(const Operands &o, int M, int N, int K) {
 // tier; otherwise each lane runs its own 8-row route (a lane at a byte
 // offset not divisible by 8 takes qmv_wide alone, and the tier's bits differ).
 void lane_tiers_matmul(const Operands &o, int M, int N, int K) {
+  if (is_q4k_uniform(o.mode, Layout::Tiled64, o.biases)) {
+    if (q4k_matrix_nax_device_ready(o.d) && N % kernels::kM8TileCols == 0 &&
+        K % 256 == 0) {
+      q4k_matrix_nax(o, M, N, K);
+      return;
+    }
+    throw std::runtime_error(
+        "[quantized_matmul] Uniform q4k@t64 requires Apple10+ Metal 4 NAX "
+        "kernels.");
+  }
   const int lanes = M / 8;
   std::vector<array> xs, outs;
   xs.reserve(lanes);
@@ -1922,6 +2433,16 @@ void prepared_sg8_matmul_eval(const std::vector<array>& inputs, array& out,
 void KQuantMatmul::eval_gpu(const std::vector<array> &inputs, array &out) {
   auto &s = stream();
   auto &d = metal::device(s.device);
+  if (out.size() == 0) {
+    out.set_data(allocator::malloc(out.nbytes()));
+    return;
+  }
+  if (inputs[0].size() == 0 || inputs[0].shape(-1) <= 0) {
+    array zero = array(0, out.dtype());
+    fill_gpu(zero, out, s);
+    metal::get_command_encoder(s).add_temporary(std::move(zero));
+    return;
+  }
   out.set_data(allocator::malloc(out.nbytes()));
 
   const bool tiled = layout_ == Layout::Tiled64;
@@ -2020,12 +2541,22 @@ bool store_epilogue_route(Mode mode, int M, int N, int K) {
     return false;
   }
   auto &d = metal::device(Device::gpu);
-  // Mirror KQuantMatmul::eval_gpu above: large-vocab tiled Q6_K (N >= 65536)
-  // routes M = 4..32 to the m8/m16/m32 NAX row tier ahead of qmm_splitk (FP16
-  // weight staging vs GEMM's BF16 staging), so decline the GEMM store epilogue
-  // on those exact shapes to preserve bitwise parity with plain linear.
-  if (mode == Mode::Q6K && M >= 4 && M <= kernels::kM8NaxMaxRows &&
-      N >= 65536 && N % kernels::kM8TileCols == 0 && K % 32 == 0 &&
+  // Mirror KQuantMatmul::eval_gpu above: Apple10+ non-uniform Tiled64 Q4_K
+  // routes M = 3..7 and 9..32 (all N) to the zero-staging MatmulLaneQuads
+  // kernel ahead of qmm_splitk, so decline the BF16 GEMM store epilogue there.
+  if (mode == Mode::Q4K && M >= 3 && M != 8 && M <= kernels::kM8NaxMaxRows &&
+      N % kernels::kM8TileCols == 0 && K % 256 == 0 &&
+      q4k_matrix_nax_device_ready(d)) {
+    return false;
+  }
+  // Mirror KQuantMatmul::eval_gpu above: large-vocab tiled Q6_K/Q4_K
+  // (N >= 65536) routes M = 4..32 to the m8/m16/m32 NAX row tier ahead of
+  // qmm_splitk (FP16 weight staging vs GEMM's BF16 staging), so decline the
+  // GEMM store epilogue on those exact shapes to preserve bitwise parity with
+  // plain linear.
+  if ((mode == Mode::Q6K || mode == Mode::Q4K) && M >= 4 &&
+      M <= kernels::kM8NaxMaxRows && N >= 65536 &&
+      N % kernels::kM8TileCols == 0 && K % 32 == 0 &&
       m8_nax_grid_reaches_target(mode, M, N, K, default_bits(mode), d)) {
     return false;
   }
@@ -2048,6 +2579,26 @@ std::optional<array> quantized_matmul_epilogue(
   }
   const int M = x.size() / K;
   const int N = w.shape(0);
+  const bool q4k_u = is_q4k_uniform(mode, Layout::Tiled64, biases);
+  if (q4k_u) {
+    if (epilogue != StoreEpilogue::Swiglu || M < 1 || N <= 0 ||
+        N % kernels::kM8TileCols != 0 || K % 256 != 0 ||
+        !q4k_matrix_swiglu_device_ready(metal::device(Device::gpu))) {
+      return std::nullopt;
+    }
+    array plain = quantized_matmul(x, w, scales, biases, true, std::nullopt,
+                                   std::nullopt, mode, {}, Layout::Tiled64);
+    if (aux.shape() != plain.shape()) {
+      return std::nullopt;
+    }
+    std::vector<array> inputs = plain.inputs();
+    inputs.push_back(aux);
+    return array(plain.shape(), bfloat16,
+                 std::make_shared<KQuantMatmulEpilogue>(
+                     plain.primitive().stream(), default_group_size(mode),
+                     default_bits(mode), mode, epilogue),
+                 std::move(inputs));
+  }
   if (!store_epilogue_route(mode, M, N, K)) {
     return std::nullopt;
   }
@@ -2095,6 +2646,19 @@ void KQuantMatmulEpilogue::eval_gpu(const std::vector<array> &inputs,
   const int K = x.shape(-1);
   const int M = x.size() / K;
   const int N = out.shape(-1);
+  if (is_q4k_uniform(mode_, Layout::Tiled64, biases)) {
+    if (epilogue_ != StoreEpilogue::Swiglu ||
+        !q4k_matrix_swiglu_device_ready(d) ||
+        N % kernels::kM8TileCols != 0 || K % 256 != 0) {
+      throw std::runtime_error(
+          "[quantized_matmul] Uniform q4k@t64 store epilogue supports SwiGLU "
+          "on Apple10+ Metal 4 NAX only.");
+    }
+    Operands o{x, w, scales, biases, out, group_size_,
+               bits_, mode_, d, s, true};
+    q4k_matrix_nax(o, M, N, K, &aux);
+    return;
+  }
   const bool is_1d_bias = (epilogue_ == StoreEpilogue::Bias ||
                            epilogue_ == StoreEpilogue::BiasGeluApprox);
   if (!store_epilogue_route(mode_, M, N, K)) {
@@ -2502,7 +3066,7 @@ void KQuantQuantizePrefillInt8::eval_gpu(const std::vector<array> &inputs,
                                          std::vector<array> &outputs) {
   auto &s = stream();
   auto &d = metal::device(s.device);
-  array x = ensure_row_contiguous(inputs[0], s);
+  array x = ensure_aligned16_matrix(ensure_row_contiguous(inputs[0], s), s);
   outputs[0].set_data(allocator::malloc(outputs[0].nbytes()));
   outputs[1].set_data(allocator::malloc(outputs[1].nbytes()));
   outputs[2].set_data(allocator::malloc(outputs[2].nbytes()));
@@ -2526,6 +3090,260 @@ void KQuantQuantizePrefillInt8::eval_gpu(const std::vector<array> &inputs,
                             MTL::Size(32, 4, 1));
 }
 
+bool q4k_matrix_nax_supported() {
+  if (!is_available(Device::gpu)) {
+    return false;
+  }
+  auto &d = metal::device(Device::gpu);
+  const auto caps = kquant_prefill_caps(d);
+  return q4k_matrix_nax_device_ready(d) && caps.has_int8_q4ku &&
+         caps.has_q4k_matrix_swiglu;
+}
+
+std::optional<array> quantized_matmul_q4k_f32(
+    const array &x, const array &w, const array &scales, const array &biases,
+    StreamOrDevice s) {
+  if (detail::in_grad_tracing() || detail::in_dynamic_tracing()) {
+    return std::nullopt;
+  }
+  auto st = to_stream(s);
+  if (!(st.device == Device::gpu)) {
+    return std::nullopt;
+  }
+  auto &d = metal::device(st.device);
+  if (!q4k_matrix_nax_device_ready(d)) {
+    return std::nullopt;
+  }
+  if (x.dtype() != bfloat16 || x.ndim() < 1 || x.size() == 0 ||
+      w.dtype() != uint32 || w.ndim() != 2) {
+    return std::nullopt;
+  }
+  const int K = x.shape(-1);
+  const int N = w.shape(0);
+  if (K <= 0 || K % 256 != 0 || N <= 0 || N % kTileRows != 0 ||
+      x.size() % static_cast<size_t>(K) != 0 || w.shape(1) != K / 8) {
+    return std::nullopt;
+  }
+  const int64_t M64 = static_cast<int64_t>(x.size() / static_cast<size_t>(K));
+  const bool uniform = is_q4k_uniform(Mode::Q4K, Layout::Tiled64, biases);
+  if (uniform) {
+    if (M64 < 1 || M64 > kernels::kM8NaxMaxRows) {
+      return std::nullopt;
+    }
+    if (scales.dtype() != uint8 ||
+        !((scales.ndim() == 1 && scales.shape(0) == 1) ||
+          (scales.ndim() == 2 && scales.shape(0) == N &&
+           scales.shape(1) == K / 16))) {
+      return std::nullopt;
+    }
+    if (biases.ndim() != 2 || biases.shape(0) != N ||
+        biases.shape(1) != K / 128) {
+      return std::nullopt;
+    }
+  } else {
+    if (M64 < 3 || M64 > kernels::kM8NaxMaxRows) {
+      return std::nullopt;
+    }
+    if (scales.dtype() != uint8 || scales.ndim() != 2 || scales.shape(0) != N ||
+        scales.shape(1) != K / 16 || biases.dtype() != float16 ||
+        biases.ndim() != 2 || biases.shape(0) != N ||
+        biases.shape(1) != K / 128) {
+      return std::nullopt;
+    }
+  }
+  Shape out_shape = x.shape();
+  out_shape.back() = N;
+  return array(std::move(out_shape), float32,
+               std::make_shared<KQuantMatmulQ4KF32>(st),
+               {x, w, scales, biases});
+}
+
+void KQuantMatmulQ4KF32::eval_gpu(const std::vector<array> &inputs,
+                                  array &out) {
+  if (inputs.size() < 4 || inputs[0].ndim() < 1 || inputs[1].ndim() != 2) {
+    throw std::invalid_argument(
+        "[quantized_matmul_q4k_f32] Invalid operand ranks on GPU dispatch.");
+  }
+  const int64_t K64 = inputs[0].shape(-1);
+  const int64_t N64 = inputs[1].shape(0);
+  const int64_t w_cols = inputs[1].shape(1);
+  if (K64 <= 0 || K64 % 256 != 0 || N64 <= 0 || N64 % kTileRows != 0 ||
+      w_cols <= 0 || K64 != w_cols * 8 ||
+      inputs[0].size() % static_cast<size_t>(K64) != 0) {
+    throw std::invalid_argument(
+        "[quantized_matmul_q4k_f32] Invalid operand dimensions on GPU dispatch.");
+  }
+  const int64_t M64 =
+      static_cast<int64_t>(inputs[0].size() / static_cast<size_t>(K64));
+  const bool uniform = is_q4k_uniform(Mode::Q4K, Layout::Tiled64, inputs[3]);
+  const int64_t min_m = uniform ? 1 : 3;
+  if (M64 < min_m || M64 > kernels::kM8NaxMaxRows) {
+    throw std::invalid_argument(
+        "[quantized_matmul_q4k_f32] Replayed row count out of supported range.");
+  }
+  if (inputs[3].ndim() != 2 || inputs[3].shape(0) != N64 ||
+      inputs[3].shape(1) != K64 / 128) {
+    throw std::invalid_argument(
+        "[quantized_matmul_q4k_f32] Invalid bias shape on GPU dispatch.");
+  }
+  if (uniform) {
+    if (!((inputs[2].ndim() == 1 && inputs[2].shape(0) == 1) ||
+          (inputs[2].ndim() == 2 && inputs[2].shape(0) == N64 &&
+           inputs[2].shape(1) == K64 / 16))) {
+      throw std::invalid_argument(
+          "[quantized_matmul_q4k_f32] Invalid uniform scale shape on GPU dispatch.");
+    }
+  } else if (inputs[2].ndim() != 2 || inputs[2].shape(0) != N64 ||
+             inputs[2].shape(1) != K64 / 16) {
+    throw std::invalid_argument(
+        "[quantized_matmul_q4k_f32] Invalid scale shape on GPU dispatch.");
+  }
+
+  auto &s = stream();
+  auto &d = metal::device(s.device);
+  out.set_data(allocator::malloc(out.nbytes()));
+
+  array x = ensure_aligned16_matrix(ensure_row_contiguous(inputs[0], s), s);
+  array w = ensure_row_contiguous_matrix(inputs[1], s);
+  array scales = ensure_row_contiguous(inputs[2], s);
+  array biases = ensure_row_contiguous_matrix(inputs[3], s);
+  const int K = static_cast<int>(K64);
+  const int M = static_cast<int>(M64);
+  const int N = static_cast<int>(N64);
+  Operands o{x, w, scales, biases, out, 32, 4, Mode::Q4K, d, s, true};
+  q4k_matrix_nax(o, M, N, K);
+}
+
+std::optional<array> quantized_matmul_q4k_argmax(
+    const array &x, const array &w, const array &scales, const array &biases,
+    float softcap, StreamOrDevice s) {
+  if (detail::in_grad_tracing() || detail::in_dynamic_tracing() ||
+      !std::isfinite(softcap) || softcap < 0.0f) {
+    return std::nullopt;
+  }
+  auto st = to_stream(s);
+  if (!(st.device == Device::gpu)) {
+    return std::nullopt;
+  }
+  auto &d = metal::device(st.device);
+  if (!q4k_matrix_argmax_device_ready(d)) {
+    return std::nullopt;
+  }
+  if (x.dtype() != bfloat16 || x.ndim() < 1 || x.size() == 0 ||
+      w.dtype() != uint32 || w.ndim() != 2 ||
+      !is_q4k_uniform(Mode::Q4K, Layout::Tiled64, biases)) {
+    return std::nullopt;
+  }
+  const int K = x.shape(-1);
+  const int N = w.shape(0);
+  if (K <= 0 || K % 256 != 0 || N <= 0 || N % kTileRows != 0 ||
+      x.size() % static_cast<size_t>(K) != 0 || w.shape(1) != K / 8) {
+    return std::nullopt;
+  }
+  if (q4k_matrix_splits(N, K, gpu_core_count(d)) != 1) {
+    return std::nullopt;
+  }
+  const int64_t M64 = static_cast<int64_t>(x.size() / static_cast<size_t>(K));
+  if (M64 < 3 || M64 > kernels::kM8NaxMaxRows) {
+    return std::nullopt;
+  }
+  if (scales.dtype() != uint8 ||
+      !((scales.ndim() == 1 && scales.shape(0) == 1) ||
+        (scales.ndim() == 2 && scales.shape(0) == N &&
+         scales.shape(1) == K / 16))) {
+    return std::nullopt;
+  }
+  if (biases.ndim() != 2 || biases.shape(0) != N ||
+      biases.shape(1) != K / 128) {
+    return std::nullopt;
+  }
+  const float normalized_softcap = (softcap <= 0.0f) ? 0.0f : softcap;
+  return array(Shape{static_cast<int>(M64)}, int32,
+               std::make_shared<KQuantMatmulQ4KArgmax>(st, normalized_softcap),
+               {x, w, scales, biases});
+}
+
+void KQuantMatmulQ4KArgmax::eval_gpu(const std::vector<array> &inputs,
+                                     array &out) {
+  if (inputs.size() != 4 || inputs[0].ndim() < 1 || inputs[1].ndim() != 2) {
+    throw std::invalid_argument(
+        "[kquant_matmul_q4k_argmax] Invalid input rank or count.");
+  }
+  const int K = inputs[0].shape(-1);
+  const int N = inputs[1].shape(0);
+  if (K <= 0 || K % 256 != 0 || N <= 0 || N % kTileRows != 0 ||
+      static_cast<int64_t>(K) != static_cast<int64_t>(inputs[1].shape(1)) * 8 ||
+      inputs[0].size() % static_cast<size_t>(K) != 0) {
+    throw std::invalid_argument(
+        "[kquant_matmul_q4k_argmax] Invalid K/N dimensions for Q4_K argmax.");
+  }
+  const int64_t M64 =
+      static_cast<int64_t>(inputs[0].size() / static_cast<size_t>(K));
+  if (M64 < 3 || M64 > kernels::kM8NaxMaxRows) {
+    throw std::invalid_argument(
+        "[kquant_matmul_q4k_argmax] Q4_K argmax requires 3 <= M <= 32.");
+  }
+  const int M = static_cast<int>(M64);
+
+  auto &s = stream();
+  auto &d = metal::device(s.device);
+  if (q4k_matrix_splits(N, K, gpu_core_count(d)) != 1) {
+    throw std::invalid_argument(
+        "[kquant_matmul_q4k_argmax] Q4_K argmax requires single-split K.");
+  }
+  auto &enc = metal::get_command_encoder(s);
+  out.set_data(allocator::malloc(out.nbytes()));
+
+  array x = ensure_aligned16_matrix(ensure_row_contiguous(inputs[0], s), s);
+  array w =
+      ensure_aligned16_matrix(ensure_row_contiguous_matrix(inputs[1], s), s);
+  array scales = ensure_row_contiguous(inputs[2], s);
+  array biases =
+      ensure_aligned16_matrix(ensure_row_contiguous_matrix(inputs[3], s), s);
+
+  const int height = (M <= 16) ? 16 : 32;
+  const int num_tiles = (N + 31) / 32;
+
+  array partial_vals({num_tiles, M}, float32, nullptr, {});
+  partial_vals.set_data(allocator::malloc(partial_vals.nbytes()));
+  enc.add_temporary(partial_vals);
+
+  array partial_ids({num_tiles, M}, int32, nullptr, {});
+  partial_ids.set_data(allocator::malloc(partial_ids.nbytes()));
+  enc.add_temporary(partial_ids);
+
+  const uint32_t uK = static_cast<uint32_t>(K);
+  const uint32_t uN = static_cast<uint32_t>(N);
+  const uint32_t uM = static_cast<uint32_t>(M);
+  const uint32_t uNumTiles = static_cast<uint32_t>(num_tiles);
+
+  auto p1 = get_kernel(d, "qmm_matrix_nax_t64_u_argmax_p1",
+                       kernels::q4k_matrix_nax_u_argmax_p1_t64(height), M, N,
+                       K);
+  enc.set_compute_pipeline_state(p1);
+  set_weights(enc, w, scales, biases);
+  enc.set_input_array(x, 3);
+  enc.set_output_array(partial_vals, 4);
+  enc.set_output_array(partial_ids, 5);
+  enc.set_bytes(uK, 6);
+  enc.set_bytes(uN, 7);
+  enc.set_bytes(uM, 8);
+  enc.set_bytes(softcap_, 9);
+  enc.dispatch_threadgroups(MTL::Size(num_tiles, 1, 1), MTL::Size(32, 8, 1));
+
+  enc.barrier();
+
+  auto p2 = get_kernel(d, "qmm_matrix_nax_t64_u_argmax_p2",
+                       kernels::q4k_matrix_nax_u_argmax_p2_t64(), M, N, K);
+  enc.set_compute_pipeline_state(p2);
+  enc.set_input_array(partial_vals, 0);
+  enc.set_input_array(partial_ids, 1);
+  enc.set_output_array(out, 2);
+  enc.set_bytes(uNumTiles, 3);
+  enc.set_bytes(uM, 4);
+  enc.dispatch_threadgroups(MTL::Size(M, 1, 1), MTL::Size(256, 1, 1));
+}
+
 std::optional<array> quantized_matmul_int8(
     const array &xq, const array &x_sa, const array &x_ysum, const array &w,
     const array &scales, const array &biases, const std::optional<array> &aux,
@@ -2539,14 +3357,19 @@ std::optional<array> quantized_matmul_int8(
     return std::nullopt;
   }
   auto &d = metal::device(st.device);
-  if (!metallib_has_kquant_prefill_int8(d)) {
+  const auto caps = kquant_prefill_caps(d);
+  if (!caps.has_int8) {
+    return std::nullopt;
+  }
+  const bool q4k_u = is_q4k_uniform(mode, Layout::Tiled64, biases);
+  if (q4k_u && !caps.has_int8_q4ku) {
     return std::nullopt;
   }
   if (xq.dtype() != int8 || xq.ndim() != 2 || x_sa.dtype() != float32 ||
       x_sa.ndim() != 2 || x_ysum.dtype() != float32 || x_ysum.ndim() != 2 ||
       w.dtype() != uint32 || w.ndim() != 2 ||
-      scales.dtype() != scales_dtype(mode) || scales.ndim() != 2 ||
-      biases.dtype() != biases_dtype(mode) || biases.ndim() != 2) {
+      scales.dtype() != scales_dtype(mode) || biases.ndim() != 2 ||
+      (!q4k_u && (scales.ndim() != 2 || biases.dtype() != biases_dtype(mode)))) {
     return std::nullopt;
   }
   const int bits = default_bits(mode);
@@ -2565,9 +3388,14 @@ std::optional<array> quantized_matmul_int8(
   const int64_t expected_bias_cols =
       (static_cast<int64_t>(K) / (static_cast<int64_t>(gs) * sr)) *
       bias_entries_per_super_block(mode);
-  if (static_cast<int64_t>(w.shape(1)) != expected_w_cols ||
-      scales.shape(0) != N || biases.shape(0) != N ||
-      static_cast<int64_t>(scales.shape(1)) != expected_scale_cols ||
+  const bool scales_ok = q4k_u
+      ? ((scales.ndim() == 1 && scales.shape(0) == 1) ||
+         (scales.ndim() == 2 && scales.shape(0) == N &&
+          static_cast<int64_t>(scales.shape(1)) == expected_scale_cols))
+      : (scales.shape(0) == N &&
+         static_cast<int64_t>(scales.shape(1)) == expected_scale_cols);
+  if (static_cast<int64_t>(w.shape(1)) != expected_w_cols || !scales_ok ||
+      biases.shape(0) != N ||
       static_cast<int64_t>(biases.shape(1)) != expected_bias_cols) {
     return std::nullopt;
   }
@@ -2618,10 +3446,16 @@ void KQuantMatmulInt8::eval_gpu(const std::vector<array> &inputs, array &out) {
       ensure_aligned16_matrix(ensure_row_contiguous(inputs[2], s), s);
   array w =
       ensure_aligned16_matrix(ensure_row_contiguous_matrix(inputs[3], s), s);
-  array scales =
-      ensure_aligned16_matrix(ensure_row_contiguous_matrix(inputs[4], s), s);
+  const bool q4k_u = is_q4k_uniform(mode_, Layout::Tiled64, inputs[5]);
+  array scales = q4k_u
+      ? ensure_row_contiguous(inputs[4], s)
+      : ensure_aligned16_matrix(ensure_row_contiguous_matrix(inputs[4], s), s);
   array biases =
       ensure_aligned16_matrix(ensure_row_contiguous_matrix(inputs[5], s), s);
+  std::optional<array> aux;
+  if (epilogue_ != 0) {
+    aux = ensure_aligned16_matrix(ensure_row_contiguous(inputs[6], s), s);
+  }
 
   const int M_pad = xq.shape(0);
   const int K = xq.shape(1);
@@ -2629,11 +3463,14 @@ void KQuantMatmulInt8::eval_gpu(const std::vector<array> &inputs, array &out) {
   const int M = static_cast<int>(out.size() / N);
 
   std::string_view family = epilogue_ == 0
-      ? "qmm_t_nax_t64_i8"
-      : (epilogue_ == 1 ? "qmm_t_nax_t64_i8_res" : "qmm_t_nax_t64_i8_swiglu");
-  auto kernel =
-      get_kernel(d, family, kernels::qmm_t_nax_t64_i8_bf16(mode_, epilogue_), M,
-                 N, K);
+      ? (q4k_u ? "qmm_t_nax_t64_i8_u" : "qmm_t_nax_t64_i8")
+      : (epilogue_ == 1
+             ? (q4k_u ? "qmm_t_nax_t64_i8_u_res" : "qmm_t_nax_t64_i8_res")
+             : (q4k_u ? "qmm_t_nax_t64_i8_u_swiglu"
+                      : "qmm_t_nax_t64_i8_swiglu"));
+  std::string kname = q4k_u ? kernels::q4k_i8_u_bf16(epilogue_)
+                            : kernels::qmm_t_nax_t64_i8_bf16(mode_, epilogue_);
+  auto kernel = get_kernel(d, family, kname, M, N, K);
   auto &enc = metal::get_command_encoder(s);
   enc.set_compute_pipeline_state(kernel);
   set_weights(enc, w, scales, biases);
@@ -2645,16 +3482,148 @@ void KQuantMatmulInt8::eval_gpu(const std::vector<array> &inputs, array &out) {
   enc.set_bytes(N, 8);
   enc.set_bytes(M, 9);
   enc.set_bytes(M_pad, 10);
-  if (epilogue_ != 0) {
-    array aux =
-        ensure_aligned16_matrix(ensure_row_contiguous(inputs[6], s), s);
-    enc.set_input_array(aux, 11);
+  if (aux.has_value()) {
+    enc.set_input_array(*aux, 11);
   }
   const uint32_t col_tiles = static_cast<uint32_t>(N / 64);
-  const uint32_t row_tiles = static_cast<uint32_t>((M + 31) / 32);
+  const uint32_t bm = (mode_ == Mode::Q4K) ? 64u : 32u;
+  const uint32_t row_tiles = (static_cast<uint32_t>(M) + bm - 1u) / bm;
   const uint32_t total_tiles = col_tiles * row_tiles;
-  enc.dispatch_threadgroups(MTL::Size(16, (total_tiles + 15) / 16, 1),
-                            MTL::Size(64, 1, 1));
+  const uint32_t tg_threads = (mode_ == Mode::Q4K) ? 128u : 64u;
+  enc.dispatch_threadgroups(MTL::Size(16, (total_tiles + 15u) / 16u, 1),
+                            MTL::Size(tg_threads, 1, 1));
+}
+
+std::optional<std::tuple<array, array, array>>
+quantized_matmul_int8_swiglu_i8out(
+    const array &xq, const array &x_sa, const array &x_ysum, const array &w,
+    const array &scales, const array &biases, const array &aux,
+    const Shape &orig_shape, Mode mode, StreamOrDevice s) {
+  if (detail::in_grad_tracing() || mode != Mode::Q4K) {
+    return std::nullopt;
+  }
+  auto st = to_stream(s);
+  if (!(st.device == Device::gpu) || !metal::is_nax_available()) {
+    return std::nullopt;
+  }
+  auto &d = metal::device(st.device);
+  const auto caps = kquant_prefill_caps(d);
+  const bool q4k_u = is_q4k_uniform(mode, Layout::Tiled64, biases);
+  if (!caps.has_int8 ||
+      (q4k_u ? !caps.has_int8_q4ku : !caps.has_int8_q4k_i8out)) {
+    return std::nullopt;
+  }
+  if (xq.dtype() != int8 || xq.ndim() != 2 || x_sa.dtype() != float32 ||
+      x_sa.ndim() != 2 || x_ysum.dtype() != float32 || x_ysum.ndim() != 2 ||
+      w.dtype() != uint32 || w.ndim() != 2 || scales.dtype() != uint8 ||
+      biases.ndim() != 2 ||
+      (!q4k_u && (scales.ndim() != 2 || biases.dtype() != float16))) {
+    return std::nullopt;
+  }
+  const int M_pad = xq.shape(0);
+  const int K = xq.shape(1);
+  const int N = w.shape(0);
+  if (M_pad <= 0 || M_pad % 32 != 0 || K <= 0 || K % 256 != 0 || N <= 0 ||
+      N % kTileRows != 0) {
+    return std::nullopt;
+  }
+  const bool scales_ok = q4k_u
+      ? ((scales.ndim() == 1 && scales.shape(0) == 1) ||
+         (scales.ndim() == 2 && scales.shape(0) == N &&
+          scales.shape(1) == K / 16))
+      : (scales.shape(0) == N && scales.shape(1) == K / 16);
+  if (w.shape(1) != K / 8 || !scales_ok || biases.shape(0) != N ||
+      biases.shape(1) != K / 128) {
+    return std::nullopt;
+  }
+  const int64_t U_pad = (((static_cast<int64_t>(K) / 32) + 15) / 16) * 16;
+  if (x_sa.shape(0) != K / 64 || x_sa.shape(1) != M_pad ||
+      x_ysum.shape(0) != M_pad ||
+      static_cast<int64_t>(x_ysum.shape(1)) != U_pad) {
+    return std::nullopt;
+  }
+  if (orig_shape.size() < 2 || orig_shape.back() != K) {
+    return std::nullopt;
+  }
+  int64_t M64 = 1;
+  for (size_t i = 0; i + 1 < orig_shape.size(); ++i) {
+    const int64_t dim = orig_shape[i];
+    if (dim <= 0 || dim > static_cast<int64_t>(M_pad) / M64) {
+      return std::nullopt;
+    }
+    M64 *= dim;
+  }
+  if (M64 < 1 || ((M64 + 31) / 32) * 32 != static_cast<int64_t>(M_pad)) {
+    return std::nullopt;
+  }
+  Shape out_shape = orig_shape;
+  out_shape.back() = N;
+  if (aux.dtype() != bfloat16 || aux.shape() != out_shape) {
+    return std::nullopt;
+  }
+  const int M = static_cast<int>(M64);
+  const int U_pad_out = (((N / 32) + 15) / 16) * 16;
+  auto outputs = array::make_arrays(
+      {Shape{M_pad, N}, Shape{N / 64, M_pad}, Shape{M_pad, U_pad_out}},
+      {int8, float32, float32},
+      std::make_shared<KQuantMatmulInt8SwigluI8Out>(st, mode, M, N),
+      {xq, x_sa, x_ysum, w, scales, biases, aux});
+  return std::make_tuple(std::move(outputs[0]), std::move(outputs[1]),
+                         std::move(outputs[2]));
+}
+
+void KQuantMatmulInt8SwigluI8Out::eval_gpu(const std::vector<array> &inputs,
+                                           std::vector<array> &outputs) {
+  auto &s = stream();
+  auto &d = metal::device(s.device);
+
+  array xq = ensure_aligned16_matrix(ensure_row_contiguous(inputs[0], s), s);
+  array x_sa = ensure_aligned16_matrix(ensure_row_contiguous(inputs[1], s), s);
+  array x_ysum =
+      ensure_aligned16_matrix(ensure_row_contiguous(inputs[2], s), s);
+  array w =
+      ensure_aligned16_matrix(ensure_row_contiguous_matrix(inputs[3], s), s);
+  const bool q4k_u = is_q4k_uniform(mode_, Layout::Tiled64, inputs[5]);
+  array scales = q4k_u
+      ? ensure_row_contiguous(inputs[4], s)
+      : ensure_aligned16_matrix(ensure_row_contiguous_matrix(inputs[4], s), s);
+  array biases =
+      ensure_aligned16_matrix(ensure_row_contiguous_matrix(inputs[5], s), s);
+  array aux = ensure_aligned16_matrix(ensure_row_contiguous(inputs[6], s), s);
+
+  outputs[0].set_data(allocator::malloc(outputs[0].nbytes()));
+  outputs[1].set_data(allocator::malloc(outputs[1].nbytes()));
+  outputs[2].set_data(allocator::malloc(outputs[2].nbytes()));
+
+  const int M_pad = xq.shape(0);
+  const int K = xq.shape(1);
+  const int N = N_;
+  const int M = M_;
+
+  std::string_view family =
+      q4k_u ? "qmm_t_nax_t64_i8_u_swiglu_i8out" : "qmm_t_nax_t64_i8_swiglu_i8out";
+  auto kernel = get_kernel(d, family, kernels::q4k_i8_swiglu_i8out_bf16(q4k_u),
+                           M, N, K);
+  auto &enc = metal::get_command_encoder(s);
+  enc.set_compute_pipeline_state(kernel);
+  set_weights(enc, w, scales, biases);
+  enc.set_input_array(xq, 3);
+  enc.set_input_array(x_sa, 4);
+  enc.set_input_array(x_ysum, 5);
+  enc.set_output_array(outputs[0], 6);
+  enc.set_output_array(outputs[1], 7);
+  enc.set_output_array(outputs[2], 8);
+  enc.set_bytes(K, 9);
+  enc.set_bytes(N, 10);
+  enc.set_bytes(M, 11);
+  enc.set_bytes(M_pad, 12);
+  enc.set_input_array(aux, 13);
+
+  const uint32_t col_tiles = static_cast<uint32_t>(N / 64);
+  const uint32_t row_tiles = (static_cast<uint32_t>(M) + 63u) / 64u;
+  const uint32_t total_tiles = col_tiles * row_tiles;
+  enc.dispatch_threadgroups(MTL::Size(16, (total_tiles + 15u) / 16u, 1),
+                            MTL::Size(128, 1, 1));
 }
 
 void KQuantGatherQMM::eval_gpu(const std::vector<array> &inputs, array &out) {
@@ -2865,6 +3834,44 @@ void KQuantQuantizePrefillInt8::eval_gpu(const std::vector<array> &,
 void KQuantMatmulInt8::eval_gpu(const std::vector<array> &, array &) {
   throw std::runtime_error(
       "[kquant_matmul_int8] INT8 prefill matmul needs Metal.");
+}
+
+bool q4k_matrix_nax_supported() { return false; }
+
+std::optional<array> quantized_matmul_q4k_f32(
+    const array &, const array &, const array &, const array &,
+    StreamOrDevice) {
+  return std::nullopt;
+}
+
+void KQuantMatmulQ4KF32::eval_gpu(const std::vector<array> &, array &) {
+  throw std::runtime_error(
+      "[kquant_matmul_q4k_f32] Q4_K FP32 matrix matmul needs Metal.");
+}
+
+std::optional<array> quantized_matmul_q4k_argmax(
+    const array &, const array &, const array &, const array &, float,
+    StreamOrDevice) {
+  return std::nullopt;
+}
+
+void KQuantMatmulQ4KArgmax::eval_gpu(const std::vector<array> &, array &) {
+  throw std::runtime_error(
+      "[kquant_matmul_q4k_argmax] Q4_K argmax matrix matmul needs Metal.");
+}
+
+std::optional<std::tuple<array, array, array>>
+quantized_matmul_int8_swiglu_i8out(
+    const array &, const array &, const array &, const array &, const array &,
+    const array &, const array &, const Shape &, Mode, StreamOrDevice) {
+  return std::nullopt;
+}
+
+void KQuantMatmulInt8SwigluI8Out::eval_gpu(const std::vector<array> &,
+                                           std::vector<array> &) {
+  throw std::runtime_error(
+      "[kquant_matmul_int8_swiglu_i8out] Fused SwiGLU INT8 emission needs "
+      "Metal.");
 }
 
 } // namespace mlx::core::kquant

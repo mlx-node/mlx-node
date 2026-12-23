@@ -328,6 +328,164 @@ async fn muse_native_preflight_rejects_missing_assets_and_invalid_companions_bef
     );
 }
 
+#[tokio::test]
+async fn muse_native_disable_companion_draft_ignores_malformed_and_ambiguous_siblings() {
+    use mlx_core::engine::checkpoint_source::CheckpointSource;
+
+    let root = GemmaNativeTestDir::new();
+    let source = root.path().join("source");
+    let input = muse_native_fixture(&source);
+    let cache = root.path().join("cache");
+
+    // 1. Corrupt non-GGUF bytes in a colocated `dflash-kquant.gguf`.
+    let bad_draft = source.join("dflash-kquant.gguf");
+    fs::write(&bad_draft, b"not a valid gguf file").unwrap();
+
+    // Default (`load_companion_draft = true`) fails on both directory and file paths.
+    assert!(
+        CheckpointSource::resolve_in_with_companion_draft(
+            &source,
+            NativeGgufFamily::MuseGlimmer,
+            Some(&cache),
+            true,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        CheckpointSource::resolve_in_with_companion_draft(
+            &input,
+            NativeGgufFamily::MuseGlimmer,
+            Some(&cache),
+            true,
+        )
+        .await
+        .is_err()
+    );
+
+    // Disabled (`load_companion_draft = false`) ignores the malformed sibling on both
+    // directory and direct `.gguf` inputs, producing a target-only asset dir.
+    let dir_resolved = CheckpointSource::resolve_in_with_companion_draft(
+        &source,
+        NativeGgufFamily::MuseGlimmer,
+        Some(&cache),
+        false,
+    )
+    .await
+    .expect("load_companion_draft=false must ignore corrupt dflash-*.gguf on directory path");
+    let target_only_dir = match &dir_resolved {
+        CheckpointSource::Gguf(ckpt) => {
+            assert!(ckpt.companion.is_none());
+            assert!(ckpt.plans.1.is_none());
+            let cfg: serde_json::Value =
+                serde_json::from_slice(&fs::read(ckpt.asset_dir.join("config.json")).unwrap())
+                    .unwrap();
+            assert!(
+                cfg.get("dflash_config").is_none(),
+                "target-only asset dir must not carry dflash_config"
+            );
+            ckpt.asset_dir.clone()
+        }
+        CheckpointSource::Dir(_) => panic!("expected GGUF checkpoint source"),
+    };
+    dir_resolved.release_lease();
+
+    // 2. Header-valid but tensor-malformed `dflash-kquant.gguf` + ambiguous siblings.
+    fs::write(
+        &bad_draft,
+        build_minimal_gguf(
+            &[(
+                "general.architecture",
+                GgufMetaValue::String("dflash".into()),
+            )],
+            &[],
+        ),
+    )
+    .unwrap();
+    fs::write(source.join("dflash-ambiguous-a.gguf"), b"garbage-a").unwrap();
+    fs::write(source.join("dflash-ambiguous-b.gguf"), b"garbage-b").unwrap();
+
+    let file_resolved = CheckpointSource::resolve_in_with_companion_draft(
+        &input,
+        NativeGgufFamily::MuseGlimmer,
+        Some(&cache),
+        false,
+    )
+    .await
+    .expect("load_companion_draft=false must ignore malformed/ambiguous dflash siblings");
+    match &file_resolved {
+        CheckpointSource::Gguf(ckpt) => {
+            assert!(ckpt.companion.is_none());
+            assert_eq!(
+                ckpt.asset_dir, target_only_dir,
+                "target-only loads must reuse the same target-only cache entry"
+            );
+        }
+        CheckpointSource::Dir(_) => panic!("expected GGUF checkpoint source"),
+    }
+    file_resolved.release_lease();
+
+    // 3. Replace with a valid draft: companion-enabled load must use a distinct cache dir,
+    //    and reloading that prepared asset dir after deleting the draft file must still
+    //    succeed with `load_companion_draft = false`.
+    fs::remove_file(source.join("dflash-ambiguous-a.gguf")).unwrap();
+    fs::remove_file(source.join("dflash-ambiguous-b.gguf")).unwrap();
+    muse_native_draft_fixture(&bad_draft);
+
+    let with_draft = CheckpointSource::resolve_in_with_companion_draft(
+        &input,
+        NativeGgufFamily::MuseGlimmer,
+        Some(&cache),
+        true,
+    )
+    .await
+    .expect("valid companion draft must resolve when enabled");
+    let with_draft_dir = match &with_draft {
+        CheckpointSource::Gguf(ckpt) => {
+            assert!(ckpt.companion.is_some());
+            assert!(ckpt.plans.1.is_some());
+            assert_ne!(
+                ckpt.asset_dir, target_only_dir,
+                "companion-enabled and target-only cache entries must stay distinct"
+            );
+            ckpt.asset_dir.clone()
+        }
+        CheckpointSource::Dir(_) => panic!("expected GGUF checkpoint source"),
+    };
+    with_draft.release_lease();
+
+    fs::remove_file(&bad_draft).unwrap();
+    assert!(
+        CheckpointSource::resolve_in_with_companion_draft(
+            &with_draft_dir,
+            NativeGgufFamily::MuseGlimmer,
+            Some(&cache),
+            true,
+        )
+        .await
+        .is_err(),
+        "reopening prepared asset dir with deleted companion must fail when draft is enabled"
+    );
+    let reopened = CheckpointSource::resolve_in_with_companion_draft(
+        &with_draft_dir,
+        NativeGgufFamily::MuseGlimmer,
+        Some(&cache),
+        false,
+    )
+    .await
+    .expect(
+        "reopening prepared asset dir with deleted companion must succeed when draft is disabled",
+    );
+    match &reopened {
+        CheckpointSource::Gguf(ckpt) => {
+            assert!(ckpt.companion.is_none());
+            assert!(ckpt.plans.1.is_none());
+        }
+        CheckpointSource::Dir(_) => panic!("expected GGUF checkpoint source"),
+    }
+    reopened.release_lease();
+}
+
 #[test]
 fn gemma_native_directory_resolution_is_unambiguous_and_preserves_safetensors() {
     let root = GemmaNativeTestDir::new();
@@ -4812,6 +4970,111 @@ fn muse_glimmer_dflash_mapping_matches_runtime_namespace() {
 }
 
 #[test]
+fn muse_glimmer_dflash2_gguf_maps_selector_quant_groups_and_sets_half_split_rope() {
+    let metadata = muse_glimmer_dflash_metadata();
+    let cases = [
+        (
+            "selector_predecessor.weight",
+            "candidate_selector.predecessor_codebook",
+        ),
+        (
+            "selector_predecessor.scales",
+            "candidate_selector.predecessor_codebook.scales",
+        ),
+        (
+            "selector_predecessor.biases",
+            "candidate_selector.predecessor_codebook.biases",
+        ),
+        (
+            "selector_successor.weight",
+            "candidate_selector.successor_codebook",
+        ),
+        (
+            "selector_successor.scales",
+            "candidate_selector.successor_codebook.scales",
+        ),
+        (
+            "selector_successor.biases",
+            "candidate_selector.successor_codebook.biases",
+        ),
+        (
+            "selector_hidden.weight",
+            "candidate_selector.hidden_projection.weight",
+        ),
+        (
+            "selector_hidden.scales",
+            "candidate_selector.hidden_projection.scales",
+        ),
+        (
+            "selector_hidden.biases",
+            "candidate_selector.hidden_projection.biases",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(
+            gguf_name_to_hf_for_metadata(source, &metadata).as_deref(),
+            Some(expected),
+            "DFlash2 selector mapping mismatch for {source}"
+        );
+    }
+
+    // Muse-Glimmer 1.5 DFlash2 GGUF must set `dflash_config.rope_layout == "half_split"`.
+    let mut dflash2_meta = complete_muse_glimmer_dflash_metadata();
+    dflash2_meta.insert(
+        "dflash.conv_kernel_size".to_string(),
+        GgufMetaValue::Uint32(2),
+    );
+    dflash2_meta.insert(
+        "dflash.conv_group_size".to_string(),
+        GgufMetaValue::Uint32(16),
+    );
+    dflash2_meta.insert(
+        "dflash.selector_rank".to_string(),
+        GgufMetaValue::Uint32(64),
+    );
+    dflash2_meta.insert(
+        "dflash.selector_top_k".to_string(),
+        GgufMetaValue::Uint32(4),
+    );
+
+    let dflash2_gguf = GgufFile {
+        version: GGUF_VERSION_3,
+        tensor_count: 0,
+        metadata: dflash2_meta,
+        tensors: Vec::new(),
+        alignment: GGUF_DEFAULT_ALIGNMENT,
+        data_offset: 0,
+    };
+    let dflash2_cfg = muse_dflash_config_value(&dflash2_gguf)
+        .expect("Muse-Glimmer 1.5 DFlash2 GGUF config must parse");
+    assert_eq!(
+        dflash2_cfg["rope_layout"],
+        serde_json::json!("half_split"),
+        "Muse-Glimmer 1.5 DFlash2 GGUF must declare half_split RoPE layout"
+    );
+    assert_eq!(dflash2_cfg["conv_kernel_size"], serde_json::json!(2));
+    assert_eq!(dflash2_cfg["conv_group_size"], serde_json::json!(16));
+    assert_eq!(dflash2_cfg["selector_rank"], serde_json::json!(64));
+    assert_eq!(dflash2_cfg["selector_top_k"], serde_json::json!(4));
+
+    // Legacy 1.0 DFlash GGUF (without DFlash2 metadata) must not fabricate `rope_layout`.
+    let dflash1_gguf = GgufFile {
+        version: GGUF_VERSION_3,
+        tensor_count: 0,
+        metadata: complete_muse_glimmer_dflash_metadata(),
+        tensors: Vec::new(),
+        alignment: GGUF_DEFAULT_ALIGNMENT,
+        data_offset: 0,
+    };
+    let dflash1_cfg = muse_dflash_config_value(&dflash1_gguf)
+        .expect("Muse-Glimmer 1.0 DFlash GGUF config must parse");
+    assert!(
+        dflash1_cfg.get("rope_layout").is_none(),
+        "legacy 1.0 DFlash GGUF should not inject DFlash2 rope_layout"
+    );
+}
+
+#[test]
 fn floating_point_dflash_still_writes_runtime_metadata() {
     let tensors = complete_muse_glimmer_dflash_tensors();
     let gguf = GgufFile {
@@ -4905,6 +5168,11 @@ fn dflash_descriptor_inventory_matches_runtime_geometry() {
         target_layers: vec![0, 7, 15],
         mask_token_id: 201_818,
         causal: false,
+        conv_kernel_size: None,
+        conv_group_size: None,
+        selector_rank: None,
+        selector_top_k: None,
+        rope_layout: None,
     };
     let gguf_with = |tensors: Vec<GgufTensorInfo>| GgufFile {
         version: GGUF_VERSION_3,
