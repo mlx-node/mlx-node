@@ -1493,7 +1493,7 @@ mod accept_with_residual_tests {
                 let dist = dist_vec(&sampling_distribution(logits, Some(cfg)).expect("ref dist"));
                 let rows = dist.len() / VOCAB;
 
-                unsafe { sys::mlx_seed(0xA8_2B_0001) };
+                unsafe { sys::mlx_seed(0xA82B_0001) };
                 let mut run_a = Vec::with_capacity(24 * rows);
                 for _ in 0..24 {
                     let tok = sample_compiled(logits, Some(cfg)).expect("sample run A");
@@ -1523,7 +1523,7 @@ mod accept_with_residual_tests {
                 );
 
                 // Re-seeding reproduces the exact sequence bit-for-bit.
-                unsafe { sys::mlx_seed(0xA8_2B_0001) };
+                unsafe { sys::mlx_seed(0xA82B_0001) };
                 let mut run_b = Vec::with_capacity(24 * rows);
                 for _ in 0..24 {
                     let tok = sample_compiled(logits, Some(cfg)).expect("sample run B");
