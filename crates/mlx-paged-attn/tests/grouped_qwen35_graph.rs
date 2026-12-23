@@ -41,9 +41,8 @@ fn grouped_qwen35_graph_decode_and_mtp_parity() {
 
 #[test]
 fn grouped_qwen35_graph_route_thresholds_are_pinned() {
-    // Bf16 and Int8 pools share the thresholds; the retired code 2 never
-    // takes the route.
-    for (num_q_heads, num_kv_heads) in [(24, 4), (16, 2)] {
+    // The retired code 2 never takes the route.
+    for (num_q_heads, num_kv_heads) in [(24, 4), (16, 4), (16, 2)] {
         assert_eq!(
             unsafe {
                 mlx_sys::mlx_paged_grouped_qwen35_shape_guard_for_test(
@@ -59,9 +58,16 @@ fn grouped_qwen35_graph_route_thresholds_are_pinned() {
         );
     }
     for cache_dtype in [1u8, 3] {
-        for (num_q_heads, num_kv_heads, decode_min, verify_min) in
-            [(24, 4, 16_384, 8_192), (16, 2, 32_768, 16_384)]
-        {
+        let (dense9b_decode_min, dense9b_verify_min) = if cache_dtype == 3 {
+            (2_048, 2_048)
+        } else {
+            (8_192, 4_096)
+        };
+        for (num_q_heads, num_kv_heads, decode_min, verify_min) in [
+            (24, 4, 16_384, 8_192),
+            (16, 4, dense9b_decode_min, dense9b_verify_min),
+            (16, 2, 32_768, 16_384),
+        ] {
             for (query_rows, selected) in [(1, decode_min), (2, verify_min)] {
                 let below = selected - 1;
                 assert_eq!(
@@ -92,7 +98,7 @@ fn grouped_qwen35_graph_route_thresholds_are_pinned() {
                 );
             }
         }
-        for (num_q_heads, num_kv_heads) in [(16, 4), (24, 2)] {
+        for (num_q_heads, num_kv_heads) in [(12, 4), (24, 2)] {
             assert_eq!(
                 unsafe {
                     mlx_sys::mlx_paged_grouped_qwen35_shape_guard_for_test(

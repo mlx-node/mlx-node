@@ -371,6 +371,20 @@ impl Linear {
         self.quantized.is_some()
     }
 
+    /// Expected output dtype of [`Self::forward`] for `activation_dtype`
+    /// without materializing or dequantizing weights.
+    pub(crate) fn expected_output_dtype(&self, activation_dtype: DType) -> Option<DType> {
+        if self.quantized.is_some() {
+            // Quantized `Linear::forward` casts back to `activation_dtype`.
+            return Some(activation_dtype);
+        }
+        let mut out = activation_dtype.promote_float(self.weight.dtype().ok()?)?;
+        if let Some(ref b) = self.bias {
+            out = out.promote_float(b.dtype().ok()?)?;
+        }
+        Some(out)
+    }
+
     /// Whether dense BF16 decode (`M <= 32`) routes through `bf16_matmul_few`
     /// using `self.weight` directly instead of `self.weight_t`.
     pub(crate) fn prefers_bf16_matmul_few(&self) -> bool {

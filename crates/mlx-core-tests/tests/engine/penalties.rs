@@ -1183,4 +1183,195 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn presence_bitmap_fused_sampler_matches_reference_penalties_and_suppression() {
+        use mlx_core::engine::penalties::{PresenceBitmap, try_sample_with_presence_bitmap};
+        use mlx_core::sampling::{
+            SamplingConfig, apply_presence_penalty, metal_sample_ar_supported,
+            sampling_distribution,
+        };
+
+        if !metal_sample_ar_supported() {
+            return;
+        }
+
+        const VOCAB: usize = 96;
+        // Token 0 has a huge logit (+20) so it would dominate unless suppressed.
+        // Tokens 1..6 share competitive logits; penalizing tokens 1 & 2 shifts
+        // probability mass sharply toward tokens 3..5.
+        let mut raw = vec![-6.0f32; VOCAB];
+        raw[0] = 20.0;
+        raw[1] = 4.0;
+        raw[2] = 3.8;
+        raw[3] = 3.2;
+        raw[4] = 3.0;
+        raw[5] = 2.6;
+        raw[33] = 3.5; // second uint32 bitmap word (word 1, bit 1) to verify multi-word indexing
+        raw[65] = 3.4; // third uint32 bitmap word (word 2, bit 1) for pending_token test
+
+        let logits_f32 = MxArray::from_float32(&raw, &[1, VOCAB as i64]).unwrap();
+        let logits_bf16 = logits_f32.astype(DType::BFloat16).unwrap();
+
+        let penalty = 2.5f64;
+        let suppressed_id = 0u32;
+        let bitmap_tokens = [1u32, 2u32, 33u32];
+        let pending_id = 65u32;
+
+        // Build bitmap via `new` + repeated `mark_token` (exercising both
+        // lazy chaining and in-place donation on GPU).
+        let mut bitmap = PresenceBitmap::new(VOCAB).unwrap();
+        assert_eq!(bitmap.vocab_size(), VOCAB);
+        for &tok in &bitmap_tokens {
+            bitmap.mark_token(tok).unwrap();
+        }
+        // Out-of-range mark is a safe no-op.
+        bitmap.mark_token(VOCAB as u32 + 77).unwrap();
+        bitmap.as_array().eval();
+        let words = bitmap.as_array().to_uint32().unwrap();
+        assert_eq!(words.len(), VOCAB.div_ceil(32));
+        assert_ne!(words[0] & (1u32 << 1), 0);
+        assert_ne!(words[0] & (1u32 << 2), 0);
+        assert_ne!(words[1] & (1u32 << 1), 0);
+        assert_eq!(words[2] & (1u32 << 1), 0);
+
+        let pending_u32 = MxArray::from_uint32(&[pending_id], &[1]).unwrap();
+        let pending_i32 = MxArray::from_int32(&[pending_id as i32], &[1]).unwrap();
+        let mut all_penalized = bitmap_tokens.to_vec();
+        all_penalized.push(pending_id);
+
+        for (dtype_label, logits) in [("f32", &logits_f32), ("bf16", &logits_bf16)] {
+            let ref_penalized =
+                apply_presence_penalty(logits, &all_penalized, penalty, Some(64)).unwrap();
+            let ref_masked = mask_suppressed_token(&ref_penalized, suppressed_id).unwrap();
+
+            for top_k in [20, 0] {
+                let cfg = SamplingConfig {
+                    temperature: Some(1.0),
+                    top_k: Some(top_k),
+                    top_p: Some(0.95),
+                    min_p: Some(0.0),
+                };
+                let expected = sampling_distribution(&ref_masked, Some(cfg))
+                    .unwrap()
+                    .astype(DType::Float32)
+                    .unwrap()
+                    .to_float32()
+                    .unwrap()
+                    .to_vec();
+                assert_eq!(
+                    expected[suppressed_id as usize], 0.0,
+                    "reference distribution must mask suppressed token"
+                );
+
+                // Exercise 60 batched rows per call (40 calls = 2,400 draws) with
+                // both `uint32` and `int32` pending_token handles.
+                const DRAWS: usize = 2_400;
+                let batched = logits.broadcast_to(&[60, VOCAB as i64]).unwrap();
+                unsafe { mlx_sys::mlx_seed(0x9E5E_0001 ^ (top_k as u64)) };
+                let mut counts = vec![0usize; VOCAB];
+                for step in 0..(DRAWS / 60) {
+                    let pending_ref = if step % 2 == 0 {
+                        &pending_u32
+                    } else {
+                        &pending_i32
+                    };
+                    let sampled = try_sample_with_presence_bitmap(
+                        &batched,
+                        &bitmap,
+                        Some(pending_ref),
+                        penalty,
+                        Some(suppressed_id),
+                        Some(cfg),
+                    )
+                    .unwrap()
+                    .expect("Metal AR fused presence sampler must engage");
+                    sampled.eval();
+                    for &id in sampled.to_int32().unwrap().iter() {
+                        assert_ne!(
+                            id as u32, suppressed_id,
+                            "{dtype_label} top_k={top_k}: suppressed token was sampled"
+                        );
+                        let idx = id as usize;
+                        assert!(
+                            expected[idx] > 0.0,
+                            "{dtype_label} top_k={top_k}: sampled out-of-support token {idx}"
+                        );
+                        counts[idx] += 1;
+                    }
+                }
+                for (tok_id, (&cnt, &exp_p)) in counts.iter().zip(&expected).enumerate() {
+                    let emp_p = cnt as f32 / DRAWS as f32;
+                    let err = (emp_p - exp_p).abs();
+                    assert!(
+                        err < 0.04,
+                        "{dtype_label} top_k={top_k} token {tok_id}: empirical {emp_p:.4} vs expected {exp_p:.4} (err={err:.4})"
+                    );
+                }
+            }
+        }
+
+        // Verify copy-on-write safety when an earlier fused sample is NOT yet
+        // evaluated before `mark_token` mutates the bitmap for a later sample:
+        // sample_a must observe the UN-penalized token 3, while sample_b must
+        // observe token 3 heavily penalized (100.0).
+        let mut cow_raw = vec![-100.0f32; VOCAB];
+        cow_raw[3] = 10.0;
+        cow_raw[4] = 0.0;
+        let cow_logits = MxArray::from_float32(&cow_raw, &[1, VOCAB as i64]).unwrap();
+        let cow_cfg = SamplingConfig {
+            temperature: Some(0.05),
+            top_k: Some(4),
+            top_p: Some(1.0),
+            min_p: Some(0.0),
+        };
+        let mut cow_bm = PresenceBitmap::new(VOCAB).unwrap();
+        let sample_a =
+            try_sample_with_presence_bitmap(&cow_logits, &cow_bm, None, 20.0, None, Some(cow_cfg))
+                .unwrap()
+                .expect("sample_a");
+        // Mutate bitmap BEFORE evaluating `sample_a`!
+        cow_bm.mark_token(3).unwrap();
+        let sample_b =
+            try_sample_with_presence_bitmap(&cow_logits, &cow_bm, None, 20.0, None, Some(cow_cfg))
+                .unwrap()
+                .expect("sample_b");
+        MxArray::eval_arrays(&[&sample_a, &sample_b]).unwrap();
+        assert_eq!(
+            sample_a.item_at_int32(0).unwrap(),
+            3,
+            "lazy sample_a must not observe subsequent mark_token(3)"
+        );
+        assert_eq!(
+            sample_b.item_at_int32(0).unwrap(),
+            4,
+            "sample_b must observe mark_token(3) penalty (-20 -> -10 < 0)"
+        );
+
+        // Verify `pending_token` does NOT double-penalize a token already set in
+        // `PresenceBitmap`: token 3 is in both bitmap and pending_token with
+        // logit 15.0 and penalty 10.0 -> effective logit 5.0 > token 4 (0.0);
+        // double penalty would yield -5.0 < 0.0 and flip the draw to token 4.
+        let mut dup_raw = vec![-100.0f32; VOCAB];
+        dup_raw[3] = 15.0;
+        dup_raw[4] = 0.0;
+        let dup_logits = MxArray::from_float32(&dup_raw, &[1, VOCAB as i64]).unwrap();
+        let dup_pending = MxArray::from_uint32(&[3], &[1]).unwrap();
+        let dup_sample = try_sample_with_presence_bitmap(
+            &dup_logits,
+            &cow_bm,
+            Some(&dup_pending),
+            10.0,
+            None,
+            Some(cow_cfg),
+        )
+        .unwrap()
+        .expect("dup_sample");
+        dup_sample.eval();
+        assert_eq!(
+            dup_sample.item_at_int32(0).unwrap(),
+            3,
+            "token present in both bitmap and pending_token must be penalized once, not twice"
+        );
+    }
 }

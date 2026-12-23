@@ -154,8 +154,9 @@ pub(crate) use cache::*;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use cache::{
-    build_paged_extra_keys, compute_image_cache_key, compute_image_cache_keys,
-    map_expanded_image_token_positions,
+    IMAGE_KV_PREPROCESSING_SEMANTICS_METAL_BF16_V1, IMAGE_KV_PREPROCESSING_SEMANTICS_V1,
+    build_paged_extra_keys, build_paged_extra_keys_with_semantics, compute_image_cache_key,
+    compute_image_cache_keys, map_expanded_image_token_positions,
 };
 pub(crate) use finalize::*;
 pub use governor::status::{

@@ -98,9 +98,22 @@ pub trait PagedStepModel {
 
     /// Whether the model tolerates the submit-ahead lazy-token pipeline:
     /// a placeholder record before the token id is known, plus
-    /// commit/rollback for the speculative step. Pure-KV families only —
-    /// conv/GDN/mamba state is not rewindable (K2 only today).
+    /// commit/rollback for the speculative step. Steppers with non-rewindable
+    /// state must keep `false`.
     const PIPELINED: bool = false;
+
+    /// Runtime gate on [`Self::PIPELINED`]. Defaults to `Self::PIPELINED` so
+    /// compile-time-pipelined families stay unchanged while a family can gate
+    /// pipelining on the active backend (e.g. Metal only).
+    fn supports_token_pipeline(&self) -> bool {
+        Self::PIPELINED
+    }
+
+    /// Whether this model supports stochastic + GPU-presence-bitmap
+    /// submit-ahead pipelining in [`crate::engine::decode::run_decode_loop`].
+    fn supports_stochastic_token_pipeline(&self) -> bool {
+        false
+    }
 
     /// Whether the decode loop's final length-exit token may be
     /// re-forwarded to record its K/V — the SAME axis
@@ -137,6 +150,16 @@ pub trait PagedStepModel {
         Err(Error::from_reason(
             "paged_step_lazy: model does not support the lazy-token pipeline",
         ))
+    }
+
+    /// Non-blocking submit-ahead variant of [`Self::paged_step_lazy`]: returns
+    /// `Ok(None)` when the speculative step declines immediately (e.g., KV
+    /// block refusal under memory pressure) without recording a placeholder or
+    /// mutating caches, so the decode loop can drain the current token and
+    /// check for EOS before falling back to the blocking [`Self::paged_step`].
+    /// Defaults to [`Self::paged_step_lazy`].
+    fn try_paged_step_lazy(&mut self, input_ids: &MxArray) -> Result<Option<MxArray>> {
+        self.paged_step_lazy(input_ids).map(Some)
     }
 
     /// Patch the pending placeholder record with the real sampled id.
@@ -228,7 +251,11 @@ impl<M: PagedStepModel> DecodeStep for PagedStepper<M> {
     }
 
     fn supports_token_pipeline(&self) -> bool {
-        M::PIPELINED
+        self.0.supports_token_pipeline()
+    }
+
+    fn supports_stochastic_token_pipeline(&self) -> bool {
+        self.0.supports_stochastic_token_pipeline()
     }
 
     fn forward_with_lazy_token(&mut self, input_ids: &MxArray) -> Result<(MxArray, bool)> {
@@ -236,6 +263,16 @@ impl<M: PagedStepModel> DecodeStep for PagedStepper<M> {
         // collapses `[1, 1, vocab] -> [1, vocab]`, so `false`.
         let logits = self.0.paged_step_lazy(input_ids)?.squeeze(Some(&[1]))?;
         Ok((logits, false))
+    }
+
+    fn try_forward_with_lazy_token(
+        &mut self,
+        input_ids: &MxArray,
+    ) -> Result<Option<(MxArray, bool)>> {
+        match self.0.try_paged_step_lazy(input_ids)? {
+            Some(logits) => Ok(Some((logits.squeeze(Some(&[1]))?, false))),
+            None => Ok(None),
+        }
     }
 
     fn commit_lazy_token(&mut self, token_id: u32) -> Result<()> {

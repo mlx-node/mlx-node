@@ -26,10 +26,24 @@ pub const IMAGE_BLOCK_EXTRA_KEYS_FORMAT_V1: u64 = u64::from_le_bytes(*b"IMGKEY01
 /// Keeping it at the image-bearing block-key seam invalidates durable entries
 /// across such changes without perturbing text-only keys.
 #[cfg(not(feature = "test-hooks"))]
-const IMAGE_KV_PREPROCESSING_SEMANTICS_V1: u64 = u64::from_le_bytes(*b"PREPR001");
+pub(crate) const IMAGE_KV_PREPROCESSING_SEMANTICS_V1: u64 = u64::from_le_bytes(*b"PREPR001");
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub const IMAGE_KV_PREPROCESSING_SEMANTICS_V1: u64 = u64::from_le_bytes(*b"PREPR001");
+
+/// Image preprocessing semantics marker for the Metal BF16/FP16 vision fast
+/// path (`PREPRMB1` in LE bytes).
+///
+/// Isolates image-bearing KV and GDN prefix entries produced under
+/// `QwenVisionEncoder::metal_bf16_fast_path_active()` from FP32-vision
+/// (`PREPR001`) entries across upgrades and rollbacks while leaving pure-text
+/// and pre-image blocks byte-identical (empty `extra_keys`).
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) const IMAGE_KV_PREPROCESSING_SEMANTICS_METAL_BF16_V1: u64 =
+    u64::from_le_bytes(*b"PREPRMB1");
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const IMAGE_KV_PREPROCESSING_SEMANTICS_METAL_BF16_V1: u64 = u64::from_le_bytes(*b"PREPRMB1");
 
 /// Stable, collision-resistant identity of one raw image payload.
 ///
@@ -424,7 +438,12 @@ pub(crate) fn build_paged_extra_keys(
     block_size: u32,
     token_image_positions: &[(u32, u64)],
 ) -> Vec<Vec<u64>> {
-    build_paged_extra_keys_impl(total_tokens, block_size, token_image_positions)
+    build_paged_extra_keys_impl(
+        total_tokens,
+        block_size,
+        token_image_positions,
+        IMAGE_KV_PREPROCESSING_SEMANTICS_V1,
+    )
 }
 
 #[cfg(feature = "test-hooks")]
@@ -434,13 +453,54 @@ pub fn build_paged_extra_keys(
     block_size: u32,
     token_image_positions: &[(u32, u64)],
 ) -> Vec<Vec<u64>> {
-    build_paged_extra_keys_impl(total_tokens, block_size, token_image_positions)
+    build_paged_extra_keys_impl(
+        total_tokens,
+        block_size,
+        token_image_positions,
+        IMAGE_KV_PREPROCESSING_SEMANTICS_V1,
+    )
+}
+
+/// Like [`build_paged_extra_keys`], stamping non-empty image-bearing blocks
+/// with `semantics_marker` in the 2-word header
+/// `[IMAGE_BLOCK_EXTRA_KEYS_FORMAT_V1, semantics_marker]`. Pure-text and
+/// pre-image blocks continue to emit `vec![]`.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn build_paged_extra_keys_with_semantics(
+    total_tokens: usize,
+    block_size: u32,
+    token_image_positions: &[(u32, u64)],
+    semantics_marker: u64,
+) -> Vec<Vec<u64>> {
+    build_paged_extra_keys_impl(
+        total_tokens,
+        block_size,
+        token_image_positions,
+        semantics_marker,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn build_paged_extra_keys_with_semantics(
+    total_tokens: usize,
+    block_size: u32,
+    token_image_positions: &[(u32, u64)],
+    semantics_marker: u64,
+) -> Vec<Vec<u64>> {
+    build_paged_extra_keys_impl(
+        total_tokens,
+        block_size,
+        token_image_positions,
+        semantics_marker,
+    )
 }
 
 fn build_paged_extra_keys_impl(
     total_tokens: usize,
     block_size: u32,
     token_image_positions: &[(u32, u64)],
+    semantics_marker: u64,
 ) -> Vec<Vec<u64>> {
     let block_size_us = block_size as usize;
     if block_size_us == 0 {
@@ -458,7 +518,7 @@ fn build_paged_extra_keys_impl(
         );
     for extra_keys in &mut per_block {
         if !extra_keys.is_empty() {
-            extra_keys.insert(0, IMAGE_KV_PREPROCESSING_SEMANTICS_V1);
+            extra_keys.insert(0, semantics_marker);
             extra_keys.insert(0, IMAGE_BLOCK_EXTRA_KEYS_FORMAT_V1);
         }
     }

@@ -2408,8 +2408,7 @@ impl crate::engine::dspark_turn::PagedDsparkBackend for Qwen35Inner {
                 1,
                 crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::block_size,
             );
-            let extra_keys =
-                crate::engine::build_paged_extra_keys(tokens.len(), block_size, positions);
+            let extra_keys = self.build_image_paged_extra_keys(tokens.len(), block_size, positions);
             staged = crate::models::qwen3_5::dflash2_turn::stage_covering_image_dflash2_restore(
                 self,
                 tokens,
@@ -2538,7 +2537,7 @@ impl DFlash2Target for Qwen35Inner {
     }
 
     fn paged_block_keys(&self, tokens: usize) -> Vec<Vec<u64>> {
-        crate::engine::build_paged_extra_keys(
+        self.build_image_paged_extra_keys(
             tokens,
             self.paged_adapter
                 .as_ref()

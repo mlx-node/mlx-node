@@ -1920,6 +1920,17 @@ impl Governor {
         true
     }
 
+    /// Whether `model`'s periodic control pass is currently due, without
+    /// advancing `next_control`. Used by speculative submit-ahead paths to
+    /// defer maintenance until after the current token is drained and known
+    /// non-terminal.
+    pub fn is_control_due(&self, model: u64) -> bool {
+        let now = self.io.now();
+        self.lock()
+            .model(model)
+            .is_some_and(|entry| now >= entry.next_control)
+    }
+
     /// The last pass waits for what lands: the next one runs at once.
     pub fn control_again(&self, model: u64) {
         if let Some(entry) = self.lock().model(model) {

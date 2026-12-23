@@ -306,7 +306,7 @@ impl Qwen35Inner {
         else {
             return;
         };
-        let extra_keys = engine::build_paged_extra_keys(
+        let extra_keys = self.build_image_paged_extra_keys(
             tokens.len(),
             block_size,
             &self.cached_paged_image_token_positions,
@@ -725,13 +725,48 @@ impl Qwen35Inner {
             self.caches = Some(checkpoint);
             return Ok(true);
         }
-        if let Some((restored_prefix_len, checkpoint)) = self.find_dense_gdn_prefix_checkpoint(
-            tokens,
-            cached_prefix_len,
-            block_size,
-            extra_keys_per_block,
-            cache_salt,
-        ) && restored_prefix_len == cached_prefix_len
+        // `find_dense_gdn_prefix_checkpoint` eagerly restores (installs / reads
+        // from disk) the deepest state `<= cached_prefix_len`. Because a VLM
+        // prefix only accepts an exact match (`restored_prefix_len ==
+        // cached_prefix_len`), verify an exact-depth entry exists first so a
+        // shallower state (when KV matched deeper than the deepest stored GDN
+        // checkpoint) is never installed, discarded, and then installed a
+        // second time during the shallow retry loop.
+        let has_exact_store_depth = self
+            .dflash2_states
+            .store
+            .lookup_within(
+                super::super::dflash2_state::store::Lineage {
+                    tokens,
+                    extra_keys: extra_keys_per_block,
+                    salt: cache_salt,
+                },
+                cached_prefix_len as usize,
+            )
+            .is_some_and(|hit| hit.depth == cached_prefix_len as usize);
+        let has_exact_ladder_depth = !has_exact_store_depth
+            && find_longest_valid_gdn_checkpoint_index(
+                &self.gdn_prefix_checkpoints,
+                &self.active_cache_owner_id,
+                tokens,
+                cached_prefix_len,
+                block_size,
+                extra_keys_per_block,
+                cache_salt,
+                |checkpoint| {
+                    dense_paged_linear_caches_ready(&self.config, Some(&checkpoint.caches))
+                },
+            )
+            .is_some_and(|idx| self.gdn_prefix_checkpoints[idx].prefix_len == cached_prefix_len);
+        if (has_exact_store_depth || has_exact_ladder_depth)
+            && let Some((restored_prefix_len, checkpoint)) = self.find_dense_gdn_prefix_checkpoint(
+                tokens,
+                cached_prefix_len,
+                block_size,
+                extra_keys_per_block,
+                cache_salt,
+            )
+            && restored_prefix_len == cached_prefix_len
         {
             self.caches = Some(checkpoint);
             return Ok(true);

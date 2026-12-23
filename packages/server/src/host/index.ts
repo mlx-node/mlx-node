@@ -649,6 +649,9 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
       imageCapRef.current?.hasPromptRewriter(name, task) ?? false,
     resolvePromptRewriter: (name: ImageModelName, task: ImageTask): Promise<void> =>
       trackHttpModelLoad(() => promptRewriterRef.current!(name, task)),
+    hasDiffusionHeadroom: (): boolean => imageCapRef.current?.hasDiffusionHeadroom() ?? true,
+    reclaimDiffusionHeadroom: (signal?: AbortSignal): Promise<void> =>
+      imageCapRef.current?.reclaimDiffusionHeadroom(signal) ?? Promise.resolve(),
     bindLoadedModel: (name: string): boolean =>
       acceptingHttpModelLoads && (ctrlRef.current?.bindLoadedAlias?.(name) ?? false),
     listModels: () => ctrlRef.current!.listModels(),
@@ -663,8 +666,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
       if (resident !== null) names.add(resident);
       const image = server.registry.images.resident;
       if (image !== null) names.add(image.name);
-      const rewriter = server.registry.images.promptRewriter;
-      if (rewriter !== null) names.add(rewriter.model);
+      for (const rewriter of server.registry.images.promptRewriters) names.add(rewriter.model);
       await server.registry.images.disposeAll();
       await chatRef.current!.releaseAll();
       return [...names];
@@ -834,6 +836,9 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
       await chatController.releaseAll();
       resolveClearCache()();
     },
+    persistPagedCache: persistPagedCache && opts.cacheDisk !== '0',
+    ...(opts.cacheDisk !== undefined ? { cacheDisk: opts.cacheDisk } : {}),
+    ...(persistPagedCache && opts.cacheDisk !== '0' && opts.cacheDir !== undefined ? { cacheDir: opts.cacheDir } : {}),
     ...(opts.imageMemory !== undefined ? { memory: opts.imageMemory } : {}),
   });
   imageCapRef.current = images;

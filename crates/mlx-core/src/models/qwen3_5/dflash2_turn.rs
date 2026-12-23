@@ -2261,7 +2261,7 @@ fn claim_restore<T: DFlash2Target>(
         }
         turn_wait.sync(&mut wait, now, epoch);
         turn_wait.wait_for_retry(target, &wait, now);
-        run_control_pass(governor, model, true, target, keep);
+        run_control_pass(governor, model, true, false, target, keep);
     }
 }
 
@@ -2710,23 +2710,31 @@ pub fn drop_unheld_vision<T: DFlash2Target>(target: &T) {
 /// Splash `MemoryControl::run` between a whole turn's steps: the
 /// governor's control pass over this model's units, `keep` kept. A load's
 /// warm-up runs none: the pass writes process-wide books other models read.
+/// When `sync_marks_before_plan` is true and the pass is due, syncs GDN state
+/// marks right before measuring/planning so `control_due` is checked and
+/// consumed only once. Returns `true` when the pass ran.
 fn run_control_pass<T: DFlash2Target>(
     governor: &Governor,
     model: u64,
     forced: bool,
+    sync_marks_before_plan: bool,
     target: &mut T,
     keep: Keep<'_>,
-) {
+) -> bool {
     if model == 0
         || crate::engine::governor::governor::starting()
         || !governor.control_due(model, forced)
     {
-        return;
+        return false;
+    }
+    if sync_marks_before_plan {
+        target.sync_gdn_state_marks();
     }
     let mut units = ModelUnits { target, keep };
     if governor.control_pass(model, &mut [&mut units]).again() {
         governor.control_again(model);
     }
+    true
 }
 
 /// The turn ended, after its request was released (Splash
@@ -4949,18 +4957,33 @@ impl Drop for TurnWait<'_> {
 pub fn claimed<T: DFlash2Target, R>(
     target: &mut T,
     keep: Keep<'_>,
+    step: impl FnMut(&mut T) -> Result<R>,
+) -> Result<R> {
+    claimed_with_mark_sync(target, keep, true, step)
+}
+
+fn claimed_with_mark_sync<T: DFlash2Target, R>(
+    target: &mut T,
+    keep: Keep<'_>,
+    sync_marks: bool,
     mut step: impl FnMut(&mut T) -> Result<R>,
 ) -> Result<R> {
     let (governor, _transient, claim, spec, model) = turn_claim(&*target);
-    // A stale mark would keep its chain out of both the attempt and the
-    // count.
-    target.sync_gdn_state_marks();
+    let mut synced = false;
+    if sync_marks {
+        // A stale mark would keep its chain out of both the attempt and the
+        // count.
+        target.sync_gdn_state_marks();
+        synced = true;
+    }
     let mut wait = ResourceWait::default();
     let turn_wait = TurnWait {
         governor,
         claim: claim.id,
     };
-    run_control_pass(governor, model, false, target, keep);
+    if run_control_pass(governor, model, false, !synced, target, keep) {
+        synced = true;
+    }
     loop {
         if forced_yield(&*target) {
             let denial = Denial {
@@ -5059,7 +5082,11 @@ pub fn claimed<T: DFlash2Target, R>(
         }
         turn_wait.sync(&mut wait, now, epoch);
         turn_wait.wait_for_retry(target, &wait, now);
-        run_control_pass(governor, model, true, target, keep);
+        if !synced {
+            target.sync_gdn_state_marks();
+            synced = true;
+        }
+        run_control_pass(governor, model, true, false, target, keep);
     }
 }
 
@@ -5097,22 +5124,30 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-fn forced_yield<T: DFlash2Target>(_target: &T) -> bool {
+fn forced_yield_pending<T: DFlash2Target>(_target: &T) -> bool {
     #[cfg(any(test, feature = "test-hooks"))]
     {
         let fed = _target
             .paged_adapter_ref()
             .and_then(|adapter| adapter.request_tokens_for(SERIAL_SEQ))
             .map_or(0, |tokens| tokens.len());
-        if YIELD_FROM
+        YIELD_FROM
             .with(std::cell::Cell::get)
             .is_some_and(|from| fed >= from)
-        {
-            YIELD_FROM.with(|from| from.set(None));
-            return true;
-        }
     }
-    false
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    {
+        false
+    }
+}
+
+fn forced_yield<T: DFlash2Target>(target: &T) -> bool {
+    let pending = forced_yield_pending(target);
+    #[cfg(any(test, feature = "test-hooks"))]
+    if pending {
+        YIELD_FROM.with(|from| from.set(None));
+    }
+    pending
 }
 
 /// A speculative lookahead's rows (Splash `Engine::growLane` books a lane's
@@ -5197,11 +5232,161 @@ pub fn paged_step_claimed<T: DFlash2Target, R>(
     target: &mut T,
     step: impl FnMut(&mut T) -> Result<R>,
 ) -> Result<R> {
-    let result = claimed(target, Keep::default(), step);
+    paged_step_claimed_with_sync(target, true, step)
+}
+
+/// Like [`paged_step_claimed`], allowing a long-lived decode stepper that
+/// holds exclusive `&mut` access across consecutive tokens to skip redundant
+/// per-token `sync_gdn_state_marks()` calls once marks have been synced for
+/// the turn.
+pub fn paged_step_claimed_with_sync<T: DFlash2Target, R>(
+    target: &mut T,
+    sync_marks: bool,
+    step: impl FnMut(&mut T) -> Result<R>,
+) -> Result<R> {
+    let result = claimed_with_mark_sync(target, Keep::default(), sync_marks, step);
     if let Some(guard) = target.memory_registration() {
         crate::engine::governor::metrics::whole_turn_token(guard.governor());
     }
     result
+}
+
+/// Admission wrapper for speculative submit-ahead decode steps: `Ok(None)`
+/// reports `granted() == false` so `allocate` does not record a false
+/// `ledger.granted(id)`, while `Refusal::SettledOnce` guarantees `allocate`
+/// never calls `governor.free()` or marks `allocation_failed`.
+struct SpeculativeKvAdmission<R> {
+    result: Result<Option<R>>,
+    refusal: Option<crate::transformer::paged_kv_cache_adapter::BlockRefusal>,
+    failure: Option<crate::engine::governor::governor::Failure>,
+}
+
+impl<R> Admission for SpeculativeKvAdmission<R> {
+    fn granted(&self) -> bool {
+        matches!(self.result, Ok(Some(_)))
+    }
+
+    fn failure(&self) -> Option<crate::engine::governor::governor::Failure> {
+        self.failure
+    }
+
+    fn in_place(&self, held: u32) -> crate::engine::governor::ledger::Need {
+        let pages = self.refusal.map_or(0, |refusal| {
+            refusal
+                .additional
+                .saturating_add(held)
+                .saturating_sub(refusal.available)
+        });
+        crate::engine::governor::ledger::Need {
+            pages,
+            kv: true,
+            ..crate::engine::governor::ledger::Need::default()
+        }
+    }
+
+    fn memory_denied(&self) -> bool {
+        self.result.is_err() && self.refusal.is_some()
+    }
+
+    fn blocks(&self) -> Option<crate::transformer::paged_kv_cache_adapter::BlockRefusal> {
+        self.refusal
+    }
+}
+
+/// Non-blocking variant of [`paged_step_claimed_with_sync`] for speculative
+/// submit-ahead decode steps: runs a single `allocate` attempt with
+/// [`Refusal::SettledOnce`] (never calling `governor.free()`, never evicting
+/// parked states or releasing extents), and returns `Ok(None)` immediately
+/// when a periodic control pass is due (at most once per
+/// `MONITOR_PERIOD_SECONDS`), on pending forced yield, when `step` declines
+/// (e.g. no immediately free KV block at a block boundary), or on any
+/// memory/KV refusal instead of sleeping, suspending, or failing with
+/// `capacity_exhausted` / `resource_timeout`.
+///
+/// When a periodic control pass is due, submit-ahead declines (`Ok(None)`)
+/// before `sync_gdn_state_marks()` without consuming `next_control`, evicting
+/// cached leaves, shrinking extents, or syncing GPU streams — so EOS exits
+/// immediately without side effects, and non-terminal tokens fall straight
+/// into blocking [`paged_step_claimed_with_sync`] which runs
+/// `run_control_pass` on schedule.
+///
+/// Callers drain the current token `y` first: if `y` is terminal (EOS, cancel,
+/// repetition), the turn exits cleanly without growing the pool, evicting warm
+/// cache entries, running control maintenance, or waiting on a KV block it
+/// never needed; otherwise the caller falls back to the blocking
+/// [`paged_step_claimed_with_sync`] path. Real non-refusal errors (including
+/// GPU OOM) still propagate as `Err`.
+pub fn try_paged_step_claimed_with_sync<T: DFlash2Target, R>(
+    target: &mut T,
+    sync_marks: bool,
+    mut step: impl FnMut(&mut T) -> Result<Option<R>>,
+) -> Result<Option<R>> {
+    let (governor, _transient, claim, spec, model) = turn_claim(&*target);
+    if (model != 0
+        && !crate::engine::governor::governor::starting()
+        && governor.is_control_due(model))
+        || forced_yield_pending(&*target)
+    {
+        return Ok(None);
+    }
+    if sync_marks {
+        // A stale mark would keep its chain out of both the attempt and the
+        // count.
+        target.sync_gdn_state_marks();
+    }
+    let keep = Keep::default();
+    let mut units = ModelUnits {
+        target: &mut *target,
+        keep,
+    };
+    let allocation = allocate(
+        claim,
+        spec,
+        Refusal::SettledOnce,
+        false,
+        &mut units,
+        |units| {
+            if let Some(adapter) = units.target.paged_adapter_ref() {
+                adapter.clear_refusals();
+            }
+            let result = step(&mut *units.target);
+            let refusal = match &result {
+                Err(error)
+                    if crate::engine::scheduler::is_paged_allocation_blocked(&error.reason) =>
+                {
+                    units
+                        .target
+                        .paged_adapter_ref()
+                        .and_then(PagedKVCacheAdapter::take_block_refusal)
+                }
+                _ => None,
+            };
+            SpeculativeKvAdmission {
+                result,
+                refusal,
+                failure: governor.failure(claim.id),
+            }
+        },
+    );
+    let admission = allocation.admission;
+    if let Err(error) = &admission.result
+        && is_gpu_out_of_memory(&error.reason)
+    {
+        governor.note_gpu_oom(model);
+        return Err(Error::from_reason(metal_out_of_memory(&error.reason)));
+    }
+    let denied = admission.memory_denied();
+    match admission.result {
+        Ok(Some(value)) => {
+            if let Some(guard) = target.memory_registration() {
+                crate::engine::governor::metrics::whole_turn_token(guard.governor());
+            }
+            Ok(Some(value))
+        }
+        Ok(None) => Ok(None),
+        Err(_) if denied => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Splash `Engine::suspendForGrowth` → `suspendLane` for the serial lane:
@@ -5473,7 +5658,7 @@ fn wait_and_resume<T: DFlash2Target>(
         }
         turn_wait.sync(wait, now, epoch);
         turn_wait.wait_for_retry(target, wait, now);
-        run_control_pass(governor, model, true, target, keep);
+        run_control_pass(governor, model, true, false, target, keep);
         if cancelled() {
             return Err(Error::from_reason(
                 crate::engine::session::LANE_VACATED_CANCELLED,

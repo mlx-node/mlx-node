@@ -24,7 +24,8 @@ use crate::engine::backend::{
 };
 use crate::engine::params::ChatParams;
 use crate::engine::penalties::{
-    ReasoningTracker, apply_all_penalties_with_prompt_len, apply_suppressed_open_token,
+    PresenceBitmap, ReasoningTracker, apply_all_penalties_with_prompt_len,
+    apply_suppressed_open_token, try_sample_with_presence_bitmap,
 };
 use crate::stream::{Stream, StreamContext};
 use crate::tokenizer::{Qwen3DecodeStream, Qwen3Tokenizer, TokenizerRef};
@@ -284,6 +285,12 @@ impl<'t> TurnStreaming<'t> {
 #[derive(Default)]
 struct PendingDecodeEvaluation {
     logits: Option<MxArray>,
+    /// In-flight speculative step submitted before the current token drains.
+    /// Kept separate from `logits` (which tracks the previous iteration until
+    /// `y.eval()` clears it) so any `?` between `async_eval_arrays` and the
+    /// `next_y` handoff still drains the speculative forward + sampler before
+    /// `run_decode_loop` exits and releases paged slots.
+    speculative: Option<MxArray>,
     forced: bool,
 }
 
@@ -291,6 +298,9 @@ impl Drop for PendingDecodeEvaluation {
     fn drop(&mut self) {
         if let Some(logits) = self.logits.take() {
             logits.eval();
+        }
+        if let Some(speculative) = self.speculative.take() {
+            speculative.eval();
         }
     }
 }
@@ -358,33 +368,73 @@ pub fn run_decode_loop<S: DecodeStep>(
     } = args;
 
     let mut pending_evaluation = PendingDecodeEvaluation::default();
+    let sampling_cfg = p.sampling_config.unwrap_or_default();
+    let temperature = sampling_cfg.temperature.unwrap_or(1.0);
+    let is_greedy = crate::sampling::is_greedy_temperature(temperature);
+    let top_k = sampling_cfg.top_k.unwrap_or(0);
+    let min_p = sampling_cfg.min_p.unwrap_or(0.0);
+    let presence_is_noop = p.presence_penalty.is_finite() && p.presence_penalty.abs() < 1e-10;
+    // Fused zero-sort Metal AR stochastic pipelining parameters: matches
+    // `metal_sample_ar_impl` guards so unsupported configs stay on the serial
+    // path without wasted rollbacks.
+    let mut stochastic_pipeline_ok = !is_greedy
+        && temperature.is_finite()
+        && (1.0f32 / (temperature as f32)).is_finite()
+        && !(min_p > 0.0 && !min_p.is_finite())
+        && (0..=256).contains(&top_k)
+        && !mtp_trace_logits()
+        && crate::sampling::default_filter_order()
+        && crate::sampling::metal_sample_ar_supported();
+    // Fused GPU-resident presence-penalty bitmap fast path on Metal:
+    // eliminates per-token CPU sort/dedup, H2D index upload, and vocab-wide
+    // logits copy whenever presence_penalty is the sole active penalty and the
+    // generated sequence fits inside `presence_context_size`.
+    let mut presence_bitmap_active = p.presence_penalty.is_finite()
+        && p.presence_penalty.abs() >= 1e-10
+        && p.presence_context_size > 0
+        && p.repetition_penalty == 1.0
+        && p.frequency_penalty == 0.0
+        && !mtp_trace_logits()
+        && crate::sampling::default_filter_order()
+        && !is_greedy
+        && crate::sampling::metal_sample_ar_supported();
+    let mut presence_bitmap: Option<PresenceBitmap> = None;
     for step_idx in 0..max_new_tokens {
         reasoning_tracker.enforce_next_token(&mut y)?;
 
         // Per-iteration submit-ahead (lazy-token pipelined) gate —
         // evaluated EVERY step so a capable stepper falls back to the
-        // serial arm per step: the last iteration has no next token to
-        // sample; a non-default penalty would read a `token_history` that
-        // here still lacks the not-yet-drained token (a 1-token lag that
-        // changes sampling — at the defaults `apply_all_penalties` is
-        // identity, so gating on them loses nothing); a pending think-end
-        // force must ride the forced-token path rather than a sampled
-        // speculative one; dynamic zero-budget open-token suppression must
-        // mask logits before sampling; and non-capable steppers (conv / GDN
-        // recurrent / MTP — non-rewindable state) never take this arm at
-        // all.
-        let pipelined = step.supports_token_pipeline()
-            && crate::sampling::is_greedy_temperature(
-                p.sampling_config
-                    .and_then(|config| config.temperature)
-                    .unwrap_or(1.0),
-            )
+        // serial arm per step:
+        //  * `pipelined_greedy`: pure greedy with no penalties, no pending
+        //    think-end force, and no suppressed dynamic open token.
+        //  * `pipelined_stochastic`: Metal fused zero-sort stochastic AR
+        //    sampler with optional GPU `PresenceBitmap` + `pending_token = &y`
+        //    (zero 1-token lag, zero bitmap mutation before commit) and exact
+        //    `RngRollbackGuard` restoration on terminal / fallback steps.
+        //    Guarded at thinking-budget boundaries (`unforced_token_budget <= 1`
+        //    or `ending()`) so forced close tokens stay on the serial path.
+        let pipelined_greedy = step.supports_token_pipeline()
+            && is_greedy
             && step_idx + 1 < max_new_tokens
             && p.repetition_penalty == 1.0
             && p.presence_penalty == 0.0
             && p.frequency_penalty == 0.0
             && reasoning_tracker.peek_forced_token().is_none()
             && reasoning_tracker.suppressed_open_token().is_none();
+
+        let pipelined_stochastic = step.supports_stochastic_token_pipeline()
+            && stochastic_pipeline_ok
+            && step_idx + 1 < max_new_tokens
+            && p.repetition_penalty == 1.0
+            && p.frequency_penalty == 0.0
+            && (presence_is_noop
+                || (presence_bitmap_active
+                    && generated_tokens.len() < p.presence_context_size as usize))
+            && reasoning_tracker.peek_forced_token().is_none()
+            && reasoning_tracker
+                .unforced_token_budget()
+                .is_none_or(|rem| rem > 1)
+            && !reasoning_tracker.ending();
 
         // Speculative build BEFORE the drain: the stepper records a
         // placeholder (the KV write slot derives from the recorded token
@@ -394,8 +444,10 @@ pub fn run_decode_loop<S: DecodeStep>(
         // below instead of draining at `y.eval()` (mlx-lm `generate.py`
         // ordering). The placeholder patches to the real id at
         // `commit_lazy_token` once the drain lands; a terminal drain rolls
-        // the record back via `rollback_lazy_step` (net zero).
-        let mut speculative: Option<(MxArray, MxArray)> = None;
+        // the record (and any GDN + RNG state) back via `rollback_lazy_step`
+        // (net zero).
+        let mut speculative: Option<(MxArray, MxArray, Option<crate::sampling::RngRollbackGuard>)> =
+            None;
         // A build/sample failure is CAPTURED, not propagated: the
         // stepper's `forward_with_lazy_token` error contract is that an
         // `Err` leaves no pending speculative state (the placeholder
@@ -406,13 +458,21 @@ pub fn run_decode_loop<S: DecodeStep>(
         // failure re-raises after the drain, same as the serial arm's
         // real forward erroring.
         let mut spec_err: Option<Error> = None;
-        if pipelined {
+        let mut late_sampler_decline = false;
+        if pipelined_greedy {
             let _stream_ctx = StreamContext::new(generation_stream);
+            let mut forward_ran = false;
 
-            let built = (|| -> Result<(MxArray, MxArray)> {
+            let built = (|| -> Result<Option<(MxArray, MxArray)>> {
                 profiler.begin("forward");
                 let next_ids = y.reshape(&[1, 1])?;
-                let (mut logits, needs_squeeze) = step.forward_with_lazy_token(&next_ids)?;
+                let Some((mut logits, needs_squeeze)) =
+                    step.try_forward_with_lazy_token(&next_ids)?
+                else {
+                    profiler.end();
+                    return Ok(None);
+                };
+                forward_ran = true;
                 if needs_squeeze {
                     logits = logits.squeeze(Some(&[1]))?;
                 }
@@ -421,21 +481,152 @@ pub fn run_decode_loop<S: DecodeStep>(
                 profiler.begin("sample");
                 let next_token = crate::sampling::sample(&logits, p.sampling_config)?;
                 profiler.end();
-                Ok((next_token, logits))
+                Ok(Some((next_token, logits)))
             })();
 
             match built {
-                Ok((next_token, logits)) => {
+                Ok(Some((next_token, logits))) => {
                     profiler.begin("schedule_eval");
                     // Async submit, NOT `step.eval_step`: the paged
                     // stepper's `eval_step` is deliberately synchronous,
                     // while this arm needs the host free to drain token t
                     // as the GPU runs.
                     MxArray::async_eval_arrays(&[&next_token]);
+                    pending_evaluation.speculative = Some(next_token.clone());
                     profiler.end();
-                    speculative = Some((next_token, logits));
+                    speculative = Some((next_token, logits, None));
                 }
-                Err(error) => spec_err = Some(error),
+                Ok(None) => {
+                    // Non-blocking submit-ahead declined (e.g., KV block
+                    // refusal under memory pressure) without recording a
+                    // placeholder or mutating stepper state: leave
+                    // `speculative = None` and `spec_err = None` so we drain
+                    // `y` first, exit immediately on EOS/stop, or fall into
+                    // the blocking serial path if generation continues.
+                }
+                Err(error) => {
+                    if forward_ran {
+                        crate::array::synchronize();
+                        let _ = step.rollback_lazy_step();
+                    }
+                    spec_err = Some(error);
+                }
+            }
+        } else if pipelined_stochastic {
+            enum StochasticBuild {
+                Ready(MxArray, MxArray),
+                ForwardDeclined,
+                SamplerDeclined,
+            }
+            let _stream_ctx = StreamContext::new(generation_stream);
+            let rng_guard = crate::sampling::RngRollbackGuard::save()?;
+            let mut forward_ran = false;
+
+            let built = (|| -> Result<StochasticBuild> {
+                profiler.begin("forward");
+                let next_ids = y.reshape(&[1, 1])?;
+                let Some((mut logits, needs_squeeze)) =
+                    step.try_forward_with_lazy_token(&next_ids)?
+                else {
+                    profiler.end();
+                    return Ok(StochasticBuild::ForwardDeclined);
+                };
+                forward_ran = true;
+                if needs_squeeze {
+                    logits = logits.squeeze(Some(&[1]))?;
+                }
+                profiler.end();
+
+                let sampled = if presence_bitmap_active {
+                    if presence_bitmap.is_none() {
+                        let ndim = logits.ndim()? as usize;
+                        if ndim >= 1 {
+                            let vocab = logits.shape_at((ndim - 1) as u32)? as usize;
+                            if vocab > 0 && vocab <= (1 << 24) {
+                                presence_bitmap =
+                                    Some(PresenceBitmap::from_tokens(vocab, generated_tokens)?);
+                            } else {
+                                presence_bitmap_active = false;
+                            }
+                        } else {
+                            presence_bitmap_active = false;
+                        }
+                    }
+                    if let Some(bm) = presence_bitmap.as_ref() {
+                        profiler.begin("sample");
+                        let res = try_sample_with_presence_bitmap(
+                            &logits,
+                            bm,
+                            Some(&y),
+                            p.presence_penalty,
+                            reasoning_tracker.suppressed_open_token(),
+                            p.sampling_config,
+                        )?;
+                        profiler.end();
+                        res
+                    } else {
+                        None
+                    }
+                } else {
+                    profiler.begin("sample");
+                    let res = crate::sampling::try_metal_sample_with_presence(
+                        &logits,
+                        None,
+                        None,
+                        0.0,
+                        reasoning_tracker.suppressed_open_token(),
+                        p.sampling_config,
+                    )?;
+                    profiler.end();
+                    res
+                };
+
+                Ok(match sampled {
+                    Some(next_token) => StochasticBuild::Ready(next_token, logits),
+                    None => StochasticBuild::SamplerDeclined,
+                })
+            })();
+
+            match built {
+                Ok(StochasticBuild::Ready(next_token, logits)) => {
+                    profiler.begin("schedule_eval");
+                    MxArray::async_eval_arrays(&[&next_token]);
+                    pending_evaluation.speculative = Some(next_token.clone());
+                    profiler.end();
+                    speculative = Some((next_token, logits, Some(rng_guard)));
+                }
+                Ok(StochasticBuild::ForwardDeclined) => {
+                    // Non-blocking submit-ahead declined (e.g., KV block
+                    // refusal under memory pressure) without recording a
+                    // placeholder or mutating stepper state: drop `rng_guard`
+                    // and keep `stochastic_pipeline_ok` /
+                    // `presence_bitmap_active` enabled for later steps if
+                    // generation continues past the serial fallback.
+                    drop(rng_guard);
+                }
+                Ok(StochasticBuild::SamplerDeclined) => {
+                    // Fused Metal AR sampler declined (e.g. F16 logits or
+                    // vocab > 1<<24): `logits` was never passed to
+                    // `async_eval_arrays`. Restore RNG via `drop(rng_guard)`,
+                    // disable stochastic pipelining / presence bitmap for this
+                    // turn, and defer `synchronize()` + `rollback_lazy_step()`
+                    // until after `y` is drained and classified for EOS / stop.
+                    drop(rng_guard);
+                    late_sampler_decline = forward_ran;
+                    stochastic_pipeline_ok = false;
+                    if presence_bitmap_active {
+                        presence_bitmap_active = false;
+                        presence_bitmap = None;
+                    }
+                }
+                Err(error) => {
+                    drop(rng_guard);
+                    if forward_ran {
+                        crate::array::synchronize();
+                        let _ = step.rollback_lazy_step();
+                    }
+                    spec_err = Some(error);
+                }
             }
         }
 
@@ -464,7 +655,16 @@ pub fn run_decode_loop<S: DecodeStep>(
         profiler.end();
 
         profiler.begin("extract");
-        let token_id = y.item_at_int32(0)? as u32;
+        let token_id = match y.item_at_int32(0) {
+            Ok(id) => id as u32,
+            Err(err) => {
+                if late_sampler_decline {
+                    crate::array::synchronize();
+                    let _ = step.rollback_lazy_step();
+                }
+                return Err(err);
+            }
+        };
         profiler.end();
         if speculative.is_some() {
             // Patch THIS iteration's placeholder — recorded by
@@ -542,6 +742,16 @@ pub fn run_decode_loop<S: DecodeStep>(
                 .is_some_and(|observer| observer.observe_token_id(token_id));
         let is_terminal = stops_at_eos || cancelled || repetition.is_some() || observer_stopped;
 
+        // If the speculative stochastic sampler declined after a lazy forward
+        // ran (`SamplerDeclined`), `y` has now been drained and classified.
+        // Synchronize any early-submitted layers and roll back the lazy step
+        // unconditionally before returning on a terminal token or entering the
+        // blocking serial forward on continuation.
+        if late_sampler_decline {
+            crate::array::synchronize();
+            step.rollback_lazy_step()?;
+        }
+
         // This loop builds the next forward HERE — before the streaming
         // emit block further down — whereas origin/main's paged loop
         // emitted the current token THEN ran its forward at the loop
@@ -558,25 +768,42 @@ pub fn run_decode_loop<S: DecodeStep>(
         // before the next sample) and the cancel-snapshot parity (the
         // pre-forward `cancelled` read reused by the emit break) — see the
         // emit block's one-token-divergence proof.
-        let next_y = if let Some((next_token, logits)) = speculative {
+        let next_y = if let Some((next_token, _logits, rng_guard)) = speculative {
             // Keep the submitted speculative graph anchored in
-            // `pending_evaluation` exactly like the serial arm's
-            // `schedule_eval` phase — its Drop drains the write chain
-            // before an exit path can release the paged slots it touches.
-            // `forced` is never set in this arm (a pending force gated it
-            // out above).
-            pending_evaluation.logits = Some(logits);
+            // `pending_evaluation` so its Drop drains the full forward +
+            // KV write chain + sampler before any exit path can release the
+            // paged slots it touches. `forced` is never set in this arm (a
+            // pending force gated it out above).
+            pending_evaluation.logits = pending_evaluation
+                .speculative
+                .take()
+                .or_else(|| Some(next_token.clone()));
             pending_evaluation.forced = false;
             if is_terminal {
-                // Net zero with the commit above: the placeholder record
-                // is rewound (bookkeeping only — the block stays
-                // allocated and its speculatively written slot is dead
-                // space until the next recorded token overwrites it).
-                // The sampled `next_token` is dropped un-drained: it is
-                // never committed into `generated_tokens`.
+                // Net zero with the commit above: restore RNG (via
+                // `drop(rng_guard)`), restore any saved GDN handles, and
+                // rewind the placeholder record. The sampled `next_token` is
+                // drained on `PendingDecodeEvaluation::drop` before returning
+                // and is never committed into `generated_tokens`.
+                drop(rng_guard);
                 step.rollback_lazy_step()?;
                 None
             } else {
+                // Commit the speculative RNG advance (if stochastic) and mark
+                // `token_id` in the GPU presence bitmap for step `t+2` (or
+                // retire the bitmap once the sliding window fills).
+                if let Some(guard) = rng_guard {
+                    guard.commit();
+                }
+                if presence_bitmap_active {
+                    if generated_tokens.len() >= p.presence_context_size as usize {
+                        presence_bitmap_active = false;
+                        presence_bitmap = None;
+                    } else if let Some(bm) = presence_bitmap.as_mut() {
+                        let _stream_ctx = StreamContext::new(generation_stream);
+                        bm.mark_token(token_id)?;
+                    }
+                }
                 Some(next_token)
             }
         } else if let Some(error) = spec_err {
@@ -633,22 +860,81 @@ pub fn run_decode_loop<S: DecodeStep>(
                 }
                 profiler.end();
 
+                // Advance the GPU presence bitmap on `generation_stream` right
+                // after the forward (including before `budget_forced` steps so
+                // the bitmap stays synchronized once thinking closes). Drop it
+                // permanently once the sliding window evicts older tokens.
+                if presence_bitmap_active {
+                    if generated_tokens.len() > p.presence_context_size as usize {
+                        presence_bitmap_active = false;
+                        presence_bitmap = None;
+                    } else if let Some(bm) = presence_bitmap.as_mut() {
+                        bm.mark_token(token_id)?;
+                    }
+                }
+
                 let (next_token, budget_forced) = if let Some(forced) =
                     reasoning_tracker.take_forced_token()
                 {
                     (MxArray::from_int32(&[forced as i32], &[1])?, true)
                 } else {
-                    profiler.begin("rep_penalty");
-                    let prompt_len = token_history.len().saturating_sub(generated_tokens.len());
-                    logits =
-                        apply_all_penalties_with_prompt_len(logits, token_history, prompt_len, p)?;
-                    logits = apply_suppressed_open_token(logits, reasoning_tracker)?;
-                    profiler.end();
+                    let sampled_fused = if presence_bitmap_active {
+                        if presence_bitmap.is_none() {
+                            let ndim = logits.ndim()? as usize;
+                            if ndim >= 1 {
+                                let vocab = logits.shape_at((ndim - 1) as u32)? as usize;
+                                if vocab > 0 && vocab <= (1 << 24) {
+                                    presence_bitmap =
+                                        Some(PresenceBitmap::from_tokens(vocab, generated_tokens)?);
+                                } else {
+                                    presence_bitmap_active = false;
+                                }
+                            } else {
+                                presence_bitmap_active = false;
+                            }
+                        }
+                        if let Some(bm) = presence_bitmap.as_ref() {
+                            profiler.begin("sample");
+                            let res = try_sample_with_presence_bitmap(
+                                &logits,
+                                bm,
+                                None,
+                                p.presence_penalty,
+                                reasoning_tracker.suppressed_open_token(),
+                                p.sampling_config,
+                            )?;
+                            profiler.end();
+                            if res.is_none() {
+                                presence_bitmap_active = false;
+                                presence_bitmap = None;
+                            }
+                            res
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
 
-                    profiler.begin("sample");
-                    let t = crate::sampling::sample(&logits, p.sampling_config)?;
-                    profiler.end();
-                    (t, false)
+                    if let Some(t) = sampled_fused {
+                        (t, false)
+                    } else {
+                        profiler.begin("rep_penalty");
+                        let prompt_len = token_history.len().saturating_sub(generated_tokens.len());
+                        logits = apply_all_penalties_with_prompt_len(
+                            logits,
+                            token_history,
+                            prompt_len,
+                            p,
+                        )?;
+                        logits = apply_suppressed_open_token(logits, reasoning_tracker)?;
+                        profiler.end();
+
+                        profiler.begin("sample");
+                        let t = crate::sampling::sample(&logits, p.sampling_config)?;
+                        profiler.end();
+                        (t, false)
+                    }
                 };
 
                 // `eval_step` only schedules the sampled token/logit graph for

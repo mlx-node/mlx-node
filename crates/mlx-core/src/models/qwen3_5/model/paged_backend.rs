@@ -38,21 +38,35 @@ impl StreamSender<'_> {
 /// the whole decode loop.
 pub struct Qwen35PagedDecode<'a> {
     inner: &'a mut Qwen35Inner,
+    /// `sync_gdn_state_marks()` only needs to run once at the start of a
+    /// decode turn (or on retry/control-pass mutations), not on every token.
+    marks_synced: bool,
+    /// Saved pre-step GDN `ArraysCache` handles (`(layer_idx, conv_state,
+    /// recurrent_state)`) captured right before `run_paged_decode_step_lazy`
+    /// (pure `Arc` clones, ~1 µs, zero GPU copies). Retained across
+    /// `commit_placeholder` so a terminal step's `commit_lazy_token` ->
+    /// `rollback_lazy_step` sequence restores the exact pre-speculative GDN
+    /// state; replaced on the next `paged_step_lazy` or cleared on
+    /// `paged_step` / `rollback_placeholder` / `Drop`.
+    prev_gdn_handles: Option<crate::models::qwen3_5::paged_forward::SavedGdnHandles>,
 }
 
 impl Drop for Qwen35PagedDecode<'_> {
     fn drop(&mut self) {
+        self.prev_gdn_handles = None;
         self.inner.serial_decode = None;
     }
 }
 
 impl PagedStepModel for Qwen35PagedDecode<'_> {
-    /// `SyncTokenAndForcedLogits`: isolated sync/stream comparisons did
-    /// not resolve a benefit from async scheduling here — retain one
-    /// completion boundary per token. The forced path also evals the
-    /// logits: a forced host token does not depend on the target/cache
-    /// writes.
-    const EVAL: EvalPolicy = EvalPolicy::SyncTokenAndForcedLogits;
+    /// `AsyncTokenAndForcedLogits`: submit step `t+1` asynchronously so host
+    /// post-step work (reasoning tracker, streaming detokenization, stop
+    /// checks) overlaps with GPU execution while `PendingDecodeEvaluation`
+    /// still drains on exit, error, or forced tokens.
+    const EVAL: EvalPolicy = EvalPolicy::AsyncTokenAndForcedLogits;
+    /// 1-token-ahead async pipelining enabled on Metal (`!cuda_ops_available()`),
+    /// with shallow-handle GDN rollback on terminal/fallback steps.
+    const PIPELINED: bool = true;
     /// `AlwaysDrop` — CRITICAL: dense paged drops the last token
     /// UNCONDITIONALLY (see `save_paged_history`). The adapter only
     /// advanced for the tokens the loop actually forwarded; re-running a
@@ -61,9 +75,20 @@ impl PagedStepModel for Qwen35PagedDecode<'_> {
     /// the saved drop-last history.
     const FINAL_TOKEN_POLICY: FinalTokenPolicy = FinalTokenPolicy::AlwaysDrop;
 
+    fn supports_token_pipeline(&self) -> bool {
+        crate::accelerator::metal_ops_available() && !crate::accelerator::cuda_ops_available()
+    }
+
+    fn supports_stochastic_token_pipeline(&self) -> bool {
+        crate::accelerator::metal_ops_available()
+            && !crate::accelerator::cuda_ops_available()
+            && self.inner.logits_supported_by_metal_ar_sampler()
+    }
+
     fn paged_step(&mut self, token_id: u32) -> Result<MxArray> {
         #[cfg(any(test, feature = "test-hooks"))]
         PAGED_STEPS.with(|steps| steps.set(steps.get() + 1));
+        self.prev_gdn_handles = None;
         // Pure-Rust eager paged decode step.
         //
         // PERF: `token_id` is HANDED by the engine (already read once at
@@ -74,27 +99,161 @@ impl PagedStepModel for Qwen35PagedDecode<'_> {
             self.inner.prism_hadamard.is_some(),
         );
         let embed = self.inner.embedding.clone();
-        crate::models::qwen3_5::dflash2_turn::paged_step_claimed(&mut *self.inner, |inner| {
-            let caches_ref = inner.caches.as_mut().ok_or_else(|| {
-                Error::from_reason("Qwen35PagedDecode::paged_step: caches dropped mid-decode")
-            })?;
-            let adapter = inner.paged_adapter.as_mut().ok_or_else(|| {
-                Error::from_reason(
-                    "Qwen35PagedDecode::paged_step: paged_adapter dropped mid-decode",
+        let sync_marks = !self.marks_synced;
+        let result = crate::models::qwen3_5::dflash2_turn::paged_step_claimed_with_sync(
+            &mut *self.inner,
+            sync_marks,
+            |inner| {
+                let caches_ref = inner.caches.as_mut().ok_or_else(|| {
+                    Error::from_reason("Qwen35PagedDecode::paged_step: caches dropped mid-decode")
+                })?;
+                let adapter = inner.paged_adapter.as_mut().ok_or_else(|| {
+                    Error::from_reason(
+                        "Qwen35PagedDecode::paged_step: paged_adapter dropped mid-decode",
+                    )
+                })?;
+                crate::models::qwen3_5::paged_forward::run_paged_decode_step(
+                    token_id,
+                    &embed,
+                    &mut inner.layers,
+                    caches_ref,
+                    &inner.final_norm,
+                    &inner.lm_head,
+                    &inner.layer_kinds,
+                    adapter,
+                    inner.cached_rope_deltas.unwrap_or(0),
                 )
+            },
+        );
+        if result.is_ok() {
+            self.marks_synced = true;
+        }
+        result
+    }
+
+    fn paged_step_lazy(&mut self, input_ids: &MxArray) -> Result<MxArray> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        PAGED_STEPS.with(|steps| steps.set(steps.get() + 1));
+        self.prev_gdn_handles = None;
+        let _hadamard_scope = crate::quant::prism_hadamard::HadamardDecodeScope::enter(
+            self.inner.prism_hadamard.is_some(),
+        );
+        let embed = self.inner.embedding.clone();
+        let sync_marks = !self.marks_synced;
+        let result = crate::models::qwen3_5::dflash2_turn::paged_step_claimed_with_sync(
+            &mut *self.inner,
+            sync_marks,
+            |inner| {
+                let caches_ref = inner.caches.as_mut().ok_or_else(|| {
+                    Error::from_reason(
+                        "Qwen35PagedDecode::paged_step_lazy: caches dropped mid-decode",
+                    )
+                })?;
+                let adapter = inner.paged_adapter.as_mut().ok_or_else(|| {
+                    Error::from_reason(
+                        "Qwen35PagedDecode::paged_step_lazy: paged_adapter dropped mid-decode",
+                    )
+                })?;
+                crate::models::qwen3_5::paged_forward::run_paged_decode_step_lazy(
+                    input_ids,
+                    &embed,
+                    &mut inner.layers,
+                    caches_ref,
+                    &inner.final_norm,
+                    &inner.lm_head,
+                    &inner.layer_kinds,
+                    adapter,
+                    inner.cached_rope_deltas.unwrap_or(0),
+                )
+            },
+        );
+        match result {
+            Ok((logits, saved_gdn)) => {
+                self.marks_synced = true;
+                self.prev_gdn_handles = Some(saved_gdn);
+                Ok(logits)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn try_paged_step_lazy(&mut self, input_ids: &MxArray) -> Result<Option<MxArray>> {
+        self.prev_gdn_handles = None;
+        let _hadamard_scope = crate::quant::prism_hadamard::HadamardDecodeScope::enter(
+            self.inner.prism_hadamard.is_some(),
+        );
+        let embed = self.inner.embedding.clone();
+        let sync_marks = !self.marks_synced;
+        let result = crate::models::qwen3_5::dflash2_turn::try_paged_step_claimed_with_sync(
+            &mut *self.inner,
+            sync_marks,
+            |inner| {
+                let caches_ref = inner.caches.as_mut().ok_or_else(|| {
+                    Error::from_reason(
+                        "Qwen35PagedDecode::try_paged_step_lazy: caches dropped mid-decode",
+                    )
+                })?;
+                let adapter = inner.paged_adapter.as_mut().ok_or_else(|| {
+                    Error::from_reason(
+                        "Qwen35PagedDecode::try_paged_step_lazy: paged_adapter dropped mid-decode",
+                    )
+                })?;
+                crate::models::qwen3_5::paged_forward::try_run_paged_decode_step_lazy(
+                    input_ids,
+                    &embed,
+                    &mut inner.layers,
+                    caches_ref,
+                    &inner.final_norm,
+                    &inner.lm_head,
+                    &inner.layer_kinds,
+                    adapter,
+                    inner.cached_rope_deltas.unwrap_or(0),
+                )
+            },
+        );
+        match result {
+            Ok(Some((logits, saved_gdn))) => {
+                #[cfg(any(test, feature = "test-hooks"))]
+                PAGED_STEPS.with(|steps| steps.set(steps.get() + 1));
+                self.marks_synced = true;
+                self.prev_gdn_handles = Some(saved_gdn);
+                Ok(Some(logits))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn commit_placeholder(&mut self, token_id: u32) -> Result<()> {
+        // Keep `prev_gdn_handles` intact across `commit_placeholder`:
+        // `run_decode_loop` patches the placeholder BEFORE checking terminal
+        // stop conditions and then invokes `rollback_lazy_step` on terminal
+        // tokens (`commit + rollback` net zero). The next `paged_step_lazy`,
+        // `paged_step`, `rollback_placeholder`, or `Drop` releases the saved
+        // handles.
+        self.inner
+            .paged_adapter
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("commit_placeholder: paged_adapter is None"))?
+            .patch_last_recorded_token(token_id)
+            .map_err(Error::from_reason)
+    }
+
+    fn rollback_placeholder(&mut self) -> Result<()> {
+        let saved_gdn = self.prev_gdn_handles.take().ok_or_else(|| {
+            Error::from_reason("rollback_placeholder: no pending GDN snapshot to restore")
+        })?;
+        let caches_ref =
+            self.inner.caches.as_mut().ok_or_else(|| {
+                Error::from_reason("rollback_placeholder: caches dropped mid-decode")
             })?;
-            crate::models::qwen3_5::paged_forward::run_paged_decode_step(
-                token_id,
-                &embed,
-                &mut inner.layers,
-                caches_ref,
-                &inner.final_norm,
-                &inner.lm_head,
-                &inner.layer_kinds,
-                adapter,
-                inner.cached_rope_deltas.unwrap_or(0),
-            )
-        })
+        crate::models::qwen3_5::paged_forward::restore_gdn_handles(caches_ref, saved_gdn)?;
+        self.inner
+            .paged_adapter
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("rollback_placeholder: paged_adapter is None"))?
+            .rollback_last_tokens(1)
+            .map_err(Error::from_reason)
     }
 }
 
@@ -140,6 +299,43 @@ impl PagedPrefix for Qwen35PrefixState {
 }
 
 impl Qwen35Inner {
+    /// Whether this model's decode logits match the fused Metal AR sampler's
+    /// dtype (`Float32` or `BFloat16`) and vocabulary (`1..=2^24`) contract.
+    ///
+    /// Gates stochastic submit-ahead before step 0 so FP16 or oversized-vocab
+    /// models stay on the serial decode path instead of running a wasted
+    /// speculative forward and hitting `SamplerDeclined`.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn logits_supported_by_metal_ar_sampler(&self) -> bool {
+        self.logits_supported_by_metal_ar_sampler_impl()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn logits_supported_by_metal_ar_sampler(&self) -> bool {
+        self.logits_supported_by_metal_ar_sampler_impl()
+    }
+
+    fn logits_supported_by_metal_ar_sampler_impl(&self) -> bool {
+        if self.config.vocab_size <= 0 || (self.config.vocab_size as u64) > (1u64 << 24) {
+            return false;
+        }
+        let Some(embed_dt) = self.embedding.expected_output_dtype() else {
+            return false;
+        };
+        let Some(norm_dt) = self.final_norm.expected_output_dtype(embed_dt) else {
+            return false;
+        };
+        let logits_dt = match self.lm_head.as_ref() {
+            Some(head) => head.expected_output_dtype(norm_dt),
+            None => self.embedding.expected_linear_output_dtype(norm_dt),
+        };
+        matches!(
+            logits_dt,
+            Some(crate::array::DType::Float32 | crate::array::DType::BFloat16)
+        )
+    }
+
     /// Normalize and install per-sequence explicit structural prefix
     /// breakpoints for `seq_id`, flooring raw offsets to `block_size` and
     /// retaining strictly positive offsets up to `((prompt_tokens - 1) / bs) * bs`.
@@ -222,7 +418,7 @@ impl Qwen35Inner {
             &[]
         };
         let lookup_extra_keys =
-            engine::build_paged_extra_keys(plan.len(), block_size, image_positions);
+            self.build_image_paged_extra_keys(plan.len(), block_size, image_positions);
 
         // Adapter-owned warm/cold lifecycle. The [MLX_TRACE] line below
         // reads the PRE-turn live state, so probe the adapter immutably FIRST
@@ -1179,7 +1375,11 @@ impl PagedBackend for Qwen35Inner {
             self.serial_decode =
                 Some(crate::models::qwen3_5::dflash2_turn::SerialDecode::Autoregressive);
         }
-        Ok(PagedStepper(Qwen35PagedDecode { inner: self }))
+        Ok(PagedStepper(Qwen35PagedDecode {
+            inner: self,
+            marks_synced: false,
+            prev_gdn_handles: None,
+        }))
     }
 
     fn admit_paged_speculative_decode(&mut self, p: &engine::ChatParams) -> Result<bool> {
@@ -1339,15 +1539,17 @@ impl PagedBackend for Qwen35Inner {
         // A DFlash2 turn's lane is released at its end (Splash
         // `Engine::release`): its states are the published ones.
         let dflash2 = self.dflash2.is_some() && self.dflash2_states.turns.contains_key(&seq_id);
+        let image_kv_semantics = self.image_kv_semantics();
         let mut release_pending = false;
         let mut finalize_error = match self.paged_adapter.as_mut() {
             Some(adapter) if reuse_cache && !dflash2 => {
                 let total_for_finalize = adapter.request_tokens().len();
                 let block_size = adapter.block_size();
-                let finalize_extra_keys = engine::build_paged_extra_keys(
+                let finalize_extra_keys = engine::build_paged_extra_keys_with_semantics(
                     total_for_finalize,
                     block_size,
                     &self.cached_paged_image_token_positions,
+                    image_kv_semantics,
                 );
                 adapter
                     .finalize_turn_keep_live_per_block(&finalize_extra_keys, cache_salt)
@@ -1356,10 +1558,11 @@ impl PagedBackend for Qwen35Inner {
             Some(adapter) => {
                 let total_for_finalize = adapter.request_tokens().len();
                 let block_size = adapter.block_size();
-                let finalize_extra_keys = engine::build_paged_extra_keys(
+                let finalize_extra_keys = engine::build_paged_extra_keys_with_semantics(
                     total_for_finalize,
                     block_size,
                     &self.cached_paged_image_token_positions,
+                    image_kv_semantics,
                 );
                 // The release is attempted below, even when registration fails.
                 release_pending = true;
@@ -1627,7 +1830,7 @@ impl Qwen35Inner {
                 .paged_adapter
                 .as_ref()
                 .map_or(1, PagedKVCacheAdapter::block_size);
-            let extra_keys = engine::build_paged_extra_keys(
+            let extra_keys = self.build_image_paged_extra_keys(
                 args.tokens.len(),
                 block_size,
                 &self.cached_paged_image_token_positions,

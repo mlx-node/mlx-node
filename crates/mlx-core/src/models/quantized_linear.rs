@@ -1915,6 +1915,19 @@ impl LinearProj {
         }
     }
 
+    /// Expected output dtype of [`Self::forward`] for `activation_dtype`
+    /// without materializing or dequantizing weights.
+    pub(crate) fn expected_output_dtype(
+        &self,
+        activation_dtype: crate::array::DType,
+    ) -> Option<crate::array::DType> {
+        match self {
+            LinearProj::Standard(l) => l.expected_output_dtype(activation_dtype),
+            LinearProj::Quantized(ql) => ql.expected_output_dtype(activation_dtype),
+            LinearProj::SplashTiled64Q8(_) => Some(activation_dtype),
+        }
+    }
+
     /// Forward pass with fused tanh-GELU epilogue: `gelu_approx(self.forward(x))`.
     ///
     /// On Metal 4 NAX, fuses 1D bias + tanh-GELU directly into the GEMM store for both
@@ -4543,7 +4556,10 @@ impl QuantizedLinear {
             || self.bias.is_some()
             || self.outer_scale.is_some()
             || self.decode_sidecars.is_some()
-            || self.output_layout != QuantizedOutputLayout::Native
+            || !matches!(
+                self.output_layout,
+                QuantizedOutputLayout::Native | QuantizedOutputLayout::QGateBlock
+            )
             || self.hadamard.is_some()
             || self.fp8_dequant_weight.is_some()
             || self.s_w.is_some()
@@ -4569,6 +4585,42 @@ impl QuantizedLinear {
             .max(None, None)?;
         let max_err = diff.item_at_float32(0)?;
         if max_err != 0.0 {
+            return Ok(false);
+        }
+        self.planes = None;
+        self.biases = None;
+        self.q8_scales_f16 = None;
+        self.symmetric_q8 = true;
+        self.invalidate_lane_tier_cache();
+        Ok(true)
+    }
+
+    /// Compact a projection already declared exact symmetric Q8_0
+    /// (`self.q8_symmetric_128 == true`, `mode == "affine"`, `bits == 8`,
+    /// `group_size == 32`, native Float16 `scales`, `bias.is_none()`) by
+    /// dropping `biases` completely with ZERO GPU evaluation and ZERO
+    /// materialization of any lazy `.biases` graph node.
+    pub fn compact_declared_symmetric_q8_f16(&mut self) -> Result<bool> {
+        if self.symmetric_q8 {
+            return Ok(true);
+        }
+        if !self.q8_symmetric_128
+            || self.mode != DEFAULT_QUANT_MODE
+            || self.bits != 8
+            || self.group_size != 32
+            || self.bias.is_some()
+            || self.outer_scale.is_some()
+            || self.decode_sidecars.is_some()
+            || self.hadamard.is_some()
+            || self.fp8_dequant_weight.is_some()
+            || self.s_w.is_some()
+            || !matches!(
+                self.output_layout,
+                QuantizedOutputLayout::Native | QuantizedOutputLayout::QGateBlock
+            )
+            || self.scales.dtype()? != crate::array::DType::Float16
+            || self.weight.dtype()? != crate::array::DType::Uint32
+        {
             return Ok(false);
         }
         self.planes = None;
@@ -5941,10 +5993,15 @@ impl QuantizedLinear {
 
         let weight_shape = self.weight.shape()?.to_vec();
         let scales_shape = self.scales.shape()?.to_vec();
-        let Some(quant_biases) = self.biases.as_ref() else {
+        let symmetric_q8_no_biases = self.biases.is_none() && self.symmetric_q8;
+        if self.biases.is_none() && !symmetric_q8_no_biases {
             return Ok(false);
-        };
-        let quant_biases_shape = quant_biases.shape()?.to_vec();
+        }
+        let quant_biases_shape = self
+            .biases
+            .as_ref()
+            .map(|b| b.shape().map(|s| s.to_vec()))
+            .transpose()?;
         let expected_rows = i64::from(num_heads)
             .checked_mul(i64::from(head_dim))
             .and_then(|value| value.checked_mul(2))
@@ -5953,11 +6010,14 @@ impl QuantizedLinear {
             Some(bias) => bias.shape()?.to_vec() == [expected_rows],
             None => true,
         };
+        let quant_biases_compatible = match quant_biases_shape.as_ref() {
+            Some(shape) => shape.len() == 2 && shape[0] == expected_rows,
+            None => symmetric_q8_no_biases,
+        };
         if weight_shape.len() != 2
             || (!self.q4k_uniform && (scales_shape.len() != 2 || scales_shape[0] != expected_rows))
-            || quant_biases_shape.len() != 2
             || weight_shape[0] != expected_rows
-            || quant_biases_shape[0] != expected_rows
+            || !quant_biases_compatible
             || !additive_bias_compatible
         {
             return Ok(false);
@@ -5971,7 +6031,11 @@ impl QuantizedLinear {
         } else {
             self.scales.take(&indices, 0)?
         };
-        let quant_biases = quant_biases.take(&indices, 0)?;
+        let quant_biases = self
+            .biases
+            .as_ref()
+            .map(|qb| qb.take(&indices, 0))
+            .transpose()?;
         let bias = self
             .bias
             .as_ref()
@@ -5983,7 +6047,10 @@ impl QuantizedLinear {
             .map(|s| s.take(&indices, 0))
             .transpose()?;
 
-        let mut arrays = vec![&weight, &scales, &quant_biases];
+        let mut arrays = vec![&weight, &scales];
+        if let Some(qb) = quant_biases.as_ref() {
+            arrays.push(qb);
+        }
         if let Some(bias) = bias.as_ref() {
             arrays.push(bias);
         }
@@ -5994,10 +6061,11 @@ impl QuantizedLinear {
 
         self.weight = weight;
         self.scales = scales;
-        self.biases = Some(quant_biases);
+        self.biases = quant_biases;
         self.bias = bias;
         self.q8_scales_f16 = q8_scales_f16;
         self.output_layout = QuantizedOutputLayout::QGateBlock;
+        self.clear_cuda_dense_prefill();
         self.planes = None;
         self.invalidate_lane_tier_cache();
         Ok(true)
@@ -6734,30 +6802,39 @@ impl QuantizedLinear {
         Ok(Some(MxArray::from_handle(raw, "mixed affine qmv")?))
     }
 
-    /// Metal NAX BF16-I/O matmul for exact symmetric Q8_0 (`mode == "affine"`,
+    /// Metal BF16-I/O matmul for exact symmetric Q8_0 (`mode == "affine"`,
     /// `bits == 8`, `group_size == 32`, `biases == -128 * scales`): runs
-    /// `mlx_inkling2_q8_sym_matmul_bf16` (`inkling2_q8_sym_matmul_nax_m8_bf16`
-    /// / `inkling2_q8_sym_matmul_nax_m8_n32_bf16` for `1 <= M <= 8`,
-    /// `inkling2_q8_sym_matmul_nax_bf16` for `9 <= M <= 16384`) directly on
-    /// BF16 input/output with native FP16 scales in FP32 accumulation.
+    /// `mlx_inkling2_q8_sym_matmul_bf16` directly on BF16 input with native
+    /// FP16 scales in exact FP32 accumulation (NAX `1..=16384` on Apple10+,
+    /// non-NAX SIMD `1..=32` on M1–M4).
     ///
     /// - Compacted `self.symmetric_q8` (`biases == None`, native Float16 scales,
-    ///   e.g. DFlash2 Q8_0 draft & Inkling-2-Mini): enabled for `1 <= M <= 16384`
-    ///   so 1-lane draft (`M = 8`) and small context commits (`M = 1..=8`) hit
-    ///   the NAX `m8` kernels directly instead of synthesizing temporary
-    ///   `scales * -128.0` biases and casting BF16/F16 <-> F32 per call.
+    ///   e.g. Qwen3.5 Metal GGUF, DFlash2 Q8_0 draft & Inkling-2-Mini): enabled
+    ///   for `1 <= M <= max_rows` on BOTH `forward` (`round_affine_to_act = true`)
+    ///   and `forward_keep_f32` / `forward_logits_keep_f32` (`round_affine_to_act
+    ///   = false`, emitting FP32 directly via `output_f32 = true`) without
+    ///   synthesizing temporary `scales * -128.0` biases or casting sidecars.
     /// - Promoted `self.q8_symmetric_128` (`biases == Some(F32)` with retained
-    ///   `q8_scales_f16`, e.g. Qwen3.5 GGUF): stays at `9 <= M <= 16384` so
-    ///   `M = 1..=8` decode/verify (`mixed_projection_forward` /
-    ///   `affine_bf16_matmul_few`) stays untouched.
+    ///   `q8_scales_f16`): stays at `9 <= M <= max_rows` for `round_affine_to_act
+    ///   = true` so `M = 1..=8` decode/verify and promoted-F32 `forward_keep_f32`
+    ///   stay untouched.
+    /// - On non-NAX Macs (`!is_nax`) with `rows > 32`, falls through to the exact
+    ///   FP32-sidecar MLX fallback rather than `mlx_qwen_image_21_q8_gemm_simd`
+    ///   because `q8_simd_dequant_store16` truncates dequantized Q8_0 weights to
+    ///   7-bit-mantissa `bfloat` before MMA (~1.5% relative error vs FP32 parity).
     #[cfg(target_os = "macos")]
-    fn try_metal_sym_q8_bf16_prefill(&self, x: &MxArray) -> Result<Option<MxArray>> {
+    fn try_metal_sym_q8_bf16_prefill(
+        &self,
+        x: &MxArray,
+        round_affine_to_act: bool,
+    ) -> Result<Option<MxArray>> {
         use crate::array::DType;
         if crate::accelerator::cuda_ops_available()
             || self.mode != DEFAULT_QUANT_MODE
             || self.bits != 8
             || self.group_size != 32
             || !(self.q8_symmetric_128 || self.symmetric_q8)
+            || (!round_affine_to_act && !self.symmetric_q8)
             || self.outer_scale.is_some()
             || self.hadamard.is_some()
             || self.decode_sidecars.is_some()
@@ -6785,12 +6862,14 @@ impl QuantizedLinear {
         if k <= 0 || k % 32 != 0 {
             return Ok(None);
         }
-        let rows = x.size()? as i64 / k;
-        let min_rows = if self.symmetric_q8 { 1 } else { 9 };
-        if !(min_rows..=16384).contains(&rows) {
+        if !unsafe { sys::mlx_metal_is_available() && sys::mlx_default_device() == 1 } {
             return Ok(None);
         }
-        if !unsafe { sys::mlx_metal_is_available() && sys::mlx_metal_is_nax_available() } {
+        let rows = x.size()? as i64 / k;
+        let is_nax = unsafe { sys::mlx_metal_is_nax_available() };
+        let max_rows = if is_nax { 16384 } else { 32 };
+        let min_rows = if self.symmetric_q8 { 1 } else { 9 };
+        if !(min_rows..=max_rows).contains(&rows) {
             return Ok(None);
         }
         let x_2d = if shape.len() == 2 {
@@ -6798,12 +6877,13 @@ impl QuantizedLinear {
         } else {
             x.reshape(&[rows, k])?
         };
+        let output_f32 = !round_affine_to_act || self.bias.is_some();
         let raw = unsafe {
             sys::mlx_inkling2_q8_sym_matmul_bf16(
                 x_2d.handle.0,
                 self.weight.handle.0,
                 scales_f16.handle.0,
-                self.bias.is_some(),
+                output_f32,
             )
         };
         if raw.is_null() {
@@ -6826,7 +6906,10 @@ impl QuantizedLinear {
                 b_f32 = b.astype(DType::Float32)?;
                 &b_f32
             };
-            out = out.add(bias)?.astype(DType::BFloat16)?;
+            out = out.add(bias)?;
+            if round_affine_to_act {
+                out = out.astype(DType::BFloat16)?;
+            }
         }
         Ok(Some(out))
     }
@@ -7190,6 +7273,31 @@ impl QuantizedLinear {
         self.forward_with_rounding(x, !self.preserve_promoted_dtype)
     }
 
+    /// Expected output dtype of [`Self::forward`] for `activation_dtype`
+    /// without materializing or dequantizing weights.
+    pub(crate) fn expected_output_dtype(
+        &self,
+        activation_dtype: crate::array::DType,
+    ) -> Option<crate::array::DType> {
+        use crate::array::DType;
+        if !self.preserve_promoted_dtype {
+            return Some(activation_dtype);
+        }
+        let mut out = match self.scales.dtype().ok()? {
+            dt @ (DType::Float16 | DType::BFloat16 | DType::Float32) => {
+                activation_dtype.promote_float(dt)?
+            }
+            _ => activation_dtype,
+        };
+        if self.outer_scale.is_some() {
+            out = DType::Float32;
+        }
+        if let Some(ref b) = self.bias {
+            out = out.promote_float(b.dtype().ok()?)?;
+        }
+        Some(out)
+    }
+
     /// Forward pass with fused 1D bias + tanh-GELU epilogue (`gelu_approx(self.forward(x))`).
     ///
     /// On Metal 4 NAX with `M >= 65` and a 1D BF16 linear `bias` on a supported Tiled64 K-quant
@@ -7543,11 +7651,12 @@ impl QuantizedLinear {
             }
         }
 
-        // Metal NAX symmetric Q8_0 prefill (`9 <= M <= 2048`): BF16 input/output
-        // with native Float16 scales, avoiding `AsType(BF16->F32->BF16)` and the
-        // non-NAX `split_k=2` fallback on narrow projections (`in_proj_ba`, N=96).
+        // Metal symmetric Q8_0 matmul (`M = 1..=16384` NAX, `M = 1..=32` non-NAX):
+        // BF16 input with native Float16 scales, emitting BF16 (`forward`) or
+        // Float32 directly (`forward_keep_f32` / `forward_logits_keep_f32`),
+        // avoiding `AsType(BF16->F32->BF16)` and sidecar promotion/synthesis.
         #[cfg(target_os = "macos")]
-        if round_affine_to_act && let Some(output) = self.try_metal_sym_q8_bf16_prefill(x)? {
+        if let Some(output) = self.try_metal_sym_q8_bf16_prefill(x, round_affine_to_act)? {
             return Ok(output);
         }
 
@@ -7847,15 +7956,21 @@ impl QuantizedLinear {
             }
         };
 
-        let syn_biases = if self.biases.is_none() && self.symmetric_q8 {
-            Some(
-                self.scales
-                    .mul_scalar(-128.0)?
-                    .astype(self.scales.dtype()?)?,
-            )
+        // Promote Float16 scales to Float32 before synthesizing `-128.0 * scales`
+        // so large scales (> 511.75) never overflow Float16 to `-inf` (mirrors
+        // `dequantize_current_weight_inner` and `Embedding::as_linear`).
+        let (syn_scales, syn_biases) = if self.biases.is_none() && self.symmetric_q8 {
+            let s_f32 = if self.scales.dtype()? == crate::array::DType::Float32 {
+                self.scales.clone()
+            } else {
+                self.scales.astype(crate::array::DType::Float32)?
+            };
+            let b_f32 = s_f32.mul_scalar(-128.0)?;
+            (Some(s_f32), Some(b_f32))
         } else {
-            None
+            (None, None)
         };
+        let scales_ptr = syn_scales.as_ref().unwrap_or(&self.scales).handle.0;
         let biases_ptr = self
             .biases
             .as_ref()
@@ -7881,7 +7996,7 @@ impl QuantizedLinear {
             sys::mlx_quantized_matmul(
                 x_qmm.handle.0,
                 self.weight.handle.0,
-                self.scales.handle.0,
+                scales_ptr,
                 biases_ptr,
                 true, // transpose
                 self.group_size,
@@ -8068,6 +8183,7 @@ impl QuantizedLinear {
         self.reset_nvfp4_cuda_cache();
         self.planes = None;
         self.q4k_uniform = false;
+        self.symmetric_q8 = false;
         self.q8_symmetric_128 = false;
         self.q8_scales_f16 = None;
         if self.mode == FP8_E4M3_MODE {
@@ -8850,8 +8966,18 @@ impl QuantizedLinear {
             (weight, scales, biases, mode)
         } else {
             let weight = self.weight.take(&ids, 0)?;
-            let scales = self.scales.take(&ids, 0)?;
-            let biases = self.biases.as_ref().map(|b| b.take(&ids, 0)).transpose()?;
+            let (scales, biases) = if self.biases.is_none() && self.symmetric_q8 {
+                let s_f32 = self
+                    .scales
+                    .take(&ids, 0)?
+                    .astype(crate::array::DType::Float32)?;
+                let b_f32 = s_f32.mul_scalar(-128.0)?;
+                (s_f32, Some(b_f32))
+            } else {
+                let scales = self.scales.take(&ids, 0)?;
+                let biases = self.biases.as_ref().map(|b| b.take(&ids, 0)).transpose()?;
+                (scales, biases)
+            };
             (weight, scales, biases, base_mode.to_string())
         };
         let biases_ptr = biases.as_ref().map_or(std::ptr::null_mut(), |b| b.handle.0);

@@ -106,6 +106,103 @@ pub(crate) fn apply_suppressed_open_token(
     }
 }
 
+/// GPU-resident presence-penalty bitset (`Uint32 [ceil(vocab / 32)]`, ~19–31 KiB).
+///
+/// Tracks generated token IDs directly on GPU so fused Metal AR sampling can
+/// apply `presence_penalty` inline while scanning logits — eliminating per-token
+/// CPU sort/dedup, H2D index uploads, and full-vocabulary logits copies.
+///
+/// Updates run on GPU via the 1-thread `PresenceBitmapMark` Metal primitive and
+/// thread the returned `MxArray` forward through MLX's dependency graph:
+/// - When no other live handle, unevaluated sibling node, or in-flight command
+///   buffer retains the previous bitmap buffer (`is_donatable()`), the primitive
+///   aliases it in-place (`copy_shared_buffer`, 0 bytes allocated/copied) on the
+///   Metal FIFO stream.
+/// - Otherwise it transparently performs a ~31 KiB GPU copy-on-write before
+///   setting the bit, guaranteeing zero data races even under async pipelining
+///   or un-evaluated lazy graphs.
+pub struct PresenceBitmap {
+    bitmap: MxArray,
+    vocab_size: usize,
+}
+
+impl PresenceBitmap {
+    /// Allocate an all-zero GPU presence bitmap for `vocab_size` tokens.
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    pub fn new(vocab_size: usize) -> Result<Self> {
+        Self::from_tokens(vocab_size, &[])
+    }
+
+    /// Allocate a GPU presence bitmap pre-populated with `tokens` (ignoring IDs
+    /// outside `0..vocab_size`).
+    pub fn from_tokens(vocab_size: usize, tokens: &[u32]) -> Result<Self> {
+        let words = vocab_size.div_ceil(32);
+        let mut host = vec![0u32; words];
+        for &token_id in tokens {
+            let idx = token_id as usize;
+            if idx < vocab_size {
+                host[idx >> 5] |= 1u32 << (idx & 31);
+            }
+        }
+        let bitmap = MxArray::from_uint32(&host, &[words as i64])?;
+        Ok(Self { bitmap, vocab_size })
+    }
+
+    /// Vocabulary size covered by this bitmap.
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    #[inline]
+    pub fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    /// Underlying `Uint32 [ceil(vocab / 32)]` GPU array.
+    #[inline]
+    pub fn as_array(&self) -> &MxArray {
+        &self.bitmap
+    }
+
+    /// Mark `token_id` as present on GPU via the 1-thread `PresenceBitmapMark`
+    /// Metal primitive, threading the returned `MxArray` forward through MLX's
+    /// dependency graph. Out-of-range IDs (`>= vocab_size`) are ignored.
+    pub fn mark_token(&mut self, token_id: u32) -> Result<()> {
+        if (token_id as usize) >= self.vocab_size {
+            return Ok(());
+        }
+        let handle = unsafe { mlx_sys::mlx_presence_bitmap_mark(self.bitmap.handle.0, token_id) };
+        if handle.is_null() {
+            return Err(Error::new(
+                Status::GenericFailure,
+                "mlx_presence_bitmap_mark failed (Metal unavailable or invalid bitmap)",
+            ));
+        }
+        self.bitmap = MxArray::from_handle(handle, "presence_bitmap_mark")?;
+        Ok(())
+    }
+}
+
+/// Fused zero-sort Metal AR sampling with GPU-resident [`PresenceBitmap`],
+/// optional 1-element GPU `pending_token`, and optional `suppressed_token`.
+///
+/// Returns `Ok(None)` when unsupported so the caller falls back cleanly to
+/// `apply_all_penalties_with_prompt_len` + `apply_suppressed_open_token` + `sample`.
+pub fn try_sample_with_presence_bitmap(
+    logits: &MxArray,
+    bitmap: &PresenceBitmap,
+    pending_token: Option<&MxArray>,
+    presence_penalty: f64,
+    suppressed_token: Option<u32>,
+    config: Option<crate::sampling::SamplingConfig>,
+) -> Result<Option<MxArray>> {
+    crate::sampling::try_metal_sample_with_presence(
+        logits,
+        Some(bitmap.as_array()),
+        pending_token,
+        presence_penalty,
+        suppressed_token,
+        config,
+    )
+}
+
 /// The longest cycle the guard looks for, in tokens.
 const CYCLE_MAX_PERIOD: usize = 2048;
 /// Copies of a cycle, in a row, that make a hit.

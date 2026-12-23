@@ -697,6 +697,9 @@ mod rope_plan_vis {
     pub struct ImageRopePlan {
         /// `[run_start, run_end)` token span in `expanded_tokens` for each image.
         pub image_spans: Vec<(usize, usize)>,
+        /// Header-probed `[t, h, w]` vision grid for each image, aligned 1:1
+        /// with `image_spans`.
+        pub(crate) image_grids: Vec<[i32; 3]>,
         /// Global M-RoPE delta (`max_position + 1 - seq_len`), bit-identical to
         /// [`super::get_rope_index`].
         pub rope_deltas: i64,
@@ -866,6 +869,7 @@ fn plan_rope_index_from_grids_impl(
         let rope_deltas = max_position + 1 - seq_len as i64;
         return Ok(ImageRopePlan {
             image_spans: Vec::new(),
+            image_grids: Vec::new(),
             rope_deltas,
             per_image_offsets: Vec::new(),
             seq_len,
@@ -980,6 +984,7 @@ fn plan_rope_index_from_grids_impl(
 
     Ok(ImageRopePlan {
         image_spans,
+        image_grids: grids.to_vec(),
         rope_deltas,
         per_image_offsets,
         seq_len,
@@ -1025,74 +1030,216 @@ fn merge_input_ids_with_image_features_impl(
     input_ids: &MxArray,
 ) -> Result<MxArray> {
     let input_shape = input_ids.shape()?;
+    if input_shape.len() != 2 {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+                "input_ids must have shape [batch, seq_len], got {:?}",
+                input_shape.as_ref()
+            ),
+        ));
+    }
     let batch_size = input_shape[0];
-
-    let image_token = MxArray::scalar_int(image_token_id)?;
-    let image_positions = input_ids.equal(&image_token)?;
+    let seq_len = input_shape[1];
+    let total_tokens = batch_size
+        .checked_mul(seq_len)
+        .ok_or_else(|| Error::from_reason("input_ids element count overflow"))?;
     let inputs_embeds_shape = inputs_embeds.shape()?;
+    if inputs_embeds_shape.len() != 3 {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+                "inputs_embeds must have shape [batch, seq_len, hidden], got {:?}",
+                inputs_embeds_shape.as_ref()
+            ),
+        ));
+    }
     let hidden_dim = inputs_embeds_shape[2];
 
-    let mut batch_outputs: Vec<MxArray> = Vec::new();
-    let mut feature_start_idx = 0i64;
+    if total_tokens == 0 || image_features.shape_at(0)? == 0 {
+        return Ok(inputs_embeds.clone());
+    }
 
-    for batch_idx in 0..batch_size {
-        let batch_mask = image_positions.slice_axis(0, batch_idx, batch_idx + 1)?;
-        let batch_mask = batch_mask.squeeze(Some(&[0]))?;
+    // Flatten `[B, T]` -> `[B * T]` so a single lazy `cumsum` assigns global
+    // image-feature indices `0..N_0`, `N_0..N_0+N_1`, ... across all rows
+    // without any blocking `mask_sum.to_int32()` GPU->CPU sync.
+    let image_token = MxArray::scalar_int(image_token_id)?;
+    let flat_mask = input_ids.equal(&image_token)?.reshape(&[total_tokens])?;
 
-        let mask_sum = batch_mask.sum(None, None)?;
-        let num_positions = mask_sum.to_int32()?[0] as i64;
+    let mask_int = flat_mask.astype(crate::array::DType::Int32)?;
+    let cumsum = mask_int.cumsum(0)?;
 
-        if num_positions > 0 {
-            let batch_features = image_features.slice_axis(
-                0,
-                feature_start_idx,
-                feature_start_idx + num_positions,
-            )?;
+    let ones = MxArray::scalar_int(1)?;
+    let feature_indices = cumsum.sub(&ones)?;
+    let zeros = MxArray::zeros(&[total_tokens], Some(crate::array::DType::Int32))?;
+    let feature_indices = flat_mask.where_(&feature_indices, &zeros)?;
 
-            let batch_embeds = inputs_embeds.slice_axis(0, batch_idx, batch_idx + 1)?;
-            let batch_embeds = batch_embeds.squeeze(Some(&[0]))?;
+    let gathered_features = image_features.take(&feature_indices, 0)?;
 
-            let mask_int = batch_mask.astype(crate::array::DType::Int32)?;
-            let cumsum = mask_int.cumsum(0)?;
+    let flat_embeds = inputs_embeds.reshape(&[total_tokens, hidden_dim])?;
+    let mask_expanded = flat_mask.reshape(&[total_tokens, 1])?;
+    let mask_expanded = MxArray::broadcast_to(&mask_expanded, &[total_tokens, hidden_dim])?;
 
-            let ones = MxArray::scalar_int(1)?;
-            let feature_indices = cumsum.sub(&ones)?;
-            let zeros =
-                MxArray::zeros(&feature_indices.shape()?, Some(crate::array::DType::Int32))?;
-            let feature_indices = batch_mask.where_(&feature_indices, &zeros)?;
+    let flat_output = mask_expanded.where_(&gathered_features, &flat_embeds)?;
+    flat_output.reshape(&[batch_size, seq_len, hidden_dim])
+}
 
-            let gathered_features = batch_features.take(&feature_indices, 0)?;
+/// Planned contiguous text and image runs for a single-sequence prompt
+/// (`[1, tokens.len(), hidden_dim]`), computed purely on CPU.
+pub(crate) struct PromptSplicePlan {
+    /// Non-image tokens in appearance order (`tokens` with `image_token_id` removed).
+    pub(crate) text_tokens: Vec<u32>,
+    /// Contiguous text and image segments covering `tokens` in order.
+    pub(crate) segments: Vec<PromptSpliceSegment>,
+    /// Total count of `image_token_id` placeholders in `tokens`.
+    pub(crate) image_token_count: usize,
+}
 
-            let mask_expanded = batch_mask.reshape(&[-1, 1])?;
-            let mask_expanded =
-                MxArray::broadcast_to(&mask_expanded, &[batch_mask.shape()?[0], hidden_dim])?;
+#[derive(Clone, Copy)]
+pub(crate) enum PromptSpliceSegment {
+    Text { start: usize, len: usize },
+    Image { start: usize, len: usize },
+}
 
-            let batch_output = mask_expanded.where_(&gathered_features, &batch_embeds)?;
-            batch_outputs.push(batch_output);
-            feature_start_idx += num_positions;
+/// Partition a single-sequence token slice into contiguous text and image runs
+/// on CPU so callers can embed only text tokens and splice vision features
+/// without allocating dummy placeholder embeddings or synchronizing GPU->CPU.
+pub(crate) fn plan_prompt_splice(tokens: &[u32], image_token_id: i32) -> Result<PromptSplicePlan> {
+    let image_token = u32::try_from(image_token_id).map_err(|_| {
+        Error::new(
+            Status::InvalidArg,
+            format!("image_token_id must be non-negative, got {image_token_id}"),
+        )
+    })?;
+    let mut text_tokens = Vec::new();
+    let mut segments = Vec::new();
+    let mut image_token_count = 0usize;
+
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i] == image_token {
+            let img_start = image_token_count;
+            let run_start = i;
+            while i < tokens.len() && tokens[i] == image_token {
+                i += 1;
+            }
+            let len = i - run_start;
+            image_token_count += len;
+            segments.push(PromptSpliceSegment::Image {
+                start: img_start,
+                len,
+            });
         } else {
-            let batch_embeds = inputs_embeds.slice_axis(0, batch_idx, batch_idx + 1)?;
-            batch_outputs.push(batch_embeds.squeeze(Some(&[0]))?);
+            let txt_start = text_tokens.len();
+            let run_start = i;
+            while i < tokens.len() && tokens[i] != image_token {
+                text_tokens.push(tokens[i]);
+                i += 1;
+            }
+            let len = i - run_start;
+            segments.push(PromptSpliceSegment::Text {
+                start: txt_start,
+                len,
+            });
         }
     }
 
-    let refs: Vec<&MxArray> = batch_outputs.iter().collect();
-    MxArray::stack(refs, Some(0))
+    Ok(PromptSplicePlan {
+        text_tokens,
+        segments,
+        image_token_count,
+    })
 }
 
-/// Probe `(width, height)` from image headers alone under strict format and
-/// allocation bounds:
+/// Splice `[1, text_len, H]` text embeddings and `[image_len, H]` vision
+/// features into `[1, text_len + image_len, H]` according to `plan`, with zero
+/// GPU->CPU syncs and CPU-side placeholder count validation.
+pub(crate) fn splice_planned_embeddings(
+    plan: &PromptSplicePlan,
+    text_embeds: Option<&MxArray>,
+    image_features: &MxArray,
+) -> Result<MxArray> {
+    let actual_features = usize::try_from(image_features.shape_at(0)?)
+        .map_err(|_| Error::from_reason("image_features has a negative row count"))?;
+    if actual_features != plan.image_token_count {
+        return Err(Error::from_reason(format!(
+            "Image feature count mismatch: prompt has {} image placeholder tokens but vision encoder produced {} features",
+            plan.image_token_count, actual_features
+        )));
+    }
+    if plan.segments.is_empty() {
+        return text_embeds
+            .cloned()
+            .ok_or_else(|| Error::from_reason("empty prompt splice missing text_embeds"));
+    }
+
+    let total_text = plan.text_tokens.len();
+    let total_img = plan.image_token_count;
+    let mut pieces: Vec<MxArray> = Vec::with_capacity(plan.segments.len());
+    for &seg in &plan.segments {
+        match seg {
+            PromptSpliceSegment::Text { start, len } => {
+                let te = text_embeds.ok_or_else(|| {
+                    Error::from_reason("prompt splice requires text_embeds for text segment")
+                })?;
+                if start == 0 && len == total_text {
+                    pieces.push(te.clone());
+                } else {
+                    pieces.push(te.slice_axis(1, start as i64, (start + len) as i64)?);
+                }
+            }
+            PromptSpliceSegment::Image { start, len } => {
+                let slice = if start == 0 && len == total_img {
+                    image_features.clone()
+                } else {
+                    image_features.slice_axis(0, start as i64, (start + len) as i64)?
+                };
+                pieces.push(slice.expand_dims(0)?);
+            }
+        }
+    }
+
+    if pieces.len() == 1 {
+        return Ok(pieces.remove(0));
+    }
+
+    // Fold in bounded chunks so pathological alternating patterns stay well
+    // within MLX concatenate arity while normal 1..=31-image prompts complete
+    // in a single concatenate_many call.
+    const MAX_CONCAT_ARITY: usize = 64;
+    while pieces.len() > 1 {
+        let mut next = Vec::with_capacity(pieces.len().div_ceil(MAX_CONCAT_ARITY));
+        for chunk in pieces.chunks(MAX_CONCAT_ARITY) {
+            if chunk.len() == 1 {
+                next.push(chunk[0].clone());
+            } else {
+                let refs: Vec<&MxArray> = chunk.iter().collect();
+                next.push(MxArray::concatenate_many(refs, Some(1))?);
+            }
+        }
+        pieces = next;
+    }
+    Ok(pieces.remove(0))
+}
+
+/// Probe `(width, height, max_decoded_bpp)` from image headers alone under
+/// strict format and allocation bounds:
 /// - Accepts only `{JPEG, PNG, GIF, WebP}`.
 /// - Parses PNG `IHDR` directly from the first 33 bytes so `iCCP`/`zTXt`/`iTXt`
-///   metadata chunks are never decompressed on the header-probing path.
-/// - Bounds JPEG/GIF/WebP header inspection to a 1 MiB `image::Limits` cap.
-fn probe_header_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+///   metadata chunks are never decompressed on the header-probing path, and
+///   derives an upper bound on decoded bytes per pixel (`4` for 8-bit or 16-bit
+///   grayscale/gray-alpha PNGs, `8` for 16-bit RGB/RGBA or unexpected >8-bit
+///   PNGs to cover `Rgb16`, `Rgb16+tRNS -> Rgba16`, and `Rgba16` without
+///   scanning past `IHDR`).
+/// - Bounds JPEG/GIF/WebP header inspection to a 1 MiB `image::Limits` cap
+///   (`max_decoded_bpp = 4`).
+pub(super) fn probe_header_dimensions_and_max_bpp(bytes: &[u8]) -> Result<(u32, u32, u64)> {
     const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     const HEADER_PROBE_MAX_ALLOC: u64 = 1 << 20;
 
     let format = image::guess_format(&bytes[..bytes.len().min(64)])
         .map_err(|_| crate::vision::validate::image_processing_error("unsupported image format"))?;
-    let (w, h) = match format {
+    let (w, h, max_bpp) = match format {
         image::ImageFormat::Png => {
             if bytes.len() < 33
                 || bytes[..8] != PNG_SIGNATURE
@@ -1110,16 +1257,24 @@ fn probe_header_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
                     "invalid PNG dimensions",
                 ));
             }
-            (w, h)
+            let bit_depth = bytes[24];
+            let color_type = bytes[25];
+            let max_bpp = if bit_depth <= 8 || (bit_depth == 16 && matches!(color_type, 0 | 4)) {
+                4
+            } else {
+                8
+            };
+            (w, h, max_bpp)
         }
         image::ImageFormat::Jpeg | image::ImageFormat::Gif | image::ImageFormat::WebP => {
             let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
             let mut limits = image::Limits::default();
             limits.max_alloc = Some(HEADER_PROBE_MAX_ALLOC);
             reader.limits(limits);
-            reader
+            let (w, h) = reader
                 .into_dimensions()
-                .map_err(crate::vision::validate::image_processing_error)?
+                .map_err(crate::vision::validate::image_processing_error)?;
+            (w, h, 4)
         }
         _ => {
             return Err(crate::vision::validate::image_processing_error(
@@ -1132,6 +1287,13 @@ fn probe_header_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
             "image has zero dimensions",
         ));
     }
+    Ok((w, h, max_bpp))
+}
+
+/// Probe `(width, height)` from image headers alone under strict format and
+/// allocation bounds.
+pub(super) fn probe_header_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+    let (w, h, _) = probe_header_dimensions_and_max_bpp(bytes)?;
     Ok((w, h))
 }
 

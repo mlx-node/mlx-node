@@ -1,12 +1,17 @@
 mod image_cache_identity_tests {
     use mlx_core::engine::cache::{
-        IMAGE_BLOCK_EXTRA_KEYS_FORMAT_V1, IMAGE_KV_PREPROCESSING_SEMANTICS_V1, ImageCacheDigest,
-        build_paged_extra_keys, collapse_cached_media_placeholder_runs, combine_image_hashes,
-        compute_image_cache_key, compute_image_cache_keys, map_expanded_image_token_positions,
-        resolve_vlm_paged_prefix, vlm_prefix_requires_cold_restart,
+        IMAGE_BLOCK_EXTRA_KEYS_FORMAT_V1, IMAGE_KV_PREPROCESSING_SEMANTICS_METAL_BF16_V1,
+        IMAGE_KV_PREPROCESSING_SEMANTICS_V1, ImageCacheDigest, build_paged_extra_keys,
+        build_paged_extra_keys_with_semantics, collapse_cached_media_placeholder_runs,
+        combine_image_hashes, compute_image_cache_key, compute_image_cache_keys,
+        map_expanded_image_token_positions, resolve_vlm_paged_prefix,
+        vlm_prefix_requires_cold_restart,
     };
+    use mlx_core::models::qwen3_5::dflash2_state::migrate::{Fingerprints, plan_state};
     use mlx_core::transformer::paged_kv_cache_adapter::{PagedTurnPlan, PagedTurnPlanReason};
-    use mlx_paged_attn::{ColdCacheFingerprint, ColdCacheKey, ColdGroup};
+    use mlx_paged_attn::{
+        BlockAllocator, ColdCacheFingerprint, ColdCacheKey, ColdGroup, ColdStateLabel,
+    };
 
     const IMAGE_TOKEN_ID: u32 = 248_056;
 
@@ -342,6 +347,224 @@ mod image_cache_identity_tests {
             cold_key(&[]),
             "text-only ColdCacheKey derivation must remain byte-identical",
         );
+    }
+
+    #[test]
+    fn metal_bf16_semantics_isolates_image_blocks_without_perturbing_text_blocks() {
+        let block_size = 16u32;
+        let (_, digests) = compute_image_cache_keys(&[&[9, 8, 7, 6][..]]);
+
+        // 32 tokens: block 0 (tokens 0..16) is pure text pre-image; block 1
+        // (tokens 16..32) contains an image placeholder at index 18.
+        let mut mm_tokens: Vec<u32> = (100..132).collect();
+        mm_tokens[18] = IMAGE_TOKEN_ID;
+        let mm_positions =
+            map_expanded_image_token_positions(&mm_tokens, IMAGE_TOKEN_ID, &[1], &digests).unwrap();
+
+        let fp32_keys = build_paged_extra_keys_with_semantics(
+            mm_tokens.len(),
+            block_size,
+            &mm_positions,
+            IMAGE_KV_PREPROCESSING_SEMANTICS_V1,
+        );
+        let bf16_keys = build_paged_extra_keys_with_semantics(
+            mm_tokens.len(),
+            block_size,
+            &mm_positions,
+            IMAGE_KV_PREPROCESSING_SEMANTICS_METAL_BF16_V1,
+        );
+        assert_eq!(
+            fp32_keys,
+            build_paged_extra_keys(mm_tokens.len(), block_size, &mm_positions),
+            "default build_paged_extra_keys must stamp IMAGE_KV_PREPROCESSING_SEMANTICS_V1"
+        );
+
+        // Pre-image pure-text block 0 emits empty extra keys under both
+        // semantics markers (zero pure-text SSD cache invalidation).
+        assert!(fp32_keys[0].is_empty());
+        assert!(bf16_keys[0].is_empty());
+
+        // Image-bearing block 1 keeps the exact 2-word header layout with
+        // disjoint semantics markers.
+        assert_eq!(
+            &fp32_keys[1][..2],
+            &[
+                IMAGE_BLOCK_EXTRA_KEYS_FORMAT_V1,
+                IMAGE_KV_PREPROCESSING_SEMANTICS_V1,
+            ]
+        );
+        assert_eq!(
+            &bf16_keys[1][..2],
+            &[
+                IMAGE_BLOCK_EXTRA_KEYS_FORMAT_V1,
+                IMAGE_KV_PREPROCESSING_SEMANTICS_METAL_BF16_V1,
+            ]
+        );
+        assert_eq!(fp32_keys[1][2..], bf16_keys[1][2..]);
+        assert_ne!(fp32_keys[1], bf16_keys[1]);
+
+        // ColdCacheKey::chain agrees on pre-image block 0 and diverges on
+        // image-bearing block 1.
+        let fp = ColdCacheFingerprint::from_components([b"metal-bf16-iso".as_slice()]);
+        let k0_fp32 = ColdCacheKey::chain(
+            ColdGroup::Kv,
+            fp,
+            None,
+            &mm_tokens[..16],
+            &fp32_keys[0],
+            0,
+            0,
+        );
+        let k0_bf16 = ColdCacheKey::chain(
+            ColdGroup::Kv,
+            fp,
+            None,
+            &mm_tokens[..16],
+            &bf16_keys[0],
+            0,
+            0,
+        );
+        assert_eq!(k0_fp32, k0_bf16);
+        let k1_fp32 = ColdCacheKey::chain(
+            ColdGroup::Kv,
+            fp,
+            Some(k0_fp32),
+            &mm_tokens[16..32],
+            &fp32_keys[1],
+            0,
+            1,
+        );
+        let k1_bf16 = ColdCacheKey::chain(
+            ColdGroup::Kv,
+            fp,
+            Some(k0_bf16),
+            &mm_tokens[16..32],
+            &bf16_keys[1],
+            0,
+            1,
+        );
+        assert_ne!(k1_fp32, k1_bf16);
+
+        // `migrate::plan_state` (`page_extra_keys`) accepts the 2-word
+        // `[IMGKEY01, PREPRMB1]` header and preserves it across block-16 ->
+        // page-32 packing, while rejecting mixed-semantics halves.
+        let fps = Fingerprints {
+            source_kv: fp,
+            kv: ColdCacheFingerprint::from_components([b"metal-bf16-kv".as_slice()]),
+            state: ColdCacheFingerprint::from_components([b"metal-bf16-state".as_slice()]),
+        };
+        let bf16_label = ColdStateLabel {
+            tokens: mm_tokens.clone(),
+            extra_keys: bf16_keys.clone(),
+            salt: 0,
+            last_used: 1,
+            checkpoint: false,
+        };
+        let plan = plan_state(&bf16_label, &fps)
+            .expect("migrate::plan_state must accept 2-word PREPRMB1 header");
+        assert_eq!(plan.extra_keys.len(), 1);
+        assert_eq!(
+            &plan.extra_keys[0][..2],
+            &[
+                IMAGE_BLOCK_EXTRA_KEYS_FORMAT_V1,
+                IMAGE_KV_PREPROCESSING_SEMANTICS_METAL_BF16_V1,
+            ]
+        );
+        let mixed_label = ColdStateLabel {
+            tokens: mm_tokens.clone(),
+            extra_keys: vec![fp32_keys[1].clone(), bf16_keys[1].clone()],
+            salt: 0,
+            last_used: 1,
+            checkpoint: false,
+        };
+        assert!(
+            plan_state(&mixed_label, &fps).is_none(),
+            "mixed PREPR001/PREPRMB1 halves inside one 32-token page must be rejected"
+        );
+
+        // Upgrade isolation: image prefix cached under PREPR001 hits only the
+        // pre-image pure-text block (16 tokens) when looked up under PREPRMB1.
+        let mut upgrade_alloc = BlockAllocator::new(8, 8, block_size);
+        let blocks = upgrade_alloc.reserve(2, 0).unwrap();
+        upgrade_alloc
+            .cache_full_blocks_per_block(&mm_tokens, &blocks, block_size, &fp32_keys, 0)
+            .unwrap();
+        for b in blocks {
+            upgrade_alloc.free(b);
+        }
+        let (hit_same, tok_same) =
+            upgrade_alloc.find_longest_cache_hit_per_block(&mm_tokens, block_size, &fp32_keys, 0);
+        assert_eq!(tok_same, 32);
+        for b in hit_same {
+            upgrade_alloc.free(b);
+        }
+        let (hit_up, tok_up) =
+            upgrade_alloc.find_longest_cache_hit_per_block(&mm_tokens, block_size, &bf16_keys, 0);
+        assert_eq!(
+            tok_up, 16,
+            "upgrade lookup under PREPRMB1 must miss PREPR001 image block while reusing pre-image text block"
+        );
+        for b in hit_up {
+            upgrade_alloc.free(b);
+        }
+
+        // Rollback isolation: image prefix cached under PREPRMB1 hits only the
+        // pre-image pure-text block (16 tokens) when looked up under PREPR001.
+        let mut rollback_alloc = BlockAllocator::new(8, 8, block_size);
+        let blocks = rollback_alloc.reserve(2, 0).unwrap();
+        rollback_alloc
+            .cache_full_blocks_per_block(&mm_tokens, &blocks, block_size, &bf16_keys, 0)
+            .unwrap();
+        for b in blocks {
+            rollback_alloc.free(b);
+        }
+        let (hit_same, tok_same) =
+            rollback_alloc.find_longest_cache_hit_per_block(&mm_tokens, block_size, &bf16_keys, 0);
+        assert_eq!(tok_same, 32);
+        for b in hit_same {
+            rollback_alloc.free(b);
+        }
+        let (hit_rb, tok_rb) =
+            rollback_alloc.find_longest_cache_hit_per_block(&mm_tokens, block_size, &fp32_keys, 0);
+        assert_eq!(
+            tok_rb, 16,
+            "rollback lookup under PREPR001 must miss PREPRMB1 image block while reusing pre-image text block"
+        );
+        for b in hit_rb {
+            rollback_alloc.free(b);
+        }
+
+        // Pure-text prefix (no images) produces empty extra keys and hits all
+        // 32 tokens under BOTH semantics markers.
+        let text_tokens: Vec<u32> = (200..232).collect();
+        let text_fp32 = build_paged_extra_keys_with_semantics(
+            text_tokens.len(),
+            block_size,
+            &[],
+            IMAGE_KV_PREPROCESSING_SEMANTICS_V1,
+        );
+        let text_bf16 = build_paged_extra_keys_with_semantics(
+            text_tokens.len(),
+            block_size,
+            &[],
+            IMAGE_KV_PREPROCESSING_SEMANTICS_METAL_BF16_V1,
+        );
+        assert_eq!(text_fp32, vec![Vec::<u64>::new(); 2]);
+        assert_eq!(text_bf16, text_fp32);
+        let mut text_alloc = BlockAllocator::new(8, 8, block_size);
+        let blocks = text_alloc.reserve(2, 0).unwrap();
+        text_alloc
+            .cache_full_blocks_per_block(&text_tokens, &blocks, block_size, &text_fp32, 0)
+            .unwrap();
+        for b in blocks {
+            text_alloc.free(b);
+        }
+        let (hit_text, tok_text) =
+            text_alloc.find_longest_cache_hit_per_block(&text_tokens, block_size, &text_bf16, 0);
+        assert_eq!(tok_text, 32);
+        for b in hit_text {
+            text_alloc.free(b);
+        }
     }
 }
 

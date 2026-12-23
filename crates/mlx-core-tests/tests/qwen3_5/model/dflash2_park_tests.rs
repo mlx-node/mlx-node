@@ -3281,6 +3281,644 @@ fn lookahead_refusal_decodes_ar_without_waiting() -> Result<()> {
     Ok(())
 }
 
+/// Speculative submit-ahead (`try_paged_step_claimed_with_sync`) must return
+/// `Ok(None)` immediately on a KV/host refusal or pending forced yield without
+/// sleeping, suspending the lane, poisoning `allocation_failed`, or consuming
+/// `YIELD_FROM`.
+#[test]
+fn try_paged_step_claimed_returns_none_without_waiting_on_refusal() -> Result<()> {
+    if !own_process("try_paged_step_claimed_returns_none_without_waiting_on_refusal") {
+        return Ok(());
+    }
+    use mlx_core::models::qwen3_5::dflash2_turn::{YIELD_FROM, try_paged_step_claimed_with_sync};
+    if !metal_is_default_device() {
+        return Ok(());
+    }
+    let (io, governor, mut inner) = refused_runway(0xDFA5_7102)?;
+    // Simulate prefill having completed its initial control pass so speculative
+    // submit-ahead reaches the KV allocation attempt rather than deferring for
+    // a due control pass.
+    assert!(governor.control_due(7, false));
+    let block_size = pool_block_size(&inner);
+    let mut runs = 0;
+    let out = {
+        let mut step = reserve_step(&mut runs, 0, 3 * block_size);
+        try_paged_step_claimed_with_sync(&mut inner, false, |inner| step(inner).map(Some))?
+    };
+    assert!(out.is_none(), "refused speculative step must return None");
+    assert_eq!(
+        runs, 1,
+        "Refusal::SettledOnce must run at most once without governor.free() retry"
+    );
+    assert_eq!(io.with(|state| state.sleeps), 0, "must not sleep/wait");
+    assert!(
+        !governor.allocation_failed(7),
+        "settled speculative refusal must not mark allocation_failed"
+    );
+    assert_eq!(
+        governor.suspensions(7),
+        0,
+        "speculative refusal must not suspend the lane"
+    );
+
+    // Pending forced yield must return Ok(None) without consuming YIELD_FROM,
+    // leaving it intact for the blocking fallback if generation continues.
+    YIELD_FROM.with(|from| from.set(Some(0)));
+    let yielded = try_paged_step_claimed_with_sync(&mut inner, false, |_| Ok(Some(42usize)));
+    let still_armed = YIELD_FROM.with(std::cell::Cell::get);
+    YIELD_FROM.with(|from| from.set(None));
+    assert_eq!(yielded?, None);
+    assert_eq!(
+        still_armed,
+        Some(0),
+        "speculative check must not consume YIELD_FROM"
+    );
+    Ok(())
+}
+
+/// On a real growable adapter at a block boundary with `num_free_blocks() == 0`,
+/// warm cached dead leaves, a marked ladder rung, and growable pool capacity,
+/// `try_record_placeholder_token_if_free` (directly and inside
+/// `try_paged_step_claimed_with_sync`) must decline cleanly with zero pool
+/// growth, zero cached-leaf eviction, zero adapter token/block mutation, and
+/// zero governor sleeps/evictions. Intra-block and free-block-available paths
+/// must succeed and record the placeholder cleanly.
+#[test]
+fn try_record_placeholder_token_if_free_declines_without_growth_or_eviction_at_boundary()
+-> Result<()> {
+    if !own_process(
+        "try_record_placeholder_token_if_free_declines_without_growth_or_eviction_at_boundary",
+    ) {
+        return Ok(());
+    }
+    use mlx_core::engine::governor::governor::Governor;
+    use mlx_core::engine::governor::governor::harness::{FakeIo, G, host, model, stats};
+    use mlx_core::engine::governor::host::Pressure;
+    use mlx_core::models::qwen3_5::dflash2_turn::try_paged_step_claimed_with_sync;
+    if !metal_is_default_device() {
+        return Ok(());
+    }
+
+    let mut inner = fixture(0xDFA5_7103);
+    // Growable pool: 4 initial blocks, max 8 blocks, probe always permits growth.
+    install_pool(&mut inner, 4, 8, passing_probe())?;
+    let block_size = pool_block_size(&inner);
+    inner
+        .paged_adapter
+        .as_mut()
+        .expect("adapter")
+        .set_extent_growth(4);
+
+    // Fill 2 blocks with warm evictable dead leaves and 1 block with a marked
+    // ladder rung, leaving 1 free block for active seq 0.
+    let warm = chain_tokens(31, 2, block_size);
+    let warm_hashes = cache_chain(&inner, &warm);
+    let rung = chain_tokens(32, 1, block_size);
+    let rung_hashes = cache_chain(&inner, &rung);
+    let stamp = inner.cache_recency.next();
+    push_rung(&mut inner, rung, rung_hashes.clone(), stamp);
+
+    // Put seq 0 exactly at a block boundary (`block_size` tokens in 1 block),
+    // exhausting `free_blocks` (`0`) while 2 warm dead-leaf blocks remain
+    // evictable and the pool has 4 blocks of unused growable capacity.
+    let seq0_tokens = chain_tokens(33, 1, block_size);
+    {
+        let adapter = inner.paged_adapter.as_mut().expect("adapter");
+        adapter.begin_request(0).map_err(Error::from_reason)?;
+        adapter
+            .record_tokens(&seq0_tokens)
+            .map_err(Error::from_reason)?;
+    }
+    inner.sync_gdn_state_marks();
+
+    let io = FakeIo::new(stats(0), host(32 * G, Pressure::Normal));
+    let governor: &'static Governor = Box::leak(Box::new(Governor::new(io.clone())));
+    let registration = governor.register_model(model(16 * G, 0)).expect("register");
+    let model_id = registration.model_id();
+    inner.memory_registration = Some(registration);
+    // Simulate prefill having completed its initial control pass so the
+    // speculative boundary/free-block tests enter the step closure.
+    assert!(governor.control_due(model_id, false));
+
+    let before = inner
+        .paged_adapter
+        .as_ref()
+        .expect("adapter")
+        .block_telemetry()
+        .map_err(Error::from_reason)?;
+    assert_eq!(before.total_blocks, 4);
+    assert_eq!(before.max_total_blocks, 8);
+    assert_eq!(before.free_blocks, 0);
+    assert_eq!(before.evictable_blocks, 2);
+
+    let evictions_before = inner
+        .paged_adapter
+        .as_ref()
+        .expect("adapter")
+        .allocator()
+        .lock()
+        .unwrap()
+        .cached_evictions();
+    clear_grow_reclaim_log();
+
+    // 1. Wrapped in `try_paged_step_claimed_with_sync`: declines cleanly.
+    let claimed_out = try_paged_step_claimed_with_sync(&mut inner, false, |inner| {
+        let adapter = inner.paged_adapter.as_mut().expect("adapter");
+        let reserved = adapter
+            .try_record_placeholder_token_if_free()
+            .map_err(Error::from_reason)?;
+        Ok(reserved.then_some(123usize))
+    })?;
+    assert_eq!(claimed_out, None);
+
+    // 2. Direct call at the same boundary also returns Ok(false).
+    let direct_out = inner
+        .paged_adapter
+        .as_mut()
+        .expect("adapter")
+        .try_record_placeholder_token_if_free()
+        .map_err(Error::from_reason)?;
+    assert!(!direct_out);
+
+    let after = inner
+        .paged_adapter
+        .as_ref()
+        .expect("adapter")
+        .block_telemetry()
+        .map_err(Error::from_reason)?;
+    assert_eq!(
+        after.total_blocks, 4,
+        "must not grow pool on speculative miss"
+    );
+    assert_eq!(after.free_blocks, 0);
+    assert_eq!(
+        after.evictable_blocks, 2,
+        "must not evict warm dead leaves on speculative miss"
+    );
+    {
+        let adapter = inner.paged_adapter.as_ref().expect("adapter");
+        let allocator = adapter.allocator().lock().unwrap();
+        assert_eq!(
+            allocator.cached_evictions(),
+            evictions_before,
+            "zero cached leaf evictions allowed"
+        );
+        for &h in warm_hashes.iter().chain(rung_hashes.iter()) {
+            assert!(allocator.is_cached(h), "cached block {h:#x} must stay warm");
+        }
+        assert_eq!(adapter.current_token_count(), block_size);
+        assert_eq!(adapter.request_tokens(), seq0_tokens.as_slice());
+        assert_eq!(adapter.num_allocated_blocks(), 1);
+    }
+    assert!(
+        grow_reclaim_log().is_empty(),
+        "governor must not reclaim parked states on speculative decline"
+    );
+    assert!(
+        !inner.ladder_entries_for_test().is_empty(),
+        "ladder rung must remain intact"
+    );
+    assert_eq!(io.with(|state| state.sleeps), 0, "must not sleep");
+    assert!(
+        !governor.allocation_failed(model_id),
+        "must not mark allocation_failed"
+    );
+
+    // 3. Intra-block (`free_blocks == 0`, no new block needed): succeeds.
+    {
+        let adapter = inner.paged_adapter.as_mut().expect("adapter");
+        adapter
+            .rollback_last_tokens(1)
+            .map_err(Error::from_reason)?;
+        assert_eq!(adapter.current_token_count(), block_size - 1);
+        assert!(
+            adapter
+                .try_record_placeholder_token_if_free()
+                .map_err(Error::from_reason)?
+        );
+        assert_eq!(adapter.current_token_count(), block_size);
+        assert_eq!(adapter.request_tokens().last().copied(), Some(u32::MAX));
+        assert_eq!(adapter.num_allocated_blocks(), 1);
+        adapter
+            .patch_last_recorded_token(*seq0_tokens.last().unwrap())
+            .map_err(Error::from_reason)?;
+    }
+
+    // 4. Block boundary WITH an immediately free block: pops strictly from
+    //    `free_blocks` with zero growth and zero additional eviction.
+    let evictions_after_manual = {
+        let adapter = inner.paged_adapter.as_ref().expect("adapter");
+        let mut allocator = adapter.allocator().lock().unwrap();
+        assert!(allocator.evict_oldest_dead_leaf().is_some());
+        assert_eq!(allocator.num_free_blocks(), 1);
+        allocator.cached_evictions()
+    };
+    let reserved_out = try_paged_step_claimed_with_sync(&mut inner, false, |inner| {
+        let adapter = inner.paged_adapter.as_mut().expect("adapter");
+        let reserved = adapter
+            .try_record_placeholder_token_if_free()
+            .map_err(Error::from_reason)?;
+        Ok(reserved.then_some(456usize))
+    })?;
+    assert_eq!(reserved_out, Some(456usize));
+    {
+        let adapter = inner.paged_adapter.as_ref().expect("adapter");
+        let telemetry = adapter.block_telemetry().map_err(Error::from_reason)?;
+        assert_eq!(telemetry.total_blocks, 4, "must use free block, not grow");
+        assert_eq!(telemetry.free_blocks, 0);
+        assert_eq!(
+            adapter.allocator().lock().unwrap().cached_evictions(),
+            evictions_after_manual,
+            "must pop strictly from free_blocks without extra eviction"
+        );
+        assert_eq!(adapter.current_token_count(), block_size + 1);
+        assert_eq!(adapter.request_tokens().last().copied(), Some(u32::MAX));
+        assert_eq!(adapter.num_allocated_blocks(), 2);
+    }
+
+    // 5. At context capacity (`new_total > max_capacity_tokens()`): declines
+    //    cleanly with Ok(false) rather than erroring before EOS is checked.
+    let mut cap_inner = fixture(0xDFA5_7104);
+    install_pool(&mut cap_inner, 1, 1, passing_probe())?;
+    let cap_block_size = pool_block_size(&cap_inner);
+    let full_tokens = chain_tokens(34, 1, cap_block_size);
+    {
+        let adapter = cap_inner.paged_adapter.as_mut().expect("adapter");
+        adapter.begin_request(0).map_err(Error::from_reason)?;
+        adapter
+            .record_tokens(&full_tokens)
+            .map_err(Error::from_reason)?;
+        assert_eq!(adapter.current_token_count(), adapter.max_capacity_tokens());
+        assert!(
+            !adapter
+                .try_record_placeholder_token_if_free()
+                .map_err(Error::from_reason)?
+        );
+        assert_eq!(adapter.current_token_count(), cap_block_size);
+        assert_eq!(adapter.request_tokens(), full_tokens.as_slice());
+    }
+
+    Ok(())
+}
+
+/// During long decode with `sync_marks = false`, once the monitor interval
+/// elapses, `paged_step_claimed_with_sync` must check `control_due` once
+/// inside `run_control_pass`, sync GDN state marks right before planning, and
+/// execute periodic pressure relief without needing a resource denial.
+#[test]
+fn periodic_control_pass_runs_with_sync_marks_false_after_monitor_interval() -> Result<()> {
+    if !own_process("periodic_control_pass_runs_with_sync_marks_false_after_monitor_interval") {
+        return Ok(());
+    }
+    use mlx_core::engine::governor::governor::Governor;
+    use mlx_core::engine::governor::governor::harness::{FakeIo, G, host, model, stats};
+    use mlx_core::engine::governor::host::Pressure;
+    use mlx_core::engine::governor::monitor::MONITOR_PERIOD_SECONDS;
+    use mlx_core::models::qwen3_5::dflash2_turn::paged_step_claimed_with_sync;
+    if !metal_is_default_device() {
+        return Ok(());
+    }
+    let mut inner = fixture(0xDFA5_7101);
+    install_pool(&mut inner, 4, 12, passing_probe())?;
+    let block_size = pool_block_size(&inner);
+    inner
+        .paged_adapter
+        .as_mut()
+        .expect("adapter")
+        .set_extent_growth(4);
+    let old = chain_tokens(91, 4, block_size);
+    let old_hashes = cache_chain(&inner, &old);
+    assert!(
+        inner
+            .paged_adapter
+            .as_mut()
+            .expect("adapter")
+            .try_grow_pool(4)
+    );
+    let new = chain_tokens(92, 4, block_size);
+    let new_hashes = cache_chain(&inner, &new);
+    let stamp = inner.cache_recency.next();
+    push_rung(&mut inner, old, old_hashes.clone(), stamp);
+
+    let io = FakeIo::new(stats(0), host(32 * G, Pressure::Normal));
+    let governor: &'static Governor = Box::leak(Box::new(Governor::new(io.clone())));
+    let registration = governor.register_model(model(16 * G, 0)).expect("register");
+    let model_id = registration.model_id();
+    inner.memory_registration = Some(registration);
+    // Simulate prefill having completed its initial control pass so the
+    // speculative boundary/free-block tests enter the step closure.
+    assert!(governor.control_due(model_id, false));
+
+    // Step 0 (`sync_marks = true` at t=0.0): schedules next periodic pass at
+    // MONITOR_PERIOD_SECONDS; host is Normal so both extents stay.
+    paged_step_claimed_with_sync(&mut inner, true, |_| Ok(()))?;
+    assert_eq!(
+        inner
+            .paged_adapter
+            .as_ref()
+            .expect("adapter")
+            .allocator()
+            .lock()
+            .unwrap()
+            .num_blocks(),
+        8
+    );
+
+    // Simulate stale state marks on the adapter and flip host to Critical.
+    inner
+        .paged_adapter
+        .as_ref()
+        .expect("adapter")
+        .set_state_marks(std::iter::empty());
+    io.with(|state| {
+        state.host = host(32 * G, Pressure::Critical);
+        state.now = MONITOR_PERIOD_SECONDS * 0.5;
+    });
+
+    // Before the monitor interval elapses (`sync_marks = false`), no control
+    // pass runs yet.
+    paged_step_claimed_with_sync(&mut inner, false, |_| Ok(()))?;
+    assert_eq!(
+        inner
+            .paged_adapter
+            .as_ref()
+            .expect("adapter")
+            .allocator()
+            .lock()
+            .unwrap()
+            .num_blocks(),
+        8,
+        "control pass must not fire before monitor interval"
+    );
+
+    // Once the monitor interval elapses, a succeeding step (`sync_marks = false`,
+    // no resource denial) must still run the periodic control pass AND sync
+    // marks inside `run_control_pass` before planning, cutting the unmarked
+    // `new` extent while preserving the marked `old` chain.
+    let due_time = MONITOR_PERIOD_SECONDS + 0.1;
+    io.with(|state| state.now = due_time);
+    paged_step_claimed_with_sync(&mut inner, false, |_| Ok(()))?;
+
+    let adapter = inner.paged_adapter.as_ref().expect("adapter");
+    assert_eq!(
+        adapter.allocator().lock().unwrap().num_blocks(),
+        4,
+        "periodic control pass must cut one dead-leaf extent when sync_marks=false"
+    );
+    assert!(
+        old_hashes.iter().all(|&hash| adapter.prefix_cached(hash)),
+        "marks synced inside run_control_pass must protect the older marked chain"
+    );
+    assert!(
+        new_hashes.iter().all(|&hash| !adapter.prefix_cached(hash)),
+        "unmarked newer dead-leaf extent must be the one evicted"
+    );
+    assert!(
+        governor.model_books(model_id).next_control > due_time,
+        "next_control must advance past the executed pass"
+    );
+    Ok(())
+}
+
+/// Regression (Codex R3-#1): when a periodic control pass is due under
+/// `Pressure::Critical`, speculative submit-ahead
+/// (`try_paged_step_claimed_with_sync`) must decline (`Ok(None)`) BEFORE
+/// `sync_gdn_state_marks()` without calling the closure, consuming
+/// `next_control`, evicting cached leaves, shrinking extents, or syncing GPU
+/// streams — so EOS exits immediately, and a subsequent blocking
+/// `paged_step_claimed_with_sync` runs the due control pass on schedule.
+#[test]
+fn try_paged_step_claimed_declines_when_control_pass_due_under_critical_pressure() -> Result<()> {
+    if !own_process("try_paged_step_claimed_declines_when_control_pass_due_under_critical_pressure")
+    {
+        return Ok(());
+    }
+    use mlx_core::array::memory::TEST_SYNCHRONIZE_CALLS;
+    use mlx_core::engine::governor::governor::Governor;
+    use mlx_core::engine::governor::governor::harness::{FakeIo, G, host, model, stats};
+    use mlx_core::engine::governor::host::Pressure;
+    use mlx_core::engine::governor::monitor::MONITOR_PERIOD_SECONDS;
+    use mlx_core::models::qwen3_5::dflash2_turn::{
+        paged_step_claimed_with_sync, try_paged_step_claimed_with_sync,
+    };
+    if !metal_is_default_device() {
+        return Ok(());
+    }
+
+    let mut inner = fixture(0xDFA5_7105);
+    install_pool(&mut inner, 4, 12, passing_probe())?;
+    let block_size = pool_block_size(&inner);
+    inner
+        .paged_adapter
+        .as_mut()
+        .expect("adapter")
+        .set_extent_growth(4);
+    let old = chain_tokens(95, 4, block_size);
+    let old_hashes = cache_chain(&inner, &old);
+    assert!(
+        inner
+            .paged_adapter
+            .as_mut()
+            .expect("adapter")
+            .try_grow_pool(4)
+    );
+    let new = chain_tokens(96, 4, block_size);
+    let new_hashes = cache_chain(&inner, &new);
+    let stamp = inner.cache_recency.next();
+    push_rung(&mut inner, old, old_hashes.clone(), stamp);
+
+    let io = FakeIo::new(stats(0), host(32 * G, Pressure::Normal));
+    let governor: &'static Governor = Box::leak(Box::new(Governor::new(io.clone())));
+    let registration = governor.register_model(model(16 * G, 0)).expect("register");
+    let model_id = registration.model_id();
+    inner.memory_registration = Some(registration);
+
+    // Step 0 (`t = 0.0`, Normal): runs initial pass and schedules `next_control`
+    // at `MONITOR_PERIOD_SECONDS`; both extents stay.
+    paged_step_claimed_with_sync(&mut inner, true, |_| Ok(()))?;
+    assert!(!governor.is_control_due(model_id));
+    assert_eq!(
+        inner
+            .paged_adapter
+            .as_ref()
+            .expect("adapter")
+            .allocator()
+            .lock()
+            .unwrap()
+            .num_blocks(),
+        8
+    );
+
+    // Clear state marks, switch host to Critical, and advance past the monitor
+    // interval so a periodic control pass is due.
+    inner
+        .paged_adapter
+        .as_ref()
+        .expect("adapter")
+        .set_state_marks(std::iter::empty());
+    let due_time = MONITOR_PERIOD_SECONDS + 0.1;
+    io.with(|state| {
+        state.host = host(32 * G, Pressure::Critical);
+        state.now = due_time;
+    });
+    assert!(governor.is_control_due(model_id));
+
+    let evictions_before = inner
+        .paged_adapter
+        .as_ref()
+        .expect("adapter")
+        .allocator()
+        .lock()
+        .unwrap()
+        .cached_evictions();
+    TEST_SYNCHRONIZE_CALLS.with(|c| c.set(0));
+
+    // Speculative submit-ahead (`sync_marks = false`) must decline without
+    // running the closure, syncing GPU, evicting leaves, shrinking extents, or
+    // consuming `next_control`.
+    let mut closure_called = false;
+    let out = try_paged_step_claimed_with_sync(&mut inner, false, |_| {
+        closure_called = true;
+        Ok(Some(1usize))
+    })?;
+    assert_eq!(out, None);
+    assert!(
+        !closure_called,
+        "closure must not run when control pass is due"
+    );
+    assert_eq!(
+        TEST_SYNCHRONIZE_CALLS.with(|c| c.get()),
+        0,
+        "declining speculative submit-ahead must not synchronize GPU streams"
+    );
+    assert!(
+        governor.is_control_due(model_id),
+        "declining speculative submit-ahead must not consume next_control"
+    );
+    {
+        let adapter = inner.paged_adapter.as_ref().expect("adapter");
+        let allocator = adapter.allocator().lock().unwrap();
+        assert_eq!(allocator.num_blocks(), 8, "neither extent may be shrunk");
+        assert_eq!(
+            allocator.cached_evictions(),
+            evictions_before,
+            "no cached leaves may be evicted"
+        );
+        assert!(allocator.tip_marks().is_empty());
+        drop(allocator);
+        assert!(old_hashes.iter().all(|&h| adapter.prefix_cached(h)));
+        assert!(new_hashes.iter().all(|&h| adapter.prefix_cached(h)));
+    }
+
+    // Even with `sync_marks = true`, the due-control check runs BEFORE
+    // `sync_gdn_state_marks()`.
+    let out_sync = try_paged_step_claimed_with_sync(&mut inner, true, |_| {
+        closure_called = true;
+        Ok(Some(2usize))
+    })?;
+    assert_eq!(out_sync, None);
+    assert!(!closure_called);
+    assert!(governor.is_control_due(model_id));
+    assert!(
+        inner
+            .paged_adapter
+            .as_ref()
+            .expect("adapter")
+            .allocator()
+            .lock()
+            .unwrap()
+            .tip_marks()
+            .is_empty(),
+        "is_control_due check must run before sync_gdn_state_marks()"
+    );
+
+    // Subsequent blocking fallback runs the due control pass, syncs marks,
+    // frees the unmarked dead-leaf extent, preserves the marked ladder rung,
+    // and advances `next_control`.
+    paged_step_claimed_with_sync(&mut inner, false, |_| Ok(()))?;
+    let adapter = inner.paged_adapter.as_ref().expect("adapter");
+    assert_eq!(
+        adapter.allocator().lock().unwrap().num_blocks(),
+        4,
+        "blocking fallback must execute the due control pass and cut the unmarked extent"
+    );
+    assert!(
+        old_hashes.iter().all(|&h| adapter.prefix_cached(h)),
+        "marked ladder rung must be preserved"
+    );
+    assert!(
+        new_hashes.iter().all(|&h| !adapter.prefix_cached(h)),
+        "unmarked dead-leaf extent must be freed"
+    );
+    assert!(!governor.is_control_due(model_id));
+    assert!(governor.model_books(model_id).next_control > due_time);
+    Ok(())
+}
+
+/// Regression (Codex R3-#5 Part A): upfront `logits_supported_by_metal_ar_sampler`
+/// gate accepts FP32/BF16 models within the `1..=2^24` vocab bound and rejects
+/// FP16 models (both separate `lm_head` and tied `embedding`) and oversized vocabs.
+#[test]
+fn logits_supported_by_metal_ar_sampler_gates_fp16_and_vocab_size() -> Result<()> {
+    use mlx_core::array::DType;
+    use mlx_core::models::quantized_linear::LinearProj;
+    use mlx_core::nn::{Embedding, Linear, RMSNorm};
+
+    let mut inner = fixture(0xDFA5_7106);
+    assert!(inner.logits_supported_by_metal_ar_sampler());
+
+    // Oversized vocab (> 1<<24) or non-positive vocab must be rejected.
+    let orig_vocab = inner.config.vocab_size;
+    inner.config.vocab_size = (1 << 24) + 1;
+    assert!(!inner.logits_supported_by_metal_ar_sampler());
+    inner.config.vocab_size = 0;
+    assert!(!inner.logits_supported_by_metal_ar_sampler());
+    inner.config.vocab_size = orig_vocab;
+    assert!(inner.logits_supported_by_metal_ar_sampler());
+
+    // Full FP16 pipeline (FP16 embed + FP16 final_norm + FP16 lm_head / tied embed)
+    // must be rejected upfront.
+    let vocab = inner.config.vocab_size as u32;
+    let hidden = inner.config.hidden_size as u32;
+    let mut f16_embed = Embedding::new(vocab, hidden)?;
+    let f16_ew = MxArray::zeros(&[i64::from(vocab), i64::from(hidden)], Some(DType::Float16))?;
+    f16_embed.load_weight(&f16_ew)?;
+    let mut f16_norm = RMSNorm::new(hidden, None)?;
+    let f16_nw = MxArray::ones(&[i64::from(hidden)], Some(DType::Float16))?;
+    f16_norm.set_weight(&f16_nw)?;
+    let mut f16_head = Linear::new(hidden, vocab, Some(false))?;
+    let f16_hw = MxArray::zeros(&[i64::from(vocab), i64::from(hidden)], Some(DType::Float16))?;
+    f16_head.set_weight(&f16_hw)?;
+
+    inner.embedding = f16_embed;
+    inner.final_norm = f16_norm;
+    inner.lm_head = Some(LinearProj::Standard(f16_head));
+    assert!(
+        !inner.logits_supported_by_metal_ar_sampler(),
+        "FP16 lm_head logits must be rejected upfront"
+    );
+
+    inner.lm_head = None;
+    assert!(
+        !inner.logits_supported_by_metal_ar_sampler(),
+        "tied FP16 embedding logits must be rejected upfront"
+    );
+
+    // BF16 pipeline must be accepted.
+    let bf16_ew = MxArray::zeros(
+        &[i64::from(vocab), i64::from(hidden)],
+        Some(DType::BFloat16),
+    )?;
+    inner.embedding.load_weight(&bf16_ew)?;
+    let bf16_nw = MxArray::ones(&[i64::from(hidden)], Some(DType::BFloat16))?;
+    inner.final_norm.set_weight(&bf16_nw)?;
+    assert!(
+        inner.logits_supported_by_metal_ar_sampler(),
+        "tied BF16 embedding logits must be accepted"
+    );
+    Ok(())
+}
+
 /// The lookahead's claim frees what meets it before it refuses (Splash
 /// `Engine::allocate`): at the cap a ladder rung's chain goes and the rows
 /// are booked.

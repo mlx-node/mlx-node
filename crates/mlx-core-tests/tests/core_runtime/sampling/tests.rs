@@ -1427,4 +1427,189 @@ mod accept_with_residual_tests {
             assert_eq!(a > 0.0, b > 0.0, "support mismatch at token {i}");
         }
     }
+
+    #[test]
+    fn sample_compiled_metal_ar_rng_seed_all_neg_inf_and_distribution_parity() {
+        const VOCAB: usize = 64;
+        let raw_1d: Vec<f32> = (0..VOCAB)
+            .map(|i| {
+                if i < 20 {
+                    3.0 - (i as f32) * 0.14
+                } else {
+                    -1.5 - ((i - 20) as f32) * 0.05
+                }
+            })
+            .collect();
+        let logits_1d_f32 = MxArray::from_float32(&raw_1d, &[VOCAB as i64]).expect("1d f32");
+        let logits_1d_bf16 = logits_1d_f32.astype(DType::BFloat16).expect("1d bf16");
+
+        let mut raw_2d = Vec::with_capacity(4 * VOCAB);
+        for row in 0..4 {
+            for col in 0..VOCAB {
+                let shifted = (col + row * 7) % VOCAB;
+                raw_2d.push(raw_1d[shifted]);
+            }
+        }
+        let logits_2d_f32 = MxArray::from_float32(&raw_2d, &[4, VOCAB as i64]).expect("2d f32");
+        let logits_2d_bf16 = logits_2d_f32.astype(DType::BFloat16).expect("2d bf16");
+
+        // 1. Reproducible under `mlx_seed`, advances RNG across consecutive calls,
+        //    and stays strictly inside `sampling_distribution`'s support for 1D & 2D,
+        //    F32 & BF16, top_k=20/top_p=0.95, top_k=0/top_p=0.9, and top_k >= V.
+        let configs = [
+            SamplingConfig {
+                temperature: Some(1.0),
+                top_k: Some(20),
+                top_p: Some(0.95),
+                min_p: Some(0.0),
+            },
+            SamplingConfig {
+                temperature: Some(0.8),
+                top_k: Some(0),
+                top_p: Some(0.9),
+                min_p: Some(0.02),
+            },
+            SamplingConfig {
+                temperature: Some(1.0),
+                top_k: Some(500), // top_k >= vocab normalizes cleanly to full vocab
+                top_p: Some(0.95),
+                min_p: Some(0.0),
+            },
+            SamplingConfig {
+                temperature: Some(1.0),
+                top_k: Some(0),
+                top_p: Some(1.0),
+                min_p: Some(0.0),
+            },
+        ];
+
+        for cfg in configs {
+            for (label, logits) in [
+                ("1d_f32", &logits_1d_f32),
+                ("1d_bf16", &logits_1d_bf16),
+                ("2d_f32", &logits_2d_f32),
+                ("2d_bf16", &logits_2d_bf16),
+            ] {
+                let dist = dist_vec(&sampling_distribution(logits, Some(cfg)).expect("ref dist"));
+                let rows = dist.len() / VOCAB;
+
+                unsafe { sys::mlx_seed(0xA8_2B_0001) };
+                let mut run_a = Vec::with_capacity(24 * rows);
+                for _ in 0..24 {
+                    let tok = sample_compiled(logits, Some(cfg)).expect("sample run A");
+                    tok.eval();
+                    let vals = tok.to_int32().expect("to_int32").to_vec();
+                    assert_eq!(vals.len(), rows, "{label} output row count");
+                    for (r, &id) in vals.iter().enumerate() {
+                        assert!(
+                            id >= 0 && (id as usize) < VOCAB,
+                            "{label} token {id} out of range"
+                        );
+                        let p = dist[r * VOCAB + id as usize];
+                        assert!(
+                            p > 0.0,
+                            "{label} drew out-of-support token {id} (p={p}) for cfg top_k={:?} top_p={:?}",
+                            cfg.top_k,
+                            cfg.top_p
+                        );
+                    }
+                    run_a.extend(vals);
+                }
+
+                // Must advance RNG across calls (not stuck on one constant draw).
+                assert!(
+                    run_a.iter().any(|&t| t != run_a[0]),
+                    "{label} drew identical token on every call"
+                );
+
+                // Re-seeding reproduces the exact sequence bit-for-bit.
+                unsafe { sys::mlx_seed(0xA8_2B_0001) };
+                let mut run_b = Vec::with_capacity(24 * rows);
+                for _ in 0..24 {
+                    let tok = sample_compiled(logits, Some(cfg)).expect("sample run B");
+                    tok.eval();
+                    run_b.extend(tok.to_int32().expect("to_int32").to_vec());
+                }
+                assert_eq!(run_a, run_b, "{label} seed reproducibility failed");
+            }
+        }
+
+        // 2. All `-inf` and all `NaN` rows clamp safely to 0 without crashing.
+        let degenerate_cfg = SamplingConfig {
+            temperature: Some(1.0),
+            top_k: Some(20),
+            top_p: Some(0.95),
+            min_p: Some(0.0),
+        };
+        let degenerate_full_cfg = SamplingConfig {
+            temperature: Some(1.0),
+            top_k: Some(0),
+            top_p: Some(0.95),
+            min_p: Some(0.0),
+        };
+        for degen in [
+            MxArray::from_float32(&[f32::NEG_INFINITY; VOCAB], &[VOCAB as i64]).unwrap(),
+            MxArray::from_float32(&[f32::NAN; VOCAB], &[VOCAB as i64]).unwrap(),
+            MxArray::from_float32(&[f32::NEG_INFINITY; 2 * VOCAB], &[2, VOCAB as i64]).unwrap(),
+        ] {
+            for cfg in [degenerate_cfg, degenerate_full_cfg] {
+                let tok = sample_compiled(&degen, Some(cfg)).expect("degenerate sample");
+                tok.eval();
+                for &id in tok.to_int32().expect("to_int32").iter() {
+                    assert_eq!(id, 0, "degenerate all--inf/NaN row must clamp to 0");
+                }
+            }
+        }
+
+        // 3. Empirical distribution parity vs `sampling_distribution` (`top_k=20,
+        //    top_p=0.95, T=1.0`) on both F32 and BF16.
+        let dist_cfg = SamplingConfig {
+            temperature: Some(1.0),
+            top_k: Some(20),
+            top_p: Some(0.95),
+            min_p: Some(0.0),
+        };
+        const DRAWS: usize = 2_400;
+        for (label, logits) in [("f32", &logits_1d_f32), ("bf16", &logits_1d_bf16)] {
+            let expected =
+                dist_vec(&sampling_distribution(logits, Some(dist_cfg)).expect("expected dist"));
+            unsafe { sys::mlx_seed(0xD157_2B00) };
+            let mut counts = vec![0usize; VOCAB];
+            // Batch 60 rows per call (40 calls = 2,400 independent draws) so the
+            // test runs in milliseconds while exercising multi-row Metal AR too.
+            let batched = logits
+                .reshape(&[1, VOCAB as i64])
+                .unwrap()
+                .broadcast_to(&[60, VOCAB as i64])
+                .unwrap();
+            for _ in 0..(DRAWS / 60) {
+                let tok = sample_compiled(&batched, Some(dist_cfg)).expect("batched sample");
+                tok.eval();
+                for &id in tok.to_int32().expect("to_int32").iter() {
+                    let idx = id as usize;
+                    assert!(
+                        expected[idx] > 0.0,
+                        "{label}: sampled out-of-support token {idx}"
+                    );
+                    counts[idx] += 1;
+                }
+            }
+            let mut max_err = 0.0f32;
+            for (tok_id, (&cnt, &exp_p)) in counts.iter().zip(&expected).enumerate() {
+                let emp_p = cnt as f32 / DRAWS as f32;
+                let err = (emp_p - exp_p).abs();
+                if err > max_err {
+                    max_err = err;
+                }
+                assert!(
+                    err < 0.04,
+                    "{label} token {tok_id}: empirical {emp_p:.4} vs expected {exp_p:.4} (err={err:.4})"
+                );
+            }
+            assert!(
+                max_err < 0.04,
+                "{label} max distribution error too large: {max_err:.4}"
+            );
+        }
+    }
 }

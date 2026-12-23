@@ -61,7 +61,9 @@ const coreModuleMocks = vi.hoisted(() => ({
     }),
   ),
   hostRuntimeStats: vi.fn<() => { hostAvailableBytes?: number } | null>(() => null),
-  memoryStats: vi.fn(() => ({ active: 0, peak: 0, cache: 0, wiredLimit: 0 })),
+  memoryStats: vi.fn<() => { active: number; peak: number; cache: number; wiredLimit: number; kvPool?: number }>(
+    () => ({ active: 0, peak: 0, cache: 0, wiredLimit: 0 }),
+  ),
   queryFreeDeviceMemoryBytes: vi.fn<() => number | null>(() => null),
 }));
 
@@ -102,6 +104,8 @@ import {
   missingImageRoles,
 } from '../../../packages/image/src/catalog.js';
 import {
+  canCoResidePromptRewriters,
+  hasDiffusionHeadroom,
   imageCapability,
   loadImagePipeline,
   loadImagePromptRewriter,
@@ -1280,7 +1284,7 @@ describe.runIf(
     },
   );
 
-  it('plans prompt rewriter co-residency on high-RAM hosts vs sequential unload on 16-32 GiB hosts', () => {
+  it('plans prompt rewriter co-residency with per-rewriter resident cache state, and supports dual-slot planning', () => {
     const diffusionSizes = {
       transformer: 7.5 * GIB,
       textEncoder: 5 * GIB,
@@ -1289,7 +1293,7 @@ describe.runIf(
     };
     const rewriterBytes = 3.5 * GIB;
 
-    // 64 GiB unified: needBytes = 3.5 + 3.0 = 6.5 GiB; 6.5 + 18.9 = 25.4 GiB <= 45.9 GiB, !offload -> co-resident!
+    // 64 GiB unified: pipeline (14.9) + rewriter (3.5 + 1.5 resident) + max(4.0, 1.5) = 23.9 GiB <= 45.9 GiB, !offload -> co-resident!
     expect(
       planPromptRewriterLoad(rewriterBytes, diffusionSizes, {
         totalBytes: 64 * GIB,
@@ -1305,24 +1309,94 @@ describe.runIf(
       releaseChat: false,
     });
 
-    // 36 GiB unified: limit = 22.95 GiB; weights-only (3.5 + 18.9 = 22.4 <= 22.95) would falsely look co-resident,
-    // but needBytes + imagePlan.needBytes = 6.5 + 18.9 = 25.4 > 22.95 -> non-co-resident!
-    expect(
-      planPromptRewriterLoad(rewriterBytes, diffusionSizes, {
-        totalBytes: 36 * GIB,
-        activeBytes: 0,
-        wiredLimitBytes: 0,
-        availableBytes: () => 28 * GIB,
-      }),
-    ).toEqual({
+    // Real Qwen-Image-2.1 catalog sizes (14.25 GiB pipeline, 8.87 GiB PE-T2I, 9.73 GiB PE-I2I):
+    // 48 GiB unified fallback limit = 48 * 0.75 * 0.85 = 30.6 GiB:
+    //   - single PE-T2I: 14.25 + (8.87 + 1.5) + 4.0 = 28.62 <= 30.6 -> fits!
+    //   - single PE-I2I: 14.25 + (9.73 + 1.5) + 4.0 = 29.48 <= 30.6 -> fits!
+    //   - dual PE-T2I + PE-I2I: 14.25 + (8.87 + 1.5) + (9.73 + 1.5) + 4.0 = 39.85 > 30.6 -> single-slot only.
+    const catalogDiffusion = {
+      transformer: 7.5 * GIB,
+      textEncoder: 5.0 * GIB,
+      visionProjector: 1.1 * GIB,
+      vae: 0.65 * GIB,
+    };
+    const mem48: ImageMemory = {
+      totalBytes: 48 * GIB,
+      activeBytes: 0,
+      wiredLimitBytes: 36 * GIB,
+      availableBytes: () => 36 * GIB,
+    };
+    expect(planPromptRewriterLoad(8.87 * GIB, catalogDiffusion, mem48)).toMatchObject({
+      fits: true,
+      coResident: true,
+      disposePipeline: false,
+    });
+    expect(planPromptRewriterLoad(9.73 * GIB, catalogDiffusion, mem48)).toMatchObject({
+      fits: true,
+      coResident: true,
+      disposePipeline: false,
+    });
+    expect(canCoResidePromptRewriters([8.87 * GIB, 9.73 * GIB], catalogDiffusion, mem48)).toBe(false);
+
+    // 64 GiB unified fallback limit = 40.8 GiB:
+    //   - dual PE-T2I + PE-I2I: 14.25 + 18.60 + 2 * 1.5 + 4.0 = 39.85 <= 40.8 -> dual-slot co-resident!
+    //   - adding another 1.0 GiB pushes combinedNeed to 40.85 > 40.8 (proves both 1.5 GiB resident pools are budgeted!).
+    const mem64Fallback: ImageMemory = {
+      totalBytes: 64 * GIB,
+      activeBytes: 0,
+      wiredLimitBytes: 48 * GIB,
+      availableBytes: () => 48 * GIB,
+    };
+    expect(canCoResidePromptRewriters([8.87 * GIB, 9.73 * GIB], catalogDiffusion, mem64Fallback)).toBe(true);
+    expect(canCoResidePromptRewriters([9.37 * GIB, 10.23 * GIB], catalogDiffusion, mem64Fallback)).toBe(false);
+
+    // Tight-margin 48 GiB case (20.9 GiB pipeline + 5.5 GiB PE):
+    //   - without resident KV/GDN overhead: 20.9 + 5.5 + 4.0 = 30.4 <= 30.6 (falsely accepted)
+    //   - with 1.5 GiB resident overhead: 20.9 + (5.5 + 1.5) + 4.0 = 31.9 > 30.6 -> properly rejected!
+    const heavyDiffusion = {
+      transformer: 11 * GIB,
+      textEncoder: 8.5 * GIB,
+      visionProjector: 1.1 * GIB,
+      vae: 0.3 * GIB,
+    };
+    expect(planPromptRewriterLoad(5.5 * GIB, heavyDiffusion, mem48)).toMatchObject({
+      fits: true,
+      coResident: false,
+      disposePipeline: true,
+    });
+    // Dual rewriters on 64 GiB (20.9 + (5.5 + 1.5) + (6.5 + 1.5) + 4.0 = 39.9 <= 40.8) -> dual-slot co-resident!
+    expect(canCoResidePromptRewriters([5.5 * GIB, 6.5 * GIB], heavyDiffusion, mem64Fallback)).toBe(true);
+    // Boundary check for dual-slot resident overhead:
+    //   20.9 + (6.0 + 1.5) + (7.0 + 1.5) + 4.0 = 40.9 > 40.8 (weights + 4.0 alone would be 37.9 <= 40.8!) -> rejected!
+    expect(canCoResidePromptRewriters([6.0 * GIB, 7.0 * GIB], heavyDiffusion, mem64Fallback)).toBe(false);
+
+    // 36 GiB unified: limit = 22.95 GiB.
+    // Tight-margin 36 GiB case (14.9 GiB pipeline + 3.5 GiB PE):
+    //   - without resident overhead: 14.9 + 3.5 + 4.0 = 22.4 <= 22.95
+    //   - with 1.5 GiB resident overhead: 14.9 + (3.5 + 1.5) + 4.0 = 23.9 > 22.95 -> properly rejected!
+    const mem36: ImageMemory = {
+      totalBytes: 36 * GIB,
+      activeBytes: 0,
+      wiredLimitBytes: 0,
+      availableBytes: () => 28 * GIB,
+    };
+    expect(planPromptRewriterLoad(rewriterBytes, diffusionSizes, mem36)).toEqual({
       fits: true,
       coResident: false,
       needBytes: 6.5 * GIB,
       disposePipeline: true,
       releaseChat: false,
     });
+    // Light 2.5 GiB rewriter on 36 GiB: 14.9 + (2.5 + 1.5) + 4.0 = 22.9 <= 22.95 -> co-resident!
+    expect(planPromptRewriterLoad(2.5 * GIB, diffusionSizes, mem36)).toEqual({
+      fits: true,
+      coResident: true,
+      needBytes: 5.5 * GIB,
+      disposePipeline: false,
+      releaseChat: false,
+    });
 
-    // 32 GiB unified: sharedLimit = 20.4 GiB -> fits alone (6.5 <= 20.4), non-co-resident!
+    // 32 GiB unified: sharedLimit = 20.4 GiB -> fits alone (6.5 <= 20.4), non-co-resident (23.9 > 20.4)!
     expect(
       planPromptRewriterLoad(rewriterBytes, diffusionSizes, {
         totalBytes: 32 * GIB,
@@ -1365,6 +1439,138 @@ describe.runIf(
       needBytes: 12.5 * GIB,
       disposePipeline: true,
     });
+  });
+
+  it('checks warm diffusion headroom against active wired limit and free memory (including CUDA cache)', () => {
+    // 48 GiB unified: limit = 30.6 GiB, minAvailable = 4.0 * 0.6 = 2.4 GiB.
+    const mem48 = (over: Partial<ImageMemory> = {}): ImageMemory => ({
+      totalBytes: 48 * GIB,
+      activeBytes: 24 * GIB,
+      wiredLimitBytes: 36 * GIB,
+      unifiedMemory: true,
+      availableBytes: () => 10 * GIB,
+      ...over,
+    });
+    expect(hasDiffusionHeadroom(mem48())).toBe(true);
+    expect(hasDiffusionHeadroom(mem48({ activeBytes: 26.5 * GIB }))).toBe(true);
+    // Active bytes + 4.0 GiB working > 30.6 GiB limit -> insufficient headroom!
+    expect(hasDiffusionHeadroom(mem48({ activeBytes: 26.7 * GIB }))).toBe(false);
+    // Available memory below 2.4 GiB (0.6 * WORKING_BYTES) -> insufficient headroom!
+    expect(hasDiffusionHeadroom(mem48({ availableBytes: () => 2.0 * GIB }))).toBe(false);
+    expect(hasDiffusionHeadroom(mem48({ availableBytes: () => 2.4 * GIB }))).toBe(true);
+    // Unknown available memory defers to active wired limit check.
+    expect(hasDiffusionHeadroom(mem48({ availableBytes: () => undefined }))).toBe(true);
+
+    // 48 GiB discrete CUDA: limit = 43.2 GiB, minAvailable = 4.0 GiB, counts reclaimable cacheBytes.
+    const cuda48 = (over: Partial<ImageMemory> = {}): ImageMemory => ({
+      totalBytes: 48 * GIB,
+      activeBytes: 25 * GIB,
+      cacheBytes: 0,
+      wiredLimitBytes: 0,
+      unifiedMemory: false,
+      availableBytes: () => 8 * GIB,
+      ...over,
+    });
+    expect(hasDiffusionHeadroom(cuda48())).toBe(true);
+    expect(hasDiffusionHeadroom(cuda48({ activeBytes: 40 * GIB }))).toBe(false);
+    expect(hasDiffusionHeadroom(cuda48({ availableBytes: () => 3.5 * GIB }))).toBe(false);
+    // Reclaimable MLX allocator cache brings effective free VRAM above 4.0 GiB.
+    expect(hasDiffusionHeadroom(cuda48({ availableBytes: () => 1.5 * GIB, cacheBytes: 3 * GIB }))).toBe(true);
+  });
+
+  it('counts paged kvPool in machineMemory().activeBytes for headroom checks and warm diffusion reclamation', async () => {
+    // 64 GiB unified host: wiredLimit = 48 GiB -> sharedLimit = 40.8 GiB, healthy hostAvailableBytes = 20 GiB.
+    coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+      backend: 'metal',
+      isUnifiedMemory: true,
+      totalMemoryBytes: 64 * GIB,
+    });
+    coreModuleMocks.hostRuntimeStats.mockReturnValue({ hostAvailableBytes: 20 * GIB });
+
+    // 1. MLX active = 36 GiB alone fits (36 + 4 = 40 <= 40.8); missing kvPool defaults safely to 0.
+    coreModuleMocks.memoryStats.mockReturnValue({ active: 36 * GIB, peak: 36 * GIB, cache: 0, wiredLimit: 48 * GIB });
+    const withoutKv = machineMemory();
+    expect(withoutKv.activeBytes).toBe(36 * GIB);
+    expect(hasDiffusionHeadroom(withoutKv)).toBe(true);
+
+    // 2. When paged kvPool grows to 2 GiB, total resident memory is 38 GiB -> 38 + 4 = 42 > 40.8 -> headroom is false!
+    let active = 36 * GIB;
+    let kvPool = 2 * GIB;
+    coreModuleMocks.memoryStats.mockImplementation(() => ({
+      active,
+      peak: active,
+      cache: 0,
+      wiredLimit: 48 * GIB,
+      kvPool,
+    }));
+    const withKv = machineMemory();
+    expect(withKv.activeBytes).toBe(38 * GIB);
+    expect(hasDiffusionHeadroom(withKv)).toBe(false);
+
+    // 3. Warm diffusion reclamation via default machineMemory() skips futile pre-eviction clearCache(),
+    //    evicts the oldest prompt rewriter ('create'), keeps the warm pipeline & 'edit' rewriter, and restores headroom.
+    const events: string[] = [];
+    coreModuleMocks.clearCache.mockImplementation(() => {
+      events.push('clearCache');
+    });
+    const registry = new ModelRegistry();
+    const pipe = pipeline();
+    registry.images.set({ name: 'Qwen-Image-2.1', tasks: ['create', 'edit'], speed: 'fine', pipeline: pipe });
+    const createDispose = vi.fn(async () => {
+      events.push('dispose:create');
+      active = 27 * GIB;
+      kvPool = 1 * GIB;
+    });
+    const editDispose = vi.fn(async () => {
+      events.push('dispose:edit');
+    });
+    registry.images.setPromptRewriter({
+      model: 'Qwen-Image-2.1',
+      task: 'create',
+      coResident: true,
+      rewriter: { task: 'create', rewrite: vi.fn(), dispose: createDispose },
+    });
+    registry.images.setPromptRewriter({
+      model: 'Qwen-Image-2.1',
+      task: 'edit',
+      coResident: true,
+      rewriter: { task: 'edit', rewrite: vi.fn(), dispose: editDispose },
+    });
+    const capability = imageCapability({
+      entries: () => [],
+      registry,
+      load: async () => pipe,
+      releaseChat: async () => {},
+    });
+
+    expect(capability.hasDiffusionHeadroom()).toBe(false);
+    await capability.reclaimDiffusionHeadroom();
+    expect(events).toEqual(['dispose:create', 'clearCache']);
+    expect(createDispose).toHaveBeenCalledTimes(1);
+    expect(editDispose).not.toHaveBeenCalled();
+    expect(pipe.dispose).not.toHaveBeenCalled();
+    expect(registry.images.promptRewriters.map((r) => r.task)).toEqual(['edit']);
+    expect(registry.images.resident).not.toBeNull();
+    expect(capability.hasDiffusionHeadroom()).toBe(true);
+
+    // 4. Discrete CUDA branch also includes kvPool in activeBytes:
+    //    24 GiB VRAM -> sharedLimit = 21.6 GiB; active (16 GiB) + kvPool (2 GiB) = 18 GiB -> 18 + 4 = 22 > 21.6!
+    coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+      backend: 'cuda',
+      isUnifiedMemory: false,
+      totalMemoryBytes: 24 * GIB,
+    });
+    coreModuleMocks.queryFreeDeviceMemoryBytes.mockReturnValue(6 * GIB);
+    coreModuleMocks.memoryStats.mockReturnValue({
+      active: 16 * GIB,
+      peak: 16 * GIB,
+      cache: 0,
+      wiredLimit: 0,
+      kvPool: 2 * GIB,
+    });
+    const discreteWithKv = machineMemory();
+    expect(discreteWithKv.activeBytes).toBe(18 * GIB);
+    expect(hasDiffusionHeadroom(discreteWithKv)).toBe(false);
   });
 
   it('keeps prompt rewriter and diffusion pipeline co-resident on high-RAM hosts and disposes both on /v1/images/unload', async () => {
@@ -1577,32 +1783,78 @@ describe.runIf(
       rewrite: vi.fn(),
       dispose: disposeRewriter,
     };
-    const peCreateSize = (await stat(entry.files.promptRewriterCreate!)).size;
+    // Omitted limitBytes omits maxMemoryBytes (never applies a single-model ceiling to process-wide Metal budget).
     imageModuleMocks.loadPromptRewriter.mockResolvedValueOnce(fakeRewriter);
     await expect(loadImagePromptRewriter(entry, 'create')).resolves.toBe(fakeRewriter);
     expect(imageModuleMocks.loadPromptRewriter).toHaveBeenCalledWith({
       task: 'create',
       modelPath: entry.files.promptRewriterCreate,
       maxContextTokens: 32768,
-      maxMemoryBytes: peCreateSize + Math.round(3.5 * GIB),
     });
-    // Capped by limitBytes when a tighter host memory limit is passed.
+    // High-RAM host limitBytes passes the full process-wide host budget ceiling (not weightBytes + 3.5 GiB!)
+    // and forwards explicit cacheDisk quota alongside persistPagedCache and cacheDir.
+    const fourGiB = String(4 * GIB);
     imageModuleMocks.loadPromptRewriter.mockResolvedValueOnce(fakeRewriter);
     await expect(
-      loadImagePromptRewriter(entry, 'create', { weightBytes: 9.5 * GIB, limitBytes: 12 * GIB }),
+      loadImagePromptRewriter(entry, 'create', {
+        weightBytes: 9.5 * GIB,
+        limitBytes: 45.9 * GIB,
+        cacheDisk: fourGiB,
+        persistPagedCache: true,
+        cacheDir: '/tmp/pe-cache',
+      }),
     ).resolves.toBe(fakeRewriter);
     expect(imageModuleMocks.loadPromptRewriter).toHaveBeenLastCalledWith({
       task: 'create',
       modelPath: entry.files.promptRewriterCreate,
       maxContextTokens: 32768,
-      maxMemoryBytes: 12 * GIB,
+      maxMemoryBytes: Math.floor(45.9 * GIB),
+      cacheDisk: fourGiB,
+      persistPagedCache: true,
+      cacheDir: '/tmp/pe-cache',
+    });
+    // Tight host budget (< 20 GiB, e.g. 24 GiB Mac) passes null maxContextTokens so load_plan sizes dynamically,
+    // and omits cacheDir when persistPagedCache is false.
+    imageModuleMocks.loadPromptRewriter.mockResolvedValueOnce(fakeRewriter);
+    await expect(
+      loadImagePromptRewriter(entry, 'create', {
+        weightBytes: 9.5 * GIB,
+        limitBytes: 15.3 * GIB,
+        persistPagedCache: false,
+        cacheDir: '/tmp/ignored-when-off',
+      }),
+    ).resolves.toBe(fakeRewriter);
+    expect(imageModuleMocks.loadPromptRewriter).toHaveBeenLastCalledWith({
+      task: 'create',
+      modelPath: entry.files.promptRewriterCreate,
+      maxContextTokens: null,
+      maxMemoryBytes: Math.floor(15.3 * GIB),
+      persistPagedCache: false,
+    });
+    // cacheDisk: '0' forces persistPagedCache: false and omits cacheDir while forwarding cacheDisk: '0'.
+    imageModuleMocks.loadPromptRewriter.mockResolvedValueOnce(fakeRewriter);
+    await expect(
+      loadImagePromptRewriter(entry, 'create', {
+        limitBytes: 45.9 * GIB,
+        cacheDisk: '0',
+        persistPagedCache: true,
+        cacheDir: '/tmp/ignored-when-cache-disk-zero',
+      }),
+    ).resolves.toBe(fakeRewriter);
+    expect(imageModuleMocks.loadPromptRewriter).toHaveBeenLastCalledWith({
+      task: 'create',
+      modelPath: entry.files.promptRewriterCreate,
+      maxContextTokens: 32768,
+      maxMemoryBytes: Math.floor(45.9 * GIB),
+      cacheDisk: '0',
+      persistPagedCache: false,
     });
     await expect(loadImagePromptRewriter(entry, 'edit')).rejects.toMatchObject({
       code: 'prompt_rewriter_unavailable',
       status: 400,
     });
 
-    // Edit task forwards discovered promptRewriterEditProjector as mmprojPath with bounded memory.
+    // Edit task forwards discovered promptRewriterEditProjector as mmprojPath without a single-model maxMemoryBytes cap.
     const peEdit = 'pe-edit/qwen-image-2.1-pe-i2i-Q4_K_M.gguf';
     const peEditProj = 'pe-edit/mmproj-BF16.gguf';
     const editRoot = await folder([...ALL_FILES, peEdit, peEditProj]);
@@ -1610,9 +1862,6 @@ describe.runIf(
     expect(editEntry!.files.promptRewriterEdit).toBe(join(editRoot, peEdit));
     expect(editEntry!.files.promptRewriterEditProjector).toBe(join(editRoot, peEditProj));
 
-    const peEditBytes =
-      (await stat(editEntry!.files.promptRewriterEdit!)).size +
-      (await stat(editEntry!.files.promptRewriterEditProjector!)).size;
     const fakeEditRewriter: ImagePromptRewriter = {
       task: 'edit',
       rewrite: vi.fn(),
@@ -1625,7 +1874,6 @@ describe.runIf(
       modelPath: editEntry!.files.promptRewriterEdit,
       mmprojPath: editEntry!.files.promptRewriterEditProjector,
       maxContextTokens: 32768,
-      maxMemoryBytes: peEditBytes + Math.round(3.5 * GIB),
     });
 
     // Safetensors directory PE-I2I has no separate projector -> omits mmprojPath.
@@ -1642,14 +1890,12 @@ describe.runIf(
     const [stEditEntry] = await discoverImageModels(stEditRoot);
     expect(stEditEntry!.files.promptRewriterEdit).toBe(join(stEditRoot, 'Qwen-Image-2.1-PE-I2I'));
     expect(stEditEntry!.files.promptRewriterEditProjector).toBeUndefined();
-    const stEditBytes = (await stat(join(stEditRoot, 'Qwen-Image-2.1-PE-I2I/model.safetensors'))).size;
     imageModuleMocks.loadPromptRewriter.mockResolvedValueOnce(fakeEditRewriter);
     await expect(loadImagePromptRewriter(stEditEntry!, 'edit')).resolves.toBe(fakeEditRewriter);
     expect(imageModuleMocks.loadPromptRewriter).toHaveBeenLastCalledWith({
       task: 'edit',
       modelPath: stEditEntry!.files.promptRewriterEdit,
       maxContextTokens: 32768,
-      maxMemoryBytes: stEditBytes + Math.round(3.5 * GIB),
     });
 
     const registry = new ModelRegistry();
@@ -1759,5 +2005,417 @@ describe.runIf(
     expect(disposals[0]).toHaveBeenCalledTimes(1);
     expect(loadRewriterRoomy).toHaveBeenCalledTimes(2);
     expect(registryRoomy.images.promptRewriter?.mmprojPath).toBe(join(root, peEditProjB));
+  });
+
+  it('keeps both PE-T2I and PE-I2I co-resident on 64+ GiB hosts, evicts only the other slot on 48 GiB hosts, and forwards persistPagedCache/cacheDir', async () => {
+    const peCreate = 'pe/qwen-image-2.1-pe-t2i-Q8_0.gguf';
+    const peEdit = 'pe-edit/qwen-image-2.1-pe-i2i-Q8_0.gguf';
+    const peEditProj = 'pe-edit/mmproj-BF16.gguf';
+    const root = await folder([...ALL_FILES, peCreate, peEdit, peEditProj]);
+    const entries = await discoverImageModels(root);
+    const entry = entries[0]!;
+
+    // 1. 64 GiB host: pipeline (18 GiB) + PE-T2I (8 GiB) + PE-I2I (9 GiB) + 4 GiB = 39 GiB <= 45.9 GiB -> dual-slot co-resident!
+    fsProbeHook.statSize = (target) => {
+      if (target === entry.files.transformer) return 10 * GIB;
+      if (target === entry.files.textEncoder) return 6.5 * GIB;
+      if (target === entry.files.visionProjector) return 1.2 * GIB;
+      if (target === entry.files.vae) return 0.3 * GIB;
+      if (target === entry.files.promptRewriterCreate) return 8 * GIB;
+      if (target === entry.files.promptRewriterEdit) return 8 * GIB;
+      if (target === entry.files.promptRewriterEditProjector) return 1 * GIB;
+      return null;
+    };
+
+    const loadPipe64 = vi.fn(async () => pipeline());
+    const createDispose64 = vi.fn(async () => {});
+    const editDispose64 = vi.fn(async () => {});
+    const fourGiB = String(4 * GIB);
+    const receivedOpts: {
+      task: string;
+      limitBytes?: number;
+      cacheDisk?: string;
+      persistPagedCache?: boolean;
+      cacheDir?: string;
+    }[] = [];
+    const loadRewriter64 = vi.fn(async (_entry, task, opts): Promise<ImagePromptRewriter> => {
+      receivedOpts.push({
+        task,
+        limitBytes: opts?.limitBytes,
+        cacheDisk: opts?.cacheDisk,
+        persistPagedCache: opts?.persistPagedCache,
+        cacheDir: opts?.cacheDir,
+      });
+      return {
+        task,
+        rewrite: vi.fn(async ({ prompt }) => ({
+          rawPrompt: prompt,
+          rewrittenPrompt: `${task}:${prompt}`,
+          thinking: '',
+          whRatio: '1:1',
+          ratioFollow: '',
+          parseOk: true,
+          durationMs: 12,
+        })),
+        dispose: task === 'create' ? createDispose64 : editDispose64,
+      };
+    });
+
+    const host64 = await createInferenceHost({
+      modelsDir: root,
+      port: 0,
+      disableStore: true,
+      cacheDisk: fourGiB,
+      persistPagedCache: { flag: true, byDefault: true },
+      cacheDir: '/tmp/custom-pe-cache',
+      loadImagePipeline: loadPipe64,
+      loadPromptRewriter: loadRewriter64,
+      imageMemory: () => ({
+        totalBytes: 64 * GIB,
+        activeBytes: 0,
+        wiredLimitBytes: 54 * GIB,
+        availableBytes: () => 50 * GIB,
+      }),
+    });
+    try {
+      const postImg = (path: string, body: object) =>
+        fetch(`${host64.url}/v1/images/${path}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'Qwen-Image-2.1', prompt: 'a mountain', ...body }),
+        });
+
+      coreModuleMocks.clearCache.mockClear();
+      expect((await postImg('generations', {})).status).toBe(200);
+      expect((await postImg('edits', { images: [{ b64_json: Buffer.from('pic').toString('base64') }] })).status).toBe(
+        200,
+      );
+      expect((await postImg('generations', { prompt: 'again' })).status).toBe(200);
+
+      // Both rewriters and the pipeline stayed warm: zero disposals, zero clearCache calls!
+      expect(loadRewriter64).toHaveBeenCalledTimes(2);
+      expect(loadPipe64).toHaveBeenCalledTimes(1);
+      expect(createDispose64).not.toHaveBeenCalled();
+      expect(editDispose64).not.toHaveBeenCalled();
+      expect(coreModuleMocks.clearCache).not.toHaveBeenCalled();
+      expect(host64.server.registry.images.promptRewriters).toHaveLength(2);
+      expect(receivedOpts).toEqual([
+        {
+          task: 'create',
+          limitBytes: 54 * GIB * 0.85,
+          cacheDisk: fourGiB,
+          persistPagedCache: true,
+          cacheDir: '/tmp/custom-pe-cache',
+        },
+        {
+          task: 'edit',
+          limitBytes: 54 * GIB * 0.85,
+          cacheDisk: fourGiB,
+          persistPagedCache: true,
+          cacheDir: '/tmp/custom-pe-cache',
+        },
+      ]);
+    } finally {
+      await host64.close();
+    }
+
+    // 2. 48 GiB host (limit = 30.6 GiB) with realistic catalog sizes (14.25 GiB pipeline, 8.87 GiB PE-T2I,
+    //    9.73 GiB PE-I2I): 1 rewriter + pipeline fits (14.25 + 8.87 + 1.5 + 4 = 28.62 <= 30.6; edit: 29.48 <= 30.6),
+    //    but 2 rewriters do not (14.25 + 8.87 + 9.73 + 3.0 + 4.0 = 39.85 > 30.6). Switching create -> edit evicts
+    //    ONLY the create rewriter and keeps the diffusion pipeline warm!
+    fsProbeHook.statSize = (target) => {
+      if (target === entry.files.transformer) return 7.5 * GIB;
+      if (target === entry.files.textEncoder) return 5.0 * GIB;
+      if (target === entry.files.visionProjector) return 1.1 * GIB;
+      if (target === entry.files.vae) return 0.65 * GIB;
+      if (target === entry.files.promptRewriterCreate) return 8.87 * GIB;
+      if (target === entry.files.promptRewriterEdit) return 8.73 * GIB;
+      if (target === entry.files.promptRewriterEditProjector) return 1.0 * GIB;
+      return null;
+    };
+    const registry48 = new ModelRegistry();
+    const pipe48 = pipeline();
+    const createDispose48 = vi.fn(async () => {});
+    const editDispose48 = vi.fn(async () => {});
+    const cap48 = imageCapability({
+      entries: () => entries,
+      registry: registry48,
+      load: async () => pipe48,
+      loadPromptRewriter: async (_entry, task) => ({
+        task,
+        rewrite: vi.fn(),
+        dispose: task === 'create' ? createDispose48 : editDispose48,
+      }),
+      releaseChat: async () => {},
+      memory: () => ({
+        totalBytes: 48 * GIB,
+        activeBytes: 0,
+        wiredLimitBytes: 36 * GIB,
+        availableBytes: () => 36 * GIB,
+      }),
+    });
+
+    await cap48.resolve('Qwen-Image-2.1', 'fine');
+    await cap48.resolvePromptRewriter('Qwen-Image-2.1', 'create');
+    expect(registry48.images.resident).not.toBeNull();
+    expect(registry48.images.holdsPromptRewriter('Qwen-Image-2.1', 'create')).toBe(true);
+    expect(pipe48.dispose).not.toHaveBeenCalled();
+
+    // Switching to edit evicts ONLY the create slot and keeps the diffusion pipeline warm.
+    await cap48.resolvePromptRewriter('Qwen-Image-2.1', 'edit');
+    expect(createDispose48).toHaveBeenCalledTimes(1);
+    expect(pipe48.dispose).not.toHaveBeenCalled();
+    expect(registry48.images.resident).not.toBeNull();
+    expect(registry48.images.holdsPromptRewriter('Qwen-Image-2.1', 'create')).toBe(false);
+    expect(registry48.images.holdsPromptRewriter('Qwen-Image-2.1', 'edit')).toBe(true);
+  });
+
+  it('evicts LRU prompt rewriters on warm diffusion when post-rewrite memory headroom drops, while keeping diffusion warm', async () => {
+    const peCreate = 'pe/qwen-image-2.1-pe-t2i-Q8_0.gguf';
+    const peEdit = 'pe-edit/qwen-image-2.1-pe-i2i-Q8_0.gguf';
+    const peEditProj = 'pe-edit/mmproj-BF16.gguf';
+    const root = await folder([...ALL_FILES, peCreate, peEdit, peEditProj]);
+    const entries = await discoverImageModels(root);
+    const entry = entries[0]!;
+    fsProbeHook.statSize = (target) => {
+      if (target === entry.files.transformer) return 7.5 * GIB;
+      if (target === entry.files.textEncoder) return 5.0 * GIB;
+      if (target === entry.files.visionProjector) return 1.1 * GIB;
+      if (target === entry.files.vae) return 0.65 * GIB;
+      if (target === entry.files.promptRewriterCreate) return 8.87 * GIB;
+      if (target === entry.files.promptRewriterEdit) return 8.73 * GIB;
+      if (target === entry.files.promptRewriterEditProjector) return 1.0 * GIB;
+      return null;
+    };
+
+    // 64 GiB host (wiredLimit 48 GiB -> limit 40.8 GiB): both PE-T2I and PE-I2I fit initially.
+    let activeBytes = 0;
+    let availableBytes = 40 * GIB;
+    const pipe = pipeline();
+    const loadPipe = vi.fn(async () => {
+      activeBytes += 14.25 * GIB;
+      return pipe;
+    });
+    const createDispose = vi.fn(async () => {
+      activeBytes = Math.max(14.25 * GIB, activeBytes - 10.37 * GIB);
+    });
+    const editDispose = vi.fn(async () => {
+      activeBytes = Math.max(14.25 * GIB, activeBytes - 12 * GIB);
+    });
+    let editRewriteCount = 0;
+    const loadRewriter = vi.fn(async (_entry, task): Promise<ImagePromptRewriter> => {
+      activeBytes += task === 'create' ? 10.37 * GIB : 11.23 * GIB;
+      return {
+        task,
+        rewrite: vi.fn(async ({ prompt }) => {
+          // On the 2nd edit rewrite, simulate retained KV/GDN/vision cache growing past safe diffusion headroom.
+          if (task === 'edit') {
+            editRewriteCount += 1;
+            if (editRewriteCount === 2) {
+              activeBytes = 38.5 * GIB; // 38.5 + 4.0 = 42.5 > 40.8 limit!
+            }
+          }
+          return {
+            rawPrompt: prompt,
+            rewrittenPrompt: `${task}:${prompt}`,
+            thinking: '',
+            whRatio: '1:1',
+            ratioFollow: '',
+            parseOk: true,
+            durationMs: 10,
+          };
+        }),
+        dispose: task === 'create' ? createDispose : editDispose,
+      };
+    });
+
+    const host = await createInferenceHost({
+      modelsDir: root,
+      port: 0,
+      disableStore: true,
+      loadImagePipeline: loadPipe,
+      loadPromptRewriter: loadRewriter,
+      imageMemory: () => ({
+        totalBytes: 64 * GIB,
+        activeBytes,
+        wiredLimitBytes: 48 * GIB,
+        availableBytes: () => availableBytes,
+      }),
+    });
+    try {
+      const postImg = (path: string, body: object) =>
+        fetch(`${host.url}/v1/images/${path}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'Qwen-Image-2.1', prompt: 'a river', ...body }),
+        });
+      const editImages = [{ b64_json: Buffer.from('pic').toString('base64') }];
+      const releaseSpy = vi.spyOn(host.server.modelWork, 'withWeightRelease');
+
+      // 1. Create + Edit both load and stay co-resident; healthy headroom -> ZERO withWeightRelease calls!
+      expect((await postImg('generations', {})).status).toBe(200);
+      expect((await postImg('edits', { images: editImages })).status).toBe(200);
+      expect(releaseSpy).not.toHaveBeenCalled();
+      expect(createDispose).not.toHaveBeenCalled();
+      expect(editDispose).not.toHaveBeenCalled();
+      expect(host.server.registry.images.promptRewriters.map((r) => r.task)).toEqual(['create', 'edit']);
+
+      // 2. Second edit rewrite grows activeBytes past 40.8 - 4.0 = 36.8 GiB.
+      //    Warm diffusion recheck acquires withWeightRelease, evicts LRU 'create' slot (freeing ~10.37 GiB -> 28.13 GiB),
+      //    keeps active 'edit' rewriter AND warm diffusion pipeline intact!
+      expect((await postImg('edits', { prompt: 'turn into sunset', images: editImages })).status).toBe(200);
+      expect(releaseSpy).toHaveBeenCalledTimes(1);
+      expect(createDispose).toHaveBeenCalledTimes(1);
+      expect(editDispose).not.toHaveBeenCalled();
+      expect(pipe.dispose).not.toHaveBeenCalled();
+      expect(loadPipe).toHaveBeenCalledTimes(1);
+      expect(host.server.registry.images.promptRewriters.map((r) => r.task)).toEqual(['edit']);
+
+      // 3. When only availableBytes drops below 2.4 GiB (while activeBytes is healthy), reclaim trims MLX cache first
+      //    and preserves the remaining 'edit' rewriter if clearCache() restores available memory!
+      releaseSpy.mockClear();
+      coreModuleMocks.clearCache.mockReset();
+      availableBytes = 1.5 * GIB;
+      coreModuleMocks.clearCache.mockImplementationOnce(() => {
+        availableBytes = 12 * GIB;
+      });
+      expect((await postImg('edits', { prompt: 'add clouds', images: editImages })).status).toBe(200);
+      expect(releaseSpy).toHaveBeenCalledTimes(1);
+      expect(coreModuleMocks.clearCache).toHaveBeenCalledTimes(1);
+      expect(editDispose).not.toHaveBeenCalled();
+      expect(pipe.dispose).not.toHaveBeenCalled();
+      expect(host.server.registry.images.promptRewriters.map((r) => r.task)).toEqual(['edit']);
+
+      // 4. When clearCache() does NOT restore availableBytes above 2.4 GiB, reclaim evicts the remaining 'edit'
+      //    rewriter while still preserving the warm diffusion pipeline!
+      releaseSpy.mockClear();
+      coreModuleMocks.clearCache.mockReset();
+      availableBytes = 1.5 * GIB;
+      editDispose.mockImplementationOnce(async () => {
+        activeBytes = Math.max(14.25 * GIB, activeBytes - 12 * GIB);
+        availableBytes = 14 * GIB;
+      });
+      expect((await postImg('edits', { prompt: 'add rain', images: editImages })).status).toBe(200);
+      expect(releaseSpy).toHaveBeenCalledTimes(1);
+      expect(editDispose).toHaveBeenCalledTimes(1);
+      expect(pipe.dispose).not.toHaveBeenCalled();
+      expect(loadPipe).toHaveBeenCalledTimes(1);
+      expect(host.server.registry.images.promptRewriters).toHaveLength(0);
+      expect(host.server.registry.images.resident).not.toBeNull();
+    } finally {
+      await host.close();
+    }
+  });
+
+  it('forwards cacheDisk: "0" and explicit cacheDisk quota end-to-end from host through imageCapability and loadImagePromptRewriter', async () => {
+    const peCreate = 'pe/qwen-image-2.1-pe-t2i-Q4_K_M.gguf';
+    const root = await folder([...ALL_FILES, peCreate]);
+    const entries = await discoverImageModels(root);
+    const entry = entries[0]!;
+    const makeFakeRewriter = (): ImagePromptRewriter => ({
+      task: 'create',
+      rewrite: vi.fn(async ({ prompt }) => ({
+        rawPrompt: prompt,
+        rewrittenPrompt: `REWRITTEN:${prompt}`,
+        thinking: '',
+        whRatio: '1:1',
+        ratioFollow: '',
+        parseOk: true,
+        durationMs: 5,
+      })),
+      dispose: vi.fn(async () => {}),
+    });
+
+    // 1. Host with cacheDisk: '0' (even with persistPagedCache enabled for other families):
+    //    default loadImagePromptRewriter forwards cacheDisk: '0', persistPagedCache: false, and no cacheDir.
+    imageModuleMocks.loadPromptRewriter.mockResolvedValueOnce(makeFakeRewriter());
+    const hostOff = await createInferenceHost({
+      modelsDir: root,
+      port: 0,
+      disableStore: true,
+      cacheDisk: '0',
+      persistPagedCache: { flag: true, byDefault: true },
+      loadImagePipeline: async () => pipeline(),
+      imageMemory: roomy,
+    });
+    try {
+      const res = await fetch(`${hostOff.url}/v1/images/generations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'Qwen-Image-2.1', prompt: 'a fox' }),
+      });
+      expect(res.status).toBe(200);
+      expect(imageModuleMocks.loadPromptRewriter).toHaveBeenCalledTimes(1);
+      expect(imageModuleMocks.loadPromptRewriter).toHaveBeenCalledWith({
+        task: 'create',
+        modelPath: entry.files.promptRewriterCreate,
+        maxContextTokens: 32768,
+        maxMemoryBytes: Math.floor(110 * GIB * 0.85),
+        cacheDisk: '0',
+        persistPagedCache: false,
+      });
+    } finally {
+      await hostOff.close();
+    }
+
+    // 2. Host with explicit cacheDisk quota + persistPagedCache + cacheDir:
+    //    default loadImagePromptRewriter forwards all three to @mlx-node/image loadPromptRewriter.
+    const fourGiB = String(4 * GIB);
+    imageModuleMocks.loadPromptRewriter.mockReset();
+    imageModuleMocks.loadPromptRewriter.mockResolvedValueOnce(makeFakeRewriter());
+    const hostQuota = await createInferenceHost({
+      modelsDir: root,
+      port: 0,
+      disableStore: true,
+      cacheDisk: fourGiB,
+      persistPagedCache: { flag: true, byDefault: true },
+      cacheDir: '/tmp/quota-pe-cache',
+      loadImagePipeline: async () => pipeline(),
+      imageMemory: roomy,
+    });
+    try {
+      const res = await fetch(`${hostQuota.url}/v1/images/generations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'Qwen-Image-2.1', prompt: 'a wolf' }),
+      });
+      expect(res.status).toBe(200);
+      expect(imageModuleMocks.loadPromptRewriter).toHaveBeenCalledTimes(1);
+      expect(imageModuleMocks.loadPromptRewriter).toHaveBeenCalledWith({
+        task: 'create',
+        modelPath: entry.files.promptRewriterCreate,
+        maxContextTokens: 32768,
+        maxMemoryBytes: Math.floor(110 * GIB * 0.85),
+        cacheDisk: fourGiB,
+        persistPagedCache: true,
+        cacheDir: '/tmp/quota-pe-cache',
+      });
+    } finally {
+      await hostQuota.close();
+    }
+
+    // 3. Direct imageCapability({ cacheDisk: '0', persistPagedCache: true, cacheDir }) also coerces
+    //    persistPagedCache to false and strips cacheDir before invoking loadPromptRewriter.
+    const directLoad = vi.fn(async () => makeFakeRewriter());
+    const directRegistry = new ModelRegistry();
+    const directCap = imageCapability({
+      entries: () => entries,
+      registry: directRegistry,
+      load: async () => pipeline(),
+      loadPromptRewriter: directLoad,
+      releaseChat: async () => {},
+      memory: roomy,
+      cacheDisk: '0',
+      persistPagedCache: true,
+      cacheDir: '/tmp/ignored-cache-dir',
+    });
+    await directCap.resolvePromptRewriter('Qwen-Image-2.1', 'create');
+    expect(directLoad).toHaveBeenCalledTimes(1);
+    expect(directLoad).toHaveBeenCalledWith(entry, 'create', {
+      weightBytes: expect.any(Number),
+      limitBytes: 110 * GIB * 0.85,
+      cacheDisk: '0',
+      persistPagedCache: false,
+    });
   });
 });

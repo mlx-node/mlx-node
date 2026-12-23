@@ -46,10 +46,10 @@ const METAL_VISION_MEDIUM_MEM_BYTES: u64 = 24u64 * 1024 * 1024 * 1024;
 ///
 /// CPU-only hosts always materialize per layer. CUDA defers per-layer barriers
 /// below a device memory-scaled patch threshold. Metal keeps per-layer
-/// materialization enabled by default (preserving Qwen3.5 / Clairic
-/// single-layer transient memory budgets) and only defers barriers when the
-/// caller explicitly opted into `metal_bf16_fast_path` (Qwen4 bounded
-/// microbatches).
+/// materialization enabled by default (preserving Clairic and non-BF16 callers'
+/// upstream F32 precision and single-layer transient memory budgets) and defers
+/// barriers when the caller opted into `metal_bf16_fast_path` (Qwen3.5 BF16 and
+/// Qwen4 bounded microbatches).
 #[cfg(not(feature = "test-hooks"))]
 fn should_materialize_vision_per_layer(
     total_seq_len: i64,
@@ -163,10 +163,10 @@ pub struct QwenVisionEncoder {
     merger: Option<Arc<SpatialProjector>>,
     /// Opt-in Metal fast path (default `false`): casts patch-embed inputs to
     /// BF16/FP16 matching `patch_embed` weights and defers per-layer barriers
-    /// below memory-scaled Metal patch cutoffs. Must remain `false` for
-    /// Qwen3.5 / Clairic callers so upstream F32 precision, persistent SSD
-    /// cache compatibility, and single-layer transient memory budgets stay
-    /// unchanged.
+    /// below memory-scaled Metal patch cutoffs. Defaults to `false` so Clairic
+    /// and F16/F32 callers preserve upstream F32 precision, persistent SSD
+    /// cache compatibility, and single-layer transient memory budgets; BF16
+    /// Qwen3.5 and Qwen4 loaders explicitly opt in.
     metal_bf16_fast_path: bool,
 }
 
@@ -223,6 +223,82 @@ impl QwenVisionEncoder {
     #[inline]
     pub fn metal_bf16_fast_path(&self) -> bool {
         self.metal_bf16_fast_path
+    }
+
+    /// Whether the Metal BF16/FP16 vision fast path is actively in effect on
+    /// this host (opt-in enabled, Metal ops available, and `patch_embed`
+    /// weights in BF16 or FP16).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn metal_bf16_fast_path_active(&self) -> bool {
+        self.metal_bf16_fast_path_active_impl()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn metal_bf16_fast_path_active(&self) -> bool {
+        self.metal_bf16_fast_path_active_impl()
+    }
+
+    fn metal_bf16_fast_path_active_impl(&self) -> bool {
+        self.metal_bf16_fast_path
+            && crate::accelerator::metal_ops_available()
+            && matches!(
+                self.patch_embed.weight().dtype().ok(),
+                Some(crate::array::DType::BFloat16 | crate::array::DType::Float16)
+            )
+    }
+
+    /// Dtype of the loaded patch-embedding convolution kernel.
+    pub fn patch_embed_dtype(&self) -> Result<crate::array::DType> {
+        self.patch_embed.weight().dtype()
+    }
+
+    /// Activation dtype actually used inside the vision transformer blocks
+    /// given `input_dtype` for `pixel_values`.
+    pub(crate) fn effective_activation_dtype(
+        &self,
+        input_dtype: crate::array::DType,
+    ) -> Result<crate::array::DType> {
+        if crate::accelerator::cuda_ops_available()
+            || (self.metal_bf16_fast_path && crate::accelerator::metal_ops_available())
+        {
+            let weight_dtype = self.patch_embed.weight().dtype()?;
+            if matches!(
+                weight_dtype,
+                crate::array::DType::BFloat16 | crate::array::DType::Float16
+            ) {
+                return Ok(weight_dtype);
+            }
+        }
+        Ok(input_dtype)
+    }
+
+    /// Patch-count threshold below which this encoder defers per-layer
+    /// materialization on the active GPU backend, or `None` when per-layer
+    /// materialization is always active (CPU, default Metal, or F32 weights).
+    pub(crate) fn deferred_layer_barrier_max_patches(&self) -> Option<i64> {
+        let cuda_ops = crate::accelerator::cuda_ops_available();
+        let caps = crate::accelerator::caps();
+        if cuda_ops {
+            return Some(
+                if caps.is_unified_memory || caps.total_device_bytes >= CUDA_VISION_LARGE_MEM_BYTES
+                {
+                    CUDA_VISION_LAYER_BARRIER_MIN_PATCHES_LARGE
+                } else {
+                    CUDA_VISION_LAYER_BARRIER_MIN_PATCHES_SMALL
+                },
+            );
+        }
+        if self.metal_bf16_fast_path_active() {
+            return Some(if caps.total_device_bytes >= METAL_VISION_LARGE_MEM_BYTES {
+                METAL_VISION_LAYER_BARRIER_MIN_PATCHES_LARGE
+            } else if caps.total_device_bytes >= METAL_VISION_MEDIUM_MEM_BYTES {
+                METAL_VISION_LAYER_BARRIER_MIN_PATCHES_MEDIUM
+            } else {
+                METAL_VISION_LAYER_BARRIER_MIN_PATCHES_SMALL
+            });
+        }
+        None
     }
 
     /// Widths used by the vision transformer's largest per-patch
@@ -485,17 +561,10 @@ impl QwenVisionEncoder {
         // Reshape and transpose for Conv2d: [N, C, H, W] → [N, H, W, C] (NHWC)
         let flat_input = pixel_values.reshape(&[batch * seq_len, channels, patch_h, patch_w])?;
         let mut flat_input = flat_input.transpose(Some(&[0, 2, 3, 1]))?;
-        if crate::accelerator::cuda_ops_available()
-            || (self.metal_bf16_fast_path && crate::accelerator::metal_ops_available())
-        {
-            let weight_dtype = self.patch_embed.weight().dtype()?;
-            if matches!(
-                weight_dtype,
-                crate::array::DType::BFloat16 | crate::array::DType::Float16
-            ) && flat_input.dtype()? != weight_dtype
-            {
-                flat_input = flat_input.astype(weight_dtype)?;
-            }
+        let flat_dtype = flat_input.dtype()?;
+        let target_act_dtype = self.effective_activation_dtype(flat_dtype)?;
+        if flat_dtype != target_act_dtype {
+            flat_input = flat_input.astype(target_act_dtype)?;
         }
 
         // Patch embedding
@@ -596,13 +665,14 @@ impl QwenVisionEncoder {
         // typical images and bounded microbatches fuse into one lazy graph
         // evaluated by the caller.
         let metal_ops = crate::accelerator::metal_ops_available();
+        let metal_bf16_active = self.metal_bf16_fast_path_active();
         let caps = crate::accelerator::caps();
         let materialize_per_layer = force_per_layer_barrier
             || should_materialize_vision_per_layer(
                 total_seq_len,
                 cuda_ops,
                 metal_ops,
-                self.metal_bf16_fast_path,
+                metal_bf16_active,
                 caps.is_unified_memory,
                 caps.total_device_bytes,
             );

@@ -648,8 +648,15 @@ impl DFlash2States {
     }
 }
 
-/// Puts deep copies of `anchor`'s GDN slots into `caches`' linear slots, in
-/// layer order, and evaluates them; full-attention slots are left alone.
+/// Installs `anchor`'s immutable GDN slots into `caches`' linear slots, in
+/// layer order, leaving full-attention slots alone.
+///
+/// Every GDN forward treats 2-slot `ArraysCache` entries as read-only inputs
+/// (no `state_dst` / `history_dst` in-place write slots, and DFlash2's
+/// `GdnStateBlobs::pack` concatenates into fresh parity blobs), while `anchor`
+/// keeps a live reference so MLX never donates its buffers. Cloning handles
+/// directly avoids 48× GPU `deep_copy` dispatches and skips blocking
+/// `eval_arrays` whenever the stored anchor is already materialized.
 pub fn install_linear(
     caches: &mut [Qwen3_5LayerCache],
     anchor: &[Qwen3_5LayerCache],
@@ -661,7 +668,7 @@ pub fn install_linear(
             caches.len()
         )));
     }
-    let mut arrays = Vec::new();
+    let mut unmaterialized = Vec::new();
     for (slot, state) in caches.iter_mut().zip(anchor) {
         let Qwen3_5LayerCache::Linear(state) = state else {
             continue;
@@ -670,17 +677,18 @@ pub fn install_linear(
             return Err(Error::from_reason("DFlash2 state is missing a GDN array"));
         };
         let mut gdn = ArraysCache::new(2);
-        gdn.set(0, conv.deep_copy()?)?;
-        gdn.set(1, rec.deep_copy()?)?;
+        gdn.set(0, conv.clone())?;
+        gdn.set(1, rec.clone())?;
         *slot = Qwen3_5LayerCache::Linear(gdn);
     }
     for slot in caches.iter() {
         if matches!(slot, Qwen3_5LayerCache::Linear(_)) {
-            slot.collect_arrays(&mut arrays);
+            slot.collect_arrays(&mut unmaterialized);
         }
     }
-    if !arrays.is_empty() {
-        MxArray::eval_arrays(&arrays)?;
+    unmaterialized.retain(|a| !unsafe { mlx_sys::mlx_array_is_available(a.as_raw_ptr()) });
+    if !unmaterialized.is_empty() {
+        MxArray::eval_arrays(&unmaterialized)?;
     }
     Ok(())
 }
