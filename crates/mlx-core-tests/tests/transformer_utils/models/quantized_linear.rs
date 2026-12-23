@@ -4468,10 +4468,11 @@ mod kquant_tiled_tests {
         // Both round to `1.0` in BF16 (so a BF16-rounded logits path would
         // break the tie to `17`), whereas true FP32 logits and fused argmax
         // must both pick `high_id` for both `cap = 0.0` and `cap = 20.0`.
+        const HIGH_LOGIT: f32 = 513.0 / 512.0;
         assert_eq!(
             half::bf16::from_f32(1.0).to_bits(),
-            half::bf16::from_f32(1.001953125).to_bits(),
-            "test precondition: 1.0 and 1.001953125 must tie in BF16"
+            half::bf16::from_f32(HIGH_LOGIT).to_bits(),
+            "test precondition: 1.0 and 513/512 must tie in BF16"
         );
 
         let build_bf16_tie_head = |uniform: bool, high_id: usize| -> Result<LinearProj> {
@@ -4547,8 +4548,8 @@ mod kquant_tiled_tests {
                         );
                         assert_eq!(
                             lv[r * n as usize + high_id].to_bits(),
-                            1.001953125f32.to_bits(),
-                            "CUDA {variant} {tie_kind} M={m} r={r}: row {high_id} must be exact 1.001953125"
+                            HIGH_LOGIT.to_bits(),
+                            "CUDA {variant} {tie_kind} M={m} r={r}: row {high_id} must be exact 513/512"
                         );
                     }
 
