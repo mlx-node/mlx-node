@@ -13,7 +13,12 @@ import { applyServerThinking, handleCreateMessage, type ServerThinking } from '.
 import { createHandler, type PublicModelEntry } from '../src/handler.js';
 import { AGENT_HOST_THINKING } from '../src/host/agent-thinking.js';
 import { createInferenceHost } from '../src/host/index.js';
-import { levelsFor, reasoningEffortsFor, thinkingFor } from '../src/host/thinking-levels.js';
+import {
+  canonicalizeDefaultEffortForFingerprint,
+  levelsFor,
+  reasoningEffortsFor,
+  thinkingFor,
+} from '../src/host/thinking-levels.js';
 import { ModelRegistry } from '../src/registry.js';
 import { QUARANTINE_MESSAGE, TurnJournal } from '../src/turn-journal.js';
 
@@ -355,8 +360,28 @@ describe('Muse-Glimmer 1.5 vs 1.0 thinking levels and server thinking budget', (
     expect(thinkingFor('muse_glimmer', 'medium', MUSE_15_CHECKPOINT_EFFORTS)).toEqual({ reasoningEffort: 'medium' });
     expect(thinkingFor('muse_glimmer', 'high', MUSE_15_CHECKPOINT_EFFORTS)).toEqual({ reasoningEffort: 'high' });
     expect(thinkingFor('muse_glimmer', 'max', MUSE_15_CHECKPOINT_EFFORTS)).toEqual({});
-    expect(thinkingFor('muse_glimmer', 'xhigh', MUSE_15_CHECKPOINT_EFFORTS)).toEqual({});
+    expect(thinkingFor('muse_glimmer', 'xhigh', MUSE_15_CHECKPOINT_EFFORTS)).toBeNull();
     expect(thinkingFor('muse_glimmer', 'none', MUSE_15_CHECKPOINT_EFFORTS)).toBeNull();
+
+    // Fingerprint canonicalization strips only a checkpoint's native default effort without mutating input.
+    const xhighCfg: ChatConfig = { reasoningEffort: 'xhigh', thinkingTokenBudget: 12_000, includeReasoning: false };
+    expect(canonicalizeDefaultEffortForFingerprint(xhighCfg, 'muse_glimmer', MUSE_15_CHECKPOINT_EFFORTS)).toEqual({
+      thinkingTokenBudget: 12_000,
+      includeReasoning: false,
+    });
+    expect(xhighCfg.reasoningEffort).toBe('xhigh');
+    expect(
+      canonicalizeDefaultEffortForFingerprint({ reasoningEffort: 'high' }, 'muse_glimmer', MUSE_15_CHECKPOINT_EFFORTS),
+    ).toEqual({ reasoningEffort: 'high' });
+    expect(
+      canonicalizeDefaultEffortForFingerprint({ reasoningEffort: 'xhigh' }, 'muse_glimmer', MUSE_10_CHECKPOINT_EFFORTS),
+    ).toEqual({ reasoningEffort: 'xhigh' });
+    expect(
+      canonicalizeDefaultEffortForFingerprint({ reasoningEffort: 'xhigh' }, undefined, MUSE_15_CHECKPOINT_EFFORTS),
+    ).toEqual({ reasoningEffort: 'xhigh' });
+    expect(
+      canonicalizeDefaultEffortForFingerprint({ reasoningEffort: 'xhigh' }, 'gemma4', MUSE_15_CHECKPOINT_EFFORTS),
+    ).toEqual({ reasoningEffort: 'xhigh' });
 
     // Muse-Glimmer 1.0 (absent or 1.0 checkpoint efforts) keeps 256-token low budget and default high.
     expect(levelsFor('muse_glimmer')).toEqual({ levels: ['low', 'high'], default: 'high' });
@@ -493,7 +518,57 @@ describe('Muse-Glimmer 1.5 vs 1.0 thinking levels and server thinking budget', (
       undefined,
       hostWithLevels,
     );
-    expect(configs15.at(-1)?.reasoningEffort).toBeUndefined();
+    expect(configs15.at(-1)?.reasoningEffort).toBe('xhigh');
+    expect(configs15.at(-1)?.thinkingTokenBudget).toBe(AGENT_HOST_THINKING.tokenBudget);
+
+    // Explicit `xhigh` with `thinking: { type: 'disabled' }` preserves `reasoningEffort: 'xhigh'`,
+    // `includeReasoning: false`, and the host thinking budget instead of collapsing to `'none'`.
+    const disabledXhighRes = createMockRes();
+    await handleCreateMessage(
+      disabledXhighRes.res,
+      {
+        model: 'muse-15',
+        messages: [{ role: 'user', content: 'hi' }],
+        max_tokens: 32,
+        thinking: { type: 'disabled' },
+        extra_body: { reasoning_effort: 'xhigh' },
+      },
+      registry,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      hostWithLevels,
+    );
+    expect(configs15.at(-1)?.reasoningEffort).toBe('xhigh');
+    expect(configs15.at(-1)?.includeReasoning).toBe(false);
+    expect(configs15.at(-1)?.thinkingTokenBudget).toBe(AGENT_HOST_THINKING.tokenBudget);
+    expect(configs15.at(-1)?.thinkingCycleGuard).toBe(true);
+    expect(configs15.at(-1)?.thinkingEndText).toBe(AGENT_HOST_THINKING.endText);
+
+    // By contrast, `thinking: { type: 'disabled' }` alone or with wire-alias `max` resolves to `'none'` without host budget.
+    for (const extraBody of [undefined, { reasoning_effort: 'max' }]) {
+      const disabledRes = createMockRes();
+      await handleCreateMessage(
+        disabledRes.res,
+        {
+          model: 'muse-15',
+          messages: [{ role: 'user', content: 'hi' }],
+          max_tokens: 32,
+          thinking: { type: 'disabled' },
+          ...(extraBody !== undefined ? { extra_body: extraBody } : {}),
+        },
+        registry,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        hostWithLevels,
+      );
+      expect(configs15.at(-1)?.reasoningEffort).toBe('none');
+      expect(configs15.at(-1)?.includeReasoning).toBe(false);
+      expect(configs15.at(-1)?.thinkingTokenBudget).toBeUndefined();
+    }
 
     // Muse-Glimmer 1.0 keeps its 256-token cap on low under both host and hostWithLevels.
     for (const server of [host, hostWithLevels]) {
@@ -551,7 +626,11 @@ describe('Muse-Glimmer 1.5 vs 1.0 thinking levels and server thinking budget', (
     ];
 
     // Capture the exact preflight fingerprint written to TurnJournal on dispatch for a given request.
-    const captureFingerprint = async (modelId: string, extraBody?: Record<string, unknown>): Promise<string> => {
+    const captureFingerprint = async (
+      modelId: string,
+      extraBody?: Record<string, unknown>,
+      extraFields?: Record<string, unknown>,
+    ): Promise<string> => {
       const dir = mkdtempSync(join(tmpdir(), 'mlx-muse15-fp-'));
       tempDirs.push(dir);
       const seenFingerprints: string[] = [];
@@ -589,6 +668,7 @@ describe('Muse-Glimmer 1.5 vs 1.0 thinking levels and server thinking budget', (
           model: modelId,
           messages: [{ role: 'user', content: 'ping' }],
           max_tokens: 32,
+          ...extraFields,
           ...(extraBody !== undefined ? { extra_body: extraBody } : {}),
         }),
         res,
@@ -599,7 +679,7 @@ describe('Muse-Glimmer 1.5 vs 1.0 thinking levels and server thinking budget', (
     };
 
     // Muse-Glimmer 1.5: omitted, `max` (wire alias), and `xhigh` (native default) share one fingerprint;
-    // `high`, `medium`, `low`, and explicit thinking budgets stay distinct.
+    // `high`, `medium`, `low`, explicit thinking budgets, and `thinking: { type: 'disabled' }` variants stay distinct.
     const fp15Omitted = await captureFingerprint('Muse-Glimmer-1.5-30B-INT4');
     const fp15Max = await captureFingerprint('Muse-Glimmer-1.5-30B-INT4', { reasoning_effort: 'max' });
     const fp15Xhigh = await captureFingerprint('Muse-Glimmer-1.5-30B-INT4', { reasoning_effort: 'xhigh' });
@@ -614,6 +694,19 @@ describe('Muse-Glimmer 1.5 vs 1.0 thinking levels and server thinking budget', (
       reasoning_effort: 'xhigh',
       thinking_budget: 256,
     });
+    const fp15Disabled = await captureFingerprint('Muse-Glimmer-1.5-30B-INT4', undefined, {
+      thinking: { type: 'disabled' },
+    });
+    const fp15DisabledMax = await captureFingerprint(
+      'Muse-Glimmer-1.5-30B-INT4',
+      { reasoning_effort: 'max' },
+      { thinking: { type: 'disabled' } },
+    );
+    const fp15DisabledXhigh = await captureFingerprint(
+      'Muse-Glimmer-1.5-30B-INT4',
+      { reasoning_effort: 'xhigh' },
+      { thinking: { type: 'disabled' } },
+    );
     expect(fp15Max).toBe(fp15Omitted);
     expect(fp15Xhigh).toBe(fp15Omitted);
     expect(fp15High).not.toBe(fp15Omitted);
@@ -621,6 +714,10 @@ describe('Muse-Glimmer 1.5 vs 1.0 thinking levels and server thinking budget', (
     expect(fp15Low).not.toBe(fp15Omitted);
     expect(fp15Low).not.toBe(fp15LowBudget256);
     expect(fp15XhighBudget256).not.toBe(fp15Omitted);
+    expect(fp15DisabledXhigh).not.toBe(fp15Disabled);
+    expect(fp15DisabledXhigh).not.toBe(fp15DisabledMax);
+    expect(fp15DisabledXhigh).not.toBe(fp15Xhigh);
+    expect(fp15DisabledXhigh).not.toBe(fp15Omitted);
 
     // Verify pre-load quarantine refusal BEFORE resolveModel runs (unloaded registry after crash restart):
     // Quarantining omitted refuses BOTH `max` and native `xhigh` (before load) while allowing `high` to reach resolveModel.
@@ -705,6 +802,59 @@ describe('Muse-Glimmer 1.5 vs 1.0 thinking levels and server thinking budget', (
     );
     expect(highAllowed.getStatus()).toBe(404); // Passed quarantine preflight, called resolveModel, then 404 (stub).
     expect(resolveCalls).toEqual(['Muse-Glimmer-1.5-30B-INT4']);
+
+    // Quarantining `{ thinking: { type: 'disabled' }, extra_body: { reasoning_effort: 'xhigh' } }`
+    // refuses that exact request before load without falsely cross-quarantining
+    // `{ thinking: { type: 'disabled' } }`, `{ thinking: { type: 'disabled' }, extra_body: { reasoning_effort: 'max' } }`,
+    // or `{ extra_body: { reasoning_effort: 'xhigh' } }`.
+    const disabledXhighResolveCalls: string[] = [];
+    const disabledXhighQuarantinedHandler = createHandler(emptyRegistry, {
+      store: null,
+      listModels: () => listedModels,
+      thinkingLevels: true,
+      thinkingTokenBudget: AGENT_HOST_THINKING.tokenBudget,
+      turnJournal: new TurnJournal({ dir: journalDir, quarantined: new Set([fp15DisabledXhigh]) }),
+      resolveModel: async (name) => {
+        disabledXhighResolveCalls.push(name);
+      },
+    });
+    const disabledXhighRefused = createMockRes();
+    await disabledXhighQuarantinedHandler(
+      makePostReq({
+        model: 'Muse-Glimmer-1.5-30B-INT4',
+        messages: [{ role: 'user', content: 'ping' }],
+        max_tokens: 32,
+        thinking: { type: 'disabled' },
+        extra_body: { reasoning_effort: 'xhigh' },
+      }),
+      disabledXhighRefused.res,
+    );
+    expect(disabledXhighRefused.getStatus()).toBe(400);
+    expect(disabledXhighRefused.getBody()).toContain(QUARANTINE_MESSAGE);
+    expect(disabledXhighResolveCalls).toEqual([]);
+
+    for (const payload of [
+      { thinking: { type: 'disabled' } },
+      { thinking: { type: 'disabled' }, extra_body: { reasoning_effort: 'max' } },
+      { extra_body: { reasoning_effort: 'xhigh' } },
+    ]) {
+      const allowed = createMockRes();
+      await disabledXhighQuarantinedHandler(
+        makePostReq({
+          model: 'Muse-Glimmer-1.5-30B-INT4',
+          messages: [{ role: 'user', content: 'ping' }],
+          max_tokens: 32,
+          ...payload,
+        }),
+        allowed.res,
+      );
+      expect(allowed.getStatus()).toBe(404);
+    }
+    expect(disabledXhighResolveCalls).toEqual([
+      'Muse-Glimmer-1.5-30B-INT4',
+      'Muse-Glimmer-1.5-30B-INT4',
+      'Muse-Glimmer-1.5-30B-INT4',
+    ]);
 
     // Muse-Glimmer 1.0 behavior stays preserved: `high` and omitted share one fingerprint; `max` and `xhigh` are distinct.
     const fp10Omitted = await captureFingerprint('Muse-Glimmer-30B');

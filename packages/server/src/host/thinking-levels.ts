@@ -94,40 +94,49 @@ export function reasoningEffortsFor(
   }));
 }
 
-/**
- * What `effort` sets on a Messages request of the family; `null` when the family does not list it.
- *
- * When `thinkingLevels` is active for a family, both its `'default'` wire alias (e.g. `max` for
- * Muse-Glimmer 1.5, `high` for Muse-Glimmer 1.0) and the checkpoint's native default effort
- * (e.g. `xhigh` for Muse-Glimmer 1.5) return `{}` so omitted, wire-alias default, and
- * native-default requests canonicalize identically before crash-quarantine fingerprinting and dispatch.
- */
+/** What `effort` sets on a Messages request of the family; `null` when the family does not list it. */
 export function thinkingFor(
   family: string,
   effort: string,
   checkpointEfforts?: readonly CheckpointEffortOption[],
 ): LevelSetting | null {
   if (isMuseGlimmer15Efforts(family, checkpointEfforts)) {
-    if (effort === 'max' || effort === 'xhigh') return {};
     if (!isLevel(effort) || effort === 'none') return null;
+    if (effort === 'max') return {};
     return { reasoningEffort: effort };
   }
+  if (!isLevel(effort)) return null;
   const row = familyTraitsFor(family)?.thinkingLevels;
-  if (row === undefined) return null;
-  if (isLevel(effort)) {
-    const level = row[effort];
-    if (level === undefined) return null;
-    if (level === 'default') return {};
-    return {
-      ...(level.reasoningEffort !== undefined ? { reasoningEffort: level.reasoningEffort } : {}),
-      ...(level.thinkingTokenBudget !== undefined ? { thinkingTokenBudget: level.thinkingTokenBudget } : {}),
-    };
-  }
+  const level = row?.[effort];
+  if (level === undefined) return null;
+  if (level === 'default') return {};
+  return {
+    ...(level.reasoningEffort !== undefined ? { reasoningEffort: level.reasoningEffort } : {}),
+    ...(level.thinkingTokenBudget !== undefined ? { thinkingTokenBudget: level.thinkingTokenBudget } : {}),
+  };
+}
+
+/**
+ * Strip a checkpoint's native default `reasoningEffort` (e.g. `xhigh` on Muse-Glimmer 1.5) from a
+ * post-thinking config copy before crash-quarantine fingerprinting when `thinkingLevels` is active.
+ *
+ * Applied only AFTER `applyAnthropicThinking` and `applyServerThinking` so explicit native efforts
+ * keep their exact dispatch semantics (including under `thinking.type: 'disabled'`), and only on a
+ * shallow copy so the dispatched config is never mutated.
+ */
+export function canonicalizeDefaultEffortForFingerprint(
+  config: ChatConfig,
+  family: string | undefined,
+  checkpointEfforts?: readonly CheckpointEffortOption[],
+): ChatConfig {
   if (
-    Object.keys(row).length > 0 &&
-    checkpointEfforts?.some((option) => option.default === true && option.value === effort) === true
+    family !== undefined &&
+    config.reasoningEffort !== undefined &&
+    levelsFor(family, checkpointEfforts) !== null &&
+    checkpointEfforts?.some((option) => option.default === true && option.value === config.reasoningEffort) === true
   ) {
-    return {};
+    const { reasoningEffort: _, ...rest } = config;
+    return rest;
   }
-  return null;
+  return config;
 }

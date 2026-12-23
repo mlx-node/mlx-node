@@ -1522,7 +1522,10 @@ impl MuseStateDisk {
 
     /// Clone a completed off-thread anchor matching `entry_id` without removing
     /// the owning async ticket's uncollected entry.
-    fn clone_completed_blob_read_for_entry(&mut self, entry_id: EntryId) -> Option<MuseStateAnchor> {
+    fn clone_completed_blob_read_for_entry(
+        &mut self,
+        entry_id: EntryId,
+    ) -> Option<MuseStateAnchor> {
         let reader = self.blob_reader.as_mut()?;
         reader.prune_cancelled();
         reader.completed.values().find_map(|done| {
@@ -3317,9 +3320,7 @@ impl MuseStateStore {
         }
         if let Some(disk) = self.disk.as_mut() {
             disk.counters.ssd_hits += 1;
-            if touch_kv_chain
-                && let Some(entry) = self.store.get(id)
-            {
+            if touch_kv_chain && let Some(entry) = self.store.get(id) {
                 disk.engine.touch_kv_chain(entry);
             }
         }
@@ -3359,11 +3360,7 @@ impl MuseStateStore {
         let deadline = Instant::now()
             + Duration::from_secs_f64(crate::engine::governor::wait::RESOURCE_WAIT_SECONDS);
         loop {
-            if self
-                .disk
-                .as_ref()
-                .is_some_and(|d| d.engine.staging_free())
-            {
+            if self.disk.as_ref().is_some_and(|d| d.engine.staging_free()) {
                 break;
             }
             if self
@@ -3374,10 +3371,7 @@ impl MuseStateStore {
                 if crate::engine::governor::governor::cancelled() || should_abort_ssd_decode() {
                     return None;
                 }
-                let waited = self
-                    .disk
-                    .as_mut()?
-                    .wait_blob_read_slice(deadline);
+                let waited = self.disk.as_mut()?.wait_blob_read_slice(deadline);
                 if !waited {
                     return None;
                 }
@@ -3478,10 +3472,7 @@ pub enum MuseBlobRestore {
     /// Anchor is already in RAM (or not needed / cold fallback).
     NotNeeded,
     /// Anchor is disk-only and waiting for the single StateDisk staging buffer to become free.
-    WaitingForStaging {
-        id: EntryId,
-        depth: usize,
-    },
+    WaitingForStaging { id: EntryId, depth: usize },
     /// Off-thread worker is reading and decoding `id` into the staging buffer.
     Reading {
         id: EntryId,

@@ -921,7 +921,10 @@ mod tests {
         );
         // A caller declaring no tools at all must still admit `user`, `self`,
         // and `commentary`.
-        assert_eq!(BUILTIN_RECIPIENT_CHARS, COMMENTARY_RECIPIENT.chars().count());
+        assert_eq!(
+            BUILTIN_RECIPIENT_CHARS,
+            COMMENTARY_RECIPIENT.chars().count()
+        );
         assert_eq!(
             guard(8, 8, 0).header_allowance,
             ANCHORED_HEADER_PREFIX.chars().count() + BUILTIN_RECIPIENT_CHARS,
@@ -4472,7 +4475,10 @@ mod tests {
         let s_both = seam(both);
         assert_eq!(s_both.turn_end, TurnEnd::Terminator);
         assert_eq!(s_both.streamed, "Working on it. Done.");
-        assert_eq!(s_both.parsed.content.as_deref(), Some("Working on it. Done."));
+        assert_eq!(
+            s_both.parsed.content.as_deref(),
+            Some("Working on it. Done.")
+        );
         assert!(s_both.parsed.tool_calls.is_empty());
         assert_streams_the_whole_answer(both, "Working on it. Done.");
 
@@ -4900,7 +4906,11 @@ mod tests {
         // back to `AwaitingHeader`, so the following `to=user` message streams and
         // parses cleanly as well.
         assert_eq!(streamed, "Rain tomorrow.", "got {streamed:?}");
-        assert_eq!(parsed.content.as_deref(), Some("Rain tomorrow."), "got {parsed:?}");
+        assert_eq!(
+            parsed.content.as_deref(),
+            Some("Rain tomorrow."),
+            "got {parsed:?}"
+        );
 
         // Reasoning then a plain answer, with no tool message between them, streams
         // and parses to the same bytes — the case the dead anchor gate broke.

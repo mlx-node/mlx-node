@@ -682,7 +682,10 @@ fn sliding_window_prefill_honors_window_and_refuses_stale_metallib() {
             &mut workspace_out,
         )
     };
-    assert!(ok, "sliding_window > 0 must succeed with SWA-capable metallib");
+    assert!(
+        ok,
+        "sliding_window > 0 must succeed with SWA-capable metallib"
+    );
     let (attention, _workspace) = (Owned(attention), Owned(workspace_out));
     eval(&[&attention]);
     let got = floats(&attention);

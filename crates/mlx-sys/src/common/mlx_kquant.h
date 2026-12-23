@@ -512,6 +512,65 @@ constexpr bool is_int8_prefill_mode(Mode mode) {
 std::optional<std::tuple<array, array, array>>
 quantize_prefill_int8(const array &x, StreamOrDevice s = {});
 
+// Whether a Q4_K Tiled64 weight has been compacted into the lossless uniform
+// sub-block representation (`biases` is float32 `[N, K/128]` holding pre-baked
+// `float2(d*sc, -dmin*m)` per 256-elem super-block, and `scales` is a 1-byte
+// uint8 sentinel `[1]`).
+inline bool is_q4k_uniform(Mode mode, Layout layout, const array &biases) {
+  return mode == Mode::Q4K && layout == Layout::Tiled64 &&
+         biases.dtype() == float32;
+}
+
+// Whether Apple10+ Metal 4 NAX MatmulLaneQuads Q4_K kernels (including uniform
+// `q4ku`) are supported on the active GPU device and present in
+// `paged_attn.metallib`.
+bool q4k_matrix_nax_supported();
+
+// `x @ w.T` on a Tiled64 Q4_K (general or uniform `q4ku`) weight producing
+// FP32 output directly from the MatmulLaneQuads / uniform column accumulator
+// (`M = 3..32` general, `M = 1..32` uniform; bfloat16 `x`). Returns nullopt
+// when off-contract or unsupported.
+std::optional<array> quantized_matmul_q4k_f32(
+    const array &x, const array &w, const array &scales, const array &biases,
+    StreamOrDevice s = {});
+
+class KQuantMatmulQ4KF32 : public UnaryPrimitive {
+public:
+  explicit KQuantMatmulQ4KF32(Stream stream) : UnaryPrimitive(stream) {}
+
+  void eval_cpu(const std::vector<array> &inputs, array &out) override;
+  void eval_gpu(const std::vector<array> &inputs, array &out) override;
+
+  DEFINE_NAME(KQuantMatmulQ4KF32)
+  bool is_equivalent(const Primitive &other) const override;
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override;
+};
+
+// Fused 2-stage uniform `q4ku@t64` (`3 <= M <= 32`, `N % 64 == 0`,
+// `K % 256 == 0`, bfloat16 `x`) GPU argmax with optional exact softcap
+// (`softcap > 0 ? softcap * tanh(clamp(x / softcap, -20, 20)) : x`) returning
+// `[M]` int32 without writing `[M, N]` logits to DRAM. Returns nullopt when
+// off-contract or unsupported.
+std::optional<array> quantized_matmul_q4k_argmax(
+    const array &x, const array &w, const array &scales, const array &biases,
+    float softcap = 0.0f, StreamOrDevice s = {});
+
+class KQuantMatmulQ4KArgmax : public UnaryPrimitive {
+public:
+  explicit KQuantMatmulQ4KArgmax(Stream stream, float softcap = 0.0f)
+      : UnaryPrimitive(stream), softcap_(softcap) {}
+
+  void eval_cpu(const std::vector<array> &inputs, array &out) override;
+  void eval_gpu(const std::vector<array> &inputs, array &out) override;
+
+  DEFINE_NAME(KQuantMatmulQ4KArgmax)
+  bool is_equivalent(const Primitive &other) const override;
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override;
+
+private:
+  float softcap_;
+};
+
 // `x @ w.T` on a Tiled64 weight using pre-quantized `(xq, x_sa, x_ysum)` from
 // `quantize_prefill_int8`, with `epilogue` in `{0 (none), 1 (residual),
 // 2 (swiglu)}` and `aux` shaped as `out_shape` when `epilogue != 0`.
@@ -519,6 +578,36 @@ std::optional<array> quantized_matmul_int8(
     const array &xq, const array &x_sa, const array &x_ysum, const array &w,
     const array &scales, const array &biases, const std::optional<array> &aux,
     const Shape &orig_shape, Mode mode, int epilogue, StreamOrDevice s = {});
+
+// Fused Q4_K / uniform Q4_KU INT8-activation prefill GEMM + SwiGLU (`silu(aux)
+// * (x @ w.T)`) directly emitting `(out_xq [M_pad, N] int8,
+// out_x_sa [N/64, M_pad] float32, out_x_ysum [M_pad, U_pad_out] float32)` for
+// downstream `down_proj`, avoiding the `[M, N]` BF16 intermediate in DRAM.
+std::optional<std::tuple<array, array, array>>
+quantized_matmul_int8_swiglu_i8out(
+    const array &xq, const array &x_sa, const array &x_ysum, const array &w,
+    const array &scales, const array &biases, const array &aux,
+    const Shape &orig_shape, Mode mode, StreamOrDevice s = {});
+
+class KQuantMatmulInt8SwigluI8Out : public Primitive {
+public:
+  KQuantMatmulInt8SwigluI8Out(Stream stream, Mode mode, int M, int N)
+      : Primitive(stream), mode_(mode), M_(M), N_(N) {}
+
+  void eval_cpu(const std::vector<array> &inputs,
+                std::vector<array> &outputs) override;
+  void eval_gpu(const std::vector<array> &inputs,
+                std::vector<array> &outputs) override;
+
+  DEFINE_NAME(KQuantMatmulInt8SwigluI8Out)
+  bool is_equivalent(const Primitive &other) const override;
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override;
+
+private:
+  Mode mode_;
+  int M_;
+  int N_;
+};
 
 class KQuantQuantizePrefillInt8 : public Primitive {
 public:

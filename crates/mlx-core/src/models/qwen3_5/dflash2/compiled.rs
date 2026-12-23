@@ -89,6 +89,12 @@ pub struct CompiledDraft {
     /// When `true`, check Splash's 64-token sliding window (`SPANNED_VOCAB_WINDOW`)
     /// over `token_history` + `anchor` rather than permanently latching `wide_vocab`.
     pub spanned_sliding_window: bool,
+    /// When `true`, compiled traced graphs (`propose_compiled` and
+    /// `propose_tree_lattice_compiled`) project only the `rows - 1` proposal rows
+    /// through `target_lm_head` (skipping unused anchor row 0) on Metal too,
+    /// matching `DFlash2TargetView::project_proposals_only() == true` without
+    /// altering Qwen3.5 / Inkling2 when `false`.
+    pub project_proposals_only: bool,
     #[cfg(any(test, feature = "test-hooks"))]
     pub traces: AtomicU64,
 }
@@ -106,6 +112,7 @@ impl Default for CompiledDraft {
             draft_af4g64_opt_in: false,
             spanned_layout_override: None,
             spanned_sliding_window: false,
+            project_proposals_only: false,
             #[cfg(any(test, feature = "test-hooks"))]
             traces: AtomicU64::new(0),
         }
@@ -229,6 +236,24 @@ impl DFlash2Model {
         if let Ok(mut guard) = self.compiled.draft_af4g64.lock() {
             *guard = None;
         }
+    }
+
+    /// Opt compiled traced draft graphs (`propose_compiled`,
+    /// `propose_tree_lattice_compiled`) into projecting only the `rows - 1`
+    /// proposal rows through `target_lm_head` (skipping unused anchor row 0),
+    /// matching targets whose `DFlash2TargetView::project_proposals_only()` is
+    /// `true`. Invalidates cached compiled graphs when toggled.
+    pub fn set_project_proposals_only(&mut self, enabled: bool) {
+        if self.compiled.project_proposals_only != enabled {
+            self.compiled.project_proposals_only = enabled;
+            self.invalidate_compiled();
+        }
+    }
+
+    /// Whether compiled traced draft graphs project only proposal rows through
+    /// `target_lm_head`.
+    pub fn project_proposals_only(&self) -> bool {
+        self.compiled.project_proposals_only
     }
 
     /// True when every transformer body weight captured by
@@ -474,8 +499,12 @@ impl DFlash2Model {
                 let draft_hidden = hidden.slice_axis(1, 1, rows)?;
                 let logits = if let Some(head) = draft_head {
                     head.forward_logits(&draft_hidden)?
-                } else if crate::accelerator::cuda_ops_available() {
-                    // On CUDA, project only the proposal rows (skipping anchor row 0).
+                } else if self.compiled.project_proposals_only
+                    || crate::accelerator::cuda_ops_available()
+                {
+                    // Project only the proposal rows (skipping anchor row 0) when
+                    // the target opts into proposal-only projection (e.g. Muse-Glimmer
+                    // with Metal Q4K/Q6K M=4..8 NAX) or on CUDA.
                     match target_lm_head {
                         Some(head) => head.forward_logits(&draft_hidden)?,
                         None => target_embedding.as_linear(&draft_hidden)?,
@@ -809,8 +838,11 @@ impl DFlash2Model {
             let draft_hidden = hidden.slice_axis(1, 1, rows)?;
             let logits = if let Some(head) = draft_head {
                 head.forward_logits(&draft_hidden)?
-            } else if crate::accelerator::cuda_ops_available() {
-                // On CUDA, project only the proposal rows (skipping anchor row 0).
+            } else if self.compiled.project_proposals_only
+                || crate::accelerator::cuda_ops_available()
+            {
+                // Project only the proposal rows (skipping anchor row 0) when
+                // the target opts into proposal-only projection or on CUDA.
                 match target_lm_head {
                     Some(head) => head.forward_logits(&draft_hidden)?,
                     None => target_embedding.as_linear(&draft_hidden)?,

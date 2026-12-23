@@ -116,6 +116,58 @@ use crate::inference_trace::elapsed_ms;
 use crate::inference_trace::{enabled as inference_trace_enabled, write as write_inference_trace};
 use crate::profiling::PoolGrowStats;
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn mlx_muse_qkv_prep_d128(
+        qkv_gate: *mut mlx_sys::mlx_array,
+        offsets: *mut mlx_sys::mlx_array,
+        slot_mapping: *mut mlx_sys::mlx_array,
+        k_pool: *mut mlx_sys::mlx_array,
+        v_pool: *mut mlx_sys::mlx_array,
+        k_scale: *mut mlx_sys::mlx_array,
+        v_scale: *mut mlx_sys::mlx_array,
+        num_q_heads: i32,
+        num_kv_heads: i32,
+        block_size: i32,
+        q_scale: f32,
+        eps: f32,
+        rope_dims: i32,
+        rope_base: f32,
+        rope_scale: f32,
+        traditional_rope: bool,
+        kv_dtype: u8,
+        out_q_staged: *mut *mut mlx_sys::mlx_array,
+        out_k_pool: *mut *mut mlx_sys::mlx_array,
+        out_v_pool: *mut *mut mlx_sys::mlx_array,
+        out_k_scale: *mut *mut mlx_sys::mlx_array,
+        out_v_scale: *mut *mut mlx_sys::mlx_array,
+    ) -> bool;
+
+    fn mlx_paged_prefill_attention_forward_tree(
+        q: *mut mlx_sys::mlx_array,
+        k_pool: *mut mlx_sys::mlx_array,
+        v_pool: *mut mlx_sys::mlx_array,
+        k_scale: *mut mlx_sys::mlx_array,
+        v_scale: *mut mlx_sys::mlx_array,
+        block_table: *mut mlx_sys::mlx_array,
+        workspace: *mut mlx_sys::mlx_array,
+        tree_rows: *mut mlx_sys::mlx_array,
+        committed_tokens: i32,
+        splits: i32,
+        max_splits: i32,
+        block_size: i32,
+        num_q_heads: i32,
+        num_kv_heads: i32,
+        head_size: i32,
+        sliding_window: i32,
+        kv_dtype: u8,
+        int8_queries: bool,
+        scale: f32,
+        out_attention: *mut *mut mlx_sys::mlx_array,
+        out_workspace: *mut *mut mlx_sys::mlx_array,
+    ) -> bool;
+}
+
 thread_local! {
     static BASE_GPU_STREAM: std::cell::Cell<Option<crate::stream::Stream>> =
         const { std::cell::Cell::new(None) };
@@ -6902,15 +6954,22 @@ impl PagedKVCacheAdapter {
     /// entry whose arrays have already completed evaluation has its `dirty`
     /// flag cleared so it will not be re-submitted or spuriously discarded.
     pub(crate) fn restore_pending_pool_writes(&mut self, mut snapshot: PendingPoolWritesSnapshot) {
+        let pool_generation = self.layer_kv_pool.generation();
         for slot in &mut snapshot.0 {
-            if let Some(state) = slot.as_mut()
-                && state.dirty
-                && [&state.key, &state.value, &state.k_scale, &state.v_scale]
-                    .into_iter()
-                    .chain(state.index.iter())
-                    .all(MxArray::is_available)
-            {
-                state.dirty = false;
+            match slot.as_mut() {
+                Some(state) if state.generation != pool_generation => {
+                    *slot = None;
+                }
+                Some(state)
+                    if state.dirty
+                        && [&state.key, &state.value, &state.k_scale, &state.v_scale]
+                            .into_iter()
+                            .chain(state.index.iter())
+                            .all(MxArray::is_available) =>
+                {
+                    state.dirty = false;
+                }
+                _ => {}
             }
         }
         self.native_pool_arrays = snapshot.0;
@@ -7781,6 +7840,7 @@ impl PagedKVCacheAdapter {
     /// - `0`: INT8 KTM (`K [nb, Hkv, bs, D]`, `V [nb, Hkv, D, bs]`)
     /// - `1`: BF16 vLLM (`K [nb, Hkv, D/8, bs, 8]`, `V [nb, Hkv, D, bs]`)
     /// - `2`: BF16 VT (`K/V [nb, Hkv, bs, D]`)
+    /// - `3`: INT8 vLLM (`K [nb, Hkv, D/16, bs, 16]`, `V [nb, Hkv, D, bs]`)
     /// - `4`: INT8 VT (`K/V [nb, Hkv, bs, D]`, `qwen4_exp` INT8 layout)
     /// - `5`: NVFP4 VT (`K/V [nb, Hkv, bs, D/2] u8`, `K/V scales [nb, Hkv, bs, D/16] u8`)
     #[cfg(not(feature = "test-hooks"))]
@@ -7813,10 +7873,7 @@ impl PagedKVCacheAdapter {
                 } else if layout.keys_token_major {
                     0u32
                 } else {
-                    return Err(
-                        "native_path_commit_pool_arrays: INT8 pool requires KTM or VT layout"
-                            .to_string(),
-                    );
+                    3u32
                 }
             }
             mlx_paged_attn::metal::MetalDtype::BFloat16 => {
@@ -8025,6 +8082,188 @@ impl PagedKVCacheAdapter {
         let num_kv_heads = self.layer_kv_pool.config().num_kv_heads;
         let head_size = self.layer_kv_pool.config().head_size;
         let block_size = self.block_size;
+        if num_layers > 1 && crate::accelerator::host_has_metal() {
+            return self.compact_kv_path_batched_metal(
+                &src_arr,
+                &dst_arr,
+                num_layers,
+                num_kv_heads,
+                head_size,
+                block_size,
+            );
+        }
+        self.compact_kv_path_single_layer(
+            &src_arr,
+            &dst_arr,
+            num_layers,
+            num_kv_heads,
+            head_size,
+            block_size,
+        )
+    }
+
+    fn compact_kv_path_batched_metal(
+        &mut self,
+        src_arr: &MxArray,
+        dst_arr: &MxArray,
+        num_layers: usize,
+        num_kv_heads: u32,
+        head_size: u32,
+        block_size: u32,
+    ) -> Result<(), String> {
+        const MAX_BATCH_LAYERS: usize = 512;
+        let mut l0 = 0usize;
+        while l0 < num_layers {
+            let chunk = (num_layers - l0).min(MAX_BATCH_LAYERS);
+            let mut k_pools = Vec::with_capacity(chunk);
+            let mut v_pools = Vec::with_capacity(chunk);
+            let mut k_scales = Vec::with_capacity(chunk);
+            let mut v_scales = Vec::with_capacity(chunk);
+            let mut kv_mode = 0u32;
+            for offset in 0..chunk {
+                let layer_idx = (l0 + offset) as u32;
+                let (kp, vp, ks, vs, mode) = self.native_path_commit_pool_arrays(layer_idx)?;
+                if offset == 0 {
+                    kv_mode = mode;
+                } else if mode != kv_mode {
+                    return Err(format!(
+                        "compact_kv_path_for: mismatched kv_mode {mode} != {kv_mode} at layer {layer_idx}"
+                    ));
+                }
+                k_pools.push(kp);
+                v_pools.push(vp);
+                k_scales.push(ks);
+                v_scales.push(vs);
+            }
+            let has_scales = matches!(kv_mode, 0 | 3 | 4);
+            let k_in: Vec<*mut mlx_sys::mlx_array> =
+                k_pools.iter().map(MxArray::as_raw_ptr).collect();
+            let v_in: Vec<*mut mlx_sys::mlx_array> =
+                v_pools.iter().map(MxArray::as_raw_ptr).collect();
+            let ks_in: Vec<*mut mlx_sys::mlx_array> = if has_scales {
+                k_scales.iter().map(MxArray::as_raw_ptr).collect()
+            } else {
+                Vec::new()
+            };
+            let vs_in: Vec<*mut mlx_sys::mlx_array> = if has_scales {
+                v_scales.iter().map(MxArray::as_raw_ptr).collect()
+            } else {
+                Vec::new()
+            };
+            let mut k_out = vec![std::ptr::null_mut::<mlx_sys::mlx_array>(); chunk];
+            let mut v_out = vec![std::ptr::null_mut::<mlx_sys::mlx_array>(); chunk];
+            let mut ks_out = if has_scales {
+                vec![std::ptr::null_mut::<mlx_sys::mlx_array>(); chunk]
+            } else {
+                Vec::new()
+            };
+            let mut vs_out = if has_scales {
+                vec![std::ptr::null_mut::<mlx_sys::mlx_array>(); chunk]
+            } else {
+                Vec::new()
+            };
+            // SAFETY: all input MxArray vectors and output pointer buffers remain
+            // live for the full duration of the FFI call.
+            let ok = unsafe {
+                mlx_sys::mlx_inkling2_paged_kv_path_commit_batch(
+                    k_in.as_ptr(),
+                    v_in.as_ptr(),
+                    if has_scales {
+                        ks_in.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    if has_scales {
+                        vs_in.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    chunk,
+                    src_arr.as_raw_ptr(),
+                    dst_arr.as_raw_ptr(),
+                    num_kv_heads,
+                    head_size,
+                    block_size,
+                    kv_mode,
+                    k_out.as_mut_ptr(),
+                    v_out.as_mut_ptr(),
+                    if has_scales {
+                        ks_out.as_mut_ptr()
+                    } else {
+                        std::ptr::null_mut()
+                    },
+                    if has_scales {
+                        vs_out.as_mut_ptr()
+                    } else {
+                        std::ptr::null_mut()
+                    },
+                )
+            };
+            // Wrap EVERY non-null returned handle unconditionally first so an
+            // early error cannot leak any remaining raw `mlx_array*` handles.
+            let mut wrapped_k: Vec<Result<MxArray, String>> = Vec::with_capacity(chunk);
+            let mut wrapped_v: Vec<Result<MxArray, String>> = Vec::with_capacity(chunk);
+            let mut wrapped_ks: Vec<Result<MxArray, String>> =
+                Vec::with_capacity(if has_scales { chunk } else { 0 });
+            let mut wrapped_vs: Vec<Result<MxArray, String>> =
+                Vec::with_capacity(if has_scales { chunk } else { 0 });
+            for i in 0..chunk {
+                wrapped_k.push(
+                    MxArray::from_handle(k_out[i], "compact_kv_path_batch.k_pool")
+                        .map_err(|e| format!("compact_kv_path_for k_pool: {e}")),
+                );
+                wrapped_v.push(
+                    MxArray::from_handle(v_out[i], "compact_kv_path_batch.v_pool")
+                        .map_err(|e| format!("compact_kv_path_for v_pool: {e}")),
+                );
+                if has_scales {
+                    wrapped_ks.push(
+                        MxArray::from_handle(ks_out[i], "compact_kv_path_batch.k_scale")
+                            .map_err(|e| format!("compact_kv_path_for k_scale: {e}")),
+                    );
+                    wrapped_vs.push(
+                        MxArray::from_handle(vs_out[i], "compact_kv_path_batch.v_scale")
+                            .map_err(|e| format!("compact_kv_path_for v_scale: {e}")),
+                    );
+                }
+            }
+            if !ok {
+                return Err(format!(
+                    "compact_kv_path_for: mlx_inkling2_paged_kv_path_commit_batch failed \
+                     (layers={l0}..{}, kv_mode={kv_mode})",
+                    l0 + chunk
+                ));
+            }
+            if has_scales {
+                for (((offset, kp_res), vp_res), (ks_res, vs_res)) in wrapped_k
+                    .into_iter()
+                    .enumerate()
+                    .zip(wrapped_v)
+                    .zip(wrapped_ks.into_iter().zip(wrapped_vs))
+                {
+                    let layer_idx = (l0 + offset) as u32;
+                    self.commit_native_fused_write(layer_idx, kp_res?, vp_res?, ks_res?, vs_res?)?;
+                }
+            } else {
+                for (offset, (kp_res, vp_res)) in wrapped_k.into_iter().zip(wrapped_v).enumerate() {
+                    let layer_idx = (l0 + offset) as u32;
+                    self.commit_native_fused_kv_planes(layer_idx, kp_res?, vp_res?)?;
+                }
+            }
+            l0 += chunk;
+        }
+        Ok(())
+    }
+
+    fn compact_kv_path_single_layer(
+        &mut self,
+        src_arr: &MxArray,
+        dst_arr: &MxArray,
+        num_layers: usize,
+        num_kv_heads: u32,
+        head_size: u32,
+        block_size: u32,
+    ) -> Result<(), String> {
         for layer_idx in 0..num_layers as u32 {
             let (k_pool, v_pool, k_scale, v_scale, kv_mode) =
                 self.native_path_commit_pool_arrays(layer_idx)?;
@@ -9152,8 +9391,7 @@ impl PagedKVCacheAdapter {
             return false;
         }
         device_prefill_mpp_builds()
-            && (self.sliding_window == 0
-                || unsafe { mlx_sys::mlx_paged_prefill_swa_supported() })
+            && (self.sliding_window == 0 || unsafe { mlx_sys::mlx_paged_prefill_swa_supported() })
     }
 
     fn portable_prefill(&self) -> bool {
@@ -9405,6 +9643,317 @@ impl PagedKVCacheAdapter {
             .map_err(|e| format!("paged_prefill_attention: {e}"))?;
         self.prefill_workspace = Some(workspace);
         Ok(attention)
+    }
+
+    /// Muse-Glimmer 1.5 single-dispatch fused Q-norm*`q_scale` + K-norm +
+    /// optional RoPE + KV-head-major `q_staged` write + in-place vLLM paged KV
+    /// write (`D = 128`, BF16 vLLM or INT8 vLLM).
+    ///
+    /// - `qkv_gate`: `[T, row_stride]` or `[1, T, row_stride]` BF16 with
+    ///   `q` at `0..H_q*128`, `k` at `H_q*128..+H_kv*128`, `v` at `..+H_kv*128`.
+    /// - `offsets`: optional `[T]` Int32 per-row RoPE positions (required when
+    ///   `rope_dims > 0`; may be `None` for NoPE layers with `rope_dims == 0`).
+    /// - `slot_mapping`: `[T]` Int64 paged KV slots (`slot < 0` skips KV write).
+    /// - Returns `q_staged` (`[H_kv, align32(T), H_q / H_kv, 128]` BF16,
+    ///   zero-padded in `[T, align32(T))`) and commits the updated pool arrays.
+    #[allow(clippy::too_many_arguments)]
+    pub fn muse_qkv_prep_d128(
+        &mut self,
+        layer_idx: u32,
+        qkv_gate: &MxArray,
+        offsets: Option<&MxArray>,
+        slot_mapping: &MxArray,
+        num_q_heads: u32,
+        q_scale: f32,
+        eps: f32,
+        rope_dims: u32,
+        rope_base: f32,
+        rope_scale: f32,
+        traditional_rope: bool,
+    ) -> Result<MxArray, String> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (
+                layer_idx,
+                qkv_gate,
+                offsets,
+                slot_mapping,
+                num_q_heads,
+                q_scale,
+                eps,
+                rope_dims,
+                rope_base,
+                rope_scale,
+                traditional_rope,
+            );
+            Err("muse_qkv_prep_d128 requires Metal backend".to_string())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if (layer_idx as usize) >= self.layer_kv_pool.num_layers() {
+                return Err(format!(
+                    "muse_qkv_prep_d128: layer_idx {layer_idx} out of range (num_layers = {})",
+                    self.layer_kv_pool.num_layers()
+                ));
+            }
+            let config = self.layer_kv_pool.config();
+            if config.head_size != 128 {
+                return Err(format!(
+                    "muse_qkv_prep_d128: requires head_size == 128, got {}",
+                    config.head_size
+                ));
+            }
+            let layout = self.layer_kv_pool.layout();
+            if layout.values_token_major || layout.keys_token_major {
+                return Err(
+                    "muse_qkv_prep_d128: requires vLLM rank-5 K / rank-4 V pool layout".to_string(),
+                );
+            }
+            let kv_dtype_raw = match self.layer_kv_pool.cache_dtype() {
+                mlx_paged_attn::metal::MetalDtype::BFloat16 => 1u8,
+                mlx_paged_attn::metal::MetalDtype::Int8 => 3u8,
+                other => {
+                    return Err(format!(
+                        "muse_qkv_prep_d128: requires bf16 or int8 pool, got {other:?}"
+                    ));
+                }
+            };
+            let num_kv_heads = config.num_kv_heads;
+            require_paged_gpu_backend("muse_qkv_prep_d128")?;
+            let PoolLayerArrays {
+                key: k_pool,
+                value: v_pool,
+                k_scale,
+                v_scale,
+            } = self.native_pool_arrays_for_layer(layer_idx)?;
+            let mut out_q_staged: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+            let mut out_k_pool: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+            let mut out_v_pool: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+            let mut out_k_scale: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+            let mut out_v_scale: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+            let offsets_ptr = offsets.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+            // SAFETY: all array handles remain live for the duration of the FFI call.
+            let ok = unsafe {
+                mlx_muse_qkv_prep_d128(
+                    qkv_gate.as_raw_ptr(),
+                    offsets_ptr,
+                    slot_mapping.as_raw_ptr(),
+                    k_pool.as_raw_ptr(),
+                    v_pool.as_raw_ptr(),
+                    k_scale.as_raw_ptr(),
+                    v_scale.as_raw_ptr(),
+                    num_q_heads as i32,
+                    num_kv_heads as i32,
+                    self.block_size as i32,
+                    q_scale,
+                    eps,
+                    rope_dims as i32,
+                    rope_base,
+                    rope_scale,
+                    traditional_rope,
+                    kv_dtype_raw,
+                    &mut out_q_staged,
+                    &mut out_k_pool,
+                    &mut out_v_pool,
+                    &mut out_k_scale,
+                    &mut out_v_scale,
+                )
+            };
+            if !ok
+                || out_q_staged.is_null()
+                || out_k_pool.is_null()
+                || out_v_pool.is_null()
+                || out_k_scale.is_null()
+                || out_v_scale.is_null()
+            {
+                return Err(format!(
+                    "muse_qkv_prep_d128: native op refused layer {layer_idx}"
+                ));
+            }
+            let q_staged = MxArray::from_handle(out_q_staged, "muse_qkv_prep_d128.q_staged")
+                .map_err(|e| format!("muse_qkv_prep_d128: q_staged: {e}"))?;
+            let kp = MxArray::from_handle(out_k_pool, "muse_qkv_prep_d128.k_pool")
+                .map_err(|e| format!("muse_qkv_prep_d128: k_pool: {e}"))?;
+            let vp = MxArray::from_handle(out_v_pool, "muse_qkv_prep_d128.v_pool")
+                .map_err(|e| format!("muse_qkv_prep_d128: v_pool: {e}"))?;
+            let ks = MxArray::from_handle(out_k_scale, "muse_qkv_prep_d128.k_scale")
+                .map_err(|e| format!("muse_qkv_prep_d128: k_scale: {e}"))?;
+            let vs = MxArray::from_handle(out_v_scale, "muse_qkv_prep_d128.v_scale")
+                .map_err(|e| format!("muse_qkv_prep_d128: v_scale: {e}"))?;
+            self.commit_native_fused_write(layer_idx, kp, vp, ks, vs)?;
+            Ok(q_staged)
+        }
+    }
+
+    /// Tree-masked in-place paged verify attention for the active sequence over
+    /// `layer_idx`'s pool pages (`1 <= rows <= prefill_plan::VERIFY_TREE_ROWS` = 16).
+    ///
+    /// - `queries`: `[rows, Hq, D]` BF16 (or lazy view when pre-staged `q_staged`
+    ///   is armed via `mlx_paged_prefill_scope_arm`)
+    /// - `committed`: sequence anchor position; committed KV occupies
+    ///   `[0, committed)` and tree rows occupy `[committed, committed + rows)`
+    /// - `tree_rows`: `[rows, 2]` `UInt32` where `tree_rows[r, 0] = ancestors_mask[r]`
+    ///   and `tree_rows[r, 1] = depth[r]` (node `r`'s logical SWA position is
+    ///   `committed + depth[r]`).
+    /// - Never splits the tree across `tile_pieces` so Tile 0 (`0..7`) and Tile 1
+    ///   (`8..15`) share the exact tree anchor `committed`.
+    pub fn paged_prefill_attention_tree(
+        &mut self,
+        layer_idx: u32,
+        queries: &MxArray,
+        committed: u32,
+        tree_rows: &MxArray,
+        pass: mlx_paged_attn::prefill_plan::Pass,
+        scale: f32,
+    ) -> Result<MxArray, String> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (layer_idx, queries, committed, tree_rows, pass, scale);
+            Err("paged_prefill_attention_tree requires Metal backend".to_string())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use mlx_paged_attn::prefill_plan;
+            if (layer_idx as usize) >= self.layer_kv_pool.num_layers() {
+                return Err(format!(
+                    "paged_prefill_attention_tree: layer_idx {layer_idx} out of range \
+                     (num_layers = {})",
+                    self.layer_kv_pool.num_layers()
+                ));
+            }
+            if self.portable_prefill() {
+                return Err(
+                    "paged_prefill_attention_tree: in-place Metal paged prefill is unavailable"
+                        .to_string(),
+                );
+            }
+            let q_meta = KvTensorMeta::from_array(queries, "tree_verify_queries")?;
+            if q_meta.ndim != 3 || q_meta.shape.len() < 3 {
+                return Err(format!(
+                    "paged_prefill_attention_tree: queries must be [rows, query heads, head size]; \
+                     got rank {}",
+                    q_meta.ndim
+                ));
+            }
+            let config = self.layer_kv_pool.config();
+            let (num_kv_heads, head_size) = (config.num_kv_heads, config.head_size);
+            let rows = u32::try_from(q_meta.shape[0]).map_err(|_| {
+                format!(
+                    "paged_prefill_attention_tree: invalid rows {}",
+                    q_meta.shape[0]
+                )
+            })?;
+            if rows == 0 || rows > prefill_plan::VERIFY_TREE_ROWS {
+                return Err(format!(
+                    "paged_prefill_attention_tree: rows {rows} outside 1..={}",
+                    prefill_plan::VERIFY_TREE_ROWS
+                ));
+            }
+            let query_heads = u32::try_from(q_meta.shape[1]).map_err(|_| {
+                format!(
+                    "paged_prefill_attention_tree: invalid query heads {}",
+                    q_meta.shape[1]
+                )
+            })?;
+            if q_meta.shape[2] != i64::from(head_size) {
+                return Err(format!(
+                    "paged_prefill_attention_tree: query head size {} != pool head size {head_size}",
+                    q_meta.shape[2]
+                ));
+            }
+            let tree_dtype = tree_rows
+                .dtype()
+                .map_err(|e| format!("paged_prefill_attention_tree: tree_rows dtype: {e}"))?;
+            let tree_shape = tree_rows
+                .shape()
+                .map_err(|e| format!("paged_prefill_attention_tree: tree_rows shape: {e}"))?;
+            if tree_dtype != DType::Uint32 || tree_shape.as_ref() != [i64::from(rows), 2] {
+                return Err(format!(
+                    "paged_prefill_attention_tree: tree_rows must be UInt32 [{rows}, 2], got \
+                     {tree_dtype:?} {:?}",
+                    tree_shape.as_ref()
+                ));
+            }
+            let kv_dtype_raw = match self.layer_kv_pool.cache_dtype() {
+                mlx_paged_attn::metal::MetalDtype::BFloat16 => 1u8,
+                mlx_paged_attn::metal::MetalDtype::Int8 => 3u8,
+                other => {
+                    return Err(format!(
+                        "paged_prefill_attention_tree: the kernel reads bf16 or int8 pages; \
+                         this pool holds {other:?}"
+                    ));
+                }
+            };
+            require_paged_gpu_backend("paged_prefill_attention_tree")?;
+            let (block_table, _, _, _, _) =
+                self.varlen_prefill_attention_inputs(committed, rows)?;
+            let PoolLayerArrays {
+                key: k_pool,
+                value: v_pool,
+                k_scale,
+                v_scale,
+            } = self.native_pool_arrays_for_layer(layer_idx)?;
+            let effective_history = if self.sliding_window > 0 {
+                committed.min(self.sliding_window)
+            } else {
+                committed
+            };
+            let splits =
+                prefill_plan::splits(pass, rows, effective_history, device_pages_per_split());
+            let bound = prefill_plan::workspace_bound_floats(pass, query_heads, head_size);
+            let workspace = match self.prefill_workspace.take() {
+                Some(held) if held.size().map_err(|e| e.to_string())? >= bound => held,
+                _ => MxArray::zeros(&[bound as i64], Some(DType::Float32))
+                    .map_err(|e| format!("paged_prefill_attention_tree: workspace: {e}"))?,
+            };
+            // Keep the entire verify tree in one launch so Tile 0 and Tile 1 share
+            // the same `committed` tree anchor.
+            let int8_queries = self
+                .int8_queries_from()
+                .is_some_and(|from| committed >= from);
+            let mut attention = std::ptr::null_mut();
+            let mut workspace_out = std::ptr::null_mut();
+            // SAFETY: all input array handles remain live for the duration of the FFI call.
+            let ok = unsafe {
+                mlx_paged_prefill_attention_forward_tree(
+                    queries.as_raw_ptr(),
+                    k_pool.as_raw_ptr(),
+                    v_pool.as_raw_ptr(),
+                    k_scale.as_raw_ptr(),
+                    v_scale.as_raw_ptr(),
+                    block_table.as_raw_ptr(),
+                    workspace.as_raw_ptr(),
+                    tree_rows.as_raw_ptr(),
+                    committed as i32,
+                    splits as i32,
+                    pass.max_splits() as i32,
+                    self.block_size as i32,
+                    query_heads as i32,
+                    num_kv_heads as i32,
+                    head_size as i32,
+                    self.sliding_window as i32,
+                    kv_dtype_raw,
+                    int8_queries,
+                    scale,
+                    &mut attention,
+                    &mut workspace_out,
+                )
+            };
+            if !ok || attention.is_null() || workspace_out.is_null() {
+                return Err(format!(
+                    "paged_prefill_attention_tree: the op refused layer {layer_idx} (rows {rows}, \
+                     committed {committed}, splits {splits}, pass {pass:?}, int8 queries \
+                     {int8_queries})"
+                ));
+            }
+            self.tile_query_launches[usize::from(int8_queries)] += 1;
+            let attention = MxArray::from_handle(attention, "paged_prefill_attention_tree")
+                .map_err(|e| format!("paged_prefill_attention_tree: {e}"))?;
+            let workspace = MxArray::from_handle(workspace_out, "paged_prefill_workspace")
+                .map_err(|e| format!("paged_prefill_attention_tree: {e}"))?;
+            self.prefill_workspace = Some(workspace);
+            Ok(attention)
+        }
     }
 
     /// Gather the first `total_context` paged K/V positions into flat,
@@ -10779,6 +11328,12 @@ impl PagedKVCacheAdapter {
     ///
     /// Returns the number of block Arc references that were freed (i.e.
     /// the number of blocks in the table at release time).
+    /// Drop any lazy `prefill_workspace` handle so an aborted prefill graph
+    /// cannot be replayed by a subsequent peer prefill reusing freed blocks.
+    pub(crate) fn clear_prefill_workspace(&mut self) {
+        self.prefill_workspace = None;
+    }
+
     pub fn release_request(&mut self) -> Result<u32, String> {
         // A failed turn leaves the workspace lazy on its abandoned attention
         // graph and pool writes; the next launch would evaluate that graph.
@@ -12610,5 +13165,274 @@ pub mod test_hooks {
 
     pub fn pool_growth_lock() -> &'static Mutex<()> {
         crate::cache_limit::pool_growth_lock()
+    }
+}
+
+#[cfg(test)]
+mod compact_kv_path_batch_tests {
+    use std::sync::{Arc, Mutex};
+
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::{BlockAllocator, LayerKVPool, PagedAttentionConfig};
+
+    use super::PagedKVCacheAdapter;
+    use crate::array::{DType, MxArray};
+
+    fn make_adapter_pair(
+        num_layers: usize,
+        cache_dtype: MetalDtype,
+        sliding_window: Option<u32>,
+    ) -> Option<(PagedKVCacheAdapter, PagedKVCacheAdapter)> {
+        if !crate::accelerator::host_has_metal() {
+            return None;
+        }
+        let cfg = PagedAttentionConfig {
+            block_size: 16,
+            gpu_memory_mb: 256,
+            head_size: 128,
+            num_kv_heads: 2,
+            num_layers: num_layers as u32,
+            max_seq_len: Some(128),
+            max_batch_size: Some(1),
+        };
+        let num_blocks = 8u32;
+        let pool_batch = match LayerKVPool::new(cfg.clone(), num_blocks, num_blocks, cache_dtype) {
+            Ok(pool) => Arc::new(pool),
+            Err(e) if e.contains("No Metal device found") => return None,
+            Err(e) => panic!("LayerKVPool::new (batch) failed: {e}"),
+        };
+        let pool_ref = Arc::new(
+            LayerKVPool::new(cfg, num_blocks, num_blocks, cache_dtype)
+                .expect("LayerKVPool::new (ref) failed"),
+        );
+        let alloc_batch = Arc::new(Mutex::new(BlockAllocator::new(num_blocks, num_blocks, 16)));
+        let alloc_ref = Arc::new(Mutex::new(BlockAllocator::new(num_blocks, num_blocks, 16)));
+        let (a_batch, a_ref) = match sliding_window {
+            Some(sw) => (
+                PagedKVCacheAdapter::new_sliding(alloc_batch, pool_batch, 16, sw, 128)
+                    .expect("new_sliding (batch)"),
+                PagedKVCacheAdapter::new_sliding(alloc_ref, pool_ref, 16, sw, 128)
+                    .expect("new_sliding (ref)"),
+            ),
+            None => (
+                PagedKVCacheAdapter::new(alloc_batch, pool_batch, 16).expect("new (batch)"),
+                PagedKVCacheAdapter::new(alloc_ref, pool_ref, 16).expect("new (ref)"),
+            ),
+        };
+        Some((a_batch, a_ref))
+    }
+
+    fn seed_identical_kv(
+        a_batch: &mut PagedKVCacheAdapter,
+        a_ref: &mut PagedKVCacheAdapter,
+        num_layers: usize,
+        num_tokens: usize,
+    ) {
+        let tokens: Vec<u32> = (1..=num_tokens as u32).collect();
+        a_batch.reset_for_new_request(1).unwrap();
+        a_ref.reset_for_new_request(1).unwrap();
+        a_batch.record_tokens(&tokens).unwrap();
+        a_ref.record_tokens(&tokens).unwrap();
+
+        let num_kv_heads = 2usize;
+        let head_size = 128usize;
+        let total = num_tokens * num_kv_heads * head_size;
+        for layer_idx in 0..num_layers {
+            let mut k_vals = Vec::with_capacity(total);
+            let mut v_vals = Vec::with_capacity(total);
+            let layer_scale = 0.25 + (layer_idx as f32) * 0.037;
+            for t in 0..num_tokens {
+                let tok_scale = 0.5 + ((t * 7 + layer_idx * 3) % 19) as f32 * 0.13;
+                for h in 0..num_kv_heads {
+                    for d in 0..head_size {
+                        let base = (((layer_idx * 131 + t * 53 + h * 29 + d * 11) % 257) as f32
+                            - 128.0)
+                            / 64.0;
+                        k_vals.push(base * layer_scale * tok_scale);
+                        let base_v = (((layer_idx * 97 + t * 41 + h * 17 + d * 7) % 251) as f32
+                            - 125.0)
+                            / 64.0;
+                        v_vals.push(base_v * layer_scale * (tok_scale + 0.17));
+                    }
+                }
+            }
+            let shape = [num_tokens as i64, num_kv_heads as i64, head_size as i64];
+            let k_bf16 = MxArray::from_float32(&k_vals, &shape)
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let v_bf16 = MxArray::from_float32(&v_vals, &shape)
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            a_batch
+                .update_keys_values_native(layer_idx as u32, &k_bf16, &v_bf16, 0)
+                .unwrap();
+            a_ref
+                .update_keys_values_native(layer_idx as u32, &k_bf16, &v_bf16, 0)
+                .unwrap();
+        }
+        a_batch.eval_pending_pool_writes().unwrap();
+        a_ref.eval_pending_pool_writes().unwrap();
+    }
+
+    fn run_single_layer_compact(
+        adapter: &mut PagedKVCacheAdapter,
+        seq_id: u32,
+        anchor: u32,
+        accepted_rows: &[usize],
+    ) {
+        adapter.activate_request(seq_id).unwrap();
+        let table = adapter.block_table.as_ref().unwrap();
+        let mut src_slots = Vec::new();
+        let mut dst_slots = Vec::new();
+        for (d, &row) in accepted_rows.iter().enumerate() {
+            if row == d {
+                continue;
+            }
+            src_slots.push(table.absolute_slot_index(anchor + row as u32).unwrap());
+            dst_slots.push(table.absolute_slot_index(anchor + d as u32).unwrap());
+        }
+        let n = src_slots.len() as i64;
+        let src_arr = MxArray::from_int64(&src_slots, &[n]).unwrap();
+        let dst_arr = MxArray::from_int64(&dst_slots, &[n]).unwrap();
+        let num_layers = adapter.layer_kv_pool.num_layers();
+        let num_kv_heads = adapter.layer_kv_pool.config().num_kv_heads;
+        let head_size = adapter.layer_kv_pool.config().head_size;
+        let block_size = adapter.block_size;
+        adapter
+            .compact_kv_path_single_layer(
+                &src_arr,
+                &dst_arr,
+                num_layers,
+                num_kv_heads,
+                head_size,
+                block_size,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn compact_kv_path_batch_matches_single_layer_bit_identical_bf16_swa() {
+        // 39 SWA layers (exact Muse-Glimmer SWA geometry -> spans 3 direct-bound chunks: 14+14+11).
+        let num_layers = 39usize;
+        let Some((mut a_batch, mut a_ref)) =
+            make_adapter_pair(num_layers, MetalDtype::BFloat16, Some(64))
+        else {
+            return;
+        };
+        // 28 tokens = anchor 12 + 16 tree rows, crossing block boundary 15 -> 16.
+        seed_identical_kv(&mut a_batch, &mut a_ref, num_layers, 28);
+
+        // Verify kv_mode == 1 (BF16 vLLM x=8).
+        assert_eq!(a_batch.native_path_commit_pool_arrays(0).unwrap().4, 1);
+
+        // Pass 1: cross-block non-contiguous tree compaction (`17->14, 21->15, 26->16`).
+        let path1 = [0usize, 1, 5, 9, 14];
+        a_batch.compact_kv_path_for(1, 12, &path1).unwrap();
+        run_single_layer_compact(&mut a_ref, 1, 12, &path1);
+
+        // Pass 2: overlapping sequential compaction (`14->13, 15->14, 17->15, 18->16`)
+        // chained directly on top of Pass 1's lazy batched outputs (verifying MLX
+        // intra-CB RAW/WAR/WAW barriers across consecutive batched compactions!).
+        let path2 = [0usize, 2, 3, 5, 6];
+        a_batch.compact_kv_path_for(1, 12, &path2).unwrap();
+        run_single_layer_compact(&mut a_ref, 1, 12, &path2);
+
+        a_batch.eval_pending_pool_writes().unwrap();
+        a_ref.eval_pending_pool_writes().unwrap();
+
+        for layer_idx in 0..num_layers as u32 {
+            let (kb, vb, _, _, _) = a_batch.native_path_commit_pool_arrays(layer_idx).unwrap();
+            let (kr, vr, _, _, _) = a_ref.native_path_commit_pool_arrays(layer_idx).unwrap();
+            let kb_bits = kb.to_uint16_native().unwrap();
+            let kr_bits = kr.to_uint16_native().unwrap();
+            assert_eq!(
+                kb_bits, kr_bits,
+                "kv_mode=1 BF16 SWA layer {layer_idx} K pool must be 0-ULP bit-identical"
+            );
+            let vb_bits = vb.to_uint16_native().unwrap();
+            let vr_bits = vr.to_uint16_native().unwrap();
+            assert_eq!(
+                vb_bits, vr_bits,
+                "kv_mode=1 BF16 SWA layer {layer_idx} V pool must be 0-ULP bit-identical"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_kv_path_batch_matches_single_layer_bit_identical_int8_full() {
+        // 13 Full layers (exact Muse-Glimmer Full geometry -> spans 2 direct-bound chunks: 7+6).
+        let num_layers = 13usize;
+        let Some((mut a_batch, mut a_ref)) = make_adapter_pair(num_layers, MetalDtype::Int8, None)
+        else {
+            return;
+        };
+        // 28 tokens = anchor 12 + 16 tree rows, crossing block boundary 15 -> 16.
+        seed_identical_kv(&mut a_batch, &mut a_ref, num_layers, 28);
+
+        // Verify kv_mode == 3 (INT8 vLLM x=16 + FP32 scale planes).
+        assert_eq!(a_batch.native_path_commit_pool_arrays(0).unwrap().4, 3);
+
+        // Pass 1: cross-block non-contiguous tree compaction (`17->14, 21->15, 26->16`).
+        let path1 = [0usize, 1, 5, 9, 14];
+        a_batch.compact_kv_path_for(1, 12, &path1).unwrap();
+        run_single_layer_compact(&mut a_ref, 1, 12, &path1);
+
+        // Pass 2: overlapping sequential compaction (`14->13, 15->14, 17->15, 18->16`)
+        // chained directly on top of Pass 1's lazy batched outputs.
+        let path2 = [0usize, 2, 3, 5, 6];
+        a_batch.compact_kv_path_for(1, 12, &path2).unwrap();
+        run_single_layer_compact(&mut a_ref, 1, 12, &path2);
+
+        a_batch.eval_pending_pool_writes().unwrap();
+        a_ref.eval_pending_pool_writes().unwrap();
+
+        for layer_idx in 0..num_layers as u32 {
+            let (kb, vb, ksb, vsb, _) = a_batch.native_path_commit_pool_arrays(layer_idx).unwrap();
+            let (kr, vr, ksr, vsr, _) = a_ref.native_path_commit_pool_arrays(layer_idx).unwrap();
+            assert_eq!(
+                kb.to_int8().unwrap(),
+                kr.to_int8().unwrap(),
+                "kv_mode=3 INT8 Full layer {layer_idx} K pool must be 0-ULP bit-identical"
+            );
+            assert_eq!(
+                vb.to_int8().unwrap(),
+                vr.to_int8().unwrap(),
+                "kv_mode=3 INT8 Full layer {layer_idx} V pool must be 0-ULP bit-identical"
+            );
+            let ksb_bits: Vec<u32> = ksb
+                .to_float32_vec()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            let ksr_bits: Vec<u32> = ksr
+                .to_float32_vec()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            assert_eq!(
+                ksb_bits, ksr_bits,
+                "kv_mode=3 INT8 Full layer {layer_idx} K scale must be 0-ULP bit-identical"
+            );
+            let vsb_bits: Vec<u32> = vsb
+                .to_float32_vec()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            let vsr_bits: Vec<u32> = vsr
+                .to_float32_vec()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            assert_eq!(
+                vsb_bits, vsr_bits,
+                "kv_mode=3 INT8 Full layer {layer_idx} V scale must be 0-ULP bit-identical"
+            );
+        }
     }
 }

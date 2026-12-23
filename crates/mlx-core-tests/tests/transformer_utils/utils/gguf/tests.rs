@@ -473,7 +473,9 @@ async fn muse_native_disable_companion_draft_ignores_malformed_and_ambiguous_sib
         false,
     )
     .await
-    .expect("reopening prepared asset dir with deleted companion must succeed when draft is disabled");
+    .expect(
+        "reopening prepared asset dir with deleted companion must succeed when draft is disabled",
+    );
     match &reopened {
         CheckpointSource::Gguf(ckpt) => {
             assert!(ckpt.companion.is_none());
@@ -5018,10 +5020,22 @@ fn muse_glimmer_dflash2_gguf_maps_selector_quant_groups_and_sets_half_split_rope
 
     // Muse-Glimmer 1.5 DFlash2 GGUF must set `dflash_config.rope_layout == "half_split"`.
     let mut dflash2_meta = complete_muse_glimmer_dflash_metadata();
-    dflash2_meta.insert("dflash.conv_kernel_size".to_string(), GgufMetaValue::Uint32(2));
-    dflash2_meta.insert("dflash.conv_group_size".to_string(), GgufMetaValue::Uint32(16));
-    dflash2_meta.insert("dflash.selector_rank".to_string(), GgufMetaValue::Uint32(64));
-    dflash2_meta.insert("dflash.selector_top_k".to_string(), GgufMetaValue::Uint32(4));
+    dflash2_meta.insert(
+        "dflash.conv_kernel_size".to_string(),
+        GgufMetaValue::Uint32(2),
+    );
+    dflash2_meta.insert(
+        "dflash.conv_group_size".to_string(),
+        GgufMetaValue::Uint32(16),
+    );
+    dflash2_meta.insert(
+        "dflash.selector_rank".to_string(),
+        GgufMetaValue::Uint32(64),
+    );
+    dflash2_meta.insert(
+        "dflash.selector_top_k".to_string(),
+        GgufMetaValue::Uint32(4),
+    );
 
     let dflash2_gguf = GgufFile {
         version: GGUF_VERSION_3,

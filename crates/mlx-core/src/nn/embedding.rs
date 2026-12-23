@@ -201,26 +201,46 @@ impl Embedding {
             );
         }
         if let Some(ref q) = self.quantized_packed {
-            // Gather the selected rows of EACH packed tensor on axis 0, then
-            // dequantize the gathered rows along the last axis.
-            let gathered_w = q.weight.take(indices, 0)?;
-            let gathered_s = q.scales.take(indices, 0)?;
-            let gathered = if is_sym_q8_g32(q) {
-                let target_dt = q.output_dtype.unwrap_or(gathered_s.dtype()?);
-                dequantize_sym_q8_g32(&gathered_w, &gathered_s, target_dt)?
+            // Fast 1-dispatch zero-budget Metal path for Q4_K (row-major &
+            // Tiled64, standard Q4_K & uniform Q4_KU). Avoids 3x `take` (which
+            // binds the full packed table against MLX's 50 MB CB budget and
+            // forces CB splits every decode cycle) plus a separate dequantize.
+            let fused_q4k = if crate::accelerator::metal_ops_available()
+                && q.bits == 4
+                && q.group_size == 32
+                && (q.mode == "q4k" || q.mode == "q4k@t64")
+                && let Some(ref biases) = q.biases
+                && matches!(indices.dtype()?, DType::Int32 | DType::Uint32)
+            {
+                let is_tiled64 = q.mode == "q4k@t64";
+                let is_uniform = biases.dtype()? == DType::Float32;
+                let k_i64 = q.weight.shape_at(1)? * 8;
+                if k_i64 > 0 && k_i64 <= i64::from(i32::MAX) && k_i64 % 256 == 0 {
+                    let raw = unsafe {
+                        sys::mlx_q4k_embedding_lookup(
+                            indices.as_raw_ptr(),
+                            q.weight.as_raw_ptr(),
+                            q.scales.as_raw_ptr(),
+                            biases.as_raw_ptr(),
+                            is_tiled64,
+                            is_uniform,
+                            DType::BFloat16 as i32,
+                            k_i64 as i32,
+                        )
+                    };
+                    if !raw.is_null() {
+                        Some(MxArray::from_handle(raw, "q4k_embedding_lookup")?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
-                let gathered_b = match q.biases {
-                    Some(ref b) => Some(b.take(indices, 0)?),
-                    None => None,
-                };
-                let mut g = dequantize(
-                    &gathered_w,
-                    &gathered_s,
-                    gathered_b.as_ref(),
-                    q.group_size,
-                    q.bits,
-                    &q.mode,
-                )?;
+                None
+            };
+
+            let gathered = if let Some(mut g) = fused_q4k {
                 if let Some(ref outer) = q.outer_scale {
                     let orig_dt = g.dtype()?;
                     let g_f32 = if orig_dt == DType::Float32 {
@@ -241,6 +261,48 @@ impl Embedding {
                     g = g.astype(target_dt)?;
                 }
                 g
+            } else {
+                // Gather the selected rows of EACH packed tensor on axis 0, then
+                // dequantize the gathered rows along the last axis.
+                let gathered_w = q.weight.take(indices, 0)?;
+                let gathered_s = q.scales.take(indices, 0)?;
+                if is_sym_q8_g32(q) {
+                    let target_dt = q.output_dtype.unwrap_or(gathered_s.dtype()?);
+                    dequantize_sym_q8_g32(&gathered_w, &gathered_s, target_dt)?
+                } else {
+                    let gathered_b = match q.biases {
+                        Some(ref b) => Some(b.take(indices, 0)?),
+                        None => None,
+                    };
+                    let mut g = dequantize(
+                        &gathered_w,
+                        &gathered_s,
+                        gathered_b.as_ref(),
+                        q.group_size,
+                        q.bits,
+                        &q.mode,
+                    )?;
+                    if let Some(ref outer) = q.outer_scale {
+                        let orig_dt = g.dtype()?;
+                        let g_f32 = if orig_dt == DType::Float32 {
+                            g
+                        } else {
+                            g.astype(DType::Float32)?
+                        };
+                        let scaled = g_f32.mul(outer)?;
+                        let target_dt = q.output_dtype.unwrap_or(orig_dt);
+                        g = if target_dt == DType::Float32 {
+                            scaled
+                        } else {
+                            scaled.astype(target_dt)?
+                        };
+                    } else if let Some(target_dt) = q.output_dtype
+                        && g.dtype()? != target_dt
+                    {
+                        g = g.astype(target_dt)?;
+                    }
+                    g
+                }
             };
             return match self.hadamard.as_ref() {
                 Some(t) => t.apply(&gathered, true),
@@ -1114,4 +1176,437 @@ fn dequantize_inner(
         )
     };
     MxArray::from_handle(handle, "dequantize_embedding")
+}
+
+#[cfg(test)]
+mod q4k_embed_tests {
+    use super::*;
+
+    /// Deterministic PRNG (xorshift64*) so tests are 100% reproducible without
+    /// external rand dependencies.
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn next_u32(&mut self) -> u32 {
+            (self.next_u64() >> 32) as u32
+        }
+        fn next_u8(&mut self) -> u8 {
+            (self.next_u64() >> 56) as u8
+        }
+    }
+
+    /// Encode a small float32 into an IEEE-754 float16 bit pattern (normal/zero).
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32;
+        let frac = bits & 0x007f_ffff;
+        if exp == 0 {
+            return sign;
+        }
+        let f16_exp = exp - 127 + 15;
+        if f16_exp <= 0 {
+            return sign;
+        }
+        if f16_exp >= 31 {
+            return sign | 0x7bff; // max finite f16
+        }
+        sign | ((f16_exp as u16) << 10) | ((frac >> 13) as u16)
+    }
+
+    /// Build synthetic row-major Q4_K weight/scales/biases with realistic
+    /// positive/negative/zero/subnormal float16 super-scales.
+    fn make_row_major_q4k(
+        vocab: usize,
+        k: usize,
+        uniform_subblocks: bool,
+        seed: u64,
+    ) -> (MxArray, MxArray, MxArray) {
+        assert_eq!(k % 256, 0);
+        let mut rng = Rng(seed);
+        let w_cols = k / 8;
+        let s_cols = k / 16;
+        let b_cols = k / 128;
+
+        let mut w_data = Vec::with_capacity(vocab * w_cols);
+        for _ in 0..(vocab * w_cols) {
+            w_data.push(rng.next_u32());
+        }
+
+        let mut s_data = Vec::with_capacity(vocab * s_cols);
+        let nsb = k / 256;
+        for _ in 0..(vocab * nsb) {
+            if uniform_subblocks {
+                let sc = rng.next_u8() & 0x3f;
+                let m = rng.next_u8() & 0x3f;
+                for _ in 0..8 {
+                    s_data.push(sc);
+                    s_data.push(m);
+                }
+            } else {
+                for _ in 0..8 {
+                    s_data.push(rng.next_u8() & 0x3f);
+                    s_data.push(rng.next_u8() & 0x3f);
+                }
+            }
+        }
+
+        let mut b_f16 = Vec::with_capacity(vocab * b_cols);
+        for i in 0..(vocab * b_cols) {
+            let bits = match i % 19 {
+                0 => 0x0000u16, // +0.0
+                1 => 0x0001u16, // smallest f16 subnormal (2^-24)
+                2 => 0x03ffu16, // largest f16 subnormal
+                3 => 0x8001u16, // negative subnormal
+                _ => {
+                    let mag = ((rng.next_u32() % 1000) as f32) * 1e-4;
+                    let signed = if (rng.next_u8() & 1) == 0 { mag } else { -mag };
+                    f32_to_f16_bits(signed)
+                }
+            };
+            b_f16.push(bits);
+        }
+
+        let w = MxArray::from_uint32(&w_data, &[vocab as i64, w_cols as i64]).unwrap();
+        let scales = MxArray::from_uint8(&s_data, &[vocab as i64, s_cols as i64]).unwrap();
+        let biases = MxArray::from_float16(&b_f16, &[vocab as i64, b_cols as i64]).unwrap();
+        (w, scales, biases)
+    }
+
+    /// Permute row-major Q4_K `[V, ...]` (`V % 64 == 0, K % 256 == 0`) into the
+    /// exact Tiled64 layout (`mlx_kquant.h`).
+    fn repack_to_tiled64(
+        w: &MxArray,
+        scales: &MxArray,
+        biases: &MxArray,
+        vocab: usize,
+        k: usize,
+    ) -> (MxArray, MxArray, MxArray) {
+        assert_eq!(vocab % 64, 0);
+        assert_eq!(k % 256, 0);
+        let tiles = vocab as i64 / 64;
+        let units = k as i64 / 32;
+        let nsb = k as i64 / 256;
+
+        // w: [tiles, 64, units, 4] -> [tiles, units, 64, 4] -> [vocab, K/8]
+        let w_t = w
+            .reshape(&[tiles, 64, units, 4])
+            .unwrap()
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap()
+            .reshape(&[vocab as i64, (k / 8) as i64])
+            .unwrap();
+        // scales: [tiles, 64, nsb, 16] -> [tiles, nsb, 64, 16] -> [vocab, K/16]
+        let s_t = scales
+            .reshape(&[tiles, 64, nsb, 16])
+            .unwrap()
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap()
+            .reshape(&[vocab as i64, (k / 16) as i64])
+            .unwrap();
+        // biases: [tiles, 64, nsb, 2] -> [tiles, nsb, 64, 2] -> [vocab, K/128]
+        let b_t = biases
+            .reshape(&[tiles, 64, nsb, 2])
+            .unwrap()
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap()
+            .reshape(&[vocab as i64, (k / 128) as i64])
+            .unwrap();
+        MxArray::eval_arrays(&[&w_t, &s_t, &b_t]).unwrap();
+        (w_t, s_t, b_t)
+    }
+
+    /// Pre-bake uniform `q4ku` float32 `[vocab, K/128]` biases from a
+    /// uniform-subblock Q4_K `(scales, biases)` pair (exact same formula as
+    /// `QuantizedLinear::try_compact_q4k_uniform`).
+    fn bake_uniform_biases(
+        scales: &MxArray,
+        biases: &MxArray,
+        vocab: usize,
+        k: usize,
+    ) -> (MxArray, MxArray) {
+        let total_sb = (vocab * (k / 256)) as i64;
+        let s_first = scales
+            .reshape(&[total_sb, 8, 2])
+            .unwrap()
+            .min(Some(&[1]), Some(false))
+            .unwrap();
+        let sign = MxArray::from_float32(&[1.0f32, -1.0f32], &[1, 2]).unwrap();
+        let ub = biases
+            .reshape(&[total_sb, 2])
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .mul(&s_first.astype(DType::Float32).unwrap())
+            .unwrap()
+            .mul(&sign)
+            .unwrap()
+            .reshape(&[vocab as i64, (k / 128) as i64])
+            .unwrap();
+        let sentinel = MxArray::zeros(&[1], Some(DType::Uint8)).unwrap();
+        MxArray::eval_arrays(&[&ub, &sentinel]).unwrap();
+        (sentinel, ub)
+    }
+
+    /// Reference path: `take x 3` + `mlx_dequantize("q4k")` at exact `out_dtype`.
+    fn reference_q4k_lookup(
+        ids: &MxArray,
+        w: &MxArray,
+        scales: &MxArray,
+        biases: &MxArray,
+        out_dtype: DType,
+    ) -> MxArray {
+        let gw = w.take(ids, 0).unwrap();
+        let gs = scales.take(ids, 0).unwrap();
+        let gb = biases.take(ids, 0).unwrap();
+        let handle = unsafe {
+            sys::mlx_dequantize(
+                gw.as_raw_ptr(),
+                gs.as_raw_ptr(),
+                gb.as_raw_ptr(),
+                32,
+                4,
+                out_dtype as i32,
+                c"q4k".as_ptr(),
+            )
+        };
+        MxArray::from_handle(handle, "ref_q4k_dequant").unwrap()
+    }
+
+    fn assert_bit_exact(got: &MxArray, expected: &MxArray, dt: DType, label: &str) {
+        assert_eq!(
+            got.shape().unwrap().as_ref(),
+            expected.shape().unwrap().as_ref(),
+            "{label}: shape mismatch"
+        );
+        assert_eq!(got.dtype().unwrap(), dt, "{label}: got dtype mismatch");
+        assert_eq!(
+            expected.dtype().unwrap(),
+            dt,
+            "{label}: expected dtype mismatch"
+        );
+        MxArray::eval_arrays(&[got, expected]).unwrap();
+        match dt {
+            DType::Float32 => {
+                let a = got.to_float32_vec().unwrap();
+                let b = expected.to_float32_vec().unwrap();
+                assert_eq!(a.len(), b.len(), "{label}: len mismatch");
+                for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "{label}: f32 bit mismatch at idx {i}: got {x} (0x{:08x}) vs expected {y} (0x{:08x})",
+                        x.to_bits(),
+                        y.to_bits()
+                    );
+                }
+            }
+            DType::BFloat16 | DType::Float16 => {
+                let a = got.to_uint16_native().unwrap();
+                let b = expected.to_uint16_native().unwrap();
+                assert_eq!(a.len(), b.len(), "{label}: len mismatch");
+                for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+                    assert_eq!(
+                        x, y,
+                        "{label}: {dt:?} 16-bit mismatch at idx {i}: got 0x{x:04x} vs expected 0x{y:04x}"
+                    );
+                }
+            }
+            other => panic!("unexpected dtype {other:?}"),
+        }
+    }
+
+    fn call_q4k_embed(
+        ids: &MxArray,
+        w: &MxArray,
+        scales: &MxArray,
+        biases: &MxArray,
+        is_tiled64: bool,
+        is_uniform: bool,
+        out_dtype: DType,
+        k: usize,
+    ) -> MxArray {
+        let raw = unsafe {
+            sys::mlx_q4k_embedding_lookup(
+                ids.as_raw_ptr(),
+                w.as_raw_ptr(),
+                scales.as_raw_ptr(),
+                biases.as_raw_ptr(),
+                is_tiled64,
+                is_uniform,
+                out_dtype as i32,
+                k as i32,
+            )
+        };
+        assert!(!raw.is_null(), "mlx_q4k_embedding_lookup returned null");
+        MxArray::from_handle(raw, "q4k_embed_test").unwrap()
+    }
+
+    #[test]
+    fn q4k_embedding_lookup_0ulp_parity_standard_and_uniform_row_major_and_tiled64() {
+        if !crate::accelerator::metal_ops_available() {
+            return;
+        }
+        let vocab = 128usize; // divisible by 64 for Tiled64
+        let k = 512usize; // divisible by 256
+
+        // 1. Standard Q4_K (distinct sub-block scales) — RowMajor + Tiled64
+        let (w_rm, s_rm, b_rm) = make_row_major_q4k(vocab, k, false, 0xA11CE_5EED);
+        let (w_t64, s_t64, b_t64) = repack_to_tiled64(&w_rm, &s_rm, &b_rm, vocab, k);
+
+        let mut emb_rm = Embedding::new_uninitialized(vocab as u32, k as u32).unwrap();
+        emb_rm
+            .load_quantized_packed(&w_rm, &s_rm, Some(&b_rm), 32, 4, "q4k")
+            .unwrap();
+        let mut emb_t64 = Embedding::new_uninitialized(vocab as u32, k as u32).unwrap();
+        emb_t64
+            .load_quantized_packed(&w_t64, &s_t64, Some(&b_t64), 32, 4, "q4k@t64")
+            .unwrap();
+
+        let mut rng = Rng(0x1234_5678_9ABC_DEF0);
+        for &m in &[1usize, 8, 16, 2048] {
+            let ids_i32: Vec<i32> = (0..m)
+                .map(|i| {
+                    if i % 11 == 5 {
+                        // Negative index matching MLX `take` wrap-around.
+                        -((rng.next_u32() % (vocab as u32 - 1) + 1) as i32)
+                    } else {
+                        (rng.next_u32() % vocab as u32) as i32
+                    }
+                })
+                .collect();
+            let ids = MxArray::from_int32(&ids_i32, &[m as i64]).unwrap();
+
+            for &dt in &[DType::BFloat16, DType::Float16, DType::Float32] {
+                let ref_out = reference_q4k_lookup(&ids, &w_rm, &s_rm, &b_rm, dt);
+                let got_rm = call_q4k_embed(&ids, &w_rm, &s_rm, &b_rm, false, false, dt, k);
+                let got_t64 = call_q4k_embed(&ids, &w_t64, &s_t64, &b_t64, true, false, dt, k);
+                assert_bit_exact(&got_rm, &ref_out, dt, &format!("std_rm M={m} {dt:?}"));
+                assert_bit_exact(&got_t64, &ref_out, dt, &format!("std_t64 M={m} {dt:?}"));
+            }
+
+            // End-to-end `Embedding::forward` (BF16) for both RowMajor and Tiled64.
+            let ref_bf16 = reference_q4k_lookup(&ids, &w_rm, &s_rm, &b_rm, DType::BFloat16);
+            let fwd_rm = emb_rm.forward(&ids).unwrap();
+            let fwd_t64 = emb_t64.forward(&ids).unwrap();
+            assert_bit_exact(
+                &fwd_rm,
+                &ref_bf16,
+                DType::BFloat16,
+                &format!("fwd_rm M={m}"),
+            );
+            assert_bit_exact(
+                &fwd_t64,
+                &ref_bf16,
+                DType::BFloat16,
+                &format!("fwd_t64 M={m}"),
+            );
+        }
+
+        // 2. Uniform Q4_KU (identical sub-block scales per 256-elem super-block) — RowMajor + Tiled64
+        let (wu_rm, su_rm, bu_rm) = make_row_major_q4k(vocab, k, true, 0xCAFE_BABE);
+        let (wu_t64, su_t64, bu_t64) = repack_to_tiled64(&wu_rm, &su_rm, &bu_rm, vocab, k);
+        let (sent_rm, ub_rm) = bake_uniform_biases(&su_rm, &bu_rm, vocab, k);
+        let (sent_t64, ub_t64) = bake_uniform_biases(&su_t64, &bu_t64, vocab, k);
+
+        let mut emb_u_rm = Embedding::new_uninitialized(vocab as u32, k as u32).unwrap();
+        emb_u_rm
+            .load_quantized_packed(&wu_rm, &sent_rm, Some(&ub_rm), 32, 4, "q4k")
+            .unwrap();
+        let mut emb_u_t64 = Embedding::new_uninitialized(vocab as u32, k as u32).unwrap();
+        emb_u_t64
+            .load_quantized_packed(&wu_t64, &sent_t64, Some(&ub_t64), 32, 4, "q4k@t64")
+            .unwrap();
+
+        for &m in &[1usize, 8, 16, 2048] {
+            let ids_u32: Vec<u32> = (0..m).map(|_| rng.next_u32() % vocab as u32).collect();
+            let ids = MxArray::from_uint32(&ids_u32, &[m as i64]).unwrap();
+
+            for &dt in &[DType::BFloat16, DType::Float16, DType::Float32] {
+                let ref_out = reference_q4k_lookup(&ids, &wu_rm, &su_rm, &bu_rm, dt);
+                let got_u_rm = call_q4k_embed(&ids, &wu_rm, &sent_rm, &ub_rm, false, true, dt, k);
+                let got_u_t64 =
+                    call_q4k_embed(&ids, &wu_t64, &sent_t64, &ub_t64, true, true, dt, k);
+                assert_bit_exact(&got_u_rm, &ref_out, dt, &format!("u_rm M={m} {dt:?}"));
+                assert_bit_exact(&got_u_t64, &ref_out, dt, &format!("u_t64 M={m} {dt:?}"));
+            }
+
+            let ref_bf16 = reference_q4k_lookup(&ids, &wu_rm, &su_rm, &bu_rm, DType::BFloat16);
+            assert_bit_exact(
+                &emb_u_rm.forward(&ids).unwrap(),
+                &ref_bf16,
+                DType::BFloat16,
+                &format!("fwd_u_rm M={m}"),
+            );
+            assert_bit_exact(
+                &emb_u_t64.forward(&ids).unwrap(),
+                &ref_bf16,
+                DType::BFloat16,
+                &format!("fwd_u_t64 M={m}"),
+            );
+        }
+
+        // 3. Edge cases: 2D non-contiguous (transposed) ids, empty ids, and OOB zero-guard.
+        let ids_2d = MxArray::from_int32(&[0, 17, 63, 64, 95, 127], &[2, 3]).unwrap();
+        let ids_t = ids_2d.transpose(Some(&[1, 0])).unwrap(); // [3, 2], non-contiguous
+        let ref_t = reference_q4k_lookup(&ids_t, &w_rm, &s_rm, &b_rm, DType::BFloat16);
+        let got_t = emb_rm.forward(&ids_t).unwrap();
+        assert_bit_exact(&got_t, &ref_t, DType::BFloat16, "non_contiguous_2d_ids");
+
+        let empty_ids = MxArray::from_int32(&[], &[0, 3]).unwrap();
+        let got_empty = emb_rm.forward(&empty_ids).unwrap();
+        assert_eq!(got_empty.shape().unwrap().as_ref(), &[0, 3, k as i64]);
+        got_empty.eval();
+
+        // Out-of-bounds positive & negative IDs must safely produce zeros.
+        let oob_ids = MxArray::from_int32(
+            &[-(vocab as i32) - 1, vocab as i32, i32::MAX, i32::MIN],
+            &[4],
+        )
+        .unwrap();
+        let oob_out = emb_rm.forward(&oob_ids).unwrap();
+        oob_out.eval();
+        let oob_bits = oob_out.to_uint16_native().unwrap();
+        assert_eq!(oob_bits.len(), 4 * k);
+        assert!(
+            oob_bits.iter().all(|&b| b == 0),
+            "OOB token IDs must zero-fill output rows safely"
+        );
+
+        // Distinct output dtypes on identical inputs in one eval must stay distinct
+        // (regression test for `Q4KEmbeddingLookup::is_equivalent` including `out_dtype_`).
+        let same_ids = MxArray::from_int32(&[0, 5, 63, 127], &[4]).unwrap();
+        let out_bf16 = call_q4k_embed(
+            &same_ids,
+            &w_rm,
+            &s_rm,
+            &b_rm,
+            false,
+            false,
+            DType::BFloat16,
+            k,
+        );
+        let out_f32 = call_q4k_embed(
+            &same_ids,
+            &w_rm,
+            &s_rm,
+            &b_rm,
+            false,
+            false,
+            DType::Float32,
+            k,
+        );
+        MxArray::eval_arrays(&[&out_bf16, &out_f32]).unwrap();
+        let ref_bf16 = reference_q4k_lookup(&same_ids, &w_rm, &s_rm, &b_rm, DType::BFloat16);
+        let ref_f32 = reference_q4k_lookup(&same_ids, &w_rm, &s_rm, &b_rm, DType::Float32);
+        assert_bit_exact(&out_bf16, &ref_bf16, DType::BFloat16, "same_inputs_bf16");
+        assert_bit_exact(&out_f32, &ref_f32, DType::Float32, "same_inputs_f32");
+    }
 }

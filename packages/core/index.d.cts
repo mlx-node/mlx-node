@@ -1537,6 +1537,8 @@ export declare class MuseGlimmerModel {
   stateTierNamespace(): string | null;
   /** Stored states' SSD cache mode: `'persistent'`, `'temp'`, or `'off'`. */
   stateTierMode(): 'persistent' | 'temp' | 'off';
+  /** Snapshot the SSD StateDisk / cold-tier counters (`ColdCacheStats`). */
+  coldCacheStats(): ColdCacheStats;
   hasMtpWeights(): boolean;
   hasBlockPagedCache(): boolean;
   maxConcurrentSequences(): number;

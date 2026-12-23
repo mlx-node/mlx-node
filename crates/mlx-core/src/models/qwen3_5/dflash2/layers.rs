@@ -508,7 +508,12 @@ impl DFlash2Mlp {
         let rows = hidden.shape_at(1)?;
         match self.gate_up.as_ref().filter(|_| rows <= max_rows) {
             Some((gate_up, split)) => {
-                let parts = gate_up.forward(hidden)?.split_sections(&[*split], -1)?;
+                let combined = gate_up.forward(hidden)?;
+                let last = combined.ndim()? - 1;
+                if combined.shape_at(last)? == *split * 2 {
+                    return Activations::swiglu_from_stacked(&combined);
+                }
+                let parts = combined.split_sections(&[*split], last as i32)?;
                 Activations::swiglu_compiled(&parts[0], &parts[1])
             }
             None => Activations::swiglu_compiled(

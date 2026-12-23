@@ -475,14 +475,23 @@ fn build_governor_paged_pools_inner(
     // Muse-Glimmer hs128 always uses vLLM PageLayout::default() (never KTM).
     let page_layout = PageLayout::default();
 
-    let specs =
-        compute_layer_kv_cache_specs_hybrid(config, block_size, full_spec_dtype, sliding_spec_dtype)
-            .map_err(Error::from_reason)?;
+    let specs = compute_layer_kv_cache_specs_hybrid(
+        config,
+        block_size,
+        full_spec_dtype,
+        sliding_spec_dtype,
+    )
+    .map_err(Error::from_reason)?;
     let groups = group_specs_enforcing_hybrid(&specs, max_model_len, max_chunk)
         .map_err(Error::from_reason)?;
 
+    let prefill_carrier = if unsafe { mlx_sys::mlx_paged_prefill_swa_supported() } {
+        WindowCarrier::KernelArgument
+    } else {
+        WindowCarrier::ExplicitMask
+    };
     let prefill_windows: Vec<PagedWindowSlot> =
-        admit_paged_dispatch_plan(&groups, &vec![WindowCarrier::ExplicitMask; groups.len()])
+        admit_paged_dispatch_plan(&groups, &vec![prefill_carrier; groups.len()])
             .map_err(Error::from_reason)?;
     let decode_windows: Vec<PagedWindowSlot> =
         admit_paged_dispatch_plan(&groups, &vec![WindowCarrier::KernelArgument; groups.len()])

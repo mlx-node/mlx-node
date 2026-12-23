@@ -1168,6 +1168,288 @@ impl DFlash2Model {
             .collect())
     }
 
+    /// Append `[1, keep, H]` fused context rows into `cache` at `base`,
+    /// projecting every layer's K/V and storing all layers' ring slots in
+    /// ONE batched `mlx_kv_store_rows` GPU dispatch when eligible (collapsing
+    /// `num_layers` separate `KvStoreRows` dispatches into 1 on Metal / CUDA;
+    /// 2 dispatches on a wraparound cycle straddling `slots`), falling back
+    /// seamlessly to [`DFlash2ContextCache::append`] on first-append ring
+    /// allocation, single-layer models, CPU, or unsupported geometries.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn append_context_batched_store(
+        &self,
+        cache: &mut DFlash2ContextCache,
+        fused_context: &MxArray,
+        base: i32,
+        token_ids: &[u32],
+    ) -> Result<()> {
+        self.append_context_batched_store_inner(cache, fused_context, base, token_ids)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn append_context_batched_store(
+        &self,
+        cache: &mut DFlash2ContextCache,
+        fused_context: &MxArray,
+        base: i32,
+        token_ids: &[u32],
+    ) -> Result<()> {
+        self.append_context_batched_store_inner(cache, fused_context, base, token_ids)
+    }
+
+    fn append_context_batched_store_inner(
+        &self,
+        cache: &mut DFlash2ContextCache,
+        fused_context: &MxArray,
+        base: i32,
+        token_ids: &[u32],
+    ) -> Result<()> {
+        if base != cache.logical_len {
+            return Err(Error::from_reason(format!(
+                "DFlash2 context append starts at {base}, expected {}",
+                cache.logical_len
+            )));
+        }
+        if usize::try_from(cache.logical_len).ok() != Some(cache.token_history.len()) {
+            return Err(Error::from_reason(format!(
+                "DFlash2 context provenance length {} does not match logical length {}",
+                cache.token_history.len(),
+                cache.logical_len
+            )));
+        }
+        let rows = fused_context.shape_at(1)?;
+        if rows as usize != token_ids.len() {
+            return Err(Error::from_reason(format!(
+                "DFlash2 context append has {rows} hidden rows for {} token ids",
+                token_ids.len()
+            )));
+        }
+        let num_layers = cache.layers.len();
+        if num_layers != self.layers.len() {
+            return Err(Error::from_reason(format!(
+                "DFlash2 context append projected {} layers for {} windows",
+                self.layers.len(),
+                num_layers
+            )));
+        }
+        let next = cache
+            .logical_len
+            .checked_add(i32::try_from(token_ids.len()).map_err(|_| {
+                Error::from_reason(format!(
+                    "DFlash2 context append row count {} exceeds i32",
+                    token_ids.len()
+                ))
+            })?)
+            .ok_or_else(|| Error::from_reason("DFlash2 context length overflow"))?;
+
+        let base_i64 = i64::from(base);
+        let window_rows = (self.config.sliding_window as i64).max(2) - 1;
+        let can_batch_pre = num_layers >= 2
+            && num_layers * 2 <= 256
+            && rows > 0
+            && rows < window_rows
+            && base_i64 >= 0
+            && unsafe { sys::mlx_kv_store_batched_available() }
+            && cache.layers.iter().all(|w| {
+                let slots = w.slots();
+                w.keys.is_some()
+                    && w.values.is_some()
+                    && w.end == base_i64
+                    && slots > window_rows
+                    && i32::try_from(base_i64 % slots).is_ok()
+            });
+        if !can_batch_pre {
+            return cache.append(self, fused_context, base, token_ids);
+        }
+
+        let kv = self.project_context(fused_context, base)?;
+        if kv.len() != num_layers {
+            return Err(Error::from_reason(format!(
+                "DFlash2 context append projected {} layers for {} windows",
+                kv.len(),
+                num_layers
+            )));
+        }
+
+        // Verify exact buffer geometry, dtypes, and ring bounds before calling
+        // `mlx_kv_store_rows` so contract mismatches fall back cleanly without
+        // stderr noise or partial mutation.
+        let mut layer_plans = Vec::with_capacity(num_layers);
+        let mut shapes_ok = true;
+        for (w, (k, v)) in cache.layers.iter().zip(kv.iter()) {
+            let (Some(bk), Some(bv)) = (&w.keys, &w.values) else {
+                shapes_ok = false;
+                break;
+            };
+            let bk_shape = bk.shape()?;
+            let bv_shape = bv.shape()?;
+            let k_shape = k.shape()?;
+            let v_shape = v.shape()?;
+            if bk_shape.len() != 4
+                || bv_shape.len() != 4
+                || k_shape.len() != 4
+                || v_shape.len() != 4
+                || bk.dtype()? != k.dtype()?
+                || bv.dtype()? != v.dtype()?
+                || bk_shape[0] != k_shape[0]
+                || bk_shape[1] != k_shape[1]
+                || bk_shape[3] != k_shape[3]
+                || bv_shape[0] != v_shape[0]
+                || bv_shape[1] != v_shape[1]
+                || bv_shape[3] != v_shape[3]
+                || k_shape[2] != rows
+                || v_shape[2] != rows
+            {
+                shapes_ok = false;
+                break;
+            }
+            let slots = w.slots();
+            let slot = base_i64 % slots;
+            let first = rows.min(slots - slot);
+            let second = rows - first;
+            if slot + first > bk_shape[2]
+                || slot + first > bv_shape[2]
+                || second > bk_shape[2]
+                || second > bv_shape[2]
+            {
+                shapes_ok = false;
+                break;
+            }
+            layer_plans.push((slot as i32, first, second));
+        }
+        if !shapes_ok {
+            return cache.append(self, fused_context, base, token_ids);
+        }
+
+        // Segment 1: store `[slot, slot + first)` across ALL layers in ONE
+        // `mlx_kv_store_rows` GPU table dispatch (`2 * num_layers` tensors).
+        let n_tensors = num_layers * 2;
+        let mut seg1_keepalive: Vec<MxArray> = Vec::new();
+        let mut dst_ptrs: Vec<*mut sys::mlx_array> = Vec::with_capacity(n_tensors);
+        let mut src_ptrs: Vec<*mut sys::mlx_array> = Vec::with_capacity(n_tensors);
+        let mut offsets: Vec<i32> = Vec::with_capacity(n_tensors);
+        let mut out_ptrs: Vec<*mut sys::mlx_array> = vec![std::ptr::null_mut(); n_tensors];
+
+        for ((w, (k, v)), &(slot, first, _)) in
+            cache.layers.iter().zip(kv.iter()).zip(layer_plans.iter())
+        {
+            let (Some(bk), Some(bv)) = (&w.keys, &w.values) else {
+                return cache.append(self, fused_context, base, token_ids);
+            };
+            dst_ptrs.push(bk.as_raw_ptr());
+            dst_ptrs.push(bv.as_raw_ptr());
+            if first == rows {
+                src_ptrs.push(k.as_raw_ptr());
+                src_ptrs.push(v.as_raw_ptr());
+            } else {
+                let k1 = k.slice_axis(2, 0, first)?;
+                let v1 = v.slice_axis(2, 0, first)?;
+                src_ptrs.push(k1.as_raw_ptr());
+                src_ptrs.push(v1.as_raw_ptr());
+                seg1_keepalive.push(k1);
+                seg1_keepalive.push(v1);
+            }
+            offsets.push(slot);
+            offsets.push(slot);
+        }
+
+        let ok1 = unsafe {
+            sys::mlx_kv_store_rows(
+                n_tensors as i32,
+                dst_ptrs.as_ptr(),
+                src_ptrs.as_ptr(),
+                offsets.as_ptr(),
+                out_ptrs.as_mut_ptr(),
+            )
+        };
+        drop(seg1_keepalive);
+        if !ok1 || out_ptrs.iter().any(|p| p.is_null()) {
+            for ptr in out_ptrs {
+                if !ptr.is_null() {
+                    let _ = MxArray::from_handle(ptr, "dflash2_batched_store_cleanup");
+                }
+            }
+            return cache.append(self, fused_context, base, token_ids);
+        }
+
+        let mut updated: Vec<(MxArray, MxArray)> = Vec::with_capacity(num_layers);
+        for pair in out_ptrs.chunks_exact(2) {
+            updated.push((
+                MxArray::from_handle(pair[0], "dflash2_batched_store:keys")?,
+                MxArray::from_handle(pair[1], "dflash2_batched_store:values")?,
+            ));
+        }
+
+        // Segment 2 (wraparound only): store `[0, second)` across wrapping
+        // layers in ONE second `mlx_kv_store_rows` dispatch.
+        let wrap_layers: Vec<(usize, i64)> = layer_plans
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &(_, first, second))| (second > 0).then_some((idx, first)))
+            .collect();
+        if !wrap_layers.is_empty() {
+            let n_wrap = wrap_layers.len() * 2;
+            let mut seg2_keepalive: Vec<MxArray> = Vec::with_capacity(n_wrap);
+            let mut dst2: Vec<*mut sys::mlx_array> = Vec::with_capacity(n_wrap);
+            let mut src2: Vec<*mut sys::mlx_array> = Vec::with_capacity(n_wrap);
+            let offsets2: Vec<i32> = vec![0; n_wrap];
+            let mut out2: Vec<*mut sys::mlx_array> = vec![std::ptr::null_mut(); n_wrap];
+
+            for &(layer_idx, first) in &wrap_layers {
+                dst2.push(updated[layer_idx].0.as_raw_ptr());
+                dst2.push(updated[layer_idx].1.as_raw_ptr());
+                let k2 = kv[layer_idx].0.slice_axis(2, first, rows)?;
+                let v2 = kv[layer_idx].1.slice_axis(2, first, rows)?;
+                src2.push(k2.as_raw_ptr());
+                src2.push(v2.as_raw_ptr());
+                seg2_keepalive.push(k2);
+                seg2_keepalive.push(v2);
+            }
+            let ok2 = unsafe {
+                sys::mlx_kv_store_rows(
+                    n_wrap as i32,
+                    dst2.as_ptr(),
+                    src2.as_ptr(),
+                    offsets2.as_ptr(),
+                    out2.as_mut_ptr(),
+                )
+            };
+            drop(seg2_keepalive);
+            if !ok2 || out2.iter().any(|p| p.is_null()) {
+                for ptr in out2 {
+                    if !ptr.is_null() {
+                        let _ = MxArray::from_handle(ptr, "dflash2_batched_store_wrap_cleanup");
+                    }
+                }
+                return cache.append(self, fused_context, base, token_ids);
+            }
+            for (&(layer_idx, _), pair) in wrap_layers.iter().zip(out2.chunks_exact(2)) {
+                updated[layer_idx] = (
+                    MxArray::from_handle(pair[0], "dflash2_batched_store_wrap:keys")?,
+                    MxArray::from_handle(pair[1], "dflash2_batched_store_wrap:values")?,
+                );
+            }
+        }
+
+        // Adopt every updated ring handle and advance metadata atomically.
+        for (window, (new_k, new_v)) in cache.layers.iter_mut().zip(updated) {
+            window.keys = Some(new_k);
+            window.values = Some(new_v);
+            window.end = base_i64 + rows;
+            window.start = window.start.max(window.end - window_rows);
+        }
+        cache.logical_len = next;
+        #[cfg(feature = "test-hooks")]
+        {
+            cache.kv_end = next;
+        }
+        cache.token_history.extend_from_slice(token_ids);
+        cache.observe_tokens(token_ids);
+        cache.pre_propose_handles = None;
+        Ok(())
+    }
+
     /// Batched context K/V projection across `N` lanes whose kept fused context
     /// rows are concatenated along axis 1 into `fused_all` (`[1, total_keep, H]`).
     ///
@@ -1923,11 +2205,7 @@ impl DFlash2Model {
             && (has_traced || compile_embedded)
             && head_len == max_len
             && confidence.is_none();
-        let compile_body = if crate::accelerator::cuda_ops_available() {
-            !compile_full && !compile_sampled_lattice && gpu_compile
-        } else {
-            !has_traced && !compile_embedded && gpu_compile
-        };
+        let compile_body = !compile_full && !compile_sampled_lattice && gpu_compile;
         let compile = compile_full || compile_sampled_lattice || compile_body;
         // Only full proposals compile: a budget-limited tail would otherwise
         // pay for a new graph used once. The first full proposal runs eager

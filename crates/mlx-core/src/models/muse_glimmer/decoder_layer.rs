@@ -22,6 +22,9 @@ impl MusePendingPostFfn {
     /// along axis 1 so prefill tail projection fuses only 1 row instead of `T`.
     pub fn slice_last_token(&self) -> Result<Self> {
         let seq_len = self.h_mid.shape_at(1)?;
+        if seq_len == 1 {
+            return Ok(self.clone());
+        }
         Ok(Self {
             h_mid: self.h_mid.slice_axis(1, seq_len - 1, seq_len)?,
             mlp_out: self.mlp_out.slice_axis(1, seq_len - 1, seq_len)?,
@@ -165,6 +168,60 @@ impl MuseGlimmerDecoderLayer {
         Ok(MusePendingPostFfn { h_mid, mlp_out })
     }
 
+    /// KV-only paged prefill step for non-final chunks on Layer `num_layers - 1`
+    /// when it is not a DFlash2 tap layer: updates only the KV cache and skips
+    /// Q/Gate projections, Attention, O-proj, sandwich norms, and the entire FFN.
+    #[allow(dead_code)]
+    pub(crate) fn forward_paged_prefill_pre_normed_kv_only(
+        &self,
+        normed_in: &MxArray,
+        adapter: &mut PagedKVCacheAdapter,
+        paged_idx: u32,
+        first_logical_position: u32,
+    ) -> Result<()> {
+        self.attention.forward_paged_prefill_kv_only(
+            normed_in,
+            adapter,
+            paged_idx,
+            first_logical_position,
+        )
+    }
+
+    /// Last-row-trimmed paged prefill step for the final chunk on Layer
+    /// `num_layers - 1` when it is not a DFlash2 tap layer: updates K/V for all
+    /// `T` rows in the chunk, then runs Q/Gate, Attention, O-proj, post-attn/pre-ffn
+    /// norms, and FFN on ONLY the final 1 row (`[1, 1, H]`).
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub(crate) fn forward_paged_prefill_pre_normed_pending_last_only(
+        &self,
+        x: &MxArray,
+        normed_in: &MxArray,
+        adapter: &mut PagedKVCacheAdapter,
+        paged_idx: u32,
+        first_logical_position: u32,
+        cached_prefix_len: u32,
+        window: PagedWindowSlot,
+    ) -> Result<MusePendingPostFfn> {
+        let seq_len = x.shape_at(1)?;
+        let x_last = if seq_len == 1 {
+            x.clone()
+        } else {
+            x.slice_axis(1, seq_len - 1, seq_len)?
+        };
+        let attn = self.attention.forward_paged_prefill_last_only(
+            normed_in,
+            adapter,
+            paged_idx,
+            first_logical_position,
+            cached_prefix_len,
+            window,
+        )?;
+        let (h_mid, normed_ffn) = self.fuse_attn_to_ffn(&x_last, &attn)?;
+        // Only 1 row: use fast GEMV `forward` rather than `forward_prefill`.
+        let mlp_out = self.mlp.forward(&normed_ffn)?;
+        Ok(MusePendingPostFfn { h_mid, mlp_out })
+    }
+
     #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) fn forward_paged(
         &self,
@@ -255,7 +312,8 @@ impl MuseGlimmerDecoderLayer {
         window: PagedWindowSlot,
         preserve_owner_projection_graphs: bool,
     ) -> Result<MusePendingPostFfn> {
-        let attn = self.attention.forward_paged_ragged(
+        self.forward_paged_ragged_pre_normed_pending_with_slot_mapping(
+            x,
             normed_in,
             adapter,
             paged_idx,
@@ -263,12 +321,72 @@ impl MuseGlimmerDecoderLayer {
             offsets,
             window,
             preserve_owner_projection_graphs,
+            None,
+        )
+    }
+
+    /// Paged ragged `[sum(query_len), 1, H]` pre-normed layer step using a
+    /// wave-hoisted per-group `slot_mapping` (zero per-layer slot rebuilds or
+    /// `eval_arrays` stalls) and zero-allocation MLP ragged dispatch.
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub(crate) fn forward_paged_ragged_pre_normed_pending_with_slot_mapping(
+        &self,
+        x: &MxArray,
+        normed_in: &MxArray,
+        adapter: &mut PagedKVCacheAdapter,
+        paged_idx: u32,
+        rows: &[PagedRaggedRow],
+        offsets: &MxArray,
+        window: PagedWindowSlot,
+        preserve_owner_projection_graphs: bool,
+        slot_mapping: Option<(&MxArray, u32)>,
+    ) -> Result<MusePendingPostFfn> {
+        self.forward_paged_ragged_pre_normed_pending_with_slot_mapping_tree(
+            x,
+            normed_in,
+            adapter,
+            paged_idx,
+            rows,
+            offsets,
+            window,
+            preserve_owner_projection_graphs,
+            slot_mapping,
+            None,
+        )
+    }
+
+    /// Paged ragged / solo-verify-tree `[T, 1, H]` pre-normed layer step with
+    /// wave-hoisted `slot_mapping` and optional `[T, 2]` UInt32 `tree_rows`
+    /// (`ancestors_mask, depth`) for `1..=16`-row Metal tree attention.
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub(crate) fn forward_paged_ragged_pre_normed_pending_with_slot_mapping_tree(
+        &self,
+        x: &MxArray,
+        normed_in: &MxArray,
+        adapter: &mut PagedKVCacheAdapter,
+        paged_idx: u32,
+        rows: &[PagedRaggedRow],
+        offsets: &MxArray,
+        window: PagedWindowSlot,
+        preserve_owner_projection_graphs: bool,
+        slot_mapping: Option<(&MxArray, u32)>,
+        tree_rows: Option<&MxArray>,
+    ) -> Result<MusePendingPostFfn> {
+        let attn = self.attention.forward_paged_ragged_with_slot_mapping_tree(
+            normed_in,
+            adapter,
+            paged_idx,
+            rows,
+            offsets,
+            window,
+            preserve_owner_projection_graphs,
+            slot_mapping,
+            tree_rows,
         )?;
         let (h_mid, normed_ffn) = self.fuse_attn_to_ffn(x, &attn)?;
-        let owner_lens: Vec<usize> = rows.iter().map(|row| row.query_len as usize).collect();
         let mlp_out =
             self.mlp
-                .forward_ragged(&normed_ffn, &owner_lens, preserve_owner_projection_graphs)?;
+                .forward_ragged_rows(&normed_ffn, rows, preserve_owner_projection_graphs)?;
         Ok(MusePendingPostFfn { h_mid, mlp_out })
     }
 

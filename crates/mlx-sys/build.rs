@@ -429,6 +429,17 @@ fn compile_paged_attn_metallib(
             min_os.clone(),
         ],
     });
+    jobs.push(AirJob {
+        src: bridge_dir.join("kquant").join("kquant_matrix_nax.metal"),
+        air: out_dir.join("kquant_matrix_nax.air"),
+        args: vec![
+            "-x".to_string(),
+            "metal".to_string(),
+            "-std=metal4.0".to_string(),
+            "-O3".to_string(),
+            min_os.clone(),
+        ],
+    });
     // Sparse QSA compares against `-INFINITY` for online softmax & empty split
     // masks, so it must disable fast-math (`-fno-fast-math`) to preserve IEEE
     // infinity semantics.

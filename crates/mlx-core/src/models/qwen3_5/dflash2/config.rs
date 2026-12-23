@@ -393,8 +393,8 @@ impl DFlash2Config {
             }
             return Ok((cfg, traditional_rope));
         }
-        let raw_gguf: RawMuseGgufDFlashConfig =
-            serde_json::from_value(dflash_json.clone()).map_err(|e| {
+        let raw_gguf: RawMuseGgufDFlashConfig = serde_json::from_value(dflash_json.clone())
+            .map_err(|e| {
                 Error::from_reason(format!(
                     "Failed to parse Muse-Glimmer GGUF dflash_config JSON: {e}"
                 ))

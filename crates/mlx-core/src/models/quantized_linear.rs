@@ -164,6 +164,7 @@ fn mixed_projection_forward_impl(
             || q.outer_scale.is_some()
             || q.hadamard.is_some()
             || q.input_amax.is_some()
+            || q.q4k_uniform
         {
             return Ok(None);
         }
@@ -1804,6 +1805,9 @@ impl LinearProj {
                 if let Some(logits) = q.try_head_f32(x)? {
                     return Ok(logits);
                 }
+                if let Some(logits) = q.try_q4k_head_f32(x)? {
+                    return Ok(logits);
+                }
                 q.forward_keep_f32(x)
             }
             Self::Standard(lin) => {
@@ -1813,6 +1817,27 @@ impl LinearProj {
                 lin.forward(x)
             }
             Self::SplashTiled64Q8(sq8) => sq8.forward(x),
+        }
+    }
+
+    /// Fused 2-stage uniform `q4ku@t64` (`3 <= M <= 32`) GPU argmax with
+    /// optional exact softcap (`softcap > 0.0`) returning `[M]` Int32 token IDs
+    /// directly without materializing `[M, N]` logits in DRAM.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn try_q4k_head_argmax(&self, x: &MxArray, softcap: f32) -> Result<Option<MxArray>> {
+        self.try_q4k_head_argmax_inner(x, softcap)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn try_q4k_head_argmax(&self, x: &MxArray, softcap: f32) -> Result<Option<MxArray>> {
+        self.try_q4k_head_argmax_inner(x, softcap)
+    }
+
+    fn try_q4k_head_argmax_inner(&self, x: &MxArray, softcap: f32) -> Result<Option<MxArray>> {
+        match self {
+            Self::Quantized(q) => q.try_q4k_head_argmax(x, softcap),
+            Self::Standard(_) | Self::SplashTiled64Q8(_) => Ok(None),
         }
     }
 
@@ -2271,6 +2296,37 @@ pub enum MLPVariant {
 }
 
 impl MLPVariant {
+    /// Uniform `q4ku@t64` fused `UpWithGate` decode/small-batch SwiGLU path:
+    /// runs `gate = gate_proj(x)` followed by `up_proj.try_store_epilogue(x, &gate, Swiglu)`,
+    /// eliminating the `[M, 2 * I]` stacked buffer and `FusedSwigluStacked`
+    /// dispatch while preserving 0-ULP BF16 parity with separate ops.
+    fn q4k_uniform_swiglu_store(
+        x: &MxArray,
+        gate_proj: &QuantizedLinear,
+        up_proj: &QuantizedLinear,
+    ) -> Result<Option<MxArray>> {
+        if !gate_proj.supports_q4k_uniform_swiglu()
+            || !up_proj.supports_q4k_uniform_swiglu()
+            || x.dtype()? != crate::array::DType::BFloat16
+        {
+            return Ok(None);
+        }
+        let ndim = x.ndim()?;
+        if ndim == 0 {
+            return Ok(None);
+        }
+        let k = x.shape_at(ndim - 1)?;
+        if k <= 0 {
+            return Ok(None);
+        }
+        let rows = x.size()? as i64 / k;
+        if rows < 1 || !up_proj.swiglu_store_epilogue_route(rows, k)? {
+            return Ok(None);
+        }
+        let gate = gate_proj.forward(x)?;
+        up_proj.try_store_epilogue(x, &gate, StoreEpilogue::Swiglu)
+    }
+
     fn quantized_activated(
         x: &MxArray,
         gate_proj: &QuantizedLinear,
@@ -2280,9 +2336,15 @@ impl MLPVariant {
         if let Some(pair) = gate_up {
             let (merged, split) = &**pair;
             let combined = merged.forward(x)?;
-            let last = combined.ndim()? as usize - 1;
+            let last = combined.ndim()? - 1;
+            if combined.shape_at(last)? == *split * 2 {
+                return Activations::swiglu_from_stacked(&combined);
+            }
             let gu = combined.split_sections(&[*split], last as i32)?;
             return Activations::swiglu_compiled(&gu[0], &gu[1]);
+        }
+        if let Some(activated) = Self::q4k_uniform_swiglu_store(x, gate_proj, up_proj)? {
+            return Ok(activated);
         }
         if let Some(pair) = cuda_kquant_multi_ql(x, &[gate_proj, up_proj])? {
             return Activations::swiglu_compiled(&pair[0], &pair[1]);
@@ -2302,6 +2364,11 @@ impl MLPVariant {
         up_proj: &QuantizedLinear,
         gate_up: &Option<Box<(QuantizedLinear, i64)>>,
     ) -> Result<Option<MxArray>> {
+        if gate_up.is_none()
+            && let Some(activated) = Self::q4k_uniform_swiglu_store(x, gate_proj, up_proj)?
+        {
+            return Ok(Some(activated));
+        }
         let ndim = x.ndim()?;
         if ndim == 0 {
             return Ok(None);
@@ -2514,15 +2581,20 @@ impl MLPVariant {
     }
 
     /// Quantized SwiGLU activation sharing a single `PreparedInt8Prefill`
-    /// across `gate_proj` and `up_proj` (with fused `SWIGLU` store epilogue on
-    /// `up_proj` when eligible). Returns `Ok(None)` when INT8 prefill does not
-    /// apply to either projection.
-    fn int8_prefill_activated(
+    /// across `gate_proj` and `up_proj`. When `down_wants_i8` is `true` and
+    /// `up_proj` is `q4k@t64` with `N % 256 == 0`, emits a pre-quantized
+    /// `PreparedInt8Prefill` directly (`Ok(Some(Ok(pre_act)))`) via
+    /// `swiglu_i8out`, eliminating the `[M, N]` BF16 intermediate and the
+    /// downstream quantizer dispatch; otherwise returns BF16
+    /// (`Ok(Some(Err(bf16)))`) or `Ok(None)` when INT8 prefill does not apply.
+    #[allow(clippy::type_complexity)]
+    fn int8_prefill_activated_or_i8out(
         x: &MxArray,
         gate_proj: &QuantizedLinear,
         up_proj: &QuantizedLinear,
         gate_up: &Option<Box<(QuantizedLinear, i64)>>,
-    ) -> Result<Option<MxArray>> {
+        down_wants_i8: bool,
+    ) -> Result<Option<std::result::Result<PreparedInt8Prefill, MxArray>>> {
         let any_i8 = gate_proj.supports_int8_prefill()
             || up_proj.supports_int8_prefill()
             || gate_up
@@ -2539,48 +2611,92 @@ impl MLPVariant {
                 Some(g) => g,
                 None => gate_proj.forward(x)?,
             };
+            if down_wants_i8
+                && up_proj.mode == "q4k@t64"
+                && up_proj
+                    .weight
+                    .shape_at(0)
+                    .is_ok_and(|n| n > 0 && n % 256 == 0)
+                && let Some(pre_act) = up_proj.try_swiglu_i8out_int8_prefill(&pre, &gate)?
+            {
+                return Ok(Some(Ok(pre_act)));
+            }
             if let Some(activated) =
                 up_proj.try_store_epilogue_int8_prefill(&pre, &gate, StoreEpilogue::Swiglu)?
             {
-                return Ok(Some(activated));
+                return Ok(Some(Err(activated)));
             }
             let up = match up_proj.forward_int8_prefill(&pre)? {
                 Some(u) => u,
                 None => up_proj.forward(x)?,
             };
-            return Activations::swiglu_compiled(&gate, &up).map(Some);
+            return Activations::swiglu_compiled(&gate, &up).map(|a| Some(Err(a)));
         }
         if let Some((merged, split)) = gate_up.as_deref()
             && let Some(combined) = merged.forward_int8_prefill(&pre)?
         {
-            let last = combined.ndim()? as usize - 1;
+            let last = combined.ndim()? - 1;
+            if combined.shape_at(last)? == *split * 2 {
+                return Activations::swiglu_from_stacked(&combined).map(|a| Some(Err(a)));
+            }
             let gu = combined.split_sections(&[*split], last as i32)?;
-            return Activations::swiglu_compiled(&gu[0], &gu[1]).map(Some);
+            return Activations::swiglu_compiled(&gu[0], &gu[1]).map(|a| Some(Err(a)));
         }
         let gate = match gate_proj.forward_int8_prefill(&pre)? {
             Some(g) => g,
             None => gate_proj.forward(x)?,
         };
+        if down_wants_i8
+            && up_proj.mode == "q4k@t64"
+            && up_proj
+                .weight
+                .shape_at(0)
+                .is_ok_and(|n| n > 0 && n % 256 == 0)
+            && let Some(pre_act) = up_proj.try_swiglu_i8out_int8_prefill(&pre, &gate)?
+        {
+            return Ok(Some(Ok(pre_act)));
+        }
         if let Some(activated) =
             up_proj.try_store_epilogue_int8_prefill(&pre, &gate, StoreEpilogue::Swiglu)?
         {
-            return Ok(Some(activated));
+            return Ok(Some(Err(activated)));
         }
         if let Some(activated) = up_proj.try_store_epilogue(x, &gate, StoreEpilogue::Swiglu)? {
-            return Ok(Some(activated));
+            return Ok(Some(Err(activated)));
         }
         let up = match up_proj.forward_int8_prefill(&pre)? {
             Some(u) => u,
             None => up_proj.forward(x)?,
         };
-        Activations::swiglu_compiled(&gate, &up).map(Some)
+        Activations::swiglu_compiled(&gate, &up).map(|a| Some(Err(a)))
     }
 
-    /// `forward_store_residual` opting into per-32 INT8-activation NAX prefill
+    /// `forward_store_residual` opting into per-64 INT8-activation NAX prefill
     /// when `int8_act` is `true` (`Activations::Auto`), sharing one activation
-    /// quantization across `gate_proj` + `up_proj` and quantizing `activated`
-    /// once for `down_proj` with fused `RESIDUAL` store epilogue.
+    /// quantization across `gate_proj` + `up_proj` and fusing `SwiGLU -> INT8`
+    /// directly into `down_proj` with fused `RESIDUAL` store epilogue.
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn forward_store_residual_with_int8(
+        &self,
+        x: &MxArray,
+        residual: &MxArray,
+        int8_act: bool,
+    ) -> Result<MxArray> {
+        self.forward_store_residual_with_int8_inner(x, residual, int8_act)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn forward_store_residual_with_int8(
+        &self,
+        x: &MxArray,
+        residual: &MxArray,
+        int8_act: bool,
+    ) -> Result<MxArray> {
+        self.forward_store_residual_with_int8_inner(x, residual, int8_act)
+    }
+
+    fn forward_store_residual_with_int8_inner(
         &self,
         x: &MxArray,
         residual: &MxArray,
@@ -2601,16 +2717,38 @@ impl MLPVariant {
         if let Some(out) = Self::forward_sym8_cuda(x, down_proj, gate_up)? {
             return residual.add(&out);
         }
-        let activated = match Self::int8_prefill_activated(x, gate_proj, up_proj, gate_up)? {
-            Some(activated) => activated,
+        let down_wants_i8 = down_proj.supports_int8_prefill();
+        let activated = match Self::int8_prefill_activated_or_i8out(
+            x,
+            gate_proj,
+            up_proj,
+            gate_up,
+            down_wants_i8,
+        )? {
+            Some(Ok(pre_act)) => {
+                if let Some(hidden) = down_proj.try_store_epilogue_int8_prefill(
+                    &pre_act,
+                    residual,
+                    StoreEpilogue::Residual,
+                )? {
+                    return Ok(hidden);
+                }
+                if let Some(delta) = down_proj.forward_int8_prefill(&pre_act)? {
+                    return residual.add(&delta);
+                }
+                // `down_proj` unexpectedly declined pre-quantized INT8; fall back cleanly.
+                match Self::swiglu_store(x, gate_proj, up_proj, gate_up)? {
+                    Some(a) => a,
+                    None => Self::quantized_activated(x, gate_proj, up_proj, gate_up)?,
+                }
+            }
+            Some(Err(activated)) => activated,
             None => match Self::swiglu_store(x, gate_proj, up_proj, gate_up)? {
                 Some(activated) => activated,
                 None => Self::quantized_activated(x, gate_proj, up_proj, gate_up)?,
             },
         };
-        if down_proj.supports_int8_prefill()
-            && let Some(pre_act) = PreparedInt8Prefill::try_new(&activated)?
-        {
+        if down_wants_i8 && let Some(pre_act) = PreparedInt8Prefill::try_new(&activated)? {
             if let Some(hidden) = down_proj.try_store_epilogue_int8_prefill(
                 &pre_act,
                 residual,
@@ -2628,9 +2766,20 @@ impl MLPVariant {
         }
     }
 
-    /// `forward` opting into per-32 INT8-activation NAX prefill when `int8_act`
+    /// `forward` opting into per-64 INT8-activation NAX prefill when `int8_act`
     /// is `true` (`Activations::Auto`).
+    #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn forward_with_int8(&self, x: &MxArray, int8_act: bool) -> Result<MxArray> {
+        self.forward_with_int8_inner(x, int8_act)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn forward_with_int8(&self, x: &MxArray, int8_act: bool) -> Result<MxArray> {
+        self.forward_with_int8_inner(x, int8_act)
+    }
+
+    fn forward_with_int8_inner(&self, x: &MxArray, int8_act: bool) -> Result<MxArray> {
         if !int8_act {
             return self.forward(x);
         }
@@ -2646,11 +2795,24 @@ impl MLPVariant {
         if let Some(out) = Self::forward_sym8_cuda(x, down_proj, gate_up)? {
             return Ok(out);
         }
-        let activated = match Self::int8_prefill_activated(x, gate_proj, up_proj, gate_up)? {
-            Some(activated) => activated,
+        let down_wants_i8 = down_proj.supports_int8_prefill();
+        let activated = match Self::int8_prefill_activated_or_i8out(
+            x,
+            gate_proj,
+            up_proj,
+            gate_up,
+            down_wants_i8,
+        )? {
+            Some(Ok(pre_act)) => {
+                if let Some(out) = down_proj.forward_int8_prefill(&pre_act)? {
+                    return Ok(out);
+                }
+                Self::quantized_activated(x, gate_proj, up_proj, gate_up)?
+            }
+            Some(Err(activated)) => activated,
             None => Self::quantized_activated(x, gate_proj, up_proj, gate_up)?,
         };
-        if down_proj.supports_int8_prefill()
+        if down_wants_i8
             && let Some(pre_act) = PreparedInt8Prefill::try_new(&activated)?
             && let Some(out) = down_proj.forward_int8_prefill(&pre_act)?
         {
@@ -2745,8 +2907,11 @@ impl MLPVariant {
         if let Some(pair) = gate_up {
             let (merged, split) = &**pair;
             let combined = merged.forward_lanes(x)?;
-            let last = combined.ndim()? as i32 - 1;
-            let gu = combined.split_sections(&[*split], last)?;
+            let last = combined.ndim()? - 1;
+            if combined.shape_at(last)? == *split * 2 {
+                return Activations::swiglu_from_stacked(&combined);
+            }
+            let gu = combined.split_sections(&[*split], last as i32)?;
             return Activations::swiglu_compiled(&gu[0], &gu[1]);
         }
         let gate = gate_proj.forward_lanes(x)?;
@@ -2910,9 +3075,13 @@ impl MLPVariant {
                 let activated = if let Some(pair) = gate_up {
                     let (merged, split) = &**pair;
                     let combined = merged.forward_lanes(x)?;
-                    let last = combined.ndim()? as i32 - 1;
-                    let gu = combined.split_sections(&[*split], last)?;
-                    Activations::swiglu_compiled(&gu[0], &gu[1])?
+                    let last = combined.ndim()? - 1;
+                    if combined.shape_at(last)? == *split * 2 {
+                        Activations::swiglu_from_stacked(&combined)?
+                    } else {
+                        let gu = combined.split_sections(&[*split], last as i32)?;
+                        Activations::swiglu_compiled(&gu[0], &gu[1])?
+                    }
                 } else {
                     let gate = gate_proj.forward_lanes(x)?;
                     let up = up_proj.forward_lanes(x)?;
@@ -3749,6 +3918,7 @@ pub(crate) fn try_build_kquant_quantized_linear_tiled_with_host_policy(
     match layout {
         KQuantLayout::Tiled64 => {
             ql.eval_packed_arrays("kquant t64 load")?;
+            let _ = ql.try_compact_q4k_uniform()?;
             tiled.push(key_prefix.to_string());
         }
         KQuantLayout::RowMajor => {
@@ -4023,6 +4193,11 @@ pub struct QuantizedLinear {
     // Exact symmetric Q8_0 (`mode == "affine", bits == 8, group_size == 32`, native Float16
     // `scales`, `biases` dropped because `biases == -128 * scales` was verified bit-exact at load).
     symmetric_q8: bool,
+    // Lossless uniform-subblock compacted Q4_K (`mode == "q4k@t64"`): all 8 sub-blocks of
+    // every 256-elem super-block share identical `(sc, m)`, so `biases` holds pre-baked
+    // `[N, K/128]` Float32 `float2(d*sc, -dmin*m)` (8 B/256) and `scales` is replaced by a
+    // 1-byte `[1]` Uint8 sentinel (saving 12 B/256 = 8.1% weight DRAM).
+    q4k_uniform: bool,
     // When `true`, skip the trailing cast back to the activation dtype on mixed-dtype
     // affine `quantized_matmul` (preserving MLX's promoted dtype, e.g. FP32).
     preserve_promoted_dtype: bool,
@@ -4038,7 +4213,13 @@ pub struct QuantizedLinear {
     // `mlx_inkling2_q8_sym_matmul_bf16` directly on BF16 I/O with exact Float16
     // scales and zero `AsType(BF16->F32->BF16)` casts.
     q8_scales_f16: Option<MxArray>,
+    // Cached result of `lane_tier_holds(k)`: packed `(k << 1) | holds` for
+    // `0 <= k <= (i64::MAX >> 1)`, or `LANE_TIER_UNCACHED` (`i64::MIN`).
+    // Invalidated whenever any field affecting lane-tier eligibility changes.
+    lane_tier_cache: std::sync::atomic::AtomicI64,
 }
+
+const LANE_TIER_UNCACHED: i64 = i64::MIN;
 
 /// `x` as the 2-D `[rows, k]` operand of a planes call when it holds one
 /// DFlash2 verify's bf16 rows, with its leading shape.
@@ -4223,10 +4404,18 @@ impl QuantizedLinear {
             cuda_cache,
             planes: None,
             symmetric_q8: false,
+            q4k_uniform: false,
             preserve_promoted_dtype: false,
             q8_symmetric_128: false,
             q8_scales_f16: None,
+            lane_tier_cache: std::sync::atomic::AtomicI64::new(LANE_TIER_UNCACHED),
         }
+    }
+
+    #[inline]
+    fn invalidate_lane_tier_cache(&self) {
+        self.lane_tier_cache
+            .store(LANE_TIER_UNCACHED, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Attach a scalar `[1]` F32 multiplicative outer scale applied to the
@@ -4236,6 +4425,7 @@ impl QuantizedLinear {
         self.q8_scales_f16 = None;
         self.outer_scale = Some(outer_scale);
         self.reset_nvfp4_cuda_cache();
+        self.invalidate_lane_tier_cache();
         self
     }
 
@@ -4303,6 +4493,7 @@ impl QuantizedLinear {
         self.biases = None;
         self.q8_scales_f16 = None;
         self.symmetric_q8 = true;
+        self.invalidate_lane_tier_cache();
         Ok(true)
     }
 
@@ -4524,7 +4715,116 @@ impl QuantizedLinear {
         self.mode = format!("{}{KQUANT_TILED_SUFFIX}", kq.mode_str);
         self.clear_cuda_dense_prefill();
         self.reset_nvfp4_cuda_cache();
+        self.invalidate_lane_tier_cache();
+        if self.mode == "q4k@t64" {
+            let _ = self.try_compact_q4k_uniform()?;
+        }
         Ok(true)
+    }
+
+    /// Whether this `q4k@t64` projection was compacted into the lossless uniform
+    /// sub-block form (`biases` is `[N, K/128]` Float32 `(d*sc, -dmin*m)` and
+    /// `scales` is a 1-byte Uint8 sentinel).
+    pub fn is_q4k_uniform(&self) -> bool {
+        self.q4k_uniform
+    }
+
+    /// Lossless load-time compaction for `q4k@t64` projections whose 8
+    /// sub-blocks per 256-element super-block carry identical `(sc, m)` pairs.
+    ///
+    /// Pre-bakes `float2(float(d) * float(sc), -(float(dmin) * float(m)))` into
+    /// `self.biases` (`[N, K/128]` Float32 = 8 B/256) and replaces `self.scales`
+    /// (`16 B/256`) with a 1-byte `[1]` Uint8 sentinel (saving 12 B/256 = 8.1%
+    /// weight DRAM). Gated on Apple10+ Metal 4 NAX support and disabled when
+    /// `MLX_KQUANT_Q4K_UNIFORM=0`. Returns `Ok(true)` if compacted.
+    pub fn try_compact_q4k_uniform(&mut self) -> Result<bool> {
+        use crate::array::DType;
+        if self.q4k_uniform
+            || self.mode != "q4k@t64"
+            || self.bits != 4
+            || self.group_size != 32
+            || self.output_layout != QuantizedOutputLayout::Native
+            || self.outer_scale.is_some()
+            || self.hadamard.is_some()
+            || self.fp8_dequant_weight.is_some()
+            || self.s_w.is_some()
+            || self.decode_sidecars.is_some()
+            || self.planes.is_some()
+            || crate::accelerator::cuda_ops_available()
+        {
+            return Ok(false);
+        }
+        if std::env::var_os("MLX_KQUANT_Q4K_UNIFORM")
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+        {
+            return Ok(false);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return Ok(false);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: nullary Metal Apple10+ capability query.
+            if !unsafe { sys::mlx_kquant_q4k_matrix_nax_supported() } {
+                return Ok(false);
+            }
+            let Some(biases) = self.biases.as_ref() else {
+                return Ok(false);
+            };
+            if self.weight.dtype()? != DType::Uint32
+                || self.scales.dtype()? != DType::Uint8
+                || biases.dtype()? != DType::Float16
+            {
+                return Ok(false);
+            }
+            let w_shape = self.weight.shape()?;
+            let s_shape = self.scales.shape()?;
+            let b_shape = biases.shape()?;
+            if w_shape.len() != 2 || s_shape.len() != 2 || b_shape.len() != 2 {
+                return Ok(false);
+            }
+            let n = w_shape[0];
+            let k = w_shape[1] * 8;
+            if n <= 0 || n % 64 != 0 || k <= 0 || k % 256 != 0 {
+                return Ok(false);
+            }
+            if s_shape[0] != n || s_shape[1] != k / 16 || b_shape[0] != n || b_shape[1] != k / 128 {
+                return Ok(false);
+            }
+            // In Tiled64 layout, `scales` is `[N/64, K/256, 64, 16]` u8 where
+            // each 16-byte super-block holds 8 `(sc, m)` pairs `[8, 2]`.
+            let total_sb = n * (k / 256);
+            let s3 = self.scales.reshape(&[total_sb, 8, 2])?;
+            let s_min = s3.min(Some(&[1]), Some(false))?;
+            let s_max = s3.max(Some(&[1]), Some(false))?;
+            let max_diff = s_max.sub(&s_min)?.max(None, Some(false))?;
+            max_diff.eval();
+            if max_diff.to_uint8()?.first().copied().unwrap_or(1) != 0 {
+                return Ok(false);
+            }
+            // Every super-block has identical `(sc, m)` across all 8 sub-blocks:
+            // pre-bake `[float(d) * float(sc0), -(float(dmin) * float(m0))]` in
+            // the same Tiled64 `[N/64, K/256, 64, 2]` order as `biases`.
+            let sign = MxArray::from_float32(&[1.0f32, -1.0f32], &[1, 2])?;
+            let uniform_biases = biases
+                .reshape(&[total_sb, 2])?
+                .astype(DType::Float32)?
+                .mul(&s_min.astype(DType::Float32)?)?
+                .mul(&sign)?
+                .reshape(&[n, k / 128])?;
+            let sentinel = MxArray::zeros(&[1], Some(DType::Uint8))?;
+            MxArray::eval_arrays_with_context(
+                &[&uniform_biases, &sentinel],
+                "q4k_uniform_compact",
+            )?;
+            self.scales = sentinel;
+            self.biases = Some(uniform_biases);
+            self.q4k_uniform = true;
+            self.planes = None;
+            self.invalidate_lane_tier_cache();
+            Ok(true)
+        }
     }
 
     /// Whether the packed arrays are in the Tiled64 layout.
@@ -4629,6 +4929,7 @@ impl QuantizedLinear {
         {
             self.bias = Some(cast_sidecar(b)?);
         }
+        self.invalidate_lane_tier_cache();
         Ok(())
     }
 
@@ -4843,9 +5144,11 @@ impl QuantizedLinear {
                 cuda_cache: Self::new_cuda_cache_slot(&first.mode),
                 planes: None,
                 symmetric_q8: false,
+                q4k_uniform: false,
                 preserve_promoted_dtype: first.preserve_promoted_dtype,
                 q8_symmetric_128: false,
                 q8_scales_f16: None,
+                lane_tier_cache: std::sync::atomic::AtomicI64::new(LANE_TIER_UNCACHED),
             }));
         }
 
@@ -4861,6 +5164,7 @@ impl QuantizedLinear {
 
         for l in layers {
             if l.symmetric_q8 != first.symmetric_q8
+                || l.q4k_uniform != first.q4k_uniform
                 || l.preserve_promoted_dtype != first.preserve_promoted_dtype
                 || l.mode != first.mode
                 || l.bits != first.bits
@@ -4901,7 +5205,11 @@ impl QuantizedLinear {
         }
 
         let weight = concat_axis0(layers.iter().map(|l| &l.weight).collect())?;
-        let scales = concat_axis0(layers.iter().map(|l| &l.scales).collect())?;
+        let scales = if first.q4k_uniform {
+            first.scales.clone()
+        } else {
+            concat_axis0(layers.iter().map(|l| &l.scales).collect())?
+        };
         let biases = if let Some(parts) = layers
             .iter()
             .map(|l| l.biases.as_ref())
@@ -4963,9 +5271,11 @@ impl QuantizedLinear {
             cuda_cache: Self::new_cuda_cache_slot(&first.mode),
             planes: None,
             symmetric_q8: first.symmetric_q8,
+            q4k_uniform: first.q4k_uniform,
             preserve_promoted_dtype: first.preserve_promoted_dtype,
             q8_symmetric_128,
             q8_scales_f16,
+            lane_tier_cache: std::sync::atomic::AtomicI64::new(LANE_TIER_UNCACHED),
         }))
     }
 
@@ -5028,9 +5338,11 @@ impl QuantizedLinear {
                 cuda_cache: Self::new_cuda_cache_slot(&self.mode),
                 planes: None,
                 symmetric_q8: false,
+                q4k_uniform: false,
                 preserve_promoted_dtype: self.preserve_promoted_dtype,
                 q8_symmetric_128: false,
                 q8_scales_f16: None,
+                lane_tier_cache: std::sync::atomic::AtomicI64::new(LANE_TIER_UNCACHED),
             });
         }
         if self.fp8_dequant_weight.is_some()
@@ -5063,7 +5375,11 @@ impl QuantizedLinear {
         }
         Ok(QuantizedLinear {
             weight: self.weight.slice_axis(0, start, end)?,
-            scales: self.scales.slice_axis(0, start, end)?,
+            scales: if self.q4k_uniform {
+                self.scales.clone()
+            } else {
+                self.scales.slice_axis(0, start, end)?
+            },
             decode_sidecars: None,
             capture_input: None,
             biases: self
@@ -5089,6 +5405,7 @@ impl QuantizedLinear {
             cuda_cache: Self::new_cuda_cache_slot(&self.mode),
             planes: None,
             symmetric_q8: self.symmetric_q8,
+            q4k_uniform: self.q4k_uniform,
             preserve_promoted_dtype: self.preserve_promoted_dtype,
             q8_symmetric_128: self.q8_symmetric_128,
             q8_scales_f16: self
@@ -5096,6 +5413,7 @@ impl QuantizedLinear {
                 .as_ref()
                 .map(|s| s.slice_axis(0, start, end))
                 .transpose()?,
+            lane_tier_cache: std::sync::atomic::AtomicI64::new(LANE_TIER_UNCACHED),
         })
     }
 
@@ -5140,9 +5458,11 @@ impl QuantizedLinear {
             cuda_cache: Self::new_cuda_cache_slot(FP8_E4M3_MODE),
             planes: None,
             symmetric_q8: false,
+            q4k_uniform: false,
             preserve_promoted_dtype: false,
             q8_symmetric_128: false,
             q8_scales_f16: None,
+            lane_tier_cache: std::sync::atomic::AtomicI64::new(LANE_TIER_UNCACHED),
         }
     }
 
@@ -5180,6 +5500,7 @@ impl QuantizedLinear {
     /// field in `forward` to fake-quant activations to E4M3.
     pub fn with_input_amax(mut self, input_amax: Option<f32>) -> Self {
         self.input_amax = input_amax;
+        self.invalidate_lane_tier_cache();
         self
     }
 
@@ -5245,6 +5566,7 @@ impl QuantizedLinear {
         }
         self.hadamard = transform;
         self.planes = None;
+        self.invalidate_lane_tier_cache();
         Ok(self)
     }
 
@@ -5333,6 +5655,7 @@ impl QuantizedLinear {
         }
         self.hadamard = Some(transform);
         self.planes = None;
+        self.invalidate_lane_tier_cache();
         Ok(self)
     }
 
@@ -5364,9 +5687,11 @@ impl QuantizedLinear {
             cuda_cache: Self::new_cuda_cache_slot(SYM8_MODE),
             planes: None,
             symmetric_q8: false,
+            q4k_uniform: false,
             preserve_promoted_dtype: false,
             q8_symmetric_128: false,
             q8_scales_f16: None,
+            lane_tier_cache: std::sync::atomic::AtomicI64::new(LANE_TIER_UNCACHED),
         }
     }
 
@@ -5455,6 +5780,7 @@ impl QuantizedLinear {
             self.bias = bias;
             self.output_layout = QuantizedOutputLayout::QGateBlock;
             self.planes = None;
+            self.invalidate_lane_tier_cache();
             return Ok(true);
         }
         // MXFP8 row-reorder branch (`weight` is `[N, K/4]` Uint32 and `scales`
@@ -5504,6 +5830,7 @@ impl QuantizedLinear {
             self.clear_cuda_dense_prefill();
             self.reset_nvfp4_cuda_cache();
             self.planes = None;
+            self.invalidate_lane_tier_cache();
             return Ok(true);
         }
         let (base_mode, tiled) = crate::models::quant_dispatch::split_kquant_layout(&self.mode);
@@ -5538,10 +5865,9 @@ impl QuantizedLinear {
             None => true,
         };
         if weight_shape.len() != 2
-            || scales_shape.len() != 2
+            || (!self.q4k_uniform && (scales_shape.len() != 2 || scales_shape[0] != expected_rows))
             || quant_biases_shape.len() != 2
             || weight_shape[0] != expected_rows
-            || scales_shape[0] != expected_rows
             || quant_biases_shape[0] != expected_rows
             || !additive_bias_compatible
         {
@@ -5551,7 +5877,11 @@ impl QuantizedLinear {
         let permutation = q_gate_block_permutation(num_heads, head_dim, expected_rows)?;
         let indices = MxArray::from_int32(&permutation, &[expected_rows])?;
         let weight = self.weight.take(&indices, 0)?;
-        let scales = self.scales.take(&indices, 0)?;
+        let scales = if self.q4k_uniform {
+            self.scales.clone()
+        } else {
+            self.scales.take(&indices, 0)?
+        };
         let quant_biases = quant_biases.take(&indices, 0)?;
         let bias = self
             .bias
@@ -5580,6 +5910,7 @@ impl QuantizedLinear {
         self.q8_scales_f16 = q8_scales_f16;
         self.output_layout = QuantizedOutputLayout::QGateBlock;
         self.planes = None;
+        self.invalidate_lane_tier_cache();
         Ok(true)
     }
 
@@ -5727,6 +6058,49 @@ impl QuantizedLinear {
             && self.output_layout == QuantizedOutputLayout::Native
     }
 
+    /// Whether this projection is a plain uniform `q4ku@t64` weight eligible
+    /// for the fused Apple10+ `UpWithGate` SwiGLU store epilogue.
+    pub(crate) fn supports_q4k_uniform_swiglu(&self) -> bool {
+        self.q4k_uniform && self.mode == "q4k@t64" && self.store_epilogue_plain()
+    }
+
+    /// Whether `rows` bfloat16 rows of `k` inputs take the SwiGLU store
+    /// epilogue: uniform `q4ku@t64` takes `kquant_matrix_nax` `UpWithGate` for
+    /// any `rows >= 1` on Apple10+, while non-uniform K-quants follow
+    /// [`Self::store_epilogue_route`].
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn swiglu_store_epilogue_route(&self, rows: i64, k: i64) -> Result<bool> {
+        self.swiglu_store_epilogue_route_inner(rows, k)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn swiglu_store_epilogue_route(&self, rows: i64, k: i64) -> Result<bool> {
+        self.swiglu_store_epilogue_route_inner(rows, k)
+    }
+
+    fn swiglu_store_epilogue_route_inner(&self, rows: i64, k: i64) -> Result<bool> {
+        if self.q4k_uniform {
+            if !self.supports_q4k_uniform_swiglu() || rows < 1 || k <= 0 || k % 256 != 0 {
+                return Ok(false);
+            }
+            let shape = self.weight.shape()?;
+            let n = shape.first().copied().unwrap_or(0);
+            if shape.len() != 2 || n <= 0 || n % 64 != 0 {
+                return Ok(false);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                return Ok(unsafe { sys::mlx_kquant_q4k_matrix_nax_supported() });
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                return Ok(false);
+            }
+        }
+        self.store_epilogue_route_inner(rows, k)
+    }
+
     /// Whether `rows` bfloat16 rows of `k` inputs take the store-epilogue
     /// GEMM: [`forward`](Self::forward) would run the Tiled64 tensor-op GEMM
     /// of a mode that has the epilogue kernels.
@@ -5742,7 +6116,7 @@ impl QuantizedLinear {
     }
 
     fn store_epilogue_route_inner(&self, rows: i64, k: i64) -> Result<bool> {
-        if !self.store_epilogue_plain() {
+        if self.q4k_uniform || !self.store_epilogue_plain() {
             return Ok(false);
         }
         let shape = self.weight.shape()?;
@@ -5789,7 +6163,7 @@ impl QuantizedLinear {
         aux: &MxArray,
         epilogue: StoreEpilogue,
     ) -> Result<Option<MxArray>> {
-        if !self.store_epilogue_plain() {
+        if (self.q4k_uniform && epilogue != StoreEpilogue::Swiglu) || !self.store_epilogue_plain() {
             return Ok(None);
         }
         let Some(biases) = self.biases.as_ref() else {
@@ -5982,6 +6356,88 @@ impl QuantizedLinear {
         }
     }
 
+    /// Execute fused `SwiGLU -> INT8` (`silu(gate) * (x @ w.T)`) directly into
+    /// a `PreparedInt8Prefill` `(xq, x_sa, x_ysum)` for downstream `down_proj`
+    /// on `q4k@t64` (general or uniform `q4ku`), eliminating the `[M, N]` BF16
+    /// intermediate tensor in DRAM.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn try_swiglu_i8out_int8_prefill(
+        &self,
+        pre: &PreparedInt8Prefill,
+        gate: &MxArray,
+    ) -> Result<Option<PreparedInt8Prefill>> {
+        self.try_swiglu_i8out_int8_prefill_inner(pre, gate)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn try_swiglu_i8out_int8_prefill(
+        &self,
+        pre: &PreparedInt8Prefill,
+        gate: &MxArray,
+    ) -> Result<Option<PreparedInt8Prefill>> {
+        self.try_swiglu_i8out_int8_prefill_inner(pre, gate)
+    }
+
+    fn try_swiglu_i8out_int8_prefill_inner(
+        &self,
+        pre: &PreparedInt8Prefill,
+        gate: &MxArray,
+    ) -> Result<Option<PreparedInt8Prefill>> {
+        if self.mode != "q4k@t64" || !self.supports_int8_prefill() || !self.store_epilogue_plain() {
+            return Ok(None);
+        }
+        let Some(biases) = self.biases.as_ref() else {
+            return Ok(None);
+        };
+        let n = self.weight.shape_at(0)?;
+        let mode = CString::new(self.mode.as_str())
+            .map_err(|e| Error::from_reason(format!("Invalid mode string: {e}")))?;
+        let mut out_xq = std::ptr::null_mut();
+        let mut out_sa = std::ptr::null_mut();
+        let mut out_ysum = std::ptr::null_mut();
+        // SAFETY: live array handles, valid shape slice, NUL-terminated mode,
+        // writable output slots.
+        let status = unsafe {
+            sys::mlx_kquant_matmul_int8_swiglu_i8out(
+                pre.xq.handle.0,
+                pre.x_sa.handle.0,
+                pre.x_ysum.handle.0,
+                self.weight.handle.0,
+                self.scales.handle.0,
+                biases.handle.0,
+                gate.handle.0,
+                pre.orig_shape.as_ptr(),
+                pre.orig_shape.len(),
+                mode.as_ptr(),
+                &mut out_xq,
+                &mut out_sa,
+                &mut out_ysum,
+            )
+        };
+        match status {
+            1 => {
+                let mut out_shape = pre.orig_shape.clone();
+                if let Some(last) = out_shape.last_mut() {
+                    *last = n;
+                }
+                Ok(Some(PreparedInt8Prefill {
+                    xq: MxArray::from_handle(out_xq, "kquant_matmul_int8_swiglu_i8out:xq")?,
+                    x_sa: MxArray::from_handle(out_sa, "kquant_matmul_int8_swiglu_i8out:x_sa")?,
+                    x_ysum: MxArray::from_handle(
+                        out_ysum,
+                        "kquant_matmul_int8_swiglu_i8out:x_ysum",
+                    )?,
+                    orig_shape: out_shape,
+                }))
+            }
+            0 => Ok(None),
+            _ => Err(Error::from_reason(
+                "K-quant INT8 prefill SwiGLU-i8out construction failed",
+            )),
+        }
+    }
+
     #[cfg(not(feature = "test-hooks"))]
     fn supports_prepared_sg8(&self) -> bool {
         self.supports_prepared_sg8_inner()
@@ -5995,6 +6451,7 @@ impl QuantizedLinear {
 
     fn supports_prepared_sg8_inner(&self) -> bool {
         self.mode == "q4k@t64"
+            && !self.q4k_uniform
             && self.bits == 4
             && self.group_size == 32
             && self.biases.is_some()
@@ -6005,6 +6462,104 @@ impl QuantizedLinear {
             && self.output_layout == QuantizedOutputLayout::Native
             && self.weight.shape().is_ok_and(|s| s.as_ref() == [2048, 512])
             && std::env::var_os("MLX_KQUANT_REGISTER_OUTPUT").is_none_or(|v| v == "1")
+    }
+
+    /// Direct FP32-output logits for `q4k@t64` (general `M = 3..32` or uniform
+    /// `q4ku` `M = 1..32`) via Apple10+ MatmulLaneQuads / uniform column
+    /// kernels, avoiding BF16 rounding and extra `astype` copies on `lm_head`.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn try_q4k_head_f32(&self, x: &MxArray) -> Result<Option<MxArray>> {
+        self.try_q4k_head_f32_inner(x)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn try_q4k_head_f32(&self, x: &MxArray) -> Result<Option<MxArray>> {
+        self.try_q4k_head_f32_inner(x)
+    }
+
+    fn try_q4k_head_f32_inner(&self, x: &MxArray) -> Result<Option<MxArray>> {
+        if self.mode != "q4k@t64"
+            || self.bits != 4
+            || self.group_size != 32
+            || self.bias.is_some()
+            || self.outer_scale.is_some()
+            || self.hadamard.is_some()
+            || self.input_amax.is_some()
+            || self.output_layout != QuantizedOutputLayout::Native
+        {
+            return Ok(None);
+        }
+        let Some(biases) = self.biases.as_ref() else {
+            return Ok(None);
+        };
+        let mut out = std::ptr::null_mut();
+        // SAFETY: live array handles and writable output slot.
+        let status = unsafe {
+            mlx_sys::mlx_kquant_matmul_q4k_f32(
+                x.as_raw_ptr(),
+                self.weight.as_raw_ptr(),
+                self.scales.as_raw_ptr(),
+                biases.as_raw_ptr(),
+                &mut out,
+            )
+        };
+        match status {
+            1 => MxArray::from_handle(out, "q4k_head_f32").map(Some),
+            0 => Ok(None),
+            _ => Err(Error::from_reason("Q4K head FP32 construction failed")),
+        }
+    }
+
+    /// Fused 2-stage uniform `q4ku@t64` (`3 <= M <= 32`) GPU argmax with
+    /// optional exact softcap (`softcap > 0.0`) returning `[M]` Int32 token IDs
+    /// directly without materializing `[M, N]` logits in DRAM.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn try_q4k_head_argmax(&self, x: &MxArray, softcap: f32) -> Result<Option<MxArray>> {
+        self.try_q4k_head_argmax_inner(x, softcap)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn try_q4k_head_argmax(&self, x: &MxArray, softcap: f32) -> Result<Option<MxArray>> {
+        self.try_q4k_head_argmax_inner(x, softcap)
+    }
+
+    fn try_q4k_head_argmax_inner(&self, x: &MxArray, softcap: f32) -> Result<Option<MxArray>> {
+        if !self.q4k_uniform
+            || !softcap.is_finite()
+            || softcap < 0.0
+            || self.mode != "q4k@t64"
+            || self.bits != 4
+            || self.group_size != 32
+            || self.bias.is_some()
+            || self.outer_scale.is_some()
+            || self.hadamard.is_some()
+            || self.input_amax.is_some()
+            || self.output_layout != QuantizedOutputLayout::Native
+        {
+            return Ok(None);
+        }
+        let Some(biases) = self.biases.as_ref() else {
+            return Ok(None);
+        };
+        let mut out = std::ptr::null_mut();
+        // SAFETY: live array handles and writable output slot.
+        let status = unsafe {
+            mlx_sys::mlx_kquant_matmul_q4k_argmax(
+                x.as_raw_ptr(),
+                self.weight.as_raw_ptr(),
+                self.scales.as_raw_ptr(),
+                biases.as_raw_ptr(),
+                softcap,
+                &mut out,
+            )
+        };
+        match status {
+            1 => MxArray::from_handle(out, "q4k_head_argmax").map(Some),
+            0 => Ok(None),
+            _ => Err(Error::from_reason("Q4K head argmax construction failed")),
+        }
     }
 
     fn try_head_f32(&self, x: &MxArray) -> Result<Option<MxArray>> {
@@ -6089,15 +6644,22 @@ impl QuantizedLinear {
         Ok(Some(MxArray::from_handle(raw, "mixed affine qmv")?))
     }
 
-    /// Metal NAX BF16-I/O prefill for exact symmetric Q8_0 (`mode == "affine"`,
+    /// Metal NAX BF16-I/O matmul for exact symmetric Q8_0 (`mode == "affine"`,
     /// `bits == 8`, `group_size == 32`, `biases == -128 * scales`): runs
-    /// `mlx_inkling2_q8_sym_matmul_bf16` (`inkling2_q8_sym_matmul_nax_bf16`,
-    /// M-major `matmul2d(32, 32, 32)` on BF16 input × exact BF16 int8 codes with
-    /// native FP16 scales in FP32 accumulation) directly on BF16 input/output
-    /// for `9 <= M <= 16384`. Eliminates `AsType(BF16->F32->BF16)` and the
-    /// non-NAX `split_k=2` fallback on narrow projections like `in_proj_ba`
-    /// (`N=96`) while leaving `M=1` decode and `M=2..=8` verify
-    /// (`mixed_projection_forward` / `affine_bf16_matmul_few`) untouched.
+    /// `mlx_inkling2_q8_sym_matmul_bf16` (`inkling2_q8_sym_matmul_nax_m8_bf16`
+    /// / `inkling2_q8_sym_matmul_nax_m8_n32_bf16` for `1 <= M <= 8`,
+    /// `inkling2_q8_sym_matmul_nax_bf16` for `9 <= M <= 16384`) directly on
+    /// BF16 input/output with native FP16 scales in FP32 accumulation.
+    ///
+    /// - Compacted `self.symmetric_q8` (`biases == None`, native Float16 scales,
+    ///   e.g. DFlash2 Q8_0 draft & Inkling-2-Mini): enabled for `1 <= M <= 16384`
+    ///   so 1-lane draft (`M = 8`) and small context commits (`M = 1..=8`) hit
+    ///   the NAX `m8` kernels directly instead of synthesizing temporary
+    ///   `scales * -128.0` biases and casting BF16/F16 <-> F32 per call.
+    /// - Promoted `self.q8_symmetric_128` (`biases == Some(F32)` with retained
+    ///   `q8_scales_f16`, e.g. Qwen3.5 GGUF): stays at `9 <= M <= 16384` so
+    ///   `M = 1..=8` decode/verify (`mixed_projection_forward` /
+    ///   `affine_bf16_matmul_few`) stays untouched.
     #[cfg(target_os = "macos")]
     fn try_metal_sym_q8_bf16_prefill(&self, x: &MxArray) -> Result<Option<MxArray>> {
         use crate::array::DType;
@@ -6134,7 +6696,8 @@ impl QuantizedLinear {
             return Ok(None);
         }
         let rows = x.size()? as i64 / k;
-        if !(9..=16384).contains(&rows) {
+        let min_rows = if self.symmetric_q8 { 1 } else { 9 };
+        if !(min_rows..=16384).contains(&rows) {
             return Ok(None);
         }
         if !unsafe { sys::mlx_metal_is_available() && sys::mlx_metal_is_nax_available() } {
@@ -7288,6 +7851,26 @@ impl QuantizedLinear {
     /// 2-4 lanes of 8 rows on this device (the projection half of
     /// [`Self::wave_exact`]).
     pub fn lane_tier_holds(&self, k: i64) -> Result<bool> {
+        let cacheable = (0..=(i64::MAX >> 1)).contains(&k);
+        if cacheable {
+            let cached = self
+                .lane_tier_cache
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if cached != LANE_TIER_UNCACHED && (cached >> 1) == k {
+                return Ok((cached & 1) != 0);
+            }
+        }
+        let holds = self.compute_lane_tier_holds(k)?;
+        if cacheable {
+            self.lane_tier_cache.store(
+                (k << 1) | i64::from(holds),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        Ok(holds)
+    }
+
+    fn compute_lane_tier_holds(&self, k: i64) -> Result<bool> {
         if self.bias.is_some()
             || self.outer_scale.is_some()
             || self.biases.is_none()
@@ -7312,9 +7895,16 @@ impl QuantizedLinear {
         let (Ok(n), Ok(k)) = (i32::try_from(self.weight.shape_at(0)?), i32::try_from(k)) else {
             return Ok(false);
         };
-        let mode = CString::new(self.mode.as_str())
-            .map_err(|e| Error::from_reason(format!("Invalid mode string: {e}")))?;
-        Ok(unsafe { sys::mlx_kquant_lane_tier_available(mode.as_ptr(), self.bits, n, k) })
+        let mode_owned;
+        let mode_ptr = match intern_quant_mode(self.mode.as_str()) {
+            Some(cstr) => cstr.as_ptr(),
+            None => {
+                mode_owned = CString::new(self.mode.as_str())
+                    .map_err(|e| Error::from_reason(format!("Invalid mode string: {e}")))?;
+                mode_owned.as_ptr()
+            }
+        };
+        Ok(unsafe { sys::mlx_kquant_lane_tier_available(mode_ptr, self.bits, n, k) })
     }
 
     /// `x` `[lanes, rows, K]` → `[lanes, rows, N]`; each lane's rows carry
@@ -7338,8 +7928,15 @@ impl QuantizedLinear {
         }
         count_lane_route(true);
         let stacked = x.reshape(&[lanes * rows, k])?;
-        let mode = CString::new(self.mode.as_str())
-            .map_err(|e| Error::from_reason(format!("Invalid mode string: {e}")))?;
+        let mode_owned;
+        let mode_ptr = match intern_quant_mode(self.mode.as_str()) {
+            Some(cstr) => cstr.as_ptr(),
+            None => {
+                mode_owned = CString::new(self.mode.as_str())
+                    .map_err(|e| Error::from_reason(format!("Invalid mode string: {e}")))?;
+                mode_owned.as_ptr()
+            }
+        };
         let biases = self
             .biases
             .as_ref()
@@ -7352,7 +7949,7 @@ impl QuantizedLinear {
                 biases.handle.0,
                 self.group_size,
                 self.bits,
-                mode.as_ptr(),
+                mode_ptr,
             )
         };
         MxArray::from_handle(handle, "quantized_matmul_lane_tier")?.reshape(&[lanes, rows, -1])
@@ -7370,6 +7967,7 @@ impl QuantizedLinear {
             // instead of using a stale BF16 weight.
             self.fp8_dequant_weight = None;
         }
+        self.invalidate_lane_tier_cache();
     }
 
     pub fn set_scales(&mut self, scales: MxArray) {
@@ -7378,11 +7976,13 @@ impl QuantizedLinear {
         self.clear_cuda_dense_prefill();
         self.reset_nvfp4_cuda_cache();
         self.planes = None;
+        self.q4k_uniform = false;
         self.q8_symmetric_128 = false;
         self.q8_scales_f16 = None;
         if self.mode == FP8_E4M3_MODE {
             self.fp8_dequant_weight = None;
         }
+        self.invalidate_lane_tier_cache();
     }
 
     pub fn set_bias(&mut self, bias: Option<MxArray>) {
@@ -7392,6 +7992,7 @@ impl QuantizedLinear {
         }
         self.reset_nvfp4_cuda_cache();
         self.planes = None;
+        self.invalidate_lane_tier_cache();
     }
 
     /// Install `array`, the planes `tensor` plans for these rows. Only a
@@ -7445,6 +8046,7 @@ impl QuantizedLinear {
             || self.s_w.is_some()
             || self.fp8_dequant_weight.is_some()
             || self.decode_sidecars.is_some()
+            || self.q4k_uniform
             || self.output_layout != QuantizedOutputLayout::Native
         {
             return refuse("not a plain K-quant projection");
@@ -7918,6 +8520,41 @@ impl QuantizedLinear {
         self.dequantize_current_weight_inner()
     }
 
+    /// Dequantize row-major uniform-subblock Q4_K (`weight_rm [R, K/8]` u32,
+    /// `uniform_biases_rm [R, K/128]` f32 holding `(s, m)` per 256-elem
+    /// super-block) via native affine `group_size=128, bits=4` dequantize and
+    /// cast to BFloat16 (matching `kquant::dequantize` default dtype).
+    fn dequantize_q4k_uniform_row_major(
+        weight_rm: &MxArray,
+        uniform_biases_rm: &MxArray,
+    ) -> Result<MxArray> {
+        use crate::array::DType;
+        let rows = weight_rm.shape_at(0)?;
+        let nsb = uniform_biases_rm.shape_at(1)? / 2;
+        let ub3 = uniform_biases_rm.reshape(&[rows, nsb, 2])?;
+        let s = ub3.slice_axis(2, 0, 1)?;
+        let m = ub3.slice_axis(2, 1, 2)?;
+        let s_128 = MxArray::concatenate(&s, &s, 2)?.reshape(&[rows, nsb * 2])?;
+        let m_128 = MxArray::concatenate(&m, &m, 2)?.reshape(&[rows, nsb * 2])?;
+        let handle = unsafe {
+            sys::mlx_dequantize(
+                weight_rm.handle.0,
+                s_128.handle.0,
+                m_128.handle.0,
+                128,
+                4,
+                -1,
+                c"affine".as_ptr(),
+            )
+        };
+        if handle.is_null() {
+            return Err(Error::from_reason(
+                "mlx_dequantize failed for uniform q4k@t64 QuantizedLinear",
+            ));
+        }
+        MxArray::from_handle(handle, "q4k_uniform_dequantize")?.astype(DType::BFloat16)
+    }
+
     fn dequantize_current_weight_inner(&self) -> Result<MxArray> {
         if self.mode == FP8_E4M3_MODE {
             let weight = self.fp8_dequant_weight.as_ref().ok_or_else(|| {
@@ -7931,6 +8568,16 @@ impl QuantizedLinear {
             return Err(Error::from_reason(
                 "sym8 QuantizedLinear has no mlx_dequantize reconstruction",
             ));
+        }
+        if self.q4k_uniform {
+            use crate::models::quant_dispatch as qd;
+            let biases = self.biases.as_ref().ok_or_else(|| {
+                Error::from_reason("uniform q4k@t64 QuantizedLinear missing biases")
+            })?;
+            let weight_rm = qd::kquant_untile_rows(&self.weight, 4)?;
+            let ub_rm = qd::kquant_untile_rows(biases, 2)?;
+            let w = Self::dequantize_q4k_uniform_row_major(&weight_rm, &ub_rm)?;
+            return self.apply_outer_scale_f32(w);
         }
         // `mlx_dequantize` reads row-major bytes only; a Tiled64 group must be
         // untiled back to the checkpoint layout first. The affine `a<bits>g64`
@@ -8070,6 +8717,18 @@ impl QuantizedLinear {
             }
             let gather_idx = MxArray::from_uint32(&gather, &[gather.len() as i64])?;
             let sel_idx = MxArray::from_uint32(&row_sel, &[row_sel.len() as i64])?;
+            let untile_take = |a: &MxArray, unit: i64| -> Result<MxArray> {
+                qd::kquant_untile_rows(&a.take(&gather_idx, 0)?, unit)?.take(&sel_idx, 0)
+            };
+            if self.q4k_uniform {
+                let biases = self.biases.as_ref().ok_or_else(|| {
+                    Error::from_reason("uniform q4k@t64 QuantizedLinear missing biases")
+                })?;
+                let weight_rm = untile_take(&self.weight, 4)?;
+                let ub_rm = untile_take(biases, 2)?;
+                let w = Self::dequantize_q4k_uniform_row_major(&weight_rm, &ub_rm)?;
+                return self.apply_outer_scale_f32(w);
+            }
             let kq = if qd::is_kquant_affine_mode_str(base_mode) {
                 qd::kquant_affine_mode_params(self.bits, self.group_size)
             } else {
@@ -8081,9 +8740,6 @@ impl QuantizedLinear {
                     "QuantizedLinear mode '{}' has no Tiled64 dequantize contract",
                     self.mode
                 )));
-            };
-            let untile_take = |a: &MxArray, unit: i64| -> Result<MxArray> {
-                qd::kquant_untile_rows(&a.take(&gather_idx, 0)?, unit)?.take(&sel_idx, 0)
             };
             let weight = untile_take(&self.weight, i64::from(kq.bits))?;
             let scales = untile_take(&self.scales, i64::from(kq.scale_entries_per_super_block()))?;
@@ -8191,6 +8847,7 @@ impl QuantizedLinear {
     #[doc(hidden)]
     pub fn set_mode_for_test(&mut self, mode: String) {
         self.mode = mode;
+        self.invalidate_lane_tier_cache();
     }
 
     pub fn get_biases(&self) -> Option<&MxArray> {
@@ -8286,6 +8943,17 @@ fn intern_quant_mode(mode: &str) -> Option<&'static std::ffi::CStr> {
         "nvfp4" => Some(c"nvfp4"),
         "mxfp4" => Some(c"mxfp4"),
         "mxfp8" => Some(c"mxfp8"),
+        "a4g64@t64" => Some(c"a4g64@t64"),
+        "a8g64@t64" => Some(c"a8g64@t64"),
+        "q2k@t64" => Some(c"q2k@t64"),
+        "iq3s@t64" => Some(c"iq3s@t64"),
+        "iq3s8@t64" => Some(c"iq3s8@t64"),
+        "iq2xxs@t64" => Some(c"iq2xxs@t64"),
+        "iq2xs@t64" => Some(c"iq2xs@t64"),
+        "iq2s@t64" => Some(c"iq2s@t64"),
+        "iq3xxs@t64" => Some(c"iq3xxs@t64"),
+        "iq1s@t64" => Some(c"iq1s@t64"),
+        "iq1m@t64" => Some(c"iq1m@t64"),
         _ => crate::kernels::linear::intern_kquant_mode(mode),
     }
 }

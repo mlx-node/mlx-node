@@ -81,7 +81,7 @@ import {
   sendAnthropicOverloaded,
   sendAnthropicRateLimit,
 } from '../errors.js';
-import type { CheckpointEffortOption } from '../host/thinking-levels.js';
+import { canonicalizeDefaultEffortForFingerprint, type CheckpointEffortOption } from '../host/thinking-levels.js';
 import type { IdleSweeper } from '../idle-sweeper.js';
 import {
   acquireChatModelUse,
@@ -1415,14 +1415,22 @@ export async function handleCreateMessage(
   }
   const baseMappedConfig = applyClaudeCodeTitleFastPath(mappedConfig, body);
   // Pre-load quarantine fingerprint stays independent of whether the target
-  // model is already loaded (retries after a crash must match before load),
-  // using the same checkpoint-aware thinking-level normalization as dispatch
-  // (e.g. Muse-Glimmer 1.5 `max` and native `xhigh` → default while `high` remains
-  // distinct) while distinguishing client-supplied budgets from host-injected defaults so
-  // `low` (no explicit budget → 256 on LFM2 / Muse 1.0) and explicit
-  // `budget_tokens: 12000` do not collide in quarantine.
+  // model is already loaded (retries after a crash must match before load):
+  // `mapAnthropicRequest` only maps advertised `THINKING_LEVELS` wire levels
+  // (keeping non-level native efforts such as `xhigh` intact through
+  // `applyAnthropicThinking` and `applyServerThinking`, e.g. with
+  // `thinking.type: 'disabled'`), and we canonicalize a checkpoint's native
+  // default effort (`xhigh` on Muse-Glimmer 1.5) ONLY on the fingerprint copy
+  // afterwards while keeping client-supplied budgets distinct from
+  // host-injected defaults so `low` (no explicit budget → 256 on LFM2 /
+  // Muse 1.0) and explicit `budget_tokens: 12000` do not collide in quarantine.
   const preflightThinking = applyServerThinking(baseMappedConfig, serverThinking);
   mappedConfig = preflightThinking.config;
+  const fingerprintConfig = canonicalizeDefaultEffortForFingerprint(
+    mappedConfig,
+    preflightLevelsFamily,
+    preflightCheckpointEfforts,
+  );
   const turnFingerprint =
     turnJournal === undefined
       ? null
@@ -1430,8 +1438,8 @@ export async function handleCreateMessage(
           body.model,
           mappedMessages,
           preflightThinking.from !== undefined
-            ? ({ ...mappedConfig, thinkingBudgetFrom: preflightThinking.from } as ChatConfig)
-            : mappedConfig,
+            ? ({ ...fingerprintConfig, thinkingBudgetFrom: preflightThinking.from } as ChatConfig)
+            : fingerprintConfig,
         );
   // Splash `_admit`: refused before admission and before any model load or swap.
   if (turnFingerprint !== null && turnJournal?.refuses(turnFingerprint) === true) {

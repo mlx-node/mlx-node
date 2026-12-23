@@ -18,17 +18,31 @@ pub fn store_window_tail(
 }
 
 /// Whether draft projections of the given row widths may be row-merged (and
-/// the merge sliced back into views): only Tiled64 K-quant/affine linears,
-/// whose kernels decode and reduce each output row the same way at any
-/// width, and whose layout concatenates and slices in whole 64-row tiles, so
-/// every width must be a tile multiple. A projection still on MLX's affine
-/// route (no Metal, or a shape the tiled kernels do not take) is not merged:
-/// its per-row `qmv` / GEMM choice follows the width.
+/// the merge sliced back into views):
+/// - Tiled64 K-quant/affine linears, whose kernels decode and reduce each
+///   output row the same way at any width, and whose layout concatenates and
+///   slices in whole 64-row tiles (`w % KQUANT_TILE_ROWS == 0`).
+/// - Compacted symmetric Q8_0 (`mode == "affine"`, `bits == 8`,
+///   `group_size == 32`, `is_symmetric_q8()`, `biases == None`), whose Metal
+///   NAX (`inkling2_q8_sym_matmul_nax_*`) and CUDA kernels reduce every output
+///   row identically at any positive width, collapsing 45 draft matmuls into
+///   25 and 10 context commit matmuls into 1.
+/// - On CUDA, standard row-major affine Q4/g64 draft weights.
 pub fn kquant_rows_merge(packed: &QuantizedLinear, widths: &[i64]) -> bool {
     use crate::models::quant_dispatch::{KQUANT_TILE_ROWS, split_kquant_layout};
     let (base_mode, tiled) = split_kquant_layout(packed.mode());
     if tiled {
         return widths.iter().all(|w| w % KQUANT_TILE_ROWS == 0);
+    }
+    if base_mode == "affine"
+        && packed.bits() == 8
+        && packed.group_size() == 32
+        && packed.is_symmetric_q8()
+        && packed.get_biases().is_none()
+        && !widths.is_empty()
+        && widths.iter().all(|&w| w > 0)
+    {
+        return true;
     }
     // On CUDA, standard row-major affine Q4/g64 draft weights concatenate
     // and slice cleanly along axis 0, collapsing 35 matmuls/cycle into 11.

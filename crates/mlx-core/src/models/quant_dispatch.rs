@@ -2988,7 +2988,13 @@ pub fn repack_fractional_q4_to_affine_128(
     weight_offset: &MxArray,
     target_dtype: DType,
 ) -> Result<(MxArray, MxArray, MxArray)> {
-    repack_fractional_q4_to_affine_group(weight_packed, weight_scale, weight_offset, 128, target_dtype)
+    repack_fractional_q4_to_affine_group(
+        weight_packed,
+        weight_scale,
+        weight_offset,
+        128,
+        target_dtype,
+    )
 }
 
 /// Losslessly repack Meta `fractional_q4` tensors (`gs=256`) into MLX affine
@@ -3002,7 +3008,13 @@ pub fn repack_fractional_q4_to_affine_64(
     weight_offset: &MxArray,
     target_dtype: DType,
 ) -> Result<(MxArray, MxArray, MxArray)> {
-    repack_fractional_q4_to_affine_group(weight_packed, weight_scale, weight_offset, 64, target_dtype)
+    repack_fractional_q4_to_affine_group(
+        weight_packed,
+        weight_scale,
+        weight_offset,
+        64,
+        target_dtype,
+    )
 }
 
 fn resolve_fractional_q4_triplet<'a>(

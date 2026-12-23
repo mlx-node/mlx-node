@@ -2333,8 +2333,11 @@ fn modelopt_nvfp4_requires_finite_positive_weight_scale_2() {
             ),
             (
                 "proj.weight_scale".to_string(),
-                MxArray::from_uint8(&vec![0x38u8; (rows * (cols / 16)) as usize], &[rows, cols / 16])
-                    .unwrap(),
+                MxArray::from_uint8(
+                    &vec![0x38u8; (rows * (cols / 16)) as usize],
+                    &[rows, cols / 16],
+                )
+                .unwrap(),
             ),
         ])
     };
@@ -2523,7 +2526,10 @@ fn fractional_q4_preserves_sidecar_precision_for_small_residuals() {
         .unwrap()
         .expect("bf16 fractional_q4 linear must build");
     assert_eq!(ql_bf16.get_scales().dtype().unwrap(), DType::BFloat16);
-    assert_eq!(ql_bf16.get_biases().unwrap().dtype().unwrap(), DType::BFloat16);
+    assert_eq!(
+        ql_bf16.get_biases().unwrap().dtype().unwrap(),
+        DType::BFloat16
+    );
     if kquant_tiled_enabled() {
         assert_eq!(ql_bf16.mode(), "a4g64@t64");
     } else {

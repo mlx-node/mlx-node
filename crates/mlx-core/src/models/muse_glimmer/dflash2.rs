@@ -23,10 +23,14 @@ use crate::models::quant_dispatch::PerLayerQuant;
 use crate::models::quantized_linear::LinearProj;
 use crate::models::qwen3_5::dflash2::{
     DFlash2AppendRollback, DFlash2BatchProposalLane, DFlash2Config, DFlash2ContextCache,
-    DFlash2Model, DFlash2TargetShape, DFlash2TargetView, SelectorPath, load_dflash2,
-    load_dflash2_from_gguf_params, read_dflash2_config,
+    DFlash2Model, DFlash2TargetShape, DFlash2TargetView, DRAFT_RING_GUARD_SLOTS, SelectorPath,
+    load_dflash2, load_dflash2_from_gguf_params, read_dflash2_config,
 };
 use crate::models::qwen3_5::draft_context::DraftContextWindow;
+use crate::models::qwen3_5::verify_tree::{
+    LookupAcceptance, LookupIndex, VerifyBudget,
+    cuda::{TreeLookupQuery, prepare_tree_lookup},
+};
 use crate::nn::Embedding;
 use crate::sampling::is_greedy_temperature;
 use crate::utils::safetensors::checkpoint_safetensors_files;
@@ -61,6 +65,14 @@ impl DFlash2TargetView for MuseGlimmerTargetView<'_> {
 
     fn target_lm_head_proj(&self) -> Option<&LinearProj> {
         self.lm_head
+    }
+
+    /// Project only the `block_size` (`7`) proposal rows (skipping unused
+    /// anchor row 0): Metal tiled Q4_K/Q6_K (`qmm_m8_nax`) and dense/non-tiled
+    /// heads natively serve `M = 4..8` without padding penalty, saving 12.5% of
+    /// draft `lm_head` compute and a `[1, 202048]` DRAM write/slice every wave.
+    fn project_proposals_only(&self) -> bool {
+        true
     }
 }
 
@@ -234,6 +246,7 @@ pub fn load_muse_dflash2_from_dir(
     let target = effective_target_shape(muse_dflash2_target_shape(config), &model.config);
     model.validate_target(target)?;
     model.configure_dense_execution();
+    model.set_project_proposals_only(true);
     Ok((model, weight_bytes))
 }
 
@@ -262,6 +275,7 @@ pub fn load_muse_dflash2_from_gguf(
         traditional_rope,
     )?;
     model.configure_dense_execution();
+    model.set_project_proposals_only(true);
     Ok((model, weight_bytes))
 }
 
@@ -343,12 +357,53 @@ fn tap_row_count(tap: &MxArray) -> Result<usize> {
     }
 }
 
+/// Normalize a tap tensor (`[T, H]`, `[1, T, H]`, or `[T, 1, H]`) to 2D `[T, H]`.
+fn tap_as_2d(tap: &MxArray, expected_hidden: usize) -> Result<(MxArray, usize)> {
+    let ndim = tap.ndim()?;
+    let (rows, cols, out_2d) = match ndim {
+        2 => {
+            let rows = tap.shape_at(0)? as usize;
+            let cols = tap.shape_at(1)? as usize;
+            (rows, cols, tap.clone())
+        }
+        3 => {
+            let d0 = tap.shape_at(0)?;
+            let d1 = tap.shape_at(1)?;
+            let cols = tap.shape_at(2)? as usize;
+            if d0 == 1 {
+                (d1 as usize, cols, tap.reshape(&[d1, cols as i64])?)
+            } else if d1 == 1 {
+                (d0 as usize, cols, tap.reshape(&[d0, cols as i64])?)
+            } else {
+                return Err(Error::from_reason(format!(
+                    "Muse-Glimmer DFlash2 expects [1, T, H] or [T, 1, H] tap, got [{d0}, {d1}, {cols}]"
+                )));
+            }
+        }
+        other => {
+            return Err(Error::from_reason(format!(
+                "Muse-Glimmer DFlash2 tap must be 2D or 3D, got {other}D"
+            )));
+        }
+    };
+    if cols != expected_hidden {
+        return Err(Error::from_reason(format!(
+            "Muse-Glimmer DFlash2 tap hidden {cols} != expected {expected_hidden}"
+        )));
+    }
+    Ok((out_2d, rows))
+}
+
 /// Per-sequence DFlash2 context wrapper for Muse-Glimmer 1.5, holding the
-/// sliding draft KV cache (with token lineage provenance) and an optional live
-/// 4-bit [`DraftContextWindow`] for prefix checkpointing / SSD restore.
+/// sliding draft KV cache (with token lineage provenance), an optional live
+/// 4-bit [`DraftContextWindow`] for prefix checkpointing / SSD restore, and
+/// per-sequence suffix-automaton prompt lookup + online verify-tree calibration.
 pub struct MuseDflash2Context {
     pub cache: DFlash2ContextCache,
     pub window: Option<DraftContextWindow>,
+    pub lookup: LookupIndex,
+    pub lookup_acc: LookupAcceptance,
+    pub verify_budget: VerifyBudget,
 }
 
 /// One lane participating in [`MuseDflash2Context::propose_blocks_batched`].
@@ -363,8 +418,11 @@ pub struct BatchedMuseDflash2Lane<'a> {
 impl MuseDflash2Context {
     pub fn new(config: &DFlash2Config) -> Self {
         Self {
-            cache: DFlash2ContextCache::new(config),
+            cache: DFlash2ContextCache::new_with_guard_slots(config, DRAFT_RING_GUARD_SLOTS),
             window: None,
+            lookup: LookupIndex::new(),
+            lookup_acc: LookupAcceptance::new(),
+            verify_budget: VerifyBudget::new(),
         }
     }
 
@@ -372,8 +430,11 @@ impl MuseDflash2Context {
     /// sized to `config.hidden_size` x `config.sliding_window`.
     pub fn with_context_window(config: &DFlash2Config) -> Result<Self> {
         Ok(Self {
-            cache: DFlash2ContextCache::new(config),
+            cache: DFlash2ContextCache::new_with_guard_slots(config, DRAFT_RING_GUARD_SLOTS),
             window: Some(config.context_window()?),
+            lookup: LookupIndex::new(),
+            lookup_acc: LookupAcceptance::new(),
+            verify_budget: VerifyBudget::new(),
         })
     }
 
@@ -386,7 +447,7 @@ impl MuseDflash2Context {
         lineage: &[u32],
         retain_window: bool,
     ) -> Result<Self> {
-        let ring = DFlash2ContextCache::new(config);
+        let ring = DFlash2ContextCache::new_with_guard_slots(config, DRAFT_RING_GUARD_SLOTS);
         let cache = DFlash2ContextCache::restore(ring, draft, saved_window, lineage)?;
         let window = if retain_window {
             let mut live = config.context_window()?;
@@ -395,15 +456,47 @@ impl MuseDflash2Context {
         } else {
             None
         };
-        Ok(Self { cache, window })
+        Ok(Self {
+            cache,
+            window,
+            lookup: LookupIndex::new(),
+            lookup_acc: LookupAcceptance::new(),
+            verify_budget: VerifyBudget::new(),
+        })
     }
 
-    /// Reset all rows and provenance while retaining allocated ring buffers.
+    /// Reset all rows, provenance, and SAM lookup heap while retaining allocated
+    /// ring buffers.
     pub fn reset(&mut self) {
         self.cache.reset();
         if let Some(ref mut window) = self.window {
             window.restart(0);
         }
+        self.lookup = LookupIndex::new();
+    }
+
+    /// Drop the suffix-automaton index when parking a turn context so parked
+    /// sessions never hoard SAM heap, while preserving calibrated `lookup_acc`
+    /// and `verify_budget` across turns.
+    pub fn reset_lookup_for_turn(&mut self) {
+        self.lookup = LookupIndex::new();
+    }
+
+    /// Synchronize the suffix-automaton index with full request token history.
+    pub fn sync_lookup_history(&mut self, history: &[u32]) {
+        self.lookup.sync_history(history);
+    }
+
+    /// Feed newly committed tokens into the suffix-automaton lookup index.
+    pub fn observe_tokens(&mut self, tokens: &[u32]) {
+        if !tokens.is_empty() {
+            self.lookup.append(tokens);
+        }
+    }
+
+    /// Snapshot suffix-automaton prompt-lookup proposals for one verify-tree cycle.
+    pub fn prepare_lookup(&self, lookup_enabled: bool, max_depth: usize) -> TreeLookupQuery {
+        prepare_tree_lookup(&self.lookup, lookup_enabled, max_depth)
     }
 
     pub fn committed_len(&self) -> i32 {
@@ -474,12 +567,14 @@ impl MuseDflash2Context {
             .transpose()
     }
 
-    /// Total resident device + host bytes held by this context.
+    /// Total resident device + host bytes held by this context (sliding draft
+    /// KV ring + host token lineage + optional 4-bit context window + SAM heap).
     pub fn resident_bytes(&self) -> u64 {
         self.cache
             .buffer_bytes()
             .saturating_add(self.cache.host_bytes())
             .saturating_add(self.window.as_ref().map_or(0, DraftContextWindow::nbytes))
+            .saturating_add(self.lookup.heap_bytes())
     }
 
     pub fn buffer_bytes(&self) -> u64 {
@@ -550,30 +645,15 @@ impl MuseDflash2Context {
         let base = self.cache.logical_len();
         let hidden = draft.config.hidden_size;
 
-        // Keep FC and merged K/V on the M=8 Metal NAX route whenever the verify
-        // block has 8 rows.
-        let fused_kept = if total_rows == 8 && draft.config.block_size == 7 && keep <= 8 {
-            let mut taps_3d = Vec::with_capacity(taps.len());
-            for tap in taps {
-                taps_3d.push(slice_tap_2d_bf16(tap, 8, hidden)?.expand_dims(0)?);
-            }
-            let fused = draft.fuse_context(&taps_3d)?;
-            self.cache
-                .append_full_width_prefix(draft, &fused, base, token_ids)?;
-            if keep < 8 {
-                fused.slice_axis(1, 0, keep as i64)?
-            } else {
-                fused
-            }
-        } else {
-            let mut taps_3d = Vec::with_capacity(taps.len());
-            for tap in taps {
-                taps_3d.push(slice_tap_2d_bf16(tap, keep, hidden)?.expand_dims(0)?);
-            }
-            let fused = draft.fuse_context(&taps_3d)?;
-            self.cache.append(draft, &fused, base, token_ids)?;
-            fused
-        };
+        // Slice target taps to the `keep` accepted rows BEFORE `fc` + 5-layer draft
+        // K/V projection (`k_norm`, RoPE, and ring store) so compact verify waves
+        // and trees (`tree-8`, `keep < 8`) never over-project rejected suffix rows.
+        let mut taps_3d = Vec::with_capacity(taps.len());
+        for tap in taps {
+            taps_3d.push(slice_tap_2d_bf16(tap, keep, hidden)?.expand_dims(0)?);
+        }
+        let fused_kept = draft.fuse_context(&taps_3d)?;
+        draft.append_context_batched_store(&mut self.cache, &fused_kept, base, token_ids)?;
 
         if let Some(ref mut win) = self.window {
             let first_row = u32::try_from(base)
@@ -754,10 +834,8 @@ impl MuseDflash2Context {
         match batch_res {
             Ok(()) => {
                 let mut off = 0i64;
-                for ((&(idx, _), &before_len), &keep) in prepared_lanes
-                    .iter()
-                    .zip(&before_lens)
-                    .zip(&active_keeps)
+                for ((&(idx, _), &before_len), &keep) in
+                    prepared_lanes.iter().zip(&before_lens).zip(&active_keeps)
                 {
                     let keep_i64 = keep as i64;
                     let lane_res = (|| -> Result<Option<MxArray>> {
@@ -797,7 +875,12 @@ impl MuseDflash2Context {
                     } else {
                         let lane_res = (|| -> Result<Option<MxArray>> {
                             let fused_i = fused_all.slice_axis(1, off, off + keep_i64)?;
-                            ctx.cache.append(draft, &fused_i, before_len, token_ids)?;
+                            draft.append_context_batched_store(
+                                &mut ctx.cache,
+                                &fused_i,
+                                before_len,
+                                token_ids,
+                            )?;
                             store_window_for_lane(ctx, before_len, &fused_i)?;
                             Ok(Some(fused_i))
                         })();
@@ -812,6 +895,127 @@ impl MuseDflash2Context {
         }
 
         finish(results)
+    }
+
+    /// Tree-verify counterpart to [`Self::append_taps`]: reuses contiguous
+    /// prefix slicing when `is_contiguous_prefix` (and `accepted_rows == 0..keep`),
+    /// otherwise gathers `accepted_rows` via `take(axis=0)` before fusing via
+    /// `draft.fuse_context`, appending to the sliding draft KV ring, and
+    /// mirroring into `self.window` when live.
+    pub fn append_taps_path(
+        &mut self,
+        draft: &DFlash2Model,
+        taps: &[MxArray],
+        accepted_rows: &[usize],
+        accepted_tokens: &[u32],
+        is_contiguous_prefix: bool,
+    ) -> Result<Option<MxArray>> {
+        if accepted_rows.len() != accepted_tokens.len() {
+            return Err(Error::from_reason(format!(
+                "Muse-Glimmer DFlash2 append_taps_path row count {} != token count {}",
+                accepted_rows.len(),
+                accepted_tokens.len()
+            )));
+        }
+        if accepted_rows.is_empty() {
+            return Ok(None);
+        }
+        let contiguous = is_contiguous_prefix
+            && accepted_rows
+                .iter()
+                .enumerate()
+                .all(|(idx, &row)| row == idx);
+        let hidden = draft.config.hidden_size;
+        if contiguous {
+            let needs_norm = taps
+                .first()
+                .and_then(|t| t.ndim().ok().zip(t.shape_at(0).ok()))
+                .is_some_and(|(ndim, d0)| ndim == 3 && d0 != 1);
+            if !needs_norm {
+                return self.append_taps(draft, taps, accepted_tokens);
+            }
+            let norm_taps: Vec<MxArray> = taps
+                .iter()
+                .map(|t| tap_as_2d(t, hidden).map(|(a, _)| a))
+                .collect::<Result<_>>()?;
+            return self.append_taps(draft, &norm_taps, accepted_tokens);
+        }
+        let expected = draft.config.target_layers.len();
+        if taps.len() != expected {
+            return Err(Error::from_reason(format!(
+                "Muse-Glimmer DFlash2 append_taps_path expected {expected} taps, got {}",
+                taps.len()
+            )));
+        }
+        let mut taps_2d = Vec::with_capacity(taps.len());
+        let mut total_rows = None;
+        for tap in taps {
+            let (t2d, rows) = tap_as_2d(tap, hidden)?;
+            if let Some(prev) = total_rows
+                && prev != rows
+            {
+                return Err(Error::from_reason(format!(
+                    "Muse-Glimmer DFlash2 append_taps_path mismatched tap rows {rows} != {prev}"
+                )));
+            }
+            total_rows = Some(rows);
+            taps_2d.push(t2d);
+        }
+        let total_rows = total_rows.unwrap_or(0);
+        let indices: Vec<i32> = accepted_rows
+            .iter()
+            .map(|&row| {
+                if row < total_rows {
+                    Ok(row as i32)
+                } else {
+                    Err(Error::from_reason(format!(
+                        "Muse-Glimmer DFlash2 append_taps_path node {row} >= tap rows {total_rows}"
+                    )))
+                }
+            })
+            .collect::<Result<_>>()?;
+        let idx = MxArray::from_int32(&indices, &[indices.len() as i64])?;
+        let mut taps_3d = Vec::with_capacity(taps_2d.len());
+        for t2d in &taps_2d {
+            let gathered = t2d.take(&idx, 0)?;
+            let bf16 = if gathered.dtype()? == DType::BFloat16 {
+                gathered
+            } else {
+                gathered.astype(DType::BFloat16)?
+            };
+            taps_3d.push(bf16.expand_dims(0)?);
+        }
+        let base = self.cache.logical_len();
+        let fused = draft.fuse_context(&taps_3d)?;
+        draft.append_context_batched_store(&mut self.cache, &fused, base, accepted_tokens)?;
+        if let Some(ref mut win) = self.window {
+            let first_row = u32::try_from(base)
+                .map_err(|_| Error::from_reason("Muse-Glimmer DFlash2 negative base position"))?;
+            if win.end() != first_row {
+                win.restart(first_row);
+            }
+            win.store_rows(&fused, first_row)?;
+        }
+        Ok(Some(fused))
+    }
+
+    /// Draft unevaluated `(candidates [1, L, K] Int32, scores [L, K, K] Float32)`
+    /// transition lattice arrays for verify-tree construction, unlocking Metal
+    /// `CompiledDraft` lattice graph capture (`propose_tree_lattice_compiled`).
+    pub fn propose_tree_lattice(
+        &mut self,
+        draft: &DFlash2Model,
+        view: &MuseGlimmerTargetView<'_>,
+        anchor: u32,
+        max_len: usize,
+    ) -> Result<(MxArray, MxArray)> {
+        draft.propose_tree_lattice_arrays(
+            view.embed_tokens,
+            view.lm_head,
+            &mut self.cache,
+            anchor,
+            max_len,
+        )
     }
 
     /// Draft a greedy chain of up to `max_len` tokens, keeping the draft block

@@ -510,7 +510,10 @@ mod tests {
              <|start|>assistant to=self<|message|>second thought<|eom|>\
              <|start|>assistant to=user<|message|>answer<|eot|>",
         );
-        assert_eq!(out.reasoning.as_deref(), Some("first thoughtsecond thought"));
+        assert_eq!(
+            out.reasoning.as_deref(),
+            Some("first thoughtsecond thought")
+        );
         assert!(
             !out.reasoning.as_deref().unwrap().contains('\n'),
             "no delimiter the model did not emit"
@@ -1540,7 +1543,10 @@ mod tests {
 
         // Fresh 1.0 and 1.5 checkpoints declare `"strip": false` in
         // `value_parser.args` and expect string whitespace to be preserved.
-        assert!(SPEC.contains("\"strip\": false"), "SPEC fixture should carry strip=false");
+        assert!(
+            SPEC.contains("\"strip\": false"),
+            "SPEC fixture should carry strip=false"
+        );
         let strip_false = ResponseTemplate::from_tokenizer_config_str(SPEC)
             .expect("1.5 spec with strip=false must compile");
         let out_false = strip_false.parse_asserting_every_marker_shape_is_a_token(turn);
@@ -1674,10 +1680,7 @@ mod tests {
                 out.tool_calls.is_empty(),
                 "ATEM prose in commentary must not run as a call: {out:?}"
             );
-            assert_eq!(
-                out.content.as_deref(),
-                Some(&*format!("Example: {block}"))
-            );
+            assert_eq!(out.content.as_deref(), Some(&*format!("Example: {block}")));
         }
 
         // Quoted tool header inside `to=commentary` does not truncate commentary
@@ -1721,8 +1724,14 @@ mod tests {
              </atem:invoke>\n</atem:function_calls><|eot|>",
         );
         assert_eq!(out_names(&two), vec!["tool_a", "tool_b"]);
-        assert_eq!(two.tool_calls[0].arguments["city"], serde_json::json!("Paris"));
-        assert_eq!(two.tool_calls[1].arguments["city"], serde_json::json!("Tokyo"));
+        assert_eq!(
+            two.tool_calls[0].arguments["city"],
+            serde_json::json!("Paris")
+        );
+        assert_eq!(
+            two.tool_calls[1].arguments["city"],
+            serde_json::json!("Tokyo")
+        );
 
         let three = spec().parse_asserting_every_marker_shape_is_a_token(
             " to=self<|message|>call three tools<|eom|>\

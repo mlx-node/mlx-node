@@ -131,9 +131,7 @@ impl CheckpointSource {
                 prepare_gguf_assets_in_with_companion(&gguf, family, root, load_companion_draft)
                     .await?
             }
-            None => {
-                prepare_gguf_assets_with_companion(&gguf, family, load_companion_draft).await?
-            }
+            None => prepare_gguf_assets_with_companion(&gguf, family, load_companion_draft).await?,
         };
         Ok(Self::Gguf(Box::new(checkpoint)))
     }

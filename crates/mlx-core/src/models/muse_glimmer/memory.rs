@@ -290,7 +290,11 @@ pub fn decode_transient_bytes(config: &MuseGlimmerConfig, lanes: usize) -> u64 {
 
 /// Parse and validate `kvFormat` load option (defaults to `KvFormat::Int8` when GPU paged
 /// is active, `KvFormat::Bf16` otherwise; rejects `nvfp4` and rejects `int8` without paged).
-pub fn resolve_kv_format(label: &str, requested: Option<&str>, gpu_paged: bool) -> Result<KvFormat> {
+pub fn resolve_kv_format(
+    label: &str,
+    requested: Option<&str>,
+    gpu_paged: bool,
+) -> Result<KvFormat> {
     let default_fmt = if gpu_paged {
         KvFormat::Int8
     } else {
@@ -301,9 +305,7 @@ pub fn resolve_kv_format(label: &str, requested: Option<&str>, gpu_paged: bool) 
         requested,
         default_fmt,
         gpu_paged,
-        || {
-            "int8 K/V requires the GPU block-paged backend; load with kvFormat 'bf16'".to_string()
-        },
+        || "int8 K/V requires the GPU block-paged backend; load with kvFormat 'bf16'".to_string(),
     )
 }
 
@@ -379,8 +381,12 @@ pub fn evaluate_muse_plan(
             "{label} memory plan: config has zero full-attention layers"
         )));
     }
-    let global_bpb =
-        group_bytes_per_block(config, global_layers, global_metal_dtype(kv_format), block_size)?;
+    let global_bpb = group_bytes_per_block(
+        config,
+        global_layers,
+        global_metal_dtype(kv_format),
+        block_size,
+    )?;
     let swa_bpb = group_bytes_per_block(config, swa_layers, MetalDtype::BFloat16, block_size)?;
     let state_staging_bytes = if cache_disk != CacheDisk::Off {
         state_blob_bytes_with_draft(config, block_size, dflash2)?
@@ -396,70 +402,75 @@ pub fn evaluate_muse_plan(
         .unwrap_or(u32::MAX)
         .max(block_size);
     let effective_trained = max_context_tokens.map_or(trained, |req| req.min(trained));
-    let kv_heads = i32::try_from(config.text_config.num_key_value_heads)
-        .map_err(|_| Error::from_reason(format!("{label} memory plan: num_key_value_heads overflows i32")))?;
+    let kv_heads = i32::try_from(config.text_config.num_key_value_heads).map_err(|_| {
+        Error::from_reason(format!(
+            "{label} memory plan: num_key_value_heads overflows i32"
+        ))
+    })?;
     let head_dim = i32::try_from(config.text_config.head_dim)
         .map_err(|_| Error::from_reason(format!("{label} memory plan: head_dim overflows i32")))?;
 
-    let eval_for_lanes = |lanes_u32: u32| -> std::result::Result<(MemoryPlan, u32, u32), PlanError> {
-        let lanes_usize = lanes_u32 as usize;
-        let (swa_runway, swa_max) = swa_pool_block_bounds(config, block_size, max_chunk, lanes_usize);
-        let swa_max_bytes = u64::from(swa_max).saturating_mul(swa_bpb);
-        let lanes_draft_bytes = u64::from(lanes_u32).saturating_mul(per_lane_draft_bytes);
+    let eval_for_lanes =
+        |lanes_u32: u32| -> std::result::Result<(MemoryPlan, u32, u32), PlanError> {
+            let lanes_usize = lanes_u32 as usize;
+            let (swa_runway, swa_max) =
+                swa_pool_block_bounds(config, block_size, max_chunk, lanes_usize);
+            let swa_max_bytes = u64::from(swa_max).saturating_mul(swa_bpb);
+            let lanes_draft_bytes = u64::from(lanes_u32).saturating_mul(per_lane_draft_bytes);
 
-        let footprint = MemoryFootprint {
-            working_set_bytes: live.working_set_bytes,
-            max_memory_bytes,
-            active_bytes: live.active_bytes,
-            other_pool_bytes: live.registered_pool_bytes,
-            staging_bytes: mlx_paged_attn::RESTORE_STAGING_BYTES,
-            state_staging_bytes,
-            draft_weights_bytes: 0,
-            held_back_bytes: 0,
-            margin: Margin::Ledger,
+            let footprint = MemoryFootprint {
+                working_set_bytes: live.working_set_bytes,
+                max_memory_bytes,
+                active_bytes: live.active_bytes,
+                other_pool_bytes: live.registered_pool_bytes,
+                staging_bytes: mlx_paged_attn::RESTORE_STAGING_BYTES,
+                state_staging_bytes,
+                draft_weights_bytes: 0,
+                held_back_bytes: 0,
+                margin: Margin::Ledger,
+            };
+            let layout = KvLayout::of(
+                global_layers,
+                kv_heads,
+                head_dim,
+                DType::BFloat16,
+                kv_format,
+            );
+            // Convert KvLayout's 32-token runway pages into 16-token blocks so the runway
+            // matches `plan_lane`'s minimum KV bytes exactly (~107 MiB INT8 / ~65 MiB BF16).
+            let runway_tokens = layout.runway_pages().saturating_mul(KV_PAGE_TOKENS);
+            let runway_blocks = runway_tokens
+                .div_ceil(u64::from(block_size.max(1)))
+                .max(64)
+                .min(u64::from(u32::MAX)) as u32;
+            let transient_fn = |window: u32| {
+                prefill_transient_bytes(config, max_chunk, window)
+                    .max(decode_transient_bytes(config, lanes_usize))
+            };
+            // Group 1 SWA pool ceiling + optional per-lane DFlash2 context windows live outside Group 0.
+            let non_global_state = swa_max_bytes.saturating_add(lanes_draft_bytes);
+            let state_fn = |_window: u32| non_global_state;
+            let pool_input = PoolInput {
+                shape: LaneShape {
+                    trained: effective_trained,
+                    lane_bytes: 0,
+                    layout,
+                    scratch_rows: SPECULATIVE_SCRATCH_TOKENS,
+                    transient: &transient_fn,
+                },
+                bytes_per_block: global_bpb,
+                layers: global_layers as u64,
+                runway_blocks,
+                explicit_mib: None,
+                lane_in_pool: false,
+                state: &state_fn,
+            };
+            let mut plan = MemoryPlan::evaluate(footprint, Some(pool_input))?;
+            if let Some(ref mut pool) = plan.pool {
+                pool.lanes = lanes_u32;
+            }
+            Ok((plan, swa_runway, swa_max))
         };
-        let layout = KvLayout::of(
-            global_layers,
-            kv_heads,
-            head_dim,
-            DType::BFloat16,
-            kv_format,
-        );
-        // Convert KvLayout's 32-token runway pages into 16-token blocks so the runway
-        // matches `plan_lane`'s minimum KV bytes exactly (~107 MiB INT8 / ~65 MiB BF16).
-        let runway_tokens = layout.runway_pages().saturating_mul(KV_PAGE_TOKENS);
-        let runway_blocks = runway_tokens
-            .div_ceil(u64::from(block_size.max(1)))
-            .max(64)
-            .min(u64::from(u32::MAX)) as u32;
-        let transient_fn = |window: u32| {
-            prefill_transient_bytes(config, max_chunk, window)
-                .max(decode_transient_bytes(config, lanes_usize))
-        };
-        // Group 1 SWA pool ceiling + optional per-lane DFlash2 context windows live outside Group 0.
-        let non_global_state = swa_max_bytes.saturating_add(lanes_draft_bytes);
-        let state_fn = |_window: u32| non_global_state;
-        let pool_input = PoolInput {
-            shape: LaneShape {
-                trained: effective_trained,
-                lane_bytes: 0,
-                layout,
-                scratch_rows: SPECULATIVE_SCRATCH_TOKENS,
-                transient: &transient_fn,
-            },
-            bytes_per_block: global_bpb,
-            layers: global_layers as u64,
-            runway_blocks,
-            explicit_mib: None,
-            lane_in_pool: false,
-            state: &state_fn,
-        };
-        let mut plan = MemoryPlan::evaluate(footprint, Some(pool_input))?;
-        if let Some(ref mut pool) = plan.pool {
-            pool.lanes = lanes_u32;
-        }
-        Ok((plan, swa_runway, swa_max))
-    };
 
     let max_lanes_u32 = u32::try_from(max_lanes.max(1)).unwrap_or(u32::MAX);
     let ((memory_plan, swa_runway_blocks, swa_max_blocks), lanes_u32) =

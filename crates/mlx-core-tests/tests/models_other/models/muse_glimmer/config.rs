@@ -946,7 +946,10 @@ mod tests {
             "rope_parameters".to_string(),
             serde_json::json!({"rope_theta": 10000.0}),
         );
-        vision.insert("hidden_act".to_string(), serde_json::json!("gelu_pytorch_tanh"));
+        vision.insert(
+            "hidden_act".to_string(),
+            serde_json::json!("gelu_pytorch_tanh"),
+        );
 
         let cfg = MuseGlimmerConfig::from_json_str(&root.to_string()).unwrap();
         let dflash = cfg.dflash_config.as_ref().expect("dflash_config parsed");

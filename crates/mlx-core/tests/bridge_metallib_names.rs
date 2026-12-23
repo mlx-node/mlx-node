@@ -202,13 +202,13 @@ fn a_paged_prefill_pipeline_failure_names_the_gpu_family() {
     );
 }
 
-/// 16 Inkling2 MPP prefill kernels (6 r8 + 6 r16 + 4 direct_r21, including 6 `_q8q_`) + 57 fused
-/// elementwise/conv/AttnRes/LoopCtrl/MoE/softcap/markov/bf16-linear/q8-sym/kv-prep-paged/tape-commit kernels
+/// 16 Inkling2 MPP prefill kernels (6 r8 + 6 r16 + 4 direct_r21, including 6 `_q8q_`) + 58 fused
+/// elementwise/conv/AttnRes/LoopCtrl/MoE/softcap/markov/bf16-linear/q8-sym/kv-prep-paged/path-commit/tape-commit kernels
 /// + 37 grouped/fused MoE kernels (`inkling2_*` prefix: NVFP4, Q8_0, MXFP8, and Q5_K).
-const INKLING2_PREFIX_NAMES: i64 = 16 + 57 + 37;
+const INKLING2_PREFIX_NAMES: i64 = 16 + 58 + 37;
 /// Total Inkling2 pipelines built (including 13 `paged_attention_inkling2_*` decode kernels:
 /// 4 KTM + 4 BF16 bs16 + 4 BF16 bs32 + 1 v2_reduce).
-const INKLING2_TOTAL_PIPELINES: i64 = 13 + 16 + 57 + 37;
+const INKLING2_TOTAL_PIPELINES: i64 = 13 + 16 + 58 + 37;
 /// 14 NAX tensor-op MoE kernels (`inkling2_moe_*_nax_*`), 3 NAX BF16 linear/lm_head kernels
 /// (`inkling2_bf16_linear_nax_m8`, `inkling2_bf16_linear_batched`,
 /// `inkling2_bf16_lm_head_softcap_argmax_p1`), and 4 NAX Q8_0 linear/lm_head kernels

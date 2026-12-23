@@ -125,14 +125,8 @@ impl DFlashAttention {
         let (queries, block_keys) = match fused_qk {
             Some(pair) => pair,
             None => {
-                let q = self
-                    .q_norm
-                    .forward(&q_4d)?
-                    .transpose(Some(&[0, 2, 1, 3]))?;
-                let k = self
-                    .k_norm
-                    .forward(&k_4d)?
-                    .transpose(Some(&[0, 2, 1, 3]))?;
+                let q = self.q_norm.forward(&q_4d)?.transpose(Some(&[0, 2, 1, 3]))?;
+                let k = self.k_norm.forward(&k_4d)?.transpose(Some(&[0, 2, 1, 3]))?;
                 (
                     self.rope.forward(&q, Some(query_base))?,
                     self.rope.forward(&k, Some(query_base))?,
@@ -200,15 +194,15 @@ impl DFlashLayer {
             query_base,
         )?;
         // R4: fused residual add + post_attention_norm in one GPU dispatch.
-        let (hidden, normed_ffn) = match self.post_attention_norm.forward_residual_add(x, &attention)
-        {
-            Some(pair) => pair,
-            None => {
-                let h = x.add(&attention)?;
-                let n = self.post_attention_norm.forward(&h)?;
-                (h, n)
-            }
-        };
+        let (hidden, normed_ffn) =
+            match self.post_attention_norm.forward_residual_add(x, &attention) {
+                Some(pair) => pair,
+                None => {
+                    let h = x.add(&attention)?;
+                    let n = self.post_attention_norm.forward(&h)?;
+                    (h, n)
+                }
+            };
         let mlp = self.mlp.forward(&normed_ffn)?;
         hidden.add(&mlp)
     }

@@ -1300,9 +1300,8 @@ impl StreamGuard {
                         }
                         MSG => {
                             self.pending.drain(..MSG.len());
-                            self.state = State::InToolCall(ToolXmlState::BeforeXml {
-                                saw_non_ws: true,
-                            });
+                            self.state =
+                                State::InToolCall(ToolXmlState::BeforeXml { saw_non_ws: true });
                         }
                         // A closing `</atem:` before any opener, or an opener after
                         // non-whitespace junk: fail closed in `Malformed` without
@@ -1353,8 +1352,8 @@ impl StreamGuard {
                     | ToolXmlState::AfterBareInvoke
                     | ToolXmlState::AfterCallsClose),
                 ) => {
-                    let ws_len =
-                        self.pending.len() - self.pending.trim_start_matches(char::is_whitespace).len();
+                    let ws_len = self.pending.len()
+                        - self.pending.trim_start_matches(char::is_whitespace).len();
                     if ws_len > 0 {
                         self.pending.drain(..ws_len);
                     }

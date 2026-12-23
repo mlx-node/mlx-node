@@ -2276,6 +2276,28 @@ unsafe extern "C-unwind" {
         out_v_scale: *mut *mut mlx_array,
     ) -> bool;
 
+    /// Batched in-place KV path compaction across `num_layers` pools in one
+    /// Metal primitive (`kv_mode` 0..=4; up to 14 unscaled or 7 scaled layers
+    /// per chunk, zero inter-chunk barriers).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_inkling2_paged_kv_path_commit_batch(
+        k_pools: *const *mut mlx_array,
+        v_pools: *const *mut mlx_array,
+        k_scales: *const *mut mlx_array,
+        v_scales: *const *mut mlx_array,
+        num_layers: usize,
+        src_slots: *mut mlx_array,
+        dst_slots: *mut mlx_array,
+        num_kv_heads: u32,
+        head_dim: u32,
+        block_size: u32,
+        kv_mode: u32,
+        out_k_pools: *mut *mut mlx_array,
+        out_v_pools: *mut *mut mlx_array,
+        out_k_scales: *mut *mut mlx_array,
+        out_v_scales: *mut *mut mlx_array,
+    ) -> bool;
+
     /// Fused Inkling2 Block AttnRes over `1..=8` sources (+ optional addend & sublayer RMSNorm).
     #[allow(clippy::too_many_arguments)]
     pub fn mlx_inkling2_block_attn_res(
@@ -4546,6 +4568,20 @@ unsafe extern "C-unwind" {
     // (Metal device with residency sets).
     pub fn mlx_kv_store_batched_available() -> bool;
 
+    // 1-dispatch zero-budget Q4_K embedding lookup on Metal (row-major or
+    // Tiled64, standard Q4_K or uniform Q4_KU). Returns null on non-Metal
+    // hosts or unsupported inputs so the caller falls back cleanly.
+    pub fn mlx_q4k_embedding_lookup(
+        ids: *mut mlx_array,
+        w: *mut mlx_array,
+        scales: *mut mlx_array,
+        biases: *mut mlx_array,
+        is_tiled64: bool,
+        is_uniform: bool,
+        out_dtype: i32,
+        k: i32,
+    ) -> *mut mlx_array;
+
     // The DFlash2 4-bit draft context window: a u8 buffer of `slots` rows of
     // `width` values (codes first, then fp16 scale/minimum per 64-value
     // group); row p lives in slot p % slots. The store writes bf16 `rows`
@@ -4935,6 +4971,32 @@ unsafe extern "C" {
         max_nodes: i32,
         max_depth: i32,
         budget_slope: f32,
+        outputs: *mut *mut mlx_array,
+    ) -> bool;
+    /// Single-threadgroup (128-thread) Metal GPU-resident DFlash2 speculative
+    /// verification tree builder with optional cost-aware sizing and greedy
+    /// stop-token pruning. Outputs 8 lazy arrays into `outputs[0..8]`:
+    /// `[tree_tokens [1,T] u32, parent [T] i32, depths [T] i32, ancestors_mask [T] u32,
+    ///  conv_taps [T,4] i32, node_meta [T,4] f32, tree_rows [T,2] u32, offsets [T] i32]`.
+    pub fn mlx_dflash2_select_tree_metal(
+        candidates: *mut mlx_array,
+        scores: *mut mlx_array,
+        lookup_tokens: *mut mlx_array,
+        lookup_rates: *mut mlx_array,
+        budget_intercepts: *mut mlx_array,
+        anchor: u32,
+        anchor_pos: u32,
+        lookup_len: i32,
+        max_nodes: i32,
+        max_depth: i32,
+        budget_slope: f32,
+        cost_enabled: bool,
+        cost_base_ms: f32,
+        cost_slope_ms: f32,
+        cost_min_nodes: i32,
+        cost_bucketed: bool,
+        stop_tokens: *const u32,
+        stop_count: i32,
         outputs: *mut *mut mlx_array,
     ) -> bool;
     /// Sampled DFlash2 predecessor walk: candidates `[1,L,K]` i32, score
@@ -5445,6 +5507,50 @@ unsafe extern "C" {
         mode: *const std::ffi::c_char,
         epilogue: i32,
         output: *mut *mut mlx_array,
+    ) -> i32;
+    /// Whether Apple10+ Metal 4 NAX MatmulLaneQuads Q4_K kernels (and uniform
+    /// `q4ku` compaction) are supported on the active GPU device.
+    pub fn mlx_kquant_q4k_matrix_nax_supported() -> bool;
+    /// Direct FP32-output `x @ w.T` on a Tiled64 Q4_K (general `M = 3..32` or
+    /// uniform `q4ku` `M = 1..32`) weight via MatmulLaneQuads / uniform column
+    /// kernels. Returns 1 on success, 0 when unsupported, -1 on error.
+    pub fn mlx_kquant_matmul_q4k_f32(
+        x: *mut mlx_array,
+        weight: *mut mlx_array,
+        scales: *mut mlx_array,
+        biases: *mut mlx_array,
+        output: *mut *mut mlx_array,
+    ) -> i32;
+    /// Fused 2-stage uniform `q4ku@t64` (`3 <= M <= 32`, `N % 64 == 0`,
+    /// `K % 256 == 0`, BF16 `x`) GPU argmax with optional exact softcap
+    /// (`softcap > 0.0`) returning `[M]` Int32 without writing `[M, N]` logits
+    /// to DRAM. Returns 1 on success, 0 when unsupported, -1 on error.
+    pub fn mlx_kquant_matmul_q4k_argmax(
+        x: *mut mlx_array,
+        weight: *mut mlx_array,
+        scales: *mut mlx_array,
+        biases: *mut mlx_array,
+        softcap: f32,
+        out_ids: *mut *mut mlx_array,
+    ) -> i32;
+    /// Fused Tiled64 Q4_K / uniform Q4_KU INT8-activation prefill GEMM + SwiGLU
+    /// (`silu(aux) * (x @ w.T)`) directly emitting `(out_xq, out_x_sa,
+    /// out_x_ysum)` for downstream `down_proj`. Returns 1 on success, 0 when
+    /// unsupported, -1 on error.
+    pub fn mlx_kquant_matmul_int8_swiglu_i8out(
+        xq: *mut mlx_array,
+        x_sa: *mut mlx_array,
+        x_ysum: *mut mlx_array,
+        weight: *mut mlx_array,
+        scales: *mut mlx_array,
+        biases: *mut mlx_array,
+        aux: *mut mlx_array,
+        orig_shape: *const i64,
+        orig_ndim: usize,
+        mode: *const std::ffi::c_char,
+        out_xq: *mut *mut mlx_array,
+        out_x_sa: *mut *mut mlx_array,
+        out_x_ysum: *mut *mut mlx_array,
     ) -> i32;
     pub fn mlx_kquant_head_f32(
         x: *mut mlx_array,

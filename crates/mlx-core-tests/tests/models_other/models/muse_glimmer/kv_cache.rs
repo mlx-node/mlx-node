@@ -1858,8 +1858,7 @@ mod tests {
             ("64g", &plan_64_int8, &plan_64_bf16),
             ("128g", &plan_128_int8, &plan_128_bf16),
         ] {
-            let cap_ratio =
-                int8_plan.global_max_blocks as f64 / bf16_plan.global_max_blocks as f64;
+            let cap_ratio = int8_plan.global_max_blocks as f64 / bf16_plan.global_max_blocks as f64;
             assert!(
                 (1.85..=2.0).contains(&cap_ratio),
                 "{name}: expected ~1.94x INT8 vs BF16 global block capacity, got {cap_ratio:.3}x \

@@ -14784,7 +14784,12 @@ mod gpu_paged_parity_tests {
                 ));
             }
         }
-        assert_close("full_adapter under force_no_swa", &got_full, &expected_full, 5.0e-3);
+        assert_close(
+            "full_adapter under force_no_swa",
+            &got_full,
+            &expected_full,
+            5.0e-3,
+        );
 
         // SWA adapter MUST fall back cleanly to portable varlen and match the windowed reference.
         let out_swa = swa_adapter
@@ -14821,7 +14826,12 @@ mod gpu_paged_parity_tests {
                 ));
             }
         }
-        assert_close("swa_adapter portable fallback under force_no_swa", &got_swa, &expected_swa, 5.0e-3);
+        assert_close(
+            "swa_adapter portable fallback under force_no_swa",
+            &got_swa,
+            &expected_swa,
+            5.0e-3,
+        );
     }
 
     #[test]

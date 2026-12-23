@@ -1273,6 +1273,7 @@ export { DEFAULT_IDLE_RELEASE_SECONDS, IDLE_RELEASE_ERROR, idleReleaseText, pars
 export { MAX_CONTEXT_ERROR, MAX_CONTEXT_TOKENS, MAX_YARN_CONTEXT_TOKENS, parseMaxContext } from './max-context.js';
 export { AGENT_HOST_THINKING, parseThinkingEndText, THINKING_END_TEXT_MAX } from './agent-thinking.js';
 export {
+  canonicalizeDefaultEffortForFingerprint,
   levelsFor,
   reasoningEffortsFor,
   thinkingFor,

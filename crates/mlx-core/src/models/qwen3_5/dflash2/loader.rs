@@ -12,13 +12,12 @@ use super::selector::CandidateSelector;
 use super::{DFlash2Model, DFlash2TargetShape};
 use crate::array::{DType, MxArray};
 use crate::models::quant_dispatch::{
-    PerLayerMode, PerLayerQuant, QlBuildSpec, QlTiling, build_fractional_q4_linear_tiled64,
-    build_modelopt_nvfp4_linear, build_ql, ensure_dense_weight_floating, is_fractional_q4_config,
-    is_modelopt_nvfp4_config, mode_to_str, normalize_per_layer_key,
+    KQuantLayout, PerLayerMode, PerLayerQuant, QlBuildSpec, QlTiling,
+    build_fractional_q4_linear_tiled64, build_modelopt_nvfp4_linear, build_ql,
+    ensure_dense_weight_floating, is_fractional_q4_config, is_modelopt_nvfp4_config,
+    kquant_tileable, kquant_tiled_enabled, mode_to_str, normalize_per_layer_key,
 };
-use crate::models::quantized_linear::{
-    LinearProj, QuantizedLinear, release_tiled_kquant_sources,
-};
+use crate::models::quantized_linear::{LinearProj, QuantizedLinear, release_tiled_kquant_sources};
 use crate::nn::{Embedding, Linear, RMSNorm, RoPE};
 use crate::utils::safetensors::{
     SafeTensorDType, SafeTensorsFile, TensorInfo, checkpoint_safetensors_files,
@@ -205,6 +204,49 @@ fn codebook(
     Ok(embedding)
 }
 
+/// Maximum element count (`vocab * rank`) of a GGUF packed Q8_0 selector
+/// codebook promoted to dense BF16 at load time on Metal (covers `[202048, 256]`
+/// = `51.7M` elems = ~103 MiB BF16 each, ~+96 MiB net over packed Q8_0).
+const MAX_DENSE_SELECTOR_CODEBOOK_ELEMS: u64 = 64_000_000;
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static TEST_DENSE_SELECTOR_CODEBOOKS_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn with_dense_selector_codebooks_override<T>(
+    override_val: Option<bool>,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_DENSE_SELECTOR_CODEBOOKS_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_DENSE_SELECTOR_CODEBOOKS_OVERRIDE.with(|c| c.replace(override_val));
+    let _guard = Guard(prev);
+    f()
+}
+
+fn dense_selector_codebooks_enabled() -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(ov) = TEST_DENSE_SELECTOR_CODEBOOKS_OVERRIDE.with(std::cell::Cell::get) {
+        return ov;
+    }
+    cfg!(target_os = "macos")
+        && !matches!(
+            std::env::var("MLX_DFLASH2_DENSE_SELECTOR_CODEBOOKS")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0" | "false" | "FALSE" | "off" | "OFF")
+        )
+}
+
 fn codebook_or_packed(
     params: &mut HashMap<String, MxArray>,
     key: &str,
@@ -253,14 +295,62 @@ fn codebook_or_packed(
         } else {
             plq.bits
         };
+        // On Metal, dequantize modest-sized packed Q8_0 selector codebooks once at
+        // load time to dense BF16 (exact FP32 scale*code -> BF16 parity with
+        // `dequantize_sym_q8_g32`) so `CandidateSelector::has_dense_codebooks()`
+        // returns `true` and unlocks the 1-kernel fused `dflash2_selector_edges`
+        // Metal primitive with 0-budget bindings instead of ~24 fallback ops +
+        // 2x 51.7M `take` CB splits every decode cycle. Opt-out via
+        // `MLX_DFLASH2_DENSE_SELECTOR_CODEBOOKS=0`.
+        let num_elems = (vocab as u64).saturating_mul(rank as u64);
+        if dense_selector_codebooks_enabled()
+            && plq.mode == PerLayerMode::Affine
+            && bits == 8
+            && group_size == 32
+            && weight.dtype()? == DType::Uint32
+            && vocab > 0
+            && rank > 0
+            && rank.is_multiple_of(32)
+            && weight.shape_at(1)? * 4 == rank as i64
+            && scales.shape_at(1)? * 32 == rank as i64
+            && num_elems <= MAX_DENSE_SELECTOR_CODEBOOK_ELEMS
+        {
+            let s_f32 = if scales.dtype()? == DType::Float32 {
+                scales.clone()
+            } else {
+                scales.astype(DType::Float32)?
+            };
+            let b_f32 = match biases.as_ref() {
+                Some(b) if b.dtype()? == DType::Float32 => b.clone(),
+                Some(b) => b.astype(DType::Float32)?,
+                None => s_f32.mul_scalar(-128.0)?.astype(DType::Float32)?,
+            };
+            let handle = unsafe {
+                sys::mlx_dequantize(
+                    weight.as_raw_ptr(),
+                    s_f32.as_raw_ptr(),
+                    b_f32.as_raw_ptr(),
+                    group_size,
+                    bits,
+                    -1,
+                    c"affine".as_ptr(),
+                )
+            };
+            let dense = MxArray::from_handle(handle, "dflash2_dense_selector_codebook")?
+                .astype(DType::BFloat16)?;
+            // Evaluate immediately so the packed Q8_0 source and transient FP32
+            // intermediate release before loading the second codebook.
+            dense.eval();
+            let dense = promote_cuda_device(dense)?;
+            let mut embedding = Embedding::new_uninitialized(vocab as u32, rank as u32)?;
+            embedding.load_weight(&dense)?;
+            return Ok(embedding);
+        }
         // Keep symmetric Q8_0 (`bits=8, group_size=32, mode="affine"`) with
         // `biases = None` so `Embedding::forward` uses native `dequantize_sym_q8_g32`
         // directly on the ~112 gathered rows without materializing a 207 MB BF16 table
         // or a redundant `.biases` bank. Synthesize biases only for Q4_0.
-        let biases = if biases.is_none()
-            && plq.mode == PerLayerMode::Affine
-            && bits == 4
-        {
+        let biases = if biases.is_none() && plq.mode == PerLayerMode::Affine && bits == 4 {
             let b = promote_cuda_device(scales.mul_scalar(-8.0)?)?;
             Some(b)
         } else {
@@ -465,8 +555,7 @@ fn validate_prequantized_inventory(
         if format == DraftWeightFormat::GgufPacked
             && matches!(
                 name.as_str(),
-                "candidate_selector.predecessor_codebook"
-                    | "candidate_selector.successor_codebook"
+                "candidate_selector.predecessor_codebook" | "candidate_selector.successor_codebook"
             )
             && params.contains_key(&scales_key)
         {
@@ -560,8 +649,10 @@ fn validate_prequantized_inventory(
                         )));
                     }
                     for (k, arr) in [(&scale_k, s), (&offset_k, o)] {
-                        if !matches!(arr.dtype()?, DType::Float16 | DType::BFloat16 | DType::Float32)
-                        {
+                        if !matches!(
+                            arr.dtype()?,
+                            DType::Float16 | DType::BFloat16 | DType::Float32
+                        ) {
                             return Err(Error::from_reason(format!(
                                 "DFlash2 fractional_q4 tensor '{k}' has dtype {:?}, expected floating point",
                                 arr.dtype()?
@@ -728,13 +819,11 @@ fn validate_prequantized_inventory(
 
 fn linear_proj_resident_bytes(proj: &LinearProj) -> u64 {
     match proj {
-        LinearProj::Quantized(ql) => {
-            (ql.get_weight().nbytes() as u64)
-                .saturating_add(ql.get_scales().nbytes() as u64)
-                .saturating_add(ql.get_biases().map_or(0, |b| b.nbytes() as u64))
-                .saturating_add(ql.get_bias().map_or(0, |b| b.nbytes() as u64))
-                .saturating_add(ql.outer_scale().map_or(0, |o| o.nbytes() as u64))
-        }
+        LinearProj::Quantized(ql) => (ql.get_weight().nbytes() as u64)
+            .saturating_add(ql.get_scales().nbytes() as u64)
+            .saturating_add(ql.get_biases().map_or(0, |b| b.nbytes() as u64))
+            .saturating_add(ql.get_bias().map_or(0, |b| b.nbytes() as u64))
+            .saturating_add(ql.outer_scale().map_or(0, |o| o.nbytes() as u64)),
         LinearProj::Standard(lin) => (lin.get_weight().nbytes() as u64)
             .saturating_add(lin.get_bias().map_or(0, |b| b.nbytes() as u64)),
         LinearProj::SplashTiled64Q8(sq8) => (sq8.plane0().nbytes() as u64)
@@ -807,6 +896,169 @@ fn build_modelopt_nvfp4_or_dense(
     dense_linear(params, prefix, input, output)
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static TEST_GGUF_KEEP_Q8_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn with_gguf_keep_q8_override<T>(override_val: Option<bool>, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_GGUF_KEEP_Q8_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_GGUF_KEEP_Q8_OVERRIDE.with(|c| c.replace(override_val));
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Whether GGUF `Q8_0` (`bits == 8`, `mode == Affine`) DFlash2 draft linear
+/// projections re-quantize to `a4g64@t64` (and `selector.hidden_projection`
+/// promotes to dense BF16) at load time on Metal. Opt out via
+/// `MLX_DFLASH2_GGUF_KEEP_Q8=1`.
+fn gguf_requantize_q8_enabled() -> bool {
+    if !crate::accelerator::host_has_metal() {
+        return false;
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(keep_q8) = TEST_GGUF_KEEP_Q8_OVERRIDE.with(std::cell::Cell::get) {
+        return !keep_q8;
+    }
+    !matches!(
+        std::env::var("MLX_DFLASH2_GGUF_KEEP_Q8")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON")
+    )
+}
+
+#[derive(Default)]
+struct GgufRequantStats {
+    requantized_a4g64: usize,
+    dense_selector_proj: bool,
+}
+
+/// Dequantize a row-major GGUF affine `Q8_0` tensor to materialized BF16
+/// using FP32 scale/bias arithmetic (exact parity with `dequantize_sym_q8_g32`).
+fn dequantize_gguf_q8_to_bf16(
+    weight: &MxArray,
+    scales: &MxArray,
+    biases: Option<&MxArray>,
+    group_size: i32,
+) -> Result<MxArray> {
+    let s_f32 = if scales.dtype()? == DType::Float32 {
+        scales.clone()
+    } else {
+        scales.astype(DType::Float32)?
+    };
+    let b_f32 = match biases {
+        Some(b) if b.dtype()? == DType::Float32 => b.clone(),
+        Some(b) => b.astype(DType::Float32)?,
+        None => s_f32.mul_scalar(-128.0)?.astype(DType::Float32)?,
+    };
+    let handle = unsafe {
+        sys::mlx_dequantize(
+            weight.as_raw_ptr(),
+            s_f32.as_raw_ptr(),
+            b_f32.as_raw_ptr(),
+            group_size,
+            8,
+            -1,
+            c"affine".as_ptr(),
+        )
+    };
+    if handle.is_null() {
+        return Err(Error::from_reason(
+            "mlx_dequantize(affine Q8_0) failed on a DFlash2 GGUF weight",
+        ));
+    }
+    let bf16 = MxArray::from_handle(handle, "dflash2_gguf_q8_dequant")?.astype(DType::BFloat16)?;
+    bf16.eval();
+    Ok(bf16)
+}
+
+/// Re-quantize a row-major GGUF `Q8_0` draft linear weight to `a4g64@t64`
+/// (matching HF BF16 DFlash2 checkpoints). Large matrices (e.g. `fc`) are
+/// dequantized and affine-quantized in 1024-row chunks so peak transient RAM
+/// stays bounded while producing bit-identical packed codes, scales, and biases.
+fn requantize_gguf_q8_to_draft_a4g64(
+    weight: MxArray,
+    scales: MxArray,
+    biases: Option<MxArray>,
+    group_size: i32,
+    prefix: &str,
+    output: usize,
+    input: usize,
+) -> Result<QuantizedLinear> {
+    const CHUNK_ROWS: i64 = 1024;
+    const CHUNK_ELEMS_THRESHOLD: u64 = 32_000_000;
+    let total_elems = (output as u64).saturating_mul(input as u64);
+    if output as i64 <= CHUNK_ROWS || total_elems <= CHUNK_ELEMS_THRESHOLD {
+        let bf16 = dequantize_gguf_q8_to_bf16(&weight, &scales, biases.as_ref(), group_size)?;
+        drop(weight);
+        drop(scales);
+        drop(biases);
+        let linear = quantize_draft_weight(&bf16, &format!("{prefix}.weight"))?;
+        drop(bf16);
+        return Ok(linear);
+    }
+
+    let rows = output as i64;
+    let num_chunks = ((rows + CHUNK_ROWS - 1) / CHUNK_ROWS) as usize;
+    let mut q_chunks = Vec::with_capacity(num_chunks);
+    let mut s_chunks = Vec::with_capacity(num_chunks);
+    let mut b_chunks = Vec::with_capacity(num_chunks);
+    let mut start = 0i64;
+    while start < rows {
+        let end = (start + CHUNK_ROWS).min(rows);
+        let w_sub = weight.slice_axis(0, start, end)?;
+        let s_sub = scales.slice_axis(0, start, end)?;
+        let b_sub = biases
+            .as_ref()
+            .map(|b| b.slice_axis(0, start, end))
+            .transpose()?;
+        let bf16_sub = dequantize_gguf_q8_to_bf16(&w_sub, &s_sub, b_sub.as_ref(), group_size)?;
+        let (q, s, b) = quantize_affine(&bf16_sub, DRAFT_GROUP_SIZE, DRAFT_BITS)?;
+        drop(bf16_sub);
+        q_chunks.push(q);
+        s_chunks.push(s);
+        b_chunks.push(b);
+        start = end;
+    }
+    drop(weight);
+    drop(scales);
+    drop(biases);
+
+    let packed = MxArray::concatenate_many(q_chunks.iter().collect(), Some(0))?;
+    let q_scales = MxArray::concatenate_many(s_chunks.iter().collect(), Some(0))?;
+    let q_biases = MxArray::concatenate_many(b_chunks.iter().collect(), Some(0))?;
+    let mut linear = QuantizedLinear::new(
+        packed,
+        q_scales,
+        Some(q_biases),
+        None,
+        DRAFT_GROUP_SIZE,
+        DRAFT_BITS,
+        "affine".to_string(),
+    );
+    linear.eval_packed_arrays("dflash2_gguf_a4g64")?;
+    drop(q_chunks);
+    drop(s_chunks);
+    drop(b_chunks);
+    if kquant_tiled_enabled() && !linear.tile_kquant_layout_any_shape()? {
+        return Err(Error::from_reason(format!(
+            "DFlash2 GGUF draft projection '{prefix}' [{output}, {input}] did not tile to a{DRAFT_BITS}g{DRAFT_GROUP_SIZE}@t64"
+        )));
+    }
+    Ok(linear)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_gguf_or_dense(
     params: &mut HashMap<String, MxArray>,
     tiled: &mut Vec<String>,
@@ -815,21 +1067,114 @@ fn build_gguf_or_dense(
     output: usize,
     default_plq: PerLayerQuant,
     overrides: &HashMap<String, PerLayerQuant>,
+    stats: &mut GgufRequantStats,
 ) -> Result<LinearProj> {
     if params.contains_key(&format!("{prefix}.scales")) {
         let plq = resolve_gguf_draft_plq(prefix, overrides, default_plq);
+        let weight_key = format!("{prefix}.weight");
+        let scales_key = format!("{prefix}.scales");
+        let biases_key = format!("{prefix}.biases");
+        let scale_key = format!("{prefix}.scale");
+        let bias_key = format!("{prefix}.bias");
+
+        // On Metal, re-quantize GGUF `Q8_0` draft linear projections to
+        // `a4g64@t64` (halving draft DRAM bandwidth and resident footprint to
+        // match HF BF16 draft checkpoints) and promote `selector.hidden_projection`
+        // to dense BF16 (eliminating the narrow 8-TG Q8_0 underfill cliff).
+        // Opt out via `MLX_DFLASH2_GGUF_KEEP_Q8=1`.
+        if gguf_requantize_q8_enabled()
+            && plq.mode == PerLayerMode::Affine
+            && plq.bits == 8
+            && plq.layout == KQuantLayout::RowMajor
+            && plq.input_amax.is_none()
+            && !params.contains_key(&scale_key)
+            && !params.contains_key(&bias_key)
+        {
+            let is_selector_hidden = prefix == "candidate_selector.hidden_projection";
+            let can_requant_a4 = !is_selector_hidden
+                && kquant_tiled_enabled()
+                && kquant_tileable(output as i64, input as i64);
+            if is_selector_hidden || can_requant_a4 {
+                let valid_q8 = match (params.get(&weight_key), params.get(&scales_key)) {
+                    (Some(w), Some(s)) => {
+                        let w_ok = w.dtype()? == DType::Uint32
+                            && w.ndim()? == 2
+                            && w.shape_at(0)? == output as i64
+                            && input.is_multiple_of(4)
+                            && w.shape_at(1)? * 4 == input as i64;
+                        let s_ok = matches!(
+                            s.dtype()?,
+                            DType::Float16 | DType::BFloat16 | DType::Float32
+                        ) && s.ndim()? == 2
+                            && s.shape_at(0)? == output as i64
+                            && s.shape_at(1)? > 0
+                            && matches!(plq.group_size, 32 | 64 | 128)
+                            && s.shape_at(1)? * i64::from(plq.group_size) == input as i64;
+                        let b_ok = match params.get(&biases_key) {
+                            Some(b) => {
+                                matches!(
+                                    b.dtype()?,
+                                    DType::Float16 | DType::BFloat16 | DType::Float32
+                                ) && b.shape()?.as_ref() == s.shape()?.as_ref()
+                            }
+                            None => true,
+                        };
+                        w_ok && s_ok && b_ok
+                    }
+                    _ => false,
+                };
+                if valid_q8 {
+                    let weight = params.remove(&weight_key).ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "DFlash2 GGUF projection '{prefix}' missing '{weight_key}'"
+                        ))
+                    })?;
+                    let scales = params.remove(&scales_key).ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "DFlash2 GGUF projection '{prefix}' missing '{scales_key}'"
+                        ))
+                    })?;
+                    let biases = params.remove(&biases_key);
+                    if is_selector_hidden {
+                        let bf16 = dequantize_gguf_q8_to_bf16(
+                            &weight,
+                            &scales,
+                            biases.as_ref(),
+                            plq.group_size,
+                        )?;
+                        drop(weight);
+                        drop(scales);
+                        drop(biases);
+                        let bf16 = promote_cuda_device(bf16)?;
+                        stats.dense_selector_proj = true;
+                        return Ok(LinearProj::Standard(Linear::from_weights(&bf16, None)?));
+                    }
+                    let ql = requantize_gguf_q8_to_draft_a4g64(
+                        weight,
+                        scales,
+                        biases,
+                        plq.group_size,
+                        prefix,
+                        output,
+                        input,
+                    )?;
+                    stats.requantized_a4g64 += 1;
+                    return Ok(LinearProj::Quantized(ql));
+                }
+            }
+        }
+
         // Symmetric ggml affine formats (Q8_0 -> 128, Q4_0 -> 8) omit `.biases`
         // during direct GGUF preload; synthesize the exact negative zero-point
         // multiple when absent so `build_ql` and symmetric-Q8 compaction work.
-        let biases_key = format!("{prefix}.biases");
         if plq.mode == PerLayerMode::Affine
             && !params.contains_key(&biases_key)
             && matches!(plq.bits, 4 | 8)
-            && let Some(scales) = params.get(&format!("{prefix}.scales"))
+            && let Some(scales) = params.get(&scales_key)
         {
             let zero_point = f64::from(1i32 << (plq.bits - 1));
             let biases = scales.mul_scalar(-zero_point)?;
-            params.insert(biases_key, biases);
+            params.insert(biases_key.clone(), biases);
         }
         let mut ql = build_ql(
             params,
@@ -854,11 +1199,11 @@ fn build_gguf_or_dense(
         ql.try_compact_symmetric_q8_f16()?;
         ql.eval_packed_arrays("dflash2_gguf")?;
         ql.ensure_cuda_device()?;
-        params.remove(&format!("{prefix}.weight"));
-        params.remove(&format!("{prefix}.scales"));
-        params.remove(&format!("{prefix}.biases"));
-        params.remove(&format!("{prefix}.scale"));
-        params.remove(&format!("{prefix}.bias"));
+        params.remove(&weight_key);
+        params.remove(&scales_key);
+        params.remove(&biases_key);
+        params.remove(&scale_key);
+        params.remove(&bias_key);
         return Ok(LinearProj::Quantized(ql));
     }
     let key = format!("{prefix}.weight");
@@ -1496,7 +1841,9 @@ fn build_prequantized_dflash2_model(
             .saturating_add(input_norm.weight().nbytes() as u64)
             .saturating_add(post_attention_norm.weight().nbytes() as u64)
             .saturating_add(attention_conv.base_kernel.nbytes() as u64)
-            .saturating_add(linear_proj_resident_bytes(&attention_conv.kernel_projection))
+            .saturating_add(linear_proj_resident_bytes(
+                &attention_conv.kernel_projection,
+            ))
             .saturating_add(mlp_conv.base_kernel.nbytes() as u64)
             .saturating_add(linear_proj_resident_bytes(&mlp_conv.kernel_projection));
 
@@ -1704,16 +2051,37 @@ pub fn load_dflash2_from_gguf_params(
         .remove(MASK_EMBEDDING_KEY)
         .map(promote_cuda_device)
         .transpose()?;
-    build_prequantized_dflash2_model(
+    let mut stats = GgufRequantStats::default();
+    let (model, weight_bytes) = build_prequantized_dflash2_model(
         config,
         params,
         mask_embedding,
         traditional_rope,
         Some((default_plq, overrides)),
         |p, tiled, prefix, input, output| {
-            build_gguf_or_dense(p, tiled, prefix, input, output, default_plq, overrides)
+            build_gguf_or_dense(
+                p,
+                tiled,
+                prefix,
+                input,
+                output,
+                default_plq,
+                overrides,
+                &mut stats,
+            )
         },
-    )
+    )?;
+    if stats.requantized_a4g64 > 0 || stats.dense_selector_proj {
+        tracing::info!(
+            "DFlash2 GGUF Q8_0 load-time Metal optimization: requantized {} draft projections to a{}g{}@t64, dense BF16 selector hidden_projection={}, resident={:.1} MiB",
+            stats.requantized_a4g64,
+            DRAFT_BITS,
+            DRAFT_GROUP_SIZE,
+            stats.dense_selector_proj,
+            weight_bytes as f64 / (1024.0 * 1024.0),
+        );
+    }
+    Ok((model, weight_bytes))
 }
 
 pub fn load_dflash2(path: &Path) -> Result<(DFlash2Model, u64)> {

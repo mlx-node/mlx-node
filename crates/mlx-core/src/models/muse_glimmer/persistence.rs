@@ -127,7 +127,14 @@ pub mod test_hooks {
         default: PerLayerQuant,
         overrides: &HashMap<String, PerLayerQuant>,
     ) -> Result<Option<LinearProj>> {
-        super::load_lm_head(params, tie_word_embeddings, default, overrides, false, false)
+        super::load_lm_head(
+            params,
+            tie_word_embeddings,
+            default,
+            overrides,
+            false,
+            false,
+        )
     }
 
     pub fn load_target_weights(
@@ -237,17 +244,14 @@ fn build_projection_for_format(
     is_fractional_q4: bool,
     is_modelopt_nvfp4: bool,
 ) -> Result<LinearProj> {
-    let mut proj = if is_fractional_q4
-        && let Some(ql) = build_fractional_q4_linear_tiled64(params, prefix)?
-    {
-        LinearProj::Quantized(ql)
-    } else if is_modelopt_nvfp4
-        && let Some(ql) = build_modelopt_nvfp4_linear(params, prefix)?
-    {
-        LinearProj::Quantized(ql)
-    } else {
-        build_projection_tiled(params, prefix, default, overrides, tiled)?
-    };
+    let mut proj =
+        if is_fractional_q4 && let Some(ql) = build_fractional_q4_linear_tiled64(params, prefix)? {
+            LinearProj::Quantized(ql)
+        } else if is_modelopt_nvfp4 && let Some(ql) = build_modelopt_nvfp4_linear(params, prefix)? {
+            LinearProj::Quantized(ql)
+        } else {
+            build_projection_tiled(params, prefix, default, overrides, tiled)?
+        };
     proj.try_compact_symmetric_q8_or_promote_f32(DType::BFloat16)?;
     Ok(proj)
 }
@@ -971,6 +975,7 @@ fn load_inner_with_options(
     );
     inner.weight_bytes_cached = text_weight_bytes;
     inner.row_exact_decode_projections = row_exact_decode_projections_enabled();
+    let _ = inner.fold_output_multiplier_into_final_norm()?;
 
     // 1. Materialize & CUDA-promote target backbone weights BEFORE loading draft / calling `live_memory()`.
     let weights_resident: WeightsResident = {
@@ -1006,7 +1011,8 @@ fn load_inner_with_options(
     let trained_window = u32::try_from(inner.config.text_config.max_position_embeddings)
         .unwrap_or(u32::MAX)
         .max(1);
-    let max_context = resolve_max_context("Muse-Glimmer", options.max_context_tokens, trained_window)?;
+    let max_context =
+        resolve_max_context("Muse-Glimmer", options.max_context_tokens, trained_window)?;
 
     inner.kv_format = kv_format;
     inner.activations = activations;
@@ -1241,8 +1247,7 @@ pub(crate) async fn load_with_thread_and_options(
 #[cfg(not(feature = "test-hooks"))]
 #[allow(dead_code)]
 pub(crate) async fn load_with_source(source: &CheckpointSource) -> Result<MuseGlimmerModel> {
-    let progress =
-        crate::engine::load_progress::begin(&source.asset_dir().to_string_lossy());
+    let progress = crate::engine::load_progress::begin(&source.asset_dir().to_string_lossy());
     load_with_source_and_options(
         source,
         source.asset_dir(),
@@ -1256,8 +1261,7 @@ pub(crate) async fn load_with_source(source: &CheckpointSource) -> Result<MuseGl
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub async fn load_with_source(source: &CheckpointSource) -> Result<MuseGlimmerModel> {
-    let progress =
-        crate::engine::load_progress::begin(&source.asset_dir().to_string_lossy());
+    let progress = crate::engine::load_progress::begin(&source.asset_dir().to_string_lossy());
     load_with_source_and_options(
         source,
         source.asset_dir(),

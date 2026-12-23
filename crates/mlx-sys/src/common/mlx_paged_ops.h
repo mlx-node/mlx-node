@@ -1039,6 +1039,66 @@ extern "C" bool mlx_paged_prefill_attention_forward_with_window(
 // paged prefill enabled).
 extern "C" bool mlx_paged_prefill_swa_supported();
 
+// Tree-masked variant of `mlx_paged_prefill_attention_forward_with_window`
+// for speculative verify trees (`1 <= rows <= 16`).
+// `tree_rows` may be null (linear causal chain) or a `[rows, 2]` uint32
+// array where `tree_rows[r, 0] = ancestors_mask[r]` and
+// `tree_rows[r, 1] = depth[r]`. Honors any armed `mlx_paged_prefill_scope_arm`
+// (gate fusion and/or pre-staged `q_staged`).
+extern "C" bool mlx_paged_prefill_attention_forward_tree(
+    mlx_array* q,
+    mlx_array* k_pool,
+    mlx_array* v_pool,
+    mlx_array* k_scale,
+    mlx_array* v_scale,
+    mlx_array* block_table,
+    mlx_array* workspace,
+    mlx_array* tree_rows,
+    int committed_tokens,
+    int splits,
+    int max_splits,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    int sliding_window,
+    uint8_t kv_dtype,
+    bool int8_queries,
+    float scale,
+    mlx_array** out_attention,
+    mlx_array** out_workspace);
+
+// Muse-Glimmer 1.5 single-dispatch fused Q-norm*q_scale + K-norm + optional RoPE
+// + KV-head-major `q_staged` write + vLLM paged KV write (`D = 128`,
+// `kv_dtype`: 1 = BF16 vLLM, 3 = INT8 vLLM).
+// `qkv_gate`: `[T, row_stride]` or `[1, T, row_stride]` BF16 with
+// `q` at `0..H_q*128`, `k` at `H_q*128..+H_kv*128`, `v` at `..+H_kv*128`.
+// `offsets`: `[T]` int32 per-row RoPE positions (may be null when `rope_dims == 0`).
+// `slot_mapping`: `[T]` int64 paged KV slots (`slot < 0` skips KV write).
+extern "C" bool mlx_muse_qkv_prep_d128(
+    mlx_array* qkv_gate,
+    mlx_array* offsets,
+    mlx_array* slot_mapping,
+    mlx_array* k_pool,
+    mlx_array* v_pool,
+    mlx_array* k_scale,
+    mlx_array* v_scale,
+    int num_q_heads,
+    int num_kv_heads,
+    int block_size,
+    float q_scale,
+    float eps,
+    int rope_dims,
+    float rope_base,
+    float rope_scale,
+    bool traditional_rope,
+    uint8_t kv_dtype,
+    mlx_array** out_q_staged,
+    mlx_array** out_k_pool,
+    mlx_array** out_v_pool,
+    mlx_array** out_k_scale,
+    mlx_array** out_v_scale);
+
 // Inkling-2-Mini relative-bias + LSE varlen paged attention (KTM INT8 & BF16),
 // with optional on-the-fly `rel_bias_w [rel_extent, 16]` and optional fused `gate`/`sink`.
 // `out_lse` may be null when `gate` & `sink` are provided (skips LSE allocation & write).

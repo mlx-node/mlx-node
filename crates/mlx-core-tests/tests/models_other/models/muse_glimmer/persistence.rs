@@ -489,9 +489,7 @@ mod tests {
 
     #[test]
     fn muse_1_5_qat_config_detectors_match_fractional_q4_and_modelopt_nvfp4() {
-        use mlx_core::models::quant_dispatch::{
-            is_fractional_q4_config, is_modelopt_nvfp4_config,
-        };
+        use mlx_core::models::quant_dispatch::{is_fractional_q4_config, is_modelopt_nvfp4_config};
 
         let fq4 = serde_json::json!({
             "model_type": "muse_glimmer",
@@ -583,18 +581,19 @@ mod tests {
             ),
         ]);
 
-        let expanded = expand_symmetric_affine_biases(&dir, &mut params)
-            .expect("scoped Q4_K target with stored .biases must coexist with bare symmetric draft");
+        let expanded = expand_symmetric_affine_biases(&dir, &mut params).expect(
+            "scoped Q4_K target with stored .biases must coexist with bare symmetric draft",
+        );
         std::fs::remove_dir_all(&dir).ok();
 
         assert_eq!(
             expanded, 1,
             "only the bare draft projection should synthesize symmetric affine .biases"
         );
-        let target_biases = params
-            ["language_model.model.language_model.layers.4.self_attn.q_proj.biases"]
-            .to_float32()
-            .expect("read target biases");
+        let target_biases =
+            params["language_model.model.language_model.layers.4.self_attn.q_proj.biases"]
+                .to_float32()
+                .expect("read target biases");
         assert_eq!(target_biases.as_ref(), &[-3.5, -7.25]);
         let canon_target_biases = params["model.language_model.layers.4.self_attn.q_proj.biases"]
             .to_float32()
@@ -661,10 +660,13 @@ mod tests {
         let ambig_b = src.join("dflash-ambiguous-b.gguf");
         std::fs::write(&ambig_a, &valid_companion_bytes).unwrap();
         std::fs::write(&ambig_b, &valid_companion_bytes).unwrap();
-        let ambig_source =
-            resolve_muse_checkpoint_source_in(&fx.main, Some(&cache), &MuseGlimmerLoadOptions::default())
-                .await
-                .expect("soft auto-draft must fall back to target-only on ambiguous siblings");
+        let ambig_source = resolve_muse_checkpoint_source_in(
+            &fx.main,
+            Some(&cache),
+            &MuseGlimmerLoadOptions::default(),
+        )
+        .await
+        .expect("soft auto-draft must fall back to target-only on ambiguous siblings");
         match &ambig_source {
             CheckpointSource::Gguf(ckpt) => {
                 assert!(ckpt.companion.is_none());
@@ -678,10 +680,13 @@ mod tests {
 
         // 3. Valid single companion with soft auto-draft enabled still attaches companion.
         std::fs::write(&companion_path, &valid_companion_bytes).unwrap();
-        let good_source =
-            resolve_muse_checkpoint_source_in(&fx.main, Some(&cache), &MuseGlimmerLoadOptions::default())
-                .await
-                .expect("valid companion must still resolve with soft auto-draft");
+        let good_source = resolve_muse_checkpoint_source_in(
+            &fx.main,
+            Some(&cache),
+            &MuseGlimmerLoadOptions::default(),
+        )
+        .await
+        .expect("valid companion must still resolve with soft auto-draft");
         match &good_source {
             CheckpointSource::Gguf(ckpt) => {
                 assert!(ckpt.companion.is_some());

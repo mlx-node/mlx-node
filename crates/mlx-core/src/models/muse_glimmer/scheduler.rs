@@ -11,12 +11,17 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use napi::bindgen_prelude::{Error, Result};
 
-use super::{MuseFamilyCommand, MuseGlimmerInner, MusePagedRuntime, MusePrefixState};
-use crate::array::MxArray;
+use super::scheduled_dflash::ScheduledDraftContext;
+use super::{
+    MuseFamilyCommand, MuseGlimmerInner, MusePagedRuntime, MusePagedSettle, MusePrefixState,
+    maybe_submit_muse_prefill_layer, validate_paged_tap_layer_ids,
+};
+use crate::array::{DType, MxArray};
 use crate::disk_tier::state_disk::{Tick, copy_demand_bytes, point_in_use};
 use crate::disk_tier::store::{EntryId, StateBytes, StateClass, StoreHit};
 use crate::engine::cmd::ChatCmd;
@@ -32,7 +37,8 @@ use crate::engine::governor::ledger::{
 };
 use crate::engine::hybrid_scheduler::{
     DualLaneChatBarrier, HybridSchedulerBackend, HybridSchedulerState, HybridStepExecutor,
-    ScheduledPrefixAdmission, ScheduledProposalRequest, ScheduledRestoreResult,
+    ScheduledPrefillPass, ScheduledPrefixAdmission, ScheduledProposalRequest,
+    ScheduledRestoreResult, ScheduledSoloTreeVerifyRequest, ScheduledSoloTreeVerifyResult,
     ScheduledVerifyCommit, ScheduledVerifyRow, SchedulerOwnerContext, StepClaims, chat_cmd_config,
     execute_dual_lane_chat_barrier,
 };
@@ -40,6 +46,7 @@ use crate::engine::scheduler::{
     MeasuredConfig, PreemptionMode, StepKind, StepPlan, is_paged_allocation_blocked,
 };
 use crate::models::gemma4::dspark::DsparkTap;
+use crate::models::muse_glimmer::decoder_layer::{MuseGlimmerDecoderLayer, MusePendingPostFfn};
 use crate::models::muse_glimmer::dflash::DFlashContextCache;
 use crate::models::muse_glimmer::kv_cache::ensure_swa_headroom_for_total as grow_swa_headroom;
 use crate::models::muse_glimmer::state_disk::{
@@ -49,15 +56,229 @@ use crate::models::muse_glimmer::state_disk::{
     planned_rolling_checkpoints_after, poll_restore_ticket, restore_muse_state_anchor,
     start_global_chain_prefetch,
 };
+use crate::nn::rms_norm_unscaled;
 use crate::stream::{Stream, StreamContext, WiredResidency};
 use crate::transformer::paged_kv_cache_adapter::{
-    ChainPrefetchStart, ColdTierContext, PagedKVCacheAdapter, RestoreUploadBudget, SeqId,
+    ChainPrefetchStart, ColdTierContext, PagedKVCacheAdapter, PendingPoolWritesSnapshot,
+    RestoreUploadBudget, SeqId,
 };
-use crate::transformer::{HybridLayerCache, PagedWindowSlot};
+use crate::transformer::{HybridLayerCache, LayerKVCacheRoute, PagedWindowSlot};
 
 /// Minimum wall-clock interval between bounded `Tick::Full` StateDisk passes while a peer turn
 /// remains active on CUDA, preventing mid-decode GPU sync bubbles.
 const CUDA_ACTIVE_FULL_TICK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Default minimum uncached shared-prefix length (tokens) for concurrent
+/// cold-prefix coalescing on Muse-Glimmer.
+pub const MUSE_PREFIX_COALESCE_MIN_TOKENS: u32 = 2048;
+
+/// Maximum per-sequence extra capture boundaries accepted by
+/// `register_shared_prefill_break`.
+pub const MAX_EXTRA_CAPTURE_BOUNDARIES_PER_SEQ: usize = 8;
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    pub static PREFIX_COALESCE_MIN_TOKENS_OVERRIDE: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub fn prefix_coalesce_min_tokens_value() -> u32 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(v) = PREFIX_COALESCE_MIN_TOKENS_OVERRIDE.with(std::cell::Cell::get) {
+        return v;
+    }
+    MUSE_PREFIX_COALESCE_MIN_TOKENS
+}
+
+/// Per-sequence normalized block-aligned extra capture boundaries, separated by provenance so
+/// dynamic shared-prefix coalescing boundaries can be unregistered without touching static
+/// structural breakpoints while enforcing [`MAX_EXTRA_CAPTURE_BOUNDARIES_PER_SEQ`] on the union
+/// of distinct boundaries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeqCaptureBoundaries {
+    pub structural: BTreeSet<u32>,
+    pub shared: BTreeSet<u32>,
+}
+
+impl SeqCaptureBoundaries {
+    pub fn is_empty(&self) -> bool {
+        self.structural.is_empty() && self.shared.is_empty()
+    }
+
+    pub fn contains(&self, boundary: &u32) -> bool {
+        self.structural.contains(boundary) || self.shared.contains(boundary)
+    }
+
+    pub fn union_len(&self) -> usize {
+        self.structural.union(&self.shared).count()
+    }
+
+    pub fn iter(&self) -> std::collections::btree_set::Union<'_, u32> {
+        self.structural.union(&self.shared)
+    }
+}
+
+impl<'a> IntoIterator for &'a SeqCaptureBoundaries {
+    type Item = &'a u32;
+    type IntoIter = std::collections::btree_set::Union<'a, u32>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Planned DFlash2 tap retention & fusion plan for one prefill sub-slice `[sub_start..sub_end)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dflash2PrefillSlicePlan {
+    /// Whether target layers must capture hidden taps for this sub-slice.
+    pub capture_taps: bool,
+    /// First absolute token offset in `[sub_start..sub_end]` that must be fused via
+    /// `draft.fuse_context` (either for a checkpoint `DraftContextWindow` or the live
+    /// DFlash2 KV ring). Equals `sub_end` when `capture_taps == false`.
+    pub fuse_from: usize,
+    /// First absolute token offset in `[sub_start..sub_end]` that enters the final decode
+    /// window `[prompt_len - sliding_window .. prompt_len)` of the live DFlash2 KV ring.
+    /// Rows in `[sub_start..kv_from)` advance via zero-FLOP `record_only`.
+    pub kv_from: usize,
+    /// Whether fused rows `[fuse_from..sub_end)` should be recorded into the 4-bit
+    /// `DraftContextWindow` for upcoming StateDisk checkpoint/junction captures.
+    pub record_draft_window: bool,
+}
+
+/// Compute which rows of prefill sub-slice `[sub_start..sub_end)` actually intersect either
+/// the final decode window `[prompt_len - W .. prompt_len)` or the trailing `W` rows of any
+/// planned StateDisk checkpoint / structural / shared / junction boundary `B > sub_start`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_dflash2_prefill_slice_plan(
+    sub_start: usize,
+    sub_end: usize,
+    prompt_len: usize,
+    sliding_window: usize,
+    is_spec: bool,
+    reuse_cache: bool,
+    uses_state_disk: bool,
+    planned_boundaries: &[usize],
+) -> Dflash2PrefillSlicePlan {
+    if sub_start >= sub_end || sliding_window == 0 {
+        return Dflash2PrefillSlicePlan {
+            capture_taps: false,
+            fuse_from: sub_end,
+            kv_from: sub_end,
+            record_draft_window: false,
+        };
+    }
+    let kv_from = if is_spec {
+        prompt_len
+            .saturating_sub(sliding_window)
+            .clamp(sub_start, sub_end)
+    } else {
+        sub_end
+    };
+    let dw_from = if reuse_cache {
+        let mut min_from = sub_end;
+        let mut consider_target = |target: usize| {
+            if target > sub_start {
+                let win_start = target.saturating_sub(sliding_window);
+                if win_start < sub_end {
+                    min_from = min_from.min(win_start.max(sub_start));
+                }
+            }
+        };
+        if uses_state_disk {
+            for &b in planned_boundaries {
+                if b > sub_start && b < prompt_len {
+                    consider_target(b);
+                }
+            }
+        }
+        consider_target(prompt_len);
+        min_from
+    } else {
+        sub_end
+    };
+    let record_draft_window = reuse_cache && dw_from < sub_end;
+    let fuse_from = kv_from.min(dw_from);
+    Dflash2PrefillSlicePlan {
+        capture_taps: fuse_from < sub_end,
+        fuse_from,
+        kv_from,
+        record_draft_window,
+    }
+}
+
+/// Active layer-pass prefill state for one sequence executing scheduler unit
+/// `[unit_start..unit_end)` across sub-slices and across Muse-Glimmer's 52 layers.
+pub struct MusePrefillRun {
+    pub(crate) seq_id: SeqId,
+    pub(crate) unit_start: usize,
+    pub(crate) unit_end: usize,
+    pub(crate) sub_start: usize,
+    pub(crate) sub_end: usize,
+    pub(crate) recorded_in_sub: bool,
+    pub(crate) folded_junction: Option<u32>,
+    pub(crate) cache_salt: u64,
+    pub(crate) reuse_cache: bool,
+    pub(crate) is_final_sub: bool,
+    pub(crate) next_layer: usize,
+    pub(crate) pending: Option<MusePendingPostFfn>,
+    pub(crate) tap_layers: Vec<usize>,
+    pub(crate) captured_taps: Vec<MxArray>,
+    pub(crate) dflash2_plan: Option<Dflash2PrefillSlicePlan>,
+    pub(crate) use_legacy_dflash: bool,
+    pub(crate) draft_updated_in_sub: bool,
+    pub(crate) pending_pool_writes_snapshot: Option<Vec<(usize, PendingPoolWritesSnapshot)>>,
+}
+
+impl MusePrefillRun {
+    /// Approximate rows completed so far across the scheduler unit `[unit_start..unit_end)`.
+    pub(crate) fn rows_done(&self, num_layers: usize) -> u32 {
+        let completed_sub =
+            u32::try_from(self.sub_start.saturating_sub(self.unit_start)).unwrap_or(0);
+        if !self.recorded_in_sub || num_layers == 0 {
+            return completed_sub;
+        }
+        let sub_rows = u32::try_from(self.sub_end.saturating_sub(self.sub_start)).unwrap_or(0);
+        let frac =
+            (self.next_layer as u64).saturating_mul(u64::from(sub_rows)) / (num_layers as u64);
+        completed_sub.saturating_add(u32::try_from(frac).unwrap_or(sub_rows))
+    }
+
+    /// Exclusive end token offset of the currently executing sub-slice.
+    pub(crate) fn in_flight_end(&self) -> u32 {
+        u32::try_from(if self.recorded_in_sub {
+            self.sub_end
+        } else {
+            self.sub_start
+        })
+        .unwrap_or(u32::MAX)
+    }
+
+    /// True if `boundary` matches the unpublished end (or folded junction) of the
+    /// currently in-flight sub-slice and this run will publish boundaries to `StateStore`.
+    pub(crate) fn matches_unpublished_sub(&self, boundary: u32) -> bool {
+        self.reuse_cache
+            && self.recorded_in_sub
+            && (u32::try_from(self.sub_end).ok() == Some(boundary)
+                || self.folded_junction == Some(boundary))
+    }
+}
+
+fn capture_prefill_tap(
+    layer_out: &MxArray,
+    sub_start: usize,
+    sub_end: usize,
+    dflash2_plan: Option<Dflash2PrefillSlicePlan>,
+) -> Result<MxArray> {
+    if let Some(plan) = dflash2_plan
+        && plan.fuse_from > sub_start
+    {
+        let rel_start = (plan.fuse_from - sub_start) as i64;
+        let rel_end = (sub_end - sub_start) as i64;
+        layer_out.slice_axis(1, rel_start, rel_end)
+    } else {
+        Ok(layer_out.clone())
+    }
+}
 
 mod owner_state_vis {
     use super::*;
@@ -83,10 +304,60 @@ struct HeldMuseTier {
     cold: Option<ColdTierContext>,
 }
 
+/// Rolling prefill checkpoints strictly inside `(cached_prefix, prompt_tokens)` plus the
+/// prompt's deepest block-aligned junction, dropping a final rolling checkpoint `cp_prev`
+/// that sits closer than `min(prefill_chunk_size, rolling_step / 2)` tokens before
+/// `junction` (e.g. `4096` before `4896` on a 4,901-token prompt with 2,048-token chunks
+/// and 4,096-token rolling interval, avoiding 2× 85 MiB synchronous captures only 800
+/// tokens apart and skipping dead `draft.fc` rows that only served `4096`).
+///
+/// Structural message breakpoints and dynamic shared-coalescing breaks are merged AFTER
+/// this filter so they are NEVER dropped.
+pub fn planned_muse_prefill_breaks(
+    prompt_tokens: u32,
+    cached_prefix: u32,
+    block_size: u32,
+    prefill_chunk_size: u32,
+) -> Vec<u32> {
+    let bs = block_size.max(1);
+    let mut breaks = planned_rolling_checkpoints_after(prompt_tokens, cached_prefix, bs);
+    if breaks.len() < 2 {
+        return breaks;
+    }
+    let junction = (prompt_tokens.saturating_sub(1) / bs) * bs;
+    if junction == 0 || breaks.last().copied() != Some(junction) {
+        return breaks;
+    }
+    let interval = checkpoint_interval_tokens();
+    let rolling_step = if interval == 0 {
+        bs
+    } else {
+        interval.next_multiple_of(bs)
+    };
+    let min_gap = prefill_chunk_size.max(1).min(rolling_step / 2);
+    if min_gap == 0 {
+        return breaks;
+    }
+    let cp_prev = breaks[breaks.len() - 2];
+    if junction.saturating_sub(cp_prev) < min_gap {
+        breaks.remove(breaks.len() - 2);
+    }
+    breaks
+}
+
 /// Internal sub-slice end offsets within `[start..end)` so structural prefix breakpoints,
-/// rolling checkpoints (every 4,096 tokens), and the prompt's deepest complete block junction
+/// dynamic shared coalescing breaks, rolling checkpoints (every 4,096 tokens, skipping a
+/// trailing rolling checkpoint closer than `min(prefill_chunk_size, rolling_step / 2)`
+/// before the prompt junction), and the prompt's deepest complete block junction
 /// `((prompt_len - 1) / bs) * bs` are always hit with exact SWA + DFlash2 state even when
 /// `PrefillUnit::Measured` chooses arbitrary prefill cut sizes.
+///
+/// When `end == prompt_len` and the post-junction tail `[junction..prompt_len)` is strictly
+/// shorter than one block (`1..block_size`), `[junction..prompt_len)` writes only into the
+/// final partial block `junction / bs` and never modifies any full block `0..(junction / bs)`
+/// in Group 0 or Group 1, so `junction` is folded into the final sub-slice (eliminating a
+/// separate tiny 1..15-token 52-layer forward pass) and captured right after settling.
+#[allow(dead_code)]
 pub fn prefill_sub_boundaries_with_extra<'a, I>(
     start: usize,
     end: usize,
@@ -97,24 +368,52 @@ pub fn prefill_sub_boundaries_with_extra<'a, I>(
 where
     I: IntoIterator<Item = &'a u32>,
 {
+    prefill_sub_boundaries_with_chunk_size(
+        start,
+        end,
+        prompt_len,
+        block_size,
+        super::super::memory::default_prefill_chunk_rows(),
+        extra,
+    )
+}
+
+fn prefill_sub_boundaries_with_chunk_size<'a, I>(
+    start: usize,
+    end: usize,
+    prompt_len: usize,
+    block_size: u32,
+    prefill_chunk_size: u32,
+    extra: Option<I>,
+) -> Vec<usize>
+where
+    I: IntoIterator<Item = &'a u32>,
+{
     let bs = block_size.max(1);
     let mut subs = Vec::new();
+    let mut folded_junction: Option<usize> = None;
     if let (Ok(prompt_u32), Ok(start_u32)) = (u32::try_from(prompt_len), u32::try_from(start)) {
-        for cp in planned_rolling_checkpoints_after(prompt_u32, start_u32, bs) {
+        let junction = ((prompt_u32.saturating_sub(1) / bs) * bs) as usize;
+        if end == prompt_len
+            && junction > start
+            && prompt_len.saturating_sub(junction) < bs as usize
+        {
+            folded_junction = Some(junction);
+        }
+        for cp in planned_muse_prefill_breaks(prompt_u32, start_u32, bs, prefill_chunk_size) {
             let cp_us = cp as usize;
-            if cp_us > start && cp_us < end {
+            if cp_us > start && cp_us < end && Some(cp_us) != folded_junction {
                 subs.push(cp_us);
             }
         }
-        let junction = ((prompt_u32.saturating_sub(1) / bs) * bs) as usize;
-        if junction > start && junction < end {
+        if junction > start && junction < end && Some(junction) != folded_junction {
             subs.push(junction);
         }
     }
     if let Some(extra) = extra {
         for &b in extra {
             let b_us = b as usize;
-            if b_us > start && b_us < end && b_us < prompt_len {
+            if b_us > start && b_us < end && b_us < prompt_len && Some(b_us) != folded_junction {
                 subs.push(b_us);
             }
         }
@@ -131,6 +430,7 @@ fn scheduled_decode_swa_lookahead<P>(
         &crate::engine::scheduler::TurnState<crate::engine::hybrid_scheduler::ScheduledTurn<P>>,
     >,
     row: &crate::engine::scheduler::StepRow,
+    solo_decode_step: bool,
 ) -> u32 {
     if let Some(turn) = turn {
         let effective_generated = turn
@@ -143,11 +443,15 @@ fn scheduled_decode_swa_lookahead<P>(
         if remaining == 0 {
             return 0;
         }
-        let has_spec = turn.payload.scheduled_speculation.is_some();
+        let has_spec = turn.payload.scheduled_speculation.is_some()
+            && inner.has_scheduled_draft_owner(row.seq_id);
+        let max_rows = if has_spec && solo_decode_step && inner.supports_metal_solo_verify_tree() {
+            (mlx_paged_attn::prefill_plan::VERIFY_TREE_ROWS as usize).max(row.num_tokens as usize)
+        } else {
+            row.num_tokens as usize
+        };
         let cap = if has_spec {
-            (row.num_tokens as usize)
-                .saturating_sub(1)
-                .min(remaining.saturating_sub(1))
+            max_rows.saturating_sub(1).min(remaining.saturating_sub(1))
         } else {
             0
         };
@@ -156,7 +460,12 @@ fn scheduled_decode_swa_lookahead<P>(
         let active_block = u32::try_from(inner.active_draft_block_size().unwrap_or(0))
             .unwrap_or(0)
             .saturating_add(1);
-        row.num_tokens.max(1).min(active_block)
+        let max_rows = if solo_decode_step && inner.supports_metal_solo_verify_tree() {
+            mlx_paged_attn::prefill_plan::VERIFY_TREE_ROWS.max(active_block)
+        } else {
+            active_block
+        };
+        row.num_tokens.max(1).min(max_rows)
     } else {
         row.num_tokens.max(1)
     }
@@ -321,14 +630,27 @@ impl MuseGlimmerInner {
             }
         }
         if normalized.is_empty() {
-            rt.seq_prefix_breakpoints.remove(&seq_id);
+            let remove_entry = rt
+                .seq_extra_capture_boundaries
+                .get_mut(&seq_id)
+                .is_some_and(|entry| {
+                    entry.structural.clear();
+                    entry.is_empty()
+                });
+            if remove_entry {
+                rt.seq_extra_capture_boundaries.remove(&seq_id);
+            }
         } else {
-            rt.seq_prefix_breakpoints.insert(seq_id, normalized);
+            rt.seq_extra_capture_boundaries
+                .entry(seq_id)
+                .or_default()
+                .structural = normalized;
         }
     }
 
-    /// Merge rolling checkpoints, installed per-sequence structural breakpoints, and the
-    /// prompt junction strictly inside `(cached_prefix, prompt_tokens)` in ascending order.
+    /// Merge rolling checkpoints, installed per-sequence structural & shared coalescing
+    /// breakpoints, and the prompt junction strictly inside `(cached_prefix, prompt_tokens)`
+    /// in ascending order.
     pub(crate) fn extra_prefill_breaks_for_seq(
         &self,
         seq_id: SeqId,
@@ -342,8 +664,12 @@ impl MuseGlimmerInner {
                 return Vec::new();
             }
             let bs = rt.coordinator.full_adapter().block_size().max(1);
-            let mut breaks = planned_rolling_checkpoints_after(prompt_tokens, cached_prefix, bs);
-            if let Some(extra) = rt.seq_prefix_breakpoints.get(&seq_id) {
+            let chunk_size = u32::try_from(rt.prefill_chunk_size)
+                .unwrap_or(u32::MAX)
+                .max(1);
+            let mut breaks =
+                planned_muse_prefill_breaks(prompt_tokens, cached_prefix, bs, chunk_size);
+            if let Some(extra) = rt.seq_extra_capture_boundaries.get(&seq_id) {
                 for &b in extra {
                     if b > cached_prefix && b < prompt_tokens {
                         breaks.push(b);
@@ -470,12 +796,49 @@ impl MuseGlimmerInner {
     }
 
     /// Grow Group 1 (SWA) inside the caller's active Governor `Scope` and, if still short,
-    /// reclaim idle non-active Group 1 SWA owners (never active scheduled lanes or `0`).
+    /// prune `seq_id`'s own deferred out-of-window SWA blocks first before growing or
+    /// reclaiming idle non-active Group 1 SWA owners (never active scheduled lanes or `0`).
     pub(crate) fn ensure_swa_headroom_for_total(
         &mut self,
         seq_id: SeqId,
         target_total_tokens: u32,
     ) {
+        let can_prune_self = !self.prefill_runs.contains_key(&seq_id)
+            && !self
+                .scheduled_dflash_states
+                .get(&seq_id)
+                .is_some_and(|s| s.has_open_verify());
+        if can_prune_self {
+            let should_prune_self = self.paged.as_ref().is_some_and(|rt| {
+                let Some(swa) = rt.coordinator.sliding_adapter() else {
+                    return false;
+                };
+                let bs = swa.block_size();
+                if bs == 0 {
+                    return false;
+                }
+                let current_blocks = swa
+                    .block_table_for(seq_id)
+                    .map_or(0, |t| t.num_blocks() as u32);
+                let needed_blocks = target_total_tokens
+                    .div_ceil(bs)
+                    .saturating_sub(current_blocks);
+                if needed_blocks == 0 {
+                    return false;
+                }
+                let Ok(tel) = swa.block_telemetry() else {
+                    return false;
+                };
+                let avail = tel.free_blocks.saturating_add(tel.evictable_blocks);
+                needed_blocks > avail
+                    && swa.request_tokens_for(seq_id).is_some_and(|toks| {
+                        self.has_prunable_sliding_blocks(seq_id, toks.len() as u32)
+                    })
+            });
+            if should_prune_self && let Some(rt) = self.paged.as_mut() {
+                let _ = rt.coordinator.prune_sliding_all(seq_id);
+            }
+        }
         loop {
             let needs_reclaim = self.paged.as_mut().is_some_and(|rt| {
                 let _ = grow_swa_headroom(&mut rt.coordinator, seq_id, target_total_tokens);
@@ -648,6 +1011,7 @@ impl MuseGlimmerInner {
         cache_salt: u64,
         is_preemption_replay: bool,
     ) -> Result<MusePrefixState> {
+        self.abort_prefill_run(seq_id);
         self.set_active_paged_owner(seq_id);
         let total_budget = u32::try_from(tokens.len())
             .map_err(|_| Error::from_reason("Muse-Glimmer prompt length overflows u32"))?;
@@ -688,6 +1052,7 @@ impl MuseGlimmerInner {
                     suffix_len: tokens.len().saturating_sub(boundary),
                     cache_salt,
                     reuse_cache,
+                    match_source: if boundary > 0 { "warm_live" } else { "none" },
                 });
             }
 
@@ -697,7 +1062,7 @@ impl MuseGlimmerInner {
                     .lookup_deepest_restorable(&rt.coordinator, tokens, cache_salt)
             });
             if let Some(hit) = hit
-                && let Some(boundary) = self.install_state_hit_sync(
+                && let Some((boundary, from_ssd)) = self.install_state_hit_sync(
                     seq_id,
                     tokens,
                     cache_salt,
@@ -716,6 +1081,13 @@ impl MuseGlimmerInner {
                     suffix_len: tokens.len().saturating_sub(boundary),
                     cache_salt,
                     reuse_cache,
+                    match_source: if boundary == 0 {
+                        "none"
+                    } else if from_ssd {
+                        "ssd_state"
+                    } else {
+                        "ram_state"
+                    },
                 });
             }
         }
@@ -727,10 +1099,10 @@ impl MuseGlimmerInner {
             .paged
             .as_mut()
             .ok_or_else(|| Error::from_reason("Muse-Glimmer paged runtime missing"))?;
-        let saved_breakpoints = rt.seq_prefix_breakpoints.remove(&seq_id);
+        let saved_boundaries = rt.seq_extra_capture_boundaries.remove(&seq_id);
         rt.reset_sequence(seq_id).map_err(Error::from_reason)?;
-        if let Some(breakpoints) = saved_breakpoints {
-            rt.seq_prefix_breakpoints.insert(seq_id, breakpoints);
+        if let Some(boundaries) = saved_boundaries {
+            rt.seq_extra_capture_boundaries.insert(seq_id, boundaries);
         }
         rt.seq_reuse_cache.insert(seq_id, reuse_cache);
         rt.seq_cache_salt.insert(seq_id, cache_salt);
@@ -739,6 +1111,7 @@ impl MuseGlimmerInner {
             suffix_len: tokens.len(),
             cache_salt,
             reuse_cache,
+            match_source: "none",
         })
     }
 
@@ -749,7 +1122,7 @@ impl MuseGlimmerInner {
         cache_salt: u64,
         hit: StoreHit,
         is_preemption_replay: bool,
-    ) -> Result<Option<usize>> {
+    ) -> Result<Option<(usize, bool)>> {
         self.install_state_hit_with_anchor(
             seq_id,
             tokens,
@@ -768,21 +1141,24 @@ impl MuseGlimmerInner {
         hit: StoreHit,
         is_preemption_replay: bool,
         preloaded_anchor: Option<(EntryId, MuseStateAnchor)>,
-    ) -> Result<Option<usize>> {
+    ) -> Result<Option<(usize, bool)>> {
         let depth = u32::try_from(hit.depth)
             .map_err(|_| Error::from_reason("Muse-Glimmer prefix depth overflows u32"))?;
         let total_budget = u32::try_from(tokens.len())
             .map_err(|_| Error::from_reason("Muse-Glimmer prompt length overflows u32"))?;
 
-        let anchor = if let Some((pre_id, pre_anchor)) = preloaded_anchor
+        let (anchor, anchor_from_ssd) = if let Some((pre_id, pre_anchor)) = preloaded_anchor
             && pre_id == hit.id
         {
             let rt = self
                 .paged
                 .as_mut()
                 .ok_or_else(|| Error::from_reason("Muse-Glimmer paged runtime missing"))?;
-            rt.state_store
-                .finalize_loaded_ssd_anchor(hit.id, pre_anchor, true)
+            (
+                rt.state_store
+                    .finalize_loaded_ssd_anchor(hit.id, pre_anchor, true),
+                true,
+            )
         } else {
             let gov = self.memory_governor();
             let needs_ssd_decode = self
@@ -806,10 +1182,10 @@ impl MuseGlimmerInner {
                         })
                     })
             };
-            let Some((anchor, _from_ssd)) = anchor_opt else {
+            let Some((anchor, from_ssd)) = anchor_opt else {
                 return Ok(None);
             };
-            anchor
+            (anchor, from_ssd)
         };
 
         if let Some(rt) = self.paged.as_mut() {
@@ -818,6 +1194,7 @@ impl MuseGlimmerInner {
         }
 
         // Restore Group 0 (13 Full NoPE layers) at exact `depth`.
+        let mut chain_hot_at_restore = true;
         let restored_global = if let Some((gov, claim, spec)) = self.active_governor_claim() {
             let refusal_policy = if spec.cls == ClaimClass::InService {
                 Refusal::Waits
@@ -840,6 +1217,7 @@ impl MuseGlimmerInner {
                         };
                     };
                     let chain_hot = rt.state_store.chain_is_hot(&rt.coordinator, hit.id);
+                    chain_hot_at_restore = chain_hot;
                     let full = rt.coordinator.full_adapter_mut();
                     full.clear_refusals();
                     if !chain_hot {
@@ -912,6 +1290,7 @@ impl MuseGlimmerInner {
                 .as_mut()
                 .ok_or_else(|| Error::from_reason("Muse-Glimmer paged runtime missing"))?;
             let chain_hot = rt.state_store.chain_is_hot(&rt.coordinator, hit.id);
+            chain_hot_at_restore = chain_hot;
             let full = rt.coordinator.full_adapter_mut();
             if !chain_hot {
                 full.arm_state_restore(depth);
@@ -1069,10 +1448,15 @@ impl MuseGlimmerInner {
                     window: complete_win,
                 },
             );
-            rt.state_store
-                .note_state_hit(&rt.coordinator, seq_id, hit.id, is_preemption_replay, now);
+            rt.state_store.note_state_hit(
+                &rt.coordinator,
+                seq_id,
+                hit.id,
+                is_preemption_replay,
+                now,
+            );
         }
-        Ok(Some(hit.depth))
+        Ok(Some((hit.depth, anchor_from_ssd || !chain_hot_at_restore)))
     }
 
     fn start_or_park_blob_restore(
@@ -1156,6 +1540,7 @@ impl MuseGlimmerInner {
                 suffix_len: tokens.len(),
                 cache_salt,
                 reuse_cache,
+                match_source: "none",
             },
             restore,
         }
@@ -1172,7 +1557,11 @@ impl MuseGlimmerInner {
             && !self.is_critical_pressure()
             && self.paged.as_ref().is_some_and(|rt| {
                 rt.uses_state_disk()
-                    && rt.state_store.disk.as_ref().is_some_and(|d| !d.staging_free())
+                    && rt
+                        .state_store
+                        .disk
+                        .as_ref()
+                        .is_some_and(|d| !d.staging_free())
                     && !(rt.live_seq_matches_cache_salt(seq_id, cache_salt)
                         && rt.coordinator.can_continue_strict_all(seq_id, tokens))
                     && rt
@@ -1213,6 +1602,7 @@ impl MuseGlimmerInner {
                 suffix_len: tokens.len().saturating_sub(cached as usize),
                 cache_salt,
                 reuse_cache,
+                match_source: if cached > 0 { "warm_live" } else { "none" },
             }));
         }
 
@@ -1248,7 +1638,11 @@ impl MuseGlimmerInner {
             .is_some_and(MusePagedRuntime::uses_state_disk)
         {
             return self.prepare_scheduled_prefix_with_mode(
-                seq_id, tokens, reuse_cache, cache_salt, false,
+                seq_id,
+                tokens,
+                reuse_cache,
+                cache_salt,
+                false,
             );
         }
 
@@ -1272,7 +1666,8 @@ impl MuseGlimmerInner {
                     .is_some_and(|e| e.ram().is_none())
             });
             if is_disk_only && self.is_critical_pressure() {
-                let mut prefix = self.prepare_prefix_sync(seq_id, tokens, false, cache_salt, false)?;
+                let mut prefix =
+                    self.prepare_prefix_sync(seq_id, tokens, false, cache_salt, false)?;
                 prefix.reuse_cache = reuse_cache;
                 if let Some(rt) = self.paged.as_mut() {
                     rt.seq_reuse_cache.insert(seq_id, reuse_cache);
@@ -1317,6 +1712,7 @@ impl MuseGlimmerInner {
                                 suffix_len: tokens.len(),
                                 cache_salt,
                                 reuse_cache,
+                                match_source: "none",
                             },
                             restore: MuseRestore::reading_with_blob(
                                 *prefetch,
@@ -1370,6 +1766,7 @@ impl MuseGlimmerInner {
                             suffix_len: tokens.len(),
                             cache_salt,
                             reuse_cache,
+                            match_source: "none",
                         },
                         restore: MuseRestore::blob_only(
                             cache_salt,
@@ -1396,17 +1793,16 @@ impl MuseGlimmerInner {
         }
     }
 
-    fn poll_blob_restore(
-        &mut self,
-        restore: &mut MuseRestore,
-        tokens: &[u32],
-    ) -> Result<()> {
+    fn poll_blob_restore(&mut self, restore: &mut MuseRestore, tokens: &[u32]) -> Result<()> {
         if let Some(rt) = self.paged.as_mut()
             && let Some(disk) = rt.state_store.disk.as_mut()
         {
             let _ = disk.poll_async_blob_read();
         }
-        if matches!(restore.phase, MuseRestorePhase::Lost | MuseRestorePhase::Cold) {
+        if matches!(
+            restore.phase,
+            MuseRestorePhase::Lost | MuseRestorePhase::Cold
+        ) {
             self.cancel_restore_blob_read(restore);
             restore.read_wait = None;
             return Ok(());
@@ -1582,14 +1978,12 @@ impl MuseGlimmerInner {
                         .get(hit.id)
                         .is_some_and(|e| e.ram().is_none())
                 });
-                let matching_preloaded = if preloaded
-                    .as_ref()
-                    .is_some_and(|(id, _, _)| *id == hit.id)
-                {
-                    preloaded.take().map(|(id, _, anchor)| (id, anchor))
-                } else {
-                    None
-                };
+                let matching_preloaded =
+                    if preloaded.as_ref().is_some_and(|(id, _, _)| *id == hit.id) {
+                        preloaded.take().map(|(id, _, anchor)| (id, anchor))
+                    } else {
+                        None
+                    };
 
                 // If the anchor is disk-only and we do not have its off-thread decoded
                 // payload (e.g., it was evicted from RAM while `ChainPrefetch` ran), read
@@ -1638,15 +2032,23 @@ impl MuseGlimmerInner {
                         rt.coordinator.full_adapter_mut().disarm_landed_chain();
                     }
                     match res {
-                        Ok(Some(matched)) => {
+                        Ok(Some((matched, from_ssd))) => {
                             bytes_restored = landed_bytes;
                             self.dflash2_turn_contexts.remove(&seq_id);
                             self.scheduled_dflash_states.remove(&seq_id);
+                            let via_ssd = from_ssd || landed_bytes > 0;
                             MusePrefixState {
                                 effective_cached_prefix_len: matched,
                                 suffix_len: tokens.len().saturating_sub(matched),
                                 cache_salt: salt,
                                 reuse_cache: true,
+                                match_source: if matched == 0 {
+                                    "none"
+                                } else if via_ssd {
+                                    "ssd_state"
+                                } else {
+                                    "ram_state"
+                                },
                             }
                         }
                         Ok(None) => {
@@ -1785,14 +2187,12 @@ impl MuseGlimmerInner {
                         }
                     }
                 }
-                let matching_preloaded = if preloaded
-                    .as_ref()
-                    .is_some_and(|(id, _, _)| *id == hit.id)
-                {
-                    preloaded.take().map(|(id, _, anchor)| (id, anchor))
-                } else {
-                    None
-                };
+                let matching_preloaded =
+                    if preloaded.as_ref().is_some_and(|(id, _, _)| *id == hit.id) {
+                        preloaded.take().map(|(id, _, anchor)| (id, anchor))
+                    } else {
+                        None
+                    };
                 if can_install_hot && is_disk_only && matching_preloaded.is_none() {
                     if !blob_failed && !restore.retried && !self.is_critical_pressure() {
                         let (blob, read_wait, read_wait_since) =
@@ -1823,7 +2223,7 @@ impl MuseGlimmerInner {
                         is_preemption_replay,
                         matching_preloaded,
                     ) {
-                        Ok(Some(matched)) => {
+                        Ok(Some((matched, from_ssd))) => {
                             self.dflash2_turn_contexts.remove(&seq_id);
                             self.scheduled_dflash_states.remove(&seq_id);
                             MusePrefixState {
@@ -1831,6 +2231,13 @@ impl MuseGlimmerInner {
                                 suffix_len: tokens.len().saturating_sub(matched),
                                 cache_salt: salt,
                                 reuse_cache: true,
+                                match_source: if matched == 0 {
+                                    "none"
+                                } else if from_ssd {
+                                    "ssd_state"
+                                } else {
+                                    "ram_state"
+                                },
                             }
                         }
                         Ok(None) => {
@@ -1890,12 +2297,8 @@ impl MuseGlimmerInner {
         }
         let prompt_u32 = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
         let cached_u32 = u32::try_from(prefix.effective_cached_prefix_len).unwrap_or(u32::MAX);
-        let extra_prefill_breaks = HybridSchedulerBackend::extra_prefill_breaks_for(
-            self,
-            seq_id,
-            prompt_u32,
-            cached_u32,
-        );
+        let extra_prefill_breaks =
+            HybridSchedulerBackend::extra_prefill_breaks_for(self, seq_id, prompt_u32, cached_u32);
         self.cancel_restore_blob_read(restore);
         restore.phase = MuseRestorePhase::Cold;
         Ok(Some(ScheduledRestoreResult {
@@ -2310,8 +2713,7 @@ impl MuseGlimmerInner {
                 if query.need.pages > 0 {
                     return LedgerTaken::default();
                 }
-                let lookups =
-                    Self::muse_kept_lookups(kept, &wanted, query.rights.certain_reuse);
+                let lookups = Self::muse_kept_lookups(kept, &wanted, query.rights.certain_reuse);
                 let pool_bytes = rt
                     .coordinator
                     .full_adapter_mut()
@@ -2334,9 +2736,8 @@ impl MuseGlimmerInner {
                 let (had_ram, exclusive_ram, lineage) = match rt.state_store.store.get(id) {
                     Some(entry) => {
                         let ram_bytes = entry.ram().map_or(0, StateBytes::state_bytes);
-                        let exclusive_ram = entry
-                            .ram()
-                            .map_or(0, MuseStateAnchor::exclusive_ram_bytes);
+                        let exclusive_ram =
+                            entry.ram().map_or(0, MuseStateAnchor::exclusive_ram_bytes);
                         let lineage = entry.state_bytes().saturating_sub(ram_bytes);
                         (entry.ram().is_some(), exclusive_ram, lineage)
                     }
@@ -2551,8 +2952,7 @@ impl MuseGlimmerInner {
             && matches!(tick, Tick::Full { .. })
             && self.paged.as_ref().is_some_and(|rt| {
                 rt.last_cuda_active_disk_tick.is_none_or(|last| {
-                    Instant::now().saturating_duration_since(last)
-                        >= CUDA_ACTIVE_FULL_TICK_INTERVAL
+                    Instant::now().saturating_duration_since(last) >= CUDA_ACTIVE_FULL_TICK_INTERVAL
                 })
             });
         let effective_tick = if !host_has_metal
@@ -2673,6 +3073,1498 @@ impl MuseGlimmerInner {
         }
         progressed
     }
+    /// Abort any in-flight layer-pass prefill run for `seq_id`, draining in-flight GPU work
+    /// and restoring pre-subslice pending KV pool writes before rolling back ONLY the
+    /// uncommitted rows recorded in the incomplete sub-slice (`[run.sub_start..run.sub_end)`)
+    /// and releasing any unrecorded pre-reserved tail blocks.
+    pub(crate) fn abort_prefill_run(&mut self, seq_id: SeqId) {
+        let Some(mut run) = self.prefill_runs.remove(&seq_id) else {
+            return;
+        };
+        if run.recorded_in_sub {
+            if crate::accelerator::supports_async_overlap()
+                || crate::accelerator::cuda_ops_available()
+            {
+                crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+                    "muse_abort_prefill_run",
+                );
+            }
+            run.pending = None;
+            run.captured_taps.clear();
+            if let Some(rt) = self.paged.as_mut() {
+                rt.coordinator.clear_prefill_workspaces_all();
+                if let Some(snapshot) = run.pending_pool_writes_snapshot.take() {
+                    rt.coordinator.restore_pending_pool_writes_all(snapshot);
+                }
+            }
+            if run.draft_updated_in_sub {
+                self.scheduled_dflash_states.remove(&seq_id);
+                self.dflash2_turn_contexts.remove(&seq_id);
+                if let Some(rt) = self.paged.as_mut() {
+                    rt.invalidate_draft_window(seq_id);
+                }
+            }
+            if let Some(rt) = self.paged.as_mut()
+                && let Ok(current) = rt.coordinator.request_token_count_all(seq_id)
+            {
+                let target = u32::try_from(run.sub_start).unwrap_or(u32::MAX);
+                let excess = current.saturating_sub(target);
+                if excess > 0 {
+                    let _ = rt.coordinator.rollback_last_tokens_all(seq_id, excess);
+                }
+            }
+        }
+        self.release_unrecorded_prefill_tail_blocks(seq_id);
+    }
+
+    fn begin_muse_prefill_subslice(
+        &mut self,
+        run: &mut MusePrefillRun,
+        source: &[u32],
+        sub_end: usize,
+        uses_state_disk: bool,
+        bs: u32,
+    ) -> Result<()> {
+        if self
+            .turn_cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Err(Error::from_reason("prefill cancelled"));
+        }
+        let seq_id = run.seq_id;
+        let sub_start = run.sub_start;
+        if sub_start >= sub_end || sub_end > source.len() {
+            return Err(Error::from_reason(format!(
+                "Muse-Glimmer prefill sub-slice invalid range [{sub_start}..{sub_end}) for len {}",
+                source.len()
+            )));
+        }
+
+        let is_final_sub = sub_end >= source.len();
+        let prompt_u32 = u32::try_from(source.len()).unwrap_or(u32::MAX);
+        let junction = (prompt_u32.saturating_sub(1) / bs) * bs;
+        let folded_junction = if run.reuse_cache
+            && uses_state_disk
+            && is_final_sub
+            && junction > 0
+            && (junction as usize) > sub_start
+            && source.len().saturating_sub(junction as usize) < bs as usize
+        {
+            Some(junction)
+        } else {
+            None
+        };
+
+        let (dflash2_plan, use_legacy_dflash, tap_layers) = if let Some(ref draft) = self.dflash2 {
+            let is_spec = matches!(
+                self.scheduled_dflash_states
+                    .get(&seq_id)
+                    .map(|s| &s.context),
+                Some(ScheduledDraftContext::Dflash2(_))
+            );
+            let planned_boundaries: Vec<usize> = if run.reuse_cache && uses_state_disk {
+                self.extra_prefill_breaks_for_seq(
+                    seq_id,
+                    prompt_u32,
+                    u32::try_from(sub_start).unwrap_or(u32::MAX),
+                )
+                .into_iter()
+                .map(|b| b as usize)
+                .collect()
+            } else {
+                Vec::new()
+            };
+            let plan = compute_dflash2_prefill_slice_plan(
+                sub_start,
+                sub_end,
+                source.len(),
+                draft.config.sliding_window,
+                is_spec,
+                run.reuse_cache,
+                uses_state_disk,
+                &planned_boundaries,
+            );
+            let taps = if plan.capture_taps {
+                draft.config.target_layers.clone()
+            } else {
+                Vec::new()
+            };
+            (Some(plan), false, taps)
+        } else if let Some(ref draft) = self.dflash
+            && matches!(
+                self.scheduled_dflash_states
+                    .get(&seq_id)
+                    .map(|s| &s.context),
+                Some(ScheduledDraftContext::Legacy(_))
+            )
+        {
+            (None, true, draft.config.target_layers.clone())
+        } else {
+            (None, false, Vec::new())
+        };
+
+        if !tap_layers.is_empty() {
+            let tap_check = DsparkTap::new(&tap_layers);
+            validate_paged_tap_layer_ids(Some(&tap_check), self.layers.len())?;
+        }
+
+        run.sub_end = sub_end;
+        run.is_final_sub = is_final_sub;
+        run.folded_junction = folded_junction;
+        run.dflash2_plan = dflash2_plan;
+        run.use_legacy_dflash = use_legacy_dflash;
+        run.draft_updated_in_sub = false;
+        run.tap_layers = tap_layers;
+        run.captured_taps.clear();
+        run.pending = None;
+        run.next_layer = 0;
+
+        let sub_tokens = &source[sub_start..sub_end];
+        self.paged
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("Muse-Glimmer paged runtime is unavailable"))?
+            .coordinator
+            .record_tokens_all(seq_id, sub_tokens)
+            .map_err(Error::from_reason)?;
+        run.recorded_in_sub = true;
+        run.pending_pool_writes_snapshot = self
+            .paged
+            .as_ref()
+            .map(|rt| rt.coordinator.snapshot_pending_pool_writes_all());
+
+        if self.layers.is_empty() {
+            return Ok(());
+        }
+
+        let n_layers = self.layers.len();
+        let wants_last_tap = run.tap_layers.contains(&(n_layers - 1));
+        let skip_layer0_post = n_layers == 1 && !run.is_final_sub && !wants_last_tap;
+        let trim_layer0_last =
+            n_layers == 1 && run.is_final_sub && !wants_last_tap && sub_tokens.len() > 1;
+
+        let ids = MxArray::from_uint32(sub_tokens, &[1, sub_tokens.len() as i64])?;
+        let hidden = rms_norm_unscaled(
+            &self.embed_tokens.forward(&ids)?,
+            self.config.text_config.rms_norm_eps,
+        )?;
+        let layer0: &MuseGlimmerDecoderLayer = unsafe { &*self.layers.as_ptr() };
+        let normed0 = layer0.input_layernorm().forward(&hidden)?;
+        let pending0 = {
+            let paged = self
+                .paged
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Muse-Glimmer paged runtime disappeared"))?;
+            let route: LayerKVCacheRoute = paged
+                .routes
+                .first()
+                .ok_or_else(|| Error::from_reason("Muse-Glimmer paged route missing layer 0"))?
+                .clone();
+            let window: PagedWindowSlot =
+                *paged.prefill_windows.get(route.group_id).ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "Muse-Glimmer paged window missing group {}",
+                        route.group_id
+                    ))
+                })?;
+            let paged_idx = u32::try_from(route.physical_layer_ordinal).map_err(|_| {
+                Error::from_reason("Muse-Glimmer paged layer ordinal exceeds u32::MAX")
+            })?;
+            let adapter = paged
+                .coordinator
+                .adapter_mut(route.group_id)
+                .map_err(Error::from_reason)?;
+            let first_pos = u32::try_from(sub_start).map_err(|_| {
+                Error::from_reason("Muse-Glimmer prefill sub-slice start overflows u32")
+            })?;
+            if skip_layer0_post {
+                layer0.forward_paged_prefill_pre_normed_kv_only(
+                    &normed0, adapter, paged_idx, first_pos,
+                )?;
+                None
+            } else if trim_layer0_last {
+                Some(layer0.forward_paged_prefill_pre_normed_pending_last_only(
+                    &hidden, &normed0, adapter, paged_idx, first_pos, first_pos, window,
+                )?)
+            } else {
+                Some(layer0.forward_paged_pre_normed_pending(
+                    &hidden, &normed0, adapter, paged_idx, first_pos, first_pos, true, window,
+                )?)
+            }
+        };
+        run.pending = pending0;
+        run.next_layer = 1;
+        Ok(())
+    }
+
+    fn apply_dflash2_prefill_slice(
+        &mut self,
+        seq_id: SeqId,
+        source: &[u32],
+        sub_start: usize,
+        sub_end: usize,
+        plan: Dflash2PrefillSlicePlan,
+        captured_taps: Vec<MxArray>,
+    ) -> Result<()> {
+        let sub_tokens = &source[sub_start..sub_end];
+        let is_spec_dflash2 = matches!(
+            self.scheduled_dflash_states
+                .get(&seq_id)
+                .map(|s| &s.context),
+            Some(ScheduledDraftContext::Dflash2(_))
+        );
+
+        if !plan.capture_taps {
+            if is_spec_dflash2
+                && let Some(state) = self.scheduled_dflash_states.get_mut(&seq_id)
+                && let ScheduledDraftContext::Dflash2(ctx) = &mut state.context
+            {
+                ctx.record_only(sub_tokens)?;
+            }
+            return Ok(());
+        }
+
+        let fuse_taps = |draft: &crate::models::qwen3_5::dflash2::DFlash2Model,
+                         taps: &[MxArray]|
+         -> Result<MxArray> {
+            let expected = draft.config.target_layers.len();
+            if taps.len() != expected {
+                return Err(Error::from_reason(format!(
+                    "Muse-Glimmer DFlash2 prefill expected {expected} taps, got {}",
+                    taps.len()
+                )));
+            }
+            let mut taps_3d = Vec::with_capacity(expected);
+            for tap in taps {
+                let bf16 = if tap.dtype()? == DType::BFloat16 {
+                    tap.clone()
+                } else {
+                    tap.astype(DType::BFloat16)?
+                };
+                taps_3d.push(bf16);
+            }
+            draft.fuse_context(&taps_3d)
+        };
+
+        if is_spec_dflash2 && plan.kv_from < sub_end {
+            let fused = {
+                let draft = self
+                    .dflash2
+                    .as_ref()
+                    .ok_or_else(|| Error::from_reason("DFlash2 is not loaded"))?;
+                fuse_taps(draft, &captured_taps)?
+            };
+            {
+                let state = self
+                    .scheduled_dflash_states
+                    .get_mut(&seq_id)
+                    .ok_or_else(|| Error::from_reason("DFlash2 owner context missing"))?;
+                if let ScheduledDraftContext::Dflash2(ctx) = &mut state.context {
+                    let draft = self
+                        .dflash2
+                        .as_ref()
+                        .ok_or_else(|| Error::from_reason("DFlash2 is not loaded"))?;
+                    if plan.kv_from > sub_start {
+                        ctx.record_only(&source[sub_start..plan.kv_from])?;
+                    }
+                    let ring_fused = if plan.kv_from == plan.fuse_from {
+                        fused.clone()
+                    } else {
+                        let rel_start = (plan.kv_from - plan.fuse_from) as i64;
+                        let rel_end = (sub_end - plan.fuse_from) as i64;
+                        fused.slice_axis(1, rel_start, rel_end)?
+                    };
+                    let base = ctx.cache.logical_len();
+                    ctx.cache
+                        .append(draft, &ring_fused, base, &source[plan.kv_from..sub_end])?;
+                    if ctx.window.is_some() {
+                        ctx.record_window_rows(&draft.config, plan.kv_from as u32, &ring_fused)?;
+                    }
+                }
+            }
+            if plan.record_draft_window {
+                self.record_fused_to_draft_window_best_effort(
+                    seq_id,
+                    plan.fuse_from as u32,
+                    &fused,
+                );
+            }
+        } else {
+            // Either `!is_spec_dflash2` (AR turn capturing checkpoint DraftContextWindow) or
+            // `plan.kv_from == sub_end` (speculative turn outside final decode window, skipping
+            // all 5 draft layers' K/V projections via zero-FLOP `record_only`).
+            if is_spec_dflash2
+                && let Some(state) = self.scheduled_dflash_states.get_mut(&seq_id)
+                && let ScheduledDraftContext::Dflash2(ctx) = &mut state.context
+            {
+                ctx.record_only(sub_tokens)?;
+            }
+            if plan.record_draft_window {
+                self.record_taps_to_draft_window_best_effort(
+                    seq_id,
+                    plan.fuse_from as u32,
+                    &captured_taps,
+                    sub_end.saturating_sub(plan.fuse_from),
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Proactively grow Group 1 (SWA) BEFORE Chunk 0 of a solo multi-chunk cold
+    /// prefill (`total_prompt_tokens > sliding_window + prefill_chunk_size`, e.g.
+    /// 4.9K prompts exceeding the 261-block initial runway) by up to 1 extra chunk
+    /// so Chunk 1 -> Chunk 2 runs 100% async with ZERO mid-prefill GPU drain.
+    ///
+    /// Runs ONLY when Group 1 currently has zero pending pool writes (so
+    /// `try_grow_pool` never triggers a GPU stall) and never evicts idle SWA owners.
+    pub(crate) fn maybe_pregrow_swa_for_async_prefill(
+        &mut self,
+        seq_id: SeqId,
+        total_prompt_tokens: usize,
+    ) {
+        let async_gpu = crate::accelerator::supports_async_overlap()
+            || crate::accelerator::cuda_ops_available();
+        if !async_gpu {
+            return;
+        }
+        let Some(rt) = self.paged.as_mut() else {
+            return;
+        };
+        if !rt.uses_state_disk() || rt.active_scheduled_seqs.len() > 1 {
+            return;
+        }
+        let chunk_tokens = u32::try_from(rt.prefill_chunk_size)
+            .unwrap_or(u32::MAX)
+            .max(1);
+        let Some(swa) = rt.coordinator.sliding_adapter_mut() else {
+            return;
+        };
+        let bs = swa.block_size();
+        let sw = swa.sliding_window();
+        if bs == 0 || sw == 0 {
+            return;
+        }
+        let prompt_u32 = u32::try_from(total_prompt_tokens).unwrap_or(u32::MAX);
+        // Prompts up to `sw + chunk` (4,096) already fit inside the initial 261-block runway.
+        if prompt_u32 <= sw.saturating_add(chunk_tokens) {
+            return;
+        }
+        // Only pre-grow when Group 1 has no in-flight native writes so `try_grow_pool`
+        // cannot trigger a GPU sync stall.
+        if !swa.pending_pool_write_arrays_for_eval().is_empty() {
+            return;
+        }
+        let cap_tokens = sw.saturating_add(chunk_tokens.saturating_mul(2));
+        let want_tokens = prompt_u32.min(cap_tokens);
+        let current_blocks = swa
+            .block_table_for(seq_id)
+            .map_or(0, |t| t.num_blocks() as u32);
+        let needed_blocks = want_tokens
+            .div_ceil(bs)
+            .saturating_add(4)
+            .saturating_sub(current_blocks);
+        if needed_blocks == 0 {
+            return;
+        }
+        let Ok(tel) = swa.block_telemetry() else {
+            return;
+        };
+        if needed_blocks > tel.free_blocks && tel.total_blocks < tel.max_total_blocks {
+            let shortfall = needed_blocks
+                .saturating_sub(tel.free_blocks)
+                .min(tel.max_total_blocks.saturating_sub(tel.total_blocks));
+            if shortfall > 0 {
+                let _ = swa.try_grow_pool(shortfall);
+            }
+        }
+    }
+
+    /// Best-effort submission of `seq_id`'s optional DFlash2 draft arrays
+    /// (`state.context` + `draft_windows`) AFTER target KV has already settled
+    /// and pruned SWA blocks. On failure, invalidates draft state instead of
+    /// returning `Err` and rewinding into already-pruned SWA pages.
+    fn flush_dflash2_prefill_arrays_best_effort(&mut self, seq_id: SeqId, context: &str) {
+        let res = {
+            let mut pending_arrays: Vec<&MxArray> = Vec::new();
+            if let Some(state) = self.scheduled_dflash_states.get(&seq_id) {
+                state.context.collect_arrays(&mut pending_arrays);
+            }
+            if let Some(rt) = self.paged.as_ref()
+                && let Some(dw) = rt.draft_windows.get(&seq_id)
+            {
+                dw.collect_arrays(&mut pending_arrays);
+            }
+            pending_arrays.retain(|arr| !arr.is_available());
+            if pending_arrays.is_empty() {
+                Ok(())
+            } else if crate::accelerator::supports_async_overlap()
+                || crate::accelerator::cuda_ops_available()
+            {
+                MxArray::async_eval_arrays_with_context(&pending_arrays, context)
+            } else {
+                MxArray::eval_arrays_with_context(&pending_arrays, context)
+            }
+        };
+        if let Err(err) = res {
+            tracing::warn!(
+                seq_id,
+                context,
+                error = %err,
+                "Muse-Glimmer prefill draft array flush failed after target KV settle; \
+                 invalidating draft state while preserving target prefill progress"
+            );
+            self.scheduled_dflash_states.remove(&seq_id);
+            self.dflash2_turn_contexts.remove(&seq_id);
+            if let Some(rt) = self.paged.as_mut() {
+                rt.invalidate_draft_window(seq_id);
+            }
+        }
+    }
+
+    /// Best-effort submission of ONLY `seq_id`'s optional 4-bit
+    /// [`DraftContextWindow`] (evaluating `draft.fc` + 4-bit quantize so raw
+    /// target taps can be freed immediately) while leaving the 5-layer DFlash2
+    /// draft KV ring (`state.context`) lazy until Decode Cycle 0. On failure
+    /// after target KV has already settled/pruned, invalidates only the draft
+    /// window instead of rewinding into pruned SWA pages.
+    fn flush_draft_window_prefill_arrays_best_effort(&mut self, seq_id: SeqId, context: &str) {
+        let res = {
+            let mut pending_arrays: Vec<&MxArray> = Vec::new();
+            if let Some(rt) = self.paged.as_ref()
+                && let Some(dw) = rt.draft_windows.get(&seq_id)
+            {
+                dw.collect_arrays(&mut pending_arrays);
+            }
+            pending_arrays.retain(|arr| !arr.is_available());
+            if pending_arrays.is_empty() {
+                Ok(())
+            } else if crate::accelerator::supports_async_overlap()
+                || crate::accelerator::cuda_ops_available()
+            {
+                MxArray::async_eval_arrays_with_context(&pending_arrays, context)
+            } else {
+                MxArray::eval_arrays_with_context(&pending_arrays, context)
+            }
+        };
+        if let Err(err) = res {
+            tracing::warn!(
+                seq_id,
+                context,
+                error = %err,
+                "Muse-Glimmer prefill draft-window flush failed after target KV settle; \
+                 invalidating draft window while preserving target prefill progress"
+            );
+            if let Some(rt) = self.paged.as_mut() {
+                rt.invalidate_draft_window(seq_id);
+            }
+        }
+    }
+
+    fn classify_prefill_boundary(
+        &self,
+        seq_id: SeqId,
+        prompt_len: usize,
+        boundary: u32,
+        bs: u32,
+    ) -> Option<(u32, bool, bool, bool)> {
+        let prompt_u32 = u32::try_from(prompt_len).unwrap_or(u32::MAX);
+        if boundary == 0 || !boundary.is_multiple_of(bs) || boundary >= prompt_u32 {
+            return None;
+        }
+        let junction = (prompt_u32.saturating_sub(1) / bs) * bs;
+        let interval = checkpoint_interval_tokens();
+        let rolling_step = if interval == 0 {
+            bs
+        } else {
+            interval.next_multiple_of(bs)
+        };
+        let is_extra_head = self.paged.as_ref().is_some_and(|rt| {
+            rt.seq_extra_capture_boundaries
+                .get(&seq_id)
+                .is_some_and(|set| set.contains(&boundary))
+        });
+        let is_junction = junction > 0 && boundary == junction;
+        let chunk_size = u32::try_from(self.prefill_chunk_size())
+            .unwrap_or(u32::MAX)
+            .max(1);
+        let min_rolling_gap = chunk_size.min(rolling_step / 2);
+        let too_close_to_junction = junction > boundary
+            && min_rolling_gap > 0
+            && junction.saturating_sub(boundary) < min_rolling_gap;
+        let is_rolling = !is_extra_head
+            && !is_junction
+            && !too_close_to_junction
+            && (boundary as usize) <= MUSE_MAX_ROLLING_CONTEXT
+            && boundary.is_multiple_of(rolling_step);
+        Some((junction, is_extra_head, is_junction, is_rolling))
+    }
+
+    fn will_capture_prefill_boundary(
+        &self,
+        seq_id: SeqId,
+        prompt_len: usize,
+        boundary: u32,
+        bs: u32,
+    ) -> bool {
+        self.classify_prefill_boundary(seq_id, prompt_len, boundary, bs)
+            .is_some_and(|(_, is_extra_head, is_junction, is_rolling)| {
+                is_extra_head || is_junction || is_rolling
+            })
+    }
+
+    fn capture_prefill_boundary_best_effort(
+        &mut self,
+        seq_id: SeqId,
+        source: &[u32],
+        boundary: u32,
+        cache_salt: u64,
+        bs: u32,
+    ) {
+        let Some((junction, is_extra_head, is_junction, is_rolling)) =
+            self.classify_prefill_boundary(seq_id, source.len(), boundary, bs)
+        else {
+            return;
+        };
+        if is_extra_head || is_junction {
+            // Only promote the prompt junction to a persistent head when it is at least
+            // `MUSE_WRITE_BEHIND_MIN_TOKENS` (2048) AND no structural/shared head already
+            // exists strictly below `junction` (matching `inkling2/paged_forward.rs:4006-4049`).
+            let is_fallback_prompt_head = if is_junction
+                && !is_extra_head
+                && (junction as usize) >= MUSE_WRITE_BEHIND_MIN_TOKENS
+            {
+                let has_extra_below_junction = self.paged.as_ref().is_some_and(|rt| {
+                    rt.seq_extra_capture_boundaries
+                        .get(&seq_id)
+                        .is_some_and(|set| set.iter().any(|&b| b < junction))
+                });
+                !has_extra_below_junction
+            } else {
+                false
+            };
+            let now = self.governor_now();
+            self.maybe_capture_state_boundary_best_effort(
+                seq_id,
+                source,
+                boundary,
+                cache_salt,
+                StateClass::Ordinary,
+                CaptureOptions {
+                    keep_prev_checkpoint: true,
+                    enqueue_write_behind: true,
+                    is_head: is_extra_head || is_fallback_prompt_head,
+                    now,
+                },
+            );
+        } else if is_rolling {
+            let now = self.governor_now();
+            self.maybe_capture_state_boundary_best_effort(
+                seq_id,
+                source,
+                boundary,
+                cache_salt,
+                StateClass::Checkpoint,
+                CaptureOptions {
+                    keep_prev_checkpoint: false,
+                    enqueue_write_behind: false,
+                    is_head: false,
+                    now,
+                },
+            );
+        }
+    }
+
+    fn finish_muse_prefill_subslice(
+        &mut self,
+        run: &mut MusePrefillRun,
+        source: &[u32],
+        uses_state_disk: bool,
+        bs: u32,
+    ) -> Result<Option<MxArray>> {
+        let seq_id = run.seq_id;
+        let sub_start = run.sub_start;
+        let sub_end = run.sub_end;
+        let n_layers = self.layers.len();
+
+        let logits = if n_layers == 0 {
+            if run.is_final_sub {
+                let sub_tokens = &source[sub_start..sub_end];
+                let ids = MxArray::from_uint32(sub_tokens, &[1, sub_tokens.len() as i64])?;
+                let hidden = rms_norm_unscaled(
+                    &self.embed_tokens.forward(&ids)?,
+                    self.config.text_config.rms_norm_eps,
+                )?;
+                let s = hidden.shape_at(1)?;
+                let h = hidden.slice_axis(1, s - 1, s)?;
+                let normed = self.final_norm.forward(&h)?;
+                Some(
+                    self.project_logits_from_normed(&normed)?
+                        .squeeze(Some(&[0, 1]))?,
+                )
+            } else {
+                None
+            }
+        } else {
+            let last_idx = n_layers - 1;
+            let last_layer: &MuseGlimmerDecoderLayer =
+                unsafe { &*self.layers.as_ptr().add(last_idx) };
+            let wants_last_tap = run.tap_layers.contains(&last_idx);
+            if !run.is_final_sub {
+                if wants_last_tap {
+                    let last_pending = run.pending.take().ok_or_else(|| {
+                        Error::from_reason(
+                            "Muse-Glimmer prefill pass missing final-layer pending state",
+                        )
+                    })?;
+                    let last_h = last_layer.finish_post_ffn(&last_pending)?;
+                    run.captured_taps.push(capture_prefill_tap(
+                        &last_h,
+                        sub_start,
+                        sub_end,
+                        run.dflash2_plan,
+                    )?);
+                } else {
+                    run.pending = None;
+                }
+                None
+            } else {
+                let last_pending = run.pending.take().ok_or_else(|| {
+                    Error::from_reason(
+                        "Muse-Glimmer prefill pass missing final-layer pending state",
+                    )
+                })?;
+                let normed_last = if !wants_last_tap {
+                    let tail = last_pending.slice_last_token()?;
+                    let (_last_h, normed) =
+                        last_layer.fuse_post_ffn_with_next_norm(&tail, &self.final_norm)?;
+                    normed
+                } else {
+                    let (last_h, normed_full) =
+                        last_layer.fuse_post_ffn_with_next_norm(&last_pending, &self.final_norm)?;
+                    run.captured_taps.push(capture_prefill_tap(
+                        &last_h,
+                        sub_start,
+                        sub_end,
+                        run.dflash2_plan,
+                    )?);
+                    let s = normed_full.shape_at(1)?;
+                    normed_full.slice_axis(1, s - 1, s)?
+                };
+                Some(
+                    self.project_logits_from_normed(&normed_last)?
+                        .squeeze(Some(&[0, 1]))?,
+                )
+            }
+        };
+
+        // Build DFlash2 / legacy DFlash context graphs BEFORE settling so folded-junction
+        // captures can batch `logits` + KV pool writes + boundary `DraftContextWindow` in
+        // ONE GPU pass while overlapping the 5-layer draft KV projection asynchronously.
+        let captured_taps = std::mem::take(&mut run.captured_taps);
+        if let Some(plan) = run.dflash2_plan.take() {
+            run.draft_updated_in_sub = true;
+            self.apply_dflash2_prefill_slice(
+                seq_id,
+                source,
+                sub_start,
+                sub_end,
+                plan,
+                captured_taps,
+            )?;
+        } else if run.use_legacy_dflash {
+            run.draft_updated_in_sub = true;
+            let state = self
+                .scheduled_dflash_states
+                .get_mut(&seq_id)
+                .ok_or_else(|| Error::from_reason("DFlash owner context missing"))?;
+            if let ScheduledDraftContext::Legacy(ctx) = &mut state.context {
+                let draft = self
+                    .dflash
+                    .as_ref()
+                    .ok_or_else(|| Error::from_reason("DFlash is not loaded"))?;
+                let fused = draft.fuse_context(&captured_taps)?;
+                let pos = ctx.logical_len();
+                ctx.append(draft, &fused, pos)?;
+            }
+        }
+
+        // Anchor SWA pruning at `junction` when the final partial block was folded so every
+        // live SWA block in `[first_live_block(junction)..junction/bs)` stays unpruned until
+        // `capture_prefill_boundary_best_effort` reads it.
+        let folded_junction = run.folded_junction.take();
+        let async_gpu = crate::accelerator::supports_async_overlap()
+            || crate::accelerator::cuda_ops_available();
+
+        if run.is_final_sub {
+            if let Some(junction) = folded_junction {
+                let pool_writes = self.collect_pending_pool_write_arrays();
+                {
+                    let mut sync_refs: Vec<&MxArray> = Vec::with_capacity(pool_writes.len() + 8);
+                    if let Some(ref l) = logits
+                        && !l.is_available()
+                    {
+                        sync_refs.push(l);
+                    }
+                    for arr in &pool_writes {
+                        if !arr.is_available() {
+                            sync_refs.push(arr);
+                        }
+                    }
+                    if let Some(rt) = self.paged.as_ref()
+                        && let Some((wb, bdw)) = rt.block_boundary_draft_window.get(&seq_id)
+                        && *wb == junction
+                        && let Some(dw) = bdw.as_device()
+                    {
+                        dw.collect_arrays(&mut sync_refs);
+                    }
+                    sync_refs.retain(|arr| !arr.is_available());
+                    if !sync_refs.is_empty() {
+                        MxArray::eval_arrays_with_context(
+                            &sync_refs,
+                            "muse_final_prefill_folded_junction",
+                        )?;
+                    }
+                }
+                // Clear dirty pool marks right after the single batched eval so
+                // `settle_paged_kv_step`, `capture_prefill_boundary_best_effort`, and
+                // `prune_sliding_all` perform ZERO redundant GPU syncs.
+                self.mark_all_pending_pool_writes_submitted();
+                self.settle_paged_kv_step(seq_id, MusePagedSettle::Committed(junction))?;
+                if run.reuse_cache && uses_state_disk {
+                    self.capture_prefill_boundary_best_effort(
+                        seq_id,
+                        source,
+                        junction,
+                        run.cache_salt,
+                        bs,
+                    );
+                    if let Some(rt) = self.paged.as_mut() {
+                        rt.coordinator
+                            .prune_sliding_all(seq_id)
+                            .map_err(Error::from_reason)?;
+                    }
+                }
+                // On async Metal/CUDA hosts, leave the 5-layer DFlash2 draft KV ring
+                // (`state.context`) and post-junction tail `draft_window` LAZY across
+                // Token 0 sampling so `scheduled_prefill_sample_sync` returns immediately
+                // with zero DFlash2 5L KV TTFT penalty; Decode Cycle 0 evaluates them
+                // cleanly on top of the already-evaluated fused context rows.
+                if !async_gpu {
+                    self.flush_dflash2_prefill_arrays_best_effort(
+                        seq_id,
+                        "muse_final_prefill_dflash2_async",
+                    );
+                }
+            } else {
+                let sub_end_u32 = u32::try_from(sub_end).unwrap_or(u32::MAX);
+                let need_sync_settle = !uses_state_disk
+                    || !async_gpu
+                    || (self.has_prunable_sliding_blocks(seq_id, sub_end_u32)
+                        && !self.swa_has_free_headroom(2));
+                if !need_sync_settle {
+                    let pool_writes = self.collect_pending_pool_write_arrays();
+                    let mut async_refs: Vec<&MxArray> = Vec::with_capacity(pool_writes.len() + 1);
+                    if let Some(ref l) = logits
+                        && !l.is_available()
+                    {
+                        async_refs.push(l);
+                    }
+                    for arr in &pool_writes {
+                        if !arr.is_available() {
+                            async_refs.push(arr);
+                        }
+                    }
+                    if !async_refs.is_empty() {
+                        MxArray::async_eval_arrays_with_context(
+                            &async_refs,
+                            "muse_final_prefill_logits_async",
+                        )?;
+                    }
+                    // Keep 5-layer DFlash2 draft KV lazy past Token 0 TTFT on async hosts.
+                } else if uses_state_disk && async_gpu {
+                    // Only Group 1 (SWA) needs to settle before pruning Group 1's expired
+                    // blocks; Group 0 (Full INT8) stays async and DFlash2 stays lazy!
+                    let swa_writes = self.collect_sliding_pending_pool_write_arrays();
+                    {
+                        let mut sync_refs: Vec<&MxArray> = Vec::with_capacity(swa_writes.len() + 1);
+                        if let Some(ref l) = logits
+                            && !l.is_available()
+                        {
+                            sync_refs.push(l);
+                        }
+                        for arr in &swa_writes {
+                            if !arr.is_available() {
+                                sync_refs.push(arr);
+                            }
+                        }
+                        if !sync_refs.is_empty() {
+                            MxArray::eval_arrays_with_context(
+                                &sync_refs,
+                                "muse_final_prefill_settle_swa",
+                            )?;
+                        }
+                    }
+                    self.mark_sliding_pending_pool_writes_submitted();
+                    // Submit Group 0 (Full INT8) async BEFORE pruning expired SWA pages so
+                    // any submission failure rewinds to `sub_start` with zero pruned SWA pages.
+                    self.submit_full_pending_pool_writes_async("muse_final_prefill_full_async")?;
+                    if let Some(rt) = self.paged.as_mut() {
+                        rt.coordinator
+                            .prune_sliding_all(seq_id)
+                            .map_err(Error::from_reason)?;
+                    }
+                } else {
+                    let pool_writes = self.collect_pending_pool_write_arrays();
+                    let mut sync_refs: Vec<&MxArray> = Vec::with_capacity(pool_writes.len() + 1);
+                    if let Some(ref l) = logits
+                        && !l.is_available()
+                    {
+                        sync_refs.push(l);
+                    }
+                    for arr in &pool_writes {
+                        if !arr.is_available() {
+                            sync_refs.push(arr);
+                        }
+                    }
+                    if !sync_refs.is_empty() {
+                        MxArray::eval_arrays_with_context(&sync_refs, "muse_final_prefill_settle")?;
+                    }
+                    self.mark_all_pending_pool_writes_submitted();
+                    self.settle_paged_kv_step(seq_id, MusePagedSettle::Cursor)?;
+                    if !async_gpu {
+                        self.flush_dflash2_prefill_arrays_best_effort(
+                            seq_id,
+                            "muse_final_prefill_dflash2_async",
+                        );
+                    }
+                }
+            }
+        } else {
+            let sub_end_u32 = u32::try_from(sub_end).unwrap_or(u32::MAX);
+            let will_capture = run.reuse_cache
+                && uses_state_disk
+                && sub_end < source.len()
+                && self.will_capture_prefill_boundary(seq_id, source.len(), sub_end_u32, bs);
+            if will_capture {
+                let pool_writes = self.collect_pending_pool_write_arrays();
+                {
+                    let mut sync_refs: Vec<&MxArray> = Vec::with_capacity(pool_writes.len() + 8);
+                    for arr in &pool_writes {
+                        if !arr.is_available() {
+                            sync_refs.push(arr);
+                        }
+                    }
+                    if let Some(rt) = self.paged.as_ref()
+                        && let Some((wb, bdw)) = rt.block_boundary_draft_window.get(&seq_id)
+                        && *wb == sub_end_u32
+                        && let Some(dw) = bdw.as_device()
+                    {
+                        dw.collect_arrays(&mut sync_refs);
+                    }
+                    sync_refs.retain(|arr| !arr.is_available());
+                    if !sync_refs.is_empty() {
+                        MxArray::eval_arrays_with_context(
+                            &sync_refs,
+                            "muse_prefill_boundary_capture",
+                        )?;
+                    }
+                }
+                self.mark_all_pending_pool_writes_submitted();
+                self.settle_paged_kv_step(seq_id, MusePagedSettle::Cursor)?;
+                self.capture_prefill_boundary_best_effort(
+                    seq_id,
+                    source,
+                    sub_end_u32,
+                    run.cache_salt,
+                    bs,
+                );
+                if async_gpu {
+                    self.flush_draft_window_prefill_arrays_best_effort(
+                        seq_id,
+                        "muse_dflash2_prefill_subslice_dw",
+                    );
+                } else {
+                    self.flush_dflash2_prefill_arrays_best_effort(
+                        seq_id,
+                        "muse_dflash2_prefill_subslice",
+                    );
+                }
+            } else {
+                let remaining_blocks = u32::try_from(source.len().saturating_sub(sub_end))
+                    .unwrap_or(u32::MAX)
+                    .div_ceil(bs);
+                let active_seqs = self
+                    .paged
+                    .as_ref()
+                    .map_or(0, |rt| rt.active_scheduled_seqs.len());
+                let need_prune = self.has_prunable_sliding_blocks(seq_id, sub_end_u32)
+                    && !(active_seqs <= 1 && self.swa_has_free_headroom(remaining_blocks));
+                if uses_state_disk && async_gpu && !need_prune {
+                    // Submit BOTH pending KV pool writes (Group 0 + Group 1) AND optional
+                    // `draft_window` (`draft.fc` + 4-bit quantize) in ONE async call while
+                    // keeping the 5-layer draft KV ring lazy until Decode Cycle 0!
+                    let pool_writes = self.collect_pending_pool_write_arrays();
+                    let mut async_refs: Vec<&MxArray> = Vec::with_capacity(pool_writes.len() + 4);
+                    for arr in &pool_writes {
+                        if !arr.is_available() {
+                            async_refs.push(arr);
+                        }
+                    }
+                    if let Some(rt) = self.paged.as_ref()
+                        && let Some(dw) = rt.draft_windows.get(&seq_id)
+                    {
+                        dw.collect_arrays(&mut async_refs);
+                    }
+                    async_refs.retain(|arr| !arr.is_available());
+                    if !async_refs.is_empty() {
+                        MxArray::async_eval_arrays_with_context(
+                            &async_refs,
+                            "muse_prefill_subslice_async",
+                        )?;
+                    }
+                } else if uses_state_disk && async_gpu {
+                    // SWA prune IS needed (e.g. >6K prompts or multi-lane contention):
+                    // 1. Settle ONLY Group 1 (SWA) pending writes WITHOUT pruning yet
+                    //    (never blocking on Group 0 Full INT8 or `draft_window`).
+                    // 2. Submit Group 0 (Full INT8) + optional `draft_window` async FIRST
+                    //    so any submission failure rewinds to `sub_start` with zero pruned
+                    //    SWA pages.
+                    // 3. Prune expired Group 1 SWA blocks LAST (zero GPU wait since Group 1
+                    //    writes were already settled in step 1).
+                    if let Some(rt) = self.paged.as_mut()
+                        && let Some(swa) = rt.coordinator.sliding_adapter_mut()
+                    {
+                        swa.eval_pending_pool_writes().map_err(Error::from_reason)?;
+                    }
+                    let full_writes = self.collect_full_pending_pool_write_arrays();
+                    let mut async_refs: Vec<&MxArray> = Vec::with_capacity(full_writes.len() + 4);
+                    for arr in &full_writes {
+                        if !arr.is_available() {
+                            async_refs.push(arr);
+                        }
+                    }
+                    if let Some(rt) = self.paged.as_ref()
+                        && let Some(dw) = rt.draft_windows.get(&seq_id)
+                    {
+                        dw.collect_arrays(&mut async_refs);
+                    }
+                    async_refs.retain(|arr| !arr.is_available());
+                    if !async_refs.is_empty() {
+                        MxArray::async_eval_arrays_with_context(
+                            &async_refs,
+                            "muse_prefill_subslice_full_async",
+                        )?;
+                    }
+                    self.settle_sliding_kv_only(seq_id, MusePagedSettle::Cursor)?;
+                } else {
+                    self.settle_paged_kv_step(seq_id, MusePagedSettle::Cursor)?;
+                    self.flush_dflash2_prefill_arrays_best_effort(
+                        seq_id,
+                        "muse_dflash2_prefill_subslice",
+                    );
+                }
+            }
+        }
+
+        run.recorded_in_sub = false;
+        run.draft_updated_in_sub = false;
+        run.pending_pool_writes_snapshot = None;
+        run.sub_start = sub_end;
+        run.next_layer = 0;
+        run.pending = None;
+        run.tap_layers.clear();
+        run.use_legacy_dflash = false;
+        Ok(logits)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_scheduled_prefill_pass_impl(
+        &mut self,
+        seq_id: SeqId,
+        source: &[u32],
+        base: &MusePrefixState,
+        start: usize,
+        end: usize,
+        generation_stream: Stream,
+        budget_ms: Option<f64>,
+    ) -> Result<ScheduledPrefillPass> {
+        if start >= end || end > source.len() {
+            return Err(Error::from_reason(
+                "Muse-Glimmer paged prefill slice requires at least one token",
+            ));
+        }
+        if self
+            .turn_cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            self.abort_prefill_run(seq_id);
+            return Err(Error::from_reason("prefill cancelled"));
+        }
+
+        let _stream_ctx = StreamContext::new(generation_stream);
+        let _graphs_guard =
+            (end - start > 1).then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
+
+        self.set_active_paged_owner(seq_id);
+        if let Some(rt) = self.paged.as_mut() {
+            rt.coordinator
+                .activate_request_all(seq_id)
+                .map_err(Error::from_reason)?;
+        }
+
+        let uses_state_disk = self
+            .paged
+            .as_ref()
+            .is_some_and(MusePagedRuntime::uses_state_disk);
+        let bs = self
+            .paged
+            .as_ref()
+            .map_or(16, |rt| rt.coordinator.full_adapter().block_size().max(1));
+
+        let mut run = match self.prefill_runs.remove(&seq_id) {
+            Some(existing)
+                if existing.seq_id == seq_id
+                    && existing.unit_start == start
+                    && existing.unit_end == end
+                    && existing.reuse_cache == base.reuse_cache =>
+            {
+                existing
+            }
+            Some(stale) => {
+                self.prefill_runs.insert(seq_id, stale);
+                self.abort_prefill_run(seq_id);
+                if start == 0 && end < source.len() {
+                    self.maybe_pregrow_swa_for_async_prefill(seq_id, source.len());
+                }
+                self.reserve_prefill_slice_blocks(seq_id, start, end)?;
+                MusePrefillRun {
+                    seq_id,
+                    unit_start: start,
+                    unit_end: end,
+                    sub_start: start,
+                    sub_end: start,
+                    recorded_in_sub: false,
+                    folded_junction: None,
+                    cache_salt: base.cache_salt,
+                    reuse_cache: base.reuse_cache,
+                    is_final_sub: false,
+                    next_layer: 0,
+                    pending: None,
+                    tap_layers: Vec::new(),
+                    captured_taps: Vec::new(),
+                    dflash2_plan: None,
+                    use_legacy_dflash: false,
+                    draft_updated_in_sub: false,
+                    pending_pool_writes_snapshot: None,
+                }
+            }
+            None => {
+                // Before Chunk 0 of a solo multi-chunk cold prompt (> 4K), pre-grow
+                // Group 1 SWA (zero pending GPU writes!) so Chunk 1 -> Chunk 2 runs
+                // 100% async with zero mid-prefill drain.
+                if start == 0 && end < source.len() {
+                    self.maybe_pregrow_swa_for_async_prefill(seq_id, source.len());
+                }
+                // Reserve BOTH Group 0 (Full) and Group 1 (SWA) blocks upfront for the entire
+                // `[start..end)` unit BEFORE executing sub-slice 0 so no subsequent sub-slice
+                // can hit an allocation refusal after earlier sub-slices mutated KV cursors.
+                self.reserve_prefill_slice_blocks(seq_id, start, end)?;
+                MusePrefillRun {
+                    seq_id,
+                    unit_start: start,
+                    unit_end: end,
+                    sub_start: start,
+                    sub_end: start,
+                    recorded_in_sub: false,
+                    folded_junction: None,
+                    cache_salt: base.cache_salt,
+                    reuse_cache: base.reuse_cache,
+                    is_final_sub: false,
+                    next_layer: 0,
+                    pending: None,
+                    tap_layers: Vec::new(),
+                    captured_taps: Vec::new(),
+                    dflash2_plan: None,
+                    use_legacy_dflash: false,
+                    draft_updated_in_sub: false,
+                    pending_pool_writes_snapshot: None,
+                }
+            }
+        };
+
+        let pass_started = Instant::now();
+        let effective_budget = budget_ms.filter(|b| b.is_finite() && *b >= 0.0);
+        let n_layers = self.layers.len();
+        let window_layers = if n_layers >= 8 { 4 } else { 1 };
+        let mut final_logits = None;
+
+        let pass_res: Result<ScheduledPrefillPass> = (|| {
+            loop {
+                if !run.recorded_in_sub {
+                    if run.sub_start >= run.unit_end {
+                        return Ok(ScheduledPrefillPass::Done(final_logits.take()));
+                    }
+                    // Recompute next sub-slice end dynamically so any shared coalescing break
+                    // registered while paused is honored immediately.
+                    let next_sub_end = if run.reuse_cache && uses_state_disk {
+                        let extra = self
+                            .paged
+                            .as_ref()
+                            .and_then(|rt| rt.seq_extra_capture_boundaries.get(&seq_id));
+                        let chunk_size = u32::try_from(self.prefill_chunk_size())
+                            .unwrap_or(u32::MAX)
+                            .max(1);
+                        prefill_sub_boundaries_with_chunk_size(
+                            run.sub_start,
+                            run.unit_end,
+                            source.len(),
+                            bs,
+                            chunk_size,
+                            extra,
+                        )[0]
+                    } else {
+                        run.unit_end
+                    };
+                    // Uncontended legacy 1.0 DFlash sub-slices without a folded junction delegate
+                    // directly to `prefill_scheduled_dflash` (1.0 has no DraftContextWindow or
+                    // record_only skip).
+                    let prompt_u32 = u32::try_from(source.len()).unwrap_or(u32::MAX);
+                    let junction = (prompt_u32.saturating_sub(1) / bs) * bs;
+                    let is_folded = run.reuse_cache
+                        && uses_state_disk
+                        && next_sub_end >= source.len()
+                        && junction > 0
+                        && (junction as usize) > run.sub_start
+                        && source.len().saturating_sub(junction as usize) < bs as usize;
+                    if effective_budget.is_none()
+                        && self.dflash2.is_none()
+                        && !is_folded
+                        && matches!(
+                            self.scheduled_dflash_states
+                                .get(&seq_id)
+                                .map(|s| &s.context),
+                            Some(ScheduledDraftContext::Legacy(_))
+                        )
+                    {
+                        let first_pos = u32::try_from(run.sub_start).map_err(|_| {
+                            Error::from_reason("Muse-Glimmer prefill sub-slice start overflows u32")
+                        })?;
+                        let is_final_sub = next_sub_end >= source.len();
+                        let sub_logits = self.prefill_scheduled_dflash(
+                            seq_id,
+                            &source[run.sub_start..next_sub_end],
+                            first_pos,
+                            is_final_sub,
+                        )?;
+                        if is_final_sub {
+                            final_logits = sub_logits;
+                        }
+                        if run.reuse_cache && uses_state_disk && next_sub_end < source.len() {
+                            let sub_end_u32 = u32::try_from(next_sub_end).unwrap_or(u32::MAX);
+                            self.capture_prefill_boundary_best_effort(
+                                seq_id,
+                                source,
+                                sub_end_u32,
+                                run.cache_salt,
+                                bs,
+                            );
+                        }
+                        run.sub_start = next_sub_end;
+                        run.sub_end = next_sub_end;
+                        if run.sub_start >= run.unit_end {
+                            return Ok(ScheduledPrefillPass::Done(final_logits.take()));
+                        }
+                        continue;
+                    }
+                    self.begin_muse_prefill_subslice(
+                        &mut run,
+                        source,
+                        next_sub_end,
+                        uses_state_disk,
+                        bs,
+                    )?;
+                }
+
+                if run.pending_pool_writes_snapshot.is_none() {
+                    run.pending_pool_writes_snapshot = self
+                        .paged
+                        .as_ref()
+                        .map(|rt| rt.coordinator.snapshot_pending_pool_writes_all());
+                }
+
+                let first_pos = u32::try_from(run.sub_start).map_err(|_| {
+                    Error::from_reason("Muse-Glimmer prefill sub-slice start overflows u32")
+                })?;
+                let mut layers_this_pass = 0usize;
+                let mut prev_barrier: Option<Vec<MxArray>> = None;
+
+                while run.next_layer < n_layers {
+                    if self
+                        .turn_cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                    {
+                        return Err(Error::from_reason("prefill cancelled"));
+                    }
+                    let index = run.next_layer;
+                    let prev_layer: &MuseGlimmerDecoderLayer =
+                        unsafe { &*self.layers.as_ptr().add(index - 1) };
+                    let curr_layer: &MuseGlimmerDecoderLayer =
+                        unsafe { &*self.layers.as_ptr().add(index) };
+                    let prev_pending = run.pending.take().ok_or_else(|| {
+                        Error::from_reason("Muse-Glimmer prefill pass missing pending state")
+                    })?;
+                    let (prev_out, next_normed) = prev_layer.fuse_post_ffn_with_next_norm(
+                        &prev_pending,
+                        curr_layer.input_layernorm(),
+                    )?;
+                    if run.tap_layers.contains(&(index - 1)) {
+                        run.captured_taps.push(capture_prefill_tap(
+                            &prev_out,
+                            run.sub_start,
+                            run.sub_end,
+                            run.dflash2_plan,
+                        )?);
+                    }
+                    if effective_budget.is_none() {
+                        maybe_submit_muse_prefill_layer(
+                            index - 1,
+                            n_layers,
+                            &[&prev_out, &next_normed],
+                        )?;
+                    }
+                    let is_last_layer = index + 1 == n_layers;
+                    let wants_last_tap = is_last_layer && run.tap_layers.contains(&index);
+                    let skip_last_post = is_last_layer && !run.is_final_sub && !wants_last_tap;
+                    let trim_last_row = is_last_layer
+                        && run.is_final_sub
+                        && !wants_last_tap
+                        && run.sub_end.saturating_sub(run.sub_start) > 1;
+                    let next_pending = {
+                        let paged = self.paged.as_mut().ok_or_else(|| {
+                            Error::from_reason("Muse-Glimmer paged runtime disappeared")
+                        })?;
+                        let route: LayerKVCacheRoute = paged
+                            .routes
+                            .get(index)
+                            .ok_or_else(|| {
+                                Error::from_reason(format!(
+                                    "Muse-Glimmer paged route missing layer {index}"
+                                ))
+                            })?
+                            .clone();
+                        let window: PagedWindowSlot =
+                            *paged.prefill_windows.get(route.group_id).ok_or_else(|| {
+                                Error::from_reason(format!(
+                                    "Muse-Glimmer paged window missing group {}",
+                                    route.group_id
+                                ))
+                            })?;
+                        let paged_idx =
+                            u32::try_from(route.physical_layer_ordinal).map_err(|_| {
+                                Error::from_reason(
+                                    "Muse-Glimmer paged layer ordinal exceeds u32::MAX",
+                                )
+                            })?;
+                        let adapter = paged
+                            .coordinator
+                            .adapter_mut(route.group_id)
+                            .map_err(Error::from_reason)?;
+                        if skip_last_post {
+                            curr_layer.forward_paged_prefill_pre_normed_kv_only(
+                                &next_normed,
+                                adapter,
+                                paged_idx,
+                                first_pos,
+                            )?;
+                            None
+                        } else if trim_last_row {
+                            Some(
+                                curr_layer.forward_paged_prefill_pre_normed_pending_last_only(
+                                    &prev_out,
+                                    &next_normed,
+                                    adapter,
+                                    paged_idx,
+                                    first_pos,
+                                    first_pos,
+                                    window,
+                                )?,
+                            )
+                        } else {
+                            Some(curr_layer.forward_paged_pre_normed_pending(
+                                &prev_out,
+                                &next_normed,
+                                adapter,
+                                paged_idx,
+                                first_pos,
+                                first_pos,
+                                true,
+                                window,
+                            )?)
+                        }
+                    };
+                    run.pending = next_pending;
+                    run.next_layer = index + 1;
+                    layers_this_pass += 1;
+
+                    // Contended budget check every `window_layers` (4 layers on 52-layer model;
+                    // 1 layer on tiny test models). Uses double-buffered 1-window async overlap
+                    // on Metal & CUDA so CPU graph construction overlaps GPU execution while
+                    // bounding each pass near `budget` ms (~100 ms) and isolating KV writes
+                    // cleanly before yielding back to interleaved decode steps.
+                    let at_window = run.next_layer < n_layers
+                        && run.next_layer.is_multiple_of(window_layers)
+                        && (layers_this_pass >= window_layers
+                            || (run.next_layer == window_layers
+                                && layers_this_pass >= window_layers.saturating_sub(1)));
+                    if let Some(budget) = effective_budget
+                        && at_window
+                    {
+                        let live_pending = run.pending.as_ref().ok_or_else(|| {
+                            Error::from_reason("Muse-Glimmer prefill pass missing live pending")
+                        })?;
+                        let mut to_eval: Vec<&MxArray> =
+                            Vec::with_capacity(2 + run.captured_taps.len());
+                        to_eval.push(&live_pending.h_mid);
+                        to_eval.push(&live_pending.mlp_out);
+                        for tap in &run.captured_taps {
+                            if !tap.is_available() {
+                                to_eval.push(tap);
+                            }
+                        }
+
+                        if crate::accelerator::supports_async_overlap() {
+                            if let Some(prev) = prev_barrier.take() {
+                                let prev_refs: Vec<&MxArray> = prev.iter().collect();
+                                MxArray::eval_arrays_with_context(
+                                    &prev_refs,
+                                    "muse_prefill_pass_prev_barrier",
+                                )?;
+                            }
+                            if pass_started.elapsed().as_secs_f64() * 1000.0 >= budget * 0.75 {
+                                MxArray::eval_arrays_with_context(
+                                    &to_eval,
+                                    "muse_prefill_pass_pause",
+                                )?;
+                                if let Some(rt) = self.paged.as_mut() {
+                                    rt.coordinator
+                                        .eval_pending_pool_writes_all()
+                                        .map_err(Error::from_reason)?;
+                                }
+                                return Ok(ScheduledPrefillPass::Paused);
+                            }
+                            if let Some(rt) = self.paged.as_mut() {
+                                for gid in 0..rt.coordinator.groups().len() {
+                                    rt.coordinator
+                                        .adapter_mut(gid)
+                                        .and_then(|a| a.async_eval_pending_pool_writes())
+                                        .map_err(Error::from_reason)?;
+                                }
+                            }
+                            MxArray::flush_graph_barrier_with_context(
+                                &to_eval,
+                                "muse_prefill_pass_barrier",
+                            )?;
+                            prev_barrier = Some(to_eval.iter().map(|&arr| arr.clone()).collect());
+                        } else if crate::accelerator::cuda_ops_available() {
+                            if prev_barrier.is_none()
+                                && pass_started.elapsed().as_secs_f64() * 1000.0 >= budget * 0.75
+                            {
+                                MxArray::eval_arrays_with_context(
+                                    &to_eval,
+                                    "muse_prefill_pass_pause",
+                                )?;
+                                if let Some(rt) = self.paged.as_mut() {
+                                    rt.coordinator
+                                        .eval_pending_pool_writes_all()
+                                        .map_err(Error::from_reason)?;
+                                }
+                                return Ok(ScheduledPrefillPass::Paused);
+                            }
+                            MxArray::async_eval_arrays_with_context(
+                                &to_eval,
+                                "muse_prefill_pass_barrier",
+                            )?;
+                            if let Some(prev) = prev_barrier.take() {
+                                let prev_refs: Vec<&MxArray> = prev.iter().collect();
+                                MxArray::eval_arrays_with_context(
+                                    &prev_refs,
+                                    "muse_prefill_pass_prev_barrier",
+                                )?;
+                            }
+                            if pass_started.elapsed().as_secs_f64() * 1000.0 >= budget * 0.75 {
+                                MxArray::eval_arrays_with_context(
+                                    &to_eval,
+                                    "muse_prefill_pass_pause",
+                                )?;
+                                if let Some(rt) = self.paged.as_mut() {
+                                    rt.coordinator
+                                        .eval_pending_pool_writes_all()
+                                        .map_err(Error::from_reason)?;
+                                }
+                                return Ok(ScheduledPrefillPass::Paused);
+                            }
+                            prev_barrier = Some(to_eval.iter().map(|&arr| arr.clone()).collect());
+                        } else {
+                            MxArray::eval_arrays_with_context(
+                                &to_eval,
+                                "muse_prefill_pass_barrier",
+                            )?;
+                            if let Some(rt) = self.paged.as_mut() {
+                                rt.coordinator
+                                    .eval_pending_pool_writes_all()
+                                    .map_err(Error::from_reason)?;
+                            }
+                            if pass_started.elapsed().as_secs_f64() * 1000.0 >= budget {
+                                return Ok(ScheduledPrefillPass::Paused);
+                            }
+                        }
+                    }
+                }
+
+                let sub_logits =
+                    self.finish_muse_prefill_subslice(&mut run, source, uses_state_disk, bs)?;
+                if sub_logits.is_some() {
+                    final_logits = sub_logits;
+                }
+                if run.sub_start >= run.unit_end {
+                    return Ok(ScheduledPrefillPass::Done(final_logits.take()));
+                }
+                if let Some(budget) = effective_budget
+                    && pass_started.elapsed().as_secs_f64() * 1000.0 >= budget
+                {
+                    return Ok(ScheduledPrefillPass::Paused);
+                }
+            }
+        })();
+
+        match pass_res {
+            Ok(ScheduledPrefillPass::Done(logits)) => Ok(ScheduledPrefillPass::Done(logits)),
+            Ok(ScheduledPrefillPass::Paused) => {
+                run.pending_pool_writes_snapshot = None;
+                self.prefill_runs.insert(seq_id, run);
+                Ok(ScheduledPrefillPass::Paused)
+            }
+            Err(err) => {
+                let progressed = run.sub_start;
+                self.prefill_runs.insert(seq_id, run);
+                self.abort_prefill_run(seq_id);
+                // Defense in depth: never return an `is_paged_allocation_blocked` error after
+                // partial sub-slice progress, because the shared scheduler treats that as zero
+                // progress and retries from the original `start` offset.
+                if progressed > start && is_paged_allocation_blocked(&err.reason) {
+                    return Err(Error::from_reason(format!(
+                        "Muse-Glimmer prefill sub-slice invariant violation for seq {seq_id}: \
+                         unexpected block shortage after advancing cursor from {start} to {progressed}"
+                    )));
+                }
+                Err(err)
+            }
+        }
+    }
 }
 
 impl DualLaneChatBarrier for MuseGlimmerInner {
@@ -2752,10 +4644,11 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
     }
 
     fn scheduler_prefill_slice_tokens(&self) -> u32 {
-        self.paged.as_ref().map_or_else(
-            super::super::memory::default_prefill_chunk_rows,
-            |rt| (rt.prefill_chunk_size as u32).max(1),
-        )
+        self.paged
+            .as_ref()
+            .map_or_else(super::super::memory::default_prefill_chunk_rows, |rt| {
+                (rt.prefill_chunk_size as u32).max(1)
+            })
     }
 
     fn scheduler_has_cold_tier(&self) -> bool {
@@ -2831,8 +4724,10 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
         let recency = Arc::clone(&self.cache_recency);
         let rt = self.paged.as_mut()?;
         rt.state_store.disk.as_ref()?;
-        let mut stand_in =
-            MuseStateStore::new_ram_only(rt.coordinator.full_adapter().block_size().max(1), recency);
+        let mut stand_in = MuseStateStore::new_ram_only(
+            rt.coordinator.full_adapter().block_size().max(1),
+            recency,
+        );
         if let Some(geometry) = rt.state_store.geometry.clone() {
             stand_in.set_geometry(geometry);
         }
@@ -2941,7 +4836,9 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
 
     fn per_sequence_entries(&self) -> usize {
         let Some(rt) = self.paged.as_ref() else {
-            return self.dflash2_turn_contexts.len() + self.scheduled_dflash_states.len();
+            return self.dflash2_turn_contexts.len()
+                + self.scheduled_dflash_states.len()
+                + self.prefill_runs.len();
         };
         let adapters = rt.coordinator.full_adapter().per_sequence_entries()
             + rt.coordinator
@@ -2953,12 +4850,13 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
             + rt.restored_draft_windows.len()
             + rt.seq_reuse_cache.len()
             + rt.seq_cache_salt.len()
-            + rt.seq_prefix_breakpoints.len()
+            + rt.seq_extra_capture_boundaries.len()
             + rt.active_scheduled_seqs.len()
             + rt.state_store.per_sequence_entries()
             + self.sliding_cold_checkpoints.len()
             + self.dflash2_turn_contexts.len()
             + self.scheduled_dflash_states.len()
+            + self.prefill_runs.len()
     }
 
     fn victim_units(&self, query: &VictimQuery, kept: &[u32]) -> UnitRuns {
@@ -2980,6 +4878,12 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
         } else {
             StepClaims::granted(plan)
         };
+        let solo_decode_step = plan
+            .rows
+            .iter()
+            .filter(|r| !r.cancel_snapshot && r.kind == StepKind::Decode)
+            .count()
+            == 1;
         for (row, grant) in plan.rows.iter().zip(&claims.grants) {
             if row.cancel_snapshot || grant.is_some() {
                 continue;
@@ -3000,6 +4904,7 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
                         &state.inner,
                         state.running_turn(row.seq_id),
                         row,
+                        solo_decode_step,
                     );
                     if lookahead == 0 {
                         continue;
@@ -3029,6 +4934,20 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
             state
                 .inner
                 .ensure_swa_headroom_for_total(row.seq_id, target_total);
+            if row.kind == StepKind::Prefill
+                && plan.rows.len() == 1
+                && row.token_start == 0
+                && let Some(turn) = state.running_turn(row.seq_id)
+            {
+                let total_prompt = turn
+                    .payload
+                    .preemption_replay
+                    .as_ref()
+                    .map_or(turn.payload.prompt_tokens.len(), |r| r.tokens.len());
+                state
+                    .inner
+                    .maybe_pregrow_swa_for_async_prefill(row.seq_id, total_prompt);
+            }
         }
         claims
     }
@@ -3050,6 +4969,7 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
     }
 
     fn release_scheduled_cache(&mut self, seq_id: SeqId) -> Result<()> {
+        self.abort_scheduled_solo_verify_tree_dflash2(seq_id);
         self.release_scheduled_dflash_for(seq_id);
         self.release_paged_request(seq_id)
             .map(|_| ())
@@ -3057,10 +4977,11 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
     }
 
     fn scheduled_turn_closed(&mut self, seq_id: SeqId) {
+        self.abort_prefill_run(seq_id);
         self.park_scheduled_dflash(seq_id);
         if let Some(rt) = self.paged.as_mut() {
             rt.active_scheduled_seqs.remove(&seq_id);
-            rt.seq_prefix_breakpoints.remove(&seq_id);
+            rt.seq_extra_capture_boundaries.remove(&seq_id);
             rt.state_store.end_seq_use(seq_id);
             rt.state_store.clear_seq_checkpoint(seq_id);
         }
@@ -3075,6 +4996,8 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
         cache_salt: u64,
         _mode: PreemptionMode,
     ) -> Result<()> {
+        self.abort_prefill_run(seq_id);
+        self.abort_scheduled_solo_verify_tree_dflash2(seq_id);
         self.release_scheduled_dflash_for(seq_id);
         let now = self.governor_now();
         let capture_info = self.paged.as_ref().and_then(|rt| {
@@ -3161,12 +5084,20 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
         self.paged.is_some() && self.dflash2.is_some()
     }
 
+    fn supports_sampled_adaptive_scheduled_speculation(&self) -> bool {
+        self.paged.is_some() && self.dflash2.is_some()
+    }
+
     fn scheduled_sampled_rows(&self) -> bool {
         self.dflash2.is_some()
     }
 
     fn scheduled_speculation_owners(&self) -> usize {
         self.scheduled_dflash_states.len()
+    }
+
+    fn has_scheduled_draft_owner(&self, seq: SeqId) -> bool {
+        self.scheduled_dflash_states.contains_key(&seq)
     }
 
     fn complete_scheduled_draft_state(&self, seq_ids: &[SeqId]) -> Result<()> {
@@ -3176,6 +5107,7 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
                 state.context.collect_arrays(&mut arrays);
             }
         }
+        arrays.retain(|arr| !arr.is_available());
         if !arrays.is_empty() {
             MxArray::eval_arrays(&arrays)?;
         }
@@ -3276,6 +5208,32 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
         self.commit_scheduled_dflash(rows)
     }
 
+    fn try_verify_scheduled_solo_tree(
+        &mut self,
+        req: ScheduledSoloTreeVerifyRequest<'_>,
+    ) -> Result<Option<ScheduledSoloTreeVerifyResult>> {
+        self.try_verify_scheduled_solo_tree_dflash2(req)
+    }
+
+    fn commit_scheduled_solo_verify_tree(
+        &mut self,
+        seq_id: SeqId,
+        keep_nodes: &[usize],
+        is_contiguous_prefix: bool,
+        emitted_tokens: &[u32],
+    ) -> Result<()> {
+        self.commit_scheduled_solo_verify_tree_dflash2(
+            seq_id,
+            keep_nodes,
+            is_contiguous_prefix,
+            emitted_tokens,
+        )
+    }
+
+    fn abort_scheduled_solo_verify_tree(&mut self, seq_id: SeqId) {
+        self.abort_scheduled_solo_verify_tree_dflash2(seq_id);
+    }
+
     fn release_scheduled_speculation(&mut self, seq: SeqId) {
         self.park_scheduled_dflash(seq);
     }
@@ -3314,7 +5272,44 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
             suffix_len,
             cache_salt: base.cache_salt,
             reuse_cache: base.reuse_cache,
+            match_source: base.match_source,
         }
+    }
+
+    fn prefill_slice_already_synchronized(&self) -> bool {
+        self.paged.is_some()
+    }
+
+    fn prefill_runs_in_passes(&self, _seq_id: SeqId) -> bool {
+        self.paged.is_some()
+    }
+
+    fn prefill_rows_done(&self, seq_id: SeqId) -> Option<u32> {
+        self.prefill_runs
+            .get(&seq_id)
+            .map(|run| run.rows_done(self.layers.len()))
+    }
+
+    fn run_scheduled_prefill_pass(
+        &mut self,
+        seq_id: SeqId,
+        source: &[u32],
+        base: &Self::PrefixState,
+        start: usize,
+        end: usize,
+        generation_stream: Stream,
+        _first_chunk: bool,
+        budget_ms: Option<f64>,
+    ) -> Result<ScheduledPrefillPass> {
+        self.run_scheduled_prefill_pass_impl(
+            seq_id,
+            source,
+            base,
+            start,
+            end,
+            generation_stream,
+            budget_ms,
+        )
     }
 
     fn run_scheduled_prefill_slice(
@@ -3325,165 +5320,22 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
         start: usize,
         end: usize,
         generation_stream: Stream,
-        _first_chunk: bool,
+        first_chunk: bool,
     ) -> Result<Option<MxArray>> {
-        if start >= end {
-            return Err(Error::from_reason(
-                "Muse-Glimmer paged prefill slice requires at least one token",
-            ));
-        }
-        self.set_active_paged_owner(seq_id);
-
-        // Reserve BOTH Group 0 (Full) and Group 1 (SWA) blocks upfront for the entire
-        // `[start..end)` slice before executing sub-slice 0 so a later sub-slice can NEVER
-        // hit an allocation refusal after earlier sub-slices mutated KV cursors, pruned SWA
-        // blocks, or advanced draft contexts.
-        self.reserve_prefill_slice_blocks(seq_id, start, end)?;
-
-        let uses_state_disk = self
-            .paged
-            .as_ref()
-            .is_some_and(MusePagedRuntime::uses_state_disk);
-        let bs = self
-            .paged
-            .as_ref()
-            .map_or(16, |rt| rt.coordinator.full_adapter().block_size().max(1));
-        let subs = if base.reuse_cache && uses_state_disk {
-            let extra = self
-                .paged
-                .as_ref()
-                .and_then(|rt| rt.seq_prefix_breakpoints.get(&seq_id));
-            prefill_sub_boundaries_with_extra(start, end, source.len(), bs, extra)
-        } else {
-            vec![end]
-        };
-
-        let prompt_u32 = u32::try_from(source.len()).unwrap_or(u32::MAX);
-        let junction = (prompt_u32.saturating_sub(1) / bs) * bs;
-        let interval = checkpoint_interval_tokens();
-        let rolling_step = if interval == 0 {
-            bs
-        } else {
-            interval.next_multiple_of(bs)
-        };
-
-        let mut final_logits = None;
-        let mut sub_start = start;
-        let run_res: Result<Option<MxArray>> = (|| {
-            for sub_end in subs {
-                if sub_end <= sub_start {
-                    continue;
-                }
-                let is_final_sub = sub_end >= source.len();
-                let sub_logits = {
-                    let _stream_ctx = StreamContext::new(generation_stream);
-                    if self.scheduled_dflash_states.contains_key(&seq_id) {
-                        self.prefill_scheduled_dflash(
-                            seq_id,
-                            &source[sub_start..sub_end],
-                            sub_start as u32,
-                            is_final_sub,
-                        )?
-                    } else if self.dflash2.is_some()
-                        && base.reuse_cache
-                        && let Some(tap_ids) =
-                            self.active_draft_tap_layers().map(<[usize]>::to_vec)
-                    {
-                        let mut tap = DsparkTap::new(&tap_ids);
-                        let out = self.run_paged_prefill_slice_opt(
-                            &source[sub_start..sub_end],
-                            sub_start as u32,
-                            is_final_sub,
-                            Some(&mut tap),
-                        )?;
-                        self.record_taps_to_draft_window_best_effort(
-                            seq_id,
-                            sub_start as u32,
-                            &tap.captured,
-                            sub_end.saturating_sub(sub_start),
-                        );
-                        out
-                    } else {
-                        self.run_paged_prefill_slice_opt(
-                            &source[sub_start..sub_end],
-                            sub_start as u32,
-                            is_final_sub,
-                            None,
-                        )?
-                    }
-                };
-                if is_final_sub {
-                    final_logits = sub_logits;
-                }
-
-                // Capture Gen-2 StateDisk structural breakpoints, prompt junction, and rolling
-                // checkpoints on block-aligned sub-slice boundaries strictly before prompt end.
-                if base.reuse_cache && uses_state_disk {
-                    let sub_end_u32 = u32::try_from(sub_end).unwrap_or(u32::MAX);
-                    if sub_end_u32 > 0 && sub_end_u32.is_multiple_of(bs) && sub_end < source.len() {
-                        let is_structural = self.paged.as_ref().is_some_and(|rt| {
-                            rt.seq_prefix_breakpoints
-                                .get(&seq_id)
-                                .is_some_and(|set| set.contains(&sub_end_u32))
-                        });
-                        let is_junction = junction > 0 && sub_end_u32 == junction;
-                        let is_rolling = !is_structural
-                            && !is_junction
-                            && sub_end <= MUSE_MAX_ROLLING_CONTEXT
-                            && sub_end_u32.is_multiple_of(rolling_step);
-                        if is_structural || is_junction {
-                            let now = self.governor_now();
-                            self.maybe_capture_state_boundary_best_effort(
-                                seq_id,
-                                source,
-                                sub_end_u32,
-                                base.cache_salt,
-                                StateClass::Ordinary,
-                                CaptureOptions {
-                                    keep_prev_checkpoint: true,
-                                    enqueue_write_behind: true,
-                                    is_head: true,
-                                    now,
-                                },
-                            );
-                        } else if is_rolling {
-                            let now = self.governor_now();
-                            self.maybe_capture_state_boundary_best_effort(
-                                seq_id,
-                                source,
-                                sub_end_u32,
-                                base.cache_salt,
-                                StateClass::Checkpoint,
-                                CaptureOptions {
-                                    keep_prev_checkpoint: false,
-                                    enqueue_write_behind: false,
-                                    is_head: false,
-                                    now,
-                                },
-                            );
-                        }
-                    }
-                }
-                sub_start = sub_end;
-            }
-            Ok(final_logits)
-        })();
-
-        match run_res {
-            Ok(logits) => Ok(logits),
-            Err(err) => {
-                self.release_unrecorded_prefill_tail_blocks(seq_id);
-                // Defense in depth: never return an `is_paged_allocation_blocked` error after
-                // partial sub-slice progress, because the shared scheduler treats that as zero
-                // progress and retries from the original `start` offset.
-                if sub_start > start && is_paged_allocation_blocked(&err.reason) {
-                    return Err(Error::from_reason(format!(
-                        "Muse-Glimmer prefill sub-slice invariant violation for seq {seq_id}: \
-                         unexpected block shortage after advancing cursor from {start} to {sub_start}"
-                    )));
-                }
-                Err(err)
-            }
+        match self.run_scheduled_prefill_pass(
+            seq_id,
+            source,
+            base,
+            start,
+            end,
+            generation_stream,
+            first_chunk,
+            None,
+        )? {
+            ScheduledPrefillPass::Done(logits) => Ok(logits),
+            ScheduledPrefillPass::Paused => Err(Error::from_reason(
+                "Muse-Glimmer unbounded prefill slice unexpectedly paused",
+            )),
         }
     }
 
@@ -3647,7 +5499,10 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
             && rt.uses_state_disk()
         {
             let bs = rt.coordinator.full_adapter().block_size().max(1);
-            return planned_rolling_checkpoints_after(prompt_tokens, cached_prefix, bs);
+            let chunk_size = u32::try_from(rt.prefill_chunk_size)
+                .unwrap_or(u32::MAX)
+                .max(1);
+            return planned_muse_prefill_breaks(prompt_tokens, cached_prefix, bs, chunk_size);
         }
         self.cold_anchor_rungs()
     }
@@ -3668,6 +5523,76 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
         cached_prefix: u32,
     ) -> Vec<u32> {
         self.extra_prefill_breaks_for_seq(seq_id, prompt_tokens, cached_prefix)
+    }
+
+    fn prefix_coalesce_min_tokens(&self) -> Option<u32> {
+        self.paged
+            .as_ref()
+            .is_some_and(MusePagedRuntime::uses_state_disk)
+            .then(prefix_coalesce_min_tokens_value)
+    }
+
+    fn can_lead_prefix_coalesce(&self, seq_id: SeqId) -> bool {
+        let Some(rt) = self.paged.as_ref() else {
+            return false;
+        };
+        rt.uses_state_disk() && rt.seq_reuse_cache(seq_id)
+    }
+
+    fn register_shared_prefill_break(&mut self, leader_seq: SeqId, boundary: u32) -> bool {
+        if !self.can_lead_prefix_coalesce(leader_seq) {
+            return false;
+        }
+        let (in_flight_end, matches_unpublished_sub) = match self.prefill_runs.get(&leader_seq) {
+            Some(run) => (run.in_flight_end(), run.matches_unpublished_sub(boundary)),
+            None => (0u32, false),
+        };
+        let Some(rt) = self.paged.as_mut() else {
+            return false;
+        };
+        let bs = rt.coordinator.full_adapter().block_size().max(1);
+        if boundary == 0 || !boundary.is_multiple_of(bs) {
+            return false;
+        }
+        let committed = rt
+            .coordinator
+            .request_token_count_all(leader_seq)
+            .unwrap_or(0);
+        let is_future = boundary > committed.max(in_flight_end);
+        if !is_future && !matches_unpublished_sub {
+            return false;
+        }
+        if let Some(existing) = rt.seq_extra_capture_boundaries.get_mut(&leader_seq) {
+            if existing.contains(&boundary) {
+                return true;
+            }
+            if existing.union_len() >= MAX_EXTRA_CAPTURE_BOUNDARIES_PER_SEQ {
+                return false;
+            }
+            existing.shared.insert(boundary);
+            return true;
+        }
+        let mut boundaries = SeqCaptureBoundaries::default();
+        boundaries.shared.insert(boundary);
+        rt.seq_extra_capture_boundaries
+            .insert(leader_seq, boundaries);
+        true
+    }
+
+    fn unregister_shared_prefill_break(&mut self, leader_seq: SeqId, boundary: u32) {
+        let Some(rt) = self.paged.as_mut() else {
+            return;
+        };
+        let remove_entry = if let Some(entry) = rt.seq_extra_capture_boundaries.get_mut(&leader_seq)
+        {
+            entry.shared.remove(&boundary);
+            entry.is_empty()
+        } else {
+            false
+        };
+        if remove_entry {
+            rt.seq_extra_capture_boundaries.remove(&leader_seq);
+        }
     }
 
     fn step_executor(&mut self) -> Self::StepExecutor<'_> {

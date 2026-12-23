@@ -220,8 +220,9 @@ struct PagedPrefillParams {
   uint32_t block_size;
   uint32_t kv_heads;
   uint32_t sliding_window;
+  uint32_t has_tree;
 };
-static_assert(sizeof(PagedPrefillParams) == 36, "matches the Metal struct");
+static_assert(sizeof(PagedPrefillParams) == 40, "matches the Metal struct");
 
 /// Query rows of a tile (Splash SPLASH_PREFILL_ATTENTION_TILE_ROWS).
 constexpr int kPagedPrefillTileRows = 8;
@@ -231,8 +232,8 @@ constexpr int kPagedPrefillMaxRows = 2048;
 /// SPLASH_PREFILL_ATTENTION_MAXIMUM_SPLITS / kVerifyMaximumSplits).
 constexpr int kPagedPrefillMaxSplits = 32;
 constexpr int kPagedVerifyMaxSplits = 128;
-/// Rows of a verify launch (Splash SPLASH_TARGET_VERIFY_ROWS).
-constexpr int kPagedVerifyRows = 8;
+/// Rows of a verify launch (up to 16-row verify trees).
+constexpr int kPagedVerifyRows = 16;
 /// Maximum rows of an Inkling2 verify-tree launch (single-tile _r16 MPP kernel).
 constexpr int kInkling2PagedVerifyRows = 16;
 
@@ -259,9 +260,15 @@ MTL::ComputePipelineState* paged_prefill_pipeline(
 int64_t build_paged_prefill_attention_pipelines(mlx::core::metal::Device& device);
 
 /// Whether the loaded `paged_attn.metallib` exports the sliding-window
-/// paged-prefill ABI (`paged_prefill_attention_swa_abi_v1`, 36-byte
+/// paged-prefill ABI (`paged_prefill_attention_swa_abi_v1`,
 /// `PagedPrefillParams` with `sliding_window`).
 bool metallib_has_prefill_swa_abi(mlx::core::metal::Device& device);
+
+/// Whether the loaded `paged_attn.metallib` exports the Muse-Glimmer 1.5
+/// Round-2 ABI (`muse_qkv_prep_{bf16,int8}_vllm_d128`,
+/// `muse_chunk_attention_*_g16_d128`, and 40-byte `PagedPrefillParams` with
+/// `has_tree` + `buffer(12)` `tree_rows`).
+bool metallib_has_muse_round2_abi(mlx::core::metal::Device& device);
 
 /// Whether the device runs the q8q (INT8-query) split entries: Apple10 and
 /// later (Splash `AttentionCalibration::int8QueriesFromPages`).
@@ -293,7 +300,8 @@ void dispatch_paged_prefill_attention(
     int head_size,
     KvDtype cache_dtype,
     bool int8_queries,
-    int64_t live_blocks);
+    int64_t live_blocks,
+    const mlx::core::array* tree_rows = nullptr);
 
 /// Parameters of `paged_prefill_attention_query_codes_d{128,256}`. Mirrored by the Metal
 /// struct of the same name.

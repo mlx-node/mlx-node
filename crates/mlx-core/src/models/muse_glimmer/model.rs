@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -59,13 +59,21 @@ use super::stream_guard::{GuardOutcome, StreamGuard};
 
 #[path = "scheduler.rs"]
 mod scheduler;
+pub(crate) use scheduler::MuseSchedulerState;
 #[cfg(not(feature = "test-hooks"))]
 #[allow(unused_imports)]
-pub(crate) use scheduler::{MuseOwnerState, prefill_sub_boundaries_with_extra};
+pub(crate) use scheduler::{
+    Dflash2PrefillSlicePlan, MuseOwnerState, MusePrefillRun, SeqCaptureBoundaries,
+    compute_dflash2_prefill_slice_plan, planned_muse_prefill_breaks,
+    prefill_sub_boundaries_with_extra,
+};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub use scheduler::{MuseOwnerState, prefill_sub_boundaries_with_extra};
-pub(crate) use scheduler::MuseSchedulerState;
+pub use scheduler::{
+    Dflash2PrefillSlicePlan, MuseOwnerState, MusePrefillRun, SeqCaptureBoundaries,
+    compute_dflash2_prefill_slice_plan, planned_muse_prefill_breaks,
+    prefill_sub_boundaries_with_extra,
+};
 #[cfg(not(feature = "test-hooks"))]
 #[path = "scheduled_dflash.rs"]
 pub(crate) mod scheduled_dflash;
@@ -459,7 +467,7 @@ mod inner_vis {
         pub(crate) restored_draft_windows: HashMap<SeqId, RestoredDraftContext>,
         pub(crate) seq_reuse_cache: HashMap<SeqId, bool>,
         pub(crate) seq_cache_salt: HashMap<SeqId, u64>,
-        pub(crate) seq_prefix_breakpoints: HashMap<SeqId, BTreeSet<u32>>,
+        pub(crate) seq_extra_capture_boundaries: HashMap<SeqId, SeqCaptureBoundaries>,
         pub(crate) active_scheduled_seqs: HashSet<SeqId>,
         pub(crate) exclusive_turn_active: bool,
         pub(crate) last_cuda_active_disk_tick: Option<Instant>,
@@ -517,6 +525,11 @@ mod inner_vis {
         /// Opt-in singleton decode projection graphs (`MLX_MUSE_ROW_EXACT=1`);
         /// defaults to `false` to eliminate N× weight reads on Metal and CUDA.
         pub(crate) row_exact_decode_projections: bool,
+        /// True when `config.text_config.output_multiplier` has been folded into
+        /// `final_norm.weight` at load time (skipping runtime `mul_scalar` on
+        /// every prefill and decode wave). Defaults to `false` for synthetic/test
+        /// constructors so unit tests stay behavior-identical.
+        pub(crate) output_multiplier_folded: bool,
         pub(crate) decode_tuning: crate::engine::decode_tuning::DecodeTuning,
         pub(crate) decode_timing: Option<Instant>,
         pub(crate) active_paged_seq: u32,
@@ -526,6 +539,8 @@ mod inner_vis {
         /// `append_committed_taps_batch` during the active `commit_scheduled_dflash`
         /// call (prevents double-flushing in `commit_scheduled_dflash_inner`).
         pub(crate) commit_flushed_dflash_seqs: HashSet<SeqId>,
+        /// Active layer-pass prefill runs keyed by `SeqId` (`prefill_runs_in_passes = true`).
+        pub(crate) prefill_runs: HashMap<SeqId, MusePrefillRun>,
     }
 
     /// Muse paged decode state; wrapped by [`PagedStepper`] for `DecodeStep`.
@@ -541,6 +556,9 @@ mod inner_vis {
         pub(crate) suffix_len: usize,
         pub(crate) cache_salt: u64,
         pub(crate) reuse_cache: bool,
+        /// Where the reused prompt prefix came from:
+        /// `"warm_live"`, `"ram_state"`, `"ssd_state"`, or `"none"`.
+        pub(crate) match_source: &'static str,
     }
 
     /// Per-turn flat decode stepper for [`ChatBackend`].
@@ -589,7 +607,7 @@ impl MusePagedRuntime {
             restored_draft_windows: HashMap::new(),
             seq_reuse_cache: HashMap::new(),
             seq_cache_salt: HashMap::new(),
-            seq_prefix_breakpoints: HashMap::new(),
+            seq_extra_capture_boundaries: HashMap::new(),
             active_scheduled_seqs: HashSet::new(),
             exclusive_turn_active: false,
             last_cuda_active_disk_tick: None,
@@ -638,7 +656,7 @@ impl MusePagedRuntime {
         self.restored_draft_windows.remove(&seq_id);
         self.seq_reuse_cache.remove(&seq_id);
         self.seq_cache_salt.remove(&seq_id);
-        self.seq_prefix_breakpoints.remove(&seq_id);
+        self.seq_extra_capture_boundaries.remove(&seq_id);
         self.active_scheduled_seqs.remove(&seq_id);
         self.coordinator.release_request_all(seq_id)
     }
@@ -649,7 +667,7 @@ impl MusePagedRuntime {
         self.draft_windows.remove(&seq_id);
         self.block_boundary_draft_window.remove(&seq_id);
         self.restored_draft_windows.remove(&seq_id);
-        self.seq_prefix_breakpoints.remove(&seq_id);
+        self.seq_extra_capture_boundaries.remove(&seq_id);
         self.coordinator.reset_scheduled_request(seq_id)
     }
 }
@@ -661,6 +679,10 @@ impl PagedPrefix for MusePrefixState {
 
     fn suffix_len(&self) -> usize {
         self.suffix_len
+    }
+
+    fn prefix_match_source(&self) -> Option<&'static str> {
+        Some(self.match_source)
     }
 }
 
@@ -767,12 +789,14 @@ impl MuseGlimmerInner {
             disk_options: DiskTierOptions::default(),
             weight_bytes_cached: 0,
             row_exact_decode_projections: false,
+            output_multiplier_folded: false,
             decode_tuning: crate::engine::decode_tuning::DecodeTuning::default(),
             decode_timing: None,
             active_paged_seq: 0,
             active_flat_session: false,
             sliding_cold_checkpoints: HashMap::new(),
             commit_flushed_dflash_seqs: HashSet::new(),
+            prefill_runs: HashMap::new(),
         }
     }
 
@@ -874,13 +898,40 @@ impl MuseGlimmerInner {
     }
 
     /// Record fused DFlash2 context rows (`[1, n, H]` or `[n, H]`) into `seq_id`'s live
-    /// 4-bit [`DraftContextWindow`] and snapshot block-aligned boundaries into
-    /// `block_boundary_draft_window` (best-effort: never fails the target forward).
+    /// 4-bit [`DraftContextWindow`] and snapshot every `bs`-aligned boundary into
+    /// `block_boundary_draft_window` (used on prefill so prompt junctions, extra heads,
+    /// and rolling prefill checkpoints have exact detached snapshots; best-effort: never
+    /// fails the target forward).
     pub(crate) fn record_fused_to_draft_window_best_effort(
         &mut self,
         seq_id: SeqId,
         first_pos: u32,
         fused: &MxArray,
+    ) {
+        self.record_fused_to_draft_window_inner(seq_id, first_pos, fused, true);
+    }
+
+    /// Decode variant of [`Self::record_fused_to_draft_window_best_effort`]: updates live
+    /// `draft_windows` continuously, skips the `7.67 MB` `detach_snapshot()` `deep_copy`
+    /// on ordinary intermediate 16-token decode boundaries, and detaches ONLY when
+    /// crossing a StateDisk rolling checkpoint boundary (`checkpoint_interval_tokens()`
+    /// multiple, e.g. `4096, 8192, ...`). Turn-end / preemption captures lazily pack
+    /// from live `draft_windows` inside [`Self::maybe_capture_state_boundary_best_effort`].
+    pub(crate) fn record_fused_to_draft_window_decode_best_effort(
+        &mut self,
+        seq_id: SeqId,
+        first_pos: u32,
+        fused: &MxArray,
+    ) {
+        self.record_fused_to_draft_window_inner(seq_id, first_pos, fused, false);
+    }
+
+    fn record_fused_to_draft_window_inner(
+        &mut self,
+        seq_id: SeqId,
+        first_pos: u32,
+        fused: &MxArray,
+        snapshot_every_block: bool,
     ) {
         let Some(draft) = self.dflash2.as_ref() else {
             return;
@@ -896,6 +947,14 @@ impl MuseGlimmerInner {
             return;
         };
         let bs = rt.coordinator.full_adapter().block_size().max(1);
+        let snap_step = if snapshot_every_block {
+            Some(bs)
+        } else if rt.uses_state_disk() {
+            let interval = checkpoint_interval_tokens().max(bs);
+            Some(interval.next_multiple_of(bs))
+        } else {
+            None
+        };
         let rows = match fused.ndim() {
             Ok(3) => fused.shape_at(1).unwrap_or(0) as u32,
             Ok(2) => fused.shape_at(0).unwrap_or(0) as u32,
@@ -917,7 +976,7 @@ impl MuseGlimmerInner {
                 win.restart(first_pos);
             }
             let end_pos = first_pos.saturating_add(rows);
-            let boundary = (end_pos / bs) * bs;
+            let boundary = snap_step.map_or(0, |step| (end_pos / step) * step);
             if boundary > first_pos && boundary < end_pos {
                 let prefix_len = (boundary - first_pos) as i64;
                 let part_a = if fused.ndim()? == 3 {
@@ -927,8 +986,10 @@ impl MuseGlimmerInner {
                 };
                 win.store_rows(&part_a, first_pos)?;
                 let snap = win.detach_snapshot()?;
-                rt.block_boundary_draft_window
-                    .insert(seq_id, (boundary, BoundaryDraftWindow::from_device(boundary, snap)));
+                rt.block_boundary_draft_window.insert(
+                    seq_id,
+                    (boundary, BoundaryDraftWindow::from_device(boundary, snap)),
+                );
                 let part_b = if fused.ndim()? == 3 {
                     fused.slice_axis(1, prefix_len, rows as i64)?
                 } else {
@@ -937,7 +998,7 @@ impl MuseGlimmerInner {
                 win.store_rows(&part_b, boundary)?;
             } else {
                 win.store_rows(fused, first_pos)?;
-                if boundary > 0 && boundary == end_pos {
+                if boundary > first_pos && boundary == end_pos {
                     let snap = win.detach_snapshot()?;
                     rt.block_boundary_draft_window.insert(
                         seq_id,
@@ -1054,6 +1115,39 @@ impl MuseGlimmerInner {
         let bs = rt.coordinator.full_adapter().block_size().max(1);
         if boundary == 0 || !boundary.is_multiple_of(bs) || boundary as usize > tokens.len() {
             return;
+        }
+        let has_exact_boundary = rt
+            .block_boundary_draft_window
+            .get(&seq_id)
+            .is_some_and(|(wb, _)| *wb == boundary);
+        if !has_exact_boundary && let Some(win) = rt.draft_windows.get(&seq_id) {
+            let slots = win.slots();
+            let needed_begin = boundary.saturating_sub(slots);
+            // Live `win` still holds every row in `[needed_begin, boundary)` un-overwritten
+            // iff `win.end() >= boundary && win.begin() <= needed_begin` (covers both
+            // exact-boundary `win.end() == boundary` at any depth and pre-wrap
+            // `win.end() <= slots` mid-block turn-end/preemption captures without an
+            // extra GPU `deep_copy`).
+            if win.end() >= boundary && win.begin() <= needed_begin {
+                match win.host_bytes().and_then(|raw| {
+                    PackedDraftWindow::from_raw(raw, win.width(), slots, needed_begin, boundary)
+                }) {
+                    Ok(packed) => {
+                        rt.block_boundary_draft_window.insert(
+                            seq_id,
+                            (boundary, BoundaryDraftWindow::from_packed(boundary, packed)),
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            seq_id,
+                            boundary,
+                            error = %err,
+                            "Muse-Glimmer on-demand boundary draft window pack failed"
+                        );
+                    }
+                }
+            }
         }
         let draft_win = rt
             .block_boundary_draft_window
@@ -1223,7 +1317,11 @@ impl MuseGlimmerInner {
         seq_id: SeqId,
         committed_tokens: Option<u32>,
     ) -> Result<()> {
-        if self.paged.as_ref().is_some_and(MusePagedRuntime::uses_state_disk) {
+        if self
+            .paged
+            .as_ref()
+            .is_some_and(MusePagedRuntime::uses_state_disk)
+        {
             return Ok(());
         }
         let anchors = self.cold_anchor_rungs();
@@ -1281,12 +1379,40 @@ impl MuseGlimmerInner {
     }
 
     fn release_paged_request_inner(&mut self, seq_id: SeqId) -> std::result::Result<u32, String> {
+        self.abort_prefill_run(seq_id);
         self.sliding_cold_checkpoints.remove(&seq_id);
         self.scheduled_dflash_states.remove(&seq_id);
         self.dflash2_turn_contexts.remove(&seq_id);
         self.paged
             .as_mut()
             .map_or(Ok(0), |paged| paged.release_sequence(seq_id))
+    }
+
+    /// Fold `config.text_config.output_multiplier` into `final_norm.weight` at
+    /// load time whenever `lm_head` is bias-free, eliminating the runtime
+    /// `mul_scalar(output_multiplier)` dispatch on every prefill and decode wave
+    /// while preserving `final_norm.weight`'s dtype so fused post-norm+final_norm
+    /// kernels remain active.
+    pub(crate) fn fold_output_multiplier_into_final_norm(&mut self) -> Result<bool> {
+        if self.output_multiplier_folded {
+            return Ok(true);
+        }
+        let mult = self.config.text_config.output_multiplier;
+        if (mult - 1.0).abs() <= f32::EPSILON || lm_head_has_bias(self.lm_head.as_ref()) {
+            return Ok(false);
+        }
+        let w = self.final_norm.weight();
+        let orig_dt = w.dtype()?;
+        let scaled = if orig_dt == DType::Float32 {
+            w.mul_scalar(mult as f64)?
+        } else {
+            w.astype(DType::Float32)?
+                .mul_scalar(mult as f64)?
+                .astype(orig_dt)?
+        };
+        self.final_norm.set_weight(&scaled)?;
+        self.output_multiplier_folded = true;
+        Ok(true)
     }
 
     /// Project pre-normed `[M, H]` hidden rows through `lm_head` + `output_multiplier` +
@@ -1302,7 +1428,7 @@ impl MuseGlimmerInner {
         let vocab = text.vocab_size;
         let cap = text.final_logit_softcapping;
         let mult = text.output_multiplier;
-        let apply_mult = (mult - 1.0).abs() > f32::EPSILON;
+        let apply_mult = !self.output_multiplier_folded && (mult - 1.0).abs() > f32::EPSILON;
         let has_bias = lm_head_has_bias(self.lm_head.as_ref());
 
         // Pre-multiply on `[M, 6656]` (30× smaller than `[M, 202048]`) whenever bias-free!
@@ -1381,6 +1507,22 @@ impl MuseGlimmerInner {
             };
         }
 
+        // 2b. Metal Apple10+ fused 2-stage zero-DRAM greedy argmax for uniform `q4ku` LM head
+        //     (`M = 3..=32` matches `try_q4k_head_f32` MatmulLaneQuads bit-for-bit with exact
+        //     in-kernel `softcap`; `M = 1..=2` falls through to FP32 column logits for exact parity).
+        if greedy_argmax
+            && !has_bias
+            && cap.is_finite()
+            && cap >= 0.0
+            && in_dtype == DType::BFloat16
+            && (3..=32).contains(&m)
+            && let Some(head @ LinearProj::Quantized(ql)) = self.lm_head.as_ref()
+            && ql.get_weight().shape_at(0)? as usize == vocab
+            && let Some(ids) = head.try_q4k_head_argmax(&lm_in, cap)?
+        {
+            return Ok(ids);
+        }
+
         // 3. CUDA single-pass LM head + softcap / zero-DRAM argmax (`SymQ8` / `AffineQ8` / BF16).
         if crate::kernels::inkling2::sm80_available()
             && in_dtype == DType::BFloat16
@@ -1419,8 +1561,7 @@ impl MuseGlimmerInner {
                     }
                 }
                 Some(LinearProj::Standard(lin))
-                    if lin.bias_ref().is_none()
-                        && lin.weight_ref().dtype()? == DType::BFloat16 =>
+                    if lin.bias_ref().is_none() && lin.weight_ref().dtype()? == DType::BFloat16 =>
                 {
                     let w = lin.weight_ref();
                     let out_cols = vocab.min(w.shape_at(0)? as usize);
@@ -1626,7 +1767,8 @@ impl MuseGlimmerInner {
         tap_layers: &[usize],
         last_only: bool,
     ) -> Result<(MxArray, Vec<MxArray>)> {
-        let (logits, taps) = self.forward_with_taps_inner(input_ids, tap_layers, last_only, true)?;
+        let (logits, taps) =
+            self.forward_with_taps_inner(input_ids, tap_layers, last_only, true)?;
         let logits = logits.ok_or_else(|| {
             Error::from_reason("Muse-Glimmer forward_with_taps_mode produced no logits")
         })?;
@@ -1705,7 +1847,7 @@ impl MuseGlimmerInner {
         let text = &self.config.text_config;
         let eligible = text.head_dim == 128
             && text.num_attention_heads == 32
-            && text.num_key_value_heads == 2
+            && matches!(text.num_key_value_heads, 2 | 4)
             && hidden.dtype()? == DType::BFloat16
             && crate::engine::persistence::compiled_forward_backend_available()
             && self
@@ -1792,7 +1934,9 @@ impl MuseGlimmerInner {
             }
         } else {
             // Helper closure to look up `(route, window)` cleanly without borrowing `self.layers`.
-            let get_route_window = |paged: &MusePagedRuntime, index: usize| -> Result<(LayerKVCacheRoute, PagedWindowSlot)> {
+            let get_route_window = |paged: &MusePagedRuntime,
+                                    index: usize|
+             -> Result<(LayerKVCacheRoute, PagedWindowSlot)> {
                 let route = paged.routes.get(index).ok_or_else(|| {
                     Error::from_reason(format!("Muse-Glimmer paged route missing layer {index}"))
                 })?;
@@ -1810,30 +1954,62 @@ impl MuseGlimmerInner {
                 Ok((route.clone(), window))
             };
 
+            let last_idx = n_layers - 1;
+            let wants_last_tap = tap
+                .as_deref()
+                .is_some_and(|t| t.layer_ids.contains(&last_idx));
+            let skip_last_post =
+                is_prefill && compute_normed_last_only.is_none() && !wants_last_tap;
+            let trim_last_row = is_prefill
+                && compute_normed_last_only == Some(true)
+                && !wants_last_tap
+                && seq_len > 1;
+
             let layer0: &MuseGlimmerDecoderLayer = unsafe { &*self.layers.as_ptr() };
             let normed0 = layer0.input_layernorm().forward(&hidden)?;
-            let mut pending = {
+            let mut pending: Option<MusePendingPostFfn> = {
                 let paged = self
                     .paged
                     .as_mut()
                     .ok_or_else(|| Error::from_reason("Muse-Glimmer paged runtime disappeared"))?;
                 let (route, window) = get_route_window(paged, 0)?;
+                let paged_idx = u32::try_from(route.physical_layer_ordinal).map_err(|_| {
+                    Error::from_reason("Muse-Glimmer paged layer ordinal exceeds u32::MAX")
+                })?;
                 let adapter = paged
                     .coordinator
                     .adapter_mut(route.group_id)
                     .map_err(Error::from_reason)?;
-                layer0.forward_paged_pre_normed_pending(
-                    &hidden,
-                    &normed0,
-                    adapter,
-                    u32::try_from(route.physical_layer_ordinal).map_err(|_| {
-                        Error::from_reason("Muse-Glimmer paged layer ordinal exceeds u32::MAX")
-                    })?,
-                    first_logical_position,
-                    first_logical_position,
-                    is_prefill,
-                    window,
-                )?
+                if last_idx == 0 && skip_last_post {
+                    layer0.forward_paged_prefill_pre_normed_kv_only(
+                        &normed0,
+                        adapter,
+                        paged_idx,
+                        first_logical_position,
+                    )?;
+                    None
+                } else if last_idx == 0 && trim_last_row {
+                    Some(layer0.forward_paged_prefill_pre_normed_pending_last_only(
+                        &hidden,
+                        &normed0,
+                        adapter,
+                        paged_idx,
+                        first_logical_position,
+                        first_logical_position,
+                        window,
+                    )?)
+                } else {
+                    Some(layer0.forward_paged_pre_normed_pending(
+                        &hidden,
+                        &normed0,
+                        adapter,
+                        paged_idx,
+                        first_logical_position,
+                        first_logical_position,
+                        is_prefill,
+                        window,
+                    )?)
+                }
             };
 
             for index in 1..n_layers {
@@ -1841,75 +2017,101 @@ impl MuseGlimmerInner {
                     unsafe { &*self.layers.as_ptr().add(index - 1) };
                 let curr_layer: &MuseGlimmerDecoderLayer =
                     unsafe { &*self.layers.as_ptr().add(index) };
+                let prev_pending = pending.as_ref().ok_or_else(|| {
+                    Error::from_reason("Muse-Glimmer paged layer loop missing pending state")
+                })?;
                 let (prev_out, next_normed) = prev_layer
-                    .fuse_post_ffn_with_next_norm(&pending, curr_layer.input_layernorm())?;
+                    .fuse_post_ffn_with_next_norm(prev_pending, curr_layer.input_layernorm())?;
                 if let Some(t) = tap.as_deref_mut()
                     && t.layer_ids.contains(&(index - 1))
                 {
                     t.captured.push(prev_out.clone());
                 }
                 if is_prefill {
-                    crate::array::maybe_eval_clear_for_paged_prefill_layer(index - 1, &prev_out)?;
+                    maybe_submit_muse_prefill_layer(
+                        index - 1,
+                        n_layers,
+                        &[&prev_out, &next_normed],
+                    )?;
                 }
                 let paged = self
                     .paged
                     .as_mut()
                     .ok_or_else(|| Error::from_reason("Muse-Glimmer paged runtime disappeared"))?;
                 let (route, window) = get_route_window(paged, index)?;
+                let paged_idx = u32::try_from(route.physical_layer_ordinal).map_err(|_| {
+                    Error::from_reason("Muse-Glimmer paged layer ordinal exceeds u32::MAX")
+                })?;
                 let adapter = paged
                     .coordinator
                     .adapter_mut(route.group_id)
                     .map_err(Error::from_reason)?;
-                pending = curr_layer.forward_paged_pre_normed_pending(
-                    &prev_out,
-                    &next_normed,
-                    adapter,
-                    u32::try_from(route.physical_layer_ordinal).map_err(|_| {
-                        Error::from_reason("Muse-Glimmer paged layer ordinal exceeds u32::MAX")
-                    })?,
-                    first_logical_position,
-                    first_logical_position,
-                    is_prefill,
-                    window,
-                )?;
+                if index == last_idx && skip_last_post {
+                    curr_layer.forward_paged_prefill_pre_normed_kv_only(
+                        &next_normed,
+                        adapter,
+                        paged_idx,
+                        first_logical_position,
+                    )?;
+                    pending = None;
+                } else if index == last_idx && trim_last_row {
+                    pending = Some(
+                        curr_layer.forward_paged_prefill_pre_normed_pending_last_only(
+                            &prev_out,
+                            &next_normed,
+                            adapter,
+                            paged_idx,
+                            first_logical_position,
+                            first_logical_position,
+                            window,
+                        )?,
+                    );
+                } else {
+                    pending = Some(curr_layer.forward_paged_pre_normed_pending(
+                        &prev_out,
+                        &next_normed,
+                        adapter,
+                        paged_idx,
+                        first_logical_position,
+                        first_logical_position,
+                        is_prefill,
+                        window,
+                    )?);
+                }
             }
 
-            let last_idx = n_layers - 1;
             let last_layer: &MuseGlimmerDecoderLayer =
                 unsafe { &*self.layers.as_ptr().add(last_idx) };
-            let wants_last_tap = tap
-                .as_deref()
-                .is_some_and(|t| t.layer_ids.contains(&last_idx));
 
             match compute_normed_last_only {
                 None => {
                     if wants_last_tap {
-                        let last_h = last_layer.finish_post_ffn(&pending)?;
+                        let last_pending = pending.as_ref().ok_or_else(|| {
+                            Error::from_reason(
+                                "Muse-Glimmer paged layer loop missing final pending state",
+                            )
+                        })?;
+                        let last_h = last_layer.finish_post_ffn(last_pending)?;
                         if let Some(t) = tap.as_deref_mut() {
-                            t.captured.push(last_h.clone());
+                            t.captured.push(last_h);
                         }
-                        if is_prefill {
-                            crate::array::maybe_eval_clear_for_paged_prefill_layer(
-                                last_idx, &last_h,
-                            )?;
-                        }
-                    } else if is_prefill {
-                        crate::array::maybe_eval_clear_for_paged_prefill_layer(
-                            last_idx,
-                            &pending.mlp_out,
-                        )?;
                     }
                     None
                 }
                 Some(last_only) => {
+                    let last_pending = pending.as_ref().ok_or_else(|| {
+                        Error::from_reason(
+                            "Muse-Glimmer paged layer loop missing final pending state",
+                        )
+                    })?;
                     if last_only && !wants_last_tap {
-                        let tail = pending.slice_last_token()?;
+                        let tail = last_pending.slice_last_token()?;
                         let (_last_h, normed) =
                             last_layer.fuse_post_ffn_with_next_norm(&tail, &self.final_norm)?;
                         Some(normed)
                     } else {
-                        let (last_h, normed_full) =
-                            last_layer.fuse_post_ffn_with_next_norm(&pending, &self.final_norm)?;
+                        let (last_h, normed_full) = last_layer
+                            .fuse_post_ffn_with_next_norm(last_pending, &self.final_norm)?;
                         if wants_last_tap && let Some(t) = tap.as_deref_mut() {
                             t.captured.push(last_h);
                         }
@@ -1977,7 +2179,9 @@ impl MuseGlimmerInner {
         });
         let n_layers = self.layers.len();
         if n_layers > 0 {
-            let get_route_window = |paged: &MusePagedRuntime, index: usize| -> Result<(LayerKVCacheRoute, PagedWindowSlot)> {
+            let get_route_window = |paged: &MusePagedRuntime,
+                                    index: usize|
+             -> Result<(LayerKVCacheRoute, PagedWindowSlot)> {
                 let route = paged.routes.get(index).ok_or_else(|| {
                     Error::from_reason(format!("Muse-Glimmer paged route missing layer {index}"))
                 })?;
@@ -2032,7 +2236,11 @@ impl MuseGlimmerInner {
                     t.captured.push(prev_out.clone());
                 }
                 if is_prefill {
-                    crate::array::maybe_eval_clear_for_paged_prefill_layer(index - 1, &prev_out)?;
+                    maybe_submit_muse_prefill_layer(
+                        index - 1,
+                        n_layers,
+                        &[&prev_out, &next_normed],
+                    )?;
                 }
                 let paged = self
                     .paged
@@ -2065,26 +2273,228 @@ impl MuseGlimmerInner {
             {
                 t.captured.push(hidden.clone());
             }
-            if is_prefill {
-                crate::array::maybe_eval_clear_for_paged_prefill_layer(last_idx, &hidden)?;
-            }
         }
         self.settle_paged_kv_step(self.active_paged_seq, settle)?;
         Ok(hidden)
     }
 
-    /// Evaluate pending pool writes, capture cold checkpoints / rungs, and prune sliding groups.
+    /// Collect all dirty, not-yet-available native KV pool write arrays across
+    /// every KV group without clearing their `dirty` marks, so callers can
+    /// submit them asynchronously (or batch them with logits/draft-window evals)
+    /// while preserving full synchronization safety for any later host readback,
+    /// sliding-window prune, or pool resize.
+    pub(crate) fn collect_pending_pool_write_arrays(&self) -> Vec<MxArray> {
+        let Some(rt) = self.paged.as_ref() else {
+            return Vec::new();
+        };
+        let mut arrays = Vec::new();
+        for gid in 0..rt.coordinator.groups().len() {
+            if let Ok(adapter) = rt.coordinator.adapter(gid) {
+                arrays.extend(adapter.pending_pool_write_arrays_for_eval());
+            }
+        }
+        arrays
+    }
+
+    /// Collect dirty, not-yet-available native KV pool write arrays for Group 0
+    /// (Full attention) ONLY without clearing its `dirty` marks.
+    pub(crate) fn collect_full_pending_pool_write_arrays(&self) -> Vec<MxArray> {
+        let Some(rt) = self.paged.as_ref() else {
+            return Vec::new();
+        };
+        rt.coordinator
+            .full_adapter()
+            .pending_pool_write_arrays_for_eval()
+    }
+
+    /// Collect dirty, not-yet-available native KV pool write arrays for Group 1
+    /// (SWA) ONLY without clearing its `dirty` marks.
+    pub(crate) fn collect_sliding_pending_pool_write_arrays(&self) -> Vec<MxArray> {
+        let Some(rt) = self.paged.as_ref() else {
+            return Vec::new();
+        };
+        rt.coordinator
+            .sliding_adapter()
+            .map_or_else(Vec::new, |swa| swa.pending_pool_write_arrays_for_eval())
+    }
+
+    /// Clear `dirty` marks across every KV group after a batched `eval_arrays`
+    /// covering `collect_pending_pool_write_arrays()` has completed.
+    pub(crate) fn mark_all_pending_pool_writes_submitted(&mut self) {
+        let Some(rt) = self.paged.as_mut() else {
+            return;
+        };
+        let num_groups = rt.coordinator.groups().len();
+        for gid in 0..num_groups {
+            if let Ok(adapter) = rt.coordinator.adapter_mut(gid) {
+                adapter.mark_pending_pool_writes_submitted();
+            }
+        }
+    }
+
+    /// Clear `dirty` marks on Group 1 (SWA) after an `eval_arrays` covering
+    /// `collect_sliding_pending_pool_write_arrays()` has completed.
+    pub(crate) fn mark_sliding_pending_pool_writes_submitted(&mut self) {
+        let Some(rt) = self.paged.as_mut() else {
+            return;
+        };
+        if let Some(swa) = rt.coordinator.sliding_adapter_mut() {
+            swa.mark_pending_pool_writes_submitted();
+        }
+    }
+
+    /// Submit pending KV pool writes asynchronously on Metal/CUDA (leaving
+    /// `dirty = true` so any later host readback, prune, or pool grow waits
+    /// until GPU completion if still in flight).
+    pub(crate) fn submit_pending_pool_writes_async(&self, context: &str) -> Result<()> {
+        let arrays = self.collect_pending_pool_write_arrays();
+        if arrays.is_empty() {
+            return Ok(());
+        }
+        let refs: Vec<&MxArray> = arrays.iter().collect();
+        if crate::accelerator::supports_async_overlap() || crate::accelerator::cuda_ops_available()
+        {
+            MxArray::async_eval_arrays_with_context(&refs, context)
+        } else {
+            MxArray::eval_arrays_with_context(&refs, context)
+        }
+    }
+
+    /// Submit Group 0 (Full attention) pending KV pool writes asynchronously on
+    /// Metal/CUDA (leaving `dirty = true` for host-readback / grow safety).
+    pub(crate) fn submit_full_pending_pool_writes_async(&self, context: &str) -> Result<()> {
+        let arrays = self.collect_full_pending_pool_write_arrays();
+        if arrays.is_empty() {
+            return Ok(());
+        }
+        let refs: Vec<&MxArray> = arrays.iter().collect();
+        if crate::accelerator::supports_async_overlap() || crate::accelerator::cuda_ops_available()
+        {
+            MxArray::async_eval_arrays_with_context(&refs, context)
+        } else {
+            MxArray::eval_arrays_with_context(&refs, context)
+        }
+    }
+
+    /// Evaluate pending KV pool writes across ALL KV groups in ONE batched
+    /// `eval_arrays_with_context` call (instead of serial per-group drains) and
+    /// clear `dirty` marks across every group.
+    pub(crate) fn eval_pending_pool_writes_batched_all(&mut self, context: &str) -> Result<()> {
+        let arrays = self.collect_pending_pool_write_arrays();
+        if !arrays.is_empty() {
+            let refs: Vec<&MxArray> = arrays.iter().collect();
+            MxArray::eval_arrays_with_context(&refs, context)?;
+        }
+        self.mark_all_pending_pool_writes_submitted();
+        Ok(())
+    }
+
+    /// True when Group 1 (SWA) has at least one unpruned physical block strictly
+    /// before `basis_tokens.saturating_sub(sliding_window)` eligible for pruning.
+    ///
+    /// Runs in O(1) without scanning the full block table: SWA blocks are never
+    /// shared across slots except for the single adapter-owned `null_block`
+    /// written monotonically into retired prefix slots `[0..first_live_block)`.
+    pub(crate) fn has_prunable_sliding_blocks(&self, seq_id: SeqId, basis_tokens: u32) -> bool {
+        let Some(rt) = self.paged.as_ref() else {
+            return false;
+        };
+        let Some(swa) = rt.coordinator.sliding_adapter() else {
+            return false;
+        };
+        let sw = swa.sliding_window();
+        let bs = swa.block_size().max(1);
+        if sw == 0 || basis_tokens <= sw {
+            return false;
+        }
+        let first_live_block = basis_tokens.saturating_sub(sw) / bs;
+        if first_live_block == 0 {
+            return false;
+        }
+        let Some(table) = swa.block_table_for(seq_id) else {
+            return false;
+        };
+        let blocks = table.blocks();
+        let replace_count = (first_live_block as usize).min(blocks.len());
+        if replace_count == 0 {
+            return false;
+        }
+        if replace_count >= 2 {
+            // Two distinct logical slots in an SWA block table share a physical
+            // `block_id` iff both hold `null_block`, and pruning retires a
+            // contiguous prefix `[0..P)`.
+            blocks[0].block_id != blocks[replace_count - 1].block_id
+        } else {
+            // `BlockAllocator::allocated` + `table[0]` = 2 strong refs for a live
+            // unshared SWA block; `adapter.null_block` adds a 3rd ref for `null_block`.
+            Arc::strong_count(&blocks[0]) <= 2
+        }
+    }
+
+    /// True when Group 1 (SWA) currently has at least `needed_blocks` immediately
+    /// free blocks without needing a prune or pool extent grow.
+    pub(crate) fn swa_has_free_headroom(&self, needed_blocks: u32) -> bool {
+        let Some(rt) = self.paged.as_ref() else {
+            return false;
+        };
+        let Some(swa) = rt.coordinator.sliding_adapter() else {
+            return true;
+        };
+        swa.block_telemetry()
+            .ok()
+            .is_some_and(|tel| tel.free_blocks >= needed_blocks)
+    }
+
+    /// Evaluate pending pool writes ONLY for Group 1 (SWA), capture any legacy
+    /// sliding cold checkpoints, and prune expired Group 1 blocks — NEVER
+    /// forcing a blocking GPU drain on Group 0 (Full attention), which never
+    /// prunes SWA blocks.
+    pub(crate) fn settle_sliding_kv_only(
+        &mut self,
+        seq_id: SeqId,
+        settle: MusePagedSettle,
+    ) -> Result<()> {
+        {
+            let coordinator = &mut self
+                .paged
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Muse-Glimmer paged runtime is unavailable"))?
+                .coordinator;
+            if let Some(swa) = coordinator.sliding_adapter_mut() {
+                swa.eval_pending_pool_writes().map_err(Error::from_reason)?;
+            }
+        }
+        let committed_tokens = match settle {
+            MusePagedSettle::Cursor => None,
+            MusePagedSettle::Committed(tokens) => Some(tokens),
+        };
+        self.remember_sliding_cold_checkpoints_at_frontier(seq_id, committed_tokens)?;
+        let coordinator = &mut self
+            .paged
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("Muse-Glimmer paged runtime is unavailable"))?
+            .coordinator;
+        match committed_tokens {
+            None => coordinator.prune_sliding_all(seq_id),
+            Some(committed) => coordinator.prune_sliding_all_committed(seq_id, committed),
+        }
+        .map(|_| ())
+        .map_err(Error::from_reason)
+    }
+
+    /// Evaluate pending pool writes (in ONE batched GPU eval across all KV groups),
+    /// capture cold checkpoints / rungs, and prune sliding groups.
     pub(crate) fn settle_paged_kv_step(
         &mut self,
         seq_id: SeqId,
         settle: MusePagedSettle,
     ) -> Result<()> {
-        self.paged
-            .as_mut()
-            .ok_or_else(|| Error::from_reason("Muse-Glimmer paged runtime is unavailable"))?
-            .coordinator
-            .eval_pending_pool_writes_all()
-            .map_err(Error::from_reason)?;
+        if self.paged.is_none() {
+            return Err(Error::from_reason(
+                "Muse-Glimmer paged runtime is unavailable",
+            ));
+        }
+        self.eval_pending_pool_writes_batched_all("muse_settle_paged_kv_step")?;
         let committed_tokens = match settle {
             MusePagedSettle::Cursor => None,
             MusePagedSettle::Committed(tokens) => Some(tokens),
@@ -2124,15 +2534,27 @@ impl MuseGlimmerInner {
             .record_tokens_all(self.active_paged_seq, tokens)
             .map_err(Error::from_reason)?;
         let ids = MxArray::from_uint32(tokens, &[1, tokens.len() as i64])?;
+        let end_pos = first_logical_position.saturating_add(tokens.len() as u32);
+        let async_no_drain = !compute_logits
+            && self
+                .paged
+                .as_ref()
+                .is_some_and(MusePagedRuntime::uses_state_disk)
+            && (crate::accelerator::supports_async_overlap()
+                || crate::accelerator::cuda_ops_available())
+            && !self.has_prunable_sliding_blocks(self.active_paged_seq, end_pos);
         let normed = self.run_paged_layer_loop_normed(
             &ids,
             tokens.len() as u32,
             first_logical_position,
             true,
-            Some(MusePagedSettle::Cursor),
+            (!async_no_drain).then_some(MusePagedSettle::Cursor),
             tap.as_deref_mut(),
             compute_logits.then_some(true),
         )?;
+        if async_no_drain {
+            self.submit_pending_pool_writes_async("muse_paged_prefill_slice_async")?;
+        }
         match normed {
             Some(n) => self
                 .project_logits_from_normed(&n)?
@@ -2184,7 +2606,9 @@ impl MuseGlimmerInner {
         let ids = MxArray::from_uint32(&[token], &[1, 1])?;
         let normed = self
             .run_paged_layer_loop_normed(&ids, 1, position, false, None, None, Some(false))?
-            .ok_or_else(|| Error::from_reason("Muse-Glimmer paged greedy decode produced no hidden"))?;
+            .ok_or_else(|| {
+                Error::from_reason("Muse-Glimmer paged greedy decode produced no hidden")
+            })?;
         self.project_logits_greedy_argmax(&normed)
     }
 
@@ -2407,7 +2831,35 @@ impl MuseGlimmerInner {
     }
 }
 
-fn validate_paged_tap_layer_ids(tap: Option<&DsparkTap<'_>>, num_layers: usize) -> Result<()> {
+/// Non-blocking periodic layer flush for paged prefill on Metal and CUDA
+/// (eliminates blocking GPU drains + allocator trims mid-chunk), keeping the
+/// synchronous fallback only off-Metal/off-CUDA.
+#[inline]
+pub(crate) fn maybe_submit_muse_prefill_layer(
+    layer_idx: usize,
+    num_layers: usize,
+    arrays: &[&MxArray],
+) -> Result<()> {
+    if layer_idx + 1 >= num_layers {
+        return Ok(());
+    }
+    let interval = crate::array::paged_prefill_eval_interval();
+    if interval <= 0 || !(layer_idx + 1).is_multiple_of(interval as usize) {
+        return Ok(());
+    }
+    if crate::accelerator::supports_async_overlap() || crate::accelerator::cuda_ops_available() {
+        MxArray::async_eval_arrays_with_context(arrays, "muse_paged_prefill_layer_flush")?;
+    } else {
+        MxArray::eval_arrays_with_context(arrays, "muse_paged_prefill_layer_flush")?;
+        crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_paged_tap_layer_ids(
+    tap: Option<&DsparkTap<'_>>,
+    num_layers: usize,
+) -> Result<()> {
     let Some(t) = tap else {
         return Ok(());
     };
@@ -2716,6 +3168,7 @@ impl PagedBackend for MuseGlimmerInner {
             suffix_len: plan.len().saturating_sub(cached as usize),
             cache_salt,
             reuse_cache,
+            match_source: if cached > 0 { "warm_live" } else { "none" },
         })
     }
 
@@ -2756,6 +3209,17 @@ impl PagedBackend for MuseGlimmerInner {
             in_flight_lazy_step: false,
             pending_cache_error: None,
         }))
+    }
+
+    fn admit_paged_speculative_decode(&mut self, _params: &ChatParams) -> Result<bool> {
+        if self.dflash2.is_some() {
+            // DFlash2 runs on the scheduled multi-lane path; if an ownerless or
+            // forced-barrier turn ever reaches `run_paged_turn`, degrade cleanly
+            // to paged autoregressive decode instead of failing with
+            // `paged_speculative_core_missing()`.
+            return Ok(false);
+        }
+        crate::engine::backend::paged_speculative_core_missing()
     }
 
     fn finalize_paged_turn(&mut self, reuse_cache: bool, cache_salt: u64) {
@@ -2801,13 +3265,11 @@ impl PagedBackend for MuseGlimmerInner {
                                 now,
                             },
                         );
-                    } else if !reuse_cache
-                        && let Err(error) = self.release_paged_request(seq_id)
-                    {
+                    } else if !reuse_cache && let Err(error) = self.release_paged_request(seq_id) {
                         tracing::warn!("Muse-Glimmer paged release failed: {error}");
                     }
                     if let Some(paged) = self.paged.as_mut() {
-                        paged.seq_prefix_breakpoints.remove(&seq_id);
+                        paged.seq_extra_capture_boundaries.remove(&seq_id);
                         paged.state_store.end_seq_use(seq_id);
                         paged.state_store.clear_seq_checkpoint(seq_id);
                     }
@@ -2852,7 +3314,7 @@ impl PagedBackend for MuseGlimmerInner {
                 tracing::warn!("Muse-Glimmer paged release after cold capture failed: {error}");
             }
             if let Some(paged) = self.paged.as_mut() {
-                paged.seq_prefix_breakpoints.remove(&seq_id);
+                paged.seq_extra_capture_boundaries.remove(&seq_id);
             }
         }
         if let Err(error) = result {
@@ -2967,6 +3429,16 @@ impl ChatBackend for MuseGlimmerInner {
         self.turn_cancel = flag;
     }
 
+    fn wired_limit_bytes(&self) -> Option<usize> {
+        if self.wired.is_some() {
+            // `WiredResidency` owns the wired memory lease for the model's life.
+            None
+        } else {
+            let max_ws = crate::stream::WiredLimitContext::get_max_working_set_size();
+            (max_ws > 0).then_some(max_ws)
+        }
+    }
+
     fn session_eos_id(&self, tok: &Qwen3Tokenizer) -> Result<u32> {
         tok.token_to_id("<|eot|>".to_string()).ok_or_else(|| {
             Error::from_reason("Muse-Glimmer tokenizer is missing the <|eot|> stop token")
@@ -2982,11 +3454,8 @@ impl ChatBackend for MuseGlimmerInner {
         crate::engine::params::apply_generation_defaults(&mut merged, &self.gen_defaults);
         let mut params = crate::engine::extract_chat_params(&merged);
         if let Some(block_size) = self.active_draft_block_size() {
-            let (depth, adaptive) = resolve_dflash_schedule(
-                config.mtp_depth,
-                config.mtp_adaptive_depth,
-                block_size,
-            );
+            let (depth, adaptive) =
+                resolve_dflash_schedule(config.mtp_depth, config.mtp_adaptive_depth, block_size);
             params.mtp_depth = depth;
             params.mtp_adaptive_depth = adaptive;
         }
@@ -3007,10 +3476,15 @@ impl ChatBackend for MuseGlimmerInner {
 
     fn reset_caches(&mut self, scope: ResetScope) -> Result<()> {
         if scope == ResetScope::Command {
+            let active_runs: Vec<SeqId> = self.prefill_runs.keys().copied().collect();
+            for seq_id in active_runs {
+                self.abort_prefill_run(seq_id);
+            }
             self.clear_scheduled_dflash()?;
             self.sliding_cold_checkpoints.clear();
             self.dflash2_turn_contexts.clear();
         } else {
+            self.abort_prefill_run(self.active_paged_seq);
             self.scheduled_dflash_states.remove(&self.active_paged_seq);
             self.sliding_cold_checkpoints.remove(&self.active_paged_seq);
             self.dflash2_turn_contexts.remove(&self.active_paged_seq);
@@ -3026,7 +3500,7 @@ impl ChatBackend for MuseGlimmerInner {
                 paged.restored_draft_windows.clear();
                 paged.seq_reuse_cache.clear();
                 paged.seq_cache_salt.clear();
-                paged.seq_prefix_breakpoints.clear();
+                paged.seq_extra_capture_boundaries.clear();
                 paged.active_scheduled_seqs.clear();
                 paged.state_store.clear_ram_and_checkpoints();
                 paged.state_store.sync_marks(&paged.coordinator);
@@ -3035,7 +3509,9 @@ impl ChatBackend for MuseGlimmerInner {
                     .release_all_and_purge()
                     .map_err(Error::from_reason)?;
             } else {
-                paged.seq_prefix_breakpoints.remove(&self.active_paged_seq);
+                paged
+                    .seq_extra_capture_boundaries
+                    .remove(&self.active_paged_seq);
                 paged.invalidate_draft_window(self.active_paged_seq);
             }
         }
@@ -3148,8 +3624,8 @@ impl ChatBackend for MuseGlimmerInner {
 
     fn execution_plan(&self) -> ExecutionPlan {
         let paged_available = self.paged.is_some() && !self.active_flat_session;
-        let speculative_available = (self.dflash2.is_some() && self.paged.is_some())
-            || self.dflash.is_some();
+        let speculative_available =
+            (self.dflash2.is_some() && self.paged.is_some()) || self.dflash.is_some();
         ExecutionPlan {
             media: MediaPlan::NONE,
             paged_attention: paged_available.then_some(PagedAttentionPlan {
@@ -3199,17 +3675,13 @@ pub struct MuseGlimmerModel {
     pub(crate) context_limits: MuseGlimmerContextLimits,
     pub(crate) state_tier: TierHandle,
     pub(crate) warmup: Option<crate::engine::warmup::WarmupReport>,
-    pub(crate) cache_limit_guards:
-        Mutex<Option<(CacheLimitGuard, Option<PoolCacheLimitGuard>)>>,
+    pub(crate) cache_limit_guards: Mutex<Option<(CacheLimitGuard, Option<PoolCacheLimitGuard>)>>,
 }
 
 #[napi]
 impl MuseGlimmerModel {
     #[napi]
-    pub async fn load(
-        model_path: String,
-        options: Option<MuseGlimmerLoadOptions>,
-    ) -> Result<Self> {
+    pub async fn load(model_path: String, options: Option<MuseGlimmerLoadOptions>) -> Result<Self> {
         let progress = crate::engine::load_progress::begin(&model_path);
         super::persistence::load_with_thread_and_options(
             &model_path,
@@ -3241,6 +3713,12 @@ impl MuseGlimmerModel {
     #[napi(ts_return_type = "'persistent' | 'temp' | 'off'")]
     pub fn state_tier_mode(&self) -> String {
         self.state_tier.mode().to_string()
+    }
+
+    /// Snapshot the SSD StateDisk / cold-tier counters (`ColdCacheStats`).
+    #[napi]
+    pub fn cold_cache_stats(&self) -> crate::cold_tier::ColdCacheStatsJs {
+        self.state_tier.cold_cache_stats()
     }
 
     #[napi]
@@ -3349,6 +3827,10 @@ impl MuseGlimmerInner {
         self.dflash2 = Some(draft);
     }
 
+    pub fn set_wired_for_test(&mut self, wired: Option<Arc<WiredResidency>>) {
+        self.wired = wired;
+    }
+
     pub fn seed_draft_window_maps_for_test(&mut self, seq_id: SeqId, boundary: u32) -> Result<()> {
         let width = (self.config.text_config.hidden_size as u32)
             .max(64)
@@ -3359,8 +3841,10 @@ impl MuseGlimmerInner {
         let snap = win.detach_snapshot()?;
         if let Some(rt) = self.paged.as_mut() {
             rt.draft_windows.insert(seq_id, win);
-            rt.block_boundary_draft_window
-                .insert(seq_id, (boundary, BoundaryDraftWindow::from_device(boundary, snap)));
+            rt.block_boundary_draft_window.insert(
+                seq_id,
+                (boundary, BoundaryDraftWindow::from_device(boundary, snap)),
+            );
             rt.seq_reuse_cache.insert(seq_id, true);
             rt.seq_cache_salt.insert(seq_id, 42);
             let mut win2 = DraftContextWindow::new(width, slots)?;
@@ -3443,7 +3927,11 @@ impl MuseGlimmerInner {
         self.run_paged_decode_step_for(seq_id, token_id)
     }
 
-    pub fn paged_decode_greedy_for_test(&mut self, seq_id: SeqId, token_id: u32) -> Result<MxArray> {
+    pub fn paged_decode_greedy_for_test(
+        &mut self,
+        seq_id: SeqId,
+        token_id: u32,
+    ) -> Result<MxArray> {
         self.run_paged_decode_step_greedy_for(seq_id, token_id)
     }
 
@@ -3514,9 +4002,9 @@ impl MuseGlimmerInner {
     }
 
     pub fn resolved_int8_query_from_for_test(&self, activations: Activations) -> Option<u32> {
-        self.paged
-            .as_ref()
-            .and_then(|rt| super::state_disk::resolved_int8_query_from(&rt.coordinator, activations))
+        self.paged.as_ref().and_then(|rt| {
+            super::state_disk::resolved_int8_query_from(&rt.coordinator, activations)
+        })
     }
 
     pub fn set_activations_for_test(&mut self, activations: Activations) {
@@ -3562,7 +4050,10 @@ impl MuseGlimmerInner {
         self.paged
             .as_ref()
             .and_then(|rt| rt.state_store.disk.as_ref())
-            .map_or(0, super::state_disk::MuseStateDisk::completed_blob_read_count)
+            .map_or(
+                0,
+                super::state_disk::MuseStateDisk::completed_blob_read_count,
+            )
     }
 
     pub fn poll_state_disk_offload_for_test(&mut self) -> bool {
@@ -3681,9 +4172,90 @@ impl MuseGlimmerInner {
     pub fn seq_prefix_breakpoints_for_test(&self, seq_id: SeqId) -> Vec<u32> {
         self.paged
             .as_ref()
-            .and_then(|rt| rt.seq_prefix_breakpoints.get(&seq_id))
+            .and_then(|rt| rt.seq_extra_capture_boundaries.get(&seq_id))
             .map(|set| set.iter().copied().collect())
             .unwrap_or_default()
+    }
+
+    pub fn seq_extra_capture_boundaries_for_test(&self, seq_id: SeqId) -> (Vec<u32>, Vec<u32>) {
+        self.paged
+            .as_ref()
+            .and_then(|rt| rt.seq_extra_capture_boundaries.get(&seq_id))
+            .map(|set| {
+                (
+                    set.structural.iter().copied().collect(),
+                    set.shared.iter().copied().collect(),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn has_active_prefill_run_for_test(&self, seq_id: SeqId) -> bool {
+        self.prefill_runs.contains_key(&seq_id)
+    }
+
+    pub fn state_tier_cold_cache_stats_for_test(&self) -> crate::cold_tier::ColdCacheStatsJs {
+        let tier = self
+            .paged
+            .as_ref()
+            .and_then(|rt| rt.state_store.disk.as_ref())
+            .map(|disk| &disk.tier);
+        crate::disk_tier::TierHandle::of(tier).cold_cache_stats()
+    }
+
+    pub fn draft_window_bounds_for_test(&self, seq_id: SeqId) -> Option<(u32, u32)> {
+        self.paged
+            .as_ref()
+            .and_then(|rt| rt.draft_windows.get(&seq_id))
+            .map(|w| (w.begin(), w.end()))
+    }
+
+    pub fn block_boundary_draft_window_bounds_for_test(
+        &self,
+        seq_id: SeqId,
+    ) -> Option<(u32, u32, u32)> {
+        self.paged
+            .as_ref()
+            .and_then(|rt| rt.block_boundary_draft_window.get(&seq_id))
+            .map(|(b, w)| {
+                let (begin, end) = match &w.payload {
+                    super::state_disk::DraftWindowPayload::Device(dw) => (dw.begin(), dw.end()),
+                    super::state_disk::DraftWindowPayload::Packed(dw) => (dw.begin, dw.end),
+                };
+                (*b, begin, end)
+            })
+    }
+
+    pub fn state_store_entry_has_draft_window_for_test(&self, depth: usize) -> Option<bool> {
+        self.paged.as_ref().and_then(|rt| {
+            rt.state_store
+                .store
+                .entries()
+                .find(|e| e.depth() == depth)
+                .map(|e| e.ram().is_some_and(|a| a.draft_window.is_some()))
+        })
+    }
+
+    pub fn fold_output_multiplier_for_test(&mut self) -> Result<bool> {
+        self.fold_output_multiplier_into_final_norm()
+    }
+
+    pub fn output_multiplier_folded_for_test(&self) -> bool {
+        self.output_multiplier_folded
+    }
+
+    pub fn set_output_multiplier_for_test(&mut self, mult: f32) {
+        self.config.text_config.output_multiplier = mult;
+    }
+
+    pub fn final_norm_weight_dtype_for_test(&self) -> Result<DType> {
+        self.final_norm.weight().dtype()
+    }
+
+    pub fn set_prefill_chunk_size_for_test(&mut self, chunk_size: usize) {
+        if let Some(rt) = self.paged.as_mut() {
+            rt.prefill_chunk_size = chunk_size.max(1);
+        }
     }
 }
 
@@ -3741,7 +4313,8 @@ mod spec_paged_settle_tests_inner {
                   "pos_emb_height":32,"pos_emb_width":32,
                   "layer_norm_eps":1e-5}}}}"#
         );
-        MuseGlimmerConfig::from_json_str(&json).expect("tiny paged Muse-Glimmer config must validate")
+        MuseGlimmerConfig::from_json_str(&json)
+            .expect("tiny paged Muse-Glimmer config must validate")
     }
 
     fn tiny_paged_config() -> MuseGlimmerConfig {
@@ -3875,12 +4448,14 @@ mod spec_paged_settle_tests_inner {
             disk_options: DiskTierOptions::default(),
             weight_bytes_cached: 0,
             row_exact_decode_projections: false,
+            output_multiplier_folded: false,
             decode_tuning: crate::engine::decode_tuning::DecodeTuning::default(),
             decode_timing: None,
             active_paged_seq: 0,
             active_flat_session: false,
             sliding_cold_checkpoints: HashMap::new(),
             commit_flushed_dflash_seqs: HashSet::new(),
+            prefill_runs: HashMap::new(),
         })
     }
 }

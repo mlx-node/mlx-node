@@ -13,8 +13,10 @@
 #include "mlx/ops.h"
 #include "mlx/transforms_impl.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <numeric>
 #include <sstream>
@@ -359,10 +361,11 @@ void validate_tiled_layout(std::string_view tag, const array &w, int bits,
   }
   int N = w.shape(0);
   int K = w.shape(1) * 32 / bits;
-  if (N % kTileRows != 0 || K % 256 != 0) {
+  if (N <= 0 || K <= 0 || N % kTileRows != 0 || K % 256 != 0) {
     std::ostringstream msg;
-    msg << "[" << tag << "] The " << kTiledSuffix << " layout needs N % "
-        << kTileRows << " == 0 and K % 256 == 0 but w.shape() == " << w.shape()
+    msg << "[" << tag << "] The " << kTiledSuffix
+        << " layout needs N > 0, K > 0, N % " << kTileRows
+        << " == 0 and K % 256 == 0 but w.shape() == " << w.shape()
         << " expands to N=" << N << ", K=" << K << ".";
     throw std::invalid_argument(msg.str());
   }
@@ -376,16 +379,50 @@ array quantized_matmul(const array &x, const array &w, const array &scales,
                        Mode mode_, StreamOrDevice s, Layout layout,
                        bool lane_tiers) {
   const Mode mode = resolve_mode(mode_, bits_);
-  validate_mode_with_type("quantized_matmul", mode, scales, biases,
-                          std::nullopt);
+  const bool q4k_u =
+      biases.has_value() && is_q4k_uniform(mode, layout, *biases);
   auto [group_size, bits] =
       params_from_mode("quantized_matmul", mode, group_size_, bits_);
-  auto [w_inner, w_outer] =
-      extract_matmul_dims("quantized_matmul", x, w, scales, *biases, transpose,
-                          group_size, bits, mode);
-  (void)w_inner;
-  if (layout == Layout::Tiled64) {
+  int w_outer = 0;
+  if (q4k_u) {
+    if (w.dtype() != uint32 || w.ndim() != 2 || !transpose) {
+      throw std::invalid_argument(
+          "[quantized_matmul] Uniform q4k@t64 requires a 2-D uint32 weight "
+          "with transpose=true.");
+    }
     validate_tiled_layout("quantized_matmul", w, bits, transpose);
+    const int N = w.shape(0);
+    const int K = w.shape(1) * 32 / bits;
+    if (scales.dtype() != uint8 ||
+        !((scales.ndim() == 1 && scales.shape(0) == 1) ||
+          (scales.ndim() == 2 && scales.shape(0) == N &&
+           scales.shape(1) == K / 16))) {
+      throw std::invalid_argument(
+          "[quantized_matmul] Uniform q4k@t64 requires uint8 sentinel [1] or "
+          "[N, K/16] scales.");
+    }
+    if (biases->ndim() != 2 || biases->shape(0) != N ||
+        biases->shape(1) != K / 128) {
+      throw std::invalid_argument(
+          "[quantized_matmul] Uniform q4k@t64 requires float32 [N, K/128] "
+          "biases.");
+    }
+    if (x.ndim() < 1 || x.shape(-1) != K) {
+      std::ostringstream msg;
+      msg << "[quantized_matmul] Last dimension of first input with shape "
+          << x.shape() << " does not match uniform q4k@t64 K=" << K << ".";
+      throw std::invalid_argument(msg.str());
+    }
+    w_outer = N;
+  } else {
+    validate_mode_with_type("quantized_matmul", mode, scales, biases,
+                            std::nullopt);
+    auto dims = extract_matmul_dims("quantized_matmul", x, w, scales, *biases,
+                                    transpose, group_size, bits, mode);
+    w_outer = dims.second;
+    if (layout == Layout::Tiled64) {
+      validate_tiled_layout("quantized_matmul", w, bits, transpose);
+    }
   }
   auto dtype = x.dtype();
   if (!issubdtype(dtype, floating)) {
@@ -626,6 +663,90 @@ bool KQuantMatmulInt8::is_equivalent(const Primitive &other) const {
 std::vector<Shape>
 KQuantMatmulInt8::output_shapes(const std::vector<array> &) {
   return {out_shape_};
+}
+
+bool KQuantMatmulQ4KF32::is_equivalent(const Primitive &other) const {
+  return typeid(*this) == typeid(other);
+}
+
+std::vector<Shape>
+KQuantMatmulQ4KF32::output_shapes(const std::vector<array> &inputs) {
+  if (inputs.size() < 2 || inputs[0].ndim() < 1 || inputs[1].ndim() != 2) {
+    throw std::invalid_argument(
+        "[quantized_matmul_q4k_f32] Invalid operand ranks.");
+  }
+  const int64_t K = inputs[0].shape(-1);
+  const int64_t N = inputs[1].shape(0);
+  const int64_t w_cols = inputs[1].shape(1);
+  if (K <= 0 || K % 256 != 0 || N <= 0 || N % kTileRows != 0 || w_cols <= 0 ||
+      K != w_cols * 8 || inputs[0].size() % static_cast<size_t>(K) != 0) {
+    throw std::invalid_argument(
+        "[quantized_matmul_q4k_f32] Invalid operand dimensions.");
+  }
+  const int64_t M =
+      static_cast<int64_t>(inputs[0].size() / static_cast<size_t>(K));
+  if (M < 1 || M > 32) {
+    throw std::invalid_argument(
+        "[quantized_matmul_q4k_f32] Row count out of supported range [1, 32].");
+  }
+  auto out_shape = inputs[0].shape();
+  out_shape.back() = static_cast<ShapeElem>(N);
+  return {std::move(out_shape)};
+}
+
+bool KQuantMatmulQ4KArgmax::is_equivalent(const Primitive &other) const {
+  if (typeid(*this) != typeid(other)) {
+    return false;
+  }
+  const auto &o = static_cast<const KQuantMatmulQ4KArgmax &>(other);
+  uint32_t lhs_bits = 0;
+  uint32_t rhs_bits = 0;
+  std::memcpy(&lhs_bits, &softcap_, sizeof(lhs_bits));
+  std::memcpy(&rhs_bits, &o.softcap_, sizeof(rhs_bits));
+  return lhs_bits == rhs_bits;
+}
+
+std::vector<Shape>
+KQuantMatmulQ4KArgmax::output_shapes(const std::vector<array> &inputs) {
+  if (inputs.size() < 2) {
+    throw std::invalid_argument(
+        "[kquant_matmul_q4k_argmax] Expected at least 2 inputs.");
+  }
+  const auto &x = inputs[0];
+  const auto &w = inputs[1];
+  if (x.ndim() < 1 || w.ndim() != 2) {
+    throw std::invalid_argument(
+        "[kquant_matmul_q4k_argmax] Requires x.ndim() >= 1 and 2-D weight.");
+  }
+  const int K = x.shape(-1);
+  const int N = w.shape(0);
+  if (K <= 0 || K % 256 != 0 || N <= 0 || N % kTileRows != 0 ||
+      static_cast<int64_t>(K) != static_cast<int64_t>(w.shape(1)) * 8 ||
+      x.size() % static_cast<size_t>(K) != 0) {
+    throw std::invalid_argument(
+        "[kquant_matmul_q4k_argmax] Invalid input dimensions for Q4_K argmax.");
+  }
+  const int64_t M64 = static_cast<int64_t>(x.size() / static_cast<size_t>(K));
+  if (M64 < 3 || M64 > 32) {
+    throw std::invalid_argument(
+        "[kquant_matmul_q4k_argmax] Q4_K argmax requires 3 <= M <= 32.");
+  }
+  return {Shape{static_cast<int>(M64)}};
+}
+
+bool KQuantMatmulInt8SwigluI8Out::is_equivalent(const Primitive &other) const {
+  if (typeid(*this) != typeid(other)) {
+    return false;
+  }
+  const auto &o = static_cast<const KQuantMatmulInt8SwigluI8Out &>(other);
+  return mode_ == o.mode_ && M_ == o.M_ && N_ == o.N_;
+}
+
+std::vector<Shape>
+KQuantMatmulInt8SwigluI8Out::output_shapes(const std::vector<array> &) {
+  const int M_pad = ((M_ + 31) / 32) * 32;
+  const int U_pad = (((N_ / 32) + 15) / 16) * 16;
+  return {Shape{M_pad, N_}, Shape{N_ / 64, M_pad}, Shape{M_pad, U_pad}};
 }
 
 bool KQuantGatherQMM::is_equivalent(const Primitive &other) const {
@@ -1153,12 +1274,60 @@ void kq_qmm_dispatch_mode(T *result, const T *x, const uint32_t *w,
 }
 
 template <typename T>
+void kq_qmm_t_tiled_q4k_uniform(T *result, const T *x, const uint32_t *w,
+                                const float *uniform_biases, int M, int N,
+                                int K) {
+  const size_t units = size_t(K) / 32;
+  const size_t nsb = size_t(K) / 256;
+  const uint8_t *wb = reinterpret_cast<const uint8_t *>(w);
+  for (int m = 0; m < M; ++m) {
+    for (int n = 0; n < N; ++n) {
+      const size_t tile = size_t(n) / kTileRows;
+      const size_t r = size_t(n) % kTileRows;
+      const uint8_t *wtile = wb + (tile * units * kTileRows + r) * 16;
+      const float *btile = uniform_biases + (tile * nsb * kTileRows + r) * 2;
+      const T *x_local = x;
+      float sum = 0.0f;
+      for (size_t g = 0; g < units; ++g) {
+        const float *sm = btile + (g / 8) * kTileRows * 2;
+        const float scale = sm[0];
+        const float bias = sm[1];
+        const uint8_t *w_local = wtile + g * kTileRows * 16;
+        for (int b = 0; b < 16; ++b) {
+          const uint8_t byte = w_local[b];
+          sum += static_cast<float>(*x_local++) *
+                 (scale * static_cast<float>(byte & 0x0Fu) + bias);
+          sum += static_cast<float>(*x_local++) *
+                 (scale * static_cast<float>(byte >> 4u) + bias);
+        }
+      }
+      *result++ = static_cast<T>(sum);
+    }
+    x += K;
+  }
+}
+
+template <typename T>
 void kq_qmm_dispatch_typed(array &out, const array &x, const array &w,
                            const array &scales, const array &biases, Mode mode,
                            bool transposed_w, Layout layout) {
+  if (out.size() == 0) {
+    return;
+  }
   int K = x.shape(-1);
+  if (K <= 0) {
+    std::fill_n(out.data<T>(), out.size(), static_cast<T>(0.0f));
+    return;
+  }
   int M = x.ndim() > 1 ? x.shape(-2) : 1;
   int N = out.shape(-1);
+  if (is_q4k_uniform(mode, layout, biases)) {
+    const int total_m = static_cast<int>(x.size() / K);
+    kq_qmm_t_tiled_q4k_uniform<T>(out.data<T>(), x.data<T>(),
+                                  w.data<uint32_t>(), biases.data<float>(),
+                                  total_m, N, K);
+    return;
+  }
   int w_els = w.ndim() > 2 ? w.shape(-1) * w.shape(-2) : 0;
   int s_els = w.ndim() > 2 ? scales.shape(-1) * scales.shape(-2) : 0;
   int b_els = w.ndim() > 2 ? biases.shape(-1) * biases.shape(-2) : 0;
@@ -1445,6 +1614,25 @@ void KQuantMatmulInt8::eval_cpu(const std::vector<array> &, array &) {
       "[kquant_matmul_int8] INT8 prefill matmul runs on the Metal GPU only.");
 }
 
+void KQuantMatmulQ4KF32::eval_cpu(const std::vector<array> &, array &) {
+  throw std::runtime_error(
+      "[kquant_matmul_q4k_f32] Q4_K FP32 matrix matmul runs on the Metal GPU "
+      "only.");
+}
+
+void KQuantMatmulQ4KArgmax::eval_cpu(const std::vector<array> &, array &) {
+  throw std::runtime_error(
+      "[kquant_matmul_q4k_argmax] Q4_K argmax matrix matmul runs on the Metal "
+      "GPU only.");
+}
+
+void KQuantMatmulInt8SwigluI8Out::eval_cpu(const std::vector<array> &,
+                                           std::vector<array> &) {
+  throw std::runtime_error(
+      "[kquant_matmul_int8_swiglu_i8out] Fused SwiGLU INT8 emission runs on "
+      "the Metal GPU only.");
+}
+
 void KQuantGatherQMM::eval_cpu(const std::vector<array> &inputs, array &out) {
   validate_cpu_config("gather_qmm", mode_, inputs[0].dtype(), bits_,
                       group_size_);
@@ -1684,6 +1872,120 @@ int mlx_kquant_matmul_int8(mlx_array *xq, mlx_array *x_sa, mlx_array *x_ysum,
     return 1;
   } catch (const std::exception &e) {
     std::fprintf(stderr, "mlx_kquant_matmul_int8: %s\n", e.what());
+    return -1;
+  }
+}
+
+bool mlx_kquant_q4k_matrix_nax_supported() {
+  try {
+    return mlx::core::kquant::q4k_matrix_nax_supported();
+  } catch (const std::exception &) {
+    return false;
+  }
+}
+
+int mlx_kquant_matmul_q4k_f32(mlx_array *x, mlx_array *w, mlx_array *scales,
+                              mlx_array *biases, mlx_array **output) {
+  using namespace mlx::core;
+  if (output) {
+    *output = nullptr;
+  }
+  try {
+    if (!x || !w || !scales || !biases || !output) {
+      return -1;
+    }
+    auto result = kquant::quantized_matmul_q4k_f32(
+        *reinterpret_cast<array *>(x), *reinterpret_cast<array *>(w),
+        *reinterpret_cast<array *>(scales), *reinterpret_cast<array *>(biases));
+    if (!result) {
+      return 0;
+    }
+    *output = reinterpret_cast<mlx_array *>(new array(std::move(*result)));
+    return 1;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "mlx_kquant_matmul_q4k_f32: %s\n", e.what());
+    return -1;
+  }
+}
+
+int mlx_kquant_matmul_q4k_argmax(mlx_array *x, mlx_array *w, mlx_array *scales,
+                                 mlx_array *biases, float softcap,
+                                 mlx_array **out_ids) {
+  using namespace mlx::core;
+  if (out_ids) {
+    *out_ids = nullptr;
+  }
+  try {
+    if (!x || !w || !scales || !biases || !out_ids) {
+      return -1;
+    }
+    auto result = kquant::quantized_matmul_q4k_argmax(
+        *reinterpret_cast<array *>(x), *reinterpret_cast<array *>(w),
+        *reinterpret_cast<array *>(scales), *reinterpret_cast<array *>(biases),
+        softcap);
+    if (!result) {
+      return 0;
+    }
+    *out_ids = reinterpret_cast<mlx_array *>(new array(std::move(*result)));
+    return 1;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "mlx_kquant_matmul_q4k_argmax: %s\n", e.what());
+    return -1;
+  }
+}
+
+int mlx_kquant_matmul_int8_swiglu_i8out(
+    mlx_array *xq, mlx_array *x_sa, mlx_array *x_ysum, mlx_array *w,
+    mlx_array *scales, mlx_array *biases, mlx_array *aux,
+    const int64_t *orig_shape, size_t orig_ndim, const char *mode,
+    mlx_array **out_xq, mlx_array **out_x_sa, mlx_array **out_x_ysum) {
+  using namespace mlx::core;
+  if (out_xq) {
+    *out_xq = nullptr;
+  }
+  if (out_x_sa) {
+    *out_x_sa = nullptr;
+  }
+  if (out_x_ysum) {
+    *out_x_ysum = nullptr;
+  }
+  try {
+    if (!xq || !x_sa || !x_ysum || !w || !scales || !biases || !aux ||
+        !orig_shape || orig_ndim == 0 || !mode || !out_xq || !out_x_sa ||
+        !out_x_ysum) {
+      return -1;
+    }
+    auto parsed = kquant::parse_mode_layout(mode);
+    if (!parsed || parsed->layout != kquant::Layout::Tiled64 ||
+        parsed->mode != kquant::Mode::Q4K) {
+      return 0;
+    }
+    Shape shape;
+    shape.reserve(orig_ndim);
+    for (size_t i = 0; i < orig_ndim; ++i) {
+      if (orig_shape[i] <= 0 ||
+          orig_shape[i] > std::numeric_limits<int>::max()) {
+        return -1;
+      }
+      shape.push_back(static_cast<int>(orig_shape[i]));
+    }
+    auto result = kquant::quantized_matmul_int8_swiglu_i8out(
+        *reinterpret_cast<array *>(xq), *reinterpret_cast<array *>(x_sa),
+        *reinterpret_cast<array *>(x_ysum), *reinterpret_cast<array *>(w),
+        *reinterpret_cast<array *>(scales), *reinterpret_cast<array *>(biases),
+        *reinterpret_cast<array *>(aux), shape, parsed->mode);
+    if (!result) {
+      return 0;
+    }
+    auto xq_ptr = std::make_unique<array>(std::move(std::get<0>(*result)));
+    auto x_sa_ptr = std::make_unique<array>(std::move(std::get<1>(*result)));
+    auto x_ysum_ptr = std::make_unique<array>(std::move(std::get<2>(*result)));
+    *out_xq = reinterpret_cast<mlx_array *>(xq_ptr.release());
+    *out_x_sa = reinterpret_cast<mlx_array *>(x_sa_ptr.release());
+    *out_x_ysum = reinterpret_cast<mlx_array *>(x_ysum_ptr.release());
+    return 1;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "mlx_kquant_matmul_int8_swiglu_i8out: %s\n", e.what());
     return -1;
   }
 }

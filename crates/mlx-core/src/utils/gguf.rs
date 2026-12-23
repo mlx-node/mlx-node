@@ -6355,9 +6355,7 @@ pub(super) fn is_muse_dflash2_gguf(gguf: &GgufFile) -> bool {
     gguf.tensors.iter().any(|tensor| {
         matches!(
             tensor.name.as_str(),
-            "selector_hidden.weight"
-                | "selector_predecessor.weight"
-                | "selector_successor.weight"
+            "selector_hidden.weight" | "selector_predecessor.weight" | "selector_successor.weight"
         ) || tensor.name.ends_with(".attn_conv_base")
             || tensor.name.ends_with(".attn_conv_proj.weight")
             || tensor.name.ends_with(".ffn_conv_base")
@@ -6456,7 +6454,9 @@ fn muse_dflash_config_value(gguf: &GgufFile) -> Result<serde_json::Value> {
         let conv_group_size = read_u32("dflash.conv_group_size")?;
         let selector_rank = read_u32("dflash.selector_rank")?;
         let selector_top_k = read_u32("dflash.selector_top_k")?;
-        if conv_kernel_size == 0 || conv_group_size == 0 || !hidden_size.is_multiple_of(conv_group_size)
+        if conv_kernel_size == 0
+            || conv_group_size == 0
+            || !hidden_size.is_multiple_of(conv_group_size)
         {
             return Err(Error::from_reason(format!(
                 "DFlash2 GGUF has invalid conv geometry: conv_kernel_size={conv_kernel_size}, \
@@ -6478,7 +6478,10 @@ fn muse_dflash_config_value(gguf: &GgufFile) -> Result<serde_json::Value> {
                 "conv_group_size".to_string(),
                 serde_json::json!(conv_group_size),
             );
-            obj.insert("selector_rank".to_string(), serde_json::json!(selector_rank));
+            obj.insert(
+                "selector_rank".to_string(),
+                serde_json::json!(selector_rank),
+            );
             obj.insert(
                 "selector_top_k".to_string(),
                 serde_json::json!(selector_top_k),
@@ -6543,8 +6546,11 @@ fn validate_muse_dflash_tensor_descriptors_with_vocab(
     let is_dflash2 = is_muse_dflash2_gguf(gguf);
     let extra_per_layer = if is_dflash2 { 4 } else { 0 };
     let mut required = Vec::<(String, Vec<u64>)>::with_capacity(
-        (if is_dflash2 { 6usize } else { 3usize })
-            .saturating_add(config.num_hidden_layers.saturating_mul(11 + extra_per_layer)),
+        (if is_dflash2 { 6usize } else { 3usize }).saturating_add(
+            config
+                .num_hidden_layers
+                .saturating_mul(11 + extra_per_layer),
+        ),
     );
     required.push(("fc.weight".to_string(), vec![hidden, context_width]));
     required.push(("enc.output_norm.weight".to_string(), vec![hidden]));
@@ -6580,9 +6586,7 @@ fn validate_muse_dflash_tensor_descriptors_with_vocab(
         let conv_group_size = u64::from(read_dflash_u32(gguf, "dflash.conv_group_size")?);
         let selector_rank = u64::from(read_dflash_u32(gguf, "dflash.selector_rank")?);
         let selector_top_k = u64::from(read_dflash_u32(gguf, "dflash.selector_top_k")?);
-        if conv_kernel_size == 0
-            || conv_group_size == 0
-            || !hidden.is_multiple_of(conv_group_size)
+        if conv_kernel_size == 0 || conv_group_size == 0 || !hidden.is_multiple_of(conv_group_size)
         {
             return Err(Error::from_reason(format!(
                 "DFlash2 GGUF has invalid conv geometry: conv_kernel_size={conv_kernel_size}, \
@@ -6621,7 +6625,10 @@ fn validate_muse_dflash_tensor_descriptors_with_vocab(
                 ),
             ]);
         }
-        required.push(("selector_hidden.weight".to_string(), vec![selector_rank, hidden]));
+        required.push((
+            "selector_hidden.weight".to_string(),
+            vec![selector_rank, hidden],
+        ));
         Some((selector_rank, selector_top_k))
     } else {
         None
@@ -6675,10 +6682,7 @@ fn validate_muse_dflash_tensor_descriptors_with_vocab(
                 )));
             }
             let vocab = actual[0];
-            if vocab == 0
-                || vocab <= config.mask_token_id as u64
-                || vocab < selector_top_k
-            {
+            if vocab == 0 || vocab <= config.mask_token_id as u64 || vocab < selector_top_k {
                 return Err(Error::from_reason(format!(
                     "DFlash2 GGUF tensor '{name}' has invalid vocab dimension {vocab} \
                      (mask_token_id={}, selector_top_k={selector_top_k})",
@@ -10825,10 +10829,8 @@ fn native_gguf_preflight_impl(
         NativeGgufFamily::Gemma4 => {
             gemma4_native_preflight(input).map(|(main, companion)| (vec![main], companion))
         }
-        NativeGgufFamily::MuseGlimmer => {
-            muse_glimmer_native_preflight(input, load_companion_draft)
-                .map(|(main, companion)| (vec![main], companion))
-        }
+        NativeGgufFamily::MuseGlimmer => muse_glimmer_native_preflight(input, load_companion_draft)
+            .map(|(main, companion)| (vec![main], companion)),
         NativeGgufFamily::Inkling2 => inkling2_native_preflight(input),
     }
 }

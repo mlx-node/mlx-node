@@ -185,7 +185,7 @@ fn delta(before: [u64; 4], after: [u64; 4]) -> [u64; 4] {
 fn queries(pass: Pass, rows: i64) -> Result<MxArray> {
     let q = match pass {
         Pass::Prefill => bf16_rows(&[CHUNK, HEADS, HEAD_DIM], 52)?,
-        Pass::Verify => bf16_rows(&[VERIFY_ROWS, HEADS, HEAD_DIM], 54)?,
+        Pass::Verify | Pass::VerifyTree => bf16_rows(&[VERIFY_ROWS, HEADS, HEAD_DIM], 54)?,
     };
     if q.shape_at(0)? == rows {
         return Ok(q);
