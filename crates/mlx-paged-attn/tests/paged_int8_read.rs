@@ -746,7 +746,8 @@ fn paged_int8_attention_head_and_page_sizes() {
 
 /// The head layouts an int8 default reaches besides the 27B's 4 / 24: the
 /// 35B's 2 / 16 (the grouped route at 2 rows from 16,384 and 1 row from
-/// 32,768 tokens), the 0.8B's 2 / 8 and the 4B / 9B's 4 / 16.
+/// 32,768 tokens), the 0.8B's 2 / 8, and the 4B / 9B's 4 / 16 (grouped route
+/// at 1–2 rows from 2,048 tokens).
 ///
 /// Mutation G1: the varlen dispatch passes `num_kv_heads` as
 /// `num_q_heads / 6` (a GQA-6 assumption) → every non-6 case red.
@@ -790,9 +791,17 @@ fn paged_int8_attention_gqa_shapes() {
             heads: (4, 16),
             d: 256,
             bs: 16,
-            c: 9_000,
+            c: 600,
             rows: &[1, 2, 8],
             grouped: &[false, false, false],
+        },
+        Case {
+            heads: (4, 16),
+            d: 256,
+            bs: 16,
+            c: 9_000,
+            rows: &[1, 2, 8],
+            grouped: &[true, true, false],
         },
     ];
     let mut failures = Vec::new();
