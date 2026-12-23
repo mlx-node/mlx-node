@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -27,6 +28,336 @@ static const char kQkNormRopeKvCudaSrc[] =
 static const char kKvStoreRowsCudaSrc[] =
 #include "cuda/kv_store_rows.cu.inc"
     ;
+
+static const char kQ4KEmbedCudaSrc[] = R"cuda(
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
+template <typename OutT>
+__device__ __forceinline__ OutT q4k_embed_from_f32(float v) {
+  if constexpr (sizeof(OutT) == 4) {
+    return v;
+  } else {
+    return static_cast<OutT>(v);
+  }
+}
+
+template <>
+__device__ __forceinline__ nv_bfloat16 q4k_embed_from_f32<nv_bfloat16>(float v) {
+  return __float2bfloat16(v);
+}
+
+template <>
+__device__ __forceinline__ __half q4k_embed_from_f32<__half>(float v) {
+  return __float2half(v);
+}
+
+// 1-dispatch Q4_K embedding lookup (row-major & Tiled64, standard Q4_K & uniform Q4_KU):
+// Each thread decodes one full 32-element sub-block (16 packed bytes = 1 uint4) for one
+// token row and writes 32 output elements via coalesced 128-bit vector stores.
+// Grid: 1D linear over num_tokens * blocks_per_tok; Block: 128 threads.
+// flags bit 0 (1): is_tiled64
+// flags bit 1 (2): is_uniform
+// flags bit 2 (4): is_signed (int32 ids with negative wrap; else uint32)
+template <typename OutT>
+__global__ __launch_bounds__(128) void mlx_node_q4k_embed_cuda_kernel(
+    const unsigned int* __restrict__ ids,
+    const unsigned char* __restrict__ w,
+    const unsigned char* __restrict__ scales,
+    const unsigned char* __restrict__ biases,
+    OutT* __restrict__ out,
+    unsigned long long num_tokens,
+    unsigned int vocab,
+    unsigned int k,
+    unsigned int flags,
+    unsigned int blocks_per_tok) {
+  const unsigned long long bid = static_cast<unsigned long long>(blockIdx.x);
+  const unsigned long long tok = bid / static_cast<unsigned long long>(blocks_per_tok);
+  const unsigned int blk_in_tok =
+      static_cast<unsigned int>(bid - tok * static_cast<unsigned long long>(blocks_per_tok));
+  const unsigned int g = blk_in_tok * 128u + threadIdx.x;
+  const unsigned int units = k >> 5u;  // K / 32
+  if (tok >= num_tokens || g >= units) {
+    return;
+  }
+
+  const bool is_tiled64 = (flags & 1u) != 0u;
+  const bool is_uniform = (flags & 2u) != 0u;
+  const bool is_signed = (flags & 4u) != 0u;
+
+  long long row;
+  if (is_signed) {
+    const int raw = static_cast<int>(ids[tok]);
+    row = static_cast<long long>(raw) +
+        (raw < 0 ? static_cast<long long>(vocab) : 0ll);
+  } else {
+    row = static_cast<long long>(ids[tok]);
+  }
+
+  const size_t out_base = static_cast<size_t>(tok) * static_cast<size_t>(k) +
+      static_cast<size_t>(g) * 32u;
+
+  if (row < 0ll || row >= static_cast<long long>(vocab)) {
+    if constexpr (sizeof(OutT) == 2) {
+      const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+      uint4* dst = reinterpret_cast<uint4*>(out + out_base);
+      dst[0] = z;
+      dst[1] = z;
+      dst[2] = z;
+      dst[3] = z;
+    } else {
+      const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4* dst = reinterpret_cast<float4*>(out + out_base);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        dst[i] = z;
+      }
+    }
+    return;
+  }
+
+  const size_t urow = static_cast<size_t>(row);
+  const unsigned int sb = g >> 3u;       // K / 256 super-block index
+  const unsigned int g_in_sb = g & 7u;   // sub-group within super-block
+  const size_t nsb = static_cast<size_t>(k >> 8u);
+  const size_t units_sz = static_cast<size_t>(units);
+
+  uint4 w_vec;
+  float scale;
+  float bias;
+
+  if (is_tiled64) {
+    const size_t tile = urow >> 6u;
+    const size_t r_in_tile = urow & 63u;
+    const size_t w_off =
+        ((tile * units_sz + static_cast<size_t>(g)) * 64u + r_in_tile) * 16u;
+    w_vec = *reinterpret_cast<const uint4*>(w + w_off);
+
+    const size_t sb_slot =
+        (tile * nsb + static_cast<size_t>(sb)) * 64u + r_in_tile;
+    if (is_uniform) {
+      const float2 bf =
+          *reinterpret_cast<const float2*>(biases + sb_slot * 8u);
+      scale = bf.x;
+      bias = bf.y;
+    } else {
+      const unsigned char* sc =
+          scales + sb_slot * 16u + static_cast<size_t>(g_in_sb) * 2u;
+      const __half* d =
+          reinterpret_cast<const __half*>(biases) + sb_slot * 2u;
+      scale = __half2float(d[0]) * static_cast<float>(sc[0]);
+      bias = -(__half2float(d[1]) * static_cast<float>(sc[1]));
+    }
+  } else {
+    const size_t half_k = static_cast<size_t>(k >> 1u);
+    const size_t w_off = urow * half_k + static_cast<size_t>(g) * 16u;
+    w_vec = *reinterpret_cast<const uint4*>(w + w_off);
+
+    if (is_uniform) {
+      const size_t sb_slot = urow * nsb + static_cast<size_t>(sb);
+      const float2 bf =
+          *reinterpret_cast<const float2*>(biases + sb_slot * 8u);
+      scale = bf.x;
+      bias = bf.y;
+    } else {
+      const unsigned char* sc =
+          scales + (urow * units_sz + static_cast<size_t>(g)) * 2u;
+      const __half* d = reinterpret_cast<const __half*>(biases) +
+          (urow * nsb + static_cast<size_t>(sb)) * 2u;
+      scale = __half2float(d[0]) * static_cast<float>(sc[0]);
+      bias = -(__half2float(d[1]) * static_cast<float>(sc[1]));
+    }
+  }
+
+  const float s0 = scale;
+  const float s1 = scale * (1.0f / 16.0f);
+  const unsigned int words[4] = {w_vec.x, w_vec.y, w_vec.z, w_vec.w};
+
+  if constexpr (sizeof(OutT) == 2) {
+    uint4* dst = reinterpret_cast<uint4*>(out + out_base);
+#pragma unroll
+    for (int wi = 0; wi < 4; ++wi) {
+      const unsigned int wd = words[wi];
+      alignas(16) OutT vals[8];
+#pragma unroll
+      for (int bi = 0; bi < 4; ++bi) {
+        const unsigned int b = (wd >> (bi * 8)) & 0xffu;
+        vals[bi * 2] = q4k_embed_from_f32<OutT>(
+            s0 * static_cast<float>(b & 0x0fu) + bias);
+        vals[bi * 2 + 1] = q4k_embed_from_f32<OutT>(
+            s1 * static_cast<float>(b & 0xf0u) + bias);
+      }
+      dst[wi] = *reinterpret_cast<const uint4*>(vals);
+    }
+  } else {
+    float4* dst = reinterpret_cast<float4*>(out + out_base);
+#pragma unroll
+    for (int wi = 0; wi < 4; ++wi) {
+      const unsigned int wd = words[wi];
+      float vals[8];
+#pragma unroll
+      for (int bi = 0; bi < 4; ++bi) {
+        const unsigned int b = (wd >> (bi * 8)) & 0xffu;
+        vals[bi * 2] = s0 * static_cast<float>(b & 0x0fu) + bias;
+        vals[bi * 2 + 1] = s1 * static_cast<float>(b & 0xf0u) + bias;
+      }
+      dst[wi * 2] = make_float4(vals[0], vals[1], vals[2], vals[3]);
+      dst[wi * 2 + 1] = make_float4(vals[4], vals[5], vals[6], vals[7]);
+    }
+  }
+}
+)cuda";
+
+class Q4KEmbeddingLookupCuda final : public UnaryPrimitive {
+ public:
+  Q4KEmbeddingLookupCuda(
+      Stream stream,
+      bool is_tiled64,
+      bool is_uniform,
+      int k,
+      Dtype out_dtype)
+      : UnaryPrimitive(stream),
+        is_tiled64_(is_tiled64),
+        is_uniform_(is_uniform),
+        k_(k),
+        out_dtype_(out_dtype) {}
+
+  void eval_cpu(const std::vector<array>&, array&) override {
+    throw std::runtime_error("Q4KEmbeddingLookupCuda requires CUDA");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, array& out) override {
+    if (inputs.size() != 4) {
+      throw std::invalid_argument("Q4KEmbeddingLookupCuda: expected 4 inputs");
+    }
+    const auto& ids_in = inputs[0];
+    const auto& w_in = inputs[1];
+    const auto& scales_in = inputs[2];
+    const auto& biases_in = inputs[3];
+
+    if (ids_in.dtype() != int32 && ids_in.dtype() != uint32) {
+      throw std::invalid_argument(
+          "Q4KEmbeddingLookupCuda: ids must be int32 or uint32");
+    }
+    if (k_ <= 0 || (k_ % 256) != 0) {
+      throw std::invalid_argument(
+          "Q4KEmbeddingLookupCuda: K must be a positive multiple of 256");
+    }
+    if (w_in.ndim() != 2 || w_in.dtype() != uint32 || w_in.shape(0) <= 0 ||
+        w_in.shape(1) != k_ / 8) {
+      throw std::invalid_argument(
+          "Q4KEmbeddingLookupCuda: w must be uint32 [vocab, K/8]");
+    }
+    const int vocab = w_in.shape(0);
+    if (is_tiled64_ && (vocab % 64) != 0) {
+      throw std::invalid_argument(
+          "Q4KEmbeddingLookupCuda: Tiled64 requires vocab % 64 == 0");
+    }
+    if (is_uniform_) {
+      if (biases_in.ndim() != 2 || biases_in.dtype() != float32 ||
+          biases_in.shape(0) != vocab || biases_in.shape(1) != k_ / 128) {
+        throw std::invalid_argument(
+            "Q4KEmbeddingLookupCuda: uniform mode requires float32 [vocab, K/128] biases");
+      }
+    } else {
+      if (scales_in.ndim() != 2 || scales_in.dtype() != uint8 ||
+          scales_in.shape(0) != vocab || scales_in.shape(1) != k_ / 16) {
+        throw std::invalid_argument(
+            "Q4KEmbeddingLookupCuda: standard mode requires uint8 [vocab, K/16] scales");
+      }
+      if (biases_in.ndim() != 2 || biases_in.dtype() != float16 ||
+          biases_in.shape(0) != vocab || biases_in.shape(1) != k_ / 128) {
+        throw std::invalid_argument(
+            "Q4KEmbeddingLookupCuda: standard mode requires float16 [vocab, K/128] biases");
+      }
+    }
+    if (out.dtype() != bfloat16 && out.dtype() != float16 &&
+        out.dtype() != float32) {
+      throw std::invalid_argument(
+          "Q4KEmbeddingLookupCuda: out_dtype must be bfloat16, float16, or float32");
+    }
+
+    auto& encoder = cu::get_command_encoder(stream());
+    out.set_data(cu::malloc_async(out.nbytes(), encoder));
+    const size_t num_tokens = ids_in.size();
+    if (num_tokens == 0) {
+      return;
+    }
+
+    const array ids =
+        cu::ensure_row_contiguous_aligned<4>(ids_in, stream(), encoder);
+    const array w =
+        cu::ensure_row_contiguous_aligned<16>(w_in, stream(), encoder);
+    const array biases =
+        cu::ensure_row_contiguous_aligned<8>(biases_in, stream(), encoder);
+    const array scales = is_uniform_
+        ? biases
+        : cu::ensure_row_contiguous_aligned<16>(scales_in, stream(), encoder);
+
+    const uint32_t units = static_cast<uint32_t>(k_ / 32);
+    const uint32_t blocks_per_tok = (units + 127u) / 128u;
+    const uint64_t total_blocks =
+        static_cast<uint64_t>(num_tokens) * static_cast<uint64_t>(blocks_per_tok);
+    if (total_blocks > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+      throw std::invalid_argument("Q4KEmbeddingLookupCuda: grid exceeds uint32");
+    }
+
+    const char* entry =
+        out.dtype() == bfloat16 ? "mlx_node_q4k_embed_cuda_kernel<nv_bfloat16>"
+        : out.dtype() == float16 ? "mlx_node_q4k_embed_cuda_kernel<__half>"
+                                 : "mlx_node_q4k_embed_cuda_kernel<float>";
+    auto kernel = cu::jit_kernel(encoder.device(), kQ4KEmbedCudaSrc, entry);
+
+    encoder.set_input_array(ids);
+    encoder.set_input_array(w);
+    if (!is_uniform_) {
+      encoder.set_input_array(scales);
+    }
+    encoder.set_input_array(biases);
+    encoder.set_output_array(out);
+
+    const uint32_t flags = (is_tiled64_ ? 1u : 0u) |
+        (is_uniform_ ? 2u : 0u) | (ids.dtype() == int32 ? 4u : 0u);
+    cu::KernelArgs args;
+    args.append(ids);
+    args.append(w);
+    args.append(scales);
+    args.append(biases);
+    args.append(out);
+    args.append<uint64_t>(static_cast<uint64_t>(num_tokens));
+    args.append<uint32_t>(static_cast<uint32_t>(vocab));
+    args.append<uint32_t>(static_cast<uint32_t>(k_));
+    args.append<uint32_t>(flags);
+    args.append<uint32_t>(blocks_per_tok);
+
+    encoder.add_kernel_node_raw(
+        kernel,
+        dim3(static_cast<uint32_t>(total_blocks), 1, 1),
+        dim3(128, 1, 1),
+        {},
+        0,
+        args.args());
+  }
+
+  DEFINE_NAME(Q4KEmbeddingLookupCuda)
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const Q4KEmbeddingLookupCuda*>(&other);
+    return rhs && rhs->is_tiled64_ == is_tiled64_ &&
+        rhs->is_uniform_ == is_uniform_ && rhs->k_ == k_ &&
+        rhs->out_dtype_ == out_dtype_;
+  }
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    Shape out_shape = inputs[0].shape();
+    out_shape.push_back(k_);
+    return {std::move(out_shape)};
+  }
+
+ private:
+  bool is_tiled64_;
+  bool is_uniform_;
+  int k_;
+  Dtype out_dtype_;
+};
 
 class QkNormRopeKvStoreCuda final : public Primitive {
  public:
@@ -1909,6 +2240,97 @@ qk_norm_rope_ext_cuda(
   (void)eps; (void)base; (void)scale; (void)rope_dims;
   (void)traditional; (void)apply_norm;
   return std::nullopt;
+#endif
+}
+
+mlx_array* q4k_embedding_lookup_cuda(
+    mlx_array* ids_ptr,
+    mlx_array* w_ptr,
+    mlx_array* scales_ptr,
+    mlx_array* biases_ptr,
+    bool is_tiled64,
+    bool is_uniform,
+    int32_t out_dtype,
+    int32_t k) {
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    using namespace mlx::core;
+    if (detail::in_grad_tracing() || default_device() != Device::gpu) {
+      return nullptr;
+    }
+    if (!ids_ptr || !w_ptr || !biases_ptr || (!is_uniform && !scales_ptr)) {
+      return nullptr;
+    }
+    if (k <= 0 || (k % 256) != 0) {
+      return nullptr;
+    }
+    Dtype dt = bfloat16;
+    if (out_dtype == BFLOAT16) {
+      dt = bfloat16;
+    } else if (out_dtype == FLOAT16) {
+      dt = float16;
+    } else if (out_dtype == FLOAT32) {
+      dt = float32;
+    } else {
+      return nullptr;
+    }
+
+    const auto& ids = *reinterpret_cast<array*>(ids_ptr);
+    const auto& w = *reinterpret_cast<array*>(w_ptr);
+    const auto& biases = *reinterpret_cast<array*>(biases_ptr);
+    const auto& scales =
+        scales_ptr ? *reinterpret_cast<array*>(scales_ptr) : biases;
+
+    if (ids.dtype() != int32 && ids.dtype() != uint32) {
+      return nullptr;
+    }
+    if (w.ndim() != 2 || w.dtype() != uint32 || w.shape(0) <= 0 ||
+        w.shape(1) != k / 8) {
+      return nullptr;
+    }
+    const int vocab = w.shape(0);
+    if (is_tiled64 && (vocab % 64) != 0) {
+      return nullptr;
+    }
+    if (is_uniform) {
+      if (biases.ndim() != 2 || biases.dtype() != float32 ||
+          biases.shape(0) != vocab || biases.shape(1) != k / 128) {
+        return nullptr;
+      }
+    } else {
+      if (scales.ndim() != 2 || scales.dtype() != uint8 ||
+          scales.shape(0) != vocab || scales.shape(1) != k / 16) {
+        return nullptr;
+      }
+      if (biases.ndim() != 2 || biases.dtype() != float16 ||
+          biases.shape(0) != vocab || biases.shape(1) != k / 128) {
+        return nullptr;
+      }
+    }
+
+    Shape out_shape = ids.shape();
+    out_shape.push_back(k);
+    auto out = array(
+        std::move(out_shape),
+        dt,
+        std::make_shared<Q4KEmbeddingLookupCuda>(
+            default_stream(Device::gpu), is_tiled64, is_uniform, k, dt),
+        {ids, w, scales, biases});
+    return reinterpret_cast<mlx_array*>(new array(std::move(out)));
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "q4k_embedding_lookup_cuda: %s\n", e.what());
+    return nullptr;
+  }
+#else
+  (void)ids_ptr;
+  (void)w_ptr;
+  (void)scales_ptr;
+  (void)biases_ptr;
+  (void)is_tiled64;
+  (void)is_uniform;
+  (void)out_dtype;
+  (void)k;
+  return nullptr;
 #endif
 }
 

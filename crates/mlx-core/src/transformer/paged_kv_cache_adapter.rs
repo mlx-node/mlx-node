@@ -116,7 +116,6 @@ use crate::inference_trace::elapsed_ms;
 use crate::inference_trace::{enabled as inference_trace_enabled, write as write_inference_trace};
 use crate::profiling::PoolGrowStats;
 
-#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn mlx_muse_qkv_prep_d128(
         qkv_gate: *mut mlx_sys::mlx_array,
@@ -8162,8 +8161,15 @@ impl PagedKVCacheAdapter {
         let num_kv_heads = self.layer_kv_pool.config().num_kv_heads;
         let head_size = self.layer_kv_pool.config().head_size;
         let block_size = self.block_size;
-        if num_layers > 1 && crate::accelerator::host_has_metal() {
-            return self.compact_kv_path_batched_metal(
+        let batched_kv_mode_ok = matches!(
+            self.layer_kv_pool.cache_dtype(),
+            mlx_paged_attn::metal::MetalDtype::BFloat16 | mlx_paged_attn::metal::MetalDtype::Int8
+        );
+        if num_layers > 1
+            && batched_kv_mode_ok
+            && (crate::accelerator::host_has_metal() || crate::accelerator::cuda_ops_available())
+        {
+            return self.compact_kv_path_batched(
                 &src_arr,
                 &dst_arr,
                 num_layers,
@@ -8182,7 +8188,7 @@ impl PagedKVCacheAdapter {
         )
     }
 
-    fn compact_kv_path_batched_metal(
+    fn compact_kv_path_batched(
         &mut self,
         src_arr: &MxArray,
         dst_arr: &MxArray,
@@ -9286,6 +9292,20 @@ impl PagedKVCacheAdapter {
         )
     }
 
+    fn varlen_prefill_block_table(
+        &mut self,
+        cached_prefix_len: u32,
+        query_len: u32,
+    ) -> Result<(MxArray, u32, u32), String> {
+        self.meta.varlen_prefill_block_table(
+            self.block_table.as_ref(),
+            cached_prefix_len,
+            query_len,
+            self.block_size,
+            self.layer_kv_pool.num_blocks(),
+        )
+    }
+
     /// Graph-native compact paged attention for a multi-token prefill suffix.
     ///
     /// This keeps the active paged K/V pool authoritative but represents the
@@ -9664,7 +9684,7 @@ impl PagedKVCacheAdapter {
             }
         };
         require_paged_gpu_backend("paged_prefill_attention")?;
-        let (block_table, _, _, _, _) = self.varlen_prefill_attention_inputs(committed, rows)?;
+        let (block_table, _, _) = self.varlen_prefill_block_table(committed, rows)?;
         let PoolLayerArrays {
             key: k_pool,
             value: v_pool,
@@ -9676,7 +9696,15 @@ impl PagedKVCacheAdapter {
         } else {
             committed
         };
-        let splits = prefill_plan::splits(pass, rows, effective_history, device_pages_per_split());
+        let splits = if crate::accelerator::cuda_ops_available()
+            && matches!(
+                pass,
+                prefill_plan::Pass::Verify | prefill_plan::Pass::VerifyTree
+            ) {
+            prefill_plan::cuda_verify_splits(effective_history, rows)
+        } else {
+            prefill_plan::splits(pass, rows, effective_history, device_pages_per_split())
+        };
         let bound = prefill_plan::workspace_bound_floats(pass, query_heads, head_size);
         let workspace = match self.prefill_workspace.take() {
             Some(held) if held.size().map_err(|e| e.to_string())? >= bound => held,
@@ -9734,8 +9762,9 @@ impl PagedKVCacheAdapter {
     /// - `offsets`: optional `[T]` Int32 per-row RoPE positions (required when
     ///   `rope_dims > 0`; may be `None` for NoPE layers with `rope_dims == 0`).
     /// - `slot_mapping`: `[T]` Int64 paged KV slots (`slot < 0` skips KV write).
-    /// - Returns `q_staged` (`[H_kv, align32(T), H_q / H_kv, 128]` BF16,
-    ///   zero-padded in `[T, align32(T))`) and commits the updated pool arrays.
+    /// - Returns `q_staged` (Metal: `[H_kv, align32(T), H_q / H_kv, 128]` BF16
+    ///   zero-padded in `[T, align32(T))`; CUDA: contiguous row-major
+    ///   `[T, H_q, 128]` BF16) and commits the updated pool arrays.
     #[allow(clippy::too_many_arguments)]
     pub fn muse_qkv_prep_d128(
         &mut self,
@@ -9751,24 +9780,6 @@ impl PagedKVCacheAdapter {
         rope_scale: f32,
         traditional_rope: bool,
     ) -> Result<MxArray, String> {
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (
-                layer_idx,
-                qkv_gate,
-                offsets,
-                slot_mapping,
-                num_q_heads,
-                q_scale,
-                eps,
-                rope_dims,
-                rope_base,
-                rope_scale,
-                traditional_rope,
-            );
-            Err("muse_qkv_prep_d128 requires Metal backend".to_string())
-        }
-        #[cfg(target_os = "macos")]
         {
             if (layer_idx as usize) >= self.layer_kv_pool.num_layers() {
                 return Err(format!(
@@ -9886,12 +9897,6 @@ impl PagedKVCacheAdapter {
         pass: mlx_paged_attn::prefill_plan::Pass,
         scale: f32,
     ) -> Result<MxArray, String> {
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (layer_idx, queries, committed, tree_rows, pass, scale);
-            Err("paged_prefill_attention_tree requires Metal backend".to_string())
-        }
-        #[cfg(target_os = "macos")]
         {
             use mlx_paged_attn::prefill_plan;
             if (layer_idx as usize) >= self.layer_kv_pool.num_layers() {
@@ -9965,8 +9970,7 @@ impl PagedKVCacheAdapter {
                 }
             };
             require_paged_gpu_backend("paged_prefill_attention_tree")?;
-            let (block_table, _, _, _, _) =
-                self.varlen_prefill_attention_inputs(committed, rows)?;
+            let (block_table, _, _) = self.varlen_prefill_block_table(committed, rows)?;
             let PoolLayerArrays {
                 key: k_pool,
                 value: v_pool,
@@ -9978,8 +9982,15 @@ impl PagedKVCacheAdapter {
             } else {
                 committed
             };
-            let splits =
-                prefill_plan::splits(pass, rows, effective_history, device_pages_per_split());
+            let splits = if crate::accelerator::cuda_ops_available()
+                && matches!(
+                    pass,
+                    prefill_plan::Pass::Verify | prefill_plan::Pass::VerifyTree
+                ) {
+                prefill_plan::cuda_verify_splits(effective_history, rows)
+            } else {
+                prefill_plan::splits(pass, rows, effective_history, device_pages_per_split())
+            };
             let bound = prefill_plan::workspace_bound_floats(pass, query_heads, head_size);
             let workspace = match self.prefill_workspace.take() {
                 Some(held) if held.size().map_err(|e| e.to_string())? >= bound => held,
@@ -13284,7 +13295,7 @@ mod compact_kv_path_batch_tests {
         cache_dtype: MetalDtype,
         sliding_window: Option<u32>,
     ) -> Option<(PagedKVCacheAdapter, PagedKVCacheAdapter)> {
-        if !crate::accelerator::host_has_metal() {
+        if !(crate::accelerator::host_has_metal() || crate::accelerator::cuda_ops_available()) {
             return None;
         }
         let cfg = PagedAttentionConfig {
@@ -13535,5 +13546,126 @@ mod compact_kv_path_batch_tests {
                 "kv_mode=3 INT8 Full layer {layer_idx} V scale must be 0-ULP bit-identical"
             );
         }
+    }
+
+    #[test]
+    fn muse_qkv_prep_d128_accepts_lazy_transposed_bf16_view() {
+        if !crate::accelerator::cuda_ops_available() {
+            return;
+        }
+        let num_q_heads = 4u32;
+        let num_kv_heads = 1u32;
+        let head_size = 128u32;
+        let block_size = 16u32;
+        let num_blocks = 4u32;
+        let cols = (num_q_heads + 2 * num_kv_heads) * head_size; // 768
+        let rows = 5u32;
+
+        let make_adapter = || {
+            let pool_cfg = PagedAttentionConfig {
+                block_size,
+                num_kv_heads,
+                head_size,
+                num_layers: 1,
+                ..PagedAttentionConfig::default()
+            };
+            let pool = Arc::new(
+                LayerKVPool::new_for_test(pool_cfg, num_blocks, 1, MetalDtype::BFloat16).unwrap(),
+            );
+            let alloc = Arc::new(Mutex::new(BlockAllocator::new(
+                num_blocks, num_blocks, block_size,
+            )));
+            let mut adapter = PagedKVCacheAdapter::new(alloc, pool, block_size).unwrap();
+            adapter.reset_for_new_request(1).unwrap();
+            adapter.reserve_rows(rows).unwrap();
+            adapter
+        };
+
+        let mut a_contig = make_adapter();
+        let mut a_transposed = make_adapter();
+
+        let data: Vec<f32> = (0..(rows * cols) as usize)
+            .map(|i| (((i * 37 + 11) % 97) as f32 - 48.0) * 0.02)
+            .collect();
+        let contig = MxArray::from_float32(&data, &[rows as i64, cols as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        contig.eval();
+
+        // Build a lazy non-contiguous transposed view [rows, cols] whose column
+        // stride != 1 (transpose of contiguous [cols, rows]).
+        let mut t_data = vec![0.0f32; (rows * cols) as usize];
+        for r in 0..rows as usize {
+            for c in 0..cols as usize {
+                t_data[c * rows as usize + r] = data[r * cols as usize + c];
+            }
+        }
+        let col_major = MxArray::from_float32(&t_data, &[cols as i64, rows as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        col_major.eval();
+        let lazy_transposed = col_major.transpose(Some(&[1, 0])).unwrap();
+
+        let slot_mapping = MxArray::from_int64(&[0, 1, 2, 3, 4], &[rows as i64]).unwrap();
+        let offsets = MxArray::from_int32(&[0, 1, 2, 3, 4], &[rows as i64]).unwrap();
+
+        let q_c = a_contig
+            .muse_qkv_prep_d128(
+                0,
+                &contig,
+                Some(&offsets),
+                &slot_mapping,
+                num_q_heads,
+                1.0 / (head_size as f32).sqrt(),
+                1e-6,
+                128,
+                500_000.0,
+                1.0,
+                false,
+            )
+            .unwrap();
+        let q_t = a_transposed
+            .muse_qkv_prep_d128(
+                0,
+                &lazy_transposed,
+                Some(&offsets),
+                &slot_mapping,
+                num_q_heads,
+                1.0 / (head_size as f32).sqrt(),
+                1e-6,
+                128,
+                500_000.0,
+                1.0,
+                false,
+            )
+            .unwrap();
+
+        a_contig.eval_pending_pool_writes().unwrap();
+        a_transposed.eval_pending_pool_writes().unwrap();
+        assert_eq!(
+            q_c.astype(DType::Float32)
+                .unwrap()
+                .to_float32_vec()
+                .unwrap(),
+            q_t.astype(DType::Float32)
+                .unwrap()
+                .to_float32_vec()
+                .unwrap(),
+            "lazy transposed BF16 qkv_gate must match contiguous query output bit-for-bit"
+        );
+        let (kc, vc, _, _, _) = a_contig.native_path_commit_pool_arrays(0).unwrap();
+        let (kt, vt, _, _, _) = a_transposed.native_path_commit_pool_arrays(0).unwrap();
+        assert_eq!(
+            kc.astype(DType::Float32).unwrap().to_float32_vec().unwrap(),
+            kt.astype(DType::Float32).unwrap().to_float32_vec().unwrap(),
+            "lazy transposed BF16 qkv_gate must match contiguous K pool writes bit-for-bit"
+        );
+        assert_eq!(
+            vc.astype(DType::Float32).unwrap().to_float32_vec().unwrap(),
+            vt.astype(DType::Float32).unwrap().to_float32_vec().unwrap(),
+            "lazy transposed BF16 qkv_gate must match contiguous V pool writes bit-for-bit"
+        );
     }
 }

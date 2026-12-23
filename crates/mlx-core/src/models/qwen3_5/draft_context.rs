@@ -494,6 +494,109 @@ impl DraftContextWindow {
     pub fn host_bytes(&self) -> Result<Vec<u8>> {
         self.buffer.to_uint8()
     }
+
+    /// Extract rows `[begin, end)` into a flat `target_slots`-slot 4-bit ring
+    /// buffer (`p % target_slots` layout matching [`Self::bytes`]).
+    ///
+    /// When `target_slots == self.slots`, the live buffer already stores every
+    /// row in `[begin, end)` at its exact target slot `p % target_slots`, so no
+    /// host repacking is required. When `target_slots != self.slots` (for
+    /// example packing a `2048`-slot StateDisk snapshot from a live window with
+    /// extra guard slots `2048 + block_size`), only the live rows `[begin, end)`
+    /// are copied into their destination ring slots.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn repack_range_bytes(
+        &self,
+        begin: u32,
+        end: u32,
+        target_slots: u32,
+    ) -> Result<Vec<u8>> {
+        self.repack_range_bytes_inner(begin, end, target_slots)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn repack_range_bytes(&self, begin: u32, end: u32, target_slots: u32) -> Result<Vec<u8>> {
+        self.repack_range_bytes_inner(begin, end, target_slots)
+    }
+
+    fn repack_range_bytes_inner(&self, begin: u32, end: u32, target_slots: u32) -> Result<Vec<u8>> {
+        if target_slots == 0
+            || begin > end
+            || end - begin > target_slots
+            || begin < self.begin
+            || end > self.end
+        {
+            return Err(Error::from_reason(format!(
+                "draft context repack [{begin}, {end}) into {target_slots} slots invalid for window [{}, {}) ({} slots)",
+                self.begin, self.end, self.slots
+            )));
+        }
+        let src = self.buffer.to_uint8()?;
+        if target_slots == self.slots {
+            return Ok(src);
+        }
+        let dst_len = usize::try_from(Self::bytes(self.width, target_slots))
+            .map_err(|_| Error::from_reason("draft context repack size overflow"))?;
+        let mut dst = vec![0u8; dst_len];
+        let code_row = (self.width / 2) as usize;
+        let scale_row = (self.width / DRAFT_CONTEXT_GROUP) as usize * 4;
+        let src_scales_base = codes_bytes(self.width, self.slots);
+        let dst_scales_base = codes_bytes(self.width, target_slots);
+        let src_slots = self.slots as usize;
+        let dst_slots = target_slots as usize;
+        for pos in begin..end {
+            let p = pos as usize;
+            let src_slot = p % src_slots;
+            let dst_slot = p % dst_slots;
+            let sc_off = src_slot * code_row;
+            let dc_off = dst_slot * code_row;
+            dst[dc_off..dc_off + code_row].copy_from_slice(&src[sc_off..sc_off + code_row]);
+            let ss_off = src_scales_base + src_slot * scale_row;
+            let ds_off = dst_scales_base + dst_slot * scale_row;
+            dst[ds_off..ds_off + scale_row].copy_from_slice(&src[ss_off..ss_off + scale_row]);
+        }
+        Ok(dst)
+    }
+
+    /// Re-home this window's live rows `[self.begin, self.end)` into a fresh
+    /// [`DraftContextWindow`] of `target_slots` slots (e.g. upgrading a
+    /// `2048`-slot restored StateDisk window to `2048 + block_size` guard slots).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn repack_into_slots(&self, target_slots: u32) -> Result<Self> {
+        self.repack_into_slots_inner(target_slots)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn repack_into_slots(&self, target_slots: u32) -> Result<Self> {
+        self.repack_into_slots_inner(target_slots)
+    }
+
+    fn repack_into_slots_inner(&self, target_slots: u32) -> Result<Self> {
+        if target_slots == 0 || self.end.saturating_sub(self.begin) > target_slots {
+            return Err(Error::from_reason(format!(
+                "draft context cannot repack [{}, {}) into {target_slots} slots",
+                self.begin, self.end
+            )));
+        }
+        if self.begin == self.end {
+            let mut dst = Self::new(self.width, target_slots)?;
+            dst.restart(self.end);
+            return Ok(dst);
+        }
+        if target_slots == self.slots {
+            return self.snapshot();
+        }
+        let raw = self.repack_range_bytes(self.begin, self.end, target_slots)?;
+        let mut dst = Self::new(self.width, target_slots)?;
+        if !dst.read_bytes(&raw, self.begin, self.end)? {
+            return Err(Error::from_reason(
+                "draft context repack_into_slots failed to upload repacked bytes",
+            ));
+        }
+        Ok(dst)
+    }
 }
 
 fn codes_bytes(width: u32, slots: u32) -> usize {
@@ -563,4 +666,68 @@ pub fn load_rows_host(window: &[u8], width: u32, first_row: u32, n: u32, slots: 
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repack_range_and_upgrade_slots_preserve_off_boundary_rows_bit_exact() {
+        let width = 64u32;
+        let logical_slots = 2048u32;
+        let guard_slots = 16u32;
+        let live_slots = logical_slots + guard_slots; // 2064
+        let total_rows = logical_slots + 23; // 2071 (off 16-token boundary 2064)
+        let boundary = (total_rows / guard_slots) * guard_slots; // 2064
+        let needed_begin = boundary - logical_slots; // 16
+
+        let mut data = Vec::with_capacity((total_rows * width) as usize);
+        for r in 0..total_rows {
+            for c in 0..width {
+                let val = ((r as f32) * 0.013 + (c as f32) * 0.17).sin();
+                data.push(half::bf16::from_f32(val).to_bits());
+            }
+        }
+        let rows = MxArray::from_bfloat16(&data, &[total_rows as i64, width as i64]).unwrap();
+
+        let mut live = DraftContextWindow::new(width, live_slots).unwrap();
+        live.store_rows(&rows, 0).unwrap();
+        assert_eq!(live.begin(), total_rows - live_slots); // 7 <= 16
+        assert_eq!(live.end(), total_rows); // 2071
+
+        // Repack [16, 2064) into a 2048-slot ring and verify exact parity with live window.
+        let packed_raw = live
+            .repack_range_bytes(needed_begin, boundary, logical_slots)
+            .unwrap();
+        let mut packed_win = DraftContextWindow::new(width, logical_slots).unwrap();
+        assert!(
+            packed_win
+                .read_bytes(&packed_raw, needed_begin, boundary)
+                .unwrap()
+        );
+        let expected_bits = live
+            .load_rows(needed_begin, logical_slots)
+            .unwrap()
+            .to_uint16_native()
+            .unwrap();
+        let repacked_bits = packed_win
+            .load_rows(needed_begin, logical_slots)
+            .unwrap()
+            .to_uint16_native()
+            .unwrap();
+        assert_eq!(repacked_bits, expected_bits);
+
+        // Upgrade restored 2048-slot window back to 2064 guard slots and verify parity.
+        let upgraded = packed_win.repack_into_slots(live_slots).unwrap();
+        assert_eq!(upgraded.slots(), live_slots);
+        assert_eq!(upgraded.begin(), needed_begin);
+        assert_eq!(upgraded.end(), boundary);
+        let upgraded_bits = upgraded
+            .load_rows(needed_begin, logical_slots)
+            .unwrap()
+            .to_uint16_native()
+            .unwrap();
+        assert_eq!(upgraded_bits, expected_bits);
+    }
 }

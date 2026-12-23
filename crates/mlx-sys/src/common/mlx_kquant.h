@@ -555,6 +555,22 @@ std::optional<array> quantized_matmul_q4k_argmax(
     const array &x, const array &w, const array &scales, const array &biases,
     float softcap = 0.0f, StreamOrDevice s = {});
 
+#ifdef MLX_NODE_CUDA_ENABLED
+// Direct FP32-output Tiled64 Q4_K (standard or uniform) matmul on CUDA
+// (`1 <= M <= 32`, `N % 64 == 0`, `K % 256 == 0`, bfloat16 `x`), using the
+// exact same floating-point accumulation order as
+// `quantized_matmul_q4k_argmax_cuda`.
+std::optional<array> quantized_matmul_q4k_f32_cuda(
+    const array &x, const array &w, const array &scales, const array &biases,
+    StreamOrDevice s = {});
+
+// Zero-DRAM 2-stage Tiled64 Q4_K (standard or uniform) softcapped argmax on
+// CUDA (`1 <= M <= 32`, `N % 64 == 0`, `K % 256 == 0`, bfloat16 `x`).
+std::optional<array> quantized_matmul_q4k_argmax_cuda(
+    const array &x, const array &w, const array &scales, const array &biases,
+    float softcap = 0.0f, StreamOrDevice s = {});
+#endif
+
 class KQuantMatmulQ4KArgmax : public UnaryPrimitive {
 public:
   explicit KQuantMatmulQ4KArgmax(Stream stream, float softcap = 0.0f)

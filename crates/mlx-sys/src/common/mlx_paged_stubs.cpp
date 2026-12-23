@@ -288,6 +288,69 @@ bool mlx_paged_prefill_mpp_builds() { return false; }
 
 bool mlx_paged_prefill_swa_supported() { return false; }
 
+bool mlx_paged_prefill_attention_forward_tree(
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    uint8_t,
+    bool,
+    float,
+    mlx_array** out_attention,
+    mlx_array** out_workspace) {
+  if (out_attention) {
+    *out_attention = nullptr;
+  }
+  if (out_workspace) {
+    *out_workspace = nullptr;
+  }
+  return false;
+}
+
+bool mlx_muse_qkv_prep_d128(
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    int,
+    int,
+    int,
+    float,
+    float,
+    int,
+    float,
+    float,
+    bool,
+    uint8_t,
+    mlx_array** out_q_staged,
+    mlx_array** out_k_pool,
+    mlx_array** out_v_pool,
+    mlx_array** out_k_scale,
+    mlx_array** out_v_scale) {
+  for (mlx_array** out :
+       {out_q_staged, out_k_pool, out_v_pool, out_k_scale, out_v_scale}) {
+    if (out) {
+      *out = nullptr;
+    }
+  }
+  return false;
+}
+
 bool mlx_inkling2_paged_attention_forward(
     mlx_array*,
     mlx_array*,

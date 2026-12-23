@@ -3488,6 +3488,18 @@ unsafe extern "C-unwind" {
         out_handles: *mut *mut mlx_array,
     ) -> bool;
 
+    /// Fused stacked `gate_up` SwiGLU (`silu(gate) * up`) for Q4_K / Q4_KU Tiled64
+    /// on CUDA (`M >= 1`, `K >= 256 && K % 256 == 0`, `N = 2 * I`, `I % 64 == 0`).
+    /// Writes `[..., I]` BF16 without materializing `[..., 2 * I]` to DRAM.
+    pub fn mlx_kquant_matmul_swiglu_stacked_cuda(
+        x: *mut mlx_array,
+        w: *mut mlx_array,
+        scales: *mut mlx_array,
+        biases: *mut mlx_array,
+        mode: *const std::os::raw::c_char,
+        out: *mut *mut mlx_array,
+    ) -> bool;
+
     /// Zero-DRAM 2-stage Q6_K RowMajor greedy argmax LM head on CUDA (`M in 1..=16`,
     /// `K % 256 == 0`). Writes `(argmax_ids: i32 [M], max_vals: f32 [M])` without
     /// materializing `[M, V]` logits.
@@ -4971,6 +4983,32 @@ unsafe extern "C" {
         max_nodes: i32,
         max_depth: i32,
         budget_slope: f32,
+        outputs: *mut *mut mlx_array,
+    ) -> bool;
+    /// Single-block (128-thread) CUDA GPU-resident DFlash2 speculative
+    /// verification tree builder with optional cost-aware sizing and greedy
+    /// stop-token pruning. Outputs 8 lazy arrays into `outputs[0..8]`:
+    /// `[tree_tokens [1,T] u32, parent [T] i32, depths [T] i32, ancestors_mask [T] u32,
+    ///  conv_taps [T,4] i32, node_meta [T,4] f32, tree_rows [T,2] u32, offsets [T] i32]`.
+    pub fn mlx_dflash2_select_tree_v2_cuda(
+        candidates: *mut mlx_array,
+        scores: *mut mlx_array,
+        lookup_tokens: *mut mlx_array,
+        lookup_rates: *mut mlx_array,
+        budget_intercepts: *mut mlx_array,
+        anchor: u32,
+        anchor_pos: u32,
+        lookup_len: i32,
+        max_nodes: i32,
+        max_depth: i32,
+        budget_slope: f32,
+        cost_enabled: bool,
+        cost_base_ms: f32,
+        cost_slope_ms: f32,
+        cost_min_nodes: i32,
+        cost_bucketed: bool,
+        stop_tokens: *const u32,
+        stop_count: i32,
         outputs: *mut *mut mlx_array,
     ) -> bool;
     /// Single-threadgroup (128-thread) Metal GPU-resident DFlash2 speculative
@@ -9898,6 +9936,11 @@ unsafe extern "C" {
     /// Parallel cold NVRTC precompile for all 5 NemoChonk CUDA kernel modules
     /// (DSA, LM head, MoE, GDP, wide residual) on SM >= 80; no-op off CUDA.
     pub fn mlx_nemochonk_cuda_precompile();
+
+    /// Parallel cold NVRTC precompile for Muse-Glimmer CUDA kernel modules
+    /// (KQuantFew, KQuantPrefill, PagedOps, Inkling2 path commit, DFlash2 tree,
+    /// FusedOps) on SM >= 80; no-op off CUDA.
+    pub fn mlx_muse_glimmer_cuda_precompile();
 }
 
 /// Path to the prebuilt `paged_attn.metallib` compiled by `mlx-sys/build.rs`.

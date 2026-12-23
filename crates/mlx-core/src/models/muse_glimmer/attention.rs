@@ -989,21 +989,18 @@ impl MuseGlimmerAttention {
         seq_len <= max_rows
     }
 
-    /// True when the single-dispatch Metal `muse_qkv_prep_d128` kernel can read
-    /// the 4-way row-merged `[q; k; v; gate]` output directly, write K/V into
-    /// vLLM BF16 or INT8 paged pools, and hand pre-staged `q_staged` to MPP
-    /// attention.
+    /// True when the single-dispatch Metal/CUDA `muse_qkv_prep_d128` kernel can
+    /// read the 4-way row-merged `[q; k; v; gate]` output directly, write K/V
+    /// into vLLM BF16 or INT8 paged pools, and emit pre-staged `q_staged`.
     fn can_try_muse_qkv_prep_d128(&self, adapter: &PagedKVCacheAdapter, num_tokens: i64) -> bool {
         #[cfg(any(test, feature = "test-hooks"))]
         if TEST_DISABLE_MUSE_QKV_PREP.with(std::cell::Cell::get) {
             return false;
         }
-        if !cfg!(target_os = "macos")
-            || !crate::accelerator::host_has_metal()
-            || self.head_dim != 128
-            || num_tokens <= 0
-            || num_tokens > i64::from(mlx_paged_attn::prefill_plan::PREFILL_MAX_ROWS)
-        {
+        let is_cuda = crate::accelerator::cuda_ops_available();
+        let gpu_ok = (cfg!(target_os = "macos") && crate::accelerator::host_has_metal()) || is_cuda;
+        let max_rows = i64::from(mlx_paged_attn::prefill_plan::max_prefill_rows(is_cuda));
+        if !gpu_ok || self.head_dim != 128 || num_tokens <= 0 || num_tokens > max_rows {
             return false;
         }
         let Some((_, [q_end, k_end, v_end])) = &self.qkv_gate_proj else {
@@ -1027,11 +1024,17 @@ impl MuseGlimmerAttention {
         )
     }
 
-    /// Lazy `[rows, H_q, head_dim]` view over `q_staged` (`[H_kv, align32(rows), G, D]`):
-    /// never evaluated on the MPP pre-staged fast path (which consumes `q_staged`
-    /// directly via `PrefillGateScopeGuard`), while preserving exact post-norm
-    /// post-RoPE queries if a non-8-aligned piece straddles `int8_query_from`.
+    /// Lazy `[rows, H_q, head_dim]` view over `q_staged`:
+    /// - CUDA `muse_qkv_prep_d128` already emits contiguous row-major `[rows, H_q, D]`
+    ///   (`ndim == 3`), so callers pass `&q_staged` directly with zero slice/transpose/copy.
+    /// - Metal `muse_qkv_prep_d128` emits `[H_kv, align32(rows), G, D]` (`ndim == 4`);
+    ///   this view is never evaluated on the MPP pre-staged fast path (which consumes
+    ///   `q_staged` directly via `PrefillGateScopeGuard`), while preserving exact post-norm
+    ///   post-RoPE queries if a non-8-aligned piece straddles `int8_query_from`.
     fn lazy_q_3d_from_staged(&self, q_staged: &MxArray, rows: i64) -> Result<MxArray> {
+        if q_staged.ndim()? == 3 {
+            return Ok(q_staged.clone());
+        }
         let group = self.num_heads / self.num_kv_heads;
         q_staged
             .slice(
@@ -1093,8 +1096,9 @@ impl MuseGlimmerAttention {
         row: PagedRaggedRow,
         q_dtype: DType,
     ) -> bool {
-        if !cfg!(target_os = "macos")
-            || !crate::accelerator::host_has_metal()
+        let gpu_ok = (cfg!(target_os = "macos") && crate::accelerator::host_has_metal())
+            || crate::accelerator::cuda_ops_available();
+        if !gpu_ok
             || !self.supports_inplace_paged_geometry(adapter, q_dtype)
             || !adapter.paged_prefill_attention_supported()
         {
@@ -1315,10 +1319,17 @@ impl MuseGlimmerAttention {
                     TEST_MUSE_QKV_PREP_CALLS.with(|c| c.set(c.get() + 1));
 
                     let gate_2d = qkv_gate_2d.slice(&[0, *v_end], &[seq_len, total_cols])?;
-                    let q_3d = self.lazy_q_3d_from_staged(&q_staged, seq_len)?;
+                    let q_is_3d = q_staged.ndim()? == 3;
+                    let owned_q_3d;
+                    let q_3d_ref = if q_is_3d {
+                        &q_staged
+                    } else {
+                        owned_q_3d = self.lazy_q_3d_from_staged(&q_staged, seq_len)?;
+                        &owned_q_3d
+                    };
                     let guard = PrefillGateScopeGuard::arm(
                         Some(&gate_2d),
-                        Some(&q_staged),
+                        if q_is_3d { None } else { Some(&q_staged) },
                         pos_i32,
                         seq_len_i32,
                         self.num_heads as i32,
@@ -1328,7 +1339,7 @@ impl MuseGlimmerAttention {
                     let attn_3d = adapter
                         .paged_prefill_attention(
                             paged_idx,
-                            &q_3d,
+                            q_3d_ref,
                             first_logical_position,
                             mlx_paged_attn::prefill_plan::Pass::Prefill,
                             scale as f32,
@@ -2139,7 +2150,7 @@ impl MuseGlimmerAttention {
         let inplace_verify_bf16 = if tree_rows.is_some() {
             if !self.can_use_inplace_paged_tree(adapter, rows[0], DType::BFloat16) {
                 return Err(Error::from_reason(
-                    "Muse-Glimmer paged tree attention requires Metal in-place paged prefill geometry",
+                    "Muse-Glimmer paged tree attention requires GPU in-place paged prefill geometry",
                 ));
             }
             true
@@ -2222,9 +2233,10 @@ impl MuseGlimmerAttention {
                                 mlx_paged_attn::prefill_plan::Pass::Prefill
                             };
                             let gate_2d = combined_2d.slice(&[0, *v_end], &[batch, total_cols])?;
+                            let q_is_3d = q_staged.ndim()? == 3;
                             let guard = PrefillGateScopeGuard::arm(
                                 Some(&gate_2d),
-                                Some(&q_staged),
+                                if q_is_3d { None } else { Some(&q_staged) },
                                 pos_i32,
                                 qlen_i32,
                                 self.num_heads as i32,
@@ -2232,13 +2244,14 @@ impl MuseGlimmerAttention {
                                 self.head_dim as i32,
                             );
                             let owned_q_3d;
-                            let q_3d_ref = if Self::can_use_pre_staged_q_carrier(
+                            let q_3d_ref = if q_is_3d {
+                                &q_staged
+                            } else if Self::can_use_pre_staged_q_carrier(
                                 guard.armed,
                                 row.first_logical_position,
                                 row.query_len,
                                 tree_rows.is_some(),
-                            ) && let Some(carrier) =
-                                self.verify_q_shape_carrier(batch)
+                            ) && let Some(carrier) = self.verify_q_shape_carrier(batch)
                             {
                                 carrier
                             } else {
@@ -2286,137 +2299,238 @@ impl MuseGlimmerAttention {
                         adapter.build_ragged_slot_mapping(rows).ok().map(|(s, _)| s)
                     };
                     if let Some(slots_arr) = owned_slots {
-                        let row0 = rows[0];
-                        let qlen0 = i64::from(row0.query_len);
-                        let qkv_lane0 = combined_2d.slice_axis(0, 0, qlen0)?;
-                        let slots_lane0 = slots_arr.slice_axis(0, 0, qlen0)?;
-                        let offsets_lane0 = if self.rope_theta.is_some() {
-                            Some(offsets.slice_axis(0, 0, qlen0)?)
-                        } else {
-                            None
-                        };
-                        if let Ok(q_staged0) = adapter.muse_qkv_prep_d128(
-                            paged_idx,
-                            &qkv_lane0,
-                            offsets_lane0.as_ref(),
-                            &slots_lane0,
-                            self.num_heads as u32,
-                            self.qk_scale_factor as f32,
-                            self.qk_norm_eps,
-                            rope_dims,
-                            rope_base,
-                            rope_scale,
-                            traditional_rope,
-                        ) {
-                            #[cfg(any(test, feature = "test-hooks"))]
-                            TEST_MUSE_QKV_PREP_CALLS.with(|c| c.set(c.get() + 1));
+                        if crate::accelerator::cuda_ops_available()
+                            && !crate::accelerator::host_has_metal()
+                        {
+                            // CUDA single-launch wave prep: all lanes in a layer share the
+                            // same `LayerKVPool`, and CUDA `muse_qkv_prep_d128` outputs
+                            // contiguous row-major `[total_T, H_q, 128]` directly, so one
+                            // dispatch preps the full concatenated wave and each lane takes
+                            // a zero-copy row slice.
+                            let full_offsets = self.rope_theta.map(|_| offsets);
+                            if let Ok(q_all) = adapter.muse_qkv_prep_d128(
+                                paged_idx,
+                                &combined_2d,
+                                full_offsets,
+                                &slots_arr,
+                                self.num_heads as u32,
+                                self.qk_scale_factor as f32,
+                                self.qk_norm_eps,
+                                rope_dims,
+                                rope_base,
+                                rope_scale,
+                                traditional_rope,
+                            ) {
+                                #[cfg(any(test, feature = "test-hooks"))]
+                                TEST_MUSE_QKV_PREP_CALLS.with(|c| c.set(c.get() + 1));
 
-                            let mut gated_lanes: Vec<MxArray> = Vec::with_capacity(rows.len());
-                            let mut row_start = 0i64;
-                            let mut q_staged_opt = Some(q_staged0);
-                            for (lane_idx, row) in rows.iter().enumerate() {
-                                let qlen = i64::from(row.query_len);
-                                let row_end = row_start + qlen;
-                                let q_staged = if lane_idx == 0 {
-                                    q_staged_opt.take().ok_or_else(|| {
-                                        Error::from_reason("missing lane 0 q_staged")
-                                    })?
+                                let owned_q_all_3d;
+                                let q_all_3d = if q_all.ndim()? == 3 {
+                                    &q_all
                                 } else {
-                                    let qkv_lane = combined_2d.slice_axis(0, row_start, row_end)?;
-                                    let slots_lane = slots_arr.slice_axis(0, row_start, row_end)?;
-                                    let offsets_lane = if self.rope_theta.is_some() {
-                                        Some(offsets.slice_axis(0, row_start, row_end)?)
-                                    } else {
-                                        None
-                                    };
-                                    let qs = adapter
-                                        .muse_qkv_prep_d128(
-                                            paged_idx,
-                                            &qkv_lane,
-                                            offsets_lane.as_ref(),
-                                            &slots_lane,
-                                            self.num_heads as u32,
-                                            self.qk_scale_factor as f32,
-                                            self.qk_norm_eps,
-                                            rope_dims,
-                                            rope_base,
-                                            rope_scale,
-                                            traditional_rope,
-                                        )
-                                        .map_err(Error::from_reason)?;
-                                    #[cfg(any(test, feature = "test-hooks"))]
-                                    TEST_MUSE_QKV_PREP_CALLS.with(|c| c.set(c.get() + 1));
-                                    qs
+                                    owned_q_all_3d = self.lazy_q_3d_from_staged(&q_all, batch)?;
+                                    &owned_q_all_3d
                                 };
-                                adapter
-                                    .activate_request(row.seq_id)
-                                    .map_err(Error::from_reason)?;
-                                let pos_i32 = row.first_logical_position as i32;
-                                let qlen_i32 = row.query_len as i32;
-                                let pass =
-                                    if row.query_len <= mlx_paged_attn::prefill_plan::VERIFY_ROWS {
+                                let mut gated_lanes: Vec<MxArray> = Vec::with_capacity(rows.len());
+                                let mut row_start = 0i64;
+                                for row in rows {
+                                    let qlen = i64::from(row.query_len);
+                                    let row_end = row_start + qlen;
+                                    let q_lane = q_all_3d.slice_axis(0, row_start, row_end)?;
+                                    adapter
+                                        .activate_request(row.seq_id)
+                                        .map_err(Error::from_reason)?;
+                                    let pos_i32 = row.first_logical_position as i32;
+                                    let qlen_i32 = row.query_len as i32;
+                                    let pass = if row.query_len
+                                        <= mlx_paged_attn::prefill_plan::VERIFY_ROWS
+                                    {
                                         mlx_paged_attn::prefill_plan::Pass::Verify
                                     } else {
                                         mlx_paged_attn::prefill_plan::Pass::Prefill
                                     };
-                                let gate_lane = combined_2d
-                                    .slice(&[row_start, *v_end], &[row_end, total_cols])?;
-                                let guard = PrefillGateScopeGuard::arm(
-                                    Some(&gate_lane),
-                                    Some(&q_staged),
-                                    pos_i32,
-                                    qlen_i32,
-                                    self.num_heads as i32,
-                                    self.num_kv_heads as i32,
-                                    self.head_dim as i32,
-                                );
-                                let owned_q_lane;
-                                let q_lane_ref = if Self::can_use_pre_staged_q_carrier(
-                                    guard.armed,
-                                    row.first_logical_position,
-                                    row.query_len,
-                                    false,
-                                ) && let Some(carrier) =
-                                    self.verify_q_shape_carrier(qlen)
-                                {
-                                    carrier
-                                } else {
-                                    owned_q_lane = self.lazy_q_3d_from_staged(&q_staged, qlen)?;
-                                    &owned_q_lane
-                                };
-                                let attn_3d = adapter
-                                    .paged_prefill_attention(
-                                        paged_idx,
-                                        q_lane_ref,
-                                        row.first_logical_position,
-                                        pass,
-                                        scale as f32,
-                                    )
-                                    .map_err(Error::from_reason)?;
-                                let fused_rows = guard.disarm();
-                                let lane_out = cast_if_needed(attn_3d, Some(x_dtype))?
-                                    .reshape(&[qlen, 1, q_dim])?;
-                                if fused_rows == qlen_i32 {
-                                    gated_lanes.push(lane_out);
-                                } else {
-                                    let gate_3d = gate_lane.expand_dims(1)?;
-                                    gated_lanes.push(Activations::sigmoid_mul_compiled(
-                                        &gate_3d, &lane_out,
-                                    )?);
+                                    let gate_lane = combined_2d
+                                        .slice(&[row_start, *v_end], &[row_end, total_cols])?;
+                                    let guard = PrefillGateScopeGuard::arm(
+                                        Some(&gate_lane),
+                                        None,
+                                        pos_i32,
+                                        qlen_i32,
+                                        self.num_heads as i32,
+                                        self.num_kv_heads as i32,
+                                        self.head_dim as i32,
+                                    );
+                                    let attn_3d = adapter
+                                        .paged_prefill_attention(
+                                            paged_idx,
+                                            &q_lane,
+                                            row.first_logical_position,
+                                            pass,
+                                            scale as f32,
+                                        )
+                                        .map_err(Error::from_reason)?;
+                                    let fused_rows = guard.disarm();
+                                    let lane_out = cast_if_needed(attn_3d, Some(x_dtype))?
+                                        .reshape(&[qlen, 1, q_dim])?;
+                                    if fused_rows == qlen_i32 {
+                                        gated_lanes.push(lane_out);
+                                    } else {
+                                        let gate_3d = gate_lane.expand_dims(1)?;
+                                        gated_lanes.push(Activations::sigmoid_mul_compiled(
+                                            &gate_3d, &lane_out,
+                                        )?);
+                                    }
+                                    row_start = row_end;
                                 }
-                                row_start = row_end;
+                                let refs: Vec<&MxArray> = gated_lanes.iter().collect();
+                                let output = MxArray::concatenate_many(refs, Some(0))?;
+                                return if uniform_8_lanes && self.o_proj_lane_tier_holds(q_dim)? {
+                                    let lanes = rows.len() as i64;
+                                    let reshaped = output.reshape(&[lanes, 8, q_dim])?;
+                                    self.o_proj
+                                        .forward_lanes(&reshaped)?
+                                        .reshape(&[batch, 1, hidden])
+                                } else {
+                                    self.o_proj.forward(&output)
+                                };
                             }
-                            let refs: Vec<&MxArray> = gated_lanes.iter().collect();
-                            let output = MxArray::concatenate_many(refs, Some(0))?;
-                            return if uniform_8_lanes && self.o_proj_lane_tier_holds(q_dim)? {
-                                let lanes = rows.len() as i64;
-                                let reshaped = output.reshape(&[lanes, 8, q_dim])?;
-                                self.o_proj
-                                    .forward_lanes(&reshaped)?
-                                    .reshape(&[batch, 1, hidden])
+                        } else {
+                            let row0 = rows[0];
+                            let qlen0 = i64::from(row0.query_len);
+                            let qkv_lane0 = combined_2d.slice_axis(0, 0, qlen0)?;
+                            let slots_lane0 = slots_arr.slice_axis(0, 0, qlen0)?;
+                            let offsets_lane0 = if self.rope_theta.is_some() {
+                                Some(offsets.slice_axis(0, 0, qlen0)?)
                             } else {
-                                self.o_proj.forward(&output)
+                                None
                             };
+                            if let Ok(q_staged0) = adapter.muse_qkv_prep_d128(
+                                paged_idx,
+                                &qkv_lane0,
+                                offsets_lane0.as_ref(),
+                                &slots_lane0,
+                                self.num_heads as u32,
+                                self.qk_scale_factor as f32,
+                                self.qk_norm_eps,
+                                rope_dims,
+                                rope_base,
+                                rope_scale,
+                                traditional_rope,
+                            ) {
+                                #[cfg(any(test, feature = "test-hooks"))]
+                                TEST_MUSE_QKV_PREP_CALLS.with(|c| c.set(c.get() + 1));
+
+                                let mut gated_lanes: Vec<MxArray> = Vec::with_capacity(rows.len());
+                                let mut row_start = 0i64;
+                                let mut q_staged_opt = Some(q_staged0);
+                                for (lane_idx, row) in rows.iter().enumerate() {
+                                    let qlen = i64::from(row.query_len);
+                                    let row_end = row_start + qlen;
+                                    let q_staged = if lane_idx == 0 {
+                                        q_staged_opt.take().ok_or_else(|| {
+                                            Error::from_reason("missing lane 0 q_staged")
+                                        })?
+                                    } else {
+                                        let qkv_lane =
+                                            combined_2d.slice_axis(0, row_start, row_end)?;
+                                        let slots_lane =
+                                            slots_arr.slice_axis(0, row_start, row_end)?;
+                                        let offsets_lane = if self.rope_theta.is_some() {
+                                            Some(offsets.slice_axis(0, row_start, row_end)?)
+                                        } else {
+                                            None
+                                        };
+                                        let qs = adapter
+                                            .muse_qkv_prep_d128(
+                                                paged_idx,
+                                                &qkv_lane,
+                                                offsets_lane.as_ref(),
+                                                &slots_lane,
+                                                self.num_heads as u32,
+                                                self.qk_scale_factor as f32,
+                                                self.qk_norm_eps,
+                                                rope_dims,
+                                                rope_base,
+                                                rope_scale,
+                                                traditional_rope,
+                                            )
+                                            .map_err(Error::from_reason)?;
+                                        #[cfg(any(test, feature = "test-hooks"))]
+                                        TEST_MUSE_QKV_PREP_CALLS.with(|c| c.set(c.get() + 1));
+                                        qs
+                                    };
+                                    adapter
+                                        .activate_request(row.seq_id)
+                                        .map_err(Error::from_reason)?;
+                                    let pos_i32 = row.first_logical_position as i32;
+                                    let qlen_i32 = row.query_len as i32;
+                                    let pass = if row.query_len
+                                        <= mlx_paged_attn::prefill_plan::VERIFY_ROWS
+                                    {
+                                        mlx_paged_attn::prefill_plan::Pass::Verify
+                                    } else {
+                                        mlx_paged_attn::prefill_plan::Pass::Prefill
+                                    };
+                                    let gate_lane = combined_2d
+                                        .slice(&[row_start, *v_end], &[row_end, total_cols])?;
+                                    let guard = PrefillGateScopeGuard::arm(
+                                        Some(&gate_lane),
+                                        Some(&q_staged),
+                                        pos_i32,
+                                        qlen_i32,
+                                        self.num_heads as i32,
+                                        self.num_kv_heads as i32,
+                                        self.head_dim as i32,
+                                    );
+                                    let owned_q_lane;
+                                    let q_lane_ref = if Self::can_use_pre_staged_q_carrier(
+                                        guard.armed,
+                                        row.first_logical_position,
+                                        row.query_len,
+                                        false,
+                                    ) && let Some(carrier) =
+                                        self.verify_q_shape_carrier(qlen)
+                                    {
+                                        carrier
+                                    } else {
+                                        owned_q_lane =
+                                            self.lazy_q_3d_from_staged(&q_staged, qlen)?;
+                                        &owned_q_lane
+                                    };
+                                    let attn_3d = adapter
+                                        .paged_prefill_attention(
+                                            paged_idx,
+                                            q_lane_ref,
+                                            row.first_logical_position,
+                                            pass,
+                                            scale as f32,
+                                        )
+                                        .map_err(Error::from_reason)?;
+                                    let fused_rows = guard.disarm();
+                                    let lane_out = cast_if_needed(attn_3d, Some(x_dtype))?
+                                        .reshape(&[qlen, 1, q_dim])?;
+                                    if fused_rows == qlen_i32 {
+                                        gated_lanes.push(lane_out);
+                                    } else {
+                                        let gate_3d = gate_lane.expand_dims(1)?;
+                                        gated_lanes.push(Activations::sigmoid_mul_compiled(
+                                            &gate_3d, &lane_out,
+                                        )?);
+                                    }
+                                    row_start = row_end;
+                                }
+                                let refs: Vec<&MxArray> = gated_lanes.iter().collect();
+                                let output = MxArray::concatenate_many(refs, Some(0))?;
+                                return if uniform_8_lanes && self.o_proj_lane_tier_holds(q_dim)? {
+                                    let lanes = rows.len() as i64;
+                                    let reshaped = output.reshape(&[lanes, 8, q_dim])?;
+                                    self.o_proj
+                                        .forward_lanes(&reshaped)?
+                                        .reshape(&[batch, 1, hidden])
+                                } else {
+                                    self.o_proj.forward(&output)
+                                };
+                            }
                         }
                     }
                 }

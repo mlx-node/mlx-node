@@ -32,6 +32,15 @@ impl MusePendingPostFfn {
     }
 }
 
+pub(crate) fn promote_rmsnorm_cuda_device(norm: &mut RMSNorm) -> Result<usize> {
+    let mut w = norm.get_weight();
+    let promoted = w.promote_cuda_device()?;
+    if promoted > 0 {
+        norm.set_weight(&w)?;
+    }
+    Ok(promoted)
+}
+
 pub struct MuseGlimmerDecoderLayer {
     pub attention: MuseGlimmerAttention,
     pub mlp: MuseGlimmerMlp,
@@ -424,6 +433,10 @@ impl MuseGlimmerDecoderLayer {
         let mut promoted = 0usize;
         promoted += self.attention.ensure_cuda_device()?;
         promoted += self.mlp.ensure_cuda_device()?;
+        promoted += promote_rmsnorm_cuda_device(&mut self.input_layernorm)?;
+        promoted += promote_rmsnorm_cuda_device(&mut self.post_attention_layernorm)?;
+        promoted += promote_rmsnorm_cuda_device(&mut self.pre_feedforward_layernorm)?;
+        promoted += promote_rmsnorm_cuda_device(&mut self.post_feedforward_layernorm)?;
         Ok(promoted)
     }
 

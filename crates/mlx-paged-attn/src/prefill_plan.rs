@@ -97,6 +97,30 @@ pub fn verify_splits(committed: u32) -> u32 {
     scaled.clamp(u64::from(VERIFY_MIN_SPLITS), u64::from(VERIFY_MAX_SPLITS)) as u32
 }
 
+/// Page-aware CUDA verify / verify-tree split-K count for `1..=VERIFY_TREE_ROWS`
+/// rows (`16` max), tuned for NVIDIA SM80+ Tensor-Core paged prefill/verify
+/// kernels (e.g. `mlx_paged_prefill_tc_d128_gqa16_cuda` with 4 base CTAs per
+/// 8-row tile):
+/// - `pages <= 16` (`<= 512` tokens): returns `1` (direct BF16 store, zero FP32
+///   workspace writeback and zero Stage-2 reduce launch).
+/// - `17..=65` pages (SWA `<= 2048` committed + up to 16 query rows): returns
+///   `ceil(pages / 8)` clamped to `4..=8` splits (`16..=32` CTAs; `8` splits at
+///   2048 tokens = 4× less workspace DRAM than Metal's `VERIFY_MIN_SPLITS = 32`).
+/// - `pages > 65` (long full-attention contexts `> 2048` tokens): scales by
+///   `ceil(pages / 64)` clamped to `12..=32` splits (`48..=128` CTAs, saturating
+///   48+ SMs with 4× less workspace DRAM & Stage-2 reduce cost than 128 splits).
+pub fn cuda_verify_splits(committed: u32, rows: u32) -> u32 {
+    let pages = (u64::from(committed) + u64::from(rows.clamp(1, VERIFY_TREE_ROWS)))
+        .div_ceil(u64::from(PAGE_TOKENS));
+    if pages <= 16 {
+        1
+    } else if pages <= 65 {
+        pages.div_ceil(8).clamp(4, 8) as u32
+    } else {
+        pages.div_ceil(64).clamp(12, 32) as u32
+    }
+}
+
 /// Page-aware verify-tree split count for `1..=VERIFY_TREE_ROWS` rows (`16` max),
 /// used exclusively by `Pass::VerifyTree` (leaving `Pass::Verify` / `verify_splits`
 /// unchanged):
@@ -576,6 +600,44 @@ mod tests {
             vec![(140_000, 2048, false)]
         );
         assert_eq!(tile_pieces(5, 3, Some(0)), vec![(5, 3, true)]);
+    }
+
+    #[test]
+    fn cuda_verify_splits_scales_by_active_pages_and_fits_workspace_bound() {
+        // Short <= 512 tokens (<= 16 32-tok pages): direct BF16 store (splits == 1).
+        assert_eq!(cuda_verify_splits(0, 1), 1);
+        assert_eq!(cuda_verify_splits(0, 8), 1);
+        assert_eq!(cuda_verify_splits(496, 16), 1);
+        assert_eq!(cuda_verify_splits(504, 8), 1);
+        // SWA range (17..=65 pages, covering window=2048 + 1..=16 rows): 4..=8 splits.
+        assert_eq!(cuda_verify_splits(512, 8), 4);
+        assert_eq!(cuda_verify_splits(1024, 8), 5);
+        assert_eq!(cuda_verify_splits(2040, 8), 8);
+        assert_eq!(cuda_verify_splits(2048, 8), 8);
+        assert_eq!(cuda_verify_splits(2048, 16), 8);
+        // Long full-attention contexts (> 2048): 12..=32 splits.
+        assert_eq!(cuda_verify_splits(2080, 8), 12);
+        assert_eq!(cuda_verify_splits(4096, 8), 12);
+        assert_eq!(cuda_verify_splits(16384, 8), 12);
+        assert_eq!(cuda_verify_splits(32768, 8), 17);
+        assert_eq!(cuda_verify_splits(65536, 8), 32);
+        assert_eq!(cuda_verify_splits(150_000, 8), 32);
+        assert_eq!(cuda_verify_splits(150_000, 16), 32);
+        // Monotonic non-decreasing and strictly within 1..=32 <= VERIFY_MAX_SPLITS (128).
+        for rows in [1, 4, 8, 12, 16] {
+            let mut prev = 1u32;
+            for committed in [
+                0, 32, 256, 496, 504, 512, 1024, 2032, 2048, 2080, 4096, 16384, 32768, 65536,
+                150_000, 1_000_000,
+            ] {
+                let s = cuda_verify_splits(committed, rows);
+                assert!(
+                    (prev..=32).contains(&s) && s <= VERIFY_MAX_SPLITS,
+                    "rows={rows} committed={committed}: {s} not in {prev}..=32"
+                );
+                prev = s;
+            }
+        }
     }
 
     #[test]

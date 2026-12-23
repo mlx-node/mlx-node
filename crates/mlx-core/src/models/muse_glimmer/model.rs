@@ -884,8 +884,12 @@ impl MuseGlimmerInner {
         for layer in &mut self.layers {
             promoted += layer.ensure_cuda_device()?;
         }
+        promoted += super::decoder_layer::promote_rmsnorm_cuda_device(&mut self.final_norm)?;
         if let Some(ref mut head) = self.lm_head {
             promoted += head.ensure_cuda_device()?;
+        }
+        if let Some(ref mut draft) = self.dflash2 {
+            promoted += draft.ensure_cuda_device()?;
         }
         Ok(promoted)
     }
@@ -902,6 +906,33 @@ impl MuseGlimmerInner {
     /// `block_boundary_draft_window` (used on prefill so prompt junctions, extra heads,
     /// and rolling prefill checkpoints have exact detached snapshots; best-effort: never
     /// fails the target forward).
+    /// Whether `win` covers the full logical DFlash2 sliding window required to
+    /// rebuild a parked/restored draft context at `position`.
+    ///
+    /// Live windows carry `+block_size` guard slots (`2048 + 16 = 2064`), so
+    /// after restoring a `2048`-slot StateDisk window and appending fewer than
+    /// `block_size` tokens, `win.begin()` lags `position - win.slots()` while
+    /// still covering `[position.saturating_sub(logical_slots), position)`.
+    pub(crate) fn draft_window_covers_position(
+        &self,
+        win: &DraftContextWindow,
+        position: u32,
+    ) -> bool {
+        if position == 0 || win.end() != position {
+            return false;
+        }
+        if let Some(draft) = self.dflash2.as_ref() {
+            let needed_slots = u32::try_from(draft.config.sliding_window)
+                .ok()
+                .unwrap_or_else(|| win.slots());
+            win.width() == draft.config.context_width()
+                && win.slots() >= needed_slots
+                && win.begin() <= position.saturating_sub(needed_slots)
+        } else {
+            win.begin() <= position.saturating_sub(win.slots())
+        }
+    }
+
     pub(crate) fn record_fused_to_draft_window_best_effort(
         &mut self,
         seq_id: SeqId,
@@ -937,16 +968,21 @@ impl MuseGlimmerInner {
             return;
         };
         let width = draft.config.context_width();
-        let Ok(slots) = u32::try_from(draft.config.sliding_window) else {
+        let Ok(logical_slots) = u32::try_from(draft.config.sliding_window) else {
             return;
         };
-        if width == 0 || slots == 0 {
+        if width == 0 || logical_slots == 0 {
             return;
         }
         let Some(rt) = self.paged.as_mut() else {
             return;
         };
         let bs = rt.coordinator.full_adapter().block_size().max(1);
+        // Reserve `bs` guard slots on the live decode ring (e.g. 2048 + 16 = 2064,
+        // +60 KB VRAM) so off-boundary turn ends (`end_pos - boundary <= bs - 1`)
+        // never overwrite the oldest rows of `[boundary - logical_slots, boundary)`
+        // before lazy packing in `maybe_capture_state_boundary_best_effort`.
+        let live_slots = logical_slots.saturating_add(bs);
         let snap_step = if snapshot_every_block {
             Some(bs)
         } else if rt.uses_state_disk() {
@@ -965,16 +1001,27 @@ impl MuseGlimmerInner {
         }
         let res = (|| -> Result<()> {
             let win = match rt.draft_windows.entry(seq_id) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    let w = e.into_mut();
+                    if w.end() != first_pos {
+                        if w.slots() < live_slots {
+                            *w = DraftContextWindow::new(width, live_slots)?;
+                        }
+                        w.restart(first_pos);
+                    } else if w.slots() < live_slots {
+                        // One-time upgrade of a `logical_slots` window restored
+                        // from `PackedDraftWindow::to_window()` so subsequent
+                        // off-boundary turn ends retain `[boundary - logical_slots, boundary)`.
+                        *w = w.repack_into_slots(live_slots)?;
+                    }
+                    w
+                }
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    let mut w = DraftContextWindow::new(width, slots)?;
+                    let mut w = DraftContextWindow::new(width, live_slots)?;
                     w.restart(first_pos);
                     e.insert(w)
                 }
             };
-            if win.end() != first_pos {
-                win.restart(first_pos);
-            }
             let end_pos = first_pos.saturating_add(rows);
             let boundary = snap_step.map_or(0, |step| (end_pos / step) * step);
             if boundary > first_pos && boundary < end_pos {
@@ -1116,52 +1163,28 @@ impl MuseGlimmerInner {
         if boundary == 0 || !boundary.is_multiple_of(bs) || boundary as usize > tokens.len() {
             return;
         }
-        let has_exact_boundary = rt
-            .block_boundary_draft_window
-            .get(&seq_id)
-            .is_some_and(|(wb, _)| *wb == boundary);
-        if !has_exact_boundary && let Some(win) = rt.draft_windows.get(&seq_id) {
-            let slots = win.slots();
-            let needed_begin = boundary.saturating_sub(slots);
-            // Live `win` still holds every row in `[needed_begin, boundary)` un-overwritten
-            // iff `win.end() >= boundary && win.begin() <= needed_begin` (covers both
-            // exact-boundary `win.end() == boundary` at any depth and pre-wrap
-            // `win.end() <= slots` mid-block turn-end/preemption captures without an
-            // extra GPU `deep_copy`).
-            if win.end() >= boundary && win.begin() <= needed_begin {
-                match win.host_bytes().and_then(|raw| {
-                    PackedDraftWindow::from_raw(raw, win.width(), slots, needed_begin, boundary)
-                }) {
-                    Ok(packed) => {
-                        rt.block_boundary_draft_window.insert(
-                            seq_id,
-                            (boundary, BoundaryDraftWindow::from_packed(boundary, packed)),
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            seq_id,
-                            boundary,
-                            error = %err,
-                            "Muse-Glimmer on-demand boundary draft window pack failed"
-                        );
-                    }
-                }
-            }
-        }
-        let draft_win = rt
+        // Defer any device-to-host draft-window readback and guard-slot repack until
+        // `capture_boundary_with_source` confirms no existing complete RAM/SSD entry
+        // can be reused for this lineage.
+        let draft_source = rt
             .block_boundary_draft_window
             .get(&seq_id)
             .filter(|(wb, _)| *wb == boundary)
-            .map(|(_, w)| w);
-        if let Err(err) = rt.state_store.capture_boundary(
+            .map(|(_, w)| super::state_disk::DraftWindowSource::Boundary(w))
+            .or_else(|| {
+                rt.draft_windows
+                    .get(&seq_id)
+                    .map(super::state_disk::DraftWindowSource::LiveDevice)
+            });
+        if let Err(err) = rt.state_store.capture_boundary_with_source(
             &mut rt.coordinator,
             seq_id,
             tokens,
+            &[],
             boundary,
             cache_salt,
             class,
-            draft_win,
+            draft_source,
             opts,
         ) {
             tracing::warn!(
@@ -1508,15 +1531,21 @@ impl MuseGlimmerInner {
             };
         }
 
-        // 2b. Metal Apple10+ fused 2-stage zero-DRAM greedy argmax for uniform `q4ku` LM head
-        //     (`M = 3..=32` matches `try_q4k_head_f32` MatmulLaneQuads bit-for-bit with exact
-        //     in-kernel `softcap`; `M = 1..=2` falls through to FP32 column logits for exact parity).
+        // 2b. Metal Apple10+ / CUDA fused 2-stage zero-DRAM greedy argmax for `q4k@t64` LM head
+        //     (Metal: uniform `q4ku`, `M = 3..=32` matches `try_q4k_head_f32` MatmulLaneQuads
+        //     bit-for-bit with exact in-kernel `softcap` while `M = 1..=2` falls through to FP32
+        //     column logits for exact parity; CUDA: `M = 1..=32` `Tiled64` `Q4_K`).
+        let q4k_argmax_m_ok = if crate::accelerator::cuda_ops_available() {
+            (1..=32).contains(&m)
+        } else {
+            (3..=32).contains(&m)
+        };
         if greedy_argmax
             && !has_bias
             && cap.is_finite()
             && cap >= 0.0
             && in_dtype == DType::BFloat16
-            && (3..=32).contains(&m)
+            && q4k_argmax_m_ok
             && let Some(head @ LinearProj::Quantized(ql)) = self.lm_head.as_ref()
             && ql.get_weight().shape_at(0)? as usize == vocab
             && let Some(ids) = head.try_q4k_head_argmax(&lm_in, cap)?
@@ -4205,22 +4234,42 @@ impl MuseGlimmerInner {
     }
 
     pub fn draft_window_bounds_for_test(&self, seq_id: SeqId) -> Option<(u32, u32)> {
+        let logical_slots = self
+            .dflash2
+            .as_ref()
+            .and_then(|d| u32::try_from(d.config.sliding_window).ok());
         self.paged
             .as_ref()
             .and_then(|rt| rt.draft_windows.get(&seq_id))
-            .map(|w| (w.begin(), w.end()))
+            .map(|w| {
+                let begin = match logical_slots {
+                    Some(s) => w.begin().max(w.end().saturating_sub(s)),
+                    None => w.begin(),
+                };
+                (begin, w.end())
+            })
     }
 
     pub fn block_boundary_draft_window_bounds_for_test(
         &self,
         seq_id: SeqId,
     ) -> Option<(u32, u32, u32)> {
+        let logical_slots = self
+            .dflash2
+            .as_ref()
+            .and_then(|d| u32::try_from(d.config.sliding_window).ok());
         self.paged
             .as_ref()
             .and_then(|rt| rt.block_boundary_draft_window.get(&seq_id))
             .map(|(b, w)| {
                 let (begin, end) = match &w.payload {
-                    super::state_disk::DraftWindowPayload::Device(dw) => (dw.begin(), dw.end()),
+                    super::state_disk::DraftWindowPayload::Device(dw) => {
+                        let begin = match logical_slots {
+                            Some(s) => dw.begin().max(dw.end().saturating_sub(s)),
+                            None => dw.begin(),
+                        };
+                        (begin, dw.end())
+                    }
                     super::state_disk::DraftWindowPayload::Packed(dw) => (dw.begin, dw.end),
                 };
                 (*b, begin, end)
@@ -4474,4 +4523,394 @@ pub mod spec_paged_settle_tests {
     pub use super::spec_paged_settle_tests_inner::{
         BLOCK_SIZE, maybe_tiny_inner, maybe_tiny_inner_sized, maybe_tiny_inner_with_shape,
     };
+}
+
+#[cfg(test)]
+mod draft_window_off_boundary_tests {
+    use super::super::kv_cache::{compute_layer_kv_cache_groups, compute_layer_kv_cache_specs};
+    use super::super::output_parser::SPEC_JSON;
+    use super::super::state_disk::{CaptureOptions, MuseStateGeometry};
+    use super::*;
+    use crate::disk_tier::store::StateClass;
+    use crate::models::muse_glimmer::dflash2::load_muse_dflash2_from_dir;
+    use crate::models::qwen3_5::dflash2::write_test_checkpoint;
+    use crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
+    use crate::transformer::{AttentionKind, KVCacheDType};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn off_boundary_decode_turn_end_captures_complete_2048_slot_packed_draft_window() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        const TEST_BS: u32 = 16;
+        const SLIDING_WINDOW: u32 = 2048;
+        const WIDTH: usize = 256;
+        let json = format!(
+            r#"{{"model_type":"muse_glimmer","image_token_id":60,
+                "video_token_id":61,"out_hidden_size":{WIDTH},
+                "projector_hidden_size":{WIDTH},"projector_hidden_act":"gelu",
+                "text_config":{{
+                  "model_type":"muse_glimmer_text",
+                  "hidden_size":{WIDTH},"intermediate_size":{WIDTH},
+                  "num_hidden_layers":4,
+                  "num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,
+                  "vocab_size":64,"sliding_window":16,
+                  "max_position_embeddings":4096,
+                  "rms_norm_eps":1e-5,"post_norm_eps":1e-8,
+                  "qk_scale_factor":1.0,"output_multiplier":1.0,
+                  "final_logit_softcapping":20.0,
+                  "tie_word_embeddings":true,
+                  "layer_types":["sliding_attention","full_attention",
+                                 "sliding_attention","full_attention"],
+                  "layer_rope_theta":[500000.0,0,500000.0,0]}},
+                "vision_config":{{"model_type":"muse_glimmer_vision",
+                  "hidden_size":1536,"num_hidden_layers":50,
+                  "intermediate_size":8960,"num_attention_heads":16,
+                  "patch_size":14,"merge_size":2,"patch_temporal":2,
+                  "pos_emb_height":32,"pos_emb_width":32,
+                  "layer_norm_eps":1e-5}}}}"#
+        );
+        let config = MuseGlimmerConfig::from_json_str(&json).unwrap();
+        let specs = compute_layer_kv_cache_specs(&config, TEST_BS, KVCacheDType::BFloat16).unwrap();
+        let groups =
+            compute_layer_kv_cache_groups(&config, TEST_BS, KVCacheDType::BFloat16, 4096).unwrap();
+        let mut adapters = Vec::with_capacity(groups.len());
+        for group in &groups {
+            let blocks = match group.attention_kind {
+                AttentionKind::Full => 512u32,
+                AttentionKind::SlidingWindow { .. } => 512u32,
+            };
+            let allocator = Arc::new(std::sync::Mutex::new(mlx_paged_attn::BlockAllocator::new(
+                blocks, blocks, TEST_BS,
+            )));
+            let pool_cfg = mlx_paged_attn::PagedAttentionConfig {
+                block_size: TEST_BS,
+                num_kv_heads: 1,
+                head_size: 32,
+                num_layers: 2,
+                ..mlx_paged_attn::PagedAttentionConfig::default()
+            };
+            let pool = match mlx_paged_attn::LayerKVPool::new_for_test(
+                pool_cfg,
+                blocks,
+                2,
+                mlx_paged_attn::metal::MetalDtype::BFloat16,
+            ) {
+                Ok(p) => Arc::new(p),
+                Err(err) if err.contains("No Metal device found") => return,
+                Err(err) => panic!("LayerKVPool::new_for_test failed: {err}"),
+            };
+            let adapter = match group.attention_kind {
+                AttentionKind::Full => PagedKVCacheAdapter::new(allocator, pool, TEST_BS),
+                AttentionKind::SlidingWindow { sliding_window } => {
+                    PagedKVCacheAdapter::new_sliding(allocator, pool, TEST_BS, sliding_window, 4096)
+                }
+            }
+            .unwrap();
+            adapters.push(adapter);
+        }
+        let coordinator = HybridKVCacheCoordinator::new(&specs, groups, adapters, 4).unwrap();
+        let paged = MusePagedRuntime::from_coordinator(
+            coordinator,
+            Vec::new(),
+            Vec::new(),
+            PREFILL_STEP_SIZE as usize,
+            Arc::new(CacheRecency::new()),
+        );
+        let mut inner = MuseGlimmerInner {
+            model_id: next_muse_model_id(),
+            embed_tokens: Embedding::new(64, WIDTH as u32).unwrap(),
+            final_norm: RMSNorm::new(WIDTH as u32, Some(1e-5)).unwrap(),
+            config,
+            layers: Vec::new(),
+            lm_head: None,
+            caches: Vec::new(),
+            tokenizer: None,
+            response_template: Arc::new(
+                ResponseTemplate::from_tokenizer_config_str(SPEC_JSON).unwrap(),
+            ),
+            cached_token_history: Vec::new(),
+            turn_cancel: None,
+            gen_defaults: crate::engine::ModelGenerationDefaults::default(),
+            dflash: None,
+            dflash_turn_state: None,
+            dflash_context: None,
+            dflash2: None,
+            dflash2_identity: None,
+            dflash2_turn_contexts: HashMap::new(),
+            scheduled_dflash_states: HashMap::new(),
+            scheduled_dflash_verify: None,
+            cache_recency: Arc::new(CacheRecency::new()),
+            paged: Some(paged),
+            pool_guards: Vec::new(),
+            memory_plan: None,
+            memory_registration: None,
+            wired: None,
+            decode_share: DEFAULT_DECODE_SHARE,
+            max_context: None,
+            activations: Activations::Auto,
+            kv_format: KvFormat::Bf16,
+            disk_options: DiskTierOptions::default(),
+            weight_bytes_cached: 0,
+            row_exact_decode_projections: false,
+            output_multiplier_folded: false,
+            decode_tuning: crate::engine::decode_tuning::DecodeTuning::default(),
+            decode_timing: None,
+            active_paged_seq: 0,
+            active_flat_session: false,
+            sliding_cold_checkpoints: HashMap::new(),
+            commit_flushed_dflash_seqs: HashSet::new(),
+            prefill_runs: HashMap::new(),
+        };
+
+        let work = std::env::temp_dir().join(format!(
+            "muse_dw_off_boundary_{}_{}",
+            std::process::id(),
+            inner.model_id
+        ));
+        let draft_dir = work.join("draft");
+        std::fs::create_dir_all(&draft_dir).unwrap();
+        let draft_json = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 63,
+                "selector_rank": 64,
+                "selector_top_k": 4,
+                "target_layer_ids": [0, 2]
+            },
+            "head_dim": 64,
+            "hidden_size": WIDTH,
+            "intermediate_size": WIDTH,
+            "is_causal": false,
+            "layer_types": ["sliding_attention"],
+            "max_position_embeddings": 4096,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 1,
+            "num_key_value_heads": 1,
+            "num_target_layers": 4,
+            "rms_norm_eps": 1e-5,
+            "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+            "sliding_window": SLIDING_WINDOW,
+            "vocab_size": 64
+        });
+        write_test_checkpoint(&draft_dir, &draft_json).unwrap();
+        let (draft, _) = load_muse_dflash2_from_dir(&draft_dir, &inner.config).unwrap();
+        inner.dflash2_identity = draft.context_fusion_fingerprint().ok();
+        inner.dflash2 = Some(draft);
+        {
+            let dflash2_cfg = inner.dflash2.as_ref().map(|d| &d.config);
+            let rt = inner.paged.as_mut().unwrap();
+            let geom = MuseStateGeometry::from_coordinator_and_draft(
+                &inner.config,
+                &rt.coordinator,
+                dflash2_cfg,
+            )
+            .unwrap();
+            rt.state_store.set_geometry(geom);
+        }
+
+        // Turn 1: record 2048 + 23 = 2071 rows via decode path (off 16-token boundary 2064).
+        let seq1 = 101u32;
+        let end_pos1 = SLIDING_WINDOW + 23; // 2071
+        let boundary1 = (end_pos1 / TEST_BS) * TEST_BS; // 2064
+        let tokens1: Vec<u32> = (0..end_pos1).map(|i| (i % 50) + 1).collect();
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(seq1).unwrap();
+            rt.coordinator.reserve_rows_all(seq1, end_pos1).unwrap();
+            rt.coordinator.record_tokens_all(seq1, &tokens1).unwrap();
+            rt.seq_reuse_cache.insert(seq1, true);
+        }
+        let fused1 =
+            MxArray::zeros(&[1, end_pos1 as i64, WIDTH as i64], Some(DType::BFloat16)).unwrap();
+        inner.record_fused_to_draft_window_decode_best_effort(seq1, 0, &fused1);
+        inner.maybe_capture_state_boundary_best_effort(
+            seq1,
+            &tokens1,
+            boundary1,
+            0,
+            StateClass::Ordinary,
+            CaptureOptions::default(),
+        );
+        let packed1 = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .state_store
+            .store
+            .entries()
+            .find(|e| e.depth() == boundary1 as usize)
+            .and_then(|e| e.ram())
+            .and_then(|a| a.draft_window.clone())
+            .expect("turn-1 off-boundary capture must publish a PackedDraftWindow");
+        assert_eq!(packed1.slots, SLIDING_WINDOW);
+        assert_eq!(packed1.begin, boundary1 - SLIDING_WINDOW); // 16
+        assert_eq!(packed1.end, boundary1); // 2064
+        assert!(packed1.is_complete_for(boundary1));
+
+        // Turn 2: simulate ram_state restore (`packed1.to_window()` has 2048 slots)
+        // followed by 23 more decoded rows (`end_pos2 = 2087`, off boundary `2080`).
+        let seq2 = 102u32;
+        let end_pos2 = boundary1 + 23; // 2087
+        let boundary2 = (end_pos2 / TEST_BS) * TEST_BS; // 2080
+        let tokens2: Vec<u32> = (0..end_pos2).map(|i| (i % 50) + 1).collect();
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(seq2).unwrap();
+            rt.coordinator.reserve_rows_all(seq2, end_pos2).unwrap();
+            rt.coordinator.record_tokens_all(seq2, &tokens2).unwrap();
+            rt.seq_reuse_cache.insert(seq2, true);
+            rt.draft_windows.insert(seq2, packed1.to_window().unwrap());
+        }
+        let fused2 = MxArray::zeros(&[1, 23, WIDTH as i64], Some(DType::BFloat16)).unwrap();
+        inner.record_fused_to_draft_window_decode_best_effort(seq2, boundary1, &fused2);
+        inner.maybe_capture_state_boundary_best_effort(
+            seq2,
+            &tokens2,
+            boundary2,
+            0,
+            StateClass::Ordinary,
+            CaptureOptions::default(),
+        );
+        let packed2 = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .state_store
+            .store
+            .entries()
+            .find(|e| e.depth() == boundary2 as usize)
+            .and_then(|e| e.ram())
+            .and_then(|a| a.draft_window.clone())
+            .expect("turn-2 post-restore off-boundary capture must publish a PackedDraftWindow");
+        assert_eq!(packed2.slots, SLIDING_WINDOW);
+        assert_eq!(packed2.begin, boundary2 - SLIDING_WINDOW); // 32
+        assert_eq!(packed2.end, boundary2); // 2080
+        assert!(packed2.is_complete_for(boundary2));
+
+        // Second capture of the same complete boundary (both via guard-slotted live
+        // device window and via guard-slotted `block_boundary_draft_window::Device`)
+        // must reuse the existing entry without performing any device readback/repack.
+        let seq3 = 103u32;
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator.reset_scheduled_request(seq3).unwrap();
+            rt.coordinator.reserve_rows_all(seq3, end_pos2).unwrap();
+            rt.coordinator.record_tokens_all(seq3, &tokens2).unwrap();
+            rt.seq_reuse_cache.insert(seq3, true);
+        }
+        let fused3 =
+            MxArray::zeros(&[1, end_pos2 as i64, WIDTH as i64], Some(DType::BFloat16)).unwrap();
+        inner.record_fused_to_draft_window_decode_best_effort(seq3, 0, &fused3);
+        let before_reuse =
+            super::super::state_disk::DEVICE_DRAFT_WINDOW_READBACK_COUNT.load(Ordering::Relaxed);
+        inner.maybe_capture_state_boundary_best_effort(
+            seq3,
+            &tokens2,
+            boundary2,
+            0,
+            StateClass::Ordinary,
+            CaptureOptions::default(),
+        );
+        let after_live_reuse =
+            super::super::state_disk::DEVICE_DRAFT_WINDOW_READBACK_COUNT.load(Ordering::Relaxed);
+        assert_eq!(
+            after_live_reuse, before_reuse,
+            "second capture of complete entry via live guard-slotted device window must skip readback"
+        );
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            let snap = rt
+                .draft_windows
+                .get_mut(&seq3)
+                .unwrap()
+                .detach_snapshot()
+                .unwrap();
+            rt.block_boundary_draft_window.insert(
+                seq3,
+                (boundary2, BoundaryDraftWindow::from_device(boundary2, snap)),
+            );
+        }
+        inner.maybe_capture_state_boundary_best_effort(
+            seq3,
+            &tokens2,
+            boundary2,
+            0,
+            StateClass::Ordinary,
+            CaptureOptions::default(),
+        );
+        let after_boundary_reuse =
+            super::super::state_disk::DEVICE_DRAFT_WINDOW_READBACK_COUNT.load(Ordering::Relaxed);
+        assert_eq!(
+            after_boundary_reuse, before_reuse,
+            "second capture of complete entry via BoundaryDraftWindow::Device must skip readback"
+        );
+        assert!(
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_boundary_draft_window
+                .get(&seq3)
+                .and_then(|(_, bdw)| bdw.as_device())
+                .is_some(),
+            "reuse fast-path must leave the device boundary snapshot untouched"
+        );
+
+        // Restoring a full 2048-slot window, upgrading to 2048+bs guard slots,
+        // and appending fewer than one block (5 tokens) must still satisfy the
+        // shared logical coverage check used by both draft restore and governor
+        // immediate-reclaim (`FreeNow`) classification.
+        let seq4 = 104u32;
+        let fused4 = MxArray::zeros(&[1, 5, WIDTH as i64], Some(DType::BFloat16)).unwrap();
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.draft_windows.insert(seq4, packed1.to_window().unwrap());
+        }
+        inner.record_fused_to_draft_window_decode_best_effort(seq4, boundary1, &fused4);
+        let frontier4 = boundary1 + 5;
+        let win4 = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .draft_windows
+            .get(&seq4)
+            .expect("guard-upgraded window must exist");
+        assert_eq!(win4.slots(), SLIDING_WINDOW + TEST_BS);
+        assert_eq!(win4.end(), frontier4);
+        assert!(
+            win4.begin() > frontier4.saturating_sub(win4.slots()),
+            "guard-slot upgrade starts later than frontier - physical_slots"
+        );
+        assert!(
+            inner.draft_window_covers_position(win4, frontier4),
+            "restored + sub-block-appended guard-slotted window must remain immediately reclaimable"
+        );
+
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn cuda_and_default_state_disk_forward_arith_epochs_are_distinct() {
+        assert_ne!(
+            super::super::state_disk::MUSE_CUDA_FORWARD_ARITH_VERSION,
+            super::super::state_disk::MUSE_FORWARD_ARITH_VERSION
+        );
+        let resolved = super::super::state_disk::resolved_forward_arith_version();
+        if crate::accelerator::cuda_ops_available() {
+            assert_eq!(
+                resolved,
+                super::super::state_disk::MUSE_CUDA_FORWARD_ARITH_VERSION
+            );
+        } else {
+            assert_eq!(
+                resolved,
+                super::super::state_disk::MUSE_FORWARD_ARITH_VERSION
+            );
+        }
+    }
 }

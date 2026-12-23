@@ -2327,6 +2327,85 @@ impl MLPVariant {
         up_proj.try_store_epilogue(x, &gate, StoreEpilogue::Swiglu)
     }
 
+    /// CUDA fused `gate_up` K-quant (`q4k@t64` / `q4ku@t64`) SwiGLU matmul:
+    /// computes `silu(gate) * up` directly into `[..., split]` BF16,
+    /// eliminating the `[..., 2 * split]` stacked intermediate buffer and
+    /// separate `swiglu_from_stacked` launch. Returns `Ok(None)` on non-CUDA or
+    /// off-contract shapes/modes for clean fallback to `gate_up.forward` +
+    /// `Activations::swiglu_from_stacked`.
+    fn cuda_kquant_swiglu_stacked(
+        x: &MxArray,
+        merged: &QuantizedLinear,
+        split: i64,
+    ) -> Result<Option<MxArray>> {
+        use crate::array::DType;
+        if !crate::accelerator::cuda_ops_available() || x.dtype()? != DType::BFloat16 {
+            return Ok(None);
+        }
+        let (base, tiled) = crate::models::quant_dispatch::split_kquant_layout(&merged.mode);
+        if !matches!(base, "q4k" | "q4ku")
+            || !tiled
+            || merged.bias.is_some()
+            || merged.outer_scale.is_some()
+            || merged.hadamard.is_some()
+            || merged.input_amax.is_some()
+            || merged.fp8_dequant_weight.is_some()
+            || merged.s_w.is_some()
+            || merged.decode_sidecars.is_some()
+            || merged.output_layout != QuantizedOutputLayout::Native
+        {
+            return Ok(None);
+        }
+        let Some(biases) = merged.biases.as_ref() else {
+            return Ok(None);
+        };
+        if split <= 0 || merged.weight.shape_at(0)? != split.saturating_mul(2) {
+            return Ok(None);
+        }
+        let ndim = x.ndim()?;
+        if ndim < 2 {
+            return Ok(None);
+        }
+        let mode_owned;
+        let mode_ptr = match intern_quant_mode(merged.mode.as_str()) {
+            Some(cstr) => cstr.as_ptr(),
+            None => {
+                mode_owned = CString::new(merged.mode.as_str())
+                    .map_err(|e| Error::from_reason(format!("Invalid mode string: {e}")))?;
+                mode_owned.as_ptr()
+            }
+        };
+        let mut out: *mut sys::mlx_array = std::ptr::null_mut();
+        // SAFETY: all input array handles are live, `mode_ptr` is NUL-terminated,
+        // and `out` is a writable output handle slot.
+        let ok = unsafe {
+            sys::mlx_kquant_matmul_swiglu_stacked_cuda(
+                x.as_raw_ptr(),
+                merged.weight.as_raw_ptr(),
+                merged.scales.as_raw_ptr(),
+                biases.as_raw_ptr(),
+                mode_ptr,
+                &mut out,
+            )
+        };
+        if !ok || out.is_null() {
+            if !out.is_null() {
+                unsafe { sys::mlx_array_delete(out) };
+            }
+            return Ok(None);
+        }
+        let mut result = MxArray::from_handle(out, "kquant_matmul_swiglu_stacked_cuda")?;
+        if result.ndim()? != ndim {
+            let x_shape = x.shape()?;
+            result = result.reshape(&with_last(x_shape.as_ref(), split))?;
+        }
+        let k = x.shape_at(ndim - 1)?;
+        if k > 0 && x.size()? as i64 / k == 1 && !crate::accelerator::caps().is_unified_memory {
+            merged.clear_cuda_dense_prefill();
+        }
+        Ok(Some(result))
+    }
+
     fn quantized_activated(
         x: &MxArray,
         gate_proj: &QuantizedLinear,
@@ -2335,6 +2414,9 @@ impl MLPVariant {
     ) -> Result<MxArray> {
         if let Some(pair) = gate_up {
             let (merged, split) = &**pair;
+            if let Some(activated) = Self::cuda_kquant_swiglu_stacked(x, merged, *split)? {
+                return Ok(activated);
+            }
             let combined = merged.forward(x)?;
             let last = combined.ndim()? - 1;
             if combined.shape_at(last)? == *split * 2 {
@@ -4735,8 +4817,8 @@ impl QuantizedLinear {
     /// Pre-bakes `float2(float(d) * float(sc), -(float(dmin) * float(m)))` into
     /// `self.biases` (`[N, K/128]` Float32 = 8 B/256) and replaces `self.scales`
     /// (`16 B/256`) with a 1-byte `[1]` Uint8 sentinel (saving 12 B/256 = 8.1%
-    /// weight DRAM). Gated on Apple10+ Metal 4 NAX support and disabled when
-    /// `MLX_KQUANT_Q4K_UNIFORM=0`. Returns `Ok(true)` if compacted.
+    /// weight DRAM). Gated on Apple10+ Metal 4 NAX or CUDA SM >= 80 support and
+    /// disabled when `MLX_KQUANT_Q4K_UNIFORM=0`. Returns `Ok(true)` if compacted.
     pub fn try_compact_q4k_uniform(&mut self) -> Result<bool> {
         if self.q4k_uniform
             || self.mode != "q4k@t64"
@@ -4749,7 +4831,7 @@ impl QuantizedLinear {
             || self.s_w.is_some()
             || self.decode_sidecars.is_some()
             || self.planes.is_some()
-            || crate::accelerator::cuda_ops_available()
+            || self.has_settled_cuda_host_storage()
         {
             return Ok(false);
         }
@@ -4758,17 +4840,24 @@ impl QuantizedLinear {
         {
             return Ok(false);
         }
-        #[cfg(not(target_os = "macos"))]
-        {
+        let backend_ok = if crate::accelerator::cuda_ops_available() {
+            crate::kernels::inkling2::sm80_available()
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                // SAFETY: nullary Metal Apple10+ capability query.
+                unsafe { sys::mlx_kquant_q4k_matrix_nax_supported() }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        };
+        if !backend_ok {
             return Ok(false);
         }
-        #[cfg(target_os = "macos")]
         {
             use crate::array::DType;
-            // SAFETY: nullary Metal Apple10+ capability query.
-            if !unsafe { sys::mlx_kquant_q4k_matrix_nax_supported() } {
-                return Ok(false);
-            }
             let Some(biases) = self.biases.as_ref() else {
                 return Ok(false);
             };
@@ -6526,7 +6615,8 @@ impl QuantizedLinear {
     }
 
     fn try_q4k_head_argmax_inner(&self, x: &MxArray, softcap: f32) -> Result<Option<MxArray>> {
-        if !self.q4k_uniform
+        let cuda = crate::accelerator::cuda_ops_available();
+        if (!cuda && !self.q4k_uniform)
             || !softcap.is_finite()
             || softcap < 0.0
             || self.mode != "q4k@t64"
@@ -7484,13 +7574,17 @@ impl QuantizedLinear {
             };
             let k = x.shape_at(x.ndim()?.saturating_sub(1))?;
             let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
-            if (1..=16).contains(&rows)
+            let (base_mode, is_tiled) =
+                crate::models::quant_dispatch::split_kquant_layout(&self.mode);
+            let kquant_few_max_rows = if base_mode == "q4k" && is_tiled {
+                32
+            } else {
+                16
+            };
+            if (1..=kquant_few_max_rows).contains(&rows)
                 && k >= 256
                 && k % 256 == 0
-                && matches!(
-                    crate::models::quant_dispatch::split_kquant_layout(&self.mode).0,
-                    "q3k" | "q4k" | "q5k" | "q6k" | "iq4nl" | "iq4xs"
-                )
+                && matches!(base_mode, "q3k" | "q4k" | "q5k" | "q6k" | "iq4nl" | "iq4xs")
                 && x.dtype()? == crate::array::DType::BFloat16
                 && let Some(biases) = self.biases.as_ref()
                 && let Some(out) = crate::kernels::linear::kquant_matmul_few(
@@ -7508,10 +7602,7 @@ impl QuantizedLinear {
             }
             if rows >= 17
                 && k >= 512
-                && matches!(
-                    crate::models::quant_dispatch::split_kquant_layout(&self.mode).0,
-                    "q3k" | "q4k" | "q5k" | "q6k" | "iq4nl" | "iq4xs"
-                )
+                && matches!(base_mode, "q3k" | "q4k" | "q5k" | "q6k" | "iq4nl" | "iq4xs")
                 && x.dtype()? == crate::array::DType::BFloat16
                 && let Some(biases) = self.biases.as_ref()
                 && let Some(out) = crate::kernels::linear::kquant_matmul_prefill(

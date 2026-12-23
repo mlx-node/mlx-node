@@ -92,6 +92,21 @@ pub const MUSE_COLD_QUEUE_DEPTH: usize = 32;
 /// different arithmetic.
 pub const MUSE_FORWARD_ARITH_VERSION: &str = "v1";
 
+/// Forward-arithmetic epoch for CUDA (`q4ku`, `M=17..32` `KQuantFew`, fused
+/// `gate_up` SwiGLU, `muse_qkv_prep_d128`, and TC `D=128` paged attention).
+/// Isolated from `"v1"` so pre-optimization CUDA SSD prefixes are never mixed
+/// with the new arithmetic while macOS Metal `"v1"` caches stay warm.
+pub const MUSE_CUDA_FORWARD_ARITH_VERSION: &str = "v2";
+
+#[inline]
+pub(crate) fn resolved_forward_arith_version() -> &'static str {
+    if crate::accelerator::cuda_ops_available() {
+        MUSE_CUDA_FORWARD_ARITH_VERSION
+    } else {
+        MUSE_FORWARD_ARITH_VERSION
+    }
+}
+
 /// Default backoff delay (seconds) after a failed/refused SSD spill before retrying.
 const MUSE_SPILL_BACKOFF_SECS: f64 = 10.0;
 
@@ -550,10 +565,7 @@ impl BoundaryDraftWindow {
                     && dw.is_complete_for(boundary)
             }
             DraftWindowPayload::Device(dw) => {
-                dw.width() == expected_width
-                    && dw.slots() == expected_slots
-                    && dw.end() == boundary
-                    && dw.begin() == boundary.saturating_sub(expected_slots)
+                device_window_matches_geometry(dw, expected_width, expected_slots, boundary)
             }
         }
     }
@@ -566,8 +578,100 @@ impl BoundaryDraftWindow {
         if !self.matches_geometry_for(geom, boundary) {
             return Ok(None);
         }
-        let packed = self.to_packed()?;
+        let Ok(expected_slots) = u32::try_from(geom.draft_window_slots) else {
+            return Ok(None);
+        };
+        let packed = match &self.payload {
+            DraftWindowPayload::Packed(dw) => dw.clone(),
+            DraftWindowPayload::Device(dw) => {
+                pack_device_window_for_boundary(dw, expected_slots, boundary)?
+            }
+        };
         Ok(packed.is_complete_for(boundary).then_some(packed))
+    }
+}
+
+#[cfg(test)]
+pub(crate) static DEVICE_DRAFT_WINDOW_READBACK_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn device_window_matches_geometry(
+    dw: &DraftContextWindow,
+    expected_width: u32,
+    expected_slots: u32,
+    boundary: u32,
+) -> bool {
+    let needed_begin = boundary.saturating_sub(expected_slots);
+    dw.width() == expected_width
+        && dw.slots() >= expected_slots
+        && dw.end() >= boundary
+        && dw.begin() <= needed_begin
+}
+
+fn pack_device_window_for_boundary(
+    dw: &DraftContextWindow,
+    expected_slots: u32,
+    boundary: u32,
+) -> Result<PackedDraftWindow> {
+    #[cfg(test)]
+    DEVICE_DRAFT_WINDOW_READBACK_COUNT.fetch_add(1, Ordering::Relaxed);
+    if dw.slots() == expected_slots && dw.end() == boundary {
+        return PackedDraftWindow::from_window(dw);
+    }
+    let needed_begin = boundary.saturating_sub(expected_slots);
+    let raw = dw.repack_range_bytes(needed_begin, boundary, expected_slots)?;
+    PackedDraftWindow::from_raw(raw, dw.width(), expected_slots, needed_begin, boundary)
+}
+
+/// Borrowed draft-window source for [`MuseStateStore::capture_boundary_with_source`].
+///
+/// Defers any device-to-host readback and guard-slot repacking until after the
+/// store confirms no reusable RAM or disk entry already covers the lineage.
+pub(crate) enum DraftWindowSource<'a> {
+    Boundary(&'a BoundaryDraftWindow),
+    LiveDevice(&'a DraftContextWindow),
+}
+
+impl DraftWindowSource<'_> {
+    fn matches_geometry_for(&self, geom: &MuseStateGeometry, boundary: u32) -> bool {
+        match self {
+            Self::Boundary(w) => w.matches_geometry_for(geom, boundary),
+            Self::LiveDevice(dw) => {
+                if geom.draft_window_span_bytes == 0
+                    || geom.draft_window_width == 0
+                    || geom.draft_window_slots == 0
+                {
+                    return false;
+                }
+                let Ok(expected_width) = u32::try_from(geom.draft_window_width) else {
+                    return false;
+                };
+                let Ok(expected_slots) = u32::try_from(geom.draft_window_slots) else {
+                    return false;
+                };
+                device_window_matches_geometry(dw, expected_width, expected_slots, boundary)
+            }
+        }
+    }
+
+    fn to_packed_for(
+        &self,
+        geom: &MuseStateGeometry,
+        boundary: u32,
+    ) -> Result<Option<PackedDraftWindow>> {
+        match self {
+            Self::Boundary(w) => w.to_packed_for(geom, boundary),
+            Self::LiveDevice(dw) => {
+                if !self.matches_geometry_for(geom, boundary) {
+                    return Ok(None);
+                }
+                let Ok(expected_slots) = u32::try_from(geom.draft_window_slots) else {
+                    return Ok(None);
+                };
+                let packed = pack_device_window_for_boundary(dw, expected_slots, boundary)?;
+                Ok(packed.is_complete_for(boundary).then_some(packed))
+            }
+        }
     }
 }
 
@@ -2286,6 +2390,34 @@ impl MuseStateStore {
         draft_window: Option<&BoundaryDraftWindow>,
         opts: CaptureOptions,
     ) -> Result<Option<EntryId>> {
+        self.capture_boundary_with_source(
+            coordinator,
+            seq_id,
+            tokens,
+            extra_keys,
+            boundary,
+            cache_salt,
+            class,
+            draft_window.map(DraftWindowSource::Boundary),
+            opts,
+        )
+    }
+
+    /// Internal capture path accepting either a block-boundary snapshot or a live
+    /// guard-slotted device window so readback/repack is skipped on reuse hits.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn capture_boundary_with_source(
+        &mut self,
+        coordinator: &mut HybridKVCacheCoordinator,
+        seq_id: SeqId,
+        tokens: &[u32],
+        extra_keys: &[Vec<u64>],
+        boundary: u32,
+        cache_salt: u64,
+        class: StateClass,
+        draft_window: Option<DraftWindowSource<'_>>,
+        opts: CaptureOptions,
+    ) -> Result<Option<EntryId>> {
         let bs = coordinator.full_adapter().block_size().max(1);
         if boundary == 0 || !boundary.is_multiple_of(bs) || boundary as usize > tokens.len() {
             return Ok(None);
@@ -3936,13 +4068,14 @@ pub fn compute_persistent_identity(
     };
     let q_tag = query_precision_tag(resolved_int8_query_from(coordinator, activations));
     let arch_tag = backend_arch_tag();
+    let arith_ver = resolved_forward_arith_version();
     let tier_geo = ColdTierGeometry {
         block_size,
         num_layers,
         num_kv_heads,
         head_size,
         cache_dtype: format!(
-            "{}:{layout_tag}:{arch_tag}:q={q_tag}:arith={MUSE_FORWARD_ARITH_VERSION}",
+            "{}:{layout_tag}:{arch_tag}:q={q_tag}:arith={arith_ver}",
             geometry.kv_format.as_str()
         ),
     };
@@ -3991,6 +4124,7 @@ pub fn compute_path_identity(
         .unwrap_or_else(|_| model_dir.to_path_buf());
     let arch_tag = backend_arch_tag();
     let q_tag = query_precision_tag(int8_query_from);
+    let arith_ver = resolved_forward_arith_version();
     let kv_fp = ColdCacheFingerprint::from_components([
         b"muse-path-kv:v2".as_slice(),
         canon.to_string_lossy().as_bytes(),
@@ -3998,7 +4132,7 @@ pub fn compute_path_identity(
         geometry.kv_format.as_str().as_bytes(),
         arch_tag.as_bytes(),
         q_tag.as_bytes(),
-        MUSE_FORWARD_ARITH_VERSION.as_bytes(),
+        arith_ver.as_bytes(),
         &coordinator.full_adapter().block_size().to_le_bytes(),
     ]);
     let state_desc = geometry.geometry_string();

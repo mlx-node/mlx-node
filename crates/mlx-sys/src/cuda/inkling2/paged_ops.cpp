@@ -219,6 +219,25 @@ struct Ink2PagedKvPathCommitParams {
 };
 static_assert(sizeof(Ink2PagedKvPathCommitParams) == 32);
 
+struct Ink2PagedKvPathCommitBatchTable {
+  uint64_t k_pool[64];
+  uint64_t v_pool[64];
+  uint64_t k_scale[64];
+  uint64_t v_scale[64];
+};
+static_assert(sizeof(Ink2PagedKvPathCommitBatchTable) == 2048);
+
+struct Ink2PagedKvPathCommitBatchParams {
+  uint32_t num_copies;
+  uint32_t num_kv_heads;
+  uint32_t head_dim;
+  uint32_t block_size;
+  uint32_t kv_mode;
+  uint32_t chunk_layers;
+  uint64_t total_slots;
+};
+static_assert(sizeof(Ink2PagedKvPathCommitBatchParams) == 32);
+
 struct Ink2BlockAttnResParams {
   uint32_t rows;
   uint32_t dim;
@@ -2585,14 +2604,16 @@ class Inkling2PagedKvPathCommitCuda final : public Primitive {
       throw std::invalid_argument(
           "Inkling2PagedKvPathCommitCuda: slot index out of pool bounds");
     }
+    const bool has_scales =
+        (kv_mode_ == 0u || kv_mode_ == 3u || kv_mode_ == 4u);
     if (cu::get_use_cuda_graphs()) {
       // Only flush the active CUDA graph if one of these KV pool buffers was
       // already read by an uncommitted attention node (prevents WAR without
       // shattering 48-visit tree compaction into 48 single-layer graphs).
       commit_if_kv_pool_read(
           encoder, k_pool, v_pool,
-          kv_mode_ == 0u ? &k_scale : nullptr,
-          kv_mode_ == 0u ? &v_scale : nullptr);
+          has_scales ? &k_scale : nullptr,
+          has_scales ? &v_scale : nullptr);
     }
     if (src_copied) encoder.add_temporary(src_c);
     if (dst_copied) encoder.add_temporary(dst_c);
@@ -2601,7 +2622,7 @@ class Inkling2PagedKvPathCommitCuda final : public Primitive {
     encoder.set_input_array(dst_c);
     encoder.set_output_array(outputs[0]);
     encoder.set_output_array(outputs[1]);
-    if (kv_mode_ == 0u) {
+    if (has_scales) {
       encoder.set_output_array(outputs[2]);
       encoder.set_output_array(outputs[3]);
     }
@@ -2621,7 +2642,7 @@ class Inkling2PagedKvPathCommitCuda final : public Primitive {
     cu::KernelArgs args;
     args.append(outputs[0]);
     args.append(outputs[1]);
-    if (kv_mode_ == 0u) {
+    if (has_scales) {
       args.append(outputs[2]);
       args.append(outputs[3]);
     } else {
@@ -2641,6 +2662,203 @@ class Inkling2PagedKvPathCommitCuda final : public Primitive {
   uint32_t head_dim_;
   uint32_t block_size_;
   uint32_t kv_mode_;
+};
+
+// ============================================================================
+// 11b. Inkling2PagedKvPathCommitBatchCuda
+//      Batched multi-layer in-place KV slot compaction: processes up to 64
+//      layers per single CUDA launch via by-value device pointer table (100%
+//      CUDA-Graph safe, 0 H2D memcpy, 0 temporary allocations).
+// ============================================================================
+class Inkling2PagedKvPathCommitBatchCuda final : public Primitive {
+ public:
+  Inkling2PagedKvPathCommitBatchCuda(
+      Stream s,
+      size_t num_layers,
+      uint32_t num_kv_heads,
+      uint32_t head_dim,
+      uint32_t block_size,
+      uint32_t kv_mode)
+      : Primitive(s),
+        num_layers_(num_layers),
+        num_kv_heads_(num_kv_heads),
+        head_dim_(head_dim),
+        block_size_(block_size),
+        kv_mode_(kv_mode),
+        has_scales_(kv_mode == 0u || kv_mode == 3u || kv_mode == 4u) {}
+
+  DEFINE_NAME(Inkling2PagedKvPathCommitBatchCuda)
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs =
+        dynamic_cast<const Inkling2PagedKvPathCommitBatchCuda*>(&other);
+    return rhs != nullptr && num_layers_ == rhs->num_layers_ &&
+        num_kv_heads_ == rhs->num_kv_heads_ &&
+        head_dim_ == rhs->head_dim_ &&
+        block_size_ == rhs->block_size_ &&
+        kv_mode_ == rhs->kv_mode_ &&
+        has_scales_ == rhs->has_scales_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    const size_t n_pools = num_layers_ * (has_scales_ ? 4u : 2u);
+    std::vector<Shape> shapes;
+    shapes.reserve(n_pools);
+    for (size_t i = 0; i < n_pools; ++i) {
+      shapes.push_back(inputs[i].shape());
+    }
+    return shapes;
+  }
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error(
+        "Inkling2PagedKvPathCommitBatchCuda requires CUDA GPU");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+      override {
+    const size_t stride = has_scales_ ? 4u : 2u;
+    const size_t n_pools = num_layers_ * stride;
+    if (num_layers_ == 0u || inputs.size() != n_pools + 2u ||
+        outputs.size() != n_pools) {
+      throw std::invalid_argument(
+          "Inkling2PagedKvPathCommitBatchCuda: invalid arity");
+    }
+
+    // Alias pool & scale outputs in-place; NEVER set_input_array on aliased buffers!
+    for (size_t i = 0; i < n_pools; ++i) {
+      outputs[i].copy_shared_buffer(inputs[i]);
+    }
+
+    const array& src_slots = inputs[n_pools];
+    const array& dst_slots = inputs[n_pools + 1u];
+    const uint32_t num_copies = static_cast<uint32_t>(src_slots.shape(0));
+    if (num_copies == 0u) {
+      return;
+    }
+
+    auto& s = stream();
+    auto& encoder = cu::get_command_encoder(s);
+
+    const bool src_copied = !src_slots.flags().row_contiguous;
+    const bool dst_copied = !dst_slots.flags().row_contiguous;
+    array src_c = ensure_row_contiguous_cuda(src_slots, s, encoder);
+    array dst_c = ensure_row_contiguous_cuda(dst_slots, s, encoder);
+
+    const int64_t pool_capacity =
+        static_cast<int64_t>(inputs[0].shape(0)) *
+        static_cast<int64_t>(block_size_);
+    const I64SlotBounds src_bounds = read_or_cache_i64_slot_bounds(src_c, encoder);
+    const I64SlotBounds dst_bounds = read_or_cache_i64_slot_bounds(dst_c, encoder);
+    if (src_bounds.min_slot < 0 || dst_bounds.min_slot < 0 ||
+        src_bounds.max_slot >= pool_capacity || dst_bounds.max_slot >= pool_capacity) {
+      throw std::invalid_argument(
+          "Inkling2PagedKvPathCommitBatchCuda: slot index out of pool bounds");
+    }
+
+    if (cu::get_use_cuda_graphs()) {
+      for (size_t l = 0; l < num_layers_; ++l) {
+        const size_t base = l * stride;
+        commit_if_kv_pool_read(
+            encoder,
+            inputs[base + 0u],
+            inputs[base + 1u],
+            has_scales_ ? &inputs[base + 2u] : nullptr,
+            has_scales_ ? &inputs[base + 3u] : nullptr);
+      }
+    }
+    if (src_copied) encoder.add_temporary(src_c);
+    if (dst_copied) encoder.add_temporary(dst_c);
+
+    CUfunction fn = cu::jit_kernel(
+        encoder.device(),
+        kInk2PagedOpsCudaSrc,
+        "ink2_paged_kv_path_commit_batch_cuda");
+
+    constexpr size_t kMaxChunkLayers = 64u;
+    for (size_t l0 = 0; l0 < num_layers_;) {
+      size_t n_chunk = 0;
+      const void* chunk_ptrs[kMaxChunkLayers * 4u];
+      size_t n_ptrs = 0;
+      while (n_chunk < kMaxChunkLayers && l0 + n_chunk < num_layers_) {
+        const size_t base_out = (l0 + n_chunk) * stride;
+        bool conflict = false;
+        if (n_chunk > 0) {
+          for (size_t j = 0; j < stride && !conflict; ++j) {
+            const void* ptr = outputs[base_out + j].buffer().ptr();
+            for (size_t k = 0; k < n_ptrs; ++k) {
+              if (chunk_ptrs[k] == ptr) {
+                conflict = true;
+                break;
+              }
+            }
+          }
+        }
+        if (conflict) {
+          break;
+        }
+        for (size_t j = 0; j < stride; ++j) {
+          chunk_ptrs[n_ptrs++] = outputs[base_out + j].buffer().ptr();
+        }
+        ++n_chunk;
+      }
+
+      encoder.set_input_array(src_c);
+      encoder.set_input_array(dst_c);
+
+      Ink2PagedKvPathCommitBatchTable table{};
+      for (size_t i = 0; i < n_chunk; ++i) {
+        const size_t base_out = (l0 + i) * stride;
+        encoder.set_output_array(outputs[base_out + 0u]);
+        encoder.set_output_array(outputs[base_out + 1u]);
+        table.k_pool[i] =
+            reinterpret_cast<uint64_t>(gpu_ptr<void>(outputs[base_out + 0u]));
+        table.v_pool[i] =
+            reinterpret_cast<uint64_t>(gpu_ptr<void>(outputs[base_out + 1u]));
+        if (has_scales_) {
+          encoder.set_output_array(outputs[base_out + 2u]);
+          encoder.set_output_array(outputs[base_out + 3u]);
+          table.k_scale[i] =
+              reinterpret_cast<uint64_t>(gpu_ptr<void>(outputs[base_out + 2u]));
+          table.v_scale[i] =
+              reinterpret_cast<uint64_t>(gpu_ptr<void>(outputs[base_out + 3u]));
+        }
+      }
+
+      Ink2PagedKvPathCommitBatchParams params{
+          num_copies,
+          num_kv_heads_,
+          head_dim_,
+          block_size_,
+          kv_mode_,
+          static_cast<uint32_t>(n_chunk),
+          static_cast<uint64_t>(pool_capacity)};
+
+      cu::KernelArgs args;
+      args.append_ptr(&table);
+      args.append(src_c);
+      args.append(dst_c);
+      args.append_ptr(&params);
+
+      encoder.add_kernel_node_raw(
+          fn,
+          dim3(num_kv_heads_, static_cast<uint32_t>(n_chunk), 1),
+          dim3(128, 1, 1),
+          {},
+          0,
+          args.args());
+
+      l0 += n_chunk;
+    }
+  }
+
+ private:
+  size_t num_layers_;
+  uint32_t num_kv_heads_;
+  uint32_t head_dim_;
+  uint32_t block_size_;
+  uint32_t kv_mode_;
+  bool has_scales_;
 };
 
 // ============================================================================
@@ -3987,7 +4205,7 @@ bool paged_kv_path_commit_cuda(
   if (!k_pool_ptr || !v_pool_ptr || !k_scale_ptr || !v_scale_ptr ||
       !src_slots_ptr || !dst_slots_ptr ||
       !out_k_pool || !out_v_pool || !out_k_scale || !out_v_scale ||
-      num_kv_heads == 0 || head_dim == 0 || block_size == 0 || kv_mode > 2u) {
+      num_kv_heads == 0 || head_dim == 0 || block_size == 0 || kv_mode > 4u) {
     return false;
   }
   try {
@@ -4030,6 +4248,29 @@ bool paged_kv_path_commit_cuda(
           v_pool.shape() != Shape{nb, nkv, hd, bs}) {
         return false;
       }
+    } else if (kv_mode == 3u) {
+      if (hd % 16 != 0 ||
+          k_pool.dtype() != int8 || v_pool.dtype() != int8 ||
+          k_pool.shape() != Shape{nb, nkv, hd / 16, bs, 16} ||
+          v_pool.shape() != Shape{nb, nkv, hd, bs} ||
+          k_scale.dtype() != float32 || v_scale.dtype() != float32 ||
+          !k_scale.flags().row_contiguous || !v_scale.flags().row_contiguous ||
+          k_scale.offset() != 0 || v_scale.offset() != 0 ||
+          k_scale.shape() != Shape{nb, nkv, bs} ||
+          v_scale.shape() != Shape{nb, nkv, bs}) {
+        return false;
+      }
+    } else if (kv_mode == 4u) {
+      if (k_pool.dtype() != int8 || v_pool.dtype() != int8 ||
+          k_pool.shape() != Shape{nb, nkv, bs, hd} ||
+          v_pool.shape() != Shape{nb, nkv, bs, hd} ||
+          k_scale.dtype() != float32 || v_scale.dtype() != float32 ||
+          !k_scale.flags().row_contiguous || !v_scale.flags().row_contiguous ||
+          k_scale.offset() != 0 || v_scale.offset() != 0 ||
+          k_scale.shape() != Shape{nb, nkv, bs} ||
+          v_scale.shape() != Shape{nb, nkv, bs}) {
+        return false;
+      }
     } else {
       if (k_pool.dtype() != bfloat16 || v_pool.dtype() != bfloat16 ||
           k_pool.shape() != Shape{nb, nkv, bs, hd} ||
@@ -4067,6 +4308,226 @@ bool paged_kv_path_commit_cuda(
     return true;
   } catch (const std::exception& e) {
     mlx_trace_native_error("inkling2_paged_kv_path_commit", e.what());
+    return false;
+  }
+}
+
+bool paged_kv_path_commit_batch_cuda_impl(
+    mlx_array* const* k_pools_ptr,
+    mlx_array* const* v_pools_ptr,
+    mlx_array* const* k_scales_ptr,
+    mlx_array* const* v_scales_ptr,
+    size_t num_layers,
+    mlx_array* src_slots_ptr,
+    mlx_array* dst_slots_ptr,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    uint32_t block_size,
+    uint32_t kv_mode,
+    mlx_array** out_k_pools,
+    mlx_array** out_v_pools,
+    mlx_array** out_k_scales,
+    mlx_array** out_v_scales) {
+  constexpr size_t kMaxBatchLayers = 512u;
+  if (num_layers > 0u && num_layers <= kMaxBatchLayers) {
+    if (out_k_pools) {
+      for (size_t i = 0; i < num_layers; ++i) out_k_pools[i] = nullptr;
+    }
+    if (out_v_pools) {
+      for (size_t i = 0; i < num_layers; ++i) out_v_pools[i] = nullptr;
+    }
+    if (out_k_scales) {
+      for (size_t i = 0; i < num_layers; ++i) out_k_scales[i] = nullptr;
+    }
+    if (out_v_scales) {
+      for (size_t i = 0; i < num_layers; ++i) out_v_scales[i] = nullptr;
+    }
+  }
+  const bool has_scales = (kv_mode == 0u || kv_mode == 3u || kv_mode == 4u);
+  if (num_layers == 0u || num_layers > kMaxBatchLayers ||
+      !k_pools_ptr || !v_pools_ptr || !src_slots_ptr || !dst_slots_ptr ||
+      !out_k_pools || !out_v_pools ||
+      (has_scales &&
+       (!k_scales_ptr || !v_scales_ptr || !out_k_scales || !out_v_scales)) ||
+      num_kv_heads == 0u || head_dim == 0u || block_size == 0u ||
+      kv_mode > 4u) {
+    return false;
+  }
+  try {
+    if (!cu::is_available()) {
+      return false;
+    }
+    const auto& src_slots = *reinterpret_cast<array*>(src_slots_ptr);
+    const auto& dst_slots = *reinterpret_cast<array*>(dst_slots_ptr);
+    if (src_slots.ndim() != 1 || dst_slots.ndim() != 1 ||
+        src_slots.dtype() != int64 || dst_slots.dtype() != int64 ||
+        src_slots.shape(0) != dst_slots.shape(0)) {
+      return false;
+    }
+
+    const int nkv = static_cast<int>(num_kv_heads);
+    const int hd = static_cast<int>(head_dim);
+    const int bs = static_cast<int>(block_size);
+    if ((kv_mode == 1u && (hd % 8) != 0) || (kv_mode == 3u && (hd % 16) != 0)) {
+      return false;
+    }
+
+    const size_t stride = has_scales ? 4u : 2u;
+    std::vector<array> inputs;
+    std::vector<Shape> out_shapes;
+    std::vector<Dtype> out_dtypes;
+    inputs.reserve(num_layers * stride + 2u);
+    out_shapes.reserve(num_layers * stride);
+    out_dtypes.reserve(num_layers * stride);
+
+    int nb = 0;
+    for (size_t l = 0; l < num_layers; ++l) {
+      if (!k_pools_ptr[l] || !v_pools_ptr[l]) {
+        return false;
+      }
+      const auto& k_pool = *reinterpret_cast<array*>(k_pools_ptr[l]);
+      const auto& v_pool = *reinterpret_cast<array*>(v_pools_ptr[l]);
+      if (!k_pool.flags().row_contiguous || !v_pool.flags().row_contiguous ||
+          k_pool.offset() != 0 || v_pool.offset() != 0 ||
+          k_pool.shape(0) <= 0 || k_pool.shape(0) != v_pool.shape(0)) {
+        return false;
+      }
+      if (l == 0) {
+        nb = k_pool.shape(0);
+      } else if (k_pool.shape(0) != nb) {
+        return false;
+      }
+      if (has_scales) {
+        if (!k_scales_ptr[l] || !v_scales_ptr[l]) {
+          return false;
+        }
+        const auto& k_scale = *reinterpret_cast<array*>(k_scales_ptr[l]);
+        const auto& v_scale = *reinterpret_cast<array*>(v_scales_ptr[l]);
+        if (k_scale.dtype() != float32 || v_scale.dtype() != float32 ||
+            !k_scale.flags().row_contiguous || !v_scale.flags().row_contiguous ||
+            k_scale.offset() != 0 || v_scale.offset() != 0 ||
+            k_scale.shape() != Shape{nb, nkv, bs} ||
+            v_scale.shape() != Shape{nb, nkv, bs}) {
+          return false;
+        }
+        if (kv_mode == 0u) {
+          if (k_pool.dtype() != int8 || v_pool.dtype() != int8 ||
+              k_pool.shape() != Shape{nb, nkv, bs, hd} ||
+              v_pool.shape() != Shape{nb, nkv, hd, bs}) {
+            return false;
+          }
+        } else if (kv_mode == 3u) {
+          if (k_pool.dtype() != int8 || v_pool.dtype() != int8 ||
+              k_pool.shape() != Shape{nb, nkv, hd / 16, bs, 16} ||
+              v_pool.shape() != Shape{nb, nkv, hd, bs}) {
+            return false;
+          }
+        } else {
+          // kv_mode == 4u
+          if (k_pool.dtype() != int8 || v_pool.dtype() != int8 ||
+              k_pool.shape() != Shape{nb, nkv, bs, hd} ||
+              v_pool.shape() != Shape{nb, nkv, bs, hd}) {
+            return false;
+          }
+        }
+        inputs.push_back(k_pool);
+        inputs.push_back(v_pool);
+        inputs.push_back(k_scale);
+        inputs.push_back(v_scale);
+        out_shapes.push_back(k_pool.shape());
+        out_shapes.push_back(v_pool.shape());
+        out_shapes.push_back(k_scale.shape());
+        out_shapes.push_back(v_scale.shape());
+        out_dtypes.push_back(k_pool.dtype());
+        out_dtypes.push_back(v_pool.dtype());
+        out_dtypes.push_back(k_scale.dtype());
+        out_dtypes.push_back(v_scale.dtype());
+      } else {
+        if (kv_mode == 1u) {
+          if (k_pool.dtype() != bfloat16 || v_pool.dtype() != bfloat16 ||
+              k_pool.shape() != Shape{nb, nkv, hd / 8, bs, 8} ||
+              v_pool.shape() != Shape{nb, nkv, hd, bs}) {
+            return false;
+          }
+        } else {
+          // kv_mode == 2u
+          if (k_pool.dtype() != bfloat16 || v_pool.dtype() != bfloat16 ||
+              k_pool.shape() != Shape{nb, nkv, bs, hd} ||
+              v_pool.shape() != Shape{nb, nkv, bs, hd}) {
+            return false;
+          }
+        }
+        inputs.push_back(k_pool);
+        inputs.push_back(v_pool);
+        out_shapes.push_back(k_pool.shape());
+        out_shapes.push_back(v_pool.shape());
+        out_dtypes.push_back(k_pool.dtype());
+        out_dtypes.push_back(v_pool.dtype());
+      }
+    }
+
+    const int64_t pool_capacity =
+        static_cast<int64_t>(nb) * static_cast<int64_t>(block_size);
+    if (src_slots.shape(0) > 0) {
+      I64SlotBounds src_bounds{};
+      I64SlotBounds dst_bounds{};
+      if (!read_or_cache_available_1d_i64_bounds(src_slots, src_bounds) ||
+          !read_or_cache_available_1d_i64_bounds(dst_slots, dst_bounds)) {
+        return false;
+      }
+      if (src_bounds.min_slot < 0 || dst_bounds.min_slot < 0 ||
+          src_bounds.max_slot >= pool_capacity ||
+          dst_bounds.max_slot >= pool_capacity) {
+        return false;
+      }
+    }
+
+    inputs.push_back(src_slots);
+    inputs.push_back(dst_slots);
+
+    auto s = to_stream(Device::gpu);
+    auto prim = std::make_shared<Inkling2PagedKvPathCommitBatchCuda>(
+        s, num_layers, num_kv_heads, head_dim, block_size, kv_mode);
+    auto results = array::make_arrays(
+        std::move(out_shapes),
+        std::move(out_dtypes),
+        std::move(prim),
+        std::move(inputs));
+
+    for (size_t l = 0; l < num_layers; ++l) {
+      const size_t base = l * stride;
+      out_k_pools[l] =
+          reinterpret_cast<mlx_array*>(new array(std::move(results[base + 0u])));
+      out_v_pools[l] =
+          reinterpret_cast<mlx_array*>(new array(std::move(results[base + 1u])));
+      if (has_scales) {
+        out_k_scales[l] = reinterpret_cast<mlx_array*>(
+            new array(std::move(results[base + 2u])));
+        out_v_scales[l] = reinterpret_cast<mlx_array*>(
+            new array(std::move(results[base + 3u])));
+      }
+    }
+    return true;
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("inkling2_paged_kv_path_commit_batch", e.what());
+    for (size_t l = 0; l < num_layers; ++l) {
+      if (out_k_pools[l]) {
+        delete reinterpret_cast<array*>(out_k_pools[l]);
+        out_k_pools[l] = nullptr;
+      }
+      if (out_v_pools[l]) {
+        delete reinterpret_cast<array*>(out_v_pools[l]);
+        out_v_pools[l] = nullptr;
+      }
+      if (has_scales && out_k_scales && out_k_scales[l]) {
+        delete reinterpret_cast<array*>(out_k_scales[l]);
+        out_k_scales[l] = nullptr;
+      }
+      if (has_scales && out_v_scales && out_v_scales[l]) {
+        delete reinterpret_cast<array*>(out_v_scales[l]);
+        out_v_scales[l] = nullptr;
+      }
+    }
     return false;
   }
 }
@@ -4414,5 +4875,42 @@ mlx_array* lm_head_softcap_argmax_cuda_generic(
 }
 
 }  // namespace mlx_node::inkling2_cuda
+
+namespace mlx_node::muse_glimmer_cuda {
+
+void precompile_inkling2_path_commit_module(mlx::core::cu::Device& device) {
+  (void)mlx::core::cu::jit_kernel(
+      device,
+      mlx_node::inkling2_cuda::kInk2PagedOpsCudaSrc,
+      "ink2_paged_kv_path_commit_batch_cuda");
+}
+
+}  // namespace mlx_node::muse_glimmer_cuda
+
+namespace mlx_node_internal {
+
+bool paged_kv_path_commit_batch_cuda(
+    mlx_array* const* k_pools_ptr,
+    mlx_array* const* v_pools_ptr,
+    mlx_array* const* k_scales_ptr,
+    mlx_array* const* v_scales_ptr,
+    size_t num_layers,
+    mlx_array* src_slots_ptr,
+    mlx_array* dst_slots_ptr,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    uint32_t block_size,
+    uint32_t kv_mode,
+    mlx_array** out_k_pools,
+    mlx_array** out_v_pools,
+    mlx_array** out_k_scales,
+    mlx_array** out_v_scales) {
+  return mlx_node::inkling2_cuda::paged_kv_path_commit_batch_cuda_impl(
+      k_pools_ptr, v_pools_ptr, k_scales_ptr, v_scales_ptr, num_layers,
+      src_slots_ptr, dst_slots_ptr, num_kv_heads, head_dim, block_size,
+      kv_mode, out_k_pools, out_v_pools, out_k_scales, out_v_scales);
+}
+
+}  // namespace mlx_node_internal
 
 #endif  // MLX_NODE_CUDA_ENABLED

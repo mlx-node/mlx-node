@@ -301,6 +301,12 @@ mlx_array* mlx_swiglu_from_stacked(mlx_array* gate_up_handle) {
       return reinterpret_cast<mlx_array*>(new array(std::move(*output)));
     }
 #endif
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (auto output = mlx_node_internal::stacked_gate_bias_cuda(
+            gate_up, nullptr, /*is_swiglu=*/true)) {
+      return reinterpret_cast<mlx_array*>(new array(std::move(*output)));
+    }
+#endif
     Shape start_g(gate_up.ndim(), 0);
     Shape end_g = gate_up.shape();
     end_g.back() = static_cast<ShapeElem>(inter);
@@ -309,12 +315,6 @@ mlx_array* mlx_swiglu_from_stacked(mlx_array* gate_up_handle) {
     Shape end_u = gate_up.shape();
     auto slice_g = slice(gate_up, start_g, end_g);
     auto slice_u = slice(gate_up, start_u, end_u);
-#ifdef MLX_NODE_CUDA_ENABLED
-    if (auto output = mlx_node_internal::fused_gate_binary_cuda(
-            slice_g, slice_u, true)) {
-      return reinterpret_cast<mlx_array*>(new array(std::move(*output)));
-    }
-#endif
     auto output = qwen35_common::swiglu(slice_g, slice_u);
     return reinterpret_cast<mlx_array*>(new array(std::move(output)));
   } catch (const std::exception& e) {

@@ -40,6 +40,24 @@
 #include "mlx_paged_metallib.h"
 #elif defined(MLX_NODE_CUDA_ENABLED)
 #include "../cuda/inkling2/common.h"
+namespace mlx_node_internal {
+bool paged_kv_path_commit_batch_cuda(
+    mlx_array* const* k_pools_ptr,
+    mlx_array* const* v_pools_ptr,
+    mlx_array* const* k_scales_ptr,
+    mlx_array* const* v_scales_ptr,
+    size_t num_layers,
+    mlx_array* src_slots_ptr,
+    mlx_array* dst_slots_ptr,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    uint32_t block_size,
+    uint32_t kv_mode,
+    mlx_array** out_k_pools,
+    mlx_array** out_v_pools,
+    mlx_array** out_k_scales,
+    mlx_array** out_v_scales);
+} // namespace mlx_node_internal
 #endif
 
 namespace mlx::core::inkling2_ops {
@@ -7162,6 +7180,12 @@ bool mlx_inkling2_paged_kv_path_commit_batch(
     }
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node_internal::paged_kv_path_commit_batch_cuda(
+      k_pools_ptr, v_pools_ptr, k_scales_ptr, v_scales_ptr,
+      num_layers, src_slots_ptr, dst_slots_ptr,
+      num_kv_heads, head_dim, block_size, kv_mode,
+      out_k_pools, out_v_pools, out_k_scales, out_v_scales);
 #else
   (void)k_pools_ptr; (void)v_pools_ptr; (void)k_scales_ptr; (void)v_scales_ptr;
   (void)num_layers; (void)src_slots_ptr; (void)dst_slots_ptr;

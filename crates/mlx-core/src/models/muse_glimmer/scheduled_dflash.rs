@@ -21,9 +21,7 @@ use crate::models::muse_glimmer::kv_cache::PagedWindowSlot;
 use crate::models::qwen3_5::dflash2::{DFlash2AppendRollback, DFlash2ContextCache};
 use crate::models::qwen3_5::verify_tree::{
     MAX_TREE_NODES, TreeCostModel, VerifyTree, build_verify_tree, build_verify_tree_cost_aware,
-    cuda::{
-        MAX_GPU_STOP_TOKENS, TreeLookupSource, finalize_tree_greedy_walk, select_tree_gpu_metal,
-    },
+    cuda::{MAX_GPU_STOP_TOKENS, TreeLookupSource, finalize_tree_greedy_walk, select_tree_gpu_v2},
     sampled::{
         build_sampled_verify_tree_with_budget_and_rates, finalize_sampled_tree_walk_deferred,
         plan_sampled_verify_tree_size_with_rates, precompute_sampled_chain_rates,
@@ -778,16 +776,11 @@ impl MuseGlimmerInner {
                         return Ok(true);
                     }
                 }
-                let expected_slots = u32::try_from(draft.config.sliding_window).ok();
-                let expected_width = draft.config.context_width();
                 let restore_res: Result<Option<MuseDflash2Context>> = (|| {
                     let live_win = self.paged.as_ref().and_then(|rt| {
-                        rt.draft_windows.get(&seq).filter(|w| {
-                            expected_slots.is_none_or(|s| w.slots() == s)
-                                && w.width() == expected_width
-                                && w.end() == position
-                                && w.begin() == position.saturating_sub(w.slots())
-                        })
+                        rt.draft_windows
+                            .get(&seq)
+                            .filter(|w| self.draft_window_covers_position(w, position))
                     });
                     let maybe_owned_win;
                     let win_ref = if let Some(live) = live_win {
@@ -1594,6 +1587,20 @@ impl MuseGlimmerInner {
                 if tap_layers.binary_search(&(index - 1)).is_ok() {
                     taps.push(prev_out.clone());
                 }
+                // Early-submit CB #0 after layers `0..8` on Metal so the GPU starts executing
+                // target verify layers while the CPU encodes the remaining layers. Skip on
+                // CUDA where splitting the 1D wave graph at Layer 8 adds CPU dispatch overhead
+                // inside `mtp_verify_dispatch` without hiding GPU time.
+                if index == 8
+                    && n_layers > 16
+                    && crate::accelerator::supports_async_overlap()
+                    && !crate::accelerator::cuda_ops_available()
+                {
+                    MxArray::async_eval_arrays_with_context(
+                        &[&prev_out, &next_normed],
+                        "muse_packed_target_early_submit",
+                    )?;
+                }
                 let paged = self
                     .paged
                     .as_mut()
@@ -1655,14 +1662,13 @@ impl MuseGlimmerInner {
         Ok((output, taps))
     }
 
-    /// True when this `MuseGlimmerInner` can execute 16-row Metal solo verify
-    /// trees (`paged_prefill_attention_tree` + in-place `compact_kv_path_all`
-    /// over vLLM BF16 SWA and INT8/BF16 Full KV pools).
+    /// True when this `MuseGlimmerInner` can execute 16-row GPU (Metal or CUDA)
+    /// solo verify trees (`paged_prefill_attention_tree` + in-place
+    /// `compact_kv_path_all` over vLLM BF16 SWA and INT8/BF16 Full KV pools).
     pub(crate) fn supports_metal_solo_verify_tree(&self) -> bool {
-        if !cfg!(target_os = "macos")
-            || !crate::accelerator::host_has_metal()
-            || self.dflash2.is_none()
-        {
+        let gpu_ok = (cfg!(target_os = "macos") && crate::accelerator::host_has_metal())
+            || crate::accelerator::cuda_ops_available();
+        if !gpu_ok || self.dflash2.is_none() {
             return false;
         }
         let text = &self.config.text_config;
@@ -2177,16 +2183,19 @@ impl MuseGlimmerInner {
             ctx.prepare_lookup(lookup_enabled, req.max_depth)
         };
 
-        // 4b. Zero-CPU-sync greedy Metal GPU tree selection + target verify
+        // 4b. Zero-CPU-sync greedy GPU (Metal & CUDA) tree selection + target verify
         //     (1 single `eval_arrays` per cycle: on `DecodeAhead` hits
-        //      (`used_prefetched == true`), `select_tree_gpu_metal` stays lazy and
+        //      (`used_prefetched == true`), `select_tree_gpu_v2` stays lazy and
         //      fuses directly into the start of the target verify CB with ZERO
         //      extra CB split / `select_fence`; on cold Cycle 0 (`!used_prefetched`),
         //      `async_eval` starts Draft + `select_tree` while CPU builds the 52L
         //      target graph).
         let gpu_tree_eligible = is_greedy
             && muse_gpu_tree_enabled()
-            && active_backend() == ActiveBackend::MetalGpu
+            && matches!(
+                active_backend(),
+                ActiveBackend::MetalGpu | ActiveBackend::CudaGpu
+            )
             && candidates.ndim().ok() == Some(3)
             && candidates.shape_at(0).ok() == Some(1)
             && candidates.shape_at(2).ok() == Some(16);
@@ -2222,11 +2231,11 @@ impl MuseGlimmerInner {
                 return Ok(None);
             };
 
-            // Stop-token pruning inside `select_tree_gpu_metal` is an efficiency
+            // Stop-token pruning inside `select_tree_gpu_v2` is an efficiency
             // optimization (`clamp_dspark_cycle` enforces all stop tokens on host),
             // so clamping to `MAX_GPU_STOP_TOKENS` is always safe and keeps zero-sync.
-            // Pass `cost_model: None` because `select_tree_gpu_metal` runs fixed
-            // shape `T = node_budget` on the static `M=16` NAX tile, so filling all
+            // Pass `cost_model: None` because `select_tree_gpu_v2` runs fixed
+            // shape `T = node_budget` on the static `M=16` tile, so filling all
             // slots with real candidates costs zero extra target GPU time.
             let stop_slice = &req.stop_tokens[..req.stop_tokens.len().min(MAX_GPU_STOP_TOKENS)];
             let select_res = {
@@ -2237,7 +2246,7 @@ impl MuseGlimmerInner {
                 let ScheduledDraftContext::Dflash2(ctx) = &state.context else {
                     return Ok(None);
                 };
-                select_tree_gpu_metal(
+                select_tree_gpu_v2(
                     &candidates,
                     &scores,
                     &lookup,
@@ -3974,7 +3983,7 @@ impl ScheduledDraftVerify for MuseGlimmerInner {
     }
 }
 
-#[cfg(all(any(test, feature = "test-hooks"), target_os = "macos"))]
+#[cfg(any(test, feature = "test-hooks"))]
 #[allow(dead_code)]
 #[cfg_attr(not(test), allow(clippy::unwrap_used, clippy::expect_used))]
 #[doc(hidden)]
@@ -4170,7 +4179,7 @@ pub mod tests {
         use std::sync::Arc;
 
         if !crate::engine::persistence::paged_kv_backend_available()
-            || !crate::accelerator::host_has_metal()
+            || !(crate::accelerator::host_has_metal() || crate::accelerator::cuda_ops_available())
             || !crate::transformer::paged_kv_cache_adapter::device_prefill_mpp_builds()
             || !unsafe { mlx_sys::mlx_paged_prefill_swa_supported() }
         {

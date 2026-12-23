@@ -4,6 +4,22 @@ R"cuda(
 // `DraftLattice::from_selector_scores` directly on GPU so no host sync is
 // needed between `propose_tree_lattice` and `verify_tree`.
 
+struct DFlash2SelectTreeV2Params {
+  int slots;
+  unsigned int anchor;
+  unsigned int anchor_pos;
+  int lookup_len;
+  int max_nodes;
+  int max_depth;
+  float budget_slope;
+  int rates_by_agreement;
+  unsigned int cost_flags;
+  float cost_base_ms;
+  float cost_slope_ms;
+  unsigned int _pad0;
+  unsigned int stop_tokens[8];
+};
+
 namespace {
 
 struct DFlash2TreeHeapEntry {
@@ -33,7 +49,7 @@ __device__ __forceinline__ bool dflash2_heap_higher(
 
 __device__ __forceinline__ void dflash2_heap_push(
     DFlash2TreeHeapEntry* heap, int& size, const DFlash2TreeHeapEntry& item) {
-  if (size >= 96) {
+  if (size >= 128) {
     return;
   }
   int idx = size++;
@@ -84,6 +100,16 @@ __device__ __forceinline__ float dflash2_budget_estimate(
   const float intercept = (position >= 0 && position < 7) ? intercepts[position] : 0.0f;
   const float z = slope * logf(q / (1.0f - q)) + intercept;
   return 1.0f / (1.0f + expf(-z));
+}
+
+__device__ __forceinline__ bool dflash2_is_stop_token(
+    const unsigned int* stop_tokens, int stop_count, unsigned int token) {
+  for (int i = 0; i < stop_count; ++i) {
+    if (stop_tokens[i] == token) {
+      return true;
+    }
+  }
+  return false;
 }
 
 __device__ __forceinline__ int dflash2_lookup_agreement(
@@ -167,7 +193,8 @@ __device__ __forceinline__ void dflash2_expand_draft_children(
 } // namespace
 )cuda"
 R"cuda(
-extern "C" __global__ __launch_bounds__(128, 1) void mlx_dflash2_select_tree_cuda_kernel(
+template <bool HasV2Outputs>
+__device__ __forceinline__ void dflash2_select_tree_body(
     const int* __restrict__ candidates,
     const float* __restrict__ scores,
     const int* __restrict__ lookup_tokens,
@@ -179,17 +206,29 @@ extern "C" __global__ __launch_bounds__(128, 1) void mlx_dflash2_select_tree_cud
     unsigned int* __restrict__ out_ancestors_mask,
     int* __restrict__ out_conv_taps,
     float* __restrict__ out_node_meta,
-    int slots,
-    unsigned int anchor,
-    int lookup_len,
-    int max_nodes,
-    int max_depth,
-    float budget_slope,
-    int rates_by_agreement) {
+    unsigned int* __restrict__ out_tree_rows,
+    int* __restrict__ out_offsets,
+    const DFlash2SelectTreeV2Params& params) {
   if (blockIdx.x != 0) {
     return;
   }
   const int tid = threadIdx.x; // 0..127
+
+  const int slots = params.slots;
+  const unsigned int anchor = params.anchor;
+  const unsigned int anchor_pos = params.anchor_pos;
+  const int lookup_len = params.lookup_len;
+  const int max_nodes = params.max_nodes;
+  const int max_depth = params.max_depth;
+  const float budget_slope = params.budget_slope;
+  const int rates_by_agreement = params.rates_by_agreement;
+  const bool cost_enabled = (params.cost_flags & 1u) != 0u;
+  const bool cost_bucketed = (params.cost_flags & 2u) != 0u;
+  const int cost_min_nodes = static_cast<int>((params.cost_flags >> 8) & 0xffu);
+  const int stop_count_raw = static_cast<int>((params.cost_flags >> 16) & 0xffu);
+  const int stop_count = (stop_count_raw > 8) ? 8 : stop_count_raw;
+  const float cost_base_ms = params.cost_base_ms;
+  const float cost_slope_ms = params.cost_slope_ms;
 
   __shared__ unsigned int sh_ids[7][16];
   __shared__ float sh_probs[7][16][16];
@@ -199,8 +238,9 @@ extern "C" __global__ __launch_bounds__(128, 1) void mlx_dflash2_select_tree_cud
   __shared__ float sh_intercepts[7];
   __shared__ unsigned int sh_chain_tok[15];
   __shared__ float sh_chain_rate[15];
+  __shared__ unsigned int sh_stop_tok[8];
 
-  __shared__ DFlash2TreeHeapEntry sh_heap[96];
+  __shared__ DFlash2TreeHeapEntry sh_heap[128];
   __shared__ DFlash2TreeGrownNode sh_grown[16];
   __shared__ unsigned char sh_children[16][16];
   __shared__ unsigned char sh_child_count[16];
@@ -224,7 +264,7 @@ extern "C" __global__ __launch_bounds__(128, 1) void mlx_dflash2_select_tree_cud
   if (chained > 15) chained = 15;
   if (chained > deepest) chained = deepest;
 
-  // 1. Load candidate token IDs, budget intercepts, and lookup tokens in parallel.
+  // 1. Load candidate token IDs, budget intercepts, lookup tokens, and stop tokens in parallel.
   if (tid < slots * 16) {
     sh_ids[tid >> 4][tid & 15] = static_cast<unsigned int>(candidates[tid]);
   }
@@ -233,6 +273,9 @@ extern "C" __global__ __launch_bounds__(128, 1) void mlx_dflash2_select_tree_cud
   }
   if (tid < chained) {
     sh_chain_tok[tid] = static_cast<unsigned int>(lookup_tokens[tid]);
+  }
+  if (tid < stop_count) {
+    sh_stop_tok[tid] = params.stop_tokens[tid];
   }
 
   // 2. Warp-parallel softmax + top-4 likeliest extraction (8 rows per iter,
@@ -300,7 +343,8 @@ extern "C" __global__ __launch_bounds__(128, 1) void mlx_dflash2_select_tree_cud
   }
   __syncthreads();
 
-  // 3. Single-thread best-first tree expansion + DFS preorder renumbering.
+  // 3. Single-thread best-first tree expansion + optional cost-aware truncation
+  //    + DFS preorder renumbering.
   if (tid == 0) {
     // 3a. Greedy Markov chain top_candidate[pos] (matching DraftLattice::from_selector_scores).
     int pred = 0;
@@ -379,7 +423,7 @@ extern "C" __global__ __launch_bounds__(128, 1) void mlx_dflash2_select_tree_cud
       }
     }
 
-    // 3d. Best-first expansion loop.
+    // 3d. Best-first expansion loop (+ optional greedy stop-token pruning).
     while (grown_len < most && heap_size > 0) {
       const DFlash2TreeHeapEntry entry = dflash2_heap_pop(sh_heap, heap_size);
       const int parent = static_cast<int>(entry.parent);
@@ -388,6 +432,10 @@ extern "C" __global__ __launch_bounds__(128, 1) void mlx_dflash2_select_tree_cud
       const unsigned int token = entry.from_chain
           ? sh_chain_tok[position]
           : sh_ids[position][cand_index];
+
+      if (stop_count > 0 && dflash2_is_stop_token(sh_stop_tok, stop_count, token)) {
+        continue;
+      }
 
       int existing = -1;
       for (int other = 1; other < grown_len; ++other) {
@@ -447,6 +495,40 @@ extern "C" __global__ __launch_bounds__(128, 1) void mlx_dflash2_select_tree_cud
       }
     }
 
+    // 3d-bis. Optional cost-aware truncation (`TreeCostModel::choose_tree_size`)
+    //         BEFORE DFS preorder renumbering.
+    if (cost_enabled && grown_len > 1) {
+      int lo = cost_min_nodes;
+      if (lo < 1) lo = 1;
+      if (lo > grown_len) lo = grown_len;
+      float expected = 0.0f;
+      int best_t = 0;
+      float best_rate = -__int_as_float(0x7f800000);
+      for (int idx = 0; idx < grown_len; ++idx) {
+        const float e = sh_grown[idx].estimate;
+        expected += (e > 0.0f) ? e : 0.0f;
+        const int t = idx + 1;
+        if (t < lo) {
+          continue;
+        }
+        if (cost_bucketed &&
+            t != 2 && t != 4 && t != 6 && t != 8 && t != 12 && t != 16) {
+          continue;
+        }
+        const float cost_ms =
+            fmaxf(cost_base_ms + cost_slope_ms * static_cast<float>(t), 1.0e-3f);
+        const float rate = expected / cost_ms;
+        if (rate > best_rate) {
+          best_rate = rate;
+          best_t = t;
+        }
+      }
+      if (best_t > 0 && best_t < grown_len) {
+        grown_len = best_t;
+      }
+    }
+)cuda"
+R"cuda(
     // 3e. Build adjacency lists and sort each parent's children by descending
     //     estimate (ascending index tie-break).
     for (int i = 0; i < grown_len; ++i) {
@@ -525,8 +607,8 @@ extern "C" __global__ __launch_bounds__(128, 1) void mlx_dflash2_select_tree_cud
       sh_out_meta[ni][3] = static_cast<float>(flags);
     }
 
-    // Pad any unused trailing slots (only possible when tree terminates with grown_len < most)
-    // as harmless leaf children of root 0 with is_valid = 0.
+    // Pad any unused trailing slots (when tree terminates or cost-truncates with
+    // grown_len < most) as harmless leaf children of root 0 with is_valid = 0.
     for (int ni = grown_len; ni < most; ++ni) {
       sh_out_tok[ni] = anchor;
       sh_out_parent[ni] = 0;
@@ -541,20 +623,17 @@ extern "C" __global__ __launch_bounds__(128, 1) void mlx_dflash2_select_tree_cud
   }
   __syncthreads();
 
-  // 4. Write all 6 outputs in parallel across threads 0..most-1.
+  // 4. Write all outputs in parallel across threads 0..most-1.
   if (tid < most) {
     out_tokens[tid] = sh_out_tok[tid];
     out_parent[tid] = sh_out_parent[tid];
     out_depths[tid] = sh_out_depth[tid];
     out_ancestors_mask[tid] = sh_out_mask[tid];
 
-    auto step_back = [&](int idx) -> int {
-      return (idx >= 0) ? sh_out_parent[idx] : (idx - 1);
-    };
     const int t3 = tid;
-    const int t2 = step_back(t3);
-    const int t1 = step_back(t2);
-    const int t0 = step_back(t1);
+    const int t2 = (t3 >= 0) ? sh_out_parent[t3] : (t3 - 1);
+    const int t1 = (t2 >= 0) ? sh_out_parent[t2] : (t2 - 1);
+    const int t0 = (t1 >= 0) ? sh_out_parent[t1] : (t1 - 1);
     out_conv_taps[tid * 4 + 0] = t0;
     out_conv_taps[tid * 4 + 1] = t1;
     out_conv_taps[tid * 4 + 2] = t2;
@@ -564,6 +643,70 @@ extern "C" __global__ __launch_bounds__(128, 1) void mlx_dflash2_select_tree_cud
     out_node_meta[tid * 4 + 1] = sh_out_meta[tid][1];
     out_node_meta[tid * 4 + 2] = sh_out_meta[tid][2];
     out_node_meta[tid * 4 + 3] = sh_out_meta[tid][3];
+
+    if constexpr (HasV2Outputs) {
+      out_tree_rows[tid * 2 + 0] = sh_out_mask[tid];
+      out_tree_rows[tid * 2 + 1] = static_cast<unsigned int>(sh_out_depth[tid]);
+      out_offsets[tid] = static_cast<int>(anchor_pos) + sh_out_depth[tid];
+    }
   }
+}
+
+extern "C" __global__ __launch_bounds__(128, 1) void mlx_dflash2_select_tree_cuda_kernel(
+    const int* __restrict__ candidates,
+    const float* __restrict__ scores,
+    const int* __restrict__ lookup_tokens,
+    const float* __restrict__ lookup_rates,
+    const float* __restrict__ budget_intercepts,
+    unsigned int* __restrict__ out_tokens,
+    int* __restrict__ out_parent,
+    int* __restrict__ out_depths,
+    unsigned int* __restrict__ out_ancestors_mask,
+    int* __restrict__ out_conv_taps,
+    float* __restrict__ out_node_meta,
+    int slots,
+    unsigned int anchor,
+    int lookup_len,
+    int max_nodes,
+    int max_depth,
+    float budget_slope,
+    int rates_by_agreement) {
+  DFlash2SelectTreeV2Params params{};
+  params.slots = slots;
+  params.anchor = anchor;
+  params.anchor_pos = 0u;
+  params.lookup_len = lookup_len;
+  params.max_nodes = max_nodes;
+  params.max_depth = max_depth;
+  params.budget_slope = budget_slope;
+  params.rates_by_agreement = rates_by_agreement;
+  params.cost_flags = 0u;
+  params.cost_base_ms = 0.0f;
+  params.cost_slope_ms = 0.0f;
+  dflash2_select_tree_body<false>(
+      candidates, scores, lookup_tokens, lookup_rates, budget_intercepts,
+      out_tokens, out_parent, out_depths, out_ancestors_mask, out_conv_taps,
+      out_node_meta, nullptr, nullptr, params);
+}
+
+extern "C" __global__ __launch_bounds__(128, 1) void mlx_dflash2_select_tree_v2_cuda_kernel(
+    const int* __restrict__ candidates,
+    const float* __restrict__ scores,
+    const int* __restrict__ lookup_tokens,
+    const float* __restrict__ lookup_rates,
+    const float* __restrict__ budget_intercepts,
+    unsigned int* __restrict__ out_tokens,
+    int* __restrict__ out_parent,
+    int* __restrict__ out_depths,
+    unsigned int* __restrict__ out_ancestors_mask,
+    int* __restrict__ out_conv_taps,
+    float* __restrict__ out_node_meta,
+    unsigned int* __restrict__ out_tree_rows,
+    int* __restrict__ out_offsets,
+    DFlash2SelectTreeV2Params params) {
+  dflash2_select_tree_body<true>(
+      candidates, scores, lookup_tokens, lookup_rates, budget_intercepts,
+      out_tokens, out_parent, out_depths, out_ancestors_mask, out_conv_taps,
+      out_node_meta, out_tree_rows, out_offsets, params);
 }
 )cuda"
