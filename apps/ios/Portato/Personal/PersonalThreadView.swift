@@ -77,16 +77,18 @@ private struct PersonalLine: Identifiable, Equatable {
           row.kind = .outcome(outcome)
         }
         var about: String?
-        if case .user = row.kind { about = thread.subject(of: row.id.index, in: session).flatMap { store.words(of: $0) } }
+        if case .user = row.kind { about = thread.subject(of: row.id.index, in: session).flatMap(Self.about) }
         lines.append(
           PersonalLine(id: .entry(session: session, row.id), body: .entry(row, session: session, about: about)))
       }
     }
-    // Only one card of a job has buttons, in all that is on the page.
-    let newest = PersonalCall.newest(lines.lazy.compactMap(\.call))
+    // Only one card of a job has buttons, and only one reminder says that this phone is silent, in all that is on the
+    // page.
+    let calls = lines.compactMap(\.call), newest = PersonalCall.newest(calls)
+    let reminder = calls.last { $0.head?.reminder != nil }?.call
     for index in lines.indices {
       guard case .entry(var row, let session, let about) = lines[index].body, var call = lines[index].call,
-        let job = call.head?.draft, newest[job] == call.call
+        call.call == reminder || call.head?.draft.map({ newest[$0] == call.call }) == true
       else { continue }
       call.isNewest = true
       row.kind = .record(call)
@@ -94,17 +96,20 @@ private struct PersonalLine: Identifiable, Equatable {
     }
     return lines
   }
+
+  /// The line above a message that answers or changes something.
+  static func about(_ subject: String) -> String? {
+    let line = PlainText.wordsLine(subject)
+    return line.isEmpty ? nil : "To: \(line)"
+  }
 }
 
-extension PersonalStore {
-  /// The words of `message:<id>` or `job:<id>`, as above the message box.
-  fileprivate func words(of subject: String) -> String? {
-    let parts = subject.split(separator: ":", maxSplits: 1).map(String.init)
-    guard parts.count == 2 else { return nil }
-    let isJob = parts[0] == "job"
-    let text = isJob ? job(parts[1])?.title : message(parts[1])?.subject
-    let line = PlainText.wordsLine(text ?? "")
-    return line.isEmpty ? nil : "\(isJob ? "Change" : "To"): \(line)"
+private struct AboutLine: View {
+  let text: String
+
+  var body: some View {
+    Label(text, systemImage: "arrowshape.turn.up.left").lineLimit(1)
+      .font(.ui(.caption)).foregroundStyle(Theme.tertiary).padding(.top, 24).padding(.bottom, -16)
   }
 }
 
@@ -118,9 +123,12 @@ struct PersonalThreadView: View {
   /// The person moves the page with a finger.
   let touched: () -> Void
   let setReminder: (PersonalState.NotSet) -> Void
+  /// The message has more words than a note can have.
+  let shortenNote: (PersonalState.NotSet) -> Void
   @Environment(Navigator.self) private var navigator
   @Environment(\.accessibilityReduceMotion) private var reduce
   @State private var isGrowing = false
+  @State private var hold = PlaceHold()
 
   private var actions: PersonalActions { page.actions }
   private var session: HostSession { actions.session }
@@ -131,11 +139,13 @@ struct PersonalThreadView: View {
     let lines = PersonalLine.make(store.rows(), store)
     ScrollViewReader { scroll in
       Group {
-        if thread.isEmpty, lines.allSatisfy(\.isHello) {
+        if thread.isEmpty, store.sending == nil, lines.allSatisfy(\.isHello) {
           ScrollView {
             LazyVStack(spacing: 0) {
               content(lines)
-              if thread.isLoaded, session.link.isOnline { PersonalStarters(draft: draft) }
+              if thread.isLoaded, session.link.isOnline {
+                PersonalStarters(draft: draft, hasWeb: session.state?.web?.picked != nil)
+              }
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 16)
@@ -146,7 +156,8 @@ struct PersonalThreadView: View {
         } else {
           EndScroll(
             rows: lines.last?.id.hashValue ?? 0, isRunning: thread.live?.state.turn != nil,
-            isGrowing: lines.last?.isLive ?? false, growsUp: isGrowing, atEnd: { isAtEnd = $0 }, toEnd: store.sends
+            isGrowing: lines.last?.isLive ?? false, growsUp: isGrowing, atEnd: { isAtEnd = $0 }, toEnd: store.sends,
+            isLoading: isLoading && !session.tellsLinkIsDown, ownHold: hold
           ) {
             content(lines)
           }
@@ -162,21 +173,26 @@ struct PersonalThreadView: View {
     }
   }
 
+  /// This phone keeps the messages, but not what was said.
+  private var isLoading: Bool { !thread.isLoaded && store.failures[.thread] == nil }
+
   @ViewBuilder private func content(_ lines: [PersonalLine]) -> some View {
     if store.hasEarlier { earlier }
     if let text = store.failures[.thread] {
       LoadProblem(title: "The conversation did not load", text: text) { store.reload(.thread) }.padding(.top, 12)
     } else if let text = store.failures[.messages] {
       LoadProblem(title: "The messages did not load", text: text) { store.reload(.messages) }.padding(.top, 12)
-    } else if !thread.isLoaded, session.tellsLinkIsDown {
-      // This phone keeps the messages, but not what was said.
-      NoteLine(text: "Your conversation shows when \(session.host.name) is connected again.").padding(.top, 12)
     }
     ForEach(lines) { line in
       switch line.body {
       case .mark(let body): mark(body)
       case .entry(let row, let id, let about): if let part = thread.store(of: id) { entry(row, part, about) }
       }
+    }
+    if isLoading { loading.padding(.top, 24) }
+    if let sending = store.sending {
+      onItsWay(sending)
+      if thread.live?.state.turn == nil { PendingLine(text: "Starting…") }
     }
     if let live = thread.live {
       PendingRow(store: live, session: session)
@@ -186,8 +202,8 @@ struct PersonalThreadView: View {
         }
       }
     }
-    if let notSet = store.notSet, thread.live?.state.turn == nil {
-      NotSetRow(text: notSet.text) {
+    if let notSet = store.notSet, store.sending == nil, thread.live?.state.turn == nil {
+      NotSetRow(notSet: notSet) {
         setReminder(notSet)
       } saveNote: {
         await save(notSet)
@@ -200,13 +216,32 @@ struct PersonalThreadView: View {
   private func entry(_ row: TranscriptRow, _ part: ThreadStore, _ about: String?) -> some View {
     let context = page.context(part)
     return VStack(alignment: .trailing, spacing: 0) {
-      if let about {
-        Label(about, systemImage: "arrowshape.turn.up.left").lineLimit(1)
-          .font(.ui(.caption)).foregroundStyle(Theme.tertiary).padding(.top, 24).padding(.bottom, -16)
-      }
+      if let about { AboutLine(text: about) }
       TranscriptRowView(row: row, folder: nil, context: context).equatable()
     }
     .onAppear { if part === thread.live { context.loaded(part.state.entries.count) } }
+  }
+
+  /// Its row in the transcript takes this place later, and does not come in a second time.
+  private func onItsWay(_ sending: PersonalStore.Sending) -> some View {
+    VStack(alignment: .trailing, spacing: 0) {
+      if let about = sending.about.flatMap(PersonalLine.about) { AboutLine(text: about) }
+      UserRow(message: sending.message, context: nil).padding(.top, 24)
+    }
+    .onAppear { if let live = thread.live { page.context(live).shown(live.state.entries.count + 1) } }
+  }
+
+  @ViewBuilder private var loading: some View {
+    if session.tellsLinkIsDown {
+      NoteLine(text: "Your conversation shows when \(session.host.name) is connected again.")
+    } else {
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        Spinner()
+        Text("Loading your conversation").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+      }
+      .frame(maxWidth: .infinity)
+      .accessibilityElement(children: .combine)
+    }
   }
 
   // MARK: Lines between the turns
@@ -231,7 +266,9 @@ struct PersonalThreadView: View {
       .accessibilityAddTraits(.isHeader)
     case .card(let message):
       MessageCard(message: message, actions: actions).padding(.top, 14)
-        .modifier(ReadOnScreen(id: message.id, store: store, isSeen: isSeen))
+        // The cards stand alone until the conversation comes, and then most of them are far from its end.
+        .modifier(
+          ReadOnScreen(id: message.id, store: store, isSeen: isSeen && (thread.isLoaded || session.tellsLinkIsDown)))
     case .turn: EmptyView()
     }
   }
@@ -283,6 +320,8 @@ struct PersonalThreadView: View {
     }
     guard !Task.isCancelled else { return }
     if store.rows().contains(where: { $0.id == row }) {
+      // The page would go to its end again when a height changes meanwhile.
+      hold.hold()
       try? await Task.sleep(for: .milliseconds(200))
       withAnimation(Motion.pick(Motion.smooth, reduce: reduce)) {
         scroll.scrollTo(PersonalLine.ID.mark(row), anchor: opened.isNews ? .top : .center)
@@ -293,12 +332,11 @@ struct PersonalThreadView: View {
   }
 
   private func save(_ notSet: PersonalState.NotSet) async {
+    if notSet.text.utf16.count > PersonalNote.maxText { return shortenNote(notSet) }
     let isSaved = await actions.notice.run("The note was not saved.") { [store] () throws(RemoteError) in
-      try await store.add(note: notSet.text.prefix(utf16: MemoryPage.maxText), .fact)
+      try await store.saveNote(notSet)
     }
-    guard isSaved else { return }
-    store.settle(notSet.at)
-    actions.notice.say("Saved as a note.", .success)
+    if isSaved { actions.notice.say("The note is saved.", .success) }
   }
 }
 

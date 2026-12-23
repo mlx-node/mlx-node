@@ -3,9 +3,6 @@ import SwiftUI
 
 /// The notes that Personal keeps, by kind, with search. Each one can be changed, or deleted with Undo.
 struct MemoryPage: View {
-  /// `PERSONAL_LIMITS.noteText`
-  static let maxText = 400
-
   let actions: PersonalActions
   @State private var query = ""
   @State private var kind: NoteKind?
@@ -30,6 +27,10 @@ struct MemoryPage: View {
           }
           if notes.isEmpty { empty }
           if store.hasMoreNotes { more }
+          if store.noteCount > 0 {
+            Text(Formats.counted(store.noteCount, "note", "notes")).font(.ui(.footnote))
+              .foregroundStyle(Theme.tertiary).frame(maxWidth: .infinity)
+          }
         } else if store.failures[.notes] == nil, isOnline {
           ProgressView().frame(maxWidth: .infinity).padding(40).accessibilityLabel("Loading the notes")
         }
@@ -43,19 +44,23 @@ struct MemoryPage: View {
     .scrollDismissesKeyboard(.interactively)
     .motion(Motion.smooth, value: store.notes)
     .navigationTitle("Memory")
-    .navigationSubtitle(store.noteCount > 0 ? Formats.counted(store.noteCount, "note", "notes") : "")
     .navigationBarTitleDisplayMode(.inline)
     .searchable(text: $query, prompt: "Search notes")
+    // Beside the search, so that the title and Close stand as on the other pages of the sheet.
     .toolbar {
-      ToolbarItem(placement: .topBarTrailing) {
-        Menu("Show", systemImage: "line.3.horizontal.decrease") {
+      ToolbarItem(placement: .bottomBar) {
+        Menu("Show", systemImage: "line.3.horizontal.decrease\(kind == nil ? "" : ".circle.fill")") {
           Picker("Show", selection: $kind) {
             Text("All notes").tag(NoteKind?.none)
             ForEach(NoteKind.allCases, id: \.self) { Text(PersonalWords.title($0)).tag(Optional($0)) }
           }
         }
+        .accessibilityValue(kind.map(PersonalWords.title) ?? "All notes")
       }
-      ToolbarItem(placement: .topBarTrailing) {
+      ToolbarSpacer(.fixed, placement: .bottomBar)
+      DefaultToolbarItem(kind: .search, placement: .bottomBar)
+      ToolbarSpacer(.fixed, placement: .bottomBar)
+      ToolbarItem(placement: .bottomBar) {
         Button("New note", systemImage: "plus") { editing = .new }.disabled(!isOnline)
       }
     }
@@ -121,17 +126,19 @@ struct MemoryPage: View {
       } label: {
         Image(systemName: "ellipsis").foregroundStyle(Theme.secondary).frame(width: 44, height: 44).contentShape(.rect)
       }
+      // The touch area is taller than the line, and does not move the text down.
+      .padding(.vertical, -12)
       .buttonStyle(.row)
       .disabled(!isOnline)
       .accessibilityLabel("Actions for this note")
     }
     .padding(.leading, 12)
-    .padding(.vertical, 8)
+    .padding(.vertical, 11)
   }
 
   private func origin(_ note: PersonalNote) -> String {
     let agent = PersonalWords.name(store.state)
-    var parts = [PersonalWords.by(note), PersonalWords.day(note.updatedAt)]
+    var parts = [PersonalWords.by(note), PersonalWords.line(PersonalWords.day(note.updatedAt))]
     // A rule has no pin: it is always in mind.
     if note.isPinned, note.kind != .rule {
       parts.append("Pinned: \(agent) always has this in mind")
@@ -144,9 +151,12 @@ struct MemoryPage: View {
 }
 
 /// A new note, or new words for one.
-private struct NoteEditor: View {
+struct NoteEditor: View {
   let store: PersonalStore
   let note: PersonalNote?
+  /// The message that the new note begins with.
+  let notSet: PersonalState.NotSet?
+  let saved: () -> Void
   @Environment(\.dismiss) private var dismiss
   @State private var text: String
   @State private var kind = NoteKind.fact
@@ -154,15 +164,19 @@ private struct NoteEditor: View {
   @State private var isSaving = false
   @FocusState private var isFocused: Bool
 
-  init(store: PersonalStore, note: PersonalNote?) {
+  init(
+    store: PersonalStore, note: PersonalNote?, notSet: PersonalState.NotSet? = nil, saved: @escaping () -> Void = {}
+  ) {
     self.store = store
     self.note = note
-    _text = State(initialValue: note?.text ?? "")
+    self.notSet = notSet
+    self.saved = saved
+    _text = State(initialValue: note?.text ?? notSet?.text ?? "")
   }
 
   private var words: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
   private var gap: String? {
-    let most = MemoryPage.maxText, count = words.utf16.count
+    let most = PersonalNote.maxText, count = words.utf16.count
     return count > most ? "A note can have \(most) characters. This one has \(count)." : nil
   }
 
@@ -207,7 +221,14 @@ private struct NoteEditor: View {
     isSaving = true
     Task {
       do throws(RemoteError) {
-        if let note { try await store.change(note: note.id, text: words) } else { try await store.add(note: words, kind) }
+        if let note {
+          try await store.change(note: note.id, text: words)
+        } else if let notSet {
+          try await store.saveNote(notSet, as: words, kind)
+        } else {
+          try await store.add(note: words, kind)
+        }
+        saved()
         dismiss()
       } catch {
         problem = error.message

@@ -3,11 +3,15 @@
  * moment comes from the clock and the zone here. The answer always names the weekday, so a wrong word is seen at once.
  */
 
+import { DAY_MINUTES } from './plan.js';
 import { WEEKDAYS, type PersonalSettings, type Plan, type Weekday, type When } from './types.js';
 import {
   addDays,
   dateIn,
+  dateText,
   dayLabel,
+  dayNumber,
+  daysInMonth,
   endOfDay,
   isClock,
   isDate,
@@ -112,7 +116,8 @@ export function readDay(text: string, clock: DayClock, time: string | null = nul
   return stepsAway(word, today);
 }
 
-const UNIT_WORDS: Readonly<Record<string, 'd' | 'w' | 'wd'>> = {
+/** No `m`: it can mean minutes. */
+const UNIT_WORDS: Readonly<Record<string, 'd' | 'w' | 'wd' | 'mo' | 'y'>> = {
   d: 'd',
   day: 'd',
   days: 'd',
@@ -122,9 +127,14 @@ const UNIT_WORDS: Readonly<Record<string, 'd' | 'w' | 'wd'>> = {
   wd: 'wd',
   'working day': 'wd',
   'working days': 'wd',
+  mo: 'mo',
+  month: 'mo',
+  months: 'mo',
+  year: 'y',
+  years: 'y',
 };
 
-/** `+3d`, `-1d`, `+2wd`, `+1w`, and the long form `in 3 days`. */
+/** `+3d`, `-1d`, `+2wd`, `+1w`, `+6 months`, and the long form `in 3 days`. */
 function stepsAway(word: string, today: string): string | null {
   const match = /^(\+|-|in )? ?(\d{1,4}) ?([a-z]+(?: [a-z]+)?)$/.exec(word);
   if (match === null) return null;
@@ -132,9 +142,19 @@ function stepsAway(word: string, today: string): string | null {
   const unit = Object.hasOwn(UNIT_WORDS, unitWord!) ? UNIT_WORDS[unitWord!] : undefined;
   if (unit === undefined) return null;
   const count = Number(size) * (sign === '-' ? -1 : 1);
+  if (unit === 'mo' || unit === 'y') return monthsAway(today, unit === 'y' ? count * 12 : count);
   const days = unit === 'w' ? count * 7 : count;
   if (Math.abs(days) > DAYS_MAX) return null;
   return unit === 'wd' ? workingDay(today, count) : addDays(today, days);
+}
+
+/** The same day of that month, or its last one when it is shorter. */
+export function monthsAway(from: string, count: number): string | null {
+  const { year, month, day } = partsOf(from);
+  const months = year * 12 + month - 1 + count;
+  const [toYear, toMonth] = [Math.floor(months / 12), (months % 12) + 1];
+  const date = dateText(toYear, toMonth, Math.min(day, daysInMonth(toYear, toMonth)));
+  return Math.abs(dayNumber(date) - dayNumber(from)) > DAYS_MAX ? null : date;
 }
 
 /** Monday to Friday. No calendar of holidays is asked. */
@@ -166,6 +186,29 @@ export function splitDay(text: string): { day: string | null; time: string | nul
     return { day: day.join(' ').replace(/,$/, ''), time };
   }
   return { day: words, time: null };
+}
+
+/** `3 days`, `3d`: a whole number and the word after it. */
+function counted(text: string): { count: number; unit: string } | null {
+  let end = 0;
+  while (end < 4 && text[end]! >= '0' && text[end]! <= '9') end++;
+  const unit = text.slice(end).trim();
+  return end === 0 || unit === '' ? null : { count: Number(text.slice(0, end)), unit };
+}
+
+const MINUTES: ReadonlyMap<string, number> = new Map([
+  ...['m', 'min', 'mins', 'minute', 'minutes'].map((word) => [word, 1] as const),
+  ...['h', 'hr', 'hrs', 'hour', 'hours'].map((word) => [word, 60] as const),
+]);
+
+/** The minutes of `+1h`, `+90m`, `in 2 hours` or `an hour`; null for anything else. A number alone has no unit. */
+export function minutesAhead(text: string): number | null {
+  const word = flat(text);
+  const start = ['+', 'in '].find((one) => word.startsWith(one)) ?? '';
+  const size = word.slice(start.length).trim();
+  const read = counted(size.startsWith('an ') ? `1 ${size.slice(3)}` : size);
+  const minutes = read === null ? 0 : read.count * (MINUTES.get(read.unit) ?? 0);
+  return minutes > 0 ? minutes : null;
 }
 
 // ---- Moments -----------------------------------------------------------------------------------------------------
@@ -248,18 +291,19 @@ export function whenAt(when: When, clock: DayClock, quiet: PersonalSettings['qui
 
 // ---- Repeats -----------------------------------------------------------------------------------------------------
 
-export type Repeat = { ok: true; plan: Plan } | { ok: false; nearest: [string, string] };
+/** `nearest`: a form that works and means the same; null when no plan has this rhythm. */
+export type Repeat = { ok: true; plan: Plan } | { ok: false; nearest: string | null };
 
 /**
- * The plan of `daily`, `weekdays`, `mon,thu`, `2weeks:tue`, `monthly:15`, `yearly` or `every:120`. `first`: the first
- * day it may come, which also gives `yearly` its day. Any other form answers the two forms nearest to it.
+ * The plan of `daily`, `weekdays`, `mon,thu`, `2weeks:tue`, `every 3 days`, `monthly:15`, `monthly:last`, `yearly` or
+ * `every:120`. `first`: the first day it may come, which also gives `yearly` its day.
  */
 export function readRepeat(text: string, first: { date: string; time: string }, clock: DayClock): Repeat {
   const word = flat(text)
     .replace(/^every (?=[a-z])/, '')
     .replace(/ ?([,:]) ?/g, '$1');
   const plan = repeatPlan(word, first, clock);
-  return plan === null ? { ok: false, nearest: nearestRepeats(word, first.date) } : { ok: true, plan };
+  return plan === null ? { ok: false, nearest: nearestRepeat(word, first.date) } : { ok: true, plan };
 }
 
 function repeatPlan(word: string, first: { date: string; time: string }, clock: DayClock): Plan | null {
@@ -281,6 +325,12 @@ function repeatPlan(word: string, first: { date: string; time: string }, clock: 
   if (word === 'monthly' || word === 'month') return { type: 'month', day, time };
   if (word === 'yearly' || word === 'year') return { type: 'year', month, day, time };
   if (word === 'hourly' || word === 'hour') return { type: 'every', minutes: 60 };
+  if (isLastDay(word)) return { type: 'month', day: 31, time };
+  const count = dayCount(word);
+  // Weeks where they mean the same: such a plan has its clock time in it.
+  if (count === 1) return each(WEEKDAYS);
+  if (count === 7 || count === 14) return each([own], count === 7 ? 1 : 2);
+  if (count !== null) return count > 0 && count < 7 ? { type: 'every', minutes: count * DAY_MINUTES } : null;
   const [head, rest] = splitOnce(word, ':');
   if (rest === null) {
     const days = dayList(word);
@@ -292,6 +342,23 @@ function repeatPlan(word: string, first: { date: string; time: string }, clock: 
   if (!/^\d{1,5}$/.test(rest)) return null;
   if (head === 'monthly' && Number(rest) >= 1 && Number(rest) <= 31) return { type: 'month', day: Number(rest), time };
   return head === 'every' && Number(rest) >= 1 ? { type: 'every', minutes: Number(rest) } : null;
+}
+
+/** The days of `every 3 days`, `every:3d` or `3 days`. */
+function dayCount(word: string): number | null {
+  const start = ['every:', 'every ', 'each '].find((one) => word.startsWith(one)) ?? '';
+  const read = counted(word.slice(start.length));
+  return read !== null && ['d', 'day', 'days'].includes(read.unit) ? read.count : null;
+}
+
+const LAST_DAY = ['on', 'the', 'last', 'day', 'of', 'each', 'every', 'a', 'month', 'monthly'];
+
+/** `monthly:last`, `last day of the month`. The last Friday of a month is another thing. */
+function isLastDay(word: string): boolean {
+  if (word === 'monthly:-1') return true;
+  const words = word.replaceAll(':', ' ').split(' ');
+  const isDay = words.includes('last') && (words.includes('day') || words.includes('monthly'));
+  return isDay && words.every((one) => LAST_DAY.includes(one));
 }
 
 function splitOnce(text: string, mark: string): [string, string | null] {
@@ -324,22 +391,48 @@ function firstOf(days: readonly Weekday[], first: { date: string; time: string }
   return first.date;
 }
 
-/** Two forms that work and mean about the same as `word`. */
-function nearestRepeats(word: string, date: string): [string, string] {
-  const own = WEEKDAYS[weekdayOf(date)]!;
-  const named = (word.match(/[a-z]+/g) ?? []).map(weekdayWord).filter((day) => day !== null);
-  const days = WEEKDAYS.filter((day) => named.includes(day)).join(',') || own;
-  const number = Number(/\d{1,4}/.exec(word)?.[0] ?? 0);
-  const isSecond = number === 2 || /\b(?:other|second|bi)/.test(word);
-  if (/year|annual/.test(word)) return ['yearly', `monthly:${partsOf(date).day}`];
-  if (/month/.test(word)) return [`monthly:${number >= 1 && number <= 31 ? number : partsOf(date).day}`, 'yearly'];
-  if (/hour|\dh|minute|\dm|every:/.test(word)) {
-    const minutes = /hour|\dh/.test(word) ? Math.max(1, number) * 60 : Math.max(15, number);
-    return [`every:${minutes}`, 'daily'];
+const COUNT_WORDS: ReadonlyMap<string | undefined, number> = new Map([
+  ['other', 2],
+  ['second', 2],
+  ['third', 3],
+]);
+
+/** The number of the unit at `at`: `3 weeks`, `2nd day`, `every other month`, `biweekly`. */
+function countOf(words: readonly string[], at: number): number {
+  if (words[at]?.startsWith('bi')) return 2;
+  const before = words.slice(0, Math.max(at, 0)).findLast((word) => !['nd', 'rd', 'th'].includes(word));
+  return COUNT_WORDS.get(before) ?? (Number(before) || 1);
+}
+
+/** The form that means the same as `word`. Null: another rhythm would only look like an answer. */
+function nearestRepeat(word: string, date: string): string | null {
+  const words = word.match(/[a-z]+|\d+/g) ?? [];
+  const at = (...parts: string[]): number => words.findIndex((one) => parts.some((part) => one.includes(part)));
+  const has = (...units: string[]): boolean => words.some((one) => units.includes(one));
+  const named = words.map(weekdayWord).filter((day) => day !== null);
+  const days = WEEKDAYS.filter((day) => named.includes(day)).join(',') || WEEKDAYS[weekdayOf(date)]!;
+  const number = Number(words.find((one) => Number(one) > 0) ?? 0);
+  if (has('twice', 'times')) return null;
+  if (has('daily')) return 'daily';
+  if (at('year', 'annual') !== -1) return countOf(words, at('year', 'annual')) === 1 ? 'yearly' : null;
+  if (at('month') !== -1) {
+    if (countOf(words, at('month')) !== 1 || named.length > 0) return null;
+    if (has('last', 'end')) return 'monthly:last';
+    return `monthly:${number >= 1 && number <= 31 ? number : partsOf(date).day}`;
   }
-  if (/week/.test(word) && isSecond) return [`2weeks:${days}`, days];
-  if (named.length > 0 || /week/.test(word)) return isSecond ? [`2weeks:${days}`, days] : [days, `2weeks:${days}`];
-  return ['daily', 'weekdays'];
+  if (at('hour') !== -1 || has('h', 'hr', 'hrs')) return `every:${Math.max(1, number) * 60}`;
+  if (at('minute') !== -1 || has('m', 'min', 'mins')) return `every:${Math.max(15, number)}`;
+  const day = words.findIndex((one) => ['d', 'day', 'days'].includes(one));
+  const count = countOf(words, day);
+  if (day !== -1 && count > 1) return count <= 7 || count === 14 ? `every ${count} days` : null;
+  if (at('weekend') !== -1) return 'weekends';
+  if (at('weekday', 'workday', 'working', 'business') !== -1) return 'weekdays';
+  if (named.length > 0 || at('week') !== -1) {
+    const unit = at('week') === -1 ? words.findIndex((one) => weekdayWord(one) !== null) : at('week');
+    const weeks = countOf(words, unit);
+    return weeks === 1 ? days : weeks === 2 ? `2weeks:${days}` : null;
+  }
+  return day !== -1 || at('morning', 'evening', 'night') !== -1 ? 'daily' : null;
 }
 
 // ---- The clock for a model ---------------------------------------------------------------------------------------

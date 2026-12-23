@@ -191,6 +191,18 @@ export function endOfDay(date: string, zone: string): number {
   return startOfDay(addDays(date, 1), zone) - 1;
 }
 
+/** Before this time the talk of an evening still goes on. */
+const TALK_DAY_BEGINS = '04:00';
+const TALK_PAUSE_MS = 3_600_000;
+
+/** The next message of the thread is of another day than `lastAt`, the time of the one before: it begins a new session. */
+export function isOtherDay(lastAt: number, now: number, zone: string): boolean {
+  const date = dateIn(now, zone);
+  const today = momentAt(date, TALK_DAY_BEGINS, zone);
+  const began = today <= now ? today : momentAt(addDays(date, -1), TALK_DAY_BEGINS, zone);
+  return lastAt < began && now - lastAt > TALK_PAUSE_MS;
+}
+
 /**
  * For the user: `today`, `yesterday`, `tomorrow`, `Friday` for the six days on each side, else {@link shortDay}. A text
  * that is kept is read again on another day: it takes {@link storedMoment}.

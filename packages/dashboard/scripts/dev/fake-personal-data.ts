@@ -7,7 +7,7 @@ import type { RunOutput } from '../../src/personal/output.js';
 import { firstTime, nextTime } from '../../src/personal/plan.js';
 import type { NewJob, NewMessage, NewNote, PersonalStore } from '../../src/personal/ports.js';
 import type { JobInput, NoteAuthor, PersonalSource, RunResult } from '../../src/personal/types.js';
-import { addDays, dateIn, localOf, momentAt, storedMoment, weekdayOf } from '../../src/personal/zone-time.js';
+import { addDays, dateIn, localOf, momentAt, weekdayOf } from '../../src/personal/zone-time.js';
 
 export const MINUTE = 60_000;
 export const HOUR = 60 * MINUTE;
@@ -133,8 +133,8 @@ const ROUTER_REPORT = `The three routers differ in range and in how long they ge
 - The Cedar Mesh needs an account of its maker.
 - Two tests say that the Alder 3 gets warm but stays quiet.`;
 
-/** The words a session of a run shows in "What it did". */
-export function runSession(at: number, title: string, answer: string, pages: readonly PersonalSource[]): FakeSession {
+/** The steps a session of a run shows in "What it did". The host leaves the final words out: they come beside them. */
+export function runSession(at: number, title: string, pages: readonly PersonalSource[]): FakeSession {
   const entries: TranscriptEntry[] = [
     user(at, `Do this job: ${title}`),
     toolEntry(at + 800, 'job_data', {}, `${headLine({ kind: 'job-data', part: 1, parts: 1 })}\n${title}`),
@@ -143,7 +143,7 @@ export function runSession(at: number, title: string, answer: string, pages: rea
     const ts = at + 4_000 + i * 3_000;
     if (page.url !== null) entries.push(webEntry(ts, 'web_fetch', { url: page.url }, `# ${page.title}`));
   });
-  entries.push(said(at + 15_000, answer), ended(at + 16_500));
+  entries.push(ended(at + 16_500));
   return { entries, turns: [turnMetric(at + 16_000, 6_400, 310)], about: {} };
 }
 
@@ -185,10 +185,7 @@ export function endedRun(context: SeedContext, run: SeededRun): string | null {
   if (claimed === null) return null;
   const sessionId = run.tokens === undefined ? null : `run-${claimed.id}`;
   if (sessionId !== null) {
-    sessions.set(
-      sessionId,
-      runSession(began, run.title, run.message?.text ?? run.output?.message ?? run.why, run.sources ?? []),
-    );
+    sessions.set(sessionId, runSession(began, run.title, run.sources ?? []));
   }
   if (run.result !== 'missed') {
     store.startRun(claimed.id, { at: began, sessionId, model: sessionId === null ? null : MODEL });
@@ -218,7 +215,6 @@ export function seedPersonal(context: SeedContext): void {
   const now = clock.now;
   const today = dateIn(now, zone);
   const on = (daysAgo: number, time: string): number => momentAt(addDays(today, -daysAgo), time, zone);
-  const due = (at: number): string => `Reminder for ${storedMoment(at, now, zone)}.`;
   const steps: Array<{ at: number; make: () => void }> = [];
   const step = (at: number, make: () => void): void => void steps.push({ at, make });
   const jobs: Record<string, string> = {};
@@ -580,7 +576,7 @@ export function seedPersonal(context: SeedContext): void {
     title: 'Take out the bins',
     result: 'told',
     why: 'You asked for it.',
-    message: message({ kind: 'reminder', title: 'Take out the bins', text: due(on(1, '19:00')), jobId: jobs.bins! }),
+    message: message({ kind: 'reminder', title: 'Take out the bins', text: '', jobId: jobs.bins! }),
   }));
 
   // Yesterday.
@@ -691,7 +687,7 @@ export function seedPersonal(context: SeedContext): void {
     message: message({
       kind: 'reminder',
       title: 'Call the school',
-      text: due(on(1, '17:00')),
+      text: '',
       jobId: jobs.school!,
     }),
   }));
@@ -872,7 +868,7 @@ export function seedPersonal(context: SeedContext): void {
     message: message({
       kind: 'reminder',
       title: 'Water the plants',
-      text: due(now - 160 * MINUTE),
+      text: '',
       jobId: jobs.plants!,
     }),
   }));

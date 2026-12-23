@@ -40,7 +40,7 @@ export function LastResult({ messageId }: { messageId: string }): ReactElement |
   return (
     <div className="grid justify-items-start gap-3">
       <div>
-        <MessageWords text={message.text} />
+        {message.text === '' ? null : <MessageWords text={message.text} />}
         <p className="mt-1 text-caption text-secondary">
           {capital(pastText(wall.shown(message.at), wall.shown(times.now)))}
         </p>

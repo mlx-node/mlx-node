@@ -86,6 +86,7 @@ extension TranscriptRow {
     var marks = MarkLines(marks)
     let newestPlans = newestPlans(entries)
     let turnStart = entries.lastIndex { $0.startsTurn } ?? 0
+    let idle = mode == .personal ? PersonalCall.idle(in: entries) : []
 
     for (index, entry) in entries.enumerated() {
       for (part, line) in marks.lines(before: entry.at).enumerated() {
@@ -110,6 +111,7 @@ extension TranscriptRow {
         if text.allSatisfy(\.isWhitespace), !row.isLive { continue }
         row.kind = .thinking(text, seconds: entry.endAt.map { $0.timeIntervalSince(entry.at) })
       case .tool(let call):
+        if idle.contains(index) { continue }
         if call.run?.kind == .launch, let id = call.run?.id, work.ids.contains(id) { continue }
         if let mail = MailAsk(call) {
           row.kind = .mail(mail)

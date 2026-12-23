@@ -22,6 +22,11 @@ export interface LiveFacts {
   host: ChatThreadProps['host'];
   modelSize: ChatThreadProps['modelSize'];
   onStatus: (sentence: string) => void;
+  onTurnAction: ChatThreadProps['onTurnAction'];
+  /** Why no message can go now. */
+  blocked: string | undefined;
+  /** The message whose files are still here. */
+  keptFor: string | null;
 }
 
 const STARTING: TurnState = { turnId: '', phase: 'starting', startedAt: 0, wait: null };
@@ -89,6 +94,9 @@ export const PartView = memo(function PartView({
         retry={conv?.retry ?? null}
         live={conv?.live}
         onStatus={live?.onStatus}
+        onTurnAction={live?.onTurnAction}
+        actionDisabledReason={live?.blocked}
+        keptFor={live?.keptFor}
         agentLive={conv?.conversation.hot === true}
         inserts={inserts}
         about={about}

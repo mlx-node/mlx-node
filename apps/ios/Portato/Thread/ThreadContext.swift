@@ -49,6 +49,9 @@ final class ThreadContext {
 
   func loaded(_ count: Int) { if firstNew == nil { firstNew = count } }
 
+  /// The person saw the first `count` rows already: a message shows before the transcript has it.
+  func shown(_ count: Int) { firstNew = max(firstNew ?? 0, count) }
+
   /// Send again keeps the files of a message that this phone sent and still holds.
   func withFiles(_ outcome: Outcome) -> Outcome {
     guard case .sendAgain(true) = outcome.action,
@@ -122,7 +125,9 @@ struct TranscriptRowView: View, Equatable {
       ThinkingRow(stored: text, seconds: seconds, isLive: row.isLive, index: row.id.index, context: context)
     case .tools(let tools):
       VStack(alignment: .leading, spacing: 8) {
-        ToolCard(tools: tools, isOver: row.isOver, folder: folder) { context.openTool($0) }
+        ToolCard(tools: tools, isOver: row.isOver, folder: folder, inPersonal: context.personal != nil) {
+          context.openTool($0)
+        }
         ReadPictures(tools: tools, context: context)
       }
     case .plan(let steps, let isNewest): PlanStepsCard(steps: steps, isNewest: isNewest, isOver: row.isOver)

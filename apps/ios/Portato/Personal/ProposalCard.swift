@@ -11,21 +11,30 @@ struct ProposalCard: View {
   private var isOnline: Bool { actions.session.link.isOnline }
   private var store: PersonalStore { actions.store }
 
+  /// Its time can pass while the card waits.
   var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
+    TimelineView(.everyMinute) { context in card(at: context.date) }
+  }
+
+  private func card(at now: Date) -> some View {
+    let isPast = input.hasPassed(at: now), times = store.times(at: now)
+    return VStack(alignment: .leading, spacing: 14) {
       HStack(alignment: .firstTextBaseline, spacing: 8) {
         Image(systemName: PersonalWords.icon(job.kind)).foregroundStyle(Theme.secondary).accessibilityHidden(true)
         Text(heading).font(.ui(.subheadline, .medium)).fixedSize(horizontal: false, vertical: true)
           .accessibilityAddTraits(.isHeader)
         Spacer(minLength: 0)
       }
-      if let proposal = job.proposal, isChange {
-        PlanFacts(
-          input: proposal.input, when: proposal.when, isBriefOff: store.isBriefOff, old: (job.input, job.when))
-      } else {
-        PlanFacts(input: job.input, when: job.when, isBriefOff: store.isBriefOff)
+      VStack(alignment: .leading, spacing: 0) {
+        if let proposal = job.proposal, isChange {
+          PlanFacts(
+            input: proposal.input, when: times.when(proposal), isBriefOff: store.isBriefOff,
+            old: (job.input, times.when(job)))
+        } else {
+          PlanFacts(input: job.input, when: times.when(job), isBriefOff: store.isBriefOff)
+        }
+        NextTimes(input: input, job: job.id, store: store, isOnline: isOnline, isPast: isPast, gap: 14)
       }
-      NextTimes(input: input, job: job.id, store: store, isOnline: isOnline)
       if job.isFromPage {
         Text("Some of these words can come from a page or a file. Check them first.")
           .font(.ui(.footnote)).foregroundStyle(Theme.secondary).fixedSize(horizontal: false, vertical: true)
@@ -33,7 +42,7 @@ struct ProposalCard: View {
       if !isOnline {
         Text("\(actions.session.host.name) is not connected.").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
       }
-      buttons
+      buttons(isPast)
     }
     .padding(14)
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -46,12 +55,13 @@ struct ProposalCard: View {
     return "\(isChange ? "Change of this" : "New") \(name.lowercased())"
   }
 
-  private var buttons: some View {
+  private func buttons(_ isPast: Bool) -> some View {
     FlowLayout(spacing: 8) {
       // Nobody turns on what the card cannot show.
       if !input.isUnknown {
         AsyncButton(isChange ? "Use this" : "Turn on") { await actions.accept(job, true) }
           .buttonStyle(.portato(.primary, wide: false))
+          .disabled(isPast)
         change.buttonStyle(.portato(.secondary, wide: false))
       }
       AsyncButton("Not now") { await actions.accept(job, false) }.buttonStyle(.portato(.plain, wide: false))

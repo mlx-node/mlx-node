@@ -3,7 +3,7 @@ export const ACTIVITY = {
   steps: {
     loading: 'Loading what it did',
     failed: 'The steps did not load',
-    /** Over the words of a run that told no message. */
+    /** Over the words of a run. */
     wrote: 'What it wrote',
     none: 'Its steps are not kept any more.',
     notYet: 'No steps yet.',

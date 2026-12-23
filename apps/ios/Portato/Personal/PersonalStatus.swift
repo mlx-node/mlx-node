@@ -62,14 +62,16 @@ struct PersonalStatusLine: View {
 
   private func text(_ status: Status) -> String {
     switch status {
-    case .offline(let since): return PersonalWords.away(session.host.name, since: since)
+    // The banner above it says that the computer is away.
+    case .offline(let since): return "Last updated \(PersonalWords.time(since))"
     case .works(_, let title, let step):
       let name = PlainText.cutMiddle(PlainText.wordsLine(title), to: 48)
       let step = PlainText.cutMiddle(PlainText.wordsLine(step), to: 80)
       return step.isEmpty ? "Works on “\(name)”" : "Works on “\(name)” · \(step)"
     case .waits(let count, let why):
       let why = PersonalWords.why(why, host: session.host.name)
-      return count > 1 ? "\(why) · \(count) things wait" : why
+      guard count > 1 else { return why }
+      return "\(why.hasSuffix(".") ? String(why.dropLast()) : why) · \(count) things wait"
     case .paused(let until):
       return "\(store.times().paused(until: until)). Reminders still come."
     }

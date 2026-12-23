@@ -772,6 +772,9 @@ export function AgentPlanSection(): ReactElement {
       <Cell label="on">
         <AgentPlan {...PLAN} state="on" onOpen={nothing} />
       </Cell>
+      <Cell label="did its work">
+        <AgentPlan {...PLAN} state="done" />
+      </Cell>
       <Cell label="not turned on">
         <AgentPlan {...PLAN} state="discarded" onUndo={nothing} />
       </Cell>

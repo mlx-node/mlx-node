@@ -4,6 +4,7 @@
  */
 
 import type { EndpointReader } from '../chat/agent/endpoint.js';
+import { sampleDarwinHostPressure } from '../chat/agent/memory-guard.js';
 import type { ProvidersService } from '../chat/providers/service.js';
 import type { ChatService } from '../chat/service.js';
 import type { ImagesService } from '../images/service.js';
@@ -27,11 +28,12 @@ export interface PersonalAppParts {
   live: Pick<LiveWatcher, 'readNow'>;
   /** The engine of another computer answers. */
   isEngineElsewhere: () => boolean;
-  /** Tests: the clock of Personal, and the web of its monitors. */
+  /** Tests: the clock of Personal, the memory of the computer, and the web of its monitors. */
   tests?: PersonalTests;
 }
 
 export interface PersonalTests extends Pick<PersonalDeps, 'now' | 'every' | 'computerZone'> {
+  hostPressure?: () => Promise<RuntimeGovernorPressure | null>;
   web?: Pick<MonitorCheckerOptions, 'online' | 'request' | 'web'>;
 }
 
@@ -39,7 +41,7 @@ export interface PersonalTests extends Pick<PersonalDeps, 'now' | 'every' | 'com
 export function createPersonal(parts: PersonalAppParts): PersonalService | null {
   const { chat, tests = {} } = parts;
   try {
-    const { web, ...clock } = tests;
+    const { web, hostPressure, ...clock } = tests;
     const service = new PersonalService({
       ...clock,
       dir: parts.dir,
@@ -60,7 +62,7 @@ export function createPersonal(parts: PersonalAppParts): PersonalService | null 
         endpoint: parts.readEndpoint,
         remote: parts.isEngineElsewhere,
         state: () => chat.state(),
-        pressure: () => pressureOf(parts.live),
+        pressure: () => pressureOf(parts.live, hostPressure),
         pictures: () => parts.images.isBusy(),
         views: () => chat.buildsView(),
       },
@@ -94,12 +96,20 @@ export async function closePersonal(service: PersonalService | null): Promise<vo
   clearTimeout(timer);
 }
 
-/** The worst that a running engine of this computer tells. */
-async function pressureOf(live: Pick<LiveWatcher, 'readNow'>): Promise<RuntimeGovernorPressure | null> {
+async function macPressure(): Promise<RuntimeGovernorPressure | null> {
+  return (await sampleDarwinHostPressure())?.pressure ?? null;
+}
+
+/** The worst that a running engine of this computer tells. With no model in memory it tells nothing: then macOS does. */
+export async function pressureOf(
+  live: Pick<LiveWatcher, 'readNow'>,
+  hostPressure = macPressure,
+): Promise<RuntimeGovernorPressure | null> {
   const { processes } = await live.readNow();
   const told = processes.flatMap((row) =>
     row.status === 'running' && row.governor !== null ? [row.governor.pressure] : [],
   );
+  if (told.length === 0) return hostPressure();
   return (['critical', 'warning', 'normal'] as const).find((level) => told.includes(level)) ?? null;
 }
 

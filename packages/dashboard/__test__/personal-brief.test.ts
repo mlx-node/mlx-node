@@ -67,6 +67,19 @@ describe('what is in it', () => {
     ]);
   });
 
+  test('a reminder of every few days stands in the brief of its day, one of every few hours in none', async () => {
+    const every = (title: string, minutes: number) => ({
+      ...reminder(title, at('2026-12-22T18:00')),
+      plan: { type: 'every', minutes } as const,
+    });
+    const parts = await setup((store) => {
+      store.addJob(every('Water the plants', 3 * 24 * 60));
+      store.addJob(every('Stretch', 120));
+    });
+    await parts.at(NINE);
+    expect(theBrief(parts)?.points).toMatchObject([{ text: '18:00 Water the plants', jobId: 'j_1' }]);
+  });
+
   test('more: a run without the web picks by number, dates and jobs come from the app, and the rest stays readable', async () => {
     const parts = await setup(four);
     await parts.at(NINE);
@@ -97,6 +110,25 @@ describe('what is in it', () => {
     ]);
     expect(message?.report).toContain('- The tax letter is due.');
     expect(message?.report).toContain('- Trip: Which day?');
+  });
+
+  test('a "tomorrow" of another day comes with the day it was said', async () => {
+    const parts = await setup((store) => {
+      const plan = (text: string, end: string) => newNote(text, { kind: 'plan', expiresAt: at(end) });
+      store.addNote(plan('Lena has an exam tomorrow.', '2026-12-23T22:00'), 'person');
+      store.addNote(plan('The dentist is on Wednesday.', '2026-12-23T23:00'), 'person');
+    });
+    await parts.at(NINE);
+    expect(theBrief(parts)?.points).toMatchObject([
+      { text: 'Lena has an exam tomorrow.' },
+      { text: 'The dentist is on Wednesday.' },
+    ]);
+    await parts.at(NINE + DAY);
+    const [newest] = parts.store.messages({ limit: 50 }).filter((row) => row.kind === 'brief');
+    expect(parts.store.message(newest.id)?.points).toMatchObject([
+      { text: 'Said on Tue, Dec 22: Lena has an exam tomorrow.' },
+      { text: 'The dentist is on Wednesday.' },
+    ]);
   });
 
   test('what does not fit in three points stands below with its time', async () => {

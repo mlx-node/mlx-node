@@ -603,6 +603,91 @@ describe('what reaches the store', () => {
     }
   });
 
+  it.each<[said: string, row: Partial<WriterNote> & { text: string }]>([
+    [
+      'Every Friday at 8, send me the new papers about small language models',
+      { kind: 'rule', text: 'Send new papers about small language models every Friday at 8.' },
+    ],
+    [
+      'Every Friday at 8, send me the new papers about small language models',
+      { kind: 'preference', text: 'Wants the new papers about small language models every Friday.' },
+    ],
+    ['提醒我今晚八点给妈妈打电话', { kind: 'plan', text: '提醒用户今晚八点给妈妈打电话。', expires: 'today' }],
+    ['提醒我今晚八点给妈妈打电话', { kind: 'plan', text: '今晚八点给妈妈打电话。', expires: 'today' }],
+    ['Remind me tomorrow to call my sister Lena', { kind: 'plan', text: 'Call sister Lena.', expires: 'tomorrow' }],
+    ['Tell me when the GPU drops below 900', { text: 'Wants to know when the GPU drops below 900.' }],
+    ['Compare three heat pumps in the background', { text: 'Compares three heat pumps.' }],
+    ['Kannst du mich am Freitag an die Steuer erinnern?', { kind: 'plan', text: 'Steuer am Freitag.', expires: 'fri' }],
+  ])('makes no note of a request for a job: %s', async (said, row) => {
+    expect((await after(said, add({ ...row, quote: said }))).texts()).toEqual([]);
+  });
+
+  it.each([
+    ['Remind me to call my sister Lena in Porto', 'person', 'Lena is the sister of the user.'],
+    ['Remind me to call my sister Lena in Porto', 'fact', 'Lena lives in Porto.'],
+    ['提醒我给住在巴黎的姐姐打电话', 'person', '用户的姐姐住在巴黎。'],
+    ['Every Monday I play tennis, remind me at 5 to pack my bag', 'fact', 'Plays tennis every Monday.'],
+    ['Never send me prices', 'rule', 'Never send me prices'],
+    ['Tell me when you are not sure', 'rule', 'Tell me when you are not sure'],
+    ['Every Friday I work from home', 'fact', 'Works from home every Friday.'],
+    ['Remember that I pay the rent every month, and remind me', 'fact', 'Pays the rent every month.'],
+  ] as const)('keeps a fact beside it: %s', async (said, kind, text) => {
+    expect((await after(said, add({ kind, text, quote: said }))).texts()).toEqual([text]);
+  });
+
+  it('makes no note of what a job of the message says, though the words ask for none', async () => {
+    const photos = (over: Partial<WriterNote> = {}) =>
+      add({ kind: 'plan', text: 'Send Lena the photos.', quote: 'on Saturday Lena gets the photos', ...over });
+    const row = photos({ expires: 'sat' });
+    const said = 'actually on Saturday Lena gets the photos';
+    expect((await after(said, row)).texts()).toEqual(['Send Lena the photos.']);
+    for (const by of ['this message', 'an older one'] as const) {
+      const t = setup([notes(row, add({ kind: 'person', text: 'Lena is a friend.', quote: 'Lena gets the photos' }))]);
+      const job = { id: 'j_1', title: 'Send Lena the photos', quote: by === 'this message' ? said : 'Remind me' };
+      t.store.makes(job);
+      t.clock.now += 1000;
+      t.store.say('user', said);
+      t.clock.now += 1000;
+      // This message changed the job. The job of its own words can change after the next one too.
+      if (by === 'an older one') t.store.makes(job);
+      t.clock.now += 1000;
+      t.store.say('user', 'Thanks');
+      t.quiet();
+      if (by === 'this message') t.store.makes(job);
+      await t.writer.run();
+      expect(t.texts(), by).toEqual(['Lena is a friend.']);
+    }
+  });
+
+  it('never keeps an order to remind somebody', async () => {
+    const said = 'actually no, not tomorrow, on Saturday Lena gets them';
+    const row = add({ kind: 'plan', text: 'Remind Alex about Lena on Saturday.', quote: said, expires: 'sat' });
+    expect((await after(said, row)).texts()).toEqual([]);
+  });
+
+  it('may write the date of a plan that the user said as a day word', async () => {
+    const said = 'Lena has an exam tomorrow';
+    const row = { kind: 'plan', quote: said, expires: 'tomorrow' } as const;
+    const text = 'Lena has an exam on Wednesday 2026-12-23.';
+    expect((await after(said, add({ ...row, text }))).texts()).toEqual([text]);
+    const wrong = 'Lena has an exam on 2026-12-24.';
+    expect((await after(said, add({ ...row, text: wrong }))).texts()).toEqual([]);
+    const later = add({
+      ...row,
+      quote: 'Lena moves in 2 months',
+      expires: '2027-02-22',
+      text: 'Lena moves on 2027-02-22.',
+    });
+    expect((await after('Lena moves in 2 months', later)).texts()).toEqual(['Lena moves on 2027-02-22.']);
+    const january = 'Lena has an exam on January 14';
+    const next = add({ ...row, quote: january, expires: '2027-01-15', text: 'Lena has an exam on 2027-01-15.' });
+    expect((await after(january, next)).texts()).toEqual([]);
+    // The model counted wrong in both places.
+    expect((await after(said, add({ ...row, text: wrong, expires: '2026-12-24' }))).texts()).toEqual([]);
+    const t = await after(said);
+    expect(t.asker.asked[0].user).toContain('Next days: Wednesday 2026-12-23, Thursday 2026-12-24,');
+  });
+
   it('takes the good notes of an answer that has bad ones too', async () => {
     const t = await after(
       'I am vegetarian',

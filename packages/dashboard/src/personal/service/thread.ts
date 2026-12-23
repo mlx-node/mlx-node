@@ -5,7 +5,7 @@
 
 import { ApiError } from '../../api/errors.js';
 import { typedWords } from '../../chat/typed-words.js';
-import type { TurnOutcome } from '../../chat/types.js';
+import { CONTINUE_PROMPT, type TurnOutcome } from '../../chat/types.js';
 import { capChars } from '../../chat/web/normalize.js';
 import { repeatsNote } from '../evidence.js';
 import { noteAfter } from '../handover.js';
@@ -13,7 +13,7 @@ import { asksForReminder, asksToRemember } from '../intent-words.js';
 import { type AboutUserInput, aboutPart, type EarlierInput, earlierPart } from '../now-block.js';
 import type { PersonalApi, SaidRow, SessionRow, ThreadEvents, ThreadPrompt } from '../ports.js';
 import type { NoteChange, PersonalNote, PersonalState, ThreadPart } from '../types.js';
-import { addDays, dateIn, momentAt } from '../zone-time.js';
+import { isOtherDay } from '../zone-time.js';
 import type { PersonalCore, Room } from './core.js';
 import type { EngineDesk } from './engine.js';
 import { type Subject, subjectOf, subjectWords } from './subject.js';
@@ -21,8 +21,6 @@ import { type Subject, subjectOf, subjectWords } from './subject.js';
 const MINUTE_MS = 60_000;
 /** The next message of the queue goes to the agent within this time after an answer. */
 const QUEUE_GAP_MS = 20_000;
-const DAY_BEGINS = '04:00';
-const DAY_PAUSE_MS = 60 * MINUTE_MS;
 const FULL_PAUSE_MS = 10 * MINUTE_MS;
 const FULL_TOKENS = 48_000;
 /** As many messages as a session is asked for: the now block takes the last dozen rows, the tools look at them all. */
@@ -245,7 +243,7 @@ export class ThreadDesk {
     const { store } = this.atWork();
     const { thread } = this.core.deps;
     const live = store.currentSession();
-    const why = this.whyNew(live);
+    const why = this.whyNew(live, input.text === CONTINUE_PROMPT);
     const id = live === null || why !== null ? await this.open(why ?? 'first', peer) : live.sessionId;
     const ask = async (to: string): ReturnType<PersonalApi['prompt']> => ({
       conversationId: to,
@@ -282,22 +280,16 @@ export class ThreadDesk {
 
   // ---- A new session ---------------------------------------------------------------------------------------------
 
-  private whyNew(live: SessionRow | null): Why | null {
+  /** `goesOn`: the message lets an answer that was too long go on, so it stays with that answer the next day too. */
+  private whyNew(live: SessionRow | null, goesOn: boolean): Why | null {
     if (live === null) return this.core.store().sessions(1).length === 0 ? 'first' : 'forgot';
     if (this.core.deps.thread.busy(live.sessionId)) return null;
-    if (this.isOtherDay(live.lastAt)) return 'day';
+    const { now, zone } = this.core.clock();
+    if (!goesOn && isOtherDay(live.lastAt, now, zone)) return 'day';
     if (this.hasForgotten(live) || (this.core.notesStay() && this.hasNotes(live))) return 'forgot';
     if (this.core.store().meta(PART_GONE_KEY) === live.sessionId) return 'forgot';
     if ((this.core.deps.webRules() !== null) !== live.web) return 'web';
-    return this.isFull(live) ? 'full' : null;
-  }
-
-  private isOtherDay(lastAt: number): boolean {
-    const { now, zone } = this.core.clock();
-    const date = dateIn(now, zone);
-    const today = momentAt(date, DAY_BEGINS, zone);
-    const began = today <= now ? today : momentAt(addDays(date, -1), DAY_BEGINS, zone);
-    return lastAt < began && now - lastAt > DAY_PAUSE_MS;
+    return !goesOn && this.isFull(live) ? 'full' : null;
   }
 
   private isFull({ sessionId, lastAt }: SessionRow): boolean {
@@ -449,8 +441,9 @@ export class ThreadDesk {
     if (text.trim() !== '') store.addSaid({ sessionId: conversationId, who: 'agent', at, text, about: null });
     const { asked, made } = talk;
     talk.asked = null;
-    if (!STOPS.has(outcome) && !made && asked !== null && asksForRecord(asked)) {
-      this.notSet = { sessionId: conversationId, text: capChars(asked, NOT_SET_CHARS), at };
+    const wish = STOPS.has(outcome) || made || asked === null ? null : wishOf(asked);
+    if (asked !== null && wish !== null) {
+      this.notSet = { sessionId: conversationId, text: capChars(asked, NOT_SET_CHARS), at, wish };
     }
     this.core.moved();
   }
@@ -512,8 +505,10 @@ function hasUnlearned(changes: readonly NoteChange[]): boolean {
   );
 }
 
-function asksForRecord(typed: string): boolean {
-  return asksForReminder(typed) || asksToRemember(typed);
+/** The record that the words ask for. "Remind me to remember my keys" is a reminder. */
+function wishOf(typed: string): 'reminder' | 'note' | null {
+  if (asksForReminder(typed)) return 'reminder';
+  return asksToRemember(typed) ? 'note' : null;
 }
 
 /** `changes` of one note after the agent read it, newest first. An edit that was taken back is none. */

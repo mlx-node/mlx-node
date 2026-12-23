@@ -19,13 +19,15 @@ struct PersonalView: View {
   @Environment(\.accessibilitySwitchControlEnabled) private var hasSwitches
 
   private enum Sheet: Identifiable {
-    case tool(session: String, Int), text(String), today([TodaySheet.Place]), edit(PlanEditor.Subject), file(URL)
+    case tool(session: String, Int), text(String), today([TodaySheet.Place]), edit(PlanEditor.Subject)
+    case note(PersonalState.NotSet), file(URL)
     var id: String {
       switch self {
       case .tool(let session, let index): "tool:\(session):\(index)"
       case .text: "text"
       case .today(let path): "today:\(path.hashValue)"
       case .edit: "edit"
+      case .note: "note"
       case .file: "file"
       }
     }
@@ -110,8 +112,8 @@ struct PersonalView: View {
         guard seesEnd, let old, let new else { return false }
         return !Set(new).isSubset(of: old)
       }
-      .onChange(of: News(isLoaded: thread.isLoaded, at: store.stateAt), initial: true) {
-        if thread.isLoaded, let state = store.state { thread.open(unread: state.unread) }
+      .onChange(of: News(isHere: thread.isLoaded && store.hasNewestUnread, at: store.stateAt), initial: true) {
+        store.beginVisit()
       }
       .onChange(of: navigator.opened) { _, opened in if opened != nil { sheet = nil } }
       .onChange(of: look, initial: true) {
@@ -127,7 +129,6 @@ struct PersonalView: View {
         if phase == .active { presence.sign() }
       }
       .onChange(of: isOnTop) { presence.sign() }
-      .onChange(of: draft.text) { presence.sign() }
       .onAppear(perform: connect)
       .onDisappear {
         (navigator.seesPersonal, navigator.opened) = (false, nil)
@@ -136,9 +137,10 @@ struct PersonalView: View {
       }
   }
 
-  /// The line above the first new card is set once for each visit, from the first state that the computer sent.
+  /// The line above the first new card is set once for each visit, from the first state that the computer sent, when
+  /// its cards are here.
   private struct News: Equatable {
-    var isLoaded: Bool
+    var isHere: Bool
     var at: Date?
   }
 
@@ -217,6 +219,8 @@ struct PersonalView: View {
         presence.sign()
       } setReminder: { notSet in
         sheet = .edit(.reminder(notSet.text, at: notSet.at))
+      } shortenNote: {
+        sheet = .note($0)
       }
       .safeAreaInset(edge: .bottom, spacing: 0) {
         if let live = thread.live {
@@ -225,7 +229,7 @@ struct PersonalView: View {
             .readableWidth()
         }
       }
-      .safeAreaBar(edge: .bottom, spacing: 0) { PersonalBar(actions: page.actions, draft: draft) }
+      .safeAreaBar(edge: .bottom, spacing: 0) { PersonalBar(actions: page.actions, draft: draft) { presence.sign() } }
     } else if let failure = store.failures[.thread] {
       PersonalMessagePage(icon: "exclamationmark.triangle", title: "The conversation did not load", text: failure) {
         Button("Try again") { store.reload(.thread) }.buttonStyle(.portato(.secondary, wide: false))
@@ -306,6 +310,8 @@ struct PersonalView: View {
           notice.say("The reminder is set.", .success)
         }
       }
+    case .note(let notSet):
+      NoteEditor(store: store, note: nil, notSet: notSet) { notice.say("The note is saved.", .success) }
     case .file(let url): ShareSheet(file: url)
     }
   }
@@ -339,15 +345,13 @@ struct PersonalView: View {
   }
 
   private func endTurn(_ action: Outcome.Action) {
-    let text: String
     switch action {
     case .pickModel: return
-    case .goOn: text = "continue"
+    case .goOn: Task { await notice.run { [store] () throws(RemoteError) in try await store.goOn() } }
     case .sendAgain:
       guard case .user(let last) = thread.live?.state.entries.last(where: \.startsTurn)?.body else { return }
-      text = last.text
+      Task { await notice.run { [store] () throws(RemoteError) in try await store.send(again: last.text) } }
     }
-    Task { await notice.run { [store] () throws(RemoteError) in try await store.send(again: text) } }
   }
 
   #if DEBUG

@@ -62,14 +62,19 @@ struct PendingRow: View {
 
   var body: some View {
     if let pending = PendingText(store.state, host: session.state, isQuiet: store.isQuiet) {
-      line(pending)
+      PendingLine(text: pending.text, progress: pending.progress)
     }
   }
+}
 
-  private func line(_ pending: PendingText) -> some View {
+struct PendingLine: View {
+  let text: String
+  var progress: Double?
+
+  var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      Text(pending.text).font(.ui(.subheadline)).foregroundStyle(Theme.secondary).monospacedDigit().shimmer()
-      if let progress = pending.progress {
+      Text(text).font(.ui(.subheadline)).foregroundStyle(Theme.secondary).monospacedDigit().shimmer()
+      if let progress {
         Meter(value: progress).frame(maxWidth: 220)
       }
     }

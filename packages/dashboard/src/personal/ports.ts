@@ -423,6 +423,10 @@ export interface HostRunInput {
   signal: AbortSignal;
   /** The session is made: before the first token. */
   onSession(sessionId: string): void;
+  /** A message goes to the model, which is in memory now. */
+  onPrompt(): void;
+  /** The model writes text: its first words since that message or the last tool call. */
+  onText(): void;
   /** A tool call starts, by its tool name. */
   onStep(tool: string): void;
 }
@@ -440,6 +444,8 @@ export interface HostRunEnd {
   error: string | null;
   /** Pages a web tool of this run listed or read, with their titles, in order. */
   pages: PersonalSource[];
+  /** Only those that it read. */
+  opened: PersonalSource[];
   tokens: number | null;
 }
 
@@ -532,9 +538,9 @@ export interface Asker {
   ask<T>(input: AskInput<T>): Promise<AskResult<T>>;
 }
 
-/** Whether a run may start now, and on which model. */
+/** Whether a run may start now, and on which model. `loads`: no model is in memory, so the run loads this one. */
 export type RunGate =
-  | { free: true; modelId: string }
+  | { free: true; modelId: string; loads: boolean }
   | { free: false; why: 'engine-off' | 'no-model' | 'busy' | 'memory' | 'battery' | 'other-computer' };
 
 // ---- Monitors ----------------------------------------------------------------------------------------------------

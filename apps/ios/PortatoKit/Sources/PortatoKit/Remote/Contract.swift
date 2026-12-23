@@ -115,7 +115,8 @@ public protocol HostChannel: AnyObject, Sendable {
   /// The current state first, then each change.
   func states() async -> AsyncStream<LinkState>
   func start() async
-  /// Closes the link, for example when the app goes to the background. The streams stay; `start` opens them again.
+  /// Closes the link, for example when the app goes to the background. A call that changes something keeps it open for
+  /// a short time, until the host answers. The streams stay; `start` opens them again.
   func pause() async
   /// Ends the link and every stream. The channel cannot start again.
   func stop() async

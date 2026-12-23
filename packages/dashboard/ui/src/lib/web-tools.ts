@@ -182,8 +182,8 @@ export function webCallOf(entry: ToolEntry): { call: WebCall; result: WebResult 
   return { call, result: fits ? plainTitles(result) : null };
 }
 
-/** Why the app refused a call: the tool or its form, or an input text it could not read. */
-export type Refusal = 'tool' | 'arguments';
+/** Why the app refused a call: the tool or its form, an input text it could not read, or a rule of Personal. */
+export type Refusal = 'tool' | 'arguments' | 'app';
 
 const REFUSALS: Partial<Record<TurnOutcome, Refusal>> = {
   'tool-refused': 'tool',
@@ -219,6 +219,17 @@ export function refusedCall(
     return over && (web?.result ?? null) === null ? { entry, refusal } : null;
   }
   return null;
+}
+
+/** How the agent ends a call that was refused with a note, whoever refused it. */
+const NOTED_REFUSAL = 'The user elected to avoid running the ';
+
+/**
+ * In Personal, a call that the app refused: it shows no permission card there, so the user refuses nothing. In Chat and
+ * Work the same words mean the user.
+ */
+export function appRefused(entry: TranscriptEntry): boolean {
+  return entry.kind === 'tool' && entry.status === 'failed' && entry.output?.startsWith(NOTED_REFUSAL) === true;
 }
 
 /** A note the host sent for a web call the user did not allow: the thread shows it on the web row, not as its own. */

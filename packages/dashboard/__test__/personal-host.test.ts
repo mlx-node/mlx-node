@@ -5,7 +5,7 @@
  * deleting leaves nothing.
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vite-plus/test';
@@ -135,6 +135,8 @@ function runInput(more: Partial<HostRunInput> = {}): HostRunInput {
     thinking: 'low',
     signal: new AbortController().signal,
     onSession: () => {},
+    onPrompt: () => {},
+    onText: () => {},
     onStep: () => {},
     ...more,
   };
@@ -179,8 +181,8 @@ describe('the thread', () => {
     const { fake, personal } = rig();
     const id = await thread(fake);
     const [params] = sentOf(fake, 'session/new') as Array<{ cwd: string; mcpServers: Json[]; _meta: Json }>;
-    const own = personalPaths(fake.paths);
-    expect(params!.cwd).toBe(own.chatWorkspace);
+    const cwd = realpathSync(personalPaths(fake.paths).chatWorkspace);
+    expect(params!.cwd).toBe(cwd);
     expect(params!.mcpServers.map((server) => server.name)).toEqual(['mlx_personal']);
     expect(JSON.stringify(params!.mcpServers)).toContain(personal.liveKeys()[0]!);
     expect(params!._meta).toMatchObject({
@@ -188,7 +190,7 @@ describe('the thread', () => {
     });
     expect(params!._meta).not.toHaveProperty('sessionKind');
     expect(personal.keys).toEqual([{ key: 'personal-key-0', kind: 'thread', runId: null, sessionId: id }]);
-    expect(fake.records().find((r) => r.kind === 'start')).toMatchObject({ cwd: own.chatWorkspace });
+    expect(fake.records().find((r) => r.kind === 'start')).toMatchObject({ cwd });
     expect(existsSync(fake.paths.chatAgent)).toBe(false);
   });
 
@@ -251,6 +253,16 @@ describe('the thread', () => {
     expect(shown).not.toMatch(/EARLY|LATE/);
   });
 
+  it('tells of a message with the time that its row has, however long the model loads', async () => {
+    const { fake, personal } = rig({ prompts: [{ steps: [{ text: 'Yes.' }, ...DONE] }] }, { now: () => 5 });
+    const id = await thread(fake);
+    await say(fake, id, 'one');
+    const { entries } = await fake.service.threadHost.entries(id);
+    const [row] = entries.filter((entry) => entry.kind === 'user');
+    expect(row!.ts).toBeGreaterThan(5);
+    expect(personal.sent.map(({ at }) => at)).toEqual([row!.ts]);
+  });
+
   it('comes back after a restart: its queue, its first message, and its transcript without the block', async () => {
     const { fake, personal } = rig({ prompts: [{ steps: [{ text: 'Yes.' }, ...DONE] }] });
     personal.block = { text: nowBlock('HIDDEN'), addresses: [] };
@@ -290,6 +302,21 @@ describe('the thread', () => {
     const chat = page(fake.service, conversation.id);
     await until(() => chat.events.some((event) => event.type === 'turn' && event.turn === null));
     expect((await fake.service.state()).defaultModelId).toBe(OTHER);
+  });
+
+  it('uses the model Chat starts on when the one picked for it is gone', async () => {
+    const { fake } = rig();
+    const { conversationId } = await fake.service.threadHost.create({
+      modelId: 'deleted',
+      thinking: 'low',
+      addresses: [],
+    });
+    expect(sentOf(fake, 'session/new')).toHaveLength(1);
+    expect(await say(fake, conversationId, 'one', 'deleted')).toMatchObject({ outcome: 'completed' });
+    // The session has another model by now: the message brings it back to the one of Chat.
+    await say(fake, conversationId, 'two', OTHER);
+    expect(await say(fake, conversationId, 'three', 'deleted')).toMatchObject({ outcome: 'completed' });
+    expect(sentOf(fake, 'session/set_model').map((sent) => sent.modelId)).toEqual([OTHER, MODEL]);
   });
 
   it('the model another app holds stays the start model when a run uses it too', async () => {
@@ -802,6 +829,8 @@ describe('a background run', () => {
     const { fake, personal } = rig({
       runs: [
         { match: 'slow', steps: [{ text: 'Half of it.' }, { sleepMs: 20_000 }, ...DONE] },
+        { match: 'what you have', steps: [{ end: { stopReason: 'end_turn', meta: { structuredOutput: value } } }] },
+        { match: 'no words', steps: [...DONE] },
         ...['steps', 'and again'].map((match) => ({
           match,
           steps: [{ end: { stopReason: 'cancelled', meta: { cancellationCategory: 'max_turns_reached' } } }],
@@ -809,14 +838,17 @@ describe('a background run', () => {
       ],
     });
     const { runHost } = fake.service;
-    const late = await runHost.run(runInput({ prompt: 'slow', maxMs: 150 }));
-    expect(late).toMatchObject({ value: null, cut: 'time', text: 'Half of it.' });
+    const slow = { prompt: 'slow', maxMs: 150 };
+    const late = await runHost.run(runInput({ ...slow, askAgain: 'what you have' }));
+    expect(late).toMatchObject({ outcome: 'completed', value, cut: null, text: null });
+    const half = await runHost.run(runInput({ ...slow, askAgain: 'no words' }));
+    expect(half).toMatchObject({ value: null, cut: 'time', text: 'Half of it.' });
     const spent = await runHost.run(runInput({ prompt: 'steps', askAgain: 'and again' }));
     expect(spent).toMatchObject({ value: null, cut: 'steps' });
 
     const stop = new AbortController();
     const running = runHost.run(runInput({ prompt: 'slow', signal: stop.signal, onSession: () => {} }));
-    await until(() => sentOf(fake, 'session/prompt').length >= 3);
+    await until(() => sentOf(fake, 'session/prompt').length >= 7);
     stop.abort();
     expect(await running).toMatchObject({ outcome: 'cancelled', value: null, cut: null, error: null });
     const never = await runHost.run(runInput({ signal: stop.signal }));

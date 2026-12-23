@@ -2,7 +2,7 @@
 
 import type { MonitorLook, MonitorNews } from '../ports.js';
 import type { PersonalSource } from '../types.js';
-import { type Failed, failed } from './failure.js';
+import { type Failed, failed, siteFailure } from './failure.js';
 import { entryText, type Feed, type FeedEntry, feedOfPage, readFeed } from './feed-reader.js';
 import type { LookContext } from './page.js';
 import { readValidators, type SiteText, writeValidators } from './site-reader.js';
@@ -51,14 +51,16 @@ export async function lookAtFeed(
   let feed = feedIn(reply);
   if (reply.type === 'text' && feed === null) {
     const named = feedOfPage(reply.text, reply.url);
-    if (named === null) return noFeed();
+    if (named === null) return noFeed(reply);
     reply = await read(named);
     feed = feedIn(reply);
   }
   if (reply.type === 'failed') return reply;
   // Only a feed was ever remembered, so it is the feed that has not changed.
   if (reply.type === 'unchanged') return { type: 'same', seen: seen! };
-  if (feed === null) return noFeed();
+  if (feed === null) return noFeed(reply);
+  // The cut can go through the last one, and then its id is not there.
+  if (reply.isCut) feed.entries.pop();
 
   const keys = entryKeys(feed.entries);
   const before = new Set(strings(known?.known));
@@ -69,14 +71,17 @@ export async function lookAtFeed(
     return { type: 'first', seen: write(), title: feed.title, now: firstNews(feed, page) };
   }
   const isNew = newEntries(keys, before);
+  // Of a feed that was cut, an old entry comes into the first part when a newer one gets shorter or goes away.
+  if (known.cut === true && isNew.includes(false)) isNew.fill(false, isNew.lastIndexOf(false));
   const fresh = feed.entries.filter((_, i) => isNew[i]);
   if (fresh.length === 0) return { type: 'same', seen: write() };
   const old = feed.entries.filter((_, i) => !isNew[i]);
   return { type: 'news', seen: write(), news: entryNews(fresh, old, page) };
 }
 
-function noFeed(): Failed {
-  return failed('no-feed', NO_FEED);
+/** Half a JSON feed cannot be read at all. */
+function noFeed({ isCut, text }: SiteText): Failed {
+  return isCut && text.trimStart().startsWith('{') ? siteFailure('too-big') : failed('no-feed', NO_FEED);
 }
 
 function feedIn(reply: Awaited<ReturnType<LookContext['reader']['read']>>): Feed | null {
@@ -125,7 +130,8 @@ function seenText(of: string, reply: SiteText, keys: readonly EntryKey[], before
     if (known.size >= MAX_KNOWN) break;
     known.add(key);
   }
-  return JSON.stringify({ v: SEEN_VERSION, of, ...writeValidators(reply.validators), known: [...known] });
+  const { validators, isCut } = reply;
+  return JSON.stringify({ v: SEEN_VERSION, of, ...writeValidators(validators), known: [...known], cut: isCut });
 }
 
 // ---- Words -------------------------------------------------------------------------------------------------------

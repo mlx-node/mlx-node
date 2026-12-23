@@ -8,6 +8,7 @@ import type {
   AskInput,
   AskResult,
   AskWhy,
+  JobRow,
   NewNote,
   NewRun,
   PersonalStore,
@@ -27,6 +28,7 @@ type Used = Pick<
   | 'addNote'
   | 'editNote'
   | 'endNote'
+  | 'jobs'
   | 'meta'
   | 'setMeta'
   | 'currentSession'
@@ -44,6 +46,7 @@ export class NotesFake implements Used {
   readonly changes: NoteChange[] = [];
   readonly values = new Map<string, string>();
   readonly runs: Array<NewRun & Partial<RunEnd> & { id: string }> = [];
+  readonly work: JobRow[] = [];
   open: SessionRow | null = null;
   /** The sessions before it, oldest first. */
   readonly past: SessionRow[] = [];
@@ -82,6 +85,16 @@ export class NotesFake implements Used {
   have(note: Partial<NewNote> & { text: string }, by: PersonalNote['by'] = 'writer'): PersonalNote {
     const full = { kind: 'fact', quote: note.text, sessionId: null, expiresAt: null, ...note } as const;
     return this.addNote(full, by).note;
+  }
+
+  /** A job that the agent made now, or changed when it is there. */
+  makes(job: Pick<JobRow, 'title'> & Partial<JobRow>): void {
+    const old = this.work.find((row) => row.id === job.id);
+    if (old !== undefined) Object.assign(old, job, { updatedAt: this.clock.now });
+    else {
+      const made = { task: '', tellWhen: '', quote: null, updatedAt: this.clock.now, id: `j_${this.work.length + 1}` };
+      this.work.push({ ...made, ...job } as JobRow);
+    }
   }
 
   // ---- The port ----------------------------------------------------------------------------------------------------
@@ -155,6 +168,10 @@ export class NotesFake implements Used {
       .filter((change) => change.at >= since)
       .reverse()
       .slice(0, limit);
+  }
+
+  jobs(): JobRow[] {
+    return this.work.map((job) => ({ ...job }));
   }
 
   meta(key: string): string | null {

@@ -19,7 +19,7 @@ export function useDraftText(): string {
 }
 
 /** Only typed words can allow something, so a long text of unknown origin counts as pasted. */
-const unknownParts = (text: string): string[] => (text.length > PASTED_MIN ? [text] : []);
+export const unknownParts = (text: string): string[] => (text.length > PASTED_MIN ? [text] : []);
 
 /** The mark of the text that is in the box, also when something else than this file wrote it. */
 function markOf(text: string): PasteMark {

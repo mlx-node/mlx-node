@@ -65,6 +65,33 @@ export function personalCallOf(entry: ToolEntry): PersonalCall | null {
   return call;
 }
 
+/** Why a rule of the app kept a note out, in a few words for the user. Null: the call has another end, or it failed. */
+export function noNoteWhy({ tool, head }: PersonalCall): string | null {
+  const words: Record<string, string> = PERSONAL.tools.noNoteWhy;
+  if (tool !== 'memory_save' || head?.kind !== 'error' || !Object.hasOwn(words, head.code)) return null;
+  return words[head.code]!;
+}
+
+/** Calls of one turn that kept a note out and need no row: one like it stands before, or a later try saved the note. */
+export function idleRefusals(entries: readonly TranscriptEntry[]): ReadonlySet<TranscriptEntry> {
+  const idle = new Set<TranscriptEntry>();
+  const first = new Map<string, TranscriptEntry>();
+  for (const entry of entries) {
+    const call = entry.kind === 'tool' ? personalCallOf(entry) : null;
+    if (call === null) continue;
+    if (call.head?.kind === 'saved' || call.head?.kind === 'known') {
+      for (const old of first.values()) idle.add(old);
+      first.clear();
+      continue;
+    }
+    const why = noNoteWhy(call);
+    if (why === null) continue;
+    if (first.has(why)) idle.add(entry);
+    else first.set(why, entry);
+  }
+  return idle;
+}
+
 /** What a row says. `moment` writes the local time of a result in words ({@link TimeWords.local}). */
 export function personalCallWords(call: PersonalCall, moment: TimeWords['local']): string {
   const { head, tool } = call;
@@ -102,6 +129,7 @@ export function personalCallWords(call: PersonalCall, moment: TimeWords['local']
     case 'job-data':
       return words.jobData;
     case 'error':
-      return head.code === 'no-web' ? words.noWeb : words.failed;
+      if (head.code === 'no-web') return words.noWeb;
+      return noNoteWhy(call) === null ? words.failed : words.noNote;
   }
 }

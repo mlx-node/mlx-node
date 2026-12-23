@@ -156,6 +156,11 @@ const CONTROL_PANEL_NOTIFICATIONS_CHANNEL = 'mlx:control-panel-notifications';
 const NOTIFICATIONS_GET_MESSAGE = 'mlx:notifications-get';
 const NOTIFICATIONS_SET_MESSAGE = 'mlx:notifications-set';
 const NOTIFICATIONS_MESSAGE = 'mlx:notifications';
+/** Whether the system refuses the notifications of Portato, and the page's request for the system's settings. */
+const CONTROL_PANEL_NOTICES_BLOCKED_CHANNEL = 'mlx:control-panel-notices-blocked';
+const CONTROL_PANEL_NOTICES_ALLOW_CHANNEL = 'mlx:control-panel-notices-allow';
+const NOTICES_BLOCKED_MESSAGE = 'mlx:notices-blocked';
+const NOTICES_ALLOW_MESSAGE = 'mlx:notices-allow';
 
 /**
  * The page's question how Portato goes on without its window, its switch for opening at login, and MAIN's answer to
@@ -707,6 +712,8 @@ window.addEventListener('message', (event: MessageEvent) => {
     const settings = readNotifications(message.settings);
     if (settings !== null) ipcRenderer.send(CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL, message.requestId, settings);
   }
+  // Nothing crosses but the wish; MAIN knows the address.
+  if (type === NOTICES_ALLOW_MESSAGE) ipcRenderer.send(CONTROL_PANEL_NOTICES_ALLOW_CHANNEL);
   // Only a request id crosses; MAIN answers with what holds without a window.
   if (type === BACKGROUND_GET_MESSAGE && isRequestId(message.requestId)) {
     ipcRenderer.send(CONTROL_PANEL_BACKGROUND_GET_CHANNEL, message.requestId);
@@ -797,6 +804,10 @@ ipcRenderer.on(CONTROL_PANEL_NOTIFICATIONS_CHANNEL, (_event: IpcRendererEvent, r
   const settings = readNotifications(value);
   if (!isRequestId(requestId) || settings === null) return;
   window.postMessage({ type: NOTIFICATIONS_MESSAGE, requestId, settings }, '*');
+});
+
+ipcRenderer.on(CONTROL_PANEL_NOTICES_BLOCKED_CHANNEL, (_event: IpcRendererEvent, blocked: unknown) => {
+  if (typeof blocked === 'boolean') window.postMessage({ type: NOTICES_BLOCKED_MESSAGE, blocked }, '*');
 });
 
 ipcRenderer.on(CONTROL_PANEL_BACKGROUND_CHANNEL, (_event: IpcRendererEvent, requestId: unknown, value: unknown) => {

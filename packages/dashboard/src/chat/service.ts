@@ -4330,10 +4330,16 @@ export class ChatService {
     if (modelId !== this.sentModel && modelId !== this.startModel) this.personalModels.add(modelId);
   }
 
+  /** The model of a message of the thread: `picked`, or the one Chat starts on once `picked` is gone. Null: no model. */
+  private async threadModel(picked: string | null): Promise<string | null> {
+    const { models, defaultModelId } = await this.state();
+    return models.some((model) => model.id === picked) ? picked : defaultModelId;
+  }
+
   private async threadCreate(input: Parameters<ThreadHost['create']>[0]): Promise<{ conversationId: string }> {
     this.assertOpen();
     if ((await this.endpoint()) === null) throw chatRouteError('inference-stopped');
-    const modelId = input.modelId ?? (await this.state()).defaultModelId;
+    const modelId = await this.threadModel(input.modelId);
     if (modelId === null) throw chatRouteError('no-models');
     this.personalUses(modelId);
     const created = this.hosts.personal.createSession({
@@ -4375,7 +4381,7 @@ export class ChatService {
   private async threadPrompt(
     id: string,
     input: ThreadPrompt,
-    modelId: string | null,
+    picked: string | null,
     peer: boolean,
   ): Promise<PromptReply> {
     this.assertOpen();
@@ -4385,6 +4391,7 @@ export class ChatService {
     if (attachments.some((file) => file.kind === 'file' && looksLikeNowNote(file.text))) {
       throw chatRouteError('attachment-refused');
     }
+    const modelId = picked === null ? null : ((await this.threadModel(picked)) ?? picked);
     const thread: ThreadExtras = { pasted: [...input.pasted], about, modelId };
     await this.checkSlash(conversation, text);
     await this.sendChecks(conversation, attachments, false, modelId);
@@ -4569,7 +4576,9 @@ export class ChatService {
     this.threadPrompts.delete(turnId);
     this.threadStarted.add(id);
     this.rowStarted(conversation, turnId, true);
-    this.tellThread((events) => events.sent({ conversationId: id, prompt, at: this.now() }));
+    // The time that the transcript has too. The model can take a while to load before the agent gets the prompt.
+    const at = conversation.typedPrompt()?.ts || this.now();
+    this.tellThread((events) => events.sent({ conversationId: id, prompt, at }));
   }
 
   private threadTurnEnded(conversation: Conversation, result: TurnResult): void {

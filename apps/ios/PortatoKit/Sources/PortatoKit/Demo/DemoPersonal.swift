@@ -28,6 +28,8 @@ struct DemoPersonal: Sendable {
   private var bin: [String: [String: JSON]] = [:]
   private var running: JSON = nil
   private var notSet: JSON = nil
+  /// What the messages of the person in the live part answer or change, by their place.
+  private var about: [String: JSON] = [:]
   private var hasThread: Bool
   private var rev = ["thread": 1.0, "messages": 1.0, "jobs": 1.0, "notes": 1.0, "activity": 1.0, "settings": 1.0]
   private var count = 100
@@ -331,16 +333,24 @@ struct DemoPersonal: Sendable {
     }
     return [
       "part": row, "entries": .array(part == Self.live ? entries : Self.earlierEntries), "turns": [],
-      "messages": .array(own.map(JSON.object)), "about": [:], "transcriptError": nil,
+      "messages": .array(own.map(JSON.object)), "about": .object(part == Self.live ? about : [:]),
+      "transcriptError": nil,
     ]
   }
 
-  /// The person sent a message.
-  mutating func prompt(about: String?) {
+  /// The person sent a message. `place` counts those of the live part.
+  mutating func prompt(about subject: String?, at place: Int) {
     if !hasThread { (hasThread, startsNow) = (true, true) }
     notSet = nil
     moved("thread")
-    if let about, about.hasPrefix("message:") { edit(message: String(about.dropFirst(8))) { $0["state"] = "done" } }
+    guard let subject, let mark = subject.firstIndex(of: ":") else { return }
+    let id = String(subject[subject.index(after: mark)...])
+    if subject.hasPrefix("job:") {
+      about["\(place)"] = jobs.first { $0["id"]?.string == id }?["title"]
+    } else if let message = messages.first(where: { $0["id"]?.string == id }) {
+      about["\(place)"] = message["question"]?.isNull == false ? message["question"] : message["title"]
+      edit(message: id) { $0["state"] = "done" }
+    }
   }
 
   /// The reminder that the first answer sets.
@@ -734,7 +744,7 @@ extension DemoPersonal {
       .say(
         """
         This is the demo, so **no model read your message**. I set a reminder to show you how it works: it comes here in \
-        a few seconds, and on your phone as a notification.
+        a few seconds. With your own computer it also comes as a notification.
         """),
     ]
   }

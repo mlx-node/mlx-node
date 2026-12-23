@@ -1,7 +1,10 @@
+import { EventEmitter } from 'node:events';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import https, { createServer as createSecureServer, type RequestOptions } from 'node:https';
+import { syncBuiltinESMExports } from 'node:module';
 import type { AddressInfo } from 'node:net';
 
-import { afterEach, describe, expect, it } from 'vite-plus/test';
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { directFetch } from '../src/chat/web/adapters/direct.js';
 import {
@@ -12,6 +15,7 @@ import {
 } from '../src/chat/web/direct-transport.js';
 import { type AdapterContext, httpDirectText, MAX_RESPONSE_BYTES } from '../src/chat/web/http.js';
 import { parseWebResultText } from '../src/chat/web/result-text.js';
+import { testCertificate } from './helpers/test-certificate.js';
 
 const SECRET = 'key-that-must-not-be-returned';
 const BLOCKED_ADDRESSES: DirectAddress[][] = [
@@ -32,9 +36,13 @@ const BLOCKED_ADDRESSES: DirectAddress[][] = [
   [{ address: '64:ff9b:1::7f00:1', family: 6 }],
 ];
 const servers: Server[] = [];
+const realHttps = https.request;
 const look: DirectLookup = () => Promise.resolve([{ address: '93.184.216.34', family: 4 }]);
 
 afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  syncBuiltinESMExports();
   await Promise.all(
     servers.splice(0).map(
       (server) =>
@@ -154,6 +162,131 @@ describe('direct DNS and address validation', () => {
   });
 });
 
+describe('behind a proxy program that answers every name with its own address', () => {
+  const PROXY: DirectAddress = { address: '198.18.1.116', family: 4 };
+  const byProxy: DirectLookup = () => Promise.resolve([PROXY]);
+
+  /** Catches each https request before a socket is made. */
+  function catchHttps(answer: (options: RequestOptions) => ReturnType<typeof https.request>): RequestOptions[] {
+    const asked: RequestOptions[] = [];
+    vi.spyOn(https, 'request').mockImplementation(((options: RequestOptions) => {
+      asked.push(options);
+      return answer(options);
+    }) as typeof https.request);
+    syncBuiltinESMExports();
+    return asked;
+  }
+
+  /** A TLS server with a certificate for `host`. The requests go to it, and trust that certificate when `trusted`. */
+  async function secureSite(host: string, trusted: boolean) {
+    const { key, cert } = testCertificate(host);
+    const served: Array<string | undefined> = [];
+    let calls = 0;
+    const server = createSecureServer({ key, cert }, (request, response) => {
+      served.push(request.url);
+      response.writeHead(200, { 'Content-Type': 'text/html' });
+      response.end('<h1>Hello</h1>');
+    });
+    server.on('connection', () => (calls += 1));
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    const asked = catchHttps((options) => realHttps({ ...options, port, ...(trusted ? { ca: cert } : {}) }));
+    return { served, asked, calls: () => calls };
+  }
+
+  const read = (address: string, lookup: DirectLookup = byProxy) =>
+    httpDirectText({ url: new URL(address), timeoutMs: 2_000, lookup, dialAddress: '127.0.0.1' });
+
+  /** The addresses that a request may dial; it ends before it dials one. */
+  async function dialed(addresses: DirectAddress[]): Promise<unknown> {
+    let given: unknown = null;
+    catchHttps(({ lookup }) => {
+      lookup!('example.test', { all: true }, (_error, found) => {
+        given = found;
+      });
+      const request = new EventEmitter();
+      return Object.assign(request, { end: () => request.emit('error', new Error('end')), destroy: () => {} }) as never;
+    });
+    await httpDirectText({
+      url: new URL('https://example.test/'),
+      timeoutMs: 500,
+      lookup: () => Promise.resolve(addresses),
+    });
+    return given;
+  }
+
+  it('reads a name over https', async () => {
+    const { served, asked } = await secureSite('example.test', true);
+    expect(await read('https://example.test/page?q=1')).toMatchObject({ status: 200, text: '<h1>Hello</h1>' });
+    expect(served).toEqual(['/page?q=1']);
+    expect(asked).toMatchObject([{ protocol: 'https:', servername: 'example.test' }]);
+  });
+
+  it('asks for a page of http over https, and refuses one with a port of its own', async () => {
+    const { served, asked } = await secureSite('example.test', true);
+    expect(await read('http://example.test/page')).toMatchObject({ status: 200, text: '<h1>Hello</h1>' });
+    expect(asked).toMatchObject([{ protocol: 'https:', port: undefined }]);
+    expect(await read('http://example.test:8080/page')).toEqual({ kind: 'failed', code: 'blocked' });
+    expect(served).toEqual(['/page']);
+  });
+
+  it('sends nothing to a server whose certificate is not one of the name', async () => {
+    // Of another name, though trusted; of the name, but signed by nobody; and the check switched off for the process.
+    const other = await secureSite('router.test', true);
+    expect(await read('https://example.test/')).toEqual({ kind: 'failed', code: 'offline' });
+    const own = await secureSite('example.test', false);
+    expect(await read('https://example.test/')).toEqual({ kind: 'failed', code: 'offline' });
+    vi.stubEnv('NODE_TLS_REJECT_UNAUTHORIZED', '0');
+    expect(await read('http://example.test/')).toEqual({ kind: 'failed', code: 'offline' });
+    expect([other.calls(), own.calls()]).toEqual([1, 2]);
+    expect([...other.served, ...own.served]).toEqual([]);
+  });
+
+  it('refuses the address itself in an address', async () => {
+    const asked = catchHttps(() => {
+      throw new Error('asked');
+    });
+    for (const host of ['198.18.0.1', '198.19.255.255']) {
+      for (const scheme of ['http', 'https']) {
+        const lookup: DirectLookup = (name) => Promise.resolve([{ address: name, family: 4 }]);
+        expect([host, await read(`${scheme}://${host}/`, lookup)]).toEqual([host, { kind: 'failed', code: 'blocked' }]);
+      }
+      expect(publicAddress(host)).toBe(false);
+    }
+    expect(asked).toEqual([]);
+  });
+
+  it('goes to the address of the proxy only, whatever stands beside it', async () => {
+    const inner: DirectAddress = { address: '192.168.1.1', family: 4 };
+    const outer: DirectAddress = { address: '93.184.216.34', family: 4 };
+    const other: DirectAddress = { address: '198.19.0.4', family: 4 };
+    expect(await dialed([inner, PROXY, outer, { address: 'fc00::1', family: 6 }, other])).toEqual([PROXY, other]);
+  });
+
+  it('takes no other private address for one of a proxy', async () => {
+    const asked = catchHttps(() => {
+      throw new Error('asked');
+    });
+    const near = ['198.17.255.255', '198.20.0.0'];
+    const addresses = [
+      ...BLOCKED_ADDRESSES,
+      ...['198.51.100.7', '100.64.0.1', '172.16.0.1', '192.0.0.8', '203.0.113.9'].map((address) => [
+        { address, family: 4 },
+      ]),
+      [{ address: '::ffff:198.18.0.1', family: 6 }],
+    ];
+    for (const answer of addresses) {
+      expect([answer, await read('https://example.test/', () => Promise.resolve(answer))]).toEqual([
+        answer,
+        { kind: 'failed', code: 'blocked' },
+      ]);
+    }
+    expect(asked).toEqual([]);
+    for (const address of near) expect([address, publicAddress(address)]).toEqual([address, true]);
+  });
+});
+
 describe('direct node request', () => {
   it('pins the socket while retaining the original Host, allows its port, and never sends credentials', async () => {
     let seen: IncomingMessage | undefined;
@@ -259,6 +392,42 @@ describe('direct node request', () => {
       text: '',
       contentType: 'text/plain',
     });
+  });
+
+  it('gives the first part of a body over the limit when it is asked to', async () => {
+    let closed = 0;
+    const port = await listen((request, response) => {
+      response.on('close', () => (closed += 1));
+      const size = request.url === '/exact' ? MAX_RESPONSE_BYTES : MAX_RESPONSE_BYTES + 1_000;
+      response.writeHead(200, {
+        'Content-Type': 'text/plain',
+        ...(request.url === '/stream' ? {} : { 'Content-Length': size }),
+      });
+      response.write(Buffer.alloc(size, 0x61));
+      if (request.url !== '/stream') response.end();
+    });
+    const read = (path: string, transport: Partial<DirectRequestOptions & { fetch: typeof fetch }> = {}) =>
+      httpDirectText({
+        url: url(port, path),
+        timeoutMs: 5_000,
+        lookup: look,
+        dialAddress: '127.0.0.1',
+        cut: true,
+        ...transport,
+      });
+    const viaFetch = { fetch: ((target: URL) => fetch(`http://127.0.0.1:${port}${target.pathname}`)) as typeof fetch };
+    for (const transport of [{}, viaFetch]) {
+      for (const path of ['/declared', '/stream']) {
+        const reply = await read(path, transport);
+        expect([path, reply]).toMatchObject([path, { kind: 'response', status: 200, isCut: true }]);
+        expect(reply).toMatchObject({ text: expect.objectContaining({ length: MAX_RESPONSE_BYTES }) });
+      }
+      const whole = await read('/exact', transport);
+      expect(whole).toMatchObject({ text: expect.objectContaining({ length: MAX_RESPONSE_BYTES }) });
+      expect(whole).not.toHaveProperty('isCut');
+    }
+    // The rest is not loaded.
+    await expect.poll(() => closed).toBe(6);
   });
 
   it('applies the deadline while waiting for the body and maps a dropped socket to offline', async () => {

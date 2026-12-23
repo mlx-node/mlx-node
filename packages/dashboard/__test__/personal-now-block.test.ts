@@ -3,8 +3,17 @@
 import { describe, expect, it } from 'vite-plus/test';
 
 import { tokensOf } from '../src/personal/json-text.js';
-import { aboutPart, type AboutJob, earlierPart, nowBlock, type NowInput } from '../src/personal/now-block.js';
-import type { NoteChange, PersonalMessage, PersonalNote } from '../src/personal/types.js';
+import {
+  aboutPart,
+  type AboutJob,
+  answeredCards,
+  earlierPart,
+  nowBlock,
+  type NowInput,
+} from '../src/personal/now-block.js';
+import type { NewJob } from '../src/personal/ports.js';
+import type { JobState, NoteChange, PersonalMessage, PersonalNote } from '../src/personal/types.js';
+import { MINUTE, newJob, testStore } from './helpers/personal-store.js';
 
 const DAY = 86_400_000;
 /** Tuesday 2026-12-22, 14:20 in Berlin. */
@@ -149,6 +158,38 @@ describe('the news', () => {
     expect(line).toBe(
       `Notes changed since the user's last message: - n_4 is gone; + n_1 "Lives in Graz."; - n_2 is gone`,
     );
+  });
+
+  it('says which cards the user turned on or did not want', () => {
+    const { store, clock } = testStore();
+    const made = (title: string, more: Partial<NewJob>): string =>
+      store.addJob(newJob({ title, by: 'agent', nextAt: null, ...more })).id;
+    const set = (id: string, state: JobState): void => {
+      clock.now += MINUTE;
+      store.patchJob(id, { state });
+    };
+    const [old, papers, prices, news] = ['Old', 'Papers', 'Prices', 'News'].map((title) =>
+      made(title, { state: 'draft' }),
+    );
+    set(old!, 'on');
+    const since = clock.now + 1;
+    clock.now += MINUTE;
+    const came = made('Came', {});
+    made('Set at once', {});
+    made('Waits', { state: 'draft' });
+    const byHand = made('By hand', { by: 'person' });
+    set(papers!, 'on');
+    set(news!, 'on');
+    set(news!, 'paused');
+    set(prices!, 'ended');
+    set(came, 'ended');
+    set(byHand, 'paused');
+    const cards = answeredCards([...store.jobs({ states: ['on', 'paused', 'draft'] }), ...store.endedJobs(9)], since);
+    const { text } = nowBlock(input({ cards }));
+    expect(text.split('\n').find((line) => line.startsWith('Jobs changed'))).toBe(
+      `Jobs changed since the user's last message: ${prices}, routine "Prices", is off, the user said no to its card; ${news}, routine "News", is paused now; ${papers}, routine "Papers", is on now`,
+    );
+    expect(nowBlock(input({ cards: [] })).text).not.toContain('Jobs changed');
   });
 
   it('gives the newest three messages and the number of the others', () => {
@@ -297,6 +338,13 @@ describe('what the agent knows about the user', () => {
   it('leaves out a plan whose day has passed', () => {
     const notes = [note('n_1', { kind: 'plan', expiresAt: NOW }), note('n_2', { kind: 'plan', expiresAt: NOW + 1 })];
     expect(aboutPart({ settings, notes }, clock).noteIds).toEqual(['n_2']);
+  });
+
+  it('gives the last day of a plan', () => {
+    const notes = [note('n_1', { kind: 'plan', expiresAt: NOW + DAY }), note('n_2')];
+    const { text } = aboutPart({ settings, notes }, clock);
+    expect(text).toContain('- Note n_1. (n_1, 2026-12-22, until Wednesday 2026-12-23)');
+    expect(text).toContain('- Note n_2. (n_2, 2026-12-22)');
   });
 
   it('stays in its budget, in Chinese too, and names only the notes that are in it', () => {

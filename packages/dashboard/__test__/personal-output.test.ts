@@ -3,6 +3,7 @@ import { describe, expect, test } from 'vite-plus/test';
 import { inParts, monitorData } from '../src/personal/job-data.js';
 import {
   firstSources,
+  sourcesAbout,
   readBriefOutput,
   readRunOutput,
   readRunText,
@@ -120,12 +121,15 @@ describe('the value of a run', () => {
     });
   });
 
-  test('a source is kept only letter by letter', () => {
-    const sources = (...urls: string[]): unknown => readRunOutput(value({ sources: urls }), context)?.sources;
-    expect(sources('https://shop.example/5090/', 'HTTPS://shop.example/5090', 'https://shop.example/5090#a')).toEqual(
-      [],
-    );
+  test('a source is kept only when a tool returned its address, whatever the way it is written', () => {
+    const site = { title: 'Site', url: 'https://site.example/' };
+    const pages = [...context.pages, site];
+    const sources = (...urls: string[]): unknown =>
+      readRunOutput(value({ sources: urls }), { ...context, pages })?.sources;
+    expect(sources('https://shop.example/5090/', 'https://shop.example/5090#a', 'shop.example/5090', '')).toEqual([]);
     expect(sources('https://news.example/a?b=1')).toEqual([{ title: 'Evil news', url: 'https://news.example/a?b=1' }]);
+    // The address of the tool counts, and one page is one source.
+    expect(sources('https://site.example', 'HTTPS://Site.example/', site.url)).toEqual([site]);
   });
 
   test('what small models write for "nothing here" is nothing, and one address is a list of one', () => {
@@ -165,15 +169,17 @@ describe('the value of a run', () => {
     expect(readRunOutput({ result: 'silent', reason: '' }, context)).toMatchObject({ result: 'silent', message: '' });
   });
 
-  test('a missing message comes from the report or the question', () => {
+  test('a missing message comes from the report, and a question can stand alone', () => {
     const report = '## Papers\n\nThree new papers. One is about **agents**. A third sentence.\n\n- One';
     expect(readRunOutput(value({ message: '', report }), context)?.message).toBe(
       'Three new papers. One is about agents.',
     );
-    expect(readRunOutput(value({ message: '', question: 'Which size?' }), context)).toMatchObject({
-      message: 'There is a question for you.',
-      question: 'Which size?',
-    });
+    for (const message of ['', 'Which size?', 'which size']) {
+      expect(readRunOutput(value({ message, question: 'Which size?' }), context)).toMatchObject({
+        message: '',
+        question: 'Which size?',
+      });
+    }
   });
 
   test('lengths hold, and a stop is only a true one', () => {
@@ -256,6 +262,19 @@ test('a notification is one plain line', () => {
 test('sources of a run that named none are its first pages, once each', () => {
   const page = { title: 'A', url: 'https://a.example' };
   expect(firstSources([page, page, ...context.pages], 2)).toEqual([page, context.pages[0]]);
+});
+
+test('of many pages the ones that the text is about are its sources', () => {
+  const titles = [
+    'Fast ISO week date algorithms',
+    'Show HN: a compiler',
+    'Court says the FBI broke its own rules',
+    'Cats',
+  ];
+  const pages = titles.map((title, i) => ({ title, url: `https://a.example/${i}` }));
+  expect(sourcesAbout(pages, 'A US court finds that the FBI broke surveillance rules.', 3)).toEqual([pages[2]]);
+  expect(sourcesAbout(pages, 'Nothing of note.', 3)).toEqual(pages.slice(0, 3));
+  expect(sourcesAbout(pages.slice(0, 2), 'Court says the FBI broke its own rules', 3)).toEqual(pages.slice(0, 2));
 });
 
 describe('the data of a run', () => {

@@ -34,6 +34,8 @@ actor ControlChannel: LinkHolder {
   /// The host looks at the page of a monitor before it answers.
   static let lookLimit = Duration.seconds(60)
   static let withdrawLimit = Duration.seconds(5)
+  /// How long a pause waits for the answers of open changes. iOS gives an app about 30 seconds in the background.
+  static let pauseLimit = Duration.seconds(20)
   static let pingEvery = Duration.seconds(15)
   static let pongLimit = Duration.seconds(10)
   static let checkLimit = Duration.seconds(3)
@@ -55,6 +57,10 @@ actor ControlChannel: LinkHolder {
   private var isImproving = false
   private var nextId = 1
   private var pending: [Int: Pending] = [:]
+  /// Changes whose message is not written yet. A large file takes a moment.
+  private var unwritten = 0
+  /// The pause that waits for ``finishChanges()``.
+  private var waitingPause: CheckedContinuation<Bool, Never>?
   private var readers: [Int: Reader] = [:]
   private var readerOf: [Int: Int] = [:]
   private var drawsUi = false
@@ -72,13 +78,17 @@ actor ControlChannel: LinkHolder {
 
   func call(_ method: String, _ path: String, _ body: JSON?) async throws(RemoteError) -> JSON {
     guard let link else { throw .disconnected }
-    let id = takeId()
+    let id = takeId(), isRead = method == "GET"
+    if !isRead { unwritten += 1 }
     let message = await Self.callMessage(id, method, path, body)
-    guard self.link === link else { throw .disconnected }
-    if Task.isCancelled { throw Self.cancelled }
+    if !isRead { unwritten -= 1 }
+    guard self.link === link, !Task.isCancelled else {
+      if !hasOpenChanges { endWait(true) }
+      throw self.link === link ? Self.cancelled : .disconnected
+    }
     let result = await withTaskCancellationHandler {
       await withCheckedContinuation { answer in
-        pending[id] = Pending(isRead: method == "GET", answer: answer)
+        pending[id] = Pending(isRead: isRead, answer: answer)
         pending[id]?.deadline = after(Self.limit(path)) { await $0.withdraw(id) }
         link.post(message)
       }
@@ -114,6 +124,35 @@ actor ControlChannel: LinkHolder {
     guard let call = pending.removeValue(forKey: id) else { return }
     call.deadline?.cancel()
     call.answer.resume(returning: result)
+    if !hasOpenChanges { endWait(true) }
+  }
+
+  /// No call needs the link it began with.
+  private var isQuiet: Bool { pending.isEmpty && unwritten == 0 }
+  private var hasOpenChanges: Bool { unwritten > 0 || pending.values.contains { !$0.isRead } }
+
+  /// The computer sends no notification to a phone that still reads its streams, so they end first.
+  func finishChanges() async -> Bool {
+    guard hasOpenChanges else { return true }
+    for (key, reader) in readers {
+      guard let id = reader.remoteId else { continue }
+      readers[key]?.remoteId = nil
+      post(["kind": "unsubscribe", "id": .number(Double(id))])
+    }
+    readerOf = [:]
+    let limit = after(Self.pauseLimit) { await $0.endWait(true) }
+    defer { limit.cancel() }
+    return await withCheckedContinuation { waitingPause = $0 }
+  }
+
+  private func endWait(_ isOver: Bool) {
+    waitingPause?.resume(returning: isOver)
+    waitingPause = nil
+  }
+
+  func readAgain() {
+    endWait(false)
+    for key in readers.keys.sorted() where readers[key]?.remoteId == nil { open(key) }
   }
 
   private func after(_ delay: Duration, _ work: @escaping @Sendable (ControlChannel) async -> Void) -> Task<Void, Never>
@@ -136,7 +175,7 @@ actor ControlChannel: LinkHolder {
     let key = takeId()
     readers[key] = Reader(topic: topic, events: events)
     events.onTermination = { _ in Task { await self.closeReader(key) } }
-    if link != nil { open(key) }
+    if loop.phase == .running { open(key) }
     return stream
   }
 
@@ -254,13 +293,13 @@ actor ControlChannel: LinkHolder {
     isImproving = true
     defer { isImproving = false }
     guard let direct = await source.openDirect() else { return }
-    guard link === old, pending.isEmpty, loop.phase == .running else { return direct.close() }
+    guard link === old, isQuiet, loop.phase == .running else { return direct.close() }
     candidate = direct
     var asked: [Int: Int] = [:]
     for key in readers.keys.sorted() { if let id = ask(key, on: direct) { asked[id] = key } }
     let heard = await start(of: asked, on: direct)
     if candidate === direct { candidate = nil }
-    guard let heard, link === old, pending.isEmpty, loop.phase == .running,
+    guard let heard, link === old, isQuiet, loop.phase == .running,
       readers.keys.allSatisfy(asked.values.contains)
     else { return direct.close() }
     loop.skipsNap = true
@@ -296,7 +335,7 @@ actor ControlChannel: LinkHolder {
   }
 
   func drop() {
-    if next != nil, loop.phase == .running { return }
+    if next != nil, loop.phase == .running || loop.phase == .closing { return }
     next = nil
     candidate?.close()
     candidate = nil

@@ -113,7 +113,10 @@ export type JobReads = 'web' | 'private' | 'nothing';
 /** Where a result goes: a message, the next brief, or the Activity page only. */
 export type JobDelivery = 'message' | 'brief' | 'log';
 
-/** Why due work has not started. `no-model`: no chat model on this computer. `limit`: the day's runs are used up. */
+/**
+ * Why due work has not started. `no-model`: no chat model on this computer. `limit`: the day's runs are used up.
+ * `retry`: it could not start, and tries again soon.
+ */
 export type WaitReason =
   | 'engine-off'
   | 'no-model'
@@ -122,7 +125,8 @@ export type WaitReason =
   | 'battery'
   | 'offline'
   | 'other-computer'
-  | 'limit';
+  | 'limit'
+  | 'retry';
 
 export interface PersonalSource {
   title: string;
@@ -200,6 +204,14 @@ export interface JobInput {
   atNight: boolean;
 }
 
+/** The start of what a look at a page compares, so a person sees if it is their page. Text of the page. */
+export interface LastRead {
+  title: string | null;
+  text: string;
+  /** The page does not have the words to look for, so all of it is compared. */
+  lacksWords: boolean;
+}
+
 export interface PersonalJob extends JobInput {
   id: string;
   state: JobState;
@@ -226,6 +238,8 @@ export interface PersonalJob extends JobInput {
   checkedAt: number | null;
   changedAt: number | null;
   looksToday: number;
+  /** Monitors of a page, from the first look that ended well. */
+  lastRead?: LastRead;
   /** The newest finished run. */
   last: PersonalRun | null;
   /** At most 14, oldest first. */
@@ -378,8 +392,11 @@ export interface PersonalState {
   needs: number;
   /** Ids of messages nobody opened, newest first, at most 50. */
   unread: string[];
-  /** The user asked for a reminder or a note, and the answer made no record. Null after the next message or record. */
-  notSet: { sessionId: string; text: string; at: number } | null;
+  /**
+   * The user asked for a reminder or a note, and the answer made no record. Null after the next message or record.
+   * `wish`: what they asked for; a reminder when the words ask for both.
+   */
+  notSet: { sessionId: string; text: string; at: number; wish?: 'reminder' | 'note' } | null;
   /** The engine of another computer answers the thread, and the notes stay away from it until the user allows it. */
   engineElsewhere: { allowed: boolean } | null;
   /** They start at a time stamp, so a restart never repeats a number. Today is read again when any but `activity` moved. */

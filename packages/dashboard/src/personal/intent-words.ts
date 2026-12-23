@@ -1,12 +1,13 @@
 /**
- * Whether a typed message asks to remember or to forget something or asks for a reminder, by small word lists. The
- * answers are for two rows of the app ("Nothing was set"), one switch (Learn from what I type, off) and a few guards, so
+ * Whether a typed message asks to remember or to forget something or asks for a job, by small word lists. The answers
+ * are for two rows of the app ("Nothing was set"), one switch (Learn from what I type, off) and a few guards, so
  * a doubtful sentence is a no: talk about remembering, a question about a reminder and a "do not remind me" are none.
  * Languages: English, German, French, Spanish, Italian, Portuguese, Dutch, Chinese, Japanese and Korean.
  */
 
 import { isCjk } from './json-text.js';
-import { NEGATIONS, sentencesOf, wordsOf } from './words.js';
+import { saysRepeat } from './said-time.js';
+import { NEGATIONS, plain, sentencesOf, wordsOf } from './words.js';
 
 /** The user asks to keep something in mind: "remember that I am vegetarian", "ab jetzt immer auf Deutsch". */
 export function asksToRemember(text: string): boolean {
@@ -21,6 +22,20 @@ export function asksNotToRemember(text: string): boolean {
 /** The user asks to be told something at a time: "remind me at 5", "stell mir eine Erinnerung für morgen". */
 export function asksForReminder(text: string): boolean {
   return asks(text, REMIND, REMIND_CJK, {});
+}
+
+/** The user asks for work that goes on without them: "read these pages in the background". */
+export function asksForTask(text: string): boolean {
+  return asks(text, TASK, TASK_CJK, { open: true });
+}
+
+/**
+ * The user asks for something that the app does as a job: a reminder, a task, "every Friday send me the news" or "tell
+ * me when it changes".
+ */
+export function asksForJob(text: string): boolean {
+  if (asksForReminder(text) || asksForTask(text) || asks(text, WATCH, WATCH_CJK, { open: true })) return true;
+  return sentencesOf(text).some((part) => saysRepeat(part.text) && asks(part.text, SEND, SEND_CJK, { open: true }));
 }
 
 /** The user asks to forget something: "forget that I live in Graz", "lösch die Notiz". */
@@ -53,6 +68,8 @@ interface Phrases {
   say: string;
   /** A word right before the phrase that makes it talk and no request: "I remember that". */
   notAfter?: string;
+  /** A word right after it that does: "tell me when you are not sure" is how the user wants it done. */
+  notBefore?: string;
 }
 
 const REMEMBER: Phrases[] = [
@@ -345,6 +362,63 @@ const REMIND_CJK: CjkPhrases = {
     'しないで|起こさないで|設定しない|方法|やり方|どうやって|何時に|몇시에|하지마|지마|방법|어떻게|말아줘',
 };
 
+const TASK: Phrases[] = [
+  {
+    say:
+      'in the background|background task|im hintergrund|hintergrundaufgabe|en arriere plan|en tache de fond|en segundo plano|' +
+      'in background|in sottofondo|in secondo piano|em segundo plano|op de achtergrond|in de achtergrond',
+  },
+];
+const TASK_CJK: CjkPhrases = {
+  say: '在后台|在後台|放到后台|后台任务|後台任務|バックグラウンドで|裏で|백그라운드에서|백그라운드로',
+  not: '什么|什麼|吗|嗎|怎么|怎麼|方法|방법',
+};
+
+/** To be sent or told something. With "every Friday" in the sentence it is a routine. */
+const SEND: Phrases[] = [
+  {
+    say:
+      'send me|give me|tell me|show me|write me|bring me|find me|let me know|sum up|summarize|summarise|check|look up|' +
+      'schick mir|schicke mir|sag mir|sage mir|gib mir|zeig mir|zeige mir|such mir|suche mir|schreib mir|fass mir|fasse mir|' +
+      'informier mich|informiere mich|envoie moi|envoyez moi|dis moi|dites moi|donne moi|montre moi|fais moi|informe moi|' +
+      'enviame|mandame|dime|dame|muestrame|avisame|informame|inviami|mandami|dimmi|dammi|mostrami|avvisami|informami|fammi|' +
+      'envia me|envie me|me envia|me envie|manda me|me manda|me mande|diz me|me diz|me diga|me avisa|me avise|me mostra|' +
+      'stuur me|stuur mij|zeg me|geef me|geef mij|toon me|vertel me|laat me weten|laat me zien',
+    notAfter: 'i ill we you they he she it to and always ich je yo io eu ik',
+  },
+];
+const SEND_CJK: CjkPhrases = {
+  say:
+    '发给我|發給我|发我|發我|给我发|給我發|告诉我|告訴我|通知我|给我看|給我看|帮我查|幫我查|帮我看|幫我看|帮我总结|幫我總結|' +
+    '送って|教えて|知らせて|見せて|まとめて|보내줘|보내주세요|알려줘|알려주세요|보여줘|정리해줘',
+  not: '怎么|怎麼|如何|どうやって|방법|어떻게',
+};
+
+const WATCH: Phrases[] = [
+  {
+    say:
+      'tell me when|tell me as soon as|let me know when|let me know if|let me know as soon as|notify me when|notify me if|' +
+      'notify me as soon as|alert me when|alert me if|warn me when|keep an eye on|keep watching|^watch|^monitor',
+    notAfter: 'i we you they',
+    notBefore: 'you your youre i im my we our something anything',
+  },
+  {
+    say:
+      'sag mir bescheid|gib mir bescheid|gib bescheid|benachrichtige mich|beobachte|uberwache|behalte … im auge|' +
+      'behalt … im auge|previens moi|avertis moi|alerte moi|surveille|avisame cuando|avisame si|vigila|avvisami quando|' +
+      'avvisami se|tieni docchio|me avise quando|me avisa quando|avisa me quando|fica de olho|fique de olho|' +
+      'laat me weten wanneer|laat me weten als|waarschuw me|houd … in de gaten|hou … in de gaten',
+    notAfter: 'ich wir je on yo io eu ik',
+    notBefore: 'du ich tu je tu yo io eu ik je',
+  },
+];
+const WATCH_CJK: CjkPhrases = {
+  say:
+    '盯着|盯著|帮我留意|幫我留意|的时候告诉我|的時候告訴我|时告诉我|時告訴我|就告诉我|就告訴我|时通知我|時通知我|就通知我|' +
+    '監視して|たら教えて|たら知らせて|면알려줘|면알려주세요|지켜봐줘',
+  not: '怎么|怎麼|如何|どうやって|방법|어떻게',
+};
+
 /** Words that make what follows them a question: "remind me what I said", "tell me how to set a reminder". */
 export const QUESTION_WORDS = split(
   'what whats why who whom whose how which where wheres when whens was wer wen wie wo warum wieso weshalb wann welche welcher ' +
@@ -365,12 +439,12 @@ const ABILITY_STARTS = split(
   'can,i could,i may,i kann,ich könnte,ich darf,ich puis,je puedo,yo posso,io kan,ik mag,ik',
 );
 /** The first words of a request that has a question mark. */
-const REQUEST_WORDS = split(
+export const REQUEST_WORDS = split(
   'can could will would please kannst könntest würdest willst magst können könnten würden bitte peux pourrais pouvez pourriez veux ' +
     'puedes podrías podrias puede podría podria puoi potresti può pode podes poderia podia podias kun kunt kan wil zou',
 );
 /** Words before the first real word of a clause. */
-const FILLERS = split(
+export const FILLERS = split(
   'and or so ok okay hey hi hello also then now please just but well oh yes und oder also dann jetzt bitte hallo ja aber et ou alors ' +
     'puis bonjour salut oui mais y o entonces hola sí por favor e allora ciao sì per favore olá oi sim en dus dan nu hoi alsjeblieft',
 );
@@ -413,15 +487,6 @@ interface Clause {
   words: string[];
   /** Without accents. */
   plain: string[];
-}
-
-function plain(word: string): string {
-  return word
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replaceAll('ß', 'ss')
-    .replaceAll('æ', 'ae')
-    .replaceAll('œ', 'oe');
 }
 
 function clausesOf(sentence: string): Clause[] {
@@ -467,11 +532,12 @@ function clauseAsks(clause: Clause, next: Clause | undefined, lists: readonly Ph
   const from = firstWord(clause);
   const { words } = clause;
   if (QUESTION_STARTS.has(words[from]) || ABILITY_STARTS.has(`${words[from]},${words[from + 1]}`)) return false;
-  return lists.some(({ say, notAfter }) => {
+  return lists.some(({ say, notAfter, notBefore }) => {
     const talk = new Set(notAfter?.split(' ') ?? []);
+    const other = new Set(notBefore?.split(' ') ?? []);
     return say.split('|').some((phrase) => {
       const found = findPhrase(clause.plain, phrase, from);
-      if (found === null || talk.has(clause.plain[found.start - 1])) return false;
+      if (found === null || talk.has(clause.plain[found.start - 1]) || other.has(clause.plain[found.end])) return false;
       // "Oublié" and "olvidé" tell what was.
       if (words[found.start].endsWith('é')) return false;
       const before = words.slice(from, found.start);

@@ -770,7 +770,6 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
       throw error;
     }
   };
-  const loadsAlone = (entry: DiscoveredModel): boolean => familyDataFor(entry.modelType)?.loadsAlone === true;
   const estimates = startContextEstimates(
     modelsDir,
     opts.estimateContextWindow ?? nativeContextEstimate(),
@@ -788,8 +787,11 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
       ...(opts.maxContextTokens !== undefined ? { maxContextTokens: opts.maxContextTokens } : {}),
       ...(opts.cacheDisk !== undefined ? { cacheDisk: opts.cacheDisk } : {}),
     },
-    // Such a load plans from live memory, and frees the loaded model first: beside one the estimate is far too small.
-    (entry) => !loadsAlone(entry) || chatRef.current === null || chatRef.current.residentName() === null,
+    // A load that plans from live memory frees the loaded model first: beside one the estimate is far too small.
+    (entry) =>
+      familyDataFor(entry.modelType)?.loadsAlone !== true ||
+      chatRef.current === null ||
+      chatRef.current.residentName() === null,
   );
   estimates.list(inventory.chat);
   const chatController = makeSwapController(
@@ -798,7 +800,6 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     loadModelPagedAware,
     boundModel ?? undefined,
     (name) => estimates.get(name),
-    loadsAlone,
     opts.uncappedOutput,
   );
   chatRef.current = chatController;

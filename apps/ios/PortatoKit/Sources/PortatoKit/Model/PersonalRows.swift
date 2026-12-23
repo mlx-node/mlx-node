@@ -122,8 +122,8 @@ public enum PersonalHead: Sendable, Equatable {
   case changed(job: String)
   /// `job` can also be `brief` or `all`.
   case jobSet(job: String, state: JobSwitch, until: LocalTime?)
-  /// The tool refused or failed.
-  case refused
+  /// The tool refused or failed: `no-web`, `past`.
+  case refused(code: String)
 
   public enum JobSwitch: String, Sendable { case on, off, paused }
 
@@ -139,7 +139,7 @@ public enum PersonalHead: Sendable, Equatable {
     let id = values["id"].flatMap(Self.id), change = values["change"].flatMap(Self.count)
     let at = values["at"].flatMap(LocalTime.init)
     switch (word, id) {
-    case ("PERSONAL_ERROR", _): self = .refused
+    case ("PERSONAL_ERROR", _): self = .refused(code: words.dropFirst().first.flatMap(Self.id) ?? "")
     case ("MEMORY_SAVED", let id?):
       guard let change else { return nil }
       self = .saved(note: id, change: change)
@@ -184,6 +184,8 @@ public enum PersonalHead: Sendable, Equatable {
 
   /// The job that waits for the person.
   public var draft: String? { if case .draft(let job) = self { job } else { nil } }
+  /// The reminder that was set.
+  public var reminder: String? { if case .reminder(let job, _) = self { job } else { nil } }
   /// The change of a note that Undo takes back.
   public var change: Int? {
     switch self {
@@ -235,6 +237,16 @@ public struct PersonalCall: Sendable, Equatable {
     case readJobData = "job_data"
   }
   public static let prefix = "mlx_personal__"
+  /// A rule of the app kept a note out: a guard that worked, and no failure. The codes are those of `noNoteWhy` in
+  /// `packages/dashboard/ui/src/lib/personal/personal-strings.ts`.
+  public enum NoNote: String, Sendable, CaseIterable {
+    case notYourWords = "not-your-words"
+    case onlyAsked = "only-asked"
+    case saidNo = "said-no"
+    case learnOff = "learn-off"
+    case secret
+    case tooLong = "too-long"
+  }
 
   /// The id of the tool call.
   public var call: String
@@ -245,9 +257,12 @@ public struct PersonalCall: Sendable, Equatable {
   public var changed: String?
   public var isRunning: Bool
   public var isFailed: Bool
+  /// Why the computer refused the call: the code of ``PersonalHead/refused(code:)``.
+  public var refusal: String?
+  public var noNote: NoNote? { tool == .saveNote ? refusal.flatMap(NoNote.init) : nil }
   /// Nil while it runs, and for a call that made no record.
   public var head: PersonalHead?
-  /// Its card is the newest one of its job. Whoever has all the calls sets it.
+  /// Its card is the newest one of its job, or it set the newest reminder. Whoever has all the calls sets it.
   public var isNewest = false
 
   public init?(_ tool: ToolCall) {
@@ -260,8 +275,10 @@ public struct PersonalCall: Sendable, Equatable {
     title = input.title.string ?? input.text.string ?? input.query.string ?? ""
     isRunning = tool.isRunning
     let head = tool.output.flatMap(PersonalHead.init)
-    isFailed = tool.isFailed || tool.blocked != nil || head == .refused
+    if case .refused(let code) = head { refusal = code }
+    isFailed = tool.isFailed || tool.blocked != nil || refusal != nil
     self.head = isRunning || isFailed ? nil : head
+    if noNote != nil { isFailed = false }
     if case .changed = self.head { changed = tool.output.flatMap(PersonalPhrases.changed) }
   }
 
@@ -273,6 +290,36 @@ public struct PersonalCall: Sendable, Equatable {
     var found: [String: String] = [:]
     for call in calls { if let job = call.head?.draft { found[job] = call.call } }
     return found
+  }
+
+  /// The places of calls that kept a note out and need no row: one like it stands before it in its turn, or a later try
+  /// of the turn saved the note.
+  public static func idle(in entries: [TranscriptEntry]) -> Set<Int> {
+    var idle: Set<Int> = [], first: [NoNote: Int] = [:]
+    for (index, entry) in entries.enumerated() {
+      if entry.startsTurn { first = [:] }
+      guard let call = entry.personalCall else { continue }
+      switch call.head {
+      case .saved, .known:
+        idle.formUnion(first.values)
+        first = [:]
+      default:
+        guard let why = call.noNote else { continue }
+        if first[why] == nil { first[why] = index } else { idle.insert(index) }
+      }
+    }
+    return idle
+  }
+}
+
+extension ToolCall {
+  /// How the agent ends a call that was refused with a note, whoever refused it.
+  private static let notedRefusal = "The user elected to avoid running the "
+
+  /// In Personal no card asks the person, so a rule of the app refused the call. In Chat and Work the same words mean
+  /// the person.
+  public func isRefusedByApp(inPersonal: Bool) -> Bool {
+    inPersonal && status == "failed" && output?.hasPrefix(Self.notedRefusal) == true
   }
 }
 

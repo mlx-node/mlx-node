@@ -17,43 +17,45 @@ import { AgentHostError, chatFailure, type AgentHost, type RunTap, type TurnResu
 
 /** From the new session to its first prompt: the engine reads a model from the disk in it. */
 export const RUN_START_MAX_MS = 10 * 60_000;
+/** A run whose time is over gets this much more to write down what it has. */
+export const RUN_LAST_MS = 3 * 60_000;
 const PAGES_MAX = 200;
 
-/** A turn that ended like this can still give its value: the session is whole, and nobody stopped it. */
-const ASKS_AGAIN: ReadonlySet<TurnOutcome> = new Set<TurnOutcome>([
-  'completed',
-  'output-limit',
-  'tool-loop',
-  'tool-refused',
-]);
+/** Of a turn that was cut like this only the words since its last call are left. */
+const CUT: readonly TurnOutcome[] = ['tool-loop', 'tool-refused', 'turn-timeout'];
+/** A turn that ended like this can still give its value: the session is whole, and the user did not stop it. */
+const ASKS_AGAIN: ReadonlySet<TurnOutcome> = new Set<TurnOutcome>(['completed', 'output-limit', ...CUT]);
 
 /** What a run said and which pages it saw. */
 class RunWatch implements RunTap {
   private readonly pages = new Map<string, PersonalSource>();
+  private readonly opened = new Set<string>();
   private answer = '';
-  private readonly step: (tool: string) => void;
 
-  constructor(step: (tool: string) => void) {
-    this.step = step;
-  }
+  constructor(private readonly input: Pick<HostRunInput, 'onStep' | 'onText'>) {}
 
   onUpdate(line: UpdateLine): void {
     if (line.xai || line.update.sessionUpdate !== 'agent_message_chunk') return;
     const { content } = line.update;
     if (typeof content !== 'object' || content === null) return;
     const { type, text } = content as { type?: unknown; text?: unknown };
-    if (type === 'text' && typeof text === 'string') this.answer += text;
+    if (type !== 'text' || typeof text !== 'string') return;
+    if (this.answer === '' && text !== '') this.input.onText();
+    this.answer += text;
   }
 
   onWebResult(result: WebResult): void {
     if (result.kind === 'search') for (const { url, title } of result.results) this.saw(url, title);
-    if (result.kind === 'page') this.saw(result.url, result.title);
+    if (result.kind === 'page') {
+      this.saw(result.url, result.title);
+      this.opened.add(result.url);
+    }
   }
 
   /** What stood before a call was about the call, not the answer. */
   onStep(tool: string): void {
     this.answer = '';
-    this.step(tool);
+    this.input.onStep(tool);
   }
 
   /** The text since the last call, taken once. */
@@ -63,8 +65,9 @@ class RunWatch implements RunTap {
     return answer;
   }
 
-  sources(): PersonalSource[] {
-    return [...this.pages.values()];
+  sources(): Pick<HostRunEnd, 'pages' | 'opened'> {
+    const opened = [...this.opened].flatMap((url) => this.pages.get(url) ?? []);
+    return { pages: [...this.pages.values()], opened };
   }
 
   private saw(url: string, title: string): void {
@@ -90,8 +93,18 @@ class RunClock {
   promptSent(): void {
     if (this.sent) return;
     this.sent = true;
+    this.count(this.maxMs);
+  }
+
+  /** What a run read until its time was over is still worth a result. */
+  goOn(): void {
+    this.timedOut = false;
+    this.count(RUN_LAST_MS);
+  }
+
+  private count(ms: number): void {
     this.stopTimer();
-    this.stopTimer = awakeTimer(this.maxMs, () => {
+    this.stopTimer = awakeTimer(ms, () => {
       this.timedOut = true;
       this.over();
     });
@@ -115,9 +128,7 @@ function answerOf(first: Said, second: Said, schema: HostRunInput['schema']): Sa
     firstJsonObject(said.text, (value) => keys.every((key) => Object.hasOwn(value, key))) !== null;
   if (hasValue(second)) return second;
   if (hasValue(first)) return first;
-  // Of a turn that was cut at a call only the words before that call are left.
-  const wasCut = first.turn.outcome === 'tool-loop' || first.turn.outcome === 'tool-refused';
-  if (wasCut && second.text !== '') return second;
+  if (first.turn.outcome !== undefined && CUT.includes(first.turn.outcome) && second.text !== '') return second;
   // The report may stand in the first answer, with a word about it in the second.
   return second.text.length > first.text.length ? second : first;
 }
@@ -130,7 +141,7 @@ export class PersonalRuns implements RunHost {
   ) {}
 
   async run(input: HostRunInput): Promise<HostRunEnd> {
-    const watch = new RunWatch((tool) => input.onStep(tool));
+    const watch = new RunWatch(input);
     if (input.signal.aborted) return this.ended(null, watch, { outcome: 'cancelled' });
     let sessionId: string;
     let web: boolean;
@@ -173,14 +184,15 @@ export class PersonalRuns implements RunHost {
       let last = first;
       let said: Said = { turn: first, text: watch.takeAnswer() };
       const open = first.value === undefined && first.outcome !== undefined && ASKS_AGAIN.has(first.outcome);
-      if (open && !clock.timedOut && !input.signal.aborted) {
+      if (open && !input.signal.aborted) {
+        if (clock.timedOut) clock.goOn();
         const second = await this.turn(sessionId, input.askAgain, input, clock);
         said = answerOf(said, { turn: second, text: watch.takeAnswer() }, input.schema);
         if (second.unsent !== true) last = second;
       }
       const { text } = said;
       let cut: HostRunEnd['cut'] = null;
-      if (clock.timedOut) cut = 'time';
+      if (clock.timedOut || said.turn.outcome === 'turn-timeout') cut = 'time';
       else if (said.turn.stepsSpent === true || last.stepsSpent === true) cut = 'steps';
       // The limit cut the second question only: the answer before it is whole.
       const isWhole = cut !== null && said.turn === first && first.outcome === 'completed' && text !== '';
@@ -207,6 +219,7 @@ export class PersonalRuns implements RunHost {
     if (input.signal.aborted) return { turnId: '', outcome: 'cancelled', unsent: true };
     const sendable = (): boolean => {
       clock.promptSent();
+      input.onPrompt();
       return true;
     };
     try {
@@ -231,7 +244,7 @@ export class PersonalRuns implements RunHost {
       tokens: null,
       ...end,
       sessionId,
-      pages: watch.sources(),
+      ...watch.sources(),
     };
   }
 }

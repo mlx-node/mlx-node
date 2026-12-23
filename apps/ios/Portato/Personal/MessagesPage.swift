@@ -9,25 +9,33 @@ struct MessagesPage: View {
 
   var body: some View {
     ScrollView {
-      LazyVStack(alignment: .leading, spacing: 0) {
+      VStack(alignment: .leading, spacing: 12) {
         if let messages = store.messages {
-          ForEach(messages) { message in
-            row(message)
-            Theme.borderSubtle.frame(height: 1).padding(.leading, 44)
-          }
           if messages.isEmpty {
             Text("No messages yet.").font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
               .frame(maxWidth: .infinity).padding(40)
+          } else {
+            LazyVStack(spacing: 0) {
+              ForEach(messages) { message in
+                VStack(spacing: 0) {
+                  if message.id != messages.first?.id {
+                    Theme.borderSubtle.frame(height: 1).padding(.leading, 44)
+                  }
+                  row(message)
+                }
+              }
+            }
+            .card(radius: Theme.panelRadius)
           }
           if store.hasMoreMessages { more }
         } else if store.failures[.messages] == nil, actions.session.link.isOnline {
           ProgressView().frame(maxWidth: .infinity).padding(40).accessibilityLabel("Loading the messages")
         }
         if let failure = store.failures[.messages] {
-          LoadProblem(title: "The messages did not load", text: failure) { store.reload(.messages) }.padding(16)
+          LoadProblem(title: "The messages did not load", text: failure) { store.reload(.messages) }
         }
       }
-      .padding(.horizontal, 8)
+      .padding(20)
       .readableWidth()
     }
     .navigationTitle("Messages")
@@ -56,7 +64,8 @@ struct MessagesPage: View {
         SideBySide {
           VStack(alignment: .leading, spacing: 2) {
             Text(title(message)).font(.ui(.subheadline, .medium)).lines(2)
-            let text = PlainText.wordsLine(message.text)
+            let words = message.text.isEmpty ? message.question ?? "" : message.text
+            let text = PersonalPhrases.plain(PlainText.words(words))
             if !text.isEmpty { Text(text).font(.ui(.footnote)).foregroundStyle(Theme.secondary).lines(2) }
             if message.state == .later, let until = message.laterUntil {
               Text("Comes back \(PersonalWords.time(until))").font(.ui(.caption)).foregroundStyle(Theme.tertiary)
@@ -64,7 +73,7 @@ struct MessagesPage: View {
           }
           .frame(maxWidth: .infinity, alignment: .leading)
           VStack(alignment: type.isAccessibilitySize ? .leading : .trailing, spacing: 6) {
-            Text(PersonalWords.time(message.at)).font(.ui(.caption)).foregroundStyle(Theme.tertiary)
+            Text(PersonalWords.line(PersonalWords.time(message.at))).font(.ui(.caption)).foregroundStyle(Theme.tertiary)
             if store.isUnread(message.id) {
               Circle().fill(Theme.accentStrong).frame(width: 8, height: 8).accessibilityLabel("New")
             }
@@ -123,7 +132,7 @@ struct MessagePage: View {
         if let problem { LoadProblem(title: "The message did not load", text: problem) { Task { await load() } } }
         if message == nil, !isGone, !isOnline { MissingLine(host: actions.session.host.name) }
       }
-      .padding(16)
+      .padding(20)
       .readableWidth()
     }
     .navigationTitle(PersonalWords.name(message?.kind))

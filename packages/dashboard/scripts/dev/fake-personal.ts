@@ -15,8 +15,9 @@
  *
  * What a message does: "remind me" sets a reminder ("in a minute": in one minute), "watch" and "tell me when" make a
  * monitor to confirm, "every" a routine to confirm, "rather" changes the newest one that waits, "compare" and
- * "background" a run of 12 s that ends with a message, "remember", "always", "never" and "I am" a note, "forget" forgets
- * the newest note, "slow" answers after 20 s, "fail" fails, "notset" promises a reminder and sets none, "fresh" begins
+ * "background" a run of 12 s that ends with a message (with "ask first": a task to confirm), "remember", "always",
+ * "never" and "I am" a note, "forget" forgets the newest note, "slow" answers after 20 s, "fail" fails, "notset"
+ * promises a reminder (with "remember": a note) and sets none, "refused" has calls that the app stops, "fresh" begins
  * the next session with this message, "genui" answers with the code of a view, which Personal draws as code.
  */
 
@@ -59,7 +60,7 @@ import type {
   WaitReason,
   When,
 } from '../../src/personal/types.js';
-import { dateIn, momentAt, addDays, startOfDay, storedMoment, zoneOf } from '../../src/personal/zone-time.js';
+import { dateIn, momentAt, addDays, startOfDay, zoneOf } from '../../src/personal/zone-time.js';
 import type { RpcRuntime } from '../../src/rpc/host.js';
 import type { ChatScope } from '../../src/rpc/protocol.js';
 import type { ApiCall } from '../../src/runtime.js';
@@ -95,7 +96,7 @@ const SLOW_MS = 1_500;
 const FAIL_MS = 400;
 const TICK_MS = 1_000;
 const PAGE = 20;
-const STEPS = ['Starts', 'Searches the web', 'Reads a page', 'Writes the result'];
+const STEPS = ['Loads the model', 'Works', 'Searches the web', 'Reads a page', 'Writes'];
 const REVS: readonly Rev[] = ['thread', 'messages', 'jobs', 'notes', 'activity', 'settings'];
 
 /** A run that works: `endsAt` is when the clock ends it. */
@@ -524,6 +525,7 @@ export class FakePersonal implements PersonalApi {
   async addJob(input: JobInput): Promise<PersonalJob> {
     this.check(input);
     const nextAt = firstTime(input, Date.now(), this.zone());
+    this.notSet = null;
     const made = this.store.addJob({ ...input, state: 'on', by: 'person', quote: null, sessionId: null, nextAt });
     return this.wireJob(made);
   }
@@ -681,8 +683,7 @@ export class FakePersonal implements PersonalApi {
 
   private tell(run: PersonalRun): void {
     const now = Date.now();
-    const text = `Reminder for ${storedMoment(now, now, this.zone())}.`;
-    const words = message({ kind: 'reminder', title: run.title, text, jobId: run.jobId, notifyAt: now });
+    const words = message({ kind: 'reminder', title: run.title, text: '', jobId: run.jobId, notifyAt: now });
     this.store.startRun(run.id, { at: now, sessionId: null, model: null });
     this.store.finishRun(
       run.id,
@@ -702,7 +703,7 @@ export class FakePersonal implements PersonalApi {
       ? 'I found three that fit. The first one is the best start, because it needs the least time.'
       : 'Two new ones since the last time. The first one is worth ten minutes.';
     const why = run.kind === 'monitor' ? 'Nothing changed since the last look.' : 'It is done.';
-    this.sessions.set(`run-${runId}`, runSession(now - RUN_MS, run.title, text, RUN_PAGES));
+    this.sessions.set(`run-${runId}`, runSession(now - RUN_MS, run.title, RUN_PAGES));
     const result =
       run.kind === 'monitor' || job?.delivery === 'log' ? 'quiet' : job?.delivery === 'brief' ? 'brief' : 'told';
     const words = message({
@@ -732,6 +733,7 @@ export class FakePersonal implements PersonalApi {
   }
 
   addNote(input: NoteInput): PersonalNote {
+    this.notSet = null;
     const note = { expiresAt: null, ...input, quote: null, sessionId: null };
     return this.store.addNote(note, 'person').note;
   }

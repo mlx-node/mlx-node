@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
+import { MAX_RESPONSE_BYTES } from '../src/chat/web/http.js';
 import { countsAsFailure } from '../src/personal/monitor/checker.js';
 import { networkProbe } from '../src/personal/monitor/network.js';
 import { askedWait, redirectTarget } from '../src/personal/monitor/site-reader.js';
@@ -7,6 +8,8 @@ import { addressKey, DATA_CHARS, rowsWithin } from '../src/personal/monitor/text
 import type { MonitorTarget } from '../src/personal/types.js';
 import { as, checkerOf, type Clock, scripted, signal, START } from './helpers/monitor-checker.js';
 import { type FakeSite, startSite } from './helpers/monitor-site.js';
+import { testService } from './helpers/personal-service.js';
+import { monitor } from './helpers/personal-store.js';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -74,18 +77,60 @@ describe('a page', () => {
     const target = page('/show', 'tickets');
     const body = (tickets: string, news: string): string =>
       `<title>Show</title><h1>The show</h1><p>About us</p>${tickets}<p>Middle</p><p>Far away</p><p>${news}</p>`;
-    site.set('/show', body('', 'one'));
+    site.set('/show', body('<p>Tickets on sale</p>', 'one'));
     const first = as('first', await checker.look(target, null, signal()));
-    expect(first.now.data).toContain('The page does not have “tickets” now.');
-    site.set('/show', body('', 'two'));
+    expect(first.now.data).toContain('Page: “Show”, only the text around “tickets”');
+    expect(first.now.data).not.toContain('Far away');
+    site.set('/show', body('<p>Tickets on sale</p>', 'two'));
     const same = as('same', await checker.look(target, first.seen, signal()));
-    site.set('/show', body('<p>Tickets on sale</p>', 'three'));
-    const { news, seen } = as('news', await checker.look(target, same.seen, signal()));
-    expect(news.data).toContain('New: “Tickets on sale”');
-    expect(news.data).not.toContain('three');
-    site.set('/show', body('', 'four'));
-    const gone = as('news', await checker.look(target, seen, signal()));
-    expect(gone.news.data).toContain('The page does not have “tickets” any more.');
+    site.set('/show', body('', 'three'));
+    const gone = as('news', await checker.look(target, same.seen, signal()));
+    expect(gone.news.data).toContain('- The page does not have “tickets” any more.\n- Gone: “About us”');
+    expect(gone.news.data).not.toContain('Far away');
+    site.set('/show', body('<p>Tickets sold out</p>', 'four'));
+    const { news, seen } = as('news', await checker.look(target, gone.seen, signal()));
+    expect(news.data).toContain('- The page has “tickets” now.\n- New: “Tickets sold out”');
+    expect(news.data).not.toContain('Gone');
+    site.set('/show', body('<p>Tickets sold out</p>', 'five'));
+    expect((await checker.look(target, seen, signal())).type).toBe('same');
+  });
+
+  it('compares all of a page that does not have the words, and says so', async () => {
+    const checker = checkerOf(clock, site);
+    const target = page('/lamp', 'price');
+    const lamp = (price: string): string => `<title>Lamp</title><h1>Desk lamp</h1><p>${price} €</p><p>In stock</p>`;
+    site.set('/lamp', lamp('2,399.00'));
+    const first = as('first', await checker.look(target, null, signal()));
+    expect(first.now.data).toMatch(
+      /^Page: “Lamp”\. The page does not have “price”, so all of it is compared\.[^]*- 2,399\.00 €/,
+    );
+    site.set('/lamp', lamp('1,799.00'));
+    const { news, seen } = as('news', await checker.look(target, first.seen, signal()));
+    expect(news.summary).toBe('2,399.00 is now 1,799.00.');
+    expect(news.data).toContain('The page does not have “price”, so all of it is compared.');
+    expect((await checker.look(target, seen, signal())).type).toBe('same');
+  });
+
+  it('shows the start of what it read in the row of its monitor', async () => {
+    const test = await testService({ deps: { checker: () => checkerOf(clock, site) } });
+    const target = page('/lamp', 'price') as Extract<MonitorTarget, { type: 'page' }>;
+    site.set(
+      '/lamp',
+      `<title>${'Lamp shop '.repeat(20)}</title><h1>Desk lamp</h1><ul><li>24.00 €</li></ul><p>${'Text '.repeat(100)}</p>`,
+    );
+    const { id } = await test.service.addJob(monitor({ reads: 'nothing', target }));
+    await expect.poll(() => test.service.job(id).job.checkedAt).not.toBeNull();
+    const { lastRead } = test.service.job(id).job;
+    expect(lastRead).toMatchObject({
+      text: expect.stringMatching(/^Desk lamp · 24\.00 € · Text Text/),
+      lacksWords: true,
+    });
+    expect([lastRead!.title!.length, lastRead!.text.length].map((length) => length < 150)).toEqual([true, true]);
+    expect(lastRead!.title).toMatch(/^Lamp shop .*…$/);
+    // What was read for another target says nothing about this one.
+    const changed = await test.service.patchJob(id, { target: { ...target, lookFor: 'lamp' } });
+    expect(changed).not.toHaveProperty('lastRead');
+    await test.service.close();
   });
 
   it('names what it starts to leave out, once', async () => {
@@ -172,6 +217,49 @@ describe('a page', () => {
     for (const path of ['/app', '/file', '/packed']) {
       expect(await checker.look(page(path), null, signal())).toMatchObject({ type: 'failed', code: 'no-text' });
     }
+  });
+
+  it('takes no question about cookies, no sign-in and no check for robots for the page', async () => {
+    const checker = checkerOf(clock, site);
+    site.set('/card', shop('5'));
+    const { seen } = as('first', await checker.look(page('/card'), null, signal()));
+    const failure = async (): Promise<unknown> => {
+      const look = await checker.look(page('/card'), seen, signal());
+      return look.type === 'failed' ? look.code : look.type;
+    };
+    site.set('/card', '<h1>shop.example.com</h1><p>Checking your browser before you go on.</p>');
+    expect(await failure()).toBe('no-text');
+    site.set('/card', { status: 302, headers: { Location: '/consent/choose?next=/card' } });
+    site.set(
+      '/consent/choose?next=/card',
+      `<h1>Your choice</h1>${'<p>We and our partners use cookies.</p>'.repeat(90)}`,
+    );
+    expect(await failure()).toBe('no-text');
+    site.set('/card', { status: 302, headers: { Location: '/account/login.aspx?next=/card' } });
+    site.set('/account/login.aspx?next=/card', '<h1>Welcome back</h1><p>Sign in with your mail address.</p>');
+    expect(await failure()).toBe('sign-in');
+    expect(await checker.problem(page('/card'), 'person')).toBe(
+      'The page asks for a sign-in, so Portato cannot read it.',
+    );
+    expect(['no-text', 'sign-in'].map(countsAsFailure)).toEqual([true, true]);
+  });
+
+  it('compares the first part of a page that is too big, and nothing that only moved over its end', async () => {
+    const checker = checkerOf(clock, site);
+    const markup = `<!--${'x'.repeat(2_200)}-->`;
+    const rows = Array.from({ length: 1_000 }, (_, i) => `<p>Offer ${i}</p>${markup}`);
+    const more = Array.from({ length: 5 }, (_, i) => `<p>Fresh offer ${'abcde'[i]}</p>${markup}`);
+    expect(rows.join('').length).toBeGreaterThan(MAX_RESPONSE_BYTES);
+    site.set('/offers', rows.join(''));
+    const first = as('first', await checker.look(page('/offers'), null, signal()));
+    expect(first.now.data).toContain('Now:\n- Only the first part of the page is compared.\n- Offer 0');
+    site.set('/offers', [...more, ...rows].join(''));
+    const { news, seen } = as('news', await checker.look(page('/offers'), first.seen, signal()));
+    expect(news.summary).toBe('5 paragraphs are new.');
+    expect(news.data).toContain('- Only the first part of the page is compared.');
+    site.set('/offers', rows.join(''));
+    const back = as('news', await checker.look(page('/offers'), seen, signal()));
+    expect(back.news.summary).toBe('5 paragraphs are gone.');
   });
 });
 

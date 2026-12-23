@@ -643,6 +643,8 @@ describe('createInferenceHost — the family output cap', () => {
     const lateAlias = capOf(host, 'late-name');
     await host.loadModel('beta');
     const swap = capOf(host, 'beta');
+    // Only a model that a request still uses comes back after a failed load.
+    host.server.registry.acquireDispatchLease('beta');
     await expect(host.loadModel('broken')).rejects.toThrow('cannot load');
     return { load, lateAlias, swap, failedSwap: capOf(host, 'beta'), firstAlias: capOf(first, 'first-name') };
   }
@@ -697,7 +699,7 @@ describe('createInferenceHost — a dropped chat model is released', () => {
     expect(host.health().models.resident).toEqual(['beta', 'mlx-local']);
     await select(host, 'alpha');
     await vi.waitFor(() => expect(collections).toBe(1));
-    expect(host.health().models.resident).toEqual(['mlx-local', 'alpha']);
+    expect(host.health().models.resident).toEqual(['alpha', 'mlx-local']);
     await select(host, 'alpha');
     await select(host, 'mlx-local');
 

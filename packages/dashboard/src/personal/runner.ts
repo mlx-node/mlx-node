@@ -18,6 +18,7 @@ import {
   readBriefOutput,
   readRunOutput,
   readRunText,
+  sourcesAbout,
   type OutputContext,
 } from './output.js';
 import { ROUTINE_LATE_MAX_MS } from './plan.js';
@@ -38,21 +39,30 @@ import type { JobReads, PersonalNow, PersonalRun, PersonalSettings, PersonalSour
 import { dateIn, dayLabel, momentLabel } from './zone-time.js';
 
 const MINUTE_MS = 60_000;
-export const RUN_LIMITS = { turns: 12, ms: 5 * MINUTE_MS } as const;
+export const RUN_LIMITS = { turns: 12, ms: 15 * MINUTE_MS } as const;
 export const TASK_LIMITS = { turns: 30, ms: 15 * MINUTE_MS } as const;
 /** A run whose session could not start tries again after these waits, then it has failed. */
 const RETRY_MS = [MINUTE_MS, 5 * MINUTE_MS, 15 * MINUTE_MS];
-/** The host ends a run itself: 10 minutes for its start, then its own limit. This long after that nobody answers. */
+/**
+ * The host ends a run itself: 10 minutes for its start, then its own limit, then 3 minutes for a last answer. This long
+ * after the limit nobody answers.
+ */
 const HOST_LATE_MS = 15 * MINUTE_MS;
 /** The host lets go of a run that was stopped long before this. */
 const STOP_MAX_MS = MINUTE_MS;
 /** A brief waits this long for the engine, then the app writes it. */
 const BRIEF_WAIT_MS = 15 * MINUTE_MS;
 const RULES_MAX = 30;
-/** Sources of a monitor's message when the model named none. */
+/** Sources of a message when the model named none. */
 const SOURCES_SHOWN = 3;
 /** Pages the Activity page shows for a run whose result names none. */
 const SOURCES_KEPT = 8;
+/**
+ * A busy engine is often free in a moment: a key was pressed, an answer ended just now. A run that waits looks again
+ * this often and so many times, then only with each tick of the clock.
+ */
+const SOON_MS = 2_000;
+const SOON_LOOKS = 15;
 
 export interface RunnerOptions {
   store: PersonalStore;
@@ -109,6 +119,8 @@ export class Runner implements RunDataSource {
   private isStale = false;
   private isOpen = false;
   private blocked: WaitReason | null = null;
+  private soon: NodeJS.Timeout | undefined;
+  private looksLeft = 0;
   private readonly retries = new Map<string, { tries: number; at: number }>();
   /** Runs that waited when the user pressed Run now. */
   private readonly pressed = new Set<string>();
@@ -179,6 +191,7 @@ export class Runner implements RunDataSource {
   /** For quit: the run keeps its place and starts again with the app. The store may close after it. */
   async close(): Promise<void> {
     this.isOpen = false;
+    clearTimeout(this.soon);
     this.stopLive({ by: 'quit' });
     await Promise.all([this.live?.done, this.looks.close()]);
     this.payOwed();
@@ -188,6 +201,7 @@ export class Runner implements RunDataSource {
   async off(): Promise<void> {
     const why = 'Personal was turned off.';
     this.isOpen = false;
+    clearTimeout(this.soon);
     this.payOwed();
     this.attempt('off', () => {
       const tasks = this.store.openRuns().filter((run) => run.kind === 'task' && !this.over.has(run.id));
@@ -321,16 +335,17 @@ export class Runner implements RunDataSource {
     return { runId: run.id, jobId: run.jobId, kind: run.kind, title: run.title, startedAt, step };
   }
 
-  /** How many runs wait for the engine, and for what. Null when nothing waits, or only for the run before it. */
+  /** How many runs wait, and for what. Null when nothing waits, or only for the run before it. */
   waiting(): PersonalNow['waiting'] {
-    if (this.blocked === null) return null;
-    const count = this.store.openRuns().filter((run) => run.state === 'waiting' && this.isAllowed(run)).length;
-    return count === 0 ? null : { count, why: this.blocked };
+    const waits = this.store.openRuns().filter((run) => run.state === 'waiting' && this.isAllowed(run));
+    const count = this.blocked === null ? waits.filter((run) => this.isHeldBack(run.id)).length : waits.length;
+    return count === 0 ? null : { count, why: this.blocked ?? 'retry' };
   }
 
   waitReason(jobId: string): WaitReason | null {
-    const isWaiting = this.store.openRuns().some((run) => run.jobId === jobId && run.state === 'waiting');
-    return this.looks.waitReason(jobId) ?? (isWaiting ? this.blocked : null);
+    const run = this.store.openRuns().find((open) => open.jobId === jobId && open.state === 'waiting');
+    const isRetry = run !== undefined && this.isAllowed(run) && this.isHeldBack(run.id);
+    return this.looks.waitReason(jobId) ?? (run === undefined ? null : isRetry ? 'retry' : this.blocked);
   }
 
   /** What `job_data` answers in this run. */
@@ -371,6 +386,19 @@ export class Runner implements RunDataSource {
         this.isAsking = false;
         if (this.isStale) this.pump();
       });
+  }
+
+  /** The user's work has ended. What the engine told last can still name it for a moment. */
+  freed(): void {
+    this.looksLeft = SOON_LOOKS;
+    this.pump();
+  }
+
+  private lookSoon(): void {
+    if (this.looksLeft === 0) return;
+    this.looksLeft--;
+    clearTimeout(this.soon);
+    this.soon = setTimeout(() => this.attempt('run', () => this.pump()), SOON_MS).unref();
   }
 
   private tellReminders(): void {
@@ -434,11 +462,12 @@ export class Runner implements RunDataSource {
     // The user may have stopped, paused or deleted it during the question.
     const isStill = this.store.run(run.id)?.state === 'waiting' && !this.over.has(run.id) && this.isAllowed(run);
     if (!isStill) return this.goOn();
-    if (gate.free) return this.start(run, job, lines, gate.modelId);
+    if (gate.free) return this.start(run, job, lines, gate);
     // Also behind a task: a brief that needs no engine does not wait for one.
     const brief = this.readyRuns().find((ready) => ready.kind === 'brief');
     if (brief !== undefined && this.briefWithout(brief, gate.why)) return;
     this.block(gate.why);
+    if (gate.why === 'busy') this.lookSoon();
   }
 
   /** The engine is not free: the app writes a short brief, and one that waited too long. False: it waits on. */
@@ -495,12 +524,18 @@ export class Runner implements RunDataSource {
   private block(why: WaitReason | null): void {
     if (this.blocked === why) return;
     this.blocked = why;
+    this.looksLeft = SOON_LOOKS;
     this.moved();
   }
 
   // ---- One run ---------------------------------------------------------------------------------------------------
 
-  private start(run: PersonalRun, job: JobRow | null, lines: BriefLine[], modelId: string): void {
+  private start(
+    run: PersonalRun,
+    job: JobRow | null,
+    lines: BriefLine[],
+    { modelId, loads }: Extract<RunGate, { free: true }>,
+  ): void {
     this.block(null);
     const clock = this.ends.clock();
     const input = this.store.runInput(run.id);
@@ -512,7 +547,7 @@ export class Runner implements RunDataSource {
       controller: new AbortController(),
       stop: null,
       startedAt: clock.now,
-      step: 'Starts',
+      step: loads ? LOADS : STARTS,
       sessionId: null,
       sources: input?.sources ?? [],
       lines,
@@ -563,6 +598,7 @@ export class Runner implements RunDataSource {
       cut: null,
       error,
       pages: [],
+      opened: [],
       tokens: null,
     });
     try {
@@ -613,13 +649,20 @@ export class Runner implements RunDataSource {
         this.store.startRun(run.id, { at: live.startedAt, sessionId, model: modelId });
         this.moved();
       },
-      onStep: (tool) => {
-        const step = stepWords(tool);
-        if (step === live.step) return;
-        live.step = step;
-        this.moved();
+      onPrompt: () => {
+        if (live.step === LOADS || live.step === STARTS) this.say(live, WORKS);
       },
+      onText: () => {
+        if (live.step === WORKS) this.say(live, WRITES);
+      },
+      onStep: (tool) => this.say(live, stepWords(tool)),
     };
+  }
+
+  private say(live: LiveRun, step: string): void {
+    if (step === live.step) return;
+    live.step = step;
+    this.moved();
   }
 
   private promptOf(live: LiveRun, slot: string): string {
@@ -704,11 +747,14 @@ export class Runner implements RunDataSource {
       readEnd(end, (value) => readRunOutput(value, context)) ?? (words === null ? null : readRunText(words, context));
     if (output === null)
       return { ok: false, why: failWords(end, job.kind === 'task' ? TASK_LIMITS.ms : RUN_LIMITS.ms) };
-    if (job.kind !== 'monitor') return { ok: true, output };
-    if (!live.asked) return { ok: false, why: 'The model did not read what had changed.' };
-    // The page of the change is the source, also when the model named none.
-    const sources = output.sources.length > 0 ? output.sources : firstSources(live.sources, SOURCES_SHOWN);
-    return { ok: true, output: { ...output, sources } };
+    if (job.kind === 'monitor' && !live.asked) {
+      return { ok: false, why: 'The model did not read what had changed.' };
+    }
+    if (output.sources.length > 0) return { ok: true, output };
+    // The page of the change is the source, or what the run read, also when the model named none.
+    const pages = job.kind === 'monitor' ? live.sources : output.result === 'tell' ? end.opened : [];
+    const text = `${output.message}\n${output.report ?? ''}`;
+    return { ok: true, output: { ...output, sources: sourcesAbout(pages, text, SOURCES_SHOWN) } };
   }
 
   // ---- Small things ----------------------------------------------------------------------------------------------
@@ -757,13 +803,21 @@ function tellsLastWords(job: JobRow, end: HostRunEnd): boolean {
   return job.kind === 'task' || (job.kind === 'routine' && tellsAlways(job.tellWhen) && end.cut === null);
 }
 
+/** Why a run could not start, by its code. */
+const START_FAILS: Readonly<Record<string, string>> = {
+  'no-web': 'Web search was not ready.',
+  'model-load-failed': 'The model did not load.',
+  'model-unavailable': 'The model is not there any more.',
+  'inference-stopped': 'The engine was off.',
+};
+
 function failWords(end: HostRunEnd, maxMs: number): string {
   if (end.error === 'no-answer') return 'The agent did not answer any more.';
   if (end.cut === 'time' || end.outcome === 'turn-timeout') return `It took longer than ${maxMs / MINUTE_MS} minutes.`;
   if (end.cut === 'steps' || end.outcome === 'tool-loop') return 'It took too many steps.';
   switch (end.outcome) {
     case 'not-started':
-      return end.error === 'no-web' ? 'Web search was not ready.' : 'The agent could not start.';
+      return START_FAILS[end.error ?? ''] ?? 'The agent could not start.';
     case 'inference-lost':
       return 'The engine stopped before it was done.';
     case 'agent-crashed':
@@ -801,6 +855,12 @@ function languageName(tag: string): string {
   }
 }
 
+// What a run does before its first tool call.
+const LOADS = 'Loads the model';
+const STARTS = 'Starts';
+const WORKS = 'Works';
+const WRITES = 'Writes';
+
 const STEP_WORDS: Readonly<Record<string, string>> = {
   job_data: 'Reads what it needs',
   web_search: 'Searches the web',
@@ -815,5 +875,5 @@ const STEP_WORDS: Readonly<Record<string, string>> = {
 function stepWords(tool: string): string {
   const at = tool.lastIndexOf('__');
   const name = at === -1 ? tool : tool.slice(at + 2);
-  return Object.hasOwn(STEP_WORDS, name) ? STEP_WORDS[name]! : 'Works';
+  return Object.hasOwn(STEP_WORDS, name) ? STEP_WORDS[name]! : WORKS;
 }

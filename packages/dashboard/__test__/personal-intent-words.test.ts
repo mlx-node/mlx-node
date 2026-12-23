@@ -3,7 +3,9 @@
 import { describe, expect, it } from 'vite-plus/test';
 
 import {
+  asksForJob,
   asksForReminder,
+  asksForTask,
   asksNotToRemember,
   asksToForget,
   asksToForgetAll,
@@ -378,6 +380,68 @@ describe('asksForReminder', () => {
 
   it('is no request to remember', () => {
     expect(REMINDERS.filter(asksToRemember)).toEqual([]);
+  });
+});
+
+describe('asksForTask', () => {
+  it.each([
+    'Read both pages in the background and tell me what they are for',
+    'Start a background task: write a long comparison of tea and coffee',
+    'Can you look into this in the background?',
+    'Lies die Seite im Hintergrund',
+    'Lis ces pages en arrière-plan',
+    'Lee estas páginas en segundo plano',
+    'Leggi le pagine in background',
+    'Lees deze pagina op de achtergrond',
+    '在后台比较三个路由器',
+    'バックグラウンドで調べて',
+    '백그라운드에서 비교해줘',
+  ])('hears a request in "%s"', (text) => {
+    expect(asksForTask(text)).toBe(true);
+    expect(asksForJob(text)).toBe(true);
+  });
+
+  it.each(['What runs in the background?', "Don't do this in the background", 'Compare the routers on this page'])(
+    'hears none in "%s"',
+    (text) => {
+      expect(asksForTask(text)).toBe(false);
+    },
+  );
+});
+
+describe('asksForJob', () => {
+  it.each([
+    ...REMINDERS,
+    'Every Friday at 8, send me the new papers about small language models',
+    'Give me the weather each morning',
+    'Tell me when the GPU drops below 900',
+    'Let me know if the page changes',
+    'Keep an eye on this page',
+    'Schick mir jeden Freitag um 8 die neuen Paper',
+    'Sag mir Bescheid, wenn die Karte billiger wird',
+    'Envoie-moi chaque lundi les nouvelles',
+    'Mándame todos los lunes las noticias',
+    'Mandami ogni lunedì le notizie',
+    'Me manda as notícias todos os dias',
+    'Stuur me elke maandag het nieuws',
+    '每周五给我发新论文',
+    '毎週金曜にニュースを送って',
+    '매주 금요일에 뉴스 보내줘',
+  ])('hears a job in "%s"', (text) => {
+    expect(asksForJob(text)).toBe(true);
+  });
+
+  it.each([
+    'Every Friday I work from home',
+    'My boss tells me every day what to do',
+    'Never send me prices every day',
+    'Tell me when you are not sure',
+    'Send me the summary',
+    'Always answer in German',
+    'Ich arbeite jeden Freitag zu Hause',
+    '我每周五在家工作',
+  ])('hears none in "%s"', (text) => {
+    expect(asksForJob(text)).toBe(false);
   });
 });
 

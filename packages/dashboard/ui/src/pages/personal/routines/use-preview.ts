@@ -40,6 +40,8 @@ function targetText(input: JobInput): string | null {
   return target.type === 'folder' ? target.path : target.url;
 }
 
+const NO_WORDS = { title: '', task: '', tellWhen: '', stopWhen: '' } satisfies Partial<JobInput>;
+
 /** A refusal says what is wrong with the form, for example that an address is too long. Any other error says nothing. */
 function refusalOf(error: unknown): Seen | null {
   return personalProblem(error) === 'unworkable' ? { next: [], problem: problemWords(error) } : null;
@@ -51,7 +53,7 @@ function refusalOf(error: unknown): Seen | null {
  */
 export function usePreview(input: JobInput, now: number, jobId?: string): Preview {
   const { kind, plan, reads, target } = input;
-  // The host does not look at the words of a job, so typing them asks nothing.
+  // The times and the target do not come from the words of a job, so typing them asks nothing.
   const asked = JSON.stringify({ kind, plan, reads, target });
   const [answer, setAnswer] = useState<Answer | null>(null);
   const [looking, setLooking] = useState<string | null>(null);
@@ -73,7 +75,8 @@ export function usePreview(input: JobInput, now: number, jobId?: string): Previe
     const ask = async (): Promise<void> => {
       isFirst.current = false;
       slow = setTimeout(() => setLooking(asked), PREVIEW_SLOW_MS);
-      const preview = await previewJob(latest.current, asks.signal, jobId).catch(refusalOf);
+      // Without the words: a refusal of one that is too long would stay after the user shortened it.
+      const preview = await previewJob({ ...latest.current, ...NO_WORDS }, asks.signal, jobId).catch(refusalOf);
       clearTimeout(slow);
       if (asks.signal.aborted) return;
       setLooking(null);

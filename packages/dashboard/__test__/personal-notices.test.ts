@@ -97,6 +97,11 @@ describe('a message', () => {
       title: 'Personal',
       body: 'Something for you',
     });
+    // A reminder on time is only its title.
+    expect(tell({ kind: 'reminder', title: 'Pills', text: '', needsPerson: true })).toMatchObject({
+      title: 'Pills',
+      body: 'A reminder is due',
+    });
   });
 });
 

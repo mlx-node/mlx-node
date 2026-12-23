@@ -106,6 +106,9 @@ Sidebar (drag right, or the menu button)     Page
 - The line "Connecting to …" or "… does not answer" comes only after 5 s without a link (`HostSession.tellsLinkIsDown`).
   The time in the background does not count, so a return to the app shows no line when the host answers in time. A
   problem that does not pass, such as "Sharing is off", shows at once.
+- When the app goes to the background, the link ends the streams first, so that notifications come. Then it waits at most
+  20 s for the answers of open calls that change something, and closes (`ControlChannel.finishChanges`). A return in that
+  time keeps the link and reads the lists again.
 - A tap on Chat or Work changes the list in the open sidebar. A second tap goes to the page.
 - The sidebar is a solid panel that pushes the page, as on the desktop but with a faster spring (`Motion.glide`: 95% of
   the way in about 0.27 s). It follows the finger 1:1, keeps its speed, and a finger can take it in the middle of a move.
@@ -196,6 +199,16 @@ PersonalStore ──► /api/personal/*  and the event `personal` of the compute
 - The row of a call that made a record comes from the first line of its result (`PersonalHead`), as
   `src/chat/personal/result-text.ts` writes it, and never from the words of the model. The newest proposal of a job that
   waits is a card with the whole plan. An older one on the page is a line, also from another part.
+- A call that a rule of the app stopped is a quiet row and no failure: "Page not opened", and under it "The app did not
+  run it" (`ToolCall.isRefusedByApp`). The agent writes there that the user refused, so the sheet of the call leaves that
+  text out. Only in Personal: in Chat and Work the same text means the person.
+- A note that a rule kept out is a quiet row too: "No note was saved" with the reason (`PersonalCall.NoNote`, the codes of
+  `noNoteWhy` on the desktop). The same refusal is one row in a turn, and the row goes when a later try of the turn saves
+  a note (`PersonalCall.idle`).
+- The line of a job that is over says "Done" when its last run told the person and ended it (`PersonalJob.didItsWork`),
+  else "It has ended".
+- "Nothing was set" has one button, by `notSet.wish`: "Set a reminder" opens the form, "Save a note" saves the words as a
+  fact, or opens the note editor with them when they are longer than a note.
 - Turn on sends `seen`, the time of the version on the card. When the job changed meanwhile, the computer refuses, and the
   card shows the new one. A plan with a value that this app does not know has no Turn on: the card says to update the
   app.
@@ -205,11 +218,14 @@ PersonalStore ──► /api/personal/*  and the event `personal` of the compute
   `PastedParts` compares each change with the text before it. More than 80 characters at once are pasted, but not a
   dictation that repeats most of the words it replaces. The computer takes notes only from typed words.
 - What a routine does at a time is on the clock of the computer, whose zone is in `PersonalState.zone`. When the phone's
-  clock shows another time then, it stands behind it: "Friday 16:00 (10:00 here)" (`PersonalTimes.planned`). The time of a
+  clock shows another time then, it stands behind it: "Friday 16:00 (10:00 here)" (`PersonalTimes.planned`). The phone
+  writes a plan itself (`PersonalTimes.when`), with the sentences of `planWords` on the computer, so a plan and its next
+  time have one clock style, the phone's. Only a plan that this app does not know has the computer's words. The time of a
   message is the phone's own. The numbers of a date are of the Gregorian calendar, whatever calendar the phone has.
 - `PersonalPhrases` and `JobPlace` in PortatoKit have the rules for the sentences that the desktop makes too, for example
   "When it rains" from the condition of a routine.
-- The editor and a proposal ask the computer for the next three times, and name the stored job (`jobId`). So the computer
+- The editor and a proposal ask the computer for the next three times, and name the stored job (`jobId`). They show only
+  for a plan that repeats. A proposal asks again when its one time passes, and then it cannot be turned on. The computer
   does not look at what an agent wrote and nobody turned on yet.
 - A look of a monitor that found nothing moves no number of `rev`. While a page shows a monitor whose next look is over,
   or Today counts one, the phone reads that list again once a minute (`PersonalStore.lookAgain`).
@@ -217,18 +233,22 @@ PersonalStore ──► /api/personal/*  and the event `personal` of the compute
   and tasks still come and keep theirs.
 - A message that did not go comes back to the box. When the next one is in the box already, it stays above it with Try
   again and Discard, until it goes or the person throws it away.
-- Each message that the person sends moves the thread to its end (`PersonalStore.sends`), also from an old card far up.
+- Each message that the person sends moves the thread to its end (`PersonalStore.sends`), also from an old card far up. For a second after that only a finger takes the page away from its end (`EndScroll`).
+- A message on its way shows in the thread at once (`PersonalStore.sending`), because the first one of a session waits until its agent runs. It goes when the live part has it, not with the answer of the request. One that comes during an answer shows in the queue only.
+- The line "To: …" above a message has the words of the computer (`about` of a part). Until they come, the phone shows its own.
 - What the person typed in the small editor stays when a notification closes it, until they save, cancel, or the job
   changes. A time that passed meanwhile becomes the next full hour.
-- A new time turns a job on that ended.
+- A new time turns a job on that ended. When its one time is over, its page has "Set a new time" in place of Turn on.
 - Done and Later work without a link. `TellOutbox` keeps 50 answers for a day, the newest one for each message, and "in
   an hour" counts from the press. "This evening" and "tomorrow" are those of the computer's clock
   (`PersonalTimes.hostCalendar`). They go with the next link or the next state of the computer, and the card shows them
   until then. An answer that the computer can never take, because the message is gone, is dropped.
 - The copy has the state and the first page of each list, no transcript and no report of a message: its page says that
-  the report comes with the link. It is closed while the phone is locked and in no backup. Every page says from when it
-  is, the thread says that the conversation comes with the link, and the search in Memory looks at the saved notes. A
-  note that the person deletes leaves the copy at once. Forget deletes the copy and the file of the last export.
+  the report comes with the link. Of the settings it has only whether the brief is on and the model of Personal. It is
+  closed while the phone is locked and in no backup. Every page says from when it is, and the search in Memory looks at
+  the saved notes. Under the saved cards the thread says "Loading your conversation", or that it comes with the link, and
+  no card counts as read while it loads. A note that the person deletes leaves the copy at once. Forget deletes the copy
+  and the file of the last export.
 - An answer that comes after a delete, a new start or a change of the search counts for nothing (`round` and `filter` in
   the stores), so it brings nothing back.
 - A card counts as read after one second on the screen, not under a sheet, the sidebar or a kept page, and not after two
@@ -343,7 +363,9 @@ a push ──► PortatoNotify ──► iOS ──► Notifications (App/Notifi
   waits for the next link. Several messages of a night have the category `tells` and no buttons.
 - Everything is off until the person turns a switch on. The first switch asks iOS. The line above the message box offers
   it once, after the first message from this phone; in Personal it says that the notification shows the words of a message.
-  A reminder says when this phone does not notify, with the button that changes it. The demo never registers.
+  A reminder says when this phone does not notify, with the button that changes it: on its page, in the editor, and in
+  the thread under the newest one that was set there. The demo never registers.
+- A reminder on time has only a title. Its notification says "A reminder is due" under it.
 - `PushRegistration` has the rules: a new address for each computer, after 7 days, with another token, after a new
   pairing, and when the computer lost it. The computer gets the new address first, and then the old one ends. After the
   service gave no answer, it rests until the app starts or comes back, or until a switch changes.

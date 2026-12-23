@@ -59,7 +59,7 @@
   overflow: visible;
 }
 
-/* A ring waits, a disc with a check is on, a dashed ring was put away. */
+/* A ring waits, a disc with a check is on, a check alone is done, a dashed ring was put away. */
 .ring {
   fill: none;
   stroke: var(--accent);
@@ -74,6 +74,14 @@
   fill: none;
   stroke: var(--surface);
   stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.quietCheck {
+  fill: none;
+  stroke: var(--success);
+  stroke-width: 1.5;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
@@ -106,6 +114,7 @@
 }
 
 /* A plan that was put away steps back, so the eye goes to what is next. */
+.root[data-state='done'] .heading,
 .root[data-state='discarded'] .heading,
 .root[data-state='replaced'] .heading {
   color: var(--text-secondary);

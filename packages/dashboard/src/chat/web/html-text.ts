@@ -223,7 +223,9 @@ const SKIP = new Set([
   'iframe',
   'object',
   'embed',
-  'form',
+  'select',
+  'datalist',
+  'textarea',
   'nav',
   'footer',
 ]);
@@ -256,6 +258,7 @@ const BREAK = new Set([
   'dt',
   'figcaption',
   'figure',
+  'form',
   'h1',
   'h2',
   'h3',
@@ -693,6 +696,30 @@ function containers(html: string, work: Work): Container[] {
   return found;
 }
 
+/** Two cards of one list are never exactly as long as each other. */
+const LONGEST_SHARE = 0.6;
+
+/**
+ * The part a page marks as its content: `main`, or its one article. Of several articles beside each other the longest one
+ * counts when it is most of them all; else the page is a list of them, and all of it is its content.
+ */
+function mainPart(regions: readonly Container[]): Container | undefined {
+  const main = regions.find((region) => region.name === 'main' || region.role);
+  if (main !== undefined) return main;
+  let end = 0;
+  let total = 0;
+  let longest: Container | undefined;
+  for (const region of regions) {
+    // An article inside another one is a part of it.
+    if (region.start < end) continue;
+    end = region.end;
+    const length = region.end - region.start;
+    total += length;
+    if (longest === undefined || length > longest.end - longest.start) longest = region;
+  }
+  return longest !== undefined && longest.end - longest.start >= total * LONGEST_SHARE ? longest : undefined;
+}
+
 function matchingClose(
   html: string,
   from: number,
@@ -834,10 +861,7 @@ export function stepsText(steps: readonly ReadStep[], linkAllowed: (href: string
  */
 export function htmlText(html: string, base?: string, maxRead = Infinity): { title: string; text: string } {
   const work: Work = { used: 0, left: maxRead };
-  const regions = containers(html, work);
-  const chosen =
-    regions.find((region) => region.name === 'main' || region.role) ??
-    regions.find((region) => region.name === 'article');
+  const chosen = mainPart(containers(html, work));
   work.left = maxRead;
   const content = scan(html, work, chosen, base);
   return { title: documentTitle(html) || content.title, text: content.text };

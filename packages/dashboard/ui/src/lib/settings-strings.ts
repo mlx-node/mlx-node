@@ -48,6 +48,12 @@ export const SETTINGS = {
   },
   notifications: {
     here: { mac: 'On this Mac', other: 'On this computer' },
+    blocked: {
+      mac: { title: 'macOS does not let Portato show notifications', open: 'Open System Settings' },
+      windows: { title: 'Windows does not let Portato show notifications', open: 'Open Windows Settings' },
+      note: 'Allow them there. Until then the messages wait in Portato.',
+      dismiss: 'Dismiss',
+    },
     needs: 'When Portato needs you',
     needsNote: 'An approval, a question or a plan waits for you.',
     finished: 'When work is finished',

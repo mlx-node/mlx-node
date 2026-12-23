@@ -6,7 +6,7 @@
 import { lookup } from 'node:dns/promises';
 import { networkInterfaces } from 'node:os';
 
-import { publicAddress } from '../../chat/web/direct-transport.js';
+import { proxyAddress, publicAddress } from '../../chat/web/direct-transport.js';
 
 const PROBE_NAME = 'example.com';
 const PROBE_MS = 4_000;
@@ -29,9 +29,6 @@ export function networkProbe(
   };
 }
 
-/** What a proxy program such as Clash gives for every name: the internet is behind it. */
-const isProxied = (address: string): boolean => address.startsWith('198.18.') || address.startsWith('198.19.');
-
 /** The sign-in page of a hotel answers every name with an address of its own network: that is no internet yet. */
 async function resolves(find: NameLookup): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined;
@@ -39,7 +36,7 @@ async function resolves(find: NameLookup): Promise<boolean> {
     timer = setTimeout(() => resolve(false), PROBE_MS);
   });
   try {
-    const found = find(PROBE_NAME).then(({ address }) => publicAddress(address) || isProxied(address));
+    const found = find(PROBE_NAME).then(({ address }) => publicAddress(address) || proxyAddress(address));
     return await Promise.race([found, late]);
   } catch {
     return false;

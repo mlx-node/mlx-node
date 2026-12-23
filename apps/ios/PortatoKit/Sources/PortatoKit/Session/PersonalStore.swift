@@ -38,6 +38,8 @@ public final class PersonalStore {
   public private(set) var changes: [Int: NoteChange] = [:]
   /// What is for the brief comes as a message without a notification then.
   public private(set) var isBriefOff = false
+  /// The model that the person chose for Personal; nil for the one that the computer starts with.
+  public private(set) var modelId: String?
   /// What came with the last list of the messages while a page had them open, oldest first. VoiceOver says it.
   public private(set) var arrived: [PersonalMessage] = []
   /// The time of the newest message that such a page has. Nil: the next list is its first.
@@ -63,6 +65,21 @@ public final class PersonalStore {
   }
   /// Oldest first. Each one stays until it goes or the person throws it away.
   public private(set) var unsent: [Unsent] = []
+
+  /// A message that is on its way. The first one of a session waits until its agent runs.
+  public struct Sending: Equatable {
+    public let message: UserMessage
+    /// What it answers or changes, in words.
+    public let about: String?
+    /// The live part when it was sent, and how many rows that one had: nil when they were not here yet.
+    fileprivate let from: String?
+    fileprivate let rows: Int?
+    fileprivate let number: Int
+    /// The part and the turn that took it. Nil until the computer answers.
+    fileprivate var session: String?
+    fileprivate var turn: String?
+  }
+  private var out: Sending?
   /// Goes up with each message that the person sends here, also when it fails. The page then shows its end.
   public private(set) var sends = 0
   private struct KeptEdit {
@@ -138,6 +155,7 @@ public final class PersonalStore {
     round += 1
     (isAsking, isFlushing, todayAt) = (false, false, nil)
     loads = loads.mapValues { Load(users: $0.users) }
+    out = nil
     thread.connect(channel)
     guard copy == nil, let copyFolder else { return }
     copy = PersonalCopy(host: host, folder: copyFolder)
@@ -203,7 +221,7 @@ public final class PersonalStore {
     (today, jobs, notes, noteCount, hasMoreNotes, listed) = (nil, nil, nil, 0, false, nil)
     (newest, hasMoreMessages, known, changes, failures) = (nil, false, [:], [:], [:])
     (subject, read, todayAt, isBriefOff, quieted, unsent, edits) = (nil, [], nil, false, [], [], [:])
-    (arrived, newestAt) = ([], nil)
+    (arrived, newestAt, modelId, out) = ([], nil, nil, nil)
     thread.clear()
     raw = raw.filter { $0.key == "state" }
     loads = loads.mapValues { Load(users: $0.users) }
@@ -326,14 +344,17 @@ public final class PersonalStore {
     case .changes:
       let answer = try await call("GET", "/api/personal/changes")
       for change in answer.changes.array.compactMap(NoteChange.init) { changes[change.id] = change }
-    case .settings: showSettings(try await call("GET", "/api/personal/settings").settings.brief.on)
+    case .settings:
+      let settings = try await call("GET", "/api/personal/settings").settings
+      showSettings(brief: settings.brief.on, model: settings.modelId)
     }
   }
 
-  /// The phone keeps only this one of the settings.
-  private func showSettings(_ isBriefOn: JSON) {
-    raw["brief"] = isBriefOn
-    if isBriefOff != (isBriefOn.bool == false) { isBriefOff.toggle() }
+  /// The phone keeps only these two of the settings.
+  private func showSettings(brief: JSON, model: JSON) {
+    (raw["brief"], raw["model"]) = (brief, model)
+    if isBriefOff != (brief.bool == false) { isBriefOff.toggle() }
+    if modelId != model.string { modelId = model.string }
   }
 
   /// The times of Personal in words.
@@ -555,6 +576,17 @@ public final class PersonalStore {
 
   public var hasEarlier: Bool { thread.isLoaded && (thread.isEmpty ? hasMoreMessages : thread.hasEarlier) }
 
+  /// The newest message that nobody opened is here, and with it the others that are new.
+  public var hasNewestUnread: Bool { state?.unread.first.map { known[$0] != nil } ?? true }
+
+  /// The page opened, and its cards are here: the first one that nobody saw gets the line above it, once for each
+  /// visit. An older one that is not on the page gets none.
+  public func beginVisit() {
+    guard thread.isLoaded, !thread.hasNews, hasNewestUnread, let unread = state?.unread else { return }
+    let shown = Set(rows().map(\.id))
+    thread.open(unread: unread.filter { shown.contains("card:\($0)") })
+  }
+
   public func showEarlier() async throws(RemoteError) {
     if thread.isEmpty { return try await loadMoreMessages() }
     try await thread.earlier { [weak self] in self?.keep($0) }
@@ -565,13 +597,57 @@ public final class PersonalStore {
   public func send(
     _ text: String, attachments: [Attachment] = [], pasted: [String]?, about: PersonalSubject? = nil
   ) async throws(RemoteError) {
+    let sent = Sent(text: text, attachments: attachments, pasted: pasted, about: about), live = thread.live
+    // One that waits for the end of an answer shows in the queue.
+    if let live, live.state.isBusy || live.state.isCompacting {
+      try await post(sent)
+      return
+    }
+    let entries = live?.state.entries ?? [], place = entries.count(where: \.isFromPerson), number = sends
+    let isKnown = live?.state.isLoaded ?? true
+    var message = UserMessage(["text": .string(text)])
+    message.attachments = attachments.map(\.shown)
+    out = Sending(
+      message: message, about: about?.title, from: live?.id, rows: isKnown ? entries.count : nil, number: number)
+    if let live, isKnown { thread.keep(subject: about?.title, at: place, in: live.id) }
+    do throws(RemoteError) {
+      let (session, turn, isQueued) = try await post(sent)
+      if session != live?.id, !isQueued { thread.keep(subject: about?.title, at: 0, in: session) }
+      guard out?.number == number else { return }
+      out?.session = session
+      out?.turn = turn
+      if isQueued { out = nil }
+    } catch {
+      if out?.number == number { out = nil }
+      if let live, isKnown { thread.keep(subject: nil, at: place, in: live.id) }
+      throw error
+    }
+  }
+
+  /// The message that is on its way, as long as the live part does not have it.
+  public var sending: Sending? {
+    guard let out else { return nil }
+    guard let live = thread.live else { return out.session == nil ? out : nil }
+    if let session = out.session, session != live.id { return nil }
+    // Its turn ended, also when the agent never took the message.
+    if let turn = out.turn, live.state.lastEnd?.turnId == turn { return nil }
+    guard let rows = live.id == out.from ? out.rows : 0 else {
+      guard case .user(let last) = live.state.entries.last(where: \.isFromPerson)?.body else { return out }
+      return last.text == out.message.text ? nil : out
+    }
+    return live.state.entries.dropFirst(rows).contains(where: \.isFromPerson) ? nil : out
+  }
+
+  /// The result: the session and the turn that took the message, and whether it waits there for the end of an answer.
+  @discardableResult
+  private func post(_ message: Sent) async throws(RemoteError) -> (session: String, turn: String?, isQueued: Bool) {
     sends += 1
-    lastSent = Sent(text: text, attachments: attachments, pasted: pasted, about: about)
-    var body: [String: JSON] = ["text": .string(text)]
-    if let pasted { body["pasted"] = .array(pasted.map(JSON.string)) }
-    if !attachments.isEmpty { body["attachments"] = .array(attachments.map(\.json)) }
-    if let about { body["about"] = .string(about.about) }
-    let sent = ThreadStore.Sent(text: text, attachments: attachments, plan: nil)
+    lastSent = message
+    var body: [String: JSON] = ["text": .string(message.text)]
+    if let pasted = message.pasted { body["pasted"] = .array(pasted.map(JSON.string)) }
+    if !message.attachments.isEmpty { body["attachments"] = .array(message.attachments.map(\.json)) }
+    if let about = message.about { body["about"] = .string(about.about) }
+    let sent = ThreadStore.Sent(text: message.text, attachments: message.attachments, plan: nil)
     thread.live?.remember(sent)
     let answer = try await call("POST", "/api/personal/prompt", .object(body))
     guard let session = answer.conversationId.string else { throw .unknownOutcome }
@@ -579,7 +655,13 @@ public final class PersonalStore {
       thread.follow(session)
       thread.live?.remember(sent)
     }
-    if let about, about.kind == .message { show(.done, on: about.id) }
+    if let about = message.about, about.kind == .message { show(.done, on: about.id) }
+    return (session, answer.reply.turnId.string, answer.reply.queued.string != nil)
+  }
+
+  /// Lets an answer that was too long go on.
+  public func goOn() async throws(RemoteError) {
+    try await post(Sent(text: "continue", attachments: [], pasted: nil, about: nil))
   }
 
   /// Keeps a message that did not go beside the one in the message box.
@@ -809,6 +891,14 @@ public final class PersonalStore {
     if loads[.notes]?.users ?? 0 > 0 { reload(.notes) }
   }
 
+  /// The words of the person become the note that the answer did not make.
+  public func saveNote(
+    _ notSet: PersonalState.NotSet, as text: String? = nil, _ kind: NoteKind = .fact
+  ) async throws(RemoteError) {
+    try await add(note: text ?? notSet.text, kind)
+    settle(notSet.at)
+  }
+
   public func change(note id: String, text: String) async throws(RemoteError) {
     let answer = try await call("PATCH", "/api/personal/notes/\(id)", ["text": .string(text)])
     guard let note = PersonalNote(answer.note) else { throw .unknownOutcome }
@@ -876,7 +966,7 @@ public final class PersonalStore {
     heardAt = saved.at.date
     if let today = raw["today"] { showToday(today) }
     if let jobs = raw["jobs"] { showJobs(jobs) }
-    if let isBriefOn = raw["brief"] { showSettings(isBriefOn) }
+    if let brief = raw["brief"] { showSettings(brief: brief, model: raw["model"] ?? .null) }
     if let notes = raw["notes"] {
       showNotes(notes)
       savedNotes = self.state?.rev.notes

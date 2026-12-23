@@ -51,15 +51,24 @@ interface ToolSpec {
   /** The arguments of a good call, for the sentence of a refusal. */
   example: string;
   args: Readonly<Record<string, ArgSpec>>;
+  /** Other names that can mean only one argument. */
+  aliases?: Readonly<Record<string, string>>;
 }
 
-const DAY = 'today, tomorrow, a weekday (fri), +3d, +2wd (working days), +2w or a date (2026-12-24)';
-const REPEAT = 'daily, weekdays, mon,thu, 2weeks:tue, monthly:15, yearly or every:120 (minutes)';
+const DAY = 'today, tomorrow, a weekday (fri), +3d, +2wd (working days), +2w, +6 months or a date (2026-12-24)';
+const REPEAT =
+  'daily, weekdays, mon,thu, 2weeks:tue, every 3 days, monthly:15, monthly:last, yearly or every:120 (minutes)';
 
 const id = (description: string): ArgSpec => ({ type: 'text', max: 80, description });
 const text = (max: number, description: string): ArgSpec => ({ type: 'text', max, description });
 const day = (description: string): ArgSpec => ({ type: 'text', max: 40, description: `${description}: ${DAY}` });
 const time = (description: string): ArgSpec => ({ type: 'text', max: 20, description: `${description}, HH:MM` });
+const inMinutes: ArgSpec = {
+  type: 'number',
+  min: 1,
+  max: 60 * 24 * 366,
+  description: 'Minutes from now, instead of day and time',
+};
 const repeat: ArgSpec = { type: 'text', max: 80, description: REPEAT };
 const title: ArgSpec = { type: 'text', max: TEXT_MAX.title, cut: true, description: 'What it is, in 2 to 5 words' };
 const tellWhen = text(TEXT_MAX.condition, 'What is worth a message, or always');
@@ -85,6 +94,7 @@ export const TOOL_SPECS: Readonly<Record<PersonalToolName, ToolSpec>> = {
       query: { type: 'text', required: true, cut: true, max: 200, description: 'The words to look for' },
       max: { type: 'number', min: 1, max: SEARCH_MAX_RESULTS, description: 'How many results. Default 8' },
     },
+    aliases: { q: 'query', limit: 'max' },
   },
   memory_save: {
     description:
@@ -123,14 +133,10 @@ export const TOOL_SPECS: Readonly<Record<PersonalToolName, ToolSpec>> = {
       title: text(TEXT_MAX.title, 'What the user is told, in 2 to 8 words'),
       day: day('The day'),
       time: time('The time'),
-      in_minutes: {
-        type: 'number',
-        min: 1,
-        max: 60 * 24 * 366,
-        description: 'Minutes from now, instead of day and time',
-      },
+      in_minutes: inMinutes,
       repeat,
     },
+    aliases: { date: 'day', message: 'title', text: 'title' },
   },
   task_start: {
     description:
@@ -147,7 +153,9 @@ export const TOOL_SPECS: Readonly<Record<PersonalToolName, ToolSpec>> = {
       reads: { ...reads, required: true },
       day: day('The day, when it starts later'),
       time: time('The time, when it starts later'),
+      in_minutes: inMinutes,
     },
+    aliases: { date: 'day' },
   },
   routine_draft: {
     description: 'Propose a run that comes again and again, or change one with its id. The user turns it on.',
@@ -165,6 +173,7 @@ export const TOOL_SPECS: Readonly<Record<PersonalToolName, ToolSpec>> = {
       stop_when: stopWhen,
       to,
     },
+    aliases: { date: 'day' },
   },
   monitor_draft: {
     description:
@@ -178,10 +187,15 @@ export const TOOL_SPECS: Readonly<Record<PersonalToolName, ToolSpec>> = {
         type: 'text',
         max: 20,
         description: 'page, search, feed or folder',
-        words: { page: ['site', 'website', 'url'], search: ['topic'], feed: ['rss', 'atom'], folder: ['directory'] },
+        words: {
+          page: ['site', 'website', 'url', 'web', 'webpage', 'web page'],
+          search: ['topic'],
+          feed: ['rss', 'atom'],
+          folder: ['directory'],
+        },
       },
       target: text(TARGET_MAX, 'The address, the search words or the folder'),
-      look_for: text(TEXT_MAX.condition, 'Words near the part of the page to watch'),
+      look_for: text(TEXT_MAX.condition, 'Words that stand on the page, such as the name of the product'),
       every: { type: 'number', min: 1, max: 60 * 24 * 7, description: 'Minutes between two looks' },
       tell_when: tellWhen,
       stop_when: stopWhen,
@@ -212,7 +226,7 @@ export const TOOL_SPECS: Readonly<Record<PersonalToolName, ToolSpec>> = {
           less: ['quieter', 'less of this', 'brief'],
         },
       },
-      until: day('Only for paused, the day it goes on'),
+      until: day('Only for paused, when it goes on: a clock time (15:00), +1h, or a day'),
     },
   },
   activity_read: {
@@ -224,6 +238,7 @@ export const TOOL_SPECS: Readonly<Record<PersonalToolName, ToolSpec>> = {
       max: { type: 'number', min: 1, max: ACTIVITY_MAX_ITEMS, description: 'How many items. Default 20' },
       part: { type: 'number', min: 1, max: 99, description: 'The part of a long text' },
     },
+    aliases: { limit: 'max' },
   },
   skill_open: {
     description: 'Open one of the skills named in the instructions.',
@@ -246,6 +261,29 @@ export function isPersonalTool(name: string): name is PersonalToolName {
 
 /** What small models write for "I leave this out". */
 const LEFT_OUT = ['none', 'null', 'n/a', 'undefined', '-'];
+
+function isLeftOut(name: string, value: string): boolean {
+  const word = value.toLowerCase();
+  return LEFT_OUT.includes(word) || (name === 'id' && word === 'new');
+}
+
+/** The argument a name of a call means: its own, or the one of an alias that the call does not have as well. */
+function argName({ args, aliases = {} }: ToolSpec, name: string, call: object): string | null {
+  if (Object.hasOwn(args, name)) return name;
+  const other = Object.hasOwn(aliases, name) ? aliases[name]! : null;
+  return other === null || Object.hasOwn(call, other) ? null : other;
+}
+
+/** A name can be a sentence of a page: only one that looks like an argument is repeated to the model. */
+function isPlainName(name: string): boolean {
+  return (
+    name.length <= 24 &&
+    name
+      .toLowerCase()
+      .split('')
+      .every((char) => char === '_' || (char >= 'a' && char <= 'z'))
+  );
+}
 
 /** A `<day word>` copied from the instructions. */
 export function isPlaceholder(value: string): boolean {
@@ -297,19 +335,22 @@ export function readArgs(tool: PersonalToolName, raw: unknown): ArgsRead {
     return refuse('The input must be one object.');
   }
   const args: PersonalArgs = {};
-  for (const [name, value] of Object.entries((raw ?? {}) as Record<string, unknown>)) {
-    const arg = Object.hasOwn(spec.args, name) ? spec.args[name] : undefined;
-    if (arg === undefined) {
-      const names = Object.keys(spec.args);
-      return refuse(
-        names.length === 0 ? 'This tool takes no arguments.' : `There is a wrong name. It takes ${listed(names)}.`,
-      );
+  const names = Object.keys(spec.args);
+  // Whatever a call writes here, the answer is the same.
+  if (names.length === 0) return { ok: true, args };
+  const call = (raw ?? {}) as Record<string, unknown>;
+  for (const [key, value] of Object.entries(call)) {
+    const name = argName(spec, key, call);
+    if (name === null) {
+      const what = isPlainName(key) ? `There is no "${key}".` : 'There is a wrong name.';
+      return refuse(`${what} It takes ${listed(names)}.`);
     }
+    const arg = spec.args[name]!;
     if (value === null || value === undefined) continue;
     const given = asText(value);
     if (given === null) return refuse(`"${name}" must be ${arg.type === 'number' ? 'a number' : 'text'}.`);
     if (given === '' || isPlaceholder(given)) continue;
-    if (arg.required !== true && arg.words === undefined && LEFT_OUT.includes(given.toLowerCase())) continue;
+    if (arg.required !== true && arg.words === undefined && isLeftOut(name, given)) continue;
     if (arg.type === 'number') {
       const n = Number(given);
       if (!Number.isFinite(n)) return refuse(`"${name}" must be a number.`);

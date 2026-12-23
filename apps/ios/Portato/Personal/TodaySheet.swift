@@ -126,7 +126,7 @@ struct TodaySheet: View {
         row { path.append(.jobs) } label: {
           SideBySide {
             Text(Formats.counted(today.watching, "monitor", "monitors")).frame(maxWidth: .infinity, alignment: .leading)
-            if let at = today.checkedAt { time("looked \(PersonalWords.time(at))") }
+            if let at = today.checkedAt { time("Looked \(PersonalWords.time(at))") }
           }
         }
       }
@@ -139,7 +139,7 @@ struct TodaySheet: View {
 
   private func briefLines(_ brief: PersonalMessage) -> [String] {
     let points = brief.points.map { PlainText.words($0.text) }
-    return points.isEmpty ? [PlainText.words(brief.text)] : points
+    return points.isEmpty ? [PersonalPhrases.plain(PlainText.words(brief.text))] : points
   }
 
   private func needs(_ today: PersonalToday) -> some View {
@@ -154,8 +154,9 @@ struct TodaySheet: View {
               .foregroundStyle(item.kind == .problem ? Theme.warning : Theme.secondary).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
               Text(title(item)).lines(3)
-              if !item.detail.isEmpty {
-                Text(PlainText.words(item.detail)).font(.ui(.footnote)).foregroundStyle(Theme.secondary).lines(3)
+              let detail = detail(item)
+              if !detail.isEmpty {
+                Text(detail).font(.ui(.footnote)).foregroundStyle(Theme.secondary).lines(3)
               }
             }
             Spacer(minLength: 8)
@@ -196,6 +197,14 @@ struct TodaySheet: View {
     }
   }
 
+  private func detail(_ item: NeedItem) -> String {
+    // For a new job the computer says its plan here, or why the plan cannot work.
+    if let job = store.job(item.jobId), item.detail == job.when { return store.times().when(job) }
+    // A reminder on time has no words of its own.
+    if item.detail.isEmpty { return PersonalWords.line(PersonalWords.time(item.at)) }
+    return item.kind == .message ? PersonalPhrases.plain(PlainText.words(item.detail)) : PlainText.words(item.detail)
+  }
+
   private func icon(_ item: NeedItem) -> String {
     switch item.kind {
     case .draft, .change: PersonalWords.icon(store.job(item.jobId)?.kind ?? .routine)
@@ -216,7 +225,8 @@ struct TodaySheet: View {
         .foregroundStyle(Theme.secondary).accessibilityHidden(true)
       SideBySide {
         Text(PlainText.wordsLine(item.title)).lines(2).frame(maxWidth: .infinity, alignment: .leading)
-        time(item.messageId == nil ? store.times().planned(item.at) : PersonalWords.time(item.at))
+        let at = item.messageId == nil ? store.times().planned(item.at) : PersonalWords.time(item.at)
+        time(PersonalWords.line(at))
       }
     }
     return Group {
@@ -259,7 +269,7 @@ struct TodaySheet: View {
 
   private var pausedWords: String {
     guard let state = store.state, state.isPaused else { return "" }
-    return state.pausedUntil.map { "until \(store.times().planned($0))" } ?? "paused"
+    return state.pausedUntil.map { "Until \(store.times().planned($0))" } ?? "Paused"
   }
 
   private func link(_ title: String, _ icon: String, _ place: Place) -> some View {

@@ -73,11 +73,10 @@ interface Options {
   /** Turns that run at once on one model; 1 is the exclusive lane. */
   lanes?: number;
   maxQueueDepth?: number;
-  loadsAlone?: boolean;
   store?: ResponseStore;
 }
 
-async function start({ lanes = 4, maxQueueDepth, loadsAlone = false, store }: Options = {}) {
+async function start({ lanes = 4, maxQueueDepth, store }: Options = {}) {
   const registry = new ModelRegistry({ maxQueueDepth });
   const coordinator = new ModelWorkCoordinator(registry.queueDepthLimit);
   const events: string[] = [];
@@ -139,14 +138,7 @@ async function start({ lanes = 4, maxQueueDepth, loadsAlone = false, store }: Op
     } as unknown as LoadableModel;
   };
 
-  const controller = makeSwapController(
-    ['a', 'b', 'c', 'decide'].map(entry),
-    registry,
-    load,
-    'a',
-    undefined,
-    () => loadsAlone,
-  );
+  const controller = makeSwapController(['a', 'b', 'c', 'decide'].map(entry), registry, load, 'a');
   const handler = createHandler(registry, {
     store: store ?? null,
     resolveModel: controller.resolveModel,
@@ -245,7 +237,7 @@ describe('two conversations on two models', () => {
 
   it('a title request under an alias runs beside the prompt, and the old model still leaves before the next load', async () => {
     fakeKeepTimer();
-    const host = await start({ loadsAlone: true });
+    const host = await start();
     expect(await host.request.messages('mlx-local', 'title a')).toBe(200);
     const first = host.holdTurn('a1');
     const a1 = host.request.messages('a', 'a1');

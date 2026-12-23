@@ -55,6 +55,11 @@ Personal decides itself when a message is told: its quiet hours and its limit fo
 
 - A tell follows the table of the next section, with its own setting in place of the two switches. `MIN_WORK_MS` does not
   count for it.
+- A tell that comes while the page of Personal is in front shows nothing here: the page marks its card as read, and that
+  ends it. The card can be covered, scrolled away or without anybody, so a tell that is still unread when the window
+  leaves the page or loses the focus, or when the person is `away`, comes then, once.
+- A tell that the system did not show comes again when the window gets or loses the focus or goes to another page, or
+  when the screen unlocks. The poll never tries it again.
 - While a paired device has Personal open, this computer shows no tell, but every phone that wants tells gets it at
   once. The page on the phone can be covered, scrolled up or without anybody for two minutes, so the app there decides
   whether it shows the notification. For the end of a turn the table counts as for any work.
@@ -108,7 +113,7 @@ private, and an approval always needs a look at the card.
 A tell is the one exception: its title is the title of the job, or "Brief", and its body is the text without Markdown,
 for a brief its points; a question stands at the end. Each device can show fixed words in place of both. The title is
 then "Personal", because a title can say what a job is about. The body is "A reminder is due", "A question for you" or
-"Something for you". Both travel in the notice, and the router and the sender pick one for each device. A notice of
+"Something for you". A message without words of its own, such as a reminder that is on time, has the same body under its own title. Both travel in the notice, and the router and the sender pick one for each device. A notice of
 several messages at once, such as those of a night, always has fixed words: "4 new messages".
 
 ## Settings
@@ -120,7 +125,14 @@ several messages at once, such as those of a night, always has fixed words: "4 n
 | Messages of Personal                        | with their words            |
 | Sound                                       | Only when Portato needs you |
 
-They are for this computer: MAIN keeps them in `settings.json`, and a paired device cannot change them. Messages of
+The system can refuse the notifications whatever the settings say. macOS asks the person once: when they turn Personal on,
+at the start when Personal is on already, else with the first notification. Electron cannot read the answer, so MAIN goes
+by what became of the last notification (`notice-block.ts`). While the system refuses them, Settings › Notifications has a
+row and the Personal page a line that can be closed, both with a button that opens the system's own settings. When the
+person comes back to the window, MAIN tries one silent notification, "Notifications are on", and the row and the line go
+once it came up.
+
+The settings are for this computer: MAIN keeps them in `settings.json`, and a paired device cannot change them. Messages of
 Personal come with their words, without them (fixed words) or not at all (`tells`: `words`, `fixed`, `off`). Each phone has its own
 switches, which it sends with its push registration.
 

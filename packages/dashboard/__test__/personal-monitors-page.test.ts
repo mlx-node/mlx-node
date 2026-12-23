@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vite-plus/test';
 
-import { pageChanges, pageSide, siftNoise, type Streaks } from '../src/personal/monitor/page-diff.js';
+import { pageChanges, pageSide, siftNoise, type Streaks, withoutCutEnd } from '../src/personal/monitor/page-diff.js';
 import { isAgo, isClock, lookForTerms, pageUnits, shapeOf, unitsAround } from '../src/personal/monitor/page-units.js';
+import { wallOf } from '../src/personal/monitor/page-wall.js';
 import { as, checkerOf, scripted, signal, START } from './helpers/monitor-checker.js';
 
 /** The changes between two pages as short lines. */
@@ -64,6 +65,8 @@ describe('the markup of a page', () => {
       '<a b='.repeat(400_000),
       `${'<main>'.repeat(480)}<a b="${'x'.repeat(1_900_000)}">x</a>`,
       `${'<nav><form>'.repeat(1_500)}${'</ '.repeat(650_000)}`,
+      `${'<nav><select>'.repeat(1_500)}${'</ '.repeat(650_000)}`,
+      `${'<article>'.repeat(480)}${'</article><article>'.repeat(60_000)}`,
     ];
     for (const part of hostile) {
       const started = performance.now();
@@ -148,6 +151,123 @@ describe('what changed', () => {
     expect(changes(page('old'), page('new'))).toHaveLength(8_000);
     expect(changes(Array(4_000).fill('Buy'), Array(3_999).fill('Buy'))).toEqual(['gone Buy']);
     expect(performance.now() - started).toBeLessThan(3_000);
+  });
+});
+
+describe('the end of a page that is cut', () => {
+  const page = (from: number, to: number): string[] =>
+    Array.from(
+      { length: to - from },
+      (_, i) => `Offer number ${'abcdefghijklmnopqrstuvwxyz'.repeat(2)[from + i]}${i % 7}`,
+    );
+  const told = (old: string[], now: string[], oldCut: boolean, nowCut: boolean): string[] => {
+    const [before, after] = [pageSide(old), pageSide(now)];
+    const changes = pageChanges(before, after);
+    const kept = withoutCutEnd(changes, { side: before, isCut: oldCut }, { side: after, isCut: nowCut });
+    return kept.map((change) => change.type);
+  };
+
+  it('leaves out what goes over it, and only on the side that was cut', () => {
+    const long = Array.from(
+      { length: 40 },
+      (_, i) => `${LONG} Number ${'abcdefghij'[i % 10]}${'klmn'[Math.floor(i / 10)]}`,
+    );
+    const [short, whole] = [long.slice(0, 37), long];
+    expect(told(whole, short, false, true)).toEqual([]);
+    expect(told(short, whole, true, false)).toEqual([]);
+    expect(told(whole, short, true, false)).toEqual(['gone', 'gone', 'gone']);
+    expect(told(short, whole, false, true)).toEqual(['new', 'new', 'new']);
+    // Not at the end: a real change.
+    expect(told(whole, [...long.slice(0, 20), ...long.slice(21)], true, true)).toEqual(['gone']);
+  });
+
+  it('still tells of a page that is another one, and of a short one', () => {
+    const other = page(0, 26).map((text) => text.replace('Offer', 'Story'));
+    expect(told(page(0, 26), other, true, true).length).toBeGreaterThan(30);
+    expect(told([LONG, LONG_2, 'Sold out'], [LONG, LONG_2], true, true)).toEqual(['gone']);
+  });
+});
+
+describe('a page that is too big', () => {
+  const url = 'https://clinic.example.com/';
+  const looks = (pages: readonly { text: string; isCut?: true }[]) => {
+    let at = 0;
+    const checker = checkerOf({ now: START }, { request: async () => ({ ...reply(pages[at++]!) }) });
+    return (seen: string | null) => checker.look({ type: 'page', url, lookFor: null }, seen, signal());
+  };
+  const reply = ({ text, isCut }: { text: string; isCut?: true }) => ({
+    kind: 'response' as const,
+    status: 200,
+    contentType: 'text/html',
+    text,
+    ...(isCut ? { isCut } : {}),
+  });
+  const keptIn = (seen: string): string[] => (JSON.parse(seen) as { units: string[] }).units;
+
+  it('loses no paragraph when the cut is behind its content', async () => {
+    const page = (word: string) => ({
+      text: `<main><h1>Clinic</h1><p>${LONG}</p><p>Appointments are ${word}</p></main><script>var a = "${'x'.repeat(50)}`,
+      isCut: true as const,
+    });
+    const look = looks([page('closed'), page('open')]);
+    const { seen } = as('first', await look(null));
+    expect(keptIn(seen).at(-1)).toBe('Appointments are closed');
+    expect(as('news', await look(seen)).news.data).toContain('Appointments are open');
+  });
+
+  it('keeps only whole paragraphs, wherever the cut is', async () => {
+    const whole = `<html><body><h1>Clinic</h1><!-- a > b --><p class="a b">One <b title='x'>bold</b> word</p>
+      <script type="x">if (a > b) { c("p") }</script><style>p > a { color: red }</style>
+      <ul><li>First <a href="/a?b=c">link</a> here</li><li>Second</li></ul><p>Last one</p></body></html>`;
+    const paragraphs = keptIn(as('first', await looks([{ text: whole }])(null)).seen);
+    expect(paragraphs).toHaveLength(5);
+    const start = whole.indexOf('</h1>') + 5;
+    for (let end = start; end < whole.length; end++) {
+      const { seen } = as('first', await looks([{ text: whole.slice(0, end), isCut: true }])(null));
+      const kept = keptIn(seen);
+      expect([end, kept]).toEqual([end, paragraphs.slice(0, kept.length)]);
+      expect(JSON.parse(seen)).toMatchObject({ cut: true });
+    }
+  });
+});
+
+describe('a wall in the place of a page', () => {
+  const ASKED = 'https://shop.example.com/lamp';
+  const wall = (units: string[], more: { got?: string; asked?: string; htmlChars?: number } = {}): string | null =>
+    wallOf({ asked: ASKED, got: more.asked ?? ASKED, htmlChars: 900, units, ...more });
+
+  it('is known by the address the site sends to', () => {
+    for (const [got, code] of [
+      ['https://consent.example.com/m?continue=lamp', 'no-text'],
+      ['https://www.example.com/sonstiges/zustimmung/auswahl.html', 'no-text'],
+      ['https://shop.example.com/signin?next=%2Flamp', 'sign-in'],
+      ['https://login.example.com/', 'sign-in'],
+      ['https://shop.example.com/Login.aspx', 'sign-in'],
+      ['https://shop.example.com/lamp/consent-to-shine', null],
+      ['https://shop.example.com/en/lamp?login=1', null],
+    ] as const) {
+      expect([got, wall(Array(60).fill(LONG), { got })]).toEqual([got, code]);
+    }
+    const login = 'https://shop.example.com/login';
+    expect(wall([LONG], { asked: login, got: 'https://shop.example.com/en/login' })).toBeNull();
+  });
+
+  it('is known by its first words, when there are few', () => {
+    expect(wall(['Verifying your request...', 'Please wait while we verify your session.'])).toBe('no-text');
+    expect(wall(['示例', '正在进行安全检测...'])).toBe('no-text');
+    expect(wall(['Please enable JavaScript to go on.', LONG])).toBe('no-text');
+    expect(wall(['How to enable JavaScript', ...Array(30).fill(LONG)])).toBeNull();
+    // What stands under the form of an ordinary small page.
+    expect(wall(['Lamp', '24 €', LONG, LONG_2, 'Your name', 'Protected by a check: you are not a robot.'])).toBeNull();
+    expect(wall([LONG, 'We use cookies. With “Accept all” you consent to all of them.'])).toBeNull();
+  });
+
+  it('is an empty shell, and no page that is short by nature', () => {
+    expect(wall(['.'], { htmlChars: 35_000 })).toBe('no-text');
+    expect(wall(['Example shop'], { htmlChars: 35_000 })).toBe('no-text');
+    expect(wall(['Loading…'])).toBe('no-text');
+    expect(wall(['OPEN'])).toBeNull();
+    expect(wall(['All systems work. Last check today at 12:31, no reports.'], { htmlChars: 35_000 })).toBeNull();
   });
 });
 

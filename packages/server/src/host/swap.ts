@@ -5,10 +5,9 @@
  * the `ModelRegistry` at a time. Switching models (e.g. via Claude Code's
  * `/model` picker, or the desktop app's model menu) unregisters the previous
  * instance, disposing it and waiting for native resource release before loading
- * the new one. A target that loads alone (`loadsAlone`) also drops the old
- * model's aliases first when the old model is idle, so its load reads live
- * memory with the old weights gone if the old model has `dispose()`. A model
- * without it is freed by garbage collection, which this wait does not cover.
+ * the new one. An idle old model loses its aliases first too, so two models are
+ * never in memory for a load if the old model has `dispose()`. A model without
+ * it is freed by garbage collection, which this wait does not cover.
  */
 
 import type { LoadableModel, SessionCapableModel } from '@mlx-node/lm';
@@ -90,12 +89,10 @@ function hasCacheToClose(model: unknown): model is CacheClosingModel {
  * it loads; `listModels` shows it between the trained window and the loaded
  * model's own.
  *
- * `loadsAlone` names the entries whose load plans from the memory live at
- * load time. A switch to one, with an old model that holds no dispatch lease
- * and no persist retention, also unregisters every alias of the old model, so
- * the awaited disposal ends before the load. If
- * that load fails nothing stays resident and the selection stays the old
- * entry, so the next request loads the old model again.
+ * A switch away from a model that holds no dispatch lease and no persist
+ * retention also unregisters every alias of it, so the awaited disposal ends
+ * before the load. If that load fails nothing stays resident and the selection
+ * stays the old entry, so the next request loads the old model again.
  *
  * `uncappedOutput` registers every model without its family's output cap.
  */
@@ -105,7 +102,6 @@ export function makeSwapController(
   loadModelFn: (path: string, entry: DiscoveredModel) => Promise<LoadableModel>,
   defaultName?: string,
   estimatedWindow?: (name: string) => number | undefined,
-  loadsAlone?: (entry: DiscoveredModel) => boolean,
   uncappedOutput = false,
 ): ChatSwapController {
   // `maxOutputTokens` stays a key when there is none: a registration without the key keeps the binding's old cap.
@@ -222,12 +218,11 @@ export function makeSwapController(
 
       // Swap out any stale resident that isn't the target.
       //
-      // We do NOT unregister the aliases here: in-flight messages.ts
-      // requests may be microtask-racing between "resolveModel returned"
-      // and "registry.getAny(body.model)" and dropping the alias in that
-      // window yields a spurious 404. Instead we carry the alias set
-      // across the swap and re-point them to the new resident below,
-      // so the name always resolves to *some* live instance.
+      // We do NOT unregister the aliases of a busy model here: in-flight
+      // messages.ts requests may be microtask-racing between "resolveModel
+      // returned" and "registry.getAny(body.model)" and dropping the alias in
+      // that window yields a spurious 404. In each case we carry the alias set
+      // across the swap and re-point them to the new resident below.
       // Never carry Chat aliases across into a decision model (Clairic/CLEF).
       const oldResident = resident;
       const carriedAliases = targetIsDecision ? new Set<string>() : new Set(aliases);
@@ -240,19 +235,15 @@ export function makeSwapController(
       // model busy: in the exclusive slot every permit belongs to a request
       // that waits for its turn, which resolves the name again then.
       let freeFirst =
-        oldResident !== null &&
-        oldResident.name !== targetEntry.name &&
-        !registry.getAny(targetEntry.name) &&
-        loadsAlone?.(targetEntry) === true;
+        oldResident !== null && oldResident.name !== targetEntry.name && !registry.getAny(targetEntry.name);
       if (freeFirst) {
         await new Promise<void>((resume) => setImmediate(resume));
         freeFirst = registry.dispatchLeaseCount === 0 && registry.persistRetainCount === 0;
       }
       if (oldResident && oldResident.name !== targetEntry.name) {
         // Drop our local alias bookkeeping AND the old resident's primary
-        // name binding. Unless the target loads alone, leave the alias
-        // *names* in the registry pointed at the old model: they hold the
-        // only refcount preventing disposal, and an in-flight
+        // name binding. While the old model is busy, leave the alias *names*
+        // in the registry pointed at it: an in-flight
         // `registry.getAny(alias)` must keep resolving to *some* live
         // instance until the new model is in hand.
         aliases.clear();
@@ -284,11 +275,11 @@ export function makeSwapController(
         try {
           loaded = await loadModelFn(targetEntry.path, targetEntry);
         } catch (err) {
-          // Recovery: re-populate the controller's alias set so the next
-          // resolveModel call still owns them. The alias→old-model bindings
-          // are still live in the registry (we never unregistered them), so
-          // we can recover the old model object via any surviving alias and
-          // re-bind the old resident's primary name.
+          // Recovery of a busy old model: re-populate the controller's alias
+          // set so the next resolveModel call still owns them. The
+          // alias→old-model bindings are still live in the registry (we never
+          // unregistered them), so we can recover the old model object via any
+          // surviving alias and re-bind the old resident's primary name.
           //
           // If `carriedAliases` is empty (no aliases ever existed) AND we
           // unregistered `oldResident.name`, the binding's refcount may have
@@ -296,8 +287,8 @@ export function makeSwapController(
           // can do to recover in that case — the user will need to /model-
           // pick again. This is acceptable: alias-less load failures are
           // rare, and the user-facing symptom is "prior model gone, please
-          // re-pick", not silently-wrong responses. A target that loaded
-          // alone disposed the old model first: nothing is left to restore.
+          // re-pick", not silently-wrong responses. An idle old model was
+          // disposed first: nothing is left to restore.
           if (!freeFirst) for (const aliasName of carriedAliases) aliases.add(aliasName);
           if (oldResident && !freeFirst) {
             let oldInstance: SessionCapableModel | SystemOneModel | undefined;

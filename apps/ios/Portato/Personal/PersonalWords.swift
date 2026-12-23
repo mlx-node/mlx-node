@@ -168,11 +168,24 @@ enum PersonalWords {
     case .offline: "Waits for the internet"
     case .otherComputer: "Waits until Portato uses the engine of \(host)"
     case .limit: "Today's limit is reached"
+    case .retry: "It did not start. It tries again soon."
     case nil: "Waits for its turn"
     }
   }
 
   // MARK: Notes
+
+  /// Why a rule of the app kept a note out.
+  static func why(_ reason: PersonalCall.NoNote) -> String {
+    switch reason {
+    case .notYourWords: "Not in your words"
+    case .onlyAsked: "It was a question"
+    case .saidNo: "Against your words"
+    case .learnOff: "Learning is off"
+    case .secret: "It looks like a password"
+    case .tooLong: "Too long for a note"
+    }
+  }
 
   static func title(_ kind: NoteKind) -> String {
     switch kind {

@@ -117,14 +117,15 @@ private struct JobSwitch: View {
   }
 }
 
-/// The plan of a job, and what it does now or next. The words change with the clock.
+/// The plan of a job, and what it does now or next. The words change with the clock, and all have that of this phone.
 private struct JobLine: View {
   let job: PersonalJob
   let actions: PersonalActions
 
   var body: some View {
     TimelineView(.everyMinute) { context in
-      Text([PlainText.wordsLine(job.when), now(context.date)].filter { !$0.isEmpty }.joined(separator: " · "))
+      let when = actions.store.times(at: context.date).when(job)
+      Text([when, now(context.date)].filter { !$0.isEmpty }.joined(separator: " · "))
     }
   }
 
@@ -213,7 +214,7 @@ struct JobPage: View {
     if job.state != .draft {
       buttons(job)
       VStack(alignment: .leading, spacing: 12) {
-        PlanFacts(input: job.input, when: job.when, isBriefOff: store.isBriefOff)
+        PlanFacts(input: job.input, when: store.times().when(job), isBriefOff: store.isBriefOff, hasTitle: false)
         if let quote = job.quote, !quote.isEmpty {
           Text("“\(PlainText.words(quote))”").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
             .fixedSize(horizontal: false, vertical: true).accessibilityLabel("Your words: \(PlainText.words(quote))")
@@ -228,6 +229,7 @@ struct JobPage: View {
       .card(radius: Theme.panelRadius)
     }
     if let runs = found?.runs, job.state != .draft, !job.wasNeverOn { history(runs, job.kind) }
+    if job.state != .draft { delete(job) }
   }
 
   private func working(_ run: PersonalRun, _ job: PersonalJob) -> some View {
@@ -251,7 +253,10 @@ struct JobPage: View {
 
   private func buttons(_ job: PersonalJob) -> some View {
     FlowLayout(spacing: 8) {
-      if job.state == .ended || job.state == .paused {
+      let isOver = job.state == .ended && job.hasPassed()
+      if isOver {
+        Button("Set a new time") { actions.edit(job) }.buttonStyle(.portato(.primary, wide: false))
+      } else if job.state == .ended || job.state == .paused {
         AsyncButton(job.state == .ended && !job.wasNeverOn ? "Turn on again" : "Turn on") { await set(job, .on) }
       } else {
         AsyncButton("Pause") { await set(job, .paused) }
@@ -267,12 +272,24 @@ struct JobPage: View {
           Button("Something else", systemImage: "text.bubble") { actions.ask(PersonalSubject(job)) }
         }
         .menuStyle(.button)
-      } else {
+      } else if !isOver {
         Button("Change") { actions.edit(job) }
       }
-      AsyncButton("Delete") { if await actions.delete(job) { dismiss() } }
     }
     .buttonStyle(.portato(.secondary, wide: false))
+    .disabled(!isOnline)
+  }
+
+  private func delete(_ job: PersonalJob) -> some View {
+    AsyncButton {
+      if await actions.delete(job) { dismiss() }
+    } label: {
+      Text("Delete this \(PersonalWords.name(job.kind).lowercased())").font(.ui(.subheadline, .medium))
+        .foregroundStyle(isOnline ? Theme.danger : Theme.tertiary)
+        .frame(maxWidth: .infinity, minHeight: 48).contentShape(.rect)
+    }
+    .buttonStyle(.row)
+    .card(radius: Theme.panelRadius)
     .disabled(!isOnline)
   }
 
@@ -336,7 +353,8 @@ struct JobPage: View {
         .multilineTextAlignment(.leading)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
-        Text(PersonalWords.time(run.at)).font(.ui(.caption)).foregroundStyle(Theme.tertiary).monospacedDigit()
+        Text(PersonalWords.line(PersonalWords.time(run.at))).font(.ui(.caption)).foregroundStyle(Theme.tertiary)
+          .monospacedDigit()
       }
       if isOpenable {
         Image(systemName: "chevron.right").font(.ui(.caption)).foregroundStyle(Theme.tertiary).accessibilityHidden(true)

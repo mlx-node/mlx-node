@@ -15,13 +15,15 @@ public final class PersonalThread {
   private var shown = 0
   /// What a message of the person was about, by its place in its part.
   private var about: [String: [Int: String]] = [:]
+  /// The same for the messages from this phone, until the computer says it.
+  private var ownAbout: [String: [Int: String]] = [:]
   public private(set) var isLoaded = false
   public private(set) var isLoadingEarlier = false
   /// The live session. Its page follows it.
   public private(set) var live: ThreadStore?
   /// The first card that nobody had opened when the page opened. The line above it stays while the page is open.
   public private(set) var news: String?
-  private var hasNews = false
+  private(set) var hasNews = false
 
   @ObservationIgnored private var stores: [String: ThreadStore] = [:]
   /// The parts whose rows are from after their end.
@@ -39,7 +41,7 @@ public final class PersonalThread {
   /// Personal was deleted, or another pairing took its place.
   func clear() {
     round += 1
-    (parts, hasMoreParts, shown, about, isLoaded) = ([], false, 0, [:], false)
+    (parts, hasMoreParts, shown, about, ownAbout, isLoaded) = ([], false, 0, [:], [:], false)
     (live, news, hasNews) = (nil, nil, false)
     stores = [:]
     closed = []
@@ -116,6 +118,10 @@ public final class PersonalThread {
     guard start == round, let body = await Self.body(answer), start == round else { return 0 }
     keep(body.messages)
     about[part.id] = body.about
+    // The host knows what its messages are about. The one of a turn that begins can be missing there still.
+    let sent = body.entries.count { $0.isFromPerson }
+    let isOpen = part.id == live?.id && live?.state.isBusy == true
+    ownAbout[part.id] = ownAbout[part.id]?.filter { $0.key >= (isOpen ? sent - 1 : sent) }
     if part.endedAt != nil { closed.insert(part.id) }
     store(part.id)?.show(
       ThreadState(entries: body.entries, metrics: body.metrics, transcriptError: body.transcriptError))
@@ -175,16 +181,22 @@ public final class PersonalThread {
     }
   }
 
-  /// `message:<id>` or `job:<id>` of the person's message at `entry`.
+  /// What the person's message at `entry` answers or changes, in words.
   public func subject(of entry: Int, in session: String) -> String? {
-    guard let known = about[session], !known.isEmpty, let entries = stores[session]?.state.entries,
-      entries.indices.contains(entry)
+    let known = about[session] ?? [:], own = ownAbout[session] ?? [:]
+    guard !known.isEmpty || !own.isEmpty, let entries = stores[session]?.state.entries, entries.indices.contains(entry),
+      entries[entry].isFromPerson
     else { return nil }
     let place = entries[..<entry].count { $0.isFromPerson }
-    return entries[entry].isFromPerson ? known[place] : nil
+    return known[place] ?? own[place]
   }
 
-  /// The page opened: the first card that nobody saw gets the line above it.
+  /// `place` counts the person's messages of the session. Nil: the message there is about nothing.
+  func keep(subject: String?, at place: Int, in session: String) {
+    if ownAbout[session]?[place] != subject { ownAbout[session, default: [:]][place] = subject }
+  }
+
+  /// The page opened: the first card of `unread`, which are newest first, gets the line above it.
   public func open(unread: [String]) {
     guard !hasNews else { return }
     hasNews = true

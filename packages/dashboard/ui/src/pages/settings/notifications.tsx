@@ -2,12 +2,15 @@ import { type ReactElement, useId } from 'react';
 
 import { ButtonLink } from '../../components/arc-x/button-link/button-link';
 import { Placeholder } from '../../components/arc-x/placeholder/placeholder';
+import { Button } from '../../components/arc/button/button';
 import SegmentedControl, { type Segment } from '../../components/arc/segmented-control/segmented-control';
 import { Switch } from '../../components/arc/switch/switch';
 import {
   isNoticeSound,
   isTellWords,
+  openNoticeSettings,
   setNotificationSettings,
+  useNoticesBlocked,
   useNotificationSettings,
 } from '../../lib/notification-settings';
 import { isMacPlatform } from '../../lib/platform';
@@ -61,9 +64,27 @@ function NoticeSwitch(props: {
   );
 }
 
+/** The switches under it count only once the system allows the notifications. */
+function BlockedRow(): ReactElement {
+  const { mac, windows, note } = NOTIFICATIONS.blocked;
+  const { title, open } = isMacPlatform() ? mac : windows;
+  return (
+    <div className={styles.toggleRow}>
+      <div className={styles.toggleText}>
+        <span className={styles.toggleTitle}>{title}</span>
+        <p className={styles.groupDescription}>{note}</p>
+      </div>
+      <Button type="button" size="sm" variant="secondary" onClick={openNoticeSettings}>
+        {open}
+      </Button>
+    </div>
+  );
+}
+
 /** Settings, Notifications: what this computer tells the person, and where a phone's own switches are. */
 export function NotificationsTab(): ReactElement {
   const shown = useNotificationSettings();
+  const isBlocked = useNoticesBlocked();
   if (!webViewAvailable()) {
     return (
       <div className={styles.body}>
@@ -77,6 +98,7 @@ export function NotificationsTab(): ReactElement {
     <div className={styles.body}>
       <PageSection title={isMacPlatform() ? NOTIFICATIONS.here.mac : NOTIFICATIONS.here.other}>
         <div className={styles.group}>
+          {isBlocked ? <BlockedRow /> : null}
           <NoticeSwitch
             title={NOTIFICATIONS.needs}
             note={NOTIFICATIONS.needsNote}

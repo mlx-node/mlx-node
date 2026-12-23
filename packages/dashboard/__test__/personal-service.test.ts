@@ -44,7 +44,8 @@ it('says in its first card what it does with notes', async () => {
   const hello = async (learn: boolean): Promise<string> =>
     (await testService({ start: { learn } })).service.messages({}).messages[0]!.text;
   expect(await hello(true)).toContain('keep notes of what you tell me');
-  expect(await hello(true)).toContain('I work only while Portato runs.');
+  // Also read on a phone, which is not the computer that keeps the notes.
+  expect(await hello(true)).toContain('I work only while Portato runs. Your notes stay on your computer.');
   expect(await hello(false)).toContain('keep the notes you ask me for');
 });
 
@@ -413,7 +414,7 @@ describe('the state', () => {
     await test.runs.last.end({ value: told('A question.', { question: 'Which size?' }) });
     expect(service.today().needs.map((need) => [need.kind, need.detail, need.asks])).toEqual([
       ['message', 'Which size?', true],
-      ['message', 'Reminder for Tue, Dec 22 at 08:15.', false],
+      ['message', '', false],
       ['draft', 'Every 6 hours', undefined],
     ]);
     service.doneMessages(service.today().needs.flatMap((need) => need.messageId ?? []));
@@ -433,12 +434,12 @@ describe('the state', () => {
     await settle();
     await test.runs.last.end({ value: told('Two trains.', { question: 'Shall I look for tomorrow?' }) });
     const words = (): string[] => service.today().needs.map((need) => need.detail);
-    const tea = 'Reminder for Tue, Dec 22 at 08:15.';
-    expect(words()).toEqual(['Shall I look for tomorrow?', tea]);
+    // A reminder on time has only its title.
+    expect(words()).toEqual(['Shall I look for tomorrow?', '']);
     await test.at(at(9, 0, 1));
-    expect(words()).toEqual(['Yesterday: Shall I look for tomorrow?', tea]);
+    expect(words()).toEqual(['Yesterday: Shall I look for tomorrow?', '']);
     await test.at(at(9, 0, 3));
-    expect(words()).toEqual(['Tuesday: Shall I look for tomorrow?', tea]);
+    expect(words()).toEqual(['Tuesday: Shall I look for tomorrow?', '']);
   });
 
   it('counts a reminder that was read for seven days, and one that nobody has seen until it is read', async () => {

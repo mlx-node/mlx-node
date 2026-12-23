@@ -47,6 +47,9 @@ export async function settle(): Promise<void> {
   for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve));
 }
 
+/** The gate lets a run start on a model that is in memory. */
+export const FREE = { free: true, modelId: 'model-1', loads: false } satisfies RunGate;
+
 const NO_END: HostRunEnd = {
   sessionId: null,
   outcome: 'completed',
@@ -55,6 +58,7 @@ const NO_END: HostRunEnd = {
   cut: null,
   error: null,
   pages: [],
+  opened: [],
   tokens: 100,
 };
 
@@ -69,6 +73,8 @@ export class FakeRunHost implements RunHost {
   readonly runs: FakeRun[] = [];
   /** The next runs cannot start. */
   refuses = false;
+  /** The code of a start that failed. */
+  startError = 'agent';
 
   get last(): FakeRun {
     const run = this.runs.at(-1);
@@ -84,7 +90,7 @@ export class FakeRunHost implements RunHost {
         await settle();
       };
       this.runs.push({ input, sessionId, end });
-      if (sessionId === null) return void end({ outcome: 'not-started', error: 'agent' });
+      if (sessionId === null) return void end({ outcome: 'not-started', error: this.startError });
       input.signal.addEventListener('abort', () => void end({ outcome: 'cancelled' }));
       input.onSession(sessionId);
     });
@@ -177,7 +183,7 @@ export async function personalParts(
     checker: new FakeChecker(),
     notices: new FakeNotices(),
     settings: testSettings(settings),
-    gate: { now: { free: true, modelId: 'model-1' }, asked: [] },
+    gate: { now: FREE, asked: [] },
     isPaused: false,
     chores: [],
     ended: 0,

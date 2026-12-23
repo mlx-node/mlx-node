@@ -421,10 +421,11 @@ final class Bit: Sendable {
     _ = events.follow(await bench.channel.stream(.host))
     #expect(try await first.message("chat").scope == "host")
     let channel = bench.channel
-    let change = bench.start("POST", "/api/x", nil)
+    let read = bench.start("GET", "/api/x", nil)
     _ = try await first.message("call")
+    // A read does not hold the link.
     await channel.pause()
-    await #expect(throws: RemoteError.unknownOutcome) { try await change.value }
+    await #expect(throws: RemoteError.disconnected) { try await read.value }
     #expect(first.isClosed)
     await #expect(throws: RemoteError.disconnected) { try await channel.call("GET", "/api/x", nil) }
     #expect(!events.isOver)
@@ -435,6 +436,92 @@ final class Bit: Sendable {
     await channel.start()
     #expect(bench.dials.count == 2)
     for await _ in await channel.stream(.host) { Issue.record("an event after stop") }
+  }
+
+  /// A message that was sent as the phone went away: its answer still comes, and the computer sees that nobody reads.
+  @Test func pauseWaitsForAChange() async throws {
+    let link = FakeLink()
+    let bench = await Bench([.success(link)])
+    let events = Recorder<JSON>()
+    _ = events.follow(await bench.channel.stream(.host))
+    let stream = try await link.message("chat")
+    let channel = bench.channel
+    let read = bench.start("GET", "/api/x", nil)
+    _ = try await link.message("call")
+    let change = bench.start("POST", "/api/x", nil)
+    let call = try await link.message("call", 1)
+    let pause = Task { await channel.pause() }
+    #expect(try await link.message("unsubscribe").id == stream.id)
+    #expect(!link.isClosed)
+    link.say(["kind": "response", "id": call.id, "response": ["ok": true, "status": 200, "body": ["b": 2]]])
+    #expect(try await change.value == ["b": 2])
+    await pause.value
+    #expect(link.isClosed && !events.isOver)
+    await #expect(throws: RemoteError.disconnected) { try await read.value }
+  }
+
+  /// The phone goes away while the message with a large file is still being written.
+  @Test func pauseWaitsForAChangeThatIsNotWritten() async throws {
+    let link = FakeLink()
+    let bench = await Bench([.success(link)])
+    try await online(bench)
+    let channel = bench.channel
+    let change = bench.start("POST", "/api/x", ["file": .string(String(repeating: "\"", count: 20_000_000))])
+    try await Task.sleep(for: .milliseconds(20))
+    let pause = Task { await channel.pause() }
+    let call = try await link.message("call")
+    link.say(["kind": "response", "id": call.id, "response": ["ok": true, "status": 200, "body": ["b": 2]]])
+    #expect(try await change.value == ["b": 2])
+    await pause.value
+    #expect(link.isClosed)
+  }
+
+  @Test func pauseDoesNotWaitForLong() async throws {
+    let link = FakeLink()
+    let bench = await Bench([.success(link)])
+    try await online(bench)
+    let channel = bench.channel
+    let change = bench.start("POST", "/api/x", nil)
+    _ = try await link.message("call")
+    let pause = Task { await channel.pause() }
+    try await bench.clock.pass(ControlChannel.pauseLimit)
+    await pause.value
+    await #expect(throws: RemoteError.unknownOutcome) { try await change.value }
+    #expect(link.isClosed)
+  }
+
+  @Test func theAppComesBackWhileAPauseWaits() async throws {
+    let link = FakeLink()
+    let bench = await Bench([.success(link)])
+    let events = Recorder<JSON>()
+    _ = events.follow(await bench.channel.stream(.host))
+    let old = try await link.message("chat")
+    let channel = bench.channel
+    let change = bench.start("POST", "/api/x", nil)
+    let call = try await link.message("call")
+    let pause = Task { await channel.pause() }
+    _ = try await link.message("unsubscribe")
+    // One that opens now waits for the app too.
+    let other = Recorder<JSON>()
+    _ = other.follow(await channel.stream(.images))
+    #expect(!link.sent.contains { $0.kind.string == "images" })
+    await channel.start()
+    await pause.value
+    #expect(!link.isClosed && bench.dials.count == 1)
+    let new = try await link.message("chat", 1)
+    let images = try await link.message("images")
+    #expect(new.id != old.id)
+    link.say(["kind": "chat", "id": old.id, "event": ["n": 1]])
+    link.say(["kind": "chat", "id": new.id, "event": ["n": 2]])
+    link.say(["kind": "images", "id": images.id, "event": ["n": 3]])
+    try await eventually("the events") { events.values == [["n": 2]] && other.values == [["n": 3]] }
+    // The lists are read again, because their events were missed.
+    try await eventually("the states") { bench.states.values.suffix(2) == [.connecting, .online(.direct)] }
+    #expect(bench.states.values.count(where: \.isOnline) == 2)
+    link.say(["kind": "response", "id": call.id, "response": ["ok": true, "status": 200, "body": ["b": 2]]])
+    #expect(try await change.value == ["b": 2])
+    await channel.pause()
+    #expect(link.isClosed)
   }
 
   @Test func pauseDuringADial() async throws {

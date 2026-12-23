@@ -25,7 +25,11 @@ struct RootView: View {
       switch phase {
       case .background:
         wasInBackground = true
-        Task { await portato.enterBackground() }
+        let time = BackgroundTime()
+        Task {
+          await portato.enterBackground()
+          time.end()
+        }
       case .active where wasInBackground:
         wasInBackground = false
         Task { await portato.enterForeground() }
@@ -61,5 +65,19 @@ struct RootView: View {
 
   private func openDemo() {
     portato.openDemo(picture: UIImage(named: "Mascot")?.jpegData(compressionQuality: 0.8) ?? Data())
+  }
+}
+
+/// Keeps the app running after it left the screen, until ``end()`` or until iOS takes the time back: a message that was
+/// just sent waits for its answer.
+private final class BackgroundTime {
+  private var id = UIBackgroundTaskIdentifier.invalid
+
+  init() { id = UIApplication.shared.beginBackgroundTask { [weak self] in self?.end() } }
+
+  func end() {
+    guard id != .invalid else { return }
+    UIApplication.shared.endBackgroundTask(id)
+    id = .invalid
   }
 }

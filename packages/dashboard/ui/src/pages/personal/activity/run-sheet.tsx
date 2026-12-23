@@ -13,7 +13,7 @@ import type { RunDetail } from '../../../lib/personal/api';
 import { useRun } from '../../../lib/personal/lists';
 import { usePersonal } from '../../../lib/personal/state';
 import { useTimes } from '../../../lib/personal/times';
-import type { PersonalRun, RunText } from '../../../lib/personal/types';
+import type { PersonalMessage, PersonalRun, RunText } from '../../../lib/personal/types';
 import { shownEntry, wallOf } from '../../../lib/personal/wall-time';
 import { LoadProblem } from '../live-list';
 import { ACTIVITY } from './activity-strings';
@@ -38,7 +38,7 @@ function factsOf(run: PersonalRun): string {
   return facts.join(' · ');
 }
 
-/** What it wrote and told in no message: it was kept for the brief, or for this page alone. */
+/** What it wrote: the words of its message, or those that it kept for the brief or for this page alone. */
 function Wrote({ message, report, question }: RunText): ReactElement {
   return (
     <section className="grid min-w-0 gap-2" aria-label={WORDS.wrote}>
@@ -50,9 +50,22 @@ function Wrote({ message, report, question }: RunText): ReactElement {
   );
 }
 
-function Steps({ run, output, entries }: Pick<RunDetail, 'run' | 'output' | 'entries'>): ReactElement {
+/** What the run told in its message. A reminder has the words of the user, and why a run failed stands above. */
+function toldWords({ kind, result }: PersonalRun, told: PersonalMessage | null): RunText | null {
+  if (told === null || result !== 'told' || kind === 'reminder') return null;
+  const { text, points, report, question } = told;
+  // The text of a brief only counts its points.
+  return {
+    message: points.length === 0 ? text : points.map((point) => `- ${point.text}`).join('\n'),
+    report,
+    question,
+  };
+}
+
+function Steps({ run, message, output, entries }: RunDetail): ReactElement {
   const { zone } = useTimes();
   const facts = factsOf(run);
+  const wrote = output ?? toldWords(run, message);
   const shown = useMemo(() => {
     const wall = wallOf(zone);
     return entries.map((entry) => shownEntry(entry, wall));
@@ -63,7 +76,7 @@ function Steps({ run, output, entries }: Pick<RunDetail, 'run' | 'output' | 'ent
         {run.why === '' ? null : <p className="text-body">{run.why}</p>}
         {facts === '' ? null : <p className="text-caption text-secondary tabular-nums">{facts}</p>}
       </div>
-      {output === null ? null : <Wrote {...output} />}
+      {wrote === null ? null : <Wrote {...wrote} />}
       <SourceCards sources={run.sources} />
       {entries.length === 0 ? (
         <p className="text-body text-secondary">{run.endedAt === null ? WORDS.notYet : WORDS.none}</p>
@@ -76,6 +89,7 @@ function Steps({ run, output, entries }: Pick<RunDetail, 'run' | 'output' | 'ent
             model={run.model}
             links={NO_LINKS}
             promptLabel={WORDS.prompt}
+            isPersonal
           />
         </div>
       )}

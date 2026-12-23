@@ -34,7 +34,10 @@ export function statusOf(state: Shown, times: TimeWords): AgentStatusLine | null
   // Also in a pause: only what the user asked for waits then, and Resume does not start it.
   if (waiting !== null) {
     const why = PERSONAL.waiting[waiting.why];
-    return { state: 'waiting', text: waiting.count > 1 ? fill(WORDS.waiting, { why, n: waiting.count }) : why };
+    if (waiting.count <= 1) return { state: 'waiting', text: why };
+    // A reason of whole sentences goes on with the number.
+    const words = why.endsWith('.') ? why.slice(0, -1) : why;
+    return { state: 'waiting', text: fill(WORDS.waiting, { why: words, n: waiting.count }) };
   }
   if (state.isPaused) {
     const until = state.pausedUntil;

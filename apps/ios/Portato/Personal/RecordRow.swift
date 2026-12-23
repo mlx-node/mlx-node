@@ -17,7 +17,14 @@ struct RecordRow: View {
         line(proposal(job))
       }
     } else if let head = call.head, let words = words(head) {
-      line(words)
+      if call.isNewest, store.job(head.reminder)?.state == .on {
+        VStack(alignment: .leading, spacing: 10) {
+          line(words)
+          SilentLine(session: actions.session).padding(.horizontal, 12)
+        }
+      } else {
+        line(words)
+      }
     }
   }
 
@@ -25,6 +32,8 @@ struct RecordRow: View {
     var icon: String
     var text: String
     var detail = ""
+    /// The job did its work and is over.
+    var isDone = false
     /// The change that Undo takes back.
     var change: Int?
     /// The proposal that the person can still turn on.
@@ -73,7 +82,13 @@ struct RecordRow: View {
     HStack(alignment: .firstTextBaseline, spacing: 10) {
       ToolMark(icon: .symbol(line.icon))
       VStack(alignment: .leading, spacing: 2) {
-        Text(line.text).font(.ui(.subheadline, .medium))
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          if line.isDone {
+            Image(systemName: "checkmark").font(.ui(.footnote, .medium)).foregroundStyle(Theme.success)
+              .accessibilityHidden(true)
+          }
+          Text(line.text).font(.ui(.subheadline, .medium))
+        }
         if !line.detail.isEmpty { Text(line.detail).font(.ui(.subheadline)).foregroundStyle(Theme.secondary) }
       }
       .multilineTextAlignment(.leading)
@@ -98,18 +113,18 @@ struct RecordRow: View {
     case .draftMonitor: icon = "eye"
     default: icon = "repeat"
     }
-    let text: String
+    let text: String, isDone = job?.didItsWork == true
     switch job?.state {
     case nil: text = store.jobs == nil ? "Proposed" : "It has ended"
     // A newer card of it has the buttons.
     case .draft: text = "Changed below"
     case .on: text = job?.proposal == nil ? "It is on" : "Changed below"
     case .paused: text = job?.proposal == nil ? "It is paused" : "Changed below"
-    case .ended: text = job?.wasNeverOn == true ? "Not turned on" : "It has ended"
+    case .ended: text = isDone ? "Done" : job?.wasNeverOn == true ? "Not turned on" : "It has ended"
     }
     // Once its time has passed the row opens the job, where Change gives it a new one.
     let refused = job.flatMap { $0.wasNeverOn && !$0.hasPassed() ? $0 : nil }
-    return Line(icon: icon, text: text, detail: title, refused: refused, job: job?.id)
+    return Line(icon: icon, text: text, detail: title, isDone: isDone, refused: refused, job: job?.id)
   }
 
   private func words(_ head: PersonalHead) -> Line? {

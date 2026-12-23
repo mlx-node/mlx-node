@@ -144,6 +144,8 @@ function runInput(more: Partial<HostRunInput> = {}): HostRunInput {
     thinking: 'low',
     signal: new AbortController().signal,
     onSession: () => {},
+    onPrompt: () => {},
+    onText: () => {},
     onStep: () => {},
     ...more,
   };

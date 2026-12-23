@@ -88,10 +88,12 @@ struct PushNoticeTests {
     #expect(cleared.categoryIdentifier == "clear")
   }
 
-  private func told(_ subject: String, op: String = "show") throws -> UNNotificationContent {
+  private func told(
+    _ subject: String, op: String = "show", title: String = "Reminder", body: String = "Call the school"
+  ) throws -> UNNotificationContent {
     let words: JSON = [
       "v": 1, "op": .string(op), "id": "i", "subject": .string(subject), "kind": "tell", "mode": nil, "needsPerson": true,
-      "title": "Reminder", "body": "Call the school", "host": "Studio", "at": 1,
+      "title": .string(title), "body": .string(body), "host": "Studio", "at": 1,
     ]
     return PushNotice.fill(pushed(try seal(words, key)), keys: [key])
   }
@@ -108,6 +110,9 @@ struct PushNoticeTests {
     let many = try #require(PushNotice(held.userInfo, category: held.categoryIdentifier, keys: []))
     #expect(many.messageId == nil && many.isPersonal)
     #expect(try told("tell:m_7", op: "clear").categoryIdentifier == "clear")
+    // A reminder on time has only its title.
+    let reminder = try told("tell:m_7", title: "Call the school", body: "")
+    #expect(reminder.title == "Call the school" && reminder.body == "Reminder")
   }
 
   /// The id goes into the path of a route.

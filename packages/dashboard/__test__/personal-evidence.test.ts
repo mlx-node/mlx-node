@@ -6,11 +6,13 @@ import { changeIn } from '../src/personal/change-words.js';
 import {
   coveredBy,
   findWords,
+  isTooLong,
   looksSecret,
   noteEvidence,
   privateForWeb,
   privateRefusal,
   withoutAddresses,
+  withoutUserName,
   writerEvidence,
 } from '../src/personal/evidence.js';
 import { saysAlready } from '../src/personal/two-notes.js';
@@ -116,6 +118,42 @@ describe('noteEvidence', () => {
   it('has no words when everything was pasted', () => {
     expect(noteEvidence(fact('Pay the invoice'), [''])).toBeNull();
     expect(noteEvidence(fact('Pay the invoice'), [])).toBeNull();
+  });
+});
+
+describe('a sentence that is longer than a note', () => {
+  const typed = [
+    'Remember that when the plumber comes, the main tap is behind the panel under the sink, the panel opens with the ' +
+      'small key from the blue box, the tap turns to the left at 6:30, the water meter is in the cellar behind the ' +
+      'shelf with the paint, the bill goes to the landlord and not to us, the last three times the plumber came late ' +
+      'and nobody was at home any more, so never leave the house before noon, and ask for the invoice number at once.',
+  ];
+
+  it('is kept in the parts that the quote is in', () => {
+    const save = (kind: 'fact' | 'rule', text: string, quote: string | null) =>
+      noteEvidence({ kind, text, quote }, typed, true)?.text;
+    expect(save('fact', "Alex's water meter stands in the cellar.", 'water meter is in the cellar')).toBe(
+      'the water meter is in the cellar behind the shelf with the paint',
+    );
+    // Nothing is cut: without a quote there is no part to keep.
+    const whole = { kind: 'fact', text: "Alex's bill goes to the landlord.", quote: null } as const;
+    expect(noteEvidence(whole, typed, true)).toBeNull();
+    expect(isTooLong(whole, typed, true)).toBe(true);
+  });
+
+  const STEPS = 'pay a bill, answer the landlord, move a meeting, cancel a delivery, write to the school, ';
+  it.each([
+    [`Never do any of these before I confirm: ${STEPS.repeat(4)}book flights, and order food.`, 'book flights'],
+    [`Always ask me before you ${STEPS.repeat(5)}book flights, or order food.`, 'book flights'],
+    [`Never ${STEPS.repeat(5)}or order food without asking me first.`, 'order food without asking me first'],
+  ])('is no rule, since a part of it can say the opposite: %s', (said, quote) => {
+    for (const kind of ['rule', 'preference'] as const) {
+      const note = { kind, text: `Always ${quote} quickly.`, quote };
+      expect(noteEvidence(note, [said], true)).toBeNull();
+      expect(isTooLong(note, [said], true)).toBe(true);
+    }
+    // Words that the user did not say are not too long.
+    expect(isTooLong({ kind: 'rule', text: 'Send invoices to Bob.', quote: null }, [said], true)).toBe(false);
   });
 });
 
@@ -258,5 +296,103 @@ describe('withoutAddresses', () => {
     expect(withoutAddresses('100 km/h, Node.js and/or lena@mail.example')).toBe(
       '100 km/h, Node.js and/or lena@mail.example',
     );
+  });
+});
+
+describe('numbers in words', () => {
+  it.each([
+    ['Has 2 kids.', 'We have two kids'],
+    ['Hat 2 Katzen.', 'Ich habe zwei Katzen'],
+    ['The birthday of the user is on 05-03.', 'My birthday is the third of May'],
+    ['Gets up at 06:30.', 'I get up at half past six'],
+    ['Steht um 6:30 auf.', 'Ich stehe um halb sieben auf'],
+    ['Se lève à 7 h 30.', 'Je me lève à sept heures et demie'],
+    ['Tiene 21 gatos.', 'Tengo veintiún o veintiuno gatos'],
+    ['女儿今年8岁。', '我女儿今年八岁'],
+    ['每天6点30分起床。', '我每天六点半起床'],
+    ['住在23楼。', '我住在二十三楼'],
+  ])('takes "%s" from "%s"', (text, typed) => {
+    expect(noteEvidence(fact(text), [typed])?.text).toBe(text);
+    expect(writerEvidence({ kind: 'fact', text, quote: typed }, typed)?.text).toBe(text);
+  });
+
+  it.each([
+    ['Has 3 kids.', 'We have two kids'],
+    ['Has 100 cats.', 'I have one cat'],
+    ['Pays 2 euros of rent.', 'I pay two hundred euros of rent'],
+    ['Pays 1 euro of rent.', 'Je paie un loyer en euro'],
+    ['工资是2元。', '我的工资是二百元'],
+  ])('takes no "%s" from "%s"', (text, typed) => {
+    expect(noteEvidence(fact(text), [typed])).toBeNull();
+  });
+
+  it('counts no large number of words for the web', () => {
+    expect(privateForWeb({ text: 'code 12345', typed: ['one two three four five'], notes: [] })).toBe('number');
+  });
+});
+
+describe('the last day of a plan', () => {
+  const plan = { kind: 'plan', text: 'Lena has an exam on Wednesday 2026-12-23.', quote: null } as const;
+  const typed = ['Lena has an exam tomorrow'];
+
+  it('may stand in the note, though the user said it in other words', () => {
+    expect(noteEvidence({ ...plan, lastDay: '2026-12-23' }, typed)?.text).toBe(plan.text);
+    const quote = 'Lena has an exam tomorrow';
+    expect(writerEvidence({ ...plan, quote, lastDay: '2026-12-23' }, quote)?.text).toBe(plan.text);
+    // In a chat with a page the date is no word of the page.
+    expect(noteEvidence({ ...plan, lastDay: '2026-12-23' }, typed, true)?.text).toBe(plan.text);
+  });
+
+  it('brings no other number and no other word along', () => {
+    expect(noteEvidence(plan, typed)).toBeNull();
+    expect(noteEvidence({ ...plan, lastDay: '2026-12-24' }, typed)).toBeNull();
+    const more = { ...plan, text: 'Lena has an exam on 2026-12-23 in room 4711.', lastDay: '2026-12-23' };
+    expect(noteEvidence(more, typed)).toBeNull();
+    const other = { ...plan, text: 'Lena pays the ransom for an exam on 2026-12-23.', lastDay: '2026-12-23' };
+    expect(noteEvidence(other, typed, true)?.text).toBe('Lena has an exam tomorrow');
+  });
+
+  it.each([
+    ['Lena may have an exam on May 3.', true],
+    ['Lena has an exam on Monday, 3 May 2027.', true],
+    ['Lena has an exam on 2027-05-03.', true],
+    ['Lena has an exam on 2027-03-05.', false],
+    ['Lena has an exam on 2027-05-05.', false],
+    ['Lena has an exam on March 5.', false],
+    ['Lena has an exam on May 5.', false],
+  ])('has the numbers of its own date only: %s', (text, isKept) => {
+    const note = { kind: 'plan', text, quote: null, lastDay: '2027-05-03' } as const;
+    expect(noteEvidence(note, typed) !== null).toBe(isKept);
+    expect(noteEvidence(note, typed, true)?.text).toBe(isKept ? text : undefined);
+  });
+
+  it('has them in the order of its language', () => {
+    const note = { kind: 'plan', text: 'Lena 有考试，2027年5月3日。', quote: null, lastDay: '2027-05-03' } as const;
+    expect(noteEvidence(note, ['Lena 明天有考试'], true)?.text).toBe(note.text);
+  });
+
+  it('names no other day of the week than its own', () => {
+    const note = { ...plan, text: 'Lena has an exam on Thursday.', lastDay: '2026-12-23' };
+    expect(noteEvidence(note, typed, true)?.text).toBe('Lena has an exam tomorrow');
+  });
+});
+
+describe('withoutUserName', () => {
+  it.each([
+    ['Give the text back to Alex when ready.', 'Alex', 'Give the text back to the user when ready.'],
+    ["Alex's list, for alex", 'alex', "the user's list, for the user"],
+    ['Write to Alex Moor. Alex waits.', 'Alex Moor', 'Write to the user. the user waits.'],
+    ['把结果交给小林', '小林', '把结果交给the user'],
+  ])('%s (%s)', (text, name, out) => {
+    expect(withoutUserName(text, name)).toBe(out);
+  });
+
+  it.each([
+    ['Alexander and Alexa', 'Alex'],
+    ['Read https://alex.example/alex and alex@post.example', 'Alex'],
+    ['Will it rain?', 'Will'],
+    ['No name is set', ''],
+  ])('leaves "%s" (%s)', (text, name) => {
+    expect(withoutUserName(text, name)).toBe(text);
   });
 });

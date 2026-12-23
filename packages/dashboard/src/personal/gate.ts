@@ -76,7 +76,7 @@ export function judge(input: GateInput): Verdict {
   if (told === null) return failed(input);
   const ends = told.stop && input.stopWhen.trim() !== '';
   const decision = { why: whyOf(told), fails: 0, pauses: false, ends };
-  const text = ends ? `${messageText(told)}\n\n${ENDED}` : messageText(told);
+  const text = ends ? endedText(told) : messageText(told);
   const quiet = {
     ...decision,
     to: 'message',
@@ -118,7 +118,7 @@ function asked(input: GateInput, told: RunOutput): Verdict {
   return {
     to: 'message',
     kind: input.kind,
-    text: ends ? `${messageText(told)}\n\n${ENDED}` : messageText(told),
+    text: ends ? endedText(told) : messageText(told),
     failed: false,
     notifyAt: input.now,
     counts: false,
@@ -177,7 +177,12 @@ function whyOf(told: RunOutput): string {
   );
 }
 
+function endedText(told: RunOutput): string {
+  return [messageText(told), ENDED].filter((part) => part !== '').join('\n\n');
+}
+
 function messageText(told: RunOutput): string {
+  if (told.message === '' && told.question !== null) return '';
   return (
     told.message || (told.reason === '' ? 'There is nothing new.' : `There is nothing new. ${sentence(told.reason)}`)
   );

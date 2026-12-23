@@ -4,9 +4,11 @@ import SwiftUI
 /// Everything that a job does, in full: what the person turns on with a button must be on the screen.
 struct PlanFacts: View {
   let input: JobInput
-  /// The plan in words, from the computer.
+  /// The plan in words: ``PersonalTimes/when(_:)``.
   let when: String
   let isBriefOff: Bool
+  /// False where the title stands above it already.
+  var hasTitle = true
   /// The values before a change. Only what differs shows.
   var old: (input: JobInput, when: String)?
 
@@ -63,7 +65,8 @@ struct PlanFacts: View {
   }
 
   private func facts(_ input: JobInput, _ when: String) -> [Fact] {
-    var facts = [Fact(name: "Title", text: PlainText.words(input.title)), Fact(name: "When", text: PlainText.words(when))]
+    var facts = [Fact(name: "When", text: PlainText.words(when))]
+    if hasTitle { facts.insert(Fact(name: "Title", text: PlainText.words(input.title)), at: 0) }
     if let target = input.target {
       let words = PersonalWords.target(target)
       facts.append(Fact(name: words.name, text: words.text, isCode: true))
@@ -86,13 +89,18 @@ struct PlanFacts: View {
   }
 }
 
-/// The next three times of a plan, asked from the computer, because it has the clock and the rules.
+/// The next three times of a plan that repeats, asked from the computer, because it has the clock and the rules. Also
+/// why a plan cannot work.
 struct NextTimes: View {
   let input: JobInput
   /// The stored job of the plan; nil for a new one.
   let job: String?
   let store: PersonalStore
   let isOnline: Bool
+  /// Its one time is over. The answer of before is old then.
+  var isPast = false
+  /// Above it, but only while it says something.
+  let gap: CGFloat
   @State private var preview: Preview?
 
   private struct Preview {
@@ -105,27 +113,31 @@ struct NextTimes: View {
   private struct Ask: Equatable {
     var input: JobInput
     var isOnline: Bool
+    var isPast: Bool
   }
 
+  /// What comes once has its time in the plan already.
+  private var next: [Date] { if case .once = input.plan { [] } else { preview?.next ?? [] } }
+
   var body: some View {
+    let next = next, problem = preview?.problem
     VStack(alignment: .leading, spacing: 8) {
-      if let preview {
-        if !preview.next.isEmpty {
-          let times = store.times()
-          VStack(alignment: .leading, spacing: 2) {
-            Text("Next times").font(.ui(.caption, .medium)).foregroundStyle(Theme.secondary)
-            ForEach(Array(preview.next.enumerated()), id: \.offset) { _, date in
-              Text(PersonalWords.line(times.planned(date))).font(.ui(.subheadline)).monospacedDigit()
-                .fixedSize(horizontal: false, vertical: true)
-            }
+      if !next.isEmpty {
+        let times = store.times()
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Next times").font(.ui(.caption, .medium)).foregroundStyle(Theme.secondary)
+          ForEach(Array(next.enumerated()), id: \.offset) { _, date in
+            Text(PersonalWords.line(times.planned(date))).font(.ui(.subheadline)).monospacedDigit()
+              .fixedSize(horizontal: false, vertical: true)
           }
-          .accessibilityElement(children: .combine)
         }
-        if let problem = preview.problem { ProblemLine(text: PlainText.words(problem), tone: .warning) }
+        .accessibilityElement(children: .combine)
       }
+      if let problem { ProblemLine(text: PlainText.words(problem), tone: .warning) }
     }
+    .padding(.top, next.isEmpty && problem == nil ? 0 : gap)
     .opacity(preview?.input == input ? 1 : 0.5)
-    .task(id: Ask(input: input, isOnline: isOnline)) {
+    .task(id: Ask(input: input, isOnline: isOnline, isPast: isPast)) {
       guard isOnline else { return }
       // Typing and turning a wheel change the plan many times.
       if preview != nil { try? await Task.sleep(for: .milliseconds(400)) }

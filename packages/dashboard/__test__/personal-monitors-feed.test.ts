@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
+import { MAX_RESPONSE_BYTES } from '../src/chat/web/http.js';
 import { entryText, feedOfPage, MAX_ENTRIES, readFeed } from '../src/personal/monitor/feed-reader.js';
 import { DATA_CHARS } from '../src/personal/monitor/text.js';
 import type { MonitorTarget } from '../src/personal/types.js';
@@ -232,6 +233,44 @@ describe('a look at a feed', () => {
       ['/', undefined],
       ['/feed', '"1"'],
     ]);
+  });
+
+  it('reads the first part of a feed that is too big, and takes no entry at its cut end for a new one', async () => {
+    const checker = checkerOf(clock, site);
+    // The id comes last, so the cut takes it away.
+    const episode = (n: number, length = 30_000): string =>
+      `<item><title>Post ${n}</title><link>https://blog.example.com/${n}</link>
+       <description>${'x'.repeat(length)}</description><guid>g${n}</guid></item>`;
+    const old = Array.from({ length: 69 }, (_, i) => episode(500 - i));
+    expect(rss(old.join('')).length).toBeLessThan(MAX_RESPONSE_BYTES);
+    serve(rss(old.join('')));
+    const first = as('first', await checker.look(target(), null, signal()));
+    // One more, and the feed is over the limit.
+    serve(rss([episode(501), ...old].join('')));
+    const { news, seen } = as('news', await checker.look(target(), first.seen, signal()));
+    expect(news.summary).toBe('One new entry: “Post 501”.');
+    expect((await checker.look(target(), seen, signal())).type).toBe('same');
+
+    // A feed that was cut at the first look: later more of its old entries fit in.
+    const long = [...old, ...Array.from({ length: 20 }, (_, i) => episode(431 - i))];
+    serve(rss(long.join('')));
+    const cut = as('first', await checker.look(target(), null, signal()));
+    serve(rss([episode(500, 100), episode(499, 100), episode(498, 100), ...long.slice(3)].join('')));
+    const same = as('same', await checker.look(target(), cut.seen, signal()));
+    serve(rss([item(501), ...long].join('')));
+    expect(as('news', await checker.look(target(), same.seen, signal())).news.summary).toBe(
+      'One new entry: “Post 501”.',
+    );
+  });
+
+  it('says that a JSON feed is too big, because a part of it is no JSON', async () => {
+    const checker = checkerOf(clock, site);
+    const items = [{ id: 1, content_text: 'x'.repeat(MAX_RESPONSE_BYTES) }];
+    site.set('/feed', {
+      type: 'application/feed+json',
+      body: JSON.stringify({ version: 'https://jsonfeed.org/version/1.1', items }),
+    });
+    expect(await checker.look(target(), null, signal())).toMatchObject({ type: 'failed', code: 'too-big' });
   });
 
   it('says so when there is no feed', async () => {

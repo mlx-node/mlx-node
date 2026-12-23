@@ -6,10 +6,11 @@
 
 import type { DayClock } from './day-words.js';
 import { BRIEF_POINTS, POINT_CHARS, shownLine, type BriefOutput } from './output.js';
-import { nextTime } from './plan.js';
+import { DAY_MINUTES, nextTime } from './plan.js';
 import type { NewMessage, PersonalStore } from './ports.js';
-import type { MessagePoint, PersonalSettings, PersonalSource, Plan } from './types.js';
-import { addDays, dateIn, endOfDay, isClock, localOf, momentLabel } from './zone-time.js';
+import { hasRelativeDay } from './said-time.js';
+import type { MessagePoint, PersonalNote, PersonalSettings, PersonalSource, Plan } from './types.js';
+import { addDays, dateIn, endOfDay, isClock, localOf, momentLabel, partsOf, shortDay } from './zone-time.js';
 
 const LINES_MAX = 40;
 const DAY_MS = 86_400_000;
@@ -60,7 +61,7 @@ export function collectBrief(store: PersonalStore, clock: DayClock): BriefLine[]
   const lines = [
     ...messages,
     ...remindersOf(store, clock, today),
-    ...plansUntil(store, now, endOfDay(addDays(today, 2), zone)),
+    ...plansUntil(store, clock, endOfDay(addDays(today, 2), zone)),
     ...pausedJobs(store),
     ...kept.filter((item) => !messages.some((message) => message.itemId === item.itemId)),
   ];
@@ -109,19 +110,28 @@ function remindersOf(store: PersonalStore, { now, zone }: DayClock, day: string)
   const until = endOfDay(day, zone);
   return store
     .jobs({ kinds: ['reminder'], states: ['on'] })
-    .filter((job) => job.plan.type !== 'every' && job.nextAt !== null && job.nextAt > now && job.nextAt <= until)
+    .filter(({ plan }) => plan.type !== 'every' || plan.minutes >= DAY_MINUTES)
+    .filter((job) => job.nextAt !== null && job.nextAt > now && job.nextAt <= until)
     .sort((a, b) => a.nextAt! - b.nextAt!)
     .map((job) =>
       line(`${localOf(job.nextAt!, zone).time} ${job.title}`, { actBy: job.nextAt, jobId: job.id, hasTime: true }),
     );
 }
 
-function plansUntil(store: PersonalStore, now: number, until: number): BriefLine[] {
+function plansUntil(store: PersonalStore, clock: DayClock, until: number): BriefLine[] {
+  const { now } = clock;
   return store
     .notes({ kind: 'plan' })
     .filter((note) => note.expiresAt !== null && note.expiresAt > now && note.expiresAt <= until)
     .sort((a, b) => a.expiresAt! - b.expiresAt!)
-    .map((note) => line(note.text, { actBy: note.expiresAt }));
+    .map((note) => line(planText(note, clock), { actBy: note.expiresAt }));
+}
+
+/** A "tomorrow" of another day comes with the day it was said, so it stays true. */
+function planText({ text, updatedAt }: PersonalNote, { now, zone }: DayClock): string {
+  const [said, today] = [dateIn(updatedAt, zone), dateIn(now, zone)];
+  if (said === today || !hasRelativeDay(text)) return text;
+  return `Said on ${shortDay(said, partsOf(today).year)}: ${text}`;
 }
 
 function pausedJobs(store: PersonalStore): BriefLine[] {

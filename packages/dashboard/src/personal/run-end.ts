@@ -28,6 +28,9 @@ export interface RunUse {
   byHand?: boolean;
 }
 
+/** Later than this a run is late: the computer was off or asleep, or the job was paused. */
+export const LATE_MS = 2 * 60_000;
+
 /** The planned time in a run's slot; null for a run that no plan started. */
 export function plannedAt(slot: string): number | null {
   const match = /^at:(\d{1,16})$/.exec(slot);
@@ -215,7 +218,7 @@ export class RunEnds {
     this.deps.store.setMeta(DROPPED_KEY, null);
   }
 
-  /** A reminder tells its title. Late, it says for when it was. */
+  /** A reminder tells its title, and nothing more when it is on time. */
   remind(run: PersonalRun): void {
     const { store } = this.deps;
     const job = run.jobId === null ? null : store.job(run.jobId);
@@ -223,7 +226,7 @@ export class RunEnds {
     const { now, zone } = this.clock();
     const planned = plannedAt(store.runInput(run.id)?.slot ?? '');
     const message: NewMessage = {
-      ...plainMessage('reminder', job.title, reminderText(run, planned, now, zone)),
+      ...plainMessage('reminder', job.title, reminderText(planned, now, zone)),
       jobId: job.id,
       runId: run.id,
       notifyAt: now,
@@ -370,10 +373,10 @@ export function plainMessage(kind: NewMessage['kind'], title: string, text: stri
   };
 }
 
-function reminderText(run: PersonalRun, planned: number | null, now: number, zone: string): string {
+/** The title says what to do and the card has the time, so only another time is worth words. `planned`: null by hand. */
+export function reminderText(planned: number | null, now: number, zone: string): string {
   if (planned === null) return 'You asked for this reminder.';
-  const when = storedMoment(planned, now, zone);
-  return run.cause === 'late' ? `It was for ${when}. It comes late.` : `Reminder for ${when}.`;
+  return now - planned > LATE_MS ? `It was for ${storedMoment(planned, now, zone)}. It comes late.` : '';
 }
 
 function dropLines(store: PersonalStore, lines: readonly BriefLine[]): void {

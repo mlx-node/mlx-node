@@ -44,11 +44,15 @@ const PASTED_MAX = 3;
 const PASTED_CHARS = 60;
 const CHANGES_MAX = 8;
 const CHANGE_CHARS = 160;
+const CARDS_MAX = 8;
 
 export type AboutJob = Pick<
   JobRow,
   'id' | 'kind' | 'title' | 'task' | 'tellWhen' | 'stopWhen' | 'reads' | 'target' | 'plan' | 'state'
 >;
+
+/** A job of the agent, as the user left it. */
+type CardNews = Pick<JobRow, 'id' | 'kind' | 'title' | 'state'>;
 
 /** What the message is about: `message:<id>` with the job it came from, or `job:<id>`. */
 export type About =
@@ -89,6 +93,8 @@ export interface NowInput {
    * notes may not go to this engine.
    */
   noteChanges: { changes: readonly NoteChange[]; notes: readonly PersonalNote[] } | null;
+  /** What {@link answeredCards} finds since the user's last message. */
+  cards?: readonly CardNews[];
   about: About | null;
   /** Told since the user's last message, in any order. */
   told: readonly PersonalMessage[];
@@ -144,6 +150,7 @@ function nowPart(input: NowInput): Pick<NowBlock, 'text' | 'addresses' | 'messag
     const changed = changedNotes(input.noteChanges.changes, input.noteChanges.notes);
     if (changed.length > 0) lines.push(`Notes changed since the user's last message: ${changed.join('; ')}`);
   }
+  if (input.cards !== undefined && input.cards.length > 0) lines.push(cardsLine(input.cards));
   if (input.setNothing) lines.push('Your last answer set nothing.');
   if (input.about !== null) lines.push(...aboutLines(input.about, input, addresses));
   const shown = messages.slice(-TOLD_MAX);
@@ -196,6 +203,34 @@ function changedNotes(changes: readonly NoteChange[], notes: readonly PersonalNo
     else if (change.by !== 'agent' || change.undone) out.push(`+ ${note.id} "${oneLine(note.text, CHANGE_CHARS)}"`);
   }
   return out.slice(0, CHANGES_MAX);
+}
+
+/**
+ * The jobs of the agent that the user turned on, paused or did not want after `since`, the newest first. The agent hears
+ * of a press nowhere else, and would say that its card still waits. What it changed itself can be here too: the store
+ * does not know who did it, and the line says how things are.
+ */
+export function answeredCards(jobs: readonly JobRow[], since: number): JobRow[] {
+  return jobs
+    .filter(({ by, createdAt, updatedAt }) => by === 'agent' && updatedAt >= since && updatedAt > createdAt)
+    .filter(({ state, neverOn }) => state === 'on' || state === 'paused' || neverOn)
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, CARDS_MAX);
+}
+
+const CARD_WORDS: Readonly<Record<JobRow['state'], string>> = {
+  on: 'is on now',
+  paused: 'is paused now',
+  draft: 'waits on its card',
+  ended: 'is off, the user said no to its card',
+};
+
+/** `Jobs changed since the user's last message: j_3, routine "AI papers", is on now` */
+function cardsLine(cards: readonly CardNews[]): string {
+  const rows = cards.map(
+    ({ id, kind, title, state }) => `${id}, ${kind} "${oneLine(title, 80)}", ${CARD_WORDS[state]}`,
+  );
+  return `Jobs changed since the user's last message: ${rows.join('; ')}`;
 }
 
 // ---- Messages and jobs -------------------------------------------------------------------------------------------

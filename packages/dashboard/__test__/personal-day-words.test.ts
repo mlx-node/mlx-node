@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vite-plus/test';
 
 import {
   clockLines,
+  minutesAhead,
   readDay,
   readDeadline,
   readMoment,
@@ -41,6 +42,11 @@ describe('one day', () => {
     ['+4wd', '2026-12-28'],
     ['-2wd', '2026-12-18'],
     ['2027-02-28', '2027-02-28'],
+    ['+6 months', '2027-06-22'],
+    ['in 1 month', '2027-01-22'],
+    ['-2 months', '2026-10-22'],
+    ['+2mo', '2027-02-22'],
+    ['+1 year', '2027-12-22'],
   ])('%s', (word, date) => expect(readDay(word, clock)).toBe(date));
 
   test.each([
@@ -50,11 +56,22 @@ describe('one day', () => {
     '+3',
     '+3m',
     '+99999d',
+    '+200 months',
+    '+9999 years',
+    '-9999 years',
     '31.12.2026',
     'friday the 13th',
     '__proto__',
     'constructor',
   ])('no guess for "%s"', (word) => expect(readDay(word, clock)).toBeNull());
+
+  test('some months from the 31st is the last day of a shorter month', () => {
+    const last = on('2027-01-31T10:00');
+    expect(readDay('+1 month', last)).toBe('2027-02-28');
+    expect(readDay('+13 months', last)).toBe('2028-02-29');
+    expect(readDay('+2 months', last)).toBe('2027-03-31');
+    expect(readDay('-2 months', last)).toBe('2026-11-30');
+  });
 
   test('the weekday of today is today while its time is ahead', () => {
     expect(readDay('tue', clock)).toBe('2026-12-22');
@@ -83,6 +100,16 @@ test('clock times', () => {
     '12:00',
   ]);
   expect(['5', '24:00', '25:00', '8:60', '13pm', '0am', 'evening', ''].map(readTime)).toEqual(Array(8).fill(null));
+});
+
+test('minutes and hours from now', () => {
+  expect(['+1h', '+90m', 'in 2 hours', '1 hour', 'in an hour', '+ 45 min', '2 hrs'].map(minutesAhead)).toEqual([
+    60, 90, 120, 60, 60, 45, 120,
+  ]);
+  // A number alone, a day word and a clock time are none.
+  for (const text of ['60', '+60', 'tomorrow', '+3d', '15:00', '1h30m', '+0h', '-1h', '', '+6 months']) {
+    expect(minutesAhead(text), text).toBeNull();
+  }
 });
 
 describe('a moment', () => {
@@ -195,27 +222,83 @@ describe('repeats', () => {
     expect(plan('2weeks:mon,wed')).toMatchObject({ from: '2026-12-23' });
   });
 
-  test('any other form answers two that work', () => {
-    expect(plan('every second tuesday')).toEqual(['2weeks:tue', 'tue']);
-    expect(plan('every 2 hours')).toEqual(['every:120', 'daily']);
-    expect(plan('every 30 minutes')).toEqual(['every:30', 'daily']);
-    expect(plan('monthly:40')).toEqual(['monthly:22', 'yearly']);
-    expect(plan('each month on the 3rd')).toEqual(['monthly:3', 'yearly']);
-    expect(plan('annually')).toEqual(['yearly', 'monthly:22']);
-    expect(plan('sometimes')).toEqual(['daily', 'weekdays']);
-    expect(plan('0 8 * * 1')).toEqual(['daily', 'weekdays']);
+  test('some days', () => {
+    for (const text of ['every 3 days', 'every:3d', 'every:3 days', '3 days', '3days', 'each 3 days', 'Every 3 Days']) {
+      expect(plan(text), text).toEqual({ type: 'every', minutes: 4_320 });
+    }
+    expect(plan('every:4320')).toEqual({ type: 'every', minutes: 4_320 });
+    // With a day of the week, a plan holds its own time.
+    expect(plan('every 1 day')).toEqual(plan('daily'));
+    expect(plan('every 7 days')).toEqual(plan('tue'));
+    expect(plan('every 14 days')).toEqual(plan('2weeks:tue'));
+  });
+
+  test('the last day of the month', () => {
     for (const text of [
-      'every second tuesday',
-      'every 90 min',
-      'biweekly',
-      'each month',
-      'every other week',
+      'monthly:last',
+      'monthly:-1',
+      'monthly: last day',
+      'last day',
+      'last day of month',
+      'last day of the month',
+      'on the last day of each month',
+      'every last day of the month',
+    ]) {
+      expect(plan(text), text).toEqual({ type: 'month', day: 31, time: '08:00' });
+    }
+  });
+
+  test('any other form answers the one that means the same', () => {
+    const nearest: Record<string, string> = {
+      'every second tuesday': '2weeks:tue',
+      'every other week on monday': '2weeks:mon',
+      'every 2 weeks': '2weeks:tue',
+      biweekly: '2weeks:tue',
+      'monday at 8': 'mon',
+      'on weekends': 'weekends',
+      'each working day': 'weekdays',
+      'daily at 8': 'daily',
+      'every day at 8': 'daily',
+      'each morning': 'daily',
+      'every other day': 'every 2 days',
+      'every 3rd day': 'every 3 days',
+      'every 3 days at 9': 'every 3 days',
+      'every 2 days from monday': 'every 2 days',
+      'every 14 days from friday': 'every 14 days',
+      'daily at 8h': 'daily',
+      'every 2 hours': 'every:120',
+      '3h': 'every:180',
+      'every 30 minutes': 'every:30',
+      'every 90 min': 'every:90',
+      'monthly:40': 'monthly:22',
+      'each month on the 3rd': 'monthly:3',
+      'end of the month': 'monthly:last',
+      annually: 'yearly',
+      'every year on may 3': 'yearly',
+    };
+    for (const [text, form] of Object.entries(nearest)) {
+      expect(plan(text), text).toBe(form);
+      expect(readRepeat(form, first, clock).ok, form).toBe(true);
+    }
+  });
+
+  test('a rhythm that no plan has gets no other one', () => {
+    for (const text of [
+      'every 10 days',
+      'every 3 weeks',
+      'every 3 months',
+      'every 2 years',
+      'last friday of the month',
+      'first monday of each month',
+      'twice a day',
+      '3 times a week',
+      'quarterly',
+      'sometimes',
+      '0 8 * * 1',
       '???',
       'every:0',
     ]) {
-      const nearest = plan(text) as string[];
-      expect(nearest, text).toHaveLength(2);
-      for (const form of nearest) expect(readRepeat(form, first, clock).ok, `${text}: ${form}`).toBe(true);
+      expect(plan(text), text).toBeNull();
     }
   });
 });

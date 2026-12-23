@@ -7,7 +7,7 @@ description: Turn something into a routine that runs by itself at a time. Use fo
 
 1. Only a message at a time, such as "every Monday: bins"? That is a reminder with a repeat: call mlx_personal__reminder_set and stop here.
 2. Propose it at once:
-   {"tool_name": "mlx_personal__routine_draft", "tool_input": {"title": "<2 to 5 words>", "task": "<what to do each time>", "reads": "<web, private or nothing>", "repeat": "<daily, weekdays, mon,thu, 2weeks:tue, monthly:15 or yearly>", "time": "<HH:MM>", "tell_when": "<always, or what is worth a message>", "stop_when": "<a condition, or leave out>", "to": "<message or brief>"}}
+   {"tool_name": "mlx_personal__routine_draft", "tool_input": {"title": "<2 to 5 words>", "task": "<what to do each time>", "reads": "<web, private or nothing>", "repeat": "<daily, weekdays, mon,thu, 2weeks:tue, every 3 days, monthly:15, monthly:last or yearly>", "time": "<HH:MM>", "tell_when": "<always, or what is worth a message>", "stop_when": "<a condition, or leave out>", "to": "<message or brief>"}}
    - task: write it for somebody who has not read this chat. Name the sources, the order and the form.
    - reads: web, or private for the user's notes and jobs. One routine cannot have both. If the user needs both, say so and offer one.
    - tell_when: "always" when the user wants it each time.
