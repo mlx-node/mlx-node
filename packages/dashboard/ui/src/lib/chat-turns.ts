@@ -26,6 +26,7 @@ import {
 } from './format';
 import { parseModelDisplay } from './model-display';
 import type { PictureSize, TranscriptEntry, TurnMetric } from './types';
+import { stripUiSource } from './ui-source';
 import { oneLine, parseWebCall } from './web-tools';
 import { visibleText } from './work-tools';
 
@@ -378,11 +379,11 @@ export function turnStatsTitle(metric: TurnMetric | null, model: string | null):
   return parts.length === 0 ? undefined : parts.join(' · ');
 }
 
-/** The Markdown of a turn's answer: its assistant entries, joined by a blank line. */
+/** The Markdown of a turn's answer: its assistant entries, joined by a blank line, without the source of its views. */
 export function answerMarkdown(entries: readonly TranscriptEntry[]): string {
   return entries
     .filter((entry): entry is Extract<TranscriptEntry, { kind: 'assistant' }> => entry.kind === 'assistant')
-    .map((entry) => entry.text.trim())
+    .map((entry) => stripUiSource(entry.text).trim())
     .filter((text) => text !== '')
     .join('\n\n');
 }
@@ -416,7 +417,10 @@ function escapeSections(text: string): string {
     .join('\n');
 }
 
-/** The whole conversation as Markdown: `## You` / `## Assistant` sections, one quoted line per tool call. */
+/**
+ * The whole conversation as Markdown: `## You` / `## Assistant` sections, one quoted line per tool call, answers
+ * without the source of their views.
+ */
 export function conversationMarkdown(entries: readonly TranscriptEntry[]): string {
   const parts: string[] = [];
   let section: 'you' | 'assistant' | null = null;
@@ -430,9 +434,10 @@ export function conversationMarkdown(entries: readonly TranscriptEntry[]): strin
       open('you');
       parts.push(escapeSections(entry.text.trim()));
     } else if (entry.kind === 'assistant') {
-      if (entry.text.trim() === '') continue;
+      const text = stripUiSource(entry.text).trim();
+      if (text === '') continue;
       open('assistant');
-      parts.push(escapeSections(entry.text.trim()));
+      parts.push(escapeSections(text));
     } else if (entry.kind === 'tool') {
       if (entry.name === 'search_tool') continue;
       open('assistant');

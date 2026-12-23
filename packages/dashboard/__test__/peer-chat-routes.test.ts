@@ -676,8 +676,11 @@ const ROWS: Row[] = [
 /** The Chat routes that start no agent work and give it no words: a peer's call to one reads nothing. */
 const NO_AGENT_WORK = new Set([
   'GET /api/chat/state',
+  'GET /api/chat/ui',
   'GET /api/chat/conversations',
   'POST /api/chat/conversations/:id/cancel',
+  'POST /api/chat/conversations/:id/ui/input',
+  'POST /api/chat/conversations/:id/ui/pass',
   'DELETE /api/chat/conversations/:id/queue',
   'GET /api/chat/conversations/:id/context',
   'POST /api/chat/conversations/:id/runs/:runId/stop',

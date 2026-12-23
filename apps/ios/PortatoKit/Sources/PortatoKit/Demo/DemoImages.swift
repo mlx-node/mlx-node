@@ -41,7 +41,7 @@ struct DemoImages: Sendable {
       "id": .string(id), "familyId": parent?.record["familyId"] ?? .string(id),
       "parentId": parent?.record["id"] ?? .null, "kind": .string(task.rawValue), "prompt": .string(prompt),
       "width": .number(Double(size.width)), "height": .number(Double(size.height)),
-      "seed": .number(Double(41_873 + shape * 977)), "steps": 20, "speed": "fast", "model": Self.name(task),
+      "seed": .number(Double(41_873 + shape * 977)), "steps": 40, "speed": "fine", "model": Self.name(task),
       "sourceIds": .array(parent.map { [.string($0.id)] } ?? []), "createdAt": DemoData.time(ago),
       "elapsedMs": task == .create ? 5_700 : 13_100,
     ]
@@ -67,13 +67,16 @@ struct DemoImages: Sendable {
     func model(_ task: ImageTask) -> JSON {
       [
         "task": .string(task.rawValue), "name": Self.name(task), "ready": .bool(isHere),
-        "loaded": .bool(loaded != nil), "missing": [],
+        "loaded": .bool(loaded != nil), "promptRewriterReady": false, "missing": [],
       ]
     }
-    func part(_ slug: String, _ label: JSON, _ gigabytes: Double, _ tasks: JSON) -> JSON {
-      [
+    func part(
+      _ slug: String, _ label: JSON, _ gigabytes: Double, _ tasks: JSON, optional: Bool = false, present: Bool? = nil
+    ) -> JSON {
+      let isPresent = present ?? isHere
+      return [
         "slug": .string(slug), "label": label, "sizeBytes": .number(gigabytes * 1_073_741_824), "tasks": tasks,
-        "present": .bool(isHere),
+        "present": .bool(isPresent), "folder": isPresent ? .string(slug) : .null, "optional": .bool(optional),
       ]
     }
     let state: [String: JSON] = [
@@ -83,6 +86,12 @@ struct DemoImages: Sendable {
         part("qwen-image-2.1-gguf", "Qwen-Image-2.1", 7.1, ["create", "edit"]),
         part("qwen3-vl-8b-instruct-gguf", "Text encoder", 5.9, ["create", "edit"]),
         part("qwen-image-2.1", "Picture decoder and tokenizer", 1.3, ["create", "edit"]),
+        part(
+          "qwen-image-2.1-pe-t2i-gguf-q8_0", "Prompt rewriter (Create)", 8.9, ["create"],
+          optional: true, present: false),
+        part(
+          "qwen-image-2.1-pe-i2i-gguf-q8_0", "Prompt rewriter (Edit)", 9.7, ["edit"],
+          optional: true, present: false),
       ],
     ]
     return .object(state.merging(event(images: true).object ?? [:]) { $1 })
@@ -109,6 +118,13 @@ extension DemoChannel {
     case ("POST", "unload", 3):
       shelf.loaded = nil
       return ["unloaded": []]
+    case ("POST", "delete-folders", 3):
+      guard shelf.jobs.isEmpty else {
+        throw Self.refuse("A picture is running. Stop it before deleting models.", status: 409)
+      }
+      shelf.loaded = nil
+      let folders = body.folders.array.compactMap(\.string)
+      return ["deleted": .array(folders.map(JSON.string))]
     case ("POST", "jobs", 5):
       guard let index = shelf.jobs.firstIndex(where: { $0["id"]?.string == route[3] }) else {
         throw Self.refuse("This picture is not in the line any more.", status: 404)
@@ -159,14 +175,16 @@ extension DemoChannel {
     }
     let first = varied ?? sources.first.flatMap(shelf.picture), last = varied ?? sources.last.flatMap(shelf.picture)
     let task = sources.isEmpty ? ImageTask.create : .edit
-    let speed = body.speed.string.flatMap(ImageSpeed.init) ?? .fast
-    let size = body.size.isNull ? last?.size ?? ImageSize(1024, 1024) : ImageSize(body.size)
+    let speed = body.speed.string.flatMap(ImageSpeed.init) ?? .fine
+    let fallbackSide = body.targetResolution.int ?? 1_024
+    let size = body.size.isNull ? last?.size ?? ImageSize(fallbackSide, fallbackSide) : ImageSize(body.size)
     let id = UUID().uuidString.lowercased()
     shelf.jobs.append([
       "id": .string(id), "task": .string(task.rawValue), "kind": varied == nil ? .string(task.rawValue) : "variation",
       "status": "waiting", "prompt": varied?.record["prompt"] ?? body.prompt, "speed": .string(speed.rawValue),
       "seed": body.seed.isNull ? .number(Double(Int.random(in: 0..<4_294_967_296))) : body.seed,
       "width": .number(Double(size.width)), "height": .number(Double(size.height)),
+      "autoSize": .bool(body.autoSize.bool ?? false),
       "sourceIds": .array(sources.map(JSON.string)), "parentId": first.map { .string($0.id) } ?? .null,
       "familyId": first?.record["familyId"] ?? .null, "step": 0, "totalSteps": .number(Double(task.steps(speed))),
       "estimateMs": 5_600,
@@ -204,7 +222,7 @@ extension DemoChannel {
       shelf.loaded = task
     }
     guard set(["status": "drawing"]), let job = shelf.jobs.first else { return }
-    let size = ImageSize(.object(job)), steps = job["totalSteps"]?.int ?? 20
+    let size = ImageSize(.object(job)), steps = job["totalSteps"]?.int ?? 40
     let parent = job["parentId"]?.string.flatMap(shelf.picture), number = shelf.pictures.count
     let light = DemoPainter.Light(rawValue: ((parent?.light.rawValue ?? number) + 1) % 5) ?? .sea
     let shape = parent?.given == nil ? parent?.shape ?? number * 7 : number * 7

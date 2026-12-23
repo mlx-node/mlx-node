@@ -86,13 +86,13 @@ enum DemoData {
     """#)
 
   static let providers: JSON = [
-    "search": "duckduckgo", "firecrawl": false,
+    "search": "duckduckgo", "firecrawl": false, "keychain": "ok",
     "providers": [
-      ["id": "duckduckgo", "role": "search", "configured": true],
-      ["id": "exa", "role": "search", "configured": false],
-      ["id": "deepseek", "role": "search", "configured": false],
-      ["id": "brave", "role": "search", "configured": false],
-      ["id": "firecrawl", "role": "fetch", "configured": false],
+      ["id": "duckduckgo", "role": "search", "auth": "none", "configured": true],
+      ["id": "exa", "role": "search", "auth": "key", "configured": false],
+      ["id": "deepseek", "role": "search", "auth": "key", "configured": false],
+      ["id": "brave", "role": "search", "auth": "key", "configured": false],
+      ["id": "firecrawl", "role": "crawl", "auth": "key", "configured": false],
     ],
   ]
 

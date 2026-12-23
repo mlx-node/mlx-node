@@ -42,6 +42,7 @@ import {
   isModelFileName,
   isModelInstalled,
   isModelPresent,
+  isListedFolder,
   locatedState,
   modelsDirUnavailable,
   readCompletion,
@@ -465,6 +466,127 @@ describe('folders with files of the picture models', () => {
     put([`${name}/my-photo.jpg`]);
     expect(() => deleteLocalModel(modelsDir, name)).toThrow('holds other files too');
     expect(existsSync(join(modelsDir, name, 'my-photo.jpg'))).toBe(true);
+  });
+
+  it('excludes prompt rewriter GGUF folders from chat discovery even with config.json and tokenizer.json from assetsRepo', () => {
+    const qwen35Config = JSON.stringify({ model_type: 'qwen3_5', max_position_embeddings: 32768 });
+    // Catalog-downloaded T2I PE folder with config.json + tokenizer.json + download marker.
+    const t2iPart = IMAGE_PART_CATALOG.find((part) => part.hfRepo === 'lightx2v/Qwen-Image-2.1-PE-T2I-GGUF-Q8_0')!;
+    const t2iDir = join(modelsDir, 'qwen-image-2.1-pe-t2i-gguf-q8_0');
+    mkdirSync(t2iDir, { recursive: true });
+    writeFileSync(join(t2iDir, 'Qwen-Image-2.1-PE-T2I-Q8_0.gguf'), ggufHeader('qwen35'));
+    writeFileSync(join(t2iDir, 'system_prompt.txt'), 'system prompt');
+    writeFileSync(join(t2iDir, 'config.json'), qwen35Config);
+    writeFileSync(join(t2iDir, 'tokenizer.json'), '{}');
+    writeFileSync(join(t2iDir, 'chat_template.jinja'), '{{ prompt }}');
+    writeFileSync(
+      join(t2iDir, DOWNLOAD_COMPLETE_MARKER),
+      JSON.stringify({
+        repo: t2iPart.hfRepo,
+        revision: 'a'.repeat(40),
+        assetsRepo: t2iPart.assetsRepo,
+        assetsRevision: 'b'.repeat(40),
+        files: [
+          'Qwen-Image-2.1-PE-T2I-Q8_0.gguf',
+          'system_prompt.txt',
+          'config.json',
+          'tokenizer.json',
+          'chat_template.jinja',
+        ],
+        completedAt: 'x',
+      }),
+    );
+
+    // Manually placed I2I PE folder WITHOUT download marker, using *.mmproj-*.gguf naming + config.json.
+    const manualI2i = join(modelsDir, 'custom-pe-edit');
+    mkdirSync(manualI2i, { recursive: true });
+    writeFileSync(join(manualI2i, 'Qwen-Image-2.1-PE-I2I-Q8_0.gguf'), ggufHeader('qwen35'));
+    writeFileSync(join(manualI2i, 'Qwen-Image-2.1-PE-I2I.mmproj-BF16.gguf'), ggufHeader('clip'));
+    writeFileSync(join(manualI2i, 'system_prompt.txt'), 'edit prompt');
+    writeFileSync(join(manualI2i, 'config.json'), qwen35Config);
+    writeFileSync(join(manualI2i, 'tokenizer.json'), '{}');
+    writeFileSync(join(manualI2i, 'chat_template.jinja'), '{{ prompt }}');
+
+    // A regular multimodal chat model using *.mmproj-*.gguf naming MUST still be discovered as a chat model.
+    const chatVlm = join(modelsDir, 'chat-vlm-mmproj');
+    mkdirSync(chatVlm, { recursive: true });
+    writeFileSync(join(chatVlm, 'Qwen3.8-27B-UD-Q4_K_XL.gguf'), ggufHeader('qwen35'));
+    writeFileSync(join(chatVlm, 'Qwen3.8-27B.mmproj-BF16.gguf'), ggufHeader('clip'));
+    writeFileSync(join(chatVlm, 'config.json'), qwen35Config);
+
+    const { models, companions, warnings } = discoverLocalModels(modelsDir);
+    expect(models.map((model) => model.name)).toEqual(['chat-vlm-mmproj', 'model-a', 'model-b']);
+    expect(companions).toEqual([]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('junk');
+    expect(isListedFolder(t2iDir)).toBe(false);
+    expect(isListedFolder(manualI2i)).toBe(false);
+    expect(isListedFolder(chatVlm)).toBe(true);
+
+    // Personal files beside a PE folder with config.json are still protected from delete.
+    writeFileSync(join(manualI2i, 'my-photo.jpg'), 'jpeg');
+    expect(() => deleteLocalModel(modelsDir, 'custom-pe-edit')).toThrow('holds other files too');
+    rmSync(join(manualI2i, 'my-photo.jpg'));
+    deleteLocalModel(modelsDir, 'custom-pe-edit');
+    expect(existsSync(manualI2i)).toBe(false);
+
+    deleteLocalModel(modelsDir, 'qwen-image-2.1-pe-t2i-gguf-q8_0');
+    expect(existsSync(t2iDir)).toBe(false);
+  });
+
+  it('excludes official HF safetensors PE-T2I and PE-I2I directories from chat discovery while keeping normal qwen3_5 chat models', () => {
+    const qwen35Config = JSON.stringify({ model_type: 'qwen3_5', max_position_embeddings: 32768 });
+
+    // Official HF sharded safetensors PE-T2I folder.
+    const peT2i = join(modelsDir, 'Qwen-Image-2.1-PE-T2I');
+    mkdirSync(peT2i, { recursive: true });
+    writeFileSync(join(peT2i, 'config.json'), qwen35Config);
+    writeFileSync(join(peT2i, 'model-00001-of-00002.safetensors'), Buffer.alloc(64));
+    writeFileSync(join(peT2i, 'model-00002-of-00002.safetensors'), Buffer.alloc(64));
+    writeFileSync(join(peT2i, 'model.safetensors.index.json'), '{}');
+    writeFileSync(join(peT2i, 'tokenizer.json'), '{}');
+    writeFileSync(join(peT2i, 'system_prompt.txt'), 't2i prompt');
+
+    // Official HF single-file safetensors PE-I2I folder.
+    const peI2i = join(modelsDir, 'Qwen-Image-2.1-PE-I2I');
+    mkdirSync(peI2i, { recursive: true });
+    writeFileSync(join(peI2i, 'config.json'), qwen35Config);
+    writeFileSync(join(peI2i, 'weights.safetensors'), Buffer.alloc(64));
+    writeFileSync(join(peI2i, 'tokenizer.json'), '{}');
+
+    // Renamed safetensors PE folder identified via `_name_or_path`.
+    const renamedPe = join(modelsDir, 'my-pe-rewriter');
+    mkdirSync(renamedPe, { recursive: true });
+    writeFileSync(
+      join(renamedPe, 'config.json'),
+      JSON.stringify({ model_type: 'qwen3_5', _name_or_path: 'Qwen/Qwen-Image-2.1-PE-T2I' }),
+    );
+    writeFileSync(join(renamedPe, 'model.safetensors'), Buffer.alloc(64));
+
+    // Normal Qwen3.5 chat model must still be discovered.
+    writeModel(modelsDir, 'qwen3.5-9b-chat', qwen35Config, 64);
+
+    const { models, companions, warnings } = discoverLocalModels(modelsDir);
+    expect(models.map((model) => model.name)).toEqual(['model-a', 'model-b', 'qwen3.5-9b-chat']);
+    expect(companions).toEqual([]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('junk');
+    expect(isListedFolder(peT2i)).toBe(false);
+    expect(isListedFolder(peI2i)).toBe(false);
+    expect(isListedFolder(renamedPe)).toBe(false);
+    expect(isListedFolder(join(modelsDir, 'qwen3.5-9b-chat'))).toBe(true);
+
+    // Personal files beside safetensors PE weights are still protected from delete.
+    writeFileSync(join(peT2i, 'keep.psd'), 'art');
+    expect(() => deleteLocalModel(modelsDir, 'Qwen-Image-2.1-PE-T2I')).toThrow('holds other files too');
+    rmSync(join(peT2i, 'keep.psd'));
+
+    deleteLocalModel(modelsDir, 'Qwen-Image-2.1-PE-T2I');
+    deleteLocalModel(modelsDir, 'Qwen-Image-2.1-PE-I2I');
+    deleteLocalModel(modelsDir, 'my-pe-rewriter');
+    expect(existsSync(peT2i)).toBe(false);
+    expect(existsSync(peI2i)).toBe(false);
+    expect(existsSync(renamedPe)).toBe(false);
   });
 
   it('a linked one loses only its link, whatever is in it', () => {

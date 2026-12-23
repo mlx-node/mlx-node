@@ -5,7 +5,8 @@ nonisolated struct MarkdownBlock: Sendable, Equatable, Identifiable {
   enum Body: Sendable, Equatable {
     case paragraph(AttributedString)
     case heading(level: Int, AttributedString)
-    case code(language: String, text: String)
+    /// `info`: the whole info string of its fence, which says whether it is a view.
+    case code(language: String, text: String, info: String)
     case list([Item], isLoose: Bool)
     case quote([MarkdownBlock])
     case table(Table)
@@ -24,6 +25,8 @@ nonisolated struct MarkdownBlock: Sendable, Equatable, Identifiable {
   }
   let id: Int
   let body: Body
+  /// The columns before its first line. A `ui` fence is a view only at the start of its line.
+  var indent = 0
 }
 
 /// The parsed blocks of one entry. New text at the end parses only the last block again.
@@ -42,7 +45,9 @@ nonisolated struct MarkdownDocument {
     let parser = MarkdownParser(isStreaming: streaming)
     let part = new.utf8.dropFirst(start)
     let found = parser.parse(String(Substring(part)))
-    blocks = stable + found.map { MarkdownBlock(id: stable.count + $0.block.id, body: $0.block.body) }
+    blocks = stable + found.map {
+      MarkdownBlock(id: stable.count + $0.block.id, body: $0.block.body, indent: $0.block.indent)
+    }
     tail = start + (found.last?.offset ?? 0)
     text = new
     isStreaming = streaming

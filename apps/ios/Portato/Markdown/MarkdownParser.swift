@@ -31,7 +31,7 @@ nonisolated struct MarkdownParser {
       }
       let start = index
       let body = block(lines, &index, end, isOpen: isOpen)
-      found.append((MarkdownBlock(id: found.count, body: body), start))
+      found.append((MarkdownBlock(id: found.count, body: body, indent: lines[start].indent), start))
     }
     return found
   }
@@ -62,20 +62,25 @@ nonisolated struct MarkdownParser {
     let indent: Int
     let info: String
 
+    /// The host's rules: at most 3 spaces before the marks.
     init?(_ line: Substring) {
-      let text = line.trimmed
-      guard let mark = text.first, mark == "`" || mark == "~" else { return nil }
+      let spaces = line.prefix { $0 == " " }.count
+      let text = line.dropFirst(spaces)
+      guard spaces <= 3, let mark = text.first, mark == "`" || mark == "~" else { return nil }
       count = text.prefix { $0 == mark }.count
       let info = text.dropFirst(count).trimmed
       guard count >= 3, !(mark == "`" && info.contains("`")) else { return nil }
       self.mark = mark
       self.info = String(info)
-      indent = line.indent
+      indent = spaces
     }
 
+    /// At most 3 spaces, at least as many marks as the opener, then only spaces or tabs.
     func closes(_ line: Substring) -> Bool {
-      let text = line.trimmed
-      return text.count >= count && text.allSatisfy { $0 == mark }
+      let spaces = line.prefix { $0 == " " }.count
+      let text = line.dropFirst(spaces)
+      let run = text.prefix { $0 == mark }.count
+      return spaces <= 3 && run >= count && text.dropFirst(run).allSatisfy { $0 == " " || $0 == "\t" }
     }
   }
 
@@ -88,7 +93,7 @@ nonisolated struct MarkdownParser {
     }
     index = min(index + 1, end)
     let language = fence.info.prefix { !$0.isWhitespace && $0 != "{" }
-    return .code(language: String(language), text: text.joined(separator: "\n"))
+    return .code(language: String(language), text: text.joined(separator: "\n"), info: fence.info)
   }
 
   private func indentedCode(_ lines: [Substring], _ index: inout Int, _ end: Int) -> MarkdownBlock.Body {
@@ -98,7 +103,7 @@ nonisolated struct MarkdownParser {
       index += 1
     }
     while text.last?.isBlank == true { text.removeLast() }
-    return .code(language: "", text: text.joined(separator: "\n"))
+    return .code(language: "", text: text.joined(separator: "\n"), info: "")
   }
 
   // MARK: Headings, rules and paragraphs

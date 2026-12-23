@@ -1646,6 +1646,20 @@ pub(crate) fn chat_cmd_send_error(command: ChatCmd, error: Error) {
     }
 }
 
+/// Fail any queued [`ModelCommand`] with `reason` when the scheduler stops
+/// fatally so waiting sync and streaming callers never hang.
+fn fail_model_command<C>(command: ModelCommand<C>, reason: &str) {
+    match command {
+        ModelCommand::Chat(chat) | ModelCommand::PrerenderedChat { cmd: chat, .. } => {
+            chat_cmd_send_error(*chat, Error::from_reason(reason.to_string()));
+        }
+        ModelCommand::SchedulerStats { reply } => {
+            let _ = reply.send(Err(Error::from_reason(reason.to_string())));
+        }
+        ModelCommand::MemoryControl | ModelCommand::Family(_) => {}
+    }
+}
+
 /// Look up or allocate a [`SeqId`] for `owner_id` in `owners.owner_sequences`.
 pub(crate) fn get_or_alloc_owner_seq<S>(
     owners: &mut SchedulerOwnerContext<'_, S>,
@@ -3864,9 +3878,10 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 row_io_wait,
             ));
         };
-        let logits = match engine::penalties::apply_all_penalties(
+        let logits = match engine::penalties::apply_all_penalties_with_prompt_len(
             logits,
             &turn.token_history,
+            turn.initial_prompt_tokens,
             &turn.payload.params,
         )
         .and_then(|logits| {
@@ -3904,16 +3919,33 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         {
             return Ok((Self::fail(turn, row, error), row_io_wait));
         }
-        if let Err(error) =
-            MxArray::eval_arrays_with_context(&[&sampled], "scheduled_prefill_sample").and_then(
-                |()| {
+        let sample_eval_res =
+            MxArray::eval_arrays_with_context(&[&sampled], "scheduled_prefill_sample");
+        let sync_res = match sample_eval_res {
+            Ok(()) => {
+                if crate::accelerator::active_backend()
+                    == crate::accelerator::ActiveBackend::CudaGpu
+                    && !crate::accelerator::supports_secondary_gpu_streams()
+                {
+                    // Single-stream CUDA: synchronous `eval_arrays` on `sampled`
+                    // already drained the sole GPU stream through the last
+                    // enqueued prefill + sample op; preserve prefill cache-trim
+                    // cadence without a redundant `cudaStreamSynchronize`.
+                    crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
+                    Ok(())
+                } else {
                     synchronize_and_maybe_clear_cache_checked(
                         turn.payload.generation_stream,
                         "scheduled_prefill_sample_sync",
                     )
-                },
-            )
-        {
+                }
+            }
+            Err(error) => {
+                crate::array::clear_cache();
+                Err(error)
+            }
+        };
+        if let Err(error) = sync_res {
             return Ok((Self::fail(turn, row, error), row_io_wait));
         }
         let prefill_micros = Self::elapsed_micros(started);
@@ -4019,9 +4051,10 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             MxArray::from_int32(&[forced as i32], &[1])?
         } else {
             turn.payload.profiler.begin("rep_penalty");
-            logits = engine::penalties::apply_all_penalties(
+            logits = engine::penalties::apply_all_penalties_with_prompt_len(
                 logits,
                 &turn.token_history,
+                turn.initial_prompt_tokens,
                 &turn.payload.params,
             )?;
             logits = engine::penalties::apply_suppressed_open_token(
@@ -4270,10 +4303,15 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                         )));
                     }
                     MxArray::eval_arrays_with_context(&[&tokens_i32], "scheduled_greedy_sampling")?;
-                    (0..expected)
-                        .map(|row| tokens_i32.item_at_int32(row).map(|token| token as u32))
-                        .collect::<Result<Vec<_>>>()
-                        .map(Some)
+                    let vals = tokens_i32.to_int32()?;
+                    if vals.len() != expected {
+                        return Err(Error::from_reason(format!(
+                            "{} scheduled greedy decode readback returned {} tokens for {expected} rows",
+                            B::SCHEDULER_NAME,
+                            vals.len()
+                        )));
+                    }
+                    Ok(Some(vals.iter().map(|&token| token as u32).collect()))
                 })
             }
             Ok(Some(logits))
@@ -8606,8 +8644,51 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             "{} scheduler execution failed: {error:?}",
             B::SCHEDULER_NAME
         );
+        self.fail_all_turns(&error.reason);
         self.stopped = Some(error);
         LoopControl::Break
+    }
+
+    /// Fail every active, waiting, preempted, SSD-restoring, prepared, held,
+    /// pending, and control-queued turn/command before a fatal scheduler stop
+    /// so no in-flight sync or streaming caller hangs waiting for a terminal
+    /// reply.
+    fn fail_all_turns(&mut self, reason: &str) {
+        let seq_ids: Vec<SeqId> = self.scheduler.turns().map(|turn| turn.seq_id).collect();
+        for seq_id in seq_ids {
+            let turn = match self.scheduler.take_running(seq_id) {
+                Some(turn) => Some(turn),
+                None => self.scheduler.take_waiting(seq_id),
+            };
+            if self.pending_restores.remove(&seq_id).is_some() {
+                self.restore_landed();
+            }
+            if let Some(turn) = turn {
+                self.fail_preempted(turn, reason.to_string());
+            }
+        }
+        for (seq_id, _) in std::mem::take(&mut self.pending_restores) {
+            self.restore_landed();
+            let _ = self.inner.release_scheduled_cache(seq_id);
+        }
+        let held = std::mem::take(&mut self.held);
+        for mut prepared in self.prepared_waiting.take().into_iter().chain(held) {
+            self.cleanup_rejected_prepared(&mut prepared);
+            prepared.response.send_error(
+                Error::from_reason(reason.to_string()),
+                prepared.cancelled.as_ref(),
+            );
+        }
+        for queued in std::mem::take(&mut self.pending) {
+            fail_model_command(queued.command, reason);
+        }
+        let (exclusives, barriers) = self.scheduler.drain_controls();
+        for queued in exclusives {
+            fail_model_command(queued.command, reason);
+        }
+        for command in barriers {
+            fail_model_command(command, reason);
+        }
     }
 
     /// Splash's engine restart after `metal_out_of_memory`, the thread
@@ -12332,6 +12413,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 self.inner.set_turn_cancel_flag(None);
                 self.owner_states.remove(&turn.payload.owner_id);
                 self.owner_sequences.remove(&turn.payload.owner_id);
+                let error = turn.payload.failure.take().unwrap_or(error);
                 turn.payload.response.send_error(error, cancelled.as_ref());
                 return;
             }
@@ -13235,6 +13317,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     B::SCHEDULER_NAME
                 );
                 tracing::error!("{reason}");
+                self.fail_all_turns(&reason);
                 self.stopped = Some(Error::from_reason(reason));
                 return LoopControl::Break;
             }
@@ -14000,10 +14083,39 @@ mod turn_clock_perf_tests {
         governor: &'static Governor,
         can_activate_recurrent: bool,
         fail_activate_paged_seq: bool,
+        return_invalid_step_result: bool,
         cancel_cleared_count: usize,
         barrier_advance_secs: f64,
         measured_cut: Option<MeasuredConfig>,
         prefill_pass_ms: u32,
+    }
+
+    enum MockStepExecutor<'a> {
+        Hybrid(HybridStepExecutor<'a, PerfMockBackend>),
+        InvalidResult,
+    }
+
+    impl StepExecutor<ScheduledTurn<MockPrefix>> for MockStepExecutor<'_> {
+        type Error = Error;
+
+        fn execute(
+            &mut self,
+            plan: &StepPlan,
+            running: &mut [TurnState<ScheduledTurn<MockPrefix>>],
+        ) -> Result<StepResult> {
+            match self {
+                Self::Hybrid(inner) => inner.execute(plan, running),
+                Self::InvalidResult => Ok(StepResult {
+                    rows: Vec::new(),
+                    executed_decode_batch: 0,
+                    executed_greedy_epilogue_batch: 0,
+                    rows_alloc_evicted: 0,
+                    prefill_wall_micros: 0,
+                    prefill_io_wait_micros: 0,
+                    decode_wall_micros: 0,
+                }),
+            }
+        }
     }
 
     impl PerfMockBackend {
@@ -14023,6 +14135,7 @@ mod turn_clock_perf_tests {
                 governor,
                 can_activate_recurrent: true,
                 fail_activate_paged_seq: false,
+                return_invalid_step_result: false,
                 cancel_cleared_count: 0,
                 barrier_advance_secs: 0.0,
                 measured_cut: None,
@@ -14118,7 +14231,7 @@ mod turn_clock_perf_tests {
         type FamilyCommand = std::convert::Infallible;
         type RestoreTicket = ();
         type OwnerState = Vec<u32>;
-        type StepExecutor<'a> = HybridStepExecutor<'a, Self>;
+        type StepExecutor<'a> = MockStepExecutor<'a>;
 
         const SCHEDULER_NAME: &'static str = "PerfMock";
 
@@ -14180,7 +14293,11 @@ mod turn_clock_perf_tests {
             }
         }
         fn step_executor(&mut self) -> Self::StepExecutor<'_> {
-            HybridStepExecutor::new(self)
+            if self.return_invalid_step_result {
+                MockStepExecutor::InvalidResult
+            } else {
+                MockStepExecutor::Hybrid(HybridStepExecutor::new(self))
+            }
         }
         fn execute_chat_barrier(
             &mut self,
@@ -14668,5 +14785,217 @@ mod turn_clock_perf_tests {
         };
         assert!(plan.contended);
         assert_eq!(plan.prefill_pass_ms, Some(150));
+    }
+
+    fn make_streaming_prepared_turn(
+        state: &HybridSchedulerState<PerfMockBackend>,
+        seq_id: SeqId,
+    ) -> (
+        Box<PreparedTurn>,
+        crate::model_thread::StreamRx<ChatStreamChunk>,
+    ) {
+        let (mut prepared, _sync_rx) = make_prepared_turn(state, seq_id, false);
+        let (plumbing, stream_rx) = crate::engine::napi_glue::chat_stream_plumbing();
+        plumbing.stream_tx.mark_scheduled_lane();
+        prepared.response = ScheduledReply::Stream(plumbing.stream_tx);
+        prepared.cancelled = plumbing.cancelled;
+        (prepared, stream_rx)
+    }
+
+    fn admit_streaming_turn(
+        state: &mut HybridSchedulerState<PerfMockBackend>,
+        seq_id: SeqId,
+    ) -> (
+        Turn<PerfMockBackend>,
+        crate::model_thread::StreamRx<ChatStreamChunk>,
+    ) {
+        let (prepared, stream_rx) = make_streaming_prepared_turn(state, seq_id);
+        match state.admit_prepared_inner(prepared) {
+            AdmitPreparedOutcome::Admitted(turn) => (*turn, stream_rx),
+            _ => panic!("expected streaming turn to admit"),
+        }
+    }
+
+    struct PopulatedContainers {
+        running_rx: crate::model_thread::StreamRx<ChatStreamChunk>,
+        waiting_rx: crate::model_thread::StreamRx<ChatStreamChunk>,
+        preempted_rx: crate::model_thread::StreamRx<ChatStreamChunk>,
+        ssd_rx: crate::model_thread::StreamRx<ChatStreamChunk>,
+        prepared_waiting_rx: crate::model_thread::StreamRx<ChatStreamChunk>,
+        held_rx: crate::model_thread::StreamRx<ChatStreamChunk>,
+        pending_stream_rx: crate::model_thread::StreamRx<ChatStreamChunk>,
+        pending_sync_rx: tokio::sync::oneshot::Receiver<Result<ChatResult>>,
+        exclusive_stream_rx: crate::model_thread::StreamRx<ChatStreamChunk>,
+        barrier_reset_rx: tokio::sync::oneshot::Receiver<Result<()>>,
+    }
+
+    fn populate_all_scheduler_containers(
+        state: &mut HybridSchedulerState<PerfMockBackend>,
+    ) -> PopulatedContainers {
+        state.scheduler.set_max_num_seqs(1);
+
+        let (running, running_rx) = admit_streaming_turn(state, 1);
+        state.scheduler.reinstate_running(running);
+
+        let (waiting, waiting_rx) = admit_streaming_turn(state, 2);
+        state
+            .scheduler
+            .enqueue_turn(waiting)
+            .expect("enqueue waiting");
+
+        let (preempted, preempted_rx) = admit_streaming_turn(state, 3);
+        state.scheduler.prepend_preempted(preempted);
+
+        let (ssd, ssd_rx) = admit_streaming_turn(state, 4);
+        state.scheduler.ready_preempted(ssd, true);
+        state.pending_restores.insert(4, ());
+
+        let (prepared_waiting, prepared_waiting_rx) = make_streaming_prepared_turn(state, 5);
+        state.prepared_waiting = Some(prepared_waiting);
+
+        let (mut held, held_rx) = make_streaming_prepared_turn(state, 6);
+        held.held = true;
+        state.held.push_back(held);
+
+        let arrival = Arrival {
+            at: Instant::now(),
+            mark: state.timeline,
+        };
+        let (pending_plumbing, pending_stream_rx) =
+            crate::engine::napi_glue::chat_stream_plumbing();
+        state.pending.push_back(Queued::new(
+            ModelCommand::from_chat(ChatCmd::StreamSessionStart {
+                messages: Vec::new(),
+                config: ChatConfig::default(),
+                stream_tx: pending_plumbing.stream_tx,
+                cancelled: pending_plumbing.cancelled,
+            }),
+            arrival,
+            false,
+        ));
+        let (pending_sync_tx, pending_sync_rx) = tokio::sync::oneshot::channel();
+        state.pending.push_back(Queued::new(
+            ModelCommand::from_chat(ChatCmd::SessionStart {
+                messages: Vec::new(),
+                config: ChatConfig::default(),
+                reply: pending_sync_tx,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            }),
+            arrival,
+            false,
+        ));
+
+        let (exclusive_plumbing, exclusive_stream_rx) =
+            crate::engine::napi_glue::chat_stream_plumbing();
+        state.scheduler.enqueue_exclusive(Queued::new(
+            ModelCommand::from_chat(ChatCmd::StreamSessionStart {
+                messages: Vec::new(),
+                config: ChatConfig::default(),
+                stream_tx: exclusive_plumbing.stream_tx,
+                cancelled: exclusive_plumbing.cancelled,
+            }),
+            arrival,
+            true,
+        ));
+
+        let (barrier_reset_tx, barrier_reset_rx) = tokio::sync::oneshot::channel();
+        state
+            .scheduler
+            .enqueue_barrier(ModelCommand::from_chat(ChatCmd::ResetCaches {
+                reply: barrier_reset_tx,
+            }));
+
+        PopulatedContainers {
+            running_rx,
+            waiting_rx,
+            preempted_rx,
+            ssd_rx,
+            prepared_waiting_rx,
+            held_rx,
+            pending_stream_rx,
+            pending_sync_rx,
+            exclusive_stream_rx,
+            barrier_reset_rx,
+        }
+    }
+
+    fn assert_all_containers_failed(mut rxs: PopulatedContainers, expected: &str) {
+        for (label, rx) in [
+            ("running", &mut rxs.running_rx),
+            ("waiting", &mut rxs.waiting_rx),
+            ("preempted", &mut rxs.preempted_rx),
+            ("waiting_for_ssd", &mut rxs.ssd_rx),
+            ("prepared_waiting", &mut rxs.prepared_waiting_rx),
+            ("held", &mut rxs.held_rx),
+            ("pending_stream", &mut rxs.pending_stream_rx),
+            ("exclusive_stream", &mut rxs.exclusive_stream_rx),
+        ] {
+            let item = rx
+                .try_recv()
+                .unwrap_or_else(|e| panic!("{label} stream hung with no error: {e:?}"));
+            let Err(err) = item else {
+                panic!("{label} stream must receive Err");
+            };
+            assert!(
+                err.reason.contains(expected),
+                "{label} error {:?} did not contain {:?}",
+                err.reason,
+                expected
+            );
+        }
+        let sync_err = rxs
+            .pending_sync_rx
+            .try_recv()
+            .expect("pending sync reply")
+            .expect_err("pending sync must fail");
+        assert!(sync_err.reason.contains(expected), "{}", sync_err.reason);
+        let reset_err = rxs
+            .barrier_reset_rx
+            .try_recv()
+            .expect("barrier reset reply")
+            .expect_err("barrier reset must fail");
+        assert!(reset_err.reason.contains(expected), "{}", reset_err.reason);
+    }
+
+    #[test]
+    fn fatal_executor_failure_fails_all_in_flight_and_queued_turns() {
+        let (backend, _io) = PerfMockBackend::new();
+        let mut state = HybridSchedulerState::scratch(backend).expect("scheduler");
+        let rxs = populate_all_scheduler_containers(&mut state);
+        state.step_failure = Some("fatal backend step failure");
+
+        let (_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let control = state.drive_pass(&mut cmd_rx);
+        assert!(matches!(control, LoopControl::Break));
+        let stop_err = state.take_stop().expect("stop error recorded");
+        assert!(stop_err.reason.contains("fatal backend step failure"));
+        assert!(
+            !state.has_turns(),
+            "all scheduler containers must be drained"
+        );
+        assert_all_containers_failed(rxs, "fatal backend step failure");
+    }
+
+    #[test]
+    fn fatal_invalid_result_fails_all_in_flight_and_queued_turns() {
+        let (mut backend, _io) = PerfMockBackend::new();
+        backend.return_invalid_step_result = true;
+        let mut state = HybridSchedulerState::scratch(backend).expect("scheduler");
+        let rxs = populate_all_scheduler_containers(&mut state);
+
+        let (_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let control = state.drive_pass(&mut cmd_rx);
+        assert!(matches!(control, LoopControl::Break));
+        let stop_err = state.take_stop().expect("stop error recorded");
+        assert!(
+            stop_err.reason.contains("returned an invalid result"),
+            "{}",
+            stop_err.reason
+        );
+        assert!(
+            !state.has_turns(),
+            "all scheduler containers must be drained"
+        );
+        assert_all_containers_failed(rxs, "returned an invalid result");
     }
 }

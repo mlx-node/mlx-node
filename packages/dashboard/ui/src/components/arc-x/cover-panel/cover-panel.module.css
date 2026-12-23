@@ -1,0 +1,77 @@
+.root {
+  --cover-ground: var(--surface-muted);
+  --cover-edge: var(--border);
+  --cover-dot: var(--border-strong);
+  position: relative;
+  isolation: isolate;
+  min-width: 0;
+  overflow: clip;
+  padding: var(--space-5);
+  border: 1px solid var(--cover-edge);
+  border-radius: var(--radius-surface);
+  background: var(--cover-ground);
+  color: var(--foreground);
+}
+
+.root[data-inset] {
+  padding: var(--space-4);
+  border-radius: var(--radius-panel);
+}
+
+/* The tints of a badge. */
+.root:not([data-tone='neutral']) {
+  --cover-ground: color-mix(in oklab, var(--cover-hue) 10%, var(--surface));
+  --cover-edge: color-mix(in oklab, var(--cover-hue) 14%, var(--border));
+  --cover-dot: color-mix(in oklab, var(--cover-hue) 36%, transparent);
+}
+
+:global(:root[data-theme='dark']) .root:not([data-tone='neutral']) {
+  --cover-ground: color-mix(in oklab, var(--cover-hue) 12%, var(--surface));
+  --cover-edge: color-mix(in oklab, var(--cover-hue) 22%, var(--border));
+}
+
+.root[data-tone='info'] {
+  --cover-hue: var(--info);
+}
+
+.root[data-tone='success'] {
+  --cover-hue: var(--success);
+}
+
+.root[data-tone='warning'] {
+  --cover-hue: var(--warning);
+}
+
+.root[data-tone='danger'] {
+  --cover-hue: var(--danger);
+}
+
+/* The dots are strongest at the end and gone where the words start. */
+.root::before {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background: radial-gradient(circle, var(--cover-dot) 0.75px, transparent 1.25px) 100% 0 / 12px 12px;
+  content: '';
+  mask-image: linear-gradient(to left, black, transparent 45%);
+}
+
+.title {
+  margin: 0;
+  font-size: calc(1em * 16 / 13);
+  font-weight: 500;
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+.subtitle {
+  margin: var(--space-0-5) 0 0;
+  color: var(--text-secondary);
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+.more {
+  min-width: 0;
+  margin-top: var(--space-3);
+}

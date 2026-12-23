@@ -45,7 +45,7 @@ use super::decoder_layer::{AttentionType, MLPType};
 use super::model::Qwen35FamilyCommand;
 use super::model::{Qwen3_5Model, Qwen35Inner};
 #[cfg(not(feature = "test-hooks"))]
-pub(crate) use super::persistence_moe::load_moe_with_source;
+pub(crate) use super::persistence_moe::load_moe_with_source_options;
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) use super::persistence_moe::parse_moe_config;
 pub use super::persistence_moe::{
@@ -54,7 +54,8 @@ pub use super::persistence_moe::{
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use super::persistence_moe::{
-    load_moe_tool_source, load_moe_with_source, parse_moe_config, sanitize_weights_moe,
+    load_moe_tool_source, load_moe_with_source, load_moe_with_source_options, parse_moe_config,
+    sanitize_weights_moe,
 };
 pub(crate) use super::persistence_moe::{mtp_expert_keys, settled_compute_dtype};
 use crate::models::quantized_linear::{
@@ -3762,11 +3763,6 @@ pub fn apply_weights_inner(
 /// `result_type(scales, biases)` for affine but bf16 for K-quant/IQ/mxfp
 /// (whose `.scales` hold integer sub-block codes — the fp16 super-scale lives
 /// in `.biases`). Dense tables emit their own dtype.
-#[cfg(not(feature = "test-hooks"))]
-pub(crate) fn embedding_compute_dtype(params: &HashMap<String, MxArray>) -> DType {
-    compute_dtype_of(&params_dtype(params))
-}
-
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn embedding_compute_dtype(params: &HashMap<String, MxArray>) -> DType {
@@ -3783,6 +3779,68 @@ pub(crate) fn compute_dtype_of(dtype_of: &dyn Fn(&str) -> Option<DType>) -> DTyp
         })
         .or_else(|| dtype_of("embedding.weight"))
         .unwrap_or(DType::BFloat16)
+}
+
+/// Whether a raw `config.json` marks a Qwen3.5 GGUF checkpoint
+/// (`qwen35_gguf_gdn_layout` is stamped on every Qwen3.5 GGUF import).
+pub(crate) fn raw_is_qwen35_gguf(raw: &Value) -> bool {
+    raw.get("qwen35_gguf_gdn_layout")
+        .and_then(Value::as_str)
+        .is_some()
+}
+
+/// Qwen3.5 compute dtype resolved from `dtype_of` and whether the checkpoint
+/// is a Qwen3.5 GGUF (`config.qwen35_gguf_gdn_layout.is_some()`).
+///
+/// GGUF affine imports (e.g. `Q8_0`) store `embedding.scales` in `Float16`
+/// (matching GGUF's `ggml_fp16_t` block scale), whereas Qwen3.5 computes in
+/// `BFloat16` (avoiding FP16 residual overflow, enabling the `int8` KV cache,
+/// and unlocking CUDA `keep_cuda_q8_f16`). Non-GGUF safetensors FP16
+/// checkpoints (`is_gguf == false`) keep `Float16` unchanged.
+pub(crate) fn qwen35_compute_dtype_for_gguf(
+    is_gguf: bool,
+    dtype_of: &dyn Fn(&str) -> Option<DType>,
+) -> DType {
+    match compute_dtype_of(dtype_of) {
+        DType::Float16 if is_gguf => DType::BFloat16,
+        other => other,
+    }
+}
+
+/// [`qwen35_compute_dtype_for_gguf`] over a parsed [`Qwen3_5Config`].
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn qwen35_compute_dtype(
+    config: &Qwen3_5Config,
+    dtype_of: &dyn Fn(&str) -> Option<DType>,
+) -> DType {
+    qwen35_compute_dtype_for_gguf(config.qwen35_gguf_gdn_layout.is_some(), dtype_of)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn qwen35_compute_dtype(
+    config: &Qwen3_5Config,
+    dtype_of: &dyn Fn(&str) -> Option<DType>,
+) -> DType {
+    qwen35_compute_dtype_for_gguf(config.qwen35_gguf_gdn_layout.is_some(), dtype_of)
+}
+
+/// [`qwen35_compute_dtype`] over a loaded `params` map.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn qwen35_embedding_compute_dtype(
+    config: &Qwen3_5Config,
+    params: &HashMap<String, MxArray>,
+) -> DType {
+    qwen35_compute_dtype(config, &params_dtype(params))
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn qwen35_embedding_compute_dtype(
+    config: &Qwen3_5Config,
+    params: &HashMap<String, MxArray>,
+) -> DType {
+    qwen35_compute_dtype(config, &params_dtype(params))
 }
 
 /// A sanitized key's dtype in `params`.
@@ -3824,7 +3882,8 @@ pub fn pin_load_kv_format(
     requested: Option<crate::transformer::KvFormat>,
     params: &HashMap<String, MxArray>,
 ) -> crate::transformer::KvFormat {
-    config.pin_kv_format(requested, embedding_compute_dtype(params))
+    let compute = qwen35_embedding_compute_dtype(config, params);
+    config.pin_kv_format(requested, compute)
 }
 
 /// Production load variant that also returns every model-owned plain-E4M3
@@ -3961,14 +4020,13 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
     let tiled_prefixes = std::cell::RefCell::new(Vec::<String>::new());
 
     // Sidecar params (norm/conv f32 tensors) fold down to THIS dtype — never
-    // blanket-bf16 on non-CLEF loads, so an f32/f16-compute checkpoint keeps
-    // matching numerics. CLEF pins its residual stream to bf16 in
-    // `decide_clef`, so its compute_dtype is always bf16 even when a Q8_0 GGUF
-    // stores Float16 `embedding.scales`.
+    // blanket-bf16 on non-CLEF safetensors loads, so an f32/f16-compute
+    // safetensors checkpoint keeps matching numerics. Qwen3.5 GGUFs (whose
+    // Q8_0 `embedding.scales` are Float16) and CLEF both resolve to BFloat16.
     let compute_dtype = if clef.is_some() {
         DType::BFloat16
     } else {
-        embedding_compute_dtype(params)
+        qwen35_embedding_compute_dtype(config, params)
     };
     let norm_dtype = if preserve_fp32_norms {
         DType::Float32
@@ -4220,6 +4278,9 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
                 plq.bits,
                 embed_mode,
             )?;
+            if scales.dtype()? == DType::Float16 && compute_dtype == DType::BFloat16 {
+                inner.embedding.set_packed_output_dtype(DType::BFloat16);
+            }
             info!(
                 "Loaded packed-quantized embedding ({}-bit {embed_mode}, gather-dequant lookup; packed matmul for tied lm_head)",
                 plq.bits
@@ -4233,6 +4294,9 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
                 plq.bits,
                 embed_mode,
             )?;
+            if scales.dtype()? == DType::Float16 && compute_dtype == DType::BFloat16 {
+                inner.embedding.cast_dense_weight(DType::BFloat16)?;
+            }
             info!(
                 "Loaded dense embedding decoded from {}-bit {embed_mode} (full-table dequant; dense lookup/matmul)",
                 plq.bits
@@ -4243,6 +4307,9 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
         // reach the dense lookup / tied-lm_head matmul.
         ensure_dense_weight_floating("embedding.weight", w)?;
         inner.embedding.set_weight(w)?;
+        if w.dtype()? == DType::Float16 && compute_dtype == DType::BFloat16 {
+            inner.embedding.cast_dense_weight(DType::BFloat16)?;
+        }
     }
     if let Some(rt) = prism {
         inner.embedding.set_hadamard(rt.embedding())?;
@@ -5252,7 +5319,36 @@ pub async fn load_with_source(
     disk: crate::disk_tier::DiskTierOptions,
     progress: Arc<crate::engine::load_progress::LoadProgressCell>,
 ) -> Result<Qwen3_5Model> {
-    load_with_thread_impl(
+    load_with_source_options(
+        source,
+        draft_model_path,
+        kv_format,
+        activations,
+        max_memory_bytes,
+        max_context,
+        decode_share,
+        disk,
+        progress,
+        false,
+    )
+    .await
+}
+
+/// The caller releases `source`'s lease when this fails.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn load_with_source_options(
+    source: &CheckpointSource,
+    draft_model_path: Option<String>,
+    kv_format: Option<crate::transformer::KvFormat>,
+    activations: crate::transformer::Activations,
+    max_memory_bytes: Option<u64>,
+    max_context: Option<u32>,
+    decode_share: f64,
+    disk: crate::disk_tier::DiskTierOptions,
+    progress: Arc<crate::engine::load_progress::LoadProgressCell>,
+    disable_vision: bool,
+) -> Result<Qwen3_5Model> {
+    load_with_thread_impl_inner(
         source,
         draft_model_path,
         kv_format,
@@ -5264,6 +5360,7 @@ pub async fn load_with_source(
         LoadKind::Standard,
         true,
         progress,
+        disable_vision,
     )
     .await
 }
@@ -5609,6 +5706,38 @@ pub async fn load_with_thread_impl(
     warm: bool,
     progress: Arc<crate::engine::load_progress::LoadProgressCell>,
 ) -> Result<Qwen3_5Model> {
+    load_with_thread_impl_inner(
+        source,
+        draft_model_path,
+        kv_format,
+        activations,
+        max_memory_bytes,
+        max_context,
+        decode_share,
+        disk,
+        load_kind,
+        warm,
+        progress,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_with_thread_impl_inner(
+    source: &CheckpointSource,
+    draft_model_path: Option<String>,
+    kv_format: Option<crate::transformer::KvFormat>,
+    activations: crate::transformer::Activations,
+    max_memory_bytes: Option<u64>,
+    max_context: Option<u32>,
+    decode_share: f64,
+    disk: crate::disk_tier::DiskTierOptions,
+    load_kind: LoadKind,
+    warm: bool,
+    progress: Arc<crate::engine::load_progress::LoadProgressCell>,
+    disable_vision: bool,
+) -> Result<Qwen3_5Model> {
     let clef = load_kind.is_clef();
     let clairic = load_kind.is_clairic();
     let non_standard = !load_kind.is_standard();
@@ -5620,7 +5749,7 @@ pub async fn load_with_thread_impl(
         CheckpointSource::Dir(_) => None,
         CheckpointSource::Gguf(checkpoint) => {
             checkpoint.check_asset_config()?;
-            Some(checkpoint.preload_input_with_preserved_norms(true, clairic))
+            Some(checkpoint.preload_input_with_preserved_norms(!disable_vision, clairic))
         }
     };
     let planes_admission = PlanesAdmission::of(
@@ -5904,7 +6033,7 @@ pub async fn load_with_thread_impl(
                     .as_mut()
                     .map(|preload| std::mem::take(&mut preload.planes))
                     .unwrap_or_default();
-                let mut raw_params = load_checkpoint(path, true, preload.as_mut())?;
+                let mut raw_params = load_checkpoint(path, !disable_vision, preload.as_mut())?;
                 let mut load_cuda_budget = preload.as_mut().and_then(|p| p.cuda_budget.take());
                 if load_cuda_budget.is_none() && clef && crate::accelerator::cuda_ops_available() {
                     load_cuda_budget = Some(CudaDeviceBudget::for_current_device());
@@ -6015,6 +6144,14 @@ pub async fn load_with_thread_impl(
                 }
 
                 let (text_raw_params, vision_params) = split_qwen35_vision_text_params(raw_params);
+                let vision_params = if disable_vision {
+                    if vision_params.is_some() {
+                        info!("Qwen3.5: disable_vision=true — skipping vision encoder load.");
+                    }
+                    None
+                } else {
+                    vision_params
+                };
                 let has_vision = vision_params.is_some();
 
                 // Sanitize weights

@@ -1,4 +1,5 @@
-import { useRef, type CSSProperties, type ReactElement } from 'react';
+import { motion, useMotionValue, useMotionValueEvent, type MotionValue } from 'motion/react';
+import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactElement } from 'react';
 
 import { resample } from '../chart/morph';
 import { MorphPath } from '../chart/morph-path';
@@ -16,6 +17,12 @@ export interface MiniSparkProps {
   label: string;
   /** Default var(--text-muted); the last point in var(--series-1). */
   color?: string;
+  /** The last point in its own color. */
+  endColor?: string;
+  /** false = no line at the bottom. Default true. */
+  base?: boolean;
+  /** false = the line stands from the first look, with no trace. Default true. */
+  trace?: boolean;
   /** Default 64. */
   width?: number;
   /** Default 24. */
@@ -25,10 +32,29 @@ export interface MiniSparkProps {
 const MAX_POINTS = 60;
 const PAD = 3;
 
+/** The dot at the last point. It goes with the line to new data, on the same progress value. */
+function EndDot(props: { x: number; y: number; signature: string; progress: MotionValue<number> }): ReactElement {
+  const { y, signature, progress } = props;
+  const cy = useMotionValue(y);
+  const way = useRef({ from: y, to: y, signature });
+  useLayoutEffect(() => {
+    if (way.current.signature === signature) way.current.to = y;
+    else way.current = { from: cy.get(), to: y, signature };
+    if (progress.get() >= 1) cy.set(y);
+  });
+  useMotionValueEvent(progress, 'change', (t) => {
+    const { from, to } = way.current;
+    cy.set(t >= 1 ? to : from + (to - from) * t);
+  });
+  return <motion.circle className={styles.end} cx={props.x} cy={cy} r={2.5} data-entrance-last="" />;
+}
+
 /** A sparkline beside a value: no axis, gaps for null, an end dot; traces once per mount, then reshapes to any new data. */
 export function MiniSpark(props: MiniSparkProps): ReactElement {
   const ref = useRef<SVGSVGElement | null>(null);
-  const entrance = useEntrance(ref);
+  const seen = useEntrance(ref);
+  const [traces] = useState(props.trace !== false);
+  const entrance = traces ? seen : 'done';
   const rich = useRichMotion();
   const width = props.width ?? 64;
   const height = props.height ?? 24;
@@ -54,7 +80,7 @@ export function MiniSpark(props: MiniSparkProps): ReactElement {
   const sx = sampleXs(motionX.morphSamples, xs[0] ?? 0, xs[xs.length - 1] ?? 0);
   const style = {
     '--spark-line': props.color ?? 'var(--text-muted)',
-    '--spark-end': props.color ?? 'var(--series-1)',
+    '--spark-end': props.endColor ?? props.color ?? 'var(--series-1)',
   } as CSSProperties;
 
   return (
@@ -69,7 +95,9 @@ export function MiniSpark(props: MiniSparkProps): ReactElement {
       data-entrance={entrance}
       style={style}
     >
-      <line className={styles.base} x1={0} x2={width} y1={height - 0.5} y2={height - 0.5} />
+      {props.base === false ? null : (
+        <line className={styles.base} x1={0} x2={width} y1={height - 0.5} y2={height - 0.5} />
+      )}
       <g className={styles.trace} data-entrance-last={end === null ? '' : undefined}>
         {rich ? (
           <MorphPath
@@ -87,7 +115,7 @@ export function MiniSpark(props: MiniSparkProps): ReactElement {
           <circle key={String(point.x)} className={styles.lone} cx={point.x} cy={point.y} r={1.25} />
         ))}
       </g>
-      {end !== null ? <circle className={styles.end} cx={end.x} cy={end.y} r={2.5} data-entrance-last="" /> : null}
+      {end !== null ? <EndDot x={end.x} y={end.y} signature={signature} progress={progress} /> : null}
     </svg>
   );
 }

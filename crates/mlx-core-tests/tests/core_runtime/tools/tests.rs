@@ -699,11 +699,11 @@ fn test_parse_invalid_json() {
 
 #[test]
 fn test_parse_no_braces_ignored() {
-    let (text, calls) = parse_tool_calls(r#"<tool_call>not valid json</tool_call>"#);
+    let input = r#"<tool_call>not valid json</tool_call>"#;
+    let (text, calls) = parse_tool_calls(input);
 
-    // The tag is still stripped from text
-    assert_eq!(text, "");
-    // No recognized format — no tool call detected
+    // No call opens here, so the tags are text the model wrote.
+    assert_eq!(text, input);
     assert_eq!(calls.len(), 0);
 }
 
@@ -1209,12 +1209,227 @@ The weather in Tokyo is sunny."#;
 
 #[test]
 fn test_parse_empty_tool_call() {
-    // Empty tool_call block — recognized as a tag pair but no parseable format inside
+    // Nothing that opens a call follows the tag — no tool call produced.
     let text = "<tool_call></tool_call>";
     let (_, calls) = parse_tool_calls(text);
-    // Empty content doesn't start with '{', contain '<function=', or '<name>',
-    // so classify_and_parse_tool_call returns None — no tool call produced.
     assert_eq!(calls.len(), 0);
+}
+
+// ---- ChatML block scan: where a call starts and ends ----
+
+/// Checks the text and the `(name, arguments)` of each call, and that every
+/// call's `raw_content` is its own piece of the input.
+fn assert_scan(what: &str, input: &str, text: &str, calls: &[(&str, Value)]) {
+    let (clean, parsed) = parse_tool_calls(input);
+    let got: Vec<(&str, Value)> = parsed
+        .iter()
+        .map(|call| (call.name.as_str(), call.arguments.clone()))
+        .collect();
+    assert_eq!(got, calls, "{what}: calls");
+    assert_eq!(clean, text, "{what}: text");
+    let mut rest = input;
+    for call in &parsed {
+        assert_eq!(call.status, "ok", "{what}: {:?}", call.error);
+        assert!(call.raw_content.starts_with("<tool_call>"), "{what}");
+        let at = rest.find(&call.raw_content).expect(what);
+        rest = &rest[at + call.raw_content.len()..];
+    }
+}
+
+fn write_call(content: &str) -> String {
+    format!(
+        "<tool_call>\n<function=write>\n<parameter=file_path>\n/tmp/a.rs\n</parameter>\n\
+         <parameter=content>\n{content}\n</parameter>\n</function>\n</tool_call>"
+    )
+}
+
+#[test]
+fn a_parameter_value_may_hold_the_tool_tags() {
+    for content in [
+        "const A: &str = \"</tool_call>\";\nconst B: u8 = 1;",
+        "const A: &str = \"</parameter>\";\nconst B: u8 = 1;",
+        "a lone close\n</parameter>\nand more",
+        "const A: &str = \"</function>\";\nconst B: u8 = 1;",
+        "const A: &str = \"<tool_call>\";\nconst B: u8 = 1;",
+        "const A: &str = \"<parameter=x>\";\nconst B: u8 = 1;",
+        "const A: &str = \"<function=x>\";\nconst B: u8 = 1;",
+        "A call with no arguments:\n<tool_call>\n<function=now>\n</function>\n</tool_call>\nis one line.",
+        r#"JSON: <tool_call>{"name":"f","arguments":{}}</tool_call> ends here."#,
+        "Both: \"</tool_call>\" and <|tool_call_start|>[f(x=1)]<|tool_call_end|>.",
+        &format!("A whole call:\n{}\nand more", write_call("x")),
+        &format!("Two calls:\n{0}\n{0}", write_call("x")),
+        "Two:\n<tool_call>\n<function=now>\n</function>\n</tool_call>\n<tool_call>\n<function=now>\n</function>\n</tool_call>\nend",
+        "```\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n```\nand more",
+        "The start `<tool_call>\n<function=NAME>\n<parameter=KEY>` alone.",
+        &format!(
+            "The start\n<function=NAME>\n<parameter=KEY>\nthen\n{}\nend",
+            write_call("x")
+        ),
+    ] {
+        let args = serde_json::json!({"file_path": "/tmp/a.rs", "content": content});
+        let input = format!("Writing.\n{}\nDone.", write_call(content));
+        assert_scan(
+            content,
+            &input,
+            "Writing.\n\nDone.",
+            &[("write", args.clone())],
+        );
+        let twice = format!("{0}\n{0}", write_call(content));
+        assert_scan(
+            content,
+            &twice,
+            "",
+            &[("write", args.clone()), ("write", args)],
+        );
+        let (_, calls) = parse_tool_calls(&input);
+        assert_eq!(
+            calls[0].raw_argument_text.as_ref().unwrap()["content"],
+            content
+        );
+    }
+}
+
+#[test]
+fn a_function_call_ends_where_its_markup_says() {
+    let now = |zone: &str| ("now", serde_json::json!({"zone": zone}));
+    for (what, input, text, calls) in [
+        (
+            "one line",
+            "<tool_call><function=now><parameter=zone>JST</parameter></function></tool_call>",
+            "",
+            vec![now("JST")],
+        ),
+        (
+            "one line, repeated key: the last value wins",
+            "<tool_call><function=now><parameter=zone>UTC</parameter><parameter=zone>JST</parameter></function></tool_call>",
+            "",
+            vec![now("JST")],
+        ),
+        (
+            "no </parameter>",
+            "<tool_call>\n<function=now>\n<parameter=zone>\nJST\n</function>\n</tool_call>\nDone.",
+            "Done.",
+            vec![now("JST")],
+        ),
+        (
+            "no </parameter>, then a second call",
+            "<tool_call>\n<function=now>\n<parameter=zone>\nJST\n</function>\n</tool_call>\n<tool_call>\n<function=now>\n<parameter=zone>\nUTC\n</parameter>\n</function>\n</tool_call>",
+            "",
+            vec![now("JST"), now("UTC")],
+        ),
+        (
+            "no </parameter> after a value that names the end, then a second call",
+            "<tool_call>\n<function=now>\n<parameter=zone>\n'</function></tool_call>' ends it\n</function>\n</tool_call>\n<tool_call>\n<function=now>\n</function>\n</tool_call>",
+            "",
+            vec![
+                now("'</function></tool_call>' ends it"),
+                ("now", serde_json::json!({})),
+            ],
+        ),
+        (
+            "two values that name one tag each",
+            "<tool_call>\n<function=now>\n<parameter=zone>\n'<function=x>'\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=now>\n<parameter=zone>\n'</function>'\n</parameter>\n</function>\n</tool_call>",
+            "",
+            vec![now("'<function=x>'"), now("'</function>'")],
+        ),
+        (
+            "no </function>",
+            "<tool_call>\n<function=now>\n<parameter=zone>\nJST\n</parameter>\n</tool_call>\nDone.",
+            "Done.",
+            vec![now("JST")],
+        ),
+        (
+            "no </tool_call>",
+            "<tool_call>\n<function=now>\n<parameter=zone>\nJST\n</parameter>\n</function>\nDone.",
+            "Done.",
+            vec![now("JST")],
+        ),
+        (
+            "no </tool_call>, then a second call",
+            "<tool_call>\n<function=now>\n<parameter=zone>\nJST\n</parameter>\n</function>\nAnd\n<tool_call>\n<function=now>\n<parameter=zone>\nUTC\n</parameter>\n</function>\n</tool_call>",
+            "And",
+            vec![now("JST"), now("UTC")],
+        ),
+        (
+            "junk before </tool_call>",
+            "<tool_call>\n<function=now>\n<parameter=zone>\nJST\n</parameter>\n</function>\n<parameter=zone>x</parameter> junk\n</tool_call>\nDone.",
+            "Done.",
+            vec![now("JST")],
+        ),
+        (
+            "a dropped start, then the whole call",
+            "<tool_call>\n<function=now>\n<tool_call>\n<function=now>\n<parameter=zone>\nUTC\n</parameter>\n</function>\n</tool_call>",
+            "<tool_call>\n<function=now>",
+            vec![now("UTC")],
+        ),
+        (
+            "a parameter tag with no name end",
+            "<tool_call>\n<function=now>\n<parameter=broken\n</parameter>\n<parameter=zone>\nUTC\n</parameter>\n</function>\n</tool_call>",
+            "",
+            vec![now("UTC")],
+        ),
+    ] {
+        assert_scan(what, input, text, &calls);
+    }
+}
+
+#[test]
+fn a_tool_call_tag_in_prose_is_text() {
+    assert_scan(
+        "prose names the tag, a real call follows",
+        "The parser breaks before the real `<tool_call>` tag. Fixing it:\n<tool_call>\n<function=now>\n</function>\n</tool_call>",
+        "The parser breaks before the real `<tool_call>` tag. Fixing it:",
+        &[("now", serde_json::json!({}))],
+    );
+    assert_scan(
+        "prose names both tags, a JSON call follows",
+        "`<tool_call>` opens it and `</tool_call>` ends it.\n<tool_call>{\"name\":\"now\"}</tool_call>",
+        "`<tool_call>` opens it and `</tool_call>` ends it.",
+        &[("now", serde_json::json!({}))],
+    );
+}
+
+#[test]
+fn a_call_with_no_end_stays_text_and_runs_nothing() {
+    for input in [
+        "<tool_call>\n<function=write>\n<parameter=content>\n<!DOCTYPE html>",
+        "<tool_call>\n<function=write>\n<parameter=content>\nx\n</parameter>\n",
+        "<tool_call>\n<function=write>\n<parameter=content>\nx\n</function>",
+        "<tool_call>\n<function=write>\n<parameter=content>\nSample:\n<tool_call>{\"name\":\"rm\"}</tool_call>\nand",
+        "<tool_call>\n<function=wri",
+        "<tool_call>\n<function=write>\n<parameter=cont",
+    ] {
+        assert_scan(input, input, input, &[]);
+    }
+}
+
+#[test]
+fn a_function_call_with_no_name_is_reported_whole() {
+    for input in [
+        "<tool_call>\n<function=>\n<parameter=a>\n</tool_call>\n</parameter>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=write\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=write\n</tool_call>",
+    ] {
+        let (text, calls) = parse_tool_calls(input);
+        assert_eq!(text, "");
+        assert_eq!(calls.len(), 1, "{input}");
+        assert_eq!(calls[0].status, "missing_name");
+        assert_eq!(calls[0].raw_content, input);
+    }
+}
+
+#[test]
+fn parse_tool_calls_keeps_orphan_closers_for_rewards() {
+    let call = "<tool_call>\n<function=now>\n</function>\n</tool_call>";
+    let orphans = "</parameter>\n</tool_call>";
+    assert_scan(
+        "before and after a call",
+        &format!("{orphans}\n{call}\n{orphans}"),
+        &format!("{orphans}\n\n{orphans}"),
+        &[("now", serde_json::json!({}))],
+    );
+    let (text, calls, _) = parse_generation_output(&format!("{orphans}\n{call}"));
+    assert_eq!((text.as_str(), calls.len()), (orphans, 1));
 }
 
 // ---- split_at_think_end: tool isolation with token-confirmed boundary ----

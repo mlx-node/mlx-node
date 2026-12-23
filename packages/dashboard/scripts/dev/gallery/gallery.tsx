@@ -56,6 +56,12 @@ import {
   TimelineSection,
   TrendSection,
 } from './data-sections';
+import { GenUiChartsSection } from './genui-charts-sections';
+import { GenUiPageSection } from './genui-page-sections';
+import { GenUiPartsSection } from './genui-parts-sections';
+import { GenUiRouteSection } from './genui-route-sections';
+import { GenUiSettledSection, GenUiStatesSection, GenUiStreamingSection } from './genui-sections';
+import { GenUiTravelSection } from './genui-travel-sections';
 import {
   AgentMarkSection,
   ChoiceSection,
@@ -577,6 +583,54 @@ function Gallery(): ReactElement {
         note="Python, TypeScript, shell, JSON and diff fences in syntax colors; the untagged and the Ruby fence stay plain. The second answer streams 7 characters every 10 ms. The last panel is 2,000 lines."
       >
         <CodeHighlightSection />
+      </Section>
+      <Section
+        title="Generated views · settled"
+        note="The engine's recordings from their snapshots. Controls work: a stand-in host echoes values after 90 ms; Book, an option or a button shows its check for 1.2 s, then the picked look stays."
+      >
+        <GenUiSettledSection />
+      </Section>
+      <Section
+        title="Generated views · streaming"
+        note="The same recordings call by call, one every 45 ms: parts fade in and rise as they arrive; the hotel view is built after the answer (building, then the parts)."
+      >
+        <GenUiStreamingSection />
+      </Section>
+      <Section
+        title="Generated views · states"
+        note="What no recording holds: broken and failed inline views (code + Fix), a waiting inline view (nothing), a pass building, failed (Try again, Show source), refused (the problem line), and line and area charts."
+      >
+        <GenUiStatesSection />
+      </Section>
+      <Section
+        title="Generated views · more charts"
+        note="Share, radar, funnel, flow, rings and the trend of a stat, in a wide card and at the width of a phone, with the edge cases of docs/intelligent-ui-components.md. Sliders change the values."
+      >
+        <GenUiChartsSection />
+      </Section>
+      <Section
+        title="Generated views · more parts"
+        note="Code steps, timeline, details, rating, checks, date and time fields, in a wide card and at the width of a phone. Controls work: a stand-in host echoes values."
+      >
+        <GenUiPartsSection />
+      </Section>
+      <Section
+        title="Generated views · maps"
+        note="The sketch map of a way with its stops, in a wide card and at the width of a phone: real answers of the local model, water and parks, a place that comes twice, and a map that grows while it streams."
+      >
+        <GenUiRouteSection />
+      </Section>
+      <Section
+        title="Generated views · travel"
+        note="Cover, tickets, forecast, map buttons, and a timeline with ways, ends and parts inside."
+      >
+        <GenUiTravelSection />
+      </Section>
+      <Section
+        title="Generated views · a view as a page"
+        note="A small chat: the button on the top edge of a view opens it as a page over the whole box, in sight for a view with a cover, tabs or a map, else with the pointer. What is picked and set is the same in both. The buttons over the box act while a page is open."
+      >
+        <GenUiPageSection />
       </Section>
       <Section
         title="PlanList, EventRow, RuleLabel, ThreadMark"

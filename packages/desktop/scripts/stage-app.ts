@@ -27,6 +27,7 @@ import {
   APP_MAX_FILES,
   APP_PINNED_MODULES,
   APP_PRELOAD,
+  GENUI_ADDON_FILES,
   type WorkspaceFile,
 } from './app-layout.js';
 
@@ -38,6 +39,13 @@ export function runtimeBuildFiles(platform: NodeJS.Platform = 'darwin'): readonl
   if (platform === 'win32') return WINDOWS_RUNTIME_BUILD_FILES;
   if (platform === 'linux') return LINUX_RUNTIME_BUILD_FILES;
   return RUNTIME_BUILD_FILES;
+}
+
+/** The `@mlx-node/genui` addon file the app of `platform` ships. */
+export function genuiAddonFile(platform: NodeJS.Platform = 'darwin'): string {
+  if (platform === 'win32') return GENUI_ADDON_FILES.win32;
+  if (platform === 'linux') return GENUI_ADDON_FILES.linux;
+  return GENUI_ADDON_FILES.darwin;
 }
 
 /**
@@ -691,6 +699,11 @@ export async function stageApp(opts: StageAppOptions): Promise<StageResult> {
     if (name === '@mlx-node/core') {
       const binding = join(modules, name, 'index.cjs');
       writeFileSync(binding, scopeCoreNativeOverride(readFileSync(binding, 'utf8')));
+    }
+    if (name === '@mlx-node/genui') {
+      const addon = join(from, genuiAddonFile(opts.platform));
+      if (!existsSync(addon)) throw new Error(`Missing the genui addon ${addon}. Run: yarn build:native`);
+      cpSync(addon, join(modules, name, genuiAddonFile(opts.platform)));
     }
   }
   const pruned = pruneNonRuntime(modules);

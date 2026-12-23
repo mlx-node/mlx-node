@@ -55,7 +55,7 @@ fn pool_needs_a_prefill_kernel_geometry() {
         let want = match format {
             KvFormat::Int8 => MetalDtype::Int8,
             KvFormat::Bf16 => MetalDtype::BFloat16,
-            KvFormat::Nvfp4 => unreachable!("loop tests only Int8 and Bf16"),
+            KvFormat::Nvfp4 | KvFormat::Fp8 => unreachable!("loop tests only Int8 and Bf16"),
         };
         for (heads, bs) in [((24, 4, 256), 16), ((32, 2, 256), 32), ((16, 4, 128), 16)] {
             assert_eq!(
@@ -1301,6 +1301,47 @@ fn moe_estimate_aligns_the_affine_embedding() {
     std::fs::remove_dir_all(&draft).unwrap();
     assert_eq!(moe, DType::BFloat16);
     assert_eq!(dense, DType::Float16);
+}
+
+#[test]
+fn gguf_q8_0_checkpoint_header_resolves_bf16_for_dense_and_moe() {
+    let target = estimate_fixture_dir("compute-gguf-q8");
+    let draft = estimate_fixture_dir("compute-gguf-q8-draft");
+    write_27b_fixture(&target, &draft);
+    let config_path = target.join("config.json");
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    raw["qwen35_gguf_gdn_layout"] = serde_json::json!("tiled");
+    std::fs::write(&config_path, serde_json::to_string(&raw).unwrap()).unwrap();
+    write_safetensors(
+        &target.join("model.safetensors"),
+        &[
+            ("model.language_model.embed_tokens.weight", "U32", &[8, 1]),
+            ("model.language_model.embed_tokens.scales", "F16", &[8, 1]),
+            ("model.language_model.embed_tokens.biases", "F16", &[8, 1]),
+            (
+                "model.language_model.layers.0.input_layernorm.weight",
+                "F32",
+                &[4],
+            ),
+            ("model.language_model.norm.weight", "F32", &[4]),
+        ],
+    );
+    let source = CheckpointSource::Dir(target.clone());
+    assert_eq!(
+        checkpoint_header(&source, false)
+            .expect("dense GGUF Q8_0 compute dtype")
+            .compute,
+        DType::BFloat16
+    );
+    assert_eq!(
+        checkpoint_header(&source, true)
+            .expect("MoE GGUF Q8_0 compute dtype")
+            .compute,
+        DType::BFloat16
+    );
+    std::fs::remove_dir_all(&target).unwrap();
+    std::fs::remove_dir_all(&draft).unwrap();
 }
 
 /// The MTP head's tensors in the raw checkpoint naming, every one present

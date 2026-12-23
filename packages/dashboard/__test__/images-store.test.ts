@@ -111,6 +111,31 @@ describe('ImageStore', () => {
     expect(second.list()).toEqual([young, old]);
   });
 
+  it('persists rewrittenPrompt and tolerates legacy records without it while rejecting invalid values', async () => {
+    const first = open();
+    await first.load();
+    const withRewrite = await first.add(
+      draft({ rewrittenPrompt: 'A vivid red fox sitting under northern lights' }),
+      png(64, 64),
+    );
+    clock += 1000;
+    const withNull = await first.add(draft({ rewrittenPrompt: null }), png(64, 64));
+    clock += 1000;
+    const legacy = await first.add(draft(), png(64, 64));
+
+    const badId = randomUUID();
+    const raw = JSON.parse(readFileSync(join(dir, HIDDEN_DIR, `${legacy.id}.json`), 'utf8')) as Record<string, unknown>;
+    writeFileSync(join(dir, HIDDEN_DIR, `${badId}.json`), JSON.stringify({ ...raw, id: badId, rewrittenPrompt: 123 }));
+
+    const second = open();
+    await second.load();
+    expect(second.list()).toEqual([legacy, withNull, withRewrite]);
+    expect(second.get(withRewrite.id)?.rewrittenPrompt).toBe('A vivid red fox sitting under northern lights');
+    expect(second.get(withNull.id)?.rewrittenPrompt).toBeNull();
+    expect(second.get(legacy.id)?.rewrittenPrompt).toBeUndefined();
+    expect(second.get(badId)).toBeUndefined();
+  });
+
   it('skips a broken record and one whose picture is outside the day folders', async () => {
     const store = open();
     await store.load();

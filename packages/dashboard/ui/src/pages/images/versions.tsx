@@ -1,5 +1,5 @@
-import { ArrowUpRight, Clock3, Square, X } from 'lucide-react';
-import type { ReactElement, ReactNode } from 'react';
+import { ArrowUpRight, Check, ChevronRight, Clock3, Copy, Square, X } from 'lucide-react';
+import { useEffect, useRef, useState, type ReactElement, type ReactNode } from 'react';
 
 import { IconButton } from '../../components/arc-x/icon-button/icon-button';
 import { LiveDot } from '../../components/arc-x/live-dot/live-dot';
@@ -13,6 +13,7 @@ import { runLabel } from './run-pill';
 import styles from './versions.module.css';
 
 const W = IMAGES.view;
+const COPIED_MS = 1_600;
 
 function versionTitle(kind: ImageRecord['kind'], prompt: string, first: boolean): string {
   if (kind === 'import') return W.given;
@@ -108,7 +109,48 @@ export function Versions({ versions, jobs, held, shown, models, onPick }: Versio
   const model = job === null ? (record?.model ?? null) : models[job.task].name;
   const license = model === null ? null : imageModelLicense(model);
   const size = job ?? record;
-  const prompt = (job ?? ended ?? record)?.prompt ?? '';
+  const sizeValue =
+    size === null
+      ? null
+      : job !== null &&
+          job.autoSize === true &&
+          (job.status === 'waiting' || job.status === 'loading' || job.status === 'rewriting')
+        ? IMAGES.composer.autoShape
+        : `${size.width} × ${size.height}`;
+  const active = job ?? ended ?? record;
+  const prompt = active?.prompt ?? '';
+  const rewrittenPrompt = active?.rewrittenPrompt ?? null;
+  const rewrittenKey = record?.id ?? job?.id ?? ended?.id;
+  const hasRewrittenPrompt = typeof rewrittenPrompt === 'string' && rewrittenPrompt.trim() !== '';
+  const [copiedRewritten, setCopiedRewritten] = useState(false);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setCopiedRewritten(false);
+    if (copyTimer.current !== null) {
+      clearTimeout(copyTimer.current);
+      copyTimer.current = null;
+    }
+  }, [rewrittenKey]);
+
+  useEffect(
+    () => () => {
+      if (copyTimer.current !== null) clearTimeout(copyTimer.current);
+    },
+    [],
+  );
+
+  const copyRewrittenPrompt = (): void => {
+    if (!hasRewrittenPrompt || typeof navigator === 'undefined' || navigator.clipboard === undefined) return;
+    void navigator.clipboard.writeText(rewrittenPrompt).then(
+      () => {
+        setCopiedRewritten(true);
+        if (copyTimer.current !== null) clearTimeout(copyTimer.current);
+        copyTimer.current = setTimeout(() => setCopiedRewritten(false), COPIED_MS);
+      },
+      () => {},
+    );
+  };
   return (
     <aside className={styles.root} aria-label={W.about}>
       {versions.length + jobs.length + held.length === 0 ? null : (
@@ -137,7 +179,7 @@ export function Versions({ versions, jobs, held, shown, models, onPick }: Versio
                       waits
                     ) : (
                       <span className={styles.blank}>
-                        <LiveDot tone="success" pulse label={IMAGES.run.drawing} />
+                        <LiveDot tone="success" pulse label={runLabel(item)} />
                       </span>
                     )
                   }
@@ -167,12 +209,40 @@ export function Versions({ versions, jobs, held, shown, models, onPick }: Versio
       <section className={styles.section}>
         <h2 className={styles.heading}>{W.prompt}</h2>
         <p className={styles.prompt}>{prompt === '' ? W.noPrompt : prompt}</p>
+        {hasRewrittenPrompt ? (
+          <details key={rewrittenKey} className={styles.rewritten}>
+            <summary className={styles.rewrittenSummary}>
+              <span className={styles.rewrittenLabel}>
+                <ChevronRight className={styles.rewrittenChevron} size={13} strokeWidth={1.75} aria-hidden="true" />
+                <span>{W.rewrittenPrompt}</span>
+              </span>
+              <button
+                type="button"
+                className={styles.rewrittenCopy}
+                aria-label={copiedRewritten ? W.copied : `${W.copy} ${W.rewrittenPrompt.toLowerCase()}`}
+                onClick={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  copyRewrittenPrompt();
+                }}
+              >
+                {copiedRewritten ? (
+                  <Check size={12} strokeWidth={1.75} aria-hidden="true" />
+                ) : (
+                  <Copy size={12} strokeWidth={1.75} aria-hidden="true" />
+                )}
+                <span>{copiedRewritten ? W.copied : W.copy}</span>
+              </button>
+            </summary>
+            <p className={styles.rewrittenText}>{rewrittenPrompt}</p>
+          </details>
+        ) : null}
       </section>
-      {size === null ? null : (
+      {sizeValue === null ? null : (
         <section className={styles.section}>
           <h2 className={styles.heading}>{W.details}</h2>
           <dl className={styles.facts}>
-            <Fact name={W.size} value={`${size.width} × ${size.height}`} />
+            <Fact name={W.size} value={sizeValue} />
             {job !== null ? (
               <Fact name={W.time} value="…" />
             ) : record !== null && record.elapsedMs !== null ? (

@@ -1377,8 +1377,7 @@ async function hasSiblingMmprojGguf(dir: string): Promise<boolean> {
   try {
     const entries = await readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
-      const lower = entry.name.toLowerCase();
-      if (!lower.startsWith('mmproj-') || !lower.endsWith('.gguf')) continue;
+      if (!isGgufProjectorName(entry.name)) continue;
       if ((await resolveDirentKind(dir, entry)) === 'file') return true;
     }
     return false;

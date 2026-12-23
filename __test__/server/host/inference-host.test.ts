@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { supportsAutomaticDFlash2, type LoadableModel, type LoadModelOptions } from '@mlx-node/lm';
+import { launchPresetFor } from '@mlx-node/lm/family-data';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { discoverMlxModels } from '../../../packages/agent/src/models.js';
@@ -604,6 +605,62 @@ describe('createInferenceHost — the agent hosts thinking options', () => {
       guard: undefined,
       endText: undefined,
     });
+  });
+});
+
+describe('createInferenceHost — the family output cap', () => {
+  async function request(host: InferenceHost, model: string): Promise<void> {
+    const res = await fetch(`${host.url}/v1/messages/count_tokens`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model, messages: [{ role: 'user', content: '.' }] }),
+    });
+    await res.text();
+  }
+
+  function capOf(host: InferenceHost, name: string): number | undefined {
+    const sessions = host.server.registry.getSessionRegistry(name);
+    expect(sessions, name).toBeDefined();
+    return sessions!.outputTokenLimit;
+  }
+
+  /** The cap after each way `swap.ts` binds a name; every one of them writes it again. */
+  async function caps(over: Partial<InferenceHostOptions>): Promise<Record<string, number | undefined>> {
+    const models = { modelsDir: await makeModelsDir(['alpha', 'beta', 'broken']), model: 'alpha' };
+    const first = await start({ ...models, ...over });
+    await request(first, 'first-name');
+    const host = await start({
+      ...models,
+      loadModel: async (path: string) => {
+        if (path.endsWith('broken')) throw new Error('cannot load');
+        return fakeModel();
+      },
+      ...over,
+    });
+    await host.loadModel('alpha');
+    const load = capOf(host, 'alpha');
+    await request(host, 'late-name');
+    const lateAlias = capOf(host, 'late-name');
+    await host.loadModel('beta');
+    const swap = capOf(host, 'beta');
+    await expect(host.loadModel('broken')).rejects.toThrow('cannot load');
+    return { load, lateAlias, swap, failedSwap: capOf(host, 'beta'), firstAlias: capOf(first, 'first-name') };
+  }
+
+  // Mutation: one registration of `swap.ts` takes the cap from the preset itself → that step has it back.
+  it('is the preset with the option absent, and none after a load, an alias, a swap and a failed swap with it', async () => {
+    const preset = launchPresetFor('qwen3_5')!.maxOutputTokens;
+    expect(preset).toBeGreaterThan(0);
+    const each = (cap: number | undefined) => ({
+      load: cap,
+      lateAlias: cap,
+      swap: cap,
+      failedSwap: cap,
+      firstAlias: cap,
+    });
+    expect(await caps({})).toEqual(each(preset));
+    const { uncappedOutput } = sidecarHostOptions({});
+    expect(await caps({ uncappedOutput })).toStrictEqual(each(undefined));
   });
 });
 

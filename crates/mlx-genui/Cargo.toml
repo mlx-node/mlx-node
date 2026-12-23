@@ -1,0 +1,29 @@
+[package]
+name = "mlx-genui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Generated UI engine for the Portato Control Panel: fence scanner, tolerant JSX-subset parser, reconciler"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+memchr = { workspace = true }
+napi = { workspace = true }
+napi-derive = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2 = { workspace = true }
+
+[build-dependencies]
+napi-build = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "genui_bench"
+harness = false

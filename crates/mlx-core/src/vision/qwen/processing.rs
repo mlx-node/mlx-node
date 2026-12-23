@@ -79,6 +79,7 @@ pub(crate) fn qwen35_vl_processor_config() -> ImageProcessorConfig {
 /// Processes images into patches suitable for the vision encoder.
 /// For images (not video), the temporal dimension is handled by
 /// duplicating the frame (temporal_patch_size=2).
+#[derive(Clone)]
 pub struct QwenImageProcessor {
     config: ImageProcessorConfig,
 }
@@ -88,6 +89,20 @@ impl QwenImageProcessor {
         Self {
             config: config.unwrap_or_else(qwen35_vl_processor_config),
         }
+    }
+
+    /// Return a cloned processor with `max_pixels` capped to `max_pixels`
+    /// (clamped into `[min_pixels, self.config.max_pixels]`) when `Some(cap)`
+    /// with `cap > 0`.
+    pub fn with_max_pixels(&self, max_pixels: Option<u32>) -> Self {
+        let mut cfg = self.config.clone();
+        if let Some(cap) = max_pixels
+            && cap > 0
+        {
+            let cap_i32 = i32::try_from(cap).unwrap_or(i32::MAX);
+            cfg.max_pixels = cfg.max_pixels.min(cap_i32).max(cfg.min_pixels);
+        }
+        Self { config: cfg }
     }
 
     /// Get the resize factor (patch_size * merge_size)

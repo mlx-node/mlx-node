@@ -10,12 +10,11 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use mlx_paged_attn::metal::MetalDtype;
 use mlx_sys as sys;
 use napi::{Error, Result};
 
 use crate::array::attention::{scaled_dot_product_attention, scaled_dot_product_attention_causal};
-use crate::array::{DType, MxArray};
+use crate::array::{DType, MxArray, PackedU32Builder};
 use crate::kernels::nemochonk as nc_kernels;
 use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 
@@ -26,8 +25,124 @@ use super::cache::{
 use super::config::{DsaConfig, DsaMode, MoeConfig, NemoChonkConfig};
 use super::weights::{
     NemoChonkBlockFfn, NemoChonkBlockMixer, NemoChonkBlockWeights, NemoChonkDsaWeights,
-    NemoChonkMoeWeights, NemoChonkWeights,
+    NemoChonkGdpWeights, NemoChonkMoeWeights, NemoChonkWeights,
 };
+
+/// Upload an `i32` host slice into an [`MxArray`], routing payloads `>= 16 KiB`
+/// on CUDA through the persistent pinned staging ring (`sync_after_copy = true`)
+/// so MLX's 16 KiB `move_to_device_memory` `encoder.synchronize()` cliff never
+/// stalls the compute stream or breaks CUDA Graph overlap.
+#[inline]
+pub(crate) fn from_i32_cuda_pooled_guard(
+    data: &[i32],
+    shape: &[i64],
+    ctx: &'static str,
+) -> Result<MxArray> {
+    let nbytes = std::mem::size_of_val(data);
+    if crate::accelerator::active_backend() == crate::accelerator::ActiveBackend::CudaGpu
+        && nbytes >= 16_384
+    {
+        let handle = unsafe {
+            sys::mlx_array_from_host_bytes_cuda_pooled(
+                data.as_ptr().cast(),
+                nbytes,
+                shape.as_ptr(),
+                shape.len(),
+                DType::Int32 as i32,
+                true,
+            )
+        };
+        if !handle.is_null() {
+            return MxArray::from_handle(handle, ctx);
+        }
+    }
+    MxArray::from_int32(data, shape)
+}
+
+/// Reusable device-side `[B, max_blocks]` Int32 block-table cache keyed on each
+/// lane's `(metadata_identity, physical_revision, num_blocks)` (plus active
+/// backend). Avoids rebuilding and re-uploading `bt_vec` via `MxArray::from_int32`
+/// on every decode/verify step (which crosses CUDA's 16 KiB synchronous H2D cliff
+/// at long context: e.g. 4 lanes × 4096 blocks = 64 KiB at 128K context with
+/// 32-token pages) and keeps the device pointer stable for CUDA Graph capture.
+///
+/// Any block allocation, rollback, eviction, lane reorder, or sequence replacement
+/// bumps `physical_revision`, changes `num_blocks`, or changes `metadata_identity`,
+/// forcing an immediate rebuild.
+#[derive(Default)]
+pub(crate) struct NemoChonkBlockTableCache {
+    entries: Vec<CachedBlockTableEntry>,
+}
+
+struct CachedBlockTableEntry {
+    backend: crate::accelerator::ActiveBackend,
+    lane_keys: Vec<(u64, u64, usize)>,
+    max_blocks: usize,
+    blocks_2d: MxArray,
+}
+
+impl NemoChonkBlockTableCache {
+    const MAX_ENTRIES: usize = 4;
+
+    pub(crate) fn get_or_build(
+        &mut self,
+        adapter: &PagedKVCacheAdapter,
+        seq_ids: &[SeqId],
+        err_ctx: &str,
+    ) -> Result<MxArray> {
+        let b = seq_ids.len();
+        let backend = crate::accelerator::active_backend();
+        let mut keys = Vec::with_capacity(b);
+        let mut max_blocks = 0usize;
+        for &sid in seq_ids {
+            let table = adapter.block_table_for(sid).ok_or_else(|| {
+                Error::from_reason(format!("{err_ctx}: missing block table for seq_id {sid}"))
+            })?;
+            let nb = table.num_blocks();
+            max_blocks = max_blocks.max(nb);
+            keys.push((table.metadata_identity(), table.physical_revision(), nb));
+        }
+        if max_blocks == 0 {
+            return Err(Error::from_reason(format!("{err_ctx}: empty block tables")));
+        }
+
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.backend == backend && e.max_blocks == max_blocks && e.lane_keys == keys)
+        {
+            let last = self.entries.len() - 1;
+            if pos != last {
+                let entry = self.entries.remove(pos);
+                self.entries.push(entry);
+            }
+            return Ok(self.entries[last].blocks_2d.clone());
+        }
+
+        let mut bt_vec = vec![-1i32; b * max_blocks];
+        for (lane, &sid) in seq_ids.iter().enumerate() {
+            let table = adapter.block_table_for(sid).ok_or_else(|| {
+                Error::from_reason(format!("{err_ctx}: missing block table for seq_id {sid}"))
+            })?;
+            for (bi, bid) in table.block_ids().into_iter().enumerate() {
+                bt_vec[lane * max_blocks + bi] = bid as i32;
+            }
+        }
+        let shape = [b as i64, max_blocks as i64];
+        let blocks_2d =
+            from_i32_cuda_pooled_guard(&bt_vec, &shape, "nemochonk::block_table_cuda_pooled")?;
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push(CachedBlockTableEntry {
+            backend,
+            lane_keys: keys,
+            max_blocks,
+            blocks_2d: blocks_2d.clone(),
+        });
+        Ok(blocks_2d)
+    }
+}
 
 /// LM head output mode for batched paged decode and speculative verify.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,12 +242,17 @@ pub fn forward_moe_routed_and_shared(
     let z_in = nc_kernels::bf16_linear(x_sc, &moe.down_proj_w, 0.0)?;
 
     // 3. Routed MXFP4 experts + ClampedReLU2 + weighted combine + latent RMSNorm:
-    //    Measured fastest crossovers on Apple10 M5 Max (Nano-95B E=512, D_lat=768, I_exp=4096):
-    //    - T == 1: 2-dispatch decode (`mxfp4_moe_decode`: w1_act_r4 + 5-SG w2_combine_norm_t1)
-    //    - T == 2..=24: register-clean MAX_TILE=4 GPU-grouped (`mxfp4_moe_grouped`)
-    //    - T >= 25: Apple10 Metal 4 NAX grouped prefill (`mxfp4_moe_prefill`, 5 dispatches,
-    //      0 CB budget; automatically falls back to `gather_sort + gather_qmm(mxfp4)` off
-    //      Apple10 or on off-contract shapes).
+    //    Measured fastest crossovers (Nano-95B E=512, D_lat=768, I_exp=4096):
+    //    - T == 1: 2-dispatch decode (`mxfp4_moe_decode`)
+    //    - T == 2..=grouped_max_t: GPU-grouped (`mxfp4_moe_grouped`; <= 11 on CUDA, <= 24 on Metal)
+    //    - T > grouped_max_t: grouped prefill (`mxfp4_moe_prefill`; T >= 12 on CUDA Regime C,
+    //      T >= 25 on Apple10 Metal 4 NAX).
+    let grouped_max_t =
+        if crate::accelerator::active_backend() == crate::accelerator::ActiveBackend::CudaGpu {
+            11
+        } else {
+            24
+        };
     let z_hat = if t_dim == 1 {
         nc_kernels::mxfp4_moe_decode(
             &z_in,
@@ -147,7 +267,7 @@ pub fn forward_moe_routed_and_shared(
             norm_eps,
             true,
         )?
-    } else if t_dim <= 24 {
+    } else if t_dim <= grouped_max_t {
         nc_kernels::mxfp4_moe_grouped(
             &z_in,
             &moe.w1_q,
@@ -464,6 +584,54 @@ pub(crate) fn dsa_layer_has_shared_consumers(
     })
 }
 
+/// Precompute a 64-bit mask of DSA anchor layers (`< 64`) that have at least one
+/// `DsaMode::Shared` consumer so hot forward loops avoid O(L) block rescans.
+#[inline]
+fn dsa_shared_anchor_mask(weights: &NemoChonkWeights) -> u64 {
+    let mut mask = 0u64;
+    for b in &weights.blocks {
+        if let DsaMode::Shared { anchor_dsa_idx } = b.spec.dsa_mode
+            && anchor_dsa_idx < 64
+        {
+            mask |= 1u64 << anchor_dsa_idx;
+        }
+    }
+    mask
+}
+
+#[inline]
+fn dsa_layer_has_shared_consumers_cached(
+    weights: &NemoChonkWeights,
+    shared_anchor_mask: u64,
+    dsa_layer_idx: usize,
+) -> bool {
+    if dsa_layer_idx < 64 {
+        ((shared_anchor_mask >> dsa_layer_idx) & 1) != 0
+    } else {
+        dsa_layer_has_shared_consumers(weights, dsa_layer_idx)
+    }
+}
+
+/// GDP prefill projection helper: on CUDA with `T >= 25`, runs ONE fused cuBLASLt
+/// `wqkv_gate_db` GEMM and passes zero-copy row-strided 2D slices `(qkv_gate, decay_beta)`
+/// directly into `gdp_prefill` (saving 32 cuBLASLt GEMMs + ~100 MB `x_attn` reads/chunk).
+/// Keeps Metal, CPU, and `T < 25` on the existing `project_qkv_gate_and_decay_beta` path.
+#[inline]
+fn project_gdp_prefill_qkv_gate_and_decay_beta(
+    gdp: &NemoChonkGdpWeights,
+    x_attn: &MxArray,
+) -> Result<(MxArray, MxArray)> {
+    let t = x_attn.shape_at(0)?;
+    if t >= 25 && nc_kernels::cuda_kernels_available() {
+        let qkv_gate_db = nc_kernels::bf16_linear(x_attn, &gdp.wqkv_gate_db, 0.0)?;
+        let qkv_gate = qkv_gate_db.slice(&[0, 0], &[t, gdp.c_all])?;
+        let decay_beta = qkv_gate_db.slice(&[0, gdp.c_all], &[t, gdp.c_all + gdp.c_db])?;
+        Ok((qkv_gate, decay_beta))
+    } else {
+        gdp.project_qkv_gate_and_decay_beta(x_attn)
+    }
+}
+
 /// Shared paged DSA mixer step used by both [`forward_prefill_paged`] and
 /// [`forward_decode_paged_batched`].
 #[allow(clippy::too_many_arguments)]
@@ -502,14 +670,25 @@ fn forward_dsa_paged_layer(
     let fp8_indexer = dsa_cfg.is_some_and(|d| d.fp8_indexer);
     let topk = config.dsa_topk();
 
+    // Exact dense fast path skips indexer Q projection + top-k whenever max_pos + 1 <= topk.
+    let need_sparse = max_pos + 1 > topk;
+
     // Always project and cache indexer keys for Full layers so future positions > topk
     // have every preceding token's index key available in the paged index pool.
+    // On dense prefill (`!need_sparse`, `q_count >= 25`) or non-Full DSA layers, skip
+    // projecting `w_proj` completely (avoids a starved N=4 GEMM + x_attn re-read).
     let (k_idx, idx_weights_opt) = if let Some(ref idx_w) = dsa.indexer {
-        let kw = nc_kernels::bf16_linear(x_attn, &idx_w.wk_wproj, 0.0)?;
-        let k_raw = kw.slice(&[0, 0], &[q_count, idx_dim])?;
-        let w_proj = kw.slice(&[0, idx_dim], &[q_count, idx_dim + idx_heads])?;
-        let k_normed = fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
-        (k_normed, Some(w_proj))
+        if q_count >= 25 && (!need_sparse || !matches!(dsa_mode, DsaMode::Full)) {
+            let wk = idx_w.wk_wproj.slice_axis(0, 0, idx_dim)?;
+            let k_raw = nc_kernels::bf16_linear(x_attn, &wk, 0.0)?;
+            let k_normed = fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
+            (k_normed, None)
+        } else {
+            let (k_raw, w_proj) =
+                nc_kernels::bf16_linear_split2(x_attn, &idx_w.wk_wproj, idx_dim as usize)?;
+            let k_normed = fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
+            (k_normed, Some(w_proj))
+        }
     } else {
         (
             MxArray::zeros(&[q_count, idx_dim], Some(DType::BFloat16))?,
@@ -527,8 +706,11 @@ fn forward_dsa_paged_layer(
     let idx_pool = adapter
         .index_pool_array(layer_u32)
         .map_err(Error::from_reason)?;
-    let is_int8 = adapter.layer_kv_pool().cache_dtype() == MetalDtype::Int8;
-    let (ks_in, vs_in) = if is_int8 {
+    let idx_scale_pool = adapter
+        .index_scale_pool_array(layer_u32)
+        .map_err(Error::from_reason)?;
+    let has_kv_scales = adapter.layer_kv_pool().cache_dtype().has_scales();
+    let (ks_in, vs_in) = if has_kv_scales {
         let (ks, vs) = adapter
             .scale_pool_arrays(layer_u32)
             .map_err(Error::from_reason)?;
@@ -537,7 +719,7 @@ fn forward_dsa_paged_layer(
         (None, None)
     };
 
-    // Single-dispatch fused K/V (BF16 or INT8) + indexer key scatter write.
+    // Single-dispatch fused K/V (BF16, INT8, or FP8) + indexer key scatter write.
     let stored = nc_kernels::dsa_kv_index_store(
         &k,
         &v,
@@ -548,19 +730,18 @@ fn forward_dsa_paged_layer(
         ks_in.as_ref(),
         vs_in.as_ref(),
         &idx_pool,
+        idx_scale_pool.as_ref(),
         fp8_indexer,
     )?;
 
     // Commit dependency-carrying pool handles back to PagedKVCacheAdapter.
-    if is_int8 {
-        let ks_out = stored
-            .k_scales
-            .as_ref()
-            .ok_or_else(|| Error::from_reason("dsa_kv_index_store missing k_scales for INT8"))?;
-        let vs_out = stored
-            .v_scales
-            .as_ref()
-            .ok_or_else(|| Error::from_reason("dsa_kv_index_store missing v_scales for INT8"))?;
+    if has_kv_scales {
+        let ks_out = stored.k_scales.as_ref().ok_or_else(|| {
+            Error::from_reason("dsa_kv_index_store missing k_scales for quantized KV cache")
+        })?;
+        let vs_out = stored.v_scales.as_ref().ok_or_else(|| {
+            Error::from_reason("dsa_kv_index_store missing v_scales for quantized KV cache")
+        })?;
         adapter
             .commit_native_fused_write(
                 layer_u32,
@@ -580,11 +761,13 @@ fn forward_dsa_paged_layer(
             .map_err(Error::from_reason)?;
     }
     adapter
-        .commit_native_index_write(layer_u32, stored.index_cache.clone())
+        .commit_native_index_write_with_scale(
+            layer_u32,
+            stored.index_cache.clone(),
+            stored.index_scales.clone(),
+        )
         .map_err(Error::from_reason)?;
 
-    // Exact dense fast path skips indexer Q projection + top-k whenever max_pos + 1 <= topk.
-    let need_sparse = max_pos + 1 > topk;
     let topk_indices: Option<MxArray> = if !need_sparse {
         None
     } else {
@@ -617,6 +800,7 @@ fn forward_dsa_paged_layer(
                     &q_idx,
                     idx_weights,
                     &stored.index_cache,
+                    stored.index_scales.as_ref(),
                     block_tables,
                     q_seq_ids,
                     q_positions,
@@ -698,21 +882,47 @@ pub(crate) fn forward_dsa_flat_layer(
     let fp8_indexer = dsa_cfg.is_some_and(|d| d.fp8_indexer);
     let topk = dsa_cfg.map_or(usize::MAX, |d| d.topk);
 
-    let (k_idx_opt, idx_weights_opt) = if let Some(ref idx_w) = dsa.indexer {
-        let kw = nc_kernels::bf16_linear(x_attn, &idx_w.wk_wproj, 0.0)?;
-        let k_raw = kw.slice(&[0, 0], &[q_count, idx_dim])?;
-        let w_proj = kw.slice(&[0, idx_dim], &[q_count, idx_dim + idx_heads])?;
-        let mut k_normed = fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
-        if fp8_indexer {
-            k_normed = nc_kernels::fp8_roundtrip_128(&k_normed)?;
+    let start_pos = dsa_cache.len();
+    let total_len_after = start_pos + (q_count as usize);
+    let need_sparse_flat =
+        head_dim == 256 && total_len_after > topk && matches!(dsa_mode, DsaMode::Full);
+
+    let use_fp8_index = dsa_cache.uses_fp8_index();
+    let (k_idx_opt, k_idx_scales_opt, idx_weights_opt) = if let Some(ref idx_w) = dsa.indexer {
+        if q_count >= 25 && !need_sparse_flat {
+            let wk = idx_w.wk_wproj.slice_axis(0, 0, idx_dim)?;
+            let k_raw = nc_kernels::bf16_linear(x_attn, &wk, 0.0)?;
+            let k_normed = fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
+            if use_fp8_index {
+                let (kq, ks) = nc_kernels::fp8_quantize_128(&k_normed)?;
+                (Some(kq), Some(ks), None)
+            } else if fp8_indexer {
+                (Some(nc_kernels::fp8_roundtrip_128(&k_normed)?), None, None)
+            } else {
+                (Some(k_normed), None, None)
+            }
+        } else {
+            let (k_raw, w_proj) =
+                nc_kernels::bf16_linear_split2(x_attn, &idx_w.wk_wproj, idx_dim as usize)?;
+            let k_normed = fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
+            if use_fp8_index {
+                let (kq, ks) = nc_kernels::fp8_quantize_128(&k_normed)?;
+                (Some(kq), Some(ks), Some(w_proj))
+            } else if fp8_indexer {
+                (
+                    Some(nc_kernels::fp8_roundtrip_128(&k_normed)?),
+                    None,
+                    Some(w_proj),
+                )
+            } else {
+                (Some(k_normed), None, Some(w_proj))
+            }
         }
-        (Some(k_normed), Some(w_proj))
     } else {
-        (None, None)
+        (None, None, None)
     };
 
-    let start_pos = dsa_cache.len();
-    dsa_cache.append(&k, &v, k_idx_opt.as_ref())?;
+    dsa_cache.append_with_scales(&k, &v, k_idx_opt.as_ref(), k_idx_scales_opt.as_ref())?;
     let total_len = dsa_cache.len();
     let total_i64 = total_len as i64;
     let sm_scale = (head_dim as f32).sqrt().recip();
@@ -748,12 +958,13 @@ pub(crate) fn forward_dsa_flat_layer(
     }
 
     // Fast path 2: Contiguous single-slab view (committed base `[0..base_len]` or overlay-only).
-    let ((k_all, v_all), k_idx_cached) = if dsa_cache.base_len() > 0 {
+    let ((k_all, v_all), k_idx_cached, k_idx_scales_cached) = if dsa_cache.base_len() > 0 {
         (
             dsa_cache.active_base_kv()?.ok_or_else(|| {
                 Error::from_reason("forward_dsa_flat_layer: missing base keys after append")
             })?,
             dsa_cache.active_base_index_keys()?,
+            dsa_cache.active_base_index_scales()?,
         )
     } else {
         (
@@ -761,6 +972,7 @@ pub(crate) fn forward_dsa_flat_layer(
                 Error::from_reason("forward_dsa_flat_layer: missing overlay keys after append")
             })?,
             dsa_cache.overlay_index_keys().cloned(),
+            dsa_cache.overlay_index_scales().cloned(),
         )
     };
 
@@ -801,10 +1013,15 @@ pub(crate) fn forward_dsa_flat_layer(
                         DsaConfig::indexer_weight_scale,
                     );
                     let idx_view = k_idx_all.reshape(&[1, total_i64, idx_dim])?;
+                    let idx_scales_view = k_idx_scales_cached
+                        .as_ref()
+                        .map(|s| s.reshape(&[1, total_i64, 1]))
+                        .transpose()?;
                     let tk = nc_kernels::dsa_indexer_topk(
                         &q_idx,
                         idx_weights,
                         &idx_view,
+                        idx_scales_view.as_ref(),
                         &block_tables,
                         &q_seq_ids,
                         &q_positions,
@@ -1010,11 +1227,18 @@ fn forward_dsa_flat_split_overlay(
                 .collect();
             let q_positions = MxArray::from_int32(&q_pos_vec, &[q_count])?;
             let idx_view = k_idx_base.reshape(&[1, base_i64, idx_dim])?;
+            let idx_scales_view = dsa_cache
+                .active_base_index_scales()?
+                .map(|s| s.reshape(&[1, base_i64, 1]))
+                .transpose()?;
+            let k_idx_ov_scales = dsa_cache.overlay_index_scales();
             let tk = nc_kernels::dsa_indexer_topk_with_overlay(
                 &q_idx,
                 idx_weights,
                 &idx_view,
+                idx_scales_view.as_ref(),
                 Some(k_idx_ov),
+                k_idx_ov_scales,
                 &block_tables,
                 &q_seq_ids,
                 &q_positions,
@@ -1079,6 +1303,7 @@ pub fn forward_prefill_paged(
         adapter,
         gdp_state,
         true,
+        None,
     )?;
     let last_logits_f32 = logits_opt.ok_or_else(|| {
         Error::from_reason("forward_prefill_paged: missing logits when compute_logits=true")
@@ -1096,6 +1321,7 @@ fn build_prefill_paged_meta(
     seq_id: SeqId,
     start_pos: usize,
     t_len: usize,
+    block_table_cache: Option<&mut NemoChonkBlockTableCache>,
 ) -> Result<(MxArray, MxArray, MxArray, MxArray, usize)> {
     let t_i64 = t_len as i64;
     let table = adapter.block_table_for(seq_id).ok_or_else(|| {
@@ -1103,8 +1329,7 @@ fn build_prefill_paged_meta(
             "forward_prefill_paged: no active block table for seq_id {seq_id}"
         ))
     })?;
-    let block_ids: Vec<i32> = table.block_ids().into_iter().map(|b| b as i32).collect();
-    if block_ids.is_empty() {
+    if table.num_blocks() == 0 {
         return Err(Error::from_reason(format!(
             "forward_prefill_paged: empty block table for seq_id {seq_id}"
         )));
@@ -1121,10 +1346,20 @@ fn build_prefill_paged_meta(
         slots.push(slot as i32);
         q_pos.push(pos as i32);
     }
-    let bt = MxArray::from_int32(&block_ids, &[1, block_ids.len() as i64])?;
-    let sm = MxArray::from_int32(&slots, &[t_i64])?;
+    let bt = match block_table_cache {
+        Some(cache) => cache.get_or_build(adapter, &[seq_id], "forward_prefill_paged")?,
+        None => {
+            let block_ids: Vec<i32> = table.block_ids().into_iter().map(|b| b as i32).collect();
+            from_i32_cuda_pooled_guard(
+                &block_ids,
+                &[1, block_ids.len() as i64],
+                "nemochonk::prefill_block_table_cuda_pooled",
+            )?
+        }
+    };
+    let sm = from_i32_cuda_pooled_guard(&slots, &[t_i64], "nemochonk::prefill_slots_cuda_pooled")?;
     let sids = MxArray::zeros(&[t_i64], Some(DType::Int32))?;
-    let qpos = MxArray::from_int32(&q_pos, &[t_i64])?;
+    let qpos = from_i32_cuda_pooled_guard(&q_pos, &[t_i64], "nemochonk::prefill_qpos_cuda_pooled")?;
     Ok((bt, sm, sids, qpos, start_pos + t_len - 1))
 }
 
@@ -1135,6 +1370,7 @@ fn build_prefill_paged_meta(
 fn run_prefill_paged_block(
     bi: usize,
     weights: &NemoChonkWeights,
+    shared_anchor_mask: u64,
     start_pos: usize,
     adapter: &mut PagedKVCacheAdapter,
     gdp_state: &mut NemoChonkRecurrentState,
@@ -1160,7 +1396,7 @@ fn run_prefill_paged_block(
                 .spec
                 .gdp_layer_idx
                 .ok_or_else(|| Error::from_reason("GDP block missing gdp_layer_idx"))?;
-            let (qkv_gate, decay_beta) = gdp.project_qkv_gate_and_decay_beta(x_attn)?;
+            let (qkv_gate, decay_beta) = project_gdp_prefill_qkv_gate_and_decay_beta(gdp, x_attn)?;
             let (conv_in, rec_in) = if start_pos == 0 {
                 (None, None)
             } else {
@@ -1191,7 +1427,8 @@ fn run_prefill_paged_block(
                 .spec
                 .dsa_layer_idx
                 .ok_or_else(|| Error::from_reason("DSA block missing dsa_layer_idx"))?;
-            let cache_shared_topk = dsa_layer_has_shared_consumers(weights, d_idx);
+            let cache_shared_topk =
+                dsa_layer_has_shared_consumers_cached(weights, shared_anchor_mask, d_idx);
             forward_dsa_paged_layer(
                 x_attn,
                 dsa,
@@ -1272,7 +1509,7 @@ impl NemoChonkPrefillPassState {
 /// Caller must have ALREADY recorded `input_ids` onto `adapter` for `seq_id` so
 /// `adapter.block_table_for(seq_id)` covers `[start_pos, start_pos + T)`.
 #[cfg(not(feature = "test-hooks"))]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn begin_prefill_paged_pass(
     weights: &NemoChonkWeights,
     input_ids: &[u32],
@@ -1292,6 +1529,7 @@ pub(crate) fn begin_prefill_paged_pass(
         adapter,
         gdp_state,
         compute_logits,
+        None,
     )
 }
 
@@ -1317,6 +1555,32 @@ pub fn begin_prefill_paged_pass(
         adapter,
         gdp_state,
         compute_logits,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn begin_prefill_paged_pass_cached(
+    weights: &NemoChonkWeights,
+    input_ids: &[u32],
+    inputs_embeds: Option<&MxArray>,
+    seq_id: SeqId,
+    start_pos: usize,
+    adapter: &PagedKVCacheAdapter,
+    gdp_state: &NemoChonkRecurrentState,
+    compute_logits: bool,
+    block_table_cache: Option<&mut NemoChonkBlockTableCache>,
+) -> Result<NemoChonkPrefillPassState> {
+    begin_prefill_paged_pass_impl(
+        weights,
+        input_ids,
+        inputs_embeds,
+        seq_id,
+        start_pos,
+        adapter,
+        gdp_state,
+        compute_logits,
+        block_table_cache,
     )
 }
 
@@ -1330,6 +1594,7 @@ fn begin_prefill_paged_pass_impl(
     adapter: &PagedKVCacheAdapter,
     gdp_state: &NemoChonkRecurrentState,
     compute_logits: bool,
+    block_table_cache: Option<&mut NemoChonkBlockTableCache>,
 ) -> Result<NemoChonkPrefillPassState> {
     let config = &weights.config;
     let t_len = match inputs_embeds {
@@ -1343,7 +1608,7 @@ fn begin_prefill_paged_pass_impl(
     }
 
     let (block_tables, slot_mapping, q_seq_ids, q_positions, max_pos) =
-        build_prefill_paged_meta(adapter, seq_id, start_pos, t_len)?;
+        build_prefill_paged_meta(adapter, seq_id, start_pos, t_len, block_table_cache)?;
 
     let r = init_wide_residual_streams(weights, input_ids, inputs_embeds)?;
     let eps = config.norm_eps;
@@ -1427,11 +1692,13 @@ fn step_prefill_paged_pass_impl(
     let ran_blocks = end_bi.saturating_sub(start_bi);
 
     let pool_snap = adapter.snapshot_pending_pool_writes();
+    let shared_anchor_mask = dsa_shared_anchor_mask(weights);
     let step_res: Result<()> = (|| {
         for bi in start_bi..end_bi {
             let (r_next, x_next, sc_next) = run_prefill_paged_block(
                 bi,
                 weights,
+                shared_anchor_mask,
                 pass.start_pos,
                 adapter,
                 gdp_state,
@@ -1469,7 +1736,7 @@ fn step_prefill_paged_pass_impl(
                 }
                 if spec.dsa_mode == DsaMode::Full
                     && let Some(d_idx) = spec.dsa_layer_idx
-                    && dsa_layer_has_shared_consumers(weights, d_idx)
+                    && dsa_layer_has_shared_consumers_cached(weights, shared_anchor_mask, d_idx)
                     && let Some(tk) = pass.shared_topk.get(d_idx).and_then(Option::as_ref)
                 {
                     eval_refs.push(tk);
@@ -1519,6 +1786,7 @@ pub(crate) fn forward_prefill_paged_opt(
     adapter: &mut PagedKVCacheAdapter,
     gdp_state: &mut NemoChonkRecurrentState,
     compute_logits: bool,
+    block_table_cache: Option<&mut NemoChonkBlockTableCache>,
 ) -> Result<(MxArray, Option<MxArray>)> {
     let config = &weights.config;
     let t_len = match inputs_embeds {
@@ -1533,7 +1801,7 @@ pub(crate) fn forward_prefill_paged_opt(
     let t_i64 = t_len as i64;
 
     let (block_tables, slot_mapping, q_seq_ids, q_positions, max_pos) =
-        build_prefill_paged_meta(adapter, seq_id, start_pos, t_len)?;
+        build_prefill_paged_meta(adapter, seq_id, start_pos, t_len, block_table_cache)?;
 
     let mut r = init_wide_residual_streams(weights, input_ids, inputs_embeds)?;
     let eps = config.norm_eps;
@@ -1542,11 +1810,13 @@ pub(crate) fn forward_prefill_paged_opt(
     let h_final = if weights.blocks.is_empty() {
         nc_kernels::wide_read_norm(&r, &weights.wide_readout_logit, &weights.norm_w, eps)?
     } else {
+        let shared_anchor_mask = dsa_shared_anchor_mask(weights);
         let (mut x_attn, mut x_sc) = block_prologue_read(&r, &weights.blocks[0], eps)?;
         for bi in 0..weights.blocks.len() {
             let (r_next, x_next, sc_next) = run_prefill_paged_block(
                 bi,
                 weights,
+                shared_anchor_mask,
                 start_pos,
                 adapter,
                 gdp_state,
@@ -1595,6 +1865,35 @@ pub fn forward_decode_paged_batched_device(
     save_tape: bool,
     lm_head_mode: LmHeadMode,
 ) -> Result<NemoChonkDeviceDecodeOutputs> {
+    forward_decode_paged_batched_device_cached(
+        weights,
+        token_ids_device,
+        b,
+        k_steps,
+        seq_ids,
+        start_positions,
+        adapter,
+        gdp_states,
+        save_tape,
+        lm_head_mode,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_decode_paged_batched_device_cached(
+    weights: &NemoChonkWeights,
+    token_ids_device: &MxArray,
+    b: usize,
+    k_steps: usize,
+    seq_ids: &[SeqId],
+    start_positions: &[usize],
+    adapter: &mut PagedKVCacheAdapter,
+    gdp_states: &mut [&mut NemoChonkRecurrentState],
+    save_tape: bool,
+    lm_head_mode: LmHeadMode,
+    block_table_cache: Option<&mut NemoChonkBlockTableCache>,
+) -> Result<NemoChonkDeviceDecodeOutputs> {
     let config = &weights.config;
     if b == 0 {
         return Err(Error::from_reason(
@@ -1626,24 +1925,44 @@ pub fn forward_decode_paged_batched_device(
         )));
     }
 
-    // Build batched paged metadata arrays once on CPU.
+    // Build (or reuse cached) batched paged metadata arrays once on CPU.
     let (block_tables, slot_mapping, q_seq_ids, q_positions, max_pos) = {
-        let mut max_blocks = 0usize;
-        for &sid in seq_ids {
-            let table = adapter.block_table_for(sid).ok_or_else(|| {
-                Error::from_reason(format!(
-                    "forward_decode_paged_batched: missing block table for seq_id {sid}"
-                ))
-            })?;
-            max_blocks = max_blocks.max(table.num_blocks());
-        }
-        if max_blocks == 0 {
-            return Err(Error::from_reason(
-                "forward_decode_paged_batched: empty block tables",
-            ));
-        }
+        let block_tables = match block_table_cache {
+            Some(cache) => cache.get_or_build(adapter, seq_ids, "forward_decode_paged_batched")?,
+            None => {
+                let mut max_blocks = 0usize;
+                for &sid in seq_ids {
+                    let table = adapter.block_table_for(sid).ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "forward_decode_paged_batched: missing block table for seq_id {sid}"
+                        ))
+                    })?;
+                    max_blocks = max_blocks.max(table.num_blocks());
+                }
+                if max_blocks == 0 {
+                    return Err(Error::from_reason(
+                        "forward_decode_paged_batched: empty block tables",
+                    ));
+                }
+                let mut bt_vec = vec![-1i32; b * max_blocks];
+                for (lane, &sid) in seq_ids.iter().enumerate() {
+                    let table = adapter.block_table_for(sid).ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "forward_decode_paged_batched: missing block table for seq_id {sid}"
+                        ))
+                    })?;
+                    for (bi, bid) in table.block_ids().into_iter().enumerate() {
+                        bt_vec[lane * max_blocks + bi] = bid as i32;
+                    }
+                }
+                from_i32_cuda_pooled_guard(
+                    &bt_vec,
+                    &[b_i64, max_blocks as i64],
+                    "nemochonk::decode_block_table_cuda_pooled",
+                )?
+            }
+        };
 
-        let mut bt_vec = vec![-1i32; b * max_blocks];
         let mut slots = Vec::with_capacity(total_q);
         let mut sids_vec = Vec::with_capacity(total_q);
         let mut qpos_vec = Vec::with_capacity(total_q);
@@ -1655,9 +1974,6 @@ pub fn forward_decode_paged_batched_device(
                     "forward_decode_paged_batched: missing block table for seq_id {sid}"
                 ))
             })?;
-            for (bi, bid) in table.block_ids().into_iter().enumerate() {
-                bt_vec[lane * max_blocks + bi] = bid as i32;
-            }
             let base_pos = start_positions[lane];
             for step in 0..k_steps {
                 let pos = (base_pos + step) as u32;
@@ -1672,13 +1988,43 @@ pub fn forward_decode_paged_batched_device(
                 max_p = max_p.max(pos as usize);
             }
         }
-        (
-            MxArray::from_int32(&bt_vec, &[b_i64, max_blocks as i64])?,
-            MxArray::from_int32(&slots, &[q_i64])?,
-            MxArray::from_int32(&sids_vec, &[q_i64])?,
-            MxArray::from_int32(&qpos_vec, &[q_i64])?,
-            max_p,
-        )
+        let aligned_q = (total_q + 3) & !3;
+        let pack_nbytes = aligned_q.saturating_mul(3).saturating_mul(4);
+        let (slot_mapping, q_seq_ids, q_positions) = if crate::accelerator::active_backend()
+            == crate::accelerator::ActiveBackend::CudaGpu
+            && pack_nbytes >= 16_384
+        {
+            (
+                from_i32_cuda_pooled_guard(
+                    &slots,
+                    &[q_i64],
+                    "nemochonk::decode_slots_cuda_pooled",
+                )?,
+                from_i32_cuda_pooled_guard(
+                    &sids_vec,
+                    &[q_i64],
+                    "nemochonk::decode_sids_cuda_pooled",
+                )?,
+                from_i32_cuda_pooled_guard(
+                    &qpos_vec,
+                    &[q_i64],
+                    "nemochonk::decode_qpos_cuda_pooled",
+                )?,
+            )
+        } else {
+            let mut pack = PackedU32Builder::with_capacity(aligned_q * 3, 3);
+            pack.push_i32(&slots, &[q_i64])?;
+            pack.push_i32(&sids_vec, &[q_i64])?;
+            pack.push_i32(&qpos_vec, &[q_i64])?;
+            let [slot_mapping, q_seq_ids, q_positions]: [MxArray; 3] =
+                pack.finish()?.try_into().map_err(|_| {
+                    Error::from_reason(
+                        "forward_decode_paged_batched: packed metadata count mismatch",
+                    )
+                })?;
+            (slot_mapping, q_seq_ids, q_positions)
+        };
+        (block_tables, slot_mapping, q_seq_ids, q_positions, max_p)
     };
 
     // Only allocate a compact deferred-fold GDP tape for multi-step speculative verify (`K > 1`).
@@ -1732,6 +2078,7 @@ pub fn forward_decode_paged_batched_device(
     let h_final_flat = if weights.blocks.is_empty() {
         nc_kernels::wide_read_norm(&r, &weights.wide_readout_logit, &weights.norm_w, eps)?
     } else {
+        let shared_anchor_mask = dsa_shared_anchor_mask(weights);
         let (mut x_attn, mut x_sc) = block_prologue_read(&r, &weights.blocks[0], eps)?;
         for (bi, block) in weights.blocks.iter().enumerate() {
             let u_attn = match &block.mixer {
@@ -1748,27 +2095,22 @@ pub fn forward_decode_paged_batched_device(
                         // without `stack_batch` copies, and keeps O(1) per-lane handle clones.
                         let qkv_gate = qkv_gate_2d.reshape(&[b_i64, k_i64, c_all])?;
                         let decay_beta = decay_beta_2d.reshape(&[b_i64, k_i64, c_db])?;
-                        let conv_refs: Vec<&MxArray> = gdp_states
-                            .iter()
-                            .map(|st| &st.layers[g_idx].conv_state)
-                            .collect();
-                        let rec_refs: Vec<&MxArray> = gdp_states
-                            .iter()
-                            .map(|st| &st.layers[g_idx].rec_state)
-                            .collect();
-                        let res = nc_kernels::gdp_verify_deferred_lanes(
-                            &qkv_gate,
-                            &decay_beta,
-                            &gdp.conv_w,
-                            &gdp.a_log,
-                            &gdp.dt_bias,
-                            &gdp.o_norm_w,
-                            Some(&conv_refs),
-                            Some(&rec_refs),
-                            n_h,
-                            decay_lb,
-                            eps,
-                        )?;
+                        let res =
+                            with_lane_state_refs(gdp_states, g_idx, |conv_refs, rec_refs| {
+                                nc_kernels::gdp_verify_deferred_lanes(
+                                    &qkv_gate,
+                                    &decay_beta,
+                                    &gdp.conv_w,
+                                    &gdp.a_log,
+                                    &gdp.dt_bias,
+                                    &gdp.o_norm_w,
+                                    Some(conv_refs),
+                                    Some(rec_refs),
+                                    n_h,
+                                    decay_lb,
+                                    eps,
+                                )
+                            })?;
                         let rec_states_in: Vec<MxArray> = gdp_states
                             .iter()
                             .map(|st| st.layers[g_idx].rec_state.clone())
@@ -1813,27 +2155,22 @@ pub fn forward_decode_paged_batched_device(
                         // with zero `stack_batch` and zero `scatter_batch` copies.
                         let qkv_gate = qkv_gate_2d.reshape(&[b_i64, 1, c_all])?;
                         let decay_beta = decay_beta_2d.reshape(&[b_i64, 1, c_db])?;
-                        let conv_refs: Vec<&MxArray> = gdp_states
-                            .iter()
-                            .map(|st| &st.layers[g_idx].conv_state)
-                            .collect();
-                        let rec_refs: Vec<&MxArray> = gdp_states
-                            .iter()
-                            .map(|st| &st.layers[g_idx].rec_state)
-                            .collect();
-                        let res = nc_kernels::gdp_decode_lanes(
-                            &qkv_gate,
-                            &decay_beta,
-                            &gdp.conv_w,
-                            &gdp.a_log,
-                            &gdp.dt_bias,
-                            &gdp.o_norm_w,
-                            &conv_refs,
-                            &rec_refs,
-                            n_h,
-                            decay_lb,
-                            eps,
-                        )?;
+                        let res =
+                            with_lane_state_refs(gdp_states, g_idx, |conv_refs, rec_refs| {
+                                nc_kernels::gdp_decode_lanes(
+                                    &qkv_gate,
+                                    &decay_beta,
+                                    &gdp.conv_w,
+                                    &gdp.a_log,
+                                    &gdp.dt_bias,
+                                    &gdp.o_norm_w,
+                                    conv_refs,
+                                    rec_refs,
+                                    n_h,
+                                    decay_lb,
+                                    eps,
+                                )
+                            })?;
                         for (lane, (conv_out, rec_out)) in res
                             .conv_states_out
                             .into_iter()
@@ -1879,7 +2216,8 @@ pub fn forward_decode_paged_batched_device(
                         .spec
                         .dsa_layer_idx
                         .ok_or_else(|| Error::from_reason("DSA block missing dsa_layer_idx"))?;
-                    let cache_shared_topk = dsa_layer_has_shared_consumers(weights, d_idx);
+                    let cache_shared_topk =
+                        dsa_layer_has_shared_consumers_cached(weights, shared_anchor_mask, d_idx);
                     forward_dsa_paged_layer(
                         &x_attn,
                         dsa,
@@ -1972,6 +2310,38 @@ pub fn forward_decode_paged_batched_device(
     })
 }
 
+/// Build `(conv_refs, rec_refs)` slices for GDP layer `g_idx` on the stack for
+/// `1..=32` lanes (zero heap allocations across all 32 GDP layers per verify/decode
+/// wave), falling back to heap `Vec`s only when `B > 32`.
+#[inline]
+fn with_lane_state_refs<R>(
+    gdp_states: &[&mut NemoChonkRecurrentState],
+    g_idx: usize,
+    f: impl FnOnce(&[&MxArray], &[&MxArray]) -> Result<R>,
+) -> Result<R> {
+    const STACK_LANES: usize = 32;
+    let b = gdp_states.len();
+    if b > 0 && b <= STACK_LANES {
+        let mut conv_stack = [&gdp_states[0].layers[g_idx].conv_state; STACK_LANES];
+        let mut rec_stack = [&gdp_states[0].layers[g_idx].rec_state; STACK_LANES];
+        for (lane, st) in gdp_states.iter().enumerate().skip(1) {
+            conv_stack[lane] = &st.layers[g_idx].conv_state;
+            rec_stack[lane] = &st.layers[g_idx].rec_state;
+        }
+        f(&conv_stack[..b], &rec_stack[..b])
+    } else {
+        let conv_refs: Vec<&MxArray> = gdp_states
+            .iter()
+            .map(|st| &st.layers[g_idx].conv_state)
+            .collect();
+        let rec_refs: Vec<&MxArray> = gdp_states
+            .iter()
+            .map(|st| &st.layers[g_idx].rec_state)
+            .collect();
+        f(&conv_refs, &rec_refs)
+    }
+}
+
 fn flatten_host_token_batch(token_ids: &[&[u32]]) -> Result<(usize, usize, MxArray)> {
     let b = token_ids.len();
     if b == 0 {
@@ -2022,8 +2392,31 @@ pub fn forward_decode_paged_batched(
     gdp_states: &mut [&mut NemoChonkRecurrentState],
     save_tape: bool,
 ) -> Result<NemoChonkBatchDecodeOutputs> {
+    forward_decode_paged_batched_cached(
+        weights,
+        token_ids,
+        seq_ids,
+        start_positions,
+        adapter,
+        gdp_states,
+        save_tape,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_decode_paged_batched_cached(
+    weights: &NemoChonkWeights,
+    token_ids: &[&[u32]],
+    seq_ids: &[SeqId],
+    start_positions: &[usize],
+    adapter: &mut PagedKVCacheAdapter,
+    gdp_states: &mut [&mut NemoChonkRecurrentState],
+    save_tape: bool,
+    block_table_cache: Option<&mut NemoChonkBlockTableCache>,
+) -> Result<NemoChonkBatchDecodeOutputs> {
     let (b, k_steps, ids_arr) = flatten_host_token_batch(token_ids)?;
-    let out = forward_decode_paged_batched_device(
+    let out = forward_decode_paged_batched_device_cached(
         weights,
         &ids_arr,
         b,
@@ -2034,6 +2427,7 @@ pub fn forward_decode_paged_batched(
         gdp_states,
         save_tape,
         LmHeadMode::LogitsF32,
+        block_table_cache,
     )?;
     Ok(NemoChonkBatchDecodeOutputs {
         hidden_h_final: out.hidden_h_final,
@@ -2054,8 +2448,31 @@ pub fn forward_decode_paged_batched_greedy(
     gdp_states: &mut [&mut NemoChonkRecurrentState],
     save_tape: bool,
 ) -> Result<NemoChonkBatchDecodeGreedyOutputs> {
+    forward_decode_paged_batched_greedy_cached(
+        weights,
+        token_ids,
+        seq_ids,
+        start_positions,
+        adapter,
+        gdp_states,
+        save_tape,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_decode_paged_batched_greedy_cached(
+    weights: &NemoChonkWeights,
+    token_ids: &[&[u32]],
+    seq_ids: &[SeqId],
+    start_positions: &[usize],
+    adapter: &mut PagedKVCacheAdapter,
+    gdp_states: &mut [&mut NemoChonkRecurrentState],
+    save_tape: bool,
+    block_table_cache: Option<&mut NemoChonkBlockTableCache>,
+) -> Result<NemoChonkBatchDecodeGreedyOutputs> {
     let (b, k_steps, ids_arr) = flatten_host_token_batch(token_ids)?;
-    let out = forward_decode_paged_batched_device(
+    let out = forward_decode_paged_batched_device_cached(
         weights,
         &ids_arr,
         b,
@@ -2066,6 +2483,7 @@ pub fn forward_decode_paged_batched_greedy(
         gdp_states,
         save_tape,
         LmHeadMode::GreedyArgmax,
+        block_table_cache,
     )?;
     Ok(NemoChonkBatchDecodeGreedyOutputs {
         hidden_h_final: out.hidden_h_final,
@@ -2104,6 +2522,7 @@ pub fn forward_flat(
     let h_final = if weights.blocks.is_empty() {
         nc_kernels::wide_read_norm(&r, &weights.wide_readout_logit, &weights.norm_w, eps)?
     } else {
+        let shared_anchor_mask = dsa_shared_anchor_mask(weights);
         let (mut x_attn, mut x_sc) = block_prologue_read(&r, &weights.blocks[0], eps)?;
         for (bi, block) in weights.blocks.iter().enumerate() {
             let u_attn = match &block.mixer {
@@ -2112,7 +2531,8 @@ pub fn forward_flat(
                         .spec
                         .gdp_layer_idx
                         .ok_or_else(|| Error::from_reason("GDP block missing gdp_layer_idx"))?;
-                    let (qkv_gate, decay_beta) = gdp.project_qkv_gate_and_decay_beta(&x_attn)?;
+                    let (qkv_gate, decay_beta) =
+                        project_gdp_prefill_qkv_gate_and_decay_beta(gdp, &x_attn)?;
                     let (conv_in, rec_in) = if start_pos == 0 {
                         (None, None)
                     } else {
@@ -2144,8 +2564,11 @@ pub fn forward_flat(
                         .dsa_layer_idx
                         .ok_or_else(|| Error::from_reason("DSA block missing dsa_layer_idx"))?;
                     let shared_topk_opt = if block.spec.dsa_mode == DsaMode::Full
-                        && !dsa_layer_has_shared_consumers(weights, d_idx)
-                    {
+                        && !dsa_layer_has_shared_consumers_cached(
+                            weights,
+                            shared_anchor_mask,
+                            d_idx,
+                        ) {
                         None
                     } else {
                         Some(&mut shared_topk[..])

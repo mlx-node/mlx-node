@@ -16,7 +16,7 @@ import { familyDataFor, reasoningEffortsFor } from '@mlx-node/lm/family-data';
 
 import type { SystemOneModel } from '../decision-registry.js';
 import type { PublicModelEntry } from '../handler.js';
-import type { ModelRegistry } from '../registry.js';
+import type { ModelRegistry, RegisterOptions } from '../registry.js';
 import { ANTHROPIC_MAX_BODY_BYTES } from '../request-validation.js';
 import { FLUSH_MS } from '../supervision.js';
 import type { ModelIdentity } from '../turn-trace.js';
@@ -96,6 +96,8 @@ function hasCacheToClose(model: unknown): model is CacheClosingModel {
  * the awaited disposal ends before the load. If
  * that load fails nothing stays resident and the selection stays the old
  * entry, so the next request loads the old model again.
+ *
+ * `uncappedOutput` registers every model without its family's output cap.
  */
 export function makeSwapController(
   discovered: DiscoveredModel[],
@@ -104,7 +106,14 @@ export function makeSwapController(
   defaultName?: string,
   estimatedWindow?: (name: string) => number | undefined,
   loadsAlone?: (entry: DiscoveredModel) => boolean,
+  uncappedOutput = false,
 ): ChatSwapController {
+  // `maxOutputTokens` stays a key when there is none: a registration without the key keeps the binding's old cap.
+  const registerOptions = (entry: DiscoveredModel): RegisterOptions => ({
+    samplingDefaults: entry.preset.sampling,
+    nonThinkingSamplingDefaults: entry.preset.nonThinkingSampling,
+    maxOutputTokens: uncappedOutput ? undefined : entry.preset.maxOutputTokens,
+  });
   let byName = new Map<string, DiscoveredModel>();
   let ordered: DiscoveredModel[] = [];
   const created = Math.floor(Date.now() / 1000);
@@ -301,9 +310,7 @@ export function makeSwapController(
             }
             if (oldInstance) {
               registry.registerAny(oldResident.name, oldInstance, {
-                samplingDefaults: oldResident.preset.sampling,
-                nonThinkingSamplingDefaults: oldResident.preset.nonThinkingSampling,
-                maxOutputTokens: oldResident.preset.maxOutputTokens,
+                ...registerOptions(oldResident),
                 identity: identityOf(oldResident),
               });
               resident = oldResident;
@@ -313,9 +320,7 @@ export function makeSwapController(
         }
         instance = loaded as unknown as SessionCapableModel | SystemOneModel;
         registry.registerAny(targetEntry.name, instance, {
-          samplingDefaults: targetEntry.preset.sampling,
-          nonThinkingSamplingDefaults: targetEntry.preset.nonThinkingSampling,
-          maxOutputTokens: targetEntry.preset.maxOutputTokens,
+          ...registerOptions(targetEntry),
           identity: identityOf(targetEntry),
         });
         resident = targetEntry;
@@ -333,22 +338,14 @@ export function makeSwapController(
       // new instance — never null.
       for (const aliasName of carriedAliases) {
         if (aliasName === targetEntry.name) continue;
-        registry.registerAny(aliasName, instance, {
-          samplingDefaults: targetEntry.preset.sampling,
-          nonThinkingSamplingDefaults: targetEntry.preset.nonThinkingSampling,
-          maxOutputTokens: targetEntry.preset.maxOutputTokens,
-        });
+        registry.registerAny(aliasName, instance, registerOptions(targetEntry));
         aliases.add(aliasName);
       }
 
       // For unknown names, register an alias on the resident instance so
       // the endpoint's `registry.getAny(name)` lookup succeeds.
       if (isAlias) {
-        registry.registerAny(name, instance, {
-          samplingDefaults: targetEntry.preset.sampling,
-          nonThinkingSamplingDefaults: targetEntry.preset.nonThinkingSampling,
-          maxOutputTokens: targetEntry.preset.maxOutputTokens,
-        });
+        registry.registerAny(name, instance, registerOptions(targetEntry));
         aliases.add(name);
       }
 
@@ -369,11 +366,7 @@ export function makeSwapController(
     if (resident === null || resident.name !== selection?.name) return false;
     const instance = registry.get(resident.name);
     if (instance === undefined) return false;
-    registry.registerAny(name, instance, {
-      samplingDefaults: selection.preset.sampling,
-      nonThinkingSamplingDefaults: selection.preset.nonThinkingSampling,
-      maxOutputTokens: selection.preset.maxOutputTokens,
-    });
+    registry.registerAny(name, instance, registerOptions(selection));
     aliases.add(name);
     return true;
   }

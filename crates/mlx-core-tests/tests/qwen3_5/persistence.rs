@@ -460,6 +460,141 @@ mod tests {
     }
 
     #[test]
+    fn gguf_q8_0_compute_dtype_resolves_to_bf16_and_int8_kv() {
+        use mlx_core::models::qwen3_5::persistence_moe::{
+            parse_moe_config, settle_compute_dtype, settled_compute_dtype,
+        };
+        use mlx_core::transformer::KvFormat;
+
+        let gpu = (unsafe { mlx_sys::mlx_metal_is_available() }
+            || unsafe { mlx_sys::mlx_cuda_is_available() })
+            && unsafe { mlx_sys::mlx_default_device() } == 1;
+        let expected_bf16_kv = if gpu { KvFormat::Int8 } else { KvFormat::Bf16 };
+
+        let q8_params = || {
+            let scales = MxArray::ones(&[8, 2], Some(DType::Float16)).unwrap();
+            let biases = scales.mul_scalar(-128.0).unwrap();
+            HashMap::from([
+                (
+                    "embedding.weight".to_string(),
+                    MxArray::zeros(&[8, 16], Some(DType::Uint32)).unwrap(),
+                ),
+                ("embedding.scales".to_string(), scales),
+                ("embedding.biases".to_string(), biases),
+                (
+                    "final_norm.weight".to_string(),
+                    MxArray::ones(&[64], Some(DType::Float32)).unwrap(),
+                ),
+                (
+                    "layers.0.input_layernorm.weight".to_string(),
+                    MxArray::ones(&[64], Some(DType::Float32)).unwrap(),
+                ),
+            ])
+        };
+
+        let base_raw = json!({
+            "hidden_size": 64,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "intermediate_size": 128,
+            "moe_intermediate_size": 16,
+            "num_experts": 2
+        });
+        let mut gguf_raw = base_raw.clone();
+        gguf_raw["qwen35_gguf_gdn_layout"] = json!("tiled");
+
+        // 1. GGUF-sourced Qwen3.5 config with Float16 embedding.scales -> BFloat16 + Int8 KV.
+        let mut gguf_cfg = parse_config(&gguf_raw).unwrap();
+        assert_eq!(gguf_cfg.qwen35_gguf_gdn_layout.as_deref(), Some("tiled"));
+        let params = q8_params();
+        let gguf_compute = qwen35_embedding_compute_dtype(&gguf_cfg, &params);
+        assert_eq!(gguf_compute, DType::BFloat16);
+        assert_eq!(
+            KvFormat::default_for_geometry(
+                i64::from(gguf_cfg.head_dim),
+                i64::from(gguf_cfg.num_heads),
+                i64::from(gguf_cfg.num_kv_heads),
+                gguf_compute,
+            ),
+            expected_bf16_kv
+        );
+        assert_eq!(
+            pin_load_kv_format(&mut gguf_cfg, None, &params),
+            expected_bf16_kv
+        );
+
+        // MoE GGUF with Float32 norms + Float16 embedding.scales agrees across planning and load.
+        let dtype_of = |key: &str| params.get(key).and_then(|arr| arr.dtype().ok());
+        assert_eq!(settled_compute_dtype(&gguf_raw, &dtype_of), DType::BFloat16);
+        let mut gguf_moe_cfg = parse_moe_config(&gguf_raw).unwrap();
+        let mut moe_params = q8_params();
+        assert_eq!(
+            settle_compute_dtype(&gguf_raw, &mut moe_params, &mut gguf_moe_cfg, None).unwrap(),
+            expected_bf16_kv
+        );
+
+        // 2. Non-GGUF safetensors FP16 config keeps Float16 + Bf16 KV unchanged.
+        let mut safetensors_cfg = parse_config(&base_raw).unwrap();
+        assert_eq!(safetensors_cfg.qwen35_gguf_gdn_layout, None);
+        let st_compute = qwen35_embedding_compute_dtype(&safetensors_cfg, &params);
+        assert_eq!(st_compute, DType::Float16);
+        assert_eq!(
+            pin_load_kv_format(&mut safetensors_cfg, None, &params),
+            KvFormat::Bf16
+        );
+        assert_eq!(settled_compute_dtype(&base_raw, &dtype_of), DType::Float16);
+        let mut st_moe_cfg = parse_moe_config(&base_raw).unwrap();
+        let mut st_moe_params = q8_params();
+        assert_eq!(
+            settle_compute_dtype(&base_raw, &mut st_moe_params, &mut st_moe_cfg, None).unwrap(),
+            KvFormat::Bf16
+        );
+
+        // 3. Weight installation on a GGUF Q8_0 model emits BFloat16 from embedding.forward()
+        //    and folds Float32 norms to BFloat16 (matching compute_dtype == BFloat16).
+        let mut install_cfg = parse_config(&gguf_raw).unwrap();
+        install_cfg.vocab_size = 8;
+        install_cfg.num_layers = 1;
+        install_cfg.head_dim = 32;
+        install_cfg.num_heads = 2;
+        install_cfg.num_kv_heads = 2;
+        install_cfg.full_attention_interval = 1;
+        install_cfg.tie_word_embeddings = true;
+        let mut inner = Qwen35Inner::new(install_cfg.clone()).unwrap();
+        let mut install_params = q8_params();
+        let _ = apply_weights_inner_with_residency(
+            &mut inner,
+            &mut install_params,
+            &install_cfg,
+            8,
+            32,
+            Some(PerLayerMode::Affine),
+            &HashMap::new(),
+            false,
+            None,
+            None,
+            None,
+            false,
+        );
+        let embedded = inner
+            .embedding
+            .forward(&MxArray::from_int32(&[0], &[1, 1]).unwrap())
+            .unwrap();
+        assert_eq!(
+            embedded.dtype().unwrap(),
+            DType::BFloat16,
+            "GGUF Q8_0 embedding.forward() must emit BFloat16 so paged int8 KV adapter succeeds"
+        );
+        assert_eq!(
+            inner.final_norm.weight().dtype().unwrap(),
+            DType::BFloat16,
+            "GGUF Q8_0 norms must fold to BFloat16"
+        );
+    }
+
+    #[test]
     fn paged_config_reads_root_options_without_losing_absence() {
         let mut raw = json!({
             "text_config": {

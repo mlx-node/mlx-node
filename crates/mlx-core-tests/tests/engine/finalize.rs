@@ -4,13 +4,26 @@ mod tests {
         finalize_chat_result, parse_thinking_and_tools, raw_text_with_reasoning_suppressed,
     };
     use mlx_core::engine::penalties::{ReasoningOutcome, ReasoningTracker};
-    use mlx_core::engine::types::ChatStreamChunk;
+    use mlx_core::engine::types::{ChatResult, ChatStreamChunk};
     use mlx_core::tokenizer::Qwen3Tokenizer;
     use napi::bindgen_prelude::Result;
 
     const THINK_END_ID: u32 = 151668; // example </think> token ID
 
     fn finalizer_tokenizer() -> Qwen3Tokenizer {
+        tokenizer_of(&[
+            "raw",
+            "<unk>",
+            "secret",
+            "</think>",
+            "answer",
+            "<tool_call>{\"name\":\"f\",\"arguments\":{}}</tool_call>",
+            "<tool_call>{bad}</tool_call>",
+        ])
+    }
+
+    /// A tokenizer whose token `i` decodes to `words[i]`.
+    fn tokenizer_of(words: &[&str]) -> Qwen3Tokenizer {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -20,6 +33,11 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tokenizer.json");
+        let vocab: serde_json::Map<String, serde_json::Value> = words
+            .iter()
+            .enumerate()
+            .map(|(id, word)| (word.to_string(), id.into()))
+            .collect();
         let json = serde_json::json!({
             "version": "1.0",
             "truncation": null,
@@ -31,15 +49,7 @@ mod tests {
             "decoder": null,
             "model": {
                 "type": "WordLevel",
-                "vocab": {
-                    "raw": 0,
-                    "<unk>": 1,
-                    "secret": 2,
-                    "</think>": 3,
-                    "answer": 4,
-                    "<tool_call>{\"name\":\"f\",\"arguments\":{}}</tool_call>": 5,
-                    "<tool_call>{bad}</tool_call>": 6
-                },
+                "vocab": vocab,
                 "unk_token": "<unk>"
             }
         });
@@ -135,6 +145,235 @@ mod tests {
         .unwrap();
         assert_eq!(invalid.finish_reason, "length");
         assert!(invalid.tool_calls.iter().all(|call| call.status != "ok"));
+    }
+
+    /// Finalizes a whole answer with thinking off.
+    fn finalize_answer(answer: &str, finish_reason: &str) -> ChatResult {
+        let result = finalize_chat_result(
+            &tokenizer_of(&[answer, "<unk>"]),
+            &[0],
+            finish_reason.to_string(),
+            None,
+            None,
+            None,
+            true,
+            false,
+            1,
+            ReasoningOutcome::counted(0),
+        )
+        .unwrap();
+        assert_eq!(result.raw_text, answer);
+        assert_eq!(result.public_raw_text.as_deref(), Some(answer));
+        result
+    }
+
+    /// `patterns` of a session's `grep` calls, the shape of the real leaks.
+    fn greps(patterns: &[&str]) -> String {
+        let calls: Vec<String> = patterns
+            .iter()
+            .map(|pattern| {
+                format!("<tool_call>\n<function=grep>\n<parameter=pattern>\n{pattern}\n</parameter>\n</function>\n</tool_call>")
+            })
+            .collect();
+        calls.join("\n")
+    }
+
+    #[test]
+    fn orphan_closers_are_dropped_beside_a_call_and_at_the_end() {
+        let two = greps(&["a", "b"]);
+        let sample = "```xml\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n```\nThat is all.";
+        for (what, answer, text, calls) in [
+            (
+                "a run, then calls",
+                format!("</parameter>\n</tool_call>\n{two}"),
+                "",
+                2,
+            ),
+            (
+                "a run glued to prose, then calls",
+                format!("...where `passes` is set.</function>\n</tool_call>\n{two}"),
+                "...where `passes` is set.",
+                2,
+            ),
+            (
+                "one closer before a call",
+                format!("Looking.\n</parameter>\n{two}"),
+                "Looking.",
+                2,
+            ),
+            (
+                "between two calls and after the last",
+                format!("{two}\n</parameter>\n{two}\n</function>\n</tool_call>\nDone."),
+                "Done.",
+                4,
+            ),
+            (
+                "a doubled opening tag",
+                format!("Looking.\n<tool_call>\n{two}"),
+                "Looking.",
+                2,
+            ),
+            (
+                "at the end, no call",
+                "Done.\n</function>\n</tool_call>\n".to_string(),
+                "Done.",
+                0,
+            ),
+            (
+                "at the end, no call, without </tool_call>",
+                "  The tag is </parameter>\n".to_string(),
+                "  The tag is </parameter>\n",
+                0,
+            ),
+            (
+                "prose follows",
+                "</parameter>\n</tool_call>\nThen it went on.\n".to_string(),
+                "</parameter>\n</tool_call>\nThen it went on.\n",
+                0,
+            ),
+            (
+                "inline in prose",
+                "Each call ends with `</tool_call>`.".to_string(),
+                "Each call ends with `</tool_call>`.",
+                0,
+            ),
+            ("a code sample", sample.to_string(), sample, 0),
+            (
+                "a code sample, then a call",
+                format!("{sample}\n{two}"),
+                sample,
+                2,
+            ),
+        ] {
+            for finish in ["stop", "length"] {
+                let result = finalize_answer(&answer, finish);
+                assert_eq!(result.text, text, "{what}");
+                assert_eq!(result.tool_calls.len(), calls, "{what}");
+                let expected = if calls > 0 { "tool_calls" } else { finish };
+                assert_eq!(result.finish_reason, expected, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn orphan_closers_are_dropped_with_thinking_on() {
+        let answer = format!(
+            "plan\n</think>\n\n</parameter>\n</tool_call>\n{}",
+            greps(&["a", "b"])
+        );
+        // A close tag the tokenizer cannot name, one it can, and no close id.
+        for (id, tag) in [(Some(3), None), (Some(3), Some("</think>")), (None, None)] {
+            let (text, calls, thinking) =
+                parse_thinking_and_tools(&answer, &[3], true, id, tag, true);
+            assert_eq!(text, "", "{id:?} {tag:?}");
+            assert_eq!(calls.len(), 2, "{id:?} {tag:?}");
+            assert_eq!(thinking.as_deref(), Some("plan"), "{id:?} {tag:?}");
+        }
+    }
+
+    #[test]
+    fn a_call_cut_by_the_token_limit_is_in_neither_the_text_nor_the_calls() {
+        let cut = "<tool_call>\n<function=write>\n<parameter=content>\n<!DOCTYPE html>\n<p>half";
+        let one = greps(&["a"]);
+        for (what, answer, text, calls) in [
+            (
+                "a half call",
+                format!("I will write it.\n\n{cut}"),
+                "I will write it.",
+                0,
+            ),
+            ("a call, then a half call", format!("{one}\n{cut}"), "", 1),
+            (
+                "closers before the half call",
+                format!("Writing.\n</parameter>\n{cut}"),
+                "Writing.",
+                0,
+            ),
+            (
+                "a half JSON call",
+                "Now.\n<tool_call>\n{\"name\": \"write\", \"argu".to_string(),
+                "Now.",
+                0,
+            ),
+            (
+                "only the opening tag",
+                "Now.\n<tool_call>\n".to_string(),
+                "Now.",
+                0,
+            ),
+            (
+                "half of the head",
+                "Now.\n<tool_call>\n<func".to_string(),
+                "Now.",
+                0,
+            ),
+            (
+                "the tag in prose",
+                "`<tool_call>` opens a call, and\n".to_string(),
+                "`<tool_call>` opens a call, and\n",
+                0,
+            ),
+            (
+                "the tag in prose, then a half call",
+                format!("`<tool_call>` opens a call.\n{cut}"),
+                "`<tool_call>` opens a call.",
+                0,
+            ),
+            (
+                "a dropped start, then a whole call",
+                format!("<tool_call>\n<function=grep>\n{one}\nDone."),
+                "<tool_call>\n<function=grep>\n\nDone.",
+                1,
+            ),
+            (
+                "half a file that holds a whole call",
+                format!("{one}\n{cut}\n{}\n<p>half", greps(&["b"])),
+                "",
+                1,
+            ),
+            (
+                "half a file that ends with the closing tags it shows",
+                format!("Now.\n{cut}\n</parameter>\n</function>\n"),
+                "Now.",
+                0,
+            ),
+            (
+                "half a file that shows closing tags, then a call",
+                format!("Now.\n{cut}\n</parameter>\n</function>\n{one}\n<p>"),
+                "Now.",
+                0,
+            ),
+            (
+                "a half LFM2 call",
+                "Now.\n<|tool_call_start|>[write(content=\"<p>half".to_string(),
+                "Now.",
+                0,
+            ),
+            (
+                "an LFM2 call, then a half one",
+                "<|tool_call_start|>[grep(pattern=\"a\")]<|tool_call_end|>\n<|tool_call_start|>[write(".to_string(),
+                "",
+                1,
+            ),
+            (
+                "the LFM2 tag in prose",
+                "`<|tool_call_start|>` opens a call, and".to_string(),
+                "`<|tool_call_start|>` opens a call, and",
+                0,
+            ),
+        ] {
+            let result = finalize_answer(&answer, "length");
+            assert_eq!(result.text, text, "{what}");
+            assert_eq!(result.tool_calls.len(), calls, "{what}");
+            assert!(result.tool_calls.iter().all(|call| call.name == "grep"));
+        }
+        for finish in ["stop", "cancelled"] {
+            let answer = format!("I will write it.\n\n{cut}");
+            let result = finalize_answer(&answer, finish);
+            assert_eq!(result.text, answer, "{finish} keeps the half call");
+            assert!(result.tool_calls.is_empty());
+            assert_eq!(result.finish_reason, finish);
+        }
     }
 
     #[test]

@@ -2522,7 +2522,11 @@ export declare class Qwen35Model {
    * supplies the complete image history so both fresh and leased-session
    * preflights account for every image in template order.
    */
-  expandedPromptTokenCount(promptTokens: Uint32Array, messages: Array<ChatMessage>): Promise<number>;
+  expandedPromptTokenCount(
+    promptTokens: Uint32Array,
+    messages: Array<ChatMessage>,
+    imageMaxPixels?: number | undefined | null,
+  ): Promise<number>;
   /**
    * Load a pretrained model from a directory.
    *
@@ -2724,7 +2728,11 @@ export declare class Qwen35MoeModel {
    * Exact, non-mutating Qwen image-placeholder expansion count for a fully
    * rendered prompt and complete message history.
    */
-  expandedPromptTokenCount(promptTokens: Uint32Array, messages: Array<ChatMessage>): Promise<number>;
+  expandedPromptTokenCount(
+    promptTokens: Uint32Array,
+    messages: Array<ChatMessage>,
+    imageMaxPixels?: number | undefined | null,
+  ): Promise<number>;
   /**
    * Load a pretrained model from a directory, or a `.gguf` file.
    *
@@ -4253,6 +4261,17 @@ export interface ChatConfig {
    * `cache_control` block ends or multi-block leading user message splits).
    */
   prefixBreakpointHints?: PrefixBreakpointHint[] | undefined;
+  /**
+   * Ordering policy for structured multimodal content parts handed to the
+   * checkpoint chat template (`"textThenMedia"` default, or `"imagesThenText"`
+   * to place image placeholders ahead of user text).
+   */
+  multimodalContentOrder?: 'textThenMedia' | 'imagesThenText' | undefined;
+  /**
+   * Optional per-request max-pixel cap for Qwen3.5-VL image preprocessing
+   * (clamped to `[min_pixels, processor.max_pixels]` when positive).
+   */
+  imageMaxPixels?: number | undefined;
 }
 
 /** Chat message with tool calling support */
@@ -6811,7 +6830,7 @@ export interface NemoChonkContextLimits {
   trainedWindowTokens: number;
   restOfWindowOutputBudget: boolean;
   omittedBudgetIsRestOfWindow: boolean;
-  kvFormat: 'int8' | 'bf16';
+  kvFormat: 'fp8' | 'int8' | 'bf16';
   hasMtp: boolean;
   hasVision: boolean;
   /**
@@ -6824,10 +6843,10 @@ export interface NemoChonkContextLimits {
 /** Load-time options for NemoChonk models (exposed via NAPI). */
 export interface NemoChonkLoadOptions {
   /**
-   * Element format of DSA attention K/V pages: `'int8'` or `'bf16'`
-   * (default: `'int8'` on Metal, `'bf16'` elsewhere).
+   * Element format of DSA attention K/V pages: `'fp8'`, `'int8'`, or `'bf16'`
+   * (default: `'fp8'` on CUDA when `dsa.fp8_kv_cache` is set, `'int8'` on Metal/CUDA otherwise, `'bf16'` elsewhere).
    */
-  kvFormat?: 'int8' | 'bf16' | undefined;
+  kvFormat?: 'fp8' | 'int8' | 'bf16' | undefined;
   /** Optional Metal memory budget (`--max-memory`) in bytes. */
   maxMemoryBytes?: number;
   /** Context token limit (`--max-context`). */
@@ -7577,6 +7596,18 @@ export interface Qwen35LoadOptions {
    * `~/.cache/mlx-node/prefix-cache`; needs `persistPagedCache`.
    */
   cacheDir?: string;
+  /**
+   * Explicit vision projector GGUF path (`mmproj-*.gguf` or `*.mmproj-*.gguf`)
+   * for a native Qwen3.5 GGUF load. When set, validates and loads this exact
+   * projector instead of auto-discovering siblings in the model directory.
+   */
+  mmprojPath?: string | undefined;
+  /**
+   * Skip loading vision weights (both GGUF `mmproj` sibling discovery and
+   * safetensors vision encoder weights), forcing a text-only load.
+   * Rejects a conflicting `mmprojPath` when set to `true`.
+   */
+  disableVision?: boolean | undefined;
 }
 
 /**

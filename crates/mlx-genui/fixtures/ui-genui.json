@@ -1,0 +1,2714 @@
+{
+  "v": 1,
+  "name": "genui",
+  "about": "Two inline fences and a ui-request marker, then the UI pass streamed and a sent Option",
+  "entry": 1,
+  "steps": [
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "text": "Here is t",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "he trip a",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "t a glanc",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "e.\n\n```ui",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n<Card ti",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card ti",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "tle=\"Trip",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Trip",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\">\n  <Col",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0",
+              "tag": "Card",
+              "props": {
+                "title": "Trip",
+                "tone": "neutral"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Trip\">\n  <Col",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "umns>\n   ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "Columns",
+              "props": {},
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/0"
+            ]
+          },
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Trip\">\n  <Columns>",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " <Stat la",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Trip\">\n  <Columns>\n",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "bel=\"Days",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\" value={",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "5}/>\n    ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0/0",
+              "tag": "Stat",
+              "props": {
+                "label": "Days",
+                "value": 5,
+                "tone": "neutral"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0/0",
+            "append": [
+              "0/0/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "<Stat lab",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "el=\"Budge",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "t\" value=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "{format(1",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "800, \"cur",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "rency\", \"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "USD\")} de",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "lta=\"-5%\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " tone=\"su",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ccess\"/>\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0/1",
+              "tag": "Stat",
+              "props": {
+                "label": "Budget",
+                "value": "$1,800.00",
+                "delta": "-5%",
+                "tone": "success"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0/0",
+            "append": [
+              "0/0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "  </Colum",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ns>\n  <Ba",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "dge tone=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"success\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ">Booked</",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/1",
+              "tag": "Badge",
+              "props": {
+                "tone": "success"
+              },
+              "text": "Booked"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Badge>\n</",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Card>\n```",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n\nThen ch",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<Card title=\"Trip\">\n  <Columns>\n",
+              "roots": [
+                "0"
+              ],
+              "errors": [],
+              "key": "1:0:555d855cb6d867e9"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "oose how ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "to travel",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " between ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "the citie",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "s.\n\n```ui",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n<Choice ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Choice ",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "prompt=\"H",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Choice prompt=\"H",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ow do you",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Choice prompt=\"How do you",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " want to ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Choice prompt=\"How do you want ",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "travel?\">",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 1,
+            "node": {
+              "id": "0",
+              "tag": "Choice",
+              "props": {
+                "prompt": "How do you want to travel?"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Choice prompt=\"How do you want ",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n  <Optio",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "n send=\"S",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "how me tr",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ain times",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ".\" detail",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "=\"2 h 15 ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "min\">Trai",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 1,
+            "node": {
+              "id": "0/0",
+              "tag": "Option",
+              "props": {
+                "detail": "2 h 15 min",
+                "send": "Show me train times."
+              },
+              "text": "Trai"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 1,
+            "id": "0",
+            "append": [
+              "0/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "n</Option",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 1,
+            "id": "0/0",
+            "append": "n"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ">\n  <Opti",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "on send=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Show me f",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "lights.\" ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "detail=\"1",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " h 10 min",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\">Plane</",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 1,
+            "node": {
+              "id": "0/1",
+              "tag": "Option",
+              "props": {
+                "detail": "1 h 10 min",
+                "send": "Show me flights."
+              },
+              "text": "Plane"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 1,
+            "id": "0",
+            "append": [
+              "0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Option>\n<",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "/Choice>\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "```\n\nI ca",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "live",
+            "e": 1,
+            "f": 1,
+            "live": {
+              "values": {},
+              "sent": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<Choice prompt=\"How do you want ",
+              "roots": [
+                "0"
+              ],
+              "errors": [],
+              "key": "1:1:56bddfc41e2212af"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "n also co",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "mpare the",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " hotels.\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n```ui-re",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "quest\n{in",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 2,
+            "meta": {
+              "kind": "pass",
+              "status": "waiting",
+              "head": "{in",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "tent: \"co",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 2,
+            "meta": {
+              "kind": "pass",
+              "status": "waiting",
+              "head": "{intent: \"co",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "mpare the",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 2,
+            "meta": {
+              "kind": "pass",
+              "status": "waiting",
+              "head": "{intent: \"compare the",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " hotels b",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 2,
+            "meta": {
+              "kind": "pass",
+              "status": "waiting",
+              "head": "{intent: \"compare the hotels b",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "y price a",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 2,
+            "meta": {
+              "kind": "pass",
+              "status": "waiting",
+              "head": "{intent: \"compare the hotels by ",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "nd distan",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ce\", data",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ": {hotels",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ": [{name:",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " \"Sora\", ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "price: 12",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "0, km: 0.",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "4}, {name",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ": \"Mori\",",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " price: 9",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "5, km: 1.",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "8}]}}\n```",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 2,
+            "meta": {
+              "kind": "pass",
+              "status": "waiting",
+              "head": "{intent: \"compare the hotels by ",
+              "roots": [],
+              "errors": [],
+              "key": "1:2:c74c559777ca1ad0"
+            }
+          }
+        ],
+        "asks": [
+          {
+            "entry": 1,
+            "ordinal": 2,
+            "key": "1:2:c74c559777ca1ad0",
+            "intent": "compare the hotels by price and distance",
+            "data": {
+              "hotels": [
+                {
+                  "name": "Sora",
+                  "price": 120,
+                  "km": 0.4
+                },
+                {
+                  "name": "Mori",
+                  "price": 95,
+                  "km": 1.8
+                }
+              ]
+            },
+            "context": "Here is the trip at a glance.\n\n```ui\n<Card title=\"Trip\">\n  <Columns>\n    <Stat label=\"Days\" value={5}/>\n    <Stat label=\"Budget\" value={format(1800, \"currency\", \"USD\")} delta=\"-5%\" tone=\"success\"/>\n  </Columns>\n  <Badge tone=\"success\">Booked</Badge>\n</Card>\n```\n\nThen choose how to travel between the cities.\n\n```ui\n<Choice prompt=\"How do you want to travel?\">\n  <Option send=\"Show me train times.\" detail=\"2 h 15 min\">Train</Option>\n  <Option send=\"Show me flights.\" detail=\"1 h 10 min\">Plane</Option>\n</Choice>\n```\n\nI can also compare the hotels.\n\n"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "done": true
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Ca",
+        false
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 2,
+            "meta": {
+              "kind": "pass",
+              "status": "streaming",
+              "head": "{intent: \"compare the hotels by ",
+              "roots": [],
+              "errors": [],
+              "key": "1:2:c74c559777ca1ad0"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">",
+        false
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "0",
+              "tag": "Card",
+              "props": {
+                "title": "Hotels",
+                "tone": "neutral"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 2,
+            "meta": {
+              "kind": "pass",
+              "status": "streaming",
+              "head": "{intent: \"compare the hotels by ",
+              "roots": [
+                "0"
+              ],
+              "errors": [],
+              "key": "1:2:c74c559777ca1ad0"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns=",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\"",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label:",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\",",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {labe",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Dista",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", uni",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <R",
+        false
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "0/0",
+              "tag": "Table",
+              "props": {
+                "columns": [
+                  {
+                    "label": "Hotel",
+                    "align": "start",
+                    "unit": null
+                  },
+                  {
+                    "label": "Price",
+                    "align": "start",
+                    "unit": "$"
+                  },
+                  {
+                    "label": "Distance",
+                    "align": "start",
+                    "unit": "km"
+                  }
+                ],
+                "sort": true
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 2,
+            "id": "0",
+            "append": [
+              "0/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells=",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\",",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    ",
+        false
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "0/0",
+              "tag": "Table",
+              "props": {
+                "columns": [
+                  {
+                    "label": "Hotel",
+                    "align": "start",
+                    "unit": null
+                  },
+                  {
+                    "label": "Price",
+                    "align": "end",
+                    "unit": "$"
+                  },
+                  {
+                    "label": "Distance",
+                    "align": "end",
+                    "unit": "km"
+                  }
+                ],
+                "sort": true
+              },
+              "kids": [
+                "0/0/0"
+              ]
+            }
+          },
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "0/0/0",
+              "tag": "Row",
+              "props": {
+                "cells": [
+                  "Sora",
+                  120,
+                  0.4
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cell",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.8]}/>\n  <",
+        false
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "0/0/1",
+              "tag": "Row",
+              "props": {
+                "cells": [
+                  "Mori",
+                  95,
+                  1.8
+                ]
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 2,
+            "id": "0/0",
+            "append": [
+              "0/0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.8]}/>\n  </Table>\n ",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.8]}/>\n  </Table>\n  <Choice ",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.8]}/>\n  </Table>\n  <Choice prompt=\"W",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.8]}/>\n  </Table>\n  <Choice prompt=\"Which one?",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.8]}/>\n  </Table>\n  <Choice prompt=\"Which one?\">\n    <O",
+        false
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "0/1",
+              "tag": "Choice",
+              "props": {
+                "prompt": "Which one?"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 2,
+            "id": "0",
+            "append": [
+              "0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.8]}/>\n  </Table>\n  <Choice prompt=\"Which one?\">\n    <Option sen",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.8]}/>\n  </Table>\n  <Choice prompt=\"Which one?\">\n    <Option send=\"Book S",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.8]}/>\n  </Table>\n  <Choice prompt=\"Which one?\">\n    <Option send=\"Book Sora.\">Sor",
+        false
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "0/1/0",
+              "tag": "Option",
+              "props": {
+                "send": "Book Sora."
+              },
+              "text": "Sor"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 2,
+            "id": "0/1",
+            "append": [
+              "0/1/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.8]}/>\n  </Table>\n  <Choice prompt=\"Which one?\">\n    <Option send=\"Book Sora.\">Sora</Option",
+        false
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 2,
+            "id": "0/1/0",
+            "append": "a"
+          }
+        ]
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.8]}/>\n  </Table>\n  <Choice prompt=\"Which one?\">\n    <Option send=\"Book Sora.\">Sora</Option>\n    <Op",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.8]}/>\n  </Table>\n  <Choice prompt=\"Which one?\">\n    <Option send=\"Book Sora.\">Sora</Option>\n    <Option send",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.8]}/>\n  </Table>\n  <Choice prompt=\"Which one?\">\n    <Option send=\"Book Sora.\">Sora</Option>\n    <Option send=\"Book Mo",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.8]}/>\n  </Table>\n  <Choice prompt=\"Which one?\">\n    <Option send=\"Book Sora.\">Sora</Option>\n    <Option send=\"Book Mori.\">Mori",
+        false
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "0/1/1",
+              "tag": "Option",
+              "props": {
+                "send": "Book Mori."
+              },
+              "text": "Mori"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 2,
+            "id": "0/1",
+            "append": [
+              "0/1/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.8]}/>\n  </Table>\n  <Choice prompt=\"Which one?\">\n    <Option send=\"Book Sora.\">Sora</Option>\n    <Option send=\"Book Mori.\">Mori</Option>",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.8]}/>\n  </Table>\n  <Choice prompt=\"Which one?\">\n    <Option send=\"Book Sora.\">Sora</Option>\n    <Option send=\"Book Mori.\">Mori</Option>\n  </Choi",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.8]}/>\n  </Table>\n  <Choice prompt=\"Which one?\">\n    <Option send=\"Book Sora.\">Sora</Option>\n    <Option send=\"Book Mori.\">Mori</Option>\n  </Choice>\n</Car",
+        false
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "pass",
+      "args": [
+        1,
+        2,
+        "1:2:c74c559777ca1ad0",
+        "```ui\n<Card title=\"Hotels\">\n  <Table columns={[\"Hotel\", {label: \"Price\", unit: \"$\"}, {label: \"Distance\", unit: \"km\"}]}>\n    <Row cells={[\"Sora\", 120, 0.4]}/>\n    <Row cells={[\"Mori\", 95, 1.8]}/>\n  </Table>\n  <Choice prompt=\"Which one?\">\n    <Option send=\"Book Sora.\">Sora</Option>\n    <Option send=\"Book Mori.\">Mori</Option>\n  </Choice>\n</Card>\n```",
+        true
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "live",
+            "e": 1,
+            "f": 2,
+            "live": {
+              "values": {},
+              "sent": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 2,
+            "meta": {
+              "kind": "pass",
+              "status": "settled",
+              "head": "{intent: \"compare the hotels by ",
+              "roots": [
+                "0"
+              ],
+              "errors": [],
+              "key": "1:2:c74c559777ca1ad0"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "sent",
+      "args": [
+        {
+          "entry": 1,
+          "ordinal": 1,
+          "key": "1:1:56bddfc41e2212af",
+          "node": "0/0",
+          "kind": "send"
+        }
+      ],
+      "result": {
+        "result": {
+          "ops": [
+            {
+              "op": "live",
+              "e": 1,
+              "f": 1,
+              "live": {
+                "values": {},
+                "sent": [
+                  "0/0"
+                ]
+              }
+            }
+          ],
+          "store": [
+            {
+              "key": "1:1:56bddfc41e2212af",
+              "sent": [
+                "0/0"
+              ],
+              "at": 1766300000000
+            }
+          ]
+        },
+        "note": null,
+        "stale": false
+      }
+    }
+  ],
+  "snapshot": [
+    {
+      "e": 1,
+      "fences": [
+        {
+          "f": 0,
+          "meta": {
+            "kind": "inline",
+            "status": "settled",
+            "head": "<Card title=\"Trip\">\n  <Columns>\n",
+            "roots": [
+              "0"
+            ],
+            "errors": [],
+            "key": "1:0:555d855cb6d867e9"
+          },
+          "nodes": [
+            {
+              "id": "0",
+              "tag": "Card",
+              "props": {
+                "title": "Trip",
+                "tone": "neutral"
+              },
+              "kids": [
+                "0/0",
+                "0/1"
+              ]
+            },
+            {
+              "id": "0/0",
+              "tag": "Columns",
+              "props": {},
+              "kids": [
+                "0/0/0",
+                "0/0/1"
+              ]
+            },
+            {
+              "id": "0/0/0",
+              "tag": "Stat",
+              "props": {
+                "label": "Days",
+                "value": 5,
+                "tone": "neutral"
+              }
+            },
+            {
+              "id": "0/0/1",
+              "tag": "Stat",
+              "props": {
+                "label": "Budget",
+                "value": "$1,800.00",
+                "delta": "-5%",
+                "tone": "success"
+              }
+            },
+            {
+              "id": "0/1",
+              "tag": "Badge",
+              "props": {
+                "tone": "success"
+              },
+              "text": "Booked"
+            }
+          ]
+        },
+        {
+          "f": 1,
+          "meta": {
+            "kind": "inline",
+            "status": "settled",
+            "head": "<Choice prompt=\"How do you want ",
+            "roots": [
+              "0"
+            ],
+            "errors": [],
+            "key": "1:1:56bddfc41e2212af"
+          },
+          "nodes": [
+            {
+              "id": "0",
+              "tag": "Choice",
+              "props": {
+                "prompt": "How do you want to travel?"
+              },
+              "kids": [
+                "0/0",
+                "0/1"
+              ]
+            },
+            {
+              "id": "0/0",
+              "tag": "Option",
+              "props": {
+                "detail": "2 h 15 min",
+                "send": "Show me train times."
+              },
+              "text": "Train"
+            },
+            {
+              "id": "0/1",
+              "tag": "Option",
+              "props": {
+                "detail": "1 h 10 min",
+                "send": "Show me flights."
+              },
+              "text": "Plane"
+            }
+          ],
+          "live": {
+            "values": {},
+            "sent": [
+              "0/0"
+            ]
+          }
+        },
+        {
+          "f": 2,
+          "meta": {
+            "kind": "pass",
+            "status": "settled",
+            "head": "{intent: \"compare the hotels by ",
+            "roots": [
+              "0"
+            ],
+            "errors": [],
+            "key": "1:2:c74c559777ca1ad0"
+          },
+          "nodes": [
+            {
+              "id": "0",
+              "tag": "Card",
+              "props": {
+                "title": "Hotels",
+                "tone": "neutral"
+              },
+              "kids": [
+                "0/0",
+                "0/1"
+              ]
+            },
+            {
+              "id": "0/0",
+              "tag": "Table",
+              "props": {
+                "columns": [
+                  {
+                    "label": "Hotel",
+                    "align": "start",
+                    "unit": null
+                  },
+                  {
+                    "label": "Price",
+                    "align": "end",
+                    "unit": "$"
+                  },
+                  {
+                    "label": "Distance",
+                    "align": "end",
+                    "unit": "km"
+                  }
+                ],
+                "sort": true
+              },
+              "kids": [
+                "0/0/0",
+                "0/0/1"
+              ]
+            },
+            {
+              "id": "0/0/0",
+              "tag": "Row",
+              "props": {
+                "cells": [
+                  "Sora",
+                  120,
+                  0.4
+                ]
+              }
+            },
+            {
+              "id": "0/0/1",
+              "tag": "Row",
+              "props": {
+                "cells": [
+                  "Mori",
+                  95,
+                  1.8
+                ]
+              }
+            },
+            {
+              "id": "0/1",
+              "tag": "Choice",
+              "props": {
+                "prompt": "Which one?"
+              },
+              "kids": [
+                "0/1/0",
+                "0/1/1"
+              ]
+            },
+            {
+              "id": "0/1/0",
+              "tag": "Option",
+              "props": {
+                "send": "Book Sora."
+              },
+              "text": "Sora"
+            },
+            {
+              "id": "0/1/1",
+              "tag": "Option",
+              "props": {
+                "send": "Book Mori."
+              },
+              "text": "Mori"
+            }
+          ],
+          "live": {
+            "values": {},
+            "sent": []
+          }
+        }
+      ]
+    }
+  ]
+}

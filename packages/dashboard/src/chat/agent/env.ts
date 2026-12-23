@@ -6,8 +6,8 @@
  */
 
 import { GROK_BUILD_ENV_REMOVED, LOOPBACK_CONNECT_ATTEMPTS } from '@mlx-node/agent/paths';
-import { AGENT_HOST_THINKING } from '@mlx-node/server/host/agent-thinking';
 
+import { maxCompletionTokens } from '../answer-tokens.js';
 import type { ChatPaths } from '../paths.js';
 import { withLoginPath } from './login-path.js';
 
@@ -53,12 +53,6 @@ export const CLAUDE_CODE_OFF_ENV: Readonly<Record<string, string>> = {
   GROK_CLAUDE_PLUGINS_ENABLED: 'false',
 };
 
-/** Room for the answer after the thought. */
-export const CHAT_ANSWER_TOKENS = 8192;
-export const WORK_ANSWER_TOKENS = 16384;
-/** Each cap is the answer room plus the engine's thinking budget, so the budget fires before the cap. */
-export const CHAT_MAX_COMPLETION_TOKENS = CHAT_ANSWER_TOKENS + AGENT_HOST_THINKING.tokenBudget;
-export const WORK_MAX_COMPLETION_TOKENS = WORK_ANSWER_TOKENS + AGENT_HOST_THINKING.tokenBudget;
 /**
  * Work's stall limit for one model stream, in seconds. A local compaction reads the conversation for many minutes with
  * no event the agent counts, and a workflow child queued behind it dies at the agent's 600 s default. `0` would mean
@@ -84,6 +78,8 @@ export interface ChatEnvInput {
   paths: ChatPaths;
   endpoint: InferenceAccess;
   username: string;
+  /** The Max output tokens setting. */
+  maxAnswerTokens: number;
   platform?: NodeJS.Platform;
   systemRoot?: string;
 }
@@ -152,7 +148,9 @@ export function chatAgentEnv(input: ChatEnvInput): Record<string, string> {
   env.GROK_SESSION_SEARCH = '0';
   env.GROK_WORKFLOWS = '0';
   compactionEnv(env);
-  env.GROK_CONFIG = JSON.stringify({ models: { max_completion_tokens: CHAT_MAX_COMPLETION_TOKENS } });
+  env.GROK_CONFIG = JSON.stringify({
+    models: { max_completion_tokens: maxCompletionTokens(input.maxAnswerTokens) },
+  });
   return env;
 }
 
@@ -162,6 +160,8 @@ export interface WorkEnvInput {
   endpoint: InferenceAccess;
   /** `GROK_HOME` of the agent, over any inherited value: the runtime's agent home, so reader and agent agree. */
   agentHome: string;
+  /** The Max output tokens setting. */
+  maxAnswerTokens: number;
   /** The user's login-shell `PATH` (`login-path.ts`): its entries go first, then the inherited ones it lacks. */
   loginPath?: string | null;
   /** The user's Claude Code setup loads (on when absent); off sets {@link CLAUDE_CODE_OFF_ENV}. */
@@ -182,10 +182,11 @@ function plainObject(value: unknown): Record<string, unknown> | null {
 
 /**
  * `GROK_CONFIG` of Work: the user's own overlay object keeps every key and gets the output cap and the stall limit in
- * `models` (a lower cap and a longer integer limit of theirs stay). A value that is not a JSON object is replaced, so the cap always holds. The overlay cannot carry
- * permission rules (the agent drops `[permission]` from it); the Work guard plugin does that job.
+ * `models` (a lower cap and a longer integer limit of theirs stay). A value that is not a JSON object is replaced, so
+ * the cap always holds. The overlay cannot carry permission rules (the agent drops `[permission]` from it); the Work
+ * guard plugin does that job.
  */
-export function workOverlay(base: string | undefined): string {
+export function workOverlay(base: string | undefined, maxAnswerTokens: number): string {
   let overlay: Record<string, unknown> = {};
   if (base !== undefined) {
     try {
@@ -196,10 +197,8 @@ export function workOverlay(base: string | undefined): string {
   }
   const models = plainObject(overlay.models) ?? {};
   const own = models.max_completion_tokens;
-  const cap =
-    typeof own === 'number' && Number.isInteger(own) && own > 0 && own < WORK_MAX_COMPLETION_TOKENS
-      ? own
-      : WORK_MAX_COMPLETION_TOKENS;
+  const appCap = maxCompletionTokens(maxAnswerTokens);
+  const cap = typeof own === 'number' && Number.isInteger(own) && own > 0 && own < appCap ? own : appCap;
   const ownIdle = models.inference_idle_timeout_secs;
   const idle =
     typeof ownIdle === 'number' && Number.isInteger(ownIdle) && ownIdle > AGENT_IDLE_TIMEOUT_SECS
@@ -249,7 +248,7 @@ export function workAgentEnv(input: WorkEnvInput): Record<string, string> {
   compactionEnv(env);
   // Set, so the agent does not fill it from the login shell: the Auto check places a relative `cd` in the folder.
   env.CDPATH = '';
-  env.GROK_CONFIG = workOverlay(env.GROK_CONFIG);
+  env.GROK_CONFIG = workOverlay(env.GROK_CONFIG, input.maxAnswerTokens);
   env.GROK_HOME = input.agentHome;
   if (input.claudeCode === false) Object.assign(env, CLAUDE_CODE_OFF_ENV);
   if (

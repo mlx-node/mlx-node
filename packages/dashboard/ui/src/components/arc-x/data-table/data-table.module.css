@@ -12,6 +12,22 @@
   font-size: var(--text-sm);
 }
 
+.scroll {
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.root[data-layout='content'] .table {
+  width: max-content;
+  min-width: 100%;
+  table-layout: auto;
+}
+
+.root[data-layout='content'] .cell {
+  overflow: visible;
+  text-overflow: clip;
+}
+
 .caption {
   position: absolute;
   width: 1px;

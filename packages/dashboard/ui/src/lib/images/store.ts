@@ -48,6 +48,8 @@ const tileKeys = new Map<string, string>();
 const drawnSince = new Map<string, number>();
 /** When this window first saw the run load its model. The host gives no time for it. */
 const loadingSince = new Map<string, number>();
+/** When this window first saw the run rewrite its prompt. */
+const rewritingSince = new Map<string, number>();
 let unsubscribe: (() => void) | null = null;
 let boundGeneration = getConnectionGeneration();
 let detach: (() => void) | null = null;
@@ -75,6 +77,7 @@ function settle(outcome: ImageOutcome): void {
   outcomes.set(outcome.job.id, outcome);
   drawnSince.delete(outcome.job.id);
   loadingSince.delete(outcome.job.id);
+  rewritingSince.delete(outcome.job.id);
   if (outcome.kind === 'done') {
     const { job, record } = outcome;
     runsOf.set(record.id, { job, at: outcome.at });
@@ -123,6 +126,7 @@ function onEvent(event: ImagesEvent): void {
   const before = stream;
   for (const job of event.jobs) {
     if (job.status === 'loading' && !loadingSince.has(job.id)) loadingSince.set(job.id, Date.now());
+    if (job.status === 'rewriting' && !rewritingSince.has(job.id)) rewritingSince.set(job.id, Date.now());
     if (job.status !== 'drawing' || drawnSince.has(job.id)) continue;
     const now = Date.now();
     const began = job.step === 0 ? job.stepStartedAt : job.startedAt;
@@ -183,6 +187,7 @@ function sync(): void {
     baseError = null;
     drawnSince.clear();
     loadingSince.clear();
+    rewritingSince.clear();
     notify();
     if (baseReaders > 0) load();
   }
@@ -291,6 +296,12 @@ export function drawnFor(jobId: string, now: number): number | null {
 /** Milliseconds this window has seen the run load its model; null when it does not load. */
 export function loadingFor(job: ImageJob, now: number): number | null {
   const since = job.status === 'loading' ? loadingSince.get(job.id) : undefined;
+  return since === undefined ? null : Math.max(0, now - since);
+}
+
+/** Milliseconds this window has seen the run rewrite its prompt; null when it does not rewrite. */
+export function rewritingFor(job: ImageJob, now: number): number | null {
+  const since = job.status === 'rewriting' ? rewritingSince.get(job.id) : undefined;
   return since === undefined ? null : Math.max(0, now - since);
 }
 

@@ -339,22 +339,6 @@ impl Qwen35Inner {
                 Some(repetition_context_size),
             )?;
         }
-        if presence_penalty != 0.0 {
-            last_logits = apply_presence_penalty(
-                &last_logits,
-                &input_tokens,
-                presence_penalty,
-                Some(presence_context_size),
-            )?;
-        }
-        if frequency_penalty != 0.0 {
-            last_logits = apply_frequency_penalty(
-                &last_logits,
-                &input_tokens,
-                frequency_penalty,
-                Some(frequency_context_size),
-            )?;
-        }
 
         let (mut token, mut logprobs) = if return_logprobs {
             let (tok, lp) = sample_and_logprobs(&last_logits, Some(sampling_config))?;
@@ -404,24 +388,24 @@ impl Qwen35Inner {
             )?;
             let next_last_logits = next_logits.slice_axis(1, 0, 1)?.squeeze(Some(&[0, 1]))?;
             last_logits = next_last_logits;
-            if repetition_penalty != 1.0 || presence_penalty != 0.0 || frequency_penalty != 0.0 {
+            if repetition_penalty != 1.0 {
                 let context_tokens: Vec<u32> = input_tokens
                     .iter()
                     .copied()
                     .chain(generated_tokens.iter().copied())
                     .collect();
-                if repetition_penalty != 1.0 {
-                    last_logits = apply_repetition_penalty(
-                        &last_logits,
-                        &context_tokens,
-                        repetition_penalty,
-                        Some(repetition_context_size),
-                    )?;
-                }
+                last_logits = apply_repetition_penalty(
+                    &last_logits,
+                    &context_tokens,
+                    repetition_penalty,
+                    Some(repetition_context_size),
+                )?;
+            }
+            if !generated_tokens.is_empty() {
                 if presence_penalty != 0.0 {
                     last_logits = apply_presence_penalty(
                         &last_logits,
-                        &context_tokens,
+                        &generated_tokens,
                         presence_penalty,
                         Some(presence_context_size),
                     )?;
@@ -429,7 +413,7 @@ impl Qwen35Inner {
                 if frequency_penalty != 0.0 {
                     last_logits = apply_frequency_penalty(
                         &last_logits,
-                        &context_tokens,
+                        &generated_tokens,
                         frequency_penalty,
                         Some(frequency_context_size),
                     )?;

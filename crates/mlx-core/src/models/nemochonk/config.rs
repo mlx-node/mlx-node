@@ -1275,9 +1275,9 @@ pub fn load_config_from_dir(model_dir: &Path) -> Result<(NemoChonkConfig, PathBu
 #[napi(object)]
 #[derive(Clone, Debug, Default)]
 pub struct NemoChonkLoadOptions {
-    /// Element format of DSA attention K/V pages: `'int8'` or `'bf16'`
-    /// (default: `'int8'` on Metal, `'bf16'` elsewhere).
-    #[napi(ts_type = "'int8' | 'bf16' | undefined")]
+    /// Element format of DSA attention K/V pages: `'fp8'`, `'int8'`, or `'bf16'`
+    /// (default: `'fp8'` on CUDA when `dsa.fp8_kv_cache` is set, `'int8'` on Metal/CUDA otherwise, `'bf16'` elsewhere).
+    #[napi(ts_type = "'fp8' | 'int8' | 'bf16' | undefined")]
     pub kv_format: Option<String>,
     /// Optional Metal memory budget (`--max-memory`) in bytes.
     pub max_memory_bytes: Option<i64>,
@@ -1305,7 +1305,7 @@ pub struct NemoChonkContextLimits {
     pub trained_window_tokens: u32,
     pub rest_of_window_output_budget: bool,
     pub omitted_budget_is_rest_of_window: bool,
-    #[napi(ts_type = "'int8' | 'bf16'")]
+    #[napi(ts_type = "'fp8' | 'int8' | 'bf16'")]
     pub kv_format: String,
     pub has_mtp: bool,
     pub has_vision: bool,

@@ -7,6 +7,8 @@
 import { randomBytes } from 'node:crypto';
 
 import { attachmentUri, folderName, isToolPdf, pathNote, pdfNotes, type AttachmentInput } from '../attachment-rule.js';
+import { UI_NOTE_NAME } from '../ui/note.js';
+import { UI_CHAT_PROMPT } from '../ui/prompt.js';
 
 export const AGENT_ARGS = ['--disable-web-search', 'agent', '--no-leader', 'stdio'] as const;
 
@@ -85,7 +87,8 @@ export interface ChatPromptSkills {
 /**
  * The base Chat system prompt: the head, then `about` (when given), then the bundled Chat Portato help, then the
  * bundled web skill, each without its frontmatter and after one blank line. `chatPrompt()` ends with the web skill;
- * `chatSessionParams()` appends optional browser, Gmail and sign-in rules after it.
+ * `chatSessionParams()` appends the view catalog and rules (`ui/prompt.ts`), then optional browser, Gmail and sign-in
+ * rules after it.
  */
 export function chatPrompt(skills: ChatPromptSkills, about?: string): string {
   const parts = [CHAT_PROMPT_HEAD];
@@ -583,7 +586,7 @@ export function chatSessionParams(input: ChatSessionInput): Record<string, unkno
   const browser = input.browser ?? null;
   const logins = input.logins ?? null;
   const web = webMcpServer(input.webServer, input.web, input.ledgerFile, input.extraCaCerts);
-  const prompt = [chatPrompt(input.skills, input.about)];
+  const prompt = [chatPrompt(input.skills, input.about), UI_CHAT_PROMPT];
   if (browser !== null) prompt.push(browserChatRules(browser.images));
   if (gmail !== null) prompt.push(gmailChatRules(gmail.accounts));
   if (logins !== null) prompt.push(loginsChatRules());
@@ -828,9 +831,9 @@ function resource(name: string, text: string): Record<string, unknown> {
  * One text block, then one `resource` block per text file, one `resource` note per folder and per file sent by its
  * path, one per PDF, one `image` block per picture, then one `image` block per page of the PDFs the message carries,
  * PDF by PDF: each PDF note names its pages' places among the image blocks, or the id the PDF tool reads its pages by.
- * Last, the model note, if any. A path note carries the path in its text, never in its uri, and adds no image block. No
- * block carries `_meta` (a `bash_command` there would run a shell) and no image carries `uri` (a file:// uri is read as
- * a disk path). `meta` goes on the request only.
+ * Last, the ui note of a view event, then the model note, if any. A path note carries the path in its text, never in
+ * its uri, and adds no image block. No block carries `_meta` (a `bash_command` there would run a shell) and no image
+ * carries `uri` (a file:// uri is read as a disk path). `meta` goes on the request only.
  */
 export function promptParams(
   sessionId: string,
@@ -838,6 +841,7 @@ export function promptParams(
   attachments: readonly AttachmentInput[] = [],
   meta?: PromptMeta,
   modelNote?: string,
+  uiNote?: string,
 ): Record<string, unknown> {
   const prompt: Array<Record<string, unknown>> = [{ type: 'text', text }];
   for (const item of attachments) if (item.kind === 'file') prompt.push(resource(item.name, item.text));
@@ -855,6 +859,7 @@ export function promptParams(
     if (item.kind !== 'pdf' || isToolPdf(item)) continue;
     for (const page of item.images) prompt.push({ type: 'image', data: page, mimeType: 'image/jpeg' });
   }
+  if (uiNote !== undefined) prompt.push(resource(UI_NOTE_NAME, uiNote));
   if (modelNote !== undefined) prompt.push(resource(MODEL_NOTE_NAME, modelNote));
   return meta === undefined ? { sessionId, prompt } : { sessionId, prompt, _meta: { mode: meta.mode } };
 }

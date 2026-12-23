@@ -52,7 +52,7 @@ import { LinkBar } from './link-bar';
 import { type LiveLocation, readLiveLocation } from './live-location';
 import { PairRequestDialog } from './pair-request-dialog';
 import { NAV_ROUTES } from './routes';
-import { ScrollRootContext, useScrollMemory } from './scroll-root';
+import { CoverContext, ScrollRootContext, useScrollMemory } from './scroll-root';
 import { Sidebar } from './sidebar';
 import { TitleBar } from './title-bar';
 import { useUpdateToast } from './update-notice';
@@ -313,6 +313,7 @@ export function AppShell(): ReactElement {
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [main, setMain] = useState<HTMLElement | null>(null);
+  const [cover, setCover] = useState<HTMLElement | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -447,9 +448,12 @@ export function AppShell(): ReactElement {
         <main ref={setMain} data-scroll-root="" tabIndex={-1} className={styles.main} id="content">
           <ConnectionBanner connected={status.connected} remote={status.remote} />
           <OpenInImages.Provider value={openInImages}>
-            <PageFrame pathname={location.pathname} onSwap={afterSwap} />
+            <CoverContext.Provider value={cover}>
+              <PageFrame pathname={location.pathname} onSwap={afterSwap} />
+            </CoverContext.Provider>
           </OpenInImages.Provider>
         </main>
+        <div ref={setCover} className={styles.cover} />
         <WebPane sidebar={rail ? RAIL_WIDTH_PX : EXPANDED_WIDTH_PX} />
         <div className={styles.announcer} aria-live="polite" role="status">
           {announcement}

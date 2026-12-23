@@ -22,8 +22,11 @@ import { citeNumber, linkView, type LinkRule, type LinkView } from '../../../lib
 import { nodeWords } from '../../../lib/markstream-config';
 import { previewKind } from '../../../lib/preview';
 import { hasNonWhitespace } from '../../../lib/text-scan';
+import type { UiFenceState } from '../../../lib/ui-store';
 import { LINK_ACTIONS, webViewAvailable } from '../../../lib/web-view';
 import { CodePanel } from '../code-panel/code-panel';
+import { rootIndex } from '../gen-ui/align';
+import { GenUiBlock, type UiAct } from '../gen-ui/gen-ui-block';
 import { GithubLink, isShortRef, ShortRef } from '../github-link/github-link';
 import { CitationChip } from '../source-list/source-list';
 import styles from './chat-markdown.module.css';
@@ -47,6 +50,25 @@ export const ChatMdContext = createContext<ChatMd>({
   settled: true,
 });
 
+/** The renderer's key of the answer's root nodes: a root's key is `<MD_ROOT>-<index>`. */
+export const MD_ROOT = 'md';
+
+/** The views of one answer: which root code block draws which fence (docs/intelligent-ui.md 10.2). */
+export interface UiFences {
+  fences: ReadonlyMap<number, UiFenceState>;
+  /** The answer's entry index. */
+  entry: number;
+  act: UiAct | undefined;
+  markdown: (text: string) => ReactNode;
+}
+
+export const UiFencesContext = createContext<UiFences>({
+  fences: new Map(),
+  entry: -1,
+  act: undefined,
+  markdown: (text) => text,
+});
+
 /** Inside link words: no anchor, GitHub link or image link is drawn there. */
 const InLinkContext = createContext(false);
 
@@ -66,9 +88,12 @@ function keyOf(props: NodeProps, fallback: string): string {
 
 function Code(props: NodeProps): ReactNode {
   const node = props.node as CodeBlockNode;
+  const views = useContext(UiFencesContext);
   const code = String(node.diff === true ? node.raw : (node.code ?? ''));
+  const at = node.diff === true ? undefined : rootIndex(props.indexKey, MD_ROOT);
+  const fence = at === undefined ? undefined : views.fences.get(at);
   // A fence whose first line is still arriving draws nothing yet.
-  if (node.loading === true && code === '') return null;
+  if (fence === undefined && node.loading === true && code === '') return null;
   // A diff fence shows its +/- text. Any other fence names its language in its info text, which is model text.
   const language = node.diff === true ? 'diff' : codeLanguage(node.language);
   const shown = code.endsWith('\n') ? code.slice(0, -1) : code;
@@ -77,17 +102,28 @@ function Code(props: NodeProps): ReactNode {
     node.diff === true || node.loading === true || !hasNonWhitespace(shown) || !webViewAvailable()
       ? null
       : previewKind(node.language);
-  return (
-    <div className={styles.block}>
-      <CodePanel
-        code={shown}
-        label={codeLabel(language)}
-        language={language}
-        wrap
-        actions={preview === null ? undefined : <PreviewButton kind={preview} code={shown} />}
-      />
-    </div>
+  const panel = (
+    <CodePanel
+      code={shown}
+      label={codeLabel(language)}
+      language={language}
+      wrap
+      actions={preview === null ? undefined : <PreviewButton kind={preview} code={shown} />}
+    />
   );
+  if (fence !== undefined) {
+    return (
+      <GenUiBlock
+        fence={fence}
+        entry={views.entry}
+        act={views.act}
+        source={shown}
+        panel={panel}
+        markdown={views.markdown}
+      />
+    );
+  }
+  return <div className={styles.block}>{panel}</div>;
 }
 
 /**

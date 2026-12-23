@@ -8330,6 +8330,22 @@ unsafe extern "C-unwind" {
         count: usize,
     ) -> usize;
     pub fn mlx_array_cuda_host_bytes(arr: *mut mlx_array) -> usize;
+    /// Allocate a CUDA device-resident leaf array (`device >= 0`) directly from
+    /// host bytes using a persistent 4-slot pinned staging ring on
+    /// `cuda_alloc_stream()` (eliminating per-tensor `cudaMallocHost`/`cudaFreeHost`
+    /// and MLX's 16 KiB `move_to_device_memory` `encoder.synchronize()` cliff).
+    pub fn mlx_array_from_host_bytes_cuda_pooled(
+        data: *const std::ffi::c_void,
+        nbytes: usize,
+        shape: *const i64,
+        ndim: usize,
+        dtype_code: i32,
+        sync_after_copy: bool,
+    ) -> *mut mlx_array;
+    /// Drain any queued async pooled H2D uploads on `cuda_alloc_stream()`.
+    pub fn mlx_cuda_flush_upload_stream() -> bool;
+    /// Drain pending pooled H2D uploads and free the pinned upload staging ring.
+    pub fn mlx_cuda_release_upload_staging();
     /// External zero-initialized CUDA device KV plane allocated directly via
     /// `cudaMallocAsync`/`cudaMalloc` (outside `cu::allocator()`, so MLX's
     /// `active_memory_` does not double-count `LayerKVPool`). Returns null on
@@ -9410,6 +9426,9 @@ unsafe extern "C" {
     /// True when the NemoChonk AOT Metal kernels are available on the active GPU.
     pub fn mlx_nemochonk_metal_available() -> bool;
 
+    /// True when the NemoChonk CUDA kernels are available on the active GPU.
+    pub fn mlx_nemochonk_cuda_available() -> bool;
+
     /// Fused wide-residual read + RMSNorm: `R [T, S, D]` -> `out [T, D]` BF16.
     pub fn mlx_nemochonk_wide_read_norm(
         r: *mut mlx_array,
@@ -9502,7 +9521,7 @@ unsafe extern "C" {
         out_rec_state: *mut *mut mlx_array,
     ) -> bool;
 
-    /// Single-dispatch fused DSA paged KV (BF16/INT8) + indexer key store.
+    /// Single-dispatch fused DSA paged KV (BF16/INT8/FP8_UE8M0) + indexer key store.
     #[allow(clippy::too_many_arguments)]
     pub fn mlx_nemochonk_dsa_kv_index_store(
         k: *mut mlx_array,
@@ -9514,13 +9533,15 @@ unsafe extern "C" {
         k_scales: *mut mlx_array,
         v_scales: *mut mlx_array,
         index_cache: *mut mlx_array,
-        is_int8: bool,
+        index_scales: *mut mlx_array,
+        kv_fmt: u32,
         fp8_round_idx: bool,
         out_key_cache: *mut *mut mlx_array,
         out_value_cache: *mut *mut mlx_array,
         out_k_scales: *mut *mut mlx_array,
         out_v_scales: *mut *mut mlx_array,
         out_index_cache: *mut *mut mlx_array,
+        out_index_scales: *mut *mut mlx_array,
     ) -> bool;
 
     /// Fused DSA paged Lightning Indexer score + GPU 11-bit radix top-k -> `[Q, topk]` Int32.
@@ -9529,6 +9550,7 @@ unsafe extern "C" {
         q_idx: *mut mlx_array,
         weights: *mut mlx_array,
         index_cache: *mut mlx_array,
+        index_scales: *mut mlx_array,
         block_tables: *mut mlx_array,
         q_seq_ids: *mut mlx_array,
         q_positions: *mut mlx_array,
@@ -9539,13 +9561,15 @@ unsafe extern "C" {
     ) -> *mut mlx_array;
 
     /// Fused DSA Lightning Indexer score + GPU 11-bit radix top-k with optional flat overlay
-    /// index keys (`[ov_len, 128]` BF16, nullable) -> `[Q, topk]` Int32.
+    /// index keys (`[ov_len, 128]` BF16/U8, nullable) -> `[Q, topk]` Int32.
     #[allow(clippy::too_many_arguments)]
     pub fn mlx_nemochonk_dsa_indexer_topk_overlay(
         q_idx: *mut mlx_array,
         weights: *mut mlx_array,
         index_cache: *mut mlx_array,
+        index_scales: *mut mlx_array,
         overlay_index_keys: *mut mlx_array,
+        overlay_index_scales: *mut mlx_array,
         block_tables: *mut mlx_array,
         q_seq_ids: *mut mlx_array,
         q_positions: *mut mlx_array,
@@ -9555,7 +9579,7 @@ unsafe extern "C" {
         max_seq_len_hint: u32,
     ) -> *mut mlx_array;
 
-    /// Fused DSA paged sparse/dense MQA (`H_kv = 1, D = 256`, BF16/INT8) -> `[Q, H_q, 256]` BF16.
+    /// Fused DSA paged sparse/dense MQA (`H_kv = 1, D = 256`, BF16/INT8/FP8_UE8M0) -> `[Q, H_q, 256]` BF16.
     #[allow(clippy::too_many_arguments)]
     pub fn mlx_nemochonk_dsa_paged_mqa(
         q: *mut mlx_array,
@@ -9568,7 +9592,7 @@ unsafe extern "C" {
         q_positions: *mut mlx_array,
         topk_indices: *mut mlx_array,
         sm_scale: f32,
-        is_int8: bool,
+        kv_fmt: u32,
         use_sparse: bool,
         max_seq_len_hint: u32,
     ) -> *mut mlx_array;
@@ -9774,6 +9798,13 @@ unsafe extern "C" {
     /// Single-dispatch AOT per-128 E4M3FN + upward-pow2 UE8M0 round-trip (`[..., 128]` BF16 -> `[..., 128]` BF16).
     pub fn mlx_nemochonk_fp8_roundtrip_128(x: *mut mlx_array) -> *mut mlx_array;
 
+    /// Single-dispatch per-128 E4M3FN + upward-pow2 UE8M0 quantize (`[..., 128]` BF16 -> `(out_q [..., 128] U8, out_scales [..., 1] U8)`).
+    pub fn mlx_nemochonk_fp8_quantize_128(
+        x: *mut mlx_array,
+        out_q: *mut *mut mlx_array,
+        out_scales: *mut *mut mlx_array,
+    ) -> bool;
+
     /// Single-dispatch GPU OCP MXFP4 quantize (`[..., K]` BF16/F32 -> `(w_q [..., K/2] U8, w_s [..., K/32] U8)`).
     pub fn mlx_nemochonk_mxfp4_quantize(
         w: *mut mlx_array,
@@ -9863,6 +9894,10 @@ unsafe extern "C" {
         out0: *mut *mut mlx_array,
         out1: *mut *mut mlx_array,
     ) -> bool;
+
+    /// Parallel cold NVRTC precompile for all 5 NemoChonk CUDA kernel modules
+    /// (DSA, LM head, MoE, GDP, wide residual) on SM >= 80; no-op off CUDA.
+    pub fn mlx_nemochonk_cuda_precompile();
 }
 
 /// Path to the prebuilt `paged_attn.metallib` compiled by `mlx-sys/build.rs`.

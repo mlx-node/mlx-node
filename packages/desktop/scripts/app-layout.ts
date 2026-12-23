@@ -75,6 +75,10 @@ export const APP_KEPT_PACKAGES: Readonly<Record<string, KeptPackage>> = {
   '@mlx-node/core': {
     why: 'napi loader that finds its addon through MLX_CORE_NATIVE_LIBRARY_PATH (patched at staging); the .node ships once, in Resources/native',
   },
+  '@mlx-node/genui': {
+    why: 'napi loader beside its .node; staging copies the one .node of the target platform (GENUI_ADDON_FILES)',
+    files: ['index.cjs'],
+  },
   '@napi-rs/keyring': { why: 'napi loader that requires its platform .node package by name' },
   '@napi-rs/canvas': { why: 'napi loader that requires its platform .node package by name' },
   '@1password/sdk': {
@@ -85,6 +89,16 @@ export const APP_KEPT_PACKAGES: Readonly<Record<string, KeptPackage>> = {
     files: ['LICENSE', 'legacy/build/pdf.mjs', 'legacy/build/pdf.worker.mjs', 'cmaps', 'standard_fonts', 'wasm'],
   },
 };
+
+/**
+ * The `@mlx-node/genui` addon of each target the app ships, as napi names it in `packages/genui`. It sits beside the
+ * loader in `node_modules/@mlx-node/genui`.
+ */
+export const GENUI_ADDON_FILES = {
+  darwin: 'mlx-genui.darwin-arm64.node',
+  linux: 'mlx-genui.linux-arm64-gnu.node',
+  win32: 'mlx-genui.win32-arm64-msvc.node',
+} as const;
 
 /** Directories that must hold at least one non-empty file in every packaged app. */
 export const APP_RUNTIME_DIRS = [
@@ -103,6 +117,7 @@ export const APP_RUNTIME_FILES: readonly string[] = [
   'skills/manifest.json',
   ...Object.keys(APP_KEPT_PACKAGES).map((name) => `node_modules/${name}/package.json`),
   'node_modules/@mlx-node/core/index.cjs',
+  'node_modules/@mlx-node/genui/index.cjs',
   'node_modules/pdfjs-dist/legacy/build/pdf.mjs',
   'node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs',
 ];

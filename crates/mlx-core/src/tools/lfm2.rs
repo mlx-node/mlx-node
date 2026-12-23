@@ -2,6 +2,7 @@ use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
 use super::ToolCallResult;
+use super::chatml::scan_tool_calls;
 use super::markup::all_positions;
 
 // ---------------------------------------------------------------------------
@@ -2907,14 +2908,19 @@ fn escape_lfm2_nested_quotes(text: &str) -> Option<String> {
 /// Parse LFM2 sentinel blocks: every `<|tool_call_start|>` …
 /// `<|tool_call_end|>` pair (or end of text when the stream cut mid-call).
 /// Returns (cleaned_text, calls). Parse failure returns the ORIGINAL text
-/// verbatim with no calls (vLLM `content=model_output` semantics).
-pub(super) fn parse_lfm2_tool_calls(text: &str) -> (String, Vec<ToolCallResult>) {
+/// verbatim with no calls (vLLM `content=model_output` semantics), except the
+/// block that the token limit cut in a `cut` text: the text ends before it.
+pub(super) fn parse_lfm2_tool_calls(text: &str, cut: bool) -> (String, Vec<ToolCallResult>) {
+    if !text.contains(LFM2_TOOL_CALL_START) {
+        return (text.to_string(), Vec::new());
+    }
     // A sentinel inside a `<tool_call>` block is literal argument text
     // (e.g. `{"a": "<|tool_call_start|>…"}`) — not LFM2 markup. Exclude
     // every `<tool_call>` open's span (through its close, or EOF when
     // unclosed) from the sentinel search so a sentinel can never be
-    // promoted to a real call out of another family's argument string.
-    let protected: Vec<(usize, usize)> = all_positions(text, "<tool_call>")
+    // promoted to a real call out of another family's argument string. A
+    // value may hold a literal `</tool_call>`, so whole calls count too.
+    let mut protected: Vec<(usize, usize)> = all_positions(text, "<tool_call>")
         .into_iter()
         .map(|open| {
             let end = text[open..]
@@ -2924,6 +2930,9 @@ pub(super) fn parse_lfm2_tool_calls(text: &str) -> (String, Vec<ToolCallResult>)
             (open, end)
         })
         .collect();
+    let scan = scan_tool_calls(text, cut);
+    protected.extend(scan.blocks.iter().map(|block| (block.start, block.end)));
+    protected.extend(scan.open.map(|open| (open, text.len())));
     let unprotected = |p: usize| !protected.iter().any(|&(s, e)| p >= s && p < e);
     let next_start = |from: usize| -> Option<usize> {
         let mut search_from = from;
@@ -2946,7 +2955,8 @@ pub(super) fn parse_lfm2_tool_calls(text: &str) -> (String, Vec<ToolCallResult>)
     while let Some(start_idx) = next_start(cursor) {
         cleaned.push_str(&text[cursor..start_idx]);
         let inner_start = start_idx + LFM2_TOOL_CALL_START.len();
-        let (inner, block_end) = match text[inner_start..].find(LFM2_TOOL_CALL_END) {
+        let close = text[inner_start..].find(LFM2_TOOL_CALL_END);
+        let (inner, block_end) = match close {
             Some(e) => {
                 let end = inner_start + e + LFM2_TOOL_CALL_END.len();
                 (&text[inner_start..inner_start + e], end)
@@ -2977,6 +2987,9 @@ pub(super) fn parse_lfm2_tool_calls(text: &str) -> (String, Vec<ToolCallResult>)
             None
         };
         let Some(parsed_calls) = parsed else {
+            if cut && close.is_none() && (tool_text.is_empty() || tool_text.starts_with('[')) {
+                return (cleaned.trim().to_string(), calls);
+            }
             if calls.is_empty() {
                 // The FIRST block failing is vLLM's `content=model_output`:
                 // ast.parse on the only block it reads failed, so the whole

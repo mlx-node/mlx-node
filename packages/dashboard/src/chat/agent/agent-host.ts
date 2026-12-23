@@ -151,6 +151,7 @@ import {
   type TurnOutcome,
   type TurnState,
 } from '../types.js';
+import { withUiFallback } from '../ui/note.js';
 import type { WebGateGrant, WebGateTool } from '../web/gate-file.js';
 import { parseWebResultText, type WebResult } from '../web/result-text.js';
 import { webGateSignature } from '../web/tools.js';
@@ -782,6 +783,8 @@ export interface AgentHostOptions {
   loginPath?: Promise<string | null>;
   /** Work: whether the user's Claude Code setup loads, read at each start; on when absent. */
   claudeCode?: () => boolean;
+  /** The Max output tokens setting, read at each start. */
+  maxAnswerTokens: () => number;
   /** `GROK_HOME` of the Work agent: the runtime's agent home. Chat's is `paths.chatAgent`. */
   agentHome: string;
   /** The folder the agent stores a session in, as the sessions reader finds it; null when it finds none. */
@@ -1309,6 +1312,8 @@ export class AgentHost {
   private readonly now: () => number;
   private state: AgentModeState['state'] = 'stopped';
   private stale = false;
+  /** See {@link markStaleSoon}. */
+  private staleSoon = false;
   /** `session/new` calls in flight: a `session_start` hook line of a session not known yet belongs to one of them. */
   private sessionsNew = 0;
   private readonly creates = new Set<CreateRecord>();
@@ -1849,6 +1854,16 @@ export class AgentHost {
     this.restartIfIdle();
   }
 
+  /**
+   * A config change that can wait. As {@link markStale}, but the process also stays for a run that waits on the person,
+   * which only it can resume.
+   */
+  markStaleSoon(): void {
+    if (this.running === null && this.starting === null) return;
+    this.staleSoon = true;
+    this.restartIfIdle();
+  }
+
   /** Leaves `failed` and `blocked`: stops the process; the next use starts a new one. */
   async restart(): Promise<void> {
     this.crashes = [];
@@ -2378,14 +2393,15 @@ export class AgentHost {
    * Starts a turn. Synchronous checks throw (`conversation-busy`); loading a cold session, the guard and the model
    * call run in the background, and `done` resolves when the turn ended. Work: the turn's first prompt names its mode,
    * `plan` when `opts.plan`, else `agent`; an automatic `continue` names none, so the agent keeps the mode it has.
-   * `opts.sendable`, read in the tick the prompt would go: false ends the turn unsent, with no outcome.
+   * `opts.sendable`, read in the tick the prompt would go: false ends the turn unsent, with no outcome. `opts.uiNote`:
+   * the hidden note of a view event, on the turn's first prompt only.
    */
   startTurn(
     sessionId: string,
     text: string,
     load: LoadInput,
     attachments: readonly AttachmentInput[] = [],
-    opts: { plan?: boolean; sendable?: () => boolean } = {},
+    opts: { plan?: boolean; sendable?: () => boolean; uiNote?: string } = {},
   ): { turnId: string; done: Promise<TurnResult> } {
     if (this.closed) throw new AgentHostError('agent-crashed');
     const existing = this.sessions.get(sessionId);
@@ -2430,11 +2446,13 @@ export class AgentHost {
     this.emitState();
     const meta: PromptMeta | undefined =
       this.mode === 'work' ? { mode: opts.plan === true ? 'plan' : 'agent' } : undefined;
-    const done = this.runTurn(session, turn, text, load, attachments, meta, opts.sendable).then((ended) => {
-      const result = turn.model === null ? ended : { ...ended, model: turn.model };
-      this.finishTurn(session, turn, result);
-      return result;
-    });
+    const done = this.runTurn(session, turn, text, load, attachments, meta, opts.sendable, opts.uiNote).then(
+      (ended) => {
+        const result = turn.model === null ? ended : { ...ended, model: turn.model };
+        this.finishTurn(session, turn, result);
+        return result;
+      },
+    );
     return { turnId: turn.turnId, done };
   }
 
@@ -3846,12 +3864,12 @@ export class AgentHost {
         const newModel =
           modelId !== undefined && !listsModel(running, modelId) && (await this.servedSince(running, modelId));
         if (this.running !== running) continue;
-        const softStale = !this.stale && this.hasBrowserImagesStale();
+        const softStale = !this.stale && this.isSoftStale();
         if (!this.stale && !softStale && !newModel) return running;
         const held = this.hasWork(caller, !(sends && this.engineLost));
         if (newModel && (held || this.wakeComes() || this.runWaits())) throw new AgentHostError('agent-busy');
         if (held) return running;
-        if (softStale && !newModel && (this.wakeComes() || this.runWaits() || this.hasSchedules())) return running;
+        if (softStale && !newModel && (this.wakeComes() || this.softRestartWaits())) return running;
         await this.stopProcess(caller);
         if (this.running !== null) continue;
       }
@@ -3873,6 +3891,7 @@ export class AgentHost {
     this.state = 'starting';
     this.failure = null;
     this.stale = false;
+    this.staleSoon = false;
     this.engineLost = false;
     this.emitState();
     try {
@@ -3932,6 +3951,7 @@ export class AgentHost {
             paths: this.opts.paths,
             endpoint,
             username: this.opts.username ?? userInfo().username,
+            maxAnswerTokens: this.opts.maxAnswerTokens(),
           })
         : workAgentEnv({
             base: this.opts.baseEnv ?? process.env,
@@ -3939,6 +3959,7 @@ export class AgentHost {
             agentHome: this.opts.agentHome,
             loginPath,
             claudeCode: this.opts.claudeCode?.() ?? true,
+            maxAnswerTokens: this.opts.maxAnswerTokens(),
             nodeMaxOldSpaceMb,
           });
     if (launch.env !== undefined) Object.assign(env, launch.env);
@@ -4216,7 +4237,7 @@ export class AgentHost {
     for (const s of this.sessions.values()) {
       if (s.turn !== null || s.wake !== null || s.runs.size > 0 || s.op !== null || s.recap !== null) return true;
       if (s.switchingModel > 0 || s.previews.size > 0 || s.deleting.size > 0 || processWork(s)) return true;
-      if (!this.stale && (s.tracker.scheduleCount() > 0 || runsWait(s))) return true;
+      if (!this.stale && ((!this.staleSoon && s.tracker.scheduleCount() > 0) || runsWait(s))) return true;
     }
     return false;
   }
@@ -4236,20 +4257,20 @@ export class AgentHost {
   /** After a turn, a wake, a run, a helper, a command or a schedule ended: the stale restart, else the idle timer. */
   private idleStep(): void {
     this.syncMemoryGuardActive();
-    if (this.stale || this.hasBrowserImagesStale()) this.restartIfIdle();
+    if (this.stale || this.isSoftStale()) this.restartIfIdle();
     else this.scheduleIdle();
   }
 
   private restartIfIdle(): void {
     const hard = this.stale;
-    const soft = !hard && this.hasBrowserImagesStale();
+    const soft = !hard && this.isSoftStale();
     if ((!hard && !soft) || this.running === null) return;
     if (this.hasWork()) {
       // Only helpers hold it: the idle timer's guard drops the ones the agent no longer runs.
       this.scheduleIdle();
       return;
     }
-    if (soft && (this.runWaits() || this.hasSchedules())) {
+    if (soft && this.softRestartWaits()) {
       this.scheduleIdle();
       return;
     }
@@ -4257,9 +4278,15 @@ export class AgentHost {
     else void this.stopIdle();
   }
 
-  private hasBrowserImagesStale(): boolean {
+  private isSoftStale(): boolean {
+    if (this.staleSoon) return true;
     for (const s of this.sessions.values()) if (s.hot && s.browser && s.browserImagesStale) return true;
     return false;
+  }
+
+  /** A config change does not wait for a schedule: the agent loads it again with its conversation. */
+  private softRestartWaits(): boolean {
+    return this.runWaits() || (!this.staleSoon && this.hasSchedules());
   }
 
   private hasSchedules(): boolean {
@@ -5033,6 +5060,7 @@ export class AgentHost {
     attachments: readonly AttachmentInput[],
     meta: PromptMeta | undefined,
     sendable?: () => boolean,
+    uiNote?: string,
   ): Promise<TurnResult> {
     // The preparation runs on after a Stop wins the race below: it reads no linked key from then.
     const stopped = new AbortController();
@@ -5141,17 +5169,21 @@ export class AgentHost {
     };
     this.exitWaiters.add(onExit);
     try {
-      let prompt = text;
+      // An agent that takes no embedded resources gets the ui note's lines in the text instead.
+      const embedded = running.embeddedContext === true;
+      let prompt = uiNote !== undefined && !embedded ? withUiFallback(text, uiNote) : text;
       let blocks = attachments;
       let promptMeta = meta;
       const note = this.modelNote(running, session) ?? undefined;
+      const viewNote = embedded ? uiNote : undefined;
       for (;;) {
         turn.between = false;
         turn.toolSeen = false;
         turn.endSeen = false;
+        const first = turn.continues === 0;
         const sent = running.process.client.start(
           'session/prompt',
-          promptParams(session.id, prompt, blocks, promptMeta, turn.continues === 0 ? note : undefined),
+          promptParams(session.id, prompt, blocks, promptMeta, first ? note : undefined, first ? viewNote : undefined),
           null,
         );
         turn.prompt = { client: running.process.client, id: sent.id };

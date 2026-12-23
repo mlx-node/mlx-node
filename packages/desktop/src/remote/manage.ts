@@ -80,6 +80,8 @@ export const PICTURE_PART_FOLDERS: ReadonlySet<string> = new Set([
   'qwen-image-2.1-gguf',
   'qwen3-vl-8b-instruct-gguf',
   'qwen-image-2.1',
+  'qwen-image-2.1-pe-t2i-gguf-q8_0',
+  'qwen-image-2.1-pe-i2i-gguf-q8_0',
   'qwen-image-2512-gguf',
   'qwen-image-2512-lightning',
   'qwen-image-edit-2511-gguf',
@@ -140,6 +142,7 @@ export function manageRuntimeCall(request: RemoteHostApiRequest): ApiCall {
 export function hostControlTimeoutMs(call: ApiCall): number | null {
   if (call.method === 'GET' && call.body === undefined) {
     if (call.path === '/api/runtime/live') return TELEMETRY_CALL_MS;
+    if (call.path === '/api/chat/ui') return TELEMETRY_CALL_MS;
     if (call.path.startsWith('/api/runtime/series?')) {
       const url = URL.canParse(call.path, 'http://localhost') ? new URL(call.path, 'http://localhost') : null;
       return url?.origin === 'http://localhost' && url.pathname === '/api/runtime/series' ? TELEMETRY_CALL_MS : null;

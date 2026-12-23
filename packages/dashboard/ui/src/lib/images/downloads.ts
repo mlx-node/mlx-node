@@ -15,6 +15,8 @@ import type { ImagePart, ImagesState, ImageTask } from './types';
 export interface PartDownload {
   id: string;
   active: boolean;
+  /** This part was paused by the user; starting it again resumes from cached files. */
+  paused?: boolean;
   received: number;
   total: number;
 }
@@ -33,6 +35,8 @@ let boundGeneration = getConnectionGeneration();
 let partSlugs: ReadonlySet<string> = new Set();
 /** A start that began before the last Pause asks for no more parts. */
 let pauses = 0;
+/** Per-slug pause counters so pausing one optional part does not affect sibling downloads. */
+const slugPauses = new Map<string, number>();
 
 function put(patch: Partial<PartDownloads>): void {
   snapshot = { ...snapshot, ...patch };
@@ -53,7 +57,7 @@ function dismiss(id: string): void {
 
 function follow(slug: string, id: string, received: number, total: number): void {
   if (subscriptions.has(id)) return;
-  putPart(slug, { id, active: true, received, total });
+  putPart(slug, { id, active: true, paused: false, received, total });
   const end = (): void => {
     subscriptions.get(id)?.close();
     subscriptions.delete(id);
@@ -71,11 +75,11 @@ function follow(slug: string, id: string, received: number, total: number): void
         putPart(slug, { ...part, received: event.jobReceivedBytes });
         return;
       case 'done':
-        putPart(slug, { ...part, active: false, received: part.total });
+        putPart(slug, { ...part, active: false, paused: false, received: part.total });
         end();
         return;
       case 'error':
-        putPart(slug, { ...part, active: false });
+        putPart(slug, { ...part, active: false, paused: false });
         put({ error: event.message });
         end();
         return;
@@ -97,6 +101,7 @@ function reattach(): void {
     boundGeneration = getConnectionGeneration();
     for (const subscription of subscriptions.values()) subscription.close();
     subscriptions.clear();
+    slugPauses.clear();
     put({ parts: new Map(), paused: false, error: null });
   }
   if (getTransportUp() && listeners.size > 0) void adopt();
@@ -115,26 +120,37 @@ async function adopt(): Promise<void> {
 }
 
 export async function startPartDownloads(slugs: readonly string[]): Promise<void> {
-  put({ paused: false, error: null });
+  const nextParts = new Map(snapshot.parts);
+  for (const slug of slugs) {
+    const existing = nextParts.get(slug);
+    if (existing !== undefined && existing.paused === true) {
+      nextParts.set(slug, { ...existing, paused: false });
+    }
+  }
+  put({ parts: nextParts, paused: false, error: null });
   const generation = boundGeneration;
   const pausesBefore = pauses;
+  const slugPausesBefore = new Map(slugs.map((slug) => [slug, slugPauses.get(slug) ?? 0]));
   for (const slug of slugs) {
     // The other parts were asked of another device, or the user paused.
     if (generation !== boundGeneration || pausesBefore !== pauses) return;
+    if ((slugPauses.get(slug) ?? 0) !== slugPausesBefore.get(slug)) continue;
     if (snapshot.parts.get(slug)?.active === true) continue;
     const received = snapshot.parts.get(slug)?.received ?? 0;
     const total = snapshot.parts.get(slug)?.total ?? 0;
     try {
       const { id } = await mutate<DownloadStartResponse>('POST', '/downloads', { slug });
       if (generation !== boundGeneration) return;
-      if (snapshot.paused) {
+      if (pausesBefore !== pauses || (slugPauses.get(slug) ?? 0) !== slugPausesBefore.get(slug)) {
         // Paused while the host made this job: Pause did not know it.
         await cancelDownload(id);
-        return;
+        if (pausesBefore !== pauses) return;
+        continue;
       }
       follow(slug, id, received, total);
     } catch (error) {
       if (generation !== boundGeneration || pausesBefore !== pauses) return;
+      if ((slugPauses.get(slug) ?? 0) !== slugPausesBefore.get(slug)) continue;
       put({ error: errMessage(error) });
       await adopt();
       return;
@@ -146,12 +162,42 @@ async function cancelDownload(id: string): Promise<void> {
   await mutate('DELETE', `/downloads/${encodeURIComponent(id)}`).catch(() => {});
 }
 
-/** Ends the downloads; the files fetched so far stay in the cache. The last one first, so none starts in between. */
-export async function pausePartDownloads(): Promise<void> {
-  pauses++;
-  put({ paused: true });
-  const active = [...snapshot.parts.values()].filter((part) => part.active).reverse();
+/**
+ * Ends the downloads; the files fetched so far stay in the cache. The last one first, so none starts in between.
+ * When `slugs` is provided, pauses only those parts and leaves sibling downloads running.
+ */
+export async function pausePartDownloads(slugs?: readonly string[]): Promise<void> {
+  if (slugs === undefined) {
+    pauses++;
+    const parts = new Map(snapshot.parts);
+    for (const [slug, part] of parts) {
+      if (part.active) parts.set(slug, { ...part, paused: true });
+    }
+    put({ parts, paused: true });
+    const active = [...snapshot.parts.values()].filter((part) => part.active).reverse();
+    for (const part of active) await cancelDownload(part.id);
+    return;
+  }
+  const target = new Set(slugs);
+  if (target.size === 0) return;
+  const parts = new Map(snapshot.parts);
+  for (const slug of target) {
+    slugPauses.set(slug, (slugPauses.get(slug) ?? 0) + 1);
+    const existing = parts.get(slug);
+    if (existing !== undefined) parts.set(slug, { ...existing, paused: true });
+  }
+  put({ parts });
+  const active = [...snapshot.parts.entries()]
+    .filter(([slug, part]) => target.has(slug) && part.active)
+    .map(([, part]) => part)
+    .reverse();
   for (const part of active) await cancelDownload(part.id);
+}
+
+/** Whether `slug` was paused by the user (either globally or individually). */
+export function isPartPaused(downloads: PartDownloads, slug: string): boolean {
+  const part = downloads.parts.get(slug);
+  return part !== undefined && !part.active && (part.paused === true || downloads.paused);
 }
 
 function subscribe(listener: () => void): () => void {
@@ -194,8 +240,16 @@ export function partsProgress(parts: readonly ImagePart[], downloads: PartDownlo
   return out;
 }
 
+export function requiredParts(state: ImagesState): ImagePart[] {
+  return state.parts.filter((part) => !part.optional);
+}
+
+export function optionalParts(state: ImagesState): ImagePart[] {
+  return state.parts.filter((part) => part.optional === true);
+}
+
 export function partsOf(state: ImagesState, task: ImageTask): ImagePart[] {
-  return state.parts.filter((part) => part.tasks.includes(task));
+  return state.parts.filter((part) => !part.optional && part.tasks.includes(task));
 }
 
 /** The parts each chosen model brings, in download order; a shared part counts for the first one alone. */

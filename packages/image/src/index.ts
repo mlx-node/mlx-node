@@ -27,6 +27,9 @@ export {
   type QwenImageStep,
 };
 
+export * from './prompt-rewrite.js';
+export * from './prompt-rewriter.js';
+
 /** Recommended `[width, height]` presets for Qwen-Image-2.1 generation (multiples of 32). */
 export const QWEN_IMAGE_ASPECT_RATIOS = {
   '1:1': [2048, 2048],

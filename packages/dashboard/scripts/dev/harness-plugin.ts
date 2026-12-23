@@ -98,7 +98,10 @@ export const FAKE_AGENT_FILE = resolve(import.meta.dirname, '../../__test__/help
 /**
  * The fake agent's script in the harness, picked by a word of the prompt. Chat: "search", "read <address>", "shell",
  * "error", "long", "slow", "agent-stop" (the agent ends the turn as cancelled on its own), "untitled" (the agent writes no
- * title); any other prompt gets a Markdown answer. Chat and Work: "retry" (the model stalls twice, then answers),
+ * title), "genui-trip" (a trip with a cover, tabs and a map, and a card of controls: both open as a page), "genui-broken" (an
+ * answer whose view does not draw: its Fix), "genui" (an answer with two views, a stat card
+ * and a choice, and a view the app builds after the turn: with no engine for it here, it shows as failed); any other
+ * prompt gets a Markdown answer. Chat and Work: "retry" (the model stalls twice, then answers),
  * "retryfail" (three server errors, then the agent gives up), "picture" (Chat: the message's picture made smaller, then
  * left out of the retry the engine refused; Work: a read whose picture the agent left out), "nomodel" (the agent has no
  * model it can use: nothing runs, the answer ends "No model answered" with its words), "hookstop" (after the answer two

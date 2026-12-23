@@ -104,6 +104,44 @@
   margin-inline-start: auto;
 }
 
+.rewriters {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  gap: var(--space-3);
+  list-style: none;
+}
+
+.rewriter {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-3);
+}
+
+.rewriterName {
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.rewriterTask {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+}
+
+.rewriterMeta {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.rewriterNote {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+}
+
 .error,
 .folder {
   margin: 0;

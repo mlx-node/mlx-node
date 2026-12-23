@@ -33,8 +33,8 @@ use super::dflash2::DFlash2Config;
 use super::dflash2_decode::{pool_decode_step_bytes, pool_lane_transient};
 use super::dflash2_turn::DFlash2Target;
 use super::persistence::{
-    compute_dtype_of, mtp_expert_keys, mtp_sidecar_candidates, normalize_mtp_weight_key,
-    qwen35_text_key, settled_compute_dtype,
+    mtp_expert_keys, mtp_sidecar_candidates, normalize_mtp_weight_key,
+    qwen35_compute_dtype_for_gguf, qwen35_text_key, raw_is_qwen35_gguf, settled_compute_dtype,
 };
 
 /// The pool's element type for `format`. BF16 pages hold any compute dtype
@@ -74,8 +74,9 @@ pub fn qwen35_pool_cache_dtype(
             "{label}: int8 pages need BF16 rows; this load computes in {compute:?}; load with \
              kvFormat 'bf16'"
         ))),
-        KvFormat::Nvfp4 => Err(Error::from_reason(format!(
-            "{label}: nvfp4 kvFormat is not supported for Qwen3.5; load with kvFormat 'int8' or 'bf16'"
+        KvFormat::Nvfp4 | KvFormat::Fp8 => Err(Error::from_reason(format!(
+            "{label}: {} kvFormat is not supported for Qwen3.5; load with kvFormat 'int8' or 'bf16'",
+            format.as_str()
         ))),
     }
 }
@@ -143,8 +144,9 @@ pub fn qwen35_no_pool_format(label: &str, format: KvFormat) -> Result<()> {
             "{label}: int8 K/V lives in the block-paged pool, which this load has none of (it \
              needs Metal or CUDA); load with kvFormat 'bf16'"
         ))),
-        KvFormat::Nvfp4 => Err(Error::from_reason(format!(
-            "{label}: nvfp4 kvFormat is not supported for Qwen3.5; load with kvFormat 'bf16'"
+        KvFormat::Nvfp4 | KvFormat::Fp8 => Err(Error::from_reason(format!(
+            "{label}: {} kvFormat is not supported for Qwen3.5; load with kvFormat 'bf16'",
+            format.as_str()
         ))),
     }
 }
@@ -744,7 +746,14 @@ pub async fn estimate_qwen35_context_window(
     let max_context =
         crate::nn::rope_scaling::max_context_option(label, options.max_context_tokens)?;
     let cache_disk = options.disk_tier(label)?.cache_disk;
-    let source = CheckpointSource::resolve(Path::new(&model_path), family).await?;
+    let disable_vision = options.vision_disabled(label)?;
+    let source = CheckpointSource::resolve_with_vision_options(
+        Path::new(&model_path),
+        family,
+        options.mmproj_path.as_deref().map(Path::new),
+        disable_vision,
+    )
+    .await?;
     let estimate = checkpoint_weight_bytes(&source).and_then(|weight_bytes| {
         estimate_qwen35_load(
             label,
@@ -953,7 +962,7 @@ pub fn checkpoint_header(source: &CheckpointSource, moe: bool) -> Result<Checkpo
     let compute = if moe {
         settled_compute_dtype(&raw, &dtype_of)
     } else {
-        compute_dtype_of(&dtype_of)
+        qwen35_compute_dtype_for_gguf(raw_is_qwen35_gguf(&raw), &dtype_of)
     };
     Ok(CheckpointHeader { compute, mtp })
 }

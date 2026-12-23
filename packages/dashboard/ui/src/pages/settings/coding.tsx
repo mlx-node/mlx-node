@@ -37,6 +37,7 @@ import { useChatHost } from '../chat/use-chat-host';
 import { CARD_ARM_MS } from '../chat/work/permission';
 import { ICONS, modeNote } from '../chat/work/permission-mode';
 import modeStyles from '../chat/work/permission-mode.module.css';
+import { AnswersSection } from './answers-section';
 import { InstallSkillDialog, type InstallSourceTab } from './install-skill-dialog';
 import { MarketplacesSection } from './marketplaces-section';
 import styles from './settings.module.css';
@@ -416,7 +417,10 @@ function WorkSection(props: { onClaudeCodeChange?: () => void }): ReactElement {
 
 const DEFAULT_POLICY: SkillPolicyInfo = { lockedDown: false, requireSha: false, allowlistCount: 0 };
 
-/** Settings, Coding: Work settings, standalone Skills (User & Project), and Marketplaces. The GitHub CLI sign-in is in Integrations. */
+/**
+ * Settings, Coding: the answer length, Work settings, standalone Skills (User & Project), and Marketplaces. The GitHub
+ * CLI sign-in is in Integrations.
+ */
 export function CodingTab(): ReactElement {
   const [params, setSearchParams] = useSearchParams();
   const connection = useSyncExternalStore(subscribeConnection, getConnectionGeneration, getConnectionGeneration);
@@ -551,6 +555,7 @@ export function CodingTab(): ReactElement {
 
   return (
     <div className={styles.body}>
+      <AnswersSection key={`answers-${connection}`} />
       <WorkSection onClaudeCodeChange={() => setClaudeCodeVersion((value) => value + 1)} />
       <SkillsSection
         key={`skills-${connection}`}

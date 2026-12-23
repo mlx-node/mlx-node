@@ -218,6 +218,10 @@ import {
   type WorkGit,
   type WorkSwitchReply,
 } from './types.js';
+import { ConversationUiFeed, type UiFenceRef } from './ui/feed.js';
+import { type PassHold, UiPassRunner } from './ui/pass.js';
+import { noUiRecords, type UiRecords, UiStateStore } from './ui/store.js';
+import type { GenuiModule, UiDocs, UiEvent, UiInput, UiOp, UiPassAsk } from './ui/types.js';
 import { type UploadChunk, type UploadReply, UploadStore } from './upload-store.js';
 import { checkWorkFolder, cwdError, realFolder, resolveTempRoot, type WorkFolderRules } from './work-folder.js';
 import {
@@ -365,6 +369,12 @@ type TurnBy = 'local' | 'peer' | 'follow';
 
 /** What a message typed with `whenBusy: 'now'` became: sent to the running answer, queued, or a new answer. */
 export type PromptReply = { turnId: string } | { queued: string; steer?: 'refused' | 'late' } | { steered: true };
+
+/** A view event's hidden note for a queued row, with the view entry of its fence. */
+interface QueuedUiNote {
+  note: string;
+  entry: number;
+}
 
 /** A check that failed when the queue's next row was due: its fixed sentence and its reason code. */
 function blockedHold(error: unknown): QueueHold {
@@ -568,6 +578,49 @@ export interface ChatServiceOptions {
   contextSizes?: string;
   /** Tests: how the branch tray finds and runs git. */
   gitDeps?: Partial<GitDeps>;
+  /**
+   * Loads the generated UI engine (`() => import('@mlx-node/genui')`), at most once. Without it, or after a failed
+   * load, no page gets UI trees and views draw as code.
+   */
+  genui?: () => Promise<GenuiModule>;
+}
+
+/** A line of the generated UI's host log. */
+function uiLog(message: string): void {
+  console.error(`[genui] ${message}`);
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+const UI_REFUSALS = {
+  'ui-stale': { code: 'E_CONFLICT', message: 'That view is not in the answer now.' },
+  'ui-not-ready': { code: 'E_CONFLICT', message: 'That view is still being drawn.' },
+  'bad-input': { code: 'E_BAD_REQUEST', message: 'That value does not fit the view.' },
+  'ui-busy': { code: 'E_CONFLICT', message: 'That view is being built now.' },
+} as const;
+
+/** A refused view call: its API code, its fixed sentence, and the refusal as `reason`. */
+function uiError(reason: keyof typeof UI_REFUSALS): ApiError {
+  const { code, message } = UI_REFUSALS[reason];
+  return new ApiError(code, message, reason);
+}
+
+function isTypedEntry(entry: TranscriptEntry): boolean {
+  return entry.kind === 'user' && entry.continued !== true && entry.note !== true && entry.interjection !== true;
+}
+
+/** The index of the newest typed message: the entries after it are the newest answer. */
+function lastTypedIndex(view: readonly TranscriptEntry[]): number {
+  for (let i = view.length - 1; i >= 0; i--) if (isTypedEntry(view[i]!)) return i;
+  return -1;
+}
+
+/** The view index where a fork at `entry` ends: the next typed message, or the end. */
+function forkViewEnd(view: readonly TranscriptEntry[], entry: number): number {
+  for (let i = entry + 1; i < view.length; i++) if (isTypedEntry(view[i]!)) return i;
+  return view.length;
 }
 
 /** The web server entry: the built `server.js` when it exists, else the source bootstrap. */
@@ -730,6 +783,8 @@ export class ChatService {
   private readonly lateForkFolders = new Map<string, string[]>();
   /** Screenshot snapshot folder names for forks past their soft deadline, FIFO by origin (null when none existed). */
   private readonly lateForkSnapshots = new Map<string, Array<string | null>>();
+  /** The view state each fork past its soft deadline keeps, FIFO by origin as {@link lateForkSnapshots}. */
+  private readonly lateForkUi = new Map<string, Array<Promise<UiRecords>>>();
   /** Read once at start; a failed read is no ends. */
   private readonly appEnds: Promise<readonly AppEnd[]>;
   /** The app-wide Work settings: read once at start, then each save. */
@@ -742,6 +797,8 @@ export class ChatService {
   private defaultEpoch = 0;
   /** Each request that names `claudeCode` adds 1: an older save never puts its value back into memory. */
   private claudeCodeEpoch = 0;
+  /** Each request that names `maxAnswerTokens` adds 1: an older save never puts its value back into memory. */
+  private maxAnswerTokensEpoch = 0;
   private readonly gitDeps: GitDeps;
   /** The git binary found, kept for the app run; a miss is looked for again at the next read. */
   private gitBin: string | null = null;
@@ -767,6 +824,13 @@ export class ChatService {
   private readonly livePictures: LivePictures;
   /** Decoded byte sizes of sidecar browser screenshots written in this app run, by conversation then tool call id. */
   private readonly shotSizes = new Map<string, Map<string, number>>();
+  /** The generated UI engine, loaded once; null with no loader or after a failed load. */
+  private genuiLoad: Promise<GenuiModule | null> | null = null;
+  /** The UI feed of each conversation that has one (or had one: a closed feed is built again on the next need). */
+  private readonly uiFeeds = new Map<string, ConversationUiFeed>();
+  private readonly uiBuilding = new Map<string, Promise<ConversationUiFeed | null>>();
+  private readonly uiStore: UiStateStore;
+  private readonly uiPasses: UiPassRunner;
 
   constructor(options: ChatServiceOptions) {
     this.opts = options;
@@ -780,6 +844,19 @@ export class ChatService {
     this.now = options.now ?? Date.now;
     this.pdfStore = new PdfStore(options.paths.pdfStage, this.now);
     void this.pdfStore.sweep().catch(() => {});
+    this.uiStore = new UiStateStore(options.paths.uiState, uiLog);
+    this.uiPasses = new UiPassRunner({
+      hold: (id) => this.passHold(id),
+      target: async () => {
+        const endpoint = await this.endpoint();
+        return endpoint === null ? null : { url: endpoint.url, token: endpoint.token };
+      },
+      model: (id) => this.conversations.get(id)?.info.modelId ?? null,
+      busy: (id) => this.uiPassWaits(id),
+      needles: () => needleList(this.needles()),
+      now: () => this.now(),
+      log: uiLog,
+    });
     this.readEndpoint = safeReader(options.readEndpoint);
     this.providers = options.providers;
     options.providers.attach({
@@ -938,6 +1015,7 @@ export class ChatService {
         webServer: options.webServer ?? { command: process.execPath, script: webServerScript() },
         extraCaCerts: options.extraCaCerts,
         username: options.username,
+        maxAnswerTokens: () => this.workSettings.maxAnswerTokens,
         sessionDir: (id) => this.sessionDir('chat', id),
         listener: this.listenerFor('chat'),
       }),
@@ -949,6 +1027,7 @@ export class ChatService {
         baseEnv: options.baseEnv,
         loginPath: options.workLoginPath,
         claudeCode: () => this.workSettings.claudeCode,
+        maxAnswerTokens: () => this.workSettings.maxAnswerTokens,
         tempRoots: this.tempRoots,
         refused: this.folderRules.refused.map((f) => realFolder(f)),
         checkCwd: (path) => checkWorkFolder(path, this.folderRules),
@@ -1442,7 +1521,9 @@ export class ChatService {
 
   /**
    * Saves the Work settings. A change of `claudeCode` marks the Work host stale: an idle agent stops at once, a
-   * running answer keeps the agent it started with, and the next start reads the new value. Chat is not touched.
+   * running answer keeps the agent it started with, and the next start reads the new value. A change of
+   * `maxAnswerTokens` does the same to both hosts, but it also waits for a paused run; the other two settings never
+   * touch Chat.
    * `defaultPermissionMode` keeps the laws of a conversation's mode: a move down is in memory in this tick (the New
    * screen and the next create see it at once), calls back a raise that waits, and answers once it is on disk; a raise
    * needs `up` (the confirm's answer), is written before memory takes it, and is refused when another request named
@@ -1472,25 +1553,36 @@ export class ChatService {
       }
     }
     if (patch.claudeCode !== undefined) this.claudeCodeEpoch += 1;
+    if (patch.maxAnswerTokens !== undefined) this.maxAnswerTokensEpoch += 1;
     const defaultEpoch = this.defaultEpoch;
     const claudeCodeEpoch = this.claudeCodeEpoch;
+    const maxAnswerTokensEpoch = this.maxAnswerTokensEpoch;
     const run = this.workSettingsChain.then(async () => {
       this.assertOpen();
       if (raise !== null && this.defaultEpoch !== defaultEpoch) throw modeChanged();
       const code = patch.claudeCode !== undefined && this.claudeCodeEpoch === claudeCodeEpoch ? patch.claudeCode : null;
+      const answerTokens =
+        patch.maxAnswerTokens !== undefined && this.maxAnswerTokensEpoch === maxAnswerTokensEpoch
+          ? patch.maxAnswerTokens
+          : null;
       const next: WorkSettings = { ...this.workSettings };
       if (code !== null) next.claudeCode = code;
+      if (answerTokens !== null) next.maxAnswerTokens = answerTokens;
       if (raise !== null) next.defaultPermissionMode = raise;
       await this.saveWorkSettings(next);
       // Only what this save changed, and only where no newer request named the field since.
       const live: WorkSettings = { ...this.workSettings };
       if (code !== null && this.claudeCodeEpoch === claudeCodeEpoch) live.claudeCode = code;
+      if (answerTokens !== null && this.maxAnswerTokensEpoch === maxAnswerTokensEpoch)
+        live.maxAnswerTokens = answerTokens;
       const raised = raise !== null && this.defaultEpoch === defaultEpoch ? raise : null;
       if (raised !== null) live.defaultPermissionMode = raised;
       const stale = live.claudeCode !== this.workSettings.claudeCode;
+      const answerStale = live.maxAnswerTokens !== this.workSettings.maxAnswerTokens;
       const moved = live.defaultPermissionMode !== this.workSettings.defaultPermissionMode;
       this.workSettings = live;
       if (stale) this.hosts.work.markStale();
+      if (answerStale) for (const mode of ['chat', 'work'] as const) this.hosts[mode].markStaleSoon();
       if (moved) {
         this.draft.epoch += 1;
         this.scheduleState();
@@ -1509,7 +1601,13 @@ export class ChatService {
   /** Writes `next` when it differs from the file. */
   private async saveWorkSettings(next: WorkSettings): Promise<void> {
     const saved = this.savedWorkSettings;
-    if (next.claudeCode === saved.claudeCode && next.defaultPermissionMode === saved.defaultPermissionMode) return;
+    if (
+      next.claudeCode === saved.claudeCode &&
+      next.defaultPermissionMode === saved.defaultPermissionMode &&
+      next.maxAnswerTokens === saved.maxAnswerTokens
+    ) {
+      return;
+    }
     await this.writeSettingsFile(next);
     this.savedWorkSettings = { ...next };
   }
@@ -1693,6 +1791,7 @@ export class ChatService {
     plan?: boolean,
     whenBusy?: undefined,
     unlinkedOnly?: boolean,
+    uiEvent?: UiEvent,
   ): Promise<{ turnId: string }>;
   async prompt(
     id: string,
@@ -1701,8 +1800,13 @@ export class ChatService {
     plan: boolean | undefined,
     whenBusy: 'queue' | 'now',
     unlinkedOnly?: boolean,
+    uiEvent?: UiEvent,
   ): Promise<PromptReply>;
-  /** `unlinkedOnly`: a paired peer sent it, so its turn (queued or not) asks 1Password nothing. */
+  /**
+   * `unlinkedOnly`: a paired peer sent it, so its turn (queued or not) asks 1Password nothing. `uiEvent`: a view's
+   * Button, Option or Fix sent it: the sent mark goes to the pages, and the hidden note goes with its turn (queued or
+   * not). A stale event marks nothing; the text still goes.
+   */
   async prompt(
     id: string,
     text: string,
@@ -1710,6 +1814,7 @@ export class ChatService {
     plan?: boolean,
     whenBusy?: 'queue' | 'now',
     unlinkedOnly = false,
+    uiEvent?: UiEvent,
   ): Promise<PromptReply> {
     this.assertOpen();
     const conversation = await this.known(id);
@@ -1719,26 +1824,84 @@ export class ChatService {
     const host = this.hosts[mode];
     await this.checkSlash(conversation, text);
     const cwd = await this.sendChecks(conversation, attachments, whenBusy === undefined);
-    // A typed message waits for a recap being written; without `whenBusy` it starts, and the agent drops the recap.
-    if (whenBusy !== undefined && host.recapState(id) !== null) {
-      return this.enqueue(conversation, text, attachments, plan, unlinkedOnly);
-    }
-    if (host.isBusy(id) || this.rewinding.has(id) || (whenBusy === 'queue' && host.goalRuns(id))) {
-      if (whenBusy === undefined) throw chatRouteError('conversation-busy');
-      if (whenBusy === 'queue' || attachments.length > 0 || isSlashText(text)) {
-        return this.enqueue(conversation, text, attachments, plan, unlinkedOnly);
-      }
-      const steered = await this.steerText(conversation, text, plan, unlinkedOnly);
-      if (steered !== null) return steered;
-    }
+    const uiHeld = uiEvent === undefined ? null : await this.uiHold(conversation);
+    // The sent mark goes once the message goes (a refused message marks nothing); a view's message never steers.
+    const uiNote = (): QueuedUiNote | undefined => {
+      if (uiHeld === null || uiEvent === undefined) return undefined;
+      const { ops, note } = uiHeld.feed.sent(uiEvent);
+      conversation.uiOps(ops);
+      return note === null ? undefined : { note, entry: uiEvent.entry };
+    };
     try {
-      const by = unlinkedOnly ? 'peer' : 'local';
-      return { turnId: this.startTurn(conversation, text, cwd, attachments, plan, undefined, by).turnId };
-    } catch (error) {
-      if (whenBusy !== undefined && (host.isBusy(id) || this.rewinding.has(id))) {
-        return this.enqueue(conversation, text, attachments, plan, unlinkedOnly);
+      // A typed message waits for a recap being written; without `whenBusy` it starts, and the agent drops the recap.
+      if (whenBusy !== undefined && host.recapState(id) !== null) {
+        return this.enqueue(conversation, text, attachments, plan, unlinkedOnly, uiNote);
       }
-      throw error;
+      if (host.isBusy(id) || this.rewinding.has(id) || (whenBusy === 'queue' && host.goalRuns(id))) {
+        if (whenBusy === undefined) throw chatRouteError('conversation-busy');
+        if (whenBusy === 'queue' || attachments.length > 0 || isSlashText(text) || uiEvent !== undefined) {
+          return this.enqueue(conversation, text, attachments, plan, unlinkedOnly, uiNote);
+        }
+        const steered = await this.steerText(conversation, text, plan, unlinkedOnly);
+        if (steered !== null) return steered;
+      }
+      const note = uiNote();
+      try {
+        const by = unlinkedOnly ? 'peer' : 'local';
+        return {
+          turnId: this.startTurn(conversation, text, cwd, attachments, plan, undefined, by, note?.note).turnId,
+        };
+      } catch (error) {
+        if (whenBusy !== undefined && (host.isBusy(id) || this.rewinding.has(id))) {
+          return this.enqueue(conversation, text, attachments, plan, unlinkedOnly, () => note);
+        }
+        throw error;
+      }
+    } finally {
+      uiHeld?.release();
+    }
+  }
+
+  /** Whether views draw: the generated UI engine loaded (the first call loads it). */
+  async uiAvailable(): Promise<boolean> {
+    return (await this.genui()) !== null;
+  }
+
+  /** `POST …/ui/input`: a bound control of a settled fence moved. Its ops go to the pages as one ui-only event. */
+  async uiInput(id: string, input: UiInput): Promise<Record<string, never>> {
+    this.assertOpen();
+    const conversation = await this.known(id);
+    if (!conversation.hasBase()) await this.loadBase(conversation);
+    const held = await this.uiHold(conversation);
+    if (held === null) throw uiError('ui-stale');
+    try {
+      const out = held.feed.input(input);
+      if ('refused' in out) throw uiError(out.refused);
+      conversation.uiOps(out.ops);
+      return {};
+    } finally {
+      held.release();
+    }
+  }
+
+  /**
+   * `POST …/ui/pass`: Try again on a marker whose pass failed or never ran; one that drew already is stale (a page
+   * that missed it). Queued: it runs when no pass runs and the conversation runs no turn.
+   */
+  async uiPass(id: string, ref: UiFenceRef): Promise<Record<string, never>> {
+    this.assertOpen();
+    const conversation = await this.known(id);
+    if (!conversation.hasBase()) await this.loadBase(conversation);
+    if (this.uiPasses.isRunning(id, ref.key)) throw uiError('ui-busy');
+    const held = await this.uiHold(conversation);
+    if (held === null) throw uiError('ui-stale');
+    try {
+      if (held.feed.ask(ref) === null || held.feed.meta(ref)?.status === 'settled') throw uiError('ui-stale');
+      if (this.uiPasses.isRunning(id, ref.key)) throw uiError('ui-busy');
+      this.uiPasses.enqueue(id, ref);
+      return {};
+    } finally {
+      held.release();
     }
   }
 
@@ -1993,12 +2156,13 @@ export class ChatService {
 
   /**
    * Work: a queued row's Send now. The row leaves the list once the agent took it, and its text shows in the running
-   * answer. 409 while no prompt is open, the row stays queued: `steer-not-now` when no answer runs (the list sends
-   * the row by itself), `steer-busy` when the answer runs at a step that takes no message (its start, the gap of an
-   * automatic continue, a history op, the agent's refusal), `steer-late` while an earlier Send now of the row waits for
-   * its reply. 503 `steer-late` when the agent did not answer in time: the row stays, the list sends no row meanwhile,
-   * and a late yes still moves it into the answer. A paired peer's press (`unlinkedOnly`), or a row that is the peer's,
-   * sends the peer's words into the answer (`AgentHost.steer`).
+   * answer. A row with files (`steer-files`), a command (`steer-slash`) or a view's action and its note (`steer-view`)
+   * runs as its own turn. 409 while no prompt is open, the row stays queued: `steer-not-now` when no answer runs (the
+   * list sends the row by itself), `steer-busy` when the answer runs at a step that takes no message (its start, the
+   * gap of an automatic continue, a history op, the agent's refusal), `steer-late` while an earlier Send now of the row
+   * waits for its reply. 503 `steer-late` when the agent did not answer in time: the row stays, the list sends no row
+   * meanwhile, and a late yes still moves it into the answer. A paired peer's press (`unlinkedOnly`), or a row that is
+   * the peer's, sends the peer's words into the answer (`AgentHost.steer`).
    */
   async queueSend(id: string, rowId: string, unlinkedOnly = false): Promise<{ steered: true }> {
     const conversation = await this.known(id);
@@ -2009,6 +2173,7 @@ export class ChatService {
     if (row.attachments.length > 0)
       throw ApiError.conflict('A message with files runs as its own turn.', 'steer-files');
     if (isSlashText(row.text)) throw ApiError.conflict('A command runs as its own turn.', 'steer-slash');
+    if (row.uiNote !== undefined) throw ApiError.conflict('A view action runs as its own turn.', 'steer-view');
     if (queue.isSteering(rowId)) throw ApiError.conflict(STEER_LATE, 'steer-late');
     const text = row.text;
     queue.setSteering(rowId, true);
@@ -2396,12 +2561,14 @@ export class ChatService {
     this.opWall(host, id);
     if (host.engineLostTasks()) throw chatRouteError('engine-lost');
     let target: number | null = null;
+    let uiBefore = Number.POSITIVE_INFINITY;
     if (at !== undefined) {
       if (!conversation.hasBase()) await this.loadBase(conversation);
       const detail = await this.opts.readSession(id);
       if (this.conversations.get(id) !== conversation) throw ApiError.notFound('No such conversation.');
       const view = conversation.shownEntries();
       if (view[at.entry]?.ts !== at.ts) throw ApiError.conflict(FORK_CHANGED, 'fork-changed');
+      uiBefore = forkViewEnd(view, at.entry);
       const disk = detail?.transcript ?? [];
       const needles = needleList(this.needles());
       const found = targetOf(view, disk, at.entry, (text) => redactText(text, needles), conversation.unsentPrompts());
@@ -2430,20 +2597,25 @@ export class ChatService {
           // Snapshot screenshots before releasing the source hold so a rewind/delete before late reply keeps them.
           const snap = snapshotBrowserShots(this.opts.paths.browserShots, id);
           this.lateForkSnapshots.set(id, [...(this.lateForkSnapshots.get(id) ?? []), snap]);
+          const ui = this.uiKept(id, uiBefore);
+          this.lateForkUi.set(id, [...(this.lateForkUi.get(id) ?? []), ui]);
           // Held until the late copy lands (`lateFork`); a late reply that names no copy keeps it for the app run.
           if (cwd !== undefined) {
             this.lateForkFolders.set(id, [...(this.lateForkFolders.get(id) ?? []), cwd]);
             late = true;
           }
           this.emitHost({ type: 'conversations-changed' });
+          await ui;
         }
         throw this.opRefusal(host, id, error);
       }
+      await this.uiCopy(copy, this.uiKept(id, uiBefore));
       await this.forkLanded(mode, id, copy, cwd, conversation.info.thinking);
       return { id: copy };
     } finally {
       this.releaseForkSource(id);
       void this.drainQueue(id, false);
+      this.uiPasses.kick();
       if (cwd !== undefined && !late) this.release(cwd);
     }
   }
@@ -2548,6 +2720,13 @@ export class ChatService {
     return snap;
   }
 
+  private popLateForkUi(from: string): Promise<UiRecords> {
+    const kept = this.lateForkUi.get(from);
+    const ui = kept?.shift();
+    if (kept?.length === 0) this.lateForkUi.delete(from);
+    return ui ?? Promise.resolve(noUiRecords());
+  }
+
   /**
    * A fork's reply that came after its soft deadline: the copy lands as an answered fork's does, in the folder the fork
    * held (the original may be gone), which it lets go once the copy is in the index.
@@ -2557,13 +2736,15 @@ export class ChatService {
     const folder = held.shift();
     if (held.length === 0) this.lateForkFolders.delete(from);
     const snap = this.popLateForkSnapshot(from);
+    const ui = this.popLateForkUi(from);
     if (this.closed) {
       if (snap !== null) removeBrowserShotSnapshot(this.opts.paths.browserShots, snap);
       return;
     }
     const original = this.conversations.get(from)?.info;
     const cwd = mode === 'work' ? (folder ?? original?.cwd ?? undefined) : undefined;
-    void this.forkLanded(mode, from, copy, cwd, original?.thinking, snap ?? undefined)
+    void this.uiCopy(copy, ui)
+      .then(() => this.forkLanded(mode, from, copy, cwd, original?.thinking, snap ?? undefined))
       .catch(() => {})
       .then(() => {
         void this.drainQueue(from, false);
@@ -2573,6 +2754,7 @@ export class ChatService {
 
   private lateForkFailed(from: string): void {
     const snap = this.popLateForkSnapshot(from);
+    void this.popLateForkUi(from);
     if (snap !== null) removeBrowserShotSnapshot(this.opts.paths.browserShots, snap);
     // The original may have been deleted while the copy was awaited, and its draft records kept for it.
     void this.opts.gmail?.forgetConversation(from);
@@ -3612,6 +3794,7 @@ export class ChatService {
       await this.opts.gmail?.forgetConversation(id);
       await this.removeSizes(id);
       conversation.gone('deleted');
+      this.uiForget(id);
       this.opts.notices?.deleted(id);
       this.conversations.delete(id);
       this.livePictures.keep(id);
@@ -3721,6 +3904,7 @@ export class ChatService {
       await this.opts.gmail?.forgetConversation(id);
       await this.removeSizes(id);
       conversation.gone('deleted');
+      this.uiForget(id);
       this.opts.notices?.deleted(id);
       this.conversations.delete(id);
       this.livePictures.keep(id);
@@ -3768,7 +3952,7 @@ export class ChatService {
     origin: WatchOrigin = 'local',
   ): () => void {
     if (scope.scope === 'host') return this.watchHost(send);
-    return this.watchConversation(scope.conversationId, send, origin);
+    return this.watchConversation(scope.conversationId, send, origin, scope.ui);
   }
 
   watchHost(send: (event: ChatHostEvent) => void): () => void {
@@ -3812,7 +3996,8 @@ export class ChatService {
     };
   }
 
-  watchConversation(id: string, send: ConversationSink, origin: WatchOrigin = 'local'): () => void {
+  /** `ui: 1`: the page draws the generated UI; it gets the trees once the UI feed is built (none after a failed load). */
+  watchConversation(id: string, send: ConversationSink, origin: WatchOrigin = 'local', ui?: 1): () => void {
     const pending: PendingAttach = { cancelled: false, detach: null };
     let unwatched = (): void => {};
     const attach = async (): Promise<void> => {
@@ -3832,9 +4017,15 @@ export class ChatService {
         send({ type: 'gone', seq: 1, reason: 'unknown' });
         return;
       }
+      const held = ui === 1 ? await this.uiHold(conversation).catch(() => null) : null;
+      if (pending.cancelled) {
+        held?.release();
+        return;
+      }
       const host = this.hosts[conversation.info.mode];
       conversation.info = { ...conversation.info, hot: host.isHot(id) };
-      pending.detach = conversation.attach(send, hostView(host, id));
+      pending.detach = conversation.attach(send, hostView(host, id), held === null ? {} : { ui: 1 });
+      held?.release();
       unwatched = this.opts.notices?.watched(id, origin) ?? unwatched;
     };
     void attach();
@@ -3894,8 +4085,12 @@ export class ChatService {
     }
     const forked = [...this.lateForkSnapshots.keys()];
     this.lateForkSnapshots.clear();
+    this.lateForkUi.clear();
     for (const id of forked) await this.opts.gmail?.forgetConversation(id);
     this.hostSinks.clear();
+    this.uiPasses.close();
+    await Promise.all([...this.uiFeeds.values()].map((feed) => feed.close()));
+    await this.uiStore.settled();
     await this.windowsWrite;
     await this.sentModelWrite;
     await this.composerStore.settled();
@@ -3997,6 +4192,157 @@ export class ChatService {
       }
     }, this.opts.pageGoneMs ?? PAGE_GONE_MS);
     this.pageGoneTimer.unref?.();
+  }
+
+  /** The generated UI engine, loaded on first need; null with no loader or after a failed load (logged once). */
+  private genui(): Promise<GenuiModule | null> {
+    if (this.genuiLoad === null) {
+      const load = this.opts.genui;
+      this.genuiLoad =
+        load === undefined
+          ? Promise.resolve(null)
+          : load().then(
+              (mod) => (typeof mod.UiDocs === 'function' ? mod : null),
+              (error: unknown) => {
+                uiLog(`the engine did not load, so views draw as code: ${errorText(error)}`);
+                return null;
+              },
+            );
+    }
+    return this.genuiLoad;
+  }
+
+  /** The conversation's UI feed, built on first need; null when the engine is off or the conversation is gone. */
+  private uiReady(conversation: Conversation): Promise<ConversationUiFeed | null> {
+    const id = conversation.info.id;
+    const live = this.uiFeeds.get(id);
+    if (live !== undefined && !live.closed) return Promise.resolve(live);
+    let building = this.uiBuilding.get(id);
+    if (building === undefined) {
+      building = this.buildUiFeed(conversation)
+        .catch((error: unknown) => {
+          uiLog(`the views of conversation ${id} did not open: ${errorText(error)}`);
+          return null;
+        })
+        .finally(() => this.uiBuilding.delete(id));
+      this.uiBuilding.set(id, building);
+    }
+    return building;
+  }
+
+  private async buildUiFeed(conversation: Conversation): Promise<ConversationUiFeed | null> {
+    const mod = await this.genui();
+    if (mod === null || this.closed) return null;
+    const id = conversation.info.id;
+    if (!conversation.hasBase()) await this.loadBase(conversation);
+    const read = await this.uiStore.read(id);
+    if (this.closed || this.conversations.get(id) !== conversation) return null;
+    const needles = needleList(this.needles());
+    for (const record of Object.values(read.records)) {
+      if (record.pass !== undefined) record.pass = { ...record.pass, text: redactText(record.pass.text, needles) };
+    }
+    let docs: UiDocs;
+    let writable = read.writable;
+    try {
+      docs = new mod.UiDocs({ v: 1, fences: { ...read.records } });
+    } catch {
+      uiLog(`ui state of conversation ${id} was refused; its views keep their first values`);
+      docs = new mod.UiDocs(null);
+      writable = false;
+    }
+    const feed: ConversationUiFeed = new ConversationUiFeed({
+      docs,
+      view: () => conversation.shownEntries(),
+      records: read.records,
+      writable,
+      save: (records) => this.uiStore.write(id, records),
+      onAsks: (asks) => this.uiAsks(conversation, feed, asks),
+      log: uiLog,
+      onClosed: () => {
+        if (this.uiFeeds.get(id) === feed) this.uiFeeds.delete(id);
+      },
+    });
+    if (!conversation.setUiFeed(feed)) {
+      void feed.close();
+      return null;
+    }
+    this.uiFeeds.set(id, feed);
+    return feed;
+  }
+
+  /** The conversation's UI feed, kept open until `release`; null when the UI is off. */
+  private async uiHold(conversation: Conversation): Promise<{ feed: ConversationUiFeed; release: () => void } | null> {
+    for (let tries = 0; tries < 3; tries++) {
+      const feed = await this.uiReady(conversation);
+      if (feed === null) return null;
+      if (!feed.closed && conversation.uiOn) return { feed, release: conversation.holdUi() };
+    }
+    return null;
+  }
+
+  private async passHold(id: string): Promise<PassHold | null> {
+    const conversation = this.conversations.get(id);
+    if (conversation === undefined) return null;
+    const held = await this.uiHold(conversation);
+    if (held === null) return null;
+    return { feed: held.feed, publish: (ops) => conversation.uiOps(ops), release: held.release };
+  }
+
+  /** A pass waits while its conversation runs a turn or a rewind. */
+  private uiPassWaits(id: string): boolean {
+    const conversation = this.conversations.get(id);
+    if (conversation === undefined) return false;
+    return this.hosts[conversation.info.mode].isBusy(id) || this.rewinding.has(id);
+  }
+
+  /**
+   * Markers that settled with no pass result: a stored result is drawn again; a marker of the newest answer gets its
+   * pass; an older one is marked failed (Try again runs it).
+   */
+  private uiAsks(conversation: Conversation, feed: ConversationUiFeed, asks: readonly UiPassAsk[]): void {
+    if (feed.closed) return;
+    const id = conversation.info.id;
+    const newest = lastTypedIndex(conversation.shownEntries());
+    const ops: UiOp[] = [];
+    for (const ask of asks) {
+      const ref: UiFenceRef = { entry: ask.entry, ordinal: ask.ordinal, key: ask.key };
+      const stored = feed.storedPass(ask.key);
+      if (stored !== null) {
+        if (stored.text !== '') ops.push(...feed.pass(ref, stored.text, true, true));
+        if (stored.status === 'failed') ops.push(...feed.passFailed(ref, 'failed'));
+      } else if (ask.entry > newest) {
+        this.uiPasses.enqueue(id, ref);
+      } else {
+        ops.push(...feed.passFailed(ref, 'not run'));
+      }
+    }
+    conversation.uiOps(ops);
+  }
+
+  /** A fork: the source's view state of the entries its copy keeps. Never rejects. */
+  private async uiKept(from: string, before: number): Promise<UiRecords> {
+    try {
+      const live = this.uiFeeds.get(from);
+      if (live !== undefined) await live.flush();
+      return await this.uiStore.kept(from, before);
+    } catch {
+      uiLog(`ui state of conversation ${from} was not copied`);
+      return noUiRecords();
+    }
+  }
+
+  /** A fork: the copy gets the view state {@link uiKept} read. Never rejects. */
+  private async uiCopy(to: string, kept: Promise<UiRecords>): Promise<void> {
+    const records = await kept;
+    if (Object.keys(records).length === 0) return;
+    await this.uiStore.write(to, records).catch(() => uiLog(`ui state of conversation ${to} was not written`));
+  }
+
+  /** The conversation is deleted: its passes and its view state go. */
+  private uiForget(id: string): void {
+    this.uiPasses.forget(id);
+    this.uiFeeds.delete(id);
+    void this.uiStore.remove(id).catch(() => {});
   }
 
   private assertOpen(): void {
@@ -4152,11 +4498,14 @@ export class ChatService {
     attachments: readonly AttachmentInput[],
     plan: boolean | undefined,
     unlinkedOnly: boolean,
+    uiNote: () => QueuedUiNote | undefined = () => undefined,
   ): { queued: string } {
     const id = conversation.info.id;
     if (this.deleting.has(id)) throw chatRouteError('conversation-busy');
     if (this.conversations.get(id) !== conversation) throw ApiError.notFound('No such conversation.');
     const queue = this.queueOf(id);
+    if (queue.full) throw new ApiError('E_CONFLICT', QUEUE_FULL_MESSAGE, 'queue-full');
+    const ui = uiNote();
     const row = queue.add({
       text,
       attachments: [...attachments],
@@ -4166,6 +4515,7 @@ export class ChatService {
         ? {}
         : { unheld: true as const }),
       ...(unlinkedOnly ? { unlinkedOnly: true as const } : {}),
+      ...(ui === undefined ? {} : { uiNote: ui.note, uiEntry: ui.entry }),
     });
     if (row === null) throw new ApiError('E_CONFLICT', QUEUE_FULL_MESSAGE, 'queue-full');
     this.publishQueue(conversation, queue, true);
@@ -4312,6 +4662,9 @@ export class ChatService {
       }
       if (mode !== 'files') {
         const kept = conversation.cut(plan.entry, hostView(host, id));
+        if (!conversation.uiOn) void this.uiStore.cut(id, plan.entry).catch(() => {});
+        const queue = this.queues.get(id);
+        if (queue?.cutUiNotes(plan.entry) === true) this.publishQueue(conversation, queue, true);
         host.rebuildLedger(id, kept);
         this.keepLivePictures(conversation);
         await this.pruneShots(conversation.info.mode, id, beforeShotFiles, beforeShotCalls).catch(() => {});
@@ -4365,6 +4718,7 @@ export class ChatService {
     outcome: TurnOutcome | 'compacted' | 'stopped' | 'failed' | 'load-slow' | undefined,
   ): void {
     this.opts.notices?.changed(conversation.info.id);
+    this.uiPasses.kick();
     const queue = this.queues.get(conversation.info.id);
     if (queue === undefined || queue.size === 0) return;
     if (outcome === 'completed' || outcome === 'compacted') void this.drainQueue(conversation.info.id, false);
@@ -4429,6 +4783,7 @@ export class ChatService {
         row.plan,
         undefined,
         row.unlinkedOnly === true ? 'peer' : 'follow',
+        row.uiNote,
       );
     } catch (error) {
       if (!host.isBusy(id)) this.holdQueue(conversation, blockedHold(error));
@@ -4468,6 +4823,7 @@ export class ChatService {
     plan?: boolean,
     sendable?: () => boolean,
     by: TurnBy = 'local',
+    uiNote?: string,
   ): { turnId: string } {
     const id = conversation.info.id;
     const host = this.hosts[conversation.info.mode];
@@ -4490,7 +4846,11 @@ export class ChatService {
           ...(unlinkedOnly ? { unlinkedOnly: true } : {}),
         },
         attachments,
-        { plan: plan === true, ...(sendable === undefined ? {} : { sendable }) },
+        {
+          plan: plan === true,
+          ...(sendable === undefined ? {} : { sendable }),
+          ...(uiNote === undefined ? {} : { uiNote }),
+        },
       );
     } catch (error) {
       if (error instanceof AgentHostError) throw chatRouteError(error.code);
@@ -4570,6 +4930,7 @@ export class ChatService {
       },
       onAutoContinue: (id) => conv(id)?.userPrompt(CONTINUE_PROMPT),
       onTurn: (id, turn) => {
+        if (turn !== null) this.uiPasses.turnStarted(id);
         if (turn?.origin === 'wake') {
           this.updateLive();
           this.busyChanged();

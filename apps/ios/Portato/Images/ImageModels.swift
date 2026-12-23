@@ -13,16 +13,17 @@ struct ImageSetup: View {
   var body: some View {
     if let state = images.state {
       let isUnified = state.create.name == state.edit.name
+      let required = state.requiredParts
       let all = state.parts(of: ImageTask.allCases)
-      let isStarted = downloads.progress(state.parts).isActive || downloads.isPaused || downloads.problem != nil
+      let isStarted = downloads.progress(required).isActive || downloads.isPaused || downloads.problem != nil
       // After a new start of the app the ticks are gone, and a model's own parts tell what was asked for.
       let asked = ImageTask.allCases.filter { task in
-        state.parts.contains { $0.tasks == [task] && ($0.isPresent || downloads.parts[$0.slug] != nil) }
+        required.contains { $0.tasks == [task] && ($0.isPresent || downloads.parts[$0.slug] != nil) }
       }
       let chosen = isStarted && !asked.isEmpty ? asked : ImageTask.allCases.filter(wanted.contains)
       let groups: [(id: String, title: String, parts: [ImagePart])] =
         isUnified
-        ? [("unified", "Make and change pictures", state.parts)]
+        ? [("unified", "Make and change pictures", required)]
         : state.parts(of: chosen).map { ($0.task.rawValue, $0.task.title, $0.parts) }
       VStack(spacing: 24) {
         SetupArt()
@@ -67,7 +68,7 @@ struct ImageSetup: View {
     _ state: ImagesState, _ all: [(task: ImageTask, parts: [ImagePart])], isUnified: Bool
   ) -> some View {
     if isUnified {
-      let left = state.parts.filter { !$0.isPresent }
+      let left = state.requiredParts.filter { !$0.isPresent }
       HStack(spacing: 12) {
         VStack(alignment: .leading, spacing: 2) {
           Text("Make and change pictures").font(.ui(.body, .medium))
@@ -83,7 +84,7 @@ struct ImageSetup: View {
       VStack(spacing: 0) {
         ForEach(ImageTask.allCases, id: \.self) { task in
           if task != ImageTask.allCases.first { Divider().overlay(Theme.border) }
-          let alone = state.parts.filter { $0.tasks.contains(task) }
+          let alone = state.requiredParts.filter { $0.tasks.contains(task) }
           let added = wanted.contains(.create) ? all.first { $0.task == task }?.parts ?? [] : alone
           let size = Formats.bytes(added.reduce(0) { $0 + $1.sizeBytes })
           ChoiceRow(
@@ -180,6 +181,8 @@ struct ImageModelsSheet: View {
   let session: HostSession
   @Environment(\.dismiss) private var dismiss
   @State private var problem: String?
+  @State private var deletingPart: ImagePart?
+  @State private var deletingSlug: String?
 
   private var images: ImagesStore { session.images }
 
@@ -194,7 +197,7 @@ struct ImageModelsSheet: View {
                 modelRow(
                   name: state.create.name, subtitle: "Make and change pictures",
                   isReady: state.create.isReady && state.edit.isReady,
-                  isLoaded: state.create.isLoaded || state.edit.isLoaded, parts: state.parts)
+                  isLoaded: state.create.isLoaded || state.edit.isLoaded, parts: state.requiredParts)
               } else {
                 ForEach(ImageTask.allCases, id: \.self) { task in
                   if task != ImageTask.allCases.first { Divider().overlay(Theme.border) }
@@ -207,9 +210,23 @@ struct ImageModelsSheet: View {
               ImageLicenseNotice(license: license, isCompact: true)
             }
             if !isUnified {
-              let shared = state.parts.filter { $0.tasks.count > 1 }.reduce(0) { $0 + $1.sizeBytes }
+              let shared = state.requiredParts.filter { $0.tasks.count > 1 }.reduce(0) { $0 + $1.sizeBytes }
               if shared > 0 {
                 Text("Both use the same \(Formats.bytes(shared)) of files.")
+                  .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+              }
+            }
+            if !state.optionalParts.isEmpty {
+              VStack(alignment: .leading, spacing: 8) {
+                GroupLabel(title: "Prompt rewriters (recommended)")
+                VStack(spacing: 0) {
+                  ForEach(state.optionalParts) { part in
+                    if part.id != state.optionalParts.first?.id { Divider().overlay(Theme.border) }
+                    optionalRow(part, canDelete: state.canDeletePart(part), jobsEmpty: state.jobs.isEmpty)
+                  }
+                }
+                .card(radius: Theme.panelRadius)
+                Text("Optional. Rewrites short prompts into richer descriptions before drawing.")
                   .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
               }
             }
@@ -228,12 +245,23 @@ struct ImageModelsSheet: View {
         .padding(20)
         .motion(Motion.smooth, value: images.state?.create)
         .motion(Motion.smooth, value: images.state?.edit)
+        .motion(Motion.smooth, value: images.state?.optionalParts)
       }
       .background(Theme.surface)
       .navigationTitle("Picture models")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .topBarTrailing) { Button("Close", systemImage: "xmark") { dismiss() } }
+      }
+      .alert(
+        deletingPart.map { "Delete \(PlainText.oneLine($0.label))?" } ?? "",
+        isPresented: Binding(get: { deletingPart != nil }, set: { if !$0 { deletingPart = nil } }),
+        presenting: deletingPart
+      ) { part in
+        Button("Delete", role: .destructive) { Task { await remove(part) } }
+        Button("Cancel", role: .cancel) {}
+      } message: { part in
+        Text("Frees \(Formats.bytes(part.sizeBytes)) on \(session.host.name). You can download it again later.")
       }
     }
     .foregroundStyle(Theme.foreground)
@@ -242,9 +270,62 @@ struct ImageModelsSheet: View {
   }
 
   private func row(_ task: ImageTask, _ state: ImagesState) -> some View {
-    let model = state.model(task), parts = state.parts.filter { $0.tasks.contains(task) }
+    let model = state.model(task), parts = state.requiredParts.filter { $0.tasks.contains(task) }
     return modelRow(
       name: model.name, subtitle: task.title, isReady: model.isReady, isLoaded: model.isLoaded, parts: parts)
+  }
+
+  private func optionalRow(_ part: ImagePart, canDelete: Bool, jobsEmpty: Bool) -> some View {
+    let downloads = images.downloads, progress = downloads.progress([part])
+    let isDeleting = deletingSlug == part.slug
+    return VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 3) {
+          Text(PlainText.oneLine(part.label)).font(.ui(.body, .medium))
+          if !part.isPresent, progress.isActive || progress.received > 0 {
+            Text("\(Formats.bytes(progress.received)) of \(Formats.bytes(progress.total))")
+              .font(.ui(.footnote)).monospacedDigit().foregroundStyle(Theme.secondary)
+          } else {
+            Text(Formats.bytes(part.sizeBytes))
+              .font(.ui(.footnote)).monospacedDigit().foregroundStyle(Theme.secondary)
+          }
+          if part.isPresent, !canDelete {
+            Text("Shares a folder with another model.")
+              .font(.ui(.caption)).foregroundStyle(Theme.tertiary)
+          }
+        }
+        Spacer(minLength: 0)
+        if part.isPresent {
+          HStack(spacing: 8) {
+            StateBadge(text: "Ready", tone: .success)
+            if canDelete {
+              if isDeleting {
+                ProgressView().controlSize(.small).frame(width: 36, height: 36)
+              } else {
+                IconButton(
+                  "Delete \(PlainText.oneLine(part.label))", icon: "trash", area: CGSize(width: 36, height: 36)
+                ) {
+                  deletingPart = part
+                }
+                .font(.ui(.footnote))
+                .foregroundStyle(Theme.secondary)
+                .disabled(!session.link.isOnline || !jobsEmpty)
+              }
+            }
+          }
+        } else if progress.isActive {
+          AsyncButton("Pause") { await downloads.pause([part]) }.buttonStyle(.portato(.secondary, wide: false))
+        } else {
+          AsyncButton(downloads.isPaused && progress.received > 0 ? "Resume" : "Download") {
+            await downloads.start([part.slug])
+          }
+          .buttonStyle(.portato(.secondary, wide: false))
+          .disabled(!session.link.isOnline)
+        }
+      }
+      if !part.isPresent, progress.isActive || progress.received > 0 { Meter(value: progress.share) }
+    }
+    .padding(14)
   }
 
   private func modelRow(
@@ -278,6 +359,17 @@ struct ImageModelsSheet: View {
   private func free() async {
     do throws(RemoteError) {
       try await images.freeMemory()
+      problem = nil
+    } catch {
+      problem = error.message
+    }
+  }
+
+  private func remove(_ part: ImagePart) async {
+    deletingSlug = part.slug
+    defer { deletingSlug = nil }
+    do throws(RemoteError) {
+      try await images.deletePart(part)
       problem = nil
     } catch {
       problem = error.message

@@ -104,7 +104,7 @@ pub fn default_prefill_chunk_rows() -> u32 {
 pub fn global_metal_dtype(kv_format: KvFormat) -> MetalDtype {
     match kv_format {
         KvFormat::Int8 => MetalDtype::Int8,
-        KvFormat::Bf16 | KvFormat::Nvfp4 => MetalDtype::BFloat16,
+        KvFormat::Bf16 | KvFormat::Nvfp4 | KvFormat::Fp8 => MetalDtype::BFloat16,
     }
 }
 
@@ -112,7 +112,7 @@ pub fn global_metal_dtype(kv_format: KvFormat) -> MetalDtype {
 pub fn global_spec_dtype(kv_format: KvFormat) -> KVCacheDType {
     match kv_format {
         KvFormat::Int8 => KVCacheDType::Int8,
-        KvFormat::Bf16 | KvFormat::Nvfp4 => KVCacheDType::BFloat16,
+        KvFormat::Bf16 | KvFormat::Nvfp4 | KvFormat::Fp8 => KVCacheDType::BFloat16,
     }
 }
 
@@ -367,9 +367,10 @@ pub fn evaluate_muse_plan(
     cache_disk: CacheDisk,
     dflash2: Option<&DFlash2Config>,
 ) -> Result<MuseGlimmerPoolPlan> {
-    if kv_format == KvFormat::Nvfp4 {
+    if matches!(kv_format, KvFormat::Nvfp4 | KvFormat::Fp8) {
         return Err(Error::from_reason(format!(
-            "{label} memory plan: nvfp4 kvFormat is not supported for Muse-Glimmer; use 'int8' or 'bf16'"
+            "{label} memory plan: {} kvFormat is not supported for Muse-Glimmer; use 'int8' or 'bf16'",
+            kv_format.as_str()
         )));
     }
     let block_size = MUSE_PAGED_BLOCK_SIZE;

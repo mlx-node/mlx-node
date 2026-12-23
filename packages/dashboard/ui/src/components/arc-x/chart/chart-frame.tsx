@@ -263,7 +263,7 @@ export function ChartFrame(props: ChartFrameProps): ReactElement {
                 y1={0}
                 y2={0}
                 style={{ transform: `translateY(${String(Math.round(y.y(tick)) + 0.5)}px)` }}
-                data-baseline={Math.abs(y.y(tick) - bottom) < 0.5 ? '' : undefined}
+                data-baseline={(y.ticks.includes(0) ? tick === 0 : Math.abs(y.y(tick) - bottom) < 0.5) ? '' : undefined}
               />
             ))}
           </svg>

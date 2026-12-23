@@ -53,6 +53,8 @@ actor HostDialer {
   private let tell: @Sendable (HostNews) async -> Void
   private var isOnRelay = false
   private var directTriedAt: ContinuousClock.Instant?
+  /// The last ping said that the host builds views from `ui` fences.
+  private(set) var drawsUi = false
 
   init(target: Target, tell: @escaping @Sendable (HostNews) async -> Void = { _ in }) {
     self.target = target
@@ -66,6 +68,7 @@ actor HostDialer {
     case .none: target.relay = nil
     case .route(let route): target.relay = route
     }
+    drawsUi = ping.ui == true
     await tell(.ping(ping))
   }
 

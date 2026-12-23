@@ -1,0 +1,47 @@
+{
+  "name": "@mlx-node/genui",
+  "version": "0.0.38",
+  "private": true,
+  "description": "Generated UI engine for the Portato Control Panel (native addon, loaded by the app only)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mlx-node/mlx-node.git",
+    "directory": "packages/genui"
+  },
+  "files": [
+    "index.cjs",
+    "index.d.cts",
+    "types.d.ts",
+    "*.node"
+  ],
+  "type": "module",
+  "main": "./index.cjs",
+  "types": "./index.d.cts",
+  "exports": {
+    ".": {
+      "types": "./index.d.cts",
+      "import": "./index.cjs",
+      "require": "./index.cjs"
+    },
+    "./types": {
+      "types": "./types.d.ts"
+    }
+  },
+  "scripts": {
+    "build": "oxnode ./build.ts --release"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "~3.11.0",
+    "@oxc-node/cli": "^1.0.1",
+    "vite-plus": "catalog:"
+  },
+  "napi": {
+    "binaryName": "mlx-genui",
+    "targets": [
+      "aarch64-apple-darwin",
+      "aarch64-unknown-linux-gnu",
+      "aarch64-pc-windows-msvc"
+    ]
+  }
+}

@@ -46,6 +46,7 @@ const imageModuleMocks = vi.hoisted(() => ({
   loadQwenImage: vi.fn(),
   generateImage: vi.fn(),
   editImages: vi.fn(),
+  loadPromptRewriter: vi.fn(),
 }));
 
 vi.mock('@mlx-node/image', () => imageModuleMocks);
@@ -103,12 +104,14 @@ import {
 import {
   imageCapability,
   loadImagePipeline,
+  loadImagePromptRewriter,
   machineMemory,
   planImageLoad,
+  planPromptRewriterLoad,
   type ImageMemory,
 } from '../../../packages/server/src/host/image-models.js';
 import { createInferenceHost, runsImageModels } from '../../../packages/server/src/host/index.js';
-import type { ImagePipeline } from '../../../packages/server/src/image-registry.js';
+import type { ImagePipeline, ImagePromptRewriter } from '../../../packages/server/src/image-registry.js';
 import { ModelRegistry } from '../../../packages/server/src/registry.js';
 
 const GIB = 1024 ** 3;
@@ -121,6 +124,7 @@ afterEach(async () => {
   imageModuleMocks.loadQwenImage.mockReset();
   imageModuleMocks.generateImage.mockReset();
   imageModuleMocks.editImages.mockReset();
+  imageModuleMocks.loadPromptRewriter.mockReset();
   coreModuleMocks.clearCache.mockReset();
   coreModuleMocks.getRuntimeCapabilities.mockReset();
   coreModuleMocks.getRuntimeCapabilities.mockImplementation(() => ({
@@ -1140,7 +1144,7 @@ describe.runIf(
       expect((await draw({ model: 'Qwen-Image-2.1', speed: 'fine', images }, 'edits')).status).toBe(200);
       expect(load).toHaveBeenCalledTimes(1);
       expect(made[0]!.dispose).not.toHaveBeenCalled();
-      expect(load.mock.calls.map((call: unknown[]) => call.slice(1))).toEqual([['fast', false]]);
+      expect(load.mock.calls.map((call: unknown[]) => call.slice(1))).toEqual([['fine', false]]);
       const unloaded = await (await fetch(`${host.url}/v1/models/unload`, { method: 'POST' })).json();
       expect(JSON.stringify(unloaded)).toContain('Qwen-Image-2.1');
       expect(made[0]!.dispose).toHaveBeenCalledTimes(1);
@@ -1275,4 +1279,485 @@ describe.runIf(
       }
     },
   );
+
+  it('plans prompt rewriter co-residency on high-RAM hosts vs sequential unload on 16-32 GiB hosts', () => {
+    const diffusionSizes = {
+      transformer: 7.5 * GIB,
+      textEncoder: 5 * GIB,
+      visionProjector: 1.1 * GIB,
+      vae: 1.3 * GIB,
+    };
+    const rewriterBytes = 3.5 * GIB;
+
+    // 64 GiB unified: needBytes = 3.5 + 3.0 = 6.5 GiB; 6.5 + 18.9 = 25.4 GiB <= 45.9 GiB, !offload -> co-resident!
+    expect(
+      planPromptRewriterLoad(rewriterBytes, diffusionSizes, {
+        totalBytes: 64 * GIB,
+        activeBytes: 0,
+        wiredLimitBytes: 54 * GIB,
+        availableBytes: () => 50 * GIB,
+      }),
+    ).toEqual({
+      fits: true,
+      coResident: true,
+      needBytes: 6.5 * GIB,
+      disposePipeline: false,
+      releaseChat: false,
+    });
+
+    // 36 GiB unified: limit = 22.95 GiB; weights-only (3.5 + 18.9 = 22.4 <= 22.95) would falsely look co-resident,
+    // but needBytes + imagePlan.needBytes = 6.5 + 18.9 = 25.4 > 22.95 -> non-co-resident!
+    expect(
+      planPromptRewriterLoad(rewriterBytes, diffusionSizes, {
+        totalBytes: 36 * GIB,
+        activeBytes: 0,
+        wiredLimitBytes: 0,
+        availableBytes: () => 28 * GIB,
+      }),
+    ).toEqual({
+      fits: true,
+      coResident: false,
+      needBytes: 6.5 * GIB,
+      disposePipeline: true,
+      releaseChat: false,
+    });
+
+    // 32 GiB unified: sharedLimit = 20.4 GiB -> fits alone (6.5 <= 20.4), non-co-resident!
+    expect(
+      planPromptRewriterLoad(rewriterBytes, diffusionSizes, {
+        totalBytes: 32 * GIB,
+        activeBytes: 0,
+        wiredLimitBytes: 0,
+        availableBytes: () => 24 * GIB,
+      }),
+    ).toMatchObject({
+      fits: true,
+      coResident: false,
+      disposePipeline: true,
+      releaseChat: false,
+    });
+
+    // 24 GiB unified: offload = true -> fits alone, non-co-resident!
+    expect(
+      planPromptRewriterLoad(rewriterBytes, diffusionSizes, {
+        totalBytes: 24 * GIB,
+        activeBytes: 0,
+        wiredLimitBytes: 0,
+        availableBytes: () => 18 * GIB,
+      }),
+    ).toMatchObject({
+      fits: true,
+      coResident: false,
+      disposePipeline: true,
+    });
+
+    // 16 GiB unified with 9.5 GiB Q8_0 PE: needBytes = 12.5 GiB > 10.2 GiB limit -> fits: false!
+    expect(
+      planPromptRewriterLoad(9.5 * GIB, diffusionSizes, {
+        totalBytes: 16 * GIB,
+        activeBytes: 0,
+        wiredLimitBytes: 0,
+        availableBytes: () => 12 * GIB,
+      }),
+    ).toMatchObject({
+      fits: false,
+      coResident: false,
+      needBytes: 12.5 * GIB,
+      disposePipeline: true,
+    });
+  });
+
+  it('keeps prompt rewriter and diffusion pipeline co-resident on high-RAM hosts and disposes both on /v1/images/unload', async () => {
+    const peCreate = 'pe/qwen-image-2.1-pe-t2i-Q4_K_M.gguf';
+    const root = await folder([...ALL_FILES, peCreate]);
+    const loadedPipelines: ReturnType<typeof pipeline>[] = [];
+    const load = vi.fn(async () => {
+      const p = pipeline();
+      loadedPipelines.push(p);
+      return p;
+    });
+    const rewriterDispose = vi.fn(async () => {});
+    const rewriterRewrite = vi.fn(async ({ prompt }: { prompt: string }) => ({
+      rawPrompt: prompt,
+      rewrittenPrompt: `REWRITTEN: ${prompt}`,
+      thinking: '',
+      whRatio: '16:9',
+      ratioFollow: '',
+      parseOk: true,
+      durationMs: 42,
+    }));
+    const loadRewriter = vi.fn(async (): Promise<ImagePromptRewriter> => ({
+      task: 'create',
+      rewrite: rewriterRewrite,
+      dispose: rewriterDispose,
+    }));
+
+    const host = await createInferenceHost({
+      modelsDir: root,
+      port: 0,
+      disableStore: true,
+      loadImagePipeline: load,
+      loadPromptRewriter: loadRewriter,
+      imageMemory: roomy,
+    });
+    try {
+      const draw = (body: object, path = 'generations') =>
+        fetch(`${host.url}/v1/images/${path}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'Qwen-Image-2.1', prompt: 'a cat', ...body }),
+        });
+
+      // Request 1: auto-rewrites (PE-T2I installed) and loads both rewriter and diffusion pipeline
+      const r1 = await draw({});
+      expect(r1.status).toBe(200);
+      const j1 = await r1.json();
+      expect(j1.revised_prompt).toBe('REWRITTEN: a cat');
+      expect(j1.timings.rewrite_ms).toBe(42);
+      expect(loadRewriter).toHaveBeenCalledTimes(1);
+      expect(load).toHaveBeenCalledTimes(1);
+      expect(rewriterDispose).not.toHaveBeenCalled();
+      expect(loadedPipelines[0]!.dispose).not.toHaveBeenCalled();
+      expect(host.server.registry.images.promptRewriter?.coResident).toBe(true);
+
+      // Request 2: reuses BOTH resident prompt rewriter and resident diffusion pipeline!
+      const r2 = await draw({ prompt: 'a dog' });
+      expect(r2.status).toBe(200);
+      expect((await r2.json()).revised_prompt).toBe('REWRITTEN: a dog');
+      expect(loadRewriter).toHaveBeenCalledTimes(1);
+      expect(load).toHaveBeenCalledTimes(1);
+      expect(rewriterRewrite).toHaveBeenCalledTimes(2);
+
+      // Edit without PE-I2I installed: omitted rewrite_prompt runs raw prompt, explicit true fails with 400
+      const editImages = [{ b64_json: Buffer.from('picture').toString('base64') }];
+      const editAuto = await draw({ images: editImages }, 'edits');
+      expect(editAuto.status).toBe(200);
+      expect(await editAuto.json()).not.toHaveProperty('revised_prompt');
+
+      const editForced = await draw({ rewrite_prompt: true, images: editImages }, 'edits');
+      expect(editForced.status).toBe(400);
+      expect((await editForced.json()).error.code).toBe('prompt_rewriter_unavailable');
+
+      // /v1/images/unload disposes BOTH diffusion pipeline and resident prompt rewriter + calls clearCache()
+      coreModuleMocks.clearCache.mockClear();
+      const unloaded = await (await fetch(`${host.url}/v1/images/unload`, { method: 'POST' })).json();
+      expect(unloaded).toEqual({ unloaded: ['Qwen-Image-2.1'] });
+      expect(loadedPipelines[0]!.dispose).toHaveBeenCalledTimes(1);
+      expect(rewriterDispose).toHaveBeenCalledTimes(1);
+      expect(coreModuleMocks.clearCache).toHaveBeenCalledTimes(1);
+      expect(host.server.registry.images.resident).toBeNull();
+      expect(host.server.registry.images.promptRewriter).toBeNull();
+    } finally {
+      await host.close();
+    }
+  });
+
+  it('runs Stage 0 rewrite and Stage 1-3 diffusion sequentially on tight-memory (16-32 GiB) hosts', async () => {
+    const peCreate = 'pe/qwen-image-2.1-pe-t2i-Q4_K_M.gguf';
+    const root = await folder([...ALL_FILES, peCreate]);
+    const events: string[] = [];
+
+    coreModuleMocks.clearCache.mockImplementation(() => {
+      events.push('clearCache');
+    });
+
+    const load = vi.fn(async () => {
+      events.push('loadPipeline');
+      const base = pipeline();
+      return {
+        generate: async (
+          opts: Parameters<ImagePipeline['generate']>[0],
+          run: Parameters<ImagePipeline['generate']>[1],
+        ) => {
+          events.push(`generate:${opts.prompt}`);
+          return base.generate(opts, run);
+        },
+        edit: (opts: Parameters<ImagePipeline['edit']>[0], run: Parameters<ImagePipeline['edit']>[1]) =>
+          base.edit(opts, run),
+        dispose: async () => {
+          events.push('disposePipeline');
+        },
+      };
+    });
+    const loadRewriter = vi.fn(async (): Promise<ImagePromptRewriter> => {
+      events.push('loadRewriter');
+      return {
+        task: 'create',
+        rewrite: async ({ prompt }) => {
+          events.push(`rewrite:${prompt}`);
+          return {
+            rawPrompt: prompt,
+            rewrittenPrompt: `ENHANCED:${prompt}`,
+            thinking: '',
+            whRatio: '1:1',
+            ratioFollow: '',
+            parseOk: true,
+            durationMs: 55,
+          };
+        },
+        dispose: async () => {
+          events.push('disposeRewriter');
+        },
+      };
+    });
+
+    // 24 GiB tight-memory host (offload = true -> non-co-resident)
+    const tightMemory = (): ImageMemory => ({
+      totalBytes: 24 * GIB,
+      activeBytes: 0,
+      wiredLimitBytes: 18 * GIB,
+      availableBytes: () => 18 * GIB,
+    });
+
+    const host = await createInferenceHost({
+      modelsDir: root,
+      port: 0,
+      disableStore: true,
+      loadImagePipeline: load,
+      loadPromptRewriter: loadRewriter,
+      imageMemory: tightMemory,
+    });
+    try {
+      const draw = (prompt: string, extra: object = {}) =>
+        fetch(`${host.url}/v1/images/generations`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'Qwen-Image-2.1', prompt, ...extra }),
+        });
+
+      // Request 1: loadRewriter -> rewrite -> disposeRewriter -> clearCache -> loadPipeline -> generate
+      const r1 = await draw('first');
+      expect(r1.status).toBe(200);
+      expect((await r1.json()).revised_prompt).toBe('ENHANCED:first');
+      expect(host.server.registry.images.promptRewriter).toBeNull();
+      expect(host.server.registry.images.resident).not.toBeNull();
+
+      // Request 2: disposePipeline -> clearCache -> loadRewriter -> rewrite -> disposeRewriter -> clearCache -> loadPipeline -> generate
+      const r2 = await draw('second');
+      expect(r2.status).toBe(200);
+      expect((await r2.json()).revised_prompt).toBe('ENHANCED:second');
+      expect(host.server.registry.images.promptRewriter).toBeNull();
+      expect(host.server.registry.images.resident).not.toBeNull();
+
+      // Request 3 with rewrite_prompt: false reuses resident pipeline without reloading!
+      const r3 = await draw('third', { rewrite_prompt: false });
+      expect(r3.status).toBe(200);
+
+      expect(events).toEqual([
+        'loadRewriter',
+        'rewrite:first',
+        'disposeRewriter',
+        'clearCache',
+        'loadPipeline',
+        'generate:ENHANCED:first',
+        'disposePipeline',
+        'clearCache',
+        'loadRewriter',
+        'rewrite:second',
+        'disposeRewriter',
+        'clearCache',
+        'loadPipeline',
+        'generate:ENHANCED:second',
+        'generate:third',
+      ]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it('disposes any stale non-co-resident prompt rewriter when resolve() loads diffusion, and wires loadImagePromptRewriter', async () => {
+    const peCreate = 'pe/qwen-image-2.1-pe-t2i-Q4_K_M.gguf';
+    const root = await folder([...ALL_FILES, peCreate]);
+    const entries = await discoverImageModels(root);
+    const entry = entries[0]!;
+
+    const disposeRewriter = vi.fn(async () => {});
+    const fakeRewriter: ImagePromptRewriter = {
+      task: 'create',
+      rewrite: vi.fn(),
+      dispose: disposeRewriter,
+    };
+    const peCreateSize = (await stat(entry.files.promptRewriterCreate!)).size;
+    imageModuleMocks.loadPromptRewriter.mockResolvedValueOnce(fakeRewriter);
+    await expect(loadImagePromptRewriter(entry, 'create')).resolves.toBe(fakeRewriter);
+    expect(imageModuleMocks.loadPromptRewriter).toHaveBeenCalledWith({
+      task: 'create',
+      modelPath: entry.files.promptRewriterCreate,
+      maxContextTokens: 32768,
+      maxMemoryBytes: peCreateSize + Math.round(3.5 * GIB),
+    });
+    // Capped by limitBytes when a tighter host memory limit is passed.
+    imageModuleMocks.loadPromptRewriter.mockResolvedValueOnce(fakeRewriter);
+    await expect(
+      loadImagePromptRewriter(entry, 'create', { weightBytes: 9.5 * GIB, limitBytes: 12 * GIB }),
+    ).resolves.toBe(fakeRewriter);
+    expect(imageModuleMocks.loadPromptRewriter).toHaveBeenLastCalledWith({
+      task: 'create',
+      modelPath: entry.files.promptRewriterCreate,
+      maxContextTokens: 32768,
+      maxMemoryBytes: 12 * GIB,
+    });
+    await expect(loadImagePromptRewriter(entry, 'edit')).rejects.toMatchObject({
+      code: 'prompt_rewriter_unavailable',
+      status: 400,
+    });
+
+    // Edit task forwards discovered promptRewriterEditProjector as mmprojPath with bounded memory.
+    const peEdit = 'pe-edit/qwen-image-2.1-pe-i2i-Q4_K_M.gguf';
+    const peEditProj = 'pe-edit/mmproj-BF16.gguf';
+    const editRoot = await folder([...ALL_FILES, peEdit, peEditProj]);
+    const [editEntry] = await discoverImageModels(editRoot);
+    expect(editEntry!.files.promptRewriterEdit).toBe(join(editRoot, peEdit));
+    expect(editEntry!.files.promptRewriterEditProjector).toBe(join(editRoot, peEditProj));
+
+    const peEditBytes =
+      (await stat(editEntry!.files.promptRewriterEdit!)).size +
+      (await stat(editEntry!.files.promptRewriterEditProjector!)).size;
+    const fakeEditRewriter: ImagePromptRewriter = {
+      task: 'edit',
+      rewrite: vi.fn(),
+      dispose: vi.fn(async () => {}),
+    };
+    imageModuleMocks.loadPromptRewriter.mockResolvedValueOnce(fakeEditRewriter);
+    await expect(loadImagePromptRewriter(editEntry!, 'edit')).resolves.toBe(fakeEditRewriter);
+    expect(imageModuleMocks.loadPromptRewriter).toHaveBeenLastCalledWith({
+      task: 'edit',
+      modelPath: editEntry!.files.promptRewriterEdit,
+      mmprojPath: editEntry!.files.promptRewriterEditProjector,
+      maxContextTokens: 32768,
+      maxMemoryBytes: peEditBytes + Math.round(3.5 * GIB),
+    });
+
+    // Safetensors directory PE-I2I has no separate projector -> omits mmprojPath.
+    const stDirConfig = JSON.stringify({
+      architectures: ['Qwen3_5ForConditionalGeneration'],
+      model_type: 'qwen3_5',
+      vision_config: { hidden_size: 1152 },
+    });
+    const stEditRoot = await folder([
+      ...ALL_FILES,
+      ['Qwen-Image-2.1-PE-I2I/config.json', stDirConfig],
+      'Qwen-Image-2.1-PE-I2I/model.safetensors',
+    ]);
+    const [stEditEntry] = await discoverImageModels(stEditRoot);
+    expect(stEditEntry!.files.promptRewriterEdit).toBe(join(stEditRoot, 'Qwen-Image-2.1-PE-I2I'));
+    expect(stEditEntry!.files.promptRewriterEditProjector).toBeUndefined();
+    const stEditBytes = (await stat(join(stEditRoot, 'Qwen-Image-2.1-PE-I2I/model.safetensors'))).size;
+    imageModuleMocks.loadPromptRewriter.mockResolvedValueOnce(fakeEditRewriter);
+    await expect(loadImagePromptRewriter(stEditEntry!, 'edit')).resolves.toBe(fakeEditRewriter);
+    expect(imageModuleMocks.loadPromptRewriter).toHaveBeenLastCalledWith({
+      task: 'edit',
+      modelPath: stEditEntry!.files.promptRewriterEdit,
+      maxContextTokens: 32768,
+      maxMemoryBytes: stEditBytes + Math.round(3.5 * GIB),
+    });
+
+    const registry = new ModelRegistry();
+    registry.images.setPromptRewriter({
+      model: 'Qwen-Image-2.1',
+      task: 'create',
+      rewriter: fakeRewriter,
+      coResident: false,
+    });
+    const cap = imageCapability({
+      entries: () => entries,
+      registry,
+      load: async () => pipeline(),
+      releaseChat: async () => {},
+      memory: roomy,
+    });
+    await cap.resolve('Qwen-Image-2.1', 'fine');
+    expect(disposeRewriter).toHaveBeenCalledTimes(1);
+    expect(registry.images.promptRewriter).toBeNull();
+  });
+
+  it('fails fast before loading or evicting diffusion when rewriter needBytes exceeds host limit, and reloads when mmprojPath changes', async () => {
+    const peEdit = 'pe-edit/qwen-image-2.1-pe-i2i-Q8_0.gguf';
+    const peEditProjA = 'pe-edit/mmproj-A-BF16.gguf';
+    const peEditProjB = 'pe-edit/mmproj-B-BF16.gguf';
+    const root = await folder([...ALL_FILES, peEdit, peEditProjA]);
+    let entries = await discoverImageModels(root);
+    const peEditFull = join(root, peEdit);
+
+    // 1. 16 GiB Mac with 9.5 GiB Q8_0 PE: needBytes (12.5 GiB) > limit (10.2 GiB) -> fails fast with 503 out_of_memory
+    //    WITHOUT calling loadPromptRewriter or disposing an already-resident diffusion pipeline.
+    fsProbeHook.statSize = (target) => (target === peEditFull ? 9.5 * GIB : null);
+    const residentPipe = pipeline();
+    const registry16 = new ModelRegistry();
+    registry16.images.set({
+      name: 'Qwen-Image-2.1',
+      tasks: ['create', 'edit'],
+      speed: 'fine',
+      pipeline: residentPipe,
+    });
+    const loadRewriter16 = vi.fn(async () => ({
+      task: 'edit' as const,
+      rewrite: vi.fn(),
+      dispose: vi.fn(async () => {}),
+    }));
+    const releaseChat16 = vi.fn(async () => {});
+    const cap16 = imageCapability({
+      entries: () => entries,
+      registry: registry16,
+      load: async () => pipeline(),
+      loadPromptRewriter: loadRewriter16,
+      releaseChat: releaseChat16,
+      memory: () => ({
+        totalBytes: 16 * GIB,
+        activeBytes: 0,
+        wiredLimitBytes: 0,
+        availableBytes: () => 12 * GIB,
+      }),
+    });
+    await expect(cap16.resolvePromptRewriter('Qwen-Image-2.1', 'edit')).rejects.toMatchObject({
+      code: 'out_of_memory',
+      status: 503,
+    });
+    expect(loadRewriter16).not.toHaveBeenCalled();
+    expect(releaseChat16).not.toHaveBeenCalled();
+    expect(residentPipe.dispose).not.toHaveBeenCalled();
+    expect(registry16.images.resident).not.toBeNull();
+
+    // 2. Roomy host: stores both path and mmprojPath, fast-returns on exact match, reloads when mmprojPath changes.
+    fsProbeHook.statSize = null;
+    const registryRoomy = new ModelRegistry();
+    const disposals: ReturnType<typeof vi.fn>[] = [];
+    const loadRewriterRoomy = vi.fn(async (): Promise<ImagePromptRewriter> => {
+      const dispose = vi.fn(async () => {});
+      disposals.push(dispose);
+      return { task: 'edit', rewrite: vi.fn(), dispose };
+    });
+    const capRoomy = imageCapability({
+      entries: () => entries,
+      registry: registryRoomy,
+      load: async () => pipeline(),
+      loadPromptRewriter: loadRewriterRoomy,
+      releaseChat: async () => {},
+      memory: roomy,
+    });
+
+    await capRoomy.resolvePromptRewriter('Qwen-Image-2.1', 'edit');
+    expect(loadRewriterRoomy).toHaveBeenCalledTimes(1);
+    expect(registryRoomy.images.promptRewriter).toMatchObject({
+      model: 'Qwen-Image-2.1',
+      task: 'edit',
+      path: peEditFull,
+      mmprojPath: join(root, peEditProjA),
+      coResident: true,
+    });
+
+    // Exact same path + mmprojPath -> fast-return without reloading
+    await capRoomy.resolvePromptRewriter('Qwen-Image-2.1', 'edit');
+    expect(loadRewriterRoomy).toHaveBeenCalledTimes(1);
+    expect(disposals[0]).not.toHaveBeenCalled();
+
+    // Swap mmproj on disk (same modelPath, different mmprojPath) -> disposes old & reloads!
+    await rm(join(root, peEditProjA));
+    await writeFile(join(root, peEditProjB), VALID_MMPROJ_GGUF);
+    entries = await discoverImageModels(root);
+    await capRoomy.resolvePromptRewriter('Qwen-Image-2.1', 'edit');
+    expect(disposals[0]).toHaveBeenCalledTimes(1);
+    expect(loadRewriterRoomy).toHaveBeenCalledTimes(2);
+    expect(registryRoomy.images.promptRewriter?.mmprojPath).toBe(join(root, peEditProjB));
+  });
 });

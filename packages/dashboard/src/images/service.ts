@@ -8,6 +8,8 @@
  */
 
 import { randomInt, randomUUID } from 'node:crypto';
+import { lstatSync } from 'node:fs';
+import { readdir, stat } from 'node:fs/promises';
 import type { Agent } from 'node:http';
 import { arch, totalmem } from 'node:os';
 import { join, relative, sep } from 'node:path';
@@ -21,6 +23,7 @@ import {
 import {
   fileIdentityStamp,
   findImageFiles,
+  hasPromptRewriter,
   IMAGE_MIN_MEMORY_GB,
   IMAGE_MODEL_NAMES,
   IMAGE_STEPS,
@@ -36,6 +39,7 @@ import {
 import { ApiError } from '../api/errors.js';
 import { safeReader, type EndpointReader, type InferenceEndpoint } from '../chat/agent/endpoint.js';
 import { UNLOAD_MAX_MS } from '../chat/agent/select-model.js';
+import { deleteLocalModel, FilesNoLongerStayError, modelsChildPath, readImageModelFolder } from '../models.js';
 import { imagesDir } from '../paths.js';
 import { moveToSystemTrash } from '../trash.js';
 import {
@@ -68,15 +72,24 @@ const MAX_PROMPT_BYTES = 64 * 1024;
 const MAX_SIDE = 4096;
 const DEFAULT_SIDE = 1024;
 const ENGINE_STATE_MAX_MS = 2_000;
+const MAX_FOLDER_SCAN_DEPTH = 3;
 const MIB = 1024 ** 2;
 const GIB = 1024 ** 3;
 const TIMINGS_FILE = 'timings.json';
+
+const isProjectorFilename = (name: string): boolean => {
+  const lower = name.toLowerCase();
+  return (lower.startsWith('mmproj') || lower.includes('.mmproj-')) && lower.endsWith('.gguf');
+};
 
 const ENGINE_OFF = 'The engine is not running. Start it, then try again.';
 const REMOTE_ENGINE =
   'This device uses the engine of another device. Switch back to its own engine to draw pictures here.';
 const CLOSING = 'Control Panel is shutting down';
 const SOURCE_GONE = 'A picture that this run uses is no longer in the pictures folder.';
+const DELETING_MODELS = 'Picture models are being removed. Try again in a moment.';
+const FILE_MANAGER =
+  process.platform === 'darwin' ? 'Finder' : process.platform === 'win32' ? 'File Explorer' : 'the file manager';
 
 export interface ImagesServiceOptions {
   modelsDir: string;
@@ -108,8 +121,12 @@ interface RunRequest {
   seed: number;
   width: number;
   height: number;
-  /** False: the engine takes the shape of the last source, and `width` and `height` are what it will pick. */
+  /** False: the engine picks the shape (last source for edits, or Auto shape with prompt rewrite). */
   sendSize: boolean;
+  /** True: ask the engine for `size: 'auto'` (prompt rewriter picks the aspect ratio). */
+  autoSize: boolean;
+  rewritePrompt?: boolean;
+  targetResolution?: 1024 | 2048;
   sourceIds: string[];
   parentId: string | null;
   familyId: string | null;
@@ -149,10 +166,12 @@ export function partRoles(part: Pick<CatalogPart, 'files'>): ImageFileRole[] {
     const slash = file.lastIndexOf('/');
     const name = file.slice(slash + 1);
     const folder = slash === -1 ? '' : file.slice(0, slash);
+    const lower = name.toLowerCase();
     if (folder === 'vae') roles.add('vae');
     else if (folder === 'tokenizer' || folder === 'processor') roles.add('tokenizer');
-    else if (name.toLowerCase().startsWith('mmproj')) roles.add('visionProjector');
-    else {
+    else if (lower.startsWith('mmproj') || lower.includes('.mmproj-')) {
+      roles.add(lower.includes('pe-i2i') ? 'promptRewriterEditProjector' : 'visionProjector');
+    } else {
       const role = imageFileRole(name);
       if (role !== undefined) roles.add(role);
     }
@@ -202,6 +221,7 @@ export class ImagesService {
   private readonly listeners = new Set<(event: ImagesEvent) => void>();
   private loading: Promise<void> | null = null;
   private engineAgent: Agent | null = null;
+  private deleting = false;
   private closed = false;
 
   constructor(options: ImagesServiceOptions) {
@@ -250,32 +270,44 @@ export class ImagesService {
       .map(({ slug, part }) => ({ slug, part }));
     const model = (task: ImageTask): ImageModelState => {
       const missing = missingImageRoles(task, effectiveFiles);
-      const loaded =
+      const modelName = IMAGE_MODEL_NAMES[task];
+      const pipelineLoaded =
         missing.length === 0 &&
         resident !== null &&
-        resident.model === IMAGE_MODEL_NAMES[task] &&
+        resident.model === modelName &&
         (resident.tasks === null || resident.tasks.includes(task));
+      const rewriterLoaded = resident?.promptRewriter?.model === modelName;
+      const loaded = pipelineLoaded || rewriterLoaded;
       return {
         task,
-        name: IMAGE_MODEL_NAMES[task],
+        name: modelName,
         ready: missing.length === 0,
         loaded,
         missing: parts
-          .filter(({ part }) => part.tasks.includes(task) && partRoles(part).some((role) => missing.includes(role)))
+          .filter(
+            ({ part }) =>
+              !part.optional && part.tasks.includes(task) && partRoles(part).some((role) => missing.includes(role)),
+          )
           .map(({ slug }) => slug),
+        promptRewriterReady:
+          parts.some(({ part }) => part.optional === true && part.tasks.includes(task)) &&
+          hasPromptRewriter(task, effectiveFiles),
       };
     };
     const usableMemoryBytes =
       this.host.platform !== 'darwin' && gpu?.backend === 'cuda' && !gpu.isUnifiedMemory
         ? gpu.totalMemoryBytes
         : this.host.memoryBytes;
+    const partStates = await Promise.all(
+      parts.map(({ slug, part }) => this.partState(slug, part, effectiveFiles, files)),
+    );
     return {
       engineRunning: endpoint !== null,
       supported: this.supported(gpu),
       minMemoryGb: IMAGE_MIN_MEMORY_GB,
       memoryGb: Math.round(usableMemoryBytes / GIB),
       models: { create: model('create'), edit: model('edit') },
-      parts: parts.map(({ slug, part }) => this.partState(slug, part, effectiveFiles)),
+      parts: partStates,
       timings: this.timings.all(),
       images: this.store.list(),
       ...this.line(),
@@ -374,6 +406,7 @@ export class ImagesService {
 
   async unload(): Promise<{ unloaded: string[] }> {
     if (this.closed) throw ApiError.unavailable(CLOSING);
+    if (this.deleting) throw ApiError.conflict(DELETING_MODELS);
     const endpoint = await this.endpointOrThrow();
     if (this.runs.length > 0) {
       throw ApiError.conflict('A picture is being drawn. Wait for it, or stop it, then free the memory.');
@@ -381,6 +414,81 @@ export class ImagesService {
     const unloaded = await unloadImageModel(endpoint, UNLOAD_MAX_MS);
     if (unloaded === null) throw ApiError.unavailable('The engine could not free the memory. Try again in a moment.');
     return { unloaded };
+  }
+
+  /**
+   * Atomically unloads resident picture models (when the engine is running) and deletes the requested image model
+   * folders under `modelsDir`, serialized by an in-service deletion lock so no concurrent run can slip between unload
+   * and deletion.
+   */
+  async deleteFolders(folders: readonly string[]): Promise<{ deleted: string[] }> {
+    if (this.closed) throw ApiError.unavailable(CLOSING);
+    if (this.runs.length > 0 || this.entering > 0 || this.deleting) {
+      throw ApiError.conflict('Cannot remove picture models while a picture is drawing or waiting.');
+    }
+    const uniqueFolders = [...new Set(folders)];
+    if (uniqueFolders.length === 0) {
+      throw ApiError.badRequest('folders must be a non-empty list of folder names.');
+    }
+    for (const folder of uniqueFolders) {
+      this.assertDeletableImageFolder(folder);
+    }
+    this.deleting = true;
+    try {
+      const endpoint = await this.endpoint();
+      if (endpoint !== null) {
+        const unloaded = await unloadImageModel(endpoint, UNLOAD_MAX_MS);
+        if (unloaded === null) {
+          throw ApiError.unavailable('The engine could not free the memory. Try again in a moment.');
+        }
+      }
+      if (this.closed) throw ApiError.unavailable(CLOSING);
+      for (const folder of uniqueFolders) {
+        this.assertDeletableImageFolder(folder);
+      }
+      for (const folder of uniqueFolders) {
+        try {
+          deleteLocalModel(this.modelsDir, folder);
+        } catch (err) {
+          if (err instanceof ApiError) throw err;
+          if (err instanceof FilesNoLongerStayError) throw ApiError.conflict(err.message);
+          const message = err instanceof Error ? err.message : String(err);
+          throw /not found/i.test(message) ? ApiError.notFound(message) : ApiError.badRequest(message);
+        }
+      }
+      return { deleted: uniqueFolders };
+    } finally {
+      this.deleting = false;
+      this.emit({ images: true });
+    }
+  }
+
+  private assertDeletableImageFolder(folder: string): void {
+    let target: string;
+    try {
+      target = modelsChildPath(this.modelsDir, folder, 'delete');
+    } catch (err) {
+      throw ApiError.badRequest(err instanceof Error ? err.message : String(err));
+    }
+    let info;
+    try {
+      info = lstatSync(target);
+    } catch {
+      throw ApiError.notFound(`Model "${folder}" not found`);
+    }
+    const isLink = info.isSymbolicLink();
+    if (!isLink && !info.isDirectory()) {
+      throw ApiError.badRequest(`Refusing to delete "${folder}": not a picture model directory`);
+    }
+    const images = readImageModelFolder(target);
+    if (!images.holds) {
+      throw ApiError.badRequest(`Refusing to delete "${folder}": not a picture model directory`);
+    }
+    if (images.others && !isLink) {
+      throw ApiError.badRequest(
+        `"${folder}" holds other files too. Delete the files of the picture models in ${FILE_MANAGER}.`,
+      );
+    }
   }
 
   /** Sends every change to `listener`, and everything there is now as soon as the folder is read. */
@@ -469,12 +577,14 @@ export class ImagesService {
    */
   private async enter(work: () => Promise<{ jobId: string }>): Promise<{ jobId: string }> {
     if (this.closed) throw ApiError.unavailable(CLOSING);
+    if (this.deleting) throw ApiError.conflict(DELETING_MODELS);
     if (this.runs.length + this.entering >= MAX_IMAGE_RUNS) {
       throw ApiError.conflict(`${MAX_IMAGE_RUNS - 1} pictures already wait. Try again when one is done.`);
     }
     this.entering += 1;
     try {
       const turn = this.entry.then(async () => {
+        if (this.deleting) throw ApiError.conflict(DELETING_MODELS);
         await this.endpointOrThrow();
         return await work();
       });
@@ -487,6 +597,7 @@ export class ImagesService {
   }
 
   private accept(request: RunRequest, fromPeer: boolean): { jobId: string } {
+    if (this.deleting) throw ApiError.conflict(DELETING_MODELS);
     const run: Run = { request, job: this.newJob(request), controller: new AbortController() };
     this.runs.push(run);
     this.tally = { saved: 0, failed: 0, startedAt: this.now(), ...this.tally, fromPeer };
@@ -521,6 +632,9 @@ export class ImagesService {
     if (input.size !== undefined && !(checkAcceptedSide(input.size.width) && checkAcceptedSide(input.size.height))) {
       throw ApiError.badRequest(`Each side is a multiple of 32, from 32 to ${MAX_SIDE}.`);
     }
+    if (input.targetResolution !== undefined && input.targetResolution !== 1024 && input.targetResolution !== 2048) {
+      throw ApiError.badRequest('targetResolution is 1024 or 2048.');
+    }
     if (input.sources.length > MAX_EDIT_IMAGES) {
       throw ApiError.badRequest(`An edit can use at most ${MAX_EDIT_IMAGES} pictures.`);
     }
@@ -529,8 +643,14 @@ export class ImagesService {
     const shape = last === undefined ? null : typeof last === 'string' ? this.store.get(last)! : last.info;
     const requestedSize =
       input.size === undefined ? undefined : normalizeImageSize(input.size.width, input.size.height);
-    const size = requestedSize ?? (shape === null ? { width: DEFAULT_SIDE, height: DEFAULT_SIDE } : editSize(shape));
+    const autoSize = input.size === undefined && input.autoSize === true;
+    const defaultSide = input.targetResolution ?? DEFAULT_SIDE;
     const task = sources.length === 0 ? 'create' : 'edit';
+    const size =
+      requestedSize ??
+      (shape === null
+        ? { width: defaultSide, height: defaultSide }
+        : editSize(shape, autoSize && input.targetResolution === 2048 ? 2048 : DEFAULT_SIDE));
     return {
       request: {
         task,
@@ -541,7 +661,10 @@ export class ImagesService {
         seed: input.seed ?? this.randomSeed(),
         width: size.width,
         height: size.height,
-        sendSize: input.size !== undefined || shape === null,
+        sendSize: input.size !== undefined || (shape === null && !autoSize),
+        autoSize,
+        ...(input.rewritePrompt !== undefined ? { rewritePrompt: input.rewritePrompt } : {}),
+        ...(input.targetResolution !== undefined ? { targetResolution: input.targetResolution } : {}),
       },
       sources,
       variationOf: null,
@@ -556,17 +679,22 @@ export class ImagesService {
       throw ApiError.badRequest(SOURCE_GONE);
     }
     const size = normalizeImageSize(image.width, image.height);
+    const hadRewrite = typeof image.rewrittenPrompt === 'string' && image.rewrittenPrompt !== '';
+    // Keep variations best-effort when the parent used rewriting (so removing or degrading
+    // optional PE weights never blocks a variation) and preserve opt-out when it did not.
     return {
       request: {
         task: image.sourceIds.length === 0 ? 'create' : 'edit',
         kind: 'variation',
         prompt: image.prompt,
         leaveOut: image.leaveOut,
-        speed: image.speed ?? 'fast',
+        speed: image.speed ?? 'fine',
         seed: this.randomSeed(),
         width: size.width,
         height: size.height,
         sendSize: true,
+        autoSize: false,
+        ...(hadRewrite ? {} : { rewritePrompt: false }),
       },
       sources: image.sourceIds,
       variationOf: { id: image.id, familyId: image.familyId },
@@ -662,6 +790,9 @@ export class ImagesService {
       seed: request.seed,
       width: request.width,
       height: request.height,
+      ...(request.autoSize ? { autoSize: true } : {}),
+      ...(request.rewritePrompt !== undefined ? { rewritePrompt: request.rewritePrompt } : {}),
+      ...(request.targetResolution !== undefined ? { targetResolution: request.targetResolution } : {}),
       sourceIds: request.sourceIds,
       parentId: request.parentId,
       familyId: request.familyId,
@@ -709,6 +840,9 @@ export class ImagesService {
           prompt: request.prompt,
           ...(request.leaveOut !== '' ? { negativePrompt: request.leaveOut } : {}),
           ...(request.sendSize ? { size: { width: request.width, height: request.height } } : {}),
+          ...(request.autoSize ? { autoSize: true } : {}),
+          ...(request.rewritePrompt !== undefined ? { rewritePrompt: request.rewritePrompt } : {}),
+          ...(request.targetResolution !== undefined ? { targetResolution: request.targetResolution } : {}),
           speed: request.speed,
           seed: request.seed,
           images,
@@ -723,6 +857,7 @@ export class ImagesService {
             parentId: request.parentId,
             kind: request.kind,
             prompt: request.prompt,
+            rewrittenPrompt: picture.rewrittenPrompt ?? null,
             leaveOut: request.leaveOut,
             width: picture.width,
             height: picture.height,
@@ -751,6 +886,9 @@ export class ImagesService {
       this.lineMoved();
       if (picture.timings !== null) {
         this.timings.add({ ...request, ...picture, sources: request.sourceIds.length }, picture.timings);
+        if (picture.timings.rewriteMs !== undefined) {
+          this.timings.addRewrite(request.task, picture.timings.rewriteMs);
+        }
         for (const { request: next, job: waiting } of this.runs) {
           waiting.estimateMs = this.estimate(next, waiting.totalSteps);
         }
@@ -773,12 +911,32 @@ export class ImagesService {
     const { job } = run;
     if (run.controller.signal.aborted) return;
     if (progress.type === 'status') {
+      if (progress.rewrittenPrompt !== undefined) {
+        job.rewrittenPrompt = progress.rewrittenPrompt;
+      }
       if (progress.status === 'encoding') {
         job.status = 'drawing';
         job.startedAt = this.now();
         job.stepStartedAt = null;
         job.step = 0;
         job.preview = null;
+        if (
+          progress.width !== undefined &&
+          progress.height !== undefined &&
+          Number.isSafeInteger(progress.width) &&
+          Number.isSafeInteger(progress.height) &&
+          progress.width >= 32 &&
+          progress.width <= MAX_SIDE &&
+          progress.height >= 32 &&
+          progress.height <= MAX_SIDE
+        ) {
+          job.width = progress.width;
+          job.height = progress.height;
+          job.estimateMs = this.estimate(
+            { ...run.request, width: progress.width, height: progress.height },
+            job.totalSteps,
+          );
+        }
       } else {
         job.status = progress.status;
       }
@@ -847,25 +1005,144 @@ export class ImagesService {
     return { ok: true };
   }
 
-  private partState(slug: string, part: CatalogPart, files: ImageFiles): ImagePart {
-    const paths = partRoles(part).map((role) => files[role]);
-    const folders = new Set(paths.map((path) => (path === undefined ? null : this.modelsFolderOf(path))));
-    const [folder] = folders;
+  private async partState(
+    slug: string,
+    part: CatalogPart,
+    effectiveFiles: ImageFiles,
+    allFiles: ImageFiles,
+  ): Promise<ImagePart> {
+    const roles = partRoles(part);
+    // Directory-backed safetensors PE-I2I checkpoints embed vision weights inside the directory
+    // and have no separate GGUF `promptRewriterEditProjector`, matching `hasPromptRewriter`.
+    const editRewriter = effectiveFiles.promptRewriterEdit;
+    const isDirectoryEditRewriter = editRewriter !== undefined && !editRewriter.toLowerCase().endsWith('.gguf');
+    const activeRoles = isDirectoryEditRewriter
+      ? roles.filter((role) => role !== 'promptRewriterEditProjector')
+      : roles;
+    const paths = activeRoles.map((role) => ({ role, path: effectiveFiles[role] }));
+    const folders = new Set(
+      paths.map(({ role, path }) => {
+        if (path === undefined) return null;
+        const isDirectoryRole =
+          (role === 'promptRewriterCreate' || role === 'promptRewriterEdit') && !path.toLowerCase().endsWith('.gguf');
+        return isDirectoryRole ? this.modelsFolderOfDir(path) : this.modelsFolderOf(path);
+      }),
+    );
+    const [rawFolder] = folders;
+    const folder = folders.size === 1 && rawFolder !== undefined ? rawFolder : null;
+    const present = paths.every(({ path }) => path !== undefined);
+    const deletable =
+      present && folder !== null
+        ? part.optional === true
+          ? !(await this.folderHasForeignImageAssets(folder, new Set(roles), allFiles))
+          : true
+        : false;
     return {
       slug,
       repo: part.hfRepo,
       label: part.label,
       sizeBytes: part.sizeBytes,
-      present: !paths.includes(undefined),
-      folder: folders.size === 1 && folder !== undefined ? folder : null,
+      present,
+      folder,
+      deletable,
       tasks: [...part.tasks],
+      optional: Boolean(part.optional),
     };
   }
 
-  /** The folder directly in the models folder that holds `path`; null for a file beside the folders. */
+  /**
+   * Whether `folder` under `modelsDir` holds any image asset belonging to a role outside `ownRoles`
+   * (including incomplete parts whose files were not all present). Fails closed on unexpected I/O errors.
+   */
+  private async folderHasForeignImageAssets(
+    folder: string,
+    ownRoles: ReadonlySet<ImageFileRole>,
+    allFiles: ImageFiles,
+  ): Promise<boolean> {
+    for (const [role, filePath] of Object.entries(allFiles) as [ImageFileRole, string | undefined][]) {
+      if (filePath === undefined || ownRoles.has(role)) continue;
+      if (this.modelsFolderOf(filePath) === folder || relative(this.modelsDir, filePath) === folder) {
+        return true;
+      }
+    }
+
+    const isForeignFile = (name: string, parentDirName: string): boolean => {
+      const lower = name.toLowerCase();
+      const role: ImageFileRole | undefined = isProjectorFilename(name)
+        ? lower.includes('pe-i2i')
+          ? 'promptRewriterEditProjector'
+          : 'visionProjector'
+        : imageFileRole(name);
+      if (role !== undefined && !ownRoles.has(role)) return true;
+      if (parentDirName === 'vae' && lower === 'diffusion_pytorch_model.safetensors' && !ownRoles.has('vae')) {
+        return true;
+      }
+      if (
+        (parentDirName === 'tokenizer' || parentDirName === 'processor') &&
+        (lower === 'tokenizer.json' || lower === 'vocab.json' || lower === 'merges.txt') &&
+        !ownRoles.has('tokenizer')
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const walk = async (dir: string, parentDirName: string, depth: number): Promise<boolean> => {
+      let entries;
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+        return true;
+      }
+      for (const entry of entries) {
+        if (entry.name.startsWith('.')) continue;
+        const fullPath = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (depth < MAX_FOLDER_SCAN_DEPTH && (await walk(fullPath, entry.name.toLowerCase(), depth + 1))) {
+            return true;
+          }
+          continue;
+        }
+        if (entry.isSymbolicLink()) {
+          try {
+            const info = await stat(fullPath);
+            if (info.isDirectory()) {
+              if (depth < MAX_FOLDER_SCAN_DEPTH && (await walk(fullPath, entry.name.toLowerCase(), depth + 1))) {
+                return true;
+              }
+            } else if (info.isFile() && isForeignFile(entry.name, parentDirName)) {
+              return true;
+            }
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+            if (code !== 'ENOENT' && code !== 'ENOTDIR') return true;
+          }
+          continue;
+        }
+        if (entry.isFile() && isForeignFile(entry.name, parentDirName)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    return walk(join(this.modelsDir, folder), folder.toLowerCase(), 0);
+  }
+
+  /** The folder directly in the models folder that holds file `path`; null for a file beside the folders. */
   private modelsFolderOf(path: string): string | null {
     const parts = relative(this.modelsDir, path).split(sep);
     return parts.length > 1 ? parts[0]! : null;
+  }
+
+  /** The folder directly in the models folder that holds directory `dirPath` (including `dirPath` itself). */
+  private modelsFolderOfDir(dirPath: string): string | null {
+    const rel = relative(this.modelsDir, dirPath);
+    if (rel === '' || rel === '.' || rel.startsWith('..')) return null;
+    const first = rel.split(sep)[0];
+    return first && first !== '.' && first !== '..' ? first : null;
   }
 
   private line(): { jobs: ImageJob[]; failures: ImageFailure[] } {

@@ -268,11 +268,12 @@ fn probe_message_start_byte<F>(
     full_text: &str,
     raw_messages: &[ChatMessage],
     sanitized_messages: &mut [ChatMessage],
+    inline_splits: &mut Option<InlineImageSplits>,
     target_idx: usize,
     render_sanitized: &F,
 ) -> Option<usize>
 where
-    F: Fn(&[ChatMessage]) -> std::result::Result<String, String>,
+    F: Fn(&[ChatMessage], Option<&InlineImageSplits>) -> std::result::Result<String, String>,
 {
     let raw_content = raw_messages.get(target_idx)?.content.as_str();
     let sanitized_content = sanitized_messages.get(target_idx)?.content.as_str();
@@ -280,9 +281,27 @@ where
 
     let slot = sanitized_messages.get_mut(target_idx)?;
     let original = std::mem::replace(&mut slot.content, sentinel.clone());
-    let shadow_res = render_sanitized(sanitized_messages);
+    let orig_images = slot.images.take();
+    let orig_audio = slot.audio.take();
+    let orig_inline_split = inline_splits
+        .as_mut()
+        .and_then(|s| s.splits.get_mut(target_idx))
+        .and_then(Option::take);
+    let shadow_splits = inline_splits
+        .as_ref()
+        .filter(|s| s.splits.iter().any(Option::is_some));
+    let shadow_res = render_sanitized(sanitized_messages, shadow_splits);
     if let Some(slot) = sanitized_messages.get_mut(target_idx) {
         slot.content = original;
+        slot.images = orig_images;
+        slot.audio = orig_audio;
+    }
+    if let Some(split) = orig_inline_split
+        && let Some(slot) = inline_splits
+            .as_mut()
+            .and_then(|s| s.splits.get_mut(target_idx))
+    {
+        *slot = Some(split);
     }
 
     let shadow = match shadow_res {
@@ -326,13 +345,14 @@ fn probe_message_byte_offset<F>(
     full_text: &str,
     raw_messages: &[ChatMessage],
     sanitized_messages: &mut [ChatMessage],
+    inline_splits: Option<&InlineImageSplits>,
     control_markers: &[&str],
     message_index: usize,
     byte_offset: usize,
     render_sanitized: &F,
 ) -> Option<usize>
 where
-    F: Fn(&[ChatMessage]) -> std::result::Result<String, String>,
+    F: Fn(&[ChatMessage], Option<&InlineImageSplits>) -> std::result::Result<String, String>,
 {
     let raw_content = raw_messages.get(message_index)?.content.as_str();
     if byte_offset == 0
@@ -367,7 +387,7 @@ where
 
     let slot = sanitized_messages.get_mut(message_index)?;
     let original = std::mem::replace(&mut slot.content, shadow_content);
-    let shadow_res = render_sanitized(sanitized_messages);
+    let shadow_res = render_sanitized(sanitized_messages, inline_splits);
     if let Some(slot) = sanitized_messages.get_mut(message_index) {
         slot.content = original;
     }
@@ -588,7 +608,7 @@ impl Qwen3Tokenizer {
         }
 
         let inputs = RenderInputs::from_config(config, preserve_thinking);
-        let (mut sanitized, sanitized_tools, inline_splits) =
+        let (mut sanitized, sanitized_tools, mut inline_splits) =
             Self::sanitize_for_render_with_placeholder(
                 messages,
                 config.tools.as_deref(),
@@ -610,7 +630,9 @@ impl Qwen3Tokenizer {
             .as_deref()
             .ok_or_else(|| Error::from_reason(MISSING_CHAT_TEMPLATE_ERROR))?;
 
-        let render_sanitized = |msgs: &[ChatMessage]| -> std::result::Result<String, String> {
+        let render_sanitized = |msgs: &[ChatMessage],
+                                splits: Option<&InlineImageSplits>|
+         -> std::result::Result<String, String> {
             Self::render_chat_template_jinja2_with_content_order_with_inline_splits(
                 chat_template,
                 msgs,
@@ -619,14 +641,17 @@ impl Qwen3Tokenizer {
                 inputs.enable_thinking,
                 &bos_str,
                 &eos_str,
-                MultimodalContentOrder::TextThenMedia,
+                config
+                    .multimodal_content_order
+                    .unwrap_or(MultimodalContentOrder::TextThenMedia),
                 None,
                 inputs.render_ctx.clone(),
-                inline_splits.as_ref(),
+                splits,
             )
         };
 
-        let full_text = render_sanitized(&sanitized).map_err(Error::from_reason)?;
+        let full_text =
+            render_sanitized(&sanitized, inline_splits.as_ref()).map_err(Error::from_reason)?;
         let history_salt = (preserve_thinking && add_generation_prompt)
             .then(|| crate::engine::params::cache_salt(config.cache_salt.as_deref()));
         let (tokens, offsets) =
@@ -646,7 +671,7 @@ impl Qwen3Tokenizer {
             None
         };
 
-        if messages.is_empty() || tokens.len() <= min_tokens || has_media(messages) {
+        if messages.is_empty() || tokens.len() <= min_tokens {
             return Ok((tokens, Vec::new(), parts));
         }
 
@@ -654,6 +679,11 @@ impl Qwen3Tokenizer {
             .iter()
             .position(|m| !is_system_or_developer(m))
             .unwrap_or(messages.len());
+        let has_any_media = has_media(messages);
+        if has_any_media && has_media(&messages[..first_non_sys]) {
+            return Ok((tokens, Vec::new(), parts));
+        }
+
         let leading_user_count = messages[first_non_sys..]
             .iter()
             .take_while(|m| is_plain_leading_user(m))
@@ -668,13 +698,19 @@ impl Qwen3Tokenizer {
         } else {
             None
         };
-        let bp2_target_idx = if leading_user_count >= 2 {
+        // Keep BP2 and intra-message hints disabled on media turns so only the
+        // pure-text leading system/tools preamble (`BP1`) is emitted.
+        let bp2_target_idx = if !has_any_media && leading_user_count >= 2 {
             Some(first_non_sys + leading_user_count - 1)
         } else {
             None
         };
 
-        let raw_hints = config.prefix_breakpoint_hints.as_deref().unwrap_or(&[]);
+        let raw_hints = if has_any_media {
+            &[][..]
+        } else {
+            config.prefix_breakpoint_hints.as_deref().unwrap_or(&[])
+        };
         let selected_hints = select_input_prefix_breakpoint_hints(raw_hints);
 
         if bp1_target_idx.is_none() && bp2_target_idx.is_none() && selected_hints.is_empty() {
@@ -690,6 +726,7 @@ impl Qwen3Tokenizer {
                 &full_text,
                 messages,
                 &mut sanitized,
+                &mut inline_splits,
                 target_idx,
                 &render_sanitized,
             )
@@ -702,6 +739,7 @@ impl Qwen3Tokenizer {
                 &full_text,
                 messages,
                 &mut sanitized,
+                &mut inline_splits,
                 target_idx,
                 &render_sanitized,
             )
@@ -716,6 +754,7 @@ impl Qwen3Tokenizer {
                 &full_text,
                 messages,
                 &mut sanitized,
+                inline_splits.as_ref(),
                 self.control_markers,
                 hint.message_index as usize,
                 hint.byte_offset as usize,

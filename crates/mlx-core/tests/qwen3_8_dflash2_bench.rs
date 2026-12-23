@@ -134,6 +134,8 @@ async fn qwen38_dflash2_perf() {
             cache_disk: None,
             persist_paged_cache: None,
             cache_dir: None,
+            mmproj_path: None,
+            disable_vision: None,
         }),
     )
     .await
@@ -813,6 +815,8 @@ async fn run_restore_case(case: RestoreCase) {
             cache_disk: None,
             persist_paged_cache: None,
             cache_dir: None,
+            mmproj_path: None,
+            disable_vision: None,
         }),
     )
     .await

@@ -18,6 +18,12 @@ nonisolated enum Theme {
   /// Chart lines, meters and the send button. A hue is for a state or a series only.
   static let accent = dynamic(0x353535, 0xBDBEBE)
   static let accentStrong = dynamic(0x1F1F1F, 0xE1E1E1)
+  /// Arc's `--control-*`: a switch that is on, the track, the thumb, and the fill of a slider.
+  static let controlOn = dynamic(0x1D1D1D, 0xE8E8E8)
+  static let controlTrack = dynamic(0xDCDCDC, 0x353535)
+  static let controlThumb = dynamic(0xFFFFFF, 0xF5F5F5)
+  static let controlThumbOn = dynamic(0xFFFFFF, 0x141414)
+  static let controlFill = dynamic(0x1D1D1D, 0x868686)
   /// The row of the place that is open.
   static let picked = foreground.opacity(0.08)
   static let success = dynamic(0x00774E, 0x55D69F)

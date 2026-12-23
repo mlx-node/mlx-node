@@ -24,6 +24,7 @@ public struct ImageRecord: Sendable, Equatable, Identifiable {
   public var parentId: String?
   public var kind: Kind
   public var prompt: String
+  public var rewrittenPrompt: String?
   public var size: ImageSize
   public var seed: Int?
   public var steps: Int?
@@ -42,6 +43,7 @@ public struct ImageRecord: Sendable, Equatable, Identifiable {
     parentId = json.parentId.string
     kind = json.kind.string.flatMap(Kind.init) ?? .create
     prompt = json.prompt.string ?? ""
+    rewrittenPrompt = json.rewrittenPrompt.string
     size = ImageSize(json)
     seed = json.seed.int
     steps = json.steps.int
@@ -55,15 +57,18 @@ public struct ImageRecord: Sendable, Equatable, Identifiable {
 
 /// A run that draws or waits. Its picture has its id.
 public struct ImageJob: Sendable, Equatable, Identifiable {
-  public enum Status: String, Sendable { case waiting, loading, drawing, finishing }
+  public enum Status: String, Sendable { case waiting, rewriting, loading, drawing, finishing }
 
   public var id: String
   public var task: ImageTask
   public var kind: ImageRecord.Kind
   public var status: Status
   public var prompt: String
+  public var rewrittenPrompt: String?
   public var speed: ImageSpeed
   public var size: ImageSize
+  /// True when the prompt rewriter is choosing the output aspect ratio (`size: "auto"`).
+  public var autoSize: Bool
   public var sourceIds: [String]
   public var parentId: String?
   public var familyId: String?
@@ -81,8 +86,10 @@ public struct ImageJob: Sendable, Equatable, Identifiable {
     kind = json.kind.string.flatMap(ImageRecord.Kind.init) ?? .create
     status = json.status.string.flatMap(Status.init) ?? .waiting
     prompt = json.prompt.string ?? ""
-    speed = json.speed.string.flatMap(ImageSpeed.init) ?? .fast
+    rewrittenPrompt = json.rewrittenPrompt.string
+    speed = json.speed.string.flatMap(ImageSpeed.init) ?? .fine
     size = ImageSize(json)
+    autoSize = json.autoSize.bool ?? false
     sourceIds = json.sourceIds.array.compactMap(\.string)
     parentId = json.parentId.string
     familyId = json.familyId.string
@@ -118,6 +125,12 @@ public struct ImagePart: Sendable, Equatable, Identifiable {
   public var label: String
   public var sizeBytes: Double
   public var isPresent: Bool
+  /// The folder that holds its files for `POST /api/images/delete-folders`, or nil when absent / not in one folder.
+  public var folder: String?
+  /// Whether this part can be deleted independently without erasing another part's files in the same folder.
+  public var isDeletable: Bool
+  /// True for optional enhancements (such as prompt rewriters) downloaded separately from core models.
+  public var optional: Bool
   public var tasks: [ImageTask]
   public var id: String { slug }
 
@@ -127,6 +140,9 @@ public struct ImagePart: Sendable, Equatable, Identifiable {
     label = json.label.string ?? slug
     sizeBytes = json.sizeBytes.double ?? 0
     isPresent = json.present.bool ?? false
+    folder = json.folder.string
+    isDeletable = json.deletable.bool ?? (isPresent && folder != nil)
+    optional = json.optional.bool ?? false
     tasks = json.tasks.array.compactMap { $0.string.flatMap(ImageTask.init) }
   }
 }
@@ -160,12 +176,15 @@ public struct ImageModel: Sendable, Equatable {
   public var isReady: Bool
   /// The engine holds it in memory.
   public var isLoaded: Bool
+  /// The optional prompt rewriter for this task is on the host's disk.
+  public var promptRewriterReady: Bool
   public var license: ImageModelLicense? { ImageModelLicense.forModel(name) }
 
   init(_ json: JSON) {
     name = json.name.string ?? ""
     isReady = json.ready.bool ?? false
     isLoaded = json.loaded.bool ?? false
+    promptRewriterReady = json.promptRewriterReady.bool ?? false
   }
 }
 
@@ -173,10 +192,13 @@ public struct ImageModel: Sendable, Equatable {
 public struct ImageTiming: Sendable, Equatable {
   public var fixedMs: Double
   public var msPerMegapixelStep: Double
+  /// Milliseconds the prompt rewriter took on the last rewritten run, when known.
+  public var rewriteMs: Double?
 
   init?(_ json: JSON) {
     guard let fixed = json.fixedMs.double, let step = json.msPerMegapixelStep.double else { return nil }
     (fixedMs, msPerMegapixelStep) = (fixed, step)
+    rewriteMs = json.rewriteMs.double
   }
 
   /// Milliseconds of a run. A source costs an edit about as much as a megapixel of its result.
@@ -256,10 +278,23 @@ public struct ImagesState: Sendable, Equatable {
     !create.isReady && !edit.isReady && jobs.isEmpty && failures.isEmpty && images.allSatisfy { $0.kind == .given }
   }
 
-  /// The parts that each model brings, in the order of `tasks`. A shared part counts for the first one alone.
+  /// Required parts that core picture models need to draw.
+  public var requiredParts: [ImagePart] { parts.filter { !$0.optional } }
+  /// Optional parts (such as prompt rewriters) downloaded separately.
+  public var optionalParts: [ImagePart] { parts.filter(\.optional) }
+
+  /// Whether `part`'s folder can be deleted without removing another part's files (including incomplete parts).
+  public func canDeletePart(_ part: ImagePart) -> Bool {
+    guard part.isPresent, part.isDeletable, let folder = part.folder else { return false }
+    return !parts.contains { $0.isPresent && $0.slug != part.slug && $0.folder == folder }
+  }
+
+  /// The required parts that each model brings, in the order of `tasks`. A shared part counts for the first one alone.
   public func parts(of tasks: [ImageTask]) -> [(task: ImageTask, parts: [ImagePart])] {
     var taken: Set<String> = []
-    return tasks.map { task in (task, parts.filter { $0.tasks.contains(task) && taken.insert($0.slug).inserted }) }
+    return tasks.map { task in
+      (task, requiredParts.filter { $0.tasks.contains(task) && taken.insert($0.slug).inserted })
+    }
   }
 }
 

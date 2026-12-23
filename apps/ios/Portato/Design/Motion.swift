@@ -1,9 +1,33 @@
+import PortatoKit
 import SwiftUI
 
 /// Every animation of the app. With Reduce Motion each one becomes a short crossfade.
 enum Motion {
   static let smooth = Animation.spring(duration: 0.4, bounce: 0)
   static let snappy = Animation.spring(duration: 0.26, bounce: 0.12)
+  /// The desktop's `spring.snappy`: a press, a switch thumb, a picked choice.
+  static let press = Animation.spring(duration: 0.26, bounce: 0)
+  /// The way of a switch thumb from end to end.
+  static let thumb = Animation.spring(duration: 0.3, bounce: 0)
+  /// The desktop's `spring.morph`: an indicator that slides, a chart that reshapes.
+  static let morph = Animation.spring(duration: 0.42, bounce: 0)
+  /// The desktop's `duration.instant` and `duration.fast`: a mark or a word that changes in place.
+  static let instant = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.12)
+  static let fast = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.16)
+  /// What a person opens comes into focus.
+  static let reveal = Animation.timingCurve(0.16, 1, 0.3, 1, duration: 0.24)
+  /// The desktop's `duration.standard`: a color or a word that takes its time.
+  static let standard = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.24)
+  /// The arc of a ring.
+  static let sweep = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.48)
+  /// The first draw of a small line.
+  static let trace = Animation.timingCurve(0.65, 0, 0.35, 1, duration: traceTime)
+  static let traceTime = 0.48
+  /// The map of a route: the dot that goes along a leg to the picked stop, and the ring around its place after it.
+  static let trip = Animation.timingCurve(0.65, 0, 0.35, 1, duration: 0.6)
+  static let ping = Animation.timingCurve(0.16, 1, 0.3, 1, duration: 0.9)
+  /// Between the parts that arrive together.
+  static let stagger = 0.035
   /// The sidebar. The desktop's spring (0.576 s here) is too slow under a finger.
   static let glide = Animation.spring(duration: glidePeriod, bounce: 0)
   private static let glidePeriod = 0.36
@@ -12,6 +36,11 @@ enum Motion {
     .interpolatingSpring(
       duration: glidePeriod, bounce: 0, initialVelocity: min(max(0, speed), 2 * .pi / glidePeriod))
   }
+  /// Code that moves from version to version, and how long Play rests on each one.
+  static let code = UiCodeTiming(
+    glide: 0.6, leave: 0.18, lift: 0.28, typing: 0.24, character: 0.012, shortest: 0.16, longest: 0.9, band: 0.16,
+    caret: 0.2, back: 1.6)
+  static let codeRest = 3.2
   static let exit = Animation.easeOut(duration: 0.18)
   static let reduced = Animation.easeOut(duration: 0.15)
 

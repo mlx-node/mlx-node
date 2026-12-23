@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 import { LINUX_CUDA_HEADER_MARKERS, LINUX_CUDA_INCLUDE_DIRS } from '../../core/linux-cuda-include.js';
 import { brokenAppImports } from './app-imports.js';
-import { APP_RUNTIME_DIRS, APP_RUNTIME_FILES } from './app-layout.js';
+import { APP_RUNTIME_DIRS, APP_RUNTIME_FILES, GENUI_ADDON_FILES } from './app-layout.js';
 import { checkPreloads, checkSpa, hasNonEmptyRegularFile, PayloadError } from './payload.js';
 
 export const LINUX_ADDON = 'mlx-core.linux-arm64-gnu.node';
@@ -18,6 +18,7 @@ const LINUX_ADDON_MIN_BYTES = 40 * 1024 * 1024;
 /** Bundle entries, kept packages and the Linux ARM64 native addons inside a staged Linux ARM64 app. */
 export const LINUX_APP_RUNTIME_FILES = [
   ...APP_RUNTIME_FILES,
+  `node_modules/@mlx-node/genui/${GENUI_ADDON_FILES.linux}`,
   'node_modules/@napi-rs/canvas-linux-arm64-gnu/skia.linux-arm64-gnu.node',
   'node_modules/@napi-rs/keyring-linux-arm64-gnu/keyring.linux-arm64-gnu.node',
 ] as const;

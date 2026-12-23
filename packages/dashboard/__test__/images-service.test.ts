@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -12,8 +12,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 import type { MainApiContext } from '../src/api/context.js';
 import { dispatchMain } from '../src/api/dispatch.js';
 import type { InferenceEndpoint } from '../src/chat/agent/endpoint.js';
-import { ImagesService, type ImagesServiceOptions, MAX_IMAGE_RUNS } from '../src/images/service.js';
+import { ImagesService, type ImagesServiceOptions, MAX_IMAGE_RUNS, partRoles } from '../src/images/service.js';
 import { ImageStore } from '../src/images/store.js';
+import { ImageTimings } from '../src/images/timings.js';
 import type { ImageRunInput, ImagesEvent, ImagesState } from '../src/images/types.js';
 import { createRemoteScopedRuntime, type PeerRuntime } from '../src/remote/scope.js';
 import { createRpcClient } from '../src/rpc/client.js';
@@ -32,7 +33,10 @@ interface Drawing {
   body: Record<string, unknown>;
   /** Settles when the host closes the connection. */
   closed: Promise<void>;
-  status(status: 'waiting' | 'loading' | 'encoding'): void;
+  status(
+    status: 'waiting' | 'loading' | 'rewriting' | 'encoding',
+    extra?: { width?: number; height?: number; revised_prompt?: string },
+  ): void;
   step(step: number, total: number, preview?: string): void;
   done(picture: Buffer, fields?: Record<string, unknown>): void;
   raw(text: string): void;
@@ -51,6 +55,8 @@ let drawn: ((drawing: Drawing) => void)[];
 let resident: string | null;
 let residentTasks: ('create' | 'edit')[] | undefined;
 let residentFailedProjector: string | undefined;
+let residentPromptRewriter: { model: string; task: 'create' | 'edit' } | null;
+let onUnload: (() => Promise<void>) | null;
 let trashed: string[];
 const services: ImagesService[] = [];
 
@@ -66,6 +72,8 @@ beforeEach(async () => {
   resident = null;
   residentTasks = undefined;
   residentFailedProjector = undefined;
+  residentPromptRewriter = null;
+  onUnload = null;
   trashed = [];
   server = createServer(onRequest);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -102,14 +110,25 @@ function onRequest(req: IncomingMessage, res: ServerResponse): void {
                 ...(residentTasks === undefined ? {} : { tasks: residentTasks }),
                 ...(residentFailedProjector === undefined ? {} : { failed_projector: residentFailedProjector }),
               },
+        ...(residentPromptRewriter === null ? {} : { prompt_rewriter: residentPromptRewriter }),
         running: false,
         waiting: 0,
       });
     }
     if (req.url === '/v1/images/unload') {
-      const unloaded = resident === null ? [] : [resident];
-      resident = null;
-      return json(200, { unloaded });
+      const finishUnload = (): void => {
+        const unloaded =
+          resident !== null ? [resident] : residentPromptRewriter !== null ? [residentPromptRewriter.model] : [];
+        resident = null;
+        residentPromptRewriter = null;
+        json(200, { unloaded });
+      };
+      if (onUnload !== null) {
+        void onUnload().then(finishUnload);
+      } else {
+        finishUnload();
+      }
+      return;
     }
     const send = (event: object): void => {
       if (!res.headersSent) res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -122,7 +141,7 @@ function onRequest(req: IncomingMessage, res: ServerResponse): void {
       apiKey: typeof apiKey === 'string' ? apiKey : undefined,
       body: JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>,
       closed: new Promise((resolve) => res.once('close', () => resolve())),
-      status: (status) => send({ type: 'image_generation.status', status }),
+      status: (status, extra) => send({ type: 'image_generation.status', status, ...extra }),
       step: (step, total, preview) =>
         send({
           type: 'image_generation.step',
@@ -418,6 +437,266 @@ describe('a run', () => {
     }
     expect(bodies.map((body) => body.negative_prompt)).toEqual([undefined, 'text', 'blur']);
     expect(bodies.map((body) => body.seed)).toEqual([1, 1, 1]);
+  });
+
+  it('forwards rewritePrompt, autoSize and targetResolution, tracks rewriting status, saves rewrittenPrompt, and preserves on retry and variation', async () => {
+    const seeds = [51, 52];
+    const service = open({ randomSeed: () => seeds.shift()! });
+    const { until } = follow(service);
+
+    // 1. Auto shape + prompt rewrite (autoSize: true, no size, targetResolution 2048) -> sends size: 'auto'
+    await service.run(
+      words({ prompt: 'a fox', speed: 'fine', autoSize: true, rewritePrompt: true, targetResolution: 2048 }),
+    );
+    const first = await nextDrawing();
+    expect(first.body).toMatchObject({
+      prompt: 'a fox',
+      speed: 'fine',
+      seed: 51,
+      size: 'auto',
+      rewrite_prompt: true,
+      target_resolution: 2048,
+    });
+
+    first.status('rewriting');
+    const rewriting = await until((event) => event.jobs[0]?.status === 'rewriting');
+    expect(rewriting.jobs[0]).toMatchObject({
+      status: 'rewriting',
+      startedAt: null,
+      autoSize: true,
+      rewritePrompt: true,
+      targetResolution: 2048,
+    });
+
+    // Fail once mid-stream to verify retry preserves size: 'auto', rewrite_prompt, and target_resolution.
+    first.raw('data: {"type":"error","error":{"code":"image_generation_failed","message":"transient"}}\n\n');
+    const failed = await until((event) => event.failures.length === 1);
+    await service.retry(failed.failures[0]!.id);
+    const retried = await nextDrawing();
+    expect(retried.body).toEqual(first.body);
+    retried.status('rewriting');
+    await until((event) => event.jobs[0]?.status === 'rewriting');
+    retried.status('encoding', {
+      width: 2752,
+      height: 1536,
+      revised_prompt: 'A detailed red fox standing in freshly fallen snow',
+    });
+    const encoded = await until((event) => event.jobs[0]?.status === 'drawing');
+    expect(encoded.jobs[0]).toMatchObject({
+      width: 2752,
+      height: 1536,
+      autoSize: true,
+      rewritePrompt: true,
+      targetResolution: 2048,
+      rewrittenPrompt: 'A detailed red fox standing in freshly fallen snow',
+    });
+    retried.done(png(2752, 1536), {
+      revised_prompt: 'A detailed red fox standing in freshly fallen snow',
+      timings: { load_ms: 30_000, rewrite_ms: 4200, encode_ms: 500, denoise_ms: 8000, decode_ms: 500 },
+    });
+
+    const done = await until((event) => idle(event) && event.images?.length === 1);
+    expect(done.timings?.create.fine?.rewriteMs).toBe(4200);
+    const saved = done.images![0]!;
+    expect(saved).toMatchObject({
+      prompt: 'a fox',
+      rewrittenPrompt: 'A detailed red fox standing in freshly fallen snow',
+      width: 2752,
+      height: 1536,
+      speed: 'fine',
+    });
+
+    // 2. Variation of a rewritten picture keeps rewriting best-effort (omits strict rewrite_prompt: true so removing PE weights never breaks variations) and keeps parent size.
+    await service.run(words({ variationOf: saved.id }));
+    const varied = await nextDrawing();
+    expect(varied.body).toMatchObject({
+      prompt: 'a fox',
+      speed: 'fine',
+      seed: 52,
+      size: '2752x1536',
+    });
+    expect(varied.body).not.toHaveProperty('rewrite_prompt');
+    varied.done(png(2752, 1536), { revised_prompt: 'A red fox variation in snow' });
+    const doneVar = await until((event) => idle(event) && event.images?.length === 2);
+    expect(doneVar.images![0]).toMatchObject({
+      kind: 'variation',
+      rewrittenPrompt: 'A red fox variation in snow',
+    });
+  });
+
+  it('forwards rewritePrompt: false explicitly, omits rewrite_prompt for best-effort autoSize, and only sends size: auto when autoSize is true', async () => {
+    const service = open({ randomSeed: () => 61 });
+    const { until } = follow(service);
+
+    // 1. Turning rewrite OFF sends rewrite_prompt: false and explicit default size for create.
+    await service.run(words({ prompt: 'a fox', speed: 'fine', rewritePrompt: false }));
+    const off = await nextDrawing();
+    expect(off.body).toMatchObject({
+      prompt: 'a fox',
+      speed: 'fine',
+      size: '1024x1024',
+      rewrite_prompt: false,
+    });
+    off.done(png(1024, 1024));
+    const saved = (await until((event) => idle(event) && event.images?.length === 1)).images![0]!;
+
+    // 2. Best-effort Auto shape (autoSize: true, rewritePrompt omitted) sends size: 'auto' + target_resolution and omits rewrite_prompt.
+    await service.run(words({ prompt: 'a fox in winter', speed: 'fine', autoSize: true, targetResolution: 2048 }));
+    const bestEffortAuto = await nextDrawing();
+    expect(bestEffortAuto.path).toBe('/v1/images/generations');
+    expect(bestEffortAuto.body).toMatchObject({
+      prompt: 'a fox in winter',
+      speed: 'fine',
+      size: 'auto',
+      target_resolution: 2048,
+    });
+    expect(bestEffortAuto.body).not.toHaveProperty('rewrite_prompt');
+    bestEffortAuto.done(png(2752, 1536));
+    await until((event) => idle(event) && event.images?.length === 2);
+
+    // 3. Edit "Same shape" with rewritePrompt: true omits size (must NOT send size: 'auto').
+    await service.run(
+      words({ prompt: 'add snow', sources: [{ imageId: saved.id }], speed: 'fine', rewritePrompt: true }),
+    );
+    const editSame = await nextDrawing();
+    expect(editSame.path).toBe('/v1/images/edits');
+    expect(editSame.body).toMatchObject({ prompt: 'add snow', rewrite_prompt: true });
+    expect(editSame.body).not.toHaveProperty('size');
+    editSame.done(png(1024, 1024));
+    await until((event) => idle(event) && event.images?.length === 3);
+
+    // 4. Edit "Auto shape" with autoSize: true sends size: 'auto' and target_resolution and uses a 2K placeholder.
+    await service.run(
+      words({
+        prompt: 'make it panoramic',
+        sources: [{ imageId: saved.id }],
+        speed: 'fine',
+        autoSize: true,
+        rewritePrompt: true,
+        targetResolution: 2048,
+      }),
+    );
+    expect((await service.state()).jobs[0]).toMatchObject({
+      width: 2048,
+      height: 2048,
+      autoSize: true,
+    });
+    const editAuto = await nextDrawing();
+    expect(editAuto.path).toBe('/v1/images/edits');
+    expect(editAuto.body).toMatchObject({
+      prompt: 'make it panoramic',
+      size: 'auto',
+      rewrite_prompt: true,
+      target_resolution: 2048,
+    });
+    editAuto.status('encoding', { width: 2752, height: 1536 });
+    const editEncoded = await until((event) => event.jobs[0]?.status === 'drawing');
+    expect(editEncoded.jobs[0]).toMatchObject({ width: 2752, height: 1536 });
+    editAuto.done(png(2752, 1536));
+    await until(idle);
+  });
+
+  it('recomputes job.estimateMs when encoding SSE reports live Auto dimensions', async () => {
+    const service = open();
+    // Establish baseline timing with a 1024x1024 fast run (8000ms denoise + 1000ms fixed = 9000ms).
+    await draw(service, words({ speed: 'fast' }));
+    const { until } = follow(service);
+    await service.run(words({ prompt: 'a wide landscape', speed: 'fast', autoSize: true, targetResolution: 1024 }));
+    const initial = (await service.state()).jobs[0]!;
+    expect(initial).toMatchObject({ width: 1024, height: 1024, estimateMs: 9000, autoSize: true });
+    const engine = await nextDrawing();
+    engine.status('rewriting');
+    await until((event) => event.jobs[0]?.status === 'rewriting');
+    engine.status('encoding', { width: 2048, height: 1024 });
+    const encoded = await until((event) => event.jobs[0]?.status === 'drawing');
+    // Double the pixels -> double the denoise time (1000 fixed + 16000 denoise = 17000ms).
+    expect(encoded.jobs[0]).toMatchObject({ width: 2048, height: 1024, estimateMs: 17000 });
+    engine.done(png(2048, 1024));
+    await until(idle);
+  });
+
+  it('tracks rolling rewriteMs in ImageTimings, persists it to timings.json, and loads legacy files without rewrite', async () => {
+    const timingsPath = join(root, 'timings.json');
+    const legacy = new ImageTimings();
+    legacy.add(
+      { task: 'create', speed: 'fine', steps: 40, width: 1024, height: 1024, sources: 0 },
+      {
+        encodeMs: 500,
+        denoiseMs: 8000,
+        decodeMs: 500,
+      },
+    );
+    // Legacy file with no `rewrite` key loads cleanly with null rewrite estimate.
+    await writeFile(
+      timingsPath,
+      JSON.stringify({ create: { fast: [], fine: [{ fixedMs: 1000, unitMs: 200 }] }, edit: { fast: [], fine: [] } }),
+    );
+    const loadedLegacy = new ImageTimings();
+    await loadedLegacy.load(timingsPath);
+    expect(loadedLegacy.estimateRewrite('create')).toBeNull();
+    expect(loadedLegacy.all().create.fine).toEqual({ fixedMs: 1000, msPerMegapixelStep: 200 });
+    expect(loadedLegacy.all().create.fine).not.toHaveProperty('rewriteMs');
+
+    // Rolling median of last 8 rewriteMs samples persists across reload.
+    for (const ms of [1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000]) {
+      loadedLegacy.addRewrite('create', ms);
+    }
+    // Last 8 are [2000..9000], median = (5000 + 6000) / 2 = 5500.
+    expect(loadedLegacy.estimateRewrite('create')).toBe(5500);
+    expect(loadedLegacy.estimateRewrite('edit')).toBeNull();
+    expect(loadedLegacy.all().create.fine?.rewriteMs).toBe(5500);
+
+    await writeFile(timingsPath, loadedLegacy.toJson());
+    const reloaded = new ImageTimings();
+    await reloaded.load(timingsPath);
+    expect(reloaded.estimateRewrite('create')).toBe(5500);
+    expect(reloaded.estimateRewrite('edit')).toBeNull();
+    expect(reloaded.all().create.fine?.rewriteMs).toBe(5500);
+
+    // End-to-end through ImagesService: rewrite_ms from completed event persists across restart.
+    const service = open();
+    const { until } = follow(service);
+    await service.run(words({ speed: 'fine' }));
+    (await nextDrawing()).done(png(1024, 1024), {
+      timings: { load_ms: 1000, rewrite_ms: 3200, encode_ms: 500, denoise_ms: 8000, decode_ms: 500 },
+    });
+    await until(idle);
+    await service.close();
+
+    const reopened = await open().state();
+    expect(reopened.timings.create.fine?.rewriteMs).toBe(3200);
+    expect(reopened.timings.edit.fine).toBeNull();
+  });
+
+  it('defaults variation speed to fine when the parent record has null speed', async () => {
+    const store = new ImageStore({ dir, moveToTrash: async () => {}, now: () => clock });
+    const parent = await store.add(
+      {
+        parentId: null,
+        kind: 'create',
+        prompt: 'A mountain lake',
+        leaveOut: '',
+        width: 1024,
+        height: 1024,
+        seed: 9,
+        steps: null,
+        speed: null,
+        model: 'Qwen-Image-2.1',
+        sourceIds: [],
+        elapsedMs: 1000,
+        mimeType: 'image/png',
+        title: 'A mountain lake',
+      },
+      png(1024, 1024),
+    );
+    const service = open({ randomSeed: () => 99 });
+    const { until } = follow(service);
+    await service.run(words({ variationOf: parent.id }));
+    const engine = await nextDrawing();
+    expect(engine.body).toMatchObject({ speed: 'fine', seed: 99, rewrite_prompt: false });
+    engine.done(png(1024, 1024), { steps: 40 });
+    const done = await until(idle);
+    expect(done.images![0]).toMatchObject({ kind: 'variation', speed: 'fine', rewrittenPrompt: null });
   });
 });
 
@@ -887,12 +1166,51 @@ describe('the state', () => {
       ready: true,
       loaded: true,
       missing: [],
+      promptRewriterReady: false,
     });
-    expect(state.models.edit).toMatchObject({ name: 'Qwen-Image-2.1', ready: true, loaded: true, missing: [] });
-    expect(state.parts.map((part) => [part.slug, part.present, part.folder])).toEqual([
-      ['qwen-image-2.1-gguf', true, 'qwen-image-2.1-gguf'],
-      ['qwen3-vl-8b-instruct-gguf', true, 'qwen3-vl-8b-instruct-gguf'],
-      ['qwen-image-2.1', true, 'qwen-image-2.1'],
+    expect(state.models.edit).toMatchObject({
+      name: 'Qwen-Image-2.1',
+      ready: true,
+      loaded: true,
+      missing: [],
+      promptRewriterReady: false,
+    });
+    expect(state.parts.map((part) => [part.slug, part.present, part.folder, part.optional])).toEqual([
+      ['qwen-image-2.1-gguf', true, 'qwen-image-2.1-gguf', false],
+      ['qwen3-vl-8b-instruct-gguf', true, 'qwen3-vl-8b-instruct-gguf', false],
+      ['qwen-image-2.1', true, 'qwen-image-2.1', false],
+      ['qwen-image-2.1-pe-t2i-gguf-q8_0', false, null, true],
+      ['qwen-image-2.1-pe-i2i-gguf-q8_0', false, null, true],
+    ]);
+
+    // Installing optional prompt rewriters turns promptRewriterReady on without affecting base readiness.
+    writeFiles(modelsDir, [
+      'qwen-image-2.1-pe-t2i-gguf-q8_0/Qwen-Image-2.1-PE-T2I-Q8_0.gguf',
+      'qwen-image-2.1-pe-t2i-gguf-q8_0/system_prompt.txt',
+      'qwen-image-2.1-pe-i2i-gguf-q8_0/Qwen-Image-2.1-PE-I2I-Q8_0.gguf',
+      'qwen-image-2.1-pe-i2i-gguf-q8_0/mmproj-Qwen-Image-2.1-PE-I2I-BF16.gguf',
+      'qwen-image-2.1-pe-i2i-gguf-q8_0/system_prompt.txt',
+    ]);
+    const withPe = await service.state();
+    expect(withPe.models.create.promptRewriterReady).toBe(true);
+    expect(withPe.models.edit.promptRewriterReady).toBe(true);
+    expect(withPe.parts.filter((part) => part.optional).map((part) => [part.slug, part.present, part.folder])).toEqual([
+      ['qwen-image-2.1-pe-t2i-gguf-q8_0', true, 'qwen-image-2.1-pe-t2i-gguf-q8_0'],
+      ['qwen-image-2.1-pe-i2i-gguf-q8_0', true, 'qwen-image-2.1-pe-i2i-gguf-q8_0'],
+    ]);
+
+    // Verify partRoles never confuses PE-I2I's mmproj with textEncoder's visionProjector.
+    expect(partRoles({ files: ['Qwen-Image-2.1-PE-T2I-Q8_0.gguf', 'system_prompt.txt'] })).toEqual([
+      'promptRewriterCreate',
+    ]);
+    expect(
+      partRoles({
+        files: ['Qwen-Image-2.1-PE-I2I-Q8_0.gguf', 'mmproj-Qwen-Image-2.1-PE-I2I-BF16.gguf', 'system_prompt.txt'],
+      }),
+    ).toEqual(['promptRewriterEdit', 'promptRewriterEditProjector']);
+    expect(partRoles({ files: ['Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf', 'mmproj-BF16.gguf'] })).toEqual([
+      'textEncoder',
+      'visionProjector',
     ]);
 
     // As a person puts them there by hand.
@@ -919,6 +1237,83 @@ describe('the state', () => {
     ]);
   });
 
+  it('marks optional part deletable: false (while preserving folder) whenever its folder holds any foreign image asset, even from an incomplete part', async () => {
+    rmSync(modelsDir, { recursive: true });
+    writeFiles(modelsDir, [
+      // Manually assembled folder holding BOTH PE-T2I and an incomplete Text encoder (no mmproj-BF16.gguf).
+      'shared-pe/Qwen-Image-2.1-PE-T2I-Q8_0.gguf',
+      'shared-pe/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf',
+      // Dedicated clean folder for PE-I2I remains deletable.
+      'clean-pe-i2i/Qwen-Image-2.1-PE-I2I-Q8_0.gguf',
+      'clean-pe-i2i/mmproj-Qwen-Image-2.1-PE-I2I-BF16.gguf',
+      'clean-pe-i2i/system_prompt.txt',
+    ]);
+    const service = open();
+    const state = await service.state();
+    const textEncoder = state.parts.find((part) => part.slug === 'qwen3-vl-8b-instruct-gguf');
+    const peCreate = state.parts.find((part) => part.slug === 'qwen-image-2.1-pe-t2i-gguf-q8_0');
+    const peEdit = state.parts.find((part) => part.slug === 'qwen-image-2.1-pe-i2i-gguf-q8_0');
+
+    expect(textEncoder).toMatchObject({ present: false, folder: null, deletable: false });
+    expect(peCreate).toMatchObject({ present: true, folder: 'shared-pe', deletable: false });
+    expect(peEdit).toMatchObject({ present: true, folder: 'clean-pe-i2i', deletable: true });
+
+    // Also verify non-discovered foreign assets (e.g. a lone vae weight without tokenizer) set deletable: false while preserving folder membership.
+    rmSync(modelsDir, { recursive: true });
+    writeFiles(modelsDir, [
+      'pe-with-vae/Qwen-Image-2.1-PE-T2I-Q8_0.gguf',
+      'pe-with-vae/vae/diffusion_pytorch_model.safetensors',
+      'pe-with-stray-mmproj/Qwen-Image-2.1-PE-I2I-Q8_0.gguf',
+      'pe-with-stray-mmproj/mmproj-Qwen-Image-2.1-PE-I2I-BF16.gguf',
+      'pe-with-stray-mmproj/mmproj-BF16.gguf',
+    ]);
+    const foreignState = await service.state();
+    expect(foreignState.parts.find((part) => part.slug === 'qwen-image-2.1-pe-t2i-gguf-q8_0')).toMatchObject({
+      present: true,
+      folder: 'pe-with-vae',
+      deletable: false,
+    });
+    expect(foreignState.parts.find((part) => part.slug === 'qwen-image-2.1-pe-i2i-gguf-q8_0')).toMatchObject({
+      present: true,
+      folder: 'pe-with-stray-mmproj',
+      deletable: false,
+    });
+
+    // Directory-backed official safetensors PE-T2I and PE-I2I checkpoints (no external mmproj GGUF)
+    // must report present, folder, and deletable cleanly in model state.
+    rmSync(modelsDir, { recursive: true });
+    writeFiles(modelsDir, [
+      'Qwen-Image-2.1-PE-T2I/model-00001.safetensors',
+      'Qwen-Image-2.1-PE-I2I/model-00001.safetensors',
+    ]);
+    writeFileSync(join(modelsDir, 'Qwen-Image-2.1-PE-T2I/config.json'), JSON.stringify({ model_type: 'qwen3_5' }));
+    writeFileSync(
+      join(modelsDir, 'Qwen-Image-2.1-PE-T2I/model.safetensors.index.json'),
+      JSON.stringify({ weight_map: { 'model.embed_tokens.weight': 'model-00001.safetensors' } }),
+    );
+    writeFileSync(
+      join(modelsDir, 'Qwen-Image-2.1-PE-I2I/config.json'),
+      JSON.stringify({ model_type: 'qwen3_5', vision_config: {} }),
+    );
+    writeFileSync(
+      join(modelsDir, 'Qwen-Image-2.1-PE-I2I/model.safetensors.index.json'),
+      JSON.stringify({ weight_map: { 'model.embed_tokens.weight': 'model-00001.safetensors' } }),
+    );
+    const safetensorsState = await service.state();
+    expect(safetensorsState.models.create.promptRewriterReady).toBe(true);
+    expect(safetensorsState.models.edit.promptRewriterReady).toBe(true);
+    expect(safetensorsState.parts.find((part) => part.slug === 'qwen-image-2.1-pe-t2i-gguf-q8_0')).toMatchObject({
+      present: true,
+      folder: 'Qwen-Image-2.1-PE-T2I',
+      deletable: true,
+    });
+    expect(safetensorsState.parts.find((part) => part.slug === 'qwen-image-2.1-pe-i2i-gguf-q8_0')).toMatchObject({
+      present: true,
+      folder: 'Qwen-Image-2.1-PE-I2I',
+      deletable: true,
+    });
+  });
+
   it('is there with no engine, and on a computer that cannot run the models', async () => {
     endpoint = null;
     const off = await open().state();
@@ -940,7 +1335,7 @@ describe('the state', () => {
     expect(winCpu).toMatchObject({ supported: false, parts: [] });
     expect((await open({ host: { ...MAC, arch: 'x64' } }).state()).supported).toBe(false);
 
-    // CUDA hosts with >= 16 GiB usable memory are supported and advertise all 3 Qwen-Image-2.1 parts.
+    // CUDA hosts with >= 16 GiB usable memory are supported and advertise all 5 Qwen-Image-2.1 parts (3 required + 2 optional PE).
     const winDiscrete = await open({
       host: {
         platform: 'win32',
@@ -954,6 +1349,8 @@ describe('the state', () => {
       'qwen-image-2.1-gguf',
       'qwen3-vl-8b-instruct-gguf',
       'qwen-image-2.1',
+      'qwen-image-2.1-pe-t2i-gguf-q8_0',
+      'qwen-image-2.1-pe-i2i-gguf-q8_0',
     ]);
 
     const linuxSpark = await open({
@@ -965,7 +1362,7 @@ describe('the state', () => {
       },
     }).state();
     expect(linuxSpark).toMatchObject({ supported: true, memoryGb: 128 });
-    expect(linuxSpark.parts).toHaveLength(3);
+    expect(linuxSpark.parts).toHaveLength(5);
 
     // Discrete CUDA below 16 GiB VRAM or unified CUDA below 16 GiB RAM stays unsupported.
     const smallDiscrete = await open({
@@ -995,7 +1392,7 @@ describe('the state', () => {
     });
     const asyncWinState = await asyncWin.state();
     expect(asyncWinState).toMatchObject({ supported: true, memoryGb: 24 });
-    expect(asyncWinState.parts).toHaveLength(3);
+    expect(asyncWinState.parts).toHaveLength(5);
 
     const asyncFailed = open({
       host: { platform: 'linux', arch: 'x64', memoryBytes: 64 * GIB },
@@ -1024,6 +1421,20 @@ describe('the state', () => {
     await expect(service.unload()).rejects.toMatchObject({ status: 409 });
     endpoint = null;
     await expect(service.unload()).rejects.toMatchObject({ status: 503 });
+  });
+
+  it('reports models as loaded when only a prompt rewriter is resident in the engine', async () => {
+    const service = open();
+    resident = null;
+    residentPromptRewriter = { model: 'Qwen-Image-2.1', task: 'create' };
+    const state = await service.state();
+    expect(state.models.create.loaded).toBe(true);
+    expect(state.models.edit.loaded).toBe(true);
+
+    expect(await service.unload()).toEqual({ unloaded: ['Qwen-Image-2.1'] });
+    const afterUnload = await service.state();
+    expect(afterUnload.models.create.loaded).toBe(false);
+    expect(afterUnload.models.edit.loaded).toBe(false);
   });
 });
 
@@ -1165,7 +1576,7 @@ describe('the routes and the stream', () => {
           supported: true,
           memoryGb: 24,
         });
-        expect((state as { ok: true; body: ImagesState }).body.parts).toHaveLength(3);
+        expect((state as { ok: true; body: ImagesState }).body.parts).toHaveLength(5);
       }
       const reveal = await runtime.call({ method: 'POST', path: '/api/images/reveal-folder' });
       expect(reveal).toMatchObject({ ok: false, status: 503, reason: 'no-reveal' });
@@ -1191,6 +1602,9 @@ describe('the routes and the stream', () => {
       { ...words(), size: '1024x1024' },
       { ...words(), seed: '1' },
       { ...words(), leaveOut: 1 },
+      { ...words(), autoSize: 'yes' },
+      { ...words(), rewritePrompt: 'yes' },
+      { ...words(), targetResolution: 512 },
       { ...words(), variationOf: 1 },
     ]) {
       expect(await call(context(service), 'POST', '/api/images/run', body)).toMatchObject({ ok: false, status: 400 });
@@ -1203,7 +1617,100 @@ describe('the routes and the stream', () => {
     });
   });
 
-  it('gives a Remote Control peer the page, but opens no Finder for it', async () => {
+  it('atomically unloads and deletes image folders, blocking concurrent runs and refusing busy or invalid requests', async () => {
+    writeFiles(modelsDir, [
+      'qwen-image-2.1-pe-t2i-gguf-q8_0/Qwen-Image-2.1-PE-T2I-Q8_0.gguf',
+      'qwen-image-2.1-pe-t2i-gguf-q8_0/system_prompt.txt',
+      'chat-model/config.json',
+      'chat-model/model.safetensors',
+    ]);
+    const service = open();
+    const call = (method: string, pathname: string, body?: unknown): Promise<unknown> =>
+      dispatchMain(context(service), { method, pathname, query: new URLSearchParams(), body });
+
+    // 1. Invalid shapes rejected with 400.
+    for (const body of [
+      null,
+      {},
+      { folders: [] },
+      { folders: 'qwen-image-2.1-pe-t2i-gguf-q8_0' },
+      { folders: [''] },
+      { folders: ['.'] },
+      { folders: ['..'] },
+      { folders: ['foo..bar'] },
+      { folders: ['a/b'] },
+      { folders: ['a\\b'] },
+      { folders: [123] },
+    ]) {
+      expect(await call('POST', '/api/images/delete-folders', body)).toMatchObject({ ok: false, status: 400 });
+    }
+
+    // 2. Non-image (chat) model folder refused with 400; missing folder refused with 404 (no partial delete).
+    expect(
+      await call('POST', '/api/images/delete-folders', { folders: ['qwen-image-2.1-pe-t2i-gguf-q8_0', 'chat-model'] }),
+    ).toMatchObject({ ok: false, status: 400 });
+    expect(
+      await call('POST', '/api/images/delete-folders', { folders: ['qwen-image-2.1-pe-t2i-gguf-q8_0', 'missing-dir'] }),
+    ).toMatchObject({ ok: false, status: 404 });
+    expect(existsSync(join(modelsDir, 'qwen-image-2.1-pe-t2i-gguf-q8_0'))).toBe(true);
+    expect(existsSync(join(modelsDir, 'chat-model'))).toBe(true);
+
+    // 3. Refused with 409 while a job is queued/drawing.
+    const { jobId } = await service.run(words());
+    await nextDrawing();
+    expect(
+      await call('POST', '/api/images/delete-folders', { folders: ['qwen-image-2.1-pe-t2i-gguf-q8_0'] }),
+    ).toMatchObject({ ok: false, status: 409 });
+    expect(existsSync(join(modelsDir, 'qwen-image-2.1-pe-t2i-gguf-q8_0'))).toBe(true);
+    await service.cancel(jobId);
+
+    // 4. While deletion is awaiting unload, new runs (POST /api/images/run) and concurrent deletes are rejected with 409.
+    resident = 'Qwen-Image-2.1';
+    let unloadStarted!: () => void;
+    let releaseUnload!: () => void;
+    const started = new Promise<void>((resolve) => {
+      unloadStarted = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      releaseUnload = resolve;
+    });
+    onUnload = async () => {
+      unloadStarted();
+      await gate;
+    };
+
+    const deleting = call('POST', '/api/images/delete-folders', { folders: ['qwen-image-2.1-pe-t2i-gguf-q8_0'] });
+    await started;
+    expect(await call('POST', '/api/images/run', words())).toMatchObject({ ok: false, status: 409 });
+    expect(
+      await call('POST', '/api/images/delete-folders', { folders: ['qwen-image-2.1-pe-t2i-gguf-q8_0'] }),
+    ).toMatchObject({ ok: false, status: 409 });
+    releaseUnload();
+
+    expect(await deleting).toMatchObject({
+      ok: true,
+      status: 200,
+      body: { deleted: ['qwen-image-2.1-pe-t2i-gguf-q8_0'] },
+    });
+    expect(resident).toBeNull();
+    expect(existsSync(join(modelsDir, 'qwen-image-2.1-pe-t2i-gguf-q8_0'))).toBe(false);
+
+    // 5. Works when engine is off (skips unload, deletes folder cleanly).
+    onUnload = null;
+    endpoint = null;
+    writeFiles(modelsDir, ['qwen-image-2.1-pe-i2i-gguf-q8_0/Qwen-Image-2.1-PE-I2I-Q8_0.gguf']);
+    expect(
+      await call('POST', '/api/images/delete-folders', { folders: ['qwen-image-2.1-pe-i2i-gguf-q8_0'] }),
+    ).toMatchObject({
+      ok: true,
+      status: 200,
+      body: { deleted: ['qwen-image-2.1-pe-i2i-gguf-q8_0'] },
+    });
+    expect(existsSync(join(modelsDir, 'qwen-image-2.1-pe-i2i-gguf-q8_0'))).toBe(false);
+  });
+
+  it('gives a Remote Control peer the page, allows delete-folders, but opens no Finder for it', async () => {
+    writeFiles(modelsDir, ['qwen-image-2.1-pe-t2i-gguf-q8_0/Qwen-Image-2.1-PE-T2I-Q8_0.gguf']);
     const service = open();
     const calls: string[] = [];
     const host = runtimeOf(context(service), service);
@@ -1213,10 +1720,17 @@ describe('the routes and the stream', () => {
     };
     const scoped = createRemoteScopedRuntime({ ...host, callPeer });
     expect(await scoped.call({ method: 'GET', path: '/api/images/state' })).toMatchObject({ ok: true });
+    expect(
+      await scoped.call({
+        method: 'POST',
+        path: '/api/images/delete-folders',
+        body: { folders: ['qwen-image-2.1-pe-t2i-gguf-q8_0'] },
+      }),
+    ).toMatchObject({ ok: true, body: { deleted: ['qwen-image-2.1-pe-t2i-gguf-q8_0'] } });
     for (const path of ['/api/images/x/reveal', '/api/images/reveal-folder']) {
       expect(await scoped.call({ method: 'POST', path })).toMatchObject({ ok: false, reason: 'no-reveal' });
     }
-    expect(calls).toEqual(['/api/images/state']);
+    expect(calls).toEqual(['/api/images/state', '/api/images/delete-folders']);
     const event = await new Promise<ImagesEvent>((resolve) => scoped.watchImages!(resolve));
     expect(event).toMatchObject({ jobs: [], images: [] });
   });

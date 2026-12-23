@@ -24,6 +24,17 @@ final class Dials<Link: Sendable>: Sendable {
   }
 }
 
+/// A value that a test changes while the code under test reads it.
+final class Bit: Sendable {
+  private let state: Mutex<Bool>
+  var value: Bool {
+    get { state.withLock { $0 } }
+    set { state.withLock { $0 = newValue } }
+  }
+
+  init(_ value: Bool) { state = Mutex(value) }
+}
+
 @Suite struct ControlChannelTests {
   private struct Bench {
     let clock = ManualClock()
@@ -31,19 +42,23 @@ final class Dials<Link: Sendable>: Sendable {
     let channel: ControlChannel
     let states = Recorder<LinkState>()
     let network: AsyncStream<Void>.Continuation
+    /// What the host's last ping said about views.
+    let bit: Bit
 
     init(
       _ links: [Result<FakeLink, LinkFailure>], path: LinkPath = .direct,
-      direct: Dials<FakeLink>? = nil
+      direct: Dials<FakeLink>? = nil, drawsUi: Bool = false
     ) async {
       let dials = Dials(links)
       let (changes, network) = AsyncStream<Void>.makeStream()
+      let bit = Bit(drawsUi)
       self.dials = dials
       self.network = network
+      self.bit = bit
       channel = ControlChannel(
         source: ControlChannel.Source(
           open: { () async throws(LinkFailure) in (try await dials.next(), path) },
-          openDirect: { try? await direct?.next() }),
+          openDirect: { try? await direct?.next() }, drawsUi: { bit.value }),
         clock: clock, networkChanges: { changes })
       _ = states.follow(await channel.states())
       await channel.start()
@@ -152,6 +167,36 @@ final class Dials<Link: Sendable>: Sendable {
 
     reading.cancel()
     #expect(try await second.message("unsubscribe").id == again.id)
+  }
+
+  @Test func asksForViewsOnlyFromAHostThatBuildsThem() async throws {
+    for drawsUi in [false, true] {
+      let link = FakeLink()
+      let bench = await Bench([.success(link)], drawsUi: drawsUi)
+      let conversation = Recorder<JSON>().follow(await bench.channel.stream(.conversation("c1")))
+      let host = Recorder<JSON>().follow(await bench.channel.stream(.host))
+      let opened = try await link.message("chat")
+      let other = try await link.message("chat", 1)
+      let (chat, all) = opened.scope == "conversation" ? (opened, other) : (other, opened)
+      #expect(chat.ui == (drawsUi ? 1 : nil) && all.scope == "host" && all.ui == nil)
+      conversation.cancel()
+      host.cancel()
+    }
+  }
+
+  /// The first ping can come before the host knows that it builds views: a later one says so.
+  @Test func asksForViewsWhenALaterPingSaysTheHostBuildsThem() async throws {
+    let link = FakeLink()
+    let bench = await Bench([.success(link)])
+    let conversation = Recorder<JSON>().follow(await bench.channel.stream(.conversation("c1")))
+    let first = try await link.message("chat")
+    #expect(first.ui == nil)
+    bench.bit.value = true
+    try await bench.clock.pass(ControlChannel.refreshEvery)
+    let gone = try await link.message("unsubscribe")
+    let again = try await link.message("chat", 1)
+    #expect(gone.id == first.id && again.ui == 1 && again.conversationId == "c1")
+    conversation.cancel()
   }
 
   @Test func leavesTheRelayForTheDirectWay() async throws {

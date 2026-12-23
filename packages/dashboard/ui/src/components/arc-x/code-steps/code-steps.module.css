@@ -1,0 +1,408 @@
+.root {
+  --code-line: 1.25rem;
+  --code-pad: var(--space-4);
+  container: code-steps / inline-size;
+  position: relative;
+  min-width: 0;
+  overflow: clip;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+.root[data-inset] {
+  border-radius: var(--radius-inset);
+}
+
+.header {
+  display: flex;
+  min-height: 2.75rem;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
+  padding: var(--space-1-5) var(--space-2) var(--space-1-5) var(--code-pad);
+  background: var(--surface-raised);
+}
+
+.file {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-2);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.file > svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.tools {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-0-5);
+}
+
+.counts {
+  display: inline-flex;
+  gap: var(--space-1-5);
+  margin-inline-end: var(--space-1-5);
+  font-family: var(--font-code);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.counts[data-hidden] {
+  opacity: 0;
+}
+
+.added {
+  color: var(--success);
+}
+
+.removed {
+  color: var(--danger);
+}
+
+.scroller {
+  --focus-outline-offset: -2px;
+  overflow: auto hidden;
+}
+
+.scroller[data-drags]:not([data-wide]) {
+  cursor: grab;
+  touch-action: pan-y;
+}
+
+.scroller[data-drags][data-dragging]:not([data-wide]),
+.scroller[data-drags][data-dragging]:not([data-wide]) .pane > code > span {
+  cursor: grabbing;
+}
+
+/* Every line is as high as the next one in any size of the type, so only the width of the words changes with it. */
+.plane,
+.probe {
+  font-family: var(--font-code);
+  font-variant-ligatures: none;
+  letter-spacing: 0;
+  line-height: var(--code-line);
+  text-spacing-trim: space-all;
+}
+
+.plane {
+  position: relative;
+  display: grid;
+  box-sizing: border-box;
+  min-width: 100%;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: var(--space-3-5);
+  padding: var(--space-3-5) var(--code-pad);
+  color: var(--code-variable);
+  font-size: var(--code-size, var(--text-code));
+}
+
+.numbers {
+  /* The code starts on a whole pixel: words on a layer of their own would snap to one. */
+  width: round(up, calc(var(--digits) * 1ch), 1px);
+  /* The block is as high as the text, which moves. */
+  height: 0;
+  color: var(--text-muted);
+  text-align: end;
+  user-select: none;
+}
+
+.number {
+  display: block;
+  height: var(--code-line);
+}
+
+.text {
+  position: relative;
+  min-width: 0;
+}
+
+.pane {
+  position: absolute;
+  top: 0;
+  left: 0;
+  margin: 0;
+  font: inherit;
+  letter-spacing: inherit;
+  pointer-events: none;
+  visibility: hidden;
+  white-space: pre;
+}
+
+.pane[data-shown] {
+  position: static;
+  min-height: var(--code-line);
+  pointer-events: auto;
+  visibility: visible;
+}
+
+/* Not ready to show: its color is prepared, its width does not count. */
+.pane[data-ahead]:not([data-shown]) {
+  max-width: 0;
+  max-height: 0;
+  overflow: clip;
+}
+
+.pane > code {
+  font: inherit;
+}
+
+.plainLine {
+  display: block;
+}
+
+/* A line is only as wide as its words: the free place beside it is no text. */
+.pane > code > span {
+  width: max-content;
+  cursor: text;
+}
+
+/* Chromium looks for the span under the pointer in time quadratic in the spans that have no box of their own. */
+.pane > code > span > span {
+  padding-block: 0.01px;
+}
+
+.layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transform-origin: 0 0;
+  user-select: none;
+}
+
+.group {
+  position: absolute;
+  inset: 0;
+}
+
+.group[data-moves] {
+  will-change: transform;
+}
+
+.piece {
+  position: absolute;
+  height: var(--code-line);
+  white-space: pre;
+}
+
+.caret {
+  position: absolute;
+  top: calc((var(--code-line) - 1rem) / 2);
+  left: 0;
+  width: 2px;
+  height: 1rem;
+  border-radius: 1px;
+  background: var(--accent);
+  opacity: 0;
+}
+
+.bands {
+  position: absolute;
+  inset: var(--space-3-5) 0 0;
+  pointer-events: none;
+}
+
+.band {
+  position: absolute;
+  top: calc(var(--line) * var(--code-line));
+  right: 0;
+  left: 0;
+  height: calc(var(--count) * var(--code-line));
+  background: color-mix(in oklab, var(--accent) 7%, transparent);
+}
+
+:root[data-theme='dark'] .band {
+  background: color-mix(in oklab, var(--accent) 11%, transparent);
+}
+
+/* Hidden, and with no size of its own in the page. */
+.probeBox {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+}
+
+.probe {
+  width: max-content;
+  margin: 0;
+  padding-inline-start: calc(var(--digits) * 1ch);
+  font-size: var(--text-code);
+  white-space: pre;
+}
+
+.footer {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3) var(--space-5);
+  border-top: 1px solid var(--border-subtle);
+  padding: var(--space-3) var(--space-2) var(--space-3) var(--code-pad);
+}
+
+.caption {
+  position: relative;
+  display: grid;
+  min-width: 0;
+  flex: 1;
+  overflow-y: clip;
+}
+
+.words {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-0-5);
+  grid-area: 1 / 1;
+  align-self: start;
+}
+
+.title {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.note {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+/* The arrows stand on the line of the title. */
+.controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  margin-block: calc((var(--control-height-sm) - 1lh) / -2);
+}
+
+.dots {
+  position: relative;
+  height: var(--control-height-sm);
+}
+
+.dot {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: grid;
+  height: 100%;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+  place-items: center;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.dot::before {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--border-strong);
+  content: '';
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+.pill {
+  position: absolute;
+  top: calc(50% - 3px);
+  left: 0;
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--accent) 24%, var(--border));
+  pointer-events: none;
+}
+
+.full,
+.fill {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.fill {
+  opacity: 0;
+  transform-origin: 0 50%;
+}
+
+.pill[data-playing] > .full {
+  opacity: 0;
+}
+
+.pill[data-playing]:not([data-moving]) > .fill {
+  opacity: 1;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .dot:hover::before {
+    background: var(--text-muted);
+  }
+}
+
+@container code-steps (max-width: 400px) {
+  .header,
+  .plane,
+  .footer {
+    --code-pad: var(--space-3);
+  }
+
+  .plane {
+    column-gap: var(--space-3);
+  }
+}
+
+@container code-steps (max-width: 520px) {
+  .footer {
+    flex-direction: column;
+    align-items: stretch;
+    padding: var(--space-3) var(--space-2);
+  }
+
+  /* In a column the flex basis would win over its height, which moves. */
+  .caption {
+    flex: none;
+    padding-inline: calc(var(--code-pad) - var(--space-2));
+  }
+
+  .controls {
+    justify-content: space-between;
+    margin-block: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .counts,
+  .dot::before,
+  .full,
+  .fill {
+    transition: none;
+  }
+}

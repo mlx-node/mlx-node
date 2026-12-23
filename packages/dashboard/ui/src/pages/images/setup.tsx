@@ -8,6 +8,7 @@ import {
   partsByModel,
   partsProgress,
   pausePartDownloads,
+  requiredParts,
   sizeOf,
   startPartDownloads,
   type PartDownloads,
@@ -67,13 +68,14 @@ export function Setup({ state, downloads }: { state: ImagesState; downloads: Par
   const [wanted, setWanted] = useKept(wantedCell);
   const [starting, setStarting] = useState(false);
   const unified = state.models.create.name === state.models.edit.name;
+  const required = requiredParts(state);
   const running = TASKS.filter((task) =>
     partsByModel(state, [task])[0]!.parts.some((part) => downloads.parts.get(part.slug)?.active === true),
   );
   const started = running.length > 0 || downloads.paused || downloads.error !== null;
   // After a reload the ticks are gone, and a model's own parts tell what was asked for.
   const asked = TASKS.filter((task) =>
-    state.parts.some(
+    required.some(
       (part) => part.tasks.length === 1 && part.tasks[0] === task && (part.present || downloads.parts.has(part.slug)),
     ),
   );
@@ -82,14 +84,14 @@ export function Setup({ state, downloads }: { state: ImagesState; downloads: Par
     : started && !starting && asked.length > 0
       ? asked
       : TASKS.filter((task) => wanted[task]);
-  const groups = unified ? [{ task: 'create' as ImageTask, parts: state.parts }] : partsByModel(state, chosen);
+  const groups = unified ? [{ task: 'create' as ImageTask, parts: required }] : partsByModel(state, chosen);
   const missing = groups.map(({ parts }) => parts.filter((part) => !part.present));
   const total = missing.reduce((sum, parts) => sum + sizeOf(parts), 0);
   const both = partsByModel(state, TASKS);
   const addsToCreate = sizeOf(both[1]!.parts.filter((part) => !part.present));
   const alone = (task: ImageTask): number =>
-    sizeOf(state.parts.filter((part) => part.tasks.includes(task) && !part.present));
-  const shared = sizeOf(state.parts.filter((part) => part.tasks.length > 1));
+    sizeOf(required.filter((part) => part.tasks.includes(task) && !part.present));
+  const shared = sizeOf(required.filter((part) => part.tasks.length > 1));
   const licenses = [
     ...new Map(
       (unified ? [state.models.create.name] : TASKS.map((task) => state.models[task].name))

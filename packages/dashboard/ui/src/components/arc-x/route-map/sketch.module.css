@@ -1,0 +1,347 @@
+.stage {
+  position: relative;
+  width: 100%;
+  max-width: 560px;
+  margin-inline: auto;
+  overflow: clip;
+}
+
+.map {
+  --ground: var(--surface-muted);
+  --water: color-mix(in oklab, var(--info) 16%, var(--surface));
+  --park: color-mix(in oklab, var(--success) 13%, var(--ground));
+  position: relative;
+  overflow: clip;
+  border-radius: var(--radius-panel);
+  background: radial-gradient(
+      circle at center,
+      color-mix(in oklab, var(--foreground) 13%, transparent) 0.75px,
+      transparent 1.25px
+    )
+    0 0 / 12px 12px var(--ground);
+  user-select: none;
+}
+
+/* Over the areas, so they end at the edge. */
+.map::after {
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--border);
+  border-radius: inherit;
+  content: '';
+  pointer-events: none;
+}
+
+:global(:root[data-theme='dark']) .map {
+  --water: color-mix(in oklab, var(--info) 20%, var(--ground));
+}
+
+.svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+/* No dots in the water; a park is land. */
+.area[data-kind='water'] {
+  fill: var(--water);
+}
+
+.area[data-kind='park'] {
+  fill: color-mix(in oklab, var(--success) 14%, transparent);
+}
+
+.line {
+  fill: none;
+  stroke: var(--text-muted);
+  stroke-linecap: round;
+  stroke-width: 2px;
+  transition: stroke var(--duration-standard) var(--ease-standard);
+}
+
+.line[data-lit] {
+  stroke: var(--accent);
+}
+
+.line[data-line='rail'] {
+  stroke-dasharray: 12 5;
+}
+
+.line[data-line='cable'] {
+  stroke-dasharray: 9 5 0 5;
+}
+
+.line[data-line='ship'] {
+  stroke-dasharray: 5 6;
+}
+
+.line[data-line='flight'] {
+  stroke-dasharray: 1.5 7;
+}
+
+.line[data-line='bike'] {
+  stroke-dasharray: 2.5 5;
+}
+
+.line[data-line='walk'] {
+  stroke-dasharray: 0 5;
+}
+
+/* The script moves these; a name or a mark with no room fades out where it is. */
+.spot,
+.place,
+.trip {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+
+.spot {
+  pointer-events: none;
+  transition: opacity var(--duration-standard) var(--ease-standard);
+}
+
+.spot[data-hidden] {
+  opacity: 0;
+}
+
+.fade {
+  display: block;
+}
+
+.name,
+.areaName,
+.sketch {
+  width: max-content;
+  max-width: 132px;
+  overflow: hidden;
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.name,
+.areaName {
+  display: block;
+  text-shadow:
+    0 0 2px var(--halo, var(--ground)),
+    0 0 4px var(--halo, var(--ground));
+}
+
+.name {
+  color: var(--text-secondary);
+  transition: color var(--duration-standard) var(--ease-standard);
+}
+
+.name[data-over='water'],
+.areaName[data-kind='water'] {
+  --halo: var(--water);
+}
+
+.name[data-over='park'],
+.areaName[data-kind='park'] {
+  --halo: var(--park);
+}
+
+.name[data-picked] {
+  color: var(--foreground);
+}
+
+.areaName {
+  color: color-mix(in oklab, var(--info) 70%, var(--text-muted));
+}
+
+.areaName[data-kind='park'] {
+  color: color-mix(in oklab, var(--success) 70%, var(--text-muted));
+}
+
+.mark {
+  box-sizing: border-box;
+  display: flex;
+  width: 20px;
+  min-height: 20px;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.3;
+  transition:
+    border-color var(--duration-standard) var(--ease-standard),
+    color var(--duration-standard) var(--ease-standard);
+}
+
+.mark[data-words] {
+  width: max-content;
+  padding-inline: var(--space-1-5) var(--space-2);
+}
+
+.mark[data-lit] {
+  border-color: var(--border-strong);
+  color: var(--foreground);
+}
+
+.mark > svg {
+  flex: none;
+}
+
+.mark:not([data-words]) > svg {
+  width: 12px;
+  height: 12px;
+}
+
+.leg {
+  max-width: 132px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trip {
+  width: 8px;
+  height: 8px;
+  margin: -4px 0 0 -4px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--ground);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.trip[data-on] {
+  opacity: 1;
+}
+
+.place {
+  display: grid;
+  width: 32px;
+  height: 32px;
+  margin: -16px 0 0 -16px;
+  border-radius: 50%;
+  place-items: center;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.pop {
+  position: relative;
+  display: grid;
+}
+
+.dot {
+  --edge: var(--text-muted);
+  box-sizing: border-box;
+  display: grid;
+  width: 22px;
+  height: 22px;
+  border: 1.5px solid var(--edge);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--foreground);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  line-height: 1;
+  place-items: center;
+  transition:
+    background-color var(--duration-standard) var(--ease-standard),
+    border-color var(--duration-standard) var(--ease-standard),
+    color var(--duration-standard) var(--ease-standard),
+    scale var(--duration-spring) var(--ease-spring);
+}
+
+.dot[data-tone='info'] {
+  --edge: var(--info);
+}
+
+.dot[data-tone='success'] {
+  --edge: var(--success);
+}
+
+.dot[data-tone='warning'] {
+  --edge: var(--warning);
+}
+
+.dot[data-tone='danger'] {
+  --edge: var(--danger);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .place:hover .dot {
+    border-color: var(--accent);
+  }
+}
+
+.place:active .dot {
+  scale: 0.9;
+  transition-duration: var(--duration-instant);
+}
+
+.dot[data-picked] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-foreground);
+}
+
+.ping {
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  box-sizing: border-box;
+  width: 22px;
+  height: 22px;
+  border: 1.5px solid var(--accent);
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+.sketch {
+  color: var(--text-muted);
+}
+
+.map > .sketch {
+  position: absolute;
+  pointer-events: none;
+}
+
+.sketch[data-corner^='bottom'] {
+  bottom: var(--space-2);
+}
+
+.sketch[data-corner^='top'] {
+  top: var(--space-2);
+}
+
+.sketch[data-corner$='end'] {
+  right: var(--space-2);
+}
+
+.sketch[data-corner$='start'] {
+  left: var(--space-2);
+}
+
+.probe {
+  position: absolute;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .line,
+  .spot,
+  .name,
+  .mark,
+  .dot {
+    transition-duration: var(--duration-instant);
+  }
+
+  .place:active .dot {
+    scale: none;
+  }
+}

@@ -43,7 +43,7 @@ struct ImagesView: View {
     .scrollDismissesKeyboard(.interactively)
     .background(Theme.background)
     .safeAreaBar(edge: .bottom, spacing: 0) {
-      if look == .gallery || look == .empty { ImageBar(session: session) }
+      if look == .gallery || look == .empty { ImageBar(session: session) { isModelsOpen = true } }
     }
     .linkBanner(session)
     .navigationTitle("Images")

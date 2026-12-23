@@ -4798,7 +4798,9 @@ impl Qwen3Tokenizer {
             Some(add_generation_prompt),
             config.tools.as_deref(),
             inputs.enable_thinking,
-            MultimodalContentOrder::TextThenMedia,
+            config
+                .multimodal_content_order
+                .unwrap_or(MultimodalContentOrder::TextThenMedia),
             None,
             inputs.render_ctx,
         )

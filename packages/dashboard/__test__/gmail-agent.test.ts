@@ -42,6 +42,7 @@ import { readToolInputText, webInputKeys } from '../src/chat/agent/tool-input.js
 import type { GmailSource } from '../src/chat/gmail-account/source.js';
 import { REDACTED } from '../src/chat/redact.js';
 import type { WebInteraction } from '../src/chat/types.js';
+import { UI_CHAT_PROMPT } from '../src/chat/ui/prompt.js';
 import { GMAIL as PAGE_GMAIL } from '../ui/src/lib/gmail-strings.js';
 import { fakeHost, noProviders, until, type FakeHost, type Json } from './helpers/chat-fake.js';
 
@@ -124,7 +125,7 @@ describe('session params', () => {
       ],
     });
     const meta = params._meta as { agentProfile: { promptBody: string } };
-    const base = chatPrompt({ help: 'H', web: 'W' }, 'A');
+    const base = `${chatPrompt({ help: 'H', web: 'W' }, 'A')}\n\n${UI_CHAT_PROMPT}`;
     const rules = gmailChatRules(['dana@example.com']);
     expect(meta.agentProfile.promptBody).toBe(`${base}\n\n${rules}`);
     for (const key of GMAIL_TOOL_KEYS) expect(rules).toContain(key);
@@ -158,7 +159,7 @@ describe('session params', () => {
     const params = chatSessionParams(chatInput);
     expect((params.mcpServers as unknown[]).length).toBe(1);
     expect((params._meta as { agentProfile: { promptBody: string } }).agentProfile.promptBody).toBe(
-      chatPrompt({ help: 'H', web: 'W' }, 'A'),
+      `${chatPrompt({ help: 'H', web: 'W' }, 'A')}\n\n${UI_CHAT_PROMPT}`,
     );
   });
 

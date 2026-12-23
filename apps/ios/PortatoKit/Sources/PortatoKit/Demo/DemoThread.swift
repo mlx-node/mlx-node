@@ -12,6 +12,8 @@ indirect enum DemoStep: Sendable {
   /// Waits for the person. `ifNot` takes the place of the steps that follow when the person says no.
   case ask(JSON, ifNot: [DemoStep])
   case answered(ifNot: [DemoStep])
+  /// An answer with views that the engine recorded, one event every `seconds`.
+  case replay(UiFixture.Name, seconds: Double = 0.12)
 }
 
 /// One tool call of a script.
@@ -60,6 +62,8 @@ struct DemoThread: Sendable {
   var seq = 1
   /// Fields of `sync` that no conversation of the demo has.
   var more: [String: JSON] = [:]
+  /// The views of the answers. The demo is a host that builds them, so every stream gets them.
+  var ui = UiTrees()
 
   init(_ id: String, _ mode: ChatMode, _ title: String, ago: Double = 0) {
     self.id = id
@@ -107,6 +111,7 @@ struct DemoThread: Sendable {
       "type": "sync", "seq": .number(Double(seq)), "conversation": conversation, "entries": .array(entries),
       "turns": [], "turn": turn, "interactions": .array(cards), "permissionMarks": .array(marks), "notices": [],
       "runs": [], "live": [:], "commands": [], "lastEnd": lastEnd, "queue": queueState, "rewindEnd": rewindEnd,
+      "ui": ui.snapshot,
     ]
     return .object(fields.merging(more) { $1 })
   }

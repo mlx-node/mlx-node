@@ -22,43 +22,72 @@ describe('work-settings.json', () => {
     expect(read({ version: 1, claudeCode: false, defaultPermissionMode: 'bypass' })).toEqual({
       claudeCode: false,
       defaultPermissionMode: 'bypass',
+      maxAnswerTokens: 65536,
     });
     expect(read({ version: 1, claudeCode: true, defaultPermissionMode: 'auto' })).toEqual({
       claudeCode: true,
       defaultPermissionMode: 'auto',
+      maxAnswerTokens: 65536,
     });
     for (const bad of [undefined, null, 'Bypass', 'yolo', 2, true, ['auto'], { mode: 'auto' }]) {
       expect([bad, read({ version: 1, claudeCode: false, defaultPermissionMode: bad })]).toEqual([
         bad,
-        { claudeCode: false, defaultPermissionMode: 'ask' },
+        { claudeCode: false, defaultPermissionMode: 'ask', maxAnswerTokens: 65536 },
       ]);
     }
     // The file of an older build: no default.
-    expect(read({ version: 1, claudeCode: false })).toEqual({ claudeCode: false, defaultPermissionMode: 'ask' });
+    expect(read({ version: 1, claudeCode: false })).toEqual({
+      claudeCode: false,
+      defaultPermissionMode: 'ask',
+      maxAnswerTokens: 65536,
+    });
     for (const body of [
       { version: 2, claudeCode: false, defaultPermissionMode: 'bypass' },
       { defaultPermissionMode: 'bypass' },
     ]) {
-      expect(read(body)).toEqual({ claudeCode: true, defaultPermissionMode: 'ask' });
+      expect(read(body)).toEqual({ claudeCode: true, defaultPermissionMode: 'ask', maxAnswerTokens: 65536 });
     }
-    expect(parseWorkSettings('{')).toEqual({ claudeCode: true, defaultPermissionMode: 'ask' });
+    expect(parseWorkSettings('{')).toEqual({ claudeCode: true, defaultPermissionMode: 'ask', maxAnswerTokens: 65536 });
   });
 
-  it('writes version 1 with both fields, 0600, and reads it back', async () => {
+  it('reads a stored maxAnswerTokens; a missing or out-of-range value is the default', () => {
+    const read = (body: unknown): number => parseWorkSettings(JSON.stringify(body)).maxAnswerTokens;
+    expect(read({ version: 1, claudeCode: true, maxAnswerTokens: 32768 })).toBe(32768);
+    expect(read({ version: 1, claudeCode: true, maxAnswerTokens: 1024 })).toBe(1024);
+    expect(read({ version: 1, claudeCode: true, maxAnswerTokens: 131072 })).toBe(131072);
+    for (const bad of [undefined, null, '32768', 0, -5, 1023, 131073, 1.5, true, [32768]]) {
+      expect(read({ version: 1, claudeCode: true, maxAnswerTokens: bad })).toBe(65536);
+    }
+  });
+
+  it('writes version 1 with every field, 0600, and reads it back', async () => {
     const root = mkdtempSync(join(tmpdir(), 'mlx-work-settings-'));
     try {
       const path = join(root, 'chat', 'work-settings.json');
-      expect(readWorkSettingsSync(path)).toEqual({ claudeCode: true, defaultPermissionMode: 'ask' });
-      await writeWorkSettings(path, { claudeCode: false, defaultPermissionMode: 'auto' });
+      expect(readWorkSettingsSync(path)).toEqual({
+        claudeCode: true,
+        defaultPermissionMode: 'ask',
+        maxAnswerTokens: 65536,
+      });
+      await writeWorkSettings(path, { claudeCode: false, defaultPermissionMode: 'auto', maxAnswerTokens: 32768 });
       expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({
         version: 1,
         claudeCode: false,
         defaultPermissionMode: 'auto',
+        maxAnswerTokens: 32768,
       });
       expect(statSync(path).mode & 0o777).toBe(0o600);
-      expect(readWorkSettingsSync(path)).toEqual({ claudeCode: false, defaultPermissionMode: 'auto' });
+      expect(readWorkSettingsSync(path)).toEqual({
+        claudeCode: false,
+        defaultPermissionMode: 'auto',
+        maxAnswerTokens: 32768,
+      });
       writeFileSync(path, 'not json');
-      expect(readWorkSettingsSync(path)).toEqual({ claudeCode: true, defaultPermissionMode: 'ask' });
+      expect(readWorkSettingsSync(path)).toEqual({
+        claudeCode: true,
+        defaultPermissionMode: 'ask',
+        maxAnswerTokens: 65536,
+      });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -92,6 +121,25 @@ describe('PUT /api/chat/work/settings body', () => {
       { defaultPermissionMode: 'auto', mode: 'work' },
       [],
       null,
+    ]) {
+      expect(() => workSettingsInput(body)).toThrow();
+    }
+  });
+
+  it('takes maxAnswerTokens on its own, within bounds', () => {
+    expect(workSettingsInput({ maxAnswerTokens: 32768 })).toEqual({ maxAnswerTokens: 32768 });
+    expect(workSettingsInput({ maxAnswerTokens: 1024 })).toEqual({ maxAnswerTokens: 1024 });
+    expect(workSettingsInput({ maxAnswerTokens: 131072 })).toEqual({ maxAnswerTokens: 131072 });
+    for (const body of [
+      { maxAnswerTokens: 0 },
+      { maxAnswerTokens: 1023 },
+      { maxAnswerTokens: 131073 },
+      { maxAnswerTokens: 1.5 },
+      { maxAnswerTokens: '32768' },
+      { maxAnswerTokens: null },
+      { claudeCode: false, maxAnswerTokens: 32768 },
+      { defaultPermissionMode: 'ask', maxAnswerTokens: 32768 },
+      { maxAnswerTokens: 32768, up: true },
     ]) {
       expect(() => workSettingsInput(body)).toThrow();
     }

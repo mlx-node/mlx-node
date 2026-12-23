@@ -17,8 +17,8 @@ import type { ConversationEvent } from '../../lib/chat-types';
 const stores = new Map<string, ConversationStore>();
 const arrivals = new Map<string, number>();
 const EMPTY: ConversationSnapshot = { state: null, gone: null };
-/** The state an `ops` event moves. */
-const TRANSCRIPT: ReadonlySet<string> = new Set(['seq', 'entries', 'turns', 'contextUsed']);
+/** The state an `ops` event moves (its `ui` ops too). */
+const TRANSCRIPT: ReadonlySet<string> = new Set(['seq', 'entries', 'turns', 'contextUsed', 'ui']);
 
 /** Whether `next` differs from `prev` in the transcript alone. */
 function transcriptOnly(prev: ConversationSnapshot, next: ConversationSnapshot): boolean {

@@ -250,9 +250,14 @@ impl Qwen3_5MoeModel {
         &self,
         prompt_tokens: Uint32Array,
         messages: Vec<ChatMessage>,
+        image_max_pixels: Option<u32>,
     ) -> Result<u32> {
+        let image_processor = match (self.image_processor.as_ref(), image_max_pixels) {
+            (Some(proc), Some(cap)) if cap > 0 => Some(Arc::new(proc.with_max_pixels(Some(cap)))),
+            (proc, _) => proc.cloned(),
+        };
         expanded_prompt_token_count(
-            self.image_processor.clone(),
+            image_processor,
             self.spatial_merge_size,
             prompt_tokens,
             messages,
@@ -275,6 +280,7 @@ impl Qwen3_5MoeModel {
         let progress = crate::engine::load_progress::begin(&path);
         let options = options.unwrap_or_default();
         let disk = options.disk_tier("Qwen3.5 MoE")?;
+        let disable_vision = options.vision_disabled("Qwen3.5 MoE")?;
         let draft_model_path = options.draft_model_path;
         let kv_format = options
             .kv_format
@@ -297,12 +303,15 @@ impl Qwen3_5MoeModel {
             "Qwen3.5 MoE",
             options.decode_share,
         )?;
-        let source = crate::engine::checkpoint_source::CheckpointSource::resolve(
-            std::path::Path::new(&path),
-            crate::utils::gguf::NativeGgufFamily::Qwen35Moe,
-        )
-        .await?;
-        let loaded = persistence::load_with_source(
+        let source =
+            crate::engine::checkpoint_source::CheckpointSource::resolve_with_vision_options(
+                std::path::Path::new(&path),
+                crate::utils::gguf::NativeGgufFamily::Qwen35Moe,
+                None,
+                disable_vision,
+            )
+            .await?;
+        let loaded = persistence::load_with_source_options(
             &source,
             draft_model_path,
             kv_format,
@@ -312,6 +321,7 @@ impl Qwen3_5MoeModel {
             decode_share,
             disk,
             progress.cell(),
+            disable_vision,
         )
         .await;
         if loaded.is_err() {

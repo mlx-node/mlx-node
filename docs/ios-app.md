@@ -130,9 +130,25 @@ Sidebar (drag right, or the menu button)     Page
 | "+" and `/` in the message box            | Photo, video (Work), file, folder (Work), web search, Gmail, plan, the host's commands       |
 | Below the box of a new Work conversation  | The folder, or no folder, and the git branch of the folder                                   |
 | Long press on a row in the sidebar        | Rename, Delete                                                                               |
+| Long press on a page in the sidebar       | Remove from this iPhone                                                                      |
+| Long press on a view in an answer         | Open as a page, and the menu of the answer                                                   |
 | The permission sheet                      | The "never allow" rules                                                                      |
 | An email draft                            | Edit, Send, Discard                                                                          |
+| Settings                                  | Max output tokens of the open computer, for Chat and Work                                    |
+| Web search ("+" menu or Settings)         | The search provider, Firecrawl on or off, a new API key for Exa, DeepSeek, Brave, Firecrawl  |
 
+- Max output tokens is the computer's own setting (`GET` and `PUT /api/chat/work/settings`, `maxAnswerTokens`), so the
+  desktop app shows the same number. The menu has five numbers, and the computer's own one when it is another. A computer
+  that answers without the number has an older Portato, and the row says so.
+- Web search is the computer's own setting (`GET /api/providers`, `PUT /api/providers/selection`), on one page
+  (`Settings/WebSearchPage.swift`) that the "+" sheet and Settings both open. A new key goes in the body of
+  `PUT /api/providers/:id/key` over the pinned TLS link. The computer checks it with the provider before it keeps it,
+  and a rejected key is not saved. A key that the provider could not check, or one of an account with no credit, is
+  still saved over the old key, as on the desktop. A provider row with no key opens the key form, and a saved key then
+  picks that provider in the same check. While a key is checked the page takes no other change, also after the sheet
+  closes and opens again (`HostSession.keyChecks`). A lost answer keeps the provider in its check for 20 s, the longest
+  a save takes on the host, and the list loads again after it. Remove and Check stay on the computer. A key linked from 1Password has no form: the host refuses to change
+  it from a phone.
 - An action that the host would refuse now stays visible, is off, and says why. The rules are in
   `History/HistoryRules.swift`.
 - The app keeps Send of an email for 5 seconds with an Undo. Nothing goes to the host before that. When the card leaves
@@ -355,7 +371,7 @@ Run the package tests in the simulator too after a change in `Remote/`. Network.
 does not keep `requiredLocalEndpoint`, and a listener with `acceptLocalOnly` refuses every connection.
 
 ```bash
-(cd apps/ios/PortatoKit && xcodebuild test -scheme PortatoKit \
+(cd apps/ios/PortatoKit && xcodebuild test -scheme PortatoKit-Package \
   -destination 'platform=iOS Simulator,name=iPhone 18 Pro' -derivedDataPath ../build)
 ```
 
@@ -439,7 +455,9 @@ iOS Simulator reaches it at `127.0.0.1`. Useful flags: `--scope inference` (a ph
 `--relay` and `--relay-only`. While it runs, it takes commands such as `off`, `control`, `devices`, `forget` and `drop` to try a lost link.
 
 Some words in a prompt start a scripted scene: `run`, `edit`, `plan`, `question`, `mcp`, `slow`, `long`, `diff`,
-`background`, `agentview`, `twoagents`, `picture`, `leftpad`, `/goal <text>`. `packages/dashboard/scripts/dev-dashboard.ts` lists them all.
+`background`, `agentview`, `twoagents`, `picture`, `leftpad`, `genui`, `genui-broken`, `/goal <text>`.
+`packages/dashboard/scripts/dev-dashboard.ts` lists them all. `genui` and `genui-broken` also work in the demo, where
+they play an answer with views that the engine recorded.
 The host has no Gmail, so only `-demoScreen chat-mail` shows the email draft.
 
 The live tests pair with such a host by themselves:
@@ -486,5 +504,12 @@ The pictures of this host are fake, and `MLX_DEV_IMAGES` picks what the Images p
 
 Debug builds also have fixed screens without any host: start the app with `-demo`, and with `-demoScreen <name>` for one
 screen, such as `work-queue`, `chat-code`, `images-setup` or `pair-codes` (`Portato/Debug/Demo.swift`). `work-upload` has one
-finished upload and one that runs, and `chat-upload` has a video that only Work can open. They look like a real paired
-computer. They are not the demo that people open with "Try the demo".
+finished upload and one that runs, and `chat-upload` has a video that only Work can open. `chat-ui` shows answers with
+views, settled; `chat-ui-live` plays one while it streams; `chat-ui-broken` has views that did not draw. `sidebar-offline` opens the
+sidebar with kept pages while the computer does not answer. They look like
+a real paired computer. They are not the demo that people open with "Try the demo".
+
+The views come from the engine's recordings in `crates/mlx-genui/fixtures`. After they change, run
+`oxnode packages/dashboard/scripts/dev/ui-fixtures.ts`: it writes the event lists of
+`PortatoKit/Sources/PortatoKit/Demo/Fixtures/ui-*.json`, and `packages/dashboard/__test__/genui-fixtures.test.ts`
+fails while the two differ.

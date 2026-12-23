@@ -18,7 +18,31 @@ struct SettingsView: View {
     NavigationStack {
       ScrollView {
         VStack(alignment: .leading, spacing: 24) {
-          if session.isDemo { demo } else { computers }
+          if session.isDemo { demo } else { device }
+          section("Answers") {
+            OutputLimitRow(session: session)
+          } note: {
+            Text(
+              "The most one reply on \(session.host.name) can use in Chat and Work, with every model. Thinking can use more on top. A reply that is running keeps the old limit."
+            )
+          }
+          section("Web search") {
+            NavigationLink {
+              WebSearchPage(session: session)
+            } label: {
+              HStack(spacing: 12) {
+                Text("Search with")
+                Spacer(minLength: 0)
+                Text(session.state?.web?.picked.map(WebWords.name) ?? "Off").foregroundStyle(Theme.secondary)
+                Image(systemName: "chevron.right").font(.ui(.footnote, .medium)).foregroundStyle(Theme.tertiary)
+              }
+              .settingsRow()
+            }
+            .buttonStyle(.row)
+          } note: {
+            Text("The search provider and the API keys of Chat and Work on \(session.host.name).")
+          }
+          if !session.isDemo { computers }
           section("About") {
             LabeledContent("Version", value: version).settingsRow()
             if let url = URL(string: "https://portato.si") {
@@ -51,15 +75,17 @@ struct SettingsView: View {
           if portato.session?.id != session.id { dismiss() }
         }
         Button("Cancel", role: .cancel) {}
-      } message: { _ in
-        Text("This device loses access until you pair again.")
+      } message: { host in
+        let hasPages = portato.pages.pages.contains { $0.hostId == host.id }
+        let more = hasPages ? " The pages that you kept from it are removed." : ""
+        Text("This device loses access until you pair again.\(more)")
       }
     }
     .foregroundStyle(Theme.foreground)
     .tint(Theme.foreground)
   }
 
-  @ViewBuilder private var computers: some View {
+  @ViewBuilder private var device: some View {
     section("This device") {
       DeviceNameRow(vault: portato.vault)
     } note: {
@@ -72,6 +98,9 @@ struct SettingsView: View {
         "Your computer encrypts each notification for this \(UIDevice.current.model). Portato's push service and Apple cannot read it."
       )
     }
+  }
+
+  private var computers: some View {
     section("Paired computers") {
       ForEach(hosts) { host in
         if host.id != hosts.first?.id { Divider().overlay(Theme.border) }

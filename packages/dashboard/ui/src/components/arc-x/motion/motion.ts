@@ -28,6 +28,8 @@ export const motionX = {
     rise: 4,
     step: motionTokens.stagger.item,
     maxSteps: 8,
+    /** From the start of the last part until it is in. */
+    over: 1,
   },
   page: {
     out: {
@@ -49,6 +51,8 @@ export const motionX = {
   flashHold: 0.43,
   /** Seconds a success face stays before its surface returns to rest. 0 under useStaticMotion(). */
   successHold: 0.9,
+  /** Seconds the check beside a control of a generated view stays after it sent a message. */
+  sentHold: 1.2,
   /** Ticker drift, px per second. */
   drift: 32,
   /** Seconds the pointer rests on an item before its hover panel opens. Equals --duration-hold. */
@@ -65,6 +69,39 @@ export const motionX = {
   },
   /** x positions both paths are resampled to before a line reshape. */
   morphSamples: 48,
+  /** Code that moves from one version to the next. The iPhone app has the same numbers. */
+  codeSteps: {
+    /** Words that stay, the line numbers and the height of the block. */
+    glide: { duration: 0.6, ease: motionTokens.ease.inOut },
+    /** A word that goes fades and rises by `lift` of a line. */
+    leave: { duration: motionTokens.duration.exit, ease: motionTokens.ease.standard, lift: 0.28 },
+    /** New words: they start `after` the glide began, `each` character takes its time, all of them `least` to `most`. */
+    type: { after: motionTokens.duration.standard, each: 0.012, least: 0.16, most: 0.9 },
+    band: motionTokens.duration.fast,
+    /** The caret after the last character. */
+    caretOut: 0.2,
+    /** Play rests this long on each step. */
+    rest: 3.2,
+    /** The dots and the pill that slides over them. */
+    pill: motionTokens.spring.morph,
+    /** The share of a move a drag must reach to keep it, or its speed in px per ms once it is past `start`. */
+    drag: { keep: 0.36, flick: 0.45, start: 0.04 },
+  },
+  /** The map of a route. The iPhone app has the same numbers. */
+  route: {
+    /** Places, lines, names and the height of the map go to a new scale. */
+    glide: motionTokens.spring.smooth,
+    /** A line draws from its start to its end; then its place pops in from this size. */
+    leg: { duration: motionTokens.duration.considered, ease: motionTokens.ease.inOut },
+    from: 0.7,
+    /** The dot that goes along the line to the stop somebody picked, and the ring around its place when it is there. */
+    trip: { duration: 0.6, ease: motionTokens.ease.inOut },
+    ping: { duration: 0.9, ease: motionTokens.ease.enter, opacity: 0.9, scale: 1.9 },
+    /** The words of the card. */
+    swap: { in: motionTokens.duration.standard, out: motionTokens.duration.fast, blur: motionTokens.blur.subtle },
+  },
+  /** The pull of a reel's spring, which has no overshoot: after a flick or a drag, and for a key. */
+  reel: { land: 260, key: 300 },
   /** The canvas springs of the activity terrain. A 3D chart and its camera keep the longer chart timings. */
   terrain: {
     rise: { type: 'spring', visualDuration: 0.7, bounce: 0 },
@@ -81,8 +118,13 @@ export const motionX = {
   },
 } as const;
 
+export interface SpringPreset {
+  readonly visualDuration: number;
+  readonly bounce: number;
+}
+
 /** Motion's mapping of a spring's duration and bounce to its constants, so a canvas spring matches the DOM ones. */
-export function springCoefficients(spring: { readonly visualDuration: number; readonly bounce: number }): {
+export function springCoefficients(spring: SpringPreset): {
   k: number;
   c: number;
 } {

@@ -5,7 +5,10 @@ struct PortatoButtonStyle: ButtonStyle {
   enum Kind { case primary, secondary, dangerFill, plain }
   var kind: Kind = .primary
   var isWide = true
+  /// The desktop's press: smaller under the finger instead of lighter.
+  var scales = false
   @Environment(\.isEnabled) private var isEnabled
+  @Environment(\.accessibilityReduceMotion) private var reduce
 
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
@@ -22,8 +25,9 @@ struct PortatoButtonStyle: ButtonStyle {
         }
       }
       .contentShape(.rect(cornerRadius: Theme.controlRadius, style: .continuous))
-      .opacity(configuration.isPressed ? 0.75 : 1)
-      .motion(Motion.snappy, value: configuration.isPressed)
+      .scaleEffect(scales && !reduce && configuration.isPressed ? 0.97 : 1)
+      .opacity(configuration.isPressed && (!scales || reduce) ? 0.75 : 1)
+      .motion(scales ? Motion.press : Motion.snappy, value: configuration.isPressed)
   }
 
   private var text: Color {
@@ -48,8 +52,10 @@ struct PortatoButtonStyle: ButtonStyle {
 }
 
 extension ButtonStyle where Self == PortatoButtonStyle {
-  static func portato(_ kind: PortatoButtonStyle.Kind = .primary, wide: Bool = true) -> PortatoButtonStyle {
-    PortatoButtonStyle(kind: kind, isWide: wide)
+  static func portato(_ kind: PortatoButtonStyle.Kind = .primary, wide: Bool = true, scales: Bool = false)
+    -> PortatoButtonStyle
+  {
+    PortatoButtonStyle(kind: kind, isWide: wide, scales: scales)
   }
 }
 
@@ -62,6 +68,22 @@ struct RowButtonStyle: ButtonStyle {
 
 extension ButtonStyle where Self == RowButtonStyle {
   static var row: RowButtonStyle { RowButtonStyle() }
+}
+
+/// A card or a row that gets smaller under the finger, as the desktop's choices do.
+struct PressButtonStyle: ButtonStyle {
+  @Environment(\.accessibilityReduceMotion) private var reduce
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .scaleEffect(!reduce && configuration.isPressed ? 0.97 : 1)
+      .opacity(reduce && configuration.isPressed ? 0.6 : 1)
+      .motion(Motion.press, value: configuration.isPressed)
+  }
+}
+
+extension ButtonStyle where Self == PressButtonStyle {
+  static var press: PressButtonStyle { PressButtonStyle() }
 }
 
 /// A mark alone, with a touch area around it.
@@ -126,9 +148,15 @@ struct ChoiceRow: View {
   var tag: String?
   var isMulti = false
   let isPicked: Bool
+  /// It gets smaller under the finger.
+  var presses = false
   let pick: () -> Void
 
   var body: some View {
+    if presses { button.buttonStyle(.press) } else { button.buttonStyle(.plain) }
+  }
+
+  private var button: some View {
     Button(action: pick) {
       HStack(alignment: .firstTextBaseline, spacing: 12) {
         Image(systemName: symbol)
@@ -150,7 +178,6 @@ struct ChoiceRow: View {
       .frame(minHeight: 44)
       .contentShape(.rect)
     }
-    .buttonStyle(.plain)
     .accessibilityAddTraits(isPicked ? .isSelected : [])
   }
 

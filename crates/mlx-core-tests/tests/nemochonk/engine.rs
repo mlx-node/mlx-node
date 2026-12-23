@@ -6715,7 +6715,7 @@ async fn test_32_block_weighted_prefill_pass_estimator_and_scheduler_config() {
     );
     let opts = no_disk_opts();
     let mut inner = NemoChonkInner::load_from_dir(&ckpt.0, Some(&opts)).expect("load inner");
-    assert_eq!(inner.measured_prefill_pass_ms(), 90);
+    assert_eq!(inner.measured_prefill_pass_ms(), 55);
     let cut = inner.measured_prefill_cut().expect("measured_prefill_cut");
     assert!((cut.decode_share - 0.45).abs() < 1e-12);
     assert!((inner.measured_decode_share_per_extra_lane() - 0.20).abs() < 1e-12);
@@ -7769,7 +7769,9 @@ async fn test_37_default_int8_kv_format_and_bf16_ssd_namespace_isolation() {
     let _serial = ForceSerialGuard::set(None);
 
     // 1. `default_nemochonk_kv_format()` and `resolve_kv_format(...)` unit checks.
-    let expected_default = if mlx_core::accelerator::host_has_metal() {
+    let expected_default = if mlx_core::accelerator::host_has_metal()
+        || mlx_core::kernels::nemochonk::cuda_kernels_available()
+    {
         KvFormat::Int8
     } else {
         KvFormat::Bf16
@@ -7815,11 +7817,32 @@ async fn test_37_default_int8_kv_format_and_bf16_ssd_namespace_isolation() {
         resolve_kv_format(Some("  Int8  ")).expect("trimmed Int8"),
         KvFormat::Int8
     );
-    let err = resolve_kv_format(Some("fp8")).expect_err("fp8 must be rejected");
+    if mlx_core::kernels::nemochonk::cuda_kernels_available() {
+        assert_eq!(
+            resolve_kv_format(Some("fp8")).expect("fp8 on CUDA"),
+            KvFormat::Fp8
+        );
+        assert_eq!(
+            resolve_kv_format(Some("FP8")).expect("FP8 on CUDA"),
+            KvFormat::Fp8
+        );
+        assert_eq!(
+            resolve_kv_format(Some("  Fp8  ")).expect("trimmed Fp8 on CUDA"),
+            KvFormat::Fp8
+        );
+    } else {
+        let err_fp8 = resolve_kv_format(Some("fp8")).expect_err("fp8 requires CUDA");
+        assert!(
+            err_fp8.reason.contains("CUDA"),
+            "unexpected error for fp8 off CUDA: {}",
+            err_fp8.reason
+        );
+    }
+    let err_fp4 = resolve_kv_format(Some("fp4")).expect_err("fp4 must be rejected");
     assert!(
-        err.reason.contains("unsupported kvFormat"),
-        "unexpected error for fp8: {}",
-        err.reason
+        err_fp4.reason.contains("unsupported kvFormat"),
+        "unexpected error for fp4: {}",
+        err_fp4.reason
     );
     let err_nvfp4 = resolve_kv_format(Some("nvfp4")).expect_err("nvfp4 must be rejected");
     assert!(
@@ -8034,6 +8057,88 @@ async fn test_37_default_int8_kv_format_and_bf16_ssd_namespace_isolation() {
         assert_eq!(stats.corruptions, 0.0);
         let _ = model.close_cache(now_ms() + 10_000.0).await;
         model.dispose().await.expect("dispose bf16 cold restart");
+    }
+
+    // 2e. On CUDA, explicit `fp8` load on the exact same `cache_dir` gets a third distinct
+    //     namespace (distinct from both `int8` and `bf16`), zero collisions, and clean cold restart.
+    if mlx_core::kernels::nemochonk::cuda_kernels_available() {
+        let (ns_fp8, fp8_r1) = {
+            let model = NemoChonkModel::load(
+                ckpt.0.to_string_lossy().into_owned(),
+                Some(ssd_opts(Some("fp8"))),
+            )
+            .await
+            .expect("load fp8 instance 1");
+            assert_eq!(model.context_limits().expect("fp8 limits").kv_format, "fp8");
+            assert_eq!(model.state_tier_mode(), "persistent");
+            let ns = model.state_tier_namespace().expect("fp8 SSD namespace");
+            assert_ne!(
+                ns, ns_int8,
+                "fp8 and int8 loads must use distinct SSD namespaces in a shared cache_dir"
+            );
+            assert_ne!(
+                ns, ns_bf16,
+                "fp8 and bf16 loads must use distinct SSD namespaces in a shared cache_dir"
+            );
+
+            let r1 = model
+                .chat_session_start(
+                    clone_msgs(&prompt_turn1),
+                    Some(greedy_cfg(16, false, Some("fp8_1"))),
+                )
+                .await
+                .expect("fp8 instance 1 turn 1");
+            assert_eq!(
+                r1.cached_tokens, 0,
+                "fresh fp8 load must not hit int8/bf16 SSD entries"
+            );
+            assert_eq!(
+                model.cold_cache_stats().corruptions,
+                0.0,
+                "fp8 load sharing cache_dir must see 0 corruptions"
+            );
+            assert!(
+                model
+                    .close_cache(now_ms() + 30_000.0)
+                    .await
+                    .expect("close fp8 cache"),
+                "expected fp8 close_cache to flush waiting states"
+            );
+            model.dispose().await.expect("dispose fp8 instance 1");
+            (ns, r1)
+        };
+
+        let model = NemoChonkModel::load(
+            ckpt.0.to_string_lossy().into_owned(),
+            Some(ssd_opts(Some("fp8"))),
+        )
+        .await
+        .expect("load fp8 cold restart");
+        assert_eq!(
+            model.state_tier_namespace().as_deref(),
+            Some(ns_fp8.as_str())
+        );
+        let r2 = model
+            .chat_session_start(
+                clone_msgs(&prompt_turn1),
+                Some(greedy_cfg(16, false, Some("fp8_2"))),
+            )
+            .await
+            .expect("fp8 cold restart turn 1");
+        assert!(
+            r2.cached_tokens >= 64,
+            "expected fp8 cold SSD restore cached_tokens >= 64, got {}",
+            r2.cached_tokens
+        );
+        assert_eq!(
+            r2.raw_text, fp8_r1.raw_text,
+            "fp8 cold SSD restart diverged from initial fp8 run"
+        );
+        let stats = model.cold_cache_stats();
+        assert!(stats.hits > 0.0);
+        assert_eq!(stats.corruptions, 0.0);
+        let _ = model.close_cache(now_ms() + 10_000.0).await;
+        model.dispose().await.expect("dispose fp8 cold restart");
     }
 }
 

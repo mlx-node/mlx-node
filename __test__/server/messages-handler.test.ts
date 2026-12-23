@@ -8249,25 +8249,112 @@ describe('handleCreateMessage output limits, thinking budget and call text', () 
       expect(got.stopReason).toBe('stop_sequence');
     });
 
-    // The native parser strips a `<tool_call>` block it cannot read without
-    // listing it. Mutation: keep the unlisted blocks in the rebuild → red (the
-    // nameless block goes after the prose and the text after the stop leaks).
-    const unknown = '<tool_call>???</tool_call>';
-
-    it.each([false, true])('an unlisted block after a stop in the nameless block (stream=%s)', async (stream) => {
-      const raw = `BEFORE ${block} AFTER ${unknown} TAIL`;
-      const got = await answer(raw, 'BEFORE  AFTER  TAIL', [nameless], stream, ['STOP']);
-      expect(got.text).toBe('BEFORE <tool_call>\n<function=>\n<parameter=q>\nx');
-      expect(got.stopReason).toBe('stop_sequence');
+    // The native text has no closing tags beside a call. Mutation: keep them in
+    // the rebuild → red (the block goes after AFTER).
+    it.each([false, true])('closing tags beside the block (stream=%s)', async (stream) => {
+      const raw = `BEFORE </parameter>\n${block}\n</tool_call> AFTER`;
+      const got = await answer(raw, 'BEFORE  AFTER', [nameless], stream);
+      expect(got.text).toBe(`BEFORE ${block} AFTER`);
+      expect(got.stopReason).toBe('end_turn');
+      const cut = await answer(raw, 'BEFORE  AFTER', [nameless], stream, ['STOP']);
+      expect(cut.text).toBe('BEFORE <tool_call>\n<function=>\n<parameter=q>\nx');
+      expect(cut.stopReason).toBe('stop_sequence');
     });
+  });
+});
 
-    it.each([false, true])('an unlisted block after a stop in the prose (stream=%s)', async (stream) => {
-      const plain = block.replace('xSTOPy', 'xy');
-      const raw = `BEFORE ${plain} MID STOP AFTER ${unknown}`;
-      const got = await answer(raw, 'BEFORE  MID STOP AFTER', [{ ...nameless, rawContent: plain }], stream, ['STOP']);
-      expect(got.text).toBe(`BEFORE ${plain} MID `);
-      expect(got.stopReason).toBe('stop_sequence');
-    });
+// Raw answers of real sessions with the text and the calls the native chat
+// finalizer gives for them. Mutations: release a run of closing tags as it
+// arrives → red (first case); drop a run before other text → red (second case,
+// sent twice); read the answer from `publicRawText` → red (third).
+describe('handleCreateMessage tool markup in the answer', () => {
+  const block = (pattern: string): string =>
+    `<tool_call>\n<function=grep>\n<parameter=pattern>\n${pattern}\n</parameter>\n</function>\n</tool_call>`;
+  const call = (pattern: string): ToolCallResult =>
+    ({
+      id: `call_${pattern}`,
+      name: 'grep',
+      arguments: { pattern },
+      status: 'ok',
+      rawContent: block(pattern),
+    }) as unknown as ToolCallResult;
+  const sample =
+    'It wrote:\n```\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n```\nThat is all.';
+
+  it.each(
+    [
+      {
+        name: 'closing tags no call owns, then two calls',
+        raw: `</parameter>\n</tool_call>\n${block('a')}\n${block('b')}`,
+        native: { text: '', toolCalls: [call('a'), call('b')], finishReason: 'tool_calls' },
+        content: [
+          { type: 'tool_use', name: 'grep', input: { pattern: 'a' } },
+          { type: 'tool_use', name: 'grep', input: { pattern: 'b' } },
+        ],
+        stopReason: 'tool_use',
+      },
+      {
+        name: 'a sample of the format in a fence',
+        raw: sample,
+        native: { text: sample, toolCalls: [], finishReason: 'stop' },
+        content: [{ type: 'text', text: sample }],
+        stopReason: 'end_turn',
+      },
+      {
+        name: 'a call cut by max_tokens',
+        raw: 'Now I write the page:<tool_call>\n<function=write>\n<parameter=content>\n<!DOCTYPE html>\n<p>cut',
+        native: { text: 'Now I write the page:', toolCalls: [], finishReason: 'length' },
+        content: [{ type: 'text', text: 'Now I write the page:' }],
+        stopReason: 'max_tokens',
+      },
+    ].flatMap((row) => [
+      { ...row, stream: false },
+      { ...row, stream: true },
+    ]),
+  )('$name (stream=$stream)', async ({ raw, native, content, stopReason, stream }) => {
+    const result = makeChatResult({ ...native, rawText: raw, publicRawText: raw });
+    const registry = new ModelRegistry();
+    registry.register(
+      'test-model',
+      stream
+        ? createMockStreamModel([
+            ...Array.from(raw, (text) => ({ done: false, text, isReasoning: false })),
+            { ...result, done: true, thinking: null },
+          ])
+        : createMockModel(result),
+    );
+    const { res, getBody } = createMockRes();
+    await handleCreateMessage(
+      res,
+      {
+        model: 'test-model',
+        messages: [{ role: 'user', content: 'go' }],
+        max_tokens: 64,
+        tools: [{ name: 'grep', input_schema: { type: 'object', properties: {} } }],
+        stream,
+      },
+      registry,
+    );
+
+    if (!stream) {
+      const parsed = JSON.parse(getBody());
+      expect(parsed.content).toMatchObject(content);
+      expect(parsed.content).toHaveLength(content.length);
+      expect(parsed.stop_reason).toBe(stopReason);
+      return;
+    }
+    const blocks: Array<Record<string, unknown>> = [];
+    let streamedStop: unknown;
+    for (const { event, data } of parseSSE(getBody())) {
+      const delta = data.delta as { type?: string; text?: string; partial_json?: string; stop_reason?: string };
+      if (event === 'content_block_start') blocks.push({ ...(data.content_block as Record<string, unknown>) });
+      if (delta?.type === 'text_delta') blocks.at(-1)!.text = `${blocks.at(-1)!.text as string}${delta.text}`;
+      if (delta?.type === 'input_json_delta') blocks.at(-1)!.input = JSON.parse(delta.partial_json!);
+      if (event === 'message_delta') streamedStop = delta.stop_reason;
+    }
+    expect(blocks).toMatchObject(content);
+    expect(blocks).toHaveLength(content.length);
+    expect(streamedStop).toBe(stopReason);
   });
 });
 

@@ -289,6 +289,11 @@ pub(crate) fn resolve_kv_format_with_nvfp4(
             nvfp4_unsupported_reason()
         )));
     }
+    if format == KvFormat::Fp8 {
+        return Err(napi::Error::from_reason(format!(
+            "{label}: fp8 kv_format is not supported for this model"
+        )));
+    }
     Ok(format)
 }
 
@@ -472,6 +477,9 @@ pub struct KvLayout {
     /// `KV_PAGE_TOKENS / ATTENTION_BLOCK_TOKENS` = 8 for 4-token block indexers;
     /// token-level DSA indexers such as Mistral 5 / NemoChonk set 32).
     pub index_rows_per_page: u64,
+    /// Whether the index plane uses per-128 power-of-two FP8 (`E4M3FN` data +
+    /// `index_dimension / 128` UE8M0 scale bytes per row).
+    pub index_fp8_ue8m0: bool,
 }
 
 impl KvLayout {
@@ -513,6 +521,7 @@ impl KvLayout {
             activation_bytes: dtype.byte_size() as u64,
             index_dimension: 0,
             index_rows_per_page: KV_PAGE_TOKENS / ATTENTION_BLOCK_TOKENS,
+            index_fp8_ue8m0: false,
         }
     }
 
@@ -561,19 +570,29 @@ impl KvLayout {
         }
     }
 
+    /// Enable or disable per-128 UE8M0-scaled FP8 storage for the index plane.
+    pub const fn with_fp8_ue8m0_index(mut self, enabled: bool) -> Self {
+        self.index_fp8_ue8m0 = enabled;
+        self
+    }
+
     /// `indexBytesPerLayerPage`.
     fn index_bytes_per_layer_page(&self) -> u64 {
-        let elem_bytes = match self.format {
-            KvFormat::Nvfp4 => 1,
-            KvFormat::Int8 | KvFormat::Bf16 => 2,
-        };
-        self.index_rows_per_page * self.index_dimension * elem_bytes
+        if self.index_fp8_ue8m0 {
+            self.index_rows_per_page * (self.index_dimension + self.index_dimension / 128)
+        } else {
+            let elem_bytes = match self.format {
+                KvFormat::Nvfp4 => 1,
+                KvFormat::Int8 | KvFormat::Bf16 | KvFormat::Fp8 => 2,
+            };
+            self.index_rows_per_page * self.index_dimension * elem_bytes
+        }
     }
 
     fn data_bytes_per_layer_page(&self) -> u64 {
         let elements = KV_PAGE_TOKENS * self.heads * self.head_dim;
         match self.format {
-            KvFormat::Int8 => elements,
+            KvFormat::Int8 | KvFormat::Fp8 => elements,
             KvFormat::Bf16 => elements * self.activation_bytes,
             KvFormat::Nvfp4 => KV_PAGE_TOKENS * self.heads * (self.head_dim / 2),
         }
@@ -583,6 +602,7 @@ impl KvLayout {
         match self.format {
             KvFormat::Int8 => KV_PAGE_TOKENS * self.heads * 4,
             KvFormat::Nvfp4 => KV_PAGE_TOKENS * self.heads * (self.head_dim / 16),
+            KvFormat::Fp8 => KV_PAGE_TOKENS * self.heads * (self.head_dim / 128),
             KvFormat::Bf16 => 0,
         }
     }
@@ -604,7 +624,13 @@ impl KvLayout {
     /// `extentAlignmentPages`.
     pub fn extent_alignment_pages(&self) -> u64 {
         let pages = match self.format {
-            KvFormat::Bf16 => pages_for_aligned_region(self.data_bytes_per_layer_page()),
+            // FP8 UE8M0 scale planes are tiny (e.g. 64 B/page) and are not
+            // 64 KiB-aligned per extent; align on the FP8 data plane only so
+            // `minimum_extent_pages` stays compact instead of inflating to
+            // 1,024-2,048 pages.
+            KvFormat::Bf16 | KvFormat::Fp8 => {
+                pages_for_aligned_region(self.data_bytes_per_layer_page())
+            }
             KvFormat::Int8 | KvFormat::Nvfp4 => lcm(
                 pages_for_aligned_region(self.data_bytes_per_layer_page()),
                 pages_for_aligned_region(self.scale_bytes_per_layer_page()),
@@ -613,10 +639,14 @@ impl KvLayout {
         if self.index_dimension == 0 || self.index_rows_per_page == 0 {
             pages
         } else {
-            lcm(
-                pages,
-                pages_for_aligned_region(self.index_bytes_per_layer_page()),
-            )
+            let index_align_bytes = if self.index_fp8_ue8m0 {
+                // Align on FP8 index data bytes only (excluding the 1/128
+                // UE8M0 scale plane whose `129` factor would blow up the LCM).
+                self.index_rows_per_page * self.index_dimension
+            } else {
+                self.index_bytes_per_layer_page()
+            };
+            lcm(pages, pages_for_aligned_region(index_align_bytes))
         }
     }
 

@@ -6,7 +6,7 @@ import { fill } from '../../lib/chat-strings';
 import { storeText } from '../../lib/gmail-view';
 import { IMAGES } from '../../lib/images/strings';
 import { StarterArt } from './art';
-import { choicesCell, composerRequestCell, NEW_DRAFT, patchDraft } from './draft';
+import { composerRequestCell, NEW_DRAFT, patchDraft } from './draft';
 import styles from './empty.module.css';
 
 const W = IMAGES.empty;
@@ -43,7 +43,6 @@ export function Empty({
               title={starter.prompt}
               onClick={() => {
                 patchDraft(NEW_DRAFT, { text: starter.prompt });
-                choicesCell.set((prev) => ({ ...prev, shape: 'square' }));
                 composerRequestCell.set('focus');
               }}
             >

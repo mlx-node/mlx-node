@@ -11,6 +11,7 @@ struct ImagePage: View {
   @State private var isZoomed = false
   @State private var room = 600.0
   @State private var deleting: PictureTarget?
+  @State private var isModelsOpen = false
   @State private var export = PictureExport()
   @State private var finishes = 0
   @Namespace private var space
@@ -22,7 +23,10 @@ struct ImagePage: View {
   private var ratio: Double {
     let choices = images.choices, base = images.openBase
     // Before the host tells of the run, the choices give its shape.
-    let asked = base == nil ? choices.size(.create) : choices.size(.edit) ?? base?.size
+    let asked =
+      base == nil
+      ? choices.size(.create, promptRewriterReady: images.isPromptRewriterReady)
+      : choices.size(.edit, promptRewriterReady: images.isPromptRewriterReady) ?? base?.size
     let size = record?.size ?? images.openJob?.size ?? failure?.job.size ?? asked
     return min(3, max(0.34, (size ?? ImageSize(1, 1)).ratio))
   }
@@ -43,8 +47,11 @@ struct ImagePage: View {
             Text("A sample. The demo does not read your words.").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
           }
         } else if let job = images.openJob ?? failure?.job {
-          Text(PlainText.visible(job.prompt)).font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
+          VStack(alignment: .leading, spacing: 12) {
+            Text(PlainText.visible(job.prompt)).font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
+              .frame(maxWidth: .infinity, alignment: .leading)
+            JobFacts(job: job)
+          }
         }
       }
       .padding(.horizontal, 16)
@@ -54,12 +61,15 @@ struct ImagePage: View {
     .onGeometryChange(for: Double.self) { $0.size.height } action: { room = $0 }
     .scrollDismissesKeyboard(.interactively)
     .background(Theme.background)
-    .safeAreaBar(edge: .bottom, spacing: 0) { ImageBar(session: session, problem: export.problem) }
+    .safeAreaBar(edge: .bottom, spacing: 0) {
+      ImageBar(session: session, problem: export.problem) { isModelsOpen = true }
+    }
     .linkBanner(session)
     .navigationTitle("")
     .navigationBarTitleDisplayMode(.inline)
     .toolbar { if let record { toolbar(record) } }
     .modifier(DeletePictures(session: session, target: $deleting))
+    .sheet(isPresented: $isModelsOpen) { ImageModelsSheet(session: session) }
     .sheet(item: $export.shared) { ShareSheet(file: $0.url).presentationDetents([.medium, .large]) }
     .fullScreenCover(isPresented: $isZoomed) {
       if let record {
@@ -333,6 +343,113 @@ private struct HeldChanges: View {
   }
 }
 
+private struct RewrittenPromptCard: View {
+  let id: String
+  let text: String
+  @State private var isOpen = false
+  @State private var copies = 0
+  @State private var isCopied = false
+
+  var body: some View {
+    DisclosureGroup("Rewritten prompt", isExpanded: $isOpen) {
+      VStack(alignment: .leading, spacing: 8) {
+        ScrollView {
+          Text(PlainText.visible(text))
+            .font(.ui(.footnote))
+            .foregroundStyle(Theme.secondary)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(maxHeight: 260)
+        HStack {
+          Spacer(minLength: 0)
+          Button {
+            UIPasteboard.general.string = text
+            copies += 1
+            isCopied = true
+          } label: {
+            HStack(spacing: 5) {
+              Image(systemName: isCopied ? "checkmark" : "square.on.square")
+                .contentTransition(.symbolEffect(.replace))
+              Text(isCopied ? "Copied" : "Copy")
+            }
+            .font(.ui(.caption, .medium))
+            .foregroundStyle(isCopied ? Theme.success : Theme.secondary)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 32)
+            .background(Theme.muted, in: .capsule)
+            .contentShape(.capsule)
+          }
+          .buttonStyle(.row)
+          .motion(Motion.snappy, value: isCopied)
+          .sensoryFeedback(.selection, trigger: copies)
+          .accessibilityLabel(isCopied ? "Copied rewritten prompt" : "Copy rewritten prompt")
+        }
+      }
+      .padding(.top, 6)
+    }
+    .font(.ui(.footnote, .medium))
+    .foregroundStyle(Theme.secondary)
+    .tint(Theme.secondary)
+    .padding(.horizontal, 12)
+    .padding(.vertical, 10)
+    .card(radius: Theme.controlRadius)
+    .onChange(of: id) {
+      isOpen = false
+      isCopied = false
+    }
+    .task(id: copies) {
+      guard copies > 0 else { return }
+      try? await Task.sleep(for: .seconds(1.6))
+      if !Task.isCancelled { isCopied = false }
+    }
+  }
+}
+
+private struct JobFacts: View {
+  let job: ImageJob
+
+  private var rewrittenPrompt: String? {
+    guard let text = job.rewrittenPrompt else { return nil }
+    return text.allSatisfy(\.isWhitespace) ? nil : text
+  }
+
+  private var sizeLabel: String? {
+    if (job.status == .rewriting || job.status == .waiting) && job.autoSize { return "Auto" }
+    guard job.size.width > 0 && job.size.height > 0 else { return nil }
+    return ImageWords.size(job.size)
+  }
+
+  private var rows: [(String, String)] {
+    var rows: [(String, String)] = []
+    if let sizeLabel { rows.append(("Size", sizeLabel)) }
+    if job.totalSteps > 0 { rows.append(("Steps", "\(job.totalSteps) · \(job.speed.name)")) }
+    return rows
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      if let rewritten = rewrittenPrompt {
+        RewrittenPromptCard(id: job.id, text: rewritten)
+      }
+      VStack(spacing: 0) {
+        ForEach(rows, id: \.0) { name, value in
+          HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(name).foregroundStyle(Theme.secondary)
+            Spacer(minLength: 0)
+            Text(value).monospacedDigit().multilineTextAlignment(.trailing)
+          }
+          .font(.ui(.footnote))
+          .padding(.vertical, 9)
+          .accessibilityElement(children: .combine)
+          if name != rows.last?.0 { Divider().overlay(Theme.borderSubtle) }
+        }
+      }
+    }
+  }
+}
+
 private struct PictureFacts: View {
   let record: ImageRecord
 
@@ -343,6 +460,11 @@ private struct PictureFacts: View {
     case .variation: "Variation"
     case .given: "Your picture"
     }
+  }
+
+  private var rewrittenPrompt: String? {
+    guard let text = record.rewrittenPrompt else { return nil }
+    return text.allSatisfy(\.isWhitespace) ? nil : text
   }
 
   private var rows: [(String, String)] {
@@ -360,6 +482,9 @@ private struct PictureFacts: View {
         GroupLabel(title: label)
         Text(record.prompt.isEmpty ? "This is a picture that you gave." : PlainText.visible(record.prompt))
           .font(.ui(.subheadline)).textSelection(.enabled)
+      }
+      if let rewritten = rewrittenPrompt {
+        RewrittenPromptCard(id: record.id, text: rewritten)
       }
       if record.kind != .given {
         let license = record.license

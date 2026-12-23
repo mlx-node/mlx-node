@@ -77,7 +77,7 @@ pub fn dtype_size_for(dtype: MetalDtype) -> u32 {
         MetalDtype::Float16 | MetalDtype::BFloat16 => 2,
         // Int8 / FP8 / packed NVFP4 storage byte width; `bytes_per_block` uses
         // `row_data_bytes` + `row_scale_bytes` for exact sub-byte NVFP4 sizing.
-        MetalDtype::Int8 | MetalDtype::Fp8E4M3 | MetalDtype::Nvfp4 => 1,
+        MetalDtype::Int8 | MetalDtype::Fp8E4M3 | MetalDtype::Fp8E4M3Ue8m0 | MetalDtype::Nvfp4 => 1,
         // Float32 caches are not supported (no kernel instantiation). The
         // profile-run path treats them as 4 bytes for consistency, but
         // `LayerKVPool::new` rejects them at construction so we never

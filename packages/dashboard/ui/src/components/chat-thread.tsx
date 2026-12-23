@@ -1,3 +1,4 @@
+import type { UiEvent } from '@mlx-node/genui/types';
 import { BellRing, CircleHelp, Cpu, FileText, RotateCw } from 'lucide-react';
 import {
   createContext,
@@ -107,6 +108,7 @@ import {
 import { countWords, runCounts, type RunsAt, runsAt, startedPdfs } from '../lib/run-view';
 import { wakeTitle } from '../lib/sessions';
 import type { TranscriptEntry, TurnMetric } from '../lib/types';
+import type { UiEntries, UiEntryState } from '../lib/ui-store';
 import {
   conversationHosts,
   matchCitations,
@@ -129,6 +131,7 @@ import { ButtonLink } from './arc-x/button-link/button-link';
 import { ChatMarkdown, type LinkRule } from './arc-x/chat-markdown/chat-markdown';
 import { Disclosure } from './arc-x/disclosure/disclosure';
 import { EventRow, RuleLabel } from './arc-x/event-row/event-row';
+import type { UiAct } from './arc-x/gen-ui/gen-ui-block';
 import { GoalRow } from './arc-x/goal-strip/goal-strip';
 import { LoadCard } from './arc-x/load-card/load-card';
 import { MessageActions } from './arc-x/message-actions/message-actions';
@@ -190,7 +193,9 @@ export type TurnAction =
   | { kind: 'send-again'; text: string }
   | { kind: 'continue'; text: string }
   | { kind: 'update-agent' }
-  | { kind: 'pick-model' };
+  | { kind: 'pick-model' }
+  /** A Button, an Option or Fix of a generated view: its message, sent or queued. */
+  | { kind: 'ui'; text: string; event: UiEvent };
 
 export interface ChatThreadProps {
   /** The open conversation: outcomes this thread saw end belong to it alone. */
@@ -226,6 +231,9 @@ export interface ChatThreadProps {
   /** Where "Inspect" goes from the transcript error. */
   inspectHref?: string;
   onTurnAction?: (action: TurnAction) => void;
+  /** The generated UI's trees by entry: the answers draw their views. Only the Chat thread passes them. */
+  ui?: UiEntries;
+  uiAct?: UiAct;
   /** The message text whose files the page still holds for this conversation: Send again sends them with it. */
   keptFor?: string | null;
   /** Why the turn actions are off now (the engine is stopped). */
@@ -810,6 +818,8 @@ interface TurnViewProps {
   actionDisabledReason: string | undefined;
   canInstallAgent: boolean;
   onTurnAction: ((action: TurnAction) => void) | undefined;
+  ui: UiEntries | undefined;
+  uiAct: UiAct | undefined;
   keptFor: string | null;
   unload: UnloadControl | undefined;
   turnMarks: TurnMarks | undefined;
@@ -853,6 +863,14 @@ function sameEntries(a: readonly TranscriptEntry[], b: readonly TranscriptEntry[
   return true;
 }
 
+/** The views of the turn's own entries are the same objects. */
+function sameUi(prev: TurnViewProps, next: TurnViewProps): boolean {
+  if (prev.ui === next.ui) return true;
+  const end = next.turn.start + next.turn.entries.length;
+  for (let at = next.turn.start; at < end; at += 1) if (prev.ui?.get(at) !== next.ui?.get(at)) return false;
+  return true;
+}
+
 /** A finished turn re-renders only when its own entries, end or outcome change. */
 function sameTurn(prev: TurnViewProps, next: TurnViewProps): boolean {
   if (next.running || prev.running) return false;
@@ -880,6 +898,8 @@ function sameTurn(prev: TurnViewProps, next: TurnViewProps): boolean {
     prev.actionDisabledReason === next.actionDisabledReason &&
     prev.canInstallAgent === next.canInstallAgent &&
     prev.onTurnAction === next.onTurnAction &&
+    prev.uiAct === next.uiAct &&
+    sameUi(prev, next) &&
     prev.keptFor === next.keptFor &&
     prev.turnMarks?.key === next.turnMarks?.key &&
     (prev.switches ?? []).join() === (next.switches ?? []).join() &&
@@ -1282,6 +1302,10 @@ const AnswerRow = memo(function AnswerRow(props: {
   links: LinkRule;
   citations: ReadonlyMap<number, { title: string; host: string }> | undefined;
   onCite: ((n: number) => void) | undefined;
+  ui?: UiEntryState;
+  /** The entry's index in the conversation. */
+  uiEntry?: number;
+  uiAct?: UiAct;
 }): ReactElement {
   return (
     <Message role="assistant" variant="chat" ts={props.ts} streaming={props.streaming} status={CHAT.writing}>
@@ -1291,6 +1315,9 @@ const AnswerRow = memo(function AnswerRow(props: {
         links={props.links}
         citations={props.citations}
         onCite={props.onCite}
+        ui={props.ui}
+        uiEntry={props.uiEntry}
+        uiAct={props.uiAct}
       />
     </Message>
   );
@@ -1595,6 +1622,9 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
             links={props.links}
             citations={index === lastAnswer ? citations : undefined}
             onCite={index === lastAnswer ? onCite : undefined}
+            ui={props.ui?.get(at)}
+            uiEntry={at}
+            uiAct={props.uiAct}
           />,
           false,
         );
@@ -2768,6 +2798,8 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
                       actionDisabledReason={props.actionDisabledReason}
                       canInstallAgent={props.canInstallAgent !== false}
                       onTurnAction={props.onTurnAction}
+                      ui={props.ui}
+                      uiAct={props.uiAct}
                       keptFor={isEnd ? (props.keptFor ?? null) : null}
                       unload={isEnd ? props.unload : undefined}
                       turnMarks={turnMarks?.get(turn.start)}

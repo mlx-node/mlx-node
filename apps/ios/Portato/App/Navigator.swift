@@ -39,6 +39,8 @@ final class Navigator {
   private(set) var place: WorkPlace
   var isPairing = false
   var isSettingsOpen = false
+  /// The view that covers everything else.
+  var openView: OpenView?
   /// Nil in the demo: this device then keeps neither the mode nor the folder.
   private let host: String?
   @ObservationIgnored private var drafts: [String: Draft] = [:]
@@ -72,7 +74,7 @@ final class Navigator {
 
   /// Goes to what a notification is about, also from a sheet that is open.
   func go(to notice: PushNotice) {
-    (isPairing, isSettingsOpen, isSidebarOpen) = (false, false, false)
+    uncover()
     if notice.subject == PushNotice.images {
       pick(.images)
     } else if notice.isDownload {
@@ -85,9 +87,12 @@ final class Navigator {
     }
   }
 
+  /// Closes what covers the page.
+  func uncover() { (isPairing, isSettingsOpen, isSidebarOpen, openView) = (false, false, false, nil) }
+
   /// The subject of the notifications that the page on the screen answers; nil while something covers it.
   var subject: String? {
-    guard !isPairing, !isSettingsOpen, !isSidebarOpen else { return nil }
+    guard !isPairing, !isSettingsOpen, !isSidebarOpen, openView == nil else { return nil }
     switch area {
     case .images: return PushNotice.images
     case .engine: return nil

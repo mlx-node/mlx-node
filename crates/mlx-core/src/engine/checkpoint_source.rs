@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::array::DType;
 use crate::utils::gguf::{
     GgufFile, NativeGgufFamily, native_gguf_unlease_in_use, parse_gguf,
-    prepare_gguf_assets_in_with_companion, prepare_gguf_assets_with_companion,
+    prepare_gguf_assets_in_with_options, prepare_gguf_assets_with_options,
     resolve_gemma4_gguf_source, resolve_inkling2_gguf_source,
     resolve_muse_glimmer_gguf_source_with_companion, resolve_qwen3_gguf_source,
     resolve_qwen3_moe_gguf_source, source_file_identity_digest,
@@ -76,7 +76,25 @@ fn is_gguf_file(path: &Path) -> bool {
 
 impl CheckpointSource {
     pub async fn resolve(path: &Path, family: NativeGgufFamily) -> Result<Self> {
-        Self::resolve_in(path, family, None).await
+        Self::resolve_in_with_vision_options(path, family, None, None, false).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn resolve_with_mmproj(
+        path: &Path,
+        family: NativeGgufFamily,
+        mmproj_path: Option<&Path>,
+    ) -> Result<Self> {
+        Self::resolve_in_with_vision_options(path, family, None, mmproj_path, false).await
+    }
+
+    pub async fn resolve_with_vision_options(
+        path: &Path,
+        family: NativeGgufFamily,
+        mmproj_path: Option<&Path>,
+        disable_vision: bool,
+    ) -> Result<Self> {
+        Self::resolve_in_with_vision_options(path, family, None, mmproj_path, disable_vision).await
     }
 
     pub async fn resolve_with_companion_draft(
@@ -88,12 +106,25 @@ impl CheckpointSource {
     }
 
     /// `cache_root` None = the default asset root.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn resolve_in(
         path: &Path,
         family: NativeGgufFamily,
         cache_root: Option<&Path>,
     ) -> Result<Self> {
-        Self::resolve_in_with_companion_draft(path, family, cache_root, true).await
+        Self::resolve_in_with_options(path, family, cache_root, None, false, true).await
+    }
+
+    /// `cache_root` None = the default asset root.
+    pub async fn resolve_in_with_vision_options(
+        path: &Path,
+        family: NativeGgufFamily,
+        cache_root: Option<&Path>,
+        mmproj_path: Option<&Path>,
+        disable_vision: bool,
+    ) -> Result<Self> {
+        Self::resolve_in_with_options(path, family, cache_root, mmproj_path, disable_vision, true)
+            .await
     }
 
     /// Like [`Self::resolve_in`], with explicit control over whether a
@@ -106,10 +137,30 @@ impl CheckpointSource {
         cache_root: Option<&Path>,
         load_companion_draft: bool,
     ) -> Result<Self> {
+        Self::resolve_in_with_options(path, family, cache_root, None, false, load_companion_draft)
+            .await
+    }
+
+    async fn resolve_in_with_options(
+        path: &Path,
+        family: NativeGgufFamily,
+        cache_root: Option<&Path>,
+        mmproj_path: Option<&Path>,
+        disable_vision: bool,
+        load_companion_draft: bool,
+    ) -> Result<Self> {
+        if disable_vision && mmproj_path.is_some() {
+            return Err(Error::from_reason(
+                "Cannot set both disableVision=true and mmprojPath",
+            ));
+        }
         if path.is_dir() && path.join(GGUF_SOURCE_FILE).is_file() {
-            return Ok(Self::Gguf(Box::new(
-                GgufCheckpoint::from_asset_dir_with_companion(path, family, load_companion_draft)?,
-            )));
+            return Ok(Self::Gguf(Box::new(GgufCheckpoint::from_asset_dir(
+                path,
+                family,
+                disable_vision,
+                load_companion_draft,
+            )?)));
         }
         let gguf = match family {
             NativeGgufFamily::Qwen35 | NativeGgufFamily::Qwen35Moe | NativeGgufFamily::Clef => {
@@ -128,10 +179,26 @@ impl CheckpointSource {
         };
         let checkpoint = match cache_root {
             Some(root) => {
-                prepare_gguf_assets_in_with_companion(&gguf, family, root, load_companion_draft)
-                    .await?
+                prepare_gguf_assets_in_with_options(
+                    &gguf,
+                    family,
+                    root,
+                    mmproj_path,
+                    disable_vision,
+                    load_companion_draft,
+                )
+                .await?
             }
-            None => prepare_gguf_assets_with_companion(&gguf, family, load_companion_draft).await?,
+            None => {
+                prepare_gguf_assets_with_options(
+                    &gguf,
+                    family,
+                    mmproj_path,
+                    disable_vision,
+                    load_companion_draft,
+                )
+                .await?
+            }
         };
         Ok(Self::Gguf(Box::new(checkpoint)))
     }
@@ -267,15 +334,18 @@ impl GgufCheckpoint {
     /// `false` for `NativeGgufFamily::MuseGlimmer`, skip reopening/planning any
     /// recorded DFlash companion so disabled drafts never fail on a missing or
     /// changed companion file.
-    fn from_asset_dir_with_companion(
+    fn from_asset_dir(
         dir: &Path,
         family: NativeGgufFamily,
+        disable_vision: bool,
         load_companion_draft: bool,
     ) -> Result<Self> {
         let record = read_gguf_source_json(dir)?;
         let main = open_gguf_main_with(&record.main, open_recorded)?;
         family.check_main_header(&main.header, main.path())?;
-        let mut companion = if family == NativeGgufFamily::MuseGlimmer && !load_companion_draft {
+        let mut companion = if disable_vision
+            || (family == NativeGgufFamily::MuseGlimmer && !load_companion_draft)
+        {
             None
         } else {
             match record.companion.as_ref().map(open_recorded).transpose() {

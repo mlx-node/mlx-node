@@ -109,6 +109,8 @@ fn turn_cfg(salt: &str, max_new_tokens: i32, depth: i32, mtp: bool) -> ChatConfi
         mtp_depth: Some(depth),
         mtp_adaptive_depth: Some(false),
         prefix_breakpoint_hints: None,
+        multimodal_content_order: None,
+        image_max_pixels: None,
     }
 }
 

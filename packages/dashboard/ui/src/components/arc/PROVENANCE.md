@@ -23,7 +23,7 @@ and springs); those were not taken, the copies here stay as fetched on 2026-11-1
 without the comment line the registry file starts with, and again wrote the newer motion tokens, which were not taken:
 the item reads only keys the copies here already have.
 
-## Vendored items (29)
+## Vendored items (30)
 
 | Item | Files |
 |---|---|
@@ -56,6 +56,7 @@ the item reads only keys the copies here already have.
 | number-field | `number-field/number-field.tsx`, `number-field/number-field.module.css` |
 | hover-card | `hover-card/hover-card.tsx`, `hover-card/hover-card.module.css` (dependency `@radix-ui/react-popover` 1.3.1), fetched 2026-11-30 |
 | expanding-button-group | `expanding-button-group/expanding-button-group.tsx`, `expanding-button-group/expanding-button-group.module.css`, fetched 2026-12-06 |
+| slider | `slider/slider.tsx`, `slider/slider.module.css`, fetched 2026-12-21 from the registry file (no CLI); the generated views' `Slider` |
 
 ## Local changes
 
@@ -65,8 +66,9 @@ except `arc-foundation` and `arc-motion-tokens`. No other file changed except th
 (this app commits no regex; the replacements are hand-written scanners in `ui/src/lib/text-scan.ts`, or a plain
 list where the pattern matched four fixed key names), the `button/button.module.css` overflow clip, the
 `number-field/number-field.tsx` draft fix in the row for line 400, the `combobox/combobox.tsx` fixes, the one
-`drawer/drawer.tsx` fix, the `select` menu width option, the `hover-card/hover-card.tsx` `clickOpens` prop and the
-`toast-stack` layout for a long action label in the last rows of the table.
+`drawer/drawer.tsx` fix, the `select` menu width option, the `hover-card/hover-card.tsx` `clickOpens` prop, the
+`toast-stack` layout for a long action label, the height of a new panel in `tabs/tabs.tsx`, and the snap at the maximum
+of `slider` and `number-field` in the last rows of the table.
 
 | File | Line (here) | Upstream | Here |
 |---|---|---|---|
@@ -114,6 +116,12 @@ list where the pattern matched four fixed key names), the `button/button.module.
 | `hover-card/hover-card.tsx` | 164 | `<Surface instant={state.instant} reduced={reduced} className={className}>` | the same with `exitNow={exitNow}` |
 | `toast-stack/toast-stack.tsx` | 367 | `<motion.div ref={contentRef} className={styles.content} style=…>` | the same with `data-wide-action` after `className`, set when the action's label is longer than 14 characters |
 | `toast-stack/toast-stack.module.css` | 54–56 | — | a comment line and the two rules of the narrow-toast container query again, for `.content[data-wide-action]` |
+| `slider/slider.tsx` | 339 | `event.shiftKey && /^Arrow/.test(event.key)` | `event.shiftKey && event.key.startsWith("Arrow")` |
+| `slider/slider.tsx` | 166 | `const snap = (input: number) => Number((min + …).toFixed(decimals));` | `input >= max ? max : input <= min ? min : ` before `Number(`, and the steps count from the new prop `stepBase` (default `min`) |
+| `slider/slider.tsx` | 337 | `wanted = now + (… : moves[event.key]!)` | an arrow key without Shift goes to the next grid line (`stepFrom`, the rule of `number-field`) |
+| `number-field/number-field.tsx` | 282 | `const snap = (next: number) => round(base + …);` | the same with `next >= max ? max : next <= min ? min : ` before `round(` |
+| `number-field/number-field.tsx` | 266 | `const base = Number.isFinite(min) ? min : 0;` | `const base = stepBase ?? (…);` with the new prop `stepBase` |
+| `tabs/tabs.tsx` | 15–16, 28, 117–151 | `animate(node, { height: [from, to] }, { …, onComplete: release })` | `animate(height, to, { …, onUpdate: value => { node.style.height = …; }, onComplete: release })` on a `motionValue`: the height is not a value of the `motion.div`, which wrote it back after `release`, so a panel that opened while its content still came stayed 0 px high. A second `ResizeObserver` gives the glide a new end when what is in the panel gets another height (a map that measures its words first). `holdHeight` keeps the height of the tabs while a new panel is measured: with less content the browser cut the scroll position |
 
 The button fix: `Button` crossfades labels inside `<AnimatePresence mode="popLayout">`. Motion's `PopChild` measures
 past `position: sticky` ancestors, so when a button inside a sticky bar swaps children during a scroll-root reset, the
@@ -147,6 +155,14 @@ The select menu width: upstream makes the menu exactly as wide as its trigger, s
 trigger wraps to two lines inside the fixed 36 px item. `menuWidth="content"` (Settings, Licenses: SPDX ids such as
 `GPL-2.0-only WITH Font-exception-2.0`) lets the menu grow to its longest option, still at least the trigger's width
 and at most `max-width`. Without the prop the menu and its markup are as upstream.
+
+The snap at the maximum: upstream snaps a value to the step grid, then clamps it, so a maximum off the grid (0 to 10
+in steps of 3) could never be picked: the end of the slider, End, and a typed 10 all gave 9. A value at or past the
+maximum is now the maximum, as the generated views' engine keeps it (docs/intelligent-ui.md 5.4). Where the maximum
+is on the grid, as in every other field of the app, nothing changes.
+
+`stepBase` is for a minimum that is only a limit: 1,000 to 1,000,000 by 5,000 goes 5,000, 10,000. Without it a plus
+button asked for 6,000, the engine made that 5,000, and the field never left it.
 
 All files compile under `ui/tsconfig.json` as shipped; no type fix was needed.
 
@@ -350,3 +366,137 @@ modules, tokens, springs from `arc-x/motion/motion.ts`).
 | `agent-run.module.css` | the three row modules | Kept: 36px flush step rows on one mark column, muted marks, body indented to the label column. |
 | `run-steps.tsx` | `reasoning-block.tsx` | Kept: `Sparkle` as the thinking mark. |
 | all other files | none | Not taken. |
+
+## Generated views
+
+`components/arc-x/gen-ui/` (the parts of a generated view, docs/intelligent-ui-components.md) adds no Arc source of its
+own. It draws each catalog tag with the vendored items above (`badge`, `button`, `input`, `number-field`,
+`progress`, `segmented-control`, `select`, `slider`, `switch`, `tabs`) and the app's own `arc-x` parts
+(`panel`, `data-table`, `chart-card`, `trend-chart`, `stacked-bar-chart`, `key-value`, `check-steps`,
+`option-list`, `notice-line`, `stage-swap`, `live-label`, `code-panel`, `stat-tile`). A `Choice` of two to four options is
+drawn as buttons in the look of `arc-x/choice-card`, since picking one sends a message.
+
+### Chart parts of a generated view
+
+`components/arc-x/share-bar/`, `radar-chart/`, `funnel-chart/`, `flow-chart/` and `ring-dial/` are adapted from the Arc Pro
+components `split-bar`, `radar-chart`, `funnel-chart`, `sankey-flow` and `activity-rings`. Those are Arc Pro source, licensed
+with the owner's Arc Pro plan. They are not MIT: the first line of this file and `LICENSE` in this folder do not cover them,
+and their files are not vendored here. The folders live under `arc-x` because most of every file changed, so they follow the
+app's rules (CSS modules, tokens, reduced motion through `arc-x/motion/use-static-motion.ts`, rolling digits through
+`NumberValue`, words in `lib/chat-strings.ts`). All five share `arc-x/chart/`: the figure around the plot, the tip, the legend,
+the hidden table, the percent text, the keys and one spring hook (`use-springs.ts`). The math is in plain files with tests
+(`__test__/gen-ui-charts.test.ts`), and the iPhone app runs the same steps.
+
+| | |
+|---|---|
+| Source | Arc Pro components `split-bar` (https://uiarc.dev/components/split-bar), `radar-chart` (https://uiarc.dev/components/radar-chart), `funnel-chart` (https://uiarc.dev/components/funnel-chart), `sankey-flow` (https://uiarc.dev/components/sankey-flow), `activity-rings` (https://uiarc.dev/components/activity-rings): `<name>.tsx` and `<name>.module.css` of each |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `split-bar.tsx` | `share-bar/share-bar.tsx`, `share.ts` | Kept: the bar of tinted parts with a solid edge, the picked part that gets 4.5% wider while the others give way, names inside where they fit, the readout, edges on the smooth spring. Gone: switching parts off, the lane of labels with leader lines, title and description, the canvas text measurer, `RollingNumber`. Added: a list of every part under the bar; whole percents when all are whole, `<0.1%`; a thin part opens for its label when picked; one tab stop with arrow keys. |
+| `split-bar.module.css` | `share-bar/share-bar.module.css` | Bar, part, edge and readout rules on the app's tokens; the list is new. |
+| `radar-chart.tsx` | `radar-chart/radar-chart.tsx`, `radar.ts` | Kept: the hairline web, outlines with a light fill, markers on the axis in focus, a key that brings its profile forward, shapes that morph. Gone: its tooltip card and the column with the distance to the best, the size of 320 px, `rings`. Changed: five rings; the web takes 140 to 240 px from its card and the longest word of the labels; the height ends under the lowest label; the tip stands outside the web, or across the center in a narrow card. |
+| `radar-chart.module.css` | `radar-chart/radar-chart.module.css` | Web, shape, marker and label rules only, tokens and `var()` durations. |
+| `funnel-chart.tsx` | `funnel-chart/funnel-chart.tsx`, `funnel.ts` | Kept: `thicknessAt` (flat stages, eased steps), the loss at each step, the solid piece that slides to the stage in focus, level when wide and upright when narrow. Gone: the dots and their canvas loop, the split by segment, the word "Start", `Rolling`. Changed: the rule for level or upright (420 px, and 96 px for each stage), rows as high as the longest name needs, a gain with its arrow up, a line of 2 px for a stage of 0. |
+| `funnel-chart.module.css` | `funnel-chart/funnel-chart.module.css` | Written anew for the words over or beside the band; tokens only. |
+| `sankey-flow.tsx` | `flow-chart/flow-chart.tsx`, `flow-layout.ts` | Kept: bars, ribbons, the six passes of `computeLayout`, the trace that pours the share of a picked mark through its whole way. Gone: the drifting grains and their button, the names of the columns, the halo behind labels, the upright form. Changed: a name owns a slot as high as its label, so no label is hidden or covered; the scale is found by halving; the height comes from the labels, not from the values; each column has its own width and the plot scrolls sideways; hues for the first column only. |
+| `sankey-flow.module.css` | `flow-chart/flow-chart.module.css` | Ribbon, bar and label rules only, tokens and `var()` durations. |
+| `activity-rings.tsx` | `ring-dial/ring-dial.tsx`, `rings.ts` | Kept: the rings of ticks with a mask that opens over them, the marker, the second lap, a row that brings its ring forward. Gone: the row of days, the average in the middle, the event when a goal closes, the number that counts up. Changed: one to four rings (four are thinner), the middle is empty at rest with two or more, the check keeps its place, a goal without a value draws an empty ring. |
+| `activity-rings.module.css` | `ring-dial/ring-dial.module.css` | Dial, tick, marker and row rules; the list stands beside the dial from 480 px and under it below that. |
+| `icons.tsx` of `activity-rings` | none | Not taken; the check is `lucide-react`. |
+
+The `trend` line of a `Stat` is the app's own `arc-x/mini-spark` with three more props (`endColor`, `base`, `trace`) and a dot
+that goes with the line to new data. The free Arc component `sparkline` (MIT) was only the model for its look; none of its
+code is here.
+
+### Content and input parts of a generated view
+
+`components/arc-x/time-line/`, `details-row/`, `star-rating/`, `check-row/`, `picker-field/` and `date-field/` are adapted from
+free Arc items (MIT, like the vendored items above; `LICENSE` in this folder covers them). They live under `arc-x` because most
+of every file changed. No Arc file is vendored for them; the icons are `lucide-react`, the springs the app's motion tokens,
+reduced motion goes through `arc-x/motion/use-static-motion.ts`, and the words are in `lib/chat-strings.ts`.
+
+| | |
+|---|---|
+| Source | `https://uiarc.dev/r/<item>.json`: `timeline`, `accordion`, `rating`, `checkbox`, `date-picker`, `calendar` (with `lib/use-today.ts`) |
+| Taken | 2026-12-22 |
+| License | MIT |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `timeline.tsx`, `.module.css` | `time-line/time-line.tsx`, `.module.css` | Kept: the ordered list with a mark for each event, a line that draws itself to the next one, the time at the end of the title's line. Gone: day groups with sticky labels, clock times and relative times, actors, avatars, icons, expanding rows, arrow keys, the scroll area. Changed: events stay in the given order, the time is any short text, the mark is a dot in one of five tones on the grid of `check-steps`, and an event comes in with the delays of the view. Added: a disc with the icon of a way to travel, a line of its own for that way, parts under the detail. |
+| `accordion.tsx`, `.module.css` | `details-row/details-row.tsx`, `.module.css` | Kept: the panel and content variants (height on the smooth spring, 6 px of travel, subtle blur), the chevron that turns 180°, the closed panel out of the accessibility tree. Gone: the Radix accordion, the item list, one row open at a time, the large size, the grey answer text. Added: the content is drawn at the first opening and stays; two rows after each other share one rule; reduced motion fades. |
+| `rating.tsx`, `.module.css` | `star-rating/star-rating.tsx`, `.module.css`, `score.ts` | Kept: the clipped star over an empty one, the kept score under a preview, the press scale, the second press that clears, Backspace and Delete, the preview that waits after a pick. Gone: half stars as input, word labels ("Great"), sizes, the description, the form field, the uncontrolled value. Changed: the score of a pointer comes from the width of the row (`score.ts`), left of the first star is none, digits pick a star. Added: `StarScore`, a picture of a score with halves; stars shrink in a narrow card. |
+| `checkbox.tsx`, `.module.css` | `check-row/check-row.tsx`, `.module.css` | Kept: the check path, the fill from .85 and the check that draws with it, both fading out. Gone: the Radix checkbox, the dash, the description, the uncontrolled value. Changed: the whole row is the control, the box goes to .95 under a press, and the words of a done row turn grey. |
+| `date-picker.tsx`, `.module.css` | `picker-field/picker-field.tsx`, `.module.css`, `date-field/date-field.tsx` | Kept: the field with an icon, a value that crossfades and a chevron, Arrow Down that opens, Clear, the 180 ms before a pick closes the calendar, the focus on the day with the tab stop. Changed: the popover is the vendored `popover`; Tab past an end closes it. Gone: the status text in the footer, `locale`, `format`, disabled dates. Split, so that the time field shares the field. |
+| `calendar.tsx`, `.module.css` | `date-field/month-panel.tsx`, `calendar-day.ts`, `date-field.module.css` | Kept: six weeks always, the disk placed by week and weekday that glides with the morph spring, the numbers that change color as it passes, the month crossfade, the keys. Changed: days are year, month and day numbers and never a `Date`, so a time zone cannot move one; names are fixed English. Added: the title opens reels for the month and the year. Gone: disabled dates, `locale`, the uncontrolled month. |
+| `lib/use-today.ts` | `date-field/use-today.ts` | The same clock; it returns a day of `calendar-day.ts`. No server value. |
+
+`components/arc-x/reels/` is adapted from the Arc Pro component `date-reel`; `components/arc-x/time-field/` and the month and
+year reels of `date-field/` use it. That component is Arc Pro source, licensed with the owner's Arc Pro plan. It is not MIT: the
+first line of this file and `LICENSE` in this folder do not cover it, and its files are not vendored here.
+
+| | |
+|---|---|
+| Source | Arc Pro component `date-reel` (https://uiarc.dev/components/date-reel): `date-reel.tsx`, `date-reel.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `date-reel.tsx` (physics) | `reels/reel-motion.ts` | Kept: eleven rows on a cylinder of 20° steps, the flick that runs out on a row, the spring at the end, the give past an end, the easing of the wheel. Changed: pure functions on one reel; the spring at the end of a flick is a little stiffer, so a reel lands sooner. |
+| `date-reel.tsx` (columns, pointer, keys) | `reels/reels.tsx` | Kept: the rows painted by script into a drum and a lens window, drag, click on a row, wheel, arrow, Page, Home and End keys, typing. Gone: the summary, quick picks, confirm, intro, `speed`, `paused`, `accent`, the AM and PM reel, all date logic. Changed: any columns with entry numbers in and out. Added: `land()` for a popover that closes while a reel turns; a value from outside turns the reels. |
+| `date-reel.module.css` | `reels/reels.module.css` | The drum, its mask, the lens and the window. A flat lens with no glass edge or shadow, the focus ring on the lens row, tokens only. |
+| none | `time-field/time-field.tsx`, `day-time.ts` | New: a 24 hour time on two reels in the shared field, with the steps 1, 5, 10, 15 and 30. |
+
+`components/arc-x/code-steps/` is adapted from the Arc Pro component `code-magic-move`. That component is Arc Pro source, licensed
+with the owner's Arc Pro plan. It is not MIT: the first line of this file and `LICENSE` in this folder do not cover it, and its
+files are not vendored here.
+
+| | |
+|---|---|
+| Source | Arc Pro component `code-magic-move` (https://uiarc.dev/components/code-magic-move): `code-magic-move.tsx`, `code-magic-move.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `code-magic-move.tsx` (tokens, pairs) | `code-steps/words.ts` | Kept: words paired by the longest sequence both versions share, then the nearest equal word that is left; bands of changed lines; lines added and removed. Gone: the regex tokenizer, its kinds and colors. Changed: a small parser that knows words of any script. |
+| `code-magic-move.tsx` (engine) | `code-steps/stage.ts`, `move-times.ts` | Kept: glide, lift, typing behind a caret, the scrub of a drag, the rubber at the ends, a move back that runs backwards. Changed: places are measured in the real text, not worked out in `ch` and `em`; words that go the same way share one element; the layer is there only during a move, and real text with the app's highlighter at rest; new words are cut at whole characters; no frame runs at rest. Gone: `speed`, `paused`, the clock that always runs. |
+| `code-magic-move.tsx` (component) | `code-steps/code-steps.tsx` | Kept: header with counts, caption, dots with a pill that fills, arrow keys, drag. Changed: Play starts only by a press and walks once; a mouse on words selects them; steps can arrive and grow. Added: Copy, Home and End, words for screen readers. Gone: the default steps, `autoPlay`, `accent`, the uncontrolled index. |
+| `code-magic-move.module.css` | `code-steps/code-steps.module.css` | Panel, header, bands, caption and dots on the app's tokens; a line of 20 px at any size of the type. |
+| `icons.tsx` | none | Not taken; the icons are `lucide-react`. |
+
+`components/arc-x/ticket-card/` is adapted from the Arc Pro component `ticket-tear`. That component is Arc Pro source, licensed
+with the owner's Arc Pro plan. It is not MIT: the first line of this file and `LICENSE` in this folder do not cover it, and its
+files are not vendored here.
+
+| | |
+|---|---|
+| Source | Arc Pro component `ticket-tear` (https://uiarc.dev/components/ticket-tear): `ticket-tear.tsx`, `ticket-tear.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `ticket-tear.module.css` | `ticket-card/ticket-card.module.css` | Kept: the notches as masks at the corners of two halves. Changed: the line lies across the ticket, its holes are drawn dots, an edge of 1 px goes around the notches in place of a shadow. |
+| `ticket-tear.tsx` | `ticket-card/ticket-card.tsx` | Only the split in a body and a stub. Gone: the tear, the fall, the keys, the paper fibers. New: icon, title, time, code with a copy button, facts. |
+
+`components/arc-x/route-map/` is adapted from the Arc Pro component `offices-map`. That component is Arc Pro source, licensed with
+the owner's Arc Pro plan. It is not MIT: the first line of this file and `LICENSE` in this folder do not cover it, and its files are
+not vendored here.
+
+| | |
+|---|---|
+| Source | Arc Pro component `offices-map` (https://uiarc.dev/components/offices-map): `offices-map.tsx`, `offices-map.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `offices-map.tsx` (component) | `route-map/route-map.tsx`, `stop-strip.tsx`, `stop-card.tsx` | Kept, of its narrow layout: a map, a row of chips with a fill that glides, a card whose words change in their place while its height follows. Changed: stops of a trip in place of offices, a place can come twice, there can be no map; the card holds any parts. Gone: the card that floats beside a place, photos, faces, clocks, working hours, the sample data. |
+| `offices-map.tsx` (map) | `route-map/sketch.tsx`, `labels.ts`, `shapes.ts` | Kept: a curve from place to place, something that goes along it once, the ring that pings where it lands, 32 px to press, the halo behind a name. Changed: numbered places at the positions of the answer; the lines are the legs of the trip and stay; one dot goes to a new pick, not one to every place; springs outside React, no frame at rest. New: areas of water and park, names and marks that find a free place, lines that draw while the answer comes. Gone: the dots of the land and where the sun is up, the projection, pulses, arcs that start by themselves. |
+| `offices-map.module.css` | `route-map/*.module.css` | Chips, card, ring and halo on the app's tokens. A quiet grid of dots as the ground, in a panel. |
+| `offices-map-data.ts`, `offices-land.ts`, `icons.tsx`, `v2-avatars.ts` | none | Not taken; the icons are `lucide-react`. |

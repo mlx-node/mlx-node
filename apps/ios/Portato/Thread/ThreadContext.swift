@@ -8,6 +8,8 @@ final class ThreadContext {
   let agent: String?
   let markdown = MarkdownCache()
   let notice = Notice()
+  /// Nil in an agent's own transcript: its views stay code.
+  let ui: UiAct?
   var openTool: (Int) -> Void = { _ in }
   var openAgent: (String) -> Void = { _ in }
   var selectText: (String) -> Void = { _ in }
@@ -20,6 +22,7 @@ final class ThreadContext {
   init(store: ThreadStore, agent: String? = nil) {
     self.store = store
     self.agent = agent
+    ui = agent == nil ? UiAct(store: store, notice: notice) : nil
   }
 
   /// The actions hold the page, and the page holds this context. A page that goes away must take them back, or both
@@ -31,6 +34,7 @@ final class ThreadContext {
     rewind = { _ in }
     fork = { _ in }
     endTurn = { _ in }
+    ui?.goToEnd = {}
   }
 
   var entries: [TranscriptEntry] { agent.map { store.feeds[$0]?.entries ?? [] } ?? store.state.entries }

@@ -29,8 +29,8 @@ mod markup;
 pub mod mistral;
 mod reasoning;
 
-use chatml::classify_and_parse_tool_call;
 pub(crate) use chatml::parse_json_tool_call;
+use chatml::{scan_tool_calls, text_without_calls};
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) use coerce::ToolArgSchemas;
 #[cfg(feature = "test-hooks")]
@@ -51,7 +51,10 @@ pub use reasoning::{
     count_reasoning_tokens, has_think_end_token, parse_generation_output, parse_thinking,
     split_at_think_end, strip_reasoning_preserving_tools,
 };
-pub(crate) use reasoning::{split_at_think_end_with, strip_reasoning_preserving_tools_with};
+pub(crate) use reasoning::{
+    parse_chat_output, parse_cut_chat_output, split_at_think_end_with,
+    strip_reasoning_preserving_tools_with,
+};
 
 /// Structured tool call with parsed arguments
 #[napi(object)]
@@ -195,18 +198,37 @@ fn generate_tool_call_id() -> String {
 /// The LFM2 sentinel block is extracted first because its echo suppression
 /// owns the tail after the first `<|tool_call_end|>`; a mixed-format output
 /// orders LFM2 calls before `<tool_call>` calls.
+///
+/// Closing tags that belong to no call stay in `cleaned_text`: training
+/// rewards read them.
 pub fn parse_tool_calls(text: &str) -> (String, Vec<ToolCallResult>) {
-    let (text, mut tool_calls) = parse_lfm2_tool_calls(text);
-    let (cleaned_text, chatml_calls) =
-        parse_tool_calls_with(&text, CHATML_MARKUP, classify_and_parse_tool_call);
-    tool_calls.extend(chatml_calls);
+    parse_tool_calls_inner(text, false, false)
+}
+
+/// [`parse_tool_calls`] for an answer a person reads: closing tags that belong
+/// to no call are dropped beside a call and at the end of the answer.
+pub(crate) fn parse_chat_tool_calls(text: &str) -> (String, Vec<ToolCallResult>) {
+    parse_tool_calls_inner(text, true, false)
+}
+
+/// [`parse_chat_tool_calls`] for an answer that the token limit ended. A call
+/// it cut is in neither the text nor the calls: the client runs every call it
+/// gets, so half a call would write half a file.
+pub(crate) fn parse_cut_chat_tool_calls(text: &str) -> (String, Vec<ToolCallResult>) {
+    parse_tool_calls_inner(text, true, true)
+}
+
+fn parse_tool_calls_inner(text: &str, chat: bool, cut: bool) -> (String, Vec<ToolCallResult>) {
+    let (text, mut tool_calls) = parse_lfm2_tool_calls(text, cut);
+    let scan = scan_tool_calls(&text, cut);
+    let cleaned_text = text_without_calls(&text, &scan, chat, cut);
+    tool_calls.extend(scan.blocks.into_iter().map(|block| block.call));
     (cleaned_text, tool_calls)
 }
 
-/// [`parse_tool_calls`] parameterized by the family's tool-tag pair and
-/// inner-block classifier. K2-Horizon routes its `<ifm|tool_call>` blocks
-/// through this with its own classifier; every existing caller keeps the
-/// ChatML default.
+/// Tool calls of a family whose calls are plain `spec` tag pairs, read by
+/// `classify` (K2-Horizon's `<ifm|tool_call>` blocks). ChatML calls go through
+/// [`parse_tool_calls`].
 pub(crate) fn parse_tool_calls_with(
     text: &str,
     spec: MarkupSpec,

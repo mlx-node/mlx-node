@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -51,13 +52,13 @@ R"cuda(
 //     BM=64 padding waste; 16 FP32 acc regs/thread -> 0 spills, 4-6 CTAs/SM.
 //     Grid: dim3(ceil(M / 32) * ceil(N / 64), split_k, 1), Block: dim3(32, 4, 1)
 // ============================================================================
-template <bool SPLIT_K>
+template <bool SPLIT_K, bool HAS_CLAMP>
 __global__ __launch_bounds__(128, 4) void mxfp8_prefill_bf16_bm32_bn64(
     const nv_bfloat16* __restrict__ x,
     const unsigned int* __restrict__ w,
     const unsigned char* __restrict__ scales,
     void* __restrict__ out,
-    int M, int N, int K) {
+    int M, int N, int K, float clamp_scale) {
   constexpr int BM = 32;
   constexpr int BN = 64;
 
@@ -156,7 +157,7 @@ __global__ __launch_bounds__(128, 4) void mxfp8_prefill_bf16_bm32_bn64(
       const int gn = n0 + sc_r;
       sh.pipe.sc[st][sc_r][sc_c] = (gn < N)
           ? scales[static_cast<size_t>(gn) * sc_stride + static_cast<size_t>(step) * 2 + sc_c]
-          : 0u;
+          : 127u;
     }
   };
 
@@ -197,23 +198,42 @@ __global__ __launch_bounds__(128, 4) void mxfp8_prefill_bf16_bm32_bn64(
       unsigned int a_lo[4], a_hi[4];
       mxfp8_unpack_w_g32(w0.x, w0.y, w1.x, w1.y, a_lo, a_hi);
 
-      const float sc0 = mxfp8_decode_ue8m0(sh.pipe.sc[cur][r0][grp]);
-      const float sc1 = mxfp8_decode_ue8m0(sh.pipe.sc[cur][r1][grp]);
+      const unsigned int sb0 = sh.pipe.sc[cur][r0][grp];
+      const unsigned int sb1 = sh.pipe.sc[cur][r1][grp];
+      const bool in_range = (sb0 >= 10u && sb0 <= 246u && sb1 >= 10u && sb1 <= 246u);
       const int x_col = (grp * 4 + t) ^ ((g & 1) << 2);
 
+      if (__all_sync(0xFFFFFFFFu, in_range)) {
+        mxfp8_prescale_w_bf16(a_lo, a_hi, sb0, sb1);
 #pragma unroll
-      for (int ms = 0; ms < 4; ++ms) {
-        if (ms < n_slices) {
-          const uint4 xv = sh.pipe.x[cur][ms * 8 + g][x_col];
-          float d0, d1, d2, d3;
-          ptx_mma_m16n8k16_bf16_z(
-              d0, d1, d2, d3, a_lo[0], a_lo[1], a_lo[2], a_lo[3], xv.x, xv.y);
-          ptx_mma_m16n8k16_bf16(
-              d0, d1, d2, d3, a_hi[0], a_hi[1], a_hi[2], a_hi[3], xv.z, xv.w);
-          tot[ms][0] = fmaf(sc0, d0, tot[ms][0]);
-          tot[ms][1] = fmaf(sc0, d1, tot[ms][1]);
-          tot[ms][2] = fmaf(sc1, d2, tot[ms][2]);
-          tot[ms][3] = fmaf(sc1, d3, tot[ms][3]);
+        for (int ms = 0; ms < 4; ++ms) {
+          if (ms < n_slices) {
+            const uint4 xv = sh.pipe.x[cur][ms * 8 + g][x_col];
+            ptx_mma_m16n8k16_bf16(
+                tot[ms][0], tot[ms][1], tot[ms][2], tot[ms][3],
+                a_lo[0], a_lo[1], a_lo[2], a_lo[3], xv.x, xv.y);
+            ptx_mma_m16n8k16_bf16(
+                tot[ms][0], tot[ms][1], tot[ms][2], tot[ms][3],
+                a_hi[0], a_hi[1], a_hi[2], a_hi[3], xv.z, xv.w);
+          }
+        }
+      } else {
+        const float sc0 = mxfp8_decode_ue8m0(sb0);
+        const float sc1 = mxfp8_decode_ue8m0(sb1);
+#pragma unroll
+        for (int ms = 0; ms < 4; ++ms) {
+          if (ms < n_slices) {
+            const uint4 xv = sh.pipe.x[cur][ms * 8 + g][x_col];
+            float d0, d1, d2, d3;
+            ptx_mma_m16n8k16_bf16_z(
+                d0, d1, d2, d3, a_lo[0], a_lo[1], a_lo[2], a_lo[3], xv.x, xv.y);
+            ptx_mma_m16n8k16_bf16(
+                d0, d1, d2, d3, a_hi[0], a_hi[1], a_hi[2], a_hi[3], xv.z, xv.w);
+            tot[ms][0] = fmaf(sc0, d0, tot[ms][0]);
+            tot[ms][1] = fmaf(sc0, d1, tot[ms][1]);
+            tot[ms][2] = fmaf(sc1, d2, tot[ms][2]);
+            tot[ms][3] = fmaf(sc1, d3, tot[ms][3]);
+          }
         }
       }
     }
@@ -237,30 +257,52 @@ R"cuda(
     unsigned int a_lo[4], a_hi[4];
     mxfp8_unpack_w_g32(w0.x, w0.y, w1.x, w1.y, a_lo, a_hi);
 
-    const float sc0 = (gn0 < N)
-        ? mxfp8_decode_ue8m0(scales[static_cast<size_t>(gn0) * sc_stride + grp_global])
-        : 0.0f;
-    const float sc1 = (gn1 < N)
-        ? mxfp8_decode_ue8m0(scales[static_cast<size_t>(gn1) * sc_stride + grp_global])
-        : 0.0f;
+    const unsigned int sb0 = (gn0 < N)
+        ? scales[static_cast<size_t>(gn0) * sc_stride + grp_global]
+        : 127u;
+    const unsigned int sb1 = (gn1 < N)
+        ? scales[static_cast<size_t>(gn1) * sc_stride + grp_global]
+        : 127u;
+    const bool in_range = (sb0 >= 10u && sb0 <= 246u && sb1 >= 10u && sb1 <= 246u);
     const size_t x_off = static_cast<size_t>(grp_global) * 4 + t;
 
+    if (__all_sync(0xFFFFFFFFu, in_range)) {
+      mxfp8_prescale_w_bf16(a_lo, a_hi, sb0, sb1);
 #pragma unroll
-    for (int ms = 0; ms < 4; ++ms) {
-      if (ms < n_slices) {
-        const int gm = m0 + ms * 8 + g;
-        const uint4 xv = (gm < M)
-            ? x_u4[static_cast<size_t>(gm) * x_stride_u4 + x_off]
-            : make_uint4(0u, 0u, 0u, 0u);
-        float d0, d1, d2, d3;
-        ptx_mma_m16n8k16_bf16_z(
-            d0, d1, d2, d3, a_lo[0], a_lo[1], a_lo[2], a_lo[3], xv.x, xv.y);
-        ptx_mma_m16n8k16_bf16(
-            d0, d1, d2, d3, a_hi[0], a_hi[1], a_hi[2], a_hi[3], xv.z, xv.w);
-        tot[ms][0] = fmaf(sc0, d0, tot[ms][0]);
-        tot[ms][1] = fmaf(sc0, d1, tot[ms][1]);
-        tot[ms][2] = fmaf(sc1, d2, tot[ms][2]);
-        tot[ms][3] = fmaf(sc1, d3, tot[ms][3]);
+      for (int ms = 0; ms < 4; ++ms) {
+        if (ms < n_slices) {
+          const int gm = m0 + ms * 8 + g;
+          const uint4 xv = (gm < M)
+              ? x_u4[static_cast<size_t>(gm) * x_stride_u4 + x_off]
+              : make_uint4(0u, 0u, 0u, 0u);
+          ptx_mma_m16n8k16_bf16(
+              tot[ms][0], tot[ms][1], tot[ms][2], tot[ms][3],
+              a_lo[0], a_lo[1], a_lo[2], a_lo[3], xv.x, xv.y);
+          ptx_mma_m16n8k16_bf16(
+              tot[ms][0], tot[ms][1], tot[ms][2], tot[ms][3],
+              a_hi[0], a_hi[1], a_hi[2], a_hi[3], xv.z, xv.w);
+        }
+      }
+    } else {
+      const float sc0 = (gn0 < N) ? mxfp8_decode_ue8m0(sb0) : 0.0f;
+      const float sc1 = (gn1 < N) ? mxfp8_decode_ue8m0(sb1) : 0.0f;
+#pragma unroll
+      for (int ms = 0; ms < 4; ++ms) {
+        if (ms < n_slices) {
+          const int gm = m0 + ms * 8 + g;
+          const uint4 xv = (gm < M)
+              ? x_u4[static_cast<size_t>(gm) * x_stride_u4 + x_off]
+              : make_uint4(0u, 0u, 0u, 0u);
+          float d0, d1, d2, d3;
+          ptx_mma_m16n8k16_bf16_z(
+              d0, d1, d2, d3, a_lo[0], a_lo[1], a_lo[2], a_lo[3], xv.x, xv.y);
+          ptx_mma_m16n8k16_bf16(
+              d0, d1, d2, d3, a_hi[0], a_hi[1], a_hi[2], a_hi[3], xv.z, xv.w);
+          tot[ms][0] = fmaf(sc0, d0, tot[ms][0]);
+          tot[ms][1] = fmaf(sc0, d1, tot[ms][1]);
+          tot[ms][2] = fmaf(sc1, d2, tot[ms][2]);
+          tot[ms][3] = fmaf(sc1, d3, tot[ms][3]);
+        }
       }
     }
   }
@@ -325,15 +367,15 @@ R"cuda(
       if (pass < n_passes) {
         const int s0 = pass * 2;
         const int s1 = s0 + 1;
-        sh.s_out[warp][2 * t][g]         = __float2bfloat16_rn(tot[s0][0]);
-        sh.s_out[warp][2 * t + 1][g]     = __float2bfloat16_rn(tot[s0][1]);
-        sh.s_out[warp][2 * t][g + 8]     = __float2bfloat16_rn(tot[s0][2]);
-        sh.s_out[warp][2 * t + 1][g + 8] = __float2bfloat16_rn(tot[s0][3]);
+        sh.s_out[warp][2 * t][g]         = mxfp8_epilogue<HAS_CLAMP>(tot[s0][0], clamp_scale);
+        sh.s_out[warp][2 * t + 1][g]     = mxfp8_epilogue<HAS_CLAMP>(tot[s0][1], clamp_scale);
+        sh.s_out[warp][2 * t][g + 8]     = mxfp8_epilogue<HAS_CLAMP>(tot[s0][2], clamp_scale);
+        sh.s_out[warp][2 * t + 1][g + 8] = mxfp8_epilogue<HAS_CLAMP>(tot[s0][3], clamp_scale);
         if (s1 < n_slices) {
-          sh.s_out[warp][8 + 2 * t][g]         = __float2bfloat16_rn(tot[s1][0]);
-          sh.s_out[warp][8 + 2 * t + 1][g]     = __float2bfloat16_rn(tot[s1][1]);
-          sh.s_out[warp][8 + 2 * t][g + 8]     = __float2bfloat16_rn(tot[s1][2]);
-          sh.s_out[warp][8 + 2 * t + 1][g + 8] = __float2bfloat16_rn(tot[s1][3]);
+          sh.s_out[warp][8 + 2 * t][g]         = mxfp8_epilogue<HAS_CLAMP>(tot[s1][0], clamp_scale);
+          sh.s_out[warp][8 + 2 * t + 1][g]     = mxfp8_epilogue<HAS_CLAMP>(tot[s1][1], clamp_scale);
+          sh.s_out[warp][8 + 2 * t][g + 8]     = mxfp8_epilogue<HAS_CLAMP>(tot[s1][2], clamp_scale);
+          sh.s_out[warp][8 + 2 * t + 1][g + 8] = mxfp8_epilogue<HAS_CLAMP>(tot[s1][3], clamp_scale);
         }
         __syncwarp();
         if (full_n16) {
@@ -341,10 +383,9 @@ R"cuda(
           const int half = lane & 1;
           const int r_loc = pass * 16 + r_in;
           if (r_loc < cnt) {
-            ptx_st_cs_u4(
-                reinterpret_cast<uint4*>(
-                    out_bf16 + static_cast<size_t>(m0 + r_loc) * N + w_col0) + half,
-                reinterpret_cast<const uint4*>(sh.s_out[warp][r_in])[half]);
+            *(reinterpret_cast<uint4*>(
+                  out_bf16 + static_cast<size_t>(m0 + r_loc) * N + w_col0) + half) =
+                reinterpret_cast<const uint4*>(sh.s_out[warp][r_in])[half];
           }
         } else {
           for (int i = lane; i < 256; i += 32) {
@@ -466,19 +507,26 @@ CUfunction mxfp8_dense_kernel(cu::Device& device, std::string_view entry) {
           "mxfp8_few_u4_1row<8, 8>",
           "mxfp8_few_u4_1row<16, 4>",
           "mxfp8_few_u4_1row<32, 4>",
-          "mxfp8_few_mma<1, false>",
-          "mxfp8_few_mma<1, true>",
-          "mxfp8_few_mma<2, false>",
-          "mxfp8_few_mma<2, true>",
-          "mxfp8_few_mma<3, false>",
-          "mxfp8_few_mma<3, true>",
-          "mxfp8_few_mma<4, false>",
-          "mxfp8_few_mma<4, true>",
+          "mxfp8_few_mma<1, false, false>",
+          "mxfp8_few_mma<1, false, true>",
+          "mxfp8_few_mma<1, true, false>",
+          "mxfp8_few_mma<2, false, false>",
+          "mxfp8_few_mma<2, false, true>",
+          "mxfp8_few_mma<2, true, false>",
+          "mxfp8_few_mma<3, false, false>",
+          "mxfp8_few_mma<3, false, true>",
+          "mxfp8_few_mma<3, true, false>",
+          "mxfp8_few_mma<4, false, false>",
+          "mxfp8_few_mma<4, false, true>",
+          "mxfp8_few_mma<4, true, false>",
           "mxfp8_splitk_reduce_f32_to_bf16",
+          "mxfp8_splitk_reduce_f32_to_bf16_clamp",
           "mxfp8_quantize_x_swizzled",
-          "mxfp8_prefill_bf16_bm64",
-          "mxfp8_prefill_bf16_bm32_bn64<false>",
-          "mxfp8_prefill_bf16_bm32_bn64<true>",
+          "mxfp8_prefill_bf16_bm64<false>",
+          "mxfp8_prefill_bf16_bm64<true>",
+          "mxfp8_prefill_bf16_bm32_bn64<false, false>",
+          "mxfp8_prefill_bf16_bm32_bn64<false, true>",
+          "mxfp8_prefill_bf16_bm32_bn64<true, false>",
       };
 
       const std::string_view src(
@@ -543,8 +591,8 @@ inline array alloc_persistent(
 // Persistent per-(device, stream) activation scratch workspace for direct
 // cublasLtMatmul MXFP8 prefill (`x_q` + `x_s_swizzled`; the shared 32 MiB
 // cuBLASLt workspace lives in `mlx_node_mxfp8_lt::Mxfp8LtWorkspace`).
-// Eliminates per-projection cudaMallocAsync churn and releases all buffers
-// back to the allocator when the stream goes idle.
+// Stays warm across consecutive prefill chunks and releases all buffers cleanly
+// on idle / memory-trim via `mlx_cuda_register_workspace_cleaner`.
 struct Mxfp8PrefillWorkspace {
   std::mutex mu;
   uint64_t use_gen = 0;
@@ -653,12 +701,107 @@ Mxfp8PrefillWorkspace& get_mxfp8_prefill_workspace(int dev, int stream_idx) {
   return map->try_emplace(key).first->second;
 }
 
+// Persistent per-(device, stream) Split-K FP32 partials workspace shared by
+// Mxfp8FewCuda and Mxfp8PrefillCuda (CUDA Graph safe via WAR barriers on reduce).
+struct Mxfp8SplitKWorkspace {
+  std::mutex mu;
+  uint64_t use_gen = 0;
+  size_t cap_elems = 0;  // float32 elements
+  std::optional<array> partials;
+
+  static size_t grow_cap(size_t need, size_t cur) {
+    constexpr size_t kMinElems = 65536;  // 256 KiB
+    size_t target = std::max(need, std::max(kMinElems, cur * 2));
+    target = ((target + 4095) / 4096) * 4096;
+    return target;
+  }
+
+  size_t allocated_bytes_locked() const noexcept {
+    return partials ? partials->nbytes() : 0;
+  }
+
+  void reset_locked() {
+    partials.reset();
+    cap_elems = 0;
+  }
+
+  void ensure_locked(size_t need_elems, cu::CommandEncoder& encoder) {
+    if (partials && need_elems <= cap_elems) {
+      return;
+    }
+    const size_t new_cap = grow_cap(need_elems, cap_elems);
+    if (new_cap > static_cast<size_t>(INT32_MAX)) {
+      throw std::overflow_error("Mxfp8SplitKWorkspace: partials size overflow");
+    }
+    array fresh = alloc_persistent({static_cast<int>(new_cap)}, float32, encoder);
+    if (partials) {
+      encoder.add_temporary(std::move(*partials));
+      partials.reset();
+    }
+    partials = std::move(fresh);
+    cap_elems = new_cap;
+  }
+};
+
+Mxfp8SplitKWorkspace& get_mxfp8_splitk_workspace(int dev, int stream_idx) {
+  static std::mutex mu;
+  static auto* map = new std::unordered_map<uint64_t, Mxfp8SplitKWorkspace>();
+  static const bool registered = []() {
+    mlx_cuda_register_workspace_cleaner([]() {
+      std::vector<Mxfp8SplitKWorkspace*> entries;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        entries.reserve(map->size());
+        for (auto& kv : *map) {
+          entries.push_back(&kv.second);
+        }
+      }
+      for (auto* ws : entries) {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        ++ws->use_gen;
+        ws->reset_locked();
+      }
+    });
+    return true;
+  }();
+  (void)registered;
+  const uint64_t key =
+      (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
+      static_cast<uint32_t>(stream_idx);
+  std::lock_guard<std::mutex> lk(mu);
+  return map->try_emplace(key).first->second;
+}
+
+array reserve_mxfp8_splitk_partials(
+    cu::CommandEncoder& encoder,
+    const Stream& stream,
+    size_t need_elems) {
+  auto& ws = get_mxfp8_splitk_workspace(
+      encoder.device().cuda_device(), stream.index);
+  uint64_t my_gen = 0;
+  size_t total_bytes = 0;
+  std::optional<array> ref;
+  {
+    std::lock_guard<std::mutex> lk(ws.mu);
+    ws.ensure_locked(need_elems, encoder);
+    my_gen = ++ws.use_gen;
+    total_bytes = ws.allocated_bytes_locked();
+    ref = ws.partials;
+  }
+  mlx_node_mxfp8_lt::schedule_idle_release(
+      ws, my_gen, total_bytes, encoder,
+      mlx_node_mxfp8_lt::kMxfp8LtIdleResidentBytes);
+  encoder.add_temporary(*ref);
+  return std::move(*ref);
+}
+
 // ============================================================================
 // 1. MXFP8 Dense Few-Row Linear (M = 1..32, K % 32 == 0, arbitrary N >= 1)
 // ============================================================================
 class Mxfp8FewCuda final : public UnaryPrimitive {
  public:
-  explicit Mxfp8FewCuda(Stream stream) : UnaryPrimitive(stream) {}
+  explicit Mxfp8FewCuda(Stream stream, float clamp_relu2_scale = 0.0f)
+      : UnaryPrimitive(stream), clamp_relu2_scale_(clamp_relu2_scale) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error("Mxfp8FewCuda requires CUDA");
@@ -679,6 +822,7 @@ class Mxfp8FewCuda final : public UnaryPrimitive {
 
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
     const bool has_mma = encoder.device().compute_capability_major() >= 8;
+    const bool has_clamp = (clamp_relu2_scale_ > 0.0f);
 
     auto bind_and_build_args = [&](const array& target_out) {
       encoder.set_input_array(x);
@@ -693,6 +837,7 @@ class Mxfp8FewCuda final : public UnaryPrimitive {
       args.append<int32_t>(M);
       args.append<int32_t>(N);
       args.append<int32_t>(K);
+      args.append<float>(clamp_relu2_scale_);
       return args;
     };
 
@@ -747,11 +892,17 @@ class Mxfp8FewCuda final : public UnaryPrimitive {
     }
 
     // Path 3: M in 5..=32 on sm_80+ -> 2-stage BK=256 cp.async.cg + BF16 TC MMA (+ Split-K)
-    static constexpr const char* kMmaEntries[4][2] = {
-        {"mxfp8_few_mma<1, false>", "mxfp8_few_mma<1, true>"},
-        {"mxfp8_few_mma<2, false>", "mxfp8_few_mma<2, true>"},
-        {"mxfp8_few_mma<3, false>", "mxfp8_few_mma<3, true>"},
-        {"mxfp8_few_mma<4, false>", "mxfp8_few_mma<4, true>"},
+    static constexpr const char* kMmaSingleEntries[4][2] = {
+        {"mxfp8_few_mma<1, false, false>", "mxfp8_few_mma<1, false, true>"},
+        {"mxfp8_few_mma<2, false, false>", "mxfp8_few_mma<2, false, true>"},
+        {"mxfp8_few_mma<3, false, false>", "mxfp8_few_mma<3, false, true>"},
+        {"mxfp8_few_mma<4, false, false>", "mxfp8_few_mma<4, false, true>"},
+    };
+    static constexpr const char* kMmaSplitEntries[4] = {
+        "mxfp8_few_mma<1, true, false>",
+        "mxfp8_few_mma<2, true, false>",
+        "mxfp8_few_mma<3, true, false>",
+        "mxfp8_few_mma<4, true, false>",
     };
     const int m_tile_idx = (M - 1) >> 3;
     const int row_blocks = (N + 15) / 16;
@@ -768,8 +919,11 @@ class Mxfp8FewCuda final : public UnaryPrimitive {
     }
 
     if (split_k > 1) {
-      array partials = alloc_temp({split_k, M, N}, float32, encoder);
-      auto fn = mxfp8_dense_kernel(encoder.device(), kMmaEntries[m_tile_idx][1]);
+      const size_t need_elems =
+          static_cast<size_t>(split_k) * static_cast<size_t>(M) * static_cast<size_t>(N);
+      array partials = reserve_mxfp8_splitk_partials(encoder, stream(), need_elems);
+      auto fn = mxfp8_dense_kernel(encoder.device(), kMmaSplitEntries[m_tile_idx]);
+      ensure_smem_carveout(fn, 100);
       auto args = bind_and_build_args(partials);
       encoder.add_kernel_node_raw(
           fn,
@@ -780,15 +934,23 @@ class Mxfp8FewCuda final : public UnaryPrimitive {
           args.args());
 
       auto red_fn = mxfp8_dense_kernel(
-          encoder.device(), "mxfp8_splitk_reduce_f32_to_bf16");
+          encoder.device(),
+          has_clamp ? "mxfp8_splitk_reduce_f32_to_bf16_clamp"
+                    : "mxfp8_splitk_reduce_f32_to_bf16");
       encoder.set_input_array(partials);
       encoder.set_output_array(out);
+      // Workspace CUDA Graph WAR barrier so the next split-K call cannot
+      // overwrite persistent partials before this reduction finishes reading.
+      encoder.set_output_array(partials);
       cu::KernelArgs red_args;
       red_args.append(partials);
       red_args.append(out);
       red_args.append<int32_t>(M);
       red_args.append<int32_t>(N);
       red_args.append<int32_t>(split_k);
+      if (has_clamp) {
+        red_args.append<float>(clamp_relu2_scale_);
+      }
       const int total = M * N;
       const int work = ((total & 3) == 0) ? (total >> 2) : total;
       encoder.add_kernel_node_raw(
@@ -801,7 +963,9 @@ class Mxfp8FewCuda final : public UnaryPrimitive {
       return;
     }
 
-    auto fn = mxfp8_dense_kernel(encoder.device(), kMmaEntries[m_tile_idx][0]);
+    auto fn = mxfp8_dense_kernel(
+        encoder.device(), kMmaSingleEntries[m_tile_idx][has_clamp ? 1 : 0]);
+    ensure_smem_carveout(fn, 100);
     auto args = bind_and_build_args(out);
     encoder.add_kernel_node_raw(
         fn,
@@ -814,13 +978,17 @@ class Mxfp8FewCuda final : public UnaryPrimitive {
 
   DEFINE_NAME(Mxfp8FewCuda)
   bool is_equivalent(const Primitive& other) const override {
-    return dynamic_cast<const Mxfp8FewCuda*>(&other) != nullptr;
+    const auto* rhs = dynamic_cast<const Mxfp8FewCuda*>(&other);
+    return rhs != nullptr && rhs->clamp_relu2_scale_ == clamp_relu2_scale_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     auto shape = inputs[0].shape();
     shape.back() = inputs[1].shape(0);
     return {std::move(shape)};
   }
+
+ private:
+  float clamp_relu2_scale_;
 };
 
 // ============================================================================
@@ -828,10 +996,15 @@ class Mxfp8FewCuda final : public UnaryPrimitive {
 // ============================================================================
 class Mxfp8PrefillCuda final : public UnaryPrimitive {
  public:
-  Mxfp8PrefillCuda(Stream stream, int mode, bool has_swizzled_scales)
+  Mxfp8PrefillCuda(
+      Stream stream,
+      int mode,
+      bool has_swizzled_scales,
+      float clamp_relu2_scale = 0.0f)
       : UnaryPrimitive(stream),
         mode_(mode),
-        has_swizzled_scales_(has_swizzled_scales) {}
+        has_swizzled_scales_(has_swizzled_scales),
+        clamp_relu2_scale_(clamp_relu2_scale) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error("Mxfp8PrefillCuda requires CUDA");
@@ -853,12 +1026,13 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
 
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
     const int cc_major = encoder.device().compute_capability_major();
+    const bool has_clamp = (clamp_relu2_scale_ > 0.0f);
 
-    const bool use_cublas_mxfp8 =
-        (mode_ == 0 && cc_major >= 10 && M >= mxfp8_cublas_min_m() &&
-         N >= 128 && (N % 128) == 0 && K >= 128 && (K % 128) == 0) ||
-        (mode_ == 2 && cc_major >= 10 && M >= 2 && N >= 16 &&
-         (N % 16) == 0 && K >= 128 && (K % 128) == 0);
+    const bool use_cublas_mxfp8 = !has_clamp &&
+        ((mode_ == 0 && cc_major >= 10 && M >= mxfp8_cublas_min_m() &&
+          N >= 128 && (N % 128) == 0 && K >= 128 && (K % 128) == 0) ||
+         (mode_ == 2 && cc_major >= 10 && M >= 2 && N >= 16 &&
+          (N % 16) == 0 && K >= 128 && (K % 128) == 0));
 
     if (use_cublas_mxfp8) {
       // Path A: Blackwell native MXFP8 x MXFP8 direct cached cublasLtMatmul
@@ -896,16 +1070,13 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
               static_cast<size_t>(pad_m) * static_cast<size_t>(pad_k32);
 
           auto& ws = get_mxfp8_prefill_workspace(dev_id, stream().index);
-          uint64_t my_gen = 0;
-          bool has_gen = false;
           std::optional<array> xq_ref;
           std::optional<array> xs_ref;
           bool reserved = false;
           try {
             std::lock_guard<std::mutex> lk(ws.mu);
             ws.ensure_locked(need_xq, need_xs, encoder);
-            my_gen = ++ws.use_gen;
-            has_gen = true;
+            ++ws.use_gen;
             xq_ref = ws.x_q;
             xs_ref = ws.x_s_swizzled;
             reserved = true;
@@ -929,15 +1100,6 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
             }
           }
 
-          if (has_gen) {
-            encoder.add_completed_handler([&ws, my_gen]() {
-              std::lock_guard<std::mutex> lk(ws.mu);
-              if (ws.use_gen == my_gen) {
-                ws.reset_locked();
-              }
-            });
-          }
-
           if (reserved && plan && plan->has_heuristic && !plan->unsupported) {
             encoder.add_temporary(*xq_ref);
             encoder.add_temporary(*xs_ref);
@@ -947,6 +1109,7 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
 
             auto qfn = mxfp8_dense_kernel(
                 encoder.device(), "mxfp8_quantize_x_swizzled");
+            ensure_smem_carveout(qfn, 0);
             encoder.set_input_array(x);
             encoder.set_output_array(x_q);
             encoder.set_output_array(x_s_swizzled);
@@ -959,9 +1122,9 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
             encoder.add_kernel_node_raw(
                 qfn,
                 dim3(static_cast<uint32_t>(K / 128),
-                     static_cast<uint32_t>(pad_m / 128),
+                     static_cast<uint32_t>(pad_m / 32),
                      1),
-                dim3(256, 1, 1),
+                dim3(128, 1, 1),
                 {},
                 0,
                 qargs.args());
@@ -1021,9 +1184,12 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
       }
 
       if (split_k > 1) {
-        array partials = alloc_temp({split_k, M, N}, float32, encoder);
+        const size_t need_elems =
+            static_cast<size_t>(split_k) * static_cast<size_t>(M) * static_cast<size_t>(N);
+        array partials = reserve_mxfp8_splitk_partials(encoder, stream(), need_elems);
         auto fn = mxfp8_dense_kernel(
-            encoder.device(), "mxfp8_prefill_bf16_bm32_bn64<true>");
+            encoder.device(), "mxfp8_prefill_bf16_bm32_bn64<true, false>");
+        ensure_smem_carveout(fn, 100);
         encoder.set_input_array(x);
         encoder.set_input_array(w);
         encoder.set_input_array(scales);
@@ -1036,6 +1202,7 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
         args.append<int32_t>(M);
         args.append<int32_t>(N);
         args.append<int32_t>(K);
+        args.append<float>(clamp_relu2_scale_);
         encoder.add_kernel_node_raw(
             fn,
             dim3(static_cast<uint32_t>(base_ctas64),
@@ -1047,15 +1214,23 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
             args.args());
 
         auto red_fn = mxfp8_dense_kernel(
-            encoder.device(), "mxfp8_splitk_reduce_f32_to_bf16");
+            encoder.device(),
+            has_clamp ? "mxfp8_splitk_reduce_f32_to_bf16_clamp"
+                      : "mxfp8_splitk_reduce_f32_to_bf16");
         encoder.set_input_array(partials);
         encoder.set_output_array(out);
+        // Workspace CUDA Graph WAR barrier so the next split-K call cannot
+        // overwrite persistent partials before this reduction finishes reading.
+        encoder.set_output_array(partials);
         cu::KernelArgs red_args;
         red_args.append(partials);
         red_args.append(out);
         red_args.append<int32_t>(M);
         red_args.append<int32_t>(N);
         red_args.append<int32_t>(split_k);
+        if (has_clamp) {
+          red_args.append<float>(clamp_relu2_scale_);
+        }
         const int total = M * N;
         const int work = ((total & 3) == 0) ? (total >> 2) : total;
         encoder.add_kernel_node_raw(
@@ -1069,7 +1244,10 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
       }
 
       auto fn = mxfp8_dense_kernel(
-          encoder.device(), "mxfp8_prefill_bf16_bm32_bn64<false>");
+          encoder.device(),
+          has_clamp ? "mxfp8_prefill_bf16_bm32_bn64<false, true>"
+                    : "mxfp8_prefill_bf16_bm32_bn64<false, false>");
+      ensure_smem_carveout(fn, 100);
       encoder.set_input_array(x);
       encoder.set_input_array(w);
       encoder.set_input_array(scales);
@@ -1082,6 +1260,7 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
       args.append<int32_t>(M);
       args.append<int32_t>(N);
       args.append<int32_t>(K);
+      args.append<float>(clamp_relu2_scale_);
       encoder.add_kernel_node_raw(
           fn,
           dim3(static_cast<uint32_t>(base_ctas64), 1, 1),
@@ -1093,7 +1272,11 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
     }
 
     // Path B2: Exact BF16-activation x MXFP8-weight BM=64 BN=128 BK=64 TC MMA
-    auto fn = mxfp8_dense_kernel(encoder.device(), "mxfp8_prefill_bf16_bm64");
+    auto fn = mxfp8_dense_kernel(
+        encoder.device(),
+        has_clamp ? "mxfp8_prefill_bf16_bm64<true>"
+                  : "mxfp8_prefill_bf16_bm64<false>");
+    ensure_smem_carveout(fn, 100);
     encoder.set_input_array(x);
     encoder.set_input_array(w);
     encoder.set_input_array(scales);
@@ -1106,6 +1289,7 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
     args.append<int32_t>(M);
     args.append<int32_t>(N);
     args.append<int32_t>(K);
+    args.append<float>(clamp_relu2_scale_);
     encoder.add_kernel_node_raw(
         fn,
         dim3(num_m_tiles64 * num_n_tiles128, 1, 1),
@@ -1119,7 +1303,8 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
   bool is_equivalent(const Primitive& other) const override {
     const auto* rhs = dynamic_cast<const Mxfp8PrefillCuda*>(&other);
     return rhs && rhs->mode_ == mode_ &&
-        rhs->has_swizzled_scales_ == has_swizzled_scales_;
+        rhs->has_swizzled_scales_ == has_swizzled_scales_ &&
+        rhs->clamp_relu2_scale_ == clamp_relu2_scale_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     auto shape = inputs[0].shape();
@@ -1130,23 +1315,19 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
  private:
   int mode_;
   bool has_swizzled_scales_;
+  float clamp_relu2_scale_;
 };
 
 }  // namespace
-}  // namespace mlx::core::mxfp8_dense_cuda
 
-// ============================================================================
-// Exported C FFI Entry Points
-// ============================================================================
-
-extern "C" mlx_array* mlx_mxfp8_few_cuda(
+mlx_array* mxfp8_few_with_clamp(
     mlx_array* x,
     mlx_array* w,
-    mlx_array* scales) {
+    mlx_array* scales,
+    float clamp_relu2_scale) {
   try {
-    using namespace mlx::core;
-    using namespace mlx::core::mxfp8_dense_cuda;
-    if (!x || !w || !scales || default_device() != Device::gpu) {
+    if (!x || !w || !scales || !std::isfinite(clamp_relu2_scale) ||
+        clamp_relu2_scale < 0.0f || default_device() != Device::gpu) {
       return nullptr;
     }
     const auto& xa = *reinterpret_cast<array*>(x);
@@ -1173,16 +1354,81 @@ extern "C" mlx_array* mlx_mxfp8_few_cuda(
     auto result = array(
         std::move(out_shape),
         bfloat16,
-        std::make_shared<Mxfp8FewCuda>(default_stream(Device::gpu)),
+        std::make_shared<Mxfp8FewCuda>(
+            default_stream(Device::gpu), clamp_relu2_scale),
         {xa, wa, sa});
     return reinterpret_cast<mlx_array*>(new array(std::move(result)));
   } catch (const std::exception& e) {
-    std::fprintf(stderr, "mlx_mxfp8_few_cuda: %s\n", e.what());
+    std::fprintf(stderr, "mxfp8_few_with_clamp: %s\n", e.what());
     return nullptr;
   } catch (...) {
-    std::fprintf(stderr, "mlx_mxfp8_few_cuda: unknown exception\n");
+    std::fprintf(stderr, "mxfp8_few_with_clamp: unknown exception\n");
     return nullptr;
   }
+}
+
+mlx_array* mxfp8_prefill_with_clamp(
+    mlx_array* x,
+    mlx_array* w,
+    mlx_array* scales,
+    int32_t mode,
+    float clamp_relu2_scale) {
+  try {
+    if (!x || !w || !scales || mode < 0 || mode > 2 ||
+        !std::isfinite(clamp_relu2_scale) || clamp_relu2_scale < 0.0f ||
+        default_device() != Device::gpu ||
+        cu::device(Device::gpu).compute_capability_major() < 8) {
+      return nullptr;
+    }
+    const auto& xa = *reinterpret_cast<array*>(x);
+    const auto& wa = *reinterpret_cast<array*>(w);
+    const auto& sa = *reinterpret_cast<array*>(scales);
+    if (xa.dtype() != bfloat16 || xa.ndim() < 2 ||
+        wa.dtype() != uint32 || wa.ndim() != 2 ||
+        sa.dtype() != uint8 || sa.ndim() != 2) {
+      return nullptr;
+    }
+    const int K = xa.shape(-1);
+    const int N = wa.shape(0);
+    if (K < 32 || (K % 32) != 0 || N < 1 ||
+        wa.shape(1) != K / 4 ||
+        sa.shape(0) != N || sa.shape(1) != K / 32) {
+      return nullptr;
+    }
+    const int64_t rows = static_cast<int64_t>(xa.size()) / K;
+    if (rows < 1 || rows > INT32_MAX) {
+      return nullptr;
+    }
+    auto out_shape = xa.shape();
+    out_shape.back() = N;
+    auto result = array(
+        std::move(out_shape),
+        bfloat16,
+        std::make_shared<Mxfp8PrefillCuda>(
+            default_stream(Device::gpu), mode, /*has_swizzled_scales=*/false,
+            clamp_relu2_scale),
+        {xa, wa, sa});
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "mxfp8_prefill_with_clamp: %s\n", e.what());
+    return nullptr;
+  } catch (...) {
+    std::fprintf(stderr, "mxfp8_prefill_with_clamp: unknown exception\n");
+    return nullptr;
+  }
+}
+
+}  // namespace mlx::core::mxfp8_dense_cuda
+
+// ============================================================================
+// Exported C FFI Entry Points
+// ============================================================================
+
+extern "C" mlx_array* mlx_mxfp8_few_cuda(
+    mlx_array* x,
+    mlx_array* w,
+    mlx_array* scales) {
+  return mlx::core::mxfp8_dense_cuda::mxfp8_few_with_clamp(x, w, scales, 0.0f);
 }
 
 extern "C" mlx_array* mlx_mxfp8_prefill_cuda(

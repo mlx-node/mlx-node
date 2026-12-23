@@ -41,8 +41,13 @@ button.legendItem {
   color: var(--text-muted);
 }
 
+.legendItem[data-kept] {
+  background: var(--row-active);
+  color: var(--foreground);
+}
+
 @media (hover: hover) and (pointer: fine) {
-  button.legendItem:hover {
+  button.legendItem:not([data-kept]):hover {
     background: var(--row-hover);
   }
 }
@@ -125,6 +130,13 @@ button.legendItem {
   text-align: right;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* The unit of a chart with no axes, at the start of its own line. */
+.unitLine {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  line-height: 1.2;
 }
 
 .gutter {
@@ -242,6 +254,26 @@ button.legendItem {
   top: 0;
   left: 0;
   pointer-events: none;
+}
+
+/* A tip that stays inside the box it stands in: long names wrap. */
+.floatTip {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  left: 0;
+  max-width: 100%;
+  pointer-events: none;
+}
+
+.floatTip .tooltip {
+  max-width: 240px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.floatTip .tooltipValue {
+  white-space: nowrap;
 }
 
 .tooltip {

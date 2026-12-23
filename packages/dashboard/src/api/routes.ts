@@ -55,6 +55,9 @@ import {
   handleChatQueueRemove,
   handleChatQueueSend,
   handleChatState,
+  handleChatUi,
+  handleChatUiInput,
+  handleChatUiPass,
   handleChatWorkAttachFile,
   handleChatWorkAttachFolder,
   handleChatWorkGit,
@@ -106,6 +109,7 @@ import {
   handleImageFamilyDelete,
   handleImageFile,
   handleImageReveal,
+  handleImagesDeleteFolders,
   handleImagesFailureDelete,
   handleImagesFailureRetry,
   handleImagesFolderReveal,
@@ -367,9 +371,12 @@ export const ROUTES: Route[] = [
   // Chat routes own agent processes and their streams, so they live with the transport. Only the list reads the
   // session folders synchronously, on the worker.
   mainRoute('GET', '/api/chat/state', handleChatState),
+  mainRoute('GET', '/api/chat/ui', handleChatUi),
   workerRoute('GET', '/api/chat/conversations', handleChatConversations),
   mainRoute('POST', '/api/chat/conversations', handleChatCreate, { successStatus: 201 }),
   mainRoute('POST', '/api/chat/conversations/:id/prompt', handleChatPrompt, { successStatus: 202 }),
+  mainRoute('POST', '/api/chat/conversations/:id/ui/input', handleChatUiInput, { successStatus: 202 }),
+  mainRoute('POST', '/api/chat/conversations/:id/ui/pass', handleChatUiPass, { successStatus: 202 }),
   mainRoute('POST', '/api/chat/conversations/:id/cancel', handleChatCancel),
   mainRoute('PATCH', '/api/chat/conversations/:id/queue/:qid', handleChatQueueEdit),
   mainRoute('DELETE', '/api/chat/conversations/:id/queue/:qid', handleChatQueueRemove),
@@ -502,6 +509,7 @@ export const ROUTES: Route[] = [
   mainRoute('POST', '/api/images/:id/reveal', handleImageReveal),
   mainRoute('POST', '/api/images/reveal-folder', handleImagesFolderReveal),
   mainRoute('POST', '/api/images/unload', handleImagesUnload),
+  mainRoute('POST', '/api/images/delete-folders', handleImagesDeleteFolders),
   // What's new after an update: one small file, read and written with async fs.
   mainRoute('GET', '/api/app/whats-new', handleWhatsNew),
   mainRoute('POST', '/api/app/whats-new/seen', handleWhatsNewSeen),

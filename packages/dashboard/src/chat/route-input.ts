@@ -15,6 +15,7 @@ import {
   type McpValue,
 } from './agent/elicit.js';
 import { OPTIONS_MAX, QUESTIONS_MAX, type QuestionAnswerInput } from './agent/questions.js';
+import { ANSWER_TOKENS_MAX, ANSWER_TOKENS_MIN, isAnswerTokens } from './answer-tokens.js';
 import {
   ATTACH_MAX,
   attachmentView,
@@ -29,6 +30,7 @@ import {
   isFileSize,
   isFolderNoteText,
   isModelNoteText,
+  isUiNoteText,
   isFolderPathText,
   isPdfNoteText,
   isStageId,
@@ -73,6 +75,9 @@ import {
   type RewindMode,
   type ThinkingLevel,
 } from './types.js';
+import type { UiFenceRef } from './ui/feed.js';
+import { UI_NODE_ID_MAX } from './ui/store.js';
+import type { UiEvent, UiInput, UiValue } from './ui/types.js';
 import { UPLOAD_CHUNK_MAX_BYTES, UPLOAD_MAX_BYTES, type UploadChunk } from './upload-store.js';
 
 export const MAX_TEXT_CHARS = 100_000;
@@ -159,7 +164,15 @@ function checkAttachment(item: unknown): { attachment: AttachmentInput; textByte
     if (!checkName(name)) throw refused;
     if (typeof text !== 'string' || !wellFormed(text) || text.includes('\0') || text.trim() === '') throw refused;
     // The transcript reader takes a resource that starts with a note's line as that note.
-    if (isPdfNoteText(text) || isFolderNoteText(text) || isFileNoteText(text) || isModelNoteText(text)) throw refused;
+    if (
+      isPdfNoteText(text) ||
+      isFolderNoteText(text) ||
+      isFileNoteText(text) ||
+      isModelNoteText(text) ||
+      isUiNoteText(text)
+    ) {
+      throw refused;
+    }
     const textBytes = numberedBytes(text);
     if (textBytes > FILE_NUMBERED_MAX_BYTES) throw refused;
     return { attachment: { kind: 'file', name: safeName(name), text }, textBytes };
@@ -349,11 +362,72 @@ export interface PromptInput {
   plan?: boolean;
   /** While the conversation is busy the message joins its queue (`queue`), or goes to the running answer (`now`). */
   whenBusy?: 'queue' | 'now';
+  /** The message is a view's Button, Option or Fix: its sent mark and its hidden note. */
+  uiEvent?: UiEvent;
+}
+
+const UI_INDEX_MAX = 0xffff_ffff;
+const UI_KEY_MAX = 64;
+const UI_NAME_MAX = 256;
+const UI_CLIENT_MAX = 64;
+/** Characters of an input's value as JSON at most. */
+const UI_VALUE_MAX_CHARS = 64 * 1024;
+
+function uiIndex(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= UI_INDEX_MAX;
+}
+
+function uiText(value: unknown, max: number): value is string {
+  return typeof value === 'string' && value.length <= max;
+}
+
+/** `{entry, ordinal, key, node, kind}`: a Button or an Option of a fence (`send`), or Fix of a broken one (`fix`). */
+export function uiEventInput(value: unknown): UiEvent {
+  const shape = bad('Field "uiEvent" must be {entry, ordinal, key, node, kind}.');
+  if (!isPlainObject(value) || !hasExactKeys(value, ['entry', 'ordinal', 'key', 'node', 'kind'])) throw shape;
+  const { entry, ordinal, key, node, kind } = value;
+  if (!uiIndex(entry) || !uiIndex(ordinal) || !uiText(key, UI_KEY_MAX) || !uiText(node, UI_NODE_ID_MAX)) throw shape;
+  if (kind !== 'send' && kind !== 'fix') throw shape;
+  return { entry, ordinal, key, node, kind };
+}
+
+/** `{entry, ordinal, key}`: one fence, by the key the client holds. */
+export function uiFenceInput(body: unknown): UiFenceRef {
+  const shape = bad('The body must be {entry, ordinal, key}.');
+  if (!isPlainObject(body) || !hasExactKeys(body, ['entry', 'ordinal', 'key'])) throw shape;
+  const { entry, ordinal, key } = body;
+  if (!uiIndex(entry) || !uiIndex(ordinal) || !uiText(key, UI_KEY_MAX)) throw shape;
+  return { entry, ordinal, key };
+}
+
+/**
+ * `{entry, ordinal, key, name, value, client, n}`: a bound control moved. The shape only: the engine checks the value
+ * against the control that binds `name`, and the client and its count.
+ */
+export function uiInputInput(body: unknown): UiInput {
+  const shape = bad('The body must be {entry, ordinal, key, name, value, client, n}.');
+  if (!isPlainObject(body) || !hasExactKeys(body, ['entry', 'ordinal', 'key', 'name', 'value', 'client', 'n'])) {
+    throw shape;
+  }
+  const { entry, ordinal, key, name, value, client, n } = body;
+  if (!uiIndex(entry) || !uiIndex(ordinal) || !uiText(key, UI_KEY_MAX) || !uiText(name, UI_NAME_MAX)) throw shape;
+  if (!uiText(client, UI_CLIENT_MAX) || typeof n !== 'number' || !Number.isFinite(n)) throw shape;
+  const json = JSON.stringify(value) as string | undefined;
+  if (json === undefined) throw shape;
+  if (json.length > UI_VALUE_MAX_CHARS) throw bad('Field "value" is too long.');
+  return { entry, ordinal, key, name, value: value as UiValue, client, n };
 }
 
 /** `plan` is Work only: the service refuses it for a Chat conversation. */
 export function promptInput(body: unknown): PromptInput {
-  const record = exactBody(body, { text: 'string', attachments: 'array', plan: 'boolean', whenBusy: 'string' }, [
+  let rest = body;
+  let uiEvent: UiEvent | undefined;
+  if (isPlainObject(body) && Object.hasOwn(body, 'uiEvent')) {
+    const { uiEvent: raw, ...others } = body;
+    uiEvent = uiEventInput(raw);
+    rest = others;
+  }
+  const record = exactBody(rest, { text: 'string', attachments: 'array', plan: 'boolean', whenBusy: 'string' }, [
     'text',
   ]);
   const whenBusy = record.whenBusy;
@@ -367,6 +441,7 @@ export function promptInput(body: unknown): PromptInput {
     ...(attachments === undefined ? {} : { attachments }),
     ...(record.plan === undefined ? {} : { plan: record.plan as boolean }),
     ...(whenBusy === undefined ? {} : { whenBusy }),
+    ...(uiEvent === undefined ? {} : { uiEvent }),
   };
 }
 
@@ -884,28 +959,40 @@ export function providerKeyInput(body: unknown): { key: string } {
 export interface WorkSettingsPatch {
   claudeCode?: boolean;
   defaultPermissionMode?: PermissionMode;
+  maxAnswerTokens?: number;
   up?: boolean;
   temp?: string;
 }
 
 /**
- * `PUT /api/chat/work/settings`: `{claudeCode}` or `{defaultPermissionMode, up?, temp?}`, never both; `up` and
- * `temp` only with `defaultPermissionMode`.
+ * `PUT /api/chat/work/settings`: `{claudeCode}`, `{defaultPermissionMode, up?, temp?}` or `{maxAnswerTokens}`, exactly
+ * one; `up` and `temp` only with `defaultPermissionMode`.
  */
 export function workSettingsInput(body: unknown): WorkSettingsPatch {
   const record = exactBody(
     body,
-    { claudeCode: 'boolean', defaultPermissionMode: 'string', up: 'boolean', temp: 'string' },
+    {
+      claudeCode: 'boolean',
+      defaultPermissionMode: 'string',
+      maxAnswerTokens: 'number',
+      up: 'boolean',
+      temp: 'string',
+    },
     [],
   );
-  const mode = record.defaultPermissionMode;
-  if ((mode === undefined) === (record.claudeCode === undefined)) {
-    throw bad('Name one setting: "claudeCode" or "defaultPermissionMode".');
+  const { claudeCode, defaultPermissionMode: mode, maxAnswerTokens } = record;
+  if ([claudeCode, mode, maxAnswerTokens].filter((value) => value !== undefined).length !== 1) {
+    throw bad('Name one setting: "claudeCode", "defaultPermissionMode" or "maxAnswerTokens".');
   }
-  if (record.claudeCode !== undefined) {
-    if (record.up !== undefined || record.temp !== undefined)
-      throw bad('Fields "up" and "temp" go with "defaultPermissionMode".');
-    return { claudeCode: record.claudeCode as boolean, up: false };
+  if (mode === undefined && (record.up !== undefined || record.temp !== undefined)) {
+    throw bad('Fields "up" and "temp" go with "defaultPermissionMode".');
+  }
+  if (claudeCode !== undefined) return { claudeCode: claudeCode as boolean, up: false };
+  if (maxAnswerTokens !== undefined) {
+    if (!isAnswerTokens(maxAnswerTokens)) {
+      throw bad(`Field "maxAnswerTokens" must be a whole number from ${ANSWER_TOKENS_MIN} to ${ANSWER_TOKENS_MAX}.`);
+    }
+    return { maxAnswerTokens };
   }
   if (mode !== 'ask' && mode !== 'auto' && mode !== 'bypass') {
     throw bad('Field "defaultPermissionMode" must be "ask", "auto" or "bypass".');

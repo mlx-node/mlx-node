@@ -1,4 +1,15 @@
-import { ArrowUpRight, Download, Info, Power, RotateCcw, Scale, TriangleAlert, X, type LucideIcon } from 'lucide-react';
+import {
+  ArrowUpRight,
+  Download,
+  Info,
+  Power,
+  RotateCcw,
+  Scale,
+  Sparkles,
+  TriangleAlert,
+  X,
+  type LucideIcon,
+} from 'lucide-react';
 import { useState, type ReactElement, type ReactNode } from 'react';
 
 import { ButtonLink } from '../../components/arc-x/button-link/button-link';
@@ -26,6 +37,7 @@ import {
   useRemoteSnapshot,
 } from '../../lib/remote';
 import { toast } from '../../lib/toast';
+import { kept, useKept } from '../system-one/kept-state';
 import { bytesText } from './bytes';
 import styles from './composer.module.css';
 import { drawWhenReadyCell, retriedRun, type StoppedRun } from './draft';
@@ -305,6 +317,49 @@ export function LicenseComposerNotice({
         {IMAGES.license.read}
         <ArrowUpRight size={14} strokeWidth={1.75} aria-hidden="true" />
       </ButtonLink>
+    </Notice>
+  );
+}
+
+const REWRITER_HINT_DISMISSED_KEY = 'portato.images.rewriterHintDismissed';
+
+function readRewriterHintDismissed(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(REWRITER_HINT_DISMISSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+const rewriterHintDismissedCell = kept<boolean>(readRewriterHintDismissed());
+
+export function useRewriterHintDismissed(): boolean {
+  const [dismissed] = useKept(rewriterHintDismissedCell);
+  return dismissed;
+}
+
+export function dismissRewriterHint(): void {
+  rewriterHintDismissedCell.set(true);
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(REWRITER_HINT_DISMISSED_KEY, '1');
+  } catch {
+    // Ignore storage quota or private-mode restrictions; in-memory state stays updated.
+  }
+}
+
+/** One-time quiet hint when core Qwen-Image-2.1 is ready and neither prompt rewriter is installed. */
+export function RewriterHintNotice({
+  onModels,
+  onDismiss,
+}: {
+  onModels: () => void;
+  onDismiss: () => void;
+}): ReactElement {
+  return (
+    <Notice icon={Sparkles} text={W.rewriterHint} onClose={onDismiss}>
+      <Button type="button" variant="secondary" size="sm" onClick={onModels}>
+        {W.getRewriters}
+      </Button>
     </Notice>
   );
 }

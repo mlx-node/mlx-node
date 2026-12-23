@@ -459,10 +459,11 @@ fn build_governor_paged_pools_inner(
     governor: &'static Governor,
     activations: Activations,
 ) -> Result<MuseGovernorPagedPools> {
-    if plan.kv_format == KvFormat::Nvfp4 {
-        return Err(Error::from_reason(
-            "Muse-Glimmer paged KV pools do not support nvfp4; use 'int8' or 'bf16'",
-        ));
+    if matches!(plan.kv_format, KvFormat::Nvfp4 | KvFormat::Fp8) {
+        return Err(Error::from_reason(format!(
+            "Muse-Glimmer paged KV pools do not support {}; use 'int8' or 'bf16'",
+            plan.kv_format.as_str()
+        )));
     }
     let block_size = plan.block_size;
     let max_model_len = plan.effective_window_tokens.max(block_size);

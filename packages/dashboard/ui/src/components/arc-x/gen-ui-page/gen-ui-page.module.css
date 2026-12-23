@@ -1,0 +1,125 @@
+/* On the top edge of the view, where its round corner has ended. */
+.corner {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  right: var(--space-5);
+  opacity: 0;
+  translate: 0 -50%;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.corner[data-in-sight],
+.corner:focus-within,
+:hover > .corner {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .corner {
+    opacity: 1;
+  }
+}
+
+.corner[data-in-sight][data-arrives] {
+  animation: page-button-in var(--duration-standard) var(--ease-enter);
+}
+
+@keyframes page-button-in {
+  from {
+    opacity: 0;
+  }
+}
+
+.open.open {
+  width: var(--space-6);
+  height: var(--space-6);
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-inset);
+  background: var(--surface-raised);
+  color: var(--text-secondary);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .open.open:hover {
+    border-color: var(--border-strong);
+    color: var(--foreground);
+  }
+}
+
+/* Until the page is gone it takes the second click of a double click, which would land on what comes to light. */
+.shield {
+  position: absolute;
+  inset: 0;
+  pointer-events: auto;
+}
+
+.page {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--background);
+  box-shadow: var(--shadow-floating);
+  color: var(--foreground);
+  pointer-events: auto;
+  scrollbar-gutter: stable;
+}
+
+.page:focus {
+  outline: none;
+}
+
+/* The bar of the chat, in its place. */
+.bar {
+  position: sticky;
+  z-index: 3;
+  top: 0;
+  display: flex;
+  min-height: var(--chat-bar-height);
+  box-sizing: border-box;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+
+.title {
+  min-width: 0;
+  flex: 1 1 auto;
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+/* The words of a view take the type of the answer, and the parts measure this column as they measure the block. */
+.column {
+  container: gen-ui / inline-size;
+  display: grid;
+  box-sizing: content-box;
+  max-width: 860px;
+  min-width: 0;
+  gap: var(--space-2);
+  margin-inline: auto;
+  padding: var(--space-6) var(--space-6) var(--space-12);
+  font-family: var(--font-reading);
+  font-size: var(--text-reading);
+  letter-spacing: var(--tracking-reading);
+  line-height: var(--leading-prose);
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .corner {
+    transition: none;
+  }
+
+  .corner[data-in-sight][data-arrives] {
+    animation: none;
+  }
+}

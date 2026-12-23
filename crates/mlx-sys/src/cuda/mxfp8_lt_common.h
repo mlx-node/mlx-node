@@ -22,6 +22,7 @@
 namespace mlx_node_mxfp8_lt {
 
 constexpr size_t kMxfp8LtWorkspaceBytes = 32u << 20;
+constexpr size_t kMxfp8LtIdleResidentBytes = 16u << 20;
 
 inline uint8_t mxfp8_ptr_align_bucket(const void* ptr) {
   if (!ptr) {
@@ -328,6 +329,10 @@ struct Mxfp8LtWorkspace {
     return ((need + step - 1) / step) * step;
   }
 
+  size_t allocated_bytes_locked() const noexcept {
+    return lt_ws ? lt_ws->nbytes() : 0;
+  }
+
   void reset_locked() {
     lt_ws.reset();
     cap_lt_ws = 0;
@@ -390,6 +395,25 @@ inline Mxfp8LtWorkspace& get_mxfp8_lt_workspace(int dev, int stream_idx) {
   return map->try_emplace(key).first->second;
 }
 
+template <typename Workspace>
+inline void schedule_idle_release(
+    Workspace& ws,
+    uint64_t my_gen,
+    size_t allocated_bytes,
+    mlx::core::cu::CommandEncoder& encoder,
+    size_t keep_resident_bytes = kMxfp8LtIdleResidentBytes) {
+  if (allocated_bytes <= keep_resident_bytes) {
+    return;
+  }
+  encoder.add_completed_handler([&ws, my_gen, keep_resident_bytes]() {
+    std::lock_guard<std::mutex> lk(ws.mu);
+    if (ws.use_gen == my_gen &&
+        ws.allocated_bytes_locked() > keep_resident_bytes) {
+      ws.reset_locked();
+    }
+  });
+}
+
 // Launch Blackwell native MXFP8 x MXFP8 cublasLtMatmul (VEC32_UE8M0) on
 // pre-quantized E4M3 tensors with F8_128x4 swizzled UE8M0 scales:
 //   out [M, N] (BF16) = x_q [M, K] (E4M3) @ w^T [K, N] (E4M3)
@@ -449,22 +473,20 @@ inline bool try_launch_mxfp8_cublaslt_prequant(
   if (ws_bytes > 0) {
     auto& lt_ws = get_mxfp8_lt_workspace(dev_id, s.index);
     uint64_t my_gen = 0;
+    size_t alloc_bytes = 0;
     try {
       std::lock_guard<std::mutex> lk(lt_ws.mu);
       lt_ws.ensure_locked(ws_bytes, encoder);
       my_gen = ++lt_ws.use_gen;
+      alloc_bytes = lt_ws.allocated_bytes_locked();
       lt_ws_ref = lt_ws.lt_ws;
     } catch (const std::exception&) {
       (void)cudaGetLastError();
       return false;
     }
     encoder.add_temporary(*lt_ws_ref);
-    encoder.add_completed_handler([&lt_ws, my_gen]() {
-      std::lock_guard<std::mutex> lk(lt_ws.mu);
-      if (lt_ws.use_gen == my_gen) {
-        lt_ws.reset_locked();
-      }
-    });
+    schedule_idle_release(
+        lt_ws, my_gen, alloc_bytes, encoder, kMxfp8LtIdleResidentBytes);
   }
 
   cublasStatus_t st = cublasLtMatmulDescSetAttribute(

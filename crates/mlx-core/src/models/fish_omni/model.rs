@@ -28,7 +28,7 @@ use crate::engine::params::{
     generated_capacity_hint,
 };
 use crate::engine::penalties::{
-    ReasoningTracker, apply_all_penalties, apply_suppressed_open_token,
+    ReasoningTracker, apply_all_penalties_with_prompt_len, apply_suppressed_open_token,
 };
 use crate::engine::plan::{
     DecoderPlan, ExecutionPlan, MediaCapabilities, MediaPlan, SpeculativeKind, SpeculativePlan,
@@ -1300,7 +1300,12 @@ impl FishOmniInner {
                 profiler.end_prefill();
 
                 let _stream_ctx = StreamContext::new(generation_stream);
-                let last_logits = apply_all_penalties(last_logits, &token_history, p)?;
+                let last_logits = apply_all_penalties_with_prompt_len(
+                    last_logits,
+                    &token_history,
+                    token_history.len(),
+                    p,
+                )?;
                 let last_logits = apply_suppressed_open_token(last_logits, &reasoning_tracker)?;
                 let y = sample(&last_logits, p.sampling_config)?;
                 MxArray::eval_arrays_with_context(

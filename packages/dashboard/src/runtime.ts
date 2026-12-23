@@ -62,6 +62,7 @@ import { redactDeep, redactEntry } from './chat/redact.js';
 import { noBody } from './chat/route-input.js';
 import { ChatService, type EngineHost, webServerScript, type AgentResolution } from './chat/service.js';
 import type { AppEnd, ChatHostEvent, ConversationEvent } from './chat/types.js';
+import type { GenuiModule } from './chat/ui/types.js';
 import { UserSkillsService, type UserSkillsServiceOptions } from './chat/user-skills/service.js';
 import type { GitDeps } from './chat/work-git.js';
 import { CodingAgentsService } from './coding-agents.js';
@@ -317,6 +318,11 @@ export interface DashboardRuntimeOptions {
   /** Where coding-agent instruction files are looked up. Tests and the dev harness pass a sandbox. */
   codingAgents?: Pick<CodingAgentsOptions, 'home' | 'env'>;
   chat?: ChatRuntimeOptions;
+  /**
+   * Loads the generated UI engine: the entries pass `() => import('@mlx-node/genui')`, so this module has no edge to
+   * the addon. Without it views draw as code.
+   */
+  genui?: () => Promise<GenuiModule>;
   /** System One history file override (tests / dev harness). Default `~/.mlx-node/desktop/systemone-history.json`. */
   systemOneHistoryPath?: string;
   /** The Images page's pictures folder (tests / dev harness). Default `~/.mlx-node/images`. */
@@ -896,6 +902,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       return host !== undefined && host.mode !== 'off' && host.devices.some((device) => device.push === true);
     },
     gitDeps: chatOpts.gitDeps,
+    genui: opts.genui,
   });
   const stopReachWatch = remoteFeed.subscribe(() => chat.reachChanged());
   const userSkills = new UserSkillsService({

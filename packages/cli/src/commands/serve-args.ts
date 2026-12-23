@@ -28,7 +28,7 @@ export interface ServeArgs {
   preload?: string;
   authToken?: string;
   modelResidency?: 'capability' | 'single';
-  kvFormat?: 'int8' | 'bf16';
+  kvFormat?: 'fp8' | 'int8' | 'bf16';
   maxMemoryBytes?: number;
   maxContextTokens?: number;
   decodeShare?: number;
@@ -114,8 +114,8 @@ export function parseServeArgs(
   if (modelResidency !== undefined && modelResidency !== 'single' && modelResidency !== 'capability')
     throw new Error('--model-residency must be capability or single');
   const kvFormat = values['kv-format'];
-  if (kvFormat !== undefined && kvFormat !== 'int8' && kvFormat !== 'bf16')
-    throw new Error('--kv-format must be int8 or bf16');
+  if (kvFormat !== undefined && kvFormat !== 'fp8' && kvFormat !== 'int8' && kvFormat !== 'bf16')
+    throw new Error('--kv-format must be fp8, int8, or bf16');
   const maxMemoryText = values['max-memory'];
   const maxMemoryBytes = maxMemoryText === undefined ? undefined : parseMaxMemory(maxMemoryText);
   const maxContextText = values['max-context'];

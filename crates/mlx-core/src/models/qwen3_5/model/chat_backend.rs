@@ -495,9 +495,12 @@ impl ChatBackend for Qwen35Inner {
         if self.active_scheduled_seq.is_none() {
             self.restore_barrier_session_if_parked();
         }
-        self.dflash2_states.clear_seq_prefix_breakpoints(0);
-        self.multimodal_turn_entry(args)
-            .map_err(|error| crate::models::qwen3_5::dflash2_turn::whole_turn_oom(self, error))
+        let seq_id = self.active_scheduled_seq.unwrap_or(0);
+        let result = self
+            .multimodal_turn_entry(args)
+            .map_err(|error| crate::models::qwen3_5::dflash2_turn::whole_turn_oom(self, error));
+        self.dflash2_states.clear_seq_prefix_breakpoints(seq_id);
+        result
     }
 }
 

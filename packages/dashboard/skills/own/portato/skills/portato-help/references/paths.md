@@ -37,7 +37,7 @@ The models folder can be moved: `modelsDir` in `settings.json` wins, then the va
 | `metrics/runtime/live-<pid>.json`      | Loaded models, context windows, engine version. No secret                  | Yes          |
 | `metrics/traces/*.jsonl`               | One row per answer: timings, token counts, outcome. No text                | Yes          |
 | `chat/providers.json`                  | The chosen web search provider and page reader. No keys                    | Yes          |
-| `chat/work-settings.json`              | Claude Code in Work and default Work permission mode                       | Yes          |
+| `chat/work-settings.json`              | Max output tokens (Chat and Work), Claude Code in Work, default Work permission mode | Yes          |
 | `chat/never-allow.json`                | Never allow rules per folder                                               | Yes          |
 | `chat/plugins/`                        | Skills the app installs, this one included. The app writes them again      | Yes          |
 | `chat/gmail.json`, `chat/gmail-drafts/`, `chat/gmail/` | Gmail account addresses/switches (no tokens), draft send records, local `mlx_gmail` socket | Never |

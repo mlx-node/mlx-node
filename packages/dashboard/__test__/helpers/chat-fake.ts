@@ -30,6 +30,7 @@ import {
   type TurnResult,
 } from '../../src/chat/agent/agent-host.js';
 import type { InferenceEndpoint } from '../../src/chat/agent/endpoint.js';
+import { ANSWER_TOKENS_DEFAULT } from '../../src/chat/answer-tokens.js';
 import { readWorkIndexSync, workIds } from '../../src/chat/index-file.js';
 import { chatPaths, type ChatPaths } from '../../src/chat/paths.js';
 import { MemorySecretStore, type SecretStore } from '../../src/chat/providers/secrets.js';
@@ -284,6 +285,7 @@ export async function fakeHost(name: string, options: FakeHostOptions = {}): Pro
       options.readEndpoint === undefined ? async () => endpoint.current : () => options.readEndpoint!(endpoint),
     providers: options.providers ?? noProviders(),
     clientVersion: '0.0.0-test',
+    maxAnswerTokens: () => ANSWER_TOKENS_DEFAULT,
     chatSkills: { help: 'TEST CHAT HELP', web: 'TEST CHAT WEB' },
     webServer: options.webServer ?? { command: process.execPath, script: join(root, 'no-server.js') },
     baseEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: userHome, ...options.env },
@@ -544,6 +546,8 @@ export interface FakeServiceOptions {
   modelSize?: ChatServiceOptions['modelSize'];
   /** The agent to start instead of the fake one. */
   launch?: AgentLaunch;
+  /** The generated UI engine's loader (default: none, so views draw as code). */
+  genui?: ChatServiceOptions['genui'];
 }
 
 export interface FakeService {
@@ -658,6 +662,7 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
             browserServer: { command: process.execPath, script: join(root, 'no-browser.js') },
           }),
       ...(options.logins === undefined ? {} : { logins: options.logins }),
+      ...(options.genui === undefined ? {} : { genui: options.genui }),
     });
   const records = (): Json[] => readRecords(recordTo);
   const fake: FakeService = {

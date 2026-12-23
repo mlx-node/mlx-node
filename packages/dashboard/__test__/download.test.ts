@@ -54,6 +54,7 @@ import {
   deleteLocalModel,
   discoverLocalModels,
   isModelInstalled,
+  isPartInstalled,
   readCompletion,
   summarizeForeignEntry,
 } from '../src/models.js';
@@ -1659,6 +1660,157 @@ describe('DownloadManager', () => {
     it('is refused where the models do not run', () => {
       const manager = new DownloadManager({ modelsDir, cacheDir, platform: 'freebsd', fetchImpl: makeFetchImpl({}) });
       expect(() => manager.start(slug)).toThrow('not a folder of the model catalog');
+    });
+
+    it('downloads primary files and official assetsRepo sidecars for prompt rewriter parts without taking stripped GGUF-repo sidecars', async () => {
+      const t2iPart = IMAGE_PART_CATALOG.find((part) => part.hfRepo === 'lightx2v/Qwen-Image-2.1-PE-T2I-GGUF-Q8_0')!;
+      const i2iPart = IMAGE_PART_CATALOG.find((part) => part.hfRepo === 'lightx2v/Qwen-Image-2.1-PE-I2I-GGUF-Q8_0')!;
+      const t2iSlug = catalogPartSlug(t2iPart);
+      const i2iSlug = catalogPartSlug(i2iPart);
+
+      const primarySha = SHA_A;
+      const assetsSha = SHA_NEW;
+      const i2iAssetsSha = 'cccccccccccccccccccccccccccccccccccccccc';
+      hub.shaByRepo[t2iPart.hfRepo] = primarySha;
+      hub.shaByRepo[t2iPart.assetsRepo!] = assetsSha;
+      hub.shaByRepo[i2iPart.hfRepo] = primarySha;
+      hub.shaByRepo[i2iPart.assetsRepo!] = i2iAssetsSha;
+
+      const t2iFiles: Record<string, Buffer> = {
+        'Qwen-Image-2.1-PE-T2I-Q8_0.gguf': Buffer.alloc(128, 1),
+        'system_prompt.txt': Buffer.from('rewrite create prompt'),
+        'config.json': Buffer.from(JSON.stringify({ model_type: 'qwen3_5' })),
+        'tokenizer.json': Buffer.from('{"version":"1.0"}'),
+        'tokenizer_config.json': Buffer.from('{"tokenizer_class":"Qwen2Tokenizer"}'),
+        'chat_template.jinja': Buffer.from('{% for m in messages %}official-template{% endfor %}'),
+        'processor_config.json': Buffer.from('{"processor_class":"Qwen2VLProcessor"}'),
+        'generation_config.json': Buffer.from('{"max_new_tokens":1024}'),
+      };
+      const i2iFiles: Record<string, Buffer> = {
+        'Qwen-Image-2.1-PE-I2I-Q8_0.gguf': Buffer.alloc(128, 2),
+        'mmproj-Qwen-Image-2.1-PE-I2I-BF16.gguf': Buffer.alloc(64, 3),
+        'system_prompt.txt': Buffer.from('rewrite edit prompt'),
+        'tokenizer.json': Buffer.from('{"version":"1.0"}'),
+        'chat_template.jinja': Buffer.from('{% for m in messages %}official-i2i-template{% endfor %}'),
+      };
+      const entryFor = (path: string, body: Buffer): ManifestEntry => ({
+        type: 'file',
+        path,
+        size: body.byteLength,
+        lfs: { oid: createHash('sha256').update(body).digest('hex'), size: body.byteLength, pointerSize: 100 },
+      });
+
+      // Primary repo also hosts a stripped chat_template.jinja that MUST be ignored because selection.files is exact.
+      hub.manifests[t2iPart.hfRepo] = [
+        entryFor('Qwen-Image-2.1-PE-T2I-Q8_0.gguf', t2iFiles['Qwen-Image-2.1-PE-T2I-Q8_0.gguf']!),
+        entryFor('system_prompt.txt', t2iFiles['system_prompt.txt']!),
+        entryFor('chat_template.jinja', Buffer.from('stripped-218-byte-template')),
+      ];
+      hub.manifests[t2iPart.assetsRepo!] = [
+        entryFor('config.json', t2iFiles['config.json']!),
+        entryFor('tokenizer.json', t2iFiles['tokenizer.json']!),
+        entryFor('tokenizer_config.json', t2iFiles['tokenizer_config.json']!),
+        entryFor('chat_template.jinja', t2iFiles['chat_template.jinja']!),
+        entryFor('processor_config.json', t2iFiles['processor_config.json']!),
+        entryFor('generation_config.json', t2iFiles['generation_config.json']!),
+        { type: 'file', path: 'model.safetensors', size: 9_999_999 },
+      ];
+      // I2I assetsRepo intentionally omits config.json to prove parts with assetsRepo never trip the chat config.json gate.
+      hub.manifests[i2iPart.hfRepo] = [
+        entryFor('Qwen-Image-2.1-PE-I2I-Q8_0.gguf', i2iFiles['Qwen-Image-2.1-PE-I2I-Q8_0.gguf']!),
+        entryFor('mmproj-Qwen-Image-2.1-PE-I2I-BF16.gguf', i2iFiles['mmproj-Qwen-Image-2.1-PE-I2I-BF16.gguf']!),
+        entryFor('system_prompt.txt', i2iFiles['system_prompt.txt']!),
+      ];
+      hub.manifests[i2iPart.assetsRepo!] = [
+        entryFor('tokenizer.json', i2iFiles['tokenizer.json']!),
+        entryFor('chat_template.jinja', i2iFiles['chat_template.jinja']!),
+      ];
+
+      let activeBodies: Record<string, Buffer> = t2iFiles;
+      const manager = new DownloadManager({
+        modelsDir,
+        cacheDir,
+        platform: 'darwin',
+        fetchImpl: async (input) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+          const path = url.split('/').slice(3).join('/');
+          const body = activeBodies[path] ?? Buffer.alloc(0);
+          return new Response(new Uint8Array(body), {
+            status: 200,
+            headers: { 'content-length': String(body.byteLength) },
+          });
+        },
+      });
+      const finishPart = async (partSlug: string): Promise<{ state: string }> => {
+        const id = manager.start(partSlug).id;
+        await waitFor(() => manager.jobs().some((job) => job.id === id && ['done', 'error'].includes(job.state)));
+        return manager.jobs().find((job) => job.id === id)!;
+      };
+
+      expect(await finishPart(t2iSlug)).toMatchObject({ state: 'done' });
+      expect(hub.downloadedFrom).toEqual([
+        `${t2iPart.hfRepo}/Qwen-Image-2.1-PE-T2I-Q8_0.gguf`,
+        `${t2iPart.hfRepo}/system_prompt.txt`,
+        `${t2iPart.assetsRepo}/config.json`,
+        `${t2iPart.assetsRepo}/tokenizer.json`,
+        `${t2iPart.assetsRepo}/tokenizer_config.json`,
+        `${t2iPart.assetsRepo}/chat_template.jinja`,
+        `${t2iPart.assetsRepo}/generation_config.json`,
+        `${t2iPart.assetsRepo}/processor_config.json`,
+      ]);
+      const t2iDir = join(modelsDir, t2iSlug);
+      expect(readFileSync(join(t2iDir, 'chat_template.jinja'), 'utf8')).toBe(
+        '{% for m in messages %}official-template{% endfor %}',
+      );
+      expect(existsSync(join(t2iDir, 'model.safetensors'))).toBe(false);
+      expect(readCompletion(t2iDir)).toMatchObject({
+        repo: t2iPart.hfRepo,
+        revision: primarySha,
+        assetsRepo: t2iPart.assetsRepo,
+        assetsRevision: assetsSha,
+      });
+      expect(isPartInstalled(t2iDir, t2iPart.files, t2iPart.assetsRepo)).toBe(true);
+      // Even with config.json + tokenizer.json + GGUF, discovery never lists the PE part as a chat model.
+      expect(discoverLocalModels(modelsDir)).toMatchObject({ models: [], companions: [], warnings: [] });
+
+      // Same revisions: nothing is re-downloaded.
+      hub.downloadedFrom = [];
+      expect(await finishPart(t2iSlug)).toMatchObject({ state: 'done' });
+      expect(hub.downloadedFrom).toEqual([]);
+
+      // Deleting a sidecar makes isPartInstalled false and re-running repairs it.
+      rmSync(join(t2iDir, 'chat_template.jinja'));
+      expect(isPartInstalled(t2iDir, t2iPart.files, t2iPart.assetsRepo)).toBe(false);
+      expect(await finishPart(t2iSlug)).toMatchObject({ state: 'done' });
+      expect(isPartInstalled(t2iDir, t2iPart.files, t2iPart.assetsRepo)).toBe(true);
+
+      // Upstream dropping config.json + generation_config.json from a part's assetsRepo refreshes cleanly without failing model-payload gates.
+      hub.shaByRepo[t2iPart.assetsRepo!] = SHA_OLD;
+      hub.manifests[t2iPart.assetsRepo!] = hub.manifests[t2iPart.assetsRepo!]!.filter(
+        (entry) => entry.path !== 'config.json' && entry.path !== 'generation_config.json',
+      );
+      expect(await finishPart(t2iSlug)).toMatchObject({ state: 'done' });
+      expect(existsSync(join(t2iDir, 'config.json'))).toBe(false);
+      expect(existsSync(join(t2iDir, 'generation_config.json'))).toBe(false);
+      expect(readCompletion(t2iDir)?.assetsRevision).toBe(SHA_OLD);
+      expect(isPartInstalled(t2iDir, t2iPart.files, t2iPart.assetsRepo)).toBe(true);
+
+      // Edit PE part succeeds even when assetsRepo provides only tokenizer.json + chat_template.jinja (no config.json).
+      activeBodies = i2iFiles;
+      hub.downloadedFrom = [];
+      expect(await finishPart(i2iSlug)).toMatchObject({ state: 'done' });
+      expect(hub.downloadedFrom).toEqual([
+        `${i2iPart.hfRepo}/Qwen-Image-2.1-PE-I2I-Q8_0.gguf`,
+        `${i2iPart.hfRepo}/mmproj-Qwen-Image-2.1-PE-I2I-BF16.gguf`,
+        `${i2iPart.hfRepo}/system_prompt.txt`,
+        `${i2iPart.assetsRepo}/tokenizer.json`,
+        `${i2iPart.assetsRepo}/chat_template.jinja`,
+      ]);
+      const i2iDir = join(modelsDir, i2iSlug);
+      expect(isPartInstalled(i2iDir, i2iPart.files, i2iPart.assetsRepo)).toBe(true);
+      expect(discoverLocalModels(modelsDir)).toMatchObject({ models: [], companions: [], warnings: [] });
+
+      await manager.shutdown();
     });
   });
 

@@ -23,6 +23,7 @@ actor DemoChannel: HostChannel {
   /// The second of the engine whose reading is the next one.
   private var nextReading = 0
   private var providers = DemoData.providers
+  private var workSettings: JSON = ["claudeCode": false, "defaultPermissionMode": "ask", "maxAnswerTokens": 65_536]
   private var branches: [String: String] = [:]
   private var modes: [String: PermissionMode] = [:]
   /// The bytes that came of each upload. The demo keeps no file.
@@ -187,6 +188,10 @@ actor DemoChannel: HostChannel {
       return ["conversations": .array(rows.map(\.conversation))]
     case "POST /api/chat/conversations": return try create(body)
     case "GET /api/chat/work/hooks": return ["userHooks": false]
+    case "GET /api/chat/work/settings": return workSettings
+    case "PUT /api/chat/work/settings":
+      workSettings = .object((workSettings.object ?? [:]).merging(body.object ?? [:]) { $1 })
+      return workSettings
     case "GET /api/chat/work/git": return git(query("cwd") ?? "")
     case "POST /api/chat/work/git/switch":
       await wait(0.6)
@@ -208,6 +213,8 @@ actor DemoChannel: HostChannel {
         guard let data = pictures[query("keys") ?? ""] else { throw Self.refuse(status: 404) }
         return ["pictures": [["data": .string(data)]]]
       case ("images", _): return try images(method, route, body)
+      case ("providers", let id?) where method == "PUT" && route.count == 4 && route[3] == "key":
+        return try await saveKey(id, body)
       case ("chat", "drafts") where route.last == "permission-mode":
         modes[route[3]] = body.mode.string.flatMap(PermissionMode.init)
       case ("chat", "work") where route.count == 5 && route[3] == "uploads": return upload(method, route[4], body)
@@ -218,6 +225,36 @@ actor DemoChannel: HostChannel {
       }
     }
     return [:]
+  }
+
+  /// Any key of the host's format is valid here. The demo sends it nowhere and forgets it.
+  private func saveKey(_ id: String, _ body: JSON) async throws(RemoteError) -> JSON {
+    guard providers.providers.array.contains(where: { $0.id.string == id && $0.auth.string == "key" }) else {
+      throw Self.refuse(status: 404)
+    }
+    let key = (body.key.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars
+    guard (8...512).contains(key.count), key.allSatisfy({ (0x21..<0x7F).contains($0.value) }) else {
+      throw Self.refuse("That does not look like an API key.")
+    }
+    await wait(0.8)
+    // Read again after the wait: another save can have changed the rows meanwhile.
+    var state = providers.object ?? [:]
+    state["providers"] = .array(
+      providers.providers.array.map { row in
+        guard row.id.string == id, var fields = row.object else { return row }
+        fields["configured"] = true
+        fields["check"] = "ok"
+        fields["checkedAt"] = .number((Date.now.timeIntervalSince1970 * 1000).rounded())
+        return .object(fields)
+      })
+    if id == "firecrawl" {
+      state["firecrawl"] = true
+    } else if state["search"]?.isNull ?? true {
+      state["search"] = .string(id)
+    }
+    providers = .object(state)
+    sendHost()
+    return ["saved": true, "check": "ok", "providers": providers]
   }
 
   private func upload(_ method: String, _ id: String, _ body: JSON) -> JSON {
@@ -270,7 +307,11 @@ actor DemoChannel: HostChannel {
       send(.conversation(id), ["type": "gone", "reason": "deleted"])
       sendHost()
       sendLists()
-    case ("POST", "prompt", 1): try prompt(id, body)
+    case ("POST", "prompt", 1):
+      try prompt(id, body)
+      markSent(id, body.uiEvent)
+    case ("POST", "ui", 2) where rest[1] == "input": try takeInput(id, body)
+    case ("POST", "ui", 2) where rest[1] == "pass": throw Self.refuse("The demo cannot build a view again.")
     case ("POST", "cancel", 1): if threads[id]?.isBusy == true { finish(id, "cancelled") }
     case ("POST", "permission-mode", 1): setMode(id, body.mode.string.flatMap(PermissionMode.init) ?? .ask)
     case ("POST", "interactions", 2): try answer(id, rest[1], body)
@@ -424,6 +465,9 @@ actor DemoChannel: HostChannel {
         threads[id]?.steps[0] = .answered(ifNot: ifNot)
         return await ask(id, card)
       case .answered: return
+      case .replay(let name, let seconds):
+        threads[id]?.steps.removeFirst()
+        await replay(id, UiFixture(name), every: seconds)
       }
     }
     if !Task.isCancelled, threads[id] != nil { finish(id, "completed") }
@@ -467,6 +511,19 @@ actor DemoChannel: HostChannel {
     threads[id]?.cards.append(card)
     send(id, ["type": "interaction", "interaction": card])
     sendHost()
+  }
+
+  /// A recorded answer ended, and the recording goes on with another prompt.
+  func endTurn(_ id: String) {
+    push(id, "turn-end", ["stopReason": "end_turn"])
+    threads[id]?.turn = nil
+    send(id, ["type": "turn", "turn": nil, "outcome": "completed"])
+  }
+
+  func startTurn(_ id: String) {
+    let turn = DemoData.turn()
+    threads[id]?.turn = turn
+    send(id, ["type": "turn", "turn": turn])
   }
 
   /// `outcome` is a word of ``TurnEnd/outcome``.
@@ -634,6 +691,7 @@ actor DemoChannel: HostChannel {
     let restored = body.mode.string == "conversation" ? 0 : files(id, from: entry).count
     if body.mode.string != "files" {
       thread.entries.removeSubrange(entry...)
+      thread.ui.apply([.cut(from: entry)])
       thread.lastEnd = nil
     }
     threads[id] = thread
@@ -656,6 +714,8 @@ actor DemoChannel: HostChannel {
     copy.marks = thread.marks
     let end = entry.flatMap { entry in thread.prompts.first { $0 > entry } } ?? thread.entries.count
     copy.entries = Array(thread.entries[..<end])
+    copy.ui = thread.ui
+    copy.ui.apply([.cut(from: end)])
     copy.fork = ["id": .string(id), "title": .string(thread.title)]
     threads[copy.id] = copy
     sendLists()

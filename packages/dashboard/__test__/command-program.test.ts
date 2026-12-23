@@ -29,9 +29,7 @@ describe('command-program brand resolution', () => {
     expect(programBrand('powershell')).toBe('powershell');
     expect(programBrand('pwsh')).toBe('powershell');
     expect(programBrand(commandProgram('pwsh.exe -File setup.ps1')!)).toBe('powershell');
-    expect(programBrand(commandProgram('"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile')!)).toBe(
-      'powershell',
-    );
+    expect(programBrand(commandProgram('"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile')!)).toBe('powershell');
     expect(programBrand(commandProgram('powershell.exe Get-ChildItem')!)).toBe('powershell');
     expect(programBrand('POWERSHELL.EXE')).toBe('powershell');
     expect(programBrand('wsl')).toBe('wsl');

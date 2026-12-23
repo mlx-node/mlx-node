@@ -109,10 +109,17 @@ pub(crate) struct FinalizeMarkup {
 pub(crate) const CHATML_FINALIZE_MARKUP: FinalizeMarkup = FinalizeMarkup {
     markup: tools::CHATML_MARKUP,
     open_prefixes: &["<think>", "<longcat_think>"],
-    parse_tools: tools::parse_tool_calls,
+    parse_tools: tools::parse_chat_tool_calls,
     parse_thinking: tools::parse_thinking,
-    parse_fallback: tools::parse_generation_output,
+    parse_fallback: tools::parse_chat_output,
     scan_all_reasoning_closes: false,
+};
+
+/// [`CHATML_FINALIZE_MARKUP`] for an answer that the token limit ended.
+const CUT_CHATML_FINALIZE_MARKUP: FinalizeMarkup = FinalizeMarkup {
+    parse_tools: tools::parse_cut_chat_tool_calls,
+    parse_fallback: tools::parse_cut_chat_output,
+    ..CHATML_FINALIZE_MARKUP
 };
 
 fn has_any_think_end(
@@ -423,13 +430,19 @@ pub fn finalize_chat_result(
             reasoning,
         },
         |text, args| {
-            parse_thinking_and_tools(
+            parse_thinking_and_tools_with(
                 text,
                 args.generated_tokens,
                 args.thinking_enabled,
                 args.think_end_id,
                 args.think_end_str,
+                &[],
                 args.include_reasoning,
+                if args.finish_reason == "length" {
+                    CUT_CHATML_FINALIZE_MARKUP
+                } else {
+                    CHATML_FINALIZE_MARKUP
+                },
             )
         },
         |text, args| {

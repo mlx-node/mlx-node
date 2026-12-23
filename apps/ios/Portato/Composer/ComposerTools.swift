@@ -11,7 +11,7 @@ struct HostToolsMenu: View {
   var body: some View {
     Button(action: openWeb) {
       Label("Web search", systemImage: "globe")
-      Text(session.state?.web?.picked.map(WebSheet.name) ?? "Off")
+      Text(session.state?.web?.picked.map(WebWords.name) ?? "Off")
     }
     gmail
   }
@@ -42,103 +42,6 @@ struct HostToolsMenu: View {
       }
     }
     .disabled(able.isEmpty)
-  }
-}
-
-/// Which providers Chat and Work use for the web.
-struct WebSheet: View {
-  let session: HostSession
-  @Environment(\.dismiss) private var dismiss
-  @State private var providers: WebProviders?
-  @State private var problem: String?
-  @State private var changes = 0
-
-  var body: some View {
-    NavigationStack {
-      ScrollView {
-        VStack(alignment: .leading, spacing: 20) {
-          if let providers { content(providers) } else if problem == nil {
-            ProgressView().frame(maxWidth: .infinity).padding(40)
-          }
-          if let problem { ProblemLine(text: problem) }
-          Text("For all Chat and Work conversations on \(session.host.name). Keys are added on the computer.")
-            .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
-        }
-        .padding(20)
-      }
-      .background(Theme.surface)
-      .navigationTitle("Web search")
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar {
-        ToolbarItem(placement: .topBarTrailing) { Button("Close", systemImage: "xmark") { dismiss() } }
-      }
-    }
-    .foregroundStyle(Theme.foreground)
-    .presentationDetents([.medium, .large])
-    .presentationDragIndicator(.visible)
-    .sensoryFeedback(.selection, trigger: changes)
-    .sensoryFeedback(.error, trigger: problem) { _, problem in problem != nil }
-    .task { await act { () throws(RemoteError) in try await session.webProviders() } }
-  }
-
-  @ViewBuilder private func content(_ providers: WebProviders) -> some View {
-    group("Search with") {
-      ForEach(providers.searches) { provider in
-        row(Self.name(provider.id), provider.isConfigured, providers.picked == provider.id) {
-          () throws(RemoteError) in try await session.setSearch(provider.id)
-        }
-        Divider().overlay(Theme.border)
-      }
-      row("Off", true, providers.picked == nil) { () throws(RemoteError) in try await session.setSearch(nil) }
-    }
-    group("Read pages with") {
-      row("Firecrawl", providers.canFirecrawl, providers.usesFirecrawl) { () throws(RemoteError) in
-        try await session.setFirecrawl(true)
-      }
-      Divider().overlay(Theme.border)
-      row("Off", true, !providers.usesFirecrawl) { () throws(RemoteError) in try await session.setFirecrawl(false) }
-    }
-  }
-
-  private func group(_ title: String, @ViewBuilder _ rows: () -> some View) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
-      GroupLabel(title: title)
-      VStack(spacing: 0) { rows() }.card(radius: Theme.panelRadius)
-    }
-  }
-
-  private func row(
-    _ name: String, _ hasKey: Bool, _ isPicked: Bool,
-    _ set: @escaping () async throws(RemoteError) -> WebProviders
-  ) -> some View {
-    ChoiceRow(title: name, detail: hasKey ? nil : "No key", isPicked: isPicked) {
-      Task {
-        await act(set)
-        changes += 1
-      }
-    }
-    .disabled(!hasKey)
-    .opacity(hasKey ? 1 : 0.5)
-  }
-
-  private func act(_ read: () async throws(RemoteError) -> WebProviders) async {
-    do throws(RemoteError) {
-      providers = try await read()
-      problem = nil
-    } catch {
-      problem = error.message
-    }
-  }
-
-  static func name(_ provider: String) -> String {
-    switch provider {
-    case "duckduckgo": "DuckDuckGo"
-    case "exa": "Exa"
-    case "deepseek": "DeepSeek"
-    case "brave": "Brave"
-    case "firecrawl": "Firecrawl"
-    default: PlainText.oneLine(provider)
-    }
   }
 }
 

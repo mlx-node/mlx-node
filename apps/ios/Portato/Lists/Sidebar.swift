@@ -5,11 +5,15 @@ import SwiftUI
 struct Sidebar: View {
   let session: HostSession
   @Environment(Navigator.self) private var navigator
+  @Environment(Portato.self) private var portato
+  @Environment(\.pageSpace) private var pageSpace
   @State private var query = ""
   @State private var isSearching = false
   @State private var edit = ConversationEdit()
   /// The folders that show every row.
   @State private var unfolded: Set<ConversationGroup.Kind> = []
+  @State private var showsAllPages = false
+  @AccessibilityFocusState private var focusedPage: String?
   @FocusState private var isTyping: Bool
   @Namespace private var space
 
@@ -24,6 +28,7 @@ struct Sidebar: View {
         } else {
           LazyVStack(alignment: .leading, spacing: 0) {
             areas
+            pages.padding(.top, 8)
             list.padding(.top, 8)
           }
           .transition(.swap)
@@ -41,10 +46,13 @@ struct Sidebar: View {
     .motion(Motion.smooth, value: mode)
     .motion(Motion.smooth, value: isSearching)
     .motion(Motion.smooth, value: unfolded)
+    .motion(Motion.smooth, value: showsAllPages)
+    .motion(Motion.smooth, value: portato.pages.pages.map(\.id))
     .conversationEdit($edit, session: session) { gone in
       if navigator.page(gone.mode) == .conversation(gone.id) { navigator.open(.new, in: gone.mode) }
     }
     .onChange(of: navigator.isSidebarOpen) { _, isOpen in if !isOpen { isTyping = false } }
+    .onChange(of: navigator.openView?.id) { old, new in if new == nil { focusedPage = old } }
     .task(id: navigator.isSidebarOpen) {
       // The rows change only after the sidebar is gone.
       guard !navigator.isSidebarOpen, isSearching else { return }
@@ -112,6 +120,38 @@ struct Sidebar: View {
     .accessibilityAddTraits(isPicked ? .isSelected : [])
   }
 
+  // MARK: Pages
+
+  /// The copies on this device. They are there without a computer too.
+  @ViewBuilder private var pages: some View {
+    let all = portato.pages.pages, few = 3
+    if !all.isEmpty {
+      heading("Pages").padding(.top, 6)
+      ForEach(showsAllPages ? all : Array(all.prefix(few))) { row($0) }
+      if all.count > few { more(all.count, isAll: showsAllPages) { showsAllPages.toggle() } }
+    }
+  }
+
+  private func row(_ page: KeptPage) -> some View {
+    KeptPageRow(page: page) { navigator.openView = .kept(page.id) }
+      .contextMenu {
+        Button("Remove from this \(UIDevice.current.model)", systemImage: "trash", role: .destructive) {
+          portato.pages.remove(page.id)
+        }
+      } preview: {
+        RowPreview(title: page.title)
+      }
+      .matchedTransitionSource(id: page.id, in: pageSpace ?? space)
+      .accessibilityFocused($focusedPage, equals: page.id)
+  }
+
+  private func heading(_ text: String) -> some View {
+    Text(text)
+      .font(.ui(.footnote, .medium)).foregroundStyle(Theme.secondary)
+      .padding(.horizontal, 14).frame(minHeight: 40)
+      .accessibilityAddTraits(.isHeader)
+  }
+
   // MARK: List
 
   @ViewBuilder private var list: some View {
@@ -123,7 +163,12 @@ struct Sidebar: View {
         header(group)
         // The stack uses a row again for a conversation that changes its section, with its old marks.
         ForEach(shown) { item in row(item).id(RowID(kind: group.kind, conversation: item.id)) }
-        if case .folder = group.kind, group.items.count > 5 { more(group) }
+        if case .folder = group.kind, group.items.count > 5 {
+          let isAll = unfolded.contains(group.kind)
+          more(group.items.count, isAll: isAll) {
+            if isAll { unfolded.remove(group.kind) } else { unfolded.insert(group.kind) }
+          }
+        }
       }
       .id(mode)
       .transition(.swap)
@@ -201,14 +246,11 @@ struct Sidebar: View {
     }
   }
 
-  private func more(_ group: ConversationGroup) -> some View {
-    let isAll = unfolded.contains(group.kind)
-    return Button(isAll ? "Show less" : "Show all \(group.items.count)") {
-      if isAll { unfolded.remove(group.kind) } else { unfolded.insert(group.kind) }
-    }
-    .font(.ui(.subheadline)).foregroundStyle(Theme.tertiary)
-    .padding(.horizontal, 14).frame(minHeight: 44, alignment: .leading).contentShape(.rect)
-    .buttonStyle(.row)
+  private func more(_ count: Int, isAll: Bool, _ toggle: @escaping () -> Void) -> some View {
+    Button(isAll ? "Show less" : "Show all \(count)", action: toggle)
+      .font(.ui(.subheadline)).foregroundStyle(Theme.tertiary)
+      .padding(.horizontal, 14).frame(minHeight: 44, alignment: .leading).contentShape(.rect)
+      .buttonStyle(.row)
   }
 
   private func row(_ item: Conversation, withFolder: Bool = false) -> some View {
@@ -220,27 +262,29 @@ struct Sidebar: View {
       Button("Rename", systemImage: "pencil") { edit.rename(item) }
       Button("Delete", systemImage: "trash", role: .destructive) { edit.deleting = item }
     } preview: {
-      // The row itself is transparent. A long title has room here.
-      Text(ConversationRow.title(item)).font(.ui(.body)).lineLimit(4)
-        .padding(16).frame(width: 300, alignment: .leading).background(Theme.surface)
+      RowPreview(title: ConversationRow.title(item))
     }
   }
 
   // MARK: Search
 
   @ViewBuilder private var results: some View {
-    let found = matches
-    let count = "\(found.count) \(found.count == 1 ? "result" : "results")"
-    Text(query.allSatisfy(\.isWhitespace) ? "Recent" : found.isEmpty ? "No match" : count)
-      .font(.ui(.footnote, .medium)).foregroundStyle(Theme.secondary)
-      .padding(.horizontal, 14).frame(minHeight: 40)
+    let words = query.trimmingCharacters(in: .whitespaces)
+    let found = matches(words), kept = portato.pages.pages.filter { $0.title.localizedStandardContains(words) }
+    if kept.isEmpty {
+      let count = "\(found.count) \(found.count == 1 ? "result" : "results")"
+      heading(words.isEmpty ? "Recent" : found.isEmpty ? "No match" : count)
+    } else {
+      heading("Pages")
+      ForEach(kept) { row($0) }
+      if !found.isEmpty { heading("Conversations").padding(.top, 6) }
+    }
     ForEach(found) { row($0, withFolder: true) }
   }
 
   /// Over both modes, as on the desktop.
-  private var matches: [Conversation] {
+  private func matches(_ words: String) -> [Conversation] {
     let all = ChatMode.allCases.flatMap { session.conversations($0) ?? [] }.sorted { $0.updatedAt > $1.updatedAt }
-    let words = query.trimmingCharacters(in: .whitespaces)
     guard !words.isEmpty else { return Array(all.prefix(20)) }
     return all.filter {
       $0.title.localizedStandardContains(words)
@@ -262,7 +306,7 @@ struct Sidebar: View {
           Image(systemName: "magnifyingglass").foregroundStyle(Theme.secondary).accessibilityHidden(true)
           TextField("", text: $query, prompt: Text("Search").foregroundStyle(Theme.tertiary))
             .focused($isTyping).submitLabel(.search).autocorrectionDisabled()
-            .accessibilityLabel("Search conversations")
+            .accessibilityLabel("Search conversations and pages")
             .onAppear { isTyping = true }
           IconButton("End search", icon: "xmark", area: CGSize(width: 44, height: 48), action: endSearch)
         }
@@ -308,6 +352,36 @@ struct Sidebar: View {
     }
     .padding(.horizontal, 24)
     .padding(.vertical, 8)
+  }
+}
+
+/// The row itself is transparent. A long title has room here.
+private struct RowPreview: View {
+  let title: String
+
+  var body: some View {
+    Text(title).font(.ui(.body)).lineLimit(4)
+      .padding(16).frame(width: 300, alignment: .leading).background(Theme.surface)
+  }
+}
+
+private struct KeptPageRow: View {
+  let page: KeptPage
+  let open: () -> Void
+  @Environment(\.dynamicTypeSize) private var size
+
+  var body: some View {
+    let title = PlainText.viewTitle(page.title)
+    Button(action: open) {
+      Text(title).font(.ui(.body)).lineLimit(size.isAccessibilitySize ? 2 : 1).multilineTextAlignment(.leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(minHeight: 44)
+        .contentShape(.rect)
+    }
+    .buttonStyle(.row)
+    .accessibilityLabel("\(title), kept \(page.keptAt.formatted(.relative(presentation: .named)))")
   }
 }
 

@@ -6,6 +6,9 @@
 *.bat text eol=crlf
 *.cmd text eol=crlf
 
+# A generated-UI test answer that must keep its CRLF line ends.
+crates/mlx-genui/fixtures/corpus/crlf.md -text
+
 # Binary and ML asset formats.
 *.gguf binary
 *.safetensors binary

@@ -62,6 +62,7 @@ import {
   type DiscoveredImageModel,
   type ImageModelName,
   type ImageSpeed,
+  type ImageTask,
 } from '@mlx-node/image/catalog';
 import {
   loadModel as loadModelNative,
@@ -99,7 +100,13 @@ import { chatCapability, withCapabilityModels } from './capability-models.js';
 import { discoverModels, type DiscoveredModel } from './discover.js';
 import { applyEnginePolicy, type EnginePolicy } from './env-policy.js';
 import { DEFAULT_IDLE_RELEASE_SECONDS } from './idle-release.js';
-import { imageCapability, loadImagePipeline, type ImageCapabilityOptions } from './image-models.js';
+import {
+  imageCapability,
+  loadImagePipeline,
+  loadImagePromptRewriter,
+  type ImageCapability,
+  type ImageCapabilityOptions,
+} from './image-models.js';
 import { attachLogger as defaultAttachLogger, type Logger } from './logger.js';
 import { createModelReleaser, type Collector } from './model-release.js';
 import { hostUrl, isLoopbackBindHost, normalizeLoopbackBindHost, pickFreePort } from './net.js';
@@ -180,6 +187,7 @@ export interface InferenceHostOptions {
   reranker?: RerankerFamilyOptions;
   loadRerankModel?: (entry: DiscoveredReranker) => Promise<RerankerModel>;
   loadImagePipeline?: ImageCapabilityOptions['load'];
+  loadPromptRewriter?: ImageCapabilityOptions['loadPromptRewriter'];
   /** Reads this machine's memory before an image model loads. */
   imageMemory?: ImageCapabilityOptions['memory'];
   loadAudioModel?: (entry: DiscoveredAudioModel) => Promise<AudioModel>;
@@ -236,7 +244,7 @@ export interface InferenceHostOptions {
    * families never see it.
    * Omitted ⇒ the load default.
    */
-  kvFormat?: 'int8' | 'bf16';
+  kvFormat?: 'fp8' | 'int8' | 'bf16';
   /**
    * Metal memory budget in bytes (`--max-memory`) for the families whose load
    * plans its memory (qwen3_5 / qwen3_5_moe / qwen4_exp / hy_v4_flash); it can only lower the automatic
@@ -297,6 +305,12 @@ export interface InferenceHostOptions {
   thinkingEndText?: string;
   /** See `ServerConfig.thinkingLevels`. */
   thinkingLevels?: boolean;
+  /**
+   * Serve every model without its family's output cap (`maxOutputTokens` of the launch preset): a reply is as long as
+   * the client's `max_tokens` and the context window allow. For a host whose own client picks the length. Default
+   * `false`.
+   */
+  uncappedOutput?: boolean;
   /** See `ServerConfig.turnJournal`. */
   turnJournal?: TurnJournalOptions;
   /**
@@ -615,6 +629,10 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
   const resolveHttpModel = (name: string): Promise<void> =>
     trackHttpModelLoad(() => ctrlRef.current!.resolveModel(name));
   const imagesRef: { current: ((name: ImageModelName, speed: ImageSpeed) => Promise<void>) | null } = { current: null };
+  const promptRewriterRef: { current: ((name: ImageModelName, task: ImageTask) => Promise<void>) | null } = {
+    current: null,
+  };
+  const imageCapRef: { current: ImageCapability | null } = { current: null };
 
   const procStartedAt = reserveRuntimeStartedAt();
   const procKey = `${procStartedAt}-${process.pid}`;
@@ -627,6 +645,10 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     resolveModel: resolveHttpModel,
     resolveImageModel: (name: ImageModelName, speed: ImageSpeed): Promise<void> =>
       trackHttpModelLoad(() => imagesRef.current!(name, speed)),
+    hasPromptRewriter: (name: ImageModelName, task: ImageTask): boolean =>
+      imageCapRef.current?.hasPromptRewriter(name, task) ?? false,
+    resolvePromptRewriter: (name: ImageModelName, task: ImageTask): Promise<void> =>
+      trackHttpModelLoad(() => promptRewriterRef.current!(name, task)),
     bindLoadedModel: (name: string): boolean =>
       acceptingHttpModelLoads && (ctrlRef.current?.bindLoadedAlias?.(name) ?? false),
     listModels: () => ctrlRef.current!.listModels(),
@@ -641,6 +663,8 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
       if (resident !== null) names.add(resident);
       const image = server.registry.images.resident;
       if (image !== null) names.add(image.name);
+      const rewriter = server.registry.images.promptRewriter;
+      if (rewriter !== null) names.add(rewriter.model);
       await server.registry.images.disposeAll();
       await chatRef.current!.releaseAll();
       return [...names];
@@ -775,6 +799,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     boundModel ?? undefined,
     (name) => estimates.get(name),
     loadsAlone,
+    opts.uncappedOutput,
   );
   chatRef.current = chatController;
   const audioLoader = opts.loadAudioModel ?? loadAudioModel;
@@ -794,12 +819,23 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
         },
         () => (opts.loadImagePipeline ?? loadImagePipeline)(entry, speed, offload),
       ),
+    loadPromptRewriter: (entry, task, loadOptions) =>
+      timedLoad(
+        {
+          model: `${entry.name} (${task === 'create' ? 'PE-T2I' : 'PE-I2I'})`,
+          modelType: 'qwen3_5',
+          capability: 'image',
+          path: task === 'create' ? entry.files.promptRewriterCreate! : entry.files.promptRewriterEdit!,
+        },
+        () => (opts.loadPromptRewriter ?? loadImagePromptRewriter)(entry, task, loadOptions),
+      ),
     releaseChat: async () => {
       await chatController.releaseAll();
       resolveClearCache()();
     },
     ...(opts.imageMemory !== undefined ? { memory: opts.imageMemory } : {}),
   });
+  imageCapRef.current = images;
   const adapters = [
     chatCapability(chatController, server.registry),
     ...audioCapabilities(
@@ -826,6 +862,10 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
   imagesRef.current = async (name, speed) => {
     if (opts.modelResidency === 'single') for (const other of adapters) if (other !== images) await other.disposeAll();
     await images.resolve(name, speed);
+  };
+  promptRewriterRef.current = async (name, task) => {
+    if (opts.modelResidency === 'single') for (const other of adapters) if (other !== images) await other.disposeAll();
+    await images.resolvePromptRewriter(name, task);
   };
 
   // Attach AFTER `createServer` so the wrapper sees every incoming request,
@@ -1100,7 +1140,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
           ['image', server.registry.images],
         ] as const) {
           try {
-            if (capability.list().length)
+            if (capability.list().length || (kind === 'image' && server.registry.images.promptRewriter !== null))
               await server.modelWork.withModelLoad(() => capability.disposeAll(), `host ${kind} shutdown`);
           } catch (error) {
             disposalError ??= error;
@@ -1153,8 +1193,10 @@ export function nativeContextEstimate(
     if (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe') return qwen35(path, modelType, options);
     if (modelType === 'nemochonk') return null;
     if (modelType !== 'qwen4_exp') return null;
+    const { kvFormat: qwen4Kv, ...qwen4Base } = filterFamilyLoadOptions('qwen4_exp', options);
     const qwen4Options: Qwen4ExpLoadOptions = {
-      ...filterFamilyLoadOptions('qwen4_exp', options),
+      ...qwen4Base,
+      ...(qwen4Kv === 'int8' || qwen4Kv === 'bf16' ? { kvFormat: qwen4Kv } : {}),
       ...(options?.autoDraftModelPath !== undefined ? { autoDraftModelPath: options.autoDraftModelPath } : {}),
       ...(options?.autoLoadDraft !== undefined ? { autoLoadDraft: options.autoLoadDraft } : {}),
     };
@@ -1184,7 +1226,9 @@ function startContextEstimates(
   estimate: NonNullable<InferenceHostOptions['estimateContextWindow']>,
   resolvePath: (entry: DiscoveredModel) => Promise<string>,
   claimPreparedLease: (resolvedPath: string) => string | undefined,
-  options: Pick<Qwen35LoadOptions, 'kvFormat' | 'maxMemoryBytes' | 'maxContextTokens' | 'cacheDisk'>,
+  options: Pick<Qwen35LoadOptions, 'maxMemoryBytes' | 'maxContextTokens' | 'cacheDisk'> & {
+    kvFormat?: 'fp8' | 'int8' | 'bf16';
+  },
   canPrice: (entry: DiscoveredModel) => boolean,
 ): ContextEstimates {
   const windows = new Map<string, number>();
@@ -1222,8 +1266,10 @@ function startContextEstimates(
         (entry.modelType === 'qwen4_exp' && autoDraftSupported && path !== entry.path
           ? findDFlash2Draft(entry.path, 'qwen4_exp', modelsDir)
           : undefined);
+      const { kvFormat: optKv, ...restOptions } = options;
       const result = await estimate(path, entry.modelType, {
-        ...options,
+        ...restOptions,
+        ...(optKv === 'int8' || optKv === 'bf16' ? { kvFormat: optKv } : {}),
         ...(autoDraftModelPath !== undefined ? { autoDraftModelPath } : {}),
         ...(draftModelPath !== undefined ? { draftModelPath } : {}),
         ...(nativeAutoDraftFamily && !autoDraftSupported ? { autoLoadDraft: false } : {}),

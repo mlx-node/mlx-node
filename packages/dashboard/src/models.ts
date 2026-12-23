@@ -324,12 +324,17 @@ export function isModelInstalled(modelDir: string, configless?: ConfiglessBuild)
 
 /**
  * Whether `dir` holds a finished install of a picture model part ({@link CatalogPart}): the app's marker of a full
- * install lists every one of `files`, and each is a regular file.
+ * install lists every one of `files`, every file the marker lists (including any `assetsRepo` sidecars) is a regular
+ * file, and when `assetsRepo` is required the marker records it.
  */
-export function isPartInstalled(dir: string, files: readonly string[]): boolean {
+export function isPartInstalled(dir: string, files: readonly string[], assetsRepo?: string): boolean {
   const marker = readCompletion(dir);
   if (marker === undefined || marker.scope === 'partial') return false;
-  return files.every((file) => marker.files.includes(file) && isRegularFile(join(dir, file)));
+  if (assetsRepo !== undefined && marker.assetsRepo !== assetsRepo) return false;
+  return (
+    files.every((file) => marker.files.includes(file)) &&
+    marker.files.every((file) => typeof file === 'string' && isRegularFile(join(dir, file)))
+  );
 }
 
 /** Folder levels below a models folder's child that the picture model finder reads (`findImageFiles`). */
@@ -372,6 +377,26 @@ function isLegacyImageWeightFile(name: string): boolean {
   return false;
 }
 
+/** Whether `text` names a Qwen-Image-2.1 prompt rewriter checkpoint (`PE-T2I` or `PE-I2I`). */
+function isPromptRewriterFolderName(text: string): boolean {
+  const lower = text.toLowerCase();
+  return lower.includes('qwen-image-2.1-pe-t2i') || lower.includes('qwen-image-2.1-pe-i2i');
+}
+
+/** Whether `name` (lowercased) is a canonical safetensors weight file of a prompt rewriter checkpoint. */
+function isPromptRewriterSafetensorsWeight(name: string): boolean {
+  if (name === 'model.safetensors' || name === 'weights.safetensors') return true;
+  return /^model(?:\.safetensors)?-\d+(?:-of-\d+)?\.safetensors$/.test(name);
+}
+
+/** Whether `folder` carries a `config.json` with `model_type === 'qwen3_5'` identifying a Qwen-Image-2.1 PE checkpoint. */
+function isPromptRewriterSafetensorsConfig(folder: string): boolean {
+  const read = readCheckpointConfig(folder);
+  if (!('config' in read) || read.config.model_type !== 'qwen3_5') return false;
+  if (isPromptRewriterFolderName(basename(folder))) return true;
+  return typeof read.config._name_or_path === 'string' && isPromptRewriterFolderName(read.config._name_or_path);
+}
+
 /**
  * Looks for the files of the picture models in `dir`, a child of the models folder. A folder that holds them is no
  * chat model, so it is neither listed nor reported as broken.
@@ -394,6 +419,10 @@ export function readImageModelFolder(dir: string): ImageModelFolder {
       found.others = true;
       return;
     }
+    const peSafetensors =
+      downloaded === null &&
+      entries.some((entry) => entry.name.toLowerCase() === 'config.json') &&
+      isPromptRewriterSafetensorsConfig(folder);
     for (const entry of entries) {
       if (left-- <= 0) {
         found.others = true;
@@ -410,11 +439,13 @@ export function readImageModelFolder(dir: string): ImageModelFolder {
       } else if (
         imageFileRole(name) !== undefined ||
         isLegacyImageWeightFile(name) ||
+        (name.startsWith('qwen-image-2.1-pe-') && name.endsWith('.gguf')) ||
+        (peSafetensors && isPromptRewriterSafetensorsWeight(name) && isRegularFile(path)) ||
         (name === 'diffusion_pytorch_model.safetensors' && basename(folder) === 'vae')
       ) {
         found.holds = true;
       } else if (
-        !(name.startsWith('mmproj') && name.endsWith('.gguf')) &&
+        !((name.startsWith('mmproj') || name.includes('.mmproj-')) && name.endsWith('.gguf')) &&
         !SIDE_FILE_SUFFIXES.some((suffix) => name.endsWith(suffix))
       ) {
         found.others = true;
@@ -1640,6 +1671,7 @@ function isListedEntry(path: string, kind: Pick<Dirent, 'isDirectory' | 'isSymbo
   return (
     !basename(path).startsWith('.') &&
     isUsableDir(path, kind) &&
+    !readImageModelFolder(path).holds &&
     ('config' in readCheckpointConfig(path) ||
       readNativeNemoChonkCheckpoint(path) !== undefined ||
       configlessGguf(path, basename(path)) !== undefined)
@@ -1683,6 +1715,9 @@ export function discoverLocalModels(
     // Hidden dirs are runner scratch (`.staging/<slug>`), never checkpoints:
     // skip them silently so an in-flight download raises no spurious warning.
     if (entry.name.startsWith('.')) continue;
+    // Picture model / prompt rewriter folders (including ones with `config.json` from `assetsRepo`)
+    // are managed by the Images surface and must never be listed as chat models.
+    if (readImageModelFolder(full).holds) continue;
     const read = readCheckpointConfig(full);
     if ('problem' in read) {
       const nativeNemoChonk = readNativeNemoChonkCheckpoint(full);
@@ -1709,7 +1744,6 @@ export function discoverLocalModels(
       }
       const label = configlessGguf(full, entry.name);
       if (label === undefined) {
-        if (readImageModelFolder(full).holds) continue;
         warnings.push(`${entry.name}: ${read.problem}; skipped`);
         continue;
       }
@@ -1960,17 +1994,20 @@ const FILE_MANAGER =
 
 /** Throws unless `dir` is a checkpoint or holds files of the picture models. `isLink`: only the link would go. */
 function assertDeletable(dir: string, name: string, isLink: boolean): void {
+  const images = readImageModelFolder(dir);
+  if (images.holds) {
+    if (images.others && !isLink) {
+      throw new Error(`"${name}" holds other files too. Delete the files of the picture models in ${FILE_MANAGER}.`);
+    }
+    return;
+  }
   if (
     existsSync(join(dir, 'config.json')) ||
     readNativeNemoChonkCheckpoint(dir) !== undefined ||
     configlessGguf(dir, name) !== undefined
   )
     return;
-  const images = readImageModelFolder(dir);
-  if (!images.holds) throw new Error(`Refusing to delete "${name}": not a model checkpoint directory`);
-  if (images.others && !isLink) {
-    throw new Error(`"${name}" holds other files too. Delete the files of the picture models in ${FILE_MANAGER}.`);
-  }
+  throw new Error(`Refusing to delete "${name}": not a model checkpoint directory`);
 }
 
 /**

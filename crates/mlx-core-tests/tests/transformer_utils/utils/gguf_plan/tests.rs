@@ -14,6 +14,7 @@ use mlx_core::utils::gguf::{
 use mlx_core::utils::gguf_plan::debug_assert_tiled_plan_matches;
 use mlx_core::utils::gguf_plan::test_hooks::{
     GGUF_MAGIC, GGUF_MAX_BLOCK_COUNT, GGUF_VERSION_3, native_gguf_preflight,
+    native_gguf_preflight_with_mmproj, native_gguf_preflight_with_vision_options,
     prepare_gguf_assets_in, qwen35_mxfp8_dense_fixup_target,
 };
 use mlx_core::utils::gguf_plan::{
@@ -965,6 +966,254 @@ fn qwen35_native_mmproj_preflight_and_vision_config_synthesis() {
     assert_eq!(
         vc.get("out_hidden_size").and_then(|v| v.as_u64()),
         Some(u64::from(backbone_hidden))
+    );
+
+    fs::remove_dir_all(&work).ok();
+}
+
+#[test]
+fn qwen35_mmproj_filename_matching_and_dotted_discovery() {
+    use mlx_core::utils::gguf::is_qwen3vl_mmproj_filename;
+
+    // Filename predicate accepts both `mmproj-*.gguf` and `*.mmproj-*.gguf` (case-insensitive).
+    assert!(is_qwen3vl_mmproj_filename(
+        "mmproj-Qwen-Image-2.1-PE-I2I-BF16.gguf"
+    ));
+    assert!(is_qwen3vl_mmproj_filename(
+        "Qwen-Image-2.1-PE-I2I.mmproj-bf16.gguf"
+    ));
+    assert!(is_qwen3vl_mmproj_filename(
+        "qwen-image-2.1-pe-i2i.MMPROJ-F16.GGUF"
+    ));
+    // Unrelated `.gguf` and non-`.gguf` files are rejected.
+    assert!(!is_qwen3vl_mmproj_filename(
+        "Qwen-Image-2.1-PE-I2I-Q4_K_M.gguf"
+    ));
+    assert!(!is_qwen3vl_mmproj_filename("model-mmproj-bf16.gguf"));
+    assert!(!is_qwen3vl_mmproj_filename("mmproj-bf16.safetensors"));
+    assert!(!is_qwen3vl_mmproj_filename("model.mmproj-bf16.bin"));
+
+    // End-to-end discovery finds `*.mmproj-*.gguf` beside a Qwen3.5 GGUF and ignores unrelated `.gguf`.
+    let work = work_dir("qwen35-mmproj-dotted");
+    let src_dir = work.join("src");
+    let fixture = write_import_fixture("qwen35-dense-untied", &src_dir);
+    let main_path = fixture.main;
+    let main_header = parse_gguf(&main_path).unwrap();
+    let backbone_hidden = main_header
+        .metadata
+        .get("qwen35.embedding_length")
+        .and_then(|v| v.as_u64())
+        .expect("qwen35-dense-untied must declare qwen35.embedding_length")
+        as u32;
+
+    let mm_meta: Vec<(&str, GgufMetaValue)> = vec![
+        (
+            "general.architecture",
+            GgufMetaValue::String("clip".to_string()),
+        ),
+        ("clip.has_vision_encoder", GgufMetaValue::Bool(true)),
+        (
+            "clip.projector_type",
+            GgufMetaValue::String("qwen3vl_merger".to_string()),
+        ),
+        (
+            "clip.vision.projection_dim",
+            GgufMetaValue::Uint32(backbone_hidden),
+        ),
+    ];
+    let mm_bytes = build_minimal_gguf(&mm_meta, &[]);
+
+    // Unrelated GGUF with valid projector metadata must NOT be picked when its filename does not match.
+    let unrelated = src_dir.join("Qwen-Image-2.1-PE-I2I-BF16.gguf");
+    fs::write(&unrelated, &mm_bytes).unwrap();
+    let (_, mm_none) = native_gguf_preflight(&main_path, NativeGgufFamily::Qwen35).unwrap();
+    assert!(
+        mm_none.is_none(),
+        "unrelated .gguf filename must not be discovered as mmproj"
+    );
+
+    // Dotted `*.mmproj-*.gguf` IS discovered.
+    let dotted = src_dir.join("Qwen-Image-2.1-PE-I2I.mmproj-bf16.gguf");
+    fs::write(&dotted, &mm_bytes).unwrap();
+    let (_, mm_found) = native_gguf_preflight(&main_path, NativeGgufFamily::Qwen35).unwrap();
+    assert_eq!(
+        mm_found
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str()),
+        Some("Qwen-Image-2.1-PE-I2I.mmproj-bf16.gguf")
+    );
+
+    fs::remove_dir_all(&work).ok();
+}
+
+#[test]
+fn qwen35_mmproj_explicit_path_resolves_same_tier_tie_and_rejects_invalid() {
+    let work = work_dir("qwen35-mmproj-explicit");
+    let src_dir = work.join("src");
+    let fixture = write_import_fixture("qwen35-dense-untied", &src_dir);
+    let main_path = fixture.main;
+    let main_header = parse_gguf(&main_path).unwrap();
+    let backbone_hidden = main_header
+        .metadata
+        .get("qwen35.embedding_length")
+        .and_then(|v| v.as_u64())
+        .expect("qwen35-dense-untied must declare qwen35.embedding_length")
+        as u32;
+
+    let mm_meta: Vec<(&str, GgufMetaValue)> = vec![
+        (
+            "general.architecture",
+            GgufMetaValue::String("clip".to_string()),
+        ),
+        ("clip.has_vision_encoder", GgufMetaValue::Bool(true)),
+        (
+            "clip.projector_type",
+            GgufMetaValue::String("qwen3vl_merger".to_string()),
+        ),
+        (
+            "clip.vision.projection_dim",
+            GgufMetaValue::Uint32(backbone_hidden),
+        ),
+    ];
+    let mm_bytes = build_minimal_gguf(&mm_meta, &[]);
+
+    // Put TWO valid same-tier BF16 projectors in the same directory.
+    let prefixed = src_dir.join("mmproj-Qwen-Image-2.1-PE-I2I-BF16.gguf");
+    let dotted = src_dir.join("Qwen-Image-2.1-PE-I2I.mmproj-bf16.gguf");
+    fs::write(&prefixed, &mm_bytes).unwrap();
+    fs::write(&dotted, &mm_bytes).unwrap();
+
+    // Auto-discovery must fail closed on the same-tier BF16 tie.
+    let err = native_gguf_preflight(&main_path, NativeGgufFamily::Qwen35)
+        .expect_err("auto-discovery must fail on two same-tier BF16 projectors");
+    assert!(
+        err.reason.contains("Ambiguous Qwen3.5 mmproj"),
+        "unexpected auto-discovery error: {}",
+        err.reason
+    );
+
+    // Explicit mmproj_path selects the exact requested projector without failing on the sibling tie.
+    let (_, chosen_prefixed) =
+        native_gguf_preflight_with_mmproj(&main_path, NativeGgufFamily::Qwen35, Some(&prefixed))
+            .expect("explicit prefixed mmproj should succeed");
+    assert_eq!(
+        chosen_prefixed.as_deref(),
+        Some(prefixed.canonicalize().unwrap().as_path())
+    );
+
+    let (_, chosen_dotted) =
+        native_gguf_preflight_with_mmproj(&main_path, NativeGgufFamily::Qwen35, Some(&dotted))
+            .expect("explicit dotted mmproj should succeed");
+    assert_eq!(
+        chosen_dotted.as_deref(),
+        Some(dotted.canonicalize().unwrap().as_path())
+    );
+
+    // Missing explicit mmproj returns a clear error.
+    let missing = src_dir.join("missing-mmproj.gguf");
+    let missing_err =
+        native_gguf_preflight_with_mmproj(&main_path, NativeGgufFamily::Qwen35, Some(&missing))
+            .expect_err("missing explicit mmproj must fail");
+    assert!(
+        missing_err.reason.contains("does not exist"),
+        "unexpected missing mmproj error: {}",
+        missing_err.reason
+    );
+
+    // Invalid explicit mmproj (mismatched projection_dim) returns a clear error.
+    let wrong_meta: Vec<(&str, GgufMetaValue)> = vec![
+        (
+            "general.architecture",
+            GgufMetaValue::String("clip".to_string()),
+        ),
+        ("clip.has_vision_encoder", GgufMetaValue::Bool(true)),
+        (
+            "clip.projector_type",
+            GgufMetaValue::String("qwen3vl_merger".to_string()),
+        ),
+        (
+            "clip.vision.projection_dim",
+            GgufMetaValue::Uint32(backbone_hidden + 128),
+        ),
+    ];
+    let wrong = src_dir.join("mmproj-wrong-BF16.gguf");
+    fs::write(&wrong, build_minimal_gguf(&wrong_meta, &[])).unwrap();
+    let invalid_err =
+        native_gguf_preflight_with_mmproj(&main_path, NativeGgufFamily::Qwen35, Some(&wrong))
+            .expect_err("mismatched projection_dim explicit mmproj must fail");
+    assert!(
+        invalid_err.reason.contains("Invalid Qwen3.5 mmproj"),
+        "unexpected invalid mmproj error: {}",
+        invalid_err.reason
+    );
+
+    fs::remove_dir_all(&work).ok();
+}
+
+#[test]
+fn qwen35_mmproj_disable_vision_skips_sibling_discovery_and_rejects_conflict() {
+    let work = work_dir("qwen35-mmproj-disable-vision");
+    let src_dir = work.join("src");
+    let fixture = write_import_fixture("qwen35-dense-untied", &src_dir);
+    let main_path = fixture.main;
+    let main_header = parse_gguf(&main_path).unwrap();
+    let backbone_hidden = main_header
+        .metadata
+        .get("qwen35.embedding_length")
+        .and_then(|v| v.as_u64())
+        .expect("qwen35-dense-untied must declare qwen35.embedding_length")
+        as u32;
+
+    let mm_meta: Vec<(&str, GgufMetaValue)> = vec![
+        (
+            "general.architecture",
+            GgufMetaValue::String("clip".to_string()),
+        ),
+        ("clip.has_vision_encoder", GgufMetaValue::Bool(true)),
+        (
+            "clip.projector_type",
+            GgufMetaValue::String("qwen3vl_merger".to_string()),
+        ),
+        (
+            "clip.vision.projection_dim",
+            GgufMetaValue::Uint32(backbone_hidden),
+        ),
+    ];
+    let mm_bytes = build_minimal_gguf(&mm_meta, &[]);
+
+    // Put TWO valid same-tier BF16 projectors in the flat folder (simulating PE-T2I + PE-I2I).
+    let proj_a = src_dir.join("mmproj-Qwen-Image-2.1-PE-T2I-BF16.gguf");
+    let proj_b = src_dir.join("mmproj-Qwen-Image-2.1-PE-I2I-BF16.gguf");
+    fs::write(&proj_a, &mm_bytes).unwrap();
+    fs::write(&proj_b, &mm_bytes).unwrap();
+
+    // Auto-discovery still fails closed on the tie.
+    native_gguf_preflight(&main_path, NativeGgufFamily::Qwen35)
+        .expect_err("auto-discovery must fail on two same-tier BF16 projectors");
+
+    // disable_vision = true skips sibling discovery cleanly and returns companion = None.
+    let (parts, companion) =
+        native_gguf_preflight_with_vision_options(&main_path, NativeGgufFamily::Qwen35, None, true)
+            .expect("disable_vision=true must skip sibling mmproj discovery cleanly");
+    assert_eq!(parts.len(), 1);
+    assert!(
+        companion.is_none(),
+        "disable_vision=true must return companion = None"
+    );
+
+    // disable_vision = true with an explicit mmproj_path must fail with a clear conflict error.
+    let conflict_err = native_gguf_preflight_with_vision_options(
+        &main_path,
+        NativeGgufFamily::Qwen35,
+        Some(&proj_a),
+        true,
+    )
+    .expect_err("disable_vision=true + explicit mmproj_path must fail");
+    assert!(
+        conflict_err.reason.contains("disableVision") && conflict_err.reason.contains("mmprojPath"),
+        "unexpected conflict error: {}",
+        conflict_err.reason
     );
 
     fs::remove_dir_all(&work).ok();

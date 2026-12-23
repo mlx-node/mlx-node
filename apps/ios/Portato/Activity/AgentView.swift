@@ -30,6 +30,7 @@ struct AgentView: View {
       transcript
     }
     .background(Theme.surface)
+    .environment(\.threadGround, Theme.surface)
     .safeAreaInset(edge: .bottom, spacing: 0) { footer }
     .navigationTitle(agent.map { PlainText.oneLine($0.label) } ?? "Agent")
     .navigationBarTitleDisplayMode(.inline)

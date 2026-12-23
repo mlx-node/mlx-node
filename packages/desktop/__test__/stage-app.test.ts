@@ -37,10 +37,17 @@ import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import { loadManifest, readBundleFile, readChatSkill } from '../../dashboard/src/chat/skills/manifest.js';
 import { brokenAppImports } from '../scripts/app-imports.js';
-import { APP_FRAME_PRELOAD, APP_KEPT_PACKAGES, APP_MAX_FILES, APP_RUNTIME_FILES } from '../scripts/app-layout.js';
+import {
+  APP_FRAME_PRELOAD,
+  APP_KEPT_PACKAGES,
+  APP_MAX_FILES,
+  APP_RUNTIME_FILES,
+  GENUI_ADDON_FILES,
+} from '../scripts/app-layout.js';
 import {
   assertAppFileBudget,
   countFiles,
+  genuiAddonFile,
   isNonRuntimeFile,
   LINUX_RUNTIME_BUILD_FILES,
   pruneExcludedNested,
@@ -157,6 +164,7 @@ function seedApp(root: string): void {
       dependencies: {
         '@1password/sdk': '1.0.0',
         '@mlx-node/dashboard': '*',
+        '@mlx-node/genui': '*',
         '@mlx-node/lm': '*',
         'electron-updater': '1.0.0',
       },
@@ -170,7 +178,7 @@ function seedApp(root: string): void {
   );
   write(
     join(desktop, 'dist', 'control-panel', 'index.js'),
-    "import { startRuntime } from '@mlx-node/dashboard';\nimport { shared } from '../shared.js';\nexport const located = startRuntime(shared);\n",
+    "import { startRuntime } from '@mlx-node/dashboard';\nimport { shared } from '../shared.js';\nexport const located = startRuntime(shared);\nexport const genui = () => import('@mlx-node/genui');\n",
   );
   write(
     join(desktop, 'dist', 'inference', 'index.js'),
@@ -279,7 +287,24 @@ function seedApp(root: string): void {
   write(join(core, 'src', 'lib.rs'), '');
   seedPkg(root, '@mlx-node/core-darwin-arm64');
 
-  for (const dir of ['desktop', 'cli', 'dashboard', 'lm', 'core']) linkWorkspace(root, dir);
+  // As the real package: its `files` holds a `*.node` glob, and every target's addon sits beside the loader.
+  const genui = join(root, 'packages', 'genui');
+  write(
+    join(genui, 'package.json'),
+    JSON.stringify({
+      name: '@mlx-node/genui',
+      version: '0.0.7',
+      private: true,
+      main: './index.cjs',
+      files: ['index.cjs', 'index.d.cts', 'types.d.ts', '*.node'],
+    }),
+  );
+  write(join(genui, 'index.cjs'), "module.exports = require('./mlx-genui.darwin-arm64.node');\n");
+  write(join(genui, 'index.d.cts'), 'export {};\n');
+  write(join(genui, 'types.d.ts'), 'export {};\n');
+  for (const file of Object.values(GENUI_ADDON_FILES)) write(join(genui, file), file);
+
+  for (const dir of ['desktop', 'cli', 'dashboard', 'lm', 'core', 'genui']) linkWorkspace(root, dir);
 
   seedPkg(root, 'electron-updater', { devDependencies: { 'app-builder-lib': '1.0.0' } });
   seedPkg(root, 'app-builder-lib');
@@ -414,6 +439,7 @@ describe('stageApp', () => {
       '@1password/sdk',
       '@1password/sdk-core',
       '@mlx-node/core',
+      '@mlx-node/genui',
       '@napi-rs/canvas',
       '@napi-rs/canvas-darwin-arm64',
       '@napi-rs/keyring',
@@ -434,6 +460,15 @@ describe('stageApp', () => {
       'wasm/openjpeg.wasm',
     ]);
     expect(filesUnder(join(modules, '@mlx-node', 'core'))).toEqual(['index.cjs', 'package.json']);
+    // The loader and the one addon of the target, never the other targets' addons.
+    expect(filesUnder(join(modules, '@mlx-node', 'genui'))).toEqual([
+      'index.cjs',
+      'mlx-genui.darwin-arm64.node',
+      'package.json',
+    ]);
+    expect(readFileSync(join(stage, 'dist', 'control-panel', 'index.js'), 'utf8')).toContain(
+      'import("@mlx-node/genui")',
+    );
     // The SDK's WASM core is loaded by path from beside its own file: it ships as files, never bundled.
     expect(filesUnder(join(modules, '@1password', 'sdk-core'))).toEqual([
       'index.js',
@@ -488,6 +523,21 @@ describe('stageApp', () => {
   ] as const)('stages the %s runtime icons', async (platform, files) => {
     await stageApp({ repoRoot: root, stageDir: stage, platform });
     expect(readdirSync(join(stage, 'build')).sort()).toEqual([...files].sort());
+  });
+
+  it.each(['darwin', 'win32', 'linux'] as const)('copies the %s genui addon beside its loader', async (platform) => {
+    await stageApp({ repoRoot: root, stageDir: stage, platform });
+    const genui = join(stage, 'node_modules', '@mlx-node', 'genui');
+    expect(filesUnder(genui).filter((file) => file.endsWith('.node'))).toEqual([GENUI_ADDON_FILES[platform]]);
+    expect(genuiAddonFile(platform)).toBe(GENUI_ADDON_FILES[platform]);
+  });
+
+  it('refuses to stage without the genui addon of the target, naming the build that makes it', async () => {
+    const addon = join(root, 'packages', 'genui', GENUI_ADDON_FILES.linux);
+    rmSync(addon);
+    await expect(stageApp({ repoRoot: root, stageDir: stage, platform: 'linux' })).rejects.toThrow(
+      `Missing the genui addon ${addon}. Run: yarn build:native`,
+    );
   });
 
   it('stages the dashboard skills bundle so that the dashboard bundle check accepts it', async () => {

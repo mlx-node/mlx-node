@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 import { compareReleaseTags, MLX_AGENT_MIN_RELEASE, readAgentTag } from '../../agent/src/binary.js';
 import { brokenAppImports } from './app-imports.js';
-import { APP_RUNTIME_DIRS, APP_RUNTIME_FILES } from './app-layout.js';
+import { APP_RUNTIME_DIRS, APP_RUNTIME_FILES, GENUI_ADDON_FILES } from './app-layout.js';
 import { checkPreloads, PayloadError } from './payload.js';
 
 export const WINDOWS_ADDON = 'mlx-core.win32-arm64-msvc.node';
@@ -37,6 +37,7 @@ function assertWindowsAgent(dir: string, remedy: string): void {
 /** Bundle entries, kept packages and the Windows ARM64 native addons inside a staged Windows ARM64 app. */
 export const WINDOWS_APP_RUNTIME_FILES = [
   ...APP_RUNTIME_FILES,
+  `node_modules/@mlx-node/genui/${GENUI_ADDON_FILES.win32}`,
   'node_modules/@napi-rs/canvas-win32-arm64-msvc/skia.win32-arm64-msvc.node',
   'node_modules/@napi-rs/keyring-win32-arm64-msvc/keyring.win32-arm64-msvc.node',
 ] as const;

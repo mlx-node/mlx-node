@@ -18,6 +18,8 @@ export interface NumberFieldProps {
   min?: number;
   max?: number;
   step?: number;
+  /** Where the steps count from. Defaults to a finite `min`, else 0. */
+  stepBase?: number;
   /** PageUp, PageDown, and Shift with an arrow move this far. Defaults to ten steps. */
   largeStep?: number;
   description?: string;
@@ -231,7 +233,7 @@ function StepButton({ toward, label, disabled, controls, limit, pressed, iconRef
  * large steps, Home and End jump to the limits, and `scrub` lets the label be dragged. Typing edits a plain draft that
  * applies live while valid; the rolling digits return once it commits on Enter, blur, or the next step.
  */
-export function NumberField({ label, value, defaultValue = 0, onValueChange, min = 0, max = Number.MAX_SAFE_INTEGER, step: stepProp = 1, largeStep, description, disabled, id, prefix, suffix, scrub = false, locale = "en-US", formatOptions, size = "md", limitHint = true }: NumberFieldProps) {
+export function NumberField({ label, value, defaultValue = 0, onValueChange, min = 0, max = Number.MAX_SAFE_INTEGER, step: stepProp = 1, stepBase, largeStep, description, disabled, id, prefix, suffix, scrub = false, locale = "en-US", formatOptions, size = "md", limitHint = true }: NumberFieldProps) {
   const reduced = useReducedMotion();
   const generatedId = useId();
   const inputId = id ?? generatedId;
@@ -270,7 +272,7 @@ export function NumberField({ label, value, defaultValue = 0, onValueChange, min
   const shiftX = useMotionValue(0);
   const x = useTransform(() => scrubX.get() + shiftX.get());
 
-  const base = Number.isFinite(min) ? min : 0;
+  const base = stepBase ?? (Number.isFinite(min) ? min : 0);
   const decimals = Math.max(decimalsOf(step), decimalsOf(base));
   const minFraction = formatOptions?.minimumFractionDigits ?? decimals;
   const maxFraction = Math.max(minFraction, formatOptions?.maximumFractionDigits ?? decimals);
@@ -279,7 +281,7 @@ export function NumberField({ label, value, defaultValue = 0, onValueChange, min
   const symbols = useMemo(() => { const parts = new Intl.NumberFormat(locale).formatToParts(-1234.5); return { group: parts.find(part => part.type === "group")?.value ?? ",", decimal: parts.find(part => part.type === "decimal")?.value ?? "." }; }, [locale]);
   const round = (next: number) => Number(next.toFixed(decimals)) || 0;
   const clamp = (next: number) => Math.min(max, Math.max(min, next));
-  const snap = (next: number) => round(base + Math.round((next - base) / step) * step);
+  const snap = (next: number) => next >= max ? max : next <= min ? min : round(base + Math.round((next - base) / step) * step);
   /** Off-grid values move to the next grid line in the direction of travel, then whole steps from there. */
   const stepFrom = (from: number, steps: number) => { const index = (from - base) / step; return round(base + ((steps > 0 ? Math.floor(index + 1e-7) : Math.ceil(index - 1e-7)) + steps) * step); };
   const spoken = (next: number) => `${affixText(prefix, next)}${format.format(next)}${affixText(suffix, next)}`.trim();
