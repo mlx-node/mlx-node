@@ -2,7 +2,7 @@ import PortatoKit
 import SwiftUI
 
 /// Everything that a job does, in full: what the person turns on with a button must be on the screen.
-struct JobFacts: View {
+struct PlanFacts: View {
   let input: JobInput
   /// The plan in words, from the computer.
   let when: String

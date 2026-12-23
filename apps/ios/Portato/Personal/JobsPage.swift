@@ -213,7 +213,7 @@ struct JobPage: View {
     if job.state != .draft {
       buttons(job)
       VStack(alignment: .leading, spacing: 12) {
-        JobFacts(input: job.input, when: job.when, isBriefOff: store.isBriefOff)
+        PlanFacts(input: job.input, when: job.when, isBriefOff: store.isBriefOff)
         if let quote = job.quote, !quote.isEmpty {
           Text("“\(PlainText.words(quote))”").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
             .fixedSize(horizontal: false, vertical: true).accessibilityLabel("Your words: \(PlainText.words(quote))")

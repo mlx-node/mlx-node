@@ -20,10 +20,10 @@ struct ProposalCard: View {
         Spacer(minLength: 0)
       }
       if let proposal = job.proposal, isChange {
-        JobFacts(
+        PlanFacts(
           input: proposal.input, when: proposal.when, isBriefOff: store.isBriefOff, old: (job.input, job.when))
       } else {
-        JobFacts(input: job.input, when: job.when, isBriefOff: store.isBriefOff)
+        PlanFacts(input: job.input, when: job.when, isBriefOff: store.isBriefOff)
       }
       NextTimes(input: input, job: job.id, store: store, isOnline: isOnline)
       if job.isFromPage {
