@@ -3,6 +3,9 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vite-plus/test';
 
+import { GENUI_ADDON_FILES } from '../scripts/app-layout.js';
+import { WINDOWS_ADDON } from '../scripts/windows-payload.js';
+
 const WORKFLOW = readFileSync(
   join(import.meta.dirname, '..', '..', '..', '.github', 'workflows', 'desktop-release.yml'),
   'utf8',
@@ -105,4 +108,31 @@ describe('desktop-release.yml', () => {
       for (const name of secrets) expect(ci).not.toContain(name);
     },
   );
+
+  it('reuses kept signatures before it collects the files to sign, and keeps them only after the check', () => {
+    const windows = jobBlock('windows');
+    const order = [
+      'Check the Windows signing secrets',
+      'Reuse signed binaries of an earlier run',
+      'Collect the Windows binaries to sign',
+      'Sign the Windows binaries (SSL.com eSigner)',
+      'Install and verify the signed Windows binaries',
+      'Select the signed binaries to keep',
+      'Keep the signed binaries for the next release',
+      'Package Windows ARM64 (NSIS installer + MSIX)',
+    ].map((name) => windows.indexOf(`- name: ${name}\n`));
+    expect(order).not.toContain(-1);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+
+    const reuse = stepBlock(windows, 'Reuse signed binaries of an earlier run');
+    expect(reuse).toContain('verify /pa /tw /v');
+    expect(reuse).toContain("RevocationMode = 'Online'");
+    expect(reuse).toContain('packages/desktop/scripts/reuse-signed.ts');
+    expect(reuse).not.toContain('secrets.');
+  });
+
+  it('never keeps the binaries that every build makes anew', () => {
+    const select = stepBlock(jobBlock('windows'), 'Select the signed binaries to keep');
+    for (const name of ['Portato.exe', WINDOWS_ADDON, GENUI_ADDON_FILES.win32]) expect(select).toContain(`'${name}'`);
+  });
 });
