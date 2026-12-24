@@ -880,18 +880,14 @@ fn load_inner_with_options(
     let is_modelopt_nvfp4 = is_modelopt_nvfp4_config(&raw_config_json);
 
     let (bits, group_size, top_mode, overrides) = load_quant_settings_from_disk(asset_dir, 4, 64)?;
-    let tokenizer_path = asset_dir.join("tokenizer.json");
-    let tokenizer = Arc::new(Qwen3Tokenizer::from_file(&tokenizer_path).map_err(|error| {
-        Error::from_reason(format!("Failed to load Muse-Glimmer tokenizer: {error}"))
-    })?);
-    let response_template = ResponseTemplate::from_tokenizer_config(asset_dir)?;
-    let gen_defaults = parse_generation_defaults(asset_dir);
 
     // Overlap parallel cold NVRTC module precompilation with SSD/GGUF weight
-    // loading on CUDA SM >= 80 once required checkpoint metadata and weight
+    // loading on CUDA SM >= 80 once required checkpoint config and weight
     // source presence are verified. Kept best-effort (no Drop join): error
     // returns exit immediately while the successful path joins before serving.
-    let precompile_handle = if preload_input.is_some() || asset_dir_has_safetensors(asset_dir) {
+    let precompile_handle = if (preload_input.is_some() || asset_dir_has_safetensors(asset_dir))
+        && asset_dir.join("tokenizer.json").is_file()
+    {
         spawn_cuda_precompile_best_effort()
     } else {
         None
@@ -1022,6 +1018,13 @@ fn load_inner_with_options(
         MxArray::eval_arrays(&refs)?;
         drop(pending_eval);
     }
+
+    let tokenizer_path = asset_dir.join("tokenizer.json");
+    let tokenizer = Arc::new(Qwen3Tokenizer::from_file(&tokenizer_path).map_err(|error| {
+        Error::from_reason(format!("Failed to load Muse-Glimmer tokenizer: {error}"))
+    })?);
+    let response_template = ResponseTemplate::from_tokenizer_config(asset_dir)?;
+    let gen_defaults = parse_generation_defaults(asset_dir);
 
     let mut inner = MuseGlimmerInner::from_loaded(
         config,
