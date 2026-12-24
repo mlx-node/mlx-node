@@ -178,6 +178,10 @@ pub struct DecodePlanningCache {
     pub fallback_reported: bool,
 }
 
+/// Maximum number of active-wave varlen metadata entries retained in the
+/// bounded LRU cache (`c <= 8` concurrent lanes with zero cross-lane thrash).
+const VARLEN_PREFILL_CACHE_CAPACITY: usize = 8;
+
 /// Cache entries scoped to the active request workspace.
 ///
 /// `PagedKVCacheAdapter` swaps this whole struct into/out of each parked
@@ -188,8 +192,9 @@ pub struct DecodePlanningCache {
 pub struct RequestMetadataCaches {
     pub prefill_attention_inputs_cache: Option<PrefillPagedAttentionInputsCache>,
     pub compact_prefill_inputs_cache: Option<CompactPrefillInputsCache>,
-    pub varlen_prefill_inputs_cache: Option<VarlenPrefillInputsCache>,
+    pub varlen_prefill_inputs_cache: Vec<VarlenPrefillInputsCache>,
     pub varlen_block_table_cache: Option<VarlenBlockTableCache>,
+    pub(crate) varlen_block_table_lru: Vec<VarlenBlockTableCache>,
     pub varlen_cu_seqlens_q_cache: Option<(u32, MxArray)>,
     pub decode_attention_inputs_cache: Option<DecodePagedAttentionInputsCache>,
     pub write_slot_mapping_cache: Option<WriteSlotMappingCache>,
@@ -262,7 +267,7 @@ impl PagedMetadataCache {
             MetadataClear::PrefillInputs => {
                 self.request.prefill_attention_inputs_cache = None;
                 self.request.compact_prefill_inputs_cache = None;
-                self.request.varlen_prefill_inputs_cache = None;
+                self.request.varlen_prefill_inputs_cache.clear();
                 self.request.prefill_memory_snapshot_cache = None;
             }
             MetadataClear::DecodePlanning => {
@@ -271,6 +276,7 @@ impl PagedMetadataCache {
             MetadataClear::AttentionInputs => {
                 self.invalidate(MetadataClear::PrefillInputs);
                 self.request.varlen_block_table_cache = None;
+                self.request.varlen_block_table_lru.clear();
                 self.request.decode_attention_inputs_cache = None;
                 self.request.index_write_slot_cache = None;
             }
@@ -621,7 +627,6 @@ impl PagedMetadataCache {
     /// Keyed on `(table_identity, physical_revision, block_count, pool_block_count)`
     /// so waves that stay within the already-allocated pages reuse the cached
     /// `MxArray` with zero host allocations or CPU→GPU uploads.
-    #[allow(dead_code)]
     pub fn varlen_prefill_block_table(
         &mut self,
         block_table: Option<&SequenceBlockTable>,
@@ -677,14 +682,38 @@ impl PagedMetadataCache {
         let physical_revision = block_table.physical_revision();
         let needed_blocks = total_context.div_ceil(block_size);
 
-        if !reshaped
-            && let Some(cache) = self.request.varlen_block_table_cache.as_ref()
-            && cache.table_identity == table_identity
-            && cache.physical_revision == physical_revision
-            && cache.block_count == needed_blocks
-            && cache.pool_block_count == pool_block_count
-        {
-            return Ok((cache.block_table.clone(), cache.block_count));
+        if !reshaped {
+            if let Some(cache) = self.request.varlen_block_table_cache.as_ref()
+                && cache.table_identity == table_identity
+                && cache.physical_revision == physical_revision
+                && cache.block_count == needed_blocks
+                && cache.pool_block_count == pool_block_count
+            {
+                return Ok((cache.block_table.clone(), cache.block_count));
+            }
+            if let Some(pos) = self
+                .request
+                .varlen_block_table_lru
+                .iter()
+                .position(|cache| {
+                    cache.table_identity == table_identity
+                        && cache.physical_revision == physical_revision
+                        && cache.block_count == needed_blocks
+                        && cache.pool_block_count == pool_block_count
+                })
+            {
+                let hit = self.request.varlen_block_table_lru.remove(pos);
+                let out = (hit.block_table.clone(), hit.block_count);
+                if let Some(prev) = self.request.varlen_block_table_cache.replace(hit) {
+                    if self.request.varlen_block_table_lru.len()
+                        >= VARLEN_PREFILL_CACHE_CAPACITY - 1
+                    {
+                        self.request.varlen_block_table_lru.remove(0);
+                    }
+                    self.request.varlen_block_table_lru.push(prev);
+                }
+                return Ok(out);
+            }
         }
 
         let (block_table_arr, block_count) = if reshaped {
@@ -711,13 +740,19 @@ impl PagedMetadataCache {
             )?;
             let block_table_arr = MxArray::from_int32(&block_ids, &[1, block_count as i64])
                 .map_err(|e| format!("varlen prefill block_table: {e}"))?;
-            self.request.varlen_block_table_cache = Some(VarlenBlockTableCache {
+            let entry = VarlenBlockTableCache {
                 table_identity,
                 physical_revision,
                 block_count,
                 pool_block_count,
                 block_table: block_table_arr.clone(),
-            });
+            };
+            if let Some(prev) = self.request.varlen_block_table_cache.replace(entry) {
+                if self.request.varlen_block_table_lru.len() >= VARLEN_PREFILL_CACHE_CAPACITY - 1 {
+                    self.request.varlen_block_table_lru.remove(0);
+                }
+                self.request.varlen_block_table_lru.push(prev);
+            }
             (block_table_arr, block_count)
         };
         Ok((block_table_arr, block_count))
@@ -763,14 +798,28 @@ impl PagedMetadataCache {
         let table_identity = block_table_ref.metadata_identity();
         let physical_revision = block_table_ref.physical_revision();
 
-        if let Some(cache) = self.request.varlen_prefill_inputs_cache.as_ref()
-            && cache.table_identity == table_identity
-            && cache.physical_revision == physical_revision
-            && cache.token_count == recorded
-            && cache.cached_prefix_len == cached_prefix_len
-            && cache.query_len == query_len
-            && cache.pool_block_count == pool_block_count
+        if let Some(pos) = self
+            .request
+            .varlen_prefill_inputs_cache
+            .iter()
+            .position(|cache| {
+                cache.table_identity == table_identity
+                    && cache.physical_revision == physical_revision
+                    && cache.token_count == recorded
+                    && cache.cached_prefix_len == cached_prefix_len
+                    && cache.query_len == query_len
+                    && cache.pool_block_count == pool_block_count
+            })
         {
+            if pos + 1 != self.request.varlen_prefill_inputs_cache.len() {
+                let entry = self.request.varlen_prefill_inputs_cache.remove(pos);
+                self.request.varlen_prefill_inputs_cache.push(entry);
+            }
+            let cache = self
+                .request
+                .varlen_prefill_inputs_cache
+                .last()
+                .ok_or_else(|| "varlen_prefill_inputs_cache hit disappeared".to_string())?;
             return Ok((
                 cache.block_table.clone(),
                 cache.seq_lens.clone(),
@@ -800,22 +849,27 @@ impl PagedMetadataCache {
             arr
         };
 
-        self.request.varlen_prefill_inputs_cache = Some(VarlenPrefillInputsCache {
-            table_identity,
-            physical_revision,
-            token_count: recorded,
-            cached_prefix_len,
-            query_len,
-            block_count,
-            pool_block_count,
-            block_table: block_table_arr,
-            seq_lens,
-            cu_seqlens_q,
-        });
+        if self.request.varlen_prefill_inputs_cache.len() >= VARLEN_PREFILL_CACHE_CAPACITY {
+            self.request.varlen_prefill_inputs_cache.remove(0);
+        }
+        self.request
+            .varlen_prefill_inputs_cache
+            .push(VarlenPrefillInputsCache {
+                table_identity,
+                physical_revision,
+                token_count: recorded,
+                cached_prefix_len,
+                query_len,
+                block_count,
+                pool_block_count,
+                block_table: block_table_arr,
+                seq_lens,
+                cu_seqlens_q,
+            });
         let cache = self
             .request
             .varlen_prefill_inputs_cache
-            .as_ref()
+            .last()
             .ok_or_else(|| "varlen_prefill_inputs_cache was just populated".to_string())?;
         Ok((
             cache.block_table.clone(),
@@ -1272,5 +1326,139 @@ pub(crate) fn probe_prefill_memory_snapshot(pool: &LayerKVPool) -> PagedPrefillM
         metal_recommended_working_set_bytes: recommended_working_set,
         metal_current_allocated_bytes: current_allocated,
         paged_pool_allocated_bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use mlx_paged_attn::{PhysicalBlock, SequenceBlockTable};
+
+    use super::*;
+
+    fn make_table(seq_id: u32, block_ids: &[u32], tokens: u32) -> SequenceBlockTable {
+        let mut table = SequenceBlockTable::new(seq_id, 16);
+        for &id in block_ids {
+            table.add_block(Arc::new(PhysicalBlock::new(id)));
+        }
+        table.set_num_tokens(tokens);
+        table
+    }
+
+    #[test]
+    fn varlen_prefill_inputs_cache_lru_hits_across_lanes_and_evicts_oldest() {
+        let mut cache = PagedMetadataCache::default();
+        let tables: Vec<SequenceBlockTable> = (0..9u32)
+            .map(|lane| make_table(lane + 1, &[lane * 2, lane * 2 + 1], 32))
+            .collect();
+
+        // Populate 4 active lanes and verify round-robin hits reuse exact MxArrays.
+        let mut lane_ptrs = Vec::new();
+        for tbl in &tables[..4] {
+            let (bt, sl, cu, count, total) = cache
+                .varlen_prefill_attention_inputs(Some(tbl), 24, 8, 16, 64)
+                .expect("lane populate");
+            assert_eq!((count, total), (2, 32));
+            lane_ptrs.push((bt.as_raw_ptr(), sl.as_raw_ptr(), cu.as_raw_ptr()));
+        }
+        assert_eq!(cache.request.varlen_prefill_inputs_cache.len(), 4);
+        for _layer in 0..3 {
+            for (lane, tbl) in tables[..4].iter().enumerate() {
+                let (bt, sl, cu, _, _) = cache
+                    .varlen_prefill_attention_inputs(Some(tbl), 24, 8, 16, 64)
+                    .expect("lane hit");
+                assert_eq!(
+                    (bt.as_raw_ptr(), sl.as_raw_ptr(), cu.as_raw_ptr()),
+                    lane_ptrs[lane],
+                    "lane {lane} must hit LRU without reallocating"
+                );
+            }
+        }
+
+        // Fill up to capacity (8) with lanes 4..8, promoting lane 0 before inserting lane 8
+        // so lane 1 (not lane 0) is evicted.
+        for tbl in &tables[4..8] {
+            cache
+                .varlen_prefill_attention_inputs(Some(tbl), 24, 8, 16, 64)
+                .expect("fill to cap");
+        }
+        assert_eq!(
+            cache.request.varlen_prefill_inputs_cache.len(),
+            VARLEN_PREFILL_CACHE_CAPACITY
+        );
+        // Touch lane 0 -> promotes lane 0 to MRU.
+        let (bt0, sl0, cu0, _, _) = cache
+            .varlen_prefill_attention_inputs(Some(&tables[0]), 24, 8, 16, 64)
+            .expect("promote lane 0");
+        assert_eq!(
+            (bt0.as_raw_ptr(), sl0.as_raw_ptr(), cu0.as_raw_ptr()),
+            lane_ptrs[0]
+        );
+
+        // Insert 9th lane -> evicts LRU (lane 1) from varlen_prefill_inputs_cache,
+        // keeping lane 0 intact.
+        cache
+            .varlen_prefill_attention_inputs(Some(&tables[8]), 24, 8, 16, 64)
+            .expect("insert 9th");
+        assert_eq!(
+            cache.request.varlen_prefill_inputs_cache.len(),
+            VARLEN_PREFILL_CACHE_CAPACITY
+        );
+        let (bt0_after, sl0_after, _, _, _) = cache
+            .varlen_prefill_attention_inputs(Some(&tables[0]), 24, 8, 16, 64)
+            .expect("lane 0 still cached");
+        assert_eq!(
+            (bt0_after.as_raw_ptr(), sl0_after.as_raw_ptr()),
+            (lane_ptrs[0].0, lane_ptrs[0].1)
+        );
+        let (_, sl1_after, _, _, _) = cache
+            .varlen_prefill_attention_inputs(Some(&tables[1]), 24, 8, 16, 64)
+            .expect("lane 1 rebuilt");
+        assert_ne!(
+            sl1_after.as_raw_ptr(),
+            lane_ptrs[1].1,
+            "evicted lane 1 must rebuild seq_lens"
+        );
+
+        // PrefillInputs clears varlen_prefill_inputs_cache while keeping varlen_block_table_lru.
+        cache.invalidate(MetadataClear::PrefillInputs);
+        assert!(cache.request.varlen_prefill_inputs_cache.is_empty());
+        assert!(cache.request.varlen_block_table_cache.is_some());
+
+        // Verify varlen_prefill_block_table 8-entry LRU round-robin hits across 4 lanes
+        // and eviction after AttentionInputs clear.
+        cache.invalidate(MetadataClear::AttentionInputs);
+        assert!(cache.request.varlen_block_table_cache.is_none());
+        assert!(cache.request.varlen_block_table_lru.is_empty());
+
+        let mut bt_ptrs = Vec::new();
+        for tbl in &tables[..8] {
+            let (bt, _, _) = cache
+                .varlen_prefill_block_table(Some(tbl), 24, 8, 16, 64)
+                .expect("populate block table lru");
+            bt_ptrs.push(bt.as_raw_ptr());
+        }
+        // Promote lane 0 to MRU, then insert lane 8 -> evicts lane 1 while keeping lane 0.
+        let (bt0_hit, _, _) = cache
+            .varlen_prefill_block_table(Some(&tables[0]), 24, 8, 16, 64)
+            .expect("promote lane 0 block table");
+        assert_eq!(bt0_hit.as_raw_ptr(), bt_ptrs[0]);
+        cache
+            .varlen_prefill_block_table(Some(&tables[8]), 24, 8, 16, 64)
+            .expect("insert 9th block table");
+        let (bt0_kept, _, _) = cache
+            .varlen_prefill_block_table(Some(&tables[0]), 24, 8, 16, 64)
+            .expect("lane 0 block table kept");
+        assert_eq!(bt0_kept.as_raw_ptr(), bt_ptrs[0]);
+        let (bt1_rebuilt, _, _) = cache
+            .varlen_prefill_block_table(Some(&tables[1]), 24, 8, 16, 64)
+            .expect("lane 1 block table evicted");
+        assert_ne!(bt1_rebuilt.as_raw_ptr(), bt_ptrs[1]);
+
+        cache.invalidate(MetadataClear::ActiveRequest);
+        assert!(cache.request.varlen_prefill_inputs_cache.is_empty());
+        assert!(cache.request.varlen_block_table_cache.is_none());
+        assert!(cache.request.varlen_block_table_lru.is_empty());
     }
 }

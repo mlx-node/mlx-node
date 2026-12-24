@@ -317,6 +317,8 @@ __global__ __launch_bounds__(256) void mlx_swiglu_cuda_kernel(
 }
 
 // Fused SigmoidMul: out = T(float(value) * float(sigmoid(gate)))
+)cuda"
+R"cuda(
 template <typename T>
 __global__ __launch_bounds__(256) void mlx_sigmoid_mul_cuda_kernel(
     const T* __restrict__ gate,
@@ -681,6 +683,8 @@ __global__ __launch_bounds__(256) void mlx_stacked_gate_bias_cuda_kernel(
   }
 }
 
+)cuda"
+R"cuda(
 // Fused sandwich norm boundary:
 //   h      = T(float(x) + float(T(float(w_post) * float(T(float(delta) * rsqrtf(mean(delta^2) + eps_post))))))
 //   normed = T(float(w_pre) * float(T(float(h) * rsqrtf(mean(h^2) + eps_pre))))

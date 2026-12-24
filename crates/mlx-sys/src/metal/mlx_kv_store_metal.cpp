@@ -633,6 +633,10 @@ bool kv_store_rows_metal(int32_t tensors, mlx_array* const* dst,
 #ifdef MLX_NODE_CUDA_ENABLED
 bool paged_index_store_cuda(mlx_array* plane, mlx_array* rows,
                             mlx_array* slots, mlx_array** out);
+mlx_array* q4k_embedding_lookup_cuda(
+    mlx_array* ids_ptr, mlx_array* w_ptr, mlx_array* scales_ptr,
+    mlx_array* biases_ptr, bool is_tiled64, bool is_uniform,
+    int32_t out_dtype, int32_t k);
 #endif
 
 }  // namespace mlx_node_internal
@@ -820,6 +824,10 @@ extern "C" mlx_array* mlx_q4k_embedding_lookup(
   } catch (const std::exception&) {
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node_internal::q4k_embedding_lookup_cuda(
+      ids_ptr, w_ptr, scales_ptr, biases_ptr,
+      is_tiled64, is_uniform, out_dtype, k);
 #else
   (void)ids_ptr;
   (void)w_ptr;

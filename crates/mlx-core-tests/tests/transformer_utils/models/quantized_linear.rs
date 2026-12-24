@@ -4345,6 +4345,330 @@ mod kquant_tiled_tests {
         }
     }
 
+    /// Regression test (Codex Round 2 Finding #1): on CUDA, `Q4_K` and `Q4_KU`
+    /// (`Tiled64`) zero-DRAM argmax (`try_q4k_head_argmax`) must agree 100%
+    /// bit-exact with `argmax(softcap(forward_logits_keep_f32(&x)))` across
+    /// BOTH sides of the 4-row dispatch boundary (`M = 1, 2, 4, 5, 8, 16, 32`),
+    /// both `softcap = 0.0` and `softcap = 20.0`, deliberate BF16 ties (`1.0`
+    /// at a lower token ID vs `1.001953125` at a higher token ID), and
+    /// saturated softcap ties.
+    #[test]
+    fn cuda_q4k_and_q4ku_head_argmax_matches_f32_logits_parity() -> Result<()> {
+        if !mlx_core::accelerator::cuda_ops_available() {
+            return Ok(());
+        }
+
+        let (n, k) = (256i64, 512i64);
+        let ms = [1i64, 2, 4, 5, 8, 16, 32];
+        let caps = [0.0f32, 20.0f32];
+
+        // Build both non-uniform Q4_K@t64 and uniform Q4_KU@t64 random weights.
+        let build_non_uniform_q4k = |seed: u32| -> Result<QuantizedLinear> {
+            let mut st = seed;
+            let words: Vec<u32> = (0..(n * (k / 8)) as usize).map(|_| lcg(&mut st)).collect();
+            let scales: Vec<u8> = (0..(n * (k / 16)) as usize)
+                .map(|_| ((lcg(&mut st) % 62) + 1) as u8)
+                .collect();
+            let biases: Vec<u16> = (0..(n * (k / 128)) as usize)
+                .map(|_| 0x2c00 + (lcg(&mut st) % 0x0800) as u16)
+                .collect();
+            let mut ql = QuantizedLinear::new(
+                MxArray::from_uint32(&words, &[n, k / 8])?,
+                MxArray::from_uint8(&scales, &[n, k / 16])?,
+                Some(MxArray::from_float16(&biases, &[n, k / 128])?),
+                None,
+                32,
+                4,
+                "q4k".to_string(),
+            );
+            assert!(ql.tile_kquant_layout()?);
+            assert!(!ql.is_q4k_uniform(), "expected non-uniform Q4_K@t64");
+            Ok(ql)
+        };
+
+        let mut ql_uniform = build_uniform_q4k(n, k, 0xC401);
+        assert!(ql_uniform.tile_kquant_layout()?);
+        assert!(ql_uniform.is_q4k_uniform(), "expected uniform Q4_KU@t64");
+        let ql_general = build_non_uniform_q4k(0xC402)?;
+
+        let x_all = x(32, k, 0xC403).reshape(&[32, k])?;
+        for (variant, ql) in [("q4k", ql_general), ("q4ku", ql_uniform)] {
+            let w_ref_t = ql
+                .dequantize_current_weight()?
+                .astype(DType::Float32)?
+                .transpose(Some(&[1, 0]))?;
+            let head = LinearProj::Quantized(ql);
+
+            for m in ms {
+                let xm = x_all.slice_axis(0, 0, m)?;
+                let f32_logits = head.forward_logits_keep_f32(&xm)?;
+                assert_eq!(
+                    f32_logits.dtype()?,
+                    DType::Float32,
+                    "CUDA {variant} M={m}: forward_logits_keep_f32 must stay Float32"
+                );
+                // Numerical sanity against dequantized FP32 matmul.
+                let ref_logits = xm.astype(DType::Float32)?.matmul(&w_ref_t)?;
+                MxArray::eval_arrays(&[&f32_logits, &ref_logits])?;
+                let got_v = f32_logits.to_float32()?;
+                let ref_v = ref_logits.to_float32()?;
+                let (mut err_sq, mut ref_sq) = (0.0f64, 0.0f64);
+                for (&g, &r) in got_v.iter().zip(ref_v.iter()) {
+                    assert!(g.is_finite(), "CUDA {variant} M={m}: non-finite logit {g}");
+                    err_sq += f64::from(g - r).powi(2);
+                    ref_sq += f64::from(r).powi(2);
+                }
+                let nrmse = (err_sq / ref_sq.max(1e-12)).sqrt();
+                // `dequantize_current_weight()` returns BF16 (~2.2e-3 RMS quantization
+                // noise), whereas `forward_logits_keep_f32` accumulates exact FP32.
+                assert!(
+                    nrmse < 5e-3,
+                    "CUDA {variant} M={m}: FP32 logits NRMSE={nrmse:.3e} too large"
+                );
+
+                for cap in caps {
+                    let got_ids = head
+                        .try_q4k_head_argmax(&xm, cap)?
+                        .expect("CUDA Q4_K/Q4_KU try_q4k_head_argmax must engage");
+                    let capped = mlx_core::models::inkling2::kernels::inkling2_lm_head_softcap(
+                        &f32_logits,
+                        None,
+                        n as usize,
+                        cap,
+                        false,
+                    )?;
+                    let want_ids = capped.argmax(-1, Some(false))?.astype(DType::Int32)?;
+                    let want_fused_ids =
+                        mlx_core::models::inkling2::kernels::inkling2_lm_head_softcap_argmax(
+                            &f32_logits,
+                            None,
+                            n as usize,
+                            cap,
+                            false,
+                        )?;
+                    MxArray::eval_arrays(&[&got_ids, &want_ids, &want_fused_ids])?;
+                    assert_eq!(
+                        got_ids.to_int32()?.as_ref(),
+                        want_ids.to_int32()?.as_ref(),
+                        "CUDA {variant} random M={m} cap={cap}: argmax vs softcap(f32_logits).argmax mismatch"
+                    );
+                    assert_eq!(
+                        got_ids.to_int32()?.as_ref(),
+                        want_fused_ids.to_int32()?.as_ref(),
+                        "CUDA {variant} random M={m} cap={cap}: argmax vs softcap_argmax(f32_logits) mismatch"
+                    );
+                }
+            }
+        }
+
+        // Deliberate BF16 tie:
+        //   - lower token ID `17` has exact FP32 logit `1.0` (= 512 / 512)
+        //   - higher token ID `high_id` (`29` intra-tile or `149` cross-tile)
+        //     has exact FP32 logit `1.001953125` (= 513 / 512)
+        // Both round to `1.0` in BF16 (so a BF16-rounded logits path would
+        // break the tie to `17`), whereas true FP32 logits and fused argmax
+        // must both pick `high_id` for both `cap = 0.0` and `cap = 20.0`.
+        const HIGH_LOGIT: f32 = 513.0 / 512.0;
+        assert_eq!(
+            half::bf16::from_f32(1.0).to_bits(),
+            half::bf16::from_f32(HIGH_LOGIT).to_bits(),
+            "test precondition: 1.0 and 513/512 must tie in BF16"
+        );
+
+        let build_bf16_tie_head = |uniform: bool, high_id: usize| -> Result<LinearProj> {
+            let weight_cols = (k / 8) as usize;
+            let scale_cols = (k / 16) as usize;
+            let bias_cols = (k / 128) as usize;
+            let nsb = (k / 256) as usize;
+            let mut words = vec![0x1111_1111u32; n as usize * weight_cols];
+            // Bump exactly one nibble of `high_id` from 1 to 2 -> sum = 513/512 = 1.001953125.
+            words[high_id * weight_cols] = 0x1111_1112u32;
+
+            let mut scales = vec![0u8; n as usize * scale_cols];
+            for &row in &[17usize, high_id] {
+                for sb in 0..nsb {
+                    let base = row * scale_cols + sb * 16;
+                    for sub in 0..8 {
+                        scales[base + sub * 2] = 1;
+                        scales[base + sub * 2 + 1] = 0;
+                    }
+                }
+            }
+            if !uniform {
+                // Force non-uniform Q4_K@t64 on unused row 0 with dot = 0.75 < 1.0.
+                for sb in 0..nsb {
+                    let base = sb * 16;
+                    for sub in 0..8 {
+                        scales[base + sub * 2] = if sub % 2 == 0 { 1 } else { 2 };
+                        scales[base + sub * 2 + 1] = 0;
+                    }
+                }
+            }
+
+            let d_row = half::f16::from_f32(1.0 / 512.0).to_bits();
+            let d_row0 = half::f16::from_f32(1.0 / 1024.0).to_bits();
+            let mut biases = vec![0u16; n as usize * bias_cols];
+            for row in 0..n as usize {
+                let d_bits = if !uniform && row == 0 { d_row0 } else { d_row };
+                for sb in 0..nsb {
+                    biases[row * bias_cols + sb * 2] = d_bits;
+                    biases[row * bias_cols + sb * 2 + 1] = 0;
+                }
+            }
+
+            let mut ql = QuantizedLinear::new(
+                MxArray::from_uint32(&words, &[n, k / 8])?,
+                MxArray::from_uint8(&scales, &[n, k / 16])?,
+                Some(MxArray::from_float16(&biases, &[n, k / 128])?),
+                None,
+                32,
+                4,
+                "q4k".to_string(),
+            );
+            assert!(ql.tile_kquant_layout()?);
+            assert_eq!(ql.is_q4k_uniform(), uniform);
+            Ok(LinearProj::Quantized(ql))
+        };
+
+        let x_ones = MxArray::ones(&[32, k], Some(DType::BFloat16))?;
+        for (variant, uniform) in [("q4k", false), ("q4ku", true)] {
+            for (tie_kind, high_id) in [("intra-tile", 29usize), ("cross-tile", 149usize)] {
+                let head = build_bf16_tie_head(uniform, high_id)?;
+                for m in ms {
+                    let xm = x_ones.slice_axis(0, 0, m)?;
+                    let f32_logits = head.forward_logits_keep_f32(&xm)?;
+                    assert_eq!(f32_logits.dtype()?, DType::Float32);
+                    f32_logits.eval();
+                    let lv = f32_logits.to_float32()?;
+                    for r in 0..m as usize {
+                        assert_eq!(
+                            lv[r * n as usize + 17].to_bits(),
+                            1.0f32.to_bits(),
+                            "CUDA {variant} {tie_kind} M={m} r={r}: row 17 must be exact 1.0"
+                        );
+                        assert_eq!(
+                            lv[r * n as usize + high_id].to_bits(),
+                            HIGH_LOGIT.to_bits(),
+                            "CUDA {variant} {tie_kind} M={m} r={r}: row {high_id} must be exact 513/512"
+                        );
+                    }
+
+                    for cap in caps {
+                        let got_ids = head
+                            .try_q4k_head_argmax(&xm, cap)?
+                            .expect("CUDA BF16-tie try_q4k_head_argmax must engage");
+                        let capped = mlx_core::models::inkling2::kernels::inkling2_lm_head_softcap(
+                            &f32_logits,
+                            None,
+                            n as usize,
+                            cap,
+                            false,
+                        )?;
+                        let want_ids = capped.argmax(-1, Some(false))?.astype(DType::Int32)?;
+                        MxArray::eval_arrays(&[&got_ids, &want_ids])?;
+                        let expected = vec![high_id as i32; m as usize];
+                        assert_eq!(
+                            got_ids.to_int32()?.as_ref(),
+                            expected.as_slice(),
+                            "CUDA {variant} {tie_kind} M={m} cap={cap}: fused argmax must pick 1.001953125 (token {high_id}) over 1.0 (token 17)"
+                        );
+                        assert_eq!(
+                            want_ids.to_int32()?.as_ref(),
+                            expected.as_slice(),
+                            "CUDA {variant} {tie_kind} M={m} cap={cap}: softcap(f32_logits).argmax must pick 1.001953125 (token {high_id}) over 1.0 (token 17)"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Saturated softcap tie: row 17 = 400.0, row 149 = 440.0.
+        // At cap = 0.0 -> 149 wins; at cap = 20.0 -> both saturate to 20*tanh(20) so 17 wins.
+        let build_saturated_tie_head = |uniform: bool| -> Result<LinearProj> {
+            let weight_cols = (k / 8) as usize;
+            let scale_cols = (k / 16) as usize;
+            let bias_cols = (k / 128) as usize;
+            let nsb = (k / 256) as usize;
+            let words = vec![0x1111_1111u32; n as usize * weight_cols];
+            let mut scales = vec![0u8; n as usize * scale_cols];
+            for &(row, sc) in &[(17usize, 50u8), (149usize, 55u8)] {
+                for sb in 0..nsb {
+                    let base = row * scale_cols + sb * 16;
+                    for sub in 0..8 {
+                        scales[base + sub * 2] = sc;
+                        scales[base + sub * 2 + 1] = 0;
+                    }
+                }
+            }
+            if !uniform {
+                for sb in 0..nsb {
+                    let base = sb * 16;
+                    for sub in 0..8 {
+                        scales[base + sub * 2] = if sub % 2 == 0 { 1 } else { 2 };
+                        scales[base + sub * 2 + 1] = 0;
+                    }
+                }
+            }
+            // d = 1/64 -> 512 * sc / 64 = 8 * sc (sc=50 -> 400.0, sc=55 -> 440.0).
+            let d_bits = half::f16::from_f32(1.0 / 64.0).to_bits();
+            let mut biases = vec![0u16; n as usize * bias_cols];
+            for row in 0..n as usize {
+                for sb in 0..nsb {
+                    biases[row * bias_cols + sb * 2] = d_bits;
+                    biases[row * bias_cols + sb * 2 + 1] = 0;
+                }
+            }
+            let mut ql = QuantizedLinear::new(
+                MxArray::from_uint32(&words, &[n, k / 8])?,
+                MxArray::from_uint8(&scales, &[n, k / 16])?,
+                Some(MxArray::from_float16(&biases, &[n, k / 128])?),
+                None,
+                32,
+                4,
+                "q4k".to_string(),
+            );
+            assert!(ql.tile_kquant_layout()?);
+            assert_eq!(ql.is_q4k_uniform(), uniform);
+            Ok(LinearProj::Quantized(ql))
+        };
+
+        for (variant, uniform) in [("q4k", false), ("q4ku", true)] {
+            let head = build_saturated_tie_head(uniform)?;
+            for m in ms {
+                let xm = x_ones.slice_axis(0, 0, m)?;
+                let f32_logits = head.forward_logits_keep_f32(&xm)?;
+                assert_eq!(f32_logits.dtype()?, DType::Float32);
+                for &(cap, want_tok) in &[(0.0f32, 149i32), (20.0f32, 17i32)] {
+                    let got_ids = head
+                        .try_q4k_head_argmax(&xm, cap)?
+                        .expect("CUDA saturated-tie try_q4k_head_argmax must engage");
+                    let capped = mlx_core::models::inkling2::kernels::inkling2_lm_head_softcap(
+                        &f32_logits,
+                        None,
+                        n as usize,
+                        cap,
+                        false,
+                    )?;
+                    let want_ids = capped.argmax(-1, Some(false))?.astype(DType::Int32)?;
+                    MxArray::eval_arrays(&[&got_ids, &want_ids])?;
+                    let expected = vec![want_tok; m as usize];
+                    assert_eq!(
+                        got_ids.to_int32()?.as_ref(),
+                        expected.as_slice(),
+                        "CUDA {variant} saturated-tie M={m} cap={cap}: fused argmax mismatch"
+                    );
+                    assert_eq!(
+                        want_ids.to_int32()?.as_ref(),
+                        expected.as_slice(),
+                        "CUDA {variant} saturated-tie M={m} cap={cap}: softcap(f32_logits).argmax mismatch"
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Regression test (Codex finding #3): zero-width `K == 0` (and `N == 0`)
     /// uniform `q4ku@t64` operands must be rejected cleanly on BOTH Metal and
     /// CPU without hitting `x.size() / K` integer divide-by-zero.

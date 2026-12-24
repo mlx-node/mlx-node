@@ -149,14 +149,15 @@ fn pack_tree_host_inputs(
     ))
 }
 
-/// Low-level Metal `mlx_dflash2_select_tree_metal` wrapper accepting pre-packed
+/// Low-level GPU (`mlx_dflash2_select_tree_metal` on Metal,
+/// `mlx_dflash2_select_tree_v2_cuda` on CUDA) wrapper accepting pre-packed
 /// device tensors (`lookup_tokens [16]`, `lookup_rates [16, 4]` or `[16]`,
 /// `budget_intercepts [8]` or `[7]`).
 ///
-/// Returns `Ok(None)` when Metal GPU is inactive, `stop_tokens.len() > 8`, or
-/// any input contract is not met.
+/// Returns `Ok(None)` when neither Metal nor CUDA GPU is active,
+/// `stop_tokens.len() > 8`, or any input contract is not met.
 #[allow(clippy::too_many_arguments)]
-pub fn select_tree_metal_raw(
+pub fn select_tree_v2_raw(
     candidates: &MxArray,
     scores: &MxArray,
     lookup_tokens: &MxArray,
@@ -171,7 +172,8 @@ pub fn select_tree_metal_raw(
     cost_model: Option<&TreeCostModel>,
     stop_tokens: &[u32],
 ) -> Result<Option<GpuTreeSelection>> {
-    if active_backend() != ActiveBackend::MetalGpu
+    let backend = active_backend();
+    if !matches!(backend, ActiveBackend::MetalGpu | ActiveBackend::CudaGpu)
         || stop_tokens.len() > MAX_GPU_STOP_TOKENS
         || !(1..=MAX_TREE_NODES as i32).contains(&max_nodes)
     {
@@ -194,28 +196,58 @@ pub fn select_tree_metal_raw(
         stop_tokens.as_ptr()
     };
     let mut outputs = [std::ptr::null_mut(); 8];
-    let ok = unsafe {
-        sys::mlx_dflash2_select_tree_metal(
-            candidates.as_raw_ptr(),
-            scores.as_raw_ptr(),
-            lookup_tokens.as_raw_ptr(),
-            lookup_rates.as_raw_ptr(),
-            budget_intercepts.as_raw_ptr(),
-            anchor,
-            anchor_pos,
-            lookup_len,
-            max_nodes,
-            max_depth,
-            budget_slope,
-            cost_enabled,
-            cost_base_ms,
-            cost_slope_ms,
-            cost_min_nodes,
-            cost_bucketed,
-            stop_ptr,
-            stop_tokens.len() as i32,
-            outputs.as_mut_ptr(),
-        )
+    let (ok, label) = unsafe {
+        match backend {
+            ActiveBackend::MetalGpu => (
+                sys::mlx_dflash2_select_tree_metal(
+                    candidates.as_raw_ptr(),
+                    scores.as_raw_ptr(),
+                    lookup_tokens.as_raw_ptr(),
+                    lookup_rates.as_raw_ptr(),
+                    budget_intercepts.as_raw_ptr(),
+                    anchor,
+                    anchor_pos,
+                    lookup_len,
+                    max_nodes,
+                    max_depth,
+                    budget_slope,
+                    cost_enabled,
+                    cost_base_ms,
+                    cost_slope_ms,
+                    cost_min_nodes,
+                    cost_bucketed,
+                    stop_ptr,
+                    stop_tokens.len() as i32,
+                    outputs.as_mut_ptr(),
+                ),
+                "dflash2_select_tree_metal",
+            ),
+            ActiveBackend::CudaGpu => (
+                sys::mlx_dflash2_select_tree_v2_cuda(
+                    candidates.as_raw_ptr(),
+                    scores.as_raw_ptr(),
+                    lookup_tokens.as_raw_ptr(),
+                    lookup_rates.as_raw_ptr(),
+                    budget_intercepts.as_raw_ptr(),
+                    anchor,
+                    anchor_pos,
+                    lookup_len,
+                    max_nodes,
+                    max_depth,
+                    budget_slope,
+                    cost_enabled,
+                    cost_base_ms,
+                    cost_slope_ms,
+                    cost_min_nodes,
+                    cost_bucketed,
+                    stop_ptr,
+                    stop_tokens.len() as i32,
+                    outputs.as_mut_ptr(),
+                ),
+                "dflash2_select_tree_v2_cuda",
+            ),
+            ActiveBackend::Cpu => (false, "dflash2_select_tree_cpu"),
+        }
     };
     if !ok {
         return Ok(None);
@@ -226,31 +258,71 @@ pub fn select_tree_metal_raw(
                 unsafe { sys::mlx_array_delete(ptr) };
             }
         }
-        return Err(Error::from_reason(
-            "mlx_dflash2_select_tree_metal returned null output handle",
-        ));
+        return Err(Error::from_reason(format!(
+            "mlx_{label} returned null output handle"
+        )));
     }
     Ok(Some(GpuTreeSelection {
-        tree_tokens: MxArray::from_handle(outputs[0], "dflash2_select_tree_metal:tree_tokens")?,
-        parent: MxArray::from_handle(outputs[1], "dflash2_select_tree_metal:parent")?,
-        depths: MxArray::from_handle(outputs[2], "dflash2_select_tree_metal:depths")?,
-        ancestors_mask: MxArray::from_handle(
-            outputs[3],
-            "dflash2_select_tree_metal:ancestors_mask",
-        )?,
-        conv_taps: MxArray::from_handle(outputs[4], "dflash2_select_tree_metal:conv_taps")?,
-        node_meta: MxArray::from_handle(outputs[5], "dflash2_select_tree_metal:node_meta")?,
-        tree_rows: MxArray::from_handle(outputs[6], "dflash2_select_tree_metal:tree_rows")?,
-        offsets: MxArray::from_handle(outputs[7], "dflash2_select_tree_metal:offsets")?,
+        tree_tokens: MxArray::from_handle(outputs[0], &format!("{label}:tree_tokens"))?,
+        parent: MxArray::from_handle(outputs[1], &format!("{label}:parent"))?,
+        depths: MxArray::from_handle(outputs[2], &format!("{label}:depths"))?,
+        ancestors_mask: MxArray::from_handle(outputs[3], &format!("{label}:ancestors_mask"))?,
+        conv_taps: MxArray::from_handle(outputs[4], &format!("{label}:conv_taps"))?,
+        node_meta: MxArray::from_handle(outputs[5], &format!("{label}:node_meta"))?,
+        tree_rows: MxArray::from_handle(outputs[6], &format!("{label}:tree_rows"))?,
+        offsets: MxArray::from_handle(outputs[7], &format!("{label}:offsets"))?,
         node_budget: max_nodes as usize,
     }))
 }
 
+/// Low-level Metal `mlx_dflash2_select_tree_metal` wrapper accepting pre-packed
+/// device tensors (`lookup_tokens [16]`, `lookup_rates [16, 4]` or `[16]`,
+/// `budget_intercepts [8]` or `[7]`).
+///
+/// Returns `Ok(None)` when Metal GPU is inactive, `stop_tokens.len() > 8`, or
+/// any input contract is not met.
+#[allow(clippy::too_many_arguments)]
+pub fn select_tree_metal_raw(
+    candidates: &MxArray,
+    scores: &MxArray,
+    lookup_tokens: &MxArray,
+    lookup_rates: &MxArray,
+    budget_intercepts: &MxArray,
+    anchor: u32,
+    anchor_pos: u32,
+    lookup_len: i32,
+    max_nodes: i32,
+    max_depth: i32,
+    budget_slope: f32,
+    cost_model: Option<&TreeCostModel>,
+    stop_tokens: &[u32],
+) -> Result<Option<GpuTreeSelection>> {
+    if active_backend() != ActiveBackend::MetalGpu {
+        return Ok(None);
+    }
+    select_tree_v2_raw(
+        candidates,
+        scores,
+        lookup_tokens,
+        lookup_rates,
+        budget_intercepts,
+        anchor,
+        anchor_pos,
+        lookup_len,
+        max_nodes,
+        max_depth,
+        budget_slope,
+        cost_model,
+        stop_tokens,
+    )
+}
+
 /// Pack host lookup tables and budget calibration into device tensors and
-/// invoke Metal `mlx_dflash2_select_tree_metal`, producing all 8 lazy outputs
-/// (`tree_tokens`, `parent`, `depths`, `ancestors_mask`, `conv_taps`,
-/// `node_meta`, plus Muse-Glimmer `tree_rows [T, 2] UInt32` and `offsets [T] Int32`)
-/// in a single 128-thread GPU dispatch with ZERO CPU sync.
+/// invoke GPU `dflash2_select_tree` v2 (`mlx_dflash2_select_tree_metal` on
+/// Metal, `mlx_dflash2_select_tree_v2_cuda` on CUDA), producing all 8 lazy
+/// outputs (`tree_tokens`, `parent`, `depths`, `ancestors_mask`, `conv_taps`,
+/// `node_meta`, plus Muse-Glimmer `tree_rows [T, 2] UInt32` and
+/// `offsets [T] Int32`) in a single GPU dispatch with ZERO CPU sync.
 ///
 /// - Pass `cost_model: None` for fixed-width `T = node_budget` parity with
 ///   [`super::build_verify_tree`].
@@ -260,6 +332,47 @@ pub fn select_tree_metal_raw(
 ///   are padded as harmless root-0 leaf children with `is_valid = 0`).
 /// - Pass `stop_tokens: &[]` for exact parity with `build_verify_tree[_cost_aware]`,
 ///   or up to 8 EOS/stop IDs for Splash-style greedy stop-token pruning.
+#[allow(clippy::too_many_arguments)]
+pub fn select_tree_gpu_v2(
+    candidates: &MxArray,
+    scores: &MxArray,
+    lookup: &TreeLookupQuery,
+    lookup_acceptance: &LookupAcceptance,
+    verify_budget: &VerifyBudget,
+    anchor: u32,
+    anchor_pos: u32,
+    node_budget: usize,
+    cost_model: Option<&TreeCostModel>,
+    stop_tokens: &[u32],
+) -> Result<Option<GpuTreeSelection>> {
+    if !matches!(
+        active_backend(),
+        ActiveBackend::MetalGpu | ActiveBackend::CudaGpu
+    ) || stop_tokens.len() > MAX_GPU_STOP_TOKENS
+        || !(1..=MAX_TREE_NODES).contains(&node_budget)
+    {
+        return Ok(None);
+    }
+    let (lookup_tokens_arr, lookup_rates_arr, budget_intercepts_arr, budget_slope, lookup_len) =
+        pack_tree_host_inputs(lookup, lookup_acceptance, verify_budget)?;
+    select_tree_v2_raw(
+        candidates,
+        scores,
+        &lookup_tokens_arr,
+        &lookup_rates_arr,
+        &budget_intercepts_arr,
+        anchor,
+        anchor_pos,
+        lookup_len,
+        node_budget as i32,
+        lookup.eff_max_depth.min(MAX_LOOKUP_CHAIN) as i32,
+        budget_slope,
+        cost_model,
+        stop_tokens,
+    )
+}
+
+/// Metal-only alias for [`select_tree_gpu_v2`].
 #[allow(clippy::too_many_arguments)]
 pub fn select_tree_gpu_metal(
     candidates: &MxArray,
@@ -273,26 +386,18 @@ pub fn select_tree_gpu_metal(
     cost_model: Option<&TreeCostModel>,
     stop_tokens: &[u32],
 ) -> Result<Option<GpuTreeSelection>> {
-    if active_backend() != ActiveBackend::MetalGpu
-        || stop_tokens.len() > MAX_GPU_STOP_TOKENS
-        || !(1..=MAX_TREE_NODES).contains(&node_budget)
-    {
+    if active_backend() != ActiveBackend::MetalGpu {
         return Ok(None);
     }
-    let (lookup_tokens_arr, lookup_rates_arr, budget_intercepts_arr, budget_slope, lookup_len) =
-        pack_tree_host_inputs(lookup, lookup_acceptance, verify_budget)?;
-    select_tree_metal_raw(
+    select_tree_gpu_v2(
         candidates,
         scores,
-        &lookup_tokens_arr,
-        &lookup_rates_arr,
-        &budget_intercepts_arr,
+        lookup,
+        lookup_acceptance,
+        verify_budget,
         anchor,
         anchor_pos,
-        lookup_len,
-        node_budget as i32,
-        lookup.eff_max_depth.min(MAX_LOOKUP_CHAIN) as i32,
-        budget_slope,
+        node_budget,
         cost_model,
         stop_tokens,
     )

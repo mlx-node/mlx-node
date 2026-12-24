@@ -356,21 +356,11 @@ pub(super) fn kquant_matmul_multi(
         }
     }
     let mut out_handles = [std::ptr::null_mut(); 4];
-    let ok = if (1..=16).contains(&rows) {
+    let all_q4k_tiled = projections.iter().all(|p| p.3 == "q4k@t64");
+    let few_max_rows = if all_q4k_tiled { 32 } else { 16 };
+    let mut ok = if (1..=few_max_rows).contains(&rows) {
         unsafe {
             sys::mlx_kquant_few_multi(
-                x.as_raw_ptr(),
-                count as u32,
-                weights.as_ptr(),
-                scales.as_ptr(),
-                biases.as_ptr(),
-                mode_ptrs.as_ptr(),
-                out_handles.as_mut_ptr(),
-            )
-        }
-    } else if rows >= 17 {
-        unsafe {
-            sys::mlx_kquant_prefill_multi(
                 x.as_raw_ptr(),
                 count as u32,
                 weights.as_ptr(),
@@ -383,6 +373,20 @@ pub(super) fn kquant_matmul_multi(
     } else {
         false
     };
+    if !ok && rows >= 17 {
+        out_handles = [std::ptr::null_mut(); 4];
+        ok = unsafe {
+            sys::mlx_kquant_prefill_multi(
+                x.as_raw_ptr(),
+                count as u32,
+                weights.as_ptr(),
+                scales.as_ptr(),
+                biases.as_ptr(),
+                mode_ptrs.as_ptr(),
+                out_handles.as_mut_ptr(),
+            )
+        };
+    }
     // Keep any dynamically allocated CStrings alive across the FFI call.
     drop(owned_modes);
     if !ok {

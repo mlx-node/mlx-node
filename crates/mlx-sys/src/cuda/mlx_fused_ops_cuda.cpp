@@ -1,10 +1,29 @@
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "mlx_common.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <deque>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #ifdef MLX_NODE_CUDA_ENABLED
 #include "mlx_cuda_ops.h"
@@ -16,6 +35,116 @@ namespace {
 static const char add_rmsnorm_cuda_source[] =
 #include "cuda/add_rmsnorm.cu.inc"
     ;
+
+bool fused_ops_disk_cache_enabled() {
+  static const bool enabled = []() {
+#if defined(_WIN32)
+    wchar_t buf[16] = {};
+    DWORD len = GetEnvironmentVariableW(L"MLX_CUDA_DISK_CACHE", buf, 16);
+    if (len == 1 && buf[0] == L'0') {
+      return false;
+    }
+    return true;
+#else
+    const char* v = std::getenv("MLX_CUDA_DISK_CACHE");
+    return !(v && v[0] == '0' && v[1] == '\0');
+#endif
+  }();
+  return enabled;
+}
+
+static constexpr const char* kHotAddRmsNormEntries[] = {
+    "mlx_fused_post_norm_add_pre_norm_cuda_kernel<nv_bfloat16,256>",
+    "mlx_fused_post_norm_add_pre_norm_cuda_kernel<nv_bfloat16,512>",
+    "mlx_stacked_gate_bias_cuda_kernel<nv_bfloat16,true,false>",
+    "mlx_stacked_gate_bias_cuda_kernel<nv_bfloat16,true,true>",
+    "mlx_fused_add_rmsnorm_cuda_kernel<nv_bfloat16,256,false,false>",
+    "mlx_fused_add_rmsnorm_cuda_kernel<nv_bfloat16,256,false,true>",
+    "mlx_fused_add_rmsnorm_cuda_kernel<nv_bfloat16,512,false,false>",
+    "mlx_fused_add_rmsnorm_cuda_kernel<nv_bfloat16,512,false,true>",
+};
+
+CUfunction add_rmsnorm_hot_kernel(
+    mlx::core::cu::Device& device, std::string_view entry) {
+  using namespace mlx::core;
+  static const auto* hot_set = []() {
+    auto* s = new std::unordered_set<std::string_view>();
+    s->reserve(std::size(kHotAddRmsNormEntries));
+    for (const char* name : kHotAddRmsNormEntries) {
+      s->emplace(name);
+    }
+    return s;
+  }();
+  if (hot_set->find(entry) == hot_set->end()) {
+    return cu::jit_kernel(device, add_rmsnorm_cuda_source, entry);
+  }
+
+  struct DeviceKernelTable {
+    std::deque<std::string> entry_storage;
+    std::unordered_map<std::string_view, CUfunction> kernels;
+  };
+  const int dev_id = device.cuda_device();
+  thread_local std::unordered_map<int, std::shared_ptr<const DeviceKernelTable>>
+      tl_tables;
+  if (auto it = tl_tables.find(dev_id); it != tl_tables.end()) {
+    if (auto kit = it->second->kernels.find(entry);
+        kit != it->second->kernels.end()) {
+      return kit->second;
+    }
+  }
+
+  static auto* mu = new std::mutex();
+  static auto* dev_tables =
+      new std::unordered_map<int, std::shared_ptr<const DeviceKernelTable>>();
+  std::shared_ptr<const DeviceKernelTable> table;
+  {
+    std::lock_guard<std::mutex> lk(*mu);
+    if (auto it = dev_tables->find(dev_id); it != dev_tables->end()) {
+      table = it->second;
+    } else {
+      const std::string_view src(
+          add_rmsnorm_cuda_source, sizeof(add_rmsnorm_cuda_source) - 1);
+      static const uint64_t module_hash = [&]() {
+        uint64_t h = cu::fnv1a_64(src);
+        for (const char* name : kHotAddRmsNormEntries) {
+          h ^= cu::fnv1a_64(name) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        }
+        return h;
+      }();
+      const bool use_disk_cache = fused_ops_disk_cache_enabled();
+      const std::string module_name = use_disk_cache
+          ? ("mlx_node_add_rmsnorm_muse_" + std::to_string(module_hash) + "_" +
+             cu::jit_cache_signature(device))
+          : ("mlx_node_add_rmsnorm_muse_" + std::to_string(module_hash) + "_" +
+             std::to_string(device.compute_capability_major()) + "_" +
+             std::to_string(device.compute_capability_minor()));
+      auto& module = cu::get_jit_module(
+          device,
+          module_name,
+          [&] {
+            std::vector<std::string> names;
+            names.reserve(std::size(kHotAddRmsNormEntries));
+            for (const char* name : kHotAddRmsNormEntries) {
+              names.emplace_back(name);
+            }
+            return std::make_tuple(false, std::string(src), std::move(names));
+          },
+          /*use_disk_cache=*/use_disk_cache);
+      auto built = std::make_shared<DeviceKernelTable>();
+      built->kernels.reserve(std::size(kHotAddRmsNormEntries));
+      for (const char* name : kHotAddRmsNormEntries) {
+        CUfunction fn = module.get_kernel(name);
+        built->entry_storage.emplace_back(name);
+        built->kernels.emplace(
+            std::string_view(built->entry_storage.back()), fn);
+      }
+      table = std::move(built);
+      dev_tables->emplace(dev_id, table);
+    }
+  }
+  tl_tables[dev_id] = table;
+  return table->kernels.at(entry);
+}
 
 static const char audio_fused_ops_cuda_source[] =
 #include "cuda/audio_fused_ops.cu.inc"
@@ -208,7 +337,7 @@ class FusedAddRmsNormCuda final : public mlx::core::Primitive {
         },
     };
     const char* entry = kEntries[dt_idx][bs_idx][p_idx][r_idx];
-    auto kernel = cu::jit_kernel(encoder.device(), add_rmsnorm_cuda_source, entry);
+    auto kernel = add_rmsnorm_hot_kernel(encoder.device(), entry);
     cu::KernelArgs args;
     args.append(x);
     if (has_res_) {
@@ -2443,8 +2572,8 @@ class FusedStackedGateBiasCuda final : public mlx::core::UnaryPrimitive {
            (has_bias_ ? reinterpret_cast<uintptr_t>(gpu_ptr<void>(owned[1])) : 0u) |
            reinterpret_cast<uintptr_t>(gpu_ptr<void>(out))) & 15u) == 0);
     const int64_t work = vec8 ? (rows * (inter >> 3)) : (rows * inter);
-    auto kernel = cu::jit_kernel(
-        encoder.device(), add_rmsnorm_cuda_source, kEntries[dt_idx][sw_idx][b_idx]);
+    auto kernel = add_rmsnorm_hot_kernel(
+        encoder.device(), kEntries[dt_idx][sw_idx][b_idx]);
     cu::KernelArgs args;
     args.append(stacked);
     if (has_bias_) {
@@ -2464,6 +2593,12 @@ class FusedStackedGateBiasCuda final : public mlx::core::UnaryPrimitive {
   bool is_equivalent(const mlx::core::Primitive& other) const override {
     const auto* rhs = dynamic_cast<const FusedStackedGateBiasCuda*>(&other);
     return rhs && rhs->is_swiglu_ == is_swiglu_ && rhs->has_bias_ == has_bias_;
+  }
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<array>& inputs) override {
+    auto out_shape = inputs[0].shape();
+    out_shape.back() = static_cast<ShapeElem>(inputs[0].shape(-1) / 2);
+    return {std::move(out_shape)};
   }
 
  private:
@@ -2520,7 +2655,7 @@ std::optional<mlx::core::array> stacked_gate_bias_cuda(
     const mlx::core::array* bias_opt,
     bool is_swiglu) {
   using namespace mlx::core;
-  if (default_device() != Device::gpu) {
+  if (detail::in_grad_tracing() || default_device() != Device::gpu) {
     return std::nullopt;
   }
   const auto dt = stacked.dtype();
@@ -2622,8 +2757,8 @@ class FusedPostNormAddPreNormCuda final : public mlx::core::Primitive {
         {"mlx_fused_post_norm_add_pre_norm_cuda_kernel<float,256>",
          "mlx_fused_post_norm_add_pre_norm_cuda_kernel<float,512>"},
     };
-    auto kernel = cu::jit_kernel(
-        encoder.device(), add_rmsnorm_cuda_source, kEntries[dt_idx][bs_idx]);
+    auto kernel = add_rmsnorm_hot_kernel(
+        encoder.device(), kEntries[dt_idx][bs_idx]);
     cu::KernelArgs args;
     args.append(x);
     args.append(delta);
@@ -3194,3 +3329,13 @@ extern "C" bool mlx_causal_depthwise_conv1d_cuda(
   return false;
 #endif
 }
+
+#ifdef MLX_NODE_CUDA_ENABLED
+namespace mlx_node::muse_glimmer_cuda {
+
+void precompile_fused_ops_module(mlx::core::cu::Device& device) {
+  (void)add_rmsnorm_hot_kernel(device, kHotAddRmsNormEntries[0]);
+}
+
+}  // namespace mlx_node::muse_glimmer_cuda
+#endif

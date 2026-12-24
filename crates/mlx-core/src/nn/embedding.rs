@@ -201,11 +201,12 @@ impl Embedding {
             );
         }
         if let Some(ref q) = self.quantized_packed {
-            // Fast 1-dispatch zero-budget Metal path for Q4_K (row-major &
+            // Fast 1-dispatch zero-budget Metal/CUDA path for Q4_K (row-major &
             // Tiled64, standard Q4_K & uniform Q4_KU). Avoids 3x `take` (which
             // binds the full packed table against MLX's 50 MB CB budget and
             // forces CB splits every decode cycle) plus a separate dequantize.
-            let fused_q4k = if crate::accelerator::metal_ops_available()
+            let fused_q4k = if (crate::accelerator::metal_ops_available()
+                || crate::accelerator::cuda_ops_available())
                 && q.bits == 4
                 && q.group_size == 32
                 && (q.mode == "q4k" || q.mode == "q4k@t64")

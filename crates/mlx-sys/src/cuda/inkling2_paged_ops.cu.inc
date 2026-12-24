@@ -1971,10 +1971,157 @@ struct Ink2PagedKvPathCommitParams {
   u32_t num_kv_heads;
   u32_t head_dim;
   u32_t block_size;
-  u32_t kv_mode;
+  u32_t kv_mode; // 0 = INT8-KTM, 1 = BF16 vLLM (x=8), 2 = BF16 VT, 3 = INT8 vLLM (x=16), 4 = INT8 VT
   u32_t _pad0;
   u64_t total_slots;
 };
+
+struct Ink2PagedKvPathCommitBatchTable {
+  u64_t k_pool[64];
+  u64_t v_pool[64];
+  u64_t k_scale[64];
+  u64_t v_scale[64];
+};
+
+struct Ink2PagedKvPathCommitBatchParams {
+  u32_t num_copies;
+  u32_t num_kv_heads;
+  u32_t head_dim;
+  u32_t block_size;
+  u32_t kv_mode;      // 0 = INT8-KTM, 1 = BF16 vLLM (x=8), 2 = BF16 VT, 3 = INT8 vLLM (x=16), 4 = INT8 VT
+  u32_t chunk_layers; // 1..=64
+  u64_t total_slots;
+};
+
+__device__ __forceinline__ void ink2_paged_kv_path_commit_layer(
+    u8_t* __restrict__ k_pool,
+    u8_t* __restrict__ v_pool,
+    float* __restrict__ k_scale,
+    float* __restrict__ v_scale,
+    const i64_t* __restrict__ src_slots,
+    const i64_t* __restrict__ dst_slots,
+    u32_t num_copies,
+    u32_t num_kv_heads,
+    u32_t head_dim,
+    u32_t block_size,
+    u32_t kv_mode,
+    u64_t total_slots_u64,
+    u32_t h,
+    u32_t tid,
+    u32_t tpg) {
+  if (h >= num_kv_heads) {
+    return;
+  }
+  const u64_t hd = static_cast<u64_t>(head_dim);
+  const u64_t bs = static_cast<u64_t>(block_size);
+  const i64_t bs_i64 = static_cast<i64_t>(block_size);
+  const i64_t total_slots = static_cast<i64_t>(total_slots_u64);
+
+  // Atomic pre-loop bounds guard: refuse partial mutation if any slot is OOB.
+  for (u32_t i = 0u; i < num_copies; ++i) {
+    const i64_t s_slot = src_slots[i];
+    const i64_t d_slot = dst_slots[i];
+    if (s_slot < 0 || d_slot < 0 || s_slot >= total_slots || d_slot >= total_slots) {
+      return;
+    }
+  }
+
+  for (u32_t i = 0u; i < num_copies; ++i) {
+    const i64_t s_slot = src_slots[i];
+    const i64_t d_slot = dst_slots[i];
+    if (s_slot == d_slot) {
+      continue;
+    }
+    const u64_t s_bh = static_cast<u64_t>(s_slot / bs_i64) * num_kv_heads + h;
+    const u64_t s_tok = static_cast<u64_t>(s_slot % bs_i64);
+    const u64_t d_bh = static_cast<u64_t>(d_slot / bs_i64) * num_kv_heads + h;
+    const u64_t d_tok = static_cast<u64_t>(d_slot % bs_i64);
+
+    if (kv_mode == 0u) {
+      i8_t* k_buf = reinterpret_cast<i8_t*>(k_pool);
+      i8_t* v_buf = reinterpret_cast<i8_t*>(v_pool);
+      const u64_t s_sc = s_bh * bs + s_tok;
+      const u64_t d_sc = d_bh * bs + d_tok;
+      if (tid == 0u) {
+        k_scale[d_sc] = k_scale[s_sc];
+        v_scale[d_sc] = v_scale[s_sc];
+      }
+      for (u32_t d = tid; d < head_dim; d += tpg) {
+        k_buf[d_sc * hd + d] = k_buf[s_sc * hd + d];
+        v_buf[(d_bh * hd + d) * bs + d_tok] = v_buf[(s_bh * hd + d) * bs + s_tok];
+      }
+    } else if (kv_mode == 1u) {
+      u16_t* k_buf = reinterpret_cast<u16_t*>(k_pool);
+      u16_t* v_buf = reinterpret_cast<u16_t*>(v_pool);
+      const u64_t chunks = hd >> 3u;
+      for (u32_t d = tid; d < head_dim; d += tpg) {
+        const u64_t x_idx = static_cast<u64_t>(d) >> 3u;
+        const u64_t x_off = static_cast<u64_t>(d) & 7ull;
+        const u64_t s_k = (s_bh * chunks + x_idx) * bs * 8ull + s_tok * 8ull + x_off;
+        const u64_t d_k = (d_bh * chunks + x_idx) * bs * 8ull + d_tok * 8ull + x_off;
+        k_buf[d_k] = k_buf[s_k];
+        v_buf[(d_bh * hd + d) * bs + d_tok] = v_buf[(s_bh * hd + d) * bs + s_tok];
+      }
+    } else if (kv_mode == 3u) {
+      // INT8 vLLM (x=16): K [nb, nkv, hd/16, bs, 16] int8, V [nb, nkv, hd, bs] int8,
+      // k_scale/v_scale [nb, nkv, bs] f32.
+      const u64_t s_sc = s_bh * bs + s_tok;
+      const u64_t d_sc = d_bh * bs + d_tok;
+      if (tid == 0u) {
+        k_scale[d_sc] = k_scale[s_sc];
+        v_scale[d_sc] = v_scale[s_sc];
+      }
+      const u64_t chunks = hd >> 4u;
+      if ((reinterpret_cast<u64_t>(k_pool) & 15ull) == 0ull) {
+        uint4* k_vec = reinterpret_cast<uint4*>(k_pool);
+        for (u32_t c = tid; c < static_cast<u32_t>(chunks); c += tpg) {
+          const u64_t s_k = (s_bh * chunks + static_cast<u64_t>(c)) * bs + s_tok;
+          const u64_t d_k = (d_bh * chunks + static_cast<u64_t>(c)) * bs + d_tok;
+          k_vec[d_k] = k_vec[s_k];
+        }
+      } else {
+        i8_t* k_buf = reinterpret_cast<i8_t*>(k_pool);
+        for (u32_t d = tid; d < head_dim; d += tpg) {
+          const u64_t x_idx = static_cast<u64_t>(d) >> 4u;
+          const u64_t x_off = static_cast<u64_t>(d) & 15ull;
+          const u64_t s_k = (s_bh * chunks + x_idx) * bs * 16ull + s_tok * 16ull + x_off;
+          const u64_t d_k = (d_bh * chunks + x_idx) * bs * 16ull + d_tok * 16ull + x_off;
+          k_buf[d_k] = k_buf[s_k];
+        }
+      }
+      i8_t* v_buf = reinterpret_cast<i8_t*>(v_pool);
+      for (u32_t d = tid; d < head_dim; d += tpg) {
+        v_buf[(d_bh * hd + d) * bs + d_tok] = v_buf[(s_bh * hd + d) * bs + s_tok];
+      }
+    } else if (kv_mode == 4u) {
+      // INT8 VT: K/V [nb, nkv, bs, hd] int8, k_scale/v_scale [nb, nkv, bs] f32.
+      i8_t* k_buf = reinterpret_cast<i8_t*>(k_pool);
+      i8_t* v_buf = reinterpret_cast<i8_t*>(v_pool);
+      const u64_t s_sc = s_bh * bs + s_tok;
+      const u64_t d_sc = d_bh * bs + d_tok;
+      if (tid == 0u) {
+        k_scale[d_sc] = k_scale[s_sc];
+        v_scale[d_sc] = v_scale[s_sc];
+      }
+      const u64_t s_base = s_sc * hd;
+      const u64_t d_base = d_sc * hd;
+      for (u32_t d = tid; d < head_dim; d += tpg) {
+        k_buf[d_base + d] = k_buf[s_base + d];
+        v_buf[d_base + d] = v_buf[s_base + d];
+      }
+    } else {
+      u16_t* k_buf = reinterpret_cast<u16_t*>(k_pool);
+      u16_t* v_buf = reinterpret_cast<u16_t*>(v_pool);
+      const u64_t s_base = (s_bh * bs + s_tok) * hd;
+      const u64_t d_base = (d_bh * bs + d_tok) * hd;
+      for (u32_t d = tid; d < head_dim; d += tpg) {
+        k_buf[d_base + d] = k_buf[s_base + d];
+        v_buf[d_base + d] = v_buf[s_base + d];
+      }
+    }
+    __syncthreads();
+  }
+}
 
 extern "C" __global__ void ink2_paged_kv_path_commit_cuda(
     u8_t* __restrict__ k_pool,
@@ -1984,75 +2131,54 @@ extern "C" __global__ void ink2_paged_kv_path_commit_cuda(
     const i64_t* __restrict__ src_slots,
     const i64_t* __restrict__ dst_slots,
     Ink2PagedKvPathCommitParams params) {
+  ink2_paged_kv_path_commit_layer(
+      k_pool,
+      v_pool,
+      k_scale,
+      v_scale,
+      src_slots,
+      dst_slots,
+      params.num_copies,
+      params.num_kv_heads,
+      params.head_dim,
+      params.block_size,
+      params.kv_mode,
+      params.total_slots,
+      blockIdx.x,
+      threadIdx.x,
+      blockDim.x);
+}
+
+extern "C" __global__ void ink2_paged_kv_path_commit_batch_cuda(
+    Ink2PagedKvPathCommitBatchTable table,
+    const i64_t* __restrict__ src_slots,
+    const i64_t* __restrict__ dst_slots,
+    Ink2PagedKvPathCommitBatchParams params) {
   const u32_t h = blockIdx.x;
-  const u32_t tid = threadIdx.x;
-  const u32_t tpg = blockDim.x;
-  const u32_t n_kv = params.num_kv_heads;
-  if (h >= n_kv) {
+  const u32_t l = blockIdx.y;
+  if (h >= params.num_kv_heads || l >= params.chunk_layers) {
     return;
   }
-  const u64_t hd = static_cast<u64_t>(params.head_dim);
-  const u64_t bs = static_cast<u64_t>(params.block_size);
-  const i64_t bs_i64 = static_cast<i64_t>(params.block_size);
-  const i64_t total_slots = static_cast<i64_t>(params.total_slots);
-
-  // Atomic pre-loop bounds guard: refuse partial mutation if any slot is OOB.
-  for (u32_t i = 0u; i < params.num_copies; ++i) {
-    const i64_t s_slot = src_slots[i];
-    const i64_t d_slot = dst_slots[i];
-    if (s_slot < 0 || d_slot < 0 || s_slot >= total_slots || d_slot >= total_slots) {
-      return;
-    }
-  }
-
-  for (u32_t i = 0u; i < params.num_copies; ++i) {
-    const i64_t s_slot = src_slots[i];
-    const i64_t d_slot = dst_slots[i];
-    if (s_slot == d_slot) {
-      continue;
-    }
-    const u64_t s_bh = static_cast<u64_t>(s_slot / bs_i64) * n_kv + h;
-    const u64_t s_tok = static_cast<u64_t>(s_slot % bs_i64);
-    const u64_t d_bh = static_cast<u64_t>(d_slot / bs_i64) * n_kv + h;
-    const u64_t d_tok = static_cast<u64_t>(d_slot % bs_i64);
-
-    if (params.kv_mode == 0u) {
-      i8_t* k_buf = reinterpret_cast<i8_t*>(k_pool);
-      i8_t* v_buf = reinterpret_cast<i8_t*>(v_pool);
-      const u64_t s_sc = s_bh * bs + s_tok;
-      const u64_t d_sc = d_bh * bs + d_tok;
-      if (tid == 0u) {
-        k_scale[d_sc] = k_scale[s_sc];
-        v_scale[d_sc] = v_scale[s_sc];
-      }
-      for (u32_t d = tid; d < params.head_dim; d += tpg) {
-        k_buf[d_sc * hd + d] = k_buf[s_sc * hd + d];
-        v_buf[(d_bh * hd + d) * bs + d_tok] = v_buf[(s_bh * hd + d) * bs + s_tok];
-      }
-    } else if (params.kv_mode == 1u) {
-      u16_t* k_buf = reinterpret_cast<u16_t*>(k_pool);
-      u16_t* v_buf = reinterpret_cast<u16_t*>(v_pool);
-      const u64_t chunks = hd >> 3u;
-      for (u32_t d = tid; d < params.head_dim; d += tpg) {
-        const u64_t x_idx = static_cast<u64_t>(d) >> 3u;
-        const u64_t x_off = static_cast<u64_t>(d) & 7ull;
-        const u64_t s_k = (s_bh * chunks + x_idx) * bs * 8ull + s_tok * 8ull + x_off;
-        const u64_t d_k = (d_bh * chunks + x_idx) * bs * 8ull + d_tok * 8ull + x_off;
-        k_buf[d_k] = k_buf[s_k];
-        v_buf[(d_bh * hd + d) * bs + d_tok] = v_buf[(s_bh * hd + d) * bs + s_tok];
-      }
-    } else {
-      u16_t* k_buf = reinterpret_cast<u16_t*>(k_pool);
-      u16_t* v_buf = reinterpret_cast<u16_t*>(v_pool);
-      const u64_t s_base = (s_bh * bs + s_tok) * hd;
-      const u64_t d_base = (d_bh * bs + d_tok) * hd;
-      for (u32_t d = tid; d < params.head_dim; d += tpg) {
-        k_buf[d_base + d] = k_buf[s_base + d];
-        v_buf[d_base + d] = v_buf[s_base + d];
-      }
-    }
-    __syncthreads();
-  }
+  u8_t* k_pool = reinterpret_cast<u8_t*>(table.k_pool[l]);
+  u8_t* v_pool = reinterpret_cast<u8_t*>(table.v_pool[l]);
+  float* k_scale = reinterpret_cast<float*>(table.k_scale[l]);
+  float* v_scale = reinterpret_cast<float*>(table.v_scale[l]);
+  ink2_paged_kv_path_commit_layer(
+      k_pool,
+      v_pool,
+      k_scale,
+      v_scale,
+      src_slots,
+      dst_slots,
+      params.num_copies,
+      params.num_kv_heads,
+      params.head_dim,
+      params.block_size,
+      params.kv_mode,
+      params.total_slots,
+      h,
+      threadIdx.x,
+      blockDim.x);
 }
 )cuda"
 R"cuda(

@@ -26,10 +26,71 @@ use crate::utils::safetensors::{
 
 pub const MASK_EMBEDDING_KEY: &str = "mask_embedding";
 
-/// Promote a settled array from CUDA pinned-host memory (`device == -1`) into
-/// CUDA device memory (`device >= 0`). No-op on Metal/CPU or arrays already on GPU.
-fn promote_cuda_device(array: MxArray) -> Result<MxArray> {
-    Ok(array.ensure_cuda_device()?.unwrap_or(array))
+/// Promote a settled (or lazy) array from CUDA pinned-host memory (`device == -1`)
+/// into CUDA device memory (`device >= 0`). No-op on Metal/CPU or arrays already on GPU.
+fn promote_cuda_device(mut array: MxArray) -> Result<MxArray> {
+    array.promote_cuda_device()?;
+    Ok(array)
+}
+
+fn promote_rmsnorm_cuda_device(norm: &mut RMSNorm) -> Result<usize> {
+    let mut w = norm.get_weight();
+    let promoted = w.promote_cuda_device()?;
+    if promoted > 0 {
+        norm.set_weight(&w)?;
+    }
+    Ok(promoted)
+}
+
+impl DFlash2Model {
+    /// Promote every DFlash2 weight, norm, conv base kernel, mask embedding,
+    /// and selector codebook/projection into CUDA device memory. No-op on
+    /// Metal/CPU or when arrays are already GPU-resident.
+    pub(crate) fn ensure_cuda_device(&mut self) -> Result<usize> {
+        if !crate::accelerator::cuda_ops_available() {
+            return Ok(0);
+        }
+        let mut promoted = 0usize;
+        promoted += self.fc.ensure_cuda_device()?;
+        promoted += promote_rmsnorm_cuda_device(&mut self.hidden_norm)?;
+        promoted += promote_rmsnorm_cuda_device(&mut self.norm)?;
+        if let Some(ref mut mask) = self.mask_embedding {
+            promoted += mask.promote_cuda_device()?;
+        }
+        if let Some(ref mut kv) = self.context_kv {
+            promoted += kv.ensure_cuda_device()?;
+        }
+        for layer in &mut self.layers {
+            promoted += promote_rmsnorm_cuda_device(&mut layer.input_norm)?;
+            promoted += promote_rmsnorm_cuda_device(&mut layer.post_attention_norm)?;
+            promoted += promote_rmsnorm_cuda_device(&mut layer.attention.q_norm)?;
+            promoted += promote_rmsnorm_cuda_device(&mut layer.attention.k_norm)?;
+            if let Some(ref mut qkv) = layer.attention.qkv_proj {
+                promoted += qkv.ensure_cuda_device()?;
+            }
+            promoted += layer.attention.q_proj.ensure_cuda_device()?;
+            promoted += layer.attention.k_proj.ensure_cuda_device()?;
+            promoted += layer.attention.v_proj.ensure_cuda_device()?;
+            promoted += layer.attention.o_proj.ensure_cuda_device()?;
+            promoted += layer.attention_conv.base_kernel.promote_cuda_device()?;
+            promoted += layer
+                .attention_conv
+                .kernel_projection
+                .ensure_cuda_device()?;
+            if let Some((ref mut gate_up, _)) = layer.mlp.gate_up {
+                promoted += gate_up.ensure_cuda_device()?;
+            }
+            promoted += layer.mlp.gate_proj.ensure_cuda_device()?;
+            promoted += layer.mlp.up_proj.ensure_cuda_device()?;
+            promoted += layer.mlp.down_proj.ensure_cuda_device()?;
+            promoted += layer.mlp_conv.base_kernel.promote_cuda_device()?;
+            promoted += layer.mlp_conv.kernel_projection.ensure_cuda_device()?;
+        }
+        promoted += self.selector.predecessor_codebook.ensure_cuda_device()?;
+        promoted += self.selector.successor_codebook.ensure_cuda_device()?;
+        promoted += self.selector.hidden_projection.ensure_cuda_device()?;
+        Ok(promoted)
+    }
 }
 
 fn required(params: &mut HashMap<String, MxArray>, key: &str, shape: &[i64]) -> Result<MxArray> {
@@ -232,12 +293,14 @@ pub fn with_dense_selector_codebooks_override<T>(
     f()
 }
 
-fn dense_selector_codebooks_enabled() -> bool {
+fn dense_selector_codebooks_enabled(rank: usize, top_k: usize) -> bool {
     #[cfg(any(test, feature = "test-hooks"))]
     if let Some(ov) = TEST_DENSE_SELECTOR_CODEBOOKS_OVERRIDE.with(std::cell::Cell::get) {
         return ov;
     }
-    cfg!(target_os = "macos")
+    let backend_supports = cfg!(target_os = "macos")
+        || (crate::accelerator::cuda_ops_available() && rank == 256 && top_k == 16);
+    backend_supports
         && !matches!(
             std::env::var("MLX_DFLASH2_DENSE_SELECTOR_CODEBOOKS")
                 .ok()
@@ -252,6 +315,7 @@ fn codebook_or_packed(
     key: &str,
     vocab: usize,
     rank: usize,
+    top_k: usize,
     default_plq: Option<(PerLayerQuant, &HashMap<String, PerLayerQuant>)>,
 ) -> Result<Embedding> {
     let scales_key = format!("{key}.scales");
@@ -303,7 +367,7 @@ fn codebook_or_packed(
         // 2x 51.7M `take` CB splits every decode cycle. Opt-out via
         // `MLX_DFLASH2_DENSE_SELECTOR_CODEBOOKS=0`.
         let num_elems = (vocab as u64).saturating_mul(rank as u64);
-        if dense_selector_codebooks_enabled()
+        if dense_selector_codebooks_enabled(rank, top_k)
             && plq.mode == PerLayerMode::Affine
             && bits == 8
             && group_size == 32
@@ -917,11 +981,12 @@ pub fn with_gguf_keep_q8_override<T>(override_val: Option<bool>, f: impl FnOnce(
 }
 
 /// Whether GGUF `Q8_0` (`bits == 8`, `mode == Affine`) DFlash2 draft linear
-/// projections re-quantize to `a4g64@t64` (and `selector.hidden_projection`
-/// promotes to dense BF16) at load time on Metal. Opt out via
-/// `MLX_DFLASH2_GGUF_KEEP_Q8=1`.
+/// projections re-quantize to `a4g64` (tiled `a4g64@t64` on Metal, row-major
+/// `affine` Q4/g64 on CUDA for `affine_q4_g64_matmul_few` at `M <= 32` and
+/// `qmm_sm80` at `M >= 33`) and `selector.hidden_projection` promotes to dense
+/// BF16 at load time. Opt out via `MLX_DFLASH2_GGUF_KEEP_Q8=1`.
 fn gguf_requantize_q8_enabled() -> bool {
-    if !crate::accelerator::host_has_metal() {
+    if !crate::accelerator::host_has_metal() && !crate::accelerator::cuda_ops_available() {
         return false;
     }
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1047,6 +1112,7 @@ fn requantize_gguf_q8_to_draft_a4g64(
         "affine".to_string(),
     );
     linear.eval_packed_arrays("dflash2_gguf_a4g64")?;
+    linear.ensure_cuda_device()?;
     drop(q_chunks);
     drop(s_chunks);
     drop(b_chunks);
@@ -1092,7 +1158,8 @@ fn build_gguf_or_dense(
         {
             let is_selector_hidden = prefix == "candidate_selector.hidden_projection";
             let can_requant_a4 = !is_selector_hidden
-                && kquant_tiled_enabled()
+                && (kquant_tiled_enabled()
+                    || (crate::accelerator::cuda_ops_available() && input >= 1024))
                 && kquant_tileable(output as i64, input as i64);
             if is_selector_hidden || can_requant_a4 {
                 let valid_q8 = match (params.get(&weight_key), params.get(&scales_key)) {
@@ -1863,6 +1930,7 @@ fn build_prequantized_dflash2_model(
         "candidate_selector.predecessor_codebook",
         config.vocab_size,
         config.selector_rank,
+        config.selector_top_k,
         packed_codebook_plq,
     )?;
     let successor_codebook = codebook_or_packed(
@@ -1870,6 +1938,7 @@ fn build_prequantized_dflash2_model(
         "candidate_selector.successor_codebook",
         config.vocab_size,
         config.selector_rank,
+        config.selector_top_k,
         packed_codebook_plq,
     )?;
     let hidden_projection = build_proj(
@@ -1983,6 +2052,7 @@ fn build_prequantized_dflash2_model(
         compiled: CompiledDraft::default(),
     };
     model.merge_projections()?;
+    model.ensure_cuda_device()?;
     let weight_bytes = model.weight_bytes;
     Ok((model, weight_bytes))
 }
@@ -2369,6 +2439,23 @@ pub fn load_dflash2(path: &Path) -> Result<(DFlash2Model, u64)> {
         compiled: CompiledDraft::default(),
     };
     model.merge_projections()?;
+    model.ensure_cuda_device()?;
     let weight_bytes = model.weight_bytes;
     Ok((model, weight_bytes))
+}
+
+#[cfg(test)]
+mod dense_codebook_gating_tests {
+    use super::dense_selector_codebooks_enabled;
+
+    #[test]
+    fn cuda_dense_selector_codebooks_only_enable_for_fused_kernel_shape() {
+        if !crate::accelerator::cuda_ops_available() || cfg!(target_os = "macos") {
+            return;
+        }
+        assert!(dense_selector_codebooks_enabled(256, 16));
+        assert!(!dense_selector_codebooks_enabled(128, 16));
+        assert!(!dense_selector_codebooks_enabled(256, 8));
+        assert!(!dense_selector_codebooks_enabled(64, 4));
+    }
 }

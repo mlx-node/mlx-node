@@ -2411,10 +2411,10 @@ impl MuseGlimmerInner {
                 let frontier = full
                     .current_token_count_for(seq_id)
                     .unwrap_or_else(|| u32::try_from(ctx.committed_len()).unwrap_or(0));
-                let has_covering_window = frontier > 0
-                    && rt.draft_windows.get(&seq_id).is_some_and(|w| {
-                        w.end() == frontier && w.begin() == frontier.saturating_sub(w.slots())
-                    });
+                let has_covering_window = rt
+                    .draft_windows
+                    .get(&seq_id)
+                    .is_some_and(|w| self.draft_window_covers_position(w, frontier));
                 if has_covering_window {
                     parked_free.push((stamp, seq_id, bytes));
                 } else {
@@ -4195,10 +4195,23 @@ impl MuseGlimmerInner {
             }
         };
 
+        // Contended CUDA prefill sub-slice cap (tokens). Keeps uncontended
+        // cold prefill (`effective_budget.is_none()`) at full `4096` rows while
+        // bounding contended prefill pauses near `~60-90 ms` when active decode
+        // lanes are waiting.
+        const CUDA_CONTENDED_PREFILL_SUBSLICE_TOKENS: usize = 512;
+
         let pass_started = Instant::now();
         let effective_budget = budget_ms.filter(|b| b.is_finite() && *b >= 0.0);
+        let cuda_contended = effective_budget.is_some() && crate::accelerator::cuda_ops_available();
         let n_layers = self.layers.len();
-        let window_layers = if n_layers >= 8 { 4 } else { 1 };
+        let window_layers = if cuda_contended {
+            if n_layers >= 8 { 2 } else { 1 }
+        } else if n_layers >= 8 {
+            4
+        } else {
+            1
+        };
         let mut final_logits = None;
 
         let pass_res: Result<ScheduledPrefillPass> = (|| {
@@ -4227,6 +4240,33 @@ impl MuseGlimmerInner {
                         )[0]
                     } else {
                         run.unit_end
+                    };
+                    let next_sub_end = if cuda_contended
+                        && next_sub_end.saturating_sub(run.sub_start)
+                            > CUDA_CONTENDED_PREFILL_SUBSLICE_TOKENS
+                    {
+                        let bs_usize = bs as usize;
+                        // Preserve the folded-junction optimization when the tail past the
+                        // 512-token cap is strictly shorter than one KV block.
+                        let keep_folded_tail = next_sub_end == source.len()
+                            && next_sub_end.saturating_sub(run.sub_start)
+                                <= CUDA_CONTENDED_PREFILL_SUBSLICE_TOKENS.saturating_add(bs_usize);
+                        if keep_folded_tail {
+                            next_sub_end
+                        } else {
+                            let raw_cap = run
+                                .sub_start
+                                .saturating_add(CUDA_CONTENDED_PREFILL_SUBSLICE_TOKENS);
+                            let aligned = if bs_usize > 1 {
+                                let down = (raw_cap / bs_usize) * bs_usize;
+                                if down > run.sub_start { down } else { raw_cap }
+                            } else {
+                                raw_cap
+                            };
+                            aligned.min(next_sub_end)
+                        }
+                    } else {
+                        next_sub_end
                     };
                     // Uncontended legacy 1.0 DFlash sub-slices without a folded junction delegate
                     // directly to `prefill_scheduled_dflash` (1.0 has no DraftContextWindow or
@@ -4533,10 +4573,15 @@ impl MuseGlimmerInner {
                 if run.sub_start >= run.unit_end {
                     return Ok(ScheduledPrefillPass::Done(final_logits.take()));
                 }
-                if let Some(budget) = effective_budget
-                    && pass_started.elapsed().as_secs_f64() * 1000.0 >= budget
-                {
-                    return Ok(ScheduledPrefillPass::Paused);
+                if let Some(budget) = effective_budget {
+                    let stop_ms = if cuda_contended {
+                        budget * 0.75
+                    } else {
+                        budget
+                    };
+                    if pass_started.elapsed().as_secs_f64() * 1000.0 >= stop_ms {
+                        return Ok(ScheduledPrefillPass::Paused);
+                    }
                 }
             }
         })();

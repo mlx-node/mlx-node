@@ -803,6 +803,54 @@ fn muse_scheduler_lanes() -> usize {
 
 /// Load Muse-Glimmer backbone weights, optional DFlash2/DFlash companion, Governor-managed
 /// extent-grown hybrid KV pools, and Gen-2 StateDisk on the model thread.
+#[cfg(test)]
+static CUDA_PRECOMPILE_SPAWN_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn asset_dir_has_safetensors(asset_dir: &Path) -> bool {
+    if asset_dir.join("model.safetensors").is_file()
+        || asset_dir.join("model.safetensors.index.json").is_file()
+    {
+        return true;
+    }
+    fs::read_dir(asset_dir).ok().is_some_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|ext| ext == "safetensors"))
+    })
+}
+
+fn spawn_cuda_precompile_with<F>(spawn: F) -> Option<std::thread::JoinHandle<()>>
+where
+    F: FnOnce() -> std::io::Result<std::thread::JoinHandle<()>>,
+{
+    match spawn() {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "muse_glimmer: failed to spawn optional CUDA precompile worker; falling back to on-demand compilation"
+            );
+            None
+        }
+    }
+}
+
+fn spawn_cuda_precompile_best_effort() -> Option<std::thread::JoinHandle<()>> {
+    if crate::accelerator::active_backend() != crate::accelerator::ActiveBackend::CudaGpu {
+        return None;
+    }
+    #[cfg(test)]
+    CUDA_PRECOMPILE_SPAWN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    spawn_cuda_precompile_with(|| {
+        std::thread::Builder::new()
+            .name("muse-cuda-precompile".to_string())
+            .spawn(|| unsafe {
+                mlx_sys::mlx_muse_glimmer_cuda_precompile();
+            })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_inner_with_options(
     asset_dir: &Path,
@@ -811,6 +859,9 @@ fn load_inner_with_options(
     options: &MuseGlimmerLoadOptions,
     disk_options: &DiskTierOptions,
 ) -> Result<(MuseGlimmerInner, u64, TierHandle, u32)> {
+    // Validate checkpoint config, quantization metadata, tokenizer, and response
+    // template BEFORE spawning background CUDA kernel precompilation so invalid
+    // or malformed model loads fail immediately without triggering cold NVRTC work.
     let config_path = asset_dir.join("config.json");
     let raw_config_bytes = fs::read(&config_path).map_err(|e| {
         Error::from_reason(format!(
@@ -827,6 +878,20 @@ fn load_inner_with_options(
 
     let is_fractional_q4 = is_fractional_q4_config(&raw_config_json);
     let is_modelopt_nvfp4 = is_modelopt_nvfp4_config(&raw_config_json);
+
+    let (bits, group_size, top_mode, overrides) = load_quant_settings_from_disk(asset_dir, 4, 64)?;
+
+    // Overlap parallel cold NVRTC module precompilation with SSD/GGUF weight
+    // loading on CUDA SM >= 80 once required checkpoint config and weight
+    // source presence are verified. Kept best-effort (no Drop join): error
+    // returns exit immediately while the successful path joins before serving.
+    let precompile_handle = if (preload_input.is_some() || asset_dir_has_safetensors(asset_dir))
+        && asset_dir.join("tokenizer.json").is_file()
+    {
+        spawn_cuda_precompile_best_effort()
+    } else {
+        None
+    };
 
     let gguf_identity = preload_input.as_ref().map(PreloadInput::identity);
     let checkpoint_files = CheckpointFiles::new(asset_dir, gguf_identity.as_ref());
@@ -845,7 +910,6 @@ fn load_inner_with_options(
         .map(|mut preload| std::mem::take(&mut preload.companion));
     checkpoint_load.record_read();
 
-    let (bits, group_size, top_mode, overrides) = load_quant_settings_from_disk(asset_dir, 4, 64)?;
     let default = PerLayerQuant {
         bits,
         group_size,
@@ -1160,6 +1224,11 @@ fn load_inner_with_options(
 
     let total_weight_bytes = text_weight_bytes.saturating_add(draft_bytes);
     inner.weight_bytes_cached = total_weight_bytes;
+    // Ensure background CUDA NVRTC precompilation has finished before returning
+    // the loaded model for warmup / serving.
+    if let Some(handle) = precompile_handle {
+        let _ = handle.join();
+    }
     Ok((inner, total_weight_bytes, state_tier, scheduled_lanes))
 }
 
@@ -1369,4 +1438,51 @@ async fn load_with_source_and_options(
         warmup: meta.warmup,
         cache_limit_guards: Mutex::new(Some((meta.weight_guard, None))),
     })
+}
+
+#[cfg(test)]
+mod precompile_validation_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn invalid_or_missing_config_fails_without_spawning_cuda_precompile() {
+        let dir = std::env::temp_dir().join(format!(
+            "muse_precompile_invalid_cfg_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let before = CUDA_PRECOMPILE_SPAWN_COUNT.load(Ordering::Relaxed);
+        let opts = MuseGlimmerLoadOptions::default();
+        let disk_opts = DiskTierOptions::default();
+
+        // 1. Missing config.json
+        assert!(load_inner_with_options(&dir, &dir, None, &opts, &disk_opts).is_err());
+        assert_eq!(
+            CUDA_PRECOMPILE_SPAWN_COUNT.load(Ordering::Relaxed),
+            before,
+            "missing config.json must not spawn CUDA precompile"
+        );
+
+        // 2. Malformed config.json
+        fs::write(dir.join("config.json"), b"{not-valid-json").unwrap();
+        assert!(load_inner_with_options(&dir, &dir, None, &opts, &disk_opts).is_err());
+        assert_eq!(
+            CUDA_PRECOMPILE_SPAWN_COUNT.load(Ordering::Relaxed),
+            before,
+            "malformed config.json must not spawn CUDA precompile"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_precompile_worker_spawn_degrades_gracefully() {
+        let handle = spawn_cuda_precompile_with(|| {
+            Err(std::io::Error::other("simulated thread creation failure"))
+        });
+        assert!(handle.is_none());
+    }
 }

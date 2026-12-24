@@ -1894,9 +1894,15 @@ int mlx_kquant_matmul_q4k_f32(mlx_array *x, mlx_array *w, mlx_array *scales,
     if (!x || !w || !scales || !biases || !output) {
       return -1;
     }
+#ifdef MLX_NODE_CUDA_ENABLED
+    auto result = kquant::quantized_matmul_q4k_f32_cuda(
+        *reinterpret_cast<array *>(x), *reinterpret_cast<array *>(w),
+        *reinterpret_cast<array *>(scales), *reinterpret_cast<array *>(biases));
+#else
     auto result = kquant::quantized_matmul_q4k_f32(
         *reinterpret_cast<array *>(x), *reinterpret_cast<array *>(w),
         *reinterpret_cast<array *>(scales), *reinterpret_cast<array *>(biases));
+#endif
     if (!result) {
       return 0;
     }
@@ -1919,10 +1925,17 @@ int mlx_kquant_matmul_q4k_argmax(mlx_array *x, mlx_array *w, mlx_array *scales,
     if (!x || !w || !scales || !biases || !out_ids) {
       return -1;
     }
+#ifdef MLX_NODE_CUDA_ENABLED
+    auto result = kquant::quantized_matmul_q4k_argmax_cuda(
+        *reinterpret_cast<array *>(x), *reinterpret_cast<array *>(w),
+        *reinterpret_cast<array *>(scales), *reinterpret_cast<array *>(biases),
+        softcap);
+#else
     auto result = kquant::quantized_matmul_q4k_argmax(
         *reinterpret_cast<array *>(x), *reinterpret_cast<array *>(w),
         *reinterpret_cast<array *>(scales), *reinterpret_cast<array *>(biases),
         softcap);
+#endif
     if (!result) {
       return 0;
     }
