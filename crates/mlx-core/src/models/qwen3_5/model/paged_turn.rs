@@ -142,7 +142,7 @@ impl Qwen35Inner {
             .as_ref()
             .ok_or_else(|| Error::from_reason(format!("{core_name}: paged_adapter is None")))?
             .block_size();
-        let lookup_extra_keys = engine::build_paged_extra_keys(
+        let lookup_extra_keys = self.build_image_paged_extra_keys(
             expanded_tokens.len(),
             block_size,
             &image_token_positions,
@@ -183,7 +183,14 @@ impl Qwen35Inner {
         );
 
         let embed = self.embedding.clone();
-        let generation_stream = Stream::generation();
+        // Keep vision preparation, paged prefill, sampling, and decode on the
+        // single canonical default stream (mirroring `paged_decode_stream` in
+        // `paged_backend.rs`). Running prefill/decode on a secondary Metal
+        // `Stream::generation()` while `sample()`/`y.eval()` execute on the
+        // default stream forces two cross-queue `MTLSharedEvent` fences on
+        // every decode token. On CUDA and CPU `Stream::generation()` already
+        // resolves to `Stream::default(default_stream_device())`.
+        let generation_stream = Stream::default(crate::accelerator::default_stream_device());
 
         // Only decode, resize, ViT-encode, and merge images whose tokens sit at
         // or after `cached_prefix_len`. When all images lie inside the cached
@@ -299,6 +306,11 @@ impl Qwen35Inner {
             };
             profiler.end_prefill();
             let (last_logits, gdn_checkpoint) = last_logits;
+            let prefill_logits_supported = matches!(
+                last_logits.dtype().ok(),
+                Some(crate::array::DType::Float32 | crate::array::DType::BFloat16)
+            ) && self.config.vocab_size > 0
+                && (self.config.vocab_size as u64) <= (1u64 << 24);
             if p.reuse_cache
                 && let Some(cp) = gdn_checkpoint.last()
                 && cp.prefix_len > 0
@@ -324,7 +336,6 @@ impl Qwen35Inner {
             y.eval();
             drop(held_images);
 
-            crate::array::synchronize();
             crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
             if report_perf {
                 first_token_instant = Some(std::time::Instant::now());
@@ -416,10 +427,277 @@ impl Qwen35Inner {
 
             // Autoregressive decode: scalar-offset RoPE, not M-RoPE.
             let mut finish_reason = String::from("length");
+            let sampling_cfg = sampling_config.unwrap_or_default();
+            let temperature = sampling_cfg.temperature.unwrap_or(1.0);
+            let is_greedy = crate::sampling::is_greedy_temperature(temperature);
+            let top_k = sampling_cfg.top_k.unwrap_or(0);
+            let min_p = sampling_cfg.min_p.unwrap_or(0.0);
+            let presence_is_noop =
+                p.presence_penalty.is_finite() && p.presence_penalty.abs() < 1e-10;
+            let metal_pipeline_supported = crate::accelerator::metal_ops_available()
+                && !crate::accelerator::cuda_ops_available();
+            let mut stochastic_pipeline_ok = prefill_logits_supported
+                && !is_greedy
+                && temperature.is_finite()
+                && (1.0f32 / (temperature as f32)).is_finite()
+                && !(min_p > 0.0 && !min_p.is_finite())
+                && (0..=256).contains(&top_k)
+                && !crate::engine::decode::mtp_trace_logits()
+                && crate::sampling::default_filter_order()
+                && crate::sampling::metal_sample_ar_supported();
+            let mut presence_bitmap_active = prefill_logits_supported
+                && p.presence_penalty.is_finite()
+                && p.presence_penalty.abs() >= 1e-10
+                && p.presence_context_size > 0
+                && p.repetition_penalty == 1.0
+                && p.frequency_penalty == 0.0
+                && !crate::engine::decode::mtp_trace_logits()
+                && crate::sampling::default_filter_order()
+                && !is_greedy
+                && crate::sampling::metal_sample_ar_supported();
+            let mut presence_bitmap: Option<crate::engine::penalties::PresenceBitmap> = None;
+            let mut marks_synced = false;
+
+            #[derive(Default)]
+            struct PendingVisionEval {
+                current: Option<MxArray>,
+                speculative: Option<MxArray>,
+            }
+            impl Drop for PendingVisionEval {
+                fn drop(&mut self) {
+                    if let Some(arr) = self.current.take() {
+                        arr.eval();
+                    }
+                    if let Some(arr) = self.speculative.take() {
+                        arr.eval();
+                    }
+                }
+            }
+            let mut pending_eval = PendingVisionEval::default();
 
             for step in 0..max_new_tokens {
                 reasoning_tracker.enforce_next_token(&mut y)?;
-                let token_id = y.item_at_int32(0)? as u32;
+
+                let can_pipeline_base = metal_pipeline_supported
+                    && step + 1 < max_new_tokens
+                    && p.repetition_penalty == 1.0
+                    && p.frequency_penalty == 0.0
+                    && reasoning_tracker.peek_forced_token().is_none()
+                    && reasoning_tracker
+                        .unforced_token_budget()
+                        .is_none_or(|rem| rem > 1)
+                    && !reasoning_tracker.ending();
+                let pipelined_greedy = can_pipeline_base
+                    && is_greedy
+                    && presence_is_noop
+                    && reasoning_tracker.suppressed_open_token().is_none();
+                let pipelined_stochastic = can_pipeline_base
+                    && stochastic_pipeline_ok
+                    && (presence_is_noop
+                        || (presence_bitmap_active
+                            && generated_tokens.len() < p.presence_context_size as usize));
+
+                let mut speculative: Option<(
+                    MxArray,
+                    crate::models::qwen3_5::paged_forward::SavedGdnHandles,
+                    Option<crate::sampling::RngRollbackGuard>,
+                )> = None;
+                let mut spec_err: Option<Error> = None;
+                let mut late_sampler_decline_gdn: Option<
+                    crate::models::qwen3_5::paged_forward::SavedGdnHandles,
+                > = None;
+
+                if pipelined_greedy || pipelined_stochastic {
+                    enum VisionSpecBuild {
+                        Ready(MxArray),
+                        ForwardDeclined,
+                        SamplerDeclined,
+                    }
+                    let _stream_ctx = StreamContext::new(generation_stream);
+                    let rng_guard = if pipelined_stochastic {
+                        Some(crate::sampling::RngRollbackGuard::save()?)
+                    } else {
+                        None
+                    };
+                    let mut saved_gdn_opt: Option<
+                        crate::models::qwen3_5::paged_forward::SavedGdnHandles,
+                    > = None;
+
+                    let built = (|| -> Result<VisionSpecBuild> {
+                        let next_ids = y.reshape(&[1, 1])?;
+                        let sync_marks = !marks_synced;
+                        let Some((raw_logits, saved_gdn)) =
+                            crate::models::qwen3_5::dflash2_turn::try_paged_step_claimed_with_sync(
+                                self,
+                                sync_marks,
+                                |inner| {
+                                    let caches_ref = inner.caches.as_mut().ok_or_else(|| {
+                                        Error::from_reason(format!(
+                                            "{core_name}: caches dropped mid-decode"
+                                        ))
+                                    })?;
+                                    let adapter =
+                                        inner.paged_adapter.as_mut().ok_or_else(|| {
+                                            Error::from_reason(format!(
+                                                "{core_name}: paged_adapter dropped mid-decode"
+                                            ))
+                                        })?;
+                                    crate::models::qwen3_5::paged_forward::try_run_paged_decode_step_lazy(
+                                        &next_ids,
+                                        &embed,
+                                        &mut inner.layers,
+                                        caches_ref,
+                                        &inner.final_norm,
+                                        &inner.lm_head,
+                                        &layer_kinds,
+                                        adapter,
+                                        inner.cached_rope_deltas.unwrap_or(0),
+                                    )
+                                },
+                            )?
+                        else {
+                            return Ok(VisionSpecBuild::ForwardDeclined);
+                        };
+                        marks_synced = true;
+                        saved_gdn_opt = Some(saved_gdn);
+                        let next_logits = raw_logits.squeeze(Some(&[1]))?;
+
+                        if pipelined_greedy {
+                            return Ok(VisionSpecBuild::Ready(sample(
+                                &next_logits,
+                                sampling_config,
+                            )?));
+                        }
+                        let sampled = if presence_bitmap_active {
+                            if presence_bitmap.is_none() {
+                                let ndim = next_logits.ndim()? as usize;
+                                if ndim >= 1 {
+                                    let vocab = next_logits.shape_at((ndim - 1) as u32)? as usize;
+                                    if vocab > 0 && vocab <= (1 << 24) {
+                                        presence_bitmap = Some(
+                                            crate::engine::penalties::PresenceBitmap::from_tokens(
+                                                vocab,
+                                                &generated_tokens,
+                                            )?,
+                                        );
+                                    } else {
+                                        presence_bitmap_active = false;
+                                    }
+                                } else {
+                                    presence_bitmap_active = false;
+                                }
+                            }
+                            if let Some(bm) = presence_bitmap.as_ref() {
+                                crate::engine::penalties::try_sample_with_presence_bitmap(
+                                    &next_logits,
+                                    bm,
+                                    Some(&y),
+                                    p.presence_penalty,
+                                    reasoning_tracker.suppressed_open_token(),
+                                    sampling_config,
+                                )?
+                            } else {
+                                None
+                            }
+                        } else {
+                            crate::sampling::try_metal_sample_with_presence(
+                                &next_logits,
+                                None,
+                                None,
+                                0.0,
+                                reasoning_tracker.suppressed_open_token(),
+                                sampling_config,
+                            )?
+                        };
+                        Ok(match sampled {
+                            Some(tok) => VisionSpecBuild::Ready(tok),
+                            None => VisionSpecBuild::SamplerDeclined,
+                        })
+                    })();
+
+                    match built {
+                        Ok(VisionSpecBuild::Ready(next_token)) => {
+                            let saved_gdn = saved_gdn_opt.ok_or_else(|| {
+                                Error::from_reason(format!(
+                                    "{core_name}: missing GDN handles after lazy step"
+                                ))
+                            })?;
+                            MxArray::async_eval_arrays(&[&next_token]);
+                            pending_eval.speculative = Some(next_token.clone());
+                            speculative = Some((next_token, saved_gdn, rng_guard));
+                        }
+                        Ok(VisionSpecBuild::ForwardDeclined) => {
+                            // Non-blocking submit-ahead declined (e.g., KV block
+                            // refusal under pressure) without mutating adapter
+                            // or caches: restore RNG via drop(rng_guard), leave
+                            // `speculative = None` and `spec_err = None`, drain
+                            // `y`, exit immediately on EOS/stop, or fall into
+                            // the blocking serial path if generation continues.
+                            drop(rng_guard);
+                        }
+                        Ok(VisionSpecBuild::SamplerDeclined) => {
+                            // `next_logits` was never passed to `async_eval_arrays`.
+                            // Restore RNG via `drop(rng_guard)`, disable stochastic
+                            // pipelining / presence bitmap for this turn, and defer
+                            // `synchronize()` + GDN/adapter rollback until after `y`
+                            // is drained and classified for EOS / stop.
+                            drop(rng_guard);
+                            late_sampler_decline_gdn = saved_gdn_opt;
+                            stochastic_pipeline_ok = false;
+                            if presence_bitmap_active {
+                                presence_bitmap_active = false;
+                                presence_bitmap = None;
+                            }
+                        }
+                        Err(err) => {
+                            drop(rng_guard);
+                            if let Some(saved_gdn) = saved_gdn_opt {
+                                crate::array::synchronize();
+                                if let Some(caches_ref) = self.caches.as_mut() {
+                                    let _ =
+                                        crate::models::qwen3_5::paged_forward::restore_gdn_handles(
+                                            caches_ref, saved_gdn,
+                                        );
+                                }
+                                if let Some(adapter) = self.paged_adapter.as_mut() {
+                                    let _ = adapter.rollback_last_tokens(1);
+                                }
+                            }
+                            spec_err = Some(err);
+                        }
+                    }
+                }
+
+                y.eval();
+                pending_eval.current = None;
+                let token_id = match y.item_at_int32(0) {
+                    Ok(id) => id as u32,
+                    Err(err) => {
+                        if let Some(saved_gdn) = late_sampler_decline_gdn.take() {
+                            crate::array::synchronize();
+                            if let Some(caches_ref) = self.caches.as_mut() {
+                                let _ = crate::models::qwen3_5::paged_forward::restore_gdn_handles(
+                                    caches_ref, saved_gdn,
+                                );
+                            }
+                            if let Some(adapter) = self.paged_adapter.as_mut() {
+                                let _ = adapter.rollback_last_tokens(1);
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
+                if speculative.is_some() {
+                    self.paged_adapter
+                        .as_mut()
+                        .ok_or_else(|| {
+                            Error::from_reason(format!(
+                                "{core_name}: paged_adapter dropped mid-decode"
+                            ))
+                        })?
+                        .patch_last_recorded_token(token_id)
+                        .map_err(Error::from_reason)?;
+                }
                 generated_tokens.push(token_id);
                 token_history.push(token_id);
                 let is_reasoning = reasoning_tracker.observe_token(token_id);
@@ -427,11 +705,97 @@ impl Qwen35Inner {
                     ts.last_is_reasoning = is_reasoning;
                 }
 
-                if token_id == eos_token_id || p.extra_eos_ids.contains(&token_id) {
+                let stops_at_eos = token_id == eos_token_id || p.extra_eos_ids.contains(&token_id);
+                let cancelled = cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed));
+                let repetition = if stops_at_eos || cancelled {
+                    None
+                } else {
+                    crate::sampling::check_repetition_cutoff(
+                        &generated_tokens,
+                        p.max_consecutive_tokens,
+                        p.max_ngram_repeats,
+                        p.ngram_size,
+                    )
+                };
+                let is_terminal = stops_at_eos || cancelled || repetition.is_some();
+
+                if let Some(saved_gdn) = late_sampler_decline_gdn.take() {
+                    crate::array::synchronize();
+                    if let Some(caches_ref) = self.caches.as_mut() {
+                        crate::models::qwen3_5::paged_forward::restore_gdn_handles(
+                            caches_ref, saved_gdn,
+                        )?;
+                    }
+                    if let Some(adapter) = self.paged_adapter.as_mut() {
+                        adapter
+                            .rollback_last_tokens(1)
+                            .map_err(Error::from_reason)?;
+                    }
+                }
+
+                let speculative_next = if let Some((next_token, saved_gdn, rng_guard)) = speculative
+                {
+                    pending_eval.current = pending_eval
+                        .speculative
+                        .take()
+                        .or_else(|| Some(next_token.clone()));
+                    if is_terminal {
+                        drop(rng_guard);
+                        if let Some(caches_ref) = self.caches.as_mut() {
+                            crate::models::qwen3_5::paged_forward::restore_gdn_handles(
+                                caches_ref, saved_gdn,
+                            )?;
+                        }
+                        if let Some(adapter) = self.paged_adapter.as_mut() {
+                            adapter
+                                .rollback_last_tokens(1)
+                                .map_err(Error::from_reason)?;
+                        }
+                        None
+                    } else {
+                        if let Some(guard) = rng_guard {
+                            guard.commit();
+                        }
+                        // `self.caches` now holds the exact GDN state after
+                        // `[prompt.., t_0..t_step]`, matching `cur = P + step + 1`.
+                        if p.reuse_cache
+                            && let Some(cur) = self
+                                .paged_adapter
+                                .as_ref()
+                                .map(|adapter| adapter.current_token_count() as usize)
+                            && cur > 0
+                            && cur % block_size_us == 0
+                            && let Some(linear) = self.caches.as_deref().and_then(
+                                crate::models::qwen3_5::paged_forward::snapshot_materialized_linear_layer_caches,
+                            )
+                        {
+                            latest_ar_boundary = Some((cur, linear));
+                        }
+                        if presence_bitmap_active {
+                            if generated_tokens.len() >= p.presence_context_size as usize {
+                                presence_bitmap_active = false;
+                                presence_bitmap = None;
+                            } else if let Some(bm) = presence_bitmap.as_mut() {
+                                let _stream_ctx = StreamContext::new(generation_stream);
+                                bm.mark_token(token_id)?;
+                            }
+                        }
+                        Some(next_token)
+                    }
+                } else if let Some(err) = spec_err {
+                    if !is_terminal {
+                        return Err(err);
+                    }
+                    None
+                } else {
+                    None
+                };
+
+                if stops_at_eos {
                     finish_reason = String::from("stop");
                     break;
                 }
-                if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                if cancelled {
                     finish_reason = String::from("cancelled");
                     break;
                 }
@@ -475,14 +839,14 @@ impl Qwen35Inner {
                     }
                 }
 
-                if let Some(reason) = crate::sampling::check_repetition_cutoff(
-                    &generated_tokens,
-                    p.max_consecutive_tokens,
-                    p.max_ngram_repeats,
-                    p.ngram_size,
-                ) {
+                if let Some(reason) = repetition {
                     finish_reason = reason.to_string();
                     break;
+                }
+                if let Some(next_token) = speculative_next {
+                    y = next_token;
+                    crate::array::maybe_clear_cache_for_paged_step(step);
+                    continue;
                 }
                 if step + 1 >= max_new_tokens {
                     break;
@@ -490,33 +854,44 @@ impl Qwen35Inner {
 
                 let next_logits = {
                     let _stream_ctx = StreamContext::new(generation_stream);
+                    let sync_marks = !marks_synced;
                     let logits =
-                        crate::models::qwen3_5::dflash2_turn::paged_step_claimed(self, |inner| {
-                            let caches_ref = inner.caches.as_mut().ok_or_else(|| {
-                                Error::from_reason(format!(
-                                    "{core_name}: caches dropped mid-decode"
-                                ))
-                            })?;
-                            let adapter = inner.paged_adapter.as_mut().ok_or_else(|| {
-                                Error::from_reason(format!(
-                                    "{core_name}: paged_adapter dropped mid-decode"
-                                ))
-                            })?;
-                            crate::models::qwen3_5::paged_forward::run_paged_decode_step(
-                                token_id,
-                                &embed,
-                                &mut inner.layers,
-                                caches_ref,
-                                &inner.final_norm,
-                                &inner.lm_head,
-                                &layer_kinds,
-                                adapter,
-                                inner.cached_rope_deltas.unwrap_or(0),
-                            )
-                        })?;
+                        crate::models::qwen3_5::dflash2_turn::paged_step_claimed_with_sync(
+                            self,
+                            sync_marks,
+                            |inner| {
+                                let caches_ref = inner.caches.as_mut().ok_or_else(|| {
+                                    Error::from_reason(format!(
+                                        "{core_name}: caches dropped mid-decode"
+                                    ))
+                                })?;
+                                let adapter = inner.paged_adapter.as_mut().ok_or_else(|| {
+                                    Error::from_reason(format!(
+                                        "{core_name}: paged_adapter dropped mid-decode"
+                                    ))
+                                })?;
+                                crate::models::qwen3_5::paged_forward::run_paged_decode_step(
+                                    token_id,
+                                    &embed,
+                                    &mut inner.layers,
+                                    caches_ref,
+                                    &inner.final_norm,
+                                    &inner.lm_head,
+                                    &layer_kinds,
+                                    adapter,
+                                    inner.cached_rope_deltas.unwrap_or(0),
+                                )
+                            },
+                        )?;
+                    marks_synced = true;
                     logits.squeeze(Some(&[1]))?
                 };
 
+                // Record the block-boundary GDN handles lazily (zero GPU syncs):
+                // non-DFlash2 GDN never mutates state in-place, and the `y.eval()`
+                // / `next_logits.eval()` below evaluates the step's GDN outputs in
+                // the same single GPU pass. Any remaining lazy view is materialized
+                // once at turn-end before `publish_turn_end_state`.
                 if p.reuse_cache
                     && let Some(cur) = self
                         .paged_adapter
@@ -524,28 +899,99 @@ impl Qwen35Inner {
                         .map(|adapter| adapter.current_token_count() as usize)
                     && cur > 0
                     && cur % block_size_us == 0
-                    && let Ok(linear) = crate::models::qwen3_5::paged_forward::snapshot_live_linear(
-                        self.caches.as_deref(),
+                    && let Some(linear) = self.caches.as_deref().and_then(
+                        crate::models::qwen3_5::paged_forward::snapshot_materialized_linear_layer_caches,
                     )
                 {
                     latest_ar_boundary = Some((cur, linear));
                 }
 
+                // Keep the GPU presence bitmap synchronized across serial and
+                // budget-forced steps (retiring it once the sliding window fills).
+                if presence_bitmap_active {
+                    if generated_tokens.len() > p.presence_context_size as usize {
+                        presence_bitmap_active = false;
+                        presence_bitmap = None;
+                    } else if let Some(bm) = presence_bitmap.as_mut() {
+                        let _stream_ctx = StreamContext::new(generation_stream);
+                        bm.mark_token(token_id)?;
+                    }
+                }
+
                 if let Some(forced_id) = reasoning_tracker.take_forced_token() {
+                    // Evaluate the decode step before discarding `next_logits` so
+                    // its lazy paged KV writes and GDN state updates commit
+                    // (matching `PendingDecodeEvaluation` in `engine/decode.rs`).
+                    next_logits.eval();
                     let forced_id = forced_id as i32;
                     y = MxArray::from_int32(&[forced_id], &[1])?;
                     y.eval();
+                    crate::array::maybe_clear_cache_for_paged_step(step);
                     continue;
                 }
-                let next_logits = apply_all_penalties_with_prompt_len(
-                    next_logits,
-                    &token_history,
-                    expanded_tokens.len(),
-                    &p,
-                )?;
 
-                y = sample(&next_logits, sampling_config)?;
-                y.eval();
+                let sampled_fused = if presence_bitmap_active {
+                    let _stream_ctx = StreamContext::new(generation_stream);
+                    if presence_bitmap.is_none() {
+                        let ndim = next_logits.ndim()? as usize;
+                        if ndim >= 1 {
+                            let vocab = next_logits.shape_at((ndim - 1) as u32)? as usize;
+                            if vocab > 0 && vocab <= (1 << 24) {
+                                presence_bitmap =
+                                    Some(crate::engine::penalties::PresenceBitmap::from_tokens(
+                                        vocab,
+                                        &generated_tokens,
+                                    )?);
+                            } else {
+                                presence_bitmap_active = false;
+                            }
+                        } else {
+                            presence_bitmap_active = false;
+                        }
+                    }
+                    if let Some(bm) = presence_bitmap.as_ref() {
+                        let res = crate::engine::penalties::try_sample_with_presence_bitmap(
+                            &next_logits,
+                            bm,
+                            None,
+                            p.presence_penalty,
+                            reasoning_tracker.suppressed_open_token(),
+                            sampling_config,
+                        )?;
+                        if res.is_none() {
+                            presence_bitmap_active = false;
+                            presence_bitmap = None;
+                        }
+                        res
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                y = if let Some(t) = sampled_fused {
+                    t
+                } else {
+                    let _stream_ctx = StreamContext::new(generation_stream);
+                    let next_logits = apply_all_penalties_with_prompt_len(
+                        next_logits,
+                        &token_history,
+                        expanded_tokens.len(),
+                        &p,
+                    )?;
+                    let next_logits = crate::engine::penalties::apply_suppressed_open_token(
+                        next_logits,
+                        &reasoning_tracker,
+                    )?;
+                    sample(&next_logits, sampling_config)?
+                };
+                if metal_pipeline_supported {
+                    MxArray::async_eval_arrays(&[&y]);
+                    pending_eval.current = Some(y.clone());
+                } else {
+                    y.eval();
+                }
 
                 crate::array::maybe_clear_cache_for_paged_step(step);
             }
@@ -615,12 +1061,18 @@ impl Qwen35Inner {
                 .or_else(|| {
                     latest_ar_boundary
                         .filter(|(depth, _)| *depth > 0 && *depth <= last_full_block)
-                        .map(|(depth, linear)| {
-                            crate::models::qwen3_5::dflash2_decode::TurnEndBoundarySnapshot {
-                                depth,
-                                linear,
-                                window: None,
-                            }
+                        .and_then(|(depth, linear)| {
+                            crate::models::qwen3_5::paged_forward::materialize_linear_layer_caches(
+                                &linear,
+                            )
+                            .ok()?;
+                            Some(
+                                crate::models::qwen3_5::dflash2_decode::TurnEndBoundarySnapshot {
+                                    depth,
+                                    linear,
+                                    window: None,
+                                },
+                            )
                         })
                 })
                 .or_else(|| {
@@ -635,7 +1087,7 @@ impl Qwen35Inner {
                         })
                 });
             if let Some(snap) = turn_end_anchor {
-                let finalize_extra_keys = engine::build_paged_extra_keys(
+                let finalize_extra_keys = self.build_image_paged_extra_keys(
                     full_history.len(),
                     block_size,
                     &image_token_positions,

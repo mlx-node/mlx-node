@@ -3237,6 +3237,7 @@ mod tests {
         for (label, dtype, bs, ktm) in [
             ("int8_ktm", MetalDtype::Int8, 32u32, true),
             ("bf16_vllm", MetalDtype::BFloat16, 16u32, false),
+            ("int8_vllm", MetalDtype::Int8, 16u32, false),
         ] {
             for (case_name, prefix_len, chunk_len, rope_offset, portable) in [
                 ("compressed_delta", 64u32, 24u32, 20i32, false),
@@ -3493,6 +3494,384 @@ mod tests {
                 1e-4,
                 "gate_free_staged_unaligned_straddle_252_12",
             )?;
+        }
+        Ok(())
+    }
+
+    /// Direct kernel + end-to-end parity for Metal `qwen35_qkv_prep_int8_vllm_d256`
+    /// (`kv_mode = 3`, 5D INT8 vLLM K-pool `[nb, 4, 16, 16, 16]`, 4D INT8 V-pool
+    /// `[nb, 4, 256, 16]`, 3D f32 scales `[nb, 4, 16]`) on Qwen3.5 9B geometry
+    /// (`16Q / 4KV, D = 256, BS = 16`):
+    ///
+    /// 1. Direct FFI parity for `T = 1` (compact decode `kv_mode = 3 | 0x100`,
+    ///    `chunk_stride = 1`) and `T = 37` (prefill `kv_mode = 3`, `chunk_stride = 64`),
+    ///    comparing `q_out` (<= 1 BF16 ULP + exact zero padding), `k_cache` (<= 1 code),
+    ///    `k_scale` (<= 1 BF16 ULP), and bit-exact 0-ULP `v_cache` / `v_scale` against
+    ///    unfused `q_norm + k_norm + RoPE + reshape_and_cache_int8_kv_bfloat16_t_hd256`.
+    /// 2. End-to-end `forward_paged` prefill (`T = 37`) + multi-step `M = 1` decode
+    ///    (`PagedPass::Decode`, crossing block boundaries, with both standard and
+    ///    compressed VLM `rope_position_offset`, and both block-ordered and interleaved
+    ///    `q_proj`) vs `unfused_forward_paged_ref`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn qwen35_qkv_prep_int8_vllm_d256_parity_prefill_and_decode() -> Result<()> {
+        if mlx_core::test_support::paged_prefill_unsupported(
+            "qwen35_qkv_prep_int8_vllm_d256_parity_prefill_and_decode",
+        ) {
+            return Ok(());
+        }
+        use mlx_paged_attn::metal::MetalDtype;
+
+        unsafe extern "C" {
+            fn mlx_qwen35_paged_qkv_prep_forward(
+                q_raw: *mut mlx_sys::mlx_array,
+                k_raw: *mut mlx_sys::mlx_array,
+                v_raw: *mut mlx_sys::mlx_array,
+                wq: *mut mlx_sys::mlx_array,
+                wk: *mut mlx_sys::mlx_array,
+                slot_mapping: *mut mlx_sys::mlx_array,
+                k_pool: *mut mlx_sys::mlx_array,
+                v_pool: *mut mlx_sys::mlx_array,
+                k_scale: *mut mlx_sys::mlx_array,
+                v_scale: *mut mlx_sys::mlx_array,
+                num_q_heads: i32,
+                num_kv_heads: i32,
+                head_size: i32,
+                block_size: i32,
+                rope_dims: i32,
+                rope_offset: i32,
+                eps: f32,
+                rope_base: f32,
+                rope_scale: f32,
+                kv_mode: u32,
+                out_q_staged: *mut *mut mlx_sys::mlx_array,
+                out_k_pool: *mut *mut mlx_sys::mlx_array,
+                out_v_pool: *mut *mut mlx_sys::mlx_array,
+                out_k_scale: *mut *mut mlx_sys::mlx_array,
+                out_v_scale: *mut *mut mlx_sys::mlx_array,
+            ) -> bool;
+        }
+
+        let bf16_ulp_diff = |a: u16, b: u16| -> u32 {
+            assert_ne!(a & 0x7f80, 0x7f80, "non-finite bf16 a=0x{a:04x}");
+            assert_ne!(b & 0x7f80, 0x7f80, "non-finite bf16 b=0x{b:04x}");
+            let ord = |bits: u16| -> i32 {
+                let mag = i32::from(bits & 0x7fff);
+                if (bits & 0x8000) != 0 { -mag } else { mag }
+            };
+            (ord(a) - ord(b)).unsigned_abs()
+        };
+
+        let make_x = |rows: i64, salt: f32| -> Result<MxArray> {
+            let vals: Vec<f32> = (0..(rows as usize * 256))
+                .map(|i| ((i as f32) * 0.173 + salt).sin() * 0.35)
+                .collect();
+            MxArray::from_float32(&vals, &[1, rows, 256])?.astype(DType::BFloat16)
+        };
+
+        // Part 1: Direct FFI parity on T = 1 (decode compact-Q) and T = 37 (prefill).
+        let attn_9b = build_d256_test_attention(256, 16, 4, false)?;
+        for (label, num_tokens, first_pos, rope_offset, compact_q) in [
+            ("decode_t1_compact", 1u32, 19u32, 13i32, true),
+            ("prefill_t37", 37u32, 19u32, 13i32, false),
+        ] {
+            let Some(mut ad_fused) = make_d256_adapter(4, 16, MetalDtype::Int8, false, 128) else {
+                return Ok(());
+            };
+            let Some(mut ad_ref) = make_d256_adapter(4, 16, MetalDtype::Int8, false, 128) else {
+                return Ok(());
+            };
+            let total_tokens = first_pos + num_tokens;
+            for ad in [&mut ad_fused, &mut ad_ref] {
+                ad.reset_for_new_request(1).map_err(Error::from_reason)?;
+                ad.allocate_suffix_blocks(total_tokens)
+                    .map_err(Error::from_reason)?;
+                ad.record_tokens(&(0..total_tokens).collect::<Vec<_>>())
+                    .map_err(Error::from_reason)?;
+            }
+
+            let slots_fused = ad_fused
+                .build_slot_mapping(first_pos, num_tokens)
+                .map_err(Error::from_reason)?;
+            let slots_ref = ad_ref
+                .build_slot_mapping(first_pos, num_tokens)
+                .map_err(Error::from_reason)?;
+            assert_eq!(slots_fused, slots_ref, "{label}: slot mappings diverged");
+            let slot_arr = MxArray::from_int64(&slots_fused, &[i64::from(num_tokens)])?;
+
+            let x = make_x(i64::from(num_tokens), if compact_q { 0.7 } else { 2.3 })?;
+            let (q_raw, _gate, k_raw_flat, v_raw_flat) =
+                attn_9b.project_mixer(&x, 1, i64::from(num_tokens))?;
+            let k_raw = k_raw_flat.reshape(&[1, i64::from(num_tokens), 4, 256])?;
+            let v_raw = v_raw_flat.reshape(&[1, i64::from(num_tokens), 4, 256])?;
+
+            let (kp_in, vp_in, ks_in, vs_in, kv_mode) = ad_fused
+                .native_fused_write_pool_arrays(0)
+                .map_err(Error::from_reason)?;
+            assert_eq!(
+                kv_mode, 3,
+                "{label}: INT8 vLLM pool must report kv_mode == 3"
+            );
+
+            let ffi_kv_mode = if compact_q { kv_mode | 0x100 } else { kv_mode };
+            let mut out_q_staged: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+            let mut out_k_pool: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+            let mut out_v_pool: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+            let mut out_k_scale: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+            let mut out_v_scale: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+            let ok = unsafe {
+                mlx_qwen35_paged_qkv_prep_forward(
+                    q_raw.as_raw_ptr(),
+                    k_raw.as_raw_ptr(),
+                    v_raw.as_raw_ptr(),
+                    attn_9b.q_norm.weight().as_raw_ptr(),
+                    attn_9b.k_norm.weight().as_raw_ptr(),
+                    slot_arr.as_raw_ptr(),
+                    kp_in.as_raw_ptr(),
+                    vp_in.as_raw_ptr(),
+                    ks_in.as_raw_ptr(),
+                    vs_in.as_raw_ptr(),
+                    16,
+                    4,
+                    256,
+                    16,
+                    attn_9b.rope.dims(),
+                    rope_offset,
+                    attn_9b.q_norm.eps_f32(),
+                    attn_9b.rope.base(),
+                    attn_9b.rope.scale(),
+                    ffi_kv_mode,
+                    &mut out_q_staged,
+                    &mut out_k_pool,
+                    &mut out_v_pool,
+                    &mut out_k_scale,
+                    &mut out_v_scale,
+                )
+            };
+            assert!(
+                ok && !out_q_staged.is_null()
+                    && !out_k_pool.is_null()
+                    && !out_v_pool.is_null()
+                    && !out_k_scale.is_null()
+                    && !out_v_scale.is_null(),
+                "{label}: mlx_qwen35_paged_qkv_prep_forward failed for kv_mode={ffi_kv_mode:#x}"
+            );
+            let q_staged = MxArray::from_handle(out_q_staged, "test.q_staged")?;
+            let kp_fused = MxArray::from_handle(out_k_pool, "test.k_pool")?;
+            let vp_fused = MxArray::from_handle(out_v_pool, "test.v_pool")?;
+            let ks_fused = MxArray::from_handle(out_k_scale, "test.k_scale")?;
+            let vs_fused = MxArray::from_handle(out_v_scale, "test.v_scale")?;
+
+            let expected_stride = if compact_q {
+                1i64
+            } else {
+                i64::from(num_tokens.div_ceil(32) * 32)
+            };
+            assert_eq!(
+                q_staged.shape()?.as_ref(),
+                &[4, expected_stride, 4, 256],
+                "{label}: unexpected q_staged shape"
+            );
+
+            // Unfused reference: q_norm + k_norm + RoPE + reshape_and_cache_int8_kv_bfloat16_t_hd256.
+            let q_norm = attn_9b.q_norm.forward(&q_raw)?;
+            let k_norm = attn_9b.k_norm.forward(&k_raw)?;
+            let q_ref = attn_9b
+                .rope
+                .forward(&q_norm.transpose(Some(&[0, 2, 1, 3]))?, Some(rope_offset))?
+                .transpose(Some(&[0, 2, 1, 3]))?;
+            let k_ref = attn_9b
+                .rope
+                .forward(&k_norm.transpose(Some(&[0, 2, 1, 3]))?, Some(rope_offset))?
+                .transpose(Some(&[0, 2, 1, 3]))?;
+            let k_ref_3d = k_ref.reshape(&[i64::from(num_tokens), 4, 256])?;
+            let v_ref_3d = v_raw.reshape(&[i64::from(num_tokens), 4, 256])?;
+            ad_ref
+                .update_keys_values_native_with_slot_mapping(
+                    0, &k_ref_3d, &v_ref_3d, &slot_arr, num_tokens,
+                )
+                .map_err(Error::from_reason)?;
+            let (kp_ref, vp_ref, ks_ref, vs_ref, _) = ad_ref
+                .native_fused_write_pool_arrays(0)
+                .map_err(Error::from_reason)?;
+
+            // Compare q_out (zero-copy reshape on compact decode; slice+transpose on prefill).
+            let q_fused_4d = if compact_q {
+                q_staged.reshape(&[1, 1, 16, 256])?
+            } else {
+                q_staged
+                    .slice(&[0, 0, 0, 0], &[4, i64::from(num_tokens), 4, 256])?
+                    .transpose(Some(&[1, 0, 2, 3]))?
+                    .reshape(&[1, i64::from(num_tokens), 16, 256])?
+            };
+            MxArray::eval_arrays(&[
+                &q_staged,
+                &q_fused_4d,
+                &q_ref,
+                &kp_fused,
+                &vp_fused,
+                &ks_fused,
+                &vs_fused,
+                &kp_ref,
+                &vp_ref,
+                &ks_ref,
+                &vs_ref,
+            ])?;
+
+            let q_got_u16 = q_fused_4d.to_uint16_native()?;
+            let q_want_u16 = q_ref.to_uint16_native()?;
+            assert_eq!(q_got_u16.len(), q_want_u16.len());
+            let mut max_q_ulp = 0u32;
+            for (&a, &b) in q_got_u16.iter().zip(q_want_u16.iter()) {
+                max_q_ulp = max_q_ulp.max(bf16_ulp_diff(a, b));
+            }
+            assert!(
+                max_q_ulp <= 1,
+                "{label}: q_out max BF16 ULP diff {max_q_ulp} > 1"
+            );
+
+            if !compact_q && expected_stride > i64::from(num_tokens) {
+                let pad_slice = q_staged.slice(
+                    &[0, i64::from(num_tokens), 0, 0],
+                    &[4, expected_stride, 4, 256],
+                )?;
+                let pad_u16 = pad_slice.to_uint16_native()?;
+                assert!(
+                    pad_u16.iter().all(|&bits| bits == 0),
+                    "{label}: q_staged padding rows must be exact zero"
+                );
+            }
+
+            // Compare written slots in k_cache [nb, 4, 16, 16, 16], v_cache [nb, 4, 256, 16],
+            // k_scale [nb, 4, 16], v_scale [nb, 4, 16].
+            let kc_got = kp_fused.to_int8()?;
+            let kc_want = kp_ref.to_int8()?;
+            let vc_got = vp_fused.to_int8()?;
+            let vc_want = vp_ref.to_int8()?;
+            let ks_got = ks_fused.to_float32_vec()?;
+            let ks_want = ks_ref.to_float32_vec()?;
+            let vs_got = vs_fused.to_float32_vec()?;
+            let vs_want = vs_ref.to_float32_vec()?;
+
+            assert_eq!(kc_got.len(), kc_want.len());
+            assert_eq!(vc_got.len(), vc_want.len());
+            assert_eq!(ks_got.len(), ks_want.len());
+            assert_eq!(vs_got.len(), vs_want.len());
+
+            let bs = 16usize;
+            let nkv = 4usize;
+            let mut max_k_code_diff = 0i32;
+            for &slot in &slots_fused {
+                let blk = (slot as usize) / bs;
+                let off = (slot as usize) % bs;
+                for h in 0..nkv {
+                    let bh = blk * nkv + h;
+                    let s_idx = bh * bs + off;
+                    assert_eq!(
+                        vs_got[s_idx].to_bits(),
+                        vs_want[s_idx].to_bits(),
+                        "{label}: v_scale mismatch at slot={slot} h={h}"
+                    );
+                    let ks_diff = (ks_got[s_idx] - ks_want[s_idx]).abs();
+                    let ks_tol = ks_want[s_idx].abs() * 1e-2 + 1e-6;
+                    assert!(
+                        ks_diff <= ks_tol,
+                        "{label}: k_scale diff {ks_diff} > {ks_tol} at slot={slot} h={h} \
+                         (got={}, want={})",
+                        ks_got[s_idx],
+                        ks_want[s_idx]
+                    );
+                    for d in 0..256usize {
+                        let v_idx = (bh * 256 + d) * bs + off;
+                        assert_eq!(
+                            vc_got[v_idx], vc_want[v_idx],
+                            "{label}: v_cache mismatch at slot={slot} h={h} d={d}"
+                        );
+                        let k_idx = ((bh * 16 + d / 16) * bs + off) * 16 + (d % 16);
+                        let kd = (i32::from(kc_got[k_idx]) - i32::from(kc_want[k_idx])).abs();
+                        max_k_code_diff = max_k_code_diff.max(kd);
+                    }
+                }
+            }
+            assert!(
+                max_k_code_diff <= 1,
+                "{label}: k_cache max int8 code diff {max_k_code_diff} > 1"
+            );
+        }
+
+        // Part 2: End-to-end `forward_paged` prefill (T = 37) + multi-step `M = 1` decode
+        // across block boundaries (positions 37..52) on 16Q/4KV, D=256, BS=16 INT8 vLLM,
+        // exercising both QGateBlock and interleaved q_proj plus VLM-style rope_offset delta.
+        for (q_layout, finalize_block) in [("qgate_block", true), ("interleaved", false)] {
+            let attn = build_d256_test_attention(256, 16, 4, finalize_block)?;
+            let Some(mut ad_fused) = make_d256_adapter(4, 16, MetalDtype::Int8, false, 128) else {
+                return Ok(());
+            };
+            let Some(mut ad_ref) = make_d256_adapter(4, 16, MetalDtype::Int8, false, 128) else {
+                return Ok(());
+            };
+            let prefill_len = 37u32;
+            let decode_steps = 15u32; // crosses block boundary at 48 (3 * 16)
+            for ad in [&mut ad_fused, &mut ad_ref] {
+                ad.reset_for_new_request(1).map_err(Error::from_reason)?;
+                ad.allocate_suffix_blocks(prefill_len + decode_steps)
+                    .map_err(Error::from_reason)?;
+                ad.record_tokens(&(0..prefill_len).collect::<Vec<_>>())
+                    .map_err(Error::from_reason)?;
+            }
+
+            let x_pre = make_x(i64::from(prefill_len), 0.9)?;
+            let got_pre = attn.forward_paged(
+                &x_pre,
+                &mut ad_fused,
+                0,
+                0,
+                PagedPass::Prefill,
+                None,
+                0,
+                &mut None,
+            )?;
+            let want_pre =
+                unfused_forward_paged_ref(&attn, &x_pre, &mut ad_ref, 0, 0, PagedPass::Prefill, 0)?;
+            assert_outputs_close(&got_pre, &want_pre, 2e-2, &format!("{q_layout}_prefill37"))?;
+
+            for step in 0..decode_steps {
+                let pos = prefill_len + step;
+                let rope_offset = if step % 2 == 0 {
+                    pos as i32
+                } else {
+                    (pos as i32) - 12 // compressed VLM M-RoPE delta
+                };
+                for ad in [&mut ad_fused, &mut ad_ref] {
+                    ad.record_tokens(&[pos]).map_err(Error::from_reason)?;
+                }
+                let x_dec = make_x(1, 3.1 + step as f32 * 0.4)?;
+                let got_dec = attn.forward_paged(
+                    &x_dec,
+                    &mut ad_fused,
+                    0,
+                    pos,
+                    PagedPass::Decode,
+                    None,
+                    rope_offset,
+                    &mut None,
+                )?;
+                let want_dec = unfused_forward_paged_ref(
+                    &attn,
+                    &x_dec,
+                    &mut ad_ref,
+                    0,
+                    pos,
+                    PagedPass::Decode,
+                    rope_offset,
+                )?;
+                assert_outputs_close(
+                    &got_dec,
+                    &want_dec,
+                    2e-2,
+                    &format!("{q_layout}_decode_pos{pos}"),
+                )?;
+            }
         }
         Ok(())
     }

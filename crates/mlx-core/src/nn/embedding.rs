@@ -33,6 +33,9 @@ struct QuantizedEmbeddingBackend {
     group_size: i32,
     bits: i32,
     mode: String,
+    /// True for bias-free symmetric Q8_0 (`mode == "affine"`, `bits == 8`,
+    /// `group_size == 32`, `biases.is_none()`, `w = scale * (q_u8 - 128)`).
+    symmetric_q8: bool,
     /// Optional target dtype after dequantizing gathered rows (e.g. cast
     /// FP16-scale symmetric Q8_0 embeddings to BF16).
     output_dtype: Option<DType>,
@@ -44,7 +47,7 @@ struct QuantizedEmbeddingBackend {
 
 #[inline]
 fn is_sym_q8_g32(q: &QuantizedEmbeddingBackend) -> bool {
-    q.mode == "affine" && q.biases.is_none() && q.bits == 8 && q.group_size == 32
+    q.symmetric_q8 && q.biases.is_none() && q.mode == "affine" && q.bits == 8 && q.group_size == 32
 }
 
 /// Dequantize symmetric Q8_0 (`(q_u8 - 128) * scale`) via FP32 so `f16` scales
@@ -269,7 +272,18 @@ impl Embedding {
                 let gathered_s = q.scales.take(indices, 0)?;
                 if is_sym_q8_g32(q) {
                     let target_dt = q.output_dtype.unwrap_or(gathered_s.dtype()?);
-                    dequantize_sym_q8_g32(&gathered_w, &gathered_s, target_dt)?
+                    if let Some(ref outer) = q.outer_scale {
+                        let g_f32 =
+                            dequantize_sym_q8_g32(&gathered_w, &gathered_s, DType::Float32)?;
+                        let scaled = g_f32.mul(outer)?;
+                        if target_dt == DType::Float32 {
+                            scaled
+                        } else {
+                            scaled.astype(target_dt)?
+                        }
+                    } else {
+                        dequantize_sym_q8_g32(&gathered_w, &gathered_s, target_dt)?
+                    }
                 } else {
                     let gathered_b = match q.biases {
                         Some(ref b) => Some(b.take(indices, 0)?),
@@ -342,7 +356,7 @@ impl Embedding {
             if is_sym_q8_g32(q) {
                 let x_dtype = x.dtype()?;
                 let ndim = x.ndim()?;
-                if x_dtype == DType::BFloat16 && ndim >= 2 {
+                if q.outer_scale.is_none() && x_dtype == DType::BFloat16 && ndim >= 2 {
                     let k = x.shape_at(ndim - 1)?;
                     let m = if k > 0 { x.size()? as i64 / k } else { 0 };
                     if crate::accelerator::cuda_ops_available() && k >= 32 && k % 32 == 0 {
@@ -374,37 +388,43 @@ impl Embedding {
                         }
                     }
                     if crate::accelerator::metal_ops_available()
+                        && unsafe {
+                            sys::mlx_metal_is_available() && sys::mlx_default_device() == 1
+                        }
                         && q.scales.dtype()? == DType::Float16
-                        && (9..=2048).contains(&m)
                         && k >= 32
                         && k % 32 == 0
                         && q.weight.ndim()? == 2
                     {
-                        let shape = x.shape()?;
-                        let x_2d = if shape.len() == 2 {
-                            x.clone()
-                        } else {
-                            x.reshape(&[m, k])?
-                        };
-                        let raw = unsafe {
-                            sys::mlx_inkling2_q8_sym_matmul_bf16(
-                                x_2d.as_raw_ptr(),
-                                q.weight.as_raw_ptr(),
-                                q.scales.as_raw_ptr(),
-                                false,
-                            )
-                        };
-                        if !raw.is_null() {
-                            let out_2d =
-                                MxArray::from_handle(raw, "embedding_as_linear_sym_q8_metal")?;
-                            if shape.len() == 2 {
-                                return Ok(out_2d);
+                        let is_nax = unsafe { sys::mlx_metal_is_nax_available() };
+                        let max_rows = if is_nax { 16384 } else { 32 };
+                        if (1..=max_rows).contains(&m) {
+                            let shape = x.shape()?;
+                            let x_2d = if shape.len() == 2 {
+                                x.clone()
+                            } else {
+                                x.reshape(&[m, k])?
+                            };
+                            let raw = unsafe {
+                                sys::mlx_inkling2_q8_sym_matmul_bf16(
+                                    x_2d.as_raw_ptr(),
+                                    q.weight.as_raw_ptr(),
+                                    q.scales.as_raw_ptr(),
+                                    false,
+                                )
+                            };
+                            if !raw.is_null() {
+                                let out_2d =
+                                    MxArray::from_handle(raw, "embedding_as_linear_sym_q8_metal")?;
+                                if shape.len() == 2 {
+                                    return Ok(out_2d);
+                                }
+                                let mut out_shape: Vec<i64> = shape.as_ref().to_vec();
+                                if let Some(last) = out_shape.last_mut() {
+                                    *last = q.weight.shape_at(0)?;
+                                }
+                                return out_2d.reshape(&out_shape);
                             }
-                            let mut out_shape: Vec<i64> = shape.as_ref().to_vec();
-                            if let Some(last) = out_shape.last_mut() {
-                                *last = q.weight.shape_at(0)?;
-                            }
-                            return out_2d.reshape(&out_shape);
                         }
                     }
                 }
@@ -425,6 +445,14 @@ impl Embedding {
                     )
                 };
                 let mut out = MxArray::from_handle(handle, "embedding_as_linear")?;
+                if let Some(ref outer) = q.outer_scale {
+                    let out_f32 = if out.dtype()? == DType::Float32 {
+                        out
+                    } else {
+                        out.astype(DType::Float32)?
+                    };
+                    out = out_f32.mul(outer)?;
+                }
                 if out.dtype()? != x_dtype {
                     out = out.astype(x_dtype)?;
                 }
@@ -587,6 +615,52 @@ impl Embedding {
         self.resident_weight_arrays_inner()
     }
 
+    /// Expected output dtype of [`Self::forward`] without materializing or
+    /// dequantizing packed tables.
+    pub(crate) fn expected_output_dtype(&self) -> Option<DType> {
+        if self.gguf_q8_0_mmap.is_some() {
+            return Some(DType::Float32);
+        }
+        if let Some(ref q) = self.quantized_packed {
+            if let Some(dt) = q.output_dtype {
+                return Some(dt);
+            }
+            if q.mode == "q4k"
+                || q.mode == "q4k@t64"
+                || matches!(q.mode.as_str(), "mxfp4" | "mxfp8" | "nvfp4")
+            {
+                return Some(DType::BFloat16);
+            }
+            return q.scales.dtype().ok();
+        }
+        if let Some(ref sh) = self.sharded {
+            return sh.shards.first().and_then(|s| s.dtype().ok());
+        }
+        self.weight.dtype().ok()
+    }
+
+    /// Expected output dtype of [`Self::as_linear`] given input `activation_dtype`,
+    /// without materializing or dequantizing packed tables.
+    pub(crate) fn expected_linear_output_dtype(&self, activation_dtype: DType) -> Option<DType> {
+        if self.gguf_q8_0_mmap.is_some() {
+            return None;
+        }
+        if let Some(ref q) = self.quantized_packed {
+            if is_sym_q8_g32(q) || q.outer_scale.is_some() {
+                return Some(activation_dtype);
+            }
+            let scale_dt = q.scales.dtype().ok()?;
+            return match scale_dt {
+                DType::Float16 | DType::BFloat16 | DType::Float32 => {
+                    activation_dtype.promote_float(scale_dt)
+                }
+                _ => Some(activation_dtype),
+            };
+        }
+        let weight_dt = self.weight.dtype().ok()?;
+        activation_dtype.promote_float(weight_dt)
+    }
+
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn resident_weight_arrays(&self) -> Vec<MxArray> {
@@ -689,6 +763,7 @@ impl Embedding {
                 weight.shape_at(0)?
             )));
         }
+        let symmetric_q8 = biases.is_none() && mode == "affine" && bits == 8 && group_size == 32;
         self.quantized_packed = Some(QuantizedEmbeddingBackend {
             weight: weight.clone(),
             scales: scales.clone(),
@@ -696,6 +771,7 @@ impl Embedding {
             group_size,
             bits,
             mode: mode.to_string(),
+            symmetric_q8,
             output_dtype: None,
             outer_scale: None,
         });
@@ -892,6 +968,15 @@ impl Embedding {
             let dequant = (|| -> Result<MxArray> {
                 if is_sym_q8_g32(q) {
                     let target_dt = q.output_dtype.unwrap_or(q.scales.dtype()?);
+                    if let Some(ref outer) = q.outer_scale {
+                        let w_f32 = dequantize_sym_q8_g32(&q.weight, &q.scales, DType::Float32)?;
+                        let scaled = w_f32.mul(outer)?;
+                        return if target_dt == DType::Float32 {
+                            Ok(scaled)
+                        } else {
+                            scaled.astype(target_dt)
+                        };
+                    }
                     return dequantize_sym_q8_g32(&q.weight, &q.scales, target_dt);
                 }
                 let mut w = dequantize(
@@ -971,6 +1056,13 @@ impl Embedding {
         self.quantized_packed.is_some()
     }
 
+    /// Whether this embedding holds a compact bias-free symmetric Q8_0
+    /// backend (`mode == "affine"`, `bits == 8`, `group_size == 32`,
+    /// `biases == None`, `w = scales * (q_u8 - 128)`).
+    pub fn is_symmetric_q8(&self) -> bool {
+        self.quantized_packed.as_ref().is_some_and(is_sym_q8_g32)
+    }
+
     /// Borrow the raw underlying dense or packed-quantized tensors when no
     /// sharding, mmap, or Hadamard post-transform is active. Never triggers
     /// full-table dequantization.
@@ -1033,6 +1125,7 @@ impl Clone for Embedding {
                     group_size: q.group_size,
                     bits: q.bits,
                     mode: q.mode.clone(),
+                    symmetric_q8: q.symmetric_q8,
                     output_dtype: q.output_dtype,
                     outer_scale: q.outer_scale.clone(),
                 }),

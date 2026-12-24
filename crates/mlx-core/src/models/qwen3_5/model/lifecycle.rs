@@ -1694,15 +1694,17 @@ impl Qwen35Inner {
         expected_history_len: usize,
     ) -> Result<()> {
         self.check_dense_paged_frontier(expected_history_len, "manual epilogue");
+        let image_kv_semantics = self.image_kv_semantics();
         let finalize_result = self
             .paged_adapter
             .as_mut()
             .ok_or_else(|| "dense manual paged finalization: paged_adapter is None".to_owned())
             .and_then(|adapter| {
-                let finalize_extra_keys = engine::build_paged_extra_keys(
+                let finalize_extra_keys = engine::build_paged_extra_keys_with_semantics(
                     adapter.request_tokens().len(),
                     adapter.block_size(),
                     image_token_positions,
+                    image_kv_semantics,
                 );
                 adapter.finalize_turn_keep_live_per_block(&finalize_extra_keys, cache_salt)
             });
@@ -2092,6 +2094,74 @@ impl Qwen35Inner {
         self.vision_cache = Arc::new(Mutex::new(VisionCacheInner::new()));
         self.clairic_cache.clear();
         Ok(())
+    }
+
+    /// Image KV preprocessing semantics marker for this model instance.
+    ///
+    /// Returns [`crate::engine::IMAGE_KV_PREPROCESSING_SEMANTICS_METAL_BF16_V1`]
+    /// when the attached vision encoder's Metal BF16/FP16 fast path is active,
+    /// and [`crate::engine::IMAGE_KV_PREPROCESSING_SEMANTICS_V1`] otherwise,
+    /// isolating Metal-BF16 image-bearing SSD prefixes from FP32-vision
+    /// prefixes across upgrades and rollbacks without affecting pure-text
+    /// blocks.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn image_kv_semantics(&self) -> u64 {
+        self.image_kv_semantics_impl()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn image_kv_semantics(&self) -> u64 {
+        self.image_kv_semantics_impl()
+    }
+
+    fn image_kv_semantics_impl(&self) -> u64 {
+        if self
+            .vision_encoder
+            .as_ref()
+            .is_some_and(|e| e.metal_bf16_fast_path_active())
+        {
+            crate::engine::IMAGE_KV_PREPROCESSING_SEMANTICS_METAL_BF16_V1
+        } else {
+            crate::engine::IMAGE_KV_PREPROCESSING_SEMANTICS_V1
+        }
+    }
+
+    /// Build per-block paged extra keys stamped with this model's active image
+    /// KV preprocessing semantics marker.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn build_image_paged_extra_keys(
+        &self,
+        total_tokens: usize,
+        block_size: u32,
+        token_image_positions: &[(u32, u64)],
+    ) -> Vec<Vec<u64>> {
+        self.build_image_paged_extra_keys_impl(total_tokens, block_size, token_image_positions)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn build_image_paged_extra_keys(
+        &self,
+        total_tokens: usize,
+        block_size: u32,
+        token_image_positions: &[(u32, u64)],
+    ) -> Vec<Vec<u64>> {
+        self.build_image_paged_extra_keys_impl(total_tokens, block_size, token_image_positions)
+    }
+
+    fn build_image_paged_extra_keys_impl(
+        &self,
+        total_tokens: usize,
+        block_size: u32,
+        token_image_positions: &[(u32, u64)],
+    ) -> Vec<Vec<u64>> {
+        crate::engine::build_paged_extra_keys_with_semantics(
+            total_tokens,
+            block_size,
+            token_image_positions,
+            self.image_kv_semantics(),
+        )
     }
 
     /// Set the image processor.

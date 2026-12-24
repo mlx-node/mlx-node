@@ -1148,7 +1148,7 @@ inline int8_t qwen35_qkv_prep_quantize_int8_d256(
   return int8_t(quantized);
 }
 
-template <bool IsInt8Ktm>
+template <uint KvMode>
 inline void qwen35_qkv_prep_impl(
     device const bfloat *q_raw,
     device const bfloat *k_raw,
@@ -1157,8 +1157,8 @@ inline void qwen35_qkv_prep_impl(
     device const bfloat *wk,
     device const int64_t *slot_mapping,
     device bfloat *q_staged,
-    device conditional_t<IsInt8Ktm, int8_t, bfloat> *k_pool,
-    device conditional_t<IsInt8Ktm, int8_t, bfloat> *v_pool,
+    device conditional_t<(KvMode == 0u || KvMode == 3u), int8_t, bfloat> *k_pool,
+    device conditional_t<(KvMode == 0u || KvMode == 3u), int8_t, bfloat> *v_pool,
     device float *k_scale,
     device float *v_scale,
     constant Qwen35QkvPrepParams &params,
@@ -1170,6 +1170,7 @@ inline void qwen35_qkv_prep_impl(
     uint simd_lane,
     uint simd_group) {
   constexpr uint D = 256u;
+  constexpr bool IsInt8 = (KvMode == 0u || KvMode == 3u);
 
   const uint q_groups = params.chunk_stride * params.num_q_heads;
   const uint kv_groups = params.num_tokens * params.num_kv_heads;
@@ -1221,11 +1222,29 @@ inline void qwen35_qkv_prep_impl(
     const bfloat k_rot = qwen35_qkv_prep_rmsnorm_rope_d256(
         float(k_raw[src]), wk[d], t, d, simd_lane, simd_group, params, tg_reduce,
         tg_inv_rms, normed);
-    if constexpr (IsInt8Ktm) {
+    if constexpr (KvMode == 0u) {
+      // INT8-KTM layout: [num_blocks, num_kv_heads, block_size, 256]
       float scale = 0.0f;
       const int8_t q_code = qwen35_qkv_prep_quantize_int8_d256(
           float(k_rot), simd_lane, simd_group, tg_reduce, scale);
       k_pool[scale_index * ulong(D) + ulong(d)] = q_code;
+      if (d == 0u) {
+        k_scale[scale_index] = scale;
+      }
+    } else if constexpr (KvMode == 3u) {
+      // INT8 vLLM layout: [num_blocks, num_kv_heads, 256/16, block_size, 16]
+      // Matches `reshape_and_cache_int8_kv_bfloat16_t_hd256` bit-for-bit.
+      constexpr uint X = 16u;
+      constexpr uint Chunks = D / X;
+      float scale = 0.0f;
+      const int8_t q_code = qwen35_qkv_prep_quantize_int8_d256(
+          float(k_rot), simd_lane, simd_group, tg_reduce, scale);
+      const ulong dst =
+          ((block_head * ulong(Chunks) + ulong(d / X)) * ulong(params.block_size) +
+           page_token) *
+              ulong(X) +
+          ulong(d % X);
+      k_pool[dst] = q_code;
       if (d == 0u) {
         k_scale[scale_index] = scale;
       }
@@ -1246,7 +1265,7 @@ inline void qwen35_qkv_prep_impl(
     const bfloat v_val = v_raw[src];
     const ulong v_dst =
         (block_head * ulong(D) + ulong(d)) * ulong(params.block_size) + page_token;
-    if constexpr (IsInt8Ktm) {
+    if constexpr (IsInt8) {
       float scale = 0.0f;
       const int8_t q_code = qwen35_qkv_prep_quantize_int8_d256(
           float(v_val), simd_lane, simd_group, tg_reduce, scale);
@@ -1283,7 +1302,7 @@ inline void qwen35_qkv_prep_impl(
   threadgroup float tg_reduce[8];
   threadgroup float tg_inv_rms;
   threadgroup bfloat normed[256];
-  qwen35_qkv_prep_impl<true>(
+  qwen35_qkv_prep_impl<0u>(
       q_raw, k_raw, v_raw, wq, wk, slot_mapping, q_staged, k_pool, v_pool,
       k_scale, v_scale, params, tg_reduce, &tg_inv_rms, normed, group_id, d,
       simd_lane, simd_group);
@@ -1309,7 +1328,33 @@ inline void qwen35_qkv_prep_impl(
   threadgroup float tg_reduce[8];
   threadgroup float tg_inv_rms;
   threadgroup bfloat normed[256];
-  qwen35_qkv_prep_impl<false>(
+  qwen35_qkv_prep_impl<1u>(
+      q_raw, k_raw, v_raw, wq, wk, slot_mapping, q_staged, k_pool, v_pool,
+      k_scale, v_scale, params, tg_reduce, &tg_inv_rms, normed, group_id, d,
+      simd_lane, simd_group);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen35_qkv_prep_int8_vllm_d256(
+    device const bfloat *q_raw [[buffer(0)]],
+    device const bfloat *k_raw [[buffer(1)]],
+    device const bfloat *v_raw [[buffer(2)]],
+    device const bfloat *wq [[buffer(3)]],
+    device const bfloat *wk [[buffer(4)]],
+    device const int64_t *slot_mapping [[buffer(5)]],
+    device bfloat *q_staged [[buffer(6)]],
+    device int8_t *k_pool [[buffer(7)]],
+    device int8_t *v_pool [[buffer(8)]],
+    device float *k_scale [[buffer(9)]],
+    device float *v_scale [[buffer(10)]],
+    constant Qwen35QkvPrepParams &params [[buffer(11)]],
+    uint group_id [[threadgroup_position_in_grid]],
+    uint d [[thread_position_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float tg_reduce[8];
+  threadgroup float tg_inv_rms;
+  threadgroup bfloat normed[256];
+  qwen35_qkv_prep_impl<3u>(
       q_raw, k_raw, v_raw, wq, wk, slot_mapping, q_staged, k_pool, v_pool,
       k_scale, v_scale, params, tg_reduce, &tg_inv_rms, normed, group_id, d,
       simd_lane, simd_group);

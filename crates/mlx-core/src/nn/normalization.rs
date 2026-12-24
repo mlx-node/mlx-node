@@ -120,6 +120,18 @@ impl RMSNorm {
         MxArray::from_handle(handle, "fast_rms_norm")
     }
 
+    /// Expected output dtype of [`Self::forward`] for `input_dtype`.
+    pub(crate) fn expected_output_dtype(
+        &self,
+        input_dtype: crate::array::DType,
+    ) -> Option<crate::array::DType> {
+        if matches!(self.output_policy, RmsNormOutputPolicy::PreciseF32) {
+            return Some(input_dtype);
+        }
+        let w_dt = self.weight.dtype().ok()?;
+        input_dtype.promote_float(w_dt)
+    }
+
     /// Fused `h = x + res` + `normed = self.forward(h)` — one Metal dispatch
     /// replacing the [Add + RMSNorm] pair at residual/norm boundaries, while
     /// still emitting `h` so the residual stream stays exact.

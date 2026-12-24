@@ -724,6 +724,205 @@ fn sample_compiled_impl(logits: &MxArray, config: Option<SamplingConfig>) -> Res
     MxArray::from_handle(handle, "compiled_sample_full")
 }
 
+/// Whether fused zero-sort Metal AR sampling (and GPU presence-bitmap updates)
+/// is available on the active Metal GPU device.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn metal_sample_ar_supported() -> bool {
+    unsafe { sys::mlx_metal_sample_ar_supported() }
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn metal_sample_ar_supported() -> bool {
+    unsafe { sys::mlx_metal_sample_ar_supported() }
+}
+
+mod rng_state_vis {
+    use mlx_sys as sys;
+    use napi::bindgen_prelude::*;
+
+    /// Thread-local snapshot of MLX's default PRNG state
+    /// (`mlx::core::random::KeySequence::default_()`).
+    ///
+    /// Capturing and restoring perform only a shallow refcount copy of the
+    /// underlying key array (zero GPU sync / zero GPU dispatch), enabling
+    /// 1-token-ahead speculative stochastic sampling to roll back MLX's RNG
+    /// exactly on terminal or fallback steps.
+    pub struct RngState {
+        ptr: *mut sys::mlx_rng_state,
+    }
+
+    impl RngState {
+        pub fn save() -> Result<Self> {
+            let ptr = unsafe { sys::mlx_rng_state_save() };
+            if ptr.is_null() {
+                return Err(Error::new(
+                    Status::GenericFailure,
+                    "Failed to save MLX RNG state",
+                ));
+            }
+            Ok(Self { ptr })
+        }
+
+        /// Restore this thread's MLX default PRNG state to the snapshot and
+        /// release the handle.
+        pub fn restore(self) {
+            unsafe { sys::mlx_rng_state_restore(self.ptr) };
+        }
+    }
+
+    impl Drop for RngState {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe { sys::mlx_rng_state_delete(self.ptr) };
+                self.ptr = std::ptr::null_mut();
+            }
+        }
+    }
+
+    /// Scope guard that snapshots MLX's thread-local default PRNG key on
+    /// construction and restores it on [`Drop`] unless [`Self::commit`] is called.
+    pub struct RngRollbackGuard {
+        state: Option<RngState>,
+    }
+
+    impl RngRollbackGuard {
+        pub fn save() -> Result<Self> {
+            Ok(Self {
+                state: Some(RngState::save()?),
+            })
+        }
+
+        /// Keep the speculative RNG advance (drop the saved snapshot without
+        /// restoring it).
+        pub fn commit(mut self) {
+            let _ = self.state.take();
+        }
+    }
+
+    impl Drop for RngRollbackGuard {
+        fn drop(&mut self) {
+            if let Some(state) = self.state.take() {
+                state.restore();
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use rng_state_vis::RngRollbackGuard;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use rng_state_vis::{RngRollbackGuard, RngState};
+
+/// Fused zero-sort Metal AR sampling with optional GPU presence bitmap,
+/// optional 1-element GPU pending token, and optional suppressed token ID.
+///
+/// Returns `Ok(None)` without advancing MLX's RNG when unsupported (non-Metal,
+/// CPU device, `sampler_parity_mode != Current`, greedy temperature, `float16`,
+/// `top_k > 256`, `rows > 64`, `vocab > 1<<24`, non-finite parameters), so
+/// callers can fall back cleanly to the standard penalty + `sample` path.
+#[allow(clippy::too_many_arguments)]
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn try_metal_sample_with_presence(
+    logits: &MxArray,
+    presence_bitmap: Option<&MxArray>,
+    pending_token: Option<&MxArray>,
+    presence_penalty: f64,
+    suppressed_token: Option<u32>,
+    config: Option<SamplingConfig>,
+) -> Result<Option<MxArray>> {
+    try_metal_sample_with_presence_impl(
+        logits,
+        presence_bitmap,
+        pending_token,
+        presence_penalty,
+        suppressed_token,
+        config,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn try_metal_sample_with_presence(
+    logits: &MxArray,
+    presence_bitmap: Option<&MxArray>,
+    pending_token: Option<&MxArray>,
+    presence_penalty: f64,
+    suppressed_token: Option<u32>,
+    config: Option<SamplingConfig>,
+) -> Result<Option<MxArray>> {
+    try_metal_sample_with_presence_impl(
+        logits,
+        presence_bitmap,
+        pending_token,
+        presence_penalty,
+        suppressed_token,
+        config,
+    )
+}
+
+fn try_metal_sample_with_presence_impl(
+    logits: &MxArray,
+    presence_bitmap: Option<&MxArray>,
+    pending_token: Option<&MxArray>,
+    presence_penalty: f64,
+    suppressed_token: Option<u32>,
+    config: Option<SamplingConfig>,
+) -> Result<Option<MxArray>> {
+    let mode = sampler_parity_mode();
+    if mode != SamplerParityMode::Current {
+        return Ok(None);
+    }
+    let cfg = config.unwrap_or_default();
+    let temperature = cfg.temperature.unwrap_or(1.0);
+    if !temperature.is_finite() || is_greedy_temperature(temperature) {
+        return Ok(None);
+    }
+    if !presence_penalty.is_finite() {
+        return Ok(None);
+    }
+    let top_k = cfg.top_k.unwrap_or(0);
+    let top_p = cfg.top_p.unwrap_or(1.0);
+    let min_p = cfg.min_p.unwrap_or(0.0);
+    // Match `apply_presence_penalty_impl`: `penalty.abs() < 1e-10` is a no-op.
+    let eff_penalty = if presence_penalty.abs() < 1e-10 {
+        0.0f32
+    } else {
+        presence_penalty as f32
+    };
+    let bitmap_ptr = presence_bitmap
+        .map(|a| a.handle.0)
+        .unwrap_or(std::ptr::null_mut());
+    let pending_ptr = pending_token
+        .map(|a| a.handle.0)
+        .unwrap_or(std::ptr::null_mut());
+    let suppressed_id = suppressed_token.unwrap_or(u32::MAX);
+
+    let handle = unsafe {
+        sys::mlx_metal_sample_with_presence(
+            logits.handle.0,
+            bitmap_ptr,
+            pending_ptr,
+            temperature as f32,
+            top_k,
+            top_p as f32,
+            min_p as f32,
+            eff_penalty,
+            suppressed_id,
+            mode.ffi_code(),
+        )
+    };
+    if handle.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(MxArray::from_handle(
+        handle,
+        "metal_sample_with_presence",
+    )?))
+}
+
 /// Build the normalized probability distribution that `sample`/`sample_compiled`
 /// draws from, using the EXACT same compiled filter chain (`top_k`, `top_p`,
 /// `min_p`) and active `sampler_parity_mode()`.

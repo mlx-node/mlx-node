@@ -508,3 +508,226 @@ fn prepared_image_features_stay_held_until_dropped() {
     assert!(release_unheld_vision(&cache, units[0].0));
     assert_eq!(cache.lock().unwrap().retained_bytes, 0);
 }
+
+/// `vlm_prepare_suffix_vision_features` must check `vision_cache` BEFORE
+/// decoding raw image bytes via `process_many`, preserve exact request order
+/// across mixed hits/misses/duplicates, handle straddling prefixes, and match
+/// `merge_input_ids_with_image_features` bit-for-bit.
+#[cfg(target_os = "macos")]
+#[test]
+fn suffix_vision_checks_cache_before_decode_and_preserves_order_and_straddle() {
+    use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+
+    use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+    use mlx_core::nn::Embedding;
+    use mlx_core::stream::Stream;
+    use mlx_core::vision::processing::ImageProcessorConfig;
+    use mlx_core::vision::qwen::cache::{VisionCache, vlm_prepare_suffix_vision_features};
+    use mlx_core::vision::qwen::processing::QwenImageProcessor;
+    use mlx_core::vision::qwen::prompt::{IMAGE_TOKEN_ID, plan_rope_index_from_grids};
+
+    if !mlx_core::models::qwen3_5::dflash2_decode::tests::metal_is_default_device() {
+        return;
+    }
+
+    let make_png = |w: u32, h: u32, seed: u8| -> Vec<u8> {
+        let mut rgb = RgbImage::new(w, h);
+        for (x, y, p) in rgb.enumerate_pixels_mut() {
+            *p = Rgb([
+                seed.wrapping_add((x * 37) as u8),
+                seed.wrapping_mul(3).wrapping_add((y * 53) as u8),
+                seed.wrapping_add(((x + y) * 19) as u8),
+            ]);
+        }
+        let mut buf = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut buf, ImageFormat::Png)
+            .expect("encode PNG");
+        buf.into_inner()
+    };
+
+    let processor = QwenImageProcessor::new(Some(ImageProcessorConfig {
+        min_pixels: 4,
+        max_pixels: 64,
+        patch_size: 2,
+        temporal_patch_size: 2,
+        merge_size: 1,
+        image_mean: vec![0.5; 3],
+        image_std: vec![0.5; 3],
+        do_rescale: true,
+        do_normalize: true,
+    }));
+    let encoder = super::encoder::tests::tiny_encoder(1);
+    let embedding = Embedding::new(64, 8).unwrap();
+    let img_tok = IMAGE_TOKEN_ID as u32;
+
+    let png_a = make_png(4, 4, 11); // grid [1, 2, 2] -> 4 tokens
+    let png_b = make_png(4, 2, 29); // grid [1, 1, 2] -> 2 tokens
+    let png_c = make_png(2, 4, 47); // grid [1, 2, 1] -> 2 tokens
+
+    let (grids_ab, counts_ab) = processor
+        .plan_grids_and_token_counts(&[png_a.as_slice(), png_b.as_slice()], 1)
+        .unwrap();
+    assert_eq!(grids_ab, vec![[1, 2, 2], [1, 1, 2]]);
+    assert_eq!(counts_ab, vec![4, 2]);
+
+    let mut tokens_ab = vec![10u32];
+    tokens_ab.extend(std::iter::repeat_n(img_tok, 4));
+    tokens_ab.push(20);
+    tokens_ab.extend(std::iter::repeat_n(img_tok, 2));
+    tokens_ab.push(30);
+    let rope_ab = plan_rope_index_from_grids(&tokens_ab, &grids_ab, 1, IMAGE_TOKEN_ID).unwrap();
+
+    // Reference via `vlm_prepare_vision_features` (with token-0-safe embedding table).
+    let ref_processed = processor
+        .process_many(&[png_a.as_slice(), png_b.as_slice()])
+        .unwrap();
+    let ref_cache: VisionCache = Arc::new(Mutex::new(VisionCacheInner::new()));
+    let ref_safe_tokens: Vec<u32> = tokens_ab
+        .iter()
+        .map(|&t| if t == img_tok { 0 } else { t })
+        .collect();
+    let ref_embed_in =
+        MxArray::from_uint32(&ref_safe_tokens, &[1, tokens_ab.len() as i64]).unwrap();
+    let ref_ids = MxArray::from_uint32(&tokens_ab, &[1, tokens_ab.len() as i64]).unwrap();
+    let ref_text = embedding.forward(&ref_embed_in).unwrap();
+    let (ref_feats, _) = mlx_core::vision::qwen::cache::encode_images_cached(
+        &[digest(101), digest(102)],
+        &ref_processed,
+        &encoder,
+        1,
+        ref_text.dtype().unwrap(),
+        Stream::generation(),
+        &ref_cache,
+    )
+    .unwrap();
+    let ref_merged = mlx_core::vision::qwen::prompt::merge_input_ids_with_image_features(
+        IMAGE_TOKEN_ID,
+        &ref_feats,
+        &ref_text,
+        &ref_ids,
+    )
+    .unwrap();
+    ref_merged.eval();
+    let ref_vals = ref_merged.to_float32().unwrap().to_vec();
+
+    // Turn 1 (cold): encodes A and B and matches reference bit-for-bit.
+    let cache: VisionCache = Arc::new(Mutex::new(VisionCacheInner::new()));
+    let (cold_merge, cold_held) = vlm_prepare_suffix_vision_features(
+        &tokens_ab,
+        0,
+        &[png_a.as_slice(), png_b.as_slice()],
+        &[digest(101), digest(102)],
+        &rope_ab,
+        &processor,
+        &encoder,
+        1,
+        &embedding,
+        Stream::generation(),
+        &cache,
+    )
+    .unwrap();
+    cold_merge.inputs_embeds.eval();
+    assert_eq!(cold_held.len(), 2);
+    assert_eq!(cache.lock().unwrap().entries.len(), 2);
+    assert_eq!(
+        cold_merge.inputs_embeds.to_float32().unwrap().as_ref(),
+        ref_vals.as_slice(),
+        "cold suffix vision splice must match merge_input_ids_with_image_features bit-for-bit"
+    );
+    drop(cold_held);
+
+    // Turn 2 (all-hit): corrupt raw bytes MUST NOT be decoded because cache lookup runs first.
+    let corrupt: &[u8] = b"not-a-valid-png-must-never-be-decoded";
+    let (warm_merge, warm_held) = vlm_prepare_suffix_vision_features(
+        &tokens_ab,
+        0,
+        &[corrupt, corrupt],
+        &[digest(101), digest(102)],
+        &rope_ab,
+        &processor,
+        &encoder,
+        1,
+        &embedding,
+        Stream::generation(),
+        &cache,
+    )
+    .unwrap();
+    warm_merge.inputs_embeds.eval();
+    assert_eq!(warm_held.len(), 2);
+    assert_eq!(
+        warm_merge.inputs_embeds.to_float32().unwrap().as_ref(),
+        ref_vals.as_slice(),
+        "all-hit suffix vision must skip process_many and return identical embeddings"
+    );
+    drop(warm_held);
+
+    // Turn 3 (straddling prefix inside image A: skip token 0 + first 2 tokens of A).
+    let prefix_len = 3usize;
+    let (straddle_merge, straddle_held) = vlm_prepare_suffix_vision_features(
+        &tokens_ab[prefix_len..],
+        prefix_len,
+        &[corrupt, corrupt],
+        &[digest(101), digest(102)],
+        &rope_ab,
+        &processor,
+        &encoder,
+        1,
+        &embedding,
+        Stream::generation(),
+        &cache,
+    )
+    .unwrap();
+    straddle_merge.inputs_embeds.eval();
+    let expected_straddle = ref_merged
+        .slice_axis(1, prefix_len as i64, tokens_ab.len() as i64)
+        .unwrap();
+    expected_straddle.eval();
+    assert_eq!(
+        straddle_merge.inputs_embeds.to_float32().unwrap().as_ref(),
+        expected_straddle.to_float32().unwrap().as_ref(),
+        "straddling suffix vision splice must match sliced full embeddings bit-for-bit"
+    );
+    drop(straddle_held);
+
+    // Turn 4 (mixed hit + unique miss + duplicate miss):
+    // [A (cached hit, corrupt bytes), C (new valid PNG miss), C (duplicate miss, corrupt bytes)].
+    let grids_acc = vec![[1, 2, 2], [1, 2, 1], [1, 2, 1]];
+    let mut tokens_acc = vec![5u32];
+    tokens_acc.extend(std::iter::repeat_n(img_tok, 4));
+    tokens_acc.push(6);
+    tokens_acc.extend(std::iter::repeat_n(img_tok, 2));
+    tokens_acc.push(7);
+    tokens_acc.extend(std::iter::repeat_n(img_tok, 2));
+    let rope_acc = plan_rope_index_from_grids(&tokens_acc, &grids_acc, 1, IMAGE_TOKEN_ID).unwrap();
+    let (mixed_merge, mixed_held) = vlm_prepare_suffix_vision_features(
+        &tokens_acc,
+        0,
+        &[corrupt, png_c.as_slice(), corrupt],
+        &[digest(101), digest(103), digest(103)],
+        &rope_acc,
+        &processor,
+        &encoder,
+        1,
+        &embedding,
+        Stream::generation(),
+        &cache,
+    )
+    .unwrap();
+    mixed_merge.inputs_embeds.eval();
+    assert_eq!(mixed_held.len(), 3);
+    assert_eq!(cache.lock().unwrap().entries.len(), 3);
+    assert_eq!(
+        mixed_merge.inputs_embeds.shape().unwrap().as_ref(),
+        &[1, tokens_acc.len() as i64, 8]
+    );
+    // Verify the two C spans received identical features in exact request order.
+    let feat_c1 = mixed_merge.inputs_embeds.slice_axis(1, 6, 8).unwrap();
+    let feat_c2 = mixed_merge.inputs_embeds.slice_axis(1, 9, 11).unwrap();
+    MxArray::eval_arrays(&[&feat_c1, &feat_c2]).unwrap();
+    assert_eq!(
+        feat_c1.to_float32().unwrap().as_ref(),
+        feat_c2.to_float32().unwrap().as_ref()
+    );
+}

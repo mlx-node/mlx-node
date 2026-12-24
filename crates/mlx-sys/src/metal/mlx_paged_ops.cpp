@@ -71,6 +71,7 @@ struct MuseQkvPrepParams {
 static_assert(sizeof(MuseQkvPrepParams) == 48, "matches the Metal struct");
 
 bool metallib_has_prefill_v2_abi(mlx::core::metal::Device& device);
+bool metallib_has_qwen35_int8_vllm_abi(mlx::core::metal::Device& device);
 bool inkling2_paged_prefill_direct_r21_supported(mlx::core::metal::Device& device);
 
 void dispatch_paged_prefill_attention_gated(
@@ -110,7 +111,7 @@ void dispatch_qwen35_qkv_prep(
     mlx::core::array& k_scale,
     mlx::core::array& v_scale,
     const Qwen35QkvPrepParams& params,
-    bool is_int8_ktm);
+    uint32_t kv_mode);
 
 void dispatch_muse_qkv_prep(
     mlx::core::metal::CommandEncoder& encoder,
@@ -3062,6 +3063,15 @@ std::array<array, 2> paged_prefill_attention_gated(
   return {std::move(results[0]), std::move(results[1])};
 }
 
+constexpr uint32_t kQwen35QkvPrepModeMask = 0xffu;
+constexpr uint32_t kQwen35QkvPrepCompactQFlag = 0x100u;
+
+int qwen35_qkv_prep_chunk_stride(int num_tokens, uint32_t kv_mode) {
+  return (kv_mode & kQwen35QkvPrepCompactQFlag) != 0u
+      ? 1
+      : paged_prefill_stride(num_tokens);
+}
+
 void validate_qwen35_qkv_prep_inputs(
     const array& q_raw,
     const array& k_raw,
@@ -3089,8 +3099,15 @@ void validate_qwen35_qkv_prep_inputs(
   if (num_kv_heads <= 0 || num_q_heads <= 0 || num_q_heads % num_kv_heads != 0) {
     prefill_reject(op_name, "num_q_heads must be a positive multiple of num_kv_heads");
   }
-  if (kv_mode != 0u && kv_mode != 1u) {
-    prefill_reject(op_name, "kv_mode must be 0 (INT8-KTM) or 1 (BF16-vLLM)");
+  if ((kv_mode & ~(kQwen35QkvPrepModeMask | kQwen35QkvPrepCompactQFlag)) != 0u) {
+    prefill_reject(op_name, "unsupported kv_mode flag bits");
+  }
+  const uint32_t base_kv_mode = kv_mode & kQwen35QkvPrepModeMask;
+  const bool compact_q = (kv_mode & kQwen35QkvPrepCompactQFlag) != 0u;
+  if (base_kv_mode != 0u && base_kv_mode != 1u && base_kv_mode != 3u) {
+    prefill_reject(
+        op_name,
+        "kv_mode must be 0 (INT8-KTM), 1 (BF16-vLLM), or 3 (INT8-vLLM)");
   }
   if (rope_dims < 0 || rope_dims > head_size || rope_dims % 2 != 0) {
     prefill_reject(op_name, "rope_dims must be even in [0, head_size]");
@@ -3109,6 +3126,9 @@ void validate_qwen35_qkv_prep_inputs(
   const int num_tokens = q_raw.shape(1);
   if (num_tokens <= 0 || paged_prefill_stride(num_tokens) > paged::kPagedPrefillMaxRows) {
     prefill_reject(op_name, "num_tokens must be in 1..2048");
+  }
+  if (compact_q && num_tokens != 1) {
+    prefill_reject(op_name, "compact_q flag (0x100) requires num_tokens == 1");
   }
   if (q_raw.shape() != Shape{1, num_tokens, num_q_heads, head_size} ||
       k_raw.shape() != Shape{1, num_tokens, num_kv_heads, head_size} ||
@@ -3153,7 +3173,7 @@ void validate_qwen35_qkv_prep_inputs(
   require_row_contiguous_zero_offset(k_scale, op_name, "k_scale");
   require_row_contiguous_zero_offset(v_scale, op_name, "v_scale");
 
-  if (kv_mode == 0u) {
+  if (base_kv_mode == 0u) {
     if (block_size != 32) {
       prefill_reject(op_name, "INT8-KTM requires block_size == 32");
     }
@@ -3172,6 +3192,27 @@ void validate_qwen35_qkv_prep_inputs(
         k_scale.shape() != Shape{num_blocks, num_kv_heads, 32} ||
         v_scale.shape() != Shape{num_blocks, num_kv_heads, 32}) {
       prefill_reject(op_name, "INT8-KTM scale shape/dtype mismatch");
+    }
+  } else if (base_kv_mode == 3u) {
+    if (block_size < 1) {
+      prefill_reject(op_name, "INT8-vLLM requires block_size >= 1");
+    }
+    if (k_pool.dtype() != mlx::core::int8 || v_pool.dtype() != mlx::core::int8 ||
+        k_pool.ndim() != 5 || v_pool.ndim() != 4) {
+      prefill_reject(op_name, "INT8-vLLM requires rank-5 int8 k_pool and rank-4 int8 v_pool");
+    }
+    const int num_blocks = k_pool.shape(0);
+    if (num_blocks <= 0 ||
+        k_pool.shape() != Shape{num_blocks, num_kv_heads, head_size / 16, block_size, 16} ||
+        v_pool.shape() != Shape{num_blocks, num_kv_heads, head_size, block_size}) {
+      prefill_reject(op_name, "INT8-vLLM pool shape mismatch");
+    }
+    if (k_scale.dtype() != mlx::core::float32 ||
+        v_scale.dtype() != mlx::core::float32 ||
+        k_scale.ndim() != 3 || v_scale.ndim() != 3 ||
+        k_scale.shape() != Shape{num_blocks, num_kv_heads, block_size} ||
+        v_scale.shape() != Shape{num_blocks, num_kv_heads, block_size}) {
+      prefill_reject(op_name, "INT8-vLLM scale shape/dtype mismatch");
     }
   } else {
     if (block_size < 1) {
@@ -3287,7 +3328,7 @@ class Qwen35QkvPrep : public Custom {
     const auto [k_row_stride, k_head_stride] = row_head_strides(k_raw);
     const auto [v_row_stride, v_head_stride] = row_head_strides(v_raw);
 
-    const int chunk_stride = paged_prefill_stride(num_tokens);
+    const int chunk_stride = qwen35_qkv_prep_chunk_stride(num_tokens, kv_mode_);
     const float log2_base = rope_dims_ > 0 ? std::log2(rope_base_) : 0.0f;
     mlx::core::fast::paged::Qwen35QkvPrepParams params{
         static_cast<uint32_t>(num_tokens),
@@ -3325,7 +3366,7 @@ class Qwen35QkvPrep : public Custom {
         outputs[3],
         outputs[4],
         params,
-        kv_mode_ == 0u);
+        kv_mode_ & kQwen35QkvPrepModeMask);
   }
 
   std::vector<array> vjp(
@@ -3341,7 +3382,7 @@ class Qwen35QkvPrep : public Custom {
       throw std::runtime_error("Qwen35QkvPrep::output_shapes: expected 10 inputs");
     }
     const int num_tokens = inputs[0].shape(1);
-    const int chunk_stride = paged_prefill_stride(num_tokens);
+    const int chunk_stride = qwen35_qkv_prep_chunk_stride(num_tokens, kv_mode_);
     const int group = num_q_heads_ / num_kv_heads_;
     return {
         Shape{num_kv_heads_, chunk_stride, group, head_size_},
@@ -4997,7 +5038,9 @@ int32_t mlx_paged_prefill_scope_disarm() {
 }
 
 /// Production FFI: fused QK-norm + partial RoPE + Q staging + paged KV write
-/// (`qwen35_qkv_prep_int8_ktm_d256` / `qwen35_qkv_prep_bf16_vllm_d256`).
+/// (`qwen35_qkv_prep_int8_ktm_d256` / `qwen35_qkv_prep_bf16_vllm_d256` /
+/// `qwen35_qkv_prep_int8_vllm_d256`; high bit `0x100` selects compact `T = 1`
+/// decode `chunk_stride = 1`).
 bool mlx_qwen35_paged_qkv_prep_forward(
     mlx_array* q_raw_ptr,
     mlx_array* k_raw_ptr,
@@ -5041,6 +5084,10 @@ bool mlx_qwen35_paged_qkv_prep_forward(
         !paged::metallib_has_prefill_v2_abi(metal::device(Device::gpu))) {
       return false;
     }
+    if ((kv_mode & kQwen35QkvPrepModeMask) == 3u &&
+        !paged::metallib_has_qwen35_int8_vllm_abi(metal::device(Device::gpu))) {
+      return false;
+    }
     auto s = to_stream(StreamOrDevice{});
     const auto& q_raw = *reinterpret_cast<array*>(q_raw_ptr);
     const auto& k_raw = *reinterpret_cast<array*>(k_raw_ptr);
@@ -5063,7 +5110,7 @@ bool mlx_qwen35_paged_qkv_prep_forward(
         "mlx_qwen35_paged_qkv_prep_forward");
 
     const int num_tokens = q_raw.shape(1);
-    const int chunk_stride = paged_prefill_stride(num_tokens);
+    const int chunk_stride = qwen35_qkv_prep_chunk_stride(num_tokens, kv_mode);
     const int group = num_q_heads / num_kv_heads;
     auto fallback = [](std::vector<array>) -> std::vector<array> {
       throw std::runtime_error("Qwen35QkvPrep has no fallback implementation");

@@ -21,6 +21,7 @@ import {
   calculateDimensions,
   parseRewriteAnswer,
   resolvePromptRewriteSystemPrompt,
+  resolvePromptRewriteSystemPromptAsync,
   resolveRewriteSize,
   splitThinking,
 } from '../src/prompt-rewrite.js';
@@ -344,6 +345,22 @@ describe('resolvePromptRewriteSystemPrompt', () => {
     await writeFile(join(dir, 'system_prompt.txt'), '   \n\t  ');
     expect(resolvePromptRewriteSystemPrompt('create', dir)).toBe(PROMPT_REWRITE_SYSTEM_PROMPT_T2I);
     expect(resolvePromptRewriteSystemPrompt('edit')).toBe(PROMPT_REWRITE_SYSTEM_PROMPT_EDIT);
+  });
+
+  it('resolvePromptRewriteSystemPromptAsync reads sibling system_prompt.txt asynchronously and falls back cleanly', async () => {
+    const dir = await makeTempDir('pe-sysprompt-async-');
+    const ggufPath = join(dir, 'Qwen-Image-2.1-PE-I2I-Q8_0.gguf');
+    await writeFile(ggufPath, 'stub');
+
+    expect(await resolvePromptRewriteSystemPromptAsync('edit', ggufPath)).toBe(PROMPT_REWRITE_SYSTEM_PROMPT_EDIT);
+    expect(await resolvePromptRewriteSystemPromptAsync('create')).toBe(PROMPT_REWRITE_SYSTEM_PROMPT_T2I);
+
+    await writeFile(join(dir, 'system_prompt.txt'), '  Async custom prompt  \n');
+    expect(await resolvePromptRewriteSystemPromptAsync('edit', ggufPath)).toBe('Async custom prompt');
+    expect(await resolvePromptRewriteSystemPromptAsync('edit', dir)).toBe('Async custom prompt');
+
+    await writeFile(join(dir, 'system_prompt.txt'), ' \n\t ');
+    expect(await resolvePromptRewriteSystemPromptAsync('create', dir)).toBe(PROMPT_REWRITE_SYSTEM_PROMPT_T2I);
   });
 });
 

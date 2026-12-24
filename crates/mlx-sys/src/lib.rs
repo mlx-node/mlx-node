@@ -9,6 +9,12 @@ pub struct mlx_array {
 
 #[repr(C)]
 #[derive(Debug)]
+pub struct mlx_rng_state {
+    _unused: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Debug)]
 pub struct mlx_cuda_vmm_plane {
     _unused: [u8; 0],
 }
@@ -46,6 +52,13 @@ pub struct mlx_stream {
 
 unsafe extern "C-unwind" {
     pub fn mlx_seed(seed: u64);
+    /// Snapshot the current thread's default MLX PRNG key (`KeySequence::default_()`).
+    /// Shallow refcount copy with zero GPU work and zero synchronization.
+    pub fn mlx_rng_state_save() -> *mut mlx_rng_state;
+    /// Restore the current thread's default MLX PRNG key from a snapshot.
+    pub fn mlx_rng_state_restore(state: *mut mlx_rng_state);
+    /// Free a snapshot allocated by [`mlx_rng_state_save`].
+    pub fn mlx_rng_state_delete(state: *mut mlx_rng_state);
     pub fn mlx_array_from_int32(data: *const i32, shape: *const i64, ndim: usize)
     -> *mut mlx_array;
     pub fn mlx_array_from_int64(data: *const i64, shape: *const i64, ndim: usize)
@@ -5667,6 +5680,28 @@ unsafe extern "C" {
         min_p: f32,
         output: *mut *mut mlx_array,
     ) -> i32;
+    /// Whether fused zero-sort Metal AR sampling (`mlx_metal_sample_with_presence`
+    /// and `mlx_presence_bitmap_mark`) is available on the active Metal GPU.
+    pub fn mlx_metal_sample_ar_supported() -> bool;
+    /// Mark `token_id` as present in a 1D `uint32` GPU presence bitmap (1-thread
+    /// Metal kernel, zero-copy in-place when donatable, copy-on-write otherwise).
+    pub fn mlx_presence_bitmap_mark(bitmap: *mut mlx_array, token_id: u32) -> *mut mlx_array;
+    /// Fused zero-sort Metal AR sampling with optional GPU presence bitmap,
+    /// optional 1-element GPU pending token, and optional suppressed token ID
+    /// (`u32::MAX` = disabled). Returns a `uint32` token array matching
+    /// `logits.shape()[:-1]`, or null if unsupported so the caller falls back.
+    pub fn mlx_metal_sample_with_presence(
+        logits: *mut mlx_array,
+        presence_bitmap: *mut mlx_array,
+        pending_token: *mut mlx_array,
+        temperature: f32,
+        top_k: i32,
+        top_p: f32,
+        min_p: f32,
+        presence_penalty: f32,
+        suppressed_token_id: u32,
+        sampler_mode: i32,
+    ) -> *mut mlx_array;
     pub fn mlx_splash_moe_available() -> bool;
     /// Test-only real Metal encoder scheduling and resource-accounting regression.
     pub fn mlx_test_sparse_input_budget_encoder() -> bool;

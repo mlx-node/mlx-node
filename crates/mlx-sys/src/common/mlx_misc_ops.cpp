@@ -14,6 +14,19 @@ void clear_inkling2_ops_scratch();
 namespace mlx::core::nemochonk_ops {
 void clear_nemochonk_ops_scratch();
 }
+namespace mlx::core::dflash2_rows {
+std::optional<array> metal_sample_ar_impl(
+    const array& logits,
+    const array* presence_bitmap,
+    const array* pending_token,
+    float temperature,
+    int top_k,
+    float top_p,
+    float min_p,
+    float presence_penalty,
+    uint32_t suppressed_token_id,
+    int sampler_mode);
+}
 #endif
 
 #ifdef MLX_NODE_CUDA_ENABLED
@@ -21,7 +34,47 @@ void clear_nemochonk_ops_scratch();
 extern "C" void mlx_cuda_release_kv_staging() noexcept;
 #endif
 
+// Opaque handle for thread-local MLX PRNG key snapshots (`mlx_rng_state_*`).
+struct mlx_rng_state;
+
 extern "C" {
+
+// Snapshot/restore the current thread's default MLX PRNG key
+// (`KeySequence::default_()`). `KeySequence` holds a single ref-counted lazy
+// `mlx::core::array key_` and uses implicitly-declared copy construction /
+// assignment, so snapshotting and restoring perform zero GPU work and zero
+// synchronization.
+mlx_rng_state* mlx_rng_state_save() {
+  try {
+    auto* copy = new mlx::core::random::KeySequence(
+        mlx::core::random::KeySequence::default_());
+    return reinterpret_cast<mlx_rng_state*>(copy);
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_rng_state_save error: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    std::cerr << "mlx_rng_state_save unknown error" << std::endl;
+    return nullptr;
+  }
+}
+
+void mlx_rng_state_restore(mlx_rng_state* state) {
+  if (state == nullptr) {
+    return;
+  }
+  try {
+    mlx::core::random::KeySequence::default_() =
+        *reinterpret_cast<mlx::core::random::KeySequence*>(state);
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_rng_state_restore error: " << e.what() << std::endl;
+  } catch (...) {
+    std::cerr << "mlx_rng_state_restore unknown error" << std::endl;
+  }
+}
+
+void mlx_rng_state_delete(mlx_rng_state* state) {
+  delete reinterpret_cast<mlx::core::random::KeySequence*>(state);
+}
 
 // Same clock as the [metal-command] stamps in mlx/backend/metal/device.cpp.
 double mlx_steady_clock_now_s() {
@@ -365,6 +418,27 @@ mlx_array* mlx_compiled_sample_full(
     return reinterpret_cast<mlx_array*>(new array(std::move(result)));
   }
 
+#ifdef MLX_NODE_METAL_ENABLED
+  // Fused zero-sort Metal AR sampling (2-3 dispatches vs ~65 dispatches for
+  // compiled top-k/top-p/min-p + categorical). Falls back seamlessly when
+  // unsupported (sampler_mode != 0, float16, top_k > 256, rows > 64, CPU).
+  if (sampler_mode == 0) {
+    if (auto fused = mlx::core::dflash2_rows::metal_sample_ar_impl(
+            logits,
+            /*presence_bitmap=*/nullptr,
+            /*pending_token=*/nullptr,
+            temperature,
+            top_k,
+            top_p,
+            min_p,
+            /*presence_penalty=*/0.0f,
+            /*suppressed_token_id=*/0xffffffffu,
+            sampler_mode)) {
+      return reinterpret_cast<mlx_array*>(new array(std::move(*fused)));
+    }
+  }
+#endif
+
   bool needs_filters = (top_k > 0) || (top_p > 0.0f && top_p < 1.0f) || (min_p > 0.0f);
 
   // Fast path: no filters — categorical only
@@ -505,6 +579,30 @@ void mlx_compiled_sample_and_logprobs(
     *out_logprobs = reinterpret_cast<mlx_array*>(lp.release());
     return;
   }
+
+#ifdef MLX_NODE_METAL_ENABLED
+  // Match `mlx_compiled_sample_full`'s fused Metal AR draw and RNG advancement
+  // bit-for-bit while still returning the original float32 logprobs.
+  if (sampler_mode == 0) {
+    if (auto fused = mlx::core::dflash2_rows::metal_sample_ar_impl(
+            logits,
+            /*presence_bitmap=*/nullptr,
+            /*pending_token=*/nullptr,
+            temperature,
+            top_k,
+            top_p,
+            min_p,
+            /*presence_penalty=*/0.0f,
+            /*suppressed_token_id=*/0xffffffffu,
+            sampler_mode)) {
+      auto tok = std::make_unique<array>(std::move(*fused));
+      auto lp = std::make_unique<array>(std::move(logprobs));
+      *out_token = reinterpret_cast<mlx_array*>(tok.release());
+      *out_logprobs = reinterpret_cast<mlx_array*>(lp.release());
+      return;
+    }
+  }
+#endif
 
   // Keep random key acquisition outside compile(): C++ graph tracing does
   // not thread MLX's global random state through compiled inputs/outputs.

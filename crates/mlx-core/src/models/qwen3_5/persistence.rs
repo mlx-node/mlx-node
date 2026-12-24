@@ -2468,17 +2468,27 @@ pub fn resolve_plq_for(
 }
 
 /// Resolve the declared `symmetric_zero_point` for `prefix`, mirroring
-/// [`resolve_plq_for`]: checks a direct normalized override first, then for
-/// merged GDN projections (`.in_proj_qkvz`, `.in_proj_ba`) requires both split
-/// halves to agree on the same zero point (so a half shadowing a top-level
-/// default with `None` never falsely marks the merged matrix symmetric), and
-/// otherwise falls back to the top-level default.
+/// [`resolve_plq_for`] and [`effective_plq_for`]: aliases `"embedding"` to
+/// `"embed_tokens"` before falling back to `"embedding"`, checks a direct
+/// normalized override first, then for merged GDN projections
+/// (`.in_proj_qkvz`, `.in_proj_ba`) requires both split halves to agree on the
+/// same zero point (so a half shadowing a top-level default with `None` never
+/// falsely marks the merged matrix symmetric), and otherwise falls back to the
+/// top-level default.
 pub fn resolve_sym_zp_for(
     symmetric_zero_points: &SymmetricZeroPoints,
     prefix: &str,
 ) -> Option<i32> {
     let normalized = normalize_per_layer_key(prefix);
-    if let Some(entry) = symmetric_zero_points.per_layer.get(&normalized) {
+    if normalized == "embedding" {
+        if let Some(entry) = symmetric_zero_points
+            .per_layer
+            .get("embed_tokens")
+            .or_else(|| symmetric_zero_points.per_layer.get("embedding"))
+        {
+            return *entry;
+        }
+    } else if let Some(entry) = symmetric_zero_points.per_layer.get(&normalized) {
         return *entry;
     }
     if let Some(base) = normalized.strip_suffix(".in_proj_qkvz") {
@@ -3901,6 +3911,23 @@ pub fn pin_load_kv_format(
 /// same byte size as the released originals) and add the returned CLEF
 /// residency byte delta: the pre-pass replaces packed backbone groups with
 /// int8 or bf16 arrays of a different size.
+/// Drop `{prefix}.biases` from `params` for every Metal symmetric Q8_0
+/// projection compacted via [`QuantizedLinear::compact_declared_symmetric_q8_f16`]
+/// so lazy `.biases` graphs are never materialized by `materialize_weights` and
+/// return the total freed byte count for resident weight accounting.
+fn release_compacted_q8_biases(
+    params: &mut HashMap<String, MxArray>,
+    prefixes: &mut Vec<String>,
+) -> u64 {
+    let mut freed = 0u64;
+    for prefix in prefixes.drain(..) {
+        if let Some(arr) = params.remove(&format!("{prefix}.biases")) {
+            freed = freed.saturating_add(arr.nbytes() as u64);
+        }
+    }
+    freed
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn apply_weights_inner_with_residency(
     inner: &mut Qwen35Inner,
@@ -4018,6 +4045,11 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
     // Prefixes whose Tiled64 repack made the map's row-major arrays redundant;
     // drained into `release_tiled_kquant_sources` once their owner is installed.
     let tiled_prefixes = std::cell::RefCell::new(Vec::<String>::new());
+    // Prefixes of Metal symmetric Q8_0 projections compacted to native F16
+    // scales (`biases: None`); drained into `release_compacted_q8_biases`
+    // before `materialize_weights` so lazy `.biases` never materialize.
+    let compacted_sym_q8_prefixes = std::cell::RefCell::new(Vec::<String>::new());
+    let mut compacted_bias_freed_bytes: u64 = 0;
 
     // Sidecar params (norm/conv f32 tensors) fold down to THIS dtype — never
     // blanket-bf16 on non-CLEF safetensors loads, so an f32/f16-compute
@@ -4108,11 +4140,7 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
                 && symmetric_zero_points.per_layer.is_empty();
             built
                 .map(|ql| -> Result<_> {
-                    // Mark `q8_symmetric_128` BEFORE promoting sidecars to F32 so
-                    // Metal retains the pre-promotion Float16 scales for BF16-I/O
-                    // NAX prefill (`mlx_inkling2_q8_sym_matmul_bf16`) while keeping
-                    // F32 sidecars for M=1..=8 decode/verify (`mixed_projection_forward`
-                    // and `affine_bf16_matmul_few`).
+                    // Mark `q8_symmetric_128` BEFORE compacting or promoting sidecars.
                     let mut ql = ql.with_q8_symmetric_128(q8_sym128);
                     // On CUDA, when the caller did not supply explicit `SymmetricZeroPoints`
                     // metadata (e.g. Qwen3.5 MoE loaders and GGUF checkpoints without
@@ -4127,18 +4155,39 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
                     {
                         ql.detect_q8_symmetric_128_f16()?;
                     }
-                    match promote_affine_sidecars {
-                        AffineSidecarPromotion::None => {}
-                        AffineSidecarPromotion::ToBf16 => {
-                            ql.promote_affine_sidecars_to_bf16_with_host_policy(
-                                preserve_host_backed,
-                            )?;
-                        }
-                        AffineSidecarPromotion::ToF32For(dtype) => {
-                            ql.promote_affine_sidecars_to_f32_with_host_policy(
-                                dtype,
-                                preserve_host_backed,
-                            )?;
+                    // On Metal with BF16 compute, declared symmetric Q8_0 (`bits=8,
+                    // group_size=32`, F16 scales) compacts to bias-free F16 scales with
+                    // ZERO GPU eval, avoiding 5x sidecar RAM bloat (`F32 scales + F32
+                    // biases + q8_scales_f16`) and routing `M = 1..=16384` (NAX) /
+                    // `M = 1..=32` (non-NAX) through native Metal Q8_0 kernels.
+                    let compacted_metal_sym_q8 = !crate::accelerator::cuda_ops_available()
+                        && crate::accelerator::metal_ops_available()
+                        && !clef
+                        && !preserve_host_backed
+                        && prism.and_then(|r| r.projection(prefix)).is_none()
+                        && compute_dtype == DType::BFloat16
+                        && plq.bits == 8
+                        && plq.group_size == 32
+                        && ql.is_q8_symmetric_128()
+                        && ql.compact_declared_symmetric_q8_f16()?;
+                    if compacted_metal_sym_q8 {
+                        compacted_sym_q8_prefixes
+                            .borrow_mut()
+                            .push(prefix.to_string());
+                    } else {
+                        match promote_affine_sidecars {
+                            AffineSidecarPromotion::None => {}
+                            AffineSidecarPromotion::ToBf16 => {
+                                ql.promote_affine_sidecars_to_bf16_with_host_policy(
+                                    preserve_host_backed,
+                                )?;
+                            }
+                            AffineSidecarPromotion::ToF32For(dtype) => {
+                                ql.promote_affine_sidecars_to_f32_with_host_policy(
+                                    dtype,
+                                    preserve_host_backed,
+                                )?;
+                            }
                         }
                     }
                     Ok(ql)
@@ -4191,15 +4240,18 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
         Ok(built)
     };
 
-    // On CUDA with BF16 activations, GGUF exports small dense projections such
-    // as `ssm_alpha`/`ssm_beta` (`in_proj_ba`) and `shared_expert_gate` as
-    // Float16 or Float32. Leaving them F16/F32 makes `BF16 @ W` promote to
-    // FP32 (casting `x` to F32 and running FP32 cuBLAS SGEMM on every forward,
-    // bypassing `bf16_gemm_few` and BF16 TC). Aligning F16/F32 dense linear
-    // weights to BF16 once at load keeps decode and prefill on native BF16
-    // kernels with zero runtime cast overhead.
-    let align_cuda_dense_bf16 = |weight: &MxArray| -> Result<MxArray> {
-        if crate::accelerator::cuda_ops_available()
+    // On CUDA and Metal with BF16 activations, GGUF exports small dense
+    // projections such as `ssm_alpha`/`ssm_beta` (`in_proj_ba`) and
+    // `shared_expert_gate` as Float16 or Float32. Leaving them F16/F32 makes
+    // `BF16 @ W` promote to FP32 — bypassing CUDA BF16 TC / `bf16_gemm_few`
+    // and silently declining Metal's BF16-only fused GDN kernels
+    // (`gated_delta_fused_prefill_with_conv`, `gated_delta_fused_prefill`,
+    // `gated_delta_update_fused`). Aligning F16/F32 dense linear weights to
+    // BF16 once at load keeps decode and prefill on native BF16 kernels with
+    // zero runtime cast overhead while leaving norm/conv/A_log/dt_bias
+    // untouched.
+    let align_dense_bf16 = |weight: &MxArray| -> Result<MxArray> {
+        if (crate::accelerator::cuda_ops_available() || crate::accelerator::metal_ops_available())
             && compute_dtype == DType::BFloat16
             && matches!(weight.dtype()?, DType::Float16 | DType::Float32)
         {
@@ -4229,7 +4281,7 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
                 return Ok(None);
             };
             ensure_dense_weight_floating(&weight_key, weight)?;
-            let aligned = align_cuda_dense_bf16(weight)?;
+            let aligned = align_dense_bf16(weight)?;
             Ok(Some(LinearProj::Standard(Linear::from_weights(
                 &aligned, None,
             )?)))
@@ -4243,6 +4295,7 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
         let biases = params.get("embedding.biases");
         let plq = per_layer_quant
             .get("embed_tokens")
+            .or_else(|| per_layer_quant.get("embedding"))
             .copied()
             .unwrap_or(default_plq);
         // K-quant STORAGE with non-K metadata (or vice versa) = config drift —
@@ -4252,6 +4305,36 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
         ensure_kquant_storage_resolves_kquant(params, "embedding", plq.mode, family)?;
         ensure_affine_biases_present(params, "embedding", plq.mode, family)?;
         ensure_row_major_kquant_layout(plq, "embedding", family)?;
+        // Untied Q8_0 embeddings never serve the decode-critical tied `lm_head`
+        // matmul — they only perform per-token row gather (`forward`). On Metal
+        // with BF16 compute and declared exact symmetric Q8_0 (`bits=8,
+        // group_size=32`, native Float16 scales, `symmetric_zero_point == 128`),
+        // keep the table packed and bias-free (`symmetric_q8`), releasing the
+        // lazy `"embedding.biases"` entry from `params` before
+        // `materialize_weights` so neither a dense `[vocab, hidden]` BF16 table
+        // nor a full-vocab `.biases` tensor is ever materialized.
+        let compact_metal_sym_q8_embedding = !config.tie_word_embeddings
+            && !crate::accelerator::cuda_ops_available()
+            && crate::accelerator::metal_ops_available()
+            && !clef
+            && !preserve_host_backed
+            && prism.is_none()
+            && compute_dtype == DType::BFloat16
+            && plq.mode == PerLayerMode::Affine
+            && plq.bits == 8
+            && plq.group_size == 32
+            && resolve_sym_zp_for(symmetric_zero_points, "embedding") == Some(128)
+            && packed_qwen_embedding_enabled_from_env(
+                std::env::var(DISABLE_PACKED_QWEN_EMBEDDING_ENV)
+                    .ok()
+                    .as_deref(),
+            )
+            && scales.dtype()? == DType::Float16
+            && weight.dtype()? == DType::Uint32
+            && weight.ndim()? == 2
+            && scales.ndim()? == 2
+            && weight.shape_at(0)? == scales.shape_at(0)?
+            && weight.shape_at(1)? == scales.shape_at(1)? * 8;
         // Every inference consumer now carries `Embedding` itself: flat and
         // paged lookup call `forward`, tied logits call `as_linear`, MTP draft /
         // verify gather through `forward`, and VLM text merge does the same.
@@ -4269,7 +4352,23 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
         // matches the on-disk packing that `mlx_dequantize`/`mlx_quantized_matmul`
         // will be handed.
         let embed_mode = mode_to_str(plq.mode);
-        if prefer_packed {
+        if compact_metal_sym_q8_embedding {
+            inner.embedding.load_quantized_packed(
+                weight,
+                scales,
+                None,
+                plq.group_size,
+                plq.bits,
+                embed_mode,
+            )?;
+            inner.embedding.set_packed_output_dtype(DType::BFloat16);
+            compacted_sym_q8_prefixes
+                .borrow_mut()
+                .push("embedding".to_string());
+            info!(
+                "Loaded compact packed symmetric Q8_0 embedding (8-bit {embed_mode}, bias-free Float16 scales -> BFloat16 gather-dequant)"
+            );
+        } else if prefer_packed {
             inner.embedding.load_quantized_packed(
                 weight,
                 scales,
@@ -4311,6 +4410,9 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
             inner.embedding.cast_dense_weight(DType::BFloat16)?;
         }
     }
+    compacted_bias_freed_bytes = compacted_bias_freed_bytes.saturating_add(
+        release_compacted_q8_biases(params, &mut compacted_sym_q8_prefixes.borrow_mut()),
+    );
     if let Some(rt) = prism {
         inner.embedding.set_hadamard(rt.embedding())?;
     }
@@ -4347,6 +4449,11 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
             if let Some(ql) = try_build_ql(params, "lm_head")? {
                 inner.lm_head = Some(crate::models::quantized_linear::LinearProj::Quantized(ql));
                 release_tiled_kquant_sources(params, &mut tiled_prefixes.borrow_mut());
+                compacted_bias_freed_bytes =
+                    compacted_bias_freed_bytes.saturating_add(release_compacted_q8_biases(
+                        params,
+                        &mut compacted_sym_q8_prefixes.borrow_mut(),
+                    ));
                 info!("Loaded quantized lm_head (mode-aware, quantized_matmul on forward)");
             } else if let Some(ref mut head) = inner.lm_head
                 && let Some(w) = params.get("lm_head.weight")
@@ -4366,6 +4473,9 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
         if let Some(ql) = try_build_ql(params, "lm_head")? {
             head.set_quantized(ql);
             release_tiled_kquant_sources(params, &mut tiled_prefixes.borrow_mut());
+            compacted_bias_freed_bytes = compacted_bias_freed_bytes.saturating_add(
+                release_compacted_q8_biases(params, &mut compacted_sym_q8_prefixes.borrow_mut()),
+            );
             info!("Loaded quantized lm_head (mode-aware, quantized_matmul on forward)");
         } else if let Some(w) = params.get("lm_head.weight") {
             // Dense fallback (no `.scales`) — same stripped-quant-group
@@ -4484,7 +4594,7 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
                             &format!("{}.linear_attn.in_proj_ba.weight", prefix),
                             w,
                         )?;
-                        let aligned = align_cuda_dense_bf16(w)?;
+                        let aligned = align_dense_bf16(w)?;
                         gdn.set_in_proj_ba_weight(&aligned)?;
                     } else {
                         let b_prefix = format!("{}.linear_attn.in_proj_b", prefix);
@@ -4574,7 +4684,7 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
                             &format!("{}.linear_attn.in_proj_ba.weight", prefix),
                             w,
                         )?;
-                        let aligned = align_cuda_dense_bf16(w)?;
+                        let aligned = align_dense_bf16(w)?;
                         gdn.set_in_proj_ba_weight(&aligned)?;
                     }
                     if let Some(b) = params.get(&format!("{}.linear_attn.in_proj_b.weight", prefix))
@@ -4592,15 +4702,15 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
                         if preserve_host_backed
                             && (b.is_settled_cuda_host() || a.is_settled_cuda_host())
                         {
-                            let b_aligned = align_cuda_dense_bf16(b)?;
-                            let a_aligned = align_cuda_dense_bf16(a)?;
+                            let b_aligned = align_dense_bf16(b)?;
+                            let a_aligned = align_dense_bf16(a)?;
                             gdn.set_split_in_proj_b_a(
                                 LinearProj::Standard(Linear::from_weights(&b_aligned, None)?),
                                 LinearProj::Standard(Linear::from_weights(&a_aligned, None)?),
                             );
                         } else {
                             let combined = MxArray::concatenate(b, a, 0)?;
-                            let aligned = align_cuda_dense_bf16(&combined)?;
+                            let aligned = align_dense_bf16(&combined)?;
                             gdn.set_in_proj_ba_weight(&aligned)?;
                         }
                     }
@@ -4921,7 +5031,7 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
                             &format!("{}.mlp.shared_expert_gate.weight", prefix),
                             w,
                         )?;
-                        let aligned = align_cuda_dense_bf16(w)?;
+                        let aligned = align_dense_bf16(w)?;
                         moe.set_shared_expert_gate_weight(&aligned)?;
                     }
                 } else {
@@ -4990,7 +5100,7 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
                             &format!("{}.mlp.shared_expert_gate.weight", prefix),
                             w,
                         )?;
-                        let aligned = align_cuda_dense_bf16(w)?;
+                        let aligned = align_dense_bf16(w)?;
                         moe.set_shared_expert_gate_weight(&aligned)?;
                     }
                 }
@@ -5028,6 +5138,9 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
         // row-major K-quant originals so the load peak stays one layer above
         // the resident size instead of a whole second copy of the model.
         release_tiled_kquant_sources(params, &mut tiled_prefixes.borrow_mut());
+        compacted_bias_freed_bytes = compacted_bias_freed_bytes.saturating_add(
+            release_compacted_q8_biases(params, &mut compacted_sym_q8_prefixes.borrow_mut()),
+        );
         // Drop replaced pre-merge / pre-reorder source tensors whose evaluated
         // copies are now owned by `layer`, avoiding a second full-model copy
         // remaining live in `params` until installation finishes (+18.7 GB on 27B).
@@ -5132,7 +5245,12 @@ pub fn apply_weights_inner_with_residency_with_cuda_ctx(
     // Validate mandatory weights
     validate_mandatory_weights(&checkpoint_keys, config, inner.layers.len(), is_moe)?;
 
-    Ok((plain_fp8_residency.into_inner(), clef_byte_delta))
+    compacted_bias_freed_bytes = compacted_bias_freed_bytes.saturating_add(
+        release_compacted_q8_biases(params, &mut compacted_sym_q8_prefixes.borrow_mut()),
+    );
+    let net_byte_delta = clef_byte_delta
+        .saturating_sub(i64::try_from(compacted_bias_freed_bytes).unwrap_or(i64::MAX));
+    Ok((plain_fp8_residency.into_inner(), net_byte_delta))
 }
 
 /// Validate mandatory weights presence for `apply_weights_inner`. `keys` is
@@ -6279,7 +6397,7 @@ async fn load_with_thread_impl_inner(
                 });
 
                 // Apply weights (GPU finalize precompute reads now-resident pages).
-                let (plain_fp8_residency, clef_byte_delta) =
+                let (plain_fp8_residency, weight_byte_delta) =
                     apply_weights_inner_with_residency_with_cuda_ctx(
                         &mut inner,
                         &mut params,
@@ -6308,13 +6426,15 @@ async fn load_with_thread_impl_inner(
                 {
                     inner.attach_planes(plan, planes_arrays)?;
                 }
-                // A Dir load's CLEF pre-pass replaced packed groups with int8
-                // or bf16. Streamed GGUF arrays were counted after residency,
-                // so their installation returns a zero delta. The planes are
-                // weights the cache-limit count holds too.
+                // `weight_byte_delta` accounts for both a Dir load's CLEF
+                // residency pre-pass (int8/bf16 replacement) and dropped
+                // `.biases` from compacted Metal symmetric Q8_0 projections and
+                // untied embeddings. Streamed GGUF CLEF arrays were counted
+                // after residency, so their CLEF delta is zero. Planes are
+                // resident weights too.
                 let planes_bytes = inner.attached_planes_bytes();
                 let text_weight_bytes = ((text_weight_bytes as i64)
-                    .saturating_add(clef_byte_delta)
+                    .saturating_add(weight_byte_delta)
                     .max(0) as u64)
                     .saturating_add(planes_bytes);
                 inner.prism_hadamard = prism_runtime;
@@ -6438,6 +6558,9 @@ async fn load_with_thread_impl_inner(
 
                     let mut vision_encoder = QwenVisionEncoder::new(vision_config.clone())?;
                     load_vision_weights(&mut vision_encoder, vparams, &vision_config)?;
+                    if !clairic && vision_encoder.patch_embed_dtype()? == DType::BFloat16 {
+                        vision_encoder.set_metal_bf16_fast_path(true);
+                    }
 
                     let mrope_section = if clairic {
                         inner.clairic_multimodal.mrope_section.clone()

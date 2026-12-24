@@ -2642,7 +2642,9 @@ impl Qwen3_5Attention {
 
         #[cfg(target_os = "macos")]
         {
-            let can_fuse_qkv = pass != PagedPass::Decode
+            const QWEN35_QKV_PREP_COMPACT_Q_FLAG: u32 = 0x100;
+            let is_decode = pass == PagedPass::Decode;
+            let can_fuse_qkv = (!is_decode || seq_len == 1)
                 && batch == 1
                 && self.head_dim == 256
                 && position_ids.is_none()
@@ -2662,6 +2664,7 @@ impl Qwen3_5Attention {
                     .is_none_or(|d| d == DType::BFloat16)
                 && seq_len > 0
                 && seq_len <= i64::from(mlx_paged_attn::prefill_plan::PREFILL_MAX_ROWS)
+                && rope_position_offset.checked_add(seq_len as i32).is_some()
                 && self.num_kv_heads > 0
                 && self.num_heads > 0
                 && self.num_heads % self.num_kv_heads == 0
@@ -2678,8 +2681,9 @@ impl Qwen3_5Attention {
                     adapter.native_fused_write_pool_arrays(attn_layer_idx)
             {
                 let block_size = adapter.block_size();
-                let mode_ok =
-                    (kv_mode == 0 && block_size == 32) || (kv_mode == 1 && block_size >= 1);
+                let base_kv_mode = kv_mode & 0xff;
+                let mode_ok = (base_kv_mode == 0 && block_size == 32)
+                    || ((base_kv_mode == 1 || base_kv_mode == 3) && block_size >= 1);
                 if mode_ok
                     && let Ok((slot_mapping, _)) = adapter.build_single_write_slot_mapping(
                         seq_id,
@@ -2688,6 +2692,11 @@ impl Qwen3_5Attention {
                         first_logical_position,
                     )
                 {
+                    let ffi_kv_mode = if is_decode {
+                        base_kv_mode | QWEN35_QKV_PREP_COMPACT_Q_FLAG
+                    } else {
+                        base_kv_mode
+                    };
                     let mut out_q_staged: *mut mlx_sys::mlx_array = std::ptr::null_mut();
                     let mut out_k_pool: *mut mlx_sys::mlx_array = std::ptr::null_mut();
                     let mut out_v_pool: *mut mlx_sys::mlx_array = std::ptr::null_mut();
@@ -2715,7 +2724,7 @@ impl Qwen3_5Attention {
                             self.q_norm.eps_f32(),
                             self.rope.base,
                             self.rope.scale,
-                            kv_mode,
+                            ffi_kv_mode,
                             &mut out_q_staged,
                             &mut out_k_pool,
                             &mut out_v_pool,
@@ -2745,6 +2754,28 @@ impl Qwen3_5Attention {
                                 vs_out,
                             )
                             .map_err(Error::from_reason)?;
+                        if is_decode {
+                            // `compact_q` (`chunk_stride = 1`) writes `q_staged` as
+                            // row-contiguous `[Hkv, 1, G, D]`, whose flat layout is
+                            // identical to `[1, 1, Hq, D]` (zero-copy view, zero extra
+                            // `Contiguous` dispatches inside `paged_attend`).
+                            let q_4d = q_staged.reshape(&[
+                                1,
+                                1,
+                                self.num_heads as i64,
+                                self.head_dim as i64,
+                            ])?;
+                            let output = paged_attend(
+                                adapter,
+                                attn_layer_idx,
+                                first_logical_position,
+                                pass,
+                                &q_4d,
+                                self.scale,
+                                out_dtype,
+                            )?;
+                            return Ok((output, false));
+                        }
                         // Lazy `[1, T, Hq, D]` view over `q_staged`: never evaluated on the
                         // MPP fast path (which consumes `q_staged` directly via the armed
                         // scope), while giving exact post-norm post-RoPE queries if
