@@ -60,12 +60,13 @@
     @Test func emptyLinesGo() { #expect(join("\nNew window \n\n\n Open file\n") == "New window\nOpen file") }
   }
 
-  /// A virtual Mac, such as the one of the CI, says that it supports the analyzer. Then it finds no text in any
-  /// picture, and gives no error.
-  private let isVirtualMac: Bool = {
-    var value: Int32 = 0
+  /// On the virtual Mac of the CI, macOS 27.0 finds no text in any picture and gives no error. macOS 26 does find it
+  /// there, and so does macOS 27.2 on a real Mac.
+  private let readsPictures: Bool = {
+    guard #available(macOS 27, *) else { return true }
+    var isVirtual: Int32 = 0
     var size = MemoryLayout<Int32>.size
-    return sysctlbyname("kern.hv_vmm_present", &value, &size, nil, 0) == 0 && value == 1
+    return sysctlbyname("kern.hv_vmm_present", &isVirtual, &size, nil, 0) != 0 || isVirtual == 0
   }()
 
   @MainActor
@@ -89,7 +90,7 @@
     }
 
     @Test(
-      .enabled(if: !isVirtualMac),
+      .enabled(if: readsPictures),
       arguments: ["Bring a warm coat, because the ferry leaves the harbor at nine.", "请带一件厚外套，因为渡轮九点离开港口。"])
     func aSmallPictureIsRead(text: String) async throws {
       // As on a display without Retina.
@@ -108,7 +109,7 @@
       await #expect(throws: PictureProblem.noText) { try await ScreenText().text(in: empty) }
     }
 
-    @Test(.enabled(if: !isVirtualMac)) func aFileIsReadAndTurned() async throws {
+    @Test(.enabled(if: readsPictures)) func aFileIsReadAndTurned() async throws {
       let file = URL.temporaryDirectory.appending(path: "legato-\(UUID().uuidString).png")
       defer { try? FileManager.default.removeItem(at: file) }
       let picture = try picture(of: "The ferry leaves at nine")
