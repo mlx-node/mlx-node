@@ -38,12 +38,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # The code of the Mac app needs the SDK of macOS 27.3, and the default
+      # Xcode of the runner is older. The iPhone app stays on the default: the
+      # runner has no iOS 27.3 platform, and Xcode can refuse the build without it.
       - name: Test LegatoKit
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
         run: |
           xcodebuild -version
           swift test --package-path apps/legato/LegatoKit
 
       - name: Test the parts of the Mac app
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
         run: swift test --package-path apps/legato/LegatoMacTests
 
       - name: Build the iPhone app
@@ -55,6 +62,8 @@ jobs:
             CODE_SIGNING_ALLOWED=NO
 
       - name: Build the Mac app
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
         run: |
           xcodebuild build -quiet \
             -project apps/legato/Legato.xcodeproj -scheme LegatoMac -configuration Release \

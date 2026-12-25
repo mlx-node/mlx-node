@@ -244,6 +244,8 @@ where the person writes.
 
 ## Build and test
 
+The Mac app needs Xcode 27.3 or newer: the question about a single app came with the SDK of macOS 27.3.
+
 ```bash
 xcodebuild -project apps/legato/Legato.xcodeproj -scheme LegatoMac -derivedDataPath <folder> build
 swift test --package-path apps/legato/LegatoKit       # engine, prompts, and LegatoDesk with a system of its own
