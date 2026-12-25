@@ -1631,7 +1631,8 @@ export async function run(argv: string[]) {
   const plannedPaths = filesToDownload.map((file) => file.path);
   let museTargetGeometry = parseMuseTargetGeometryFromConfig(remoteConfig);
   const hasMuseDraftCheck =
-    ggufArchitectures.includes('muse-glimmer') || plannedPaths.some((path) => isGgufDraftName(basename(path)));
+    (ggufArchitectures?.includes('muse-glimmer') ?? false) ||
+    plannedPaths.some((path) => isGgufDraftName(basename(path)));
   if (
     museTargetGeometry === null &&
     hasMuseDraftCheck &&
