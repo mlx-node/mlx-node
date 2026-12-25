@@ -7,7 +7,8 @@ import { parseArgs } from 'node:util';
 import { downloadFile, listFiles, downloadFileToCacheDir, modelInfo, type ListFileEntry } from '@huggingface/hub';
 // Leaf subpath on purpose: `@mlx-node/server/host` would dlopen the native
 // addon, and downloading a model must work before any of that is needed.
-import { collectNemoChonkSplitShardGroups, isGgufCompanionName } from '@mlx-node/lm/model-discovery';
+import { parseMuseTargetGeometryFromConfig, type MuseDFlashTargetGeometry } from '@mlx-node/lm/gguf-metadata';
+import { collectNemoChonkSplitShardGroups, isGgufCompanionName, isGgufDraftName } from '@mlx-node/lm/model-discovery';
 import { resolveModelsDir } from '@mlx-node/server/host/paths';
 import { ttsComponents } from '@mlx-node/tts/catalog';
 
@@ -308,6 +309,26 @@ async function resolveRemoteRevision(modelName: string, accessToken?: string): P
     );
     const sha: unknown = (info as { sha?: unknown }).sha;
     return typeof sha === 'string' && /^[0-9a-f]{40}$/i.test(sha) ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Best-effort remote fetch of a Muse-Glimmer `config.json` to derive DFlash target geometry; returns `null` on error. */
+async function fetchRemoteMuseTargetGeometry(
+  repoName: string,
+  accessToken: string | undefined,
+  revision: string | undefined,
+): Promise<MuseDFlashTargetGeometry | null> {
+  try {
+    const blob = await downloadFile({
+      repo: { type: 'model', name: repoName },
+      path: 'config.json',
+      accessToken,
+      revision,
+    });
+    if (!blob) return null;
+    return parseMuseTargetGeometryFromConfig(JSON.parse(await blob.text()));
   } catch {
     return null;
   }
@@ -1163,6 +1184,7 @@ export async function run(argv: string[]) {
             existingTopLevelFiles,
             cachedManifest.allFiles.map((f) => f.path),
             globPatterns,
+            parseMuseTargetGeometryFromConfig(cachedManifest.remoteConfig),
           ))
         ) {
           await repairSidecarsBeforeReturn();
@@ -1606,12 +1628,30 @@ export async function run(argv: string[]) {
   // will not be pruned), covering both selected targets and any surviving
   // already-installed targets in directories touched by planned drafts (e.g.
   // draft-only `-g "dflash/*"` runs where `ggufTargets` is empty).
+  const plannedPaths = filesToDownload.map((file) => file.path);
+  let museTargetGeometry = parseMuseTargetGeometryFromConfig(remoteConfig);
+  const hasMuseDraftCheck =
+    ggufArchitectures.includes('muse-glimmer') || plannedPaths.some((path) => isGgufDraftName(basename(path)));
+  if (
+    museTargetGeometry === null &&
+    hasMuseDraftCheck &&
+    assetsRepo !== undefined &&
+    sidecarPlan !== null &&
+    sidecarPlan.candidates.some((file) => file.path === 'config.json')
+  ) {
+    museTargetGeometry = await fetchRemoteMuseTargetGeometry(
+      assetsRepo,
+      HUGGINGFACE_TOKEN,
+      sidecarPlan.revision ?? undefined,
+    );
+  }
   const postDownloadDraftConflicts = await findPostDownloadGgufDraftConflicts({
     outputDir,
     selectedTargets: ggufTargets,
     selectedArchitectures: ggufArchitectures,
-    plannedPaths: filesToDownload.map((file) => file.path),
+    plannedPaths,
     pruneList,
+    targetGeometry: museTargetGeometry,
   });
   if (postDownloadDraftConflicts.length > 0) {
     const details = postDownloadDraftConflicts.map(({ weight, tied }) => `${weight} (${tied.join(', ')})`).join('; ');

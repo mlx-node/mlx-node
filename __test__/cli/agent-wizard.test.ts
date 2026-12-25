@@ -30,9 +30,9 @@ function shellSplit(renderedArgs: string): string[] {
 const MODELS_DIR = '/custom/models';
 
 const GIB = 2 ** 30;
-/** RAM at which all five chat models are offered (Flash Next and Hy4-flash need 96 GiB). */
+/** RAM at which all six chat models are offered (Flash Next and Hy4-flash need 96 GiB). */
 const LARGE_MAC = 128 * GIB;
-/** RAM at which Qwen4-35B-A3B (UD-Q6_K + UD-Q4_K_XL), Inkling-2-Mini, and Qwen3.8-27B are offered. */
+/** RAM at which Qwen4-35B-A3B (UD-Q6_K + UD-Q4_K_XL), Inkling-2-Mini, Qwen3.8-27B, and Muse-Glimmer-1.5-30B are offered. */
 const SMALL_MAC = 64 * GIB;
 /** RAM at which Qwen4-35B-A3B is offered with ONLY UD-Q4_K_XL (below UD-Q6_K's 64 GiB floor). */
 const MAC_32 = 32 * GIB;
@@ -124,6 +124,7 @@ describe('runFirstRunWizard', () => {
       'Qwen4-35B-A3B',
       'Inkling-2-Mini',
       'Qwen3.8-27B',
+      'Muse-Glimmer-1.5-30B',
       'Qwen3.8-Flash-Next',
       'Hy4-flash',
     ]);
@@ -131,6 +132,7 @@ describe('runFirstRunWizard', () => {
       'Qwen4-35B-A3B (~51.9 GB) — 35B MoE (3B active) with vision and DFlash2 draft, reads 780K words — recommended default',
       'Inkling-2-Mini (~20.2 GB) — Looped MoE with vision and DFlash2 draft, reads 780K words',
       'Qwen3.8-27B (~18.6 GB) — Dense 27B with vision and DFlash2 draft',
+      'Muse-Glimmer-1.5-30B (~17.6 GB) — Dense 30B with DFlash2 speculative decoding',
       'Qwen3.8-Flash-Next (~112.2 GB) — 125B MoE, 512 experts streamed from SSD',
       'Hy4-flash (~169.4 GB) — 512-expert MoE streamed from SSD, reads 190K words',
     ]);
@@ -149,7 +151,12 @@ describe('runFirstRunWizard', () => {
     const { download } = makeDownload();
 
     await runFirstRunWizard({ io, download, modelsDir: MODELS_DIR, totalMemBytes: SMALL_MAC, platform: 'darwin' });
-    expect(selectCalls[0]!.choices.map((c) => c.value)).toEqual(['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B']);
+    expect(selectCalls[0]!.choices.map((c) => c.value)).toEqual([
+      'Qwen4-35B-A3B',
+      'Inkling-2-Mini',
+      'Qwen3.8-27B',
+      'Muse-Glimmer-1.5-30B',
+    ]);
     expect(selectCalls[0]!.choices[0]!.name).toContain('Qwen4-35B-A3B (~51.9 GB)');
 
     const { io: mac32Io, selectCalls: mac32Calls } = makeIO();
@@ -160,7 +167,12 @@ describe('runFirstRunWizard', () => {
       totalMemBytes: MAC_32,
       platform: 'darwin',
     });
-    expect(mac32Calls[0]!.choices.map((c) => c.value)).toEqual(['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B']);
+    expect(mac32Calls[0]!.choices.map((c) => c.value)).toEqual([
+      'Qwen4-35B-A3B',
+      'Inkling-2-Mini',
+      'Qwen3.8-27B',
+      'Muse-Glimmer-1.5-30B',
+    ]);
     expect(mac32Calls[0]!.choices[0]!.name).toContain('Qwen4-35B-A3B (~47.4 GB)');
 
     const { io: smallIo, selectCalls: smallSelectCalls } = makeIO();
@@ -171,7 +183,11 @@ describe('runFirstRunWizard', () => {
       totalMemBytes: 24 * GIB,
       platform: 'darwin',
     });
-    expect(smallSelectCalls[0]!.choices.map((c) => c.value)).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B']);
+    expect(smallSelectCalls[0]!.choices.map((c) => c.value)).toEqual([
+      'Inkling-2-Mini',
+      'Qwen3.8-27B',
+      'Muse-Glimmer-1.5-30B',
+    ]);
     expect(smallSelectCalls[0]!.choices[0]!.name).toBe(
       'Inkling-2-Mini (~17.7 GB) — Looped MoE with vision and DFlash2 draft, reads 780K words — recommended default',
     );
@@ -189,8 +205,16 @@ describe('runFirstRunWizard', () => {
       expect(
         sparkCalls[0]!.choices.map((c) => c.value),
         `${platform} spark`,
-      ).toEqual(['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4-flash']);
+      ).toEqual([
+        'Qwen4-35B-A3B',
+        'Inkling-2-Mini',
+        'Qwen3.8-27B',
+        'Muse-Glimmer-1.5-30B',
+        'Qwen3.8-Flash-Next',
+        'Hy4-flash',
+      ]);
       expect(sparkCalls[0]!.choices[0]!.name, `${platform} spark`).toContain('Qwen4-35B-A3B (~45.1 GB)');
+      expect(sparkCalls[0]!.choices[3]!.name, `${platform} spark`).toContain('Muse-Glimmer-1.5-30B (~17.4 GB)');
 
       const { io: cpuIo, selectCalls: cpuCalls } = makeIO();
       await runFirstRunWizard({
@@ -205,6 +229,10 @@ describe('runFirstRunWizard', () => {
         cpuCalls[0]!.choices.map((c) => c.value),
         `${platform} cpu`,
       ).not.toContain('Qwen4-35B-A3B');
+      expect(
+        cpuCalls[0]!.choices.map((c) => c.value),
+        `${platform} cpu`,
+      ).not.toContain('Muse-Glimmer-1.5-30B');
       expect(cpuCalls[0]!.choices[0]!.value, `${platform} cpu`).toBe('Inkling-2-Mini');
       expect(cpuCalls[0]!.choices[0]!.name, `${platform} cpu`).toBe(
         'Inkling-2-Mini (~20.2 GB) — Looped MoE with vision and DFlash2 draft, reads 780K words — recommended default',

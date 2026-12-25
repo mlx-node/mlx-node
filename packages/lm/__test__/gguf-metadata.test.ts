@@ -7,6 +7,8 @@ import { ggufArchitecture } from '@mlx-node/core';
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import {
+  isValidMuseDFlashGgufSync,
+  parseMuseTargetGeometryFromConfig,
   readGgufArchitecture,
   readGgufArchitectureSync,
   readGgufDiscoveryMetadata,
@@ -641,5 +643,254 @@ describe('readGgufHeader', () => {
     const bytes = tinyGguf([entry('general.architecture', 8, str('llama'))], [['a.weight', [8]]]).bytes;
     bytes.writeBigUInt64LE(16385n, 8);
     await expect(readGgufHeader(source(bytes), bytes.length)).rejects.toThrow(/implausible GGUF header counts/);
+  });
+});
+
+describe('Muse-Glimmer DFlash / DFlash2 pure-JS validation', () => {
+  function f32(value: number): Buffer {
+    const result = Buffer.alloc(4);
+    result.writeFloatLE(value);
+    return result;
+  }
+
+  function buildMuseDFlash(
+    opts: {
+      dflash2?: boolean;
+      weightDtype?: number;
+      extraMeta?: Buffer[];
+      omitMeta?: string[];
+      extraTensors?: Array<{ name: string; ggmlDims: number[]; dtype: number }>;
+      omitTensors?: string[];
+      truncateTail?: number;
+      targetLayers?: number[];
+      hiddenSize?: number;
+      maskTokenId?: number;
+      vocabSize?: number;
+    } = {},
+  ): Buffer {
+    const hidden = opts.hiddenSize ?? 64;
+    const intermediate = 128;
+    const heads = 2;
+    const kvHeads = 1;
+    const headDim = 64;
+    const targetLayers = opts.targetLayers ?? [1, 3];
+    const maskTokenId = opts.maskTokenId ?? 2;
+    const weightDtype = opts.weightDtype ?? 0;
+    const vocabSize = opts.vocabSize ?? 64;
+    const omitMeta = new Set(opts.omitMeta ?? []);
+    const omitTensors = new Set(opts.omitTensors ?? []);
+
+    const kvList: Array<[string, Buffer]> = [
+      ['general.architecture', entry('general.architecture', 8, str('dflash'))],
+      ['dflash.block_count', entry('dflash.block_count', 4, u32(1))],
+      ['dflash.block_size', entry('dflash.block_size', 4, u32(2))],
+      ['dflash.embedding_length', entry('dflash.embedding_length', 4, u32(hidden))],
+      ['dflash.feed_forward_length', entry('dflash.feed_forward_length', 4, u32(intermediate))],
+      ['dflash.attention.head_count', entry('dflash.attention.head_count', 4, u32(heads))],
+      ['dflash.attention.head_count_kv', entry('dflash.attention.head_count_kv', 4, u32(kvHeads))],
+      ['dflash.attention.key_length', entry('dflash.attention.key_length', 4, u32(headDim))],
+      ['dflash.attention.sliding_window', entry('dflash.attention.sliding_window', 4, u32(128))],
+      ['dflash.context_length', entry('dflash.context_length', 4, u32(256))],
+      ['dflash.attention.layer_norm_rms_epsilon', entry('dflash.attention.layer_norm_rms_epsilon', 6, f32(1e-5))],
+      ['dflash.rope.freq_base', entry('dflash.rope.freq_base', 6, f32(10000))],
+      [
+        'dflash.target_layers',
+        entry('dflash.target_layers', 9, Buffer.concat([u32(4), u64(targetLayers.length), ...targetLayers.map(u32)])),
+      ],
+      ['tokenizer.ggml.mask_token_id', entry('tokenizer.ggml.mask_token_id', 4, u32(maskTokenId))],
+    ];
+
+    const tensors: Array<{ name: string; ggmlDims: number[]; dtype: number }> = [
+      { name: 'fc.weight', ggmlDims: [hidden * targetLayers.length, hidden], dtype: weightDtype },
+      { name: 'enc.output_norm.weight', ggmlDims: [hidden], dtype: 0 },
+      { name: 'output_norm.weight', ggmlDims: [hidden], dtype: 0 },
+      { name: 'blk.0.attn_norm.weight', ggmlDims: [hidden], dtype: 0 },
+      { name: 'blk.0.ffn_norm.weight', ggmlDims: [hidden], dtype: 0 },
+      { name: 'blk.0.attn_q_norm.weight', ggmlDims: [headDim], dtype: 0 },
+      { name: 'blk.0.attn_k_norm.weight', ggmlDims: [headDim], dtype: 0 },
+      { name: 'blk.0.attn_q.weight', ggmlDims: [hidden, heads * headDim], dtype: weightDtype },
+      { name: 'blk.0.attn_k.weight', ggmlDims: [hidden, kvHeads * headDim], dtype: weightDtype },
+      { name: 'blk.0.attn_v.weight', ggmlDims: [hidden, kvHeads * headDim], dtype: weightDtype },
+      { name: 'blk.0.attn_output.weight', ggmlDims: [heads * headDim, hidden], dtype: weightDtype },
+      { name: 'blk.0.ffn_gate.weight', ggmlDims: [hidden, intermediate], dtype: weightDtype },
+      { name: 'blk.0.ffn_up.weight', ggmlDims: [hidden, intermediate], dtype: weightDtype },
+      { name: 'blk.0.ffn_down.weight', ggmlDims: [intermediate, hidden], dtype: weightDtype },
+    ];
+
+    if (opts.dflash2) {
+      const k = 4;
+      const g = 16;
+      const rank = 64;
+      const topK = 16;
+      const convProjWidth = 2 * k * (hidden / g);
+      kvList.push(
+        ['dflash.conv_kernel_size', entry('dflash.conv_kernel_size', 4, u32(k))],
+        ['dflash.conv_group_size', entry('dflash.conv_group_size', 4, u32(g))],
+        ['dflash.selector_rank', entry('dflash.selector_rank', 4, u32(rank))],
+        ['dflash.selector_top_k', entry('dflash.selector_top_k', 4, u32(topK))],
+      );
+      tensors.push(
+        { name: 'blk.0.attn_conv_base', ggmlDims: [hidden, k, 2], dtype: 0 },
+        { name: 'blk.0.attn_conv_proj.weight', ggmlDims: [hidden, convProjWidth], dtype: weightDtype },
+        { name: 'blk.0.ffn_conv_base', ggmlDims: [hidden, k, 2], dtype: 0 },
+        { name: 'blk.0.ffn_conv_proj.weight', ggmlDims: [hidden, convProjWidth], dtype: weightDtype },
+        { name: 'selector_hidden.weight', ggmlDims: [hidden, rank], dtype: weightDtype },
+        { name: 'selector_predecessor.weight', ggmlDims: [rank, vocabSize], dtype: weightDtype },
+        { name: 'selector_successor.weight', ggmlDims: [rank, vocabSize], dtype: weightDtype },
+      );
+    }
+
+    const entries = [...kvList.filter(([k]) => !omitMeta.has(k)).map(([, b]) => b), ...(opts.extraMeta ?? [])];
+    const finalTensors = [...tensors.filter((t) => !omitTensors.has(t.name)), ...(opts.extraTensors ?? [])];
+    const byteSizeFor = (dims: number[], dtype: number): number => {
+      const elems = dims.reduce((a, b) => a * b, 1);
+      if (dtype === 0) return elems * 4;
+      if (dtype === 1 || dtype === 30) return elems * 2;
+      if (dtype === 8) return (elems / 32) * 34;
+      if (dtype === 40) return (elems / 64) * 36;
+      return elems * 4;
+    };
+
+    let offset = 0;
+    const table = finalTensors.map((t) => {
+      const desc = Buffer.concat([
+        str(t.name),
+        u32(t.ggmlDims.length),
+        ...t.ggmlDims.map((d) => u64(d)),
+        u32(t.dtype),
+        u64(offset),
+      ]);
+      offset += Math.ceil(byteSizeFor(t.ggmlDims, t.dtype) / 32) * 32;
+      return desc;
+    });
+    const head = Buffer.concat([
+      Buffer.from('GGUF'),
+      u32(3),
+      u64(finalTensors.length),
+      u64(entries.length),
+      ...entries,
+      ...table,
+    ]);
+    const padded = Math.ceil(head.length / 32) * 32;
+    const full = Buffer.concat([head, Buffer.alloc(padded - head.length + offset)]);
+    return opts.truncateTail ? full.subarray(0, full.length - opts.truncateTail) : full;
+  }
+
+  it('parses target geometry from text_config and flat fallback while rejecting invalid values', () => {
+    expect(
+      parseMuseTargetGeometryFromConfig({
+        text_config: { hidden_size: 4096, num_hidden_layers: 52, vocab_size: 202048 },
+      }),
+    ).toEqual({ hiddenSize: 4096, numHiddenLayers: 52, vocabSize: 202048 });
+    expect(parseMuseTargetGeometryFromConfig({ hidden_size: 64, num_hidden_layers: 4, vocab_size: 64 })).toEqual({
+      hiddenSize: 64,
+      numHiddenLayers: 4,
+      vocabSize: 64,
+    });
+    expect(
+      parseMuseTargetGeometryFromConfig({ text_config: null, hidden_size: 64, num_hidden_layers: 4, vocab_size: 64 }),
+    ).toBeNull();
+    expect(
+      parseMuseTargetGeometryFromConfig({ text_config: { hidden_size: 0, num_hidden_layers: 4, vocab_size: 64 } }),
+    ).toBeNull();
+    expect(
+      parseMuseTargetGeometryFromConfig({ text_config: { hidden_size: 64.5, num_hidden_layers: 4, vocab_size: 64 } }),
+    ).toBeNull();
+    expect(parseMuseTargetGeometryFromConfig(null)).toBeNull();
+  });
+
+  it('accepts valid DFlash-1 and DFlash-2 NVFP4 GGUFs (with scalar scales) and rejects invalid variants', () => {
+    const target = { hiddenSize: 64, numHiddenLayers: 4, vocabSize: 64 };
+
+    // Valid DFlash-1
+    writeFileSync(path, buildMuseDFlash());
+    expect(isValidMuseDFlashGgufSync(path)).toBe(true);
+    expect(isValidMuseDFlashGgufSync(path, target)).toBe(true);
+
+    // Valid DFlash-2 NVFP4 with scalar .scale / .input_scale on linear projections + selector_hidden
+    writeFileSync(
+      path,
+      buildMuseDFlash({
+        dflash2: true,
+        weightDtype: 40,
+        extraTensors: [
+          { name: 'fc.scale', ggmlDims: [1], dtype: 0 },
+          { name: 'fc.input_scale', ggmlDims: [1, 1], dtype: 1 },
+          { name: 'blk.0.attn_q.scale', ggmlDims: [1], dtype: 30 },
+          { name: 'selector_hidden.scale', ggmlDims: [1], dtype: 0 },
+        ],
+      }),
+    );
+    expect(isValidMuseDFlashGgufSync(path)).toBe(true);
+    expect(isValidMuseDFlashGgufSync(path, target)).toBe(true);
+
+    // Reject scaled selector codebooks (matches validate_muse_dflash2_rejects_scaled_selector_codebooks)
+    for (const badSidecar of [
+      'selector_predecessor.scale',
+      'selector_predecessor.input_scale',
+      'selector_successor.scale',
+      'selector_successor.input_scale',
+    ]) {
+      writeFileSync(
+        path,
+        buildMuseDFlash({
+          dflash2: true,
+          weightDtype: 40,
+          extraTensors: [{ name: badSidecar, ggmlDims: [1], dtype: 0 }],
+        }),
+      );
+      expect(isValidMuseDFlashGgufSync(path, target), badSidecar).toBe(false);
+    }
+
+    // Reject non-scalar NVFP4 scale, non-float scale, stray scale on non-NVFP4 weight, and scale on norm
+    writeFileSync(
+      path,
+      buildMuseDFlash({ weightDtype: 40, extraTensors: [{ name: 'fc.scale', ggmlDims: [4], dtype: 0 }] }),
+    );
+    expect(isValidMuseDFlashGgufSync(path)).toBe(false);
+    writeFileSync(
+      path,
+      buildMuseDFlash({ weightDtype: 40, extraTensors: [{ name: 'fc.scale', ggmlDims: [32], dtype: 8 }] }),
+    );
+    expect(isValidMuseDFlashGgufSync(path)).toBe(false);
+    writeFileSync(
+      path,
+      buildMuseDFlash({ weightDtype: 0, extraTensors: [{ name: 'fc.scale', ggmlDims: [1], dtype: 0 }] }),
+    );
+    expect(isValidMuseDFlashGgufSync(path)).toBe(false);
+    writeFileSync(
+      path,
+      buildMuseDFlash({ weightDtype: 40, extraTensors: [{ name: 'output_norm.scale', ggmlDims: [1], dtype: 0 }] }),
+    );
+    expect(isValidMuseDFlashGgufSync(path)).toBe(false);
+
+    // Reject causal = true, split.count = 2, split.tensors.count mismatch, truncated payload, Q8_K dtype, Inkling2 DSpark
+    writeFileSync(path, buildMuseDFlash({ extraMeta: [entry('dflash.attention.causal', 7, Buffer.from([1]))] }));
+    expect(isValidMuseDFlashGgufSync(path)).toBe(false);
+    writeFileSync(path, buildMuseDFlash({ extraMeta: [entry('split.count', 4, u32(2))] }));
+    expect(isValidMuseDFlashGgufSync(path)).toBe(false);
+    writeFileSync(path, buildMuseDFlash({ extraMeta: [entry('split.tensors.count', 4, u32(99))] }));
+    expect(isValidMuseDFlashGgufSync(path)).toBe(false);
+    writeFileSync(path, buildMuseDFlash({ truncateTail: 1 }));
+    expect(isValidMuseDFlashGgufSync(path)).toBe(false);
+    writeFileSync(path, buildMuseDFlash({ weightDtype: 15 })); // Q8_K
+    expect(isValidMuseDFlashGgufSync(path)).toBe(false);
+    writeFileSync(
+      path,
+      buildMuseDFlash({
+        extraMeta: [entry('dflash.dspark.markov_rank', 4, u32(4)), entry('tokenizer.ggml.pre', 8, str('inkling2'))],
+      }),
+    );
+    expect(isValidMuseDFlashGgufSync(path)).toBe(false);
+
+    // Reject partial DFlash2 metadata (e.g. one DFlash2 key without the rest)
+    writeFileSync(path, buildMuseDFlash({ extraMeta: [entry('dflash.conv_kernel_size', 4, u32(4))] }));
+    expect(isValidMuseDFlashGgufSync(path)).toBe(false);
+
+    // Target geometry mismatches
+    writeFileSync(path, buildMuseDFlash({ hiddenSize: 64, targetLayers: [1, 3], maskTokenId: 2 }));
+    expect(isValidMuseDFlashGgufSync(path, { hiddenSize: 128, numHiddenLayers: 4, vocabSize: 64 })).toBe(false);
+    expect(isValidMuseDFlashGgufSync(path, { hiddenSize: 64, numHiddenLayers: 3, vocabSize: 64 })).toBe(false);
+    expect(isValidMuseDFlashGgufSync(path, { hiddenSize: 64, numHiddenLayers: 4, vocabSize: 2 })).toBe(false);
   });
 });

@@ -269,3 +269,9 @@ export {
   QWEN4_35B_DFLASH2,
   type DraftCompanion,
 } from './draft-companion.js';
+
+export {
+  isValidMuseDFlashGgufSync,
+  parseMuseTargetGeometryFromConfig,
+  type MuseDFlashTargetGeometry,
+} from './gguf-metadata.js';

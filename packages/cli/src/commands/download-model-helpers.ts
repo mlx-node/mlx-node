@@ -13,13 +13,16 @@ import {
 import { basename, dirname, join, resolve } from 'node:path';
 
 import type { ListFileEntry } from '@huggingface/hub';
-import { isInkling2DSparkGguf } from '@mlx-node/lm/draft-companion';
 import { familyDataFor, matchFamily, type ModelFamilyData } from '@mlx-node/lm/family-data';
+import {
+  isValidMuseDFlashGgufSync,
+  parseMuseTargetGeometryFromConfig,
+  type MuseDFlashTargetGeometry,
+} from '@mlx-node/lm/gguf-metadata';
 import {
   ggufHeaderModelType,
   readGgufArchitecture,
   readGgufDiscoveryMetadata,
-  readGgufDiscoveryMetadataSync,
   type GgufDiscoveryMetadata,
 } from '@mlx-node/lm/model-detection';
 import {
@@ -331,22 +334,14 @@ function resolveInFolder(rel: string, folder: string): string {
   return folder === '.' ? rel : `${folder}/${rel}`;
 }
 
-function isValidLocalMuseDFlashGgufSync(fullPath: string): boolean {
-  let architecture: string;
-  try {
-    architecture = readGgufDiscoveryMetadataSync(fullPath).architecture;
-  } catch {
-    return false;
-  }
-  return architecture === 'dflash' && !isInkling2DSparkGguf(fullPath);
-}
-
 /**
  * List existing valid DFlash draft GGUF files currently on disk in each target's folder and its `dflash/` and `draft/`
  * subdirectories, returned as sorted unique repo-relative paths.
  *
- * Matches native `muse_glimmer_native_draft` eligibility: skips unreadable/corrupt or non-DFlash local files and
- * deduplicates symlink aliases that resolve to the same canonical file within a target folder.
+ * Matches native `muse_glimmer_native_draft` eligibility: skips unreadable/corrupt, non-DFlash, malformed, or
+ * target-incompatible local files and deduplicates symlink aliases that resolve to the same canonical file within a
+ * target folder. For each target folder, prefers `<folder>/config.json` when present and valid, falling back to
+ * `opts.targetGeometry`.
  */
 export function listExistingGgufDrafts(
   outputDir: string,
@@ -354,6 +349,7 @@ export function listExistingGgufDrafts(
   opts?: {
     readonly pruneSet?: ReadonlySet<string>;
     readonly preferredPaths?: ReadonlySet<string>;
+    readonly targetGeometry?: MuseDFlashTargetGeometry | null;
   },
 ): string[] {
   const folders = new Set<string>();
@@ -362,20 +358,18 @@ export function listExistingGgufDrafts(
   }
   const pruneSet = opts?.pruneSet;
   const preferredPaths = opts?.preferredPaths;
+  const fallbackGeometry = opts?.targetGeometry ?? null;
   const found = new Set<string>();
   for (const folder of folders) {
+    const folderDir = folder === '.' ? outputDir : join(outputDir, folder);
+    const localConfig = readJsonConfigObjectSync(folderDir, 'config.json');
+    const folderGeometry =
+      (localConfig !== undefined ? parseMuseTargetGeometryFromConfig(localConfig) : null) ?? fallbackGeometry;
     // Deduplicate symlink aliases per target folder while retaining the highest-ranked
     // alias (or an alias already in `preferredPaths` on a same-tier tie).
     const byCanonical = new Map<string, { readonly rel: string; readonly repoRel: string }>();
     const scanDir = (subdir?: string): void => {
-      const dir =
-        folder === '.'
-          ? subdir === undefined
-            ? outputDir
-            : join(outputDir, subdir)
-          : subdir === undefined
-            ? join(outputDir, folder)
-            : join(outputDir, folder, subdir);
+      const dir = subdir === undefined ? folderDir : join(folderDir, subdir);
       let entries: string[];
       try {
         entries = readdirSync(dir).sort();
@@ -389,7 +383,7 @@ export function listExistingGgufDrafts(
         if (pruneSet?.has(repoRel)) continue;
         const fullPath = join(dir, name);
         if (!isRegularFileSync(fullPath)) continue;
-        if (!isValidLocalMuseDFlashGgufSync(fullPath)) continue;
+        if (!isValidMuseDFlashGgufSync(fullPath, folderGeometry)) continue;
         let canonical: string;
         try {
           canonical = realpathSync(fullPath);
@@ -569,6 +563,7 @@ export async function findPostDownloadGgufDraftConflicts(opts: {
   readonly selectedArchitectures: readonly string[];
   readonly plannedPaths: readonly string[];
   readonly pruneList?: readonly string[];
+  readonly targetGeometry?: MuseDFlashTargetGeometry | null;
 }): Promise<GgufDraftConflict[]> {
   const pruneSet = new Set(opts.pruneList ?? []);
   const plannedDrafts = opts.plannedPaths.filter((path) => isGgufDraftName(basename(path)));
@@ -591,6 +586,7 @@ export async function findPostDownloadGgufDraftConflicts(opts: {
   const survivingExistingDrafts = listExistingGgufDrafts(opts.outputDir, targets, {
     pruneSet,
     preferredPaths: new Set(opts.plannedPaths),
+    targetGeometry: opts.targetGeometry,
   });
   return findGgufDraftConflicts(targets, architectures, [...opts.plannedPaths, ...survivingExistingDrafts]);
 }
@@ -605,6 +601,7 @@ export async function globSetLacksDraft(
   localFiles: readonly string[],
   remotePaths: readonly string[],
   globPatterns: readonly string[],
+  targetGeometry?: MuseDFlashTargetGeometry | null,
 ): Promise<boolean> {
   const globs = globPatterns.map(globToRegex);
   const selected = remotePaths.filter((path) => matchesAnyGlob(basename(path), globs) || matchesAnyGlob(path, globs));
@@ -631,6 +628,7 @@ export async function globSetLacksDraft(
     selectedTargets,
     selectedArchitectures,
     plannedPaths: [...selected, ...addedDrafts],
+    targetGeometry,
   });
   return conflicts.length > 0;
 }
