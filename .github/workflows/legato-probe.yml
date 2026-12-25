@@ -1,0 +1,27 @@
+name: Legato probe
+
+# Temporary: tells if a virtual Mac can read text in a picture. It always
+# fails, so that its result is reported. It goes with the next commit.
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/legato-probe.yml
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Probe (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [xcode-27, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          xcrun swift .github/legato-probe.swift
+          exit 1
