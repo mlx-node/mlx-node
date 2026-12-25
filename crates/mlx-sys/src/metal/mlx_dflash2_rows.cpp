@@ -9,10 +9,11 @@
 #include "mlx/allocator.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/transforms_impl.h"
-#include "common/dflash2_rows_abi.h"
+#include "metal/sampling/abi.h"
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <optional>
 
 #ifdef MLX_NODE_METAL_ENABLED
 #include "mlx/backend/gpu/copy.h"
@@ -41,6 +42,10 @@ constexpr float kGreedyTemperature = 1e-6f;
 constexpr int kMaximumVocabulary = 1 << 24;
 constexpr int kMaximumRows = 64;
 
+static_assert(sizeof(Dflash2RowsParams) == 9 * sizeof(uint32_t),
+              "Dflash2RowsParams must remain 36 bytes for legacy ABI");
+static_assert(sizeof(Dflash2RowsMetalParams) == 16 * sizeof(uint32_t),
+              "Dflash2RowsMetalParams must be 64 bytes (16-byte aligned)");
 static_assert(sizeof(Dflash2RowsMass) == 3 * sizeof(float),
               "Dflash2RowsMass matches [rows * shards, 3] float32");
 static_assert(sizeof(Dflash2RowsRule) == 4 * sizeof(uint32_t),
@@ -490,8 +495,511 @@ class Dflash2SampledTreeRows : public fast::Custom {
  private:
   Dflash2RowsParams params_;
 };
+
+#ifdef MLX_NODE_METAL_ENABLED
+bool launches_ar() {
+  static const bool launch = [] {
+    try {
+      if (!is_available(Device::gpu)) return false;
+      auto& device = metal::device(Device::gpu);
+      if (!device.mtl_device()->supportsFamily(MTL::GPUFamilyApple7))
+        return false;
+      return fits(device, fast::paged::get_prebuilt_kernel(
+                              device, "dflash2_rows", "ar_mass",
+                              "dflash2_rows_ar_mass"),
+                  DFLASH2_ROWS_SHARD_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "ar_mass_bf16",
+                           "dflash2_rows_ar_mass_bf16"),
+               DFLASH2_ROWS_SHARD_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "ar_select",
+                           "dflash2_rows_ar_select"),
+               DFLASH2_ROWS_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "ar_select_bf16",
+                           "dflash2_rows_ar_select_bf16"),
+               DFLASH2_ROWS_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "ar_full_search",
+                           "dflash2_rows_ar_full_search"),
+               DFLASH2_ROWS_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "ar_full_search_bf16",
+                           "dflash2_rows_ar_full_search_bf16"),
+               DFLASH2_ROWS_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "ar_full_ranges",
+                           "dflash2_rows_ar_full_ranges"),
+               DFLASH2_ROWS_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "ar_full_ranges_bf16",
+                           "dflash2_rows_ar_full_ranges_bf16"),
+               DFLASH2_ROWS_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "ar_full_finalize",
+                           "dflash2_rows_ar_full_finalize"),
+               DFLASH2_ROWS_FINALIZE_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "ar_full_finalize_bf16",
+                           "dflash2_rows_ar_full_finalize_bf16"),
+               DFLASH2_ROWS_FINALIZE_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "presence_bitmap_set_bit",
+                           "presence_bitmap_set_bit"),
+               1);
+    } catch (const std::exception& e) {
+      mlx_trace_native_error("metal_sample_ar", e.what());
+      return false;
+    }
+  }();
+  return launch;
+}
+#endif
+
+bool available_ar() {
+#ifdef MLX_NODE_METAL_ENABLED
+  return !detail::in_grad_tracing() && default_device() == Device::gpu &&
+      metal::is_available() && launches_ar();
+#else
+  return false;
+#endif
+}
+
+#ifdef MLX_NODE_METAL_ENABLED
+class MetalSampleAR : public fast::Custom {
+ public:
+  MetalSampleAR(Stream s, Dflash2RowsMetalParams params)
+      : Custom(s, [](std::vector<array>) -> std::vector<array> {
+          throw std::runtime_error("MetalSampleAR requires Metal");
+        }),
+        params_(params) {}
+  DEFINE_NAME(MetalSampleAR)
+  bool is_equivalent(const Primitive& other) const override {
+    const auto& rhs = static_cast<const MetalSampleAR&>(other);
+    return std::memcmp(&params_, &rhs.params_, sizeof(params_)) == 0;
+  }
+  std::vector<Shape> output_shapes(const std::vector<array>& a) override {
+    return {{a[0].shape(0)}};
+  }
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("MetalSampleAR requires Metal");
+  }
+  void eval_gpu(const std::vector<array>& a,
+                std::vector<array>& outputs) override {
+    const bool has_presence =
+        (params_.flags & DFLASH2_ROWS_HAS_PRESENCE_BITMAP) != 0u;
+    const bool has_pending =
+        (params_.flags & DFLASH2_ROWS_HAS_PENDING_TOKEN) != 0u;
+    const size_t expected_inputs =
+        2u + (has_presence ? 1u : 0u) + (has_pending ? 1u : 0u);
+    if (a.size() != expected_inputs || outputs.size() != 1u ||
+        a[0].ndim() != 2 || !supported_logits_dtype(a[0].dtype()) ||
+        a[0].shape(0) != int(params_.rows) ||
+        a[0].shape(1) != int(params_.vocabulary) ||
+        a[1].ndim() != 1 || a[1].dtype() != uint32 || a[1].shape(0) != 2) {
+      throw std::invalid_argument("MetalSampleAR replay changed its contract");
+    }
+    size_t check_idx = 2u;
+    if (has_presence) {
+      const auto& bm = a[check_idx++];
+      if (bm.ndim() != 1 || bm.dtype() != uint32 ||
+          bm.shape(0) != int(params_.presence_words) || bm.shape(0) <= 0) {
+        throw std::invalid_argument(
+            "MetalSampleAR presence bitmap changed its contract");
+      }
+    }
+    if (has_pending) {
+      const auto& pend = a[check_idx++];
+      if (pend.size() != 1 ||
+          (pend.dtype() != uint32 && pend.dtype() != int32)) {
+        throw std::invalid_argument(
+            "MetalSampleAR pending token changed its contract");
+      }
+    }
+
+    auto& s = stream();
+    auto& device = metal::device(s.device);
+    auto& enc = metal::get_command_encoder(s);
+    auto& out = outputs[0];
+    out.set_data(allocator::malloc(out.nbytes()));
+    std::vector<array> in;
+    in.reserve(a.size());
+    for (const auto& input : a) {
+      if (input.flags().row_contiguous) {
+        in.push_back(input);
+        continue;
+      }
+      array contiguous(input.shape(), input.dtype(), nullptr, {});
+      contiguous.set_data(allocator::malloc(contiguous.nbytes()));
+      copy_gpu(input, contiguous, CopyType::General, s);
+      enc.add_temporary(contiguous);
+      in.push_back(std::move(contiguous));
+    }
+
+    size_t aux_idx = 2u;
+    const array& presence_arr = has_presence ? in[aux_idx++] : in[0];
+    const array& pending_arr = has_pending ? in[aux_idx++] : in[0];
+    const int rows = int(params_.rows);
+    const bool bf16 = in[0].dtype() == bfloat16;
+
+    array masses({rows * int(DFLASH2_ROWS_SHARDS), 3}, float32, nullptr, {});
+    masses.set_data(allocator::malloc(masses.nbytes()));
+    enc.add_temporary(masses);
+    enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
+        device, "dflash2_rows", bf16 ? "ar_mass_bf16" : "ar_mass",
+        bf16 ? "dflash2_rows_ar_mass_bf16" : "dflash2_rows_ar_mass"));
+    enc.set_input_array(in[0], 0);
+    enc.set_output_array(masses, 1);
+    enc.set_bytes(params_, 2);
+    enc.set_input_array(presence_arr, 3);
+    enc.set_input_array(pending_arr, 4);
+    enc.dispatch_threadgroups(MTL::Size(rows * DFLASH2_ROWS_SHARDS, 1, 1),
+                              MTL::Size(DFLASH2_ROWS_SHARD_THREADS, 1, 1));
+
+    if (params_.top_k > 0) {
+      enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
+          device, "dflash2_rows", bf16 ? "ar_select_bf16" : "ar_select",
+          bf16 ? "dflash2_rows_ar_select_bf16" : "dflash2_rows_ar_select"));
+      enc.set_input_array(in[0], 0);
+      enc.set_input_array(masses, 1);
+      enc.set_input_array(in[1], 2);
+      enc.set_input_array(presence_arr, 3);
+      enc.set_input_array(pending_arr, 4);
+      enc.set_output_array(out, 5);
+      enc.set_bytes(params_, 6);
+      enc.dispatch_threadgroups(MTL::Size(rows, 1, 1),
+                                MTL::Size(DFLASH2_ROWS_THREADS, 1, 1));
+    } else {
+      const bool has_rules = (params_.filters & DFLASH2_ROWS_HAS_RULES) != 0u;
+      array rules = in[0];
+      if (has_rules) {
+        rules = array({rows, 4}, uint32, nullptr, {});
+        rules.set_data(allocator::malloc(rules.nbytes()));
+        enc.add_temporary(rules);
+        enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
+            device, "dflash2_rows",
+            bf16 ? "ar_full_search_bf16" : "ar_full_search",
+            bf16 ? "dflash2_rows_ar_full_search_bf16"
+                 : "dflash2_rows_ar_full_search"));
+        enc.set_input_array(in[0], 0);
+        enc.set_input_array(masses, 1);
+        enc.set_output_array(rules, 2);
+        enc.set_bytes(params_, 3);
+        enc.set_input_array(presence_arr, 4);
+        enc.set_input_array(pending_arr, 5);
+        enc.dispatch_threadgroups(MTL::Size(rows, 1, 1),
+                                  MTL::Size(DFLASH2_ROWS_THREADS, 1, 1));
+      }
+      array ranges({rows * int(DFLASH2_ROWS_FULL_RANGES), 6}, uint32, nullptr, {});
+      ranges.set_data(allocator::malloc(ranges.nbytes()));
+      enc.add_temporary(ranges);
+      enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
+          device, "dflash2_rows",
+          bf16 ? "ar_full_ranges_bf16" : "ar_full_ranges",
+          bf16 ? "dflash2_rows_ar_full_ranges_bf16"
+               : "dflash2_rows_ar_full_ranges"));
+      enc.set_input_array(in[0], 0);
+      enc.set_input_array(masses, 1);
+      enc.set_input_array(rules, 2);
+      enc.set_output_array(ranges, 3);
+      enc.set_bytes(params_, 4);
+      enc.set_input_array(presence_arr, 5);
+      enc.set_input_array(pending_arr, 6);
+      enc.dispatch_threadgroups(MTL::Size(rows * DFLASH2_ROWS_FULL_GROUPS, 1, 1),
+                                MTL::Size(DFLASH2_ROWS_THREADS, 1, 1));
+      enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
+          device, "dflash2_rows",
+          bf16 ? "ar_full_finalize_bf16" : "ar_full_finalize",
+          bf16 ? "dflash2_rows_ar_full_finalize_bf16"
+               : "dflash2_rows_ar_full_finalize"));
+      enc.set_input_array(in[0], 0);
+      enc.set_input_array(masses, 1);
+      enc.set_input_array(rules, 2);
+      enc.set_input_array(ranges, 3);
+      enc.set_input_array(in[1], 4);
+      enc.set_input_array(presence_arr, 5);
+      enc.set_input_array(pending_arr, 6);
+      enc.set_output_array(out, 7);
+      enc.set_bytes(params_, 8);
+      enc.dispatch_threadgroups(MTL::Size(rows, 1, 1),
+                                MTL::Size(DFLASH2_ROWS_FINALIZE_THREADS, 1, 1));
+    }
+  }
+
+ private:
+  Dflash2RowsMetalParams params_;
+};
+
+// 1-thread GPU bit-set primitive for the presence-penalty bitmap.
+// Donates `inputs[0]` in-place (`copy_shared_buffer`) whenever `is_donatable()`
+// holds (zero allocations, zero copies, ordered on the Metal FIFO stream);
+// transparently falls back to a ~31 KiB GPU copy-on-write whenever another live
+// handle, unevaluated sibling node, or in-flight command buffer still retains
+// `inputs[0]`.
+class PresenceBitmapMark : public fast::Custom {
+ public:
+  PresenceBitmapMark(Stream s, uint32_t token_id)
+      : Custom(s, [](std::vector<array>) -> std::vector<array> {
+          throw std::runtime_error("PresenceBitmapMark requires Metal");
+        }),
+        token_id_(token_id) {}
+  DEFINE_NAME(PresenceBitmapMark)
+  bool is_equivalent(const Primitive& other) const override {
+    const auto& rhs = static_cast<const PresenceBitmapMark&>(other);
+    return token_id_ == rhs.token_id_;
+  }
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    return {inputs[0].shape()};
+  }
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("PresenceBitmapMark requires Metal");
+  }
+  void eval_gpu(const std::vector<array>& inputs,
+                std::vector<array>& outputs) override {
+    if (inputs.size() != 1u || outputs.size() != 1u ||
+        inputs[0].ndim() != 1 || inputs[0].dtype() != uint32) {
+      throw std::invalid_argument(
+          "PresenceBitmapMark expects a 1D uint32 bitmap");
+    }
+    const array& bitmap_in = inputs[0];
+    array& out = outputs[0];
+    auto& s = stream();
+    if (bitmap_in.size() == 0u) {
+      out.set_data(allocator::malloc(0));
+      return;
+    }
+    if (bitmap_in.is_donatable() && bitmap_in.flags().row_contiguous) {
+      out.copy_shared_buffer(bitmap_in);
+    } else {
+      const CopyType ct = (bitmap_in.data_size() == 1u)
+          ? CopyType::Scalar
+          : (bitmap_in.flags().row_contiguous ? CopyType::Vector
+                                              : CopyType::General);
+      copy_gpu(bitmap_in, out, ct, s);
+    }
+    const uint32_t words = static_cast<uint32_t>(out.shape(0));
+    if ((token_id_ >> 5u) >= words) {
+      return;
+    }
+    auto& device = metal::device(s.device);
+    auto& enc = metal::get_command_encoder(s);
+    enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
+        device, "dflash2_rows", "presence_bitmap_set_bit",
+        "presence_bitmap_set_bit"));
+    enc.set_output_array(out, 0);
+    enc.set_bytes(token_id_, 1);
+    enc.set_bytes(words, 2);
+    enc.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
+  }
+
+ private:
+  uint32_t token_id_;
+};
+#endif
 }  // namespace
+
+std::optional<array> metal_sample_ar_impl(
+    const array& logits,
+    const array* presence_bitmap,
+    const array* pending_token,
+    float temperature,
+    int top_k,
+    float top_p,
+    float min_p,
+    float presence_penalty,
+    uint32_t suppressed_token_id,
+    int sampler_mode) {
+#ifdef MLX_NODE_METAL_ENABLED
+  if (sampler_mode != 0) return std::nullopt;
+  if (!std::isfinite(temperature) || temperature <= kGreedyTemperature) {
+    return std::nullopt;
+  }
+  const float inv_temp = 1.0f / temperature;
+  if (!std::isfinite(inv_temp)) return std::nullopt;
+  if ((min_p > 0.0f && !std::isfinite(min_p)) ||
+      !std::isfinite(presence_penalty)) {
+    return std::nullopt;
+  }
+  if (!available_ar()) return std::nullopt;
+  if (logits.ndim() < 1 || !supported_logits_dtype(logits.dtype())) {
+    return std::nullopt;
+  }
+  const int vocab = logits.shape().back();
+  if (vocab < 1 || vocab > kMaximumVocabulary) return std::nullopt;
+  int64_t rows64 = 1;
+  for (size_t d = 0; d + 1 < logits.ndim(); ++d) {
+    const int64_t dim = logits.shape(static_cast<int>(d));
+    if (dim < 1 || dim > int64_t(kMaximumRows) / rows64) {
+      return std::nullopt;
+    }
+    rows64 *= dim;
+  }
+  const int rows = static_cast<int>(rows64);
+  const int effective_top_k = (top_k > 0 && top_k < vocab) ? top_k : 0;
+  if (effective_top_k > int(DFLASH2_ROWS_MAX_TOP_K)) return std::nullopt;
+
+  Dflash2RowsMetalParams params{};
+  params.vocabulary = static_cast<uint32_t>(vocab);
+  params.rows = static_cast<uint32_t>(rows);
+  params.drafted_rows = 0u;
+  params.candidates = 0u;
+  params.top_k = static_cast<uint32_t>(effective_top_k);
+  if (top_p > 0.0f && top_p < 1.0f) {
+    params.filters |= DFLASH2_ROWS_TOP_P;
+    params.top_p_threshold = 1.0f - (top_p - 1e-7f);
+  }
+  if (min_p > 0.0f) {
+    params.filters |= DFLASH2_ROWS_MIN_P;
+    params.min_p = min_p;
+  }
+  if (effective_top_k == 0 &&
+      ((params.filters & DFLASH2_ROWS_TOP_P) != 0u ||
+       ((params.filters & DFLASH2_ROWS_MIN_P) != 0u && min_p > 1.0f))) {
+    params.filters |= DFLASH2_ROWS_HAS_RULES;
+  }
+  params.inverse_temperature = inv_temp;
+  params.suppressed_token =
+      (suppressed_token_id < static_cast<uint32_t>(vocab))
+          ? suppressed_token_id
+          : DFLASH2_ROWS_NO_TOKEN;
+  params.flags = DFLASH2_ROWS_AR_UINT32_OUT;
+
+  const bool penalty_active = presence_penalty != 0.0f;
+  bool bind_presence = false;
+  bool bind_pending = false;
+  if (penalty_active && presence_bitmap != nullptr) {
+    if (presence_bitmap->ndim() != 1 || presence_bitmap->dtype() != uint32 ||
+        presence_bitmap->shape(0) < 0) {
+      return std::nullopt;
+    }
+    if (presence_bitmap->shape(0) > 0) {
+      bind_presence = true;
+      params.flags |= DFLASH2_ROWS_HAS_PRESENCE_BITMAP;
+      params.presence_words = static_cast<uint32_t>(presence_bitmap->shape(0));
+    }
+  }
+  if (penalty_active && pending_token != nullptr) {
+    if (pending_token->size() != 1 ||
+        (pending_token->dtype() != uint32 && pending_token->dtype() != int32)) {
+      return std::nullopt;
+    }
+    bind_pending = true;
+    params.flags |= DFLASH2_ROWS_HAS_PENDING_TOKEN;
+  }
+  if (bind_presence || bind_pending) {
+    params.presence_penalty = presence_penalty;
+  }
+
+  Stream s = to_stream(Device::gpu);
+  array logits_2d =
+      (logits.ndim() == 2) ? logits : reshape(logits, {rows, vocab}, s);
+  array rng_key = random::KeySequence::default_().next(s);
+  std::vector<array> inputs;
+  inputs.reserve(4);
+  inputs.push_back(std::move(logits_2d));
+  inputs.push_back(std::move(rng_key));
+  if (bind_presence) {
+    inputs.push_back(*presence_bitmap);
+  }
+  if (bind_pending) {
+    inputs.push_back(*pending_token);
+  }
+  array drawn(
+      Shape{rows},
+      uint32,
+      std::make_shared<MetalSampleAR>(s, params),
+      std::move(inputs));
+  Shape out_shape(logits.shape().begin(), logits.shape().end() - 1);
+  if (out_shape != drawn.shape()) {
+    drawn = reshape(drawn, out_shape, s);
+  }
+  return drawn;
+#else
+  (void)logits;
+  (void)presence_bitmap;
+  (void)pending_token;
+  (void)temperature;
+  (void)top_k;
+  (void)top_p;
+  (void)min_p;
+  (void)presence_penalty;
+  (void)suppressed_token_id;
+  (void)sampler_mode;
+  return std::nullopt;
+#endif
+}
 }  // namespace mlx::core::dflash2_rows
+
+extern "C" bool mlx_metal_sample_ar_supported() {
+  return mlx::core::dflash2_rows::available_ar();
+}
+
+extern "C" mlx_array* mlx_presence_bitmap_mark(
+    mlx_array* bitmap_handle, uint32_t token_id) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    using namespace mlx::core;
+    if (!bitmap_handle || !dflash2_rows::available_ar()) return nullptr;
+    const auto& bitmap = *reinterpret_cast<array*>(bitmap_handle);
+    if (bitmap.ndim() != 1 || bitmap.dtype() != uint32) return nullptr;
+    Stream s = to_stream(Device::gpu);
+    auto result = array(
+        bitmap.shape(),
+        uint32,
+        std::make_shared<dflash2_rows::PresenceBitmapMark>(s, token_id),
+        {bitmap});
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("mlx_presence_bitmap_mark", e.what());
+    return nullptr;
+  }
+#else
+  (void)bitmap_handle;
+  (void)token_id;
+  return nullptr;
+#endif
+}
+
+extern "C" mlx_array* mlx_metal_sample_with_presence(
+    mlx_array* logits_handle,
+    mlx_array* presence_bitmap_handle,
+    mlx_array* pending_token_handle,
+    float temperature,
+    int top_k,
+    float top_p,
+    float min_p,
+    float presence_penalty,
+    uint32_t suppressed_token_id,
+    int sampler_mode) {
+  try {
+    if (!logits_handle) return nullptr;
+    const auto& logits = *reinterpret_cast<mlx::core::array*>(logits_handle);
+    const auto* bitmap = presence_bitmap_handle
+        ? reinterpret_cast<mlx::core::array*>(presence_bitmap_handle)
+        : nullptr;
+    const auto* pending = pending_token_handle
+        ? reinterpret_cast<mlx::core::array*>(pending_token_handle)
+        : nullptr;
+    auto result = mlx::core::dflash2_rows::metal_sample_ar_impl(
+        logits,
+        bitmap,
+        pending,
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+        presence_penalty,
+        suppressed_token_id,
+        sampler_mode);
+    if (!result.has_value()) return nullptr;
+    return reinterpret_cast<mlx_array*>(
+        new mlx::core::array(std::move(*result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("mlx_metal_sample_with_presence", e.what());
+    return nullptr;
+  }
+}
 
 
 extern "C" bool mlx_dflash2_sampled_rows_supported() {

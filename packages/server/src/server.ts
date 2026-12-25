@@ -317,6 +317,10 @@ export interface ServerConfig {
   hasPromptRewriter?: (name: ImageModelName, task: ImageTask) => boolean;
   /** Loads the prompt rewriter for `(name, task)` into `registry.images`, in the writer slot. */
   resolvePromptRewriter?: (name: ImageModelName, task: ImageTask) => Promise<void>;
+  /** Whether current host memory headroom suffices for a warm diffusion run without evicting prompt rewriters. */
+  hasDiffusionHeadroom?: () => boolean;
+  /** Reclaims resident prompt rewriters (in the writer slot) until warm diffusion headroom recovers. */
+  reclaimDiffusionHeadroom?: (signal?: AbortSignal) => Promise<void>;
   /** Optional direct prompt rewriter hook (primarily for unit tests). */
   rewritePrompt?: (request: ImageRewriteRequest) => Promise<RewritePromptResult>;
   /**
@@ -619,6 +623,10 @@ export async function createServer(config?: ServerConfig): Promise<ServerInstanc
     ...(config?.resolveImageModel !== undefined ? { resolveImageModel: config.resolveImageModel } : {}),
     ...(config?.hasPromptRewriter !== undefined ? { hasPromptRewriter: config.hasPromptRewriter } : {}),
     ...(config?.resolvePromptRewriter !== undefined ? { resolvePromptRewriter: config.resolvePromptRewriter } : {}),
+    ...(config?.hasDiffusionHeadroom !== undefined ? { hasDiffusionHeadroom: config.hasDiffusionHeadroom } : {}),
+    ...(config?.reclaimDiffusionHeadroom !== undefined
+      ? { reclaimDiffusionHeadroom: config.reclaimDiffusionHeadroom }
+      : {}),
     ...(config?.rewritePrompt !== undefined ? { rewritePrompt: config.rewritePrompt } : {}),
     listModels: config?.listModels,
   });

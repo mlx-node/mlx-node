@@ -105,6 +105,12 @@ impl QwenImageProcessor {
         Self { config: cfg }
     }
 
+    /// Patch size configured for this processor (e.g. `16`).
+    #[inline]
+    pub(crate) fn patch_size(&self) -> i32 {
+        self.config.patch_size
+    }
+
     /// Get the resize factor (patch_size * merge_size)
     fn resize_factor(&self) -> i32 {
         self.config.patch_size * self.config.merge_size
@@ -126,13 +132,19 @@ impl QwenImageProcessor {
     /// Process multiple images, reusing already-decoded [`DynamicImage`]s when
     /// present and falling back to decoding raw bytes when `None`.
     ///
-    /// For multi-image batches (`len > 1`) where every item is already decoded
-    /// (`Some(DynamicImage)`) under the caller's own memory budget, `CatmullRom`
-    /// resize and LUT-normalized patch extraction run in parallel on CPU via
+    /// For multi-image batches (`len > 1`), decode, `CatmullRom` resize, and
+    /// LUT-normalized patch extraction run in parallel on CPU via
     /// `std::thread::scope` (capped at `min(len, available_parallelism, 4)`).
-    /// When any item requires raw-byte decoding (`None`, e.g. [`Self::process_many`]),
-    /// items run sequentially so full-resolution decoded images never overlap in
-    /// host RAM. In all cases, extracted patches concatenate into a single
+    /// When items require raw-byte decoding (`None`, e.g. [`Self::process_many`]),
+    /// worker concurrency is further bounded by header-probed peak per-worker
+    /// decode + `imageops::resize` RAM (`src_w * src_h * max_bpp` plus, when
+    /// resized, `src_w * dst_h * 16` for `vertical_sample`'s `Rgba32FImage`
+    /// intermediate and `dst_w * dst_h * max_bpp` for the resized output; `4 Bpp`
+    /// for 8-bit/JPEG/GIF/WebP and 16-bit grayscale/gray-alpha PNGs, `8 Bpp` for
+    /// 16-bit RGB/RGBA PNGs; `<= 128 MiB` concurrent RAM) so typical edit batches
+    /// (e.g. 1024²) fan out across up to 4 cores while large / 16-bit images and
+    /// unreadable headers stay within budget or fall back cleanly to sequential
+    /// execution. In all cases, extracted patches concatenate into a single
     /// `MxArray::from_float32` + `MxArray::from_int32` with CPU `grids_thw_raw`.
     /// Single-image batches run inline with zero thread spawn overhead.
     #[cfg(not(feature = "test-hooks"))]
@@ -167,18 +179,28 @@ impl QwenImageProcessor {
         }
 
         let num_images = items.len();
-        // Only fan out across worker threads when the caller has already decoded
-        // every image under its own memory budget so un-decoded full-resolution
-        // images never overlap in host RAM.
+        let hw_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(MAX_PARALLEL_DECODE_WORKERS)
+            .min(num_images);
+
+        // Pre-decoded batches already live in host RAM under the caller's own
+        // memory budget. For raw-byte decode batches (`decoded = None`, e.g.
+        // `process_many`), cap concurrent decode workers using fast header
+        // dimension/bit-depth probes plus planned resize workspace (`Rgba32FImage`
+        // vertical intermediate + resized output when dimensions change) so peak
+        // simultaneous worker RAM stays bounded within 128 MiB.
         let all_predecoded = items.iter().all(|(_, decoded)| decoded.is_some());
         let max_workers = if all_predecoded {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(4)
-                .min(num_images)
+            hw_workers
         } else {
-            1
+            self.parallel_raw_decode_workers(
+                items
+                    .iter()
+                    .filter_map(|(raw, decoded)| decoded.is_none().then_some(*raw)),
+                hw_workers,
+            )
         };
 
         if max_workers <= 1 {
@@ -323,11 +345,17 @@ impl QwenImageProcessor {
             other => {
                 let (orig_width, orig_height) = other.dimensions();
                 let geometry = self.plan_geometry(orig_width, orig_height)?;
-                let resized = other.resize_exact(
-                    geometry.resized_width as u32,
-                    geometry.resized_height as u32,
-                    FilterType::CatmullRom,
-                );
+                let resized = if orig_width == geometry.resized_width as u32
+                    && orig_height == geometry.resized_height as u32
+                {
+                    other
+                } else {
+                    other.resize_exact(
+                        geometry.resized_width as u32,
+                        geometry.resized_height as u32,
+                        FilterType::CatmullRom,
+                    )
+                };
                 let rgb_img: RgbImage = resized.into_rgb8();
                 extract_image_patches_raw(&rgb_img, &self.config)
             }
@@ -484,6 +512,11 @@ impl QwenImageProcessor {
     ) -> Result<(Vec<f32>, [i32; 3], usize)> {
         let (orig_width, orig_height) = img.dimensions();
         let geometry = self.plan_geometry(orig_width, orig_height)?;
+        if orig_width == geometry.resized_width as u32
+            && orig_height == geometry.resized_height as u32
+        {
+            return extract_image_patches_raw(img, &self.config);
+        }
         let rgb_img = image::imageops::resize(
             img,
             geometry.resized_width as u32,
@@ -496,6 +529,11 @@ impl QwenImageProcessor {
     fn process_rgb_image_impl(&self, img: &RgbImage) -> Result<ProcessedImage> {
         let (orig_width, orig_height) = img.dimensions();
         let geometry = self.plan_geometry(orig_width, orig_height)?;
+        if orig_width == geometry.resized_width as u32
+            && orig_height == geometry.resized_height as u32
+        {
+            return self.process_resized_rgb(img, geometry);
+        }
         let rgb_img = image::imageops::resize(
             img,
             geometry.resized_width as u32,
@@ -546,6 +584,67 @@ impl QwenImageProcessor {
     ) -> Result<ProcessedImage> {
         extract_image_patches(rgb_img, &self.config)
     }
+    fn parallel_raw_decode_workers<'a>(
+        &self,
+        raw_images: impl IntoIterator<Item = &'a [u8]>,
+        hw_workers: usize,
+    ) -> usize {
+        if hw_workers <= 1 {
+            return 1;
+        }
+        let mut max_worker_bytes: u64 = 0;
+        for raw in raw_images {
+            let Ok((w, h, max_bpp)) = super::prompt::probe_header_dimensions_and_max_bpp(raw)
+            else {
+                return 1;
+            };
+            let Ok(geometry) = self.plan_geometry(w, h) else {
+                return 1;
+            };
+            let src_w = u64::from(w);
+            let src_h = u64::from(h);
+            let dst_w = geometry.resized_width as u64;
+            let dst_h = geometry.resized_height as u64;
+            let decoded_bytes = src_w.saturating_mul(src_h).saturating_mul(max_bpp);
+            // `image::imageops::resize` allocates `vertical_sample`'s
+            // `Rgba32FImage` (`src_w * dst_h * 16` B) while the decoded source
+            // image is live, then allocates the resized `dst_w * dst_h * max_bpp`
+            // output while both source and `Rgba32FImage` are still live. Both
+            // `process_rgb_image_raw` and `process_dynamic_image_raw` skip resize
+            // when source and target dimensions match.
+            let resize_bytes = if src_w == dst_w && src_h == dst_h {
+                0
+            } else {
+                let vertical_sample_bytes = src_w.saturating_mul(dst_h).saturating_mul(16);
+                let resized_bytes = dst_w.saturating_mul(dst_h).saturating_mul(max_bpp);
+                vertical_sample_bytes.saturating_add(resized_bytes)
+            };
+            let worker_bytes = decoded_bytes.saturating_add(resize_bytes);
+            max_worker_bytes = max_worker_bytes.max(worker_bytes);
+        }
+        if max_worker_bytes == 0 {
+            return 1;
+        }
+        let mem_capped_workers = usize::try_from(PARALLEL_DECODE_MAX_BYTES / max_worker_bytes)
+            .unwrap_or(MAX_PARALLEL_DECODE_WORKERS)
+            .max(1);
+        hw_workers.min(mem_capped_workers)
+    }
+}
+
+const PARALLEL_DECODE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_PARALLEL_DECODE_WORKERS: usize = 4;
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn parallel_raw_decode_workers_for_test(
+    processor: &QwenImageProcessor,
+    images: &[&[u8]],
+) -> usize {
+    processor.parallel_raw_decode_workers(
+        images.iter().copied(),
+        MAX_PARALLEL_DECODE_WORKERS.min(images.len()),
+    )
 }
 
 fn build_processed_images_from_raw(

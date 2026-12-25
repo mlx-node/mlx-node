@@ -131,6 +131,21 @@ impl DType {
             DType::Uint8 | DType::Int8 => 1,
         }
     }
+
+    /// MLX floating-point type promotion (`result_type(a, b)` for floating dtypes).
+    /// Returns `None` if either dtype is non-floating.
+    pub(crate) fn promote_float(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (DType::Float32, DType::Float32 | DType::BFloat16 | DType::Float16)
+            | (DType::BFloat16 | DType::Float16, DType::Float32) => Some(DType::Float32),
+            (DType::BFloat16, DType::BFloat16) => Some(DType::BFloat16),
+            (DType::Float16, DType::Float16) => Some(DType::Float16),
+            (DType::BFloat16, DType::Float16) | (DType::Float16, DType::BFloat16) => {
+                Some(DType::Float32)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl TryFrom<i32> for DType {

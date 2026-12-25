@@ -73,6 +73,10 @@ export interface ImageServiceOptions {
   hasPromptRewriter?: (name: ImageModelName, task: ImageTask) => boolean;
   /** Loads the prompt rewriter for `(name, task)` into `registry.images`, in the writer slot. */
   resolvePromptRewriter?: (name: ImageModelName, task: ImageTask) => Promise<void>;
+  /** Whether current host memory headroom suffices for a warm diffusion run without evicting prompt rewriters. */
+  hasDiffusionHeadroom?: () => boolean;
+  /** Reclaims resident prompt rewriters (in the writer slot) until warm diffusion headroom recovers. */
+  reclaimDiffusionHeadroom?: (signal?: AbortSignal) => Promise<void>;
   /** Optional direct prompt rewriter hook (primarily for unit tests or custom integrations). */
   rewritePrompt?: (request: ImageRewriteRequest) => Promise<RewritePromptResult>;
   listModels?: () => PublicModelEntry[];
@@ -286,12 +290,12 @@ export class ImageService {
     const unloaded: string[] = [];
     if (registry.images.resident !== null || registry.images.promptRewriter !== null || this.loads > 0)
       await coordinator.withWeightRelease(async () => {
-        const name = registry.images.resident?.name;
-        const rewriter = registry.images.promptRewriter;
-        if (name === undefined && rewriter === null) return;
+        const names = new Set<string>();
+        if (registry.images.resident !== null) names.add(registry.images.resident.name);
+        for (const rewriter of registry.images.promptRewriters) names.add(rewriter.model);
+        if (names.size === 0) return;
         await registry.images.disposeAll();
-        if (name !== undefined) unloaded.push(name);
-        else if (rewriter !== null) unloaded.push(rewriter.model);
+        unloaded.push(...names);
       });
     this.json(res, { unloaded });
   }
@@ -444,37 +448,45 @@ export class ImageService {
     }
     let disposeAfterRewrite = false;
     try {
-      for (let loads = 0; ; loads += 1) {
-        if (resolvePromptRewriter !== undefined) {
-          if (loads === MAX_LOADS_PER_RUN)
-            throw new ImageError('model_unavailable', 'Another model took the memory. Try again.', 503);
-          try {
-            await coordinator.withModelLoad(
-              async () => {
-                this.loads += 1;
-                try {
-                  await resolvePromptRewriter(name, task);
-                } finally {
-                  this.loads -= 1;
-                }
-              },
-              `${name} prompt rewriter`,
-              signal,
-            );
-          } catch (error) {
-            signal.throwIfAborted();
-            if (error instanceof ImageError || isGpuOutOfMemory(error)) throw error;
-            throw new ImageError('model_load_failed', textOf(error), 500);
+      for (let loads = 0; ;) {
+        if (!registry.images.holdsWarmPromptRewriter(name, task)) {
+          if (resolvePromptRewriter === undefined) {
+            if (!registry.images.holdsPromptRewriter(name, task)) {
+              throw new ImageError('model_unavailable', 'Another model took the memory. Try again.', 503);
+            }
+          } else {
+            if (loads === MAX_LOADS_PER_RUN) {
+              throw new ImageError('model_unavailable', 'Another model took the memory. Try again.', 503);
+            }
+            loads += 1;
+            try {
+              await coordinator.withModelLoad(
+                async () => {
+                  this.loads += 1;
+                  try {
+                    await resolvePromptRewriter(name, task);
+                  } finally {
+                    this.loads -= 1;
+                  }
+                },
+                `${name} prompt rewriter`,
+                signal,
+              );
+            } catch (error) {
+              signal.throwIfAborted();
+              if (error instanceof ImageError || isGpuOutOfMemory(error)) throw error;
+              throw new ImageError('model_load_failed', textOf(error), 500);
+            }
           }
-        } else if (!registry.images.holdsPromptRewriter(name, task)) {
-          throw new ImageError('model_unavailable', 'Another model took the memory. Try again.', 503);
         }
         try {
           const outcome = await coordinator.withInference(async () => {
             signal.throwIfAborted();
             const resident = registry.images.getPromptRewriter(task);
             if (resident === null || resident.model !== name) return undefined;
+            if (resident.coResident && resident.isFresh !== undefined && !resident.isFresh()) return undefined;
             disposeAfterRewrite = !resident.coResident;
+            registry.images.touchPromptRewriter(task);
             return await resident.rewriter.rewrite({
               prompt: request.prompt,
               ...(task === 'edit' ? { images: request.images } : {}),
@@ -485,6 +497,9 @@ export class ImageService {
             signal.throwIfAborted();
             return outcome;
           }
+          if (resolvePromptRewriter === undefined) {
+            throw new ImageError('model_unavailable', 'Another model took the memory. Try again.', 503);
+          }
         } catch (error) {
           if (!signal.aborted && isGpuOutOfMemory(error))
             await coordinator.withWeightRelease(() => registry.images.disposeAll());
@@ -492,16 +507,14 @@ export class ImageService {
         }
       }
     } finally {
-      const resident = registry.images.promptRewriter;
-      if (
-        resident !== null &&
-        !resident.coResident &&
-        (disposeAfterRewrite || (resident.model === name && resident.task === task))
-      ) {
-        await coordinator.withModelLoad(
-          () => registry.images.disposePromptRewriter(),
-          `${name} prompt rewriter unload`,
-        );
+      const resident = registry.images.getPromptRewriter(task);
+      if (resident !== null && !resident.coResident && (disposeAfterRewrite || resident.model === name)) {
+        await coordinator.withWeightRelease(async () => {
+          const current = registry.images.getPromptRewriter(task);
+          if (current !== null && !current.coResident && (disposeAfterRewrite || current.model === name)) {
+            await registry.images.disposePromptRewriter(task);
+          }
+        });
       }
     }
   }
@@ -515,7 +528,7 @@ export class ImageService {
     signal: AbortSignal,
     progress: Progress,
   ): Promise<Finished> {
-    const { registry, coordinator, resolveImageModel } = this.deps;
+    const { registry, coordinator, resolveImageModel, hasDiffusionHeadroom, reclaimDiffusionHeadroom } = this.deps;
     const { speed } = request;
     if (place.waits) progress.status('waiting');
     await place.turn(signal);
@@ -581,6 +594,27 @@ export class ImageService {
           error,
         );
       }
+    }
+
+    if (
+      hasDiffusionHeadroom !== undefined &&
+      registry.images.holds(name, speed, task) &&
+      registry.images.promptRewriters.length > 0 &&
+      !hasDiffusionHeadroom()
+    ) {
+      signal.throwIfAborted();
+      await coordinator.withWeightRelease(async () => {
+        if (signal.aborted || !registry.images.holds(name, speed, task)) return;
+        if (reclaimDiffusionHeadroom !== undefined) {
+          await reclaimDiffusionHeadroom(signal);
+          return;
+        }
+        while (!signal.aborted && registry.images.promptRewriters.length > 0 && !hasDiffusionHeadroom()) {
+          const oldest = registry.images.promptRewriters[0]!;
+          await registry.images.disposePromptRewriter(oldest.task);
+        }
+      });
+      signal.throwIfAborted();
     }
 
     const started = performance.now();

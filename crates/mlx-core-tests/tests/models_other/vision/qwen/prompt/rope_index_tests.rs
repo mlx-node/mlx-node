@@ -399,3 +399,65 @@ fn compute_rope_index_cpu_rejects_invalid_and_overflow_inputs() {
         .expect_err("expected per-run length mismatch");
     assert!(err.reason.contains("Image run 0"), "got: {}", err.reason);
 }
+
+#[test]
+fn merge_input_ids_with_image_features_handles_single_and_multi_batch_without_sync() {
+    use mlx_core::vision::qwen::prompt::merge_input_ids_with_image_features;
+
+    let _g = mlx_lock().lock().unwrap();
+
+    // Multi-batch `[B=3, T=5]` with mixed counts:
+    // row 0: 2 image tokens at indices 1, 2
+    // row 1: 0 image tokens (all text)
+    // row 2: 3 image tokens at indices 0, 3, 4
+    let ids_flat: Vec<i32> = vec![
+        TEXT_A, IMG, IMG, TEXT_B, TEXT_A, // row 0 (2 img)
+        TEXT_A, TEXT_B, TEXT_A, TEXT_B, TEXT_A, // row 1 (0 img)
+        IMG, TEXT_A, TEXT_B, IMG, IMG, // row 2 (3 img)
+    ];
+    let hidden = 4i64;
+    let embeds_flat: Vec<f32> = (0..(3 * 5 * hidden as usize))
+        .map(|i| 100.0 + i as f32)
+        .collect();
+    let feats_flat: Vec<f32> = (0..(5 * hidden as usize))
+        .map(|i| -1.0 - i as f32)
+        .collect();
+
+    let input_ids = MxArray::from_int32(&ids_flat, &[3, 5]).unwrap();
+    let inputs_embeds = MxArray::from_float32(&embeds_flat, &[3, 5, hidden]).unwrap();
+    let image_features = MxArray::from_float32(&feats_flat, &[5, hidden]).unwrap();
+
+    let merged =
+        merge_input_ids_with_image_features(IMG, &image_features, &inputs_embeds, &input_ids)
+            .unwrap();
+    merged.eval();
+    assert_eq!(merged.shape().unwrap().as_ref(), &[3, 5, hidden]);
+
+    let got = merged.to_float32().unwrap().to_vec();
+    let mut expected = embeds_flat.clone();
+    let mut feat_idx = 0usize;
+    for (tok_idx, &tok) in ids_flat.iter().enumerate() {
+        if tok == IMG {
+            let dst = tok_idx * hidden as usize;
+            let src = feat_idx * hidden as usize;
+            expected[dst..dst + hidden as usize]
+                .copy_from_slice(&feats_flat[src..src + hidden as usize]);
+            feat_idx += 1;
+        }
+    }
+    assert_eq!(feat_idx, 5);
+    assert_eq!(got, expected);
+
+    // Empty image_features passthrough (0 image tokens).
+    let text_only_ids = MxArray::from_int32(&[TEXT_A, TEXT_B, TEXT_A, TEXT_B], &[1, 4]).unwrap();
+    let text_embeds = MxArray::from_float32(&[1.0; 16], &[1, 4, hidden]).unwrap();
+    let empty_feats = MxArray::zeros(&[0, hidden], None).unwrap();
+    let passthrough =
+        merge_input_ids_with_image_features(IMG, &empty_feats, &text_embeds, &text_only_ids)
+            .unwrap();
+    passthrough.eval();
+    assert_eq!(
+        passthrough.to_float32().unwrap().as_ref(),
+        text_embeds.to_float32().unwrap().as_ref()
+    );
+}

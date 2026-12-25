@@ -6,6 +6,7 @@
  * canvas dimension resolution from `wh_ratio` / `ratio_follow`.
  */
 import { readFileSync, statSync } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 import { PROMPT_REWRITE_SYSTEM_PROMPT_EDIT, PROMPT_REWRITE_SYSTEM_PROMPT_T2I } from './prompt-rewrite-prompts.js';
@@ -87,6 +88,35 @@ export function resolvePromptRewriteSystemPrompt(task: PromptRewriteTask, modelP
     try {
       if (statSync(candidate).isFile()) {
         const content = readFileSync(candidate, 'utf8').trim();
+        if (content.length > 0) return content;
+      }
+    } catch {
+      // Fall back to the embedded official prompt.
+    }
+  }
+  return PROMPT_REWRITE_SYSTEM_PROMPTS[task];
+}
+
+/**
+ * Async variant of {@link resolvePromptRewriteSystemPrompt}: prefers a non-empty
+ * `system_prompt.txt` shipped inside `modelPath` (when a directory) or beside `modelPath`
+ * (when a file), falling back to the embedded official prompt without blocking the event loop.
+ */
+export async function resolvePromptRewriteSystemPromptAsync(
+  task: PromptRewriteTask,
+  modelPath?: string,
+): Promise<string> {
+  if (modelPath) {
+    let dir: string;
+    try {
+      dir = (await stat(modelPath)).isDirectory() ? modelPath : dirname(modelPath);
+    } catch {
+      dir = dirname(modelPath);
+    }
+    const candidate = join(dir, 'system_prompt.txt');
+    try {
+      if ((await stat(candidate)).isFile()) {
+        const content = (await readFile(candidate, 'utf8')).trim();
         if (content.length > 0) return content;
       }
     } catch {

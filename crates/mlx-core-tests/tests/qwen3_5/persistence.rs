@@ -4712,7 +4712,9 @@ mod tests {
         insert_q8_sym128(&mut params, "layers.0.mlp.gate_proj", 64, 64);
         insert_q8_sym128(&mut params, "layers.0.mlp.up_proj", 64, 64);
         insert_q8_sym128(&mut params, "layers.0.mlp.down_proj", 64, 64);
-        // Layer 1 (FullAttn): Q8_0 `o_proj` (direct) + `k_proj`/`v_proj` (merged `kv_proj`).
+        // Layer 1 (FullAttn): Q8_0 `q_proj` (QGateBlock) + `o_proj` (direct) +
+        // `k_proj`/`v_proj` (merged `kv_proj`).
+        insert_q8_sym128(&mut params, "layers.1.self_attn.q_proj", 128, 64);
         insert_q8_sym128(&mut params, "layers.1.self_attn.k_proj", 64, 64);
         insert_q8_sym128(&mut params, "layers.1.self_attn.v_proj", 64, 64);
         insert_q8_sym128(&mut params, "layers.1.self_attn.o_proj", 64, 64);
@@ -4729,6 +4731,7 @@ mod tests {
             ("layers.0.mlp.gate_proj".to_string(), q8_plq),
             ("layers.0.mlp.up_proj".to_string(), q8_plq),
             ("layers.0.mlp.down_proj".to_string(), q8_plq),
+            ("layers.1.self_attn.q_proj".to_string(), q8_plq),
             ("layers.1.self_attn.k_proj".to_string(), q8_plq),
             ("layers.1.self_attn.v_proj".to_string(), q8_plq),
             ("layers.1.self_attn.o_proj".to_string(), q8_plq),
@@ -4741,6 +4744,7 @@ mod tests {
                 ("layers.0.mlp.gate_proj".to_string(), Some(128)),
                 ("layers.0.mlp.up_proj".to_string(), Some(128)),
                 ("layers.0.mlp.down_proj".to_string(), Some(128)),
+                ("layers.1.self_attn.q_proj".to_string(), Some(128)),
                 ("layers.1.self_attn.k_proj".to_string(), Some(128)),
                 ("layers.1.self_attn.v_proj".to_string(), Some(128)),
                 ("layers.1.self_attn.o_proj".to_string(), Some(128)),
@@ -4769,12 +4773,12 @@ mod tests {
             err.reason
         );
 
-        // 1. Layer 0 GDN `in_proj_ba` (N=96) routes cleanly through Metal NAX BF16-I/O
-        //    Q8_0 prefill on M=32 without FP32 promotion.
+        // 1. Layer 0 GDN `in_proj_ba` (N=96) routes cleanly through Metal BF16-I/O
+        //    Q8_0 matmul on M=32 (both NAX and non-NAX) without FP32 promotion.
         let AttentionType::Linear(gdn) = &inner.layers[0].attn else {
             panic!("layer 0 must be GDN");
         };
-        if unsafe { mlx_sys::mlx_metal_is_available() && mlx_sys::mlx_metal_is_nax_available() } {
+        if unsafe { mlx_sys::mlx_metal_is_available() && mlx_sys::mlx_default_device() == 1 } {
             let x = MxArray::ones(&[1, 32, 64], Some(DType::BFloat16)).unwrap();
             let before = METAL_SYM_Q8_PREFILL_CALLS.load(Ordering::Relaxed);
             let y = gdn.forward(&x, None, None, true).unwrap();
@@ -4783,40 +4787,655 @@ mod tests {
             assert_eq!(y.shape().unwrap().as_ref(), [1, 32, 64]);
             assert!(
                 after > before,
-                "GDN in_proj_ba (N=96) must hit Metal NAX BF16-I/O symmetric Q8_0 prefill"
+                "GDN in_proj_ba (N=96) must hit Metal BF16-I/O symmetric Q8_0 matmul"
             );
         }
 
-        // 2. Merged Q8_0 `gate_proj`/`up_proj` keep Float32 sidecars for M=1..=8 AND retain
-        //    native Float16 prefill scales across `concat_rows` + `slice_rows`.
+        // 2. Merged Q8_0 `gate_proj`/`up_proj` compact on Metal to bias-free Float16
+        //    scales (`symmetric_q8 == true`) across `concat_rows` + `slice_rows`.
         let MLPType::Dense(MLPVariant::Quantized {
             gate_proj,
             up_proj,
+            down_proj,
             gate_up,
-            ..
         }) = &inner.layers[0].mlp
         else {
             panic!("layer 0 MLP must be quantized");
         };
         let merged = &gate_up.as_ref().expect("Q8_0 gate|up must merge").0;
-        for ql in [gate_proj, up_proj, merged] {
-            assert_eq!(ql.get_scales().dtype().unwrap(), DType::Float32);
-            assert_eq!(ql.get_biases().unwrap().dtype().unwrap(), DType::Float32);
+        let metal_compacts = !mlx_core::accelerator::cuda_ops_available()
+            && mlx_core::accelerator::metal_ops_available();
+        for ql in [gate_proj, up_proj, down_proj, merged] {
             assert!(ql.is_q8_symmetric_128());
-            assert!(ql.has_q8_scales_f16());
+            if metal_compacts {
+                assert!(ql.is_symmetric_q8());
+                assert_eq!(ql.get_scales().dtype().unwrap(), DType::Float16);
+                assert!(ql.get_biases().is_none());
+                assert!(!ql.has_q8_scales_f16());
+            } else {
+                assert_eq!(ql.get_scales().dtype().unwrap(), DType::Float32);
+                assert_eq!(ql.get_biases().unwrap().dtype().unwrap(), DType::Float32);
+                assert!(ql.has_q8_scales_f16());
+            }
         }
 
-        // 3. FullAttn `o_proj` and merged `kv_proj`.
+        // 3. FullAttn `q_proj` (QGateBlock), `o_proj`, and merged `kv_proj`.
         let AttentionType::Full(attn) = &inner.layers[1].attn else {
             panic!("layer 1 must be full attention");
         };
+        assert!(
+            attn.has_q_gate_block_layout(),
+            "compacted symmetric Q8_0 q_proj must still finalize QGateBlock"
+        );
         assert!(attn.has_merged_kv_proj());
+        let LinearProj::Quantized(q_ql) = &attn.q_proj else {
+            panic!("layer 1 q_proj must be quantized");
+        };
         let LinearProj::Quantized(o_ql) = attn.o_proj() else {
             panic!("layer 1 o_proj must be quantized");
         };
-        assert_eq!(o_ql.get_scales().dtype().unwrap(), DType::Float32);
-        assert!(o_ql.is_q8_symmetric_128());
-        assert!(o_ql.has_q8_scales_f16());
+        for ql in [q_ql, o_ql] {
+            assert!(ql.is_q8_symmetric_128());
+            if metal_compacts {
+                assert!(ql.is_symmetric_q8());
+                assert_eq!(ql.get_scales().dtype().unwrap(), DType::Float16);
+                assert!(ql.get_biases().is_none());
+                assert!(!ql.has_q8_scales_f16());
+            } else {
+                assert_eq!(ql.get_scales().dtype().unwrap(), DType::Float32);
+                assert!(ql.has_q8_scales_f16());
+            }
+        }
+        if metal_compacts {
+            // Unmerged compacted Q8_0 projections drop `.biases` from `params`
+            // before `materialize_weights` while keeping `.weight` and `.scales`.
+            for retained in [
+                "layers.0.linear_attn.in_proj_ba",
+                "layers.0.mlp.down_proj",
+                "layers.1.self_attn.o_proj",
+            ] {
+                assert!(params.contains_key(&format!("{retained}.weight")));
+                assert!(params.contains_key(&format!("{retained}.scales")));
+                assert!(
+                    !params.contains_key(&format!("{retained}.biases")),
+                    "compacted symmetric Q8_0 '{retained}.biases' must be released from params"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_declared_sym_q8_q_gate_block_and_row_ops_parity() {
+        use mlx_core::models::quantized_linear::{DEFAULT_QUANT_MODE, QuantizedLinear};
+
+        let mut rng: u64 = 0xD1B5_4A32_D192_ED03;
+        let next_u32 = |s: &mut u64| -> u32 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (*s >> 32) as u32
+        };
+        let next_f32 = |s: &mut u64| -> f32 {
+            let u = (next_u32(s) >> 8) as f32 * (1.0 / ((1u32 << 24) as f32));
+            u * 2.0 - 1.0
+        };
+        let make_pair = |n: i64, k: i64, s: &mut u64| -> (QuantizedLinear, QuantizedLinear) {
+            let w_data: Vec<u32> = (0..(n * (k / 4)) as usize).map(|_| next_u32(s)).collect();
+            let s_data: Vec<f32> = (0..(n * (k / 32)) as usize)
+                .map(|_| 0.004 + next_f32(s).abs() * 0.02)
+                .collect();
+            let weight = MxArray::from_uint32(&w_data, &[n, k / 4]).unwrap();
+            let scales = MxArray::from_float32(&s_data, &[n, k / 32])
+                .unwrap()
+                .astype(DType::Float16)
+                .unwrap();
+            let biases = scales
+                .mul_scalar(-128.0)
+                .unwrap()
+                .astype(DType::Float16)
+                .unwrap();
+            let mut uncompacted = QuantizedLinear::new(
+                weight.clone(),
+                scales.clone(),
+                Some(biases.clone()),
+                None,
+                32,
+                8,
+                DEFAULT_QUANT_MODE.to_string(),
+            );
+            uncompacted
+                .promote_affine_sidecars_to_f32(DType::BFloat16)
+                .unwrap();
+
+            let mut compacted = QuantizedLinear::new(
+                weight,
+                scales,
+                Some(biases),
+                None,
+                32,
+                8,
+                DEFAULT_QUANT_MODE.to_string(),
+            );
+            assert!(
+                !compacted.compact_declared_symmetric_q8_f16().unwrap(),
+                "must refuse compaction when q8_symmetric_128 is false"
+            );
+            assert!(compacted.get_biases().is_some());
+            compacted = compacted.with_q8_symmetric_128(true);
+            assert!(compacted.compact_declared_symmetric_q8_f16().unwrap());
+            assert!(compacted.compact_declared_symmetric_q8_f16().unwrap());
+            assert!(compacted.is_symmetric_q8());
+            assert!(compacted.is_q8_symmetric_128());
+            assert!(compacted.get_biases().is_none());
+            assert_eq!(compacted.get_scales().dtype().unwrap(), DType::Float16);
+
+            (compacted, uncompacted)
+        };
+
+        let assert_close_nrmse = |got: &MxArray, want: &MxArray, tol: f64, ctx: &str| {
+            let a = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+            let e = want.astype(DType::Float32).unwrap().to_float32().unwrap();
+            assert_eq!(a.len(), e.len(), "{ctx}: length mismatch");
+            let mut err_sq = 0.0f64;
+            let mut ref_sq = 0.0f64;
+            for (&av, &ev) in a.iter().zip(e.iter()) {
+                assert!(av.is_finite(), "{ctx}: non-finite output");
+                let d = f64::from(av - ev);
+                err_sq += d * d;
+                ref_sq += f64::from(ev) * f64::from(ev);
+            }
+            let nrmse = (err_sq / ref_sq.max(1e-12)).sqrt();
+            assert!(nrmse <= tol, "{ctx}: nrmse={nrmse:.3e} > {tol:.3e}");
+        };
+
+        // 1. `compact_declared_symmetric_q8_f16` + `finalize_packed_q_gate_block` parity
+        //    vs uncompacted F32-sidecar `QuantizedLinear` at M = 1, 4, 8, 16, 64.
+        let (mut qg_comp, mut qg_ref) = make_pair(128, 256, &mut rng);
+        assert!(qg_comp.finalize_packed_q_gate_block(2, 32).unwrap());
+        assert!(qg_ref.finalize_packed_q_gate_block(2, 32).unwrap());
+        assert!(qg_comp.has_q_gate_block_layout());
+        assert!(qg_comp.is_symmetric_q8());
+        assert!(qg_comp.get_biases().is_none());
+
+        for m in [1i64, 4, 8, 16, 64] {
+            let x_vals: Vec<f32> = (0..(m * 256) as usize)
+                .map(|_| next_f32(&mut rng) * 0.4)
+                .collect();
+            let x = MxArray::from_float32(&x_vals, &[1, m, 256])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+
+            let y_comp = qg_comp.forward(&x).unwrap();
+            let y_ref = qg_ref.forward(&x).unwrap();
+            assert_eq!(y_comp.dtype().unwrap(), DType::BFloat16);
+            assert_eq!(y_comp.shape().unwrap().as_ref(), [1, m, 128]);
+            assert_close_nrmse(&y_comp, &y_ref, 3.5e-3, &format!("q_gate forward M={m}"));
+
+            let y_comp_f32 = qg_comp.forward_keep_f32(&x).unwrap();
+            let y_ref_f32 = qg_ref.forward_keep_f32(&x).unwrap();
+            assert_eq!(y_comp_f32.dtype().unwrap(), DType::Float32);
+            assert_eq!(y_comp_f32.shape().unwrap().as_ref(), [1, m, 128]);
+            assert_close_nrmse(
+                &y_comp_f32,
+                &y_ref_f32,
+                1.5e-3,
+                &format!("q_gate forward_keep_f32 M={m}"),
+            );
+        }
+
+        // `try_compact_symmetric_q8_f16` also admits an already-QGateBlock projection.
+        let w_data: Vec<u32> = (0..(128 * 64)).map(|_| next_u32(&mut rng)).collect();
+        let s_data: Vec<f32> = (0..(128 * 8))
+            .map(|_| 0.005 + next_f32(&mut rng).abs() * 0.02)
+            .collect();
+        let weight = MxArray::from_uint32(&w_data, &[128, 64]).unwrap();
+        let scales = MxArray::from_float32(&s_data, &[128, 8])
+            .unwrap()
+            .astype(DType::Float16)
+            .unwrap();
+        let biases = scales
+            .mul_scalar(-128.0)
+            .unwrap()
+            .astype(DType::Float16)
+            .unwrap();
+        let mut qg_then_compact = QuantizedLinear::new(
+            weight,
+            scales,
+            Some(biases),
+            None,
+            32,
+            8,
+            DEFAULT_QUANT_MODE.to_string(),
+        );
+        assert!(qg_then_compact.finalize_packed_q_gate_block(2, 32).unwrap());
+        assert!(qg_then_compact.try_compact_symmetric_q8_f16().unwrap());
+        assert!(qg_then_compact.is_symmetric_q8());
+        assert!(qg_then_compact.get_biases().is_none());
+
+        // `set_scales` clears both `symmetric_q8` and `q8_symmetric_128`.
+        qg_then_compact.set_scales(qg_then_compact.get_scales().clone());
+        assert!(!qg_then_compact.is_symmetric_q8());
+        assert!(!qg_then_compact.is_q8_symmetric_128());
+
+        // 2. `concat_rows_slice` + `slice_rows` + `take_dequantized_rows` + `dequantized_weight`
+        //    on compacted `symmetric_q8`.
+        let (a_comp, a_ref) = make_pair(32, 128, &mut rng);
+        let (b_comp, b_ref) = make_pair(64, 128, &mut rng);
+        let (c_comp, c_ref) = make_pair(32, 128, &mut rng);
+        let mut pending_comp = Vec::new();
+        let merged_comp =
+            QuantizedLinear::concat_rows_slice(&[&a_comp, &b_comp, &c_comp], &mut pending_comp)
+                .unwrap()
+                .expect("compacted sym Q8_0 layers must merge");
+        let refs: Vec<&MxArray> = pending_comp.iter().collect();
+        MxArray::eval_arrays(&refs).unwrap();
+        assert!(merged_comp.is_symmetric_q8());
+        assert!(merged_comp.is_q8_symmetric_128());
+        assert!(merged_comp.get_biases().is_none());
+        assert_eq!(merged_comp.get_scales().dtype().unwrap(), DType::Float16);
+
+        let mut pending_ref = Vec::new();
+        let merged_ref =
+            QuantizedLinear::concat_rows_slice(&[&a_ref, &b_ref, &c_ref], &mut pending_ref)
+                .unwrap()
+                .expect("reference F32-sidecar layers must merge");
+        let refs_r: Vec<&MxArray> = pending_ref.iter().collect();
+        MxArray::eval_arrays(&refs_r).unwrap();
+
+        let sliced_comp = merged_comp.slice_rows(32, 96).unwrap();
+        assert!(sliced_comp.is_symmetric_q8());
+        assert!(sliced_comp.get_biases().is_none());
+        assert_eq!(sliced_comp.get_scales().dtype().unwrap(), DType::Float16);
+
+        let deq_comp = merged_comp
+            .dequantized_weight()
+            .unwrap()
+            .to_float32()
+            .unwrap();
+        let deq_ref = merged_ref
+            .dequantized_weight()
+            .unwrap()
+            .to_float32()
+            .unwrap();
+        assert_eq!(
+            deq_comp.as_ref(),
+            deq_ref.as_ref(),
+            "dequantized_weight on compacted sym Q8_0 must match F32-sidecar reference bit-for-bit"
+        );
+
+        let row_ids = [0u32, 7, 31, 32, 63, 95, 96, 127];
+        let taken_comp = merged_comp
+            .take_dequantized_rows(&row_ids)
+            .unwrap()
+            .to_float32()
+            .unwrap();
+        let taken_ref = merged_ref
+            .take_dequantized_rows(&row_ids)
+            .unwrap()
+            .to_float32()
+            .unwrap();
+        assert_eq!(
+            taken_comp.as_ref(),
+            taken_ref.as_ref(),
+            "take_dequantized_rows on compacted sym Q8_0 must match reference bit-for-bit"
+        );
+
+        let x8 = MxArray::from_float32(
+            &(0..(8 * 128))
+                .map(|_| next_f32(&mut rng) * 0.4)
+                .collect::<Vec<_>>(),
+            &[1, 8, 128],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let y_slice = sliced_comp.forward(&x8).unwrap();
+        let y_b_ref = b_ref.forward(&x8).unwrap();
+        assert_close_nrmse(&y_slice, &y_b_ref, 3.5e-3, "sliced sym Q8_0 forward M=8");
+
+        // 3. Large-scale F16 fallback guard (`scale = 1024.0` overflows `-128 * scale`
+        //    in Float16 to `-inf`; generic fallback must promote to F32 and stay finite).
+        let big_w = MxArray::from_uint32(&[0x8181_8181u32; 8], &[1, 8]).unwrap();
+        let big_s = MxArray::from_float32(&[1024.0], &[1, 1])
+            .unwrap()
+            .astype(DType::Float16)
+            .unwrap();
+        let mut big_ql = QuantizedLinear::new(
+            big_w,
+            big_s,
+            None,
+            None,
+            32,
+            8,
+            DEFAULT_QUANT_MODE.to_string(),
+        )
+        .with_q8_symmetric_128(true);
+        assert!(big_ql.compact_declared_symmetric_q8_f16().unwrap());
+        let mut x_one = vec![0.0f32; 32];
+        x_one[0] = 1.0;
+        let x_f32 = MxArray::from_float32(&x_one, &[1, 32]).unwrap();
+        let big_out = big_ql.forward(&x_f32).unwrap().to_float32().unwrap();
+        assert!(
+            big_out[0].is_finite() && (big_out[0] - 1024.0).abs() < 1e-2,
+            "large-scale symmetric Q8 fallback must stay finite (expected 1024.0, got {})",
+            big_out[0]
+        );
+    }
+
+    #[test]
+    fn compact_declared_sym_q8_metal_and_cpu_fallback_parity() {
+        use mlx_core::models::quantized_linear::{
+            DEFAULT_QUANT_MODE, METAL_SYM_Q8_PREFILL_CALLS, QuantizedLinear,
+        };
+        use mlx_core::nn::Embedding;
+        use std::sync::atomic::Ordering;
+
+        let check_current_device = |is_cpu_child: bool| {
+            let mut rng: u64 = 0x7A4E_1234_99AB_CDEF;
+            let next_u32 = |s: &mut u64| -> u32 {
+                *s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (*s >> 32) as u32
+            };
+            let next_f32 = |s: &mut u64| -> f32 {
+                let u = (next_u32(s) >> 8) as f32 * (1.0 / ((1u32 << 24) as f32));
+                u * 2.0 - 1.0
+            };
+
+            let (n, k) = (96i64, 128i64);
+            let w_data: Vec<u32> = (0..(n * (k / 4)) as usize)
+                .map(|_| next_u32(&mut rng))
+                .collect();
+            let s_data: Vec<f32> = (0..(n * (k / 32)) as usize)
+                .map(|_| 0.004 + next_f32(&mut rng).abs() * 0.02)
+                .collect();
+            let weight = MxArray::from_uint32(&w_data, &[n, k / 4]).unwrap();
+            let scales = MxArray::from_float32(&s_data, &[n, k / 32])
+                .unwrap()
+                .astype(DType::Float16)
+                .unwrap();
+            let biases = scales
+                .mul_scalar(-128.0)
+                .unwrap()
+                .astype(DType::Float16)
+                .unwrap();
+
+            let mut ql_ref = QuantizedLinear::new(
+                weight.clone(),
+                scales.clone(),
+                Some(biases.clone()),
+                None,
+                32,
+                8,
+                DEFAULT_QUANT_MODE.to_string(),
+            );
+            ql_ref
+                .promote_affine_sidecars_to_f32(DType::BFloat16)
+                .unwrap();
+
+            let mut ql = QuantizedLinear::new(
+                weight.clone(),
+                scales.clone(),
+                Some(biases),
+                None,
+                32,
+                8,
+                DEFAULT_QUANT_MODE.to_string(),
+            )
+            .with_q8_symmetric_128(true);
+            assert!(ql.compact_declared_symmetric_q8_f16().unwrap());
+
+            let mut emb = Embedding::new(n as u32, k as u32).unwrap();
+            emb.load_quantized_packed(&weight, &scales, None, 32, 8, DEFAULT_QUANT_MODE)
+                .unwrap();
+            emb.set_packed_output_dtype(DType::BFloat16);
+
+            let metal_gpu_active = !is_cpu_child
+                && cfg!(target_os = "macos")
+                && unsafe {
+                    mlx_sys::mlx_metal_is_available() && mlx_sys::mlx_default_device() == 1
+                };
+            let metal_max_rows = if unsafe { mlx_sys::mlx_metal_is_nax_available() } {
+                16384i64
+            } else {
+                32i64
+            };
+
+            for m in [1i64, 4, 8, 16, 64] {
+                let x = MxArray::from_float32(
+                    &(0..(m * k) as usize)
+                        .map(|_| next_f32(&mut rng) * 0.4)
+                        .collect::<Vec<_>>(),
+                    &[1, m, k],
+                )
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+
+                let before_bf16 = METAL_SYM_Q8_PREFILL_CALLS.load(Ordering::Relaxed);
+                let got_bf16 = ql.forward(&x).unwrap();
+                let after_bf16 = METAL_SYM_Q8_PREFILL_CALLS.load(Ordering::Relaxed);
+                let ref_bf16 = ql_ref.forward(&x).unwrap();
+
+                let before_f32 = METAL_SYM_Q8_PREFILL_CALLS.load(Ordering::Relaxed);
+                let got_f32 = ql.forward_keep_f32(&x).unwrap();
+                let after_f32 = METAL_SYM_Q8_PREFILL_CALLS.load(Ordering::Relaxed);
+                let ref_f32 = ql_ref.forward_keep_f32(&x).unwrap();
+
+                let got_emb = emb.as_linear(&x).unwrap();
+
+                assert_eq!(got_bf16.dtype().unwrap(), DType::BFloat16);
+                assert_eq!(got_f32.dtype().unwrap(), DType::Float32);
+                assert_eq!(got_emb.dtype().unwrap(), DType::BFloat16);
+
+                if is_cpu_child {
+                    assert_eq!(
+                        after_bf16, before_bf16,
+                        "CPU device must never dispatch Metal Q8_0 kernel (forward M={m})"
+                    );
+                    assert_eq!(
+                        after_f32, before_f32,
+                        "CPU device must never dispatch Metal Q8_0 kernel (forward_keep_f32 M={m})"
+                    );
+                } else if metal_gpu_active && m <= metal_max_rows {
+                    assert!(
+                        after_bf16 > before_bf16,
+                        "Metal GPU must dispatch Q8_0 kernel for forward M={m}"
+                    );
+                    assert!(
+                        after_f32 > before_f32,
+                        "Metal GPU must dispatch Q8_0 kernel for forward_keep_f32 M={m}"
+                    );
+                }
+
+                for (tag, got, want, tol) in [
+                    ("forward", &got_bf16, &ref_bf16, 3.5e-3f64),
+                    ("forward_keep_f32", &got_f32, &ref_f32, 1.5e-3f64),
+                    ("embedding.as_linear", &got_emb, &ref_bf16, 3.5e-3f64),
+                ] {
+                    let a = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+                    let e = want.astype(DType::Float32).unwrap().to_float32().unwrap();
+                    let mut err_sq = 0.0f64;
+                    let mut ref_sq = 0.0f64;
+                    for (&av, &ev) in a.iter().zip(e.iter()) {
+                        assert!(av.is_finite(), "{tag} M={m} cpu={is_cpu_child}: non-finite");
+                        let d = f64::from(av - ev);
+                        err_sq += d * d;
+                        ref_sq += f64::from(ev) * f64::from(ev);
+                    }
+                    let nrmse = (err_sq / ref_sq.max(1e-12)).sqrt();
+                    assert!(
+                        nrmse <= tol,
+                        "{tag} M={m} cpu={is_cpu_child}: nrmse={nrmse:.3e} > {tol:.3e}"
+                    );
+                }
+            }
+        };
+
+        if std::env::var_os("MLX_TEST_SYM_Q8_CPU_CHILD").is_some() {
+            // SAFETY: isolated child process pins MLX default device/stream to CPU.
+            unsafe {
+                mlx_sys::mlx_set_default_device(0);
+                mlx_sys::mlx_set_default_stream(mlx_sys::mlx_default_stream(0));
+            }
+            assert_eq!(unsafe { mlx_sys::mlx_default_device() }, 0);
+            check_current_device(true);
+            return;
+        }
+
+        // Verify on default device (Metal GPU on macOS).
+        check_current_device(false);
+
+        // Also verify CPU default-device fallback in an isolated child process so
+        // sibling parallel tests never observe a mutated global device.
+        let exe = std::env::current_exe().expect("locate test binary");
+        let output = std::process::Command::new(exe)
+            .env("MLX_TEST_SYM_Q8_CPU_CHILD", "1")
+            .args([
+                "--exact",
+                "persistence::tests::compact_declared_sym_q8_metal_and_cpu_fallback_parity",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn CPU fallback child test");
+        assert!(
+            output.status.success(),
+            "CPU child test failed (status={:?})\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn apply_weights_compacts_metal_sym_q8_and_accounts_released_biases() {
+        let cfg = Qwen3_5Config {
+            vocab_size: 32,
+            hidden_size: 64,
+            num_layers: 2,
+            num_heads: 2,
+            num_kv_heads: 2,
+            intermediate_size: 64,
+            rms_norm_eps: 1e-6,
+            head_dim: 32,
+            tie_word_embeddings: false,
+            attention_bias: false,
+            max_position_embeddings: 128,
+            pad_token_id: 0,
+            eos_token_id: 1,
+            bos_token_id: 0,
+            linear_num_value_heads: 2,
+            linear_num_key_heads: 2,
+            linear_key_head_dim: 32,
+            linear_value_head_dim: 32,
+            linear_conv_kernel_dim: 4,
+            full_attention_interval: 2,
+            partial_rotary_factor: 0.5,
+            rope_theta: 10_000.0,
+            paged_cache_memory_mb: None,
+            paged_block_size: None,
+            n_mtp_layers: 0,
+            qwen35_gguf_gdn_layout: None,
+            kv_format: Some("bf16".to_string()),
+            rope_scaling: None,
+        };
+        let mut inner = Qwen35Inner::new(cfg.clone()).expect("Qwen35Inner::new");
+        let mut params = HashMap::new();
+        params.insert(
+            "embedding.weight".to_string(),
+            MxArray::zeros(&[cfg.vocab_size as i64, 64], Some(DType::BFloat16)).unwrap(),
+        );
+        params.insert(
+            "final_norm.weight".to_string(),
+            MxArray::ones(&[64], Some(DType::BFloat16)).unwrap(),
+        );
+
+        let mut expected_bias_bytes: u64 = 0;
+        let mut insert_q8_sym128 = |prefix: &str, n: i64, k: i64| {
+            let scales = MxArray::ones(&[n, k / 32], Some(DType::Float16)).unwrap();
+            let biases = scales.mul_scalar(-128.0).unwrap();
+            expected_bias_bytes = expected_bias_bytes.saturating_add(biases.nbytes() as u64);
+            params.insert(
+                format!("{prefix}.weight"),
+                MxArray::zeros(&[n, k / 4], Some(DType::Uint32)).unwrap(),
+            );
+            params.insert(format!("{prefix}.scales"), scales);
+            params.insert(format!("{prefix}.biases"), biases);
+        };
+
+        // Untied Q8_0 lm_head
+        insert_q8_sym128("lm_head", 32, 64);
+        // Layer 0 (GDN)
+        insert_q8_sym128("layers.0.linear_attn.in_proj_qkvz", 256, 64);
+        insert_q8_sym128("layers.0.linear_attn.in_proj_ba", 4, 64);
+        insert_q8_sym128("layers.0.linear_attn.out_proj", 64, 64);
+        insert_q8_sym128("layers.0.mlp.gate_proj", 64, 64);
+        insert_q8_sym128("layers.0.mlp.up_proj", 64, 64);
+        insert_q8_sym128("layers.0.mlp.down_proj", 64, 64);
+        // Layer 1 (FullAttn)
+        insert_q8_sym128("layers.1.self_attn.q_proj", 128, 64);
+        insert_q8_sym128("layers.1.self_attn.k_proj", 64, 64);
+        insert_q8_sym128("layers.1.self_attn.v_proj", 64, 64);
+        insert_q8_sym128("layers.1.self_attn.o_proj", 64, 64);
+        insert_q8_sym128("layers.1.mlp.gate_proj", 64, 64);
+        insert_q8_sym128("layers.1.mlp.up_proj", 64, 64);
+        insert_q8_sym128("layers.1.mlp.down_proj", 64, 64);
+
+        let sym_zp = SymmetricZeroPoints {
+            default: Some(128),
+            per_layer: HashMap::new(),
+        };
+        let (_, byte_delta) = apply_weights_inner_with_residency_and_sym_zp(
+            &mut inner,
+            &mut params,
+            &cfg,
+            8,
+            32,
+            Some(PerLayerMode::Affine),
+            &HashMap::new(),
+            &sym_zp,
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .expect("complete 2-layer checkpoint must install cleanly");
+
+        let metal_compacts = !mlx_core::accelerator::cuda_ops_available()
+            && mlx_core::accelerator::metal_ops_available();
+        if metal_compacts {
+            assert_eq!(
+                byte_delta,
+                -(expected_bias_bytes as i64),
+                "byte_delta must subtract every compacted Q8_0 .biases tensor"
+            );
+            assert!(
+                !params.keys().any(|k| k.ends_with(".biases")),
+                "no compacted Q8_0 .biases tensor may remain in params before materialize_weights"
+            );
+            let Some(LinearProj::Quantized(head_ql)) = inner.lm_head.as_ref() else {
+                panic!("lm_head must be quantized");
+            };
+            assert!(head_ql.is_symmetric_q8());
+            assert!(head_ql.get_biases().is_none());
+            assert_eq!(head_ql.get_scales().dtype().unwrap(), DType::Float16);
+
+            let AttentionType::Full(attn) = &inner.layers[1].attn else {
+                panic!("layer 1 must be full attention");
+            };
+            assert!(attn.has_q_gate_block_layout());
+            assert!(attn.has_merged_kv_proj());
+            let LinearProj::Quantized(q_ql) = &attn.q_proj else {
+                panic!("q_proj must be quantized");
+            };
+            assert!(q_ql.is_symmetric_q8());
+            assert!(q_ql.get_biases().is_none());
+        } else {
+            assert_eq!(byte_delta, 0);
+        }
     }
 
     #[test]
@@ -4885,6 +5504,432 @@ mod tests {
             resolve_sym_zp_for(&sym, "layers.1.linear_attn.in_proj_ba"),
             None
         );
+
+        // Embedding aliases HF `embed_tokens` overrides before sanitized `embedding`.
+        let sym_emb_shadow = SymmetricZeroPoints {
+            default: Some(128),
+            per_layer: HashMap::from([("embed_tokens".to_string(), None)]),
+        };
+        assert_eq!(resolve_sym_zp_for(&sym_emb_shadow, "embedding"), None);
+        assert_eq!(
+            resolve_sym_zp_for(&sym_emb_shadow, "model.embed_tokens"),
+            None
+        );
+
+        let sym_emb_only = SymmetricZeroPoints {
+            default: None,
+            per_layer: HashMap::from([("embed_tokens".to_string(), Some(128))]),
+        };
+        assert_eq!(resolve_sym_zp_for(&sym_emb_only, "embedding"), Some(128));
+    }
+
+    #[test]
+    fn compact_sym_q8_embedding_forward_t1_and_t16_matches_f32_reference_bf16() {
+        use mlx_core::models::quantized_linear::DEFAULT_QUANT_MODE;
+        use mlx_core::nn::Embedding;
+
+        let vocab = 128i64;
+        let hidden = 256i64;
+        let group_size = 32usize;
+        let words_per_row = (hidden as usize) / 4;
+        let groups_per_row = (hidden as usize) / group_size;
+
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u32 = || -> u32 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 32) as u32
+        };
+
+        let mut scales_u16 = Vec::with_capacity((vocab as usize) * groups_per_row);
+        let mut scales_f32 = Vec::with_capacity((vocab as usize) * groups_per_row);
+        for g in 0..((vocab as usize) * groups_per_row) {
+            let u01 = (next_u32() >> 8) as f32 * (1.0 / ((1u32 << 24) as f32));
+            let raw_scale = match g % 17 {
+                0 => 0.0,
+                1 => 1.5e-5, // f16 subnormal (2^-24..2^-14) — catches double rounding via F16
+                2 => 1e-4 + u01 * 5e-4,
+                _ => 0.004 + u01 * 0.02,
+            };
+            let f16_val = half::f16::from_f32(raw_scale);
+            scales_u16.push(f16_val.to_bits());
+            scales_f32.push(f16_val.to_f32());
+        }
+
+        let mut packed_w = Vec::with_capacity((vocab as usize) * words_per_row);
+        let mut ref_bf16_bits = Vec::with_capacity((vocab * hidden) as usize);
+        for r in 0..(vocab as usize) {
+            for w in 0..words_per_row {
+                let raw_bytes = next_u32().to_le_bytes();
+                let mut packed_bytes = [0u8; 4];
+                for (lane, (&raw_b, dst)) in
+                    raw_bytes.iter().zip(packed_bytes.iter_mut()).enumerate()
+                {
+                    let q_u8 = match (r, w, lane) {
+                        (0, 0, 0) => 0u8,
+                        (0, 0, 1) => 128u8,
+                        (0, 0, 2) => 255u8,
+                        _ => raw_b,
+                    };
+                    *dst = q_u8;
+                    let col = w * 4 + lane;
+                    let scale = scales_f32[r * groups_per_row + col / group_size];
+                    let exact_f32 = (i32::from(q_u8) - 128) as f32 * scale;
+                    ref_bf16_bits.push(half::bf16::from_f32(exact_f32).to_bits());
+                }
+                packed_w.push(u32::from_le_bytes(packed_bytes));
+            }
+        }
+
+        let weight = MxArray::from_uint32(&packed_w, &[vocab, words_per_row as i64]).unwrap();
+        let scales = MxArray::from_float16(&scales_u16, &[vocab, groups_per_row as i64]).unwrap();
+
+        let mut emb = Embedding::new_uninitialized(vocab as u32, hidden as u32).unwrap();
+        emb.load_quantized_packed(&weight, &scales, None, 32, 8, DEFAULT_QUANT_MODE)
+            .unwrap();
+        emb.set_packed_output_dtype(DType::BFloat16);
+
+        assert!(emb.is_packed_quantized());
+        assert!(emb.is_symmetric_q8());
+        assert_eq!(
+            emb.resident_weight_arrays().len(),
+            2,
+            "compact symmetric Q8_0 embedding must retain only (weight, scales) with zero biases"
+        );
+
+        let check_lookup = |label: &str, id_list: &[i32], id_shape: &[i64], out_shape: &[i64]| {
+            let ids = MxArray::from_int32(id_list, id_shape).unwrap();
+            let got = emb.forward(&ids).unwrap();
+            assert_eq!(got.dtype().unwrap(), DType::BFloat16, "{label}: dtype");
+            assert_eq!(got.shape().unwrap().as_ref(), out_shape, "{label}: shape");
+            assert_eq!(
+                emb.packed_full_dequant_calls(),
+                0,
+                "{label}: forward must never trigger full-table dequantization"
+            );
+            let canon_zero = |bits: u16| if bits == 0x8000 { 0x0000 } else { bits };
+            let got_bits: Vec<u16> = got
+                .to_uint16_native()
+                .unwrap()
+                .into_iter()
+                .map(canon_zero)
+                .collect();
+            let mut expected_bits = Vec::with_capacity(id_list.len() * (hidden as usize));
+            for &id in id_list {
+                let row = id as usize;
+                expected_bits.extend(
+                    ref_bf16_bits[row * (hidden as usize)..(row + 1) * (hidden as usize)]
+                        .iter()
+                        .copied()
+                        .map(canon_zero),
+                );
+            }
+            assert_eq!(
+                got_bits, expected_bits,
+                "{label}: compact symmetric Q8_0 forward must be bit-exact (modulo signed zero) with F32 scale * (u8 - 128) -> BF16"
+            );
+        };
+
+        // T = 1 (decode: 1D and 2D batch=1)
+        check_lookup("t1_1d", &[0], &[1], &[1, hidden]);
+        check_lookup("t1_2d", &[73], &[1, 1], &[1, 1, hidden]);
+        // T = 16 (prefill: 1D and 2D batch=1)
+        let ids_16: Vec<i32> = vec![
+            0, 1, 7, 15, 31, 32, 45, 63, 64, 77, 91, 100, 111, 120, 126, 127,
+        ];
+        check_lookup("t16_1d", &ids_16, &[16], &[16, hidden]);
+        check_lookup("t16_2d", &ids_16, &[1, 16], &[1, 16, hidden]);
+
+        // On-demand `get_weight()` must also dequantize cleanly to BF16 without panicking.
+        let full = emb.get_weight();
+        assert_eq!(full.dtype().unwrap(), DType::BFloat16);
+        assert_eq!(full.shape().unwrap().as_ref(), &[vocab, hidden]);
+        let canon_zero = |bits: u16| if bits == 0x8000 { 0x0000 } else { bits };
+        let full_bits: Vec<u16> = full
+            .to_uint16_native()
+            .unwrap()
+            .into_iter()
+            .map(canon_zero)
+            .collect();
+        let ref_bits: Vec<u16> = ref_bf16_bits.iter().copied().map(canon_zero).collect();
+        assert_eq!(full_bits, ref_bits);
+        assert_eq!(emb.packed_full_dequant_calls(), 1);
+    }
+
+    #[test]
+    fn untied_q8_embedding_stays_packed_sym_q8_on_metal_while_tied_stays_dense() {
+        let make_cfg = |tie_word_embeddings: bool| Qwen3_5Config {
+            vocab_size: 32,
+            hidden_size: 64,
+            num_layers: 2,
+            num_heads: 2,
+            num_kv_heads: 2,
+            intermediate_size: 64,
+            rms_norm_eps: 1e-6,
+            head_dim: 32,
+            tie_word_embeddings,
+            attention_bias: false,
+            max_position_embeddings: 128,
+            pad_token_id: 0,
+            eos_token_id: 1,
+            bos_token_id: 0,
+            linear_num_value_heads: 2,
+            linear_num_key_heads: 2,
+            linear_key_head_dim: 32,
+            linear_value_head_dim: 32,
+            linear_conv_kernel_dim: 4,
+            full_attention_interval: 2,
+            partial_rotary_factor: 0.5,
+            rope_theta: 10_000.0,
+            paged_cache_memory_mb: None,
+            paged_block_size: None,
+            n_mtp_layers: 0,
+            qwen35_gguf_gdn_layout: Some("tiled".to_string()),
+            kv_format: Some("bf16".to_string()),
+            rope_scaling: None,
+        };
+
+        // Deterministic Q8_0 embedding with realistic non-trivial uint8 codes and f16 scales.
+        let vocab = 32usize;
+        let hidden = 64usize;
+        let mut emb_w_data = Vec::with_capacity(vocab * (hidden / 4));
+        let mut emb_s_u16 = Vec::with_capacity(vocab * (hidden / 32));
+        let mut emb_ref_bf16 = Vec::with_capacity(vocab * hidden);
+        for r in 0..vocab {
+            for g in 0..(hidden / 32) {
+                let s = half::f16::from_f32(0.005 + ((r * 2 + g) as f32) * 0.0007);
+                emb_s_u16.push(s.to_bits());
+            }
+            for w in 0..(hidden / 4) {
+                let mut bytes = [0u8; 4];
+                for (lane, dst) in bytes.iter_mut().enumerate() {
+                    let col = w * 4 + lane;
+                    let q_u8 = ((r * 37 + col * 13 + 5) % 256) as u8;
+                    *dst = q_u8;
+                    let s = half::f16::from_bits(emb_s_u16[r * (hidden / 32) + col / 32]).to_f32();
+                    emb_ref_bf16
+                        .push(half::bf16::from_f32((i32::from(q_u8) - 128) as f32 * s).to_bits());
+                }
+                emb_w_data.push(u32::from_le_bytes(bytes));
+            }
+        }
+        let emb_weight = MxArray::from_uint32(&emb_w_data, &[vocab as i64, 16]).unwrap();
+        let emb_scales = MxArray::from_float16(&emb_s_u16, &[vocab as i64, 2]).unwrap();
+        let emb_biases = emb_scales.mul_scalar(-128.0).unwrap();
+        let emb_bias_bytes = emb_biases.nbytes() as u64;
+
+        let build_q8_params = |include_lm_head: bool| -> (HashMap<String, MxArray>, u64) {
+            let mut params = HashMap::new();
+            params.insert("embedding.weight".to_string(), emb_weight.clone());
+            params.insert("embedding.scales".to_string(), emb_scales.clone());
+            params.insert("embedding.biases".to_string(), emb_biases.clone());
+            params.insert(
+                "final_norm.weight".to_string(),
+                MxArray::ones(&[64], Some(DType::Float32)).unwrap(),
+            );
+
+            let mut linear_bias_bytes: u64 = 0;
+            let mut insert_q8_sym128 = |prefix: &str, n: i64, k: i64| {
+                let scales = MxArray::ones(&[n, k / 32], Some(DType::Float16)).unwrap();
+                let biases = scales.mul_scalar(-128.0).unwrap();
+                linear_bias_bytes = linear_bias_bytes.saturating_add(biases.nbytes() as u64);
+                params.insert(
+                    format!("{prefix}.weight"),
+                    MxArray::zeros(&[n, k / 4], Some(DType::Uint32)).unwrap(),
+                );
+                params.insert(format!("{prefix}.scales"), scales);
+                params.insert(format!("{prefix}.biases"), biases);
+            };
+            if include_lm_head {
+                insert_q8_sym128("lm_head", 32, 64);
+            }
+            // Layer 0 (GDN)
+            insert_q8_sym128("layers.0.linear_attn.in_proj_qkvz", 256, 64);
+            insert_q8_sym128("layers.0.linear_attn.in_proj_ba", 4, 64);
+            insert_q8_sym128("layers.0.linear_attn.out_proj", 64, 64);
+            insert_q8_sym128("layers.0.mlp.gate_proj", 64, 64);
+            insert_q8_sym128("layers.0.mlp.up_proj", 64, 64);
+            insert_q8_sym128("layers.0.mlp.down_proj", 64, 64);
+            // Layer 1 (FullAttn)
+            insert_q8_sym128("layers.1.self_attn.q_proj", 128, 64);
+            insert_q8_sym128("layers.1.self_attn.k_proj", 64, 64);
+            insert_q8_sym128("layers.1.self_attn.v_proj", 64, 64);
+            insert_q8_sym128("layers.1.self_attn.o_proj", 64, 64);
+            insert_q8_sym128("layers.1.mlp.gate_proj", 64, 64);
+            insert_q8_sym128("layers.1.mlp.up_proj", 64, 64);
+            insert_q8_sym128("layers.1.mlp.down_proj", 64, 64);
+            (params, linear_bias_bytes)
+        };
+
+        let sym_zp = SymmetricZeroPoints {
+            default: Some(128),
+            per_layer: HashMap::new(),
+        };
+        let metal_compacts = !mlx_core::accelerator::cuda_ops_available()
+            && mlx_core::accelerator::metal_ops_available();
+
+        // 1. Untied Q8_0 checkpoint: Metal keeps `embedding` packed symmetric Q8_0
+        //    (`biases == None`, `"embedding.biases"` removed from `params`, negative `byte_delta`).
+        let untied_cfg = make_cfg(false);
+        let mut untied_inner = Qwen35Inner::new(untied_cfg.clone()).unwrap();
+        let (mut untied_params, untied_linear_bias_bytes) = build_q8_params(true);
+        let (_, untied_delta) = apply_weights_inner_with_residency_and_sym_zp(
+            &mut untied_inner,
+            &mut untied_params,
+            &untied_cfg,
+            8,
+            32,
+            Some(PerLayerMode::Affine),
+            &HashMap::new(),
+            &sym_zp,
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .expect("untied Q8_0 checkpoint must install cleanly");
+
+        if metal_compacts {
+            assert!(
+                untied_inner.embedding.is_packed_quantized(),
+                "untied Q8_0 embedding on Metal must stay packed"
+            );
+            assert!(
+                untied_inner.embedding.is_symmetric_q8(),
+                "untied Q8_0 embedding on Metal must use compact symmetric Q8_0"
+            );
+            assert_eq!(
+                untied_inner.embedding.resident_weight_arrays().len(),
+                2,
+                "compact symmetric Q8_0 embedding must hold only (weight, scales)"
+            );
+            assert!(
+                untied_params.contains_key("embedding.weight")
+                    && untied_params.contains_key("embedding.scales"),
+                "packed embedding.weight and embedding.scales must remain for materialize_weights"
+            );
+            assert!(
+                !untied_params.contains_key("embedding.biases"),
+                "compacted embedding.biases must be removed from params before materialize_weights"
+            );
+            let expected_freed = untied_linear_bias_bytes.saturating_add(emb_bias_bytes);
+            assert_eq!(
+                untied_delta,
+                -(expected_freed as i64),
+                "untied byte_delta must subtract embedding.biases plus all compacted linear biases"
+            );
+
+            // Verify forward accuracy on T=1 and T=16 directly against F32 reference -> BF16.
+            for (ids_vec, shape) in [
+                (vec![17i32], vec![1i64, 1]),
+                (
+                    vec![0, 3, 5, 8, 11, 14, 17, 19, 21, 23, 25, 27, 28, 29, 30, 31],
+                    vec![1i64, 16],
+                ),
+            ] {
+                let ids = MxArray::from_int32(&ids_vec, &shape).unwrap();
+                let out = untied_inner.embedding.forward(&ids).unwrap();
+                assert_eq!(out.dtype().unwrap(), DType::BFloat16);
+                let got_bits = out.to_uint16_native().unwrap();
+                let mut want_bits = Vec::with_capacity(ids_vec.len() * hidden);
+                for &id in &ids_vec {
+                    let row = id as usize;
+                    want_bits.extend_from_slice(&emb_ref_bf16[row * hidden..(row + 1) * hidden]);
+                }
+                assert_eq!(got_bits, want_bits);
+            }
+            assert_eq!(untied_inner.embedding.packed_full_dequant_calls(), 0);
+        } else {
+            assert!(!untied_inner.embedding.is_packed_quantized());
+            assert_eq!(untied_delta, 0);
+        }
+
+        // 2. Tied Q8_0 checkpoint: preserves existing dense pre-dequantized behavior.
+        let tied_cfg = make_cfg(true);
+        let mut tied_inner = Qwen35Inner::new(tied_cfg.clone()).unwrap();
+        let (mut tied_params, tied_linear_bias_bytes) = build_q8_params(false);
+        let (_, tied_delta) = apply_weights_inner_with_residency_and_sym_zp(
+            &mut tied_inner,
+            &mut tied_params,
+            &tied_cfg,
+            8,
+            32,
+            Some(PerLayerMode::Affine),
+            &HashMap::new(),
+            &sym_zp,
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .expect("tied Q8_0 checkpoint must install cleanly");
+
+        assert!(
+            !tied_inner.embedding.is_packed_quantized(),
+            "tied Q8_0 checkpoint must preserve dense pre-dequantized embedding behavior"
+        );
+        assert!(!tied_inner.embedding.is_symmetric_q8());
+        assert!(
+            tied_params.contains_key("embedding.biases"),
+            "tied Q8_0 checkpoint must not strip embedding.biases"
+        );
+        if metal_compacts {
+            assert_eq!(
+                tied_delta,
+                -(tied_linear_bias_bytes as i64),
+                "tied byte_delta must only subtract compacted linear biases (not embedding.biases)"
+            );
+        } else {
+            assert_eq!(tied_delta, 0);
+        }
+        let tied_out = tied_inner
+            .embedding
+            .forward(&MxArray::from_int32(&[0], &[1, 1]).unwrap())
+            .unwrap();
+        assert_eq!(tied_out.dtype().unwrap(), DType::BFloat16);
+
+        // 3. Untied checkpoint where `embed_tokens` explicitly shadows `default: Some(128)`
+        //    with `None` (asymmetric 8-bit affine embedding): must NOT compact or drop biases.
+        let asym_sym_zp = SymmetricZeroPoints {
+            default: Some(128),
+            per_layer: HashMap::from([("embed_tokens".to_string(), None)]),
+        };
+        let mut asym_inner = Qwen35Inner::new(untied_cfg.clone()).unwrap();
+        let (mut asym_params, asym_linear_bias_bytes) = build_q8_params(true);
+        let (_, asym_delta) = apply_weights_inner_with_residency_and_sym_zp(
+            &mut asym_inner,
+            &mut asym_params,
+            &untied_cfg,
+            8,
+            32,
+            Some(PerLayerMode::Affine),
+            &HashMap::new(),
+            &asym_sym_zp,
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .expect("untied asymmetric-embedding checkpoint must install cleanly");
+
+        assert!(
+            !asym_inner.embedding.is_packed_quantized(),
+            "asymmetric embed_tokens override shadowing default=128 must stay on non-symmetric path"
+        );
+        assert!(!asym_inner.embedding.is_symmetric_q8());
+        assert!(
+            asym_params.contains_key("embedding.biases"),
+            "asymmetric embed_tokens must retain embedding.biases"
+        );
+        if metal_compacts {
+            assert_eq!(asym_delta, -(asym_linear_bias_bytes as i64));
+        } else {
+            assert_eq!(asym_delta, 0);
+        }
     }
 
     #[test]
@@ -7515,5 +8560,103 @@ mod tests {
         assert!(constrained_gdn.can_fuse_norm_sym8_cuda().is_none());
         assert!(constrained_params.contains_key("layers.0.linear_attn.in_proj_qkv.weight"));
         assert!(constrained_params.contains_key("layers.0.linear_attn.in_proj_z.weight"));
+    }
+
+    #[test]
+    fn qwen35_image_kv_semantics_tracks_metal_bf16_vision_fast_path() {
+        use mlx_core::engine::cache::{
+            IMAGE_BLOCK_EXTRA_KEYS_FORMAT_V1, IMAGE_KV_PREPROCESSING_SEMANTICS_METAL_BF16_V1,
+            IMAGE_KV_PREPROCESSING_SEMANTICS_V1, compute_image_cache_keys,
+            map_expanded_image_token_positions,
+        };
+        use mlx_core::vision::qwen::encoder::{QwenVisionConfig, QwenVisionEncoder};
+
+        let mut cfg = no_mtp_layer_cfg();
+        cfg.num_layers = 1;
+        cfg.vocab_size = 32;
+        let mut inner = match Qwen35Inner::new(cfg) {
+            Ok(inner) => inner,
+            Err(error) => {
+                let message = error.reason.to_string();
+                if message.contains("Metal") || message.contains("device") {
+                    return;
+                }
+                panic!("unexpected Qwen35Inner::new failure: {message}");
+            }
+        };
+
+        // No vision encoder attached -> FP32 baseline semantics.
+        assert_eq!(
+            inner.image_kv_semantics(),
+            IMAGE_KV_PREPROCESSING_SEMANTICS_V1
+        );
+
+        let vcfg = QwenVisionConfig {
+            hidden_size: 8,
+            intermediate_size: 16,
+            num_heads: 2,
+            num_layers: 0,
+            patch_size: 2,
+            spatial_merge_size: 2,
+            image_size: 4,
+            out_hidden_size: 8,
+        };
+        let weight_shape = [
+            vcfg.hidden_size as i64,
+            vcfg.patch_size as i64,
+            vcfg.patch_size as i64,
+            3,
+        ];
+
+        // Vision encoder with BF16 patch_embed but fast path disabled (e.g. Clairic / default).
+        let mut enc_disabled = QwenVisionEncoder::new(vcfg.clone()).unwrap();
+        let bf16_w = MxArray::zeros(&weight_shape, Some(DType::BFloat16)).unwrap();
+        enc_disabled.set_patch_embed(&bf16_w, None).unwrap();
+        assert!(!enc_disabled.metal_bf16_fast_path_active());
+        inner.set_vision_encoder(enc_disabled).unwrap();
+        assert_eq!(
+            inner.image_kv_semantics(),
+            IMAGE_KV_PREPROCESSING_SEMANTICS_V1
+        );
+
+        // Fast path enabled on F32 patch_embed -> still inactive.
+        let mut enc_f32 = QwenVisionEncoder::new(vcfg.clone()).unwrap();
+        let f32_w = MxArray::zeros(&weight_shape, Some(DType::Float32)).unwrap();
+        enc_f32.set_patch_embed(&f32_w, None).unwrap();
+        enc_f32.set_metal_bf16_fast_path(true);
+        assert!(!enc_f32.metal_bf16_fast_path_active());
+        inner.set_vision_encoder(enc_f32).unwrap();
+        assert_eq!(
+            inner.image_kv_semantics(),
+            IMAGE_KV_PREPROCESSING_SEMANTICS_V1
+        );
+
+        // Fast path enabled on BF16 patch_embed -> active iff Metal ops are available.
+        let mut enc_bf16 = QwenVisionEncoder::new(vcfg).unwrap();
+        enc_bf16.set_patch_embed(&bf16_w, None).unwrap();
+        enc_bf16.set_metal_bf16_fast_path(true);
+        let metal = mlx_core::accelerator::metal_ops_available();
+        assert_eq!(enc_bf16.metal_bf16_fast_path_active(), metal);
+        inner.set_vision_encoder(enc_bf16).unwrap();
+
+        let expected_sem = if metal {
+            IMAGE_KV_PREPROCESSING_SEMANTICS_METAL_BF16_V1
+        } else {
+            IMAGE_KV_PREPROCESSING_SEMANTICS_V1
+        };
+        assert_eq!(inner.image_kv_semantics(), expected_sem);
+
+        let image_token_id = 248_056u32;
+        let (_, digests) = compute_image_cache_keys(&[&[1, 2, 3, 4][..]]);
+        let mut tokens: Vec<u32> = (10..42).collect();
+        tokens[18] = image_token_id;
+        let positions =
+            map_expanded_image_token_positions(&tokens, image_token_id, &[1], &digests).unwrap();
+        let keys = inner.build_image_paged_extra_keys(tokens.len(), 16, &positions);
+        assert!(keys[0].is_empty(), "pre-image text block stays empty");
+        assert_eq!(
+            &keys[1][..2],
+            &[IMAGE_BLOCK_EXTRA_KEYS_FORMAT_V1, expected_sem]
+        );
     }
 }

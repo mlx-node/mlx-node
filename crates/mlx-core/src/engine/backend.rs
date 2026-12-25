@@ -98,10 +98,18 @@ pub trait DecodeStep {
     /// Whether this stepper supports the submit-ahead pipelined arm of
     /// [`crate::engine::decode::run_decode_loop`]: it tolerates a
     /// placeholder record before the token id is known and provides
-    /// commit/rollback for the speculative step. Pure-KV families only —
-    /// steppers with non-rewindable state (conv, GDN recurrent, MTP) must
-    /// keep the default.
+    /// commit/rollback for the speculative step. Steppers with
+    /// non-rewindable state must keep the default.
     fn supports_token_pipeline(&self) -> bool {
+        false
+    }
+
+    /// Whether this stepper also supports the stochastic + GPU-presence-bitmap
+    /// submit-ahead pipelined arm of [`crate::engine::decode::run_decode_loop`],
+    /// rolling back both adapter/recurrent state and MLX's thread-local PRNG
+    /// state on terminal or fallback steps. Defaults to `false` so existing
+    /// steppers and unit-test mocks keep their exact serial stochastic path.
+    fn supports_stochastic_token_pipeline(&self) -> bool {
         false
     }
 
@@ -113,6 +121,21 @@ pub trait DecodeStep {
     /// stepper must consume it as graph input, never drain it.
     fn forward_with_lazy_token(&mut self, _input_ids: &MxArray) -> Result<(MxArray, bool)> {
         Err(Error::from_reason("forward_with_lazy_token: not supported"))
+    }
+
+    /// Non-blocking submit-ahead variant of [`DecodeStep::forward_with_lazy_token`].
+    ///
+    /// Returns `Ok(None)` when the speculative step declines immediately (e.g.,
+    /// KV block allocation refused under memory pressure) without recording a
+    /// placeholder or mutating stepper/cache state, so the decode loop drains
+    /// the current token first and exits immediately on EOS/stop before falling
+    /// back to the blocking [`DecodeStep::forward_with_token`]. Defaults to
+    /// [`DecodeStep::forward_with_lazy_token`].
+    fn try_forward_with_lazy_token(
+        &mut self,
+        input_ids: &MxArray,
+    ) -> Result<Option<(MxArray, bool)>> {
+        self.forward_with_lazy_token(input_ids).map(Some)
     }
 
     /// Commit the pending placeholder record with the real sampled id.

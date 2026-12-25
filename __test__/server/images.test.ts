@@ -45,6 +45,8 @@ afterEach(async () => {
 interface ServerExtras {
   hasPromptRewriter?: (name: string, task: ImageTask) => boolean;
   resolvePromptRewriter?: (name: string, task: ImageTask, s: Server) => Promise<void>;
+  hasDiffusionHeadroom?: () => boolean;
+  reclaimDiffusionHeadroom?: (signal?: AbortSignal) => Promise<void>;
   rewritePrompt?: (request: ImageRewriteRequest) => Promise<RewritePromptResult>;
 }
 
@@ -70,6 +72,10 @@ async function server(
     ...(extras.hasPromptRewriter !== undefined ? { hasPromptRewriter: extras.hasPromptRewriter } : {}),
     ...(extras.resolvePromptRewriter !== undefined
       ? { resolvePromptRewriter: (name, task) => extras.resolvePromptRewriter!(name, task, s) }
+      : {}),
+    ...(extras.hasDiffusionHeadroom !== undefined ? { hasDiffusionHeadroom: extras.hasDiffusionHeadroom } : {}),
+    ...(extras.reclaimDiffusionHeadroom !== undefined
+      ? { reclaimDiffusionHeadroom: extras.reclaimDiffusionHeadroom }
       : {}),
     ...(extras.rewritePrompt !== undefined ? { rewritePrompt: extras.rewritePrompt } : {}),
   });
@@ -685,7 +691,7 @@ describe('prompt rewriting', () => {
     ]);
   });
 
-  it('reports prompt_rewriter in GET /v1/images/state and always calls resolvePromptRewriter when configured', async () => {
+  it('reports prompt_rewriter in GET /v1/images/state, skips withModelLoad on warm fresh rewrites, and reloads when stale or evicted', async () => {
     const drawn = pipeline();
     const fakeRewriter: ImagePromptRewriter = {
       task: 'create',
@@ -693,18 +699,20 @@ describe('prompt rewriting', () => {
       dispose: vi.fn(async () => {}),
     };
     const resolveCalls: [string, ImageTask][] = [];
+    let fresh = true;
     const { s } = await server([drawn], async () => {}, ['create', 'edit'], {
       hasPromptRewriter: () => true,
       resolvePromptRewriter: async (name, task, srv) => {
         resolveCalls.push([name, task]);
-        if (!srv.registry.images.holdsPromptRewriter(name, task)) {
-          srv.registry.images.setPromptRewriter({
-            model: name as typeof MODEL,
-            task,
-            rewriter: fakeRewriter,
-            coResident: true,
-          });
-        }
+        await srv.registry.images.disposePromptRewriter(task);
+        fresh = true;
+        srv.registry.images.setPromptRewriter({
+          model: name as typeof MODEL,
+          task,
+          rewriter: fakeRewriter,
+          coResident: true,
+          isFresh: () => fresh,
+        });
       },
     });
 
@@ -714,6 +722,7 @@ describe('prompt rewriting', () => {
       task: 'create',
       rewriter: fakeRewriter,
       coResident: true,
+      isFresh: () => fresh,
     });
     expect(await (await fetch(`${url(s)}/v1/images/state`)).json()).toEqual({
       resident: null,
@@ -722,20 +731,262 @@ describe('prompt rewriting', () => {
       waiting: 0,
     });
 
-    // Even though registry already holds the rewriter, runPromptRewrite still calls resolvePromptRewriter
-    // so on-disk path/mmproj changes are checked on every request.
+    // Request 1 loads diffusion (once) and skips withModelLoad / resolvePromptRewriter for the warm fresh rewriter.
+    const loadSpy = vi.spyOn(s.modelWork, 'withModelLoad');
     expect((await draw(s, { rewrite_prompt: true })).status).toBe(200);
+    expect(resolveCalls).toEqual([]);
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(s.modelWork.lastLoad?.label).toBe(MODEL);
+
+    // Request 2 has both rewriter and diffusion warm -> ZERO withModelLoad calls!
+    loadSpy.mockClear();
+    expect((await draw(s, { rewrite_prompt: true })).status).toBe(200);
+    expect(resolveCalls).toEqual([]);
+    expect(loadSpy).not.toHaveBeenCalled();
+
+    // When on-disk files change (isFresh() flips false), runPromptRewrite re-enters withModelLoad and reloads!
+    fresh = false;
+    expect((await draw(s, { rewrite_prompt: true })).status).toBe(200);
+    expect(resolveCalls).toEqual([[MODEL, 'create']]);
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+
+    // Race safety: if another load evicts the warm rewriter after the fast-path check but before withInference,
+    // runPromptRewrite cleanly falls back into withModelLoad and reloads.
+    const origWithInference = s.modelWork.withInference.bind(s.modelWork);
+    let evictedOnce = false;
+    vi.spyOn(s.modelWork, 'withInference').mockImplementation(async (fn, signal) => {
+      if (!evictedOnce) {
+        evictedOnce = true;
+        await s.registry.images.disposePromptRewriter('create');
+      }
+      return origWithInference(fn, signal);
+    });
     expect((await draw(s, { rewrite_prompt: true })).status).toBe(200);
     expect(resolveCalls).toEqual([
       [MODEL, 'create'],
       [MODEL, 'create'],
     ]);
+
     expect(await (await fetch(`${url(s)}/v1/images/state`)).json()).toEqual({
       resident: { model: MODEL, tasks: ['create', 'edit'], speed: 'fine' },
       prompt_rewriter: { model: MODEL, task: 'create' },
       running: false,
       waiting: 0,
     });
+  });
+
+  it('keeps both create and edit rewriters resident in dual slots without eviction, and unloads non-co-resident rewriters via withWeightRelease', async () => {
+    const drawn = pipeline();
+    const createDispose = vi.fn(async () => {});
+    const editDispose = vi.fn(async () => {});
+    const createRewriter: ImagePromptRewriter = {
+      task: 'create',
+      rewrite: vi.fn(async () => rewriteOutcome({ rewrittenPrompt: 't2i prompt' })),
+      dispose: createDispose,
+    };
+    const editRewriter: ImagePromptRewriter = {
+      task: 'edit',
+      rewrite: vi.fn(async () => rewriteOutcome({ rewrittenPrompt: 'i2i prompt', ratioFollow: '<image1>' })),
+      dispose: editDispose,
+    };
+    const resolveCalls: [string, ImageTask][] = [];
+    const { s } = await server([drawn], async () => {}, ['create', 'edit'], {
+      hasPromptRewriter: () => true,
+      resolvePromptRewriter: async (name, task, srv) => {
+        resolveCalls.push([name, task]);
+        srv.registry.images.setPromptRewriter({
+          model: name as typeof MODEL,
+          task,
+          rewriter: task === 'create' ? createRewriter : editRewriter,
+          coResident: true,
+        });
+      },
+    });
+
+    // Load create then edit -> both stay resident simultaneously!
+    expect((await draw(s, { rewrite_prompt: true })).status).toBe(200);
+    expect(
+      (
+        await post(s, '/v1/images/edits', {
+          model: MODEL,
+          prompt: 'brighter',
+          rewrite_prompt: true,
+          images: [{ b64_json: PICTURE }],
+        })
+      ).status,
+    ).toBe(200);
+    expect(s.registry.images.promptRewriters).toHaveLength(2);
+    expect(s.registry.images.holdsPromptRewriter(MODEL, 'create')).toBe(true);
+    expect(s.registry.images.holdsPromptRewriter(MODEL, 'edit')).toBe(true);
+    expect(createDispose).not.toHaveBeenCalled();
+    expect(editDispose).not.toHaveBeenCalled();
+
+    // Switching back to create then edit hits warm dual slots with ZERO reloads!
+    expect((await draw(s, { rewrite_prompt: true })).status).toBe(200);
+    expect(
+      (
+        await post(s, '/v1/images/edits', {
+          model: MODEL,
+          prompt: 'darker',
+          rewrite_prompt: true,
+          images: [{ b64_json: PICTURE }],
+        })
+      ).status,
+    ).toBe(200);
+    expect(resolveCalls).toEqual([
+      [MODEL, 'create'],
+      [MODEL, 'edit'],
+    ]);
+
+    // /v1/images/unload disposes BOTH rewriters and pipeline cleanly.
+    const unloaded = await (await post(s, '/v1/images/unload', {})).json();
+    expect(unloaded).toEqual({ unloaded: [MODEL] });
+    expect(createDispose).toHaveBeenCalledTimes(1);
+    expect(editDispose).toHaveBeenCalledTimes(1);
+    expect(s.registry.images.promptRewriters).toHaveLength(0);
+
+    // Non-co-resident unload uses withWeightRelease (does not pollute lastLoadRecord with an unload label).
+    const drawnOffload = pipeline();
+    const offloadDispose = vi.fn(async () => {});
+    const { s: offloadSrv } = await server([drawnOffload], async () => {}, ['create', 'edit'], {
+      hasPromptRewriter: () => true,
+      resolvePromptRewriter: async (name, task, srv) => {
+        srv.registry.images.setPromptRewriter({
+          model: name as typeof MODEL,
+          task,
+          rewriter: {
+            task,
+            rewrite: async () => rewriteOutcome(),
+            dispose: offloadDispose,
+          },
+          coResident: false,
+        });
+      },
+    });
+    const weightReleaseSpy = vi.spyOn(offloadSrv.modelWork, 'withWeightRelease');
+    expect((await draw(offloadSrv, { rewrite_prompt: true })).status).toBe(200);
+    expect(offloadDispose).toHaveBeenCalledTimes(1);
+    expect(weightReleaseSpy).toHaveBeenCalledTimes(1);
+    // Final load record is the diffusion pipeline load, never a prompt rewriter unload.
+    expect(offloadSrv.modelWork.lastLoad?.label).toBe(MODEL);
+  });
+
+  it('rechecks warm diffusion headroom after a rewrite: zero lock when healthy, LRU rewriter eviction via withWeightRelease when tight', async () => {
+    const drawn = pipeline();
+    let headroomOk = true;
+    let recoverAfterFirstEviction = true;
+    const evictions: ImageTask[] = [];
+    const createDispose = vi.fn(async () => {
+      evictions.push('create');
+      if (recoverAfterFirstEviction) headroomOk = true;
+    });
+    const editDispose = vi.fn(async () => {
+      evictions.push('edit');
+    });
+    const createRewriter: ImagePromptRewriter = {
+      task: 'create',
+      rewrite: vi.fn(async () => rewriteOutcome({ rewrittenPrompt: 't2i rewritten' })),
+      dispose: createDispose,
+    };
+    const editRewriter: ImagePromptRewriter = {
+      task: 'edit',
+      rewrite: vi.fn(async () => rewriteOutcome({ rewrittenPrompt: 'i2i rewritten' })),
+      dispose: editDispose,
+    };
+    const hasDiffusionHeadroom = vi.fn(() => headroomOk);
+    const { s, loads } = await server([drawn], async () => {}, ['create', 'edit'], {
+      hasPromptRewriter: () => true,
+      hasDiffusionHeadroom,
+      resolvePromptRewriter: async (name, task, srv) => {
+        srv.registry.images.setPromptRewriter({
+          model: name as typeof MODEL,
+          task,
+          rewriter: task === 'create' ? createRewriter : editRewriter,
+          coResident: true,
+        });
+      },
+    });
+    const weightReleaseSpy = vi.spyOn(s.modelWork, 'withWeightRelease');
+
+    // Warm up pipeline + both co-resident prompt rewriters ('create' then 'edit').
+    expect((await draw(s, { rewrite_prompt: true })).status).toBe(200);
+    expect(
+      (
+        await post(s, '/v1/images/edits', {
+          model: MODEL,
+          prompt: 'warmer lighting',
+          rewrite_prompt: true,
+          images: [{ b64_json: PICTURE }],
+        })
+      ).status,
+    ).toBe(200);
+    expect(loads).toHaveLength(1);
+
+    // 1. Healthy headroom on warm rewrite: zero lock acquisition and zero eviction!
+    weightReleaseSpy.mockClear();
+    hasDiffusionHeadroom.mockClear();
+    expect(
+      (
+        await post(s, '/v1/images/edits', {
+          model: MODEL,
+          prompt: 'cooler lighting',
+          rewrite_prompt: true,
+          images: [{ b64_json: PICTURE }],
+        })
+      ).status,
+    ).toBe(200);
+    expect(hasDiffusionHeadroom).toHaveBeenCalledTimes(1);
+    expect(weightReleaseSpy).not.toHaveBeenCalled();
+    expect(createDispose).not.toHaveBeenCalled();
+    expect(editDispose).not.toHaveBeenCalled();
+    expect(drawn.dispose).not.toHaveBeenCalled();
+    expect(s.registry.images.promptRewriters.map((r) => r.task)).toEqual(['create', 'edit']);
+
+    // 2. Post-rewrite headroom drops below safe diffusion working requirement:
+    //    acquires withWeightRelease, evicts LRU ('create') first, stops once headroom recovers,
+    //    keeping both active 'edit' rewriter and warm diffusion pipeline intact!
+    headroomOk = false;
+    recoverAfterFirstEviction = true;
+    expect(
+      (
+        await post(s, '/v1/images/edits', {
+          model: MODEL,
+          prompt: 'golden hour',
+          rewrite_prompt: true,
+          images: [{ b64_json: PICTURE }],
+        })
+      ).status,
+    ).toBe(200);
+    expect(weightReleaseSpy).toHaveBeenCalledTimes(1);
+    expect(evictions).toEqual(['create']);
+    expect(createDispose).toHaveBeenCalledTimes(1);
+    expect(editDispose).not.toHaveBeenCalled();
+    expect(drawn.dispose).not.toHaveBeenCalled();
+    expect(loads).toHaveLength(1);
+    expect(s.registry.images.promptRewriters.map((r) => r.task)).toEqual(['edit']);
+
+    // 3. Even if headroom stays false after evicting all remaining rewriters, the loop terminates cleanly
+    //    and NEVER evicts the warm diffusion pipeline itself.
+    headroomOk = false;
+    recoverAfterFirstEviction = false;
+    weightReleaseSpy.mockClear();
+    expect(
+      (
+        await post(s, '/v1/images/edits', {
+          model: MODEL,
+          prompt: 'night sky',
+          rewrite_prompt: true,
+          images: [{ b64_json: PICTURE }],
+        })
+      ).status,
+    ).toBe(200);
+    expect(weightReleaseSpy).toHaveBeenCalledTimes(1);
+    expect(evictions).toEqual(['create', 'edit']);
+    expect(editDispose).toHaveBeenCalledTimes(1);
+    expect(drawn.dispose).not.toHaveBeenCalled();
+    expect(loads).toHaveLength(1);
+    expect(s.registry.images.resident).not.toBeNull();
+    expect(s.registry.images.promptRewriters).toHaveLength(0);
   });
 
   it('applies whRatio and ratioFollow only for size: "auto", preserving omitted ("Same shape") and explicit sizes', async () => {

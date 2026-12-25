@@ -31,6 +31,7 @@ export interface ImagePipeline {
 export interface ImagePromptRewriter {
   readonly task: ImageTask;
   rewrite(options: RewritePromptOptions): Promise<RewritePromptResult>;
+  closeCache?(deadlineMs?: number): Promise<boolean>;
   dispose(): Promise<void>;
 }
 
@@ -44,6 +45,10 @@ export interface ResidentPromptRewriter {
   path?: string;
   /** On-disk vision projector path when loaded for an edit GGUF entry. */
   mmprojPath?: string;
+  /** Estimated on-disk weight footprint in bytes, used for dual-slot co-residency planning. */
+  weightBytes?: number;
+  /** Optional synchronous freshness check verifying discovered files have not changed since load. */
+  isFresh?: () => boolean;
 }
 
 export interface ResidentImageModel {
@@ -89,18 +94,25 @@ export const imageModelEntry = (
   capabilities: { tasks: [...tasks] },
 });
 
-/** At most one pipeline, one prompt rewriter, and one line of runs for them. State changes only in the coordinator's writer slot. */
+/** At most one pipeline, up to two prompt rewriters (`create` & `edit`), and one line of runs for them. State changes only in the coordinator's writer slot. */
 export class ImageRegistry {
   private current: ResidentImageModel | null = null;
-  private currentPromptRewriter: ResidentPromptRewriter | null = null;
+  private readonly promptRewriterSlots = new Map<ImageTask, ResidentPromptRewriter>();
   private tail: Promise<void> = Promise.resolve();
   private entered = 0;
 
   get resident(): ResidentImageModel | null {
     return this.current;
   }
+  /** Most recently registered/used resident prompt rewriter, or `null` when none is loaded. */
   get promptRewriter(): ResidentPromptRewriter | null {
-    return this.currentPromptRewriter;
+    let latest: ResidentPromptRewriter | null = null;
+    for (const entry of this.promptRewriterSlots.values()) latest = entry;
+    return latest;
+  }
+  /** All resident prompt rewriters (at most one per task: `'create'` and `'edit'`), LRU first. */
+  get promptRewriters(): readonly ResidentPromptRewriter[] {
+    return [...this.promptRewriterSlots.values()];
   }
   get pending(): number {
     return this.entered;
@@ -127,15 +139,33 @@ export class ImageRegistry {
     this.current = next;
   }
   getPromptRewriter(task?: ImageTask): ResidentPromptRewriter | null {
-    if (task === undefined) return this.currentPromptRewriter;
-    return this.currentPromptRewriter?.task === task ? this.currentPromptRewriter : null;
+    if (task === undefined) return this.promptRewriter;
+    return this.promptRewriterSlots.get(task) ?? null;
   }
   holdsPromptRewriter(name: string, task: ImageTask): boolean {
-    return this.currentPromptRewriter?.model === name && this.currentPromptRewriter.task === task;
+    return this.promptRewriterSlots.get(task)?.model === name;
+  }
+  /**
+   * Whether a co-resident prompt rewriter for `(name, task)` is already warm and fresh
+   * (its on-disk files have not changed since load), allowing callers to bypass the
+   * exclusive `withModelLoad` writer lock.
+   */
+  holdsWarmPromptRewriter(name: string, task: ImageTask): boolean {
+    const entry = this.promptRewriterSlots.get(task);
+    return entry !== undefined && entry.model === name && entry.coResident && (entry.isFresh?.() ?? true);
+  }
+  /** Marks `task`'s resident prompt rewriter as most recently used for LRU eviction ordering. */
+  touchPromptRewriter(task: ImageTask): void {
+    const entry = this.promptRewriterSlots.get(task);
+    if (entry === undefined) return;
+    this.promptRewriterSlots.delete(task);
+    this.promptRewriterSlots.set(task, entry);
   }
   setPromptRewriter(next: ResidentPromptRewriter): void {
-    if (this.currentPromptRewriter !== null) throw new Error('A prompt rewriter is already loaded');
-    this.currentPromptRewriter = next;
+    if (this.promptRewriterSlots.has(next.task)) {
+      throw new Error(`A prompt rewriter for "${next.task}" is already loaded`);
+    }
+    this.promptRewriterSlots.set(next.task, next);
   }
   async disposePipeline(): Promise<void> {
     const gone = this.current;
@@ -143,15 +173,34 @@ export class ImageRegistry {
     if (gone === null) return;
     await gone.pipeline.dispose();
   }
-  async disposePromptRewriter(): Promise<void> {
-    const gone = this.currentPromptRewriter;
-    this.currentPromptRewriter = null;
-    if (gone === null) return;
+  async disposePromptRewriter(task?: ImageTask): Promise<void> {
+    if (task !== undefined) {
+      const gone = this.promptRewriterSlots.get(task);
+      if (gone === undefined) return;
+      this.promptRewriterSlots.delete(task);
+      try {
+        await gone.rewriter.dispose();
+      } finally {
+        resolveClearCache()();
+      }
+      return;
+    }
+    const gone = [...this.promptRewriterSlots.values()];
+    this.promptRewriterSlots.clear();
+    if (gone.length === 0) return;
+    let firstError: unknown;
     try {
-      await gone.rewriter.dispose();
+      for (const entry of gone) {
+        try {
+          await entry.rewriter.dispose();
+        } catch (error) {
+          firstError ??= error;
+        }
+      }
     } finally {
       resolveClearCache()();
     }
+    if (firstError !== undefined) throw firstError;
   }
   async disposeAll(): Promise<void> {
     let firstError: unknown;

@@ -1746,7 +1746,7 @@ impl GatedDeltaNet {
         // Fully-fused prep: conv + SiLU + q|k|v split + q/k L2-norm + decay/beta
         // gating in ONE GPU dispatch (`kernels::gdn::prepare_batched` on CUDA for
         // general 128-dim geometries & B >= 1, `prepare_tree` for tree verify, or
-        // `prepare` on Metal for the 10240-wide 16k/48v×128 geometry).
+        // `prepare` on Metal for general 128-dim geometries).
         let prepared = (|| -> Option<([MxArray; 6], bool)> {
             if !use_kernel {
                 return None;
@@ -1817,11 +1817,12 @@ impl GatedDeltaNet {
                 || seq_len >= max_prepare_seq
                 || valid_lengths.is_some()
                 || self.conv_kernel_dim != 4
-                || self.conv_dim != 10240
-                || self.num_k_heads != 16
                 || self.key_head_dim != 128
-                || self.num_v_heads != 48
                 || self.value_head_dim != 128
+                || self.num_k_heads <= 0
+                || self.num_v_heads <= 0
+                || self.num_v_heads % self.num_k_heads != 0
+                || self.conv_dim != (2 * self.num_k_heads + self.num_v_heads) * 128
             {
                 return None;
             }

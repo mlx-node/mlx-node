@@ -6145,6 +6145,91 @@ impl PagedKVCacheAdapter {
         self.record_tokens(&[u32::MAX])
     }
 
+    /// Non-growing, zero-sync, zero-evict counterpart to
+    /// [`Self::record_placeholder_token`] for speculative submit-ahead decode.
+    ///
+    /// Mirrors [`Self::record_tokens`] (`&[u32::MAX]`), EXCEPT when crossing a
+    /// block boundary it acquires `self.allocator` once and checks
+    /// `guard.num_free_blocks() >= to_allocate + held` BEFORE mutating any
+    /// state:
+    /// - If `new_total > self.max_capacity_tokens()`, or if fewer than
+    ///   `to_allocate + held` blocks are already on the allocator's free list,
+    ///   returns `Ok(false)` with **zero** pool growth, **zero** GPU sync,
+    ///   **zero** cached-leaf/pinned-interior eviction, and **zero** adapter
+    ///   mutation.
+    /// - Otherwise pops strictly from `free_blocks` via
+    ///   `BlockAllocator::reserve(to_allocate, held)` (zero eviction because
+    ///   `num_free_blocks() >= to_allocate + held`), records `u32::MAX`,
+    ///   updates `num_tokens`, invalidates `MetadataClear::PrefillInputs`, and
+    ///   returns `Ok(true)`.
+    pub fn try_record_placeholder_token_if_free(&mut self) -> Result<bool, String> {
+        if self.block_table.is_none() {
+            return Err(
+                "try_record_placeholder_token_if_free called before reset_for_new_request"
+                    .to_string(),
+            );
+        }
+        self.ensure_aux_prefix_primed("try_record_placeholder_token_if_free")?;
+        if self.block_size == 0 {
+            return Err("block_size must be > 0".to_string());
+        }
+        let Ok(prior_len) = u32::try_from(self.request_tokens.len()) else {
+            return Ok(false);
+        };
+        let Some(new_total) = prior_len.checked_add(1) else {
+            return Ok(false);
+        };
+        if new_total > self.max_capacity_tokens() {
+            return Ok(false);
+        }
+        let current_blocks = self
+            .block_table
+            .as_ref()
+            .ok_or_else(|| "block_table checked above".to_string())?
+            .num_blocks() as u32;
+        let needed_total_blocks = new_total.div_ceil(self.block_size);
+        if needed_total_blocks > current_blocks {
+            let to_allocate = needed_total_blocks - current_blocks;
+            let held = self.held_blocks();
+            let Some(need) = to_allocate.checked_add(held) else {
+                return Ok(false);
+            };
+            let newly_allocated = {
+                let mut guard = self
+                    .allocator
+                    .lock()
+                    .map_err(|e| format!("BlockAllocator mutex poisoned: {e}"))?;
+                if guard.num_free_blocks() < need {
+                    return Ok(false);
+                }
+                guard.reserve(to_allocate, held).map_err(|taken| {
+                    format!(
+                        "try_record_placeholder_token_if_free: allocator failed to reserve \
+                         {to_allocate} free block(s) after verifying {need} free \
+                         (reserved {taken} before rollback)"
+                    )
+                })?
+            };
+            let block_table = self
+                .block_table
+                .as_mut()
+                .ok_or_else(|| "block_table checked above".to_string())?;
+            for block in newly_allocated {
+                block_table.add_block(block);
+            }
+        }
+        if let Some(seq_id) = self.active_seq {
+            self.clear_refusal(seq_id);
+        }
+        let block_table = self.block_table.as_mut().ok_or_else(|| {
+            "try_record_placeholder_token_if_free: block_table disappeared mid-call".to_string()
+        })?;
+        self.request_tokens.push(u32::MAX);
+        block_table.set_num_tokens(new_total);
+        self.meta.invalidate(MetadataClear::PrefillInputs);
+        Ok(true)
+    }
+
     /// Patch the most recently recorded token in place. Pair for
     /// [`Self::record_placeholder_token`]: the submit-ahead decode arm
     /// records `u32::MAX` before the sampled id is drained, then writes
@@ -7791,7 +7876,8 @@ impl PagedKVCacheAdapter {
 
     /// Return the current dependency-carrying pool arrays and layout mode for a fused native KV
     /// write on `layer_idx`: `(k_pool, v_pool, k_scale, v_scale, kv_mode)` where
-    /// `kv_mode`: `0` = INT8-KTM, `1` = BF16 vLLM (x=8), `2` = BF16 values_token_major.
+    /// `kv_mode`: `0` = INT8-KTM, `1` = BF16 vLLM (x=8), `2` = BF16 values_token_major,
+    /// `3` = INT8 vLLM (x=16), `5` = NVFP4 values_token_major.
     #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn native_fused_write_pool_arrays(
         &mut self,
@@ -7816,14 +7902,17 @@ impl PagedKVCacheAdapter {
         let pool = self.native_pool_arrays_for_layer(layer_idx)?;
         let kv_mode = match self.layer_kv_pool.cache_dtype() {
             mlx_paged_attn::metal::MetalDtype::Int8 => {
-                if !self.layer_kv_pool.layout().keys_token_major
-                    || self.layer_kv_pool.layout().values_token_major
-                {
+                let layout = self.layer_kv_pool.layout();
+                if layout.values_token_major {
                     return Err(
-                        "native_fused_write_pool_arrays: INT8 pool requires KTM layout".to_string(),
+                        "native_fused_write_pool_arrays: INT8 VT layout is not supported"
+                            .to_string(),
                     );
+                } else if layout.keys_token_major {
+                    0u32
+                } else {
+                    3u32
                 }
-                0u32
             }
             mlx_paged_attn::metal::MetalDtype::BFloat16 => {
                 if self.layer_kv_pool.layout().values_token_major {

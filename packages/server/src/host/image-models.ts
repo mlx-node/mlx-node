@@ -16,23 +16,33 @@ import {
 } from '@mlx-node/image/catalog';
 
 import { resolveClearCache } from '../idle-sweeper.js';
-import { imageModelEntry, type ImagePipeline, type ImagePromptRewriter } from '../image-registry.js';
+import {
+  imageModelEntry,
+  type ImagePipeline,
+  type ImagePromptRewriter,
+  type ResidentPromptRewriter,
+} from '../image-registry.js';
 import { ImageError } from '../image-service.js';
 import type { ModelRegistry } from '../registry.js';
 import { isMemoryRefusal } from '../weight-residency.js';
 import type { CapabilityAdapter } from './capability-models.js';
+import { parsePersistEnv, PERSIST_PAGED_CACHE_ENV } from './persist-cache.js';
 
 const GIB = 1024 ** 3;
 /** Below this much memory the pipeline keeps one stage loaded at a time. */
 const WHOLE_PIPELINE_MIN_BYTES = 32 * GIB;
 /** What a run needs beside the weights: latents, attention buffers and the VAE's decode. */
 const WORKING_BYTES = 4 * GIB;
-/** Working memory (dequantized Q8_0 embeddings + reserves + capped KV pool + GDN states) beside rewriter weights. */
+/** Retained per-rewriter runtime state (paged KV pool, GDN recurrent states, and PE-I2I vision cache) that stays allocated across turns. */
+const REWRITER_RESIDENT_BYTES = 1.5 * GIB;
+/** Working memory (retained KV/GDN/vision cache + transient prefill/decode activations) beside rewriter weights. */
 const REWRITER_WORKING_BYTES = 3 * GIB;
-/** Bounded overhead above rewriter weights passed as `maxMemoryBytes` to `Qwen35Model.load`. */
-const REWRITER_MAX_MEMORY_OVERHEAD_BYTES = Math.round(3.5 * GIB);
-/** Context window cap passed to `Qwen35Model.load` for prompt rewriters. */
+/** Transient prefill/decode activation peak during Stage 0 rewriting (does not overlap with Stage 1–3 diffusion). */
+const REWRITER_TRANSIENT_BYTES = REWRITER_WORKING_BYTES - REWRITER_RESIDENT_BYTES;
+/** Context window cap passed to `Qwen35Model.load` for prompt rewriters on roomy hosts (32 GiB+ unified / 24 GiB+ VRAM). */
 const REWRITER_MAX_CONTEXT_TOKENS = 32768;
+/** Below this host budget ceiling (e.g. 24 GiB unified Macs ~15.3 GiB), omit `maxContextTokens` so `load_plan` sizes dynamically. */
+const REWRITER_FULL_CONTEXT_MIN_LIMIT_BYTES = 20 * GIB;
 /** Part of the memory MLX may wire that a chat model and an image model may fill together. */
 const SHARED_FILL = 0.85;
 /** Part of dedicated discrete GPU VRAM that a chat model and an image model may fill together. */
@@ -43,7 +53,7 @@ const MIN_AVAILABLE_PART = 0.6;
 export interface ImageMemory {
   /** Physical memory of this machine. */
   totalBytes: number;
-  /** Bytes MLX holds now. */
+  /** Bytes MLX holds now (allocator active bytes plus resident paged KV pool). */
   activeBytes: number;
   /** Reclaimable bytes held in MLX's caching allocator pool (discrete CUDA). */
   cacheBytes?: number;
@@ -115,16 +125,63 @@ export interface PromptRewriterLoadPlan {
   releaseChat: boolean;
 }
 
+const pipelineWeightBytes = (sizes: Partial<Record<ImageFileRole, number>>): number => {
+  let sum = 0;
+  for (const [role, bytes] of Object.entries(sizes) as [ImageFileRole, number][]) {
+    if (role === 'textEncoder' || role === 'visionProjector' || role === 'transformer' || role === 'vae') {
+      sum += bytes;
+    }
+  }
+  return sum;
+};
+
+/**
+ * Whether the diffusion pipeline and the prompt rewriters with `rewriterWeightBytes` can stay
+ * co-resident within the host budget. Stage 0 (prompt rewriting) and Stages 1–3 (diffusion)
+ * never execute concurrently (serialized by `ImageRegistry`), so transient working memory is the
+ * max of the two stages (`max(WORKING_BYTES, REWRITER_TRANSIENT_BYTES)`), while each resident
+ * prompt rewriter's retained KV pool, GDN states, and vision cache (`REWRITER_RESIDENT_BYTES`)
+ * remain allocated concurrently alongside the diffusion pipeline.
+ */
+export function canCoResidePromptRewriters(
+  rewriterWeightBytes: readonly number[],
+  imageSizes: Partial<Record<ImageFileRole, number>>,
+  memory: ImageMemory,
+): boolean {
+  const imagePlan = planImageLoad(imageSizes, memory);
+  if (imagePlan.offload) return false;
+  const limit = sharedLimit(memory);
+  const residentRewriterBytes = rewriterWeightBytes.reduce((sum, bytes) => sum + bytes + REWRITER_RESIDENT_BYTES, 0);
+  const combinedNeed =
+    pipelineWeightBytes(imageSizes) + residentRewriterBytes + Math.max(WORKING_BYTES, REWRITER_TRANSIENT_BYTES);
+  return combinedNeed <= limit;
+}
+
+/**
+ * Whether the host currently has enough memory headroom beside already-resident weights to run
+ * a warm diffusion pipeline (`WORKING_BYTES` of scratch/activation memory) without evicting
+ * co-resident prompt rewriters.
+ */
+export function hasDiffusionHeadroom(memory: ImageMemory): boolean {
+  const limit = sharedLimit(memory);
+  if (memory.activeBytes + WORKING_BYTES > limit) return false;
+  const available = memory.availableBytes();
+  if (available === undefined) return true;
+  const reclaimableCache = positiveBytes(memory.cacheBytes);
+  const effectiveAvailable = Math.min(memory.totalBytes, available + reclaimableCache);
+  const minAvailable = memory.unifiedMemory === false ? WORKING_BYTES : WORKING_BYTES * MIN_AVAILABLE_PART;
+  return effectiveAvailable >= minAvailable;
+}
+
 export function planPromptRewriterLoad(
   rewriterWeightBytes: number,
   imageSizes: Partial<Record<ImageFileRole, number>>,
   memory: ImageMemory,
 ): PromptRewriterLoadPlan {
-  const imagePlan = planImageLoad(imageSizes, memory);
   const needBytes = rewriterWeightBytes + REWRITER_WORKING_BYTES;
   const limit = sharedLimit(memory);
   const fits = needBytes <= limit;
-  const coResident = fits && !imagePlan.offload && needBytes + imagePlan.needBytes <= limit;
+  const coResident = fits && canCoResidePromptRewriters([rewriterWeightBytes], imageSizes, memory);
   const available = memory.availableBytes();
   const reclaimableCache = positiveBytes(memory.cacheBytes);
   const effectiveAvailable =
@@ -162,7 +219,8 @@ function safeFreeDeviceMemory(): number | undefined {
 }
 
 export const machineMemory = (): ImageMemory => {
-  const { active, cache, wiredLimit } = memoryStats();
+  const { active, cache, wiredLimit, kvPool } = memoryStats();
+  const activeBytes = positiveBytes(active) + positiveBytes(kvPool);
   const caps = safeRuntimeCapabilities();
   const discreteCuda =
     caps?.backend === 'cuda' &&
@@ -174,7 +232,7 @@ export const machineMemory = (): ImageMemory => {
     const totalBytes = caps.totalMemoryBytes!;
     return {
       totalBytes,
-      activeBytes: active,
+      activeBytes,
       cacheBytes: positiveBytes(cache),
       wiredLimitBytes: wiredLimit > 0 && wiredLimit <= totalBytes ? wiredLimit : 0,
       unifiedMemory: false,
@@ -184,7 +242,7 @@ export const machineMemory = (): ImageMemory => {
   }
   return {
     totalBytes: totalmem(),
-    activeBytes: active,
+    activeBytes,
     wiredLimitBytes: wiredLimit,
     unifiedMemory: true,
     availableBytes: () => hostRuntimeStats()?.hostAvailableBytes,
@@ -273,10 +331,16 @@ async function rewriterFileBytes(entry: DiscoveredImageModel, task: ImageTask): 
 }
 
 export interface LoadImagePromptRewriterOptions {
-  /** Optional host memory ceiling in bytes to cap `maxMemoryBytes`. */
+  /** Optional process-wide host memory ceiling in bytes forwarded as `maxMemoryBytes`. */
   limitBytes?: number;
-  /** Optional precomputed weight size in bytes (avoids redundant filesystem stat calls). */
+  /** Optional precomputed weight size in bytes (retained for caller compatibility). */
   weightBytes?: number;
+  /** Optional SSD cache size (`--max-cache-disk`: `'auto'`, decimal byte count, or `'0'` to disable) forwarded to `Qwen35Model.load`. */
+  cacheDisk?: string;
+  /** Optional persistent paged KV / state disk cache switch forwarded to `Qwen35Model.load`. */
+  persistPagedCache?: boolean;
+  /** Optional persistent cache root directory (`--cache-dir`); forwarded only when `persistPagedCache` is true and `cacheDisk !== '0'`. */
+  cacheDir?: string;
 }
 
 /** Loads the Qwen-Image-2.1 prompt rewriter (`PE-T2I` or `PE-I2I`) for `entry` and `task`. */
@@ -294,19 +358,30 @@ export async function loadImagePromptRewriter(
   }
   const modelPath = task === 'create' ? entry.files.promptRewriterCreate! : entry.files.promptRewriterEdit!;
   const mmprojPath = task === 'edit' ? entry.files.promptRewriterEditProjector : undefined;
-  const rewriterWeightBytes = options?.weightBytes ?? (await rewriterFileBytes(entry, task));
-  const targetMaxMemory = rewriterWeightBytes + REWRITER_MAX_MEMORY_OVERHEAD_BYTES;
-  const maxMemoryBytes =
-    options?.limitBytes !== undefined && Number.isFinite(options.limitBytes) && options.limitBytes > 0
-      ? Math.min(targetMaxMemory, Math.floor(options.limitBytes))
-      : targetMaxMemory;
+  const hasLimit = options?.limitBytes !== undefined && Number.isFinite(options.limitBytes) && options.limitBytes > 0;
+  // `Qwen35LoadOptions.maxMemoryBytes` sets the PROCESS-WIDE Metal hard ceiling (`Books::limit()`
+  // takes `min(hard_budget)` across all loaded models and subtracts process-wide `active_bytes`).
+  // Pass the host-level budget ceiling (or omit it when unbounded), never a single-model cap.
+  const maxMemoryBytes = hasLimit ? Math.floor(options.limitBytes!) : undefined;
+  // On tight hosts (< 20 GiB budget, e.g. 24 GiB Macs), pass `null` so native `load_plan`
+  // sizes context dynamically within budget without `ContextAbovePlan` refusal and keeps SSD
+  // prefix-cache staging enabled.
+  const maxContextTokens =
+    hasLimit && options.limitBytes! < REWRITER_FULL_CONTEXT_MIN_LIMIT_BYTES ? null : REWRITER_MAX_CONTEXT_TOKENS;
+  const cacheDisk = options?.cacheDisk;
+  const cacheDiskOff = cacheDisk === '0';
+  const persistPagedCache = cacheDiskOff ? false : options?.persistPagedCache;
+  const cacheDir = !cacheDiskOff && persistPagedCache === true ? options?.cacheDir : undefined;
   const { loadPromptRewriter } = await import('@mlx-node/image');
   return loadPromptRewriter({
     task,
     modelPath,
     ...(mmprojPath !== undefined ? { mmprojPath } : {}),
-    maxContextTokens: REWRITER_MAX_CONTEXT_TOKENS,
-    maxMemoryBytes,
+    maxContextTokens,
+    ...(maxMemoryBytes !== undefined ? { maxMemoryBytes } : {}),
+    ...(cacheDisk !== undefined ? { cacheDisk } : {}),
+    ...(persistPagedCache !== undefined ? { persistPagedCache } : {}),
+    ...(cacheDir !== undefined ? { cacheDir } : {}),
   });
 }
 
@@ -376,6 +451,12 @@ export interface ImageCapabilityOptions {
   /** Frees the chat models and hands their memory back to macOS. */
   releaseChat: () => Promise<void>;
   memory?: () => ImageMemory;
+  /** Optional SSD cache size (`--max-cache-disk`: `'auto'`, decimal byte count, or `'0'` to disable). */
+  cacheDisk?: string;
+  /** Whether the server host has persistent paged KV / state disk cache enabled. */
+  persistPagedCache?: boolean;
+  /** Optional persistent cache root directory (`--cache-dir`); forwarded only when `persistPagedCache` is true and `cacheDisk !== '0'`. */
+  cacheDir?: string;
 }
 
 export interface ImageCapability extends CapabilityAdapter {
@@ -385,6 +466,10 @@ export interface ImageCapability extends CapabilityAdapter {
   hasPromptRewriter(name: string, task: ImageTask): boolean;
   /** Makes the prompt rewriter for `(name, task)` resident in `registry.images`. Runs in the writer slot. */
   resolvePromptRewriter(name: string, task: ImageTask): Promise<void>;
+  /** Whether current host memory headroom suffices for a warm diffusion run without evicting prompt rewriters. */
+  hasDiffusionHeadroom(): boolean;
+  /** Trims cache / evicts LRU resident prompt rewriters (in the writer slot) until warm diffusion headroom recovers. */
+  reclaimDiffusionHeadroom(signal?: AbortSignal): Promise<void>;
 }
 
 export function imageCapability(options: ImageCapabilityOptions): ImageCapability {
@@ -404,6 +489,14 @@ export function imageCapability(options: ImageCapabilityOptions): ImageCapabilit
     return entry !== undefined && hasPromptRewriterFiles(task, entry.files);
   };
 
+  const residentWeightBytes = async (
+    entry: DiscoveredImageModel,
+    resident: ResidentPromptRewriter,
+  ): Promise<number> => {
+    if (resident.weightBytes !== undefined) return resident.weightBytes;
+    return rewriterFileBytes(entry, resident.task);
+  };
+
   const resolve = async (name: string, speed: ImageSpeed): Promise<void> => {
     const entry = entries().find((e) => e.name === name);
     if (entry === undefined) throw new Error(`Unknown image model ${name}`);
@@ -417,15 +510,30 @@ export function imageCapability(options: ImageCapabilityOptions): ImageCapabilit
     const sizes = await fileSizes(entry);
     await registry.images.disposePipeline();
     loadedProjector = undefined;
-    // Keep a co-resident prompt rewriter for this model across diffusion loads; dispose any non-co-resident
-    // or foreign prompt rewriter before planning diffusion memory.
-    const existingRewriter = registry.images.promptRewriter;
-    if (existingRewriter !== null && (!existingRewriter.coResident || existingRewriter.model !== entry.name)) {
-      await registry.images.disposePromptRewriter();
+    // Keep co-resident prompt rewriter(s) for this model across diffusion loads; dispose any
+    // non-co-resident or foreign prompt rewriter before planning diffusion memory.
+    for (const existing of registry.images.promptRewriters) {
+      if (!existing.coResident || existing.model !== entry.name) {
+        await registry.images.disposePromptRewriter(existing.task);
+      }
     }
-    const now = memory();
+    let now = memory();
     if (now.totalBytes < IMAGE_MIN_MEMORY_GB * GIB)
       throw new ImageError('out_of_memory', `Pictures need ${IMAGE_MIN_MEMORY_GB} GB of memory`, 503);
+    // If resident rewriter(s) no longer fit alongside the pipeline (e.g. dual slots exceed budget),
+    // evict least-recently-used rewriters until the remaining set fits alongside diffusion.
+    if (registry.images.promptRewriters.length > 0) {
+      const remaining = [...registry.images.promptRewriters];
+      const weights = await Promise.all(remaining.map((rewriter) => residentWeightBytes(entry, rewriter)));
+      let evictedAny = false;
+      while (remaining.length > 0 && !canCoResidePromptRewriters(weights, sizes, now)) {
+        const victim = remaining.shift()!;
+        weights.shift();
+        await registry.images.disposePromptRewriter(victim.task);
+        evictedAny = true;
+      }
+      if (evictedAny) now = memory();
+    }
     let available = now.availableBytes();
     let plan = planImageLoad(sizes, { ...now, availableBytes: () => available });
     const cacheBytes = positiveBytes(now.cacheBytes);
@@ -452,9 +560,10 @@ export function imageCapability(options: ImageCapabilityOptions): ImageCapabilit
     // On unified memory (macOS), the OS can reclaim idle host pages so 60% immediately free suffices;
     // on discrete CUDA, VRAM held by other GPU processes cannot be reclaimed, so require full needBytes.
     const minAvailable = now.unifiedMemory === false ? plan.needBytes : plan.needBytes * MIN_AVAILABLE_PART;
-    if (available !== undefined && available < minAvailable && registry.images.promptRewriter !== null) {
-      // If a co-resident prompt rewriter is still holding memory when diffusion runs short, evict it as a fallback.
-      await registry.images.disposePromptRewriter();
+    while (available !== undefined && available < minAvailable && registry.images.promptRewriters.length > 0) {
+      // Evict the least-recently-used co-resident prompt rewriter first when diffusion runs short.
+      const oldest = registry.images.promptRewriters[0]!;
+      await registry.images.disposePromptRewriter(oldest.task);
       available = now.availableBytes() ?? available;
     }
     if (available !== undefined && available < minAvailable)
@@ -485,7 +594,7 @@ export function imageCapability(options: ImageCapabilityOptions): ImageCapabilit
     }
     const modelPath = task === 'create' ? entry.files.promptRewriterCreate! : entry.files.promptRewriterEdit!;
     const mmprojPath = task === 'edit' ? entry.files.promptRewriterEditProjector : undefined;
-    const current = registry.images.promptRewriter;
+    const current = registry.images.getPromptRewriter(task);
     if (
       current !== null &&
       current.model === entry.name &&
@@ -494,6 +603,7 @@ export function imageCapability(options: ImageCapabilityOptions): ImageCapabilit
       current.mmprojPath === mmprojPath &&
       current.coResident
     ) {
+      registry.images.touchPromptRewriter(task);
       return;
     }
     const [imageSizes, rewriterBytes] = await Promise.all([fileSizes(entry), rewriterFileBytes(entry, task)]);
@@ -509,7 +619,22 @@ export function imageCapability(options: ImageCapabilityOptions): ImageCapabilit
         503,
       );
     }
-    await registry.images.disposePromptRewriter();
+    // Dispose any stale/non-co-resident rewriter in this task's slot before loading.
+    await registry.images.disposePromptRewriter(task);
+    const otherTask: ImageTask = task === 'create' ? 'edit' : 'create';
+    const otherRewriter = registry.images.getPromptRewriter(otherTask);
+    let otherWeightBytes: number | undefined;
+    if (otherRewriter !== null) {
+      let keepOther = false;
+      if (initialPlan.coResident && otherRewriter.coResident && otherRewriter.model === entry.name) {
+        otherWeightBytes = await residentWeightBytes(entry, otherRewriter);
+        keepOther = canCoResidePromptRewriters([rewriterBytes, otherWeightBytes], imageSizes, initialMemory);
+      }
+      if (!keepOther) {
+        await registry.images.disposePromptRewriter(otherTask);
+        otherWeightBytes = undefined;
+      }
+    }
     if (!initialPlan.coResident && registry.images.resident !== null) {
       await registry.images.disposePipeline();
       loadedProjector = undefined;
@@ -548,6 +673,17 @@ export function imageCapability(options: ImageCapabilityOptions): ImageCapabilit
     }
     const minAvailable = now.unifiedMemory === false ? plan.needBytes : plan.needBytes * MIN_AVAILABLE_PART;
     let coResident = plan.coResident;
+    const stillOther = registry.images.getPromptRewriter(otherTask);
+    if (
+      stillOther !== null &&
+      (!coResident ||
+        (otherWeightBytes !== undefined &&
+          !canCoResidePromptRewriters([rewriterBytes, otherWeightBytes], imageSizes, now)) ||
+        (available !== undefined && available < minAvailable))
+    ) {
+      await registry.images.disposePromptRewriter(otherTask);
+      available = now.availableBytes() ?? available;
+    }
     if (available !== undefined && available < minAvailable && registry.images.resident !== null) {
       await registry.images.disposePipeline();
       loadedProjector = undefined;
@@ -557,9 +693,18 @@ export function imageCapability(options: ImageCapabilityOptions): ImageCapabilit
     }
     if (available !== undefined && available < minAvailable)
       throw new ImageError('out_of_memory', 'Not enough free memory to load the prompt rewriter', 503);
+    const cacheDisk = options.cacheDisk;
+    const cacheDiskOff = cacheDisk === '0';
+    const persistPagedCache = cacheDiskOff
+      ? false
+      : (options.persistPagedCache ?? parsePersistEnv(process.env[PERSIST_PAGED_CACHE_ENV]));
+    const cacheDir = !cacheDiskOff && persistPagedCache === true ? options.cacheDir : undefined;
     const rewriter = await loadPromptRewriter(entry, task, {
       weightBytes: rewriterBytes,
       limitBytes: limit,
+      ...(cacheDisk !== undefined ? { cacheDisk } : {}),
+      ...(persistPagedCache !== undefined ? { persistPagedCache } : {}),
+      ...(cacheDir !== undefined ? { cacheDir } : {}),
     });
     registry.images.setPromptRewriter({
       model: entry.name,
@@ -568,7 +713,42 @@ export function imageCapability(options: ImageCapabilityOptions): ImageCapabilit
       coResident,
       path: modelPath,
       ...(mmprojPath !== undefined ? { mmprojPath } : {}),
+      weightBytes: rewriterBytes,
+      isFresh: () => {
+        const currentEntry = entries().find((e) => e.name === entry.name);
+        if (currentEntry === undefined || !hasPromptRewriterFiles(task, currentEntry.files)) return false;
+        const nextModelPath =
+          task === 'create' ? currentEntry.files.promptRewriterCreate : currentEntry.files.promptRewriterEdit;
+        const nextMmprojPath = task === 'edit' ? currentEntry.files.promptRewriterEditProjector : undefined;
+        return nextModelPath === modelPath && nextMmprojPath === mmprojPath;
+      },
     });
+  };
+
+  const checkDiffusionHeadroom = (): boolean => hasDiffusionHeadroom(memory());
+
+  const reclaimDiffusionHeadroom = async (signal?: AbortSignal): Promise<void> => {
+    if (signal?.aborted || registry.images.promptRewriters.length === 0) return;
+    let now = memory();
+    let lastAvailable = now.availableBytes();
+    const hasHeadroomNow = (mem: ImageMemory, avail: number | undefined): boolean =>
+      hasDiffusionHeadroom({ ...mem, availableBytes: () => avail });
+    if (hasHeadroomNow(now, lastAvailable)) return;
+    // When only free host/device memory is short (not active bytes against the wired limit),
+    // trim MLX's caching allocator pool first before evicting a co-resident prompt rewriter.
+    if (now.activeBytes + WORKING_BYTES <= sharedLimit(now)) {
+      (now.clearCache ?? resolveClearCache())();
+      now = memory();
+      lastAvailable = now.availableBytes() ?? lastAvailable;
+      if (hasHeadroomNow(now, lastAvailable)) return;
+    }
+    while (!signal?.aborted && registry.images.promptRewriters.length > 0 && !hasHeadroomNow(now, lastAvailable)) {
+      const oldest = registry.images.promptRewriters[0]!;
+      await registry.images.disposePromptRewriter(oldest.task);
+      if (signal?.aborted || registry.images.promptRewriters.length === 0) break;
+      now = memory();
+      lastAvailable = now.availableBytes() ?? lastAvailable;
+    }
   };
 
   return {
@@ -578,6 +758,8 @@ export function imageCapability(options: ImageCapabilityOptions): ImageCapabilit
     hasPromptRewriter,
     resolve,
     resolvePromptRewriter,
+    hasDiffusionHeadroom: checkDiffusionHeadroom,
+    reclaimDiffusionHeadroom,
     resolveModel: (name) => resolve(name, 'fine'),
     disposeAll: async () => {
       loadedProjector = undefined;

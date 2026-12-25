@@ -170,6 +170,37 @@ bool metallib_has_prefill_v2_abi(mlx::core::metal::Device& device) {
   return found;
 }
 
+// Validates that the loaded `paged_attn.metallib` carries the Qwen3.5 INT8-vLLM
+// fused QKV-prep kernel (`qwen35_qkv_prep_int8_vllm_d256`, kv_mode = 3).
+// Cached per `MTL::Library*` so steady-state dispatch pays one pointer check.
+bool metallib_has_qwen35_int8_vllm_abi(mlx::core::metal::Device& device) {
+  auto* lib = get_paged_attn_library(device);
+  static std::mutex mu;
+  static MTL::Library* cached_lib = nullptr;
+  static bool cached_result = false;
+  std::lock_guard<std::mutex> lock(mu);
+  if (lib == cached_lib) {
+    return cached_result;
+  }
+  bool found = false;
+  if (lib != nullptr) {
+    auto* names = lib->functionNames();
+    if (names != nullptr) {
+      for (NS::UInteger i = 0; i < names->count(); ++i) {
+        auto* name = names->object<NS::String>(i);
+        if (name != nullptr &&
+            std::string(name->utf8String()) == "qwen35_qkv_prep_int8_vllm_d256") {
+          found = true;
+          break;
+        }
+      }
+    }
+  }
+  cached_lib = lib;
+  cached_result = found;
+  return found;
+}
+
 namespace {
 thread_local bool g_paged_prefill_test_force_no_swa = false;
 } // namespace
@@ -677,17 +708,23 @@ bool grouped_qwen35_shape_matches(
     int query_rows,
     int max_context_len) {
   // Model-free A/B break-even on the target Apple GPU. GQA8 needs a more
-  // conservative cutoff than dense GQA6; the two-row verifier benefits sooner
-  // because the generic path repeats more partition work.
+  // conservative cutoff than dense GQA6; dense 9B (16Q/4KV, GQA4) wins much
+  // earlier on INT8 (4x fewer KV page reads with 128..1024 TGs saturating the
+  // GPU from 2K ctx upward); the two-row verifier benefits sooner because the
+  // generic path repeats more partition work.
   const bool dense_heads = num_q_heads == 24 && num_kv_heads == 4;
+  const bool dense9b_heads = num_q_heads == 16 && num_kv_heads == 4;
   const bool moe_heads = num_q_heads == 16 && num_kv_heads == 2;
-  const int min_context = query_rows == 1
-      ? (moe_heads ? 32768 : 16384)
-      : (moe_heads ? 16384 : 8192);
+  const bool is_int8_cache = cache_dtype == KvDtype::Int8;
+  const int min_context = dense9b_heads
+      ? (query_rows == 1 ? (is_int8_cache ? 2048 : 8192)
+                         : (is_int8_cache ? 2048 : 4096))
+      : (query_rows == 1 ? (moe_heads ? 32768 : 16384)
+                         : (moe_heads ? 16384 : 8192));
   return enabled &&
       io_dtype == KvDtype::Bf16 &&
       (cache_dtype == KvDtype::Bf16 || cache_dtype == KvDtype::Int8) &&
-      num_seqs == 1 && (dense_heads || moe_heads) &&
+      num_seqs == 1 && (dense_heads || dense9b_heads || moe_heads) &&
       head_size == 256 && block_size == 16 &&
       (query_rows == 1 || query_rows == 2) &&
       max_context_len >= min_context;
@@ -1648,6 +1685,27 @@ struct V2WorkspaceAndMeta {
   mlx::core::array tile_meta;
 };
 
+mlx::core::array allocate_v2_tile_meta(
+    int num_tiles,
+    int total_queries,
+    int tile_rows,
+    int max_context_len) {
+  mlx::core::array tile_meta(
+      mlx::core::Shape{3 * std::max(num_tiles, 1)},
+      mlx::core::int32,
+      nullptr,
+      {});
+  tile_meta.set_data(mlx::core::allocator::malloc(tile_meta.nbytes()));
+  int32_t* meta = tile_meta.data<int32_t>();
+  for (int t = 0; t < num_tiles; ++t) {
+    const int end = std::min(total_queries, (t + 1) * tile_rows);
+    meta[3 * t] = max_context_len - (total_queries - end);
+    meta[3 * t + 1] = 0;
+    meta[3 * t + 2] = end - t * tile_rows;
+  }
+  return tile_meta;
+}
+
 // Allocate V2 auxiliary buffers (`exp_sums`, `max_logits`, `tmp_out`) with an
 // explicit INT_MAX overflow guard and, when `tiled == true`, populate the
 // per-tile `{seq_len, 0, rows}` metadata array.
@@ -1690,26 +1748,123 @@ V2WorkspaceAndMeta allocate_v2_workspace_and_meta(
       mlx::core::Shape{tmp_out_size}, partial_dtype, nullptr, {});
   tmp_out.set_data(mlx::core::allocator::malloc(tmp_out.nbytes()));
 
-  mlx::core::array tile_meta(
-      mlx::core::Shape{3 * std::max(num_tiles, 1)},
-      mlx::core::int32,
-      nullptr,
-      {});
-  if (tiled) {
-    tile_meta.set_data(mlx::core::allocator::malloc(tile_meta.nbytes()));
-    int32_t* meta = tile_meta.data<int32_t>();
-    for (int t = 0; t < num_tiles; ++t) {
-      const int end = std::min(total_queries, (t + 1) * tile_rows);
-      meta[3 * t] = max_context_len - (total_queries - end);
-      meta[3 * t + 1] = 0;
-      meta[3 * t + 2] = end - t * tile_rows;
-    }
-  }
+  mlx::core::array tile_meta = tiled
+      ? allocate_v2_tile_meta(num_tiles, total_queries, tile_rows, max_context_len)
+      : mlx::core::array(
+            mlx::core::Shape{3 * std::max(num_tiles, 1)},
+            mlx::core::int32,
+            nullptr,
+            {});
   return V2WorkspaceAndMeta{
       std::move(exp_sums),
       std::move(max_logits),
       std::move(tmp_out),
       std::move(tile_meta)};
+}
+
+struct V2PersistentScratch {
+  // Owns `{exp_sums, max_logits, tmp_out}` in `owner.inputs()` so
+  // `encoder.retain_inputs(owner)` pins every Metal buffer on the unretained
+  // command buffer without calling `add_temporary` (which strips fences).
+  mlx::core::array owner;
+};
+
+using V2ScratchMap = std::unordered_map<int, V2PersistentScratch>;
+
+V2ScratchMap& v2_scratch_pool() {
+  static thread_local V2ScratchMap by_stream;
+  return by_stream;
+}
+
+bool v2_encoder_alive(int stream_index) {
+  auto& local = mlx::core::metal::get_command_encoders();
+  if (local.find(stream_index) != local.end()) {
+    return true;
+  }
+  auto& global = mlx::core::metal::get_global_command_encoders();
+  return global.find(stream_index) != global.end();
+}
+
+void reap_destroyed_v2_scratch(V2ScratchMap& entries) {
+  for (auto it = entries.begin(); it != entries.end();) {
+    // A missing encoder has already synchronized in its destructor.
+    if (v2_encoder_alive(it->first)) {
+      ++it;
+    } else {
+      it = entries.erase(it);
+    }
+  }
+}
+
+constexpr size_t kMaxV2ScratchBytes = size_t(8) << 20; // 8 MiB cap
+
+// Reuse per-stream V2 auxiliary scratch (`exp_sums`, `max_logits`, `tmp_out`)
+// across consecutive V2, varlen-V2, KTM, and Inkling2 V2 paged-attention
+// visits on the same stream (zero per-visit `allocator::malloc`!). Supports
+// both FP32 and BF16/FP16 `tmp_out`. MLX automatically fences back-to-back
+// visits because Stage 1 binds them as outputs (`set_output_array`) and
+// Stage 2 binds them as inputs (`set_input_array`).
+std::optional<V2WorkspaceAndMeta> try_v2_scratch(
+    mlx::core::Stream stream,
+    mlx::core::metal::CommandEncoder& encoder,
+    int exp_sums_size,
+    int tmp_out_size,
+    mlx::core::Dtype partial_dtype) {
+  if (exp_sums_size <= 0 || tmp_out_size <= 0) {
+    return std::nullopt;
+  }
+  const size_t need_bytes =
+      static_cast<size_t>(exp_sums_size) * 2u * sizeof(float) +
+      static_cast<size_t>(tmp_out_size) * partial_dtype.size();
+  if (need_bytes > kMaxV2ScratchBytes) {
+    return std::nullopt;
+  }
+  auto& by_stream = v2_scratch_pool();
+  auto it = by_stream.find(stream.index);
+  if (it != by_stream.end()) {
+    const auto& slots = it->second.owner.inputs();
+    if (slots[2].dtype() == partial_dtype &&
+        slots[0].size() >= static_cast<size_t>(exp_sums_size) &&
+        slots[2].size() >= static_cast<size_t>(tmp_out_size)) {
+      encoder.retain_inputs(it->second.owner);
+      return V2WorkspaceAndMeta{
+          slots[0],
+          slots[1],
+          slots[2],
+          mlx::core::array(mlx::core::Shape{0}, mlx::core::int32, nullptr, {})};
+    }
+  } else {
+    reap_destroyed_v2_scratch(by_stream);
+  }
+  const int alloc_exp = std::max(exp_sums_size, 4096);
+  const int alloc_tmp = std::max(tmp_out_size, 256 * 1024);
+  mlx::core::array exp_sums(
+      mlx::core::Shape{alloc_exp}, mlx::core::float32, nullptr, {});
+  exp_sums.set_data(mlx::core::allocator::malloc(exp_sums.nbytes()));
+  mlx::core::array max_logits(
+      mlx::core::Shape{alloc_exp}, mlx::core::float32, nullptr, {});
+  max_logits.set_data(mlx::core::allocator::malloc(max_logits.nbytes()));
+  mlx::core::array tmp_out(
+      mlx::core::Shape{alloc_tmp}, partial_dtype, nullptr, {});
+  tmp_out.set_data(mlx::core::allocator::malloc(tmp_out.nbytes()));
+  mlx::core::array owner(
+      mlx::core::Shape{},
+      mlx::core::uint8,
+      nullptr,
+      std::vector<mlx::core::array>{exp_sums, max_logits, tmp_out});
+  encoder.retain_inputs(owner);
+  if (it != by_stream.end()) {
+    // Previous dispatches on `encoder` already pinned the old buffers via
+    // `encoder.retain_inputs(old_owner)`, so replacing the entry is safe.
+    it->second.owner = std::move(owner);
+  } else {
+    by_stream.emplace(stream.index, V2PersistentScratch{std::move(owner)});
+  }
+  return V2WorkspaceAndMeta{
+      std::move(exp_sums),
+      std::move(max_logits),
+      std::move(tmp_out),
+      mlx::core::array(mlx::core::Shape{0}, mlx::core::int32, nullptr, {})};
 }
 
 void dispatch_paged_attention_v1_inner(
@@ -1866,18 +2021,40 @@ void dispatch_paged_attention_v2_inner(
   // 64-bit math for the size calculation to detect overflow, then
   // narrow to `int` for the shape constructor with an explicit
   // overflow guard.
-  V2WorkspaceAndMeta ws = allocate_v2_workspace_and_meta(
-      num_seqs,
-      num_q_heads,
-      max_num_partitions,
-      head_size,
-      partial_dtype_for(io_dtype, cache_dtype),
-      /*tiled=*/false,
-      /*num_tiles=*/1,
-      /*total_queries=*/num_seqs,
-      /*tile_rows=*/num_seqs,
-      max_context_len,
-      "V2");
+  const mlx::core::Dtype partial_dtype = partial_dtype_for(io_dtype, cache_dtype);
+  const int64_t exp_sums_size_i64 =
+      static_cast<int64_t>(num_seqs) *
+      static_cast<int64_t>(num_q_heads) *
+      static_cast<int64_t>(max_num_partitions);
+  const int64_t tmp_out_size_i64 =
+      exp_sums_size_i64 * static_cast<int64_t>(head_size);
+  std::optional<V2WorkspaceAndMeta> ws_opt;
+  bool persistent_v2_ws = false;
+  if (exp_sums_size_i64 <= std::numeric_limits<int>::max() &&
+      tmp_out_size_i64 <= std::numeric_limits<int>::max()) {
+    ws_opt = try_v2_scratch(
+        stream,
+        encoder,
+        static_cast<int>(exp_sums_size_i64),
+        static_cast<int>(tmp_out_size_i64),
+        partial_dtype);
+    persistent_v2_ws = ws_opt.has_value();
+  }
+  if (!ws_opt.has_value()) {
+    ws_opt = allocate_v2_workspace_and_meta(
+        num_seqs,
+        num_q_heads,
+        max_num_partitions,
+        head_size,
+        partial_dtype,
+        /*tiled=*/false,
+        /*num_tiles=*/1,
+        /*total_queries=*/num_seqs,
+        /*tile_rows=*/num_seqs,
+        max_context_len,
+        "V2");
+  }
+  V2WorkspaceAndMeta& ws = *ws_opt;
 
   // Stage 1: partitioned attention.
   {
@@ -1962,13 +2139,14 @@ void dispatch_paged_attention_v2_inner(
     encoder.dispatch_threadgroups(grid, group);
   }
 
-  // Hand temporaries to MLX so their refcount survives until the
-  // encoder commits + the kernels complete. After this, the local
-  // references can go out of scope without freeing the GPU buffers
-  // prematurely.
-  encoder.add_temporary(std::move(ws.exp_sums));
-  encoder.add_temporary(std::move(ws.max_logits));
-  encoder.add_temporary(std::move(ws.tmp_out));
+  // Hand non-persistent temporaries to MLX so their refcount survives until
+  // the encoder commits + the kernels complete. Persistent scratch arrays were
+  // already pinned via `encoder.retain_inputs(owner)` in `try_v2_scratch`.
+  if (!persistent_v2_ws) {
+    encoder.add_temporary(std::move(ws.exp_sums));
+    encoder.add_temporary(std::move(ws.max_logits));
+    encoder.add_temporary(std::move(ws.tmp_out));
+  }
 
   (void)stream;
 }
@@ -1996,6 +2174,7 @@ mlx::core::array float_scratch(int64_t elements, const char* what) {
 void dispatch_paged_attention_keys_token_major(
     mlx::core::metal::CommandEncoder& encoder,
     mlx::core::metal::Device& device,
+    mlx::core::Stream stream,
     mlx::core::array& out,
     const mlx::core::array& q,
     const mlx::core::array& k_pool,
@@ -2098,6 +2277,7 @@ void dispatch_paged_attention_keys_token_major(
     int row;
     uint32_t parts;
     bool striped;
+    bool persistent;
     mlx::core::array exp_sums;
     mlx::core::array max_logits;
     mlx::core::array tmp_out;
@@ -2176,14 +2356,40 @@ void dispatch_paged_attention_keys_token_major(
                                     : grouped_stripe_count(
                                           GroupedPagedAttentionKind::Qwen35D256, context);
     const int64_t stats = int64_t{num_q_heads} * parts;
-    // Each row owns its partials: a reduce never reads another row's pass.
-    passes.push_back(RowPartials{
-        row,
-        parts,
-        striped,
-        float_scratch(stats, "exp sums"),
-        float_scratch(stats, "max logits"),
-        float_scratch(stats * head_size, "partials")});
+    const int64_t partial_elems = stats * head_size;
+    // When `num_seqs == 1`, there is a single partial pass so we can reuse the
+    // per-stream persistent scratch pool directly. Multi-row waves launch all
+    // partial passes before reducing and keep independent buffers per row.
+    std::optional<V2WorkspaceAndMeta> ws_opt;
+    if (num_seqs == 1 &&
+        stats <= std::numeric_limits<int>::max() &&
+        partial_elems <= std::numeric_limits<int>::max()) {
+      ws_opt = try_v2_scratch(
+          stream,
+          encoder,
+          static_cast<int>(stats),
+          static_cast<int>(partial_elems),
+          mlx::core::float32);
+    }
+    if (ws_opt.has_value()) {
+      passes.push_back(RowPartials{
+          row,
+          parts,
+          striped,
+          true,
+          std::move(ws_opt->exp_sums),
+          std::move(ws_opt->max_logits),
+          std::move(ws_opt->tmp_out)});
+    } else {
+      passes.push_back(RowPartials{
+          row,
+          parts,
+          striped,
+          false,
+          float_scratch(stats, "exp sums"),
+          float_scratch(stats, "max logits"),
+          float_scratch(partial_elems, "partials")});
+    }
   }
   for (auto& p : passes) {
     encode_partials(p);
@@ -2195,9 +2401,11 @@ void dispatch_paged_attention_keys_token_major(
     encode_reduce(p);
   }
   for (auto& p : passes) {
-    encoder.add_temporary(std::move(p.exp_sums));
-    encoder.add_temporary(std::move(p.max_logits));
-    encoder.add_temporary(std::move(p.tmp_out));
+    if (!p.persistent) {
+      encoder.add_temporary(std::move(p.exp_sums));
+      encoder.add_temporary(std::move(p.max_logits));
+      encoder.add_temporary(std::move(p.tmp_out));
+    }
   }
 }
 
@@ -2267,6 +2475,7 @@ void dispatch_paged_attention_auto(
     dispatch_paged_attention_keys_token_major(
         encoder,
         device,
+        stream,
         out,
         q,
         k_pool,
@@ -2482,18 +2691,46 @@ void dispatch_paged_attention_varlen_v2_inner(
   const int num_tiles = (total_queries + tile_rows - 1) / tile_rows;
 
   // Aux buffers indexed by the tile's q_token_idx: size by tile_rows.
-  V2WorkspaceAndMeta ws = allocate_v2_workspace_and_meta(
-      tile_rows,
-      num_q_heads,
-      max_num_partitions,
-      head_size,
-      partial_dtype_for(io_dtype, cache_dtype),
-      tiled,
-      num_tiles,
-      total_queries,
-      tile_rows,
-      max_context_len,
-      "V2 varlen");
+  const mlx::core::Dtype partial_dtype = partial_dtype_for(io_dtype, cache_dtype);
+  const int64_t exp_sums_size_i64 =
+      static_cast<int64_t>(tile_rows) *
+      static_cast<int64_t>(num_q_heads) *
+      static_cast<int64_t>(max_num_partitions);
+  const int64_t tmp_out_size_i64 =
+      exp_sums_size_i64 * static_cast<int64_t>(head_size);
+  std::optional<V2WorkspaceAndMeta> ws_opt;
+  bool persistent_v2_ws = false;
+  if (exp_sums_size_i64 <= std::numeric_limits<int>::max() &&
+      tmp_out_size_i64 <= std::numeric_limits<int>::max()) {
+    ws_opt = try_v2_scratch(
+        stream,
+        encoder,
+        static_cast<int>(exp_sums_size_i64),
+        static_cast<int>(tmp_out_size_i64),
+        partial_dtype);
+    if (ws_opt.has_value()) {
+      persistent_v2_ws = true;
+      if (tiled) {
+        ws_opt->tile_meta = allocate_v2_tile_meta(
+            num_tiles, total_queries, tile_rows, max_context_len);
+      }
+    }
+  }
+  if (!ws_opt.has_value()) {
+    ws_opt = allocate_v2_workspace_and_meta(
+        tile_rows,
+        num_q_heads,
+        max_num_partitions,
+        head_size,
+        partial_dtype,
+        tiled,
+        num_tiles,
+        total_queries,
+        tile_rows,
+        max_context_len,
+        "V2 varlen");
+  }
+  V2WorkspaceAndMeta& ws = *ws_opt;
 
   const int32_t q_stride = num_q_heads * head_size;
   for (int t = 0; t < num_tiles; ++t) {
@@ -2623,9 +2860,11 @@ void dispatch_paged_attention_varlen_v2_inner(
   if (tiled) {
     encoder.add_temporary(std::move(ws.tile_meta));
   }
-  encoder.add_temporary(std::move(ws.exp_sums));
-  encoder.add_temporary(std::move(ws.max_logits));
-  encoder.add_temporary(std::move(ws.tmp_out));
+  if (!persistent_v2_ws) {
+    encoder.add_temporary(std::move(ws.exp_sums));
+    encoder.add_temporary(std::move(ws.max_logits));
+    encoder.add_temporary(std::move(ws.tmp_out));
+  }
 
   (void)stream;
 }
@@ -3411,9 +3650,33 @@ void dispatch_qwen35_qkv_prep(
     mlx::core::array& k_scale,
     mlx::core::array& v_scale,
     const Qwen35QkvPrepParams& params,
-    bool is_int8_ktm) {
-  const std::string name = is_int8_ktm ? "qwen35_qkv_prep_int8_ktm_d256"
-                                       : "qwen35_qkv_prep_bf16_vllm_d256";
+    uint32_t kv_mode) {
+  const uint32_t base_kv_mode = kv_mode & 0xffu;
+  std::string name;
+  bool has_scales = false;
+  if (base_kv_mode == 0u) {
+    name = "qwen35_qkv_prep_int8_ktm_d256";
+    has_scales = true;
+  } else if (base_kv_mode == 1u) {
+    name = "qwen35_qkv_prep_bf16_vllm_d256";
+    has_scales = false;
+  } else if (base_kv_mode == 3u) {
+    if (k_pool.ndim() != 5 || v_pool.ndim() != 4 ||
+        k_scale.ndim() != 3 || v_scale.ndim() != 3 ||
+        k_pool.dtype() != mlx::core::int8 ||
+        v_pool.dtype() != mlx::core::int8 ||
+        k_scale.dtype() != mlx::core::float32 ||
+        v_scale.dtype() != mlx::core::float32) {
+      throw std::invalid_argument(
+          "[qwen35_qkv_prep] kv_mode=3 (INT8-vLLM) requires rank-5 int8 k_pool, "
+          "rank-4 int8 v_pool, and rank-3 float32 k_scale/v_scale");
+    }
+    name = "qwen35_qkv_prep_int8_vllm_d256";
+    has_scales = true;
+  } else {
+    throw std::invalid_argument(
+        "[qwen35_qkv_prep] unsupported kv_mode " + std::to_string(base_kv_mode));
+  }
   thread_local const void* cached_dev = nullptr;
   thread_local std::unordered_map<std::string, MTL::ComputePipelineState*> cache;
   const void* cur_dev = static_cast<const void*>(device.mtl_device());
@@ -3441,7 +3704,7 @@ void dispatch_qwen35_qkv_prep(
   encoder.set_output_array(q_staged, 6);
   bind_inplace_pool_output(encoder, k_pool, 7);
   bind_inplace_pool_output(encoder, v_pool, 8);
-  if (is_int8_ktm) {
+  if (has_scales) {
     bind_inplace_pool_output(encoder, k_scale, 9);
     bind_inplace_pool_output(encoder, v_scale, 10);
   } else {
@@ -3580,109 +3843,10 @@ const std::string& inkling2_prefill_reduce_name(bool r16 = false) {
   return r16 ? name_r16 : name;
 }
 
-struct Inkling2V2PersistentScratch {
-  // Owns `{exp_sums, max_logits, tmp_out}` in `owner.inputs()` so
-  // `encoder.retain_inputs(owner)` pins every Metal buffer on the unretained
-  // command buffer without calling `add_temporary` (which strips fences).
-  mlx::core::array owner;
-};
-
-using Inkling2V2ScratchMap = std::unordered_map<int, Inkling2V2PersistentScratch>;
-
-Inkling2V2ScratchMap& inkling2_v2_scratch_pool() {
-  static thread_local Inkling2V2ScratchMap by_stream;
-  return by_stream;
-}
-
-bool inkling2_v2_encoder_alive(int stream_index) {
-  auto& local = mlx::core::metal::get_command_encoders();
-  if (local.find(stream_index) != local.end()) {
-    return true;
-  }
-  auto& global = mlx::core::metal::get_global_command_encoders();
-  return global.find(stream_index) != global.end();
-}
-
-void reap_destroyed_inkling2_v2_scratch(Inkling2V2ScratchMap& entries) {
-  for (auto it = entries.begin(); it != entries.end();) {
-    // A missing encoder has already synchronized in its destructor.
-    if (inkling2_v2_encoder_alive(it->first)) {
-      ++it;
-    } else {
-      it = entries.erase(it);
-    }
-  }
-}
-
-constexpr size_t kInkling2MaxV2ScratchBytes = size_t(4) << 20; // 4 MiB cap
-
-// Reuse per-stream FP32 V2 auxiliary scratch (`exp_sums`, `max_logits`, `tmp_out`)
-// across consecutive Inkling2 V2 paged-attention visits on the same stream (zero
-// per-visit `allocator::malloc`!). MLX automatically fences back-to-back visits
-// because Stage 1 binds them as outputs and Stage 2 binds them as inputs.
-std::optional<V2WorkspaceAndMeta> try_inkling2_v2_scratch(
-    mlx::core::Stream stream,
-    mlx::core::metal::CommandEncoder& encoder,
-    int exp_sums_size,
-    int tmp_out_size) {
-  const size_t need_bytes =
-      (static_cast<size_t>(exp_sums_size) * 2u + static_cast<size_t>(tmp_out_size)) *
-      sizeof(float);
-  if (need_bytes > kInkling2MaxV2ScratchBytes) {
-    return std::nullopt;
-  }
-  auto& by_stream = inkling2_v2_scratch_pool();
-  auto it = by_stream.find(stream.index);
-  if (it != by_stream.end()) {
-    const auto& slots = it->second.owner.inputs();
-    if (slots[0].size() >= static_cast<size_t>(exp_sums_size) &&
-        slots[2].size() >= static_cast<size_t>(tmp_out_size)) {
-      encoder.retain_inputs(it->second.owner);
-      return V2WorkspaceAndMeta{
-          slots[0],
-          slots[1],
-          slots[2],
-          mlx::core::array(Shape{0}, mlx::core::int32, nullptr, {})};
-    }
-  } else {
-    reap_destroyed_inkling2_v2_scratch(by_stream);
-  }
-  const int alloc_exp = std::max(exp_sums_size, 4096);
-  const int alloc_tmp = std::max(tmp_out_size, 256 * 1024);
-  mlx::core::array exp_sums(
-      mlx::core::Shape{alloc_exp}, mlx::core::float32, nullptr, {});
-  exp_sums.set_data(mlx::core::allocator::malloc(exp_sums.nbytes()));
-  mlx::core::array max_logits(
-      mlx::core::Shape{alloc_exp}, mlx::core::float32, nullptr, {});
-  max_logits.set_data(mlx::core::allocator::malloc(max_logits.nbytes()));
-  mlx::core::array tmp_out(
-      mlx::core::Shape{alloc_tmp}, mlx::core::float32, nullptr, {});
-  tmp_out.set_data(mlx::core::allocator::malloc(tmp_out.nbytes()));
-  mlx::core::array owner(
-      mlx::core::Shape{},
-      mlx::core::uint8,
-      nullptr,
-      std::vector<mlx::core::array>{exp_sums, max_logits, tmp_out});
-  encoder.retain_inputs(owner);
-  if (it != by_stream.end()) {
-    // Previous dispatches on `encoder` already pinned the old buffers via
-    // `encoder.retain_inputs(old_owner)`, so replacing the entry is safe.
-    it->second.owner = std::move(owner);
-  } else {
-    by_stream.emplace(
-        stream.index, Inkling2V2PersistentScratch{std::move(owner)});
-  }
-  return V2WorkspaceAndMeta{
-      std::move(exp_sums),
-      std::move(max_logits),
-      std::move(tmp_out),
-      mlx::core::array(Shape{0}, mlx::core::int32, nullptr, {})};
-}
-
 } // namespace
 
 void clear_inkling2_v2_scratch() {
-  inkling2_v2_scratch_pool().clear();
+  v2_scratch_pool().clear();
 }
 
 std::vector<std::string> inkling2_paged_kernel_names() {
@@ -4069,11 +4233,12 @@ void dispatch_inkling2_paged_attention_auto(
   if (!tiled &&
       exp_sums_size_i64 <= std::numeric_limits<int>::max() &&
       tmp_out_size_i64 <= std::numeric_limits<int>::max()) {
-    ws_opt = try_inkling2_v2_scratch(
+    ws_opt = try_v2_scratch(
         stream,
         encoder,
         static_cast<int>(exp_sums_size_i64),
-        static_cast<int>(tmp_out_size_i64));
+        static_cast<int>(tmp_out_size_i64),
+        mlx::core::float32);
     persistent_v2_ws = ws_opt.has_value();
   }
   if (!ws_opt.has_value()) {

@@ -3,7 +3,9 @@ use std::io::Cursor;
 use image::{DynamicImage, ImageFormat, RgbImage};
 use mlx_core::models::gemma4::image_processor::Gemma4ImageProcessor;
 use mlx_core::vision::processing::ImageProcessorConfig;
-use mlx_core::vision::qwen::processing::QwenImageProcessor;
+use mlx_core::vision::qwen::processing::{
+    QwenImageProcessor, parallel_raw_decode_workers_for_test,
+};
 
 // Valid 1x1 GIF89a image with a two-entry global color table.
 const ONE_PIXEL_GIF: &[u8] = &[
@@ -257,8 +259,8 @@ fn process_many_with_decoded_parallel_matches_sequential_and_propagates_errors()
         .unwrap();
     assert_matches_seq(&mixed_seq, "mixed sequential fallback");
 
-    // 3. Encoded `process_many` multi-image batch (sequential decode path with
-    //    single MxArray upload + CPU grids_thw_raw).
+    // 3. Encoded `process_many` multi-image batch (parallel bounded-memory
+    //    decode path with single MxArray upload + CPU grids_thw_raw).
     let encoded_many = processor
         .process_many(&[
             raw0.as_slice(),
@@ -267,7 +269,7 @@ fn process_many_with_decoded_parallel_matches_sequential_and_propagates_errors()
             raw3.as_slice(),
         ])
         .unwrap();
-    assert_matches_seq(&encoded_many, "encoded process_many sequential");
+    assert_matches_seq(&encoded_many, "encoded process_many parallel");
 
     // Single-image fast path (no thread spawn) for both APIs
     let single_seq = processor.process_bytes(&raw1).unwrap();
@@ -341,15 +343,26 @@ fn process_many_with_decoded_parallel_matches_sequential_and_propagates_errors()
         .expect("parallel batch with reversed invalid decoded images must fail");
     assert_eq!(par_multi_err_h_first.reason, zero_h_err.reason);
 
-    // Error propagation & lowest-index ordering on ENCODED `process_many` (sequential path):
-    // corrupt bytes vs valid-PNG extreme aspect ratio (> 200:1) have distinct errors.
+    // Error propagation & lowest-index ordering on ENCODED `process_many`:
+    // both corrupt bytes (falls back to sequential) and valid-PNG extreme
+    // aspect ratios (> 200:1, exercises the parallel worker path) must
+    // deterministically propagate the lowest failing index's error.
     let corrupt_bytes: &[u8] = b"not a valid image payload";
     let extreme_aspect_png = png(300, 1);
+    let extreme_aspect_tall_png = png(1, 400);
     let corrupt_err = processor.process_bytes(corrupt_bytes).err().unwrap();
     let aspect_err = processor.process_bytes(&extreme_aspect_png).err().unwrap();
+    let aspect_tall_err = processor
+        .process_bytes(&extreme_aspect_tall_png)
+        .err()
+        .unwrap();
     assert_ne!(
         corrupt_err.reason, aspect_err.reason,
         "corrupt payload and extreme-aspect PNG must produce distinct errors"
+    );
+    assert_ne!(
+        aspect_err.reason, aspect_tall_err.reason,
+        "distinct extreme-aspect PNGs must produce distinct errors"
     );
 
     let encoded_corrupt_err = processor
@@ -384,6 +397,29 @@ fn process_many_with_decoded_parallel_matches_sequential_and_propagates_errors()
         .err()
         .expect("process_many with reversed invalid images must fail");
     assert_eq!(encoded_aspect_first.reason, aspect_err.reason);
+
+    // Parallel encoded decode error ordering (all PNG headers valid -> workers run in parallel).
+    let encoded_par_wide_first = processor
+        .process_many(&[
+            raw0.as_slice(),
+            extreme_aspect_png.as_slice(),
+            raw2.as_slice(),
+            extreme_aspect_tall_png.as_slice(),
+        ])
+        .err()
+        .expect("parallel encoded process_many with two invalid aspect PNGs must fail");
+    assert_eq!(encoded_par_wide_first.reason, aspect_err.reason);
+
+    let encoded_par_tall_first = processor
+        .process_many(&[
+            raw0.as_slice(),
+            extreme_aspect_tall_png.as_slice(),
+            raw2.as_slice(),
+            extreme_aspect_png.as_slice(),
+        ])
+        .err()
+        .expect("parallel encoded process_many with reversed invalid aspect PNGs must fail");
+    assert_eq!(encoded_par_tall_first.reason, aspect_tall_err.reason);
 
     // Mixed batch (falls back to sequential) also returns lowest failing index's error.
     let mixed_multi_err = processor
@@ -462,4 +498,301 @@ fn with_max_pixels_caps_resize_geometry_and_processing() {
     let tiny_grid = tiny_cap.plan_grid_thw(2048, 2048).unwrap();
     let tiny_pixels = (tiny_grid[1] * 16) * (tiny_grid[2] * 16);
     assert!(tiny_pixels > 0 && tiny_pixels <= 147384);
+}
+
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn png_ihdr(width: u32, height: u32, bit_depth: u8, color_type: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(33);
+    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    out.extend_from_slice(&13u32.to_be_bytes());
+    let mut ihdr = Vec::with_capacity(17);
+    ihdr.extend_from_slice(b"IHDR");
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(bit_depth);
+    ihdr.push(color_type);
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter
+    ihdr.push(0); // interlace
+    let crc = png_crc32(&ihdr);
+    out.extend_from_slice(&ihdr);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out
+}
+
+#[test]
+fn parallel_raw_decode_workers_budgets_16bit_png_bpp() {
+    let default_proc = QwenImageProcessor::new(None);
+    let capped_1024 = default_proc.with_max_pixels(Some(1024 * 1024));
+    let no_resize_4096 = QwenImageProcessor::new(Some(ImageProcessorConfig {
+        min_pixels: 32 * 32,
+        max_pixels: 4096 * 4096,
+        patch_size: 16,
+        temporal_patch_size: 2,
+        merge_size: 2,
+        image_mean: vec![0.5; 3],
+        image_std: vec![0.5; 3],
+        do_rescale: true,
+        do_normalize: true,
+    }));
+
+    // Codex R3-#4 regression: two 4096x4096 16-bit gray-alpha PNGs resized to
+    // ~1024x1024 allocate decoded 64 MiB + vertical_sample Rgba32FImage
+    // (4096*1024*16 = 64 MiB) + resized 4 MiB = 132 MiB > 128 MiB -> 1 worker!
+    let gray_alpha16_4096 = png_ihdr(4096, 4096, 16, 4);
+    assert_eq!(
+        parallel_raw_decode_workers_for_test(
+            &capped_1024,
+            &[&gray_alpha16_4096, &gray_alpha16_4096]
+        ),
+        1
+    );
+    assert_eq!(
+        parallel_raw_decode_workers_for_test(
+            &capped_1024,
+            &[
+                &gray_alpha16_4096,
+                &gray_alpha16_4096,
+                &gray_alpha16_4096,
+                &gray_alpha16_4096
+            ]
+        ),
+        1
+    );
+    // Under the default Qwen3.5-VL processor (dst 1664x1664), vertical_sample
+    // is even larger (4096*1664*16 = 104 MiB, total ~178.6 MiB) -> 1 worker.
+    assert_eq!(
+        parallel_raw_decode_workers_for_test(
+            &default_proc,
+            &[&gray_alpha16_4096, &gray_alpha16_4096]
+        ),
+        1
+    );
+
+    // 4096x4096 16-bit grayscale, 8-bit RGBA, 16-bit RGB, and 16-bit RGBA all
+    // exceed 128 MiB once resize workspace is included -> 1 worker.
+    let gray16_4096 = png_ihdr(4096, 4096, 16, 0);
+    let rgba8_4096 = png_ihdr(4096, 4096, 8, 6);
+    let rgb16_4096 = png_ihdr(4096, 4096, 16, 2);
+    let rgba16_4096 = png_ihdr(4096, 4096, 16, 6);
+    for raw in [&gray16_4096, &rgba8_4096, &rgb16_4096, &rgba16_4096] {
+        assert_eq!(
+            parallel_raw_decode_workers_for_test(&capped_1024, &[raw, raw]),
+            1
+        );
+        assert_eq!(
+            parallel_raw_decode_workers_for_test(&default_proc, &[raw, raw, raw, raw]),
+            1
+        );
+    }
+
+    // Normal 1024x1024 8-bit PNGs get full 4-worker parallelism both when
+    // exact-size (resize skipped: 4 MiB) and when resized (e.g. 1024x1020 ->
+    // 1024x1024: ~4 MiB + 16 MiB + 4 MiB = ~24 MiB -> 4 workers).
+    let rgba8_1024_exact = png_ihdr(1024, 1024, 8, 6);
+    let rgba8_1024_resized = png_ihdr(1024, 1020, 8, 6);
+    assert_eq!(
+        parallel_raw_decode_workers_for_test(
+            &capped_1024,
+            &[
+                &rgba8_1024_exact,
+                &rgba8_1024_exact,
+                &rgba8_1024_exact,
+                &rgba8_1024_exact
+            ]
+        ),
+        4
+    );
+    assert_eq!(
+        parallel_raw_decode_workers_for_test(
+            &capped_1024,
+            &[
+                &rgba8_1024_resized,
+                &rgba8_1024_resized,
+                &rgba8_1024_resized,
+                &rgba8_1024_resized
+            ]
+        ),
+        4
+    );
+    assert_eq!(
+        parallel_raw_decode_workers_for_test(
+            &default_proc,
+            &[
+                &rgba8_1024_resized,
+                &rgba8_1024_resized,
+                &rgba8_1024_resized,
+                &rgba8_1024_resized
+            ]
+        ),
+        4
+    );
+
+    // 2048x2048 resized to 1024x1024 (`capped_1024`):
+    // - 8-bit RGBA: 16 MiB + 32 MiB + 4 MiB = 52 MiB -> 2 workers.
+    // - 16-bit RGBA: 32 MiB + 32 MiB + 8 MiB = 72 MiB -> 1 worker.
+    let rgba8_2048 = png_ihdr(2048, 2048, 8, 6);
+    let rgba16_2048 = png_ihdr(2048, 2048, 16, 6);
+    assert_eq!(
+        parallel_raw_decode_workers_for_test(
+            &capped_1024,
+            &[&rgba8_2048, &rgba8_2048, &rgba8_2048, &rgba8_2048]
+        ),
+        2
+    );
+    assert_eq!(
+        parallel_raw_decode_workers_for_test(
+            &capped_1024,
+            &[&rgba16_2048, &rgba16_2048, &rgba16_2048, &rgba16_2048]
+        ),
+        1
+    );
+
+    // 1500x1500 resized to 1024x1024 (`capped_1024`):
+    // - 8-bit RGBA: ~8.6 + ~23.4 + 4 = ~36.0 MiB -> 3 workers.
+    // - 16-bit RGBA: ~17.2 + ~23.4 + 8 = ~48.6 MiB -> 2 workers.
+    let rgba8_1500 = png_ihdr(1500, 1500, 8, 6);
+    let rgba16_1500 = png_ihdr(1500, 1500, 16, 6);
+    assert_eq!(
+        parallel_raw_decode_workers_for_test(
+            &capped_1024,
+            &[&rgba8_1500, &rgba8_1500, &rgba8_1500, &rgba8_1500]
+        ),
+        3
+    );
+    assert_eq!(
+        parallel_raw_decode_workers_for_test(
+            &capped_1024,
+            &[&rgba16_1500, &rgba16_1500, &rgba16_1500, &rgba16_1500]
+        ),
+        2
+    );
+
+    // When source dimensions already match planned dimensions (no resize),
+    // resize workspace is 0: 4096x4096 8-bit RGBA is 64 MiB (2 workers),
+    // while 4096x4096 16-bit RGBA is 128 MiB (1 worker).
+    assert_eq!(
+        parallel_raw_decode_workers_for_test(
+            &no_resize_4096,
+            &[&rgba8_4096, &rgba8_4096, &rgba8_4096, &rgba8_4096]
+        ),
+        2
+    );
+    assert_eq!(
+        parallel_raw_decode_workers_for_test(&no_resize_4096, &[&rgba16_4096, &rgba16_4096]),
+        1
+    );
+
+    // Mixed batch uses worst-case image footprint; invalid headers and
+    // `plan_geometry` errors (extreme aspect ratio) fall back to 1 worker.
+    let small_rgb8 = png_ihdr(64, 64, 8, 2);
+    let extreme_aspect = png_ihdr(300, 1, 8, 2);
+    assert_eq!(
+        parallel_raw_decode_workers_for_test(&capped_1024, &[&small_rgb8, &rgba16_2048]),
+        1
+    );
+    assert_eq!(
+        parallel_raw_decode_workers_for_test(
+            &capped_1024,
+            &[small_rgb8.as_slice(), &b"not a valid image"[..]]
+        ),
+        1
+    );
+    assert_eq!(
+        parallel_raw_decode_workers_for_test(&capped_1024, &[&small_rgb8, &extreme_aspect]),
+        1
+    );
+    assert_eq!(
+        parallel_raw_decode_workers_for_test(
+            &default_proc,
+            &[ONE_PIXEL_GIF, ONE_PIXEL_GIF, ONE_PIXEL_GIF, ONE_PIXEL_GIF]
+        ),
+        4
+    );
+}
+
+#[test]
+fn process_many_16bit_rgba_png_matches_sequential() {
+    use mlx_core::vision::processing::aggregate_processed_images;
+
+    let processor = QwenImageProcessor::new(Some(ImageProcessorConfig {
+        min_pixels: 32 * 32,
+        max_pixels: 96 * 96,
+        patch_size: 16,
+        temporal_patch_size: 2,
+        merge_size: 2,
+        image_mean: vec![0.5; 3],
+        image_std: vec![0.5; 3],
+        do_rescale: true,
+        do_normalize: true,
+    }));
+
+    let make_rgba16_png = |width: u32, height: u32, seed: u32| -> Vec<u8> {
+        let img = image::ImageBuffer::from_fn(width, height, |x, y| {
+            image::Rgba([
+                ((x * 1021 + y * 509 + seed * 4099) & 0xffff) as u16,
+                ((x * 733 + y * 1423 + seed * 6151) & 0xffff) as u16,
+                ((x * 1871 + y * 311 + seed * 8191) & 0xffff) as u16,
+                u16::MAX,
+            ])
+        });
+        let raw = encode_png_dynamic(&DynamicImage::ImageRgba16(img));
+        // Confirm the encoded PNG header really is 16-bit RGBA (bit_depth=16, color_type=6).
+        assert_eq!(raw[24], 16);
+        assert_eq!(raw[25], 6);
+        raw
+    };
+
+    let raw0 = make_rgba16_png(64, 64, 1);
+    let raw1 = make_rgba16_png(64, 48, 2);
+    let raw2 = make_rgba16_png(48, 64, 3);
+    let raw3 = make_rgba16_png(50, 50, 4);
+    let batch_refs = [
+        raw0.as_slice(),
+        raw1.as_slice(),
+        raw2.as_slice(),
+        raw3.as_slice(),
+    ];
+
+    assert_eq!(
+        parallel_raw_decode_workers_for_test(&processor, &batch_refs),
+        4
+    );
+
+    let seq = aggregate_processed_images(vec![
+        processor.process_bytes(&raw0).unwrap(),
+        processor.process_bytes(&raw1).unwrap(),
+        processor.process_bytes(&raw2).unwrap(),
+        processor.process_bytes(&raw3).unwrap(),
+    ])
+    .unwrap();
+    let par = processor.process_many(&batch_refs).unwrap();
+
+    assert_eq!(
+        par.pixel_values().shape().unwrap().as_ref(),
+        seq.pixel_values().shape().unwrap().as_ref()
+    );
+    assert_eq!(
+        par.pixel_values().to_float32().unwrap().as_ref(),
+        seq.pixel_values().to_float32().unwrap().as_ref()
+    );
+    assert_eq!(
+        par.grid_thw().to_int32().unwrap().as_ref(),
+        seq.grid_thw().to_int32().unwrap().as_ref()
+    );
+    assert_eq!(par.grids_thw_raw(), seq.grids_thw_raw());
 }

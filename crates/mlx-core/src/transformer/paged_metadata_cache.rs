@@ -388,8 +388,8 @@ impl PagedMetadataCache {
                     && cache.first_block == first_block
             })
             .map(|cache| cache.block_table.clone());
-        let (block_table_arr, rebuilt_block_table) = match cached_block_table {
-            Some(block_table_arr) => (block_table_arr, false),
+        let block_table_arr = match cached_block_table {
+            Some(block_table_arr) => block_table_arr,
             None => {
                 let block_ids = build_decode_block_ids(block_table, first_block);
                 debug_assert_eq!(block_ids.len(), block_count as usize);
@@ -401,22 +401,16 @@ impl PagedMetadataCache {
                         ));
                     }
                 }
-                let array = MxArray::from_int32(&block_ids, &[1, block_count as i64])
-                    .map_err(|e| format!("gather_kv_for_decode_graph block_table: {e}"))?;
-                (array, true)
+                MxArray::from_int32(&block_ids, &[1, block_count as i64])
+                    .map_err(|e| format!("gather_kv_for_decode_graph block_table: {e}"))?
             }
         };
+        // Never mutate the old scalar array in place: already-scheduled lazy
+        // attention graphs may still retain it as their context lens.
+        // `MxArray::from_int32` constructs already-available host-backed arrays
+        // (`Status::available`), so no `eval_arrays` FFI round-trip is needed.
         let seq_lens_arr = MxArray::from_int32(&[recorded_i32], &[1])
             .map_err(|e| format!("gather_kv_for_decode_graph seq_lens: {e}"))?;
-        if rebuilt_block_table {
-            MxArray::eval_arrays(&[&block_table_arr, &seq_lens_arr])
-                .map_err(|e| format!("gather_kv_for_decode_graph metadata eval: {e}"))?;
-        } else {
-            // Never mutate the old scalar array in place: already-scheduled
-            // lazy attention graphs may still retain it as their context lens.
-            MxArray::eval_arrays(&[&seq_lens_arr])
-                .map_err(|e| format!("gather_kv_for_decode_graph seq_lens eval: {e}"))?;
-        }
 
         self.request.decode_attention_inputs_cache = Some(DecodePagedAttentionInputsCache {
             first_block,

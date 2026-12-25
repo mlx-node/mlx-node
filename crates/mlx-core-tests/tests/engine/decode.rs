@@ -1951,4 +1951,830 @@ mod run_decode_loop_tests {
         assert_eq!(out.generated, vec![ANSWER_0, OPEN, OPEN]);
         assert!(step.ledger.contains(&"lazy_forward"));
     }
+
+    // ---- stochastic + presence-bitmap submit-ahead (lazy-token pipelined) arm ----
+
+    struct StochasticSpreadStep {
+        vocab: i64,
+        forward_calls: usize,
+        /// Optional scripted dominant token per call (10.0 logit) to deterministically
+        /// hit EOS / repetition boundaries while still exercising stochastic draws.
+        forced_peak: Option<Vec<u32>>,
+        supports_stochastic_pipeline: bool,
+        records: Vec<Option<u32>>,
+        ledger: Vec<&'static str>,
+        fail_lazy_forward_at: Option<usize>,
+    }
+
+    impl StochasticSpreadStep {
+        fn new(vocab: i64, forced_peak: Option<Vec<u32>>, supports_stochastic: bool) -> Self {
+            Self {
+                vocab,
+                forward_calls: 0,
+                forced_peak,
+                supports_stochastic_pipeline: supports_stochastic,
+                records: Vec::new(),
+                ledger: Vec::new(),
+                fail_lazy_forward_at: None,
+            }
+        }
+
+        fn make_logits(&mut self) -> Result<(MxArray, bool)> {
+            let call = self.forward_calls;
+            self.forward_calls += 1;
+            let mut v = vec![0.0f32; self.vocab as usize];
+            if let Some(peaks) = &self.forced_peak {
+                let target = peaks[call.min(peaks.len().saturating_sub(1))] as usize;
+                v[target] = 10.0;
+            } else {
+                for (tok, slot) in v.iter_mut().enumerate() {
+                    let phase = ((tok + call * 3) % (self.vocab as usize)) as f32;
+                    *slot = 1.0 + phase * 0.2;
+                }
+            }
+            Ok((MxArray::from_float32(&v, &[1, self.vocab])?, false))
+        }
+    }
+
+    impl DecodeStep for StochasticSpreadStep {
+        fn forward(&mut self, _input_ids: &MxArray) -> Result<(MxArray, bool)> {
+            self.ledger.push("forward");
+            self.make_logits()
+        }
+
+        fn eval_step(&mut self, next_token: &MxArray, logits: &MxArray, budget_forced: bool) {
+            MxArray::async_eval_arrays(&[next_token]);
+            if budget_forced {
+                logits.eval();
+            }
+        }
+
+        fn supports_token_pipeline(&self) -> bool {
+            self.supports_stochastic_pipeline
+        }
+
+        fn supports_stochastic_token_pipeline(&self) -> bool {
+            self.supports_stochastic_pipeline
+        }
+
+        fn forward_with_lazy_token(&mut self, _input_ids: &MxArray) -> Result<(MxArray, bool)> {
+            self.ledger.push("lazy_forward");
+            self.records.push(None);
+            if self.fail_lazy_forward_at == Some(self.records.len() - 1) {
+                self.records.pop();
+                return Err(Error::from_reason(
+                    "injected stochastic speculative forward failure",
+                ));
+            }
+            self.make_logits()
+        }
+
+        fn commit_lazy_token(&mut self, token_id: u32) -> Result<()> {
+            self.ledger.push("commit");
+            match self.records.last_mut() {
+                Some(slot) if slot.is_none() => {
+                    *slot = Some(token_id);
+                    Ok(())
+                }
+                _ => Err(Error::from_reason(
+                    "commit_lazy_token without a pending placeholder",
+                )),
+            }
+        }
+
+        fn rollback_lazy_step(&mut self) -> Result<()> {
+            self.ledger.push("rollback");
+            self.records
+                .pop()
+                .map(|_| ())
+                .ok_or_else(|| Error::from_reason("rollback_lazy_step with no recorded step"))
+        }
+    }
+
+    #[test]
+    fn rng_state_save_and_restore_preserves_exact_draw_sequence() {
+        unsafe { mlx_sys::mlx_seed(0x5eed_cafe) };
+        let probe = MxArray::from_float32(&[0.0; 256], &[16, 16]).unwrap();
+
+        let saved = mlx_core::sampling::RngState::save().unwrap();
+        let first = mlx_core::sampling::sample(&probe, None)
+            .unwrap()
+            .to_int32()
+            .unwrap()
+            .to_vec();
+        let _extra = mlx_core::sampling::sample(&probe, None)
+            .unwrap()
+            .to_int32()
+            .unwrap();
+        saved.restore();
+
+        let replayed = mlx_core::sampling::sample(&probe, None)
+            .unwrap()
+            .to_int32()
+            .unwrap()
+            .to_vec();
+        assert_eq!(replayed, first);
+    }
+
+    #[test]
+    fn stochastic_pipelined_arm_matches_serial_tokens_and_rng_across_stops() {
+        fn run<S: DecodeStep>(
+            step: &mut S,
+            stop: &str,
+            params: &ChatParams,
+        ) -> (Vec<u32>, String, Vec<i32>) {
+            let mut tracker = ReasoningTracker::new(false, None, &[]);
+            let mut profiler = DecodeProfiler::new("test", "stoch_pipe");
+            let mut generated = Vec::new();
+            let mut history = Vec::new();
+            let mut finish = String::from("length");
+            let mut first = None;
+            let cancel = AtomicBool::new(stop == "cancelled");
+            unsafe { mlx_sys::mlx_seed(0x3a_2026) };
+            run_decode_loop(
+                step,
+                DecodeLoopArgs {
+                    y: MxArray::from_int32(&[3], &[1]).unwrap(),
+                    params,
+                    reasoning_tracker: &mut tracker,
+                    profiler: &mut profiler,
+                    max_new_tokens: 6,
+                    eos_id: if stop == "eos" { 7 } else { 15 },
+                    extra_eos_ids: if stop == "extra_eos" { &[7] } else { &[] },
+                    eos_before_emit: false,
+                    generated_tokens: &mut generated,
+                    token_history: &mut history,
+                    finish_reason: &mut finish,
+                    first_token_instant: &mut first,
+                    report_perf: false,
+                    generation_stream: Stream::generation(),
+                    cancel_flag: Some(&cancel),
+                    turn_token_observer: None,
+                },
+                None,
+            )
+            .unwrap();
+            assert_eq!(history, generated);
+            let probe = MxArray::from_float32(&[0.0; 512], &[32, 16]).unwrap();
+            let after = mlx_core::sampling::sample(&probe, None)
+                .unwrap()
+                .to_int32()
+                .unwrap()
+                .to_vec();
+            (generated, finish, after)
+        }
+
+        let metal_ar = mlx_core::sampling::metal_sample_ar_supported();
+        for stop in ["eos", "extra_eos", "repetition", "cancelled", "length"] {
+            let params = greedy_params(|cfg| {
+                cfg.temperature = Some(0.7);
+                cfg.top_k = Some(1);
+                cfg.top_p = Some(0.95);
+                cfg.max_consecutive_tokens = Some(if stop == "repetition" { 3 } else { 0 });
+                cfg.max_ngram_repeats = Some(0);
+            });
+            let mut serial = StochasticSpreadStep::new(16, Some(vec![7]), false);
+            let expected = run(&mut serial, stop, &params);
+            let mut pipelined = StochasticSpreadStep::new(16, Some(vec![7]), true);
+            let actual = run(&mut pipelined, stop, &params);
+
+            assert_eq!(actual, expected, "{stop}");
+            if metal_ar {
+                assert!(
+                    pipelined.ledger.contains(&"lazy_forward"),
+                    "{stop}: stochastic pipeline should run on Metal"
+                );
+                assert_eq!(
+                    pipelined.records.len(),
+                    actual.0.len().saturating_sub(1),
+                    "{stop}: surviving records must match serial forwarded count"
+                );
+                if stop != "length" {
+                    assert_eq!(
+                        pipelined.ledger.last(),
+                        Some(&"rollback"),
+                        "{stop}: terminal step must roll back speculative placeholder"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stochastic_pipelined_arm_with_presence_penalty_matches_serial() {
+        let params = greedy_params(|cfg| {
+            cfg.temperature = Some(0.8);
+            cfg.top_k = Some(8);
+            cfg.top_p = Some(0.95);
+            cfg.presence_penalty = Some(1.5);
+            cfg.presence_context_size = Some(4);
+            cfg.max_consecutive_tokens = Some(0);
+            cfg.max_ngram_repeats = Some(0);
+        });
+
+        let run = |supports_stochastic: bool| {
+            let mut tracker = ReasoningTracker::new(false, None, &[]);
+            let mut step = StochasticSpreadStep::new(16, None, supports_stochastic);
+            unsafe { mlx_sys::mlx_seed(0x99_1234) };
+            let out = drive(&mut step, 2, &params, &mut tracker, 8, 15, &[])
+                .unwrap_or_else(|e| panic!("loop failed: {}", e.reason));
+            let probe = MxArray::from_float32(&[0.0; 256], &[16, 16]).unwrap();
+            let after = mlx_core::sampling::sample(&probe, None)
+                .unwrap()
+                .to_int32()
+                .unwrap()
+                .to_vec();
+            (out.generated, out.finish_reason, after, step)
+        };
+
+        let (exp_gen, exp_fin, exp_rng, _) = run(false);
+        let (act_gen, act_fin, act_rng, step) = run(true);
+        assert_eq!(act_gen, exp_gen);
+        assert_eq!(act_fin, exp_fin);
+        assert_eq!(act_rng, exp_rng);
+        if mlx_core::sampling::metal_sample_ar_supported() {
+            // Steps 0..4 fit in presence_context_size=4 (pipelined), steps 4..7 exceed
+            // the window and seamlessly fall back to the serial sliding window.
+            assert!(step.ledger.contains(&"lazy_forward"));
+            assert!(step.ledger.contains(&"forward"));
+        }
+    }
+
+    #[test]
+    fn stochastic_pipelined_arm_respects_thinking_budget_and_spec_err_recovery() {
+        let params = greedy_params(|cfg| {
+            cfg.temperature = Some(0.7);
+            cfg.top_k = Some(4);
+            cfg.top_p = Some(0.95);
+            cfg.max_consecutive_tokens = Some(0);
+            cfg.max_ngram_repeats = Some(0);
+        });
+
+        // Thinking budget = 2 with 2-token close [8, 9]:
+        // step 0 (rem=2) pipelines; step 1 (rem=1) and steps 2-3 (ending=true)
+        // stay on serial; step 4 (after close) resumes pipelining.
+        let run_budget = |supports_stochastic: bool| {
+            let mut tracker = ReasoningTracker::new(true, Some(2), &[8, 9]);
+            let mut step = StochasticSpreadStep::new(16, Some(vec![5]), supports_stochastic);
+            unsafe { mlx_sys::mlx_seed(0x77_abcd) };
+            let out = drive(&mut step, 4, &params, &mut tracker, 7, 15, &[])
+                .unwrap_or_else(|e| panic!("loop failed: {}", e.reason));
+            let probe = MxArray::from_float32(&[0.0; 256], &[16, 16]).unwrap();
+            let after = mlx_core::sampling::sample(&probe, None)
+                .unwrap()
+                .to_int32()
+                .unwrap()
+                .to_vec();
+            (out.generated, out.finish_reason, after, step)
+        };
+
+        let (exp_gen, exp_fin, exp_rng, _) = run_budget(false);
+        let (act_gen, act_fin, act_rng, step) = run_budget(true);
+        assert_eq!(act_gen, exp_gen);
+        assert_eq!(act_fin, exp_fin);
+        assert_eq!(act_rng, exp_rng);
+        if mlx_core::sampling::metal_sample_ar_supported() {
+            assert!(step.ledger.contains(&"lazy_forward"));
+            assert!(step.ledger.contains(&"forward"));
+        }
+
+        // Speculative error on a terminal EOS step stops cleanly without advancing RNG.
+        if mlx_core::sampling::metal_sample_ar_supported() {
+            unsafe { mlx_sys::mlx_seed(0x42_9999) };
+            let baseline_probe = MxArray::from_float32(&[0.0; 256], &[16, 16]).unwrap();
+            let expected_rng = mlx_core::sampling::sample(&baseline_probe, None)
+                .unwrap()
+                .to_int32()
+                .unwrap()
+                .to_vec();
+
+            unsafe { mlx_sys::mlx_seed(0x42_9999) };
+            let mut tracker = ReasoningTracker::new(false, None, &[]);
+            let mut step = StochasticSpreadStep::new(16, Some(vec![5]), true);
+            step.fail_lazy_forward_at = Some(0);
+            let out = drive(&mut step, 7, &params, &mut tracker, 5, 7, &[])
+                .unwrap_or_else(|e| panic!("terminal spec_err must stop cleanly: {}", e.reason));
+            assert_eq!(out.generated, vec![7]);
+            assert_eq!(out.finish_reason, "stop");
+            assert!(step.records.is_empty());
+            let actual_rng = mlx_core::sampling::sample(&baseline_probe, None)
+                .unwrap()
+                .to_int32()
+                .unwrap()
+                .to_vec();
+            assert_eq!(actual_rng, expected_rng);
+        }
+    }
+
+    /// Non-blocking submit-ahead (`try_forward_with_lazy_token` returning
+    /// `Ok(None)` under KV block-boundary pressure):
+    /// 1. When the current token `y` is EOS, both greedy and stochastic
+    ///    pipelined arms drain `y` and stop cleanly without blocking, waiting,
+    ///    recording a placeholder, or calling `forward_with_token`.
+    /// 2. When `y` is non-terminal, both arms fall directly into the blocking
+    ///    serial `forward_with_token` path for that step and keep pipelining
+    ///    enabled for subsequent steps with exact token + RNG parity.
+    #[test]
+    fn pipelined_declined_forward_stops_cleanly_on_eos_and_falls_back_on_nonterminal() {
+        const VOCAB: i64 = 16;
+        const EOS: u32 = 7;
+
+        struct DecliningStep {
+            vocab: i64,
+            forward_calls: usize,
+            forced_peak: Option<Vec<u32>>,
+            supports_pipeline: bool,
+            supports_stochastic: bool,
+            decline_at_lazy_call: Option<usize>,
+            lazy_attempts: usize,
+            forbid_blocking_forward: bool,
+            records: Vec<Option<u32>>,
+            ledger: Vec<&'static str>,
+        }
+
+        impl DecliningStep {
+            fn make_logits(&mut self) -> Result<(MxArray, bool)> {
+                let call = self.forward_calls;
+                self.forward_calls += 1;
+                let mut v = vec![0.0f32; self.vocab as usize];
+                if let Some(peaks) = &self.forced_peak {
+                    let target = peaks[call.min(peaks.len().saturating_sub(1))] as usize;
+                    v[target] = 10.0;
+                } else {
+                    for (tok, slot) in v.iter_mut().enumerate() {
+                        let phase = ((tok + call * 3) % (self.vocab as usize)) as f32;
+                        *slot = 1.0 + phase * 0.2;
+                    }
+                }
+                Ok((MxArray::from_float32(&v, &[1, self.vocab])?, false))
+            }
+        }
+
+        impl DecodeStep for DecliningStep {
+            fn forward(&mut self, _input_ids: &MxArray) -> Result<(MxArray, bool)> {
+                self.ledger.push("forward");
+                if self.forbid_blocking_forward {
+                    return Err(Error::from_reason(
+                        "unexpected blocking forward on terminal token",
+                    ));
+                }
+                self.make_logits()
+            }
+
+            fn eval_step(&mut self, next_token: &MxArray, logits: &MxArray, budget_forced: bool) {
+                MxArray::async_eval_arrays(&[next_token]);
+                if budget_forced {
+                    logits.eval();
+                }
+            }
+
+            fn supports_token_pipeline(&self) -> bool {
+                self.supports_pipeline
+            }
+
+            fn supports_stochastic_token_pipeline(&self) -> bool {
+                self.supports_stochastic
+            }
+
+            fn try_forward_with_lazy_token(
+                &mut self,
+                _input_ids: &MxArray,
+            ) -> Result<Option<(MxArray, bool)>> {
+                let attempt = self.lazy_attempts;
+                self.lazy_attempts += 1;
+                if self.decline_at_lazy_call == Some(attempt) {
+                    self.ledger.push("try_lazy_declined");
+                    return Ok(None);
+                }
+                self.ledger.push("try_lazy_ok");
+                self.records.push(None);
+                self.make_logits().map(Some)
+            }
+
+            fn commit_lazy_token(&mut self, token_id: u32) -> Result<()> {
+                self.ledger.push("commit");
+                match self.records.last_mut() {
+                    Some(slot) if slot.is_none() => {
+                        *slot = Some(token_id);
+                        Ok(())
+                    }
+                    _ => Err(Error::from_reason(
+                        "commit_lazy_token without a pending placeholder",
+                    )),
+                }
+            }
+
+            fn rollback_lazy_step(&mut self) -> Result<()> {
+                self.ledger.push("rollback");
+                self.records
+                    .pop()
+                    .map(|_| ())
+                    .ok_or_else(|| Error::from_reason("rollback_lazy_step with no recorded step"))
+            }
+        }
+
+        // 1. Greedy EOS at a KV block boundary under pressure: step 1 declines
+        //    non-blockingly -> drains EOS -> exits cleanly without ever calling
+        //    blocking `forward_with_token` or recording a placeholder.
+        let greedy = greedy_params(|cfg| {
+            cfg.max_consecutive_tokens = Some(0);
+            cfg.max_ngram_repeats = Some(0);
+        });
+        {
+            let mut tracker = ReasoningTracker::new(false, None, &[]);
+            let mut step = DecliningStep {
+                vocab: VOCAB,
+                forward_calls: 0,
+                forced_peak: Some(vec![EOS]),
+                supports_pipeline: true,
+                supports_stochastic: false,
+                decline_at_lazy_call: Some(1),
+                lazy_attempts: 0,
+                forbid_blocking_forward: true,
+                records: Vec::new(),
+                ledger: Vec::new(),
+            };
+            let out = drive(&mut step, 3, &greedy, &mut tracker, 6, EOS, &[])
+                .unwrap_or_else(|e| panic!("greedy EOS declined loop failed: {}", e.reason));
+            assert_eq!(out.generated, vec![3, EOS]);
+            assert_eq!(out.finish_reason, "stop");
+            assert_eq!(step.records, vec![Some(3)]);
+            assert_eq!(
+                step.ledger,
+                vec!["try_lazy_ok", "commit", "try_lazy_declined"]
+            );
+        }
+
+        // 2. Greedy non-terminal decline falls back to blocking `forward` once
+        //    and resumes pipelining on the following steps.
+        {
+            let mut tracker = ReasoningTracker::new(false, None, &[]);
+            let mut step = DecliningStep {
+                vocab: VOCAB,
+                forward_calls: 0,
+                forced_peak: Some(vec![4, EOS]),
+                supports_pipeline: true,
+                supports_stochastic: false,
+                decline_at_lazy_call: Some(0),
+                lazy_attempts: 0,
+                forbid_blocking_forward: false,
+                records: Vec::new(),
+                ledger: Vec::new(),
+            };
+            let out = drive(&mut step, 3, &greedy, &mut tracker, 6, EOS, &[])
+                .unwrap_or_else(|e| panic!("greedy fallback loop failed: {}", e.reason));
+            assert_eq!(out.generated, vec![3, 4, EOS]);
+            assert_eq!(out.finish_reason, "stop");
+            assert_eq!(step.records, vec![Some(4)]);
+            assert_eq!(
+                step.ledger,
+                vec![
+                    "try_lazy_declined",
+                    "forward",
+                    "try_lazy_ok",
+                    "commit",
+                    "try_lazy_ok",
+                    "commit",
+                    "rollback",
+                ]
+            );
+        }
+
+        if mlx_core::sampling::metal_sample_ar_supported() {
+            let probe = MxArray::from_float32(&[0.0; 256], &[16, 16]).unwrap();
+
+            // 3. Stochastic EOS at a KV block boundary under pressure: declines
+            //    non-blockingly, never calls blocking `forward`, and matches
+            //    serial tokens + post-loop RNG exactly.
+            let stoch_eos = greedy_params(|cfg| {
+                cfg.temperature = Some(0.7);
+                cfg.top_k = Some(1);
+                cfg.top_p = Some(0.95);
+                cfg.presence_penalty = Some(1.2);
+                cfg.presence_context_size = Some(8);
+                cfg.max_consecutive_tokens = Some(0);
+                cfg.max_ngram_repeats = Some(0);
+            });
+            let run_stoch_eos = |pipelined: bool| {
+                let mut tracker = ReasoningTracker::new(false, None, &[]);
+                let mut step = DecliningStep {
+                    vocab: VOCAB,
+                    forward_calls: 0,
+                    forced_peak: Some(vec![EOS]),
+                    supports_pipeline: pipelined,
+                    supports_stochastic: pipelined,
+                    decline_at_lazy_call: if pipelined { Some(1) } else { None },
+                    lazy_attempts: 0,
+                    forbid_blocking_forward: pipelined,
+                    records: Vec::new(),
+                    ledger: Vec::new(),
+                };
+                unsafe { mlx_sys::mlx_seed(0x51_0001) };
+                let out = drive(&mut step, 3, &stoch_eos, &mut tracker, 6, EOS, &[])
+                    .unwrap_or_else(|e| panic!("stochastic EOS failed: {}", e.reason));
+                let after = mlx_core::sampling::sample(&probe, None)
+                    .unwrap()
+                    .to_int32()
+                    .unwrap()
+                    .to_vec();
+                (out.generated, out.finish_reason, after, step)
+            };
+            let (exp_gen, exp_fin, exp_rng, _) = run_stoch_eos(false);
+            let (act_gen, act_fin, act_rng, step) = run_stoch_eos(true);
+            assert_eq!((act_gen, act_fin, act_rng), (exp_gen, exp_fin, exp_rng));
+            assert_eq!(step.records, vec![Some(3)]);
+            assert_eq!(
+                step.ledger,
+                vec!["try_lazy_ok", "commit", "try_lazy_declined"]
+            );
+
+            // 4. Stochastic non-terminal decline falls back to blocking
+            //    `forward` without disabling stochastic pipelining or the
+            //    presence bitmap on subsequent steps, preserving exact parity.
+            let stoch_cont = greedy_params(|cfg| {
+                cfg.temperature = Some(0.7);
+                cfg.top_k = Some(4);
+                cfg.top_p = Some(0.95);
+                cfg.presence_penalty = Some(1.2);
+                cfg.presence_context_size = Some(8);
+                cfg.max_consecutive_tokens = Some(0);
+                cfg.max_ngram_repeats = Some(0);
+            });
+            let run_stoch_cont = |pipelined: bool| {
+                let mut tracker = ReasoningTracker::new(false, None, &[]);
+                let mut step = DecliningStep {
+                    vocab: VOCAB,
+                    forward_calls: 0,
+                    forced_peak: None,
+                    supports_pipeline: pipelined,
+                    supports_stochastic: pipelined,
+                    decline_at_lazy_call: if pipelined { Some(0) } else { None },
+                    lazy_attempts: 0,
+                    forbid_blocking_forward: false,
+                    records: Vec::new(),
+                    ledger: Vec::new(),
+                };
+                unsafe { mlx_sys::mlx_seed(0x51_0002) };
+                let out = drive(&mut step, 2, &stoch_cont, &mut tracker, 4, 15, &[])
+                    .unwrap_or_else(|e| panic!("stochastic fallback failed: {}", e.reason));
+                let after = mlx_core::sampling::sample(&probe, None)
+                    .unwrap()
+                    .to_int32()
+                    .unwrap()
+                    .to_vec();
+                (out.generated, out.finish_reason, after, step)
+            };
+            let (exp_gen, exp_fin, exp_rng, _) = run_stoch_cont(false);
+            let (act_gen, act_fin, act_rng, step) = run_stoch_cont(true);
+            assert_eq!((act_gen, act_fin, act_rng), (exp_gen, exp_fin, exp_rng));
+            assert_eq!(
+                &step.ledger[..4],
+                &["try_lazy_declined", "forward", "try_lazy_ok", "commit"]
+            );
+        }
+    }
+
+    /// Regression (Codex R3-#5 Part B): when a custom `DecodeStep` returns
+    /// `Float16` logits that cause the fused Metal AR sampler to return
+    /// `SamplerDeclined` after `try_forward_with_lazy_token` ran:
+    /// 1. `synchronize()` and `rollback_lazy_step()` MUST be deferred until
+    ///    AFTER `y` is drained and classified for EOS / stop.
+    /// 2. On EOS, rollback runs cleanly with zero blocking `forward` calls and
+    ///    exact RNG preservation.
+    /// 3. On non-terminal tokens, rollback runs cleanly before serial
+    ///    `forward_with_token`, disables stochastic pipelining for subsequent
+    ///    steps, and produces bit-identical tokens and post-loop RNG parity
+    ///    against serial decode (both with and without `presence_penalty`).
+    #[test]
+    fn stochastic_late_sampler_decline_defers_rollback_past_drain_and_matches_serial() {
+        use mlx_core::array::DType;
+        use mlx_core::array::memory::TEST_SYNCHRONIZE_CALLS;
+
+        const VOCAB: i64 = 16;
+        const EOS: u32 = 7;
+
+        struct Float16StochasticStep {
+            vocab: i64,
+            forward_calls: usize,
+            supports_stochastic: bool,
+            forbid_blocking_forward: bool,
+            records: Vec<Option<u32>>,
+            ledger: Vec<&'static str>,
+            sync_calls_at_maintain: Vec<u32>,
+        }
+
+        impl Float16StochasticStep {
+            fn make_f16_logits(&mut self) -> Result<(MxArray, bool)> {
+                let call = self.forward_calls;
+                self.forward_calls += 1;
+                let mut v = vec![0.0f32; self.vocab as usize];
+                for (tok, slot) in v.iter_mut().enumerate() {
+                    let phase = ((tok + call * 3) % (self.vocab as usize)) as f32;
+                    *slot = 1.0 + phase * 0.2;
+                }
+                let f32_logits = MxArray::from_float32(&v, &[1, self.vocab])?;
+                Ok((f32_logits.astype(DType::Float16)?, false))
+            }
+        }
+
+        impl DecodeStep for Float16StochasticStep {
+            fn forward(&mut self, _input_ids: &MxArray) -> Result<(MxArray, bool)> {
+                self.ledger.push("forward");
+                if self.forbid_blocking_forward {
+                    return Err(Error::from_reason(
+                        "unexpected blocking forward on terminal token",
+                    ));
+                }
+                self.make_f16_logits()
+            }
+
+            fn eval_step(&mut self, next_token: &MxArray, logits: &MxArray, budget_forced: bool) {
+                MxArray::async_eval_arrays(&[next_token]);
+                if budget_forced {
+                    logits.eval();
+                }
+            }
+
+            fn supports_token_pipeline(&self) -> bool {
+                self.supports_stochastic
+            }
+
+            fn supports_stochastic_token_pipeline(&self) -> bool {
+                self.supports_stochastic
+            }
+
+            fn try_forward_with_lazy_token(
+                &mut self,
+                _input_ids: &MxArray,
+            ) -> Result<Option<(MxArray, bool)>> {
+                self.ledger.push("try_lazy_ok");
+                self.records.push(None);
+                self.make_f16_logits().map(Some)
+            }
+
+            fn commit_lazy_token(&mut self, token_id: u32) -> Result<()> {
+                self.ledger.push("commit");
+                match self.records.last_mut() {
+                    Some(slot) if slot.is_none() => {
+                        *slot = Some(token_id);
+                        Ok(())
+                    }
+                    _ => Err(Error::from_reason(
+                        "commit_lazy_token without a pending placeholder",
+                    )),
+                }
+            }
+
+            fn rollback_lazy_step(&mut self) -> Result<()> {
+                self.ledger.push("rollback");
+                // Rewind `forward_calls` so the serial fallback sees the same
+                // step index logits that a real stateless/rolled-back model does.
+                self.forward_calls = self.forward_calls.saturating_sub(1);
+                self.records
+                    .pop()
+                    .map(|_| ())
+                    .ok_or_else(|| Error::from_reason("rollback_lazy_step with no recorded step"))
+            }
+
+            fn maintain_cache(&mut self, _step_idx: i32) {
+                if self.records.last() == Some(&None) {
+                    self.ledger.push("maintain_with_pending");
+                    self.sync_calls_at_maintain
+                        .push(TEST_SYNCHRONIZE_CALLS.with(|c| c.get()));
+                }
+            }
+        }
+
+        if !mlx_core::sampling::metal_sample_ar_supported() {
+            return;
+        }
+        let probe = MxArray::from_float32(&[0.0; 256], &[16, 16]).unwrap();
+
+        // 1. Terminal EOS on step 0: `y` is drained (and `maintain_cache`
+        //    observes the un-rolled-back placeholder with zero prior
+        //    `synchronize()` calls), then `synchronize()` + `rollback_lazy_step()`
+        //    runs before exit with zero blocking `forward` calls and exact RNG.
+        let eos_params = greedy_params(|cfg| {
+            cfg.temperature = Some(0.7);
+            cfg.top_k = Some(4);
+            cfg.top_p = Some(0.95);
+            cfg.max_consecutive_tokens = Some(0);
+            cfg.max_ngram_repeats = Some(0);
+        });
+        {
+            unsafe { mlx_sys::mlx_seed(0x52_0001) };
+            let expected_rng = mlx_core::sampling::sample(&probe, None)
+                .unwrap()
+                .to_int32()
+                .unwrap()
+                .to_vec();
+
+            TEST_SYNCHRONIZE_CALLS.with(|c| c.set(0));
+            unsafe { mlx_sys::mlx_seed(0x52_0001) };
+            let mut tracker = ReasoningTracker::new(false, None, &[]);
+            let mut step = Float16StochasticStep {
+                vocab: VOCAB,
+                forward_calls: 0,
+                supports_stochastic: true,
+                forbid_blocking_forward: true,
+                records: Vec::new(),
+                ledger: Vec::new(),
+                sync_calls_at_maintain: Vec::new(),
+            };
+            let out = drive(&mut step, EOS, &eos_params, &mut tracker, 6, EOS, &[])
+                .unwrap_or_else(|e| panic!("F16 EOS late decline failed: {}", e.reason));
+            let actual_rng = mlx_core::sampling::sample(&probe, None)
+                .unwrap()
+                .to_int32()
+                .unwrap()
+                .to_vec();
+
+            assert_eq!(out.generated, vec![EOS]);
+            assert_eq!(out.finish_reason, "stop");
+            assert!(step.records.is_empty(), "placeholder must be rolled back");
+            assert_eq!(
+                step.ledger,
+                vec!["try_lazy_ok", "maintain_with_pending", "rollback"],
+                "rollback must occur AFTER y drain and without blocking forward"
+            );
+            assert_eq!(
+                step.sync_calls_at_maintain,
+                vec![0],
+                "synchronize() must not run before y is drained"
+            );
+            assert_eq!(
+                TEST_SYNCHRONIZE_CALLS.with(|c| c.get()),
+                1,
+                "synchronize() must run once during deferred rollback"
+            );
+            assert_eq!(actual_rng, expected_rng);
+        }
+
+        // 2. Non-terminal continuation (both without and with presence_penalty):
+        //    step 0 declines once, drains y, rolls back lazily, falls back to
+        //    serial `forward`, disables stochastic pipelining for step 1+, and
+        //    matches serial tokens + finish_reason + post-loop RNG identically.
+        for presence_penalty in [0.0f64, 1.2f64] {
+            let cont_params = greedy_params(|cfg| {
+                cfg.temperature = Some(0.8);
+                cfg.top_k = Some(4);
+                cfg.top_p = Some(0.95);
+                cfg.presence_penalty = Some(presence_penalty);
+                cfg.presence_context_size = Some(8);
+                cfg.max_consecutive_tokens = Some(0);
+                cfg.max_ngram_repeats = Some(0);
+            });
+            let run = |supports_stochastic: bool| {
+                TEST_SYNCHRONIZE_CALLS.with(|c| c.set(0));
+                unsafe { mlx_sys::mlx_seed(0x52_0002) };
+                let mut tracker = ReasoningTracker::new(false, None, &[]);
+                let mut step = Float16StochasticStep {
+                    vocab: VOCAB,
+                    forward_calls: 0,
+                    supports_stochastic,
+                    forbid_blocking_forward: false,
+                    records: Vec::new(),
+                    ledger: Vec::new(),
+                    sync_calls_at_maintain: Vec::new(),
+                };
+                let out = drive(&mut step, 2, &cont_params, &mut tracker, 5, u32::MAX, &[])
+                    .unwrap_or_else(|e| panic!("F16 continuation failed: {}", e.reason));
+                let after = mlx_core::sampling::sample(&probe, None)
+                    .unwrap()
+                    .to_int32()
+                    .unwrap()
+                    .to_vec();
+                (out.generated, out.finish_reason, after, step)
+            };
+
+            let (exp_gen, exp_fin, exp_rng, _) = run(false);
+            let (act_gen, act_fin, act_rng, step) = run(true);
+            assert_eq!(act_gen.len(), 5);
+            assert_eq!(act_fin, "length");
+            assert_eq!(
+                (act_gen, act_fin, act_rng),
+                (exp_gen, exp_fin, exp_rng),
+                "presence_penalty={presence_penalty}: token + RNG parity mismatch"
+            );
+            assert!(step.records.is_empty());
+            assert_eq!(
+                step.sync_calls_at_maintain,
+                vec![0],
+                "presence_penalty={presence_penalty}: synchronize() must not run before y drain"
+            );
+            assert_eq!(
+                step.ledger,
+                vec![
+                    "try_lazy_ok",
+                    "maintain_with_pending",
+                    "rollback",
+                    "forward",
+                    "forward",
+                    "forward",
+                    "forward",
+                ],
+                "presence_penalty={presence_penalty}: step 0 declines + rolls back once, then stays serial"
+            );
+        }
+    }
 }
