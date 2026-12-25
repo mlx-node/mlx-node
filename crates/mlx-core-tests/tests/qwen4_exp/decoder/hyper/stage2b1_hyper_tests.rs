@@ -487,10 +487,18 @@ fn hc_prefill_prologue_closes_m17_to_m64_gap_with_parity() {
         (x, branch, prev_inj)
     };
 
-    // M = 16, 17, 29, 32 run fused `InjectNormHcDownInject` (carrying
-    // `(down_out, inject_out)`) and are consumed cleanly by both `hyper_rows`
-    // and `hyper_with_norm` (and `normed = None`) with parity against `hyper_ref`.
-    for m in [16i64, 17, 29, 32] {
+    // M = 1, 4 always run fused `InjectNormHcDownInject` (carrying
+    // `(down_out, inject_out)`). M = 16, 17, 29, 32 route Tiled64 NAX to
+    // `Qwen4InjectNorm` + `HcDownInjectTiled64Nax` (`carried_extra.len() == 0`)
+    // and non-NAX/row-major to fused `InjectNormHcDownInject` (`len() == 2`).
+    // All shapes must be consumed cleanly by `hyper_rows` and `hyper_with_norm`
+    // (and `normed = None`) with parity against `hyper_ref`.
+    let down_is_tiled64 = dec
+        .weights
+        .resident_bank("blk.0.hc_ffn_down.weight")
+        .is_some_and(|b| b.is_tiled64_q8());
+    let nax_split_hc = down_is_tiled64 && dec.precision.allow_nax_accum();
+    for m in [1i64, 4, 16, 17, 29, 32] {
         let (x, branch, prev_inj) = build_inputs(m);
         let (ref_stream, ref_norm) =
             mlx_core::kernels::qwen4::metal::inject_norm(&x, &branch, &prev_inj, &norm_w, eps)
@@ -500,10 +508,11 @@ fn hc_prefill_prologue_closes_m17_to_m64_gap_with_parity() {
         let (stream, carried_norm) = dec.inject_for_mlp(&x, &branch, &prev_inj, 0, true).unwrap();
         let carried_norm = carried_norm.expect("inject_for_mlp in 1..=32 must carry normed");
         let carried_extra = Decoder::carried_hc_prologue_arrays(&carried_norm);
+        let expected_carried = if m > 4 && nax_split_hc { 0 } else { 2 };
         assert_eq!(
             carried_extra.len(),
-            2,
-            "M={m}: fused decode/verify prologue in 1..=32 must carry (down_out, inject_out)"
+            expected_carried,
+            "M={m}: expected carried prologue array count {expected_carried} (nax_split_hc={nax_split_hc})"
         );
         assert_eq!(
             max_abs_diff(&stream, &ref_stream),
@@ -808,4 +817,130 @@ fn hc_decode_m1_fused_inject_norm_down_inject_bit_exact() {
         0.0,
         "fused M=1 norm-only gate must match unfused bit-for-bit"
     );
+}
+
+#[test]
+fn hc_tiled64_nax_m5_to_m32_k1024_parity() {
+    if !mlx_core::engine::persistence::compiled_forward_backend_available()
+        || mlx_core::accelerator::cuda_ops_available()
+    {
+        return;
+    }
+    // K = 4 * 256 = 1024 (G = 32 >= 32) directly exercises `HcDownInjectTiled64Nax`
+    // across all three Apple10 NAX row buckets (`<=8`, `<=16`, `17..=32`) as well
+    // as the `M = 4` fused SIMD boundary.
+    let h = 256usize;
+    let width = 4 * h;
+    let eps = 1e-6f64;
+
+    let norm_w_vals: Vec<f32> = (0..width)
+        .map(|idx| 0.85 + ((idx % 19) as f32) * 0.015)
+        .collect();
+    let norm_w = MxArray::from_float32(&norm_w_vals, &[width as i64]).unwrap();
+    let w_inj = make_bf16_weight(0x3009, 4, width);
+    let rm_down = q8_sym(0xE201, 64, width, 0.001, 0.004);
+    let rm_up = q8_sym(0xE202, width, 64, 0.001, 0.004);
+    let down_dense = rm_down.dense().unwrap().astype(DType::Float32).unwrap();
+    let up_dense = rm_up.dense().unwrap().astype(DType::Float32).unwrap();
+    let inj_dense = w_inj.values.astype(DType::Float32).unwrap();
+
+    let path = mlx_core_tests::fixture("qwen4-exp/model.gguf");
+    let store = weights::Store::open_fixture(&path, None).unwrap();
+    let orig_config = gguf::config(&store).unwrap();
+    let mut config = orig_config.clone();
+    config.hidden_size = h;
+    config.hc_count = 4;
+    config.hc_lowrank = 64;
+
+    let mut dec = Decoder::new(orig_config, store).unwrap();
+    dec.config = std::sync::Arc::new(config);
+    dec.weights.install_test_bank(
+        "blk.0.hc_ffn_down.weight",
+        vec![64, width],
+        rm_down.try_into_tiled64().unwrap(),
+    );
+    dec.weights.install_test_bank(
+        "blk.0.hc_ffn_up.weight",
+        vec![width, 64],
+        rm_up.try_into_tiled64().unwrap(),
+    );
+    dec.weights
+        .install_test_bank("blk.0.hc_ffn_inject.weight", vec![4, width], w_inj);
+    dec.weights.install_test_bank(
+        "blk.0.hc_ffn_norm.weight",
+        vec![width],
+        weights::Weight {
+            values: norm_w.reshape(&[1, width as i64]).unwrap(),
+            dense_bf16: None,
+            scales: None,
+            biases: None,
+            group: 0,
+            bits: 0,
+            mode: String::new(),
+            q8_symmetric_128: false,
+            qlinear: None,
+        },
+    );
+
+    let down_is_tiled64 = dec
+        .weights
+        .resident_bank("blk.0.hc_ffn_down.weight")
+        .is_some_and(|b| b.is_tiled64_q8());
+    let nax_split_hc = down_is_tiled64 && dec.precision.allow_nax_accum();
+
+    for m in [4i64, 5, 8, 16, 24, 32] {
+        let x_vals: Vec<f32> = (0..(m as usize * width))
+            .map(|idx| (((idx * 23 + 7) % 89) as f32 - 44.0) * 0.03)
+            .collect();
+        let br_vals: Vec<f32> = (0..(m as usize * h))
+            .map(|idx| (((idx * 17 + 11) % 71) as f32 - 35.0) * 0.025)
+            .collect();
+        let pin_vals: Vec<f32> = (0..(m as usize * 4))
+            .map(|idx| 0.5 + (((idx * 13 + 3) % 41) as f32 - 20.0) * 0.02)
+            .collect();
+        let x = MxArray::from_float32(&x_vals, &[1, m, width as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let branch = MxArray::from_float32(&br_vals, &[1, m, h as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let prev_inj = MxArray::from_float32(&pin_vals, &[1, m, 4])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+
+        let (ref_stream, ref_norm) =
+            mlx_core::kernels::qwen4::metal::inject_norm(&x, &branch, &prev_inj, &norm_w, eps)
+                .unwrap()
+                .expect("inject_norm admitted on Metal");
+
+        let (stream, carried_norm) = dec.inject_for_mlp(&x, &branch, &prev_inj, 0, true).unwrap();
+        let carried_norm = carried_norm.expect("inject_for_mlp must carry normed");
+        let expected_carried = if m > 4 && nax_split_hc { 0 } else { 2 };
+        assert_eq!(
+            Decoder::carried_hc_prologue_arrays(&carried_norm).len(),
+            expected_carried,
+            "K=1024 M={m}: unexpected carried prologue count"
+        );
+        assert_eq!(max_abs_diff(&stream, &ref_stream), 0.0);
+        assert_eq!(max_abs_diff(&carried_norm, &ref_norm), 0.0);
+
+        let (got_mix, got_gate) = dec
+            .hyper_rows(
+                &stream,
+                "layers.0.mlp_hyper_connection",
+                "blk.0.hc_ffn",
+                true,
+                Some(&carried_norm),
+            )
+            .unwrap();
+        let nf = ref_norm.astype(DType::Float32).unwrap();
+        let (mix_ref, g_ref) = hyper_ref(&nf, &down_dense, &up_dense, &inj_dense, m, h as i64);
+        let mix_diff = max_abs_diff(&got_mix, &mix_ref);
+        let gate_diff = max_abs_diff(got_gate.as_ref().unwrap(), &g_ref);
+        assert!(mix_diff < 0.05, "K=1024 M={m} mix_diff={mix_diff}");
+        assert!(gate_diff < 0.04, "K=1024 M={m} gate_diff={gate_diff}");
+    }
 }

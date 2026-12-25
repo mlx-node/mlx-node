@@ -2,6 +2,7 @@
 //! Parker-thread [`crate::disk_tier::prefix_disk::PrefixDisk`] and
 //! [`crate::disk_tier::binary_codec`].
 
+use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -11,7 +12,10 @@ use mlx_paged_attn::{ColdCacheFingerprint, ColdCacheKey, ColdGroup};
 use napi::Result;
 
 use super::media::MediaDigest;
-use super::prefix_state::{BLOCK_ROWS, Cell, DraftCell, LayerCell, RecurrentCell, Segment};
+use super::prefix_state::{
+    BLOCK_ROWS, Cell, CellEncodeKey, DraftCell, LayerCell, PackedDraftWindow, RecurrentCell,
+    Segment, cell_encode_key,
+};
 use crate::array::{DType, MxArray};
 use crate::disk_tier::DiskTier;
 use crate::disk_tier::binary_codec::{Reader, Sink, Span, Writer};
@@ -19,6 +23,7 @@ use crate::disk_tier::prefix_disk::{
     DiskRead, DiskTelemetry, FlushPolicy, PoolBlocks, PrefixCodec, PrefixDisk,
 };
 use crate::disk_tier::store::{EntryId, HybridStateStore};
+use crate::models::qwen3_5::draft_context::DraftContextWindow;
 use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 
 pub use crate::disk_tier::prefix_disk::{Closer, QUEUE_BYTES};
@@ -29,12 +34,29 @@ pub use crate::disk_tier::prefix_disk::{DELAY, MINIMUM_ROWS};
 /// `RecurrentCell` tags for per-32 symmetric INT8 + BF16 scale recurrent state).
 const FORMAT: u32 = 5;
 const MAGIC: &[u8; 4] = b"Q4PS";
+/// Optional backward-compatible trailer appended after a v5 state's arrays to
+/// persist a 4-bit [`DraftContextWindow`] alongside the prefix cell.
+const DRAFT_WINDOW_TRAILER_MAGIC: &[u8; 4] = b"Q4DW";
+/// Version 2 adds the 32-byte DFlash2 `context_fusion_fingerprint` to the fixed
+/// trailer header so mismatched draft models with identical geometry never
+/// restore foreign fused activations.
+const DRAFT_WINDOW_TRAILER_VERSION: u32 = 2;
+/// Header bytes of a `Q4DW` v2 trailer: magic(4) + version(4) +
+/// fusion_fingerprint(32) + width(4) + slots(4) + begin(4) + end(4) +
+/// payload_len(4).
+pub const DRAFT_WINDOW_TRAILER_HEADER_BYTES: u64 = 60;
 const RECURRENT_NONE: u8 = 0;
 const RECURRENT_F32: u8 = 1;
 const RECURRENT_INT8: u8 = 2;
 /// Upper bound on encoded `media_digests` per state (`IMAGE_LIMITS.max_images` is 64)
 /// so corrupted disk payloads cannot allocate unbounded vectors during decode.
 const MAX_MEDIA_DIGESTS: usize = 64;
+
+/// Total encoded trailer bytes for a `width`-wide, `slots`-slot 4-bit
+/// [`DraftContextWindow`].
+pub fn draft_window_trailer_bytes(width: u32, slots: u32) -> u64 {
+    DRAFT_WINDOW_TRAILER_HEADER_BYTES.saturating_add(DraftContextWindow::bytes(width, slots))
+}
 
 /// Counters of the stored states and of their disk tier, read by
 /// `residencyInfo`.
@@ -58,14 +80,13 @@ impl Deref for Telemetry {
 
 impl Telemetry {
     pub(super) fn sync(&self, states: &super::prefix_state::States) {
-        let bytes = states.store.bytes();
         let in_memory = states
             .store
             .entries()
             .filter(|entry| entry.ram().is_some())
             .count();
         self.states.store(in_memory as u64, Ordering::Relaxed);
-        self.state_bytes.store(bytes.state_bytes, Ordering::Relaxed);
+        self.state_bytes.store(states.bytes(), Ordering::Relaxed);
         *self
             .counters
             .lock()
@@ -344,6 +365,17 @@ fn cell_media_header(cell: &Cell) -> MediaHeaderRef<'_> {
 /// carries nothing of the last state. False when they do not fit or a dtype
 /// has no code.
 pub fn encode_cell_into(cell: &Cell, into: &mut [u8]) -> Result<bool> {
+    encode_cell_with_draft_window_into(cell, None, into)
+}
+
+/// Like [`encode_cell_into`], optionally appending a backward-compatible `Q4DW`
+/// trailer holding `draft_window`'s 4-bit ring bytes before zero-padding to the
+/// end of `into`.
+pub fn encode_cell_with_draft_window_into(
+    cell: &Cell,
+    draft_window: Option<&PackedDraftWindow>,
+    into: &mut [u8],
+) -> Result<bool> {
     let Some((arrays, blocks, tags)) = cell_arrays(cell) else {
         return Ok(false);
     };
@@ -359,7 +391,46 @@ pub fn encode_cell_into(cell: &Cell, into: &mut [u8]) -> Result<bool> {
     )? {
         return Ok(false);
     }
+    if let Some(window) = draft_window {
+        let Ok(payload_len) = u32::try_from(window.bytes().len()) else {
+            return Ok(false);
+        };
+        out.put(DRAFT_WINDOW_TRAILER_MAGIC);
+        out.u32(DRAFT_WINDOW_TRAILER_VERSION);
+        out.put(window.fusion_fingerprint());
+        out.u32(window.width());
+        out.u32(window.slots());
+        out.u32(window.begin());
+        out.u32(window.end());
+        out.u32(payload_len);
+        out.put(window.bytes());
+    }
     Ok(out.into_inner().finish_zeroed())
+}
+
+fn decode_draft_window_trailer(reader: &mut Reader<'_>) -> Option<PackedDraftWindow> {
+    // Old v5 records without a trailer end with zero-padding (0x00000000 != b"Q4DW")
+    // or at EOF; older (e.g. v1) or unknown `Q4DW` trailer versions are also
+    // ignored cleanly while keeping the decoded target `Cell`.
+    let magic = reader.take(4)?;
+    if magic != DRAFT_WINDOW_TRAILER_MAGIC {
+        return None;
+    }
+    let version = reader.u32()?;
+    if version != DRAFT_WINDOW_TRAILER_VERSION {
+        return None;
+    }
+    let fusion_fingerprint: [u8; 32] = reader.take(32)?.try_into().ok()?;
+    let width = reader.u32()?;
+    let slots = reader.u32()?;
+    let begin = reader.u32()?;
+    let end = reader.u32()?;
+    let payload_len = reader.u32()? as usize;
+    if payload_len as u64 != DraftContextWindow::bytes(width, slots) {
+        return None;
+    }
+    let raw = reader.take(payload_len)?;
+    PackedDraftWindow::from_raw(width, slots, begin, end, fusion_fingerprint, raw.to_vec())
 }
 
 /// The bytes a state's encoding takes, before any padding.
@@ -389,6 +460,17 @@ pub fn decode_cell(
     lane_has_mtp: bool,
     segments: Vec<Segment>,
 ) -> Option<Cell> {
+    decode_cell_with_draft_window(bytes, layers, lane_has_mtp, segments).map(|(cell, _)| cell)
+}
+
+/// Like [`decode_cell`], also parsing an optional `Q4DW` draft-context-window
+/// trailer when present (old trailer-less v5 records return `draft_window = None`).
+pub fn decode_cell_with_draft_window(
+    bytes: &[u8],
+    layers: usize,
+    lane_has_mtp: bool,
+    segments: Vec<Segment>,
+) -> Option<(Cell, Option<PackedDraftWindow>)> {
     let mut reader = Reader::new(bytes);
     let header = decode_header(&mut reader, bytes.len())?;
     let expected_draft = lane_has_mtp && !header.is_media;
@@ -461,16 +543,20 @@ pub fn decode_cell(
             })
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(Cell {
-        grid: header.grid,
-        layers,
-        draft,
-        is_media: header.is_media,
-        rope_delta: header.rope_delta,
-        media_digests: header.media_digests,
-        media_prompt_len: header.media_prompt_len,
-        media_splits_image: header.is_media,
-    })
+    let draft_window = decode_draft_window_trailer(&mut reader);
+    Some((
+        Cell {
+            grid: header.grid,
+            layers,
+            draft,
+            is_media: header.is_media,
+            rope_delta: header.rope_delta,
+            media_digests: header.media_digests,
+            media_prompt_len: header.media_prompt_len,
+            media_splits_image: header.is_media,
+        },
+        draft_window,
+    ))
 }
 
 fn encode_segment(grid: usize, segment: &Segment) -> Result<Option<Vec<u8>>> {
@@ -533,6 +619,8 @@ pub struct Qwen4Codec {
     layers: usize,
     grid: usize,
     has_mtp: bool,
+    encode_draft_windows: Arc<Mutex<HashMap<CellEncodeKey, Arc<PackedDraftWindow>>>>,
+    last_decoded_draft_window: Arc<Mutex<Option<PackedDraftWindow>>>,
 }
 
 impl Qwen4Codec {
@@ -542,6 +630,8 @@ impl Qwen4Codec {
             layers: shape.layers,
             grid: shape.grid,
             has_mtp: shape.has_mtp,
+            encode_draft_windows: Arc::new(Mutex::new(HashMap::new())),
+            last_decoded_draft_window: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -604,17 +694,38 @@ impl PrefixCodec for Qwen4Codec {
     }
 
     fn encode_state_into(&self, cell: &Cell, into: &mut [u8]) -> Result<bool> {
-        encode_cell_into(cell, into)
+        let window = cell_encode_key(cell).and_then(|key| {
+            self.encode_draft_windows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .cloned()
+        });
+        if let Some(window) = window.as_deref()
+            && encode_cell_with_draft_window_into(cell, Some(window), into)?
+        {
+            return Ok(true);
+        }
+        encode_cell_with_draft_window_into(cell, None, into)
     }
 
     fn decode_state(&self, bytes: &[u8], row: usize, segments: Vec<Segment>) -> Option<Cell> {
-        let mut cell = decode_cell(bytes, self.layers, self.has_mtp, segments)?;
+        let (mut cell, draft_window) =
+            decode_cell_with_draft_window(bytes, self.layers, self.has_mtp, segments)?;
         cell.media_splits_image = cell.is_media && cell.media_prompt_len >= row;
         let arrays: Vec<&MxArray> = cell.arrays().collect();
         if !arrays.is_empty() {
             MxArray::eval_arrays(&arrays).ok()?;
         }
-        (cell.grid == self.grid).then_some(cell)
+        if cell.grid != self.grid {
+            return None;
+        }
+        let valid_window = draft_window.filter(|window| window.end() as usize == row);
+        *self
+            .last_decoded_draft_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = valid_window;
+        Some(cell)
     }
 
     fn encode_segment(&self, stride: usize, segment: &Segment) -> Result<Option<Vec<u8>>> {
@@ -629,11 +740,24 @@ impl PrefixCodec for Qwen4Codec {
 
 /// What [`Disk::read_state`] gave back.
 pub(super) enum Read {
-    Cell(Cell),
+    Cell(Cell, Option<Arc<PackedDraftWindow>>),
     /// The staging buffer did not come back in time: the object stays.
     Busy,
     /// It did not read back: the object is gone.
     Failed,
+}
+
+struct ClearEncodeWindowsGuard {
+    map: Arc<Mutex<HashMap<CellEncodeKey, Arc<PackedDraftWindow>>>>,
+}
+
+impl Drop for ClearEncodeWindowsGuard {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
 }
 
 pub struct Disk(PrefixDisk<Qwen4Codec>);
@@ -761,6 +885,32 @@ impl Disk {
 
     pub(super) fn close(&mut self, seq: SeqId) {
         self.0.close(seq);
+    }
+
+    /// Install the transient heap-keyed `PackedDraftWindow` map on the codec
+    /// for the duration of `f` (so `encode_state_into` persists optional `Q4DW`
+    /// trailers), clear it via an RAII guard afterward, and prune
+    /// `entry_draft_windows` for any entries that lost their RAM copy during `f`.
+    pub(super) fn with_draft_windows<R>(
+        &mut self,
+        states: &mut super::prefix_state::States,
+        allow_gpu_sync: bool,
+        f: impl FnOnce(&mut Self, &mut Store) -> R,
+    ) -> R {
+        let encode_map = states.build_cell_draft_window_encode_map(allow_gpu_sync);
+        let guard = if encode_map.is_empty() {
+            None
+        } else {
+            let map_arc = Arc::clone(&self.0.codec.encode_draft_windows);
+            *map_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = encode_map;
+            Some(ClearEncodeWindowsGuard { map: map_arc })
+        };
+        let out = f(self, &mut states.store);
+        drop(guard);
+        states.retain_ram_draft_windows();
+        out
     }
 
     pub(super) fn step(&mut self, store: &mut Store, adapter: &mut PagedKVCacheAdapter) -> bool {
@@ -936,6 +1086,12 @@ impl Disk {
             DiskTelemetry::bump(&self.0.telemetry.dropped_chain);
             return Read::Failed;
         }
+        *self
+            .0
+            .codec
+            .last_decoded_draft_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         match self.0.read_state(
             store,
             key,
@@ -945,9 +1101,35 @@ impl Disk {
             bound,
             overflow_staging_budget,
         ) {
-            DiskRead::State(cell) => Read::Cell(cell),
-            DiskRead::Busy | DiskRead::Io => Read::Busy,
-            DiskRead::Failed => Read::Failed,
+            DiskRead::State(cell) => {
+                let draft_window = self
+                    .0
+                    .codec
+                    .last_decoded_draft_window
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .map(Arc::new);
+                Read::Cell(cell, draft_window)
+            }
+            DiskRead::Busy | DiskRead::Io => {
+                *self
+                    .0
+                    .codec
+                    .last_decoded_draft_window
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                Read::Busy
+            }
+            DiskRead::Failed => {
+                *self
+                    .0
+                    .codec
+                    .last_decoded_draft_window
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                Read::Failed
+            }
         }
     }
 }
@@ -969,11 +1151,45 @@ pub fn fingerprint(
     scratch: Option<u64>,
     has_mtp: bool,
 ) -> Option<ColdCacheFingerprint> {
+    fingerprint_with_draft_window(
+        checkpoint,
+        auxiliary,
+        vision_identity,
+        config,
+        pool,
+        window,
+        open,
+        scratch,
+        has_mtp,
+        None,
+    )
+}
+
+/// Like [`fingerprint`], additionally binding an optional DFlash2 `Q4DW`
+/// draft-window trailer layout `(width, slots)` + trailer version + byte span
+/// so DFlash2 loads get a dedicated persistent namespace matching
+/// `base_span + draft_window_trailer_bytes(width, slots)` without colliding
+/// with or stranding existing non-DFlash2 `qwen4-prefix-v5` records. When
+/// `draft_window_layout` is `None`, the returned fingerprint is bit-identical to
+/// [`fingerprint`].
+#[allow(clippy::too_many_arguments)]
+pub fn fingerprint_with_draft_window(
+    checkpoint: &str,
+    auxiliary: Option<&std::path::Path>,
+    vision_identity: Option<&str>,
+    config: &super::config::Config,
+    pool: &mlx_paged_attn::LayerKVPool,
+    window: usize,
+    open: &[u32],
+    scratch: Option<u64>,
+    has_mtp: bool,
+    draft_window_layout: Option<(u32, u32)>,
+) -> Option<ColdCacheFingerprint> {
     #[cfg(target_os = "macos")]
     let gpu_cores = unsafe { mlx_sys::mlx_gpu_core_count() }.max(0) as u32;
     #[cfg(not(target_os = "macos"))]
     let gpu_cores = 0u32;
-    fingerprint_with_gpu_cores(
+    fingerprint_with_gpu_cores_and_draft_window(
         checkpoint,
         auxiliary,
         vision_identity,
@@ -984,6 +1200,7 @@ pub fn fingerprint(
         scratch,
         has_mtp,
         gpu_cores,
+        draft_window_layout,
     )
 }
 
@@ -999,6 +1216,35 @@ pub fn fingerprint_with_gpu_cores(
     scratch: Option<u64>,
     has_mtp: bool,
     gpu_cores: u32,
+) -> Option<ColdCacheFingerprint> {
+    fingerprint_with_gpu_cores_and_draft_window(
+        checkpoint,
+        auxiliary,
+        vision_identity,
+        config,
+        pool,
+        window,
+        open,
+        scratch,
+        has_mtp,
+        gpu_cores,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fingerprint_with_gpu_cores_and_draft_window(
+    checkpoint: &str,
+    auxiliary: Option<&std::path::Path>,
+    vision_identity: Option<&str>,
+    config: &super::config::Config,
+    pool: &mlx_paged_attn::LayerKVPool,
+    window: usize,
+    open: &[u32],
+    scratch: Option<u64>,
+    has_mtp: bool,
+    gpu_cores: u32,
+    draft_window_layout: Option<(u32, u32)>,
 ) -> Option<ColdCacheFingerprint> {
     let mut parts: Vec<Vec<u8>> = vec![
         b"qwen4_exp".to_vec(),
@@ -1090,7 +1336,358 @@ pub fn fingerprint_with_gpu_cores(
             }
         }
     }
+    if let Some((width, slots)) = draft_window_layout {
+        let trailer_bytes = draft_window_trailer_bytes(width, slots);
+        parts.push(b"q4dw-trailer".to_vec());
+        parts.push(DRAFT_WINDOW_TRAILER_VERSION.to_le_bytes().to_vec());
+        parts.push(width.to_le_bytes().to_vec());
+        parts.push(slots.to_le_bytes().to_vec());
+        parts.push(trailer_bytes.to_le_bytes().to_vec());
+    }
     Some(ColdCacheFingerprint::from_components(
         parts.iter().map(Vec::as_slice),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk_tier::{DiskTierOptions, PersistentIdentity, open_disk_tier};
+    use crate::models::qwen3_5::draft_context::DRAFT_CONTEXT_GROUP;
+    use mlx_paged_attn::{
+        ColdStateLabel, ColdStateLayout, ColdStateObject, Landed, LayerKVPool, MakeRoom,
+        PagedAttentionConfig, metal::MetalDtype,
+    };
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("{label}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_test_cell() -> Cell {
+        Cell {
+            grid: 64,
+            layers: vec![LayerCell {
+                conv: Some(MxArray::ones(&[1, 4, 8], Some(DType::BFloat16)).unwrap()),
+                recurrent: None,
+                ple_conv: None,
+                index_blocks: 1,
+            }],
+            draft: None,
+            is_media: false,
+            rope_delta: 0,
+            media_digests: Vec::new(),
+            media_prompt_len: 0,
+            media_splits_image: false,
+        }
+    }
+
+    #[test]
+    fn q4dw_v2_trailer_roundtrip_and_older_version_ignored_preserving_cell() {
+        let cell = make_test_cell();
+        let width = DRAFT_CONTEXT_GROUP;
+        let slots = 8u32;
+        let fp = [0x3Cu8; 32];
+        let mut live = DraftContextWindow::new(width, slots).unwrap();
+        let fused =
+            MxArray::ones(&[BLOCK_ROWS as i64, width as i64], Some(DType::BFloat16)).unwrap();
+        live.store_rows(&fused, 0).unwrap();
+        let packed = PackedDraftWindow::from_window(&live, fp)
+            .unwrap()
+            .expect("non-empty packed window");
+
+        let base_len = encoded_len(&cell);
+        let trailer_len = draft_window_trailer_bytes(width, slots) as usize;
+        let mut buf = vec![0u8; base_len + trailer_len + 64];
+        assert!(encode_cell_with_draft_window_into(&cell, Some(&packed), &mut buf).unwrap());
+
+        let (decoded_cell, decoded_dw) =
+            decode_cell_with_draft_window(&buf, 1, false, Vec::new()).expect("v2 decode");
+        assert_eq!(decoded_cell.grid, 64);
+        assert_eq!(decoded_dw.as_ref(), Some(&packed));
+
+        // Corrupt only the trailer version byte from v2 -> v1 (legacy trailer
+        // without fusion_fingerprint): must discard the draft window cleanly
+        // while still returning the valid target `Cell`.
+        let mut v1_buf = buf.clone();
+        assert_eq!(&v1_buf[base_len..base_len + 4], DRAFT_WINDOW_TRAILER_MAGIC);
+        v1_buf[base_len + 4..base_len + 8].copy_from_slice(&1u32.to_le_bytes());
+        let (v1_cell, v1_dw) = decode_cell_with_draft_window(&v1_buf, 1, false, Vec::new())
+            .expect("legacy v1 Q4DW trailer must still decode target Cell");
+        assert_eq!(v1_cell.grid, 64);
+        assert!(
+            v1_dw.is_none(),
+            "legacy v1 Q4DW trailer without fusion_fingerprint must be ignored"
+        );
+    }
+
+    #[test]
+    fn persistent_disk_tier_v5_and_draft_window_namespaces_do_not_strand_records() {
+        let cfg = super::super::memory::flash_next_config();
+        let pool_cfg = PagedAttentionConfig {
+            block_size: BLOCK_ROWS as u32,
+            num_kv_heads: 2,
+            head_size: 256,
+            num_layers: 1,
+            gpu_memory_mb: 64,
+            max_seq_len: Some(64),
+            max_batch_size: Some(1),
+        };
+        let Ok(pool) = LayerKVPool::new(pool_cfg, 2, 2, MetalDtype::BFloat16) else {
+            return;
+        };
+
+        let fp_legacy =
+            fingerprint_with_gpu_cores("ckpt", None, None, &cfg, &pool, 64, &[], None, false, 16)
+                .unwrap();
+        let fp_no_dw = fingerprint_with_gpu_cores_and_draft_window(
+            "ckpt",
+            None,
+            None,
+            &cfg,
+            &pool,
+            64,
+            &[],
+            None,
+            false,
+            16,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fp_legacy, fp_no_dw,
+            "non-DFlash2 fingerprint must stay bit-exact identical to v5"
+        );
+
+        let width = DRAFT_CONTEXT_GROUP;
+        let slots = 8u32;
+        let fp_dw = fingerprint_with_gpu_cores_and_draft_window(
+            "ckpt",
+            None,
+            None,
+            &cfg,
+            &pool,
+            64,
+            &[],
+            None,
+            false,
+            16,
+            Some((width, slots)),
+        )
+        .unwrap();
+        let fp_dw_other = fingerprint_with_gpu_cores_and_draft_window(
+            "ckpt",
+            None,
+            None,
+            &cfg,
+            &pool,
+            64,
+            &[],
+            None,
+            false,
+            16,
+            Some((width, slots * 2)),
+        )
+        .unwrap();
+        assert_ne!(fp_no_dw, fp_dw, "DFlash2 load must use dedicated namespace");
+        assert_ne!(
+            fp_dw, fp_dw_other,
+            "distinct draft window layouts must use distinct namespaces"
+        );
+
+        let cache_root = TempDirGuard::new("qwen4-dw-ns-cache");
+        let temp_root = TempDirGuard::new("qwen4-dw-ns-tmp");
+        let opts = DiskTierOptions {
+            temp_root: Some(temp_root.0.clone()),
+            ..DiskTierOptions::from_load(
+                Some("67108864"),
+                true,
+                Some(cache_root.0.to_string_lossy().into_owned()),
+            )
+            .unwrap()
+        };
+
+        let cell = make_test_cell();
+        let base_span = (encoded_len(&cell) + 256) as u64;
+        let dw_span = base_span + draft_window_trailer_bytes(width, slots);
+        let tokens: Vec<u32> = (0..BLOCK_ROWS as u32).map(|i| 10 + i).collect();
+
+        // 1. Open persistent tier WITHOUT DFlash2 and persist a v5 state record.
+        let ns_no_dw = fp_no_dw.to_hex()[..32].to_owned();
+        let key_no_dw =
+            ColdCacheKey::chain(ColdGroup::DFlash2State, fp_no_dw, None, &tokens, &[], 0, 0);
+        let layout_no_dw = ColdStateLayout {
+            boundary_tokens: BLOCK_ROWS as u32,
+            spans: vec![base_span],
+            geometry: format!("qwen4-cell-v{FORMAT} 1 64 {base_span} 0\n"),
+        };
+        {
+            crate::disk_tier::TEST_WRITER.with(|w| w.set(Some((4, 0))));
+            let tier = open_disk_tier(
+                &opts,
+                || {
+                    Some(PersistentIdentity {
+                        namespace: ns_no_dw.clone(),
+                        state: fp_no_dw,
+                        kv: fp_no_dw,
+                    })
+                },
+                base_span,
+            )
+            .expect("open non-DFlash2 persistent tier");
+            crate::disk_tier::TEST_WRITER.with(|w| w.set(None));
+            assert!(tier.persistent);
+            let mut payload = vec![0u8; base_span as usize];
+            assert!(encode_cell_into(&cell, &mut payload).unwrap());
+            let (tx, rx) = mpsc::channel();
+            tier.manager
+                .enqueue_state(
+                    ColdStateObject {
+                        key: key_no_dw,
+                        fingerprint: fp_no_dw,
+                        layout: layout_no_dw.clone(),
+                        label: ColdStateLabel {
+                            tokens: tokens.clone(),
+                            extra_keys: Vec::new(),
+                            salt: 0,
+                            last_used: 1,
+                            checkpoint: false,
+                        },
+                        payload,
+                    },
+                    MakeRoom::Evict,
+                    tx,
+                )
+                .unwrap();
+            let Landed::State { ok, .. } = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+                panic!("expected Landed::State");
+            };
+            assert!(ok, "v5 state must land cleanly");
+            assert!(tier.close(Instant::now() + Duration::from_secs(5)));
+        }
+
+        // 2. Reopen SAME cache root WITH DFlash2: must open a distinct namespace
+        //    so old v5 records are neither rejected nor blocking regenerated writes.
+        let ns_dw = fp_dw.to_hex()[..32].to_owned();
+        assert_ne!(ns_no_dw, ns_dw);
+        let key_dw = ColdCacheKey::chain(ColdGroup::DFlash2State, fp_dw, None, &tokens, &[], 0, 0);
+        let layout_dw = ColdStateLayout {
+            boundary_tokens: BLOCK_ROWS as u32,
+            spans: vec![dw_span],
+            geometry: format!("qwen4-cell-v{FORMAT} 1 64 {dw_span} 0\n"),
+        };
+        let mut live = DraftContextWindow::new(width, slots).unwrap();
+        let fused =
+            MxArray::ones(&[BLOCK_ROWS as i64, width as i64], Some(DType::BFloat16)).unwrap();
+        live.store_rows(&fused, 0).unwrap();
+        let fusion_fp = [0x7Bu8; 32];
+        let packed = PackedDraftWindow::from_window(&live, fusion_fp)
+            .unwrap()
+            .expect("packed");
+        {
+            crate::disk_tier::TEST_WRITER.with(|w| w.set(Some((4, 0))));
+            let tier = open_disk_tier(
+                &opts,
+                || {
+                    Some(PersistentIdentity {
+                        namespace: ns_dw.clone(),
+                        state: fp_dw,
+                        kv: fp_dw,
+                    })
+                },
+                dw_span,
+            )
+            .expect("open DFlash2 persistent tier");
+            crate::disk_tier::TEST_WRITER.with(|w| w.set(None));
+            assert!(tier.persistent);
+            assert!(
+                !tier.manager.contains_in(&key_dw, ColdGroup::DFlash2State),
+                "DFlash2 namespace must not inherit incompatible v5 key"
+            );
+            let mut payload = vec![0u8; dw_span as usize];
+            assert!(
+                encode_cell_with_draft_window_into(&cell, Some(&packed), &mut payload).unwrap()
+            );
+            let (tx, rx) = mpsc::channel();
+            tier.manager
+                .enqueue_state(
+                    ColdStateObject {
+                        key: key_dw,
+                        fingerprint: fp_dw,
+                        layout: layout_dw.clone(),
+                        label: ColdStateLabel {
+                            tokens: tokens.clone(),
+                            extra_keys: Vec::new(),
+                            salt: 0,
+                            last_used: 2,
+                            checkpoint: false,
+                        },
+                        payload,
+                    },
+                    MakeRoom::Evict,
+                    tx,
+                )
+                .unwrap();
+            let Landed::State { ok, .. } = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+                panic!("expected Landed::State");
+            };
+            assert!(ok, "regenerated DFlash2 state must land cleanly");
+
+            let mut read_buf = vec![0u8; dw_span as usize];
+            assert!(
+                tier.manager
+                    .load_state(key_dw, fp_dw, &layout_dw, &[], &mut read_buf)
+                    .is_some(),
+                "DFlash2 state must read back cleanly"
+            );
+            let (decoded_cell, decoded_dw) =
+                decode_cell_with_draft_window(&read_buf, 1, false, Vec::new()).unwrap();
+            assert_eq!(decoded_cell.grid, 64);
+            assert_eq!(decoded_dw.as_ref(), Some(&packed));
+            assert!(tier.close(Instant::now() + Duration::from_secs(5)));
+        }
+
+        // 3. Reopen WITHOUT DFlash2 again: original v5 record is still intact.
+        {
+            crate::disk_tier::TEST_WRITER.with(|w| w.set(Some((4, 0))));
+            let tier = open_disk_tier(
+                &opts,
+                || {
+                    Some(PersistentIdentity {
+                        namespace: ns_no_dw.clone(),
+                        state: fp_no_dw,
+                        kv: fp_no_dw,
+                    })
+                },
+                base_span,
+            )
+            .expect("reopen non-DFlash2 persistent tier");
+            crate::disk_tier::TEST_WRITER.with(|w| w.set(None));
+            let mut read_buf = vec![0u8; base_span as usize];
+            assert!(
+                tier.manager
+                    .load_state(key_no_dw, fp_no_dw, &layout_no_dw, &[], &mut read_buf)
+                    .is_some(),
+                "pre-existing v5 record must remain intact after DFlash2 run"
+            );
+            let (decoded_cell, decoded_dw) =
+                decode_cell_with_draft_window(&read_buf, 1, false, Vec::new()).unwrap();
+            assert_eq!(decoded_cell.grid, 64);
+            assert!(decoded_dw.is_none());
+            assert!(tier.close(Instant::now() + Duration::from_secs(5)));
+        }
+    }
 }

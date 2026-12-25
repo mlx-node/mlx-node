@@ -516,8 +516,11 @@ impl Drop for Inner {
     /// A dispose writes the waiting states and drains the copies within one
     /// bound before the tier closes.
     fn drop(&mut self) {
+        let allow_gpu_sync = self.resolve_disk_draft_window_sync_ready(true);
         if let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) {
-            disk.dispose(&mut self.prefix_states.store, adapter);
+            disk.with_draft_windows(&mut self.prefix_states, allow_gpu_sync, |disk, store| {
+                disk.dispose(store, adapter);
+            });
         }
     }
 }
@@ -565,13 +568,24 @@ impl Inner {
             return;
         };
         let window = self.decoder.prefill_slice_size();
-        let state_span =
-            memory::encoded_state_bytes_for(&self.decoder.config, window, self.has_mtp);
+        let base_span = memory::encoded_state_bytes_for(&self.decoder.config, window, self.has_mtp);
+        let draft_window_layout = self.draft.as_ref().and_then(|slot| {
+            let width = slot.model.config.context_width();
+            let slots = slot.model.config.sliding_window as u32;
+            (width > 0
+                && width.is_multiple_of(crate::models::qwen3_5::draft_context::DRAFT_CONTEXT_GROUP)
+                && slots > 0)
+                .then_some((width, slots))
+        });
+        let draft_window_span = draft_window_layout.map_or(0, |(width, slots)| {
+            prefix_disk::draft_window_trailer_bytes(width, slots)
+        });
+        let state_span = base_span.saturating_add(draft_window_span);
         let scratch = self.decoder.host_prefill_scratch;
         let tier = crate::disk_tier::open_disk_tier(
             options,
             || {
-                let fingerprint = prefix_disk::fingerprint(
+                let fingerprint = prefix_disk::fingerprint_with_draft_window(
                     identity?,
                     auxiliary,
                     self.vision.identity(),
@@ -581,6 +595,7 @@ impl Inner {
                     &self.prefix_states.open,
                     scratch,
                     self.has_mtp,
+                    draft_window_layout,
                 )?;
                 Some(crate::disk_tier::PersistentIdentity {
                     namespace: fingerprint.to_hex().get(..32)?.to_string(),
@@ -682,6 +697,7 @@ impl Inner {
             .ledgered_bytes()
             .saturating_add(pool)
             .saturating_add(self.prefix_states.bytes())
+            .saturating_add(self.prefix_states.live_draft_windows_bytes())
             .saturating_add(self.draft_bytes_held());
         // Cap against the process's actual physical footprint on macOS so
         // unfaulted demand-paged PurgeableBank slots never phantom-subtract
@@ -821,6 +837,15 @@ impl ChatBackend for Inner {
     fn tokenizer(&self) -> Result<Arc<Qwen3Tokenizer>> {
         Ok(Arc::clone(&self.tokenizer))
     }
+    fn render_prompt_with_breakpoints(
+        &self,
+        tok: &Qwen3Tokenizer,
+        messages: &[ChatMessage],
+        config: &crate::engine::types::ChatConfig,
+        preserve_thinking: bool,
+    ) -> Result<(Vec<u32>, Vec<u32>)> {
+        tok.apply_chat_template_with_breakpoints(messages, true, config, preserve_thinking)
+    }
     fn render_prompt_counted(
         &self,
         tok: &Qwen3Tokenizer,
@@ -835,13 +860,17 @@ impl ChatBackend for Inner {
         // Qwen4's prompt parts are telemetry only. Counting them re-renders the
         // template several times (shadow renders for tokens, tool calls and
         // images), so opt in through the existing `/perf-metrics on` switch
-        // instead of making every normal turn pay for it.
+        // while always extracting explicit structural prefix breakpoints.
         if config.perf_metrics.unwrap_or(false) {
-            crate::engine::backend::render_jinja_counted(tok, messages, config, preserve_thinking)
+            tok.apply_chat_template_with_breakpoints_counted(messages, config, preserve_thinking)
         } else {
-            let tokens =
-                tok.apply_chat_template_with_config(messages, true, config, preserve_thinking)?;
-            Ok((tokens, Vec::new(), None))
+            let (tokens, breakpoints) = tok.apply_chat_template_with_breakpoints(
+                messages,
+                true,
+                config,
+                preserve_thinking,
+            )?;
+            Ok((tokens, breakpoints, None))
         }
     }
     fn prompt_prerenderer(&self) -> Option<crate::engine::prerender::PromptPrerenderer> {
@@ -852,6 +881,10 @@ impl ChatBackend for Inner {
             self.uses_jinja_continuation(),
             Self::REASONING_CLOSE_TAG,
         ))
+    }
+    fn set_pending_prefix_breakpoints(&mut self, prompt_tokens: u32, breakpoints: &[u32]) {
+        let seq = self.active_seq.unwrap_or(0);
+        self.set_seq_prefix_breakpoints_inner(seq, prompt_tokens, breakpoints);
     }
     fn execution_plan(&self) -> crate::engine::plan::ExecutionPlan {
         use crate::engine::plan::*;
@@ -2586,6 +2619,7 @@ impl Qwen4ExpModel {
                 };
                 let has_draft = draft.is_some();
                 inner.set_draft(draft)?;
+                let _ = inner.current_draft_fusion_fingerprint();
                 if disk && has_paged_cache {
                     let identity = inner
                         .decoder

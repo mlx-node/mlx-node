@@ -63,6 +63,13 @@ pub enum PleDecodePriority {
 /// [`PinnedPleTable`] (zero syscalls, zero mutexes, zero worker wakeups).
 pub const PINNED_PLE_SYNC_MAX_ROWS: usize = 64;
 
+/// Maximum latency-critical [`PleDecodePriority::Decode`] batch size served
+/// synchronously on the calling thread from a [`PinnedPleTable`], covering
+/// solo verify (`16 × 16 = 256` rows) and 4-lane verify (`4 × 16 × 16 = 1024`
+/// rows) so `is_done()` is immediately `true` with zero worker wakeup and zero
+/// forced Layer-0 Metal flush.
+pub const PINNED_PLE_DECODE_SYNC_MAX_ROWS: usize = 1024;
+
 /// Process-wide host RAM bytes currently reserved by live or in-flight
 /// [`PinnedPleTable`] allocations across all loaded [`super::Store`] instances.
 static PINNED_PLE_TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -1721,10 +1728,19 @@ pub(super) const MAX_ANCHOR_CACHE_BYTES: usize = 128 * 1024;
 pub const STACK_RAW_ROW_BYTES: usize = 256;
 
 /// Maximum batch size whose sort/dedup/cache-probe runs inline on the calling
-/// thread (`submit_decode_with_priority`). Larger batches offload prep,
-/// parallel 256-row cache probing, coalesced I/O, and duplicate scatter to
-/// [`PlePool`] workers via `AsyncProbe`.
+/// thread (`submit_decode_with_priority` at `Prefill` priority). Larger batches
+/// offload prep, parallel 256-row cache probing, coalesced I/O, and duplicate
+/// scatter to [`PlePool`] workers via `AsyncProbe`.
 const PLE_INLINE_PROBE_MAX_ROWS: usize = 512;
+
+/// Maximum [`PleDecodePriority::Decode`] batch size whose sort/dedup/cache-probe
+/// runs inline on the calling thread, covering solo verify (`7..=16` nodes ×
+/// `16` = `112..=256` rows) so 100% `AnchorCache`/`PleRowCache` hits return an
+/// already-ready [`PleDecodeHandle`] with zero `fstat`, zero mutex/condvar
+/// wakeup, and zero forced Layer-0 Metal flush, while larger multi-lane waves
+/// (`> 256` rows, e.g. 4-lane `320..=512` rows) offload immediately to
+/// [`PlePool`] `AsyncProbe` so Layer 0 starts on GPU and overlaps PLE I/O.
+pub const PLE_DECODE_INLINE_PROBE_MAX_ROWS: usize = 256;
 
 /// Unique rows probed per parallel work unit during `AsyncProbe` `PHASE_PROBE`.
 const PLE_ASYNC_PROBE_CHUNK_ROWS: usize = 256;
@@ -3591,13 +3607,16 @@ impl PlePool {
 
     /// Submit an async decode batch for `ids` with explicit [`PleDecodePriority`].
     ///
-    /// - [`PleDecodePriority::Decode`] schedules into the high-priority queue
-    ///   (preempting in-flight prefill chunks/spans) and inserts decoded misses
-    ///   as hot (`ref_bit = 1`) in [`PleRowCache`].
-    /// - [`PleDecodePriority::Prefill`] schedules into the normal queue (yielding
-    ///   between probe chunks and I/O spans when a `Decode` batch arrives) and
-    ///   inserts misses as cold (`ref_bit = 0`) using CLOCK-safe admission so
-    ///   warm `Decode` rows survive large cold scans.
+    /// - [`PleDecodePriority::Decode`] probes `AnchorCache` + [`PleRowCache`]
+    ///   inline up to [`PLE_DECODE_INLINE_PROBE_MAX_ROWS`] rows (returning an
+    ///   already-done handle on 100% hit), schedules any misses into the
+    ///   high-priority queue (preempting in-flight prefill chunks/spans), and
+    ///   inserts decoded misses as hot (`ref_bit = 1`) in [`PleRowCache`].
+    /// - [`PleDecodePriority::Prefill`] probes inline up to `512` rows, offloads
+    ///   larger batches via `AsyncProbe` on the normal queue (yielding between
+    ///   probe chunks and I/O spans when a `Decode` batch arrives), and inserts
+    ///   misses as cold (`ref_bit = 0`) using CLOCK-safe admission so warm
+    ///   `Decode` rows survive large cold scans.
     pub fn submit_decode_with_priority(
         &self,
         file: Arc<File>,
@@ -3605,10 +3624,34 @@ impl PlePool {
         ids: &[usize],
         priority: PleDecodePriority,
     ) -> io::Result<PleDecodeHandle> {
-        let total_elems = ids
-            .len()
-            .checked_mul(table.width)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PLE decode overflow"))?;
+        self.submit_decode_with_lazy_file(
+            |_| Ok(file),
+            std::convert::identity,
+            table,
+            ids,
+            priority,
+        )
+    }
+
+    /// Like [`Self::submit_decode_with_priority`], resolving `Arc<File>` lazily
+    /// via `open_file` ONLY when disk I/O or `AsyncProbe` is needed. When all
+    /// rows hit `AnchorCache` / [`PleRowCache`] on the inline probe path,
+    /// `open_file` is never invoked (avoiding per-step `fstat` / fd verification
+    /// overhead on 100%-cached decode batches).
+    pub(super) fn submit_decode_with_lazy_file<E>(
+        &self,
+        open_file: impl FnOnce(&std::path::Path) -> std::result::Result<Arc<File>, E>,
+        map_io: impl FnOnce(io::Error) -> E,
+        table: TableIdentity,
+        ids: &[usize],
+        priority: PleDecodePriority,
+    ) -> std::result::Result<PleDecodeHandle, E> {
+        let total_elems = ids.len().checked_mul(table.width).ok_or_else(|| {
+            map_io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PLE decode overflow",
+            ))
+        })?;
         let mut out_vec = self.shared.take_buf(total_elems);
 
         let cache = self
@@ -3618,12 +3661,23 @@ impl PlePool {
         let admission_gen = self.shared.row_cache.admission_gen();
         let width = table.width;
         let insert_hot = matches!(priority, PleDecodePriority::Decode);
+        let inline_probe_max = match priority {
+            PleDecodePriority::Decode => PLE_DECODE_INLINE_PROBE_MAX_ROWS,
+            PleDecodePriority::Prefill => PLE_INLINE_PROBE_MAX_ROWS,
+        };
 
-        // Large batches (`> 512` rows) on multi-worker pools offload sort,
-        // dedup, parallel 256-row cache probing, span coalescing, I/O, and
-        // duplicate scatter onto the worker pool so the model thread returns
-        // immediately before Layer 0 GPU work.
-        if ids.len() > PLE_INLINE_PROBE_MAX_ROWS && !self.workers.is_empty() {
+        // Large batches (`> inline_probe_max` rows) on multi-worker pools
+        // offload sort, dedup, parallel 256-row cache probing, span coalescing,
+        // I/O, and duplicate scatter onto the worker pool so the model thread
+        // returns immediately before Layer 0 GPU work.
+        if ids.len() > inline_probe_max && !self.workers.is_empty() {
+            let file = match open_file(&table.path) {
+                Ok(file) => file,
+                Err(e) => {
+                    self.shared.recycle_buf(out_vec);
+                    return Err(e);
+                }
+            };
             let mut out_md = ManuallyDrop::new(out_vec);
             let out_ptr = out_md.as_mut_ptr();
             let out_len = out_md.len();
@@ -3685,18 +3739,28 @@ impl PlePool {
             });
         }
 
-        // Inline probe path (`<= 512` rows or 0-worker mode):
+        // Inline probe path (`<= inline_probe_max` rows or 0-worker mode):
         // Sort `(row_id, out_slot)` ascending to deduplicate without a HashMap,
         // order SSD/page-cache reads sequentially, and assign strictly unique
-        // `first_out_slot` targets.
-        let mut order: Vec<(usize, usize)> = ids
-            .iter()
-            .enumerate()
-            .map(|(slot, &row_id)| (row_id, slot))
-            .collect();
+        // `first_out_slot` targets. Uses a stack buffer for `<= 512` rows
+        // (zero heap allocation on solo verify).
+        let mut stack_order = [(0usize, 0usize); 512];
+        let mut heap_order: Vec<(usize, usize)> = Vec::new();
+        let order: &mut [(usize, usize)] = if ids.len() <= stack_order.len() {
+            for (slot, &row_id) in ids.iter().enumerate() {
+                stack_order[slot] = (row_id, slot);
+            }
+            &mut stack_order[..ids.len()]
+        } else {
+            heap_order.reserve_exact(ids.len());
+            for (slot, &row_id) in ids.iter().enumerate() {
+                heap_order.push((row_id, slot));
+            }
+            &mut heap_order[..]
+        };
         order.sort_unstable();
 
-        let mut tasks: Vec<DecodeTask> = Vec::with_capacity(order.len());
+        let mut tasks: Vec<DecodeTask> = Vec::new();
         let mut dups: Vec<(usize, usize)> = Vec::new();
         let mut prev: Option<(usize, usize)> = None;
         let mut cache_hits = 0usize;
@@ -3718,7 +3782,7 @@ impl PlePool {
             let cache_ids = &c.row_ids;
             let cache_len = cache_ids.len();
             let mut cache_idx = 0usize;
-            for (row_id, out_slot) in order {
+            for &(row_id, out_slot) in order.iter() {
                 if let Some((prev_row, canonical_slot)) = prev
                     && prev_row == row_id
                 {
@@ -3754,7 +3818,7 @@ impl PlePool {
                 prev = Some((row_id, out_slot));
             }
         } else {
-            for (row_id, out_slot) in order {
+            for &(row_id, out_slot) in order.iter() {
                 if let Some((prev_row, canonical_slot)) = prev
                     && prev_row == row_id
                 {
@@ -3787,7 +3851,8 @@ impl PlePool {
                 .fetch_add(cache_hits as u64, Ordering::Relaxed);
         }
 
-        // 100% AnchorCache + PleRowCache hit: zero mutex locks, zero worker wakeups, zero preads.
+        // 100% AnchorCache + PleRowCache hit: zero fstat, zero mutex locks,
+        // zero worker wakeups, zero preads.
         if tasks.is_empty() {
             return Ok(PleDecodeHandle {
                 job: None,
@@ -3797,6 +3862,14 @@ impl PlePool {
                 misses: 0,
             });
         }
+
+        let file = match open_file(&table.path) {
+            Ok(file) => file,
+            Err(e) => {
+                self.shared.recycle_buf(out_vec);
+                return Err(e);
+            }
+        };
 
         let misses = tasks.len();
         self.shared
@@ -3884,7 +3957,11 @@ impl PlePool {
         if ids.is_empty() {
             return Ok(PleDecodeHandle::ready(Vec::new()));
         }
-        if ids.len() <= PINNED_PLE_SYNC_MAX_ROWS || self.workers.is_empty() {
+        let sync_max = match priority {
+            PleDecodePriority::Decode => PINNED_PLE_DECODE_SYNC_MAX_ROWS,
+            PleDecodePriority::Prefill => PINNED_PLE_SYNC_MAX_ROWS,
+        };
+        if ids.len() <= sync_max || self.workers.is_empty() {
             let out = pinned.decode_rows_sync(ids)?;
             return Ok(PleDecodeHandle::ready(out));
         }
@@ -3928,7 +4005,7 @@ impl PlePool {
         }
 
         let mut out_vec = self.shared.take_buf(total_elems);
-        if tasks.len() <= PINNED_PLE_SYNC_MAX_ROWS {
+        if tasks.len() <= sync_max {
             for task in &tasks {
                 let dst =
                     &mut out_vec[task.first_out_slot * width..(task.first_out_slot + 1) * width];
@@ -5419,5 +5496,172 @@ mod tests {
         );
         assert_eq!(pending_ple_reclamations(), 0);
         assert_eq!(total_pinned_ple_bytes(), 0);
+    }
+
+    #[test]
+    fn decode_inline_probe_256_rows_completes_synchronously_and_above_256_uses_async_probe() {
+        const TOTAL_ROWS: usize = 512;
+        const WIDTH: usize = 128;
+        let (tmp, row_bytes) = TempTableFile::new_q8_0(TOTAL_ROWS, WIDTH);
+        let file = Arc::new(File::open(&tmp.path).unwrap());
+        let table = TableIdentity {
+            path: tmp.path.clone(),
+            table_offset: 0,
+            format: InlinePleFormat::Q8_0,
+            width: WIDTH,
+            row_bytes,
+        };
+        let pool = PlePool::new_with_cache_mb(4, 2).unwrap();
+
+        // 256 rows (solo verify ceiling = PLE_DECODE_INLINE_PROBE_MAX_ROWS)
+        // with duplicates across 200 unique IDs.
+        let mut ids = Vec::with_capacity(256);
+        for i in 0..200usize {
+            ids.push((i * 13 + 7) % 200);
+        }
+        for i in 0..56usize {
+            ids.push(ids[(i * 5) % 200]);
+        }
+
+        // Cold decode populates PleRowCache with exact unique miss count.
+        let cold_h = pool
+            .submit_decode_with_priority(
+                Arc::clone(&file),
+                table.clone(),
+                &ids,
+                PleDecodePriority::Decode,
+            )
+            .unwrap();
+        assert_eq!(cold_h.misses(), 200);
+        let (cold_out, cold_misses) = cold_h.join_with_stats().unwrap();
+        assert_eq!(cold_misses, 200);
+        assert_eq!(pool.misses(), 200);
+
+        // Warm 256-row Decode batch must complete synchronously inline
+        // (`is_done() == true`, `misses() == 0`) WITHOUT invoking `open_file`.
+        let mut opened = false;
+        let warm_h = pool
+            .submit_decode_with_lazy_file(
+                |_| {
+                    opened = true;
+                    Ok(Arc::clone(&file))
+                },
+                std::convert::identity,
+                table.clone(),
+                &ids,
+                PleDecodePriority::Decode,
+            )
+            .unwrap();
+        assert!(
+            !opened,
+            "100% PleRowCache hit must not invoke lazy open_file"
+        );
+        assert!(
+            warm_h.is_done(),
+            "256-row Decode all-hit batch must complete synchronously inline"
+        );
+        assert_eq!(warm_h.misses(), 0);
+        let (warm_out, warm_misses) = warm_h.join_with_stats().unwrap();
+        assert_eq!(warm_misses, 0);
+        assert_eq!(warm_out, cold_out);
+
+        // Partial miss: 240 cached hits + 16 misses -> invokes `open_file` once
+        // and dispatches only the 16 missed rows.
+        let mut partial_ids = ids[..240].to_vec();
+        partial_ids.extend(200..216);
+        let mut opened_partial = 0usize;
+        let partial_h = pool
+            .submit_decode_with_lazy_file(
+                |_| {
+                    opened_partial += 1;
+                    Ok(Arc::clone(&file))
+                },
+                std::convert::identity,
+                table.clone(),
+                &partial_ids,
+                PleDecodePriority::Decode,
+            )
+            .unwrap();
+        assert_eq!(opened_partial, 1);
+        assert_eq!(partial_h.misses(), 16);
+        let (partial_out, partial_misses) = partial_h.join_with_stats().unwrap();
+        assert_eq!(partial_misses, 16);
+        assert_eq!(partial_out[..240 * WIDTH], cold_out[..240 * WIDTH]);
+
+        // Above 256 rows (e.g. 320-row 4-lane verify) must immediately offload
+        // to worker AsyncProbe (`open_file` invoked once, exact output).
+        let mut multi_ids = ids.clone();
+        multi_ids.extend(250..314); // 256 + 64 = 320 rows (> 256)
+        assert_eq!(multi_ids.len(), 320);
+        let mut opened_async = 0usize;
+        let async_h = pool
+            .submit_decode_with_lazy_file(
+                |_| {
+                    opened_async += 1;
+                    Ok(Arc::clone(&file))
+                },
+                std::convert::identity,
+                table.clone(),
+                &multi_ids,
+                PleDecodePriority::Decode,
+            )
+            .unwrap();
+        assert_eq!(
+            opened_async, 1,
+            ">256-row Decode batch must offload via AsyncProbe"
+        );
+        let (async_out, async_misses) = async_h.join_with_stats().unwrap();
+        assert_eq!(async_misses, 64);
+        assert_eq!(async_out[..256 * WIDTH], cold_out);
+
+        // Failed `open_file` on a miss must return Err without bumping `pool.misses()`.
+        let misses_before_err = pool.misses();
+        let err_res = pool.submit_decode_with_lazy_file(
+            |_| Err(io::Error::new(io::ErrorKind::NotFound, "injected error")),
+            std::convert::identity,
+            table,
+            &[400, 401, 402],
+            PleDecodePriority::Decode,
+        );
+        assert!(err_res.is_err());
+        assert_eq!(pool.misses(), misses_before_err);
+    }
+
+    #[test]
+    fn pinned_decode_priority_completes_synchronously_up_to_1024_rows() {
+        let _guard = PIN_SLOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const TOTAL_ROWS: usize = 1024;
+        const WIDTH: usize = 128;
+        let (tmp, row_bytes) = TempTableFile::new_q8_0(TOTAL_ROWS, WIDTH);
+        let pinned = load_table(&tmp.path, TOTAL_ROWS, WIDTH, row_bytes);
+        let pool = PlePool::new_with_cache_mb(4, 0).unwrap();
+
+        let ids_256: Vec<usize> = (0..256).map(|i| (i * 17) % TOTAL_ROWS).collect();
+        let h256 = pool
+            .submit_decode_pinned_with_priority(
+                Arc::clone(&pinned),
+                &ids_256,
+                PleDecodePriority::Decode,
+            )
+            .unwrap();
+        assert!(h256.is_done());
+        assert_eq!(
+            h256.join().unwrap(),
+            pinned.decode_rows_sync(&ids_256).unwrap()
+        );
+
+        let ids_1024: Vec<usize> = (0..1024).map(|i| (i * 7 + 3) % TOTAL_ROWS).collect();
+        let h1024 = pool
+            .submit_decode_pinned_with_priority(
+                Arc::clone(&pinned),
+                &ids_1024,
+                PleDecodePriority::Decode,
+            )
+            .unwrap();
+        assert!(h1024.is_done());
+        assert_eq!(
+            h1024.join().unwrap(),
+            pinned.decode_rows_sync(&ids_1024).unwrap()
+        );
     }
 }

@@ -4588,6 +4588,20 @@ unsafe extern "C-unwind" {
         inputs: *const *mut mlx_array,
         outputs: *mut *mut mlx_array,
     ) -> bool;
+    pub fn mlx_kv_store_window_tail_batched(
+        windows: *const *mut mlx_array,
+        block_keys: *mut mlx_array,
+        block_values: *mut mlx_array,
+        num_lanes: i32,
+        outputs: *mut *mut mlx_array,
+    ) -> bool;
+    pub fn mlx_kv_store_window_tail_batched_cuda(
+        windows: *const *mut mlx_array,
+        block_keys: *mut mlx_array,
+        block_values: *mut mlx_array,
+        num_lanes: i32,
+        outputs: *mut *mut mlx_array,
+    ) -> bool;
 
     // Whether `mlx_kv_store_rows` can store several layers in one dispatch
     // (Metal device with residency sets).
@@ -4603,6 +4617,19 @@ unsafe extern "C-unwind" {
         biases: *mut mlx_array,
         is_tiled64: bool,
         is_uniform: bool,
+        out_dtype: i32,
+        k: i32,
+    ) -> *mut mlx_array;
+
+    // 1-dispatch zero-budget Q6_K embedding lookup on Metal (row-major or
+    // Tiled64). Returns null on non-Metal hosts or unsupported inputs so the
+    // caller falls back cleanly.
+    pub fn mlx_q6k_embedding_lookup(
+        ids: *mut mlx_array,
+        w: *mut mlx_array,
+        scales: *mut mlx_array,
+        biases: *mut mlx_array,
+        is_tiled64: bool,
         out_dtype: i32,
         k: i32,
     ) -> *mut mlx_array;

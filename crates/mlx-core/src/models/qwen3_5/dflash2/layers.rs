@@ -2,54 +2,7 @@ use mlx_sys as sys;
 use napi::bindgen_prelude::*;
 
 use super::cache::{DraftKvWindow, store_window_tail};
-use crate::accelerator::{ActiveBackend, active_backend};
 use crate::array::MxArray;
-
-unsafe extern "C" {
-    fn mlx_kv_store_window_tail_batched_cuda(
-        windows: *const *mut sys::mlx_array,
-        block_keys: *mut sys::mlx_array,
-        block_values: *mut sys::mlx_array,
-        num_lanes: i32,
-        out: *mut *mut sys::mlx_array,
-    ) -> bool;
-}
-
-fn store_window_tail_batched_cuda(
-    windows: &[MxArray],
-    block_keys: &MxArray,
-    block_values: &MxArray,
-    n: usize,
-) -> Result<Option<Vec<MxArray>>> {
-    if active_backend() != ActiveBackend::CudaGpu || n == 0 || n > 8 || windows.len() != n * 4 {
-        return Ok(None);
-    }
-    let mut win_ptrs = [std::ptr::null_mut(); 32];
-    for (dst, src) in win_ptrs.iter_mut().zip(windows.iter()) {
-        *dst = src.as_raw_ptr();
-    }
-    let mut raw_out = [std::ptr::null_mut(); 32];
-    let ok = unsafe {
-        mlx_kv_store_window_tail_batched_cuda(
-            win_ptrs.as_ptr(),
-            block_keys.as_raw_ptr(),
-            block_values.as_raw_ptr(),
-            n as i32,
-            raw_out.as_mut_ptr(),
-        )
-    };
-    if !ok {
-        return Ok(None);
-    }
-    let mut out = Vec::with_capacity(n * 4);
-    for &ptr in &raw_out[..n * 4] {
-        out.push(MxArray::from_handle(
-            ptr,
-            "kv_store_window_tail_batched_cuda",
-        )?);
-    }
-    Ok(Some(out))
-}
 use crate::array::attention::scaled_dot_product_attention;
 use crate::engine::dspark_turn::sliding_window_mask;
 use crate::models::quantized_linear::LinearProj;
@@ -115,6 +68,35 @@ pub fn memo_sliding_mask(
     Ok(mask)
 }
 
+struct RingMaskScratch {
+    buf: Vec<bool>,
+    /// `[lo, hi)` ranges currently set to `false` inside `buf[..all_true_len]`.
+    /// Every element outside these ranges is guaranteed to be `true`, so steady-
+    /// state post-wrap ring updates restore and patch only the ~1-2% masked slots
+    /// with zero heap allocations.
+    dirty_false: Vec<(usize, usize)>,
+    all_true_len: usize,
+}
+
+thread_local! {
+    static RING_MASK_SCRATCH: std::cell::RefCell<RingMaskScratch> =
+        const {
+            std::cell::RefCell::new(RingMaskScratch {
+                buf: Vec::new(),
+                dirty_false: Vec::new(),
+                all_true_len: 0,
+            })
+        };
+}
+
+#[inline]
+fn mark_ring_false(buf: &mut [bool], dirty: &mut Vec<(usize, usize)>, a: usize, b: usize) {
+    if a < b {
+        buf[a..b].fill(false);
+        dirty.push((a, b));
+    }
+}
+
 /// Splash `draft_attention_split_phase` over a wrapped ring: query row r
 /// (position `query_base + r`) sees the ring's live rows `[start, end)` no
 /// more than `window - 1` behind it, read in slot order, and every block
@@ -157,38 +139,84 @@ pub fn memo_ring_mask(
         .ok_or_else(|| Error::from_reason("DFlash2 ring mask size overflow"))?;
     let key_len_usize = key_len as usize;
     let slots_usize = slots as usize;
-    // Build the compact boolean mask directly on CPU (1-2 contiguous fills per
-    // row, ~16 KB for 8x2056) and upload via `from_bool`, avoiding 10+ tiny GPU
-    // scalar/comparison/concat dispatches per wave.
-    let mut visible = vec![false; total];
-    for r in 0..rows {
-        let query = query_base + r;
-        let row_off = (r as usize) * key_len_usize;
-        // Ring holds logical rows `[end - slots, end)`, with row `p` at slot `p.rem_euclid(slots)`.
-        let lo = start.max(end - slots).max(query - window + 1);
-        let hi = if causal { end.min(query + 1) } else { end };
-        if lo < hi {
-            let count = (hi - lo) as usize;
-            let s0 = lo.rem_euclid(slots) as usize;
-            let first = (slots_usize - s0).min(count);
-            visible[row_off + s0..row_off + s0 + first].fill(true);
-            if count > first {
-                visible[row_off..row_off + (count - first)].fill(true);
+    // Reuse a thread-local `true`-initialized scratch buffer so post-wrap slot
+    // advances touch only the ~1-2% masked slots (0 heap allocations) before
+    // uploading a fresh `[1, 1, rows, key_len]` boolean array via `from_bool`.
+    let mask = RING_MASK_SCRATCH.with(|cell| -> Result<MxArray> {
+        let mut scratch = cell.borrow_mut();
+        let RingMaskScratch {
+            buf,
+            dirty_false,
+            all_true_len,
+        } = &mut *scratch;
+        if *all_true_len == total && buf.len() == total {
+            for &(a, b) in dirty_false.iter() {
+                buf[a..b].fill(true);
+            }
+            dirty_false.clear();
+        } else {
+            dirty_false.clear();
+            buf.clear();
+            buf.resize(total, true);
+            *all_true_len = total;
+        }
+        for r in 0..rows {
+            let query = query_base + r;
+            let row_off = (r as usize) * key_len_usize;
+            // Ring holds logical rows `[end - slots, end)`, with row `p` at slot `p.rem_euclid(slots)`.
+            let lo = start.max(end - slots).max(query - window + 1);
+            let hi = if causal { end.min(query + 1) } else { end };
+            if lo >= hi {
+                mark_ring_false(buf, dirty_false, row_off, row_off + slots_usize);
+            } else {
+                let count = (hi - lo) as usize;
+                if count < slots_usize {
+                    let s0 = lo.rem_euclid(slots) as usize;
+                    let first = (slots_usize - s0).min(count);
+                    if count == first {
+                        mark_ring_false(buf, dirty_false, row_off, row_off + s0);
+                        mark_ring_false(
+                            buf,
+                            dirty_false,
+                            row_off + s0 + count,
+                            row_off + slots_usize,
+                        );
+                    } else {
+                        mark_ring_false(buf, dirty_false, row_off + (count - first), row_off + s0);
+                    }
+                }
+            }
+            // Tail proposal columns `j in 0..rows` sit at logical positions `end + j`.
+            let t_lo = (query - end - window + 1).clamp(0, rows);
+            let t_hi = if causal {
+                (query - end + 1).clamp(0, rows)
+            } else {
+                rows
+            };
+            if t_lo >= t_hi {
+                mark_ring_false(
+                    buf,
+                    dirty_false,
+                    row_off + slots_usize,
+                    row_off + key_len_usize,
+                );
+            } else {
+                mark_ring_false(
+                    buf,
+                    dirty_false,
+                    row_off + slots_usize,
+                    row_off + slots_usize + t_lo as usize,
+                );
+                mark_ring_false(
+                    buf,
+                    dirty_false,
+                    row_off + slots_usize + t_hi as usize,
+                    row_off + key_len_usize,
+                );
             }
         }
-        // Tail proposal columns `j in 0..rows` sit at logical positions `end + j`.
-        let t_lo = (query - end - window + 1).clamp(0, rows);
-        let t_hi = if causal {
-            (query - end + 1).clamp(0, rows)
-        } else {
-            rows
-        };
-        if t_lo < t_hi {
-            visible[row_off + slots_usize + t_lo as usize..row_off + slots_usize + t_hi as usize]
-                .fill(true);
-        }
-    }
-    let mask = MxArray::from_bool(&visible, &[1, 1, rows, key_len])?;
+        MxArray::from_bool(&buf[..total], &[1, 1, rows, key_len])
+    })?;
     *memo = Some((key, Some(mask.clone())));
     Ok(Some(mask))
 }
@@ -906,7 +934,7 @@ impl DFlash2Layer {
         let mut lane_vs = Vec::with_capacity(n);
         let mut updated_buffers = Vec::with_capacity(n * 2);
         if let Some(stored) =
-            store_window_tail_batched_cuda(windows, &block_keys, &block_values, n)?
+            crate::kernels::kv::store_window_tail_batched(windows, &block_keys, &block_values, n)?
         {
             for i in 0..n {
                 updated_buffers.push(stored[i * 4].clone());

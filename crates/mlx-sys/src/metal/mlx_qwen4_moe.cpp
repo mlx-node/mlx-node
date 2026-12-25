@@ -57,6 +57,9 @@ enum class MoeKernel : uint8_t {
   NaxGuQ4kM16Unified,
   NaxGuQ5kM16Unified,
   NaxGuQ6kM16Unified,
+  NaxGuQ4kM16Split,
+  NaxGuQ5kM16Split,
+  NaxGuQ6kM16Split,
   ColDnA5Unified,
   ColDnA8Unified,
   ColDnQ4kUnified,
@@ -67,13 +70,18 @@ enum class MoeKernel : uint8_t {
   NaxDnQ4kM16Unified,
   NaxDnQ5kM16Unified,
   NaxDnQ6kM16Unified,
+  NaxDnA5M16Split,
+  NaxDnA8M16Split,
+  NaxDnQ4kM16Split,
+  NaxDnQ5kM16Split,
+  NaxDnQ6kM16Split,
   Count,
 };
 
 constexpr const char* moe_kernel_symbol(MoeKernel k) {
   switch (k) {
-    case MoeKernel::PlanM16: return "qwen4_moe_plan_m16";
-    case MoeKernel::PlanM16Split: return "qwen4_moe_plan_m16_split";
+    case MoeKernel::PlanM16: return "qwen4_moe_plan_m16_v2";
+    case MoeKernel::PlanM16Split: return "qwen4_moe_plan_m16_split_v2";
     case MoeKernel::CombineBf16: return "qwen4_moe_combine_bf16";
     case MoeKernel::CombineF32: return "qwen4_moe_combine_f32";
     case MoeKernel::ColGuQ4kUnified: return "qwen4_moe_col_gu_q4k_unified";
@@ -82,16 +90,24 @@ constexpr const char* moe_kernel_symbol(MoeKernel k) {
     case MoeKernel::NaxGuQ4kM16Unified: return "qwen4_moe_nax_gu_q4k_m16_unified";
     case MoeKernel::NaxGuQ5kM16Unified: return "qwen4_moe_nax_gu_q5k_m16_unified";
     case MoeKernel::NaxGuQ6kM16Unified: return "qwen4_moe_nax_gu_q6k_m16_unified";
+    case MoeKernel::NaxGuQ4kM16Split: return "qwen4_moe_nax_gu_q4k_m16_split";
+    case MoeKernel::NaxGuQ5kM16Split: return "qwen4_moe_nax_gu_q5k_m16_split";
+    case MoeKernel::NaxGuQ6kM16Split: return "qwen4_moe_nax_gu_q6k_m16_split";
     case MoeKernel::ColDnA5Unified: return "qwen4_moe_col_dn_a5_unified";
     case MoeKernel::ColDnA8Unified: return "qwen4_moe_col_dn_a8_unified";
-    case MoeKernel::ColDnQ4kUnified: return "qwen4_moe_col_dn_q4k_unified";
-    case MoeKernel::ColDnQ5kUnified: return "qwen4_moe_col_dn_q5k_unified";
-    case MoeKernel::ColDnQ6kUnified: return "qwen4_moe_col_dn_q6k_unified";
+    case MoeKernel::ColDnQ4kUnified: return "qwen4_moe_col_dn_q4k_v2_unified";
+    case MoeKernel::ColDnQ5kUnified: return "qwen4_moe_col_dn_q5k_v2_unified";
+    case MoeKernel::ColDnQ6kUnified: return "qwen4_moe_col_dn_q6k_v2_unified";
     case MoeKernel::NaxDnA5M16Unified: return "qwen4_moe_nax_dn_a5_m16_unified";
     case MoeKernel::NaxDnA8M16Unified: return "qwen4_moe_nax_dn_a8_m16_unified";
     case MoeKernel::NaxDnQ4kM16Unified: return "qwen4_moe_nax_dn_q4k_m16_unified";
     case MoeKernel::NaxDnQ5kM16Unified: return "qwen4_moe_nax_dn_q5k_m16_unified";
     case MoeKernel::NaxDnQ6kM16Unified: return "qwen4_moe_nax_dn_q6k_m16_unified";
+    case MoeKernel::NaxDnA5M16Split: return "qwen4_moe_nax_dn_a5_m16_split";
+    case MoeKernel::NaxDnA8M16Split: return "qwen4_moe_nax_dn_a8_m16_split";
+    case MoeKernel::NaxDnQ4kM16Split: return "qwen4_moe_nax_dn_q4k_m16_split";
+    case MoeKernel::NaxDnQ5kM16Split: return "qwen4_moe_nax_dn_q5k_m16_split";
+    case MoeKernel::NaxDnQ6kM16Split: return "qwen4_moe_nax_dn_q6k_m16_split";
     case MoeKernel::Count: return "";
   }
   return "";
@@ -361,24 +377,32 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
           : nullptr;
   const bool use_split = (split_plan_pipe != nullptr);
 
+  // BN=64 (2 SGs/col, 1 full superblock/SG) wins on multi-lane (`M >= 12`)
+  // where 40+ light tiles saturate 40 cores; solo (`M <= 8`) and the exact
+  // precision plan (`allow_nax_ == false` -> `use_m16_nax == false`) keep
+  // 4-SG BN=32 for shorter per-column critical path and exact 4-way K order.
+  const bool dn_t64_bn64 = use_m16_nax && dn_t64_ && p.rows >= 12u &&
+      ((p.hidden % 64u) == 0u) && ((p.intermediate >> 8u) >= 2u);
   p.tile_rows = use_m16_nax ? 16u : ((p.rows >= 9u) ? 16u : 8u);
   p.col_cutoff = use_m16_nax ? 3u : p.tile_rows;
   p.shared_active = 1u;
   // p.flags:
-  //   bit 0 (1):  enable_lpt_sort (m16 planner)
-  //   bit 1 (2):  direct_m1 (skip plan_m16 & indirect dispatch, read selected directly)
-  //   bit 2 (4):  fast_vec (vectorized group-32 uint4/uint/uint2 + float4 dot() COL path)
-  //   bit 3 (8):  gu_k16 (16 k-lanes x 2 rows/SG = 8 rows/TG for 576-TG GU saturation)
-  //   bit 4 (16): gu_t64 (routed gate/up are 3D OutLayout::Tiled64)
-  //   bit 5 (32): dn_t64 (routed down is 3D OutLayout::Tiled64)
-  //   bit 6 (64): split_col_nax (qwen4_moe_plan_m16_split + concurrent nax||col)
+  //   bit 0 (1):   enable_lpt_sort (m16 planner)
+  //   bit 1 (2):   direct_m1 (skip plan_m16 & indirect dispatch, read selected directly)
+  //   bit 2 (4):   fast_vec (vectorized group-32 uint4/uint/uint2 + float4 dot() COL path)
+  //   bit 3 (8):   gu_k16 (16 k-lanes x 2 rows/SG = 8 rows/TG for 576-TG GU saturation)
+  //   bit 4 (16):  gu_t64 (routed gate/up are 3D OutLayout::Tiled64)
+  //   bit 5 (32):  dn_t64 (routed down is 3D OutLayout::Tiled64)
+  //   bit 6 (64):  split_col_nax (qwen4_moe_plan_m16_split + concurrent nax||col)
+  //   bit 7 (128): dn_t64_bn64 (64 cols/TG, k_splits=2 Tiled64 COL down)
   p.flags = (use_m16_nax ? 1u : 0u) |
       (direct_m1 ? 2u : 0u) |
       (fast_vec ? 4u : 0u) |
       (gu_k16 ? 8u : 0u) |
       (gu_t64_ ? 16u : 0u) |
       (dn_t64_ ? 32u : 0u) |
-      (use_split ? 64u : 0u);
+      (use_split ? 64u : 0u) |
+      (dn_t64_bn64 ? 128u : 0u);
   p.k_part_gu = use_m16_nax ? 2u : 1u;
   p.k_part_dn = use_m16_nax ? 2u : 1u;
 
@@ -437,7 +461,7 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     set_kernel(gu_kernel);
     enc.set_input_array(a[0], 0);
     enc.set_input_array(a[1], 1); // selected[0..top_k-1]
-    enc.set_input_array(a[22], 2);
+    bind_shared_weight(22, 2);
     enc.set_input_array(a[1], 3); // unused in direct_m1
     enc.set_input_array(a[1], 4); // unused in direct_m1
     bind_routed(3, 5);
@@ -492,8 +516,11 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     bind_shared_weight(18, 9);
     bind_shared_weight(19, 10);
     bind_shared_weight(20, 11);
+    const uint32_t dn_grid_x = dn_t64_bn64
+        ? (p.hidden >> 6u)
+        : ((p.hidden + 31u) / 32u);
     enc.dispatch_threadgroups(
-        MTL::Size((p.hidden + 31u) / 32u, m1_tiles, 1u),
+        MTL::Size(dn_grid_x, m1_tiles, 1u),
         MTL::Size(128u, 1u, 1u));
 
     set_kernel(scores_f32_ ? MoeKernel::CombineF32 : MoeKernel::CombineBf16);
@@ -501,7 +528,7 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     enc.set_input_array(a[1], 1); // selected[0..top_k-1]
     enc.set_input_array(a[2], 2);
     enc.set_input_array(a[21], 3);
-    enc.set_input_array(a[22], 4);
+    bind_shared_weight(22, 4);
     enc.set_output_array(out, 5);
     enc.set_bytes(p, 6);
     // 32 threads x bfloat2 = 64 elems/TG -> 32 TGs (H=2048) or 40 TGs (H=2560).
@@ -539,15 +566,18 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   MoeKernel col_gu_kernel = MoeKernel::ColGuQ4kUnified;
   switch (gu_fmt_) {
     case GuFmt::Q4K:
-      nax_gu_kernel = MoeKernel::NaxGuQ4kM16Unified;
+      nax_gu_kernel = use_split ? MoeKernel::NaxGuQ4kM16Split
+                                : MoeKernel::NaxGuQ4kM16Unified;
       col_gu_kernel = MoeKernel::ColGuQ4kUnified;
       break;
     case GuFmt::Q5K:
-      nax_gu_kernel = MoeKernel::NaxGuQ5kM16Unified;
+      nax_gu_kernel = use_split ? MoeKernel::NaxGuQ5kM16Split
+                                : MoeKernel::NaxGuQ5kM16Unified;
       col_gu_kernel = MoeKernel::ColGuQ5kUnified;
       break;
     case GuFmt::Q6K:
-      nax_gu_kernel = MoeKernel::NaxGuQ6kM16Unified;
+      nax_gu_kernel = use_split ? MoeKernel::NaxGuQ6kM16Split
+                                : MoeKernel::NaxGuQ6kM16Unified;
       col_gu_kernel = MoeKernel::ColGuQ6kUnified;
       break;
   }
@@ -557,7 +587,7 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     set_kernel(nax_gu_kernel);
     enc.set_input_array(a[0], 0);
     enc.set_input_array(routes, 1);
-    enc.set_input_array(a[22], 2);
+    bind_shared_weight(22, 2);
     enc.set_input_array(tiles, 3);
     enc.set_input_array(tile_lists, 4);
     bind_routed(3, 5);
@@ -596,7 +626,7 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     set_kernel(gu_kernel);
     enc.set_input_array(a[0], 0);
     enc.set_input_array(routes, 1);
-    enc.set_input_array(a[22], 2);
+    bind_shared_weight(22, 2);
     enc.set_input_array(tiles, 3);
     enc.set_input_array(tile_lists, 4);
     bind_routed(3, 5);
@@ -626,23 +656,28 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   MoeKernel col_dn_kernel = MoeKernel::ColDnA5Unified;
   switch (down_fmt_) {
     case DownFmt::Affine5:
-      nax_dn_kernel = MoeKernel::NaxDnA5M16Unified;
+      nax_dn_kernel = use_split ? MoeKernel::NaxDnA5M16Split
+                                : MoeKernel::NaxDnA5M16Unified;
       col_dn_kernel = MoeKernel::ColDnA5Unified;
       break;
     case DownFmt::Affine8:
-      nax_dn_kernel = MoeKernel::NaxDnA8M16Unified;
+      nax_dn_kernel = use_split ? MoeKernel::NaxDnA8M16Split
+                                : MoeKernel::NaxDnA8M16Unified;
       col_dn_kernel = MoeKernel::ColDnA8Unified;
       break;
     case DownFmt::Q4K:
-      nax_dn_kernel = MoeKernel::NaxDnQ4kM16Unified;
+      nax_dn_kernel = use_split ? MoeKernel::NaxDnQ4kM16Split
+                                : MoeKernel::NaxDnQ4kM16Unified;
       col_dn_kernel = MoeKernel::ColDnQ4kUnified;
       break;
     case DownFmt::Q5K:
-      nax_dn_kernel = MoeKernel::NaxDnQ5kM16Unified;
+      nax_dn_kernel = use_split ? MoeKernel::NaxDnQ5kM16Split
+                                : MoeKernel::NaxDnQ5kM16Unified;
       col_dn_kernel = MoeKernel::ColDnQ5kUnified;
       break;
     case DownFmt::Q6K:
-      nax_dn_kernel = MoeKernel::NaxDnQ6kM16Unified;
+      nax_dn_kernel = use_split ? MoeKernel::NaxDnQ6kM16Split
+                                : MoeKernel::NaxDnQ6kM16Unified;
       col_dn_kernel = MoeKernel::ColDnQ6kUnified;
       break;
   }
@@ -703,7 +738,7 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   enc.set_input_array(inverse, 1);
   enc.set_input_array(a[2], 2);
   enc.set_input_array(a[21], 3);
-  enc.set_input_array(a[22], 4);
+  bind_shared_weight(22, 4);
   enc.set_output_array(out, 5);
   enc.set_bytes(p, 6);
   enc.dispatch_threadgroups(
@@ -718,12 +753,43 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>&, array&) {
 
 } // namespace
 
+#ifdef MLX_NODE_METAL_ENABLED
+bool metallib_has_q4_moe_v2_abi(metal::Device& d) noexcept {
+  try {
+    auto* lib = fast::paged::get_paged_attn_library(d);
+    if (!lib) {
+      return false;
+    }
+    thread_local const void* cached_dev = nullptr;
+    thread_local const void* cached_lib = nullptr;
+    thread_local bool cached_ok = false;
+    const void* cur_dev = static_cast<const void*>(d.mtl_device());
+    const void* cur_lib = static_cast<const void*>(lib);
+    if (cached_dev != cur_dev || cached_lib != cur_lib) {
+      cached_dev = cur_dev;
+      cached_lib = cur_lib;
+      cached_ok = metallib_has_q4_moe_symbol(d, "qwen4_moe_plan_m16_v2") &&
+          metallib_has_q4_moe_symbol(d, "qwen4_moe_col_dn_q4k_v2_unified") &&
+          metallib_has_q4_moe_symbol(d, "qwen4_moe_col_dn_q5k_v2_unified") &&
+          metallib_has_q4_moe_symbol(d, "qwen4_moe_col_dn_q6k_v2_unified");
+    }
+    return cached_ok;
+  } catch (...) {
+    return false;
+  }
+}
+#endif
+
 bool available() {
 #ifdef MLX_NODE_METAL_ENABLED
-  return !detail::in_grad_tracing() &&
-      default_device() == Device::gpu &&
-      is_available(Device::gpu) &&
-      metal::is_available();
+  if (detail::in_grad_tracing() ||
+      default_device() != Device::gpu ||
+      !is_available(Device::gpu) ||
+      !metal::is_available()) {
+    return false;
+  }
+  auto& d = metal::device(Device::gpu);
+  return metallib_has_q4_moe_v2_abi(d);
 #else
   return false;
 #endif

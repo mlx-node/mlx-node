@@ -2619,7 +2619,14 @@ impl QuantizedPrefillInput {
             flat = x.reshape(&[rows, k])?;
             &flat
         };
-        let Some((xq, x_sa)) = prefill_int8_quantize(x_in)? else {
+        // Prefer the vectorized uint4 `qwen4_tiled64_int8_quantize` (0-ULP
+        // bit-exact output shapes/layout/scaling with `qwen4_prefill_int8_quantize`,
+        // 8 groups/simdgroup vs 1), falling back seamlessly on older metallibs.
+        let quant = match tiled64_int8_quantize(x_in)? {
+            Some(pair) => Some(pair),
+            None => prefill_int8_quantize(x_in)?,
+        };
+        let Some((xq, x_sa)) = quant else {
             return Ok(None);
         };
         Ok(Some(Self {

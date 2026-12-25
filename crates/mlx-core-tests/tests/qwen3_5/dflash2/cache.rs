@@ -172,6 +172,7 @@ mod rollback_tests {
             config,
             weight_bytes: 0,
             context_kv: None,
+            fusion_fingerprint_32: std::sync::OnceLock::new(),
             compiled: CompiledDraft::default(),
         }
     }

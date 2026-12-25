@@ -154,14 +154,16 @@ impl Decoder {
         keys: &HcKeys,
         inject: bool,
     ) -> Result<Option<(math::rows::HcPrefillPrologue, Arc<str>, Option<Arc<str>>)>> {
-        let c = self.config.clone();
+        let hc_count = self.config.hc_count;
+        let hidden_size = self.config.hidden_size;
+        let rms_norm_eps = self.config.rms_norm_eps;
         if crate::accelerator::cuda_ops_available()
             || !crate::engine::persistence::compiled_forward_backend_available()
             || !self.gguf()
-            || c.hc_count != 4
-            || c.hidden_size == 0
-            || c.hidden_size > 4096
-            || !c.hidden_size.is_multiple_of(128)
+            || hc_count != 4
+            || hidden_size == 0
+            || hidden_size > 4096
+            || !hidden_size.is_multiple_of(128)
             || x.ndim()? != 3
             || x.shape_at(0)? != 1
             || x.dtype()? != DType::BFloat16
@@ -169,7 +171,7 @@ impl Decoder {
             return Ok(None);
         }
         let rows = x.shape_at(1)?;
-        let width = c.hc_count * c.hidden_size;
+        let width = hc_count * hidden_size;
         if !(33..=65535).contains(&rows) || x.shape_at(2)? != width as i64 {
             return Ok(None);
         }
@@ -203,13 +205,13 @@ impl Decoder {
         } else {
             None
         };
-        let inv_hc = 1.0f32 / (c.hc_count as f32);
+        let inv_hc = 1.0f32 / (hc_count as f32);
         let Some(prologue) = math::rows::hc_prefill_prologue(
             x,
             branch_gate,
             &norm_w,
             w_inject,
-            c.rms_norm_eps,
+            rms_norm_eps,
             inv_hc,
             want_quant,
         )?
@@ -236,15 +238,17 @@ impl Decoder {
             Option<Arc<str>>,
         )>,
     > {
-        let c = self.config.clone();
+        let hc_count = self.config.hc_count;
+        let hidden_size = self.config.hidden_size;
+        let rms_norm_eps = self.config.rms_norm_eps;
         if !self.precision.allow_fused_decode_hc()
             || crate::accelerator::cuda_ops_available()
             || !crate::engine::persistence::compiled_forward_backend_available()
             || !self.gguf()
-            || c.hc_count != 4
-            || c.hidden_size == 0
-            || c.hidden_size > 3584
-            || !c.hidden_size.is_multiple_of(128)
+            || hc_count != 4
+            || hidden_size == 0
+            || hidden_size > 3584
+            || !hidden_size.is_multiple_of(128)
             || x.ndim()? != 3
             || x.shape_at(0)? != 1
             || x.dtype()? != DType::BFloat16
@@ -252,14 +256,14 @@ impl Decoder {
             return Ok(None);
         }
         let rows = x.shape_at(1)?;
-        let width = c.hc_count * c.hidden_size;
+        let width = hc_count * hidden_size;
         if !(1..=32).contains(&rows) || x.shape_at(2)? != width as i64 {
             return Ok(None);
         }
         if let Some((branch, prev_inj)) = branch_gate
             && (branch.dtype()? != DType::BFloat16
                 || prev_inj.dtype()? != DType::BFloat16
-                || *branch.shape()? != [1, rows, c.hidden_size as i64]
+                || *branch.shape()? != [1, rows, hidden_size as i64]
                 || *prev_inj.shape()? != [1, rows, 4])
         {
             return Ok(None);
@@ -268,6 +272,13 @@ impl Decoder {
             return Ok(None);
         };
         let is_tiled64 = down_bank.tiled64_q8()?.is_some();
+        if is_tiled64 && rows > 4 && self.precision.allow_nax_accum() {
+            // At M = 5..=32 on Apple10 NAX, prefer `Qwen4InjectNorm` + split-K
+            // NAX `HcDownInjectTiled64Nax` (1 weight pass over `hc_down`, 4*M
+            // norm TGs) over per-row scalar `InjectNormHcDownInject` (36*M TGs,
+            // M weight passes + 36x redundant 8K RMSNorms).
+            return Ok(None);
+        }
         let rowmajor_ok = !is_tiled64
             && width <= 12288
             && down_bank.mode == "affine"
@@ -298,13 +309,13 @@ impl Decoder {
             },
             None => None,
         };
-        let post_scale = 1.0f32 / (c.hc_count as f32);
+        let post_scale = 1.0f32 / (hc_count as f32);
         let fused = if let Some(t64) = down_bank.tiled64_q8()? {
             crate::kernels::qwen4::metal::inject_norm_hc_down_inject(
                 x,
                 branch_gate,
                 &norm_w,
-                c.rms_norm_eps,
+                rms_norm_eps,
                 t64.plane0,
                 t64.meta,
                 None,
@@ -325,7 +336,7 @@ impl Decoder {
                 x,
                 branch_gate,
                 &norm_w,
-                c.rms_norm_eps,
+                rms_norm_eps,
                 &down_bank.values,
                 scales,
                 biases,
@@ -488,10 +499,13 @@ impl Decoder {
         keys: &HcKeys,
         next_inject: bool,
     ) -> Result<Option<(MxArray, MxArray, Option<MxArray>)>> {
-        let c = self.config.clone();
+        let hc_count = self.config.hc_count;
+        let hidden_size = self.config.hidden_size;
+        let hc_lowrank = self.config.hc_lowrank;
+        let rms_norm_eps = self.config.rms_norm_eps as f32;
         if !super::super::cuda_qwen4_fast_enabled()
-            || c.hc_count != 4
-            || !matches!((c.hidden_size, c.hc_lowrank), (2048, 256) | (2560, 320))
+            || hc_count != 4
+            || !matches!((hidden_size, hc_lowrank), (2048, 256) | (2560, 320))
             || x.ndim()? != 3
             || x.shape_at(0)? != 1
             || x.dtype()? != DType::BFloat16
@@ -499,7 +513,7 @@ impl Decoder {
             return Ok(None);
         }
         let rows = x.shape_at(1)?;
-        let width = c.hc_count * c.hidden_size;
+        let width = hc_count * hidden_size;
         if !(33..=65535).contains(&rows) || x.shape_at(2)? != width as i64 {
             return Ok(None);
         }
@@ -546,7 +560,7 @@ impl Decoder {
             w_down_bf16,
             w_up_bf16,
             inj_w,
-            c.rms_norm_eps as f32,
+            rms_norm_eps,
             weight_offset,
         )
     }
@@ -665,7 +679,10 @@ impl Decoder {
                 None
             }
         };
-        let c = self.config.clone();
+        let hc_count = self.config.hc_count;
+        let hidden_size = self.config.hidden_size;
+        let hc_lowrank = self.config.hc_lowrank;
+        let rms_norm_eps = self.config.rms_norm_eps as f32;
         let rows = x.shape_at(1)?;
         let mut pre_quant: Option<crate::kernels::qwen4::metal::QuantizedPrefillInput> = None;
         let mut pre_down: Option<MxArray> = None;
@@ -673,7 +690,7 @@ impl Decoder {
         let n = if let Some(normed) = normed {
             if rows >= 1
                 && self.gguf()
-                && c.hc_count == 4
+                && hc_count == 4
                 && !crate::accelerator::cuda_ops_available()
                 && crate::engine::persistence::compiled_forward_backend_available()
                 && let Some(carried) = take_carried_hc_prologue(&normed, &keys.down)
@@ -703,30 +720,26 @@ impl Decoder {
             }
             prologue.normed
         } else if super::super::cuda_qwen4_fast_enabled()
-            && c.hc_count == 4
-            && matches!(c.hidden_size, 2048 | 2560)
+            && hc_count == 4
+            && matches!(hidden_size, 2048 | 2560)
             && x.dtype()? == DType::BFloat16
         {
             let w = self.dense_by_key(&keys.norm)?;
             let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
-            if let Some((_, normed)) = crate::kernels::qwen4::inject_norm_cuda(
-                x,
-                None,
-                &w,
-                c.rms_norm_eps as f32,
-                weight_offset,
-            )? {
+            if let Some((_, normed)) =
+                crate::kernels::qwen4::inject_norm_cuda(x, None, &w, rms_norm_eps, weight_offset)?
+            {
                 normed
             } else {
-                self.norm_by_key(x, &keys.norm, c.hidden_size, true)?
+                self.norm_by_key(x, &keys.norm, hidden_size, true)?
             }
         } else {
-            self.norm_by_key(x, &keys.norm, c.hidden_size, true)?
+            self.norm_by_key(x, &keys.norm, hidden_size, true)?
         };
         let mut gate_ready = false;
         let cuda_down = if super::super::cuda_qwen4_fast_enabled()
-            && c.hc_count == 4
-            && matches!((c.hidden_size, c.hc_lowrank), (2048, 256) | (2560, 320))
+            && hc_count == 4
+            && matches!((hidden_size, hc_lowrank), (2048, 256) | (2560, 320))
             && rows >= 1
             && n.dtype()? == DType::BFloat16
         {
@@ -823,7 +836,7 @@ impl Decoder {
         } else if let Some((down_act, gate)) = cuda_down {
             (true, down_act, gate)
         } else if let Some((down_act, fused_gate, ready)) =
-            self.metal_hc_down_inject(&n, &keys.down, &keys.inject, inject, c.hc_count)?
+            self.metal_hc_down_inject(&n, &keys.down, &keys.inject, inject, hc_count)?
         {
             if ready {
                 gate_ready = true;
@@ -835,7 +848,7 @@ impl Decoder {
                 (true, down_act, None)
             }
         } else {
-            let activated = if self.gguf() && c.hc_count == 4 && rows >= 1 {
+            let activated = if self.gguf() && hc_count == 4 && rows >= 1 {
                 if let Some(down_bank) = self.weights.resident_bank(&keys.down) {
                     if let Some(ref q) = pre_quant
                         && let Some(out) = down_bank.linear_int8_quantized(
@@ -880,11 +893,11 @@ impl Decoder {
         let down = if is_activated {
             down
         } else {
-            Activations::silu(&down.div_scalar(c.hc_count as f64)?)?
+            Activations::silu(&down.div_scalar(hc_count as f64)?)?
         };
         let cuda_up = if super::super::cuda_qwen4_fast_enabled()
-            && c.hc_count == 4
-            && matches!((c.hidden_size, c.hc_lowrank), (2048, 256) | (2560, 320))
+            && hc_count == 4
+            && matches!((hidden_size, hc_lowrank), (2048, 256) | (2560, 320))
             && down.dtype()? == DType::BFloat16
             && n.dtype()? == DType::BFloat16
         {
@@ -926,7 +939,7 @@ impl Decoder {
         };
         let fused = if cuda_up.is_some() {
             cuda_up
-        } else if self.gguf() && c.hc_count == 4 {
+        } else if self.gguf() && hc_count == 4 {
             self.weights
                 .resident_bank(&keys.up)
                 .map(|w| w.hyper_up(&down, &n))
@@ -940,8 +953,8 @@ impl Decoder {
         } else {
             let up = self.weights.linear(&keys.up, &down)?;
             if super::super::cuda_qwen4_fast_enabled()
-                && c.hc_count == 4
-                && matches!(c.hidden_size, 2048 | 2560)
+                && hc_count == 4
+                && matches!(hidden_size, 2048 | 2560)
                 && up.dtype()? == DType::BFloat16
                 && n.dtype()? == DType::BFloat16
                 && let Some(out) = crate::kernels::qwen4::prefill_hc_mix_cuda(&up, &n)?
@@ -949,7 +962,7 @@ impl Decoder {
                 out
             } else {
                 let combined = if self.gguf()
-                    && c.hc_count == 4
+                    && hc_count == 4
                     && crate::engine::persistence::compiled_forward_backend_available()
                 {
                     crate::kernels::qwen4::metal::prefill_hc_mix(&up, &n)?
@@ -960,7 +973,7 @@ impl Decoder {
                     combined
                 } else {
                     math::sigmoid_mul(&up, &n)?
-                        .reshape(&[1, rows, c.hc_count as i64, c.hidden_size as i64])?
+                        .reshape(&[1, rows, hc_count as i64, hidden_size as i64])?
                         .mean(Some(&[-2]), Some(false))?
                 }
             }
@@ -972,7 +985,7 @@ impl Decoder {
             if gate_ready {
                 Some(w)
             } else {
-                Some(Self::scale_hc_inject(&w, c.hc_count)?)
+                Some(Self::scale_hc_inject(&w, hc_count)?)
             }
         } else {
             None
@@ -1339,22 +1352,23 @@ impl Decoder {
         if rows == 1 {
             return self.hyper_with_norm_by_keys(x, keys, inject, normed);
         }
-        let c = self.config.clone();
+        let hc_count = self.config.hc_count;
+        let hidden_size = self.config.hidden_size;
         if super::super::cuda_qwen4_fast_enabled()
             && (2..=32).contains(&rows)
-            && c.hc_count == 4
-            && matches!(c.hidden_size, 2048 | 2560)
+            && hc_count == 4
+            && matches!(hidden_size, 2048 | 2560)
             && x.dtype()? == DType::BFloat16
         {
             return self.hyper_with_norm_by_keys(x, keys, inject, normed);
         }
         if self.gguf()
-            && c.hc_count == 4
+            && hc_count == 4
             && let (Some(down_bank), Some(up_bank)) = (
                 self.weights.resident_bank(&keys.down),
                 self.weights.resident_bank(&keys.up),
             )
-            && (c.hidden_size == 2560 || (down_bank.is_tiled64_q8() && up_bank.is_tiled64_q8()))
+            && (hidden_size == 2560 || (down_bank.is_tiled64_q8() && up_bank.is_tiled64_q8()))
         {
             let mut pre_down: Option<MxArray> = None;
             let mut pre_inject: Option<MxArray> = None;
@@ -1382,7 +1396,7 @@ impl Decoder {
                         }
                         fused.normed
                     } else {
-                        self.norm_by_key(x, &keys.norm, c.hidden_size, true)?
+                        self.norm_by_key(x, &keys.norm, hidden_size, true)?
                     }
                 }
             };
@@ -1393,7 +1407,7 @@ impl Decoder {
                     Some((down, None, false))
                 }
             } else if let Some((down, fused_gate, ready)) =
-                self.metal_hc_down_inject(&n, &keys.down, &keys.inject, inject, c.hc_count)?
+                self.metal_hc_down_inject(&n, &keys.down, &keys.inject, inject, hc_count)?
             {
                 Some((down, fused_gate, ready))
             } else {
@@ -1448,7 +1462,7 @@ impl Decoder {
                         injection
                     } else {
                         injection
-                            .map(|w| Self::scale_hc_inject(&w, c.hc_count))
+                            .map(|w| Self::scale_hc_inject(&w, hc_count))
                             .transpose()?
                     };
                     return Ok((mixed, gate));

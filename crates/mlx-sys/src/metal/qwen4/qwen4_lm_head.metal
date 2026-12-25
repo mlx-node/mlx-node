@@ -304,40 +304,46 @@ qwen4_lm_head_q8_argmax_stage1_simd(
 }
 
 // ============================================================================
-// 2. Stage 1 NAX (`qwen4_lm_head_q8_argmax_stage1_nax`)
-//    Apple10+ NAX MPP `matmul2d(16, 32, 32, mode::multiply)` + KS = 4 (4 SGs).
+// 2. Stage 1 NAX (`qwen4_lm_head_q8_argmax_stage1_nax{_m8,,_m24,_m32}`)
+//    Apple10+ NAX MPP `matmul2d(TSM, 32, 32, mode::multiply)` + KS = 4 (4 SGs).
 //    Grid: (num_splits = ceil(V / 64), 1, 1), TG: (128, 1, 1) -> 64 cols/TG.
+//    - `_m8`:  M <= 8   (TSM=8,  single accumulator -> 3x fewer NAX acc/tmp regs!)
+//    - ``:     M <= 16  (TSM=16, single accumulator -> zero Dacc1 regs!)
+//    - `_m24`: M = 17..24 (TSM_LO=16 + TSM_HI=8 -> halves hi NAX work & reduce!)
+//    - `_m32`: M = 25..32 (TSM_LO=16 + TSM_HI=16)
 // ============================================================================
-[[kernel, max_total_threads_per_threadgroup(128)]] void
-qwen4_lm_head_q8_argmax_stage1_nax(
-    const device bfloat* x [[buffer(0)]],
-    const device uint4* w_u4 [[buffer(1)]],
-    const device half* scales [[buffer(2)]],
-    device float* partial_vals [[buffer(3)]],
-    device int32_t* partial_idxs [[buffer(4)]],
-    constant Qwen4LmHeadParams& params [[buffer(5)]],
-    uint tgid_x [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
+template <int TSM>
+inline void q4_lm_q8_argmax_stage1_nax_single_impl(
+    const device bfloat* x,
+    const device uint4* w_u4,
+    const device half* scales,
+    device float* partial_vals,
+    device int32_t* partial_idxs,
+    constant Qwen4LmHeadParams& params,
+    threadgroup float* smem_buf,
+    threadgroup float (*stage_s)[32],
+    uint tgid_x,
+    uint tid,
+    uint lane,
+    uint sg) {
   using extents_t = metal::dextents<int32_t, 2>;
   using strides_t = metal::array<int32_t, 2>;
   using dev_b_t = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
   using tg_b_t = metal::tensor<threadgroup bfloat, extents_t, metal::tensor_inline>;
   using tg_f_t = metal::tensor<threadgroup float, extents_t, metal::tensor_inline>;
 
-  constexpr int TSM = 16;
   constexpr int TSN = 32;
   constexpr int BK = 32;
   constexpr int KS = 4;
   constexpr int TILES_PER_TG = 2; // 64 vocab rows per TG
   constexpr int STAGE_STRIDE = 136;
+  constexpr uint kMaxSlots = uint(TSM / 4);
 
   const uint split = tgid_x;
   if (split >= params.num_splits) {
     return;
   }
-  const int M = int(params.rows);
+  const int M = min(int(params.rows), TSM);
   const int V = int(params.out_dim);
   const int K = int(params.in_dim);
   const uint n_groups = params.in_dim >> 5u;
@@ -355,10 +361,6 @@ qwen4_lm_head_q8_argmax_stage1_nax(
   device bfloat* A = const_cast<device bfloat*>(x);
   dev_b_t tA(A, extents_t(K, M), strides_t{1, K});
 
-  // Shared buffer holds either `stage[32 * 136]` bf16 (8,704 B) or
-  // `partials[(KS - 1) * 16 * 32]` f32 (6,144 B).
-  alignas(16) threadgroup float smem_buf[(TSN * STAGE_STRIDE + 1) / 2];
-  threadgroup float stage_s[KS][TSN];
   threadgroup bfloat* stage = reinterpret_cast<threadgroup bfloat*>(smem_buf);
 
   tg_b_t tB(stage + int(sg) * BK, extents_t(BK, TSN), strides_t{1, STAGE_STRIDE});
@@ -370,16 +372,15 @@ qwen4_lm_head_q8_argmax_stage1_nax(
   const uint r = tid >> 2u;   // 0..31
   const uint g4 = tid & 3u;   // 0..3
   const uint dst_off = r * uint(STAGE_STRIDE) + g4 * 32u;
-  const bool has_hi = (M > TSM);
-  const int M_lo = min(M, TSM);
-  const int M_hi = has_hi ? (M - TSM) : 0;
-  const bool full_lo = (M_lo == TSM);
-  const bool full_hi = (M_hi == TSM);
+  const bool full_m = (M == TSM);
 
-  float best_v[8] = {
-      -INFINITY, -INFINITY, -INFINITY, -INFINITY,
-      -INFINITY, -INFINITY, -INFINITY, -INFINITY};
-  int32_t best_i[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+  float best_v[kMaxSlots];
+  int32_t best_i[kMaxSlots];
+#pragma unroll
+  for (uint i = 0u; i < kMaxSlots; ++i) {
+    best_v[i] = -INFINITY;
+    best_i[i] = -1;
+  }
 
   for (int tile = 0; tile < TILES_PER_TG; ++tile) {
     const int n_off = base_n + tile * TSN;
@@ -393,14 +394,10 @@ qwen4_lm_head_q8_argmax_stage1_nax(
     const device half* s_row = scales + ulong(row_idx) * ulong(n_groups);
 
     auto Dacc = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
-    auto Dacc1 = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
     auto Dtmp = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
 #pragma unroll
     for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
       Dacc[i] = 0.0f;
-      if (has_hi) {
-        Dacc1[i] = 0.0f;
-      }
     }
 
     for (uint g_base = 0u; g_base < n_groups; g_base += 4u) {
@@ -419,11 +416,11 @@ qwen4_lm_head_q8_argmax_stage1_nax(
       const uint g_sg = g_base + sg;
       if (g_sg < n_groups) {
         const int k = int(g_sg * 32u);
-        if (full_lo) {
+        if (full_m) {
           auto a = a_chunk(k);
           op_mul.run(a, b_chunk, Dtmp);
         } else {
-          dev_b_t vA(A + k, extents_t(BK, M_lo), strides_t{1, K});
+          dev_b_t vA(A + k, extents_t(BK, M), strides_t{1, K});
           op_mul.run(vA, b_chunk, Dtmp);
         }
         const threadgroup float* sc_ptr = stage_s[sg];
@@ -432,25 +429,11 @@ qwen4_lm_head_q8_argmax_stage1_nax(
           const auto idx = Dtmp.get_multidimensional_index(i);
           Dacc[i] = fma(Dtmp[i], sc_ptr[idx[0]], Dacc[i]);
         }
-        if (has_hi) {
-          if (full_hi) {
-            auto a1 = tA.template slice<BK, TSM>(k, TSM);
-            op_mul.run(a1, b_chunk, Dtmp);
-          } else {
-            dev_b_t vA1(A + ulong(TSM) * ulong(K) + ulong(k), extents_t(BK, M_hi), strides_t{1, K});
-            op_mul.run(vA1, b_chunk, Dtmp);
-          }
-#pragma unroll
-          for (uint16_t i = 0; i < Dacc1.get_capacity(); ++i) {
-            const auto idx = Dtmp.get_multidimensional_index(i);
-            Dacc1[i] = fma(Dtmp[i], sc_ptr[idx[0]], Dacc1[i]);
-          }
-        }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    constexpr int kBlockSize = TSM * TSN; // 512 floats
+    constexpr int kBlockSize = TSM * TSN;
     if (sg > 0u) {
       tg_f_t tP(smem_buf + (sg - 1u) * kBlockSize, extents_t(TSN, TSM), strides_t{1, TSN});
       Dacc.store(tP);
@@ -469,6 +452,223 @@ qwen4_lm_head_q8_argmax_stage1_nax(
         }
       }
       tg_f_t tOut(smem_buf, extents_t(TSN, TSM), strides_t{1, TSN});
+      Dacc.store(tOut);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = 0u, r_m = sg; r_m < uint(M); r_m += 4u, ++idx) {
+      float tv = -INFINITY;
+      int32_t ti = -1;
+      if (lane < uint(cols)) {
+        float val = smem_buf[r_m * uint(TSN) + lane];
+        if (round_bf16) {
+          val = float(bfloat(val));
+        }
+        tv = val;
+        ti = int32_t(n_off + int(lane));
+      }
+#pragma unroll
+      for (ushort off = 16; off >= 1; off >>= 1) {
+        const float ov = simd_shuffle_down(tv, off);
+        const int32_t oi = simd_shuffle_down(ti, off);
+        if (oi >= 0 && (ti < 0 || ov > tv || (ov == tv && oi < ti))) {
+          tv = ov;
+          ti = oi;
+        }
+      }
+      if (lane == 0u && ti >= 0) {
+        if (best_i[idx] < 0 || tv > best_v[idx] ||
+            (tv == best_v[idx] && ti < best_i[idx])) {
+          best_v[idx] = tv;
+          best_i[idx] = ti;
+        }
+      }
+    }
+    if (tile + 1 < TILES_PER_TG) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  if (lane == 0u) {
+    for (uint idx = 0u, r_m = sg; r_m < uint(M); r_m += 4u, ++idx) {
+      const ulong out_slot = ulong(r_m) * ulong(params.num_splits) + ulong(split);
+      partial_vals[out_slot] = best_v[idx];
+      partial_idxs[out_slot] = best_i[idx];
+    }
+  }
+}
+
+template <int TSM_HI>
+inline void q4_lm_q8_argmax_stage1_nax_dual_impl(
+    const device bfloat* x,
+    const device uint4* w_u4,
+    const device half* scales,
+    device float* partial_vals,
+    device int32_t* partial_idxs,
+    constant Qwen4LmHeadParams& params,
+    threadgroup float* smem_buf,
+    threadgroup float (*stage_s)[32],
+    uint tgid_x,
+    uint tid,
+    uint lane,
+    uint sg) {
+  using extents_t = metal::dextents<int32_t, 2>;
+  using strides_t = metal::array<int32_t, 2>;
+  using dev_b_t = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
+  using tg_b_t = metal::tensor<threadgroup bfloat, extents_t, metal::tensor_inline>;
+  using tg_f_t = metal::tensor<threadgroup float, extents_t, metal::tensor_inline>;
+
+  constexpr int TSM_LO = 16;
+  constexpr int TSN = 32;
+  constexpr int BK = 32;
+  constexpr int KS = 4;
+  constexpr int TILES_PER_TG = 2; // 64 vocab rows per TG
+  constexpr int STAGE_STRIDE = 136;
+  constexpr uint kMaxSlots = uint((TSM_LO + TSM_HI) / 4);
+
+  const uint split = tgid_x;
+  if (split >= params.num_splits) {
+    return;
+  }
+  const int M = min(int(params.rows), TSM_LO + TSM_HI);
+  const int V = int(params.out_dim);
+  const int K = int(params.in_dim);
+  const uint n_groups = params.in_dim >> 5u;
+  const int base_n = int(split) * (TSN * TILES_PER_TG);
+  if (base_n >= V || M <= 0) {
+    return;
+  }
+  const ulong row_u4_stride = ulong(n_groups) * 2ul;
+  const bool round_bf16 = (params.flags & 1u) != 0u;
+
+  constexpr auto desc_lo = matmul2d_descriptor(
+      TSM_LO, TSN, BK, false, true, true, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_hi = matmul2d_descriptor(
+      TSM_HI, TSN, BK, false, true, true, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc_lo, metal::execution_simdgroup> op_lo;
+  matmul2d<desc_hi, metal::execution_simdgroup> op_hi;
+
+  device bfloat* A = const_cast<device bfloat*>(x);
+  dev_b_t tA(A, extents_t(K, M), strides_t{1, K});
+
+  threadgroup bfloat* stage = reinterpret_cast<threadgroup bfloat*>(smem_buf);
+
+  tg_b_t tB(stage + int(sg) * BK, extents_t(BK, TSN), strides_t{1, STAGE_STRIDE});
+  auto a_lo_chunk = [&](int k) { return tA.template slice<BK, TSM_LO>(k, 0); };
+  auto a_hi_chunk = [&](int k) { return tA.template slice<BK, TSM_HI>(k, TSM_LO); };
+  auto b_chunk = tB.template slice<BK, TSN>(0, 0);
+  using a_lo_chunk_t = decltype(a_lo_chunk(0));
+  using a_hi_chunk_t = decltype(a_hi_chunk(0));
+  using b_chunk_t = decltype(b_chunk);
+
+  const uint r = tid >> 2u;   // 0..31
+  const uint g4 = tid & 3u;   // 0..3
+  const uint dst_off = r * uint(STAGE_STRIDE) + g4 * 32u;
+  const int M_lo = min(M, TSM_LO);
+  const int M_hi = max(0, M - TSM_LO);
+  const bool full_lo = (M_lo == TSM_LO);
+  const bool full_hi = (M_hi == TSM_HI);
+
+  float best_v[kMaxSlots];
+  int32_t best_i[kMaxSlots];
+#pragma unroll
+  for (uint i = 0u; i < kMaxSlots; ++i) {
+    best_v[i] = -INFINITY;
+    best_i[i] = -1;
+  }
+
+  for (int tile = 0; tile < TILES_PER_TG; ++tile) {
+    const int n_off = base_n + tile * TSN;
+    if (n_off >= V) {
+      break;
+    }
+    const int cols = min(TSN, V - n_off);
+    const uint row_idx = uint(n_off) + r;
+    const bool valid_row = row_idx < params.out_dim;
+    const device uint4* w_row = w_u4 + ulong(row_idx) * row_u4_stride;
+    const device half* s_row = scales + ulong(row_idx) * ulong(n_groups);
+
+    auto Dacc = op_lo.template get_destination_cooperative_tensor<a_lo_chunk_t, b_chunk_t, float>();
+    auto Dacc1 = op_hi.template get_destination_cooperative_tensor<a_hi_chunk_t, b_chunk_t, float>();
+#pragma unroll
+    for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
+      Dacc[i] = 0.0f;
+    }
+#pragma unroll
+    for (uint16_t i = 0; i < Dacc1.get_capacity(); ++i) {
+      Dacc1[i] = 0.0f;
+    }
+
+    for (uint g_base = 0u; g_base < n_groups; g_base += 4u) {
+      const uint g_load = g_base + g4;
+      if (valid_row && g_load < n_groups) {
+        const uint4 p0 = w_row[g_load * 2u + 0u];
+        const uint4 p1 = w_row[g_load * 2u + 1u];
+        q4_lm_stage_sym_q8_32_bf16(p0, p1, stage + dst_off);
+        stage_s[g4][r] = float(s_row[g_load]);
+      } else {
+        q4_lm_stage_zero_32_bf16(stage + dst_off);
+        stage_s[g4][r] = 0.0f;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      const uint g_sg = g_base + sg;
+      if (g_sg < n_groups) {
+        const int k = int(g_sg * 32u);
+        const threadgroup float* sc_ptr = stage_s[sg];
+        {
+          auto Dtmp = op_lo.template get_destination_cooperative_tensor<a_lo_chunk_t, b_chunk_t, float>();
+          if (full_lo) {
+            auto a = a_lo_chunk(k);
+            op_lo.run(a, b_chunk, Dtmp);
+          } else {
+            dev_b_t vA(A + k, extents_t(BK, M_lo), strides_t{1, K});
+            op_lo.run(vA, b_chunk, Dtmp);
+          }
+#pragma unroll
+          for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
+            const auto idx = Dtmp.get_multidimensional_index(i);
+            Dacc[i] = fma(Dtmp[i], sc_ptr[idx[0]], Dacc[i]);
+          }
+        }
+        if (M_hi > 0) {
+          auto Dtmp1 = op_hi.template get_destination_cooperative_tensor<a_hi_chunk_t, b_chunk_t, float>();
+          if (full_hi) {
+            auto a1 = a_hi_chunk(k);
+            op_hi.run(a1, b_chunk, Dtmp1);
+          } else {
+            dev_b_t vA1(A + ulong(TSM_LO) * ulong(K) + ulong(k), extents_t(BK, M_hi), strides_t{1, K});
+            op_hi.run(vA1, b_chunk, Dtmp1);
+          }
+#pragma unroll
+          for (uint16_t i = 0; i < Dacc1.get_capacity(); ++i) {
+            const auto idx = Dtmp1.get_multidimensional_index(i);
+            Dacc1[i] = fma(Dtmp1[i], sc_ptr[idx[0]], Dacc1[i]);
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    constexpr int kBlockSizeLo = TSM_LO * TSN; // 512 floats
+    if (sg > 0u) {
+      tg_f_t tP(smem_buf + (sg - 1u) * kBlockSizeLo, extents_t(TSN, TSM_LO), strides_t{1, TSN});
+      Dacc.store(tP);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+#pragma unroll
+      for (uint g = 0u; g < uint(KS - 1); ++g) {
+        tg_f_t tP(smem_buf + g * kBlockSizeLo, extents_t(TSN, TSM_LO), strides_t{1, TSN});
+        auto part = op_lo.template get_destination_cooperative_tensor<a_lo_chunk_t, b_chunk_t, float>();
+        part.load(tP);
+#pragma unroll
+        for (uint16_t i = 0; i < Dacc.get_capacity(); ++i) {
+          Dacc[i] += part[i];
+        }
+      }
+      tg_f_t tOut(smem_buf, extents_t(TSN, TSM_LO), strides_t{1, TSN});
       Dacc.store(tOut);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -501,11 +701,12 @@ qwen4_lm_head_q8_argmax_stage1_nax(
         }
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (has_hi) {
+    if (M_hi > 0) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      constexpr int kBlockSizeHi = TSM_HI * TSN;
       if (sg > 0u) {
-        tg_f_t tP(smem_buf + (sg - 1u) * kBlockSize, extents_t(TSN, TSM), strides_t{1, TSN});
+        tg_f_t tP(smem_buf + (sg - 1u) * kBlockSizeHi, extents_t(TSN, TSM_HI), strides_t{1, TSN});
         Dacc1.store(tP);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -513,15 +714,15 @@ qwen4_lm_head_q8_argmax_stage1_nax(
       if (sg == 0u) {
 #pragma unroll
         for (uint g = 0u; g < uint(KS - 1); ++g) {
-          tg_f_t tP(smem_buf + g * kBlockSize, extents_t(TSN, TSM), strides_t{1, TSN});
-          auto part = op_mul.template get_destination_cooperative_tensor<a_chunk_t, b_chunk_t, float>();
+          tg_f_t tP(smem_buf + g * kBlockSizeHi, extents_t(TSN, TSM_HI), strides_t{1, TSN});
+          auto part = op_hi.template get_destination_cooperative_tensor<a_hi_chunk_t, b_chunk_t, float>();
           part.load(tP);
 #pragma unroll
           for (uint16_t i = 0; i < Dacc1.get_capacity(); ++i) {
             Dacc1[i] += part[i];
           }
         }
-        tg_f_t tOut(smem_buf, extents_t(TSN, TSM), strides_t{1, TSN});
+        tg_f_t tOut(smem_buf, extents_t(TSN, TSM_HI), strides_t{1, TSN});
         Dacc1.store(tOut);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -554,6 +755,8 @@ qwen4_lm_head_q8_argmax_stage1_nax(
           }
         }
       }
+    }
+    if (tile + 1 < TILES_PER_TG) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
@@ -565,6 +768,82 @@ qwen4_lm_head_q8_argmax_stage1_nax(
       partial_idxs[out_slot] = best_i[idx];
     }
   }
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_lm_head_q8_argmax_stage1_nax_m8(
+    const device bfloat* x [[buffer(0)]],
+    const device uint4* w_u4 [[buffer(1)]],
+    const device half* scales [[buffer(2)]],
+    device float* partial_vals [[buffer(3)]],
+    device int32_t* partial_idxs [[buffer(4)]],
+    constant Qwen4LmHeadParams& params [[buffer(5)]],
+    uint tgid_x [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  alignas(16) threadgroup float smem_buf[(32 * 136 + 1) / 2];
+  threadgroup float stage_s[4][32];
+  q4_lm_q8_argmax_stage1_nax_single_impl<8>(
+      x, w_u4, scales, partial_vals, partial_idxs, params,
+      smem_buf, stage_s, tgid_x, tid, lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_lm_head_q8_argmax_stage1_nax(
+    const device bfloat* x [[buffer(0)]],
+    const device uint4* w_u4 [[buffer(1)]],
+    const device half* scales [[buffer(2)]],
+    device float* partial_vals [[buffer(3)]],
+    device int32_t* partial_idxs [[buffer(4)]],
+    constant Qwen4LmHeadParams& params [[buffer(5)]],
+    uint tgid_x [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  alignas(16) threadgroup float smem_buf[(32 * 136 + 1) / 2];
+  threadgroup float stage_s[4][32];
+  q4_lm_q8_argmax_stage1_nax_single_impl<16>(
+      x, w_u4, scales, partial_vals, partial_idxs, params,
+      smem_buf, stage_s, tgid_x, tid, lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_lm_head_q8_argmax_stage1_nax_m24(
+    const device bfloat* x [[buffer(0)]],
+    const device uint4* w_u4 [[buffer(1)]],
+    const device half* scales [[buffer(2)]],
+    device float* partial_vals [[buffer(3)]],
+    device int32_t* partial_idxs [[buffer(4)]],
+    constant Qwen4LmHeadParams& params [[buffer(5)]],
+    uint tgid_x [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  alignas(16) threadgroup float smem_buf[(32 * 136 + 1) / 2];
+  threadgroup float stage_s[4][32];
+  q4_lm_q8_argmax_stage1_nax_dual_impl<8>(
+      x, w_u4, scales, partial_vals, partial_idxs, params,
+      smem_buf, stage_s, tgid_x, tid, lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_lm_head_q8_argmax_stage1_nax_m32(
+    const device bfloat* x [[buffer(0)]],
+    const device uint4* w_u4 [[buffer(1)]],
+    const device half* scales [[buffer(2)]],
+    device float* partial_vals [[buffer(3)]],
+    device int32_t* partial_idxs [[buffer(4)]],
+    constant Qwen4LmHeadParams& params [[buffer(5)]],
+    uint tgid_x [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  alignas(16) threadgroup float smem_buf[(32 * 136 + 1) / 2];
+  threadgroup float stage_s[4][32];
+  q4_lm_q8_argmax_stage1_nax_dual_impl<16>(
+      x, w_u4, scales, partial_vals, partial_idxs, params,
+      smem_buf, stage_s, tgid_x, tid, lane, sg);
 }
 
 // ============================================================================
@@ -1189,7 +1468,8 @@ inline void q4_lm_q6k_t64_nax_impl(
 }
 
 // Dual-accumulator M = 17..=32 Q6_K Tiled64 NAX path: shares dequantized `bstage`
-// weights across rows 0..15 and 16..M-1 (zero extra weight DRAM traffic or SRAM).
+// weights across rows 0..15 (`matmul2d(16,32,32)`) and 16..M-1 (`matmul2d(kRowsHi,32,32)`).
+template <int kRowsHi>
 inline void q4_lm_q6k_t64_nax_m32_impl(
     const device bfloat* x,
     const device uint32_t* w_u32,
@@ -1222,26 +1502,34 @@ inline void q4_lm_q6k_t64_nax_m32_impl(
   const uint n_sb = K >> 8u;
   const uint base_v = split * 64u;
   const bool round_bf16 = (params.flags & 1u) != 0u;
-  const bool full_hi = (M_hi == 16u);
+  const bool full_hi = (M_hi == uint(kRowsHi));
 
-  constexpr auto desc = matmul2d_descriptor(
+  constexpr auto desc0 = matmul2d_descriptor(
       kRows, kCols, kStep, false, true, false,
       matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<desc, metal::execution_simdgroup> op;
+  constexpr auto desc1 = matmul2d_descriptor(
+      kRowsHi, kCols, kStep, false, true, false,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc0, metal::execution_simdgroup> op0;
+  matmul2d<desc1, metal::execution_simdgroup> op1;
 
   device bfloat* A0 = const_cast<device bfloat*>(x);
   device bfloat* A1 = A0 + 16ul * ulong(K);
   const strides_t a_strides{1, int(K)};
   tg_h_t bt(bstage[sg], extents_t(kStep, kCols), strides_t{1, kStep});
   auto b_slice = bt.template slice<kStep, kCols>(0, 0);
-  auto a_proto = tensor(A0, extents<int, kStep, kRows>(), a_strides);
-  auto acc0 = op.template get_destination_cooperative_tensor<
-      decltype(a_proto), decltype(b_slice), float>();
-  auto acc1 = op.template get_destination_cooperative_tensor<
-      decltype(a_proto), decltype(b_slice), float>();
+  auto a_proto0 = tensor(A0, extents<int, kStep, kRows>(), a_strides);
+  auto a_proto1 = tensor(A1, extents<int, kStep, kRowsHi>(), a_strides);
+  auto acc0 = op0.template get_destination_cooperative_tensor<
+      decltype(a_proto0), decltype(b_slice), float>();
+  auto acc1 = op1.template get_destination_cooperative_tensor<
+      decltype(a_proto1), decltype(b_slice), float>();
 #pragma unroll
   for (uint16_t i = 0; i < acc0.get_capacity(); ++i) {
     acc0[i] = 0.0f;
+  }
+#pragma unroll
+  for (uint16_t i = 0; i < acc1.get_capacity(); ++i) {
     acc1[i] = 0.0f;
   }
 
@@ -1298,20 +1586,20 @@ inline void q4_lm_q6k_t64_nax_m32_impl(
 
     simdgroup_barrier(mem_flags::mem_threadgroup);
     auto a0 = tensor(A0 + ulong(u) * 32ul, extents<int, kStep, kRows>(), a_strides);
-    op.run(a0, b_slice, acc0);
+    op0.run(a0, b_slice, acc0);
     if (full_hi) {
-      auto a1 = tensor(A1 + ulong(u) * 32ul, extents<int, kStep, kRows>(), a_strides);
-      op.run(a1, b_slice, acc1);
+      auto a1 = tensor(A1 + ulong(u) * 32ul, extents<int, kStep, kRowsHi>(), a_strides);
+      op1.run(a1, b_slice, acc1);
     } else {
       dev_b_t a1(A1 + ulong(u) * 32ul, extents_t(kStep, int(M_hi)), a_strides);
-      op.run(a1, b_slice, acc1);
+      op1.run(a1, b_slice, acc1);
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   threadgroup float* out_smem = reinterpret_cast<threadgroup float*>(bstage[sg]);
-  tg_f_t tOut(out_smem, extents_t(kCols, kRows), strides_t{1, kCols});
-  acc0.store(tOut);
+  tg_f_t tOut0(out_smem, extents_t(kCols, kRows), strides_t{1, kCols});
+  acc0.store(tOut0);
   simdgroup_barrier(mem_flags::mem_threadgroup);
 
   for (uint m = 0u; m < 16u; ++m) {
@@ -1336,7 +1624,8 @@ inline void q4_lm_q6k_t64_nax_m32_impl(
   }
   simdgroup_barrier(mem_flags::mem_threadgroup);
 
-  acc1.store(tOut);
+  tg_f_t tOut1(out_smem, extents_t(kCols, kRowsHi), strides_t{1, kCols});
+  acc1.store(tOut1);
   simdgroup_barrier(mem_flags::mem_threadgroup);
 
   for (uint m = 0u; m < M_hi; ++m) {
@@ -1403,8 +1692,12 @@ qwen4_lm_head_q6k_t64_argmax_stage1_nax(
     q4_lm_q6k_t64_nax_impl<16>(
         x, w_u32, scales, biases, partial_vals, partial_idxs, params,
         bstage, sg_best_v, sg_best_i, split, lane, sg);
+  } else if (params.rows <= 24u) {
+    q4_lm_q6k_t64_nax_m32_impl<8>(
+        x, w_u32, scales, biases, partial_vals, partial_idxs, params,
+        bstage, sg_best_v, sg_best_i, split, lane, sg);
   } else {
-    q4_lm_q6k_t64_nax_m32_impl(
+    q4_lm_q6k_t64_nax_m32_impl<16>(
         x, w_u32, scales, biases, partial_vals, partial_idxs, params,
         bstage, sg_best_v, sg_best_i, split, lane, sg);
   }

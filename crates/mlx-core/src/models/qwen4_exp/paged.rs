@@ -445,6 +445,7 @@ struct StagedDiskResume {
     id: EntryId,
     depth: usize,
     cell: prefix_state::Cell,
+    draft_window: Option<Arc<prefix_state::PackedDraftWindow>>,
     need: u64,
 }
 impl PagedPrefix for Prefix {
@@ -607,6 +608,7 @@ impl PagedBackend for Inner {
         self.preserve_warm_ssd_on_abort = None;
         self.turn_explicit_max_new_tokens = None;
         let seq = self.active_seq.unwrap_or(0);
+        self.prefix_states.clear_seq_prefix_breakpoints(seq);
         self.decoder.clear_scheduled_chunk_ple_for(seq);
         if self.exclusive_draft_armed {
             self.exclusive_draft_armed = false;
@@ -638,6 +640,7 @@ impl PagedBackend for Inner {
                     "failed to confirm pending Metal tree commit on turn close; quarantining peers and invalidating failed owners"
                 );
                 crate::array::synchronize();
+                self.discard_unverified_device_draft_windows_after_gpu_failure(None);
                 self.decoder.discard_pending_tree_commit();
                 for &owner in &owners {
                     if owner != seq {
@@ -782,6 +785,7 @@ impl PagedBackend for Inner {
         set_last_prefill_slice_synchronized(self, false);
         self.turn_explicit_max_new_tokens = None;
         let seq = self.active_seq.unwrap_or(0);
+        self.prefix_states.clear_seq_prefix_breakpoints(seq);
         self.decoder.clear_scheduled_chunk_ple_for(seq);
         let preserve_warm_paged = std::mem::take(&mut self.preserve_warm_paged_on_abort);
         let preserve_warm_ssd = self.preserve_warm_ssd_on_abort.take();
@@ -847,6 +851,7 @@ impl PagedBackend for Inner {
                 .is_err()
             {
                 crate::array::synchronize();
+                self.discard_unverified_device_draft_windows_after_gpu_failure(None);
             }
             self.decoder.discard_pending_tree_commit();
         } else if self.decoder.has_pending_tree_commit() {
@@ -863,6 +868,7 @@ impl PagedBackend for Inner {
                     "live peer's pending Metal tree commit failed during abort_paged_turn; quarantining surviving peers"
                 );
                 crate::array::synchronize();
+                self.discard_unverified_device_draft_windows_after_gpu_failure(None);
                 self.decoder.discard_pending_tree_commit();
                 for owner_seq in owners {
                     if owner_seq != seq {
@@ -1028,8 +1034,26 @@ impl Inner {
         None
     }
 
+    /// Normalize and install per-sequence explicit structural prefix
+    /// breakpoints (`cache_control` / `<system-reminder>`) for `seq`, flooring
+    /// raw token offsets to `BLOCK_ROWS = 32`.
+    pub fn set_seq_prefix_breakpoints_inner(
+        &mut self,
+        seq: SeqId,
+        prompt_tokens: u32,
+        breakpoints: &[u32],
+    ) {
+        if self.decoder.paged.is_none() {
+            self.prefix_states.clear_seq_prefix_breakpoints(seq);
+            return;
+        }
+        self.prefix_states
+            .set_seq_prefix_breakpoints(seq, prompt_tokens, breakpoints);
+    }
+
     fn scheduled_prefix_probe_text(
         &self,
+        seq: Option<SeqId>,
         tokens: &[u32],
         tokens_identity: Option<&Arc<()>>,
         cache_salt: u64,
@@ -1049,7 +1073,7 @@ impl Inner {
             prefix_state::bf16_text_keys(tokens)
         } else {
             let cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
-            let anchors = self.prefix_states.structural_anchors(tokens);
+            let anchors = self.prefix_states.anchors_for_seq(seq, tokens);
             let pass_cuts = prefix_state::merge_cuts(&cuts, &anchors);
             let ends = prefix_state::pass_ends(tokens.len(), &pass_cuts, |row| {
                 self.decoder.prefill_rows_at(row)
@@ -1340,6 +1364,7 @@ impl Inner {
                     );
                     self.clear_saved_history();
                     self.reset_draft_lane_context(seq);
+                    self.prefix_states.clear_seq_draft_window(seq);
                 }
                 let cached = if warm { self.decoder.history.len() } else { 0 };
                 let match_source = if cached > 0 { "warm_live" } else { "none" };
@@ -1396,6 +1421,7 @@ impl Inner {
                 );
                 self.clear_saved_history();
                 self.reset_draft_lane_context(seq);
+                self.prefix_states.clear_seq_draft_window(seq);
             }
         }
         if self.decoder.paged.is_none() {
@@ -1447,6 +1473,7 @@ impl Inner {
                 );
                 self.clear_saved_history();
                 self.reset_draft_lane_context(seq);
+                self.prefix_states.clear_seq_draft_window(seq);
             }
             let cached = if warm { self.decoder.history.len() } else { 0 };
             let match_source = if cached > 0 { "warm_live" } else { "none" };
@@ -1477,7 +1504,7 @@ impl Inner {
         let mut precomputed_chain: Option<Vec<u64>> = None;
         let (cuts, anchors, mut ends, keys) = if text {
             let cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
-            let anchors = self.prefix_states.structural_anchors(tokens);
+            let anchors = self.prefix_states.anchors_for_seq(Some(seq), tokens);
             let ends = if text_single_pass_eligible {
                 // Recomputed below once prefix lookup, pool allocation, and
                 // checkpoint headroom resolve; pass-invariant text keys do not
@@ -1735,6 +1762,7 @@ impl Inner {
             );
             self.clear_saved_history();
             self.reset_draft_lane_context(seq);
+            self.prefix_states.clear_seq_draft_window(seq);
         }
         if tracked && !reuse {
             self.prefix_states.counters.skipped_reuse_off += 1;
@@ -1856,6 +1884,7 @@ impl Inner {
             {
                 if let (Some(id), Some(disk)) = (from_disk, self.disk.as_mut()) {
                     disk.discard(&mut self.prefix_states.store, id);
+                    self.prefix_states.remove_entry_draft_window(id);
                 }
                 if !warm {
                     if let Some(adapter) = self.decoder.paged.as_mut() {
@@ -1866,6 +1895,7 @@ impl Inner {
                         "qwen4::decoder::prime_prefix_reset",
                     );
                     self.reset_draft_lane_context(seq);
+                    self.prefix_states.clear_seq_draft_window(seq);
                 }
                 if allow_media_fallback {
                     return Ok(PrimePrefixOutcome::FallbackExclusive);
@@ -1876,6 +1906,7 @@ impl Inner {
             }
             if let (Some(id), Some(disk)) = (from_disk, self.disk.as_mut()) {
                 disk.discard(&mut self.prefix_states.store, id);
+                self.prefix_states.remove_entry_draft_window(id);
             }
             let mut prev_shortfall = None;
             let mut retried_ready = false;
@@ -1911,6 +1942,7 @@ impl Inner {
             );
             self.clear_saved_history();
             self.reset_draft_lane_context(seq);
+            self.prefix_states.clear_seq_draft_window(seq);
         } else if let Some(hit) = hit {
             let entry = self
                 .prefix_states
@@ -1920,6 +1952,7 @@ impl Inner {
             let cell = entry
                 .ram()
                 .ok_or_else(|| Error::from_reason("Qwen4 stored state has no RAM copy"))?;
+            let restored_cell_is_media = cell.is_media();
             if scheduled_media && let Some(spec) = &media_spec {
                 let valid_cell = if hit.depth >= spec.last_image_end {
                     cell.is_media() && cell.media_digests == spec.digests
@@ -1932,6 +1965,7 @@ impl Inner {
                 if !valid_cell {
                     if let (Some(id), Some(disk)) = (from_disk, self.disk.as_mut()) {
                         disk.discard(&mut self.prefix_states.store, id);
+                        self.prefix_states.remove_entry_draft_window(id);
                     }
                     if let Some(adapter) = self.decoder.paged.as_mut() {
                         let _ = adapter.reset_for_new_request(seq);
@@ -1941,6 +1975,7 @@ impl Inner {
                         "qwen4::decoder::prime_prefix_reset",
                     );
                     self.reset_draft_lane_context(seq);
+                    self.prefix_states.clear_seq_draft_window(seq);
                     if allow_media_fallback {
                         return Ok(PrimePrefixOutcome::FallbackExclusive);
                     }
@@ -1984,6 +2019,9 @@ impl Inner {
             let mark = entry.mark();
             self.prefix_states.store.touch(hit.id);
             self.prefix_states.counters.restored += 1;
+            if !restored_cell_is_media && cached > 0 {
+                self.restore_draft_window_for_hit(seq, hit.id, cached, &tokens[..cached]);
+            }
             resumed = Some(mark);
             tracing::debug!(
                 target: "mlx_core::qwen4_exp::prefix",
@@ -2002,6 +2040,7 @@ impl Inner {
                     "qwen4::decoder::prime_prefix_reset",
                 );
                 self.reset_draft_lane_context(seq);
+                self.prefix_states.clear_seq_draft_window(seq);
                 if allow_media_fallback {
                     return Ok(PrimePrefixOutcome::FallbackExclusive);
                 }
@@ -2643,6 +2682,7 @@ impl Inner {
                     .is_err()
                 {
                     crate::array::synchronize();
+                    self.discard_unverified_device_draft_windows_after_gpu_failure(None);
                 }
                 self.decoder.discard_pending_tree_commit();
             } else if self.decoder.has_pending_tree_commit() {
@@ -2659,6 +2699,7 @@ impl Inner {
                         "live owner's pending Metal tree commit failed during idle row eviction; quarantining surviving owners and continuing eviction"
                     );
                     crate::array::synchronize();
+                    self.discard_unverified_device_draft_windows_after_gpu_failure(None);
                     self.decoder.discard_pending_tree_commit();
                     for owner_seq in owners {
                         if owner_seq != victim {
@@ -3068,7 +3109,10 @@ impl Inner {
             + self.mtp.held_bytes(c).saturating_sub(removed_mtp)
             + self.reserved_draft_lane_bytes()
             + self.extra_draft_state_bytes_excluding(excluded)
-            + self.prefill_ckpt_held_bytes_excluding(excluded);
+            + self.prefill_ckpt_held_bytes_excluding(excluded)
+            + self
+                .prefix_states
+                .live_draft_windows_bytes_excluding(excluded);
         super::memory::state_room(
             self.memory_plan.dynamic_budget_bytes,
             super::memory::prefill_scratch(
@@ -3389,6 +3433,7 @@ impl Inner {
                     "deferred Metal tree commit flush failed while parking sequence; quarantining owners and discarding failed writes"
                 );
                 crate::array::synchronize();
+                self.discard_unverified_device_draft_windows_after_gpu_failure(None);
                 self.decoder.discard_pending_tree_commit();
                 if owners.is_empty() {
                     self.decoder.mark_tree_commit_failed(seq, err.reason);
@@ -3414,6 +3459,7 @@ impl Inner {
                 .decoder
                 .flush_pending_tree_commit("qwen4::decoder::activate_row")
             {
+                self.discard_unverified_device_draft_windows_after_gpu_failure(None);
                 if !pending_owners.is_empty() && !pending_owners.contains(&seq) {
                     crate::array::synchronize();
                     self.decoder.discard_pending_tree_commit();
@@ -3467,6 +3513,12 @@ impl Inner {
             .decoder
             .eval_and_quarantine_pending_tree_commit(fallback, ctx)
         {
+            self.prefix_states
+                .discard_unverified_device_draft_windows_for_stream(Stream::default(
+                    crate::accelerator::default_stream_device(),
+                ));
+            self.prefix_states
+                .discard_unverified_device_draft_windows_for_stream(Stream::generation());
             if let Some(seq) = caller_seq {
                 if owners.is_empty() || owners.contains(&seq) {
                     return Err(err);
@@ -3614,10 +3666,52 @@ impl Inner {
         }
     }
 
+    /// Discard unverified `StoredDraftWindow::Device` snapshots on any GPU
+    /// stream whose one-shot error may have been consumed or drained after a
+    /// checked sync / pending tree-commit failure.
+    fn discard_unverified_device_draft_windows_after_gpu_failure(
+        &mut self,
+        stream: Option<Stream>,
+    ) {
+        if let Some(stream) = stream {
+            self.prefix_states
+                .discard_unverified_device_draft_windows_for_stream(stream);
+        }
+        self.prefix_states
+            .discard_unverified_device_draft_windows_for_stream(Stream::default(
+                crate::accelerator::default_stream_device(),
+            ));
+        self.prefix_states
+            .discard_unverified_device_draft_windows_for_stream(Stream::generation());
+        self.telemetry.sync(&self.prefix_states);
+    }
+
     /// Ends `seq`'s turn: the states it used become the newest of their
     /// class, then the disk takes what is due.
     pub(super) fn close_prefix_turn(&mut self, seq: SeqId) {
         self.close_prefix_turn_with_final(seq, None);
+    }
+
+    /// Check whether `disk` may synchronously verify/pack `Device` draft
+    /// windows right now. When `closing` is set during shutdown/close and a
+    /// target tree commit is still pending, confirm/quarantine that pending
+    /// commit first so shutdown flushes pack valid `Q4DW` trailers instead of
+    /// writing target-only records or masking a commit error.
+    pub(super) fn resolve_disk_draft_window_sync_ready(&mut self, closing: bool) -> bool {
+        if closing
+            && self.decoder.has_pending_tree_commit()
+            && let Err(err) = self.confirm_pending_tree_commit_for_peer(
+                None,
+                "qwen4::disk_close::confirm_pending_tree_commit",
+            )
+        {
+            tracing::warn!(
+                target: "mlx_core::qwen4_exp::prefix",
+                error = %err,
+                "pending Metal tree commit failed during SSD cache close; continuing after quarantining owners"
+            );
+        }
+        !self.decoder.has_pending_tree_commit()
     }
 
     /// Ends `seq`'s turn, optionally expediting its final state (`final_id`)
@@ -3640,12 +3734,22 @@ impl Inner {
             disk.drops(memory_drops(&self.prefix_states.counters));
             if let Some(id) = expedite {
                 disk.expedite_point(id);
+                self.prefix_states.mark_entry_draft_window_expedited(id);
             }
             disk.close(seq);
         }
         self.prefix_states.end_turn(seq);
+        let closing = self.disk.as_ref().is_some_and(|disk| {
+            disk.closer
+                .closing
+                .load(std::sync::atomic::Ordering::Acquire)
+        });
+        let allow_gpu_sync = self.resolve_disk_draft_window_sync_ready(closing);
         if (had_turn || had_open_cursor || expedite.is_some())
             && let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut())
+            && (allow_gpu_sync
+                || closing
+                || !self.prefix_states.has_unpacked_disk_device_draft_windows())
         {
             // Run `step_now` when an active prefix turn/cursor actually closed
             // (or a final state was expedited) so closed cursors, blocks beyond
@@ -3653,7 +3757,9 @@ impl Inner {
             // exclusive or overlapping Metal turns, while skipping redundant
             // synchronous passes on fresh turn admission (`prime_prefix_state_inner`)
             // and already-closed finalize/evict calls.
-            disk.step_now(&mut self.prefix_states.store, adapter);
+            disk.with_draft_windows(&mut self.prefix_states, allow_gpu_sync, |disk, store| {
+                disk.step_now(store, adapter);
+            });
         }
         self.telemetry.sync(&self.prefix_states);
     }
@@ -3662,20 +3768,61 @@ impl Inner {
     /// is actively streaming so `PrefixDisk::pass` never injects mid-decode
     /// GPU `synchronize()` + D2H stalls.
     pub fn poll_disk_landings(&mut self) -> bool {
+        let Some(closing) = self.disk.as_ref().map(|disk| {
+            disk.closer
+                .closing
+                .load(std::sync::atomic::Ordering::Acquire)
+        }) else {
+            return false;
+        };
+        let allow_gpu_sync = self.resolve_disk_draft_window_sync_ready(closing);
         let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) else {
             return false;
         };
+        if !allow_gpu_sync
+            && !closing
+            && self.prefix_states.has_unpacked_disk_device_draft_windows()
+        {
+            return false;
+        }
         disk.drops(memory_drops(&self.prefix_states.counters));
-        disk.poll_landings(&mut self.prefix_states.store, adapter)
+        // Avoid packing freshly detached `Device` draft windows during active
+        // decode polling unless a close flush was requested or `disk.delay`
+        // elapsed; closed turns pack their windows in
+        // `close_prefix_turn_with_final`.
+        let prev_min_age = self.prefix_states.draft_window_pack_min_age;
+        self.prefix_states.draft_window_pack_min_age = (!closing).then_some(disk.delay);
+        let out =
+            disk.with_draft_windows(&mut self.prefix_states, allow_gpu_sync, |disk, store| {
+                disk.poll_landings(store, adapter)
+            });
+        self.prefix_states.draft_window_pack_min_age = prev_min_age;
+        out
     }
 
     /// Immediate SSD pass once all turns are idle on live CUDA fast mode.
     pub(super) fn flush_disk_when_idle(&mut self) {
+        let Some(closing) = self.disk.as_ref().map(|disk| {
+            disk.closer
+                .closing
+                .load(std::sync::atomic::Ordering::Acquire)
+        }) else {
+            return;
+        };
+        let allow_gpu_sync = self.resolve_disk_draft_window_sync_ready(closing);
         let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) else {
             return;
         };
+        if !allow_gpu_sync
+            && !closing
+            && self.prefix_states.has_unpacked_disk_device_draft_windows()
+        {
+            return;
+        }
         disk.drops(memory_drops(&self.prefix_states.counters));
-        disk.step_now(&mut self.prefix_states.store, adapter);
+        disk.with_draft_windows(&mut self.prefix_states, allow_gpu_sync, |disk, store| {
+            disk.step_now(store, adapter);
+        });
     }
 
     /// Demote inactive text prefix states to the model's SSD tier once every
@@ -3797,18 +3944,42 @@ impl Inner {
     /// After a decode step and on every drive pass: the disk's landings,
     /// and at most every few steps its due states and block copies.
     pub fn top_up_disk(&mut self) -> bool {
+        let Some(closing) = self.disk.as_ref().map(|disk| {
+            disk.closer
+                .closing
+                .load(std::sync::atomic::Ordering::Acquire)
+        }) else {
+            return false;
+        };
+        let allow_gpu_sync = self.resolve_disk_draft_window_sync_ready(closing);
         let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) else {
             return false;
         };
+        if !allow_gpu_sync
+            && !closing
+            && self.prefix_states.has_unpacked_disk_device_draft_windows()
+        {
+            return false;
+        }
         disk.drops(memory_drops(&self.prefix_states.counters));
-        disk.step(&mut self.prefix_states.store, adapter)
+        disk.with_draft_windows(&mut self.prefix_states, allow_gpu_sync, |disk, store| {
+            disk.step(store, adapter)
+        })
     }
 
     /// The disk's pass now, without its interval.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn step_disk_now(&mut self) {
+        let closing = self.disk.as_ref().is_some_and(|disk| {
+            disk.closer
+                .closing
+                .load(std::sync::atomic::Ordering::Acquire)
+        });
+        let allow_gpu_sync = self.resolve_disk_draft_window_sync_ready(closing);
         if let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) {
-            disk.step_now(&mut self.prefix_states.store, adapter);
+            disk.with_draft_windows(&mut self.prefix_states, allow_gpu_sync, |disk, store| {
+                disk.step_now(store, adapter);
+            });
         }
     }
 
@@ -3816,8 +3987,11 @@ impl Inner {
     /// `deadline`.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn flush_disk(&mut self, deadline: std::time::Instant) {
+        let allow_gpu_sync = self.resolve_disk_draft_window_sync_ready(true);
         if let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) {
-            disk.flush_points(&mut self.prefix_states.store, adapter, deadline);
+            disk.with_draft_windows(&mut self.prefix_states, allow_gpu_sync, |disk, store| {
+                disk.flush_points(store, adapter, deadline);
+            });
         }
     }
 
@@ -3958,7 +4132,10 @@ impl Inner {
         let expect_draft = self.has_mtp && !is_media;
         let cell_bytes =
             super::memory::state_bytes(&self.decoder.config, row as u64, grid as u64, expect_draft);
-        let need = cell_bytes.saturating_add(lineage_bytes(row, row / prefix_state::BLOCK_ROWS));
+        let dw_bytes = self.expected_draft_window_bytes(is_media);
+        let need = cell_bytes
+            .saturating_add(lineage_bytes(row, row / prefix_state::BLOCK_ROWS))
+            .saturating_add(dw_bytes);
         let live_need = need.saturating_add(extra_staging);
         // SSD staging materializes the full `Cell` (plus any transient overflow
         // read-staging buffer when a state write holds the write lane's buffer)
@@ -4046,6 +4223,7 @@ impl Inner {
                 self.disk
                     .as_mut()?
                     .discard(&mut self.prefix_states.store, id);
+                self.prefix_states.remove_entry_draft_window(id);
                 continue;
             };
             let extra_staging = self.disk.as_mut().map_or(0, |d| {
@@ -4087,8 +4265,8 @@ impl Inner {
                 need.saturating_mul(2).saturating_add(1 << 20),
                 overflow_budget,
             );
-            let cell = match read {
-                super::prefix_disk::Read::Cell(cell) => cell,
+            let (cell, draft_window) = match read {
+                super::prefix_disk::Read::Cell(cell, draft_window) => (cell, draft_window),
                 super::prefix_disk::Read::Busy => {
                     self.prefix_states.counters.disk_read_busy += 1;
                     return None;
@@ -4096,6 +4274,7 @@ impl Inner {
                 super::prefix_disk::Read::Failed => {
                     self.prefix_states.counters.disk_read_failed += 1;
                     self.prefix_states.store.remove(id);
+                    self.prefix_states.remove_entry_draft_window(id);
                     continue;
                 }
             };
@@ -4103,6 +4282,7 @@ impl Inner {
                 self.disk
                     .as_mut()?
                     .discard(&mut self.prefix_states.store, id);
+                self.prefix_states.remove_entry_draft_window(id);
                 continue;
             }
             if let Some(digests) = required_digests
@@ -4110,11 +4290,25 @@ impl Inner {
             {
                 continue;
             }
+            let retained_need = {
+                use crate::models::qwen3_5::dflash2_state::store::lineage_bytes;
+                let cell_bytes = super::memory::state_bytes(
+                    &self.decoder.config,
+                    row as u64,
+                    grid as u64,
+                    expect_draft,
+                );
+                let dw_bytes = draft_window.as_ref().map_or(0, |w| w.nbytes());
+                cell_bytes
+                    .saturating_add(lineage_bytes(row, row / prefix_state::BLOCK_ROWS))
+                    .saturating_add(dw_bytes)
+            };
             return Some(StagedDiskResume {
                 id,
                 depth: row,
                 cell,
-                need,
+                draft_window,
+                need: retained_need,
             });
         }
         None
@@ -4158,6 +4352,9 @@ impl Inner {
         }
         if !self.prefix_states.store.promote(id, staged.cell) {
             return None;
+        }
+        if let Some(draft_window) = staged.draft_window {
+            self.prefix_states.set_entry_draft_window(id, draft_window);
         }
         self.prefix_states.bump_probe_generation();
         if let Some(disk) = self.disk.as_ref() {
@@ -4218,7 +4415,8 @@ impl Inner {
             + self.mtp.held_bytes(c)
             + self.reserved_draft_lane_bytes()
             + self.extra_draft_state_bytes()
-            + self.prefill_ckpt_held_bytes();
+            + self.prefill_ckpt_held_bytes()
+            + self.prefix_states.live_draft_windows_bytes();
         super::memory::state_room(
             self.memory_plan.dynamic_budget_bytes,
             super::memory::prefill_scratch(
@@ -4319,7 +4517,20 @@ impl Inner {
         let expect_draft = self.has_mtp && !cell_is_media;
         let cell_bytes =
             super::memory::state_bytes(&self.decoder.config, row as u64, grid as u64, expect_draft);
-        let need = cell_bytes.saturating_add(lineage_bytes(row, blocks));
+        let has_live_draft_window = !cell_is_media
+            && self
+                .prefix_states
+                .draft_windows
+                .get(&seq)
+                .is_some_and(|w| w.end() as usize == row && w.end() > w.begin());
+        let dw_bytes = if has_live_draft_window {
+            self.expected_draft_window_bytes(false)
+        } else {
+            0
+        };
+        let need = cell_bytes
+            .saturating_add(lineage_bytes(row, blocks))
+            .saturating_add(dw_bytes);
         let (idle_victims, victims) =
             match self.plan_state_room_with_live(seq, need, None, |_, ram_freed| {
                 let net = need.saturating_sub(ram_freed);
@@ -4432,6 +4643,12 @@ impl Inner {
         for id in victims {
             self.prefix_states.release(id);
         }
+        let draft_capture = if has_live_draft_window {
+            self.draft_window_geometry()
+                .and_then(|(w, s)| self.current_draft_fusion_fingerprint().map(|fp| (w, s, fp)))
+        } else {
+            None
+        };
         let states = &mut self.prefix_states;
         let Some(turn) = states.turns.get_mut(&seq) else {
             return false;
@@ -4499,7 +4716,23 @@ impl Inner {
         };
         let cell = match cell_res {
             Ok(Some(cell)) => prefix_state::Cell { draft, ..cell },
-            Ok(None) | Err(_) => {
+            Ok(None) => {
+                states.counters.refused_register += 1;
+                return submitted_cell_gpu;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    row,
+                    error = %err,
+                    "prefix cell capture failed; discarding live draft window and unverified device snapshots"
+                );
+                states.draft_windows.remove(&seq);
+                states.discard_unverified_device_draft_windows_for_stream(Stream::default(
+                    crate::accelerator::default_stream_device(),
+                ));
+                states.discard_unverified_device_draft_windows_for_stream(Stream::generation());
                 states.counters.refused_register += 1;
                 return submitted_cell_gpu;
             }
@@ -4544,12 +4777,14 @@ impl Inner {
                 .rev()
                 .find(|p| !turn.dynamic_points.contains(&p.row))
                 .is_some_and(|last| last.row == row);
+        let mut retired_old = None;
         if point.checkpoint {
             if let Some(old) = turn.checkpoint.replace(id)
                 && old != id
                 && states.store.checkpoint_state(old).is_some()
                 && states.store.remove(old)
             {
+                retired_old = Some(old);
                 states.counters.retired += 1;
             }
         } else if !is_replay {
@@ -4558,12 +4793,23 @@ impl Inner {
                 && states.store.checkpoint_state(old).is_some()
                 && states.store.remove(old)
             {
+                retired_old = Some(old);
                 states.counters.retired += 1;
             }
         } else if let Some(mark) = states.store.get(id).map(|entry| entry.mark()) {
             states.store.use_state(mark);
             turn.uses.push(mark);
             turn.replay = Some((id, row));
+        }
+        if let Some(old) = retired_old {
+            states.remove_entry_draft_window(old);
+        }
+        if let Some((width, slots, fusion_fp)) = draft_capture
+            && let Some((stored_dw, submitted_dw)) =
+                detach_stored_draft_window_at(states, seq, row, width, slots, fusion_fp)
+        {
+            states.set_entry_stored_draft_window(id, stored_dw);
+            submitted_cell_gpu |= submitted_dw;
         }
         if let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) {
             let draft = states
@@ -4574,16 +4820,27 @@ impl Inner {
             disk.drops(memory_drops(&states.counters));
             let replay = (!point.checkpoint).then_some(id);
             disk.published(&states.store, seq, row, draft, replay, point.head);
-            if adapter.layer_kv_pool().is_all_shared() {
-                // On macOS `StorageModeShared`, pin `Arc<PhysicalBlock>` descriptors
-                // and offload `read_block_all_layers_into` onto `qwen4-prefix-parker`.
-                // Pass `gpu_already_synced = false`: Metal `DirectIdentity` and
-                // `write_window_kv` use `async_eval` and clear dirty flags before GPU
-                // completion, so `PoolBlocks::begin` must run one checked stream sync
-                // whenever an uncached block is newly pinned.
-                disk.top_up_shared(seq, adapter, false);
-            } else {
-                disk.top_up(seq, adapter);
+            // On live macOS Metal (`StorageModeShared`), defer `top_up_shared`
+            // until turn close (`close_prefix_turn_with_final`) / idle `step`
+            // so mid-prefill checkpoints never trigger `PoolBlocks::begin`
+            // synchronous GPU stream drains while prefill chunks are in flight.
+            // `seq`'s KV blocks stay pinned in its active block table until
+            // `close_prefix_turn_with_final` runs `disk.step_now`.
+            let defer_metal_mid_prefill_top_up = !cfg!(any(test, feature = "test-hooks"))
+                && crate::accelerator::host_has_metal()
+                && adapter.layer_kv_pool().is_all_shared();
+            if !defer_metal_mid_prefill_top_up {
+                if adapter.layer_kv_pool().is_all_shared() {
+                    // On macOS `StorageModeShared`, pin `Arc<PhysicalBlock>` descriptors
+                    // and offload `read_block_all_layers_into` onto `qwen4-prefix-parker`.
+                    // Pass `gpu_already_synced = false`: Metal `DirectIdentity` and
+                    // `write_window_kv` use `async_eval` and clear dirty flags before GPU
+                    // completion, so `PoolBlocks::begin` must run one checked stream sync
+                    // whenever an uncached block is newly pinned.
+                    disk.top_up_shared(seq, adapter, false);
+                } else {
+                    disk.top_up(seq, adapter);
+                }
             }
         }
         self.telemetry.sync(states);
@@ -4809,7 +5066,10 @@ impl Inner {
                             && e.ram().is_some()
                             && !self.prefix_states.store.in_use(e.mark())
                     })
-                    .map(|e| (old_id, e.state_bytes()))
+                    .map(|e| {
+                        let dw = self.prefix_states.entry_draft_window_bytes(old_id);
+                        (old_id, e.state_bytes().saturating_add(dw))
+                    })
             })
     }
 
@@ -4828,6 +5088,7 @@ impl Inner {
                 && !self.prefix_states.store.in_use(entry.mark())
         });
         if should_remove && self.prefix_states.store.remove(id) {
+            self.prefix_states.remove_entry_draft_window(id);
             if had_ram {
                 self.prefix_states.counters.ram_dropped =
                     self.prefix_states.counters.ram_dropped.saturating_add(1);
@@ -4980,10 +5241,19 @@ impl Inner {
             if !is_cp {
                 return Ok(());
             }
-            if self.metal_int8_decode_prefix_enabled() {
-                crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
-                    "qwen4::prefix::decode_checkpoint::sync",
-                )?;
+            if self.metal_int8_decode_prefix_enabled()
+                && let Err(err) =
+                    crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                        "qwen4::prefix::decode_checkpoint::sync",
+                    )
+            {
+                self.prefix_states
+                    .discard_unverified_device_draft_windows_for_stream(Stream::default(
+                        crate::accelerator::default_stream_device(),
+                    ));
+                self.prefix_states
+                    .discard_unverified_device_draft_windows_for_stream(Stream::generation());
+                return Err(err);
             }
             let registered = self.decoder.paged.as_mut().is_some_and(|adapter| {
                 register_committed_blocks_incremental(adapter, depth, &keys, track.salt, &chain)
@@ -5009,7 +5279,19 @@ impl Inner {
         }
         let cell_bytes =
             super::memory::state_bytes(&self.decoder.config, depth as u64, grid as u64, false);
-        let need = cell_bytes.saturating_add(lineage_bytes(depth, blocks));
+        let has_live_draft_window = self
+            .prefix_states
+            .draft_windows
+            .get(&seq)
+            .is_some_and(|w| w.end() as usize == depth && w.end() > w.begin());
+        let dw_bytes = if has_live_draft_window {
+            self.expected_draft_window_bytes(false)
+        } else {
+            0
+        };
+        let need = cell_bytes
+            .saturating_add(lineage_bytes(depth, blocks))
+            .saturating_add(dw_bytes);
         let retirable = self.retirable_rolling_checkpoint(seq);
         let retiring_id = retirable.map(|(id, _)| id);
         let own_retired_for = |victims: &[EntryId]| -> u64 {
@@ -5057,7 +5339,15 @@ impl Inner {
             self.prefix_states.counters.refused_live += 1;
             return Ok(());
         }
-        self.confirm_metal_decode_checkpoint_cell(&cell)?;
+        if let Err(err) = self.confirm_metal_decode_checkpoint_cell(&cell) {
+            self.prefix_states
+                .discard_unverified_device_draft_windows_for_stream(Stream::default(
+                    crate::accelerator::default_stream_device(),
+                ));
+            self.prefix_states
+                .discard_unverified_device_draft_windows_for_stream(Stream::generation());
+            return Err(err);
+        }
         {
             let Some(adapter) = self.decoder.paged.as_mut() else {
                 return Ok(());
@@ -5070,6 +5360,12 @@ impl Inner {
             }
         }
         self.evict_planned_idle_rows(seq, &idle_victims);
+        let draft_capture = if has_live_draft_window {
+            self.draft_window_geometry()
+                .and_then(|(w, s)| self.current_draft_fusion_fingerprint().map(|fp| (w, s, fp)))
+        } else {
+            None
+        };
         let states = &mut self.prefix_states;
         for victim in victims {
             states.release(victim);
@@ -5095,6 +5391,12 @@ impl Inner {
                 }
             }
         };
+        if let Some((width, slots, fusion_fp)) = draft_capture
+            && let Some((stored_dw, _)) =
+                detach_stored_draft_window_at(states, seq, depth, width, slots, fusion_fp)
+        {
+            states.set_entry_stored_draft_window(id, stored_dw);
+        }
         let Some((pub_id, is_cp)) = states
             .store
             .get(id)
@@ -5240,7 +5542,19 @@ impl Inner {
         }
         let cell_bytes =
             super::memory::state_bytes(&self.decoder.config, depth as u64, grid as u64, false);
-        let need = cell_bytes.saturating_add(lineage_bytes(depth, blocks));
+        let dw_bytes = if self
+            .prefix_states
+            .draft_windows
+            .get(&seq)
+            .is_some_and(|w| w.end() as usize == depth && w.end() > w.begin())
+        {
+            self.expected_draft_window_bytes(false)
+        } else {
+            0
+        };
+        let need = cell_bytes
+            .saturating_add(lineage_bytes(depth, blocks))
+            .saturating_add(dw_bytes);
         let replay_peak = self.metal_checkpoint_replay_peak_bytes(assume_replay);
         let retirable = self.retirable_rolling_checkpoint(seq);
         let retiring_id = retirable.map(|(id, _)| id);
@@ -5560,7 +5874,8 @@ impl Inner {
             }
         }
         let seq = self.active_seq.unwrap_or(0);
-        let skip_before = self.draft_tap_skip_before_row(seq, Some(total_prompt_len));
+        let skip_before =
+            self.draft_tap_skip_before_row_for_range(seq, base, Some(total_prompt_len));
         self.decoder.set_hidden_taps_skip_before_row(skip_before);
         let capture_mode = if self.mtp_tracking(seq) {
             super::decoder::ChunkHiddenCapture::ContiguousWindow
@@ -5598,6 +5913,12 @@ impl Inner {
                         let group =
                             run.len() > 1 && self.decoder.group_limit(from, to - from).is_some();
                         logits = Some(if group {
+                            let group_skip = self.draft_tap_skip_before_row_for_range(
+                                seq,
+                                from,
+                                Some(total_prompt_len),
+                            );
+                            self.decoder.set_hidden_taps_skip_before_row(group_skip);
                             let windows: Vec<&[u32]> = run
                                 .iter()
                                 .map(|&(start, end)| &tokens[start - base..end - base])
@@ -5612,7 +5933,18 @@ impl Inner {
                                 .turns
                                 .get(&seq)
                                 .is_some_and(|turn| turn.cold_pass(from, to));
-                            self.reach_prefix_point(seq, to, cut_ok);
+                            if self.should_capture_draft_window(seq) {
+                                let passes = self.decoder.take_hidden_taps();
+                                let queued =
+                                    self.record_taps_range_to_draft_window(seq, &passes, from, to);
+                                self.record_earlier_draft_taps(seq, passes);
+                                self.reach_prefix_point(seq, to, cut_ok);
+                                if queued {
+                                    self.flush_live_draft_window_async(seq);
+                                }
+                            } else {
+                                self.reach_prefix_point(seq, to, cut_ok);
+                            }
                             logits
                         } else {
                             let run_next = if is_final_run { next_hint } else { &[] };
@@ -5623,6 +5955,7 @@ impl Inner {
                                 to - base,
                                 run_next,
                                 project_final,
+                                total_prompt_len,
                             )?
                         });
                     }
@@ -5632,7 +5965,15 @@ impl Inner {
                 {
                     self.prefill_group_part(seq, tokens, limit, project_final)?
                 } else {
-                    self.prefill_windows(seq, tokens, 0, tokens.len(), next_hint, project_final)?
+                    self.prefill_windows(
+                        seq,
+                        tokens,
+                        0,
+                        tokens.len(),
+                        next_hint,
+                        project_final,
+                        total_prompt_len,
+                    )?
                 };
                 self.close_prefill_owner(seq);
                 if project_final {
@@ -5659,6 +6000,14 @@ impl Inner {
                 synchronize_gpu_streams();
             }
             stream.synchronize();
+            self.prefix_states
+                .discard_unverified_device_draft_windows_for_stream(stream);
+            self.prefix_states
+                .discard_unverified_device_draft_windows_for_stream(Stream::default(
+                    crate::accelerator::default_stream_device(),
+                ));
+            self.prefix_states
+                .discard_unverified_device_draft_windows_for_stream(Stream::generation());
         } else if !crate::accelerator::host_has_metal()
             && !crate::engine::persistence::compiled_forward_backend_available()
             && super::cuda_qwen4_fast_enabled()
@@ -5747,6 +6096,7 @@ impl Inner {
     /// `tokens[from..to]` one pass at a time, each ending at the turn's next
     /// pass end or where the admitted window, read before every pass, stops
     /// it; the logits of the last pass.
+    #[allow(clippy::too_many_arguments)]
     fn prefill_windows(
         &mut self,
         seq: SeqId,
@@ -5755,6 +6105,7 @@ impl Inner {
         to: usize,
         next_hint: &[u32],
         project_final: bool,
+        total_prompt_len: usize,
     ) -> Result<MxArray> {
         let mut logits = None;
         let mut start = from;
@@ -5853,6 +6204,9 @@ impl Inner {
             {
                 self.decoder.arm_prefill_ckpt(point.row - base);
             }
+            let chunk_skip =
+                self.draft_tap_skip_before_row_for_range(seq, base, Some(total_prompt_len));
+            self.decoder.set_hidden_taps_skip_before_row(chunk_skip);
             let pass_res = self.decoder.prefill_chunk_ahead(
                 chunk,
                 next,
@@ -5892,10 +6246,28 @@ impl Inner {
                 .turns
                 .get(&seq)
                 .is_some_and(|turn| turn.cold_pass(base, reached));
-            if let (Some(point), Some(ckpt_caches)) = (interior, ckpt_caches) {
-                self.reach_interior_prefix_point(seq, point.row, cut_ok, ckpt_caches);
+            if self.should_capture_draft_window(seq) {
+                let passes = self.decoder.take_hidden_taps();
+                let mut queued = false;
+                if let (Some(point), Some(ckpt_caches)) = (interior, ckpt_caches) {
+                    queued |= self.record_taps_range_to_draft_window(seq, &passes, base, point.row);
+                    self.reach_interior_prefix_point(seq, point.row, cut_ok, ckpt_caches);
+                    queued |=
+                        self.record_taps_range_to_draft_window(seq, &passes, point.row, reached);
+                } else {
+                    queued |= self.record_taps_range_to_draft_window(seq, &passes, base, reached);
+                }
+                self.record_earlier_draft_taps(seq, passes);
+                self.reach_prefix_point(seq, reached, cut_ok);
+                if queued {
+                    self.flush_live_draft_window_async(seq);
+                }
+            } else {
+                if let (Some(point), Some(ckpt_caches)) = (interior, ckpt_caches) {
+                    self.reach_interior_prefix_point(seq, point.row, cut_ok, ckpt_caches);
+                }
+                self.reach_prefix_point(seq, reached, cut_ok);
             }
-            self.reach_prefix_point(seq, reached, cut_ok);
             start = end;
         }
         logits.ok_or_else(|| Error::from_reason("Qwen4 empty paged prefill"))
@@ -6197,6 +6569,33 @@ impl HybridSchedulerBackend for Inner {
             )
         }
     }
+    fn commit_scheduled_solo_verify_tree_with_continue(
+        &mut self,
+        seq_id: SeqId,
+        keep_nodes: &[usize],
+        is_contiguous_prefix: bool,
+        emitted_tokens: &[u32],
+        will_continue: bool,
+    ) -> Result<()> {
+        if crate::accelerator::host_has_metal() {
+            self.in_decode_pass(|inner| {
+                inner.commit_scheduled_solo_verify_tree_metal_with_continue(
+                    seq_id,
+                    keep_nodes,
+                    is_contiguous_prefix,
+                    emitted_tokens,
+                    will_continue,
+                )
+            })
+        } else {
+            self.commit_scheduled_solo_verify_tree_impl(
+                seq_id,
+                keep_nodes,
+                is_contiguous_prefix,
+                emitted_tokens,
+            )
+        }
+    }
     fn abort_scheduled_solo_verify_tree(&mut self, seq_id: SeqId) {
         self.abort_scheduled_solo_verify_tree_impl(seq_id);
         self.abort_scheduled_solo_verify_tree_metal(seq_id);
@@ -6217,6 +6616,17 @@ impl HybridSchedulerBackend for Inner {
     ) -> Result<Vec<Result<()>>> {
         if crate::accelerator::host_has_metal() {
             self.commit_scheduled_multi_lane_verify_tree_metal(commits)
+        } else {
+            self.commit_scheduled_multi_lane_verify_tree_impl(commits)
+        }
+    }
+    fn commit_scheduled_multi_lane_verify_tree_with_continue(
+        &mut self,
+        commits: &[ScheduledMultiLaneTreeCommit<'_>],
+        will_continue: &[bool],
+    ) -> Result<Vec<Result<()>>> {
+        if crate::accelerator::host_has_metal() {
+            self.commit_scheduled_multi_lane_verify_tree_metal_with_continue(commits, will_continue)
         } else {
             self.commit_scheduled_multi_lane_verify_tree_impl(commits)
         }
@@ -6257,6 +6667,7 @@ impl HybridSchedulerBackend for Inner {
         }
         self.media_specs.remove(&seq);
         self.prefill_runs.remove(&seq);
+        self.prefix_states.clear_seq_prefix_breakpoints(seq);
         self.decoder.clear_scheduled_chunk_ple_for(seq);
         if self.active_seq == Some(seq) {
             let _ = self.decoder.take_prefill_ckpt();
@@ -6291,11 +6702,14 @@ impl HybridSchedulerBackend for Inner {
     fn prefill_slice_already_synchronized(&self) -> bool {
         get_last_prefill_slice_synchronized(self)
     }
+    fn on_scheduled_prefill_sync_failed(&mut self, stream: Stream) {
+        self.discard_unverified_device_draft_windows_after_gpu_failure(Some(stream));
+    }
     fn scheduled_prefix_probe_generation(&self) -> u64 {
         self.prefix_states.probe_generation
     }
     fn scheduled_prefix_probe(&self, tokens: &[u32], cache_salt: u64) -> u32 {
-        self.scheduled_prefix_probe_text(tokens, None, cache_salt)
+        self.scheduled_prefix_probe_text(None, tokens, None, cache_salt)
     }
     fn scheduled_prefix_probe_for(&self, seq: SeqId, tokens: &[u32], cache_salt: u64) -> u32 {
         self.scheduled_prefix_probe_with_identity(seq, tokens, None, cache_salt)
@@ -6312,7 +6726,7 @@ impl HybridSchedulerBackend for Inner {
                 .probe_stored_media_ram(tokens, cache_salt, spec)
                 .map_or(0, |depth| depth as u32);
         }
-        self.scheduled_prefix_probe_text(tokens, tokens_identity, cache_salt)
+        self.scheduled_prefix_probe_text(Some(seq), tokens, tokens_identity, cache_salt)
     }
     fn supports_scheduled_cached_media(&self) -> bool {
         self.vision.available() && self.decoder.paged.is_some()
@@ -6665,6 +7079,9 @@ impl HybridSchedulerBackend for Inner {
             .get(&seq)
             .is_some_and(prefix_state::Turn::can_lead_coalesce)
     }
+    fn set_seq_prefix_breakpoints(&mut self, seq: SeqId, prompt_tokens: u32, breakpoints: &[u32]) {
+        self.set_seq_prefix_breakpoints_inner(seq, prompt_tokens, breakpoints);
+    }
     fn extra_prefill_breaks_for(&self, seq: SeqId, _prompt_tokens: u32, computed: u32) -> Vec<u32> {
         self.prefix_states
             .turns
@@ -6858,7 +7275,7 @@ impl HybridSchedulerBackend for Inner {
         record_base_gpu_stream(Stream::default(DeviceType::Gpu));
         crate::transformer::paged_kv_cache_adapter::record_base_gpu_stream_if_default();
         self.activate_paged_seq(seq)?;
-        let skip_before = self.draft_tap_skip_before_row(seq, Some(source.len()));
+        let skip_before = self.draft_tap_skip_before_row_for_range(seq, start, Some(source.len()));
         self.decoder.set_hidden_taps_skip_before_row(skip_before);
         let capture_mode = if self.mtp_tracking(seq) {
             super::decoder::ChunkHiddenCapture::ContiguousWindow
@@ -6988,6 +7405,9 @@ impl HybridSchedulerBackend for Inner {
                         {
                             self.decoder.arm_prefill_ckpt(point.row - s);
                         }
+                        let sub_skip =
+                            self.draft_tap_skip_before_row_for_range(seq, s, Some(source.len()));
+                        self.decoder.set_hidden_taps_skip_before_row(sub_skip);
                         let outcome = self.decoder.begin_resumable_prefill_pass_for_slice(
                             chunk,
                             next,
@@ -7033,21 +7453,54 @@ impl HybridSchedulerBackend for Inner {
                                 .turns
                                 .get(&seq)
                                 .is_some_and(|turn| turn.cold_pass(sub_start, sub_end));
-                            if let (Some(point), Some(ckpt_caches)) = (interior, ckpt_caches)
-                                && self.reach_interior_prefix_point(
-                                    seq,
-                                    point.row,
-                                    cut_ok,
-                                    ckpt_caches,
-                                )
-                            {
-                                // `publish_prefix_point_with_caches` -> `cell_from_caches`
-                                // submits `async_eval` quantization/copy work on Metal
-                                // after `ResumablePrefill`'s blocking `eval`.
-                                post_eval_async_work = true;
-                            }
-                            if self.reach_prefix_point(seq, sub_end, cut_ok) {
-                                post_eval_async_work = true;
+                            if self.should_capture_draft_window(seq) {
+                                let passes = self.decoder.take_hidden_taps();
+                                let mut queued = false;
+                                if let (Some(point), Some(ckpt_caches)) = (interior, ckpt_caches) {
+                                    queued |= self.record_taps_range_to_draft_window(
+                                        seq, &passes, sub_start, point.row,
+                                    );
+                                    if self.reach_interior_prefix_point(
+                                        seq,
+                                        point.row,
+                                        cut_ok,
+                                        ckpt_caches,
+                                    ) {
+                                        post_eval_async_work = true;
+                                    }
+                                    queued |= self.record_taps_range_to_draft_window(
+                                        seq, &passes, point.row, sub_end,
+                                    );
+                                } else {
+                                    queued |= self.record_taps_range_to_draft_window(
+                                        seq, &passes, sub_start, sub_end,
+                                    );
+                                }
+                                self.record_earlier_draft_taps(seq, passes);
+                                if self.reach_prefix_point(seq, sub_end, cut_ok) {
+                                    post_eval_async_work = true;
+                                }
+                                if queued {
+                                    self.flush_live_draft_window_async(seq);
+                                    post_eval_async_work = true;
+                                }
+                            } else {
+                                if let (Some(point), Some(ckpt_caches)) = (interior, ckpt_caches)
+                                    && self.reach_interior_prefix_point(
+                                        seq,
+                                        point.row,
+                                        cut_ok,
+                                        ckpt_caches,
+                                    )
+                                {
+                                    // `publish_prefix_point_with_caches` -> `cell_from_caches`
+                                    // submits `async_eval` quantization/copy work on Metal
+                                    // after `ResumablePrefill`'s blocking `eval`.
+                                    post_eval_async_work = true;
+                                }
+                                if self.reach_prefix_point(seq, sub_end, cut_ok) {
+                                    post_eval_async_work = true;
+                                }
                             }
                             subchunks_in_pass += 1;
                             if sub_end < end {
@@ -7113,6 +7566,14 @@ impl HybridSchedulerBackend for Inner {
                 synchronize_gpu_streams();
             }
             stream.synchronize();
+            self.prefix_states
+                .discard_unverified_device_draft_windows_for_stream(stream);
+            self.prefix_states
+                .discard_unverified_device_draft_windows_for_stream(Stream::default(
+                    crate::accelerator::default_stream_device(),
+                ));
+            self.prefix_states
+                .discard_unverified_device_draft_windows_for_stream(Stream::generation());
         } else if matches!(outcome, Ok(ScheduledPrefillPass::Done(_))) {
             if !crate::accelerator::host_has_metal()
                 && !crate::engine::persistence::compiled_forward_backend_available()
@@ -7179,6 +7640,8 @@ impl HybridSchedulerBackend for Inner {
                                 "qwen4::resumable_prefill::prefill_stream",
                             )
                         {
+                            self.prefix_states
+                                .discard_unverified_device_draft_windows_for_stream(stream);
                             crate::array::clear_cache();
                             return Err(err);
                         }
@@ -7190,6 +7653,8 @@ impl HybridSchedulerBackend for Inner {
                                     "qwen4::resumable_prefill::gen_stream",
                                 )
                         {
+                            self.prefix_states
+                                .discard_unverified_device_draft_windows_for_stream(thread_gen);
                             crate::array::clear_cache();
                             return Err(err);
                         }
@@ -7198,6 +7663,8 @@ impl HybridSchedulerBackend for Inner {
                                 "qwen4::resumable_prefill::default_stream",
                             )
                         {
+                            self.prefix_states
+                                .discard_unverified_device_draft_windows_for_stream(default_gpu);
                             crate::array::clear_cache();
                             return Err(err);
                         }
@@ -7214,6 +7681,8 @@ impl HybridSchedulerBackend for Inner {
                         if let Err(err) = crate::array::memory::synchronize_checked(
                             "qwen4::resumable_prefill::default_stream",
                         ) {
+                            self.prefix_states
+                                .discard_unverified_device_draft_windows_for_stream(default_gpu);
                             crate::array::clear_cache();
                             return Err(err);
                         }
@@ -7338,6 +7807,7 @@ impl HybridSchedulerBackend for Inner {
                 + self.mtp.held_bytes(c)
                 + self.extra_draft_state_bytes()
                 + self.prefill_ckpt_held_bytes()
+                + self.prefix_states.live_draft_windows_bytes()
                 + self.prefix_states.bytes(),
         })
     }
@@ -7435,6 +7905,10 @@ impl HybridSchedulerBackend for Inner {
         u64::from(self.has_scheduled_recurrent(seq)) * super::memory::row_state_bytes(c)
             + self.mtp.owner_held_bytes(c, seq)
             + self.extra_draft_lane_held_bytes(seq)
+            + self.prefix_states.draft_windows.get(&seq).map_or(
+                0,
+                crate::models::qwen3_5::draft_context::DraftContextWindow::nbytes,
+            )
     }
     fn has_scheduled_recurrent(&self, seq: SeqId) -> bool {
         self.active_seq == Some(seq) || self.rows.contains_key(&seq)
@@ -7461,6 +7935,7 @@ impl HybridSchedulerBackend for Inner {
         set_last_prefill_slice_synchronized(self, false);
         self.active_scheduled_seqs.remove(&seq);
         self.prefill_runs.remove(&seq);
+        self.prefix_states.clear_seq_prefix_breakpoints(seq);
         self.decoder.clear_scheduled_chunk_ple_for(seq);
         if self.active_seq == Some(seq) {
             let _ = self.decoder.take_prefill_ckpt();
@@ -7487,6 +7962,7 @@ impl HybridSchedulerBackend for Inner {
                 .is_err()
             {
                 crate::array::synchronize();
+                self.discard_unverified_device_draft_windows_after_gpu_failure(None);
             }
             self.decoder.discard_pending_tree_commit();
         } else if self.decoder.has_pending_tree_commit() {
@@ -7510,6 +7986,7 @@ impl HybridSchedulerBackend for Inner {
                     "live owner's pending Metal tree commit failed during peer cache release; quarantining surviving owners and releasing peer"
                 );
                 crate::array::synchronize();
+                self.discard_unverified_device_draft_windows_after_gpu_failure(None);
                 self.decoder.discard_pending_tree_commit();
                 for owner_seq in owners {
                     if owner_seq != seq {
@@ -7558,6 +8035,7 @@ impl HybridSchedulerBackend for Inner {
         set_last_prefill_slice_synchronized(self, false);
         self.media_specs.remove(&seq);
         self.prefill_runs.remove(&seq);
+        self.prefix_states.clear_seq_prefix_breakpoints(seq);
         self.decoder.clear_scheduled_chunk_ple_for(seq);
         if self.active_seq == Some(seq) {
             let _ = self.decoder.take_prefill_ckpt();
@@ -7580,6 +8058,7 @@ impl HybridSchedulerBackend for Inner {
                 .is_err()
             {
                 crate::array::synchronize();
+                self.discard_unverified_device_draft_windows_after_gpu_failure(None);
             }
             self.decoder.discard_pending_tree_commit();
         } else if self.decoder.has_pending_tree_commit() {
@@ -7602,6 +8081,7 @@ impl HybridSchedulerBackend for Inner {
                     "live owner's pending Metal tree commit failed during peer preemption; quarantining surviving owners and releasing victim"
                 );
                 crate::array::synchronize();
+                self.discard_unverified_device_draft_windows_after_gpu_failure(None);
                 self.decoder.discard_pending_tree_commit();
                 for owner_seq in owners {
                     if owner_seq != seq {
@@ -7639,6 +8119,7 @@ impl HybridSchedulerBackend for Inner {
         set_last_prefill_slice_synchronized(self, false);
         self.media_specs.remove(&seq);
         self.prefill_runs.remove(&seq);
+        self.prefix_states.clear_seq_prefix_breakpoints(seq);
         self.decoder.clear_scheduled_chunk_ple_for(seq);
         self.sync_open_mtp_wave_before_drain(
             "qwen4::mtp::release_recurrent_eval",
@@ -7662,6 +8143,7 @@ impl HybridSchedulerBackend for Inner {
                 .is_err()
             {
                 crate::array::synchronize();
+                self.discard_unverified_device_draft_windows_after_gpu_failure(None);
             }
             self.decoder.discard_pending_tree_commit();
         } else if self.active_seq == Some(seq) && self.decoder.has_pending_tree_commit() {
@@ -7678,6 +8160,7 @@ impl HybridSchedulerBackend for Inner {
                     "live peer's pending Metal tree commit failed during active recurrent release; quarantining surviving peers"
                 );
                 crate::array::synchronize();
+                self.discard_unverified_device_draft_windows_after_gpu_failure(None);
                 self.decoder.discard_pending_tree_commit();
                 for owner_seq in owners {
                     if owner_seq != seq {
@@ -9095,24 +9578,530 @@ fn gather_window_with_cache(
     )
 }
 
+/// Zero-sync device-side snapshot of `seq`'s live 4-bit [`DraftContextWindow`]
+/// at `row` for a published prefix state. Detaches the live window's buffer
+/// (replacing it with a lazy `deep_copy`) and submits the frozen snapshot via
+/// `async_eval_arrays_with_context` with zero GPU-to-host wait; falls back to
+/// checked-sync range-packing only when `win.slots() != slots` or
+/// `begin != win.begin()`.
+///
+/// Returns `(stored_window, submitted_async_gpu)`.
+fn detach_stored_draft_window_at(
+    states: &mut prefix_state::States,
+    seq: SeqId,
+    row: usize,
+    width: u32,
+    slots: u32,
+    fusion_fingerprint: [u8; 32],
+) -> Option<(prefix_state::StoredDraftWindow, bool)> {
+    let row_u32 = u32::try_from(row).ok()?;
+    let win = states.draft_windows.get_mut(&seq)?;
+    if win.width() != width || win.end() != row_u32 || win.end() <= win.begin() {
+        return None;
+    }
+    let begin = win.begin().max(row_u32.saturating_sub(slots));
+    if win.slots() == slots && begin == win.begin() {
+        match win.detach_snapshot() {
+            Ok(frozen) => {
+                let producer_stream =
+                    crate::stream::Stream::default(crate::accelerator::default_stream_device());
+                let mut bufs = Vec::with_capacity(1);
+                frozen.collect_arrays(&mut bufs);
+                if !bufs.is_empty()
+                    && let Err(err) = MxArray::async_eval_arrays_with_context(
+                        &bufs,
+                        "qwen4::detach_stored_draft_window",
+                    )
+                {
+                    tracing::warn!(
+                        target: "mlx_core::qwen4_exp::prefix",
+                        seq,
+                        row,
+                        error = %err,
+                        "failed to submit detached DraftContextWindow snapshot; discarding live window and unverified device snapshots on producer stream"
+                    );
+                    states.draft_windows.remove(&seq);
+                    states.discard_unverified_device_draft_windows_for_stream(producer_stream);
+                    return None;
+                }
+                Some((
+                    prefix_state::StoredDraftWindow::Device {
+                        window: frozen,
+                        captured_at: std::time::Instant::now(),
+                        fusion_fingerprint,
+                        producer_stream,
+                        gpu_verified: false,
+                        expedited: false,
+                    },
+                    true,
+                ))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    row,
+                    error = %err,
+                    "failed to detach DraftContextWindow snapshot for prefix checkpoint; continuing without draft window"
+                );
+                None
+            }
+        }
+    } else {
+        if let Err(err) = crate::array::memory::synchronize_checked(
+            "qwen4::detach_stored_draft_window_range::sync",
+        ) {
+            tracing::warn!(
+                target: "mlx_core::qwen4_exp::prefix",
+                seq,
+                row,
+                error = %err,
+                "GPU sync failed before packing DraftContextWindow range for prefix checkpoint; continuing without draft window"
+            );
+            states.discard_unverified_device_draft_windows_for_stream(
+                crate::stream::Stream::default(crate::accelerator::default_stream_device()),
+            );
+            return None;
+        }
+        match prefix_state::PackedDraftWindow::from_window_range(
+            win,
+            begin,
+            row_u32,
+            slots,
+            fusion_fingerprint,
+        ) {
+            Ok(Some(packed)) => Some((
+                prefix_state::StoredDraftWindow::Host(Arc::new(packed)),
+                false,
+            )),
+            Ok(None) => None,
+            Err(err) => {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    row,
+                    error = %err,
+                    "failed to snapshot DraftContextWindow range for prefix checkpoint; continuing without draft window"
+                );
+                None
+            }
+        }
+    }
+}
+
 impl Inner {
+    /// Cached 32-byte content-bound fusion fingerprint for the currently
+    /// attached DFlash2 draft model (`None` when no draft is attached or
+    /// computation fails). Automatically invalidates and recomputes if
+    /// `self.draft` was swapped or cleared via `set_draft`.
+    pub(super) fn current_draft_fusion_fingerprint(&mut self) -> Option<[u8; 32]> {
+        let model = self.draft.as_ref().map(|slot| Arc::clone(&slot.model));
+        self.prefix_states
+            .draft_fusion_fingerprint_for(model.as_ref())
+    }
+
+    /// Valid 4-bit [`DraftContextWindow`] geometry `(width, slots)` for the
+    /// attached DFlash2 draft model, or `None` when no compatible draft is loaded.
+    fn draft_window_geometry(&self) -> Option<(u32, u32)> {
+        let slot = self.draft.as_ref()?;
+        let width = slot.model.config.context_width();
+        let slots = slot.model.config.sliding_window as u32;
+        if width > 0
+            && width.is_multiple_of(crate::models::qwen3_5::draft_context::DRAFT_CONTEXT_GROUP)
+            && slots > 0
+        {
+            Some((width, slots))
+        } else {
+            None
+        }
+    }
+
+    fn expected_draft_window_bytes(&self, is_media: bool) -> u64 {
+        if is_media {
+            return 0;
+        }
+        self.draft_window_geometry().map_or(0, |(width, slots)| {
+            crate::models::qwen3_5::draft_context::DraftContextWindow::bytes(width, slots)
+        })
+    }
+
+    /// Whether `seq` is an active publishable text drafting turn whose prefill
+    /// taps should be captured into `prefix_states.draft_windows[seq]`.
+    fn should_capture_draft_window(&self, seq: SeqId) -> bool {
+        self.draft_window_geometry().is_some()
+            && self
+                .draft
+                .as_ref()
+                .is_some_and(|slot| slot.is_drafting(seq))
+            && self
+                .prefix_states
+                .turns
+                .get(&seq)
+                .is_some_and(|turn| turn.publish && !turn.is_media)
+    }
+
     /// Cutoff row below which prompt prefill can safely skip capturing DFlash2
-    /// hidden taps (`prompt_len - (sliding_window - 1)`), since `follow_history`
-    /// only consumes the final `sliding_window - 1` rows of prompt context.
-    fn draft_tap_skip_before_row(
+    /// hidden taps: the earliest `target - (sliding_window - 1)` across
+    /// `prompt_len` and every remaining publish point (`turn.points[cursor..]`)
+    /// strictly past `from` so prefix checkpoints and breakpoints capture full
+    /// DFlash2 context while unneeded intermediate chunks skip tapping.
+    fn draft_tap_skip_before_row_for_range(
         &self,
         seq: SeqId,
+        from: usize,
         fallback_prompt_len: Option<usize>,
     ) -> Option<usize> {
         let slot = self.draft.as_ref()?;
         let ring = slot.model.config.sliding_window.saturating_sub(1);
-        let prompt_len = fallback_prompt_len.or_else(|| {
-            self.prefix_states
-                .turns
-                .get(&seq)
-                .map(|turn| turn.prompt_len)
-        })?;
-        Some(prompt_len.saturating_sub(ring))
+        let turn = self.prefix_states.turns.get(&seq);
+        let prompt_len = fallback_prompt_len.or_else(|| turn.map(|t| t.prompt_len))?;
+        let mut cutoff = prompt_len.saturating_sub(ring);
+        if self.draft_window_geometry().is_some()
+            && let Some(turn) = turn
+            && turn.publish
+            && !turn.is_media
+        {
+            for point in turn.points.get(turn.cursor..).unwrap_or(&[]) {
+                if point.row > from {
+                    cutoff = cutoff.min(point.row.saturating_sub(ring));
+                }
+            }
+        }
+        Some(cutoff)
+    }
+
+    /// Fuse target hidden taps covering `[from, to)` and append them into
+    /// `seq`'s live 4-bit [`DraftContextWindow`] (best-effort; never fails
+    /// prefill). Returns `true` if lazy GPU work was queued onto the window.
+    fn record_taps_range_to_draft_window(
+        &mut self,
+        seq: SeqId,
+        passes: &[super::decoder::TappedRows],
+        from: usize,
+        to: usize,
+    ) -> bool {
+        if passes.is_empty() || to <= from {
+            return false;
+        }
+        let Some((width, slots)) = self.draft_window_geometry() else {
+            return false;
+        };
+        if self.current_draft_fusion_fingerprint().is_none() {
+            return false;
+        }
+        let Some(draft_model) = self.draft.as_ref().map(|slot| Arc::clone(&slot.model)) else {
+            return false;
+        };
+        let Some(last_pass) = passes.last() else {
+            return false;
+        };
+        let Ok(last_rows) = last_pass.rows() else {
+            return false;
+        };
+        // Walk backward to locate the contiguous suffix covered by `passes`
+        // (tolerates skipped earlier chunks without failing `tapped_rows`).
+        let mut covered_start = last_pass.first;
+        let covered_end = last_pass.first.saturating_add(last_rows);
+        for pass in passes.iter().rev().skip(1) {
+            let Ok(rows) = pass.rows() else {
+                break;
+            };
+            if pass.first.saturating_add(rows) == covered_start {
+                covered_start = pass.first;
+            } else {
+                break;
+            }
+        }
+        let mut lo = from.max(covered_start);
+        let hi = to.min(covered_end);
+        if hi <= lo {
+            return false;
+        }
+        if hi - lo > slots as usize {
+            lo = hi - slots as usize;
+        }
+        if let Some(win) = self.prefix_states.draft_windows.get(&seq) {
+            let win_end = win.end() as usize;
+            if win_end >= hi {
+                return false;
+            }
+            if win_end > lo {
+                lo = win_end;
+            }
+        }
+        let tapped = match super::decoder::tapped_rows(passes, lo, hi) {
+            Ok(tapped) => tapped,
+            Err(err) => {
+                tracing::debug!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    lo,
+                    hi,
+                    error = %err,
+                    "skipping draft context window tap slice"
+                );
+                return false;
+            }
+        };
+        let fused = match draft_model.fuse_context(&tapped) {
+            Ok(fused) => fused,
+            Err(err) => {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    lo,
+                    hi,
+                    error = %err,
+                    "DFlash2 fuse_context failed while capturing DraftContextWindow; skipping"
+                );
+                return false;
+            }
+        };
+        let Ok(lo_u32) = u32::try_from(lo) else {
+            return false;
+        };
+        let win = match self.prefix_states.draft_windows.entry(seq) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                match crate::models::qwen3_5::draft_context::DraftContextWindow::new(width, slots) {
+                    Ok(window) => entry.insert(window),
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "mlx_core::qwen4_exp::prefix",
+                            seq,
+                            error = %err,
+                            "failed to allocate DraftContextWindow; skipping"
+                        );
+                        return false;
+                    }
+                }
+            }
+        };
+        if win.end() != lo_u32 {
+            win.restart(lo_u32);
+        }
+        if let Err(err) = win.store_rows(&fused, lo_u32) {
+            tracing::warn!(
+                target: "mlx_core::qwen4_exp::prefix",
+                seq,
+                lo = lo_u32,
+                hi,
+                error = %err,
+                "DraftContextWindow::store_rows failed; resetting live draft window"
+            );
+            self.prefix_states.draft_windows.remove(&seq);
+            return false;
+        }
+        true
+    }
+
+    fn flush_live_draft_window_async(&mut self, seq: SeqId) {
+        let submit_err = self.prefix_states.draft_windows.get(&seq).and_then(|win| {
+            let mut bufs = Vec::with_capacity(1);
+            win.collect_arrays(&mut bufs);
+            if bufs.is_empty() {
+                None
+            } else {
+                MxArray::async_eval_arrays_with_context(&bufs, "qwen4::flush_live_draft_window")
+                    .err()
+            }
+        });
+        if let Some(err) = submit_err {
+            tracing::warn!(
+                target: "mlx_core::qwen4_exp::prefix",
+                seq,
+                error = %err,
+                "live DraftContextWindow async_eval failed; discarding live window and unverified device snapshots"
+            );
+            self.prefix_states.draft_windows.remove(&seq);
+            self.discard_unverified_device_draft_windows_after_gpu_failure(None);
+        }
+    }
+
+    /// Best-effort restoration of a persisted 4-bit [`StoredDraftWindow`] on a
+    /// warm prefix hit (`ram_state` or `ssd_state`):
+    /// 1. Seeds `self.prefix_states.draft_windows[seq]` so subsequent checkpoints
+    ///    on this turn extend the ring seamlessly across multi-turn prefixes
+    ///    (zero host round-trip when restoring from a [`StoredDraftWindow::Device`]).
+    /// 2. Stages the `Arc<PackedDraftWindow>` in `restored_draft_windows[seq]`
+    ///    for DFlash2 lane initialization (`begin_draft_turn` / `draft_stepper`),
+    ///    lazily packing a `Device` entry into `Host` in place.
+    /// 3. Under `test-hooks` / unit tests, if a draft lane already exists for
+    ///    `seq`, eagerly rehydrates its `DFlash2ContextCache`.
+    fn restore_draft_window_for_hit(
+        &mut self,
+        seq: SeqId,
+        hit_id: EntryId,
+        cached: usize,
+        lineage: &[u32],
+    ) {
+        self.prefix_states.clear_seq_draft_window(seq);
+        let Some((width, slots)) = self.draft_window_geometry() else {
+            return;
+        };
+        let Some(current_fp) = self.current_draft_fusion_fingerprint() else {
+            return;
+        };
+        let Some(draft_model) = self.draft.as_ref().map(|slot| Arc::clone(&slot.model)) else {
+            return;
+        };
+        let mut fingerprint_mismatch = false;
+        let mut device_window_state: Option<(bool, Stream)> = None;
+        match self.prefix_states.entry_stored_draft_window(hit_id) {
+            Some(stored) => {
+                if stored.fusion_fingerprint() != &current_fp {
+                    tracing::warn!(
+                        target: "mlx_core::qwen4_exp::prefix",
+                        seq,
+                        cached,
+                        "discarding stored DFlash2 draft window due to fusion_fingerprint mismatch; preserving target prefix hit"
+                    );
+                    fingerprint_mismatch = true;
+                } else if !stored.matches_draft(&draft_model.config)
+                    || stored.width() != width
+                    || stored.end() as usize != cached
+                {
+                    return;
+                } else if let prefix_state::StoredDraftWindow::Device {
+                    gpu_verified,
+                    producer_stream,
+                    ..
+                } = stored
+                {
+                    device_window_state = Some((*gpu_verified, *producer_stream));
+                }
+            }
+            None => return,
+        }
+        if fingerprint_mismatch {
+            self.prefix_states.remove_entry_draft_window(hit_id);
+            self.telemetry.sync(&self.prefix_states);
+            return;
+        }
+        if let Some((gpu_verified, producer_stream)) = device_window_state {
+            if self.decoder.has_pending_tree_commit()
+                && let Err(err) = self.confirm_pending_tree_commit_for_peer(
+                    None,
+                    "qwen4::restore_draft_window::confirm_pending_tree_commit",
+                )
+            {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    cached,
+                    error = %err,
+                    "pending target tree commit failed before draft window GPU restore; skipping draft window restore"
+                );
+                if !gpu_verified {
+                    self.prefix_states
+                        .discard_unverified_device_draft_windows_for_stream(producer_stream);
+                }
+                self.telemetry.sync(&self.prefix_states);
+                return;
+            }
+            if !gpu_verified
+                && !self
+                    .prefix_states
+                    .verify_device_draft_windows_gpu(&[hit_id])
+            {
+                self.telemetry.sync(&self.prefix_states);
+                return;
+            }
+        }
+        let live_from_device = match self.prefix_states.entry_stored_draft_window(hit_id) {
+            Some(prefix_state::StoredDraftWindow::Device { window, .. }) => {
+                let res = if window.slots() == slots {
+                    window.snapshot()
+                } else {
+                    window.repack_into_slots(slots)
+                };
+                Some(res)
+            }
+            Some(prefix_state::StoredDraftWindow::Host(_)) => None,
+            None => return,
+        };
+        let live_win_opt = match live_from_device {
+            Some(Ok(win)) => Some(win),
+            Some(Err(err)) => {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    cached,
+                    error = %err,
+                    "failed to snapshot device DraftContextWindow on warm prefix hit; falling back to cold draft context"
+                );
+                return;
+            }
+            None => None,
+        };
+        let Some(packed) = self.prefix_states.pack_entry_draft_window(hit_id) else {
+            return;
+        };
+        if !packed.matches_draft_with_fingerprint(&draft_model.config, &current_fp)
+            || packed.width() != width
+            || packed.end() as usize != cached
+        {
+            if packed.fusion_fingerprint() != &current_fp {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::prefix",
+                    seq,
+                    cached,
+                    "discarding packed DFlash2 draft window due to fusion_fingerprint mismatch; preserving target prefix hit"
+                );
+                self.prefix_states.remove_entry_draft_window(hit_id);
+                self.telemetry.sync(&self.prefix_states);
+            }
+            return;
+        }
+        let live_win = match live_win_opt {
+            Some(win) => win,
+            None => match packed.to_window_with_slots(slots) {
+                Ok(win) => win,
+                Err(err) => {
+                    tracing::warn!(
+                        target: "mlx_core::qwen4_exp::prefix",
+                        seq,
+                        cached,
+                        error = %err,
+                        "failed to upload restored PackedDraftWindow into live DraftContextWindow; falling back to cold draft context"
+                    );
+                    return;
+                }
+            },
+        };
+        self.prefix_states.draft_windows.insert(seq, live_win);
+        self.prefix_states
+            .set_restored_draft_window(seq, Arc::clone(&packed));
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(ctx) = self.draft_lane_context_mut(seq) {
+            let fresh = crate::models::qwen3_5::dflash2::DFlash2ContextCache::new_with_guard_slots(
+                &draft_model.config,
+                crate::models::qwen3_5::dflash2::DRAFT_RING_GUARD_SLOTS,
+            );
+            let ring = std::mem::replace(ctx, fresh);
+            match prefix_state::restore_dflash2_context_from_packed(
+                ring,
+                &draft_model,
+                &packed,
+                lineage,
+            ) {
+                Ok(restored) => {
+                    *ctx = restored;
+                    let _ = self.prefix_states.take_restored_draft_window(seq);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "mlx_core::qwen4_exp::prefix",
+                        seq,
+                        cached,
+                        error = %err,
+                        "failed to eagerly rehydrate DFlash2ContextCache from restored draft window"
+                    );
+                }
+            }
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = lineage;
     }
 
     /// Splash `Engine::stop` ends a lane at its pass boundary; see

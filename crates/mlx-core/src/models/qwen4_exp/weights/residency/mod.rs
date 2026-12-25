@@ -733,6 +733,7 @@ impl Store {
             admit(banks)?;
         }
         if self.prepare_banks(names, admit)? && admit(super::super::memory::WORKING_BYTES).is_ok() {
+            self.prebuild_qsa_triple_banks()?;
             self.try_pin_safe_embed_tokens(admit)?;
             return Ok(());
         }
@@ -767,7 +768,8 @@ impl Store {
                 "Qwen4 partial residency lost first-request headroom during load",
             ));
         }
-        admit(super::super::memory::WORKING_BYTES)
+        admit(super::super::memory::WORKING_BYTES)?;
+        self.prebuild_qsa_triple_banks()
     }
 
     /// Best-effort GPU/unified-RAM residency for SafeTensors
@@ -1032,14 +1034,17 @@ impl Store {
                 )));
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        if self.gguf
+        let use_gguf_parallel = self.gguf
             && self.gguf_source.is_some()
-            && super::super::cuda_qwen4_fast_enabled()
-            && crate::accelerator::cuda_ops_available()
             && crate::utils::gguf_gpu::gpu_repack_available()
-        {
-            return self.prepare_banks_cuda_gguf(names, admit);
+            && if cfg!(target_os = "macos") {
+                crate::accelerator::metal_ops_available()
+                    && !crate::accelerator::cuda_ops_available()
+            } else {
+                super::super::cuda_qwen4_fast_enabled() && crate::accelerator::cuda_ops_available()
+            };
+        if use_gguf_parallel {
+            return self.prepare_banks_gguf_parallel(names, admit);
         }
         #[cfg(not(target_os = "macos"))]
         if !self.gguf
@@ -1048,6 +1053,14 @@ impl Store {
         {
             return self.prepare_banks_cuda_fallback(names, admit);
         }
+        self.prepare_banks_serial_fallback(names, admit)
+    }
+
+    fn prepare_banks_serial_fallback(
+        &mut self,
+        names: Vec<String>,
+        admit: &mut impl FnMut(u64) -> Result<()>,
+    ) -> Result<bool> {
         for name in names {
             let d = self.descriptor(&name)?.clone();
             // Both imported chunks and the concatenated bank coexist until
@@ -1208,15 +1221,30 @@ impl Store {
         Ok(())
     }
 
-    /// CUDA GGUF fast path for `prepare_banks`: streams all eligible fixed
-    /// projections (`Q8_0` -> `Q8_0Bias`, `Q5_1`, `Q4_K`/`Q5_K`/`Q6_K`, plus
-    /// dense `F32`/`BF16`/`F16`) in ascending `(shard, offset)` file order
-    /// through ONE 8-thread `gguf_read::Reader` and ONE reusable 4-slot 64 MiB
-    /// staging ring straight into CUDA device memory (`device == 0`), avoiding
-    /// random seeks, CPU Q8_0 unpack, per-tensor `cudaMallocHost`, and ~1,570
-    /// serial `ensure_cuda_device()` WDDM sync stalls.
-    #[cfg(not(target_os = "macos"))]
-    fn prepare_banks_cuda_gguf(
+    fn prepare_banks_gguf_fallback(
+        &mut self,
+        names: Vec<String>,
+        admit: &mut impl FnMut(u64) -> Result<()>,
+    ) -> Result<bool> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.prepare_banks_cuda_fallback(names, admit)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.prepare_banks_serial_fallback(names, admit)
+        }
+    }
+
+    /// Parallel GGUF fast path for `prepare_banks` on macOS Metal and CUDA:
+    /// streams all eligible fixed projections (`Q8_0` -> `Tiled64` or
+    /// `Q8_0Bias`, `Q6_K` -> `q6k@t64` or row-major, `Q5_1`, `Q4_K`/`Q5_K`/
+    /// K-quants, `NVFP4`/`MXFP4`, quantized BF16 dequant targets, plus dense
+    /// `F32`/`BF16`/`F16`) in ascending `(shard, offset)` file order through
+    /// ONE 8-thread `gguf_read::Reader` and ONE reusable 64 MiB staging ring
+    /// straight into batched GPU band repacks, avoiding random seeks, CPU Q8_0
+    /// unpack, and hundreds of serial single-tensor `eval` sync stalls.
+    fn prepare_banks_gguf_parallel(
         &mut self,
         names: Vec<String>,
         admit: &mut impl FnMut(u64) -> Result<()>,
@@ -1227,19 +1255,24 @@ impl Store {
             gpu_repack_band, gpu_repack_supports_kind,
         };
         use crate::utils::gguf_read::{
-            PageCacheMode, READ_THREADS, Reader, open_file, set_nocache,
+            ALIGN, PageCacheMode, READ_THREADS, Reader, open_file, set_nocache,
         };
 
         const FIXED_SLOT_BYTES: usize = 64 << 20;
+        #[cfg(target_os = "macos")]
+        const FIXED_CHUNK_BYTES: usize = 4 << 20;
+        #[cfg(not(target_os = "macos"))]
         const FIXED_CHUNK_BYTES: usize = 8 << 20;
         const FIXED_RING_SLOTS: usize = 4;
+        const FIXED_RING_SLOTS_FALLBACK: usize = 2;
         const FIXED_MAX_GAP_BYTES: u64 = 256 << 10;
+        let max_band_bytes = (FIXED_SLOT_BYTES as u64).saturating_sub(ALIGN);
 
         let Some(source) = self.gguf_source.clone() else {
-            return self.prepare_banks_cuda_fallback(names, admit);
+            return self.prepare_banks_gguf_fallback(names, admit);
         };
         let Some(first_shard_path) = source.shards.first().map(|s| s.path.clone()) else {
-            return self.prepare_banks_cuda_fallback(names, admit);
+            return self.prepare_banks_gguf_fallback(names, admit);
         };
         let shard_map: HashMap<&Path, (u64, u64)> = source
             .shards
@@ -1247,7 +1280,7 @@ impl Store {
             .map(|s| (s.path.as_path(), (s.base, s.len)))
             .collect();
 
-        let mut fast_items: Vec<FixedCudaItem> = Vec::with_capacity(names.len());
+        let mut fast_items: Vec<FixedGgufItem> = Vec::with_capacity(names.len());
         let mut fallback_names: Vec<String> = Vec::new();
 
         for name in names {
@@ -1273,32 +1306,42 @@ impl Store {
             let bank_bytes = d.bank_bytes(&name)?;
             let cache_bf16 = self.is_fixed_projection_or_inline_mtp(&name, &d)
                 && d.dense_projection_cache_bytes(&name)? != 0;
-            if ((is_hc_inject_weight(&name) || is_ssm_beta_alpha_bf16_candidate(&name, &d))
-                && d.is_gguf_quantized())
-                || promotes_conv_to_f32(&name, &d.encoding)
-            {
-                fallback_names.push(name);
-                continue;
-            }
+            let dequant_bf16 = (is_hc_inject_weight(&name)
+                || is_ssm_beta_alpha_bf16_candidate(&name, &d))
+                && d.is_gguf_quantized();
+            let promote_f32 = promotes_conv_to_f32(&name, &d.encoding);
+            let q6k_t64 = !dequant_bf16 && is_q6k_t64_repack_candidate(&name, &d);
+            let tiled64_q8 = !dequant_bf16
+                && self.is_fixed_projection_or_inline_mtp(&name, &d)
+                && is_tiled64_repack_candidate(&name, &d);
 
-            let route = match d.encoding {
-                Encoding::Gguf(ty) if !cache_bf16 => {
-                    let gpu_kind = match ty {
-                        GgufTensorType::Q8_0 => Some(GpuRepackKind::Q8_0Bias),
-                        GgufTensorType::Q5_1 => Some(GpuRepackKind::Q5_1),
-                        GgufTensorType::NVFP4 => Some(GpuRepackKind::Nvfp4),
-                        _ if ty.k_quant_format().is_some() => gpu_kind_for(ty),
-                        _ => None,
+            let (route, row_align) = match d.encoding {
+                Encoding::Gguf(ty) if !cache_bf16 && !promote_f32 => {
+                    let (gpu_kind, layout, align) = if q6k_t64 {
+                        (Some(GpuRepackKind::Q6K), OutLayout::Tiled64, 64usize)
+                    } else if tiled64_q8 {
+                        (Some(GpuRepackKind::Q8_0), OutLayout::RowMajor, 1usize)
+                    } else {
+                        let kind = match ty {
+                            GgufTensorType::Q8_0 => Some(GpuRepackKind::Q8_0Bias),
+                            GgufTensorType::Q5_1 => Some(GpuRepackKind::Q5_1),
+                            GgufTensorType::MXFP4 => Some(GpuRepackKind::Mxfp4),
+                            GgufTensorType::NVFP4 => Some(GpuRepackKind::Nvfp4),
+                            _ if ty.k_quant_format().is_some() => gpu_kind_for(ty),
+                            _ => None,
+                        };
+                        (kind, OutLayout::RowMajor, 1usize)
                     };
                     if let Some(kind) = gpu_kind
                         && gpu_repack_supports_kind(kind)
                         && width > 0
                         && width.is_multiple_of(ty.block_size())
                         && rows > 0
+                        && rows.is_multiple_of(align)
                         && u32::try_from(width).is_ok()
                         && u32::try_from(rows).is_ok()
                         && row_bytes > 0
-                        && row_bytes <= FIXED_SLOT_BYTES as u64
+                        && row_bytes.saturating_mul(align as u64) <= max_band_bytes
                     {
                         let rule = band_offset_rule(kind) as u64;
                         let info_size = GgufTensorInfo {
@@ -1314,65 +1357,104 @@ impl Store {
                             && row_bytes.is_multiple_of(rule)
                             && info_size == Some(d.bytes)
                         {
-                            Some(FixedCudaRoute::GpuRepack { ty, kind })
+                            (
+                                Some(FixedGgufRoute::GpuRepack {
+                                    ty,
+                                    kind,
+                                    layout,
+                                    tiled64_q8,
+                                    dequant_bf16,
+                                }),
+                                align,
+                            )
                         } else {
-                            None
+                            (None, 1)
                         }
-                    } else if cfg!(target_endian = "little") {
+                    } else if !dequant_bf16 && cfg!(target_endian = "little") {
                         let dense_dtype = match ty {
                             GgufTensorType::F32 => Some(DType::Float32),
                             GgufTensorType::F16 => Some(DType::Float16),
                             GgufTensorType::BF16 => Some(DType::BFloat16),
                             _ => None,
                         };
-                        dense_dtype.and_then(|dtype| {
+                        let r = dense_dtype.and_then(|dtype| {
                             let elem = dtype.byte_size() as u64;
                             if d.bytes > 0
                                 && row_bytes == (width as u64).saturating_mul(elem)
-                                && row_bytes <= FIXED_SLOT_BYTES as u64
+                                && row_bytes <= max_band_bytes
                                 && d.offset.is_multiple_of(elem)
                                 && d.bytes == row_bytes.saturating_mul(rows as u64)
                             {
-                                Some(FixedCudaRoute::DenseCopy {
+                                Some(FixedGgufRoute::DenseCopy {
                                     dtype,
                                     cache_bf16: false,
+                                    promote_f32: false,
                                 })
                             } else {
                                 None
                             }
-                        })
+                        });
+                        (r, 1)
                     } else {
-                        None
+                        (None, 1)
                     }
                 }
                 Encoding::Gguf(GgufTensorType::F32)
                     if cache_bf16 && cfg!(target_endian = "little") =>
                 {
                     let elem = DType::Float32.byte_size() as u64;
-                    if d.bytes > 0
+                    let r = if d.bytes > 0
                         && row_bytes == (width as u64).saturating_mul(elem)
-                        && row_bytes <= FIXED_SLOT_BYTES as u64
+                        && row_bytes <= max_band_bytes
                         && d.offset.is_multiple_of(elem)
                         && d.bytes == row_bytes.saturating_mul(rows as u64)
                     {
-                        Some(FixedCudaRoute::DenseCopy {
+                        Some(FixedGgufRoute::DenseCopy {
                             dtype: DType::Float32,
                             cache_bf16: true,
+                            promote_f32: false,
                         })
                     } else {
                         None
-                    }
+                    };
+                    (r, 1)
                 }
-                _ => None,
+                Encoding::Gguf(ty @ (GgufTensorType::F16 | GgufTensorType::BF16))
+                    if promote_f32 && cfg!(target_endian = "little") =>
+                {
+                    let dtype = if ty == GgufTensorType::F16 {
+                        DType::Float16
+                    } else {
+                        DType::BFloat16
+                    };
+                    let elem = dtype.byte_size() as u64;
+                    let r = if d.bytes > 0
+                        && row_bytes == (width as u64).saturating_mul(elem)
+                        && row_bytes <= max_band_bytes
+                        && d.offset.is_multiple_of(elem)
+                        && d.bytes == row_bytes.saturating_mul(rows as u64)
+                    {
+                        Some(FixedGgufRoute::DenseCopy {
+                            dtype,
+                            cache_bf16: false,
+                            promote_f32: true,
+                        })
+                    } else {
+                        None
+                    };
+                    (r, 1)
+                }
+                _ => (None, 1),
             };
 
             if let Some(route) = route {
-                fast_items.push(FixedCudaItem {
+                fast_items.push(FixedGgufItem {
                     name,
                     logical_offset,
                     rows,
                     width,
                     row_bytes,
+                    row_align,
                     total_bytes: d.bytes,
                     bank_bytes,
                     route,
@@ -1392,7 +1474,8 @@ impl Store {
                 FIXED_SLOT_BYTES,
                 FIXED_MAX_GAP_BYTES,
             )?;
-            if !windows.is_empty() {
+            let slot_len = windows.iter().map(|w| w.len).max().unwrap_or(0);
+            if !windows.is_empty() && slot_len > 0 {
                 let mut bands_total = vec![0usize; fast_items.len()];
                 for window in &windows {
                     for band in &window.bands {
@@ -1421,21 +1504,37 @@ impl Store {
                     }
                 }
                 let file_refs: Vec<&File> = files.iter().collect();
-                let slot_len = windows.iter().map(|w| w.len).max().unwrap_or(0);
-                let ring_slots = FIXED_RING_SLOTS.min(windows.len());
+                let mut ring_slots = FIXED_RING_SLOTS.min(windows.len());
+                if ring_slots > FIXED_RING_SLOTS_FALLBACK {
+                    let ring_bytes =
+                        (ring_slots as u64).saturating_mul((slot_len as u64).saturating_add(ALIGN));
+                    if admit(ring_bytes.saturating_add(super::super::memory::WORKING_BYTES))
+                        .is_err()
+                    {
+                        ring_slots = FIXED_RING_SLOTS_FALLBACK.min(windows.len());
+                    }
+                }
                 // Keep staging owners alive outside `std::thread::scope` so
                 // reader threads always join before staging memory drops.
                 let mut _staging_owners = Vec::with_capacity(ring_slots);
                 let mut staging = Vec::with_capacity(ring_slots);
                 for _ in 0..ring_slots {
-                    let (owner, array, ptr) = cuda_staging_buffer(slot_len)?;
+                    let (owner, array, ptr) = fixed_staging_buffer(slot_len)?;
                     _staging_owners.push(owner);
                     staging.push((array, ptr));
                 }
                 let read_at = DirectGgufReader::new(&source, &file_refs)?;
                 let cuda_budget = CudaDeviceBudget::for_current_device();
-                let mut states: Vec<Option<FixedCudaState>> =
+                let mut states: Vec<Option<FixedGgufState>> =
                     (0..fast_items.len()).map(|_| None).collect();
+                let mut staged_banks: Vec<(String, Weight, u64)> =
+                    Vec::with_capacity(fast_items.len());
+                let physical_bytes = self.plan.physical_bytes;
+
+                struct InFlightFixedSlot {
+                    pending_gpu: Vec<MxArray>,
+                    pending_install: Vec<usize>,
+                }
 
                 let admitted = std::thread::scope(|scope| -> Result<bool> {
                     let reader = Reader::start(
@@ -1446,17 +1545,23 @@ impl Store {
                         FIXED_CHUNK_BYTES,
                     );
                     let n = windows.len();
+                    let use_async_ring =
+                        crate::accelerator::supports_async_overlap() && ring_slots >= 2;
+                    let gpu_depth = usize::from(use_async_ring);
+                    let mut in_flight: Vec<Option<InFlightFixedSlot>> =
+                        (0..ring_slots).map(|_| None).collect();
                     for w in 0..ring_slots.min(n) {
                         let (_, ptr) = &staging[w % ring_slots];
                         reader.submit(w as u64, *ptr, windows[w].len, windows[w].file_off);
                     }
-                    let mut pending_gpu: Vec<MxArray> = Vec::new();
-                    let mut pending_install: Vec<usize> = Vec::new();
 
                     let run_result: Result<bool> = (|| {
                         for w in 0..n {
                             reader.wait(w as u64).map_err(err)?;
-                            let (staging_arr, _) = &staging[w % ring_slots];
+                            let slot = w % ring_slots;
+                            let (staging_arr, _) = &staging[slot];
+                            let mut pending_gpu: Vec<MxArray> = Vec::new();
+                            let mut pending_install: Vec<usize> = Vec::new();
                             for band in &windows[w].bands {
                                 let idx = band.tensor;
                                 let item = &fast_items[idx];
@@ -1470,7 +1575,9 @@ impl Store {
                                         return Ok(false);
                                     }
                                     match item.route {
-                                        FixedCudaRoute::GpuRepack { ty, kind } => {
+                                        FixedGgufRoute::GpuRepack {
+                                            ty, kind, layout, ..
+                                        } => {
                                             let info = GgufTensorInfo {
                                                 name: item.name.clone(),
                                                 n_dims: 2,
@@ -1482,23 +1589,31 @@ impl Store {
                                                 RepackDst::alloc_gpu_for_kind_with_budget(
                                                     &info,
                                                     kind,
-                                                    OutLayout::RowMajor,
+                                                    layout,
                                                     &cuda_budget,
                                                 )?;
-                                            states[idx] = Some(FixedCudaState::GpuRepack { dst });
+                                            states[idx] = Some(FixedGgufState::GpuRepack { dst });
                                         }
-                                        FixedCudaRoute::DenseCopy { .. } => {
+                                        FixedGgufRoute::DenseCopy { .. } => {
                                             if bands_total[idx] > 1 {
-                                                states[idx] = Some(FixedCudaState::DenseMulti {
+                                                states[idx] = Some(FixedGgufState::DenseMulti {
                                                     chunks: Vec::with_capacity(bands_total[idx]),
                                                 });
                                             }
                                         }
                                     }
                                 }
+                                bands_left[idx] -= 1;
+                                let is_last_band = bands_left[idx] == 0;
                                 match item.route {
-                                    FixedCudaRoute::GpuRepack { kind, .. } => {
-                                        let Some(FixedCudaState::GpuRepack { dst }) =
+                                    FixedGgufRoute::GpuRepack {
+                                        ty,
+                                        kind,
+                                        layout,
+                                        tiled64_q8,
+                                        dequant_bf16,
+                                    } => {
+                                        let Some(FixedGgufState::GpuRepack { dst }) =
                                             states[idx].take()
                                         else {
                                             return Err(err(format!(
@@ -1510,33 +1625,110 @@ impl Store {
                                             staging_arr,
                                             band.src_off as u64,
                                             kind,
-                                            OutLayout::RowMajor,
+                                            layout,
                                             item.width as u32,
                                             band.row0 as u32,
                                             band.rows as u32,
                                             dst,
                                         )?;
-                                        pending_gpu.push(next_dst.weight.clone());
-                                        if let Some(s) = &next_dst.scales {
-                                            pending_gpu.push(s.clone());
+                                        if !is_last_band {
+                                            pending_gpu.push(next_dst.weight.clone());
+                                            if let Some(s) = &next_dst.scales {
+                                                pending_gpu.push(s.clone());
+                                            }
+                                            if let Some(b) = &next_dst.biases {
+                                                pending_gpu.push(b.clone());
+                                            }
+                                            states[idx] =
+                                                Some(FixedGgufState::GpuRepack { dst: next_dst });
+                                        } else if tiled64_q8 {
+                                            let mut next_dst = next_dst;
+                                            let scales =
+                                                next_dst.scales.take().ok_or_else(|| {
+                                                    err(format!(
+                                                        "Qwen4 fixed bank '{}' missing scales for Tiled64 repack",
+                                                        item.name
+                                                    ))
+                                                })?;
+                                            let bank = if let Some((plane0, meta)) =
+                                                crate::kernels::qwen4::metal::repack_q8_to_tiled64(
+                                                    &next_dst.weight,
+                                                    &scales,
+                                                )? {
+                                                let bank = Weight::from_tiled64(plane0, meta)?;
+                                                if let Some(t64) = bank.tiled64_q8()? {
+                                                    pending_gpu.push(t64.plane0.clone());
+                                                    pending_gpu.push(t64.meta.clone());
+                                                    pending_gpu.push(bank.values.clone());
+                                                }
+                                                bank
+                                            } else {
+                                                let biases = scales.mul_scalar(-128.0)?;
+                                                pending_gpu.push(next_dst.weight.clone());
+                                                pending_gpu.push(scales.clone());
+                                                pending_gpu.push(biases.clone());
+                                                Weight {
+                                                    values: next_dst.weight,
+                                                    dense_bf16: None,
+                                                    scales: Some(scales),
+                                                    biases: Some(biases),
+                                                    group: 32,
+                                                    bits: 8,
+                                                    mode: "affine".into(),
+                                                    q8_symmetric_128: true,
+                                                    qlinear: None,
+                                                }
+                                                .with_cached_qlinear()
+                                            };
+                                            states[idx] = Some(FixedGgufState::Ready { bank });
+                                        } else if dequant_bf16 {
+                                            let tmp = build_repacked_weight(ty, layout, next_dst);
+                                            let values = tmp.dense_pending()?;
+                                            pending_gpu.push(values.clone());
+                                            let bank = Weight {
+                                                values,
+                                                dense_bf16: None,
+                                                scales: None,
+                                                biases: None,
+                                                group: 0,
+                                                bits: 0,
+                                                mode: String::new(),
+                                                q8_symmetric_128: false,
+                                                qlinear: None,
+                                            };
+                                            states[idx] = Some(FixedGgufState::Ready { bank });
+                                        } else {
+                                            pending_gpu.push(next_dst.weight.clone());
+                                            if let Some(s) = &next_dst.scales {
+                                                pending_gpu.push(s.clone());
+                                            }
+                                            if let Some(b) = &next_dst.biases {
+                                                pending_gpu.push(b.clone());
+                                            }
+                                            let bank = build_repacked_weight(ty, layout, next_dst)
+                                                .with_cached_qlinear();
+                                            states[idx] = Some(FixedGgufState::Ready { bank });
                                         }
-                                        if let Some(b) = &next_dst.biases {
-                                            pending_gpu.push(b.clone());
-                                        }
-                                        states[idx] =
-                                            Some(FixedCudaState::GpuRepack { dst: next_dst });
                                     }
-                                    FixedCudaRoute::DenseCopy { dtype, cache_bf16 } => {
+                                    FixedGgufRoute::DenseCopy {
+                                        dtype,
+                                        cache_bf16,
+                                        promote_f32,
+                                    } => {
                                         let slice = staging_arr.slice_axis(
                                             0,
                                             band.src_off as i64,
                                             (band.src_off + band.bytes) as i64,
                                         )?;
-                                        let values = slice
+                                        let view = slice
                                             .view(dtype)?
-                                            .reshape(&[band.rows as i64, item.width as i64])?
-                                            .deep_copy()?;
+                                            .reshape(&[band.rows as i64, item.width as i64])?;
                                         if bands_total[idx] == 1 {
+                                            let values = if promote_f32 && dtype != DType::Float32 {
+                                                view.astype(DType::Float32)?
+                                            } else {
+                                                view.deep_copy()?
+                                            };
                                             let dense_bf16 = if cache_bf16 {
                                                 Some(values.astype(DType::BFloat16)?)
                                             } else {
@@ -1546,13 +1738,23 @@ impl Store {
                                             if let Some(bf16) = &dense_bf16 {
                                                 pending_gpu.push(bf16.clone());
                                             }
-                                            states[idx] = Some(FixedCudaState::DenseSingle {
-                                                values,
-                                                dense_bf16,
+                                            states[idx] = Some(FixedGgufState::Ready {
+                                                bank: Weight {
+                                                    values,
+                                                    dense_bf16,
+                                                    scales: None,
+                                                    biases: None,
+                                                    group: 0,
+                                                    bits: 0,
+                                                    mode: String::new(),
+                                                    q8_symmetric_128: false,
+                                                    qlinear: None,
+                                                },
                                             });
                                         } else {
+                                            let values = view.deep_copy()?;
                                             pending_gpu.push(values.clone());
-                                            let Some(FixedCudaState::DenseMulti { chunks }) =
+                                            let Some(FixedGgufState::DenseMulti { chunks }) =
                                                 states[idx].as_mut()
                                             else {
                                                 return Err(err(format!(
@@ -1564,30 +1766,73 @@ impl Store {
                                         }
                                     }
                                 }
-                                bands_left[idx] -= 1;
-                                if bands_left[idx] == 0 {
+                                if is_last_band {
                                     pending_install.push(idx);
                                 }
                             }
-                            self.finish_fixed_cuda_window(
-                                &fast_items,
-                                &mut states,
-                                &mut pending_gpu,
-                                &mut pending_install,
-                            )?;
-                            // Window `w`'s GPU work is complete, so `staging[w % ring_slots]`
-                            // is free to receive window `w + ring_slots` while we process `w + 1`.
-                            let next = w + ring_slots;
-                            if next < n {
-                                let (_, ptr) = &staging[next % ring_slots];
-                                reader.submit(
-                                    next as u64,
-                                    *ptr,
-                                    windows[next].len,
-                                    windows[next].file_off,
-                                );
+                            if use_async_ring && !pending_gpu.is_empty() {
+                                let refs: Vec<&MxArray> = pending_gpu.iter().collect();
+                                MxArray::async_eval_arrays_with_context(
+                                    &refs,
+                                    "Qwen4 prepare resident bank",
+                                )?;
+                            }
+                            in_flight[slot] = Some(InFlightFixedSlot {
+                                pending_gpu,
+                                pending_install,
+                            });
+                            if w >= gpu_depth {
+                                let drain_w = w - gpu_depth;
+                                let drain_slot = drain_w % ring_slots;
+                                if let Some(mut finished) = in_flight[drain_slot].take() {
+                                    Self::wait_fixed_gguf_slot(&mut finished.pending_gpu)?;
+                                    // `staging[drain_slot]`'s GPU work is complete, so it is
+                                    // safe to reuse for `next = drain_w + ring_slots` while
+                                    // installing completed banks and processing `w + 1`.
+                                    let next = drain_w + ring_slots;
+                                    if next < n {
+                                        let (_, ptr) = &staging[drain_slot];
+                                        reader.submit(
+                                            next as u64,
+                                            *ptr,
+                                            windows[next].len,
+                                            windows[next].file_off,
+                                        );
+                                    }
+                                    Self::stage_fixed_gguf_slot(
+                                        &fast_items,
+                                        &mut states,
+                                        &mut finished.pending_install,
+                                        &mut staged_banks,
+                                        physical_bytes,
+                                    )?;
+                                }
                             }
                         }
+                        for drain_w in n.saturating_sub(gpu_depth)..n {
+                            let drain_slot = drain_w % ring_slots;
+                            if let Some(mut finished) = in_flight[drain_slot].take() {
+                                Self::wait_fixed_gguf_slot(&mut finished.pending_gpu)?;
+                                Self::stage_fixed_gguf_slot(
+                                    &fast_items,
+                                    &mut states,
+                                    &mut finished.pending_install,
+                                    &mut staged_banks,
+                                    physical_bytes,
+                                )?;
+                            }
+                        }
+                        // MLX Metal's `array::wait()` (`eval_arrays_with_context`)
+                        // skips `CommandEncoder::error_.check()` when a failed
+                        // command buffer already manually signaled its event
+                        // before `wait()` runs. `CommandEncoder::error_` keeps
+                        // the earliest GPU failure latched until checked, so
+                        // one fail-closed sync after draining all windows
+                        // catches any mid-stream or final-window GPU failure
+                        // before any bank is committed into `self.banks`.
+                        crate::array::memory::synchronize_checked(
+                            "qwen4::prepare_banks_gguf_parallel::sync",
+                        )?;
                         Ok(true)
                     })();
 
@@ -1596,34 +1841,44 @@ impl Store {
                         reader.wait_all_issued();
                         crate::array::memory::synchronize();
                     }
+                    drop(in_flight);
                     run_result
                 })?;
 
+                drop(staging);
+                drop(_staging_owners);
                 if !admitted {
                     return Ok(false);
+                }
+                for (name, bank, total_bytes) in staged_banks {
+                    self.count_bytes_read(total_bytes);
+                    self.install_bank(name, bank)?;
                 }
             }
         }
 
         if !fallback_names.is_empty() {
-            return self.prepare_banks_cuda_fallback(fallback_names, admit);
+            return self.prepare_banks_gguf_fallback(fallback_names, admit);
         }
         Ok(true)
     }
 
-    #[cfg(not(target_os = "macos"))]
-    fn finish_fixed_cuda_window(
-        &mut self,
-        fast_items: &[FixedCudaItem],
-        states: &mut [Option<FixedCudaState>],
-        pending_gpu: &mut Vec<MxArray>,
-        pending_install: &mut Vec<usize>,
-    ) -> Result<()> {
+    fn wait_fixed_gguf_slot(pending_gpu: &mut Vec<MxArray>) -> Result<()> {
         if !pending_gpu.is_empty() {
             let refs: Vec<&MxArray> = pending_gpu.iter().collect();
             MxArray::eval_arrays_with_context(&refs, "Qwen4 prepare resident bank")?;
             pending_gpu.clear();
         }
+        Ok(())
+    }
+
+    fn stage_fixed_gguf_slot(
+        fast_items: &[FixedGgufItem],
+        states: &mut [Option<FixedGgufState>],
+        pending_install: &mut Vec<usize>,
+        staged_banks: &mut Vec<(String, Weight, u64)>,
+        physical_bytes: Option<u64>,
+    ) -> Result<()> {
         for idx in pending_install.drain(..) {
             let item = &fast_items[idx];
             let state = states[idx].take().ok_or_else(|| {
@@ -1633,50 +1888,16 @@ impl Store {
                 ))
             })?;
             let bank = match (item.route, state) {
-                (FixedCudaRoute::GpuRepack { ty, .. }, FixedCudaState::GpuRepack { dst }) => {
-                    let (group, bits, mode) = if let Some(format) = ty.k_quant_format() {
-                        (
-                            format.group_size() as i32,
-                            format.bits() as i32,
-                            format.mlx_mode(),
-                        )
-                    } else if ty == GgufTensorType::NVFP4 {
-                        (16, 4, "nvfp4")
-                    } else {
-                        (32, if ty == GgufTensorType::Q5_1 { 5 } else { 8 }, "affine")
-                    };
-                    Weight {
-                        values: dst.weight,
-                        dense_bf16: None,
-                        scales: dst.scales,
-                        biases: dst.biases,
-                        group,
-                        bits,
-                        mode: mode.into(),
-                        q8_symmetric_128: ty == GgufTensorType::Q8_0,
-                        qlinear: None,
-                    }
-                    .with_cached_qlinear()
-                }
+                (_, FixedGgufState::Ready { bank }) => bank,
                 (
-                    FixedCudaRoute::DenseCopy { .. },
-                    FixedCudaState::DenseSingle { values, dense_bf16 },
-                ) => Weight {
-                    values,
-                    dense_bf16,
-                    scales: None,
-                    biases: None,
-                    group: 0,
-                    bits: 0,
-                    mode: String::new(),
-                    q8_symmetric_128: false,
-                    qlinear: None,
-                },
-                (
-                    FixedCudaRoute::DenseCopy { cache_bf16, .. },
-                    FixedCudaState::DenseMulti { mut chunks },
+                    FixedGgufRoute::DenseCopy {
+                        cache_bf16,
+                        promote_f32,
+                        ..
+                    },
+                    FixedGgufState::DenseMulti { mut chunks },
                 ) => {
-                    let values = if chunks.len() == 1 {
+                    let mut values = if chunks.len() == 1 {
                         chunks.pop().ok_or_else(|| {
                             err(format!(
                                 "Qwen4 fixed bank '{}' missing single dense chunk",
@@ -1686,6 +1907,9 @@ impl Store {
                     } else {
                         MxArray::concatenate_many(chunks.iter().collect(), Some(0))?
                     };
+                    if promote_f32 && values.dtype()? != DType::Float32 {
+                        values = values.astype(DType::Float32)?;
+                    }
                     let dense_bf16 = if cache_bf16 {
                         Some(values.astype(DType::BFloat16)?)
                     } else {
@@ -1718,9 +1942,9 @@ impl Store {
                     )));
                 }
             };
-            self.count_bytes_read(item.total_bytes);
-            self.install_bank(item.name.clone(), bank)?;
+            staged_banks.push((item.name.clone(), bank, item.total_bytes));
         }
+        super::super::memory::maintain_freelist(physical_bytes);
         Ok(())
     }
 
@@ -1929,52 +2153,86 @@ impl Store {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
 #[derive(Clone, Copy)]
-enum FixedCudaRoute {
+enum FixedGgufRoute {
     GpuRepack {
         ty: GgufTensorType,
         kind: crate::utils::gguf_gpu::GpuRepackKind,
+        layout: crate::array::alloc::OutLayout,
+        tiled64_q8: bool,
+        dequant_bf16: bool,
     },
     DenseCopy {
         dtype: DType,
         cache_bf16: bool,
+        promote_f32: bool,
     },
 }
 
-#[cfg(not(target_os = "macos"))]
-struct FixedCudaItem {
+struct FixedGgufItem {
     name: String,
     logical_offset: u64,
     rows: usize,
     width: usize,
     row_bytes: u64,
+    row_align: usize,
     total_bytes: u64,
     bank_bytes: u64,
-    route: FixedCudaRoute,
+    route: FixedGgufRoute,
 }
 
-#[cfg(not(target_os = "macos"))]
-enum FixedCudaState {
+enum FixedGgufState {
     GpuRepack {
         dst: crate::utils::gguf_gpu::RepackDst,
     },
-    DenseSingle {
-        values: MxArray,
-        dense_bf16: Option<MxArray>,
+    Ready {
+        bank: Weight,
     },
     DenseMulti {
         chunks: Vec<MxArray>,
     },
 }
 
+fn build_repacked_weight(
+    ty: GgufTensorType,
+    layout: crate::array::alloc::OutLayout,
+    dst: crate::utils::gguf_gpu::RepackDst,
+) -> Weight {
+    let (group, bits, mode) =
+        if layout == crate::array::alloc::OutLayout::Tiled64 && ty == GgufTensorType::Q6K {
+            (16, 6, "q6k@t64")
+        } else if let Some(format) = ty.k_quant_format() {
+            (
+                format.group_size() as i32,
+                format.bits() as i32,
+                format.mlx_mode(),
+            )
+        } else if ty == GgufTensorType::NVFP4 {
+            (16, 4, "nvfp4")
+        } else if ty == GgufTensorType::MXFP4 {
+            (32, 4, "mxfp4")
+        } else {
+            (32, if ty == GgufTensorType::Q5_1 { 5 } else { 8 }, "affine")
+        };
+    Weight {
+        values: dst.weight,
+        dense_bf16: None,
+        scales: dst.scales,
+        biases: dst.biases,
+        group,
+        bits,
+        mode: mode.into(),
+        q8_symmetric_128: ty == GgufTensorType::Q8_0,
+        qlinear: None,
+    }
+}
+
 /// Gap-aware sequential read planner for fixed projection tensors: merges
 /// adjacent tensors into `ALIGN`-aligned windows up to `slot_bytes` while
 /// closing the window across any gap larger than `max_gap` (so skipped expert
 /// or embedding blocks sitting between layers are never read into staging).
-#[cfg(not(target_os = "macos"))]
 fn plan_fixed_windows(
-    items: &[FixedCudaItem],
+    items: &[FixedGgufItem],
     source_len: u64,
     slot_bytes: usize,
     max_gap: u64,
@@ -2004,6 +2262,7 @@ fn plan_fixed_windows(
         if item.total_bytes == 0 || item.rows == 0 || item.row_bytes == 0 {
             continue;
         }
+        let align = item.row_align.max(1);
         let mut row0 = 0usize;
         while row0 < item.rows {
             let band_start = item.logical_offset + row0 as u64 * item.row_bytes;
@@ -2026,12 +2285,12 @@ fn plan_fixed_windows(
             let take = if fit >= left as u64 {
                 left
             } else {
-                fit as usize
+                ((fit as usize) / align) * align
             };
             if take == 0 {
                 if bands.is_empty() {
                     return Err(err(format!(
-                        "Qwen4 fixed tensor '{}' row ({} bytes) exceeds {slot_bytes}-byte read slot",
+                        "Qwen4 fixed tensor '{}' row ({} bytes, align {align}) exceeds {slot_bytes}-byte read slot",
                         item.name, item.row_bytes
                     )));
                 }
@@ -2058,18 +2317,40 @@ fn plan_fixed_windows(
     Ok(windows)
 }
 
+#[cfg(target_os = "macos")]
+type FixedStagingOwner = crate::array::purgeable::PurgeableBank;
 #[cfg(not(target_os = "macos"))]
-fn cuda_staging_buffer(len: usize) -> Result<(MxArray, MxArray, crate::array::alloc::SendPtr<u8>)> {
+type FixedStagingOwner = MxArray;
+
+fn fixed_staging_buffer(
+    len: usize,
+) -> Result<(FixedStagingOwner, MxArray, crate::array::alloc::SendPtr<u8>)> {
     use crate::array::alloc::SendPtr;
     use crate::utils::gguf_read::ALIGN;
     let allocation = len
         .checked_add(ALIGN as usize)
         .ok_or_else(|| err("Qwen4 fixed-bank staging size overflows usize"))?;
-    let (backing, base, _) = MxArray::alloc_uninit(&[allocation as i64], DType::Uint8)?;
-    let padding = (ALIGN as usize - (base.0 as usize % ALIGN as usize)) % ALIGN as usize;
-    let array = backing.slice_axis(0, padding as i64, (padding + len) as i64)?;
-    array.eval();
-    let ptr = SendPtr(base.0.wrapping_add(padding));
+    #[cfg(target_os = "macos")]
+    let (owner, array, ptr) = {
+        let bank = crate::array::purgeable::PurgeableBank::new(&[allocation as i64], DType::Uint8)?;
+        let base = bank.data_ptr();
+        let padding = (ALIGN as usize - (base.0 as usize % ALIGN as usize)) % ALIGN as usize;
+        let array = bank
+            .array()
+            .slice_axis(0, padding as i64, (padding + len) as i64)?;
+        array.eval();
+        let ptr = SendPtr(base.0.wrapping_add(padding));
+        (bank, array, ptr)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (owner, array, ptr) = {
+        let (backing, base, _) = MxArray::alloc_uninit(&[allocation as i64], DType::Uint8)?;
+        let padding = (ALIGN as usize - (base.0 as usize % ALIGN as usize)) % ALIGN as usize;
+        let array = backing.slice_axis(0, padding as i64, (padding + len) as i64)?;
+        array.eval();
+        let ptr = SendPtr(base.0.wrapping_add(padding));
+        (backing, array, ptr)
+    };
     if !(ptr.0 as usize).is_multiple_of(ALIGN as usize) {
         return Err(err("Qwen4 fixed-bank staging is not 16 KiB aligned"));
     }
@@ -2079,7 +2360,7 @@ fn cuda_staging_buffer(len: usize) -> Result<(MxArray, MxArray, crate::array::al
             "Qwen4 fixed-bank staging view did not share its backing buffer",
         ));
     }
-    Ok((backing, array, ptr))
+    Ok((owner, array, ptr))
 }
 
 pub const MTP_EXPERT_BANKS: [&str; 2] = [
@@ -2653,7 +2934,7 @@ impl Store {
             first.ends_with(".indexer.q_proj.weight") && second.ends_with(".indexer.k_proj.weight");
         if rows <= 8
             || wide_shared
-            || (is_indexer_qk && rows <= 32)
+            || (is_indexer_qk && (!crate::accelerator::cuda_ops_available() || rows <= 32))
             || (crate::accelerator::cuda_ops_available() && rows <= 16)
             || (super::super::cuda_qwen4_fast_enabled() && rows >= 17)
         {
@@ -2938,6 +3219,164 @@ impl Store {
         Ok(None)
     }
 
+    /// Pre-build all eligible QSA 3-way fused Splash Tiled64 Q8_0 banks
+    /// (`attn_q` + `attn_k` + `attn_v`) right after fixed-bank load completes,
+    /// using ONE batched `eval_arrays_with_context` + ONE `synchronize_checked`
+    /// instead of 10+ lazy blocking sync drains during Chunk 0 of prefill.
+    ///
+    /// Respects `MAX_READ_BYTES * 3` and `admit` / `admit_direct` memory
+    /// admission identically to [`Self::ensure_tiled64_triple_bank`], flushing
+    /// in sub-batches if live headroom cannot hold every triple's temporary
+    /// copy simultaneously.
+    pub(super) fn prebuild_qsa_triple_banks(&mut self) -> Result<()> {
+        if crate::accelerator::cuda_ops_available()
+            || !crate::engine::persistence::compiled_forward_backend_available()
+        {
+            return Ok(());
+        }
+        let mut triples: Vec<(String, String, String)> = Vec::new();
+        for name in self.banks.keys() {
+            if let Some(prefix) = name.strip_suffix(".attn_q.weight") {
+                let k_name = format!("{prefix}.attn_k.weight");
+                let v_name = format!("{prefix}.attn_v.weight");
+                if self.banks.contains_key(&k_name) && self.banks.contains_key(&v_name) {
+                    let key = (name.clone(), format!("{k_name}+{v_name}"));
+                    if !self.paired_banks.contains_key(&key) {
+                        triples.push((name.clone(), k_name, v_name));
+                    }
+                }
+            }
+        }
+        if triples.is_empty() {
+            return Ok(());
+        }
+        triples.sort();
+
+        struct StagedTriple {
+            first: String,
+            second: String,
+            third: String,
+            key: (String, String),
+            na: usize,
+            nb: usize,
+            nc: usize,
+            joined: Arc<Weight>,
+        }
+
+        let admit_triple_bytes = |store: &Self, bytes: u64| -> bool {
+            if store.plan.direct || store.slot_bank_budget.is_some() {
+                super::super::memory::admit_direct(bytes).is_ok()
+            } else {
+                super::super::memory::admit(bytes).is_ok()
+            }
+        };
+
+        let flush_batch = |store: &mut Self, batch: &mut Vec<StagedTriple>| -> Result<()> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            {
+                let mut eval_refs: Vec<&MxArray> = Vec::with_capacity(batch.len() * 3);
+                for item in batch.iter() {
+                    if let Some(t64) = item.joined.tiled64_q8()? {
+                        eval_refs.push(t64.plane0);
+                        eval_refs.push(t64.meta);
+                        eval_refs.push(&item.joined.values);
+                    }
+                }
+                if !eval_refs.is_empty() {
+                    MxArray::eval_arrays_with_context(
+                        &eval_refs,
+                        "Qwen4 prebuild paired triple Tiled64 projections",
+                    )?;
+                    crate::array::memory::synchronize_checked(
+                        "qwen4::prebuild_qsa_triple_banks::sync",
+                    )?;
+                }
+            }
+            // Stage all replacement views before mutating `store.banks` /
+            // `store.paired_banks` so an error leaves existing banks intact.
+            let mut replacements = Vec::with_capacity(batch.len());
+            for item in batch.drain(..) {
+                let slice_a = Arc::new(item.joined.slice_rows(0, item.na)?);
+                let slice_b = Arc::new(item.joined.slice_rows(item.na, item.nb)?);
+                let slice_c = Arc::new(item.joined.slice_rows(item.na + item.nb, item.nc)?);
+                replacements.push((
+                    item.first,
+                    item.second,
+                    item.third,
+                    item.key,
+                    slice_a,
+                    slice_b,
+                    slice_c,
+                    item.joined,
+                ));
+            }
+            for (first, second, third, key, slice_a, slice_b, slice_c, joined) in replacements {
+                store.banks.insert(first, slice_a);
+                store.banks.insert(second, slice_b);
+                store.banks.insert(third, slice_c);
+                store.paired_banks.insert(key, joined);
+            }
+            super::super::memory::maintain_freelist(store.plan.physical_bytes);
+            Ok(())
+        };
+
+        let mut batch: Vec<StagedTriple> = Vec::with_capacity(triples.len());
+        let mut batch_bytes = 0u64;
+
+        for (first, second, third) in triples {
+            let key = (first.clone(), format!("{second}+{third}"));
+            if self.paired_banks.contains_key(&key) {
+                continue;
+            }
+            let (Some(a), Some(b), Some(c)) = (
+                self.banks.get(&first).cloned(),
+                self.banks.get(&second).cloned(),
+                self.banks.get(&third).cloned(),
+            ) else {
+                continue;
+            };
+            let (Some(ta), Some(tb), Some(tc)) =
+                (a.tiled64_q8()?, b.tiled64_q8()?, c.tiled64_q8()?)
+            else {
+                continue;
+            };
+            if ta.k != tb.k || ta.k != tc.k {
+                continue;
+            }
+            let bytes = a.bytes()? + b.bytes()? + c.bytes()?;
+            if bytes > MAX_READ_BYTES * 3 {
+                continue;
+            }
+            let next_batch_bytes = batch_bytes.saturating_add(bytes);
+            if !admit_triple_bytes(self, next_batch_bytes) {
+                if !batch.is_empty() {
+                    flush_batch(self, &mut batch)?;
+                    batch_bytes = 0;
+                }
+                if !admit_triple_bytes(self, bytes) {
+                    continue;
+                }
+            }
+            let (na, nb, nc) = (ta.n, tb.n, tc.n);
+            let joined = Arc::new(Weight::concatenate_rows(&[a, b, c])?);
+            batch_bytes = batch_bytes.saturating_add(bytes);
+            batch.push(StagedTriple {
+                first,
+                second,
+                third,
+                key,
+                na,
+                nb,
+                nc,
+                joined,
+            });
+        }
+
+        flush_batch(self, &mut batch)
+    }
+
     /// Prepare or fetch a 3-way fused Splash Tiled64 Q8_0 bank (e.g. QSA
     /// `attn_q` + `attn_k` + `attn_v` -> `[N_q + N_k + N_v, H]`). Original
     /// bank entries become zero-copy 64-row-aligned slices into the joined
@@ -2985,15 +3424,51 @@ impl Store {
                 &[t64.plane0, t64.meta, &joined.values],
                 "Qwen4 paired triple Tiled64 projection preparation",
             )?;
+            crate::array::memory::synchronize_checked("qwen4::ensure_tiled64_triple_bank::sync")?;
         }
-        self.banks
-            .insert(first.into(), Arc::new(joined.slice_rows(0, na)?));
-        self.banks
-            .insert(second.into(), Arc::new(joined.slice_rows(na, nb)?));
-        self.banks
-            .insert(third.into(), Arc::new(joined.slice_rows(na + nb, nc)?));
+        let slice_a = Arc::new(joined.slice_rows(0, na)?);
+        let slice_b = Arc::new(joined.slice_rows(na, nb)?);
+        let slice_c = Arc::new(joined.slice_rows(na + nb, nc)?);
+        self.banks.insert(first.into(), slice_a);
+        self.banks.insert(second.into(), slice_b);
+        self.banks.insert(third.into(), slice_c);
         self.paired_banks.insert(key, joined.clone());
         Ok(Some(joined))
+    }
+
+    /// 3-way fused Splash Tiled64 Q8_0 projection using a shared pre-quantized
+    /// INT8-activation prefill input (e.g. QSA `attn_q` + `attn_k` + `attn_v` ->
+    /// `[N_q + N_k + N_v, H]`), avoiding 2 extra GEMM dispatches, 2 barriers,
+    /// and 2 redundant reads of `(xq, x_sa)` per QSA layer.
+    pub(in crate::models::qwen4_exp) fn try_tiled64_triple_quantized(
+        &mut self,
+        q: &crate::kernels::qwen4::metal::QuantizedPrefillInput,
+        first: &str,
+        second: &str,
+        third: &str,
+    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+        if crate::accelerator::cuda_ops_available()
+            || !crate::engine::persistence::compiled_forward_backend_available()
+        {
+            return Ok(None);
+        }
+        let Some(bank) = self.ensure_tiled64_triple_bank(first, second, third)? else {
+            return Ok(None);
+        };
+        let Some(output) =
+            bank.linear_int8_quantized(q, None, crate::kernels::qwen4::metal::TILED64_EP_NONE)?
+        else {
+            return Ok(None);
+        };
+        let n0 = self.descriptor(first)?.rows()? as i64;
+        let n1 = self.descriptor(second)?.rows()? as i64;
+        let axis = output.ndim()? as usize - 1;
+        let total = output.shape()?[axis];
+        Ok(Some((
+            output.slice_axis(axis, 0, n0)?,
+            output.slice_axis(axis, n0, n0 + n1)?,
+            output.slice_axis(axis, n0 + n1, total)?,
+        )))
     }
 }
 
@@ -3051,5 +3526,258 @@ impl Weight {
             );
         }
         self.gather_rows(x, ids, experts, sorted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::gguf::{GgufMetaValue, GgufTensorType};
+    use crate::utils::gguf_test_fixtures::build_minimal_gguf;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("{label}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn prepare_banks_gguf_parallel_refuses_install_on_final_window_gpu_sync_error() {
+        let dir = TempDirGuard::new("qwen4-parallel-sync-fail");
+        let path = dir.0.join("model.gguf");
+        let rows = 8u32;
+        let width = 32u32;
+        let q5_1_bytes: Vec<u8> = (0..rows)
+            .flat_map(|row| {
+                let [d, m] = [0.015625f32, -0.25].map(|v| half::f16::from_f32(v).to_le_bytes());
+                d.into_iter()
+                    .chain(m)
+                    .chain(row.wrapping_mul(7919).to_le_bytes())
+                    .chain([row as u8; 16])
+            })
+            .collect();
+        let f32_bytes: Vec<u8> = (0..(rows * width))
+            .flat_map(|i| ((i as f32) * 0.01).to_le_bytes())
+            .collect();
+        let gguf = build_minimal_gguf(
+            &[(
+                "general.architecture",
+                GgufMetaValue::String("qwen4exp".into()),
+            )],
+            &[
+                (
+                    "blk.0.attn_q.weight",
+                    &[u64::from(width), u64::from(rows)],
+                    GgufTensorType::Q5_1,
+                    &q5_1_bytes,
+                ),
+                (
+                    "blk.0.attn_v.weight",
+                    &[u64::from(width), u64::from(rows)],
+                    GgufTensorType::F32,
+                    &f32_bytes,
+                ),
+            ],
+        );
+        std::fs::write(&path, &gguf).unwrap();
+
+        let mut store = Store::open_fixture(&path, Some(&dir.0)).unwrap();
+        let names = vec![
+            "blk.0.attn_q.weight".to_owned(),
+            "blk.0.attn_v.weight".to_owned(),
+        ];
+
+        {
+            let _fail = crate::array::fail_native_call_at(
+                "qwen4::prepare_banks_gguf_parallel::sync",
+                "simulated Metal final-window command buffer failure",
+            );
+            let err = store
+                .prepare_banks_gguf_parallel(names.clone(), &mut |_| Ok(()))
+                .expect_err("final-window GPU sync failure must abort bank installation");
+            assert!(
+                err.to_string()
+                    .contains("qwen4::prepare_banks_gguf_parallel::sync"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Fail-closed invariant: no bank from any window may be installed.
+        assert!(
+            store.banks.is_empty(),
+            "failed parallel prepare must not install any bank"
+        );
+        assert_eq!(store.bank_bytes, 0);
+        assert_eq!(store.bytes_read, 0);
+
+        // Without the injected GPU failure, retrying installs both banks cleanly.
+        assert!(
+            store
+                .prepare_banks_gguf_parallel(names.clone(), &mut |_| Ok(()))
+                .unwrap()
+        );
+        for name in &names {
+            assert!(
+                store.banks.contains_key(name),
+                "expected bank {name} installed after clean sync"
+            );
+        }
+    }
+
+    #[test]
+    fn try_linear_ple_pair_metal_leaves_resident_banks_intact_on_sync_failure() {
+        if crate::accelerator::cuda_ops_available()
+            || crate::accelerator::active_backend() != crate::accelerator::ActiveBackend::MetalGpu
+            || !crate::engine::persistence::compiled_forward_backend_available()
+        {
+            return;
+        }
+        let dir = TempDirGuard::new("qwen4-ple-pair-sync-fail");
+        let path = dir.0.join("model.gguf");
+        let rows = 8u32;
+        let width = 64u32;
+        let make_bf16_bytes = |bias: f32| -> Vec<u8> {
+            (0..(rows * width))
+                .flat_map(|i| {
+                    let v = ((i as f32) * 0.01 + bias).sin();
+                    half::bf16::from_f32(v).to_le_bytes()
+                })
+                .collect()
+        };
+        let key_name = "blk.0.ple.k_proj.weight";
+        let val_name = "blk.0.ple.v_proj.weight";
+        let gguf = build_minimal_gguf(
+            &[(
+                "general.architecture",
+                GgufMetaValue::String("qwen4exp".into()),
+            )],
+            &[
+                (
+                    key_name,
+                    &[u64::from(width), u64::from(rows)],
+                    GgufTensorType::BF16,
+                    &make_bf16_bytes(0.1),
+                ),
+                (
+                    val_name,
+                    &[u64::from(width), u64::from(rows)],
+                    GgufTensorType::BF16,
+                    &make_bf16_bytes(0.7),
+                ),
+            ],
+        );
+        std::fs::write(&path, &gguf).unwrap();
+
+        let mut store = Store::open_fixture(&path, Some(&dir.0)).unwrap();
+        let names = vec![key_name.to_owned(), val_name.to_owned()];
+        assert!(
+            store
+                .prepare_banks_gguf_parallel(names, &mut |_| Ok(()))
+                .unwrap()
+        );
+        let orig_k = Arc::clone(store.banks.get(key_name).expect("resident key bank"));
+        let orig_v = Arc::clone(store.banks.get(val_name).expect("resident value bank"));
+        assert!(store.paired_banks.is_empty());
+
+        let x_bf16: Vec<u16> = (0..(2 * width))
+            .map(|i| half::bf16::from_f32(((i as f32) * 0.03 + 0.2).cos()).to_bits())
+            .collect();
+        let x = MxArray::from_bfloat16(&x_bf16, &[1, 2, i64::from(width)]).unwrap();
+
+        {
+            let _fail = crate::array::fail_native_call_at(
+                "qwen4::try_linear_ple_pair_metal::sync",
+                "simulated Metal paired PLE concat sync failure",
+            );
+            let err = match store.try_linear_ple_pair_metal(&x, key_name, val_name) {
+                Ok(_) => panic!("sync failure must abort paired PLE bank replacement"),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string()
+                    .contains("qwen4::try_linear_ple_pair_metal::sync"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Fail-closed invariant: original resident banks retain exact Arc
+        // identity and remain usable; `paired_banks` stays empty.
+        assert!(
+            Arc::ptr_eq(
+                store.banks.get(key_name).expect("original key bank intact"),
+                &orig_k
+            ),
+            "key bank Arc identity must be unchanged after sync failure"
+        );
+        assert!(
+            Arc::ptr_eq(
+                store
+                    .banks
+                    .get(val_name)
+                    .expect("original value bank intact"),
+                &orig_v
+            ),
+            "value bank Arc identity must be unchanged after sync failure"
+        );
+        assert!(
+            store.paired_banks.is_empty(),
+            "paired_banks must remain empty after sync failure"
+        );
+
+        let ref_k = store.linear_ple_window(key_name, &x).unwrap();
+        let ref_v = store.linear_ple_window(val_name, &x).unwrap();
+
+        // Retrying without fault injection succeeds and installs the paired bank.
+        let (pair_k, pair_v) = store
+            .try_linear_ple_pair_metal(&x, key_name, val_name)
+            .unwrap()
+            .expect("retry without fault injection must succeed");
+        assert!(
+            store
+                .paired_banks
+                .contains_key(&(key_name.to_owned(), val_name.to_owned()))
+        );
+        assert_eq!(
+            pair_k.shape().unwrap().to_vec(),
+            vec![1, 2, i64::from(rows)]
+        );
+        assert_eq!(
+            pair_v.shape().unwrap().to_vec(),
+            vec![1, 2, i64::from(rows)]
+        );
+        assert_eq!(
+            pair_k
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32_vec()
+                .unwrap(),
+            ref_k
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32_vec()
+                .unwrap(),
+        );
+        assert_eq!(
+            pair_v
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32_vec()
+                .unwrap(),
+            ref_v
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32_vec()
+                .unwrap(),
+        );
     }
 }

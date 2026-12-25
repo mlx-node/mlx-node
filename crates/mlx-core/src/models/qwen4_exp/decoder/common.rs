@@ -1420,15 +1420,19 @@ impl Decoder {
         } else {
             None
         };
-        let (qg, k, v) = if q_in.is_some() {
-            (
-                self.weights
-                    .linear_with_quantized(&q_key, x, q_in.as_ref())?,
-                self.weights
-                    .linear_with_quantized(&k_key, x, q_in.as_ref())?,
-                self.weights
-                    .linear_with_quantized(&v_key, x, q_in.as_ref())?,
-            )
+        let (qg, k, v) = if let Some(q) = q_in.as_ref() {
+            if let Some(triple) = self
+                .weights
+                .try_tiled64_triple_quantized(q, &q_key, &k_key, &v_key)?
+            {
+                triple
+            } else {
+                (
+                    self.weights.linear_with_quantized(&q_key, x, Some(q))?,
+                    self.weights.linear_with_quantized(&k_key, x, Some(q))?,
+                    self.weights.linear_with_quantized(&v_key, x, Some(q))?,
+                )
+            }
         } else {
             self.linear_triple_rows_by_key(x, &q_key, &k_key, &v_key)?
         };
@@ -1447,7 +1451,10 @@ impl Decoder {
                 };
                 let iq = MxArray::zeros(&[1, x.shape_at(1)?, 0], Some(x.dtype()?))?;
                 (iq, ik)
-            } else if q_in.is_some() {
+            } else if q_in.is_some()
+                && !(self.weights.bf16_weight_if_resident(&iq_key)?.is_some()
+                    && self.weights.bf16_weight_if_resident(&ik_key)?.is_some())
+            {
                 (
                     self.weights
                         .linear_with_quantized(&iq_key, x, q_in.as_ref())?,

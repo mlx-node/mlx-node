@@ -3234,30 +3234,25 @@ impl Decoder {
         block_start_pos: usize,
         dtype: DType,
     ) -> Result<()> {
-        let c = self.config.clone();
+        let ratio = self.config.indexer_compress_ratio;
         let tail_cat = MxArray::concatenate_many(cache.index_tail.iter().collect(), Some(0))?;
         let (p3, media) = self.single_rope_pos(block_start_pos);
-        let block =
-            if let Some(fused) = self.cuda_compress_index_blocks(&tail_cat, i, block_start_pos)? {
-                fused
-            } else if let Some(fused) = self.metal_block_indexer_k_pool_explicit(
-                i,
-                &tail_cat,
-                None,
-                1,
-                c.indexer_compress_ratio,
-                &[p3],
-                media,
-            )? {
-                fused
-            } else {
-                let raw = tail_cat
-                    .astype(DType::Float32)?
-                    .mean(Some(&[0]), Some(true))?
-                    .astype(dtype)?;
-                let raw = self.qsa_norm_ik(&raw, i)?;
-                self.rope(&raw, block_start_pos)?
-            };
+        let block = if let Some(fused) =
+            self.cuda_compress_index_blocks(&tail_cat, i, block_start_pos)?
+        {
+            fused
+        } else if let Some(fused) =
+            self.metal_block_indexer_k_pool_explicit(i, &tail_cat, None, 1, ratio, &[p3], media)?
+        {
+            fused
+        } else {
+            let raw = tail_cat
+                .astype(DType::Float32)?
+                .mean(Some(&[0]), Some(true))?
+                .astype(dtype)?;
+            let raw = self.qsa_norm_ik(&raw, i)?;
+            self.rope(&raw, block_start_pos)?
+        };
         let keys = self.append_index_blocks(i, cache, block)?;
         self.submit_state(&[&keys], "qwen4::decoder::block")?;
         cache.index_tail.clear();
@@ -3277,13 +3272,14 @@ impl Decoder {
         nb: usize,
         topk: usize,
     ) -> Result<Option<MxArray>> {
-        let c = self.config.clone();
+        let indexer_n_heads = self.config.indexer_n_heads;
+        let indexer_head_dim = self.config.indexer_head_dim;
         if !self.has_kv_pool()
             || super::cuda_qwen4_fast_enabled()
             || !crate::engine::persistence::compiled_forward_backend_available()
             || iq_row.dtype()? != DType::BFloat16
-            || c.indexer_n_heads != 4
-            || c.indexer_head_dim != 128
+            || indexer_n_heads != 4
+            || indexer_head_dim != 128
             || nb == 0
         {
             return Ok(None);
@@ -3375,7 +3371,8 @@ impl Decoder {
     }
 
     fn moe(&mut self, x: &MxArray, i: usize) -> Result<MxArray> {
-        let c = self.config.clone();
+        let num_experts = self.config.num_experts;
+        let num_experts_per_tok = self.config.num_experts_per_tok;
         let (selected, scores, fused_shared_gate, router_logits) = if let Some((ids, sc, sg)) =
             self.metal_fused_router(x, i)?
         {
@@ -3394,12 +3391,12 @@ impl Decoder {
                 )?
             };
             let (selected, scores) =
-                if let Some(routes) = math::singleton_routes(&logits, c.num_experts_per_tok)? {
+                if let Some(routes) = math::singleton_routes(&logits, num_experts_per_tok)? {
                     routes
                 } else {
                     let probs = Activations::softmax_precise(&logits, Some(-1))?;
-                    let ne = c.num_experts as i64;
-                    let top = c.num_experts_per_tok as i64;
+                    let ne = num_experts as i64;
+                    let top = num_experts_per_tok as i64;
                     let selected =
                         probs
                             .argpartition(-(top as i32), Some(-1))?
@@ -3486,12 +3483,12 @@ impl Decoder {
         p: &str,
         g: &str,
     ) -> Result<MxArray> {
-        let c = self.config.clone();
+        let m = self.config.moe_intermediate_size;
+        let hidden_size = self.config.hidden_size;
         let mut weighted = Vec::new();
         for (j, &e) in ids.iter().enumerate() {
             let e = e as usize;
             self.check_cancelled()?;
-            let m = c.moe_intermediate_size;
             let (gate, up) = if self.gguf() {
                 (
                     self.weights
@@ -3516,7 +3513,7 @@ impl Decoder {
             );
             let out = self
                 .weights
-                .read(&key, e * c.hidden_size, c.hidden_size)?
+                .read(&key, e * hidden_size, hidden_size)?
                 .linear(&h)?;
             let value = out.mul(&scores.slice_axis(2, j as i64, j as i64 + 1)?)?;
             MxArray::eval_arrays_with_context(&[&value], "qwen4::decoder::value")?;
@@ -3542,7 +3539,8 @@ impl Decoder {
             return self.moe(x, i);
         }
         let main = self.gguf();
-        let c = self.config.clone();
+        let num_experts = self.config.num_experts;
+        let num_experts_per_tok = self.config.num_experts_per_tok;
         let has_nvfp4 = self.weights.nvfp4_bank(i).is_some();
         if main || (super::cuda_qwen4_fast_enabled() && has_nvfp4 && (2..=32).contains(&rows)) {
             let fused_routes = if main {
@@ -3568,13 +3566,13 @@ impl Decoder {
                 if super::cuda_qwen4_fast_enabled() && (2..=32).contains(&rows) {
                     let (selected, scores) =
                         if let Some(routes) =
-                            crate::kernels::qwen4::router_topk_cuda(&logits, c.num_experts_per_tok)?
+                            crate::kernels::qwen4::router_topk_cuda(&logits, num_experts_per_tok)?
                         {
                             routes
                         } else {
                             let probs = Activations::softmax_precise(&logits, Some(-1))?;
-                            let ne = c.num_experts as i64;
-                            let top = c.num_experts_per_tok as i64;
+                            let ne = num_experts as i64;
+                            let top = num_experts_per_tok as i64;
                             let selected = probs
                                 .argpartition(-(top as i32), Some(-1))?
                                 .slice_axis(2, ne - top, ne)?;
@@ -3589,7 +3587,7 @@ impl Decoder {
                     }
                 }
                 if main {
-                    math::rows::singleton_routes(&logits, c.num_experts_per_tok)?
+                    math::rows::singleton_routes(&logits, num_experts_per_tok)?
                         .map(|(selected, scores)| (selected, scores, None))
                 } else {
                     None
@@ -3645,12 +3643,15 @@ impl Decoder {
         i: usize,
         precomputed_shared_gate: Option<&MxArray>,
     ) -> Result<Option<MxArray>> {
-        let c = self.config.clone();
-        if !(1..=16).contains(&c.num_experts_per_tok)
-            || c.hidden_size == 0
-            || !c.hidden_size.is_multiple_of(256)
-            || c.moe_intermediate_size == 0
-            || !c.moe_intermediate_size.is_multiple_of(32)
+        let num_experts = self.config.num_experts;
+        let num_experts_per_tok = self.config.num_experts_per_tok;
+        let hidden_size = self.config.hidden_size;
+        let moe_intermediate_size = self.config.moe_intermediate_size;
+        if !(1..=16).contains(&num_experts_per_tok)
+            || hidden_size == 0
+            || !hidden_size.is_multiple_of(256)
+            || moe_intermediate_size == 0
+            || !moe_intermediate_size.is_multiple_of(32)
             || x.dtype()? != DType::BFloat16
         {
             return Ok(None);
@@ -3675,7 +3676,7 @@ impl Decoder {
         let shared = [gate, up, down];
         let Some((banks, slots, _)) =
             self.weights
-                .expert_slots(i, c.num_experts, c.num_experts_per_tok, ids)?
+                .expert_slots(i, num_experts, num_experts_per_tok, ids)?
         else {
             return Ok(None);
         };

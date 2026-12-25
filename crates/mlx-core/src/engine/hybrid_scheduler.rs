@@ -1172,6 +1172,25 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
             "scheduled solo verify tree is unavailable",
         ))
     }
+    /// Commit the clamped accepted path from [`Self::try_verify_scheduled_solo_tree`],
+    /// informing the backend whether another speculative tree cycle will follow
+    /// (`false` on terminal EOS / stop / cancel / token-budget waves or final
+    /// 1-token AR steps so backends skip speculative next-cycle DecodeAhead).
+    fn commit_scheduled_solo_verify_tree_with_continue(
+        &mut self,
+        seq_id: SeqId,
+        keep_nodes: &[usize],
+        is_contiguous_prefix: bool,
+        emitted_tokens: &[u32],
+        _will_continue: bool,
+    ) -> Result<()> {
+        self.commit_scheduled_solo_verify_tree(
+            seq_id,
+            keep_nodes,
+            is_contiguous_prefix,
+            emitted_tokens,
+        )
+    }
     /// Abort and retract an uncommitted solo verify-tree cycle opened by
     /// [`Self::try_verify_scheduled_solo_tree`].
     fn abort_scheduled_solo_verify_tree(&mut self, _seq_id: SeqId) {}
@@ -1211,6 +1230,18 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
         Err(Error::from_reason(
             "scheduled multi-lane verify tree is unavailable",
         ))
+    }
+    /// Commit the clamped accepted paths from
+    /// [`Self::try_verify_scheduled_multi_lane_tree`], passing per-lane
+    /// `will_continue` flags (parallel to `commits`; `false` on terminal EOS /
+    /// stop / cancel / token-budget lanes or final 1-token AR lanes so backends
+    /// omit them from speculative next-cycle DecodeAhead).
+    fn commit_scheduled_multi_lane_verify_tree_with_continue(
+        &mut self,
+        commits: &[ScheduledMultiLaneTreeCommit<'_>],
+        _will_continue: &[bool],
+    ) -> Result<Vec<Result<()>>> {
+        self.commit_scheduled_multi_lane_verify_tree(commits)
     }
     /// Abort and retract uncommitted multi-lane verify-tree cycles for `seq_ids`.
     fn abort_scheduled_multi_lane_verify_tree(&mut self, _seq_ids: &[SeqId]) {}
@@ -1269,6 +1300,11 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
     fn prefill_slice_already_synchronized(&self) -> bool {
         false
     }
+    /// Called when the scheduler's post-slice GPU completion check fails on
+    /// `stream`, so backends can invalidate any unverified async state (such as
+    /// detached `Device` draft snapshots) submitted on `stream` before turn
+    /// cleanup or SSD packing runs.
+    fn on_scheduled_prefill_sync_failed(&mut self, _stream: Stream) {}
     /// Whether `seq_id`'s contended prefill units run in passes of a few
     /// layers (Splash `PassCommand`), decode steps between them.
     fn prefill_runs_in_passes(&self, _seq_id: SeqId) -> bool {
@@ -3811,6 +3847,8 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                     "scheduled_prefill_slice",
                 )
             {
+                self.inner
+                    .on_scheduled_prefill_sync_failed(turn.payload.generation_stream);
                 return Ok((Self::fail(turn, row, error), row_io_wait));
             }
             let prefill_micros = Self::elapsed_micros(started);
@@ -3847,6 +3885,8 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                     "scheduled_replay_slice",
                 )
             {
+                self.inner
+                    .on_scheduled_prefill_sync_failed(turn.payload.generation_stream);
                 return Ok((Self::fail(turn, row, error), row_io_wait));
             }
             turn.payload.preemption_replay = None;
@@ -3946,6 +3986,8 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             }
         };
         if let Err(error) = sync_res {
+            self.inner
+                .on_scheduled_prefill_sync_failed(turn.payload.generation_stream);
             return Ok((Self::fail(turn, row, error), row_io_wait));
         }
         let prefill_micros = Self::elapsed_micros(started);
