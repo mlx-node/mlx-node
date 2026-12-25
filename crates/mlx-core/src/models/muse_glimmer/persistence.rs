@@ -1846,8 +1846,10 @@ mod precompile_validation_tests {
         )
         .unwrap();
         let overrides = HashMap::new();
-        let mut opts_no_draft = MuseGlimmerLoadOptions::default();
-        opts_no_draft.auto_load_draft = Some(false);
+        let opts_no_draft = MuseGlimmerLoadOptions {
+            auto_load_draft: Some(false),
+            ..Default::default()
+        };
 
         // 1. Pure ModelOpt NVFP4 -> Nvfp4Only
         assert_eq!(
@@ -1880,8 +1882,10 @@ mod precompile_validation_tests {
         );
 
         // 3. K-quant with explicit NVFP4 draft -> KQuantAndNvfp4
-        let mut opts_nvfp4_draft = MuseGlimmerLoadOptions::default();
-        opts_nvfp4_draft.draft_model_path = Some(draft_dir.to_string_lossy().into_owned());
+        let opts_nvfp4_draft = MuseGlimmerLoadOptions {
+            draft_model_path: Some(draft_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
         assert_eq!(
             select_cuda_precompile_mode(
                 false,

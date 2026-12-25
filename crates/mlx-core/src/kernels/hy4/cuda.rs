@@ -1761,7 +1761,7 @@ mod nvfp4_dflash2_tests {
                 .astype(DType::BFloat16)
                 .unwrap();
             let base_ref = to_f32_vec(&x.astype(DType::Float32).unwrap().matmul(&w_deq_t).unwrap());
-            let ends: Vec<i32> = (1..=10).map(|i| (i * 64) as i32).collect();
+            let ends: Vec<i32> = (1..=10).map(|i| i * 64).collect();
             let scales_v: Vec<f32> = (1..=10).map(|i| 0.1f32 * (i as f32)).collect();
             let seg_s = MxArray::from_float32(&scales_v, &[10]).unwrap();
             let seg_e = MxArray::from_int32(&ends, &[10]).unwrap();
