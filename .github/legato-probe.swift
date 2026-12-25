@@ -1,11 +1,10 @@
 import AppKit
 import CoreML
-import Metal
 import Vision
 import VisionKit
 
-func picture(_ text: String, size: CGFloat) -> CGImage {
-  let words = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: size)])
+func picture(_ text: String) -> CGImage {
+  let words = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 44)])
   let context = CGContext(
     data: nil, width: 1200, height: 240, bitsPerComponent: 8, bytesPerRow: 0,
     space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
@@ -16,27 +15,35 @@ func picture(_ text: String, size: CGFloat) -> CGImage {
   return context.makeImage()!
 }
 
-func vision(_ image: CGImage, _ level: VNRequestTextRecognitionLevel) -> String {
+func accurate(_ name: String, _ change: (VNRecognizeTextRequest) throws -> Void) {
   let request = VNRecognizeTextRequest()
-  request.recognitionLevel = level
+  request.recognitionLevel = .accurate
   do {
+    try change(request)
     try VNImageRequestHandler(cgImage: image).perform([request])
-    return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " | ")
-  } catch { return "error: \(error)" }
+    print("\(name):", (request.results ?? []).compactMap { $0.topCandidates(1).first?.string })
+  } catch { print("\(name) error:", String(reflecting: error)) }
 }
 
-var virtual: Int32 = -1
-var length = MemoryLayout<Int32>.size
-sysctlbyname("kern.hv_vmm_present", &virtual, &length, nil, 0)
-print("system:", ProcessInfo.processInfo.operatingSystemVersionString, "virtual:", virtual)
-print("compute:", MLComputeDevice.allComputeDevices, "metal:", MTLCreateSystemDefaultDevice()?.name ?? "none")
-print("analyzer supported:", ImageAnalyzer.isSupported)
-for size in [20.0, 44.0] {
-  let image = picture("The ferry leaves at nine", size: size)
-  do {
-    let result = try await ImageAnalyzer().analyze(image, orientation: .up, configuration: .init([.text]))
-    print("size \(size) analyzer:", [result.transcript], "has text:", result.hasResults(for: .text))
-  } catch { print("size \(size) analyzer error:", error) }
-  print("size \(size) vision fast:", [vision(image, .fast)])
-  print("size \(size) vision accurate:", [vision(image, .accurate)])
+let image = picture("The ferry leaves at nine")
+print("system:", ProcessInfo.processInfo.operatingSystemVersionString)
+do {
+  let stages = try VNRecognizeTextRequest().supportedComputeStageDevices
+  for (stage, devices) in stages {
+    print("stage \(stage.rawValue):", devices)
+    for device in devices {
+      accurate("accurate, \(stage.rawValue) on \(device)") { $0.setComputeDevice(device, for: stage) }
+    }
+  }
+} catch { print("stages error:", String(reflecting: error)) }
+for revision in VNRecognizeTextRequest.supportedRevisions {
+  accurate("accurate, revision \(revision)") { $0.revision = revision }
 }
+do {
+  let found = try await RecognizeTextRequest().perform(on: image)
+  print("new request:", found.compactMap { $0.topCandidates(1).first?.string })
+} catch { print("new request error:", String(reflecting: error)) }
+do {
+  let result = try await ImageAnalyzer().analyze(image, orientation: .up, configuration: .init([.text]))
+  print("analyzer:", [result.transcript])
+} catch { print("analyzer error:", String(reflecting: error)) }

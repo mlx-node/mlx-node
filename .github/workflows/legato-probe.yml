@@ -17,11 +17,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [xcode-27, macos-26]
+        runner: [xcode-27]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - run: |
           xcrun swift .github/legato-probe.swift
+          echo "=== log"
+          log show --last 3m --style compact \
+            --predicate 'process == "swift-frontend" AND (messageType == error OR messageType == fault)' |
+            cut -c1-400 | tail -60
           exit 1
