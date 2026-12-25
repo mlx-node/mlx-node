@@ -24,7 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use napi::{Error, Result};
 use rand::RngExt;
@@ -36,7 +36,7 @@ use super::super::*;
 use super::tree_cuda::{env_flag_default, submit_eager_draft_flush_metal};
 use super::tree_metal::{
     bump_mutated_tree_gpu_sync_count, format_abort_gdn_failure_reason, merge_sparse_tree_topk,
-    metal_tree_fixed_max_nodes, metal_tree_lookup_enabled, verify_tree_direct_metal_should_submit,
+    metal_tree_fixed_max_nodes, metal_tree_lookup_enabled,
 };
 use super::{DFlash2ContextCache, DRAFT_VERIFY_ROWS, follow_history, ring_rows, seq_history_ref};
 use crate::array::{DType, MxArray};
@@ -148,6 +148,99 @@ pub(in super::super::super) struct PendingScheduledMultiLaneTreeMetal {
 impl PendingScheduledMultiLaneTreeMetal {
     pub(super) fn seq_ids(&self) -> Vec<SeqId> {
         self.lanes.keys().copied().collect()
+    }
+}
+
+/// Per-lane prefetched DFlash2 lattice entry inside [`MetalMultiLaneDecodeAhead`].
+pub(super) struct MetalMultiLaneDecodeAheadEntry {
+    pub(super) anchor: u32,
+    pub(super) committed: usize,
+    pub(super) cands: MxArray,
+    pub(super) scores: MxArray,
+}
+
+/// Speculative next-cycle batched 5-layer DFlash2 transition lattices kicked
+/// asynchronously alongside `[target_refs, pool_writes, non_eager_taps,
+/// draft_ctx]` in ONE merged Metal CB at the end of
+/// `commit_scheduled_multi_lane_verify_tree_metal_with_continue`.
+pub(in super::super::super) struct MetalMultiLaneDecodeAhead {
+    pub(super) draft_slots: usize,
+    /// Host build + async-submit time of `propose_tree_lattice_arrays_batched`
+    /// paid inside `commit_scheduled_multi_lane_verify_tree_metal_with_continue`,
+    /// added to post-emit wait on consumption so `WaveCostModel::observe_propose`
+    /// observes the true effective propose overhead without distortion. Refunded
+    /// back to `live.record_multi_tree_commit` on `Drop` if ever discarded unused.
+    pub(super) build_elapsed: Duration,
+    pub(super) live: Arc<super::super::super::live::Live>,
+    pub(super) consumed: bool,
+    pub(super) entries: HashMap<SeqId, MetalMultiLaneDecodeAheadEntry>,
+}
+
+impl Drop for MetalMultiLaneDecodeAhead {
+    fn drop(&mut self) {
+        if !self.consumed && !self.build_elapsed.is_zero() {
+            self.live
+                .record_multi_tree_commit(self.build_elapsed.as_secs_f64() * 1e3);
+        }
+    }
+}
+
+/// Ensures GPU wait time captured on `confirm_pending_tree_commit_active_stream`
+/// is always attributed — either into `propose_ms` when `MetalMultiLaneDecodeAhead`
+/// is actually consumed in `record_multi_tree_verify`, or back to
+/// `live.record_tree_commit_wait` on early exit / cache miss / quarantine.
+struct UnattributedTreeCommitWaitGuard {
+    live: Arc<super::super::super::live::Live>,
+    wait: Duration,
+}
+
+impl UnattributedTreeCommitWaitGuard {
+    fn take(&mut self) -> Duration {
+        std::mem::take(&mut self.wait)
+    }
+}
+
+impl Drop for UnattributedTreeCommitWaitGuard {
+    fn drop(&mut self) {
+        if !self.wait.is_zero() {
+            self.live.record_tree_commit_wait(self.wait);
+        }
+    }
+}
+
+/// Direct-Metal multi-lane verify-tree flush schedule: ALWAYS submits at Layer 0
+/// (launching GPU compute in ~0.15 ms while CPU encodes L1..L3) and uses clean
+/// 12-layer QSA wave boundaries (`0 | 3 | 15 | 27` for `layers >= 32`, matching
+/// solo's `verify_tree_solo_metal_should_submit`) so waves stay under MLX's
+/// 153-dispatch ops CB cap with zero 1-dispatch orphan finalize CBs.
+#[inline]
+const fn verify_lanes_tree_direct_metal_should_submit(layer_idx: usize, num_layers: usize) -> bool {
+    if layer_idx == 0 {
+        return true;
+    }
+    if num_layers >= 32 {
+        matches!(layer_idx, 3 | 15 | 27)
+    } else if num_layers > 8 {
+        layer_idx == 3 || layer_idx == num_layers / 2
+    } else {
+        layer_idx == 3
+    }
+}
+
+impl MetalMultiLaneDecodeAhead {
+    pub(super) fn remove_seq(&mut self, seq: SeqId) {
+        self.entries.remove(&seq);
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn bytes_held(&self) -> u64 {
+        self.entries.values().fold(0u64, |acc, entry| {
+            acc.saturating_add(entry.cands.nbytes() as u64)
+                .saturating_add(entry.scores.nbytes() as u64)
+        })
     }
 }
 
@@ -853,7 +946,7 @@ impl Decoder {
         if !self.weights.skips_row_prefetch(&emb_key) {
             self.weights.prefetch_table_rows(&emb_key, &all_emb_rows)?;
         }
-        {
+        let mut pending_ple = {
             let ple_refs: Vec<(&[u32], &[u32], &[i32])> = lanes
                 .iter()
                 .map(|l| {
@@ -864,8 +957,12 @@ impl Decoder {
                     )
                 })
                 .collect();
-            self.prefetch_tree_ple_rows_lanes(&ple_refs)?;
-        }
+            let pending = self.begin_async_ple_tree_lanes(&ple_refs)?;
+            if pending.is_none() {
+                self.prefetch_tree_ple_rows_lanes(&ple_refs)?;
+            }
+            pending
+        };
 
         let emb = self
             .weights
@@ -1021,7 +1118,6 @@ impl Decoder {
 
         let direct_metal = self.weights.direct_identity_ready(layers)
             && crate::engine::persistence::compiled_forward_backend_available();
-        let ple_pinned = self.weights.pinned_ple_bytes() > 0;
         let mut next_normed: Option<MxArray> = None;
 
         // 3. Single concatenated 40/48-layer forward pass across all lanes!
@@ -1030,18 +1126,23 @@ impl Decoder {
             let layer_x = if has_ple {
                 let width = x.shape_at(2)?;
                 let ple_emb = {
-                    let ple_refs: Vec<(&[u32], &[u32], &[i32])> = lanes
-                        .iter()
-                        .map(|l| {
-                            (
-                                l.state.history.as_slice(),
-                                l.tree.tokens.as_slice(),
-                                l.tree.parent.as_slice(),
-                            )
-                        })
-                        .collect();
                     let ple_started = Instant::now();
-                    let ple_emb = self.ple_embeddings_tree_lanes(&ple_refs, i, dtype)?;
+                    let ple_emb = match self.finish_async_ple(&mut pending_ple, i, dtype)? {
+                        Some(emb) => emb,
+                        None => {
+                            let ple_refs: Vec<(&[u32], &[u32], &[i32])> = lanes
+                                .iter()
+                                .map(|l| {
+                                    (
+                                        l.state.history.as_slice(),
+                                        l.tree.tokens.as_slice(),
+                                        l.tree.parent.as_slice(),
+                                    )
+                                })
+                                .collect();
+                            self.ple_embeddings_tree_lanes(&ple_refs, i, dtype)?
+                        }
+                    };
                     self.weights.live.record_tree_ple(ple_started.elapsed());
                     ple_emb
                 };
@@ -1183,7 +1284,7 @@ impl Decoder {
                 }
             }
 
-            if !direct_metal || verify_tree_direct_metal_should_submit(i, layers, ple_pinned) {
+            if !direct_metal || verify_lanes_tree_direct_metal_should_submit(i, layers) {
                 if let Some(ref normed) = carried_normed {
                     self.submit(&[&next, normed], "qwen4::decoder::verify_lanes_tree_layer")?;
                 } else {
@@ -3006,13 +3107,19 @@ impl Inner {
         start_fault_epoch: u64,
         mutated_seqs: &[SeqId],
         context: &str,
+        all_streams: bool,
     ) -> Result<()> {
         if !any_mutated || *gpu_completed {
             return Ok(());
         }
         bump_mutated_tree_gpu_sync_count();
-        let sync_res =
-            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(context);
+        let sync_res = if all_streams {
+            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(context)
+        } else {
+            crate::transformer::paged_kv_cache_adapter::synchronize_active_gpu_stream_checked(
+                context,
+            )
+        };
         let faulted = self
             .decoder
             .paged
@@ -3039,6 +3146,69 @@ impl Inner {
             return Err(Error::from_reason(reason));
         }
         *gpu_completed = true;
+        Ok(())
+    }
+
+    /// Synchronously evaluate and confirm any pending Metal tree-commit writes
+    /// on the thread's active GPU stream (avoiding an empty `Stream::generation()`
+    /// synchronize CB on hot multi-lane entry). On failure, drains, discards
+    /// pending commit/pool-write state, and quarantines EVERY owning sequence.
+    fn confirm_pending_tree_commit_active_stream(
+        &mut self,
+        default_owner: SeqId,
+        ctx: &str,
+    ) -> Result<()> {
+        if !self.decoder.has_pending_tree_commit() {
+            return Ok(());
+        }
+        let owners = self.decoder.pending_tree_commit_owners().to_vec();
+        let res = (|| -> Result<()> {
+            if self.decoder.has_new_tree_commit_pool_fault() {
+                return Err(Error::from_reason(format!(
+                    "paged KV adapter already hit a GPU sync fault before deferred tree commit in {ctx}"
+                )));
+            }
+            let pool_writes = if self.decoder.has_deferred_tree_commit_pool_writes {
+                self.decoder
+                    .paged
+                    .as_ref()
+                    .map(
+                        crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
+                    )
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let refs: Vec<&MxArray> = self
+                .decoder
+                .pending_tree_commit_flush
+                .iter()
+                .chain(pool_writes.iter())
+                .collect();
+            if !refs.is_empty() {
+                MxArray::eval_arrays_with_context(&refs, ctx)?;
+            }
+            let sync_ctx = format!("{ctx}::sync");
+            crate::transformer::paged_kv_cache_adapter::synchronize_active_gpu_stream_checked(
+                &sync_ctx,
+            )?;
+            self.decoder.clear_pending_tree_commit_confirmed();
+            Ok(())
+        })();
+        if let Err(err) = res {
+            crate::array::synchronize();
+            self.decoder.discard_pending_tree_commit();
+            if owners.is_empty() {
+                self.decoder
+                    .mark_tree_commit_failed(default_owner, err.reason.clone());
+            } else {
+                for owner in owners {
+                    self.decoder
+                        .mark_tree_commit_failed(owner, err.reason.clone());
+                }
+            }
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -3091,6 +3261,7 @@ impl Inner {
             start_fault_epoch,
             &mutated_seqs,
             context,
+            true,
         );
         if res.is_ok()
             && let Some(slot) = self.draft.as_mut()
@@ -3114,20 +3285,37 @@ impl Inner {
             return Ok(None);
         };
         // Confirm any prior pending Metal tree commit (solo deferred or prior
-        // multi-lane async commit) cleanly via checked GPU sync BEFORE checking
-        // per-lane quarantines so a failed prior commit quarantines ONLY its
-        // own committed owners without collaterally failing healthy peers.
+        // multi-lane async commit + merged DecodeAhead) cleanly via checked
+        // active-stream GPU sync BEFORE checking per-lane quarantines so a
+        // failed prior commit quarantines ONLY its own committed owners without
+        // collaterally failing healthy peers.
+        let had_multi_decode_ahead = self
+            .draft
+            .as_ref()
+            .is_some_and(|s| s.metal_multi_lane_decode_ahead.is_some());
+        let mut decode_ahead_wait = Duration::ZERO;
         if self.decoder.has_pending_tree_commit() {
             let wait_started = Instant::now();
-            let _ = self.decoder.eval_and_quarantine_pending_tree_commit(
+            let wait_res = self.confirm_pending_tree_commit_active_stream(
                 lanes[0].seq_id,
                 "qwen4::decoder::multi_lane_tree_entry",
             );
-            self.decoder
-                .weights
-                .live
-                .record_tree_commit_wait(wait_started.elapsed());
+            let waited = wait_started.elapsed();
+            if wait_res.is_err() {
+                if let Some(slot) = self.draft.as_mut() {
+                    slot.metal_multi_lane_decode_ahead = None;
+                }
+                self.decoder.weights.live.record_tree_commit_wait(waited);
+            } else if had_multi_decode_ahead {
+                decode_ahead_wait = waited;
+            } else {
+                self.decoder.weights.live.record_tree_commit_wait(waited);
+            }
         }
+        let mut wait_guard = UnattributedTreeCommitWaitGuard {
+            live: Arc::clone(&self.decoder.weights.live),
+            wait: decode_ahead_wait,
+        };
         let mut quarantined: Vec<(usize, Error)> = Vec::new();
         let mut healthy_indices: Vec<usize> = Vec::with_capacity(lanes.len());
         let mut is_healthy = vec![false; lanes.len()];
@@ -3145,9 +3333,13 @@ impl Inner {
                 lanes,
                 &per_lane_greedy,
                 false,
+                &mut wait_guard,
             );
         }
         if healthy_indices.is_empty() {
+            if let Some(slot) = self.draft.as_mut() {
+                slot.metal_multi_lane_decode_ahead = None;
+            }
             let mut out: Vec<Option<Result<ScheduledSoloTreeVerifyResult>>> =
                 (0..lanes.len()).map(|_| None).collect();
             for (idx, err) in quarantined {
@@ -3195,6 +3387,7 @@ impl Inner {
             &mut healthy_lanes,
             &healthy_greedy,
             true,
+            &mut wait_guard,
         );
         for (&orig_idx, h_req) in healthy_indices.iter().zip(healthy_lanes) {
             lanes[orig_idx].rng = h_req.rng;
@@ -3229,6 +3422,7 @@ impl Inner {
         lanes: &mut [ScheduledMultiLaneTreeLaneRequest<'_>],
         per_lane_greedy: &[bool],
         allow_ar_only: bool,
+        wait_guard: &mut UnattributedTreeCommitWaitGuard,
     ) -> Result<Option<Vec<Result<ScheduledSoloTreeVerifyResult>>>> {
         let num_lanes = lanes.len();
         let max_total_rows = super::super::lanes::verify_lane_max_total_rows()
@@ -3244,7 +3438,7 @@ impl Inner {
             // survived into the inner pass.
             if inner.decoder.has_pending_tree_commit() {
                 let wait_started = Instant::now();
-                let wait = inner.decoder.eval_and_quarantine_pending_tree_commit(
+                let wait = inner.confirm_pending_tree_commit_active_stream(
                     lanes[0].seq_id,
                     "qwen4::decoder::multi_lane_tree_entry",
                 );
@@ -3254,6 +3448,9 @@ impl Inner {
                     .live
                     .record_tree_commit_wait(wait_started.elapsed());
                 if let Err(err) = wait {
+                    if let Some(slot) = inner.draft.as_mut() {
+                        slot.metal_multi_lane_decode_ahead = None;
+                    }
                     for req in lanes.iter() {
                         inner.decoder.check_tree_commit_failed(req.seq_id)?;
                     }
@@ -3262,6 +3459,7 @@ impl Inner {
             }
 
             let mut lane_speculative: Vec<bool> = lanes.iter().map(|req| req.speculative).collect();
+            let mut lane_follow_dirty = vec![false; num_lanes];
 
             // 1. Drain active taps + batch-sync DFlash2 contexts + sync SAM lookup.
             for req in lanes.iter() {
@@ -3283,8 +3481,11 @@ impl Inner {
                 let decoder_history = inner.decoder.history.as_slice();
                 let rows_map = &inner.rows;
 
-                let mut batch_append_ready: Vec<(SeqId, Vec<u32>)> = Vec::new();
-                for req in lanes.iter() {
+                let mut batch_append_ready: Vec<(usize, SeqId, Vec<u32>)> = Vec::new();
+                for (idx, req) in lanes.iter().enumerate() {
+                    if let Some(lane) = slot.lanes.get_mut(&req.seq_id) {
+                        lane.metal_decode_ahead = None;
+                    }
                     if !req.speculative {
                         continue;
                     }
@@ -3309,20 +3510,21 @@ impl Inner {
                             .validate_context_for_append(&lane.context, history.len() - base)
                             .is_ok()
                     {
-                        batch_append_ready.push((req.seq_id, history[base..].to_vec()));
+                        batch_append_ready.push((idx, req.seq_id, history[base..].to_vec()));
                     }
                 }
                 if batch_append_ready.len() >= 2 {
                     let mut extracted: Vec<(
+                        usize,
                         SeqId,
                         super::DraftLane,
                         Vec<u32>,
                         DFlash2AppendRollback,
                     )> = Vec::with_capacity(batch_append_ready.len());
-                    for (seq, kept_tokens) in batch_append_ready {
+                    for (idx, seq, kept_tokens) in batch_append_ready {
                         if let Some(lane) = slot.lanes.remove(&seq) {
                             match lane.context.snapshot_for_append_lazy(kept_tokens.len()) {
-                                Ok(rb) => extracted.push((seq, lane, kept_tokens, rb)),
+                                Ok(rb) => extracted.push((idx, seq, lane, kept_tokens, rb)),
                                 Err(_) => {
                                     slot.lanes.insert(seq, lane);
                                 }
@@ -3330,47 +3532,52 @@ impl Inner {
                         }
                     }
                     if extracted.len() < 2 {
-                        for (seq, lane, ..) in extracted {
+                        for (_, seq, lane, ..) in extracted {
                             slot.lanes.insert(seq, lane);
                         }
                     } else {
                         let rb_refs: Vec<&DFlash2AppendRollback> =
-                            extracted.iter().map(|(_, _, _, rb)| rb).collect();
+                            extracted.iter().map(|(_, _, _, _, rb)| rb).collect();
                         if DFlash2ContextCache::materialize_append_rollbacks(
                             &rb_refs,
                             "dflash2::snapshot_for_multi_lane_tree_metal_append",
                         )
                         .is_err()
                         {
-                            for (seq, lane, ..) in extracted {
+                            for (_, seq, lane, ..) in extracted {
                                 slot.lanes.insert(seq, lane);
                             }
                         } else {
                             let fused_all = {
                                 let lane_taps: Vec<&[MxArray]> = extracted
                                     .iter()
-                                    .map(|(_, lane, _, _)| lane.pending_taps[0].hidden.as_slice())
+                                    .map(|(_, _, lane, _, _)| {
+                                        lane.pending_taps[0].hidden.as_slice()
+                                    })
                                     .collect();
                                 model.fuse_context_batched(&lane_taps)
                             };
                             let batch_res = fused_all.and_then(|fused| {
                                 let mut refs: Vec<(&mut DFlash2ContextCache, &[u32])> = extracted
                                     .iter_mut()
-                                    .map(|(_, lane, toks, _)| (&mut lane.context, toks.as_slice()))
+                                    .map(|(_, _, lane, toks, _)| {
+                                        (&mut lane.context, toks.as_slice())
+                                    })
                                     .collect();
                                 DFlash2ContextCache::append_batched(&model, &fused, &mut refs)
                             });
                             match batch_res {
                                 Ok(()) => {
-                                    for (seq, mut lane, _, _) in extracted {
+                                    for (idx, seq, mut lane, _, _) in extracted {
                                         lane.pending_taps.clear();
                                         lane.pre_propose_rollback = None;
                                         lane.context.clear_pre_propose_handles();
+                                        lane_follow_dirty[idx] = true;
                                         slot.lanes.insert(seq, lane);
                                     }
                                 }
                                 Err(_) => {
-                                    for (seq, mut lane, _, rb) in extracted {
+                                    for (_, seq, mut lane, _, rb) in extracted {
                                         if lane.context.restore_append_rollback(rb).is_err() {
                                             lane.context.reset();
                                         }
@@ -3405,16 +3612,18 @@ impl Inner {
                         return Ok(None);
                     };
                     let passes = std::mem::take(&mut lane.pending_taps);
-                    if (!passes.is_empty()
-                        || usize::try_from(lane.context.logical_len()).ok() != Some(pos))
-                        && follow_history(&model, &mut lane.context, &passes, history).is_err()
+                    if !passes.is_empty()
+                        || usize::try_from(lane.context.logical_len()).ok() != Some(pos)
                     {
-                        lane.context.reset();
-                        if allow_ar_only {
-                            lane_speculative[idx] = false;
-                            continue;
+                        lane_follow_dirty[idx] = true;
+                        if follow_history(&model, &mut lane.context, &passes, history).is_err() {
+                            lane.context.reset();
+                            if allow_ar_only {
+                                lane_speculative[idx] = false;
+                                continue;
+                            }
+                            return Ok(None);
                         }
-                        return Ok(None);
                     }
                     if usize::try_from(lane.context.logical_len()).ok() != Some(pos) {
                         if allow_ar_only {
@@ -3588,12 +3797,19 @@ impl Inner {
             let mut lattices: Vec<Option<DraftLattice>> = (0..num_lanes).map(|_| None).collect();
             let mut ran_dflash2 = false;
             let mut propose_ms = 0.0f64;
+            let mut used_decode_ahead = false;
+            let mut prefetched_multi = inner
+                .draft
+                .as_mut()
+                .and_then(|slot| slot.metal_multi_lane_decode_ahead.take());
 
             if spec_indices.is_empty() {
+                prefetched_multi = None;
                 // Only healthy AR peer(s) remain after isolating quarantined
                 // lanes: skip DFlash2 propose completely and execute 1-node AR
                 // trees via `verify_lanes_tree_metal`.
             } else if skip_propose {
+                prefetched_multi = None;
                 let any_sam_hit = lookups.iter().any(|opt| {
                     opt.as_ref().is_some_and(|q| {
                         q.match_len >= LookupIndex::MIN_MATCH && !q.proposals.is_empty()
@@ -3655,82 +3871,160 @@ impl Inner {
                     }
                 }
             } else {
-                // Run ONE batched DFlash2 lattice proposal across all speculative lanes!
+                // Consume `MetalMultiLaneDecodeAhead` entries prefetched during
+                // the previous wave's commit when `(seq_id, anchor, committed,
+                // draft_slots)` match, and only run batched DFlash2 for any
+                // remaining unmatched speculative lanes.
                 let propose_started = Instant::now();
                 let draft_slots = draft_model.config.block_size;
-                let mut extracted: Vec<(usize, SeqId, super::DraftLane)> =
-                    Vec::with_capacity(spec_indices.len());
-                let mut anchors: Vec<u32> = Vec::with_capacity(spec_indices.len());
-                let mut missing_lane = false;
-                {
-                    let slot = inner.draft.as_mut().ok_or_else(|| {
-                        Error::from_reason(
-                            "Qwen4 scheduled multi-lane Metal tree missing draft slot",
-                        )
-                    })?;
-                    for &idx in &spec_indices {
-                        let seq = lanes[idx].seq_id;
-                        if let Some(lane) = slot.lanes.remove(&seq) {
-                            extracted.push((idx, seq, lane));
-                            anchors.push(lanes[idx].anchor);
-                        } else {
-                            for (_, s, l) in extracted.drain(..) {
-                                slot.lanes.insert(s, l);
+                let ahead_build_elapsed = prefetched_multi
+                    .as_ref()
+                    .map_or(Duration::ZERO, |ahead| ahead.build_elapsed);
+                let mut missing_spec_indices: Vec<usize> = Vec::with_capacity(spec_indices.len());
+                let mut hit_entries: Vec<(usize, MxArray, MxArray)> = Vec::new();
+                if let Some(ref mut ahead) = prefetched_multi {
+                    if ahead.draft_slots == draft_slots {
+                        for &idx in &spec_indices {
+                            let req = &lanes[idx];
+                            let matched = !lane_follow_dirty[idx]
+                                && ahead.entries.get(&req.seq_id).is_some_and(|e| {
+                                    e.anchor == req.anchor
+                                        && e.committed == req.first_position as usize
+                                });
+                            if matched
+                                && let Some(entry) = ahead.entries.remove(&req.seq_id)
+                            {
+                                hit_entries.push((idx, entry.cands, entry.scores));
+                            } else {
+                                missing_spec_indices.push(idx);
                             }
-                            missing_lane = true;
-                            break;
+                        }
+                    } else {
+                        missing_spec_indices.extend_from_slice(&spec_indices);
+                    }
+                    // Free any unmatched lanes' GPU tensors immediately while
+                    // retaining `build_elapsed` + `live` until `record_multi_tree_verify`.
+                    ahead.entries.clear();
+                } else {
+                    missing_spec_indices.extend_from_slice(&spec_indices);
+                }
+
+                used_decode_ahead = !hit_entries.is_empty();
+                if !used_decode_ahead {
+                    prefetched_multi = None;
+                }
+                if !hit_entries.is_empty() {
+                    let wait_res = {
+                        let wait_refs: Vec<&MxArray> = hit_entries
+                            .iter()
+                            .flat_map(|(_, c, s)| [c, s])
+                            .collect();
+                        MxArray::eval_arrays_with_context(
+                            &wait_refs,
+                            "qwen4::multi_lane_tree_decode_ahead_wait",
+                        )
+                    };
+                    if wait_res.is_err() {
+                        for (idx, _, _) in hit_entries {
+                            missing_spec_indices.push(idx);
+                        }
+                    } else {
+                        for (idx, cands, scores) in hit_entries {
+                            match draft_model.lattice_from_arrays(&cands, &scores, draft_slots) {
+                                Ok(lattice) => {
+                                    lattices[idx] = Some(lattice);
+                                    ran_dflash2 = true;
+                                }
+                                Err(_) => {
+                                    missing_spec_indices.push(idx);
+                                }
+                            }
                         }
                     }
                 }
+
+                let mut missing_lane = false;
+                if !missing_spec_indices.is_empty() {
+                    missing_spec_indices.sort_unstable();
+                    let mut extracted: Vec<(usize, SeqId, super::DraftLane)> =
+                        Vec::with_capacity(missing_spec_indices.len());
+                    let mut anchors: Vec<u32> = Vec::with_capacity(missing_spec_indices.len());
+                    {
+                        let slot = inner.draft.as_mut().ok_or_else(|| {
+                            Error::from_reason(
+                                "Qwen4 scheduled multi-lane Metal tree missing draft slot",
+                            )
+                        })?;
+                        for &idx in &missing_spec_indices {
+                            let seq = lanes[idx].seq_id;
+                            if let Some(lane) = slot.lanes.remove(&seq) {
+                                extracted.push((idx, seq, lane));
+                                anchors.push(lanes[idx].anchor);
+                            } else {
+                                for (_, s, l) in extracted.drain(..) {
+                                    slot.lanes.insert(s, l);
+                                }
+                                missing_lane = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !missing_lane {
+                        ran_dflash2 = true;
+                        let batch_lattices = {
+                            let mut ctx_refs: Vec<&mut DFlash2ContextCache> = extracted
+                                .iter_mut()
+                                .map(|(_, _, lane)| &mut lane.context)
+                                .collect();
+                            draft_model.propose_tree_lattice_batched(
+                                &mut inner.decoder.draft_view_with_limit(None),
+                                &mut ctx_refs,
+                                &anchors,
+                                draft_slots,
+                            )
+                        };
+                        if let Some(slot) = inner.draft.as_mut() {
+                            let mut res_iter = batch_lattices.into_iter();
+                            for (idx, seq, mut lane) in extracted {
+                                match res_iter.next() {
+                                    Some(Ok(lattice)) => {
+                                        lane.context.clear_pre_propose_handles();
+                                        lattices[idx] = Some(lattice);
+                                    }
+                                    Some(Err(_)) | None => {
+                                        lane.context = DFlash2ContextCache::new_with_guard_slots(
+                                            &draft_model.config,
+                                            crate::models::qwen3_5::dflash2::DRAFT_RING_GUARD_SLOTS,
+                                        );
+                                        lane.pending_taps.clear();
+                                        lane.pre_propose_rollback = None;
+                                        lane_speculative[idx] = false;
+                                    }
+                                }
+                                slot.lanes.insert(seq, lane);
+                            }
+                        }
+                    }
+                }
+
                 if missing_lane {
                     if allow_ar_only {
                         lane_speculative.fill(false);
                     } else {
                         return Ok(None);
                     }
-                } else {
-                    ran_dflash2 = true;
-                    let batch_lattices = {
-                        let mut ctx_refs: Vec<&mut DFlash2ContextCache> = extracted
-                            .iter_mut()
-                            .map(|(_, _, lane)| &mut lane.context)
-                            .collect();
-                        draft_model.propose_tree_lattice_batched(
-                            &mut inner.decoder.draft_view_with_limit(None),
-                            &mut ctx_refs,
-                            &anchors,
-                            draft_slots,
-                        )
-                    };
-                    if let Some(slot) = inner.draft.as_mut() {
-                        let mut res_iter = batch_lattices.into_iter();
-                        for (idx, seq, mut lane) in extracted {
-                            match res_iter.next() {
-                                Some(Ok(lattice)) => {
-                                    lane.context.clear_pre_propose_handles();
-                                    lattices[idx] = Some(lattice);
-                                }
-                                Some(Err(_)) | None => {
-                                    lane.context = DFlash2ContextCache::new_with_guard_slots(
-                                        &draft_model.config,
-                                        crate::models::qwen3_5::dflash2::DRAFT_RING_GUARD_SLOTS,
-                                    );
-                                    lane.pending_taps.clear();
-                                    lane.pre_propose_rollback = None;
-                                    lane_speculative[idx] = false;
-                                }
-                            }
-                            slot.lanes.insert(seq, lane);
-                        }
+                } else if !lane_speculative.iter().any(|&s| s) {
+                    if !allow_ar_only {
+                        return Ok(None);
                     }
-                    if !lane_speculative.iter().any(|&s| s) {
-                        if !allow_ar_only {
-                            return Ok(None);
-                        }
-                        ran_dflash2 = false;
+                    ran_dflash2 = false;
+                } else if ran_dflash2 {
+                    let ahead_prefix = if used_decode_ahead {
+                        ahead_build_elapsed + wait_guard.wait
                     } else {
-                        propose_ms = propose_started.elapsed().as_secs_f64() * 1e3;
-                    }
+                        Duration::ZERO
+                    };
+                    propose_ms = (ahead_prefix + propose_started.elapsed()).as_secs_f64() * 1e3;
                 }
             }
 
@@ -4324,6 +4618,7 @@ impl Inner {
                 start_fault_epoch,
                 &mutated_seqs,
                 "qwen4::multi_lane_tree_verify_readback::sync",
+                false,
             ) {
                 for entry in open_entries {
                     inner.rollback_aborted_metal_tree_lane_kv(entry.seq_id, entry.tree_len);
@@ -4421,6 +4716,12 @@ impl Inner {
                 propose_ms,
                 verify_ms,
             );
+            if used_decode_ahead && ran_dflash2 {
+                if let Some(ref mut ahead) = prefetched_multi {
+                    ahead.consumed = true;
+                }
+                let _ = wait_guard.take();
+            }
             inner
                 .decoder
                 .weights
@@ -4573,10 +4874,31 @@ impl Inner {
 
     /// Commit clamped accepted paths from an open multi-lane Metal VerifyTree
     /// wave with Track D3-C async commit flush + Stage-A eager DFlash2 context
-    /// append (`fuse_context_batched` + `append_batched`).
+    /// append (`append_taps_batched_store_multi`) + single-CB merged
+    /// `MetalMultiLaneDecodeAhead`.
     pub(in super::super::super) fn commit_scheduled_multi_lane_verify_tree_metal(
         &mut self,
         commits: &[ScheduledMultiLaneTreeCommit<'_>],
+    ) -> Result<Vec<Result<()>>> {
+        self.commit_scheduled_multi_lane_verify_tree_metal_inner(commits, None)
+    }
+
+    /// Commit clamped accepted paths from an open multi-lane Metal VerifyTree
+    /// wave, filtering speculative next-cycle `MetalMultiLaneDecodeAhead` to
+    /// ONLY lanes with `will_continue[i] == true` (skipping multi-lane
+    /// DecodeAhead completely whenever `< 2` lanes will continue).
+    pub(in super::super::super) fn commit_scheduled_multi_lane_verify_tree_metal_with_continue(
+        &mut self,
+        commits: &[ScheduledMultiLaneTreeCommit<'_>],
+        will_continue: &[bool],
+    ) -> Result<Vec<Result<()>>> {
+        self.commit_scheduled_multi_lane_verify_tree_metal_inner(commits, Some(will_continue))
+    }
+
+    fn commit_scheduled_multi_lane_verify_tree_metal_inner(
+        &mut self,
+        commits: &[ScheduledMultiLaneTreeCommit<'_>],
+        will_continue: Option<&[bool]>,
     ) -> Result<Vec<Result<()>>> {
         if commits.is_empty() {
             return Ok(Vec::new());
@@ -4592,6 +4914,9 @@ impl Inner {
         let mut noncontig_count = 0usize;
 
         self.in_decode_pass(|inner| {
+            if let Some(slot) = inner.draft.as_mut() {
+                slot.metal_multi_lane_decode_ahead = None;
+            }
             // Confirm wave-level GPU completion ONCE if not already verified at readback.
             let sync_check_info = inner
                 .draft
@@ -4616,6 +4941,7 @@ impl Inner {
                     start_fault_epoch,
                     &mutated_seqs,
                     "qwen4::multi_lane_tree_commit_wait::sync",
+                    false,
                 ) {
                     let abort_seqs: Vec<(SeqId, usize)> = inner
                         .draft
@@ -4662,6 +4988,10 @@ impl Inner {
                 capture: Option<(usize, super::super::super::prefix_state::Cell)>,
             }
             let mut pending_checkpoints: Vec<PendingLaneCheckpoint> = Vec::new();
+            let mut committed_anchors: HashMap<SeqId, (u32, usize)> =
+                HashMap::with_capacity(commits.len());
+            let mut committed_will_continue: HashMap<SeqId, bool> =
+                HashMap::with_capacity(commits.len());
 
             for (commit_idx, commit) in commits.iter().enumerate() {
                 let seq_id = commit.seq_id;
@@ -4763,11 +5093,15 @@ impl Inner {
                         }
                     };
                     inner.sync_saved_history_from_decoder();
+                    if let Some(&next_anchor) = commit.emitted_tokens.last() {
+                        committed_anchors.insert(seq_id, (next_anchor, inner.decoder.history.len()));
+                    }
                     if let Some(slot) = inner.draft.as_mut()
                         && let Some(lane) = slot.lanes.get_mut(&seq_id)
                     {
                         lane.pre_propose_rollback = None;
                         lane.context.clear_pre_propose_handles();
+                        lane.metal_decode_ahead = None;
                         if lane.active_turn
                             && let Some(taps) = accepted_taps
                         {
@@ -4810,6 +5144,9 @@ impl Inner {
                         }
                     }
                     committed_seqs.push(seq_id);
+                    let lane_will_continue = will_continue
+                        .is_none_or(|flags| flags.get(commit_idx).copied().unwrap_or(false));
+                    committed_will_continue.insert(seq_id, lane_will_continue);
                     committed_keep_sum += keep;
                     committed_draft_accepted_sum += keep.saturating_sub(1);
                     committed_lane_count += 1;
@@ -4838,6 +5175,7 @@ impl Inner {
                 slot.pending_multi_lane_tree_metal = None;
             }
 
+            let mut ahead_build_elapsed = Duration::ZERO;
             if !committed_seqs.is_empty() {
                 // Determine committed lanes qualifying for Track D3-C Stage-A
                 // eager DFlash2 context append.
@@ -4882,149 +5220,31 @@ impl Inner {
                     .into_iter()
                     .partition(|(seq_id, _)| eager_ready.iter().any(|(s, _)| s == seq_id));
 
-                // 1. Flush target commit writes (PLE conv + QSA index planes + KV
-                //    compaction pool writes + non-eager taps) asynchronously FIRST
-                //    so GPU begins executing immediately and a draft error can never
-                //    fail already-committed target turns.
-                let target_flush_res = (|| -> Result<(bool, bool)> {
-                    let pool_writes = inner
-                        .decoder
-                        .paged
-                        .as_ref()
-                        .map(
-                            crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
-                        )
-                        .unwrap_or_default();
-                    let had_pool_writes = !pool_writes.is_empty();
-                    let cap =
-                        target_flush_arrays.len() + pool_writes.len() + non_eager_taps.len() * 8;
-                    let mut target_refs: Vec<&MxArray> = Vec::with_capacity(cap);
-                    let mut seen: HashSet<usize> = HashSet::with_capacity(cap);
-                    for a in target_flush_arrays.iter().chain(pool_writes.iter()) {
-                        if seen.insert(a.as_raw_ptr() as usize) {
-                            target_refs.push(a);
-                        }
-                    }
-                    for (_, rows) in &non_eager_taps {
-                        for a in rows {
-                            if seen.insert(a.as_raw_ptr() as usize) {
-                                target_refs.push(a);
-                            }
-                        }
-                    }
-                    let submitted_any = !target_refs.is_empty();
-                    if submitted_any {
-                        MxArray::flush_graph_barrier_with_context(
-                            &target_refs,
-                            "qwen4::draft::commit_multi_lane_tree_metal",
-                        )?;
-                    }
-                    if let Some(adapter) = inner.decoder.paged.as_mut() {
-                        adapter.mark_pending_pool_writes_submitted();
-                    }
-                    Ok((submitted_any, had_pool_writes))
-                })();
-                match target_flush_res {
-                    Ok((submitted_any, had_pool_writes)) => {
-                        if submitted_any || had_pool_writes {
-                            inner
-                                .decoder
-                                .record_pending_tree_commit_seqs(&committed_seqs);
-                            if had_pool_writes {
-                                inner.decoder.has_submitted_tree_commit_pool_writes = true;
-                                inner.decoder.record_pending_tree_commit_pool_fault_epoch();
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        crate::array::synchronize();
-                        if let Some(adapter) = inner.decoder.paged.as_mut() {
-                            adapter.discard_pending_pool_writes();
-                        }
-                        inner.decoder.discard_pending_tree_commit();
-                        for &seq_id in &committed_seqs {
-                            inner
-                                .decoder
-                                .mark_tree_commit_failed(seq_id, err.reason.clone());
-                        }
-                        return Err(err);
-                    }
-                }
-
-                if !pending_checkpoints.is_empty() {
-                    if inner.decoder.has_pending_tree_commit() {
-                        let owners = inner.decoder.pending_tree_commit_owners().to_vec();
-                        if let Err(err) = inner
-                            .decoder
-                            .eval_pending_tree_commit("qwen4::prefix::multi_lane_tree_checkpoint")
-                        {
-                            crate::array::synchronize();
-                            if let Some(adapter) = inner.decoder.paged.as_mut() {
-                                adapter.discard_pending_pool_writes();
-                            }
-                            inner.decoder.discard_pending_tree_commit();
-                            for owner in owners {
-                                inner
-                                    .decoder
-                                    .mark_tree_commit_failed(owner, err.reason.clone());
-                            }
-                            for &seq_id in &committed_seqs {
-                                inner
-                                    .decoder
-                                    .mark_tree_commit_failed(seq_id, err.reason.clone());
-                            }
-                            return Err(err);
-                        }
-                    }
-                    let mut failed_ckpt_seqs: Vec<SeqId> = Vec::new();
-                    let prev_active = inner.active_seq;
-                    for ckpt in pending_checkpoints {
-                        let seq_id = ckpt.seq_id;
-                        if inner.decoder.check_tree_commit_failed(seq_id).is_err() {
-                            continue;
-                        }
-                        let ckpt_res = inner.activate_paged_seq(seq_id).and_then(|()| {
-                            if let Some((boundary, cell)) = ckpt.capture {
-                                inner.store_bf16_decode_checkpoint_checked_inner(
-                                    seq_id, boundary, cell, true,
-                                )
-                            } else {
-                                inner.maybe_capture_bf16_decode_checkpoint_checked(seq_id)
-                            }
-                        });
-                        if let Err(err) = ckpt_res {
-                            crate::array::synchronize();
-                            inner
-                                .decoder
-                                .mark_tree_commit_failed(seq_id, err.reason.clone());
-                            results[ckpt.commit_idx] = Err(err);
-                            committed_seqs.retain(|&s| s != seq_id);
-                            committed_keep_sum = committed_keep_sum.saturating_sub(ckpt.keep);
-                            committed_draft_accepted_sum = committed_draft_accepted_sum
-                                .saturating_sub(ckpt.keep.saturating_sub(1));
-                            committed_lane_count = committed_lane_count.saturating_sub(1);
-                            if ckpt.is_noncontig {
-                                noncontig_count = noncontig_count.saturating_sub(1);
-                            }
-                            failed_ckpt_seqs.push(seq_id);
-                        }
-                    }
-                    if let Some(prev) = prev_active
-                        && inner.active_seq != Some(prev)
-                    {
-                        let _ = inner.activate_paged_seq(prev);
-                    }
-                    if !failed_ckpt_seqs.is_empty() {
-                        eager_ready.retain(|(seq_id, _)| !failed_ckpt_seqs.contains(seq_id));
-                    }
-                }
-
-                // 2. Track D3-C Stage-A eager DFlash2 context append: fuse +
-                //    project + append accepted target taps into each ready draft
-                //    lane's ring KV cache and flush asynchronously BEFORE
-                //    returning so CPU detokenization/emit/scheduler overlaps GPU!
+                // Steady-state fast path (no decode checkpoint boundary and at
+                // least one eager draft lane) — ONE SINGLE merged CB for
+                // `[target_flush_arrays, pool_writes, non_eager_taps,
+                // fallback_tap_seqs, draft_flush, cands..., scores...]`:
+                // - Builds compiled context append (`append_taps_batched_store_multi`)
+                //   AND, when `>= 2` continuing lanes qualify (`will_continue == true`),
+                //   builds next-cycle batched 5L DFlash2
+                //   `propose_tree_lattice_arrays_batched_graph_only`
+                //   lazily BEFORE submitting anything to MLX.
+                // - If `propose` graph build fails BEFORE calling `async_eval`:
+                //   restore pre-propose handles and submit `[target_flush_arrays,
+                //   pool_writes, non_eager_taps, fallback_tap_seqs, draft_flush]`
+                //   cleanly in ONE CB.
+                // - If `with_fail_next_eager_draft_async_eval` injects a synthetic
+                //   failure BEFORE MLX runs: restore pre-propose + append rollbacks
+                //   and fall through to the dedicated target-only flush so existing
+                //   fault-isolation invariants stay intact.
+                // - If a REAL `async_eval` fails after target commit writes were
+                //   included in the eval list: NEVER swallow it — restore draft
+                //   lanes, synchronize, discard pending commit/pool writes,
+                //   quarantine EVERY owner, and fail closed (`Err`).
+                let mut merged_submitted = false;
                 let mut fallback_tap_seqs: Vec<SeqId> = Vec::new();
-                if !eager_ready.is_empty()
+                if pending_checkpoints.is_empty()
+                    && !eager_ready.is_empty()
                     && let Some(slot) = inner.draft.as_mut()
                 {
                     let decoder = &mut inner.decoder;
@@ -5035,10 +5255,12 @@ impl Inner {
                         Vec<u32>,
                         DFlash2AppendRollback,
                     )> = Vec::with_capacity(eager_ready.len());
-                    for (seq, kept_tokens) in eager_ready {
+                    for &(seq, ref kept_tokens) in &eager_ready {
                         if let Some(lane) = slot.lanes.remove(&seq) {
                             match lane.context.snapshot_for_append_lazy(kept_tokens.len()) {
-                                Ok(rb) => extracted.push((seq, lane, kept_tokens, rb)),
+                                Ok(rb) => {
+                                    extracted.push((seq, lane, kept_tokens.clone(), rb));
+                                }
                                 Err(err) => {
                                     tracing::warn!(
                                         "Qwen4Exp draft: Metal eager commit snapshot failed for seq {seq} ({err}); deferring to next wave"
@@ -5057,92 +5279,413 @@ impl Inner {
                             "dflash2::snapshot_for_commit_eager_append_metal",
                         ) {
                             tracing::warn!(
-                                "Qwen4Exp draft: Metal eager commit rollback materialization failed ({err}); deferring to next wave"
+                                "Qwen4Exp draft: Metal eager commit rollback materialization failed ({err}); falling back to target-only commit"
                             );
                             for (seq, lane, ..) in extracted {
                                 slot.lanes.insert(seq, lane);
                                 fallback_tap_seqs.push(seq);
                             }
                         } else {
-                            let fused_all = {
-                                let lane_taps: Vec<&[MxArray]> = extracted
-                                    .iter()
-                                    .map(|(_, lane, _, _)| lane.pending_taps[0].hidden.as_slice())
-                                    .collect();
-                                model.fuse_context_batched(&lane_taps)
-                            };
-                            let batch_res = fused_all.and_then(|fused| {
-                                let mut refs: Vec<(&mut DFlash2ContextCache, &[u32])> = extracted
-                                    .iter_mut()
-                                    .map(|(_, lane, toks, _)| (&mut lane.context, toks.as_slice()))
-                                    .collect();
-                                DFlash2ContextCache::append_batched(&model, &fused, &mut refs)
-                            });
-                            let draft_res = batch_res.and_then(|()| {
-                                let mut draft_flush: Vec<&MxArray> = Vec::new();
-                                for (_, lane, _, _) in &extracted {
-                                    lane.context.collect_arrays(&mut draft_flush);
+                            let batch_res = {
+                                let mut lane_taps: Vec<&[MxArray]> =
+                                    Vec::with_capacity(extracted.len());
+                                let mut refs: Vec<(&mut DFlash2ContextCache, &[u32])> =
+                                    Vec::with_capacity(extracted.len());
+                                for (_, lane, toks, _) in &mut extracted {
+                                    lane_taps.push(lane.pending_taps[0].hidden.as_slice());
+                                    refs.push((&mut lane.context, toks.as_slice()));
                                 }
-                                if let Err(err) = submit_eager_draft_flush_metal(&draft_flush) {
-                                    // NEVER run unchecked `crate::array::synchronize()`
-                                    // before confirming the already-submitted async target
-                                    // commit above, or it would swallow Metal's one-shot
-                                    // stream error for committed target turns.
-                                    match crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
-                                        "qwen4::draft::eager_flush_err_sync",
-                                    ) {
-                                        Ok(()) => {
-                                            if !decoder.has_deferred_tree_commit_writes() {
-                                                if decoder.has_new_tree_commit_pool_fault() {
-                                                    let owners = decoder
-                                                        .pending_tree_commit_owners()
-                                                        .to_vec();
-                                                    decoder.discard_pending_tree_commit();
-                                                    for owner in owners {
-                                                        decoder.mark_tree_commit_failed(
-                                                            owner,
-                                                            "paged KV adapter hit a GPU sync fault during multi-lane tree commit".to_string(),
-                                                        );
-                                                    }
+                                model.append_taps_batched_store_multi(&lane_taps, &mut refs)
+                            };
+                            match batch_res {
+                                Ok(()) => {
+                                    // Build optional next-cycle batched 5L DFlash2 lattice lazily
+                                    // ONLY for lanes with `will_continue == true` (skipping
+                                    // multi-lane DecodeAhead whenever `< 2` lanes continue).
+                                    let draft_slots = model.config.block_size;
+                                    #[cfg(any(test, feature = "test-hooks"))]
+                                    let hooks_clear = slot.forced.is_none()
+                                        && slot.drawn.is_none()
+                                        && slot.drawn_once.is_none()
+                                        && slot.confidence.is_none()
+                                        && !slot.capture_context
+                                        && slot.fail_at.is_none();
+                                    #[cfg(not(any(test, feature = "test-hooks")))]
+                                    let hooks_clear = true;
+                                    let direct_metal = decoder
+                                        .weights
+                                        .direct_identity_ready(decoder.config.num_hidden_layers)
+                                        && crate::engine::persistence::compiled_forward_backend_available();
+                                    let vocab_size = decoder.config.vocab_size;
+                                    let ctx_window = decoder.context_window;
+                                    let ahead_meta: Vec<(usize, SeqId, u32, usize)> = extracted
+                                        .iter()
+                                        .enumerate()
+                                        .filter_map(|(idx, (seq, ..))| {
+                                            if !committed_will_continue
+                                                .get(seq)
+                                                .copied()
+                                                .unwrap_or(false)
+                                            {
+                                                return None;
+                                            }
+                                            committed_anchors.get(seq).copied().and_then(
+                                                |(anchor, pos)| {
+                                                    ((anchor as usize) < vocab_size
+                                                        && pos < ctx_window)
+                                                        .then_some((idx, *seq, anchor, pos))
+                                                },
+                                            )
+                                        })
+                                        .collect();
+                                    let ahead_lanes_count = ahead_meta.len();
+                                    let ahead_max_ctx_len = ahead_meta
+                                        .iter()
+                                        .map(|&(_, _, _, pos)| pos)
+                                        .max()
+                                        .unwrap_or(0);
+                                    let hysteresis_skips = ahead_lanes_count >= 2
+                                        && slot.tree_fixed_max_nodes.is_none()
+                                        && metal_tree_fixed_max_nodes().is_none()
+                                        && slot
+                                            .hysteresis
+                                            .is_in_ar(ahead_lanes_count, ahead_max_ctx_len)
+                                        && slot
+                                            .hysteresis
+                                            .cooldown_remaining(
+                                                ahead_lanes_count,
+                                                ahead_max_ctx_len,
+                                            )
+                                            > 0;
+
+                                    let mut ahead_pairs: Vec<(
+                                        SeqId,
+                                        u32,
+                                        usize,
+                                        MxArray,
+                                        MxArray,
+                                    )> = Vec::new();
+                                    let mut ahead_started_opt: Option<Instant> = None;
+                                    if ahead_lanes_count >= 2
+                                        && draft_slots > 0
+                                        && direct_metal
+                                        && slot.tree_enabled
+                                        && hooks_clear
+                                        && !hysteresis_skips
+                                    {
+                                        let ahead_started = Instant::now();
+                                        let anchors: Vec<u32> = ahead_meta
+                                            .iter()
+                                            .map(|&(_, _, anchor, _)| anchor)
+                                            .collect();
+                                        let _ = decoder.prefetch_window_rows(&anchors, &[], true);
+                                        let pairs = {
+                                            let mut ctx_refs: Vec<&mut DFlash2ContextCache> =
+                                                Vec::with_capacity(ahead_meta.len());
+                                            let mut next_ahead = 0usize;
+                                            for (idx, (_, lane, _, _)) in
+                                                extracted.iter_mut().enumerate()
+                                            {
+                                                if next_ahead < ahead_meta.len()
+                                                    && ahead_meta[next_ahead].0 == idx
+                                                {
+                                                    lane.context.save_pre_propose_handles();
+                                                    ctx_refs.push(&mut lane.context);
+                                                    next_ahead += 1;
+                                                }
+                                            }
+                                            model.propose_tree_lattice_arrays_batched_graph_only(
+                                                &mut decoder.draft_view_with_limit(None),
+                                                &mut ctx_refs,
+                                                &anchors,
+                                                draft_slots,
+                                            )
+                                        };
+                                        let mut propose_ok = pairs.len() == ahead_meta.len()
+                                            && pairs.iter().all(Result::is_ok);
+                                        if propose_ok {
+                                            ahead_pairs.reserve(ahead_meta.len());
+                                            for (&(_, seq, anchor, pos), pair_res) in
+                                                ahead_meta.iter().zip(pairs)
+                                            {
+                                                if let Ok((cands, scores)) = pair_res {
+                                                    ahead_pairs.push((
+                                                        seq, anchor, pos, cands, scores,
+                                                    ));
                                                 } else {
-                                                    decoder
-                                                        .clear_pending_tree_commit_confirmed();
+                                                    propose_ok = false;
+                                                    break;
                                                 }
                                             }
                                         }
-                                        Err(sync_err) => {
-                                            let owners = decoder
-                                                .pending_tree_commit_owners()
-                                                .to_vec();
-                                            crate::array::synchronize();
-                                            decoder.discard_pending_tree_commit();
-                                            for owner in owners {
-                                                decoder.mark_tree_commit_failed(
-                                                    owner,
-                                                    sync_err.reason.clone(),
+                                        if propose_ok && !ahead_pairs.is_empty() {
+                                            ahead_started_opt = Some(ahead_started);
+                                        } else {
+                                            // Propose graph build failed BEFORE `async_eval`:
+                                            // nothing has been submitted yet; restore pre-propose
+                                            // handles and still flush commit + draft append cleanly
+                                            // in the single CB below.
+                                            tracing::warn!(
+                                                "Qwen4Exp draft: multi-lane Metal DecodeAhead propose build failed; restoring pre-propose handles and flushing commit + draft append"
+                                            );
+                                            ahead_pairs.clear();
+                                            for &(idx, ..) in &ahead_meta {
+                                                extracted[idx].1.context.restore_pre_propose_handles();
+                                            }
+                                        }
+                                    }
+
+                                    // Check synthetic fault injection BEFORE calling MLX `async_eval`.
+                                    if let Err(err) = submit_eager_draft_flush_metal(&[]) {
+                                        tracing::warn!(
+                                            "Qwen4Exp draft: Metal commit synthetic eager draft flush failure ({err}); restoring draft rollbacks and flushing target commit alone"
+                                        );
+                                        slot.metal_multi_lane_decode_ahead = None;
+                                        for (seq, mut lane, _, rb) in extracted {
+                                            lane.context.restore_pre_propose_handles();
+                                            if let Err(rb_err) =
+                                                lane.context.restore_append_rollback(rb)
+                                            {
+                                                tracing::warn!(
+                                                    "Qwen4Exp draft: Metal eager commit rollback failed for seq {seq} ({rb_err}); resetting draft context"
+                                                );
+                                                lane.context.reset();
+                                            }
+                                            slot.lanes.insert(seq, lane);
+                                            fallback_tap_seqs.push(seq);
+                                        }
+                                    } else {
+                                        // ONE SINGLE merged CB: `[target_flush_arrays, pool_writes,
+                                        // non_eager_taps, fallback_tap_seqs, draft_flush, cands...,
+                                        // scores...]` with DecodeAhead outputs placed LAST for MLX
+                                        // LIFO execution order.
+                                        let (submit_res, submitted_target, had_pool_writes) = {
+                                            let pool_writes = decoder
+                                                .paged
+                                                .as_ref()
+                                                .map(
+                                                    crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
+                                                )
+                                                .unwrap_or_default();
+                                            let had_pool_writes = !pool_writes.is_empty();
+                                            let mut draft_flush: Vec<&MxArray> =
+                                                Vec::with_capacity(extracted.len() * 12);
+                                            for (_, lane, _, _) in &extracted {
+                                                lane.context.collect_arrays(&mut draft_flush);
+                                            }
+                                            let cap = target_flush_arrays.len()
+                                                + pool_writes.len()
+                                                + non_eager_taps.len() * 8
+                                                + fallback_tap_seqs.len() * 8
+                                                + draft_flush.len()
+                                                + ahead_pairs.len() * 2;
+                                            let mut merged_refs: Vec<&MxArray> =
+                                                Vec::with_capacity(cap);
+                                            let mut seen: HashSet<usize> =
+                                                HashSet::with_capacity(cap);
+                                            // Reserve DecodeAhead output pointers up front so they
+                                            // appear unconditionally LAST.
+                                            for (_, _, _, cands, scores) in &ahead_pairs {
+                                                seen.insert(cands.as_raw_ptr() as usize);
+                                                seen.insert(scores.as_raw_ptr() as usize);
+                                            }
+                                            let mut submitted_target = had_pool_writes;
+                                            for a in
+                                                target_flush_arrays.iter().chain(pool_writes.iter())
+                                            {
+                                                submitted_target = true;
+                                                if seen.insert(a.as_raw_ptr() as usize) {
+                                                    merged_refs.push(a);
+                                                }
+                                            }
+                                            for (_, rows) in &non_eager_taps {
+                                                for a in rows {
+                                                    submitted_target = true;
+                                                    if seen.insert(a.as_raw_ptr() as usize) {
+                                                        merged_refs.push(a);
+                                                    }
+                                                }
+                                            }
+                                            if !fallback_tap_seqs.is_empty() {
+                                                for (seq_id, rows) in &eager_tap_fallback {
+                                                    if fallback_tap_seqs.contains(seq_id) {
+                                                        for a in rows {
+                                                            submitted_target = true;
+                                                            if seen.insert(a.as_raw_ptr() as usize)
+                                                            {
+                                                                merged_refs.push(a);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            for &a in &draft_flush {
+                                                push_unique_unevaluated(
+                                                    a,
+                                                    &mut merged_refs,
+                                                    &mut seen,
+                                                );
+                                            }
+                                            let mut tail_seen: HashSet<usize> =
+                                                HashSet::with_capacity(ahead_pairs.len() * 2);
+                                            for (_, _, _, cands, scores) in &ahead_pairs {
+                                                if tail_seen.insert(cands.as_raw_ptr() as usize) {
+                                                    merged_refs.push(cands);
+                                                }
+                                                if tail_seen.insert(scores.as_raw_ptr() as usize) {
+                                                    merged_refs.push(scores);
+                                                }
+                                            }
+                                            let submit_ctx = if !ahead_pairs.is_empty() {
+                                                "qwen4::multi_lane_tree_decode_ahead"
+                                            } else {
+                                                "qwen4::draft::eager_append_batched_metal"
+                                            };
+                                            let res = if decoder.has_new_tree_commit_pool_fault() {
+                                                Err(Error::from_reason(
+                                                    "paged KV adapter already hit a GPU sync fault before multi-lane tree commit",
+                                                ))
+                                            } else if !merged_refs.is_empty() {
+                                                MxArray::async_eval_arrays_with_context(
+                                                    &merged_refs,
+                                                    submit_ctx,
+                                                )
+                                            } else {
+                                                Ok(())
+                                            };
+                                            drop(merged_refs);
+                                            drop(draft_flush);
+                                            (res, submitted_target, had_pool_writes)
+                                        };
+
+                                        match submit_res {
+                                            Ok(()) => {
+                                                if let Some(adapter) = decoder.paged.as_mut() {
+                                                    adapter.mark_pending_pool_writes_submitted();
+                                                }
+                                                if submitted_target {
+                                                    decoder.record_pending_tree_commit_seqs(
+                                                        &committed_seqs,
+                                                    );
+                                                    if had_pool_writes {
+                                                        decoder
+                                                            .has_submitted_tree_commit_pool_writes =
+                                                            true;
+                                                        decoder
+                                                            .record_pending_tree_commit_pool_fault_epoch();
+                                                    }
+                                                }
+                                                for (_, lane, _, _) in &mut extracted {
+                                                    lane.pending_taps.clear();
+                                                    lane.pre_propose_rollback = None;
+                                                    lane.context.clear_pre_propose_handles();
+                                                    lane.metal_decode_ahead = None;
+                                                }
+                                                if !ahead_pairs.is_empty()
+                                                    && let Some(ahead_started) = ahead_started_opt
+                                                {
+                                                    let build_elapsed = ahead_started.elapsed();
+                                                    let mut entries =
+                                                        HashMap::with_capacity(ahead_pairs.len());
+                                                    for (seq, anchor, committed, cands, scores) in
+                                                        ahead_pairs
+                                                    {
+                                                        entries.insert(
+                                                            seq,
+                                                            MetalMultiLaneDecodeAheadEntry {
+                                                                anchor,
+                                                                committed,
+                                                                cands,
+                                                                scores,
+                                                            },
+                                                        );
+                                                    }
+                                                    slot.metal_multi_lane_decode_ahead =
+                                                        Some(MetalMultiLaneDecodeAhead {
+                                                            draft_slots,
+                                                            build_elapsed,
+                                                            live: Arc::clone(
+                                                                &decoder.weights.live,
+                                                            ),
+                                                            consumed: false,
+                                                            entries,
+                                                        });
+                                                    ahead_build_elapsed = build_elapsed;
+                                                }
+                                                for (seq, lane, _, _) in extracted {
+                                                    slot.lanes.insert(seq, lane);
+                                                }
+                                                merged_submitted = true;
+                                            }
+                                            Err(err) => {
+                                                slot.metal_multi_lane_decode_ahead = None;
+                                                for (seq, mut lane, _, rb) in extracted {
+                                                    lane.context.restore_pre_propose_handles();
+                                                    if let Err(rb_err) =
+                                                        lane.context.restore_append_rollback(rb)
+                                                    {
+                                                        tracing::warn!(
+                                                            "Qwen4Exp draft: Metal eager commit rollback failed for seq {seq} ({rb_err}); resetting draft context"
+                                                        );
+                                                        lane.context.reset();
+                                                    }
+                                                    slot.lanes.insert(seq, lane);
+                                                    fallback_tap_seqs.push(seq);
+                                                }
+                                                if submitted_target
+                                                    || decoder.has_pending_tree_commit()
+                                                {
+                                                    tracing::warn!(
+                                                        "Qwen4Exp draft: Metal merged multi-lane commit async_eval failed ({err}); quarantining all committed owners"
+                                                    );
+                                                    let existing_owners = decoder
+                                                        .pending_tree_commit_owners()
+                                                        .to_vec();
+                                                    crate::array::synchronize();
+                                                    if let Some(adapter) = decoder.paged.as_mut() {
+                                                        adapter.discard_pending_pool_writes();
+                                                    }
+                                                    decoder.discard_pending_tree_commit();
+                                                    for owner in existing_owners {
+                                                        decoder.mark_tree_commit_failed(
+                                                            owner,
+                                                            err.reason.clone(),
+                                                        );
+                                                    }
+                                                    for &seq_id in &committed_seqs {
+                                                        decoder.mark_tree_commit_failed(
+                                                            seq_id,
+                                                            err.reason.clone(),
+                                                        );
+                                                    }
+                                                    return Err(err);
+                                                }
+                                                if let Err(sync_err) = crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                                                    "qwen4::draft::merged_multi_err_sync",
+                                                ) {
+                                                    crate::array::synchronize();
+                                                    for &seq_id in &committed_seqs {
+                                                        decoder.mark_tree_commit_failed(
+                                                            seq_id,
+                                                            sync_err.reason.clone(),
+                                                        );
+                                                    }
+                                                    return Err(sync_err);
+                                                }
+                                                tracing::warn!(
+                                                    "Qwen4Exp draft: Metal draft-only eager commit async_eval failed ({err}); restored draft rollbacks and falling back to target flush"
                                                 );
                                             }
                                         }
                                     }
-                                    return Err(err);
-                                }
-                                Ok(())
-                            });
-                            match draft_res {
-                                Ok(()) => {
-                                    for (seq, mut lane, _, _) in extracted {
-                                        lane.pending_taps.clear();
-                                        lane.pre_propose_rollback = None;
-                                        lane.context.clear_pre_propose_handles();
-                                        slot.lanes.insert(seq, lane);
-                                    }
                                 }
                                 Err(err) => {
                                     tracing::warn!(
-                                        "Qwen4Exp draft: Metal eager commit append_batched failed ({err}); restoring draft rollbacks and keeping pending_taps"
+                                        "Qwen4Exp draft: Metal eager commit append_batched failed ({err}); restoring draft rollbacks and flushing target commit alone"
                                     );
                                     for (seq, mut lane, _, rb) in extracted {
-                                        if let Err(rb_err) = lane.context.restore_append_rollback(rb)
+                                        if let Err(rb_err) =
+                                            lane.context.restore_append_rollback(rb)
                                         {
                                             tracing::warn!(
                                                 "Qwen4Exp draft: Metal eager commit rollback failed for seq {seq} ({rb_err}); resetting draft context"
@@ -5157,23 +5700,312 @@ impl Inner {
                         }
                     }
                 }
-                if !fallback_tap_seqs.is_empty() {
-                    let mut fallback_flush: Vec<&MxArray> = Vec::new();
-                    for (seq_id, rows) in &eager_tap_fallback {
-                        if fallback_tap_seqs.contains(seq_id) {
-                            fallback_flush.extend(rows.iter());
+
+                if !merged_submitted {
+                    // 1. Flush target commit writes (PLE conv + QSA index planes + KV
+                    //    compaction pool writes + non-eager / fallback taps) asynchronously
+                    //    FIRST so a draft error can never fail committed target turns and
+                    //    decode checkpoints confirm cleanly before publishing.
+                    let target_flush_res = (|| -> Result<(bool, bool)> {
+                        let pool_writes = inner
+                            .decoder
+                            .paged
+                            .as_ref()
+                            .map(
+                                crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
+                            )
+                            .unwrap_or_default();
+                        let had_pool_writes = !pool_writes.is_empty();
+                        let cap = target_flush_arrays.len()
+                            + pool_writes.len()
+                            + non_eager_taps.len() * 8
+                            + fallback_tap_seqs.len() * 8;
+                        let mut target_refs: Vec<&MxArray> = Vec::with_capacity(cap);
+                        let mut seen: HashSet<usize> = HashSet::with_capacity(cap);
+                        for a in target_flush_arrays.iter().chain(pool_writes.iter()) {
+                            if seen.insert(a.as_raw_ptr() as usize) {
+                                target_refs.push(a);
+                            }
+                        }
+                        for (_, rows) in &non_eager_taps {
+                            for a in rows {
+                                if seen.insert(a.as_raw_ptr() as usize) {
+                                    target_refs.push(a);
+                                }
+                            }
+                        }
+                        if !fallback_tap_seqs.is_empty() {
+                            for (seq_id, rows) in &eager_tap_fallback {
+                                if fallback_tap_seqs.contains(seq_id) {
+                                    for a in rows {
+                                        if seen.insert(a.as_raw_ptr() as usize) {
+                                            target_refs.push(a);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let submitted_any = !target_refs.is_empty();
+                        if submitted_any {
+                            MxArray::flush_graph_barrier_with_context(
+                                &target_refs,
+                                "qwen4::draft::commit_multi_lane_tree_metal",
+                            )?;
+                        }
+                        if let Some(adapter) = inner.decoder.paged.as_mut() {
+                            adapter.mark_pending_pool_writes_submitted();
+                        }
+                        Ok((submitted_any, had_pool_writes))
+                    })();
+                    match target_flush_res {
+                        Ok((submitted_any, had_pool_writes)) => {
+                            if submitted_any || had_pool_writes {
+                                inner
+                                    .decoder
+                                    .record_pending_tree_commit_seqs(&committed_seqs);
+                                if had_pool_writes {
+                                    inner.decoder.has_submitted_tree_commit_pool_writes = true;
+                                    inner.decoder.record_pending_tree_commit_pool_fault_epoch();
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            crate::array::synchronize();
+                            if let Some(adapter) = inner.decoder.paged.as_mut() {
+                                adapter.discard_pending_pool_writes();
+                            }
+                            inner.decoder.discard_pending_tree_commit();
+                            for &seq_id in &committed_seqs {
+                                inner
+                                    .decoder
+                                    .mark_tree_commit_failed(seq_id, err.reason.clone());
+                            }
+                            return Err(err);
                         }
                     }
-                    if !fallback_flush.is_empty() {
-                        let _ = MxArray::flush_graph_barrier_with_context(
-                            &fallback_flush,
-                            "qwen4::draft::eager_append_tap_fallback_metal",
-                        );
+
+                    if !pending_checkpoints.is_empty() {
+                        if inner.decoder.has_pending_tree_commit() {
+                            let owners = inner.decoder.pending_tree_commit_owners().to_vec();
+                            if let Err(err) = inner
+                                .decoder
+                                .eval_pending_tree_commit("qwen4::prefix::multi_lane_tree_checkpoint")
+                            {
+                                crate::array::synchronize();
+                                if let Some(adapter) = inner.decoder.paged.as_mut() {
+                                    adapter.discard_pending_pool_writes();
+                                }
+                                inner.decoder.discard_pending_tree_commit();
+                                for owner in owners {
+                                    inner
+                                        .decoder
+                                        .mark_tree_commit_failed(owner, err.reason.clone());
+                                }
+                                for &seq_id in &committed_seqs {
+                                    inner
+                                        .decoder
+                                        .mark_tree_commit_failed(seq_id, err.reason.clone());
+                                }
+                                return Err(err);
+                            }
+                        }
+                        let mut failed_ckpt_seqs: Vec<SeqId> = Vec::new();
+                        let prev_active = inner.active_seq;
+                        for ckpt in pending_checkpoints {
+                            let seq_id = ckpt.seq_id;
+                            if inner.decoder.check_tree_commit_failed(seq_id).is_err() {
+                                continue;
+                            }
+                            let ckpt_res = inner.activate_paged_seq(seq_id).and_then(|()| {
+                                if let Some((boundary, cell)) = ckpt.capture {
+                                    inner.store_bf16_decode_checkpoint_checked_inner(
+                                        seq_id, boundary, cell, true,
+                                    )
+                                } else {
+                                    inner.maybe_capture_bf16_decode_checkpoint_checked(seq_id)
+                                }
+                            });
+                            if let Err(err) = ckpt_res {
+                                crate::array::synchronize();
+                                inner
+                                    .decoder
+                                    .mark_tree_commit_failed(seq_id, err.reason.clone());
+                                results[ckpt.commit_idx] = Err(err);
+                                committed_seqs.retain(|&s| s != seq_id);
+                                committed_keep_sum = committed_keep_sum.saturating_sub(ckpt.keep);
+                                committed_draft_accepted_sum = committed_draft_accepted_sum
+                                    .saturating_sub(ckpt.keep.saturating_sub(1));
+                                committed_lane_count = committed_lane_count.saturating_sub(1);
+                                if ckpt.is_noncontig {
+                                    noncontig_count = noncontig_count.saturating_sub(1);
+                                }
+                                failed_ckpt_seqs.push(seq_id);
+                            }
+                        }
+                        if let Some(prev) = prev_active
+                            && inner.active_seq != Some(prev)
+                        {
+                            let _ = inner.activate_paged_seq(prev);
+                        }
+                        if !failed_ckpt_seqs.is_empty() {
+                            eager_ready.retain(|(seq_id, _)| !failed_ckpt_seqs.contains(seq_id));
+                        }
+
+                        // 2. Post-checkpoint eager DFlash2 context append.
+                        let mut ckpt_fallback_tap_seqs: Vec<SeqId> = Vec::new();
+                        if !eager_ready.is_empty()
+                            && let Some(slot) = inner.draft.as_mut()
+                        {
+                            let decoder = &mut inner.decoder;
+                            let model = Arc::clone(&slot.model);
+                            let mut extracted: Vec<(
+                                SeqId,
+                                super::DraftLane,
+                                Vec<u32>,
+                                DFlash2AppendRollback,
+                            )> = Vec::with_capacity(eager_ready.len());
+                            for (seq, kept_tokens) in eager_ready {
+                                if let Some(lane) = slot.lanes.remove(&seq) {
+                                    match lane.context.snapshot_for_append_lazy(kept_tokens.len()) {
+                                        Ok(rb) => extracted.push((seq, lane, kept_tokens, rb)),
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                "Qwen4Exp draft: Metal eager commit snapshot failed for seq {seq} ({err}); deferring to next wave"
+                                            );
+                                            slot.lanes.insert(seq, lane);
+                                            ckpt_fallback_tap_seqs.push(seq);
+                                        }
+                                    }
+                                }
+                            }
+                            if !extracted.is_empty() {
+                                let rb_refs: Vec<&DFlash2AppendRollback> =
+                                    extracted.iter().map(|(_, _, _, rb)| rb).collect();
+                                if let Err(err) = DFlash2ContextCache::materialize_append_rollbacks(
+                                    &rb_refs,
+                                    "dflash2::snapshot_for_commit_eager_append_metal",
+                                ) {
+                                    tracing::warn!(
+                                        "Qwen4Exp draft: Metal eager commit rollback materialization failed ({err}); deferring to next wave"
+                                    );
+                                    for (seq, lane, ..) in extracted {
+                                        slot.lanes.insert(seq, lane);
+                                        ckpt_fallback_tap_seqs.push(seq);
+                                    }
+                                } else {
+                                    let batch_res = {
+                                        let mut lane_taps: Vec<&[MxArray]> =
+                                            Vec::with_capacity(extracted.len());
+                                        let mut refs: Vec<(&mut DFlash2ContextCache, &[u32])> =
+                                            Vec::with_capacity(extracted.len());
+                                        for (_, lane, toks, _) in &mut extracted {
+                                            lane_taps.push(lane.pending_taps[0].hidden.as_slice());
+                                            refs.push((&mut lane.context, toks.as_slice()));
+                                        }
+                                        model.append_taps_batched_store_multi(&lane_taps, &mut refs)
+                                    };
+                                    let draft_res = batch_res.and_then(|()| {
+                                        let mut draft_flush: Vec<&MxArray> = Vec::new();
+                                        for (_, lane, _, _) in &extracted {
+                                            lane.context.collect_arrays(&mut draft_flush);
+                                        }
+                                        if let Err(err) =
+                                            submit_eager_draft_flush_metal(&draft_flush)
+                                        {
+                                            match crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                                                "qwen4::draft::eager_flush_err_sync",
+                                            ) {
+                                                Ok(()) => {
+                                                    if !decoder.has_deferred_tree_commit_writes() {
+                                                        if decoder.has_new_tree_commit_pool_fault()
+                                                        {
+                                                            let owners = decoder
+                                                                .pending_tree_commit_owners()
+                                                                .to_vec();
+                                                            decoder.discard_pending_tree_commit();
+                                                            for owner in owners {
+                                                                decoder.mark_tree_commit_failed(
+                                                                    owner,
+                                                                    "paged KV adapter hit a GPU sync fault during multi-lane tree commit".to_string(),
+                                                                );
+                                                            }
+                                                        } else {
+                                                            decoder
+                                                                .clear_pending_tree_commit_confirmed();
+                                                        }
+                                                    }
+                                                }
+                                                Err(sync_err) => {
+                                                    let owners = decoder
+                                                        .pending_tree_commit_owners()
+                                                        .to_vec();
+                                                    crate::array::synchronize();
+                                                    decoder.discard_pending_tree_commit();
+                                                    for owner in owners {
+                                                        decoder.mark_tree_commit_failed(
+                                                            owner,
+                                                            sync_err.reason.clone(),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            return Err(err);
+                                        }
+                                        Ok(())
+                                    });
+                                    match draft_res {
+                                        Ok(()) => {
+                                            for (seq, mut lane, _, _) in extracted {
+                                                lane.pending_taps.clear();
+                                                lane.pre_propose_rollback = None;
+                                                lane.context.clear_pre_propose_handles();
+                                                slot.lanes.insert(seq, lane);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                "Qwen4Exp draft: Metal eager commit append_batched failed ({err}); restoring draft rollbacks and keeping pending_taps"
+                                            );
+                                            for (seq, mut lane, _, rb) in extracted {
+                                                if let Err(rb_err) =
+                                                    lane.context.restore_append_rollback(rb)
+                                                {
+                                                    tracing::warn!(
+                                                        "Qwen4Exp draft: Metal eager commit rollback failed for seq {seq} ({rb_err}); resetting draft context"
+                                                    );
+                                                    lane.context.reset();
+                                                }
+                                                slot.lanes.insert(seq, lane);
+                                                ckpt_fallback_tap_seqs.push(seq);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !ckpt_fallback_tap_seqs.is_empty() {
+                            let mut fallback_flush: Vec<&MxArray> = Vec::new();
+                            for (seq_id, rows) in &eager_tap_fallback {
+                                if ckpt_fallback_tap_seqs.contains(seq_id) {
+                                    fallback_flush.extend(rows.iter());
+                                }
+                            }
+                            if !fallback_flush.is_empty() {
+                                let _ = MxArray::flush_graph_barrier_with_context(
+                                    &fallback_flush,
+                                    "qwen4::draft::eager_append_tap_fallback_metal",
+                                );
+                            }
+                        }
                     }
                 }
             }
 
-            let commit_ms = commit_started.elapsed().as_secs_f64() * 1e3;
+            let commit_ms = commit_started
+                .elapsed()
+                .saturating_sub(ahead_build_elapsed)
+                .as_secs_f64()
+                * 1e3;
             if committed_lane_count > 0
                 && let Some(lanes_cnt) = wave_lanes
                 && let Some(slot) = inner.draft.as_mut()
@@ -5230,26 +6062,32 @@ impl Inner {
         }
         let mut to_abort: Vec<PendingMetalMultiLaneTreeLane> = Vec::new();
         let mut needs_sync_info: Option<(u64, Vec<SeqId>)> = None;
-        if let Some(slot) = self.draft.as_mut()
-            && let Some(pending) = slot.pending_multi_lane_tree_metal.as_mut()
-        {
-            let matches_any = seq_ids.iter().any(|seq| pending.lanes.contains_key(seq));
-            if matches_any && pending.any_gdn_in_place_mutated && !pending.gdn_gpu_completed {
-                let mutated: Vec<SeqId> = pending
-                    .lanes
-                    .values()
-                    .filter(|e| e.ticket.gdn_in_place_mutated)
-                    .map(|e| e.seq_id)
-                    .collect();
-                needs_sync_info = Some((pending.start_fault_epoch, mutated));
-            }
+        if let Some(slot) = self.draft.as_mut() {
             for &seq_id in seq_ids {
-                if let Some(entry) = pending.lanes.remove(&seq_id) {
-                    to_abort.push(entry);
+                slot.clear_multi_lane_decode_ahead_for(seq_id);
+                if let Some(lane) = slot.lanes.get_mut(&seq_id) {
+                    lane.metal_decode_ahead = None;
                 }
             }
-            if pending.lanes.is_empty() {
-                slot.pending_multi_lane_tree_metal = None;
+            if let Some(pending) = slot.pending_multi_lane_tree_metal.as_mut() {
+                let matches_any = seq_ids.iter().any(|seq| pending.lanes.contains_key(seq));
+                if matches_any && pending.any_gdn_in_place_mutated && !pending.gdn_gpu_completed {
+                    let mutated: Vec<SeqId> = pending
+                        .lanes
+                        .values()
+                        .filter(|e| e.ticket.gdn_in_place_mutated)
+                        .map(|e| e.seq_id)
+                        .collect();
+                    needs_sync_info = Some((pending.start_fault_epoch, mutated));
+                }
+                for &seq_id in seq_ids {
+                    if let Some(entry) = pending.lanes.remove(&seq_id) {
+                        to_abort.push(entry);
+                    }
+                }
+                if pending.lanes.is_empty() {
+                    slot.pending_multi_lane_tree_metal = None;
+                }
             }
         }
         if to_abort.is_empty() {

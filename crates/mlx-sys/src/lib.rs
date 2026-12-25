@@ -4607,6 +4607,19 @@ unsafe extern "C-unwind" {
         k: i32,
     ) -> *mut mlx_array;
 
+    // 1-dispatch zero-budget Q6_K embedding lookup on Metal (row-major or
+    // Tiled64). Returns null on non-Metal hosts or unsupported inputs so the
+    // caller falls back cleanly.
+    pub fn mlx_q6k_embedding_lookup(
+        ids: *mut mlx_array,
+        w: *mut mlx_array,
+        scales: *mut mlx_array,
+        biases: *mut mlx_array,
+        is_tiled64: bool,
+        out_dtype: i32,
+        k: i32,
+    ) -> *mut mlx_array;
+
     // The DFlash2 4-bit draft context window: a u8 buffer of `slots` rows of
     // `width` values (codes first, then fp16 scale/minimum per 64-value
     // group); row p lives in slot p % slots. The store writes bf16 `rows`

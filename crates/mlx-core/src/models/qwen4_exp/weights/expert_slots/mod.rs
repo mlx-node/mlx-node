@@ -15,7 +15,7 @@ use crate::utils::gguf_gpu::{
     gpu_repack_band, gpu_repack_supports_kind,
 };
 use crate::utils::gguf_read::{
-    Batch, CHUNK_BYTES, PageCacheMode, READ_THREADS, ReadQueue, Reader, ReaderPool, Span,
+    ALIGN, Band, Batch, PageCacheMode, READ_THREADS, ReadQueue, Reader, ReaderPool, Span, Window,
     open_file, plan_ranges, plan_reads, set_nocache,
 };
 #[cfg(not(target_os = "macos"))]
@@ -36,26 +36,29 @@ pub fn direct_residency_available() -> bool {
 }
 
 const DIRECT_READ_BYTES: usize = 64 << 20;
-#[cfg(not(target_os = "macos"))]
-const DIRECT_READ_CHUNK_BYTES_CUDA: usize = 8 << 20;
+const DIRECT_READ_CHUNK_BYTES: usize = 8 << 20;
 const DIRECT_STAGING_SLOTS: usize = 2;
+/// Maximum staging ring slots used by background `DirectFill::start` when host
+/// headroom admits the transient ring (`4 × 64 MiB = 256 MiB`); falls back to
+/// `DIRECT_STAGING_SLOTS` (`2 × 64 MiB = 128 MiB`) when headroom is tight.
+const DIRECT_FILL_RING_SLOTS: usize = 4;
+/// Close a unified `DirectFill` read window across gaps larger than 256 KiB so
+/// non-expert tensors (e.g. dense projections or embeddings between layers) are
+/// never read into staging, while contiguous shard boundaries still coalesce.
+const DIRECT_MAX_GAP_BYTES: u64 = 256 << 10;
 
-/// Upper bound of the aligned staging ring allocated by `start_direct_fill` /
-/// `fill_direct` (`DIRECT_STAGING_SLOTS` buffers of up to
+/// Upper bound of the aligned staging ring reserved by `select_direct_residency`
+/// and partial slot fills (`DIRECT_STAGING_SLOTS` buffers of up to
 /// `DIRECT_READ_BYTES + ALIGN` bytes each).
 pub const fn direct_staging_reserve_bytes() -> u64 {
-    (DIRECT_STAGING_SLOTS as u64) * (DIRECT_READ_BYTES as u64 + crate::utils::gguf_read::ALIGN)
+    (DIRECT_STAGING_SLOTS as u64) * (DIRECT_READ_BYTES as u64 + ALIGN)
 }
 
 /// Per-worker chunk size for `gguf_read::Reader` during direct expert fills:
-/// 8 MiB on CUDA so all 8 reader threads saturate NVMe queues in parallel
-/// within every 64 MiB window, and `CHUNK_BYTES` (16 MiB) on macOS Metal.
+/// 8 MiB on both macOS Metal and CUDA so all 8 reader threads saturate NVMe
+/// queues in parallel within every 64 MiB window.
 fn direct_read_chunk_bytes() -> usize {
-    #[cfg(not(target_os = "macos"))]
-    if crate::accelerator::host_has_cuda() {
-        return DIRECT_READ_CHUNK_BYTES_CUDA;
-    }
-    CHUNK_BYTES
+    DIRECT_READ_CHUNK_BYTES
 }
 /// A slot fill's batch: the bytes of one staging buffer of its ring.
 pub const FILL_BATCH_BYTES: usize = 64 << 20;
@@ -793,27 +796,63 @@ impl DirectRun<'_> {
         if n == 0 || slots == 0 {
             return Err(err("Qwen4 direct GGUF fill has no read windows"));
         }
-        let mut pending: Vec<MxArray> = Vec::new();
+        let use_async_ring = crate::accelerator::supports_async_overlap() && slots >= 2;
+        let gpu_depth = usize::from(use_async_ring);
+        let mut in_flight: Vec<Option<Vec<MxArray>>> = (0..slots).map(|_| None).collect();
         for w in 0..n {
-            if w > 0 && !pending.is_empty() {
-                self.complete(w - 1, &std::mem::take(&mut pending))?;
-            }
-            // Batch `next` reads into the buffer batch `w - 1` repacked
-            // from; `submit_ahead` queued the batches before `slots`.
-            let next = w + slots - 1;
-            if next < n && next >= slots {
-                self.submit(next)?;
-            }
             self.wait(w)?;
-            pending = self.batch(w)?;
-            if !pending.is_empty() {
-                let refs: Vec<&MxArray> = pending.iter().collect();
-                MxArray::async_eval_arrays(&refs);
+            let outputs = if self.uses_cpu_repack(w) {
+                for prev_w in w.saturating_sub(gpu_depth)..w {
+                    let prev_slot = prev_w % slots;
+                    if let Some(outs) = in_flight[prev_slot].take()
+                        && !outs.is_empty()
+                    {
+                        self.complete(prev_w, &outs)?;
+                    }
+                }
+                self.cpu_repack_batch(w)?
+            } else {
+                let outputs = self.gpu_repack_batch(w)?;
+                if use_async_ring && !outputs.is_empty() {
+                    let refs: Vec<&MxArray> = outputs.iter().collect();
+                    MxArray::async_eval_arrays_with_context(
+                        &refs,
+                        "qwen4::slots::direct_gguf_window",
+                    )?;
+                }
+                outputs
+            };
+            let slot = w % slots;
+            in_flight[slot] = Some(outputs);
+            if w >= gpu_depth {
+                let drain_w = w - gpu_depth;
+                let drain_slot = drain_w % slots;
+                if let Some(outs) = in_flight[drain_slot].take()
+                    && !outs.is_empty()
+                {
+                    self.complete(drain_w, &outs)?;
+                }
+                // Batch `next` reads into `staging[drain_slot]`, whose GPU
+                // repack has completed; `submit_ahead` queued `0..slots.min(n)`.
+                let next = drain_w + slots;
+                if next < n {
+                    self.submit(next)?;
+                }
             }
         }
-        if !pending.is_empty() {
-            self.complete(n - 1, &pending)?;
+        for drain_w in n.saturating_sub(gpu_depth)..n {
+            let drain_slot = drain_w % slots;
+            if let Some(outs) = in_flight[drain_slot].take()
+                && !outs.is_empty()
+            {
+                self.complete(drain_w, &outs)?;
+            }
         }
+        // MLX Metal's `array::wait()` (`eval_arrays_with_context`) skips
+        // `CommandEncoder::error_.check()` when a failed command buffer already
+        // signaled its event before `wait()` runs. Verify GPU completion
+        // fail-closed before returning so callers never publish corrupt slots.
+        crate::array::memory::synchronize_checked("qwen4::slots::direct_run_sync")?;
         Ok(())
     }
 
@@ -841,15 +880,15 @@ impl DirectRun<'_> {
         read.map_err(|error| err(format!("GGUF shard '{}': {error}", shard.path.display())))
     }
 
-    fn batch(&mut self, w: usize) -> Result<Vec<MxArray>> {
-        if !gpu_repack_available()
+    fn uses_cpu_repack(&self, w: usize) -> bool {
+        !gpu_repack_available()
             || self.batches[w]
                 .bands
                 .iter()
                 .any(|b| !gpu_repack_supports_kind(self.requests[b.tensor].kind))
-        {
-            return self.cpu_repack_batch(w);
-        }
+    }
+
+    fn gpu_repack_batch(&mut self, w: usize) -> Result<Vec<MxArray>> {
         let (staging, _) = &self.staging[w % self.staging.len()];
         let mut touched = [false; 3];
         for band in &self.batches[w].bands {
@@ -908,194 +947,341 @@ impl DirectRun<'_> {
 
     /// Parallel CPU repack fallback for non-Metal hosts (Windows CUDA Phase 0;
     /// Phase 2 hook point: once CUDA GPU repack kernels implement
-    /// `gpu_repack_band`, `gpu_repack_available()` routes `batch()` there).
-    fn cpu_repack_batch(&mut self, w: usize) -> Result<Vec<MxArray>> {
-        const STRIPE_ROWS: usize = 64;
-        struct StripeJob {
-            name: String,
-            kind: GpuRepackKind,
-            k: usize,
-            row0: usize,
-            rows: usize,
-            src: SendPtr<u8>,
-            src_len: usize,
-            dst: DstPtrs,
-        }
-
-        // Ensure no prior GPU kernel is still reading partial-slot banks
-        // before overwriting their managed/unified storage from CPU threads.
-        crate::array::memory::synchronize();
-
+    /// `gpu_repack_band`, `gpu_repack_available()` routes `rest()` there).
+    fn cpu_repack_batch(&self, w: usize) -> Result<Vec<MxArray>> {
         let (_, staging_ptr) = &self.staging[w % self.staging.len()];
         let batch = &self.batches[w];
-        let mut bank_ptrs: [Option<DstPtrs>; 3] = [None, None, None];
-        let mut jobs = Vec::with_capacity(batch.bands.len());
-
-        for band in &batch.bands {
-            let request = &self.requests[band.tensor];
-            let part = request.part;
-            if request.layout == OutLayout::Tiled64 {
-                return Err(err(format!(
-                    "Qwen4 direct GGUF {} Tiled64 layout requires Metal GPU repack",
-                    self.slots.names[part]
-                )));
-            }
-            let dst = match bank_ptrs[part] {
-                Some(ptrs) => ptrs,
-                None => {
-                    let ptrs = bank_dst_ptrs(&self.slots.banks[part], request.k)?;
-                    bank_ptrs[part] = Some(ptrs);
-                    ptrs
+        let items: Vec<CpuRepackBand<'_>> = batch
+            .bands
+            .iter()
+            .map(|band| {
+                let request = &self.requests[band.tensor];
+                let part = request.part;
+                CpuRepackBand {
+                    name: &self.slots.names[part],
+                    bank: &self.slots.banks[part],
+                    request,
+                    band,
                 }
-            };
-            let base_row0 = request
-                .slot
-                .checked_mul(request.rows)
-                .and_then(|row| row.checked_add(band.row0))
-                .ok_or_else(|| err("Qwen4 direct GGUF destination row overflow"))?;
-            let ty = request.kind.gguf_type();
-            let block_values = ty.block_size();
-            if request.k == 0 || !request.k.is_multiple_of(block_values) {
-                return Err(err(format!(
-                    "Qwen4 direct GGUF {} row width {} is not a multiple of {}",
-                    self.slots.names[part], request.k, block_values
-                )));
-            }
-            let row_bytes = (request.k / block_values) * ty.type_size();
-            if band.bytes != band.rows * row_bytes
-                || band.src_off.saturating_add(band.bytes) > batch.len
-            {
-                return Err(err(format!(
-                    "Qwen4 direct GGUF {} band byte length {} mismatches {} rows x {} B",
-                    self.slots.names[part], band.bytes, band.rows, row_bytes
-                )));
-            }
-            let mut done = 0usize;
-            while done < band.rows {
-                let take = STRIPE_ROWS.min(band.rows - done);
-                let byte_off = band.src_off + done * row_bytes;
-                let byte_len = take * row_bytes;
-                jobs.push(StripeJob {
-                    name: self.slots.names[part].clone(),
-                    kind: request.kind,
-                    k: request.k,
-                    row0: base_row0 + done,
-                    rows: take,
-                    src: SendPtr(staging_ptr.0.wrapping_add(byte_off)),
-                    src_len: byte_len,
-                    dst,
-                });
-                done += take;
-            }
-        }
-
-        let run_job = |job: &StripeJob| -> Result<()> {
-            // SAFETY: `staging_ptr` stays alive and immutable while `batch`
-            // runs; `byte_off + byte_len <= batch.len` was checked above.
-            let src = unsafe { std::slice::from_raw_parts(job.src.0, job.src_len) };
-            if job.kind.is_kquant() {
-                let info = GgufTensorInfo {
-                    name: job.name.clone(),
-                    n_dims: 2,
-                    dims: vec![job.k as u64, job.dst.rows as u64],
-                    tensor_type: job.kind.gguf_type(),
-                    offset: 0,
-                };
-                cpu_kquant_band_into(&info, src, job.row0, job.rows, &job.dst)
-            } else if job.kind == GpuRepackKind::Q8_0Bias {
-                let scales_dst = job
-                    .dst
-                    .scales
-                    .ok_or_else(|| err("Qwen4 Q8_0 direct bank missing scales"))?;
-                let biases_dst = job
-                    .dst
-                    .biases
-                    .ok_or_else(|| err("Qwen4 Q8_0 direct bank missing biases"))?;
-                let affine_dst = DstPtrs {
-                    biases: None,
-                    ..job.dst
-                };
-                decode_affine_band_into(
-                    GgufTensorType::Q8_0,
-                    src,
-                    job.row0,
-                    job.rows,
-                    job.k,
-                    &affine_dst,
-                )?;
-                let per_row = job.k / 32;
-                let first = job.row0 * per_row;
-                let count = job.rows * per_row;
-                // SAFETY: `scales_dst` and `biases_dst` hold
-                // `job.dst.rows * per_row` f16 values; `[first, first + count)`
-                // belongs exclusively to this stripe.
-                unsafe {
-                    let scales =
-                        std::slice::from_raw_parts(scales_dst.0.cast::<u16>().add(first), count);
-                    let biases = std::slice::from_raw_parts_mut(
-                        biases_dst.0.cast::<u16>().add(first),
-                        count,
-                    );
-                    for (bias, &scale) in biases.iter_mut().zip(scales) {
-                        *bias = half::f16::from_f32(half::f16::from_bits(scale).to_f32() * -128.0)
-                            .to_bits();
-                    }
-                }
-                Ok(())
-            } else {
-                decode_affine_band_into(
-                    job.kind.gguf_type(),
-                    src,
-                    job.row0,
-                    job.rows,
-                    job.k,
-                    &job.dst,
-                )
-            }
-        };
-
-        let workers = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(4)
-            .min(jobs.len());
-        if workers <= 1 {
-            for job in &jobs {
-                run_job(job)?;
-            }
-        } else {
-            let next = AtomicUsize::new(0);
-            let failed = AtomicBool::new(false);
-            let first_err: std::sync::Mutex<Option<Error>> = std::sync::Mutex::new(None);
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| {
-                        while !failed.load(Ordering::Acquire) {
-                            let idx = next.fetch_add(1, Ordering::AcqRel);
-                            let Some(job) = jobs.get(idx) else {
-                                break;
-                            };
-                            if let Err(error) = run_job(job) {
-                                failed.store(true, Ordering::Release);
-                                if let Ok(mut slot) = first_err.lock()
-                                    && slot.is_none()
-                                {
-                                    *slot = Some(error);
-                                }
-                                break;
-                            }
-                        }
-                    });
-                }
-            });
-            if let Some(error) = first_err
-                .into_inner()
-                .map_err(|_| err("Qwen4 direct GGUF repack worker panicked"))?
-            {
-                return Err(error);
-            }
-        }
+            })
+            .collect();
+        cpu_repack_bands(*staging_ptr, batch.len, &items)?;
         Ok(Vec::new())
     }
+}
+
+struct CpuRepackBand<'a> {
+    name: &'a str,
+    bank: &'a Weight,
+    request: &'a DirectRequest,
+    band: &'a Band,
+}
+
+fn cpu_repack_bands(
+    staging_ptr: SendPtr<u8>,
+    batch_len: usize,
+    items: &[CpuRepackBand<'_>],
+) -> Result<()> {
+    const STRIPE_ROWS: usize = 64;
+    struct StripeJob {
+        name: String,
+        kind: GpuRepackKind,
+        k: usize,
+        row0: usize,
+        rows: usize,
+        src: SendPtr<u8>,
+        src_len: usize,
+        dst: DstPtrs,
+    }
+
+    // Ensure no prior GPU kernel is still reading partial-slot banks before
+    // overwriting their managed/unified storage from CPU threads, and fail
+    // closed if a preceding async GPU repack window latched an error.
+    crate::array::memory::synchronize_checked("qwen4::slots::cpu_repack_sync")?;
+
+    let mut jobs = Vec::with_capacity(items.len());
+    for item in items {
+        let request = item.request;
+        let band = item.band;
+        if request.layout == OutLayout::Tiled64 {
+            return Err(err(format!(
+                "Qwen4 direct GGUF {} Tiled64 layout requires Metal GPU repack",
+                item.name
+            )));
+        }
+        let dst = bank_dst_ptrs(item.bank, request.k)?;
+        let base_row0 = request
+            .slot
+            .checked_mul(request.rows)
+            .and_then(|row| row.checked_add(band.row0))
+            .ok_or_else(|| err("Qwen4 direct GGUF destination row overflow"))?;
+        let ty = request.kind.gguf_type();
+        let block_values = ty.block_size();
+        if request.k == 0 || !request.k.is_multiple_of(block_values) {
+            return Err(err(format!(
+                "Qwen4 direct GGUF {} row width {} is not a multiple of {}",
+                item.name, request.k, block_values
+            )));
+        }
+        let row_bytes = (request.k / block_values) * ty.type_size();
+        if band.bytes != band.rows * row_bytes
+            || band.src_off.saturating_add(band.bytes) > batch_len
+        {
+            return Err(err(format!(
+                "Qwen4 direct GGUF {} band byte length {} mismatches {} rows x {} B",
+                item.name, band.bytes, band.rows, row_bytes
+            )));
+        }
+        let mut done = 0usize;
+        while done < band.rows {
+            let take = STRIPE_ROWS.min(band.rows - done);
+            let byte_off = band.src_off + done * row_bytes;
+            let byte_len = take * row_bytes;
+            jobs.push(StripeJob {
+                name: item.name.to_owned(),
+                kind: request.kind,
+                k: request.k,
+                row0: base_row0 + done,
+                rows: take,
+                src: SendPtr(staging_ptr.0.wrapping_add(byte_off)),
+                src_len: byte_len,
+                dst,
+            });
+            done += take;
+        }
+    }
+
+    let run_job = |job: &StripeJob| -> Result<()> {
+        // SAFETY: `staging_ptr` stays alive and immutable while `batch`
+        // runs; `byte_off + byte_len <= batch_len` was checked above.
+        let src = unsafe { std::slice::from_raw_parts(job.src.0, job.src_len) };
+        if job.kind.is_kquant() {
+            let info = GgufTensorInfo {
+                name: job.name.clone(),
+                n_dims: 2,
+                dims: vec![job.k as u64, job.dst.rows as u64],
+                tensor_type: job.kind.gguf_type(),
+                offset: 0,
+            };
+            cpu_kquant_band_into(&info, src, job.row0, job.rows, &job.dst)
+        } else if job.kind == GpuRepackKind::Q8_0Bias {
+            let scales_dst = job
+                .dst
+                .scales
+                .ok_or_else(|| err("Qwen4 Q8_0 direct bank missing scales"))?;
+            let biases_dst = job
+                .dst
+                .biases
+                .ok_or_else(|| err("Qwen4 Q8_0 direct bank missing biases"))?;
+            let affine_dst = DstPtrs {
+                biases: None,
+                ..job.dst
+            };
+            decode_affine_band_into(
+                GgufTensorType::Q8_0,
+                src,
+                job.row0,
+                job.rows,
+                job.k,
+                &affine_dst,
+            )?;
+            let per_row = job.k / 32;
+            let first = job.row0 * per_row;
+            let count = job.rows * per_row;
+            // SAFETY: `scales_dst` and `biases_dst` hold
+            // `job.dst.rows * per_row` f16 values; `[first, first + count)`
+            // belongs exclusively to this stripe.
+            unsafe {
+                let scales =
+                    std::slice::from_raw_parts(scales_dst.0.cast::<u16>().add(first), count);
+                let biases =
+                    std::slice::from_raw_parts_mut(biases_dst.0.cast::<u16>().add(first), count);
+                for (bias, &scale) in biases.iter_mut().zip(scales) {
+                    *bias = half::f16::from_f32(half::f16::from_bits(scale).to_f32() * -128.0)
+                        .to_bits();
+                }
+            }
+            Ok(())
+        } else {
+            decode_affine_band_into(
+                job.kind.gguf_type(),
+                src,
+                job.row0,
+                job.rows,
+                job.k,
+                &job.dst,
+            )
+        }
+    };
+
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .min(jobs.len());
+    if workers <= 1 {
+        for job in &jobs {
+            run_job(job)?;
+        }
+    } else {
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let first_err: std::sync::Mutex<Option<Error>> = std::sync::Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while !failed.load(Ordering::Acquire) {
+                        let idx = next.fetch_add(1, Ordering::AcqRel);
+                        let Some(job) = jobs.get(idx) else {
+                            break;
+                        };
+                        if let Err(error) = run_job(job) {
+                            failed.store(true, Ordering::Release);
+                            if let Ok(mut slot) = first_err.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(error);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(error) = first_err
+            .into_inner()
+            .map_err(|_| err("Qwen4 direct GGUF repack worker panicked"))?
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Gap-aware ascending-offset window planner for unified multi-layer
+/// `DirectFill`: sorts all routed-expert tensors across all layers by logical
+/// `(shard, offset)`, merges adjacent tensors (including contiguous shard
+/// boundaries) up to `slot_bytes`, and closes windows across gaps wider than
+/// `max_gap` so non-expert tensors are never read into staging.
+fn plan_direct_windows(
+    infos: &[GgufTensorInfo],
+    source_len: u64,
+    slot_bytes: usize,
+    max_gap: u64,
+    row_multiple: &dyn Fn(usize) -> usize,
+) -> Result<Vec<Window>> {
+    let floor_align = |v: u64| v - v % ALIGN;
+    let ceil_align = |v: u64| v.checked_next_multiple_of(ALIGN);
+    let slot = slot_bytes as u64;
+    let mut order: Vec<usize> = (0..infos.len()).collect();
+    order.sort_by_key(|&i| (infos[i].offset, i));
+
+    let close_window = |file_off: u64, end: u64, bands: Vec<Band>| -> Result<Window> {
+        let end = ceil_align(end)
+            .ok_or_else(|| err("Qwen4 direct GGUF read window end overflows u64"))?
+            .min(source_len);
+        let len = usize::try_from(end - file_off)
+            .map_err(|_| err("Qwen4 direct GGUF read window does not fit in memory"))?;
+        Ok(Window {
+            file_off,
+            len,
+            bands,
+        })
+    };
+
+    let mut windows = Vec::new();
+    let mut open: Option<(u64, u64, Vec<Band>)> = None;
+    let mut prev_end = 0u64;
+    for index in order {
+        let t = &infos[index];
+        let bytes = t.data_size()?;
+        if bytes == 0 {
+            continue;
+        }
+        let rows_u64 = t
+            .dims
+            .iter()
+            .skip(1)
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+            .unwrap_or(0);
+        let (rows, row_bytes) = if rows_u64 == 0 || !bytes.is_multiple_of(rows_u64) {
+            (1usize, bytes)
+        } else {
+            let rows = usize::try_from(rows_u64)
+                .map_err(|_| err(format!("GGUF tensor '{}' has too many rows", t.name)))?;
+            (rows, bytes / rows as u64)
+        };
+        let start = t.offset;
+        let end = start
+            .checked_add(bytes)
+            .filter(|&end| end <= source_len)
+            .ok_or_else(|| {
+                err(format!(
+                    "GGUF tensor '{}' ends past the end of the file ({source_len} bytes)",
+                    t.name
+                ))
+            })?;
+        if start < prev_end {
+            return Err(err(format!(
+                "GGUF tensor '{}' overlaps the tensor before it",
+                t.name
+            )));
+        }
+        prev_end = end;
+        let unit = row_multiple(index).max(1);
+
+        let mut row0 = 0usize;
+        while row0 < rows {
+            let band_start = start + row0 as u64 * row_bytes;
+            let gap_too_large = open
+                .as_ref()
+                .is_some_and(|(_, cur_end, _)| band_start.saturating_sub(*cur_end) > max_gap);
+            if gap_too_large && let Some((fo, en, bs)) = open.take() {
+                windows.push(close_window(fo, en, bs)?);
+            }
+            let (file_off, win_end, bands) =
+                open.get_or_insert_with(|| (floor_align(band_start), band_start, Vec::new()));
+            let limit = file_off.saturating_add(slot);
+            let max_end = if source_len <= limit {
+                source_len
+            } else {
+                floor_align(limit)
+            };
+            let fit = max_end.saturating_sub(band_start) / row_bytes;
+            let left = rows - row0;
+            let take = if fit >= left as u64 {
+                left
+            } else {
+                (fit as usize / unit) * unit
+            };
+            if take == 0 {
+                if bands.is_empty() {
+                    return Err(err(format!(
+                        "GGUF tensor '{}': {unit} row(s) of {row_bytes} bytes do not fit in a \
+                         {slot_bytes}-byte read slot",
+                        t.name
+                    )));
+                }
+                if let Some((fo, en, bs)) = open.take() {
+                    windows.push(close_window(fo, en, bs)?);
+                }
+                continue;
+            }
+            let band_bytes = take as u64 * row_bytes;
+            bands.push(Band {
+                tensor: index,
+                row0,
+                rows: take,
+                src_off: (band_start - *file_off) as usize,
+                bytes: band_bytes as usize,
+            });
+            *win_end = (*win_end).max(band_start + band_bytes);
+            row0 += take;
+        }
+    }
+    if let Some((fo, en, bs)) = open.take() {
+        windows.push(close_window(fo, en, bs)?);
+    }
+    Ok(windows)
 }
 
 #[derive(Default)]
@@ -1139,6 +1325,7 @@ impl DirectFill {
         source: DirectGgufSource,
         rows: Arc<AtomicUsize>,
         live: Arc<super::super::live::Live>,
+        max_ring_slots: usize,
     ) -> Result<Self> {
         let (sender, receiver) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1153,6 +1340,7 @@ impl DirectFill {
             .name("mlx-qwen4-direct-fill".into())
             .spawn(move || {
                 let run = || {
+                    let mut jobs = jobs;
                     let files = match source
                         .shards
                         .iter()
@@ -1223,17 +1411,23 @@ impl DirectFill {
                         });
                         return;
                     }
-                    // Pre-plan all layers (3 coalesced tensors/layer) so we can size and
-                    // allocate ONE reusable staging ring and ONE Reader pool across all layers.
-                    let mut planned = Vec::with_capacity(jobs.len());
-                    for job in jobs {
+                    // Plan all routed-expert tensors across all layers in ONE
+                    // ascending `(shard, offset)` schedule (e.g. UD-Q6_K streams
+                    // `gate/up` L0..39 then `down` L0..39 with zero backward
+                    // seeks and zero layer-boundary pipeline drains), publishing
+                    // each layer as soon as its final band completes GPU eval.
+                    let mut all_requests: Vec<(usize, DirectRequest)> =
+                        Vec::with_capacity(jobs.len() * 3);
+                    let mut all_infos: Vec<GgufTensorInfo> = Vec::with_capacity(jobs.len() * 3);
+                    let mut layer_stats: Vec<Option<DirectFillStats>> =
+                        Vec::with_capacity(jobs.len());
+                    for (job_idx, job) in jobs.iter().enumerate() {
                         if worker_stop.load(Ordering::Acquire) {
                             return;
                         }
-                        let layer = job.layer;
                         let experts: Vec<u32> = (0..job.slots.occupants.len() as u32).collect();
                         let chosen: Vec<usize> = (0..experts.len()).collect();
-                        match plan_direct_layer(
+                        match direct_requests(
                             &source,
                             &job.descriptors,
                             &job.slots,
@@ -1242,10 +1436,14 @@ impl DirectFill {
                             &job.layouts,
                             true,
                         ) {
-                            Ok(plan) => planned.push((job, plan)),
+                            Ok((reqs, infos, stats)) => {
+                                all_requests.extend(reqs.into_iter().map(|req| (job_idx, req)));
+                                all_infos.extend(infos);
+                                layer_stats.push(Some(stats));
+                            }
                             Err(error) => {
                                 let _ = sender.send(DirectFillMessage {
-                                    layer,
+                                    layer: job.layer,
                                     layouts: [OutLayout::RowMajor; 3],
                                     stats: DirectFillStats::default(),
                                     error: Some(error.to_string()),
@@ -1254,18 +1452,40 @@ impl DirectFill {
                             }
                         }
                     }
-                    let ring_slot_len = planned
-                        .iter()
-                        .flat_map(|(_, plan)| plan.batches.iter().map(|b| b.len))
-                        .max()
-                        .unwrap_or(0);
-                    let ring_slots = planned
-                        .iter()
-                        .map(|(_, plan)| plan.batches.len())
-                        .max()
-                        .unwrap_or(0)
-                        .min(DIRECT_STAGING_SLOTS);
-                    if ring_slots == 0 || ring_slot_len == 0 {
+                    let windows = match plan_direct_windows(
+                        &all_infos,
+                        source.len,
+                        DIRECT_READ_BYTES,
+                        DIRECT_MAX_GAP_BYTES,
+                        &|index| {
+                            if all_requests[index].1.layout == OutLayout::Tiled64 {
+                                64
+                            } else {
+                                1
+                            }
+                        },
+                    ) {
+                        Ok(windows) => windows,
+                        Err(error) => {
+                            let _ = sender.send(DirectFillMessage {
+                                layer: first_layer,
+                                layouts: [OutLayout::RowMajor; 3],
+                                stats: DirectFillStats::default(),
+                                error: Some(error.to_string()),
+                            });
+                            return;
+                        }
+                    };
+                    let mut layer_bands_left = vec![0usize; jobs.len()];
+                    for window in &windows {
+                        for band in &window.bands {
+                            let (job_idx, _) = &all_requests[band.tensor];
+                            layer_bands_left[*job_idx] += 1;
+                        }
+                    }
+                    let ring_slot_len = windows.iter().map(|w| w.len).max().unwrap_or(0);
+                    let ring_slots = max_ring_slots.max(1).min(windows.len());
+                    if ring_slots == 0 || ring_slot_len == 0 || layer_bands_left.contains(&0) {
                         let _ = sender.send(DirectFillMessage {
                             layer: first_layer,
                             layouts: [OutLayout::RowMajor; 3],
@@ -1295,6 +1515,22 @@ impl DirectFill {
                             }
                         }
                     }
+                    // Settle zero-copy staging slice views up front before reader threads
+                    // write to `ptr` and before async GPU bands reference `staging`.
+                    {
+                        let refs: Vec<&MxArray> = staging.iter().map(|(arr, _)| arr).collect();
+                        if let Err(error) =
+                            MxArray::eval_arrays_with_context(&refs, "qwen4::slots::staging_views")
+                        {
+                            let _ = sender.send(DirectFillMessage {
+                                layer: first_layer,
+                                layouts: [OutLayout::RowMajor; 3],
+                                stats: DirectFillStats::default(),
+                                error: Some(error.to_string()),
+                            });
+                            return;
+                        }
+                    }
                     let read_at = match DirectGgufReader::new(&source, &file_refs) {
                         Ok(read_at) => read_at,
                         Err(error) => {
@@ -1307,6 +1543,12 @@ impl DirectFill {
                             return;
                         }
                     };
+
+                    struct InFlightDirectSlot {
+                        pending_gpu: Vec<MxArray>,
+                        completed_jobs: Vec<usize>,
+                    }
+
                     std::thread::scope(|scope| {
                         let reader = Reader::start(
                             scope,
@@ -1315,92 +1557,290 @@ impl DirectFill {
                             READ_THREADS,
                             direct_read_chunk_bytes(),
                         );
-                        let mut next_ticket = 0u64;
-                        for (mut job, mut plan) in planned {
+                        let n = windows.len();
+                        let use_async_ring =
+                            crate::accelerator::supports_async_overlap() && ring_slots >= 2;
+                        let gpu_depth = usize::from(use_async_ring);
+                        let mut in_flight: Vec<Option<InFlightDirectSlot>> =
+                            (0..ring_slots).map(|_| None).collect();
+
+                        let admission = || -> Result<()> {
                             if worker_stop.load(Ordering::Acquire) {
-                                reader.stop();
-                                reader.wait_all_issued();
-                                return;
+                                return Err(err("Qwen4 direct GGUF fill stopped"));
                             }
-                            let layer = job.layer;
-                            let slot_count = plan.batches.len().min(staging.len());
-                            let layer_result = (|| -> Result<DirectFillStats> {
+                            if rows.load(Ordering::Acquire) > 0 {
+                                std::thread::yield_now();
+                                if worker_stop.load(Ordering::Acquire) {
+                                    return Err(err("Qwen4 direct GGUF fill stopped"));
+                                }
+                            }
+                            Ok(())
+                        };
+
+                        let submit_window = |w: usize| -> Result<()> {
+                            admission()?;
+                            let (_, ptr) = &staging[w % ring_slots];
+                            reader.submit(w as u64, *ptr, windows[w].len, windows[w].file_off);
+                            Ok(())
+                        };
+
+                        let wait_window = |w: usize| -> Result<()> {
+                            let read = reader.wait(w as u64);
+                            if source.shards.len() == 1 {
+                                return read.map_err(Into::into);
+                            }
+                            let file_off = windows[w].file_off;
+                            let shard = source
+                                .shards
+                                .iter()
+                                .find(|shard| {
+                                    file_off >= shard.base && file_off < shard.base + shard.len
+                                })
+                                .or_else(|| source.shards.last())
+                                .ok_or_else(|| {
+                                    err("Qwen4 direct GGUF window has no source shard")
+                                })?;
+                            read.map_err(|error| {
+                                err(format!("GGUF shard '{}': {error}", shard.path.display()))
+                            })
+                        };
+
+                        let drain_slot = |slot_state: InFlightDirectSlot,
+                                          jobs: &[DirectLayerJob],
+                                          layer_stats: &mut [Option<DirectFillStats>]|
+                         -> Result<bool> {
+                            if !slot_state.pending_gpu.is_empty() {
+                                let refs: Vec<&MxArray> =
+                                    slot_state.pending_gpu.iter().collect();
+                                MxArray::eval_arrays_with_context(
+                                    &refs,
+                                    "qwen4::slots::direct_gguf_window",
+                                )?;
+                            }
+                            if !slot_state.completed_jobs.is_empty() {
+                                // `DirectFill::start` runs on its own worker thread with a
+                                // thread-local Metal `CommandEncoder`. Verify GPU completion
+                                // status fail-closed on this thread before publishing any
+                                // completed layer: `array::wait()` skips `error_.check()`
+                                // when a failed command buffer already signaled its event.
+                                crate::array::memory::synchronize_checked(
+                                    "qwen4::slots::direct_fill_publish_sync",
+                                )?;
                                 source.verify_path()?;
                                 source.verify(&file_refs)?;
-                                let first_ticket = next_ticket;
-                                next_ticket = next_ticket.wrapping_add(plan.batches.len() as u64);
-                                let mut run = DirectRun {
-                                    reader: &reader,
-                                    first_ticket,
-                                    source: &source,
-                                    requests: &plan.requests,
-                                    batches: &plan.batches,
-                                    staging: &staging[..slot_count],
-                                    slots: &mut job.slots,
-                                    stop: Some(&worker_stop),
-                                    rows: Some(&rows),
-                                    #[cfg(any(test, feature = "test-hooks"))]
-                                    fail_batch: None,
-                                };
-                                let result = run.all();
-                                if result.is_err() {
-                                    // Drain pending reads and finish any already-encoded GPU bands
-                                    // before unpublishing or dropping staging.
-                                    reader.stop();
-                                    reader.wait_all_issued();
-                                    crate::array::memory::synchronize();
-                                }
-                                result?;
-                                source.verify(&file_refs)?;
-                                plan.stats.read_bytes =
-                                    plan.batches.iter().map(|b| b.len as u64).sum();
-                                #[cfg(any(test, feature = "test-hooks"))]
-                                plan.stats.windows.extend(
-                                    plan.batches
-                                        .iter()
-                                        .flat_map(|b| b.reads.iter().map(|r| (r.file_off, r.len))),
-                                );
-                                Ok(plan.stats)
-                            })();
-                            let mut stats = DirectFillStats::default();
-                            let mut error = None;
-                            match layer_result {
-                                Ok(filled) => {
+                                for job_idx in slot_state.completed_jobs {
+                                    let stats = layer_stats[job_idx].take().ok_or_else(|| {
+                                        err(format!(
+                                            "Qwen4 direct GGUF layer {} stats already published",
+                                            jobs[job_idx].layer
+                                        ))
+                                    })?;
                                     worker_live
                                         .bytes_read
-                                        .fetch_add(filled.source_bytes, Ordering::Relaxed);
+                                        .fetch_add(stats.source_bytes, Ordering::Relaxed);
                                     worker_live
                                         .direct_filled_layers
                                         .fetch_add(1, Ordering::AcqRel);
-                                    stats = filled;
-                                }
-                                Err(failure) => {
-                                    reader.stop();
-                                    reader.wait_all_issued();
-                                    if worker_stop.load(Ordering::Acquire) {
-                                        return;
+                                    if sender
+                                        .send(DirectFillMessage {
+                                            layer: jobs[job_idx].layer,
+                                            layouts: jobs[job_idx].layouts,
+                                            stats,
+                                            error: None,
+                                        })
+                                        .is_err()
+                                    {
+                                        return Ok(false);
                                     }
-                                    error = Some(failure.to_string());
                                 }
                             }
-                            let failed = error.is_some();
-                            if sender
-                                .send(DirectFillMessage {
-                                    layer,
-                                    layouts: job.layouts,
-                                    stats,
-                                    error,
-                                })
-                                .is_err()
-                            {
+                            Ok(true)
+                        };
+
+                        let mut err_layer = first_layer;
+                        let run_result: Result<bool> = (|| {
+                            for w in 0..ring_slots.min(n) {
+                                submit_window(w)?;
+                            }
+                            for (w, window) in windows.iter().enumerate().take(n) {
+                                wait_window(w)?;
+                                let slot = w % ring_slots;
+                                if let Some(last_band) = window.bands.last() {
+                                    let (last_job_idx, _) = &all_requests[last_band.tensor];
+                                    err_layer = jobs[*last_job_idx].layer;
+                                    if let Some(stats) = layer_stats[*last_job_idx].as_mut() {
+                                        stats.read_bytes =
+                                            stats.read_bytes.saturating_add(window.len as u64);
+                                        #[cfg(any(test, feature = "test-hooks"))]
+                                        stats.windows.push((window.file_off, window.len));
+                                    }
+                                }
+                                let use_cpu = !gpu_repack_available()
+                                    || window.bands.iter().any(|b| {
+                                        !gpu_repack_supports_kind(all_requests[b.tensor].1.kind)
+                                    });
+                                let pending_gpu = if use_cpu {
+                                    for prev_w in w.saturating_sub(gpu_depth)..w {
+                                        let prev_slot = prev_w % ring_slots;
+                                        if let Some(finished) = in_flight[prev_slot].take()
+                                            && !drain_slot(finished, &jobs, &mut layer_stats)?
+                                        {
+                                            return Ok(false);
+                                        }
+                                    }
+                                    let (_, staging_ptr) = &staging[slot];
+                                    let cpu_items: Vec<CpuRepackBand<'_>> = window
+                                        .bands
+                                        .iter()
+                                        .map(|band| {
+                                            let (job_idx, req) = &all_requests[band.tensor];
+                                            let job = &jobs[*job_idx];
+                                            CpuRepackBand {
+                                                name: &job.slots.names[req.part],
+                                                bank: &job.slots.banks[req.part],
+                                                request: req,
+                                                band,
+                                            }
+                                        })
+                                        .collect();
+                                    cpu_repack_bands(*staging_ptr, window.len, &cpu_items)?;
+                                    Vec::new()
+                                } else {
+                                    let (staging_arr, _) = &staging[slot];
+                                    let mut touched: Vec<(usize, usize)> =
+                                        Vec::with_capacity(window.bands.len());
+                                    for band in &window.bands {
+                                        let (job_idx, request) = &all_requests[band.tensor];
+                                        let job_idx = *job_idx;
+                                        let job = &mut jobs[job_idx];
+                                        err_layer = job.layer;
+                                        let current = Arc::clone(&job.slots.banks[request.part]);
+                                        let destination_shape = current.values.shape()?.to_vec();
+                                        let dst = RepackDst {
+                                            weight: current.values.clone(),
+                                            scales: current.scales.clone(),
+                                            biases: current.biases.clone(),
+                                        };
+                                        let row0 = request
+                                            .slot
+                                            .checked_mul(request.rows)
+                                            .and_then(|row| row.checked_add(band.row0))
+                                            .and_then(|row| u32::try_from(row).ok())
+                                            .ok_or_else(|| {
+                                                err("Qwen4 direct GGUF destination row exceeds u32")
+                                            })?;
+                                        let k = u32::try_from(request.k).map_err(|_| {
+                                            err("Qwen4 direct GGUF row width exceeds u32")
+                                        })?;
+                                        let band_rows =
+                                            u32::try_from(band.rows).map_err(|_| {
+                                                err("Qwen4 direct GGUF band rows exceed u32")
+                                            })?;
+                                        let next = gpu_repack_band(
+                                            staging_arr,
+                                            band.src_off as u64,
+                                            request.kind,
+                                            request.layout,
+                                            k,
+                                            row0,
+                                            band_rows,
+                                            dst,
+                                        )
+                                        .map_err(|error| {
+                                            err(format!(
+                                                "Qwen4 direct GGUF {} slot {} band row {} + {} (dst {destination_shape:?}, k {k}): {error}",
+                                                job.slots.names[request.part],
+                                                request.slot,
+                                                row0,
+                                                band_rows
+                                            ))
+                                        })?;
+                                        let mut weight = current.as_ref().clone();
+                                        weight.values = next.weight;
+                                        weight.scales = next.scales;
+                                        weight.biases = next.biases;
+                                        job.slots.banks[request.part] = Arc::new(weight);
+                                        let key = (job_idx, request.part);
+                                        if !touched.contains(&key) {
+                                            touched.push(key);
+                                        }
+                                    }
+                                    let mut outputs = Vec::with_capacity(touched.len() * 3);
+                                    for (job_idx, part) in touched {
+                                        let bank = &jobs[job_idx].slots.banks[part];
+                                        outputs.push(bank.values.clone());
+                                        outputs.extend(bank.scales.iter().cloned());
+                                        outputs.extend(bank.biases.iter().cloned());
+                                    }
+                                    if use_async_ring && !outputs.is_empty() {
+                                        let refs: Vec<&MxArray> = outputs.iter().collect();
+                                        MxArray::async_eval_arrays_with_context(
+                                            &refs,
+                                            "qwen4::slots::direct_gguf_window",
+                                        )?;
+                                    }
+                                    outputs
+                                };
+
+                                let mut completed_jobs = Vec::new();
+                                for band in &window.bands {
+                                    let (job_idx, _) = &all_requests[band.tensor];
+                                    layer_bands_left[*job_idx] -= 1;
+                                    if layer_bands_left[*job_idx] == 0 {
+                                        completed_jobs.push(*job_idx);
+                                    }
+                                }
+                                in_flight[slot] = Some(InFlightDirectSlot {
+                                    pending_gpu,
+                                    completed_jobs,
+                                });
+                                if w >= gpu_depth {
+                                    let drain_w = w - gpu_depth;
+                                    let drain_idx = drain_w % ring_slots;
+                                    if let Some(finished) = in_flight[drain_idx].take()
+                                        && !drain_slot(finished, &jobs, &mut layer_stats)?
+                                    {
+                                        return Ok(false);
+                                    }
+                                    let next = drain_w + ring_slots;
+                                    if next < n {
+                                        submit_window(next)?;
+                                    }
+                                }
+                            }
+                            for drain_w in n.saturating_sub(gpu_depth)..n {
+                                let drain_idx = drain_w % ring_slots;
+                                if let Some(finished) = in_flight[drain_idx].take()
+                                    && !drain_slot(finished, &jobs, &mut layer_stats)?
+                                {
+                                    return Ok(false);
+                                }
+                            }
+                            Ok(true)
+                        })();
+
+                        match run_result {
+                            Ok(true) => {}
+                            Ok(false) => {
                                 reader.stop();
                                 reader.wait_all_issued();
-                                return;
+                                crate::array::memory::synchronize();
                             }
-                            if failed {
-                                return;
+                            Err(failure) => {
+                                reader.stop();
+                                reader.wait_all_issued();
+                                crate::array::memory::synchronize();
+                                if !worker_stop.load(Ordering::Acquire) {
+                                    let _ = sender.send(DirectFillMessage {
+                                        layer: err_layer,
+                                        layouts: [OutLayout::RowMajor; 3],
+                                        stats: DirectFillStats::default(),
+                                        error: Some(failure.to_string()),
+                                    });
+                                }
                             }
                         }
+                        drop(in_flight);
                     });
                 };
                 run();
@@ -1594,8 +2034,10 @@ pub fn direct_requests(
 }
 
 pub struct PlannedDirectLayer {
+    #[cfg(any(test, feature = "test-hooks"))]
     requests: Vec<DirectRequest>,
     pub batches: Vec<Batch>,
+    #[cfg(any(test, feature = "test-hooks"))]
     stats: DirectFillStats,
 }
 
@@ -1635,9 +2077,13 @@ pub fn plan_direct_layer(
     .into_iter()
     .map(Batch::from)
     .collect();
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let _ = stats;
     Ok(PlannedDirectLayer {
+        #[cfg(any(test, feature = "test-hooks"))]
         requests,
         batches,
+        #[cfg(any(test, feature = "test-hooks"))]
         stats,
     })
 }
@@ -3441,12 +3887,20 @@ impl Store {
             .gguf_source
             .clone()
             .ok_or_else(|| err("Qwen4 direct GGUF fill has no main source"))?;
+        let ring_bytes =
+            (DIRECT_FILL_RING_SLOTS as u64).saturating_mul(DIRECT_READ_BYTES as u64 + ALIGN);
+        let max_ring_slots = if super::super::memory::admit_direct(ring_bytes).is_ok() {
+            DIRECT_FILL_RING_SLOTS
+        } else {
+            DIRECT_STAGING_SLOTS
+        };
         self.direct_fill_remaining = jobs.len();
         self.direct_fill = Some(DirectFill::start(
             jobs,
             source,
             Arc::clone(&self.rows_pending),
             Arc::clone(&self.live),
+            max_ring_slots,
         )?);
         Ok(())
     }

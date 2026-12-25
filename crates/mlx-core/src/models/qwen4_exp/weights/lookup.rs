@@ -1063,6 +1063,73 @@ fn cache_contains(
     map.contains_key(&key as &(dyn CacheKey + '_))
 }
 
+#[inline]
+fn is_metal_q6k_embed_candidate(bank: &Weight) -> bool {
+    crate::accelerator::metal_ops_available()
+        && bank.bits == 6
+        && bank.group == 16
+        && bank.scales.is_some()
+        && bank.biases.is_some()
+        && (bank.mode == "q6k" || bank.mode == "q6k@t64")
+}
+
+/// 1-dispatch zero-budget Metal Q6_K embedding lookup for resident `"q6k"` or
+/// `"q6k@t64"` banks. Returns `Ok(None)` when ineligible or when the Metal
+/// primitive declines (e.g. non-Metal host or `MLX_METAL_RUNTIME_COMPILE=0`) so
+/// callers fall back cleanly to `take` + `dense_pending()`.
+fn try_q6k_embedding_lookup_bank(bank: &Weight, ids: &MxArray) -> Result<Option<MxArray>> {
+    if !is_metal_q6k_embed_candidate(bank) {
+        return Ok(None);
+    }
+    let (Some(scales), Some(biases)) = (&bank.scales, &bank.biases) else {
+        return Ok(None);
+    };
+    if bank.values.ndim()? != 2
+        || bank.values.dtype()? != crate::array::DType::Uint32
+        || scales.ndim()? != 2
+        || scales.dtype()? != crate::array::DType::Int8
+        || biases.ndim()? != 2
+        || biases.dtype()? != crate::array::DType::Float16
+    {
+        return Ok(None);
+    }
+    let vocab = bank.values.shape_at(0)?;
+    let w_cols = bank.values.shape_at(1)?;
+    let is_tiled64 = bank.mode == "q6k@t64";
+    if vocab <= 0 || w_cols <= 0 || w_cols % 48 != 0 || (is_tiled64 && vocab % 64 != 0) {
+        return Ok(None);
+    }
+    let k_i64 = (w_cols / 3) * 16;
+    if k_i64 <= 0
+        || k_i64 > i64::from(i32::MAX)
+        || k_i64 % 256 != 0
+        || scales.shape_at(0)? != vocab
+        || scales.shape_at(1)? != k_i64 / 16
+        || biases.shape_at(0)? != vocab
+        || biases.shape_at(1)? != k_i64 / 256
+    {
+        return Ok(None);
+    }
+    // SAFETY: All handles are live validated `MxArray`s; `mlx_q6k_embedding_lookup`
+    // returns null cleanly on non-Metal hosts or unsupported inputs/environments.
+    let raw = unsafe {
+        mlx_sys::mlx_q6k_embedding_lookup(
+            ids.as_raw_ptr(),
+            bank.values.as_raw_ptr(),
+            scales.as_raw_ptr(),
+            biases.as_raw_ptr(),
+            is_tiled64,
+            crate::array::DType::BFloat16 as i32,
+            k_i64 as i32,
+        )
+    };
+    if !raw.is_null() {
+        Ok(Some(MxArray::from_handle(raw, "q6k_embedding_lookup")?))
+    } else {
+        Ok(None)
+    }
+}
+
 impl Store {
     /// True when `name` is an inline-decodable GGUF `IQ4_NL` or `Q8_0` table
     /// (not in `self.banks`) whose rows decode directly into contiguous BF16
@@ -1958,7 +2025,15 @@ impl Store {
             .checked_mul(width)
             .ok_or_else(|| err("Inline PLE lookup output size overflow"))?;
         let (handle, is_pinned) = if let Some(pinned) = self.matching_pinned_ple(&table) {
-            let handle = if ids.len() <= super::ple_pool::PINNED_PLE_SYNC_MAX_ROWS {
+            let sync_max = match priority {
+                super::ple_pool::PleDecodePriority::Decode => {
+                    super::ple_pool::PINNED_PLE_DECODE_SYNC_MAX_ROWS
+                }
+                super::ple_pool::PleDecodePriority::Prefill => {
+                    super::ple_pool::PINNED_PLE_SYNC_MAX_ROWS
+                }
+            };
+            let handle = if ids.len() <= sync_max {
                 let out = pinned.decode_rows_sync(ids).map_err(err)?;
                 super::ple_pool::PleDecodeHandle::ready(out)
             } else {
@@ -1968,11 +2043,15 @@ impl Store {
             };
             (handle, true)
         } else {
-            let file = self.ple_file_for(&table.path)?;
             let pool = self.ple_pool()?;
             (
-                pool.submit_decode_with_priority(file, table, ids, priority)
-                    .map_err(err)?,
+                pool.submit_decode_with_lazy_file(
+                    |path| self.ple_file_for(path),
+                    err,
+                    table,
+                    ids,
+                    priority,
+                )?,
                 false,
             )
         };
@@ -2099,7 +2178,15 @@ impl Store {
         };
 
         if let Some(pinned) = self.matching_pinned_ple(&table) {
-            if ids.len() > super::ple_pool::PINNED_PLE_SYNC_MAX_ROWS && allow_workers {
+            let sync_max = match priority {
+                super::ple_pool::PleDecodePriority::Decode => {
+                    super::ple_pool::PINNED_PLE_DECODE_SYNC_MAX_ROWS
+                }
+                super::ple_pool::PleDecodePriority::Prefill => {
+                    super::ple_pool::PINNED_PLE_SYNC_MAX_ROWS
+                }
+            };
+            if ids.len() > sync_max && allow_workers {
                 let Some(pending) =
                     self.begin_async_ple_lookup_with_priority(name, ids, priority)?
                 else {
@@ -2377,6 +2464,8 @@ impl Store {
         };
         let out = if bank.scales.is_none() {
             bank.values.take(&safe_idx, 0)?
+        } else if let Some(dense) = try_q6k_embedding_lookup_bank(bank, &safe_idx)? {
+            dense
         } else {
             let gathered = Weight {
                 values: bank.values.take(&safe_idx, 0)?,
@@ -2425,6 +2514,34 @@ impl Store {
                     self.touch(key);
                 }
                 return w.dense_pending();
+            }
+        }
+
+        // 1-dispatch zero-budget Metal Q6_K fast path (row-major `"q6k"` or
+        // `"q6k@t64"`): gathers all `ids` directly without dedup, `HashMap`,
+        // second `take()`, or binding the full 418+ MB table against MLX's
+        // Metal CB resource-bytes budget.
+        if let Some(bank) = self.banks.get(name)
+            && is_metal_q6k_embed_candidate(bank)
+            && ids.iter().all(|&id| id <= i32::MAX as usize)
+        {
+            let mut stack_ids = [0i32; 64];
+            let heap_ids: Vec<i32>;
+            let ids_slice: &[i32] = if ids.len() <= stack_ids.len() {
+                for (dst, &id) in stack_ids[..ids.len()].iter_mut().zip(ids) {
+                    *dst = id as i32;
+                }
+                &stack_ids[..ids.len()]
+            } else {
+                heap_ids = ids.iter().map(|&id| id as i32).collect();
+                &heap_ids
+            };
+            let idx_arr = MxArray::from_int32(ids_slice, &[ids_slice.len() as i64])?;
+            if let Some(dense) = try_q6k_embedding_lookup_bank(bank, &idx_arr)? {
+                self.lookup
+                    .lookups
+                    .fetch_add(ids.len() as u64, Ordering::Relaxed);
+                return Ok(dense);
             }
         }
 
@@ -3485,5 +3602,399 @@ impl Store {
             fetcher.wait_idle();
             fetcher.pause();
         }
+    }
+}
+
+#[cfg(test)]
+mod q6k_embed_tests {
+    use super::*;
+    use crate::array::DType;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn next_u32(&mut self) -> u32 {
+            (self.next_u64() >> 32) as u32
+        }
+        fn next_u8(&mut self) -> u8 {
+            (self.next_u64() >> 56) as u8
+        }
+    }
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32;
+        let frac = bits & 0x007f_ffff;
+        if exp == 0 {
+            return sign;
+        }
+        let f16_exp = exp - 127 + 15;
+        if f16_exp <= 0 {
+            return sign;
+        }
+        if f16_exp >= 31 {
+            return sign | 0x7bff;
+        }
+        sign | ((f16_exp as u16) << 10) | ((frac >> 13) as u16)
+    }
+
+    /// Build synthetic row-major Q6_K `(w, scales, biases)` covering signed
+    /// int8 extremes (-128, -1, 0, 1, 127) and float16 zero/subnormal/signed
+    /// super-scales.
+    fn make_row_major_q6k(vocab: usize, k: usize, seed: u64) -> (MxArray, MxArray, MxArray) {
+        assert_eq!(k % 256, 0);
+        let mut rng = Rng(seed);
+        let w_cols = (k / 16) * 3;
+        let s_cols = k / 16;
+        let b_cols = k / 256;
+
+        let mut w_data = Vec::with_capacity(vocab * w_cols);
+        for _ in 0..(vocab * w_cols) {
+            w_data.push(rng.next_u32());
+        }
+
+        let mut s_data = Vec::with_capacity(vocab * s_cols);
+        for i in 0..(vocab * s_cols) {
+            let v = match i % 23 {
+                0 => -128i8,
+                1 => -1i8,
+                2 => 0i8,
+                3 => 1i8,
+                4 => 127i8,
+                _ => rng.next_u8() as i8,
+            };
+            s_data.push(v);
+        }
+
+        let mut b_f16 = Vec::with_capacity(vocab * b_cols);
+        for i in 0..(vocab * b_cols) {
+            let bits = match i % 19 {
+                0 => 0x0000u16, // +0.0
+                1 => 0x8000u16, // -0.0
+                2 => 0x0001u16, // smallest positive f16 subnormal
+                3 => 0x03ffu16, // largest positive f16 subnormal
+                4 => 0x8001u16, // negative f16 subnormal
+                _ => {
+                    let mag = ((rng.next_u32() % 1000) as f32) * 1e-4;
+                    let signed = if (rng.next_u8() & 1) == 0 { mag } else { -mag };
+                    f32_to_f16_bits(signed)
+                }
+            };
+            b_f16.push(bits);
+        }
+
+        let w = MxArray::from_uint32(&w_data, &[vocab as i64, w_cols as i64]).unwrap();
+        let scales = MxArray::from_int8(&s_data, &[vocab as i64, s_cols as i64]).unwrap();
+        let biases = MxArray::from_float16(&b_f16, &[vocab as i64, b_cols as i64]).unwrap();
+        (w, scales, biases)
+    }
+
+    /// Permute row-major Q6_K `[V, ...]` (`V % 64 == 0, K % 256 == 0`) into the
+    /// exact Tiled64 layout (`mlx_kquant.h`).
+    fn repack_q6k_to_tiled64(
+        w: &MxArray,
+        scales: &MxArray,
+        biases: &MxArray,
+        vocab: usize,
+        k: usize,
+    ) -> (MxArray, MxArray, MxArray) {
+        assert_eq!(vocab % 64, 0);
+        assert_eq!(k % 256, 0);
+        let tiles = vocab as i64 / 64;
+        let units = k as i64 / 32;
+        let nsb = k as i64 / 256;
+
+        // w: [tiles, 64, units, 6] -> [tiles, units, 64, 6] -> [vocab, 3*K/16]
+        let w_t = w
+            .reshape(&[tiles, 64, units, 6])
+            .unwrap()
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap()
+            .reshape(&[vocab as i64, ((k / 16) * 3) as i64])
+            .unwrap();
+        // scales: [tiles, 64, nsb, 16] -> [tiles, nsb, 64, 16] -> [vocab, K/16]
+        let s_t = scales
+            .reshape(&[tiles, 64, nsb, 16])
+            .unwrap()
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap()
+            .reshape(&[vocab as i64, (k / 16) as i64])
+            .unwrap();
+        // biases: [tiles, 64, nsb, 1] -> [tiles, nsb, 64, 1] -> [vocab, K/256]
+        let b_t = biases
+            .reshape(&[tiles, 64, nsb, 1])
+            .unwrap()
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap()
+            .reshape(&[vocab as i64, (k / 256) as i64])
+            .unwrap();
+        MxArray::eval_arrays(&[&w_t, &s_t, &b_t]).unwrap();
+        (w_t, s_t, b_t)
+    }
+
+    fn reference_q6k_lookup(
+        ids: &MxArray,
+        w: &MxArray,
+        scales: &MxArray,
+        biases: &MxArray,
+        out_dtype: DType,
+    ) -> MxArray {
+        let gw = w.take(ids, 0).unwrap();
+        let gs = scales.take(ids, 0).unwrap();
+        let gb = biases.take(ids, 0).unwrap();
+        let handle = unsafe {
+            mlx_sys::mlx_dequantize(
+                gw.as_raw_ptr(),
+                gs.as_raw_ptr(),
+                gb.as_raw_ptr(),
+                16,
+                6,
+                out_dtype as i32,
+                c"q6k".as_ptr(),
+            )
+        };
+        MxArray::from_handle(handle, "ref_q6k_dequant").unwrap()
+    }
+
+    fn assert_bit_exact(got: &MxArray, expected: &MxArray, dt: DType, label: &str) {
+        assert_eq!(
+            got.shape().unwrap().as_ref(),
+            expected.shape().unwrap().as_ref(),
+            "{label}: shape mismatch"
+        );
+        assert_eq!(got.dtype().unwrap(), dt, "{label}: got dtype mismatch");
+        assert_eq!(
+            expected.dtype().unwrap(),
+            dt,
+            "{label}: expected dtype mismatch"
+        );
+        MxArray::eval_arrays(&[got, expected]).unwrap();
+        match dt {
+            DType::Float32 => {
+                let a = got.to_float32_vec().unwrap();
+                let b = expected.to_float32_vec().unwrap();
+                assert_eq!(a.len(), b.len(), "{label}: len mismatch");
+                for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "{label}: f32 bit mismatch at idx {i}: got {x} (0x{:08x}) vs expected {y} (0x{:08x})",
+                        x.to_bits(),
+                        y.to_bits()
+                    );
+                }
+            }
+            DType::BFloat16 | DType::Float16 => {
+                let a = got.to_uint16_native().unwrap();
+                let b = expected.to_uint16_native().unwrap();
+                assert_eq!(a.len(), b.len(), "{label}: len mismatch");
+                for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+                    assert_eq!(
+                        x, y,
+                        "{label}: {dt:?} 16-bit mismatch at idx {i}: got 0x{x:04x} vs expected 0x{y:04x}"
+                    );
+                }
+            }
+            other => panic!("unexpected dtype {other:?}"),
+        }
+    }
+
+    fn call_q6k_embed(
+        ids: &MxArray,
+        w: &MxArray,
+        scales: &MxArray,
+        biases: &MxArray,
+        is_tiled64: bool,
+        out_dtype: DType,
+        k: usize,
+    ) -> MxArray {
+        let raw = unsafe {
+            mlx_sys::mlx_q6k_embedding_lookup(
+                ids.as_raw_ptr(),
+                w.as_raw_ptr(),
+                scales.as_raw_ptr(),
+                biases.as_raw_ptr(),
+                is_tiled64,
+                out_dtype as i32,
+                k as i32,
+            )
+        };
+        assert!(!raw.is_null(), "mlx_q6k_embedding_lookup returned null");
+        MxArray::from_handle(raw, "q6k_embed_test").unwrap()
+    }
+
+    #[test]
+    fn q6k_embedding_lookup_0ulp_parity_row_major_and_tiled64() {
+        if !crate::accelerator::metal_ops_available() {
+            return;
+        }
+        let vocab = 128usize; // divisible by 64 for Tiled64
+        let k = 512usize; // divisible by 256
+        let (w_rm, s_rm, b_rm) = make_row_major_q6k(vocab, k, 0x0006_61CE_5EED);
+        let (w_t64, s_t64, b_t64) = repack_q6k_to_tiled64(&w_rm, &s_rm, &b_rm, vocab, k);
+
+        let bank_rm = Weight {
+            values: w_rm.clone(),
+            dense_bf16: None,
+            scales: Some(s_rm.clone()),
+            biases: Some(b_rm.clone()),
+            group: 16,
+            bits: 6,
+            mode: "q6k".into(),
+            q8_symmetric_128: false,
+            qlinear: None,
+        };
+        let bank_t64 = Weight {
+            values: w_t64.clone(),
+            dense_bf16: None,
+            scales: Some(s_t64.clone()),
+            biases: Some(b_t64.clone()),
+            group: 16,
+            bits: 6,
+            mode: "q6k@t64".into(),
+            q8_symmetric_128: false,
+            qlinear: None,
+        };
+
+        let mut rng = Rng(0x2468_ACE0_1357_9BDF);
+        for &m in &[1usize, 8, 16, 64, 2048] {
+            // Int32 IDs with duplicates and negative wrap-around.
+            let ids_i32: Vec<i32> = (0..m)
+                .map(|i| {
+                    if i % 7 == 3 {
+                        0 // repeated duplicate ID
+                    } else if i % 11 == 5 {
+                        -((rng.next_u32() % (vocab as u32 - 1) + 1) as i32)
+                    } else {
+                        (rng.next_u32() % vocab as u32) as i32
+                    }
+                })
+                .collect();
+            let ids = MxArray::from_int32(&ids_i32, &[m as i64]).unwrap();
+
+            for &dt in &[DType::BFloat16, DType::Float16, DType::Float32] {
+                let ref_out = reference_q6k_lookup(&ids, &w_rm, &s_rm, &b_rm, dt);
+                let got_rm = call_q6k_embed(&ids, &w_rm, &s_rm, &b_rm, false, dt, k);
+                let got_t64 = call_q6k_embed(&ids, &w_t64, &s_t64, &b_t64, true, dt, k);
+                assert_bit_exact(&got_rm, &ref_out, dt, &format!("i32_rm M={m} {dt:?}"));
+                assert_bit_exact(&got_t64, &ref_out, dt, &format!("i32_t64 M={m} {dt:?}"));
+            }
+
+            // `try_q6k_embedding_lookup_bank` (BF16) for both RowMajor and Tiled64.
+            let ref_bf16 = reference_q6k_lookup(&ids, &w_rm, &s_rm, &b_rm, DType::BFloat16);
+            let got_bank_rm = try_q6k_embedding_lookup_bank(&bank_rm, &ids)
+                .unwrap()
+                .expect("bank_rm must use mlx_q6k_embedding_lookup");
+            let got_bank_t64 = try_q6k_embedding_lookup_bank(&bank_t64, &ids)
+                .unwrap()
+                .expect("bank_t64 must use mlx_q6k_embedding_lookup");
+            assert_bit_exact(
+                &got_bank_rm,
+                &ref_bf16,
+                DType::BFloat16,
+                &format!("bank_rm M={m}"),
+            );
+            assert_bit_exact(
+                &got_bank_t64,
+                &ref_bf16,
+                DType::BFloat16,
+                &format!("bank_t64 M={m}"),
+            );
+
+            // Uint32 IDs with duplicates.
+            let ids_u32: Vec<u32> = (0..m)
+                .map(|i| {
+                    if i % 5 == 2 {
+                        63
+                    } else {
+                        rng.next_u32() % vocab as u32
+                    }
+                })
+                .collect();
+            let uids = MxArray::from_uint32(&ids_u32, &[m as i64]).unwrap();
+            for &dt in &[DType::BFloat16, DType::Float16, DType::Float32] {
+                let ref_out = reference_q6k_lookup(&uids, &w_rm, &s_rm, &b_rm, dt);
+                let got_rm = call_q6k_embed(&uids, &w_rm, &s_rm, &b_rm, false, dt, k);
+                let got_t64 = call_q6k_embed(&uids, &w_t64, &s_t64, &b_t64, true, dt, k);
+                assert_bit_exact(&got_rm, &ref_out, dt, &format!("u32_rm M={m} {dt:?}"));
+                assert_bit_exact(&got_t64, &ref_out, dt, &format!("u32_t64 M={m} {dt:?}"));
+            }
+        }
+
+        // Row-major with vocab not divisible by 64 succeeds for row-major and declines for Tiled64.
+        let vocab_odd = 100usize;
+        let (w_odd, s_odd, b_odd) = make_row_major_q6k(vocab_odd, k, 0xABCD_EF01);
+        let odd_ids = MxArray::from_int32(&[0, 1, 63, 64, 99, -1, -100], &[7]).unwrap();
+        let ref_odd = reference_q6k_lookup(&odd_ids, &w_odd, &s_odd, &b_odd, DType::BFloat16);
+        let got_odd = call_q6k_embed(&odd_ids, &w_odd, &s_odd, &b_odd, false, DType::BFloat16, k);
+        assert_bit_exact(&got_odd, &ref_odd, DType::BFloat16, "odd_vocab_rm");
+        let declined_t64 = unsafe {
+            mlx_sys::mlx_q6k_embedding_lookup(
+                odd_ids.as_raw_ptr(),
+                w_odd.as_raw_ptr(),
+                s_odd.as_raw_ptr(),
+                b_odd.as_raw_ptr(),
+                true,
+                DType::BFloat16 as i32,
+                k as i32,
+            )
+        };
+        assert!(
+            declined_t64.is_null(),
+            "Tiled64 must decline vocab not divisible by 64"
+        );
+
+        // Non-contiguous 2D transposed IDs, empty IDs, and OOB zero-fill (signed & unsigned).
+        let ids_2d = MxArray::from_int32(&[0, 17, 63, 64, 95, 127], &[2, 3]).unwrap();
+        let ids_t = ids_2d.transpose(Some(&[1, 0])).unwrap();
+        let ref_t = reference_q6k_lookup(&ids_t, &w_rm, &s_rm, &b_rm, DType::BFloat16);
+        let got_t = call_q6k_embed(&ids_t, &w_rm, &s_rm, &b_rm, false, DType::BFloat16, k);
+        assert_bit_exact(&got_t, &ref_t, DType::BFloat16, "non_contiguous_2d_ids");
+
+        let empty_ids = MxArray::from_int32(&[], &[0, 3]).unwrap();
+        let got_empty = call_q6k_embed(&empty_ids, &w_rm, &s_rm, &b_rm, false, DType::BFloat16, k);
+        assert_eq!(got_empty.shape().unwrap().as_ref(), &[0, 3, k as i64]);
+        got_empty.eval();
+
+        let oob_i32 = MxArray::from_int32(
+            &[-(vocab as i32) - 1, vocab as i32, i32::MAX, i32::MIN],
+            &[4],
+        )
+        .unwrap();
+        let oob_rm = call_q6k_embed(&oob_i32, &w_rm, &s_rm, &b_rm, false, DType::BFloat16, k);
+        let oob_t64 = call_q6k_embed(&oob_i32, &w_t64, &s_t64, &b_t64, true, DType::BFloat16, k);
+        MxArray::eval_arrays(&[&oob_rm, &oob_t64]).unwrap();
+        assert!(oob_rm.to_uint16_native().unwrap().iter().all(|&b| b == 0));
+        assert!(oob_t64.to_uint16_native().unwrap().iter().all(|&b| b == 0));
+
+        let oob_u32 = MxArray::from_uint32(&[vocab as u32, u32::MAX], &[2]).unwrap();
+        let oob_u32_out = call_q6k_embed(&oob_u32, &w_rm, &s_rm, &b_rm, false, DType::Float32, k);
+        oob_u32_out.eval();
+        assert!(
+            oob_u32_out
+                .to_float32_vec()
+                .unwrap()
+                .iter()
+                .all(|&v| v.to_bits() == 0)
+        );
+
+        // Distinct output dtypes on identical inputs in one eval must stay distinct
+        // (regression check for `Q6KEmbeddingLookup::is_equivalent` including `out_dtype_`).
+        let same_ids = MxArray::from_int32(&[0, 5, 63, 127], &[4]).unwrap();
+        let out_bf16 = call_q6k_embed(&same_ids, &w_rm, &s_rm, &b_rm, false, DType::BFloat16, k);
+        let out_f32 = call_q6k_embed(&same_ids, &w_rm, &s_rm, &b_rm, false, DType::Float32, k);
+        MxArray::eval_arrays(&[&out_bf16, &out_f32]).unwrap();
+        let ref_bf16 = reference_q6k_lookup(&same_ids, &w_rm, &s_rm, &b_rm, DType::BFloat16);
+        let ref_f32 = reference_q6k_lookup(&same_ids, &w_rm, &s_rm, &b_rm, DType::Float32);
+        assert_bit_exact(&out_bf16, &ref_bf16, DType::BFloat16, "same_inputs_bf16");
+        assert_bit_exact(&out_f32, &ref_f32, DType::Float32, "same_inputs_f32");
     }
 }

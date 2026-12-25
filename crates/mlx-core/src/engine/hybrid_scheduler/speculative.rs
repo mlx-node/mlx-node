@@ -603,12 +603,31 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                             .iter()
                             .enumerate()
                             .all(|(idx, &node)| idx == node);
-                        if let Err(error) = self.inner.commit_scheduled_solo_verify_tree(
-                            seq_id,
-                            keep_nodes,
-                            keep_contiguous,
-                            &tokens,
-                        ) {
+                        let will_continue = {
+                            let turn = &running[item_turn_index];
+                            let max_new = turn.payload.params.max_new_tokens.max(0) as usize;
+                            let remaining_after = max_new.saturating_sub(
+                                turn.payload
+                                    .generated_tokens
+                                    .len()
+                                    .saturating_add(tokens.len()),
+                            );
+                            clamp.stop.is_none()
+                                && remaining_after > 1
+                                && !reasoning_tracker_cuts_after_prefix(
+                                    &turn.payload.reasoning_tracker,
+                                    &tokens,
+                                )
+                        };
+                        if let Err(error) =
+                            self.inner.commit_scheduled_solo_verify_tree_with_continue(
+                                seq_id,
+                                keep_nodes,
+                                keep_contiguous,
+                                &tokens,
+                                will_continue,
+                            )
+                        {
                             self.inner.abort_scheduled_solo_verify_tree(seq_id);
                             self.inner.release_scheduled_speculation(seq_id);
                             results.push((
@@ -886,6 +905,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                             clamp: engine::dspark_turn::DsparkCycleDecision,
                             effective_count: usize,
                             keep_contiguous: bool,
+                            will_continue: bool,
                         }
 
                         let mut staged: Vec<StagedMultiLaneTree> = Vec::with_capacity(work.len());
@@ -1022,6 +1042,22 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                             let keep_nodes = &tree_out.accepted_nodes[..clamp.keep];
                             let keep_contiguous =
                                 keep_nodes.iter().enumerate().all(|(i, &node)| i == node);
+                            let will_continue = {
+                                let turn = &running[item.turn_index];
+                                let max_new = turn.payload.params.max_new_tokens.max(0) as usize;
+                                let remaining_after = max_new.saturating_sub(
+                                    turn.payload
+                                        .generated_tokens
+                                        .len()
+                                        .saturating_add(tokens.len()),
+                                );
+                                clamp.stop.is_none()
+                                    && remaining_after > 1
+                                    && !reasoning_tracker_cuts_after_prefix(
+                                        &turn.payload.reasoning_tracker,
+                                        &tokens,
+                                    )
+                            };
                             staged.push(StagedMultiLaneTree {
                                 work_idx: idx,
                                 seq_id,
@@ -1030,6 +1066,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                                 clamp,
                                 effective_count,
                                 keep_contiguous,
+                                will_continue,
                             });
                         }
 
@@ -1045,10 +1082,14 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                                     emitted_tokens: &st.tokens,
                                 })
                                 .collect();
+                            let will_continue_flags: Vec<bool> =
+                                staged.iter().map(|st| st.will_continue).collect();
                             match self
                                 .inner
-                                .commit_scheduled_multi_lane_verify_tree(&commit_reqs)
-                            {
+                                .commit_scheduled_multi_lane_verify_tree_with_continue(
+                                    &commit_reqs,
+                                    &will_continue_flags,
+                                ) {
                                 Ok(v) if v.len() == staged.len() => v,
                                 Ok(_) => (0..staged.len())
                                     .map(|_| {

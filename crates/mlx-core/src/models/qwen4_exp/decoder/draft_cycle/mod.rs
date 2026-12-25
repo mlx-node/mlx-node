@@ -2424,6 +2424,9 @@ pub(in super::super) struct DraftLane {
     pub(in super::super) verify_budget: VerifyBudget,
     /// Open uncommitted Metal solo verify-tree cycle for this sequence.
     pub(in super::super) open_tree: Option<tree_metal::OpenMetalSoloTree>,
+    /// Speculative next-cycle 5-layer DFlash2 lattice + deferred target commit
+    /// prefetched asynchronously at the end of `commit_scheduled_solo_verify_tree_metal`.
+    pub(in super::super) metal_decode_ahead: Option<tree_metal::MetalDecodeAhead>,
 }
 
 impl DraftLane {
@@ -2442,6 +2445,7 @@ impl DraftLane {
             last_q_max: None,
             verify_budget: VerifyBudget::new(),
             open_tree: None,
+            metal_decode_ahead: None,
         }
     }
 
@@ -2450,6 +2454,7 @@ impl DraftLane {
     }
 
     fn restore_rollback(&mut self) -> Result<()> {
+        self.metal_decode_ahead = None;
         if let Some((rollback, mut prev_taps)) = self.pre_propose_rollback.take() {
             if let Err(err) = self.context.restore_append_rollback(rollback) {
                 self.context.reset();
@@ -2480,7 +2485,13 @@ impl DraftLane {
             .flat_map(|p| &p.hidden)
             .map(|a| a.nbytes() as u64)
             .sum();
-        ctx_bytes.saturating_add(tap_bytes)
+        let ahead_bytes = self
+            .metal_decode_ahead
+            .as_ref()
+            .map_or(0, tree_metal::MetalDecodeAhead::bytes_held);
+        ctx_bytes
+            .saturating_add(tap_bytes)
+            .saturating_add(ahead_bytes)
     }
 }
 
@@ -2672,6 +2683,10 @@ pub struct DraftSlot {
     /// Open uncommitted scheduled multi-lane Metal VerifyTree wave (if any).
     pub(in super::super) pending_multi_lane_tree_metal:
         Option<tree_metal_lanes::PendingScheduledMultiLaneTreeMetal>,
+    /// Speculative next-cycle batched DFlash2 transition lattices prefetched
+    /// asynchronously at the end of `commit_scheduled_multi_lane_verify_tree_metal`.
+    pub(in super::super) metal_multi_lane_decode_ahead:
+        Option<tree_metal_lanes::MetalMultiLaneDecodeAhead>,
     /// Per-turn scheduled solo CUDA VerifyTree phase timings & acceptance stats.
     pub(in super::super) solo_tree_stats: tree_cuda::SoloTreeStats,
     /// Per-lane-count scheduled multi-lane CUDA VerifyTree phase timings & acceptance stats.
@@ -2852,7 +2867,17 @@ impl DraftSlot {
                 })
                 .map(|(id, _)| *id);
             if let Some(id) = victim {
+                self.clear_multi_lane_decode_ahead_for(id);
                 self.lanes.remove(&id);
+            }
+        }
+    }
+
+    pub(super) fn clear_multi_lane_decode_ahead_for(&mut self, seq: SeqId) {
+        if let Some(ahead) = self.metal_multi_lane_decode_ahead.as_mut() {
+            ahead.remove_seq(seq);
+            if ahead.is_empty() {
+                self.metal_multi_lane_decode_ahead = None;
             }
         }
     }
@@ -2921,11 +2946,13 @@ impl super::super::Inner {
     pub fn set_draft(&mut self, draft: Option<Arc<DFlash2Model>>) -> Result<()> {
         let Some(model) = draft else {
             self.draft = None;
+            self.prefix_states.clear_active_draft_windows();
             return self.decoder.set_hidden_taps(None);
         };
         model.validate_target(self.decoder.draft_target_shape())?;
         let cost_model = WaveCostModel::for_config(&self.decoder.config);
         let tree_cost_model = cost_model.tree_cost_model_for_lanes_ctx(1, 0);
+        self.prefix_states.clear_active_draft_windows();
         self.draft = Some(DraftSlot {
             solo_context: DFlash2ContextCache::new_with_guard_slots(
                 &model.config,
@@ -2947,6 +2974,7 @@ impl super::super::Inner {
             pending_solo_tree: None,
             pending_multi_lane_tree: None,
             pending_multi_lane_tree_metal: None,
+            metal_multi_lane_decode_ahead: None,
             solo_tree_stats: tree_cuda::SoloTreeStats::default(),
             multi_tree_stats: tree_cuda::MultiTreeStats::default(),
             exclusive_decode_checkpoint: None,
@@ -2995,8 +3023,13 @@ impl super::super::Inner {
         slot.solo_context.collect_arrays(&mut arrays);
         let solo_bytes: u64 = arrays.iter().map(|a| a.nbytes() as u64).sum();
         let lane_bytes: u64 = slot.lanes.values().map(DraftLane::bytes_held).sum();
+        let multi_ahead_bytes = slot
+            .metal_multi_lane_decode_ahead
+            .as_ref()
+            .map_or(0, tree_metal_lanes::MetalMultiLaneDecodeAhead::bytes_held);
         solo_bytes
             .saturating_add(lane_bytes)
+            .saturating_add(multi_ahead_bytes)
             .saturating_add(self.decoder.hidden_tap_bytes())
     }
 
@@ -3181,16 +3214,18 @@ impl super::super::Inner {
         self.abort_scheduled_solo_verify_tree_metal(seq);
         self.abort_scheduled_multi_lane_verify_tree_impl(&[seq]);
         self.abort_scheduled_multi_lane_verify_tree_metal(&[seq]);
-        if let Some(slot) = self.draft.as_mut()
-            && let Some(lane) = slot.lanes.get_mut(&seq)
-        {
-            lane.context.reset();
-            lane.pending_taps.clear();
-            lane.pre_propose_rollback = None;
-            lane.lookup_index = LookupIndex::new();
-            lane.lookup_cache_salt = 0;
-            lane.last_lookup_offer = None;
-            lane.last_q_max = None;
+        if let Some(slot) = self.draft.as_mut() {
+            slot.clear_multi_lane_decode_ahead_for(seq);
+            if let Some(lane) = slot.lanes.get_mut(&seq) {
+                lane.context.reset();
+                lane.pending_taps.clear();
+                lane.pre_propose_rollback = None;
+                lane.lookup_index = LookupIndex::new();
+                lane.lookup_cache_salt = 0;
+                lane.last_lookup_offer = None;
+                lane.last_q_max = None;
+                lane.metal_decode_ahead = None;
+            }
         }
     }
 
@@ -3201,6 +3236,7 @@ impl super::super::Inner {
         self.abort_scheduled_multi_lane_verify_tree_impl(&[seq]);
         self.abort_scheduled_multi_lane_verify_tree_metal(&[seq]);
         let turn_off = if let Some(slot) = self.draft.as_mut() {
+            slot.clear_multi_lane_decode_ahead_for(seq);
             slot.lanes.remove(&seq);
             slot.open_draft_turns.remove(&seq);
             slot.pending_candidate_speculative
@@ -3268,6 +3304,7 @@ impl super::super::Inner {
             self.abort_scheduled_solo_verify_tree_metal(seq);
         }
         if let Some(slot) = self.draft.as_mut() {
+            slot.metal_multi_lane_decode_ahead = None;
             slot.lanes.clear();
             slot.open_draft_turns.clear();
             slot.pending_candidate_speculative
@@ -3293,6 +3330,7 @@ impl super::super::Inner {
     pub(in super::super) fn restore_draft_handles(&mut self, seq: SeqId) {
         let failed = if let Some(slot) = self.draft.as_mut() {
             slot.clear_pending_propose();
+            slot.clear_multi_lane_decode_ahead_for(seq);
             if let Some(lane) = slot.lanes.get_mut(&seq) {
                 lane.restore_rollback().err()
             } else {
@@ -3363,44 +3401,80 @@ impl super::super::Inner {
             return Ok(None);
         };
         slot.exclusive_decode_checkpoint = None;
-        let (context, lookup_index): (&mut DFlash2ContextCache, &mut LookupIndex) =
-            if let Some(seq) = active_seq {
-                slot.evict_inactive_lane_if_full(seq, lane_cap);
-                slot.last_seq = Some(seq);
-                let use_gen = slot.next_sam_gen();
-                if !slot.lanes.contains_key(&seq) {
-                    slot.lanes.insert(seq, DraftLane::new(&slot.model));
-                }
-                slot.adopt_matching_idle_lookup(seq, &self.decoder.history, seq_salt);
-                let lane = slot
-                    .lanes
-                    .entry(seq)
-                    .or_insert_with(|| DraftLane::new(&slot.model));
-                lane.last_used_gen = use_gen;
-                let passes = std::mem::take(&mut lane.pending_taps);
-                if !passes.is_empty()
-                    || usize::try_from(lane.context.logical_len()).ok()
-                        != Some(self.decoder.history.len())
-                {
-                    follow_history(
+        let (context, lookup_index): (&mut DFlash2ContextCache, &mut LookupIndex) = if let Some(
+            seq,
+        ) =
+            active_seq
+        {
+            slot.evict_inactive_lane_if_full(seq, lane_cap);
+            slot.last_seq = Some(seq);
+            let use_gen = slot.next_sam_gen();
+            if !slot.lanes.contains_key(&seq) {
+                slot.lanes.insert(seq, DraftLane::new(&slot.model));
+            }
+            slot.adopt_matching_idle_lookup(seq, &self.decoder.history, seq_salt);
+            slot.clear_multi_lane_decode_ahead_for(seq);
+            let lane = slot
+                .lanes
+                .entry(seq)
+                .or_insert_with(|| DraftLane::new(&slot.model));
+            lane.last_used_gen = use_gen;
+            lane.metal_decode_ahead = None;
+            if let Some(packed) = self.prefix_states.take_restored_draft_window(seq) {
+                let end = packed.end() as usize;
+                let history = self.decoder.history.as_slice();
+                if end > 0 && end <= history.len() {
+                    let fresh = DFlash2ContextCache::new_with_guard_slots(
+                        &slot.model.config,
+                        DRAFT_RING_GUARD_SLOTS,
+                    );
+                    let ring = std::mem::replace(&mut lane.context, fresh);
+                    match super::super::prefix_state::restore_dflash2_context_from_packed(
+                        ring,
                         &slot.model,
-                        &mut lane.context,
-                        &passes,
-                        &self.decoder.history,
-                    )?;
-                }
-                (&mut lane.context, &mut lane.lookup_index)
-            } else {
-                if slot.solo_seq != active_seq || slot.solo_lookup_cache_salt != seq_salt {
-                    if slot.solo_seq != active_seq {
-                        slot.solo_context.reset();
+                        &packed,
+                        &history[..end],
+                    ) {
+                        Ok(restored) => {
+                            lane.context = restored;
+                            lane.pending_taps
+                                .retain(|tap| tap.rows().ok().is_some_and(|r| tap.first + r > end));
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "mlx_core::qwen4_exp::prefix",
+                                seq,
+                                error = %err,
+                                "failed to rehydrate DFlash2ContextCache from restored draft window in draft_stepper; falling back to empty context"
+                            );
+                        }
                     }
-                    slot.solo_lookup_index = LookupIndex::new();
-                    slot.solo_lookup_cache_salt = seq_salt;
-                    slot.solo_seq = active_seq;
                 }
-                (&mut slot.solo_context, &mut slot.solo_lookup_index)
-            };
+            }
+            let passes = std::mem::take(&mut lane.pending_taps);
+            if !passes.is_empty()
+                || usize::try_from(lane.context.logical_len()).ok()
+                    != Some(self.decoder.history.len())
+            {
+                follow_history(
+                    &slot.model,
+                    &mut lane.context,
+                    &passes,
+                    &self.decoder.history,
+                )?;
+            }
+            (&mut lane.context, &mut lane.lookup_index)
+        } else {
+            if slot.solo_seq != active_seq || slot.solo_lookup_cache_salt != seq_salt {
+                if slot.solo_seq != active_seq {
+                    slot.solo_context.reset();
+                }
+                slot.solo_lookup_index = LookupIndex::new();
+                slot.solo_lookup_cache_salt = seq_salt;
+                slot.solo_seq = active_seq;
+            }
+            (&mut slot.solo_context, &mut slot.solo_lookup_index)
+        };
         let mut stepper = DraftStepper::new_with_calibration(
             &mut self.decoder,
             &slot.model,
@@ -3490,6 +3564,7 @@ impl super::super::Inner {
         self.decoder.draft_taps_on(&slot.model)?;
         slot.evict_inactive_lane_if_full(seq, lane_cap);
         let use_gen = slot.next_sam_gen();
+        slot.clear_multi_lane_decode_ahead_for(seq);
         let lane = slot
             .lanes
             .entry(seq)
@@ -3501,6 +3576,44 @@ impl super::super::Inner {
         lane.last_lookup_offer = None;
         lane.verify_budget = VerifyBudget::new();
         lane.open_tree = None;
+        lane.metal_decode_ahead = None;
+        if let Some(packed) = self.prefix_states.take_restored_draft_window(seq) {
+            let cached_history = if self.active_seq == Some(seq) {
+                Some(self.decoder.history.as_slice())
+            } else {
+                self.rows.get(&seq).map(|row| row.history.as_slice())
+            };
+            if let Some(history) = cached_history {
+                let end = packed.end() as usize;
+                if end > 0 && end <= history.len() {
+                    let fresh = DFlash2ContextCache::new_with_guard_slots(
+                        &slot.model.config,
+                        DRAFT_RING_GUARD_SLOTS,
+                    );
+                    let ring = std::mem::replace(&mut lane.context, fresh);
+                    match super::super::prefix_state::restore_dflash2_context_from_packed(
+                        ring,
+                        &slot.model,
+                        &packed,
+                        &history[..end],
+                    ) {
+                        Ok(restored) => {
+                            lane.context = restored;
+                            lane.pending_taps
+                                .retain(|tap| tap.rows().ok().is_some_and(|r| tap.first + r > end));
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "mlx_core::qwen4_exp::prefix",
+                                seq,
+                                error = %err,
+                                "failed to rehydrate DFlash2ContextCache from restored draft window in begin_draft_turn; falling back to empty context"
+                            );
+                        }
+                    }
+                }
+            }
+        }
         slot.last_seq = Some(seq);
         Ok(true)
     }
@@ -3549,6 +3662,7 @@ impl super::super::Inner {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&seq);
+            slot.clear_multi_lane_decode_ahead_for(seq);
             let use_gen = slot.next_sam_gen();
             if let Some(lane) = slot.lanes.get_mut(&seq) {
                 lane.active_turn = false;
@@ -3557,6 +3671,7 @@ impl super::super::Inner {
                 lane.context.clear_pre_propose_handles();
                 lane.last_lookup_offer = None;
                 lane.last_q_max = None;
+                lane.metal_decode_ahead = None;
                 if let Some(history) = history.as_deref() {
                     let passes = std::mem::take(&mut lane.pending_taps);
                     if (!passes.is_empty()
@@ -3665,11 +3780,13 @@ impl super::super::Inner {
             if keep == 0 {
                 continue;
             }
+            slot.clear_multi_lane_decode_ahead_for(seq);
             let Some(lane) = slot.lanes.get_mut(&seq).filter(|l| l.active_turn) else {
                 continue;
             };
             lane.pre_propose_rollback = None;
             lane.context.clear_pre_propose_handles();
+            lane.metal_decode_ahead = None;
             let rows = tapped_rows(std::slice::from_ref(&pass), position, position + keep)?;
             lane.push_taps(
                 vec![TappedRows {
@@ -3720,21 +3837,23 @@ impl super::super::Inner {
         }
         let rule = params.mtp_adaptive_depth;
         let row = self.decoder.history.len();
-        if let Some(slot) = self.draft.as_mut()
-            && let Some(lane) = slot.lanes.get_mut(&seq)
-        {
-            lane.pre_propose_rollback = None;
-            lane.record.observe(&self.decoder.history, anchor);
-            if let Some(q_offer) = lane.last_q_max.take() {
-                observe_q_max_offer(&mut slot.verify_budget, &q_offer, &self.decoder.history);
-            }
-            if let Some(offer) = lane.last_lookup_offer.take() {
-                observe_lookup_offer(
-                    &mut lane.lookup_acceptance,
-                    &offer,
-                    &self.decoder.history,
-                    anchor,
-                );
+        if let Some(slot) = self.draft.as_mut() {
+            slot.clear_multi_lane_decode_ahead_for(seq);
+            if let Some(lane) = slot.lanes.get_mut(&seq) {
+                lane.pre_propose_rollback = None;
+                lane.metal_decode_ahead = None;
+                lane.record.observe(&self.decoder.history, anchor);
+                if let Some(q_offer) = lane.last_q_max.take() {
+                    observe_q_max_offer(&mut slot.verify_budget, &q_offer, &self.decoder.history);
+                }
+                if let Some(offer) = lane.last_lookup_offer.take() {
+                    observe_lookup_offer(
+                        &mut lane.lookup_acceptance,
+                        &offer,
+                        &self.decoder.history,
+                        anchor,
+                    );
+                }
             }
         }
         let failed = |error: Error| {
@@ -3973,6 +4092,12 @@ impl super::super::Inner {
         }
         if let Some(slot) = self.draft.as_mut() {
             slot.cost_model.clear_pending_verify();
+            slot.metal_multi_lane_decode_ahead = None;
+            for req in requests.iter() {
+                if let Some(lane) = slot.lanes.get_mut(&req.seq_id) {
+                    lane.metal_decode_ahead = None;
+                }
+            }
         }
         // Test hooks already returned above via solo `propose_draft`.
         let lookup_enabled = self.draft.as_ref().is_some_and(|slot| slot.lookup_enabled);
@@ -6513,6 +6638,7 @@ impl super::super::Inner {
         self.decoder.reset();
         self.clear_saved_history();
         if let Some(slot) = self.draft.as_mut() {
+            slot.metal_multi_lane_decode_ahead = None;
             slot.lanes.clear();
             slot.open_draft_turns.clear();
             slot.pending_candidate_speculative

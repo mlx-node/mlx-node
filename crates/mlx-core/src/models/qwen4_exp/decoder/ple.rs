@@ -264,6 +264,8 @@ fn ple_pair_linear(
 ) -> Result<(MxArray, MxArray)> {
     if is_prefill_int8_weight(weights, key_name)? || is_prefill_int8_weight(weights, value_name)? {
         weights.linear_pair_quantized(emb, key_name, value_name)
+    } else if let Some(pair) = weights.try_linear_ple_pair_metal(emb, key_name, value_name)? {
+        Ok(pair)
     } else {
         Ok((
             weights.linear(key_name, emb)?,
@@ -1537,6 +1539,90 @@ impl Decoder {
         Ok((!entries.is_empty()).then_some(PendingPleBatch { entries }))
     }
 
+    /// Start async parallel `pread` + NEON PLE decoding ONCE before Layer 0 for
+    /// multiple `(history, tokens, parent)` verify-tree lanes so I/O + decoding
+    /// overlaps with Layer 0 GPU execution and joins at Layer 1 via
+    /// [`Self::finish_async_ple`].
+    pub(super) fn begin_async_ple_tree_lanes(
+        &mut self,
+        lanes: &[(&[u32], &[u32], &[i32])],
+    ) -> Result<Option<PendingPleBatch>> {
+        if self.config.ple_layer_ids.is_empty()
+            || lanes.is_empty()
+            || !self.gguf()
+            || !self.weights.can_direct_inline(GGUF_PLE_KEY)
+        {
+            return Ok(None);
+        }
+        let total_tokens: usize = lanes.iter().map(|(_, toks, _)| toks.len()).sum();
+        if total_tokens == 0 {
+            return Ok(None);
+        }
+        let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
+        let total = total_tokens.saturating_mul(per_tok);
+        if total == 0 {
+            return Ok(None);
+        }
+        let ple_layers = self.config.ple_layer_ids.len();
+        let mut entries = Vec::with_capacity(ple_layers);
+        for idx in 0..ple_layers {
+            let Some(i) = self.config.ple_layer_ids[idx].checked_sub(1) else {
+                continue;
+            };
+            let handle = if total <= 1024 {
+                let mut stack_rows = [0usize; 1024];
+                let mut len = 0usize;
+                for &(history, tokens, parent) in lanes {
+                    self.emit_ple_hash_ids_tree(i, history, tokens, parent, |id| {
+                        stack_rows[len] = id as usize;
+                        len += 1;
+                    })?;
+                }
+                #[cfg(any(unix, windows))]
+                {
+                    self.weights.begin_async_ple_lookup_with_priority(
+                        GGUF_PLE_KEY,
+                        &stack_rows[..len],
+                        super::super::weights::ple_pool::PleDecodePriority::Decode,
+                    )?
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    self.weights
+                        .begin_async_ple_lookup(GGUF_PLE_KEY, &stack_rows[..len])?
+                }
+            } else {
+                let mut rows = Vec::with_capacity(total);
+                for &(history, tokens, parent) in lanes {
+                    self.emit_ple_hash_ids_tree(i, history, tokens, parent, |id| {
+                        rows.push(id as usize);
+                    })?;
+                }
+                #[cfg(any(unix, windows))]
+                {
+                    self.weights.begin_async_ple_lookup_with_priority(
+                        GGUF_PLE_KEY,
+                        &rows,
+                        super::super::weights::ple_pool::PleDecodePriority::Decode,
+                    )?
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
+                }
+            };
+            if let Some(handle) = handle {
+                entries.push(PendingPleEntry {
+                    layer: i,
+                    window: 0,
+                    total_tokens,
+                    handle,
+                });
+            }
+        }
+        Ok((!entries.is_empty()).then_some(PendingPleBatch { entries }))
+    }
+
     fn finish_async_ple_entry(
         &mut self,
         pending: &mut PendingPleBatch,
@@ -1780,6 +1866,12 @@ impl Decoder {
             if pair_mode {
                 return ple_pair_linear(&mut self.weights, emb, &meta.key_proj, &meta.value_proj);
             }
+            if let Some(pair) =
+                self.weights
+                    .try_linear_ple_pair_metal(emb, &meta.key_proj, &meta.value_proj)?
+            {
+                return Ok(pair);
+            }
             let key = self.weights.linear_ple_window(&meta.key_proj, emb)?;
             let value = self.weights.linear_ple_window(&meta.value_proj, emb)?;
             return Ok((key, value));
@@ -1800,6 +1892,12 @@ impl Decoder {
             // bank (skipping wasted `qwen4_prefill_int8_quantize` on BF16 PLE
             // `ple_key` / `ple_value` matrices).
             return ple_pair_linear(&mut self.weights, emb, &key_name, &value_name);
+        }
+        if let Some(pair) = self
+            .weights
+            .try_linear_ple_pair_metal(emb, &key_name, &value_name)?
+        {
+            return Ok(pair);
         }
         let key = self.weights.linear_ple_window(&key_name, emb)?;
         let value = self.weights.linear_ple_window(&value_name, emb)?;

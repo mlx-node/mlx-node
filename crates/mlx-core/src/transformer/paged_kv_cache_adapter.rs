@@ -232,6 +232,27 @@ pub(crate) fn synchronize_gpu_streams_checked(context: &str) -> napi::Result<()>
     Ok(())
 }
 
+/// Fallibly synchronize ONLY the thread's currently active default GPU stream
+/// without touching or lazily creating the secondary `Stream::generation()`
+/// stream (`s=2`).
+///
+/// Use this on hot single-stream Metal paths (such as scheduled solo and
+/// multi-lane verify trees running exclusively on `Stream::default(Gpu)`) so
+/// fail-closed Metal error checking via `synchronize_checked` runs with ONE
+/// stream sync instead of emitting an extra empty `Stream::generation()` CB.
+/// Keep [`synchronize_gpu_streams_checked`] for cross-stream boundaries (turn
+/// finalize, peer release, pool resize, recovery, abort).
+pub(crate) fn synchronize_active_gpu_stream_checked(context: &str) -> napi::Result<()> {
+    let default_dev = crate::accelerator::default_stream_device();
+    if unsafe { mlx_sys::mlx_default_device() } == (default_dev as i32) {
+        crate::array::memory::synchronize_checked(context)
+    } else {
+        let current_default = crate::stream::Stream::default(default_dev);
+        current_default.synchronize();
+        crate::array::memory::synchronize_checked(context)
+    }
+}
+
 /// Drain every relevant GPU stream (`Stream::generation()`, the base/default
 /// GPU stream, any recorded `BASE_GPU_STREAM`, and the active default stream)
 /// without short-circuiting on the first error, so recovery paths reach a

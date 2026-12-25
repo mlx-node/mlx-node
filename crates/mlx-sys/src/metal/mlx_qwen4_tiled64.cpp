@@ -91,6 +91,11 @@ const std::vector<std::string>& nax_kernel_names() {
       "qwen4_tiled64_q8_mat_nax_hcmix_m16",
       "qwen4_tiled64_q8_mat_nax_bias_m16",
       "qwen4_tiled64_q8_mat_nax_bias_gelu_m16",
+      "qwen4_tiled64_q8_mat_nax_bf16_m24",
+      "qwen4_tiled64_q8_mat_nax_silu_div4_m24",
+      "qwen4_tiled64_q8_mat_nax_swiglu_m24",
+      "qwen4_tiled64_q8_mat_nax_bias_m24",
+      "qwen4_tiled64_q8_mat_nax_bias_gelu_m24",
       "qwen4_tiled64_q8_mat_nax_bf16_m32",
       "qwen4_tiled64_q8_mat_nax_silu_div4_m32",
       "qwen4_tiled64_q8_mat_nax_swiglu_m32",
@@ -212,6 +217,11 @@ enum class Tiled64Kernel : uint8_t {
   MatNaxM16Hcmix,
   MatNaxM16Bias,
   MatNaxM16BiasGelu,
+  MatNaxM24Bf16,
+  MatNaxM24SiluDiv4,
+  MatNaxM24Swiglu,
+  MatNaxM24Bias,
+  MatNaxM24BiasGelu,
   MatNaxM32Bf16,
   MatNaxM32SiluDiv4,
   MatNaxM32Swiglu,
@@ -285,6 +295,11 @@ constexpr const char* tiled64_kernel_symbol(Tiled64Kernel k) {
     case Tiled64Kernel::MatNaxM16Hcmix: return "qwen4_tiled64_q8_mat_nax_hcmix_m16";
     case Tiled64Kernel::MatNaxM16Bias: return "qwen4_tiled64_q8_mat_nax_bias_m16";
     case Tiled64Kernel::MatNaxM16BiasGelu: return "qwen4_tiled64_q8_mat_nax_bias_gelu_m16";
+    case Tiled64Kernel::MatNaxM24Bf16: return "qwen4_tiled64_q8_mat_nax_bf16_m24";
+    case Tiled64Kernel::MatNaxM24SiluDiv4: return "qwen4_tiled64_q8_mat_nax_silu_div4_m24";
+    case Tiled64Kernel::MatNaxM24Swiglu: return "qwen4_tiled64_q8_mat_nax_swiglu_m24";
+    case Tiled64Kernel::MatNaxM24Bias: return "qwen4_tiled64_q8_mat_nax_bias_m24";
+    case Tiled64Kernel::MatNaxM24BiasGelu: return "qwen4_tiled64_q8_mat_nax_bias_gelu_m24";
     case Tiled64Kernel::MatNaxM32Bf16: return "qwen4_tiled64_q8_mat_nax_bf16_m32";
     case Tiled64Kernel::MatNaxM32SiluDiv4: return "qwen4_tiled64_q8_mat_nax_silu_div4_m32";
     case Tiled64Kernel::MatNaxM32Swiglu: return "qwen4_tiled64_q8_mat_nax_swiglu_m32";
@@ -425,6 +440,9 @@ const Tiled64Caps& get_tiled64_caps(metal::Device& d) {
         has(Tiled64Kernel::MatNaxM16Bf16) &&
         has(Tiled64Kernel::MatNaxM16Bias) &&
         has(Tiled64Kernel::MatNaxM16BiasGelu) &&
+        has(Tiled64Kernel::MatNaxM24Bf16) &&
+        has(Tiled64Kernel::MatNaxM24Bias) &&
+        has(Tiled64Kernel::MatNaxM24BiasGelu) &&
         has(Tiled64Kernel::MatNaxM32Bf16) &&
         has(Tiled64Kernel::MatNaxM32Bias) &&
         has(Tiled64Kernel::MatNaxM32BiasGelu) &&
@@ -836,6 +854,18 @@ inline bool valid_tiled64_planes(
   return true;
 }
 
+// Zero-size shared-buffer alias preserving `arr.offset()` verbatim, Metal
+// residency, intra-encoder RAW/WAR/WAW barriers, cross-CB fences, tracing,
+// and debug-graph verification while charging 0 to
+// `CommandEncoder::buffer_sizes_` (avoids per-tensor `"size"` CB splits during
+// model-load Q8 -> Tiled64 repacking).
+inline array zero_budget_alias(const array& arr) {
+  array view(Shape{0}, arr.dtype(), nullptr, {});
+  view.copy_shared_buffer(arr, Strides{1}, arr.flags(), /*data_size=*/0,
+                          /*offset=*/0);
+  return view;
+}
+
 // ============================================================================
 // 1. Qwen4RepackQ8ToTiled64 (row-major q8_symmetric_128 -> Splash Tiled64)
 // ============================================================================
@@ -886,10 +916,12 @@ class Qwen4RepackQ8ToTiled64 final : public fast::Custom {
     auto* pipe = get_pipe_require_threads(d, Tiled64Kernel::Repack, 256u);
 
     enc.set_compute_pipeline_state(pipe);
-    enc.set_input_array_with_budget(w, 0, 0);
-    enc.set_input_array_with_budget(scales, 1, 0);
-    enc.set_output_array(outputs[0], 2);
-    enc.set_output_array(outputs[1], 3);
+    enc.set_input_array(zero_budget_alias(w), 0);
+    enc.set_input_array(zero_budget_alias(scales), 1);
+    array out0_view = zero_budget_alias(outputs[0]);
+    array out1_view = zero_budget_alias(outputs[1]);
+    enc.set_output_array(out0_view, 2);
+    enc.set_output_array(out1_view, 3);
     enc.set_bytes(rp, 4);
     enc.dispatch_threadgroups(
         MTL::Size(N / 64u, (G + 3u) / 4u, 1u), MTL::Size(256u, 1u, 1u));
@@ -1197,10 +1229,16 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
 
     // Regime 2A: M >= 3 on NAX (Splash Register-Dequant Matrix Tile, 0 barriers in K)
     if (nax_ok) {
-      const uint32_t row_bucket = (M <= 16u) ? 16u
-          : (M <= 32u)                       ? 32u
-          : (M <= 48u)                       ? 48u
-                                             : 64u;
+      // Epilogue 3 (`hcmix`, ~2 MB weights -> 100% L2 hit) ALWAYS tiles along `grid.z`
+      // with `row_bucket = 16` (`MatNaxM16Hcmix`) so every tile hits the 1-barrier,
+      // zero-`mix_tg` `hcmix_fast_impl<16/8>` path instead of the 16-barrier sequential loop.
+      // Regular projections at `M = 17..=24` use `MatNaxM24` (16+8 fragments, 1 weight pass).
+      const uint32_t row_bucket = (epilogue_ == 3) ? 16u
+          : (M <= 16u)                             ? 16u
+          : (M <= 24u)                             ? 24u
+          : (M <= 32u)                             ? 32u
+          : (M <= 48u)                             ? 48u
+                                                   : 64u;
       const uint32_t row_groups = (M + row_bucket - 1u) / row_bucket;
       const uint32_t splits = (epilogue_ == 3)
           ? 1u
@@ -1343,7 +1381,7 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
   static constexpr Tiled64Kernel mat_nax_kernel(
       uint32_t row_bucket,
       int epilogue) {
-    constexpr Tiled64Kernel kTable[4][6] = {
+    constexpr Tiled64Kernel kTable[5][6] = {
         {
             Tiled64Kernel::MatNaxM16Bf16,
             Tiled64Kernel::MatNaxM16SiluDiv4,
@@ -1351,6 +1389,14 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
             Tiled64Kernel::MatNaxM16Hcmix,
             Tiled64Kernel::MatNaxM16Bias,
             Tiled64Kernel::MatNaxM16BiasGelu,
+        },
+        {
+            Tiled64Kernel::MatNaxM24Bf16,
+            Tiled64Kernel::MatNaxM24SiluDiv4,
+            Tiled64Kernel::MatNaxM24Swiglu,
+            Tiled64Kernel::MatNaxM16Hcmix,
+            Tiled64Kernel::MatNaxM24Bias,
+            Tiled64Kernel::MatNaxM24BiasGelu,
         },
         {
             Tiled64Kernel::MatNaxM32Bf16,
@@ -1377,8 +1423,11 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
             Tiled64Kernel::MatNaxM64BiasGelu,
         },
     };
-    const uint32_t bi =
-        (row_bucket <= 16u) ? 0u : (row_bucket <= 32u ? 1u : (row_bucket <= 48u ? 2u : 3u));
+    const uint32_t bi = (row_bucket <= 16u) ? 0u
+        : (row_bucket <= 24u)               ? 1u
+        : (row_bucket <= 32u)               ? 2u
+        : (row_bucket <= 48u)               ? 3u
+                                            : 4u;
     const uint32_t ei = (epilogue >= 0 && epilogue <= 5)
         ? static_cast<uint32_t>(epilogue)
         : 0u;
@@ -1891,6 +1940,9 @@ extern "C" bool mlx_qwen4_tiled64_q8_bias_epilogue_supported() {
         Tiled64Kernel::MatNaxM16Bf16,
         Tiled64Kernel::MatNaxM16Bias,
         Tiled64Kernel::MatNaxM16BiasGelu,
+        Tiled64Kernel::MatNaxM24Bf16,
+        Tiled64Kernel::MatNaxM24Bias,
+        Tiled64Kernel::MatNaxM24BiasGelu,
         Tiled64Kernel::MatNaxM32Bf16,
         Tiled64Kernel::MatNaxM32Bias,
         Tiled64Kernel::MatNaxM32BiasGelu,

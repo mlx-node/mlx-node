@@ -2447,6 +2447,7 @@ inline void qwen4_moe_nax_gu_unified_run(
   const uint sub_sg = sg & 1u;
   const bool is_up = (sub_sg == 1u);
 
+  if constexpr (SimdCutoff > 0u) {
   if (n_rows <= SimdCutoff) {
     const uint n_super = K >> 8u;
     const uint n_groups = K >> 5u;
@@ -2601,6 +2602,7 @@ inline void qwen4_moe_nax_gu_unified_run(
     }
     return;
   }
+  }
 
   // NAX direct-gather pre-scaled `multiply_accumulate` path (`n_rows > SimdCutoff`).
   if (tid < uint(TileRows)) {
@@ -2672,6 +2674,12 @@ inline void qwen4_moe_nax_gu_unified_run(
   const ulong t64_w_base = t64_tile * ulong(n_steps);
   const ulong t64_sb_base = t64_tile * ulong(n_super);
 
+  const uint x_r = (TileRows == 8) ? (lane >> 2u) : (local_tid >> 2u);
+  const uint x_c = ((TileRows == 8) ? (lane & 3u) : (local_tid & 3u)) * 8u;
+  const bool x_do_store = (TileRows == 8) ? (sub_sg == 0u) : true;
+  const bool x_row_valid = x_do_store && (x_r < n_rows);
+  const ulong x_row_off = x_row_valid ? (ulong(tg_rx[x_r]) * K + x_c) : 0ul;
+
   uint4 sb_s = uint4(0u);
   half2 sb_dm = half2(0.0h);
 
@@ -2684,24 +2692,11 @@ inline void qwen4_moe_nax_gu_unified_run(
       simdgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (active) {
-      if constexpr (TileRows == 8) {
-        if (sub_sg == 0u) {
-          const uint r = lane >> 2u;
-          const uint c = (lane & 3u) * 8u;
-          const uint4 xv = (r < n_rows)
-              ? *reinterpret_cast<device const uint4*>(
-                    x + ulong(tg_rx[r]) * K + step * 32u + c)
-              : uint4(0u);
-          *reinterpret_cast<threadgroup uint4*>(cur_sx + r * 32u + c) = xv;
-        }
-      } else {
-        const uint r = local_tid >> 2u;
-        const uint c = (local_tid & 3u) * 8u;
-        const uint4 xv = (r < n_rows)
-            ? *reinterpret_cast<device const uint4*>(
-                  x + ulong(tg_rx[r]) * K + step * 32u + c)
+      if (x_do_store) {
+        const uint4 xv = x_row_valid
+            ? *reinterpret_cast<device const uint4*>(x + x_row_off + step * 32u)
             : uint4(0u);
-        *reinterpret_cast<threadgroup uint4*>(cur_sx + r * 32u + c) = xv;
+        *reinterpret_cast<threadgroup uint4*>(cur_sx + x_r * 32u + x_c) = xv;
       }
 
       if (col_valid) {
@@ -2764,15 +2759,12 @@ inline void qwen4_moe_nax_gu_unified_run(
     }
   }
 
-  if constexpr (TileRows < 16) {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  } else {
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  // Reuse `stage_w` as FP32 partial table `[2 * KParts][TileRows * 32]`.
+  // Reuse each SG's own 2048 B `stage_w` slot (`512` floats) as `my_part` so
+  // `simdgroup_barrier` is race-free for both `TileRows == 8` and `TileRows == 16`.
+  simdgroup_barrier(mem_flags::mem_threadgroup);
   threadgroup float* part_f32 = reinterpret_cast<threadgroup float*>(stage_w);
-  constexpr uint kTileElems = uint(TileRows) * 32u;
-  threadgroup float* my_part = part_f32 + sg * kTileElems;
+  constexpr uint kPartStride = 512u;
+  threadgroup float* my_part = part_f32 + sg * kPartStride;
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
     if (acc.is_valid_element(i)) {
@@ -2788,11 +2780,11 @@ inline void qwen4_moe_nax_gu_unified_run(
     const uint r = idx >> 5u;
     const uint c = idx & 31u;
     if (origin + c < I) {
-      float gv = part_f32[0u * kTileElems + idx];
-      float uv = part_f32[1u * kTileElems + idx];
+      float gv = part_f32[0u * kPartStride + idx];
+      float uv = part_f32[1u * kPartStride + idx];
       if constexpr (KParts == 2u) {
-        gv += part_f32[2u * kTileElems + idx];
-        uv += part_f32[3u * kTileElems + idx];
+        gv += part_f32[2u * kPartStride + idx];
+        uv += part_f32[3u * kPartStride + idx];
       }
       hidden[ulong(t.slot_base + r) * I + origin + c] = is_shared
           ? q4_shared_swiglu(gv, uv, sigmoid_table)
@@ -2842,6 +2834,8 @@ DEFINE_QWEN4_MOE_NAX_GU_UNIFIED(qwen4_moe_nax_gu_q4k_m8k2, 4, 8, 2, 2)
 DEFINE_QWEN4_MOE_NAX_GU_UNIFIED(qwen4_moe_nax_gu_q5k_m8k2, 5, 8, 2, 2)
 DEFINE_QWEN4_MOE_NAX_GU_UNIFIED(qwen4_moe_nax_gu_q4k_m16_unified, 4, 16, 2, 3)
 DEFINE_QWEN4_MOE_NAX_GU_UNIFIED(qwen4_moe_nax_gu_q5k_m16_unified, 5, 16, 2, 3)
+DEFINE_QWEN4_MOE_NAX_GU_UNIFIED(qwen4_moe_nax_gu_q4k_m16_split, 4, 16, 2, 0)
+DEFINE_QWEN4_MOE_NAX_GU_UNIFIED(qwen4_moe_nax_gu_q5k_m16_split, 5, 16, 2, 0)
 
 // Pre-scaled NAX Gate/Up for Q6_K (RowMajor or Tiled64; two 16-group scales per
 // 32-step -> stage dequantized `half` weights directly into `stage_w` and run
@@ -2890,6 +2884,7 @@ inline void qwen4_moe_nax_gu_q6k_unified_run(
   const uint sub_sg = sg & 1u;
   const bool is_up = (sub_sg == 1u);
 
+  if constexpr (SimdCutoff > 0u) {
   if (n_rows <= SimdCutoff) {
     const uint n_super = K >> 8u;
     const uint n_groups = K >> 5u;
@@ -3030,6 +3025,7 @@ inline void qwen4_moe_nax_gu_q6k_unified_run(
       }
     }
     return;
+  }
   }
 
   // NAX direct-gather pre-scaled path (`n_rows > SimdCutoff`, zero register prefetch).
@@ -3176,8 +3172,8 @@ inline void qwen4_moe_nax_gu_q6k_unified_run(
 
   simdgroup_barrier(mem_flags::mem_threadgroup);
   threadgroup float* part_f32 = reinterpret_cast<threadgroup float*>(stage_w);
-  constexpr uint kTileElems = uint(TileRows) * 32u;
-  threadgroup float* my_part = part_f32 + sg * kTileElems;
+  constexpr uint kPartStride = 512u;
+  threadgroup float* my_part = part_f32 + sg * kPartStride;
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
     if (acc.is_valid_element(i)) {
@@ -3193,11 +3189,11 @@ inline void qwen4_moe_nax_gu_q6k_unified_run(
     const uint r = idx >> 5u;
     const uint c = idx & 31u;
     if (origin + c < I) {
-      float gv = part_f32[0u * kTileElems + idx];
-      float uv = part_f32[1u * kTileElems + idx];
+      float gv = part_f32[0u * kPartStride + idx];
+      float uv = part_f32[1u * kPartStride + idx];
       if constexpr (KParts == 2u) {
-        gv += part_f32[2u * kTileElems + idx];
-        uv += part_f32[3u * kTileElems + idx];
+        gv += part_f32[2u * kPartStride + idx];
+        uv += part_f32[3u * kPartStride + idx];
       }
       hidden[ulong(t.slot_base + r) * I + origin + c] = is_shared
           ? q4_shared_swiglu(gv, uv, sigmoid_table)
@@ -3206,39 +3202,44 @@ inline void qwen4_moe_nax_gu_q6k_unified_run(
   }
 }
 
-[[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_moe_nax_gu_q6k_m16_unified(
-    device const bfloat* x [[buffer(0)]],
-    device const uint* routes [[buffer(1)]],
-    device const bfloat* sigmoid_table [[buffer(2)]],
-    device const Q4MoeTile* tiles [[buffer(3)]],
-    device const uint* tile_lists [[buffer(4)]],
-    device const uint* rg_w [[buffer(5)]],
-    device const uchar* rg_s [[buffer(6)]],
-    device const half* rg_b [[buffer(7)]],
-    device const uint* ru_w [[buffer(8)]],
-    device const uchar* ru_s [[buffer(9)]],
-    device const half* ru_b [[buffer(10)]],
-    device const Q4MoeTileCount* count [[buffer(11)]],
-    device bfloat* hidden [[buffer(12)]],
-    constant Q4MoeParams& p [[buffer(13)]],
-    device const uint* sg_w [[buffer(14)]],
-    device const half* sg_s [[buffer(15)]],
-    device const half* sg_b [[buffer(16)]],
-    device const uint* su_w [[buffer(17)]],
-    device const half* su_s [[buffer(18)]],
-    device const half* su_b [[buffer(19)]],
-    uint2 group [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
-  alignas(16) threadgroup bfloat stage_x[2 * 2 * 16 * 32];
-  alignas(16) threadgroup half stage_w[4 * 1024];
-  threadgroup uint tg_rx[16];
-  qwen4_moe_nax_gu_q6k_unified_run<16, 2, 3>(
-      x, routes, sigmoid_table, tiles, tile_lists, rg_w, rg_s, rg_b,
-      ru_w, ru_s, ru_b, count, hidden, p, sg_w, sg_s, sg_b, su_w, su_s, su_b,
-      stage_x, stage_w, tg_rx, group, tid, lane, sg);
-}
+#define DEFINE_QWEN4_MOE_NAX_GU_Q6K(NAME, TILE_ROWS, KPARTS, CUTOFF)           \
+  [[kernel, max_total_threads_per_threadgroup(64 * KPARTS)]] void NAME(        \
+      device const bfloat* x [[buffer(0)]],                                    \
+      device const uint* routes [[buffer(1)]],                                 \
+      device const bfloat* sigmoid_table [[buffer(2)]],                        \
+      device const Q4MoeTile* tiles [[buffer(3)]],                             \
+      device const uint* tile_lists [[buffer(4)]],                             \
+      device const uint* rg_w [[buffer(5)]],                                   \
+      device const uchar* rg_s [[buffer(6)]],                                  \
+      device const half* rg_b [[buffer(7)]],                                   \
+      device const uint* ru_w [[buffer(8)]],                                   \
+      device const uchar* ru_s [[buffer(9)]],                                  \
+      device const half* ru_b [[buffer(10)]],                                  \
+      device const Q4MoeTileCount* count [[buffer(11)]],                       \
+      device bfloat* hidden [[buffer(12)]],                                    \
+      constant Q4MoeParams& p [[buffer(13)]],                                  \
+      device const uint* sg_w [[buffer(14)]],                                  \
+      device const half* sg_s [[buffer(15)]],                                  \
+      device const half* sg_b [[buffer(16)]],                                  \
+      device const uint* su_w [[buffer(17)]],                                  \
+      device const half* su_s [[buffer(18)]],                                  \
+      device const half* su_b [[buffer(19)]],                                  \
+      uint2 group [[threadgroup_position_in_grid]],                            \
+      uint tid [[thread_index_in_threadgroup]],                                \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint sg [[simdgroup_index_in_threadgroup]]) {                            \
+    alignas(16) threadgroup bfloat stage_x[2 * KPARTS * TILE_ROWS * 32];       \
+    alignas(16) threadgroup half stage_w[2 * KPARTS * 1024];                   \
+    threadgroup uint tg_rx[TILE_ROWS];                                         \
+    qwen4_moe_nax_gu_q6k_unified_run<TILE_ROWS, KPARTS, CUTOFF>(               \
+        x, routes, sigmoid_table, tiles, tile_lists, rg_w, rg_s, rg_b,         \
+        ru_w, ru_s, ru_b, count, hidden, p, sg_w, sg_s, sg_b, su_w, su_s, su_b,\
+        stage_x, stage_w, tg_rx, group, tid, lane, sg);                        \
+  }
+
+DEFINE_QWEN4_MOE_NAX_GU_Q6K(qwen4_moe_nax_gu_q6k_m16_unified, 16, 2, 3)
+DEFINE_QWEN4_MOE_NAX_GU_Q6K(qwen4_moe_nax_gu_q6k_m16_split, 16, 2, 0)
+#undef DEFINE_QWEN4_MOE_NAX_GU_Q6K
 
 // ============================================================================
 // Unified Direct-Gather NAX Down (`m8k1`, `m8k2`, `m16_unified`)
@@ -3283,6 +3284,7 @@ inline void qwen4_moe_nax_dn_unified_run(
   const uint sub_sg = sg & 1u;
   const uint origin = origin_tg + sub_sg * 32u;
 
+  if constexpr (SimdCutoff > 0u) {
   if (n_rows <= SimdCutoff) {
     const uint k_lane = lane & 3u;
     const uint r_id = lane >> 2u; // 0..7
@@ -3384,6 +3386,7 @@ inline void qwen4_moe_nax_dn_unified_run(
       }
     }
     return;
+  }
   }
 
   // NAX direct-gather path (`n_rows > SimdCutoff`).
@@ -3592,6 +3595,8 @@ DEFINE_QWEN4_MOE_NAX_DN_UNIFIED(qwen4_moe_nax_dn_a5_m8k2, 5, 8, 2, 2)
 DEFINE_QWEN4_MOE_NAX_DN_UNIFIED(qwen4_moe_nax_dn_a8_m8k2, 8, 8, 2, 2)
 DEFINE_QWEN4_MOE_NAX_DN_UNIFIED(qwen4_moe_nax_dn_a5_m16_unified, 5, 16, 2, 3)
 DEFINE_QWEN4_MOE_NAX_DN_UNIFIED(qwen4_moe_nax_dn_a8_m16_unified, 8, 16, 2, 3)
+DEFINE_QWEN4_MOE_NAX_DN_UNIFIED(qwen4_moe_nax_dn_a5_m16_split, 5, 16, 2, 0)
+DEFINE_QWEN4_MOE_NAX_DN_UNIFIED(qwen4_moe_nax_dn_a8_m16_split, 8, 16, 2, 0)
 
 // Pre-scaled NAX Down for K-quants (Q4_K, Q5_K, Q6_K; RowMajor or Tiled64) +
 // unified shared Q8_0.
@@ -3632,6 +3637,7 @@ inline void qwen4_moe_nax_dn_kquant_unified_run(
   const uint sub_sg = sg & 1u;
   const uint origin = origin_tg + sub_sg * 32u;
 
+  if constexpr (SimdCutoff > 0u) {
   if (n_rows <= SimdCutoff) {
     const uint n_groups = K >> 5u;
     const uint n_super = K >> 8u;
@@ -3798,6 +3804,7 @@ inline void qwen4_moe_nax_dn_kquant_unified_run(
     }
     return;
   }
+  }
 
   // NAX direct device-A pre-scaled path (`n_rows > SimdCutoff`):
   // ZERO `stage_x`, ZERO `threadgroup_barrier`s in the K-loop, ZERO prefetch spills!
@@ -3945,8 +3952,8 @@ inline void qwen4_moe_nax_dn_kquant_unified_run(
 
   simdgroup_barrier(mem_flags::mem_threadgroup);
   threadgroup float* part_f32 = reinterpret_cast<threadgroup float*>(stage_w);
-  constexpr uint kTileElems = uint(TileRows) * 32u;
-  threadgroup float* my_part = part_f32 + sg * kTileElems;
+  constexpr uint kPartStride = 512u;
+  threadgroup float* my_part = part_f32 + sg * kPartStride;
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
     if (acc.is_valid_element(i)) {
@@ -3964,9 +3971,9 @@ inline void qwen4_moe_nax_dn_kquant_unified_run(
     if (origin_tg + c < D) {
       const uint sub = c >> 5u;
       const uint cc = c & 31u;
-      float v = part_f32[sub * kTileElems + r * 32u + cc];
+      float v = part_f32[sub * kPartStride + r * 32u + cc];
       if constexpr (KParts == 2u) {
-        v += part_f32[(2u + sub) * kTileElems + r * 32u + cc];
+        v += part_f32[(2u + sub) * kPartStride + r * 32u + cc];
       }
       projected[ulong(t.slot_base + r) * D + origin_tg + c] = bfloat(v);
     }
@@ -4000,6 +4007,9 @@ inline void qwen4_moe_nax_dn_kquant_unified_run(
 DEFINE_QWEN4_MOE_NAX_DN_KQUANT_UNIFIED(qwen4_moe_nax_dn_q4k_m16_unified, 4, 16, 2, 3)
 DEFINE_QWEN4_MOE_NAX_DN_KQUANT_UNIFIED(qwen4_moe_nax_dn_q5k_m16_unified, 5, 16, 2, 3)
 DEFINE_QWEN4_MOE_NAX_DN_KQUANT_UNIFIED(qwen4_moe_nax_dn_q6k_m16_unified, 6, 16, 2, 3)
+DEFINE_QWEN4_MOE_NAX_DN_KQUANT_UNIFIED(qwen4_moe_nax_dn_q4k_m16_split, 4, 16, 2, 0)
+DEFINE_QWEN4_MOE_NAX_DN_KQUANT_UNIFIED(qwen4_moe_nax_dn_q5k_m16_split, 5, 16, 2, 0)
+DEFINE_QWEN4_MOE_NAX_DN_KQUANT_UNIFIED(qwen4_moe_nax_dn_q6k_m16_split, 6, 16, 2, 0)
 #undef DEFINE_QWEN4_MOE_NAX_DN_KQUANT_UNIFIED
 
 // ============================================================================
@@ -4774,7 +4784,12 @@ inline void qwen4_moe_col_gu_t64_run(
   const ulong w_tile_base = tile * ulong(n_groups);
   const ulong sb_tile_base = tile * ulong(n_super);
 
-  if (direct_m1) {
+  // Q6_K light tiles (`n_rows == 1` during concurrent `nax_gu || col_gu`) use
+  // the lower-register-pressure split Gate/Up multi-row loop below to avoid
+  // concurrent DRAM/register contention with `nax_gu`; `direct_m1` and
+  // Q4_K/Q5_K `n_rows == 1` stay on the fused 4-SG path.
+  if (direct_m1 || (n_rows == 1u && GateBits != 6)) {
+    const device bfloat* xp = direct_m1 ? x : (x + ulong(routes[slot_base]) * K);
     const uint g_begin = (sg * n_groups) / 4u;
     const uint g_end = ((sg + 1u) * n_groups) / 4u;
     const device uint4* gs_u4 = reinterpret_cast<device const uint4*>(rg_s);
@@ -4806,7 +4821,7 @@ inline void qwen4_moe_col_gu_t64_run(
         const float gs = float(g_dm.x) * float(gsm.x), gb = -(float(g_dm.y) * float(gsm.y));
         const float us = float(u_dm.x) * float(usm.x), ub = -(float(u_dm.y) * float(usm.y));
         float4 xe[4], xo[4];
-        const float xsum = q4_load_bf16_32_eo(x + k0, xe, xo);
+        const float xsum = q4_load_bf16_32_eo(xp + k0, xe, xo);
         ag += fma(gs, q4_dot_q4_32_eo(gp, xe, xo), gb * xsum);
         au += fma(us, q4_dot_q4_32_eo(up, xe, xo), ub * xsum);
       } else if constexpr (GateBits == 5) {
@@ -4817,7 +4832,7 @@ inline void qwen4_moe_col_gu_t64_run(
         const float gs = float(g_dm.x) * float(gsm.x), gb = -(float(g_dm.y) * float(gsm.y));
         const float us = float(u_dm.x) * float(usm.x), ub = -(float(u_dm.y) * float(usm.y));
         float4 x0[4], x1[4];
-        moe_load_bf16_32(x + k0, x0, x1);
+        moe_load_bf16_32(xp + k0, x0, x1);
         const float xsum = q4_sum_bf16_32(x0, x1);
         uchar4 cw[8];
         q4_decode_q5_32_from_words(g0, g1, g2, g3, g4, cw);
@@ -4835,7 +4850,7 @@ inline void qwen4_moe_col_gu_t64_run(
         const float usc0 = u_df * float(as_type<char>(usm.x));
         const float usc1 = u_df * float(as_type<char>(usm.y));
         float4 x0[4], x1[4];
-        moe_load_bf16_32(x + k0, x0, x1);
+        moe_load_bf16_32(xp + k0, x0, x1);
         uchar4 cw[8];
         q4_unpack_q6_32(gp0, gp1, gp2, cw);
         ag += fma(gsc0, q4_dot_q6_16_signed(cw, x0), gsc1 * q4_dot_q6_16_signed(cw + 4, x1));
@@ -5457,7 +5472,7 @@ inline void qwen4_moe_col_dn_t64_run(
   const ulong sb_tile_base = tile * ulong(n_super);
   const device uint4* s_u4 = reinterpret_cast<device const uint4*>(rd_s);
 
-  if (direct_m1) {
+  if (direct_m1 || n_rows == 1u) {
     const device bfloat* xp = hidden + ulong(slot_base) * K;
     float acc = 0.0f;
     uint4 sb_s = uint4(0u);

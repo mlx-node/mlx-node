@@ -273,7 +273,10 @@ enum class Qwen4AotKernel : uint8_t {
   StreamMeanBf16,
   // LM head
   LmHeadQ8Stage1Simd,
+  LmHeadQ8Stage1NaxM8,
   LmHeadQ8Stage1Nax,
+  LmHeadQ8Stage1NaxM24,
+  LmHeadQ8Stage1NaxM32,
   LmHeadQ6kStage1Simd,
   LmHeadQ6kStage1Nax,
   LmHeadArgmaxStage2,
@@ -345,7 +348,10 @@ constexpr const char *qwen4_aot_kernel_symbol(Qwen4AotKernel k) {
     case Qwen4AotKernel::MoeRouteSelectE512: return "qwen4_moe_route_select_e512";
     case Qwen4AotKernel::StreamMeanBf16: return "qwen4_stream_mean_bf16";
     case Qwen4AotKernel::LmHeadQ8Stage1Simd: return "qwen4_lm_head_q8_argmax_stage1_simd";
+    case Qwen4AotKernel::LmHeadQ8Stage1NaxM8: return "qwen4_lm_head_q8_argmax_stage1_nax_m8";
     case Qwen4AotKernel::LmHeadQ8Stage1Nax: return "qwen4_lm_head_q8_argmax_stage1_nax";
+    case Qwen4AotKernel::LmHeadQ8Stage1NaxM24: return "qwen4_lm_head_q8_argmax_stage1_nax_m24";
+    case Qwen4AotKernel::LmHeadQ8Stage1NaxM32: return "qwen4_lm_head_q8_argmax_stage1_nax_m32";
     case Qwen4AotKernel::LmHeadQ6kStage1Simd: return "qwen4_lm_head_q6k_t64_argmax_stage1_simd";
     case Qwen4AotKernel::LmHeadQ6kStage1Nax: return "qwen4_lm_head_q6k_t64_argmax_stage1_nax";
     case Qwen4AotKernel::LmHeadArgmaxStage2: return "qwen4_lm_head_argmax_stage2";
@@ -600,8 +606,9 @@ public:
     const auto &pipe_entry =
         get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::InjectNormBf16);
     const uint32_t max_sgs = std::max<uint32_t>(1u, pipe_entry.max_tg_threads / 32u);
-    const uint32_t desired_sgs =
-        (rows <= 8u) ? std::min(num_slices, 20u) : std::min(num_slices, 4u);
+    const uint32_t desired_sgs = (rows <= 8u)
+        ? std::min(num_slices, 20u)
+        : (rows <= 16u ? std::min(num_slices, 16u) : std::min(num_slices, 4u));
     const uint32_t num_sgs = std::min(desired_sgs, max_sgs);
     const Qwen4InjectNormParams params{
         rows, hidden, hc, num_sgs, eps_, has_branch_ ? 1u : 0u, 0u, 0u};
@@ -3450,19 +3457,24 @@ static_assert(sizeof(Qwen4SmallDenseParams) == 16, "Qwen4SmallDenseParams ABI");
 
 class Qwen4SmallDenseBf16 final : public mlx::core::UnaryPrimitive {
 public:
-  Qwen4SmallDenseBf16(mlx::core::Stream s, Shape out_shape, bool out_f32)
-      : UnaryPrimitive(s), out_shape_(std::move(out_shape)), out_f32_(out_f32) {}
+  Qwen4SmallDenseBf16(mlx::core::Stream s, bool out_f32)
+      : UnaryPrimitive(s), out_f32_(out_f32) {}
 
   DEFINE_NAME(Qwen4SmallDenseBf16)
 
   bool is_equivalent(const mlx::core::Primitive &other) const override {
     if (typeid(*this) != typeid(other)) return false;
     const auto &o = static_cast<const Qwen4SmallDenseBf16 &>(other);
-    return out_f32_ == o.out_f32_ && out_shape_ == o.out_shape_;
+    return out_f32_ == o.out_f32_;
   }
 
-  std::vector<Shape> output_shapes(const std::vector<array> &) override {
-    return {out_shape_};
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override {
+    if (inputs.size() < 2 || inputs[0].ndim() < 1 || inputs[1].ndim() != 2) {
+      throw std::invalid_argument("Qwen4SmallDenseBf16: invalid operand ranks");
+    }
+    Shape out_shape = inputs[0].shape();
+    out_shape.back() = inputs[1].shape(0);
+    return {std::move(out_shape)};
   }
 
   void eval_cpu(const std::vector<array> &, array &) override {
@@ -3498,7 +3510,6 @@ public:
   }
 
 private:
-  Shape out_shape_;
   bool out_f32_;
 };
 
@@ -3799,10 +3810,13 @@ public:
     const uint32_t tile_n = use_nax ? 64u : 32u;
     const uint32_t num_splits = (V + tile_n - 1u) / tile_n;
 
-    auto *stage1_pipe =
-        get_qwen4_aot_pipe_entry(d, use_nax ? Qwen4AotKernel::LmHeadQ8Stage1Nax
-                                            : Qwen4AotKernel::LmHeadQ8Stage1Simd)
-            .pipe;
+    const Qwen4AotKernel stage1_k = !use_nax
+        ? Qwen4AotKernel::LmHeadQ8Stage1Simd
+        : (M <= 8u)  ? Qwen4AotKernel::LmHeadQ8Stage1NaxM8
+        : (M <= 16u) ? Qwen4AotKernel::LmHeadQ8Stage1Nax
+        : (M <= 24u) ? Qwen4AotKernel::LmHeadQ8Stage1NaxM24
+                     : Qwen4AotKernel::LmHeadQ8Stage1NaxM32;
+    auto *stage1_pipe = get_qwen4_aot_pipe_entry(d, stage1_k).pipe;
     const auto &stage2_entry =
         get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::LmHeadArgmaxStage2);
     const uint32_t stage2_threads = std::min<uint32_t>(
@@ -4489,7 +4503,7 @@ extern "C" mlx_array *mlx_qwen4_small_dense_bf16(mlx_array *x, mlx_array *w,
     Shape out_shape = xa.shape();
     out_shape.back() = N;
     auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
-    auto prim = std::make_shared<Qwen4SmallDenseBf16>(stream, out_shape, out_f32);
+    auto prim = std::make_shared<Qwen4SmallDenseBf16>(stream, out_f32);
     array out(out_shape, out_f32 ? mlx::core::float32 : mlx::core::bfloat16,
               prim, {xa, wa});
     return reinterpret_cast<mlx_array *>(new array(std::move(out)));

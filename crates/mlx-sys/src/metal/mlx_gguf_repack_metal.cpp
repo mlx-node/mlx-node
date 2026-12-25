@@ -34,15 +34,28 @@ MTL::ComputePipelineState* repack_kernel(metal::Device& device, int kernel) {
                                           kKernels[kernel].name);
 }
 
+// Zero-size shared-buffer alias preserving `arr.offset()` verbatim, Metal
+// residency, intra-encoder RAW/WAR/WAW barriers, cross-CB fences, tracing,
+// and debug-graph verification while charging 0 to
+// `CommandEncoder::buffer_sizes_` and avoiding `restore_input_budget` on
+// repeated bindings of the same staging/destination buffer in one CB.
+inline array zero_budget_alias(const array& arr) {
+  array view(Shape{0}, arr.dtype(), nullptr, {});
+  view.copy_shared_buffer(arr, Strides{1}, arr.flags(), /*data_size=*/0,
+                          /*offset=*/0);
+  return view;
+}
+
 // Encodes one band. `outs` are the destination arrays (weight, scales[,
 // biases]) with their buffers set.
 void encode_band(metal::Device& device, metal::CommandEncoder& encoder,
                  int kernel, const array& staging, std::vector<array>& outs,
                  const GgufRepackParams& p) {
   encoder.set_compute_pipeline_state(repack_kernel(device, kernel));
-  encoder.set_input_array(staging, 0);
+  encoder.set_input_array(zero_budget_alias(staging), 0);
   for (size_t i = 0; i < outs.size(); ++i) {
-    encoder.set_output_array(outs[i], int(1 + i));
+    array out_view = zero_budget_alias(outs[i]);
+    encoder.set_output_array(out_view, int(1 + i));
   }
   encoder.set_bytes(p, 4);
   const uint64_t threads =

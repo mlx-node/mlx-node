@@ -2170,6 +2170,7 @@ fn build_prequantized_dflash2_model(
         selector,
         mask_embedding,
         context_kv: None,
+        fusion_fingerprint_32: std::sync::OnceLock::new(),
         compiled: CompiledDraft::default(),
     };
     model.merge_projections()?;
@@ -2607,6 +2608,7 @@ pub fn load_dflash2(path: &Path) -> Result<(DFlash2Model, u64)> {
         selector,
         mask_embedding,
         context_kv: None,
+        fusion_fingerprint_32: std::sync::OnceLock::new(),
         compiled: CompiledDraft::default(),
     };
     model.merge_projections()?;

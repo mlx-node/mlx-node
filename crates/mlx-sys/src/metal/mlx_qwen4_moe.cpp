@@ -57,6 +57,9 @@ enum class MoeKernel : uint8_t {
   NaxGuQ4kM16Unified,
   NaxGuQ5kM16Unified,
   NaxGuQ6kM16Unified,
+  NaxGuQ4kM16Split,
+  NaxGuQ5kM16Split,
+  NaxGuQ6kM16Split,
   ColDnA5Unified,
   ColDnA8Unified,
   ColDnQ4kUnified,
@@ -67,6 +70,11 @@ enum class MoeKernel : uint8_t {
   NaxDnQ4kM16Unified,
   NaxDnQ5kM16Unified,
   NaxDnQ6kM16Unified,
+  NaxDnA5M16Split,
+  NaxDnA8M16Split,
+  NaxDnQ4kM16Split,
+  NaxDnQ5kM16Split,
+  NaxDnQ6kM16Split,
   Count,
 };
 
@@ -82,6 +90,9 @@ constexpr const char* moe_kernel_symbol(MoeKernel k) {
     case MoeKernel::NaxGuQ4kM16Unified: return "qwen4_moe_nax_gu_q4k_m16_unified";
     case MoeKernel::NaxGuQ5kM16Unified: return "qwen4_moe_nax_gu_q5k_m16_unified";
     case MoeKernel::NaxGuQ6kM16Unified: return "qwen4_moe_nax_gu_q6k_m16_unified";
+    case MoeKernel::NaxGuQ4kM16Split: return "qwen4_moe_nax_gu_q4k_m16_split";
+    case MoeKernel::NaxGuQ5kM16Split: return "qwen4_moe_nax_gu_q5k_m16_split";
+    case MoeKernel::NaxGuQ6kM16Split: return "qwen4_moe_nax_gu_q6k_m16_split";
     case MoeKernel::ColDnA5Unified: return "qwen4_moe_col_dn_a5_unified";
     case MoeKernel::ColDnA8Unified: return "qwen4_moe_col_dn_a8_unified";
     case MoeKernel::ColDnQ4kUnified: return "qwen4_moe_col_dn_q4k_unified";
@@ -92,6 +103,11 @@ constexpr const char* moe_kernel_symbol(MoeKernel k) {
     case MoeKernel::NaxDnQ4kM16Unified: return "qwen4_moe_nax_dn_q4k_m16_unified";
     case MoeKernel::NaxDnQ5kM16Unified: return "qwen4_moe_nax_dn_q5k_m16_unified";
     case MoeKernel::NaxDnQ6kM16Unified: return "qwen4_moe_nax_dn_q6k_m16_unified";
+    case MoeKernel::NaxDnA5M16Split: return "qwen4_moe_nax_dn_a5_m16_split";
+    case MoeKernel::NaxDnA8M16Split: return "qwen4_moe_nax_dn_a8_m16_split";
+    case MoeKernel::NaxDnQ4kM16Split: return "qwen4_moe_nax_dn_q4k_m16_split";
+    case MoeKernel::NaxDnQ5kM16Split: return "qwen4_moe_nax_dn_q5k_m16_split";
+    case MoeKernel::NaxDnQ6kM16Split: return "qwen4_moe_nax_dn_q6k_m16_split";
     case MoeKernel::Count: return "";
   }
   return "";
@@ -539,15 +555,18 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   MoeKernel col_gu_kernel = MoeKernel::ColGuQ4kUnified;
   switch (gu_fmt_) {
     case GuFmt::Q4K:
-      nax_gu_kernel = MoeKernel::NaxGuQ4kM16Unified;
+      nax_gu_kernel = use_split ? MoeKernel::NaxGuQ4kM16Split
+                                : MoeKernel::NaxGuQ4kM16Unified;
       col_gu_kernel = MoeKernel::ColGuQ4kUnified;
       break;
     case GuFmt::Q5K:
-      nax_gu_kernel = MoeKernel::NaxGuQ5kM16Unified;
+      nax_gu_kernel = use_split ? MoeKernel::NaxGuQ5kM16Split
+                                : MoeKernel::NaxGuQ5kM16Unified;
       col_gu_kernel = MoeKernel::ColGuQ5kUnified;
       break;
     case GuFmt::Q6K:
-      nax_gu_kernel = MoeKernel::NaxGuQ6kM16Unified;
+      nax_gu_kernel = use_split ? MoeKernel::NaxGuQ6kM16Split
+                                : MoeKernel::NaxGuQ6kM16Unified;
       col_gu_kernel = MoeKernel::ColGuQ6kUnified;
       break;
   }
@@ -626,23 +645,28 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   MoeKernel col_dn_kernel = MoeKernel::ColDnA5Unified;
   switch (down_fmt_) {
     case DownFmt::Affine5:
-      nax_dn_kernel = MoeKernel::NaxDnA5M16Unified;
+      nax_dn_kernel = use_split ? MoeKernel::NaxDnA5M16Split
+                                : MoeKernel::NaxDnA5M16Unified;
       col_dn_kernel = MoeKernel::ColDnA5Unified;
       break;
     case DownFmt::Affine8:
-      nax_dn_kernel = MoeKernel::NaxDnA8M16Unified;
+      nax_dn_kernel = use_split ? MoeKernel::NaxDnA8M16Split
+                                : MoeKernel::NaxDnA8M16Unified;
       col_dn_kernel = MoeKernel::ColDnA8Unified;
       break;
     case DownFmt::Q4K:
-      nax_dn_kernel = MoeKernel::NaxDnQ4kM16Unified;
+      nax_dn_kernel = use_split ? MoeKernel::NaxDnQ4kM16Split
+                                : MoeKernel::NaxDnQ4kM16Unified;
       col_dn_kernel = MoeKernel::ColDnQ4kUnified;
       break;
     case DownFmt::Q5K:
-      nax_dn_kernel = MoeKernel::NaxDnQ5kM16Unified;
+      nax_dn_kernel = use_split ? MoeKernel::NaxDnQ5kM16Split
+                                : MoeKernel::NaxDnQ5kM16Unified;
       col_dn_kernel = MoeKernel::ColDnQ5kUnified;
       break;
     case DownFmt::Q6K:
-      nax_dn_kernel = MoeKernel::NaxDnQ6kM16Unified;
+      nax_dn_kernel = use_split ? MoeKernel::NaxDnQ6kM16Split
+                                : MoeKernel::NaxDnQ6kM16Unified;
       col_dn_kernel = MoeKernel::ColDnQ6kUnified;
       break;
   }

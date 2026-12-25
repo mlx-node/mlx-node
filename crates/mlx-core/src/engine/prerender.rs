@@ -38,10 +38,12 @@ mod dialect_vis {
         JinjaBasic,
         /// Jinja counted render (`render_jinja_counted`, no breakpoints).
         JinjaCounted,
-        /// Jinja counted render only for `/perf-metrics on` turns; otherwise the
-        /// plain Jinja render. Families whose prompt parts are telemetry-only
-        /// use this so normal turns pay for one render, not the counted
-        /// alignment render and its shadow renders.
+        /// Jinja render with prefix breakpoints, opting into counted prompt
+        /// parts (`apply_chat_template_with_breakpoints_counted`) only for
+        /// `/perf-metrics on` turns; otherwise runs
+        /// `apply_chat_template_with_breakpoints` so normal turns pay for one
+        /// render (zero shadow renders) while preserving structural prefix
+        /// breakpoints.
         JinjaCountedOnPerfMetrics,
         /// Jinja counted render with prefix breakpoints (`apply_chat_template_with_breakpoints_counted`).
         JinjaBreakpointsCounted,
@@ -291,12 +293,16 @@ fn prerender_sync_inner(
             crate::engine::backend::render_jinja_counted(tok, messages, config, preserve_thinking)?
         }
         PromptDialect::JinjaCountedOnPerfMetrics if config.perf_metrics.unwrap_or(false) => {
-            crate::engine::backend::render_jinja_counted(tok, messages, config, preserve_thinking)?
+            tok.apply_chat_template_with_breakpoints_counted(messages, config, preserve_thinking)?
         }
         PromptDialect::JinjaCountedOnPerfMetrics => {
-            let tokens =
-                tok.apply_chat_template_with_config(messages, true, config, preserve_thinking)?;
-            (tokens, Vec::new(), None)
+            let (tokens, breakpoints) = tok.apply_chat_template_with_breakpoints(
+                messages,
+                true,
+                config,
+                preserve_thinking,
+            )?;
+            (tokens, breakpoints, None)
         }
         PromptDialect::JinjaBreakpointsCounted => {
             tok.apply_chat_template_with_breakpoints_counted(messages, config, preserve_thinking)?

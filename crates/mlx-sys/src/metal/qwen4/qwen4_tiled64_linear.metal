@@ -954,6 +954,218 @@ inline void q4_t64_mat_nax_hcmix_fast_impl(
   }
 }
 
+// Fast-path 16+8 NAX tile for M = 17..=24 (non-hcmix): reads weights ONCE across
+// rows 0..15 (`matmul2d(16,32,16)`) and rows 16..M-1 (`matmul2d(8,32,16)`), saving
+// 25% accumulator registers, halving tail NAX compute, and using exact 16 KiB TG mem.
+template <uint Ep>
+inline void q4_t64_mat_nax_m24_impl(
+    const device bfloat* x,
+    const device uchar* plane0,
+    const device half* meta,
+    const device bfloat* aux,
+    device bfloat* y,
+    device float* partials,
+    constant Qwen4Tiled64LinearParams& p,
+    threadgroup float (*parts)[kT64MatFragRows][kT64ColCols],
+    uint3 group,
+    uint sg,
+    uint lane) {
+  static_assert(Ep != QWEN4_TILED64_EP_HCMIX, "hcmix uses m16 grid.z tiling");
+  const uint M = p.M;
+  const uint N = p.N;
+  const uint K = p.K;
+  const uint G = K >> 5u;
+  constexpr uint kGroupRows = 24u;
+  const uint row0 = group.z * kGroupRows;
+  const uint split = group.y;
+  const uint col0 = group.x * kT64ColCols;
+  if (row0 >= M || split >= p.splits || col0 >= N) {
+    return;
+  }
+
+  const uint live = min(kGroupRows, M - row0);
+  const uint live_lo = min(live, uint(kT64MatFragRows));
+  const bool has_hi = (live > uint(kT64MatFragRows));
+  const uint live_hi = has_hi ? (live - uint(kT64MatFragRows)) : 0u;
+  const bool full_lo = (live_lo == uint(kT64MatFragRows));
+  const bool full_hi = (live_hi == 8u);
+
+  const uint begin = (split * G) / p.splits;
+  const uint end = ((split + 1u) * G) / p.splits;
+  const uint tid = sg * 32u + lane;
+  const ushort2 coord = q4_t64_coord(ushort(lane));
+  const ushort chunk = coord.x >> 2u;
+
+  constexpr auto desc16 = matmul2d_descriptor(
+      kT64MatFragRows,
+      kT64ColCols,
+      kT64MatStep,
+      false,
+      true,
+      false,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto desc8 = matmul2d_descriptor(
+      8,
+      kT64ColCols,
+      kT64MatStep,
+      false,
+      true,
+      false,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc16, execution_simdgroup> op16;
+  matmul2d<desc8, execution_simdgroup> op8;
+
+  device bfloat* x_rows0 = const_cast<device bfloat*>(x + ulong(row0) * ulong(K));
+  device bfloat* x_rows1 = x_rows0 + ulong(kT64MatFragRows) * ulong(K);
+  const array<int, 2> x_strides{1, int(K)};
+
+  auto first = op16.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto second = op16.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto first8 = op8.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto second8 = op8.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto proto16 = tensor(x_rows0, extents<int, kT64MatStep, kT64MatFragRows>(), x_strides);
+  auto proto8 = tensor(x_rows1, extents<int, kT64MatStep, 8>(), x_strides);
+  auto s0 = op16.template get_destination_cooperative_tensor<
+      decltype(proto16), decltype(first), float>();
+  auto s1 = op8.template get_destination_cooperative_tensor<
+      decltype(proto8), decltype(first8), float>();
+#pragma unroll
+  for (ushort e = 0; e < s0.get_capacity(); ++e) {
+    s0[e] = 0.0f;
+  }
+#pragma unroll
+  for (ushort e = 0; e < s1.get_capacity(); ++e) {
+    s1[e] = 0.0f;
+  }
+
+  const uint plane_tile = col0 >> 6u;
+  const uint plane_row = (col0 & 63u) + uint(coord.y);
+  const ulong base_rec = ulong(plane_tile) * ulong(G) * 64ul + ulong(plane_row);
+  const device uchar* c0 = plane0 + base_rec * 32ul + ulong(chunk) * 8ul;
+  const device half* cm = meta + base_rec;
+
+  for (uint g = begin + sg; g < end; g += kT64ColSplits) {
+    const device uchar* g0 = c0 + ulong(g) * 64ul * 32ul;
+    const device half* gm = cm + ulong(g) * 64ul;
+#pragma unroll
+    for (ushort j = 0; j < 4; ++j) {
+      const uint2 q =
+          *reinterpret_cast<const device uint2*>(g0 + ulong(8u * uint(j)) * 32ul);
+      const half d = gm[8u * uint(j)];
+      const half4 lo = half4(as_type<char4>(q.x)) * d;
+      const half4 hi = half4(as_type<char4>(q.y)) * d;
+#pragma unroll
+      for (ushort i = 0; i < 4; ++i) {
+        first[4u * j + i] = lo[i];
+        second[4u * j + i] = hi[i];
+        first8[4u * j + i] = lo[i];
+        second8[4u * j + i] = hi[i];
+      }
+    }
+    const ulong in0 = ulong(g * 32u);
+    const ulong in1 = in0 + ulong(kT64MatStep);
+    if (full_lo) {
+      auto a0 = tensor(x_rows0 + in0, extents<int, kT64MatStep, kT64MatFragRows>(), x_strides);
+      op16.run(a0, first, s0);
+      auto b0 = tensor(x_rows0 + in1, extents<int, kT64MatStep, kT64MatFragRows>(), x_strides);
+      op16.run(b0, second, s0);
+    } else {
+      auto a0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+          x_rows0 + in0, dextents<int, 2>{int(kT64MatStep), int(live_lo)}, x_strides);
+      op16.run(a0, first, s0);
+      auto b0 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+          x_rows0 + in1, dextents<int, 2>{int(kT64MatStep), int(live_lo)}, x_strides);
+      op16.run(b0, second, s0);
+    }
+    if (has_hi) {
+      if (full_hi) {
+        auto a1 = tensor(x_rows1 + in0, extents<int, kT64MatStep, 8>(), x_strides);
+        op8.run(a1, first8, s1);
+        auto b1 = tensor(x_rows1 + in1, extents<int, kT64MatStep, 8>(), x_strides);
+        op8.run(b1, second8, s1);
+      } else {
+        auto a1 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+            x_rows1 + in0, dextents<int, 2>{int(kT64MatStep), int(live_hi)}, x_strides);
+        op8.run(a1, first8, s1);
+        auto b1 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+            x_rows1 + in1, dextents<int, 2>{int(kT64MatStep), int(live_hi)}, x_strides);
+        op8.run(b1, second8, s1);
+      }
+    }
+  }
+
+  // Fold s0 (rows 0..live_lo-1): no barrier needed before first write into parts.
+#pragma unroll
+  for (ushort e = 0; e < 16; ++e) {
+    const uint lr = uint(coord.y) + 8u * ((uint(e) >> 2u) & 1u);
+    const uint lc = uint(coord.x) + 16u * (uint(e) >> 3u) + (uint(e) & 3u);
+    if (lr < live_lo) {
+      parts[sg][lr][lc] = float(s0[e]);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma unroll
+  for (uint o = 0u; o < kT64MatOutputs; ++o) {
+    const uint idx = tid + o * kT64ColThreads;
+    const uint lr = idx >> 5u;
+    const uint lc = idx & 31u;
+    if (lr >= live_lo) {
+      continue;
+    }
+    float total = 0.0f;
+#pragma unroll
+    for (uint s = 0u; s < kT64ColSplits; ++s) {
+      total += parts[s][lr][lc];
+    }
+    const uint r = row0 + lr;
+    if (p.splits > 1u) {
+      partials[(ulong(split) * ulong(M) + ulong(r)) * ulong(N) + ulong(col0 + lc)] = total;
+    } else {
+      const ulong at = ulong(r) * ulong(N) + ulong(col0 + lc);
+      y[at] = q4_t64_apply_epilogue<Ep>(total, aux, at, col0 + lc);
+    }
+  }
+
+  if (!has_hi) {
+    return;
+  }
+
+  // Fold s1 (rows 16..16+live_hi-1, <= 8 rows): 1 output per thread, 2 barriers.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+  for (ushort e = 0; e < s1.get_capacity(); ++e) {
+    if (!s1.is_valid_element(e)) {
+      continue;
+    }
+    const auto idx = s1.get_multidimensional_index(e);
+    const uint lr = uint(idx[1]);
+    const uint lc = uint(idx[0]);
+    if (lr < live_hi) {
+      parts[sg][lr][lc] = float(s1[e]);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint lr = tid >> 5u;
+  const uint lc = tid & 31u;
+  if (lr >= live_hi) {
+    return;
+  }
+  float total = 0.0f;
+#pragma unroll
+  for (uint s = 0u; s < kT64ColSplits; ++s) {
+    total += parts[s][lr][lc];
+  }
+  const uint r = row0 + uint(kT64MatFragRows) + lr;
+  if (p.splits > 1u) {
+    partials[(ulong(split) * ulong(M) + ulong(r)) * ulong(N) + ulong(col0 + lc)] = total;
+  } else {
+    const ulong at = ulong(r) * ulong(N) + ulong(col0 + lc);
+    y[at] = q4_t64_apply_epilogue<Ep>(total, aux, at, col0 + lc);
+  }
+}
+
 // Regime 2A: Splash Register-Dequant Matrix Tile (M = 3..=64, 0 TG staging & 0 barriers in K).
 // Grid: (N/32, splits, ceil(M / (16*Fragments))), TG: (256, 1, 1) = 8 SGs.
 template <ushort Fragments, uint Ep>
@@ -1118,7 +1330,9 @@ inline void q4_t64_mat_nax_impl(
         return;
       }
       const uint frag_rows = min(live - frag_first, uint(kT64MatFragRows));
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (stream > 0u || fi > 0u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
 #pragma unroll
       for (ushort e = 0; e < 16; ++e) {
         const uint lr = uint(coord.y) + 8u * ((uint(e) >> 2u) & 1u);
@@ -2454,7 +2668,9 @@ qwen4_tiled64_split_reduce(
 #if __METAL_VERSION__ >= 400
 
 // Regime 2A: Splash Register-Dequant Matrix Tile (M = 3..=64, and BF16 M > 64 fallback).
-#define QWEN4_T64_MAT_NAX_KERNEL(Name, Frags, Ep)                                  \
+// Omit `mix_tg` completely whenever unused (all non-hcmix kernels and `m16` hcmix fast path)
+// so static threadgroup memory is strictly 16,384 B (16 KiB -> 2 TGs/CU in 32 KiB SRAM).
+#define QWEN4_T64_MAT_NAX_KERNEL_NOMIX(Name, Frags, Ep)                            \
   [[kernel, max_total_threads_per_threadgroup(256)]] void Name(                    \
       const device bfloat* x [[buffer(0)]],                                        \
       const device uchar* plane0 [[buffer(1)]],                                    \
@@ -2467,27 +2683,73 @@ qwen4_tiled64_split_reduce(
       uint sg [[simdgroup_index_in_threadgroup]],                                  \
       uint lane [[thread_index_in_simdgroup]]) {                                   \
     threadgroup float parts[kT64ColSplits][kT64MatFragRows][kT64ColCols];          \
-    threadgroup bfloat mix_tg[(Ep) == QWEN4_TILED64_EP_HCMIX                       \
-                                  ? (uint(Frags) * kT64MatOutputs * kT64ColThreads)\
-                                  : 1u];                                           \
     q4_t64_mat_nax_impl<Frags, Ep>(                                                \
+        x, plane0, meta, aux, y, partials, p, parts, nullptr, group, sg, lane);    \
+  }
+
+#define QWEN4_T64_MAT_NAX_KERNEL_MIX(Name, Frags)                                  \
+  [[kernel, max_total_threads_per_threadgroup(256)]] void Name(                    \
+      const device bfloat* x [[buffer(0)]],                                        \
+      const device uchar* plane0 [[buffer(1)]],                                    \
+      const device half* meta [[buffer(2)]],                                       \
+      const device bfloat* aux [[buffer(3)]],                                      \
+      device bfloat* y [[buffer(4)]],                                              \
+      device float* partials [[buffer(5)]],                                        \
+      constant Qwen4Tiled64LinearParams& p [[buffer(6)]],                          \
+      uint3 group [[threadgroup_position_in_grid]],                                \
+      uint sg [[simdgroup_index_in_threadgroup]],                                  \
+      uint lane [[thread_index_in_simdgroup]]) {                                   \
+    threadgroup float parts[kT64ColSplits][kT64MatFragRows][kT64ColCols];          \
+    threadgroup bfloat mix_tg[uint(Frags) * kT64MatOutputs * kT64ColThreads];      \
+    q4_t64_mat_nax_impl<Frags, QWEN4_TILED64_EP_HCMIX>(                            \
         x, plane0, meta, aux, y, partials, p, parts, mix_tg, group, sg, lane);     \
   }
 
-#define QWEN4_T64_MAT_NAX_ROW_GROUP(Frags, R)                                      \
-  QWEN4_T64_MAT_NAX_KERNEL(qwen4_tiled64_q8_mat_nax_bf16_m##R, Frags, QWEN4_TILED64_EP_NONE) \
-  QWEN4_T64_MAT_NAX_KERNEL(qwen4_tiled64_q8_mat_nax_silu_div4_m##R, Frags, QWEN4_TILED64_EP_SILU_DIV4) \
-  QWEN4_T64_MAT_NAX_KERNEL(qwen4_tiled64_q8_mat_nax_swiglu_m##R, Frags, QWEN4_TILED64_EP_SWIGLU) \
-  QWEN4_T64_MAT_NAX_KERNEL(qwen4_tiled64_q8_mat_nax_hcmix_m##R, Frags, QWEN4_TILED64_EP_HCMIX) \
-  QWEN4_T64_MAT_NAX_KERNEL(qwen4_tiled64_q8_mat_nax_bias_m##R, Frags, QWEN4_TILED64_EP_BIAS) \
-  QWEN4_T64_MAT_NAX_KERNEL(qwen4_tiled64_q8_mat_nax_bias_gelu_m##R, Frags, QWEN4_TILED64_EP_BIAS_GELU_APPROX)
+#define QWEN4_T64_MAT_NAX_M24_KERNEL(Name, Ep)                                     \
+  [[kernel, max_total_threads_per_threadgroup(256)]] void Name(                    \
+      const device bfloat* x [[buffer(0)]],                                        \
+      const device uchar* plane0 [[buffer(1)]],                                    \
+      const device half* meta [[buffer(2)]],                                       \
+      const device bfloat* aux [[buffer(3)]],                                      \
+      device bfloat* y [[buffer(4)]],                                              \
+      device float* partials [[buffer(5)]],                                        \
+      constant Qwen4Tiled64LinearParams& p [[buffer(6)]],                          \
+      uint3 group [[threadgroup_position_in_grid]],                                \
+      uint sg [[simdgroup_index_in_threadgroup]],                                  \
+      uint lane [[thread_index_in_simdgroup]]) {                                   \
+    threadgroup float parts[kT64ColSplits][kT64MatFragRows][kT64ColCols];          \
+    q4_t64_mat_nax_m24_impl<Ep>(                                                   \
+        x, plane0, meta, aux, y, partials, p, parts, group, sg, lane);             \
+  }
 
-QWEN4_T64_MAT_NAX_ROW_GROUP(1, 16)
+#define QWEN4_T64_MAT_NAX_ROW_GROUP(Frags, R)                                      \
+  QWEN4_T64_MAT_NAX_KERNEL_NOMIX(qwen4_tiled64_q8_mat_nax_bf16_m##R, Frags, QWEN4_TILED64_EP_NONE) \
+  QWEN4_T64_MAT_NAX_KERNEL_NOMIX(qwen4_tiled64_q8_mat_nax_silu_div4_m##R, Frags, QWEN4_TILED64_EP_SILU_DIV4) \
+  QWEN4_T64_MAT_NAX_KERNEL_NOMIX(qwen4_tiled64_q8_mat_nax_swiglu_m##R, Frags, QWEN4_TILED64_EP_SWIGLU) \
+  QWEN4_T64_MAT_NAX_KERNEL_MIX(qwen4_tiled64_q8_mat_nax_hcmix_m##R, Frags)         \
+  QWEN4_T64_MAT_NAX_KERNEL_NOMIX(qwen4_tiled64_q8_mat_nax_bias_m##R, Frags, QWEN4_TILED64_EP_BIAS) \
+  QWEN4_T64_MAT_NAX_KERNEL_NOMIX(qwen4_tiled64_q8_mat_nax_bias_gelu_m##R, Frags, QWEN4_TILED64_EP_BIAS_GELU_APPROX)
+
+QWEN4_T64_MAT_NAX_KERNEL_NOMIX(qwen4_tiled64_q8_mat_nax_bf16_m16, 1, QWEN4_TILED64_EP_NONE)
+QWEN4_T64_MAT_NAX_KERNEL_NOMIX(qwen4_tiled64_q8_mat_nax_silu_div4_m16, 1, QWEN4_TILED64_EP_SILU_DIV4)
+QWEN4_T64_MAT_NAX_KERNEL_NOMIX(qwen4_tiled64_q8_mat_nax_swiglu_m16, 1, QWEN4_TILED64_EP_SWIGLU)
+QWEN4_T64_MAT_NAX_KERNEL_NOMIX(qwen4_tiled64_q8_mat_nax_hcmix_m16, 1, QWEN4_TILED64_EP_HCMIX)
+QWEN4_T64_MAT_NAX_KERNEL_NOMIX(qwen4_tiled64_q8_mat_nax_bias_m16, 1, QWEN4_TILED64_EP_BIAS)
+QWEN4_T64_MAT_NAX_KERNEL_NOMIX(qwen4_tiled64_q8_mat_nax_bias_gelu_m16, 1, QWEN4_TILED64_EP_BIAS_GELU_APPROX)
+
+QWEN4_T64_MAT_NAX_M24_KERNEL(qwen4_tiled64_q8_mat_nax_bf16_m24, QWEN4_TILED64_EP_NONE)
+QWEN4_T64_MAT_NAX_M24_KERNEL(qwen4_tiled64_q8_mat_nax_silu_div4_m24, QWEN4_TILED64_EP_SILU_DIV4)
+QWEN4_T64_MAT_NAX_M24_KERNEL(qwen4_tiled64_q8_mat_nax_swiglu_m24, QWEN4_TILED64_EP_SWIGLU)
+QWEN4_T64_MAT_NAX_M24_KERNEL(qwen4_tiled64_q8_mat_nax_bias_m24, QWEN4_TILED64_EP_BIAS)
+QWEN4_T64_MAT_NAX_M24_KERNEL(qwen4_tiled64_q8_mat_nax_bias_gelu_m24, QWEN4_TILED64_EP_BIAS_GELU_APPROX)
+
 QWEN4_T64_MAT_NAX_ROW_GROUP(2, 32)
 QWEN4_T64_MAT_NAX_ROW_GROUP(3, 48)
 QWEN4_T64_MAT_NAX_ROW_GROUP(4, 64)
 #undef QWEN4_T64_MAT_NAX_ROW_GROUP
-#undef QWEN4_T64_MAT_NAX_KERNEL
+#undef QWEN4_T64_MAT_NAX_M24_KERNEL
+#undef QWEN4_T64_MAT_NAX_KERNEL_MIX
+#undef QWEN4_T64_MAT_NAX_KERNEL_NOMIX
 
 // Regime 3: Splash INT8-Act Prefill GEMM (M > 64, 0 TG mem, 0 barriers, walk-16 L2).
 #define QWEN4_T64_PREFILL_INT8_KERNEL(Name, Ep)                                    \
