@@ -6975,6 +6975,7 @@ fn preflight_muse_dflash_gguf_parsed(
 #[napi]
 pub fn preflight_muse_dflash_gguf(input_path: String, target_config_dir: String) -> Result<()> {
     let gguf = parse_gguf(&input_path)?;
+    super::gguf_source::reject_split(&gguf, Path::new(&input_path))?;
     let target: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(Path::new(&target_config_dir).join("config.json")).map_err(
             |error| {
