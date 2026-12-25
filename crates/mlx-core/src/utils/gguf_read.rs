@@ -54,6 +54,14 @@ impl PageCacheMode {
     }
 }
 
+// On Windows, `seek_read` on a single synchronous `File` handle serializes
+// concurrent threads on the kernel `FileObject->Lock` and issues chunks out of
+// order, defeating `FILE_FLAG_SEQUENTIAL_SCAN` read-ahead. Use 1 sequential
+// reader thread on Windows so Windows Cache Manager drives deep async NVMe
+// read-ahead into the staging ring while the GPU repacks the previous window.
+#[cfg(windows)]
+pub(crate) const READ_THREADS: usize = 1;
+#[cfg(not(windows))]
 pub(crate) const READ_THREADS: usize = 8;
 pub(crate) const CHUNK_BYTES: usize = 16 << 20;
 pub const ALIGN: u64 = 16 << 10;

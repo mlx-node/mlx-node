@@ -508,6 +508,11 @@ impl DFlash2Mlp {
         let rows = hidden.shape_at(1)?;
         match self.gate_up.as_ref().filter(|_| rows <= max_rows) {
             Some((gate_up, split)) => {
+                if let LinearProj::Quantized(ql) = gate_up
+                    && let Some(activated) = ql.try_cuda_nvfp4_swiglu_stacked(hidden, *split)?
+                {
+                    return Ok(activated);
+                }
                 let combined = gate_up.forward(hidden)?;
                 let last = combined.ndim()? - 1;
                 if combined.shape_at(last)? == *split * 2 {
@@ -966,5 +971,113 @@ impl DFlash2Layer {
             &hidden,
         )?;
         Ok((output, updated_buffers))
+    }
+}
+
+#[cfg(test)]
+mod dflash2_nvfp4_mlp_tests {
+    use super::*;
+    use crate::array::DType;
+    use crate::models::quantized_linear::{
+        NVFP4_BITS, NVFP4_GROUP_SIZE, NVFP4_MODE, QuantizedLinear,
+    };
+
+    fn make_nvfp4_proj(seed: u64, n: usize, k: usize, outer_scale: f32) -> LinearProj {
+        let mut s = seed;
+        let vals: Vec<f32> = (0..n * k)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (((s >> 40) as u32) as f32 / ((1u32 << 24) as f32) * 2.0 - 1.0) / (k as f32).sqrt()
+            })
+            .collect();
+        let w = MxArray::from_float32(&vals, &[n as i64, k as i64]).unwrap();
+        let mut q = std::ptr::null_mut();
+        let mut sc = std::ptr::null_mut();
+        let mut b = std::ptr::null_mut();
+        assert!(unsafe {
+            sys::mlx_quantize(
+                w.as_raw_ptr(),
+                NVFP4_GROUP_SIZE,
+                NVFP4_BITS,
+                c"nvfp4".as_ptr(),
+                &mut q,
+                &mut sc,
+                &mut b,
+            )
+        });
+        let mut ql = QuantizedLinear::new(
+            MxArray::from_handle(q, "df2_nvfp4_w").unwrap(),
+            MxArray::from_handle(sc, "df2_nvfp4_s").unwrap(),
+            None,
+            None,
+            NVFP4_GROUP_SIZE,
+            NVFP4_BITS,
+            NVFP4_MODE.to_string(),
+        )
+        .with_outer_scale(MxArray::from_float32(&[outer_scale], &[1]).unwrap());
+        ql.eval_packed_arrays("df2_nvfp4").unwrap();
+        let _ = ql.ensure_cuda_device();
+        LinearProj::Quantized(ql)
+    }
+
+    #[test]
+    fn dflash2_mlp_gated_nvfp4_matches_unfused() {
+        if !crate::accelerator::cuda_ops_available() {
+            return;
+        }
+        let (n, k) = (128usize, 256usize);
+        let gate_ref = make_nvfp4_proj(11, n, k, 0.55);
+        let up_ref = make_nvfp4_proj(22, n, k, 1.25);
+        let down = make_nvfp4_proj(33, k, n, 0.9);
+        assert!(super::super::cache::kquant_rows_merge(
+            match &gate_ref {
+                LinearProj::Quantized(q) => q,
+                _ => unreachable!(),
+            },
+            &[n as i64]
+        ));
+        let mut merged = gate_ref
+            .concat_rows(&up_ref)
+            .unwrap()
+            .expect("DFlash2 NVFP4 gate_up merge must succeed");
+        let _ = merged.ensure_cuda_device();
+        let mlp = DFlash2Mlp {
+            gate_proj: merged.slice_rows(0, n as i64).unwrap(),
+            up_proj: merged.slice_rows(n as i64, (2 * n) as i64).unwrap(),
+            down_proj: down,
+            gate_up: Some((merged, n as i64)),
+        };
+
+        let mut st = 99u64;
+        let x_vals: Vec<f32> = (0..8 * k)
+            .map(|_| {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((st >> 40) as u32) as f32 / ((1u32 << 24) as f32) * 2.0 - 1.0
+            })
+            .collect();
+        let x = MxArray::from_float32(&x_vals, &[1, 8, k as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let got = mlp.gated(&x, 8).unwrap().astype(DType::Float32).unwrap();
+        let want = Activations::swiglu_compiled(
+            &gate_ref.forward(&x).unwrap(),
+            &up_ref.forward(&x).unwrap(),
+        )
+        .unwrap()
+        .astype(DType::Float32)
+        .unwrap();
+        MxArray::eval_arrays_with_context(&[&got, &want], "df2_nvfp4_gated_eval").unwrap();
+        let gv = got.to_float32().unwrap();
+        let wv = want.to_float32().unwrap();
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for (&a, &b) in gv.iter().zip(wv.iter()) {
+            let d = f64::from(a) - f64::from(b);
+            num += d * d;
+            den += f64::from(b) * f64::from(b);
+        }
+        let rel = (num.sqrt() / den.sqrt().max(1e-12)) as f32;
+        assert!(rel < 2.0e-2, "DFlash2Mlp NVFP4 gated rel_l2={rel:.4e}");
     }
 }

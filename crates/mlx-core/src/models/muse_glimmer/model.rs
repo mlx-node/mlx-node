@@ -729,6 +729,10 @@ fn push_linear_proj_arrays(proj: &LinearProj, out: &mut Vec<MxArray>) {
             if let Some(os) = ql.outer_scale() {
                 out.push(os.clone());
             }
+            if let Some((seg_s, seg_e)) = ql.nvfp4_seg_scales_arrays() {
+                out.push(seg_s.clone());
+                out.push(seg_e.clone());
+            }
         }
         LinearProj::SplashTiled64Q8(sq8) => {
             out.push(sq8.plane0().clone());
@@ -879,14 +883,29 @@ impl MuseGlimmerInner {
         if !crate::accelerator::cuda_ops_available() {
             return Ok(0);
         }
-        let mut promoted = 0usize;
-        promoted += self.embed_tokens.ensure_cuda_device()?;
+        // Batch-promote all RMSNorms (209 dense weights), `embed_tokens`, and
+        // `lm_head` in ONE CUDA stream sync instead of 210+ serial syncs.
+        let mut batch_refs: Vec<&mut MxArray> = Vec::with_capacity(self.layers.len() * 4 + 16);
+        self.embed_tokens
+            .collect_cuda_device_arrays(&mut batch_refs);
         for layer in &mut self.layers {
-            promoted += layer.ensure_cuda_device()?;
+            layer.collect_norm_cuda_device_arrays(&mut batch_refs);
         }
-        promoted += super::decoder_layer::promote_rmsnorm_cuda_device(&mut self.final_norm)?;
+        batch_refs.push(self.final_norm.weight_mut());
+        let lm_head_start = batch_refs.len();
         if let Some(ref mut head) = self.lm_head {
-            promoted += head.ensure_cuda_device()?;
+            head.collect_cuda_device_arrays(&mut batch_refs);
+        }
+        let lm_head_had_host = batch_refs[lm_head_start..]
+            .iter()
+            .any(|a| a.cuda_host_bytes() > 0);
+        let mut promoted = MxArray::promote_cuda_device_batch(&mut batch_refs)?;
+        if lm_head_had_host && let Some(ref mut head) = self.lm_head {
+            head.refresh_after_cuda_promote()?;
+        }
+        for layer in &mut self.layers {
+            promoted += layer.attention.ensure_cuda_device()?;
+            promoted += layer.mlp.ensure_cuda_device()?;
         }
         if let Some(ref mut draft) = self.dflash2 {
             promoted += draft.ensure_cuda_device()?;
@@ -1607,6 +1626,53 @@ impl MuseGlimmerInner {
             };
             if let Some(out) = fast {
                 return Ok(out);
+            }
+        }
+
+        // 3b. CUDA single-pass NVFP4 LM head + fused FP32 outer_scale + softcap /
+        //     zero-DRAM greedy argmax (`hy4::lm_head_logits_scaled` /
+        //     `hy4::lm_head_greedy_argmax_scaled`).
+        if crate::accelerator::cuda_ops_available()
+            && !has_bias
+            && cap.is_finite()
+            && cap >= 0.0
+            && in_dtype == DType::BFloat16
+            && (1..=32).contains(&m)
+            && let Some(LinearProj::Quantized(ref ql)) = self.lm_head
+            && ql.is_nvfp4()
+            && ql.get_bias().is_none()
+            && !ql.has_nvfp4_seg_scales()
+            && ql.get_weight().shape_at(0)? as usize == vocab
+        {
+            let outer_f32_owned;
+            let outer_ref = match ql.outer_scale() {
+                Some(os) if os.dtype()? == DType::Float32 => Some(os),
+                Some(os) => {
+                    outer_f32_owned = os.astype(DType::Float32)?;
+                    Some(&outer_f32_owned)
+                }
+                None => None,
+            };
+            if greedy_argmax {
+                if let Some((ids, _vals)) = crate::kernels::hy4::lm_head_greedy_argmax_scaled(
+                    &lm_in,
+                    ql.get_weight(),
+                    Some(ql.get_scales()),
+                    outer_ref,
+                    cap,
+                    crate::kernels::hy4::LmHeadWeightMode::Nvfp4,
+                )? {
+                    return Ok(ids);
+                }
+            } else if let Some(logits) = crate::kernels::hy4::lm_head_logits_scaled(
+                &lm_in,
+                ql.get_weight(),
+                Some(ql.get_scales()),
+                outer_ref,
+                cap,
+                crate::kernels::hy4::LmHeadWeightMode::Nvfp4,
+            )? {
+                return Ok(logits);
             }
         }
 
@@ -3986,6 +4052,22 @@ impl MuseGlimmerInner {
         model_dir: &Path,
         int8_query_from: Option<u32>,
     ) -> Result<u64> {
+        let arith_ver = super::state_disk::resolved_forward_arith_version();
+        self.attach_persistent_state_disk_with_arith_for_test(
+            cache_dir,
+            model_dir,
+            int8_query_from,
+            &arith_ver,
+        )
+    }
+
+    pub fn attach_persistent_state_disk_with_arith_for_test(
+        &mut self,
+        cache_dir: &Path,
+        model_dir: &Path,
+        int8_query_from: Option<u32>,
+        arith_ver: &str,
+    ) -> Result<u64> {
         let model_id = self.model_id;
         let dflash2_cfg = self.dflash2.as_ref().map(|d| &d.config);
         let dflash2_id = self.dflash2_identity.as_deref();
@@ -3999,12 +4081,13 @@ impl MuseGlimmerInner {
             dflash2_cfg,
         )?;
         rt.state_store.set_geometry(geom.clone());
-        let identity = super::state_disk::compute_path_identity(
+        let identity = super::state_disk::compute_path_identity_with_arith(
             model_dir,
             b"muse-test-config",
             &rt.coordinator,
             &geom,
             int8_query_from,
+            arith_ver,
             dflash2_id,
         );
         let opts = DiskTierOptions::from_load(
@@ -4896,21 +4979,272 @@ mod draft_window_off_boundary_tests {
 
     #[test]
     fn cuda_and_default_state_disk_forward_arith_epochs_are_distinct() {
+        use super::super::state_disk::{
+            MUSE_CUDA_FORWARD_ARITH_VERSION, MUSE_FORWARD_ARITH_VERSION,
+            cuda_forward_arith_version_with_modes, cuda_forward_arith_version_with_nvfp4_mode,
+            cuda_nvfp4_math_mode_tag, resolved_cuda_nvfp4_math_mode_tag,
+            resolved_cuda_q4ku_mode_tag, resolved_forward_arith_version,
+        };
+        use crate::kernels::hy4::Nvfp4PrefillMode;
+
+        assert_eq!(MUSE_CUDA_FORWARD_ARITH_VERSION, "v4");
+        assert_ne!(MUSE_CUDA_FORWARD_ARITH_VERSION, MUSE_FORWARD_ARITH_VERSION);
         assert_ne!(
-            super::super::state_disk::MUSE_CUDA_FORWARD_ARITH_VERSION,
-            super::super::state_disk::MUSE_FORWARD_ARITH_VERSION
+            cuda_forward_arith_version_with_modes("auto-fp4act", "on"),
+            cuda_forward_arith_version_with_modes("auto-fp4act", "off"),
         );
-        let resolved = super::super::state_disk::resolved_forward_arith_version();
+        let resolved = resolved_forward_arith_version();
         if crate::accelerator::cuda_ops_available() {
+            let expected = cuda_forward_arith_version_with_modes(
+                resolved_cuda_nvfp4_math_mode_tag(),
+                resolved_cuda_q4ku_mode_tag(),
+            );
+            assert_eq!(resolved, expected);
             assert_eq!(
                 resolved,
-                super::super::state_disk::MUSE_CUDA_FORWARD_ARITH_VERSION
+                cuda_forward_arith_version_with_nvfp4_mode(resolved_cuda_nvfp4_math_mode_tag())
+            );
+            assert!(
+                resolved.starts_with("v4:nvfp4=") && resolved.contains(":q4ku="),
+                "unexpected CUDA arith epoch: {resolved}"
             );
         } else {
-            assert_eq!(
-                resolved,
-                super::super::state_disk::MUSE_FORWARD_ARITH_VERSION
-            );
+            assert_eq!(resolved, MUSE_FORWARD_ARITH_VERSION);
+        }
+
+        // Blackwell (cc >= 12) distinguishes Auto+FP4act, Auto+BF16act, CublasFp4+FP4act,
+        // CublasFp4+BF16act, and Bf16Tc (where FP4_ACT env has no effect).
+        assert_eq!(
+            cuda_nvfp4_math_mode_tag(12, Nvfp4PrefillMode::Auto, true),
+            "auto-fp4act"
+        );
+        assert_eq!(
+            cuda_nvfp4_math_mode_tag(12, Nvfp4PrefillMode::Auto, false),
+            "auto-bf16act"
+        );
+        assert_eq!(
+            cuda_nvfp4_math_mode_tag(12, Nvfp4PrefillMode::CublasFp4, true),
+            "cublas-fp4act"
+        );
+        assert_eq!(
+            cuda_nvfp4_math_mode_tag(12, Nvfp4PrefillMode::CublasFp4, false),
+            "cublas-bf16act"
+        );
+        assert_eq!(
+            cuda_nvfp4_math_mode_tag(12, Nvfp4PrefillMode::Bf16Tc, true),
+            "bf16tc"
+        );
+        assert_eq!(
+            cuda_nvfp4_math_mode_tag(12, Nvfp4PrefillMode::Bf16Tc, false),
+            "bf16tc"
+        );
+
+        // Pre-Blackwell cc=10 never enables FP4 activation quantization (`fp4_act == false`).
+        assert_eq!(
+            cuda_nvfp4_math_mode_tag(10, Nvfp4PrefillMode::Auto, true),
+            "auto-bf16act"
+        );
+        assert_eq!(
+            cuda_nvfp4_math_mode_tag(10, Nvfp4PrefillMode::CublasFp4, true),
+            "cublas-bf16act"
+        );
+
+        // Pre-cc10 (e.g. Ada sm_89) always runs BF16 TC MMA regardless of env toggles.
+        assert_eq!(
+            cuda_nvfp4_math_mode_tag(8, Nvfp4PrefillMode::Auto, true),
+            "bf16tc"
+        );
+        assert_eq!(
+            cuda_nvfp4_math_mode_tag(8, Nvfp4PrefillMode::CublasFp4, true),
+            "bf16tc"
+        );
+
+        // Distinct NVFP4 math modes produce distinct CUDA arith version strings.
+        assert_ne!(
+            cuda_forward_arith_version_with_nvfp4_mode("auto-fp4act"),
+            cuda_forward_arith_version_with_nvfp4_mode("bf16tc")
+        );
+        assert_ne!(
+            cuda_forward_arith_version_with_nvfp4_mode("auto-fp4act"),
+            cuda_forward_arith_version_with_nvfp4_mode("auto-bf16act")
+        );
+    }
+
+    #[test]
+    fn cuda_nvfp4_lm_head_logits_and_greedy_argmax_match_unfused() {
+        if !crate::accelerator::cuda_ops_available() {
+            return;
+        }
+        use crate::models::quantized_linear::{
+            NVFP4_BITS, NVFP4_GROUP_SIZE, NVFP4_MODE, QuantizedLinear,
+        };
+        let vocab = 1024usize;
+        let hidden = 256usize;
+        let softcap = 20.0f32;
+        let outer_val = 2.5f32;
+
+        let json = format!(
+            r#"{{"model_type":"muse_glimmer","image_token_id":60,
+                "video_token_id":61,"out_hidden_size":{hidden},
+                "projector_hidden_size":{hidden},"projector_hidden_act":"gelu",
+                "text_config":{{
+                  "model_type":"muse_glimmer_text",
+                  "hidden_size":{hidden},"intermediate_size":{hidden},
+                  "num_hidden_layers":1,
+                  "num_attention_heads":2,"num_key_value_heads":1,"head_dim":128,
+                  "vocab_size":{vocab},"sliding_window":16,
+                  "max_position_embeddings":4096,
+                  "rms_norm_eps":1e-5,"post_norm_eps":1e-8,
+                  "qk_scale_factor":1.0,"output_multiplier":1.0,
+                  "final_logit_softcapping":{softcap},
+                  "tie_word_embeddings":false,
+                  "layer_types":["full_attention"],"layer_rope_theta":[0]}},
+                "vision_config":{{"model_type":"muse_glimmer_vision",
+                  "hidden_size":1536,"num_hidden_layers":1,
+                  "intermediate_size":8960,"num_attention_heads":16,
+                  "patch_size":14,"merge_size":2,"patch_temporal":2,
+                  "pos_emb_height":32,"pos_emb_width":32,
+                  "layer_norm_eps":1e-5}}}}"#
+        );
+        let cfg = MuseGlimmerConfig::from_json_str(&json).unwrap();
+
+        let mut rng = 7777u64;
+        let mut next_f32 = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng >> 40) as u32) as f32 / ((1u32 << 24) as f32) * 2.0 - 1.0
+        };
+        let w_vals: Vec<f32> = (0..vocab * hidden)
+            .map(|_| next_f32() * (4.0 / (hidden as f32).sqrt()))
+            .collect();
+        let w_f32 = MxArray::from_float32(&w_vals, &[vocab as i64, hidden as i64]).unwrap();
+        let mut q = std::ptr::null_mut();
+        let mut s = std::ptr::null_mut();
+        let mut b = std::ptr::null_mut();
+        assert!(unsafe {
+            mlx_sys::mlx_quantize(
+                w_f32.as_raw_ptr(),
+                NVFP4_GROUP_SIZE,
+                NVFP4_BITS,
+                c"nvfp4".as_ptr(),
+                &mut q,
+                &mut s,
+                &mut b,
+            )
+        });
+        let w_q = MxArray::from_handle(q, "muse_lm_nvfp4_w").unwrap();
+        let s_q = MxArray::from_handle(s, "muse_lm_nvfp4_s").unwrap();
+        let mut ql = QuantizedLinear::new(
+            w_q.clone(),
+            s_q.clone(),
+            None,
+            None,
+            NVFP4_GROUP_SIZE,
+            NVFP4_BITS,
+            NVFP4_MODE.to_string(),
+        )
+        .with_outer_scale(MxArray::from_float32(&[outer_val], &[1]).unwrap());
+        ql.eval_packed_arrays("muse_lm_nvfp4").unwrap();
+        let _ = ql.ensure_cuda_device();
+        let w_deq_t = ql
+            .dequantized_weight()
+            .unwrap()
+            .transpose(Some(&[1, 0]))
+            .unwrap();
+
+        let embed = Embedding::new_uninitialized(vocab as u32, hidden as u32).unwrap();
+        let norm_w = MxArray::ones(&[hidden as i64], Some(DType::BFloat16)).unwrap();
+        let final_norm = RMSNorm::from_weight(&norm_w, Some(1e-6)).unwrap();
+        let inner = MuseGlimmerInner {
+            model_id: next_muse_model_id(),
+            embed_tokens: embed,
+            final_norm,
+            config: cfg,
+            layers: Vec::new(),
+            lm_head: Some(LinearProj::Quantized(ql)),
+            caches: Vec::new(),
+            tokenizer: None,
+            response_template: Arc::new(
+                ResponseTemplate::from_tokenizer_config_str(SPEC_JSON).unwrap(),
+            ),
+            cached_token_history: Vec::new(),
+            turn_cancel: None,
+            gen_defaults: crate::engine::ModelGenerationDefaults::default(),
+            dflash: None,
+            dflash_turn_state: None,
+            dflash_context: None,
+            dflash2: None,
+            dflash2_identity: None,
+            dflash2_turn_contexts: HashMap::new(),
+            scheduled_dflash_states: HashMap::new(),
+            scheduled_dflash_verify: None,
+            cache_recency: Arc::new(CacheRecency::new()),
+            paged: None,
+            pool_guards: Vec::new(),
+            memory_plan: None,
+            memory_registration: None,
+            wired: None,
+            decode_share: DEFAULT_DECODE_SHARE,
+            max_context: None,
+            activations: Activations::Auto,
+            kv_format: KvFormat::Bf16,
+            disk_options: DiskTierOptions::default(),
+            weight_bytes_cached: 0,
+            row_exact_decode_projections: false,
+            output_multiplier_folded: false,
+            decode_tuning: crate::engine::decode_tuning::DecodeTuning::default(),
+            decode_timing: None,
+            active_paged_seq: 0,
+            active_flat_session: false,
+            sliding_cold_checkpoints: HashMap::new(),
+            commit_flushed_dflash_seqs: HashSet::new(),
+            prefill_runs: HashMap::new(),
+        };
+
+        for &m in &[1usize, 4, 8, 28, 32] {
+            let x_vals: Vec<f32> = (0..m * hidden).map(|_| next_f32()).collect();
+            let x = MxArray::from_float32(&x_vals, &[m as i64, hidden as i64])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+
+            let logits = inner.project_logits_from_normed_2d(&x, false).unwrap();
+            assert_eq!(logits.dtype().unwrap(), DType::Float32);
+            let ids = inner.project_logits_from_normed_2d(&x, true).unwrap();
+            assert_eq!(ids.dtype().unwrap(), DType::Int32);
+            let raw_ref = x.astype(DType::Float32).unwrap().matmul(&w_deq_t).unwrap();
+            MxArray::eval_arrays_with_context(&[&logits, &ids, &raw_ref], "muse_nvfp4_lm_eval")
+                .unwrap();
+            let got_logits = logits.to_float32().unwrap();
+            let got_ids = ids.to_int32().unwrap();
+            let ref_raw = raw_ref.to_float32().unwrap();
+            let want_logits: Vec<f32> = ref_raw
+                .iter()
+                .map(|&v| softcap * (v / softcap).tanh())
+                .collect();
+
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for (&g, &w) in got_logits.iter().zip(want_logits.iter()) {
+                let d = f64::from(g) - f64::from(w);
+                num += d * d;
+                den += f64::from(w) * f64::from(w);
+            }
+            let rel = (num.sqrt() / den.sqrt().max(1e-12)) as f32;
+            assert!(rel < 1.5e-2, "Muse NVFP4 lm_head M={m}: rel_l2={rel:.4e}");
+
+            for r in 0..m {
+                let row = &got_logits[r * vocab..(r + 1) * vocab];
+                let (best_i, _) = row.iter().enumerate().fold(
+                    (0usize, f32::NEG_INFINITY),
+                    |(bi, bv), (i, &val)| {
+                        if val > bv { (i, val) } else { (bi, bv) }
+                    },
+                );
+                assert_eq!(
+                    got_ids[r], best_i as i32,
+                    "Muse NVFP4 lm_head argmax mismatch at M={m} row={r}"
+                );
+            }
         }
     }
 }

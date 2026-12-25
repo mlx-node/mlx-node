@@ -499,19 +499,68 @@ fn cuda_nvfp4_few_and_prefill_parity() {
         assert_eq!(swz.dtype().unwrap(), DType::Uint8);
         assert_eq!(swz.ndim().unwrap(), 2);
 
-        // nvfp4_few: M = 1, 2, 3, 4, 8, 16
-        for &m in &[1usize, 2, 3, 4, 8, 16] {
+        // nvfp4_few: M = 1, 2, 3, 4, 8, 16 (exact W4A16) + M = 24, 32 (Blackwell cand_d1_bk512 W4A4)
+        const E2M1_EXACT: [f32; 15] = [
+            -6.0, -4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+        ];
+        for &m in &[1usize, 2, 3, 4, 8, 16, 24, 32] {
             let x = bf16_arr(&rng.vec_f32(m * k, 1.0), &[m, k]);
             let ref_y = x.astype(DType::Float32).unwrap().matmul(&w_deq_t).unwrap();
-            let got = hy4_cuda::nvfp4_few(&x, &w_q, &s_q)
+            let got = hy4_cuda::nvfp4_few(&x, &w_q, &s_q, hy4_cuda::Nvfp4PrefillMode::Auto)
                 .unwrap()
                 .unwrap_or_else(|| panic!("nvfp4_few returned None for [{m},{k}]x[{n},{k}]"));
             assert_eq!(got.dtype().unwrap(), DType::BFloat16);
-            let (max_e, rel_e) = error_stats(&read_f32(&got), &read_f32(&ref_y));
+            let ref_vals = read_f32(&ref_y);
+            let (max_e, rel_e) = error_stats(&read_f32(&got), &ref_vals);
+            // M == 1 runs exact W4A16 GEMV; M = 2..16 runs exact W4A16 BF16-TC;
+            // M = 17..32 on sm_120+ runs Blackwell `cand_d1_bk512` W4A4 FP4xFP4 TC
+            // (uniform random activations carry ~6-12% FP4 quant rel_l2, matching CublasFp4).
+            let tol = if m == 1 {
+                1.5e-2
+            } else if m <= 16 {
+                2.0e-2
+            } else {
+                0.16
+            };
             assert!(
-                rel_e < 1.5e-2,
-                "nvfp4_few [{m},{k}]x[{n},{k}]: rel_l2={rel_e:.4e} max_abs={max_e:.4e}"
+                rel_e < tol,
+                "nvfp4_few [{m},{k}]x[{n},{k}]: rel_l2={rel_e:.4e} max_abs={max_e:.4e} (tol={tol})"
             );
+            if matches!(m, 4 | 16 | 24 | 32) {
+                let got_bf16 =
+                    hy4_cuda::nvfp4_few(&x, &w_q, &s_q, hy4_cuda::Nvfp4PrefillMode::Bf16Tc)
+                        .unwrap()
+                        .unwrap_or_else(|| {
+                            panic!("nvfp4_few Bf16Tc returned None for [{m},{k}]x[{n},{k}]")
+                        });
+                let (max_b, rel_b) = error_stats(&read_f32(&got_bf16), &ref_vals);
+                assert!(
+                    rel_b < 2.0e-2,
+                    "nvfp4_few Bf16Tc [{m},{k}]x[{n},{k}]: rel_l2={rel_b:.4e} max_abs={max_b:.4e}"
+                );
+            }
+            if matches!(m, 24 | 32) {
+                let x_ex_vals: Vec<f32> = (0..m * k)
+                    .map(|i| E2M1_EXACT[(i * 7 + 3) % E2M1_EXACT.len()])
+                    .collect();
+                let x_ex = bf16_arr(&x_ex_vals, &[m, k]);
+                let ref_ex = x_ex
+                    .astype(DType::Float32)
+                    .unwrap()
+                    .matmul(&w_deq_t)
+                    .unwrap();
+                let got_ex =
+                    hy4_cuda::nvfp4_few(&x_ex, &w_q, &s_q, hy4_cuda::Nvfp4PrefillMode::Auto)
+                        .unwrap()
+                        .unwrap_or_else(|| {
+                            panic!("nvfp4_few exact-E2M1 returned None for [{m},{k}]x[{n},{k}]")
+                        });
+                let (max_ex, rel_ex) = error_stats(&read_f32(&got_ex), &read_f32(&ref_ex));
+                assert!(
+                    rel_ex < 5e-3,
+                    "nvfp4_few exact-E2M1 [{m},{k}]x[{n},{k}]: rel_l2={rel_ex:.4e} max_abs={max_ex:.4e}"
+                );
+            }
         }
 
         // nvfp4_prefill: M = 32, 64, 128, 256 in Bf16Tc AND CublasFp4 (with swizzled scales)
@@ -4397,7 +4446,11 @@ fn cuda_hy4_real_geometry_microbench() {
             for &m in &[1usize, 4usize] {
                 let x = bf16_arr(&rng.vec_f32(m * k, 0.5), &[m, k]);
                 x.eval();
-                let ms = bench_ms(5, 30, || hy4_cuda::nvfp4_few(&x, &w, &s).unwrap().unwrap());
+                let ms = bench_ms(5, 30, || {
+                    hy4_cuda::nvfp4_few(&x, &w, &s, hy4_cuda::Nvfp4PrefillMode::Auto)
+                        .unwrap()
+                        .unwrap()
+                });
                 let gbs = (w_bytes + (m * (k + n) * 2) as f64) / (ms * 1e6);
                 let tflops = (2.0 * m as f64 * n as f64 * k as f64) / (ms * 1e9);
                 println!(
@@ -13572,13 +13625,17 @@ fn cuda_dfly2_nvfp4_prescale_small_weights_no_underflow() {
             .mul_scalar(1.0 / f64::from(DFLY2_NVFP4_EXPERT_SCALE))
             .unwrap();
         let y_prescaled = read_f32(
-            &hy4_cuda::nvfp4_few(&x_scaled, &pw_2d, &ps_2d)
+            &hy4_cuda::nvfp4_few(&x_scaled, &pw_2d, &ps_2d, hy4_cuda::Nvfp4PrefillMode::Auto)
                 .unwrap()
                 .unwrap(),
         );
         let uw_2d = uw.reshape(&[rows as i64, (k / 8) as i64]).unwrap();
         let us_2d = us.reshape(&[rows as i64, (k / 16) as i64]).unwrap();
-        let y_unscaled = read_f32(&hy4_cuda::nvfp4_few(&x, &uw_2d, &us_2d).unwrap().unwrap());
+        let y_unscaled = read_f32(
+            &hy4_cuda::nvfp4_few(&x, &uw_2d, &us_2d, hy4_cuda::Nvfp4PrefillMode::Auto)
+                .unwrap()
+                .unwrap(),
+        );
 
         let cos_pre = cosine(&y_prescaled, &y_ref);
         let cos_unsc = cosine(&y_unscaled, &y_ref);

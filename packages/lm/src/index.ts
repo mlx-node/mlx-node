@@ -247,9 +247,12 @@ export { enableProfiling, disableProfiling } from './profiling.js';
 export {
   ggufSplitPrefixPartNames,
   isGgufCompanionName,
+  isGgufDraftName,
   isGgufEngramName,
   parseGgufFileName,
+  pickGgufDraft,
   pickGgufEngramName,
+  type GgufDraftChoice,
   type GgufFileName,
 } from './model-discovery.js';
 
@@ -257,6 +260,9 @@ export {
 export {
   HY4_FLASH_DFLY2_B6,
   INKLING2_DFLASH2,
+  MUSE_GLIMMER_15_ASSISTANT,
+  MUSE_GLIMMER_15_INT4_ASSISTANT,
+  MUSE_GLIMMER_15_NVFP4_ASSISTANT,
   QWEN36_MOE_DFLASH2,
   QWEN38_DFLASH2,
   QWEN38_FLASH_NEXT_DFLASH2,

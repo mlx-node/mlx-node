@@ -610,6 +610,30 @@ impl Linear {
         })
     }
 
+    /// Collect mutable refs to backing arrays for batched CUDA device promotion.
+    pub(crate) fn collect_cuda_device_arrays<'a>(&'a mut self, out: &mut Vec<&'a mut MxArray>) {
+        if let Some(ref mut q) = self.quantized {
+            out.push(&mut q.weight);
+            out.push(&mut q.scales);
+            if let Some(ref mut b) = q.biases {
+                out.push(b);
+            }
+        } else {
+            out.push(&mut self.weight);
+        }
+        if let Some(ref mut b) = self.bias {
+            out.push(b);
+        }
+    }
+
+    /// Refresh derived `weight_t` view after batched CUDA device promotion.
+    pub(crate) fn refresh_after_cuda_promote(&mut self) -> Result<()> {
+        if self.quantized.is_none() {
+            self.weight_t = self.weight.transpose(Some(&[1, 0]))?;
+        }
+        Ok(())
+    }
+
     /// Promote settled CUDA pinned-host linear weights into GPU device memory
     /// and refresh derived `weight_t` views. Returns total promoted bytes.
     pub(crate) fn ensure_cuda_device(&mut self) -> Result<usize> {

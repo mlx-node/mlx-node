@@ -842,6 +842,136 @@ impl Embedding {
         Ok(())
     }
 
+    /// Whether this packed `q4k` / `q4k@t64` embedding was compacted into the
+    /// lossless uniform sub-block form (`biases` is `[vocab, K/128]` Float32
+    /// `(d*sc, -dmin*m)` and `scales` is a 1-byte Uint8 sentinel).
+    pub fn is_q4k_uniform(&self) -> bool {
+        self.quantized_packed.as_ref().is_some_and(|q| {
+            q.bits == 4
+                && q.group_size == 32
+                && (q.mode == "q4k" || q.mode == "q4k@t64")
+                && q.biases
+                    .as_ref()
+                    .is_some_and(|b| b.dtype().ok() == Some(DType::Float32))
+        })
+    }
+
+    /// Lossless load-time compaction for packed `q4k` / `q4k@t64` embeddings
+    /// whose 8 sub-blocks per 256-element super-block carry identical `(sc, m)`
+    /// pairs (matching `QuantizedLinear::try_compact_q4k_uniform`).
+    ///
+    /// Pre-bakes `float2(float(d) * float(sc), -(float(dmin) * float(m)))` into
+    /// `biases` (`[vocab, K/128]` Float32 = 8 B/256) and replaces `scales`
+    /// (`16 B/256`) with a 1-byte `[1]` Uint8 sentinel (saving 12 B/256 =
+    /// ~60 MiB VRAM on a 202k×5120 embedding table). Supported by
+    /// `mlx_q4k_embedding_lookup` on both CUDA and Metal. Returns `Ok(true)` if
+    /// compacted.
+    pub fn try_compact_q4k_uniform(&mut self) -> Result<bool> {
+        if self.hadamard.is_some()
+            || self.sharded.is_some()
+            || self.gguf_q8_0_mmap.is_some()
+            || self.is_q4k_uniform()
+        {
+            return Ok(false);
+        }
+        if std::env::var_os("MLX_KQUANT_Q4K_UNIFORM")
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+        {
+            return Ok(false);
+        }
+        let backend_ok = if crate::accelerator::cuda_ops_available() {
+            true
+        } else if crate::accelerator::metal_ops_available() {
+            std::env::var_os("MLX_METAL_RUNTIME_COMPILE").is_none_or(|v| v != "0")
+        } else {
+            false
+        };
+        if !backend_ok {
+            return Ok(false);
+        }
+        let Some(ref mut q) = self.quantized_packed else {
+            return Ok(false);
+        };
+        if (q.mode != "q4k" && q.mode != "q4k@t64")
+            || q.bits != 4
+            || q.group_size != 32
+            || q.outer_scale.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(biases) = q.biases.as_ref() else {
+            return Ok(false);
+        };
+        if q.weight.is_settled_cuda_host()
+            || q.scales.is_settled_cuda_host()
+            || biases.is_settled_cuda_host()
+        {
+            return Ok(false);
+        }
+        if q.weight.dtype()? != DType::Uint32
+            || q.scales.dtype()? != DType::Uint8
+            || biases.dtype()? != DType::Float16
+        {
+            return Ok(false);
+        }
+        let w_shape = q.weight.shape()?;
+        let s_shape = q.scales.shape()?;
+        let b_shape = biases.shape()?;
+        if w_shape.len() != 2 || s_shape.len() != 2 || b_shape.len() != 2 {
+            return Ok(false);
+        }
+        let n = w_shape[0];
+        let k = w_shape[1] * 8;
+        if n <= 0 || k <= 0 || k % 256 != 0 || (q.mode == "q4k@t64" && n % 64 != 0) {
+            return Ok(false);
+        }
+        if s_shape[0] != n || s_shape[1] != k / 16 || b_shape[0] != n || b_shape[1] != k / 128 {
+            return Ok(false);
+        }
+        let total_sb = n * (k / 256);
+        let s3 = q.scales.reshape(&[total_sb, 8, 2])?;
+        let s_min = s3.min(Some(&[1]), Some(false))?;
+        let s_max = s3.max(Some(&[1]), Some(false))?;
+        let max_diff = s_max.sub(&s_min)?.max(None, Some(false))?;
+        max_diff.eval();
+        if max_diff.to_uint8()?.first().copied().unwrap_or(1) != 0 {
+            return Ok(false);
+        }
+        let sign = MxArray::from_float32(&[1.0f32, -1.0f32], &[1, 2])?;
+        let s0 = s3.slice_axis(1, 0, 1)?.squeeze(Some(&[1]))?;
+        let uniform_biases = biases
+            .reshape(&[total_sb, 2])?
+            .astype(DType::Float32)?
+            .mul(&s0.astype(DType::Float32)?)?
+            .mul(&sign)?
+            .reshape(&[n, k / 128])?;
+        let sentinel = MxArray::zeros(&[1], Some(DType::Uint8))?;
+        MxArray::eval_arrays_with_context(&[&uniform_biases, &sentinel], "q4k_uniform_embed")?;
+        q.scales = sentinel;
+        q.biases = Some(uniform_biases);
+        Ok(true)
+    }
+
+    /// Collect mutable refs to backing arrays for batched CUDA device promotion.
+    pub(crate) fn collect_cuda_device_arrays<'a>(&'a mut self, out: &mut Vec<&'a mut MxArray>) {
+        if let Some(ref mut q) = self.quantized_packed {
+            out.push(&mut q.weight);
+            out.push(&mut q.scales);
+            if let Some(ref mut b) = q.biases {
+                out.push(b);
+            }
+            if let Some(ref mut os) = q.outer_scale {
+                out.push(os);
+            }
+        } else if let Some(ref mut sh) = self.sharded {
+            for shard in &mut sh.shards {
+                out.push(shard);
+            }
+        } else if self.gguf_q8_0_mmap.is_none() {
+            out.push(&mut self.weight);
+        }
+    }
+
     /// Promote settled CUDA pinned-host embedding weights into GPU device memory.
     /// Returns the total promoted byte count (`0` on non-CUDA builds or when already resident).
     pub(crate) fn ensure_cuda_device(&mut self) -> Result<usize> {
@@ -979,7 +1109,7 @@ impl Embedding {
             return None;
         }
         if let Some(ref q) = self.quantized_packed {
-            if q.outer_scale.is_some() {
+            if q.outer_scale.is_some() || self.is_q4k_uniform() {
                 return None;
             }
             return Some(EmbeddingRawView::QuantizedPacked {
@@ -1624,5 +1754,72 @@ mod q4k_embed_tests {
         let ref_f32 = reference_q4k_lookup(&same_ids, &w_rm, &s_rm, &b_rm, DType::Float32);
         assert_bit_exact(&out_bf16, &ref_bf16, DType::BFloat16, "same_inputs_bf16");
         assert_bit_exact(&out_f32, &ref_f32, DType::Float32, "same_inputs_f32");
+    }
+
+    #[test]
+    fn try_compact_q4k_uniform_embedding_parity_and_shrink() {
+        if !crate::accelerator::metal_ops_available() && !crate::accelerator::cuda_ops_available() {
+            return;
+        }
+        let vocab = 128usize;
+        let k = 512usize;
+
+        // 1. Uniform Q4_K (row-major & Tiled64): compacts, drops scales to 1 byte,
+        //    and forward matches uncompacted Embedding::forward bit-for-bit.
+        let (wu_rm, su_rm, bu_rm) = make_row_major_q4k(vocab, k, true, 0x00C0_FFEE_1234);
+        let (wu_t64, su_t64, bu_t64) = repack_to_tiled64(&wu_rm, &su_rm, &bu_rm, vocab, k);
+
+        let mut emb_rm_ref = Embedding::new_uninitialized(vocab as u32, k as u32).unwrap();
+        emb_rm_ref
+            .load_quantized_packed(&wu_rm, &su_rm, Some(&bu_rm), 32, 4, "q4k")
+            .unwrap();
+        let mut emb_rm = Embedding::new_uninitialized(vocab as u32, k as u32).unwrap();
+        emb_rm
+            .load_quantized_packed(&wu_rm, &su_rm, Some(&bu_rm), 32, 4, "q4k")
+            .unwrap();
+        emb_rm.ensure_cuda_device().unwrap();
+        let before_rm_bytes: usize = emb_rm
+            .resident_weight_arrays()
+            .iter()
+            .map(MxArray::nbytes)
+            .sum();
+        assert!(emb_rm.try_compact_q4k_uniform().unwrap());
+        assert!(emb_rm.is_q4k_uniform());
+        let after_rm_bytes: usize = emb_rm
+            .resident_weight_arrays()
+            .iter()
+            .map(MxArray::nbytes)
+            .sum();
+        assert!(
+            after_rm_bytes < before_rm_bytes,
+            "row-major q4ku compaction must reduce resident bytes ({after_rm_bytes} < {before_rm_bytes})"
+        );
+        // Second call is idempotent no-op.
+        assert!(!emb_rm.try_compact_q4k_uniform().unwrap());
+
+        let mut emb_t64 = Embedding::new_uninitialized(vocab as u32, k as u32).unwrap();
+        emb_t64
+            .load_quantized_packed(&wu_t64, &su_t64, Some(&bu_t64), 32, 4, "q4k@t64")
+            .unwrap();
+        emb_t64.ensure_cuda_device().unwrap();
+        assert!(emb_t64.try_compact_q4k_uniform().unwrap());
+        assert!(emb_t64.is_q4k_uniform());
+
+        let ids = MxArray::from_int32(&[0, 1, 63, 64, 95, 127], &[2, 3]).unwrap();
+        let ref_out = emb_rm_ref.forward(&ids).unwrap();
+        let got_rm = emb_rm.forward(&ids).unwrap();
+        let got_t64 = emb_t64.forward(&ids).unwrap();
+        assert_bit_exact(&got_rm, &ref_out, DType::BFloat16, "compact_q4ku_rm");
+        assert_bit_exact(&got_t64, &ref_out, DType::BFloat16, "compact_q4ku_t64");
+
+        // 2. Non-uniform Q4_K must cleanly decline compaction without modifying storage.
+        let (wn_rm, sn_rm, bn_rm) = make_row_major_q4k(vocab, k, false, 0x00DE_ADBE_EF01);
+        let mut emb_non_uniform = Embedding::new_uninitialized(vocab as u32, k as u32).unwrap();
+        emb_non_uniform
+            .load_quantized_packed(&wn_rm, &sn_rm, Some(&bn_rm), 32, 4, "q4k")
+            .unwrap();
+        emb_non_uniform.ensure_cuda_device().unwrap();
+        assert!(!emb_non_uniform.try_compact_q4k_uniform().unwrap());
+        assert!(!emb_non_uniform.is_q4k_uniform());
     }
 }

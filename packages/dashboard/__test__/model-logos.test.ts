@@ -42,6 +42,7 @@ describe('classifyModel', () => {
     expect(Object.fromEntries(MODEL_CATALOG.map((entry) => [entry.label, classifyModel(entry.label)]))).toEqual({
       'Qwen3.8-27B': 'qwen',
       'Inkling-2-Mini': 'generic',
+      'Muse-Glimmer-1.5-30B': 'generic',
       'Qwen4-35B-A3B': 'qwen',
       'Qwen3.8-Flash-Next': 'qwen',
       'Hy4-flash': 'hy',

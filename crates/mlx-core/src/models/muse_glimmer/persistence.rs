@@ -16,8 +16,8 @@ use crate::engine::governor::governor::start_under_growth_lock;
 use crate::engine::memory_plan::live_memory;
 use crate::engine::persistence::{
     CheckpointLeaseGuard, GgufPreloadGuard, KeyRule, RenameSpec, apply_rename_spec,
-    load_checkpoint, params_weight_bytes, parse_generation_defaults, register_thread_memory_waker,
-    spawn_loaded_model_thread,
+    load_checkpoint, params_weight_bytes, parse_generation_defaults, prewarm_checkpoint_pages,
+    register_thread_memory_waker, spawn_loaded_model_thread,
 };
 use crate::models::quant_dispatch::{
     PerLayerMode, PerLayerQuant, QlBuildSpec, QlTiling, build_fractional_q4_linear_tiled64,
@@ -27,7 +27,7 @@ use crate::models::quant_dispatch::{
     load_modelopt_nvfp4_embedding, load_quant_settings_from_disk, mode_to_str,
     normalize_per_layer_key,
 };
-use crate::models::quantized_linear::LinearProj;
+use crate::models::quantized_linear::{LinearProj, MLPVariant, QuantizedLinear};
 use crate::nn::{Embedding, Linear, RMSNorm};
 use crate::stream::WiredResidency;
 use crate::tokenizer::Qwen3Tokenizer;
@@ -127,12 +127,15 @@ pub mod test_hooks {
         default: PerLayerQuant,
         overrides: &HashMap<String, PerLayerQuant>,
     ) -> Result<Option<LinearProj>> {
+        let mut tiled = Vec::new();
         super::load_lm_head(
             params,
             tie_word_embeddings,
             default,
             overrides,
             false,
+            false,
+            &mut tiled,
             false,
         )
     }
@@ -202,6 +205,17 @@ pub(super) fn build_projection_tiled(
     overrides: &HashMap<String, PerLayerQuant>,
     tiled: &mut Vec<String>,
 ) -> Result<LinearProj> {
+    build_projection_tiled_inner(params, prefix, default, overrides, tiled, false)
+}
+
+fn build_projection_tiled_inner(
+    params: &HashMap<String, MxArray>,
+    prefix: &str,
+    default: PerLayerQuant,
+    overrides: &HashMap<String, PerLayerQuant>,
+    tiled: &mut Vec<String>,
+    defer_q4k_uniform_compact: bool,
+) -> Result<LinearProj> {
     let plq = muse_projection_quant(prefix, overrides, default);
     let scales_key = format!("{prefix}.scales");
     if params.contains_key(&scales_key) {
@@ -211,6 +225,7 @@ pub(super) fn build_projection_tiled(
             plq,
             QlBuildSpec {
                 tiling: QlTiling::TileCollect(tiled),
+                defer_q4k_uniform_compact,
                 ..QlBuildSpec::standard("muse_glimmer")
             },
         )?
@@ -232,7 +247,7 @@ pub(super) fn build_projection_tiled(
 /// Multi-format 1.5 + 1.0 projection loader:
 /// - `fractional_q4` -> lossless gs=256->64 Tiled64 NAX (`build_fractional_q4_linear_tiled64`)
 /// - `modelopt` NVFP4 -> direct `weight_scale` + `weight_scale_2` (`build_modelopt_nvfp4_linear`)
-/// - MLX quant / GGUF K-quant / BF16 -> `build_projection_tiled`
+/// - MLX quant / GGUF K-quant / BF16 -> `build_projection_tiled_inner`
 ///
 /// Plus symmetric Q8 compaction / F32 sidecar promotion for fast LM head & GEMV paths.
 #[allow(clippy::too_many_arguments)]
@@ -244,6 +259,7 @@ fn build_projection_for_format(
     tiled: &mut Vec<String>,
     is_fractional_q4: bool,
     is_modelopt_nvfp4: bool,
+    defer_q4k_uniform_compact: bool,
 ) -> Result<LinearProj> {
     let mut proj =
         if is_fractional_q4 && let Some(ql) = build_fractional_q4_linear_tiled64(params, prefix)? {
@@ -251,7 +267,14 @@ fn build_projection_for_format(
         } else if is_modelopt_nvfp4 && let Some(ql) = build_modelopt_nvfp4_linear(params, prefix)? {
             LinearProj::Quantized(ql)
         } else {
-            build_projection_tiled(params, prefix, default, overrides, tiled)?
+            build_projection_tiled_inner(
+                params,
+                prefix,
+                default,
+                overrides,
+                tiled,
+                defer_q4k_uniform_compact,
+            )?
         };
     proj.try_compact_symmetric_q8_or_promote_f32(DType::BFloat16)?;
     Ok(proj)
@@ -305,6 +328,7 @@ fn load_embedding(
     Ok(embedding)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_lm_head(
     params: &HashMap<String, MxArray>,
     tie_word_embeddings: bool,
@@ -312,22 +336,30 @@ fn load_lm_head(
     overrides: &HashMap<String, PerLayerQuant>,
     is_fractional_q4: bool,
     is_modelopt_nvfp4: bool,
+    tiled: &mut Vec<String>,
+    defer_q4k_uniform_compact: bool,
 ) -> Result<Option<LinearProj>> {
     if tie_word_embeddings {
         Ok(None)
     } else {
-        let mut tiled = Vec::new();
         build_projection_for_format(
             params,
             "lm_head",
             default,
             overrides,
-            &mut tiled,
+            tiled,
             is_fractional_q4,
             is_modelopt_nvfp4,
+            defer_q4k_uniform_compact,
         )
         .map(Some)
     }
+}
+
+fn remove_params_with_prefix(params: &mut HashMap<String, MxArray>, prefix: &str) -> bool {
+    let before = params.len();
+    params.retain(|k, _| !k.starts_with(prefix));
+    params.len() != before
 }
 
 pub(super) fn norm(params: &HashMap<String, MxArray>, key: &str, eps: f32) -> Result<RMSNorm> {
@@ -836,19 +868,135 @@ where
     }
 }
 
-fn spawn_cuda_precompile_best_effort() -> Option<std::thread::JoinHandle<()>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CudaPrecompileMode {
+    Nvfp4Only,
+    KQuantOnly,
+    KQuantAndNvfp4,
+}
+
+fn dir_is_modelopt_nvfp4(dir: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(dir.join("config.json")) else {
+        return false;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    is_modelopt_nvfp4_config(&json)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_cuda_precompile_mode(
+    is_modelopt_nvfp4: bool,
+    top_mode: Option<PerLayerMode>,
+    overrides: &HashMap<String, PerLayerQuant>,
+    source_dir: &Path,
+    asset_dir: &Path,
+    config: &MuseGlimmerConfig,
+    preload_input: Option<&PreloadInput>,
+    options: &MuseGlimmerLoadOptions,
+) -> CudaPrecompileMode {
+    if is_modelopt_nvfp4 {
+        return CudaPrecompileMode::Nvfp4Only;
+    }
+    let target_has_nvfp4 = top_mode == Some(PerLayerMode::Nvfp4)
+        || overrides.values().any(|q| q.mode == PerLayerMode::Nvfp4);
+    let has_nvfp4_draft = if let Some(raw) = options.draft_model_path.as_deref() {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("none")
+            && !trimmed.eq_ignore_ascii_case("off")
+            && dir_is_modelopt_nvfp4(Path::new(trimmed))
+    } else if options.auto_load_draft == Some(false) {
+        false
+    } else {
+        let companion_has_nvfp4 = preload_input.is_some_and(|p| {
+            p.load_companion
+                && p.companion.as_ref().is_some_and(|(_, header, _, _)| {
+                    header
+                        .tensors
+                        .iter()
+                        .any(|t| t.tensor_type == crate::utils::gguf::GgufTensorType::NVFP4)
+                })
+        });
+        if companion_has_nvfp4 {
+            true
+        } else {
+            build_auto_dflash2_candidates(
+                source_dir,
+                asset_dir,
+                config,
+                options.auto_draft_model_path.as_deref(),
+            )
+            .iter()
+            .any(|cand| dir_is_modelopt_nvfp4(cand))
+        }
+    };
+    if target_has_nvfp4 || has_nvfp4_draft {
+        CudaPrecompileMode::KQuantAndNvfp4
+    } else {
+        CudaPrecompileMode::KQuantOnly
+    }
+}
+
+fn spawn_cuda_precompile_best_effort(
+    mode: CudaPrecompileMode,
+) -> Option<std::thread::JoinHandle<()>> {
     if crate::accelerator::active_backend() != crate::accelerator::ActiveBackend::CudaGpu {
         return None;
     }
     #[cfg(test)]
     CUDA_PRECOMPILE_SPAWN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    spawn_cuda_precompile_with(|| {
+    spawn_cuda_precompile_with(move || {
         std::thread::Builder::new()
             .name("muse-cuda-precompile".to_string())
-            .spawn(|| unsafe {
-                mlx_sys::mlx_muse_glimmer_cuda_precompile();
+            .spawn(move || unsafe {
+                match mode {
+                    CudaPrecompileMode::Nvfp4Only => {
+                        mlx_sys::mlx_muse_glimmer_cuda_precompile_nvfp4();
+                    }
+                    CudaPrecompileMode::KQuantOnly => {
+                        mlx_sys::mlx_muse_glimmer_cuda_precompile_kquant();
+                    }
+                    CudaPrecompileMode::KQuantAndNvfp4 => {
+                        mlx_sys::mlx_muse_glimmer_cuda_precompile();
+                    }
+                }
             })
     })
+}
+
+/// Batch-prepare tiny `[2]` F32 SwiGLU outer-scale pairs ONLY for merged NVFP4
+/// `gate_up` projections (`< 1 KB` total), evaluating them in ONE
+/// `MxArray::eval_arrays` batch.
+///
+/// Prefill `CublasQQMM` (`M >= 64`) in `nvfp4.cpp` calls `pad_and_swizzle_scales`
+/// on the fly (~1.5 ms across 52 layers per 4096-row prefill chunk), so we do NOT
+/// pre-build or pin 128×4 `scales_sw` (~676 MiB VRAM that decode/verify never reads).
+fn prepare_muse_nvfp4_cuda_caches(inner: &MuseGlimmerInner) -> Result<()> {
+    if !crate::accelerator::cuda_ops_available() {
+        return Ok(());
+    }
+    let mut swiglu_pairs: Vec<(&QuantizedLinear, MxArray)> = Vec::new();
+
+    for layer in &inner.layers {
+        if let Some(MLPVariant::Quantized { gate_up, .. }) = layer.mlp.as_variant()
+            && let Some(pair_box) = gate_up.as_deref()
+            && let Some(pair) = pair_box.0.prepare_nvfp4_swiglu_outer_scales_2_lazy()?
+        {
+            swiglu_pairs.push((&pair_box.0, pair));
+        }
+    }
+
+    if swiglu_pairs.is_empty() {
+        return Ok(());
+    }
+    let eval_refs: Vec<&MxArray> = swiglu_pairs.iter().map(|(_, pair)| pair).collect();
+    MxArray::eval_arrays(&eval_refs)?;
+    for (ql, pair) in swiglu_pairs {
+        ql.set_nvfp4_swiglu_outer_scales_2(pair);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -888,7 +1036,17 @@ fn load_inner_with_options(
     let precompile_handle = if (preload_input.is_some() || asset_dir_has_safetensors(asset_dir))
         && asset_dir.join("tokenizer.json").is_file()
     {
-        spawn_cuda_precompile_best_effort()
+        let precompile_mode = select_cuda_precompile_mode(
+            is_modelopt_nvfp4,
+            top_mode,
+            &overrides,
+            source_dir,
+            asset_dir,
+            &config,
+            preload_input.as_ref(),
+            options,
+        );
+        spawn_cuda_precompile_best_effort(precompile_mode)
     } else {
         None
     };
@@ -899,6 +1057,11 @@ fn load_inner_with_options(
         CheckpointLoadGuard::before_read(checkpoint_files, disk_options.reads_identity());
 
     let mut gguf = GgufPreloadGuard::load(preload_input.as_ref())?;
+    if gguf.preload.is_none() {
+        // Warm OS page cache sequentially for SafeTensors shards (overlapping with
+        // background CUDA kernel precompile) so cold mmap reads hit resident pages.
+        prewarm_checkpoint_pages(asset_dir);
+    }
     let mut params = load_target_weights(
         asset_dir,
         config.text_config.tie_word_embeddings,
@@ -923,8 +1086,38 @@ fn load_inner_with_options(
         ));
     }
 
+    // Cast any F16/BF16 scalar NVFP4 outer scales to Float32 and batch-evaluate
+    // all scalar `*.weight_scale_2` / `*.scale` tensors in ONE call before building
+    // embeddings/lm_head/layers so `transform_outer_scale_values` never triggers
+    // hundreds of serial safetensors reads or `.astype(Float32)` -> `.to_float32()` syncs.
+    if is_modelopt_nvfp4
+        || params
+            .keys()
+            .any(|k| k.ends_with(".weight_scale_2") || k.ends_with(".scale"))
+    {
+        for (k, v) in params.iter_mut() {
+            if (k.ends_with(".weight_scale_2") || k.ends_with(".scale"))
+                && v.size().ok() == Some(1)
+                && matches!(v.dtype().ok(), Some(DType::Float16 | DType::BFloat16))
+            {
+                *v = v.astype(DType::Float32)?;
+            }
+        }
+        let scale_refs: Vec<&MxArray> = params
+            .iter()
+            .filter(|(k, v)| {
+                (k.ends_with(".weight_scale_2") || k.ends_with(".scale"))
+                    && v.size().ok() == Some(1)
+            })
+            .map(|(_, v)| v)
+            .collect();
+        if !scale_refs.is_empty() {
+            MxArray::eval_arrays(&scale_refs)?;
+        }
+    }
+
     let text = &config.text_config;
-    let embed_tokens = load_embedding(
+    let mut embed_tokens = load_embedding(
         &params,
         "model.language_model.embed_tokens",
         text.vocab_size,
@@ -934,82 +1127,200 @@ fn load_inner_with_options(
         is_fractional_q4,
         is_modelopt_nvfp4,
     )?;
-    let lm_head = load_lm_head(
+    if !text.tie_word_embeddings {
+        let _ = embed_tokens.try_compact_q4k_uniform()?;
+    }
+    // Release raw embedding entries from `params` immediately (avoids holding a
+    // dead ~60+ MiB pre-compaction copy during the 52-layer build loop).
+    let mut released_any =
+        remove_params_with_prefix(&mut params, "model.language_model.embed_tokens.");
+
+    let mut tiled = Vec::<String>::new();
+    let mut lm_head = load_lm_head(
         &params,
         text.tie_word_embeddings,
         default,
         &overrides,
         is_fractional_q4,
         is_modelopt_nvfp4,
+        &mut tiled,
+        true,
     )?;
+    // Release `lm_head.*` entries from `params` right away so we never hold a
+    // ~100 MiB dead copy across the 52-layer loop.
+    released_any |= remove_params_with_prefix(&mut params, "lm_head.");
+    released_any |= crate::models::quantized_linear::release_tiled_kquant_sources_deferred(
+        &mut params,
+        &mut tiled,
+    );
+
     let final_norm = norm(
         &params,
         "model.language_model.norm.weight",
         text.rms_norm_eps,
     )?;
+    released_any |= remove_params_with_prefix(&mut params, "model.language_model.norm.");
 
-    // Byte total before layer loop releases tiled K-quant originals.
-    let text_weight_bytes = params_weight_bytes(&params);
-    let mut tiled = Vec::<String>::new();
+    // Build layers in 8-layer chunks so we:
+    // 1. Batch `try_compact_q4k_uniform_batch` across ~64 projections per chunk
+    //    (7 chunks × 2 evals = 14 GPU syncs instead of 834 serial syncs!),
+    //    BEFORE merging `qkv_gate`/`gate_up` so merged tensors are already `q4ku`.
+    // 2. Flush `pending_eval` once per 8-layer chunk (eliminates the +8.53 GiB
+    //    deferred merge spike across 52 layers).
+    // 3. Call `free_released_sources()` once per 8-layer chunk (7 trims instead
+    //    of 52× `cudaMemPoolTrimTo(0)` WDDM pool trims).
+    const LAYER_BUILD_CHUNK: usize = 8;
+    struct RawLayerProjs {
+        index: usize,
+        q: LinearProj,
+        k: LinearProj,
+        v: LinearProj,
+        o: LinearProj,
+        attn_gate: LinearProj,
+        mlp_gate: LinearProj,
+        mlp_up: LinearProj,
+        mlp_down: LinearProj,
+        input_norm: RMSNorm,
+        post_attn_norm: RMSNorm,
+        pre_ffn_norm: RMSNorm,
+        post_ffn_norm: RMSNorm,
+    }
+
     let mut pending_eval = Vec::<MxArray>::new();
     let mut layers = Vec::with_capacity(text.num_hidden_layers);
-    for index in 0..text.num_hidden_layers {
-        let base = format!("model.language_model.layers.{index}");
-        let attn = format!("{base}.self_attn");
-        let mut proj = |prefix: String| -> Result<LinearProj> {
-            build_projection_for_format(
-                &params,
-                &prefix,
-                default,
-                &overrides,
-                &mut tiled,
-                is_fractional_q4,
-                is_modelopt_nvfp4,
-            )
-        };
-        let attention = MuseGlimmerAttention::from_projections_merged(
-            text,
-            index,
-            config.rope_traditional,
-            proj(format!("{attn}.q_proj"))?,
-            proj(format!("{attn}.k_proj"))?,
-            proj(format!("{attn}.v_proj"))?,
-            proj(format!("{attn}.o_proj"))?,
-            proj(format!("{attn}.gate_proj"))?,
-            &mut pending_eval,
-        )?;
-        let mlp_base = format!("{base}.mlp");
-        let mlp = MuseGlimmerMlp::from_projections(
-            proj(format!("{mlp_base}.gate_proj"))?,
-            proj(format!("{mlp_base}.up_proj"))?,
-            proj(format!("{mlp_base}.down_proj"))?,
-            &mut pending_eval,
-        )?;
-        crate::models::quantized_linear::release_tiled_kquant_sources(&mut params, &mut tiled);
-        layers.push(MuseGlimmerDecoderLayer::new(
-            attention,
-            mlp,
-            norm(
-                &params,
-                &format!("{base}.input_layernorm.weight"),
-                text.rms_norm_eps,
-            )?,
-            norm(
-                &params,
-                &format!("{base}.post_attention_layernorm.weight"),
-                text.post_norm_eps,
-            )?,
-            norm(
-                &params,
-                &format!("{base}.pre_feedforward_layernorm.weight"),
-                text.rms_norm_eps,
-            )?,
-            norm(
-                &params,
-                &format!("{base}.post_feedforward_layernorm.weight"),
-                text.post_norm_eps,
-            )?,
-        ));
+    if text.num_hidden_layers == 0
+        && let Some(LinearProj::Quantized(ql)) = lm_head.as_mut()
+    {
+        let _ = ql.try_compact_q4k_uniform()?;
+    }
+    for chunk_start in (0..text.num_hidden_layers).step_by(LAYER_BUILD_CHUNK) {
+        let chunk_end = (chunk_start + LAYER_BUILD_CHUNK).min(text.num_hidden_layers);
+        let mut raw_chunk = Vec::with_capacity(chunk_end - chunk_start);
+        for index in chunk_start..chunk_end {
+            let base = format!("model.language_model.layers.{index}");
+            let attn = format!("{base}.self_attn");
+            let mlp_base = format!("{base}.mlp");
+            let mut proj = |prefix: String| -> Result<LinearProj> {
+                build_projection_for_format(
+                    &params,
+                    &prefix,
+                    default,
+                    &overrides,
+                    &mut tiled,
+                    is_fractional_q4,
+                    is_modelopt_nvfp4,
+                    true,
+                )
+            };
+            raw_chunk.push(RawLayerProjs {
+                index,
+                q: proj(format!("{attn}.q_proj"))?,
+                k: proj(format!("{attn}.k_proj"))?,
+                v: proj(format!("{attn}.v_proj"))?,
+                o: proj(format!("{attn}.o_proj"))?,
+                attn_gate: proj(format!("{attn}.gate_proj"))?,
+                mlp_gate: proj(format!("{mlp_base}.gate_proj"))?,
+                mlp_up: proj(format!("{mlp_base}.up_proj"))?,
+                mlp_down: proj(format!("{mlp_base}.down_proj"))?,
+                input_norm: norm(
+                    &params,
+                    &format!("{base}.input_layernorm.weight"),
+                    text.rms_norm_eps,
+                )?,
+                post_attn_norm: norm(
+                    &params,
+                    &format!("{base}.post_attention_layernorm.weight"),
+                    text.post_norm_eps,
+                )?,
+                pre_ffn_norm: norm(
+                    &params,
+                    &format!("{base}.pre_feedforward_layernorm.weight"),
+                    text.rms_norm_eps,
+                )?,
+                post_ffn_norm: norm(
+                    &params,
+                    &format!("{base}.post_feedforward_layernorm.weight"),
+                    text.post_norm_eps,
+                )?,
+            });
+        }
+
+        // Phase 1+2 batched `q4k@t64` -> `q4ku@t64` compaction for this chunk
+        // (including `lm_head` in chunk 0) BEFORE merging `qkv_gate` / `gate_up`.
+        {
+            let mut batch: Vec<&mut QuantizedLinear> = Vec::with_capacity(raw_chunk.len() * 8 + 1);
+            if chunk_start == 0
+                && let Some(LinearProj::Quantized(ql)) = lm_head.as_mut()
+            {
+                batch.push(ql);
+            }
+            for raw in &mut raw_chunk {
+                for p in [
+                    &mut raw.q,
+                    &mut raw.k,
+                    &mut raw.v,
+                    &mut raw.o,
+                    &mut raw.attn_gate,
+                    &mut raw.mlp_gate,
+                    &mut raw.mlp_up,
+                    &mut raw.mlp_down,
+                ] {
+                    if let Some(ql) = p.as_quantized_mut() {
+                        batch.push(ql);
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                let _ = QuantizedLinear::try_compact_q4k_uniform_batch(&mut batch)?;
+            }
+        }
+
+        for raw in raw_chunk {
+            let attention = MuseGlimmerAttention::from_projections_merged(
+                text,
+                raw.index,
+                config.rope_traditional,
+                raw.q,
+                raw.k,
+                raw.v,
+                raw.o,
+                raw.attn_gate,
+                &mut pending_eval,
+            )?;
+            let mlp = MuseGlimmerMlp::from_projections(
+                raw.mlp_gate,
+                raw.mlp_up,
+                raw.mlp_down,
+                &mut pending_eval,
+            )?;
+            layers.push(MuseGlimmerDecoderLayer::new(
+                attention,
+                mlp,
+                raw.input_norm,
+                raw.post_attn_norm,
+                raw.pre_ffn_norm,
+                raw.post_ffn_norm,
+            ));
+        }
+
+        if !pending_eval.is_empty() {
+            let refs: Vec<&MxArray> = pending_eval.iter().collect();
+            MxArray::eval_arrays(&refs)?;
+            pending_eval.clear();
+        }
+        let mut chunk_released = released_any;
+        released_any = false;
+        chunk_released |= crate::models::quantized_linear::release_tiled_kquant_sources_deferred(
+            &mut params,
+            &mut tiled,
+        );
+        for index in chunk_start..chunk_end {
+            let layer_prefix = format!("model.language_model.layers.{index}.");
+            chunk_released |= remove_params_with_prefix(&mut params, &layer_prefix);
+        }
+        if chunk_released {
+            crate::array::memory::free_released_sources();
+        }
     }
     // Drop raw parameter map now that layers own their merged/tiled copies.
     drop(params);
@@ -1038,17 +1349,23 @@ fn load_inner_with_options(
         None,
         None,
     );
-    inner.weight_bytes_cached = text_weight_bytes;
     inner.row_exact_decode_projections = row_exact_decode_projections_enabled();
     let _ = inner.fold_output_multiplier_into_final_norm()?;
 
     // 1. Materialize & CUDA-promote target backbone weights BEFORE loading draft / calling `live_memory()`.
-    let weights_resident: WeightsResident = {
+    // Compute `text_weight_bytes` from the actual compacted & merged resident
+    // arrays (not pre-compaction `params_weight_bytes`).
+    let (weights_resident, text_weight_bytes): (WeightsResident, u64) = {
         let weight_arrays = inner.resident_weight_arrays();
+        let bytes: u64 = weight_arrays
+            .iter()
+            .fold(0u64, |acc, a| acc.saturating_add(a.nbytes() as u64));
         let weight_refs: Vec<&MxArray> = weight_arrays.iter().collect();
-        materialize_weights(&weight_refs)?
+        (materialize_weights(&weight_refs)?, bytes)
     };
+    inner.weight_bytes_cached = text_weight_bytes;
     inner.ensure_cuda_device_weights()?;
+    prepare_muse_nvfp4_cuda_caches(&inner)?;
     synchronize_and_clear_cache();
 
     // 2. Load & materialize optional DFlash2 / legacy DFlash drafter.
@@ -1484,5 +1801,101 @@ mod precompile_validation_tests {
             Err(std::io::Error::other("simulated thread creation failure"))
         });
         assert!(handle.is_none());
+    }
+
+    #[test]
+    fn precompile_mode_routes_nvfp4_kquant_and_hybrid_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "muse_precompile_mode_routing_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let draft_dir = dir.join("draft_nvfp4");
+        fs::create_dir_all(&draft_dir).unwrap();
+        fs::write(
+            draft_dir.join("config.json"),
+            br#"{"architectures":["DFlash2DraftModel"],"quantization_config":{"quant_algo":"NVFP4","producer":{"name":"modelopt"}}}"#,
+        )
+        .unwrap();
+
+        let cfg = MuseGlimmerConfig::from_json_str(
+            r#"{"model_type":"muse_glimmer","image_token_id":60,
+                "video_token_id":61,"out_hidden_size":64,
+                "projector_hidden_size":64,"projector_hidden_act":"gelu",
+                "text_config":{
+                  "model_type":"muse_glimmer_text",
+                  "hidden_size":64,"intermediate_size":128,
+                  "num_hidden_layers":4,
+                  "num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,
+                  "vocab_size":64,"sliding_window":16,
+                  "max_position_embeddings":256,
+                  "rms_norm_eps":1e-5,"post_norm_eps":1e-8,
+                  "qk_scale_factor":1.0,"output_multiplier":1.0,
+                  "final_logit_softcapping":20.0,
+                  "tie_word_embeddings":false,
+                  "layer_types":["sliding_attention","full_attention",
+                                 "sliding_attention","full_attention"],
+                  "layer_rope_theta":[500000.0,0,500000.0,0]},
+                "vision_config":{"model_type":"muse_glimmer_vision",
+                  "hidden_size":1536,"num_hidden_layers":50,
+                  "intermediate_size":8960,"num_attention_heads":16,
+                  "patch_size":14,"merge_size":2,"patch_temporal":2,
+                  "pos_emb_height":32,"pos_emb_width":32,
+                  "layer_norm_eps":1e-5}}"#,
+        )
+        .unwrap();
+        let overrides = HashMap::new();
+        let mut opts_no_draft = MuseGlimmerLoadOptions::default();
+        opts_no_draft.auto_load_draft = Some(false);
+
+        // 1. Pure ModelOpt NVFP4 -> Nvfp4Only
+        assert_eq!(
+            select_cuda_precompile_mode(
+                true,
+                Some(PerLayerMode::Nvfp4),
+                &overrides,
+                &dir,
+                &dir,
+                &cfg,
+                None,
+                &opts_no_draft,
+            ),
+            CudaPrecompileMode::Nvfp4Only
+        );
+
+        // 2. K-quant without NVFP4 draft -> KQuantOnly
+        assert_eq!(
+            select_cuda_precompile_mode(
+                false,
+                Some(PerLayerMode::Q4K),
+                &overrides,
+                &dir,
+                &dir,
+                &cfg,
+                None,
+                &opts_no_draft,
+            ),
+            CudaPrecompileMode::KQuantOnly
+        );
+
+        // 3. K-quant with explicit NVFP4 draft -> KQuantAndNvfp4
+        let mut opts_nvfp4_draft = MuseGlimmerLoadOptions::default();
+        opts_nvfp4_draft.draft_model_path = Some(draft_dir.to_string_lossy().into_owned());
+        assert_eq!(
+            select_cuda_precompile_mode(
+                false,
+                Some(PerLayerMode::Q4K),
+                &overrides,
+                &dir,
+                &dir,
+                &cfg,
+                None,
+                &opts_nvfp4_draft,
+            ),
+            CudaPrecompileMode::KQuantAndNvfp4
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

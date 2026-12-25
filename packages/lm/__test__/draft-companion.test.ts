@@ -1485,6 +1485,22 @@ describe('Muse-Glimmer 1.5 -assistant companion discovery and sharded DFlash2 su
       writeFileSync(join(dir, 'config.json'), JSON.stringify({ model_type: 'muse_glimmer' }));
     }
 
+    expect(MUSE_GLIMMER_15_ASSISTANT).toEqual({
+      label: 'Muse-Glimmer-1.5-30B Assistant',
+      hfRepo: 'meta-models/Muse-Glimmer-1.5-30B-assistant',
+      sizeGb: 5.16,
+    });
+    expect(MUSE_GLIMMER_15_INT4_ASSISTANT).toEqual({
+      label: 'Muse-Glimmer-1.5-30B INT4 Assistant',
+      hfRepo: 'meta-models/Muse-Glimmer-1.5-30B-INT4-assistant',
+      sizeGb: 1.63,
+    });
+    expect(MUSE_GLIMMER_15_NVFP4_ASSISTANT).toEqual({
+      label: 'Muse-Glimmer-1.5-30B NVFP4 Assistant',
+      hfRepo: 'meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant',
+      sizeGb: 1.74,
+    });
+
     expect(draftCompanionForModel(baseTarget, 'muse_glimmer')).toBe(MUSE_GLIMMER_15_ASSISTANT);
     expect(draftCompanionForModel(int4Target, 'muse_glimmer')).toBe(MUSE_GLIMMER_15_INT4_ASSISTANT);
     expect(draftCompanionForModel(nvfp4Target, 'muse_glimmer')).toBe(MUSE_GLIMMER_15_NVFP4_ASSISTANT);

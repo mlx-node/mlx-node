@@ -720,9 +720,14 @@ impl RepackDst {
                 }
                 match MxArray::alloc_gpu_uninit_batch(&specs) {
                     Ok(Some(arrays)) => {
+                        let has_biases = b_shape.is_some();
                         let mut iter = arrays.into_iter();
-                        if let (Some(weight), Some(scales)) = (iter.next(), iter.next()) {
-                            let biases = iter.next();
+                        let weight = iter.next();
+                        let scales = iter.next();
+                        let biases = if has_biases { iter.next() } else { None };
+                        if let (Some(weight), Some(scales)) = (weight, scales)
+                            && (!has_biases || biases.is_some())
+                        {
                             return Ok((
                                 RepackDst {
                                     weight,
@@ -747,6 +752,140 @@ impl RepackDst {
 
         let (dst, _) = Self::alloc_host_from_spec(&spec)?;
         Ok((dst, spec.meta))
+    }
+
+    /// Batched device-resident destination allocation for multiple GPU-repacked
+    /// tensors in one GGUF window. Reserves budget for every fitting tensor and
+    /// issues **ONE** `MxArray::alloc_gpu_uninit_batch` call (one stream sync)
+    /// across the whole window instead of one per tensor; falls back cleanly to
+    /// per-tensor allocation on combined OOM or host allocation when budget is
+    /// exhausted or on non-CUDA hosts.
+    pub(crate) fn alloc_gpu_batch_with_budget(
+        items: &[(&GgufTensorInfo, GpuRepackKind, OutLayout)],
+        budget: &CudaDeviceBudget,
+    ) -> Result<Vec<(RepackDst, GpuDstMeta)>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() == 1 {
+            let (t, kind, layout) = items[0];
+            return Ok(vec![Self::alloc_gpu_for_kind_with_budget(
+                t, kind, layout, budget,
+            )?]);
+        }
+
+        struct PreparedItem {
+            spec: ValidatedDst,
+            w_shape: Vec<i64>,
+            s_shape: Vec<i64>,
+            b_shape: Option<Vec<i64>>,
+            total_bytes: Option<u64>,
+        }
+
+        let mut prepared = Vec::with_capacity(items.len());
+        for &(t, kind, layout) in items {
+            validate_kind(t, kind)?;
+            let spec = validate_dst(t, layout, kind == GpuRepackKind::Q8_0Bias)?;
+            let w_shape = spec.row_shape(spec.cols.weight);
+            let s_shape = spec.row_shape(spec.cols.scales);
+            let b_shape = spec.cols.biases.map(|c| spec.row_shape(c));
+            let total_bytes = shape_bytes(&w_shape, DType::Uint32)
+                .and_then(|w| w.checked_add(shape_bytes(&s_shape, spec.cols.scales_dtype)?))
+                .and_then(|ws| match b_shape.as_deref() {
+                    Some(bs) => ws.checked_add(shape_bytes(bs, DType::Float16)?),
+                    None => Some(ws),
+                });
+            prepared.push(PreparedItem {
+                spec,
+                w_shape,
+                s_shape,
+                b_shape,
+                total_bytes,
+            });
+        }
+
+        let mut results: Vec<Option<(RepackDst, GpuDstMeta)>> =
+            (0..prepared.len()).map(|_| None).collect();
+
+        if crate::accelerator::cuda_ops_available() && !budget.is_exhausted() {
+            let mut gpu_reserved: Vec<(usize, u64, bool)> = Vec::with_capacity(prepared.len());
+            let mut specs: Vec<(&[i64], DType)> = Vec::with_capacity(prepared.len() * 3);
+            for (idx, item) in prepared.iter().enumerate() {
+                if let Some(total_bytes) = item.total_bytes
+                    && budget.try_reserve(total_bytes)
+                {
+                    specs.push((&item.w_shape, DType::Uint32));
+                    specs.push((&item.s_shape, item.spec.cols.scales_dtype));
+                    let has_biases = if let Some(bs) = item.b_shape.as_deref() {
+                        specs.push((bs, DType::Float16));
+                        true
+                    } else {
+                        false
+                    };
+                    gpu_reserved.push((idx, total_bytes, has_biases));
+                }
+            }
+
+            if !specs.is_empty() {
+                match MxArray::alloc_gpu_uninit_batch(&specs) {
+                    Ok(Some(arrays)) => {
+                        let mut iter = arrays.into_iter();
+                        for &(idx, total_bytes, has_biases) in &gpu_reserved {
+                            let weight = iter.next();
+                            let scales = iter.next();
+                            let biases = if has_biases { iter.next() } else { None };
+                            if let (Some(weight), Some(scales)) = (weight, scales)
+                                && (!has_biases || biases.is_some())
+                            {
+                                results[idx] = Some((
+                                    RepackDst {
+                                        weight,
+                                        scales: Some(scales),
+                                        biases,
+                                    },
+                                    prepared[idx].spec.meta,
+                                ));
+                            } else {
+                                budget.release(total_bytes);
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        // Combined batch unexpectedly OOM'd: release all batch
+                        // reservations and fall back per-item so tensors that
+                        // do fit still land on GPU cleanly.
+                        for &(_, total_bytes, _) in &gpu_reserved {
+                            budget.release(total_bytes);
+                        }
+                        let mut fallback = Vec::with_capacity(items.len());
+                        for &(t, kind, layout) in items {
+                            fallback.push(Self::alloc_gpu_for_kind_with_budget(
+                                t, kind, layout, budget,
+                            )?);
+                        }
+                        return Ok(fallback);
+                    }
+                    Err(err) => {
+                        for &(_, total_bytes, _) in &gpu_reserved {
+                            budget.release(total_bytes);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(prepared.len());
+        for (slot, item) in results.into_iter().zip(prepared.iter()) {
+            match slot {
+                Some(pair) => out.push(pair),
+                None => {
+                    let (dst, _) = Self::alloc_host_from_spec(&item.spec)?;
+                    out.push((dst, item.spec.meta));
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn alloc_inner(

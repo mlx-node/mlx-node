@@ -39,11 +39,20 @@
 #include <unordered_set>
 #include <vector>
 
+namespace mlx::core::dflash2_rows {
+bool cuda_launches_tree();
+}  // namespace mlx::core::dflash2_rows
+
 namespace mlx_node::muse_glimmer_cuda {
 void precompile_paged_ops_module(mlx::core::cu::Device& device);
 void precompile_inkling2_path_commit_module(mlx::core::cu::Device& device);
 void precompile_dflash2_select_tree_module(mlx::core::cu::Device& device);
 void precompile_fused_ops_module(mlx::core::cu::Device& device);
+void precompile_hy4_nvfp4_few_module(mlx::core::cu::Device& device);
+void precompile_hy4_nvfp4_prefill_module(mlx::core::cu::Device& device);
+void precompile_hy4_nvfp4_fp4tc_module(mlx::core::cu::Device& device);
+void precompile_gguf_repack_module(mlx::core::cu::Device& device);
+void precompile_dflash2_sdpa_tc_few_module(mlx::core::cu::Device& device);
 }  // namespace mlx_node::muse_glimmer_cuda
 
 namespace mlx::core::kquant {
@@ -183,236 +192,334 @@ bool kquant_disk_cache_enabled() {
 
 static constexpr const char* kHotKQuantFewEntries[] = {
     "mlx_node_kquant_quantize_few",
-    "mlx_node_kquant_quantize_few_16",
-    "mlx_node_kquant_quantize_few_nh",
     "mlx_node_kquant_q4k_t64_gemv_bf16<1,4,true>",
     "mlx_node_kquant_q4k_t64_gemv_bf16<2,4,true>",
     "mlx_node_kquant_q4k_t64_gemv_bf16<3,4,true>",
     "mlx_node_kquant_q4k_t64_gemv_bf16<4,4,true>",
-    "mlx_node_kquant_q4k_t64_gemv_bf16<1,8,true>",
-    "mlx_node_kquant_q4k_t64_gemv_bf16<2,8,true>",
-    "mlx_node_kquant_q4k_t64_gemv_bf16<3,8,true>",
-    "mlx_node_kquant_q4k_t64_gemv_bf16<4,8,true>",
     "mlx_node_kquant_q4k_t64_gemv_swiglu_bf16<1,4,true>",
     "mlx_node_kquant_q4k_t64_gemv_swiglu_bf16<2,4,true>",
     "mlx_node_kquant_q4k_t64_gemv_swiglu_bf16<3,4,true>",
     "mlx_node_kquant_q4k_t64_gemv_swiglu_bf16<4,4,true>",
-    "mlx_node_kquant_q4k_t64_gemv_swiglu_bf16<1,8,true>",
-    "mlx_node_kquant_q4k_t64_gemv_swiglu_bf16<2,8,true>",
-    "mlx_node_kquant_q4k_t64_gemv_swiglu_bf16<3,8,true>",
-    "mlx_node_kquant_q4k_t64_gemv_swiglu_bf16<4,8,true>",
-    "mlx_node_kquant_matmul_few<0,true,4,1,true>",
-    "mlx_node_kquant_matmul_few<0,true,4,2,true>",
-    "mlx_node_kquant_matmul_few<0,true,4,3,true>",
-    "mlx_node_kquant_matmul_few<0,true,4,4,true>",
     "mlx_node_kquant_matmul_few<0,true,8,1,true>",
-    "mlx_node_kquant_matmul_few<0,true,8,2,true>",
-    "mlx_node_kquant_matmul_few<0,true,8,3,true>",
-    "mlx_node_kquant_matmul_few<0,true,8,4,true>",
-    "mlx_node_kquant_matmul_few_swiglu<4,1,true>",
-    "mlx_node_kquant_matmul_few_swiglu<4,2,true>",
-    "mlx_node_kquant_matmul_few_swiglu<4,3,true>",
-    "mlx_node_kquant_matmul_few_swiglu<4,4,true>",
     "mlx_node_kquant_matmul_few_swiglu<8,1,true>",
-    "mlx_node_kquant_matmul_few_swiglu<8,2,true>",
-    "mlx_node_kquant_matmul_few_swiglu<8,3,true>",
-    "mlx_node_kquant_matmul_few_swiglu<8,4,true>",
     "mlx_node_kquant_q4k_t64_f32_gemv<1,true>",
     "mlx_node_kquant_q4k_t64_f32_gemv<2,true>",
     "mlx_node_kquant_q4k_t64_f32_gemv<3,true>",
     "mlx_node_kquant_q4k_t64_f32_gemv<4,true>",
-    "mlx_node_kquant_q4k_t64_f32_mma<1,true>",
-    "mlx_node_kquant_q4k_t64_f32_mma<2,true>",
-    "mlx_node_kquant_q4k_t64_f32_mma<3,true>",
-    "mlx_node_kquant_q4k_t64_f32_mma<4,true>",
     "mlx_node_kquant_q4k_t64_argmax_gemv_stage1<1,true>",
     "mlx_node_kquant_q4k_t64_argmax_gemv_stage1<2,true>",
     "mlx_node_kquant_q4k_t64_argmax_gemv_stage1<3,true>",
     "mlx_node_kquant_q4k_t64_argmax_gemv_stage1<4,true>",
-    "mlx_node_kquant_q4k_t64_argmax_mma_stage1<1,true>",
-    "mlx_node_kquant_q4k_t64_argmax_mma_stage1<2,true>",
-    "mlx_node_kquant_q4k_t64_argmax_mma_stage1<3,true>",
-    "mlx_node_kquant_q4k_t64_argmax_mma_stage1<4,true>",
     "mlx_node_kquant_q4k_argmax_stage2",
 };
 
+static constexpr const char* kHotKQuantQ4kuFewEntries[] = {
+    "mlx_node_kquant_quantize_few_q4ku_segmajor",
+    "mlx_node_kquant_q4ku_int8_b16_gemm<2>",
+    "mlx_node_kquant_q4ku_int8_b16_gemm<3>",
+    "mlx_node_kquant_q4ku_int8_b16_gemm<4>",
+    "mlx_node_kquant_q4ku_int8_b16_swiglu<2>",
+    "mlx_node_kquant_q4ku_int8_b16_swiglu<3>",
+    "mlx_node_kquant_q4ku_int8_b16_swiglu<4>",
+    "mlx_node_kquant_q4ku_xsum_bf16",
+    "mlx_node_kquant_q4ku_bf16_b16_lm_f32<1>",
+    "mlx_node_kquant_q4ku_bf16_b16_lm_f32<2>",
+    "mlx_node_kquant_q4ku_bf16_b16_lm_f32<3>",
+    "mlx_node_kquant_q4ku_bf16_b16_lm_f32<4>",
+    "mlx_node_kquant_q4ku_bf16_b16_lm_argmax<1>",
+    "mlx_node_kquant_q4ku_bf16_b16_lm_argmax<2>",
+    "mlx_node_kquant_q4ku_bf16_b16_lm_argmax<3>",
+    "mlx_node_kquant_q4ku_bf16_b16_lm_argmax<4>",
+};
+
 static constexpr const char* kHotKQuantPrefillEntries[] = {
-    "mlx_node_kquant_quantize_prefill",
     "mlx_node_kquant_prefill_t64_bf16_64x64<0, false, true>",
     "mlx_node_kquant_prefill_t64_bf16_64x64<0, true, true>",
     "kquant_splitk_reduce_f32_to_bf16",
     "mlx_node_kquant_prefill_t64_bf16<0, true>",
-    "mlx_node_kquant_prefill_t64_int8_256<0, true>",
     "mlx_node_kquant_prefill_t64_bf16_swiglu<true>",
-    "mlx_node_kquant_prefill_t64_int8_256_swiglu<true>",
 };
 
+static constexpr const char* kHotKQuantQ4kuPrefillEntries[] = {
+    "mlx_node_kquant_quantize_prefill_q4ku",
+    "mlx_node_kquant_prefill_t64_q4ku_int8_128x64",
+    "mlx_node_kquant_prefill_t64_q4ku_int8_128x32_swiglu",
+};
+
+template <size_t N>
+CUfunction kquant_hot_module_lookup(
+    cu::Device& device,
+    std::string_view src,
+    const char* module_prefix,
+    const char* const (&entries)[N],
+    std::string_view entry,
+    std::mutex& mu,
+    std::unordered_map<
+        int,
+        std::shared_ptr<const std::pair<
+            std::deque<std::string>,
+            std::unordered_map<std::string_view, CUfunction>>>>& dev_tables,
+    std::unordered_map<
+        int,
+        std::shared_ptr<const std::pair<
+            std::deque<std::string>,
+            std::unordered_map<std::string_view, CUfunction>>>>& tl_tables,
+    const std::unordered_set<std::string_view>& hot_set,
+    uint64_t module_hash) {
+  if (device.compute_capability_major() < 8 ||
+      hot_set.find(entry) == hot_set.end()) {
+    return cu::jit_kernel(device, src, entry);
+  }
+  const int dev_id = device.cuda_device();
+  if (auto it = tl_tables.find(dev_id); it != tl_tables.end()) {
+    if (auto kit = it->second->second.find(entry);
+        kit != it->second->second.end()) {
+      return kit->second;
+    }
+  }
+  using Table = std::pair<
+      std::deque<std::string>,
+      std::unordered_map<std::string_view, CUfunction>>;
+  std::shared_ptr<const Table> table;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    if (auto it = dev_tables.find(dev_id); it != dev_tables.end()) {
+      table = it->second;
+    } else {
+      const bool use_disk_cache = kquant_disk_cache_enabled();
+      const std::string module_name = use_disk_cache
+          ? (std::string(module_prefix) + "_" + std::to_string(module_hash) +
+             "_" + cu::jit_cache_signature(device))
+          : (std::string(module_prefix) + "_" + std::to_string(module_hash) +
+             "_" + std::to_string(device.compute_capability_major()) + "_" +
+             std::to_string(device.compute_capability_minor()));
+      auto& module = cu::get_jit_module(
+          device,
+          module_name,
+          [&] {
+            std::vector<std::string> names;
+            names.reserve(N);
+            for (const char* name : entries) {
+              names.emplace_back(name);
+            }
+            return std::make_tuple(false, std::string(src), std::move(names));
+          },
+          /*use_disk_cache=*/use_disk_cache);
+      auto built = std::make_shared<Table>();
+      built->second.reserve(N);
+      for (const char* name : entries) {
+        CUfunction fn = module.get_kernel(name);
+        built->first.emplace_back(name);
+        built->second.emplace(std::string_view(built->first.back()), fn);
+      }
+      table = std::move(built);
+      dev_tables.emplace(dev_id, table);
+    }
+  }
+  tl_tables[dev_id] = table;
+  return table->second.at(entry);
+}
+
+template <size_t N>
+uint64_t kquant_hot_module_hash(
+    std::string_view src, const char* const (&entries)[N]) {
+  uint64_t h = cu::fnv1a_64(src);
+  for (const char* name : entries) {
+    h ^= cu::fnv1a_64(name) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+  }
+  return h;
+}
+
 CUfunction kquant_few_hot_kernel(cu::Device& device, std::string_view entry) {
+  static const std::string_view src(
+      kquant_few_source, sizeof(kquant_few_source) - 1);
   static const auto* hot_set = []() {
     auto* s = new std::unordered_set<std::string_view>();
     s->reserve(std::size(kHotKQuantFewEntries));
-    for (const char* name : kHotKQuantFewEntries) {
-      s->emplace(name);
-    }
+    for (const char* name : kHotKQuantFewEntries) s->emplace(name);
     return s;
   }();
-  if (hot_set->find(entry) == hot_set->end()) {
-    return cu::jit_kernel(device, kquant_few_source, entry);
-  }
-
-  struct DeviceKernelTable {
-    std::deque<std::string> entry_storage;
-    std::unordered_map<std::string_view, CUfunction> kernels;
-  };
-  const int dev_id = device.cuda_device();
-  thread_local std::unordered_map<int, std::shared_ptr<const DeviceKernelTable>>
-      tl_tables;
-  if (auto it = tl_tables.find(dev_id); it != tl_tables.end()) {
-    if (auto kit = it->second->kernels.find(entry);
-        kit != it->second->kernels.end()) {
-      return kit->second;
-    }
-  }
-
+  static const uint64_t hash =
+      kquant_hot_module_hash(src, kHotKQuantFewEntries);
+  using Table = std::pair<
+      std::deque<std::string>,
+      std::unordered_map<std::string_view, CUfunction>>;
   static auto* mu = new std::mutex();
   static auto* dev_tables =
-      new std::unordered_map<int, std::shared_ptr<const DeviceKernelTable>>();
-  std::shared_ptr<const DeviceKernelTable> table;
-  {
-    std::lock_guard<std::mutex> lk(*mu);
-    if (auto it = dev_tables->find(dev_id); it != dev_tables->end()) {
-      table = it->second;
-    } else {
-      const std::string_view src(
-          kquant_few_source, sizeof(kquant_few_source) - 1);
-      static const uint64_t module_hash = [&]() {
-        uint64_t h = cu::fnv1a_64(src);
-        for (const char* name : kHotKQuantFewEntries) {
-          h ^= cu::fnv1a_64(name) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-        }
-        return h;
-      }();
-      const bool use_disk_cache = kquant_disk_cache_enabled();
-      const std::string module_name = use_disk_cache
-          ? ("mlx_node_kquant_few_q4ku_" + std::to_string(module_hash) + "_" +
-             cu::jit_cache_signature(device))
-          : ("mlx_node_kquant_few_q4ku_" + std::to_string(module_hash) + "_" +
-             std::to_string(device.compute_capability_major()) + "_" +
-             std::to_string(device.compute_capability_minor()));
-      auto& module = cu::get_jit_module(
-          device,
-          module_name,
-          [&] {
-            std::vector<std::string> names;
-            names.reserve(std::size(kHotKQuantFewEntries));
-            for (const char* name : kHotKQuantFewEntries) {
-              names.emplace_back(name);
-            }
-            return std::make_tuple(false, std::string(src), std::move(names));
-          },
-          /*use_disk_cache=*/use_disk_cache);
-      auto built = std::make_shared<DeviceKernelTable>();
-      built->kernels.reserve(std::size(kHotKQuantFewEntries));
-      for (const char* name : kHotKQuantFewEntries) {
-        CUfunction fn = module.get_kernel(name);
-        built->entry_storage.emplace_back(name);
-        built->kernels.emplace(
-            std::string_view(built->entry_storage.back()), fn);
-      }
-      table = std::move(built);
-      dev_tables->emplace(dev_id, table);
-    }
-  }
-  tl_tables[dev_id] = table;
-  return table->kernels.at(entry);
+      new std::unordered_map<int, std::shared_ptr<const Table>>();
+  thread_local std::unordered_map<int, std::shared_ptr<const Table>> tl_tables;
+  return kquant_hot_module_lookup(
+      device, src, "mlx_node_kquant_few_q4ku", kHotKQuantFewEntries, entry,
+      *mu, *dev_tables, tl_tables, *hot_set, hash);
+}
+
+CUfunction kquant_q4ku_few_hot_kernel(cu::Device& device, std::string_view entry) {
+  static const std::string_view src(
+      kquant_few_source, sizeof(kquant_few_source) - 1);
+  static const auto* hot_set = []() {
+    auto* s = new std::unordered_set<std::string_view>();
+    s->reserve(std::size(kHotKQuantQ4kuFewEntries));
+    for (const char* name : kHotKQuantQ4kuFewEntries) s->emplace(name);
+    return s;
+  }();
+  static const uint64_t hash =
+      kquant_hot_module_hash(src, kHotKQuantQ4kuFewEntries);
+  using Table = std::pair<
+      std::deque<std::string>,
+      std::unordered_map<std::string_view, CUfunction>>;
+  static auto* mu = new std::mutex();
+  static auto* dev_tables =
+      new std::unordered_map<int, std::shared_ptr<const Table>>();
+  thread_local std::unordered_map<int, std::shared_ptr<const Table>> tl_tables;
+  return kquant_hot_module_lookup(
+      device, src, "mlx_node_kquant_q4ku_few_hot", kHotKQuantQ4kuFewEntries,
+      entry, *mu, *dev_tables, tl_tables, *hot_set, hash);
 }
 
 CUfunction kquant_prefill_hot_kernel(cu::Device& device, std::string_view entry) {
+  static const std::string_view src(
+      kquant_prefill_source, sizeof(kquant_prefill_source) - 1);
   static const auto* hot_set = []() {
     auto* s = new std::unordered_set<std::string_view>();
     s->reserve(std::size(kHotKQuantPrefillEntries));
-    for (const char* name : kHotKQuantPrefillEntries) {
-      s->emplace(name);
-    }
+    for (const char* name : kHotKQuantPrefillEntries) s->emplace(name);
     return s;
   }();
-  if (hot_set->find(entry) == hot_set->end()) {
-    return cu::jit_kernel(device, kquant_prefill_source, entry);
-  }
-
-  struct DeviceKernelTable {
-    std::deque<std::string> entry_storage;
-    std::unordered_map<std::string_view, CUfunction> kernels;
-  };
-  const int dev_id = device.cuda_device();
-  thread_local std::unordered_map<int, std::shared_ptr<const DeviceKernelTable>>
-      tl_tables;
-  if (auto it = tl_tables.find(dev_id); it != tl_tables.end()) {
-    if (auto kit = it->second->kernels.find(entry);
-        kit != it->second->kernels.end()) {
-      return kit->second;
-    }
-  }
-
+  static const uint64_t hash =
+      kquant_hot_module_hash(src, kHotKQuantPrefillEntries);
+  using Table = std::pair<
+      std::deque<std::string>,
+      std::unordered_map<std::string_view, CUfunction>>;
   static auto* mu = new std::mutex();
   static auto* dev_tables =
-      new std::unordered_map<int, std::shared_ptr<const DeviceKernelTable>>();
-  std::shared_ptr<const DeviceKernelTable> table;
-  {
-    std::lock_guard<std::mutex> lk(*mu);
-    if (auto it = dev_tables->find(dev_id); it != dev_tables->end()) {
-      table = it->second;
-    } else {
-      const std::string_view src(
-          kquant_prefill_source, sizeof(kquant_prefill_source) - 1);
-      static const uint64_t module_hash = [&]() {
-        uint64_t h = cu::fnv1a_64(src);
-        for (const char* name : kHotKQuantPrefillEntries) {
-          h ^= cu::fnv1a_64(name) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-        }
-        return h;
-      }();
-      const bool use_disk_cache = kquant_disk_cache_enabled();
-      const std::string module_name = use_disk_cache
-          ? ("mlx_node_kquant_prefill_q4ku_" + std::to_string(module_hash) + "_" +
-             cu::jit_cache_signature(device))
-          : ("mlx_node_kquant_prefill_q4ku_" + std::to_string(module_hash) + "_" +
-             std::to_string(device.compute_capability_major()) + "_" +
-             std::to_string(device.compute_capability_minor()));
-      auto& module = cu::get_jit_module(
-          device,
-          module_name,
-          [&] {
-            std::vector<std::string> names;
-            names.reserve(std::size(kHotKQuantPrefillEntries));
-            for (const char* name : kHotKQuantPrefillEntries) {
-              names.emplace_back(name);
-            }
-            return std::make_tuple(false, std::string(src), std::move(names));
-          },
-          /*use_disk_cache=*/use_disk_cache);
-      auto built = std::make_shared<DeviceKernelTable>();
-      built->kernels.reserve(std::size(kHotKQuantPrefillEntries));
-      for (const char* name : kHotKQuantPrefillEntries) {
-        CUfunction fn = module.get_kernel(name);
-        built->entry_storage.emplace_back(name);
-        built->kernels.emplace(
-            std::string_view(built->entry_storage.back()), fn);
-      }
-      table = std::move(built);
-      dev_tables->emplace(dev_id, table);
-    }
-  }
-  tl_tables[dev_id] = table;
-  return table->kernels.at(entry);
+      new std::unordered_map<int, std::shared_ptr<const Table>>();
+  thread_local std::unordered_map<int, std::shared_ptr<const Table>> tl_tables;
+  return kquant_hot_module_lookup(
+      device, src, "mlx_node_kquant_prefill_q4ku", kHotKQuantPrefillEntries,
+      entry, *mu, *dev_tables, tl_tables, *hot_set, hash);
+}
+
+CUfunction kquant_q4ku_prefill_hot_kernel(
+    cu::Device& device, std::string_view entry) {
+  static const std::string_view src(
+      kquant_prefill_source, sizeof(kquant_prefill_source) - 1);
+  static const auto* hot_set = []() {
+    auto* s = new std::unordered_set<std::string_view>();
+    s->reserve(std::size(kHotKQuantQ4kuPrefillEntries));
+    for (const char* name : kHotKQuantQ4kuPrefillEntries) s->emplace(name);
+    return s;
+  }();
+  static const uint64_t hash =
+      kquant_hot_module_hash(src, kHotKQuantQ4kuPrefillEntries);
+  using Table = std::pair<
+      std::deque<std::string>,
+      std::unordered_map<std::string_view, CUfunction>>;
+  static auto* mu = new std::mutex();
+  static auto* dev_tables =
+      new std::unordered_map<int, std::shared_ptr<const Table>>();
+  thread_local std::unordered_map<int, std::shared_ptr<const Table>> tl_tables;
+  return kquant_hot_module_lookup(
+      device, src, "mlx_node_kquant_q4ku_prefill_hot",
+      kHotKQuantQ4kuPrefillEntries, entry, *mu, *dev_tables, tl_tables,
+      *hot_set, hash);
 }
 
 void precompile_kquant_few_hot_module(cu::Device& device) {
+  if (device.compute_capability_major() < 8) return;
   (void)kquant_few_hot_kernel(device, kHotKQuantFewEntries[0]);
 }
 
+void precompile_kquant_q4ku_few_hot_module(cu::Device& device) {
+  if (device.compute_capability_major() < 8) return;
+  (void)kquant_q4ku_few_hot_kernel(device, kHotKQuantQ4kuFewEntries[0]);
+}
+
 void precompile_kquant_prefill_hot_module(cu::Device& device) {
+  if (device.compute_capability_major() < 8) return;
   (void)kquant_prefill_hot_kernel(device, kHotKQuantPrefillEntries[0]);
+}
+
+void precompile_kquant_q4ku_prefill_hot_module(cu::Device& device) {
+  if (device.compute_capability_major() < 8) return;
+  (void)kquant_q4ku_prefill_hot_kernel(device, kHotKQuantQ4kuPrefillEntries[0]);
+}
+
+int kquant_sm_count(int cuda_dev) {
+  static std::mutex mu;
+  static std::unordered_map<int, int> cache;
+  std::lock_guard<std::mutex> lk(mu);
+  if (auto it = cache.find(cuda_dev); it != cache.end()) {
+    return it->second;
+  }
+  int val = 0;
+  if (cuDeviceGetAttribute(
+          &val, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, cuda_dev) !=
+          CUDA_SUCCESS ||
+      val <= 0) {
+    val = 1;
+  }
+  cache.emplace(cuda_dev, val);
+  return val;
+}
+
+int kquant_max_optin_smem(int cuda_dev) {
+  static std::mutex mu;
+  static std::unordered_map<int, int> cache;
+  std::lock_guard<std::mutex> lk(mu);
+  if (auto it = cache.find(cuda_dev); it != cache.end()) {
+    return it->second;
+  }
+  int val = 0;
+  if (cuDeviceGetAttribute(
+          &val, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+          cuda_dev) != CUDA_SUCCESS ||
+      val < 0) {
+    val = 0;
+  }
+  cache.emplace(cuda_dev, val);
+  return val;
+}
+
+bool kquant_configure_kernel(
+    CUfunction fn, int dyn_smem_bytes, int carveout_pct) {
+  static std::mutex mu;
+  static std::unordered_map<CUfunction, std::pair<int, int>> configured;
+  std::lock_guard<std::mutex> lk(mu);
+  if (auto it = configured.find(fn);
+      it != configured.end() && it->second.first >= dyn_smem_bytes &&
+      it->second.second == carveout_pct) {
+    return true;
+  }
+  if (dyn_smem_bytes > 0) {
+    if (cuFuncSetAttribute(
+            fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            dyn_smem_bytes) != CUDA_SUCCESS) {
+      return false;
+    }
+  }
+  if (carveout_pct >= 0) {
+    cuFuncSetAttribute(
+        fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, carveout_pct);
+  }
+  configured[fn] = {dyn_smem_bytes, carveout_pct};
+  return true;
+}
+
+int kquant_max_active_ctas_per_sm(CUfunction fn, int block_size) {
+  static std::mutex mu;
+  static std::unordered_map<CUfunction, int> cache;
+  std::lock_guard<std::mutex> lk(mu);
+  if (auto it = cache.find(fn); it != cache.end()) {
+    return it->second;
+  }
+  int ctas = 0;
+  if (cuOccupancyMaxActiveBlocksPerMultiprocessor(
+          &ctas, fn, block_size, 0) != CUDA_SUCCESS ||
+      ctas <= 0) {
+    ctas = 2;
+  }
+  cache.emplace(fn, ctas);
+  return ctas;
 }
 
 struct ShapeInfo {
@@ -852,6 +959,54 @@ void launch_kquant_few_quantize(
       quantize, dim3((q_groups + 15) / 16), dim3(128), {}, 0, qargs.args());
 }
 
+void launch_kquant_few_q4ku_segmajor_quantize(
+    cu::CommandEncoder& encoder,
+    const array& x,
+    const array& act,
+    int M,
+    int M_pad,
+    int K) {
+  const int units = K / 256;
+  const int total_groups = units * M_pad;
+  encoder.set_input_array(x);
+  encoder.set_output_array(act);
+  CUfunction quantize = kquant_q4ku_few_hot_kernel(
+      encoder.device(), "mlx_node_kquant_quantize_few_q4ku_segmajor");
+  cu::KernelArgs qargs;
+  qargs.append(x);
+  qargs.append(act);
+  qargs.append<int32_t>(M);
+  qargs.append<int32_t>(M_pad);
+  qargs.append<int32_t>(K);
+  encoder.add_kernel_node_raw(
+      quantize, dim3(static_cast<uint32_t>((total_groups + 7) / 8)), dim3(256),
+      {}, 0, qargs.args());
+}
+
+void launch_kquant_q4ku_xsum_bf16(
+    cu::CommandEncoder& encoder,
+    const array& x,
+    const array& xsum_buf,
+    int M,
+    int M_pad,
+    int K) {
+  const int units = K / 256;
+  const int total_groups = units * M_pad;
+  encoder.set_input_array(x);
+  encoder.set_output_array(xsum_buf);
+  CUfunction fn = kquant_q4ku_few_hot_kernel(
+      encoder.device(), "mlx_node_kquant_q4ku_xsum_bf16");
+  cu::KernelArgs args;
+  args.append(x);
+  args.append(xsum_buf);
+  args.append<int32_t>(M);
+  args.append<int32_t>(M_pad);
+  args.append<int32_t>(K);
+  encoder.add_kernel_node_raw(
+      fn, dim3(static_cast<uint32_t>((total_groups + 7) / 8)), dim3(256),
+      {}, 0, args.args());
+}
+
 void launch_kquant_q4k_t64_gemv(
     cu::CommandEncoder& encoder,
     const array& x,
@@ -936,6 +1091,44 @@ public:
 
     const int num_halves = (M + 7) / 8;
     const int units = K / 256;
+
+    // Cand D-2a: Segment-major W4A8 INT8-TC for uniform Q4_K (`q4ku@t64`) at M = 9..32
+    // (0 B spills, 2-3 CTAs/SM with carveout=50, K=256 INT32 accum, 0% warp tail idle).
+    if (M >= 9 && mode_ == 0 && tiled_ && is_uniform_ &&
+        encoder.device().compute_capability_major() >= 8 &&
+        (K % 512) == 0 && (N % 16) == 0) {
+      static constexpr const char* kD2aGemmEntries[3] = {
+          "mlx_node_kquant_q4ku_int8_b16_gemm<2>",
+          "mlx_node_kquant_q4ku_int8_b16_gemm<3>",
+          "mlx_node_kquant_q4ku_int8_b16_gemm<4>",
+      };
+      const int M_pad = num_halves * 8;
+      const size_t need_act =
+          static_cast<size_t>(units) * static_cast<size_t>(M_pad) * 264u;
+      array act = acquire_kquant_few_act(encoder, stream(), need_act);
+      launch_kquant_few_q4ku_segmajor_quantize(encoder, x, act, M, M_pad, K);
+      CUfunction matmul = kquant_q4ku_few_hot_kernel(
+          encoder.device(), kD2aGemmEntries[num_halves - 2]);
+      kquant_configure_kernel(matmul, 0, 50);
+      encoder.set_input_array(w);
+      encoder.set_input_array(biases);
+      encoder.set_input_array(act);
+      encoder.set_output_array(out);
+      encoder.set_output_array(act);
+      cu::KernelArgs args;
+      args.append(w);
+      args.append(biases);
+      args.append(act);
+      args.append(out);
+      args.append<int32_t>(M);
+      args.append<int32_t>(N);
+      args.append<int32_t>(K);
+      encoder.add_kernel_node_raw(
+          matmul, dim3(static_cast<uint32_t>(N / 16)), dim3(32, 8), {}, 0,
+          args.args());
+      return;
+    }
+
     const size_t need_act =
         static_cast<size_t>(num_halves) * static_cast<size_t>(units) * 2560u;
     array act = acquire_kquant_few_act(encoder, stream(), need_act);
@@ -1049,15 +1242,14 @@ class KQuantMatmulQ4KF32Cuda final : public UnaryPrimitive {
 
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
 
-    encoder.set_input_array(w);
-    if (!is_uniform_) {
-      encoder.set_input_array(scales);
-    }
-    encoder.set_input_array(biases);
-    encoder.set_input_array(x);
-    encoder.set_output_array(out);
-
     if (M <= 4) {
+      encoder.set_input_array(w);
+      if (!is_uniform_) {
+        encoder.set_input_array(scales);
+      }
+      encoder.set_input_array(biases);
+      encoder.set_input_array(x);
+      encoder.set_output_array(out);
       static constexpr const char* kGemvF32Entries[4][2] = {
           {"mlx_node_kquant_q4k_t64_f32_gemv<1,false>",
            "mlx_node_kquant_q4k_t64_f32_gemv<1,true>"},
@@ -1081,7 +1273,51 @@ class KQuantMatmulQ4KF32Cuda final : public UnaryPrimitive {
       encoder.add_kernel_node_raw(
           kernel, dim3(static_cast<uint32_t>(N / 32), 1, 1),
           dim3(32, 4, 1), {}, 0, args.args());
+    } else if (
+        is_uniform_ && encoder.device().compute_capability_major() >= 8 &&
+        (K % 512) == 0 && (N % 16) == 0) {
+      // Cand D-1a: Exact W4A16 direct-BF16 LM head with pre-summed xsum (carveout=50).
+      static constexpr const char* kD1aLmF32Entries[4] = {
+          "mlx_node_kquant_q4ku_bf16_b16_lm_f32<1>",
+          "mlx_node_kquant_q4ku_bf16_b16_lm_f32<2>",
+          "mlx_node_kquant_q4ku_bf16_b16_lm_f32<3>",
+          "mlx_node_kquant_q4ku_bf16_b16_lm_f32<4>",
+      };
+      const int m_tiles = (M + 7) / 8;
+      const int M_pad = m_tiles * 8;
+      const size_t need_xsum =
+          static_cast<size_t>(K / 256) * static_cast<size_t>(M_pad) * sizeof(float);
+      array xsum_buf = acquire_kquant_few_act(encoder, stream(), need_xsum);
+      launch_kquant_q4ku_xsum_bf16(encoder, x, xsum_buf, M, M_pad, K);
+      CUfunction kernel = kquant_q4ku_few_hot_kernel(
+          encoder.device(), kD1aLmF32Entries[m_tiles - 1]);
+      kquant_configure_kernel(kernel, 0, 50);
+      encoder.set_input_array(w);
+      encoder.set_input_array(biases);
+      encoder.set_input_array(x);
+      encoder.set_input_array(xsum_buf);
+      encoder.set_output_array(out);
+      encoder.set_output_array(xsum_buf);
+      cu::KernelArgs args;
+      args.append(w);
+      args.append(biases);
+      args.append(x);
+      args.append(xsum_buf);
+      args.append(out);
+      args.append<int32_t>(M);
+      args.append<int32_t>(N);
+      args.append<int32_t>(K);
+      encoder.add_kernel_node_raw(
+          kernel, dim3(static_cast<uint32_t>(N / 16), 1, 1),
+          dim3(32, 8, 1), {}, 0, args.args());
     } else {
+      encoder.set_input_array(w);
+      if (!is_uniform_) {
+        encoder.set_input_array(scales);
+      }
+      encoder.set_input_array(biases);
+      encoder.set_input_array(x);
+      encoder.set_output_array(out);
       static constexpr const char* kMmaF32Entries[4][2] = {
           {"mlx_node_kquant_q4k_t64_f32_mma<1,false>",
            "mlx_node_kquant_q4k_t64_f32_mma<1,true>"},
@@ -1170,27 +1406,11 @@ class KQuantMatmulQ4KArgmaxCuda final : public UnaryPrimitive {
 
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
 
-    const int num_ctas = (M <= 4)
-        ? std::min(V / 32, 256)
-        : std::min(V / 16, 256);
-    const size_t need_elems =
-        static_cast<size_t>(M) * static_cast<size_t>(num_ctas);
-    std::optional<array> partial_keys_ref;
-    std::optional<array> partial_idxs_ref;
-    acquire_kquant_argmax_workspace(
-        encoder, stream(), need_elems, partial_keys_ref, partial_idxs_ref);
-    const array& partial_keys = *partial_keys_ref;
-    const array& partial_idxs = *partial_idxs_ref;
-
-    encoder.set_input_array(w);
-    if (!is_uniform_) {
-      encoder.set_input_array(scales);
-    }
-    encoder.set_input_array(biases);
-    encoder.set_input_array(x);
-    encoder.set_output_array(partial_keys);
-    encoder.set_output_array(partial_idxs);
-
+    const bool use_d1a = (M >= 5 && is_uniform_ &&
+                          encoder.device().compute_capability_major() >= 8 &&
+                          (K % 512) == 0 && (V % 16) == 0);
+    const int m_tiles = (M + 7) / 8;
+    CUfunction stage1 = nullptr;
     if (M <= 4) {
       static constexpr const char* kGemvArgmaxEntries[4][2] = {
           {"mlx_node_kquant_q4k_t64_argmax_gemv_stage1<1,false>",
@@ -1202,9 +1422,62 @@ class KQuantMatmulQ4KArgmaxCuda final : public UnaryPrimitive {
           {"mlx_node_kquant_q4k_t64_argmax_gemv_stage1<4,false>",
            "mlx_node_kquant_q4k_t64_argmax_gemv_stage1<4,true>"},
       };
-      auto stage1 = kquant_few_hot_kernel(
+      stage1 = kquant_few_hot_kernel(
           encoder.device(),
           kGemvArgmaxEntries[M - 1][is_uniform_ ? 1 : 0]);
+    } else if (use_d1a) {
+      static constexpr const char* kD1aArgmaxEntries[4] = {
+          "mlx_node_kquant_q4ku_bf16_b16_lm_argmax<1>",
+          "mlx_node_kquant_q4ku_bf16_b16_lm_argmax<2>",
+          "mlx_node_kquant_q4ku_bf16_b16_lm_argmax<3>",
+          "mlx_node_kquant_q4ku_bf16_b16_lm_argmax<4>",
+      };
+      stage1 = kquant_q4ku_few_hot_kernel(
+          encoder.device(), kD1aArgmaxEntries[m_tiles - 1]);
+      kquant_configure_kernel(stage1, 0, 50);
+    } else {
+      static constexpr const char* kMmaArgmaxEntries[4][2] = {
+          {"mlx_node_kquant_q4k_t64_argmax_mma_stage1<1,false>",
+           "mlx_node_kquant_q4k_t64_argmax_mma_stage1<1,true>"},
+          {"mlx_node_kquant_q4k_t64_argmax_mma_stage1<2,false>",
+           "mlx_node_kquant_q4k_t64_argmax_mma_stage1<2,true>"},
+          {"mlx_node_kquant_q4k_t64_argmax_mma_stage1<3,false>",
+           "mlx_node_kquant_q4k_t64_argmax_mma_stage1<3,true>"},
+          {"mlx_node_kquant_q4k_t64_argmax_mma_stage1<4,false>",
+           "mlx_node_kquant_q4k_t64_argmax_mma_stage1<4,true>"},
+      };
+      stage1 = kquant_few_hot_kernel(
+          encoder.device(),
+          kMmaArgmaxEntries[m_tiles - 1][is_uniform_ ? 1 : 0]);
+    }
+
+    // SM-aligned persistent CTA grid (eliminates 256/48 = 5.33 wave tail on 48-SM GPUs).
+    const int sm_count = kquant_sm_count(encoder.device().cuda_device());
+    const int max_tiles = (M <= 4) ? (V / 32) : (V / 16);
+    const int ctas_per_sm = (M <= 4)
+        ? 4
+        : kquant_max_active_ctas_per_sm(stage1, use_d1a ? 256 : 128);
+    const int max_mult = std::max(1, 256 / std::max(1, sm_count));
+    const int num_ctas = std::max(
+        1, std::min(max_tiles, sm_count * std::min(ctas_per_sm, max_mult)));
+    const size_t need_elems =
+        static_cast<size_t>(M) * static_cast<size_t>(num_ctas);
+    std::optional<array> partial_keys_ref;
+    std::optional<array> partial_idxs_ref;
+    acquire_kquant_argmax_workspace(
+        encoder, stream(), need_elems, partial_keys_ref, partial_idxs_ref);
+    const array& partial_keys = *partial_keys_ref;
+    const array& partial_idxs = *partial_idxs_ref;
+
+    if (M <= 4) {
+      encoder.set_input_array(w);
+      if (!is_uniform_) {
+        encoder.set_input_array(scales);
+      }
+      encoder.set_input_array(biases);
+      encoder.set_input_array(x);
+      encoder.set_output_array(partial_keys);
+      encoder.set_output_array(partial_idxs);
       cu::KernelArgs s1args;
       s1args.append(w);
       s1args.append(scales);
@@ -1218,21 +1491,42 @@ class KQuantMatmulQ4KArgmaxCuda final : public UnaryPrimitive {
       encoder.add_kernel_node_raw(
           stage1, dim3(static_cast<uint32_t>(num_ctas), 1, 1),
           dim3(32, 4, 1), {}, 0, s1args.args());
+    } else if (use_d1a) {
+      const int M_pad = m_tiles * 8;
+      const size_t need_xsum =
+          static_cast<size_t>(K / 256) * static_cast<size_t>(M_pad) * sizeof(float);
+      array xsum_buf = acquire_kquant_few_act(encoder, stream(), need_xsum);
+      launch_kquant_q4ku_xsum_bf16(encoder, x, xsum_buf, M, M_pad, K);
+      encoder.set_input_array(w);
+      encoder.set_input_array(biases);
+      encoder.set_input_array(x);
+      encoder.set_input_array(xsum_buf);
+      encoder.set_output_array(partial_keys);
+      encoder.set_output_array(partial_idxs);
+      encoder.set_output_array(xsum_buf);
+      cu::KernelArgs s1args;
+      s1args.append(w);
+      s1args.append(biases);
+      s1args.append(x);
+      s1args.append(xsum_buf);
+      s1args.append(partial_keys);
+      s1args.append(partial_idxs);
+      s1args.append<int32_t>(M);
+      s1args.append<int32_t>(V);
+      s1args.append<int32_t>(K);
+      s1args.append<float>(softcap_);
+      encoder.add_kernel_node_raw(
+          stage1, dim3(static_cast<uint32_t>(num_ctas), 1, 1),
+          dim3(32, 8, 1), {}, 0, s1args.args());
     } else {
-      static constexpr const char* kMmaArgmaxEntries[4][2] = {
-          {"mlx_node_kquant_q4k_t64_argmax_mma_stage1<1,false>",
-           "mlx_node_kquant_q4k_t64_argmax_mma_stage1<1,true>"},
-          {"mlx_node_kquant_q4k_t64_argmax_mma_stage1<2,false>",
-           "mlx_node_kquant_q4k_t64_argmax_mma_stage1<2,true>"},
-          {"mlx_node_kquant_q4k_t64_argmax_mma_stage1<3,false>",
-           "mlx_node_kquant_q4k_t64_argmax_mma_stage1<3,true>"},
-          {"mlx_node_kquant_q4k_t64_argmax_mma_stage1<4,false>",
-           "mlx_node_kquant_q4k_t64_argmax_mma_stage1<4,true>"},
-      };
-      const int m_tiles = (M + 7) / 8;
-      auto stage1 = kquant_few_hot_kernel(
-          encoder.device(),
-          kMmaArgmaxEntries[m_tiles - 1][is_uniform_ ? 1 : 0]);
+      encoder.set_input_array(w);
+      if (!is_uniform_) {
+        encoder.set_input_array(scales);
+      }
+      encoder.set_input_array(biases);
+      encoder.set_input_array(x);
+      encoder.set_output_array(partial_keys);
+      encoder.set_output_array(partial_idxs);
       cu::KernelArgs s1args;
       s1args.append(w);
       s1args.append(scales);
@@ -1427,17 +1721,21 @@ struct KQuantPrefillWorkspace {
   size_t cap_xq = 0;
   size_t cap_scales = 0;
   size_t cap_qsums = 0;
+  size_t cap_meta = 0;
   std::optional<array> xq;
   std::optional<array> x_scales;
   std::optional<array> x_qsums;
+  std::optional<array> x_meta;
 
   void reset_locked() {
     xq.reset();
     x_scales.reset();
     x_qsums.reset();
+    x_meta.reset();
     cap_xq = 0;
     cap_scales = 0;
     cap_qsums = 0;
+    cap_meta = 0;
   }
 
   static size_t bucket_size(
@@ -1448,6 +1746,41 @@ struct KQuantPrefillWorkspace {
     if (need <= b3) return b3;
     const size_t rounded = ((need + step - 1) / step) * step;
     return (rounded < need || rounded > kMaxInt32Size) ? kMaxInt32Size : rounded;
+  }
+
+  void ensure_q4ku_locked(
+      size_t need_xq, size_t need_meta_f32, cu::CommandEncoder& encoder) {
+    const bool grow_xq = (!xq || need_xq > cap_xq);
+    const bool grow_meta = (!x_meta || need_meta_f32 > cap_meta);
+    if (!grow_xq && !grow_meta) {
+      return;
+    }
+    size_t next_cap_xq = cap_xq;
+    size_t next_cap_meta = cap_meta;
+    std::optional<array> next_xq;
+    std::optional<array> next_meta;
+    if (grow_xq) {
+      next_cap_xq = bucket_size(
+          need_xq, 4u << 20, 16u << 20, 48u << 20, 96u << 20, 16u << 20);
+      next_xq =
+          alloc_persistent({static_cast<int>(next_cap_xq)}, uint8, encoder);
+    }
+    if (grow_meta) {
+      next_cap_meta = bucket_size(
+          need_meta_f32, 131072, 524288, 1048576, 2097152, 524288);
+      next_meta = alloc_persistent(
+          {static_cast<int>(next_cap_meta)}, float32, encoder);
+    }
+    if (grow_xq) {
+      if (xq) encoder.add_temporary(std::move(*xq));
+      xq = std::move(next_xq);
+      cap_xq = next_cap_xq;
+    }
+    if (grow_meta) {
+      if (x_meta) encoder.add_temporary(std::move(*x_meta));
+      x_meta = std::move(next_meta);
+      cap_meta = next_cap_meta;
+    }
   }
 
   void ensure_locked(
@@ -1552,6 +1885,7 @@ KQuantPrefillWorkspace& get_kquant_prefill_workspace(int dev, int stream_idx) {
 enum class KQuantPrefillPath {
   Bf16,
   Bf16_64x64,
+  Int8Q4ku_128x64,
   Int8_256,
   Int8Fallback,
 };
@@ -1561,6 +1895,8 @@ inline bool is_bf16_path(KQuantPrefillPath path) {
       path == KQuantPrefillPath::Bf16_64x64;
 }
 
+static constexpr int kQ4kuPrefill128x64Smem = 41984;
+
 struct KQuantPrefillDispatch {
   KQuantPrefillPath path = KQuantPrefillPath::Int8Fallback;
   CUfunction fn = nullptr;
@@ -1568,66 +1904,6 @@ struct KQuantPrefillDispatch {
   int smem_bytes = 0;
   int split_k = 1;
 };
-
-int kquant_sm_count(int cuda_dev) {
-  static std::mutex mu;
-  static std::unordered_map<int, int> cache;
-  std::lock_guard<std::mutex> lk(mu);
-  if (auto it = cache.find(cuda_dev); it != cache.end()) {
-    return it->second;
-  }
-  int val = 0;
-  if (cuDeviceGetAttribute(
-          &val, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, cuda_dev) !=
-          CUDA_SUCCESS ||
-      val <= 0) {
-    val = 1;
-  }
-  cache.emplace(cuda_dev, val);
-  return val;
-}
-
-int kquant_max_optin_smem(int cuda_dev) {
-  static std::mutex mu;
-  static std::unordered_map<int, int> cache;
-  std::lock_guard<std::mutex> lk(mu);
-  if (auto it = cache.find(cuda_dev); it != cache.end()) {
-    return it->second;
-  }
-  int val = 0;
-  if (cuDeviceGetAttribute(
-          &val, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
-          cuda_dev) != CUDA_SUCCESS ||
-      val < 0) {
-    val = 0;
-  }
-  cache.emplace(cuda_dev, val);
-  return val;
-}
-
-bool kquant_configure_kernel(
-    CUfunction fn, int dyn_smem_bytes, int carveout_pct) {
-  static std::mutex mu;
-  static std::unordered_map<CUfunction, int> configured;
-  std::lock_guard<std::mutex> lk(mu);
-  if (auto it = configured.find(fn);
-      it != configured.end() && it->second >= dyn_smem_bytes) {
-    return true;
-  }
-  if (dyn_smem_bytes > 0) {
-    if (cuFuncSetAttribute(
-            fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-            dyn_smem_bytes) != CUDA_SUCCESS) {
-      return false;
-    }
-  }
-  if (carveout_pct >= 0) {
-    cuFuncSetAttribute(
-        fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, carveout_pct);
-  }
-  configured[fn] = dyn_smem_bytes;
-  return true;
-}
 
 int kquant_bf16_smem_bytes(int mode) {
   // Exact DynSmem size in mlx_node_kquant_prefill_t64_bf16<mode>:
@@ -1697,6 +1973,20 @@ KQuantPrefillDispatch resolve_kquant_prefill_dispatch(
   const int sm_major = encoder.device().compute_capability_major();
   if (sm_major >= 8 && mode >= 0 && mode <= 3) {
     const int cuda_dev = encoder.device().cuda_device();
+    const int max_optin = kquant_max_optin_smem(cuda_dev);
+    // Cand P-2: 128x64x64 INT8-TC for uniform Q4_K (`q4ku@t64`) at M >= 128
+    // (2 CTAs/SM, 41,984 B dyn SMEM, K=256 INT32 accum, 0 B spills).
+    if (uniform_q4k && M >= 128 && (K % 256) == 0 && (N % 64) == 0 &&
+        max_optin >= kQ4kuPrefill128x64Smem) {
+      CUfunction fn = kquant_q4ku_prefill_hot_kernel(
+          encoder.device(), "mlx_node_kquant_prefill_t64_q4ku_int8_128x64");
+      if (kquant_configure_kernel(fn, kQ4kuPrefill128x64Smem, 100)) {
+        return {
+            KQuantPrefillPath::Int8Q4ku_128x64, fn, nullptr,
+            kQ4kuPrefill128x64Smem, 1};
+      }
+    }
+
     const int sm_count = kquant_sm_count(cuda_dev);
     const int64_t ctas_128 =
         static_cast<int64_t>((M + 127) / 128) *
@@ -1725,6 +2015,7 @@ KQuantPrefillDispatch resolve_kquant_prefill_dispatch(
                  : "mlx_node_kquant_prefill_t64_bf16_64x64<0, false, true>")
           : kPrefillBf16_64x64Entries[mode][split_k > 1 ? 1 : 0];
       CUfunction fn = kquant_prefill_hot_kernel(encoder.device(), entry);
+      kquant_configure_kernel(fn, 0, 100);
       CUfunction reduce_fn = nullptr;
       if (split_k > 1) {
         reduce_fn = kquant_prefill_hot_kernel(
@@ -1733,7 +2024,6 @@ KQuantPrefillDispatch resolve_kquant_prefill_dispatch(
       return {KQuantPrefillPath::Bf16_64x64, fn, reduce_fn, 0, split_k};
     }
 
-    const int max_optin = kquant_max_optin_smem(cuda_dev);
     if (mode == 2 || M < 256) {
       const int smem = kquant_bf16_smem_bytes(mode);
       if (max_optin >= smem) {
@@ -1908,8 +2198,11 @@ public:
       if (need_xq64 > KQuantPrefillWorkspace::kMaxInt32Size) {
         throw std::invalid_argument("KQuantPrefill: workspace size exceeds int32");
       }
-      quantize_fn = kquant_prefill_hot_kernel(
-          encoder.device(), "mlx_node_kquant_quantize_prefill");
+      quantize_fn = (disp.path == KQuantPrefillPath::Int8Q4ku_128x64)
+          ? kquant_q4ku_prefill_hot_kernel(
+                encoder.device(), "mlx_node_kquant_quantize_prefill_q4ku")
+          : kquant_prefill_hot_kernel(
+                encoder.device(), "mlx_node_kquant_quantize_prefill");
     }
 
     array x = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
@@ -1931,8 +2224,72 @@ public:
 
     const int units = K / 256;
     const int64_t total_groups = static_cast<int64_t>(M_pad) * units;
-
     const size_t need_xq = static_cast<size_t>(need_xq64);
+
+    if (disp.path == KQuantPrefillPath::Int8Q4ku_128x64) {
+      const size_t need_meta_f32 =
+          static_cast<size_t>(units) * static_cast<size_t>(M_pad) * 2u;
+      auto& ws = get_kquant_prefill_workspace(
+          encoder.device().cuda_device(), stream().index);
+      uint64_t my_gen = 0;
+      std::optional<array> xq_ref, x_meta_ref;
+      {
+        std::lock_guard<std::mutex> lk(ws.mu);
+        ws.ensure_q4ku_locked(need_xq, need_meta_f32, encoder);
+        my_gen = ++ws.use_gen;
+        xq_ref = *ws.xq;
+        x_meta_ref = *ws.x_meta;
+      }
+      const array& xq = *xq_ref;
+      const array& x_meta = *x_meta_ref;
+      encoder.add_temporary(xq);
+      encoder.add_temporary(x_meta);
+      encoder.add_completed_handler([&ws, my_gen]() {
+        std::lock_guard<std::mutex> lk(ws.mu);
+        if (ws.use_gen == my_gen) {
+          ws.reset_locked();
+        }
+      });
+
+      encoder.set_input_array(x);
+      encoder.set_output_array(xq);
+      encoder.set_output_array(x_meta);
+      cu::KernelArgs qargs;
+      qargs.append(x);
+      qargs.append(xq);
+      qargs.append(x_meta);
+      qargs.append<int32_t>(M);
+      qargs.append<int32_t>(M_pad);
+      qargs.append<int32_t>(K);
+      const uint32_t q_grid = static_cast<uint32_t>((total_groups + 7) / 8);
+      encoder.add_kernel_node_raw(
+          quantize_fn, dim3(q_grid), dim3(256), {}, 0, qargs.args());
+
+      encoder.set_input_array(w);
+      encoder.set_input_array(biases);
+      encoder.set_input_array(xq);
+      encoder.set_input_array(x_meta);
+      encoder.set_output_array(out);
+      encoder.set_output_array(xq);
+      encoder.set_output_array(x_meta);
+      cu::KernelArgs args;
+      args.append(w);
+      args.append(biases);
+      args.append(xq);
+      args.append(x_meta);
+      args.append(out);
+      args.append<int32_t>(M);
+      args.append<int32_t>(M_pad);
+      args.append<int32_t>(N);
+      args.append<int32_t>(K);
+      const uint32_t num_tiles = static_cast<uint32_t>(
+          static_cast<int64_t>(M_pad / 128) * static_cast<int64_t>(N / 64));
+      encoder.add_kernel_node_raw(
+          disp.fn, dim3(num_tiles), dim3(256), {},
+          static_cast<uint32_t>(disp.smem_bytes), args.args());
+      return;
+    }
+
     const size_t need_scales =
         static_cast<size_t>(units) * static_cast<size_t>(M_pad);
     const size_t need_qsums = need_scales * 8;
@@ -2081,6 +2438,61 @@ public:
     const int num_halves = (M + 7) / 8;
     const int units = K / 256;
 
+    bool all_d2a = (M >= 9 &&
+                    encoder.device().compute_capability_major() >= 8 &&
+                    (K % 512) == 0);
+    if (all_d2a) {
+      for (size_t p = 0; p < count; ++p) {
+        const int N = inputs[1 + p * 3].shape(0);
+        if (!(modes_[p] == 0 && tiled_[p] && is_uniform_[p] && (N % 16) == 0)) {
+          all_d2a = false;
+          break;
+        }
+      }
+    }
+
+    if (all_d2a) {
+      static constexpr const char* kD2aGemmEntries[3] = {
+          "mlx_node_kquant_q4ku_int8_b16_gemm<2>",
+          "mlx_node_kquant_q4ku_int8_b16_gemm<3>",
+          "mlx_node_kquant_q4ku_int8_b16_gemm<4>",
+      };
+      const int M_pad = num_halves * 8;
+      const size_t need_act =
+          static_cast<size_t>(units) * static_cast<size_t>(M_pad) * 264u;
+      array act = acquire_kquant_few_act(encoder, stream(), need_act);
+      launch_kquant_few_q4ku_segmajor_quantize(encoder, x, act, M, M_pad, K);
+      CUfunction matmul = kquant_q4ku_few_hot_kernel(
+          encoder.device(), kD2aGemmEntries[num_halves - 2]);
+      kquant_configure_kernel(matmul, 0, 50);
+      for (size_t p = 0; p < count; ++p) {
+        array w = cu::ensure_row_contiguous_aligned<16>(
+            inputs[1 + p * 3], stream(), encoder);
+        array biases = cu::ensure_row_contiguous_aligned<8>(
+            inputs[3 + p * 3], stream(), encoder);
+        const int N = w.shape(0);
+        auto& out = outputs[p];
+        out.set_data(cu::malloc_async(out.nbytes(), encoder));
+        encoder.set_input_array(w);
+        encoder.set_input_array(biases);
+        encoder.set_input_array(act);
+        encoder.set_output_array(out);
+        encoder.set_output_array(act);
+        cu::KernelArgs args;
+        args.append(w);
+        args.append(biases);
+        args.append(act);
+        args.append(out);
+        args.append<int32_t>(M);
+        args.append<int32_t>(N);
+        args.append<int32_t>(K);
+        encoder.add_kernel_node_raw(
+            matmul, dim3(static_cast<uint32_t>(N / 16)), dim3(32, 8), {}, 0,
+            args.args());
+      }
+      return;
+    }
+
     bool any_needs_act = false;
     for (size_t p = 0; p < count; ++p) {
       const int N = inputs[1 + p * 3].shape(0);
@@ -2218,12 +2630,15 @@ public:
     auto& encoder = cu::get_command_encoder(stream());
     std::vector<KQuantPrefillDispatch> dispatches;
     dispatches.reserve(count);
-    bool any_int8 = false;
+    bool any_q4ku_p2 = false;
+    bool any_legacy_int8 = false;
     for (size_t p = 0; p < count; ++p) {
       const auto disp = resolve_kquant_prefill_dispatch(
           encoder, modes_[p], is_uniform_[p], M, proj_Ns[p], K);
-      if (!is_bf16_path(disp.path)) {
-        any_int8 = true;
+      if (disp.path == KQuantPrefillPath::Int8Q4ku_128x64) {
+        any_q4ku_p2 = true;
+      } else if (!is_bf16_path(disp.path)) {
+        any_legacy_int8 = true;
       }
       dispatches.push_back(disp);
     }
@@ -2231,43 +2646,59 @@ public:
     const int M_pad = ((M + 127) / 128) * 128;
     const uint64_t need_xq64 =
         static_cast<uint64_t>(M_pad) * static_cast<uint64_t>(K);
-    CUfunction quantize_fn = nullptr;
-    if (any_int8) {
+    CUfunction q4ku_quantize_fn = nullptr;
+    CUfunction legacy_quantize_fn = nullptr;
+    if (any_q4ku_p2 || any_legacy_int8) {
       if (need_xq64 > KQuantPrefillWorkspace::kMaxInt32Size) {
         throw std::invalid_argument(
             "KQuantPrefillMulti: workspace size exceeds int32");
       }
-      quantize_fn = kquant_prefill_hot_kernel(
-          encoder.device(), "mlx_node_kquant_quantize_prefill");
+      if (any_q4ku_p2) {
+        q4ku_quantize_fn = kquant_q4ku_prefill_hot_kernel(
+            encoder.device(), "mlx_node_kquant_quantize_prefill_q4ku");
+      }
+      if (any_legacy_int8) {
+        legacy_quantize_fn = kquant_prefill_hot_kernel(
+            encoder.device(), "mlx_node_kquant_quantize_prefill");
+      }
     }
 
     array x = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
-    std::optional<array> xq_ref, x_scales_ref, x_qsums_ref;
-    if (any_int8) {
+    std::optional<array> xq_ref, x_meta_ref, x_scales_ref, x_qsums_ref;
+    if (any_q4ku_p2 || any_legacy_int8) {
       const int units = K / 256;
       const int64_t total_groups = static_cast<int64_t>(M_pad) * units;
-
       const size_t need_xq = static_cast<size_t>(need_xq64);
       const size_t need_scales =
           static_cast<size_t>(units) * static_cast<size_t>(M_pad);
       const size_t need_qsums = need_scales * 8;
+      const size_t need_meta_f32 = need_scales * 2;
       auto& ws = get_kquant_prefill_workspace(
           encoder.device().cuda_device(), stream().index);
       uint64_t my_gen = 0;
       {
         std::lock_guard<std::mutex> lk(ws.mu);
-        ws.ensure_locked(need_xq, need_scales, need_qsums, encoder);
+        if (any_q4ku_p2) {
+          ws.ensure_q4ku_locked(need_xq, need_meta_f32, encoder);
+        }
+        if (any_legacy_int8) {
+          ws.ensure_locked(need_xq, need_scales, need_qsums, encoder);
+        }
         my_gen = ++ws.use_gen;
         xq_ref = *ws.xq;
-        x_scales_ref = *ws.x_scales;
-        x_qsums_ref = *ws.x_qsums;
+        if (any_q4ku_p2) x_meta_ref = *ws.x_meta;
+        if (any_legacy_int8) {
+          x_scales_ref = *ws.x_scales;
+          x_qsums_ref = *ws.x_qsums;
+        }
       }
       const array& xq = *xq_ref;
-      const array& x_scales = *x_scales_ref;
-      const array& x_qsums = *x_qsums_ref;
       encoder.add_temporary(xq);
-      encoder.add_temporary(x_scales);
-      encoder.add_temporary(x_qsums);
+      if (any_q4ku_p2) encoder.add_temporary(*x_meta_ref);
+      if (any_legacy_int8) {
+        encoder.add_temporary(*x_scales_ref);
+        encoder.add_temporary(*x_qsums_ref);
+      }
       encoder.add_completed_handler([&ws, my_gen]() {
         std::lock_guard<std::mutex> lk(ws.mu);
         if (ws.use_gen == my_gen) {
@@ -2275,21 +2706,37 @@ public:
         }
       });
 
-      encoder.set_input_array(x);
-      encoder.set_output_array(xq);
-      encoder.set_output_array(x_scales);
-      encoder.set_output_array(x_qsums);
-      cu::KernelArgs qargs;
-      qargs.append(x);
-      qargs.append(xq);
-      qargs.append(x_scales);
-      qargs.append(x_qsums);
-      qargs.append<int32_t>(M);
-      qargs.append<int32_t>(M_pad);
-      qargs.append<int32_t>(K);
       const uint32_t q_grid = static_cast<uint32_t>((total_groups + 7) / 8);
-      encoder.add_kernel_node_raw(
-          quantize_fn, dim3(q_grid), dim3(256), {}, 0, qargs.args());
+      if (any_q4ku_p2) {
+        encoder.set_input_array(x);
+        encoder.set_output_array(xq);
+        encoder.set_output_array(*x_meta_ref);
+        cu::KernelArgs qargs;
+        qargs.append(x);
+        qargs.append(xq);
+        qargs.append(*x_meta_ref);
+        qargs.append<int32_t>(M);
+        qargs.append<int32_t>(M_pad);
+        qargs.append<int32_t>(K);
+        encoder.add_kernel_node_raw(
+            q4ku_quantize_fn, dim3(q_grid), dim3(256), {}, 0, qargs.args());
+      }
+      if (any_legacy_int8) {
+        encoder.set_input_array(x);
+        encoder.set_output_array(xq);
+        encoder.set_output_array(*x_scales_ref);
+        encoder.set_output_array(*x_qsums_ref);
+        cu::KernelArgs qargs;
+        qargs.append(x);
+        qargs.append(xq);
+        qargs.append(*x_scales_ref);
+        qargs.append(*x_qsums_ref);
+        qargs.append<int32_t>(M);
+        qargs.append<int32_t>(M_pad);
+        qargs.append<int32_t>(K);
+        encoder.add_kernel_node_raw(
+            legacy_quantize_fn, dim3(q_grid), dim3(256), {}, 0, qargs.args());
+      }
     }
 
     for (size_t p = 0; p < count; ++p) {
@@ -2312,6 +2759,31 @@ public:
       if (is_bf16_path(disp.path)) {
         launch_kquant_bf16_prefill(
             encoder, disp, x, w, scales, biases, out, M, N, K, is_u);
+      } else if (disp.path == KQuantPrefillPath::Int8Q4ku_128x64) {
+        const array& xq = *xq_ref;
+        const array& x_meta = *x_meta_ref;
+        encoder.set_input_array(w);
+        encoder.set_input_array(biases);
+        encoder.set_input_array(xq);
+        encoder.set_input_array(x_meta);
+        encoder.set_output_array(out);
+        encoder.set_output_array(xq);
+        encoder.set_output_array(x_meta);
+        cu::KernelArgs args;
+        args.append(w);
+        args.append(biases);
+        args.append(xq);
+        args.append(x_meta);
+        args.append(out);
+        args.append<int32_t>(M);
+        args.append<int32_t>(M_pad);
+        args.append<int32_t>(N);
+        args.append<int32_t>(K);
+        const uint32_t num_tiles = static_cast<uint32_t>(
+            static_cast<int64_t>(M_pad / 128) * static_cast<int64_t>(N / 64));
+        encoder.add_kernel_node_raw(
+            disp.fn, dim3(num_tiles), dim3(256), {},
+            static_cast<uint32_t>(disp.smem_bytes), args.args());
       } else {
         const array& xq = *xq_ref;
         const array& x_scales = *x_scales_ref;
@@ -2487,6 +2959,46 @@ class KQuantMatmulSwiGLUStackedCuda final : public UnaryPrimitive {
     }
 
     if (M <= 32) {
+      const int num_halves = (M + 7) / 8;
+      const int units = K / 256;
+
+      // Cand D-2a: Segment-major W4A8 INT8-TC SwiGLU for uniform Q4_K at M = 9..32
+      // (2 CTAs/SM with carveout=50, 0 B spills, fixes 1 CTA/SM collapse at M=32).
+      if (M >= 9 && is_uniform_ &&
+          encoder.device().compute_capability_major() >= 8 &&
+          (K % 256) == 0 && (I % 16) == 0) {
+        static constexpr const char* kD2aSwiGLUEntries[3] = {
+            "mlx_node_kquant_q4ku_int8_b16_swiglu<2>",
+            "mlx_node_kquant_q4ku_int8_b16_swiglu<3>",
+            "mlx_node_kquant_q4ku_int8_b16_swiglu<4>",
+        };
+        const int M_pad = num_halves * 8;
+        const size_t need_act =
+            static_cast<size_t>(units) * static_cast<size_t>(M_pad) * 264u;
+        array act = acquire_kquant_few_act(encoder, stream(), need_act);
+        launch_kquant_few_q4ku_segmajor_quantize(encoder, x, act, M, M_pad, K);
+        CUfunction matmul = kquant_q4ku_few_hot_kernel(
+            encoder.device(), kD2aSwiGLUEntries[num_halves - 2]);
+        kquant_configure_kernel(matmul, 0, 50);
+        encoder.set_input_array(w);
+        encoder.set_input_array(biases);
+        encoder.set_input_array(act);
+        encoder.set_output_array(out);
+        encoder.set_output_array(act);
+        cu::KernelArgs args;
+        args.append(w);
+        args.append(biases);
+        args.append(act);
+        args.append(out);
+        args.append<int32_t>(M);
+        args.append<int32_t>(I);
+        args.append<int32_t>(K);
+        encoder.add_kernel_node_raw(
+            matmul, dim3(static_cast<uint32_t>(I / 16)), dim3(32, 8), {}, 0,
+            args.args());
+        return;
+      }
+
       static constexpr const char* kFewSwiGLUEntries[2][4][2] = {
           {{"mlx_node_kquant_matmul_few_swiglu<4,1,false>",
             "mlx_node_kquant_matmul_few_swiglu<4,1,true>"},
@@ -2505,8 +3017,6 @@ class KQuantMatmulSwiGLUStackedCuda final : public UnaryPrimitive {
            {"mlx_node_kquant_matmul_few_swiglu<8,4,false>",
             "mlx_node_kquant_matmul_few_swiglu<8,4,true>"}},
       };
-      const int num_halves = (M + 7) / 8;
-      const int units = K / 256;
       const size_t need_act =
           static_cast<size_t>(num_halves) * static_cast<size_t>(units) * 2560u;
       array act = acquire_kquant_few_act(encoder, stream(), need_act);
@@ -2545,6 +3055,89 @@ class KQuantMatmulSwiGLUStackedCuda final : public UnaryPrimitive {
 
     const int cuda_dev = encoder.device().cuda_device();
     const int max_optin = kquant_max_optin_smem(cuda_dev);
+    // Cand P-2: 128x32(I)x64 INT8-TC SwiGLU for uniform Q4_K (`q4ku@t64`) at M >= 128
+    // (2 CTAs/SM, 41,984 B dyn SMEM, K=256 INT32 accum, 0 B spills).
+    if (M >= 128 && is_uniform_ &&
+        encoder.device().compute_capability_major() >= 8 &&
+        (K % 256) == 0 && (I % 32) == 0) {
+      const int M_pad = ((M + 127) / 128) * 128;
+      const uint64_t need_xq64 =
+          static_cast<uint64_t>(M_pad) * static_cast<uint64_t>(K);
+      if (need_xq64 <= KQuantPrefillWorkspace::kMaxInt32Size &&
+          max_optin >= kQ4kuPrefill128x64Smem) {
+        CUfunction fn = kquant_q4ku_prefill_hot_kernel(
+            encoder.device(),
+            "mlx_node_kquant_prefill_t64_q4ku_int8_128x32_swiglu");
+        if (kquant_configure_kernel(fn, kQ4kuPrefill128x64Smem, 100)) {
+          CUfunction quantize_fn = kquant_q4ku_prefill_hot_kernel(
+              encoder.device(), "mlx_node_kquant_quantize_prefill_q4ku");
+          const int units = K / 256;
+          const int64_t total_groups = static_cast<int64_t>(M_pad) * units;
+          const size_t need_xq = static_cast<size_t>(need_xq64);
+          const size_t need_meta_f32 =
+              static_cast<size_t>(units) * static_cast<size_t>(M_pad) * 2u;
+          auto& ws = get_kquant_prefill_workspace(cuda_dev, stream().index);
+          uint64_t my_gen = 0;
+          std::optional<array> xq_ref, x_meta_ref;
+          {
+            std::lock_guard<std::mutex> lk(ws.mu);
+            ws.ensure_q4ku_locked(need_xq, need_meta_f32, encoder);
+            my_gen = ++ws.use_gen;
+            xq_ref = *ws.xq;
+            x_meta_ref = *ws.x_meta;
+          }
+          const array& xq = *xq_ref;
+          const array& x_meta = *x_meta_ref;
+          encoder.add_temporary(xq);
+          encoder.add_temporary(x_meta);
+          encoder.add_completed_handler([&ws, my_gen]() {
+            std::lock_guard<std::mutex> lk(ws.mu);
+            if (ws.use_gen == my_gen) {
+              ws.reset_locked();
+            }
+          });
+
+          encoder.set_input_array(x);
+          encoder.set_output_array(xq);
+          encoder.set_output_array(x_meta);
+          cu::KernelArgs qargs;
+          qargs.append(x);
+          qargs.append(xq);
+          qargs.append(x_meta);
+          qargs.append<int32_t>(M);
+          qargs.append<int32_t>(M_pad);
+          qargs.append<int32_t>(K);
+          const uint32_t q_grid = static_cast<uint32_t>((total_groups + 7) / 8);
+          encoder.add_kernel_node_raw(
+              quantize_fn, dim3(q_grid), dim3(256), {}, 0, qargs.args());
+
+          encoder.set_input_array(w);
+          encoder.set_input_array(biases);
+          encoder.set_input_array(xq);
+          encoder.set_input_array(x_meta);
+          encoder.set_output_array(out);
+          encoder.set_output_array(xq);
+          encoder.set_output_array(x_meta);
+          cu::KernelArgs args;
+          args.append(w);
+          args.append(biases);
+          args.append(xq);
+          args.append(x_meta);
+          args.append(out);
+          args.append<int32_t>(M);
+          args.append<int32_t>(M_pad);
+          args.append<int32_t>(I);
+          args.append<int32_t>(K);
+          const uint32_t num_tiles = static_cast<uint32_t>(
+              static_cast<int64_t>(M_pad / 128) * static_cast<int64_t>(I / 32));
+          encoder.add_kernel_node_raw(
+              fn, dim3(num_tiles), dim3(256), {},
+              static_cast<uint32_t>(kQ4kuPrefill128x64Smem), args.args());
+          return;
+        }
+      }
+    }
+
     if (M >= 256) {
       const int M_pad = ((M + 127) / 128) * 128;
       const uint64_t need_xq64 =
@@ -3262,7 +3855,48 @@ extern "C" bool mlx_kquant_matmul_swiglu_stacked_cuda(
   }
 }
 
-extern "C" void mlx_muse_glimmer_cuda_precompile() {
+namespace {
+
+void precompile_dflash2_aux_modules(mlx::core::cu::Device& d) {
+  using namespace mlx::core;
+  static const char dflash2_conv_src[] =
+#include "cuda/dflash2_conv.cu.inc"
+      ;
+  static const char dflash2_topk16_src[] =
+#include "cuda/dflash2_topk16.cu.inc"
+      ;
+  static const char dflash2_selector_edges_src[] =
+#include "cuda/dflash2_selector_edges.cu.inc"
+      ;
+  static const char dflash2_greedy_path_src[] =
+#include "cuda/dflash2_greedy_path.cu.inc"
+      ;
+  static const char kv_window_tail_src[] =
+#include "cuda/kv_window_tail.cu.inc"
+      ;
+  static const char kv_store_rows_src[] =
+#include "cuda/kv_store_rows.cu.inc"
+      ;
+  static const char draft_context_src[] =
+#include "cuda/draft_context.cu.inc"
+      ;
+  (void)cu::jit_kernel(d, dflash2_conv_src, "mlx_dflash2_conv_cuda_kernel<nv_bfloat16>");
+  (void)cu::jit_kernel(d, dflash2_topk16_src, "mlx_dflash2_topk16_slice<0>");
+  (void)cu::jit_kernel(d, dflash2_topk16_src, "mlx_dflash2_topk16_slice<1>");
+  (void)cu::jit_kernel(d, dflash2_topk16_src, "mlx_dflash2_topk16_merge");
+  (void)cu::jit_kernel(d, dflash2_topk16_src, "mlx_dflash2_topk16_cuda_kernel");
+  (void)cu::jit_kernel(d, dflash2_selector_edges_src, "mlx_dflash2_selector_edges_cuda_kernel");
+  (void)cu::jit_kernel(d, dflash2_greedy_path_src, "mlx_dflash2_greedy_path_cuda_kernel");
+  (void)cu::jit_kernel(d, kv_window_tail_src, "mlx_kv_window_tail_cuda_kernel");
+  (void)cu::jit_kernel(d, kv_window_tail_src, "mlx_kv_window_tail_batched_cuda_kernel");
+  (void)cu::jit_kernel(d, kv_store_rows_src, "mlx_node_kv_store_rows_cuda");
+  (void)cu::jit_kernel(d, kv_store_rows_src, "mlx_node_kv_store_rows_vec16_cuda");
+  (void)cu::jit_kernel(d, draft_context_src, "mlx_node_draft_context_store");
+  (void)cu::jit_kernel(d, draft_context_src, "mlx_node_draft_context_load");
+  (void)cu::jit_kernel(d, draft_context_src, "mlx_node_draft_context_copy");
+}
+
+void muse_glimmer_cuda_precompile_impl(bool include_kquant, bool include_nvfp4) {
   try {
     if (!mlx::core::cu::is_available() || mlx::core::gpu::device_count() <= 0 ||
         mlx::core::default_device() != mlx::core::Device::gpu) {
@@ -3275,16 +3909,31 @@ extern "C" void mlx_muse_glimmer_cuda_precompile() {
     dev.make_current();
 
     using PrecompileFn = void (*)(mlx::core::cu::Device&);
-    const PrecompileFn kWorkers[] = {
-        &mlx::core::kquant::precompile_kquant_few_hot_module,
-        &mlx::core::kquant::precompile_kquant_prefill_hot_module,
-        &mlx_node::muse_glimmer_cuda::precompile_paged_ops_module,
-        +[](mlx::core::cu::Device& d) {
-          mlx_node::muse_glimmer_cuda::precompile_inkling2_path_commit_module(d);
-          mlx_node::muse_glimmer_cuda::precompile_dflash2_select_tree_module(d);
-          mlx_node::muse_glimmer_cuda::precompile_fused_ops_module(d);
-        },
-    };
+    std::vector<PrecompileFn> workers;
+    workers.reserve(12);
+    if (include_kquant) {
+      workers.push_back(&mlx::core::kquant::precompile_kquant_few_hot_module);
+      workers.push_back(&mlx::core::kquant::precompile_kquant_q4ku_few_hot_module);
+      workers.push_back(&mlx::core::kquant::precompile_kquant_prefill_hot_module);
+      workers.push_back(&mlx::core::kquant::precompile_kquant_q4ku_prefill_hot_module);
+      workers.push_back(&mlx_node::muse_glimmer_cuda::precompile_gguf_repack_module);
+    }
+    if (include_nvfp4) {
+      workers.push_back(&mlx_node::muse_glimmer_cuda::precompile_hy4_nvfp4_few_module);
+      workers.push_back(&mlx_node::muse_glimmer_cuda::precompile_hy4_nvfp4_prefill_module);
+      if (dev.compute_capability_major() >= 12) {
+        workers.push_back(&mlx_node::muse_glimmer_cuda::precompile_hy4_nvfp4_fp4tc_module);
+      }
+    }
+    workers.push_back(&mlx_node::muse_glimmer_cuda::precompile_paged_ops_module);
+    workers.push_back(&precompile_dflash2_aux_modules);
+    workers.push_back(&mlx_node::muse_glimmer_cuda::precompile_dflash2_sdpa_tc_few_module);
+    workers.push_back(+[](mlx::core::cu::Device& d) {
+      mlx_node::muse_glimmer_cuda::precompile_inkling2_path_commit_module(d);
+      mlx_node::muse_glimmer_cuda::precompile_dflash2_select_tree_module(d);
+      mlx_node::muse_glimmer_cuda::precompile_fused_ops_module(d);
+      (void)mlx::core::dflash2_rows::cuda_launches_tree();
+    });
 
     struct ThreadJoiner {
       std::vector<std::thread> threads;
@@ -3298,8 +3947,8 @@ extern "C" void mlx_muse_glimmer_cuda_precompile() {
     };
 
     ThreadJoiner joiner;
-    joiner.threads.reserve(std::size(kWorkers));
-    for (PrecompileFn fn : kWorkers) {
+    joiner.threads.reserve(workers.size());
+    for (PrecompileFn fn : workers) {
       joiner.threads.emplace_back([&dev, fn]() {
         try {
           dev.make_current();
@@ -3318,6 +3967,20 @@ extern "C" void mlx_muse_glimmer_cuda_precompile() {
               << e.what() << std::endl;
   } catch (...) {
   }
+}
+
+}  // namespace
+
+extern "C" void mlx_muse_glimmer_cuda_precompile() {
+  muse_glimmer_cuda_precompile_impl(/*include_kquant=*/true, /*include_nvfp4=*/true);
+}
+
+extern "C" void mlx_muse_glimmer_cuda_precompile_nvfp4() {
+  muse_glimmer_cuda_precompile_impl(/*include_kquant=*/false, /*include_nvfp4=*/true);
+}
+
+extern "C" void mlx_muse_glimmer_cuda_precompile_kquant() {
+  muse_glimmer_cuda_precompile_impl(/*include_kquant=*/true, /*include_nvfp4=*/false);
 }
 
 #else
@@ -3369,4 +4032,6 @@ extern "C" bool mlx_kquant_matmul_swiglu_stacked_cuda(
 }
 
 extern "C" void mlx_muse_glimmer_cuda_precompile() {}
+extern "C" void mlx_muse_glimmer_cuda_precompile_nvfp4() {}
+extern "C" void mlx_muse_glimmer_cuda_precompile_kquant() {}
 #endif

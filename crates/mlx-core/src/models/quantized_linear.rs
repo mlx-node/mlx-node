@@ -22,7 +22,7 @@ fn is_cuda_kquant_multi_eligible(q: &QuantizedLinear, rows: i64) -> bool {
     let mode_ok = matches!(base, "q3k" | "q4k" | "q5k" | "q6k" | "iq4nl" | "iq4xs");
     mode_ok
         && q.bias.is_none()
-        && q.outer_scale.is_none()
+        && !q.has_any_outer_scale()
         && q.hadamard.is_none()
         && q.input_amax.is_none()
         && q.biases.is_some()
@@ -161,7 +161,7 @@ fn mixed_projection_forward_impl(
         // A Q/gate row reorder is physical and remains valid here. Additive
         // bias and input transforms require their standalone forward semantics.
         if q.bias.is_some()
-            || q.outer_scale.is_some()
+            || q.has_any_outer_scale()
             || q.hadamard.is_some()
             || q.input_amax.is_some()
             || q.q4k_uniform
@@ -1768,6 +1768,15 @@ impl LinearProj {
                 if let Some(logits) = q.try_head_f32(x)? {
                     return Ok(logits);
                 }
+                if crate::accelerator::cuda_ops_available()
+                    && q.is_q4k_uniform()
+                    && let Some(logits) = q.try_q4k_head_f32(x)?
+                {
+                    return Ok(logits);
+                }
+                if let Some(logits) = q.try_cuda_nvfp4_lm_head_f32(x)? {
+                    return Ok(logits);
+                }
                 q.forward(x)
             }
             Self::Standard(lin) => {
@@ -1806,6 +1815,9 @@ impl LinearProj {
                     return Ok(logits);
                 }
                 if let Some(logits) = q.try_q4k_head_f32(x)? {
+                    return Ok(logits);
+                }
+                if let Some(logits) = q.try_cuda_nvfp4_lm_head_f32(x)? {
                     return Ok(logits);
                 }
                 q.forward_keep_f32(x)
@@ -1982,6 +1994,32 @@ impl LinearProj {
             LinearProj::Standard(l) => l.get_weight(),
             LinearProj::Quantized(ql) => ql.get_weight().clone(),
             LinearProj::SplashTiled64Q8(sq8) => sq8.plane0.clone(),
+        }
+    }
+
+    pub(crate) fn as_quantized_mut(&mut self) -> Option<&mut QuantizedLinear> {
+        match self {
+            LinearProj::Quantized(ql) => Some(ql),
+            LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => None,
+        }
+    }
+
+    pub(crate) fn collect_cuda_device_arrays<'a>(&'a mut self, out: &mut Vec<&'a mut MxArray>) {
+        match self {
+            LinearProj::Standard(l) => l.collect_cuda_device_arrays(out),
+            LinearProj::Quantized(ql) => ql.collect_cuda_device_arrays(out),
+            LinearProj::SplashTiled64Q8(_) => {}
+        }
+    }
+
+    pub(crate) fn refresh_after_cuda_promote(&mut self) -> Result<()> {
+        match self {
+            LinearProj::Standard(l) => l.refresh_after_cuda_promote(),
+            LinearProj::Quantized(ql) => {
+                ql.refresh_after_cuda_promote();
+                Ok(())
+            }
+            LinearProj::SplashTiled64Q8(_) => Ok(()),
         }
     }
 
@@ -2346,7 +2384,7 @@ impl MLPVariant {
         if !matches!(base, "q4k" | "q4ku")
             || !tiled
             || merged.bias.is_some()
-            || merged.outer_scale.is_some()
+            || merged.has_any_outer_scale()
             || merged.hadamard.is_some()
             || merged.input_amax.is_some()
             || merged.fp8_dequant_weight.is_some()
@@ -2415,6 +2453,9 @@ impl MLPVariant {
         if let Some(pair) = gate_up {
             let (merged, split) = &**pair;
             if let Some(activated) = Self::cuda_kquant_swiglu_stacked(x, merged, *split)? {
+                return Ok(activated);
+            }
+            if let Some(activated) = merged.try_cuda_nvfp4_swiglu_stacked(x, *split)? {
                 return Ok(activated);
             }
             let combined = merged.forward(x)?;
@@ -3572,8 +3613,11 @@ fn transform_outer_scale_values(
     Ok((shape, out))
 }
 
-/// Validate and normalize a 2-D scalar outer scale tensor into `[1]` F32.
-pub fn normalize_scalar_outer_scale(scale: &MxArray, context: &str) -> Result<MxArray> {
+/// Validate and normalize a 2-D scalar outer scale tensor into `([1] F32, host f32)`.
+pub fn normalize_scalar_outer_scale_with_value(
+    scale: &MxArray,
+    context: &str,
+) -> Result<(MxArray, f32)> {
     let (shape, vals) =
         transform_outer_scale_values(scale, Nvfp4ScaleSidecarKind::Direct, context)?;
     if vals.len() != 1 {
@@ -3581,7 +3625,12 @@ pub fn normalize_scalar_outer_scale(scale: &MxArray, context: &str) -> Result<Mx
             "Expected scalar 2-D outer scale on '{context}', got shape {shape:?}"
         )));
     }
-    MxArray::from_float32(&[vals[0]], &[1])
+    Ok((MxArray::from_float32(&[vals[0]], &[1])?, vals[0]))
+}
+
+/// Validate and normalize a 2-D scalar outer scale tensor into `[1]` F32.
+pub fn normalize_scalar_outer_scale(scale: &MxArray, context: &str) -> Result<MxArray> {
+    Ok(normalize_scalar_outer_scale_with_value(scale, context)?.0)
 }
 
 /// Validate and normalize a 3-D per-expert outer scale tensor into `[num_experts]` F32.
@@ -3621,12 +3670,10 @@ fn normalize_expert_outer_scale_from_vals(
     }
 }
 
-/// Resolve an optional 2-D NVFP4 outer scale (`.scale`, `.weight_scale_2`,
-/// `.global_scale / 2688.0`, or `1.0 / .weight_global_scale`) into normalized `[1]` F32.
-pub fn resolve_nvfp4_outer_scale_2d(
+fn resolve_nvfp4_outer_scale_2d_with_value(
     params: &HashMap<String, MxArray>,
     prefix: &str,
-) -> Result<Option<MxArray>> {
+) -> Result<Option<(MxArray, f32)>> {
     let Some((suffix, kind, arr)) = find_nvfp4_outer_scale_sidecar(params, prefix)? else {
         return Ok(None);
     };
@@ -3637,7 +3684,16 @@ pub fn resolve_nvfp4_outer_scale_2d(
             "Expected scalar 2-D NVFP4 outer scale on '{context}', got shape {shape:?}"
         )));
     }
-    Ok(Some(MxArray::from_float32(&[vals[0]], &[1])?))
+    Ok(Some((MxArray::from_float32(&[vals[0]], &[1])?, vals[0])))
+}
+
+/// Resolve an optional 2-D NVFP4 outer scale (`.scale`, `.weight_scale_2`,
+/// `.global_scale / 2688.0`, or `1.0 / .weight_global_scale`) into normalized `[1]` F32.
+pub fn resolve_nvfp4_outer_scale_2d(
+    params: &HashMap<String, MxArray>,
+    prefix: &str,
+) -> Result<Option<MxArray>> {
+    Ok(resolve_nvfp4_outer_scale_2d_with_value(params, prefix)?.map(|(arr, _)| arr))
 }
 
 /// Resolve an optional 3-D NVFP4 per-expert outer scale (`.scale`, `.weight_scale_2`,
@@ -3696,9 +3752,10 @@ pub fn try_build_nvfp4_quantized_linear_with_policy(
         NVFP4_MODE.to_string(),
     );
     if policy == Nvfp4OuterScalePolicy::Standard
-        && let Some(outer) = resolve_nvfp4_outer_scale_2d(params, key_prefix)?
+        && let Some((outer, outer_val)) =
+            resolve_nvfp4_outer_scale_2d_with_value(params, key_prefix)?
     {
-        ql = ql.with_outer_scale(outer);
+        ql = ql.with_outer_scale_with_value(outer, outer_val);
     }
     Ok(Some(ql))
 }
@@ -3993,6 +4050,29 @@ pub(crate) fn try_build_kquant_quantized_linear_tiled_with_host_policy(
     tiled: &mut Vec<String>,
     preserve_host_backed: bool,
 ) -> Result<Option<QuantizedLinear>> {
+    try_build_kquant_quantized_linear_tiled_with_options(
+        params,
+        key_prefix,
+        mode,
+        layout,
+        family,
+        tiled,
+        preserve_host_backed,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_build_kquant_quantized_linear_tiled_with_options(
+    params: &HashMap<String, MxArray>,
+    key_prefix: &str,
+    mode: PerLayerMode,
+    layout: KQuantLayout,
+    family: &str,
+    tiled: &mut Vec<String>,
+    preserve_host_backed: bool,
+    compact_q4k_uniform: bool,
+) -> Result<Option<QuantizedLinear>> {
     let Some(mut ql) = try_build_kquant_quantized_linear(params, key_prefix, mode, layout, family)?
     else {
         return Ok(None);
@@ -4000,7 +4080,9 @@ pub(crate) fn try_build_kquant_quantized_linear_tiled_with_host_policy(
     match layout {
         KQuantLayout::Tiled64 => {
             ql.eval_packed_arrays("kquant t64 load")?;
-            let _ = ql.try_compact_q4k_uniform()?;
+            if compact_q4k_uniform {
+                let _ = ql.try_compact_q4k_uniform()?;
+            }
             tiled.push(key_prefix.to_string());
         }
         KQuantLayout::RowMajor => {
@@ -4008,7 +4090,7 @@ pub(crate) fn try_build_kquant_quantized_linear_tiled_with_host_policy(
                 && !(preserve_host_backed
                     && crate::accelerator::host_has_cuda()
                     && ql.has_settled_cuda_host_storage())
-                && ql.tile_kquant_layout()?
+                && ql.tile_kquant_layout_with_compact(compact_q4k_uniform)?
             {
                 tiled.push(key_prefix.to_string());
             }
@@ -4097,6 +4179,24 @@ pub fn row_major_kquant_arrays(
 }
 
 /// Drop the `.weight`/`.scales`/`.biases` of every prefix in `tiled` from the
+/// loader's `params` without immediately calling `free_released_sources()`.
+/// Returns `true` if any prefix was removed. Callers building layers in chunks
+/// use this per layer and invoke `free_released_sources()` once per chunk to
+/// avoid per-layer `cudaMemPoolTrimTo(0)` WDDM trims.
+pub(crate) fn release_tiled_kquant_sources_deferred(
+    params: &mut HashMap<String, MxArray>,
+    tiled: &mut Vec<String>,
+) -> bool {
+    let released = !tiled.is_empty();
+    for prefix in tiled.drain(..) {
+        for suffix in ["weight", "scales", "biases"] {
+            params.remove(&format!("{prefix}.{suffix}"));
+        }
+    }
+    released
+}
+
+/// Drop the `.weight`/`.scales`/`.biases` of every prefix in `tiled` from the
 /// loader's `params` (see [`try_build_kquant_quantized_linear_tiled`]); the
 /// installed projections own the evaluated Tiled64 arrays (a permuted copy,
 /// or the checkpoint's own `t64` arrays materialized). Call it only after the layer's dense-fallback
@@ -4106,13 +4206,7 @@ pub fn release_tiled_kquant_sources(
     params: &mut HashMap<String, MxArray>,
     tiled: &mut Vec<String>,
 ) {
-    let released = !tiled.is_empty();
-    for prefix in tiled.drain(..) {
-        for suffix in ["weight", "scales", "biases"] {
-            params.remove(&format!("{prefix}.{suffix}"));
-        }
-    }
-    if released {
+    if release_tiled_kquant_sources_deferred(params, tiled) {
         crate::array::memory::free_released_sources();
     }
 }
@@ -4194,12 +4288,90 @@ impl PlainFp8Weight {
     }
 }
 
+/// Per-segment FP32 outer scales for row-merged CUDA NVFP4 projections
+/// (`num_segs in 1..=16`, strictly increasing `ends` ending at `out_features`).
+#[derive(Clone)]
+struct Nvfp4SegScales {
+    /// Device-resident `Float32 [num_segs]` multiplicative outer scales.
+    scales: MxArray,
+    /// Device-resident `Int32 [num_segs]` strictly increasing segment row ends.
+    ends: MxArray,
+    /// Host metadata `(scale_f32, row_end)` for zero-sync `slice_rows` recovery
+    /// and nested `concat_rows_slice` flattening.
+    meta: std::sync::Arc<[(f32, i64)]>,
+}
+
+impl Nvfp4SegScales {
+    fn from_meta(meta: Vec<(f32, i64)>) -> Result<Self> {
+        if meta.is_empty() || meta.len() > 16 {
+            return Err(Error::from_reason(format!(
+                "Nvfp4SegScales requires 1..=16 segments, got {}",
+                meta.len()
+            )));
+        }
+        let mut scales_vec = Vec::with_capacity(meta.len());
+        let mut ends_vec = Vec::with_capacity(meta.len());
+        for &(s, end) in &meta {
+            scales_vec.push(s);
+            let end_i32 = i32::try_from(end).map_err(|_| {
+                Error::from_reason(format!("Nvfp4SegScales segment end {end} exceeds i32"))
+            })?;
+            ends_vec.push(end_i32);
+        }
+        let mut scales = MxArray::from_float32(&scales_vec, &[meta.len() as i64])?;
+        let mut ends = MxArray::from_int32(&ends_vec, &[meta.len() as i64])?;
+        if crate::accelerator::cuda_ops_available() {
+            let _ = scales.promote_cuda_device();
+            let _ = ends.promote_cuda_device();
+        }
+        Ok(Self {
+            scales,
+            ends,
+            meta: std::sync::Arc::from(meta),
+        })
+    }
+}
+
+/// Multiplicative outer scale for a quantized linear projection:
+/// either a scalar `[1]` F32 value or per-segment FP32 outer scales for
+/// row-merged CUDA NVFP4 projections. Boxed behind `Option<Box<OuterScale>>`
+/// on [`QuantizedLinear`] so scalar and segmented modes are mutually exclusive
+/// at the type level with zero inline size overhead.
+#[derive(Clone)]
+enum OuterScale {
+    Scalar { array: MxArray, value: Option<f32> },
+    Nvfp4Seg(Nvfp4SegScales),
+}
+
+impl OuterScale {
+    /// Return the scalar F32 value without triggering a GPU sync when cached.
+    fn scalar_value(&self) -> Result<Option<f32>> {
+        match self {
+            Self::Scalar { array, value } => {
+                if let Some(v) = *value {
+                    return Ok(Some(v));
+                }
+                let os_f32 = if array.dtype()? == crate::array::DType::Float32 {
+                    array.clone()
+                } else {
+                    array.astype(crate::array::DType::Float32)?
+                };
+                Ok(Some(os_f32.to_float32()?[0]))
+            }
+            Self::Nvfp4Seg(_) => Ok(None),
+        }
+    }
+}
+
 /// CUDA-only lazily cached NVFP4 pre-swizzled 128x4 scales and BF16 `outer_scale` /
 /// `bias` views, stored inside [`CudaLinearCache`].
 struct Nvfp4CudaCache {
     swizzled_scales: std::sync::OnceLock<Option<MxArray>>,
     outer_scale_bf16: std::sync::OnceLock<Option<MxArray>>,
     bias_bf16: std::sync::OnceLock<Option<MxArray>>,
+    /// Device-resident `Float32 [2]` `[s, s]` outer scale pair for fused
+    /// `hy4::nvfp4_matmul_swiglu_stacked` when `gate` and `up` share one scalar `outer_scale`.
+    swiglu_outer_scales_2: std::sync::OnceLock<Option<MxArray>>,
 }
 
 impl Nvfp4CudaCache {
@@ -4208,6 +4380,7 @@ impl Nvfp4CudaCache {
             swizzled_scales: std::sync::OnceLock::new(),
             outer_scale_bf16: std::sync::OnceLock::new(),
             bias_bf16: std::sync::OnceLock::new(),
+            swiglu_outer_scales_2: std::sync::OnceLock::new(),
         }
     }
 }
@@ -4232,7 +4405,7 @@ pub struct QuantizedLinear {
     capture_input: Option<Box<(std::path::PathBuf, std::sync::OnceLock<()>)>>,
     biases: Option<MxArray>, // Affine biases or native K/IQ floating sidecars
     bias: Option<MxArray>,   // Linear bias (additive)
-    outer_scale: Option<MxArray>, // Optional scalar [1] F32 multiplicative outer scale (e.g. NVFP4)
+    outer_scale: Option<Box<OuterScale>>, // Optional scalar [1] or per-segment F32 outer scale (e.g. NVFP4)
     group_size: i32,
     bits: i32,
     mode: String, // affine, MX/NVFP, native GGUF K/IQ, fp8_e4m3, or sym8
@@ -4389,7 +4562,7 @@ pub(crate) fn mixed_affine_qmv_enabled() -> bool {
 
 /// Parses `MLX_HY4_NVFP4_PREFILL_MODE` (`"auto"` -> `Auto`, `"bf16"` -> `Bf16Tc`,
 /// `"fp4"` -> `CublasFp4`) for CUDA `QuantizedLinear` NVFP4 prefill dispatch.
-fn cuda_nvfp4_prefill_mode() -> crate::kernels::hy4::Nvfp4PrefillMode {
+fn parse_cuda_nvfp4_prefill_mode() -> crate::kernels::hy4::Nvfp4PrefillMode {
     use crate::kernels::hy4::Nvfp4PrefillMode;
     match std::env::var("MLX_HY4_NVFP4_PREFILL_MODE") {
         Ok(raw) => {
@@ -4410,6 +4583,41 @@ fn cuda_nvfp4_prefill_mode() -> crate::kernels::hy4::Nvfp4PrefillMode {
             }
         }
         Err(_) => Nvfp4PrefillMode::Auto,
+    }
+}
+
+/// Cached `MLX_HY4_NVFP4_PREFILL_MODE` lookup (read once per process in non-test
+/// builds so hot-path forwards avoid `std::env::var` overhead).
+pub(crate) fn cuda_nvfp4_prefill_mode() -> crate::kernels::hy4::Nvfp4PrefillMode {
+    #[cfg(not(test))]
+    {
+        static MODE: std::sync::OnceLock<crate::kernels::hy4::Nvfp4PrefillMode> =
+            std::sync::OnceLock::new();
+        *MODE.get_or_init(parse_cuda_nvfp4_prefill_mode)
+    }
+    #[cfg(test)]
+    {
+        parse_cuda_nvfp4_prefill_mode()
+    }
+}
+
+/// Parses `MLX_HY4_NVFP4_FP4_ACT` (`"0"` disables Blackwell FP4 activation
+/// quantization, matching `hy4_nvfp4_fp4_act_enabled()` in `nvfp4.cpp`).
+fn parse_cuda_nvfp4_fp4_act_env_enabled() -> bool {
+    std::env::var("MLX_HY4_NVFP4_FP4_ACT").as_deref() != Ok("0")
+}
+
+/// Cached `MLX_HY4_NVFP4_FP4_ACT` lookup (read once per process in non-test
+/// builds, matching `nvfp4.cpp`'s process-static flag).
+pub(crate) fn cuda_nvfp4_fp4_act_env_enabled() -> bool {
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(parse_cuda_nvfp4_fp4_act_env_enabled)
+    }
+    #[cfg(test)]
+    {
+        parse_cuda_nvfp4_fp4_act_env_enabled()
     }
 }
 
@@ -4505,7 +4713,25 @@ impl QuantizedLinear {
     pub fn with_outer_scale(mut self, outer_scale: MxArray) -> Self {
         self.planes = None;
         self.q8_scales_f16 = None;
-        self.outer_scale = Some(outer_scale);
+        self.outer_scale = Some(Box::new(OuterScale::Scalar {
+            array: outer_scale,
+            value: None,
+        }));
+        self.reset_nvfp4_cuda_cache();
+        self.invalidate_lane_tier_cache();
+        self
+    }
+
+    /// Attach a scalar `[1]` F32 multiplicative outer scale along with its
+    /// already-validated host `f32` value so downstream row merges
+    /// (`concat_rows_slice`) never trigger `.to_float32()` GPU syncs.
+    pub fn with_outer_scale_with_value(mut self, outer_scale: MxArray, value: f32) -> Self {
+        self.planes = None;
+        self.q8_scales_f16 = None;
+        self.outer_scale = Some(Box::new(OuterScale::Scalar {
+            array: outer_scale,
+            value: Some(value),
+        }));
         self.reset_nvfp4_cuda_cache();
         self.invalidate_lane_tier_cache();
         self
@@ -4513,7 +4739,41 @@ impl QuantizedLinear {
 
     /// Optional scalar `[1]` F32 multiplicative outer scale.
     pub fn outer_scale(&self) -> Option<&MxArray> {
-        self.outer_scale.as_ref()
+        match self.outer_scale.as_deref() {
+            Some(OuterScale::Scalar { array: os, .. }) => Some(os),
+            _ => None,
+        }
+    }
+
+    /// Whether this projection is a plain NVFP4 (`mode == "nvfp4"`, `bits == 4`,
+    /// `group_size == 16`, `biases == None`) linear layer.
+    #[inline]
+    pub fn is_nvfp4(&self) -> bool {
+        self.mode == NVFP4_MODE
+            && self.bits == NVFP4_BITS
+            && self.group_size == NVFP4_GROUP_SIZE
+            && self.biases.is_none()
+    }
+
+    /// Whether this row-merged CUDA NVFP4 projection carries per-segment outer scales.
+    #[inline]
+    pub fn has_nvfp4_seg_scales(&self) -> bool {
+        matches!(self.outer_scale.as_deref(), Some(OuterScale::Nvfp4Seg(_)))
+    }
+
+    /// Device arrays `(seg_scales: f32 [S], seg_ends: i32 [S])` when carrying
+    /// per-segment NVFP4 outer scales.
+    #[inline]
+    pub fn nvfp4_seg_scales_arrays(&self) -> Option<(&MxArray, &MxArray)> {
+        match self.outer_scale.as_deref() {
+            Some(OuterScale::Nvfp4Seg(seg)) => Some((&seg.scales, &seg.ends)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn has_any_outer_scale(&self) -> bool {
+        self.outer_scale.is_some()
     }
 
     /// Preserve MLX's promoted output dtype on mixed-dtype affine `quantized_matmul`
@@ -4541,7 +4801,7 @@ impl QuantizedLinear {
             || self.bits != 8
             || self.group_size != 32
             || self.bias.is_some()
-            || self.outer_scale.is_some()
+            || self.has_any_outer_scale()
             || self.decode_sidecars.is_some()
             || self.output_layout != QuantizedOutputLayout::Native
             || self.hadamard.is_some()
@@ -4591,7 +4851,7 @@ impl QuantizedLinear {
         if self.mode != DEFAULT_QUANT_MODE
             || self.bits != 8
             || self.group_size != 32
-            || self.outer_scale.is_some()
+            || self.has_any_outer_scale()
             || self.decode_sidecars.is_some()
             || self.fp8_dequant_weight.is_some()
             || self.s_w.is_some()
@@ -4645,14 +4905,21 @@ impl QuantizedLinear {
     /// [`concat_rows`](Self::concat_rows) (both sides tiled, both `N % 64`)
     /// and [`slice_rows`](Self::slice_rows) at 64-aligned bounds.
     pub fn tile_kquant_layout(&mut self) -> Result<bool> {
-        self.tile_kquant_layout_impl(false, true)
+        self.tile_kquant_layout_impl(false, true, true)
+    }
+
+    pub(crate) fn tile_kquant_layout_with_compact(
+        &mut self,
+        compact_q4k_uniform: bool,
+    ) -> Result<bool> {
+        self.tile_kquant_layout_impl(false, true, compact_q4k_uniform)
     }
 
     /// [`tile_kquant_layout`](Self::tile_kquant_layout) without the affine
     /// shape rule: every tileable shape tiles. For a caller that gates the
     /// layout on its own measurements (the DFlash2 draft).
     pub fn tile_kquant_layout_any_shape(&mut self) -> Result<bool> {
-        self.tile_kquant_layout_impl(false, false)
+        self.tile_kquant_layout_impl(false, false, true)
     }
 
     /// [`tile_kquant_layout`](Self::tile_kquant_layout) for a projection whose
@@ -4674,10 +4941,15 @@ impl QuantizedLinear {
     pub fn tile_kquant_layout_padded(&mut self) -> Result<bool> {
         // The padded form exists to merge with an already-tiled neighbour
         // (the GDN `in_proj_ba`), which passed the shape rule itself.
-        self.tile_kquant_layout_impl(true, false)
+        self.tile_kquant_layout_impl(true, false, true)
     }
 
-    fn tile_kquant_layout_impl(&mut self, pad_rows: bool, affine_shape_rule: bool) -> Result<bool> {
+    fn tile_kquant_layout_impl(
+        &mut self,
+        pad_rows: bool,
+        affine_shape_rule: bool,
+        compact_q4k_uniform: bool,
+    ) -> Result<bool> {
         self.planes = None;
         use crate::models::quant_dispatch::{
             KQUANT_TILE_ROWS, KQUANT_TILED_SUFFIX, kquant_affine_mode_params,
@@ -4735,7 +5007,7 @@ impl QuantizedLinear {
             kq
         };
         if self.output_layout != QuantizedOutputLayout::Native
-            || self.outer_scale.is_some()
+            || self.has_any_outer_scale()
             || self.hadamard.is_some()
             || self.fp8_dequant_weight.is_some()
             || self.s_w.is_some()
@@ -4798,7 +5070,7 @@ impl QuantizedLinear {
         self.clear_cuda_dense_prefill();
         self.reset_nvfp4_cuda_cache();
         self.invalidate_lane_tier_cache();
-        if self.mode == "q4k@t64" {
+        if compact_q4k_uniform && self.mode == "q4k@t64" {
             let _ = self.try_compact_q4k_uniform()?;
         }
         Ok(true)
@@ -4811,36 +5083,13 @@ impl QuantizedLinear {
         self.q4k_uniform
     }
 
-    /// Lossless load-time compaction for `q4k@t64` projections whose 8
-    /// sub-blocks per 256-element super-block carry identical `(sc, m)` pairs.
-    ///
-    /// Pre-bakes `float2(float(d) * float(sc), -(float(dmin) * float(m)))` into
-    /// `self.biases` (`[N, K/128]` Float32 = 8 B/256) and replaces `self.scales`
-    /// (`16 B/256`) with a 1-byte `[1]` Uint8 sentinel (saving 12 B/256 = 8.1%
-    /// weight DRAM). Gated on Apple10+ Metal 4 NAX or CUDA SM >= 80 support and
-    /// disabled when `MLX_KQUANT_Q4K_UNIFORM=0`. Returns `Ok(true)` if compacted.
-    pub fn try_compact_q4k_uniform(&mut self) -> Result<bool> {
-        if self.q4k_uniform
-            || self.mode != "q4k@t64"
-            || self.bits != 4
-            || self.group_size != 32
-            || self.output_layout != QuantizedOutputLayout::Native
-            || self.outer_scale.is_some()
-            || self.hadamard.is_some()
-            || self.fp8_dequant_weight.is_some()
-            || self.s_w.is_some()
-            || self.decode_sidecars.is_some()
-            || self.planes.is_some()
-            || self.has_settled_cuda_host_storage()
-        {
-            return Ok(false);
-        }
+    fn q4k_uniform_backend_supported() -> bool {
         if std::env::var_os("MLX_KQUANT_Q4K_UNIFORM")
             .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
         {
-            return Ok(false);
+            return false;
         }
-        let backend_ok = if crate::accelerator::cuda_ops_available() {
+        if crate::accelerator::cuda_ops_available() {
             crate::kernels::inkling2::sm80_available()
         } else {
             #[cfg(target_os = "macos")]
@@ -4852,68 +5101,162 @@ impl QuantizedLinear {
             {
                 false
             }
-        };
-        if !backend_ok {
-            return Ok(false);
         }
+    }
+
+    fn q4k_uniform_candidate_dims(&self) -> Result<Option<(i64, i64)>> {
+        if self.q4k_uniform
+            || self.mode != "q4k@t64"
+            || self.bits != 4
+            || self.group_size != 32
+            || self.output_layout != QuantizedOutputLayout::Native
+            || self.has_any_outer_scale()
+            || self.hadamard.is_some()
+            || self.fp8_dequant_weight.is_some()
+            || self.s_w.is_some()
+            || self.decode_sidecars.is_some()
+            || self.planes.is_some()
+            || self.has_settled_cuda_host_storage()
         {
-            use crate::array::DType;
-            let Some(biases) = self.biases.as_ref() else {
-                return Ok(false);
+            return Ok(None);
+        }
+        use crate::array::DType;
+        let Some(biases) = self.biases.as_ref() else {
+            return Ok(None);
+        };
+        if self.weight.dtype()? != DType::Uint32
+            || self.scales.dtype()? != DType::Uint8
+            || biases.dtype()? != DType::Float16
+        {
+            return Ok(None);
+        }
+        let w_shape = self.weight.shape()?;
+        let s_shape = self.scales.shape()?;
+        let b_shape = biases.shape()?;
+        if w_shape.len() != 2 || s_shape.len() != 2 || b_shape.len() != 2 {
+            return Ok(None);
+        }
+        let n = w_shape[0];
+        let k = w_shape[1] * 8;
+        if n <= 0 || n % 64 != 0 || k <= 0 || k % 256 != 0 {
+            return Ok(None);
+        }
+        if s_shape[0] != n || s_shape[1] != k / 16 || b_shape[0] != n || b_shape[1] != k / 128 {
+            return Ok(None);
+        }
+        Ok(Some((n, k)))
+    }
+
+    /// Batched lossless load-time compaction for `q4k@t64` projections whose 8
+    /// sub-blocks per 256-element super-block carry identical `(sc, m)` pairs.
+    ///
+    /// Executes in **2 GPU evaluations total** across the whole batch (instead
+    /// of `2 * linears.len()` serial GPU syncs):
+    /// 1. Phase 1: builds lazy `max_diff` `[1]` u8 scalars for every candidate
+    ///    linear and evaluates ALL of them in ONE `MxArray::eval_arrays_with_context`.
+    /// 2. Phase 2: reuses ONE shared `[1.0f32, -1.0f32]` sign array and ONE
+    ///    shared `[1]` u8 sentinel, builds lazy `uniform_biases` for every
+    ///    confirmed-uniform linear, evaluates ALL of them in ONE
+    ///    `MxArray::eval_arrays_with_context(..., "q4k_uniform_compact")`, and
+    ///    swaps them in place.
+    ///
+    /// Returns the number of projections compacted.
+    pub fn try_compact_q4k_uniform_batch(linears: &mut [&mut QuantizedLinear]) -> Result<usize> {
+        if linears.is_empty() || !Self::q4k_uniform_backend_supported() {
+            return Ok(0);
+        }
+        use crate::array::DType;
+
+        // Phase 1: build lazy scalar `max_diff` across all candidate linears.
+        let mut phase1: Vec<(usize, i64, i64, MxArray)> = Vec::with_capacity(linears.len());
+        for (idx, ql) in linears.iter().enumerate() {
+            let Some((n, k)) = ql.q4k_uniform_candidate_dims()? else {
+                continue;
             };
-            if self.weight.dtype()? != DType::Uint32
-                || self.scales.dtype()? != DType::Uint8
-                || biases.dtype()? != DType::Float16
-            {
-                return Ok(false);
-            }
-            let w_shape = self.weight.shape()?;
-            let s_shape = self.scales.shape()?;
-            let b_shape = biases.shape()?;
-            if w_shape.len() != 2 || s_shape.len() != 2 || b_shape.len() != 2 {
-                return Ok(false);
-            }
-            let n = w_shape[0];
-            let k = w_shape[1] * 8;
-            if n <= 0 || n % 64 != 0 || k <= 0 || k % 256 != 0 {
-                return Ok(false);
-            }
-            if s_shape[0] != n || s_shape[1] != k / 16 || b_shape[0] != n || b_shape[1] != k / 128 {
-                return Ok(false);
-            }
             // In Tiled64 layout, `scales` is `[N/64, K/256, 64, 16]` u8 where
             // each 16-byte super-block holds 8 `(sc, m)` pairs `[8, 2]`.
             let total_sb = n * (k / 256);
-            let s3 = self.scales.reshape(&[total_sb, 8, 2])?;
+            let s3 = ql.scales.reshape(&[total_sb, 8, 2])?;
             let s_min = s3.min(Some(&[1]), Some(false))?;
             let s_max = s3.max(Some(&[1]), Some(false))?;
             let max_diff = s_max.sub(&s_min)?.max(None, Some(false))?;
-            max_diff.eval();
-            if max_diff.to_uint8()?.first().copied().unwrap_or(1) != 0 {
-                return Ok(false);
+            phase1.push((idx, n, k, max_diff));
+        }
+        if phase1.is_empty() {
+            return Ok(0);
+        }
+        {
+            let diff_refs: Vec<&MxArray> = phase1.iter().map(|(_, _, _, d)| d).collect();
+            MxArray::eval_arrays_with_context(&diff_refs, "q4k_uniform_check")?;
+        }
+        let mut confirmed: Vec<(usize, i64, i64)> = Vec::with_capacity(phase1.len());
+        for (idx, n, k, max_diff) in phase1 {
+            if max_diff.to_uint8()?.first().copied().unwrap_or(1) == 0 {
+                confirmed.push((idx, n, k));
             }
-            // Every super-block has identical `(sc, m)` across all 8 sub-blocks:
-            // pre-bake `[float(d) * float(sc0), -(float(dmin) * float(m0))]` in
-            // the same Tiled64 `[N/64, K/256, 64, 2]` order as `biases`.
-            let sign = MxArray::from_float32(&[1.0f32, -1.0f32], &[1, 2])?;
+        }
+        if confirmed.is_empty() {
+            return Ok(0);
+        }
+
+        // Phase 2: pre-bake `[float(d) * float(sc0), -(float(dmin) * float(m0))]`
+        // for every confirmed-uniform linear in ONE batched GPU evaluation,
+        // reusing ONE shared sign array and ONE shared 1-byte sentinel.
+        let sign = MxArray::from_float32(&[1.0f32, -1.0f32], &[1, 2])?;
+        let sentinel = MxArray::zeros(&[1], Some(DType::Uint8))?;
+        let mut phase2: Vec<(usize, MxArray)> = Vec::with_capacity(confirmed.len());
+        for &(idx, n, k) in &confirmed {
+            let ql = &*linears[idx];
+            let Some(biases) = ql.biases.as_ref() else {
+                continue;
+            };
+            let total_sb = n * (k / 256);
+            let s0 = ql
+                .scales
+                .reshape(&[total_sb, 8, 2])?
+                .slice_axis(1, 0, 1)?
+                .squeeze(Some(&[1]))?;
             let uniform_biases = biases
                 .reshape(&[total_sb, 2])?
                 .astype(DType::Float32)?
-                .mul(&s_min.astype(DType::Float32)?)?
+                .mul(&s0.astype(DType::Float32)?)?
                 .mul(&sign)?
                 .reshape(&[n, k / 128])?;
-            let sentinel = MxArray::zeros(&[1], Some(DType::Uint8))?;
-            MxArray::eval_arrays_with_context(
-                &[&uniform_biases, &sentinel],
-                "q4k_uniform_compact",
-            )?;
-            self.scales = sentinel;
-            self.biases = Some(uniform_biases);
-            self.q4k_uniform = true;
-            self.planes = None;
-            self.invalidate_lane_tier_cache();
-            Ok(true)
+            phase2.push((idx, uniform_biases));
         }
+        if phase2.is_empty() {
+            return Ok(0);
+        }
+        {
+            let mut eval_refs: Vec<&MxArray> = Vec::with_capacity(phase2.len() + 1);
+            for (_, ub) in &phase2 {
+                eval_refs.push(ub);
+            }
+            eval_refs.push(&sentinel);
+            MxArray::eval_arrays_with_context(&eval_refs, "q4k_uniform_compact")?;
+        }
+        let count = phase2.len();
+        for (idx, uniform_biases) in phase2 {
+            let ql = &mut *linears[idx];
+            ql.scales = sentinel.clone();
+            ql.biases = Some(uniform_biases);
+            ql.q4k_uniform = true;
+            ql.planes = None;
+            ql.invalidate_lane_tier_cache();
+        }
+        Ok(count)
+    }
+
+    /// Lossless load-time compaction for `q4k@t64` projections whose 8
+    /// sub-blocks per 256-element super-block carry identical `(sc, m)` pairs.
+    ///
+    /// Pre-bakes `float2(float(d) * float(sc), -(float(dmin) * float(m)))` into
+    /// `self.biases` (`[N, K/128]` Float32 = 8 B/256) and replaces `self.scales`
+    /// (`16 B/256`) with a 1-byte `[1]` Uint8 sentinel (saving 12 B/256 = 8.1%
+    /// weight DRAM). Gated on Apple10+ Metal 4 NAX or CUDA SM >= 80 support and
+    /// disabled when `MLX_KQUANT_Q4K_UNIFORM=0`. Returns `Ok(true)` if compacted.
+    pub fn try_compact_q4k_uniform(&mut self) -> Result<bool> {
+        Ok(Self::try_compact_q4k_uniform_batch(&mut [self])? > 0)
     }
 
     /// Whether the packed arrays are in the Tiled64 layout.
@@ -4928,7 +5271,14 @@ impl QuantizedLinear {
         let mut pending = vec![&self.weight, &self.scales];
         pending.extend(self.biases.as_ref());
         pending.extend(self.bias.as_ref());
-        pending.extend(self.outer_scale.as_ref());
+        match self.outer_scale.as_deref() {
+            Some(OuterScale::Scalar { array: os, .. }) => pending.push(os),
+            Some(OuterScale::Nvfp4Seg(seg)) => {
+                pending.push(&seg.scales);
+                pending.push(&seg.ends);
+            }
+            None => {}
+        }
         pending.extend(self.q8_scales_f16.as_ref());
         MxArray::eval_arrays_with_context(&pending, context)
     }
@@ -4958,10 +5308,12 @@ impl QuantizedLinear {
                 .bias
                 .as_ref()
                 .is_some_and(MxArray::is_settled_cuda_host)
-            || self
-                .outer_scale
-                .as_ref()
-                .is_some_and(MxArray::is_settled_cuda_host)
+            || self.outer_scale.as_deref().is_some_and(|os| match os {
+                OuterScale::Scalar { array: arr, .. } => arr.is_settled_cuda_host(),
+                OuterScale::Nvfp4Seg(seg) => {
+                    seg.scales.is_settled_cuda_host() || seg.ends.is_settled_cuda_host()
+                }
+            })
             || self
                 .q8_scales_f16
                 .as_ref()
@@ -5250,6 +5602,11 @@ impl QuantizedLinear {
         let first_s_dtype = first.scales.dtype()?;
         let first_biases_dtype = first.biases.as_ref().map(MxArray::dtype).transpose()?;
         let first_bias_dtype = first.bias.as_ref().map(MxArray::dtype).transpose()?;
+        let all_nvfp4 = first.is_nvfp4();
+        let any_outer_scale = layers.iter().any(|l| l.has_any_outer_scale());
+        if any_outer_scale && !all_nvfp4 {
+            return Ok(None);
+        }
 
         for l in layers {
             if l.symmetric_q8 != first.symmetric_q8
@@ -5260,7 +5617,6 @@ impl QuantizedLinear {
                 || l.group_size != first.group_size
                 || l.output_layout != QuantizedOutputLayout::Native
                 || l.input_amax != first.input_amax
-                || l.outer_scale.is_some()
                 || l.fp8_dequant_weight.is_some()
                 || l.s_w.is_some()
                 || l.hadamard.is_some()
@@ -5292,6 +5648,80 @@ impl QuantizedLinear {
                 return Ok(None);
             }
         }
+
+        // Resolve NVFP4 scalar vs segmented outer scale before allocating concatenated
+        // weights so non-CUDA backends cleanly decline distinct-scale merges with zero
+        // wasted work.
+        let merged_outer_scale: Option<Box<OuterScale>> = if any_outer_scale {
+            let mut coalesced: Vec<(f32, i64)> = Vec::with_capacity(layers.len());
+            let mut running_rows = 0i64;
+            let mut push_seg = |scale: f32, rows: i64| {
+                running_rows += rows;
+                if let Some(last) = coalesced.last_mut()
+                    && last.0.to_bits() == scale.to_bits()
+                {
+                    last.1 = running_rows;
+                } else {
+                    coalesced.push((scale, running_rows));
+                }
+            };
+            for l in layers {
+                let l_rows = l.weight.shape_at(0)?;
+                match l.outer_scale.as_deref() {
+                    Some(OuterScale::Nvfp4Seg(seg)) => {
+                        let mut prev_end = 0i64;
+                        for &(s, end) in seg.meta.iter() {
+                            let span = end - prev_end;
+                            if span > 0 {
+                                push_seg(s, span);
+                            }
+                            prev_end = end;
+                        }
+                    }
+                    Some(os @ OuterScale::Scalar { .. }) => {
+                        let Some(val) = os.scalar_value()? else {
+                            return Ok(None);
+                        };
+                        if !val.is_finite() || val <= 0.0 {
+                            return Ok(None);
+                        }
+                        push_seg(val, l_rows);
+                    }
+                    None => push_seg(1.0f32, l_rows),
+                }
+            }
+            if coalesced.len() == 1 {
+                let s = coalesced[0].0;
+                let scalar = if let Some(OuterScale::Scalar { array: os, .. }) =
+                    first.outer_scale.as_deref()
+                    && os.dtype()? == crate::array::DType::Float32
+                {
+                    os.clone()
+                } else {
+                    let mut arr = MxArray::from_float32(&[s], &[1])?;
+                    if crate::accelerator::cuda_ops_available() {
+                        let _ = arr.promote_cuda_device();
+                    }
+                    arr
+                };
+                Some(Box::new(OuterScale::Scalar {
+                    array: scalar,
+                    value: Some(s),
+                }))
+            } else {
+                // Non-CUDA backends (e.g. Metal `mlx::core::quantized_matmul`) only
+                // support a single scalar `outer_scale`. On CUDA, `hy4::nvfp4_few_scaled`
+                // and `hy4::nvfp4_prefill_scaled` support up to 16 segments in FP32 epilogue.
+                if !crate::accelerator::cuda_ops_available() || coalesced.len() > 16 {
+                    return Ok(None);
+                }
+                Some(Box::new(OuterScale::Nvfp4Seg(Nvfp4SegScales::from_meta(
+                    coalesced,
+                )?)))
+            }
+        } else {
+            None
+        };
 
         let weight = concat_axis0(layers.iter().map(|l| &l.weight).collect())?;
         let scales = if first.q4k_uniform {
@@ -5347,7 +5777,7 @@ impl QuantizedLinear {
             capture_input: None,
             biases,
             bias,
-            outer_scale: None,
+            outer_scale: merged_outer_scale,
             group_size: first.group_size,
             bits: first.bits,
             mode: first.mode.clone(),
@@ -5462,6 +5892,45 @@ impl QuantizedLinear {
                 )));
             }
         }
+        let sliced_outer_scale: Option<Box<OuterScale>> =
+            if let Some(OuterScale::Nvfp4Seg(seg)) = self.outer_scale.as_deref() {
+                let mut clipped: Vec<(f32, i64)> = Vec::new();
+                let mut prev_end = 0i64;
+                for &(s, seg_end) in seg.meta.iter() {
+                    let seg_start = prev_end;
+                    prev_end = seg_end;
+                    if seg_end <= start || seg_start >= end {
+                        continue;
+                    }
+                    let local_end = seg_end.min(end) - start;
+                    if let Some(last) = clipped.last_mut()
+                        && last.0.to_bits() == s.to_bits()
+                    {
+                        last.1 = local_end;
+                    } else {
+                        clipped.push((s, local_end));
+                    }
+                }
+                if clipped.len() == 1 {
+                    let s = clipped[0].0;
+                    let mut scalar = MxArray::from_float32(&[s], &[1])?;
+                    if crate::accelerator::cuda_ops_available() {
+                        let _ = scalar.promote_cuda_device();
+                    }
+                    Some(Box::new(OuterScale::Scalar {
+                        array: scalar,
+                        value: Some(s),
+                    }))
+                } else if clipped.len() >= 2 {
+                    Some(Box::new(OuterScale::Nvfp4Seg(Nvfp4SegScales::from_meta(
+                        clipped,
+                    )?)))
+                } else {
+                    None
+                }
+            } else {
+                self.outer_scale.clone()
+            };
         Ok(QuantizedLinear {
             weight: self.weight.slice_axis(0, start, end)?,
             scales: if self.q4k_uniform {
@@ -5481,7 +5950,7 @@ impl QuantizedLinear {
                 .as_ref()
                 .map(|b| b.slice_axis(0, start, end))
                 .transpose()?,
-            outer_scale: self.outer_scale.clone(),
+            outer_scale: sliced_outer_scale,
             group_size: self.group_size,
             bits: self.bits,
             mode: self.mode.clone(),
@@ -7360,7 +7829,7 @@ impl QuantizedLinear {
                 x
             };
             let mut result = x_in.matmul(weight_t)?;
-            if let Some(ref outer) = self.outer_scale {
+            if let Some(outer) = self.outer_scale() {
                 let outer_f32 = if outer.dtype()? == crate::array::DType::Float32 {
                     outer.clone()
                 } else {
@@ -7683,17 +8152,19 @@ impl QuantizedLinear {
             }
         }
 
-        // Native CUDA NVFP4 (`bits=4, group_size=16`, BF16 activations):
-        // - M in 1..=16: packed warp kernel (`hy4::nvfp4_few`)
-        // - M >= 17: Blackwell FP4xFP4 Tensor-Core GEMM (`hy4::nvfp4_prefill`
-        //   with lazily cached pre-swizzled 128x4 scales) or exact BF16 TC
-        //   fallback inside C++, honoring `MLX_HY4_NVFP4_PREFILL_MODE`.
-        // Replaces MLX's `qmm_sm80` / `qmm_naive` fallback and avoids the 3-pass
-        // FP32 cast when `outer_scale` is present on BF16 outputs.
+        // Native CUDA NVFP4 (`bits=4, group_size=16`, `biases=None`, BF16 activations):
+        // - When `round_affine_to_act` is `true`:
+        //   - M in 1..=32: packed warp / TC MMA kernel (`hy4::nvfp4_few_scaled`) with
+        //     fused FP32 scalar `outer_scale` or segmented `nvfp4_seg_scales` epilogue.
+        //   - M > 32: Blackwell FP4xFP4 Tensor-Core GEMM (`hy4::nvfp4_prefill_scaled`
+        //     with pre-swizzled 128x4 scales) or exact BF16 TC fallback inside C++,
+        //     honoring cached `MLX_HY4_NVFP4_PREFILL_MODE`, with fused FP32 outer scales.
+        // - When `round_affine_to_act` is `false` (`forward_keep_f32`):
+        //   never dispatch the BF16 dense kernels; instead use `hy4::lm_head_logits_scaled`
+        //   (exact BF16 activations -> Float32 logits with fused FP32 scalar `outer_scale`,
+        //   supporting arbitrary M >= 1 without CuTe NVRTC headers) so logits stay Float32.
         if crate::accelerator::cuda_ops_available()
-            && self.mode == NVFP4_MODE
-            && self.bits == NVFP4_BITS
-            && self.group_size == NVFP4_GROUP_SIZE
+            && self.is_nvfp4()
             && self.hadamard.is_none()
             && self.input_amax.is_none()
             && x.dtype()? == crate::array::DType::BFloat16
@@ -7704,45 +8175,84 @@ impl QuantizedLinear {
                 let k = x.shape_at(ndim - 1)?;
                 let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
                 if rows >= 1 && k >= 64 && k % 64 == 0 {
-                    let raw = if rows <= 16 {
-                        crate::kernels::hy4::nvfp4_few(x, &self.weight, &self.scales)?
+                    let outer_f32_owned;
+                    let outer_ref = match self.outer_scale() {
+                        Some(os) if os.dtype()? == crate::array::DType::Float32 => Some(os),
+                        Some(os) => {
+                            outer_f32_owned = os.astype(crate::array::DType::Float32)?;
+                            Some(&outer_f32_owned)
+                        }
+                        None => None,
+                    };
+                    let seg_ref = self.nvfp4_seg_scales_arrays();
+                    if !round_affine_to_act {
+                        // Keep exact FP32 logits across all M >= 1 (including M > 32),
+                        // bounded by CUDA gridDim.y (65535 * 32 rows).
+                        if seg_ref.is_none() && rows <= 65535 * 32 {
+                            let vocab = self.weight.shape_at(0)?;
+                            let x2 = if ndim == 2 {
+                                x.clone()
+                            } else {
+                                x.reshape(&[rows, k])?
+                            };
+                            if let Some(logits_2d) = crate::kernels::hy4::lm_head_logits_scaled(
+                                &x2,
+                                &self.weight,
+                                Some(&self.scales),
+                                outer_ref,
+                                0.0,
+                                crate::kernels::hy4::LmHeadWeightMode::Nvfp4,
+                            )? {
+                                let mut result = if ndim == 2 {
+                                    logits_2d
+                                } else {
+                                    let mut out_shape = x.shape()?.to_vec();
+                                    out_shape[ndim as usize - 1] = vocab;
+                                    logits_2d.reshape(&out_shape)?
+                                };
+                                if let Some(ref b) = self.bias {
+                                    result = result.add(b)?;
+                                }
+                                return Ok(result);
+                            }
+                        }
                     } else {
                         let prefill_mode = cuda_nvfp4_prefill_mode();
-                        let n = self.weight.shape_at(0)?;
-                        let swizzled =
-                            self.nvfp4_swizzled_scales_for_prefill(rows, n, k, prefill_mode);
-                        crate::kernels::hy4::nvfp4_prefill(
-                            x,
-                            &self.weight,
-                            &self.scales,
-                            swizzled,
-                            prefill_mode,
-                        )?
-                    };
-                    if let Some(mut result) = raw {
-                        if round_affine_to_act {
-                            if let Some(outer_bf16) = self.nvfp4_outer_scale_bf16()? {
-                                result = result.mul(&outer_bf16)?;
-                            }
+                        let use_explicit_cublas = prefill_mode
+                            == crate::kernels::hy4::Nvfp4PrefillMode::CublasFp4
+                            && rows >= 17;
+                        let raw = if rows <= 32 && !use_explicit_cublas {
+                            crate::kernels::hy4::nvfp4_few_scaled(
+                                x,
+                                &self.weight,
+                                &self.scales,
+                                outer_ref,
+                                seg_ref,
+                                prefill_mode,
+                            )?
+                        } else {
+                            // Pass `swizzled = None` so `Hy4Nvfp4PrefillCuda` swizzles
+                            // `self.scales` on the fly (~1.5 ms across 52 layers per
+                            // 4096-row chunk) instead of pinning ~676 MiB of persistent
+                            // 128×4 `scales_sw` VRAM that decode/verify never reads.
+                            crate::kernels::hy4::nvfp4_prefill_scaled(
+                                x,
+                                &self.weight,
+                                &self.scales,
+                                None,
+                                outer_ref,
+                                seg_ref,
+                                prefill_mode,
+                            )?
+                        };
+                        if let Some(mut result) = raw {
+                            // `outer_scale` / `nvfp4_seg_scales` is already applied in FP32
+                            // inside the kernel epilogue before BF16 conversion.
                             if let Some(bias_bf16) = self.nvfp4_bias_bf16()? {
                                 result = result.add(&bias_bf16)?;
                             }
-                        } else {
-                            if let Some(ref outer) = self.outer_scale {
-                                let outer_f32 = if outer.dtype()? == crate::array::DType::Float32 {
-                                    outer.clone()
-                                } else {
-                                    outer.astype(crate::array::DType::Float32)?
-                                };
-                                result = result
-                                    .astype(crate::array::DType::Float32)?
-                                    .mul(&outer_f32)?;
-                            }
-                            if let Some(ref b) = self.bias {
-                                result = result.add(b)?;
-                            }
+                            return Ok(result);
                         }
-                        return Ok(result);
                     }
                 }
             }
@@ -7810,7 +8320,7 @@ impl QuantizedLinear {
                                 result = result.add(&bias_bf16)?;
                             }
                         } else {
-                            if let Some(ref outer) = self.outer_scale {
+                            if let Some(outer) = self.outer_scale() {
                                 let outer_f32 = if outer.dtype()? == crate::array::DType::Float32 {
                                     outer.clone()
                                 } else {
@@ -7867,8 +8377,8 @@ impl QuantizedLinear {
         // Float16 (max 65504 -> overflows at |y| > 24.37). Promote Float16 x to Float32 before
         // matmul, apply outer_scale in Float32 BEFORE additive bias, then restore output dtype.
         let input_dtype = x.dtype()?;
-        let promote_f16_for_outer_scale =
-            self.outer_scale.is_some() && input_dtype == crate::array::DType::Float16;
+        let has_outer = self.has_any_outer_scale();
+        let promote_f16_for_outer_scale = has_outer && input_dtype == crate::array::DType::Float16;
         let x_f32_owned;
         let x_qmm = if promote_f16_for_outer_scale {
             x_f32_owned = x.astype(crate::array::DType::Float32)?;
@@ -7892,18 +8402,37 @@ impl QuantizedLinear {
         let mut result = MxArray::from_handle(handle, "quantized_matmul")?;
 
         // Apply multiplicative outer scale in FP32 BEFORE additive linear bias.
-        if let Some(ref outer) = self.outer_scale {
-            let outer_f32 = if outer.dtype()? == crate::array::DType::Float32 {
-                outer.clone()
-            } else {
-                outer.astype(crate::array::DType::Float32)?
-            };
-            let res_f32 = if result.dtype()? == crate::array::DType::Float32 {
-                result
-            } else {
-                result.astype(crate::array::DType::Float32)?
-            };
-            result = res_f32.mul(&outer_f32)?;
+        match self.outer_scale.as_deref() {
+            Some(OuterScale::Scalar { array: outer, .. }) => {
+                let outer_f32 = if outer.dtype()? == crate::array::DType::Float32 {
+                    outer.clone()
+                } else {
+                    outer.astype(crate::array::DType::Float32)?
+                };
+                let res_f32 = if result.dtype()? == crate::array::DType::Float32 {
+                    result
+                } else {
+                    result.astype(crate::array::DType::Float32)?
+                };
+                result = res_f32.mul(&outer_f32)?;
+            }
+            Some(OuterScale::Nvfp4Seg(seg)) => {
+                let res_f32 = if result.dtype()? == crate::array::DType::Float32 {
+                    result
+                } else {
+                    result.astype(crate::array::DType::Float32)?
+                };
+                let last_axis = res_f32.ndim()?.saturating_sub(1) as usize;
+                let mut parts = Vec::with_capacity(seg.meta.len());
+                let mut prev_end = 0i64;
+                for &(scale, end) in seg.meta.iter() {
+                    let slice = res_f32.slice_axis(last_axis, prev_end, end)?;
+                    parts.push(slice.mul_scalar(f64::from(scale))?);
+                    prev_end = end;
+                }
+                result = MxArray::concatenate_many(parts.iter().collect(), Some(last_axis as i32))?;
+            }
+            None => {}
         }
 
         // Add linear bias if present
@@ -7911,7 +8440,7 @@ impl QuantizedLinear {
             result = result.add(b)?;
         }
 
-        let target_out_dtype = if self.outer_scale.is_some() {
+        let target_out_dtype = if has_outer {
             Some(input_dtype)
         } else {
             activation_dtype
@@ -7963,7 +8492,7 @@ impl QuantizedLinear {
 
     fn compute_lane_tier_holds(&self, k: i64) -> Result<bool> {
         if self.bias.is_some()
-            || self.outer_scale.is_some()
+            || self.has_any_outer_scale()
             || self.biases.is_none()
             || self.hadamard.is_some()
             || self.input_amax.is_some()
@@ -8350,43 +8879,6 @@ impl QuantizedLinear {
             .and_then(|cache| cache.nvfp4.as_ref())
     }
 
-    fn nvfp4_swizzled_scales_for_prefill(
-        &self,
-        rows: i64,
-        n: i64,
-        k: i64,
-        mode: crate::kernels::hy4::Nvfp4PrefillMode,
-    ) -> Option<&MxArray> {
-        use crate::kernels::hy4::Nvfp4PrefillMode;
-        let sm_major = crate::accelerator::caps().cuda_sm.map_or(0, |(maj, _)| maj);
-        let needs_swizzle = sm_major >= 10
-            && k >= 64
-            && k % 64 == 0
-            && self.scales.ndim().ok() == Some(2)
-            && self.scales.dtype().ok() == Some(crate::array::DType::Uint8)
-            && !self.scales.is_settled_cuda_host()
-            && match mode {
-                Nvfp4PrefillMode::Auto => rows >= 64 && n >= 128 && n % 128 == 0,
-                Nvfp4PrefillMode::CublasFp4 => rows >= 2 && n >= 16 && n % 16 == 0,
-                Nvfp4PrefillMode::Bf16Tc => false,
-            };
-        if !needs_swizzle {
-            return None;
-        }
-        let cache = self.nvfp4_cuda_cache()?;
-        cache
-            .swizzled_scales
-            .get_or_init(|| {
-                let mut sw = crate::kernels::hy4::nvfp4_swizzle_scales(&self.scales)
-                    .ok()
-                    .flatten()?;
-                sw.eval();
-                let _ = sw.promote_cuda_device();
-                Some(sw)
-            })
-            .as_ref()
-    }
-
     fn mxfp8_swizzled_scales_for_prefill(
         &self,
         rows: i64,
@@ -8483,8 +8975,200 @@ impl QuantizedLinear {
         }
     }
 
+    /// Build a lazy `Float32 [2]` `[s, s]` outer scale pair for fused
+    /// `hy4::nvfp4_matmul_swiglu_stacked` on a merged `gate_up` projection
+    /// with a shared `OuterScale::Scalar` when its cache slot is still empty.
+    /// Callers can batch-evaluate many returned arrays in a single
+    /// `MxArray::eval_arrays` call and store them via
+    /// [`Self::set_nvfp4_swiglu_outer_scales_2`].
+    pub(crate) fn prepare_nvfp4_swiglu_outer_scales_2_lazy(&self) -> Result<Option<MxArray>> {
+        if !self.is_nvfp4() || !crate::accelerator::cuda_ops_available() {
+            return Ok(None);
+        }
+        let Some(outer) = self.outer_scale() else {
+            return Ok(None);
+        };
+        if outer.is_settled_cuda_host() {
+            return Ok(None);
+        }
+        let Some(cache) = self.nvfp4_cuda_cache() else {
+            return Ok(None);
+        };
+        if cache.swiglu_outer_scales_2.get().is_some() {
+            return Ok(None);
+        }
+        let f32_scalar = if outer.dtype()? == crate::array::DType::Float32 {
+            outer.reshape(&[1])?
+        } else {
+            outer.astype(crate::array::DType::Float32)?.reshape(&[1])?
+        };
+        Ok(Some(MxArray::concatenate(&f32_scalar, &f32_scalar, 0)?))
+    }
+
+    /// Populate the cached `[2]` F32 SwiGLU outer-scale pair (typically after
+    /// batched evaluation of arrays from
+    /// [`Self::prepare_nvfp4_swiglu_outer_scales_2_lazy`]).
+    pub(crate) fn set_nvfp4_swiglu_outer_scales_2(&self, mut pair: MxArray) {
+        if let Some(cache) = self.nvfp4_cuda_cache() {
+            let _ = pair.promote_cuda_device();
+            let _ = cache.swiglu_outer_scales_2.set(Some(pair));
+        }
+    }
+
+    /// CUDA single-pass NVFP4 LM head (`Hy4LmHeadCuda`) returning FP32 logits
+    /// with the same leading shape as `x` (`[..., V]`) for small-M (`1 <= rows <= 32`)
+    /// BF16 inputs and plain (bias-free, non-segmented) NVFP4 weights.
+    pub(crate) fn try_cuda_nvfp4_lm_head_f32(&self, x: &MxArray) -> Result<Option<MxArray>> {
+        use crate::array::DType;
+        if !crate::accelerator::cuda_ops_available()
+            || !self.is_nvfp4()
+            || self.bias.is_some()
+            || self.hadamard.is_some()
+            || self.input_amax.is_some()
+            || self.has_nvfp4_seg_scales()
+            || self.output_layout != QuantizedOutputLayout::Native
+            || x.dtype()? != DType::BFloat16
+            || self.weight.ndim()? != 2
+        {
+            return Ok(None);
+        }
+        let ndim = x.ndim()?;
+        if ndim < 2 {
+            return Ok(None);
+        }
+        let k = x.shape_at(ndim - 1)?;
+        let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
+        if !(1..=32).contains(&rows) || k < 64 || k % 64 != 0 {
+            return Ok(None);
+        }
+        let vocab = self.weight.shape_at(0)?;
+        let outer_f32_owned;
+        let outer_ref = match self.outer_scale() {
+            Some(os) if os.dtype()? == DType::Float32 => Some(os),
+            Some(os) => {
+                outer_f32_owned = os.astype(DType::Float32)?;
+                Some(&outer_f32_owned)
+            }
+            None => None,
+        };
+        let x2 = if ndim == 2 {
+            x.clone()
+        } else {
+            x.reshape(&[rows, k])?
+        };
+        let Some(logits_2d) = crate::kernels::hy4::lm_head_logits_scaled(
+            &x2,
+            &self.weight,
+            Some(&self.scales),
+            outer_ref,
+            0.0,
+            crate::kernels::hy4::LmHeadWeightMode::Nvfp4,
+        )?
+        else {
+            return Ok(None);
+        };
+        if ndim == 2 {
+            Ok(Some(logits_2d))
+        } else {
+            let mut out_shape = x.shape()?.to_vec();
+            out_shape[ndim as usize - 1] = vocab;
+            Ok(Some(logits_2d.reshape(&out_shape)?))
+        }
+    }
+
+    fn nvfp4_swiglu_outer_scales_2(&self) -> Result<Option<MxArray>> {
+        let Some(outer) = self.outer_scale() else {
+            return Ok(None);
+        };
+        let build_pair = || -> Result<MxArray> {
+            let f32_scalar = if outer.dtype()? == crate::array::DType::Float32 {
+                outer.reshape(&[1])?
+            } else {
+                outer.astype(crate::array::DType::Float32)?.reshape(&[1])?
+            };
+            let mut pair = MxArray::concatenate(&f32_scalar, &f32_scalar, 0)?;
+            pair.eval();
+            let _ = pair.promote_cuda_device();
+            Ok(pair)
+        };
+        if !outer.is_settled_cuda_host()
+            && let Some(cache) = self.nvfp4_cuda_cache()
+            && let Some(cached) = cache
+                .swiglu_outer_scales_2
+                .get_or_init(|| build_pair().ok())
+                .as_ref()
+        {
+            return Ok(Some(cached.clone()));
+        }
+        Ok(Some(build_pair()?))
+    }
+
+    /// CUDA fused NVFP4 stacked `gate_up` SwiGLU (`silu(gate) * up`) directly into
+    /// `[..., gate_rows]` BF16, avoiding the `[..., 2 * gate_rows]` stacked intermediate
+    /// buffer and separate `swiglu_from_stacked` launch. Uses either pre-cached `[2]`
+    /// F32 outer scales (shared scalar) or `OuterScale::Nvfp4Seg` scales (2 distinct scales)
+    /// with zero per-step host-to-device transfers.
+    pub fn try_cuda_nvfp4_swiglu_stacked(
+        &self,
+        x: &MxArray,
+        gate_rows: i64,
+    ) -> Result<Option<MxArray>> {
+        use crate::array::DType;
+        if !crate::accelerator::cuda_ops_available()
+            || !self.is_nvfp4()
+            || self.bias.is_some()
+            || self.hadamard.is_some()
+            || self.input_amax.is_some()
+            || self.fp8_dequant_weight.is_some()
+            || self.s_w.is_some()
+            || self.decode_sidecars.is_some()
+            || self.output_layout != QuantizedOutputLayout::Native
+            || x.dtype()? != DType::BFloat16
+        {
+            return Ok(None);
+        }
+        if gate_rows <= 0
+            || self.weight.ndim()? != 2
+            || self.weight.shape_at(0)? != gate_rows.saturating_mul(2)
+        {
+            return Ok(None);
+        }
+        let ndim = x.ndim()?;
+        if ndim < 2 {
+            return Ok(None);
+        }
+        let k = x.shape_at(ndim - 1)?;
+        if k < 64 || k % 64 != 0 {
+            return Ok(None);
+        }
+        let outer_scales_2: Option<MxArray> = match self.outer_scale.as_deref() {
+            Some(OuterScale::Nvfp4Seg(seg)) => {
+                if seg.meta.len() == 2
+                    && seg.meta[0].1 == gate_rows
+                    && seg.meta[1].1 == gate_rows.saturating_mul(2)
+                {
+                    Some(seg.scales.clone())
+                } else {
+                    return Ok(None);
+                }
+            }
+            Some(OuterScale::Scalar { .. }) => match self.nvfp4_swiglu_outer_scales_2()? {
+                Some(arr) => Some(arr),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        crate::kernels::hy4::nvfp4_matmul_swiglu_stacked(
+            x,
+            &self.weight,
+            &self.scales,
+            outer_scales_2.as_ref(),
+            cuda_nvfp4_prefill_mode(),
+        )
+    }
+
     fn nvfp4_outer_scale_bf16(&self) -> Result<Option<MxArray>> {
-        let Some(ref outer) = self.outer_scale else {
+        let Some(outer) = self.outer_scale() else {
             return Ok(None);
         };
         if outer.dtype()? == crate::array::DType::BFloat16 {
@@ -8582,20 +9266,40 @@ impl QuantizedLinear {
     }
 
     fn apply_outer_scale_f32(&self, w: MxArray) -> Result<MxArray> {
-        let Some(ref outer) = self.outer_scale else {
-            return Ok(w);
-        };
-        let outer_f32 = if outer.dtype()? == crate::array::DType::Float32 {
-            outer.clone()
-        } else {
-            outer.astype(crate::array::DType::Float32)?
-        };
-        let w_f32 = if w.dtype()? == crate::array::DType::Float32 {
-            w
-        } else {
-            w.astype(crate::array::DType::Float32)?
-        };
-        w_f32.mul(&outer_f32)
+        match self.outer_scale.as_deref() {
+            Some(OuterScale::Scalar { array: outer, .. }) => {
+                let outer_f32 = if outer.dtype()? == crate::array::DType::Float32 {
+                    outer.clone()
+                } else {
+                    outer.astype(crate::array::DType::Float32)?
+                };
+                let w_f32 = if w.dtype()? == crate::array::DType::Float32 {
+                    w
+                } else {
+                    w.astype(crate::array::DType::Float32)?
+                };
+                w_f32.mul(&outer_f32)
+            }
+            Some(OuterScale::Nvfp4Seg(seg)) => {
+                let w_f32 = if w.dtype()? == crate::array::DType::Float32 {
+                    w
+                } else {
+                    w.astype(crate::array::DType::Float32)?
+                };
+                let mut parts = Vec::with_capacity(seg.meta.len());
+                let mut prev_end = 0i64;
+                for &(scale, end) in seg.meta.iter() {
+                    parts.push(
+                        w_f32
+                            .slice_axis(0, prev_end, end)?
+                            .mul_scalar(f64::from(scale))?,
+                    );
+                    prev_end = end;
+                }
+                MxArray::concatenate_many(parts.iter().collect(), Some(0))
+            }
+            None => Ok(w),
+        }
     }
 
     /// Dequantize the arrays in their current forward order. Unlike the public
@@ -8875,18 +9579,40 @@ impl QuantizedLinear {
             )));
         }
         let mut w = MxArray::from_handle(handle, "quantized_linear_rows_dequantize")?;
-        if let Some(ref outer) = self.outer_scale {
-            let outer_f32 = if outer.dtype()? == crate::array::DType::Float32 {
-                outer.clone()
-            } else {
-                outer.astype(crate::array::DType::Float32)?
-            };
-            let w_f32 = if w.dtype()? == crate::array::DType::Float32 {
-                w
-            } else {
-                w.astype(crate::array::DType::Float32)?
-            };
-            w = w_f32.mul(&outer_f32)?;
+        match self.outer_scale.as_deref() {
+            Some(OuterScale::Scalar { array: outer, .. }) => {
+                let outer_f32 = if outer.dtype()? == crate::array::DType::Float32 {
+                    outer.clone()
+                } else {
+                    outer.astype(crate::array::DType::Float32)?
+                };
+                let w_f32 = if w.dtype()? == crate::array::DType::Float32 {
+                    w
+                } else {
+                    w.astype(crate::array::DType::Float32)?
+                };
+                w = w_f32.mul(&outer_f32)?;
+            }
+            Some(OuterScale::Nvfp4Seg(seg)) => {
+                let row_scales: Vec<f32> = row_ids
+                    .iter()
+                    .map(|&r| {
+                        let r64 = i64::from(r);
+                        seg.meta
+                            .iter()
+                            .find(|&&(_, end)| r64 < end)
+                            .map_or(1.0f32, |&(s, _)| s)
+                    })
+                    .collect();
+                let s_arr = MxArray::from_float32(&row_scales, &[row_scales.len() as i64, 1])?;
+                let w_f32 = if w.dtype()? == crate::array::DType::Float32 {
+                    w
+                } else {
+                    w.astype(crate::array::DType::Float32)?
+                };
+                w = w_f32.mul(&s_arr)?;
+            }
+            None => {}
         }
         Ok(w)
     }
@@ -8961,10 +9687,52 @@ impl QuantizedLinear {
 
     pub(crate) fn grouped_moe_plain_projection(&self) -> bool {
         self.bias.is_none()
-            && self.outer_scale.is_none()
+            && !self.has_any_outer_scale()
             && self.hadamard.is_none()
             && self.input_amax.is_none()
             && self.output_layout == QuantizedOutputLayout::Native
+    }
+
+    /// Collect mutable refs to packed weights & sidecars for batched CUDA device promotion.
+    pub(crate) fn collect_cuda_device_arrays<'a>(&'a mut self, out: &mut Vec<&'a mut MxArray>) {
+        out.push(&mut self.weight);
+        out.push(&mut self.scales);
+        if let Some(ref mut b) = self.biases {
+            out.push(b);
+        }
+        if let Some(ref mut bias) = self.bias {
+            out.push(bias);
+        }
+        match self.outer_scale.as_deref_mut() {
+            Some(OuterScale::Scalar { array: os, .. }) => out.push(os),
+            Some(OuterScale::Nvfp4Seg(seg)) => {
+                out.push(&mut seg.scales);
+                out.push(&mut seg.ends);
+            }
+            None => {}
+        }
+        if let Some(ref mut s_w) = self.s_w {
+            out.push(s_w);
+        }
+        if let Some(ref mut q8_f16) = self.q8_scales_f16 {
+            out.push(q8_f16);
+        }
+        if let Some(ref mut ds) = self.decode_sidecars {
+            out.push(&mut ds.0);
+            if let Some(ref mut b) = ds.1 {
+                out.push(b);
+            }
+        }
+        if let Some(ref mut fp8) = self.fp8_dequant_weight {
+            match fp8 {
+                PlainFp8Weight::Transposed(w) | PlainFp8Weight::Source(w) => out.push(w),
+            }
+        }
+    }
+
+    pub(crate) fn refresh_after_cuda_promote(&mut self) {
+        self.clear_cuda_dense_prefill();
+        self.reset_nvfp4_cuda_cache();
     }
 
     /// Promote settled CUDA pinned-host packed weights & sidecars into GPU device memory.
@@ -8982,8 +9750,15 @@ impl QuantizedLinear {
         if let Some(ref mut bias) = self.bias {
             promoted += bias.promote_cuda_device()?;
         }
-        if let Some(ref mut os) = self.outer_scale {
-            promoted += os.promote_cuda_device()?;
+        match self.outer_scale.as_deref_mut() {
+            Some(OuterScale::Scalar { array: os, .. }) => {
+                promoted += os.promote_cuda_device()?;
+            }
+            Some(OuterScale::Nvfp4Seg(seg)) => {
+                promoted += seg.scales.promote_cuda_device()?;
+                promoted += seg.ends.promote_cuda_device()?;
+            }
+            None => {}
         }
         if let Some(ref mut s_w) = self.s_w {
             promoted += s_w.promote_cuda_device()?;
@@ -9815,5 +10590,416 @@ pub mod test_hooks {
         output_rows: i64,
     ) -> Result<Vec<i32>> {
         super::q_gate_block_permutation(num_heads, head_dim, output_rows)
+    }
+}
+
+#[cfg(test)]
+mod nvfp4_fused_wiring_tests {
+    use super::*;
+    use crate::array::DType;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_f32(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let bits = ((self.0 >> 40) as u32) as f32 / ((1u32 << 24) as f32);
+            bits * 2.0 - 1.0
+        }
+        fn vec(&mut self, n: usize, scale: f32) -> Vec<f32> {
+            (0..n).map(|_| self.next_f32() * scale).collect()
+        }
+    }
+
+    fn quantize_nvfp4_ql(
+        rng: &mut Lcg,
+        n: usize,
+        k: usize,
+        outer_scale: Option<f32>,
+    ) -> QuantizedLinear {
+        let w_f32 = MxArray::from_float32(
+            &rng.vec(n * k, 1.0 / (k as f32).sqrt()),
+            &[n as i64, k as i64],
+        )
+        .unwrap();
+        let mut q = std::ptr::null_mut();
+        let mut s = std::ptr::null_mut();
+        let mut b = std::ptr::null_mut();
+        let ok = unsafe {
+            sys::mlx_quantize(
+                w_f32.as_raw_ptr(),
+                NVFP4_GROUP_SIZE,
+                NVFP4_BITS,
+                c"nvfp4".as_ptr(),
+                &mut q,
+                &mut s,
+                &mut b,
+            )
+        };
+        assert!(ok, "mlx_quantize(nvfp4) failed");
+        let w_q = MxArray::from_handle(q, "test_nvfp4_w").unwrap();
+        let s_q = MxArray::from_handle(s, "test_nvfp4_s").unwrap();
+        let mut ql = QuantizedLinear::new(
+            w_q,
+            s_q,
+            None,
+            None,
+            NVFP4_GROUP_SIZE,
+            NVFP4_BITS,
+            NVFP4_MODE.to_string(),
+        );
+        if let Some(os) = outer_scale {
+            ql = ql.with_outer_scale(MxArray::from_float32(&[os], &[1]).unwrap());
+        }
+        ql.eval_packed_arrays("test_nvfp4_ql").unwrap();
+        let _ = ql.ensure_cuda_device();
+        ql
+    }
+
+    fn to_f32_vec(a: &MxArray) -> Vec<f32> {
+        let f = if a.dtype().unwrap() == DType::Float32 {
+            a.clone()
+        } else {
+            a.astype(DType::Float32).unwrap()
+        };
+        MxArray::eval_arrays_with_context(&[&f], "test_to_f32_vec").unwrap();
+        f.to_float32().unwrap().to_vec()
+    }
+
+    fn rel_l2(got: &[f32], want: &[f32]) -> f32 {
+        assert_eq!(got.len(), want.len());
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for (&g, &w) in got.iter().zip(want.iter()) {
+            let d = f64::from(g) - f64::from(w);
+            num += d * d;
+            den += f64::from(w) * f64::from(w);
+        }
+        (num.sqrt() / den.sqrt().max(1e-12)) as f32
+    }
+
+    #[test]
+    fn nvfp4_concat_shared_and_segmented_scales_and_slice_recovery() {
+        let mut rng = Lcg(1337);
+        let k = 256usize;
+
+        // 1. Shared equal outer_scale (4-way q|k|v|gate): coalesces to scalar outer_scale on all backends.
+        let shared = 0.375f32;
+        let q = quantize_nvfp4_ql(&mut rng, 128, k, Some(shared));
+        let k_p = quantize_nvfp4_ql(&mut rng, 64, k, Some(shared));
+        let v_p = quantize_nvfp4_ql(&mut rng, 64, k, Some(shared));
+        let g_p = quantize_nvfp4_ql(&mut rng, 128, k, Some(shared));
+        let mut pending = Vec::new();
+        let mut merged_shared =
+            QuantizedLinear::concat_rows_slice(&[&q, &k_p, &v_p, &g_p], &mut pending)
+                .unwrap()
+                .expect("shared NVFP4 outer_scale merge must succeed");
+        MxArray::eval_arrays_with_context(&pending.iter().collect::<Vec<_>>(), "test_shared_merge")
+            .unwrap();
+        let _ = merged_shared.ensure_cuda_device();
+        assert!(merged_shared.outer_scale().is_some());
+        assert!(!merged_shared.has_nvfp4_seg_scales());
+        let sliced_v = merged_shared.slice_rows(192, 256).unwrap();
+        assert!(!sliced_v.has_nvfp4_seg_scales());
+        assert_eq!(
+            to_f32_vec(sliced_v.outer_scale().unwrap())[0].to_bits(),
+            shared.to_bits()
+        );
+
+        for &m in &[1usize, 8, 32, 64] {
+            let x = MxArray::from_float32(&rng.vec(m * k, 1.0), &[m as i64, k as i64])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let got = to_f32_vec(&merged_shared.forward(&x).unwrap());
+            let ref_cat = MxArray::concatenate_many(
+                vec![
+                    &q.forward(&x).unwrap(),
+                    &k_p.forward(&x).unwrap(),
+                    &v_p.forward(&x).unwrap(),
+                    &g_p.forward(&x).unwrap(),
+                ],
+                Some(-1),
+            )
+            .unwrap();
+            let want = to_f32_vec(&ref_cat);
+            let tol = if m > 32 { 1.2e-1 } else { 1.5e-2 };
+            let err = rel_l2(&got, &want);
+            assert!(err < tol, "shared 4-way M={m}: rel_l2={err:.4e}");
+        }
+
+        // 2. Distinct per-segment outer_scales: 2-way gate_up, 3-way qkv, 4-way qkv_gate, 10-way context_kv.
+        // Non-CUDA backends must decline distinct scales cleanly; CUDA must fuse them.
+        let p0 = quantize_nvfp4_ql(&mut rng, 128, k, Some(0.25));
+        let p1 = quantize_nvfp4_ql(&mut rng, 64, k, Some(0.75));
+        let p2 = quantize_nvfp4_ql(&mut rng, 64, k, Some(1.5));
+        let p3 = quantize_nvfp4_ql(&mut rng, 128, k, Some(0.5));
+        let mut pending = Vec::new();
+        let merged_4 =
+            QuantizedLinear::concat_rows_slice(&[&p0, &p1, &p2, &p3], &mut pending).unwrap();
+        if !crate::accelerator::cuda_ops_available() {
+            assert!(merged_4.is_none());
+            return;
+        }
+        let mut merged_4 = merged_4.expect("CUDA distinct 4-way NVFP4 merge must succeed");
+        MxArray::eval_arrays_with_context(&pending.iter().collect::<Vec<_>>(), "test_seg4_merge")
+            .unwrap();
+        let _ = merged_4.ensure_cuda_device();
+        assert!(merged_4.outer_scale().is_none());
+        assert!(merged_4.has_nvfp4_seg_scales());
+
+        // Single-segment slice_rows recovers exact scalar outer_scale; multi-segment shifts ends.
+        let s_p0 = merged_4.slice_rows(0, 128).unwrap();
+        let s_p1 = merged_4.slice_rows(128, 192).unwrap();
+        let s_p2 = merged_4.slice_rows(192, 256).unwrap();
+        let s_p3 = merged_4.slice_rows(256, 384).unwrap();
+        for (slice, expected) in [(s_p0, 0.25f32), (s_p1, 0.75), (s_p2, 1.5), (s_p3, 0.5)] {
+            assert!(!slice.has_nvfp4_seg_scales());
+            assert_eq!(
+                to_f32_vec(slice.outer_scale().unwrap())[0].to_bits(),
+                expected.to_bits()
+            );
+        }
+        let s_kv = merged_4.slice_rows(128, 256).unwrap();
+        assert!(s_kv.outer_scale().is_none());
+        assert!(s_kv.has_nvfp4_seg_scales());
+        let (kv_s, kv_e) = s_kv.nvfp4_seg_scales_arrays().unwrap();
+        assert_eq!(to_f32_vec(kv_s), vec![0.75f32, 1.5f32]);
+        assert_eq!(kv_e.to_int32().unwrap().as_ref(), &[64i32, 128i32]);
+
+        for &m in &[1usize, 8, 32, 64] {
+            let x = MxArray::from_float32(&rng.vec(m * k, 1.0), &[m as i64, k as i64])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let got = to_f32_vec(&merged_4.forward(&x).unwrap());
+            let want = to_f32_vec(
+                &MxArray::concatenate_many(
+                    vec![
+                        &p0.forward(&x).unwrap(),
+                        &p1.forward(&x).unwrap(),
+                        &p2.forward(&x).unwrap(),
+                        &p3.forward(&x).unwrap(),
+                    ],
+                    Some(-1),
+                )
+                .unwrap(),
+            );
+            let tol = if m > 32 { 1.2e-1 } else { 1.5e-2 };
+            let err = rel_l2(&got, &want);
+            assert!(err < tol, "distinct 4-way M={m}: rel_l2={err:.4e}");
+        }
+
+        // 3-way qkv merge
+        let mut pending = Vec::new();
+        let mut merged_3 = QuantizedLinear::concat_rows_slice(&[&p0, &p1, &p2], &mut pending)
+            .unwrap()
+            .expect("CUDA distinct 3-way qkv merge must succeed");
+        MxArray::eval_arrays_with_context(&pending.iter().collect::<Vec<_>>(), "test_seg3_merge")
+            .unwrap();
+        let _ = merged_3.ensure_cuda_device();
+        let x8 = MxArray::from_float32(&rng.vec(8 * k, 1.0), &[1, 8, k as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let got_3 = to_f32_vec(&merged_3.forward(&x8).unwrap());
+        let want_3 = to_f32_vec(
+            &MxArray::concatenate_many(
+                vec![
+                    &p0.forward(&x8).unwrap(),
+                    &p1.forward(&x8).unwrap(),
+                    &p2.forward(&x8).unwrap(),
+                ],
+                Some(-1),
+            )
+            .unwrap(),
+        );
+        assert!(
+            rel_l2(&got_3, &want_3) < 1.5e-2,
+            "distinct 3-way qkv mismatch"
+        );
+
+        // 10-way context_kv merge
+        let kv_layers: Vec<QuantizedLinear> = (0..10)
+            .map(|i| quantize_nvfp4_ql(&mut rng, 64, k, Some(0.1 * (i as f32 + 1.0))))
+            .collect();
+        let kv_refs: Vec<&QuantizedLinear> = kv_layers.iter().collect();
+        let mut pending = Vec::new();
+        let mut merged_10 = QuantizedLinear::concat_rows_slice(&kv_refs, &mut pending)
+            .unwrap()
+            .expect("CUDA 10-way context_kv merge must succeed");
+        MxArray::eval_arrays_with_context(&pending.iter().collect::<Vec<_>>(), "test_seg10_merge")
+            .unwrap();
+        let _ = merged_10.ensure_cuda_device();
+        let (s10, e10) = merged_10.nvfp4_seg_scales_arrays().unwrap();
+        assert_eq!(s10.shape_at(0).unwrap(), 10);
+        assert_eq!(e10.shape_at(0).unwrap(), 10);
+        let got_10 = to_f32_vec(&merged_10.forward(&x8).unwrap());
+        let outs_10: Vec<MxArray> = kv_layers.iter().map(|l| l.forward(&x8).unwrap()).collect();
+        let want_10 =
+            to_f32_vec(&MxArray::concatenate_many(outs_10.iter().collect(), Some(-1)).unwrap());
+        assert!(
+            rel_l2(&got_10, &want_10) < 1.5e-2,
+            "10-way context_kv mismatch"
+        );
+    }
+
+    #[test]
+    fn nvfp4_mlp_variant_fused_swiglu_matches_unfused() {
+        if !crate::accelerator::cuda_ops_available() {
+            return;
+        }
+        let mut rng = Lcg(2026);
+        let (n, k) = (128usize, 256usize);
+        for &(s_gate, s_up) in &[
+            (None, None),
+            (Some(0.625f32), Some(0.625f32)),
+            (Some(0.4f32), Some(1.3f32)),
+        ] {
+            let gate = quantize_nvfp4_ql(&mut rng, n, k, s_gate);
+            let up = quantize_nvfp4_ql(&mut rng, n, k, s_up);
+            let down = quantize_nvfp4_ql(&mut rng, k, n, Some(0.8));
+            let mut pending = Vec::new();
+            let mut merged = QuantizedLinear::concat_rows_slice(&[&gate, &up], &mut pending)
+                .unwrap()
+                .expect("NVFP4 gate_up merge must succeed");
+            MxArray::eval_arrays_with_context(&pending.iter().collect::<Vec<_>>(), "test_gu_merge")
+                .unwrap();
+            let _ = merged.ensure_cuda_device();
+            let gate_view = merged.slice_rows(0, n as i64).unwrap();
+            let up_view = merged.slice_rows(n as i64, (2 * n) as i64).unwrap();
+            let mlp = MLPVariant::Quantized {
+                gate_proj: gate_view,
+                up_proj: up_view,
+                down_proj: down,
+                gate_up: Some(Box::new((merged, n as i64))),
+            };
+
+            let g_deq_t = gate
+                .dequantized_weight()
+                .unwrap()
+                .astype(DType::Float32)
+                .unwrap()
+                .transpose(Some(&[1, 0]))
+                .unwrap();
+            let u_deq_t = up
+                .dequantized_weight()
+                .unwrap()
+                .astype(DType::Float32)
+                .unwrap()
+                .transpose(Some(&[1, 0]))
+                .unwrap();
+            for &m in &[1usize, 8, 16, 24, 32, 64] {
+                let x = MxArray::from_float32(&rng.vec(m * k, 1.0), &[1, m as i64, k as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let activated = match &mlp {
+                    MLPVariant::Quantized {
+                        gate_proj,
+                        up_proj,
+                        gate_up,
+                        ..
+                    } => MLPVariant::quantized_activated(&x, gate_proj, up_proj, gate_up).unwrap(),
+                    _ => unreachable!(),
+                };
+                let x_f32 = x.astype(DType::Float32).unwrap();
+                let g_ref = x_f32.matmul(&g_deq_t).unwrap();
+                let u_ref = x_f32.matmul(&u_deq_t).unwrap();
+                let want = Activations::swiglu_compiled(&g_ref, &u_ref).unwrap();
+                let err = rel_l2(&to_f32_vec(&activated), &to_f32_vec(&want));
+                // M <= 16 runs exact W4A16 (GEMV / BF16-TC); M >= 17 runs Blackwell W4A4 FP4-act.
+                let tol = if m <= 16 { 2.0e-2 } else { 0.20 };
+                assert!(
+                    err < tol,
+                    "MLPVariant NVFP4 SwiGLU M={m} scales=({s_gate:?},{s_up:?}): rel_l2={err:.4e} (tol={tol})"
+                );
+            }
+            // Exact E2M1 activations verify zero scale/lane/Split-K error (< 5e-3) across
+            // both M <= 16 and M = 24, 32 (`cand_d1_bk512`).
+            const E2M1_EXACT: [f32; 15] = [
+                -6.0, -4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+            ];
+            for &m in &[8usize, 24, 32] {
+                let x_ex_vals: Vec<f32> = (0..m * k)
+                    .map(|i| E2M1_EXACT[(i * 7 + 1) % E2M1_EXACT.len()])
+                    .collect();
+                let x_ex = MxArray::from_float32(&x_ex_vals, &[1, m as i64, k as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let activated_ex = match &mlp {
+                    MLPVariant::Quantized {
+                        gate_proj,
+                        up_proj,
+                        gate_up,
+                        ..
+                    } => {
+                        MLPVariant::quantized_activated(&x_ex, gate_proj, up_proj, gate_up).unwrap()
+                    }
+                    _ => unreachable!(),
+                };
+                let x_ex_f32 = x_ex.astype(DType::Float32).unwrap();
+                let want_ex = Activations::swiglu_compiled(
+                    &x_ex_f32.matmul(&g_deq_t).unwrap(),
+                    &x_ex_f32.matmul(&u_deq_t).unwrap(),
+                )
+                .unwrap();
+                let err_ex = rel_l2(&to_f32_vec(&activated_ex), &to_f32_vec(&want_ex));
+                assert!(
+                    err_ex < 5e-3,
+                    "MLPVariant NVFP4 SwiGLU exact-E2M1 M={m} scales=({s_gate:?},{s_up:?}): rel_l2={err_ex:.4e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nvfp4_forward_keep_f32_preserves_float32_at_m32_and_m33() {
+        let mut rng = Lcg(9001);
+        let (n, k) = (128usize, 256usize);
+        let ql = quantize_nvfp4_ql(&mut rng, n, k, Some(0.375));
+        let w_deq_t = ql
+            .dequantized_weight()
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .transpose(Some(&[1, 0]))
+            .unwrap();
+        let layer = LinearProj::Quantized(ql);
+
+        for &m in &[32usize, 33] {
+            let x = MxArray::from_float32(&rng.vec(m * k, 1.0), &[1, m as i64, k as i64])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let want = to_f32_vec(&x.astype(DType::Float32).unwrap().matmul(&w_deq_t).unwrap());
+
+            let y_direct = match &layer {
+                LinearProj::Quantized(q) => q.forward_keep_f32(&x).unwrap(),
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                y_direct.dtype().unwrap(),
+                DType::Float32,
+                "QuantizedLinear::forward_keep_f32 must preserve Float32 at M={m}"
+            );
+            let err_direct = rel_l2(&to_f32_vec(&y_direct), &want);
+            assert!(
+                err_direct < 2.0e-2,
+                "QuantizedLinear::forward_keep_f32 M={m}: rel_l2={err_direct:.4e}"
+            );
+
+            let y_logits = layer.forward_logits_keep_f32(&x).unwrap();
+            assert_eq!(
+                y_logits.dtype().unwrap(),
+                DType::Float32,
+                "LinearProj::forward_logits_keep_f32 must preserve Float32 at M={m}"
+            );
+            let err_logits = rel_l2(&to_f32_vec(&y_logits), &want);
+            assert!(
+                err_logits < 2.0e-2,
+                "LinearProj::forward_logits_keep_f32 M={m}: rel_l2={err_logits:.4e}"
+            );
+        }
     }
 }

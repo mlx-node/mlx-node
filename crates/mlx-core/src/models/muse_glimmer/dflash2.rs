@@ -56,6 +56,17 @@ impl DFlash2TargetView for MuseGlimmerTargetView<'_> {
     }
 
     fn logits(&mut self, hidden: &MxArray) -> Result<MxArray> {
+        if let Some(LinearProj::Quantized(ql)) = self.lm_head {
+            if crate::accelerator::cuda_ops_available()
+                && ql.is_q4k_uniform()
+                && let Some(logits) = ql.try_q4k_head_f32(hidden)?
+            {
+                return Ok(logits);
+            }
+            if let Some(logits) = ql.try_cuda_nvfp4_lm_head_f32(hidden)? {
+                return Ok(logits);
+            }
+        }
         crate::models::forward::project_logits(hidden, self.lm_head, self.embed_tokens)
     }
 
@@ -194,6 +205,18 @@ pub fn discover_muse_dflash2_candidates(
         push_if_valid(dir.join("draft"));
     }
 
+    const QUANT_TAGS: &[&str] = &["nvfp4", "mxfp8", "int4", "fp8", "q8", "q6", "q4"];
+    let target_names: Vec<String> = base_dirs
+        .iter()
+        .filter_map(|d| d.file_name())
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let target_quant_tags: Vec<&'static str> = QUANT_TAGS
+        .iter()
+        .copied()
+        .filter(|tag| target_names.iter().any(|name| name.contains(tag)))
+        .collect();
+
     let mut search_roots = Vec::new();
     let mut seen_roots = HashSet::new();
     for dir in &base_dirs {
@@ -211,23 +234,44 @@ pub fn discover_muse_dflash2_candidates(
         let Ok(entries) = fs::read_dir(root) else {
             continue;
         };
-        let mut named = Vec::new();
-        let mut others = Vec::new();
+        let mut ranked: Vec<(u8, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_dir() {
                 continue;
             }
             let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if lower.contains("muse") && lower.contains("dflash2") {
-                named.push(path);
-            } else if lower != "draft" {
-                others.push(path);
+            if lower == "draft" {
+                continue;
             }
+            let exact_stem = target_names.iter().any(|t| {
+                lower == format!("{t}-assistant")
+                    || lower == format!("{t}_assistant")
+                    || lower == format!("{t}-dflash2")
+                    || lower == format!("{t}_dflash2")
+            });
+            let is_draft_named = lower.contains("dflash2") || lower.contains("assistant");
+            let is_muse_draft = lower.contains("muse") && is_draft_named;
+            let matches_target_quant = !target_quant_tags.is_empty()
+                && target_quant_tags.iter().any(|tag| lower.contains(tag));
+            let has_other_quant = QUANT_TAGS
+                .iter()
+                .any(|tag| lower.contains(tag) && !target_quant_tags.contains(tag));
+            let tier = if exact_stem {
+                0
+            } else if is_muse_draft && matches_target_quant {
+                1
+            } else if is_muse_draft && !has_other_quant {
+                2
+            } else if is_muse_draft {
+                3
+            } else {
+                4
+            };
+            ranked.push((tier, path));
         }
-        named.sort();
-        others.sort();
-        for cand in named.into_iter().chain(others) {
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, cand) in ranked {
             push_if_valid(cand);
         }
     }
@@ -1366,4 +1410,85 @@ fn truncate_proposal(proposal: &mut DsparkProposal, cap: usize) -> Result<()> {
         probs.truncate(cap);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod discover_candidate_ranking_tests {
+    use super::*;
+
+    fn write_stub_dflash2_dir(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let cfg = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 64,
+                "conv_kernel_size": 2,
+                "mask_token_id": 0,
+                "selector_rank": 16,
+                "selector_top_k": 4,
+                "target_layer_ids": [0]
+            },
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "is_causal": false,
+            "layer_types": ["sliding_attention"],
+            "max_position_embeddings": 4096,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "num_target_layers": 2,
+            "head_dim": 64,
+            "vocab_size": 1024,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+            "sliding_window": 64
+        });
+        fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+        fs::write(dir.join("model.safetensors"), b"stub").unwrap();
+    }
+
+    #[test]
+    fn discover_ranks_matching_quant_assistant_first() {
+        let root =
+            std::env::temp_dir().join(format!("muse_dflash2_rank_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let target = root.join("Muse-Glimmer-1.5-30B-NVFP4");
+        let int4_asst = root.join("Muse-Glimmer-1.5-30B-INT4-assistant");
+        let plain_asst = root.join("Muse-Glimmer-1.5-30B-assistant");
+        let nvfp4_asst = root.join("Muse-Glimmer-1.5-30B-NVFP4-assistant");
+        fs::create_dir_all(&target).unwrap();
+        write_stub_dflash2_dir(&int4_asst);
+        write_stub_dflash2_dir(&plain_asst);
+        write_stub_dflash2_dir(&nvfp4_asst);
+
+        let shape = DFlash2TargetShape {
+            hidden_size: 128,
+            vocab_size: 1024,
+            valid_vocab_size: 1024,
+            num_layers: 2,
+            final_logit_softcapping: None,
+            reads_layer_inputs: false,
+        };
+        let found = discover_muse_dflash2_candidates(&target, &target, shape);
+        assert_eq!(
+            found.len(),
+            3,
+            "expected 3 valid sibling drafts, got {found:?}"
+        );
+        assert_eq!(
+            found[0], nvfp4_asst,
+            "exact NVFP4 assistant must rank first"
+        );
+        assert_eq!(
+            found[1], plain_asst,
+            "generic assistant must rank ahead of mismatched INT4"
+        );
+        assert_eq!(
+            found[2], int4_asst,
+            "mismatched INT4 assistant must rank last"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
