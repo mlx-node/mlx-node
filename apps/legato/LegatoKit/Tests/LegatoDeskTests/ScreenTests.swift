@@ -60,8 +60,8 @@
     @Test func emptyLinesGo() { #expect(join("\nNew window \n\n\n Open file\n") == "New window\nOpen file") }
   }
 
-  /// On the virtual Mac of the CI, macOS 27.0 finds no text in any picture and gives no error. macOS 26 does find it
-  /// there, and so does macOS 27.2 on a real Mac.
+  /// On the virtual Mac of the CI, macOS 27.0 cannot compile its own model for text (`e5rt_e5_compiler_compile call
+  /// failed`). The analyzer then gives an empty text and no error. macOS 26 reads the text there.
   private let readsPictures: Bool = {
     guard #available(macOS 27, *) else { return true }
     var isVirtual: Int32 = 0

@@ -177,6 +177,8 @@ shortcut ─► picture of each display ─► overlay with that picture ─► 
 
 - The picture is taken first, so an open menu stays in it, and the overlay never is.
 - VisionKit `ImageAnalyzer` reads it on the Mac. The accurate mode of Vision takes 25 s at its first call.
+- Limit: when macOS cannot start its own model for text, the analyzer gives an empty text and no error, and Legato says
+  that there is no text. Seen on a virtual Mac with macOS 27.0.
 - The picture never goes to a model or to a file. The prompt says that the line breaks can be wrong.
 - "Copy the text at once" is a switch. When the person copied something else while the picture was read, that stays, and
   the panel opens with the text. No model gets it before the person starts.
