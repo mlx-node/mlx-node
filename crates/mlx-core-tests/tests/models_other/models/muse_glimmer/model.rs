@@ -1213,6 +1213,144 @@ mod state_disk_breakpoint_tests {
         let _ = std::fs::remove_dir_all(&work);
     }
 
+    #[test]
+    fn persistent_state_disk_identity_isolates_cuda_nvfp4_math_modes() {
+        use mlx_core::kernels::hy4::Nvfp4PrefillMode;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_inner;
+        use mlx_core::models::muse_glimmer::state_disk::{
+            cuda_forward_arith_version_with_nvfp4_mode, cuda_nvfp4_math_mode_tag,
+        };
+
+        let arith_auto_fp4 = cuda_forward_arith_version_with_nvfp4_mode(cuda_nvfp4_math_mode_tag(
+            12,
+            Nvfp4PrefillMode::Auto,
+            true,
+        ));
+        let arith_auto_bf16 = cuda_forward_arith_version_with_nvfp4_mode(cuda_nvfp4_math_mode_tag(
+            12,
+            Nvfp4PrefillMode::Auto,
+            false,
+        ));
+        let arith_bf16tc = cuda_forward_arith_version_with_nvfp4_mode(cuda_nvfp4_math_mode_tag(
+            12,
+            Nvfp4PrefillMode::Bf16Tc,
+            true,
+        ));
+        assert_ne!(arith_auto_fp4, arith_auto_bf16);
+        assert_ne!(arith_auto_fp4, arith_bf16tc);
+        assert_ne!(arith_auto_bf16, arith_bf16tc);
+
+        let Some(mut inner) = seeded_inner(2039) else {
+            return;
+        };
+        let _guard = CheckpointIntervalGuard::set(Some(64));
+
+        let work = std::env::temp_dir().join(format!(
+            "mlx-muse-nvfp4-mode-id-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let cache_dir = work.join("cache");
+        let model_dir = work.join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+
+        // Persist a prompt prefix under Blackwell Auto + FP4-act (`v4:nvfp4=auto-fp4act`).
+        assert_eq!(
+            inner
+                .attach_persistent_state_disk_with_arith_for_test(
+                    &cache_dir,
+                    &model_dir,
+                    None,
+                    &arith_auto_fp4,
+                )
+                .unwrap(),
+            0
+        );
+        let prompt: Vec<u32> = (1..=35).map(|t| (t % 55) as u32 + 1).collect();
+        let seq = 14u32;
+        let prefix = match inner
+            .prepare_scheduled_prefix(seq, &prompt, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Ready(p) => p,
+            ScheduledPrefixAdmission::Waiting { .. } => panic!("cold prompt must admit Ready"),
+        };
+        inner.activate_paged_seq(seq).unwrap();
+        inner
+            .run_scheduled_prefill_slice(
+                seq,
+                &prompt,
+                &prefix,
+                0,
+                prompt.len(),
+                Stream::default(DeviceType::Gpu),
+                true,
+            )
+            .unwrap()
+            .unwrap()
+            .eval();
+        assert_eq!(inner.scheduled_prefix_probe(&prompt, 0), 32);
+        inner.scheduled_turn_closed(seq);
+        assert!(inner.close_state_disk_for_test(Instant::now() + Duration::from_secs(10)));
+        drop(inner);
+
+        // Restart #1 under `MLX_HY4_NVFP4_PREFILL_MODE=bf16` (`v4:nvfp4=bf16tc`) must NOT adopt.
+        let mut restarted_bf16 = seeded_inner(2039).unwrap();
+        let adopted_bf16 = restarted_bf16
+            .attach_persistent_state_disk_with_arith_for_test(
+                &cache_dir,
+                &model_dir,
+                None,
+                &arith_bf16tc,
+            )
+            .unwrap();
+        assert_eq!(
+            adopted_bf16, 0,
+            "bf16tc restart must not adopt a prefix computed under auto-fp4act"
+        );
+        assert_eq!(restarted_bf16.scheduled_prefix_probe(&prompt, 0), 0);
+        let _ = restarted_bf16.close_state_disk_for_test(Instant::now() + Duration::from_secs(10));
+        drop(restarted_bf16);
+
+        // Restart #2 under `MLX_HY4_NVFP4_FP4_ACT=0` (`v4:nvfp4=auto-bf16act`) must NOT adopt.
+        let mut restarted_no_fp4act = seeded_inner(2039).unwrap();
+        let adopted_no_fp4act = restarted_no_fp4act
+            .attach_persistent_state_disk_with_arith_for_test(
+                &cache_dir,
+                &model_dir,
+                None,
+                &arith_auto_bf16,
+            )
+            .unwrap();
+        assert_eq!(
+            adopted_no_fp4act, 0,
+            "auto-bf16act restart must not adopt a prefix computed under auto-fp4act"
+        );
+        assert_eq!(restarted_no_fp4act.scheduled_prefix_probe(&prompt, 0), 0);
+        let _ =
+            restarted_no_fp4act.close_state_disk_for_test(Instant::now() + Duration::from_secs(10));
+        drop(restarted_no_fp4act);
+
+        // Restart #3 under the matching `v4:nvfp4=auto-fp4act` mode MUST adopt the prefix.
+        let mut restarted_same = seeded_inner(2039).unwrap();
+        let adopted_same = restarted_same
+            .attach_persistent_state_disk_with_arith_for_test(
+                &cache_dir,
+                &model_dir,
+                None,
+                &arith_auto_fp4,
+            )
+            .unwrap();
+        assert!(
+            adopted_same >= 1,
+            "matching auto-fp4act restart must adopt the persisted prefix"
+        );
+        assert_eq!(restarted_same.scheduled_prefix_probe(&prompt, 0), 32);
+        let _ = restarted_same.close_state_disk_for_test(Instant::now() + Duration::from_secs(10));
+        drop(restarted_same);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn waiting_for_ssd_reads_swa_blob_off_model_thread_for_cold_and_hot_chains() {

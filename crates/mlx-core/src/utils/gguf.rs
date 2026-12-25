@@ -2581,14 +2581,14 @@ fn is_inkling2_dspark_gguf_impl(metadata: &HashMap<String, GgufMetaValue>) -> bo
             == Some("inkling2")
 }
 
-/// The three names a quantized tensor group ships under. Both GGUF quant
-/// importers emit the same trio: `load_quantized_tensor` (affine Q4_0/Q4_1/Q5_1/Q8_0)
-/// and `load_kquant_repack` (supported K/IQ formats) each write `{base}.weight` plus a
-/// `{base}.scales` / `{base}.biases` sidecar pair. Loaders probe the sidecar by
-/// name to decide a tensor is quantized (e.g. `embed_tokens.scales`), so a
+/// The suffixes a quantized tensor group can ship under. Affine / K-quant
+/// importers emit `{base}.weight` plus `{base}.scales` / `{base}.biases`, while
+/// NVFP4 ModelOpt checkpoints carry optional scalar `{base}.scale` (outer
+/// tensor scale) and `{base}.input_scale` sidecars. Loaders probe the sidecar
+/// by name to decide a tensor is quantized (e.g. `embed_tokens.scales`), so a
 /// rename that moves only `.weight` strands the sidecars under their old names
 /// and the group silently degrades to a bare packed weight.
-const QUANT_GROUP_SUFFIXES: [&str; 4] = [".weight", ".scales", ".biases", ".scale"];
+const QUANT_GROUP_SUFFIXES: [&str; 5] = [".weight", ".scales", ".biases", ".scale", ".input_scale"];
 
 /// Rename `{from_base}` to `{to_base}` for a global tensor, carrying whichever
 /// of the canonical quant-group suffixes the key uses.
@@ -2902,7 +2902,7 @@ fn muse_glimmer_dflash_name_to_hf(name: &str) -> Option<String> {
         return Some("candidate_selector.predecessor_codebook".to_string());
     }
     if let Some(suffix) = name.strip_prefix("selector_predecessor")
-        && QUANT_GROUP_SUFFIXES.contains(&suffix)
+        && matches!(suffix, ".scales" | ".biases")
     {
         return Some(format!("candidate_selector.predecessor_codebook{suffix}"));
     }
@@ -2910,7 +2910,7 @@ fn muse_glimmer_dflash_name_to_hf(name: &str) -> Option<String> {
         return Some("candidate_selector.successor_codebook".to_string());
     }
     if let Some(suffix) = name.strip_prefix("selector_successor")
-        && QUANT_GROUP_SUFFIXES.contains(&suffix)
+        && matches!(suffix, ".scales" | ".biases")
     {
         return Some(format!("candidate_selector.successor_codebook{suffix}"));
     }
@@ -6650,6 +6650,43 @@ fn validate_muse_dflash_tensor_descriptors_with_vocab(
         }
         actual
     };
+    let validate_nvfp4_scalar_sidecars = |weight_name: &str,
+                                          tensor: &GgufTensorInfo,
+                                          expected_names: &mut std::collections::HashSet<
+        String,
+    >|
+     -> Result<()> {
+        if tensor.tensor_type != GgufTensorType::NVFP4 {
+            return Ok(());
+        }
+        let Some(base) = weight_name.strip_suffix(".weight") else {
+            return Ok(());
+        };
+        for suffix in [".scale", ".input_scale"] {
+            let sidecar_name = format!("{base}{suffix}");
+            let Some(sidecar) = descriptors.get(sidecar_name.as_str()) else {
+                continue;
+            };
+            if !matches!(
+                sidecar.tensor_type,
+                GgufTensorType::F32 | GgufTensorType::F16 | GgufTensorType::BF16
+            ) {
+                return Err(Error::from_reason(format!(
+                    "DFlash GGUF NVFP4 scale tensor '{sidecar_name}' has unsupported type {:?}; expected F32, F16, or BF16",
+                    sidecar.tensor_type
+                )));
+            }
+            let actual = trim_leading_ones(&sidecar.dims, 1);
+            if actual != [1] && !actual.is_empty() {
+                return Err(Error::from_reason(format!(
+                    "DFlash GGUF NVFP4 scale tensor '{sidecar_name}' has MLX shape {actual:?}; expected scalar [1] or []"
+                )));
+            }
+            expected_names.insert(sidecar_name);
+        }
+        Ok(())
+    };
+
     let mut expected_names = std::collections::HashSet::<String>::with_capacity(
         required.len() + if dflash2_selector.is_some() { 2 } else { 0 },
     );
@@ -6662,6 +6699,9 @@ fn validate_muse_dflash_tensor_descriptors_with_vocab(
             return Err(Error::from_reason(format!(
                 "DFlash GGUF tensor '{name}' has MLX shape {actual:?}; expected {expected:?} from dflash_config"
             )));
+        }
+        if !name.ends_with("_norm.weight") {
+            validate_nvfp4_scalar_sidecars(&name, tensor, &mut expected_names)?;
         }
         expected_names.insert(name);
     }
@@ -6698,6 +6738,9 @@ fn validate_muse_dflash_tensor_descriptors_with_vocab(
             } else {
                 codebook_vocab = Some(vocab);
             }
+            // Selector codebooks load via `Embedding` (weight + optional `.scales`/`.biases`),
+            // never linear `.scale`/`.input_scale` sidecars, so reject scaled codebooks here
+            // rather than passing preflight and failing during DFlash2 load.
             expected_names.insert(name.to_string());
         }
     }
@@ -6903,14 +6946,37 @@ pub(super) fn convert_tensor_dtype(arr: MxArray, target: DType) -> Result<MxArra
 
 // ── NAPI Export ──────────────────────────────────────────────────────────────
 
+fn preflight_muse_dflash_gguf_parsed(
+    gguf: &GgufFile,
+    input_path: &Path,
+    target_config_json: &serde_json::Value,
+) -> Result<()> {
+    super::gguf_source::reject_split(gguf, input_path)?;
+    source_quantization_profiles(gguf, true)?;
+    let mut target = target_config_json.clone();
+    target["dflash_config"] = muse_dflash_config_value(gguf)?;
+    let merged = serde_json::to_string(&target).map_err(|error| {
+        Error::from_reason(format!("Failed to serialize DFlash preflight: {error}"))
+    })?;
+    let validated = crate::models::muse_glimmer::config::MuseGlimmerConfig::from_json_str(&merged)?;
+    validate_muse_dflash_tensor_descriptors_with_vocab(
+        gguf,
+        validated
+            .dflash_config
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("validated DFlash config must be present"))?,
+        Some(validated.text_config.vocab_size),
+    )?;
+    Ok(())
+}
+
 /// Header-only DFlash validation for the CLI's transactional ordering. This
 /// runs before the primary conversion touches its output directory.
 #[napi]
 pub fn preflight_muse_dflash_gguf(input_path: String, target_config_dir: String) -> Result<()> {
     let gguf = parse_gguf(&input_path)?;
     super::gguf_source::reject_split(&gguf, Path::new(&input_path))?;
-    source_quantization_profiles(&gguf, true)?;
-    let mut target: serde_json::Value = serde_json::from_str(
+    let target: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(Path::new(&target_config_dir).join("config.json")).map_err(
             |error| {
                 Error::from_reason(format!(
@@ -6920,20 +6986,7 @@ pub fn preflight_muse_dflash_gguf(input_path: String, target_config_dir: String)
         )?,
     )
     .map_err(|error| Error::from_reason(format!("Invalid Muse-Glimmer target config: {error}")))?;
-    target["dflash_config"] = muse_dflash_config_value(&gguf)?;
-    let merged = serde_json::to_string(&target).map_err(|error| {
-        Error::from_reason(format!("Failed to serialize DFlash preflight: {error}"))
-    })?;
-    let validated = crate::models::muse_glimmer::config::MuseGlimmerConfig::from_json_str(&merged)?;
-    validate_muse_dflash_tensor_descriptors_with_vocab(
-        &gguf,
-        validated
-            .dflash_config
-            .as_ref()
-            .ok_or_else(|| Error::from_reason("validated DFlash config must be present"))?,
-        Some(validated.text_config.vocab_size),
-    )?;
-    Ok(())
+    preflight_muse_dflash_gguf_parsed(&gguf, Path::new(&input_path), &target)
 }
 
 #[napi(object)]
@@ -10143,9 +10196,61 @@ fn gemma4_native_preflight(input: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
     Ok((input, companion))
 }
 
+fn is_gguf_name_separator(b: u8) -> bool {
+    matches!(b, b'-' | b'_' | b'.')
+}
+
+/// True when ASCII `token` appears in lowercase `base_lower` bounded by the
+/// string edge or a GGUF name separator (`-`, `_`, `.`).
+fn has_gguf_name_token(base_lower: &str, token: &str) -> bool {
+    let haystack = base_lower.as_bytes();
+    let needle = token.as_bytes();
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    for at in 0..=(haystack.len() - needle.len()) {
+        if &haystack[at..at + needle.len()] == needle {
+            let left_ok = at == 0 || is_gguf_name_separator(haystack[at - 1]);
+            let end = at + needle.len();
+            let right_ok = end == haystack.len() || is_gguf_name_separator(haystack[end]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Deterministic precision tier preference for Muse-Glimmer DFlash companions:
+/// `NVFP4` > `Q8_0`/`Q8` > `BF16` > `F16`/`F32` > `Q4_K_M`/`Q4_K`/`Q4_0` > other.
+fn muse_glimmer_dflash_dtype_tier(path: &Path) -> u8 {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let base = name.strip_suffix(".gguf").unwrap_or(&name);
+    const TIERS: &[&[&str]] = &[
+        &["nvfp4"],
+        &["q8_0", "q8"],
+        &["bf16"],
+        &["f16", "f32"],
+        &["q4_k_m", "q4_k", "q4_0"],
+    ];
+    for (tier, tokens) in TIERS.iter().enumerate() {
+        if tokens.iter().any(|token| has_gguf_name_token(base, token)) {
+            return tier as u8;
+        }
+    }
+    TIERS.len() as u8
+}
+
 /// Prefer an explicitly paired draft, then the publisher's shared K-quant
-/// draft. Otherwise a single DFlash artifact is unambiguous. Draft geometry
-/// and the complete tensor inventory are validated before any target import.
+/// draft. Otherwise scan `parent`, `parent/dflash`, and `parent/draft`
+/// together and pick the unique highest-priority precision tier
+/// (`NVFP4` > `Q8_0`/`Q8` > `BF16` > `F16`/`F32` > `Q4_K_M`/`Q4_K`/`Q4_0` >
+/// other), failing closed on a tie at the best tier. Draft geometry and the
+/// complete tensor inventory are validated before any target import.
 fn muse_glimmer_native_draft(input: &Path) -> Result<Option<PathBuf>> {
     let parent = input.parent().unwrap_or(Path::new("."));
     let exact = parent.join(format!(
@@ -10171,40 +10276,118 @@ fn muse_glimmer_native_draft(input: &Path) -> Result<Option<PathBuf>> {
             return Ok(Some(preferred.canonicalize()?));
         }
     }
-    let scan_dflash_dir = |dir: &Path, out: &mut Vec<PathBuf>| -> Result<()> {
-        if !dir.is_dir() {
-            return Ok(());
+    let mut by_canonical: HashMap<PathBuf, u8> = HashMap::new();
+    let mut target_config_json: Option<serde_json::Value> = None;
+    let mut config_error: Option<Error> = None;
+    let mut scan_dflash_dir = |dir: &Path| {
+        if !dir.is_dir() || config_error.is_some() {
+            return;
         }
-        for entry in fs::read_dir(dir)? {
-            let path = entry?.path();
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                warn!(
+                    "Muse-Glimmer: failed to scan '{}' for DFlash companions ({err}); skipping",
+                    dir.display()
+                );
+                return;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let path = entry.path();
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             let lower = name.to_ascii_lowercase();
-            if path.is_file()
-                && lower.starts_with("dflash-")
-                && lower.ends_with(".gguf")
-                && is_muse_glimmer_dflash_gguf(&parse_gguf(&path)?.metadata)
-            {
-                out.push(path.canonicalize()?);
+            if !(path.is_file() && lower.starts_with("dflash-") && lower.ends_with(".gguf")) {
+                continue;
+            }
+            match parse_gguf(&path) {
+                Ok(parsed) if is_muse_glimmer_dflash_gguf(&parsed.metadata) => {
+                    let target_cfg = match target_config_json.as_ref() {
+                        Some(cfg) => cfg,
+                        None => {
+                            let cfg_path = parent.join("config.json");
+                            match fs::read_to_string(&cfg_path)
+                                .map_err(|err| {
+                                    Error::from_reason(format!(
+                                        "Muse-Glimmer draft discovery could not read target config '{}': {err}",
+                                        cfg_path.display()
+                                    ))
+                                })
+                                .and_then(|raw| {
+                                    serde_json::from_str::<serde_json::Value>(&raw).map_err(|err| {
+                                        Error::from_reason(format!(
+                                            "Invalid Muse-Glimmer target config '{}': {err}",
+                                            cfg_path.display()
+                                        ))
+                                    })
+                                }) {
+                                Ok(cfg) => target_config_json.insert(cfg),
+                                Err(err) => {
+                                    config_error = Some(err);
+                                    return;
+                                }
+                            }
+                        }
+                    };
+                    if let Err(err) = preflight_muse_dflash_gguf_parsed(&parsed, &path, target_cfg)
+                    {
+                        warn!(
+                            "Muse-Glimmer: ignoring incompatible DFlash candidate '{}': {}",
+                            path.display(),
+                            err.reason
+                        );
+                        continue;
+                    }
+                    // Rank by logical filename so symlinked cache blobs keep their
+                    // precision token, while deduplicating by canonical path.
+                    let tier = muse_glimmer_dflash_dtype_tier(&path);
+                    match path.canonicalize() {
+                        Ok(canon) => {
+                            by_canonical
+                                .entry(canon)
+                                .and_modify(|existing| *existing = (*existing).min(tier))
+                                .or_insert(tier);
+                        }
+                        Err(err) => warn!(
+                            "Muse-Glimmer: failed to canonicalize DFlash candidate '{}': {err}; skipping",
+                            path.display()
+                        ),
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => warn!(
+                    "Muse-Glimmer: ignoring unreadable DFlash candidate '{}': {err}",
+                    path.display()
+                ),
             }
         }
-        Ok(())
     };
-    let mut candidates = Vec::new();
-    scan_dflash_dir(parent, &mut candidates)?;
-    if candidates.is_empty() {
-        for sub in ["dflash", "draft"] {
-            scan_dflash_dir(&parent.join(sub), &mut candidates)?;
-        }
+    scan_dflash_dir(parent);
+    for sub in ["dflash", "draft"] {
+        scan_dflash_dir(&parent.join(sub));
     }
-    match candidates.len() {
-        0 => Ok(None),
-        1 => Ok(candidates.pop()),
-        _ => Err(Error::from_reason(format!(
-            "Ambiguous Muse-Glimmer DFlash companions beside '{}'; name the matching companion '{}'",
-            input.display(),
-            exact.display()
-        ))),
+    if let Some(err) = config_error {
+        return Err(err);
     }
+    if by_canonical.is_empty() {
+        return Ok(None);
+    }
+    let best_tier = by_canonical.values().copied().min().unwrap_or(u8::MAX);
+    let mut at_best: Vec<PathBuf> = by_canonical
+        .into_iter()
+        .filter_map(|(path, tier)| (tier == best_tier).then_some(path))
+        .collect();
+    if at_best.len() == 1 {
+        return Ok(at_best.pop());
+    }
+    Err(Error::from_reason(format!(
+        "Ambiguous Muse-Glimmer DFlash companions beside '{}'; name the matching companion '{}'",
+        input.display(),
+        exact.display()
+    )))
 }
 
 fn muse_glimmer_native_preflight(
@@ -11918,5 +12101,476 @@ pub mod gguf_test_hooks {
 
     pub fn muse_glimmer_native_draft(input: &Path) -> Result<Option<PathBuf>> {
         super::muse_glimmer_native_draft(input)
+    }
+}
+
+#[cfg(test)]
+mod nvfp4_dflash_tests {
+    use super::*;
+    use crate::models::muse_glimmer::config::MuseGlimmerDFlashConfig;
+    use crate::utils::gguf_test_fixtures::{
+        complete_muse_glimmer_dflash_metadata, muse_native_draft_fixture, muse_native_fixture,
+    };
+
+    fn test_dflash_config() -> MuseGlimmerDFlashConfig {
+        MuseGlimmerDFlashConfig {
+            num_hidden_layers: 1,
+            block_size: 16,
+            hidden_size: 128,
+            intermediate_size: 256,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 64,
+            sliding_window: 2048,
+            max_position_embeddings: 8192,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+            target_layers: vec![0, 1],
+            mask_token_id: 10,
+            causal: false,
+            conv_kernel_size: None,
+            conv_group_size: None,
+            selector_rank: None,
+            selector_top_k: None,
+            rope_layout: None,
+        }
+    }
+
+    fn tensor_info(name: &str, mlx_shape: &[u64], tensor_type: GgufTensorType) -> GgufTensorInfo {
+        let dims: Vec<u64> = mlx_shape.iter().rev().copied().collect();
+        GgufTensorInfo {
+            name: name.to_string(),
+            n_dims: dims.len() as u32,
+            dims,
+            tensor_type,
+            offset: 0,
+        }
+    }
+
+    fn nvfp4_dflash_gguf(linear_ty: GgufTensorType, extras: Vec<GgufTensorInfo>) -> GgufFile {
+        let mut metadata = complete_muse_glimmer_dflash_metadata();
+        metadata.insert("dflash.block_count".into(), GgufMetaValue::Uint32(1));
+        metadata.insert("dflash.embedding_length".into(), GgufMetaValue::Uint32(128));
+        metadata.insert(
+            "dflash.feed_forward_length".into(),
+            GgufMetaValue::Uint32(256),
+        );
+        metadata.insert(
+            "dflash.attention.head_count".into(),
+            GgufMetaValue::Uint32(2),
+        );
+        metadata.insert(
+            "dflash.attention.head_count_kv".into(),
+            GgufMetaValue::Uint32(1),
+        );
+        metadata.insert(
+            "dflash.attention.key_length".into(),
+            GgufMetaValue::Uint32(64),
+        );
+        metadata.insert(
+            "dflash.target_layer_ids".into(),
+            GgufMetaValue::ArrayI32(vec![0, 1]),
+        );
+        metadata.insert("dflash.mask_token_id".into(), GgufMetaValue::Int32(10));
+
+        let mut tensors = vec![
+            tensor_info("fc.weight", &[128, 256], linear_ty),
+            tensor_info("enc.output_norm.weight", &[128], GgufTensorType::F32),
+            tensor_info("output_norm.weight", &[128], GgufTensorType::F32),
+            tensor_info("blk.0.attn_norm.weight", &[128], GgufTensorType::F32),
+            tensor_info("blk.0.ffn_norm.weight", &[128], GgufTensorType::F32),
+            tensor_info("blk.0.attn_q_norm.weight", &[64], GgufTensorType::F32),
+            tensor_info("blk.0.attn_k_norm.weight", &[64], GgufTensorType::F32),
+            tensor_info("blk.0.attn_q.weight", &[128, 128], linear_ty),
+            tensor_info("blk.0.attn_k.weight", &[64, 128], linear_ty),
+            tensor_info("blk.0.attn_v.weight", &[64, 128], linear_ty),
+            tensor_info("blk.0.attn_output.weight", &[128, 128], linear_ty),
+            tensor_info("blk.0.ffn_gate.weight", &[256, 128], linear_ty),
+            tensor_info("blk.0.ffn_up.weight", &[256, 128], linear_ty),
+            tensor_info("blk.0.ffn_down.weight", &[128, 256], linear_ty),
+        ];
+        tensors.extend(extras);
+        GgufFile {
+            version: GGUF_VERSION_3,
+            tensor_count: tensors.len() as u64,
+            metadata,
+            tensors,
+            alignment: GGUF_DEFAULT_ALIGNMENT,
+            data_offset: 0,
+        }
+    }
+
+    #[test]
+    fn validate_muse_dflash_accepts_nvfp4_scales_and_rejects_invalid_or_stray_scales() {
+        let config = test_dflash_config();
+
+        // Accepts NVFP4 without .scale (unscaled NVFP4).
+        validate_muse_dflash_tensor_descriptors_with_vocab(
+            &nvfp4_dflash_gguf(GgufTensorType::NVFP4, vec![]),
+            &config,
+            None,
+        )
+        .expect("unscaled NVFP4 DFlash tensors should pass");
+
+        // Accepts NVFP4 with scalar [1], [], and [1, 1] .scale and .input_scale sidecars.
+        let valid_scales = vec![
+            tensor_info("fc.scale", &[1], GgufTensorType::F32),
+            tensor_info("fc.input_scale", &[], GgufTensorType::F32),
+            tensor_info("blk.0.attn_q.scale", &[1, 1], GgufTensorType::F16),
+            tensor_info("blk.0.attn_q.input_scale", &[1], GgufTensorType::BF16),
+            tensor_info("blk.0.ffn_down.scale", &[1], GgufTensorType::F32),
+        ];
+        let gguf = nvfp4_dflash_gguf(GgufTensorType::NVFP4, valid_scales);
+        validate_muse_dflash_tensor_descriptors_with_vocab(&gguf, &config, None)
+            .expect("NVFP4 DFlash tensors with scalar .scale/.input_scale should pass");
+
+        // Verify source_quantization_profiles emits NVFP4 overrides without colliding on .scale.
+        let profiles = source_quantization_profiles(&gguf, true).expect("profiles");
+        let q_profile = profiles
+            .get("language_model.model.layers.0.self_attn.q_proj")
+            .expect("q_proj NVFP4 profile");
+        assert_eq!(
+            q_profile.to_json(),
+            serde_json::json!({ "bits": 4, "group_size": 16, "mode": "nvfp4" })
+        );
+        let fc_profile = profiles
+            .get("language_model.model.fc")
+            .expect("fc NVFP4 profile");
+        assert_eq!(
+            fc_profile.to_json(),
+            serde_json::json!({ "bits": 4, "group_size": 16, "mode": "nvfp4" })
+        );
+
+        // Rejects non-scalar .scale on NVFP4 weight.
+        let bad_shape = nvfp4_dflash_gguf(
+            GgufTensorType::NVFP4,
+            vec![tensor_info("fc.scale", &[4], GgufTensorType::F32)],
+        );
+        let err = validate_muse_dflash_tensor_descriptors_with_vocab(&bad_shape, &config, None)
+            .expect_err("non-scalar .scale must fail");
+        assert!(
+            err.reason.contains("fc.scale") && err.reason.contains("expected scalar"),
+            "unexpected error: {}",
+            err.reason
+        );
+
+        // Rejects non-float .scale on NVFP4 weight.
+        let bad_type = nvfp4_dflash_gguf(
+            GgufTensorType::NVFP4,
+            vec![tensor_info("fc.scale", &[1], GgufTensorType::Q8_0)],
+        );
+        let err = validate_muse_dflash_tensor_descriptors_with_vocab(&bad_type, &config, None)
+            .expect_err("non-float .scale must fail");
+        assert!(
+            err.reason.contains("fc.scale") && err.reason.contains("unsupported type"),
+            "unexpected error: {}",
+            err.reason
+        );
+
+        // Rejects stray .scale on a non-NVFP4 weight (Q8_0).
+        let stray_scale = nvfp4_dflash_gguf(
+            GgufTensorType::Q8_0,
+            vec![tensor_info("blk.0.attn_q.scale", &[1], GgufTensorType::F32)],
+        );
+        let err = validate_muse_dflash_tensor_descriptors_with_vocab(&stray_scale, &config, None)
+            .expect_err("stray .scale on non-NVFP4 tensor must fail");
+        assert!(
+            err.reason.contains("unexpected tensors") && err.reason.contains("blk.0.attn_q.scale"),
+            "unexpected error: {}",
+            err.reason
+        );
+    }
+
+    #[test]
+    fn muse_glimmer_name_mappers_preserve_nvfp4_scale_and_input_scale_suffixes() {
+        assert_eq!(
+            muse_glimmer_dflash_name_to_hf("blk.0.attn_q.scale").as_deref(),
+            Some("layers.0.self_attn.q_proj.scale")
+        );
+        assert_eq!(
+            muse_glimmer_dflash_name_to_hf("blk.0.attn_q.input_scale").as_deref(),
+            Some("layers.0.self_attn.q_proj.input_scale")
+        );
+        assert_eq!(
+            muse_glimmer_dflash_name_to_hf("fc.scale").as_deref(),
+            Some("fc.scale")
+        );
+        assert_eq!(
+            muse_glimmer_dflash_name_to_hf("fc.input_scale").as_deref(),
+            Some("fc.input_scale")
+        );
+        assert_eq!(
+            muse_glimmer_dflash_name_to_hf("selector_hidden.input_scale").as_deref(),
+            Some("candidate_selector.hidden_projection.input_scale")
+        );
+        assert_eq!(
+            muse_glimmer_name_to_hf("output.scale").as_deref(),
+            Some("lm_head.scale")
+        );
+        assert_eq!(
+            muse_glimmer_name_to_hf("output.input_scale").as_deref(),
+            Some("lm_head.input_scale")
+        );
+        assert_eq!(
+            muse_glimmer_name_to_hf("blk.0.ffn_down.scale").as_deref(),
+            Some("model.language_model.layers.0.mlp.down_proj.scale")
+        );
+    }
+
+    #[test]
+    fn muse_glimmer_native_draft_ranks_nvfp4_first_across_root_and_dflash_subdir() {
+        let root = std::env::temp_dir().join(format!(
+            "mlx-muse-draft-tier-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let input = muse_native_fixture(&root);
+        let dflash_dir = root.join("dflash");
+        fs::create_dir_all(&dflash_dir).unwrap();
+
+        // Root has Q4_K_M while dflash/ has NVFP4, Q8_0, BF16: NVFP4 must win.
+        let root_q4 = root.join("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf");
+        let sub_q8 = dflash_dir.join("dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf");
+        let sub_bf16 = dflash_dir.join("dflash-Muse-Glimmer-1.5-30B-BF16.gguf");
+        let sub_nvfp4 = dflash_dir.join("dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf");
+        muse_native_draft_fixture(&root_q4);
+        fs::copy(&root_q4, &sub_q8).unwrap();
+        fs::copy(&root_q4, &sub_bf16).unwrap();
+        fs::copy(&root_q4, &sub_nvfp4).unwrap();
+
+        assert_eq!(
+            muse_glimmer_native_draft(&input).unwrap(),
+            Some(sub_nvfp4.canonicalize().unwrap())
+        );
+
+        // Removing NVFP4 falls back to Q8_0 over BF16 and root Q4_K_M.
+        fs::remove_file(&sub_nvfp4).unwrap();
+        assert_eq!(
+            muse_glimmer_native_draft(&input).unwrap(),
+            Some(sub_q8.canonicalize().unwrap())
+        );
+
+        // Removing Q8_0 falls back to BF16 over root Q4_K_M.
+        fs::remove_file(&sub_q8).unwrap();
+        assert_eq!(
+            muse_glimmer_native_draft(&input).unwrap(),
+            Some(sub_bf16.canonicalize().unwrap())
+        );
+
+        // Tie at the best precision tier (two NVFP4 files across root and dflash/) fails closed.
+        let root_nvfp4 = root.join("dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf");
+        fs::copy(&root_q4, &root_nvfp4).unwrap();
+        fs::copy(&root_q4, &sub_nvfp4).unwrap();
+        let err =
+            muse_glimmer_native_draft(&input).expect_err("tie at NVFP4 tier must fail closed");
+        assert!(
+            err.reason.contains("Ambiguous"),
+            "unexpected error: {}",
+            err.reason
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn validate_muse_dflash2_rejects_scaled_selector_codebooks() {
+        let config = test_dflash_config();
+        let mut base = nvfp4_dflash_gguf(GgufTensorType::NVFP4, vec![]);
+        base.metadata
+            .insert("dflash.conv_kernel_size".into(), GgufMetaValue::Uint32(4));
+        base.metadata
+            .insert("dflash.conv_group_size".into(), GgufMetaValue::Uint32(32));
+        base.metadata
+            .insert("dflash.selector_rank".into(), GgufMetaValue::Uint32(64));
+        base.metadata
+            .insert("dflash.selector_top_k".into(), GgufMetaValue::Uint32(16));
+        base.tensors.extend([
+            tensor_info("blk.0.attn_conv_base", &[2, 4, 128], GgufTensorType::F32),
+            tensor_info(
+                "blk.0.attn_conv_proj.weight",
+                &[32, 128],
+                GgufTensorType::NVFP4,
+            ),
+            tensor_info("blk.0.ffn_conv_base", &[2, 4, 128], GgufTensorType::F32),
+            tensor_info(
+                "blk.0.ffn_conv_proj.weight",
+                &[32, 128],
+                GgufTensorType::NVFP4,
+            ),
+            tensor_info("selector_hidden.weight", &[64, 128], GgufTensorType::NVFP4),
+            tensor_info("selector_hidden.scale", &[1], GgufTensorType::F32),
+            tensor_info(
+                "selector_predecessor.weight",
+                &[64, 64],
+                GgufTensorType::NVFP4,
+            ),
+            tensor_info(
+                "selector_successor.weight",
+                &[64, 64],
+                GgufTensorType::NVFP4,
+            ),
+        ]);
+        base.tensor_count = base.tensors.len() as u64;
+
+        // Unscaled codebooks + scaled linear `selector_hidden` pass preflight.
+        validate_muse_dflash_tensor_descriptors_with_vocab(&base, &config, Some(64))
+            .expect("DFlash2 with unscaled codebooks and scaled linear projection should pass");
+
+        // Adding `.scale` or `.input_scale` to a codebook must fail preflight.
+        for bad_sidecar in [
+            "selector_predecessor.scale",
+            "selector_predecessor.input_scale",
+            "selector_successor.scale",
+            "selector_successor.input_scale",
+        ] {
+            base.tensors
+                .push(tensor_info(bad_sidecar, &[1], GgufTensorType::F32));
+            base.tensor_count = base.tensors.len() as u64;
+            let err = validate_muse_dflash_tensor_descriptors_with_vocab(&base, &config, Some(64))
+                .expect_err("scaled codebook sidecar must be rejected in preflight");
+            assert!(
+                err.reason.contains("unexpected tensors") && err.reason.contains(bad_sidecar),
+                "unexpected error for {bad_sidecar}: {}",
+                err.reason
+            );
+            base.tensors.pop();
+            base.tensor_count = base.tensors.len() as u64;
+        }
+    }
+
+    #[test]
+    fn muse_glimmer_native_draft_skips_corrupt_nested_candidate_and_keeps_valid_root_draft() {
+        let root = std::env::temp_dir().join(format!(
+            "mlx-muse-draft-corrupt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let input = muse_native_fixture(&root);
+        let dflash_dir = root.join("dflash");
+        let draft_dir = root.join("draft");
+        fs::create_dir_all(&dflash_dir).unwrap();
+        fs::create_dir_all(&draft_dir).unwrap();
+
+        let root_valid = root.join("dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf");
+        muse_native_draft_fixture(&root_valid);
+
+        // Truncated/corrupt nested files in dflash/ (lower-tier Q4_K_M and higher-tier NVFP4)
+        // must be skipped with a warning rather than displacing the valid root draft.
+        fs::write(
+            dflash_dir.join("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"),
+            b"GGUF\x03\x00",
+        )
+        .unwrap();
+        fs::write(
+            draft_dir.join("dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf"),
+            b"not-a-valid-gguf",
+        )
+        .unwrap();
+
+        assert_eq!(
+            muse_glimmer_native_draft(&input).unwrap(),
+            Some(root_valid.canonicalize().unwrap())
+        );
+
+        // An explicitly paired corrupt draft still fails strictly.
+        let exact = root.join(format!(
+            "dflash-{}",
+            input.file_name().unwrap().to_string_lossy()
+        ));
+        fs::write(&exact, b"GGUF\x03\x00").unwrap();
+        assert!(
+            muse_glimmer_native_draft(&input).is_err(),
+            "explicitly paired corrupt draft must still fail"
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn muse_glimmer_native_draft_skips_incompatible_nested_nvfp4_and_keeps_compatible_root_draft() {
+        use super::super::gguf_test_fixtures::build_minimal_gguf;
+
+        let root = std::env::temp_dir().join(format!(
+            "mlx-muse-draft-incompat-nvfp4-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let input = muse_native_fixture(&root);
+        let dflash_dir = root.join("dflash");
+        fs::create_dir_all(&dflash_dir).unwrap();
+
+        // Compatible lower-tier root draft (Q4_K_M).
+        let root_q4 = root.join("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf");
+        muse_native_draft_fixture(&root_q4);
+
+        // Higher-tier nested NVFP4 draft with valid DFlash metadata, but incompatible/missing
+        // tensor descriptors (fails `validate_muse_dflash_tensor_descriptors_with_vocab`).
+        let mut bad_meta = complete_muse_glimmer_dflash_metadata();
+        for (key, value) in [
+            ("dflash.block_count", 1),
+            ("dflash.block_size", 2),
+            ("dflash.embedding_length", 256),
+            ("dflash.feed_forward_length", 512),
+            ("dflash.attention.head_count", 2),
+            ("dflash.attention.head_count_kv", 1),
+            ("dflash.attention.key_length", 128),
+        ] {
+            bad_meta.insert(key.into(), GgufMetaValue::Uint32(value));
+        }
+        bad_meta.insert(
+            "dflash.target_layers".into(),
+            GgufMetaValue::ArrayI32(vec![1]),
+        );
+        let bad_meta_vec: Vec<_> = bad_meta
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        // Wrong `fc.weight` shape ([128, 256] instead of [256, 256]) and missing layer tensors.
+        let bad_nvfp4_bytes = build_minimal_gguf(
+            &bad_meta_vec,
+            &[(
+                "fc.weight",
+                &[128, 256],
+                GgufTensorType::NVFP4,
+                &vec![0_u8; (128 * 256 / 64) * 36],
+            )],
+        );
+        let nested_bad_nvfp4 = dflash_dir.join("dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf");
+        fs::write(&nested_bad_nvfp4, &bad_nvfp4_bytes).unwrap();
+
+        // Automatic discovery must skip the incompatible higher-tier NVFP4 candidate and
+        // select the compatible root Q4_K_M draft instead.
+        assert_eq!(
+            muse_glimmer_native_draft(&input).unwrap(),
+            Some(root_q4.canonicalize().unwrap())
+        );
+        let (_, selected) = muse_glimmer_native_preflight(&input, true).unwrap();
+        assert_eq!(selected, Some(root_q4.canonicalize().unwrap()));
+
+        // Placing that same incompatible draft at the explicitly paired filename must still fail
+        // strictly during preflight rather than silently falling back.
+        let exact = root.join(format!(
+            "dflash-{}",
+            input.file_name().unwrap().to_string_lossy()
+        ));
+        fs::write(&exact, &bad_nvfp4_bytes).unwrap();
+        assert!(
+            muse_glimmer_native_preflight(&input, true).is_err(),
+            "explicitly paired target-incompatible draft must still fail strictly"
+        );
+
+        fs::remove_dir_all(&root).ok();
     }
 }

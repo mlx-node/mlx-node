@@ -12736,7 +12736,7 @@ mod write_decomposition_bench {
     /// backlog never grows and no drop is reachable.
     fn frontier(tc: f64, tw: f64, q: f64) -> Option<f64> {
         let slack = 1.0 - tc / tw;
-        (slack > 0.0).then(|| (q + 1.0) / slack)
+        (slack > 0.0).then_some((q + 1.0) / slack)
     }
 
     /// Inverse of [`frontier`]: the queue depth that pushes the first drop out

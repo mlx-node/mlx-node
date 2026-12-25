@@ -17,7 +17,9 @@ use crate::models::quant_dispatch::{
     ensure_dense_weight_floating, is_fractional_q4_config, is_modelopt_nvfp4_config,
     kquant_tileable, kquant_tiled_enabled, mode_to_str, normalize_per_layer_key,
 };
-use crate::models::quantized_linear::{LinearProj, QuantizedLinear, release_tiled_kquant_sources};
+use crate::models::quantized_linear::{
+    LinearProj, Nvfp4OuterScalePolicy, QuantizedLinear, release_tiled_kquant_sources,
+};
 use crate::nn::{Embedding, Linear, RMSNorm, RoPE};
 use crate::utils::safetensors::{
     SafeTensorDType, SafeTensorsFile, TensorInfo, checkpoint_safetensors_files,
@@ -33,62 +35,126 @@ fn promote_cuda_device(mut array: MxArray) -> Result<MxArray> {
     Ok(array)
 }
 
-fn promote_rmsnorm_cuda_device(norm: &mut RMSNorm) -> Result<usize> {
-    let mut w = norm.get_weight();
-    let promoted = w.promote_cuda_device()?;
-    if promoted > 0 {
-        norm.set_weight(&w)?;
-    }
-    Ok(promoted)
-}
-
 impl DFlash2Model {
     /// Promote every DFlash2 weight, norm, conv base kernel, mask embedding,
-    /// and selector codebook/projection into CUDA device memory. No-op on
-    /// Metal/CPU or when arrays are already GPU-resident.
+    /// and selector codebook/projection into CUDA device memory in ONE batched
+    /// H2D stream sync (instead of 100+ serial `promote_cuda_device` syncs).
+    /// No-op on Metal/CPU or when arrays are already GPU-resident.
     pub(crate) fn ensure_cuda_device(&mut self) -> Result<usize> {
         if !crate::accelerator::cuda_ops_available() {
             return Ok(0);
         }
-        let mut promoted = 0usize;
-        promoted += self.fc.ensure_cuda_device()?;
-        promoted += promote_rmsnorm_cuda_device(&mut self.hidden_norm)?;
-        promoted += promote_rmsnorm_cuda_device(&mut self.norm)?;
+        let mut refs: Vec<&mut MxArray> = Vec::with_capacity(self.layers.len() * 24 + 24);
+        self.fc.collect_cuda_device_arrays(&mut refs);
+        refs.push(self.hidden_norm.weight_mut());
+        refs.push(self.norm.weight_mut());
         if let Some(ref mut mask) = self.mask_embedding {
-            promoted += mask.promote_cuda_device()?;
+            refs.push(mask);
         }
         if let Some(ref mut kv) = self.context_kv {
-            promoted += kv.ensure_cuda_device()?;
+            kv.collect_cuda_device_arrays(&mut refs);
         }
         for layer in &mut self.layers {
-            promoted += promote_rmsnorm_cuda_device(&mut layer.input_norm)?;
-            promoted += promote_rmsnorm_cuda_device(&mut layer.post_attention_norm)?;
-            promoted += promote_rmsnorm_cuda_device(&mut layer.attention.q_norm)?;
-            promoted += promote_rmsnorm_cuda_device(&mut layer.attention.k_norm)?;
+            refs.push(layer.input_norm.weight_mut());
+            refs.push(layer.post_attention_norm.weight_mut());
+            refs.push(layer.attention.q_norm.weight_mut());
+            refs.push(layer.attention.k_norm.weight_mut());
             if let Some(ref mut qkv) = layer.attention.qkv_proj {
-                promoted += qkv.ensure_cuda_device()?;
+                qkv.collect_cuda_device_arrays(&mut refs);
+            } else {
+                layer.attention.q_proj.collect_cuda_device_arrays(&mut refs);
+                layer.attention.k_proj.collect_cuda_device_arrays(&mut refs);
+                layer.attention.v_proj.collect_cuda_device_arrays(&mut refs);
             }
-            promoted += layer.attention.q_proj.ensure_cuda_device()?;
-            promoted += layer.attention.k_proj.ensure_cuda_device()?;
-            promoted += layer.attention.v_proj.ensure_cuda_device()?;
-            promoted += layer.attention.o_proj.ensure_cuda_device()?;
-            promoted += layer.attention_conv.base_kernel.promote_cuda_device()?;
-            promoted += layer
+            layer.attention.o_proj.collect_cuda_device_arrays(&mut refs);
+            refs.push(&mut layer.attention_conv.base_kernel);
+            layer
                 .attention_conv
                 .kernel_projection
-                .ensure_cuda_device()?;
+                .collect_cuda_device_arrays(&mut refs);
             if let Some((ref mut gate_up, _)) = layer.mlp.gate_up {
-                promoted += gate_up.ensure_cuda_device()?;
+                gate_up.collect_cuda_device_arrays(&mut refs);
+            } else {
+                layer.mlp.gate_proj.collect_cuda_device_arrays(&mut refs);
+                layer.mlp.up_proj.collect_cuda_device_arrays(&mut refs);
             }
-            promoted += layer.mlp.gate_proj.ensure_cuda_device()?;
-            promoted += layer.mlp.up_proj.ensure_cuda_device()?;
-            promoted += layer.mlp.down_proj.ensure_cuda_device()?;
-            promoted += layer.mlp_conv.base_kernel.promote_cuda_device()?;
-            promoted += layer.mlp_conv.kernel_projection.ensure_cuda_device()?;
+            layer.mlp.down_proj.collect_cuda_device_arrays(&mut refs);
+            refs.push(&mut layer.mlp_conv.base_kernel);
+            layer
+                .mlp_conv
+                .kernel_projection
+                .collect_cuda_device_arrays(&mut refs);
         }
-        promoted += self.selector.predecessor_codebook.ensure_cuda_device()?;
-        promoted += self.selector.successor_codebook.ensure_cuda_device()?;
-        promoted += self.selector.hidden_projection.ensure_cuda_device()?;
+        self.selector
+            .predecessor_codebook
+            .collect_cuda_device_arrays(&mut refs);
+        self.selector
+            .successor_codebook
+            .collect_cuda_device_arrays(&mut refs);
+        self.selector
+            .hidden_projection
+            .collect_cuda_device_arrays(&mut refs);
+
+        let promoted = MxArray::promote_cuda_device_batch(&mut refs)?;
+        if promoted > 0 {
+            self.fc.refresh_after_cuda_promote()?;
+            if let Some(ref mut kv) = self.context_kv {
+                kv.refresh_after_cuda_promote()?;
+            }
+            for layer in &mut self.layers {
+                if let Some(ref mut qkv) = layer.attention.qkv_proj {
+                    qkv.refresh_after_cuda_promote()?;
+                    let q_rows = layer.attention.num_heads * layer.attention.head_dim;
+                    let kv_rows = layer.attention.num_kv_heads * layer.attention.head_dim;
+                    layer.attention.q_proj = qkv.slice_rows(0, q_rows)?;
+                    layer.attention.k_proj = qkv.slice_rows(q_rows, q_rows + kv_rows)?;
+                    layer.attention.v_proj =
+                        qkv.slice_rows(q_rows + kv_rows, q_rows + 2 * kv_rows)?;
+                } else {
+                    layer.attention.q_proj.refresh_after_cuda_promote()?;
+                    layer.attention.k_proj.refresh_after_cuda_promote()?;
+                    layer.attention.v_proj.refresh_after_cuda_promote()?;
+                }
+                layer.attention.o_proj.refresh_after_cuda_promote()?;
+                layer
+                    .attention_conv
+                    .kernel_projection
+                    .refresh_after_cuda_promote()?;
+                if let Some((ref mut gate_up, split)) = layer.mlp.gate_up {
+                    gate_up.refresh_after_cuda_promote()?;
+                    let total = gate_up.packed_out_features()?;
+                    layer.mlp.gate_proj = gate_up.slice_rows(0, split)?;
+                    layer.mlp.up_proj = gate_up.slice_rows(split, total)?;
+                } else {
+                    layer.mlp.gate_proj.refresh_after_cuda_promote()?;
+                    layer.mlp.up_proj.refresh_after_cuda_promote()?;
+                }
+                layer.mlp.down_proj.refresh_after_cuda_promote()?;
+                layer
+                    .mlp_conv
+                    .kernel_projection
+                    .refresh_after_cuda_promote()?;
+            }
+            self.selector
+                .hidden_projection
+                .refresh_after_cuda_promote()?;
+        }
+
+        let mut swiglu_pairs: Vec<(&QuantizedLinear, MxArray)> = Vec::new();
+        for layer in &self.layers {
+            if let Some((LinearProj::Quantized(gu), _)) = layer.mlp.gate_up.as_ref()
+                && let Some(pair) = gu.prepare_nvfp4_swiglu_outer_scales_2_lazy()?
+            {
+                swiglu_pairs.push((gu, pair));
+            }
+        }
+        if !swiglu_pairs.is_empty() {
+            let refs: Vec<&MxArray> = swiglu_pairs.iter().map(|(_, p)| p).collect();
+            MxArray::eval_arrays_with_context(&refs, "dflash2_nvfp4_swiglu_outer_scales")?;
+            for (gu, pair) in swiglu_pairs {
+                gu.set_nvfp4_swiglu_outer_scales_2(pair);
+            }
+        }
         Ok(promoted)
     }
 }
@@ -249,7 +315,7 @@ fn norm(
     size: usize,
     eps: f64,
 ) -> Result<RMSNorm> {
-    let weight = promote_cuda_device(required(params, key, &[size as i64])?)?;
+    let weight = required(params, key, &[size as i64])?;
     RMSNorm::from_weight(&weight, Some(eps))
 }
 
@@ -258,8 +324,18 @@ fn codebook(
     key: &str,
     vocab: usize,
     rank: usize,
+    top_k: usize,
 ) -> Result<Embedding> {
-    let weight = promote_cuda_device(required(params, key, &[vocab as i64, rank as i64])?)?;
+    let raw = required(params, key, &[vocab as i64, rank as i64])?;
+    let weight = if crate::accelerator::cuda_ops_available()
+        && rank == 256
+        && top_k == 16
+        && raw.dtype()? != DType::BFloat16
+    {
+        raw.astype(DType::BFloat16)?
+    } else {
+        raw
+    };
     let mut embedding = Embedding::new_uninitialized(vocab as u32, rank as u32)?;
     embedding.load_weight(&weight)?;
     Ok(embedding)
@@ -322,18 +398,15 @@ fn codebook_or_packed(
     if let Some((fallback_plq, overrides)) = default_plq
         && params.contains_key(&scales_key)
     {
-        let weight = promote_cuda_device(params.remove(key).ok_or_else(|| {
+        let weight = params.remove(key).ok_or_else(|| {
             Error::from_reason(format!(
                 "DFlash2 codebook '{key}' has '{scales_key}' but is missing packed weights"
             ))
-        })?)?;
-        let scales = promote_cuda_device(params.remove(&scales_key).ok_or_else(|| {
+        })?;
+        let scales = params.remove(&scales_key).ok_or_else(|| {
             Error::from_reason(format!("DFlash2 codebook missing '{scales_key}'"))
-        })?)?;
-        let biases = params
-            .remove(&format!("{key}.biases"))
-            .map(promote_cuda_device)
-            .transpose()?;
+        })?;
+        let biases = params.remove(&format!("{key}.biases"));
         let draft_fallback = resolve_gguf_draft_plq("fc", overrides, fallback_plq);
         let mut plq = resolve_gguf_draft_plq(key, overrides, draft_fallback);
         let scales_is_float = matches!(
@@ -405,7 +478,6 @@ fn codebook_or_packed(
             // Evaluate immediately so the packed Q8_0 source and transient FP32
             // intermediate release before loading the second codebook.
             dense.eval();
-            let dense = promote_cuda_device(dense)?;
             let mut embedding = Embedding::new_uninitialized(vocab as u32, rank as u32)?;
             embedding.load_weight(&dense)?;
             return Ok(embedding);
@@ -415,8 +487,7 @@ fn codebook_or_packed(
         // directly on the ~112 gathered rows without materializing a 207 MB BF16 table
         // or a redundant `.biases` bank. Synthesize biases only for Q4_0.
         let biases = if biases.is_none() && plq.mode == PerLayerMode::Affine && bits == 4 {
-            let b = promote_cuda_device(scales.mul_scalar(-8.0)?)?;
-            Some(b)
+            Some(scales.mul_scalar(-8.0)?)
         } else {
             biases
         };
@@ -430,10 +501,9 @@ fn codebook_or_packed(
             mode_to_str(plq.mode),
         )?;
         embedding.set_packed_output_dtype(DType::BFloat16);
-        embedding.ensure_cuda_device()?;
         return Ok(embedding);
     }
-    codebook(params, key, vocab, rank)
+    codebook(params, key, vocab, rank, top_k)
 }
 
 fn grouped_conv(
@@ -613,6 +683,7 @@ fn validate_prequantized_inventory(
 ) -> Result<()> {
     let mut accounted = HashSet::<String>::with_capacity(params.len());
     let mut missing = Vec::<String>::new();
+    let mut pending_nvfp4_s2 = Vec::<(String, MxArray)>::new();
 
     for (name, shape) in expected_non_linear_tensors(config) {
         let scales_key = format!("{name}.scales");
@@ -803,12 +874,7 @@ fn validate_prequantized_inventory(
                     } else {
                         s2.astype(DType::Float32)?
                     };
-                    let s2_val = s2_f32.to_float32()?[0];
-                    if !s2_val.is_finite() || s2_val <= 0.0 {
-                        return Err(Error::from_reason(format!(
-                            "DFlash2 NVFP4 tensor '{scale2_k}' must be finite and strictly positive (> 0), got {s2_val}"
-                        )));
-                    }
+                    pending_nvfp4_s2.push((scale2_k.clone(), s2_f32));
                     accounted.insert(weight_k);
                     accounted.insert(scale_k);
                     accounted.insert(scale2_k);
@@ -832,6 +898,7 @@ fn validate_prequantized_inventory(
                 let scales_k = format!("{prefix}.scales");
                 let biases_k = format!("{prefix}.biases");
                 let scale_k = format!("{prefix}.scale");
+                let input_scale_k = format!("{prefix}.input_scale");
                 if params.contains_key(&scales_k) {
                     let Some(w) = params.get(&weight_k) else {
                         missing.push(weight_k);
@@ -851,6 +918,9 @@ fn validate_prequantized_inventory(
                     if params.contains_key(&scale_k) {
                         accounted.insert(scale_k);
                     }
+                    if params.contains_key(&input_scale_k) {
+                        accounted.insert(input_scale_k);
+                    }
                 } else {
                     let Some(w) = params.get(&weight_k) else {
                         missing.push(weight_k);
@@ -858,6 +928,9 @@ fn validate_prequantized_inventory(
                     };
                     validate_tensor(w, &weight_k, &[out_i64, in_i64])?;
                     accounted.insert(weight_k);
+                    if params.contains_key(&input_scale_k) {
+                        accounted.insert(input_scale_k);
+                    }
                 }
             }
             DraftWeightFormat::DenseBf16 => {
@@ -878,6 +951,18 @@ fn validate_prequantized_inventory(
             "DFlash2 tensor inventory mismatch: missing={missing:?}, unexpected={unexpected:?}"
         )));
     }
+    if !pending_nvfp4_s2.is_empty() {
+        let refs: Vec<&MxArray> = pending_nvfp4_s2.iter().map(|(_, arr)| arr).collect();
+        MxArray::eval_arrays_with_context(&refs, "dflash2_nvfp4_weight_scale_2")?;
+        for (scale2_k, s2_f32) in pending_nvfp4_s2 {
+            let s2_val = s2_f32.to_float32()?[0];
+            if !s2_val.is_finite() || s2_val <= 0.0 {
+                return Err(Error::from_reason(format!(
+                    "DFlash2 NVFP4 tensor '{scale2_k}' must be finite and strictly positive (> 0), got {s2_val}"
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -887,7 +972,10 @@ fn linear_proj_resident_bytes(proj: &LinearProj) -> u64 {
             .saturating_add(ql.get_scales().nbytes() as u64)
             .saturating_add(ql.get_biases().map_or(0, |b| b.nbytes() as u64))
             .saturating_add(ql.get_bias().map_or(0, |b| b.nbytes() as u64))
-            .saturating_add(ql.outer_scale().map_or(0, |o| o.nbytes() as u64)),
+            .saturating_add(ql.outer_scale().map_or(0, |o| o.nbytes() as u64))
+            .saturating_add(ql.nvfp4_seg_scales_arrays().map_or(0, |(s, e)| {
+                (s.nbytes() as u64).saturating_add(e.nbytes() as u64)
+            })),
         LinearProj::Standard(lin) => (lin.get_weight().nbytes() as u64)
             .saturating_add(lin.get_bias().map_or(0, |b| b.nbytes() as u64)),
         LinearProj::SplashTiled64Q8(sq8) => (sq8.plane0().nbytes() as u64)
@@ -940,15 +1028,13 @@ fn build_modelopt_nvfp4_or_dense(
     input: usize,
     output: usize,
 ) -> Result<LinearProj> {
-    if let Some(mut ql) = build_modelopt_nvfp4_linear(params, prefix)? {
+    if let Some(ql) = build_modelopt_nvfp4_linear(params, prefix)? {
         if ql.get_weight().shape_at(0)? != output as i64 {
             return Err(Error::from_reason(format!(
                 "DFlash2 NVFP4 '{prefix}' has {} rows, expected {output}",
                 ql.get_weight().shape_at(0)?
             )));
         }
-        ql.eval_packed_arrays("dflash2_nvfp4")?;
-        ql.ensure_cuda_device()?;
         params.remove(&format!("{prefix}.weight"));
         params.remove(&format!("{prefix}.weight_scale"));
         params.remove(&format!("{prefix}.weight_scale_2"));
@@ -1133,6 +1219,7 @@ fn build_gguf_or_dense(
     output: usize,
     default_plq: PerLayerQuant,
     overrides: &HashMap<String, PerLayerQuant>,
+    scalar_scales: &HashMap<String, f32>,
     stats: &mut GgufRequantStats,
 ) -> Result<LinearProj> {
     if params.contains_key(&format!("{prefix}.scales")) {
@@ -1243,12 +1330,20 @@ fn build_gguf_or_dense(
             let biases = scales.mul_scalar(-zero_point)?;
             params.insert(biases_key.clone(), biases);
         }
+        let cached_nvfp4_scale = (plq.mode == PerLayerMode::Nvfp4)
+            .then(|| scalar_scales.get(&scale_key).copied())
+            .flatten();
         let mut ql = build_ql(
             params,
             prefix,
             plq,
             QlBuildSpec {
                 tiling: QlTiling::TileCollect(tiled),
+                nvfp4_outer_scale_policy: if cached_nvfp4_scale.is_some() {
+                    Nvfp4OuterScalePolicy::ExternalCaller
+                } else {
+                    Nvfp4OuterScalePolicy::Standard
+                },
                 ..QlBuildSpec::standard("dflash2_gguf")
             },
         )?
@@ -1257,6 +1352,15 @@ fn build_gguf_or_dense(
                 "DFlash2 GGUF projection '{prefix}' has '.scales' but no complete quant group"
             ))
         })?;
+        if let Some(val) = cached_nvfp4_scale {
+            if !val.is_finite() {
+                return Err(Error::from_reason(format!(
+                    "Non-finite outer scale value on '{scale_key}'"
+                )));
+            }
+            let scale_arr = MxArray::from_float32(&[val], &[1])?;
+            ql = ql.with_outer_scale_with_value(scale_arr, val);
+        }
         if ql.get_weight().shape_at(0)? != output as i64 {
             return Err(Error::from_reason(format!(
                 "DFlash2 GGUF projection '{prefix}' has {} rows, expected {output}",
@@ -1264,19 +1368,18 @@ fn build_gguf_or_dense(
             )));
         }
         ql.try_compact_symmetric_q8_f16()?;
-        ql.eval_packed_arrays("dflash2_gguf")?;
-        ql.ensure_cuda_device()?;
         params.remove(&weight_key);
         params.remove(&scales_key);
         params.remove(&biases_key);
         params.remove(&scale_key);
         params.remove(&bias_key);
+        params.remove(&format!("{prefix}.input_scale"));
         return Ok(LinearProj::Quantized(ql));
     }
+    params.remove(&format!("{prefix}.input_scale"));
     let key = format!("{prefix}.weight");
     let weight = required(params, &key, &[output as i64, input as i64])?;
     ensure_dense_weight_floating(&key, &weight)?;
-    let weight = promote_cuda_device(weight)?;
     Ok(LinearProj::Standard(Linear::from_weights(&weight, None)?))
 }
 
@@ -1315,14 +1418,12 @@ fn grouped_conv_prequantized(
         LinearProj::Quantized(_) | LinearProj::SplashTiled64Q8(_) => true,
     };
     let base_kernel = if raw_base.dtype()? == DType::Float32 && proj_is_bf16 {
-        let bf16 = raw_base.astype(DType::BFloat16)?;
-        bf16.eval();
-        bf16
+        raw_base.astype(DType::BFloat16)?
     } else {
         raw_base
     };
     Ok(GroupedDynamicCausalConv {
-        base_kernel: promote_cuda_device(base_kernel)?,
+        base_kernel,
         kernel_projection,
         kernel_size: config.conv_kernel_size,
         group_size: config.conv_group_size,
@@ -1993,11 +2094,31 @@ fn build_prequantized_dflash2_model(
         }
     }
     fn push_proj_if_lazy(out: &mut Vec<MxArray>, proj: &LinearProj) {
-        if let LinearProj::Standard(lin) = proj {
-            push_if_lazy(out, &lin.get_weight());
-            if let Some(b) = lin.get_bias() {
-                push_if_lazy(out, &b);
+        match proj {
+            LinearProj::Standard(lin) => {
+                push_if_lazy(out, &lin.get_weight());
+                if let Some(b) = lin.get_bias() {
+                    push_if_lazy(out, &b);
+                }
             }
+            LinearProj::Quantized(ql) => {
+                push_if_lazy(out, ql.get_weight());
+                push_if_lazy(out, ql.get_scales());
+                if let Some(b) = ql.get_biases() {
+                    push_if_lazy(out, b);
+                }
+                if let Some(bias) = ql.get_bias() {
+                    push_if_lazy(out, bias);
+                }
+                if let Some(os) = ql.outer_scale() {
+                    push_if_lazy(out, os);
+                }
+                if let Some((seg_s, seg_e)) = ql.nvfp4_seg_scales_arrays() {
+                    push_if_lazy(out, seg_s);
+                    push_if_lazy(out, seg_e);
+                }
+            }
+            LinearProj::SplashTiled64Q8(_) => {}
         }
     }
     let mut owned_lazy: Vec<MxArray> = Vec::new();
@@ -2106,6 +2227,49 @@ fn normalize_gguf_dflash2_params(params: &mut HashMap<String, MxArray>) -> Resul
     Ok(())
 }
 
+/// Batch-read all scalar `*.scale` tensors from `params` into a host `f32` map
+/// in ONE GPU evaluation + ONE D2H copy (instead of N serial `.to_float32()`
+/// CUDA syncs inside `build_ql`).
+fn batch_read_gguf_scalar_scales(
+    params: &HashMap<String, MxArray>,
+) -> Result<HashMap<String, f32>> {
+    let mut keys: Vec<String> = params
+        .iter()
+        .filter(|(k, v)| k.ends_with(".scale") && v.size().ok() == Some(1))
+        .map(|(k, _)| k.clone())
+        .collect();
+    if keys.is_empty() {
+        return Ok(HashMap::new());
+    }
+    keys.sort();
+    let mut parts: Vec<MxArray> = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let arr = &params[key];
+        let f32_arr = if arr.dtype()? == DType::Float32 {
+            arr.clone()
+        } else {
+            arr.astype(DType::Float32)?
+        };
+        parts.push(f32_arr.reshape(&[1])?);
+    }
+    let packed = if let [single] = parts.as_slice() {
+        single.clone()
+    } else {
+        MxArray::concatenate_many(parts.iter().collect(), Some(0))?
+    };
+    let vals = packed.to_float32()?;
+    let mut out = HashMap::with_capacity(keys.len());
+    for (key, val) in keys.into_iter().zip(vals.iter().copied()) {
+        if !val.is_finite() {
+            return Err(Error::from_reason(format!(
+                "Non-finite outer scale value on '{key}'"
+            )));
+        }
+        out.insert(key, val);
+    }
+    Ok(out)
+}
+
 pub fn load_dflash2_from_gguf_params(
     config: DFlash2Config,
     mut params: HashMap<String, MxArray>,
@@ -2117,10 +2281,8 @@ pub fn load_dflash2_from_gguf_params(
     config.validate_target(*target)?;
     normalize_gguf_dflash2_params(&mut params)?;
     validate_prequantized_inventory(&params, &config, DraftWeightFormat::GgufPacked)?;
-    let mask_embedding = params
-        .remove(MASK_EMBEDDING_KEY)
-        .map(promote_cuda_device)
-        .transpose()?;
+    let scalar_scales = batch_read_gguf_scalar_scales(&params)?;
+    let mask_embedding = params.remove(MASK_EMBEDDING_KEY);
     let mut stats = GgufRequantStats::default();
     let (model, weight_bytes) = build_prequantized_dflash2_model(
         config,
@@ -2137,6 +2299,7 @@ pub fn load_dflash2_from_gguf_params(
                 output,
                 default_plq,
                 overrides,
+                &scalar_scales,
                 &mut stats,
             )
         },
@@ -2185,6 +2348,12 @@ pub fn load_dflash2(path: &Path) -> Result<(DFlash2Model, u64)> {
             validate_prequantized_inventory(&params, &config, format)?;
         }
         DraftWeightFormat::GgufPacked => unreachable!(),
+    }
+
+    // Drop unused ModelOpt NVFP4 `*.input_scale` tensors before materializing weights
+    // so we never fault/copy them onto the GPU only to discard them immediately.
+    if format == DraftWeightFormat::ModelOptNvfp4 {
+        params.retain(|k, _| !k.ends_with(".input_scale"));
     }
 
     let sidecar_mask_path = path.join("mask_embedding.safetensors");
@@ -2385,12 +2554,14 @@ pub fn load_dflash2(path: &Path) -> Result<(DFlash2Model, u64)> {
             "candidate_selector.predecessor_codebook",
             config.vocab_size,
             config.selector_rank,
+            config.selector_top_k,
         )?,
         successor_codebook: codebook(
             &mut params,
             "candidate_selector.successor_codebook",
             config.vocab_size,
             config.selector_rank,
+            config.selector_top_k,
         )?,
         // The diagnostic opt-in reproduces Splash's affine Q4/group64
         // selector projection for matched-source performance/acceptance A/B.

@@ -1649,3 +1649,542 @@ export function readGgufDiscoveryMetadataSync(path: string): GgufDiscoveryMetada
 export function readGgufArchitectureSync(path: string): string {
   return readGgufDiscoveryMetadataSync(path).architecture;
 }
+
+/** Minimal target text-decoder geometry needed to validate a Muse-Glimmer DFlash/DFlash2 GGUF. */
+export interface MuseDFlashTargetGeometry {
+  readonly hiddenSize: number;
+  readonly numHiddenLayers: number;
+  readonly vocabSize: number;
+}
+
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function readPositiveSafeInteger(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * Extract target text-decoder geometry (`hidden_size`, `num_hidden_layers`, `vocab_size`)
+ * from a parsed Muse-Glimmer `config.json`, matching Rust `MuseGlimmerConfig::from_json_str`.
+ * Reads from `text_config` when present (falling back to top-level keys only when
+ * `text_config` is omitted) and returns `null` if any field is missing or not a positive
+ * safe integer.
+ */
+export function parseMuseTargetGeometryFromConfig(config: unknown): MuseDFlashTargetGeometry | null {
+  if (!isPlainJsonObject(config)) return null;
+  let source: Record<string, unknown>;
+  if (config.text_config !== undefined) {
+    if (!isPlainJsonObject(config.text_config)) return null;
+    source = config.text_config;
+  } else {
+    source = config;
+  }
+  const hiddenSize = readPositiveSafeInteger(source.hidden_size);
+  const numHiddenLayers = readPositiveSafeInteger(source.num_hidden_layers);
+  const vocabSize = readPositiveSafeInteger(source.vocab_size);
+  if (hiddenSize === undefined || numHiddenLayers === undefined || vocabSize === undefined) {
+    return null;
+  }
+  return { hiddenSize, numHiddenLayers, vocabSize };
+}
+
+const GGML_TYPE_F32 = 0;
+const GGML_TYPE_F16 = 1;
+const GGML_TYPE_BF16 = 30;
+const GGML_TYPE_NVFP4 = 40;
+const GGML_TYPE_PQ2_0 = 142;
+const GGML_PQ2_0_LAYOUT: GgmlTypeLayout = { blockSize: 128n, typeSize: 34n };
+
+/**
+ * Resolve the GGML block layout accepted by native `GgufTensorType::from_u32`
+ * (`crates/mlx-core/src/utils/gguf.rs`): omits `Q8_K = 15`, integer/F64 types
+ * `24..=28`, and all unknown codes, while accepting `PQ2_0 = 142`.
+ */
+function museDflashGgmlTypeLayout(dtype: number): GgmlTypeLayout | undefined {
+  if (dtype === GGML_TYPE_PQ2_0) return GGML_PQ2_0_LAYOUT;
+  if (dtype >= 24 && dtype <= 28) return undefined;
+  return GGML_TYPE_LAYOUT.get(dtype);
+}
+
+function readAlignmentValueSync(reader: SyncWindowReader, type: number): bigint | undefined {
+  if (type === GGUF_TYPE_UINT8) return BigInt(reader.bytes(1).readUInt8());
+  if (type === GGUF_TYPE_UINT16) return BigInt(reader.bytes(2).readUInt16LE());
+  if (type === GGUF_TYPE_UINT32) return BigInt(reader.bytes(4).readUInt32LE());
+  if (type === GGUF_TYPE_INT32) return BigInt.asUintN(64, BigInt(reader.bytes(4).readInt32LE()));
+  if (type === GGUF_TYPE_UINT64) return reader.bytes(8).readBigUInt64LE();
+  if (type === GGUF_TYPE_INT64) return BigInt.asUintN(64, reader.bytes(8).readBigInt64LE());
+  reader.skipValue(type);
+  return undefined;
+}
+
+function readF32MetaValueSync(reader: SyncWindowReader, type: number): number | undefined {
+  if (type === GGUF_TYPE_FLOAT32) return reader.bytes(4).readFloatLE();
+  if (type === GGUF_TYPE_FLOAT64) return Math.fround(reader.bytes(8).readDoubleLE());
+  reader.skipValue(type);
+  return undefined;
+}
+
+/**
+ * Decode `dflash.target_layers` matching native `muse_dflash_config_value` and
+ * `MuseGlimmerDFlashConfig::validate`: non-empty array of `u32`/`i32`/`u64`/`i64`
+ * strictly-ascending 1-based layer indices fitting in `u32`, returned 0-based.
+ */
+function readDflashTargetLayersSync(reader: SyncWindowReader, type: number): number[] | undefined {
+  if (type !== GGUF_TYPE_ARRAY) {
+    reader.skipValue(type);
+    return undefined;
+  }
+  const element = reader.u32();
+  const length = reader.length();
+  if (
+    element !== GGUF_TYPE_UINT32 &&
+    element !== GGUF_TYPE_INT32 &&
+    element !== GGUF_TYPE_UINT64 &&
+    element !== GGUF_TYPE_INT64
+  ) {
+    reader.skipArrayBody(element, length);
+    return undefined;
+  }
+  if (length === 0) return undefined;
+  const layers: number[] = [];
+  let previous: number | undefined;
+  for (let i = 0; i < length; i++) {
+    let raw: bigint;
+    if (element === GGUF_TYPE_UINT32) {
+      raw = BigInt(reader.bytes(4).readUInt32LE());
+    } else if (element === GGUF_TYPE_INT32) {
+      raw = BigInt(reader.bytes(4).readInt32LE());
+    } else if (element === GGUF_TYPE_UINT64) {
+      raw = reader.bytes(8).readBigUInt64LE();
+    } else {
+      raw = reader.bytes(8).readBigInt64LE();
+    }
+    if (raw < 1n || raw > MAX_UINT32) return undefined;
+    const layer = Number(raw) - 1;
+    if (previous !== undefined && layer <= previous) return undefined;
+    previous = layer;
+    layers.push(layer);
+  }
+  return layers;
+}
+
+function trimLeadingOnes(dims: readonly bigint[], targetRank: number): bigint[] {
+  const actual: bigint[] = [];
+  for (let i = dims.length - 1; i >= 0; i--) {
+    actual.push(dims[i]!);
+  }
+  while (actual.length > targetRank && actual[0] === 1n) {
+    actual.shift();
+  }
+  return actual;
+}
+
+function dimsEqual(actual: readonly bigint[], expected: readonly bigint[]): boolean {
+  if (actual.length !== expected.length) return false;
+  for (let i = 0; i < actual.length; i++) {
+    if (actual[i] !== expected[i]) return false;
+  }
+  return true;
+}
+
+function isMuseDFlash2TensorName(name: string): boolean {
+  return (
+    name === 'selector_hidden.weight' ||
+    name === 'selector_predecessor.weight' ||
+    name === 'selector_successor.weight' ||
+    name.endsWith('.attn_conv_base') ||
+    name.endsWith('.attn_conv_proj.weight') ||
+    name.endsWith('.ffn_conv_base') ||
+    name.endsWith('.ffn_conv_proj.weight')
+  );
+}
+
+/**
+ * Pure-JS synchronous validator for Muse-Glimmer DFlash / DFlash2 companion GGUFs,
+ * mirroring native `parse_gguf` + `reject_split` + `preflight_muse_dflash_gguf_parsed` +
+ * `MuseGlimmerDFlashConfig::validate` + `validate_muse_dflash_tensor_descriptors_with_vocab`
+ * (`crates/mlx-core/src/utils/gguf.rs`, `crates/mlx-core/src/models/muse_glimmer/config.rs`).
+ *
+ * When `targetGeometry` is provided (non-null), also enforces target compatibility
+ * (`hidden_size`, non-final `target_layers`, `mask_token_id`, and DFlash2 selector vocab).
+ */
+export function isValidMuseDFlashGgufSync(filePath: string, targetGeometry?: MuseDFlashTargetGeometry | null): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
+    const info = fstatSync(fd);
+    if (!info.isFile()) return false;
+    const fileSize = BigInt(info.size);
+    const reader = new SyncWindowReader(fd, info.size, 64 * 1024);
+
+    if (reader.bytes(4).toString('ascii') !== 'GGUF') return false;
+    if (reader.u32() < 3) return false;
+    const tensors = reader.u64();
+    const kvCount = reader.u64();
+    checkHeaderCounts(tensors, kvCount);
+    if (tensors === 0) return false;
+
+    let alignment = DEFAULT_GGUF_ALIGNMENT;
+    let splitCount: bigint | undefined;
+    let splitTensorsCount: bigint | undefined;
+    let architecture: string | undefined;
+    let hasDsparkMarkovRank = false;
+    let hasMarkovContextTrue = false;
+    let tokenizerPre: string | undefined;
+
+    let numHiddenLayers: number | undefined;
+    let blockSize: number | undefined;
+    let hiddenSize: number | undefined;
+    let intermediateSize: number | undefined;
+    let numAttentionHeads: number | undefined;
+    let numKeyValueHeads: number | undefined;
+    let headDim: number | undefined;
+    let slidingWindow: number | undefined;
+    let maxPositionEmbeddings: number | undefined;
+    let maskTokenId: number | undefined;
+    let rmsNormEps: number | undefined;
+    let ropeTheta: number | undefined;
+    let targetLayers: number[] | undefined;
+    let causalInvalid = false;
+
+    let hasDflash2MetaKey = false;
+    let convKernelSize: number | undefined;
+    let convGroupSize: number | undefined;
+    let selectorRank: number | undefined;
+    let selectorTopK: number | undefined;
+
+    const keys = new Set<string>();
+    for (let index = 0; index < kvCount; index++) {
+      const key = reader.string();
+      if (keys.has(key)) return false;
+      keys.add(key);
+      const type = reader.u32();
+
+      switch (key) {
+        case 'general.alignment': {
+          const value = readAlignmentValueSync(reader, type);
+          if (value === undefined || value === 0n || value > MAX_GGUF_ALIGNMENT || (value & (value - 1n)) !== 0n) {
+            return false;
+          }
+          alignment = value;
+          break;
+        }
+        case 'split.count':
+          splitCount = readSplitKeyValuesSync(reader, type).raw;
+          break;
+        case 'split.tensors.count':
+          splitTensorsCount = readSplitKeyValuesSync(reader, type).raw;
+          break;
+        case 'general.architecture':
+          if (type === GGUF_TYPE_STRING) {
+            architecture = reader.string();
+          } else {
+            reader.skipValue(type);
+          }
+          break;
+        case 'dflash.dspark.markov_rank':
+          hasDsparkMarkovRank = true;
+          reader.skipValue(type);
+          break;
+        case 'dflash.has_markov_context':
+          if (type === GGUF_TYPE_BOOL) {
+            hasMarkovContextTrue = reader.bytes(1)[0] !== 0;
+          } else {
+            reader.skipValue(type);
+          }
+          break;
+        case 'tokenizer.ggml.pre':
+          if (type === GGUF_TYPE_STRING) {
+            tokenizerPre = reader.string();
+          } else {
+            reader.skipValue(type);
+          }
+          break;
+        case 'dflash.block_count':
+          numHiddenLayers = readSplitKeyValuesSync(reader, type).u32;
+          break;
+        case 'dflash.block_size':
+          blockSize = readSplitKeyValuesSync(reader, type).u32;
+          break;
+        case 'dflash.embedding_length':
+          hiddenSize = readSplitKeyValuesSync(reader, type).u32;
+          break;
+        case 'dflash.feed_forward_length':
+          intermediateSize = readSplitKeyValuesSync(reader, type).u32;
+          break;
+        case 'dflash.attention.head_count':
+          numAttentionHeads = readSplitKeyValuesSync(reader, type).u32;
+          break;
+        case 'dflash.attention.head_count_kv':
+          numKeyValueHeads = readSplitKeyValuesSync(reader, type).u32;
+          break;
+        case 'dflash.attention.key_length':
+          headDim = readSplitKeyValuesSync(reader, type).u32;
+          break;
+        case 'dflash.attention.sliding_window':
+          slidingWindow = readSplitKeyValuesSync(reader, type).u32;
+          break;
+        case 'dflash.context_length':
+          maxPositionEmbeddings = readSplitKeyValuesSync(reader, type).u32;
+          break;
+        case 'tokenizer.ggml.mask_token_id':
+          maskTokenId = readSplitKeyValuesSync(reader, type).u32;
+          break;
+        case 'dflash.attention.layer_norm_rms_epsilon':
+          rmsNormEps = readF32MetaValueSync(reader, type);
+          break;
+        case 'dflash.rope.freq_base':
+          ropeTheta = readF32MetaValueSync(reader, type);
+          break;
+        case 'dflash.attention.causal':
+          if (type === GGUF_TYPE_BOOL) {
+            if (reader.bytes(1)[0] !== 0) causalInvalid = true;
+          } else {
+            causalInvalid = true;
+            reader.skipValue(type);
+          }
+          break;
+        case 'dflash.target_layers':
+          targetLayers = readDflashTargetLayersSync(reader, type);
+          if (targetLayers === undefined) return false;
+          break;
+        case 'dflash.conv_kernel_size':
+          hasDflash2MetaKey = true;
+          convKernelSize = readSplitKeyValuesSync(reader, type).u32;
+          break;
+        case 'dflash.conv_group_size':
+          hasDflash2MetaKey = true;
+          convGroupSize = readSplitKeyValuesSync(reader, type).u32;
+          break;
+        case 'dflash.selector_rank':
+          hasDflash2MetaKey = true;
+          selectorRank = readSplitKeyValuesSync(reader, type).u32;
+          break;
+        case 'dflash.selector_top_k':
+          hasDflash2MetaKey = true;
+          selectorTopK = readSplitKeyValuesSync(reader, type).u32;
+          break;
+        default:
+          reader.skipValue(type);
+          break;
+      }
+    }
+
+    // Architecture, Inkling2 DSpark exclusion, and reject_split.
+    if (architecture !== 'dflash') return false;
+    if ((hasDsparkMarkovRank || hasMarkovContextTrue) && tokenizerPre === 'inkling2') return false;
+    if (splitCount !== undefined && splitCount > 1n) return false;
+    if (splitTensorsCount !== undefined && splitTensorsCount !== BigInt(tensors)) return false;
+    if (causalInvalid) return false;
+
+    // Required DFlash metadata invariants.
+    if (
+      numHiddenLayers === undefined ||
+      numHiddenLayers === 0 ||
+      blockSize === undefined ||
+      blockSize === 0 ||
+      hiddenSize === undefined ||
+      hiddenSize === 0 ||
+      intermediateSize === undefined ||
+      intermediateSize === 0 ||
+      numAttentionHeads === undefined ||
+      numAttentionHeads === 0 ||
+      numKeyValueHeads === undefined ||
+      numKeyValueHeads === 0 ||
+      headDim === undefined ||
+      headDim === 0 ||
+      slidingWindow === undefined ||
+      slidingWindow === 0 ||
+      maxPositionEmbeddings === undefined ||
+      maxPositionEmbeddings === 0 ||
+      maskTokenId === undefined
+    ) {
+      return false;
+    }
+    if (numAttentionHeads % numKeyValueHeads !== 0) return false;
+    if (rmsNormEps === undefined || !Number.isFinite(rmsNormEps) || rmsNormEps <= 0) return false;
+    if (ropeTheta === undefined || !Number.isFinite(ropeTheta) || ropeTheta <= 0) return false;
+    if (targetLayers === undefined || targetLayers.length === 0) return false;
+
+    // Optional target-compatibility checks (matching MuseGlimmerDFlashConfig::validate).
+    if (targetGeometry != null) {
+      if (hiddenSize !== targetGeometry.hiddenSize) return false;
+      if (targetGeometry.numHiddenLayers <= 1) return false;
+      const maxNonFinal = targetGeometry.numHiddenLayers - 1;
+      for (const layer of targetLayers) {
+        if (layer >= maxNonFinal) return false;
+      }
+      if (maskTokenId >= targetGeometry.vocabSize) return false;
+    }
+
+    // Parse full tensor descriptor table and verify bounds against fileSize.
+    const descriptors = new Map<
+      string,
+      {
+        readonly dims: readonly bigint[];
+        readonly dtype: number;
+        readonly offset: bigint;
+        readonly byteSize: bigint;
+      }
+    >();
+    let hasDflash2Tensor = false;
+    for (let index = 0; index < tensors; index++) {
+      const name = reader.string();
+      if (descriptors.has(name)) return false;
+      const rank = reader.u32();
+      if (rank === 0 || rank > 4) return false;
+      const dims: bigint[] = [];
+      let elements = 1n;
+      for (let d = 0; d < rank; d++) {
+        const dim = reader.bytes(8).readBigUInt64LE();
+        if (dim === 0n && rank !== 1) return false;
+        elements *= dim;
+        if (elements > MAX_UINT64) return false;
+        dims.push(dim);
+      }
+      const dtype = reader.u32();
+      const layout = museDflashGgmlTypeLayout(dtype);
+      if (layout === undefined) return false;
+      if (dims[0]! === 0n && layout.blockSize > 1n) return false;
+      if (dims[0]! % layout.blockSize !== 0n) return false;
+      const byteSize = (elements / layout.blockSize) * layout.typeSize;
+      if (byteSize > MAX_UINT64) return false;
+      const offset = reader.bytes(8).readBigUInt64LE();
+      if (offset % alignment !== 0n) return false;
+      descriptors.set(name, { dims, dtype, offset, byteSize });
+      if (isMuseDFlash2TensorName(name)) hasDflash2Tensor = true;
+    }
+
+    const headerEnd = BigInt(reader.position);
+    const dataOffset = ((headerEnd + alignment - 1n) / alignment) * alignment;
+    if (dataOffset > fileSize) return false;
+    for (const { offset, byteSize } of descriptors.values()) {
+      const tensorEnd = dataOffset + offset + byteSize;
+      if (tensorEnd > MAX_UINT64 || tensorEnd > fileSize) return false;
+    }
+
+    // Guard against absurdly large `numHiddenLayers` before building required tensor list.
+    const isDflash2 = hasDflash2MetaKey || hasDflash2Tensor;
+    const minRequiredTensors = isDflash2 ? 6 + numHiddenLayers * 15 : 3 + numHiddenLayers * 11;
+    if (minRequiredTensors > tensors) return false;
+
+    const hidden = BigInt(hiddenSize);
+    const intermediate = BigInt(intermediateSize);
+    const headDimB = BigInt(headDim);
+    const queryWidth = BigInt(numAttentionHeads) * headDimB;
+    const kvWidth = BigInt(numKeyValueHeads) * headDimB;
+    const contextWidth = hidden * BigInt(targetLayers.length);
+    if (queryWidth > MAX_UINT64 || kvWidth > MAX_UINT64 || contextWidth > MAX_UINT64) return false;
+
+    const required: Array<readonly [string, readonly bigint[]]> = [
+      ['fc.weight', [hidden, contextWidth]],
+      ['enc.output_norm.weight', [hidden]],
+      ['output_norm.weight', [hidden]],
+    ];
+    for (let index = 0; index < numHiddenLayers; index++) {
+      const base = `blk.${index}`;
+      required.push(
+        [`${base}.attn_norm.weight`, [hidden]],
+        [`${base}.ffn_norm.weight`, [hidden]],
+        [`${base}.attn_q_norm.weight`, [headDimB]],
+        [`${base}.attn_k_norm.weight`, [headDimB]],
+        [`${base}.attn_q.weight`, [queryWidth, hidden]],
+        [`${base}.attn_k.weight`, [kvWidth, hidden]],
+        [`${base}.attn_v.weight`, [kvWidth, hidden]],
+        [`${base}.attn_output.weight`, [hidden, queryWidth]],
+        [`${base}.ffn_gate.weight`, [intermediate, hidden]],
+        [`${base}.ffn_up.weight`, [intermediate, hidden]],
+        [`${base}.ffn_down.weight`, [hidden, intermediate]],
+      );
+    }
+
+    if (isDflash2) {
+      if (
+        convKernelSize === undefined ||
+        convKernelSize === 0 ||
+        convGroupSize === undefined ||
+        convGroupSize === 0 ||
+        hiddenSize % convGroupSize !== 0 ||
+        selectorRank === undefined ||
+        selectorRank === 0 ||
+        selectorTopK === undefined ||
+        selectorTopK === 0
+      ) {
+        return false;
+      }
+      const convKernelB = BigInt(convKernelSize);
+      const groups = hidden / BigInt(convGroupSize);
+      const convProjWidth = 2n * convKernelB * groups;
+      if (convProjWidth > MAX_UINT64) return false;
+      for (let index = 0; index < numHiddenLayers; index++) {
+        const base = `blk.${index}`;
+        required.push(
+          [`${base}.attn_conv_base`, [2n, convKernelB, hidden]],
+          [`${base}.attn_conv_proj.weight`, [convProjWidth, hidden]],
+          [`${base}.ffn_conv_base`, [2n, convKernelB, hidden]],
+          [`${base}.ffn_conv_proj.weight`, [convProjWidth, hidden]],
+        );
+      }
+      required.push(['selector_hidden.weight', [BigInt(selectorRank), hidden]]);
+    }
+
+    const expectedNames = new Set<string>();
+    for (const [name, expected] of required) {
+      const tensor = descriptors.get(name);
+      if (tensor === undefined) return false;
+      if (!dimsEqual(trimLeadingOnes(tensor.dims, expected.length), expected)) return false;
+      if (!name.endsWith('_norm.weight') && tensor.dtype === GGML_TYPE_NVFP4 && name.endsWith('.weight')) {
+        const base = name.slice(0, -'.weight'.length);
+        for (const suffix of ['.scale', '.input_scale'] as const) {
+          const sidecarName = `${base}${suffix}`;
+          const sidecar = descriptors.get(sidecarName);
+          if (sidecar === undefined) continue;
+          if (sidecar.dtype !== GGML_TYPE_F32 && sidecar.dtype !== GGML_TYPE_F16 && sidecar.dtype !== GGML_TYPE_BF16) {
+            return false;
+          }
+          const actual = trimLeadingOnes(sidecar.dims, 1);
+          if (actual.length !== 0 && !(actual.length === 1 && actual[0] === 1n)) return false;
+          expectedNames.add(sidecarName);
+        }
+      }
+      expectedNames.add(name);
+    }
+
+    if (isDflash2) {
+      const selectorRankB = BigInt(selectorRank!);
+      const selectorTopKB = BigInt(selectorTopK!);
+      const maskTokenIdB = BigInt(maskTokenId);
+      let codebookVocab: bigint | undefined = targetGeometry != null ? BigInt(targetGeometry.vocabSize) : undefined;
+      for (const name of ['selector_predecessor.weight', 'selector_successor.weight'] as const) {
+        const tensor = descriptors.get(name);
+        if (tensor === undefined) return false;
+        const actual = trimLeadingOnes(tensor.dims, 2);
+        if (actual.length !== 2 || actual[1] !== selectorRankB) return false;
+        const vocab = actual[0]!;
+        if (vocab === 0n || vocab <= maskTokenIdB || vocab < selectorTopKB) return false;
+        if (codebookVocab !== undefined) {
+          if (vocab !== codebookVocab) return false;
+        } else {
+          codebookVocab = vocab;
+        }
+        // Selector codebooks load via Embedding, never linear .scale/.input_scale sidecars.
+        expectedNames.add(name);
+      }
+    }
+
+    // Strict tensor accounting: every descriptor must be accounted for (zero unexpected extras).
+    return descriptors.size === expectedNames.size;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // best-effort close
+      }
+    }
+  }
+}

@@ -582,22 +582,25 @@ void read_metadata_host(
   }
 }
 
-// Small 16-entry LRU cache of validated device-resident `block_table` (1D/2D)
-// and `slot_mapping` arrays. Holding the ref-counted `array` prevents its
-// `id()` and backing buffer from being freed/reused while cached, and
-// registering with `mlx_cuda_register_workspace_cleaner` releases retained
+// Small 64-entry LRU cache of validated available `block_table` (1D/2D)
+// and `slot_mapping` arrays (both host-resident `cbuf->device == -1` and
+// device-resident `cbuf->device >= 0`). Holding the ref-counted `array`
+// prevents its `id()` and backing buffer from being freed/reused while cached,
+// and registering with `mlx_cuda_register_workspace_cleaner` releases retained
 // references on synchronized idle / model-unload drains.
 struct ValidatedBlockTableCache {
-  static constexpr size_t kMaxEntries = 16;
+  static constexpr size_t kMaxEntries = 64;
 
   struct Entry1D {
     array arr;
+    const void* buf_ptr;
     int64_t validated_used;
     int32_t validated_num_blocks;
   };
 
   struct Entry2D {
     array arr;
+    const void* buf_ptr;
     uint32_t num_seqs;
     uint32_t max_blocks_per_seq;
     int32_t validated_num_blocks;
@@ -606,6 +609,7 @@ struct ValidatedBlockTableCache {
 
   struct SlotEntry {
     array arr;
+    const void* buf_ptr;
     int64_t validated_num_tokens;
     int64_t validated_pool_capacity;
   };
@@ -637,9 +641,11 @@ struct ValidatedBlockTableCache {
   }
 
   bool lookup_1d(const array& block_table, int64_t used, int32_t num_blocks) {
+    const void* cur_ptr = block_table.buffer().ptr();
     std::lock_guard<std::mutex> lk(mu);
     for (auto it = lru_1d.begin(); it != lru_1d.end(); ++it) {
       if (it->arr.id() == block_table.id() &&
+          it->buf_ptr == cur_ptr &&
           it->arr.offset() == block_table.offset() &&
           it->arr.data_size() == block_table.data_size()) {
         if (used <= it->validated_used &&
@@ -658,6 +664,7 @@ struct ValidatedBlockTableCache {
   }
 
   void insert_1d(const array& block_table, int64_t used, int32_t num_blocks) {
+    const void* cur_ptr = block_table.buffer().ptr();
     std::optional<Entry1D> evicted;
     {
       std::lock_guard<std::mutex> lk(mu);
@@ -665,8 +672,10 @@ struct ValidatedBlockTableCache {
         if (it->arr.id() == block_table.id() &&
             it->arr.offset() == block_table.offset() &&
             it->arr.data_size() == block_table.data_size()) {
-          if (!(used <= it->validated_used &&
+          if (it->buf_ptr != cur_ptr ||
+              !(used <= it->validated_used &&
                 num_blocks >= it->validated_num_blocks)) {
+            it->buf_ptr = cur_ptr;
             it->validated_used = used;
             it->validated_num_blocks = num_blocks;
           }
@@ -682,7 +691,7 @@ struct ValidatedBlockTableCache {
         evicted.emplace(std::move(lru_1d.back()));
         lru_1d.pop_back();
       }
-      lru_1d.push_front(Entry1D{block_table, used, num_blocks});
+      lru_1d.push_front(Entry1D{block_table, cur_ptr, used, num_blocks});
     }
   }
 
@@ -693,9 +702,11 @@ struct ValidatedBlockTableCache {
       const std::vector<int32_t>& host_seq_lens,
       int32_t block_size,
       int32_t num_blocks) {
+    const void* cur_ptr = block_table.buffer().ptr();
     std::lock_guard<std::mutex> lk(mu);
     for (auto it = lru_2d.begin(); it != lru_2d.end(); ++it) {
       if (it->arr.id() == block_table.id() &&
+          it->buf_ptr == cur_ptr &&
           it->arr.offset() == block_table.offset() &&
           it->arr.data_size() == block_table.data_size() &&
           it->num_seqs == num_seqs &&
@@ -727,6 +738,7 @@ struct ValidatedBlockTableCache {
       uint32_t max_blocks_per_seq,
       std::vector<int64_t> used_per_row,
       int32_t num_blocks) {
+    const void* cur_ptr = block_table.buffer().ptr();
     std::optional<Entry2D> evicted;
     {
       std::lock_guard<std::mutex> lk(mu);
@@ -736,7 +748,8 @@ struct ValidatedBlockTableCache {
             it->arr.data_size() == block_table.data_size() &&
             it->num_seqs == num_seqs &&
             it->max_blocks_per_seq == max_blocks_per_seq) {
-          bool already_covered = (num_blocks >= it->validated_num_blocks) &&
+          bool already_covered = (it->buf_ptr == cur_ptr) &&
+              (num_blocks >= it->validated_num_blocks) &&
               (it->validated_used_per_row.size() == used_per_row.size());
           if (already_covered) {
             for (size_t i = 0; i < used_per_row.size(); ++i) {
@@ -747,6 +760,7 @@ struct ValidatedBlockTableCache {
             }
           }
           if (!already_covered) {
+            it->buf_ptr = cur_ptr;
             it->validated_num_blocks = num_blocks;
             it->validated_used_per_row = std::move(used_per_row);
           }
@@ -763,16 +777,18 @@ struct ValidatedBlockTableCache {
         lru_2d.pop_back();
       }
       lru_2d.push_front(Entry2D{
-          block_table, num_seqs, max_blocks_per_seq, num_blocks,
+          block_table, cur_ptr, num_seqs, max_blocks_per_seq, num_blocks,
           std::move(used_per_row)});
     }
   }
 
   bool lookup_slots(
       const array& slot_mapping, int64_t num_tokens, int64_t pool_capacity) {
+    const void* cur_ptr = slot_mapping.buffer().ptr();
     std::lock_guard<std::mutex> lk(mu);
     for (auto it = lru_slots.begin(); it != lru_slots.end(); ++it) {
       if (it->arr.id() == slot_mapping.id() &&
+          it->buf_ptr == cur_ptr &&
           it->arr.offset() == slot_mapping.offset() &&
           it->arr.data_size() == slot_mapping.data_size()) {
         if (num_tokens <= it->validated_num_tokens &&
@@ -792,6 +808,7 @@ struct ValidatedBlockTableCache {
 
   void insert_slots(
       const array& slot_mapping, int64_t num_tokens, int64_t pool_capacity) {
+    const void* cur_ptr = slot_mapping.buffer().ptr();
     std::optional<SlotEntry> evicted;
     {
       std::lock_guard<std::mutex> lk(mu);
@@ -799,8 +816,10 @@ struct ValidatedBlockTableCache {
         if (it->arr.id() == slot_mapping.id() &&
             it->arr.offset() == slot_mapping.offset() &&
             it->arr.data_size() == slot_mapping.data_size()) {
-          if (!(num_tokens <= it->validated_num_tokens &&
+          if (it->buf_ptr != cur_ptr ||
+              !(num_tokens <= it->validated_num_tokens &&
                 pool_capacity >= it->validated_pool_capacity)) {
+            it->buf_ptr = cur_ptr;
             it->validated_num_tokens = num_tokens;
             it->validated_pool_capacity = pool_capacity;
           }
@@ -816,7 +835,8 @@ struct ValidatedBlockTableCache {
         evicted.emplace(std::move(lru_slots.back()));
         lru_slots.pop_back();
       }
-      lru_slots.push_front(SlotEntry{slot_mapping, num_tokens, pool_capacity});
+      lru_slots.push_front(
+          SlotEntry{slot_mapping, cur_ptr, num_tokens, pool_capacity});
     }
   }
 };
@@ -857,19 +877,19 @@ void validate_block_table_1d(
       throw std::runtime_error(
           "validate_block_table_1d: null backing CudaBuffer");
     }
-    if (cbuf->device == -1) {
-      const auto* tbl = reinterpret_cast<const int32_t*>(
-          static_cast<const char*>(cbuf->data) + block_table.offset());
-      check_entries(tbl);
-      return;
-    }
     auto& cache = ValidatedBlockTableCache::instance();
     if (cache.lookup_1d(block_table, used, num_blocks)) {
       return;
     }
-    std::vector<int32_t> host_table;
-    read_metadata_host<int32_t>(block_table, encoder, host_table);
-    check_entries(host_table.data());
+    if (cbuf->device == -1) {
+      const auto* tbl = reinterpret_cast<const int32_t*>(
+          static_cast<const char*>(cbuf->data) + block_table.offset());
+      check_entries(tbl);
+    } else {
+      std::vector<int32_t> host_table;
+      read_metadata_host<int32_t>(block_table, encoder, host_table);
+      check_entries(host_table.data());
+    }
     cache.insert_1d(block_table, used, num_blocks);
     return;
   }
@@ -934,21 +954,21 @@ void validate_block_table_2d(
       throw std::runtime_error(
           "validate_block_table_2d: null backing CudaBuffer");
     }
-    if (cbuf->device == -1) {
-      const auto* tbl = reinterpret_cast<const int32_t*>(
-          static_cast<const char*>(cbuf->data) + block_table.offset());
-      check_entries(tbl);
-      return;
-    }
     auto& cache = ValidatedBlockTableCache::instance();
     if (cache.lookup_2d(
             block_table, num_seqs, max_blocks_per_seq, host_seq_lens,
             block_size, num_blocks)) {
       return;
     }
-    std::vector<int32_t> host_table;
-    read_metadata_host<int32_t>(block_table, encoder, host_table);
-    check_entries(host_table.data());
+    if (cbuf->device == -1) {
+      const auto* tbl = reinterpret_cast<const int32_t*>(
+          static_cast<const char*>(cbuf->data) + block_table.offset());
+      check_entries(tbl);
+    } else {
+      std::vector<int32_t> host_table;
+      read_metadata_host<int32_t>(block_table, encoder, host_table);
+      check_entries(host_table.data());
+    }
     std::vector<int64_t> used_per_row(num_seqs);
     for (uint32_t i = 0; i < num_seqs; ++i) {
       used_per_row[i] = ceil_div_nonnegative_i32(host_seq_lens[i], block_size);
@@ -997,19 +1017,19 @@ void validate_slot_mapping_1d(
       throw std::runtime_error(
           "validate_slot_mapping_1d: null backing CudaBuffer");
     }
-    if (cbuf->device == -1) {
-      const auto* slots = reinterpret_cast<const int64_t*>(
-          static_cast<const char*>(cbuf->data) + slot_mapping.offset());
-      check_slots(slots);
-      return;
-    }
     auto& cache = ValidatedBlockTableCache::instance();
     if (cache.lookup_slots(slot_mapping, num_tokens, pool_capacity)) {
       return;
     }
-    std::vector<int64_t> host_slots;
-    read_metadata_host<int64_t>(slot_mapping, encoder, host_slots);
-    check_slots(host_slots.data());
+    if (cbuf->device == -1) {
+      const auto* slots = reinterpret_cast<const int64_t*>(
+          static_cast<const char*>(cbuf->data) + slot_mapping.offset());
+      check_slots(slots);
+    } else {
+      std::vector<int64_t> host_slots;
+      read_metadata_host<int64_t>(slot_mapping, encoder, host_slots);
+      check_slots(host_slots.data());
+    }
     cache.insert_slots(slot_mapping, num_tokens, pool_capacity);
     return;
   }
@@ -1045,23 +1065,32 @@ void require_row_contiguous(
   }
 }
 
+bool is_head_aligned_offset(const array& arr) {
+  if (arr.offset() == 0) {
+    return true;
+  }
+  const int64_t head_bytes = arr.ndim() == 0
+      ? 0
+      : static_cast<int64_t>(arr.shape(-1)) *
+          static_cast<int64_t>(arr.itemsize());
+  return head_bytes > 0 && arr.offset() % head_bytes == 0;
+}
+
 void require_row_contiguous_head_offset(
     const array& arr, const char* op_name, const char* input_name) {
   require_row_contiguous(arr, op_name, input_name);
-  if (arr.offset() == 0) {
+  if (is_head_aligned_offset(arr)) {
     return;
   }
   const int64_t head_bytes = arr.ndim() == 0
       ? 0
       : static_cast<int64_t>(arr.shape(-1)) *
           static_cast<int64_t>(arr.itemsize());
-  if (head_bytes == 0 || arr.offset() % head_bytes != 0) {
-    std::ostringstream msg;
-    msg << "[validator] [" << op_name << "] " << input_name
-        << " offset must be a multiple of one head (" << head_bytes
-        << " bytes); got offset " << arr.offset();
-    throw std::invalid_argument(msg.str());
-  }
+  std::ostringstream msg;
+  msg << "[validator] [" << op_name << "] " << input_name
+      << " offset must be a multiple of one head (" << head_bytes
+      << " bytes); got offset " << arr.offset();
+  throw std::invalid_argument(msg.str());
 }
 
 void require_row_contiguous_zero_offset(
@@ -2796,7 +2825,13 @@ class PagedPrefillAttentionCuda final : public Primitive {
       throw std::runtime_error(
           "PagedPrefillAttentionCuda: unexpected input/output count");
     }
-    const array& q = inputs[0];
+    auto& encoder = cu::get_command_encoder(stream());
+    array q = inputs[0];
+    if (!q.flags().row_contiguous || !is_head_aligned_offset(q)) {
+      auto copy = contiguous_copy_gpu(q, stream());
+      encoder.add_temporary(copy);
+      q = std::move(copy);
+    }
     const array& k_pool = inputs[1];
     const array& v_pool = inputs[2];
     const array& k_scale = inputs[3];
@@ -2817,7 +2852,6 @@ class PagedPrefillAttentionCuda final : public Primitive {
           *tree_rows, rows_, "PagedPrefillAttentionCuda::eval_gpu");
     }
 
-    auto& encoder = cu::get_command_encoder(stream());
     const int32_t num_blocks = static_cast<int32_t>(k_pool.shape(0));
     const int64_t used =
         (static_cast<int64_t>(committed_tokens_) + rows_ + block_size_ - 1) /
@@ -4568,9 +4602,22 @@ static bool paged_prefill_attention_forward_cuda_impl(
     const int rows = q_raw.shape(0);
 
     auto s = to_stream(StreamOrDevice{});
+    // Every `q` read inside `PagedPrefillAttentionCuda::eval_gpu` uses
+    // `gpu_ptr<void>(q)` / `KernelArgs::append(q)` (honoring `q.offset()`),
+    // and `eval_gpu` materializes non-contiguous or non-head-aligned views on
+    // demand. Passing evaluated head-aligned row-contiguous views and lazy
+    // slices (e.g. `q_lane = q_all[row_start:row_end]`) directly skips MLX
+    // `Contiguous::eval_gpu` copy kernels on every sliced lane, while forcing
+    // a fresh zero-offset copy for evaluated views with unaligned offsets.
     array q_bf16 = q_raw.dtype() == bfloat16
-        ? ensure_row_contiguous(q_raw, s, /*require_zero_offset=*/true)
-        : contiguous(astype(q_raw, bfloat16, s), false, s);
+        ? ((!q_raw.is_tracer() && q_raw.status() != array::Status::unscheduled)
+               ? ((!q_raw.flags().row_contiguous ||
+                   !is_head_aligned_offset(q_raw))
+                      ? copy(q_raw, s)
+                      : q_raw)
+               : (!q_raw.flags().row_contiguous ? contiguous(q_raw, false, s)
+                                                : q_raw))
+        : astype(q_raw, bfloat16, s);
 
     validate_paged_prefill_inputs(
         q_bf16, k_pool, v_pool, k_scale, v_scale, block_table, workspace,

@@ -298,6 +298,11 @@ impl RMSNorm {
         &self.weight
     }
 
+    /// Mutable borrow of the weight (scale) parameter (for batched CUDA device promotion).
+    pub(crate) fn weight_mut(&mut self) -> &mut MxArray {
+        &mut self.weight
+    }
+
     /// The epsilon (`f64`) configured on this layer.
     pub fn eps(&self) -> f64 {
         self.eps

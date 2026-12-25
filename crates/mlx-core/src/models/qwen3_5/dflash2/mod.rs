@@ -969,13 +969,16 @@ impl DFlash2Model {
                 LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => false,
             }
         };
+        let mut pending_eval: Vec<MxArray> = Vec::new();
         for layer in &mut self.layers {
             let attention = &mut layer.attention;
             let q_rows = attention.num_heads * attention.head_dim;
             let kv_rows = attention.num_kv_heads * attention.head_dim;
             if merge_rows(&attention.q_proj, &[q_rows, kv_rows])
-                && let Some(qk) = attention.q_proj.concat_rows(&attention.k_proj)?
-                && let Some(qkv) = qk.concat_rows(&attention.v_proj)?
+                && let Some(qkv) = LinearProj::concat_rows_slice(
+                    &[&attention.q_proj, &attention.k_proj, &attention.v_proj],
+                    &mut pending_eval,
+                )?
             {
                 attention.q_proj = qkv.slice_rows(0, q_rows)?;
                 attention.k_proj = qkv.slice_rows(q_rows, q_rows + kv_rows)?;
@@ -985,50 +988,53 @@ impl DFlash2Model {
             let mlp = &mut layer.mlp;
             let split = self.config.intermediate_size as i64;
             if merge_rows(&mlp.gate_proj, &[split])
-                && let Some(gate_up) = mlp.gate_proj.concat_rows(&mlp.up_proj)?
+                && let Some(gate_up) = mlp
+                    .gate_proj
+                    .concat_rows_deferred(&mlp.up_proj, &mut pending_eval)?
             {
                 mlp.gate_proj = gate_up.slice_rows(0, split)?;
                 mlp.up_proj = gate_up.slice_rows(split, 2 * split)?;
                 mlp.gate_up = Some((gate_up, split));
             }
         }
-        let Some(first) = self.layers.first() else {
-            return Ok(());
-        };
-        let kv_rows = first.attention.num_kv_heads * first.attention.head_dim;
-        if !merge_rows(&first.attention.k_proj, &[kv_rows]) {
-            return Ok(());
-        }
-        let mut merged: Option<LinearProj> = None;
-        for layer in &self.layers {
-            for proj in [&layer.attention.k_proj, &layer.attention.v_proj] {
-                merged = match merged {
-                    None => match proj {
-                        LinearProj::Quantized(_) => {
-                            Some(proj.slice_rows(0, proj.packed_out_features()?)?)
-                        }
-                        LinearProj::Standard(_) | LinearProj::SplashTiled64Q8(_) => return Ok(()),
-                    },
-                    Some(acc) => match acc.concat_rows(proj)? {
-                        Some(next) => Some(next),
-                        None => return Ok(()),
-                    },
-                };
+        let merged_context_kv = if let Some(first) = self.layers.first() {
+            let kv_rows = first.attention.num_kv_heads * first.attention.head_dim;
+            if merge_rows(&first.attention.k_proj, &[kv_rows]) {
+                let mut kv_projs: Vec<&LinearProj> = Vec::with_capacity(self.layers.len() * 2);
+                for layer in &self.layers {
+                    kv_projs.push(&layer.attention.k_proj);
+                    kv_projs.push(&layer.attention.v_proj);
+                }
+                LinearProj::concat_rows_slice(&kv_projs, &mut pending_eval)?
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if !pending_eval.is_empty() {
+            let refs: Vec<&MxArray> = pending_eval.iter().collect();
+            MxArray::eval_arrays_with_context(&refs, "dflash2_merge_projections")?;
         }
-        if let Some(LinearProj::Quantized(packed)) = &merged {
-            let extra = [
+        if let Some(LinearProj::Quantized(packed)) = &merged_context_kv {
+            let mut extra = [
                 Some(packed.get_weight()),
                 Some(packed.get_scales()),
                 packed.get_biases(),
+                packed.outer_scale(),
             ]
             .into_iter()
             .flatten()
             .map(|a| a.nbytes() as u64)
             .sum::<u64>();
+            if let Some((seg_s, seg_e)) = packed.nvfp4_seg_scales_arrays() {
+                extra = extra
+                    .saturating_add(seg_s.nbytes() as u64)
+                    .saturating_add(seg_e.nbytes() as u64);
+            }
             self.weight_bytes = self.weight_bytes.saturating_add(extra);
         }
-        self.context_kv = merged;
+        self.context_kv = merged_context_kv;
         Ok(())
     }
 

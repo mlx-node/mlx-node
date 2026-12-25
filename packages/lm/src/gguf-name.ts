@@ -360,3 +360,85 @@ export function pickGgufEngramName(names: readonly string[]): string | undefined
   }
   return atBest.length === 1 ? atBest[0] : undefined;
 }
+
+const DRAFT_PREFIX = 'dflash-';
+const DRAFT_KQUANT_NAME = 'dflash-kquant.gguf';
+const DRAFT_SUBDIRS: ReadonlySet<string> = new Set(['dflash', 'draft']);
+
+/** A `dflash-*.gguf` filename (any case), the names a Muse-Glimmer GGUF loader scans for a DFlash draft companion. */
+export function isGgufDraftName(name: string): boolean {
+  const base = withoutGgufExtension(name);
+  if (base === undefined || base.includes('/') || base.includes('\\')) return false;
+  return base.toLowerCase().startsWith(DRAFT_PREFIX);
+}
+
+/** Precision tiers for Muse-Glimmer DFlash drafts, best first (matching native `muse_glimmer_dflash_dtype_tier`). */
+const DFLASH_PRECISION_TIERS: readonly (readonly string[])[] = [
+  ['nvfp4'],
+  ['q8_0', 'q8'],
+  ['bf16'],
+  ['f16', 'f32'],
+  ['q4_k_m', 'q4_k', 'q4_0'],
+];
+
+function dflashPrecisionRank(name: string): number {
+  const base = withoutGgufExtension(name);
+  if (base === undefined) return DFLASH_PRECISION_TIERS.length;
+  const lower = base.toLowerCase();
+  const rank = DFLASH_PRECISION_TIERS.findIndex((tokens) => tokens.some((token) => hasNameToken(lower, token)));
+  return rank < 0 ? DFLASH_PRECISION_TIERS.length : rank;
+}
+
+export interface GgufDraftChoice {
+  /** The draft path (relative to the weight's folder), or undefined when there is no single one. */
+  readonly name: string | undefined;
+  /** The paths that share the best precision when there is no single one; else empty. */
+  readonly tied: readonly string[];
+}
+
+/**
+ * The DFlash draft companion the GGUF loader of `architecture` pairs with `weightName`, among `folderNames`, the
+ * entries in the weight's folder plus its `dflash/` and `draft/` subdirectories (either bare filenames or
+ * `dflash/<name>` / `draft/<name>` relative paths). Undefined when that loader takes no GGUF draft.
+ */
+export function pickGgufDraft(
+  architecture: string,
+  weightName: string,
+  folderNames: readonly string[],
+): GgufDraftChoice | undefined {
+  if (architecture !== 'muse-glimmer') return undefined;
+  const seen = new Set<string>();
+  const rootCandidates: string[] = [];
+  const allCandidates: { readonly entry: string; readonly fileName: string }[] = [];
+  for (const entry of folderNames) {
+    if (seen.has(entry)) continue;
+    seen.add(entry);
+    const slash = entry.indexOf('/');
+    if (slash < 0) {
+      if (!isGgufDraftName(entry)) continue;
+      rootCandidates.push(entry);
+      allCandidates.push({ entry, fileName: entry });
+    } else {
+      const dir = entry.slice(0, slash);
+      const fileName = entry.slice(slash + 1);
+      if (!DRAFT_SUBDIRS.has(dir) || fileName.includes('/') || !isGgufDraftName(fileName)) continue;
+      allCandidates.push({ entry, fileName });
+    }
+  }
+  const exact = `${DRAFT_PREFIX}${weightName}`;
+  if (rootCandidates.includes(exact)) return { name: exact, tied: [] };
+  if (rootCandidates.includes(DRAFT_KQUANT_NAME)) return { name: DRAFT_KQUANT_NAME, tied: [] };
+  let best = DFLASH_PRECISION_TIERS.length + 1;
+  let atBest: string[] = [];
+  for (const { entry, fileName } of allCandidates) {
+    const rank = dflashPrecisionRank(fileName);
+    if (rank > best) continue;
+    if (rank < best) {
+      best = rank;
+      atBest = [];
+    }
+    atBest.push(entry);
+  }
+  if (atBest.length === 1) return { name: atBest[0], tied: [] };
+  return { name: undefined, tied: atBest.sort() };
+}

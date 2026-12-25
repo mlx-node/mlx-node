@@ -429,6 +429,16 @@ impl MuseGlimmerDecoderLayer {
         self.mlp.clear_cuda_dense_prefill();
     }
 
+    pub(crate) fn collect_norm_cuda_device_arrays<'a>(
+        &'a mut self,
+        out: &mut Vec<&'a mut MxArray>,
+    ) {
+        out.push(self.input_layernorm.weight_mut());
+        out.push(self.post_attention_layernorm.weight_mut());
+        out.push(self.pre_feedforward_layernorm.weight_mut());
+        out.push(self.post_feedforward_layernorm.weight_mut());
+    }
+
     pub fn ensure_cuda_device(&mut self) -> Result<usize> {
         let mut promoted = 0usize;
         promoted += self.attention.ensure_cuda_device()?;

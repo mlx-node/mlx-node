@@ -51,20 +51,20 @@ export const HY4_FLASH_DFLY2_B6 = {
 
 export const MUSE_GLIMMER_15_ASSISTANT = {
   label: 'Muse-Glimmer-1.5-30B Assistant',
-  hfRepo: 'meta-llama/Muse-Glimmer-1.5-30B-assistant',
-  sizeGb: 2.0,
+  hfRepo: 'meta-models/Muse-Glimmer-1.5-30B-assistant',
+  sizeGb: 5.16,
 } as const;
 
 export const MUSE_GLIMMER_15_INT4_ASSISTANT = {
   label: 'Muse-Glimmer-1.5-30B INT4 Assistant',
-  hfRepo: 'meta-llama/Muse-Glimmer-1.5-30B-INT4-assistant',
-  sizeGb: 1.0,
+  hfRepo: 'meta-models/Muse-Glimmer-1.5-30B-INT4-assistant',
+  sizeGb: 1.63,
 } as const;
 
 export const MUSE_GLIMMER_15_NVFP4_ASSISTANT = {
   label: 'Muse-Glimmer-1.5-30B NVFP4 Assistant',
-  hfRepo: 'meta-llama/Muse-Glimmer-1.5-30B-NVFP4-assistant',
-  sizeGb: 1.0,
+  hfRepo: 'meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant',
+  sizeGb: 1.74,
 } as const;
 
 export type DraftCompanion =
