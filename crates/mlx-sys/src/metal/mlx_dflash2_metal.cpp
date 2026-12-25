@@ -152,7 +152,9 @@ bool select_tree_pipeline_supported(const array& output,
 struct SelectorEdgesParams {
   uint32_t vocab;
   float softcap;
+  uint32_t length;
 };
+static_assert(sizeof(SelectorEdgesParams) == 12, "SelectorEdgesParams layout");
 
 inline mlx::core::array selector_edges_zero_budget_alias(
     const mlx::core::array& arr) {
@@ -186,6 +188,7 @@ using namespace metal;
 struct SelectorEdgesParams {
   uint vocab;
   float softcap;
+  uint length;
 };
 
 [[kernel]] void mlx_node_dflash2_selector_edges(
@@ -202,6 +205,7 @@ struct SelectorEdgesParams {
     uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
   const uint predecessor_shape[1] = { params.vocab };
   const float softcap[1] = { params.softcap };
+  const uint seq_length = params.length;
 )") +
 #include "metal/common/dflash2_selector_edges.metal.inc"
         + "\n}\n";
@@ -240,23 +244,28 @@ bool selector_edges_pipeline_supported(mlx::core::metal::Device& device) {
 
 class DFlash2SelectorEdges final : public mlx::core::fast::Custom {
  public:
-  DFlash2SelectorEdges(mlx::core::Stream s, float softcap)
+  DFlash2SelectorEdges(mlx::core::Stream s, float softcap, bool batched)
       : Custom(
             s,
             [](std::vector<mlx::core::array>) -> std::vector<mlx::core::array> {
               throw std::runtime_error("DFlash2SelectorEdges has no fallback");
             }),
-        softcap_(softcap) {}
+        softcap_(softcap),
+        batched_(batched) {}
 
   DEFINE_NAME(DFlash2SelectorEdges)
 
   bool is_equivalent(const mlx::core::Primitive& other) const override {
-    const auto& o = static_cast<const DFlash2SelectorEdges&>(other);
-    return softcap_ == o.softcap_;
+    const auto* o = dynamic_cast<const DFlash2SelectorEdges*>(&other);
+    return o != nullptr && softcap_ == o->softcap_ && batched_ == o->batched_;
   }
 
   std::vector<mlx::core::Shape> output_shapes(
       const std::vector<mlx::core::array>& inputs) override {
+    if (batched_) {
+      return {mlx::core::Shape{
+          inputs[0].shape(0), inputs[0].shape(1), 16, 16}};
+    }
     return {mlx::core::Shape{inputs[0].shape(1), 16, 16}};
   }
 
@@ -274,16 +283,43 @@ class DFlash2SelectorEdges final : public mlx::core::fast::Custom {
       throw std::runtime_error(
           "DFlash2SelectorEdges: input/output count mismatch");
     }
+    const auto& c_in = inputs[0];
+    const auto& u_in = inputs[1];
+    const auto& h_in = inputs[2];
+    const auto& p_in = inputs[3];
+    const auto& s_in = inputs[4];
+    const auto& a_in = inputs[5];
+    if (c_in.ndim() != 3 || c_in.dtype() != int32 || u_in.dtype() != float32 ||
+        h_in.dtype() != bfloat16 || p_in.dtype() != bfloat16 ||
+        s_in.dtype() != bfloat16 || a_in.dtype() != int32 ||
+        c_in.shape(0) < 1 || c_in.shape(0) > 65535 || c_in.shape(1) < 1 ||
+        c_in.shape(1) > 7 || c_in.shape(2) != 16 || u_in.shape() != c_in.shape() ||
+        p_in.ndim() != 2 || p_in.shape(0) < 16 || p_in.shape(1) != 256 ||
+        s_in.shape() != p_in.shape() || a_in.ndim() != 1 ||
+        a_in.shape(0) != c_in.shape(0)) {
+      throw std::invalid_argument(
+          "DFlash2SelectorEdges: replay changed input contract");
+    }
+    const int batch = c_in.shape(0);
+    const int length = c_in.shape(1);
+    const bool valid_hidden = batched_
+        ? (h_in.shape() == Shape{batch, length, 256})
+        : (batch == 1 && h_in.shape() == Shape{length, 1, 256});
+    if (!valid_hidden) {
+      throw std::invalid_argument(
+          "DFlash2SelectorEdges: replay changed hidden shape");
+    }
+
     auto& s = stream();
     auto& device = metal::device(s.device);
     auto& enc = metal::get_command_encoder(s);
 
-    const array c = selector_edges_row_contiguous(inputs[0], s, enc);
-    const array u = selector_edges_row_contiguous(inputs[1], s, enc);
-    const array h = selector_edges_row_contiguous(inputs[2], s, enc);
-    const array p = selector_edges_row_contiguous(inputs[3], s, enc);
-    const array succ = selector_edges_row_contiguous(inputs[4], s, enc);
-    const array a = selector_edges_row_contiguous(inputs[5], s, enc);
+    const array c = selector_edges_row_contiguous(c_in, s, enc);
+    const array u = selector_edges_row_contiguous(u_in, s, enc);
+    const array h = selector_edges_row_contiguous(h_in, s, enc);
+    const array p = selector_edges_row_contiguous(p_in, s, enc);
+    const array succ = selector_edges_row_contiguous(s_in, s, enc);
+    const array a = selector_edges_row_contiguous(a_in, s, enc);
 
     outputs[0].set_data(allocator::malloc(outputs[0].nbytes()));
 
@@ -295,12 +331,12 @@ class DFlash2SelectorEdges final : public mlx::core::fast::Custom {
     // Resident dense BF16 codebooks (`[202048, 256]` = 51.7M elems each) are
     // sparsely indexed by at most ~112 candidate IDs; bind with 0 CB budget so
     // the pair never triggers a 52.4M-element Metal command-buffer split.
-    if (p.buffer().ptr() == inputs[3].buffer().ptr()) {
+    if (p.buffer().ptr() == p_in.buffer().ptr()) {
       enc.set_input_array_with_budget(selector_edges_zero_budget_alias(p), 3, 0);
     } else {
       enc.set_input_array(p, 3);
     }
-    if (succ.buffer().ptr() == inputs[4].buffer().ptr()) {
+    if (succ.buffer().ptr() == s_in.buffer().ptr()) {
       enc.set_input_array_with_budget(
           selector_edges_zero_budget_alias(succ), 4, 0);
     } else {
@@ -308,11 +344,13 @@ class DFlash2SelectorEdges final : public mlx::core::fast::Custom {
     }
     enc.set_input_array(a, 5);
     const SelectorEdgesParams params{
-        static_cast<uint32_t>(p.shape(0)), softcap_};
+        static_cast<uint32_t>(p.shape(0)),
+        softcap_,
+        static_cast<uint32_t>(length)};
     enc.set_bytes(params, 6);
     enc.set_output_array(outputs[0], 7);
     enc.dispatch_threadgroups(
-        MTL::Size(static_cast<size_t>(c.shape(1)), 1, 1),
+        MTL::Size(static_cast<size_t>(length), 1, static_cast<size_t>(batch)),
         MTL::Size(256, 1, 1));
   }
 
@@ -326,6 +364,7 @@ class DFlash2SelectorEdges final : public mlx::core::fast::Custom {
 
  private:
   float softcap_;
+  bool batched_;
 };
 #endif
 
@@ -418,21 +457,31 @@ mlx_array* dflash2_selector_edges_metal(
     const auto& a = *reinterpret_cast<array*>(anchor);
     if (c.dtype() != int32 || u.dtype() != float32 || h.dtype() != bfloat16 ||
         p.dtype() != bfloat16 || s.dtype() != bfloat16 || a.dtype() != int32 ||
-        c.ndim() != 3 || c.shape(0) != 1 || c.shape(2) != 16 ||
-        c.shape(1) < 1 || c.shape(1) > 7 || u.shape() != c.shape() ||
-        h.shape() != Shape{c.shape(1), 1, 256} || p.ndim() != 2 ||
-        p.shape(0) < 16 || p.shape(1) != 256 || s.shape() != p.shape() ||
-        a.shape() != Shape{1})
+        c.ndim() != 3 || c.shape(0) < 1 || c.shape(0) > 65535 ||
+        c.shape(2) != 16 || c.shape(1) < 1 || c.shape(1) > 7 ||
+        u.shape() != c.shape() || p.ndim() != 2 || p.shape(0) < 16 ||
+        p.shape(1) != 256 || s.shape() != p.shape() || a.ndim() != 1 ||
+        a.shape(0) != c.shape(0))
       return nullptr;
+    const int batch = c.shape(0);
+    const int length = c.shape(1);
+    const bool batched = batch > 1;
+    if (batched) {
+      if (h.shape() != Shape{batch, length, 256})
+        return nullptr;
+    } else if (h.shape() != Shape{length, 1, 256}) {
+      return nullptr;
+    }
     const float cap = (std::isfinite(softcap) && softcap > 0.0f) ? softcap : 0.0f;
     auto stream = default_stream(Device::gpu);
     auto& device = mlx::core::metal::device(stream.device);
     if (!selector_edges_pipeline_supported(device)) {
       return nullptr;
     }
-    auto prim = std::make_shared<DFlash2SelectorEdges>(stream, cap);
+    auto prim = std::make_shared<DFlash2SelectorEdges>(stream, cap, batched);
+    Shape out_shape = batched ? Shape{batch, length, 16, 16} : Shape{length, 16, 16};
     auto output = array::make_arrays(
-        {Shape{c.shape(1), 16, 16}},
+        {std::move(out_shape)},
         {float32},
         std::move(prim),
         {c, u, h, p, s, a});

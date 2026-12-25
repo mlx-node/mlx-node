@@ -586,12 +586,14 @@ inline mlx::core::array zero_budget_alias(const mlx::core::array &arr) {
 }
 
 // Bind a persistent/resident GDN input (lane state or static weight) with 0 CB
-// budget charge when not freshly copied, avoiding premature CB commits.
+// budget charge when not freshly copied via `zero_budget_alias`, preserving
+// full RAW/WAR barriers & cross-CB fences while avoiding premature CB commits
+// or `restore_input_budget` on repeated bindings.
 inline void bind_gdn_resident_input(mlx::core::metal::CommandEncoder &enc,
                                     const array &bound, const array &raw,
                                     int slot) {
   if (bound.buffer().ptr() == raw.buffer().ptr()) {
-    enc.set_input_array_with_budget(bound, slot, 0);
+    enc.set_input_array(zero_budget_alias(bound), slot);
   } else {
     enc.set_input_array(bound, slot);
   }

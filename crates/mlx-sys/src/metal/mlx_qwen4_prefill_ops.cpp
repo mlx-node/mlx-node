@@ -58,7 +58,7 @@ const std::vector<std::string>& ple_kernel_names() {
       "qwen4_ple_gate_bf16",
       "qwen4_ple_conv_residual_bf16",
       "qwen4_ple_conv_residual_ckpt_bf16",
-      "qwen4_ple_gate_conv_tree_bf16",
+      "qwen4_ple_gate_conv_tree_strided_bf16",
   };
   return names;
 }
@@ -211,7 +211,7 @@ constexpr const char* prefill_kernel_symbol(PrefillKernel k) {
     case PrefillKernel::PleGate: return "qwen4_ple_gate_bf16";
     case PrefillKernel::PleConvResidual: return "qwen4_ple_conv_residual_bf16";
     case PrefillKernel::PleConvResidualCkpt: return "qwen4_ple_conv_residual_ckpt_bf16";
-    case PrefillKernel::PleGateConvTree: return "qwen4_ple_gate_conv_tree_bf16";
+    case PrefillKernel::PleGateConvTree: return "qwen4_ple_gate_conv_tree_strided_bf16";
     case PrefillKernel::GdnPrologueConv: return "qwen4_gdn_prefill_prologue_conv";
     case PrefillKernel::GdnPrologueConvCkpt: return "qwen4_gdn_prefill_prologue_conv_ckpt";
     case PrefillKernel::GdnScan: return "qwen4_gdn_prefill_scan";
@@ -467,7 +467,7 @@ inline void bind_large_weight_budget(
     metal::CommandEncoder& enc,
     const array& weight,
     int slot) {
-  enc.set_input_array_with_budget(weight, slot, 0);
+  enc.set_input_array(zero_budget_alias(weight), slot);
 }
 
 inline array make_temp_array(
@@ -728,9 +728,9 @@ class Qwen4PleGateConv final : public fast::Custom {
     enc.set_input_array(x, 0);
     enc.set_input_array(key, 1);
     enc.set_input_array(value, 2);
-    enc.set_input_array_with_budget(norm_key_w, 3, 0);
-    enc.set_input_array_with_budget(norm_query_w, 4, 0);
-    enc.set_input_array_with_budget(norm_conv_w, 5, 0);
+    enc.set_input_array(zero_budget_alias(norm_key_w), 3);
+    enc.set_input_array(zero_budget_alias(norm_query_w), 4);
+    enc.set_input_array(zero_budget_alias(norm_conv_w), 5);
     enc.set_output_array(gated, 6);
     enc.set_output_array(conv_in, 7);
     enc.set_bytes(gp, 8);
@@ -756,7 +756,7 @@ class Qwen4PleGateConv final : public fast::Custom {
     enc.set_compute_pipeline_state(conv_pipe);
     enc.set_input_array(conv_in, 0);
     enc.set_input_array(hist_in, 1);
-    enc.set_input_array_with_budget(conv_w, 2, 0);
+    enc.set_input_array(zero_budget_alias(conv_w), 2);
     enc.set_input_array(gated, 3);
     enc.set_input_array(x, 4);
     enc.set_output_array(outputs[0], 5);
@@ -936,8 +936,8 @@ class Qwen4SparseQsaQkvPrepStore final : public fast::Custom {
     enc.set_input_array(qg, 0);
     enc.set_input_array(k_in, 1);
     enc.set_input_array(v_in, 2);
-    enc.set_input_array_with_budget(q_norm_w, 3, 0);
-    enc.set_input_array_with_budget(k_norm_w, 4, 0);
+    enc.set_input_array(zero_budget_alias(q_norm_w), 3);
+    enc.set_input_array(zero_budget_alias(k_norm_w), 4);
     if (has_cos_sin_) {
       enc.set_input_array(*cos_tbl_slot, 5);
       enc.set_input_array(*sin_tbl_slot, 6);
@@ -1774,12 +1774,12 @@ class Qwen4GdnPrefill final : public fast::Custom {
         std::max((2 * Hku + Hvu) * num_t_tiles * 32, Tu * Hvu);
     enc.set_compute_pipeline_state(pro_pipe);
     enc.set_input_array(bound_qkv, 0);
-    enc.set_input_array_with_budget(bound_conv_w, 1, 0);
+    enc.set_input_array(zero_budget_alias(bound_conv_w), 1);
     enc.set_input_array(bound_hist, 2);
     enc.set_input_array(bound_a, 3);
     enc.set_input_array(bound_b, 4);
-    enc.set_input_array_with_budget(bound_scale, 5, 0);
-    enc.set_input_array_with_budget(bound_dt, 6, 0);
+    enc.set_input_array(zero_budget_alias(bound_scale), 5);
+    enc.set_input_array(zero_budget_alias(bound_dt), 6);
     enc.set_output_array(qn, 7);
     enc.set_output_array(kn, 8);
     enc.set_output_array(v_out, 9);
@@ -1796,7 +1796,7 @@ class Qwen4GdnPrefill final : public fast::Custom {
 
     auto bind_state_input = [&](int slot) {
       if (has_state_ && bound_state.buffer().ptr() == inputs[8].buffer().ptr()) {
-        enc.set_input_array_with_budget(bound_state, slot, 0);
+        enc.set_input_array(zero_budget_alias(bound_state), slot);
       } else {
         enc.set_input_array(bound_state, slot);
       }
@@ -1859,7 +1859,7 @@ class Qwen4GdnPrefill final : public fast::Custom {
     enc.set_compute_pipeline_state(tail_pipe);
     enc.set_output_array(outputs[0], 0);
     enc.set_input_array(bound_z, 1);
-    enc.set_input_array_with_budget(bound_norm_w, 2, 0);
+    enc.set_input_array(zero_budget_alias(bound_norm_w), 2);
     enc.set_bytes(p, 3);
     enc.dispatch_threadgroups(
         MTL::Size((tail_total + tail_threads - 1) / tail_threads, 1, 1),
@@ -1901,9 +1901,12 @@ struct Qwen4PleTreeParams {
   uint32_t emit_conv_in;
   float eps;
   float weight_offset;
-  uint32_t pad[2];
+  uint32_t key_row_stride;
+  uint32_t value_row_stride;
+  uint32_t x_row_stride;
+  uint32_t pad[3];
 };
-static_assert(sizeof(Qwen4PleTreeParams) == 48, "Qwen4PleTreeParams ABI");
+static_assert(sizeof(Qwen4PleTreeParams) == 64, "Qwen4PleTreeParams ABI");
 
 struct Qwen4QsaQkvPrepIndexedParams {
   uint32_t rows;
@@ -2045,10 +2048,22 @@ class Qwen4PleGateConvTree final : public fast::Custom {
     auto& d = metal::device(s.device);
     auto& enc = metal::get_command_encoder(s);
 
+    const uint32_t width = hc_count_ * hidden_size_;
+    const uint32_t rows = static_cast<uint32_t>(inputs[0].size() / width);
+
     // Normalize all inputs strictly BEFORE binding pipelines/buffers.
-    const array x = metal_helpers::ensure_aligned_contiguous(inputs[0], s, enc);
-    const array key = metal_helpers::ensure_aligned_contiguous(inputs[1], s, enc);
-    const array value = metal_helpers::ensure_aligned_contiguous(inputs[2], s, enc);
+    // Accept zero-copy row-strided `x`/`key`/`value` views from fused PLE
+    // projections (`try_linear_ple_pair_metal`) and 4-lane slices.
+    std::optional<array> x_copy, key_copy, val_copy;
+    uint32_t x_row_stride = width;
+    uint32_t key_row_stride = width;
+    uint32_t value_row_stride = hidden_size_;
+    const array& x = metal_helpers::ensure_row_strided_ref(
+        inputs[0], rows, width, 2u, x_copy, s, enc, x_row_stride);
+    const array& key = metal_helpers::ensure_row_strided_ref(
+        inputs[1], rows, width, 2u, key_copy, s, enc, key_row_stride);
+    const array& value = metal_helpers::ensure_row_strided_ref(
+        inputs[2], rows, hidden_size_, 2u, val_copy, s, enc, value_row_stride);
     const array norm_key_w =
         metal_helpers::ensure_aligned_contiguous(inputs[3], s, enc);
     const array norm_query_w =
@@ -2062,9 +2077,6 @@ class Qwen4PleGateConvTree final : public fast::Custom {
     array hist_in = has_history_
         ? metal_helpers::ensure_aligned_contiguous(inputs[8], s, enc)
         : make_temp_array(enc, Shape{1}, bfloat16);
-
-    const uint32_t width = hc_count_ * hidden_size_;
-    const uint32_t rows = static_cast<uint32_t>(x.size() / width);
 
     outputs[0].set_data(allocator::malloc(outputs[0].nbytes()));
     if (emit_conv_in_) {
@@ -2085,6 +2097,9 @@ class Qwen4PleGateConvTree final : public fast::Custom {
     p.emit_conv_in = emit_conv_in_ ? 1u : 0u;
     p.eps = eps_;
     p.weight_offset = weight_offset_;
+    p.key_row_stride = key_row_stride;
+    p.value_row_stride = value_row_stride;
+    p.x_row_stride = x_row_stride;
 
     uint32_t tg_threads = 0u;
     auto* pipe =
@@ -2093,10 +2108,10 @@ class Qwen4PleGateConvTree final : public fast::Custom {
     enc.set_input_array(x, 0);
     enc.set_input_array(key, 1);
     enc.set_input_array(value, 2);
-    enc.set_input_array_with_budget(norm_key_w, 3, 0);
-    enc.set_input_array_with_budget(norm_query_w, 4, 0);
-    enc.set_input_array_with_budget(norm_conv_w, 5, 0);
-    enc.set_input_array_with_budget(conv_w, 6, 0);
+    enc.set_input_array(zero_budget_alias(norm_key_w), 3);
+    enc.set_input_array(zero_budget_alias(norm_query_w), 4);
+    enc.set_input_array(zero_budget_alias(norm_conv_w), 5);
+    enc.set_input_array(zero_budget_alias(conv_w), 6);
     enc.set_input_array(hist_in, 7);
     enc.set_input_array(parent_idx, 8);
     enc.set_output_array(outputs[0], 9);
@@ -2287,8 +2302,8 @@ class Qwen4SparseQsaQkvPrepStoreIndexed final : public fast::Custom {
     enc.set_input_array(qg, 0);
     enc.set_input_array(k_in, 1);
     enc.set_input_array(v_in, 2);
-    enc.set_input_array_with_budget(q_norm_w, 3, 0);
-    enc.set_input_array_with_budget(k_norm_w, 4, 0);
+    enc.set_input_array(zero_budget_alias(q_norm_w), 3);
+    enc.set_input_array(zero_budget_alias(k_norm_w), 4);
     if (need_positions) {
       enc.set_input_array(positions, 5);
     } else {
@@ -2442,7 +2457,7 @@ class Qwen4BlockIndexerQPrep final : public UnaryPrimitive {
 
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(iq_raw, 0);
-    enc.set_input_array_with_budget(q_norm_w, 1, 0);
+    enc.set_input_array(zero_budget_alias(q_norm_w), 1);
     if (!has_cos_sin_ && has_positions_) {
       enc.set_input_array(positions, 2);
     } else {
@@ -2648,7 +2663,7 @@ class Qwen4BlockIndexerKPoolStore final : public fast::Custom {
     } else {
       enc.set_bytes(dummy_i32, 1);
     }
-    enc.set_input_array_with_budget(k_norm_w, 2, 0);
+    enc.set_input_array(zero_budget_alias(k_norm_w), 2);
     if (!has_cos_sin_ && has_positions_) {
       enc.set_input_array(block_start_pos, 3);
     } else {

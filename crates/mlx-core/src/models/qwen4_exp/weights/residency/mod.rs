@@ -733,6 +733,7 @@ impl Store {
             admit(banks)?;
         }
         if self.prepare_banks(names, admit)? && admit(super::super::memory::WORKING_BYTES).is_ok() {
+            self.prebuild_qsa_triple_banks()?;
             self.try_pin_safe_embed_tokens(admit)?;
             return Ok(());
         }
@@ -767,7 +768,8 @@ impl Store {
                 "Qwen4 partial residency lost first-request headroom during load",
             ));
         }
-        admit(super::super::memory::WORKING_BYTES)
+        admit(super::super::memory::WORKING_BYTES)?;
+        self.prebuild_qsa_triple_banks()
     }
 
     /// Best-effort GPU/unified-RAM residency for SafeTensors
@@ -3215,6 +3217,164 @@ impl Store {
             )));
         }
         Ok(None)
+    }
+
+    /// Pre-build all eligible QSA 3-way fused Splash Tiled64 Q8_0 banks
+    /// (`attn_q` + `attn_k` + `attn_v`) right after fixed-bank load completes,
+    /// using ONE batched `eval_arrays_with_context` + ONE `synchronize_checked`
+    /// instead of 10+ lazy blocking sync drains during Chunk 0 of prefill.
+    ///
+    /// Respects `MAX_READ_BYTES * 3` and `admit` / `admit_direct` memory
+    /// admission identically to [`Self::ensure_tiled64_triple_bank`], flushing
+    /// in sub-batches if live headroom cannot hold every triple's temporary
+    /// copy simultaneously.
+    pub(super) fn prebuild_qsa_triple_banks(&mut self) -> Result<()> {
+        if crate::accelerator::cuda_ops_available()
+            || !crate::engine::persistence::compiled_forward_backend_available()
+        {
+            return Ok(());
+        }
+        let mut triples: Vec<(String, String, String)> = Vec::new();
+        for name in self.banks.keys() {
+            if let Some(prefix) = name.strip_suffix(".attn_q.weight") {
+                let k_name = format!("{prefix}.attn_k.weight");
+                let v_name = format!("{prefix}.attn_v.weight");
+                if self.banks.contains_key(&k_name) && self.banks.contains_key(&v_name) {
+                    let key = (name.clone(), format!("{k_name}+{v_name}"));
+                    if !self.paired_banks.contains_key(&key) {
+                        triples.push((name.clone(), k_name, v_name));
+                    }
+                }
+            }
+        }
+        if triples.is_empty() {
+            return Ok(());
+        }
+        triples.sort();
+
+        struct StagedTriple {
+            first: String,
+            second: String,
+            third: String,
+            key: (String, String),
+            na: usize,
+            nb: usize,
+            nc: usize,
+            joined: Arc<Weight>,
+        }
+
+        let admit_triple_bytes = |store: &Self, bytes: u64| -> bool {
+            if store.plan.direct || store.slot_bank_budget.is_some() {
+                super::super::memory::admit_direct(bytes).is_ok()
+            } else {
+                super::super::memory::admit(bytes).is_ok()
+            }
+        };
+
+        let flush_batch = |store: &mut Self, batch: &mut Vec<StagedTriple>| -> Result<()> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            {
+                let mut eval_refs: Vec<&MxArray> = Vec::with_capacity(batch.len() * 3);
+                for item in batch.iter() {
+                    if let Some(t64) = item.joined.tiled64_q8()? {
+                        eval_refs.push(t64.plane0);
+                        eval_refs.push(t64.meta);
+                        eval_refs.push(&item.joined.values);
+                    }
+                }
+                if !eval_refs.is_empty() {
+                    MxArray::eval_arrays_with_context(
+                        &eval_refs,
+                        "Qwen4 prebuild paired triple Tiled64 projections",
+                    )?;
+                    crate::array::memory::synchronize_checked(
+                        "qwen4::prebuild_qsa_triple_banks::sync",
+                    )?;
+                }
+            }
+            // Stage all replacement views before mutating `store.banks` /
+            // `store.paired_banks` so an error leaves existing banks intact.
+            let mut replacements = Vec::with_capacity(batch.len());
+            for item in batch.drain(..) {
+                let slice_a = Arc::new(item.joined.slice_rows(0, item.na)?);
+                let slice_b = Arc::new(item.joined.slice_rows(item.na, item.nb)?);
+                let slice_c = Arc::new(item.joined.slice_rows(item.na + item.nb, item.nc)?);
+                replacements.push((
+                    item.first,
+                    item.second,
+                    item.third,
+                    item.key,
+                    slice_a,
+                    slice_b,
+                    slice_c,
+                    item.joined,
+                ));
+            }
+            for (first, second, third, key, slice_a, slice_b, slice_c, joined) in replacements {
+                store.banks.insert(first, slice_a);
+                store.banks.insert(second, slice_b);
+                store.banks.insert(third, slice_c);
+                store.paired_banks.insert(key, joined);
+            }
+            super::super::memory::maintain_freelist(store.plan.physical_bytes);
+            Ok(())
+        };
+
+        let mut batch: Vec<StagedTriple> = Vec::with_capacity(triples.len());
+        let mut batch_bytes = 0u64;
+
+        for (first, second, third) in triples {
+            let key = (first.clone(), format!("{second}+{third}"));
+            if self.paired_banks.contains_key(&key) {
+                continue;
+            }
+            let (Some(a), Some(b), Some(c)) = (
+                self.banks.get(&first).cloned(),
+                self.banks.get(&second).cloned(),
+                self.banks.get(&third).cloned(),
+            ) else {
+                continue;
+            };
+            let (Some(ta), Some(tb), Some(tc)) =
+                (a.tiled64_q8()?, b.tiled64_q8()?, c.tiled64_q8()?)
+            else {
+                continue;
+            };
+            if ta.k != tb.k || ta.k != tc.k {
+                continue;
+            }
+            let bytes = a.bytes()? + b.bytes()? + c.bytes()?;
+            if bytes > MAX_READ_BYTES * 3 {
+                continue;
+            }
+            let next_batch_bytes = batch_bytes.saturating_add(bytes);
+            if !admit_triple_bytes(self, next_batch_bytes) {
+                if !batch.is_empty() {
+                    flush_batch(self, &mut batch)?;
+                    batch_bytes = 0;
+                }
+                if !admit_triple_bytes(self, bytes) {
+                    continue;
+                }
+            }
+            let (na, nb, nc) = (ta.n, tb.n, tc.n);
+            let joined = Arc::new(Weight::concatenate_rows(&[a, b, c])?);
+            batch_bytes = batch_bytes.saturating_add(bytes);
+            batch.push(StagedTriple {
+                first,
+                second,
+                third,
+                key,
+                na,
+                nb,
+                nc,
+                joined,
+            });
+        }
+
+        flush_batch(self, &mut batch)
     }
 
     /// Prepare or fetch a 3-way fused Splash Tiled64 Q8_0 bank (e.g. QSA

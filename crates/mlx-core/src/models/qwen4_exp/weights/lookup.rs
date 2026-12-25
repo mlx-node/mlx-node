@@ -1996,6 +1996,34 @@ impl Store {
         let _ = (name, rows);
     }
 
+    /// True when `name` is backed by an in-RAM [`PinnedPleTable`] whose small
+    /// decode lookup (`rows <= PINNED_PLE_DECODE_SYNC_MAX_ROWS`) would execute
+    /// synchronously on the caller's thread instead of on `PlePool` workers.
+    ///
+    /// Verify-tree callers check this before Layer 0 so pinned PLE decodes are
+    /// deferred to Layer 1 (overlapping with Layer 0 GPU compute) instead of
+    /// stalling Layer 0 submission on the main thread.
+    pub(in crate::models::qwen4_exp) fn is_pinned_ple_sync_decode(
+        &self,
+        name: &str,
+        rows: usize,
+    ) -> bool {
+        #[cfg(any(unix, windows))]
+        {
+            rows <= super::ple_pool::PINNED_PLE_DECODE_SYNC_MAX_ROWS
+                && self
+                    .inline_ple_descriptor(name)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(table, _)| self.matching_pinned_ple(&table).is_some())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (name, rows);
+            false
+        }
+    }
+
     /// Start an async parallel positional-read + decode PLE row lookup on
     /// [`PlePool`] with explicit [`super::ple_pool::PleDecodePriority`],
     /// returning `Ok(None)` when `name` is ineligible (or on non-Unix/Windows).

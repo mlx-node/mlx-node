@@ -20,7 +20,7 @@ pub const COMPILED_DRAFT_TAG: u64 = 0xDFA2_0000_0000_0000;
 pub const COMPILED_DRAFT_BATCHED_TAG: u64 = 0xDFA3_0000_0000_0000;
 /// Disjoint tag for compiled Metal DFlash2 context fusion + K/V projection
 /// graphs (solo `fuse + project + RoPE`, solo `project + RoPE`, and batched
-/// multi-lane `fuse_batched + project_unroped`).
+/// multi-lane `fuse_batched + project + per-token RoPE`).
 pub const COMPILED_DRAFT_CONTEXT_TAG: u64 = 0xDFA4_0000_0000_0000;
 pub const COMPILED_DRAFT_CONTEXT_ERASE_MASK: u64 = 0xffff_ffff_ffff_0000;
 /// Disjoint tag for compiled batched multi-lane tree-lattice head + `TopK16`
@@ -568,6 +568,131 @@ impl DFlash2Model {
         Ok(out)
     }
 
+    /// Per-token-RoPE context K/V projection over `[1, total_keep, H]` fused
+    /// rows and `[total_keep]` Int32 `token_offsets` for shapeless batched
+    /// multi-lane context append.
+    ///
+    /// Keeps `k_norm` output in row-contiguous `[1, total_keep, HK, D]` layout,
+    /// concatenates all layers on axis 2 (`[1, total_keep, L*HK, D]`) when
+    /// `use_merged_kv` and all layers share identical RoPE parameters, reshapes
+    /// zero-copy to `[total_keep, L*HK, 1, D]`, applies ONE `RoPE` dispatch
+    /// with per-token offsets `[total_keep]`, and returns `[k0, v0, ..., k_{L-1}, v_{L-1}]`
+    /// where every `k_i` / `v_i` has shape `[1, HK, total_keep, D]`.
+    fn project_context_layers_per_token_rope(
+        &self,
+        fused: &MxArray,
+        token_offsets: &MxArray,
+        use_merged_kv: bool,
+    ) -> Result<Vec<MxArray>> {
+        let num_layers = self.layers.len();
+        if num_layers == 0 {
+            return Ok(Vec::new());
+        }
+        let first = &self.layers[0];
+        let uniform_rope = self.layers.iter().all(|l| {
+            l.attention.rope.dims() == first.attention.rope.dims()
+                && l.attention.rope.traditional() == first.attention.rope.traditional()
+                && l.attention.rope.base() == first.attention.rope.base()
+                && l.attention.rope.scale() == first.attention.rope.scale()
+                && !l.attention.rope.has_custom_freqs()
+        });
+        if use_merged_kv && let Some(context_kv) = self.context_kv.as_ref() {
+            let kv_width = first.attention.num_kv_heads * first.attention.head_dim;
+            let bounds: Vec<i64> = (1..2 * num_layers as i64).map(|i| i * kv_width).collect();
+            let parts = context_kv.forward(fused)?.split_sections(&bounds, -1)?;
+            let mut keys = Vec::with_capacity(num_layers);
+            let mut values = Vec::with_capacity(num_layers);
+            for (layer, pair) in self.layers.iter().zip(parts.as_chunks::<2>().0) {
+                let attn = &layer.attention;
+                let k_normed = attn.k_norm.forward(&pair[0].reshape(&[
+                    1,
+                    -1,
+                    attn.num_kv_heads,
+                    attn.head_dim,
+                ])?)?;
+                keys.push(k_normed);
+                let v_out = pair[1]
+                    .reshape(&[1, -1, attn.num_kv_heads, attn.head_dim])?
+                    .transpose(Some(&[0, 2, 1, 3]))?;
+                values.push(v_out);
+            }
+            if num_layers == 1 {
+                let k_tok = keys.remove(0).reshape(&[
+                    -1,
+                    first.attention.num_kv_heads,
+                    1,
+                    first.attention.head_dim,
+                ])?;
+                let k_roped = first
+                    .attention
+                    .rope
+                    .forward_with_offsets(&k_tok, token_offsets)?
+                    .transpose(Some(&[2, 1, 0, 3]))?;
+                return Ok(vec![k_roped, values.remove(0)]);
+            }
+            if uniform_rope {
+                let all_k = MxArray::concatenate_many(keys.iter().collect(), Some(2))?;
+                let all_k_tok = all_k.reshape(&[
+                    -1,
+                    num_layers as i64 * first.attention.num_kv_heads,
+                    1,
+                    first.attention.head_dim,
+                ])?;
+                let roped = first
+                    .attention
+                    .rope
+                    .forward_with_offsets(&all_k_tok, token_offsets)?
+                    .transpose(Some(&[2, 1, 0, 3]))?;
+                let head_bounds: Vec<i64> = (1..num_layers as i64)
+                    .map(|i| i * first.attention.num_kv_heads)
+                    .collect();
+                let roped_layers = roped.split_sections(&head_bounds, 1)?;
+                let mut out = Vec::with_capacity(num_layers * 2);
+                for (k, v) in roped_layers.into_iter().zip(values) {
+                    out.push(k);
+                    out.push(v);
+                }
+                return Ok(out);
+            }
+            let mut out = Vec::with_capacity(num_layers * 2);
+            for (layer, (k_normed, v_out)) in self.layers.iter().zip(keys.into_iter().zip(values)) {
+                let attn = &layer.attention;
+                let k_tok = k_normed.reshape(&[-1, attn.num_kv_heads, 1, attn.head_dim])?;
+                let k_roped = attn
+                    .rope
+                    .forward_with_offsets(&k_tok, token_offsets)?
+                    .transpose(Some(&[2, 1, 0, 3]))?;
+                out.push(k_roped);
+                out.push(v_out);
+            }
+            return Ok(out);
+        }
+
+        let mut out = Vec::with_capacity(num_layers * 2);
+        for layer in &self.layers {
+            let attn = &layer.attention;
+            let k_raw = attn.k_proj.forward(fused)?;
+            let k_normed = attn.k_norm.forward(&k_raw.reshape(&[
+                1,
+                -1,
+                attn.num_kv_heads,
+                attn.head_dim,
+            ])?)?;
+            let k_tok = k_normed.reshape(&[-1, attn.num_kv_heads, 1, attn.head_dim])?;
+            let k_roped = attn
+                .rope
+                .forward_with_offsets(&k_tok, token_offsets)?
+                .transpose(Some(&[2, 1, 0, 3]))?;
+            let v_raw = attn.v_proj.forward(fused)?;
+            let v_out = v_raw
+                .reshape(&[1, -1, attn.num_kv_heads, attn.head_dim])?
+                .transpose(Some(&[0, 2, 1, 3]))?;
+            out.push(k_roped);
+            out.push(v_out);
+        }
+        Ok(out)
+    }
+
     /// Compiled Metal solo context K/V projection (`project_context` for
     /// `1..=merged_rows` rows), returning `(keys, values)` per layer.
     pub(super) fn project_context_compiled_metal(
@@ -722,17 +847,17 @@ impl DFlash2Model {
         Ok(Some(pairs))
     }
 
-    /// Compiled Metal batched `fuse_context_batched` + 5L unroped context K/V
-    /// projection across `N in 1..=16` lanes (`total_keep <= 32`) in ONE
-    /// shapeless compiled graph invocation.
+    /// Compiled Metal batched `fuse_context_batched` + all-layer context K/V
+    /// projection + 1-dispatch per-token `RoPE` across `N in 2..=16` lanes
+    /// (`total_keep <= 32`) in ONE shapeless compiled graph invocation.
     ///
-    /// Returns `Ok(Some((merged_all_k, outputs)))` where:
-    /// - When `merged_all_k == true`: `outputs` is `[all_normed_k ([1, L*HK, total_keep, D]), v_0, ..., v_{L-1}]`
-    /// - When `merged_all_k == false`: `outputs` is `[normed_k_0, v_0, ..., normed_k_{L-1}, v_{L-1}]`
-    pub(super) fn fuse_and_project_context_unroped_compiled_batched_metal(
+    /// Returns `Ok(Some(outputs))` holding `[k_0, v_0, ..., k_{L-1}, v_{L-1}]`
+    /// where every `k_i` and `v_i` has shape `[1, HK, total_keep, D]`.
+    pub(super) fn fuse_and_project_context_compiled_batched_metal(
         &self,
         lane_taps: &[&[MxArray]],
-    ) -> Result<Option<(bool, Vec<MxArray>)>> {
+        segments: &[(i32, usize)],
+    ) -> Result<Option<Vec<MxArray>>> {
         let n = lane_taps.len();
         let num_taps = self.config.target_layers.len();
         if self.compiled.disabled.load(Ordering::Relaxed)
@@ -740,16 +865,21 @@ impl DFlash2Model {
             || crate::accelerator::cuda_ops_available()
             || !unsafe { sys::mlx_metal_is_available() && sys::mlx_default_device() == 1 }
             || self.layers.is_empty()
-            || !(1..=16).contains(&n)
+            || !(2..=16).contains(&n)
+            || segments.len() != n
             || num_taps == 0
             || num_taps > 255
+            || self
+                .layers
+                .iter()
+                .any(|l| l.attention.rope.has_custom_freqs())
         {
             return Ok(None);
         }
         let mut total_keep = 0i64;
         let mut expected_width: Option<i64> = None;
         let mut expected_dtype: Option<DType> = None;
-        for taps in lane_taps {
+        for (taps, &(_, seg_keep)) in lane_taps.iter().zip(segments.iter()) {
             if taps.len() != num_taps {
                 return Ok(None);
             }
@@ -760,7 +890,7 @@ impl DFlash2Model {
             let lane_rows = first.shape_at(1)?;
             let width = first.shape_at(2)?;
             let dtype = first.dtype()?;
-            if lane_rows < 1 || width <= 0 {
+            if lane_rows < 1 || lane_rows != seg_keep as i64 || width <= 0 {
                 return Ok(None);
             }
             if let Some(w) = expected_width {
@@ -789,7 +919,7 @@ impl DFlash2Model {
             }
             total_keep = total_keep.saturating_add(lane_rows);
         }
-        if !(1..=32).contains(&total_keep) {
+        if !(2..=32).contains(&total_keep) {
             return Ok(None);
         }
         let first_layer = &self.layers[0];
@@ -804,28 +934,35 @@ impl DFlash2Model {
         let shapeless = self.context_projs_shapeless_safe(true, use_merged_kv);
         // Avoid combinatorial `(keep_0, ..., keep_{N-1})` cache growth when
         // non-tiled projections cannot replay shapelessly across >1 lanes.
-        if !shapeless && n > 1 {
+        if !shapeless {
             return Ok(None);
         }
-        let mut inputs: Vec<&MxArray> = Vec::with_capacity(n * num_taps);
+        let mut token_offsets_vals = Vec::with_capacity(total_keep as usize);
+        for &(base, keep) in segments {
+            for t in 0..keep {
+                let Some(pos) = i32::try_from(t).ok().and_then(|dt| base.checked_add(dt)) else {
+                    return Ok(None);
+                };
+                token_offsets_vals.push(pos);
+            }
+        }
+        let token_offsets = MxArray::from_int32(&token_offsets_vals, &[total_keep])?;
+        let mut inputs: Vec<&MxArray> = Vec::with_capacity(n * num_taps + 1);
         for taps in lane_taps {
             inputs.extend(taps.iter());
         }
-        let merged_all_k = use_merged_kv && self.layers.len() > 1;
-        let n_outputs = if merged_all_k {
-            1 + self.layers.len()
-        } else {
-            self.layers.len() * 2
-        };
+        inputs.push(&token_offsets);
+        let n_outputs = self.layers.len() * 2;
         let fn_id = compiled_context_fn_id(
             self.compiled.id,
             true,
-            false,
+            true,
             use_merged_kv,
             shapeless,
             n,
             num_taps,
         );
+        let offsets_arg = n * num_taps;
         let mut builder = |args: &[MxArray]| -> Result<Vec<MxArray>> {
             let mut lane_concat = Vec::with_capacity(n);
             for lane_idx in 0..n {
@@ -833,13 +970,9 @@ impl DFlash2Model {
                 let refs: Vec<&MxArray> = args[start..start + num_taps].iter().collect();
                 lane_concat.push(MxArray::concatenate_many(refs, Some(2))?);
             }
-            let stacked = if lane_concat.len() == 1 {
-                lane_concat.remove(0)
-            } else {
-                MxArray::concatenate_many(lane_concat.iter().collect(), Some(1))?
-            };
+            let stacked = MxArray::concatenate_many(lane_concat.iter().collect(), Some(1))?;
             let fused = self.hidden_norm.forward(&self.fc.forward(&stacked)?)?;
-            self.project_context_layers_for_compiled(&fused, None, use_merged_kv)
+            self.project_context_layers_per_token_rope(&fused, &args[offsets_arg], use_merged_kv)
         };
         let Some(outputs) = crate::compiled_graph::invoke_compiled_graph_with_mode(
             fn_id,
@@ -852,7 +985,7 @@ impl DFlash2Model {
         else {
             return Ok(None);
         };
-        Ok(Some((merged_all_k, outputs)))
+        Ok(Some(outputs))
     }
 
     /// Append optional `(mask, broadcast_mask)` and per-layer
@@ -2084,6 +2217,26 @@ impl DFlash2Model {
                 unary_arg = all_unary.astype(DType::Float32)?;
                 &unary_arg
             };
+            if use_metal
+                && n > 1
+                && let Some(all_scores) = crate::kernels::dflash2::selector_edges(
+                    &all_candidates,
+                    unary_ref,
+                    &all_projected,
+                    &predecessor,
+                    &successor,
+                    anchor_ids,
+                    softcap,
+                )
+            {
+                let cand_bounds: Vec<i64> = (1..n_i64).collect();
+                let score_bounds: Vec<i64> = (1..n_i64).map(|i| i * len_i64).collect();
+                let cand_lanes = all_candidates.split_sections(&cand_bounds, 0)?;
+                let score_lanes = all_scores
+                    .reshape(&[n_i64 * len_i64, k_i64, k_i64])?
+                    .split_sections(&score_bounds, 0)?;
+                return Ok(cand_lanes.into_iter().zip(score_lanes).collect());
+            }
             let mut pairs = Vec::with_capacity(n);
             let mut all_ok = true;
             for i in 0..n {

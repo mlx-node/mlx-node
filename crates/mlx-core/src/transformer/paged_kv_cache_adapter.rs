@@ -8019,7 +8019,7 @@ impl PagedKVCacheAdapter {
     /// - `4`: INT8 VT (`K/V [nb, Hkv, bs, D]`, `qwen4_exp` INT8 layout)
     /// - `5`: NVFP4 VT (`K/V [nb, Hkv, bs, D/2] u8`, `K/V scales [nb, Hkv, bs, D/16] u8`)
     #[cfg(not(feature = "test-hooks"))]
-    fn native_path_commit_pool_arrays(
+    pub(crate) fn native_path_commit_pool_arrays(
         &mut self,
         layer_idx: u32,
     ) -> Result<(MxArray, MxArray, MxArray, MxArray, u32), String> {

@@ -268,6 +268,7 @@ enum class Qwen4AotKernel : uint8_t {
   GdnAbProjF32,
   MoeRouterProjF32,
   MoeRouterProjF32M16,
+  MoeRouterProjF32M24,
   MoeRouteSelectE256,
   MoeRouteSelectE512,
   StreamMeanBf16,
@@ -344,6 +345,7 @@ constexpr const char *qwen4_aot_kernel_symbol(Qwen4AotKernel k) {
     case Qwen4AotKernel::GdnAbProjF32: return "qwen4_gdn_ab_proj_f32";
     case Qwen4AotKernel::MoeRouterProjF32: return "qwen4_moe_router_proj_f32";
     case Qwen4AotKernel::MoeRouterProjF32M16: return "qwen4_moe_router_proj_f32_m16";
+    case Qwen4AotKernel::MoeRouterProjF32M24: return "qwen4_moe_router_proj_f32_m24";
     case Qwen4AotKernel::MoeRouteSelectE256: return "qwen4_moe_route_select_e256";
     case Qwen4AotKernel::MoeRouteSelectE512: return "qwen4_moe_route_select_e512";
     case Qwen4AotKernel::StreamMeanBf16: return "qwen4_stream_mean_bf16";
@@ -541,6 +543,13 @@ inline bool qwen4_nax_enabled(mlx::core::metal::Device &d) {
          qwen4_nax_hw_enabled(d);
 }
 
+inline mlx::core::array zero_budget_alias(const mlx::core::array &arr) {
+  mlx::core::array view(mlx::core::Shape{0}, arr.dtype(), nullptr, {});
+  view.copy_shared_buffer(arr, mlx::core::Strides{1}, arr.flags(),
+                          /*data_size=*/0, /*offset=*/0);
+  return view;
+}
+
 struct Qwen4InjectNormParams {
   uint32_t rows;
   uint32_t hidden;
@@ -618,13 +627,13 @@ public:
     if (has_branch_) {
       enc.set_input_array(bound[1], 1);
       enc.set_input_array(bound[2], 2);
-      enc.set_input_array_with_budget(bound[3], 3, 0);
+      enc.set_input_array(zero_budget_alias(bound[3]), 3);
       enc.set_output_array(outputs[0], 4);
       enc.set_output_array(outputs[1], 5);
     } else {
       enc.set_bytes(dummy_u32, 1);
       enc.set_bytes(dummy_u32, 2);
-      enc.set_input_array_with_budget(bound[1], 3, 0);
+      enc.set_input_array(zero_budget_alias(bound[1]), 3);
       enc.set_bytes(dummy_u32, 4);
       enc.set_output_array(outputs[0], 5);
     }
@@ -1714,13 +1723,6 @@ inline uint32_t choose_qsa_k_splits(uint32_t total_rows,
   return splits;
 }
 
-inline mlx::core::array zero_budget_alias(const mlx::core::array &arr) {
-  mlx::core::array view(mlx::core::Shape{0}, arr.dtype(), nullptr, {});
-  view.copy_shared_buffer(arr, mlx::core::Strides{1}, arr.flags(),
-                          /*data_size=*/0, /*offset=*/0);
-  return view;
-}
-
 inline void bind_paged_qsa_pool_plane(
     mlx::core::metal::CommandEncoder &enc,
     const array &bound,
@@ -2755,10 +2757,10 @@ public:
         get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::HcDownActQ8SplitkSimd).pipe;
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(bound[0], 0);
-    enc.set_input_array_with_budget(bound[1], 1, 0);
-    enc.set_input_array_with_budget(bound[2], 2, 0);
-    enc.set_input_array_with_budget(bound[3], 3, 0);
-    enc.set_input_array_with_budget(bound[4], 4, 0);
+    enc.set_input_array(zero_budget_alias(bound[1]), 1);
+    enc.set_input_array(zero_budget_alias(bound[2]), 2);
+    enc.set_input_array(zero_budget_alias(bound[3]), 3);
+    enc.set_input_array(zero_budget_alias(bound[4]), 4);
     enc.set_output_array(out, 5);
     enc.set_bytes(params, 6);
     const uint32_t tile_rows = std::min<uint32_t>(M, 4u);
@@ -2892,59 +2894,61 @@ public:
       if (allow_nax_ && qwen4_nax_hw_enabled(d) && M >= 5u && M <= 32u &&
           (n_down_ % 16u) == 0u && (K % 32u) == 0u && G >= 32u &&
           get_qwen4_aot_caps(d).apple10) {
-        const int raw_cores = mlx_gpu_core_count();
-        const uint32_t cores =
-            raw_cores > 0 ? static_cast<uint32_t>(raw_cores) : 8u;
-        const uint32_t n_tiles = n_down_ / 16u;
-        const uint32_t target_tgs = 2u * cores;
-        uint32_t splits =
-            std::max<uint32_t>(2u, (target_tgs + n_tiles - 1u) / n_tiles);
-        splits = std::min<uint32_t>(splits, std::min<uint32_t>(8u, G / 16u));
+        const auto &nax_entry =
+            try_get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::HcDownInjectTiled64Nax);
+        if (auto *pipe = nax_entry.pipe; pipe && nax_entry.max_tg_threads >= 256u) {
+          const int raw_cores = mlx_gpu_core_count();
+          const uint32_t cores =
+              raw_cores > 0 ? static_cast<uint32_t>(raw_cores) : 8u;
+          const uint32_t n_tiles = n_down_ / 16u;
+          const uint32_t target_tgs = 2u * cores;
+          uint32_t splits =
+              std::max<uint32_t>(2u, (target_tgs + n_tiles - 1u) / n_tiles);
+          splits = std::min<uint32_t>(splits, std::min<uint32_t>(8u, G / 16u));
 
-        auto partials = make_temp_array(
-            {static_cast<int>(splits), static_cast<int>(M),
-             static_cast<int>(n_down_)},
-            mlx::core::float32, enc);
-        auto *pipe =
-            get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::HcDownInjectTiled64Nax).pipe;
+          auto partials = make_temp_array(
+              {static_cast<int>(splits), static_cast<int>(M),
+               static_cast<int>(n_down_)},
+              mlx::core::float32, enc);
 
-        // Stage 1: Apple10 NAX BN=16 split-K hc_down + fused hc_inject.
-        const Qwen4HcDownInjectParams s1_params{
-            M, n_down_, inj_tgs, K, post_scale_, 0u, splits, 0u};
-        enc.set_compute_pipeline_state(pipe);
-        enc.set_input_array(bound[0], 0);
-        enc.set_input_array_with_budget(bound[1], 1, 0);
-        enc.set_input_array_with_budget(bound[2], 2, 0);
-        if (has_inject_) {
-          enc.set_input_array_with_budget(bound[3], 3, 0);
-        } else {
+          // Stage 1: Apple10 NAX BN=16 split-K hc_down + fused hc_inject.
+          const Qwen4HcDownInjectParams s1_params{
+              M, n_down_, inj_tgs, K, post_scale_, 0u, splits, 0u};
+          enc.set_compute_pipeline_state(pipe);
+          enc.set_input_array(bound[0], 0);
+          enc.set_input_array(zero_budget_alias(bound[1]), 1);
+          enc.set_input_array(zero_budget_alias(bound[2]), 2);
+          if (has_inject_) {
+            enc.set_input_array(zero_budget_alias(bound[3]), 3);
+          } else {
+            enc.set_bytes(dummy_u32, 3);
+          }
+          enc.set_output_array(partials, 4);
+          if (has_inject_) {
+            enc.set_output_array(outputs[1], 5);
+          } else {
+            enc.set_bytes(dummy_u32, 5);
+          }
+          enc.set_bytes(s1_params, 6);
+          enc.dispatch_threadgroups(MTL::Size(n_tiles * splits + inj_tgs, 1u, 1u),
+                                    MTL::Size(256u, 1u, 1u));
+
+          // Stage 2: reduce split-K partials + post_scale SiLU epilogue.
+          const Qwen4HcDownInjectParams s2_params{
+              M, n_down_, 0u, K, post_scale_, 0u, splits, 1u};
+          const uint32_t total = M * n_down_;
+          enc.set_compute_pipeline_state(pipe);
+          enc.set_input_array(partials, 0);
+          enc.set_bytes(dummy_u32, 1);
+          enc.set_bytes(dummy_u32, 2);
           enc.set_bytes(dummy_u32, 3);
-        }
-        enc.set_output_array(partials, 4);
-        if (has_inject_) {
-          enc.set_output_array(outputs[1], 5);
-        } else {
+          enc.set_output_array(outputs[0], 4);
           enc.set_bytes(dummy_u32, 5);
+          enc.set_bytes(s2_params, 6);
+          enc.dispatch_threadgroups(MTL::Size((total + 255u) / 256u, 1u, 1u),
+                                    MTL::Size(256u, 1u, 1u));
+          return;
         }
-        enc.set_bytes(s1_params, 6);
-        enc.dispatch_threadgroups(MTL::Size(n_tiles * splits + inj_tgs, 1u, 1u),
-                                  MTL::Size(256u, 1u, 1u));
-
-        // Stage 2: reduce split-K partials + post_scale SiLU epilogue.
-        const Qwen4HcDownInjectParams s2_params{
-            M, n_down_, 0u, K, post_scale_, 0u, splits, 1u};
-        const uint32_t total = M * n_down_;
-        enc.set_compute_pipeline_state(pipe);
-        enc.set_input_array(partials, 0);
-        enc.set_bytes(dummy_u32, 1);
-        enc.set_bytes(dummy_u32, 2);
-        enc.set_bytes(dummy_u32, 3);
-        enc.set_output_array(outputs[0], 4);
-        enc.set_bytes(dummy_u32, 5);
-        enc.set_bytes(s2_params, 6);
-        enc.dispatch_threadgroups(MTL::Size((total + 255u) / 256u, 1u, 1u),
-                                  MTL::Size(256u, 1u, 1u));
-        return;
       }
 
       const bool use_c4 = ((n_down_ / 8u) + inj_tgs) < 40u;
@@ -2954,10 +2958,10 @@ public:
                        .pipe;
       enc.set_compute_pipeline_state(pipe);
       enc.set_input_array(bound[0], 0);
-      enc.set_input_array_with_budget(bound[1], 1, 0);
-      enc.set_input_array_with_budget(bound[2], 2, 0);
+      enc.set_input_array(zero_budget_alias(bound[1]), 1);
+      enc.set_input_array(zero_budget_alias(bound[2]), 2);
       if (has_inject_) {
-        enc.set_input_array_with_budget(bound[3], 3, 0);
+        enc.set_input_array(zero_budget_alias(bound[3]), 3);
       } else {
         enc.set_bytes(dummy_u32, 3);
       }
@@ -2980,16 +2984,16 @@ public:
         get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::HcDownInjectRowmajor).pipe;
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(bound[0], 0);
-    enc.set_input_array_with_budget(bound[1], 1, 0);
-    enc.set_input_array_with_budget(bound[2], 2, 0);
+    enc.set_input_array(zero_budget_alias(bound[1]), 1);
+    enc.set_input_array(zero_budget_alias(bound[2]), 2);
     size_t next_idx = 3;
     if (has_biases_) {
-      enc.set_input_array_with_budget(bound[next_idx++], 3, 0);
+      enc.set_input_array(zero_budget_alias(bound[next_idx++]), 3);
     } else {
       enc.set_bytes(dummy_u32, 3);
     }
     if (has_inject_) {
-      enc.set_input_array_with_budget(bound[next_idx++], 4, 0);
+      enc.set_input_array(zero_budget_alias(bound[next_idx++]), 4);
     } else {
       enc.set_bytes(dummy_u32, 4);
     }
@@ -3146,11 +3150,11 @@ public:
         enc.set_bytes(dummy_u32, 1);
         enc.set_bytes(dummy_u32, 2);
       }
-      enc.set_input_array_with_budget(bound[1], 3, 0);
-      enc.set_input_array_with_budget(w_down_arr, 4, 0);
-      enc.set_input_array_with_budget(s_down_arr, 5, 0);
+      enc.set_input_array(zero_budget_alias(bound[1]), 3);
+      enc.set_input_array(zero_budget_alias(w_down_arr), 4);
+      enc.set_input_array(zero_budget_alias(s_down_arr), 5);
       if (has_inject_) {
-        enc.set_input_array_with_budget(*w_inj_arr, 6, 0);
+        enc.set_input_array(zero_budget_alias(*w_inj_arr), 6);
       } else {
         enc.set_bytes(dummy_u32, 6);
       }
@@ -3186,16 +3190,16 @@ public:
       enc.set_bytes(dummy_u32, 1);
       enc.set_bytes(dummy_u32, 2);
     }
-    enc.set_input_array_with_budget(bound[1], 3, 0);
-    enc.set_input_array_with_budget(w_down_arr, 4, 0);
-    enc.set_input_array_with_budget(s_down_arr, 5, 0);
+    enc.set_input_array(zero_budget_alias(bound[1]), 3);
+    enc.set_input_array(zero_budget_alias(w_down_arr), 4);
+    enc.set_input_array(zero_budget_alias(s_down_arr), 5);
     if (has_biases_) {
-      enc.set_input_array_with_budget(*b_down_arr, 6, 0);
+      enc.set_input_array(zero_budget_alias(*b_down_arr), 6);
     } else {
       enc.set_bytes(dummy_u32, 6);
     }
     if (has_inject_) {
-      enc.set_input_array_with_budget(*w_inj_arr, 7, 0);
+      enc.set_input_array(zero_budget_alias(*w_inj_arr), 7);
     } else {
       enc.set_bytes(dummy_u32, 7);
     }
@@ -3404,9 +3408,9 @@ public:
       enc.set_bytes(dummy_u32, 1);
       enc.set_bytes(dummy_u32, 2);
     }
-    enc.set_input_array_with_budget(bound[1], 3, 0);
+    enc.set_input_array(zero_budget_alias(bound[1]), 3);
     if (has_inject_) {
-      enc.set_input_array_with_budget(bound[in_idx++], 4, 0);
+      enc.set_input_array(zero_budget_alias(bound[in_idx++]), 4);
     } else {
       enc.set_bytes(dummy_u32, 4);
     }
@@ -3501,7 +3505,7 @@ public:
                      .pipe;
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(bound[0], 0);
-    enc.set_input_array_with_budget(bound[1], 1, 0);
+    enc.set_input_array(zero_budget_alias(bound[1]), 1);
     enc.set_output_array(out, 2);
     enc.set_bytes(params, 3);
     const uint32_t tgs_x = (N <= 128u) ? N : ((N + 3u) / 4u);
@@ -3566,8 +3570,8 @@ public:
     auto *pipe = get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::GdnAbProjF32).pipe;
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(bound[0], 0);
-    enc.set_input_array_with_budget(bound[1], 1, 0);
-    enc.set_input_array_with_budget(bound[2], 2, 0);
+    enc.set_input_array(zero_budget_alias(bound[1]), 1);
+    enc.set_input_array(zero_budget_alias(bound[2]), 2);
     enc.set_output_array(outputs[0], 3);
     enc.set_output_array(outputs[1], 4);
     enc.set_bytes(params, 5);
@@ -3653,7 +3657,15 @@ public:
 
     MTL::ComputePipelineState *proj_pipe = nullptr;
     uint32_t proj_grid_y = (M + 7u) / 8u;
-    if (M > 8u) {
+    if (M > 16u && M <= 24u) {
+      const auto &m24_entry =
+          try_get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::MoeRouterProjF32M24);
+      if (m24_entry.pipe && m24_entry.max_tg_threads >= 64u) {
+        proj_pipe = m24_entry.pipe;
+        proj_grid_y = 1u;
+      }
+    }
+    if (!proj_pipe && M > 8u) {
       const auto &m16_entry =
           try_get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::MoeRouterProjF32M16);
       if (m16_entry.pipe && m16_entry.max_tg_threads >= 64u) {
@@ -3667,8 +3679,8 @@ public:
     }
     enc.set_compute_pipeline_state(proj_pipe);
     enc.set_input_array(bound[0], 0);
-    enc.set_input_array_with_budget(bound[1], 1, 0);
-    enc.set_input_array_with_budget(bound[2], 2, 0);
+    enc.set_input_array(zero_budget_alias(bound[1]), 1);
+    enc.set_input_array(zero_budget_alias(bound[2]), 2);
     enc.set_output_array(logits, 3);
     enc.set_output_array(outputs[2], 4);
     enc.set_bytes(params, 5);
@@ -3706,21 +3718,23 @@ static_assert(sizeof(Qwen4StreamMeanParams) == 16, "Qwen4StreamMeanParams ABI");
 
 class Qwen4StreamMeanBf16 final : public mlx::core::UnaryPrimitive {
 public:
-  Qwen4StreamMeanBf16(mlx::core::Stream s, Shape out_shape, uint32_t rows,
-                      uint32_t hidden)
-      : UnaryPrimitive(s), out_shape_(std::move(out_shape)), rows_(rows),
-        hidden_(hidden) {}
+  Qwen4StreamMeanBf16(mlx::core::Stream s, uint32_t hidden, bool has_batch_dim)
+      : UnaryPrimitive(s), hidden_(hidden), has_batch_dim_(has_batch_dim) {}
 
   DEFINE_NAME(Qwen4StreamMeanBf16)
 
   bool is_equivalent(const mlx::core::Primitive &other) const override {
     if (typeid(*this) != typeid(other)) return false;
     const auto &o = static_cast<const Qwen4StreamMeanBf16 &>(other);
-    return rows_ == o.rows_ && hidden_ == o.hidden_ && out_shape_ == o.out_shape_;
+    return hidden_ == o.hidden_ && has_batch_dim_ == o.has_batch_dim_;
   }
 
-  std::vector<Shape> output_shapes(const std::vector<array> &) override {
-    return {out_shape_};
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override {
+    const int M = has_batch_dim_ ? inputs[0].shape(1) : inputs[0].shape(0);
+    if (has_batch_dim_) {
+      return {Shape{1, M, static_cast<int>(hidden_)}};
+    }
+    return {Shape{M, static_cast<int>(hidden_)}};
   }
 
   void eval_cpu(const std::vector<array> &, array &) override {
@@ -3734,7 +3748,8 @@ public:
     auto x = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs[0], s, enc);
     out.set_data(mlx::core::allocator::malloc(out.nbytes()));
 
-    const Qwen4StreamMeanParams params{rows_, hidden_, 4u, 0u};
+    const uint32_t rows = static_cast<uint32_t>(x.size() / (4u * hidden_));
+    const Qwen4StreamMeanParams params{rows, hidden_, 4u, 0u};
     auto *pipe =
         get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::StreamMeanBf16).pipe;
     enc.set_compute_pipeline_state(pipe);
@@ -3742,14 +3757,13 @@ public:
     enc.set_output_array(out, 1);
     enc.set_bytes(params, 2);
     const uint32_t chunks = hidden_ >> 3u;
-    enc.dispatch_threadgroups(MTL::Size((chunks + 255u) / 256u, rows_, 1u),
+    enc.dispatch_threadgroups(MTL::Size((chunks + 255u) / 256u, rows, 1u),
                               MTL::Size(256u, 1u, 1u));
   }
 
 private:
-  Shape out_shape_;
-  uint32_t rows_;
   uint32_t hidden_;
+  bool has_batch_dim_;
 };
 
 // ============================================================================
@@ -3770,9 +3784,8 @@ static_assert(sizeof(Qwen4LmHeadParams) == 32, "Qwen4LmHeadParams ABI");
 
 class Qwen4LmHeadQ8Argmax final : public mlx::core::UnaryPrimitive {
 public:
-  Qwen4LmHeadQ8Argmax(mlx::core::Stream s, uint32_t rows, bool round_bf16)
+  Qwen4LmHeadQ8Argmax(mlx::core::Stream s, bool round_bf16)
       : UnaryPrimitive(s),
-        rows_(rows),
         round_bf16_(round_bf16),
         allow_nax_(!mlx::core::qwen4_precision::nax_disabled()) {}
 
@@ -3781,12 +3794,12 @@ public:
   bool is_equivalent(const mlx::core::Primitive &other) const override {
     if (typeid(*this) != typeid(other)) return false;
     const auto &o = static_cast<const Qwen4LmHeadQ8Argmax &>(other);
-    return rows_ == o.rows_ && round_bf16_ == o.round_bf16_ &&
-           allow_nax_ == o.allow_nax_;
+    return round_bf16_ == o.round_bf16_ && allow_nax_ == o.allow_nax_;
   }
 
-  std::vector<Shape> output_shapes(const std::vector<array> &) override {
-    return {Shape{static_cast<int>(rows_)}};
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override {
+    const int M = inputs[0].ndim() == 3 ? inputs[0].shape(1) : inputs[0].shape(0);
+    return {Shape{M}};
   }
 
   void eval_cpu(const std::vector<array> &, array &) override {
@@ -3801,11 +3814,14 @@ public:
     std::vector<array> scratch;
     const auto &bound =
         mlx::core::metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
-    out.set_data(mlx::core::allocator::malloc(out.nbytes()));
-
     const uint32_t V = static_cast<uint32_t>(bound[1].shape(0));
     const uint32_t K = static_cast<uint32_t>(bound[1].shape(1)) * 4u;
-    const uint32_t M = rows_;
+    const uint32_t M = static_cast<uint32_t>(bound[0].size() / K);
+    if (M < 1u || M > 32u) {
+      throw std::invalid_argument("Qwen4LmHeadQ8Argmax replay rows out of range");
+    }
+    out.set_data(mlx::core::allocator::malloc(out.nbytes()));
+
     const bool use_nax = allow_nax_ && qwen4_nax_hw_enabled(d) && M >= 3u;
     const uint32_t tile_n = use_nax ? 64u : 32u;
     const uint32_t num_splits = (V + tile_n - 1u) / tile_n;
@@ -3834,8 +3850,8 @@ public:
 
     enc.set_compute_pipeline_state(stage1_pipe);
     enc.set_input_array(bound[0], 0);
-    enc.set_input_array_with_budget(bound[1], 1, 0);
-    enc.set_input_array_with_budget(bound[2], 2, 0);
+    enc.set_input_array(zero_budget_alias(bound[1]), 1);
+    enc.set_input_array(zero_budget_alias(bound[2]), 2);
     enc.set_output_array(partial_vals, 3);
     enc.set_output_array(partial_idxs, 4);
     enc.set_bytes(params, 5);
@@ -3852,16 +3868,14 @@ public:
   }
 
 private:
-  uint32_t rows_;
   bool round_bf16_;
   bool allow_nax_;
 };
 
 class Qwen4LmHeadQ6kArgmax final : public mlx::core::UnaryPrimitive {
 public:
-  Qwen4LmHeadQ6kArgmax(mlx::core::Stream s, uint32_t rows, bool round_bf16)
+  Qwen4LmHeadQ6kArgmax(mlx::core::Stream s, bool round_bf16)
       : UnaryPrimitive(s),
-        rows_(rows),
         round_bf16_(round_bf16),
         allow_nax_(!mlx::core::qwen4_precision::nax_disabled()) {}
 
@@ -3870,12 +3884,12 @@ public:
   bool is_equivalent(const mlx::core::Primitive &other) const override {
     if (typeid(*this) != typeid(other)) return false;
     const auto &o = static_cast<const Qwen4LmHeadQ6kArgmax &>(other);
-    return rows_ == o.rows_ && round_bf16_ == o.round_bf16_ &&
-           allow_nax_ == o.allow_nax_;
+    return round_bf16_ == o.round_bf16_ && allow_nax_ == o.allow_nax_;
   }
 
-  std::vector<Shape> output_shapes(const std::vector<array> &) override {
-    return {Shape{static_cast<int>(rows_)}};
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override {
+    const int M = inputs[0].ndim() == 3 ? inputs[0].shape(1) : inputs[0].shape(0);
+    return {Shape{M}};
   }
 
   void eval_cpu(const std::vector<array> &, array &) override {
@@ -3890,11 +3904,14 @@ public:
     std::vector<array> scratch;
     const auto &bound =
         mlx::core::metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
-    out.set_data(mlx::core::allocator::malloc(out.nbytes()));
-
     const uint32_t V = static_cast<uint32_t>(bound[1].shape(0));
     const uint32_t K = (static_cast<uint32_t>(bound[1].shape(1)) / 6u) * 32u;
-    const uint32_t M = rows_;
+    const uint32_t M = static_cast<uint32_t>(bound[0].size() / K);
+    if (M < 1u || M > 32u) {
+      throw std::invalid_argument("Qwen4LmHeadQ6kArgmax replay rows out of range");
+    }
+    out.set_data(mlx::core::allocator::malloc(out.nbytes()));
+
     const bool use_nax = allow_nax_ && qwen4_nax_hw_enabled(d) && M >= 3u;
     const uint32_t num_splits = V / 64u;
 
@@ -3919,9 +3936,9 @@ public:
 
     enc.set_compute_pipeline_state(stage1_pipe);
     enc.set_input_array(bound[0], 0);
-    enc.set_input_array_with_budget(bound[1], 1, 0);
-    enc.set_input_array_with_budget(bound[2], 2, 0);
-    enc.set_input_array_with_budget(bound[3], 3, 0);
+    enc.set_input_array(zero_budget_alias(bound[1]), 1);
+    enc.set_input_array(zero_budget_alias(bound[2]), 2);
+    enc.set_input_array(zero_budget_alias(bound[3]), 3);
     enc.set_output_array(partial_vals, 4);
     enc.set_output_array(partial_idxs, 5);
     enc.set_bytes(params, 6);
@@ -3938,7 +3955,6 @@ public:
   }
 
 private:
-  uint32_t rows_;
   bool round_bf16_;
   bool allow_nax_;
 };
@@ -4677,26 +4693,24 @@ extern "C" mlx_array *mlx_qwen4_stream_mean_bf16(mlx_array *x) {
       return nullptr;
     }
     Shape out_shape;
-    uint32_t rows = 0u;
     uint32_t hidden = 0u;
+    bool has_batch_dim = false;
     if (xa.ndim() == 4 && xa.shape(0) == 1 && xa.shape(2) == 4 &&
         xa.shape(3) > 0 && (xa.shape(3) % 8) == 0 && xa.shape(1) >= 1) {
-      rows = static_cast<uint32_t>(xa.shape(1));
       hidden = static_cast<uint32_t>(xa.shape(3));
+      has_batch_dim = true;
       out_shape = Shape{1, xa.shape(1), xa.shape(3)};
     } else if (xa.ndim() == 3 && xa.shape(0) == 1 && xa.shape(1) >= 1 &&
                xa.shape(2) > 0 && (xa.shape(2) % 32) == 0) {
-      rows = static_cast<uint32_t>(xa.shape(1));
       hidden = static_cast<uint32_t>(xa.shape(2) / 4);
+      has_batch_dim = true;
       out_shape = Shape{1, xa.shape(1), static_cast<int>(hidden)};
     } else if (xa.ndim() == 3 && xa.shape(1) == 4 && xa.shape(0) >= 1 &&
                xa.shape(2) > 0 && (xa.shape(2) % 8) == 0) {
-      rows = static_cast<uint32_t>(xa.shape(0));
       hidden = static_cast<uint32_t>(xa.shape(2));
       out_shape = Shape{xa.shape(0), xa.shape(2)};
     } else if (xa.ndim() == 2 && xa.shape(0) >= 1 && xa.shape(1) > 0 &&
                (xa.shape(1) % 32) == 0) {
-      rows = static_cast<uint32_t>(xa.shape(0));
       hidden = static_cast<uint32_t>(xa.shape(1) / 4);
       out_shape = Shape{xa.shape(0), static_cast<int>(hidden)};
     } else {
@@ -4705,7 +4719,7 @@ extern "C" mlx_array *mlx_qwen4_stream_mean_bf16(mlx_array *x) {
 
     auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
     auto prim =
-        std::make_shared<Qwen4StreamMeanBf16>(stream, out_shape, rows, hidden);
+        std::make_shared<Qwen4StreamMeanBf16>(stream, hidden, has_batch_dim);
     array out(out_shape, mlx::core::bfloat16, prim, {xa});
     return reinterpret_cast<mlx_array *>(new array(std::move(out)));
   } catch (const std::exception &e) {
@@ -4759,8 +4773,7 @@ extern "C" mlx_array *mlx_qwen4_lm_head_q8_argmax(mlx_array *x,
     }
 
     auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
-    auto prim = std::make_shared<Qwen4LmHeadQ8Argmax>(
-        stream, static_cast<uint32_t>(M), round_bf16);
+    auto prim = std::make_shared<Qwen4LmHeadQ8Argmax>(stream, round_bf16);
     array out(Shape{M}, mlx::core::int32, prim, {xa, wa, sa});
     return reinterpret_cast<mlx_array *>(new array(std::move(out)));
   } catch (const std::exception &e) {
@@ -4823,8 +4836,7 @@ extern "C" mlx_array *mlx_qwen4_lm_head_q6k_argmax(mlx_array *x,
     }
 
     auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
-    auto prim = std::make_shared<Qwen4LmHeadQ6kArgmax>(
-        stream, static_cast<uint32_t>(M), round_bf16);
+    auto prim = std::make_shared<Qwen4LmHeadQ6kArgmax>(stream, round_bf16);
     array out(Shape{M}, mlx::core::int32, prim, {xa, wa, sa, ba});
     return reinterpret_cast<mlx_array *>(new array(std::move(out)));
   } catch (const std::exception &e) {

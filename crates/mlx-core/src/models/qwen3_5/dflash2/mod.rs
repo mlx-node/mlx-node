@@ -1906,55 +1906,36 @@ impl DFlash2Model {
             );
         }
 
-        let compiled_unroped =
-            match self.fuse_and_project_context_unroped_compiled_batched_metal(lane_taps) {
+        let compiled_roped =
+            match self.fuse_and_project_context_compiled_batched_metal(lane_taps, &segments) {
                 Ok(res) => res,
                 Err(_) => {
                     self.compiled.disabled.store(true, Ordering::Relaxed);
                     None
                 }
             };
-        let per_lane_kv: Vec<Vec<(MxArray, MxArray)>> =
-            if let Some((merged_all_k, outputs)) = compiled_unroped {
-                let mut per_lane = Vec::with_capacity(num_lanes);
-                let mut off = 0i64;
-                if merged_all_k {
-                    let first = &self.layers[0].attention;
-                    let head_bounds: Vec<i64> = (1..num_layers as i64)
-                        .map(|i| i * first.num_kv_heads)
-                        .collect();
-                    for &(base, keep) in &segments {
-                        let end = off + keep as i64;
-                        let lane_k_all = outputs[0].slice_axis(2, off, end)?;
-                        let roped = first.rope.forward(&lane_k_all, Some(base))?;
-                        let k_layers = roped.split_sections(&head_bounds, 1)?;
-                        let mut lane_kv = Vec::with_capacity(num_layers);
-                        for (layer_idx, k) in k_layers.into_iter().enumerate() {
-                            let v = outputs[1 + layer_idx].slice_axis(2, off, end)?;
-                            lane_kv.push((k, v));
-                        }
-                        per_lane.push(lane_kv);
-                        off = end;
-                    }
-                } else {
-                    for &(base, keep) in &segments {
-                        let end = off + keep as i64;
-                        let mut lane_kv = Vec::with_capacity(num_layers);
-                        for (layer_idx, layer) in self.layers.iter().enumerate() {
-                            let k_i = outputs[layer_idx * 2].slice_axis(2, off, end)?;
-                            let v_i = outputs[layer_idx * 2 + 1].slice_axis(2, off, end)?;
-                            let k_roped = layer.attention.rope.forward(&k_i, Some(base))?;
-                            lane_kv.push((k_roped, v_i));
-                        }
-                        per_lane.push(lane_kv);
-                        off = end;
-                    }
+        let per_lane_kv: Vec<Vec<(MxArray, MxArray)>> = if let Some(outputs) = compiled_roped {
+            let mut lane_bounds = Vec::with_capacity(num_lanes.saturating_sub(1));
+            let mut acc = 0i64;
+            for &(_, keep) in &segments[..num_lanes - 1] {
+                acc += keep as i64;
+                lane_bounds.push(acc);
+            }
+            let mut per_lane: Vec<Vec<(MxArray, MxArray)>> = (0..num_lanes)
+                .map(|_| Vec::with_capacity(num_layers))
+                .collect();
+            for pair in outputs.as_chunks::<2>().0 {
+                let lane_ks = pair[0].split_sections(&lane_bounds, 2)?;
+                let lane_vs = pair[1].split_sections(&lane_bounds, 2)?;
+                for (lane_kv, (k, v)) in per_lane.iter_mut().zip(lane_ks.into_iter().zip(lane_vs)) {
+                    lane_kv.push((k, v));
                 }
-                per_lane
-            } else {
-                let fused = self.fuse_context_batched(lane_taps)?;
-                self.project_context_batched(&fused, &segments)?
-            };
+            }
+            per_lane
+        } else {
+            let fused = self.fuse_context_batched(lane_taps)?;
+            self.project_context_batched(&fused, &segments)?
+        };
 
         // Store ALL lanes × ALL layers in ONE `mlx_kv_store_rows` GPU dispatch
         // when every lane's ring buffers are allocated and shapes match.
@@ -2794,7 +2775,9 @@ impl DFlash2Model {
         if max_len == 0 {
             return Ok(super::verify_tree::DraftLattice::empty());
         }
-        MxArray::eval_arrays(&[candidates, scores])?;
+        if !candidates.is_available() || !scores.is_available() {
+            MxArray::eval_arrays(&[candidates, scores])?;
+        }
         self.lattice_from_evaluated_arrays(candidates, scores, max_len)
     }
 

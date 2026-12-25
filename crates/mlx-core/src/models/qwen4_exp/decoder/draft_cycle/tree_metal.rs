@@ -409,6 +409,9 @@ pub struct OpenMetalSoloTree {
     pub(super) anchor_pos: usize,
     pub(super) tree_len: usize,
     pub(super) ticket: MetalTreeVerifyTicket,
+    /// `true` when the preceding cycle's DecodeAhead proved
+    /// `lane.context.token_history() == history[..anchor_pos]`.
+    pub(super) context_history_verified: bool,
 }
 
 /// Speculative next-cycle 5-layer DFlash2 transition lattice + deferred target
@@ -425,6 +428,19 @@ pub struct MetalDecodeAhead {
     /// submitted asynchronously alongside `[cands, scores]` in the single
     /// merged CB and remain armed for checked GPU stream confirmation.
     pub(super) fused_pending_commit: bool,
+    /// Cache-salt domain bound to `lookup_index` when this entry was committed.
+    pub(super) cache_salt: u64,
+    /// Exact `lookup_index.total_len()` immediately after commit appended
+    /// `emitted_tokens` (`None` when lookup was disabled or empty).
+    pub(super) lookup_synced_len: Option<usize>,
+    /// Number of newly appended tokens to verify in O(1) at the tail of
+    /// `req.token_history` before skipping full-history SAM `memcmp`.
+    pub(super) lookup_tail_len: usize,
+    /// `true` when commit inductively preserved `adapter.request_tokens() == history`.
+    pub(super) frontier_verified: bool,
+    /// `true` when eager append inductively preserved
+    /// `lane.context.token_history() == history[..committed]`.
+    pub(super) context_history_verified: bool,
     /// Host build + async-submit time of `propose_tree_lattice` paid inside
     /// `commit_scheduled_solo_verify_tree_metal_with_continue`, added to
     /// post-emit wait in `consume_solo_tree_metal_decode_ahead` so
@@ -1169,6 +1185,33 @@ impl Decoder {
     where
         F: FnOnce(&MxArray) -> Result<MxArray>,
     {
+        self.verify_tree_metal_inner_with_ple(
+            seq,
+            tree,
+            views,
+            greedy_argmax,
+            capture_taps,
+            consumer,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn verify_tree_metal_inner_with_ple<F>(
+        &mut self,
+        seq: SeqId,
+        tree: &VerifyTree,
+        views: &TreeDeviceViews,
+        greedy_argmax: bool,
+        capture_taps: bool,
+        consumer: Option<(F, &'static str)>,
+        prestarted_ple: Option<ple::PendingPleBatch>,
+        frontier_verified: bool,
+    ) -> Result<(MxArray, MetalTreeVerifyTicket)>
+    where
+        F: FnOnce(&MxArray) -> Result<MxArray>,
+    {
         let t = tree.len();
         if t == 0 || t > MAX_TREE_NODES {
             return Err(Error::from_reason(format!(
@@ -1214,6 +1257,12 @@ impl Decoder {
         );
         let forward_started = Instant::now();
         let result = (|| -> Result<(MxArray, MetalTreeVerifyTicket)> {
+            // Start offloaded async PLE BEFORE headroom checks, KV record_tokens,
+            // and embedding lookup so `PlePool` workers get maximum head start.
+            let pending_ple = match prestarted_ple {
+                Some(pending) => Some(pending),
+                None => self.begin_async_ple_tree(&tree.tokens, &tree.parent)?,
+            };
             self.check_verify_forward_headroom()?;
             self.paged_chunk_start = base;
             {
@@ -1221,7 +1270,15 @@ impl Decoder {
                     Error::from_reason("Qwen4 Metal verify tree has no paged cache")
                 })?;
                 adapter.activate_request(seq).map_err(Error::from_reason)?;
-                if adapter.request_tokens() != self.history {
+                let req_tokens = adapter.request_tokens();
+                let frontier_ok = if frontier_verified {
+                    let n = self.history.len();
+                    let tail = n.min(8);
+                    req_tokens.len() == n && req_tokens[n - tail..] == self.history[n - tail..]
+                } else {
+                    req_tokens == self.history.as_slice()
+                };
+                if !frontier_ok {
                     return Err(Error::from_reason(
                         "Qwen4 Metal verify tree frontier mismatch",
                     ));
@@ -1239,6 +1296,7 @@ impl Decoder {
                 greedy_argmax,
                 capture_taps,
                 consumer,
+                pending_ple,
             )
         })();
         self.decode_pass = prev_pass;
@@ -1292,6 +1350,7 @@ impl Decoder {
         greedy_argmax: bool,
         capture_taps: bool,
         consumer: Option<(F, &'static str)>,
+        mut pending_ple: Option<ple::PendingPleBatch>,
     ) -> Result<(MxArray, MetalTreeVerifyTicket)>
     where
         F: FnOnce(&MxArray) -> Result<MxArray>,
@@ -1301,15 +1360,14 @@ impl Decoder {
         let hc_count = self.config.hc_count;
         let t = tree.len();
 
-        // Prefetch token embeddings only, then hash tree PLE ONCE and start
-        // parallel `pread` + NEON decoding before Layer 0 so I/O overlaps with
-        // Layer 0 GPU compute and joins at Layer 1.
+        // Prefetch token embeddings only; offloaded async PLE was already
+        // started before `record_tokens` (and pinned PLE defers to Layer 1 so
+        // Layer 0 submits to GPU immediately).
         let emb_key = self.embed_key();
         let rows: Vec<usize> = tree.tokens.iter().map(|&tok| tok as usize).collect();
         if !self.weights.skips_row_prefetch(&emb_key) {
             self.weights.prefetch_table_rows(&emb_key, &rows)?;
         }
-        let mut pending_ple = self.begin_async_ple_tree(&tree.tokens, &tree.parent)?;
         if pending_ple.is_none() {
             self.prefetch_tree_ple_rows(&tree.tokens, &tree.parent)?;
         }
@@ -1335,88 +1393,25 @@ impl Decoder {
         };
         let mut tap_buffers: Vec<Option<MxArray>> = vec![None; tap_layers.len()];
 
-        // Build tree-invariant QSA metadata ONCE across all 12 QSA layers.
-        let (page_size, block_tables, tree_slot_mapping) = {
-            let adapter = self
-                .paged
-                .as_ref()
-                .ok_or_else(|| Error::from_reason("Qwen4 Metal verify tree has no paged cache"))?;
-            let page_size = adapter.block_size() as usize;
-            let table = adapter
-                .block_table_for(seq)
-                .ok_or_else(|| Error::from_reason("Qwen4 Metal verify tree missing block table"))?;
-            let bt = self.gather_block_cache.borrow_mut().get_or_build_row(
-                table,
-                page_size,
-                base + t,
-            )?;
-            let mut slots = [0i64; MAX_TREE_NODES];
-            for (j, slot_out) in slots[..t].iter_mut().enumerate() {
-                *slot_out = table
-                    .absolute_slot_index((base + j) as u32)
-                    .ok_or_else(|| {
-                        Error::from_reason(format!(
-                            "Qwen4 Metal verify tree missing slot for token {}",
-                            base + j
-                        ))
-                    })?;
-            }
-            let slot_mapping = MxArray::from_int64(&slots[..t], &[t as i64])?;
-            (page_size, bt, slot_mapping)
-        };
-        let mut tree_positions = [[0i64; 3]; MAX_TREE_NODES];
-        let mut tree_positions_i32_vals = [0i32; MAX_TREE_NODES];
-        let mut query_ends_vals = [0i32; MAX_TREE_NODES];
-        let mut tree_anchors_vals = [0i32; MAX_TREE_NODES];
-        let base_i32 = i32::try_from(base).map_err(|_| {
-            Error::from_reason(format!(
-                "Qwen4 Metal verify tree anchor overflow at base={base}"
-            ))
-        })?;
-        let base_i64 = i64::try_from(base).map_err(|_| {
-            Error::from_reason(format!(
-                "Qwen4 Metal verify tree base overflow at base={base}"
-            ))
-        })?;
-        for (j, &d) in tree.depth.iter().enumerate() {
-            let pos = base_i64
-                .checked_add(i64::from(d))
-                .and_then(|v| v.checked_add(self.rope_delta))
-                .ok_or_else(|| {
-                    Error::from_reason(format!(
-                        "Qwen4 Metal verify tree position overflow at base={base} depth={d} rope_delta={}",
-                        self.rope_delta
-                    ))
-                })?;
-            tree_positions[j] = [pos; 3];
-            tree_positions_i32_vals[j] = i32::try_from(pos).map_err(|_| {
-                Error::from_reason(format!(
-                    "Qwen4 Metal verify tree position overflow at base={base} depth={d} rope_delta={}",
-                    self.rope_delta
-                ))
-            })?;
-            query_ends_vals[j] = (base + j + 1) as i32;
-            tree_anchors_vals[j] = base_i32;
+        // Defer ALL tree-invariant QSA metadata (page tables, slot mapping,
+        // RoPE positions, query_ends, anchors, and `HoistedQsaTreeState`) until
+        // the FIRST `!self.config.linear(i)` layer (Layer 3 on Qwen4-35B-A3B),
+        // AFTER Layer 0 has already submitted to GPU!
+        struct DeferredSoloQsaMeta {
+            page_size: usize,
+            block_tables: MxArray,
+            tree_slot_mapping: MxArray,
+            tree_positions: [[i64; 3]; MAX_TREE_NODES],
+            tree_positions_i32: MxArray,
+            row_to_lane: MxArray,
+            query_ends: MxArray,
+            tree_anchors: MxArray,
+            max_active_tokens: usize,
+            hoisted: HoistedQsaTreeState,
         }
-        let tree_positions_i32 = MxArray::from_int32(&tree_positions_i32_vals[..t], &[t as i64])?;
-        let row_to_lane = cached_zeros_1d(t)?;
-        let query_ends = MxArray::from_int32(&query_ends_vals[..t], &[t as i64])?;
-        let tree_anchors = MxArray::from_int32(&tree_anchors_vals[..t], &[t as i64])?;
-        let max_active_tokens = base + t;
 
-        // Hoist layer-invariant GDN and QSA/Regime 3 CPU->GPU arrays ONCE per wave
-        // outside the 40-layer loop.
         let mut gdn_hoisted = HoistedGdnTreeState::new(&self.metal_pending_gdn)?;
-        let mut qsa_hoisted = if (0..layers).any(|i| !self.config.linear(i)) {
-            Some(HoistedQsaTreeState::build(
-                &self.config,
-                base,
-                self.rope_delta,
-                tree,
-            )?)
-        } else {
-            None
-        };
+        let mut deferred_qsa: Option<DeferredSoloQsaMeta> = None;
 
         let mut ple_tapes: Vec<Option<PleVerifyTape>> = (0..layers).map(|_| None).collect();
         let mut gdn_tapes: Vec<Option<GdnVerifyTape>> = (0..layers).map(|_| None).collect();
@@ -1430,9 +1425,14 @@ impl Decoder {
             let has_ple = self.config.ple_layer_ids.contains(&(i + 1));
             let layer_x = if has_ple {
                 let width = x.shape_at(2)?;
-                let ple_emb = match self.finish_async_ple(&mut pending_ple, i, dtype)? {
-                    Some(emb) => emb,
-                    None => self.ple_embeddings_tree(&tree.tokens, &tree.parent, i, dtype)?,
+                let ple_emb = {
+                    let ple_started = Instant::now();
+                    let ple_emb = match self.finish_async_ple(&mut pending_ple, i, dtype)? {
+                        Some(emb) => emb,
+                        None => self.ple_embeddings_tree(&tree.tokens, &tree.parent, i, dtype)?,
+                    };
+                    self.weights.live.record_tree_ple(ple_started.elapsed());
+                    ple_emb
                 };
                 let (key, value) = self.ple_projections(&ple_emb, i)?;
                 let pre_conv = self.caches[i].ple_conv.clone();
@@ -1476,28 +1476,111 @@ impl Decoder {
                 gdn_tapes[i] = Some(tape);
                 self.gdn_out_proj_rows(&out, i)?
             } else {
-                let need_indexer_q = qsa_hoisted.as_ref().is_none_or(|s| s.any_sparse);
+                let qsa_meta = match deferred_qsa.as_mut() {
+                    Some(meta) => meta,
+                    None => {
+                        let (page_size, block_tables, tree_slot_mapping) = {
+                            let adapter = self.paged.as_ref().ok_or_else(|| {
+                                Error::from_reason("Qwen4 Metal verify tree has no paged cache")
+                            })?;
+                            let page_size = adapter.block_size() as usize;
+                            let table = adapter.block_table_for(seq).ok_or_else(|| {
+                                Error::from_reason("Qwen4 Metal verify tree missing block table")
+                            })?;
+                            let bt = self.gather_block_cache.borrow_mut().get_or_build_row(
+                                table,
+                                page_size,
+                                base + t,
+                            )?;
+                            let mut slots = [0i64; MAX_TREE_NODES];
+                            for (j, slot_out) in slots[..t].iter_mut().enumerate() {
+                                *slot_out = table
+                                    .absolute_slot_index((base + j) as u32)
+                                    .ok_or_else(|| {
+                                        Error::from_reason(format!(
+                                            "Qwen4 Metal verify tree missing slot for token {}",
+                                            base + j
+                                        ))
+                                    })?;
+                            }
+                            let slot_mapping = MxArray::from_int64(&slots[..t], &[t as i64])?;
+                            (page_size, bt, slot_mapping)
+                        };
+                        let mut tree_positions = [[0i64; 3]; MAX_TREE_NODES];
+                        let mut tree_positions_i32_vals = [0i32; MAX_TREE_NODES];
+                        let mut query_ends_vals = [0i32; MAX_TREE_NODES];
+                        let mut tree_anchors_vals = [0i32; MAX_TREE_NODES];
+                        let base_i32 = i32::try_from(base).map_err(|_| {
+                            Error::from_reason(format!(
+                                "Qwen4 Metal verify tree anchor overflow at base={base}"
+                            ))
+                        })?;
+                        let base_i64 = i64::try_from(base).map_err(|_| {
+                            Error::from_reason(format!(
+                                "Qwen4 Metal verify tree base overflow at base={base}"
+                            ))
+                        })?;
+                        for (j, &d) in tree.depth.iter().enumerate() {
+                            let pos = base_i64
+                                .checked_add(i64::from(d))
+                                .and_then(|v| v.checked_add(self.rope_delta))
+                                .ok_or_else(|| {
+                                    Error::from_reason(format!(
+                                        "Qwen4 Metal verify tree position overflow at base={base} depth={d} rope_delta={}",
+                                        self.rope_delta
+                                    ))
+                                })?;
+                            tree_positions[j] = [pos; 3];
+                            tree_positions_i32_vals[j] = i32::try_from(pos).map_err(|_| {
+                                Error::from_reason(format!(
+                                    "Qwen4 Metal verify tree position overflow at base={base} depth={d} rope_delta={}",
+                                    self.rope_delta
+                                ))
+                            })?;
+                            query_ends_vals[j] = (base + j + 1) as i32;
+                            tree_anchors_vals[j] = base_i32;
+                        }
+                        let tree_positions_i32 =
+                            MxArray::from_int32(&tree_positions_i32_vals[..t], &[t as i64])?;
+                        let row_to_lane = cached_zeros_1d(t)?;
+                        let query_ends = MxArray::from_int32(&query_ends_vals[..t], &[t as i64])?;
+                        let tree_anchors =
+                            MxArray::from_int32(&tree_anchors_vals[..t], &[t as i64])?;
+                        let hoisted =
+                            HoistedQsaTreeState::build(&self.config, base, self.rope_delta, tree)?;
+                        deferred_qsa.insert(DeferredSoloQsaMeta {
+                            page_size,
+                            block_tables,
+                            tree_slot_mapping,
+                            tree_positions,
+                            tree_positions_i32,
+                            row_to_lane,
+                            query_ends,
+                            tree_anchors,
+                            max_active_tokens: base + t,
+                            hoisted,
+                        })
+                    }
+                };
+                let need_indexer_q = qsa_meta.hoisted.any_sparse;
                 let projections =
                     self.attention_projections_with_indexer_q(&mixed, i, need_indexer_q)?;
-                let qsa_state = qsa_hoisted.as_mut().ok_or_else(|| {
-                    Error::from_reason("Qwen4 Metal verify tree missing hoisted QSA state")
-                })?;
                 let (out, tape) = self.qsa_verify_tree_metal_layer(
                     seq,
                     base,
                     dtype,
                     &projections,
-                    &tree_positions[..t],
-                    &tree_positions_i32,
-                    &tree_slot_mapping,
-                    &block_tables,
-                    &row_to_lane,
-                    &query_ends,
+                    &qsa_meta.tree_positions[..t],
+                    &qsa_meta.tree_positions_i32,
+                    &qsa_meta.tree_slot_mapping,
+                    &qsa_meta.block_tables,
+                    &qsa_meta.row_to_lane,
+                    &qsa_meta.query_ends,
                     &views.mask_u32,
-                    &tree_anchors,
-                    page_size,
-                    max_active_tokens,
-                    qsa_state,
+                    &qsa_meta.tree_anchors,
+                    qsa_meta.page_size,
+                    qsa_meta.max_active_tokens,
+                    &mut qsa_meta.hoisted,
                     i,
                 )?;
                 qsa_tapes[i] = Some(tape);
@@ -2643,7 +2726,8 @@ impl Decoder {
                             .map(|&n| n as i32)
                             .collect();
                         let tail_idx = MxArray::from_int32(&tail_vals, &[ple_keep as i64])?;
-                        ple.conv_in.take(&tail_idx, 0)?.deep_copy()?
+                        // `Gather` allocates a fresh owned contiguous buffer.
+                        ple.conv_in.take(&tail_idx, 0)?
                     }
                 } else {
                     let old = match &ple.pre_conv {
@@ -2665,7 +2749,8 @@ impl Decoder {
                         ple.conv_in.take(idx, 0)?
                     };
                     let old_tail = old.slice_axis(0, keep as i64, ple_keep as i64)?;
-                    MxArray::concatenate(&old_tail, &kept_rows, 0)?.deep_copy()?
+                    // `Concatenate` allocates a fresh owned contiguous buffer.
+                    MxArray::concatenate(&old_tail, &kept_rows, 0)?
                 };
                 flush_arrays.push(next_ple.clone());
                 self.caches[i].ple_conv = Some(next_ple);
@@ -3548,13 +3633,17 @@ fn verify_metal_tree_greedy_exec(
     tree: &VerifyTree,
     suppressed_open_token: Option<u32>,
     capture_taps: bool,
+    frontier_verified: bool,
 ) -> Result<(Vec<u32>, MetalTreeVerifyTicket, Duration)> {
+    // Start offloaded async PLE BEFORE `metal_tree_device_views` uploads
+    // device views and before `verify_tree_metal_inner_with_ple` runs KV setup.
+    let prestarted_ple = decoder.begin_async_ple_tree(&tree.tokens, &tree.parent)?;
     let views = metal_tree_device_views(tree)?;
     let tree_len = tree.len();
     let use_fused_greedy = suppressed_open_token.is_none() && decoder.supports_lm_head_greedy();
     let t_verify = Instant::now();
     let (argmax_arr, mut ticket) = if use_fused_greedy {
-        decoder.verify_tree_metal_inner(
+        decoder.verify_tree_metal_inner_with_ple(
             seq,
             tree,
             &views,
@@ -3570,9 +3659,11 @@ fn verify_metal_tree_greedy_exec(
                 },
                 "qwen4::solo_tree_greedy",
             )),
+            prestarted_ple,
+            frontier_verified,
         )?
     } else {
-        decoder.verify_tree_metal_inner(
+        decoder.verify_tree_metal_inner_with_ple(
             seq,
             tree,
             &views,
@@ -3589,6 +3680,8 @@ fn verify_metal_tree_greedy_exec(
                 },
                 "qwen4::solo_tree_greedy",
             )),
+            prestarted_ple,
+            frontier_verified,
         )?
     };
     let target_argmax: Vec<u32> = match (|| -> Result<Vec<u32>> {
@@ -3642,11 +3735,14 @@ fn verify_metal_tree_sampled_exec(
     suppressed_open_token: Option<u32>,
     capture_taps: bool,
     rng: &mut dyn rand::Rng,
+    frontier_verified: bool,
 ) -> Result<(Vec<i32>, MetalTreeVerifyTicket, Duration)> {
+    let prestarted_ple =
+        decoder.begin_async_ple_tree(&sampled_tree.tree.tokens, &sampled_tree.tree.parent)?;
     let views = metal_tree_device_views(&sampled_tree.tree)?;
     let tree_len = sampled_tree.tree.len();
     let t_verify = Instant::now();
-    let (drawn_arr, mut ticket) = decoder.verify_tree_metal_inner(
+    let (drawn_arr, mut ticket) = decoder.verify_tree_metal_inner_with_ple(
         seq,
         &sampled_tree.tree,
         &views,
@@ -3663,6 +3759,8 @@ fn verify_metal_tree_sampled_exec(
             },
             "qwen4::solo_sampled_tree_accept",
         )),
+        prestarted_ple,
+        frontier_verified,
     )?;
     let drawn_tokens: Vec<i32> = match (|| -> Result<Vec<i32>> {
         let raw = drawn_arr.to_int32()?;
@@ -4149,6 +4247,7 @@ impl DraftStepper<'_> {
                 &tree,
                 suppressed_open,
                 true,
+                false,
             )?;
             let verify_ms = verify_elapsed.as_secs_f64() * 1e3;
             let verify_us = verify_elapsed.as_micros() as u64;
@@ -4294,6 +4393,7 @@ impl DraftStepper<'_> {
             ctx.suppressed_open_token,
             true,
             &mut rng,
+            false,
         )?;
         let verify_ms = verify_elapsed.as_secs_f64() * 1e3;
         let verify_us = verify_elapsed.as_micros() as u64;
@@ -4571,14 +4671,30 @@ impl Inner {
                     .flush_pending_tree_commit("qwen4::decoder::tree_commit_rollback")?;
                 return Ok(None);
             }
-            if lookup_enabled {
+            let lookup_already_synced = lookup_enabled
+                && !follow_dirty
+                && lane.lookup_cache_salt == seq_salt
+                && lane.lookup_index.total_len() == req.token_history.len()
+                && lane.metal_decode_ahead.as_ref().is_some_and(|ahead| {
+                    ahead.anchor == req.anchor
+                        && ahead.committed == anchor_pos
+                        && ahead.cache_salt == seq_salt
+                        && ahead.lookup_synced_len == Some(req.token_history.len())
+                        && {
+                            let lt = lane.lookup_index.tokens();
+                            let ht = req.token_history;
+                            let tail = ahead.lookup_tail_len.min(lt.len()).min(ht.len());
+                            tail > 0 && lt[lt.len() - tail..] == ht[ht.len() - tail..]
+                        }
+                });
+            if lookup_enabled && !lookup_already_synced {
                 slot.adopt_matching_idle_lookup(req.seq_id, req.token_history, seq_salt);
             }
             let lane = slot
                 .lanes
                 .get_mut(&req.seq_id)
                 .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft lane"))?;
-            if lookup_enabled {
+            if lookup_enabled && !lookup_already_synced {
                 lane.lookup_index.sync_history(req.token_history);
             }
             prepare_tree_lookup(&lane.lookup_index, lookup_enabled, req.max_depth)
@@ -4596,7 +4712,13 @@ impl Inner {
         // 3. Consume `MetalDecodeAhead` prefetched during the previous cycle's
         //    commit when `(anchor, anchor_pos, draft_slots)` match, or fall
         //    back to fused CB #1 (`propose_solo_tree_metal_fused`).
-        let (lattice, propose_elapsed, mut ahead_metrics_guard) = {
+        let (
+            lattice,
+            propose_elapsed,
+            mut ahead_metrics_guard,
+            frontier_verified,
+            context_history_verified,
+        ) = {
             let slot = self
                 .draft
                 .as_mut()
@@ -4612,6 +4734,8 @@ impl Inner {
                     && ahead.draft_slots == draft_slots
             });
             if let Some(ahead) = matched_ahead {
+                let fv = ahead.frontier_verified;
+                let chv = ahead.context_history_verified;
                 let (lattice, elapsed, guard) = consume_solo_tree_metal_decode_ahead(
                     &mut self.decoder,
                     req.seq_id,
@@ -4619,7 +4743,7 @@ impl Inner {
                     &lookup,
                     ahead,
                 )?;
-                (lattice, elapsed, Some(guard))
+                (lattice, elapsed, Some(guard), fv, chv)
             } else {
                 let (lattice, elapsed) = propose_solo_tree_metal_fused(
                     &mut self.decoder,
@@ -4631,7 +4755,7 @@ impl Inner {
                     &lookup,
                     follow_dirty,
                 )?;
-                (lattice, elapsed, None)
+                (lattice, elapsed, None, false, false)
             }
         };
         let propose_ms = propose_elapsed.as_secs_f64() * 1e3;
@@ -4756,6 +4880,7 @@ impl Inner {
                 &tree,
                 req.suppressed_open_token,
                 capture_taps,
+                frontier_verified,
             )?;
             let verify_ms = verify_elapsed.as_secs_f64() * 1e3;
             let verify_forward_ms = ticket.verify_forward.as_secs_f64() * 1e3;
@@ -4799,6 +4924,7 @@ impl Inner {
                 anchor_pos,
                 tree_len,
                 ticket,
+                context_history_verified,
             });
             self.decoder.weights.live.record_solo_tree(
                 tree_len,
@@ -4942,6 +5068,7 @@ impl Inner {
             req.suppressed_open_token,
             capture_taps,
             req.rng,
+            frontier_verified,
         )?;
         let verify_ms = verify_elapsed.as_secs_f64() * 1e3;
         let verify_forward_ms = ticket.verify_forward.as_secs_f64() * 1e3;
@@ -5000,6 +5127,7 @@ impl Inner {
                 anchor_pos,
                 tree_len,
                 ticket,
+                context_history_verified,
             });
         } else {
             self.decoder.abort_tree_metal_checked(
@@ -5117,6 +5245,7 @@ impl Inner {
                 }
             }
         }
+        let open_context_history_verified = open.context_history_verified;
         let accepted_taps = self.decoder.commit_tree_metal_deferred(
             seq,
             open.anchor_pos,
@@ -5202,12 +5331,22 @@ impl Inner {
                 //   included in the eval list: NEVER swallow it — synchronize,
                 //   discard pending commit/pool writes, quarantine EVERY owner
                 //   in `pending_tree_commit_owners`, and fail closed (`Err`).
+                let lookup_synced_len = (!emitted_tokens.is_empty() && metal_tree_lookup_enabled())
+                    .then_some(lane.lookup_index.total_len());
                 let ctx_len = usize::try_from(lane.context.logical_len()).ok();
                 let eager_eligible = lane.active_turn
                     && lane.pending_taps.len() == 1
                     && ctx_len.is_some_and(|base| {
+                        let history_prefix_ok = if open_context_history_verified {
+                            let tok_hist = lane.context.token_history();
+                            tok_hist.len() == base
+                                && (base == 0
+                                    || tok_hist.last() == self.decoder.history.get(base - 1))
+                        } else {
+                            lane.context.token_history() == &self.decoder.history[..base]
+                        };
                         base < history_len
-                            && lane.context.token_history() == &self.decoder.history[..base]
+                            && history_prefix_ok
                             && lane.pending_taps[0].first == base
                             && lane.pending_taps[0].rows().ok() == Some(history_len - base)
                             && lane.pending_taps[0].hidden.len() == expected_taps
@@ -5359,6 +5498,13 @@ impl Inner {
                                                                 cands,
                                                                 scores,
                                                                 fused_pending_commit,
+                                                                cache_salt: lane.lookup_cache_salt,
+                                                                lookup_synced_len,
+                                                                lookup_tail_len: emitted_tokens
+                                                                    .len()
+                                                                    .max(1),
+                                                                frontier_verified: true,
+                                                                context_history_verified: true,
                                                                 build_elapsed,
                                                                 live: Arc::clone(
                                                                     &self.decoder.weights.live,

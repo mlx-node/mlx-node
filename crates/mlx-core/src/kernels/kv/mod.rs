@@ -184,6 +184,27 @@ pub(crate) fn store_window_tail(
     }
 }
 
+/// Write new batched `[N, H, T, D]` K/V rows into `N` compiled draft
+/// ring-window tails in ONE GPU dispatch (`windows` holds `4 * N` arrays:
+/// `[full_k_0, full_v_0, view_k_0, view_v_0, ...]`).
+#[inline]
+pub(crate) fn store_window_tail_batched(
+    windows: &[MxArray],
+    block_keys: &MxArray,
+    block_values: &MxArray,
+    n: usize,
+) -> Result<Option<Vec<MxArray>>> {
+    match active_backend() {
+        ActiveBackend::MetalGpu => {
+            metal::store_window_tail_batched(windows, block_keys, block_values, n)
+        }
+        ActiveBackend::CudaGpu => {
+            cuda::store_window_tail_batched(windows, block_keys, block_values, n)
+        }
+        ActiveBackend::Cpu => Ok(None),
+    }
+}
+
 /// Fused CUDA QK-Norm + non-traditional partial RoPE + in-place KV cache store.
 ///
 /// Inputs `q_in` (`[B, T, Hq, D]`), `k_in` / `v_in` (`[B, T, Hkv, D]`),

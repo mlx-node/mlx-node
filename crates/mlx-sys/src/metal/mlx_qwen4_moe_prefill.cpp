@@ -461,7 +461,7 @@ inline void bind_weight_budget(
     metal::CommandEncoder& enc,
     const array& weight,
     int slot) {
-  enc.set_input_array_with_budget(weight, slot, 0);
+  enc.set_input_array(zero_budget_alias(weight), slot);
 }
 
 // 3D Tiled64 has w: [E*(N/64), K/32, 64*bits] and s: [E*(N/64), K/256, 1024],
@@ -790,7 +790,7 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(a[slots_.x], 0);
     enc.set_input_array(slab_bind, 1, static_cast<int64_t>(layout.off_x_or_down));
-    enc.set_input_array_with_budget(a[slots_.sigmoid_table], 2, 0);
+    enc.set_input_array(zero_budget_alias(a[slots_.sigmoid_table]), 2);
     enc.set_buffer(slab_buf, 3, static_cast<int64_t>(slab.offset() + layout.off_tiles));
     enc.set_buffer(slab_buf, 4, static_cast<int64_t>(slab.offset() + layout.off_count));
     bind_opt_weight(slots_.rg_w, 5);
@@ -864,7 +864,7 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     enc.set_buffer(slab_buf, 2, static_cast<int64_t>(slab.offset() + layout.off_tok_to_sorted));
     enc.set_input_array(a[slots_.route_weights], 3);
     bind_opt_input(slots_.shared_gate, 4);
-    enc.set_input_array_with_budget(a[slots_.sigmoid_table], 5, 0);
+    enc.set_input_array(zero_budget_alias(a[slots_.sigmoid_table]), 5);
     enc.set_output_array(out, 6);
     enc.set_bytes(p, 7);
     enc.dispatch_threadgroups(

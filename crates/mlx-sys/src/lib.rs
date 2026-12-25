@@ -4588,6 +4588,20 @@ unsafe extern "C-unwind" {
         inputs: *const *mut mlx_array,
         outputs: *mut *mut mlx_array,
     ) -> bool;
+    pub fn mlx_kv_store_window_tail_batched(
+        windows: *const *mut mlx_array,
+        block_keys: *mut mlx_array,
+        block_values: *mut mlx_array,
+        num_lanes: i32,
+        outputs: *mut *mut mlx_array,
+    ) -> bool;
+    pub fn mlx_kv_store_window_tail_batched_cuda(
+        windows: *const *mut mlx_array,
+        block_keys: *mut mlx_array,
+        block_values: *mut mlx_array,
+        num_lanes: i32,
+        outputs: *mut *mut mlx_array,
+    ) -> bool;
 
     // Whether `mlx_kv_store_rows` can store several layers in one dispatch
     // (Metal device with residency sets).

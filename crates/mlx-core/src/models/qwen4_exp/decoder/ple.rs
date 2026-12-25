@@ -570,7 +570,9 @@ impl Decoder {
 
     /// Prefetch tree-aware PLE rows across every PLE layer before Layer 0 runs.
     pub(super) fn prefetch_tree_ple_rows(&mut self, tokens: &[u32], parent: &[i32]) -> Result<()> {
-        if (self.gguf() && self.weights.skips_row_prefetch(GGUF_PLE_KEY))
+        if (self.gguf()
+            && (self.weights.skips_row_prefetch(GGUF_PLE_KEY)
+                || self.weights.pinned_ple_bytes() > 0))
             || (!self.gguf() && self.skips_safe_ple_prefetch())
         {
             return Ok(());
@@ -616,6 +618,9 @@ impl Decoder {
             return Ok(());
         }
         if self.gguf() {
+            if self.weights.pinned_ple_bytes() > 0 {
+                return Ok(());
+            }
             let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
             let total_tokens: usize = lanes.iter().map(|(_, toks, _)| toks.len()).sum();
             if total_tokens == 0 {
@@ -927,6 +932,9 @@ impl Decoder {
             return Ok(());
         }
         if self.gguf() {
+            if self.weights.pinned_ple_bytes() > 0 {
+                return Ok(());
+            }
             let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
             let total_tokens: usize = lanes.iter().map(|(_, toks)| toks.len()).sum();
             if total_tokens == 0 {
@@ -1483,6 +1491,9 @@ impl Decoder {
         }
         let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
         let total = tokens.len().saturating_mul(per_tok);
+        if total == 0 || self.weights.is_pinned_ple_sync_decode(GGUF_PLE_KEY, total) {
+            return Ok(None);
+        }
         let ple_layers = self.config.ple_layer_ids.len();
         let mut entries = Vec::with_capacity(ple_layers);
         for idx in 0..ple_layers {
@@ -1560,7 +1571,7 @@ impl Decoder {
         }
         let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
         let total = total_tokens.saturating_mul(per_tok);
-        if total == 0 {
+        if total == 0 || self.weights.is_pinned_ple_sync_decode(GGUF_PLE_KEY, total) {
             return Ok(None);
         }
         let ple_layers = self.config.ple_layer_ids.len();
@@ -1915,23 +1926,27 @@ impl Decoder {
         cache: &mut LayerCache,
         fuse_residual: bool,
     ) -> Result<MxArray> {
-        let c = self.config.clone();
+        let hidden_size = self.config.hidden_size;
+        let hc_count = self.config.hc_count;
+        let ple_conv_kernel_size = self.config.ple_conv_kernel_size;
+        let ngram_size = self.config.ngram_size;
+        let rms_norm_eps = self.config.rms_norm_eps as f32;
         let t = x.shape_at(1)?;
         let ckpt_row = self.prefill_ckpt_row().filter(|&r| r > 0 && r < t as usize);
         if self.prefill_ckpt.is_some() && ckpt_row.is_none() {
             self.clear_prefill_ckpt();
         }
         let use_cuda_ple =
-            super::super::cuda_qwen4_fast_enabled() && matches!(c.hidden_size, 2048 | 2560);
+            super::super::cuda_qwen4_fast_enabled() && matches!(hidden_size, 2048 | 2560);
         let use_metal_ple = !super::super::cuda_qwen4_fast_enabled()
             && crate::engine::persistence::compiled_forward_backend_available()
-            && c.hidden_size > 0
-            && c.hidden_size <= 4096
-            && c.hidden_size.is_multiple_of(64);
+            && hidden_size > 0
+            && hidden_size <= 4096
+            && hidden_size.is_multiple_of(64);
         if (use_cuda_ple || use_metal_ple)
-            && c.hc_count == 4
-            && c.ple_conv_kernel_size == 4
-            && c.ngram_size == 3
+            && hc_count == 4
+            && ple_conv_kernel_size == 4
+            && ngram_size == 3
             && x.dtype()? == DType::BFloat16
             && key.dtype()? == DType::BFloat16
             && value.dtype()? == DType::BFloat16
@@ -1979,7 +1994,7 @@ impl Decoder {
                         &norm_conv_w,
                         &conv_w,
                         cache.ple_conv.as_ref(),
-                        c.rms_norm_eps as f32,
+                        rms_norm_eps,
                         weight_offset,
                         fuse_residual,
                         ckpt_row,
@@ -1994,7 +2009,7 @@ impl Decoder {
                         &norm_conv_w,
                         &conv_w,
                         cache.ple_conv.as_ref(),
-                        c.rms_norm_eps as f32,
+                        rms_norm_eps,
                         weight_offset,
                         fuse_residual,
                         ckpt_row,
@@ -2018,7 +2033,7 @@ impl Decoder {
                         &norm_conv_w,
                         &conv_w,
                         cache.ple_conv.as_ref(),
-                        c.rms_norm_eps as f32,
+                        rms_norm_eps,
                         weight_offset,
                         fuse_residual,
                     )?
@@ -2032,7 +2047,7 @@ impl Decoder {
                         &norm_conv_w,
                         &conv_w,
                         cache.ple_conv.as_ref(),
-                        c.rms_norm_eps as f32,
+                        rms_norm_eps,
                         weight_offset,
                         fuse_residual,
                     )?
@@ -2050,23 +2065,23 @@ impl Decoder {
                 key,
                 &format!("{p}.norm_key.weight"),
                 &format!("{g}.ple_norm_key.weight"),
-                c.hidden_size,
+                hidden_size,
                 true,
             )?
-            .reshape(&[1, t, c.hc_count as i64, c.hidden_size as i64])?;
+            .reshape(&[1, t, hc_count as i64, hidden_size as i64])?;
         let query = self
             .norm(
                 x,
                 &format!("{p}.norm_query.weight"),
                 &format!("{g}.ple_norm_query.weight"),
-                c.hidden_size,
+                hidden_size,
                 true,
             )?
-            .reshape(&[1, t, c.hc_count as i64, c.hidden_size as i64])?;
+            .reshape(&[1, t, hc_count as i64, hidden_size as i64])?;
         let score = key
             .mul(&query)?
             .sum(Some(&[-1]), Some(true))?
-            .div_scalar((c.hidden_size as f64).sqrt())?;
+            .div_scalar((hidden_size as f64).sqrt())?;
         let score = score
             .sign()?
             .mul(&score.abs()?.clip(Some(1e-6), None)?.sqrt()?)?;
@@ -2077,7 +2092,7 @@ impl Decoder {
             &value,
             &format!("{p}.norm_conv.weight"),
             &format!("{g}.ple_norm_conv.weight"),
-            c.hidden_size,
+            hidden_size,
             true,
         )?;
         let weight = self.dense(
@@ -2089,8 +2104,8 @@ impl Decoder {
             &normalized,
             &weight,
             &mut cache.ple_conv,
-            c.ple_conv_kernel_size,
-            c.ngram_size,
+            ple_conv_kernel_size,
+            ngram_size,
         )?;
         if let Some(ckpt_row) = ckpt_row {
             let norm_2d = normalized.reshape(&[t, -1])?;
@@ -2098,8 +2113,8 @@ impl Decoder {
                 old_ple_conv.as_ref(),
                 &norm_2d,
                 ckpt_row,
-                c.ple_conv_kernel_size,
-                c.ngram_size,
+                ple_conv_kernel_size,
+                ngram_size,
             )?;
             if let Some((_, ckpt_caches)) = &mut self.prefill_ckpt {
                 ckpt_caches[i].ple_conv = ckpt_hist;
@@ -2120,7 +2135,8 @@ impl Decoder {
         value: &MxArray,
         i: usize,
     ) -> Result<(MxArray, MxArray)> {
-        let c = self.config.clone();
+        let hidden_size = self.config.hidden_size;
+        let hc_count = self.config.hc_count;
         let t = x.shape_at(1)?;
         let p = format!("layers.{i}.ple");
         let g = format!("blk.{i}");
@@ -2129,23 +2145,23 @@ impl Decoder {
                 key,
                 &format!("{p}.norm_key.weight"),
                 &format!("{g}.ple_norm_key.weight"),
-                c.hidden_size,
+                hidden_size,
                 true,
             )?
-            .reshape(&[1, t, c.hc_count as i64, c.hidden_size as i64])?;
+            .reshape(&[1, t, hc_count as i64, hidden_size as i64])?;
         let query = self
             .norm(
                 x,
                 &format!("{p}.norm_query.weight"),
                 &format!("{g}.ple_norm_query.weight"),
-                c.hidden_size,
+                hidden_size,
                 true,
             )?
-            .reshape(&[1, t, c.hc_count as i64, c.hidden_size as i64])?;
+            .reshape(&[1, t, hc_count as i64, hidden_size as i64])?;
         let score = key
             .mul(&query)?
             .sum(Some(&[-1]), Some(true))?
-            .div_scalar((c.hidden_size as f64).sqrt())?;
+            .div_scalar((hidden_size as f64).sqrt())?;
         let score = score
             .sign()?
             .mul(&score.abs()?.clip(Some(1e-6), None)?.sqrt()?)?;
@@ -2156,7 +2172,7 @@ impl Decoder {
             &gated_value,
             &format!("{p}.norm_conv.weight"),
             &format!("{g}.ple_norm_conv.weight"),
-            c.hidden_size,
+            hidden_size,
             true,
         )?;
         Ok((gated_value, conv_in))
@@ -2170,20 +2186,15 @@ impl Decoder {
         pre_conv: Option<&MxArray>,
         i: usize,
     ) -> Result<MxArray> {
-        let c = self.config.clone();
+        let ple_conv_kernel_size = self.config.ple_conv_kernel_size;
+        let ngram_size = self.config.ngram_size;
         let p = format!("layers.{i}.ple");
         let g = format!("blk.{i}");
         let weight = self.dense(
             &format!("{p}.conv1d.weight"),
             &format!("{g}.ple_conv1d.weight"),
         )?;
-        math::conv_window_stateless(
-            conv_in,
-            &weight,
-            pre_conv,
-            c.ple_conv_kernel_size,
-            c.ngram_size,
-        )
+        math::conv_window_stateless(conv_in, &weight, pre_conv, ple_conv_kernel_size, ngram_size)
     }
 
     /// Tree-aware dilated causal PLE conv (`k=4, d=3`) over `[1, T, 4H]`
@@ -2195,7 +2206,8 @@ impl Decoder {
         parent: &[i32],
         i: usize,
     ) -> Result<MxArray> {
-        let c = self.config.clone();
+        let ple_conv_kernel_size = self.config.ple_conv_kernel_size;
+        let ngram_size = self.config.ngram_size;
         let p = format!("layers.{i}.ple");
         let g = format!("blk.{i}");
         let weight = self.dense(
@@ -2207,8 +2219,8 @@ impl Decoder {
             &weight,
             pre_conv,
             parent,
-            c.ple_conv_kernel_size,
-            c.ngram_size,
+            ple_conv_kernel_size,
+            ngram_size,
         )
     }
 
@@ -2226,12 +2238,16 @@ impl Decoder {
         pre_ple_conv: Option<&MxArray>,
         conv_taps: &MxArray,
     ) -> Result<(MxArray, MxArray)> {
-        let c = self.config.clone();
+        let hidden_size = self.config.hidden_size;
+        let hc_count = self.config.hc_count;
+        let ple_conv_kernel_size = self.config.ple_conv_kernel_size;
+        let ngram_size = self.config.ngram_size;
+        let rms_norm_eps = self.config.rms_norm_eps as f32;
         if !super::super::cuda_qwen4_fast_enabled()
-            || !matches!(c.hidden_size, 2048 | 2560)
-            || c.hc_count != 4
-            || c.ple_conv_kernel_size != 4
-            || c.ngram_size != 3
+            || !matches!(hidden_size, 2048 | 2560)
+            || hc_count != 4
+            || ple_conv_kernel_size != 4
+            || ngram_size != 3
             || x.dtype()? != DType::BFloat16
             || key.dtype()? != DType::BFloat16
             || value.dtype()? != DType::BFloat16
@@ -2269,7 +2285,7 @@ impl Decoder {
             &conv_w,
             pre_ple_conv,
             Some(conv_taps),
-            c.rms_norm_eps as f32,
+            rms_norm_eps,
             weight_offset,
             true,
         )?
@@ -2291,15 +2307,19 @@ impl Decoder {
         pre_ple_conv: Option<&MxArray>,
         parent_i32: &MxArray,
     ) -> Result<Option<(MxArray, MxArray)>> {
-        let c = self.config.clone();
+        let hidden_size = self.config.hidden_size;
+        let hc_count = self.config.hc_count;
+        let ple_conv_kernel_size = self.config.ple_conv_kernel_size;
+        let ngram_size = self.config.ngram_size;
+        let rms_norm_eps = self.config.rms_norm_eps as f32;
         if super::super::cuda_qwen4_fast_enabled()
             || !crate::engine::persistence::compiled_forward_backend_available()
-            || c.hidden_size == 0
-            || c.hidden_size > 4096
-            || !c.hidden_size.is_multiple_of(64)
-            || c.hc_count != 4
-            || c.ple_conv_kernel_size != 4
-            || c.ngram_size != 3
+            || hidden_size == 0
+            || hidden_size > 4096
+            || !hidden_size.is_multiple_of(64)
+            || hc_count != 4
+            || ple_conv_kernel_size != 4
+            || ngram_size != 3
             || x.dtype()? != DType::BFloat16
             || key.dtype()? != DType::BFloat16
             || value.dtype()? != DType::BFloat16
@@ -2348,9 +2368,9 @@ impl Decoder {
             &conv_w,
             pre_ple_conv,
             parent_i32,
-            c.ple_conv_kernel_size,
-            c.ngram_size,
-            c.rms_norm_eps as f32,
+            ple_conv_kernel_size,
+            ngram_size,
+            rms_norm_eps,
             weight_offset,
             true,
             true,

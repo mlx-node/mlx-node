@@ -7,8 +7,8 @@
 // `pipeline->maxTotalThreadsPerThreadgroup()`.
 //
 // All persistent Tiled64 weight planes (`plane0`, `meta`) are bound via
-// `set_input_array_with_budget(..., 0)` so decode and prefill never trigger
-// `reason="size"` command-buffer splits.
+// `zero_budget_alias(...)` so decode and prefill never trigger `reason="size"`
+// command-buffer splits or `restore_input_budget` on repeated bindings.
 
 #include "mlx_common.h"
 #include "mlx_qwen4_precision.h"
@@ -1133,8 +1133,8 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
         Qwen4Tiled64LinearParams lp{M, 0u, N, K, 1u, 3u, 0u, 0u};
         enc.set_compute_pipeline_state(pipe);
         enc.set_input_array(x, 0);
-        enc.set_input_array_with_budget(plane0, 1, 0);
-        enc.set_input_array_with_budget(meta, 2, 0);
+        enc.set_input_array(zero_budget_alias(plane0), 1);
+        enc.set_input_array(zero_budget_alias(meta), 2);
         enc.set_input_array(*aux_ptr, 3);
         enc.set_output_array(out, 4);
         enc.set_bytes(lp, 5);
@@ -1157,8 +1157,8 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
         auto* pipe = get_pipe_require_threads(d, kk, tg_threads);
         enc.set_compute_pipeline_state(pipe);
         enc.set_input_array(x, 0);
-        enc.set_input_array_with_budget(plane0, 1, 0);
-        enc.set_input_array_with_budget(meta, 2, 0);
+        enc.set_input_array(zero_budget_alias(plane0), 1);
+        enc.set_input_array(zero_budget_alias(meta), 2);
         bind_aux(enc, aux_ptr, 3);
         enc.set_output_array(out, 4);
         enc.set_bytes(dummy_u32, 5);
@@ -1174,8 +1174,8 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
         auto* pipe = get_pipe_require_threads(d, col_kernel(is_m2, 0), 256u);
         enc.set_compute_pipeline_state(pipe);
         enc.set_input_array(x, 0);
-        enc.set_input_array_with_budget(plane0, 1, 0);
-        enc.set_input_array_with_budget(meta, 2, 0);
+        enc.set_input_array(zero_budget_alias(plane0), 1);
+        enc.set_input_array(zero_budget_alias(meta), 2);
         enc.set_bytes(dummy_u32, 3);
         enc.set_bytes(dummy_u32, 4);
         enc.set_output_array(partials, 5);
@@ -1252,8 +1252,8 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
             d, mat_nax_kernel(row_bucket, epilogue_), 256u);
         enc.set_compute_pipeline_state(pipe);
         enc.set_input_array(x, 0);
-        enc.set_input_array_with_budget(plane0, 1, 0);
-        enc.set_input_array_with_budget(meta, 2, 0);
+        enc.set_input_array(zero_budget_alias(plane0), 1);
+        enc.set_input_array(zero_budget_alias(meta), 2);
         bind_aux(enc, aux_ptr, 3);
         enc.set_output_array(out, 4);
         enc.set_bytes(dummy_u32, 5);
@@ -1269,8 +1269,8 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
             get_pipe_require_threads(d, mat_nax_kernel(row_bucket, 0), 256u);
         enc.set_compute_pipeline_state(pipe);
         enc.set_input_array(x, 0);
-        enc.set_input_array_with_budget(plane0, 1, 0);
-        enc.set_input_array_with_budget(meta, 2, 0);
+        enc.set_input_array(zero_budget_alias(plane0), 1);
+        enc.set_input_array(zero_budget_alias(meta), 2);
         enc.set_bytes(dummy_u32, 3);
         enc.set_bytes(dummy_u32, 4);
         enc.set_output_array(partials, 5);
@@ -1292,8 +1292,8 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
       Qwen4Tiled64LinearParams lp{M, 0u, N, K, 1u, 3u, 0u, 0u};
       enc.set_compute_pipeline_state(pipe);
       enc.set_input_array(x, 0);
-      enc.set_input_array_with_budget(plane0, 1, 0);
-      enc.set_input_array_with_budget(meta, 2, 0);
+      enc.set_input_array(zero_budget_alias(plane0), 1);
+      enc.set_input_array(zero_budget_alias(meta), 2);
       enc.set_input_array(*aux_ptr, 3);
       enc.set_output_array(out, 4);
       enc.set_bytes(lp, 5);
@@ -1309,8 +1309,8 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
       auto* pipe = get_pipe_require_threads(d, mat_simd_kernel(epilogue_), 256u);
       enc.set_compute_pipeline_state(pipe);
       enc.set_input_array(x, 0);
-      enc.set_input_array_with_budget(plane0, 1, 0);
-      enc.set_input_array_with_budget(meta, 2, 0);
+      enc.set_input_array(zero_budget_alias(plane0), 1);
+      enc.set_input_array(zero_budget_alias(meta), 2);
       bind_aux(enc, aux_ptr, 3);
       enc.set_output_array(out, 4);
       enc.set_bytes(dummy_u32, 5);
@@ -1325,8 +1325,8 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
       auto* pipe = get_pipe_require_threads(d, Tiled64Kernel::MatSimdBf16, 256u);
       enc.set_compute_pipeline_state(pipe);
       enc.set_input_array(x, 0);
-      enc.set_input_array_with_budget(plane0, 1, 0);
-      enc.set_input_array_with_budget(meta, 2, 0);
+      enc.set_input_array(zero_budget_alias(plane0), 1);
+      enc.set_input_array(zero_budget_alias(meta), 2);
       enc.set_bytes(dummy_u32, 3);
       enc.set_bytes(dummy_u32, 4);
       enc.set_output_array(partials, 5);
@@ -1445,7 +1445,7 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
     const uint32_t dummy_u32 = 0u;
     if (aux_ptr) {
       if (epilogue_ == 4 || epilogue_ == 5) {
-        enc.set_input_array_with_budget(*aux_ptr, slot, 0);
+        enc.set_input_array(zero_budget_alias(*aux_ptr), slot);
       } else {
         enc.set_input_array(*aux_ptr, slot);
       }
@@ -1509,8 +1509,8 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
     enc.set_compute_pipeline_state(g_pipe);
     enc.set_input_array(xq, 0);
     enc.set_input_array(x_sa, 1);
-    enc.set_input_array_with_budget(plane0, 2, 0);
-    enc.set_input_array_with_budget(meta, 3, 0);
+    enc.set_input_array(zero_budget_alias(plane0), 2);
+    enc.set_input_array(zero_budget_alias(meta), 3);
     enc.set_output_array(out, 4);
     bind_aux(enc, aux_ptr, 5);
     enc.set_bytes(lp, 6);
@@ -1608,17 +1608,17 @@ class Qwen4Tiled64Q8PrefillInt8Lora final : public UnaryPrimitive {
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(xq, 0);
     enc.set_input_array(x_sa, 1);
-    enc.set_input_array_with_budget(plane0, 2, 0);
-    enc.set_input_array_with_budget(meta, 3, 0);
+    enc.set_input_array(zero_budget_alias(plane0), 2);
+    enc.set_input_array(zero_budget_alias(meta), 3);
     enc.set_output_array(out, 4);
     if (bias_ptr) {
-      enc.set_input_array_with_budget(*bias_ptr, 5, 0);
+      enc.set_input_array(zero_budget_alias(*bias_ptr), 5);
     } else {
       enc.set_bytes(dummy_u32, 5);
     }
     enc.set_bytes(lp, 6);
     enc.set_input_array(lora_h, 7);
-    enc.set_input_array_with_budget(lora_up, 8, 0);
+    enc.set_input_array(zero_budget_alias(lora_up), 8);
     enc.dispatch_threadgroups(
         MTL::Size(32u, grid_y, 1u), MTL::Size(128u, 1u, 1u));
   }
@@ -1738,22 +1738,22 @@ class Qwen4Tiled64Q8PrefillInt8GeluI8Out final : public fast::Custom {
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(xq, 0);
     enc.set_input_array(x_sa, 1);
-    enc.set_input_array_with_budget(plane0, 2, 0);
-    enc.set_input_array_with_budget(meta, 3, 0);
+    enc.set_input_array(zero_budget_alias(plane0), 2);
+    enc.set_input_array(zero_budget_alias(meta), 3);
     if (emit_bf16_) {
       enc.set_output_array(outputs[0], 4);
     } else {
       enc.set_bytes(dummy_u32, 4);
     }
     if (bias_ptr) {
-      enc.set_input_array_with_budget(*bias_ptr, 5, 0);
+      enc.set_input_array(zero_budget_alias(*bias_ptr), 5);
     } else {
       enc.set_bytes(dummy_u32, 5);
     }
     enc.set_bytes(lp, 6);
     if (has_lora_) {
       enc.set_input_array(*lora_h_ptr, 7);
-      enc.set_input_array_with_budget(*lora_up_ptr, 8, 0);
+      enc.set_input_array(zero_budget_alias(*lora_up_ptr), 8);
     }
     const size_t xq_idx = emit_bf16_ ? 1u : 0u;
     enc.set_output_array(outputs[xq_idx], 9);
@@ -1862,8 +1862,8 @@ class Qwen4Tiled64Q8PrefillInt8SwigluI8Out final : public fast::Custom {
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(xq, 0);
     enc.set_input_array(x_sa, 1);
-    enc.set_input_array_with_budget(plane0, 2, 0);
-    enc.set_input_array_with_budget(meta, 3, 0);
+    enc.set_input_array(zero_budget_alias(plane0), 2);
+    enc.set_input_array(zero_budget_alias(meta), 3);
     if (emit_bf16_) {
       enc.set_output_array(outputs[0], 4);
     } else {

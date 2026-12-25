@@ -2,8 +2,14 @@
 #include <cstdlib>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
 #ifdef MLX_NODE_METAL_ENABLED
+#include "mlx/allocator.h"
 #include "mlx/backend/gpu/copy.h"
+#include "mlx/backend/metal/device.h"
+#include "mlx/backend/metal/jit/includes.h"
+#include "mlx/backend/metal/utils.h"
 #include "mlx/primitives.h"
 #include "metal/common/native_activations.h"
 #include "metal/common/quantized.h"
@@ -340,40 +346,152 @@ bool dense_decode_admits(const array &x, const array &w, const array &s,
          s.shape() == Shape{w.shape(0), k / 32} && b.shape() == s.shape();
 }
 
-std::vector<array> dense_decode_graph(const std::vector<array> &in) {
-  const auto &x = in[0], &w = in[1], &s = in[2], &b = in[3];
-  const int k = x.shape(-1), n = w.shape(0), rows = x.size() / k;
-  const int tile = rows == 1 ? 1 : 4;
-  const int row_tiles = (rows + tile - 1) / tile;
-  static auto kernel = mlx::core::fast::metal_kernel(
-      "qwen4_dense_decode",
-      {"x", "w", "scales", "biases", "normed", "sigmoid_table"}, {"out"},
-#include "metal/qwen4/dense_decode.metal.inc"
-      , qmv_header());
-  auto shape = x.shape();
-  shape.back() = n;
-  // Rows per simdgroup only schedule the work: every output keeps its lane
-  // partials and K order, so the bits do not depend on it. Fixed by TILE and N
-  // (never runtime rows), yielding at most two pipelines per (K, N).
-  const int rps = (tile == 1 || n >= 8192) ? 4 : 2;
-  return kernel({x, w, s, b, x, x}, {shape}, {mlx::core::bfloat16},
-                {32, 2 * ((n + 2 * rps - 1) / (2 * rps)), row_tiles},
-                {32, 2, 1},
-                {{"T", mlx::core::bfloat16},
-                 {"K", k},
-                 {"N", n},
-                 {"FAST", n % 8 == 0 && k % 512 == 0},
-                 {"RPS", rps},
-                 {"MIX", false},
-                 {"TILE", tile}},
-                std::nullopt, false, mlx::core::Device::gpu);
+inline array zero_budget_alias(const array &arr) {
+  array view(mlx::core::Shape{0}, arr.dtype(), nullptr, {});
+  view.copy_shared_buffer(arr, mlx::core::Strides{1}, arr.flags(),
+                          /*data_size=*/0, /*offset=*/0);
+  return view;
 }
+
+class Qwen4DenseDecode final : public mlx::core::UnaryPrimitive {
+public:
+  explicit Qwen4DenseDecode(mlx::core::Stream s) : UnaryPrimitive(s) {}
+
+  DEFINE_NAME(Qwen4DenseDecode)
+
+  bool is_equivalent(const mlx::core::Primitive &other) const override {
+    return typeid(*this) == typeid(other);
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override {
+    auto shape = inputs[0].shape();
+    shape.back() = inputs[1].shape(0);
+    return {std::move(shape)};
+  }
+
+  void eval_cpu(const std::vector<array> &, array &) override {
+    throw std::runtime_error("Qwen4DenseDecode requires GPU");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs, array &out) override {
+    auto &s = stream();
+    auto &d = mlx::core::metal::device(s.device);
+    auto &enc = mlx::core::metal::get_command_encoder(s);
+
+    // Normalize all inputs to row-contiguous strictly BEFORE binding pipeline.
+    std::vector<array> copies;
+    auto check_input = [&copies, &s](const array &in) -> const array {
+      if (in.flags().row_contiguous) {
+        return in;
+      }
+      copies.push_back(array(in.shape(), in.dtype(), nullptr, {}));
+      mlx::core::copy_gpu(in, copies.back(), mlx::core::CopyType::General, s);
+      return copies.back();
+    };
+    const array bx = check_input(inputs[0]);
+    const array bw = check_input(inputs[1]);
+    const array bs = check_input(inputs[2]);
+    const array bb = check_input(inputs[3]);
+
+    out.set_data(mlx::core::allocator::malloc(out.nbytes()));
+
+    const int k = bx.shape(-1);
+    const int n = bw.shape(0);
+    const int rows = static_cast<int>(bx.size() / static_cast<size_t>(k));
+    const int tile = (rows == 1) ? 1 : 4;
+    const int row_tiles = (rows + tile - 1) / tile;
+    // Rows per simdgroup only schedule the work: every output keeps its lane
+    // partials and K order, so the bits do not depend on it. Fixed by TILE and N
+    // (never runtime rows), yielding at most two pipelines per (K, N).
+    const int rps = (tile == 1 || n >= 8192) ? 4 : 2;
+    const bool fast = (n % 8 == 0 && k % 512 == 0);
+
+    const std::string kname = "qwen4_dense_decode_k" + std::to_string(k) +
+        "_n" + std::to_string(n) + "_f" + (fast ? "1" : "0") +
+        "_r" + std::to_string(rps) + "_t" + std::to_string(tile);
+
+    thread_local const void *cached_dev = nullptr;
+    thread_local std::unordered_map<std::string, MTL::ComputePipelineState *>
+        pipe_cache;
+    const void *cur_dev = static_cast<const void *>(d.mtl_device());
+    if (cached_dev != cur_dev) {
+      pipe_cache.clear();
+      cached_dev = cur_dev;
+    }
+    MTL::ComputePipelineState *pipe = nullptr;
+    if (auto it = pipe_cache.find(kname); it != pipe_cache.end()) {
+      pipe = it->second;
+    } else {
+      auto *lib = d.get_library(kname, [&] {
+        std::string src = mlx::core::metal::utils();
+        src += qmv_header();
+        src += "template <typename T, int K, int N, bool FAST, int RPS, int MIX, int TILE>\n"
+               "[[kernel]] void " + kname + "(\n"
+               "  const device bfloat16_t* x [[buffer(0)]],\n"
+               "  const constant int* x_shape [[buffer(1)]],\n"
+               "  const constant int& x_ndim [[buffer(2)]],\n"
+               "  const device uint32_t* w [[buffer(3)]],\n"
+               "  const device half* scales [[buffer(4)]],\n"
+               "  const device half* biases [[buffer(5)]],\n"
+               "  const device bfloat16_t* normed [[buffer(6)]],\n"
+               "  const device bfloat16_t* sigmoid_table [[buffer(7)]],\n"
+               "  device bfloat16_t* out [[buffer(8)]],\n"
+               "  uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],\n"
+               "  uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],\n"
+               "  uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]) {\n";
+        src +=
+#include "metal/qwen4/dense_decode.metal.inc"
+            ;
+        src += "\n}\n";
+        const std::string targs = "<bfloat16_t, " + std::to_string(k) + ", " +
+            std::to_string(n) + ", " + (fast ? "true" : "false") + ", " +
+            std::to_string(rps) + ", 0, " + std::to_string(tile) + ">";
+        src += "template [[host_name(\"" + kname + "\")]] [[kernel]] decltype(" +
+            kname + targs + ") " + kname + targs + ";\n";
+        return src;
+      });
+      pipe = d.get_kernel(kname, lib);
+      pipe_cache.emplace(kname, pipe);
+    }
+
+    auto bind_weight = [&](const array &bound, const array &raw, int slot) {
+      if (bound.buffer().ptr() == raw.buffer().ptr()) {
+        enc.set_input_array(zero_budget_alias(bound), slot);
+      } else {
+        enc.set_input_array(bound, slot);
+      }
+    };
+
+    const int x_ndim = bx.ndim();
+    enc.set_compute_pipeline_state(pipe);
+    enc.set_input_array(bx, 0);
+    enc.set_vector_bytes(bx.shape(), static_cast<size_t>(x_ndim), 1);
+    enc.set_bytes(x_ndim, 2);
+    bind_weight(bw, inputs[1], 3);
+    bind_weight(bs, inputs[2], 4);
+    bind_weight(bb, inputs[3], 5);
+    enc.set_input_array(zero_budget_alias(bx), 6);
+    enc.set_input_array(zero_budget_alias(bx), 7);
+    enc.set_output_array(out, 8);
+    enc.dispatch_threads(
+        MTL::Size(32, static_cast<size_t>(2 * ((n + 2 * rps - 1) / (2 * rps))),
+                  static_cast<size_t>(row_tiles)),
+        MTL::Size(32, 2, 1));
+    enc.add_temporaries(std::move(copies));
+  }
+};
 
 mlx_array *dense_decode_run(const array &x, const array &w, const array &s,
                             const array &b) {
-  static auto compiled = mlx::core::compile(dense_decode_graph);
-  auto result = compiled({x, w, s, b});
-  return reinterpret_cast<mlx_array *>(new array(std::move(result[0])));
+  auto shape = x.shape();
+  shape.back() = w.shape(0);
+  auto out = array(
+      std::move(shape),
+      mlx::core::bfloat16,
+      std::make_shared<Qwen4DenseDecode>(
+          mlx::core::default_stream(mlx::core::Device::gpu)),
+      {x, w, s, b});
+  return reinterpret_cast<mlx_array *>(new array(std::move(out)));
 }
 
 bool mixer_act_admits(const array &x, const array &w, const array &s,

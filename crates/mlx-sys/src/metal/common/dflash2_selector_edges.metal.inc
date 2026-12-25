@@ -10,25 +10,31 @@ R"(
   {
     constexpr uint K = 16, Rank = 256, Dims = Rank / 32;
     const uint position = threadgroup_position_in_grid.x;
+    const uint batch = threadgroup_position_in_grid.z;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint vocabulary = predecessor_shape[0];
     const float cap = softcap[0];
+    const ulong batch_seq = ulong(batch) * ulong(seq_length);
+    device const int* c = candidates + batch_seq * K;
+    device const float* u = unary + batch_seq * K;
+    device const bfloat* h = hidden + batch_seq * Rank;
+    device float* sc = scores + batch_seq * (K * K);
     const uint tasks = (position > 0 ? K : 1) * 2;
     for (uint task = sg; task < tasks; task += 8) {
       const uint previous = task / 2;
       const uint first = (task % 2) * 8;
       const uint predecessor_id = min(uint(position > 0
-          ? candidates[(position - 1) * K + previous] : anchor[0]), vocabulary - 1);
+          ? c[(position - 1) * K + previous] : anchor[batch]), vocabulary - 1);
       float context[Dims];
       float next[8][Dims];
       for (uint i = 0; i < Dims; ++i) {
         const uint dim = lane + i * 32;
         context[i] = float(predecessor[ulong(predecessor_id) * Rank + dim]) *
-                     float(hidden[ulong(position) * Rank + dim]);
+                     float(h[ulong(position) * Rank + dim]);
       }
       for (uint j = 0; j < 8; ++j) {
-        const uint id = min(uint(candidates[position * K + first + j]), vocabulary - 1);
+        const uint id = min(uint(c[position * K + first + j]), vocabulary - 1);
         for (uint i = 0; i < Dims; ++i)
           next[j][i] = float(successor[ulong(id) * Rank + lane + i * 32]);
       }
@@ -38,15 +44,15 @@ R"(
           score += context[i] * next[j][i];
         score = simd_sum(score);
         if (lane == 0) {
-          float combined = score + unary[position * K + first + j];
+          float combined = score + u[position * K + first + j];
           if (cap > 0.0f && isfinite(combined)) {
             combined = cap * precise::tanh(clamp(combined / cap, -20.0f, 20.0f));
           }
           if (position > 0) {
-            scores[(ulong(position) * K + previous) * K + first + j] = combined;
+            sc[(ulong(position) * K + previous) * K + first + j] = combined;
           } else {
             for (uint p = 0; p < K; ++p)
-              scores[p * K + first + j] = combined;
+              sc[p * K + first + j] = combined;
           }
         }
       }
