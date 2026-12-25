@@ -848,9 +848,9 @@ fn turn_record(
     let perf = result.performance.as_ref();
     let cycles = perf.and_then(|perf| perf.mtp_cycles);
     let c_ms_per_cycle = perf.zip(cycles).and_then(|(perf, cycles)| {
-        (cycles > 0 && perf.decode_tokens_per_second > 0.0).then(|| {
-            result.num_tokens as f64 / perf.decode_tokens_per_second * 1000.0 / cycles as f64
-        })
+        (cycles > 0 && perf.decode_tokens_per_second > 0.0).then_some(
+            result.num_tokens as f64 / perf.decode_tokens_per_second * 1000.0 / cycles as f64,
+        )
     });
     let prompt_tokens = trace.map_or(u64::from(result.prompt_tokens), |t| t.prompt_tokens);
     let hit_tokens = trace.map_or(u64::from(result.cached_tokens), |t| t.hit_tokens);

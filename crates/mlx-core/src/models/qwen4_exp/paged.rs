@@ -3105,7 +3105,7 @@ impl Inner {
         };
         let all_durable = |states: &[EntryId]| {
             states.iter().all(|&id| {
-                retiring_id == Some(id) || self.prefix_states.store.get(id).is_some_and(&is_durable)
+                retiring_id == Some(id) || self.prefix_states.store.get(id).is_some_and(is_durable)
             })
         };
 
