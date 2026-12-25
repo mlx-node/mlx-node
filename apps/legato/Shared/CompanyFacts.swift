@@ -1,0 +1,51 @@
+import Foundation
+import LegatoKit
+
+/// What a person needs to know about a company before it gets their text or gives them a key.
+extension Provider {
+  var keyPage: URL? {
+    switch self {
+    case .portato: nil
+    case .claude: URL(string: "https://platform.claude.com/settings/keys")
+    case .openAI: URL(string: "https://platform.openai.com/api-keys")
+    case .gemini: URL(string: "https://aistudio.google.com/apikey")
+    }
+  }
+
+  var policyPage: URL? {
+    switch self {
+    case .portato: nil
+    case .claude: URL(string: "https://privacy.claude.com")
+    case .openAI: URL(string: "https://openai.com/enterprise-privacy/")
+    case .gemini: URL(string: "https://ai.google.dev/gemini-api/terms")
+    }
+  }
+
+  /// What is wrong with a key that the person types or pastes. Nil: it can be one.
+  func hint(for key: String) -> String? {
+    if key.isEmpty { return nil }
+    if key.contains(where: \.isWhitespace) { return "A key has no space in it." }
+    if let owner = Provider.allCases.first(where: { $0 != self && $0.isOwner(of: key) }) {
+      return "This looks like a key of \(owner.name)."
+    }
+    switch self {
+    case .claude where !isStart("sk-ant-", of: key): return "A key of Claude starts with sk-ant-."
+    case .openAI where !isStart("sk-", of: key): return "A key of OpenAI starts with sk-."
+    default: return nil
+    }
+  }
+
+  func canBeKey(_ key: String) -> Bool { key.count >= 20 && hint(for: key) == nil }
+
+  private func isOwner(of key: String) -> Bool {
+    switch self {
+    case .portato: false
+    case .claude: key.hasPrefix("sk-ant-")
+    case .openAI: key.hasPrefix("sk-") && !key.hasPrefix("sk-ant-") && key.count > 7
+    case .gemini: key.hasPrefix("AIza")
+    }
+  }
+
+  /// Also for a key of which only the first letters are typed.
+  private func isStart(_ start: String, of key: String) -> Bool { key.hasPrefix(start) || start.hasPrefix(key) }
+}

@@ -1,0 +1,71 @@
+[
+  {
+    "id": "british",
+    "text": "The theater near the center was closed, so we canceled our plans.",
+    "english": "british",
+    "must": ["theatre", "centre", "cancelled"]
+  },
+  {
+    "id": "british-2",
+    "text": "She apologized and offered to pay for the jewelry.",
+    "english": "british",
+    "must": ["jewellery"]
+  },
+  {
+    "id": "british-clean",
+    "text": "We travelled to the harbour and watched the grey sky.",
+    "english": "british",
+    "clean": true
+  },
+  {
+    "id": "american",
+    "text": "The neighbours organised a small party with colourful lights.",
+    "english": "american",
+    "must": ["neighbors", "organized", "colorful"]
+  },
+  {
+    "id": "american-clean",
+    "text": "The neighbors organized a small party with colorful lights.",
+    "english": "american",
+    "clean": true
+  },
+  {
+    "id": "american-german",
+    "text": "Das Theater liegt im Center, gleich neben dem Bahnhof.",
+    "english": "american",
+    "clean": true
+  },
+  {
+    "id": "thorough",
+    "text": "The report, which Dana, who joined in May, and which was late because of the server that broke, wrote, is now with the client that asked for it on Monday.",
+    "level": "thorough",
+    "must": ["Dana", "May", "client"],
+    "mustNot": ["wrote, is"]
+  },
+  {
+    "id": "thorough-mistake",
+    "text": "He dont know where the keys is.",
+    "level": "thorough",
+    "must": ["doesn't know", "keys are"]
+  },
+  {
+    "id": "thorough-clean-2",
+    "text": "I'll be there at six. Save me a seat, please!",
+    "level": "thorough",
+    "clean": true
+  },
+  { "id": "thorough-zh-clean", "text": "会议改到周三上午十点，地点不变。", "level": "thorough", "clean": true },
+  {
+    "id": "rule-emoji",
+    "text": "Thanks a lot for the help! See you on Tuesday!",
+    "rules": "Never use exclamation marks.",
+    "mustNot": ["!"],
+    "must": ["Thanks a lot for the help", "See you on Tuesday"]
+  },
+  {
+    "id": "keep-lower",
+    "text": "I showed the demo of kitewise to my boss, and she like it.",
+    "keep": ["kitewise"],
+    "must": ["kitewise", "likes it|liked it"]
+  }
+]
