@@ -94,8 +94,8 @@ private final class FakeHost: PairingTransport {
 
   init() { vault = HostVault(defaults: MemoryDefaults(), secrets: secrets, systemName: "Phone") }
 
-  private func flow(_ host: FakeHost) -> PairingFlow {
-    PairingFlow(vault: vault, transport: host, clock: ManualClock())
+  private func flow(_ host: FakeHost, scope: RemoteScope = .control, kind: String = "mobile") -> PairingFlow {
+    PairingFlow(vault: vault, scope: scope, deviceKind: kind, transport: host, clock: ManualClock())
   }
 
   private func reach(
@@ -273,15 +273,82 @@ private final class FakeHost: PairingTransport {
     }
   }
 
-  @Test func pairingCode() async throws {
-    func code(scope: String) -> String {
-      let payload: JSON = [
-        "version": 1, "hostId": .string(Vectors.hostId), "hostName": "Mac", "addresses": ["10.0.0.2", "10.0.0.3"],
-        "port": 18443, "certFingerprint256": .string(Vectors.fingerprint), "shortCode": .string(Vectors.shortCode),
-        "pin": "042137", "scope": .string(scope), "expiresAt": 4_102_444_800_000,
-      ]
-      return PairingCode.prefix + payload.encodedData().base64url
+  private func code(scope: String) -> String {
+    let payload: JSON = [
+      "version": 1, "hostId": .string(Vectors.hostId), "hostName": "Mac", "addresses": ["10.0.0.2", "10.0.0.3"],
+      "port": 18443, "certFingerprint256": .string(Vectors.fingerprint), "shortCode": .string(Vectors.shortCode),
+      "pin": "042137", "scope": .string(scope), "expiresAt": 4_102_444_800_000,
+    ]
+    return PairingCode.prefix + payload.encodedData().base64url
+  }
+
+  /// The last one is an app on a Mac. "mobile" would let a host that shares its engine only offer it Full control.
+  @Test func anAppForTheEngineAsksForNothingElse() async throws {
+    let cases: [(JSON, String)] = [
+      (["inference"], "mobile"), (["inference", "control"], "mobile"), (["inference", "control"], "mac"),
+    ]
+    for (shared, kind) in cases {
+      let host = FakeHost {
+        $0.info = FakeHost.info(scopes: shared)
+        $0.polls = [approved]
+        $0.pair = [FakeHost.paired(["scope": "inference"])]
+      }
+      let flow = flow(host, scope: .inference, kind: kind)
+      flow.request(address: "10.0.0.2", port: 18443)
+      try await reachCodes(flow, nil)
+      flow.submit(verificationCode: Vectors.shortCode, pin: "042137")
+      try await reach(flow, "paired") { if case .paired = $0 { true } else { false } }
+      let sent = host.sent("POST", "/remote/pair")
+      #expect(sent.map(\.json.scope) == ["inference", "inference"])
+      #expect(sent.map(\.json.deviceKind) == [.string(kind), .string(kind)])
     }
+  }
+
+  @Test func theKindFollowsTheSystem() {
+    #if os(macOS)
+      #expect(PairingFlow.kindOfThisDevice == "mac")
+    #else
+      #expect(PairingFlow.kindOfThisDevice == "mobile")
+    #endif
+  }
+
+  @Test func anOpenPinIsEnoughForTheEngine() async throws {
+    let host = FakeHost {
+      $0.info = FakeHost.info(open: true, scopes: ["inference"])
+      $0.pair = [FakeHost.paired(["scope": "inference"])]
+    }
+    let flow = flow(host, scope: .inference)
+    flow.request(address: "10.0.0.2", port: 18443)
+    try await reachCodes(flow, nil)
+    #expect(host.sent("POST", "/").isEmpty)
+    flow.submit(verificationCode: Vectors.shortCode, pin: "042137")
+    try await reach(flow, "paired") { if case .paired = $0 { true } else { false } }
+  }
+
+  @Test func theEngineIsNeverPairedWithMoreThanItAskedFor() async throws {
+    for change: [String: JSON] in [["scope": "control"], ["scope": "inference", "certBindingSignature": "AAAA"]] {
+      let host = FakeHost {
+        $0.info = FakeHost.info(open: true)
+        $0.pair = [FakeHost.paired(change)]
+      }
+      let flow = flow(host, scope: .inference)
+      flow.request(address: "10.0.0.2", port: 18443)
+      try await reachCodes(flow, nil)
+      flow.submit(verificationCode: Vectors.shortCode, pin: "042137")
+      try await reach(flow, "failed") { if case .failed = $0 { true } else { false } }
+      #expect(vault.hosts.isEmpty && secrets.read(Vectors.hostId) == nil)
+    }
+  }
+
+  @Test(arguments: ["inference", "control"]) func anyPairingCodeGivesTheEngine(scope: String) async throws {
+    let host = FakeHost { $0.pair = [FakeHost.paired(["scope": "inference"])] }
+    let flow = flow(host, scope: .inference)
+    flow.pair(code: code(scope: scope))
+    try await reach(flow, "paired") { if case .paired = $0 { true } else { false } }
+    #expect(host.sent("POST", "/remote/pair").map(\.json.scope) == ["inference"])
+  }
+
+  @Test func pairingCode() async throws {
     let host = FakeHost { $0.pair = [FakeHost.paired()] }
     let flow = flow(host)
     flow.pair(code: code(scope: "inference"))

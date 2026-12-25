@@ -67,6 +67,37 @@ import Testing
     #expect(throws: HTTPError.cut) { try parse("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab", closes: true) }
   }
 
+  @Test(arguments: [1, 4, .max]) func aStreamGivesItsBodyAsItComes(size: Int) throws {
+    let text =
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nKeep-Alive: timeout=5\r\n\r\n6\r\nfirst \r\n6\r\nsecond\r\n0\r\n\r\n"
+    var reader = HTTPReader()
+    var events: [HTTPReader.Event] = []
+    var rest = Data(text.utf8)
+    while !rest.isEmpty {
+      let piece = Data(rest.prefix(min(size, rest.count)))
+      events += try reader.feed(piece)
+      rest = Data(rest.dropFirst(piece.count))
+    }
+    #expect(
+      events.first == .head(status: 200, headers: ["transfer-encoding": "chunked", "keep-alive": "timeout=5"]))
+    #expect(events.last == .end(keepsAlive: true))
+    let body = events.reduce(into: Data()) { if case .body(let data) = $1 { $0.append(data) } }
+    #expect(String(decoding: body, as: UTF8.self) == "first second")
+    #expect(try reader.feed(Data("more".utf8)).isEmpty)
+  }
+
+  @Test func aLongStreamOfSmallChunksIsNoLongHead() throws {
+    var reader = HTTPReader()
+    _ = try reader.feed(Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".utf8))
+    var bytes = 0
+    for _ in 0..<(HTTPReader.maxHead / 3) {
+      for piece in ["2\r", "\nab\r\n"] {
+        for case .body(let data) in try reader.feed(Data(piece.utf8)) { bytes += data.count }
+      }
+    }
+    #expect(bytes == HTTPReader.maxHead / 3 * 2)
+  }
+
   @Test func request() {
     let request = HTTPRequest.json("POST", "/remote/pair", headers: [("x-a", "b")], body: ["pin": true])
     #expect(

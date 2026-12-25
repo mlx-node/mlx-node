@@ -1,7 +1,7 @@
 import Foundation
 
 public enum RemoteScope: String, Sendable, Codable {
-  /// The models only. A host calls it "Engine only". This app never pairs with it.
+  /// The models only. A host calls it "Engine only". The Portato app never pairs with it.
   case inference
   /// Chat, Work and the engine. A host calls it "Full control".
   case control

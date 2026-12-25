@@ -74,7 +74,10 @@ export interface IncomingPairRequest {
   /** When a pending request expires; once approved, when its PIN expires. */
   expiresAt: number;
   status: PairRequestStatus;
-  /** The only access that is of use to the device: a phone runs no agent, so it asks for `control`. */
+  /**
+   * The only access that is of use to the device: the Portato app of a phone runs no agent, so it asks for `control`,
+   * and an app that only needs a model (Legato) asks for `inference`.
+   */
   requestedScope?: RemoteScope;
   /** A phone or a tablet. It gets `control` also while this host shares its engine only. */
   mobile?: boolean;

@@ -14,9 +14,13 @@ protocol SecretStore: Sendable {
   func write(_ secrets: HostSecrets, for hostId: String) -> Bool
   func remove(_ hostId: String)
   func removeAll()
+  /// The device was not unlocked since its restart. It has items that nobody can read yet.
+  var isLocked: Bool { get }
 }
 
 extension SecretStore {
+  var isLocked: Bool { false }
+
   /// No host has this id: a host id is 32 hex digits.
   private var ownId: String { "device-id" }
 
@@ -26,13 +30,20 @@ extension SecretStore {
 }
 
 /// Generic passwords that stay on this device.
+///
+/// On a Mac they are in the login keychain. The other one takes items only from an app with a provisioning profile, and
+/// without one it refuses each write.
 struct KeychainStore: SecretStore {
-  private static let service = "si.portato.paired-host"
+  static let standardService = "si.portato.paired-host"
+  /// All apps of a Mac share the login keychain, so there each app needs a name of its own: ``removeAll()`` removes
+  /// everything with this name.
+  var service = Self.standardService
 
   private func query(_ hostId: String? = nil) -> [CFString: Any] {
-    var query: [CFString: Any] = [
-      kSecClass: kSecClassGenericPassword, kSecAttrService: Self.service, kSecUseDataProtectionKeychain: true,
-    ]
+    var query: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: service]
+    #if !os(macOS)
+      query[kSecUseDataProtectionKeychain] = true
+    #endif
     if let hostId { query[kSecAttrAccount] = hostId }
     return query
   }
@@ -47,11 +58,20 @@ struct KeychainStore: SecretStore {
     return try? JSONDecoder().decode(HostSecrets.self, from: data)
   }
 
+  #if !os(macOS)
+    var isLocked: Bool {
+      var query = query()
+      query[kSecReturnData] = true
+      return SecItemCopyMatching(query as CFDictionary, nil) == errSecInteractionNotAllowed
+    }
+  #endif
+
   func write(_ secrets: HostSecrets, for hostId: String) -> Bool {
     guard let data = try? JSONEncoder().encode(secrets) else { return false }
-    let values: [CFString: Any] = [
-      kSecValueData: data, kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-    ]
+    var values: [CFString: Any] = [kSecValueData: data]
+    #if !os(macOS)
+      values[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+    #endif
     let status = SecItemUpdate(query(hostId) as CFDictionary, values as CFDictionary)
     guard status == errSecItemNotFound else { return status == errSecSuccess }
     var item = query(hostId).merging(values) { $1 }
@@ -60,7 +80,15 @@ struct KeychainStore: SecretStore {
   }
 
   func remove(_ hostId: String) { SecItemDelete(query(hostId) as CFDictionary) }
-  func removeAll() { SecItemDelete(query() as CFDictionary) }
+
+  func removeAll() {
+    var query = query()
+    #if os(macOS)
+      // Without it, the login keychain removes only the first one. iOS refuses the field.
+      query[kSecMatchLimit] = kSecMatchLimitAll
+    #endif
+    SecItemDelete(query as CFDictionary)
+  }
 }
 
 final class MemorySecretStore: SecretStore {

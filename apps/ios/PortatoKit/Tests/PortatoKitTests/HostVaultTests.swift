@@ -71,6 +71,57 @@ import Testing
     #expect(updated.deviceId == before.deviceId && older.deviceId == before.deviceId)
   }
 
+  @Test func aReadOnlyVaultWritesNothing() {
+    let app = vault()
+    #expect(app.save(host(), secrets: HostSecrets(token: "t", relay: route)))
+    let before = defaults.all.keys.sorted()
+    let reader = HostVault(defaults: defaults, secrets: secrets, systemName: "iPhone (App)", isReadOnly: true)
+    #expect(reader.hosts.map(\.id) == ["h1"] && reader.deviceId == app.deviceId && reader.hasToken(for: "h1"))
+    #expect(!reader.save(host("h2"), secrets: HostSecrets(token: "t2", relay: nil)))
+    reader.learned(.reached(addresses: ["10.0.0.9"], port: 9443), about: "h1")
+    reader.learned(ping(.none, name: "Desk"), about: "h1")
+    #expect(reader.hosts[0].addresses == ["10.0.0.9"] && reader.hosts[0].name == "Desk")
+    reader.ownName = "Other"
+    reader.forget("h1")
+    #expect(secrets.read("h1") == HostSecrets(token: "t", relay: route) && !reader.hasToken(for: "h2"))
+    #expect(vault().hosts == [host()] && vault().ownName.isEmpty && defaults.all.keys.sorted() == before)
+  }
+
+  @Test func aKeyboardWithoutAccessClearsNoSecret() {
+    let app = vault()
+    #expect(app.save(host(), secrets: HostSecrets(token: "t", relay: nil)))
+    let blocked = MemoryDefaults()
+    let keyboard = HostVault(defaults: blocked, secrets: secrets, isReadOnly: true)
+    #expect(keyboard.hosts.isEmpty && blocked.all.isEmpty)
+    #expect(secrets.read("h1")?.token == "t" && secrets.deviceId == app.deviceId)
+  }
+
+  /// iOS starts an app before the first unlock after a restart, and the defaults read as empty.
+  @Test func aLockedDeviceIsNoNewInstall() {
+    let app = vault()
+    #expect(app.save(host(), secrets: HostSecrets(token: "t", relay: nil)))
+    let unread = MemoryDefaults()
+    let early = HostVault(defaults: unread, secrets: LockedStore(secrets: secrets))
+    #expect(!early.isNewInstall && early.hosts.isEmpty && unread.all.isEmpty)
+    #expect(secrets.read("h1")?.token == "t" && vault().deviceId == app.deviceId)
+  }
+
+  @Test func onlyTheAppKnowsANewInstall() {
+    #expect(!HostVault(defaults: MemoryDefaults(), secrets: secrets, isReadOnly: true).isNewInstall)
+    #expect(vault().isNewInstall)
+    #expect(!vault().isNewInstall)
+  }
+
+  @Test func anExtensionReadsWhatTheAppChanged() {
+    let app = vault()
+    let reader = HostVault(defaults: defaults, secrets: secrets, isReadOnly: true)
+    #expect(app.save(host(), secrets: HostSecrets(token: "t", relay: nil)))
+    app.ownName = "Zoë's iPhone"
+    #expect(reader.hosts.isEmpty)
+    reader.reload()
+    #expect(reader.hosts == app.hosts && reader.deviceName == "Zoë's iPhone")
+  }
+
   @Test func theNameOfThisDevice() async {
     let vault = HostVault(defaults: defaults, secrets: secrets, systemName: "iPhone")
     #expect(vault.deviceName == "iPhone")
@@ -98,4 +149,36 @@ import Testing
     vault.learned(ping(.route(route)), about: "gone")
     #expect(vault.hosts.count == 1 && secrets.read("gone") == nil)
   }
+
+  /// The login keychain of a Mac, with a name that nothing else has. It can ask the person for a password, so it runs
+  /// only on demand: `PORTATO_KEYCHAIN_TEST=1 swift test --filter theKeychainKeepsSecrets`.
+  @Test(.enabled(if: ProcessInfo.processInfo.environment["PORTATO_KEYCHAIN_TEST"] != nil))
+  func theKeychainKeepsSecrets() {
+    let store = KeychainStore(service: "ai.mlxnode.test.\(UUID().uuidString)")
+    let other = KeychainStore(service: "ai.mlxnode.test.\(UUID().uuidString)")
+    defer {
+      store.removeAll()
+      other.removeAll()
+    }
+    #expect(store.read("h1") == nil)
+    #expect(store.write(HostSecrets(token: "one", relay: nil), for: "h1"))
+    #expect(store.write(HostSecrets(token: "two", relay: route), for: "h1"))
+    #expect(store.write(HostSecrets(token: "three", relay: nil), for: "h2"))
+    #expect(other.write(HostSecrets(token: "four", relay: nil), for: "h1"))
+    #expect(store.read("h1") == HostSecrets(token: "two", relay: route) && store.read("h2")?.token == "three")
+    store.removeAll()
+    #expect(store.read("h1") == nil && store.read("h2") == nil && other.read("h1")?.token == "four")
+    other.remove("h1")
+    #expect(other.read("h1") == nil)
+  }
+}
+
+/// The Keychain before the first unlock: nothing can be read or changed, and items can still be removed.
+private struct LockedStore: SecretStore {
+  var secrets: MemorySecretStore
+  var isLocked: Bool { true }
+  func read(_ hostId: String) -> HostSecrets? { nil }
+  func write(_ value: HostSecrets, for hostId: String) -> Bool { false }
+  func remove(_ hostId: String) { secrets.remove(hostId) }
+  func removeAll() { secrets.removeAll() }
 }

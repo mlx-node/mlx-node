@@ -11,8 +11,10 @@ import {
   isPrivateWindowsSddl,
   publishDesktopEndpoint,
   readDesktopEndpoint,
+  remoteField,
   resetWindowsAclWorkerForTest,
   setWindowsAclTimeoutForTest,
+  startModelField,
   WINDOWS_ACL_INSPECT_SCRIPTS,
   type DesktopEndpoint,
 } from '../../../packages/server/src/host/desktop-endpoint.js';
@@ -139,6 +141,47 @@ it('reads a model with valid reasoningEfforts and refuses malformed entries', as
     await writeRaw(path, JSON.stringify({ ...endpoint, models: [{ ...model, reasoningEfforts: bad }] }));
     expect(await readDesktopEndpoint(path)).toBeNull();
   }
+});
+
+it('carries the other device and the start model, and refuses a wrong one', async () => {
+  const path = await location();
+  const whole = { ...endpoint, ...remoteField(' Studio Mac '), startModel: 'local' };
+  expect(whole.remote).toEqual({ name: 'Studio Mac' });
+  expect(remoteField(' ')).toEqual({});
+  await publishDesktopEndpoint(whole, path);
+  expect(await readDesktopEndpoint(path)).toEqual(whole);
+  // What a newer Portato adds must not take the engine away from a reader of today.
+  await writeRaw(path, JSON.stringify({ ...whole, later: { a: 1 } }));
+  expect(await readDesktopEndpoint(path)).toMatchObject(whole);
+  for (const bad of [
+    { remote: 'Studio' },
+    { remote: null },
+    { remote: {} },
+    { remote: { name: '' } },
+    { startModel: 1 },
+  ]) {
+    await writeRaw(path, JSON.stringify({ ...endpoint, ...bad }));
+    expect(await readDesktopEndpoint(path)).toBeNull();
+  }
+});
+
+it('names the start model only when the engine has it for chats', async () => {
+  const path = join(dirname(dirname(await location())), 'last-model.json');
+  const models = [...endpoint.models, { ...endpoint.models[0]!, name: 'judge', kind: 'decision' as const }];
+  expect(await startModelField(models, path)).toEqual({});
+  const cases: [unknown, object][] = [
+    [{ version: 1, modelId: 'local' }, { startModel: 'local' }],
+    [{ version: 1, modelId: 'judge' }, {}],
+    [{ version: 1, modelId: 'gone' }, {}],
+    [{ version: 2, modelId: 'local' }, {}],
+    [null, {}],
+  ];
+  for (const [saved, wanted] of cases) {
+    await writeRaw(path, JSON.stringify(saved));
+    expect(await startModelField(models, path)).toEqual(wanted);
+  }
+  await writeRaw(path, '{not json');
+  expect(await startModelField(models, path)).toEqual({});
 });
 
 it.skipIf(windows)('reads null when group or other may read the file', async () => {

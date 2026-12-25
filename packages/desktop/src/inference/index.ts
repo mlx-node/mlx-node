@@ -21,7 +21,7 @@
 import { writeSync } from 'node:fs';
 
 import { createInferenceHost } from '@mlx-node/server/host';
-import { publishDesktopEndpoint } from '@mlx-node/server/host/desktop-endpoint';
+import { publishDesktopEndpoint, startModelField } from '@mlx-node/server/host/desktop-endpoint';
 
 import {
   endpointModels,
@@ -64,14 +64,17 @@ void runSidecar({
     return createInferenceHost(options);
   },
   authToken: hostOptions.authToken,
-  publishEndpoint: (url, models) =>
-    publishDesktopEndpoint({
+  publishEndpoint: async (url, hostModels) => {
+    const models = endpointModels(hostModels);
+    return publishDesktopEndpoint({
       version: 1,
       pid: process.pid,
       url,
-      models: endpointModels(models),
+      models,
       token: hostOptions.authToken,
-    }),
+      ...(await startModelField(models)),
+    });
+  },
   onStopSignal: (handler) => {
     // SIGTERM is what `utilityProcess.kill()` sends and the only stop signal
     // production ever produces. SIGINT is here for the hand-run reproduction
