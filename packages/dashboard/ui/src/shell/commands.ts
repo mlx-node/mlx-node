@@ -39,6 +39,8 @@ import { formatBytes, formatRelativeTime } from '../lib/format';
 import { familiesOf } from '../lib/images/families';
 import { IMAGES } from '../lib/images/strings';
 import type { ImageRecord } from '../lib/images/types';
+import { IMESSAGE } from '../lib/imessage-strings';
+import { IMESSAGE_SETTINGS_PATH } from '../lib/imessage-view';
 import { INTEGRATIONS } from '../lib/integrations-strings';
 import { LICENSES } from '../lib/licenses-strings';
 import { parseModelDisplay } from '../lib/model-display';
@@ -215,6 +217,15 @@ export function globalCommands(deps: GlobalCommandDeps): AppCommand[] {
     keywords: [...INTEGRATIONS.goTo.keywords],
     icon: glyph(Blocks),
     run: () => deps.navigate('/settings?section=integrations'),
+  });
+  goTo.push({
+    id: 'imessage:settings',
+    label: IMESSAGE.settings,
+    description: IMESSAGE.settingsNote,
+    group: 'Go to',
+    keywords: ['imessage', 'messages', 'sms', 'text', 'permissions', 'remote control', 'integrations'],
+    icon: glyph(MessageCircle),
+    run: () => deps.navigate(IMESSAGE_SETTINGS_PATH),
   });
   goTo.push({
     id: 'go:remote-settings',

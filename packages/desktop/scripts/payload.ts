@@ -214,14 +214,60 @@ export function pluginHelperBundle(appName: string): string {
   return `${appName} Helper (Plugin).app`;
 }
 
+function isOuterAppOrMainExecutable(segments: readonly string[], appName: string): boolean {
+  const appBundle = `${appName}.app`;
+  const last = segments.length - 1;
+  let appBundleIndex = -1;
+
+  if (segments[last] === appBundle) {
+    appBundleIndex = last;
+  } else if (
+    segments.length >= 4 &&
+    segments[last - 3] === appBundle &&
+    segments[last - 2] === 'Contents' &&
+    segments[last - 1] === 'MacOS' &&
+    segments[last] === appName
+  ) {
+    appBundleIndex = last - 3;
+  }
+
+  if (appBundleIndex === -1) return false;
+
+  // Reject anything nested inside `/Contents/Frameworks/` or inside an outer
+  // `.app/Contents/...` hierarchy so nested helpers or vendored bundles never
+  // inherit the outer app's privacy entitlements.
+  for (let i = 0; i + 1 < appBundleIndex; i++) {
+    if (segments[i] === 'Contents' && segments[i + 1] === 'Frameworks') return false;
+    if (segments[i].endsWith('.app') && segments[i + 1] === 'Contents') return false;
+  }
+  return true;
+}
+
 /**
- * The entitlements a signed path gets: the plugin helper bundle and every file inside it get `plugin`
- * (`build/entitlements.plugin.mac.plist`, which adds `disable-library-validation` so the 1Password helper can load the
- * 1Password app's library); every other path gets `main`. Matched by whole path segment, so a file merely named like
- * the bundle does not count.
+ * The entitlements a signed path gets:
+ * - the plugin helper bundle and every file inside it get `plugin` (`build/entitlements.plugin.mac.plist`, which adds
+ *   `disable-library-validation` so the 1Password helper can load the 1Password app's library);
+ * - the responsible outer `<appName>.app` bundle and its main executable `<appName>.app/Contents/MacOS/<appName>`
+ *   (and nothing nested inside `Contents/Frameworks/` or another `.app/Contents/`) get `app`
+ *   (`build/entitlements.app.mac.plist`, which adds Apple Events and Contacts privacy entitlements);
+ * - every other helper, framework, binary, and native `.node` addon gets minimal `main`
+ *   (`build/entitlements.mac.plist`, `allow-jit` only).
+ *
+ * Matched by whole path segments, so a file merely named like a bundle does not count.
  */
-export function entitlementsFor(file: string, appName: string, plists: { main: string; plugin: string }): string {
-  return file.split('/').includes(pluginHelperBundle(appName)) ? plists.plugin : plists.main;
+export function entitlementsFor(
+  file: string,
+  appName: string,
+  plists: { main: string; app: string; plugin: string },
+): string {
+  let normalized = file;
+  while (normalized.length > 1 && normalized.endsWith('/')) {
+    normalized = normalized.slice(0, -1);
+  }
+  const segments = normalized.split('/');
+  if (segments.includes(pluginHelperBundle(appName))) return plists.plugin;
+  if (isOuterAppOrMainExecutable(segments, appName)) return plists.app;
+  return plists.main;
 }
 
 /** Bundle entries, kept packages and the macOS native addons inside a staged macOS app. */

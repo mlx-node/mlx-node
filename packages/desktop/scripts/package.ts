@@ -287,6 +287,20 @@ run('plutil', [
 ]);
 run('plutil', [
   '-replace',
+  'NSAppleEventsUsageDescription',
+  '-string',
+  `${APP_NAME} sends Apple Events to Messages to send iMessage replies you confirm on this Mac.`,
+  join(appPath, 'Contents', 'Info.plist'),
+]);
+run('plutil', [
+  '-replace',
+  'NSContactsUsageDescription',
+  '-string',
+  `${APP_NAME} reads your Contacts locally on this Mac to show names instead of phone numbers in iMessage conversations.`,
+  join(appPath, 'Contents', 'Info.plist'),
+]);
+run('plutil', [
+  '-replace',
   'NSBonjourServices',
   '-xml',
   '<array><string>_portato._tcp</string></array>',
@@ -295,9 +309,14 @@ run('plutil', [
 
 if (sign) {
   const identity = process.env.SIGN_IDENTITY ?? findIdentity();
-  // The plugin helper alone may load a library another team signed: the 1Password app's, for the 1Password helper.
+  // The outer app bundle and its main executable carry the privacy entitlements
+  // (Apple Events + Contacts). The plugin helper alone may load a library
+  // another team signed: the 1Password app's, for the 1Password helper. Every
+  // other nested helper, framework, binary, and native addon gets the minimal
+  // allow-jit plist.
   const plists = {
     main: join(APP_DIR, 'build', 'entitlements.mac.plist'),
+    app: join(APP_DIR, 'build', 'entitlements.app.mac.plist'),
     plugin: join(APP_DIR, 'build', 'entitlements.plugin.mac.plist'),
   };
   const entitlements = (file: string): string => entitlementsFor(file, APP_NAME, plists);
@@ -345,7 +364,7 @@ if (sign) {
   for (const bundle of bundles.sort(byDepth)) {
     run('codesign', codesignArgs({ file: bundle, identity, entitlements: entitlements(bundle) }));
   }
-  run('codesign', codesignArgs({ file: appPath, identity, entitlements: plists.main }));
+  run('codesign', codesignArgs({ file: appPath, identity, entitlements: entitlements(appPath) }));
 
   console.log(`signed ${machO.length} Mach-O + ${bundles.length + 1} bundles.`);
 } else {

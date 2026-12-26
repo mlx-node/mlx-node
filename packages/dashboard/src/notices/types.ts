@@ -20,6 +20,7 @@ export type NoticeKind =
   | 'stuck'
   | 'done'
   | 'mail'
+  | 'imessage'
   | 'goal'
   | 'failed'
   | 'picture'

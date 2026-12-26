@@ -22,6 +22,7 @@ import { Button } from '../../components/arc/button/button';
 import { fill } from '../../lib/chat-strings';
 import type { WebInteraction } from '../../lib/chat-types';
 import { GMAIL } from '../../lib/gmail-strings';
+import { IMESSAGE } from '../../lib/imessage-strings';
 import { providerName } from '../../lib/web-tools';
 import styles from './web-ask.module.css';
 import { CARD_ARM_MS, Exact, Meta } from './work/permission';
@@ -30,6 +31,20 @@ import { CARD_ARM_MS, Exact, Meta } from './work/permission';
 export type WebAnswer = { web: 'allow' | 'always' | 'deny' };
 
 const W = GMAIL.webAsk;
+
+function webAskSourceCopy(readSources: WebInteraction['readSources']): {
+  reasonSearch: string;
+  reasonFetch: string;
+  alwaysMenu: string;
+  alwaysText: string;
+} {
+  if (readSources === undefined || readSources.length === 0) return W;
+  const hasGmail = readSources.includes('gmail');
+  const hasIMessage = readSources.includes('imessage');
+  if (hasGmail && hasIMessage) return IMESSAGE.webAsk.both;
+  if (hasIMessage) return IMESSAGE.webAsk.imessageOnly;
+  return W;
+}
 
 /**
  * A press that allows counts only from a trusted user event, once `shown` has been on screen for {@link CARD_ARM_MS}.
@@ -77,8 +92,10 @@ export function WebAskCard(props: {
     interaction.host,
     interaction.main,
     interaction.other,
+    interaction.readSources ?? null,
   ]);
   const armed = useArmedFor(`${shown}\n${step}`);
+  const sourceCopy = webAskSourceCopy(interaction.readSources);
 
   useEffect(() => {
     const area = props.composerRef.current;
@@ -159,7 +176,7 @@ export function WebAskCard(props: {
           menuLabel={W.more}
           onClick={(event) => send('allow', event)}
         >
-          <MenuItem label={W.alwaysMenu} onSelect={() => setStep('always')} />
+          <MenuItem label={sourceCopy.alwaysMenu} onSelect={() => setStep('always')} />
         </SplitButton>
       </>
     );
@@ -173,7 +190,7 @@ export function WebAskCard(props: {
       describedBy={step === 'ask' ? [mainId] : undefined}
       reason={{
         icon: <MailWarning size={12} strokeWidth={1.75} className={styles.warn} />,
-        text: search ? W.reasonSearch : W.reasonFetch,
+        text: search ? sourceCopy.reasonSearch : sourceCopy.reasonFetch,
       }}
       busy={pressed !== null}
       onKeyDown={
@@ -199,7 +216,7 @@ export function WebAskCard(props: {
         >
           {step === 'always' ? (
             <p className={styles.always} data-web-always="">
-              {W.alwaysText}
+              {sourceCopy.alwaysText}
             </p>
           ) : (
             <>

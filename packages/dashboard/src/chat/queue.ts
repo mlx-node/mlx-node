@@ -123,6 +123,13 @@ export class ConversationQueue {
     return this.rows.find((r) => r.id === id);
   }
 
+  /** The row id currently starting (for `turnId` if provided), or null. */
+  startingRowId(turnId?: string): string | null {
+    if (this.starting === null) return null;
+    if (turnId !== undefined && this.starting.turnId !== turnId) return null;
+    return this.starting.id;
+  }
+
   /** The row's turn was started: it waits out of the list for {@link sent} or {@link notSent} of that turn. */
   sending(id: string, turnId: string): void {
     if (this.row(id) !== undefined) this.starting = { id, turnId };

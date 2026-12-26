@@ -592,6 +592,8 @@ runtime = createDashboardRuntime({
   revealControl: (path) => post({ type: 'mlx-reveal', path }),
   // Gmail's sign-in: MAIN's broker checks that the page is Google's before the browser opens it.
   gmailControl: (message) => post({ type: 'mlx-gmail', ...message }),
+  // iMessage's setup: MAIN's broker checks that the URL is one of the three macOS privacy panes before opening it.
+  imessageControl: (message) => post({ type: 'mlx-imessage', ...message }),
   // Remote Access actions; MAIN's broker forwards to RemoteManager and replies on the parent port.
   remoteControl: (request) => sendRemoteCall(request),
   // Chat and Work drive agent tabs in Peek; MAIN checks every op before it touches a page.

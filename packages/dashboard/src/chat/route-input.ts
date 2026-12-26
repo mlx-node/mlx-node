@@ -63,6 +63,17 @@ import type {
   GmailSendInput,
   GmailSwitchesInput,
 } from './gmail-account/types.js';
+import { IMESSAGE_TRIGGER_MAX } from './imessage-account/settings.js';
+import {
+  IMESSAGE_ALLOWED_HANDLES_MAX,
+  IMESSAGE_DEBOUNCE_MAX_MS,
+  IMESSAGE_DEBOUNCE_MIN_MS,
+  type IMessagePermissionOpenInput,
+  type IMessagePermissionPromptInput,
+  type IMessageRemoteControlInput,
+  type IMessageSendInput,
+  type IMessageSwitchesInput,
+} from './imessage-account/types.js';
 import { safeId } from './permission-log.js';
 import { isProviderId, isSearchProviderId } from './providers/settings.js';
 import type { ProviderId, ProviderSelectionInput } from './providers/types.js';
@@ -1115,4 +1126,269 @@ export function gmailDraftParams(id: string | undefined, call: string | undefine
 export function gmailConversationParam(id: string | undefined): string {
   if (id === undefined || !safeId(id)) throw ApiError.notFound('No such conversation.');
   return id;
+}
+
+function hasControlChars(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) return true;
+  }
+  return false;
+}
+
+function isAsciiDigits(text: string): boolean {
+  if (text === '') return false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x30 || c > 0x39) return false;
+  }
+  return true;
+}
+
+/**
+ * `PUT /api/imessage/switches`: `{useInChat?, useInWork?, askBeforeWeb?}`, each switch a boolean, at least one switch.
+ */
+export function imessageSwitchesInput(body: unknown): IMessageSwitchesInput {
+  const record = exactBody(body, { useInChat: 'boolean', useInWork: 'boolean', askBeforeWeb: 'boolean' }, []);
+  const input: IMessageSwitchesInput = {};
+  if (Object.hasOwn(record, 'useInChat')) input.useInChat = record.useInChat as boolean;
+  if (Object.hasOwn(record, 'useInWork')) input.useInWork = record.useInWork as boolean;
+  if (Object.hasOwn(record, 'askBeforeWeb')) input.askBeforeWeb = record.askBeforeWeb as boolean;
+  if (input.useInChat === undefined && input.useInWork === undefined && input.askBeforeWeb === undefined) {
+    throw bad('Field "useInChat", "useInWork" or "askBeforeWeb" is required.');
+  }
+  return input;
+}
+
+const IMESSAGE_RC_KEYS: ReadonlySet<string> = new Set([
+  'enabled',
+  'mode',
+  'selfChatGuid',
+  'allowedHandles',
+  'triggerPrefix',
+  'debounceMs',
+  'targetAgent',
+]);
+const IMESSAGE_HANDLE_MAX = 320;
+const IMESSAGE_GUID_MAX = 512;
+
+/**
+ * `PUT /api/imessage/remote-control`: updates remote-control fields; at least one known field required.
+ */
+export function imessageRemoteControlInput(body: unknown): IMessageRemoteControlInput {
+  if (!isPlainObject(body)) throw bad('The body must be an object.');
+  const keys = Object.keys(body);
+  if (keys.length === 0) throw bad('At least one remote-control field is required.');
+  for (const key of keys) {
+    if (!IMESSAGE_RC_KEYS.has(key)) throw bad(`Unknown field "${fieldName(key)}".`);
+  }
+  const input: IMessageRemoteControlInput = {};
+  if (Object.hasOwn(body, 'enabled')) {
+    if (typeof body.enabled !== 'boolean') throw bad('Field "enabled" has the wrong type.');
+    input.enabled = body.enabled;
+  }
+  if (Object.hasOwn(body, 'mode')) {
+    if (body.mode !== 'self-only' && body.mode !== 'allowlist') {
+      throw bad('Field "mode" must be "self-only" or "allowlist".');
+    }
+    input.mode = body.mode;
+  }
+  if (Object.hasOwn(body, 'selfChatGuid')) {
+    const val = body.selfChatGuid;
+    if (val === null) {
+      input.selfChatGuid = null;
+    } else if (
+      typeof val === 'string' &&
+      val.trim() !== '' &&
+      val.length <= IMESSAGE_GUID_MAX &&
+      wellFormed(val) &&
+      !hasControlChars(val)
+    ) {
+      input.selfChatGuid = val.trim();
+    } else {
+      throw bad('Field "selfChatGuid" must be a chat guid string or null.');
+    }
+  }
+  if (Object.hasOwn(body, 'allowedHandles')) {
+    const val = body.allowedHandles;
+    if (!Array.isArray(val)) throw bad('Field "allowedHandles" must be an array.');
+    if (val.length > IMESSAGE_ALLOWED_HANDLES_MAX) {
+      throw bad(`Field "allowedHandles" may list at most ${IMESSAGE_ALLOWED_HANDLES_MAX} handles.`);
+    }
+    const handles: string[] = [];
+    for (const item of val as unknown[]) {
+      if (
+        typeof item !== 'string' ||
+        item.trim() === '' ||
+        item.length > IMESSAGE_HANDLE_MAX ||
+        !wellFormed(item) ||
+        hasControlChars(item)
+      ) {
+        throw bad('Field "allowedHandles" contains an invalid handle.');
+      }
+      handles.push(item.trim());
+    }
+    input.allowedHandles = handles;
+  }
+  if (Object.hasOwn(body, 'triggerPrefix')) {
+    const val = body.triggerPrefix;
+    if (
+      typeof val !== 'string' ||
+      val.trim() === '' ||
+      val.trim().length > IMESSAGE_TRIGGER_MAX ||
+      !wellFormed(val) ||
+      hasControlChars(val)
+    ) {
+      throw bad(`Field "triggerPrefix" must be 1 to ${IMESSAGE_TRIGGER_MAX} printable characters.`);
+    }
+    input.triggerPrefix = val.trim();
+  }
+  if (Object.hasOwn(body, 'debounceMs')) {
+    const val = body.debounceMs;
+    if (
+      typeof val !== 'number' ||
+      !Number.isInteger(val) ||
+      val < IMESSAGE_DEBOUNCE_MIN_MS ||
+      val > IMESSAGE_DEBOUNCE_MAX_MS
+    ) {
+      throw bad(
+        `Field "debounceMs" must be a whole number from ${IMESSAGE_DEBOUNCE_MIN_MS} to ${IMESSAGE_DEBOUNCE_MAX_MS}.`,
+      );
+    }
+    input.debounceMs = val;
+  }
+  if (Object.hasOwn(body, 'targetAgent')) {
+    if (body.targetAgent !== 'chat' && body.targetAgent !== 'personal') {
+      throw bad('Field "targetAgent" must be "chat" or "personal".');
+    }
+    input.targetAgent = body.targetAgent;
+  }
+  return input;
+}
+
+/** `POST /api/imessage/permissions/open`: `{pane}`. */
+export function imessagePermissionOpenInput(body: unknown): IMessagePermissionOpenInput {
+  const record = exactBody(body, { pane: 'string' }, ['pane']);
+  const pane = record.pane;
+  if (pane !== 'full-disk-access' && pane !== 'automation' && pane !== 'contacts') {
+    throw bad('Field "pane" must be "full-disk-access", "automation" or "contacts".');
+  }
+  return { pane };
+}
+
+/** `POST /api/imessage/permissions/prompt`: `{permission}`. */
+export function imessagePermissionPromptInput(body: unknown): IMessagePermissionPromptInput {
+  const record = exactBody(body, { permission: 'string' }, ['permission']);
+  const permission = record.permission;
+  if (permission !== 'automation' && permission !== 'contacts') {
+    throw bad('Field "permission" must be "automation" or "contacts".');
+  }
+  return { permission };
+}
+
+const IMESSAGE_CHATS_LIMIT_MAX = 500;
+const IMESSAGE_CHATS_QUERY_MAX = 500;
+
+/** `GET /api/imessage/chats`: optional `?limit=1..500&query=<text>`. */
+export function imessageChatsQuery(query: URLSearchParams): { limit?: number; query?: string } {
+  for (const key of query.keys()) {
+    if (key !== 'limit' && key !== 'query') throw bad(`Unknown query "${fieldName(key)}".`);
+  }
+  const out: { limit?: number; query?: string } = {};
+  const limits = query.getAll('limit');
+  if (limits.length > 1) throw bad('Query "limit" may appear at most once.');
+  if (limits.length === 1) {
+    const raw = limits[0]!;
+    if (raw.length > 9 || !isAsciiDigits(raw)) {
+      throw bad(`Query "limit" must be an integer from 1 to ${IMESSAGE_CHATS_LIMIT_MAX}.`);
+    }
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 1 || n > IMESSAGE_CHATS_LIMIT_MAX) {
+      throw bad(`Query "limit" must be an integer from 1 to ${IMESSAGE_CHATS_LIMIT_MAX}.`);
+    }
+    out.limit = n;
+  }
+  const queries = query.getAll('query');
+  if (queries.length > 1) throw bad('Query "query" may appear at most once.');
+  if (queries.length === 1) {
+    const raw = queries[0]!;
+    if (raw.length > IMESSAGE_CHATS_QUERY_MAX || !wellFormed(raw) || hasControlChars(raw)) {
+      throw bad('Query "query" is invalid.');
+    }
+    const trimmed = raw.trim();
+    if (trimmed !== '') out.query = trimmed;
+  }
+  return out;
+}
+
+const IMESSAGE_SEND_KEYS: ReadonlySet<string> = new Set([
+  'target',
+  'chatGuid',
+  'handle',
+  'displayName',
+  'text',
+  'attachmentPath',
+]);
+const IMESSAGE_FIELD_MAX = 2_000;
+const IMESSAGE_BODY_MAX = 20_000;
+const IMESSAGE_ATTACH_PATH_MAX = 4_096;
+
+function optionalNullableText(body: Record<string, unknown>, key: string, max: number): string | null | undefined {
+  if (!Object.hasOwn(body, key)) return undefined;
+  const val = body[key];
+  if (val === null) return null;
+  if (typeof val !== 'string') throw bad(`Field "${key}" has the wrong type.`);
+  if (val.length > max) throw bad(`Field "${key}" is too long.`);
+  if (!wellFormed(val) || hasControlChars(val)) throw bad(`Field "${key}" is not valid text.`);
+  return val;
+}
+
+/**
+ * `POST /api/imessage/conversations/:id/drafts/:call/send`:
+ * `{target, chatGuid?, handle?, displayName?, text, attachmentPath?}`.
+ */
+export function imessageSendInput(body: unknown): IMessageSendInput {
+  if (!isPlainObject(body)) throw bad('The body must be an object.');
+  for (const key of Object.keys(body)) {
+    if (!IMESSAGE_SEND_KEYS.has(key)) throw bad(`Unknown field "${fieldName(key)}".`);
+  }
+  if (!Object.hasOwn(body, 'target')) throw bad('Field "target" is required.');
+  if (!Object.hasOwn(body, 'text')) throw bad('Field "text" is required.');
+  const target = body.target;
+  const text = body.text;
+  if (typeof target !== 'string') throw bad('Field "target" has the wrong type.');
+  if (typeof text !== 'string') throw bad('Field "text" has the wrong type.');
+  if (!wellFormed(target) || hasControlChars(target)) throw bad('Field "target" is not valid text.');
+  if (target.trim() === '') throw bad('Field "target" is empty.');
+  if (target.length > IMESSAGE_FIELD_MAX) throw bad('Field "target" is too long.');
+  if (!wellFormed(text) || text.includes('\0')) throw bad('Field "text" is not valid text.');
+  if (text.length > IMESSAGE_BODY_MAX) {
+    throw new ApiError(
+      'E_PAYLOAD_TOO_LARGE',
+      `Too long. ${IMESSAGE_BODY_MAX.toLocaleString('en-US')} characters at most.`,
+    );
+  }
+  const input: IMessageSendInput = { target, text };
+  const chatGuid = optionalNullableText(body, 'chatGuid', IMESSAGE_FIELD_MAX);
+  if (chatGuid !== undefined) input.chatGuid = chatGuid;
+  const handle = optionalNullableText(body, 'handle', IMESSAGE_FIELD_MAX);
+  if (handle !== undefined) input.handle = handle;
+  const displayName = optionalNullableText(body, 'displayName', IMESSAGE_FIELD_MAX);
+  if (displayName !== undefined) input.displayName = displayName;
+  const attachmentPath = optionalNullableText(body, 'attachmentPath', IMESSAGE_ATTACH_PATH_MAX);
+  if (attachmentPath !== undefined) input.attachmentPath = attachmentPath;
+  return input;
+}
+
+/** An iMessage conversation id that can name a file, else it names nothing. */
+export function imessageConversationParam(id: string | undefined): string {
+  if (id === undefined || !safeId(id)) throw ApiError.notFound('No such conversation.');
+  return id;
+}
+
+/** An iMessage draft route's `:id` and `:call`: a conversation id and a tool call id, else they name nothing. */
+export function imessageDraftParams(id: string | undefined, call: string | undefined): { id: string; call: string } {
+  if (id === undefined || !safeId(id)) throw ApiError.notFound('No such conversation.');
+  if (call === undefined || !isCallId(call)) throw ApiError.notFound('No such draft.');
+  return { id, call };
 }
