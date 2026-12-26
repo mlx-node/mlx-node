@@ -2556,4 +2556,57 @@ describe('IMessageService', () => {
     ).rejects.toMatchObject({ reason: 'needs-check' });
     expect(executedScripts).toEqual(['text-by-guid']);
   });
+
+  it('notifies servedChanged after broker.listen when startup enables persisted iMessage settings', async () => {
+    const root = makeTempDir('imsg-startup-served-');
+    const paths = makePaths(root);
+    seedStandardChatDb(paths.chatDb, Date.now() - 60_000);
+    writeFileSync(
+      paths.settings,
+      JSON.stringify({
+        version: 1,
+        useInChat: true,
+        useInWork: false,
+        askBeforeWeb: true,
+      }),
+      'utf-8',
+    );
+
+    const execFile: ExecFileFn = async (file, _args, options) => {
+      if (file === '/usr/bin/open') return { stdout: '', stderr: '' };
+      const input = options?.input ?? '';
+      if (input.includes('AEDeterminePermissionToAutomateTarget')) return { stdout: '0\n', stderr: '' };
+      if (input.includes('enumerateContactsWithFetchRequestErrorUsingBlock')) {
+        return { stdout: JSON.stringify({ authorized: false, entries: [] }), stderr: '' };
+      }
+      if (input.includes('CNContactStore')) return { stdout: '0\n', stderr: '' };
+      throw new Error(`unexpected execFile: ${file}`);
+    };
+    const svc = new IMessageService({
+      paths,
+      platform: 'darwin',
+      execFile,
+      fallbackSweepMs: 0,
+    });
+    services.push(svc);
+
+    const observed: Array<{ endpoint: string; servesChat: boolean }> = [];
+    let stateChanges = 0;
+    svc.attach({
+      servedChanged: () => {
+        observed.push({ endpoint: svc.endpoint, servesChat: svc.serves('chat') });
+      },
+      stateChanged: () => {
+        stateChanges += 1;
+      },
+    });
+
+    expect(svc.serves('chat')).toBe(false);
+    await svc.start();
+
+    expect(observed).toHaveLength(1);
+    expect(observed[0]!.servesChat).toBe(true);
+    expect(observed[0]!.endpoint).not.toBe('');
+    expect(stateChanges).toBeGreaterThanOrEqual(1);
+  });
 });

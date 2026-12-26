@@ -461,6 +461,8 @@ export class IMessageService implements IMessageSource {
   start(): Promise<void> {
     this.started ??= this.exclusive(async () => {
       if (this.closed) return;
+      const prevServedChat = this.serves('chat');
+      const prevServedWork = this.serves('work');
       this.settings = await readIMessageSettings(this.opts.paths.settings);
       if (this.platform !== 'darwin') return;
 
@@ -507,6 +509,13 @@ export class IMessageService implements IMessageSource {
 
       if (!this.closed && this.servesAny()) {
         await this.broker.listen();
+      }
+      if (!this.closed) {
+        const servedChanged = this.serves('chat') !== prevServedChat || this.serves('work') !== prevServedWork;
+        if (servedChanged) {
+          this.hooks.servedChanged();
+        }
+        this.hooks.stateChanged();
       }
     });
     return this.started;
