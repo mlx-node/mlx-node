@@ -20,19 +20,22 @@ using namespace metal;
 // Shared ABI for single-dispatch Tree PLE kernel (identical layout verified
 // via static_assert in mlx_qwen4_prefill_ops.cpp).
 struct Qwen4PleTreeParams {
-  uint32_t rows;          // T (1..=65535; verify tree typically 1..=16)
-  uint32_t hidden_size;   // H (e.g. 2560, <= 4096)
-  uint32_t hc_count;      // 4 (1..=4)
-  uint32_t kernel_size;   // K (e.g. 4, 1..=8)
-  uint32_t dilation;      // D (e.g. 3, 1..=8; keep = (K - 1) * D)
-  uint32_t has_history;   // 0 (implicit zeros) or 1
-  uint32_t fuse_residual; // 0 or 1 (+ x[t, c])
-  uint32_t emit_conv_in;  // 0 or 1 (write conv_in_out[t, c] for commit tape)
-  float eps;              // rms_norm_eps (1e-6)
-  float weight_offset;    // 0.0f for GGUF, 1.0f for HF centered norm
-  uint32_t pad[2];
+  uint32_t rows;             // T (1..=65535; verify tree typically 1..=16)
+  uint32_t hidden_size;      // H (e.g. 2560, <= 4096)
+  uint32_t hc_count;         // 4 (1..=4)
+  uint32_t kernel_size;      // K (e.g. 4, 1..=8)
+  uint32_t dilation;         // D (e.g. 3, 1..=8; keep = (K - 1) * D)
+  uint32_t has_history;      // 0 (implicit zeros) or 1
+  uint32_t fuse_residual;    // 0 or 1 (+ x[t, c])
+  uint32_t emit_conv_in;     // 0 or 1 (write conv_in_out[t, c] for commit tape)
+  float eps;                 // rms_norm_eps (1e-6)
+  float weight_offset;       // 0.0f for GGUF, 1.0f for HF centered norm
+  uint32_t key_row_stride;   // elements between consecutive rows of `key` (0 -> hc_count * hidden_size)
+  uint32_t value_row_stride; // elements between consecutive rows of `value` (0 -> hidden_size)
+  uint32_t x_row_stride;     // elements between consecutive rows of `x` (0 -> hc_count * hidden_size)
+  uint32_t pad[3];
 };
-static_assert(sizeof(Qwen4PleTreeParams) == 48, "Qwen4PleTreeParams ABI");
+static_assert(sizeof(Qwen4PleTreeParams) == 64, "Qwen4PleTreeParams ABI");
 
 namespace {
 
@@ -92,7 +95,9 @@ inline void qwen4_ple_row_stream_stats(
     const device float* norm_key_w,
     const device float* norm_query_w,
     uint H,
-    uint W,
+    uint x_stride,
+    uint key_stride,
+    uint value_stride,
     float eps,
     float off,
     threadgroup float* sg_buf,
@@ -103,9 +108,9 @@ inline void qwen4_ple_row_stream_stats(
     thread float& out_inv_conv) {
   const float inv_H = 1.0f / float(H);
   const float inv_sqrt_H = metal::precise::rsqrt(float(H));
-  const device bfloat* x_row = x + ulong(row) * ulong(W);
-  const device bfloat* k_row = key + ulong(row) * ulong(W);
-  const device bfloat* v_row = value + ulong(row) * ulong(H);
+  const device bfloat* x_row = x + ulong(row) * ulong(x_stride);
+  const device bfloat* k_row = key + ulong(row) * ulong(key_stride);
+  const device bfloat* v_row = value + ulong(row) * ulong(value_stride);
   const uint s_off = s * H;
 
   float k_sq = 0.0f;
@@ -377,7 +382,7 @@ qwen4_ple_conv_residual_ckpt_bf16(
 // `conv_in_out [rows, W]` (for `PleVerifyTape` / `commit_tree_metal`) in ONE
 // dispatch with zero temporary allocations.
 [[kernel, max_total_threads_per_threadgroup(256)]] void
-qwen4_ple_gate_conv_tree_bf16(
+qwen4_ple_gate_conv_tree_strided_bf16(
     const device bfloat* x [[buffer(0)]],
     const device bfloat* key [[buffer(1)]],
     const device bfloat* value [[buffer(2)]],
@@ -404,6 +409,9 @@ qwen4_ple_gate_conv_tree_bf16(
 
   const uint H = p.hidden_size;
   const uint W = hc * H;
+  const uint x_stride = (p.x_row_stride != 0u) ? p.x_row_stride : W;
+  const uint key_stride = (p.key_row_stride != 0u) ? p.key_row_stride : W;
+  const uint value_stride = (p.value_row_stride != 0u) ? p.value_row_stride : H;
   const uint D = p.dilation;
   const int keep = int((K - 1u) * D);
   const float off = p.weight_offset;
@@ -429,8 +437,9 @@ qwen4_ple_gate_conv_tree_bf16(
   float tap_gate[kPleMaxKernel];
   float tap_inv_conv[kPleMaxKernel];
   qwen4_ple_row_stream_stats(
-      row, s, x, key, value, norm_key_w, norm_query_w, H, W, p.eps, off,
-      sg_buf, tid, lane, sg, tap_gate[K - 1u], tap_inv_conv[K - 1u]);
+      row, s, x, key, value, norm_key_w, norm_query_w, H, x_stride, key_stride,
+      value_stride, p.eps, off, sg_buf, tid, lane, sg, tap_gate[K - 1u],
+      tap_inv_conv[K - 1u]);
 
   for (uint j = 0u; j + 1u < K; ++j) {
     const int tr = taps[j];
@@ -452,8 +461,9 @@ qwen4_ple_gate_conv_tree_bf16(
       }
       if (!reused) {
         qwen4_ple_row_stream_stats(
-            uint(tr), s, x, key, value, norm_key_w, norm_query_w, H, W, p.eps,
-            off, sg_buf, tid, lane, sg, tap_gate[j], tap_inv_conv[j]);
+            uint(tr), s, x, key, value, norm_key_w, norm_query_w, H, x_stride,
+            key_stride, value_stride, p.eps, off, sg_buf, tid, lane, sg,
+            tap_gate[j], tap_inv_conv[j]);
       }
     } else {
       tap_gate[j] = 0.0f;
@@ -468,7 +478,7 @@ qwen4_ple_gate_conv_tree_bf16(
   for (uint d = tid; d < H; d += kPleGateThreads) {
     const uint c = s_off + d;
     const float ncw = norm_conv_w[c] + off;
-    const float v_cur = float(value[ulong(row) * ulong(H) + ulong(d)]);
+    const float v_cur = float(value[ulong(row) * ulong(value_stride) + ulong(d)]);
     const bfloat gv_cur = bfloat(g_cur * v_cur);
     const bfloat ci_cur = bfloat((float(gv_cur) * ic_cur) * ncw);
     const ulong idx = ulong(row) * ulong(W) + ulong(c);
@@ -486,7 +496,8 @@ qwen4_ple_gate_conv_tree_bf16(
         if (j + 1u == K) {
           tap_val = ci_cur;
         } else if (tr >= 0 && tr < int(p.rows)) {
-          const float v_anc = float(value[ulong(tr) * ulong(H) + ulong(d)]);
+          const float v_anc =
+              float(value[ulong(tr) * ulong(value_stride) + ulong(d)]);
           const bfloat gv_anc = bfloat(tap_gate[j] * v_anc);
           tap_val = bfloat((float(gv_anc) * tap_inv_conv[j]) * ncw);
         } else {
@@ -504,6 +515,7 @@ qwen4_ple_gate_conv_tree_bf16(
     const bfloat raw = bfloat(acc);
     const bfloat act = raw * qwen4_ple_precise_sigmoid_bf16(raw);
     const bfloat ple = act + gv_cur;
-    out[idx] = (p.fuse_residual != 0u) ? (x[idx] + ple) : ple;
+    const ulong x_idx = ulong(row) * ulong(x_stride) + ulong(c);
+    out[idx] = (p.fuse_residual != 0u) ? (x[x_idx] + ple) : ple;
   }
 }

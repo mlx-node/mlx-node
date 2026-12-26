@@ -2099,19 +2099,44 @@ pub(crate) fn clamp_dspark_cycle(
     let mut emit_count: usize = 0;
     let mut stop: Option<CycleStop> = None;
     {
-        let mut sim: Vec<u32> = Vec::with_capacity(generated.len() + accepted.len());
-        sim.extend_from_slice(generated);
+        let check_consecutive = p.max_consecutive_tokens > 0;
+        let check_ngram = p.max_ngram_repeats > 0 && p.ngram_size >= 2;
+        let check_rep = check_consecutive || check_ngram;
+        let tail_need = if check_rep {
+            let c_need = if check_consecutive {
+                (p.max_consecutive_tokens as usize).max(1)
+            } else {
+                0
+            };
+            let n_need = if check_ngram {
+                (p.ngram_size as usize).saturating_mul(p.max_ngram_repeats as usize)
+            } else {
+                0
+            };
+            c_need.max(n_need).min(generated.len())
+        } else {
+            0
+        };
+        let mut sim: Vec<u32> = if check_rep {
+            let mut v = Vec::with_capacity(tail_need + accepted.len());
+            v.extend_from_slice(&generated[generated.len() - tail_need..]);
+            v
+        } else {
+            Vec::new()
+        };
         for (idx, &tok) in accepted.iter().enumerate() {
             // Defensive: with the over-return check above, a cycle
             // emits at most `l_cap + 1 <= remaining` tokens, so this
             // budget arm is unreachable for compliant flows. Kept for
             // byte-parity with mtp's emit-loop guard and as
             // defense-in-depth against future L_cap-math regressions.
-            if sim.len() >= max_as_usize {
+            if generated.len() + idx >= max_as_usize {
                 stop = Some(CycleStop::Length);
                 break;
             }
-            sim.push(tok);
+            if check_rep {
+                sim.push(tok);
+            }
             emit_count = idx + 1;
             // H2: `turn_cancelled()` extends the SAME stop-clamp poll
             // to sync turns; the streaming read is kept so streaming
@@ -2128,12 +2153,14 @@ pub(crate) fn clamp_dspark_cycle(
                 stop = Some(CycleStop::Stop);
                 break;
             }
-            if let Some(reason_str) = crate::sampling::check_repetition_cutoff(
-                &sim,
-                p.max_consecutive_tokens,
-                p.max_ngram_repeats,
-                p.ngram_size,
-            ) {
+            if check_rep
+                && let Some(reason_str) = crate::sampling::check_repetition_cutoff(
+                    &sim,
+                    p.max_consecutive_tokens,
+                    p.max_ngram_repeats,
+                    p.ngram_size,
+                )
+            {
                 stop = Some(CycleStop::Repetition(reason_str));
                 break;
             }

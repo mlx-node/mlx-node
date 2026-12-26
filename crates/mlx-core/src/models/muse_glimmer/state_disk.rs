@@ -93,17 +93,88 @@ pub const MUSE_COLD_QUEUE_DEPTH: usize = 32;
 pub const MUSE_FORWARD_ARITH_VERSION: &str = "v1";
 
 /// Forward-arithmetic epoch for CUDA (`q4ku`, `M=17..32` `KQuantFew`, fused
-/// `gate_up` SwiGLU, `muse_qkv_prep_d128`, and TC `D=128` paged attention).
-/// Isolated from `"v1"` so pre-optimization CUDA SSD prefixes are never mixed
-/// with the new arithmetic while macOS Metal `"v1"` caches stay warm.
-pub const MUSE_CUDA_FORWARD_ARITH_VERSION: &str = "v2";
+/// `gate_up` SwiGLU, `muse_qkv_prep_d128`, TC `D=128` paged attention, and
+/// Round 4 Blackwell NVFP4 dispatch: exact W4A16 for `M=2..16`, `cand_d1_bk512`
+/// W4A4 FP4-act for `M=17..32`, and `fp4tc<128,128>` for `M>=64`).
+/// Isolated from `"v1"` / `"v2"` / `"v3"` so older CUDA SSD prefixes are
+/// never mixed with the new arithmetic while macOS Metal `"v1"` caches stay warm.
+pub const MUSE_CUDA_FORWARD_ARITH_VERSION: &str = "v4";
+
+/// Deterministic tag describing the effective CUDA NVFP4 math mode for a given
+/// compute capability major version, `MLX_HY4_NVFP4_PREFILL_MODE`, and
+/// `MLX_HY4_NVFP4_FP4_ACT` enable flag.
+///
+/// Mirrors `Hy4Nvfp4FewCuda`, `Hy4Nvfp4PrefillCuda`, and `Hy4Nvfp4SwiGluCuda`
+/// in `crates/mlx-sys/src/cuda/hy4/nvfp4.cpp`:
+/// - `fp4_act` activates on Blackwell (`cc_major >= 12`) when
+///   `MLX_HY4_NVFP4_FP4_ACT != "0"` and `mode != Bf16Tc`.
+/// - `cublas_fp4` requires `cc_major >= 10` (`Auto` or `CublasFp4`).
+pub fn cuda_nvfp4_math_mode_tag(
+    cc_major: i32,
+    mode: crate::kernels::hy4::Nvfp4PrefillMode,
+    fp4_act_env_enabled: bool,
+) -> &'static str {
+    use crate::kernels::hy4::Nvfp4PrefillMode;
+    let fp4_act = cc_major >= 12 && fp4_act_env_enabled && mode != Nvfp4PrefillMode::Bf16Tc;
+    match (mode, cc_major >= 10, fp4_act) {
+        (Nvfp4PrefillMode::Bf16Tc, _, _) | (_, false, false) => "bf16tc",
+        (Nvfp4PrefillMode::Auto, true, true) => "auto-fp4act",
+        (Nvfp4PrefillMode::Auto, true, false) => "auto-bf16act",
+        (Nvfp4PrefillMode::CublasFp4, true, true) => "cublas-fp4act",
+        (Nvfp4PrefillMode::CublasFp4, true, false) => "cublas-bf16act",
+        (_, false, true) => "fp4act",
+    }
+}
+
+/// Resolve the effective CUDA NVFP4 math mode tag on the active CUDA device.
+pub fn resolved_cuda_nvfp4_math_mode_tag() -> &'static str {
+    let mut major = 0i32;
+    let mut minor = 0i32;
+    // SAFETY: probe writes two scalar i32s through valid pointers.
+    let cc_major =
+        if unsafe { mlx_sys::mlx_cuda_compute_capability(&mut major, &mut minor) } && major > 0 {
+            major
+        } else {
+            0
+        };
+    cuda_nvfp4_math_mode_tag(
+        cc_major,
+        crate::models::quantized_linear::cuda_nvfp4_prefill_mode(),
+        crate::models::quantized_linear::cuda_nvfp4_fp4_act_env_enabled(),
+    )
+}
+
+/// Resolve the effective CUDA Q4_K uniform-compaction mode tag (`"on"` or `"off"`).
+pub fn resolved_cuda_q4ku_mode_tag() -> &'static str {
+    if std::env::var_os("MLX_KQUANT_Q4K_UNIFORM")
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+    {
+        "off"
+    } else {
+        "on"
+    }
+}
+
+/// Format the CUDA forward-arithmetic epoch string for explicit NVFP4 and Q4_K compaction tags.
+pub fn cuda_forward_arith_version_with_modes(nvfp4_mode_tag: &str, q4ku_mode_tag: &str) -> String {
+    format!("{MUSE_CUDA_FORWARD_ARITH_VERSION}:nvfp4={nvfp4_mode_tag}:q4ku={q4ku_mode_tag}")
+}
+
+/// Format the CUDA forward-arithmetic epoch string for an explicit NVFP4 math mode tag
+/// (using the active Q4_K compaction tag).
+pub fn cuda_forward_arith_version_with_nvfp4_mode(nvfp4_mode_tag: &str) -> String {
+    cuda_forward_arith_version_with_modes(nvfp4_mode_tag, resolved_cuda_q4ku_mode_tag())
+}
 
 #[inline]
-pub(crate) fn resolved_forward_arith_version() -> &'static str {
+pub fn resolved_forward_arith_version() -> String {
     if crate::accelerator::cuda_ops_available() {
-        MUSE_CUDA_FORWARD_ARITH_VERSION
+        cuda_forward_arith_version_with_modes(
+            resolved_cuda_nvfp4_math_mode_tag(),
+            resolved_cuda_q4ku_mode_tag(),
+        )
     } else {
-        MUSE_FORWARD_ARITH_VERSION
+        MUSE_FORWARD_ARITH_VERSION.to_string()
     }
 }
 
@@ -4119,12 +4190,35 @@ pub fn compute_path_identity(
     int8_query_from: Option<u32>,
     draft_fusion_fp: Option<&[u8]>,
 ) -> Option<PersistentIdentity> {
+    let arith_ver = resolved_forward_arith_version();
+    compute_path_identity_with_arith(
+        model_dir,
+        config_json,
+        coordinator,
+        geometry,
+        int8_query_from,
+        &arith_ver,
+        draft_fusion_fp,
+    )
+}
+
+/// Like [`compute_path_identity`], allowing tests to supply an explicit
+/// forward-arithmetic epoch tag (e.g. comparing CUDA NVFP4 math modes).
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn compute_path_identity_with_arith(
+    model_dir: &Path,
+    config_json: &[u8],
+    coordinator: &HybridKVCacheCoordinator,
+    geometry: &MuseStateGeometry,
+    int8_query_from: Option<u32>,
+    arith_ver: &str,
+    draft_fusion_fp: Option<&[u8]>,
+) -> Option<PersistentIdentity> {
     let canon = model_dir
         .canonicalize()
         .unwrap_or_else(|_| model_dir.to_path_buf());
     let arch_tag = backend_arch_tag();
     let q_tag = query_precision_tag(int8_query_from);
-    let arith_ver = resolved_forward_arith_version();
     let kv_fp = ColdCacheFingerprint::from_components([
         b"muse-path-kv:v2".as_slice(),
         canon.to_string_lossy().as_bytes(),

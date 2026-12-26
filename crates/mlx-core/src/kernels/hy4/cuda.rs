@@ -53,6 +53,14 @@ pub enum HcFnMode {
     Bf16 = 3,
 }
 
+/// Precompile hot NVFP4 dense, SwiGLU, and LM-head CUDA kernels in parallel.
+#[inline]
+pub fn nvfp4_precompile_hot() {
+    if available() {
+        unsafe { sys::mlx_hy4_nvfp4_cuda_precompile_hot() };
+    }
+}
+
 /// Pre-swizzle 2D `uint8 [N, K/16]` NVFP4 scales into 128×4 cuBLASLt tiled layout.
 #[inline]
 pub fn nvfp4_swizzle_scales(scales: &MxArray) -> Result<Option<MxArray>> {
@@ -70,18 +78,71 @@ pub fn nvfp4_swizzle_scales(scales: &MxArray) -> Result<Option<MxArray>> {
     }
 }
 
-/// Dense NVFP4 small-M matmul (`M in 1..=16`, `K % 64 == 0`, BF16 -> BF16).
+/// Dense NVFP4 small-M matmul (`M in 1..=32`, `K % 64 == 0`, BF16 -> BF16).
+/// Honors `mode` (`Nvfp4PrefillMode::Bf16Tc` disables Blackwell FP4 activation quantization and
+/// runs exact BF16-activation TC MMA).
 #[inline]
-pub fn nvfp4_few(x: &MxArray, w: &MxArray, scales: &MxArray) -> Result<Option<MxArray>> {
+pub fn nvfp4_few(
+    x: &MxArray,
+    w: &MxArray,
+    scales: &MxArray,
+    mode: Nvfp4PrefillMode,
+) -> Result<Option<MxArray>> {
     if !available() {
         return Ok(None);
     }
-    let h =
-        unsafe { sys::mlx_hy4_nvfp4_few_cuda(x.as_raw_ptr(), w.as_raw_ptr(), scales.as_raw_ptr()) };
+    let h = unsafe {
+        sys::mlx_hy4_nvfp4_few_cuda(
+            x.as_raw_ptr(),
+            w.as_raw_ptr(),
+            scales.as_raw_ptr(),
+            mode as i32,
+        )
+    };
     if h.is_null() {
         Ok(None)
     } else {
         Ok(Some(MxArray::from_handle(h, "hy4_nvfp4_few_cuda")?))
+    }
+}
+
+/// Dense NVFP4 small-M matmul (`M in 1..=32`, `K % 64 == 0`, BF16 -> BF16) with optional
+/// fused FP32 scalar `outer_scale` (`[1]`) or segmented `(seg_scales: f32 [S], seg_ends: i32 [S])`
+/// (`S in 1..=16`) applied in FP32 epilogue before BF16 conversion.
+/// Honors `mode` (`Nvfp4PrefillMode::Bf16Tc` disables Blackwell FP4 activation quantization and
+/// runs exact BF16-activation TC MMA).
+#[inline]
+pub fn nvfp4_few_scaled(
+    x: &MxArray,
+    w: &MxArray,
+    scales: &MxArray,
+    outer_scale: Option<&MxArray>,
+    seg_scales_and_ends: Option<(&MxArray, &MxArray)>,
+    mode: Nvfp4PrefillMode,
+) -> Result<Option<MxArray>> {
+    if !available() {
+        return Ok(None);
+    }
+    let os_ptr = outer_scale.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let (ss_ptr, se_ptr) = match seg_scales_and_ends {
+        Some((ss, se)) => (ss.as_raw_ptr(), se.as_raw_ptr()),
+        None => (std::ptr::null_mut(), std::ptr::null_mut()),
+    };
+    let h = unsafe {
+        sys::mlx_hy4_nvfp4_few_scaled_cuda(
+            x.as_raw_ptr(),
+            w.as_raw_ptr(),
+            scales.as_raw_ptr(),
+            os_ptr,
+            ss_ptr,
+            se_ptr,
+            mode as i32,
+        )
+    };
+    if h.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(h, "hy4_nvfp4_few_scaled_cuda")?))
     }
 }
 
@@ -114,6 +175,86 @@ pub fn nvfp4_prefill(
     }
 }
 
+/// Dense NVFP4 prefill matmul (`CublasQQMM` FP4×FP4 or exact BF16 TC MMA) with optional
+/// fused FP32 scalar `outer_scale` (`[1]`) or segmented `(seg_scales: f32 [S], seg_ends: i32 [S])`
+/// (`S in 1..=16`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn nvfp4_prefill_scaled(
+    x: &MxArray,
+    w: &MxArray,
+    scales: &MxArray,
+    swizzled_scales: Option<&MxArray>,
+    outer_scale: Option<&MxArray>,
+    seg_scales_and_ends: Option<(&MxArray, &MxArray)>,
+    mode: Nvfp4PrefillMode,
+) -> Result<Option<MxArray>> {
+    if !available() {
+        return Ok(None);
+    }
+    let sw_ptr = swizzled_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let os_ptr = outer_scale.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let (ss_ptr, se_ptr) = match seg_scales_and_ends {
+        Some((ss, se)) => (ss.as_raw_ptr(), se.as_raw_ptr()),
+        None => (std::ptr::null_mut(), std::ptr::null_mut()),
+    };
+    let h = unsafe {
+        sys::mlx_hy4_nvfp4_prefill_scaled_cuda(
+            x.as_raw_ptr(),
+            w.as_raw_ptr(),
+            scales.as_raw_ptr(),
+            sw_ptr,
+            os_ptr,
+            ss_ptr,
+            se_ptr,
+            mode as i32,
+        )
+    };
+    if h.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(
+            h,
+            "hy4_nvfp4_prefill_scaled_cuda",
+        )?))
+    }
+}
+
+/// Fused dense NVFP4 stacked `gate_up` SwiGLU (`gu_w: [2*N, K/8] u32`, `gu_s: [2*N, K/16] u8`,
+/// optional `outer_scales: f32 [2]` = `[s_gate, s_up]`) -> `[..., N]` BF16 for all `M >= 1`.
+/// Honors `mode` (`Nvfp4PrefillMode::Bf16Tc` disables Blackwell FP4 activation quantization and
+/// runs exact BF16-activation TC MMA).
+#[inline]
+pub fn nvfp4_matmul_swiglu_stacked(
+    x: &MxArray,
+    gu_w: &MxArray,
+    gu_s: &MxArray,
+    outer_scales: Option<&MxArray>,
+    mode: Nvfp4PrefillMode,
+) -> Result<Option<MxArray>> {
+    if !available() {
+        return Ok(None);
+    }
+    let os_ptr = outer_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let h = unsafe {
+        sys::mlx_hy4_nvfp4_matmul_swiglu_stacked_cuda(
+            x.as_raw_ptr(),
+            gu_w.as_raw_ptr(),
+            gu_s.as_raw_ptr(),
+            os_ptr,
+            mode as i32,
+        )
+    };
+    if h.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(
+            h,
+            "hy4_nvfp4_matmul_swiglu_stacked_cuda",
+        )?))
+    }
+}
+
 /// Fused LM head returning `f32 [M, V]` logits.
 #[inline]
 pub fn lm_head_logits(
@@ -122,17 +263,34 @@ pub fn lm_head_logits(
     scales: Option<&MxArray>,
     weight_mode: LmHeadWeightMode,
 ) -> Result<Option<MxArray>> {
+    lm_head_logits_scaled(x, w, scales, None, 0.0, weight_mode)
+}
+
+/// Fused LM head returning `f32 [M, V]` logits with optional FP32 `outer_scale` (`[1]`)
+/// and optional `softcap > 0.0` (`softcap * tanh(v / softcap)`).
+#[inline]
+pub fn lm_head_logits_scaled(
+    x: &MxArray,
+    w: &MxArray,
+    scales: Option<&MxArray>,
+    outer_scale: Option<&MxArray>,
+    softcap: f32,
+    weight_mode: LmHeadWeightMode,
+) -> Result<Option<MxArray>> {
     if !available() {
         return Ok(None);
     }
     let s_ptr = scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let os_ptr = outer_scale.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let mut out_a: *mut sys::mlx_array = std::ptr::null_mut();
     let mut out_b: *mut sys::mlx_array = std::ptr::null_mut();
     let ok = unsafe {
-        sys::mlx_hy4_lm_head_cuda(
+        sys::mlx_hy4_lm_head_scaled_cuda(
             x.as_raw_ptr(),
             w.as_raw_ptr(),
             s_ptr,
+            os_ptr,
+            softcap,
             weight_mode as i32,
             0,
             &mut out_a,
@@ -158,17 +316,35 @@ pub fn lm_head_greedy_argmax(
     scales: Option<&MxArray>,
     weight_mode: LmHeadWeightMode,
 ) -> Result<Option<(MxArray, MxArray)>> {
+    lm_head_greedy_argmax_scaled(x, w, scales, None, 0.0, weight_mode)
+}
+
+/// 2-stage zero-DRAM GreedyArgmax LM head with optional FP32 `outer_scale` (`[1]`)
+/// and optional `softcap > 0.0`.
+#[allow(dead_code)]
+#[inline]
+pub fn lm_head_greedy_argmax_scaled(
+    x: &MxArray,
+    w: &MxArray,
+    scales: Option<&MxArray>,
+    outer_scale: Option<&MxArray>,
+    softcap: f32,
+    weight_mode: LmHeadWeightMode,
+) -> Result<Option<(MxArray, MxArray)>> {
     if !available() {
         return Ok(None);
     }
     let s_ptr = scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let os_ptr = outer_scale.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let mut out_idx: *mut sys::mlx_array = std::ptr::null_mut();
     let mut out_val: *mut sys::mlx_array = std::ptr::null_mut();
     let ok = unsafe {
-        sys::mlx_hy4_lm_head_cuda(
+        sys::mlx_hy4_lm_head_scaled_cuda(
             x.as_raw_ptr(),
             w.as_raw_ptr(),
             s_ptr,
+            os_ptr,
+            softcap,
             weight_mode as i32,
             1,
             &mut out_idx,
@@ -196,17 +372,35 @@ pub fn lm_head_greedy_argmax_bf16(
     scales: Option<&MxArray>,
     weight_mode: LmHeadWeightMode,
 ) -> Result<Option<(MxArray, MxArray)>> {
+    lm_head_greedy_argmax_bf16_scaled(x, w, scales, None, 0.0, weight_mode)
+}
+
+/// 2-stage zero-DRAM BF16-rounded GreedyArgmax LM head (`out_mode = 2`) with optional
+/// FP32 `outer_scale` (`[1]`) and optional `softcap > 0.0`.
+#[allow(dead_code)]
+#[inline]
+pub fn lm_head_greedy_argmax_bf16_scaled(
+    x: &MxArray,
+    w: &MxArray,
+    scales: Option<&MxArray>,
+    outer_scale: Option<&MxArray>,
+    softcap: f32,
+    weight_mode: LmHeadWeightMode,
+) -> Result<Option<(MxArray, MxArray)>> {
     if !available() {
         return Ok(None);
     }
     let s_ptr = scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let os_ptr = outer_scale.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let mut out_idx: *mut sys::mlx_array = std::ptr::null_mut();
     let mut out_val: *mut sys::mlx_array = std::ptr::null_mut();
     let ok = unsafe {
-        sys::mlx_hy4_lm_head_cuda(
+        sys::mlx_hy4_lm_head_scaled_cuda(
             x.as_raw_ptr(),
             w.as_raw_ptr(),
             s_ptr,
+            os_ptr,
+            softcap,
             weight_mode as i32,
             2,
             &mut out_idx,
@@ -1303,5 +1497,575 @@ pub fn indexer_select_paged_batch(
             h,
             "hy4_indexer_select_paged_batch_cuda",
         )?))
+    }
+}
+
+#[cfg(test)]
+mod nvfp4_dflash2_tests {
+    use super::*;
+    use crate::array::DType;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_f32(&mut self, scale: f32) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((self.0 >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        }
+        fn vec(&mut self, n: usize, scale: f32) -> Vec<f32> {
+            (0..n).map(|_| self.next_f32(scale)).collect()
+        }
+    }
+
+    fn quantize_nvfp4(w_f32: &MxArray) -> (MxArray, MxArray) {
+        let mut out_q: *mut sys::mlx_array = std::ptr::null_mut();
+        let mut out_s: *mut sys::mlx_array = std::ptr::null_mut();
+        let mut out_b: *mut sys::mlx_array = std::ptr::null_mut();
+        let ok = unsafe {
+            sys::mlx_quantize(
+                w_f32.as_raw_ptr(),
+                16,
+                4,
+                c"nvfp4".as_ptr(),
+                &mut out_q,
+                &mut out_s,
+                &mut out_b,
+            )
+        };
+        assert!(ok && !out_q.is_null() && !out_s.is_null() && out_b.is_null());
+        let w = MxArray::from_handle(out_q, "test_nvfp4_w").unwrap();
+        let s = MxArray::from_handle(out_s, "test_nvfp4_s").unwrap();
+        MxArray::eval_arrays_with_context(&[&w, &s], "quantize_nvfp4").unwrap();
+        (w, s)
+    }
+
+    fn dequantize_nvfp4(w: &MxArray, scales: &MxArray) -> MxArray {
+        let h = unsafe {
+            sys::mlx_dequantize(
+                w.as_raw_ptr(),
+                scales.as_raw_ptr(),
+                std::ptr::null_mut(),
+                16,
+                4,
+                DType::Float32 as i32,
+                c"nvfp4".as_ptr(),
+            )
+        };
+        let out = MxArray::from_handle(h, "test_nvfp4_deq").unwrap();
+        MxArray::eval_arrays_with_context(&[&out], "dequantize_nvfp4").unwrap();
+        out
+    }
+
+    fn to_f32_vec(a: &MxArray) -> Vec<f32> {
+        let f = a.astype(DType::Float32).unwrap();
+        MxArray::eval_arrays_with_context(&[&f], "to_f32_vec").unwrap();
+        f.to_float32().unwrap().to_vec()
+    }
+
+    fn rel_l2(got: &[f32], want: &[f32]) -> f32 {
+        assert_eq!(got.len(), want.len());
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for (&g, &w) in got.iter().zip(want.iter()) {
+            let d = (g as f64) - (w as f64);
+            num += d * d;
+            den += (w as f64) * (w as f64);
+        }
+        (num.sqrt() / den.sqrt().max(1e-12)) as f32
+    }
+
+    #[test]
+    fn test_nvfp4_few_scaled_and_prefill_scaled() {
+        if !available() {
+            return;
+        }
+        let mut rng = Lcg(42);
+
+        // 1. nvfp4_few_scaled: M in 1..=32, Split-K (N=128, K=2048) & non-Split-K (N=640, K=512) & odd N (N=137, K=256)
+        for &(n, k) in &[(128usize, 2048usize), (640, 512), (137, 256)] {
+            let w_f32 = MxArray::from_float32(
+                &rng.vec(n * k, 1.0 / (k as f32).sqrt()),
+                &[n as i64, k as i64],
+            )
+            .unwrap();
+            let (w_q, s_q) = quantize_nvfp4(&w_f32);
+            let w_deq_t = dequantize_nvfp4(&w_q, &s_q)
+                .transpose(Some(&[1, 0]))
+                .unwrap();
+
+            let outer_val = 0.375f32;
+            let outer_arr = MxArray::from_float32(&[outer_val], &[1]).unwrap();
+
+            let seg_ends_vec = vec![(n / 3) as i32, (2 * n / 3) as i32, n as i32];
+            let seg_scales_vec = vec![0.25f32, 1.75f32, 0.5f32];
+            let seg_scales = MxArray::from_float32(&seg_scales_vec, &[3]).unwrap();
+            let seg_ends = MxArray::from_int32(&seg_ends_vec, &[3]).unwrap();
+
+            const E2M1_EXACT: [f32; 15] = [
+                -6.0, -4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+            ];
+            for &m in &[1usize, 4, 16, 17, 24, 28, 32] {
+                let x = MxArray::from_float32(&rng.vec(m * k, 1.0), &[m as i64, k as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let base_ref =
+                    to_f32_vec(&x.astype(DType::Float32).unwrap().matmul(&w_deq_t).unwrap());
+                // M == 1 runs exact W4A16 GEMV; M = 2..16 runs exact W4A16 BF16-TC;
+                // M = 17..32 runs Blackwell `cand_d1_bk512` W4A4 FP4xFP4 TC (uniform
+                // random BF16 inputs carry ~6-12% 4-bit E2M1 activation quant noise).
+                let few_tol = if m == 1 {
+                    1.5e-2
+                } else if m <= 16 {
+                    2.0e-2
+                } else {
+                    0.16
+                };
+
+                // Scalar outer_scale
+                let got_s = nvfp4_few_scaled(
+                    &x,
+                    &w_q,
+                    &s_q,
+                    Some(&outer_arr),
+                    None,
+                    Nvfp4PrefillMode::Auto,
+                )
+                .unwrap()
+                .expect("nvfp4_few_scaled scalar");
+                let want_s: Vec<f32> = base_ref.iter().map(|&v| v * outer_val).collect();
+                let err_s = rel_l2(&to_f32_vec(&got_s), &want_s);
+                assert!(
+                    err_s < few_tol,
+                    "few scalar M={m} N={n} K={k}: rel_l2={err_s:.4e} (tol={few_tol})"
+                );
+
+                // Segmented scales
+                let got_seg = nvfp4_few_scaled(
+                    &x,
+                    &w_q,
+                    &s_q,
+                    None,
+                    Some((&seg_scales, &seg_ends)),
+                    Nvfp4PrefillMode::Auto,
+                )
+                .unwrap()
+                .expect("nvfp4_few_scaled seg");
+                let mut want_seg = vec![0.0f32; m * n];
+                for r in 0..m {
+                    for c in 0..n {
+                        let s = if (c as i32) < seg_ends_vec[0] {
+                            seg_scales_vec[0]
+                        } else if (c as i32) < seg_ends_vec[1] {
+                            seg_scales_vec[1]
+                        } else {
+                            seg_scales_vec[2]
+                        };
+                        want_seg[r * n + c] = base_ref[r * n + c] * s;
+                    }
+                }
+                let err_seg = rel_l2(&to_f32_vec(&got_seg), &want_seg);
+                assert!(
+                    err_seg < few_tol,
+                    "few seg M={m} N={n} K={k}: rel_l2={err_seg:.4e} (tol={few_tol})"
+                );
+
+                // Exact BF16-activation TC parity when Bf16Tc mode is requested
+                if matches!(m, 4 | 24 | 32) {
+                    let got_s_bf16 = nvfp4_few_scaled(
+                        &x,
+                        &w_q,
+                        &s_q,
+                        Some(&outer_arr),
+                        None,
+                        Nvfp4PrefillMode::Bf16Tc,
+                    )
+                    .unwrap()
+                    .expect("nvfp4_few_scaled Bf16Tc scalar");
+                    let err_s_bf16 = rel_l2(&to_f32_vec(&got_s_bf16), &want_s);
+                    assert!(
+                        err_s_bf16 < 2.0e-2,
+                        "few scalar Bf16Tc M={m} N={n} K={k}: rel_l2={err_s_bf16:.4e}"
+                    );
+
+                    let got_seg_bf16 = nvfp4_few_scaled(
+                        &x,
+                        &w_q,
+                        &s_q,
+                        None,
+                        Some((&seg_scales, &seg_ends)),
+                        Nvfp4PrefillMode::Bf16Tc,
+                    )
+                    .unwrap()
+                    .expect("nvfp4_few_scaled Bf16Tc seg");
+                    let err_seg_bf16 = rel_l2(&to_f32_vec(&got_seg_bf16), &want_seg);
+                    assert!(
+                        err_seg_bf16 < 2.0e-2,
+                        "few seg Bf16Tc M={m} N={n} K={k}: rel_l2={err_seg_bf16:.4e}"
+                    );
+                }
+
+                // Exact E2M1 activation parity (< 5e-3 catches any scale/lane/Split-K bug)
+                if matches!(m, 4 | 24 | 28 | 32) {
+                    let x_exact_vals: Vec<f32> = (0..m * k)
+                        .map(|i| E2M1_EXACT[(i * 7 + 3) % E2M1_EXACT.len()])
+                        .collect();
+                    let x_ex = MxArray::from_float32(&x_exact_vals, &[m as i64, k as i64])
+                        .unwrap()
+                        .astype(DType::BFloat16)
+                        .unwrap();
+                    let ref_ex = to_f32_vec(
+                        &x_ex
+                            .astype(DType::Float32)
+                            .unwrap()
+                            .matmul(&w_deq_t)
+                            .unwrap(),
+                    );
+                    let got_ex = nvfp4_few_scaled(
+                        &x_ex,
+                        &w_q,
+                        &s_q,
+                        Some(&outer_arr),
+                        None,
+                        Nvfp4PrefillMode::Auto,
+                    )
+                    .unwrap()
+                    .expect("nvfp4_few_scaled exact E2M1");
+                    let want_ex: Vec<f32> = ref_ex.iter().map(|&v| v * outer_val).collect();
+                    let err_ex = rel_l2(&to_f32_vec(&got_ex), &want_ex);
+                    assert!(
+                        err_ex < 5e-3,
+                        "few exact-E2M1 M={m} N={n} K={k}: rel_l2={err_ex:.4e}"
+                    );
+                }
+            }
+        }
+
+        // 2. 10-segment context_kv test at M=32
+        {
+            let (m, n, k) = (32usize, 640usize, 512usize);
+            let w_f32 = MxArray::from_float32(
+                &rng.vec(n * k, 1.0 / (k as f32).sqrt()),
+                &[n as i64, k as i64],
+            )
+            .unwrap();
+            let (w_q, s_q) = quantize_nvfp4(&w_f32);
+            let w_deq_t = dequantize_nvfp4(&w_q, &s_q)
+                .transpose(Some(&[1, 0]))
+                .unwrap();
+            let x = MxArray::from_float32(&rng.vec(m * k, 1.0), &[m as i64, k as i64])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let base_ref = to_f32_vec(&x.astype(DType::Float32).unwrap().matmul(&w_deq_t).unwrap());
+            let ends: Vec<i32> = (1..=10).map(|i| i * 64).collect();
+            let scales_v: Vec<f32> = (1..=10).map(|i| 0.1f32 * (i as f32)).collect();
+            let seg_s = MxArray::from_float32(&scales_v, &[10]).unwrap();
+            let seg_e = MxArray::from_int32(&ends, &[10]).unwrap();
+            let got = nvfp4_few_scaled(
+                &x,
+                &w_q,
+                &s_q,
+                None,
+                Some((&seg_s, &seg_e)),
+                Nvfp4PrefillMode::Auto,
+            )
+            .unwrap()
+            .expect("10-seg context_kv");
+            let mut want = vec![0.0f32; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    want[r * n + c] = base_ref[r * n + c] * scales_v[c / 64];
+                }
+            }
+            let err = rel_l2(&to_f32_vec(&got), &want);
+            assert!(err < 0.16, "10-seg M=32: rel_l2={err:.4e}");
+        }
+
+        // 3. nvfp4_prefill_scaled: M = 32, 48, 64, 128 across Auto, Bf16Tc, CublasFp4
+        {
+            let (n, k) = (768usize, 512usize);
+            let w_f32 = MxArray::from_float32(
+                &rng.vec(n * k, 1.0 / (k as f32).sqrt()),
+                &[n as i64, k as i64],
+            )
+            .unwrap();
+            let (w_q, s_q) = quantize_nvfp4(&w_f32);
+            let swz = nvfp4_swizzle_scales(&s_q).unwrap().unwrap();
+            let w_deq_t = dequantize_nvfp4(&w_q, &s_q)
+                .transpose(Some(&[1, 0]))
+                .unwrap();
+            let outer_val = 0.625f32;
+            let outer_arr = MxArray::from_float32(&[outer_val], &[1]).unwrap();
+            let seg_ends_vec = vec![256i32, 512i32, 768i32];
+            let seg_scales_vec = vec![0.3f32, 1.4f32, 0.8f32];
+            let seg_s = MxArray::from_float32(&seg_scales_vec, &[3]).unwrap();
+            let seg_e = MxArray::from_int32(&seg_ends_vec, &[3]).unwrap();
+
+            for &m in &[32usize, 48, 64, 128] {
+                let x = MxArray::from_float32(&rng.vec(m * k, 1.0), &[m as i64, k as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let base_ref =
+                    to_f32_vec(&x.astype(DType::Float32).unwrap().matmul(&w_deq_t).unwrap());
+                let want_s: Vec<f32> = base_ref.iter().map(|&v| v * outer_val).collect();
+                let mut want_seg = vec![0.0f32; m * n];
+                for r in 0..m {
+                    for c in 0..n {
+                        want_seg[r * n + c] = base_ref[r * n + c] * seg_scales_vec[c / 256];
+                    }
+                }
+                for &mode in &[
+                    Nvfp4PrefillMode::Auto,
+                    Nvfp4PrefillMode::Bf16Tc,
+                    Nvfp4PrefillMode::CublasFp4,
+                ] {
+                    let tol = if mode == Nvfp4PrefillMode::Bf16Tc {
+                        1.5e-2
+                    } else {
+                        0.16
+                    };
+                    let got_s = nvfp4_prefill_scaled(
+                        &x,
+                        &w_q,
+                        &s_q,
+                        Some(&swz),
+                        Some(&outer_arr),
+                        None,
+                        mode,
+                    )
+                    .unwrap()
+                    .expect("prefill scalar");
+                    let err_s = rel_l2(&to_f32_vec(&got_s), &want_s);
+                    assert!(
+                        err_s < tol,
+                        "prefill scalar M={m} {mode:?}: rel_l2={err_s:.4e}"
+                    );
+
+                    let got_seg = nvfp4_prefill_scaled(
+                        &x,
+                        &w_q,
+                        &s_q,
+                        Some(&swz),
+                        None,
+                        Some((&seg_s, &seg_e)),
+                        mode,
+                    )
+                    .unwrap()
+                    .expect("prefill seg");
+                    let err_seg = rel_l2(&to_f32_vec(&got_seg), &want_seg);
+                    assert!(
+                        err_seg < tol,
+                        "prefill seg M={m} {mode:?}: rel_l2={err_seg:.4e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_nvfp4_swiglu_stacked_and_lm_head_scaled() {
+        if !available() {
+            return;
+        }
+        let mut rng = Lcg(777);
+
+        // 1. Fused stacked gate_up SwiGLU: both Split-K (N=64, K=2048) & larger N (N=384, K=512) & odd N (N=133, K=256)
+        for &(n, k) in &[(64usize, 2048usize), (384, 512), (133, 256)] {
+            let gu_f32 = MxArray::from_float32(
+                &rng.vec(2 * n * k, 1.0 / (k as f32).sqrt()),
+                &[(2 * n) as i64, k as i64],
+            )
+            .unwrap();
+            let (gu_w, gu_s) = quantize_nvfp4(&gu_f32);
+            let gu_deq_t = dequantize_nvfp4(&gu_w, &gu_s)
+                .transpose(Some(&[1, 0]))
+                .unwrap();
+            let s_gate = 0.7f32;
+            let s_up = 1.3f32;
+            let os_arr = MxArray::from_float32(&[s_gate, s_up], &[2]).unwrap();
+
+            for &m in &[1usize, 4, 16, 24, 28, 32, 48, 64, 128] {
+                let x = MxArray::from_float32(&rng.vec(m * k, 1.0), &[m as i64, k as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let proj =
+                    to_f32_vec(&x.astype(DType::Float32).unwrap().matmul(&gu_deq_t).unwrap());
+
+                for with_os in [false, true] {
+                    let sg = if with_os { s_gate } else { 1.0 };
+                    let su = if with_os { s_up } else { 1.0 };
+                    let mut want = vec![0.0f32; m * n];
+                    for r in 0..m {
+                        for c in 0..n {
+                            let g = proj[r * (2 * n) + c] * sg;
+                            let u = proj[r * (2 * n) + n + c] * su;
+                            want[r * n + c] = (g / (1.0 + (-g).exp())) * u;
+                        }
+                    }
+                    let got = nvfp4_matmul_swiglu_stacked(
+                        &x,
+                        &gu_w,
+                        &gu_s,
+                        if with_os { Some(&os_arr) } else { None },
+                        Nvfp4PrefillMode::Auto,
+                    )
+                    .unwrap()
+                    .expect("nvfp4_matmul_swiglu_stacked");
+                    let err = rel_l2(&to_f32_vec(&got), &want);
+                    // M <= 16 runs exact W4A16 (GEMV / BF16-TC); M >= 17 runs Blackwell W4A4 FP4-act.
+                    let swiglu_tol = if m <= 16 { 2.0e-2 } else { 0.20 };
+                    assert!(
+                        err < swiglu_tol,
+                        "swiglu M={m} N={n} K={k} with_os={with_os}: rel_l2={err:.4e} (tol={swiglu_tol})"
+                    );
+                    if matches!(m, 4 | 24 | 32 | 64 | 128) {
+                        let got_bf16 = nvfp4_matmul_swiglu_stacked(
+                            &x,
+                            &gu_w,
+                            &gu_s,
+                            if with_os { Some(&os_arr) } else { None },
+                            Nvfp4PrefillMode::Bf16Tc,
+                        )
+                        .unwrap()
+                        .expect("nvfp4_matmul_swiglu_stacked Bf16Tc");
+                        let err_bf16 = rel_l2(&to_f32_vec(&got_bf16), &want);
+                        assert!(
+                            err_bf16 < 2.0e-2,
+                            "swiglu Bf16Tc M={m} N={n} K={k} with_os={with_os}: rel_l2={err_bf16:.4e}"
+                        );
+                    }
+                }
+                if matches!(m, 4 | 24 | 32 | 64) {
+                    const E2M1_EXACT: [f32; 15] = [
+                        -6.0, -4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0,
+                        4.0, 6.0,
+                    ];
+                    let x_ex_vals: Vec<f32> = (0..m * k)
+                        .map(|i| E2M1_EXACT[(i * 11 + 5) % E2M1_EXACT.len()])
+                        .collect();
+                    let x_ex = MxArray::from_float32(&x_ex_vals, &[m as i64, k as i64])
+                        .unwrap()
+                        .astype(DType::BFloat16)
+                        .unwrap();
+                    let proj_ex = to_f32_vec(
+                        &x_ex
+                            .astype(DType::Float32)
+                            .unwrap()
+                            .matmul(&gu_deq_t)
+                            .unwrap(),
+                    );
+                    let mut want_ex = vec![0.0f32; m * n];
+                    for r in 0..m {
+                        for c in 0..n {
+                            let g = proj_ex[r * (2 * n) + c] * s_gate;
+                            let u = proj_ex[r * (2 * n) + n + c] * s_up;
+                            want_ex[r * n + c] = (g / (1.0 + (-g).exp())) * u;
+                        }
+                    }
+                    let got_ex = nvfp4_matmul_swiglu_stacked(
+                        &x_ex,
+                        &gu_w,
+                        &gu_s,
+                        Some(&os_arr),
+                        Nvfp4PrefillMode::Auto,
+                    )
+                    .unwrap()
+                    .expect("nvfp4_matmul_swiglu_stacked exact E2M1");
+                    let err_ex = rel_l2(&to_f32_vec(&got_ex), &want_ex);
+                    assert!(
+                        err_ex < 5e-3,
+                        "swiglu exact-E2M1 M={m} N={n} K={k}: rel_l2={err_ex:.4e}"
+                    );
+                }
+            }
+        }
+
+        // 2. LM head scaled + softcap=20.0 across M = 1, 4, 28, 32
+        {
+            let (v, k) = (1024usize, 512usize);
+            let w_f32 = MxArray::from_float32(
+                &rng.vec(v * k, 4.0 / (k as f32).sqrt()),
+                &[v as i64, k as i64],
+            )
+            .unwrap();
+            let (w_q, s_q) = quantize_nvfp4(&w_f32);
+            let w_deq_t = dequantize_nvfp4(&w_q, &s_q)
+                .transpose(Some(&[1, 0]))
+                .unwrap();
+            let outer_val = 2.5f32;
+            let outer_arr = MxArray::from_float32(&[outer_val], &[1]).unwrap();
+            let softcap = 20.0f32;
+
+            for &m in &[1usize, 4, 28, 32] {
+                let x = MxArray::from_float32(&rng.vec(m * k, 1.0), &[m as i64, k as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let raw_ref =
+                    to_f32_vec(&x.astype(DType::Float32).unwrap().matmul(&w_deq_t).unwrap());
+                let want: Vec<f32> = raw_ref
+                    .iter()
+                    .map(|&z| softcap * ((z * outer_val) / softcap).tanh())
+                    .collect();
+
+                let logits = lm_head_logits_scaled(
+                    &x,
+                    &w_q,
+                    Some(&s_q),
+                    Some(&outer_arr),
+                    softcap,
+                    LmHeadWeightMode::Nvfp4,
+                )
+                .unwrap()
+                .expect("lm_head_logits_scaled");
+                let got_logits = to_f32_vec(&logits);
+                let err = rel_l2(&got_logits, &want);
+                assert!(
+                    err < 1.5e-2,
+                    "lm_head scaled+softcap M={m}: rel_l2={err:.4e}"
+                );
+
+                let (ids, vals) = lm_head_greedy_argmax_scaled(
+                    &x,
+                    &w_q,
+                    Some(&s_q),
+                    Some(&outer_arr),
+                    softcap,
+                    LmHeadWeightMode::Nvfp4,
+                )
+                .unwrap()
+                .expect("lm_head_greedy_argmax_scaled");
+                MxArray::eval_arrays_with_context(&[&ids, &vals], "lm_head_argmax_eval").unwrap();
+                let got_ids = ids.to_int32().unwrap();
+                let got_vals = vals.to_float32().unwrap();
+                for r in 0..m {
+                    let row = &got_logits[r * v..(r + 1) * v];
+                    let (best_i, best_v) = row.iter().enumerate().fold(
+                        (0usize, f32::NEG_INFINITY),
+                        |(bi, bv), (i, &val)| {
+                            if val > bv { (i, val) } else { (bi, bv) }
+                        },
+                    );
+                    assert_eq!(
+                        got_ids[r], best_i as i32,
+                        "lm_head argmax id mismatch M={m} row={r}"
+                    );
+                    assert!(
+                        (got_vals[r] - best_v).abs() < 1e-4,
+                        "lm_head argmax val mismatch M={m} row={r}"
+                    );
+                }
+            }
+        }
+
+        // 3. Cold precompile smoke test (verifies all NVFP4 + DFlash2 entry names compile via NVRTC)
+        nvfp4_precompile_hot();
+        unsafe { sys::mlx_muse_glimmer_cuda_precompile() };
     }
 }

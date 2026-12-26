@@ -56,6 +56,7 @@ import { toast } from '../../lib/toast';
 import { useJson } from '../../lib/use-api';
 import { PageSection } from '../../shell/page';
 import { useChatHost } from '../chat/use-chat-host';
+import { IMessageRow } from './imessage-row';
 import styles from './integrations.module.css';
 import { OnePasswordRow } from './onepassword-row';
 import settingsStyles from './settings.module.css';
@@ -789,7 +790,7 @@ function GithubRow(): ReactElement {
   );
 }
 
-/** Settings, Integrations: Gmail, the GitHub CLI sign-in and 1Password, one row each. */
+/** Settings, Integrations: Gmail, the GitHub CLI sign-in, 1Password and iMessage, one row each. */
 export function IntegrationsTab(): ReactElement {
   return (
     <div className={settingsStyles.body}>
@@ -806,6 +807,7 @@ export function IntegrationsTab(): ReactElement {
           <GmailRow />
           <GithubRow />
           <OnePasswordRow />
+          <IMessageRow />
         </ConnectorList>
       </PageSection>
     </div>

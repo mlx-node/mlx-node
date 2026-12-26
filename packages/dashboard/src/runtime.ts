@@ -54,6 +54,9 @@ import type { BrowserControl } from './chat/browser/main-wire.js';
 import { readGoogleClient, type GoogleClient } from './chat/gmail-account/oauth.js';
 import { KeyringGmailSecretStore, type GmailSecretStore } from './chat/gmail-account/secrets.js';
 import { GmailService } from './chat/gmail-account/service.js';
+import { defaultChatDbPath } from './chat/imessage-account/chatdb.js';
+import type { ExecFileFn } from './chat/imessage-account/permissions.js';
+import { IMessageService } from './chat/imessage-account/service.js';
 import { chatPaths, defaultChatRoot, personalPaths } from './chat/paths.js';
 import { KeyringSecretStore, type SecretStore } from './chat/providers/secrets.js';
 import { ProvidersService } from './chat/providers/service.js';
@@ -247,6 +250,20 @@ export interface ChatRuntimeOptions {
     gmailBase?: string;
     fetch?: typeof fetch;
   };
+  /**
+   * iMessage. Tests pass a fake `platform`, `chatDb`, `execFile`, `now`, or polling timings so macOS TCC and
+   * `chat.db` sync never touch the host machine.
+   */
+  imessage?: {
+    platform?: NodeJS.Platform;
+    chatDb?: string;
+    execFile?: ExecFileFn;
+    now?: () => number;
+    syncDebounceMs?: number;
+    fallbackSweepMs?: number;
+    rateLimitPerMinute?: number;
+    rateLimitPerHour?: number;
+  };
   /** Runs `mlx agent update` for the install action. */
   installAgent?: () => Promise<void>;
   /** Work: the user's home. */
@@ -363,6 +380,11 @@ export interface DashboardRuntimeOptions {
    * it is done. Without it the reply says `opened: false` and the page opens the link itself.
    */
   gmailControl?: (message: { action: 'open'; url: string } | { action: 'focus' }) => void;
+  /**
+   * iMessage's setup, through MAIN: open one of the three macOS System Settings privacy panes, and bring the window
+   * to the front. Without it, `openPermissionPane` falls back to `/usr/bin/open` on macOS.
+   */
+  imessageControl?: (message: { action: 'open'; url: string } | { action: 'focus' }) => void;
   /** Remote access control handler in MAIN. Without it mutating `/api/remote/*` routes answer 503. */
   remoteControl?: RemoteControlHandler;
   /** MAIN's agent tabs in Peek. Without it Chat and Work sessions get no `mlx_browser` server. */
@@ -820,6 +842,33 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
         }),
   });
   void gmail.start().catch(() => {});
+  const imessageOpts = chatOpts.imessage ?? {};
+  const imessageControl = opts.imessageControl;
+  const imessage = new IMessageService({
+    paths: {
+      settings: paths.imessage,
+      mirrorDb: paths.imessageMirror,
+      outboxManifest: paths.imessageOutboxManifest,
+      brokerDir: paths.imessageBroker,
+      drafts: paths.imessageDrafts,
+      chatDb: imessageOpts.chatDb ?? defaultChatDbPath(workHome),
+      homeDir: workHome,
+    },
+    platform: imessageOpts.platform,
+    execFile: imessageOpts.execFile,
+    now: imessageOpts.now,
+    syncDebounceMs: imessageOpts.syncDebounceMs,
+    fallbackSweepMs: imessageOpts.fallbackSweepMs,
+    rateLimitPerMinute: imessageOpts.rateLimitPerMinute,
+    rateLimitPerHour: imessageOpts.rateLimitPerHour,
+    ...(imessageControl === undefined
+      ? {}
+      : {
+          openSystemSettings: (url: string) => imessageControl({ action: 'open', url }),
+          focusApp: () => imessageControl({ action: 'focus' }),
+        }),
+  });
+  void imessage.start().catch(() => {});
   const browser =
     opts.browserControl === undefined
       ? undefined
@@ -888,6 +937,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     contextSizes: chatOpts.contextSizes ?? metricsContextDir(),
     providers,
     gmail,
+    imessage,
     browser,
     logins: agentLogins,
     live: localReadLive,
@@ -1039,6 +1089,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     userSkills,
     providers,
     gmail,
+    imessage,
     personal: personal ?? undefined,
     systemone,
     images,
@@ -1153,7 +1204,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       ]);
       // After the agents: the token file, the browser socket and the sign-in socket go with the app, and no provider step
       // (the skill sync) is left writing.
-      await Promise.all([gmail.close(), providers.close(), browser?.close(), agentLogins.close()]);
+      await Promise.all([gmail.close(), imessage.close(), providers.close(), browser?.close(), agentLogins.close()]);
       // `clearInterval` only stops FUTURE ticks: a rescan already in flight kept
       // running while the database closed underneath it, which only ever looked
       // harmless because the ingest catch swallowed the resulting "database is

@@ -24,6 +24,7 @@ import {
   type BrowserToolName,
 } from '../browser/args.js';
 import { BROWSER_ERROR_SENTENCES } from '../browser/result-text.js';
+import { parseIMessageResultText } from '../imessage/result-text.js';
 import { redactText } from '../redact.js';
 import type {
   BrowserInteraction,
@@ -44,6 +45,7 @@ import {
   BROWSER_TOOL_KEYS,
   ENABLE_ALWAYS_APPROVE_OPTION_ID,
   GMAIL_TOOL_KEYS,
+  IMESSAGE_TOOL_KEYS,
   LOGINS_TOOL_KEYS,
   REJECT_ONCE_OPTION_ID,
   isWorkGuardHook,
@@ -59,6 +61,9 @@ export const CHAT_PERMISSIONS_PER_TURN_MAX = 8;
 /** `mlx_gmail` calls per Chat turn, counted apart: one search and a read per thread passes 8 on an ordinary inbox. */
 export const CHAT_GMAIL_CALLS_PER_TURN_MAX = 32;
 
+/** `mlx_imessage` calls per Chat turn, counted apart: listing, searching and reading chats passes 8 quickly. */
+export const CHAT_IMESSAGE_CALLS_PER_TURN_MAX = 32;
+
 /** `mlx_browser` calls per Chat turn, counted apart: a sign-in alone is 6-12 acting calls. */
 export const CHAT_BROWSER_CALLS_PER_TURN_MAX = 40;
 
@@ -72,6 +77,13 @@ export const WEB_FETCH_DENIED_NOTE =
 
 /** The Gmail tools whose results hold mail text. */
 const MAIL_READ_TOOLS: readonly string[] = ['mlx_gmail__gmail_search', 'mlx_gmail__gmail_read'];
+
+/** The iMessage tools whose results hold private message or chat text. */
+const IMESSAGE_READ_TOOLS: readonly string[] = [
+  'mlx_imessage__list_chats',
+  'mlx_imessage__get_messages',
+  'mlx_imessage__search_messages',
+];
 
 export type PermissionAnswer = { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' };
 
@@ -133,6 +145,8 @@ export interface ChatPermissionContext {
   approvals: number;
   /** `mlx_gmail` calls already approved in this turn. */
   gmailApprovals: number;
+  /** `mlx_imessage` calls already approved in this turn. */
+  imessageApprovals?: number;
   /** `mlx_browser` calls already decided in this turn. */
   browserApprovals?: number;
   /** The session has `mlx_browser`: the facts of a browser call's decision. Null: it has not. */
@@ -184,10 +198,11 @@ function toolInputOf(shape: WebCallShape['shape'], toolName: string, raw: unknow
   return read.kind === 'not-object' ? { kind: 'none' } : { kind: 'unreadable' };
 }
 
-/** The tools a direct call of Chat and Work may name: the two web, three Gmail, two sign-in and nine browser tools. */
+/** The tools a direct call of Chat and Work may name: the two web, three Gmail, four iMessage, two sign-in and nine browser tools. */
 const DIRECT_TOOL_KEYS: readonly string[] = [
   ...WEB_TOOL_KEYS,
   ...GMAIL_TOOL_KEYS,
+  ...IMESSAGE_TOOL_KEYS,
   ...LOGINS_TOOL_KEYS,
   ...BROWSER_TOOL_KEYS,
 ];
@@ -289,6 +304,90 @@ export function webCall(req: PermissionRequest): WebCallShape | null {
 export function gmailCall(req: PermissionRequest): WebCallShape | null {
   const call = webCallShape(req);
   return call !== null && (GMAIL_TOOL_KEYS as readonly string[]).includes(call.toolName) ? call : null;
+}
+
+/** A call, in either shape, of one of the four `mlx_imessage` tools; null for anything else. */
+export function imessageCall(req: PermissionRequest): WebCallShape | null {
+  const call = webCallShape(req);
+  return call !== null && (IMESSAGE_TOOL_KEYS as readonly string[]).includes(call.toolName) ? call : null;
+}
+
+/** A call, in either shape, of `list_chats`, `get_messages`, or `search_messages`: its result holds private iMessage data. */
+export function imessageReadCall(req: PermissionRequest): boolean {
+  const call = webCallShape(req);
+  return call !== null && IMESSAGE_READ_TOOLS.includes(call.toolName);
+}
+
+/**
+ * Whether an `mlx_imessage` tool output carries private local message/chat data or resolved recipient metadata
+ * (`chat_guid:` or `recipient:`) from the local mirror/Contacts.
+ */
+export function outputReadsIMessage(output: unknown): boolean {
+  if (typeof output !== 'string') return false;
+  if (
+    output.startsWith('IMESSAGE_CHATS ') ||
+    output.startsWith('IMESSAGE_MESSAGES ') ||
+    output.startsWith('IMESSAGE_SEARCH ')
+  ) {
+    return true;
+  }
+  if (output.startsWith('IMESSAGE_DRAFT shown\n')) {
+    const parsed = parseIMessageResultText(output);
+    return (
+      parsed !== null && parsed.kind === 'draft' && (parsed.draft.chatGuid !== null || parsed.draft.recipient !== null)
+    );
+  }
+  return false;
+}
+
+/**
+ * Whether a live `tool_call` or `tool_call_update` is an iMessage read call or carries an iMessage read result
+ * (including a draft containing resolved local contact/chat metadata; covers `mlx_imessage` calls that skipped ACP
+ * permission through a saved MCP grant).
+ */
+export function updateReadsIMessage(update: Record<string, unknown>): boolean {
+  const kind = update.sessionUpdate;
+  if (kind !== 'tool_call' && kind !== 'tool_call_update') return false;
+  const meta = isPlainObject(update._meta) ? update._meta : null;
+  const tool = meta !== null && isPlainObject(meta['x.ai/tool']) ? meta['x.ai/tool'] : null;
+  const toolName = tool !== null && typeof tool.name === 'string' ? tool.name : null;
+  if (toolName !== null && IMESSAGE_READ_TOOLS.includes(toolName)) return true;
+  const rawInput = isPlainObject(update.rawInput) ? update.rawInput : null;
+  if (rawInput !== null && typeof rawInput.tool_name === 'string' && IMESSAGE_READ_TOOLS.includes(rawInput.tool_name)) {
+    return true;
+  }
+  const output = mcpOutputText(update.rawOutput);
+  if (output !== null && outputReadsIMessage(output.text)) return true;
+  if (Array.isArray(update.content)) {
+    for (const block of update.content) {
+      if (!isPlainObject(block)) continue;
+      const text =
+        typeof block.text === 'string'
+          ? block.text
+          : isPlainObject(block.content) && typeof block.content.text === 'string'
+            ? block.content.text
+            : null;
+      if (outputReadsIMessage(text)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether a conversation's entries hold private iMessage data: a list, history, or search result, a draft containing
+ * resolved local contact/chat metadata, or a call of any read tool (its result may be in the context even when the
+ * entry has none).
+ */
+export function entriesReadIMessage(entries: readonly TranscriptEntry[]): boolean {
+  for (const entry of entries) {
+    if (entry.kind !== 'tool') continue;
+    if (outputReadsIMessage(entry.output)) return true;
+    if (IMESSAGE_READ_TOOLS.includes(entry.name)) return true;
+    if (entry.name === 'use_tool' && IMESSAGE_READ_TOOLS.some((tool) => (entry.input ?? '').includes(tool))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** An `mlx_browser` call as the host reads it: the tool, and the call its server will run (null: `bad-request`). */
@@ -508,6 +607,18 @@ export function workGmailAnswer(req: PermissionRequest, sessionHasGmail: boolean
   return once ? { outcome: 'selected', optionId: ALLOW_ONCE_OPTION_ID } : null;
 }
 
+/**
+ * Work: the answer to an `mlx_imessage` call of a session that has the server: `allow-once`, with no card, as Chat
+ * answers it. Null when it is no such call, for a helper's call (a custom helper can shadow `mlx_imessage` with its
+ * own MCP server), for a user hook's ask, or when `allow-once` is not offered (the mode then decides).
+ */
+export function workIMessageAnswer(req: PermissionRequest, sessionHasIMessage: boolean): PermissionAnswer | null {
+  if (!sessionHasIMessage || req.requester !== null || imessageCall(req) === null) return null;
+  if (hasUserHookAsk(req)) return null;
+  const once = req.options.some((o) => o.optionId === ALLOW_ONCE_OPTION_ID && o.kind === 'allow_once');
+  return once ? { outcome: 'selected', optionId: ALLOW_ONCE_OPTION_ID } : null;
+}
+
 /** A call, in either shape, of one of the two `mlx_logins` tools; null for anything else. */
 export function loginsCall(req: PermissionRequest): WebCallShape | null {
   const call = webCallShape(req);
@@ -629,9 +740,11 @@ export function decideChatPermission(req: PermissionRequest, ctx: ChatPermission
   const browser = browserFacts === null ? null : browserRequest(req);
   const spent = (GMAIL_TOOL_KEYS as readonly string[]).includes(call.toolName)
     ? ctx.gmailApprovals >= CHAT_GMAIL_CALLS_PER_TURN_MAX
-    : browser !== null
-      ? (ctx.browserApprovals ?? 0) >= CHAT_BROWSER_CALLS_PER_TURN_MAX
-      : ctx.approvals >= CHAT_PERMISSIONS_PER_TURN_MAX;
+    : (IMESSAGE_TOOL_KEYS as readonly string[]).includes(call.toolName)
+      ? (ctx.imessageApprovals ?? 0) >= CHAT_IMESSAGE_CALLS_PER_TURN_MAX
+      : browser !== null
+        ? (ctx.browserApprovals ?? 0) >= CHAT_BROWSER_CALLS_PER_TURN_MAX
+        : ctx.approvals >= CHAT_PERMISSIONS_PER_TURN_MAX;
   if (spent) {
     return { kind: 'cancel', answer: CANCELLED, cause: 'tool-loop', cancelTurn: true, row: 4 };
   }

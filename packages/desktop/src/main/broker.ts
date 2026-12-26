@@ -66,6 +66,12 @@
  * once the sign-in is done, `{type: 'mlx-gmail', action: 'focus'}`. Handed to {@link BrokerDeps.gmail} only from the
  * live child; anything else is reported and dropped.
  *
+ * ## iMessage
+ *
+ * iMessage's setup posts `{type: 'mlx-imessage', action: 'open', url}` (only the exact three macOS System Settings
+ * privacy pane URLs pass) and `{type: 'mlx-imessage', action: 'focus'}`. Handed to {@link BrokerDeps.imessage} only
+ * from the live child; anything else is reported and dropped.
+ *
  * ## Agent tabs
  *
  * The Control Panel's browser service posts `{type: 'mlx-browser-call', id, request}` and may post
@@ -139,6 +145,7 @@ import {
   readAppUpdateMessage,
   readEngineMessage,
   readGmailMessage,
+  readIMessageMessage,
   readOnePasswordCallMessage,
   readOnePasswordCancelMessage,
   readPanelMessage,
@@ -297,6 +304,8 @@ export type BrokerEvent =
   | { type: 'reveal-message-ignored'; why: RevealRefusal }
   /** An `mlx-gmail` message of another shape or address. Nothing was opened. */
   | { type: 'gmail-message-ignored' }
+  /** An `mlx-imessage` message of another shape or address. Nothing was opened. */
+  | { type: 'imessage-message-ignored' }
   /** An `mlx-remote-call` message whose shape or action is not known. Nothing was dispatched. */
   | { type: 'remote-call-message-ignored' }
   /** An `mlx-remote-port-ready` message whose shape is not known. Nothing was settled. */
@@ -351,6 +360,8 @@ export interface BrokerDeps<Target> {
   reveal?: RevealDeps;
   /** Gmail's sign-in: the system browser, and the window to the front. Absent: every `mlx-gmail` message is dropped. */
   gmail?: { open(url: string): void; focus(): void };
+  /** iMessage's setup: System Settings privacy panes, and the window to the front. Absent: every `mlx-imessage` message is dropped. */
+  imessage?: { open(url: string): void; focus(): void };
   /** Remote access action handler in MAIN. Absent: every `mlx-remote-call` receives a 503 `E_UNAVAILABLE` reply. */
   remoteCall?: (request: unknown) => Promise<unknown>;
   /** The window's agent tabs. Absent: every `mlx-browser-call` is answered `no-window`. */
@@ -678,6 +689,13 @@ export function createControlPanelBroker<Target>(
       if (gmail === 'invalid' || deps.gmail === undefined) deps.report({ type: 'gmail-message-ignored' });
       else if (gmail.action === 'open') deps.gmail.open(gmail.url);
       else deps.gmail.focus();
+      return;
+    }
+    const imessage = readIMessageMessage(value);
+    if (imessage !== null) {
+      if (imessage === 'invalid' || deps.imessage === undefined) deps.report({ type: 'imessage-message-ignored' });
+      else if (imessage.action === 'open') deps.imessage.open(imessage.url);
+      else deps.imessage.focus();
       return;
     }
     const remoteCall = readRemoteCallMessage(value);

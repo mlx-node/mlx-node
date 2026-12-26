@@ -26,6 +26,7 @@ import {
   FAILED,
   GOAL_COMPLETE,
   IMAGES_TITLE,
+  IMESSAGE_WAITS,
   MAIL_WAITS,
   MODEL_READY,
   MODELS_READY,
@@ -53,6 +54,8 @@ export interface NoticeSource {
   read(id: string): ConversationFacts | null;
   /** An email draft that the conversation wrote at `since` or later waits for Send. */
   draftWaits(id: string, since: number): Promise<boolean>;
+  /** An iMessage draft that the conversation wrote at `since` or later waits for Send. */
+  imessageDraftWaits?(id: string, since: number): Promise<boolean>;
 }
 
 /** `quiet`: the person stopped it, or it never went to the agent. */
@@ -330,8 +333,9 @@ export class NoticeTracker {
       period.held = true;
       return;
     }
-    let kind = this.endOf(c, period);
+    let kind: 'stuck' | 'failed' | 'goal' | 'mail' | 'imessage' | 'done' | null = this.endOf(c, period);
     if (kind === 'done' && (await this.draftWaits(id, period.startedAt))) kind = 'mail';
+    else if (kind === 'done' && (await this.imessageDraftWaits(id, period.startedAt))) kind = 'imessage';
     // Deleted, or at work again, while the drafts were read.
     if (this.closed || this.conversations.get(id) !== c || c.period !== period || period.end === null) return;
     // A newer end has its own look.
@@ -343,6 +347,7 @@ export class NoticeTracker {
       failed: FAILED,
       goal: GOAL_COMPLETE,
       mail: MAIL_WAITS,
+      imessage: IMESSAGE_WAITS,
       done: facts.mode === 'chat' ? DONE_IN_CHAT : DONE_IN_WORK,
     };
     const runs = kind === 'stuck' && period.goal !== 'stuck' ? this.stuckRuns(c, period) : [];
@@ -365,6 +370,14 @@ export class NoticeTracker {
   private async draftWaits(id: string, since: number): Promise<boolean> {
     try {
       return (await this.source?.draftWaits(id, since)) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async imessageDraftWaits(id: string, since: number): Promise<boolean> {
+    try {
+      return (await this.source?.imessageDraftWaits?.(id, since)) === true;
     } catch {
       return false;
     }

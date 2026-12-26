@@ -6226,8 +6226,21 @@ mod clef_row_gather_tests {
         assert_eq!(dq_rows.len(), 2 * 64);
         assert!(dq_rows.iter().all(|&v| (v - 2.0).abs() < 1e-4));
 
-        // concat_rows must refuse when either side has outer_scale; slice_rows must preserve it.
-        assert!(ql_gs.concat_rows(&ql_gs)?.is_none());
+        // concat_rows preserves NVFP4 outer_scale (and unscaled bias); slice_rows must preserve it too.
+        let merged = ql_gs
+            .concat_rows(&ql_gs)?
+            .expect("NVFP4 concat_rows should support outer_scale");
+        assert_eq!(merged.outer_scale().unwrap().to_float32()?[0], 2.0f32);
+        let y_merged = merged.forward(&x_f32)?.to_float32()?;
+        assert_eq!(y_merged.len(), 16);
+        for j in 0..16 {
+            let want = 128.0 + ((j % 8) + 1) as f32;
+            assert!(
+                (y_merged[j] - want).abs() < 1e-3,
+                "concat_rows col {j}: got {}, want {want}",
+                y_merged[j]
+            );
+        }
         let sliced = ql_gs.slice_rows(2, 6)?;
         assert_eq!(sliced.outer_scale().unwrap().to_float32()?[0], 2.0f32);
         let y_sl = sliced.forward(&x_f32)?.to_float32()?;

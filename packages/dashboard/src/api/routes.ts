@@ -162,6 +162,19 @@ import {
   handleImagesState,
   handleImagesUnload,
 } from './handlers/images.js';
+import {
+  handleIMessageChats,
+  handleIMessageDraftDiscard,
+  handleIMessageDraftNotSent,
+  handleIMessageDrafts,
+  handleIMessageDraftSend,
+  handleIMessagePermissionOpen,
+  handleIMessagePermissionPrompt,
+  handleIMessageRemoteControl,
+  handleIMessageState,
+  handleIMessageSwitches,
+  handleIMessageSync,
+} from './handlers/imessage.js';
 import { handleIngest } from './handlers/ingest.js';
 import {
   handleMetricsDistributions,
@@ -497,6 +510,18 @@ export const ROUTES: Route[] = [
   mainRoute('POST', '/api/gmail/conversations/:id/drafts/:call/send', handleGmailDraftSend),
   mainRoute('POST', '/api/gmail/conversations/:id/drafts/:call/discard', handleGmailDraftDiscard),
   mainRoute('POST', '/api/gmail/conversations/:id/drafts/:call/not-sent', handleGmailDraftNotSent),
+  // iMessage routes probe macOS TCC, sync the read-only local mirror, manage outbound drafts and remote control.
+  mainRoute('GET', '/api/imessage', handleIMessageState),
+  mainRoute('POST', '/api/imessage/permissions/open', handleIMessagePermissionOpen),
+  mainRoute('POST', '/api/imessage/permissions/prompt', handleIMessagePermissionPrompt),
+  mainRoute('POST', '/api/imessage/sync', handleIMessageSync),
+  mainRoute('PUT', '/api/imessage/switches', handleIMessageSwitches),
+  mainRoute('PUT', '/api/imessage/remote-control', handleIMessageRemoteControl),
+  mainRoute('GET', '/api/imessage/chats', handleIMessageChats),
+  mainRoute('GET', '/api/imessage/conversations/:id/drafts', handleIMessageDrafts),
+  mainRoute('POST', '/api/imessage/conversations/:id/drafts/:call/send', handleIMessageDraftSend),
+  mainRoute('POST', '/api/imessage/conversations/:id/drafts/:call/discard', handleIMessageDraftDiscard),
+  mainRoute('POST', '/api/imessage/conversations/:id/drafts/:call/not-sent', handleIMessageDraftNotSent),
   // gh runs as a child process and talks to the network, so its routes stay with the transport.
   mainRoute('GET', '/api/github/auth', handleGithubAuth),
   mainRoute('POST', '/api/github/auth/recheck', handleGithubAuthRecheck),

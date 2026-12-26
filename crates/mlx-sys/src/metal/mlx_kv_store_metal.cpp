@@ -42,6 +42,10 @@ const char* kQ4KEmbedBody =
 #include "metal/common/q4k_embed.metal.inc"
     ;
 
+const char* kQ6KEmbedBody =
+#include "metal/common/q6k_embed.metal.inc"
+    ;
+
 // Zero-size shared-buffer alias preserving `arr.offset()` verbatim, Metal
 // residency, intra-encoder RAW/WAR/WAW barriers, cross-CB fences, tracing,
 // and debug-graph verification while charging 0 to
@@ -98,6 +102,24 @@ struct KvStoreTensor {
 };
 static_assert(sizeof(KvStoreTensor) == 104, "KvStoreTensor layout");
 
+// Mirrors `KvWindowTailBatchedParams` in the kernel source.
+struct KvWindowTailBatchedParams {
+  int32_t num_lanes;
+  int32_t rows;
+  int32_t heads;
+  int32_t dims;
+  uint32_t elems_per_lane;
+  int32_t _pad;
+  int32_t offsets[8];
+  int64_t src_k_strides[4];
+  int64_t src_v_strides[4];
+  int64_t dst_k_strides[8][4];
+  int64_t dst_v_strides[8][4];
+};
+static_assert(sizeof(KvWindowTailBatchedParams) == 632 &&
+                  alignof(KvWindowTailBatchedParams) == 8,
+              "KvWindowTailBatchedParams layout");
+
 MTL::ComputePipelineState* kv_store_pipeline(metal::Device& device,
                                              bool table) {
   auto* library = device.get_library("mlx_node_kv_store_rows", [] {
@@ -106,6 +128,14 @@ MTL::ComputePipelineState* kv_store_pipeline(metal::Device& device,
   return device.get_kernel(
       table ? "mlx_node_kv_store_rows_table" : "mlx_node_kv_store_rows",
       library);
+}
+
+MTL::ComputePipelineState* kv_store_window_tail_batched_pipeline(
+    metal::Device& device) {
+  auto* library = device.get_library("mlx_node_kv_store_rows", [] {
+    return std::string(metal::utils()) + kKvStoreBody;
+  });
+  return device.get_kernel("mlx_node_kv_store_window_tail_batched", library);
 }
 
 uint64_t gpu_address(const array& a) {
@@ -319,6 +349,174 @@ class KvStoreWindowTail final : public fast::Custom {
                          const std::vector<int>&, const std::vector<array>&) override {
     throw std::runtime_error("KvStoreWindowTail is inference-only");
   }
+};
+
+// Batched multi-lane draft proposal tail store: writes all `num_lanes` (1..=8)
+// lanes' new K/V rows from `[num_lanes, H, T, D]` blocks directly into each
+// lane's `[1, H, view_len_l, D]` ring/window tail in ONE Metal dispatch with
+// zero Slice/Copy views and zero CB budget charge on persistent buffers.
+class KvStoreWindowTailBatched final : public fast::Custom {
+ public:
+  KvStoreWindowTailBatched(Stream stream, int num_lanes)
+      : Custom(stream,
+               [](std::vector<array>) -> std::vector<array> {
+                 throw std::runtime_error(
+                     "KvStoreWindowTailBatched has no fallback");
+               }),
+        num_lanes_(num_lanes) {}
+  DEFINE_NAME(KvStoreWindowTailBatched)
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const KvStoreWindowTailBatched*>(&other);
+    return rhs && rhs->num_lanes_ == num_lanes_;
+  }
+  std::vector<Shape> output_shapes(const std::vector<array>& in) override {
+    std::vector<Shape> shapes;
+    shapes.reserve(static_cast<size_t>(4 * num_lanes_));
+    for (int j = 0; j < 4 * num_lanes_; ++j) {
+      shapes.push_back(in[j].shape());
+    }
+    return shapes;
+  }
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("KvStoreWindowTailBatched requires Metal");
+  }
+  void eval_gpu(const std::vector<array>& in,
+                std::vector<array>& out) override {
+    const int n = num_lanes_;
+    if (n < 1 || n > 8 || in.size() != static_cast<size_t>(4 * n + 2) ||
+        out.size() != static_cast<size_t>(4 * n)) {
+      throw std::invalid_argument(
+          "KvStoreWindowTailBatched: arity mismatch");
+    }
+    const auto& block_k = in[4 * n];
+    const auto& block_v = in[4 * n + 1];
+    if (block_k.ndim() != 4 || block_v.ndim() != 4 ||
+        block_k.dtype() != bfloat16 || block_v.dtype() != bfloat16 ||
+        block_k.shape(0) != n || block_k.shape() != block_v.shape() ||
+        block_k.shape(1) < 1 || block_k.shape(2) < 1 || block_k.shape(3) < 1 ||
+        (block_k.offset() % 2) != 0 || (block_v.offset() % 2) != 0) {
+      throw std::invalid_argument(
+          "KvStoreWindowTailBatched: invalid block shape or alignment");
+    }
+    const int heads = block_k.shape(1);
+    const int rows = block_k.shape(2);
+    const int dims = block_k.shape(3);
+    const size_t elems_per_lane_sz =
+        size_t(heads) * size_t(rows) * size_t(dims);
+    if (elems_per_lane_sz == 0 ||
+        elems_per_lane_sz > std::numeric_limits<uint32_t>::max()) {
+      throw std::invalid_argument(
+          "KvStoreWindowTailBatched: lane element count overflow");
+    }
+    const void* bk_ptr = block_k.buffer().ptr();
+    const void* bv_ptr = block_v.buffer().ptr();
+    const void* seen_ptrs[16]{};
+    int seen_count = 0;
+
+    // Validate every destination before recording any write.
+    for (int l = 0; l < n; ++l) {
+      const int base = 4 * l;
+      for (int kv = 0; kv < 2; ++kv) {
+        const auto& full = in[base + kv];
+        const auto& view = in[base + 2 + kv];
+        if (full.ndim() != 4 || view.ndim() != 4 ||
+            full.dtype() != bfloat16 || view.dtype() != bfloat16 ||
+            full.shape(0) != 1 || !full.flags().row_contiguous ||
+            view.shape(0) != 1 || full.shape(1) != view.shape(1) ||
+            full.shape(3) != view.shape(3) || full.shape(1) != heads ||
+            full.shape(3) != dims || rows > view.shape(2) ||
+            full.buffer().ptr() != view.buffer().ptr() ||
+            view.strides() != full.strides() || view.offset() < full.offset() ||
+            (view.offset() % 2) != 0) {
+          throw std::invalid_argument(
+              "KvStoreWindowTailBatched: invalid window alias or shape");
+        }
+        const auto row_bytes = size_t(dims) * full.itemsize();
+        if (row_bytes == 0 ||
+            (view.offset() - full.offset()) % row_bytes != 0 ||
+            (view.offset() - full.offset()) / row_bytes +
+                    size_t(view.shape(2)) >
+                size_t(full.shape(2))) {
+          throw std::invalid_argument(
+              "KvStoreWindowTailBatched: view out of full buffer bounds");
+        }
+        const void* fp = full.buffer().ptr();
+        if (fp == bk_ptr || fp == bv_ptr) {
+          throw std::invalid_argument(
+              "KvStoreWindowTailBatched: window aliases source block");
+        }
+        for (int j = 0; j < seen_count; ++j) {
+          if (seen_ptrs[j] == fp) {
+            throw std::invalid_argument(
+                "KvStoreWindowTailBatched: duplicate window buffer across lanes");
+          }
+        }
+        seen_ptrs[seen_count++] = fp;
+      }
+      if (in[base + 2].shape() != in[base + 3].shape()) {
+        throw std::invalid_argument(
+            "KvStoreWindowTailBatched: mismatched K/V view shapes");
+      }
+    }
+
+    for (int j = 0; j < 4 * n; ++j) {
+      out[j].copy_shared_buffer(in[j]);
+    }
+
+    KvWindowTailBatchedParams p{};
+    p.num_lanes = n;
+    p.rows = rows;
+    p.heads = heads;
+    p.dims = dims;
+    p.elems_per_lane = static_cast<uint32_t>(elems_per_lane_sz);
+    for (int a = 0; a < 4; ++a) {
+      p.src_k_strides[a] = block_k.strides(a);
+      p.src_v_strides[a] = block_v.strides(a);
+    }
+    for (int l = 0; l < n; ++l) {
+      const auto& vk = out[4 * l + 2];
+      const auto& vv = out[4 * l + 3];
+      p.offsets[l] = vk.shape(2) - rows;
+      for (int a = 0; a < 4; ++a) {
+        p.dst_k_strides[l][a] = vk.strides(a);
+        p.dst_v_strides[l][a] = vv.strides(a);
+      }
+    }
+
+    auto* pipe =
+        kv_store_window_tail_batched_pipeline(metal::device(stream().device));
+    if (!pipe) {
+      throw std::runtime_error(
+          "KvStoreWindowTailBatched: Metal pipeline unavailable");
+    }
+    auto& encoder = metal::get_command_encoder(stream());
+    encoder.set_compute_pipeline_state(pipe);
+    for (int l = 0; l < 8; ++l) {
+      const int j = l < n ? l : 0;
+      bind_inplace_output(encoder, out[4 * j + 2], l);
+      bind_inplace_output(encoder, out[4 * j + 3], 8 + l);
+    }
+    encoder.set_input_array(block_k, 16);
+    encoder.set_input_array(block_v, 17);
+    encoder.set_bytes(p, 18);
+    // Register full-buffer aliases for command-buffer hazard tracking and
+    // debug verification even though the kernel addresses views.
+    for (int l = 0; l < n; ++l) {
+      bind_inplace_output(encoder, out[4 * l], 19);
+      bind_inplace_output(encoder, out[4 * l + 1], 19);
+    }
+    encoder.dispatch_threads(
+        MTL::Size(elems_per_lane_sz, static_cast<size_t>(2 * n), 1),
+        MTL::Size(256, 1, 1));
+  }
+  std::vector<array> vjp(const std::vector<array>&, const std::vector<array>&,
+                         const std::vector<int>&,
+                         const std::vector<array>&) override {
+    throw std::runtime_error("KvStoreWindowTailBatched is inference-only");
+  }
+
+ private:
+  int num_lanes_;
 };
 
 // The pooled index keys of complete blocks into a page pool's index plane
@@ -552,6 +750,158 @@ class Q4KEmbeddingLookup final : public fast::Custom {
   Dtype out_dtype_;
 };
 
+// Mirrors `Q6KEmbedParams` in `q6k_embed.metal.inc`.
+struct Q6KEmbedParams {
+  uint32_t num_tokens;
+  uint32_t vocab;
+  uint32_t k;
+  uint32_t flags;
+};
+static_assert(sizeof(Q6KEmbedParams) == 16, "Q6KEmbedParams layout");
+
+MTL::ComputePipelineState* q6k_embed_pipeline(metal::Device& device,
+                                              Dtype out_dtype) {
+  auto* library = device.get_library("mlx_node_q6k_embed", [] {
+    return std::string(metal::utils()) + kQ6KEmbedBody;
+  });
+  const char* name = out_dtype == bfloat16 ? "mlx_node_q6k_embed_bf16"
+                     : out_dtype == float16 ? "mlx_node_q6k_embed_f16"
+                                            : "mlx_node_q6k_embed_f32";
+  return device.get_kernel(name, library);
+}
+
+// 1-dispatch zero-budget Q6_K embedding lookup (row-major / Tiled64).
+// Inputs: (ids, w, scales, biases); Output: `[...ids.shape, K]` in `out_dtype`.
+// Binds the large packed table and companion tensors through
+// `zero_budget_alias` so repeated lookups in one CB (e.g. draft propose +
+// target verify, or 8K prefill) never charge `buffer_sizes_` or trigger
+// `reason="size"` CB splits.
+class Q6KEmbeddingLookup final : public fast::Custom {
+ public:
+  Q6KEmbeddingLookup(Stream stream, bool is_tiled64, int k, Dtype out_dtype)
+      : Custom(stream,
+               [](std::vector<array>) -> std::vector<array> {
+                 throw std::runtime_error("Q6KEmbeddingLookup has no fallback");
+               }),
+        is_tiled64_(is_tiled64),
+        k_(k),
+        out_dtype_(out_dtype) {}
+
+  DEFINE_NAME(Q6KEmbeddingLookup)
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto& o = static_cast<const Q6KEmbeddingLookup&>(other);
+    return is_tiled64_ == o.is_tiled64_ && k_ == o.k_ &&
+        out_dtype_ == o.out_dtype_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    auto out_shape = inputs[0].shape();
+    out_shape.push_back(k_);
+    return {std::move(out_shape)};
+  }
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("Q6KEmbeddingLookup requires Metal");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs,
+                std::vector<array>& outputs) override {
+    const auto& ids_in = inputs[0];
+    const auto& w_in = inputs[1];
+    const auto& scales_in = inputs[2];
+    const auto& biases_in = inputs[3];
+    auto& out = outputs[0];
+
+    if (ids_in.dtype() != int32 && ids_in.dtype() != uint32) {
+      throw std::invalid_argument(
+          "Q6KEmbeddingLookup: ids must be int32 or uint32");
+    }
+    if (k_ <= 0 || (k_ % 256) != 0) {
+      throw std::invalid_argument(
+          "Q6KEmbeddingLookup: k must be a positive multiple of 256");
+    }
+    if (w_in.ndim() != 2 || w_in.dtype() != uint32 || w_in.shape(0) <= 0 ||
+        w_in.shape(1) != (k_ / 16) * 3) {
+      throw std::invalid_argument(
+          "Q6KEmbeddingLookup: invalid weight shape/dtype");
+    }
+    const int vocab = w_in.shape(0);
+    if (is_tiled64_ && (vocab % 64 != 0)) {
+      throw std::invalid_argument(
+          "Q6KEmbeddingLookup: Tiled64 requires vocab % 64 == 0");
+    }
+    if (scales_in.ndim() != 2 || scales_in.dtype() != int8 ||
+        scales_in.shape(0) != vocab || scales_in.shape(1) != k_ / 16) {
+      throw std::invalid_argument(
+          "Q6KEmbeddingLookup: requires int8 [vocab, K/16] scales");
+    }
+    if (biases_in.ndim() != 2 || biases_in.dtype() != float16 ||
+        biases_in.shape(0) != vocab || biases_in.shape(1) != k_ / 256) {
+      throw std::invalid_argument(
+          "Q6KEmbeddingLookup: requires float16 [vocab, K/256] biases");
+    }
+    if (out.dtype() != bfloat16 && out.dtype() != float16 &&
+        out.dtype() != float32) {
+      throw std::invalid_argument(
+          "Q6KEmbeddingLookup: out_dtype must be bfloat16, float16, or float32");
+    }
+
+    out.set_data(allocator::malloc(out.nbytes()));
+    const size_t num_tokens = ids_in.size();
+    if (num_tokens == 0) {
+      return;
+    }
+    if (num_tokens > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+      throw std::invalid_argument("Q6KEmbeddingLookup: too many tokens");
+    }
+
+    auto& s = stream();
+    // Ensure row-contiguity BEFORE setting pipeline state because
+    // `contiguous_copy_gpu` dispatches onto the same CommandEncoder.
+    array ids = ensure_row_contiguous_metal(ids_in, s);
+    array w = ensure_row_contiguous_metal(w_in, s);
+    array scales = ensure_row_contiguous_metal(scales_in, s);
+    array biases = ensure_row_contiguous_metal(biases_in, s);
+
+    auto& device = metal::device(s.device);
+    auto& encoder = metal::get_command_encoder(s);
+    auto* pipeline = q6k_embed_pipeline(device, out.dtype());
+    encoder.set_compute_pipeline_state(pipeline);
+    encoder.set_input_array(ids, 0);
+    encoder.set_input_array(zero_budget_alias(w), 1);
+    encoder.set_input_array(zero_budget_alias(scales), 2);
+    encoder.set_input_array(zero_budget_alias(biases), 3);
+    encoder.set_output_array(out, 4);
+
+    Q6KEmbedParams params{
+        static_cast<uint32_t>(num_tokens),
+        static_cast<uint32_t>(vocab),
+        static_cast<uint32_t>(k_),
+        (is_tiled64_ ? 1u : 0u) | (ids.dtype() == int32 ? 2u : 0u)};
+    encoder.set_bytes(params, 5);
+
+    const uint32_t quarter_k = static_cast<uint32_t>(k_ / 4);
+    const uint32_t max_tg =
+        static_cast<uint32_t>(pipeline->maxTotalThreadsPerThreadgroup());
+    const uint32_t tg_x =
+        std::min<uint32_t>(256u, std::min<uint32_t>(quarter_k, max_tg));
+    encoder.dispatch_threads(MTL::Size(quarter_k, num_tokens, 1),
+                             MTL::Size(tg_x, 1, 1));
+  }
+
+  std::vector<array> vjp(const std::vector<array>&, const std::vector<array>&,
+                         const std::vector<int>&,
+                         const std::vector<array>&) override {
+    throw std::runtime_error("Q6KEmbeddingLookup is inference-only");
+  }
+
+ private:
+  bool is_tiled64_;
+  int k_;
+  Dtype out_dtype_;
+};
+
 void expect(bool ok, const char* what) {
   if (!ok) {
     throw std::invalid_argument(std::string("mlx_kv_store_rows: ") + what);
@@ -698,6 +1048,115 @@ extern "C" bool mlx_kv_store_window_tail(mlx_array* const* args, mlx_array** out
 #endif
 }
 
+// Batched multi-lane draft proposal tail store on Metal.
+// Inputs: `windows` (4 * num_lanes arrays: [full_k_0, full_v_0, view_k_0, view_v_0, ...]),
+// `block_keys` / `block_values` (`[num_lanes, H, T, D]` BF16).
+// Outputs: `4 * num_lanes` handles aliasing full buffers and written views.
+extern "C" bool mlx_kv_store_window_tail_batched(
+    mlx_array* const* windows,
+    mlx_array* block_keys,
+    mlx_array* block_values,
+    int32_t num_lanes,
+    mlx_array** out) {
+  if (out && num_lanes > 0 && num_lanes <= 8) {
+    for (int i = 0; i < 4 * num_lanes; ++i) {
+      out[i] = nullptr;
+    }
+  }
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!windows || !block_keys || !block_values || !out ||
+        num_lanes < 1 || num_lanes > 8 || !metal::is_available() ||
+        default_device() != Device::gpu) {
+      return false;
+    }
+    const auto& bk = *reinterpret_cast<array*>(block_keys);
+    const auto& bv = *reinterpret_cast<array*>(block_values);
+    if (bk.ndim() != 4 || bv.ndim() != 4 || bk.dtype() != bfloat16 ||
+        bv.dtype() != bfloat16 || bk.shape(0) != num_lanes ||
+        bk.shape() != bv.shape() || bk.shape(1) < 1 || bk.shape(2) < 1 ||
+        bk.shape(3) < 1) {
+      return false;
+    }
+    const int n_win = 4 * num_lanes;
+    std::vector<array> inputs;
+    inputs.reserve(static_cast<size_t>(n_win + 2));
+    std::vector<Shape> shapes;
+    shapes.reserve(static_cast<size_t>(n_win));
+    auto safe_buf_ptr = [](const array& arr) -> const void* {
+      return arr.data_shared_ptr() ? arr.buffer().ptr() : nullptr;
+    };
+    const void* bk_ptr = safe_buf_ptr(bk);
+    const void* bv_ptr = safe_buf_ptr(bv);
+    const void* seen_ptrs[16]{};
+    int seen_count = 0;
+    for (int l = 0; l < num_lanes; ++l) {
+      for (int j = 0; j < 4; ++j) {
+        mlx_array* h = windows[4 * l + j];
+        if (!h) {
+          return false;
+        }
+        const auto& a = *reinterpret_cast<array*>(h);
+        if (a.ndim() != 4 || a.dtype() != bfloat16 || a.shape(0) != 1 ||
+            a.shape(1) != bk.shape(1) || a.shape(3) != bk.shape(3)) {
+          return false;
+        }
+        if (j >= 2 && a.shape(2) < bk.shape(2)) {
+          return false;
+        }
+        if (j < 2) {
+          const void* fp = safe_buf_ptr(a);
+          if (fp != nullptr) {
+            if (fp == bk_ptr || fp == bv_ptr) {
+              return false;
+            }
+            for (int k = 0; k < seen_count; ++k) {
+              if (seen_ptrs[k] == fp) {
+                return false;
+              }
+            }
+            seen_ptrs[seen_count++] = fp;
+          }
+        }
+        inputs.push_back(a);
+        shapes.push_back(a.shape());
+      }
+      if (inputs[4 * l + 2].shape() != inputs[4 * l + 3].shape()) {
+        return false;
+      }
+    }
+    // Resolve the Metal pipeline inside the FFI boundary so environments with
+    // `MLX_METAL_RUNTIME_COMPILE=0` decline cleanly to the per-lane fallback.
+    if (kv_store_window_tail_batched_pipeline(metal::device(Device::gpu)) ==
+        nullptr) {
+      return false;
+    }
+    inputs.push_back(bk);
+    inputs.push_back(bv);
+    auto outputs = array::make_arrays(
+        std::move(shapes),
+        std::vector<Dtype>(static_cast<size_t>(n_win), bfloat16),
+        std::make_shared<KvStoreWindowTailBatched>(default_stream(Device::gpu),
+                                                   num_lanes),
+        std::move(inputs));
+    for (int i = 0; i < n_win; ++i) {
+      out[i] = reinterpret_cast<mlx_array*>(new array(std::move(outputs[i])));
+    }
+    return true;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "mlx_kv_store_window_tail_batched: %s\n", e.what());
+    return false;
+  }
+#else
+  (void)windows;
+  (void)block_keys;
+  (void)block_values;
+  (void)num_lanes;
+  (void)out;
+  return false;
+#endif
+}
+
 // Store `rows` (`[n, dim]`, the plane's dtype) into the index plane `plane`
 // (bf16 or f16, its last axis `dim`) at plane rows `slots` (int32 `[n]`), in
 // place. `out` receives the plane handle to adopt (same buffer). False
@@ -835,6 +1294,90 @@ extern "C" mlx_array* mlx_q4k_embedding_lookup(
   (void)biases_ptr;
   (void)is_tiled64;
   (void)is_uniform;
+  (void)out_dtype;
+  (void)k;
+  return nullptr;
+#endif
+}
+
+// 1-dispatch zero-budget Q6_K embedding lookup on Metal.
+// Returns nullptr on non-Metal hosts or unsupported inputs so the caller can
+// fall back cleanly to `take` + `kquant_dequantize`.
+extern "C" mlx_array* mlx_q6k_embedding_lookup(
+    mlx_array* ids_ptr, mlx_array* w_ptr, mlx_array* scales_ptr,
+    mlx_array* biases_ptr, bool is_tiled64, int32_t out_dtype, int32_t k) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!ids_ptr || !w_ptr || !scales_ptr || !biases_ptr) {
+      return nullptr;
+    }
+    if (!metal::is_available() || !(default_device() == Device::gpu)) {
+      return nullptr;
+    }
+    if (k <= 0 || (k % 256) != 0) {
+      return nullptr;
+    }
+    Dtype dt = bfloat16;
+    if (out_dtype == BFLOAT16) {
+      dt = bfloat16;
+    } else if (out_dtype == FLOAT16) {
+      dt = float16;
+    } else if (out_dtype == FLOAT32) {
+      dt = float32;
+    } else {
+      return nullptr;
+    }
+
+    const auto& ids = *reinterpret_cast<array*>(ids_ptr);
+    const auto& w = *reinterpret_cast<array*>(w_ptr);
+    const auto& scales = *reinterpret_cast<array*>(scales_ptr);
+    const auto& biases = *reinterpret_cast<array*>(biases_ptr);
+
+    if (ids.dtype() != int32 && ids.dtype() != uint32) {
+      return nullptr;
+    }
+    if (w.ndim() != 2 || w.dtype() != uint32 || w.shape(0) <= 0 ||
+        w.shape(1) != (k / 16) * 3) {
+      return nullptr;
+    }
+    const int vocab = w.shape(0);
+    if (is_tiled64 && (vocab % 64 != 0)) {
+      return nullptr;
+    }
+    if (scales.ndim() != 2 || scales.dtype() != int8 ||
+        scales.shape(0) != vocab || scales.shape(1) != k / 16) {
+      return nullptr;
+    }
+    if (biases.ndim() != 2 || biases.dtype() != float16 ||
+        biases.shape(0) != vocab || biases.shape(1) != k / 256) {
+      return nullptr;
+    }
+
+    // Resolve the Metal pipeline inside the FFI exception boundary so
+    // environments with `MLX_METAL_RUNTIME_COMPILE=0` decline cleanly
+    // (returning nullptr) and let callers take the prebuilt gather+dequant
+    // fallback instead of failing later in `eval_gpu`.
+    if (q6k_embed_pipeline(metal::device(Device::gpu), dt) == nullptr) {
+      return nullptr;
+    }
+
+    Shape out_shape = ids.shape();
+    out_shape.push_back(k);
+    auto outputs = array::make_arrays(
+        {std::move(out_shape)}, {dt},
+        std::make_shared<Q6KEmbeddingLookup>(default_stream(Device::gpu),
+                                             is_tiled64, k, dt),
+        {ids, w, scales, biases});
+    return reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
+  } catch (const std::exception&) {
+    return nullptr;
+  }
+#else
+  (void)ids_ptr;
+  (void)w_ptr;
+  (void)scales_ptr;
+  (void)biases_ptr;
+  (void)is_tiled64;
   (void)out_dtype;
   (void)k;
   return nullptr;

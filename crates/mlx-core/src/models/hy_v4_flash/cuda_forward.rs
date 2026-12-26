@@ -781,7 +781,7 @@ pub(crate) fn cuda_linear_bf16(
     match dense {
         Dense::Nvfp4 { w, scales } => {
             if m <= 16
-                && let Some(out) = hy4::nvfp4_few(&x_bf16, w, scales)?
+                && let Some(out) = hy4::nvfp4_few(&x_bf16, w, scales, prefill_mode)?
             {
                 return Ok(out);
             }

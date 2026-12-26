@@ -69,6 +69,29 @@ export function createRemoteScopedRuntime(runtime: PeerRuntime): RpcRuntime {
         return failure('E_FORBIDDEN', 'Gmail sign-in must be completed directly on the host Mac.');
       }
 
+      // Host-only iMessage actions (TCC permissions, switches, remote-control config, mirror sync, chat previews,
+      // outbound send) cannot be invoked from a remote peer.
+      if (
+        segments[0] === 'api' &&
+        segments[1] === 'imessage' &&
+        ((apiCall.method === 'POST' &&
+          segments.length === 4 &&
+          segments[2] === 'permissions' &&
+          (segments[3] === 'open' || segments[3] === 'prompt')) ||
+          (apiCall.method === 'PUT' &&
+            segments.length === 3 &&
+            (segments[2] === 'switches' || segments[2] === 'remote-control')) ||
+          (apiCall.method === 'POST' && segments.length === 3 && segments[2] === 'sync') ||
+          (apiCall.method === 'GET' && segments.length === 3 && segments[2] === 'chats') ||
+          (apiCall.method === 'POST' &&
+            segments.length === 7 &&
+            segments[2] === 'conversations' &&
+            segments[4] === 'drafts' &&
+            segments[6] === 'send'))
+      ) {
+        return failure('E_FORBIDDEN', 'This iMessage action can only be performed on the host Mac.');
+      }
+
       // A body the peer's side could not send is refused here, before any handler runs: a handler with no body to
       // read would otherwise act on the call.
       if (apiCall.bodyError !== undefined) return failure('E_BAD_REQUEST', apiCall.bodyError);

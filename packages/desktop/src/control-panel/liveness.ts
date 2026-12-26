@@ -201,6 +201,40 @@ export function readGmailMessage(value: unknown): GmailMessage | 'invalid' | nul
   return 'invalid';
 }
 
+/** iMessage's setup, posted by the panel on the parent port: a System Settings privacy pane, or the window up. */
+export type IMessageMessage =
+  | { type: 'mlx-imessage'; action: 'open'; url: string }
+  | { type: 'mlx-imessage'; action: 'focus' };
+
+/** The only System Settings privacy pane URLs `mlx-imessage` `open` may name. */
+export const IMESSAGE_PRIVACY_URLS: ReadonlySet<string> = new Set([
+  'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles',
+  'x-apple.systempreferences:com.apple.preference.security?Privacy_Automation',
+  'x-apple.systempreferences:com.apple.preference.security?Privacy_Contacts',
+]);
+
+/** Whether `text` is one of the exact allowed macOS System Settings privacy pane URLs for iMessage. */
+export function isIMessagePrivacyUrl(text: string): boolean {
+  return IMESSAGE_PRIVACY_URLS.has(text);
+}
+
+/**
+ * `{type: 'mlx-imessage', action: 'open', url}` with one of {@link IMESSAGE_PRIVACY_URLS}, or
+ * `{type: 'mlx-imessage', action: 'focus'}`, with exactly those keys; `invalid` for any other message of that type;
+ * null for a message of another type.
+ */
+export function readIMessageMessage(value: unknown): IMessageMessage | 'invalid' | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const v = value as Record<string, unknown>;
+  if (v.type !== 'mlx-imessage') return null;
+  const keys = Object.keys(v).length;
+  if (v.action === 'focus' && keys === 2) return { type: 'mlx-imessage', action: 'focus' };
+  if (v.action === 'open' && keys === 3 && typeof v.url === 'string' && isIMessagePrivacyUrl(v.url)) {
+    return { type: 'mlx-imessage', action: 'open', url: v.url };
+  }
+  return 'invalid';
+}
+
 /** MAIN's ping, as the child reads it. */
 export function readPing(value: unknown): PingMessage | null {
   if (typeof value !== 'object' || value === null) return null;

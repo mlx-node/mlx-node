@@ -1155,4 +1155,83 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
       rmSync(modelsDir, { recursive: true, force: true });
     }
   });
+
+  it('promotes Muse-Glimmer-1.5-30B NVFP4 on Spark with its win32/linux-only NVFP4 assistant companion', () => {
+    const modelsDir = mkdtempSync(join(tmpdir(), 'mlx-dashboard-muse15-'));
+    try {
+      const GIB = 2 ** 30;
+      const darwinItems = catalogWithState(modelsDir, 'darwin');
+      const darwinMuse = darwinItems.find((item) => item.label === 'Muse-Glimmer-1.5-30B')!;
+      expect(darwinMuse.builds.map((b) => [b.id, b.slug])).toEqual([['UD-Q4_K_XL', 'muse-glimmer-1.5-30b-gguf']]);
+      expect(darwinMuse.draft).toBeUndefined();
+
+      for (const [platform, sparkGpu] of [
+        ['win32', { backend: 'cuda', totalMemoryBytes: 102 * GIB, isUnifiedMemory: true }],
+        ['linux', { backend: 'cuda', totalMemoryBytes: 128 * GIB, isUnifiedMemory: true }],
+      ] as const) {
+        const items = catalogWithState(modelsDir, platform);
+        const muse = items.find((item) => item.label === 'Muse-Glimmer-1.5-30B')!;
+        expect(
+          muse.builds.map((b) => [b.id, b.slug, b.preferOnUnifiedCuda]),
+          platform,
+        ).toEqual([
+          ['UD-Q4_K_XL', 'muse-glimmer-1.5-30b-gguf', undefined],
+          ['NVFP4', 'muse-glimmer-1.5-30b-nvfp4', true],
+        ]);
+        expect(muse.draft, platform).toMatchObject({
+          label: 'Muse-Glimmer-1.5-30B NVFP4 Assistant',
+          hfRepo: 'meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant',
+          sizeGb: 1.74,
+          autoInstall: true,
+          slug: 'muse-glimmer-1.5-30b-nvfp4-assistant',
+          present: false,
+          installed: false,
+        });
+
+        const sparkMuse = catalogItemForHost(muse, {
+          totalMemBytes: 128 * GIB,
+          diskFreeBytes: null,
+          platform,
+          gpu: sparkGpu,
+        });
+        expect(
+          sparkMuse?.builds.map((b) => b.id),
+          `${platform} spark build order`,
+        ).toEqual(['NVFP4', 'UD-Q4_K_XL']);
+        expect(onboardingBuild(sparkMuse!, []).id, `${platform} spark onboarding build`).toBe('NVFP4');
+
+        const discreteMuse = catalogItemForHost(muse, {
+          totalMemBytes: 128 * GIB,
+          diskFreeBytes: null,
+          platform,
+          gpu: { backend: 'cuda', totalMemoryBytes: 24 * GIB, isUnifiedMemory: false },
+        });
+        expect(
+          discreteMuse?.builds.map((b) => b.id),
+          `${platform} discrete build order`,
+        ).toEqual(['UD-Q4_K_XL', 'NVFP4']);
+      }
+
+      // Installing the canonical NVFP4 assistant marks draft present + installed on win32/linux.
+      const draftDir = join(modelsDir, 'muse-glimmer-1.5-30b-nvfp4-assistant');
+      mkdirSync(draftDir, { recursive: true });
+      writeFileSync(join(draftDir, 'config.json'), JSON.stringify({ architectures: ['DFlash2DraftModel'] }));
+      writeFileSync(join(draftDir, 'model.safetensors'), 'nvfp4-draft');
+      writeFileSync(
+        join(draftDir, DOWNLOAD_COMPLETE_MARKER),
+        JSON.stringify({
+          repo: 'meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant',
+          revision: '12345678',
+          completedAt: '2026-12-24T00:00:00.000Z',
+          files: ['config.json', 'model.safetensors'],
+        }),
+      );
+      const after = catalogWithState(modelsDir, 'win32').find((item) => item.label === 'Muse-Glimmer-1.5-30B')!;
+      expect(after.draft?.present).toBe(true);
+      expect(after.draft?.installed).toBe(true);
+      expect(after.draft?.localRevision).toBe('12345678');
+    } finally {
+      rmSync(modelsDir, { recursive: true, force: true });
+    }
+  });
 });

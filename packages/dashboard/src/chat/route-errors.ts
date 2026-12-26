@@ -9,7 +9,14 @@ import { ApiError, type ApiErrorCode } from '../api/errors.js';
 import { AgentHostError, FAILURE_MESSAGES, InteractionError } from './agent/agent-host.js';
 import type { ChatFailureCode, WorkGitErrorCode } from './types.js';
 
-export type GuardedRoute = 'chat' | 'provider-key' | 'provider-validate' | 'provider-selection' | 'gmail' | 'personal';
+export type GuardedRoute =
+  | 'chat'
+  | 'provider-key'
+  | 'provider-validate'
+  | 'provider-selection'
+  | 'gmail'
+  | 'imessage'
+  | 'personal';
 
 const ROUTE_FAILURES: Readonly<Record<GuardedRoute, string>> = {
   chat: 'The agent could not be reached.',
@@ -17,6 +24,7 @@ const ROUTE_FAILURES: Readonly<Record<GuardedRoute, string>> = {
   'provider-validate': 'The provider could not be reached.',
   'provider-selection': 'Skills could not be installed.',
   gmail: 'Gmail could not be reached.',
+  imessage: 'iMessage could not be reached.',
   personal: 'Personal could not be reached.',
 };
 

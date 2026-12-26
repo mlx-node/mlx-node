@@ -14,7 +14,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vite-plus/test';
 
-import { PING_INTERVAL_MS } from '../src/control-panel/liveness.js';
+import { IMESSAGE_PRIVACY_URLS, isIMessagePrivacyUrl, PING_INTERVAL_MS } from '../src/control-panel/liveness.js';
 import { CONTROL_PANEL_BROKER_KILL_GRACE_MS } from '../src/control-panel/shutdown-timings.js';
 import { EXIT_STARTUP_FAILED } from '../src/inference/exit-codes.js';
 import {
@@ -1209,5 +1209,82 @@ describe('Gmail sign-in messages', () => {
     expect(opened).toEqual([]);
     expect(focused).toEqual([]);
     expect(h.events.filter((e) => e.type === 'gmail-message-ignored')).toHaveLength(1);
+  });
+});
+
+describe('iMessage setup messages', () => {
+  const ALL_FILES = 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles';
+  const AUTOMATION = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Automation';
+  const CONTACTS = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Contacts';
+
+  function withIMessage(): { h: ReturnType<typeof harness>; opened: string[]; focused: number[] } {
+    const h = harness();
+    const opened: string[] = [];
+    const focused: number[] = [];
+    h.deps.imessage = { open: (url) => opened.push(url), focus: () => focused.push(1) };
+    createControlPanelBroker(h.deps).attach(renderer());
+    return { h, opened, focused };
+  }
+
+  it('opens only the 3 exact System Settings privacy panes and brings the window up', () => {
+    expect([...IMESSAGE_PRIVACY_URLS]).toEqual([ALL_FILES, AUTOMATION, CONTACTS]);
+    expect(isIMessagePrivacyUrl(ALL_FILES)).toBe(true);
+    expect(isIMessagePrivacyUrl(AUTOMATION)).toBe(true);
+    expect(isIMessagePrivacyUrl(CONTACTS)).toBe(true);
+    expect(isIMessagePrivacyUrl('https://example.com')).toBe(false);
+
+    const { h, opened, focused } = withIMessage();
+    h.spawns[0].say({ type: 'mlx-imessage', action: 'open', url: ALL_FILES });
+    h.spawns[0].say({ type: 'mlx-imessage', action: 'open', url: AUTOMATION });
+    h.spawns[0].say({ type: 'mlx-imessage', action: 'open', url: CONTACTS });
+    h.spawns[0].say({ type: 'mlx-imessage', action: 'focus' });
+    expect(opened).toEqual([ALL_FILES, AUTOMATION, CONTACTS]);
+    expect(focused).toEqual([1]);
+    expect(h.events.filter((e) => e.type === 'imessage-message-ignored')).toEqual([]);
+  });
+
+  it.each<[string, unknown]>([
+    ['an https URL', { type: 'mlx-imessage', action: 'open', url: 'https://example.com' }],
+    ['a file URL', { type: 'mlx-imessage', action: 'open', url: 'file:///Users/u/Library/Messages/chat.db' }],
+    [
+      'another System Settings pane',
+      {
+        type: 'mlx-imessage',
+        action: 'open',
+        url: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Camera',
+      },
+    ],
+    ['a privacy URL with extra query', { type: 'mlx-imessage', action: 'open', url: `${ALL_FILES}&extra=1` }],
+    ['no url on open', { type: 'mlx-imessage', action: 'open' }],
+    ['a non-string url', { type: 'mlx-imessage', action: 'open', url: 123 }],
+    ['a key too many on open', { type: 'mlx-imessage', action: 'open', url: ALL_FILES, extra: true }],
+    ['a key too many on focus', { type: 'mlx-imessage', action: 'focus', url: ALL_FILES }],
+    ['an unknown action', { type: 'mlx-imessage', action: 'send' }],
+  ])('drops and reports %s', (_name, message) => {
+    const { h, opened, focused } = withIMessage();
+    h.spawns[0].say(message);
+    expect(opened).toEqual([]);
+    expect(focused).toEqual([]);
+    expect(h.events.filter((e) => e.type === 'imessage-message-ignored')).toHaveLength(1);
+  });
+
+  it('drops every iMessage message without deps.imessage, and drops one from a child that is gone', () => {
+    const h = harness();
+    createControlPanelBroker(h.deps).attach(renderer());
+    h.spawns[0].say({ type: 'mlx-imessage', action: 'open', url: ALL_FILES });
+    h.spawns[0].say({ type: 'mlx-imessage', action: 'focus' });
+    expect(h.events.filter((e) => e.type === 'imessage-message-ignored')).toHaveLength(2);
+
+    const g = harness();
+    const opened: string[] = [];
+    const focused: number[] = [];
+    g.deps.imessage = { open: (url) => opened.push(url), focus: () => focused.push(1) };
+    createControlPanelBroker(g.deps, { restart: { backoffBaseMs: 10 } }).attach(renderer());
+    const old = g.spawns[0];
+    old.exit(1);
+    old.say({ type: 'mlx-imessage', action: 'open', url: ALL_FILES });
+    old.say({ type: 'mlx-imessage', action: 'focus' });
+    expect(opened).toEqual([]);
+    expect(focused).toEqual([]);
   });
 });

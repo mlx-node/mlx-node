@@ -1040,6 +1040,17 @@ async function bootstrap(): Promise<void> {
         if (!quitting) controlPanel?.show();
       },
     },
+    imessage: {
+      open: (url) => {
+        if (quitting) return;
+        void shell.openExternal(url).catch((error: unknown) => {
+          console.error('[mlx] could not open the iMessage privacy settings pane:', error);
+        });
+      },
+      focus: () => {
+        if (!quitting) controlPanel?.show();
+      },
+    },
     remoteCall: (request) => {
       if (remoteManager === null) {
         return Promise.resolve({

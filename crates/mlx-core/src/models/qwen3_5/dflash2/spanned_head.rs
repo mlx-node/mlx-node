@@ -1099,7 +1099,7 @@ impl DFlash2Model {
         &self,
         target_head: EmbeddedLmHead<'_>,
     ) -> Result<Option<Arc<CachedDraftAf4G64>>> {
-        self.draft_af4g64_head_inner(target_head)
+        self.draft_af4g64_head_with_mode(target_head, true)
     }
 
     #[cfg(feature = "test-hooks")]
@@ -1108,12 +1108,13 @@ impl DFlash2Model {
         &self,
         target_head: EmbeddedLmHead<'_>,
     ) -> Result<Option<Arc<CachedDraftAf4G64>>> {
-        self.draft_af4g64_head_inner(target_head)
+        self.draft_af4g64_head_with_mode(target_head, true)
     }
 
-    fn draft_af4g64_head_inner(
+    fn draft_af4g64_head_with_mode(
         &self,
         target_head: EmbeddedLmHead<'_>,
+        allow_build_eval: bool,
     ) -> Result<Option<Arc<CachedDraftAf4G64>>> {
         if self.compiled.draft_af4g64_disabled.load(Ordering::Relaxed) {
             return Ok(None);
@@ -1160,6 +1161,9 @@ impl DFlash2Model {
                 }
                 _ => {}
             }
+        }
+        if !allow_build_eval {
+            return Ok(None);
         }
         let tile_for_metal = metal && crate::models::quant_dispatch::kquant_tiled_enabled();
         #[cfg(any(test, feature = "test-hooks"))]
@@ -1216,6 +1220,14 @@ impl DFlash2Model {
         &self,
         ql: &QuantizedLinear,
     ) -> Result<Option<Arc<SpannedDraftHeads>>> {
+        self.spanned_draft_heads_ql_with_mode(ql, true)
+    }
+
+    fn spanned_draft_heads_ql_with_mode(
+        &self,
+        ql: &QuantizedLinear,
+        allow_build_eval: bool,
+    ) -> Result<Option<Arc<SpannedDraftHeads>>> {
         let Some(layout) = self.effective_spanned_layout() else {
             return Ok(None);
         };
@@ -1266,6 +1278,9 @@ impl DFlash2Model {
         {
             return Ok(Some(Arc::clone(cached)));
         }
+        if !allow_build_eval {
+            return Ok(None);
+        }
         let Ok(low) = ql.slice_rows(0, layout.low_end) else {
             return Ok(None);
         };
@@ -1305,6 +1320,19 @@ impl DFlash2Model {
         target_head: Option<EmbeddedLmHead<'_>>,
         wide_vocab: bool,
     ) -> Result<Option<ResolvedDraftHead>> {
+        self.resolve_draft_head_with_mode(target_head, wide_vocab, true)
+    }
+
+    /// Like [`Self::resolve_draft_head`], but when `allow_build_eval` is
+    /// `false` (graph-only DecodeAhead), only returns already-materialized
+    /// cached heads and never triggers hidden synchronous `eval_packed_arrays`
+    /// or `eval_arrays_with_context` builds on cache miss.
+    pub(super) fn resolve_draft_head_with_mode(
+        &self,
+        target_head: Option<EmbeddedLmHead<'_>>,
+        wide_vocab: bool,
+        allow_build_eval: bool,
+    ) -> Result<Option<ResolvedDraftHead>> {
         let cuda = crate::accelerator::cuda_ops_available();
         let metal = crate::accelerator::metal_ops_available();
         let metal_enabled = metal
@@ -1317,7 +1345,7 @@ impl DFlash2Model {
             return Ok(None);
         };
         let want_spanned = spanned_head_enabled() && !wide_vocab;
-        if let Some(af4) = self.draft_af4g64_head(head)? {
+        if let Some(af4) = self.draft_af4g64_head_with_mode(head, allow_build_eval)? {
             if want_spanned && let Some(spanned) = af4.spanned.as_ref() {
                 return Ok(Some(ResolvedDraftHead::Spanned(Arc::clone(spanned))));
             }
@@ -1326,7 +1354,7 @@ impl DFlash2Model {
         if (cuda || (metal && self.compiled.draft_af4g64_opt_in))
             && want_spanned
             && let Some(ql) = head.as_quantized()
-            && let Some(spanned) = self.spanned_draft_heads_ql(ql)?
+            && let Some(spanned) = self.spanned_draft_heads_ql_with_mode(ql, allow_build_eval)?
         {
             return Ok(Some(ResolvedDraftHead::Spanned(spanned)));
         }

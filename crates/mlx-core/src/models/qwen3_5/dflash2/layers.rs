@@ -2,54 +2,7 @@ use mlx_sys as sys;
 use napi::bindgen_prelude::*;
 
 use super::cache::{DraftKvWindow, store_window_tail};
-use crate::accelerator::{ActiveBackend, active_backend};
 use crate::array::MxArray;
-
-unsafe extern "C" {
-    fn mlx_kv_store_window_tail_batched_cuda(
-        windows: *const *mut sys::mlx_array,
-        block_keys: *mut sys::mlx_array,
-        block_values: *mut sys::mlx_array,
-        num_lanes: i32,
-        out: *mut *mut sys::mlx_array,
-    ) -> bool;
-}
-
-fn store_window_tail_batched_cuda(
-    windows: &[MxArray],
-    block_keys: &MxArray,
-    block_values: &MxArray,
-    n: usize,
-) -> Result<Option<Vec<MxArray>>> {
-    if active_backend() != ActiveBackend::CudaGpu || n == 0 || n > 8 || windows.len() != n * 4 {
-        return Ok(None);
-    }
-    let mut win_ptrs = [std::ptr::null_mut(); 32];
-    for (dst, src) in win_ptrs.iter_mut().zip(windows.iter()) {
-        *dst = src.as_raw_ptr();
-    }
-    let mut raw_out = [std::ptr::null_mut(); 32];
-    let ok = unsafe {
-        mlx_kv_store_window_tail_batched_cuda(
-            win_ptrs.as_ptr(),
-            block_keys.as_raw_ptr(),
-            block_values.as_raw_ptr(),
-            n as i32,
-            raw_out.as_mut_ptr(),
-        )
-    };
-    if !ok {
-        return Ok(None);
-    }
-    let mut out = Vec::with_capacity(n * 4);
-    for &ptr in &raw_out[..n * 4] {
-        out.push(MxArray::from_handle(
-            ptr,
-            "kv_store_window_tail_batched_cuda",
-        )?);
-    }
-    Ok(Some(out))
-}
 use crate::array::attention::scaled_dot_product_attention;
 use crate::engine::dspark_turn::sliding_window_mask;
 use crate::models::quantized_linear::LinearProj;
@@ -115,6 +68,35 @@ pub fn memo_sliding_mask(
     Ok(mask)
 }
 
+struct RingMaskScratch {
+    buf: Vec<bool>,
+    /// `[lo, hi)` ranges currently set to `false` inside `buf[..all_true_len]`.
+    /// Every element outside these ranges is guaranteed to be `true`, so steady-
+    /// state post-wrap ring updates restore and patch only the ~1-2% masked slots
+    /// with zero heap allocations.
+    dirty_false: Vec<(usize, usize)>,
+    all_true_len: usize,
+}
+
+thread_local! {
+    static RING_MASK_SCRATCH: std::cell::RefCell<RingMaskScratch> =
+        const {
+            std::cell::RefCell::new(RingMaskScratch {
+                buf: Vec::new(),
+                dirty_false: Vec::new(),
+                all_true_len: 0,
+            })
+        };
+}
+
+#[inline]
+fn mark_ring_false(buf: &mut [bool], dirty: &mut Vec<(usize, usize)>, a: usize, b: usize) {
+    if a < b {
+        buf[a..b].fill(false);
+        dirty.push((a, b));
+    }
+}
+
 /// Splash `draft_attention_split_phase` over a wrapped ring: query row r
 /// (position `query_base + r`) sees the ring's live rows `[start, end)` no
 /// more than `window - 1` behind it, read in slot order, and every block
@@ -157,38 +139,84 @@ pub fn memo_ring_mask(
         .ok_or_else(|| Error::from_reason("DFlash2 ring mask size overflow"))?;
     let key_len_usize = key_len as usize;
     let slots_usize = slots as usize;
-    // Build the compact boolean mask directly on CPU (1-2 contiguous fills per
-    // row, ~16 KB for 8x2056) and upload via `from_bool`, avoiding 10+ tiny GPU
-    // scalar/comparison/concat dispatches per wave.
-    let mut visible = vec![false; total];
-    for r in 0..rows {
-        let query = query_base + r;
-        let row_off = (r as usize) * key_len_usize;
-        // Ring holds logical rows `[end - slots, end)`, with row `p` at slot `p.rem_euclid(slots)`.
-        let lo = start.max(end - slots).max(query - window + 1);
-        let hi = if causal { end.min(query + 1) } else { end };
-        if lo < hi {
-            let count = (hi - lo) as usize;
-            let s0 = lo.rem_euclid(slots) as usize;
-            let first = (slots_usize - s0).min(count);
-            visible[row_off + s0..row_off + s0 + first].fill(true);
-            if count > first {
-                visible[row_off..row_off + (count - first)].fill(true);
+    // Reuse a thread-local `true`-initialized scratch buffer so post-wrap slot
+    // advances touch only the ~1-2% masked slots (0 heap allocations) before
+    // uploading a fresh `[1, 1, rows, key_len]` boolean array via `from_bool`.
+    let mask = RING_MASK_SCRATCH.with(|cell| -> Result<MxArray> {
+        let mut scratch = cell.borrow_mut();
+        let RingMaskScratch {
+            buf,
+            dirty_false,
+            all_true_len,
+        } = &mut *scratch;
+        if *all_true_len == total && buf.len() == total {
+            for &(a, b) in dirty_false.iter() {
+                buf[a..b].fill(true);
+            }
+            dirty_false.clear();
+        } else {
+            dirty_false.clear();
+            buf.clear();
+            buf.resize(total, true);
+            *all_true_len = total;
+        }
+        for r in 0..rows {
+            let query = query_base + r;
+            let row_off = (r as usize) * key_len_usize;
+            // Ring holds logical rows `[end - slots, end)`, with row `p` at slot `p.rem_euclid(slots)`.
+            let lo = start.max(end - slots).max(query - window + 1);
+            let hi = if causal { end.min(query + 1) } else { end };
+            if lo >= hi {
+                mark_ring_false(buf, dirty_false, row_off, row_off + slots_usize);
+            } else {
+                let count = (hi - lo) as usize;
+                if count < slots_usize {
+                    let s0 = lo.rem_euclid(slots) as usize;
+                    let first = (slots_usize - s0).min(count);
+                    if count == first {
+                        mark_ring_false(buf, dirty_false, row_off, row_off + s0);
+                        mark_ring_false(
+                            buf,
+                            dirty_false,
+                            row_off + s0 + count,
+                            row_off + slots_usize,
+                        );
+                    } else {
+                        mark_ring_false(buf, dirty_false, row_off + (count - first), row_off + s0);
+                    }
+                }
+            }
+            // Tail proposal columns `j in 0..rows` sit at logical positions `end + j`.
+            let t_lo = (query - end - window + 1).clamp(0, rows);
+            let t_hi = if causal {
+                (query - end + 1).clamp(0, rows)
+            } else {
+                rows
+            };
+            if t_lo >= t_hi {
+                mark_ring_false(
+                    buf,
+                    dirty_false,
+                    row_off + slots_usize,
+                    row_off + key_len_usize,
+                );
+            } else {
+                mark_ring_false(
+                    buf,
+                    dirty_false,
+                    row_off + slots_usize,
+                    row_off + slots_usize + t_lo as usize,
+                );
+                mark_ring_false(
+                    buf,
+                    dirty_false,
+                    row_off + slots_usize + t_hi as usize,
+                    row_off + key_len_usize,
+                );
             }
         }
-        // Tail proposal columns `j in 0..rows` sit at logical positions `end + j`.
-        let t_lo = (query - end - window + 1).clamp(0, rows);
-        let t_hi = if causal {
-            (query - end + 1).clamp(0, rows)
-        } else {
-            rows
-        };
-        if t_lo < t_hi {
-            visible[row_off + slots_usize + t_lo as usize..row_off + slots_usize + t_hi as usize]
-                .fill(true);
-        }
-    }
-    let mask = MxArray::from_bool(&visible, &[1, 1, rows, key_len])?;
+        MxArray::from_bool(&buf[..total], &[1, 1, rows, key_len])
+    })?;
     *memo = Some((key, Some(mask.clone())));
     Ok(Some(mask))
 }
@@ -508,6 +536,11 @@ impl DFlash2Mlp {
         let rows = hidden.shape_at(1)?;
         match self.gate_up.as_ref().filter(|_| rows <= max_rows) {
             Some((gate_up, split)) => {
+                if let LinearProj::Quantized(ql) = gate_up
+                    && let Some(activated) = ql.try_cuda_nvfp4_swiglu_stacked(hidden, *split)?
+                {
+                    return Ok(activated);
+                }
                 let combined = gate_up.forward(hidden)?;
                 let last = combined.ndim()? - 1;
                 if combined.shape_at(last)? == *split * 2 {
@@ -901,7 +934,7 @@ impl DFlash2Layer {
         let mut lane_vs = Vec::with_capacity(n);
         let mut updated_buffers = Vec::with_capacity(n * 2);
         if let Some(stored) =
-            store_window_tail_batched_cuda(windows, &block_keys, &block_values, n)?
+            crate::kernels::kv::store_window_tail_batched(windows, &block_keys, &block_values, n)?
         {
             for i in 0..n {
                 updated_buffers.push(stored[i * 4].clone());
@@ -966,5 +999,113 @@ impl DFlash2Layer {
             &hidden,
         )?;
         Ok((output, updated_buffers))
+    }
+}
+
+#[cfg(test)]
+mod dflash2_nvfp4_mlp_tests {
+    use super::*;
+    use crate::array::DType;
+    use crate::models::quantized_linear::{
+        NVFP4_BITS, NVFP4_GROUP_SIZE, NVFP4_MODE, QuantizedLinear,
+    };
+
+    fn make_nvfp4_proj(seed: u64, n: usize, k: usize, outer_scale: f32) -> LinearProj {
+        let mut s = seed;
+        let vals: Vec<f32> = (0..n * k)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (((s >> 40) as u32) as f32 / ((1u32 << 24) as f32) * 2.0 - 1.0) / (k as f32).sqrt()
+            })
+            .collect();
+        let w = MxArray::from_float32(&vals, &[n as i64, k as i64]).unwrap();
+        let mut q = std::ptr::null_mut();
+        let mut sc = std::ptr::null_mut();
+        let mut b = std::ptr::null_mut();
+        assert!(unsafe {
+            sys::mlx_quantize(
+                w.as_raw_ptr(),
+                NVFP4_GROUP_SIZE,
+                NVFP4_BITS,
+                c"nvfp4".as_ptr(),
+                &mut q,
+                &mut sc,
+                &mut b,
+            )
+        });
+        let mut ql = QuantizedLinear::new(
+            MxArray::from_handle(q, "df2_nvfp4_w").unwrap(),
+            MxArray::from_handle(sc, "df2_nvfp4_s").unwrap(),
+            None,
+            None,
+            NVFP4_GROUP_SIZE,
+            NVFP4_BITS,
+            NVFP4_MODE.to_string(),
+        )
+        .with_outer_scale(MxArray::from_float32(&[outer_scale], &[1]).unwrap());
+        ql.eval_packed_arrays("df2_nvfp4").unwrap();
+        let _ = ql.ensure_cuda_device();
+        LinearProj::Quantized(ql)
+    }
+
+    #[test]
+    fn dflash2_mlp_gated_nvfp4_matches_unfused() {
+        if !crate::accelerator::cuda_ops_available() {
+            return;
+        }
+        let (n, k) = (128usize, 256usize);
+        let gate_ref = make_nvfp4_proj(11, n, k, 0.55);
+        let up_ref = make_nvfp4_proj(22, n, k, 1.25);
+        let down = make_nvfp4_proj(33, k, n, 0.9);
+        assert!(super::super::cache::kquant_rows_merge(
+            match &gate_ref {
+                LinearProj::Quantized(q) => q,
+                _ => unreachable!(),
+            },
+            &[n as i64]
+        ));
+        let mut merged = gate_ref
+            .concat_rows(&up_ref)
+            .unwrap()
+            .expect("DFlash2 NVFP4 gate_up merge must succeed");
+        let _ = merged.ensure_cuda_device();
+        let mlp = DFlash2Mlp {
+            gate_proj: merged.slice_rows(0, n as i64).unwrap(),
+            up_proj: merged.slice_rows(n as i64, (2 * n) as i64).unwrap(),
+            down_proj: down,
+            gate_up: Some((merged, n as i64)),
+        };
+
+        let mut st = 99u64;
+        let x_vals: Vec<f32> = (0..8 * k)
+            .map(|_| {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((st >> 40) as u32) as f32 / ((1u32 << 24) as f32) * 2.0 - 1.0
+            })
+            .collect();
+        let x = MxArray::from_float32(&x_vals, &[1, 8, k as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let got = mlp.gated(&x, 8).unwrap().astype(DType::Float32).unwrap();
+        let want = Activations::swiglu_compiled(
+            &gate_ref.forward(&x).unwrap(),
+            &up_ref.forward(&x).unwrap(),
+        )
+        .unwrap()
+        .astype(DType::Float32)
+        .unwrap();
+        MxArray::eval_arrays_with_context(&[&got, &want], "df2_nvfp4_gated_eval").unwrap();
+        let gv = got.to_float32().unwrap();
+        let wv = want.to_float32().unwrap();
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for (&a, &b) in gv.iter().zip(wv.iter()) {
+            let d = f64::from(a) - f64::from(b);
+            num += d * d;
+            den += f64::from(b) * f64::from(b);
+        }
+        let rel = (num.sqrt() / den.sqrt().max(1e-12)) as f32;
+        assert!(rel < 2.0e-2, "DFlash2Mlp NVFP4 gated rel_l2={rel:.4e}");
     }
 }

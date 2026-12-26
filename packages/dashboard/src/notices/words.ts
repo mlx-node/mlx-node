@@ -83,6 +83,7 @@ export function requestWords(asked: Interaction): RequestWords {
 export const DONE_IN_CHAT = 'The answer is ready.';
 export const DONE_IN_WORK = 'The work is finished.';
 export const MAIL_WAITS = 'An email draft waits for you.';
+export const IMESSAGE_WAITS = 'An iMessage draft waits for you.';
 export const GOAL_COMPLETE = 'The goal is complete.';
 export const STUCK = 'Paused. Only you can go on with it.';
 export const FAILED = 'Stopped because of a problem.';

@@ -108,4 +108,82 @@ METAL_FUNC void kv_store_copy(device uchar* dst, const device uchar* src,
                 p.dims, p.rows, p.heads, p.offset, p.src_strides,
                 p.dst_strides);
 }
+
+struct KvWindowTailBatchedParams {
+  int num_lanes;
+  int rows;
+  int heads;
+  int dims;
+  uint elems_per_lane;
+  int _pad;
+  int offsets[8];
+  long src_k_strides[4];
+  long src_v_strides[4];
+  long dst_k_strides[8][4];
+  long dst_v_strides[8][4];
+};
+
+[[kernel]] void mlx_node_kv_store_window_tail_batched(
+    device uchar* dst_k0 [[buffer(0)]], device uchar* dst_k1 [[buffer(1)]],
+    device uchar* dst_k2 [[buffer(2)]], device uchar* dst_k3 [[buffer(3)]],
+    device uchar* dst_k4 [[buffer(4)]], device uchar* dst_k5 [[buffer(5)]],
+    device uchar* dst_k6 [[buffer(6)]], device uchar* dst_k7 [[buffer(7)]],
+    device uchar* dst_v0 [[buffer(8)]], device uchar* dst_v1 [[buffer(9)]],
+    device uchar* dst_v2 [[buffer(10)]], device uchar* dst_v3 [[buffer(11)]],
+    device uchar* dst_v4 [[buffer(12)]], device uchar* dst_v5 [[buffer(13)]],
+    device uchar* dst_v6 [[buffer(14)]], device uchar* dst_v7 [[buffer(15)]],
+    const device uchar* src_k [[buffer(16)]],
+    const device uchar* src_v [[buffer(17)]],
+    constant KvWindowTailBatchedParams& p [[buffer(18)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint lane = gid.y >> 1;
+  const uint kv = gid.y & 1;
+  const uint e = gid.x;
+  if (lane >= uint(p.num_lanes) || e >= p.elems_per_lane) {
+    return;
+  }
+  device uchar* dst;
+  const device uchar* src = (kv == 0) ? src_k : src_v;
+  if (kv == 0) {
+    switch (lane) {
+      case 0: dst = dst_k0; break;
+      case 1: dst = dst_k1; break;
+      case 2: dst = dst_k2; break;
+      case 3: dst = dst_k3; break;
+      case 4: dst = dst_k4; break;
+      case 5: dst = dst_k5; break;
+      case 6: dst = dst_k6; break;
+      default: dst = dst_k7; break;
+    }
+  } else {
+    switch (lane) {
+      case 0: dst = dst_v0; break;
+      case 1: dst = dst_v1; break;
+      case 2: dst = dst_v2; break;
+      case 3: dst = dst_v3; break;
+      case 4: dst = dst_v4; break;
+      case 5: dst = dst_v5; break;
+      case 6: dst = dst_v6; break;
+      default: dst = dst_v7; break;
+    }
+  }
+  const uint dn = uint(p.dims);
+  const uint d = e % dn;
+  const uint t = (e / dn) % uint(p.rows);
+  const uint h = e / (dn * uint(p.rows));
+  const long s = (kv == 0)
+      ? (long(lane) * p.src_k_strides[0] + long(h) * p.src_k_strides[1] +
+         long(t) * p.src_k_strides[2] + long(d) * p.src_k_strides[3])
+      : (long(lane) * p.src_v_strides[0] + long(h) * p.src_v_strides[1] +
+         long(t) * p.src_v_strides[2] + long(d) * p.src_v_strides[3]);
+  const long o = (kv == 0)
+      ? (long(h) * p.dst_k_strides[lane][1] +
+         long(p.offsets[lane] + int(t)) * p.dst_k_strides[lane][2] +
+         long(d) * p.dst_k_strides[lane][3])
+      : (long(h) * p.dst_v_strides[lane][1] +
+         long(p.offsets[lane] + int(t)) * p.dst_v_strides[lane][2] +
+         long(d) * p.dst_v_strides[lane][3]);
+  reinterpret_cast<device ushort*>(dst)[o] =
+      reinterpret_cast<const device ushort*>(src)[s];
+}
 )"

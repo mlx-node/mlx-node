@@ -8,7 +8,8 @@
  * their NAX kernels, which every Metal build at the 26.2 floor compiles.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -409,10 +410,69 @@ describe('checkSpa', () => {
   });
 });
 
+function parsePlistBoolDict(xml: string): Record<string, boolean> {
+  let stripped = '';
+  let cursor = 0;
+  while (cursor < xml.length) {
+    const commentStart = xml.indexOf('<!--', cursor);
+    if (commentStart === -1) {
+      stripped += xml.slice(cursor);
+      break;
+    }
+    stripped += xml.slice(cursor, commentStart);
+    const commentEnd = xml.indexOf('-->', commentStart + 4);
+    if (commentEnd === -1) {
+      throw new Error('Unterminated XML comment in plist');
+    }
+    cursor = commentEnd + 3;
+  }
+
+  const dictStart = stripped.indexOf('<dict>');
+  const dictEnd = stripped.indexOf('</dict>', dictStart);
+  if (dictStart === -1 || dictEnd === -1) {
+    throw new Error('Missing <dict>...</dict> in plist');
+  }
+  const body = stripped.slice(dictStart + '<dict>'.length, dictEnd);
+  const entries: Record<string, boolean> = {};
+  let pos = 0;
+  while (pos < body.length) {
+    const tagStart = body.indexOf('<', pos);
+    if (tagStart === -1) break;
+    const tagEnd = body.indexOf('>', tagStart);
+    if (tagEnd === -1) throw new Error('Malformed XML tag in plist');
+    const tag = body.slice(tagStart, tagEnd + 1);
+    if (tag !== '<key>') {
+      throw new Error(`Unexpected tag inside plist <dict>: ${tag}`);
+    }
+    const keyClose = body.indexOf('</key>', tagEnd + 1);
+    if (keyClose === -1) throw new Error('Missing </key> in plist');
+    const key = body.slice(tagEnd + 1, keyClose).trim();
+
+    const valStart = body.indexOf('<', keyClose + '</key>'.length);
+    if (valStart === -1) throw new Error(`Missing value tag for key ${key}`);
+    const valEnd = body.indexOf('>', valStart);
+    if (valEnd === -1) throw new Error(`Malformed value tag for key ${key}`);
+    const valTag = body.slice(valStart, valEnd + 1);
+    if (valTag === '<true/>') {
+      entries[key] = true;
+    } else if (valTag === '<false/>') {
+      entries[key] = false;
+    } else {
+      throw new Error(`Unsupported value tag for key ${key}: ${valTag}`);
+    }
+    pos = valEnd + 1;
+  }
+  return entries;
+}
+
 describe('entitlementsFor', () => {
   const APP = '/out/Portato-darwin-arm64/Portato.app';
   const FW = `${APP}/Contents/Frameworks`;
-  const plists = { main: '/build/entitlements.mac.plist', plugin: '/build/entitlements.plugin.mac.plist' };
+  const plists = {
+    main: '/build/entitlements.mac.plist',
+    app: '/build/entitlements.app.mac.plist',
+    plugin: '/build/entitlements.plugin.mac.plist',
+  };
   const pick = (file: string): string => entitlementsFor(file, 'Portato', plists);
 
   it('gives the plugin plist to the Plugin helper bundle and everything inside it', () => {
@@ -421,21 +481,39 @@ describe('entitlementsFor', () => {
     expect(pick(`${FW}/Portato Helper (Plugin).app/Contents/MacOS/Portato Helper (Plugin)`)).toBe(plists.plugin);
   });
 
-  it('gives the main plist to every other bundle and binary', () => {
+  it('gives the app plist ONLY to the outer bundle and its main executable', () => {
+    expect(pick(APP)).toBe(plists.app);
+    expect(pick(`${APP}/`)).toBe(plists.app);
+    expect(pick(`${APP}/Contents/MacOS/Portato`)).toBe(plists.app);
+    expect(pick('Portato.app')).toBe(plists.app);
+    expect(pick('Portato.app/Contents/MacOS/Portato')).toBe(plists.app);
+  });
+
+  it('gives the minimal main plist to every nested helper, binary, framework, and addon', () => {
     for (const file of [
-      APP,
-      `${APP}/Contents/MacOS/Portato`,
       `${FW}/Portato Helper.app`,
       `${FW}/Portato Helper.app/Contents/MacOS/Portato Helper`,
       `${FW}/Portato Helper (GPU).app`,
+      `${FW}/Portato Helper (GPU).app/Contents/MacOS/Portato Helper (GPU)`,
+      `${FW}/Portato Helper (Renderer).app`,
       `${FW}/Portato Helper (Renderer).app/Contents/MacOS/Portato Helper (Renderer)`,
       `${FW}/Electron Framework.framework/Versions/A/Electron Framework`,
+      `${APP}/Contents/Resources/native/mlx-agent`,
       `${APP}/Contents/Resources/native/mlx-core.darwin-arm64.node`,
-      // Named like the bundle but not it: matched by whole path segment only.
+      // Nested bundles that share the outer app's name must NOT receive privacy entitlements.
+      `${FW}/Portato.app`,
+      `${FW}/Portato.app/Contents/MacOS/Portato`,
+      `${APP}/Contents/Resources/Portato.app`,
+      `${APP}/Contents/Resources/Portato.app/Contents/MacOS/Portato`,
+      `${APP}/Contents/MacOS/Portato.app`,
+      `${APP}/Contents/MacOS/OtherBinary`,
+      // Named like a target bundle but not it: matched by whole path segment only.
+      '/out/Portato-darwin-arm64/MyPortato.app',
+      '/out/Portato-darwin-arm64/Portato.app.bak',
       `${FW}/Portato Helper (Plugin).app.bak/x`,
       `${FW}/Other Helper (Plugin).app/Contents/MacOS/Other Helper (Plugin)`,
     ]) {
-      expect(pick(file)).toBe(plists.main);
+      expect(pick(file), file).toBe(plists.main);
     }
   });
 
@@ -452,6 +530,44 @@ describe('entitlementsFor', () => {
       plists.plugin,
       file,
     ]);
+    expect(codesignArgs({ file: APP, identity: 'Developer ID Application: X', entitlements: pick(APP) })).toEqual([
+      '--sign',
+      'Developer ID Application: X',
+      '--force',
+      '--timestamp',
+      '--options',
+      'runtime',
+      '--entitlements',
+      plists.app,
+      APP,
+    ]);
+  });
+
+  it('keeps on-disk entitlements.mac.plist minimal and scopes privacy entitlements to entitlements.app.mac.plist', () => {
+    const buildDir = join(import.meta.dirname, '..', 'build');
+    const mainPlistPath = join(buildDir, 'entitlements.mac.plist');
+    const appPlistPath = join(buildDir, 'entitlements.app.mac.plist');
+
+    const expectedMain = {
+      'com.apple.security.cs.allow-jit': true,
+    };
+    const expectedApp = {
+      'com.apple.security.cs.allow-jit': true,
+      'com.apple.security.automation.apple-events': true,
+      'com.apple.security.personal-information.addressbook': true,
+    };
+
+    expect(parsePlistBoolDict(readFileSync(mainPlistPath, 'utf-8'))).toStrictEqual(expectedMain);
+    expect(parsePlistBoolDict(readFileSync(appPlistPath, 'utf-8'))).toStrictEqual(expectedApp);
+
+    if (process.platform === 'darwin') {
+      expect(
+        JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', mainPlistPath], { encoding: 'utf-8' })),
+      ).toStrictEqual(expectedMain);
+      expect(
+        JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', appPlistPath], { encoding: 'utf-8' })),
+      ).toStrictEqual(expectedApp);
+    }
   });
 });
 

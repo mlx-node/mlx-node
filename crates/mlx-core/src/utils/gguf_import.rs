@@ -1215,6 +1215,40 @@ impl Run<'_, '_, '_> {
                 }
             }
         }
+        // Pre-allocate all unallocated GPU-repacked destinations for this
+        // window in ONE batched `alloc_gpu_uninit_batch` call (one CUDA stream
+        // sync per window instead of one per tensor).
+        if self.probe.panic_at_window != Some(w) {
+            let mut gpu_batch: Vec<(usize, GpuRepackKind, OutLayout)> = Vec::new();
+            for band in &windows[w].bands {
+                let state = &self.guard.states[band.tensor];
+                if matches!(state.dst, Dst::Empty)
+                    && let Route::Gpu(kind, layout) = state.route
+                    && !gpu_batch.iter().any(|&(idx, _, _)| idx == band.tensor)
+                {
+                    gpu_batch.push((band.tensor, kind, layout));
+                }
+            }
+            if !gpu_batch.is_empty() {
+                let items: Vec<(&GgufTensorInfo, GpuRepackKind, OutLayout)> = gpu_batch
+                    .iter()
+                    .map(|&(idx, kind, layout)| (&header.tensors[idx], kind, layout))
+                    .collect();
+                let allocated = RepackDst::alloc_gpu_batch_with_budget(&items, self.budget)?;
+                for ((idx, _, _), (dst, meta)) in gpu_batch.into_iter().zip(allocated) {
+                    for a in std::iter::once(&dst.weight)
+                        .chain(dst.scales.as_ref())
+                        .chain(dst.biases.as_ref())
+                    {
+                        self.probe.alloc(a.nbytes());
+                    }
+                    self.guard.states[idx].dst = Dst::GpuRepack {
+                        dst: Some(dst),
+                        k: meta.k,
+                    };
+                }
+            }
+        }
         let mut outputs = Vec::new();
         for band in &windows[w].bands {
             if self.probe.panic_at_window == Some(w) {

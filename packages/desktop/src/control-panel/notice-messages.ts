@@ -31,6 +31,7 @@ const KINDS: ReadonlySet<unknown> = new Set<NoticeKind>([
   'stuck',
   'done',
   'mail',
+  'imessage',
   'goal',
   'failed',
   'picture',

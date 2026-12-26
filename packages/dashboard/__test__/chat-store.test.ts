@@ -11,6 +11,7 @@
 import { afterEach, describe, expect, expectTypeOf, it } from 'vite-plus/test';
 
 import type * as ServerGmail from '../src/chat/gmail-account/types.js';
+import type * as ServerIMessage from '../src/chat/imessage-account/types.js';
 import type * as ServerProviders from '../src/chat/providers/types.js';
 import type * as Server from '../src/chat/types.js';
 import type { PersonalState } from '../src/personal/types.js';
@@ -24,6 +25,7 @@ import {
 import type * as Page from '../ui/src/lib/chat-types.js';
 import type { ConversationInfo } from '../ui/src/lib/chat-types.js';
 import type * as PageGmail from '../ui/src/lib/gmail-types.js';
+import type * as PageIMessage from '../ui/src/lib/imessage-types.js';
 import type * as PageProviders from '../ui/src/lib/providers-types.js';
 import { runView } from './helpers/run-views.js';
 import { READY_CHAT_HOST, stubApi, stubError, type ChatSync, type StubbedApi } from './render.js';
@@ -639,5 +641,17 @@ describe('the page copies of the Chat types', () => {
     expectTypeOf<PageGmail.GmailDraftsResponse>().toEqualTypeOf<ServerGmail.GmailDraftsResponse>();
     expectTypeOf<PageGmail.GmailDraftReply>().toEqualTypeOf<ServerGmail.GmailDraftReply>();
     expectTypeOf<PageGmail.GmailSendFailure>().toEqualTypeOf<ServerGmail.GmailSendFailure>();
+    expectTypeOf<PageIMessage.IMessageState>().toEqualTypeOf<ServerIMessage.IMessageState>();
+    expectTypeOf<PageIMessage.IMessageSwitchesInput>().toEqualTypeOf<ServerIMessage.IMessageSwitchesInput>();
+    expectTypeOf<PageIMessage.IMessageRemoteControlInput>().toEqualTypeOf<ServerIMessage.IMessageRemoteControlInput>();
+    expectTypeOf<PageIMessage.IMessagePermissionOpenInput>().toEqualTypeOf<ServerIMessage.IMessagePermissionOpenInput>();
+    expectTypeOf<PageIMessage.IMessagePermissionPromptInput>().toEqualTypeOf<ServerIMessage.IMessagePermissionPromptInput>();
+    expectTypeOf<PageIMessage.IMessageSendInput>().toEqualTypeOf<ServerIMessage.IMessageSendInput>();
+    expectTypeOf<PageIMessage.IMessageDraftRecord>().toEqualTypeOf<ServerIMessage.IMessageDraftRecord>();
+    expectTypeOf<PageIMessage.IMessageDraftsResponse>().toEqualTypeOf<ServerIMessage.IMessageDraftsResponse>();
+    expectTypeOf<PageIMessage.IMessageDraftReply>().toEqualTypeOf<ServerIMessage.IMessageDraftReply>();
+    expectTypeOf<PageIMessage.IMessageDraftReopenReply>().toEqualTypeOf<ServerIMessage.IMessageDraftReopenReply>();
+    expectTypeOf<PageIMessage.IMessageSendFailure>().toEqualTypeOf<ServerIMessage.IMessageSendFailure>();
+    expectTypeOf<PageIMessage.IMessageChatSummary>().toEqualTypeOf<ServerIMessage.IMessageChatSummary>();
   });
 });

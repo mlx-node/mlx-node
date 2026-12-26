@@ -40,9 +40,18 @@ struct Qwen4DenseNaxParams {
 static_assert(sizeof(Qwen4DenseNaxParams) == 16, "Qwen4DenseNaxParams ABI");
 
 #ifdef MLX_NODE_METAL_ENABLED
+inline array zero_budget_alias(const array& arr) {
+  array view(Shape{0}, arr.dtype(), nullptr, {});
+  view.copy_shared_buffer(
+      arr, Strides{1}, arr.flags(), /*data_size=*/0, /*offset=*/0);
+  return view;
+}
+
 enum class DenseNaxKernel : uint8_t {
   Q8M16 = 0,
+  Q8SymM8,
   Q8SymM16,
+  Q8SymM24,
   SplitReduce,
   Count,
 };
@@ -51,8 +60,12 @@ constexpr const char* dense_nax_kernel_symbol(DenseNaxKernel k) {
   switch (k) {
     case DenseNaxKernel::Q8M16:
       return "qwen4_q8_nax_m16";
+    case DenseNaxKernel::Q8SymM8:
+      return "qwen4_q8_sym_nax_m8";
     case DenseNaxKernel::Q8SymM16:
       return "qwen4_q8_sym_nax_m16";
+    case DenseNaxKernel::Q8SymM24:
+      return "qwen4_q8_sym_nax_m24";
     case DenseNaxKernel::SplitReduce:
       return "qwen4_q8_nax_split_reduce";
     case DenseNaxKernel::Count:
@@ -61,23 +74,73 @@ constexpr const char* dense_nax_kernel_symbol(DenseNaxKernel k) {
   return "";
 }
 
+struct DenseNaxPipeEntry {
+  MTL::ComputePipelineState* pipe = nullptr;
+  bool initialized = false;
+};
+
+bool metallib_has_dense_nax_symbol(metal::Device& d, const char* symbol) {
+  auto* lib = fast::paged::get_paged_attn_library(d);
+  if (!lib) {
+    return false;
+  }
+  if (auto* names = lib->functionNames()) {
+    for (NS::UInteger i = 0; i < names->count(); ++i) {
+      auto* name = names->object<NS::String>(i);
+      if (name && std::strcmp(name->utf8String(), symbol) == 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+MTL::ComputePipelineState* try_get_cached_dense_nax_pipe(
+    metal::Device& d,
+    DenseNaxKernel k) noexcept {
+  try {
+    static constexpr size_t kCount = static_cast<size_t>(DenseNaxKernel::Count);
+    auto* lib = fast::paged::get_paged_attn_library(d);
+    if (!lib) {
+      return nullptr;
+    }
+    thread_local const void* cached_dev = nullptr;
+    thread_local const void* cached_lib = nullptr;
+    thread_local std::array<DenseNaxPipeEntry, kCount> cache{};
+    const void* cur_dev = static_cast<const void*>(d.mtl_device());
+    const void* cur_lib = static_cast<const void*>(lib);
+    if (cached_dev != cur_dev || cached_lib != cur_lib) {
+      cache = {};
+      cached_dev = cur_dev;
+      cached_lib = cur_lib;
+    }
+    auto& entry = cache[static_cast<size_t>(k)];
+    if (entry.initialized) {
+      return entry.pipe;
+    }
+    entry.initialized = true;
+    const char* sym = dense_nax_kernel_symbol(k);
+    if (!metallib_has_dense_nax_symbol(d, sym)) {
+      entry.pipe = nullptr;
+      return nullptr;
+    }
+    entry.pipe = fast::paged::get_prebuilt_kernel(
+        d, "qwen4_dense_nax", "dense_nax", sym);
+    return entry.pipe;
+  } catch (...) {
+    return nullptr;
+  }
+}
+
 MTL::ComputePipelineState* get_cached_dense_nax_pipe(
     metal::Device& d,
     DenseNaxKernel k) {
-  static constexpr size_t kCount = static_cast<size_t>(DenseNaxKernel::Count);
-  thread_local const void* cached_dev = nullptr;
-  thread_local std::array<MTL::ComputePipelineState*, kCount> cache{};
-  const void* cur_dev = static_cast<const void*>(d.mtl_device());
-  if (cached_dev != cur_dev) {
-    cache.fill(nullptr);
-    cached_dev = cur_dev;
+  auto* pipe = try_get_cached_dense_nax_pipe(d, k);
+  if (pipe) {
+    return pipe;
   }
-  auto& slot = cache[static_cast<size_t>(k)];
-  if (!slot) {
-    slot = fast::paged::get_prebuilt_kernel(
-        d, "qwen4_dense_nax", "dense_nax", dense_nax_kernel_symbol(k));
-  }
-  return slot;
+  return fast::paged::get_prebuilt_kernel(
+      d, "qwen4_dense_nax", "dense_nax", dense_nax_kernel_symbol(k));
 }
 
 uint32_t choose_splits_for_tiles(uint32_t tiles, uint32_t k, uint32_t cores) {
@@ -142,44 +205,60 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>& inputs, array& out) {
   const uint32_t k = static_cast<uint32_t>(x.shape(-1));
   const uint32_t m = static_cast<uint32_t>(x.size() / k);
   const uint32_t n = static_cast<uint32_t>(w.shape(0));
-  const uint32_t grid_z = (m + 15u) / 16u;
   if (symmetric_) {
     if (m < 1u || m > 32u || k < 64u || (k % 64u) != 0u || n < 1u) {
       throw std::invalid_argument("Qwen4DenseSymNax replay shape out of range");
     }
     out.set_data(allocator::malloc(out.nbytes()));
 
+    MTL::ComputePipelineState* sym_pipe = nullptr;
+    uint32_t sym_grid_z = (m + 15u) / 16u;
+    if (m <= 8u) {
+      sym_pipe = try_get_cached_dense_nax_pipe(d, DenseNaxKernel::Q8SymM8);
+      if (sym_pipe) {
+        sym_grid_z = 1u;
+      }
+    } else if (m > 16u && m <= 24u) {
+      sym_pipe = try_get_cached_dense_nax_pipe(d, DenseNaxKernel::Q8SymM24);
+      if (sym_pipe) {
+        sym_grid_z = 1u;
+      }
+    }
+    if (!sym_pipe) {
+      sym_pipe = get_cached_dense_nax_pipe(d, DenseNaxKernel::Q8SymM16);
+      sym_grid_z = (m + 15u) / 16u;
+    }
+
     const uint32_t cores = static_cast<uint32_t>(std::max(1, mlx_gpu_core_count()));
     const uint32_t grid_x = (n + 127u) / 128u;
-    const uint32_t splits = choose_splits_for_tiles(grid_x * grid_z, k, cores);
+    const uint32_t splits = choose_splits_for_tiles(grid_x * sym_grid_z, k, cores);
     const Qwen4DenseNaxParams params{m, n, k, splits};
     const float dummy_f32 = 0.0f;
 
     if (splits == 1u) {
-      enc.set_compute_pipeline_state(
-          get_cached_dense_nax_pipe(d, DenseNaxKernel::Q8SymM16));
-      enc.set_input_array_with_budget(w, 0, 0);
-      enc.set_input_array_with_budget(scales, 1, 0);
+      enc.set_compute_pipeline_state(sym_pipe);
+      enc.set_input_array(zero_budget_alias(w), 0);
+      enc.set_input_array(zero_budget_alias(scales), 1);
       enc.set_input_array(x, 2);
       enc.set_output_array(out, 3);
       enc.set_bytes(dummy_f32, 4);
       enc.set_bytes(params, 5);
-      enc.dispatch_threadgroups(MTL::Size(grid_x, 1u, grid_z), MTL::Size(128u, 1u, 1u));
+      enc.dispatch_threadgroups(
+          MTL::Size(grid_x, 1u, sym_grid_z), MTL::Size(128u, 1u, 1u));
     } else {
       array partials({static_cast<int>(splits * m * n)}, float32, nullptr, {});
       partials.set_data(allocator::malloc(partials.nbytes()));
       enc.add_temporary(partials);
 
-      enc.set_compute_pipeline_state(
-          get_cached_dense_nax_pipe(d, DenseNaxKernel::Q8SymM16));
-      enc.set_input_array_with_budget(w, 0, 0);
-      enc.set_input_array_with_budget(scales, 1, 0);
+      enc.set_compute_pipeline_state(sym_pipe);
+      enc.set_input_array(zero_budget_alias(w), 0);
+      enc.set_input_array(zero_budget_alias(scales), 1);
       enc.set_input_array(x, 2);
       enc.set_bytes(dummy_f32, 3);
       enc.set_output_array(partials, 4);
       enc.set_bytes(params, 5);
       enc.dispatch_threadgroups(
-          MTL::Size(grid_x, splits, grid_z), MTL::Size(128u, 1u, 1u));
+          MTL::Size(grid_x, splits, sym_grid_z), MTL::Size(128u, 1u, 1u));
 
       enc.set_compute_pipeline_state(
           get_cached_dense_nax_pipe(d, DenseNaxKernel::SplitReduce));
@@ -193,6 +272,7 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
+  const uint32_t grid_z = (m + 15u) / 16u;
   const array& biases = bound[3];
   if (m < 1u || m > 32u || k < 64u || (k % 64u) != 0u ||
       n < 64u || (n % 64u) != 0u) {
@@ -209,9 +289,9 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (splits == 1u) {
     enc.set_compute_pipeline_state(
         get_cached_dense_nax_pipe(d, DenseNaxKernel::Q8M16));
-    enc.set_input_array_with_budget(w, 0, 0);
-    enc.set_input_array_with_budget(scales, 1, 0);
-    enc.set_input_array_with_budget(biases, 2, 0);
+    enc.set_input_array(zero_budget_alias(w), 0);
+    enc.set_input_array(zero_budget_alias(scales), 1);
+    enc.set_input_array(zero_budget_alias(biases), 2);
     enc.set_input_array(x, 3);
     enc.set_output_array(out, 4);
     enc.set_bytes(dummy_f32, 5);
@@ -224,9 +304,9 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>& inputs, array& out) {
 
     enc.set_compute_pipeline_state(
         get_cached_dense_nax_pipe(d, DenseNaxKernel::Q8M16));
-    enc.set_input_array_with_budget(w, 0, 0);
-    enc.set_input_array_with_budget(scales, 1, 0);
-    enc.set_input_array_with_budget(biases, 2, 0);
+    enc.set_input_array(zero_budget_alias(w), 0);
+    enc.set_input_array(zero_budget_alias(scales), 1);
+    enc.set_input_array(zero_budget_alias(biases), 2);
     enc.set_input_array(x, 3);
     enc.set_bytes(dummy_f32, 4);
     enc.set_output_array(partials, 5);
@@ -250,15 +330,25 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>&, array&) {
 }
 #endif
 
-bool available() {
+bool available(bool symmetric) {
 #ifdef MLX_NODE_METAL_ENABLED
-  return !mlx::core::qwen4_precision::nax_disabled() &&
-      !detail::in_grad_tracing() &&
-      default_device() == Device::gpu &&
-      is_available(Device::gpu) &&
-      metal::is_nax_available() &&
-      metal::device(Device::gpu).get_architecture_gen() >= 17;
+  if (mlx::core::qwen4_precision::nax_disabled() ||
+      detail::in_grad_tracing() ||
+      default_device() != Device::gpu ||
+      !is_available(Device::gpu) ||
+      !metal::is_nax_available()) {
+    return false;
+  }
+  auto& d = metal::device(Device::gpu);
+  if (d.get_architecture_gen() < 17) {
+    return false;
+  }
+  const DenseNaxKernel base_k =
+      symmetric ? DenseNaxKernel::Q8SymM16 : DenseNaxKernel::Q8M16;
+  return try_get_cached_dense_nax_pipe(d, base_k) != nullptr &&
+      try_get_cached_dense_nax_pipe(d, DenseNaxKernel::SplitReduce) != nullptr;
 #else
+  (void)symmetric;
   return false;
 #endif
 }
@@ -275,7 +365,7 @@ extern "C" mlx_array* mlx_qwen4_dense_nax(
 #ifdef MLX_NODE_METAL_ENABLED
   try {
     if (!input || !weight || !scales || !biases ||
-        !mlx::core::qwen4_dense_nax::available()) {
+        !mlx::core::qwen4_dense_nax::available(/*symmetric=*/false)) {
       return nullptr;
     }
     const auto& x = *reinterpret_cast<mlx::core::array*>(input);
@@ -329,7 +419,7 @@ extern "C" mlx_array* mlx_qwen4_dense_sym_nax(
 #ifdef MLX_NODE_METAL_ENABLED
   try {
     if (!input || !weight || !scales ||
-        !mlx::core::qwen4_dense_nax::available()) {
+        !mlx::core::qwen4_dense_nax::available(/*symmetric=*/true)) {
       return nullptr;
     }
     const auto& x = *reinterpret_cast<mlx::core::array*>(input);

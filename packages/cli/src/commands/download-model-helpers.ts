@@ -7,12 +7,18 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   statSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 
 import type { ListFileEntry } from '@huggingface/hub';
 import { familyDataFor, matchFamily, type ModelFamilyData } from '@mlx-node/lm/family-data';
+import {
+  isValidMuseDFlashGgufSync,
+  parseMuseTargetGeometryFromConfig,
+  type MuseDFlashTargetGeometry,
+} from '@mlx-node/lm/gguf-metadata';
 import {
   ggufHeaderModelType,
   readGgufArchitecture,
@@ -24,9 +30,11 @@ import {
   ggufProjectorChecksParent,
   ggufSplitPart,
   isGgufCompanionName,
+  isGgufDraftName,
   isGgufEngramName,
   isGgufProjectorName,
   parseGgufFileName,
+  pickGgufDraft,
   pickGgufEngramName,
   pickGgufProjector,
   type NemoChonkSplitShardGroup,
@@ -289,6 +297,340 @@ export async function globSetLacksProjector(
     if (conflicts.length > 0 || add.some(({ path }) => !hasLocal(path))) return true;
   }
   return false;
+}
+
+export interface GgufDraftConflict {
+  readonly weight: string;
+  readonly tied: readonly string[];
+}
+
+export interface GgufDraftPlan {
+  /** Repo paths the selection gains, each with the weight it serves. */
+  readonly add: readonly { readonly path: string; readonly weight: string }[];
+  /**
+   * Weights whose loader takes a DFlash draft and get none, with the repo paths tied at the best precision when
+   * ambiguous.
+   */
+  readonly without: readonly {
+    readonly weight: string;
+    readonly tied: readonly string[];
+  }[];
+  /**
+   * Weights whose selection already includes multiple tied drafts at the best precision: downloading all of them would
+   * leave an ambiguous checkpoint the native loader refuses.
+   */
+  readonly conflicts: readonly GgufDraftConflict[];
+}
+
+const DRAFT_SCAN_SUBDIRS = ['dflash', 'draft'] as const;
+
+function relativeToFolder(path: string, folder: string): string | undefined {
+  if (folder === '.') return path;
+  const prefix = `${folder}/`;
+  return path.startsWith(prefix) ? path.slice(prefix.length) : undefined;
+}
+
+function resolveInFolder(rel: string, folder: string): string {
+  return folder === '.' ? rel : `${folder}/${rel}`;
+}
+
+/**
+ * List existing valid DFlash draft GGUF files currently on disk in each target's folder and its `dflash/` and `draft/`
+ * subdirectories, returned as sorted unique repo-relative paths.
+ *
+ * Matches native `muse_glimmer_native_draft` eligibility: skips unreadable/corrupt, non-DFlash, malformed, or
+ * target-incompatible local files and deduplicates symlink aliases that resolve to the same canonical file within a
+ * target folder. For each target folder, prefers `<folder>/config.json` when present and valid, falling back to
+ * `opts.targetGeometry`.
+ */
+export function listExistingGgufDrafts(
+  outputDir: string,
+  targets: readonly (readonly string[])[],
+  opts?: {
+    readonly pruneSet?: ReadonlySet<string>;
+    readonly preferredPaths?: ReadonlySet<string>;
+    readonly targetGeometry?: MuseDFlashTargetGeometry | null;
+  },
+): string[] {
+  const folders = new Set<string>();
+  for (const target of targets) {
+    if (target.length > 0) folders.add(dirname(target[0]));
+  }
+  const pruneSet = opts?.pruneSet;
+  const preferredPaths = opts?.preferredPaths;
+  const fallbackGeometry = opts?.targetGeometry ?? null;
+  const found = new Set<string>();
+  for (const folder of folders) {
+    const folderDir = folder === '.' ? outputDir : join(outputDir, folder);
+    const localConfig = readJsonConfigObjectSync(folderDir, 'config.json');
+    const folderGeometry =
+      (localConfig !== undefined ? parseMuseTargetGeometryFromConfig(localConfig) : null) ?? fallbackGeometry;
+    // Deduplicate symlink aliases per target folder while retaining the highest-ranked
+    // alias (or an alias already in `preferredPaths` on a same-tier tie).
+    const byCanonical = new Map<string, { readonly rel: string; readonly repoRel: string }>();
+    const scanDir = (subdir?: string): void => {
+      const dir = subdir === undefined ? folderDir : join(folderDir, subdir);
+      let entries: string[];
+      try {
+        entries = readdirSync(dir).sort();
+      } catch {
+        return;
+      }
+      for (const name of entries) {
+        if (!isGgufDraftName(name)) continue;
+        const rel = subdir === undefined ? name : `${subdir}/${name}`;
+        const repoRel = resolveInFolder(rel, folder);
+        if (pruneSet?.has(repoRel)) continue;
+        const fullPath = join(dir, name);
+        if (!isRegularFileSync(fullPath)) continue;
+        if (!isValidMuseDFlashGgufSync(fullPath, folderGeometry)) continue;
+        let canonical: string;
+        try {
+          canonical = realpathSync(fullPath);
+        } catch {
+          canonical = resolve(fullPath);
+        }
+        const existing = byCanonical.get(canonical);
+        if (existing === undefined) {
+          byCanonical.set(canonical, { rel, repoRel });
+          continue;
+        }
+        const winner = pickGgufDraft('muse-glimmer', '', [existing.rel, rel]);
+        if (winner?.name === rel) {
+          byCanonical.set(canonical, { rel, repoRel });
+        } else if (
+          winner?.name === undefined &&
+          preferredPaths?.has(repoRel) &&
+          !preferredPaths.has(existing.repoRel)
+        ) {
+          byCanonical.set(canonical, { rel, repoRel });
+        }
+      }
+    };
+    scanDir();
+    for (const subdir of DRAFT_SCAN_SUBDIRS) {
+      scanDir(subdir);
+    }
+    for (const { repoRel } of byCanonical.values()) {
+      found.add(repoRel);
+    }
+  }
+  return [...found].sort();
+}
+
+/**
+ * Check a candidate post-download file set (e.g. newly selected files plus surviving on-disk drafts) for same-tier
+ * DFlash draft ambiguity that native discovery would reject.
+ */
+export function findGgufDraftConflicts(
+  targets: readonly (readonly string[])[],
+  architectures: readonly string[],
+  candidatePaths: readonly string[],
+): GgufDraftConflict[] {
+  const conflicts: GgufDraftConflict[] = [];
+  for (const [index, target] of targets.entries()) {
+    const weight = target[0];
+    const arch = architectures[index];
+    const folder = dirname(weight);
+    const rels = candidatePaths
+      .map((path) => relativeToFolder(path, folder))
+      .filter((rel): rel is string => rel !== undefined && isGgufDraftName(basename(rel)));
+    const choice = pickGgufDraft(arch, basename(weight), rels);
+    if (choice !== undefined && choice.name === undefined && choice.tied.length > 0) {
+      conflicts.push({
+        weight,
+        tied: choice.tied.map((rel) => resolveInFolder(rel, folder)),
+      });
+    }
+  }
+  return conflicts;
+}
+
+/**
+ * The DFlash draft companion each GGUF target's loader pairs from its own repo folder and its `dflash/` and `draft/`
+ * subdirectories ({@link pickGgufDraft}), added to the selection unless the selection already holds a draft companion
+ * in those folders. `architectures[i]` is the header architecture of `targets[i]`.
+ */
+export function planGgufDrafts(
+  targets: readonly (readonly string[])[],
+  architectures: readonly string[],
+  repoPaths: readonly string[],
+  selectedPaths: readonly string[],
+): GgufDraftPlan {
+  const add: { path: string; weight: string }[] = [];
+  const without: { weight: string; tied: readonly string[] }[] = [];
+  const conflicts: { weight: string; tied: readonly string[] }[] = [];
+  const taken = new Set<string>();
+  for (const [index, target] of targets.entries()) {
+    const weight = target[0];
+    const arch = architectures[index];
+    const folder = dirname(weight);
+    const selectedRels = selectedPaths
+      .map((path) => relativeToFolder(path, folder))
+      .filter((rel): rel is string => rel !== undefined && isGgufDraftName(basename(rel)));
+    const selectedChoice = pickGgufDraft(arch, basename(weight), selectedRels);
+    if (selectedChoice === undefined) continue;
+    if (selectedChoice.name !== undefined) continue;
+    if (selectedChoice.tied.length > 0) {
+      conflicts.push({
+        weight,
+        tied: selectedChoice.tied.map((rel) => resolveInFolder(rel, folder)),
+      });
+      continue;
+    }
+    const repoRels = repoPaths
+      .map((path) => relativeToFolder(path, folder))
+      .filter((rel): rel is string => rel !== undefined);
+    const choice = pickGgufDraft(arch, basename(weight), repoRels);
+    if (choice === undefined) continue;
+    if (choice.name !== undefined) {
+      const repoPath = resolveInFolder(choice.name, folder);
+      if (!taken.has(repoPath)) {
+        taken.add(repoPath);
+        add.push({ path: repoPath, weight });
+      }
+    } else {
+      without.push({
+        weight,
+        tied: choice.tied.map((rel) => resolveInFolder(rel, folder)),
+      });
+    }
+  }
+  return { add, without, conflicts };
+}
+
+/**
+ * Discover surviving non-companion GGUF target weights (single files or shard 1 of split sets) currently on disk in
+ * the target directories affected by `draftPaths` (each draft's folder and, for `dflash/` / `draft/` subdirectories,
+ * its parent folder), excluding any path in `pruneSet` or already listed in `knownTargetWeights`. Reads each surviving
+ * target's `general.architecture` from its local GGUF header.
+ */
+export async function listExistingGgufTargetsForDrafts(
+  outputDir: string,
+  draftPaths: readonly string[],
+  pruneSet: ReadonlySet<string> = new Set(),
+  knownTargetWeights: ReadonlySet<string> = new Set(),
+): Promise<{
+  readonly targets: readonly (readonly string[])[];
+  readonly architectures: readonly string[];
+}> {
+  const targetFolders = new Set<string>();
+  for (const draftPath of draftPaths) {
+    if (!isGgufDraftName(basename(draftPath))) continue;
+    const folder = dirname(draftPath);
+    targetFolders.add(folder);
+    if (folder !== '.' && (DRAFT_SCAN_SUBDIRS as readonly string[]).includes(basename(folder))) {
+      targetFolders.add(dirname(folder));
+    }
+  }
+  const seen = new Set(knownTargetWeights);
+  const targets: (readonly string[])[] = [];
+  const architectures: string[] = [];
+  for (const folder of [...targetFolders].sort()) {
+    const dir = folder === '.' ? outputDir : join(outputDir, folder);
+    let entries: string[];
+    try {
+      entries = readdirSync(dir).sort();
+    } catch {
+      continue;
+    }
+    for (const name of entries) {
+      if (!name.toLowerCase().endsWith('.gguf') || isGgufCompanionName(name)) continue;
+      if ((ggufSplitPart(name)?.part ?? 1) !== 1) continue;
+      const relPath = resolveInFolder(name, folder);
+      if (pruneSet.has(relPath) || seen.has(relPath)) continue;
+      const fullPath = join(dir, name);
+      if (!isRegularFileSync(fullPath)) continue;
+      const architecture = await readGgufArchitecture(fullPath).catch(() => undefined);
+      if (architecture === undefined) continue;
+      seen.add(relPath);
+      targets.push([relPath]);
+      architectures.push(architecture);
+    }
+  }
+  return { targets, architectures };
+}
+
+/**
+ * Check a planned download's post-download DFlash draft state (planned files plus surviving on-disk drafts) against
+ * the union of selected targets and any surviving already-installed GGUF targets in directories touched by planned
+ * drafts. Catches draft-only glob runs (where `selectedTargets` is empty) as well as multi-target directories where a
+ * surviving target would become ambiguous after copying.
+ */
+export async function findPostDownloadGgufDraftConflicts(opts: {
+  readonly outputDir: string;
+  readonly selectedTargets: readonly (readonly string[])[];
+  readonly selectedArchitectures: readonly string[];
+  readonly plannedPaths: readonly string[];
+  readonly pruneList?: readonly string[];
+  readonly targetGeometry?: MuseDFlashTargetGeometry | null;
+}): Promise<GgufDraftConflict[]> {
+  const pruneSet = new Set(opts.pruneList ?? []);
+  const plannedDrafts = opts.plannedPaths.filter((path) => isGgufDraftName(basename(path)));
+  if (opts.selectedTargets.length === 0 && plannedDrafts.length === 0) {
+    return [];
+  }
+  const targets: (readonly string[])[] = [...opts.selectedTargets];
+  const architectures: string[] = [...opts.selectedArchitectures];
+  if (plannedDrafts.length > 0) {
+    const knownWeights = new Set(
+      opts.selectedTargets.map((target) => target[0]).filter((weight): weight is string => weight !== undefined),
+    );
+    const installed = await listExistingGgufTargetsForDrafts(opts.outputDir, plannedDrafts, pruneSet, knownWeights);
+    targets.push(...installed.targets);
+    architectures.push(...installed.architectures);
+  }
+  if (targets.length === 0) {
+    return [];
+  }
+  const survivingExistingDrafts = listExistingGgufDrafts(opts.outputDir, targets, {
+    pruneSet,
+    preferredPaths: new Set(opts.plannedPaths),
+    targetGeometry: opts.targetGeometry,
+  });
+  return findGgufDraftConflicts(targets, architectures, [...opts.plannedPaths, ...survivingExistingDrafts]);
+}
+
+/**
+ * Whether a glob run over a folder that holds every glob-matched file still lacks a DFlash draft companion the run
+ * would add ({@link planGgufDrafts}) or would create a post-download draft ambiguity against an installed target
+ * ({@link findPostDownloadGgufDraftConflicts}), judged by local GGUF header architectures.
+ */
+export async function globSetLacksDraft(
+  outputDir: string,
+  localFiles: readonly string[],
+  remotePaths: readonly string[],
+  globPatterns: readonly string[],
+  targetGeometry?: MuseDFlashTargetGeometry | null,
+): Promise<boolean> {
+  const globs = globPatterns.map(globToRegex);
+  const selected = remotePaths.filter((path) => matchesAnyGlob(basename(path), globs) || matchesAnyGlob(path, globs));
+  const local = new Set(localFiles);
+  const hasLocal = (path: string): boolean =>
+    path.includes('/') ? local.has(path) || existsSync(join(outputDir, path)) : local.has(path);
+  const selectedTargets: (readonly string[])[] = [];
+  const selectedArchitectures: string[] = [];
+  const addedDrafts: string[] = [];
+  for (const weight of selected) {
+    const name = basename(weight);
+    if (!name.toLowerCase().endsWith('.gguf') || isGgufCompanionName(name)) continue;
+    if ((ggufSplitPart(name)?.part ?? 1) !== 1) continue;
+    const architecture = await readGgufArchitecture(join(outputDir, weight)).catch(() => undefined);
+    if (architecture === undefined) continue;
+    selectedTargets.push([weight]);
+    selectedArchitectures.push(architecture);
+    const { add, conflicts } = planGgufDrafts([[weight]], [architecture], remotePaths, selected);
+    if (conflicts.length > 0 || add.some(({ path }) => !hasLocal(path))) return true;
+    for (const { path } of add) addedDrafts.push(path);
+  }
+  const conflicts = await findPostDownloadGgufDraftConflicts({
+    outputDir,
+    selectedTargets,
+    selectedArchitectures,
+    plannedPaths: [...selected, ...addedDrafts],
+    targetGeometry,
+  });
+  return conflicts.length > 0;
 }
 
 /** Direct child of `tokenizer-compat/` carrying a HF-compatible tokenizer or chat template (e.g. Qwen4 NVFP4). */

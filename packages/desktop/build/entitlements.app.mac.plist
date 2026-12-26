@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Hardened-runtime entitlements of the responsible outer "Portato.app" bundle
+  and its main executable "Contents/MacOS/Portato" only (scripts/package.ts,
+  entitlementsFor).
+
+  NOT applied to Renderer, GPU, Plugin, generic Helper, Inference (mlx-agent),
+  frameworks, or native .node addons — those keep the minimal
+  entitlements.mac.plist (or entitlements.plugin.mac.plist for the Plugin
+  helper).
+
+  com.apple.security.cs.allow-jit
+      V8 needs it, as in entitlements.mac.plist.
+
+  com.apple.security.automation.apple-events
+      Required under Hardened Runtime to send Apple Events to Messages.app for
+      confirmed iMessage sending.
+
+  com.apple.security.personal-information.addressbook
+      Required under Hardened Runtime to read Contacts via the Contacts
+      framework to resolve handle display names locally in iMessage
+      conversations.
+-->
+<plist version="1.0">
+  <dict>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <key>com.apple.security.automation.apple-events</key>
+    <true/>
+    <key>com.apple.security.personal-information.addressbook</key>
+    <true/>
+  </dict>
+</plist>

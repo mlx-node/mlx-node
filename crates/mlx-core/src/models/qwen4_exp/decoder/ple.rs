@@ -264,6 +264,8 @@ fn ple_pair_linear(
 ) -> Result<(MxArray, MxArray)> {
     if is_prefill_int8_weight(weights, key_name)? || is_prefill_int8_weight(weights, value_name)? {
         weights.linear_pair_quantized(emb, key_name, value_name)
+    } else if let Some(pair) = weights.try_linear_ple_pair_metal(emb, key_name, value_name)? {
+        Ok(pair)
     } else {
         Ok((
             weights.linear(key_name, emb)?,
@@ -568,7 +570,9 @@ impl Decoder {
 
     /// Prefetch tree-aware PLE rows across every PLE layer before Layer 0 runs.
     pub(super) fn prefetch_tree_ple_rows(&mut self, tokens: &[u32], parent: &[i32]) -> Result<()> {
-        if (self.gguf() && self.weights.skips_row_prefetch(GGUF_PLE_KEY))
+        if (self.gguf()
+            && (self.weights.skips_row_prefetch(GGUF_PLE_KEY)
+                || self.weights.pinned_ple_bytes() > 0))
             || (!self.gguf() && self.skips_safe_ple_prefetch())
         {
             return Ok(());
@@ -614,6 +618,9 @@ impl Decoder {
             return Ok(());
         }
         if self.gguf() {
+            if self.weights.pinned_ple_bytes() > 0 {
+                return Ok(());
+            }
             let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
             let total_tokens: usize = lanes.iter().map(|(_, toks, _)| toks.len()).sum();
             if total_tokens == 0 {
@@ -925,6 +932,9 @@ impl Decoder {
             return Ok(());
         }
         if self.gguf() {
+            if self.weights.pinned_ple_bytes() > 0 {
+                return Ok(());
+            }
             let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
             let total_tokens: usize = lanes.iter().map(|(_, toks)| toks.len()).sum();
             if total_tokens == 0 {
@@ -1481,6 +1491,9 @@ impl Decoder {
         }
         let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
         let total = tokens.len().saturating_mul(per_tok);
+        if total == 0 || self.weights.is_pinned_ple_sync_decode(GGUF_PLE_KEY, total) {
+            return Ok(None);
+        }
         let ple_layers = self.config.ple_layer_ids.len();
         let mut entries = Vec::with_capacity(ple_layers);
         for idx in 0..ple_layers {
@@ -1530,6 +1543,90 @@ impl Decoder {
                     layer: i,
                     window: 0,
                     total_tokens: tokens.len(),
+                    handle,
+                });
+            }
+        }
+        Ok((!entries.is_empty()).then_some(PendingPleBatch { entries }))
+    }
+
+    /// Start async parallel `pread` + NEON PLE decoding ONCE before Layer 0 for
+    /// multiple `(history, tokens, parent)` verify-tree lanes so I/O + decoding
+    /// overlaps with Layer 0 GPU execution and joins at Layer 1 via
+    /// [`Self::finish_async_ple`].
+    pub(super) fn begin_async_ple_tree_lanes(
+        &mut self,
+        lanes: &[(&[u32], &[u32], &[i32])],
+    ) -> Result<Option<PendingPleBatch>> {
+        if self.config.ple_layer_ids.is_empty()
+            || lanes.is_empty()
+            || !self.gguf()
+            || !self.weights.can_direct_inline(GGUF_PLE_KEY)
+        {
+            return Ok(None);
+        }
+        let total_tokens: usize = lanes.iter().map(|(_, toks, _)| toks.len()).sum();
+        if total_tokens == 0 {
+            return Ok(None);
+        }
+        let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
+        let total = total_tokens.saturating_mul(per_tok);
+        if total == 0 || self.weights.is_pinned_ple_sync_decode(GGUF_PLE_KEY, total) {
+            return Ok(None);
+        }
+        let ple_layers = self.config.ple_layer_ids.len();
+        let mut entries = Vec::with_capacity(ple_layers);
+        for idx in 0..ple_layers {
+            let Some(i) = self.config.ple_layer_ids[idx].checked_sub(1) else {
+                continue;
+            };
+            let handle = if total <= 1024 {
+                let mut stack_rows = [0usize; 1024];
+                let mut len = 0usize;
+                for &(history, tokens, parent) in lanes {
+                    self.emit_ple_hash_ids_tree(i, history, tokens, parent, |id| {
+                        stack_rows[len] = id as usize;
+                        len += 1;
+                    })?;
+                }
+                #[cfg(any(unix, windows))]
+                {
+                    self.weights.begin_async_ple_lookup_with_priority(
+                        GGUF_PLE_KEY,
+                        &stack_rows[..len],
+                        super::super::weights::ple_pool::PleDecodePriority::Decode,
+                    )?
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    self.weights
+                        .begin_async_ple_lookup(GGUF_PLE_KEY, &stack_rows[..len])?
+                }
+            } else {
+                let mut rows = Vec::with_capacity(total);
+                for &(history, tokens, parent) in lanes {
+                    self.emit_ple_hash_ids_tree(i, history, tokens, parent, |id| {
+                        rows.push(id as usize);
+                    })?;
+                }
+                #[cfg(any(unix, windows))]
+                {
+                    self.weights.begin_async_ple_lookup_with_priority(
+                        GGUF_PLE_KEY,
+                        &rows,
+                        super::super::weights::ple_pool::PleDecodePriority::Decode,
+                    )?
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
+                }
+            };
+            if let Some(handle) = handle {
+                entries.push(PendingPleEntry {
+                    layer: i,
+                    window: 0,
+                    total_tokens,
                     handle,
                 });
             }
@@ -1780,6 +1877,12 @@ impl Decoder {
             if pair_mode {
                 return ple_pair_linear(&mut self.weights, emb, &meta.key_proj, &meta.value_proj);
             }
+            if let Some(pair) =
+                self.weights
+                    .try_linear_ple_pair_metal(emb, &meta.key_proj, &meta.value_proj)?
+            {
+                return Ok(pair);
+            }
             let key = self.weights.linear_ple_window(&meta.key_proj, emb)?;
             let value = self.weights.linear_ple_window(&meta.value_proj, emb)?;
             return Ok((key, value));
@@ -1801,6 +1904,12 @@ impl Decoder {
             // `ple_key` / `ple_value` matrices).
             return ple_pair_linear(&mut self.weights, emb, &key_name, &value_name);
         }
+        if let Some(pair) = self
+            .weights
+            .try_linear_ple_pair_metal(emb, &key_name, &value_name)?
+        {
+            return Ok(pair);
+        }
         let key = self.weights.linear_ple_window(&key_name, emb)?;
         let value = self.weights.linear_ple_window(&value_name, emb)?;
         Ok((key, value))
@@ -1817,23 +1926,27 @@ impl Decoder {
         cache: &mut LayerCache,
         fuse_residual: bool,
     ) -> Result<MxArray> {
-        let c = self.config.clone();
+        let hidden_size = self.config.hidden_size;
+        let hc_count = self.config.hc_count;
+        let ple_conv_kernel_size = self.config.ple_conv_kernel_size;
+        let ngram_size = self.config.ngram_size;
+        let rms_norm_eps = self.config.rms_norm_eps as f32;
         let t = x.shape_at(1)?;
         let ckpt_row = self.prefill_ckpt_row().filter(|&r| r > 0 && r < t as usize);
         if self.prefill_ckpt.is_some() && ckpt_row.is_none() {
             self.clear_prefill_ckpt();
         }
         let use_cuda_ple =
-            super::super::cuda_qwen4_fast_enabled() && matches!(c.hidden_size, 2048 | 2560);
+            super::super::cuda_qwen4_fast_enabled() && matches!(hidden_size, 2048 | 2560);
         let use_metal_ple = !super::super::cuda_qwen4_fast_enabled()
             && crate::engine::persistence::compiled_forward_backend_available()
-            && c.hidden_size > 0
-            && c.hidden_size <= 4096
-            && c.hidden_size.is_multiple_of(64);
+            && hidden_size > 0
+            && hidden_size <= 4096
+            && hidden_size.is_multiple_of(64);
         if (use_cuda_ple || use_metal_ple)
-            && c.hc_count == 4
-            && c.ple_conv_kernel_size == 4
-            && c.ngram_size == 3
+            && hc_count == 4
+            && ple_conv_kernel_size == 4
+            && ngram_size == 3
             && x.dtype()? == DType::BFloat16
             && key.dtype()? == DType::BFloat16
             && value.dtype()? == DType::BFloat16
@@ -1881,7 +1994,7 @@ impl Decoder {
                         &norm_conv_w,
                         &conv_w,
                         cache.ple_conv.as_ref(),
-                        c.rms_norm_eps as f32,
+                        rms_norm_eps,
                         weight_offset,
                         fuse_residual,
                         ckpt_row,
@@ -1896,7 +2009,7 @@ impl Decoder {
                         &norm_conv_w,
                         &conv_w,
                         cache.ple_conv.as_ref(),
-                        c.rms_norm_eps as f32,
+                        rms_norm_eps,
                         weight_offset,
                         fuse_residual,
                         ckpt_row,
@@ -1920,7 +2033,7 @@ impl Decoder {
                         &norm_conv_w,
                         &conv_w,
                         cache.ple_conv.as_ref(),
-                        c.rms_norm_eps as f32,
+                        rms_norm_eps,
                         weight_offset,
                         fuse_residual,
                     )?
@@ -1934,7 +2047,7 @@ impl Decoder {
                         &norm_conv_w,
                         &conv_w,
                         cache.ple_conv.as_ref(),
-                        c.rms_norm_eps as f32,
+                        rms_norm_eps,
                         weight_offset,
                         fuse_residual,
                     )?
@@ -1952,23 +2065,23 @@ impl Decoder {
                 key,
                 &format!("{p}.norm_key.weight"),
                 &format!("{g}.ple_norm_key.weight"),
-                c.hidden_size,
+                hidden_size,
                 true,
             )?
-            .reshape(&[1, t, c.hc_count as i64, c.hidden_size as i64])?;
+            .reshape(&[1, t, hc_count as i64, hidden_size as i64])?;
         let query = self
             .norm(
                 x,
                 &format!("{p}.norm_query.weight"),
                 &format!("{g}.ple_norm_query.weight"),
-                c.hidden_size,
+                hidden_size,
                 true,
             )?
-            .reshape(&[1, t, c.hc_count as i64, c.hidden_size as i64])?;
+            .reshape(&[1, t, hc_count as i64, hidden_size as i64])?;
         let score = key
             .mul(&query)?
             .sum(Some(&[-1]), Some(true))?
-            .div_scalar((c.hidden_size as f64).sqrt())?;
+            .div_scalar((hidden_size as f64).sqrt())?;
         let score = score
             .sign()?
             .mul(&score.abs()?.clip(Some(1e-6), None)?.sqrt()?)?;
@@ -1979,7 +2092,7 @@ impl Decoder {
             &value,
             &format!("{p}.norm_conv.weight"),
             &format!("{g}.ple_norm_conv.weight"),
-            c.hidden_size,
+            hidden_size,
             true,
         )?;
         let weight = self.dense(
@@ -1991,8 +2104,8 @@ impl Decoder {
             &normalized,
             &weight,
             &mut cache.ple_conv,
-            c.ple_conv_kernel_size,
-            c.ngram_size,
+            ple_conv_kernel_size,
+            ngram_size,
         )?;
         if let Some(ckpt_row) = ckpt_row {
             let norm_2d = normalized.reshape(&[t, -1])?;
@@ -2000,8 +2113,8 @@ impl Decoder {
                 old_ple_conv.as_ref(),
                 &norm_2d,
                 ckpt_row,
-                c.ple_conv_kernel_size,
-                c.ngram_size,
+                ple_conv_kernel_size,
+                ngram_size,
             )?;
             if let Some((_, ckpt_caches)) = &mut self.prefill_ckpt {
                 ckpt_caches[i].ple_conv = ckpt_hist;
@@ -2022,7 +2135,8 @@ impl Decoder {
         value: &MxArray,
         i: usize,
     ) -> Result<(MxArray, MxArray)> {
-        let c = self.config.clone();
+        let hidden_size = self.config.hidden_size;
+        let hc_count = self.config.hc_count;
         let t = x.shape_at(1)?;
         let p = format!("layers.{i}.ple");
         let g = format!("blk.{i}");
@@ -2031,23 +2145,23 @@ impl Decoder {
                 key,
                 &format!("{p}.norm_key.weight"),
                 &format!("{g}.ple_norm_key.weight"),
-                c.hidden_size,
+                hidden_size,
                 true,
             )?
-            .reshape(&[1, t, c.hc_count as i64, c.hidden_size as i64])?;
+            .reshape(&[1, t, hc_count as i64, hidden_size as i64])?;
         let query = self
             .norm(
                 x,
                 &format!("{p}.norm_query.weight"),
                 &format!("{g}.ple_norm_query.weight"),
-                c.hidden_size,
+                hidden_size,
                 true,
             )?
-            .reshape(&[1, t, c.hc_count as i64, c.hidden_size as i64])?;
+            .reshape(&[1, t, hc_count as i64, hidden_size as i64])?;
         let score = key
             .mul(&query)?
             .sum(Some(&[-1]), Some(true))?
-            .div_scalar((c.hidden_size as f64).sqrt())?;
+            .div_scalar((hidden_size as f64).sqrt())?;
         let score = score
             .sign()?
             .mul(&score.abs()?.clip(Some(1e-6), None)?.sqrt()?)?;
@@ -2058,7 +2172,7 @@ impl Decoder {
             &gated_value,
             &format!("{p}.norm_conv.weight"),
             &format!("{g}.ple_norm_conv.weight"),
-            c.hidden_size,
+            hidden_size,
             true,
         )?;
         Ok((gated_value, conv_in))
@@ -2072,20 +2186,15 @@ impl Decoder {
         pre_conv: Option<&MxArray>,
         i: usize,
     ) -> Result<MxArray> {
-        let c = self.config.clone();
+        let ple_conv_kernel_size = self.config.ple_conv_kernel_size;
+        let ngram_size = self.config.ngram_size;
         let p = format!("layers.{i}.ple");
         let g = format!("blk.{i}");
         let weight = self.dense(
             &format!("{p}.conv1d.weight"),
             &format!("{g}.ple_conv1d.weight"),
         )?;
-        math::conv_window_stateless(
-            conv_in,
-            &weight,
-            pre_conv,
-            c.ple_conv_kernel_size,
-            c.ngram_size,
-        )
+        math::conv_window_stateless(conv_in, &weight, pre_conv, ple_conv_kernel_size, ngram_size)
     }
 
     /// Tree-aware dilated causal PLE conv (`k=4, d=3`) over `[1, T, 4H]`
@@ -2097,7 +2206,8 @@ impl Decoder {
         parent: &[i32],
         i: usize,
     ) -> Result<MxArray> {
-        let c = self.config.clone();
+        let ple_conv_kernel_size = self.config.ple_conv_kernel_size;
+        let ngram_size = self.config.ngram_size;
         let p = format!("layers.{i}.ple");
         let g = format!("blk.{i}");
         let weight = self.dense(
@@ -2109,8 +2219,8 @@ impl Decoder {
             &weight,
             pre_conv,
             parent,
-            c.ple_conv_kernel_size,
-            c.ngram_size,
+            ple_conv_kernel_size,
+            ngram_size,
         )
     }
 
@@ -2128,12 +2238,16 @@ impl Decoder {
         pre_ple_conv: Option<&MxArray>,
         conv_taps: &MxArray,
     ) -> Result<(MxArray, MxArray)> {
-        let c = self.config.clone();
+        let hidden_size = self.config.hidden_size;
+        let hc_count = self.config.hc_count;
+        let ple_conv_kernel_size = self.config.ple_conv_kernel_size;
+        let ngram_size = self.config.ngram_size;
+        let rms_norm_eps = self.config.rms_norm_eps as f32;
         if !super::super::cuda_qwen4_fast_enabled()
-            || !matches!(c.hidden_size, 2048 | 2560)
-            || c.hc_count != 4
-            || c.ple_conv_kernel_size != 4
-            || c.ngram_size != 3
+            || !matches!(hidden_size, 2048 | 2560)
+            || hc_count != 4
+            || ple_conv_kernel_size != 4
+            || ngram_size != 3
             || x.dtype()? != DType::BFloat16
             || key.dtype()? != DType::BFloat16
             || value.dtype()? != DType::BFloat16
@@ -2171,7 +2285,7 @@ impl Decoder {
             &conv_w,
             pre_ple_conv,
             Some(conv_taps),
-            c.rms_norm_eps as f32,
+            rms_norm_eps,
             weight_offset,
             true,
         )?
@@ -2193,15 +2307,19 @@ impl Decoder {
         pre_ple_conv: Option<&MxArray>,
         parent_i32: &MxArray,
     ) -> Result<Option<(MxArray, MxArray)>> {
-        let c = self.config.clone();
+        let hidden_size = self.config.hidden_size;
+        let hc_count = self.config.hc_count;
+        let ple_conv_kernel_size = self.config.ple_conv_kernel_size;
+        let ngram_size = self.config.ngram_size;
+        let rms_norm_eps = self.config.rms_norm_eps as f32;
         if super::super::cuda_qwen4_fast_enabled()
             || !crate::engine::persistence::compiled_forward_backend_available()
-            || c.hidden_size == 0
-            || c.hidden_size > 4096
-            || !c.hidden_size.is_multiple_of(64)
-            || c.hc_count != 4
-            || c.ple_conv_kernel_size != 4
-            || c.ngram_size != 3
+            || hidden_size == 0
+            || hidden_size > 4096
+            || !hidden_size.is_multiple_of(64)
+            || hc_count != 4
+            || ple_conv_kernel_size != 4
+            || ngram_size != 3
             || x.dtype()? != DType::BFloat16
             || key.dtype()? != DType::BFloat16
             || value.dtype()? != DType::BFloat16
@@ -2250,9 +2368,9 @@ impl Decoder {
             &conv_w,
             pre_ple_conv,
             parent_i32,
-            c.ple_conv_kernel_size,
-            c.ngram_size,
-            c.rms_norm_eps as f32,
+            ple_conv_kernel_size,
+            ngram_size,
+            rms_norm_eps,
             weight_offset,
             true,
             true,

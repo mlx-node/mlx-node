@@ -203,3 +203,16 @@ std::vector<mlx::core::array> cuda_repack_band(
 }
 
 }  // namespace mlx_node::gguf_repack
+
+#ifdef MLX_NODE_CUDA_ENABLED
+namespace mlx_node::muse_glimmer_cuda {
+
+void precompile_gguf_repack_module(mlx::core::cu::Device& device) {
+  const std::string_view src(
+      gguf_repack_source, sizeof(gguf_repack_source) - 1);
+  (void)mlx::core::cu::jit_kernel(
+      device, src, "mlx_node_gguf_repack_q4k_t64");
+}
+
+}  // namespace mlx_node::muse_glimmer_cuda
+#endif

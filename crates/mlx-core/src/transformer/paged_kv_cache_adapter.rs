@@ -232,6 +232,27 @@ pub(crate) fn synchronize_gpu_streams_checked(context: &str) -> napi::Result<()>
     Ok(())
 }
 
+/// Fallibly synchronize ONLY the thread's currently active default GPU stream
+/// without touching or lazily creating the secondary `Stream::generation()`
+/// stream (`s=2`).
+///
+/// Use this on hot single-stream Metal paths (such as scheduled solo and
+/// multi-lane verify trees running exclusively on `Stream::default(Gpu)`) so
+/// fail-closed Metal error checking via `synchronize_checked` runs with ONE
+/// stream sync instead of emitting an extra empty `Stream::generation()` CB.
+/// Keep [`synchronize_gpu_streams_checked`] for cross-stream boundaries (turn
+/// finalize, peer release, pool resize, recovery, abort).
+pub(crate) fn synchronize_active_gpu_stream_checked(context: &str) -> napi::Result<()> {
+    let default_dev = crate::accelerator::default_stream_device();
+    if unsafe { mlx_sys::mlx_default_device() } == (default_dev as i32) {
+        crate::array::memory::synchronize_checked(context)
+    } else {
+        let current_default = crate::stream::Stream::default(default_dev);
+        current_default.synchronize();
+        crate::array::memory::synchronize_checked(context)
+    }
+}
+
 /// Drain every relevant GPU stream (`Stream::generation()`, the base/default
 /// GPU stream, any recorded `BASE_GPU_STREAM`, and the active default stream)
 /// without short-circuiting on the first error, so recovery paths reach a
@@ -1153,6 +1174,10 @@ pub use paged_ragged_row::PagedRaggedRow;
 /// on the adapter itself.
 pub struct PagedRequestState {
     block_table: SequenceBlockTable,
+    /// Lowest logical block index that may still hold a live physical block
+    /// (every index `< first_unpruned_swa_block` has already been replaced by
+    /// `null_block`). Keeps `prune_sliding_window_at_basis` O(1) per step.
+    first_unpruned_swa_block: usize,
     cached_token_count: u32,
     request_tokens: Vec<u32>,
     already_registered: bool,
@@ -1172,6 +1197,7 @@ impl PagedRequestState {
     fn new(seq_id: SeqId, block_size: u32) -> Self {
         Self {
             block_table: SequenceBlockTable::new(seq_id, block_size),
+            first_unpruned_swa_block: 0,
             cached_token_count: 0,
             request_tokens: Vec::new(),
             already_registered: false,
@@ -1218,6 +1244,10 @@ pub struct PagedKVCacheAdapter {
 
     /// Block table for the active request. None between requests.
     block_table: Option<SequenceBlockTable>,
+
+    /// Lowest logical block index for the active request that may still hold
+    /// a non-null physical block (`prune_sliding_window_at_basis` O(1) cursor).
+    first_unpruned_swa_block: usize,
 
     /// Tokens reused from the prefix cache (NOT prefilled by this request).
     cached_token_count: u32,
@@ -1698,6 +1728,7 @@ impl PagedKVCacheAdapter {
             requests: HashMap::new(),
             active_seq: None,
             block_table: None,
+            first_unpruned_swa_block: 0,
             cached_token_count: 0,
             request_tokens: Vec::new(),
             already_registered: false,
@@ -2346,6 +2377,7 @@ impl PagedKVCacheAdapter {
         }
         Ok(PagedRequestState {
             block_table,
+            first_unpruned_swa_block: std::mem::take(&mut self.first_unpruned_swa_block),
             cached_token_count: std::mem::take(&mut self.cached_token_count),
             request_tokens: std::mem::take(&mut self.request_tokens),
             already_registered: std::mem::take(&mut self.already_registered),
@@ -2361,6 +2393,7 @@ impl PagedKVCacheAdapter {
     fn install_active_request_state(&mut self, state: PagedRequestState) {
         let seq_id = state.block_table.seq_id;
         self.block_table = Some(state.block_table);
+        self.first_unpruned_swa_block = state.first_unpruned_swa_block;
         self.cached_token_count = state.cached_token_count;
         self.request_tokens = state.request_tokens;
         self.already_registered = state.already_registered;
@@ -2906,6 +2939,7 @@ impl PagedKVCacheAdapter {
                 }
                 block_table.set_num_tokens(cached_prefix_len);
             }
+            self.first_unpruned_swa_block = 0;
             self.cached_token_count = cached_prefix_len;
             self.request_tokens.extend_from_slice(
                 &restore.prompt_tokens
@@ -3776,6 +3810,7 @@ impl PagedKVCacheAdapter {
         // cached) + `block_table.num_tokens = 0` so the caller's
         // post-call invariants match the miss path bit-for-bit.
         if skip_lookup {
+            self.first_unpruned_swa_block = 0;
             self.cached_token_count = 0;
             self.request_tokens.clear();
             if let Some(block_table) = self.block_table.as_mut() {
@@ -3980,6 +4015,7 @@ impl PagedKVCacheAdapter {
         };
 
         let cached_token_count = cached_tokens.min(lookup_len) as u32;
+        self.first_unpruned_swa_block = 0;
         self.cached_token_count = cached_token_count;
 
         // Seed `request_tokens` with the cached prefix so subsequent
@@ -5369,11 +5405,13 @@ impl PagedKVCacheAdapter {
             let table = self.block_table.as_mut().ok_or_else(|| {
                 "release_unrecorded_tail_blocks_for called before begin_request".to_string()
             })?;
+            self.first_unpruned_swa_block = self.first_unpruned_swa_block.min(target_blocks);
             table.truncate_blocks(target_blocks)
         } else {
             let state = self.requests.get_mut(&seq_id).ok_or_else(|| {
                 format!("release_unrecorded_tail_blocks_for: unknown parked sequence {seq_id}")
             })?;
+            state.first_unpruned_swa_block = state.first_unpruned_swa_block.min(target_blocks);
             state.block_table.truncate_blocks(target_blocks)
         };
         if removed.is_empty() {
@@ -5470,8 +5508,9 @@ impl PagedKVCacheAdapter {
         let replace_count = usize::try_from(first_live_block)
             .unwrap_or(usize::MAX)
             .min(table.num_blocks());
+        let start_index = self.first_unpruned_swa_block.min(replace_count);
         let mut released = Vec::new();
-        for index in 0..replace_count {
+        for index in start_index..replace_count {
             let Some(block) = table.blocks().get(index) else {
                 break;
             };
@@ -5481,6 +5520,9 @@ impl PagedKVCacheAdapter {
             released.push(Arc::clone(block));
             let replaced = table.replace_block(index, Arc::clone(&null_block));
             debug_assert!(replaced);
+        }
+        if replace_count > self.first_unpruned_swa_block {
+            self.first_unpruned_swa_block = replace_count;
         }
         if released.is_empty() {
             return Ok(0);
@@ -5584,6 +5626,7 @@ impl PagedKVCacheAdapter {
             table.add_block(block);
         }
         table.set_num_tokens(boundary);
+        self.first_unpruned_swa_block = first_live_block as usize;
         self.request_tokens
             .extend_from_slice(&prompt_tokens[..boundary as usize]);
         self.cached_token_count = boundary;
@@ -5883,6 +5926,7 @@ impl PagedKVCacheAdapter {
             table.add_block(block);
         }
         table.set_num_tokens(boundary);
+        self.first_unpruned_swa_block = first_live_block as usize;
         self.request_tokens
             .extend_from_slice(&prompt_tokens[..boundary as usize]);
         self.cached_token_count = boundary;
@@ -6466,10 +6510,12 @@ impl PagedKVCacheAdapter {
             .block_table
             .as_mut()
             .ok_or_else(|| "block_table checked above".to_string())?;
+        let mut cow_replaced_idx = None;
         if let Some((partial_idx, old_partial, new_block)) = cow_replacement {
             let replaced = block_table.replace_block(partial_idx, new_block);
             debug_assert!(replaced, "partial_idx checked in bounds above");
             guard.free(old_partial);
+            cow_replaced_idx = Some(partial_idx);
         }
         if let Some(from_idx) = detach_empty_from {
             while block_table.num_blocks() > from_idx {
@@ -6488,6 +6534,13 @@ impl PagedKVCacheAdapter {
         self.request_tokens.truncate(new_len as usize);
         if let Some(block_table) = self.block_table.as_mut() {
             block_table.set_num_tokens(new_len);
+            self.first_unpruned_swa_block =
+                self.first_unpruned_swa_block.min(block_table.num_blocks());
+            if let Some(partial_idx) = cow_replaced_idx {
+                self.first_unpruned_swa_block = self.first_unpruned_swa_block.min(partial_idx);
+            }
+        } else {
+            self.first_unpruned_swa_block = 0;
         }
         self.cached_token_count = self.cached_token_count.min(new_len);
         self.already_registered = false;
@@ -7966,7 +8019,7 @@ impl PagedKVCacheAdapter {
     /// - `4`: INT8 VT (`K/V [nb, Hkv, bs, D]`, `qwen4_exp` INT8 layout)
     /// - `5`: NVFP4 VT (`K/V [nb, Hkv, bs, D/2] u8`, `K/V scales [nb, Hkv, bs, D/16] u8`)
     #[cfg(not(feature = "test-hooks"))]
-    fn native_path_commit_pool_arrays(
+    pub(crate) fn native_path_commit_pool_arrays(
         &mut self,
         layer_idx: u32,
     ) -> Result<(MxArray, MxArray, MxArray, MxArray, u32), String> {
@@ -11526,6 +11579,7 @@ impl PagedKVCacheAdapter {
             // Idempotent release is also the last-resort cleanup path after a
             // partially failed lifecycle transition. Never let graph arrays or
             // request-shaped metadata outlive the request table they describe.
+            self.first_unpruned_swa_block = 0;
             self.meta.invalidate(MetadataClear::ActiveRequest);
             return Ok(0);
         }
@@ -11566,6 +11620,7 @@ impl PagedKVCacheAdapter {
         drop(released_table);
         self.active_seq = None;
 
+        self.first_unpruned_swa_block = 0;
         self.cached_token_count = 0;
         self.request_tokens.clear();
         self.restored_sidecar = None;
@@ -13220,6 +13275,7 @@ impl PagedKVCacheAdapter {
 
     #[doc(hidden)]
     pub fn block_table_mut_for_test(&mut self) -> Option<&mut SequenceBlockTable> {
+        self.first_unpruned_swa_block = 0;
         self.block_table.as_mut()
     }
 

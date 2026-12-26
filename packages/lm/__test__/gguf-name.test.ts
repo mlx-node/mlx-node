@@ -6,10 +6,12 @@ import {
   ggufSplitPrefixPartNames,
   isBonsaiPq2GgufName,
   isGgufCompanionName,
+  isGgufDraftName,
   isGgufEngramName,
   isGgufProjectorName,
   isQwen35XlGgufName,
   parseGgufFileName,
+  pickGgufDraft,
   pickGgufEngramName,
   pickGgufProjector,
 } from '../src/gguf-name.js';
@@ -380,5 +382,113 @@ describe('pickGgufEngramName', () => {
     ).toBeUndefined();
     expect(pickGgufEngramName(['engram-a-BF16.gguf_file', 'engram-b-bf16.gguf_file'])).toBeUndefined();
     expect(pickGgufEngramName(['engram-a.gguf_file', 'engram-b.gguf_file'])).toBeUndefined();
+  });
+});
+
+describe('isGgufDraftName', () => {
+  it('matches dflash-*.gguf in any case', () => {
+    for (const name of [
+      'dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf',
+      'DFLASH-KQUANT.GGUF',
+      'dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf',
+    ]) {
+      expect(isGgufDraftName(name), name).toBe(true);
+    }
+  });
+
+  it('rejects non-gguf, path-containing, and non-dflash names', () => {
+    for (const name of [
+      '.gguf',
+      'dflash.gguf',
+      'dflash-Muse-Glimmer-1.5-30B-NVFP4.safetensors',
+      'dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf',
+      'Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf',
+      'mmproj-BF16.gguf',
+    ]) {
+      expect(isGgufDraftName(name), name).toBe(false);
+    }
+  });
+});
+
+describe('pickGgufDraft', () => {
+  const weight = 'Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf';
+
+  it('picks dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf over root Q4_K_M and sibling Q8_0/BF16', () => {
+    const repo = [
+      weight,
+      'dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf',
+      'dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf',
+      'dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf',
+      'dflash/dflash-Muse-Glimmer-1.5-30B-BF16.gguf',
+    ];
+    expect(pickGgufDraft('muse-glimmer', weight, repo)).toEqual({
+      name: 'dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf',
+      tied: [],
+    });
+  });
+
+  it('ranks nvfp4 > q8_0/q8 > bf16 > f16/f32 > q4_k_m/q4_k/q4_0 > other', () => {
+    const all = [
+      'dflash-custom.gguf',
+      'dflash-Muse-Q4_K_M.gguf',
+      'dflash-Muse-F16.gguf',
+      'dflash-Muse-BF16.gguf',
+      'dflash-Muse-Q8_0.gguf',
+      'dflash-Muse-NVFP4.gguf',
+    ];
+    expect(pickGgufDraft('muse-glimmer', weight, all)?.name).toBe('dflash-Muse-NVFP4.gguf');
+    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -1))?.name).toBe('dflash-Muse-Q8_0.gguf');
+    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -2))?.name).toBe('dflash-Muse-BF16.gguf');
+    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -3))?.name).toBe('dflash-Muse-F16.gguf');
+    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -4))?.name).toBe('dflash-Muse-Q4_K_M.gguf');
+    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -5))?.name).toBe('dflash-custom.gguf');
+  });
+
+  it('prefers exact dflash-<weight> and dflash-kquant.gguf in the weight folder', () => {
+    expect(
+      pickGgufDraft('muse-glimmer', weight, [
+        `dflash-${weight}`,
+        'dflash-kquant.gguf',
+        'dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf',
+      ]),
+    ).toEqual({ name: `dflash-${weight}`, tied: [] });
+    expect(
+      pickGgufDraft('muse-glimmer', weight, ['dflash-kquant.gguf', 'dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf']),
+    ).toEqual({ name: 'dflash-kquant.gguf', tied: [] });
+    // dflash-kquant.gguf inside dflash/ does not override precision ranking.
+    expect(
+      pickGgufDraft('muse-glimmer', weight, [
+        'dflash/dflash-kquant.gguf',
+        'dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf',
+      ]),
+    ).toEqual({ name: 'dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf', tied: [] });
+  });
+
+  it('fails closed on same-tier ties and ignores unrelated subdirectories', () => {
+    expect(
+      pickGgufDraft('muse-glimmer', weight, [
+        'dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf',
+        'dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf',
+        'other/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf',
+        'dflash/nested/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf',
+      ]),
+    ).toEqual({
+      name: undefined,
+      tied: ['dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf', 'dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf'],
+    });
+    expect(pickGgufDraft('muse-glimmer', weight, ['dflash-a-Q8_0.gguf', 'dflash-b-q8.gguf'])).toEqual({
+      name: undefined,
+      tied: ['dflash-a-Q8_0.gguf', 'dflash-b-q8.gguf'],
+    });
+    expect(pickGgufDraft('muse-glimmer', weight, [weight])).toEqual({ name: undefined, tied: [] });
+  });
+
+  it('returns undefined for architectures without native GGUF DFlash pairing', () => {
+    for (const architecture of ['qwen35', 'qwen4exp', 'gemma4', 'inkling2', 'hy_v4_flash']) {
+      expect(
+        pickGgufDraft(architecture, weight, ['dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf']),
+        architecture,
+      ).toBeUndefined();
+    }
   });
 });

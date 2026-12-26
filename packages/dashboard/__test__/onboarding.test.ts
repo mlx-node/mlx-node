@@ -149,16 +149,30 @@ describe('first model onboarding', () => {
   });
 
   it.each([
-    [24, ['Inkling-2-Mini', 'Qwen3.8-27B'], 'Inkling-2-Mini'],
-    [32, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B'], 'Qwen4-35B-A3B'],
-    [36, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B'], 'Qwen4-35B-A3B'],
-    [48, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B'], 'Qwen4-35B-A3B'],
-    [64, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B'], 'Qwen4-35B-A3B'],
-    [96, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4-flash'], 'Qwen4-35B-A3B'],
-    [128, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4-flash'], 'Qwen4-35B-A3B'],
+    [16, ['Inkling-2-Mini', 'Qwen3.8-27B'], 'Inkling-2-Mini'],
+    [24, ['Inkling-2-Mini', 'Qwen3.8-27B', 'Muse-Glimmer-1.5-30B'], 'Inkling-2-Mini'],
+    [32, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Muse-Glimmer-1.5-30B'], 'Qwen4-35B-A3B'],
+    [36, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Muse-Glimmer-1.5-30B'], 'Qwen4-35B-A3B'],
+    [48, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Muse-Glimmer-1.5-30B'], 'Qwen4-35B-A3B'],
+    [64, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Muse-Glimmer-1.5-30B'], 'Qwen4-35B-A3B'],
+    [
+      96,
+      ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Muse-Glimmer-1.5-30B', 'Qwen3.8-Flash-Next', 'Hy4-flash'],
+      'Qwen4-35B-A3B',
+    ],
+    [
+      128,
+      ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Muse-Glimmer-1.5-30B', 'Qwen3.8-Flash-Next', 'Hy4-flash'],
+      'Qwen4-35B-A3B',
+    ],
   ])('on a %i GiB Mac offers the models whose memory floor is met', async (gib, expectedLabels, expectedDefault) => {
     const floored = visible.filter((item) => item.minMemoryGb !== undefined);
-    expect(floored.map((item) => item.label).sort()).toEqual(['Hy4-flash', 'Qwen3.8-Flash-Next', 'Qwen4-35B-A3B']);
+    expect(floored.map((item) => item.label).sort()).toEqual([
+      'Hy4-flash',
+      'Muse-Glimmer-1.5-30B',
+      'Qwen3.8-Flash-Next',
+      'Qwen4-35B-A3B',
+    ]);
     const mac = routes(`/test/mac-${gib}`);
     dispose = stubApi({
       ...mac,

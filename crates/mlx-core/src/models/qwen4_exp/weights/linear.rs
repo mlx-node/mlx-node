@@ -798,6 +798,129 @@ impl Store {
         self.linear_vector_window(name, x)
     }
 
+    /// Paired Metal PLE `(key_proj, value_proj)` projection for `1..=32` rows
+    /// (`K >= 64 && K % 64 == 0`, BF16 activations):
+    /// - Resident BF16 dense pairs (e.g. `UD-Q6_K`) join once into
+    ///   `paired_banks` (0 extra persistent bytes; original `banks` entries
+    ///   become zero-copy row slices) and run ONE `small_dense_bf16` dispatch
+    ///   (0-ULP bit-exact with `M = 1` across all widths `1..=32`).
+    /// - Quantized (including Tiled64 Q8_0) PLE banks intentionally return
+    ///   `Ok(None)` so callers stay on standalone `linear_ple_window`, keeping
+    ///   identical K-split reduction order with singleton decoding across all
+    ///   output dimensions.
+    pub(in crate::models::qwen4_exp) fn try_linear_ple_pair_metal(
+        &mut self,
+        x: &MxArray,
+        first: &str,
+        second: &str,
+    ) -> Result<Option<(MxArray, MxArray)>> {
+        if first == second
+            || crate::accelerator::cuda_ops_available()
+            || crate::accelerator::active_backend() != crate::accelerator::ActiveBackend::MetalGpu
+            || !crate::engine::persistence::compiled_forward_backend_available()
+            || x.dtype()? != DType::BFloat16
+        {
+            return Ok(None);
+        }
+        let shape = x.shape()?;
+        let Some((&width, outer_shape)) = shape.split_last() else {
+            return Ok(None);
+        };
+        if width < 64 || width % 64 != 0 {
+            return Ok(None);
+        }
+        let count = x.size()? as i64 / width;
+        if !(1..=32).contains(&count) {
+            return Ok(None);
+        }
+        let outer_shape = outer_shape.to_vec();
+        let key = (first.to_owned(), second.to_owned());
+
+        if !self.paired_banks.contains_key(&key)
+            && let (Some(a), Some(b)) = (
+                self.banks.get(first).cloned(),
+                self.banks.get(second).cloned(),
+            )
+        {
+            let pair_bf16 = a.scales.is_none()
+                && b.scales.is_none()
+                && a.biases.is_none()
+                && b.biases.is_none()
+                && a.dense_bf16.is_some() == b.dense_bf16.is_some()
+                && a.bf16_matrix()?.is_some()
+                && b.bf16_matrix()?.is_some()
+                && a.mode == b.mode
+                && a.bits == b.bits
+                && a.group == b.group
+                && a.values.ndim()? == 2
+                && b.values.ndim()? == 2
+                && a.values.shape_at(1)? == width
+                && b.values.shape_at(1)? == width
+                && a.values.dtype()? == b.values.dtype()?;
+            if pair_bf16 {
+                let bytes = a.bytes()? + b.bytes()?;
+                if bytes <= MAX_READ_BYTES * 3 {
+                    let admitted = if self.plan.direct || self.slot_bank_budget.is_some() {
+                        super::super::memory::admit_direct(bytes)
+                    } else {
+                        super::super::memory::admit(bytes)
+                    };
+                    if admitted.is_ok() {
+                        let na = a.values.shape_at(0)? as usize;
+                        let nb = b.values.shape_at(0)? as usize;
+                        let joined =
+                            Arc::new(Weight::concatenate_rows(&[a, b])?.with_cached_qlinear());
+                        let arrays: Vec<&MxArray> =
+                            [Some(&joined.values), joined.dense_bf16.as_ref()]
+                                .into_iter()
+                                .flatten()
+                                .collect();
+                        MxArray::eval_arrays_with_context(
+                            &arrays,
+                            "Qwen4 paired Metal PLE projection preparation",
+                        )?;
+                        crate::array::memory::synchronize_checked(
+                            "qwen4::try_linear_ple_pair_metal::sync",
+                        )?;
+                        let slice_a = Arc::new(joined.slice_rows(0, na)?.with_cached_qlinear());
+                        let slice_b = Arc::new(joined.slice_rows(na, nb)?.with_cached_qlinear());
+                        self.banks.insert(first.into(), slice_a);
+                        self.banks.insert(second.into(), slice_b);
+                        self.paired_banks.insert(key.clone(), joined);
+                    }
+                }
+            }
+        }
+
+        let Some(bank) = self.paired_banks.get(&key) else {
+            return Ok(None);
+        };
+        let window = x.reshape(&[1, count, width])?;
+        let raw_out = if bank.scales.is_none()
+            && let Some(w_bf16) = bank.bf16_matrix()?
+        {
+            crate::kernels::qwen4::metal::small_dense_bf16(&window, w_bf16, false)?
+        } else {
+            None
+        };
+        let Some(raw_out) = raw_out else {
+            return Ok(None);
+        };
+        let total_n = raw_out.shape_at(2)?;
+        let n_first = self.descriptor(first)?.rows()? as i64;
+        if n_first <= 0 || n_first >= total_n {
+            return Ok(None);
+        }
+        let mut out_shape = outer_shape;
+        out_shape.push(total_n);
+        let output = raw_out.reshape(&out_shape)?;
+        let axis = output.ndim()? as usize - 1;
+        Ok(Some((
+            output.slice_axis(axis, 0, n_first)?,
+            output.slice_axis(axis, n_first, total_n)?,
+        )))
+    }
+
     pub fn linear_vector_window(&mut self, name: &str, x: &MxArray) -> Result<MxArray> {
         self.linear_impl(name, x, true)
     }

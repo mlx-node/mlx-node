@@ -444,6 +444,89 @@ impl MxArray {
         }
     }
 
+    /// Evaluate any lazy arrays in `arrays` in ONE `eval_arrays` call, then
+    /// promote every CUDA pinned-host (`device == -1`) array into CUDA device
+    /// memory (`device >= 0`) in bounded `<= 256 MiB` batches with ONE stream
+    /// sync per batch. No-op returning `Ok(0)` on non-CUDA builds.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn promote_cuda_device_batch(arrays: &mut [&mut MxArray]) -> Result<usize> {
+        Self::promote_cuda_device_batch_inner(arrays)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn promote_cuda_device_batch(arrays: &mut [&mut MxArray]) -> Result<usize> {
+        Self::promote_cuda_device_batch_inner(arrays)
+    }
+
+    fn promote_cuda_device_batch_inner(arrays: &mut [&mut MxArray]) -> Result<usize> {
+        const BATCH_LIMIT_BYTES: usize = 256 << 20;
+        if arrays.is_empty() || !crate::accelerator::cuda_ops_available() {
+            return Ok(0);
+        }
+        let lazy_refs: Vec<&MxArray> = arrays
+            .iter()
+            .filter(|a| !a.is_available())
+            .map(|a| &**a)
+            .collect();
+        if !lazy_refs.is_empty() {
+            MxArray::eval_arrays(&lazy_refs)?;
+        }
+
+        let flush_chunk = |arrays: &mut [&mut MxArray],
+                           chunk: &mut Vec<(usize, usize)>,
+                           chunk_bytes: &mut usize,
+                           total_promoted: &mut usize| {
+            if chunk.is_empty() {
+                return;
+            }
+            let count = chunk.len();
+            let in_ptrs: Vec<*mut sys::mlx_array> =
+                chunk.iter().map(|&(idx, _)| arrays[idx].handle.0).collect();
+            let mut out_ptrs: Vec<*mut sys::mlx_array> = vec![std::ptr::null_mut(); count];
+            // SAFETY: every handle in `in_ptrs` is a live `MxArray` for the call,
+            // and `out_ptrs` has `count` writable slots.
+            let _ = unsafe {
+                sys::mlx_array_ensure_cuda_device_batch(
+                    in_ptrs.as_ptr(),
+                    out_ptrs.as_mut_ptr(),
+                    count,
+                )
+            };
+            for (k, &(idx, bytes)) in chunk.iter().enumerate() {
+                let handle = out_ptrs[k];
+                if !handle.is_null()
+                    && let Ok(dev) = MxArray::from_handle(handle, "array_promote_cuda_device_batch")
+                {
+                    *arrays[idx] = dev;
+                    *total_promoted = total_promoted.saturating_add(bytes);
+                }
+            }
+            chunk.clear();
+            *chunk_bytes = 0;
+        };
+
+        let mut total_promoted = 0usize;
+        let mut chunk: Vec<(usize, usize)> = Vec::new();
+        let mut chunk_bytes = 0usize;
+        for i in 0..arrays.len() {
+            let host_bytes = arrays[i].cuda_host_bytes();
+            if host_bytes == 0 {
+                continue;
+            }
+            if !chunk.is_empty() && chunk_bytes.saturating_add(host_bytes) > BATCH_LIMIT_BYTES {
+                flush_chunk(arrays, &mut chunk, &mut chunk_bytes, &mut total_promoted);
+            }
+            chunk.push((i, host_bytes));
+            chunk_bytes = chunk_bytes.saturating_add(host_bytes);
+            if chunk_bytes >= BATCH_LIMIT_BYTES {
+                flush_chunk(arrays, &mut chunk, &mut chunk_bytes, &mut total_promoted);
+            }
+        }
+        flush_chunk(arrays, &mut chunk, &mut chunk_bytes, &mut total_promoted);
+        Ok(total_promoted)
+    }
+
     /// Wrap a page-aligned read-only mmap slice as a zero-copy `uint8`
     /// `[n_pages, page_size]` Metal array without charging MLX active memory.
     /// `release_fn(ctx)` is invoked once after the last array and in-flight

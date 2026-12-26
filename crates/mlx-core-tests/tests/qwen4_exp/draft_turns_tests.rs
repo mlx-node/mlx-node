@@ -1,11 +1,14 @@
 //! The draft's context across scheduled turns, restores and the state
 //! store. The next turn on a sequence drafts on the context the drafted
-//! turn's end left. A turn restored from a stored state (in memory, or from
-//! disk after a restart) rebuilds the context from the rows its own prefill
-//! tapped: nothing of the draft is stored. A regenerate and an edit of the
+//! turn's end left. A turn restored from a drafted stored state (in memory, or
+//! from disk after a restart when the `Q4DW` trailer is present) rehydrates
+//! the persisted 4-bit `DraftContextWindow` at `RESTORED` before appending the
+//! rows its own prefill tapped; restoring from a plain trailer-less store
+//! rebuilds from its prefill's taps alone. A regenerate and an edit of the
 //! last message do the same. Every drafted turn gives the plain turn's text
 //! and tokens, and on a decode-prefix-eligible load drafted turns leave the
-//! files of the same turns run without speculation on disk.
+//! plain target state payload and KV blocks byte-for-byte identical on disk
+//! (with only the optional `Q4DW` trailer appended in the state record's tail).
 use super::draft_cycle::{drafted_turn, moe_draft, nothing, tapped};
 use super::draft_switch::{
     ROWS, Reply, Turn, assert_forced_accepts, assert_same_rows, chat_model, drive_all, forced,
@@ -150,7 +153,8 @@ fn context(inner: &Inner) -> &DFlash2ContextCache {
 }
 
 /// The context a turn of `tokens` restored at row `restored` holds at its
-/// first proposal: the rows below `restored` counted only, then the rows of
+/// first proposal when no persisted 4-bit `DraftContextWindow` accompanied the
+/// restored state: the rows below `restored` counted only, then the rows of
 /// the ring from its prefill's taps. The taps come from a cold prefill of
 /// `tokens` on `model`, whose passes end where the restored turn's do and
 /// carry the same bits from `restored` on.
@@ -166,6 +170,74 @@ fn rebuilt(
     let passes = cold.decoder.take_hidden_taps();
     let mut context = DFlash2ContextCache::new(&draft.config);
     context.record_only(&tokens[..restored]).unwrap();
+    decoder::follow_history(draft, &mut context, &passes, tokens).unwrap();
+    context
+}
+
+/// The context a turn of `tokens` restored at row `restored` holds at its
+/// first proposal when a persisted 4-bit `DraftContextWindow` accompanied the
+/// restored state (e.g. RAM restore after a drafted turn): rows `0..restored`
+/// are rehydrated from the 4-bit quantized window captured at `restored`, then
+/// the post-restore prefill taps `restored..tokens.len()` are appended.
+fn rebuilt_with_draft_window(
+    make_model: impl Fn() -> Inner,
+    draft: &Arc<DFlash2Model>,
+    tokens: &[u32],
+    restored: usize,
+) -> DFlash2ContextCache {
+    use mlx_core::models::qwen3_5::dflash2::DRAFT_RING_GUARD_SLOTS;
+    use mlx_core::models::qwen3_5::draft_context::DraftContextWindow;
+    use mlx_core::models::qwen4_exp::prefix_state::{
+        PackedDraftWindow, restore_dflash2_context_from_packed,
+    };
+
+    let mut prefix_cold = tapped(make_model(), draft);
+    let (cached_prefix, _) = turn(&mut prefix_cold, 1, &tokens[..restored]);
+    assert_eq!(cached_prefix, 0, "the prefix reference prefills cold");
+    let prefix_passes = prefix_cold.decoder.take_hidden_taps();
+    let width = draft.config.context_width();
+    let slots = draft.config.sliding_window as u32;
+    let mut win = DraftContextWindow::new(width, slots).unwrap();
+    for pass in &prefix_passes {
+        let rows = pass.rows().unwrap();
+        let pass_end = pass.first + rows;
+        if pass.first >= restored || rows == 0 {
+            continue;
+        }
+        let lo = pass.first;
+        let hi = restored.min(pass_end);
+        let sliced: Vec<MxArray> = pass
+            .hidden
+            .iter()
+            .map(|layer| {
+                layer
+                    .slice_axis(1, (lo - pass.first) as i64, (hi - pass.first) as i64)
+                    .unwrap()
+            })
+            .collect();
+        let fused = draft.fuse_context(&sliced).unwrap();
+        if win.end() != lo as u32 {
+            win.restart(lo as u32);
+        }
+        win.store_rows(&fused, lo as u32).unwrap();
+    }
+    assert_eq!(
+        win.end() as usize,
+        restored,
+        "prefix reference taps cover up to {restored}"
+    );
+    let fp = draft.context_fusion_fingerprint_32().unwrap();
+    let packed = PackedDraftWindow::from_window(&win, fp)
+        .unwrap()
+        .expect("non-empty reference draft context window");
+
+    let mut cold = tapped(make_model(), draft);
+    let (cached, _) = turn(&mut cold, 1, tokens);
+    assert_eq!(cached, 0, "the reference prefills cold");
+    let passes = cold.decoder.take_hidden_taps();
+    let fresh = DFlash2ContextCache::new_with_guard_slots(&draft.config, DRAFT_RING_GUARD_SLOTS);
+    let mut context =
+        restore_dflash2_context_from_packed(fresh, draft, &packed, &tokens[..restored]).unwrap();
     decoder::follow_history(draft, &mut context, &passes, tokens).unwrap();
     context
 }
@@ -328,6 +400,7 @@ struct PersistentCacheBaseline {
     kv_layout: mlx_paged_attn::ColdCacheLayout,
     want_b: RowsSnapshot,
     want3: RowsSnapshot,
+    want3_with_draft_window: RowsSnapshot,
 }
 
 fn persistent_cache_baseline() -> &'static PersistentCacheBaseline {
@@ -410,8 +483,10 @@ fn persistent_cache_baseline() -> &'static PersistentCacheBaseline {
         );
         drop(reference);
 
-        let want_b = snapshot_rows(&rebuilt(model(), &draft, &of_b, RESTORED));
+        let want_b = snapshot_rows(&rebuilt_with_draft_window(model, &draft, &of_b, RESTORED));
         let want3 = snapshot_rows(&rebuilt(model(), &draft, &third, RESTORED));
+        let want3_with_draft_window =
+            snapshot_rows(&rebuilt_with_draft_window(model, &draft, &third, RESTORED));
         PersistentCacheBaseline {
             draft,
             first,
@@ -429,6 +504,7 @@ fn persistent_cache_baseline() -> &'static PersistentCacheBaseline {
             kv_layout,
             want_b,
             want3,
+            want3_with_draft_window,
         }
     })
 }
@@ -673,13 +749,34 @@ fn keeps_the_persistent_cache(rule: bool, early: bool) {
         };
         let ((got_header, got_data), (want_header, want_data)) = (parts(got), parts(want));
         assert_eq!(got_header, want_header, "{name}: the drafted turns' header");
-        assert!(
-            got_data == want_data,
-            "{name}: the drafted turns' data: first differing byte {:?}, {} and {} bytes",
-            got_data.iter().zip(want_data).position(|(a, b)| a != b),
-            got_data.len(),
-            want_data.len()
-        );
+        if name.ends_with(RECORD) {
+            assert_eq!(
+                got_data.len(),
+                want_data.len(),
+                "{name}: fixed state record span"
+            );
+            let trailer_at = got_data
+                .windows(4)
+                .position(|w| w == b"Q4DW")
+                .expect("drafted state record carries Q4DW draft-window trailer");
+            assert_eq!(
+                &got_data[..trailer_at],
+                &want_data[..trailer_at],
+                "{name}: target cell payload bytes before Q4DW trailer match plain byte-for-byte"
+            );
+            assert!(
+                want_data[trailer_at..].iter().all(|&b| b == 0),
+                "{name}: plain state record has only zero padding after target cell payload"
+            );
+        } else {
+            assert!(
+                got_data == want_data,
+                "{name}: the drafted turns' data: first differing byte {:?}, {} and {} bytes",
+                got_data.iter().zip(want_data).position(|(a, b)| a != b),
+                got_data.len(),
+                want_data.len()
+            );
+        }
     }
     eprintln!(
         "store: {} files ({states} states, {} bytes) on both stores",
@@ -744,10 +841,10 @@ fn keeps_the_persistent_cache(rule: bool, early: bool) {
     }
     // `early` changes only the drafted store, so the plain store's run is the
     // one `drafted_turns_keep_the_persistent_cache` already makes.
-    for (name, root, attach) in [
-        ("drafted store, drafted model", &drafted_root, true),
-        ("plain store, drafted model", &plain_copy, true),
-        ("drafted store, plain model", &drafted_root, false),
+    for (name, root, attach, has_q4dw_trailer) in [
+        ("drafted store, drafted model", &drafted_root, true, true),
+        ("plain store, drafted model", &plain_copy, true, false),
+        ("drafted store, plain model", &drafted_root, false, false),
     ]
     .into_iter()
     .filter(|(name, ..)| !(early && *name == "plain store, drafted model"))
@@ -762,11 +859,16 @@ fn keeps_the_persistent_cache(rule: bool, early: bool) {
         run.rule = rule;
         let handle = disk(&run.state.inner).tier_handle();
         let got = if attach {
+            let expected_ctx = if has_q4dw_trailer {
+                &base.want3_with_draft_window
+            } else {
+                &base.want3
+            };
             run.force(&base.plain3.tokens);
             run.drafted("a", &base.third, 6, |inner| {
                 assert_rows_match_snapshot(
                     context(inner),
-                    &base.want3,
+                    expected_ctx,
                     &format!("{name}: the context at the first proposal"),
                 );
             })

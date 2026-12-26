@@ -8,7 +8,13 @@
 
 import { totalmem } from 'node:os';
 
-import { HY4_FLASH_DFLY2_B6, INKLING2_DFLASH2, QWEN38_DFLASH2, QWEN4_35B_DFLASH2 } from '@mlx-node/lm/draft-companion';
+import {
+  HY4_FLASH_DFLY2_B6,
+  INKLING2_DFLASH2,
+  MUSE_GLIMMER_15_NVFP4_ASSISTANT,
+  QWEN38_DFLASH2,
+  QWEN4_35B_DFLASH2,
+} from '@mlx-node/lm/draft-companion';
 
 const GIB = 2 ** 30;
 
@@ -379,6 +385,43 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
     // precedence over the inline MTP layer; downloaded alongside any build
     // install.
     draft: { ...QWEN38_DFLASH2, autoInstall: true },
+  },
+  {
+    label: 'Muse-Glimmer-1.5-30B',
+    description: 'Dense 30B with DFlash2 speculative decoding',
+    minMemoryGb: 24,
+    builds: [
+      {
+        // Unsloth Dynamic Q4_K_XL GGUF paired with its NVFP4 DFlash2 draft
+        // under `dflash/` and official Meta tokenizer/config sidecars from
+        // `meta-models/Muse-Glimmer-1.5-30B`.
+        id: 'UD-Q4_K_XL',
+        hfRepo: 'unsloth/Muse-Glimmer-1.5-30B-GGUF',
+        globs: ['Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf', 'dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf'],
+        assetsRepo: 'meta-models/Muse-Glimmer-1.5-30B',
+        sizeGb: 17.6,
+        source: 'Unsloth GGUF',
+        included: 'DFlash2 NVFP4 draft included',
+        minGpuMemoryGb: 24,
+      },
+      {
+        // Windows/Linux CUDA (Meta ModelOpt QAT NVFP4): Blackwell FP4 Tensor
+        // Core weights paired with the NVFP4 DFlash2 assistant draft. Promoted
+        // to the default build on unified-memory CUDA (DGX Spark / RTX Spark).
+        id: 'NVFP4',
+        hfRepo: 'meta-models/Muse-Glimmer-1.5-30B-NVFP4',
+        sizeGb: 17.4,
+        source: 'Meta ModelOpt NVFP4',
+        note: 'Recommended on Spark',
+        included: 'QAT NVFP4 weights · Blackwell FP4 Tensor Cores · DFlash2 NVFP4 draft',
+        platforms: ['win32', 'linux'],
+        minGpuMemoryGb: 24,
+        preferOnUnifiedCuda: true,
+      },
+    ],
+    // Shared Meta NVFP4 DFlash2 assistant pairs with Muse-Glimmer-1.5-30B-NVFP4
+    // on Windows/Linux CUDA; downloaded alongside installs on those platforms.
+    draft: { ...MUSE_GLIMMER_15_NVFP4_ASSISTANT, autoInstall: true, platforms: ['win32', 'linux'] },
   },
   {
     label: 'Qwen3.8-Flash-Next',

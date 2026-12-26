@@ -35,10 +35,10 @@ use crate::array::{DType, MxArray};
 use crate::models::quantized_linear::{
     GATE_QUANT_BITS, GATE_QUANT_GROUP_SIZE, LinearProj, MLPVariant, MXFP4_BITS, MXFP4_GROUP_SIZE,
     MXFP8_BITS, MXFP8_GROUP_SIZE, NVFP4_BITS, NVFP4_GROUP_SIZE, Nvfp4OuterScalePolicy,
-    QuantizedLinear, QuantizedSwitchLinear, normalize_scalar_outer_scale,
+    QuantizedLinear, QuantizedSwitchLinear, normalize_scalar_outer_scale_with_value,
     resolve_optional_outer_scale_3d, try_build_affine_quantized_linear_tiled,
     try_build_fp8_e4m3_quantized_linear, try_build_fp8_e4m3_quantized_switch_linear,
-    try_build_kquant_quantized_linear, try_build_kquant_quantized_linear_tiled_with_host_policy,
+    try_build_kquant_quantized_linear, try_build_kquant_quantized_linear_tiled_with_options,
     try_build_kquant_quantized_switch_linear, try_build_mxfp4_quantized_linear,
     try_build_mxfp4_quantized_switch_linear, try_build_mxfp8_quantized_linear,
     try_build_mxfp8_quantized_switch_linear, try_build_nvfp4_quantized_linear_with_policy,
@@ -2116,6 +2116,10 @@ pub(crate) struct QlBuildSpec<'a> {
     /// host-backed storage (`device < 0`) instead of repacking or promoting
     /// them onto the GPU.
     pub preserve_host_backed: bool,
+    /// When `true`, skip eager per-projection `try_compact_q4k_uniform()` so
+    /// the caller can compact a whole batch of projections in 2 GPU syncs via
+    /// [`QuantizedLinear::try_compact_q4k_uniform_batch`].
+    pub defer_q4k_uniform_compact: bool,
 }
 
 impl<'a> QlBuildSpec<'a> {
@@ -2138,6 +2142,7 @@ impl<'a> QlBuildSpec<'a> {
             nvfp4_outer_scale_policy: Nvfp4OuterScalePolicy::Standard,
             validate_affine: None,
             preserve_host_backed: false,
+            defer_q4k_uniform_compact: false,
         }
     }
 }
@@ -2279,7 +2284,7 @@ pub(crate) fn build_ql(
         | PerLayerMode::IQ1M => match spec.kquant {
             QlModeAllow::ReturnNone => None,
             QlModeAllow::Allow => match tiled_collector {
-                Some(tiled) => try_build_kquant_quantized_linear_tiled_with_host_policy(
+                Some(tiled) => try_build_kquant_quantized_linear_tiled_with_options(
                     params,
                     prefix,
                     plq.mode,
@@ -2287,6 +2292,7 @@ pub(crate) fn build_ql(
                     spec.family,
                     tiled,
                     spec.preserve_host_backed,
+                    !spec.defer_q4k_uniform_compact,
                 )?,
                 None => try_build_kquant_quantized_linear(
                     params,
@@ -3119,7 +3125,7 @@ pub fn load_fractional_q4_embedding(
 fn resolve_modelopt_nvfp4_tensors(
     params: &HashMap<String, MxArray>,
     prefix: &str,
-) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+) -> Result<Option<(MxArray, MxArray, MxArray, f32)>> {
     let scale_key = format!("{prefix}.weight_scale");
     let scale2_key = format!("{prefix}.weight_scale_2");
     let Some(scales) = params.get(&scale_key) else {
@@ -3204,14 +3210,13 @@ fn resolve_modelopt_nvfp4_tensors(
             "ModelOpt NVFP4 layer '{prefix}': '{scale2_key}' must be a floating-point scalar, got {s2_dtype:?}"
         )));
     }
-    let outer_scale = normalize_scalar_outer_scale(s2, &scale2_key)?;
-    let val = outer_scale.to_float32()?[0];
+    let (outer_scale, val) = normalize_scalar_outer_scale_with_value(s2, &scale2_key)?;
     if !val.is_finite() || val <= 0.0 {
         return Err(Error::from_reason(format!(
             "ModelOpt NVFP4 layer '{prefix}': '{scale2_key}' must be finite and strictly positive (> 0), got {val}"
         )));
     }
-    Ok(Some((weight_u32, scales.clone(), outer_scale)))
+    Ok(Some((weight_u32, scales.clone(), outer_scale, val)))
 }
 
 /// Build a ModelOpt NVFP4 [`QuantizedLinear`] from `{prefix}.weight`
@@ -3226,7 +3231,8 @@ pub fn build_modelopt_nvfp4_linear(
     params: &HashMap<String, MxArray>,
     prefix: &str,
 ) -> Result<Option<QuantizedLinear>> {
-    let Some((weight_u32, scales, outer_scale)) = resolve_modelopt_nvfp4_tensors(params, prefix)?
+    let Some((weight_u32, scales, outer_scale, outer_val)) =
+        resolve_modelopt_nvfp4_tensors(params, prefix)?
     else {
         return Ok(None);
     };
@@ -3240,7 +3246,7 @@ pub fn build_modelopt_nvfp4_linear(
         NVFP4_BITS,
         "nvfp4".to_string(),
     )
-    .with_outer_scale(outer_scale);
+    .with_outer_scale_with_value(outer_scale, outer_val);
     Ok(Some(ql))
 }
 
@@ -3259,7 +3265,8 @@ pub fn load_modelopt_nvfp4_embedding(
     prefix: &str,
     target_dtype: DType,
 ) -> Result<bool> {
-    let Some((weight_u32, scales, outer_scale)) = resolve_modelopt_nvfp4_tensors(params, prefix)?
+    let Some((weight_u32, scales, outer_scale, _outer_val)) =
+        resolve_modelopt_nvfp4_tensors(params, prefix)?
     else {
         return Ok(false);
     };

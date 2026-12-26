@@ -11,6 +11,7 @@ import {
   KeyRound,
   ListChecks,
   MailOpen,
+  MessageCircle,
   MousePointerClick,
   MoveVertical,
   PanelRight,
@@ -42,6 +43,7 @@ import type { CodeLang } from '../lib/code-lang';
 import { commandProgram, programBrand } from '../lib/command-program';
 import { formatCount, formatNumber } from '../lib/format';
 import { gmailCallOf } from '../lib/gmail-tools';
+import { imessageCallOf } from '../lib/imessage-tools';
 import { truncateMiddle } from '../lib/labels';
 import { type LoginLine, loginCallOf } from '../lib/login-tools';
 import { type AllowedMark, allowedWord, type DeniedMark, deniedWord } from '../lib/permission-text';
@@ -129,6 +131,7 @@ export const MAIL_MARKS = {
   read: <MailOpen size={14} strokeWidth={1.75} />,
   draft: <PenLine size={14} strokeWidth={1.75} />,
 } as const;
+export const IMESSAGE_MARK = <MessageCircle size={14} strokeWidth={1.75} />;
 
 export const BROWSER_ICONS: Readonly<Record<BrowserVerb, ReactElement>> = {
   open: <Globe size={14} strokeWidth={1.75} />,
@@ -199,6 +202,8 @@ export function toolMark(entry: ToolEntry, options: ToolMarkOptions = {}): { key
     const kind = gmail.call.kind === 'search' ? 'search' : gmail.call.kind === 'read' ? 'read' : 'draft';
     return { key: `gmail:${kind}`, icon: MAIL_MARKS[kind] };
   }
+  const imessage = imessageCallOf(entry);
+  if (imessage !== null) return { key: `imessage:${imessage.call.kind}`, icon: IMESSAGE_MARK };
   const browser = browserCallOf(entry);
   if (browser !== null) {
     const verb = browserVerb(browser);

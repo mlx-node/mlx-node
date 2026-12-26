@@ -827,6 +827,23 @@ impl DFlash2Config {
             && self.block_size == DFLASH2_DRAFT_PROPOSALS
             && self.sliding_window == 2048
     }
+
+    /// Geometry eligibility for compiled Metal draft-body / lattice defaults:
+    /// covers `32Q/8KV/128D` and `16Q/2KV/128D`, `sliding_window == 2048`, and
+    /// both `block_size == 7` (`DFLASH2_DRAFT_PROPOSALS`, also NAX-eligible) and
+    /// direct `block_size == 8` (`DFLASH2_VERIFY_ROWS`, compiled with generic
+    /// SDPA because Metal NAX attention requires `q_rows in {8, 16}`).
+    fn supports_metal_compiled_draft_inner(&self) -> bool {
+        matches!(
+            (self.num_attention_heads, self.num_key_value_heads),
+            (32, 8) | (16, 2)
+        ) && self.head_dim == 128
+            && matches!(
+                self.block_size,
+                DFLASH2_DRAFT_PROPOSALS | DFLASH2_VERIFY_ROWS
+            )
+            && self.sliding_window == 2048
+    }
 }
 
 /// Captured once per loaded companion. A MoE or Inkling2 loader may select its
@@ -843,7 +860,7 @@ pub struct DraftExecutionPolicy {
 }
 
 impl DraftExecutionPolicy {
-    #[cfg(feature = "test-hooks")]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn from_values(compile: Option<&str>, attention: Option<&str>) -> Self {
         Self {
             compile_override: compile.map(|value| value == "1"),
@@ -869,14 +886,16 @@ impl DraftExecutionPolicy {
     }
 
     /// Capture environment overrides and auto-enable Metal compiled draft + NAX
-    /// attention when the checkpoint matches the supported `32Q/8KV/128D`,
-    /// 8-row block, 2048-window draft geometry (both Inkling-2-Mini and dense
-    /// Qwen3.8 27B).
+    /// attention when the checkpoint matches the supported `32Q/8KV/128D` or
+    /// `16Q/2KV/128D`, 2048-window draft geometry (Inkling-2-Mini, dense
+    /// Qwen3.8 27B, and Qwen4 35B-A3B). Direct `block_size == 8` configs enable
+    /// compiled draft on Metal without NAX (`q_rows = 9`).
     pub fn default_for_config(config: &DFlash2Config) -> Self {
         let policy = Self::capture();
-        if config.supports_inkling2_execution_defaults() && unsafe { sys::mlx_metal_is_available() }
+        if config.supports_metal_compiled_draft_inner() && unsafe { sys::mlx_metal_is_available() }
         {
-            let nax = unsafe { sys::mlx_metal_is_nax_available() };
+            let nax = config.supports_inkling2_execution_defaults()
+                && unsafe { sys::mlx_metal_is_nax_available() };
             policy.with_inkling2_metal_profile(true, nax)
         } else {
             policy

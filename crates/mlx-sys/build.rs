@@ -529,12 +529,12 @@ fn compile_paged_attn_metallib(
         "nemochonk/nemochonk_dsa.metal",
         "nemochonk/nemochonk_quant_lm_head.metal",
     ] {
-        let args = vec![
-            "-x".to_string(),
-            "metal".to_string(),
-            "-fno-fast-math".to_string(),
-            min_os.clone(),
-        ];
+        let mut args = vec!["-x".to_string(), "metal".to_string()];
+        if file.starts_with("qwen4/") || file == "sampling/dflash2_rows.metal" {
+            args.push("-O3".to_string());
+        }
+        args.push("-fno-fast-math".to_string());
+        args.push(min_os.clone());
         jobs.push(AirJob {
             src: bridge_dir.join(file),
             air: out_dir.join(file.replace('/', "_").replace(".metal", ".air")),

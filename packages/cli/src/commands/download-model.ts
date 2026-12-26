@@ -7,7 +7,8 @@ import { parseArgs } from 'node:util';
 import { downloadFile, listFiles, downloadFileToCacheDir, modelInfo, type ListFileEntry } from '@huggingface/hub';
 // Leaf subpath on purpose: `@mlx-node/server/host` would dlopen the native
 // addon, and downloading a model must work before any of that is needed.
-import { collectNemoChonkSplitShardGroups, isGgufCompanionName } from '@mlx-node/lm/model-discovery';
+import { parseMuseTargetGeometryFromConfig, type MuseDFlashTargetGeometry } from '@mlx-node/lm/gguf-metadata';
+import { collectNemoChonkSplitShardGroups, isGgufCompanionName, isGgufDraftName } from '@mlx-node/lm/model-discovery';
 import { resolveModelsDir } from '@mlx-node/server/host/paths';
 import { ttsComponents } from '@mlx-node/tts/catalog';
 
@@ -17,9 +18,12 @@ import { markCompletionPartial, readCompletion, writeCompletion, type DownloadCo
 import {
   ASSET_SIDECAR_CANDIDATES,
   CORE_FILES,
+  findGgufDraftConflicts,
   findMissingUnindexedSplitShards,
+  findPostDownloadGgufDraftConflicts,
   ggufLoadEntries,
   ggufNextSteps,
+  globSetLacksDraft,
   globSetLacksProjector,
   globToRegex,
   hasCertifiedLocalAlignmentTokenizer,
@@ -40,9 +44,12 @@ import {
   isRetriableFetchError,
   isValidAlignmentTokenizerJson,
   isValidTekkenJson,
+  listExistingGgufDrafts,
+  listExistingGgufTargetsForDrafts,
   matchesAnyGlob,
   parseSafetensorsIndexShards,
   pickAssetSidecars,
+  planGgufDrafts,
   planGgufProjectors,
   prefersSafetensorsIndexOverSingleFile,
   readJsonConfigObjectSync,
@@ -50,6 +57,8 @@ import {
   requiresTekkenTokenizer,
   shouldIncludeTiktokenModel,
   withRetries,
+  type GgufDraftConflict,
+  type GgufDraftPlan,
   type GgufLoadEntry,
   type GgufProjectorPlan,
 } from './download-model-helpers.js';
@@ -68,7 +77,9 @@ import { resolveHuggingFaceToken, setToken } from './hf-token.js';
 
 export {
   checkGgufTargets,
+  findGgufDraftConflicts,
   findIncompleteOnDiskReason,
+  findPostDownloadGgufDraftConflicts,
   ggufLoadEntries,
   ggufNextSteps,
   hasModelConfig,
@@ -79,10 +90,15 @@ export {
   isLocalCopyComplete,
   isModelAlreadyDownloaded,
   isRetriableFetchError,
+  listExistingGgufDrafts,
+  listExistingGgufTargetsForDrafts,
   pickAssetSidecars,
+  planGgufDrafts,
   planGgufProjectors,
   shouldIncludeTiktokenModel,
   withRetries,
+  type GgufDraftConflict,
+  type GgufDraftPlan,
   type GgufLoadEntry,
   type GgufProjectorPlan,
 };
@@ -134,6 +150,10 @@ Glob Filtering:
   Qwen3.8-Flash-Next and Hy4-flash) that the loader pairs with it (BF16
   first), unless the globs already select a projector there. Without one the
   model loads text-only.
+
+  A selected Muse-Glimmer GGUF weight also brings its highest-priority DFlash
+  draft companion (dflash-*.gguf from the weight's folder, dflash/, or draft/,
+  NVFP4 first) unless the globs already select a draft there.
 
 Examples:
   mlx download model
@@ -289,6 +309,26 @@ async function resolveRemoteRevision(modelName: string, accessToken?: string): P
     );
     const sha: unknown = (info as { sha?: unknown }).sha;
     return typeof sha === 'string' && /^[0-9a-f]{40}$/i.test(sha) ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Best-effort remote fetch of a Muse-Glimmer `config.json` to derive DFlash target geometry; returns `null` on error. */
+async function fetchRemoteMuseTargetGeometry(
+  repoName: string,
+  accessToken: string | undefined,
+  revision: string | undefined,
+): Promise<MuseDFlashTargetGeometry | null> {
+  try {
+    const blob = await downloadFile({
+      repo: { type: 'model', name: repoName },
+      path: 'config.json',
+      accessToken,
+      revision,
+    });
+    if (!blob) return null;
+    return parseMuseTargetGeometryFromConfig(JSON.parse(await blob.text()));
   } catch {
     return null;
   }
@@ -1138,6 +1178,13 @@ export async function run(argv: string[]) {
             existingTopLevelFiles,
             cachedManifest.allFiles.map((f) => f.path),
             globPatterns,
+          )) &&
+          !(await globSetLacksDraft(
+            outputDir,
+            existingTopLevelFiles,
+            cachedManifest.allFiles.map((f) => f.path),
+            globPatterns,
+            parseMuseTargetGeometryFromConfig(cachedManifest.remoteConfig),
           ))
         ) {
           await repairSidecarsBeforeReturn();
@@ -1340,25 +1387,32 @@ export async function run(argv: string[]) {
     process.exit(1);
   }
 
+  let ggufTargets: readonly (readonly string[])[] = [];
+  let ggufArchitectures: readonly string[] = [];
   let projectors: GgufProjectorPlan;
+  let drafts: GgufDraftPlan;
   try {
-    const { targets, architectures } = await checkGgufTargets({
+    const checked = await checkGgufTargets({
       repo: modelName,
       revision: remoteSha ?? undefined,
       paths: filesToDownload.map((file) => file.path),
       accessToken: HUGGINGFACE_TOKEN,
     });
-    projectors = planGgufProjectors(
-      targets,
-      architectures,
-      allFiles.map((file) => file.path),
-      filesToDownload.map((file) => file.path),
-    );
+    ggufTargets = checked.targets;
+    ggufArchitectures = checked.architectures;
+    const allRepoPaths = allFiles.map((file) => file.path);
+    const selectedPaths = filesToDownload.map((file) => file.path);
+    projectors = planGgufProjectors(ggufTargets, ggufArchitectures, allRepoPaths, selectedPaths);
     if (projectors.conflicts.length > 0) {
       const details = projectors.conflicts.map(({ weight, tied }) => `${weight} (${tied.join(', ')})`).join('; ');
       throw new Error(
         `Refusing to download ambiguous vision projectors for ${details}. Narrow the -g glob to pick one.`,
       );
+    }
+    drafts = planGgufDrafts(ggufTargets, ggufArchitectures, allRepoPaths, selectedPaths);
+    if (drafts.conflicts.length > 0) {
+      const details = drafts.conflicts.map(({ weight, tied }) => `${weight} (${tied.join(', ')})`).join('; ');
+      throw new Error(`Refusing to download ambiguous DFlash drafts for ${details}. Narrow the -g glob to pick one.`);
     }
   } catch (error) {
     await restoreCompletionMarker();
@@ -1372,6 +1426,16 @@ export async function run(argv: string[]) {
     totalSize += file.size ?? 0;
     projectorOf.set(path, weight);
   }
+  const draftOf = new Map<string, string>();
+  for (const { path, weight } of drafts.add) {
+    const file = allFiles.find((entry) => entry.path === path);
+    if (file === undefined) continue;
+    if (!filesToDownload.some((entry) => entry.path === path)) {
+      filesToDownload.push(file);
+      totalSize += file.size ?? 0;
+    }
+    draftOf.set(path, weight);
+  }
   for (const { weight, tied, unranked } of projectors.without) {
     console.log(
       tied.length > 0
@@ -1382,6 +1446,11 @@ export async function run(argv: string[]) {
     );
   }
   if (projectors.without.length > 0) console.log('');
+  const tiedDrafts = drafts.without.filter(({ tied }) => tied.length > 0);
+  for (const { weight, tied } of tiedDrafts) {
+    console.log(`No single DFlash draft to take beside ${weight} (${tied.join(', ')}). Name one with -g.`);
+  }
+  if (tiedDrafts.length > 0) console.log('');
 
   // ── Preflight: resolve every prune/certify guard input BEFORE the first
   // write. The download loop and the sidecar fetch write IN PLACE into
@@ -1554,14 +1623,58 @@ export async function run(argv: string[]) {
     }
   }
 
+  // Check for DFlash draft ambiguity against the full post-download file set
+  // (newly selected/planned files combined with surviving on-disk drafts that
+  // will not be pruned), covering both selected targets and any surviving
+  // already-installed targets in directories touched by planned drafts (e.g.
+  // draft-only `-g "dflash/*"` runs where `ggufTargets` is empty).
+  const plannedPaths = filesToDownload.map((file) => file.path);
+  let museTargetGeometry = parseMuseTargetGeometryFromConfig(remoteConfig);
+  const hasMuseDraftCheck =
+    (ggufArchitectures?.includes('muse-glimmer') ?? false) ||
+    plannedPaths.some((path) => isGgufDraftName(basename(path)));
+  if (
+    museTargetGeometry === null &&
+    hasMuseDraftCheck &&
+    assetsRepo !== undefined &&
+    sidecarPlan !== null &&
+    sidecarPlan.candidates.some((file) => file.path === 'config.json')
+  ) {
+    museTargetGeometry = await fetchRemoteMuseTargetGeometry(
+      assetsRepo,
+      HUGGINGFACE_TOKEN,
+      sidecarPlan.revision ?? undefined,
+    );
+  }
+  const postDownloadDraftConflicts = await findPostDownloadGgufDraftConflicts({
+    outputDir,
+    selectedTargets: ggufTargets,
+    selectedArchitectures: ggufArchitectures,
+    plannedPaths,
+    pruneList,
+    targetGeometry: museTargetGeometry,
+  });
+  if (postDownloadDraftConflicts.length > 0) {
+    const details = postDownloadDraftConflicts.map(({ weight, tied }) => `${weight} (${tied.join(', ')})`).join('; ');
+    await restoreCompletionMarker();
+    throw new Error(
+      `Refusing to download ambiguous DFlash drafts for ${details}: the target directory would contain multiple equally-ranked drafts. Remove the conflicting draft or narrow the -g glob.`,
+    );
+  }
+
   // Show what will be downloaded
   if (globPatterns?.length) {
     console.log(`Matched ${filesToDownload.length} file(s):`);
     for (const f of filesToDownload) {
-      const weight = projectorOf.get(f.path);
-      console.log(
-        `  ${f.path} (${formatBytes(f.size)})${weight === undefined ? '' : `, vision projector for ${weight}`}`,
-      );
+      const projectorWeight = projectorOf.get(f.path);
+      const draftWeight = draftOf.get(f.path);
+      const suffix =
+        projectorWeight !== undefined
+          ? `, vision projector for ${projectorWeight}`
+          : draftWeight !== undefined
+            ? `, DFlash draft for ${draftWeight}`
+            : '';
+      console.log(`  ${f.path} (${formatBytes(f.size)})${suffix}`);
     }
     console.log('');
   }

@@ -335,13 +335,19 @@ impl SsdKvPlan {
         if bytes_per_slot_all_layers == 0 {
             return None;
         }
-        let hot_slots_per_layer =
+        let mut hot_slots_per_layer =
             (hot_kv_bytes / bytes_per_slot_all_layers).min(u64::from(u32::MAX)) as u32;
         let topk =
             (c.indexer_budget / c.indexer_compress_ratio.max(1)).min(u32::MAX as usize) as u32;
         let tile_rows: u32 = if c.num_attention_heads == 16 { 4 } else { 8 };
         let min_tile_slots = tile_rows.saturating_mul(topk.saturating_add(1));
         let min_hot_slots = super::ssd_kv::SSD_KV_MIN_HOT_SLOTS_PER_LAYER.max(min_tile_slots);
+        if let Ok(raw) = std::env::var("MLX_QWEN4_SSD_KV_HOT_SLOTS")
+            && let Ok(override_slots) = raw.trim().parse::<u32>()
+            && override_slots >= min_hot_slots
+        {
+            hot_slots_per_layer = hot_slots_per_layer.min(override_slots);
+        }
         if hot_slots_per_layer < min_hot_slots {
             return None;
         }

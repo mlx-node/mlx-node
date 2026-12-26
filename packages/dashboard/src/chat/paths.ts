@@ -84,6 +84,20 @@ export interface ChatPaths {
   gmailBroker: string;
   /** Gmail: what became of the drafts of a conversation and its forks (`gmail-account/drafts.ts`), mode 0600. */
   gmailDrafts: string;
+  /** iMessage: switches and remote-control config (`imessage-account/settings.ts`), mode 0600. */
+  imessage: string;
+  /** iMessage: 0700 folder holding the local FTS5 mirror DB and broker socket folder. */
+  imessageDir: string;
+  /** iMessage: local SQLite FTS5 mirror of macOS `chat.db` + Contacts (`imessage-account/mirror.ts`). */
+  imessageMirror: string;
+  /** iMessage: private 0600 manifest tracking files staged into `~/Pictures/Portato/Outbox` (`imessage-account/media.ts`). */
+  imessageOutboxManifest: string;
+  /** iMessage: 0700 folder of the local socket `mlx_imessage` asks (`imessage-account/broker.ts`). */
+  imessageBroker: string;
+  /** iMessage: what became of the drafts of a conversation and its forks (`imessage-account/drafts.ts`), mode 0600. */
+  imessageDrafts: string;
+  /** iMessage: persisted conversation ids reserved for external remote-control replies, mode 0600. */
+  imessageIsolated: string;
   /** The generated UI's view state of each conversation (`ui/store.ts`): values, sent marks, pass results, mode 0600. */
   uiState: string;
   /** The 0700 folder of the local socket `mlx_browser` asks for its calls (`browser-host/broker.ts`). */
@@ -137,6 +151,13 @@ export function chatPaths(root: string = defaultChatRoot()): ChatPaths {
     gmail: join(root, 'gmail.json'),
     gmailBroker: join(root, 'gmail'),
     gmailDrafts: join(root, 'gmail-drafts'),
+    imessage: join(root, 'imessage.json'),
+    imessageDir: join(root, 'imessage'),
+    imessageMirror: join(root, 'imessage', 'mirror.sqlite'),
+    imessageOutboxManifest: join(root, 'imessage', 'outbox-manifest.json'),
+    imessageBroker: join(root, 'imessage', 'broker'),
+    imessageDrafts: join(root, 'imessage-drafts'),
+    imessageIsolated: join(root, 'imessage', 'isolated-conversations.json'),
     uiState: join(root, 'ui-state'),
     browserBroker: join(root, 'browser'),
     browserShots: join(root, 'browser-shots'),

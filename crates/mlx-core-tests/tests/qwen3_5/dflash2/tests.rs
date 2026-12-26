@@ -1612,6 +1612,7 @@ fn quantized_draft_model(layers: usize, intermediate: usize) -> super::DFlash2Mo
         config,
         weight_bytes: 0,
         context_kv: None,
+        fusion_fingerprint_32: std::sync::OnceLock::new(),
         compiled: super::CompiledDraft::default(),
     }
 }
@@ -2013,6 +2014,7 @@ fn compact_quantized_merged_draft() -> super::DFlash2Model {
         config,
         weight_bytes: 0,
         context_kv: None,
+        fusion_fingerprint_32: std::sync::OnceLock::new(),
         compiled: super::CompiledDraft::default(),
     };
     model.merge_projections().unwrap();
@@ -4944,6 +4946,7 @@ fn symmetric_q8_kquant_rows_merge_and_merged_draft_parity() {
         selector: test_selector(32, 4, 8, hidden),
         mask_embedding: None,
         context_kv: None,
+        fusion_fingerprint_32: std::sync::OnceLock::new(),
     };
 
     let heights = [1i64, 7, 8, 16];

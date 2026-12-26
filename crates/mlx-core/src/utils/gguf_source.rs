@@ -69,7 +69,7 @@ impl GgufFileHandle {
         if canonical != expected.path {
             return Err(changed_since_prepare(&canonical));
         }
-        let file = fs::File::open(&canonical).map_err(|e| {
+        let file = crate::utils::gguf_read::open_file(&canonical).map_err(|e| {
             Error::from_reason(format!(
                 "Failed to open GGUF '{}': {e}",
                 canonical.display()

@@ -197,6 +197,7 @@ mod batched_tests {
             },
             mask_embedding,
             context_kv: None,
+            fusion_fingerprint_32: std::sync::OnceLock::new(),
             config,
             weight_bytes: 0,
         };
@@ -1185,6 +1186,7 @@ mod batched_tests {
             },
             mask_embedding: None,
             context_kv: None,
+            fusion_fingerprint_32: std::sync::OnceLock::new(),
             config,
             weight_bytes: 0,
         }

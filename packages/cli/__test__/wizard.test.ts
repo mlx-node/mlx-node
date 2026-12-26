@@ -262,6 +262,7 @@ describe('runFirstRunWizard', () => {
         'Qwen4-35B-A3B',
         'Inkling-2-Mini',
         'Qwen3.8-27B',
+        'Muse-Glimmer-1.5-30B',
         'Qwen3.8-Flash-Next',
         'Hy4-flash',
       ]);
@@ -334,7 +335,11 @@ describe('runFirstRunWizard', () => {
           platform,
           gpu,
         });
-        expect(seenChoices, `${platform} ${label}`).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next']);
+        expect(seenChoices, `${platform} ${label}`).toEqual(
+          label === '24 GiB discrete CUDA'
+            ? ['Inkling-2-Mini', 'Qwen3.8-27B', 'Muse-Glimmer-1.5-30B', 'Qwen3.8-Flash-Next']
+            : ['Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next'],
+        );
 
         const err = await runFirstRunWizard({
           io: { select: vi.fn(), isTTY: false, log: () => {} },
@@ -377,7 +382,12 @@ describe('runFirstRunWizard', () => {
       totalMemBytes: 32 * GIB,
       platform: 'darwin',
     });
-    expect(darwin32Choices.map((c) => c.value)).toEqual(['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B']);
+    expect(darwin32Choices.map((c) => c.value)).toEqual([
+      'Qwen4-35B-A3B',
+      'Inkling-2-Mini',
+      'Qwen3.8-27B',
+      'Muse-Glimmer-1.5-30B',
+    ]);
     expect(darwin32Choices[0]!.name).toContain('~47.4 GB');
     expect(darwin32Choices[0]!.name).toContain('recommended default');
     expect(select32).toHaveBeenCalledTimes(1);
@@ -464,7 +474,7 @@ describe('runFirstRunWizard', () => {
       platform: 'darwin',
     });
     expect(slug24).toBe('inkling-2-mini-gguf-ud-q4_k_m');
-    expect(darwin24Choices.map((c) => c.value)).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B']);
+    expect(darwin24Choices.map((c) => c.value)).toEqual(['Inkling-2-Mini', 'Qwen3.8-27B', 'Muse-Glimmer-1.5-30B']);
     expect(darwin24Choices[0]!.name).toContain('recommended default');
   });
 
@@ -622,5 +632,94 @@ describe('runFirstRunWizard', () => {
       expect(spark32Builds, `${platform} spark 32 GiB`).toEqual(['NVFP4-MXFP8', 'UD-Q4_K_XL']);
       expect(spark32Slug, `${platform} spark 32 GiB`).toBe('qwen4-35b-a3b-nvfp4-mxfp8');
     }
+  });
+
+  it('defaults Muse-Glimmer-1.5-30B to NVFP4 + NVFP4-assistant on Spark and UD-Q4_K_XL (without external assistant) on darwin', async () => {
+    for (const [platform, gpu] of [
+      ['win32', { backend: 'cuda', totalMemoryBytes: 102 * GIB, isUnifiedMemory: true }],
+      ['linux', { backend: 'cuda', totalMemoryBytes: 128 * GIB, isUnifiedMemory: true }],
+    ] as const) {
+      const seenBuilds: string[] = [];
+      const downloads: string[][] = [];
+      const select = vi
+        .fn<
+          ({
+            message,
+            choices,
+          }: {
+            message: string;
+            choices: Array<{ name: string; value: string }>;
+          }) => Promise<string>
+        >()
+        .mockResolvedValueOnce('Muse-Glimmer-1.5-30B')
+        .mockImplementationOnce(async ({ choices }) => {
+          seenBuilds.push(...choices.map((c) => c.value));
+          return choices[0]!.value;
+        });
+
+      const slug = await runFirstRunWizard({
+        io: { select, isTTY: true, log: () => {} },
+        download: async (argv) => {
+          downloads.push(argv);
+        },
+        modelsDir: MODELS_DIR,
+        totalMemBytes: 128 * GIB,
+        platform,
+        gpu,
+      });
+
+      expect(seenBuilds, `${platform} spark`).toEqual(['NVFP4', 'UD-Q4_K_XL']);
+      expect(slug, `${platform} spark`).toBe('muse-glimmer-1.5-30b-nvfp4');
+      expect(downloads, `${platform} spark`).toEqual([
+        [
+          '-m',
+          'meta-models/Muse-Glimmer-1.5-30B-NVFP4',
+          '--complete',
+          '-o',
+          join(MODELS_DIR, 'muse-glimmer-1.5-30b-nvfp4'),
+        ],
+        [
+          '-m',
+          'meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant',
+          '--complete',
+          '-o',
+          join(MODELS_DIR, 'muse-glimmer-1.5-30b-nvfp4-assistant'),
+        ],
+      ]);
+    }
+
+    // On macOS darwin, only UD-Q4_K_XL is offered (no second prompt) and the CUDA-only NVFP4 assistant is omitted.
+    const darwinDownloads: string[][] = [];
+    const darwinSelect = vi
+      .fn<
+        ({ message, choices }: { message: string; choices: Array<{ name: string; value: string }> }) => Promise<string>
+      >()
+      .mockResolvedValueOnce('Muse-Glimmer-1.5-30B');
+    const darwinSlug = await runFirstRunWizard({
+      io: { select: darwinSelect, isTTY: true, log: () => {} },
+      download: async (argv) => {
+        darwinDownloads.push(argv);
+      },
+      modelsDir: MODELS_DIR,
+      totalMemBytes: 32 * GIB,
+      platform: 'darwin',
+    });
+    expect(darwinSelect).toHaveBeenCalledTimes(1);
+    expect(darwinSlug).toBe('muse-glimmer-1.5-30b-gguf');
+    expect(darwinDownloads).toEqual([
+      [
+        '-m',
+        'unsloth/Muse-Glimmer-1.5-30B-GGUF',
+        '-g',
+        'Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf',
+        '-g',
+        'dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf',
+        '--assets-repo',
+        'meta-models/Muse-Glimmer-1.5-30B',
+        '--complete',
+        '-o',
+        join(MODELS_DIR, 'muse-glimmer-1.5-30b-gguf'),
+      ],
+    ]);
   });
 });

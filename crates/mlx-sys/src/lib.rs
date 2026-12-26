@@ -4588,6 +4588,20 @@ unsafe extern "C-unwind" {
         inputs: *const *mut mlx_array,
         outputs: *mut *mut mlx_array,
     ) -> bool;
+    pub fn mlx_kv_store_window_tail_batched(
+        windows: *const *mut mlx_array,
+        block_keys: *mut mlx_array,
+        block_values: *mut mlx_array,
+        num_lanes: i32,
+        outputs: *mut *mut mlx_array,
+    ) -> bool;
+    pub fn mlx_kv_store_window_tail_batched_cuda(
+        windows: *const *mut mlx_array,
+        block_keys: *mut mlx_array,
+        block_values: *mut mlx_array,
+        num_lanes: i32,
+        outputs: *mut *mut mlx_array,
+    ) -> bool;
 
     // Whether `mlx_kv_store_rows` can store several layers in one dispatch
     // (Metal device with residency sets).
@@ -4603,6 +4617,19 @@ unsafe extern "C-unwind" {
         biases: *mut mlx_array,
         is_tiled64: bool,
         is_uniform: bool,
+        out_dtype: i32,
+        k: i32,
+    ) -> *mut mlx_array;
+
+    // 1-dispatch zero-budget Q6_K embedding lookup on Metal (row-major or
+    // Tiled64). Returns null on non-Metal hosts or unsupported inputs so the
+    // caller falls back cleanly.
+    pub fn mlx_q6k_embedding_lookup(
+        ids: *mut mlx_array,
+        w: *mut mlx_array,
+        scales: *mut mlx_array,
+        biases: *mut mlx_array,
+        is_tiled64: bool,
         out_dtype: i32,
         k: i32,
     ) -> *mut mlx_array;
@@ -5943,6 +5970,19 @@ unsafe extern "C" {
         max_blocks: i32,
         out_selected: *mut *mut mlx_array,
         out_scores: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_paged_indexer_select_dual(
+        iq_rot: *mut mlx_array,
+        plane: *mut mlx_array,
+        block_tables: *mut mlx_array,
+        row_to_lane: *mut mlx_array,
+        nb_per_row: *mut mlx_array,
+        resident_bits: *mut mlx_array,
+        topk: i32,
+        max_blocks: i32,
+        out_resident: *mut *mut mlx_array,
+        out_all: *mut *mut mlx_array,
     ) -> bool;
 
     pub fn mlx_qwen4_merge_sparse_tree_topk(
@@ -7455,12 +7495,25 @@ unsafe extern "C" {
 unsafe extern "C" {
     // Hy4-flash CUDA kernels (crates/mlx-sys/src/cuda/hy4/{nvfp4,moe,hc_engram,mla,indexer}.cpp).
     // All return nullptr / false on non-CUDA builds (macOS / CPU).
+    pub fn mlx_hy4_nvfp4_cuda_precompile_hot();
+
     pub fn mlx_hy4_nvfp4_swizzle_scales_cuda(scales: *mut mlx_array) -> *mut mlx_array;
 
     pub fn mlx_hy4_nvfp4_few_cuda(
         x: *mut mlx_array,
         w: *mut mlx_array,
         scales: *mut mlx_array,
+        mode: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_hy4_nvfp4_few_scaled_cuda(
+        x: *mut mlx_array,
+        w: *mut mlx_array,
+        scales: *mut mlx_array,
+        outer_scale_opt: *mut mlx_array,
+        seg_scales_opt: *mut mlx_array,
+        seg_ends_opt: *mut mlx_array,
+        mode: i32,
     ) -> *mut mlx_array;
 
     pub fn mlx_hy4_nvfp4_prefill_cuda(
@@ -7468,6 +7521,25 @@ unsafe extern "C" {
         w: *mut mlx_array,
         scales: *mut mlx_array,
         swizzled_scales_opt: *mut mlx_array,
+        mode: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_hy4_nvfp4_prefill_scaled_cuda(
+        x: *mut mlx_array,
+        w: *mut mlx_array,
+        scales: *mut mlx_array,
+        swizzled_scales_opt: *mut mlx_array,
+        outer_scale_opt: *mut mlx_array,
+        seg_scales_opt: *mut mlx_array,
+        seg_ends_opt: *mut mlx_array,
+        mode: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_hy4_nvfp4_matmul_swiglu_stacked_cuda(
+        x: *mut mlx_array,
+        gu_w: *mut mlx_array,
+        gu_s: *mut mlx_array,
+        outer_scales_opt: *mut mlx_array,
         mode: i32,
     ) -> *mut mlx_array;
 
@@ -7489,6 +7561,18 @@ unsafe extern "C" {
         x: *mut mlx_array,
         w: *mut mlx_array,
         scales_opt: *mut mlx_array,
+        weight_mode: i32,
+        out_mode: i32,
+        out_a: *mut *mut mlx_array,
+        out_b: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_hy4_lm_head_scaled_cuda(
+        x: *mut mlx_array,
+        w: *mut mlx_array,
+        scales_opt: *mut mlx_array,
+        outer_scale_opt: *mut mlx_array,
+        softcap: f32,
         weight_mode: i32,
         out_mode: i32,
         out_a: *mut *mut mlx_array,
@@ -9973,9 +10057,17 @@ unsafe extern "C" {
     pub fn mlx_nemochonk_cuda_precompile();
 
     /// Parallel cold NVRTC precompile for Muse-Glimmer CUDA kernel modules
-    /// (KQuantFew, KQuantPrefill, PagedOps, Inkling2 path commit, DFlash2 tree,
-    /// FusedOps) on SM >= 80; no-op off CUDA.
+    /// (KQuantFew, KQuantPrefill, Hy4 NVFP4, PagedOps, Inkling2 path commit,
+    /// DFlash2 tree, FusedOps) on SM >= 80; no-op off CUDA.
     pub fn mlx_muse_glimmer_cuda_precompile();
+
+    /// Parallel cold NVRTC precompile for NVFP4 Muse-Glimmer checkpoints
+    /// (Hy4 NVFP4 few/prefill/fp4tc + PagedOps + DFlash2 + FusedOps, skipping K-quant).
+    pub fn mlx_muse_glimmer_cuda_precompile_nvfp4();
+
+    /// Parallel cold NVRTC precompile for K-quant Muse-Glimmer checkpoints
+    /// (KQuantFew/Prefill + PagedOps + DFlash2 + FusedOps, skipping NVFP4).
+    pub fn mlx_muse_glimmer_cuda_precompile_kquant();
 }
 
 /// Path to the prebuilt `paged_attn.metallib` compiled by `mlx-sys/build.rs`.

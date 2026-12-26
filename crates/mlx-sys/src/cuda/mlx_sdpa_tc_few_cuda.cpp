@@ -1,3 +1,13 @@
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "mlx_common.h"
 
 #ifdef MLX_NODE_CUDA_ENABLED
@@ -17,7 +27,9 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -25,6 +37,7 @@
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace mlx_node {
@@ -362,6 +375,114 @@ static const char sdpa_tc_few_source[] =
 #include "cuda/sdpa_tc_few.cu.inc"
     ;
 
+bool sdpa_tc_few_disk_cache_enabled() {
+  static const bool enabled = []() {
+#if defined(_WIN32)
+    wchar_t buf[16] = {};
+    DWORD len = GetEnvironmentVariableW(L"MLX_CUDA_DISK_CACHE", buf, 16);
+    if (len == 1 && buf[0] == L'0') {
+      return false;
+    }
+    return true;
+#else
+    const char* v = std::getenv("MLX_CUDA_DISK_CACHE");
+    return !(v && v[0] == '0' && v[1] == '\0');
+#endif
+  }();
+  return enabled;
+}
+
+static constexpr const char* kHotSdpaTcFewEntries[] = {
+    "mlx_node_sdpa_small_k_cuda<128,0,true,false>",
+    "mlx_node_sdpa_tc_split<128,2,1,0>",
+    "mlx_node_sdpa_tc_split<128,4,1,0>",
+    "mlx_node_sdpa_tc_reduce<128,true,false>",
+    "mlx_node_sdpa_tc_split_batched<128,2,1,0>",
+    "mlx_node_sdpa_tc_split_batched<128,4,1,0>",
+    "mlx_node_sdpa_tc_reduce_batched<128>",
+};
+
+CUfunction sdpa_tc_few_hot_kernel(cu::Device& device, std::string_view entry) {
+  static const auto* hot_set = []() {
+    auto* s = new std::unordered_set<std::string_view>();
+    s->reserve(std::size(kHotSdpaTcFewEntries));
+    for (const char* name : kHotSdpaTcFewEntries) {
+      s->emplace(name);
+    }
+    return s;
+  }();
+  if (device.compute_capability_major() < 8 ||
+      hot_set->find(entry) == hot_set->end()) {
+    return cu::jit_kernel(device, sdpa_tc_few_source, entry);
+  }
+
+  struct DeviceKernelTable {
+    std::deque<std::string> entry_storage;
+    std::unordered_map<std::string_view, CUfunction> kernels;
+  };
+  const int dev_id = device.cuda_device();
+  thread_local std::unordered_map<int, std::shared_ptr<const DeviceKernelTable>>
+      tl_tables;
+  if (auto it = tl_tables.find(dev_id); it != tl_tables.end()) {
+    if (auto kit = it->second->kernels.find(entry);
+        kit != it->second->kernels.end()) {
+      return kit->second;
+    }
+  }
+
+  static auto* mu = new std::mutex();
+  static auto* dev_tables =
+      new std::unordered_map<int, std::shared_ptr<const DeviceKernelTable>>();
+  std::shared_ptr<const DeviceKernelTable> table;
+  {
+    std::lock_guard<std::mutex> lk(*mu);
+    if (auto it = dev_tables->find(dev_id); it != dev_tables->end()) {
+      table = it->second;
+    } else {
+      const std::string_view src(
+          sdpa_tc_few_source, sizeof(sdpa_tc_few_source) - 1);
+      static const uint64_t module_hash = [&]() {
+        uint64_t h = cu::fnv1a_64(src);
+        for (const char* name : kHotSdpaTcFewEntries) {
+          h ^= cu::fnv1a_64(name) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        }
+        return h;
+      }();
+      const bool use_disk_cache = sdpa_tc_few_disk_cache_enabled();
+      const std::string module_name = use_disk_cache
+          ? ("mlx_node_sdpa_tc_few_hot_" + std::to_string(module_hash) + "_" +
+             cu::jit_cache_signature(device))
+          : ("mlx_node_sdpa_tc_few_hot_" + std::to_string(module_hash) + "_" +
+             std::to_string(device.compute_capability_major()) + "_" +
+             std::to_string(device.compute_capability_minor()));
+      auto& module = cu::get_jit_module(
+          device,
+          module_name,
+          [&] {
+            std::vector<std::string> names;
+            names.reserve(std::size(kHotSdpaTcFewEntries));
+            for (const char* name : kHotSdpaTcFewEntries) {
+              names.emplace_back(name);
+            }
+            return std::make_tuple(false, std::string(src), std::move(names));
+          },
+          /*use_disk_cache=*/use_disk_cache);
+      auto built = std::make_shared<DeviceKernelTable>();
+      built->kernels.reserve(std::size(kHotSdpaTcFewEntries));
+      for (const char* name : kHotSdpaTcFewEntries) {
+        CUfunction fn = module.get_kernel(name);
+        built->entry_storage.emplace_back(name);
+        built->kernels.emplace(
+            std::string_view(built->entry_storage.back()), fn);
+      }
+      table = std::move(built);
+      dev_tables->emplace(dev_id, table);
+    }
+  }
+  tl_tables[dev_id] = table;
+  return table->kernels.at(entry);
+}
+
 static const char sdpa_prefill_d256_source[] =
 #include "cuda/ptx_helpers.cu.inc"
 #include "cuda/sdpa_prefill_d256.cu.inc"
@@ -517,8 +638,8 @@ public:
       };
       const int small_k_mask_mode = (mask_mode_ == 0) ? 1 : 0;
       const int out_mode = !out_bthd_ ? 0 : (gated_ ? 2 : 1);
-      auto small_k_kernel = cu::jit_kernel(
-          encoder.device(), sdpa_tc_few_source,
+      auto small_k_kernel = sdpa_tc_few_hot_kernel(
+          encoder.device(),
           kSmallKEntries[d_idx][small_k_mask_mode][out_mode]);
       cu::KernelArgs args;
       args.append(q);
@@ -638,8 +759,8 @@ public:
             "mlx_node_sdpa_tc_split_shared_prefix<256,6,1,0>",
             "mlx_node_sdpa_tc_split_shared_prefix<256,6,2,0>"}},
       };
-      auto split_kernel = cu::jit_kernel(
-          encoder.device(), sdpa_tc_few_source,
+      auto split_kernel = sdpa_tc_few_hot_kernel(
+          encoder.device(),
           kSharedPrefixSplitEntries[d_idx][num_warps - 1][mask_mode_]);
       cu::KernelArgs sargs;
       sargs.append(q);
@@ -703,8 +824,8 @@ public:
            {"mlx_node_sdpa_tc_split<256,6,0,0>", "mlx_node_sdpa_tc_split<256,6,1,0>",
             "mlx_node_sdpa_tc_split<256,6,2,0>", "mlx_node_sdpa_tc_split<256,6,3,0>"}},
       };
-      auto split_kernel = cu::jit_kernel(
-          encoder.device(), sdpa_tc_few_source,
+      auto split_kernel = sdpa_tc_few_hot_kernel(
+          encoder.device(),
           kSplitEntries[d_idx][num_warps - 1][mask_mode_]);
       cu::KernelArgs sargs;
       sargs.append(q);
@@ -756,8 +877,8 @@ public:
          "mlx_node_sdpa_tc_reduce<256,true,true>"},
     };
     const int reduce_mode = !out_bthd_ ? 0 : (gated_ ? 2 : 1);
-    auto reduce_kernel = cu::jit_kernel(
-        encoder.device(), sdpa_tc_few_source,
+    auto reduce_kernel = sdpa_tc_few_hot_kernel(
+        encoder.device(),
         kReduceEntries[d_idx][reduce_mode]);
     cu::KernelArgs rargs;
     rargs.append(partial_o);
@@ -1011,8 +1132,8 @@ public:
     };
     const int d_idx = (D == 256) ? 1 : 0;
     const int m_idx = (mask_bitmask_ != 0u) ? 1 : 0;
-    auto split_kernel = cu::jit_kernel(
-        encoder.device(), sdpa_tc_few_source,
+    auto split_kernel = sdpa_tc_few_hot_kernel(
+        encoder.device(),
         kBatchedSplitEntries[d_idx][num_warps - 1][m_idx]);
     constexpr float kLog2E = 1.4426950408889634f;
     cu::KernelArgs sargs;
@@ -1043,8 +1164,8 @@ public:
         "mlx_node_sdpa_tc_reduce_batched<128>",
         "mlx_node_sdpa_tc_reduce_batched<256>",
     };
-    auto reduce_kernel = cu::jit_kernel(
-        encoder.device(), sdpa_tc_few_source, kBatchedReduceEntries[d_idx]);
+    auto reduce_kernel = sdpa_tc_few_hot_kernel(
+        encoder.device(), kBatchedReduceEntries[d_idx]);
     cu::KernelArgs rargs;
     rargs.append(partial_o);
     rargs.append(partial_m);
@@ -1577,8 +1698,23 @@ mlx_array* sdpa_tc_few_masked_dispatch(
   return nullptr;
 }
 
+void precompile_sdpa_tc_few_hot_module_impl(cu::Device& device) {
+  if (device.compute_capability_major() < 8) {
+    return;
+  }
+  (void)sdpa_tc_few_hot_kernel(device, kHotSdpaTcFewEntries[0]);
+}
+
 } // namespace
 } // namespace mlx::core::sdpa_few
+
+namespace mlx_node::muse_glimmer_cuda {
+
+void precompile_dflash2_sdpa_tc_few_module(mlx::core::cu::Device& device) {
+  mlx::core::sdpa_few::precompile_sdpa_tc_few_hot_module_impl(device);
+}
+
+} // namespace mlx_node::muse_glimmer_cuda
 
 extern "C" mlx_array* mlx_sdpa_tc_few_masked_cuda(
     mlx_array* q_handle, mlx_array* k_handle, mlx_array* v_handle,

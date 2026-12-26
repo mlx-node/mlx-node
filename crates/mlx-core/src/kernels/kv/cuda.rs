@@ -32,6 +32,43 @@ pub(super) fn store_window_tail(
 }
 
 #[inline]
+pub(super) fn store_window_tail_batched(
+    windows: &[MxArray],
+    block_keys: &MxArray,
+    block_values: &MxArray,
+    n: usize,
+) -> Result<Option<Vec<MxArray>>> {
+    if n == 0 || n > 8 || windows.len() != n * 4 {
+        return Ok(None);
+    }
+    let mut win_ptrs = [std::ptr::null_mut(); 32];
+    for (dst, src) in win_ptrs.iter_mut().zip(windows.iter()) {
+        *dst = src.as_raw_ptr();
+    }
+    let mut raw_out = [std::ptr::null_mut(); 32];
+    let ok = unsafe {
+        sys::mlx_kv_store_window_tail_batched_cuda(
+            win_ptrs.as_ptr(),
+            block_keys.as_raw_ptr(),
+            block_values.as_raw_ptr(),
+            n as i32,
+            raw_out.as_mut_ptr(),
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(n * 4);
+    for &ptr in &raw_out[..n * 4] {
+        out.push(MxArray::from_handle(
+            ptr,
+            "kv_store_window_tail_batched_cuda",
+        )?);
+    }
+    Ok(Some(out))
+}
+
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn qk_norm_rope_kv_store(
     q_in: &MxArray,

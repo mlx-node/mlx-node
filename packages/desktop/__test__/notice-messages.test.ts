@@ -40,6 +40,7 @@ const KINDS = Object.keys({
   stuck: true,
   done: true,
   mail: true,
+  imessage: true,
   goal: true,
   failed: true,
   picture: true,

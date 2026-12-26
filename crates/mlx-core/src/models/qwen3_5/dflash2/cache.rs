@@ -27,7 +27,10 @@ pub fn store_window_tail(
 ///   NAX (`inkling2_q8_sym_matmul_nax_*`) and CUDA kernels reduce every output
 ///   row identically at any positive width, collapsing 45 draft matmuls into
 ///   25 and 10 context commit matmuls into 1.
-/// - On CUDA, standard row-major affine Q4/g64 draft weights.
+/// - On CUDA, standard row-major affine Q4/g64 draft weights and NVFP4
+///   (`bits == 4`, `group_size == 16`, `biases == None`) weights (with shared
+///   or per-segment FP32 outer scales via `hy4::nvfp4_few_scaled` /
+///   `hy4::nvfp4_prefill_scaled` / `hy4::nvfp4_matmul_swiglu_stacked`).
 pub fn kquant_rows_merge(packed: &QuantizedLinear, widths: &[i64]) -> bool {
     use crate::models::quant_dispatch::{KQUANT_TILE_ROWS, split_kquant_layout};
     let (base_mode, tiled) = split_kquant_layout(packed.mode());
@@ -39,6 +42,15 @@ pub fn kquant_rows_merge(packed: &QuantizedLinear, widths: &[i64]) -> bool {
         && packed.group_size() == 32
         && packed.is_symmetric_q8()
         && packed.get_biases().is_none()
+        && !widths.is_empty()
+        && widths.iter().all(|&w| w > 0)
+    {
+        return true;
+    }
+    // On CUDA, NVFP4 draft weights merge cleanly along axis 0 with shared or
+    // segmented FP32 outer scales (collapsing q|k|v, gate|up, and 10-layer context_kv).
+    if crate::accelerator::cuda_ops_available()
+        && packed.is_nvfp4()
         && !widths.is_empty()
         && widths.iter().all(|&w| w > 0)
     {

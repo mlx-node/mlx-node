@@ -19,6 +19,7 @@ import type { CatalogGpuInfo } from '@mlx-node/agent/catalog';
 import type { AgentSessionsReader } from '../agent-sessions/reader.js';
 import type { AppUpdateAction, AppUpdateFeed } from '../app-update.js';
 import type { GmailService } from '../chat/gmail-account/service.js';
+import type { IMessageService } from '../chat/imessage-account/service.js';
 import type { WorkIndex } from '../chat/index-file.js';
 import type { ProvidersService } from '../chat/providers/service.js';
 import type { ChatService } from '../chat/service.js';
@@ -121,6 +122,8 @@ export interface MainApiContext extends ApiPaths {
   providers?: ProvidersService;
   /** Gmail: the sign-in, the switches, Send. */
   gmail?: GmailService;
+  /** iMessage: TCC permissions, read-only mirror sync, switches, remote control, confirmation-gated Send. */
+  imessage?: IMessageService;
   /** Personal: the thread, its messages, jobs and notes. Absent: its routes answer 404. */
   personal?: PersonalApi;
   /** System One (Clairic + CLEF) async job runner and history. */
