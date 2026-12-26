@@ -122,6 +122,7 @@ import {
   handleDownloadStart,
   handleDownloadsList,
 } from './handlers/downloads.js';
+import { handleDictation, handleDictationModels } from './handlers/dictation.js';
 import { handleEngineStart, handleEngineStop } from './handlers/engine.js';
 import {
   handleExportCheckCancel,
@@ -430,6 +431,8 @@ export const ROUTES: Route[] = [
   workerRoute('DELETE', '/api/sessions/:id', handleSessionDelete),
   // Chat routes own agent processes and their streams, so they live with the transport. Only the list reads the
   // session folders synchronously, on the worker.
+  mainRoute('GET', '/api/dictation/models', handleDictationModels),
+  mainRoute('POST', '/api/dictation', handleDictation),
   mainRoute('GET', '/api/chat/state', handleChatState),
   mainRoute('GET', '/api/chat/ui', handleChatUi),
   workerRoute('GET', '/api/chat/conversations', handleChatConversations),

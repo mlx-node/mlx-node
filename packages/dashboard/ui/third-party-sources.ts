@@ -73,6 +73,14 @@ export function licenseSources(): LicenseSources {
       },
       {
         group: 'adapted',
+        name: 'Voxt',
+        license: 'Apache-2.0',
+        source: 'https://github.com/sgl-project/sglang-omni/tree/65c629ec2a9f6b066f6b2af86d4562b8fbb6007b/Voxt',
+        note: 'The voice input prompts and workflow are adapted from Voxt.',
+        files: [join(REPO, 'packages/asr/NOTICE'), join(REPO, 'packages/asr/LICENSE-Voxt')],
+      },
+      {
+        group: 'adapted',
         name: 'Arc',
         license: 'MIT',
         homepage: 'https://uiarc.dev',

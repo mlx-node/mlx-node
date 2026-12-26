@@ -17,6 +17,30 @@ find them; `ldconfig -p | grep -E 'libcudart.so.13|libcudnn.so.9'` shows both.
 Linux support is a preview, like the CUDA backend itself. `sudo apt remove portato`
 uninstalls it and leaves models and settings in place.
 
+## Voice input in Chat and Work
+
+With the local engine running, choose the microphone beside Send. Choose
+**Dictate**, **Translate** or **Rewrite**. The text model is the one selected
+in the composer. Without a text model, you can record speech as-is.
+
+- For speech, place a [converted Qwen3-ASR checkpoint](../asr/README.md)
+  under the engine's models directory and restart the engine. Choose a speech
+  model if more than one is available. Press **Record**, allow microphone
+  access, then **Finish**. A clip ends after two minutes. Closing the panel
+  cancels the request.
+- For text, select part of your draft before opening the panel. With no
+  selection, **Clean up** and **Translate** act on the whole draft. In
+  **Rewrite**, type or record an instruction. An empty draft starts a new answer.
+- Open **Voice settings** for the main language, vocabulary, optional
+  paragraph and list formatting, and a custom prompt for the active action.
+  These settings stay in memory for the current composer.
+- Review and edit the result, then insert it at the cursor or replace the
+  selection or draft. Nothing is sent to the conversation automatically.
+  The panel is unavailable while using a remote host.
+
+Portato uses the [Voxt workflow](../asr/README.md#dictation-workflow) on the
+finalized transcript. Voice input does not record audio from other apps.
+
 ## Coding Agents
 
 The **Coding Agents** page is hidden for now (not feature complete): it has no menu entry.

@@ -179,6 +179,7 @@ import {
 } from './chat/blockers';
 import { BrowserAskCard } from './chat/browser-ask';
 import { ComposerMenu, modelBases, PerfMetricsChip, PlanChip, planChip, startModel } from './chat/composer-tools';
+import { DictationButton } from './chat/dictation';
 import {
   conversationPath,
   deleteContent,
@@ -4307,6 +4308,18 @@ export default function Chat(): ReactElement {
                 }
                 onCancelEdit={queueControls.editing !== null ? () => queueControls.setEditing(null) : undefined}
                 tools={tools}
+                voice={
+                  present && (remote?.active.mode ?? 'local') === 'local' ? (
+                    <DictationButton
+                      key={`${hostScope}:${threadKey}`}
+                      area={composerRef}
+                      model={modelValue}
+                      value={draft}
+                      read={() => readDraft(place)}
+                      onChange={onDraftChange}
+                    />
+                  ) : undefined
+                }
                 context={context}
                 contextPanel={
                   isNew || conversationId === null

@@ -1,0 +1,17 @@
+VoxtNew
+Copyright 2026 ActNow (https://actnow.dev) and the SGLang-Omni Team. Licensed under the Apache License 2.0
+(LICENSE-Voxt).
+
+VoxtNew derives from Auralink (https://github.com/hehehai/Auralink) at
+commit 748cf55, by the same author, who licenses that code for VoxtNew
+under the Apache License 2.0: almost all of VoxtNew's Go code, the Swift
+helper, its tests and its documentation started there, and were renamed
+and stripped of Auralink's remote services (docs/architecture.md, §5);
+its remote language models (the OpenAI-compatible transport, the services'
+presets and the Keychain code) came back in 2.1.
+
+Derived from https://github.com/sgl-project/sglang-omni/tree/65c629ec2a9f6b066f6b2af86d4562b8fbb6007b/Voxt
+under Apache-2.0 (see LICENSE-Voxt). mlx-node adapted the English and
+Simplified Chinese prompt templates, ported the prompt composer and
+adapted the text segmentation and session logic to TypeScript in
+src/dictation. The original product name in prompts has been changed.

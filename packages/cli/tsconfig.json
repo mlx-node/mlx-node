@@ -11,6 +11,7 @@
   "include": ["src/**/*.ts"],
   "references": [
     { "path": "../agent" },
+    { "path": "../asr" },
     { "path": "../core" },
     { "path": "../rerank" },
     { "path": "../lm" },

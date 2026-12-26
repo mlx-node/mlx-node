@@ -157,3 +157,56 @@ Packaged macOS hosts must include both `NSMicrophoneUsageDescription` and
 `NSAudioCaptureUsageDescription` in `Info.plist`. macOS prompts separately for
 microphone and system-audio permission. System capture uses a private Core
 Audio tap and does not mute normal speaker playback.
+
+## Dictation workflow
+
+`@mlx-node/asr/dictation` ports [Voxt's composer](https://github.com/sgl-project/sglang-omni/tree/65c629ec2a9f6b066f6b2af86d4562b8fbb6007b/Voxt/internal/compose)
+and works without loading the native addon. Use `composeDictation(input)`
+to inspect one request or `runDictation(input, complete)` to handle splitting,
+cleanup, translation retries and rewrite answers. The callback receives ordered
+chat messages and returns the model's final text. For the CLI, see
+[`mlx dictate`](../../docs/cli.md#mlx-dictate).
+
+```ts
+import { runDictation, type DictationCompletion } from '@mlx-node/asr/dictation';
+
+const complete: DictationCompletion = async (input) => {
+  const response = await fetch('http://127.0.0.1:8080/v1/responses', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'qwen3-0.6b', input, store: false, reasoning: { effort: 'none' } }),
+  });
+  if (!response.ok) throw new Error('Server returned ' + response.status);
+  const result = await response.json();
+  if (result.status !== 'completed') throw new Error('Incomplete reply');
+  return result.output_text;
+};
+
+const result = await runDictation(
+  {
+    task: 'transcribe',
+    text: 'um run em el ex on Friday no Monday', // or (await session.stop()).result.text
+    glossary: [{ term: 'MLX', aliases: ['em el ex'] }],
+    scene: { appName: 'Messages', prompt: 'Keep it conversational.' },
+  },
+  complete,
+);
+console.log(result.text, result.warnings);
+```
+
+- `transcribe` splits long input at sentence, clause and word boundaries
+  (default 300 words) and separates sentences that switch between CJK and
+  other scripts. A failed part keeps its original text. Supply `before` for
+  already cleaned context when processing successive finalized blocks.
+- `translate` takes `text` and `targetLanguage`. Set `selected: true` for written
+  text. An echo or script mismatch can trigger one stricter retry.
+- `rewrite` takes an `instruction`, optional `selection`, `typed` context and
+  `previous` turns. Use `polishInstruction: true` for a spoken instruction.
+  A new answer without source text may include a `title`.
+- Keep speech and selections in their input fields. Only pass trusted settings
+  as `dictionary`, `glossary`, `scene` or `taskPrompt`. The latter replaces the
+  built-in task rules and supports `{{USER_MAIN_LANGUAGE}}`, `{{USER_OTHER_LANGUAGES}}`,
+  `{{TARGET_LANGUAGE}}`, `{{APP_NAME}}` and `{{#if APP_NAME}}…{{/if}}`.
+  Transcription still adds cleanup and its example unless `cleanup: false`.
+
+See [NOTICE](NOTICE) and [LICENSE-Voxt](LICENSE-Voxt) for attribution and license.

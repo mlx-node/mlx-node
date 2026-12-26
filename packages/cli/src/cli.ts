@@ -19,6 +19,7 @@ Commands:
   convert            Convert model weights to MLX format
   calibrate          Calibrate FP8 activation amax for --q-recipe nvidia models
   eval               Score a checkpoint's output quality against a bf16 teacher
+  dictate            Clean up, translate or rewrite speech and text
   tts                Stream speech to a device or WAV file
   rerank             Rank documents by query relevance
   redact             Redact PII from text using a privacy-filter model
@@ -94,6 +95,12 @@ async function main() {
 
     case 'rerank': {
       const { run } = await import('./commands/rerank.js');
+      await run(args.slice(1));
+      break;
+    }
+
+    case 'dictate': {
+      const { run } = await import('./commands/dictate.js');
       await run(args.slice(1));
       break;
     }

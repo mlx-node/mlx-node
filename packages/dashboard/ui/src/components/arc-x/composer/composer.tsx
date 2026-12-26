@@ -93,6 +93,8 @@ export interface ComposerProps {
   onCancelEdit?: () => void;
   /** Model picker and chips. */
   tools: ReactNode;
+  /** Voice input next to Send on the desktop chat page. */
+  voice?: ReactNode;
   /** How full the context window is: a ring at the end of the tools row while no reason or counter shows. */
   context?: ContextUse;
   /**
@@ -583,6 +585,7 @@ export function Composer(props: ComposerProps): ReactElement {
               {props.contextPanel.content}
             </ContextPopover>
           ) : null}
+          {props.voice}
           <SendButton
             phase={props.phase}
             canSend={canSend}

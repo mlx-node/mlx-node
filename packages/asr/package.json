@@ -13,7 +13,9 @@
   },
   "files": [
     "dist",
-    "src"
+    "src",
+    "NOTICE",
+    "LICENSE-Voxt"
   ],
   "type": "module",
   "main": "./dist/index.js",
@@ -28,6 +30,11 @@
       "@mlx-node/source": "./src/catalog.ts",
       "types": "./dist/catalog.d.ts",
       "import": "./dist/catalog.js"
+    },
+    "./dictation": {
+      "@mlx-node/source": "./src/dictation/index.ts",
+      "types": "./dist/dictation/index.d.ts",
+      "import": "./dist/dictation/index.js"
     }
   },
   "scripts": {

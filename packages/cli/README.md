@@ -2,7 +2,7 @@
 
 Command-line tool for downloading models and datasets from HuggingFace Hub, converting model weights, synthesizing speech, redacting PII, serving local models, launching Claude Code, and running the fully-local `mlx agent`, for use with `@mlx-node/*` packages.
 
-Top-level commands: `download`, `convert`, `calibrate`, `redact`, `serve`, `launch`, `agent`, `delegate`, `tts`. See [docs/cli.md](https://github.com/mlx-node/mlx-node/blob/main/docs/cli.md) for the CLI guide.
+Top-level commands: `download`, `convert`, `calibrate`, `redact`, `serve`, `launch`, `agent`, `delegate`, `dictate`, `tts`. See [docs/cli.md](https://github.com/mlx-node/mlx-node/blob/main/docs/cli.md) for the CLI guide.
 
 ## Requirements
 
@@ -22,6 +22,17 @@ npx @mlx-node/cli download model --model Qwen/Qwen3-0.6B
 ```
 
 ## Commands
+
+### Dictation
+
+```bash
+mlx dictate --print-prompt --text 'Um, Friday, no, Monday.'
+mlx dictate -m qwen3-0.6b --text 'Um, Friday, no, Monday.'
+```
+
+Preview a Voxt prompt offline or use a text model on `mlx serve --port 8080`.
+See [the dictation guide](../../docs/cli.md#mlx-dictate) for microphone capture,
+WAV files, translation, and rewriting selected text.
 
 ### Text to Speech
 

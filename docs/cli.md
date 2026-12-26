@@ -1,6 +1,6 @@
 # CLI (`@mlx-node/cli`)
 
-The `mlx` binary is built from `packages/cli/` and exposes the top-level commands `download`, `convert`, `calibrate`, `redact`, `serve`, `launch`, `agent`, `tts`, and `rerank`.
+The `mlx` binary is built from `packages/cli/` and exposes the top-level commands `download`, `convert`, `calibrate`, `redact`, `serve`, `launch`, `agent`, `dictate`, `tts`, and `rerank`.
 
 ## `mlx rerank`
 
@@ -14,6 +14,46 @@ Input is a JSON object with `query`, `documents`, and optional `top_n`,
 The result is JSON on stdout; diagnostics use stderr. Model names resolve in
 the usual models directory. See [reranking](rerank.md) for SDK/HTTP schemas,
 supported checkpoints, conversion, limits and cancellation behavior.
+
+## `mlx dictate`
+
+The [Voxt](https://github.com/sgl-project/sglang-omni/tree/65c629ec2a9f6b066f6b2af86d4562b8fbb6007b/Voxt)
+workflow takes speech or text and prints the result to stdout. Inspect the
+prompt without loading a model or starting a server.
+
+```sh
+mlx dictate --print-prompt --text 'Um, send the report Friday, no, Monday.'
+```
+
+For inference, start `mlx serve --port 8080` with a text model installed.
+Substitute your own model directory names from `GET /v1/models` below.
+The CLI sends requests to 127.0.0.1, uses `MLX_SERVER_AUTH_TOKEN` if set,
+and requests `store: false` for text generation.
+
+```sh
+echo 'Um, send the report Friday, no, Monday.' | mlx dictate -m qwen3-0.6b
+mlx dictate -m qwen3-0.6b --wav note.wav --asr qwen3-asr --term 'MLX=em el ex'
+mlx dictate -m qwen3-0.6b --translate fr --selected --text 'When is the meeting?'
+mlx dictate -m qwen3-0.6b --rewrite --selection 'I am writing to say thanks.' --text 'Shorten it'
+mlx dictate -m qwen3-0.6b --rewrite --text 'Write a short thank-you note' --json
+mlx dictate -m qwen3-0.6b --mic ~/.mlx-node/models/qwen3-asr
+```
+
+- `--wav` uses [server transcription](serve-audio.md#uploaded-transcription).
+  On Apple Silicon Macs, `--mic` loads a local [converted Qwen3-ASR directory](../packages/asr/README.md)
+  and records until Enter. Only finalized speech goes to the text model.
+  Use `--raw` to skip text generation.
+- Dictation removes fillers and handles self-corrections. Add `--structure` for
+  paragraphs and lists. When cleanup fails, the original passage is retained
+  and a warning is printed to stderr or included in `--json`.
+- `--translate` takes a target language code. `--selected` preserves the form
+  of written text and skips speech examples. `--rewrite` treats speech as the
+  instruction, cleans it first, and uses `--selection` as the material to edit.
+  Without a selection it generates a new answer. Use `--json` to keep its title.
+- `--language` sets the main language for prompt wording. Chinese and Cantonese
+  use Simplified Chinese templates. Other languages use English templates.
+  `--rules FILE` supplies a trusted replacement task prompt. See the
+  [TypeScript API](../packages/asr/README.md#dictation-workflow) for more options.
 
 ## `mlx tts`
 
