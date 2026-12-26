@@ -109,7 +109,9 @@
       vault = HostVault(defaults: MemoryDefaults(), secrets: secrets, systemName: "Zoë's iPhone")
     }
 
-    private func flow() -> PairingFlow { PairingFlow(vault: vault) }
+    private func flow() -> PairingFlow {
+      PairingFlow(vault: vault, deviceKind: "mobile", transport: NetworkPairingTransport())
+    }
 
     private func codesStage(_ flow: PairingFlow) async throws -> PairingProblem? {
       try await wait("the codes stage") {

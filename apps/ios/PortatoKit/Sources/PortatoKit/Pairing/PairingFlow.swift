@@ -40,9 +40,11 @@ public enum PairingProblem: Error, Sendable, Equatable {
 /// verification code (typed it, or compared ``foundCode``), and it goes only over a connection pinned to the
 /// certificate of that code.
 ///
-/// The app always asks for ``RemoteScope/control``. Engine only lends a computer's models to the agent of another
-/// computer, and a phone has no agent. So the app says that it is a mobile device, and a host that shares its engine
-/// only still asks its owner.
+/// The Portato app always asks for ``RemoteScope/control``. Engine only lends a computer's models to the agent of
+/// another computer, and a phone has no agent. So the app says that it is a mobile device, and a host that shares its
+/// engine only still asks its owner. An app that needs the models and nothing else asks for ``RemoteScope/inference``:
+/// it never gets more than that, also from a PIN or a code that gives Full control. On a Mac it says that it is a
+/// computer: "mobile" is what opens Full control on a host that shares its engine only.
 @MainActor @Observable
 public final class PairingFlow {
   public enum Stage: Sendable, Equatable {
@@ -72,28 +74,40 @@ public final class PairingFlow {
     var isOver = false
   }
 
+  /// `deviceKind` in both requests. A host knows only the word for a phone or a tablet: every other one is a computer.
+  static var kindOfThisDevice: String {
+    #if os(macOS)
+      "mac"
+    #else
+      "mobile"
+    #endif
+  }
+
   private static let requestPath = "/remote/pair/request"
-  private static let deviceKind: JSON = "mobile"
   private static let answerLimit = Duration.seconds(5)
   private static let pollSeconds = 25
   private static let maxPollFailures = 3
 
   @ObservationIgnored private let vault: HostVault
+  @ObservationIgnored private let scope: RemoteScope
+  @ObservationIgnored private let deviceKind: JSON
   @ObservationIgnored private let transport: any PairingTransport
   @ObservationIgnored private let clock: any Clock<Duration>
   @ObservationIgnored private var session: Session?
   @ObservationIgnored private var work: Task<Void, Never>?
   @ObservationIgnored private var attempt: Task<Void, Never>?
 
-  public convenience init(vault: HostVault) {
-    self.init(vault: vault, transport: NetworkPairingTransport())
+  public convenience init(vault: HostVault, scope: RemoteScope = .control) {
+    self.init(vault: vault, scope: scope, transport: NetworkPairingTransport())
   }
 
   init(
-    vault: HostVault, transport: any PairingTransport,
-    clock: any Clock<Duration> = ContinuousClock()
+    vault: HostVault, scope: RemoteScope = .control, deviceKind: String = PairingFlow.kindOfThisDevice,
+    transport: any PairingTransport, clock: any Clock<Duration> = ContinuousClock()
   ) {
     self.vault = vault
+    self.scope = scope
+    self.deviceKind = .string(deviceKind)
     self.transport = transport
     self.clock = clock
   }
@@ -157,8 +171,8 @@ public final class PairingFlow {
     let identity = session.identity
     if identity.scopes.isEmpty { throw PairingProblem.sharingOff }
     if expectedId != nil { foundCode = HostProof.shortCode(hostId: identity.id, fingerprint: identity.fingerprint) }
-    // A PIN that is open while the host shares its engine only is for a computer.
-    if identity.isPairingOpen, identity.scopes.contains(.control) {
+    // A PIN that is open while the host shares its engine only gives no Full control.
+    if identity.isPairingOpen, identity.scopes.contains(scope) {
       self.session = session
       stage = .codes(name: identity.name, until: nil, problem: nil)
       return
@@ -170,8 +184,8 @@ public final class PairingFlow {
       "POST", Self.requestPath, session,
       body: [
         "requestSecret": JSON.string(session.secret ?? ""), "deviceName": .string(vault.deviceName),
-        "deviceHostId": .string(vault.deviceId), "deviceKind": Self.deviceKind,
-        "scope": .string(RemoteScope.control.rawValue),
+        "deviceHostId": .string(vault.deviceId), "deviceKind": deviceKind,
+        "scope": .string(scope.rawValue),
       ])
     try Task.checkCancellation()
     switch answer.status {
@@ -182,7 +196,7 @@ public final class PairingFlow {
       // This host takes no requests: its owner opens a PIN by hand.
       self.session?.secret = nil
       stage = .codes(name: identity.name, until: nil, problem: nil)
-    case 403: throw Self.forbidden(answer.json)
+    case 403: throw forbidden(answer.json)
     case 409: throw PairingProblem.expired
     case 429:
       let words = answer.json.error.message.string ?? ""
@@ -306,7 +320,7 @@ public final class PairingFlow {
   public func pair(code: String) {
     guard let code = PairingCode(code) else { return refuse(.badPairingCode) }
     guard code.expiresAt > .now else { return refuse(.pairingCodeExpired) }
-    guard code.scope == .control else { return refuse(.engineOnly) }
+    guard code.scope == .control || scope == .inference else { return refuse(.engineOnly) }
     begin(.checking(name: code.hostName)) { flow in
       let dialer = HostDialer(
         target: HostDialer.Target(
@@ -342,20 +356,20 @@ public final class PairingFlow {
     let identity = session.identity
     var body: [String: JSON] = [
       "pinProof": .string(HostProof.pinProof(pin: pin, hostId: identity.id, fingerprint: identity.fingerprint)),
-      "deviceName": .string(vault.deviceName), "deviceHostId": .string(vault.deviceId), "deviceKind": Self.deviceKind,
-      "scope": .string(RemoteScope.control.rawValue),
+      "deviceName": .string(vault.deviceName), "deviceHostId": .string(vault.deviceId), "deviceKind": deviceKind,
+      "scope": .string(scope.rawValue),
     ]
     if let secret = session.secret { body["requestSecret"] = .string(secret) }
     let answer = try await transport.send(
       .json("POST", "/remote/pair", body: .object(body)), to: session.place, fingerprint: identity.fingerprint,
       limit: Self.answerLimit)
     let reply = answer.response.json
-    guard answer.response.isOK else { throw Self.refusal(answer.response.status, reply) }
+    guard answer.response.isOK else { throw refusal(answer.response.status, reply) }
     guard let proof = HostIdentity.proof(reply, leaf: answer.leaf), proof.id == identity.id,
       proof.fingerprint == identity.fingerprint
     else { throw PairingProblem.identityMismatch }
     guard let token = reply.deviceToken.string, !token.isEmpty, !token.contains(where: \.isWhitespace),
-      reply.scope.string == RemoteScope.control.rawValue
+      reply.scope.string == scope.rawValue
     else { throw PairingProblem.refused("The host gave an answer that this app cannot read.") }
 
     var relay = code?.relay
@@ -377,11 +391,12 @@ public final class PairingFlow {
     return host
   }
 
-  private static func forbidden(_ answer: JSON) -> PairingProblem {
-    answer.error.type.string == "sharing_disabled" ? .sharingOff : .engineOnly
+  private func forbidden(_ answer: JSON) -> PairingProblem {
+    if answer.error.type.string == "sharing_disabled" { return .sharingOff }
+    return scope == .control ? .engineOnly : .refused("The host did not accept the pairing.")
   }
 
-  private static func refusal(_ status: Int, _ answer: JSON) -> PairingProblem {
+  private func refusal(_ status: Int, _ answer: JSON) -> PairingProblem {
     let words = answer.error.message.string ?? ""
     return switch status {
     case 401 where words.contains("Invalid pairing PIN"): .wrongPin

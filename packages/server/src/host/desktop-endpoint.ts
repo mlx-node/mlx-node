@@ -850,12 +850,20 @@ async function verifyWindowsEndpointAcl(filePath: string, dirPath: string): Prom
   }
 }
 
+/**
+ * What another program of this user needs to call the engine: the file has the token, so only this user can read it.
+ * Every reader ignores a field that it does not know, so a new optional field needs no new version.
+ */
 export interface DesktopEndpoint {
   version: 1;
   pid: number;
   url: string;
   token: string;
   models: DesktopEndpointModel[];
+  /** Portato uses the engine of this other device: every request to `url` goes there. */
+  remote?: { name: string };
+  /** The model a new chat starts on while no model is loaded. By itself the engine takes the first of its list. */
+  startModel?: string;
 }
 
 /** One checkpoint reasoning-effort entry carried in the desktop endpoint file. */
@@ -914,6 +922,41 @@ function validModel(model: unknown): boolean {
   );
 }
 
+/** `remote`, or nothing: a name is what the field is for. */
+export function remoteField(name: string): Pick<DesktopEndpoint, 'remote'> {
+  const trimmed = name.trim();
+  return trimmed === '' ? {} : { remote: { name: trimmed } };
+}
+
+/**
+ * `startModel`: the chat model of the last message that the app sent, when `models` still has it. The Control Panel
+ * keeps it in `chat/last-model.json` (`packages/dashboard/src/chat/last-model.ts`) and starts a new chat on it while no
+ * model is loaded. Nothing when there is none.
+ */
+export async function startModelField(
+  models: readonly DesktopEndpointModel[],
+  path = join(resolveMlxNodeHome(), 'chat', 'last-model.json'),
+): Promise<Pick<DesktopEndpoint, 'startModel'>> {
+  try {
+    const saved = JSON.parse(await readFile(path, 'utf8')) as { version?: unknown; modelId?: unknown } | null;
+    const model = models.find(({ name, kind }) => name === saved?.modelId && kind !== 'decision');
+    return saved?.version === 1 && model !== undefined ? { startModel: model.name } : {};
+  } catch {
+    return {};
+  }
+}
+
+function isOptionalText(value: unknown): boolean {
+  return value === undefined || (typeof value === 'string' && value !== '');
+}
+
+function validRemote(remote: unknown): boolean {
+  if (remote === undefined) return true;
+  if (typeof remote !== 'object' || remote === null) return false;
+  const { name } = remote as { name?: unknown };
+  return name !== undefined && isOptionalText(name);
+}
+
 export function desktopEndpointPath(): string {
   return join(resolveMlxNodeHome(), 'desktop', 'inference.json');
 }
@@ -929,6 +972,8 @@ function validate(value: DesktopEndpoint): void {
     value.url !== url.origin ||
     typeof value.token !== 'string' ||
     !value.token ||
+    !validRemote(value.remote) ||
+    !isOptionalText(value.startModel) ||
     url.protocol !== 'http:' ||
     url.hostname !== '127.0.0.1' ||
     !url.port ||

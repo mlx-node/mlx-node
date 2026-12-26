@@ -7,6 +7,7 @@ import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import type { ApiCall } from '../src/runtime.js';
+import { ONBOARDING_SURVEY_WORDS } from '../ui/src/components/arc-x/onboarding-survey/onboarding-survey.js';
 import { NOTIFICATIONS_GET_MESSAGE, NOTIFICATIONS_MESSAGE } from '../ui/src/lib/notification-settings.js';
 import { onOpenTarget, OPEN_TARGET_MESSAGE } from '../ui/src/lib/open-target.js';
 import {
@@ -77,12 +78,12 @@ describe('what stands in the place of the tabs', () => {
       '/personal/state': { state: personalState({ on: false, isSetUp: false }) },
       'POST /personal/start': { state: personalState() },
     });
-    await shows(PERSONAL.firstRun.title);
-    expect(allByRole(container, 'tab')).toHaveLength(0);
-    for (let i = 0; i < 4; i++) {
-      // The button that goes on is the last one of each question.
-      await press(allByRole(container, 'button').at(-1)!);
-      await act(() => new Promise<void>((resolve) => setTimeout(resolve, 30)));
+    const { next, finish } = ONBOARDING_SURVEY_WORDS;
+    for (const name of [next, next, next, finish]) {
+      // Only the button says that the questions are there: their title is also the word of the sidebar.
+      await waitFor(() => byRole(container, 'button', name) !== null, 4_000);
+      expect(allByRole(container, 'tab')).toHaveLength(0);
+      await press(control(container, 'button', name));
     }
     await waitFor(() => allByRole(container, 'tab').length === 4, 4_000);
     const start = calls.find(({ path }) => path === '/api/personal/start');

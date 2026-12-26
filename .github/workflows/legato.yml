@@ -1,0 +1,72 @@
+name: Legato
+
+# Tests and builds the writing app (`apps/legato`): the iPhone app with its
+# keyboard and its two sheets, and the Mac app. It signs nothing and uploads
+# nothing: neither app is released yet.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/legato/**
+      # Legato pairs with a computer through this package and has the look of
+      # the Portato app.
+      - apps/ios/PortatoKit/**
+      - apps/ios/Portato/Design/**
+      - .github/workflows/legato.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - apps/legato/**
+      - apps/ios/PortatoKit/**
+      - apps/ios/Portato/Design/**
+      - .github/workflows/legato.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: legato-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Test and build
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      # The code of the Mac app needs the SDK of macOS 27.3, and the default
+      # Xcode of the runner is older. The iPhone app stays on the default: the
+      # runner has no iOS 27.3 platform, and Xcode can refuse the build without it.
+      - name: Test LegatoKit
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+        run: |
+          xcodebuild -version
+          swift test --package-path apps/legato/LegatoKit
+
+      - name: Test the parts of the Mac app
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+        run: swift test --package-path apps/legato/LegatoMacTests
+
+      - name: Build the iPhone app
+        run: |
+          xcodebuild build -quiet \
+            -project apps/legato/Legato.xcodeproj -scheme Legato -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/derived" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build the Mac app
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+        run: |
+          xcodebuild build -quiet \
+            -project apps/legato/Legato.xcodeproj -scheme LegatoMac -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/derived-mac" \
+            CODE_SIGNING_ALLOWED=NO

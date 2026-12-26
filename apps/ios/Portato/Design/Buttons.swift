@@ -15,9 +15,10 @@ struct PortatoButtonStyle: ButtonStyle {
       .font(.ui(.body, .medium))
       .multilineTextAlignment(.center)
       .foregroundStyle(text)
-      .padding(.horizontal, 16)
-      .padding(.vertical, 10)
-      .frame(maxWidth: isWide ? .infinity : nil, minHeight: 44)
+      .padding(.horizontal, Self.padding.width)
+      .padding(.vertical, Self.padding.height)
+      .frame(maxWidth: isWide ? .infinity : nil, minHeight: Self.height)
+      .hoverGround(hover, radius: Theme.controlRadius)
       .background(fill, in: .rect(cornerRadius: Theme.controlRadius, style: .continuous))
       .overlay {
         if kind == .secondary {
@@ -28,6 +29,21 @@ struct PortatoButtonStyle: ButtonStyle {
       .scaleEffect(scales && !reduce && configuration.isPressed ? 0.97 : 1)
       .opacity(configuration.isPressed && (!scales || reduce) ? 0.75 : 1)
       .motion(scales ? Motion.press : Motion.snappy, value: configuration.isPressed)
+  }
+
+  #if os(macOS)
+    private static let padding = CGSize(width: 12, height: 5)
+    private static let height: CGFloat = 30
+  #else
+    private static let padding = CGSize(width: 16, height: 10)
+    private static let height: CGFloat = 44
+  #endif
+
+  private var hover: Color {
+    switch kind {
+    case .primary, .dangerFill: Theme.background.opacity(0.16)
+    case .secondary, .plain: Theme.foreground.opacity(0.06)
+    }
   }
 
   private var text: Color {
@@ -59,10 +75,63 @@ extension ButtonStyle where Self == PortatoButtonStyle {
   }
 }
 
+extension View {
+  /// A tint behind the view while the pointer is over it. A phone has no pointer.
+  func hoverGround(_ tint: Color = Theme.foreground.opacity(0.06), radius: CGFloat = 6) -> some View {
+    #if os(macOS)
+      modifier(HoverGround(tint: tint, radius: radius))
+    #else
+      self
+    #endif
+  }
+
+  /// A card with a shape of its own gets a little darker in light mode and lighter in dark mode.
+  fileprivate func hoverShade() -> some View {
+    #if os(macOS)
+      modifier(HoverShade())
+    #else
+      self
+    #endif
+  }
+}
+
+#if os(macOS)
+  private struct HoverGround: ViewModifier {
+    let tint: Color
+    let radius: CGFloat
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isOver = false
+
+    func body(content: Content) -> some View {
+      content
+        .background(isOver && isEnabled ? tint : .clear, in: .rect(cornerRadius: radius, style: .continuous))
+        .contentShape(.rect)
+        .onHover { isOver = $0 }
+        .motion(Motion.instant, value: isOver)
+    }
+  }
+
+  private struct HoverShade: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var scheme
+    @State private var isOver = false
+
+    func body(content: Content) -> some View {
+      content
+        .brightness(isOver && isEnabled ? (scheme == .dark ? 0.04 : -0.03) : 0)
+        .onHover { isOver = $0 }
+        .motion(Motion.instant, value: isOver)
+    }
+  }
+#endif
+
 /// A row or an icon without a frame of its own: it only dims under the finger.
 struct RowButtonStyle: ButtonStyle {
   func makeBody(configuration: Configuration) -> some View {
-    configuration.label.opacity(configuration.isPressed ? 0.5 : 1).motion(Motion.snappy, value: configuration.isPressed)
+    configuration.label
+      .hoverGround()
+      .opacity(configuration.isPressed ? 0.5 : 1)
+      .motion(Motion.snappy, value: configuration.isPressed)
   }
 }
 
@@ -76,6 +145,7 @@ struct PressButtonStyle: ButtonStyle {
 
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
+      .hoverShade()
       .scaleEffect(!reduce && configuration.isPressed ? 0.97 : 1)
       .opacity(reduce && configuration.isPressed ? 0.6 : 1)
       .motion(Motion.press, value: configuration.isPressed)
@@ -90,10 +160,13 @@ extension ButtonStyle where Self == PressButtonStyle {
 struct IconButton: View {
   let name: String
   let icon: String
-  var area = CGSize(width: 44, height: 44)
+  var area = CGSize(width: Theme.reach, height: Theme.reach)
   let action: () -> Void
 
-  init(_ name: String, icon: String, area: CGSize = CGSize(width: 44, height: 44), action: @escaping () -> Void) {
+  init(
+    _ name: String, icon: String, area: CGSize = CGSize(width: Theme.reach, height: Theme.reach),
+    action: @escaping () -> Void
+  ) {
     (self.name, self.icon, self.area, self.action) = (name, icon, area, action)
   }
 
@@ -152,6 +225,12 @@ struct ChoiceRow: View {
   var presses = false
   let pick: () -> Void
 
+  #if os(macOS)
+    private static let edge: CGFloat = 7
+  #else
+    private static let edge: CGFloat = 10
+  #endif
+
   var body: some View {
     if presses { button.buttonStyle(.press) } else { button.buttonStyle(.plain) }
   }
@@ -174,8 +253,9 @@ struct ChoiceRow: View {
       }
       .font(.ui(.subheadline))
       .padding(.horizontal, 12)
-      .padding(.vertical, 10)
-      .frame(minHeight: 44)
+      .padding(.vertical, Self.edge)
+      .frame(minHeight: Theme.reach)
+      .hoverGround(Theme.foreground.opacity(0.04), radius: Theme.wellRadius)
       .contentShape(.rect)
     }
     .accessibilityAddTraits(isPicked ? .isSelected : [])

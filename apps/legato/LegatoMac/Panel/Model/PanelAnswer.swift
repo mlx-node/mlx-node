@@ -1,0 +1,155 @@
+import LegatoDesk
+import LegatoKit
+import Observation
+
+/// Something that the person must know in the place of an answer.
+enum PanelNotice: Error, Equatable {
+  case selection(SelectionProblem)
+  case picture(PictureProblem)
+  /// A dropped file that has no text for Legato.
+  case file
+}
+
+/// The answer of one model.
+@Observable
+final class PanelAnswer: Identifiable {
+  static let mainId = "main"
+
+  /// Nil: the model of the settings.
+  let pick: EnginePick?
+  let run: ActionRun
+  /// Who got the text. It stays when the person picks another model for the next one.
+  private(set) var source: AnswerSource?
+  /// The engine of a computer starts, and is asked again and again until it can answer.
+  private(set) var isStarting = false
+  /// The old and the new words, in the place of the new text.
+  var showsChanges = false
+  @ObservationIgnored private var naming: Task<Void, Never>?
+
+  init(pick: EnginePick?, engine: any WritingEngine) {
+    self.pick = pick
+    run = ActionRun(engine: engine)
+  }
+
+  deinit { naming?.cancel() }
+
+  var id: String { pick?.id ?? Self.mainId }
+  /// Half of an answer can be copied when the person stopped it. After a problem nobody sees that half.
+  var canCopy: Bool { !run.isWorking && run.problem == nil && !run.answer.isEmpty }
+  var canReplace: Bool { run.phase == .done && run.action?.result == .replace }
+
+  /// Keeps who gets the text now. A computer can load a model for this text, and only says a moment after the answer
+  /// which one.
+  func see(_ engine: any WritingEngine, isCheck: Bool = false) {
+    naming?.cancel()
+    source = engine.source(of: pick, isCheck: isCheck)
+    guard let source, source.provider == .portato else { return }
+    naming = Task { [weak self, pick] in
+      for await next in Observations({ engine.source(of: pick, isCheck: isCheck) }) {
+        guard !Task.isCancelled, let self, let next, next.provider == .portato, next.computer == source.computer else {
+          return
+        }
+        let isNew = next != self.source
+        self.source = next
+        if isNew, next.model != nil, run.phase == .done { return }
+      }
+    }
+  }
+
+  /// A model that the computer loads later did not give this answer.
+  func keepSource() {
+    let naming = naming
+    Task {
+      try? await Task.sleep(for: .seconds(5))
+      naming?.cancel()
+    }
+  }
+
+  /// The person stopped it, so it does not come by itself any more.
+  private(set) var isStopped = false
+
+  /// Nobody asks it again by itself now.
+  func giveUpStart(isStopped: Bool = false) { (isStarting, self.isStopped) = (false, isStopped) }
+
+  /// Waits for the end of the run.
+  func end(_ engine: any WritingEngine) async -> ActionRun.Phase {
+    isStopped = false
+    see(engine)
+    for await phase in Observations({ [run] in run.phase }) where phase != .working {
+      if case .failed(.engineStarting) = phase { isStarting = true } else { isStarting = false }
+      keepSource()
+      return phase
+    }
+    return .idle
+  }
+}
+
+/// One text, and all answers that it got.
+@Observable
+final class PanelWork: Identifiable {
+  /// What was asked about the text.
+  struct Question: Hashable {
+    var choice: ActionChoice
+    var from: String?
+    var to: String?
+  }
+
+  /// The model of the settings, or the check, and the compared models.
+  @Observable
+  final class Answers {
+    let main: PanelAnswer
+    var check: CheckRun?
+    var others: [PanelAnswer] = []
+
+    init(main: PanelAnswer) { self.main = main }
+
+    var isWorking: Bool { main.run.isWorking || check?.isWorking == true || others.contains { $0.run.isWorking } }
+    var isAnswered: Bool { check.map(\.isComplete) ?? (main.run.phase == .done) }
+
+    func stop() {
+      for answer in [main] + others { answer.run.stop() }
+      check?.stop()
+    }
+  }
+
+  /// Where the text is from, and where Replace goes.
+  let origin: DeskText
+  let text: String
+  /// The other models get this text too.
+  var compares: Bool
+  private(set) var question: Question
+  private var known: [Question: Answers] = [:]
+
+  init(origin: DeskText, text: String, compares: Bool, question: Question) {
+    self.origin = origin
+    self.text = text
+    self.compares = compares
+    self.question = question
+  }
+
+  /// Nil: ``question`` was not asked yet.
+  var answers: Answers? { known[question] }
+
+  /// Why the last question has no answer.
+  var problem: WritingProblem? { answers.flatMap { $0.check?.problem ?? $0.main.run.problem } }
+
+  func show(_ question: Question) { self.question = question }
+
+  /// Forgets what was known for ``question``.
+  func begin(_ engine: any WritingEngine) -> Answers {
+    let new = Answers(main: PanelAnswer(pick: nil, engine: engine))
+    known[question] = new
+    return new
+  }
+
+  /// What the last answer is, for the list of the last texts. The half of one that broke off is none, and so is a check
+  /// that found nothing yet: its text would look like one without mistakes.
+  var shownAnswer: String {
+    guard let answers else { return "" }
+    if let check = answers.check { return check.isComplete || !check.corrections.isEmpty ? check.corrected : "" }
+    return answers.main.run.problem == nil ? answers.main.run.answer : ""
+  }
+
+  /// It was written, read from a picture or changed here, so no other app has it.
+  var isOnlyHere: Bool { [.typed, .picture].contains(origin.way) || text != origin.text }
+}

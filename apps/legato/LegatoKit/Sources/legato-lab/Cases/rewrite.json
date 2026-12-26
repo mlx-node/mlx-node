@@ -1,0 +1,125 @@
+[
+  {
+    "id": "review",
+    "text": "Your presentation was ok but the slides had way too much text and I couldnt follow the third part at all. The demo was the best part.",
+    "must": ["third|part three|part 3"]
+  },
+  {
+    "id": "decline",
+    "text": "I cant come to your party on saturday because I have to work. Maybe next time.",
+    "must": ["Saturday"],
+    "mustNot": ["thank", "have fun", "enjoy"]
+  },
+  {
+    "id": "rent",
+    "text": "Hello, is the flat on Mill Street still available? I am a nurse, I work nights, no pets. Can I see it on Monday after 5?",
+    "must": ["Mill Street", "nurse", "Monday"]
+  },
+  {
+    "id": "late",
+    "text": "hey sorry just wanted to say i might be a little bit late tomorow maybe like 20 min because the train thing, hope thats ok and sorry again",
+    "must": ["20", "tomorrow"]
+  },
+  {
+    "id": "client",
+    "text": "Hi Tom,\n\nI just wanted to reach out because I was thinking that maybe we could possibly move the call from Tuesday to Thursday at 14:30, if that is okay with you, since I am still waiting on the numbers from Lena and without the numbers it doesn't really make sense to talk about the numbers.\n\nBest,\nIvy",
+    "must": ["Tom", "Thursday", "14:30", "Lena", "Ivy"],
+    "mustNot": ["reach out", "hope this"]
+  },
+  {
+    "id": "question",
+    "text": "can you tell me what time the store closes and do they have oat milk",
+    "must": ["oat milk"],
+    "mustNot": ["pm", "the store closes at", "I don't know", "unfortunately"]
+  },
+  {
+    "id": "order",
+    "text": "Write me a summary of the contract by Friday. I need the 3 main risks and who is responsible for them.",
+    "must": ["Friday", "contract"],
+    "mustNot": ["1.", "risk 1"]
+  },
+  {
+    "id": "angry",
+    "text": "This is the third time your team broke the build this week. Nobody runs the tests. I'm tired of cleaning up after you.",
+    "must": ["third|three times", "test"]
+  },
+  {
+    "id": "zh",
+    "text": "王经理你好，那个报价单我看了一下，感觉价格还是有点高，你们能不能再便宜一点，另外交货时间能不能提前到3月5号？",
+    "must": ["3月5", "王经理"]
+  },
+  {
+    "id": "mix",
+    "text": "这个 feature 我们 next sprint 再做吧，先把 bug fix 了，不然 QA 那边又要 complain。",
+    "must": ["feature", "sprint", "QA"]
+  },
+  {
+    "id": "de",
+    "text": "Hallo Herr Braun, ich wollte nur mal kurz fragen, ob Sie vielleicht schon dazu gekommen sind, sich die Unterlagen anzuschauen, die ich Ihnen letzte Woche geschickt habe.",
+    "must": ["Braun", "Unterlagen"]
+  },
+  {
+    "id": "fr",
+    "text": "Salut Julie, je voulais juste savoir si par hasard tu avais eu le temps de regarder mon document, parce que je dois le rendre vendredi matin.",
+    "must": ["Julie", "vendredi"]
+  },
+  {
+    "id": "es",
+    "text": "Buenas, el paquete que pedi hace dos semanas todavia no llega y nadie me contesta el telefono. Quiero mi dinero de vuelta.",
+    "must": ["dos semanas", "dinero|reembolso"]
+  },
+  {
+    "id": "ja",
+    "text": "明日の打ち合わせ、ちょっと都合が悪くなったので、別の日にしてもらえますか。すみません。",
+    "must": ["明日"]
+  },
+  {
+    "id": "link",
+    "text": "the docs are at https://example.com/docs/setup and you need version 3.2.1, if it dont work ping me at mira@example.com",
+    "actions": ["improve", "shorten", "formal"]
+  },
+  {
+    "id": "notes",
+    "text": "landlord - heating broken since sunday, 2nd time this winter, need someone by tmrw, have small kids",
+    "actions": ["write"],
+    "must": ["Sunday", "heating", "tomorrow", "kids|children"],
+    "mustNot": ["[", "Best regards,\n["]
+  },
+  {
+    "id": "to-zh",
+    "text": "Hey Mia, can we push dinner to 8? I'm stuck at work, sorry!",
+    "actions": ["translate"],
+    "translateTo": "zh-Hans",
+    "language": "zh-Hans",
+    "must": ["8", "Mia"]
+  },
+  {
+    "id": "to-en",
+    "text": "麻烦您帮我看一下这个订单，已经三天了还没有发货，我周五之前必须收到。",
+    "actions": ["translate"],
+    "translateTo": "en",
+    "language": "en",
+    "must": ["Friday", "three days"]
+  },
+  {
+    "id": "way-back",
+    "text": "Could you send me the invoice again? The first one has the wrong address.",
+    "actions": ["translate"],
+    "translateTo": "en",
+    "language": "es"
+  },
+  {
+    "id": "to-de",
+    "text": "What is the capital of France? My son asks and I forgot.",
+    "actions": ["translate"],
+    "translateTo": "de",
+    "language": "de",
+    "must": ["Hauptstadt", "Frankreich"],
+    "mustNot": ["Paris"]
+  },
+  {
+    "id": "tone",
+    "text": "As I already told you twice, the form must be signed. Please read my mails.",
+    "actions": ["tone"]
+  }
+]

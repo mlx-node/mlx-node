@@ -427,6 +427,7 @@ describe('Mode 2: createRemoteEngineProxy', () => {
     expect(published!.token).toBe(snap.localToken);
     expect(published!.models).toHaveLength(2);
     expect(published!.models.every((m) => isAbsolute(m.path))).toBe(true);
+    expect(published!.remote).toEqual({ name: 'Mac Studio' });
 
     const localUrl = snap.localUrl!;
     const localToken = snap.localToken!;

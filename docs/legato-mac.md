@@ -1,0 +1,265 @@
+# Legato for Mac
+
+`apps/legato/LegatoMac` is the menu bar app of [Legato](legato.md): select text in any app, and translate, explain or
+rewrite it. The model is the person's own choice: Portato on the same Mac, a paired computer, or an API key for Claude,
+OpenAI or Gemini. It has no account and no server of its own.
+
+```
+LegatoMac (app)     apps/legato/LegatoMac         pill, panel, screen overlay, settings, first run
+      │
+      ├─ Shared      views and runs of the iPhone app that fit a Mac (ActionRun, CheckRun, DiffText, ProblemWords …)
+      ├─ Design      apps/ios/Portato/Design, with Mac sizes
+      │
+LegatoKit (package) apps/legato/LegatoKit
+   ├─ LegatoKit      engine, prompts, providers, settings, keys, natural voice
+   └─ LegatoDesk     macOS only, no views: selection, replace, shortcuts, screen text, system voice, permissions
+```
+
+Native Swift, macOS 26 or newer, Developer ID, not in the App Store: a sandboxed app cannot read the selection of
+another app. Bundle id `ai.mlxnode.legato.mac`, `LSUIElement`.
+
+## The ways in
+
+| Way                                | Permission                           | Result goes back           |
+| ---------------------------------- | ------------------------------------ | -------------------------- |
+| Pill beside a new selection        | Control of that app                  | Replace, Copy              |
+| Shortcut on the selection (`⌃⌥L`)  | Control of that app, else none: `⌘C` | Replace, Copy              |
+| `⌘C` twice (off until switched on) | none                                 | Copy; Replace with control |
+| Services menu, "Open in Legato"    | none                                 | Copy; Replace with control |
+| Menu bar window: type, paste, drop | none                                 | Copy                       |
+| Text from the screen (`⌃⌥O`)       | Screen Recording                     | Copy                       |
+| A picture dropped or pasted        | none                                 | Copy                       |
+
+**Three levels, and the first one is a whole app.** From macOS 27.3 a person allows single apps ("Choose Apps") or all
+of them ("Override System Protections", after warnings). Legato never says that it needs the second one.
+
+| Level         | What works                                                             |
+| ------------- | ---------------------------------------------------------------------- |
+| No permission | Services, menu bar window, `⌘C` twice, pictures, shortcut after a `⌘C` |
+| Some apps     | Also pill, shortcut and Replace in these apps                          |
+| All apps      | Pill, shortcut and Replace everywhere                                  |
+
+- Ask per app with `kAXTrustedCheckOptionTargetBundleIdentifier` on 27.3, with `AXIsProcessTrusted()` before. Never keep
+  the answer. Poll once a second, and only while a page that shows it is open.
+- On 27.3 the first call to an app that is on "Ask First" brings a system alert. So nothing automatic talks to an app that
+  is not allowed yet. Only the shortcut and Replace, which the person starts, may do that.
+
+## The selection
+
+```
+excluded app? ─► password field or secure input? ─► allowed? ─► Accessibility ─► (when the person asks:) Copy, and put
+   stop                    stop                       say so       text, frame,        the clipboard back
+                                                                   editable?
+```
+
+| Field                     | Where the selection is               | The text                     |
+| ------------------------- | ------------------------------------ | ---------------------------- |
+| Native                    | `AXSelectedText`, `AXBoundsForRange` | The same                     |
+| Web page: Safari, Chrome  | The text marker attributes           | A Copy, when the person asks |
+| Web page in Electron      | The same, after a switch (see below) | A Copy, when the person asks |
+| Another one, says nothing | Not known                            | A Copy, when the person asks |
+
+- Noticed on mouse up after a drag, a double click or a Shift click, and after a selection with the keyboard. Wait 80 ms
+  (keyboard: 350 ms), read, and show no pill for the same selection again, but a double click is always a new one. The
+  pill leaves when the person types, scrolls, clicks elsewhere or changes the app.
+- "When the person asks" is the shortcut, or a tap on the pill (`complete`). A web page says its text without the line
+  breaks, and an editor in it can shorten it, so without that Copy the text is only for reading.
+- Electron makes its pages readable after `AXManualAccessibility`. It gets that once for each run of the app: while Legato
+  waits for selections, or after the first text that the person takes there. A second one tells VS Code that a screen
+  reader is there, so Legato keeps the list also when it starts again. `AXEnhancedUserInterface` never: window managers
+  break with it.
+- Accessibility calls block, so they run off the main thread, with a short timeout.
+- An app that does not answer, or that Legato may not control: the shortcut takes what the person copied there with `⌘C`
+  in the last two minutes.
+- A text of the Services menu or of `⌘C` twice gets its place when the same text is selected there now. White space and
+  the bullets of a list do not count in this comparison.
+- A Copy saves every item of the clipboard, waits 0.4 s for the change, and puts the clipboard back only when nobody else
+  wrote to it. A Copy that comes later is undone only when it is the text that Accessibility told. For a web text Legato
+  looks at the selection once more right before `⌘C`: another one was not asked for, so nothing is copied.
+- Accepted: a change of the clipboard in these 0.4 s counts as the Copy, because the clipboard does not say who wrote to
+  it. It also does not say that an item was only for this Mac, so a saved item comes back as a usual one.
+- Longer than 20,000 characters: Legato takes nothing and says so.
+
+| No Replace for                                        | Because                                           |
+| ----------------------------------------------------- | ------------------------------------------------- |
+| A web text that a pinned panel took by itself         | Nobody asked for a Copy. The shortcut on it helps |
+| A web text, with a secret or over 20 MB copied before | Legato could not put that back. The panel says so |
+| The first text of an Electron app, with the pill off  | Its pages are readable from the next one on       |
+| A field that does not say where its selection is      | Nobody could check the place before the write     |
+| Explain, Define and other notes                       | The answer is about the text                      |
+
+**Replace** writes only when the same words are still selected in the same place of the same field. It looks before the
+write, and again right before `⌘V`.
+
+1. `AXSelectedText`, when a native field lets it be set. Then read back.
+2. Else paste: the panel gives up the keys, Legato puts the answer on the clipboard (marked transient), posts `⌘V` to the
+   app, and puts the clipboard back after 1 s, or after up to 5 s while the old text stands there or the app is busy.
+   Accepted: a paste of the person into another app in this time gets the answer too. An earlier end would give a busy app
+   the old clipboard.
+3. Not sure that it worked: "Pasted", without a claim, and Copy stays. Never a second try: it can write twice.
+4. The selection is another one now, or the text cannot be changed: nothing is written, and the panel says so with Copy.
+
+## The pill
+
+```
+ Bring a warm coat, because the wind is strong
+ ┌───────────────────────────────────────────┐
+ │  Translate    Explain    Improve    ···   │   ··· all other actions, "Not in Safari", settings
+ └───────────────────────────────────────────┘
+```
+
+- Three places that the person fills with any action. Translate, Explain, Improve are there first.
+- For one word or a short name, Explain becomes Define: one place, the right question.
+- It stands 8 pt under the end of the selection, or over it when there is no room, and never covers the selected line.
+- Delay 0, 0.5 or 1 s. Color or one tone. Names or icons only.
+- It is a panel that never takes the keys. It comes with a fade and a 4 pt rise, and a tap opens the panel from its place.
+
+## The panel
+
+One view for all ways in. From the menu bar the text field is open and empty; from a selection it is folded to one line.
+
+```
+┌───────────────────────────────────────────────┐
+│ Translate ⌄             last texts   pin   ×  │  the actions, ⌘1 to ⌘9
+│ Bring a warm coat, because the win…   speak   │  a click opens the text to change it
+├───────────────────────────────────────────────┤
+│ Detected English ⌄   ⇄   Japanese ⌄           │  only for Translate
+│ 上のデッキは風が強いので、暖かいコートを      │  streams, the text can be selected
+│ 持ってきてください。                          │
+│ speak · copy · try again    Portato, this Mac │
+├───────────────────────────────────────────────┤
+│ 上部デッキは風が強いため…    Claude Sonnet 5.6 │  compare: up to three more models
+├───────────────────────────────────────────────┤
+│ Compare                        Copy  Replace  │
+└───────────────────────────────────────────────┘
+```
+
+| Keys            | What                                                      |
+| --------------- | --------------------------------------------------------- |
+| `⌘C`            | The answer, or the marked part of it                      |
+| `⌘R`            | Replace                                                   |
+| `⌘T`            | Try again                                                 |
+| `⌘.`            | Stop                                                      |
+| `⌘+` `⌘-` `⌘0`  | Text size                                                 |
+| `⌘1` … `⌘9`     | Another action: those of the pill, Check, then the others |
+| `↩` in the text | Start. `⇧↩` makes a new line                              |
+| `esc`           | Close                                                     |
+
+- 440 pt wide, as high as its text, up to two thirds of the screen; then the text scrolls. Glass (`NSGlassEffectView`)
+  under solid cards for the text.
+- It opens beside the selection and stays on the screen. A click outside closes it. Pinned, it stays, and the next selection
+  opens in it.
+- An answer never moves the buttons under the pointer: the panel grows downward, and near the bottom of the screen upward.
+- Each answer names its model. That is also where the text went.
+- A changed text is a new text. Copy, Replace and Compare wait until it has an answer.
+- An answer that was stopped can be copied, and not put in the place of the text.
+- **Compare** asks the picked models at once, each in its own row with Copy and Replace. The button is for the text that
+  is there now, and a new one begins with "Compare each answer" of the settings. A model with a problem says it in its
+  row. One computer has one model in it, so a second model of the same computer cannot be picked.
+- **Check** is an action too: the corrections of `check`, as a text with its changes, with the reasons under it.
+- **Last texts** has 20 texts with their answers, in memory only. A text that got no answer is there too when the person
+  wrote it here, read it from the screen, or goes to the settings because of the model. A click on it asks again.
+
+The keys work while the panel has them, and only then a help tag names them. A pinned panel that took a new selection
+leaves them with the app.
+
+## Languages
+
+Translate goes to the first language. A text that is in it already goes to the second one. The person can turn that off,
+and pick both. In the panel each side can be picked for this text; the swap puts the answer in the place of the text. The
+lists begin with the languages used last.
+
+## Text from the screen
+
+```
+shortcut ─► picture of each display ─► overlay with that picture ─► drag a frame ─► ImageAnalyzer ─► panel beside the frame
+```
+
+- The picture is taken first, so an open menu stays in it, and the overlay never is.
+- VisionKit `ImageAnalyzer` reads it on the Mac. The accurate mode of Vision takes 25 s at its first call.
+- Limit: when macOS cannot start its own model for text, the analyzer gives an empty text and no error, and Legato says
+  that there is no text. Seen on a virtual Mac with macOS 27.0.
+- The picture never goes to a model or to a file. The prompt says that the line breaks can be wrong.
+- "Copy the text at once" is a switch. When the person copied something else while the picture was read, that stays, and
+  the panel opens with the text. No model gets it before the person starts.
+- Without the permission the overlay does not come, and the panel says what to do.
+
+## Voice
+
+| Voice   | Where                                                | Speed                                 |
+| ------- | ---------------------------------------------------- | ------------------------------------- |
+| Mac     | `AVSpeechSynthesizer`                                | slow, normal, fast, faster            |
+| Natural | Gemini `gemini-3.8-flash-lite-tts`, the person's key | the same, with `AVAudioUnitTimePitch` |
+
+- `zh-Hant` alone gives the voice of the mainland: ask for `zh-TW` or `zh-HK`.
+- OpenAI ends its speech API on 2027-01-06, and names a conversation model that can say other words in its place. Claude has
+  no voice. So neither is offered.
+- The natural voice asks for the consent of Gemini like a text does, before each part of a long text. When that, the key or the network is missing, the
+  panel says so and offers the Mac voice.
+
+## Portato on this Mac
+
+Portato writes the address and the token of its engine to `~/.mlx-node/desktop/inference.json` for programs of the same
+person. Legato takes it when the person picks "Portato on this Mac": no pairing, no code.
+
+- `provider` stays `portato`, and `hostId` is `this-mac`. A real id has 32 hex digits.
+- The reader wants a real file of this user that nobody else can read, `http://127.0.0.1:<port>`, and a process that lives.
+  It reads the file again for each request. A refused connection or a 401 gets one more read and one more try, before the
+  first byte. The token is never stored and never in a log.
+- Portato can use the engine of another computer. The file then has `remote.name`, and Legato says "Portato, by way of
+  Studio Mac" in the place of "on this Mac". Portato up to 0.0.38 does not write it: then a model with a path under
+  `/remote/` shows it, and Legato says "another computer".
+- With no model loaded, `startModel` in the file names the one that the person starts chats with.
+- Portato closed: "Open Portato" starts it without taking the front, and Legato waits for the file. Then the answer to a
+  text that was started comes by itself. A text that is only typed, or was changed since then, waits for `↩`.
+- An engine that starts is asked again every 3 s, only for the same text, and only while the same computer is picked. Stop
+  ends that too. The answer after "Open Portato" follows the same rule.
+- A text stays with the computer that the person saw at its start. When Portato changes to another one, the request ends
+  with a message. Accepted: two computers with the same name count as one.
+- A paired computer works as on the iPhone, with "Engine only" access. The Mac says that it is a computer.
+
+## Reading prompts
+
+The rewrite prompt knows a text that the person is about to send. A person who explains or defines a text only reads it, so
+`explain` and `define` have a frame of their own: the text is something that they read, the answer is for them, in their
+language, short. Both are notes (`result: .note`), so an older version of the settings still opens.
+
+| Action  | Answer                                                                                          |
+| ------- | ----------------------------------------------------------------------------------------------- |
+| Explain | What it means, at most 90 words: the point first, then the words, names or hints that need help |
+| Define  | The word as it is meant here, how to say it, the kind of word, the meaning, two examples        |
+
+A note of a person's own action, or of a copy, has a neutral frame: nobody knows if the person reads the text or wrote
+it. Only "How it sounds" takes the text for one that they are about to send.
+
+On the iPhone, Explain and Define are in Translate and in the share sheet, and not in the keyboard and on the write page,
+where the person writes.
+
+## What is stored
+
+| What                      | Where                                                                       |
+| ------------------------- | --------------------------------------------------------------------------- |
+| API keys, computer tokens | The login keychain. It needs no provisioning profile for a Developer ID app |
+| Settings, actions, words  | `~/Library/Application Support/Legato/settings.json`                        |
+| Electron apps with switch | The defaults of the app: process number and start time, no text             |
+| Texts, answers, pictures  | Nowhere. The last texts are in memory                                       |
+
+## Build and test
+
+The Mac app needs Xcode 27.3 or newer: the question about a single app came with the SDK of macOS 27.3.
+
+```bash
+xcodebuild -project apps/legato/Legato.xcodeproj -scheme LegatoMac -derivedDataPath <folder> build
+swift test --package-path apps/legato/LegatoKit       # engine, prompts, and LegatoDesk with a system of its own
+swift test --package-path apps/legato/LegatoMacTests  # what the panel and the settings decide without a view
+Legato.app/Contents/MacOS/Legato -shots <folder>      # every view as a picture, light and dark, without a window
+```
+
+A debug build has more arguments (`LegatoMac/Debug/DebugArguments.swift`): `-demo` runs on invented texts, and `-selfTest`
+sends one text through the panel to a test engine. No test can prove what needs a permission: a selection, Replace and the
+screen in real apps.
+
+## Not here yet
+
+- Updates by itself, a disk image and notarization: they come with the first release.
+- Settings that go between the iPhone and the Mac.

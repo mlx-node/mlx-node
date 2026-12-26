@@ -172,8 +172,7 @@ export function PairRequestDialog(): ReactElement | null {
   const shownStage: Stage = stage ?? (request.scope !== undefined && view.session !== null ? 'pin' : 'ask');
   const working = busy !== null && busy.id === request.id && busy.stage === shownStage ? busy.action : null;
   const controlMode = host?.mode === 'control';
-  const asksControl = request.requestedScope === 'control';
-  const grant: RemoteScope = asksControl ? 'control' : controlMode ? scope : 'inference';
+  const grant: RemoteScope = request.requestedScope ?? (controlMode ? scope : 'inference');
   const waiting = requests.filter((item) => item.status === 'pending').length;
   const description =
     shownStage === 'ask' && waiting > 1 ? `${request.address} · 1 of ${String(waiting)}` : request.address;
@@ -212,7 +211,7 @@ export function PairRequestDialog(): ReactElement | null {
             <span className={styles.accessLabel} aria-hidden="true">
               Access
             </span>
-            {controlMode && !asksControl ? (
+            {controlMode && request.requestedScope === undefined ? (
               <SegmentedControl
                 label="Access"
                 options={ACCESS_OPTIONS}
