@@ -51,6 +51,37 @@ pub fn is_supported() -> bool {
     }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static FAIL_EXIT_LAYER_PREFILL_AT_LAYER: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// RAII guard restoring the thread-local fault-injection layer index for
+/// [`SsdKvPlanes::exit_layer_prefill`] on drop.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub struct ExitLayerPrefillFailGuard(Option<usize>);
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for ExitLayerPrefillFailGuard {
+    fn drop(&mut self) {
+        FAIL_EXIT_LAYER_PREFILL_AT_LAYER.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Inject a deterministic allocation failure at `fail_layer` inside
+/// [`SsdKvPlanes::exit_layer_prefill`] on the current thread until the
+/// returned guard is dropped.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn scoped_fail_exit_layer_prefill_at_layer(
+    fail_layer: Option<usize>,
+) -> ExitLayerPrefillFailGuard {
+    let prev = FAIL_EXIT_LAYER_PREFILL_AT_LAYER.with(|cell| cell.replace(fail_layer));
+    ExitLayerPrefillFailGuard(prev)
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::{
@@ -74,33 +105,37 @@ mod imp {
     const BRIDGE_DTYPE_BFLOAT16: i32 = 3;
     const BRIDGE_DTYPE_INT8: i32 = 6;
 
-    struct SsdLayerBuffers {
+    struct SsdLayerKvBuffers {
         key: TrackedMetalBuffer,
         value: TrackedMetalBuffer,
         k_scales: TrackedMetalBuffer,
         v_scales: TrackedMetalBuffer,
+    }
+
+    impl SsdLayerKvBuffers {
+        fn buffers(&self) -> [&BufferRef; 4] {
+            [&*self.key, &*self.value, &*self.k_scales, &*self.v_scales]
+        }
+    }
+
+    struct SsdLayerBuffers {
+        kv: Option<SsdLayerKvBuffers>,
         index: TrackedMetalBuffer,
     }
 
-    impl SsdLayerBuffers {
-        fn buffers(&self) -> [&BufferRef; 5] {
-            [
-                &*self.key,
-                &*self.value,
-                &*self.k_scales,
-                &*self.v_scales,
-                &*self.index,
-            ]
-        }
+    struct PrefillWindowBuffers {
+        slots: Vec<SsdLayerKvBuffers>,
+        window_slots: u32,
     }
 
     /// Unified-memory `StorageModeShared` GPU plane backing for SSD-tiered 4-token
     /// KV blocks and 8-row BF16 index pages across all transformer layers.
     pub struct SsdKvPlanes {
-        // Declared before `layers` so residency ends before the buffers' Rust
-        // retains are released on Drop.
-        _residency: Option<Arc<crate::residency::PoolResidency>>,
+        // Declared before `layers` and `prefill_window` so residency ends before
+        // the buffers' Rust retains are released on Drop.
+        residency: Option<Arc<crate::residency::PoolResidency>>,
         layers: Vec<SsdLayerBuffers>,
+        prefill_window: Option<PrefillWindowBuffers>,
         hot_slots: u32,
         num_idx_pages: u32,
     }
@@ -190,6 +225,52 @@ mod imp {
         buffer.wrap_mlx_array_view(dims, dtype_code, context)
     }
 
+    fn kv_plane_byte_sizes(slots: u32, context: &str) -> Result<(u64, usize, u64, usize), String> {
+        let kv_bytes_u64 = u64::from(slots)
+            .checked_mul(SSD_KV_K_SLOT_BYTES as u64)
+            .ok_or_else(|| {
+                format!(
+                    "{context}: KV buffer size overflows u64 (slots={slots} x {SSD_KV_K_SLOT_BYTES})"
+                )
+            })?;
+        let kv_bytes = usize::try_from(kv_bytes_u64)
+            .map_err(|_| format!("{context}: KV buffer size {kv_bytes_u64} overflows usize"))?;
+        let scale_bytes_u64 = u64::from(slots)
+            .checked_mul(SSD_KV_SCALE_SLOT_BYTES as u64)
+            .ok_or_else(|| {
+                format!(
+                    "{context}: scale buffer size overflows u64 \
+                     (slots={slots} x {SSD_KV_SCALE_SLOT_BYTES})"
+                )
+            })?;
+        let scale_bytes = usize::try_from(scale_bytes_u64).map_err(|_| {
+            format!("{context}: scale buffer size {scale_bytes_u64} overflows usize")
+        })?;
+        Ok((kv_bytes_u64, kv_bytes, scale_bytes_u64, scale_bytes))
+    }
+
+    fn alloc_kv_buffers(
+        device: &Device,
+        layer: usize,
+        kv_bytes_u64: u64,
+        kv_bytes: usize,
+        scale_bytes_u64: u64,
+        scale_bytes: usize,
+    ) -> Result<SsdLayerKvBuffers, String> {
+        let key = alloc_zeroed_shared(device, layer, "key", kv_bytes_u64, kv_bytes)?;
+        let value = alloc_zeroed_shared(device, layer, "value", kv_bytes_u64, kv_bytes)?;
+        let k_scales =
+            alloc_zeroed_shared(device, layer, "k_scales", scale_bytes_u64, scale_bytes)?;
+        let v_scales =
+            alloc_zeroed_shared(device, layer, "v_scales", scale_bytes_u64, scale_bytes)?;
+        Ok(SsdLayerKvBuffers {
+            key,
+            value,
+            k_scales,
+            v_scales,
+        })
+    }
+
     impl SsdKvPlanes {
         /// Allocate zero-initialized `StorageModeShared` KV, scale, and index
         /// buffers for every layer and wire them into `PoolResidency` on a
@@ -205,29 +286,8 @@ mod imp {
                 return Err("SsdKvPlanes::new: num_idx_pages must be > 0".to_string());
             }
 
-            let kv_bytes_u64 = u64::from(hot_slots)
-                .checked_mul(SSD_KV_K_SLOT_BYTES as u64)
-                .ok_or_else(|| {
-                    format!(
-                        "SsdKvPlanes::new: KV buffer size overflows u64 \
-                         (hot_slots={hot_slots} x {SSD_KV_K_SLOT_BYTES})"
-                    )
-                })?;
-            let kv_bytes = usize::try_from(kv_bytes_u64).map_err(|_| {
-                format!("SsdKvPlanes::new: KV buffer size {kv_bytes_u64} overflows usize")
-            })?;
-
-            let scale_bytes_u64 = u64::from(hot_slots)
-                .checked_mul(SSD_KV_SCALE_SLOT_BYTES as u64)
-                .ok_or_else(|| {
-                    format!(
-                        "SsdKvPlanes::new: scale buffer size overflows u64 \
-                         (hot_slots={hot_slots} x {SSD_KV_SCALE_SLOT_BYTES})"
-                    )
-                })?;
-            let scale_bytes = usize::try_from(scale_bytes_u64).map_err(|_| {
-                format!("SsdKvPlanes::new: scale buffer size {scale_bytes_u64} overflows usize")
-            })?;
+            let (kv_bytes_u64, kv_bytes, scale_bytes_u64, scale_bytes) =
+                kv_plane_byte_sizes(hot_slots, "SsdKvPlanes::new")?;
 
             let index_bytes_u64 = u64::from(num_idx_pages)
                 .checked_mul(SSD_KV_INDEX_PAGE_BYTES as u64)
@@ -269,19 +329,18 @@ mod imp {
             })?;
 
             for layer in 0..num_layers {
-                let key = alloc_zeroed_shared(&device, layer, "key", kv_bytes_u64, kv_bytes)?;
-                let value = alloc_zeroed_shared(&device, layer, "value", kv_bytes_u64, kv_bytes)?;
-                let k_scales =
-                    alloc_zeroed_shared(&device, layer, "k_scales", scale_bytes_u64, scale_bytes)?;
-                let v_scales =
-                    alloc_zeroed_shared(&device, layer, "v_scales", scale_bytes_u64, scale_bytes)?;
+                let kv = alloc_kv_buffers(
+                    &device,
+                    layer,
+                    kv_bytes_u64,
+                    kv_bytes,
+                    scale_bytes_u64,
+                    scale_bytes,
+                )?;
                 let index =
                     alloc_zeroed_shared(&device, layer, "index", index_bytes_u64, index_bytes)?;
                 layers.push(SsdLayerBuffers {
-                    key,
-                    value,
-                    k_scales,
-                    v_scales,
+                    kv: Some(kv),
                     index,
                 });
             }
@@ -289,8 +348,13 @@ mod imp {
             let clock = Arc::clone(crate::residency::clock());
             let residency = match crate::residency::PoolResidency::new(&device, clock) {
                 Ok(residency) => {
-                    let buffers: Vec<&BufferRef> =
-                        layers.iter().flat_map(SsdLayerBuffers::buffers).collect();
+                    let mut buffers: Vec<&BufferRef> = Vec::with_capacity(num_layers * 5);
+                    for layer in &layers {
+                        if let Some(ref kv) = layer.kv {
+                            buffers.extend(kv.buffers());
+                        }
+                        buffers.push(&*layer.index);
+                    }
                     residency.add_all(&buffers);
                     let resident: Arc<dyn crate::residency::Resident> =
                         Arc::<crate::residency::PoolResidency>::clone(&residency);
@@ -304,8 +368,9 @@ mod imp {
             };
 
             Ok(Self {
-                _residency: residency,
+                residency,
                 layers,
+                prefill_window: None,
                 hot_slots,
                 num_idx_pages,
             })
@@ -318,6 +383,236 @@ mod imp {
                     self.layers.len()
                 )
             })
+        }
+
+        fn kv_buffers_and_slots(
+            &self,
+            layer: usize,
+            context: &str,
+        ) -> Result<(&SsdLayerKvBuffers, u32), String> {
+            let layer_bufs = self.layer(layer, context)?;
+            if let Some(ref win) = self.prefill_window {
+                let idx = layer % win.slots.len();
+                return Ok((&win.slots[idx], win.window_slots));
+            }
+            let kv = layer_bufs
+                .kv
+                .as_ref()
+                .ok_or_else(|| format!("{context}: layer {layer} KV buffers are not allocated"))?;
+            Ok((kv, self.hot_slots))
+        }
+
+        /// Enter zero-extra-RAM layer-grouped prefill mode by releasing all
+        /// per-layer KV+scale buffers FIRST (keeping index buffers intact) and
+        /// allocating `width` shared window KV+scale buffers of `window_slots`
+        /// slots each (`width * window_slots <= num_layers * hot_slots`).
+        ///
+        /// Callers MUST ensure no GPU command buffer or external MLX view still
+        /// references the per-layer KV buffers before calling this method.
+        pub fn enter_layer_prefill(
+            &mut self,
+            width: usize,
+            window_slots: u32,
+        ) -> Result<(), String> {
+            const CTX: &str = "SsdKvPlanes::enter_layer_prefill";
+            if self.prefill_window.is_some() {
+                return Err(format!("{CTX}: already in layer prefill mode"));
+            }
+            let num_layers = self.layers.len();
+            if width == 0 || width > num_layers {
+                return Err(format!("{CTX}: width {width} must be in 1..={num_layers}"));
+            }
+            if window_slots == 0 {
+                return Err(format!("{CTX}: window_slots must be > 0"));
+            }
+            let requested_slots = (width as u64)
+                .checked_mul(u64::from(window_slots))
+                .ok_or_else(|| format!("{CTX}: width * window_slots overflows u64"))?;
+            let max_total_slots = (num_layers as u64)
+                .checked_mul(u64::from(self.hot_slots))
+                .ok_or_else(|| format!("{CTX}: num_layers * hot_slots overflows u64"))?;
+            if requested_slots > max_total_slots {
+                return Err(format!(
+                    "{CTX}: width * window_slots ({requested_slots}) exceeds \
+                     num_layers * hot_slots ({max_total_slots})"
+                ));
+            }
+
+            let (kv_bytes_u64, kv_bytes, scale_bytes_u64, scale_bytes) =
+                kv_plane_byte_sizes(window_slots, CTX)?;
+            let device =
+                Device::system_default().ok_or_else(|| format!("{CTX}: no Metal device found"))?;
+            if !device.has_unified_memory() {
+                return Err(format!("{CTX}: Metal device does not have unified memory"));
+            }
+
+            // 1. Remove per-layer KV buffers from `PoolResidency` BEFORE dropping
+            //    them so `MTLResidencySet` releases its retains immediately.
+            if let Some(ref residency) = self.residency {
+                let old_bufs: Vec<&BufferRef> = self
+                    .layers
+                    .iter()
+                    .filter_map(|l| l.kv.as_ref())
+                    .flat_map(SsdLayerKvBuffers::buffers)
+                    .collect();
+                if !old_bufs.is_empty() {
+                    residency.swap(&old_bufs, &[]);
+                }
+            }
+            for layer in &mut self.layers {
+                layer.kv = None;
+            }
+
+            // 2. Allocate `width` window KV+scale buffers of `window_slots` each.
+            let mut slots = Vec::new();
+            let alloc_res = (|| -> Result<(), String> {
+                slots.try_reserve_exact(width).map_err(|_| {
+                    format!("{CTX}: failed to reserve prefill window table for width {width}")
+                })?;
+                for slot_idx in 0..width {
+                    slots.push(alloc_kv_buffers(
+                        &device,
+                        slot_idx,
+                        kv_bytes_u64,
+                        kv_bytes,
+                        scale_bytes_u64,
+                        scale_bytes,
+                    )?);
+                }
+                Ok(())
+            })();
+
+            if let Err(err) = alloc_res {
+                drop(slots);
+                // Best-effort restore of normal per-layer buffers on allocation failure.
+                let _ = self.exit_layer_prefill();
+                return Err(err);
+            }
+
+            if let Some(ref residency) = self.residency {
+                let new_bufs: Vec<&BufferRef> =
+                    slots.iter().flat_map(SsdLayerKvBuffers::buffers).collect();
+                residency.add_all(&new_bufs);
+            }
+
+            self.prefill_window = Some(PrefillWindowBuffers {
+                slots,
+                window_slots,
+            });
+            Ok(())
+        }
+
+        /// Exit layer-grouped prefill mode by dropping the shared prefill window
+        /// buffers FIRST and reallocating all `num_layers` per-layer KV+scale
+        /// buffers of `hot_slots` each (preserving all index buffers).
+        ///
+        /// Allocation is atomic with respect to `self.layers`: all missing
+        /// per-layer buffers are allocated into a local `Vec` before any are
+        /// installed into `self.layers` or registered with `PoolResidency`.
+        /// On mid-loop allocation failure, partial allocations are dropped
+        /// cleanly and `live_kv_pool_bytes()` stays exact.
+        ///
+        /// Idempotent when already in normal per-layer mode. Callers MUST ensure
+        /// no GPU command buffer or external MLX view still references the
+        /// prefill window buffers before calling this method.
+        pub fn exit_layer_prefill(&mut self) -> Result<(), String> {
+            const CTX: &str = "SsdKvPlanes::exit_layer_prefill";
+            if self.has_all_normal_kv_planes() {
+                return Ok(());
+            }
+
+            let (kv_bytes_u64, kv_bytes, scale_bytes_u64, scale_bytes) =
+                kv_plane_byte_sizes(self.hot_slots, CTX)?;
+            let device =
+                Device::system_default().ok_or_else(|| format!("{CTX}: no Metal device found"))?;
+            if !device.has_unified_memory() {
+                return Err(format!("{CTX}: Metal device does not have unified memory"));
+            }
+
+            // 1. Remove prefill window buffers from `PoolResidency` and drop FIRST.
+            if let Some(ref win) = self.prefill_window
+                && let Some(ref residency) = self.residency
+            {
+                let old_bufs: Vec<&BufferRef> = win
+                    .slots
+                    .iter()
+                    .flat_map(SsdLayerKvBuffers::buffers)
+                    .collect();
+                if !old_bufs.is_empty() {
+                    residency.swap(&old_bufs, &[]);
+                }
+            }
+            self.prefill_window = None;
+
+            // 2. Allocate ALL missing per-layer KV+scale buffers into a local
+            //    Vec FIRST so any allocation error drops partial buffers cleanly
+            //    without leaving `self.layers` half-installed.
+            let missing_count = self.layers.iter().filter(|l| l.kv.is_none()).count();
+            let mut newly_allocated: Vec<(usize, SsdLayerKvBuffers)> =
+                Vec::with_capacity(missing_count);
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                if layer.kv.is_none() {
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    if super::FAIL_EXIT_LAYER_PREFILL_AT_LAYER
+                        .with(|cell| cell.get() == Some(layer_idx))
+                    {
+                        return Err(format!(
+                            "{CTX}: injected Metal allocation failure at layer {layer_idx}"
+                        ));
+                    }
+                    let kv = alloc_kv_buffers(
+                        &device,
+                        layer_idx,
+                        kv_bytes_u64,
+                        kv_bytes,
+                        scale_bytes_u64,
+                        scale_bytes,
+                    )?;
+                    newly_allocated.push((layer_idx, kv));
+                }
+            }
+
+            // 3. Install all newly allocated buffers and register with `PoolResidency`.
+            let mut installed_layers: Vec<usize> = Vec::with_capacity(newly_allocated.len());
+            for (layer_idx, kv) in newly_allocated {
+                self.layers[layer_idx].kv = Some(kv);
+                installed_layers.push(layer_idx);
+            }
+            if let Some(ref residency) = self.residency
+                && !installed_layers.is_empty()
+            {
+                let new_bufs: Vec<&BufferRef> = installed_layers
+                    .iter()
+                    .filter_map(|&idx| self.layers[idx].kv.as_ref())
+                    .flat_map(SsdLayerKvBuffers::buffers)
+                    .collect();
+                residency.add_all(&new_bufs);
+            }
+            Ok(())
+        }
+
+        /// Whether this plane set is in normal mode with per-layer KV+scale
+        /// buffers allocated for every layer.
+        pub fn has_all_normal_kv_planes(&self) -> bool {
+            self.prefill_window.is_none() && self.layers.iter().all(|l| l.kv.is_some())
+        }
+
+        /// Whether this plane set is currently in layer-grouped prefill mode.
+        pub fn is_in_layer_prefill(&self) -> bool {
+            self.prefill_window.is_some()
+        }
+
+        /// Active prefill window width when in layer-grouped prefill mode.
+        pub fn prefill_window_width(&self) -> Option<usize> {
+            self.prefill_window.as_ref().map(|w| w.slots.len())
+        }
+
+        /// Active KV slot capacity per routed layer (`window_slots` during layer
+        /// prefill, `hot_slots` in normal mode).
+        pub fn active_kv_slots(&self) -> u32 {
+            self.prefill_window
+                .as_ref()
+                .map_or(self.hot_slots, |w| w.window_slots)
         }
 
         /// Number of transformer layers backed by this plane set.
@@ -337,25 +632,38 @@ mod imp {
 
         /// Exact sum of `MTLBuffer::length()` across all planes and layers.
         pub fn allocated_bytes(&self) -> u64 {
-            self.layers
-                .iter()
-                .flat_map(SsdLayerBuffers::buffers)
-                .fold(0u64, |total, buf| total.saturating_add(buf.length()))
+            let mut total = 0u64;
+            for layer in &self.layers {
+                total = total.saturating_add(layer.index.length());
+                if let Some(ref kv) = layer.kv {
+                    for buf in kv.buffers() {
+                        total = total.saturating_add(buf.length());
+                    }
+                }
+            }
+            if let Some(ref win) = self.prefill_window {
+                for kv in &win.slots {
+                    for buf in kv.buffers() {
+                        total = total.saturating_add(buf.length());
+                    }
+                }
+            }
+            total
         }
 
         /// Wrap layer `layer`'s K buffer as a zero-copy MLX array view of shape
-        /// `[hot_slots, 2, 4, 256]` and dtype `Int8`. Caller owns the returned
+        /// `[active_slots, 2, 4, 256]` and dtype `Int8`. Caller owns the returned
         /// handle and must free it with `mlx_sys::mlx_array_delete`.
         pub fn key_array_raw(&self, layer: usize) -> Result<*mut mlx_sys::mlx_array, String> {
-            let layer_bufs = self.layer(layer, "SsdKvPlanes::key_array_raw")?;
+            let (kv, slots) = self.kv_buffers_and_slots(layer, "SsdKvPlanes::key_array_raw")?;
             let dims = [
-                i64::from(self.hot_slots),
+                i64::from(slots),
                 SSD_KV_NUM_HEADS as i64,
                 SSD_KV_PAGE_TOKENS as i64,
                 SSD_KV_HEAD_DIM as i64,
             ];
             wrap_metal_buffer_view(
-                &layer_bufs.key,
+                &kv.key,
                 &dims,
                 BRIDGE_DTYPE_INT8,
                 "SsdKvPlanes::key_array_raw",
@@ -363,18 +671,18 @@ mod imp {
         }
 
         /// Wrap layer `layer`'s V buffer as a zero-copy MLX array view of shape
-        /// `[hot_slots, 2, 4, 256]` and dtype `Int8`. Caller owns the returned
+        /// `[active_slots, 2, 4, 256]` and dtype `Int8`. Caller owns the returned
         /// handle and must free it with `mlx_sys::mlx_array_delete`.
         pub fn value_array_raw(&self, layer: usize) -> Result<*mut mlx_sys::mlx_array, String> {
-            let layer_bufs = self.layer(layer, "SsdKvPlanes::value_array_raw")?;
+            let (kv, slots) = self.kv_buffers_and_slots(layer, "SsdKvPlanes::value_array_raw")?;
             let dims = [
-                i64::from(self.hot_slots),
+                i64::from(slots),
                 SSD_KV_NUM_HEADS as i64,
                 SSD_KV_PAGE_TOKENS as i64,
                 SSD_KV_HEAD_DIM as i64,
             ];
             wrap_metal_buffer_view(
-                &layer_bufs.value,
+                &kv.value,
                 &dims,
                 BRIDGE_DTYPE_INT8,
                 "SsdKvPlanes::value_array_raw",
@@ -382,27 +690,27 @@ mod imp {
         }
 
         /// Wrap layer `layer`'s `(k_scales, v_scales)` buffers as zero-copy MLX
-        /// array views of shape `[hot_slots, 2, 4]` and dtype `Float32`. Caller
+        /// array views of shape `[active_slots, 2, 4]` and dtype `Float32`. Caller
         /// owns both returned handles and must free them with
         /// `mlx_sys::mlx_array_delete`.
         pub fn scale_arrays_raw(
             &self,
             layer: usize,
         ) -> Result<(*mut mlx_sys::mlx_array, *mut mlx_sys::mlx_array), String> {
-            let layer_bufs = self.layer(layer, "SsdKvPlanes::scale_arrays_raw")?;
+            let (kv, slots) = self.kv_buffers_and_slots(layer, "SsdKvPlanes::scale_arrays_raw")?;
             let dims = [
-                i64::from(self.hot_slots),
+                i64::from(slots),
                 SSD_KV_NUM_HEADS as i64,
                 SSD_KV_PAGE_TOKENS as i64,
             ];
             let k_arr = wrap_metal_buffer_view(
-                &layer_bufs.k_scales,
+                &kv.k_scales,
                 &dims,
                 BRIDGE_DTYPE_FLOAT32,
                 "SsdKvPlanes::scale_arrays_raw(k)",
             )?;
             match wrap_metal_buffer_view(
-                &layer_bufs.v_scales,
+                &kv.v_scales,
                 &dims,
                 BRIDGE_DTYPE_FLOAT32,
                 "SsdKvPlanes::scale_arrays_raw(v)",
@@ -458,19 +766,14 @@ mod imp {
             dst: &mut [u8; SSD_KV_RECORD_BYTES],
         ) -> Result<(), String> {
             const CTX: &str = "SsdKvPlanes::read_kv_slot";
-            let layer_bufs = self.layer(layer, CTX)?;
-            if slot >= self.hot_slots {
-                return Err(format!(
-                    "{CTX}: slot {slot} >= hot_slots {}",
-                    self.hot_slots
-                ));
+            let (kv, slots) = self.kv_buffers_and_slots(layer, CTX)?;
+            if slot >= slots {
+                return Err(format!("{CTX}: slot {slot} >= active slots {slots}"));
             }
-            let k_src = checked_slot_ptr(&layer_bufs.key, slot, SSD_KV_K_SLOT_BYTES, CTX)?;
-            let v_src = checked_slot_ptr(&layer_bufs.value, slot, SSD_KV_V_SLOT_BYTES, CTX)?;
-            let ks_src =
-                checked_slot_ptr(&layer_bufs.k_scales, slot, SSD_KV_SCALE_SLOT_BYTES, CTX)?;
-            let vs_src =
-                checked_slot_ptr(&layer_bufs.v_scales, slot, SSD_KV_SCALE_SLOT_BYTES, CTX)?;
+            let k_src = checked_slot_ptr(&kv.key, slot, SSD_KV_K_SLOT_BYTES, CTX)?;
+            let v_src = checked_slot_ptr(&kv.value, slot, SSD_KV_V_SLOT_BYTES, CTX)?;
+            let ks_src = checked_slot_ptr(&kv.k_scales, slot, SSD_KV_SCALE_SLOT_BYTES, CTX)?;
+            let vs_src = checked_slot_ptr(&kv.v_scales, slot, SSD_KV_SCALE_SLOT_BYTES, CTX)?;
 
             let dst_ptr = dst.as_mut_ptr();
             // SAFETY: All four source ranges were bounds-checked against their
@@ -523,19 +826,14 @@ mod imp {
             src: &[u8; SSD_KV_RECORD_BYTES],
         ) -> Result<(), String> {
             const CTX: &str = "SsdKvPlanes::write_kv_slot";
-            let layer_bufs = self.layer(layer, CTX)?;
-            if slot >= self.hot_slots {
-                return Err(format!(
-                    "{CTX}: slot {slot} >= hot_slots {}",
-                    self.hot_slots
-                ));
+            let (kv, slots) = self.kv_buffers_and_slots(layer, CTX)?;
+            if slot >= slots {
+                return Err(format!("{CTX}: slot {slot} >= active slots {slots}"));
             }
-            let k_dst = checked_slot_ptr(&layer_bufs.key, slot, SSD_KV_K_SLOT_BYTES, CTX)?;
-            let v_dst = checked_slot_ptr(&layer_bufs.value, slot, SSD_KV_V_SLOT_BYTES, CTX)?;
-            let ks_dst =
-                checked_slot_ptr(&layer_bufs.k_scales, slot, SSD_KV_SCALE_SLOT_BYTES, CTX)?;
-            let vs_dst =
-                checked_slot_ptr(&layer_bufs.v_scales, slot, SSD_KV_SCALE_SLOT_BYTES, CTX)?;
+            let k_dst = checked_slot_ptr(&kv.key, slot, SSD_KV_K_SLOT_BYTES, CTX)?;
+            let v_dst = checked_slot_ptr(&kv.value, slot, SSD_KV_V_SLOT_BYTES, CTX)?;
+            let ks_dst = checked_slot_ptr(&kv.k_scales, slot, SSD_KV_SCALE_SLOT_BYTES, CTX)?;
+            let vs_dst = checked_slot_ptr(&kv.v_scales, slot, SSD_KV_SCALE_SLOT_BYTES, CTX)?;
 
             let src_ptr = src.as_ptr();
             // SAFETY: All four destination ranges were bounds-checked against
@@ -654,18 +952,31 @@ mod imp {
         /// 2. No other CPU thread concurrently reads or writes any byte of any
         ///    plane while this call executes.
         pub unsafe fn zero_all(&self) {
-            for layer in &self.layers {
-                for buf in layer.buffers() {
-                    let ptr = buf.contents().cast::<u8>();
-                    if ptr.is_null() {
-                        continue;
+            let zero_buf = |buf: &BufferRef| {
+                let ptr = buf.contents().cast::<u8>();
+                if ptr.is_null() {
+                    return;
+                }
+                if let Ok(len) = usize::try_from(buf.length()) {
+                    // SAFETY: Caller has synced GPU work and excluded concurrent
+                    // accesses; `ptr` is non-null for `len == buf.length()` bytes.
+                    unsafe {
+                        std::ptr::write_bytes(ptr, 0, len);
                     }
-                    if let Ok(len) = usize::try_from(buf.length()) {
-                        // SAFETY: Caller has synced GPU work and excluded concurrent
-                        // accesses; `ptr` is non-null for `len == buf.length()` bytes.
-                        unsafe {
-                            std::ptr::write_bytes(ptr, 0, len);
-                        }
+                }
+            };
+            for layer in &self.layers {
+                if let Some(ref kv) = layer.kv {
+                    for buf in kv.buffers() {
+                        zero_buf(buf);
+                    }
+                }
+                zero_buf(&layer.index);
+            }
+            if let Some(ref win) = self.prefill_window {
+                for kv in &win.slots {
+                    for buf in kv.buffers() {
+                        zero_buf(buf);
                     }
                 }
             }
@@ -675,12 +986,15 @@ mod imp {
     #[cfg(test)]
     impl SsdKvPlanes {
         pub(super) fn layer_buffer_ptrs(&self, layer: usize) -> [*mut std::ffi::c_void; 5] {
+            let (kv, _) = self
+                .kv_buffers_and_slots(layer, "SsdKvPlanes::layer_buffer_ptrs")
+                .expect("layer KV buffers allocated");
             let l = &self.layers[layer];
             [
-                l.key.as_ptr().cast(),
-                l.value.as_ptr().cast(),
-                l.k_scales.as_ptr().cast(),
-                l.v_scales.as_ptr().cast(),
+                kv.key.as_ptr().cast(),
+                kv.value.as_ptr().cast(),
+                kv.k_scales.as_ptr().cast(),
+                kv.v_scales.as_ptr().cast(),
                 l.index.as_ptr().cast(),
             ]
         }
@@ -705,6 +1019,34 @@ mod imp {
             _num_idx_pages: u32,
         ) -> Result<Self, String> {
             Err(UNSUPPORTED_MSG.to_string())
+        }
+
+        pub fn enter_layer_prefill(
+            &mut self,
+            _width: usize,
+            _window_slots: u32,
+        ) -> Result<(), String> {
+            Err(UNSUPPORTED_MSG.to_string())
+        }
+
+        pub fn exit_layer_prefill(&mut self) -> Result<(), String> {
+            Err(UNSUPPORTED_MSG.to_string())
+        }
+
+        pub fn has_all_normal_kv_planes(&self) -> bool {
+            true
+        }
+
+        pub fn is_in_layer_prefill(&self) -> bool {
+            false
+        }
+
+        pub fn prefill_window_width(&self) -> Option<usize> {
+            None
+        }
+
+        pub fn active_kv_slots(&self) -> u32 {
+            0
         }
 
         pub fn num_layers(&self) -> usize {
@@ -1306,6 +1648,186 @@ mod tests {
                     .read_page_layer_split_4tok(0, 0, &mut out_kv, &mut out_index)
                     .is_err()
             );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ssd_kv_planes_enter_and_exit_layer_prefill_zero_extra_ram() {
+        const NUM_LAYERS: usize = 6;
+        const HOT_SLOTS: u32 = 10;
+        const NUM_IDX_PAGES: u32 = 8;
+
+        let mut planes = match SsdKvPlanes::new(NUM_LAYERS, HOT_SLOTS, NUM_IDX_PAGES) {
+            Ok(p) => p,
+            Err(e) if e.contains("no Metal device") || e.contains("unified memory") => {
+                eprintln!(
+                    "skipping ssd_kv_planes_enter_and_exit_layer_prefill_zero_extra_ram: {e}"
+                );
+                return;
+            }
+            Err(e) => panic!("unexpected SsdKvPlanes::new failure: {e}"),
+        };
+
+        let normal_bytes = planes.allocated_bytes();
+        assert!(!planes.is_in_layer_prefill());
+        assert_eq!(planes.active_kv_slots(), HOT_SLOTS);
+
+        // Write sentinel index page on layer 4; it must survive enter/exit untouched.
+        let idx_sentinel = [0x5Au8; SSD_KV_INDEX_PAGE_BYTES];
+        // SAFETY: Single-threaded test with exclusive ownership of `planes` and no GPU work.
+        unsafe {
+            planes.write_index_page(4, 3, &idx_sentinel).unwrap();
+        }
+
+        // Reject invalid geometries without disturbing normal buffers.
+        assert!(planes.enter_layer_prefill(0, 10).is_err());
+        assert!(planes.enter_layer_prefill(NUM_LAYERS + 1, 5).is_err());
+        assert!(planes.enter_layer_prefill(2, 0).is_err());
+        assert!(planes.enter_layer_prefill(3, 21).is_err()); // 3*21 = 63 > 6*10 = 60
+        assert!(!planes.is_in_layer_prefill());
+        assert_eq!(planes.allocated_bytes(), normal_bytes);
+
+        // Enter layer prefill with width=2, window_slots=28 (56 <= 60).
+        planes.enter_layer_prefill(2, 28).unwrap();
+        assert!(planes.is_in_layer_prefill());
+        assert_eq!(planes.prefill_window_width(), Some(2));
+        assert_eq!(planes.active_kv_slots(), 28);
+        assert!(
+            planes.allocated_bytes() <= normal_bytes,
+            "prefill window allocated_bytes ({}) must not exceed normal ({normal_bytes})",
+            planes.allocated_bytes()
+        );
+        // Re-entering while active must fail.
+        assert!(planes.enter_layer_prefill(2, 28).is_err());
+
+        // Verify layer routing `layer % width` and expanded slot bounds `0..28`.
+        let rec_a = [0x11u8; SSD_KV_RECORD_BYTES];
+        let rec_b = [0x22u8; SSD_KV_RECORD_BYTES];
+        // SAFETY: Single-threaded test with exclusive ownership of `planes` and no GPU work.
+        unsafe {
+            planes.write_kv_slot(0, 27, &rec_a).unwrap();
+            planes.write_kv_slot(1, 27, &rec_b).unwrap();
+            let mut out = [0u8; SSD_KV_RECORD_BYTES];
+            // Layer 2 aliases slot `2 % 2 = 0`; layer 3 aliases slot `3 % 2 = 1`.
+            planes.read_kv_slot(2, 27, &mut out).unwrap();
+            assert_eq!(out, rec_a);
+            planes.read_kv_slot(3, 27, &mut out).unwrap();
+            assert_eq!(out, rec_b);
+            assert!(planes.read_kv_slot(0, 28, &mut out).is_err());
+        }
+
+        // Verify MLX views have shape `[28, 2, 4, 256]` and `[28, 2, 4]`.
+        let [k_ptr, v_ptr, ks_ptr, vs_ptr, idx_ptr] = planes.layer_buffer_ptrs(2);
+        let [k0_ptr, _, _, _, _] = planes.layer_buffer_ptrs(0);
+        assert_eq!(
+            k_ptr, k0_ptr,
+            "layer 2 must share window buffer 0 with layer 0"
+        );
+        assert_array_meta(
+            planes.key_array_raw(2).unwrap(),
+            &[28, 2, 4, 256],
+            6,
+            28 * SSD_KV_K_SLOT_BYTES,
+            k_ptr,
+        );
+        assert_array_meta(
+            planes.value_array_raw(2).unwrap(),
+            &[28, 2, 4, 256],
+            6,
+            28 * SSD_KV_V_SLOT_BYTES,
+            v_ptr,
+        );
+        let (ks, vs) = planes.scale_arrays_raw(2).unwrap();
+        assert_array_meta(ks, &[28, 2, 4], 0, 28 * SSD_KV_SCALE_SLOT_BYTES, ks_ptr);
+        assert_array_meta(vs, &[28, 2, 4], 0, 28 * SSD_KV_SCALE_SLOT_BYTES, vs_ptr);
+        assert_array_meta(
+            planes.index_array_raw(2).unwrap(),
+            &[NUM_IDX_PAGES as i64, 8, 128],
+            3,
+            (NUM_IDX_PAGES as usize) * SSD_KV_INDEX_PAGE_BYTES,
+            idx_ptr,
+        );
+
+        // Exit layer prefill and confirm normal buffers + untouched index page.
+        planes.exit_layer_prefill().unwrap();
+        assert!(planes.has_all_normal_kv_planes());
+        assert!(!planes.is_in_layer_prefill());
+        assert_eq!(planes.prefill_window_width(), None);
+        assert_eq!(planes.active_kv_slots(), HOT_SLOTS);
+        assert_eq!(planes.allocated_bytes(), normal_bytes);
+        // Idempotent second exit.
+        planes.exit_layer_prefill().unwrap();
+
+        let mut idx_readback = [0u8; SSD_KV_INDEX_PAGE_BYTES];
+        // SAFETY: Single-threaded test with exclusive ownership of `planes` and no GPU work.
+        unsafe {
+            planes.read_index_page(4, 3, &mut idx_readback).unwrap();
+        }
+        assert_eq!(idx_readback, idx_sentinel);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ssd_kv_planes_exit_layer_prefill_atomic_rollback_and_recovery() {
+        const NUM_LAYERS: usize = 3;
+        const HOT_SLOTS: u32 = 8;
+        const NUM_IDX_PAGES: u32 = 4;
+
+        let mut planes = match SsdKvPlanes::new(NUM_LAYERS, HOT_SLOTS, NUM_IDX_PAGES) {
+            Ok(p) => p,
+            Err(e) if e.contains("no Metal device") || e.contains("unified memory") => {
+                eprintln!(
+                    "skipping ssd_kv_planes_exit_layer_prefill_atomic_rollback_and_recovery: {e}"
+                );
+                return;
+            }
+            Err(e) => panic!("unexpected SsdKvPlanes::new failure: {e}"),
+        };
+
+        let normal_bytes = planes.allocated_bytes();
+        assert!(planes.has_all_normal_kv_planes());
+
+        planes.enter_layer_prefill(1, 20).unwrap();
+        assert!(planes.is_in_layer_prefill());
+        assert!(!planes.has_all_normal_kv_planes());
+
+        // Inject an allocation failure on layer 1: layer 0's newly allocated
+        // buffers MUST be dropped cleanly and NOT installed into `self.layers`.
+        {
+            let _guard = scoped_fail_exit_layer_prefill_at_layer(Some(1));
+            let err = planes
+                .exit_layer_prefill()
+                .expect_err("layer 1 allocation failure must propagate");
+            assert!(err.contains("layer 1"), "unexpected error: {err}");
+        }
+
+        assert!(!planes.is_in_layer_prefill());
+        assert!(!planes.has_all_normal_kv_planes());
+        for layer in 0..NUM_LAYERS {
+            assert!(
+                planes.key_array_raw(layer).is_err(),
+                "layer {layer} must not be partially installed after failed exit_layer_prefill"
+            );
+        }
+        let expected_index_bytes =
+            (NUM_LAYERS * (NUM_IDX_PAGES as usize) * SSD_KV_INDEX_PAGE_BYTES) as u64;
+        assert!(
+            planes.allocated_bytes() < normal_bytes
+                && planes.allocated_bytes() >= expected_index_bytes,
+            "allocated_bytes ({}) after failed exit must reflect index buffers only (normal={normal_bytes})",
+            planes.allocated_bytes()
+        );
+
+        // Once pressure subsides, retrying `exit_layer_prefill()` restores all layers cleanly.
+        planes.exit_layer_prefill().unwrap();
+        assert!(planes.has_all_normal_kv_planes());
+        assert_eq!(planes.allocated_bytes(), normal_bytes);
+        for layer in 0..NUM_LAYERS {
+            let raw = planes.key_array_raw(layer).unwrap();
+            unsafe {
+                mlx_sys::mlx_array_delete(raw);
+            }
         }
     }
 }

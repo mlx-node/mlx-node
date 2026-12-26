@@ -5972,6 +5972,19 @@ unsafe extern "C" {
         out_scores: *mut *mut mlx_array,
     ) -> bool;
 
+    pub fn mlx_qwen4_paged_indexer_select_dual(
+        iq_rot: *mut mlx_array,
+        plane: *mut mlx_array,
+        block_tables: *mut mlx_array,
+        row_to_lane: *mut mlx_array,
+        nb_per_row: *mut mlx_array,
+        resident_bits: *mut mlx_array,
+        topk: i32,
+        max_blocks: i32,
+        out_resident: *mut *mut mlx_array,
+        out_all: *mut *mut mlx_array,
+    ) -> bool;
+
     pub fn mlx_qwen4_merge_sparse_tree_topk(
         sel_old: *mut mlx_array,
         scores_old: *mut mlx_array,

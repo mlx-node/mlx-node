@@ -211,7 +211,7 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
           "qwen4_gdn_verify_tree_deferred_split",
           "qwen4_gdn_verify_tree_deferred_lanes",
           "qwen4_gdn_verify_tree_deferred_lanes_split",
-          // paged_indexer.metal (10)
+          // paged_indexer.metal (11)
           "qwen4_paged_indexer_score_nax",
           "qwen4_paged_indexer_score_nax_m16",
           "qwen4_paged_indexer_score_nax_qres",
@@ -221,6 +221,7 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
           "qwen4_paged_indexer_select_radix11_scores",
           "qwen4_paged_indexer_select_radix11_part",
           "qwen4_paged_indexer_select_radix11_merge",
+          "qwen4_paged_indexer_select_radix11_resident",
           "qwen4_merge_sparse_tree_topk",
           // paged_qsa_attention.metal (30: 15 ungated + 15 gated)
           "qwen4_paged_qsa_attn_d128_bf16_h1",

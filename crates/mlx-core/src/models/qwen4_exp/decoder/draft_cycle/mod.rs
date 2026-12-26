@@ -1365,6 +1365,7 @@ pub struct DraftStepper<'a> {
 
 impl Drop for DraftStepper<'_> {
     fn drop(&mut self) {
+        self.decoder.abort_ssd_kv_prefetch();
         let mut aborted_metal_tree = false;
         match self.verified.take() {
             Some(Verified::TreeDeferred { ticket, .. }) => {
@@ -1396,6 +1397,7 @@ impl Drop for DraftStepper<'_> {
                     let _ = adapter.rollback_last_tokens(tokens.len() as u32);
                 }
                 self.decoder.restore_state(*pre);
+                self.decoder.clear_ssd_kv_prefetch_history();
             }
             _ => {}
         }
@@ -1874,10 +1876,14 @@ impl<'a> DraftStepper<'a> {
             adapter
                 .rollback_last_tokens((total_written - keep) as u32)
                 .map_err(Error::from_reason)?;
-        } else if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
-            ssd_kv.rollback_to_len(position + keep)?;
+        } else if self.decoder.ssd_kv.is_some() {
+            self.decoder.abort_ssd_kv_prefetch();
+            if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                ssd_kv.rollback_to_len(position + keep)?;
+            }
         }
         self.decoder.restore_state(state);
+        self.decoder.note_ssd_kv_accepted_rows(keep);
         clear_completed_media_positions(self.decoder);
         let fused = self.draft.fuse_context(&rows)?;
         self.context
@@ -1926,6 +1932,7 @@ impl<'a> DraftStepper<'a> {
                         token_len: usize,
                         pre_state: Option<Box<DecoderState>>|
          -> Result<()> {
+            decoder.abort_ssd_kv_prefetch();
             crate::array::synchronize();
             let _ = decoder.take_hidden_taps();
             if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
@@ -1938,6 +1945,7 @@ impl<'a> DraftStepper<'a> {
             if let Some(pre) = pre_state {
                 decoder.restore_state(*pre);
             }
+            decoder.clear_ssd_kv_prefetch_history();
             Ok(())
         };
         if accepted_nodes.is_empty() {
@@ -1986,8 +1994,22 @@ impl DsparkStepper for DraftStepper<'_> {
         let keep_device_sparse = self.device_sampled_rows()
             && self.decoder.config.vocab_size <= (1 << 24)
             && crate::engine::dspark_turn::sampled_rows_take(params);
-        let block =
-            self.propose_block_limited(anchor_id, params, rng, false, limit, keep_device_sparse)?;
+        self.decoder
+            .maybe_begin_ssd_kv_step_ahead_before_propose(want + 1)?;
+        let block = match self.propose_block_limited(
+            anchor_id,
+            params,
+            rng,
+            false,
+            limit,
+            keep_device_sparse,
+        ) {
+            Ok(block) => block,
+            Err(err) => {
+                self.decoder.abort_ssd_kv_prefetch();
+                return Err(err);
+            }
+        };
         Ok(block.proposal(want))
     }
 
@@ -2145,6 +2167,7 @@ impl DsparkStepper for DraftStepper<'_> {
     }
 
     fn finish(mut self) -> Result<()> {
+        self.decoder.abort_ssd_kv_prefetch();
         self.print_tree_stats();
         self.decoder.check_tree_commit_failed(self.seq)?;
         self.decoder
