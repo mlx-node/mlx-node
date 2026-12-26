@@ -52,31 +52,5 @@ export const WHATS_NEW = {
     remoteModel: 'Qwen4-35B-A3B',
     remoteAsk: 'Review this diff',
     remoteAnswer: 'The change moves the retry into one helper and keeps the old timeout.',
-    /** The chart that the model opens, and the answer that it reads from it. */
-    salesTitle: 'Sales by month',
-    salesAsk: 'Which month sold best?',
-    salesFolder: '~/Sales',
-    salesFile: 'sales.png',
-    salesBytes: 49_152,
-    salesChart: 'Orders by month',
-    salesMonths: [
-      { month: 'Jan', orders: 96 },
-      { month: 'Feb', orders: 112 },
-      { month: 'Mar', orders: 88 },
-      { month: 'Apr', orders: 131 },
-      { month: 'May', orders: 120 },
-      { month: 'Jun', orders: 184 },
-    ],
-    salesAnswer: 'June sold best, with 184 orders.',
-    /** The model of the iPhone's next conversation before the message on the computer. */
-    phoneModel: 'Gemma-4-12B',
-    /** The New screen of the iPhone app (apps/ios/Portato/Composer/NewConversationView.swift). */
-    phoneTitle: 'Ask anything',
-    phoneNote: 'Your own models answer on {host}.',
-    phonePrompt: 'Message',
-    sameModel: 'Same model',
-    nanoModel: 'nemochonk-nano-95b-a7b-preview',
-    nanoAsk: 'How many minutes are in a day?',
-    nanoAnswer: 'There are 1,440 minutes in a day: 24 hours of 60 minutes each.',
   },
 } as const;
