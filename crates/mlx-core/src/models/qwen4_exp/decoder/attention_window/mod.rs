@@ -1426,17 +1426,28 @@ impl Decoder {
         };
 
         let total_blocks = (base + t).div_ceil(ratio);
-        let has_cold = self
+        let in_layer_prefill = self
             .ssd_kv
             .as_ref()
-            .is_some_and(|pool| pool.has_cold_blocks(layer));
+            .is_some_and(super::super::ssd_kv::SsdKvPool::in_layer_prefill);
+        let has_cold = !in_layer_prefill
+            && self
+                .ssd_kv
+                .as_ref()
+                .is_some_and(|pool| pool.has_cold_blocks(layer));
         let gated = if !has_cold {
             let (attn_bt, kp, vp, ks, vs) = {
                 let ssd_kv = self
                     .ssd_kv
                     .as_mut()
                     .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
-                let attn_bt = ssd_kv.build_current_block_table(layer, total_blocks)?;
+                // In layer-grouped prefill, `write_bt` is already the linear
+                // `[1, total_blocks]` identity mapping `[0..total_blocks)`.
+                let attn_bt = if in_layer_prefill {
+                    write_bt
+                } else {
+                    ssd_kv.build_current_block_table(layer, total_blocks)?
+                };
                 let (kp, vp, ks, vs) = ssd_kv.kv_pool_arrays(layer)?;
                 (attn_bt, kp, vp, ks, vs)
             };
@@ -1457,14 +1468,16 @@ impl Decoder {
                 scale as f32,
             )?
             else {
-                if let Some(ssd_kv) = &mut self.ssd_kv {
+                if !in_layer_prefill && let Some(ssd_kv) = &mut self.ssd_kv {
                     ssd_kv.unpin_layer(layer);
                 }
                 return Ok(None);
             };
             if let Some(ssd_kv) = &mut self.ssd_kv {
                 ssd_kv.record_kv_reader(layer, &gated);
-                ssd_kv.unpin_layer(layer);
+                if !in_layer_prefill {
+                    ssd_kv.unpin_layer(layer);
+                }
             }
             gated
         } else {

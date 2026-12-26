@@ -584,6 +584,9 @@ impl Decoder {
         self.pre_reserve_flat_kv_for_prefill(tokens.len())?;
         let prev_capture = self.set_capture_chunk_hidden(ChunkHiddenCapture::Off);
         let result = (|| -> Result<MxArray> {
+            if let Some(logits) = self.try_prefill_ssd_kv_layer_grouped(tokens, true)? {
+                return Ok(logits);
+            }
             if let Some(limit) = self.group_limit(self.history.len(), tokens.len()) {
                 let (windows, tail) = self.group_windows(tokens);
                 let groups: Vec<_> = windows.chunks(limit.per_group()).collect();
@@ -1103,6 +1106,9 @@ impl Decoder {
         project_logits: bool,
         keep_hidden_views: bool,
     ) -> Result<MxArray> {
+        if self.verification.is_none() {
+            self.clear_ssd_kv_prefetch_history();
+        }
         if let [[token]] = windows
             && self.verification.is_none()
         {
@@ -1299,124 +1305,141 @@ impl Decoder {
             .unwrap_or(0)
             .min(layers.saturating_sub(1));
         let mut pending_ple: Option<ple::PendingPleBatch> = None;
-        for i in 0..layers {
-            self.check_cancelled()?;
-            if can_async_ple
-                && self.ple_meta_for(i + 1).is_some()
-                && let Some(batch) = self.take_or_begin_async_ple_prefill(&[i + 1], tokens)?
-            {
-                match pending_ple.as_mut() {
-                    Some(existing) => existing.extend(batch),
-                    None => pending_ple = Some(batch),
-                }
-            }
-            let mut cache = std::mem::take(&mut self.caches[i]);
-            if carry {
-                let pass = GroupPass {
-                    base,
-                    async_window,
-                    submit_span,
-                    defer_final,
-                    metal_paced: false,
-                };
-                self.group_layer(
-                    i,
-                    &mut cache,
-                    windows,
-                    &mut streams,
-                    &mut prefill_normed,
-                    pass,
-                    pending_ple.as_mut(),
-                )?;
-                if pending_ple
-                    .as_ref()
-                    .is_some_and(ple::PendingPleBatch::is_empty)
+        if self.verification.is_some() {
+            self.begin_ssd_kv_prefetch_pass(base, tokens.len())?;
+        }
+        let layer_loop_res: Result<()> = (|| {
+            for i in 0..layers {
+                self.check_cancelled()?;
+                if can_async_ple
+                    && self.ple_meta_for(i + 1).is_some()
+                    && let Some(batch) = self.take_or_begin_async_ple_prefill(&[i + 1], tokens)?
                 {
-                    pending_ple = None;
+                    match pending_ple.as_mut() {
+                        Some(existing) => existing.extend(batch),
+                        None => pending_ple = Some(batch),
+                    }
                 }
-                #[cfg(any(test, feature = "test-hooks"))]
-                if let Some(passes) = &mut self.pass_outputs {
-                    passes.push((i, streams.clone()));
-                }
-                self.tap_layer(i, &streams)?;
-            } else {
-                let input = window
-                    .take()
-                    .ok_or_else(|| Error::from_reason("Qwen4 verification lost its window"))?;
-                let (stream, next_normed, saved) =
-                    self.verify_layer(&input, tokens, i, &mut cache, verify_normed.as_ref())?;
-                let should_submit = if deferred_verify {
-                    // Submit Layer 0 right away so GPU overlaps with Layer 1 PLE
-                    // reads, Layer 3 to keep GPU saturated while Layers 4..11
-                    // build, then every 12 layers (5 async batches vs 48).
-                    i == 0 || i == 3 || ((i + 1).is_multiple_of(12) && i + 1 < layers)
-                } else if self.weights.direct_identity_ready(layers)
-                    && crate::engine::persistence::compiled_forward_backend_available()
-                {
-                    // On Metal direct verify: submit right after Layer 0 so GPU
-                    // overlaps with Layer 1 PLE + L1..L3, then after Layer 3 so
-                    // L1..L3 hide L4..L23 build, then once at the midpoint
-                    // (Layer 23) before the end-of-step merged barrier.
-                    matches!(i, 0 | 3 | 23)
+                let mut cache = std::mem::take(&mut self.caches[i]);
+                if carry {
+                    let pass = GroupPass {
+                        base,
+                        async_window,
+                        submit_span,
+                        defer_final,
+                        metal_paced: false,
+                    };
+                    self.group_layer(
+                        i,
+                        &mut cache,
+                        windows,
+                        &mut streams,
+                        &mut prefill_normed,
+                        pass,
+                        pending_ple.as_mut(),
+                    )?;
+                    if pending_ple
+                        .as_ref()
+                        .is_some_and(ple::PendingPleBatch::is_empty)
+                    {
+                        pending_ple = None;
+                    }
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    if let Some(passes) = &mut self.pass_outputs {
+                        passes.push((i, streams.clone()));
+                    }
+                    self.tap_layer(i, &streams)?;
                 } else {
-                    true
-                };
-                if should_submit {
-                    if let Some(ref normed) = next_normed {
-                        self.submit(&[&stream, normed], "qwen4::decoder::verify")?;
+                    self.finish_ssd_kv_prefetch_for_layer(i)?;
+                    let input = window
+                        .take()
+                        .ok_or_else(|| Error::from_reason("Qwen4 verification lost its window"))?;
+                    let (stream, next_normed, saved) =
+                        self.verify_layer(&input, tokens, i, &mut cache, verify_normed.as_ref())?;
+                    self.clear_ssd_kv_layer_ready();
+                    let should_submit = if self.ssd_kv_prefetch_pre_wait_submit_due(i) {
+                        true
+                    } else if deferred_verify {
+                        // Submit Layer 0 right away so GPU overlaps with Layer 1 PLE
+                        // reads, Layer 3 to keep GPU saturated while Layers 4..11
+                        // build, then every 12 layers (5 async batches vs 48).
+                        i == 0 || i == 3 || ((i + 1).is_multiple_of(12) && i + 1 < layers)
+                    } else if self.weights.direct_identity_ready(layers)
+                        && crate::engine::persistence::compiled_forward_backend_available()
+                    {
+                        // On Metal direct verify: submit right after Layer 0 so GPU
+                        // overlaps with Layer 1 PLE + L1..L3, then after Layer 3 so
+                        // L1..L3 hide L4..L23 build, then once at the midpoint
+                        // (Layer 23) before the end-of-step merged barrier.
+                        matches!(i, 0 | 3 | 23)
                     } else {
-                        self.submit(&[&stream], "qwen4::decoder::verify")?;
+                        true
+                    };
+                    if should_submit {
+                        if let Some(ref normed) = next_normed {
+                            self.submit(&[&stream, normed], "qwen4::decoder::verify")?;
+                        } else {
+                            self.submit(&[&stream], "qwen4::decoder::verify")?;
+                        }
                     }
-                }
-                #[cfg(any(test, feature = "test-hooks"))]
-                if let Some(passes) = &mut self.pass_outputs {
-                    passes.push((i, vec![stream.clone()]));
-                }
-                self.tap_layer(i, std::slice::from_ref(&stream))?;
-                window = Some(stream);
-                verify_normed = next_normed;
-                if let Some(row_caches) = &mut self.cuda_verify_row_caches {
-                    for (caches_j, saved_j) in row_caches.iter_mut().zip(saved) {
-                        caches_j[i] = saved_j;
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    if let Some(passes) = &mut self.pass_outputs {
+                        passes.push((i, vec![stream.clone()]));
                     }
-                } else if let Some(states) = &mut self.verification {
-                    for (state, saved_j) in states.iter_mut().zip(saved) {
-                        state.caches[i] = saved_j;
-                    }
-                }
-            }
-            self.history.truncate(base);
-            if group {
-                self.paged_chunk_start = base;
-            }
-            self.caches[i] = cache;
-            if !group && !next.is_empty() && i == prefetch_next_after {
-                let mut ple_armed = false;
-                if can_async_ple {
-                    match self.arm_next_chunk_ple(tokens, next) {
-                        Ok(armed) => ple_armed = armed,
-                        Err(err) => {
-                            tracing::warn!(
-                                "Qwen4 speculative next-chunk PLE prefetch failed ({err}); continuing without prefetch"
-                            );
+                    self.tap_layer(i, std::slice::from_ref(&stream))?;
+                    window = Some(stream);
+                    verify_normed = next_normed;
+                    if let Some(row_caches) = &mut self.cuda_verify_row_caches {
+                        for (caches_j, saved_j) in row_caches.iter_mut().zip(saved) {
+                            caches_j[i] = saved_j;
+                        }
+                    } else if let Some(states) = &mut self.verification {
+                        for (state, saved_j) in states.iter_mut().zip(saved) {
+                            state.caches[i] = saved_j;
                         }
                     }
                 }
-                if ple_armed {
-                    if embeddings.is_none() {
-                        self.prefetch_token_embd_rows(next)?;
+                self.history.truncate(base);
+                if group {
+                    self.paged_chunk_start = base;
+                }
+                self.caches[i] = cache;
+                if !group && !next.is_empty() && i == prefetch_next_after {
+                    let mut ple_armed = false;
+                    if can_async_ple {
+                        match self.arm_next_chunk_ple(tokens, next) {
+                            Ok(armed) => ple_armed = armed,
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Qwen4 speculative next-chunk PLE prefetch failed ({err}); continuing without prefetch"
+                                );
+                            }
+                        }
                     }
-                } else {
-                    self.prefetch_next_window_rows(tokens, next, embeddings.is_none())?;
+                    if ple_armed {
+                        if embeddings.is_none() {
+                            self.prefetch_token_embd_rows(next)?;
+                        }
+                    } else {
+                        self.prefetch_next_window_rows(tokens, next, embeddings.is_none())?;
+                    }
+                }
+                if group {
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    if let Some(mut hook) = self.after_sweep.take() {
+                        hook(self, i);
+                        self.after_sweep = Some(hook);
+                    }
                 }
             }
-            if group {
-                #[cfg(any(test, feature = "test-hooks"))]
-                if let Some(mut hook) = self.after_sweep.take() {
-                    hook(self, i);
-                    self.after_sweep = Some(hook);
-                }
-            }
+            Ok(())
+        })();
+        if let Err(err) = layer_loop_res {
+            self.abort_ssd_kv_prefetch();
+            return Err(err);
+        }
+        if self.verification.is_some() {
+            self.finish_ssd_kv_prefetch_pass(false)?;
         }
         self.finish_taps(base)?;
         let last_tokens = windows[windows.len() - 1];
@@ -1623,6 +1646,7 @@ impl Decoder {
                 "Qwen4 resumable prefill pass cannot run during verification",
             ));
         }
+        self.clear_ssd_kv_prefetch_history();
         let prefill_ckpt = self.prefill_ckpt.take();
         if tokens.len() <= 1 {
             return self
@@ -2493,5 +2517,1094 @@ impl Decoder {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn prefill_decision_for_test(&mut self, tokens: &[u32]) -> Result<MxArray> {
         self.prefill_decision(tokens, None)
+    }
+
+    /// Whether zero-extra-RAM layer-grouped SSD KV prefill is enabled and
+    /// applicable for `tokens` on this decoder.
+    pub(in super::super) fn can_use_ssd_kv_layer_prefill(&self, tokens: &[u32]) -> bool {
+        if std::env::var("MLX_QWEN4_SSD_KV_LAYER_PREFILL")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            == Some("0")
+        {
+            return false;
+        }
+        let Some(ssd_kv) = &self.ssd_kv else {
+            return false;
+        };
+        if !self.history.is_empty()
+            || !ssd_kv.request_tokens().is_empty()
+            || self.has_media_rope()
+            || !self.media_digests.is_empty()
+            || self.verification.is_some()
+            || self.in_mtp()
+            || self.prefill_ckpt.is_some()
+            || self.capture_chunk_hidden != ChunkHiddenCapture::Off
+            || !self.config.activation_bf16
+            || !self.weights.embedding_is_bf16()
+            || super::super::cuda_qwen4_fast_enabled()
+            || !crate::engine::persistence::compiled_forward_backend_available()
+        {
+            return false;
+        }
+        let page = super::super::ssd_kv::SSD_KV_PAGE_TOKENS;
+        let hot_tokens = (ssd_kv.hot_slots() as usize).saturating_mul(page);
+        if tokens.len() <= hot_tokens
+            || tokens.len() > self.context_window
+            || tokens.len() > ssd_kv.max_tokens() as usize
+        {
+            return false;
+        }
+        let num_qsa = ssd_kv.num_layers();
+        if num_qsa == 0
+            || (0..self.config.num_hidden_layers)
+                .filter(|&i| !self.config.linear(i))
+                .count()
+                != num_qsa
+        {
+            return false;
+        }
+        let prompt_blocks = tokens.len().div_ceil(page);
+        let total_slots = (num_qsa as u64).saturating_mul(u64::from(ssd_kv.hot_slots()));
+        prompt_blocks > 0 && (prompt_blocks as u64) <= total_slots
+    }
+
+    /// Zero-extra-RAM layer-grouped SSD KV prefill (MFlashKV §5 adapted for
+    /// Apple Silicon unified memory).
+    ///
+    /// Returns `Ok(None)` without mutating decoder or `SsdKvPool` state when
+    /// preconditions are not met or the swap volume lacks space for the
+    /// temporary boundary file, allowing callers to fall back to standard
+    /// chunk-first prefill.
+    pub(in super::super) fn try_prefill_ssd_kv_layer_grouped(
+        &mut self,
+        tokens: &[u32],
+        project_final: bool,
+    ) -> Result<Option<MxArray>> {
+        if !self.can_use_ssd_kv_layer_prefill(tokens) {
+            return Ok(None);
+        }
+        self.clear_ssd_kv_prefetch_history();
+        if tokens.iter().any(|&t| t as usize >= self.config.vocab_size) {
+            return Err(Error::from_reason(
+                "Qwen4 SSD KV layer prefill token id exceeds vocab_size",
+            ));
+        }
+        if cfg!(target_os = "macos") {
+            self.weights.check_forward_headroom()?;
+        }
+        self.check_cancelled()?;
+        self.settle_cuda_pending_gdn()?;
+        self.settle_metal_pending_gdn()?;
+
+        let layers = self.config.num_hidden_layers;
+        let page = super::super::ssd_kv::SSD_KV_PAGE_TOKENS;
+        let prompt_blocks = tokens.len().div_ceil(page);
+        let qsa_transformer_layers: Vec<usize> =
+            (0..layers).filter(|&i| !self.config.linear(i)).collect();
+        let num_qsa = qsa_transformer_layers.len();
+        let (hot_slots, total_slots) = {
+            let ssd_kv = self
+                .ssd_kv
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+            let hs = ssd_kv.hot_slots();
+            (hs, (num_qsa as u64).saturating_mul(u64::from(hs)))
+        };
+        let planned_width = (total_slots / (prompt_blocks as u64)).min(num_qsa as u64) as usize;
+        if planned_width == 0 {
+            return Ok(None);
+        }
+
+        // Partition transformer layers into QSA-aligned groups of at most `planned_width` QSA layers.
+        let mut groups: Vec<(usize, usize, usize, usize)> = Vec::new();
+        let mut layer_start = 0usize;
+        let mut qsa_start = 0usize;
+        while qsa_start < num_qsa {
+            let qsa_end = (qsa_start + planned_width).min(num_qsa);
+            let layer_end = if qsa_end == num_qsa {
+                layers
+            } else {
+                qsa_transformer_layers[qsa_end - 1] + 1
+            };
+            groups.push((layer_start, layer_end, qsa_start, qsa_end));
+            layer_start = layer_end;
+            qsa_start = qsa_end;
+        }
+        let num_groups = groups.len();
+
+        // Compute fixed chunk boundaries shared across every group.
+        // Unlike chunk-first SSD KV prefill, `prefill_window` holds all
+        // `prompt_blocks`, so `chunk_size` does not need to clamp to `hot_slots * 4`.
+        let mut chunk_size = self.prefill_slice_size().clamp(1, 4096);
+        let budget = match (self.host_prefill_scratch, self.planned_scratch) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        if let Some(budget) = budget {
+            chunk_size = chunk_size.min(super::super::memory::prefill_window_within_mode(
+                &self.config,
+                chunk_size,
+                budget,
+                tokens.len(),
+                true,
+            ));
+        }
+        if chunk_size >= page {
+            chunk_size &= !(page - 1);
+        }
+        let mut chunks: Vec<(usize, usize)> = Vec::with_capacity(tokens.len().div_ceil(chunk_size));
+        let mut pos = 0usize;
+        while pos < tokens.len() {
+            let end = (pos + chunk_size).min(tokens.len());
+            chunks.push((pos, end));
+            pos = end;
+        }
+        // Avoid a trailing 1-token chunk (which disables DirectIdentity) while
+        // keeping every non-final boundary 4-token aligned.
+        if chunks.len() >= 2 {
+            let last_idx = chunks.len() - 1;
+            let last_len = chunks[last_idx].1 - chunks[last_idx].0;
+            let prev_len = chunks[last_idx - 1].1 - chunks[last_idx - 1].0;
+            if last_len == 1 && prev_len >= 2 * page {
+                chunks[last_idx - 1].1 -= page;
+                chunks[last_idx].0 -= page;
+            }
+        }
+
+        // Open the unlinked `F_NOCACHE` boundary file BEFORE mutating `SsdKvPool`
+        // so low disk space falls back cleanly without disturbing Metal planes.
+        let cols = self.config.hc_count * self.config.hidden_size;
+        let extra_required_bytes = self
+            .ssd_kv
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?
+            .required_swap_bytes();
+        let mut boundary = if num_groups > 1 {
+            let chunk_lens: Vec<usize> = chunks.iter().map(|&(s, e)| e - s).collect();
+            match layer_boundary::LayerBoundaryFile::create(
+                &chunk_lens,
+                cols,
+                extra_required_bytes,
+            )? {
+                Some(file) => Some(file),
+                None => {
+                    tracing::warn!(
+                        "Qwen4Exp ssd_kv_layer_prefill: insufficient disk space for boundary hidden states + SSD KV swap; falling back to chunked prefill"
+                    );
+                    return Ok(None);
+                }
+            }
+        } else {
+            None
+        };
+
+        let entered_width = self
+            .ssd_kv
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?
+            .enter_layer_prefill(tokens.len())?;
+        let Some(width) = entered_width else {
+            return Ok(None);
+        };
+        if width != planned_width {
+            if let Some(ssd_kv) = &mut self.ssd_kv
+                && let Err(abort_err) = ssd_kv.abort_layer_prefill()
+            {
+                tracing::warn!(
+                    "Qwen4Exp ssd_kv_layer_prefill: abort_layer_prefill failed on width mismatch: {abort_err}"
+                );
+            }
+            return Ok(None);
+        }
+
+        if let Err(err) = self
+            .ssd_kv
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?
+            .record_tokens(tokens)
+        {
+            if let Some(ssd_kv) = &mut self.ssd_kv
+                && let Err(abort_err) = ssd_kv.abort_layer_prefill()
+            {
+                tracing::warn!(
+                    "Qwen4Exp ssd_kv_layer_prefill: abort_layer_prefill failed after record_tokens error: {abort_err}"
+                );
+            }
+            return Err(err);
+        }
+
+        let direct_identity = !super::super::cuda_qwen4_fast_enabled()
+            && self.weights.direct_identity_ready(layers)
+            && !self.weights.direct_fill_pending()
+            && self.gguf()
+            && self.weights.embedding_is_bf16()
+            && self.verification.is_none()
+            && self.device_routes.is_off()
+            && super::device_routes::prefill_device_routes_eligible(
+                &self.config,
+                super::batch::prefill_moe_fused_enabled(),
+                super::super::weights::residency::metal_nax_active(),
+                true,
+            )
+            && crate::engine::persistence::compiled_forward_backend_available()
+            && super::super::tf32_enabled()
+            && self.weights.prefill_device_slots_ready(layers);
+        if direct_identity && let Err(err) = self.weights.complete_device_readers() {
+            if let Some(ssd_kv) = &mut self.ssd_kv
+                && let Err(abort_err) = ssd_kv.abort_layer_prefill()
+            {
+                tracing::warn!(
+                    "Qwen4Exp ssd_kv_layer_prefill: abort_layer_prefill failed after complete_device_readers error: {abort_err}"
+                );
+            }
+            self.reset();
+            return Err(err);
+        }
+
+        tracing::info!(
+            "Qwen4Exp ssd_kv_layer_prefill: tokens={} blocks={} hot_slots={} groups={} width={} chunk_size={} chunks={} direct_identity={}",
+            tokens.len(),
+            prompt_blocks,
+            hot_slots,
+            num_groups,
+            width,
+            chunk_size,
+            chunks.len(),
+            direct_identity,
+        );
+
+        let started = std::time::Instant::now();
+        let hc = self.config.hc_count as i32;
+        let hidden_size = self.config.hidden_size as i64;
+        let submit_span = self.decode_submit_span();
+        let can_async_ple = !self.in_mtp()
+            && ((self.gguf() && self.weights.can_direct_inline(ple::GGUF_PLE_KEY))
+                || (!self.gguf() && self.can_async_safe_ple()));
+        let carry_next_norm =
+            self.gguf() && crate::engine::persistence::compiled_forward_backend_available();
+        let embedding_key = self.embed_key();
+
+        // Preserve per-chunk `HiddenTaps` state across layer groups so DFlash2
+        // captures exact taps for the draft sliding-window tail chunks.
+        let mut chunk_taps: Vec<Option<(Vec<Option<MxArray>>, bool)>> =
+            if self.hidden_taps.is_some() {
+                let mut v = Vec::with_capacity(chunks.len());
+                for &(c_start, c_end) in &chunks {
+                    self.begin_taps_for_range(c_start, c_end);
+                    v.push(self.pause_taps());
+                }
+                v
+            } else {
+                vec![None; chunks.len()]
+            };
+
+        let result = self.count_prefill(|decoder| -> Result<MxArray> {
+            let cancel_flag = decoder.cancelled.clone();
+            let mut final_logits: Option<MxArray> = None;
+
+            for (g_idx, &(layer_start, layer_end, qsa_start, qsa_end)) in groups.iter().enumerate()
+            {
+                let is_first_group = g_idx == 0;
+                let is_last_group = g_idx + 1 == num_groups;
+                let group_has_ple = (layer_start..layer_end)
+                    .any(|i| decoder.config.ple_layer_ids.contains(&(i + 1)));
+                let group_last_ple_prev = decoder
+                    .config
+                    .ple_layer_ids
+                    .iter()
+                    .filter_map(|&l| l.checked_sub(1))
+                    .filter(|&i| i >= layer_start && i < layer_end)
+                    .max();
+
+                decoder.history.clear();
+                decoder.next_chunk_ple = None;
+                let mut prev_final_eval: Option<Vec<MxArray>> = None;
+
+                for (c_idx, &(c_start, c_end)) in chunks.iter().enumerate() {
+                    decoder.check_cancelled()?;
+                    let chunk_tokens = &tokens[c_start..c_end];
+                    let next_chunk_tokens = chunks
+                        .get(c_idx + 1)
+                        .map_or(&[][..], |&(ns, ne)| &tokens[ns..ne]);
+                    let chunk_len = chunk_tokens.len();
+
+                    decoder.paged_chunk_start = c_start;
+                    decoder.rotary_tables.get_mut().clear();
+                    *decoder.rotary_cos_sin_cache.borrow_mut() = None;
+                    *decoder.sparse_qsa_meta_cache.borrow_mut() = None;
+
+                    let mut stream = if is_first_group {
+                        let token_rows: Vec<usize> =
+                            chunk_tokens.iter().map(|&t| t as usize).collect();
+                        if !can_async_ple {
+                            decoder.prefetch_current_window_rows(chunk_tokens, true)?;
+                        } else {
+                            decoder
+                                .weights
+                                .prefetch_table_rows(&embedding_key, &token_rows)?;
+                        }
+                        let emb = if chunk_len > 1 {
+                            decoder
+                                .weights
+                                .lookup_rows(&embedding_key, &token_rows)?
+                                .reshape(&[1, chunk_len as i64, hidden_size])?
+                        } else {
+                            decoder.embed_token(chunk_tokens[0])?
+                        };
+                        MxArray::tile(&emb, &[1, 1, hc])?
+                    } else {
+                        if group_has_ple && !can_async_ple {
+                            decoder.prefetch_current_window_rows(chunk_tokens, false)?;
+                        }
+                        boundary
+                            .as_mut()
+                            .ok_or_else(|| {
+                                Error::from_reason(
+                                    "Qwen4 SSD KV layer prefill missing boundary file",
+                                )
+                            })?
+                            .read_chunk(c_idx)?
+                    };
+
+                    decoder.resume_taps(chunk_taps[c_idx].take());
+
+                    let use_direct = direct_identity && chunk_len >= 2;
+                    if use_direct {
+                        decoder.device_routes = DeviceRouteMode::DirectIdentity;
+                    }
+                    let pass = GroupPass {
+                        base: c_start,
+                        async_window: (use_direct || chunk_len > 8)
+                            && decoder.async_device_prefill(),
+                        submit_span,
+                        defer_final: true,
+                        metal_paced: false,
+                    };
+
+                    let mut carried_norm: Option<hyper::CarriedHc> = None;
+                    let mut pending_ple: Option<ple::PendingPleBatch> = None;
+                    let layer_loop_res = (|| -> Result<()> {
+                        for i in layer_start..layer_end {
+                            decoder.check_cancelled()?;
+                            if can_async_ple
+                                && decoder.ple_meta_for(i + 1).is_some()
+                                && let Some(batch) = decoder
+                                    .take_or_begin_async_ple_prefill(&[i + 1], chunk_tokens)?
+                            {
+                                match pending_ple.as_mut() {
+                                    Some(existing) => existing.extend(batch),
+                                    None => pending_ple = Some(batch),
+                                }
+                            }
+                            let mut cache = std::mem::take(&mut decoder.caches[i]);
+                            let carried_in = if carry_next_norm {
+                                carried_norm.take()
+                            } else {
+                                None
+                            };
+                            let (after_attn, carried_mlp, mixed_tap) = decoder
+                                .attention_matrix_for_mlp_with_norm(
+                                    &stream,
+                                    chunk_tokens,
+                                    i,
+                                    &mut cache,
+                                    true,
+                                    carried_in,
+                                    pending_ple.as_mut(),
+                                )?;
+                            if let Some(mixed) = mixed_tap {
+                                decoder.tap_layer_mix(i, &mixed)?;
+                            }
+                            let ple_ready = match pending_ple.as_ref() {
+                                Some(batch) if batch.has_layer(i + 1) => {
+                                    !batch.has_unfinished_for_layer(i + 1)
+                                }
+                                _ => decoder.weights.pinned_ple_bytes() > 0,
+                            };
+                            let fuse_next = carry_next_norm && (i + 1 < layer_end);
+                            let (next_stream, next_norm) = decoder.mlp_matrix_for_attention_next(
+                                &after_attn,
+                                i,
+                                carried_mlp,
+                                fuse_next,
+                                false,
+                                ple_ready,
+                            )?;
+                            stream = next_stream;
+                            if fuse_next {
+                                carried_norm = next_norm;
+                            }
+                            decoder.write_window_kv(i, &mut cache, chunk_len, c_start, pass)?;
+                            if pending_ple
+                                .as_ref()
+                                .is_some_and(ple::PendingPleBatch::is_empty)
+                            {
+                                pending_ple = None;
+                            }
+                            decoder.tap_layer(i, std::slice::from_ref(&stream))?;
+                            decoder.caches[i] = cache;
+
+                            if group_last_ple_prev == Some(i) && !next_chunk_tokens.is_empty() {
+                                let mut ple_armed = false;
+                                if can_async_ple {
+                                    match decoder.arm_next_chunk_ple(chunk_tokens, next_chunk_tokens)
+                                    {
+                                        Ok(armed) => ple_armed = armed,
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                "Qwen4 layer prefill next-chunk PLE prefetch failed ({err}); continuing"
+                                            );
+                                        }
+                                    }
+                                }
+                                if ple_armed {
+                                    if is_first_group {
+                                        decoder.prefetch_token_embd_rows(next_chunk_tokens)?;
+                                    }
+                                } else {
+                                    decoder.prefetch_next_window_rows(
+                                        chunk_tokens,
+                                        next_chunk_tokens,
+                                        is_first_group,
+                                    )?;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })();
+                    decoder.device_routes = DeviceRouteMode::Off;
+                    layer_loop_res?;
+
+                    let ssd_writes = decoder
+                        .ssd_kv
+                        .as_ref()
+                        .map(super::super::ssd_kv::SsdKvPool::pending_gpu_write_arrays)
+                        .unwrap_or_default();
+
+                    if !is_last_group {
+                        let paused_taps = decoder.pause_taps();
+                        let mut eval_refs: Vec<&MxArray> = Vec::new();
+                        eval_refs.push(&stream);
+                        for c in &decoder.caches[layer_start..layer_end] {
+                            eval_refs.extend(c.arrays());
+                        }
+                        eval_refs.extend(ssd_writes.iter());
+                        if let Some((ref running, skipped)) = paused_taps
+                            && !skipped
+                        {
+                            for arr in running.iter().flatten() {
+                                if !arr.is_available() {
+                                    eval_refs.push(arr);
+                                }
+                            }
+                        }
+                        MxArray::eval_arrays_with_context(
+                            &eval_refs,
+                            "qwen4::ssd_kv::layer_prefill_chunk",
+                        )?;
+                        if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                            ssd_kv.mark_pending_gpu_writes_submitted();
+                        }
+                        boundary
+                            .as_mut()
+                            .ok_or_else(|| {
+                                Error::from_reason(
+                                    "Qwen4 SSD KV layer prefill missing boundary file",
+                                )
+                            })?
+                            .write_chunk(c_idx, &stream)?;
+                        chunk_taps[c_idx] = paused_taps;
+                    } else {
+                        decoder.finish_taps(c_start)?;
+                        let is_final_chunk = c_idx + 1 == chunks.len();
+                        if !is_final_chunk {
+                            let mut curr_eval: Vec<MxArray> = Vec::new();
+                            for c in &decoder.caches[layer_start..layer_end] {
+                                curr_eval.extend(c.arrays().cloned());
+                            }
+                            curr_eval.extend(ssd_writes);
+                            if let Some(taps) = &decoder.hidden_taps {
+                                for arr in taps.last_pass_arrays() {
+                                    if !arr.is_available() {
+                                        curr_eval.push(arr.clone());
+                                    }
+                                }
+                            }
+                            if !curr_eval.is_empty() {
+                                let refs: Vec<&MxArray> = curr_eval.iter().collect();
+                                MxArray::async_eval_arrays_with_context(
+                                    &refs,
+                                    "qwen4::ssd_kv::layer_prefill_final_chunk",
+                                )?;
+                            }
+                            if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                ssd_kv.mark_pending_gpu_writes_submitted();
+                            }
+                            if let Some(prev) = prev_final_eval.replace(curr_eval)
+                                && !prev.is_empty()
+                            {
+                                let prev_refs: Vec<&MxArray> = prev.iter().collect();
+                                MxArray::eval_arrays_with_context(
+                                    &prev_refs,
+                                    "qwen4::ssd_kv::layer_prefill_prev_chunk",
+                                )?;
+                            }
+                        } else {
+                            let n = chunk_len as i64;
+                            let last_hidden = stream.slice_axis(1, n - 1, n)?;
+                            let (mixed, _) = decoder.hyper_rows_output(&last_hidden, None)?;
+                            let out = if project_final {
+                                decoder.lm_head_linear(&mixed)?
+                            } else {
+                                mixed
+                            };
+                            let mut completed: Vec<&MxArray> = vec![&out];
+                            if let Some(ref prev) = prev_final_eval {
+                                completed.extend(prev.iter());
+                            }
+                            for c in &decoder.caches[layer_start..layer_end] {
+                                completed.extend(c.arrays());
+                            }
+                            completed.extend(ssd_writes.iter());
+                            if let Some(taps) = &decoder.hidden_taps {
+                                completed.extend(taps.last_pass_arrays().iter());
+                            }
+                            MxArray::eval_arrays_with_context(
+                                &completed,
+                                "qwen4::ssd_kv::layer_prefill_logits",
+                            )?;
+                            if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                ssd_kv.mark_pending_gpu_writes_submitted();
+                            }
+                            final_logits = Some(out);
+                        }
+                    }
+
+                    decoder.history.extend_from_slice(chunk_tokens);
+                }
+
+                decoder.next_chunk_ple = None;
+                decoder.check_cancelled()?;
+                decoder
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?
+                    .flush_layer_prefill_group(
+                        qsa_start,
+                        qsa_end,
+                        prompt_blocks,
+                        cancel_flag.as_deref(),
+                    )?;
+
+                if is_last_group {
+                    decoder.check_cancelled()?;
+                    // Release boundary disk space before warming normal hot slots.
+                    boundary = None;
+                    decoder
+                        .ssd_kv
+                        .as_mut()
+                        .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?
+                        .exit_layer_prefill_and_warm(prompt_blocks, cancel_flag.as_deref())?;
+                }
+            }
+
+            decoder.check_cancelled()?;
+            final_logits.ok_or_else(|| {
+                Error::from_reason("Qwen4 SSD KV layer prefill produced no final logits")
+            })
+        });
+
+        self.device_routes = DeviceRouteMode::Off;
+        self.rotary_tables.get_mut().clear();
+        *self.rotary_cos_sin_cache.borrow_mut() = None;
+        *self.sparse_qsa_meta_cache.borrow_mut() = None;
+        self.next_chunk_ple = None;
+        drop(boundary);
+
+        match result {
+            Ok(logits) => {
+                self.observe_pass(tokens.len(), started.elapsed());
+                tracing::info!(
+                    "Qwen4Exp ssd_kv_layer_prefill: finished {} tokens in {:.2}s",
+                    tokens.len(),
+                    started.elapsed().as_secs_f64(),
+                );
+                Ok(Some(logits))
+            }
+            Err(err) => {
+                self.clear_prefill_ckpt();
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    if let Err(abort_err) = ssd_kv.abort_layer_prefill() {
+                        tracing::warn!(
+                            "Qwen4Exp ssd_kv_layer_prefill: abort_layer_prefill failed during cleanup: {abort_err}"
+                        );
+                    }
+                } else {
+                    super::super::paged::synchronize_gpu_streams();
+                }
+                self.reset();
+                Err(err)
+            }
+        }
+    }
+
+    /// Run zero-extra-RAM layer-grouped SSD KV prefill directly (returning an
+    /// error if the decoder is not eligible).
+    pub fn prefill_ssd_kv_layer_grouped(
+        &mut self,
+        tokens: &[u32],
+        project_final: bool,
+    ) -> Result<MxArray> {
+        let prev_capture = self.set_capture_chunk_hidden(ChunkHiddenCapture::Off);
+        let result = self.try_prefill_ssd_kv_layer_grouped(tokens, project_final);
+        self.set_capture_chunk_hidden(prev_capture);
+        result?.ok_or_else(|| {
+            Error::from_reason(
+                "Qwen4 SSD KV layer-grouped prefill is not eligible for this decoder/prompt",
+            )
+        })
+    }
+}
+
+mod layer_boundary {
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    #[cfg(not(unix))]
+    use std::path::PathBuf;
+
+    use napi::{Error, Result};
+    use uuid::Uuid;
+
+    use crate::array::{DType, MxArray};
+
+    /// 16 KiB direct I/O alignment for `F_NOCACHE` on Apple Silicon.
+    const IO_ALIGN: usize = 16 * 1024;
+    /// Maximum host bounce buffer (`16 MiB`), guaranteeing O(1) host RAM.
+    const MAX_BOUNCE_BYTES: usize = 16 * 1024 * 1024;
+
+    const fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+        while b != 0 {
+            let t = a % b;
+            a = b;
+            b = t;
+        }
+        a
+    }
+
+    struct AlignedBounceBuf {
+        #[cfg(target_os = "macos")]
+        ptr: std::ptr::NonNull<u8>,
+        #[cfg(target_os = "macos")]
+        layout: std::alloc::Layout,
+        #[cfg(not(target_os = "macos"))]
+        buf: Vec<u8>,
+    }
+
+    impl AlignedBounceBuf {
+        fn new(bytes: usize) -> Result<Self> {
+            let aligned = bytes.max(IO_ALIGN).next_multiple_of(IO_ALIGN);
+            #[cfg(target_os = "macos")]
+            {
+                let layout = std::alloc::Layout::from_size_align(aligned, IO_ALIGN)
+                    .map_err(|e| Error::from_reason(format!("AlignedBounceBuf layout: {e}")))?;
+                // SAFETY: `aligned >= IO_ALIGN > 0` and `IO_ALIGN` is a power of two.
+                let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+                let ptr = std::ptr::NonNull::new(raw).ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "AlignedBounceBuf allocation failed ({aligned} bytes)"
+                    ))
+                })?;
+                Ok(Self { ptr, layout })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Ok(Self {
+                    buf: vec![0u8; aligned],
+                })
+            }
+        }
+
+        fn len(&self) -> usize {
+            #[cfg(target_os = "macos")]
+            {
+                self.layout.size()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.buf.len()
+            }
+        }
+
+        fn as_mut_slice(&mut self) -> &mut [u8] {
+            #[cfg(target_os = "macos")]
+            {
+                // SAFETY: `self.ptr` is uniquely owned and valid for `self.layout.size()` bytes.
+                unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                &mut self.buf
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for AlignedBounceBuf {
+        fn drop(&mut self) {
+            // SAFETY: `self.ptr` was allocated with `self.layout` in `AlignedBounceBuf::new`.
+            unsafe {
+                std::alloc::dealloc(self.ptr.as_ptr(), self.layout);
+            }
+        }
+    }
+
+    fn pwrite_all(file: &mut File, offset: u64, src: &[u8]) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let mut written = 0usize;
+            while written < src.len() {
+                match file.write_at(&src[written..], offset + written as u64) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "LayerBoundaryFile pwrite returned 0 bytes",
+                        ));
+                    }
+                    Ok(n) => written += n,
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            file.seek(SeekFrom::Start(offset))?;
+            file.write_all(src)
+        }
+    }
+
+    fn pread_exact(file: &mut File, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let mut read = 0usize;
+            while read < dst.len() {
+                match file.read_at(&mut dst[read..], offset + read as u64) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "LayerBoundaryFile short pread at offset {offset}: got {read} < {}",
+                                dst.len()
+                            ),
+                        ));
+                    }
+                    Ok(n) => read += n,
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(dst)
+        }
+    }
+
+    /// Unlinked `0o600` direct-I/O (`F_NOCACHE=1`) boundary hidden-state file
+    /// backed by a single reusable `<= 16 MiB` 16 KiB-aligned bounce buffer.
+    pub(super) struct LayerBoundaryFile {
+        file: File,
+        #[cfg(not(unix))]
+        path: PathBuf,
+        bounce: AlignedBounceBuf,
+        cols: usize,
+        row_bytes: usize,
+        slice_rows: usize,
+        chunk_rows: Vec<usize>,
+        chunk_offsets: Vec<u64>,
+    }
+
+    impl LayerBoundaryFile {
+        /// Create an unlinked boundary file sized for `chunk_rows` chunks of
+        /// `[1, rows, cols]` BF16 tensors. Returns `Ok(None)` if the swap
+        /// volume has less available space than `required_bytes + extra_required_bytes`
+        /// (accounting for both the boundary file and the companion `SwapFile`).
+        pub(super) fn create(
+            chunk_rows: &[usize],
+            cols: usize,
+            extra_required_bytes: u64,
+        ) -> Result<Option<Self>> {
+            let row_bytes = cols
+                .checked_mul(2)
+                .filter(|&b| b > 0)
+                .ok_or_else(|| Error::from_reason("LayerBoundaryFile: invalid row_bytes"))?;
+            let max_rows = chunk_rows.iter().copied().max().unwrap_or(1).max(1);
+            let max_chunk_bytes = max_rows
+                .checked_mul(row_bytes)
+                .ok_or_else(|| Error::from_reason("LayerBoundaryFile: chunk byte overflow"))?;
+
+            let rows_per_align = IO_ALIGN / gcd_usize(row_bytes, IO_ALIGN);
+            let desired_bounce = max_chunk_bytes
+                .next_multiple_of(IO_ALIGN)
+                .min(MAX_BOUNCE_BYTES)
+                .max(row_bytes.next_multiple_of(IO_ALIGN));
+            let bounce_cap = desired_bounce.next_multiple_of(IO_ALIGN);
+            let max_slice_rows = (bounce_cap / row_bytes).max(1);
+            let slice_rows = if max_slice_rows >= rows_per_align {
+                (max_slice_rows / rows_per_align) * rows_per_align
+            } else {
+                max_slice_rows
+            };
+
+            let mut chunk_offsets = Vec::with_capacity(chunk_rows.len());
+            let mut cursor = 0u64;
+            for &rows in chunk_rows {
+                chunk_offsets.push(cursor);
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let cur = (rows - r0).min(slice_rows);
+                    let aligned_len = (cur * row_bytes).next_multiple_of(IO_ALIGN) as u64;
+                    cursor = cursor.checked_add(aligned_len).ok_or_else(|| {
+                        Error::from_reason("LayerBoundaryFile: total byte size overflow")
+                    })?;
+                    r0 += cur;
+                }
+            }
+            let required_bytes = cursor;
+            let combined_required = required_bytes
+                .checked_add(extra_required_bytes)
+                .ok_or_else(|| {
+                    Error::from_reason("LayerBoundaryFile: combined disk requirement overflows u64")
+                })?;
+
+            let dir = super::super::super::ssd_kv::swap_temp_dir();
+            std::fs::create_dir_all(&dir).map_err(|e| {
+                Error::from_reason(format!(
+                    "LayerBoundaryFile::create: failed to ensure directory {}: {e}",
+                    dir.display()
+                ))
+            })?;
+            let path = dir.join(format!(
+                "mlx-qwen4-ssd-kv-boundary-{}-{}.bin",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            let mut open_opts = OpenOptions::new();
+            open_opts.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.mode(0o600);
+            }
+            let file = open_opts.open(&path).map_err(|e| {
+                Error::from_reason(format!(
+                    "LayerBoundaryFile::create: failed to create {}: {e}",
+                    path.display()
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                std::fs::remove_file(&path).map_err(|e| {
+                    Error::from_reason(format!(
+                        "LayerBoundaryFile::create: failed to unlink {}: {e}",
+                        path.display()
+                    ))
+                })?;
+            }
+
+            if let Some(avail) = super::super::super::ssd_kv::query_swap_available_bytes(&file)
+                && avail < combined_required
+            {
+                drop(file);
+                #[cfg(not(unix))]
+                let _ = std::fs::remove_file(&path);
+                return Ok(None);
+            }
+
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::io::AsRawFd;
+                unsafe {
+                    let fd = file.as_raw_fd();
+                    let _ = libc::fcntl(fd, libc::F_NOCACHE, 1);
+                    let _ = libc::fcntl(fd, libc::F_RDAHEAD, 0);
+                }
+            }
+
+            let bounce = AlignedBounceBuf::new(bounce_cap)?;
+            Ok(Some(Self {
+                file,
+                #[cfg(not(unix))]
+                path,
+                bounce,
+                cols,
+                row_bytes,
+                slice_rows,
+                chunk_rows: chunk_rows.to_vec(),
+                chunk_offsets,
+            }))
+        }
+
+        pub(super) fn write_chunk(&mut self, chunk_idx: usize, arr: &MxArray) -> Result<()> {
+            let rows = *self.chunk_rows.get(chunk_idx).ok_or_else(|| {
+                Error::from_reason(format!(
+                    "LayerBoundaryFile::write_chunk: chunk {chunk_idx} out of range"
+                ))
+            })?;
+            let bf16 = if arr.dtype()? == DType::BFloat16 {
+                arr.clone()
+            } else {
+                arr.astype(DType::BFloat16)?
+            };
+            if bf16.ndim()? != 3
+                || bf16.shape_at(0)? != 1
+                || bf16.shape_at(1)? as usize != rows
+                || bf16.shape_at(2)? as usize != self.cols
+            {
+                return Err(Error::from_reason(format!(
+                    "LayerBoundaryFile::write_chunk: unexpected shape {:?} (expected [1, {rows}, {}])",
+                    bf16.shape()?.as_ref(),
+                    self.cols
+                )));
+            }
+
+            let mut file_off = self.chunk_offsets[chunk_idx];
+            let mut r0 = 0usize;
+            while r0 < rows {
+                let cur = (rows - r0).min(self.slice_rows);
+                let byte_len = cur * self.row_bytes;
+                let aligned_len = byte_len.next_multiple_of(IO_ALIGN);
+                if aligned_len > self.bounce.len() {
+                    return Err(Error::from_reason(format!(
+                        "LayerBoundaryFile::write_chunk: aligned_len {aligned_len} exceeds bounce cap {}",
+                        self.bounce.len()
+                    )));
+                }
+                let part = if r0 == 0 && cur == rows {
+                    bf16.clone()
+                } else {
+                    bf16.slice_axis(1, r0 as i64, (r0 + cur) as i64)?
+                };
+                let n_elems = cur * self.cols;
+                let bounce_slice = self.bounce.as_mut_slice();
+                // SAFETY: `bounce_slice` is 16 KiB-aligned on macOS (and at least
+                // 2-byte aligned on all platforms via `Vec<u8>`? Use `align_to_mut`
+                // check or safe copy when unaligned).
+                #[cfg(target_os = "macos")]
+                let ok = unsafe {
+                    mlx_sys::mlx_array_to_uint16(
+                        part.as_raw_ptr(),
+                        bounce_slice.as_mut_ptr().cast::<u16>(),
+                        n_elems,
+                    )
+                };
+                #[cfg(not(target_os = "macos"))]
+                let ok = {
+                    let vals = part.to_uint16_native()?;
+                    if vals.len() != n_elems {
+                        false
+                    } else {
+                        for (i, &w) in vals.iter().enumerate() {
+                            let bytes = w.to_ne_bytes();
+                            bounce_slice[i * 2] = bytes[0];
+                            bounce_slice[i * 2 + 1] = bytes[1];
+                        }
+                        true
+                    }
+                };
+                if !ok {
+                    return Err(Error::from_reason(
+                        "LayerBoundaryFile::write_chunk: mlx_array_to_uint16 failed",
+                    ));
+                }
+                if aligned_len > byte_len {
+                    bounce_slice[byte_len..aligned_len].fill(0);
+                }
+                pwrite_all(&mut self.file, file_off, &bounce_slice[..aligned_len]).map_err(
+                    |e| {
+                        Error::from_reason(format!(
+                            "LayerBoundaryFile::write_chunk: pwrite failed (chunk={chunk_idx}, offset={file_off}): {e}"
+                        ))
+                    },
+                )?;
+                file_off += aligned_len as u64;
+                r0 += cur;
+            }
+            Ok(())
+        }
+
+        pub(super) fn read_chunk(&mut self, chunk_idx: usize) -> Result<MxArray> {
+            let rows = *self.chunk_rows.get(chunk_idx).ok_or_else(|| {
+                Error::from_reason(format!(
+                    "LayerBoundaryFile::read_chunk: chunk {chunk_idx} out of range"
+                ))
+            })?;
+            let mut file_off = self.chunk_offsets[chunk_idx];
+            let mut parts: Vec<MxArray> = Vec::new();
+            let mut r0 = 0usize;
+            while r0 < rows {
+                let cur = (rows - r0).min(self.slice_rows);
+                let byte_len = cur * self.row_bytes;
+                let aligned_len = byte_len.next_multiple_of(IO_ALIGN);
+                if aligned_len > self.bounce.len() {
+                    return Err(Error::from_reason(format!(
+                        "LayerBoundaryFile::read_chunk: aligned_len {aligned_len} exceeds bounce cap {}",
+                        self.bounce.len()
+                    )));
+                }
+                let bounce_slice = self.bounce.as_mut_slice();
+                pread_exact(&mut self.file, file_off, &mut bounce_slice[..aligned_len]).map_err(
+                    |e| {
+                        Error::from_reason(format!(
+                            "LayerBoundaryFile::read_chunk: pread failed (chunk={chunk_idx}, offset={file_off}): {e}"
+                        ))
+                    },
+                )?;
+                let n_elems = cur * self.cols;
+                let shape = [1i64, cur as i64, self.cols as i64];
+                #[cfg(target_os = "macos")]
+                let part = {
+                    // SAFETY: `bounce_slice` is 16 KiB-aligned (`IO_ALIGN`), so
+                    // pointer alignment >= align_of::<u16>(), and `byte_len == n_elems * 2`.
+                    let u16_slice = unsafe {
+                        std::slice::from_raw_parts(bounce_slice.as_ptr().cast::<u16>(), n_elems)
+                    };
+                    MxArray::from_bfloat16(u16_slice, &shape)?
+                };
+                #[cfg(not(target_os = "macos"))]
+                let part = {
+                    let mut words = Vec::with_capacity(n_elems);
+                    for chunk in bounce_slice[..byte_len].chunks_exact(2) {
+                        words.push(u16::from_ne_bytes([chunk[0], chunk[1]]));
+                    }
+                    MxArray::from_bfloat16(&words, &shape)?
+                };
+                parts.push(part);
+                file_off += aligned_len as u64;
+                r0 += cur;
+            }
+            if parts.len() == 1 {
+                Ok(parts.remove(0))
+            } else {
+                MxArray::concatenate_many(parts.iter().collect(), Some(1))
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    impl Drop for LayerBoundaryFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }

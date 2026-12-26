@@ -603,6 +603,7 @@ impl PagedBackend for Inner {
     /// durable `StateClass::Ordinary` and extends SSD write-behind so follow-up
     /// turns after peer eviction resume through the assistant reply + tool calls.
     fn finalize_paged_turn(&mut self, reuse: bool, _salt: u64) {
+        self.decoder.abort_ssd_kv_prefetch();
         set_last_prefill_slice_synchronized(self, false);
         self.preserve_warm_paged_on_abort = false;
         self.preserve_warm_ssd_on_abort = None;
@@ -716,6 +717,9 @@ impl PagedBackend for Inner {
                 .ssd_kv_owner
                 .is_some_and(|(owner_seq, _)| owner_seq == seq);
             if owns_ssd_kv {
+                if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                    ssd_kv.log_phase_delta("turn_end");
+                }
                 if !keep_reuse {
                     self.decoder.reset();
                     self.clear_saved_history();
@@ -733,7 +737,13 @@ impl PagedBackend for Inner {
                         crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
                             "qwen4::ssd_kv::finalize_paged_turn",
                         )?;
-                        ssd_kv.check_writer_health()
+                        ssd_kv.check_writer_health()?;
+                        if !ssd_kv.has_normal_kv_planes() {
+                            return Err(Error::from_reason(
+                                "SsdKvPool missing normal KV planes on turn close",
+                            ));
+                        }
+                        Ok(())
                     });
                     if let Some(Err(err)) = sync_res {
                         tracing::warn!(
@@ -782,6 +792,7 @@ impl PagedBackend for Inner {
     /// once its blocks were registered. Unpromoted rolling decode checkpoints
     /// are retired without touching prefill / `BP1` / `BP2` anchors.
     fn abort_paged_turn(&mut self) {
+        self.decoder.abort_ssd_kv_prefetch();
         set_last_prefill_slice_synchronized(self, false);
         self.turn_explicit_max_new_tokens = None;
         let seq = self.active_seq.unwrap_or(0);
@@ -818,7 +829,7 @@ impl PagedBackend for Inner {
                 .decoder
                 .ssd_kv
                 .as_ref()
-                .is_some_and(|s| s.check_writer_health().is_ok())
+                .is_some_and(|s| s.check_writer_health().is_ok() && s.has_normal_kv_planes())
         {
             // `prime_prefix_state_inner` failed pre-commit BEFORE mutating the
             // active owner's healthy warm `SsdKvPool` or `decoder.history`
@@ -1234,7 +1245,7 @@ impl Inner {
                 .decoder
                 .ssd_kv
                 .as_ref()
-                .is_some_and(|s| s.check_writer_health().is_ok())
+                .is_some_and(|s| s.check_writer_health().is_ok() && s.has_normal_kv_planes())
             && !self.decoder.history.is_empty();
         // Read-only live-continuation check BEFORE evicting idle victims or
         // mutating `adapter`/`self.decoder`, so a rejected image continuation
@@ -1249,7 +1260,9 @@ impl Inner {
             (None, None) => true,
         };
         let adapter_warm = if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() {
-            self.ssd_kv_owner == Some((seq, salt)) && ssd_kv.check_writer_health().is_ok()
+            self.ssd_kv_owner == Some((seq, salt))
+                && ssd_kv.check_writer_health().is_ok()
+                && ssd_kv.has_normal_kv_planes()
         } else {
             self.decoder.paged.as_ref().is_none_or(|adapter| {
                 adapter.is_live_for_continue_for(seq)
@@ -2330,11 +2343,15 @@ impl Inner {
         let mut tore_down_broken_ssd_kv = false;
         if self.decoder.ssd_kv.is_some() {
             if preserve_live_prefix && self.ssd_kv_owner == Some((seq, salt)) {
-                let health = self
-                    .decoder
-                    .ssd_kv
-                    .as_ref()
-                    .map_or(Ok(()), super::ssd_kv::SsdKvPool::check_writer_health);
+                let health = self.decoder.ssd_kv.as_ref().map_or(Ok(()), |ssd_kv| {
+                    ssd_kv.check_writer_health()?;
+                    if !ssd_kv.has_normal_kv_planes() {
+                        return Err(Error::from_reason(
+                            "warm SsdKvPool missing normal KV planes",
+                        ));
+                    }
+                    Ok(())
+                });
                 if let Err(err) = health {
                     tracing::warn!(
                         target: "mlx_core::qwen4_exp::ssd_kv",
@@ -2499,6 +2516,7 @@ impl Inner {
     /// [`Self::deactivate_ssd_kv_and_restore_paged`] directly so they still
     /// drop `SsdKvPool` even under sibling pressure.
     fn deactivate_ssd_kv_for_incoming_turn(&mut self) -> Result<()> {
+        self.decoder.abort_ssd_kv_prefetch();
         if self.decoder.ssd_kv.is_none() {
             self.ssd_kv_owner = None;
             return self.ensure_kv_pool_restored();
@@ -2507,7 +2525,7 @@ impl Inner {
             .decoder
             .ssd_kv
             .as_ref()
-            .is_some_and(|s| s.check_writer_health().is_ok());
+            .is_some_and(|s| s.check_writer_health().is_ok() && s.has_normal_kv_planes());
         if !healthy {
             return self.deactivate_ssd_kv_and_restore_paged();
         }
@@ -2567,6 +2585,7 @@ impl Inner {
     /// Drop `SsdKvPool` and cleanly restore `LayerKVPool` at runway with zero
     /// double-allocation so multi-lane concurrent scheduling resumes.
     pub fn deactivate_ssd_kv_and_restore_paged(&mut self) -> Result<()> {
+        self.decoder.abort_ssd_kv_prefetch();
         if self.decoder.ssd_kv.is_none() {
             self.ssd_kv_owner = None;
             return self.ensure_kv_pool_restored();
@@ -6107,6 +6126,45 @@ impl Inner {
         project_final: bool,
         total_prompt_len: usize,
     ) -> Result<MxArray> {
+        if from == 0
+            && to == tokens.len()
+            && self.media_prefill.is_none()
+            && !self.media_specs.contains_key(&seq)
+            && !self.mtp_tracking(seq)
+            && !self.mtp.has_owner(seq)
+            && !self.prefix_states.turns.contains_key(&seq)
+            && self.decoder.can_use_ssd_kv_layer_prefill(tokens)
+        {
+            let chunk_skip =
+                self.draft_tap_skip_before_row_for_range(seq, 0, Some(total_prompt_len));
+            self.decoder.set_hidden_taps_skip_before_row(chunk_skip);
+            if let Some(logits) = self
+                .decoder
+                .try_prefill_ssd_kv_layer_grouped(tokens, project_final)?
+            {
+                let reached = tokens.len();
+                let cut_ok = self
+                    .prefix_states
+                    .turns
+                    .get(&seq)
+                    .is_some_and(|turn| turn.cold_pass(0, reached));
+                if self.should_capture_draft_window(seq) {
+                    let passes = self.decoder.take_hidden_taps();
+                    let queued = self.record_taps_range_to_draft_window(seq, &passes, 0, reached);
+                    self.record_earlier_draft_taps(seq, passes);
+                    self.reach_prefix_point(seq, reached, cut_ok);
+                    if queued {
+                        self.flush_live_draft_window_async(seq);
+                    }
+                } else {
+                    self.reach_prefix_point(seq, reached, cut_ok);
+                }
+                if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                    ssd_kv.log_phase_delta("prefill_end");
+                }
+                return Ok(logits);
+            }
+        }
         let mut logits = None;
         let mut start = from;
         while start < to {
@@ -6269,6 +6327,9 @@ impl Inner {
                 self.reach_prefix_point(seq, reached, cut_ok);
             }
             start = end;
+        }
+        if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+            ssd_kv.log_phase_delta("prefill_end");
         }
         logits.ok_or_else(|| Error::from_reason("Qwen4 empty paged prefill"))
     }

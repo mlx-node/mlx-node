@@ -1698,6 +1698,46 @@ pub fn paged_indexer_select_with_scores(
     )))
 }
 
+/// Dual-output AOT paged QSA indexer select (`mlx_qwen4_paged_indexer_select_dual`):
+/// scores all blocks ONCE with the fast NAX/SIMD kernel and returns
+/// `(sel_resident [M, topk], sel_all [M, topk])` Int32 ascending — selecting
+/// strictly resident blocks from raw scores alongside unbiased top-k across all blocks.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn paged_indexer_select_dual(
+    iq_rot: &MxArray,
+    plane: &MxArray,
+    block_tables: &MxArray,
+    row_to_lane: &MxArray,
+    nb_per_row: &MxArray,
+    resident_bits: &MxArray,
+    topk: usize,
+    max_blocks: usize,
+) -> Result<Option<(MxArray, MxArray)>> {
+    let (mut out_resident, mut out_all) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let ok = unsafe {
+        sys::mlx_qwen4_paged_indexer_select_dual(
+            iq_rot.as_raw_ptr(),
+            plane.as_raw_ptr(),
+            block_tables.as_raw_ptr(),
+            row_to_lane.as_raw_ptr(),
+            nb_per_row.as_raw_ptr(),
+            resident_bits.as_raw_ptr(),
+            topk as i32,
+            max_blocks as i32,
+            &mut out_resident,
+            &mut out_all,
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    Ok(Some((
+        MxArray::from_handle(out_resident, "Qwen4 paged indexer select dual resident")?,
+        MxArray::from_handle(out_all, "Qwen4 paged indexer select dual all")?,
+    )))
+}
+
 /// Fused 1-TG-per-row Metal Regime 3 sparse tree top-k merge (`mlx_qwen4_merge_sparse_tree_topk`)
 /// taking precomputed `scores_new [T, max_extra] Float32`, `valid_new [T, max_extra]`
 /// (`Int32`, `Bool`, or `UInt8`), `init_ancestors [T] UInt32`, and row-major

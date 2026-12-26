@@ -3854,6 +3854,7 @@ impl DraftStepper<'_> {
             match tok_res {
                 Ok(tok) => (argmax_arr, states, tok),
                 Err(err) => {
+                    self.decoder.clear_ssd_kv_prefetch_history();
                     crate::array::synchronize();
                     let _ = self.decoder.take_hidden_taps();
                     if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
@@ -3884,6 +3885,7 @@ impl DraftStepper<'_> {
             match tok_res {
                 Ok((argmax_arr, tok)) => (argmax_arr, states, tok),
                 Err(err) => {
+                    self.decoder.clear_ssd_kv_prefetch_history();
                     crate::array::synchronize();
                     let _ = self.decoder.take_hidden_taps();
                     if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
@@ -3974,6 +3976,7 @@ impl DraftStepper<'_> {
         let (drawn_arr, drawn_tokens) = match sampled_res {
             Ok(pair) => pair,
             Err(err) => {
+                self.decoder.clear_ssd_kv_prefetch_history();
                 crate::array::synchronize();
                 let _ = self.decoder.take_hidden_taps();
                 if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
@@ -3996,6 +3999,7 @@ impl DraftStepper<'_> {
         ) {
             Ok(pair) => pair,
             Err(err) => {
+                self.decoder.clear_ssd_kv_prefetch_history();
                 crate::array::synchronize();
                 let _ = self.decoder.take_hidden_taps();
                 if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {

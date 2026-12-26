@@ -291,6 +291,7 @@ enum class Qwen4AotKernel : uint8_t {
   PagedIndexerSelectRadix11Scores,
   PagedIndexerSelectRadix11Part,
   PagedIndexerSelectRadix11Merge,
+  PagedIndexerSelectRadix11Resident,
   MergeSparseTreeTopk,
   // Paged QSA split-K & reduce
   PagedQsaSplitkD128H2Bf16,
@@ -366,6 +367,7 @@ constexpr const char *qwen4_aot_kernel_symbol(Qwen4AotKernel k) {
     case Qwen4AotKernel::PagedIndexerSelectRadix11Scores: return "qwen4_paged_indexer_select_radix11_scores";
     case Qwen4AotKernel::PagedIndexerSelectRadix11Part: return "qwen4_paged_indexer_select_radix11_part";
     case Qwen4AotKernel::PagedIndexerSelectRadix11Merge: return "qwen4_paged_indexer_select_radix11_merge";
+    case Qwen4AotKernel::PagedIndexerSelectRadix11Resident: return "qwen4_paged_indexer_select_radix11_resident";
     case Qwen4AotKernel::MergeSparseTreeTopk: return "qwen4_merge_sparse_tree_topk";
     case Qwen4AotKernel::PagedQsaSplitkD128H2Bf16: return "qwen4_paged_qsa_attn_splitk_d128_h2_bf16";
     case Qwen4AotKernel::PagedQsaSplitkD128H2Bf16Gated: return "qwen4_paged_qsa_attn_splitk_d128_h2_bf16_gated";
@@ -2165,14 +2167,25 @@ struct PagedIndexerParams {
 };
 static_assert(sizeof(PagedIndexerParams) == 128, "PagedIndexerParams ABI");
 
+struct PagedIndexerResidencyParams {
+  uint32_t res_words;
+  uint32_t pad0;
+  uint32_t pad1;
+  uint32_t pad2;
+};
+static_assert(sizeof(PagedIndexerResidencyParams) == 16,
+              "PagedIndexerResidencyParams ABI");
+
 class Qwen4PagedIndexerSelect final : public mlx::core::fast::Custom {
 public:
-  Qwen4PagedIndexerSelect(mlx::core::Stream s, int topk, int max_blocks,
-                          std::vector<uint32_t> inline_tiles = {},
-                          uint32_t max_span_len = 0u,
-                          bool emit_scores = false,
-                          bool allow_nax = !mlx::core::qwen4_precision::nax_disabled(),
-                          std::vector<uint32_t> row_nb = {})
+  Qwen4PagedIndexerSelect(
+      mlx::core::Stream s, int topk, int max_blocks,
+      std::vector<uint32_t> inline_tiles = {},
+      uint32_t max_span_len = 0u,
+      bool emit_scores = false,
+      bool allow_nax = !mlx::core::qwen4_precision::nax_disabled(),
+      std::vector<uint32_t> row_nb = {},
+      bool dual_resident = false)
       : Custom(s,
                [](std::vector<array>) -> std::vector<array> {
                  throw std::runtime_error(
@@ -2184,7 +2197,8 @@ public:
         max_span_len_(max_span_len),
         emit_scores_(emit_scores),
         allow_nax_(allow_nax),
-        row_nb_(std::move(row_nb)) {}
+        row_nb_(std::move(row_nb)),
+        dual_resident_(dual_resident) {}
 
   DEFINE_NAME(Qwen4PagedIndexerSelect)
 
@@ -2195,12 +2209,13 @@ public:
            max_span_len_ == o.max_span_len_ &&
            emit_scores_ == o.emit_scores_ &&
            allow_nax_ == o.allow_nax_ &&
+           dual_resident_ == o.dual_resident_ &&
            inline_tiles_ == o.inline_tiles_ &&
            row_nb_ == o.row_nb_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array> &inputs) override {
-    if (emit_scores_) {
+    if (emit_scores_ || dual_resident_) {
       return {Shape{inputs[0].shape(0), topk_},
               Shape{inputs[0].shape(0), topk_}};
     }
@@ -2224,6 +2239,7 @@ public:
     auto &enc = mlx::core::metal::get_command_encoder(s);
 
     // inputs: [iq_rot, plane, block_tables, row_to_lane, nb_per_row]
+    //         (+ [resident_bits] when dual_resident_ is true)
     std::vector<array> scratch;
     const auto &bound =
         mlx::core::metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
@@ -2242,25 +2258,62 @@ public:
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     const uint32_t emit_flag = emit_scores_ ? 1u : 0u;
 
+    const uint32_t res_words =
+        dual_resident_ ? static_cast<uint32_t>(bound[5].shape(0)) : 0u;
+    const PagedIndexerResidencyParams res_params{res_words, 0u, 0u, 0u};
+    const uint32_t dummy_res_word = 0u;
+    auto bind_resident_bits = [&](int slot) {
+      if (res_words > 0u) {
+        enc.set_input_array(bound[5], slot);
+      } else {
+        enc.set_bytes(dummy_res_word, slot);
+      }
+    };
+
     const auto &select_entry = get_qwen4_aot_pipe_entry(
         d, emit_scores_ ? Qwen4AotKernel::PagedIndexerSelectRadix11Scores
                         : Qwen4AotKernel::PagedIndexerSelectRadix11);
     const uint32_t tg_threads =
         std::min<uint32_t>(1024u, floor_pow2_u32(select_entry.max_tg_threads));
 
+    const Qwen4AotPipeEntry *select_res_entry_ptr = nullptr;
+    uint32_t res_tg_threads = 32u;
+    if (dual_resident_) {
+      select_res_entry_ptr = &get_qwen4_aot_pipe_entry(
+          d, Qwen4AotKernel::PagedIndexerSelectRadix11Resident);
+      res_tg_threads = std::min<uint32_t>(
+          1024u, floor_pow2_u32(select_res_entry_ptr->max_tg_threads));
+    }
+
     // Fast path: when !emit_scores and all rows have nb <= topk (or when
     // emit_scores and max_blocks == 0), skip scoring and emit directly.
     if ((!emit_scores_ && max_blocks <= topk) ||
         (emit_scores_ && max_blocks == 0u)) {
       auto dummy_scores = make_temp_array({1}, mlx::core::float32, enc);
+      if (dual_resident_) {
+        const PagedIndexerParams res_sel_params{
+            total_rows, num_heads, head_dim, topk, max_blocks,
+            max_pages_per_lane, index_rows_per_page, 1u, 0u,
+            scale, num_pages, res_tg_threads, 0u, 0u, 0u, 1u, {}};
+        enc.set_compute_pipeline_state(select_res_entry_ptr->pipe);
+        enc.set_input_array(dummy_scores, 0);
+        enc.set_input_array(bound[4], 1);
+        bind_resident_bits(2);
+        enc.set_output_array(outputs[0], 3);
+        enc.set_bytes(res_sel_params, 4);
+        enc.set_bytes(res_params, 5);
+        enc.dispatch_threadgroups(MTL::Size(total_rows, 1u, 1u),
+                                  MTL::Size(res_tg_threads, 1u, 1u));
+      }
       const PagedIndexerParams params{
           total_rows, num_heads, head_dim, topk, max_blocks,
           max_pages_per_lane, index_rows_per_page, 1u, 0u,
           scale, num_pages, tg_threads, 0u, emit_flag, 0u, 1u, {}};
+      array &all_out = dual_resident_ ? outputs[1] : outputs[0];
       enc.set_compute_pipeline_state(select_entry.pipe);
       enc.set_input_array(dummy_scores, 0);
       enc.set_input_array(bound[4], 1);
-      enc.set_output_array(outputs[0], 2);
+      enc.set_output_array(all_out, 2);
       enc.set_bytes(params, 3);
       if (emit_scores_) {
         enc.set_output_array(outputs[1], 4);
@@ -2463,6 +2516,21 @@ public:
                                   MTL::Size(256u, 1u, 1u));
       }
 
+      // Dual mode Step A: select strictly resident top-k from raw scores into outputs[0].
+      if (dual_resident_) {
+        PagedIndexerParams res_sel_params = params;
+        res_sel_params.tg_threads = res_tg_threads;
+        enc.set_compute_pipeline_state(select_res_entry_ptr->pipe);
+        enc.set_input_array(scores, 0);
+        enc.set_input_array(bound[4], 1);
+        bind_resident_bits(2);
+        enc.set_output_array(outputs[0], 3);
+        enc.set_bytes(res_sel_params, 4);
+        enc.set_bytes(res_params, 5);
+        enc.dispatch_threadgroups(MTL::Size(tile_rows, 1u, 1u),
+                                  MTL::Size(res_tg_threads, 1u, 1u));
+      }
+
       // 2-stage chunked radix11 top-k:
       //   - Decode/verify (`tile_rows <= 32`): active from > 8K ctx (> 2048 blocks),
       //     targeting >= max(32, cores) TGs so wide GPUs are saturated.
@@ -2504,6 +2572,7 @@ public:
         }
       }
 
+      array &all_select_out = dual_resident_ ? outputs[1] : outputs[0];
       if (use_2stage) {
         const int cand_cols = static_cast<int>(num_parts * topk);
         auto cand_ids = make_temp_array(
@@ -2532,7 +2601,7 @@ public:
         enc.set_input_array(cand_scores, 1);
         enc.set_input_array(scores, 2);
         enc.set_input_array(bound[4], 3);
-        enc.set_output_array(outputs[0], 4);
+        enc.set_output_array(all_select_out, 4);
         if (emit_scores_) {
           enc.set_output_array(outputs[1], 5);
         } else {
@@ -2545,7 +2614,7 @@ public:
         enc.set_compute_pipeline_state(select_entry.pipe);
         enc.set_input_array(scores, 0);
         enc.set_input_array(bound[4], 1);
-        enc.set_output_array(outputs[0], 2);
+        enc.set_output_array(all_select_out, 2);
         enc.set_bytes(params, 3);
         if (emit_scores_) {
           enc.set_output_array(outputs[1], 4);
@@ -2564,6 +2633,7 @@ private:
   bool emit_scores_;
   bool allow_nax_;
   std::vector<uint32_t> row_nb_;
+  bool dual_resident_;
 };
 
 // ============================================================================
@@ -4160,14 +4230,18 @@ extern "C" mlx_array *mlx_qwen4_paged_qsa_attention_tree_gated_batch(
 static bool build_paged_indexer_select(
     mlx_array *iq_rot, mlx_array *plane, mlx_array *block_tables,
     mlx_array *row_to_lane, mlx_array *nb_per_row, int topk, int max_blocks,
-    bool emit_scores, mlx_array **out_selected, mlx_array **out_scores) {
+    bool emit_scores, mlx_array **out_selected, mlx_array **out_second,
+    mlx_array *resident_bits = nullptr, bool dual_resident = false) {
   if (!mlx::core::metal::is_available() ||
       !(mlx::core::default_device() == mlx::core::Device::gpu)) {
     return false;
   }
+  const bool needs_second_out = emit_scores || dual_resident;
   if (!iq_rot || !plane || !block_tables || !row_to_lane || !nb_per_row ||
-      !out_selected || (emit_scores && !out_scores) || topk <= 0 ||
-      max_blocks < 0) {
+      !out_selected || (needs_second_out && !out_second) ||
+      (dual_resident && !resident_bits) ||
+      (emit_scores && dual_resident) ||
+      topk <= 0 || max_blocks < 0) {
     return false;
   }
   const auto &iq_in = *reinterpret_cast<array *>(iq_rot);
@@ -4195,8 +4269,15 @@ static bool build_paged_indexer_select(
       nb.dtype() != mlx::core::int32) {
     return false;
   }
+  if (dual_resident) {
+    const auto &rb = *reinterpret_cast<array *>(resident_bits);
+    if (rb.ndim() != 1 || rb.shape(0) < 0 || rb.dtype() != mlx::core::uint32) {
+      return false;
+    }
+  }
   auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
   auto &dev = mlx::core::metal::device(stream.device);
+
   const auto &select_entry = try_get_qwen4_aot_pipe_entry(
       dev, emit_scores ? Qwen4AotKernel::PagedIndexerSelectRadix11Scores
                        : Qwen4AotKernel::PagedIndexerSelectRadix11);
@@ -4205,6 +4286,13 @@ static bool build_paged_indexer_select(
   if (!select_entry.pipe || select_entry.max_tg_threads < 32u ||
       !score_simd_entry.pipe || score_simd_entry.max_tg_threads < 256u) {
     return false;
+  }
+  if (dual_resident) {
+    const auto &select_res_entry = try_get_qwen4_aot_pipe_entry(
+        dev, Qwen4AotKernel::PagedIndexerSelectRadix11Resident);
+    if (!select_res_entry.pipe || select_res_entry.max_tg_threads < 32u) {
+      return false;
+    }
   }
 
   const bool allow_nax = !mlx::core::qwen4_precision::nax_disabled();
@@ -4287,20 +4375,38 @@ static bool build_paged_indexer_select(
 
   auto prim = std::make_shared<Qwen4PagedIndexerSelect>(
       stream, topk, max_blocks, std::move(inline_tiles), max_span_len,
-      emit_scores, allow_nax, std::move(row_nb));
+      emit_scores, allow_nax, std::move(row_nb), dual_resident);
+  std::vector<array> prim_inputs;
+  prim_inputs.reserve(dual_resident ? 6u : 5u);
+  prim_inputs.push_back(std::move(iq));
+  prim_inputs.push_back(pl);
+  prim_inputs.push_back(bt);
+  prim_inputs.push_back(r2l);
+  prim_inputs.push_back(nb);
+  if (dual_resident) {
+    prim_inputs.push_back(*reinterpret_cast<array *>(resident_bits));
+  }
+
   if (emit_scores) {
     auto res = array::make_arrays(
         {Shape{total_rows, topk}, Shape{total_rows, topk}},
-        {mlx::core::int32, mlx::core::float32}, prim,
-        {std::move(iq), pl, bt, r2l, nb});
+        {mlx::core::int32, mlx::core::float32}, prim, std::move(prim_inputs));
     auto sel_arr = std::make_unique<array>(std::move(res[0]));
     auto sc_arr = std::make_unique<array>(std::move(res[1]));
     *out_selected = reinterpret_cast<mlx_array *>(sel_arr.release());
-    *out_scores = reinterpret_cast<mlx_array *>(sc_arr.release());
+    *out_second = reinterpret_cast<mlx_array *>(sc_arr.release());
+  } else if (dual_resident) {
+    auto res = array::make_arrays(
+        {Shape{total_rows, topk}, Shape{total_rows, topk}},
+        {mlx::core::int32, mlx::core::int32}, prim, std::move(prim_inputs));
+    auto res_arr = std::make_unique<array>(std::move(res[0]));
+    auto all_arr = std::make_unique<array>(std::move(res[1]));
+    *out_selected = reinterpret_cast<mlx_array *>(res_arr.release());
+    *out_second = reinterpret_cast<mlx_array *>(all_arr.release());
   } else {
     auto res = array::make_arrays(
         {Shape{total_rows, topk}}, {mlx::core::int32}, prim,
-        {std::move(iq), pl, bt, r2l, nb});
+        std::move(prim_inputs));
     auto sel_arr = std::make_unique<array>(std::move(res[0]));
     *out_selected = reinterpret_cast<mlx_array *>(sel_arr.release());
   }
@@ -4358,6 +4464,35 @@ extern "C" bool mlx_qwen4_paged_indexer_select_with_scores(
   (void)block_tables;
   (void)row_to_lane;
   (void)nb_per_row;
+  (void)topk;
+  (void)max_blocks;
+  return false;
+#endif
+}
+
+extern "C" bool mlx_qwen4_paged_indexer_select_dual(
+    mlx_array *iq_rot, mlx_array *plane, mlx_array *block_tables,
+    mlx_array *row_to_lane, mlx_array *nb_per_row, mlx_array *resident_bits,
+    int topk, int max_blocks,
+    mlx_array **out_resident, mlx_array **out_all) {
+  if (out_resident) *out_resident = nullptr;
+  if (out_all) *out_all = nullptr;
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    return build_paged_indexer_select(
+        iq_rot, plane, block_tables, row_to_lane, nb_per_row, topk, max_blocks,
+        false, out_resident, out_all, resident_bits, /*dual_resident=*/true);
+  } catch (const std::exception &e) {
+    std::cerr << "Qwen4 paged indexer select dual: " << e.what() << std::endl;
+    return false;
+  }
+#else
+  (void)iq_rot;
+  (void)plane;
+  (void)block_tables;
+  (void)row_to_lane;
+  (void)nb_per_row;
+  (void)resident_bits;
   (void)topk;
   (void)max_blocks;
   return false;

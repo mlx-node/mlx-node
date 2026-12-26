@@ -361,6 +361,7 @@ impl Decoder {
             })();
             self.group_streams = streams;
             if let Err(err) = flush_res {
+                self.abort_ssd_kv_prefetch();
                 crate::array::synchronize();
                 return Err(err);
             }
@@ -479,9 +480,12 @@ impl Decoder {
                 })?)
                 .map_err(Error::from_reason)?;
         }
-        if let Some(ssd_kv) = &mut self.ssd_kv {
-            ssd_kv.eval_pending_gpu_writes()?;
-            ssd_kv.rollback_to_len(base.history().len())?;
+        if self.ssd_kv.is_some() {
+            self.clear_ssd_kv_prefetch_history();
+            if let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.eval_pending_gpu_writes()?;
+                ssd_kv.rollback_to_len(base.history().len())?;
+            }
         }
         self.restore_state(base);
         if let Some(local) = ckpt_local {
@@ -782,12 +786,14 @@ impl Decoder {
             let out = match pass {
                 Ok(LayerPass::Done(out)) => out,
                 Ok(LayerPass::Stopped { at }) => {
+                    self.abort_ssd_kv_prefetch();
                     crate::array::synchronize();
                     return Err(Error::from_reason(format!(
                         "Qwen4 direct decode pass stopped before layer {at}"
                     )));
                 }
                 Err(err) => {
+                    self.abort_ssd_kv_prefetch();
                     crate::array::synchronize();
                     return Err(err);
                 }
@@ -816,8 +822,10 @@ impl Decoder {
                     .as_ref()
                     .map(super::super::ssd_kv::SsdKvPool::pending_gpu_write_arrays)
                     .unwrap_or_default();
+                let ssd_prefetch = self.pending_ssd_kv_prefetch_arrays();
                 state_and_taps.extend(pool_writes.iter());
                 state_and_taps.extend(ssd_writes.iter());
+                state_and_taps.extend(ssd_prefetch.iter());
                 if !state_and_taps.is_empty() {
                     MxArray::flush_graph_barrier_with_context(
                         &state_and_taps,
@@ -833,6 +841,7 @@ impl Decoder {
                 Ok(())
             })();
             if let Err(err) = flush_res {
+                self.abort_ssd_kv_prefetch();
                 crate::array::synchronize();
                 return Err(err);
             }
@@ -989,12 +998,21 @@ impl Decoder {
     fn check_device_pass(&mut self, tentative: Result<LayerPass>) -> Result<CheckedPass> {
         let routes = self.device_routes.take_tentative();
         let inputs = self.layer_inputs.take();
-        let pass = tentative?;
+        let pass = match tentative {
+            Ok(pass) => pass,
+            Err(err) => {
+                self.abort_ssd_kv_prefetch();
+                return Err(err);
+            }
+        };
         let routes = routes
             .ok_or_else(|| Error::from_reason("Qwen4 tentative decode lost its route tape"))?;
         let out = match pass {
             LayerPass::Done(out) => out,
-            LayerPass::Stopped { at } => return self.stopped_pass(routes, at, inputs),
+            LayerPass::Stopped { at } => {
+                self.abort_ssd_kv_prefetch();
+                return self.stopped_pass(routes, at, inputs);
+            }
         };
         let end = self.config.num_hidden_layers;
         if routes.is_empty() {
@@ -1010,11 +1028,13 @@ impl Decoder {
         let tape = MxArray::concatenate_many(routes.iter().map(|(_, ids)| ids).collect(), Some(0))?;
         // The normal decoder already completes its final hidden/logits. Join
         // the tape explicitly, so one readback validates all layers at once.
+        let ssd_prefetch = self.pending_ssd_kv_prefetch_arrays();
         let mut completed = vec![&out, &tape];
         completed.extend(self.pending_state_arrays());
         if let Some(taps) = &self.hidden_taps {
             completed.extend(taps.last_pass_arrays().iter());
         }
+        completed.extend(ssd_prefetch.iter());
         MxArray::eval_arrays_with_context(&completed, "qwen4::device_routes::commit")?;
         // A deferred final layer can leave its page write lazy. Complete it
         // before validating routes, releasing readers, or publishing output.
@@ -1178,6 +1198,7 @@ impl Decoder {
     /// cursor keeps the token: the replay writes its rows again at the same
     /// position, so the cursor must not roll back.
     fn restart_from(&mut self, base: &DecoderState, from: usize) -> Result<()> {
+        self.abort_ssd_kv_prefetch();
         let layers = self.config.num_hidden_layers;
         if base.caches.len() != layers || self.caches.len() != layers {
             return Err(Error::from_reason(

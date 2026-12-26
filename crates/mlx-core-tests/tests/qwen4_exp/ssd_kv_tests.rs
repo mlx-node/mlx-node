@@ -22,7 +22,8 @@ use mlx_core::models::qwen4_exp::ssd_kv::{
     SSD_KV_INDEX_DIM, SSD_KV_INDEX_PAGE_BYTES, SSD_KV_INDEX_ROWS_PER_PAGE, SSD_KV_PAGE_TOKENS,
     SSD_KV_RECORD_BYTES, SSD_KV_WRITE_STAGING_BUDGET_BYTES, SsdKvPool, SsdKvPreflight,
     SsdKvResetOutcome, SsdKvStaging, TestWriteBehind, scoped_hydration_barrier_for_test,
-    scoped_swap_free_space_override, test_swap_file_create,
+    scoped_swap_free_space_override, scoped_trip_prefill_cancel_after_checks_for_test,
+    test_swap_file_create,
 };
 use mlx_core::models::qwen4_exp::{
     Inner, LANES, SavedHistory, config, decoder, media, memory, paged, prefix_disk, prefix_state,
@@ -6330,4 +6331,2235 @@ fn ssd_kv_swap_file_zero_ubc_mincore_and_concurrent_rmw_hygiene() {
         final_resident, 0,
         "SwapFile must remain 0-UBC after concurrent RMW stress (got {final_resident})"
     );
+}
+
+// ============================================================================
+// MFlashKV SSD KV Latency-Hiding Unit Tests (Metal Indexer, LRU, Prefetch Wave,
+// Layer-Grouped Prefill, and Decode Prefetch Modes)
+// ============================================================================
+
+/// Deterministic dyadic BF16 values (`k * 0.25` for `k in -8..=8`).
+/// Every 128-dim dot product is an exact multiple of `1/16` (<= 512), fitting
+/// cleanly in FP32 with 0-ULP summation-order error across CPU, SIMD, and NAX.
+fn det_dyadic_f32(len: usize, seed: u64) -> Vec<f32> {
+    let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    (0..len)
+        .map(|_| {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let k = ((s >> 40) % 17) as i32 - 8;
+            (k as f32) * 0.25
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_ssd_indexer_block_score(
+    q_row: &[f32],
+    plane_f32: &[f32],
+    bt_vals: &[i32],
+    rows_per_page: usize,
+    heads: usize,
+    dim: usize,
+    scale: f32,
+    blk: usize,
+) -> f32 {
+    let phys = bt_vals[blk / rows_per_page] as usize;
+    let slot = blk % rows_per_page;
+    let k_off = (phys * rows_per_page + slot) * dim;
+    let k = &plane_f32[k_off..k_off + dim];
+    let mut s = 0.0f32;
+    for h in 0..heads {
+        let q = &q_row[h * dim..(h + 1) * dim];
+        let mut dot = 0.0f32;
+        for d in 0..dim {
+            dot += q[d] * k[d];
+        }
+        if dot > 0.0 {
+            s += dot;
+        }
+    }
+    s * scale
+}
+
+#[inline]
+fn cpu_is_resident(blk: usize, res_bits: &[u32]) -> bool {
+    let w = blk >> 5;
+    w < res_bits.len() && ((res_bits[w] >> (blk & 31)) & 1u32) != 0
+}
+
+#[inline]
+fn cpu_score_key(v: f32) -> u32 {
+    if v > 0.0 { v.to_bits() } else { 0u32 }
+}
+
+fn cpu_select_topk_from_scores(scores: &[f32], active: &[bool], topk: usize) -> Vec<i32> {
+    let mut pairs: Vec<(u32, usize)> = scores
+        .iter()
+        .enumerate()
+        .filter(|&(b, _)| active[b])
+        .map(|(b, &sc)| (cpu_score_key(sc), b))
+        .collect();
+    // Descending score key, earliest block ID wins ties.
+    pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    pairs.truncate(topk);
+    let mut ids: Vec<i32> = pairs.into_iter().map(|(_, b)| b as i32).collect();
+    ids.sort_unstable();
+    ids.resize(topk, -1);
+    ids
+}
+
+fn build_resident_bitmap(nb: usize, mut pred: impl FnMut(usize) -> bool) -> Vec<u32> {
+    let n_words = nb.div_ceil(32);
+    let mut words = vec![0u32; n_words];
+    for b in 0..nb {
+        if pred(b) {
+            words[b >> 5] |= 1u32 << (b & 31);
+        }
+    }
+    words
+}
+
+fn assert_logits_all_finite(logits: &MxArray, label: &str) {
+    let vals = logits.astype(DType::Float32).unwrap().to_float32().unwrap();
+    assert!(!vals.is_empty(), "{label}: empty logits");
+    for (idx, &v) in vals.iter().enumerate() {
+        assert!(v.is_finite(), "{label}: non-finite logit at idx {idx}: {v}");
+    }
+}
+
+#[test]
+fn ssd_kv_metal_indexer_dual_matches_cpu_reference() {
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+
+    use mlx_core::kernels::qwen4::metal as km;
+
+    let heads = 4usize;
+    let dim = 128usize;
+    let topk = 512usize;
+    let rows_per_page = 8usize;
+    let scale = 1.0f32 / (dim as f32).sqrt();
+
+    // 2500 pages * 8 blocks/page = 20,000 blocks (80K tokens).
+    let num_pages = 2500usize;
+    let total_plane_blocks = num_pages * rows_per_page;
+    let plane_bf16 = MxArray::from_float32(
+        &det_dyadic_f32(total_plane_blocks * dim, 3101),
+        &[num_pages as i64, rows_per_page as i64, dim as i64],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    let plane_f32 = plane_bf16.to_float32().unwrap().to_vec();
+
+    // Coprime permutation of physical pages (`row_to_logical` page table, gcd(173, 2500) == 1).
+    let bt_vals: Vec<i32> = (0..num_pages)
+        .map(|p| ((p * 173 + 29) % num_pages) as i32)
+        .collect();
+    let bt = MxArray::from_int32(&bt_vals, &[1, num_pages as i64]).unwrap();
+
+    // Case 1: Normal dyadic scores across T={1, 7, 8}, sparse (< topk) & dense (> topk)
+    // residency bitmaps, nb <= topk, nb = 4096, and nb = 20,000 (> 16K uncached regime).
+    let scenarios: &[(usize, usize, &str)] = &[
+        (1, 200, "small_sparse"),
+        (8, 200, "small_sparse"),
+        (1, 4096, "sparse_lt_topk"),
+        (7, 4096, "sparse_lt_topk"),
+        (8, 4096, "sparse_lt_topk"),
+        (1, 4096, "dense_gt_topk"),
+        (7, 4096, "dense_gt_topk"),
+        (8, 4096, "dense_gt_topk"),
+        (1, 4096, "empty_bitmap"),
+        (8, 4096, "short_bitmap_bounds"),
+        (1, 20_000, "sparse_lt_topk"),
+        (7, 20_000, "dense_gt_topk"),
+        (8, 20_000, "dense_gt_topk"),
+    ];
+
+    for &(t, nb, kind) in scenarios {
+        let iq = MxArray::from_float32(
+            &det_dyadic_f32(t * heads * dim, 4201 + (t * 131 + nb) as u64),
+            &[t as i64, heads as i64, dim as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let iq_f32 = iq.to_float32().unwrap().to_vec();
+        let r2l = MxArray::zeros(&[t as i64], Some(DType::Int32)).unwrap();
+        let nb_arr = MxArray::from_int32(&vec![nb as i32; t], &[t as i64]).unwrap();
+
+        let res_words: Vec<u32> = match kind {
+            "small_sparse" => build_resident_bitmap(nb, |b| b >= 11 && b % 4 == 3),
+            "sparse_lt_topk" => {
+                // ~180 resident blocks strictly below topk=512, leaving early IDs 0..40 cold.
+                let stride = (nb / 180).max(1);
+                build_resident_bitmap(nb, |b| b >= 40 && (b - 40).is_multiple_of(stride))
+            }
+            "dense_gt_topk" => {
+                // ~35% resident (> topk), with mixed partial 4-block nibbles & all-cold words.
+                build_resident_bitmap(nb, |b| b >= 37 && ((b * 13 + 5) % 19) < 7)
+            }
+            "empty_bitmap" => Vec::new(),
+            "short_bitmap_bounds" => {
+                // Only first 64 words (2048 blocks) present; blocks 2048..nb must be cold.
+                let full = build_resident_bitmap(2048, |b| b % 3 == 1);
+                assert!(full.len() < nb.div_ceil(32));
+                full
+            }
+            _ => unreachable!(),
+        };
+        let res_arr = MxArray::from_uint32(&res_words, &[res_words.len() as i64]).unwrap();
+
+        let plain_ids = km::paged_indexer_select(&iq, &plane_bf16, &bt, &r2l, &nb_arr, topk, nb)
+            .unwrap()
+            .expect("paged_indexer_select must succeed on Metal")
+            .to_int32()
+            .unwrap()
+            .to_vec();
+        let (dual_res, dual_all) =
+            km::paged_indexer_select_dual(&iq, &plane_bf16, &bt, &r2l, &nb_arr, &res_arr, topk, nb)
+                .unwrap()
+                .expect("paged_indexer_select_dual must succeed on Metal");
+        let got_res_ids = dual_res.to_int32().unwrap().to_vec();
+        let got_all_ids = dual_all.to_int32().unwrap().to_vec();
+        assert_eq!(got_res_ids.len(), t * topk);
+        assert_eq!(
+            got_all_ids, plain_ids,
+            "T={t} nb={nb} kind={kind}: dual.1 (out_all) must match paged_indexer_select bit-for-bit"
+        );
+
+        let active: Vec<bool> = (0..nb).map(|b| cpu_is_resident(b, &res_words)).collect();
+        let res_count = active.iter().filter(|&&a| a).count();
+
+        for r in 0..t {
+            let q_row = &iq_f32[r * heads * dim..(r + 1) * heads * dim];
+            let scores: Vec<f32> = (0..nb)
+                .map(|b| {
+                    if active[b] {
+                        cpu_ssd_indexer_block_score(
+                            q_row,
+                            &plane_f32,
+                            &bt_vals,
+                            rows_per_page,
+                            heads,
+                            dim,
+                            scale,
+                            b,
+                        )
+                    } else {
+                        -1.0
+                    }
+                })
+                .collect();
+            let want_res = cpu_select_topk_from_scores(&scores, &active, topk);
+            let got_res = &got_res_ids[r * topk..(r + 1) * topk];
+
+            // Critical residency invariant: ZERO cold blocks may ever appear in dual.0.
+            for (k, &id) in got_res.iter().enumerate() {
+                if id == -1 {
+                    assert!(
+                        k >= res_count,
+                        "T={t} nb={nb} kind={kind} r={r} k={k}: unexpected -1 before res_count={res_count}"
+                    );
+                } else {
+                    let bu = id as usize;
+                    assert!(
+                        bu < nb && active[bu],
+                        "T={t} nb={nb} kind={kind} r={r} k={k}: leaked COLD block {id}!"
+                    );
+                }
+            }
+            assert_eq!(
+                got_res,
+                want_res.as_slice(),
+                "T={t} nb={nb} kind={kind} r={r}: dual.0 (out_resident) diverged from CPU reference"
+            );
+        }
+    }
+
+    // Case 2: Adversarial all-zero-score tie (`iq = all zeros` -> every block scores 0.0f!).
+    // Blocks 0..64 are strictly COLD so earliest-ID tie-breaking would leak cold blocks
+    // immediately if cold gating failed, while `dual.1` must still select 0..topk.
+    for &(t, nb, sparse) in &[
+        (1usize, 4096usize, true),
+        (7, 4096, false),
+        (8, 4096, false),
+        (1, 20_000, true),
+        (7, 20_000, false),
+        (8, 20_000, false),
+    ] {
+        let iq_zero =
+            MxArray::zeros(&[t as i64, heads as i64, dim as i64], Some(DType::BFloat16)).unwrap();
+        let r2l = MxArray::zeros(&[t as i64], Some(DType::Int32)).unwrap();
+        let nb_arr = MxArray::from_int32(&vec![nb as i32; t], &[t as i64]).unwrap();
+
+        let res_words = if sparse {
+            // 150 resident blocks starting at block 64 (< topk).
+            build_resident_bitmap(nb, |b| (64..64 + 150 * 7).contains(&b) && (b - 64) % 7 == 0)
+        } else {
+            // > topk resident blocks starting at block 64 (0..64 strictly cold).
+            build_resident_bitmap(nb, |b| b >= 64 && b % 3 == 1)
+        };
+        let res_arr = MxArray::from_uint32(&res_words, &[res_words.len() as i64]).unwrap();
+
+        let plain_ids =
+            km::paged_indexer_select(&iq_zero, &plane_bf16, &bt, &r2l, &nb_arr, topk, nb)
+                .unwrap()
+                .expect("paged_indexer_select zero-tie must succeed on Metal")
+                .to_int32()
+                .unwrap()
+                .to_vec();
+        let (dual_res, dual_all) = km::paged_indexer_select_dual(
+            &iq_zero,
+            &plane_bf16,
+            &bt,
+            &r2l,
+            &nb_arr,
+            &res_arr,
+            topk,
+            nb,
+        )
+        .unwrap()
+        .expect("paged_indexer_select_dual zero-tie must succeed on Metal");
+        let got_res_ids = dual_res.to_int32().unwrap().to_vec();
+        let got_all_ids = dual_all.to_int32().unwrap().to_vec();
+
+        assert_eq!(
+            got_all_ids, plain_ids,
+            "zero-tie T={t} nb={nb} sparse={sparse}: dual.1 must match paged_indexer_select bit-for-bit"
+        );
+
+        let mut expected_res: Vec<i32> = (0..nb)
+            .filter(|&b| cpu_is_resident(b, &res_words))
+            .take(topk)
+            .map(|b| b as i32)
+            .collect();
+        expected_res.resize(topk, -1);
+
+        for r in 0..t {
+            let got = &got_res_ids[r * topk..(r + 1) * topk];
+            for &id in got {
+                if id >= 0 {
+                    assert!(
+                        cpu_is_resident(id as usize, &res_words),
+                        "zero-tie T={t} nb={nb} sparse={sparse} r={r}: leaked COLD block {id}!"
+                    );
+                }
+            }
+            assert_eq!(
+                got,
+                expected_res.as_slice(),
+                "zero-tie T={t} nb={nb} sparse={sparse} r={r}: expected earliest resident blocks only"
+            );
+        }
+    }
+}
+
+#[test]
+fn ssd_kv_true_lru_evicts_oldest_and_updates_resident_bits() {
+    if !mlx_core::accelerator::host_has_metal() {
+        return;
+    }
+
+    // Part 1: True LRU policy (`set_evict_policy_lru_for_test(true)`).
+    let mut lru_pool = SsdKvPool::new(1, 4, 32).unwrap();
+    lru_pool.set_evict_policy_lru_for_test(true);
+
+    // Write blocks 0, 1, 2, 3 -> LRU order: head 3 -> 2 -> 1 -> 0 tail.
+    for b in 0..4usize {
+        let tok_slot = lru_pool
+            .prepare_write_single(0, b * SSD_KV_PAGE_TOKENS)
+            .unwrap();
+        assert!(tok_slot >= 0);
+    }
+    let bits_full = lru_pool
+        .resident_bits_array(0)
+        .unwrap()
+        .to_uint32()
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        bits_full[0] & 0x1F,
+        0b0_1111,
+        "blocks 0..4 must be resident"
+    );
+
+    // Touch block 0 -> moves 0 to MRU so 1 becomes LRU (head 0 -> 3 -> 2 -> 1 tail).
+    lru_pool
+        .ensure_blocks_resident_and_build_table(0, &[0], 4)
+        .unwrap();
+
+    // Write block 4 -> MUST evict block 1 (NOT block 0!).
+    let tok_slot4 = lru_pool
+        .prepare_write_single(0, 4 * SSD_KV_PAGE_TOKENS)
+        .unwrap();
+    assert!(tok_slot4 >= 0);
+
+    let l2s = lru_pool.layer_logical_to_slot_for_test(0);
+    assert_eq!(l2s[1], -1, "LRU must evict oldest untouched block 1");
+    assert!(l2s[0] >= 0, "LRU must retain recently touched block 0");
+    assert!(l2s[2] >= 0, "LRU must retain block 2");
+    assert!(l2s[3] >= 0, "LRU must retain block 3");
+    assert!(l2s[4] >= 0, "LRU must map newly written block 4");
+
+    let bits_lru = lru_pool
+        .resident_bits_array(0)
+        .unwrap()
+        .to_uint32()
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        bits_lru[0] & 0x1F,
+        (1u32 << 0) | (1u32 << 2) | (1u32 << 3) | (1u32 << 4),
+        "LRU resident_bits_array must have {{0, 2, 3, 4}} set and bit 1 cleared (got {:#x})",
+        bits_lru[0]
+    );
+
+    // Part 2: Clock policy (`set_evict_policy_lru_for_test(false)`) on the exact same
+    // sequence: all 4 slots start with referenced=1 and hand=0, so touching block 0
+    // leaves referenced=[1,1,1,1] and Clock sweeps & evicts slot 0 (block 0)!
+    let mut clock_pool = SsdKvPool::new(1, 4, 32).unwrap();
+    clock_pool.set_evict_policy_lru_for_test(false);
+    for b in 0..4usize {
+        clock_pool
+            .prepare_write_single(0, b * SSD_KV_PAGE_TOKENS)
+            .unwrap();
+    }
+    clock_pool
+        .ensure_blocks_resident_and_build_table(0, &[0], 4)
+        .unwrap();
+    clock_pool
+        .prepare_write_single(0, 4 * SSD_KV_PAGE_TOKENS)
+        .unwrap();
+
+    let clock_l2s = clock_pool.layer_logical_to_slot_for_test(0);
+    assert_eq!(
+        clock_l2s[0], -1,
+        "Clock hand starting at slot 0 must evict block 0 after clearing referenced bits"
+    );
+    assert!(clock_l2s[1] >= 0, "Clock must retain block 1");
+    assert!(clock_l2s[2] >= 0, "Clock must retain block 2");
+    assert!(clock_l2s[3] >= 0, "Clock must retain block 3");
+    assert!(clock_l2s[4] >= 0, "Clock must map newly written block 4");
+
+    let bits_clock = clock_pool
+        .resident_bits_array(0)
+        .unwrap()
+        .to_uint32()
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        bits_clock[0] & 0x1F,
+        (1u32 << 1) | (1u32 << 2) | (1u32 << 3) | (1u32 << 4),
+        "Clock resident_bits_array must have {{1, 2, 3, 4}} set and bit 0 cleared (got {:#x})",
+        bits_clock[0]
+    );
+}
+
+#[test]
+fn ssd_kv_async_prefetch_wave_multi_layer_roundtrip_and_abort() {
+    if !mlx_core::accelerator::host_has_metal() {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 4;
+    const HOT_SLOTS: u32 = 8;
+    const MAX_TOKENS: u32 = 64; // 16 logical blocks
+
+    let mut pool = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    // Write tagged records for blocks 0..12 across all 4 layers -> spills blocks 0..4 to disk.
+    for b in 0..12u32 {
+        let pos = (b as usize) * SSD_KV_PAGE_TOKENS;
+        for layer in 0..NUM_LAYERS {
+            let tok_slot = pool.prepare_write_single(layer, pos).unwrap();
+            let slot = (tok_slot / (SSD_KV_PAGE_TOKENS as i32)) as u32;
+            let rec = make_tagged_record(layer, b, 1);
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+            unsafe {
+                pool.planes_for_test()
+                    .write_kv_slot(layer, slot, &rec)
+                    .unwrap();
+            }
+        }
+    }
+    pool.drain_writer_for_test().unwrap();
+
+    // Confirm blocks 0..4 are cold on disk in every layer.
+    for layer in 0..NUM_LAYERS {
+        let l2s = pool.layer_logical_to_slot_for_test(layer);
+        let on_disk = pool.layer_on_disk_for_test(layer);
+        let bits = pool
+            .resident_bits_array(layer)
+            .unwrap()
+            .to_uint32()
+            .unwrap()
+            .to_vec();
+        for b in 0..4usize {
+            assert_eq!(l2s[b], -1, "layer {layer} block {b} should be cold on disk");
+            assert_ne!(
+                on_disk[b], 0,
+                "layer {layer} block {b} must be marked on_disk"
+            );
+            assert_eq!(
+                (bits[0] >> b) & 1,
+                0,
+                "layer {layer} resident_bits[{b}] must be 0"
+            );
+        }
+    }
+
+    // Phase 1: Multi-layer async prefetch wave roundtrip.
+    let reqs: [(usize, &[u32]); 4] = [(0, &[0, 1]), (1, &[0, 2]), (2, &[1, 3]), (3, &[0, 1, 2])];
+    let reads_before = pool.stats().ssd_read_blocks;
+    let mut wave = pool
+        .begin_async_prefetch_wave(48, &reqs, 12, None, 2)
+        .unwrap();
+    for &(layer, req_blocks) in &reqs {
+        let count = pool
+            .finish_async_prefetch_wave_layer(&mut wave, layer)
+            .unwrap();
+        assert_eq!(
+            count,
+            Some(req_blocks.len()),
+            "layer {layer}: expected {} blocks prefetched",
+            req_blocks.len()
+        );
+    }
+    pool.finish_async_prefetch_wave(wave).unwrap();
+
+    let total_req_blocks: u64 = reqs.iter().map(|(_, bs)| bs.len() as u64).sum();
+    assert!(
+        pool.stats().ssd_read_blocks >= reads_before + total_req_blocks,
+        "expected ssd_read_blocks to increase by at least {total_req_blocks}, got {} -> {}",
+        reads_before,
+        pool.stats().ssd_read_blocks
+    );
+
+    for &(layer, req_blocks) in &reqs {
+        let bits = pool
+            .resident_bits_array(layer)
+            .unwrap()
+            .to_uint32()
+            .unwrap()
+            .to_vec();
+        for &b in req_blocks {
+            assert_eq!(
+                (bits[0] >> b) & 1,
+                1,
+                "layer {layer} block {b} must be set in resident_bits after wave"
+            );
+            let slot = pool.layer_logical_to_slot_for_test(layer)[b as usize];
+            assert!(slot >= 0, "layer {layer} block {b} must be hot after wave");
+            let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+            unsafe {
+                pool.planes_for_test()
+                    .read_kv_slot(layer, slot as u32, &mut actual)
+                    .unwrap();
+            }
+            assert_eq!(
+                actual,
+                make_tagged_record(layer, b, 1),
+                "layer {layer} block {b} KV+scale bytes corrupted after async prefetch wave"
+            );
+        }
+    }
+
+    // Phase 2: Spill blocks 0..4 again, launch another wave, and immediately abort it.
+    let upper_hot: [u32; 8] = [4, 5, 6, 7, 8, 9, 10, 11];
+    for layer in 0..NUM_LAYERS {
+        pool.ensure_blocks_resident_and_build_table(layer, &upper_hot, 12)
+            .unwrap();
+        pool.unpin_layer(layer);
+    }
+    pool.drain_writer_for_test().unwrap();
+
+    let wave2 = pool
+        .begin_async_prefetch_wave(48, &reqs, 12, None, 2)
+        .unwrap();
+    pool.abort_async_prefetch_wave(wave2);
+
+    // Subsequent writes + full `hot_slots = 8` fault-in MUST succeed with ZERO leaked
+    // `pinned = 2` slots (requesting all 8 hot slots simultaneously proves 0/8 leaked!).
+    let all_hot_probe: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    for layer in 0..NUM_LAYERS {
+        let tok_slot = pool.prepare_write_single(layer, 48).unwrap();
+        assert!(
+            tok_slot >= 0,
+            "layer {layer}: prepare_write_single failed after abort"
+        );
+        pool.ensure_blocks_resident_and_build_table(layer, &all_hot_probe, 13)
+            .unwrap();
+        for b in 0..4u32 {
+            let slot = pool.layer_logical_to_slot_for_test(layer)[b as usize];
+            assert!(slot >= 0);
+            let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+            unsafe {
+                pool.planes_for_test()
+                    .read_kv_slot(layer, slot as u32, &mut actual)
+                    .unwrap();
+            }
+            assert_eq!(
+                actual,
+                make_tagged_record(layer, b, 1),
+                "layer {layer} block {b} corrupted after wave abort + reload"
+            );
+        }
+    }
+}
+
+#[test]
+fn ssd_kv_layer_grouped_prefill_matches_in_ram_paged_bit_exact() {
+    if !metal_ssd_kv_available()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+
+    // 8 layers = 2 QSA layers (3, 7).
+    // prompt = 256 tokens (64 blocks), hot_slots = 48 (192 hot tokens):
+    //   prompt_blocks (64) > hot_slots (48),
+    //   total_slots = 2 * 48 = 96 >= 64,
+    //   planned_width = (96 / 64).min(2) = 1 < num_qsa (2)
+    //   -> 2 layer groups exercising multi-group `LayerBoundaryFile`!
+    // chunk_size = 128 -> 2 chunks ([0..128], [128..256]) across the boundary file.
+    let prompt = varied_tokens(256, 0x2468_1357_9BDF_0246, c.vocab_size);
+    let ar_tokens = varied_tokens(4, 0xCAFE_BABE_1234_5678, c.vocab_size);
+    let verify_tokens = varied_tokens(6, 0xDEAD_BEEF_8765_4321, c.vocab_size);
+    let post_rb_tokens = varied_tokens(2, 0x0102_0304_0506_0708, c.vocab_size);
+    let tap_layers = [1usize, 3, 5, 7]; // spans both Group 0 (0..4) and Group 1 (4..8)
+
+    let mut reference = new_in_ram_decoder(dir, c, 16);
+    let mut candidate = new_ssd_kv_decoder(dir, c, 48, 1024);
+    candidate.prefill_chunk_size = 128;
+    candidate.set_ssd_kv_prefetch_for_test(Some(false));
+
+    reference
+        .set_hidden_taps_with_mode(Some(&tap_layers), decoder::hidden_taps::TapMode::StreamMean)
+        .unwrap();
+    candidate
+        .set_hidden_taps_with_mode(Some(&tap_layers), decoder::hidden_taps::TapMode::StreamMean)
+        .unwrap();
+
+    reference
+        .prefill_chunk(&prompt[..128], None, false)
+        .unwrap();
+    let ref_prefill_logits = reference.prefill_chunk(&prompt[128..], None, true).unwrap();
+    let cand_prefill_logits = candidate
+        .prefill_ssd_kv_layer_grouped(&prompt, true)
+        .unwrap();
+
+    // Verify zero attention fault-in reads beyond sequential post-prefill warmup
+    // and zero prefill sub-tiles during layer-grouped prefill!
+    let prefill_stats = candidate.ssd_kv.as_ref().unwrap().stats().clone();
+    assert!(
+        prefill_stats.prefill_warm_read_blocks > 0,
+        "layer-grouped prefill must record warmup reads (got {prefill_stats:?})"
+    );
+    assert_eq!(
+        prefill_stats.ssd_read_blocks, prefill_stats.prefill_warm_read_blocks,
+        "layer-grouped prefill must perform zero attention fault-in reads beyond warmup (got {prefill_stats:?})"
+    );
+    assert_eq!(
+        prefill_stats.ssd_read_bytes,
+        prefill_stats.prefill_warm_read_blocks * (SSD_KV_RECORD_BYTES as u64),
+        "ssd_read_bytes must equal prefill_warm_read_blocks * SSD_KV_RECORD_BYTES (got {prefill_stats:?})"
+    );
+    assert!(
+        prefill_stats.ssd_reads > 0,
+        "layer-grouped prefill warmup must record ssd_reads > 0 (got {prefill_stats:?})"
+    );
+    assert_eq!(
+        prefill_stats.prefill_sub_tiles, 0,
+        "layer-grouped prefill must perform 0 sub-tiles (got {prefill_stats:?})"
+    );
+    assert!(
+        candidate.ssd_kv.as_ref().unwrap().has_cold_blocks(0)
+            && candidate.ssd_kv.as_ref().unwrap().has_cold_blocks(1),
+        "expected spilled cold blocks on both QSA layers after layer-grouped prefill"
+    );
+
+    assert_logits_bit_exact(
+        &cand_prefill_logits,
+        &ref_prefill_logits,
+        "layer-grouped prefill final logits",
+    );
+
+    // Assert BIT-EXACT HiddenTaps across both layer groups and both chunks.
+    let ref_taps = reference.take_hidden_taps();
+    let cand_taps = candidate.take_hidden_taps();
+    assert_eq!(cand_taps.len(), ref_taps.len(), "tap pass count mismatch");
+    assert_eq!(cand_taps.len(), 2, "expected 2 chunk tap passes");
+    for (p_idx, (ct, rt)) in cand_taps.iter().zip(ref_taps.iter()).enumerate() {
+        assert_eq!(ct.first, rt.first, "tap pass {p_idx} first-row mismatch");
+        assert_eq!(ct.hidden.len(), rt.hidden.len());
+        for (l_idx, (ch, rh)) in ct.hidden.iter().zip(rt.hidden.iter()).enumerate() {
+            assert_logits_bit_exact(
+                ch,
+                rh,
+                &format!(
+                    "layer-grouped prefill tap pass={p_idx} layer={}",
+                    tap_layers[l_idx]
+                ),
+            );
+        }
+    }
+
+    // 4 AR decode steps -> BIT-EXACT.
+    for (step_idx, &tok) in ar_tokens.iter().enumerate() {
+        let rl = reference.step(tok).unwrap();
+        let cl = candidate.step(tok).unwrap();
+        assert_logits_bit_exact(
+            &cl,
+            &rl,
+            &format!("layer-grouped post-prefill AR step {step_idx}"),
+        );
+    }
+
+    // 1 verify_chunk (6 rows) -> BIT-EXACT.
+    let base_before_verify = reference.history.len();
+    assert_eq!(candidate.history.len(), base_before_verify);
+    let (ref_v_logits, ref_v_states) = reference.verify_chunk(&verify_tokens).unwrap();
+    let (cand_v_logits, cand_v_states) = candidate.verify_chunk(&verify_tokens).unwrap();
+    for row in 0..verify_tokens.len() as i64 {
+        let rr = ref_v_logits.slice_axis(0, row, row + 1).unwrap();
+        let cr = cand_v_logits.slice_axis(0, row, row + 1).unwrap();
+        assert_logits_bit_exact(&cr, &rr, &format!("layer-grouped verify row {row}"));
+    }
+
+    // Roll back to keep = 3 (non-4-aligned frontier) + 2 AR decode steps -> BIT-EXACT.
+    let keep = 3usize;
+    reference
+        .paged
+        .as_mut()
+        .unwrap()
+        .rollback_last_tokens((verify_tokens.len() - keep) as u32)
+        .unwrap();
+    reference.restore_state(ref_v_states[keep - 1].clone());
+
+    candidate
+        .ssd_kv
+        .as_mut()
+        .unwrap()
+        .rollback_to_len(base_before_verify + keep)
+        .unwrap();
+    candidate.restore_state(cand_v_states[keep - 1].clone());
+
+    for (step_idx, &tok) in post_rb_tokens.iter().enumerate() {
+        let rl = reference.step(tok).unwrap();
+        let cl = candidate.step(tok).unwrap();
+        assert_logits_bit_exact(
+            &cl,
+            &rl,
+            &format!("layer-grouped post-rollback AR step {step_idx}"),
+        );
+    }
+}
+
+#[test]
+fn ssd_kv_step_ahead_decode_and_auto_default_preserve_coherence() {
+    if !metal_ssd_kv_available()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let (dir, base_cfg) = metal_qsa_int8_fixture();
+
+    // Small sparse-eligible config: indexer_budget = 8 -> topk = 2,
+    // 8 layers = 2 QSA layers, hot_slots = 4, prompt = 24 tokens (6 blocks > hot_slots = 4
+    // AND nb = 6 > topk = 2) so sparse cold selection + prefetch ACTUALLY triggers!
+    let mut c = base_cfg.clone();
+    c.indexer_budget = 8;
+    assert_eq!(c.indexer_n_heads, 4);
+    assert_eq!(c.indexer_head_dim, 128);
+    assert_eq!(c.indexer_compress_ratio, 4);
+    assert_eq!(full_attention_layers(&c), 2);
+
+    let prompt = varied_tokens(24, 0x7777_8888_9999_AAAA, c.vocab_size);
+    let ar_tokens = varied_tokens(4, 0x1122_3344_5566_7788, c.vocab_size);
+    let verify_tokens = varied_tokens(4, 0xAABB_CCDD_EEFF_0011, c.vocab_size);
+    let post_rb_tokens = varied_tokens(2, 0x55AA_33CC_0F0F_F0F0, c.vocab_size);
+    let keep = 2usize;
+
+    // Build in-RAM LayerKVPool reference trajectory once.
+    let mut reference = new_in_ram_decoder(dir, &c, 8);
+    let ref_prefill = reference.prefill_chunk(&prompt, None, true).unwrap();
+    let ref_ar: Vec<MxArray> = ar_tokens
+        .iter()
+        .map(|&tok| reference.step(tok).unwrap())
+        .collect();
+    let base_before_verify = reference.history.len();
+    let (ref_verify, ref_v_states) = reference.verify_chunk(&verify_tokens).unwrap();
+    reference
+        .paged
+        .as_mut()
+        .unwrap()
+        .rollback_last_tokens((verify_tokens.len() - keep) as u32)
+        .unwrap();
+    reference.restore_state(ref_v_states[keep - 1].clone());
+    let ref_post_rb: Vec<MxArray> = post_rb_tokens
+        .iter()
+        .map(|&tok| reference.step(tok).unwrap())
+        .collect();
+
+    // Helper to run one prefetch setting end-to-end:
+    // prefill -> 4 AR -> verify -> rollback -> 2 AR -> reset -> post-reset reuse.
+    // `setting`: `None` leaves `Decoder::new`'s default `Auto` untouched, `Some(val)` calls
+    // `set_ssd_kv_prefetch_for_test(val)`.
+    let run_setting = |label: &str,
+                       setting: Option<Option<bool>>,
+                       assert_bit_exact: bool,
+                       require_ssd_reads: bool| {
+        let mut cand = new_ssd_kv_decoder(dir, &c, 4, 256);
+        if let Some(opt) = setting {
+            cand.set_ssd_kv_prefetch_for_test(opt);
+        }
+
+        let cand_prefill = cand.prefill_ssd_kv_layer_grouped(&prompt, true).unwrap();
+        assert_logits_bit_exact(
+            &cand_prefill,
+            &ref_prefill,
+            &format!("{label} prefill logits"),
+        );
+        assert!(
+            cand.ssd_kv.as_ref().unwrap().has_cold_blocks(0)
+                && cand.ssd_kv.as_ref().unwrap().has_cold_blocks(1),
+            "{label}: expected cold blocks on both QSA layers after prefill"
+        );
+
+        for (step_idx, &tok) in ar_tokens.iter().enumerate() {
+            let cl = cand.step(tok).unwrap();
+            let step_label = format!("{label} AR step {step_idx}");
+            if assert_bit_exact {
+                assert_logits_bit_exact(&cl, &ref_ar[step_idx], &step_label);
+            } else {
+                assert_logits_all_finite(&cl, &step_label);
+            }
+        }
+
+        let (cand_verify, cand_v_states) = cand.verify_chunk(&verify_tokens).unwrap();
+        assert_eq!(cand_v_states.len(), verify_tokens.len());
+        for row in 0..verify_tokens.len() as i64 {
+            let cr = cand_verify.slice_axis(0, row, row + 1).unwrap();
+            let row_label = format!("{label} verify row {row}");
+            if assert_bit_exact {
+                let rr = ref_verify.slice_axis(0, row, row + 1).unwrap();
+                assert_logits_bit_exact(&cr, &rr, &row_label);
+            } else {
+                assert_logits_all_finite(&cr, &row_label);
+            }
+        }
+
+        // Rollback + post-rollback AR steps.
+        cand.ssd_kv
+            .as_mut()
+            .unwrap()
+            .rollback_to_len(base_before_verify + keep)
+            .unwrap();
+        cand.restore_state(cand_v_states[keep - 1].clone());
+        assert_eq!(cand.history.len(), base_before_verify + keep);
+
+        for (step_idx, &tok) in post_rb_tokens.iter().enumerate() {
+            let cl = cand.step(tok).unwrap();
+            let step_label = format!("{label} post-rollback AR step {step_idx}");
+            if assert_bit_exact {
+                assert_logits_bit_exact(&cl, &ref_post_rb[step_idx], &step_label);
+            } else {
+                assert_logits_all_finite(&cl, &step_label);
+            }
+        }
+
+        let stats = cand.ssd_kv.as_ref().unwrap().stats().clone();
+        if require_ssd_reads {
+            assert!(
+                stats.ssd_read_blocks > 0,
+                "{label}: expected ssd_read_blocks > 0, got {stats:?}"
+            );
+        }
+
+        // Clean reset + post-reset reuse (must abort/clear wave state cleanly).
+        cand.reset();
+        cand.ssd_kv.as_mut().unwrap().reset().unwrap();
+        assert!(cand.history.is_empty());
+        assert!(cand.ssd_kv.as_ref().unwrap().request_tokens().is_empty());
+
+        let reuse_prefill = cand.prefill_ssd_kv_layer_grouped(&prompt, true).unwrap();
+        assert_logits_bit_exact(
+            &reuse_prefill,
+            &ref_prefill,
+            &format!("{label} post-reset reuse prefill"),
+        );
+        for (step_idx, &tok) in ar_tokens.iter().take(2).enumerate() {
+            let cl = cand.step(tok).unwrap();
+            let step_label = format!("{label} post-reset reuse AR step {step_idx}");
+            if assert_bit_exact {
+                assert_logits_bit_exact(&cl, &ref_ar[step_idx], &step_label);
+            } else {
+                assert_logits_all_finite(&cl, &step_label);
+            }
+        }
+    };
+
+    // 1. Default Decoder::new (`Auto`) on tiny pool (< 2048 hot_slots) -> stays Off -> BIT-EXACT!
+    run_setting("default_auto", None, true, false);
+    // 2. Explicit `None` (`Auto`) -> stays Off on tiny pool -> BIT-EXACT!
+    run_setting("explicit_auto", Some(None), true, false);
+    // 3. Explicit `Some(false)` (`Off`) -> BIT-EXACT!
+    run_setting("explicit_off", Some(Some(false)), true, false);
+    // 4. Explicit `Some(true)` (`On`, unbiased step_ahead multi-layer ReadWave) ->
+    //    finite logits, ssd_read_blocks > 0, clean rollback, reset, and post-reset reuse!
+    run_setting("step_ahead_on", Some(Some(true)), false, true);
+}
+
+#[test]
+fn ssd_kv_stale_prefetch_handles_rejected_after_reset_and_rollback() {
+    if !mlx_core::accelerator::host_has_metal() {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 8;
+    const MAX_TOKENS: u32 = 64; // 16 logical blocks
+
+    let fill_and_spill = |pool: &mut SsdKvPool, num_blocks: u32, version: u8| {
+        pool.reset().unwrap();
+        pool.set_evict_policy_lru_for_test(true);
+        let toks = vec![1u32; (num_blocks as usize) * SSD_KV_PAGE_TOKENS];
+        pool.record_tokens(&toks).unwrap();
+        for b in 0..num_blocks {
+            let pos = (b as usize) * SSD_KV_PAGE_TOKENS;
+            for layer in 0..NUM_LAYERS {
+                let tok_slot = pool.prepare_write_single(layer, pos).unwrap();
+                let slot = (tok_slot / (SSD_KV_PAGE_TOKENS as i32)) as u32;
+                let rec = make_tagged_record(layer, b, version);
+                // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+                unsafe {
+                    pool.planes_for_test()
+                        .write_kv_slot(layer, slot, &rec)
+                        .unwrap();
+                }
+            }
+        }
+        pool.drain_writer_for_test().unwrap();
+    };
+
+    let write_and_verify_fresh_hot = |pool: &mut SsdKvPool, layers: &[usize], version: u8| {
+        for &layer in layers {
+            for b in 0..HOT_SLOTS {
+                let pos = (b as usize) * SSD_KV_PAGE_TOKENS;
+                let tok_slot = pool.prepare_write_single(layer, pos).unwrap();
+                let slot = (tok_slot / (SSD_KV_PAGE_TOKENS as i32)) as u32;
+                let rec = make_tagged_record(layer, b, version);
+                // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+                unsafe {
+                    pool.planes_for_test()
+                        .write_kv_slot(layer, slot, &rec)
+                        .unwrap();
+                }
+            }
+            assert_eq!(
+                pool.layer_free_slots_len_for_test(layer),
+                0,
+                "layer {layer}: free_slots must be 0 after filling all {HOT_SLOTS} hot slots"
+            );
+            for b in 0..HOT_SLOTS {
+                let slot = pool.layer_logical_to_slot_for_test(layer)[b as usize];
+                assert!(slot >= 0, "layer {layer} block {b} must remain hot");
+                let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+                // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+                unsafe {
+                    pool.planes_for_test()
+                        .read_kv_slot(layer, slot as u32, &mut actual)
+                        .unwrap();
+                }
+                assert_eq!(
+                    actual,
+                    make_tagged_record(layer, b, version),
+                    "layer {layer} block {b} corrupted after stale abort"
+                );
+            }
+        }
+    };
+
+    let mut pool = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+    let reqs: [(usize, &[u32]); 2] = [(0, &[0, 1]), (1, &[0, 2])];
+
+    // 1. Reset invalidates multi-layer PendingSsdPrefetchWave (finish_layer/finish -> Err, abort -> clean).
+    fill_and_spill(&mut pool, 12, 2);
+    let mut wave_reset = pool
+        .begin_async_prefetch_wave(48, &reqs, 12, None, 2)
+        .unwrap();
+    pool.reset().unwrap();
+    assert!(
+        pool.finish_async_prefetch_wave_layer(&mut wave_reset, 0)
+            .is_err(),
+        "finish_async_prefetch_wave_layer must reject stale handle after reset()"
+    );
+    assert!(
+        pool.finish_async_prefetch_wave(wave_reset).is_err(),
+        "finish_async_prefetch_wave must reject stale handle after reset()"
+    );
+
+    fill_and_spill(&mut pool, 12, 2);
+    let wave_reset_abort = pool
+        .begin_async_prefetch_wave(48, &reqs, 12, None, 2)
+        .unwrap();
+    pool.reset().unwrap();
+    pool.abort_async_prefetch_wave(wave_reset_abort);
+    write_and_verify_fresh_hot(&mut pool, &[0, 1], 22);
+
+    // 2. Rollback invalidates PendingSsdPrefetchWave.
+    fill_and_spill(&mut pool, 12, 4);
+    let mut wave_rb = pool
+        .begin_async_prefetch_wave(48, &reqs, 12, None, 2)
+        .unwrap();
+    pool.rollback_to_len(40).unwrap();
+    assert!(
+        pool.finish_async_prefetch_wave_layer(&mut wave_rb, 0)
+            .is_err(),
+        "finish_async_prefetch_wave_layer must reject stale handle after rollback_to_len()"
+    );
+    assert!(
+        pool.finish_async_prefetch_wave(wave_rb).is_err(),
+        "finish_async_prefetch_wave must reject stale handle after rollback_to_len()"
+    );
+
+    // 3. Non-destructive cross-pool wave rejection + clean recovery on BOTH pools.
+    let mut pool_a = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+    let mut pool_b = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+    write_and_verify_fresh_hot(&mut pool_b, &[0, 1], 77);
+
+    // Start `wave_a` on `pool_a`, pass `&mut wave_a` to `pool_b` (must reject non-destructively!).
+    fill_and_spill(&mut pool_a, 12, 6);
+    let mut wave_a = pool_a
+        .begin_async_prefetch_wave(48, &reqs, 12, None, 2)
+        .unwrap();
+    assert!(
+        pool_b
+            .finish_async_prefetch_wave_layer(&mut wave_a, 0)
+            .is_err(),
+        "pool_b.finish_async_prefetch_wave_layer must reject pool_a handle"
+    );
+
+    // `pool_a` MUST still commit `wave_a` cleanly WITHOUT resetting `pool_a`!
+    assert_eq!(
+        pool_a
+            .finish_async_prefetch_wave_layer(&mut wave_a, 0)
+            .unwrap(),
+        Some(2),
+        "pool_a must still commit layer 0 after non-destructive cross-pool rejection"
+    );
+    assert_eq!(
+        pool_a
+            .finish_async_prefetch_wave_layer(&mut wave_a, 1)
+            .unwrap(),
+        Some(2),
+        "pool_a must still commit layer 1 after non-destructive cross-pool rejection"
+    );
+    pool_a.finish_async_prefetch_wave(wave_a).expect(
+        "pool_a.finish_async_prefetch_wave must succeed cleanly after cross-pool rejection",
+    );
+    for &(layer, blocks) in &reqs {
+        for &b in blocks {
+            let slot = pool_a.layer_logical_to_slot_for_test(layer)[b as usize];
+            assert!(slot >= 0, "pool_a layer {layer} block {b} must be hot");
+            let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+            unsafe {
+                pool_a
+                    .planes_for_test()
+                    .read_kv_slot(layer, slot as u32, &mut actual)
+                    .unwrap();
+            }
+            assert_eq!(
+                actual,
+                make_tagged_record(layer, b, 6),
+                "pool_a layer {layer} block {b} corrupted after cross-pool rejection + commit"
+            );
+        }
+    }
+
+    // Cross-pool `finish_async_prefetch_wave` and `abort_async_prefetch_wave` must also reject/ignore
+    // without touching `pool_b`'s hot slots.
+    fill_and_spill(&mut pool_a, 12, 7);
+    let wave_a2 = pool_a
+        .begin_async_prefetch_wave(48, &reqs, 12, None, 2)
+        .unwrap();
+    assert!(
+        pool_b.finish_async_prefetch_wave(wave_a2).is_err(),
+        "pool_b.finish_async_prefetch_wave must reject pool_a handle"
+    );
+    fill_and_spill(&mut pool_a, 12, 8);
+    let wave_a3 = pool_a
+        .begin_async_prefetch_wave(48, &reqs, 12, None, 2)
+        .unwrap();
+    pool_b.abort_async_prefetch_wave(wave_a3);
+
+    // Verify `pool_b`'s existing hot slots and contents were completely untouched.
+    for layer in 0..NUM_LAYERS {
+        assert_eq!(
+            pool_b.layer_free_slots_len_for_test(layer),
+            0,
+            "pool_b layer {layer} free_slots mutated by cross-pool handle"
+        );
+        for b in 0..HOT_SLOTS {
+            let slot = pool_b.layer_logical_to_slot_for_test(layer)[b as usize];
+            assert!(slot >= 0, "pool_b layer {layer} block {b} evicted/dropped");
+            let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+            unsafe {
+                pool_b
+                    .planes_for_test()
+                    .read_kv_slot(layer, slot as u32, &mut actual)
+                    .unwrap();
+            }
+            assert_eq!(
+                actual,
+                make_tagged_record(layer, b, 77),
+                "pool_b layer {layer} block {b} mutated by cross-pool handle"
+            );
+        }
+    }
+
+    // Verify `pool_b` remains clean and able to run its own wave end-to-end!
+    fill_and_spill(&mut pool_b, 12, 88);
+    let mut wave_b = pool_b
+        .begin_async_prefetch_wave(48, &reqs, 12, None, 2)
+        .unwrap();
+    assert_eq!(
+        pool_b
+            .finish_async_prefetch_wave_layer(&mut wave_b, 0)
+            .unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        pool_b
+            .finish_async_prefetch_wave_layer(&mut wave_b, 1)
+            .unwrap(),
+        Some(2)
+    );
+    pool_b.finish_async_prefetch_wave(wave_b).unwrap();
+    for &(layer, blocks) in &reqs {
+        for &b in blocks {
+            let slot = pool_b.layer_logical_to_slot_for_test(layer)[b as usize];
+            assert!(slot >= 0, "pool_b layer {layer} block {b} must be hot");
+            let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+            unsafe {
+                pool_b
+                    .planes_for_test()
+                    .read_kv_slot(layer, slot as u32, &mut actual)
+                    .unwrap();
+            }
+            assert_eq!(
+                actual,
+                make_tagged_record(layer, b, 88),
+                "pool_b layer {layer} block {b} mismatch after own wave"
+            );
+        }
+    }
+
+    // Cleanly reset `pool_a` afterwards.
+    pool_a.reset().unwrap();
+}
+
+#[test]
+fn ssd_kv_layer_prefill_exit_failure_blocks_false_ok_reset_and_recovers() {
+    if !mlx_core::accelerator::host_has_metal() {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 8;
+    const MAX_TOKENS: u32 = 64;
+    const PROMPT_TOKENS: usize = 48; // 12 blocks > hot_slots = 8, total_slots = 16 -> width = 1
+    const PROMPT_BLOCKS: usize = PROMPT_TOKENS / SSD_KV_PAGE_TOKENS;
+
+    let mut pool = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+    let width = pool.enter_layer_prefill(PROMPT_TOKENS).unwrap();
+    assert_eq!(width, Some(1));
+    pool.record_tokens(&[1u32; PROMPT_TOKENS]).unwrap();
+
+    // Write tagged records into both layer groups' prefill windows and flush sequentially to swap.
+    for q in 0..NUM_LAYERS {
+        for b in 0..PROMPT_BLOCKS as u32 {
+            let rec = make_tagged_record(q, b, 15);
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+            unsafe {
+                pool.planes_for_test().write_kv_slot(q, b, &rec).unwrap();
+            }
+        }
+        pool.flush_layer_prefill_group(q, q + 1, PROMPT_BLOCKS, None)
+            .unwrap();
+    }
+
+    // Arm deterministic layer-1 allocation failure inside `exit_layer_prefill`.
+    {
+        let _fail_guard =
+            mlx_paged_attn::ssd_kv_planes::scoped_fail_exit_layer_prefill_at_layer(Some(1));
+        assert!(
+            pool.exit_layer_prefill_and_warm(PROMPT_BLOCKS, None)
+                .is_err(),
+            "exit_layer_prefill_and_warm must propagate layer-1 allocation failure"
+        );
+        // Once `exit_layer_prefill` dropped `prefill_window` and failed mid-allocation,
+        // `in_layer_prefill()` AND `has_normal_kv_planes()` must BOTH be false, and
+        // every window/normal op must reject calls until recovery succeeds!
+        assert!(
+            !pool.in_layer_prefill(),
+            "failed exit_layer_prefill_and_warm must leave in_layer_prefill() == false"
+        );
+        assert!(
+            !pool.has_normal_kv_planes(),
+            "failed exit_layer_prefill_and_warm must leave has_normal_kv_planes() == false"
+        );
+        assert!(pool.prepare_write_blocks(0, 0, 4).is_err());
+        assert!(pool.record_tokens(&[1u32]).is_err());
+        assert!(
+            pool.flush_layer_prefill_group(0, 1, PROMPT_BLOCKS, None)
+                .is_err()
+        );
+        // Critical invariant: while normal KV planes remain unallocated, `pool.reset()`
+        // MUST return Err instead of silently returning Ok(()) with missing KV planes!
+        assert!(
+            pool.reset().is_err(),
+            "pool.reset() must fail while exit_layer_prefill fault injection is still armed"
+        );
+        assert!(!pool.in_layer_prefill());
+        assert!(!pool.has_normal_kv_planes());
+        assert!(pool.prepare_write_blocks(0, 0, 4).is_err());
+        assert!(pool.record_tokens(&[1u32]).is_err());
+        assert!(
+            pool.flush_layer_prefill_group(0, 1, PROMPT_BLOCKS, None)
+                .is_err()
+        );
+    }
+
+    // After dropping the fault guard, `pool.reset()` MUST recover normal KV planes cleanly.
+    pool.reset()
+        .expect("pool.reset() must succeed once exit_layer_prefill fault is cleared");
+
+    // Verify normal writes and readback succeed across all layers after recovery.
+    for layer in 0..NUM_LAYERS {
+        for b in 0..HOT_SLOTS {
+            let pos = (b as usize) * SSD_KV_PAGE_TOKENS;
+            let tok_slot = pool.prepare_write_single(layer, pos).unwrap();
+            let slot = (tok_slot / (SSD_KV_PAGE_TOKENS as i32)) as u32;
+            let rec = make_tagged_record(layer, b, 99);
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+            unsafe {
+                pool.planes_for_test()
+                    .write_kv_slot(layer, slot, &rec)
+                    .unwrap();
+            }
+        }
+        for b in 0..HOT_SLOTS {
+            let slot = pool.layer_logical_to_slot_for_test(layer)[b as usize];
+            assert!(slot >= 0, "recovered layer {layer} block {b} must be hot");
+            let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+            unsafe {
+                pool.planes_for_test()
+                    .read_kv_slot(layer, slot as u32, &mut actual)
+                    .unwrap();
+            }
+            assert_eq!(
+                actual,
+                make_tagged_record(layer, b, 99),
+                "recovered layer {layer} block {b} readback mismatch"
+            );
+        }
+    }
+}
+
+#[test]
+fn ssd_kv_layer_prefill_combined_disk_budget_falls_back_to_chunked() {
+    if !metal_ssd_kv_available()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+
+    // Same 8-layer (2 QSA) geometry as `ssd_kv_layer_grouped_prefill_matches_in_ram_paged_bit_exact`:
+    // prompt = 256 (64 blocks), hot_slots = 48 -> planned_width = 1 < 2 (2 groups -> boundary file).
+    let prompt = varied_tokens(256, 0x3141_5926_5358_9793, c.vocab_size);
+
+    let mut reference = new_in_ram_decoder(dir, c, 16);
+    reference
+        .prefill_chunk(&prompt[..128], None, false)
+        .unwrap();
+    let ref_logits = reference.prefill_chunk(&prompt[128..], None, true).unwrap();
+
+    let mut candidate = new_ssd_kv_decoder(dir, c, 48, 1024);
+    candidate.prefill_chunk_size = 128;
+    candidate.set_ssd_kv_prefetch_for_test(Some(false));
+
+    let required_swap_bytes = candidate.ssd_kv.as_ref().unwrap().required_swap_bytes();
+    assert!(required_swap_bytes > 0);
+
+    // Override available swap space to cover SwapFile alone (+ 1024 B), NOT SwapFile + LayerBoundaryFile!
+    let _disk_guard = scoped_swap_free_space_override(Some(required_swap_bytes + 1024));
+
+    // Direct layer-grouped prefill must be cleanly refused BEFORE mutating pool state.
+    assert!(
+        candidate
+            .prefill_ssd_kv_layer_grouped(&prompt, true)
+            .is_err(),
+        "prefill_ssd_kv_layer_grouped must reject when free space cannot fit SwapFile + LayerBoundaryFile"
+    );
+    assert!(
+        candidate.history.is_empty(),
+        "refused layer-grouped prefill must leave decoder history untouched"
+    );
+    assert!(
+        candidate
+            .ssd_kv
+            .as_ref()
+            .unwrap()
+            .request_tokens()
+            .is_empty(),
+        "refused layer-grouped prefill must leave SsdKvPool untouched"
+    );
+
+    // `prefill_prompt` under the exact same override must fall back cleanly to chunk-first prefill
+    // and produce BIT-EXACT logits matching the in-RAM LayerKVPool reference!
+    let cand_logits = candidate.prefill_prompt(&prompt).unwrap();
+    assert_logits_bit_exact(
+        &cand_logits,
+        &ref_logits,
+        "chunk-first fallback prefill logits under tight combined disk budget",
+    );
+    let stats = candidate.ssd_kv.as_ref().unwrap().stats().clone();
+    assert_eq!(
+        stats.prefill_warm_read_blocks, 0,
+        "chunk-first fallback must NOT execute layer-grouped warmup (got {stats:?})"
+    );
+    assert!(
+        stats.evictions > 0,
+        "chunk-first fallback with 64 blocks > 48 hot_slots must spill to SSD (got {stats:?})"
+    );
+}
+
+#[test]
+fn ssd_kv_active_prefetch_conflicts_and_rollback_reclaims_reserved_slots() {
+    if !mlx_core::accelerator::host_has_metal() {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 8;
+    const MAX_TOKENS: u32 = 64; // 16 logical blocks
+
+    let mut pool = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+
+    let fill_and_spill = |pool: &mut SsdKvPool, num_blocks: u32, version: u8| {
+        pool.reset().unwrap();
+        pool.set_evict_policy_lru_for_test(true);
+        let toks = vec![1u32; (num_blocks as usize) * SSD_KV_PAGE_TOKENS];
+        pool.record_tokens(&toks).unwrap();
+        for b in 0..num_blocks {
+            let pos = (b as usize) * SSD_KV_PAGE_TOKENS;
+            for layer in 0..NUM_LAYERS {
+                let tok_slot = pool.prepare_write_single(layer, pos).unwrap();
+                let slot = (tok_slot / (SSD_KV_PAGE_TOKENS as i32)) as u32;
+                let rec = make_tagged_record(layer, b, version);
+                // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+                unsafe {
+                    pool.planes_for_test()
+                        .write_kv_slot(layer, slot, &rec)
+                        .unwrap();
+                }
+            }
+        }
+        pool.drain_writer_for_test().unwrap();
+    };
+
+    // 1. Overlapping begin_async_prefetch_wave and uncommitted layer ops are rejected.
+    fill_and_spill(&mut pool, 12, 1);
+    let reqs: [(usize, &[u32]); 2] = [(0, &[0, 1]), (1, &[0, 2])];
+    let mut wave = pool
+        .begin_async_prefetch_wave(48, &reqs, 12, None, 0)
+        .unwrap();
+
+    // Starting any second wave while `wave` is active must fail cleanly.
+    assert!(
+        pool.begin_async_prefetch_wave(48, &reqs, 12, None, 0)
+            .is_err(),
+        "second begin_async_prefetch_wave must fail while wave is active"
+    );
+
+    // Uncommitted layers 0 and 1 must reject conflicting write/residency calls.
+    assert!(pool.prepare_write_single(0, 48).is_err());
+    assert!(pool.prepare_write_blocks(0, 48, 4).is_err());
+    assert!(
+        pool.ensure_blocks_resident_and_build_table(0, &[0, 1], 12)
+            .is_err()
+    );
+    assert!(pool.prepare_write_single(1, 48).is_err());
+
+    // Committing layer 0 unlocks layer 0 for writes & inline residency while layer 1 stays guarded!
+    assert_eq!(
+        pool.finish_async_prefetch_wave_layer(&mut wave, 0).unwrap(),
+        Some(2)
+    );
+    let _ = pool.prepare_write_single(0, 48).unwrap();
+    let _ = pool
+        .ensure_blocks_resident_and_build_table(0, &[0, 1, 2, 3], 13)
+        .unwrap();
+    assert!(
+        pool.prepare_write_single(1, 48).is_err(),
+        "layer 1 must remain blocked while uncommitted in active wave"
+    );
+    assert_eq!(
+        pool.finish_async_prefetch_wave_layer(&mut wave, 1).unwrap(),
+        Some(2)
+    );
+    pool.finish_async_prefetch_wave(wave).unwrap();
+
+    // 2. Rollback while a wave has reserved `pinned == 2` slots MUST reclaim ALL reserved slots
+    //    so a full `HOT_SLOTS`-wide residency request succeeds afterward with zero leaked slots.
+    let full_working_set: Vec<u32> = (0..HOT_SLOTS).collect();
+    fill_and_spill(&mut pool, 12, 3);
+    let wave_rb = pool
+        .begin_async_prefetch_wave(48, &reqs, 12, None, 0)
+        .unwrap();
+    pool.rollback_to_len(40).unwrap(); // keeps blocks 0..10 (10 blocks, >= HOT_SLOTS = 8)
+    assert!(
+        pool.finish_async_prefetch_wave(wave_rb).is_err(),
+        "rollback must invalidate pending wave handle"
+    );
+    for layer in 0..NUM_LAYERS {
+        let _bt = pool
+            .ensure_blocks_resident_and_build_table(layer, &full_working_set, 10)
+            .expect(
+                "full hot_slots residency must succeed after wave rollback reclaims reserved slots",
+            );
+        for b in 0..HOT_SLOTS {
+            let slot = pool.layer_logical_to_slot_for_test(layer)[b as usize];
+            assert!(slot >= 0, "layer {layer} block {b} must be hot");
+            let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+            unsafe {
+                pool.planes_for_test()
+                    .read_kv_slot(layer, slot as u32, &mut actual)
+                    .unwrap();
+            }
+            assert_eq!(actual, make_tagged_record(layer, b, 3));
+        }
+    }
+
+    // 3. Cancellation flag aborts both `flush_layer_prefill_group` and `exit_layer_prefill_and_warm`.
+    pool.reset().unwrap();
+    let width = pool.enter_layer_prefill(48).unwrap();
+    assert_eq!(width, Some(1));
+    pool.record_tokens(&[1u32; 48]).unwrap();
+    let cancelled = AtomicBool::new(true);
+    assert!(
+        pool.flush_layer_prefill_group(0, 1, 12, Some(&cancelled))
+            .is_err(),
+        "flush_layer_prefill_group must observe cancellation"
+    );
+    cancelled.store(false, Ordering::Relaxed);
+    pool.flush_layer_prefill_group(0, 1, 12, Some(&cancelled))
+        .unwrap();
+    pool.flush_layer_prefill_group(1, 2, 12, Some(&cancelled))
+        .unwrap();
+    cancelled.store(true, Ordering::Relaxed);
+    assert!(
+        pool.exit_layer_prefill_and_warm(12, Some(&cancelled))
+            .is_err(),
+        "exit_layer_prefill_and_warm must observe cancellation"
+    );
+    pool.abort_layer_prefill().unwrap();
+    pool.reset().unwrap();
+}
+
+#[test]
+fn ssd_kv_layer_prefill_mid_group_cancel_preserves_trailing_slot() {
+    if !mlx_core::accelerator::host_has_metal() {
+        return;
+    }
+
+    // 4 QSA layers, hot_slots = 8 -> total_slots = 32; prompt_blocks = 12 (48 tokens)
+    // => planned_width = (32 / 12).min(4) = 2 -> Group 0 covers layers 0..2!
+    const NUM_LAYERS: usize = 4;
+    const HOT_SLOTS: u32 = 8;
+    const MAX_TOKENS: u32 = 64;
+    const PROMPT_TOKENS: usize = 48;
+    const PROMPT_BLOCKS: usize = PROMPT_TOKENS / SSD_KV_PAGE_TOKENS; // 12
+
+    let mut pool = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+    let width = pool.enter_layer_prefill(PROMPT_TOKENS).unwrap();
+    assert_eq!(width, Some(2), "expected 2-layer prefill group");
+    pool.record_tokens(&[1u32; PROMPT_TOKENS]).unwrap();
+
+    // Populate unique tagged records for all 12 blocks of both layers in Group 0 (layers 0 and 1).
+    for q in 0..2usize {
+        for b in 0..PROMPT_BLOCKS as u32 {
+            let rec = make_tagged_record(q, b, 33);
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+            unsafe {
+                pool.planes_for_test().write_kv_slot(q, b, &rec).unwrap();
+            }
+        }
+    }
+
+    // Trip cancellation deterministically right between layer 0 and layer 1 inside
+    // `flush_layer_prefill_group(0, 2, 12, Some(&cancelled))`:
+    //   check #1 (entry) -> ok
+    //   check #2 (q=0 top) -> ok
+    //   check #3 (q=0 chunk 0) -> ok, trips `cancelled = true`; layer 0 finishes flushing to disk
+    //   check #4 (q=1 top) -> Err("prefill cancelled")!
+    let cancelled = AtomicBool::new(false);
+    {
+        let _trip = scoped_trip_prefill_cancel_after_checks_for_test(3);
+        let err = pool
+            .flush_layer_prefill_group(0, 2, PROMPT_BLOCKS, Some(&cancelled))
+            .expect_err("mid-group cancellation must abort flush_layer_prefill_group");
+        assert!(
+            err.reason.contains("cancelled"),
+            "expected cancellation error, got: {}",
+            err.reason
+        );
+    }
+
+    assert!(
+        pool.layer_on_disk_for_test(0)[..PROMPT_BLOCKS]
+            .iter()
+            .all(|&v| v == 1),
+        "layer 0 must have completed flushing before mid-group cancellation at layer 1"
+    );
+    assert!(
+        pool.layer_on_disk_for_test(1)[..PROMPT_BLOCKS]
+            .iter()
+            .all(|&v| v == 0),
+        "layer 1 must not have flushed after mid-group cancellation"
+    );
+
+    // Critical invariant: layer 0's trailing slot (`prompt_blocks - 1`) MUST NOT be prematurely
+    // zeroed when the group cancels mid-group!
+    let trailing_slot = (PROMPT_BLOCKS - 1) as u32;
+    for q in 0..2usize {
+        let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+        // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+        unsafe {
+            pool.planes_for_test()
+                .read_kv_slot(q, trailing_slot, &mut actual)
+                .unwrap();
+        }
+        assert_eq!(
+            actual,
+            make_tagged_record(q, trailing_slot, 33),
+            "layer {q} trailing slot {trailing_slot} was prematurely zeroed on mid-group cancel"
+        );
+    }
+
+    // Once cancellation clears and the whole group finishes flushing, trailing slots for BOTH
+    // layers in the group are zeroed post-group, while disk records stay intact!
+    cancelled.store(false, Ordering::Relaxed);
+    pool.flush_layer_prefill_group(0, 2, PROMPT_BLOCKS, Some(&cancelled))
+        .unwrap();
+    let zero_rec = [0u8; SSD_KV_RECORD_BYTES];
+    for q in 0..2usize {
+        let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+        // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+        unsafe {
+            pool.planes_for_test()
+                .read_kv_slot(q, trailing_slot, &mut actual)
+                .unwrap();
+        }
+        assert_eq!(
+            actual, zero_rec,
+            "layer {q} trailing slot {trailing_slot} must be zeroed after whole group flushes"
+        );
+    }
+
+    // Flush Group 1 (layers 2..4) and exit layer prefill -> verify flushed trailing block 11
+    // from layers 0 and 1 roundtrips bit-exact from swap!
+    for q in 2..NUM_LAYERS {
+        for b in 0..PROMPT_BLOCKS as u32 {
+            let rec = make_tagged_record(q, b, 33);
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+            unsafe {
+                pool.planes_for_test().write_kv_slot(q, b, &rec).unwrap();
+            }
+        }
+    }
+    pool.flush_layer_prefill_group(2, 4, PROMPT_BLOCKS, None)
+        .unwrap();
+    pool.exit_layer_prefill_and_warm(PROMPT_BLOCKS, None)
+        .unwrap();
+    for q in 0..NUM_LAYERS {
+        pool.ensure_blocks_resident_and_build_table(q, &[trailing_slot], PROMPT_BLOCKS)
+            .unwrap();
+        let slot = pool.layer_logical_to_slot_for_test(q)[trailing_slot as usize];
+        assert!(slot >= 0);
+        let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+        // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+        unsafe {
+            pool.planes_for_test()
+                .read_kv_slot(q, slot as u32, &mut actual)
+                .unwrap();
+        }
+        assert_eq!(
+            actual,
+            make_tagged_record(q, trailing_slot, 33),
+            "layer {q} trailing block {trailing_slot} readback from swap mismatch"
+        );
+    }
+}
+
+#[test]
+fn ssd_kv_stale_wave_handle_does_not_pin_planes_across_detach_io() {
+    if !mlx_core::accelerator::host_has_metal() {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 8;
+    const MAX_TOKENS: u32 = 64;
+
+    let fill_and_spill = |pool: &mut SsdKvPool, num_blocks: u32, version: u8| {
+        pool.reset().unwrap();
+        pool.set_evict_policy_lru_for_test(true);
+        let toks = vec![1u32; (num_blocks as usize) * SSD_KV_PAGE_TOKENS];
+        pool.record_tokens(&toks).unwrap();
+        for b in 0..num_blocks {
+            let pos = (b as usize) * SSD_KV_PAGE_TOKENS;
+            for layer in 0..NUM_LAYERS {
+                let tok_slot = pool.prepare_write_single(layer, pos).unwrap();
+                let slot = (tok_slot / (SSD_KV_PAGE_TOKENS as i32)) as u32;
+                let rec = make_tagged_record(layer, b, version);
+                // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+                unsafe {
+                    pool.planes_for_test()
+                        .write_kv_slot(layer, slot, &rec)
+                        .unwrap();
+                }
+            }
+        }
+        pool.drain_writer_for_test().unwrap();
+    };
+
+    let reqs: [(usize, &[u32]); 2] = [(0, &[0, 1]), (1, &[0, 2])];
+
+    // 1. Stale wave kept alive across `reset()` + `detach_io()` must NOT hold a
+    //    strong reference to `SsdKvPlanes` (otherwise `debug_assert_eq!(Arc::strong_count(&planes), 1)` trips).
+    let mut pool1 = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+    fill_and_spill(&mut pool1, 12, 1);
+    let stale_after_reset = pool1
+        .begin_async_prefetch_wave(48, &reqs, 12, None, 0)
+        .unwrap();
+    pool1.reset().unwrap();
+    assert!(
+        stale_after_reset.is_layer_io_done(0) && stale_after_reset.is_layer_io_done(1),
+        "weak wave handle must report io done once reset drops the active ReadJob"
+    );
+    let detached1 = pool1.detach_io();
+    drop(detached1);
+    assert!(stale_after_reset.is_layer_io_done(0));
+    drop(stale_after_reset);
+
+    // 2. Stale wave kept alive across `rollback_to_len()` + `detach_io()`.
+    let mut pool2 = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+    fill_and_spill(&mut pool2, 12, 2);
+    let stale_after_rollback = pool2
+        .begin_async_prefetch_wave(48, &reqs, 12, None, 0)
+        .unwrap();
+    pool2.rollback_to_len(40).unwrap();
+    assert!(
+        stale_after_rollback.is_layer_io_done(0) && stale_after_rollback.is_layer_io_done(1),
+        "weak wave handle must report io done once rollback drops the active ReadJob"
+    );
+    let detached2 = pool2.detach_io();
+    drop(detached2);
+    assert!(stale_after_rollback.is_layer_io_done(0));
+    drop(stale_after_rollback);
+
+    // 3. Active (un-reset) wave kept alive across direct `detach_io()`, including
+    //    concurrent background polling of `is_layer_io_done(0)` across a barrier
+    //    to prove `PendingSsdPrefetchWave` can NEVER pin `Arc<SsdKvPlanes>`.
+    let mut pool3 = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+    fill_and_spill(&mut pool3, 12, 3);
+    let active_wave = pool3
+        .begin_async_prefetch_wave(48, &reqs, 12, None, 0)
+        .unwrap();
+    let start_barrier = Arc::new(std::sync::Barrier::new(2));
+    let stop_polling = Arc::new(AtomicBool::new(false));
+    let b_bg = Arc::clone(&start_barrier);
+    let stop_bg = Arc::clone(&stop_polling);
+    let poller = std::thread::spawn(move || {
+        b_bg.wait();
+        let mut saw_done = false;
+        while !stop_bg.load(Ordering::Acquire) {
+            if active_wave.is_layer_io_done(0) && active_wave.is_layer_io_done(1) {
+                saw_done = true;
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            active_wave.is_layer_io_done(0) && active_wave.is_layer_io_done(1),
+            "wave completion must report done after reset + detach_io"
+        );
+        (active_wave, saw_done)
+    });
+    start_barrier.wait();
+    std::thread::yield_now();
+    pool3.reset().unwrap();
+    let detached3 = pool3.detach_io();
+    stop_polling.store(true, Ordering::Release);
+    let (returned_wave, saw_done) = poller.join().unwrap();
+    assert!(saw_done || returned_wave.is_layer_io_done(0));
+    drop(detached3);
+    drop(returned_wave);
+}
+
+#[test]
+fn ssd_kv_decoder_exit_layer_prefill_failure_blocks_mutation_and_self_heals_on_retry() {
+    if !metal_ssd_kv_available()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let (dir, c) = metal_qsa_int8_fixture();
+
+    // 8 layers = 2 QSA layers (3, 7); hot_slots = 48 (192 hot tokens).
+    // `long_prompt` = 256 tokens (64 blocks) triggers 2-group layer prefill.
+    // `short_prompt` = 64 tokens (16 blocks <= 48 hot_slots) runs ordinary chunked prefill.
+    let long_prompt = varied_tokens(256, 0x1122_3344_5566_7788, c.vocab_size);
+    let short_prompt = varied_tokens(64, 0x8877_6655_4433_2211, c.vocab_size);
+
+    let mut reference = new_in_ram_decoder(dir, c, 16);
+    let ref_short_logits = reference.prefill_prompt(&short_prompt).unwrap();
+
+    let mut candidate = new_ssd_kv_decoder(dir, c, 48, 1024);
+    candidate.prefill_chunk_size = 128;
+    candidate.set_ssd_kv_prefetch_for_test(Some(false));
+
+    // Inject layer-1 allocation failure so BOTH `exit_layer_prefill_and_warm`
+    // AND `abort_layer_prefill` fail during layer-grouped prefill cleanup.
+    {
+        let _fail_guard =
+            mlx_paged_attn::ssd_kv_planes::scoped_fail_exit_layer_prefill_at_layer(Some(1));
+        assert!(
+            candidate
+                .prefill_ssd_kv_layer_grouped(&long_prompt, true)
+                .is_err(),
+            "layer-grouped prefill must fail when exit_layer_prefill fails on layer 1"
+        );
+        let ssd = candidate.ssd_kv.as_ref().unwrap();
+        assert!(
+            !ssd.has_normal_kv_planes(),
+            "pool must report missing normal KV planes after abort_layer_prefill fails"
+        );
+        assert!(
+            ssd.request_tokens().is_empty(),
+            "failed abort_layer_prefill must still clear tokens"
+        );
+        assert_eq!(ssd.layer_free_slots_len_for_test(0), 48);
+        assert_eq!(ssd.layer_free_slots_len_for_test(1), 48);
+
+        // While the fault stays active, ordinary prefill and direct `prepare_write_blocks`
+        // MUST fail cleanly WITHOUT mutating tokens or layer slot tables.
+        assert!(
+            candidate.prefill_prompt(&short_prompt).is_err(),
+            "ordinary prefill must fail while normal KV planes remain missing"
+        );
+        assert!(
+            candidate
+                .ssd_kv
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .is_empty(),
+            "failed ordinary prefill must NOT mutate SsdKvPool tokens"
+        );
+        assert_eq!(
+            candidate
+                .ssd_kv
+                .as_ref()
+                .unwrap()
+                .layer_free_slots_len_for_test(0),
+            48,
+            "failed ordinary prefill must NOT mutate layer 0 free_slots"
+        );
+        assert_eq!(
+            candidate
+                .ssd_kv
+                .as_ref()
+                .unwrap()
+                .layer_free_slots_len_for_test(1),
+            48,
+            "failed ordinary prefill must NOT mutate layer 1 free_slots"
+        );
+        assert!(
+            candidate
+                .ssd_kv
+                .as_mut()
+                .unwrap()
+                .prepare_write_blocks(0, 0, 8)
+                .is_err(),
+            "prepare_write_blocks must reject missing normal KV planes"
+        );
+        assert_eq!(
+            candidate
+                .ssd_kv
+                .as_ref()
+                .unwrap()
+                .layer_free_slots_len_for_test(0),
+            48,
+            "rejected prepare_write_blocks must NOT consume free_slots"
+        );
+        assert_eq!(
+            candidate
+                .ssd_kv
+                .as_ref()
+                .unwrap()
+                .layer_logical_to_slot_for_test(0)[0],
+            -1,
+            "rejected prepare_write_blocks must NOT map logical slots"
+        );
+    }
+
+    // Once allocation pressure clears, retrying ordinary `prefill_prompt` directly
+    // (WITHOUT calling `ssd_kv.reset()`) must self-heal normal KV planes and match
+    // the in-RAM reference logits bit-exact!
+    let cand_short_logits = candidate
+        .prefill_prompt(&short_prompt)
+        .expect("ordinary prefill must self-heal missing normal KV planes once pressure clears");
+    assert!(
+        candidate.ssd_kv.as_ref().unwrap().has_normal_kv_planes(),
+        "normal KV planes must be restored after self-healing retry"
+    );
+    assert_logits_bit_exact(
+        &cand_short_logits,
+        &ref_short_logits,
+        "self-healed ordinary prefill after failed abort_layer_prefill",
+    );
+}
+
+#[test]
+fn ssd_kv_exit_layer_prefill_mid_warmup_cancel_gates_pool_until_reset() {
+    if !mlx_core::accelerator::host_has_metal() {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 8;
+    const MAX_TOKENS: u32 = 64;
+    const PROMPT_TOKENS: usize = 48; // 12 blocks > hot_slots = 8 -> width = 1
+    const PROMPT_BLOCKS: usize = PROMPT_TOKENS / SSD_KV_PAGE_TOKENS;
+
+    let setup_and_cancel_mid_warmup = |pool: &mut SsdKvPool, version: u8| {
+        pool.reset().unwrap();
+        let width = pool.enter_layer_prefill(PROMPT_TOKENS).unwrap();
+        assert_eq!(width, Some(1));
+        pool.record_tokens(&[1u32; PROMPT_TOKENS]).unwrap();
+
+        for q in 0..NUM_LAYERS {
+            for b in 0..PROMPT_BLOCKS as u32 {
+                let rec = make_tagged_record(q, b, version);
+                // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+                unsafe {
+                    pool.planes_for_test().write_kv_slot(q, b, &rec).unwrap();
+                }
+            }
+            pool.flush_layer_prefill_group(q, q + 1, PROMPT_BLOCKS, None)
+                .unwrap();
+        }
+
+        // Trip cancellation deterministically right AFTER layer 0 finishes warming
+        // (checks: #1 entry, #2 pre-exit, #3 layer 0 top, #4 layer 0 sink chunk,
+        // #5 layer 0 tail chunk -> flips `cancelled = true`; #6 layer 1 top -> Err!).
+        let cancelled = AtomicBool::new(false);
+        {
+            let _trip = scoped_trip_prefill_cancel_after_checks_for_test(5);
+            let err = pool
+                .exit_layer_prefill_and_warm(PROMPT_BLOCKS, Some(&cancelled))
+                .expect_err("mid-warmup cancellation at layer 1 must return Err");
+            assert!(
+                err.reason.contains("cancelled"),
+                "expected cancellation error, got: {}",
+                err.reason
+            );
+        }
+
+        // Pool must report `!has_normal_kv_planes()` and `!in_layer_prefill()`,
+        // and reject every normal and prefill-window op until `reset()` or `abort_layer_prefill()`.
+        assert!(
+            !pool.has_normal_kv_planes(),
+            "WarmIncomplete pool must report has_normal_kv_planes() == false"
+        );
+        assert!(
+            !pool.in_layer_prefill(),
+            "WarmIncomplete pool must report in_layer_prefill() == false"
+        );
+        assert!(
+            pool.ensure_blocks_resident_and_build_table(0, &[0, 1], PROMPT_BLOCKS)
+                .is_err(),
+            "ensure_blocks_resident_and_build_table must reject WarmIncomplete pool"
+        );
+        assert!(
+            pool.prepare_write_single(0, 0).is_err(),
+            "prepare_write_single must reject WarmIncomplete pool"
+        );
+        assert!(
+            pool.prepare_write_blocks(0, 0, 4).is_err(),
+            "prepare_write_blocks must reject WarmIncomplete pool"
+        );
+        assert!(
+            pool.kv_pool_arrays(0).is_err(),
+            "kv_pool_arrays must reject WarmIncomplete pool"
+        );
+        assert!(
+            pool.build_current_block_table(0, PROMPT_BLOCKS).is_err(),
+            "build_current_block_table must reject WarmIncomplete pool"
+        );
+        assert!(
+            pool.flush_layer_prefill_group(0, 1, PROMPT_BLOCKS, None)
+                .is_err(),
+            "flush_layer_prefill_group must reject WarmIncomplete pool"
+        );
+        assert!(
+            pool.index_pool_array(0).is_err(),
+            "index_pool_array must reject WarmIncomplete pool"
+        );
+        assert!(
+            pool.index_rows_ref(0, 1).is_err(),
+            "index_rows_ref must reject WarmIncomplete pool"
+        );
+        let dummy_idx_keys =
+            MxArray::zeros(&[1, SSD_KV_INDEX_DIM as i64], Some(DType::BFloat16)).unwrap();
+        assert!(
+            pool.store_index_rows(0, &dummy_idx_keys, 0).is_err(),
+            "store_index_rows must reject WarmIncomplete pool"
+        );
+    };
+
+    let mut pool = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+
+    // 1. Recovery via `reset()`.
+    setup_and_cancel_mid_warmup(&mut pool, 41);
+    pool.reset()
+        .expect("reset() must clear WarmIncomplete and restore pool cleanly");
+    assert!(pool.has_normal_kv_planes());
+    let _ = pool.prepare_write_single(0, 0).unwrap();
+    let _ = pool.kv_pool_arrays(0).unwrap();
+    let _ = pool.build_current_block_table(0, 1).unwrap();
+
+    // 2. Recovery via `abort_layer_prefill()`.
+    setup_and_cancel_mid_warmup(&mut pool, 42);
+    pool.abort_layer_prefill()
+        .expect("abort_layer_prefill() must clear WarmIncomplete and restore pool cleanly");
+    assert!(pool.has_normal_kv_planes());
+    let _ = pool.prepare_write_single(1, 0).unwrap();
+    let _ = pool.kv_pool_arrays(1).unwrap();
+    let _ = pool.build_current_block_table(1, 1).unwrap();
+}
+
+#[test]
+fn ssd_kv_exit_layer_prefill_rejects_unflushed_layers_on_reused_swap_file() {
+    if !mlx_core::accelerator::host_has_metal() {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 8;
+    const MAX_TOKENS: u32 = 64;
+    const PROMPT_TOKENS: usize = 48; // 12 blocks > hot_slots = 8 -> width = 1
+    const PROMPT_BLOCKS: usize = PROMPT_TOKENS / SSD_KV_PAGE_TOKENS;
+
+    let mut pool = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+
+    // Sequence 1: populate and flush BOTH layers to the swap file, then reset.
+    assert_eq!(pool.enter_layer_prefill(PROMPT_TOKENS).unwrap(), Some(1));
+    pool.record_tokens(&[1u32; PROMPT_TOKENS]).unwrap();
+    for q in 0..NUM_LAYERS {
+        for b in 0..PROMPT_BLOCKS as u32 {
+            let rec = make_tagged_record(q, b, 10);
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+            unsafe {
+                pool.planes_for_test().write_kv_slot(q, b, &rec).unwrap();
+            }
+        }
+        pool.flush_layer_prefill_group(q, q + 1, PROMPT_BLOCKS, None)
+            .unwrap();
+    }
+    pool.exit_layer_prefill_and_warm(PROMPT_BLOCKS, None)
+        .unwrap();
+    pool.reset().unwrap();
+
+    // Sequence 2 on the SAME reused swap file: flush ONLY layer 0 (leaving layer 1 unflushed).
+    assert_eq!(pool.enter_layer_prefill(PROMPT_TOKENS).unwrap(), Some(1));
+    pool.record_tokens(&[2u32; PROMPT_TOKENS]).unwrap();
+    for b in 0..PROMPT_BLOCKS as u32 {
+        let rec = make_tagged_record(0, b, 20);
+        // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+        unsafe {
+            pool.planes_for_test().write_kv_slot(0, b, &rec).unwrap();
+        }
+    }
+    pool.flush_layer_prefill_group(0, 1, PROMPT_BLOCKS, None)
+        .unwrap();
+
+    // Calling `exit_layer_prefill_and_warm` with layer 1 unflushed MUST return Err
+    // (refusing to publish stale Sequence-1 swap records for layer 1) while leaving
+    // the active prefill window intact so the caller can finish flushing layer 1!
+    let err = pool
+        .exit_layer_prefill_and_warm(PROMPT_BLOCKS, None)
+        .expect_err("exit_layer_prefill_and_warm must reject unflushed layer 1");
+    assert!(
+        err.reason.contains("unflushed"),
+        "expected unflushed error, got: {}",
+        err.reason
+    );
+    assert!(
+        pool.in_layer_prefill(),
+        "rejected exit_layer_prefill_and_warm must leave active prefill window intact"
+    );
+
+    // Finish flushing layer 1 with Sequence-2 records, then exit cleanly and verify readback.
+    for b in 0..PROMPT_BLOCKS as u32 {
+        let rec = make_tagged_record(1, b, 20);
+        // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+        unsafe {
+            pool.planes_for_test().write_kv_slot(1, b, &rec).unwrap();
+        }
+    }
+    pool.flush_layer_prefill_group(1, 2, PROMPT_BLOCKS, None)
+        .unwrap();
+    pool.exit_layer_prefill_and_warm(PROMPT_BLOCKS, None)
+        .unwrap();
+    assert!(pool.has_normal_kv_planes());
+
+    pool.ensure_blocks_resident_and_build_table(1, &[0, 5, 11], PROMPT_BLOCKS)
+        .unwrap();
+    for b in [0u32, 5, 11] {
+        let slot = pool.layer_logical_to_slot_for_test(1)[b as usize];
+        assert!(slot >= 0);
+        let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+        // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+        unsafe {
+            pool.planes_for_test()
+                .read_kv_slot(1, slot as u32, &mut actual)
+                .unwrap();
+        }
+        assert_eq!(
+            actual,
+            make_tagged_record(1, b, 20),
+            "layer 1 block {b} must contain Sequence-2 data, not stale Sequence-1 swap data"
+        );
+    }
+}
+
+#[test]
+fn ssd_kv_flush_layer_prefill_group_rejects_repeat_flush_preserving_trailing_block() {
+    if !mlx_core::accelerator::host_has_metal() {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 8;
+    const MAX_TOKENS: u32 = 64;
+    const PROMPT_TOKENS: usize = 48; // 12 blocks > hot_slots = 8; total_slots = 16 -> width = 1 (or 24 / 12 = 2 with 4 layers)
+    const PROMPT_BLOCKS: usize = PROMPT_TOKENS / SSD_KV_PAGE_TOKENS;
+    let trailing_block = (PROMPT_BLOCKS - 1) as u32;
+
+    let mut pool = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+    assert_eq!(pool.enter_layer_prefill(PROMPT_TOKENS).unwrap(), Some(1));
+    pool.record_tokens(&[7u32; PROMPT_TOKENS]).unwrap();
+
+    // Flush both layers sequentially; each completed flush zeroes its window's trailing slot.
+    for q in 0..NUM_LAYERS {
+        for b in 0..PROMPT_BLOCKS as u32 {
+            let rec = make_tagged_record(q, b, 55);
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+            unsafe {
+                pool.planes_for_test().write_kv_slot(q, b, &rec).unwrap();
+            }
+        }
+        pool.flush_layer_prefill_group(q, q + 1, PROMPT_BLOCKS, None)
+            .unwrap();
+    }
+
+    // Cancel `exit_layer_prefill_and_warm` right at entry (before dropping the window).
+    let cancelled = AtomicBool::new(true);
+    assert!(
+        pool.exit_layer_prefill_and_warm(PROMPT_BLOCKS, Some(&cancelled))
+            .is_err(),
+        "cancelled exit_layer_prefill_and_warm must fail before dropping window"
+    );
+    assert!(pool.in_layer_prefill());
+
+    // Calling `flush_layer_prefill_group` a second time for an already-flushed group MUST
+    // return Err and MUST NOT overwrite the valid trailing block on disk with the zeroed window slot!
+    for q in 0..NUM_LAYERS {
+        let err = pool
+            .flush_layer_prefill_group(q, q + 1, PROMPT_BLOCKS, None)
+            .expect_err("repeat flush_layer_prefill_group for already-flushed layer must fail");
+        assert!(
+            err.reason.contains("already flushed"),
+            "expected already-flushed error, got: {}",
+            err.reason
+        );
+    }
+
+    // Reject mismatched `prompt_blocks` (`0` or shortened `prompt_blocks - 1`) without
+    // dropping the active prefill window!
+    for bad_blocks in [0usize, PROMPT_BLOCKS - 1] {
+        let err = pool
+            .exit_layer_prefill_and_warm(bad_blocks, None)
+            .expect_err("exit_layer_prefill_and_warm must reject prompt_blocks != window_slots");
+        assert!(
+            err.reason.contains("window_slots"),
+            "expected window_slots mismatch error for {bad_blocks}, got: {}",
+            err.reason
+        );
+        assert!(
+            pool.in_layer_prefill(),
+            "rejected exit_layer_prefill_and_warm({bad_blocks}) must leave active prefill window intact"
+        );
+    }
+
+    // Subsequent `exit_layer_prefill_and_warm` succeeds and reads back the original non-zero
+    // trailing KV block bit-exact for every layer!
+    pool.exit_layer_prefill_and_warm(PROMPT_BLOCKS, None)
+        .unwrap();
+    assert!(pool.has_normal_kv_planes());
+    for q in 0..NUM_LAYERS {
+        pool.ensure_blocks_resident_and_build_table(q, &[trailing_block], PROMPT_BLOCKS)
+            .unwrap();
+        let slot = pool.layer_logical_to_slot_for_test(q)[trailing_block as usize];
+        assert!(slot >= 0);
+        let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+        // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+        unsafe {
+            pool.planes_for_test()
+                .read_kv_slot(q, slot as u32, &mut actual)
+                .unwrap();
+        }
+        assert_eq!(
+            actual,
+            make_tagged_record(q, trailing_block, 55),
+            "layer {q} trailing block {trailing_block} must stay intact (not zeroed)"
+        );
+    }
+}
+
+#[test]
+fn ssd_kv_headroom_top_up_evicts_past_existing_free_slots_and_avoids_repeat_sync() {
+    if !mlx_core::accelerator::host_has_metal() {
+        return;
+    }
+
+    const NUM_LAYERS: usize = 2;
+    const HOT_SLOTS: u32 = 8;
+    const MAX_TOKENS: u32 = 64;
+
+    let mut pool = SsdKvPool::new(NUM_LAYERS, HOT_SLOTS, MAX_TOKENS).unwrap();
+    pool.set_evict_policy_lru_for_test(true);
+
+    // Fill 5 hot blocks on both layers -> `free_slots.len() == 3` (< min_write_headroom = 4).
+    pool.record_tokens(&[1u32; 5 * SSD_KV_PAGE_TOKENS]).unwrap();
+    for b in 0..5u32 {
+        let pos = (b as usize) * SSD_KV_PAGE_TOKENS;
+        for layer in 0..NUM_LAYERS {
+            let tok_slot = pool.prepare_write_single(layer, pos).unwrap();
+            let slot = (tok_slot / (SSD_KV_PAGE_TOKENS as i32)) as u32;
+            let rec = make_tagged_record(layer, b, 66);
+            // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+            unsafe {
+                pool.planes_for_test()
+                    .write_kv_slot(layer, slot, &rec)
+                    .unwrap();
+            }
+        }
+    }
+    for layer in 0..NUM_LAYERS {
+        assert_eq!(pool.layer_free_slots_len_for_test(layer), 3);
+    }
+
+    let reqs: [(usize, &[u32]); 2] = [(0, &[2, 3]), (1, &[2, 3])];
+    let evicts_before = pool.stats().evictions;
+
+    // First all-hit wave with `min_write_headroom = 4` must evict 1 unpinned slot per layer
+    // so `free_slots.len()` rises from 3 -> 4 (instead of recycling the 3 already-free slots).
+    let mut wave1 = pool
+        .begin_async_prefetch_wave(20, &reqs, 5, None, 4)
+        .unwrap();
+    for layer in 0..NUM_LAYERS {
+        assert_eq!(
+            pool.finish_async_prefetch_wave_layer(&mut wave1, layer)
+                .unwrap(),
+            Some(0)
+        );
+    }
+    pool.finish_async_prefetch_wave(wave1).unwrap();
+
+    for layer in 0..NUM_LAYERS {
+        assert_eq!(
+            pool.layer_free_slots_len_for_test(layer),
+            4,
+            "layer {layer} headroom top-up must advance free_slots from 3 -> 4"
+        );
+    }
+    assert_eq!(
+        pool.stats().evictions - evicts_before,
+        NUM_LAYERS as u64,
+        "expected exactly 1 unpinned eviction per layer during headroom top-up"
+    );
+
+    // Second identical all-hit wave with `min_write_headroom = 4` now sees `free_now == 4 >= 4`
+    // and must trigger ZERO additional GPU syncs and ZERO additional evictions!
+    let syncs_after_wave1 = pool.stats().gpu_syncs;
+    let evicts_after_wave1 = pool.stats().evictions;
+    let mut wave2 = pool
+        .begin_async_prefetch_wave(20, &reqs, 5, None, 4)
+        .unwrap();
+    for layer in 0..NUM_LAYERS {
+        assert_eq!(
+            pool.finish_async_prefetch_wave_layer(&mut wave2, layer)
+                .unwrap(),
+            Some(0)
+        );
+    }
+    pool.finish_async_prefetch_wave(wave2).unwrap();
+
+    assert_eq!(
+        pool.stats().gpu_syncs,
+        syncs_after_wave1,
+        "second all-hit wave must trigger 0 additional GPU syncs once headroom is topped up"
+    );
+    assert_eq!(
+        pool.stats().evictions,
+        evicts_after_wave1,
+        "second all-hit wave must trigger 0 additional evictions once headroom is topped up"
+    );
+
+    // Confirm the evicted LRU block 0 was persisted cleanly to swap and faults back bit-exact.
+    pool.drain_writer_for_test().unwrap();
+    for layer in 0..NUM_LAYERS {
+        pool.ensure_blocks_resident_and_build_table(layer, &[0], 5)
+            .unwrap();
+        let slot = pool.layer_logical_to_slot_for_test(layer)[0];
+        assert!(slot >= 0);
+        let mut actual = [0u8; SSD_KV_RECORD_BYTES];
+        // SAFETY: Single-threaded test with exclusive pool ownership and no GPU work in flight.
+        unsafe {
+            pool.planes_for_test()
+                .read_kv_slot(layer, slot as u32, &mut actual)
+                .unwrap();
+        }
+        assert_eq!(actual, make_tagged_record(layer, 0, 66));
+    }
 }
