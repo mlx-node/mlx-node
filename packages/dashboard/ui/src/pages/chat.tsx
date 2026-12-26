@@ -3936,6 +3936,7 @@ export default function Chat(): ReactElement {
       <ComposerMenu
         providers={host?.providers ?? null}
         gmail={host?.gmail ?? null}
+        imessage={host?.imessage ?? null}
         mode={mode}
         attach={attachRow}
         folder={folderRow}

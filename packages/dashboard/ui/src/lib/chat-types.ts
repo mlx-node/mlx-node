@@ -5,6 +5,7 @@ import type { UiEntry, UiOp } from '@mlx-node/genui/types';
 import type { UserAttachment } from '../../../src/chat/attachment-rule.js';
 import type { PersonalState } from '../../../src/personal/types.js';
 import type { GmailState } from './gmail-types';
+import type { IMessageState } from './imessage-types';
 import type { FetchProviderId, KeyCheck, ProviderId, SearchProviderId } from './providers-types';
 import type { TranscriptEntry, TurnMetric } from './types';
 
@@ -510,6 +511,8 @@ export interface WebInteraction extends AskBase {
   host: string | null;
   main: string | null;
   other: Array<{ name: string; value: string }>;
+  /** Active private data sources requiring web consent on this card; absent defaults to `['gmail']`. */
+  readSources?: readonly ('gmail' | 'imessage')[];
 }
 /**
  * A browser call waits for the user. `act`: the first click, type or key on a site in this turn; Allow covers the site
@@ -1187,6 +1190,8 @@ export interface ChatHostState {
   };
   /** Gmail: the same state `GET /api/gmail` answers, pushed on every change (a sign-in that ends, a switch). */
   gmail: GmailState;
+  /** iMessage: the same state `GET /api/imessage` answers, pushed on every change (permissions, sync, switches, remote control). */
+  imessage: IMessageState;
   /**
    * `waiting`: an interaction is open; `asks`: how many are. `background`: engine work (a workflow run, a wake turn, a
    * helper) or a history op is live; `helpers`: a subagent of the conversation's own runs; `tasks`: its live commands

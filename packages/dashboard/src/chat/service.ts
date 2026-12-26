@@ -4,8 +4,8 @@
  * its own home. Every failure a route returns is a typed code with fixed text.
  */
 
-import { constants as fsConstants, existsSync, readdirSync } from 'node:fs';
-import { lstat, mkdir, open, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { constants as fsConstants, existsSync, readdirSync, readFileSync } from 'node:fs';
+import { chmod, lstat, mkdir, open, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir, totalmem } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -89,6 +89,7 @@ import {
   ALLOW_ONCE_OPTION_ID,
   type ChatPromptSkills,
   GMAIL_SERVER_NAME,
+  IMESSAGE_SERVER_NAME,
   REJECT_ONCE_OPTION_ID,
   skillBody,
 } from './agent/profiles.js';
@@ -157,11 +158,14 @@ import { withFileMarks } from './file-marks.js';
 import type { GmailService } from './gmail-account/service.js';
 import type { GmailState } from './gmail-account/types.js';
 import { parseGmailResultText } from './gmail/result-text.js';
+import type { IMessageService } from './imessage-account/service.js';
+import type { IMessageRemoteControlTarget, IMessageState } from './imessage-account/types.js';
+import { parseIMessageResultText } from './imessage/result-text.js';
 import { readWorkIndexSync, writeWorkIndex, type WorkIndex } from './index-file.js';
 import { readLastModelSync, writeLastModel } from './last-model.js';
 import { type LiveAnswer, LivePictures } from './live-pictures.js';
 import { readModelWindowsSync, writeModelWindows } from './model-windows.js';
-import { personalAgentDirs, personalPaths, removeChatPromptHistory, type ChatPaths } from './paths.js';
+import { personalAgentDirs, personalPaths, removeChatPromptHistory, writeFileAtomic, type ChatPaths } from './paths.js';
 import { PdfStore, readPdfMeta, removePdf, removeSessionPdfs } from './pdf-store.js';
 import {
   changedSettings,
@@ -545,6 +549,10 @@ export interface ChatServiceOptions {
   gmail?: GmailService;
   /** How the agent starts `mlx_gmail`. Default: the web server's command and the Gmail server entry next to this file. */
   gmailServer?: { command: string; script: string };
+  /** iMessage; without it iMessage reads as unavailable and no session gets `mlx_imessage`. */
+  imessage?: IMessageService;
+  /** How the agent starts `mlx_imessage`. Default: the web server's command and the iMessage server entry next to this file. */
+  imessageServer?: { command: string; script: string };
   /** The desktop app's agent tabs; without it no session gets `mlx_browser`. */
   browser?: BrowserService;
   /** How the agent starts `mlx_browser`. Default: the web server's command and the browser server entry next to this file. */
@@ -668,6 +676,13 @@ export function gmailServerScript(): string {
   return fileURLToPath(new URL('./gmail/server-ts-bootstrap.ts', import.meta.url));
 }
 
+/** The iMessage server entry: the built `server.js` when it exists, else the source bootstrap. */
+export function imessageServerScript(): string {
+  const built = new URL('./imessage/server.js', import.meta.url);
+  if (existsSync(fileURLToPath(built))) return fileURLToPath(built);
+  return fileURLToPath(new URL('./imessage/server-ts-bootstrap.ts', import.meta.url));
+}
+
 /** The browser server entry: the built `server.js` when it exists, else the source bootstrap. */
 export function browserServerScript(): string {
   const built = new URL('./browser/server.js', import.meta.url);
@@ -695,6 +710,8 @@ export interface PersonalSide {
   events: ThreadEvents;
   /** For a host stream that starts; each change comes by {@link ChatService.personalChanged}. */
   state(): PersonalState;
+  /** Optional prompt entry for iMessage remote control targeting Personal. */
+  prompt?(text: string): Promise<{ conversationId: string; reply: PromptReply }>;
 }
 
 const GMAIL_UNAVAILABLE: GmailState = {
@@ -706,6 +723,193 @@ const GMAIL_UNAVAILABLE: GmailState = {
   cleanupPending: false,
   sendsEnded: 0,
 };
+
+const IMESSAGE_UNAVAILABLE: IMessageState = {
+  status: 'unavailable',
+  unavailableReason: 'not-macos',
+  permissions: {
+    fullDiskAccess: 'unavailable',
+    automation: 'unavailable',
+    contacts: 'unavailable',
+    messagesAppRunning: false,
+    contactsViaAddressBook: false,
+    checkedAt: 0,
+  },
+  useInChat: false,
+  useInWork: false,
+  askBeforeWeb: true,
+  sync: {
+    chatCount: 0,
+    messageCount: 0,
+    contactCount: 0,
+    lastRowId: 0,
+    lastSyncAt: null,
+    watching: false,
+    lastError: null,
+  },
+  remoteControl: {
+    enabled: false,
+    mode: 'self-only',
+    selfChatGuid: null,
+    allowedHandles: [],
+    triggerPrefix: '/ai',
+    debounceMs: 2_000,
+    targetAgent: 'chat',
+  },
+  detectedSelfChats: [],
+  sendsEnded: 0,
+};
+
+function extractLastAssistantText(entries: readonly TranscriptEntry[]): string | null {
+  let start = 0;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!;
+    if (entry.kind === 'user' && entry.note !== true && entry.continued !== true) {
+      start = i + 1;
+      break;
+    }
+  }
+  const parts: string[] = [];
+  for (let i = start; i < entries.length; i++) {
+    const entry = entries[i]!;
+    if (entry.kind === 'assistant' && entry.text.trim() !== '') {
+      parts.push(entry.text.trim());
+    }
+  }
+  return parts.length > 0 ? parts.join('\n\n') : null;
+}
+
+const IMESSAGE_SEND_TOOL_NAME = 'mlx_imessage__send_message';
+const IMESSAGE_ATTACHMENT_INPUT_KEYS = ['attachment_path', 'attachmentPath', 'attachment'] as const;
+const RECENT_QUEUED_OUTCOMES_MAX = 128;
+/** Bounded wait for a cancelled remote-control turn to settle before releasing the chat lane for follow-ups. */
+const REMOTE_CANCEL_SETTLE_MS = 8_000;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Reads persisted external remote-control conversation IDs (`{ v: 1, ids: string[] }`), ignoring missing files. */
+function readIsolatedExternalSync(path: string): string[] {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    return [];
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  if (!isPlainRecord(raw) || raw.v !== 1 || !Array.isArray(raw.ids)) return [];
+  const out: string[] = [];
+  for (const item of raw.ids) {
+    if (typeof item === 'string' && item !== '') out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Extracts `attachment_path` / `attachmentPath` from a stored `mlx_imessage__send_message` tool call's raw JSON input
+ * using the exact same alias rules as `imessage/tools.ts`, without regular expressions.
+ */
+function extractIMessageSendInputAttachment(
+  name: string,
+  rawInput: string | undefined,
+): { isSendMessage: boolean; attachmentPath: string | null; parsed: boolean; conflict: boolean } {
+  const isDirectName = name === IMESSAGE_SEND_TOOL_NAME || name === 'send_message';
+  if (!isDirectName && name !== 'use_tool') {
+    return { isSendMessage: false, attachmentPath: null, parsed: false, conflict: false };
+  }
+  if (rawInput === undefined || rawInput.trim() === '') {
+    return { isSendMessage: isDirectName, attachmentPath: null, parsed: false, conflict: false };
+  }
+
+  let raw: unknown;
+  try {
+    raw = JSON.parse(rawInput);
+  } catch {
+    if (name === 'use_tool') {
+      return {
+        isSendMessage: rawInput.includes(`"${IMESSAGE_SEND_TOOL_NAME}"`),
+        attachmentPath: null,
+        parsed: false,
+        conflict: false,
+      };
+    }
+    return { isSendMessage: isDirectName, attachmentPath: null, parsed: false, conflict: false };
+  }
+
+  if (!isPlainRecord(raw)) {
+    return { isSendMessage: isDirectName, attachmentPath: null, parsed: false, conflict: false };
+  }
+
+  let toolArgs: Record<string, unknown> | null = null;
+  if (name === 'use_tool') {
+    if (raw.tool_name !== IMESSAGE_SEND_TOOL_NAME) {
+      return { isSendMessage: false, attachmentPath: null, parsed: false, conflict: false };
+    }
+    const inner = raw.tool_input;
+    if (typeof inner === 'string') {
+      try {
+        const parsedInner: unknown = JSON.parse(inner);
+        if (isPlainRecord(parsedInner)) toolArgs = parsedInner;
+      } catch {
+        return { isSendMessage: true, attachmentPath: null, parsed: false, conflict: false };
+      }
+    } else if (isPlainRecord(inner)) {
+      toolArgs = inner;
+    } else {
+      return { isSendMessage: true, attachmentPath: null, parsed: false, conflict: false };
+    }
+  } else if (raw.variant === 'MCPTool' || (raw.tool_name !== undefined && raw.tool_input !== undefined)) {
+    if (raw.tool_name !== undefined && raw.tool_name !== IMESSAGE_SEND_TOOL_NAME && raw.tool_name !== 'send_message') {
+      return { isSendMessage: false, attachmentPath: null, parsed: false, conflict: false };
+    }
+    const inner = raw.tool_input;
+    if (typeof inner === 'string') {
+      try {
+        const parsedInner: unknown = JSON.parse(inner);
+        if (isPlainRecord(parsedInner)) toolArgs = parsedInner;
+      } catch {
+        return { isSendMessage: true, attachmentPath: null, parsed: false, conflict: false };
+      }
+    } else if (isPlainRecord(inner)) {
+      toolArgs = inner;
+    } else {
+      return { isSendMessage: true, attachmentPath: null, parsed: false, conflict: false };
+    }
+  } else {
+    toolArgs = raw;
+  }
+
+  if (toolArgs === null) {
+    return { isSendMessage: true, attachmentPath: null, parsed: false, conflict: false };
+  }
+
+  let firstDefined: string | null | undefined = undefined;
+  let seenNonEmpty: string | null = null;
+  let conflict = false;
+  for (const key of IMESSAGE_ATTACHMENT_INPUT_KEYS) {
+    if (!Object.hasOwn(toolArgs, key) || toolArgs[key] === undefined || toolArgs[key] === null) continue;
+    const rawVal = toolArgs[key];
+    if (typeof rawVal !== 'string' || rawVal.includes('\0') || rawVal.includes('\n') || rawVal.includes('\r')) {
+      conflict = true;
+      continue;
+    }
+    const trimmed = rawVal.trim();
+    const parsed = trimmed === '' ? null : trimmed;
+    if (firstDefined === undefined) firstDefined = parsed;
+    if (parsed !== null) {
+      if (seenNonEmpty !== null && seenNonEmpty !== parsed) conflict = true;
+      else seenNonEmpty = parsed;
+    }
+  }
+  return { isSendMessage: true, attachmentPath: firstDefined ?? null, parsed: true, conflict };
+}
 
 function epochOf(iso: string): number {
   const ms = Date.parse(iso);
@@ -900,6 +1104,20 @@ export class ChatService {
   private readonly uiBuilding = new Map<string, Promise<ConversationUiFeed | null>>();
   private readonly uiStore: UiStateStore;
   private readonly uiPasses: UiPassRunner;
+  /** iMessage remote control: `<self|ext>:<chat.guid>` -> Chat conversationId. */
+  private readonly remoteControlChats = new Map<string, string>();
+  /** External (non-self-chat) iMessage remote-control conversations that must NEVER attach private host tools. */
+  private readonly isolatedExternalConversations = new Set<string>();
+  /** Serializes atomic writes to `paths.imessageIsolated`. */
+  private isolatedExternalWrite: Promise<void> = Promise.resolve();
+  /** Waiters notified when a specific queued row starts its turn or is removed/cancelled. */
+  private readonly queuedTurnWaiters = new Map<string, (outcome: { turnId: string } | { cancelled: true }) => void>();
+  /** Bounded cache of recent queued-row outcomes so fast dequeue races before registration are still correlated. */
+  private readonly recentQueuedOutcomes = new Map<string, { turnId: string } | { cancelled: true }>();
+  /** Queued row IDs aborted while starting/preparing so if `notSent` restores them, they are immediately removed. */
+  private readonly abortedQueuedRows = new Set<string>();
+  /** Queued row IDs created by `runIMessageRemotePrompt` so unsent/stopped remote rows are purged immediately. */
+  private readonly remoteQueuedRows = new Set<string>();
 
   constructor(options: ChatServiceOptions) {
     this.opts = options;
@@ -909,6 +1127,9 @@ export class ChatService {
     this.sentModel = readLastModelSync(options.paths.lastModel);
     this.workSettings = readWorkSettingsSync(options.paths.workSettings);
     this.savedWorkSettings = { ...this.workSettings };
+    for (const id of readIsolatedExternalSync(options.paths.imessageIsolated)) {
+      this.isolatedExternalConversations.add(id);
+    }
     this.appEnds = (options.appEnds ?? Promise.resolve([])).catch(() => []);
     this.now = options.now ?? Date.now;
     this.pdfStore = new PdfStore(options.paths.pdfStage, this.now);
@@ -972,6 +1193,32 @@ export class ChatService {
         }
         return { parents, forking: [...this.lateForkSnapshots.keys()] };
       },
+    });
+    options.imessage?.attach({
+      servedChanged: () => {
+        this.hosts.chat.markStale();
+        this.hosts.work.markStale();
+        this.scheduleState();
+      },
+      stateChanged: () => {
+        this.hosts.work.syncWebGuard();
+        this.scheduleState();
+      },
+      privateRead: (key) => {
+        const chatOk = this.hosts.chat.markIMessageReadByKey(key);
+        const workOk = this.hosts.work.markIMessageReadByKey(key);
+        return chatOk && workOk;
+      },
+      forks: () => {
+        const parents = new Map<string, string | null>();
+        for (const reader of [this.chatReader, this.workReader]) {
+          for (const [id, { summary }] of reader.scan().sessions)
+            parents.set(id, isHidden(summary) ? null : summary.parentSessionId);
+        }
+        return { parents, forking: [...this.lateForkSnapshots.keys()] };
+      },
+      verifyDraft: (conversationId, callId) => this.verifyIMessageDraft(conversationId, callId),
+      runRemotePrompt: (input) => this.runIMessageRemotePrompt(input),
     });
     options.logins?.attach({
       servedChanged: () => {
@@ -1054,6 +1301,12 @@ export class ChatService {
         command: (options.webServer ?? { command: process.execPath }).command,
         script: gmailServerScript(),
       },
+      imessage: options.imessage,
+      imessageServer: options.imessageServer ?? {
+        command: (options.webServer ?? { command: process.execPath }).command,
+        script: imessageServerScript(),
+      },
+      isIsolatedExternal: (id: string) => this.isolatedExternalConversations.has(id),
       browser: options.browser,
       browserServer: options.browserServer ?? {
         command: (options.webServer ?? { command: process.execPath }).command,
@@ -1152,6 +1405,7 @@ export class ChatService {
     options.notices?.follow({
       read: (id) => this.noticeFacts(id),
       draftWaits: (id, since) => this.draftWaits(id, since),
+      imessageDraftWaits: (id, since) => this.imessageDraftWaits(id, since),
     });
     options.browser?.attach({
       session: (key) => {
@@ -1320,6 +1574,7 @@ export class ChatService {
   async create(
     input: CreateConversationInput,
     peer = false,
+    internal?: { isolatedExternal?: boolean },
   ): Promise<{ conversation: ConversationInfo; turnId: string }> {
     this.assertOpen();
     const mode = input.mode;
@@ -1365,6 +1620,7 @@ export class ChatService {
             slow.settled = settled;
           },
           peer,
+          internal?.isolatedExternal === true,
         );
       } finally {
         this.creates -= 1;
@@ -1475,6 +1731,7 @@ export class ChatService {
     cwd: string | undefined,
     onSlow: (settled: Promise<void>) => void,
     peer: boolean,
+    isolatedExternal = false,
   ): Promise<{ conversation: ConversationInfo; turnId: string }> {
     const host = this.hosts[mode];
     if (cwd !== undefined) this.assertNotSwitching(cwd);
@@ -1482,6 +1739,7 @@ export class ChatService {
       modelId,
       ...(cwd === undefined ? {} : { cwd }),
       ...(peer ? { unlinkedOnly: true } : {}),
+      ...(isolatedExternal ? { isolatedExternal: true } : {}),
     });
     const session = await this.inCreateBudget(created, () =>
       onSlow(
@@ -1520,6 +1778,16 @@ export class ChatService {
     });
     conversation.marksLoaded = true;
     conversation.seed([], [], null);
+    if (isolatedExternal) {
+      this.isolatedExternalConversations.add(conversation.info.id);
+      try {
+        await this.persistIsolatedExternalConversations();
+      } catch (error) {
+        this.isolatedExternalConversations.delete(conversation.info.id);
+        await host.deleteSession(session.sessionId, session.cwd).catch(() => {});
+        throw error;
+      }
+    }
     this.conversations.set(conversation.info.id, conversation);
     // Lines the agent sent before the service held the conversation (a `session_start` hook's run), in order.
     for (const line of this.early.get(session.sessionId) ?? []) conversation.applyLine(line);
@@ -1908,6 +2176,30 @@ export class ChatService {
     };
   }
 
+  private assertNotIsolatedExternal(id: string): void {
+    if (this.isolatedExternalConversations.has(id)) {
+      throw new ApiError(
+        'E_CONFLICT',
+        'This conversation is reserved for external iMessage replies and cannot accept local messages.',
+        'imessage-isolated',
+      );
+    }
+  }
+
+  private persistIsolatedExternalConversations(): Promise<void> {
+    const run = async (): Promise<void> => {
+      const path = this.opts.paths.imessageIsolated;
+      const dir = dirname(path);
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      await chmod(dir, 0o700);
+      const payload = `${JSON.stringify({ v: 1, ids: [...this.isolatedExternalConversations].sort() })}\n`;
+      await writeFileAtomic(path, payload, 0o600);
+    };
+    const next = this.isolatedExternalWrite.then(run, run);
+    this.isolatedExternalWrite = next.catch(() => {});
+    return next;
+  }
+
   /**
    * `plan` (Work only): the message asks for plan mode (`true`) or leaves it (`false`). `whenBusy: 'queue'`: while
    * an answer, a wake, a history op or a recap runs the message joins the queue (`{queued}`) instead of the busy
@@ -1925,6 +2217,7 @@ export class ChatService {
     whenBusy?: undefined,
     unlinkedOnly?: boolean,
     uiEvent?: UiEvent,
+    internal?: { allowIsolatedExternal?: boolean },
   ): Promise<{ turnId: string }>;
   async prompt(
     id: string,
@@ -1934,6 +2227,7 @@ export class ChatService {
     whenBusy: 'queue' | 'now',
     unlinkedOnly?: boolean,
     uiEvent?: UiEvent,
+    internal?: { allowIsolatedExternal?: boolean },
   ): Promise<PromptReply>;
   /**
    * `unlinkedOnly`: a paired peer sent it, so its turn (queued or not) asks 1Password nothing. `uiEvent`: a view's
@@ -1948,9 +2242,11 @@ export class ChatService {
     whenBusy?: 'queue' | 'now',
     unlinkedOnly = false,
     uiEvent?: UiEvent,
+    internal?: { allowIsolatedExternal?: boolean },
   ): Promise<PromptReply> {
     this.assertOpen();
     const conversation = await this.known(id);
+    if (internal?.allowIsolatedExternal !== true) this.assertNotIsolatedExternal(id);
     const mode = conversation.info.mode;
     if (plan !== undefined && mode !== 'work') throw ApiError.badRequest(PLAN_WORK_ONLY);
     if (whenBusy === 'now' && mode !== 'work') throw ApiError.conflict(STEER_WORK_ONLY, 'steer-work-only');
@@ -2004,6 +2300,7 @@ export class ChatService {
   async uiInput(id: string, input: UiInput): Promise<Record<string, never>> {
     this.assertOpen();
     const conversation = await this.known(id);
+    this.assertNotIsolatedExternal(id);
     if (!conversation.hasBase()) await this.loadBase(conversation);
     const held = await this.uiHold(conversation);
     if (held === null) throw uiError('ui-stale');
@@ -2024,6 +2321,7 @@ export class ChatService {
   async uiPass(id: string, ref: UiFenceRef): Promise<Record<string, never>> {
     this.assertOpen();
     const conversation = await this.known(id);
+    this.assertNotIsolatedExternal(id);
     if (!conversation.hasBase()) await this.loadBase(conversation);
     if (this.uiPasses.isRunning(id, ref.key)) throw uiError('ui-busy');
     const held = await this.uiHold(conversation);
@@ -2304,6 +2602,7 @@ export class ChatService {
    */
   async queueSend(id: string, rowId: string, unlinkedOnly = false): Promise<{ steered: true }> {
     const conversation = await this.streamed(id);
+    this.assertNotIsolatedExternal(id);
     if (conversation.info.mode !== 'work') throw ApiError.conflict(STEER_WORK_ONLY, 'steer-work-only');
     const queue = this.queues.get(id);
     const row = queue?.row(rowId);
@@ -2338,6 +2637,7 @@ export class ChatService {
    */
   async queueEdit(id: string, rowId: string, input: QueuePatchInput, peer = false): Promise<Record<string, never>> {
     const conversation = await this.streamed(id);
+    this.assertNotIsolatedExternal(id);
     const queue = this.queues.get(id);
     const row = queue?.row(rowId);
     if (queue === undefined || row === undefined) throw ApiError.notFound(QUEUE_ROW_GONE);
@@ -2360,6 +2660,9 @@ export class ChatService {
     const row = queue?.row(rowId);
     const waited = queue?.waiting === true;
     if (queue === undefined || row === undefined || !queue.remove(rowId)) throw ApiError.notFound(QUEUE_ROW_GONE);
+    this.abortedQueuedRows.delete(rowId);
+    this.remoteQueuedRows.delete(rowId);
+    this.notifyQueuedRow(rowId, { cancelled: true });
     if (peer) this.peerFreed(queue, waited);
     this.queueChanged(conversation, queue);
     await this.dropQueuedPdfs(conversation, queue, [row]);
@@ -2375,6 +2678,11 @@ export class ChatService {
     this.queueChanged(conversation, queue);
     const left = new Set(queue.stored().map((r) => r.id));
     const gone = before.filter((r) => !left.has(r.id));
+    for (const row of gone) {
+      this.abortedQueuedRows.delete(row.id);
+      this.remoteQueuedRows.delete(row.id);
+      this.notifyQueuedRow(row.id, { cancelled: true });
+    }
     await this.dropQueuedPdfs(conversation, queue, gone);
     return {};
   }
@@ -2404,6 +2712,7 @@ export class ChatService {
    */
   async queueRelease(id: string, unlinkedOnly = false): Promise<Record<string, never>> {
     const conversation = await this.streamed(id);
+    this.assertNotIsolatedExternal(id);
     const queue = this.queues.get(id);
     if (queue === undefined) return {};
     const released = queue.release();
@@ -2421,6 +2730,7 @@ export class ChatService {
   async compact(id: string, unlinkedOnly = false): Promise<Record<string, never>> {
     this.assertOpen();
     const conversation = await this.known(id);
+    this.assertNotIsolatedExternal(id);
     const mode = conversation.info.mode;
     let cwd: string | undefined;
     if (mode === 'work') {
@@ -2474,6 +2784,7 @@ export class ChatService {
   async recap(id: string, unlinkedOnly = false): Promise<Record<string, never>> {
     this.assertOpen();
     const conversation = await this.known(id);
+    this.assertNotIsolatedExternal(id);
     const mode = conversation.info.mode;
     let cwd: string | undefined;
     if (mode === 'work') {
@@ -2611,6 +2922,7 @@ export class ChatService {
   async rewind(id: string, input: RewindInput, peer = false): Promise<Record<string, never>> {
     this.assertOpen();
     const conversation = await this.known(id);
+    this.assertNotIsolatedExternal(id);
     const mode = conversation.info.mode;
     if (mode === 'chat' && input.mode !== 'conversation') throw ApiError.badRequest(REWIND_CHAT_FILES);
     const plan = this.rewindPlans.get(id);
@@ -2685,6 +2997,7 @@ export class ChatService {
   async fork(id: string, at?: { entry: number; ts: number }, unlinkedOnly = false): Promise<{ id: string }> {
     this.assertOpen();
     const conversation = await this.known(id);
+    this.assertNotIsolatedExternal(id);
     const mode = conversation.info.mode;
     let cwd: string | undefined;
     if (mode === 'work') {
@@ -2896,6 +3209,7 @@ export class ChatService {
     if (snap !== null) removeBrowserShotSnapshot(this.opts.paths.browserShots, snap);
     // The original may have been deleted while the copy was awaited, and its draft records kept for it.
     void this.opts.gmail?.forgetConversation(from);
+    void this.opts.imessage?.forgetConversation(from);
   }
 
   /**
@@ -3248,13 +3562,26 @@ export class ChatService {
     if (peer) this.hosts[conversation.info.mode].peerAnswers(id, interactionId);
     if ('web' in input) {
       const host = this.hosts[conversation.info.mode];
-      if (!host.openInteractions(id).some((i) => i.id === interactionId && i.kind === 'web')) {
+      const interaction = host.openInteractions(id).find((i) => i.id === interactionId && i.kind === 'web');
+      if (interaction === undefined || interaction.kind !== 'web') {
         throw ApiError.notFound('No such request.');
       }
       if (input.web === 'always') {
-        const gmail = this.opts.gmail;
-        if (gmail === undefined) throw ApiError.notFound('No such request.');
-        await gmail.allowWebAlways();
+        const disclosed: readonly ('gmail' | 'imessage')[] =
+          interaction.readSources !== undefined && interaction.readSources.length > 0
+            ? interaction.readSources
+            : ['gmail'];
+        const updates: Array<Promise<void>> = [];
+        if (disclosed.includes('gmail') && this.opts.gmail !== undefined) {
+          updates.push(this.opts.gmail.allowWebAlways().then(() => undefined));
+        }
+        if (disclosed.includes('imessage') && this.opts.imessage !== undefined) {
+          updates.push(this.opts.imessage.allowWebAlways());
+        }
+        if (updates.length === 0) {
+          throw ApiError.notFound('No such request.');
+        }
+        await Promise.all(updates);
         this.hosts.work.syncWebGuard();
       }
       host.answerWeb(id, interactionId, input.web === 'deny' ? 'deny' : 'allow');
@@ -3942,6 +4269,7 @@ export class ChatService {
     let shotsDeleted = false;
     try {
       await this.opts.gmail?.leaveConversation(id);
+      await this.opts.imessage?.leaveConversation(id);
       if (host.isHot(id) || (await this.agentCanStart(host))) await host.deleteSession(id, '');
       else {
         this.deleteCold(id);
@@ -3952,6 +4280,13 @@ export class ChatService {
       await this.forgetQueue(id);
       await this.contextStore.remove(id).catch(() => {});
       await this.opts.gmail?.forgetConversation(id);
+      await this.opts.imessage?.forgetConversation(id);
+      for (const [guid, mapped] of this.remoteControlChats) {
+        if (mapped === id) this.remoteControlChats.delete(guid);
+      }
+      if (this.isolatedExternalConversations.delete(id)) {
+        await this.persistIsolatedExternalConversations().catch(() => {});
+      }
       await this.removeSizes(id);
       conversation.gone('deleted');
       this.uiForget(id);
@@ -4048,6 +4383,7 @@ export class ChatService {
     let shotsDeleted = false;
     try {
       await this.opts.gmail?.leaveConversation(id);
+      await this.opts.imessage?.leaveConversation(id);
       await host.deleteSession(id, conversation.info.cwd ?? '');
       sessionDeleted = true;
       await this.indexWrite((index) => {
@@ -4063,6 +4399,10 @@ export class ChatService {
       await this.forgetQueue(id);
       await this.contextStore.remove(id).catch(() => {});
       await this.opts.gmail?.forgetConversation(id);
+      await this.opts.imessage?.forgetConversation(id);
+      if (this.isolatedExternalConversations.delete(id)) {
+        await this.persistIsolatedExternalConversations().catch(() => {});
+      }
       await this.removeSizes(id);
       conversation.gone('deleted');
       this.uiForget(id);
@@ -4254,7 +4594,18 @@ export class ChatService {
     const forked = [...this.lateForkSnapshots.keys()];
     this.lateForkSnapshots.clear();
     this.lateForkUi.clear();
-    for (const id of forked) await this.opts.gmail?.forgetConversation(id);
+    for (const id of forked) {
+      await this.opts.gmail?.forgetConversation(id);
+      await this.opts.imessage?.forgetConversation(id);
+    }
+    await this.isolatedExternalWrite;
+    this.remoteControlChats.clear();
+    this.isolatedExternalConversations.clear();
+    for (const waiter of this.queuedTurnWaiters.values()) waiter({ cancelled: true });
+    this.queuedTurnWaiters.clear();
+    this.recentQueuedOutcomes.clear();
+    this.abortedQueuedRows.clear();
+    this.remoteQueuedRows.clear();
     this.hostSinks.clear();
     this.uiPasses.close();
     await Promise.all([...this.uiFeeds.values()].map((feed) => feed.close()));
@@ -4878,6 +5229,7 @@ export class ChatService {
     const needles = [
       ...this.providers.secretNeedles(),
       ...(this.opts.gmail?.secretNeedles() ?? []),
+      ...(this.opts.imessage?.secretNeedles() ?? []),
       ...(this.opts.browser?.secretNeedles() ?? []),
       ...(this.opts.logins?.secretNeedles() ?? []),
       ...(this.personal?.agent.secretNeedles() ?? []),
@@ -5032,8 +5384,49 @@ export class ChatService {
 
   /** A deleted conversation's queue and its composer file go with it. */
   private async forgetQueue(id: string): Promise<void> {
+    const queue = this.queues.get(id);
+    if (queue !== undefined) {
+      for (const row of queue.stored()) {
+        this.abortedQueuedRows.delete(row.id);
+        this.remoteQueuedRows.delete(row.id);
+        this.notifyQueuedRow(row.id, { cancelled: true });
+      }
+    }
     this.queues.delete(id);
     await this.composerStore.remove(id).catch(() => {});
+  }
+
+  private notifyQueuedRow(rowId: string, outcome: { turnId: string } | { cancelled: true }): void {
+    const waiter = this.queuedTurnWaiters.get(rowId);
+    if (waiter !== undefined) {
+      this.queuedTurnWaiters.delete(rowId);
+      waiter(outcome);
+      return;
+    }
+    this.recentQueuedOutcomes.delete(rowId);
+    this.recentQueuedOutcomes.set(rowId, outcome);
+    while (this.recentQueuedOutcomes.size > RECENT_QUEUED_OUTCOMES_MAX) {
+      const oldest = this.recentQueuedOutcomes.keys().next().value;
+      if (oldest === undefined) break;
+      this.recentQueuedOutcomes.delete(oldest);
+    }
+  }
+
+  private removeQueuedRowForAbort(id: string, rowId: string): void {
+    const queue = this.queues.get(id);
+    if (queue === undefined) return;
+    const row = queue.row(rowId);
+    if (row === undefined || !queue.remove(rowId)) return;
+    this.abortedQueuedRows.delete(rowId);
+    this.remoteQueuedRows.delete(rowId);
+    const conversation = this.conversations.get(id);
+    if (conversation !== undefined) {
+      this.publishQueue(conversation, queue, true);
+      void this.dropQueuedPdfs(conversation, queue, [row]).catch(() => {});
+    } else {
+      this.composerStore.write(id, { queue: queue.stored() }).catch(() => {});
+    }
+    this.notifyQueuedRow(rowId, { cancelled: true });
   }
 
   private enqueue(
@@ -5119,6 +5512,9 @@ export class ChatService {
       // A row edited while the reply was late holds words the agent never got: it stays as a message of its own.
       if (queue.row(rowId)?.text === text) {
         queue.remove(rowId);
+        this.abortedQueuedRows.delete(rowId);
+        this.remoteQueuedRows.delete(rowId);
+        this.notifyQueuedRow(rowId, { cancelled: true });
         this.publishQueue(conversation, queue, true);
       } else {
         queue.setSteering(rowId, false);
@@ -5334,6 +5730,7 @@ export class ChatService {
       return;
     }
     queue.sending(row.id, started.turnId);
+    this.notifyQueuedRow(row.id, { turnId: started.turnId });
     this.publishQueue(conversation, queue, false);
   }
 
@@ -5357,7 +5754,24 @@ export class ChatService {
   private rowStarted(conversation: Conversation, turnId: string, sent: boolean): void {
     const queue = this.queues.get(conversation.info.id);
     if (queue === undefined) return;
-    if (sent ? queue.sent(turnId) : queue.notSent(turnId)) this.publishQueue(conversation, queue, sent);
+    const rowId = queue.startingRowId(turnId);
+    if (sent) {
+      if (rowId !== null) {
+        this.abortedQueuedRows.delete(rowId);
+        this.remoteQueuedRows.delete(rowId);
+      }
+      if (queue.sent(turnId)) this.publishQueue(conversation, queue, true);
+      return;
+    }
+    if (queue.notSent(turnId)) {
+      const wasAborted = rowId !== null && this.abortedQueuedRows.delete(rowId);
+      const wasRemote = rowId !== null && this.remoteQueuedRows.delete(rowId);
+      if (rowId !== null && (wasAborted || wasRemote)) {
+        this.removeQueuedRowForAbort(conversation.info.id, rowId);
+        return;
+      }
+      this.publishQueue(conversation, queue, false);
+    }
   }
 
   private startTurn(
@@ -5384,6 +5798,7 @@ export class ChatService {
     const entries = conversation.diskEntries();
     const prompt: ThreadPrompt | null =
       thread === undefined ? null : { text, pasted: thread.pasted, attachments: [...attachments], about: thread.about };
+    const isolatedExternal = this.isolatedExternalConversations.has(id);
     let started;
     try {
       started = host.startTurn(
@@ -5395,6 +5810,7 @@ export class ChatService {
           ...(entries === undefined ? {} : { entries }),
           ...(thinking === undefined ? {} : { thinking }),
           ...(unlinkedOnly ? { unlinkedOnly: true } : {}),
+          ...(isolatedExternal ? { isolatedExternal: true } : {}),
         },
         attachments,
         {
@@ -5632,6 +6048,387 @@ export class ChatService {
     if (gmail === undefined || made.length === 0) return false;
     const { drafts } = await gmail.draftsOf(id);
     return made.some((entry) => entry.kind === 'tool' && drafts[entry.id] === undefined);
+  }
+
+  /** The iMessage drafts are in the thread and what became of each one is in the iMessage records: no record, and it waits. */
+  private async imessageDraftWaits(id: string, since: number): Promise<boolean> {
+    const { imessage } = this.opts;
+    const entries = this.conversations.get(id)?.shownEntries() ?? [];
+    const made = entries.filter(
+      (entry) =>
+        entry.kind === 'tool' &&
+        entry.ts >= since &&
+        entry.server === IMESSAGE_SERVER_NAME &&
+        parseIMessageResultText(entry.output ?? '')?.kind === 'draft',
+    );
+    if (imessage === undefined || made.length === 0) return false;
+    const { drafts } = await imessage.draftsOf(id);
+    return made.some((entry) => entry.kind === 'tool' && drafts[entry.id] === undefined);
+  }
+
+  /**
+   * Verifies that `callId` in `conversationId` is a genuine `mlx_imessage` `send_message` draft tool call and returns
+   * its server-authoritative target, chat GUID, handle, and original draft attachment path.
+   */
+  private async verifyIMessageDraft(
+    conversationId: string,
+    callId: string,
+  ): Promise<{
+    target: string;
+    chatGuid: string | null;
+    handle: string | null;
+    attachmentPath: string | null;
+    attachmentSha256: string | null;
+    participantsSha256: string | null;
+  } | null> {
+    const conversation = await this.resolve(conversationId).catch(() => null);
+    if (conversation === null || conversation.info.mode === 'personal') return null;
+    if (!conversation.hasBase()) await this.loadBase(conversation).catch(() => {});
+    const entries = conversation.shownEntries();
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i]!;
+      if (entry.kind !== 'tool' || entry.id !== callId) continue;
+      if (entry.status === 'failed' || entry.server !== IMESSAGE_SERVER_NAME) return null;
+      const parsedOutput = parseIMessageResultText(entry.output ?? '');
+      if (parsedOutput === null || parsedOutput.kind !== 'draft') return null;
+      const inputInfo = extractIMessageSendInputAttachment(entry.name, entry.input);
+      if (!inputInfo.isSendMessage) return null;
+      const previewAttachment = parsedOutput.draft.attachment?.trim() || null;
+      let attachmentPath: string | null = null;
+      if (previewAttachment !== null) {
+        if (!inputInfo.parsed || inputInfo.conflict || inputInfo.attachmentPath === null) return null;
+        const matchesPreview =
+          previewAttachment.includes('/') || previewAttachment.includes('\\')
+            ? inputInfo.attachmentPath === previewAttachment &&
+              basename(inputInfo.attachmentPath) === basename(previewAttachment)
+            : basename(inputInfo.attachmentPath) === previewAttachment;
+        if (!matchesPreview) return null;
+        attachmentPath = inputInfo.attachmentPath;
+      }
+      return {
+        target: parsedOutput.draft.target,
+        chatGuid: parsedOutput.draft.chatGuid,
+        handle: parsedOutput.draft.handle,
+        attachmentPath,
+        attachmentSha256:
+          attachmentPath === null || parsedOutput.draft.attachment === null
+            ? null
+            : (parsedOutput.draft.attachmentSha256 ?? null),
+        participantsSha256: parsedOutput.draft.participantsSha256 ?? null,
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Runs an authorized iMessage remote-control trigger in Chat (or Personal when live for verified Self-chat only)
+   * and returns the assistant reply text strictly correlated to this prompt's exact turn.
+   */
+  private async runIMessageRemotePrompt(input: {
+    chatGuid: string;
+    prompt: string;
+    targetAgent: IMessageRemoteControlTarget;
+    isSelfChat: boolean;
+    signal: AbortSignal;
+  }): Promise<string | null> {
+    const { chatGuid, prompt, targetAgent, isSelfChat, signal } = input;
+    if (this.closed || signal.aborted) return null;
+
+    // External allowlisted contacts can NEVER target Personal (owner memory/notes) or access private host tools.
+    const effectiveTarget: IMessageRemoteControlTarget = isSelfChat ? targetAgent : 'chat';
+    const isolatedExternal = !isSelfChat;
+    const remoteKey = `${isSelfChat ? 'self' : 'ext'}:${chatGuid}`;
+
+    let convId: string | null = null;
+    let trackedTurnId: string | null = null;
+    let pendingQueuedId: string | null = null;
+
+    if (isSelfChat && effectiveTarget === 'personal' && this.personal !== null && this.personal.prompt !== undefined) {
+      const ps = this.personal.state();
+      if (ps.on && ps.isSetUp && ps.problem === null) {
+        try {
+          const res = await this.personal.prompt(prompt);
+          convId = res.conversationId;
+          if ('turnId' in res.reply) {
+            trackedTurnId = res.reply.turnId;
+          } else if ('queued' in res.reply) {
+            pendingQueuedId = res.reply.queued;
+          } else {
+            return null;
+          }
+        } catch {
+          // Fall back to Chat mode when Personal cannot run right now.
+        }
+      }
+    }
+
+    if (convId === null) {
+      if (this.closed || signal.aborted) return null;
+      const existing = this.remoteControlChats.get(remoteKey);
+      if (existing !== undefined && (!isolatedExternal || this.isolatedExternalConversations.has(existing))) {
+        try {
+          const res = await this.prompt(
+            existing,
+            prompt,
+            [],
+            undefined,
+            'queue',
+            isolatedExternal,
+            undefined,
+            isolatedExternal ? { allowIsolatedExternal: true } : undefined,
+          );
+          convId = existing;
+          if ('turnId' in res) {
+            trackedTurnId = res.turnId;
+          } else if ('queued' in res) {
+            pendingQueuedId = res.queued;
+          } else {
+            return null;
+          }
+        } catch (error) {
+          if (error instanceof ApiError && error.code === 'E_NOT_FOUND') {
+            this.remoteControlChats.delete(remoteKey);
+          } else {
+            return null;
+          }
+        }
+      }
+      if (convId === null) {
+        if (this.closed || signal.aborted) return null;
+        try {
+          const created = await this.create(
+            { mode: 'chat', text: prompt },
+            isolatedExternal,
+            isolatedExternal ? { isolatedExternal: true } : undefined,
+          );
+          convId = created.conversation.id;
+          trackedTurnId = created.turnId;
+          this.remoteControlChats.set(remoteKey, convId);
+        } catch {
+          return null;
+        }
+      }
+    }
+
+    if (trackedTurnId === null && pendingQueuedId === null) return null;
+
+    if (pendingQueuedId !== null) {
+      this.remoteQueuedRows.add(pendingQueuedId);
+    }
+
+    // Resolve any queued row outcome that already fired during the async return microtask.
+    if (trackedTurnId === null && pendingQueuedId !== null) {
+      const already = this.recentQueuedOutcomes.get(pendingQueuedId);
+      if (already !== undefined) {
+        this.recentQueuedOutcomes.delete(pendingQueuedId);
+        if ('cancelled' in already) {
+          this.remoteQueuedRows.delete(pendingQueuedId);
+          return null;
+        }
+        trackedTurnId = already.turnId;
+        // Keep pendingQueuedId until the turn settles so aborting during preparing also removes any restored row.
+      }
+    }
+
+    const watchedId = convId;
+
+    const canSendReplyText = (text: string | null): string | null => {
+      if (text === null) return null;
+      if (isolatedExternal) {
+        const conv = this.conversations.get(watchedId);
+        if (conv === undefined || conv.info.mode !== 'chat') return null;
+        const readSources = this.hosts.chat.sessionReadSources(watchedId);
+        if (readSources.mail || readSources.imessage) return null;
+      }
+      return text;
+    };
+
+    return new Promise<string | null>((resolve) => {
+      let settled = false;
+      let aborted = false;
+      let entries: TranscriptEntry[] = [];
+      let minEntryIndex = 0;
+      let off: (() => void) | null = null;
+      let cancelTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const clearCancelTimer = (): void => {
+        if (cancelTimer !== null) {
+          clearTimeout(cancelTimer);
+          cancelTimer = null;
+        }
+      };
+
+      const finish = (text: string | null): void => {
+        if (settled) return;
+        settled = true;
+        clearCancelTimer();
+        signal.removeEventListener('abort', onAbort);
+        if (pendingQueuedId !== null) {
+          const qid = pendingQueuedId;
+          pendingQueuedId = null;
+          this.queuedTurnWaiters.delete(qid);
+          if (text === null && this.queues.get(watchedId)?.row(qid) !== undefined) {
+            this.removeQueuedRowForAbort(watchedId, qid);
+          } else if (this.queues.get(watchedId)?.startingRowId() !== qid) {
+            this.remoteQueuedRows.delete(qid);
+          }
+        }
+        off?.();
+        off = null;
+        resolve(aborted ? null : canSendReplyText(text));
+      };
+
+      const beginAbort = (): void => {
+        if (settled) return;
+        aborted = true;
+        const qid = pendingQueuedId;
+        if (qid !== null) {
+          this.queuedTurnWaiters.delete(qid);
+          if (this.queues.get(watchedId)?.startingRowId() === qid) {
+            this.abortedQueuedRows.add(qid);
+          } else {
+            this.removeQueuedRowForAbort(watchedId, qid);
+            this.remoteQueuedRows.delete(qid);
+          }
+        }
+
+        if (trackedTurnId === null || this.closed) {
+          if (trackedTurnId !== null) {
+            const conv = this.conversations.get(watchedId);
+            const activeTurn = conv === undefined ? null : this.hosts[conv.info.mode].turnState(watchedId);
+            if (activeTurn !== null && activeTurn.turnId === trackedTurnId) {
+              void this.cancel(watchedId)
+                .catch(() => {})
+                .finally(() => {
+                  if (qid !== null) this.removeQueuedRowForAbort(watchedId, qid);
+                });
+            } else if (qid !== null) {
+              this.removeQueuedRowForAbort(watchedId, qid);
+            }
+          }
+          finish(null);
+          return;
+        }
+
+        const conv = this.conversations.get(watchedId);
+        const activeTurn = conv === undefined ? null : this.hosts[conv.info.mode].turnState(watchedId);
+        if (activeTurn === null || activeTurn.turnId !== trackedTurnId) {
+          if (qid !== null) this.removeQueuedRowForAbort(watchedId, qid);
+          finish(null);
+          return;
+        }
+
+        // An active turn is running on `watchedId`: cancel it and wait for its terminal `turn: null` (or `gone`)
+        // event before settling so a debounced follow-up dispatches into an idle conversation instead of a held queue.
+        if (cancelTimer === null) {
+          cancelTimer = setTimeout(() => {
+            cancelTimer = null;
+            finish(null);
+          }, REMOTE_CANCEL_SETTLE_MS);
+        }
+        const cancelTargetTurnId = trackedTurnId;
+        void this.cancel(watchedId)
+          .catch(() => {})
+          .finally(() => {
+            if (qid !== null) this.removeQueuedRowForAbort(watchedId, qid);
+            if (!settled) {
+              const latestConv = this.conversations.get(watchedId);
+              const latestTurn =
+                latestConv === undefined ? null : this.hosts[latestConv.info.mode].turnState(watchedId);
+              if (latestTurn === null || latestTurn.turnId !== cancelTargetTurnId) {
+                finish(null);
+              }
+            }
+          });
+      };
+
+      const onAbort = (): void => {
+        beginAbort();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      if (trackedTurnId === null && pendingQueuedId !== null) {
+        const qid = pendingQueuedId;
+        const stillQueued = this.queues.get(watchedId)?.row(qid) !== undefined;
+        if (!stillQueued) {
+          finish(null);
+          return;
+        }
+        this.queuedTurnWaiters.set(qid, (outcome) => {
+          if (settled) return;
+          if ('cancelled' in outcome) {
+            pendingQueuedId = null;
+            finish(null);
+            return;
+          }
+          trackedTurnId = outcome.turnId;
+          if (this.closed || signal.aborted) {
+            beginAbort();
+            return;
+          }
+          // Keep pendingQueuedId until the turn reaches a terminal settled state!
+          minEntryIndex = entries.length;
+        });
+      }
+
+      off = this.watchConversation(watchedId, (event) => {
+        if (settled) return;
+        if (event.type === 'gone') {
+          finish(null);
+          return;
+        }
+        if (event.type === 'sync') {
+          entries = [...event.entries];
+          if (trackedTurnId !== null && event.turn === null && event.lastEnd?.turnId === trackedTurnId) {
+            if (aborted) {
+              finish(null);
+            } else {
+              const ok = event.lastEnd.outcome === 'completed' || event.lastEnd.outcome === 'output-limit';
+              finish(ok ? extractLastAssistantText(entries.slice(minEntryIndex)) : null);
+            }
+          }
+          return;
+        }
+        if (event.type === 'ops') {
+          if (aborted) return;
+          for (const op of event.ops) {
+            if (op.op === 'push') {
+              entries.push(op.entry);
+            } else if (op.op === 'text') {
+              const cur = entries[op.index];
+              if (cur !== undefined && (cur.kind === 'assistant' || cur.kind === 'thinking')) {
+                entries[op.index] = {
+                  ...cur,
+                  text: `${cur.text}${op.append}`,
+                  ...(op.endTs === undefined ? {} : { endTs: op.endTs }),
+                };
+              }
+            } else if (op.op === 'set') {
+              entries[op.index] = op.entry;
+            }
+          }
+          return;
+        }
+        if (event.type === 'turn') {
+          if (event.turn === null && trackedTurnId !== null && event.turnId === trackedTurnId) {
+            if (aborted) {
+              finish(null);
+            } else {
+              const ok = event.outcome === 'completed' || event.outcome === 'output-limit';
+              finish(ok ? extractLastAssistantText(entries.slice(minEntryIndex)) : null);
+            }
+          }
+        }
+      });
+      if (settled) {
+        off();
+        off = null;
+        return;
+      }
+      if (this.closed || signal.aborted) {
+        beginAbort();
+      }
+    });
   }
 
   /**
@@ -6025,6 +6822,7 @@ export class ChatService {
       },
       providers: this.providers.summary(),
       gmail: this.opts.gmail?.state() ?? GMAIL_UNAVAILABLE,
+      imessage: this.opts.imessage?.state() ?? IMESSAGE_UNAVAILABLE,
       active,
       unlisted: [...this.unstored].flatMap((id) => {
         const c = this.conversations.get(id);

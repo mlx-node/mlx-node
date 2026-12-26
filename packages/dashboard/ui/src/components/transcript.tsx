@@ -8,6 +8,7 @@ import { thoughtDuration } from '../lib/chat-turns';
 import { formatClock, formatDuration } from '../lib/format';
 import { gmailCallOf } from '../lib/gmail-tools';
 import { rowWords } from '../lib/helper-words';
+import { imessageCallOf } from '../lib/imessage-tools';
 import { type LinkRule, visibleText as withoutBidi } from '../lib/link-rule';
 import { type LoginLine, type LoginThread, loginThread } from '../lib/login-tools';
 import { parseModelDisplay } from '../lib/model-display';
@@ -45,6 +46,7 @@ import { Tooltip } from './arc/tooltip/tooltip';
 import { CompactionMark } from './compaction-mark';
 import { GmailActivityRow } from './gmail-thread';
 import { RecapRow } from './history-mark';
+import { IMessageActivityRow } from './imessage-thread';
 import { NoteRow } from './note-row';
 import { NoticeRow } from './notice-row';
 import { PdfUnreadRow } from './pdf-unread-row';
@@ -301,6 +303,9 @@ function renderFormattedTool(
   const gmail = gmailCallOf(tool);
   if (gmail !== null)
     return <GmailActivityRow key={key} entry={tool} call={gmail.call} result={gmail.result} live={live} />;
+  const imessage = imessageCallOf(tool);
+  if (imessage !== null)
+    return <IMessageActivityRow key={key} entry={tool} call={imessage.call} result={imessage.result} live={live} />;
   const browser = browserCallOf(tool);
   if (browser !== null)
     return (

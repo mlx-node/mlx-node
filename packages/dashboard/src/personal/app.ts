@@ -74,7 +74,12 @@ export function createPersonal(parts: PersonalAppParts): PersonalService | null 
       changed: (state) => chat.personalChanged(state),
       onFault: fault,
     });
-    chat.attachPersonal({ agent: service.agent, events: service.events, state: () => service.state() });
+    chat.attachPersonal({
+      agent: service.agent,
+      events: service.events,
+      state: () => service.state(),
+      prompt: (text) => service.prompt({ text, pasted: [], about: null }, false),
+    });
     return service;
   } catch {
     fault('start');

@@ -98,6 +98,7 @@ import {
 } from '../commands.js';
 import { withoutFileMarks } from '../file-marks.js';
 import type { GmailSource } from '../gmail-account/source.js';
+import type { IMessageSource } from '../imessage-account/source.js';
 import {
   ensureChatDirs,
   ensureWorkProcessDir,
@@ -230,8 +231,11 @@ import {
   decideChatPermission,
   decidePersonalPermission,
   decideWorkWebPermission,
+  entriesReadIMessage,
   entriesReadMail,
   originHost,
+  imessageCall,
+  imessageReadCall,
   mailReadCall,
   noteAnswer,
   onlyGuardAsked,
@@ -258,8 +262,10 @@ import {
   type BrowserRequest,
   type WebAsk,
   turnOutcome,
+  updateReadsIMessage,
   updateReadsMail,
   workGmailAnswer,
+  workIMessageAnswer,
   workInteraction,
   workLoginsAnswer,
   webCallShape,
@@ -283,6 +289,8 @@ import {
   chatSessionParams,
   GMAIL_SERVER_NAME,
   type GmailServerInput,
+  IMESSAGE_SERVER_NAME,
+  type IMessageServerInput,
   initializeParams,
   LOGINS_SERVER_NAME,
   type LoginsServerInput,
@@ -829,6 +837,12 @@ export interface AgentHostOptions {
   gmail?: GmailSource;
   /** How the agent starts `mlx_gmail` (the app's Node and the server script). */
   gmailServer?: { command: string; script: string };
+  /** iMessage: whether a session of this mode gets `mlx_imessage`, its endpoint, and a fresh probe before a start. */
+  imessage?: IMessageSource;
+  /** How the agent starts `mlx_imessage` (the app's Node and the server script). */
+  imessageServer?: { command: string; script: string };
+  /** Returns true when `sessionId` is an external remote-control conversation that must never attach private tools. */
+  isIsolatedExternal?: (sessionId: string) => boolean;
   /** The desktop app's agent tabs: every session gets `mlx_browser` while its endpoint is up. */
   browser?: BrowserSource;
   /** How the agent starts `mlx_browser` (the app's Node and the server script). */
@@ -1073,6 +1087,8 @@ interface TurnRecord {
   approvals: number;
   /** Chat: `mlx_gmail` calls approved in this turn, apart from `approvals`. */
   gmailApprovals: number;
+  /** Chat: `mlx_imessage` calls approved in this turn, apart from `approvals`. */
+  imessageApprovals: number;
   /** Personal: permission requests of this turn, and those that reached no tool of the session. */
   calls: number;
   refusals: number;
@@ -1198,6 +1214,10 @@ interface HostSession {
   gmail: boolean;
   /** The key of this session's `mlx_gmail`; revoked when the session goes, loads again, or the agent exits. */
   gmailKey: string | null;
+  /** The session was started or loaded with `mlx_imessage`: its calls are allowed with no card. */
+  imessage: boolean;
+  /** The key of this session's `mlx_imessage`; revoked when the session goes, loads again, or the agent exits. */
+  imessageKey: string | null;
   /** The session was started or loaded with `mlx_logins`: its calls are allowed with no card. */
   logins: boolean;
   /** The key of this session's `mlx_logins`; revoked when the session goes, loads again, or the agent exits. */
@@ -1212,6 +1232,10 @@ interface HostSession {
   loginStops: Array<{ owner: Owner; stop: AbortController }>;
   /** Chat: Gmail search or read results are in the session's context (this run, or its entries on disk). */
   mailRead: boolean;
+  /** Chat and Work: iMessage list, history, or search results are in the session's context (this run, or its entries on disk). */
+  imessageRead: boolean;
+  /** External remote-control session: never attach private host account tools (`mlx_gmail`, `mlx_imessage`, `mlx_browser`, `mlx_logins`). */
+  isolatedExternal: boolean;
   /** The session was started or loaded with `mlx_browser`. */
   browser: boolean;
   /** Whether the session's `mlx_browser` was started with image capability (`MLX_BROWSER_IMAGES`). */
@@ -1373,6 +1397,8 @@ export interface CreateInput {
   cwd?: string;
   /** A paired peer started this: a web search key linked from 1Password is used only when already in memory. */
   unlinkedOnly?: boolean;
+  /** External remote-control session: attaches NO private account tools (`mlx_gmail`, `mlx_imessage`, `mlx_browser`, `mlx_logins`). */
+  isolatedExternal?: boolean;
 }
 
 export interface LoadInput {
@@ -1388,6 +1414,8 @@ export interface LoadInput {
    * it starts, or a load of the session it waits for, leaves the session {@link HostSession.peerLed}.
    */
   unlinkedOnly?: boolean;
+  /** External remote-control session: attaches NO private account tools on cold reload. */
+  isolatedExternal?: boolean;
 }
 
 /** `mlx_personal` of a session, its system prompt, and the run it is for. */
@@ -1493,6 +1521,8 @@ export class AgentHost {
   private readonly helperBrowserMailCards = new WeakSet<PermissionInteraction>();
   /** Work: open permission cards of `mlx_gmail` search/read calls that fell back from `workGmailAnswer`. */
   private readonly gmailReadCards = new WeakSet<Interaction>();
+  /** Work: open permission cards of `mlx_imessage` read calls that fell back from `workIMessageAnswer`. */
+  private readonly imessageReadCards = new WeakSet<Interaction>();
   /** Work: the words a never-allow answer to an open command card would keep, as the command holds them. */
   private readonly neverOffers = new WeakMap<Interaction, NeverOffer>();
   /** Work: never-allow rule hits of each typed turn, wake turn or run so far. */
@@ -2434,7 +2464,11 @@ export class AgentHost {
       ...(input.unlinkedOnly === true ? { unlinkedOnly: true } : {}),
       ...(stopped === undefined ? {} : { signal: stopped }),
     });
-    await Promise.all([this.opts.gmail?.fresh(), this.opts.browser?.fresh()]);
+    await Promise.all([
+      this.opts.gmail?.fresh(),
+      this.opts.imessage?.serves(this.mode) ? this.opts.imessage.fresh() : undefined,
+      this.opts.browser?.fresh(),
+    ]);
     await this.opts.logins?.fresh();
     if (this.mode === 'personal') await this.personal?.fresh();
   }
@@ -2464,11 +2498,13 @@ export class AgentHost {
     if (!listsModel(running, input.modelId)) throw new AgentHostError('model-unavailable');
     const cwd = await this.sessionCwd(input.cwd);
     const run = input.run ?? null;
+    const isolatedExternal = input.isolatedExternal === true;
     const web = this.sessionWeb(run);
     const images = await this.modelImages(input.modelId);
-    const gmail = this.sessionGmail();
-    const browser = this.sessionBrowser(images);
-    const logins = this.sessionLogins();
+    const gmail = isolatedExternal ? null : this.sessionGmail();
+    const imessage = isolatedExternal ? null : this.sessionIMessage();
+    const browser = isolatedExternal ? null : this.sessionBrowser(images);
+    const logins = isolatedExternal ? null : this.sessionLogins();
     const personal = this.sessionPersonal(run, web);
     const ledgerFile = this.newLedgerFile();
     const gateFile = this.gateFileFor(ledgerFile);
@@ -2487,6 +2523,7 @@ export class AgentHost {
         ledgerFile,
         gateFile,
         gmail,
+        imessage,
         browser,
         logins,
         images,
@@ -2498,6 +2535,7 @@ export class AgentHost {
       removeLedgerFile(ledgerFile);
       removeLedgerFile(gateFile);
       this.opts.gmail?.revokeKey(gmail?.key ?? null);
+      this.opts.imessage?.revokeKey(imessage?.key ?? null);
       this.opts.browser?.revokeKey(browser?.key ?? null);
       this.opts.logins?.revokeKey(logins?.key ?? null);
       this.personal?.revokeKey(personal?.server.key ?? null);
@@ -2512,8 +2550,11 @@ export class AgentHost {
     session.ledger = ledger;
     this.setPersonalKey(session, personal?.server.key ?? null);
     session.web = web;
+    session.isolatedExternal = isolatedExternal;
     session.gmail = gmail !== null;
     session.gmailKey = gmail?.key ?? null;
+    session.imessage = imessage !== null;
+    session.imessageKey = imessage?.key ?? null;
     session.browser = browser !== null;
     session.browserImages = browser !== null && images;
     session.browserImagesStale = false;
@@ -2576,6 +2617,7 @@ export class AgentHost {
       model: null,
       approvals: 0,
       gmailApprovals: 0,
+      imessageApprovals: 0,
       calls: 0,
       refusals: 0,
       approvalEpoch: 0,
@@ -2691,6 +2733,11 @@ export class AgentHost {
         this.recordDenied(session, open.owner);
         return null;
       }
+      if (this.imessageReadCards.has(open.interaction) && !this.markIMessageRead(session)) {
+        this.settleInteraction(session, interactionId, open.withdrawn, 'answered');
+        this.recordDenied(session, open.owner);
+        return null;
+      }
       if (this.helperWebCalls.has(open.interaction)) {
         if (session.ledgerDirty) this.saveLedger(session);
         if (session.gateFile !== null) {
@@ -2802,6 +2849,10 @@ export class AgentHost {
       return false;
     }
     if (this.gmailReadCards.has(open.interaction) && !this.markMailRead(session)) {
+      this.settleInteraction(session, interactionId, open.withdrawn, 'cancelled');
+      return false;
+    }
+    if (this.imessageReadCards.has(open.interaction) && !this.markIMessageRead(session)) {
       this.settleInteraction(session, interactionId, open.withdrawn, 'cancelled');
       return false;
     }
@@ -2945,12 +2996,7 @@ export class AgentHost {
       this.denyWeb(session, interactionId, open, 'answered');
       return;
     }
-    if (
-      this.mode === 'work' &&
-      session.gateFile !== null &&
-      session.mailRead &&
-      (this.opts.gmail?.asksBeforeWeb() ?? true)
-    ) {
+    if (this.mode === 'work' && session.gateFile !== null && this.requiresWebConsent(session)) {
       const ask = this.webAsks.get(open.interaction);
       const tool: WebGateTool | null = ask === undefined ? null : ask.tool === 'search' ? 'web_search' : 'web_fetch';
       const sig = tool === null || ask === undefined ? null : webGateSignature(tool, ask.input);
@@ -3754,6 +3800,16 @@ export class AgentHost {
     return { done };
   }
 
+  /** Private data sources this session has read (live flag or broker read flag). */
+  sessionReadSources(sessionId: string): { mail: boolean; imessage: boolean } {
+    const session = this.sessions.get(sessionId);
+    if (session === undefined) return { mail: false, imessage: false };
+    return {
+      mail: session.mailRead || (this.opts.gmail?.hasReadMail?.(session.gmailKey) ?? false),
+      imessage: session.imessageRead || (this.opts.imessage?.hasReadPrivate?.(session.imessageKey) ?? false),
+    };
+  }
+
   /** The address ledger again from the entries a rewind kept: the cut part's addresses are no longer allowed. */
   rebuildLedger(sessionId: string, entries: readonly TranscriptEntry[]): void {
     const session = this.sessions.get(sessionId);
@@ -3761,10 +3817,12 @@ export class AgentHost {
     session.ledgerEpoch += 1;
     session.ledger = new AddressLedger();
     session.mailRead = false;
+    session.imessageRead = false;
     session.gateGrants = [];
     this.seedLedger(session, entries);
     this.seedSubagentHistorySync(session, entries);
     if (!session.mailRead) this.opts.gmail?.clearMailRead?.(session.gmailKey);
+    if (!session.imessageRead) this.opts.imessage?.clearPrivateRead?.(session.imessageKey);
     this.writeGate(session);
     this.syncWebGuardFlag();
   }
@@ -3921,8 +3979,23 @@ export class AgentHost {
   }
 
   /**
-   * Work: syncs every live Work session's `MLX_WEB_GATE` file and `<workGuard>/ask-web` with current `mailRead` and
-   * `askBeforeWeb` state. Silent (session absent from `ask-web`) otherwise so user `PreToolUse` hooks keep working.
+   * Broker callback: the live session holding `imessageKey` just answered an iMessage read (fires before the socket
+   * reply reaches `mlx_imessage`), so web consent, Work's per-session gate file, and `<workGuard>/ask-web` are armed
+   * first. Returns `false` when the gate file could neither be locked nor removed (fail closed).
+   */
+  markIMessageReadByKey(imessageKey: string): boolean {
+    for (const session of this.sessions.values()) {
+      if (session.imessageKey === imessageKey) {
+        return this.markIMessageRead(session);
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Work: syncs every live Work session's `MLX_WEB_GATE` file and `<workGuard>/ask-web` with current `mailRead` /
+   * `imessageRead` and `askBeforeWeb` state. Silent (session absent from `ask-web`) otherwise so user `PreToolUse`
+   * hooks keep working.
    */
   syncWebGuard(): void {
     if (this.mode !== 'work') return;
@@ -3932,16 +4005,29 @@ export class AgentHost {
     this.syncWebGuardFlag();
   }
 
+  private sessionWebConsentSources(session: HostSession): Array<'gmail' | 'imessage'> {
+    const mailRead = session.mailRead || (this.opts.gmail?.hasReadMail?.(session.gmailKey) ?? false);
+    const imsgRead = session.imessageRead || (this.opts.imessage?.hasReadPrivate?.(session.imessageKey) ?? false);
+    const sources: Array<'gmail' | 'imessage'> = [];
+    if (mailRead && (this.opts.gmail?.asksBeforeWeb() ?? true)) sources.push('gmail');
+    if (imsgRead && (this.opts.imessage?.asksBeforeWeb() ?? true)) sources.push('imessage');
+    return sources;
+  }
+
+  private sessionNeedsWebAsk(session: HostSession): boolean {
+    return this.sessionWebConsentSources(session).length > 0;
+  }
+
   private syncWebGuardFlag(): void {
     if (this.mode !== 'work') return;
-    if (this.closed || !(this.opts.gmail?.asksBeforeWeb() ?? true)) {
+    if (this.closed) {
       writeWorkWebGuardFlag(this.opts.paths, []);
       return;
     }
     const active = new Set<HostSession>();
     const ids: string[] = [];
     for (const session of this.sessions.values()) {
-      if (session.mailRead && this.hasWorkWeb(session)) {
+      if (this.sessionNeedsWebAsk(session) && this.hasWorkWeb(session)) {
         active.add(session);
         ids.push(session.id);
       }
@@ -3956,7 +4042,7 @@ export class AgentHost {
 
   private writeGate(session: HostSession): boolean {
     if (session.gateFile === null) return true;
-    const needsAsk = session.mailRead && (this.opts.gmail?.asksBeforeWeb() ?? true);
+    const needsAsk = this.sessionNeedsWebAsk(session);
     if (!needsAsk) {
       session.gateGrants = [];
       return saveGateFile(session.gateFile, { mode: 'open' });
@@ -3998,6 +4084,14 @@ export class AgentHost {
 
   private markMailRead(session: HostSession): boolean {
     session.mailRead = true;
+    const gateOk = this.writeGate(session);
+    this.syncWebGuardFlag();
+    if (!this.hasWorkWeb(session)) return true;
+    return gateOk || session.gateFile === null || !existsSync(session.gateFile);
+  }
+
+  private markIMessageRead(session: HostSession): boolean {
+    session.imessageRead = true;
     const gateOk = this.writeGate(session);
     this.syncWebGuardFlag();
     if (!this.hasWorkWeb(session)) return true;
@@ -4279,8 +4373,9 @@ export class AgentHost {
     const crashed = !exit.asked || protocolError;
     if (this.running === null) this.engineLost = false;
     for (const s of this.sessions.values()) {
-      // Its `mlx_gmail`, `mlx_browser` and `mlx_logins` went with the agent.
+      // Its `mlx_gmail`, `mlx_imessage`, `mlx_browser` and `mlx_logins` went with the agent.
       this.setGmailKey(s, null);
+      this.setIMessageKey(s, null);
       this.setBrowserKey(s, null);
       this.setLoginKey(s, null);
       this.setPersonalKey(s, null);
@@ -4617,11 +4712,15 @@ export class AgentHost {
       web: NO_WEB,
       gmail: false,
       gmailKey: null,
+      imessage: false,
+      imessageKey: null,
       logins: false,
       loginKey: null,
       peerLed: false,
       loginStops: [],
       mailRead: false,
+      imessageRead: false,
+      isolatedExternal: false,
       browser: false,
       browserImages: false,
       browserImagesStale: false,
@@ -4677,6 +4776,7 @@ export class AgentHost {
       clearStopTimers(session);
       clearRunStateTimers(session);
       this.setGmailKey(session, null);
+      this.setIMessageKey(session, null);
       this.setBrowserKey(session, null);
       session.helperOwners.clear();
       session.stoppingHelpers.clear();
@@ -4741,6 +4841,7 @@ export class AgentHost {
   private seedLedger(session: HostSession, entries: readonly TranscriptEntry[] | undefined): void {
     if (entries === undefined) return;
     if (entriesReadMail(entries)) this.markMailRead(session);
+    if (entriesReadIMessage(entries)) this.markIMessageRead(session);
     if (this.mode === 'personal') {
       // The transcript does not say which part of a message was pasted.
       for (const words of this.personal?.typed(session.id) ?? []) session.ledger.addUserText(words);
@@ -4789,6 +4890,7 @@ export class AgentHost {
       if (text === '') continue;
       const childEntries = parseUpdates(text, { helper: true, sessionId: childId }).transcript;
       if (!session.mailRead && entriesReadMail(childEntries)) this.markMailRead(session);
+      if (!session.imessageRead && entriesReadIMessage(childEntries)) this.markIMessageRead(session);
       this.seedResults(session, childEntries);
       if (depth < SUBAGENT_MAIL_SCAN_DEPTH) enqueue(childEntries, depth + 1);
     }
@@ -4815,6 +4917,7 @@ export class AgentHost {
       if (text === '') continue;
       const childEntries = parseUpdates(text, { helper: true, sessionId: childId }).transcript;
       if (!session.mailRead && entriesReadMail(childEntries)) this.markMailRead(session);
+      if (!session.imessageRead && entriesReadIMessage(childEntries)) this.markIMessageRead(session);
       this.seedResults(session, childEntries);
       if (depth < SUBAGENT_MAIL_SCAN_DEPTH) enqueue(childEntries, depth + 1);
     }
@@ -4889,6 +4992,25 @@ export class AgentHost {
   private setGmailKey(session: HostSession, key: string | null): void {
     if (session.gmailKey !== key) this.opts.gmail?.revokeKey(session.gmailKey);
     session.gmailKey = key;
+  }
+
+  /** `mlx_imessage` for a session that starts or loads now, with a new key, or null while iMessage is off for this mode. */
+  private sessionIMessage(): IMessageServerInput | null {
+    const imessage = this.opts.imessage;
+    const server = this.opts.imessageServer;
+    if (this.mode === 'personal') return null;
+    if (imessage === undefined || server === undefined || !imessage.serves(this.mode) || imessage.endpoint === '') {
+      return null;
+    }
+    const key = imessage.issueKey(this.mode);
+    if (key === null) return null;
+    return { ...server, endpoint: imessage.endpoint, key };
+  }
+
+  /** The session's `mlx_imessage` key now; the one it had is revoked. */
+  private setIMessageKey(session: HostSession, key: string | null): void {
+    if (session.imessageKey !== key) this.opts.imessage?.revokeKey(session.imessageKey);
+    session.imessageKey = key;
   }
 
   /** Whether the model takes images now; false when unknown. */
@@ -4971,6 +5093,7 @@ export class AgentHost {
     ledgerFile: string | null,
     gateFile: string | null,
     gmail: GmailServerInput | null,
+    imessage: IMessageServerInput | null,
     browser: BrowserServerInput | null,
     logins: LoginsServerInput | null,
     images: boolean,
@@ -5020,6 +5143,7 @@ export class AgentHost {
             ? { server, config: web, ledgerFile, gateFile, extraCaCerts: this.opts.extraCaCerts }
             : null,
         gmail,
+        imessage,
         browser,
         browserSkill:
           browser !== null && pluginDirs.includes(browserBundle)
@@ -5042,6 +5166,7 @@ export class AgentHost {
       pluginDir: pluginDir(this.opts.paths, CHAT_SKILL_PLUGIN),
       ledgerFile,
       gmail,
+      imessage,
       browser,
       logins,
     });
@@ -5156,16 +5281,22 @@ export class AgentHost {
     session.web = web;
     this.seedLedger(session, load.entries);
     await this.seedSubagentHistory(session, load.entries);
+    const isolatedExternal =
+      session.isolatedExternal || load.isolatedExternal === true || this.opts.isIsolatedExternal?.(session.id) === true;
+    session.isolatedExternal = isolatedExternal;
     const images = await this.modelImages(load.modelId);
-    const gmail = this.sessionGmail();
+    const gmail = isolatedExternal ? null : this.sessionGmail();
     session.gmail = gmail !== null;
     this.setGmailKey(session, gmail?.key ?? null);
-    const browser = this.sessionBrowser(images);
+    const imessage = isolatedExternal ? null : this.sessionIMessage();
+    session.imessage = imessage !== null;
+    this.setIMessageKey(session, imessage?.key ?? null);
+    const browser = isolatedExternal ? null : this.sessionBrowser(images);
     session.browser = browser !== null;
     session.browserImages = browser !== null && images;
     session.browserImagesStale = false;
     this.setBrowserKey(session, browser?.key ?? null);
-    const logins = this.sessionLogins();
+    const logins = isolatedExternal ? null : this.sessionLogins();
     session.logins = logins !== null;
     this.setLoginKey(session, logins?.key ?? null);
     const personal = this.sessionPersonal(null, web);
@@ -5183,6 +5314,7 @@ export class AgentHost {
         session.ledgerFile,
         session.gateFile,
         gmail,
+        imessage,
         browser,
         logins,
         images,
@@ -6725,7 +6857,7 @@ export class AgentHost {
             }
           }
         }
-        if (session.mailRead) this.syncWebGuardFlag();
+        if (session.mailRead || session.imessageRead) this.syncWebGuardFlag();
       }
       if (this.mode === 'work' && line.update.sessionUpdate === 'scheduled_task_fired') {
         const subagentId =
@@ -6768,6 +6900,7 @@ export class AgentHost {
     }
     if (this.mode === 'work') this.checkPrinted(session, line.update);
     if (updateReadsMail(line.update)) this.markMailRead(session);
+    if (updateReadsIMessage(line.update)) this.markIMessageRead(session);
     this.recordWebResult(session, line.update);
   }
 
@@ -6875,7 +7008,9 @@ export class AgentHost {
   private requiresWebConsent(session: HostSession): boolean {
     const mailRead = session.mailRead || (this.opts.gmail?.hasReadMail?.(session.gmailKey) ?? false);
     if (mailRead && !session.mailRead) this.markMailRead(session);
-    return mailRead && (this.opts.gmail?.asksBeforeWeb() ?? true);
+    const imsgRead = session.imessageRead || (this.opts.imessage?.hasReadPrivate?.(session.imessageKey) ?? false);
+    if (imsgRead && !session.imessageRead) this.markIMessageRead(session);
+    return this.sessionNeedsWebAsk(session);
   }
 
   private activeWebProviders(web: ChatWebEnv | undefined): { search: string; fetch: string } {
@@ -6890,20 +7025,18 @@ export class AgentHost {
    */
   private chatPermission(req: PermissionRequest): Record<string, unknown> | Promise<unknown> {
     const session = this.sessions.get(req.sessionId);
-    const mailRead =
-      session?.mailRead === true ||
-      (session !== undefined && (this.opts.gmail?.hasReadMail?.(session.gmailKey) ?? false));
-    if (session !== undefined && mailRead && !session.mailRead) this.markMailRead(session);
+    const needsWebConsent = session !== undefined && this.requiresWebConsent(session);
     const browserOwner = session?.browser === true && session.turn !== null ? session.turn.turnId : null;
     const decision = decideChatPermission(req, {
       sessionGuarded: session?.guarded === true && session.turn !== null,
       approvals: session?.turn?.approvals ?? 0,
       gmailApprovals: session?.turn?.gmailApprovals ?? 0,
+      imessageApprovals: session?.turn?.imessageApprovals ?? 0,
       browserApprovals:
         session === undefined || browserOwner === null ? 0 : (session.browserOwners.get(browserOwner)?.approvals ?? 0),
       browser: session === undefined || browserOwner === null ? null : this.browserFacts(session, browserOwner, 'ask'),
-      mailRead,
-      askBeforeWeb: this.opts.gmail?.asksBeforeWeb() ?? true,
+      mailRead: needsWebConsent,
+      askBeforeWeb: true,
       web: this.activeWebProviders(session?.web),
     });
     if (decision.kind === 'browser') {
@@ -6918,9 +7051,11 @@ export class AgentHost {
     if (decision.kind === 'approve') {
       if (session?.turn != null) {
         if (gmailCall(req) !== null) session.turn.gmailApprovals += 1;
+        else if (imessageCall(req) !== null) session.turn.imessageApprovals += 1;
         else session.turn.approvals += 1;
         // From the approval on, the result can be in the context: no later web call may carry it out unasked.
         if (mailReadCall(req)) this.markMailRead(session);
+        if (imessageReadCall(req)) this.markIMessageRead(session);
       }
       if (session?.ledgerDirty === true) this.saveLedger(session);
       return { outcome: decision.answer };
@@ -7018,8 +7153,10 @@ export class AgentHost {
     ask: WebAsk,
     callSession = session.id,
   ): Promise<unknown> {
+    const readSources = this.sessionWebConsentSources(session);
     const interaction: WebInteraction = {
       ...webInteraction(randomUUID(), req.toolCallId, ask, this.cardNeedles()),
+      ...(readSources.length > 0 ? { readSources } : {}),
       openedAt: this.now(),
     };
     this.webAsks.set(interaction, ask);
@@ -7327,6 +7464,13 @@ export class AgentHost {
       }
       return Promise.resolve({ outcome: gmail });
     }
+    const imessage = workIMessageAnswer(req, session.imessage);
+    if (imessage !== null) {
+      if (imessageReadCall(req) && !this.markIMessageRead(session)) {
+        return Promise.resolve(PERMISSION_CANCELLED);
+      }
+      return Promise.resolve({ outcome: imessage });
+    }
     const browser = session.browser ? browserRequest(req) : null;
     // A helper's request does not say which server it is for, and a helper's own agent file may bring a server of this
     // name: only the session's own requests get the browser policy, and only those the guard alone asked for. Any
@@ -7342,12 +7486,11 @@ export class AgentHost {
     }
     const logins = workLoginsAnswer(req, session.logins);
     if (logins !== null) return Promise.resolve({ outcome: logins });
-    const mailRead = session.mailRead || (this.opts.gmail?.hasReadMail?.(session.gmailKey) ?? false);
-    if (mailRead && !session.mailRead) this.markMailRead(session);
+    const needsWebConsent = this.requiresWebConsent(session);
     const webDecision = decideWorkWebPermission(req, {
       sessionHasWeb: this.hasWorkWeb(session),
-      mailRead,
-      askBeforeWeb: this.opts.gmail?.asksBeforeWeb() ?? true,
+      mailRead: needsWebConsent,
+      askBeforeWeb: true,
       web: this.activeWebProviders(session.web),
     });
     if (webDecision !== null) {
@@ -7577,13 +7720,21 @@ export class AgentHost {
       if (mailBound(ask)) this.helperBrowserMailCards.add(card);
       if (ask.browserTab !== undefined) this.browserActCards.set(card, ask.browserTab);
     }
-    // A sign-in or Gmail call is never allowed for good: each fill uses Portato's own card, and a helper's shadowed or
-    // hook-guarded Gmail call must not write a persistent MCP grant.
-    if (ask.helperWeb === true || loginsCall(req) !== null || (session.gmail && gmailCall(req) !== null)) {
+    // A sign-in, Gmail or iMessage call is never allowed for good: each fill uses Portato's own card, and a helper's
+    // shadowed or hook-guarded Gmail/iMessage call must not write a persistent MCP grant.
+    if (
+      ask.helperWeb === true ||
+      loginsCall(req) !== null ||
+      (session.gmail && gmailCall(req) !== null) ||
+      (session.imessage && imessageCall(req) !== null)
+    ) {
       card.options = card.options.filter((o) => o.optionId !== ALWAYS_ALLOW_OPTION_ID);
     }
     if (session.gmail && mailReadCall(req)) {
       this.gmailReadCards.add(card);
+    }
+    if (session.imessage && imessageReadCall(req)) {
+      this.imessageReadCards.add(card);
     }
     if (ask.helperWeb === true) {
       const call = webCall(req);
@@ -7671,6 +7822,10 @@ export class AgentHost {
       return MOVED;
     }
     if (session.gmail && mailReadCall(req) && !this.markMailRead(session)) {
+      if (written) this.withdraw(session, mark);
+      return PERMISSION_CANCELLED;
+    }
+    if (session.imessage && imessageReadCall(req) && !this.markIMessageRead(session)) {
       if (written) this.withdraw(session, mark);
       return PERMISSION_CANCELLED;
     }
@@ -8514,6 +8669,7 @@ function sessionServers(session: HostSession | undefined, mode: ChatMode = 'chat
     ...(web ? [WEB_SERVER_NAME] : []),
     ...(session?.browser === true ? [BROWSER_SERVER_NAME] : []),
     ...(session?.gmail === true ? [GMAIL_SERVER_NAME] : []),
+    ...(session?.imessage === true ? [IMESSAGE_SERVER_NAME] : []),
     ...(session?.logins === true ? [LOGINS_SERVER_NAME] : []),
   ];
 }

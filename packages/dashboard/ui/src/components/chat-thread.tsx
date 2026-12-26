@@ -94,6 +94,7 @@ import type {
 import { formatBytes, formatClock, formatCount } from '../lib/format';
 import { draftOf, gmailCallOf } from '../lib/gmail-tools';
 import { type RowWords, rowWords } from '../lib/helper-words';
+import { imessageCallOf, imessageDraftOf } from '../lib/imessage-tools';
 import { type LoginLine, loginThread } from '../lib/login-tools';
 import { parseModelDisplay } from '../lib/model-display';
 import { hostStartWords, pdfNames, pdfRunName, pdfUnread } from '../lib/pdf-run';
@@ -162,6 +163,12 @@ import { CompactionMark } from './compaction-mark';
 import { GithubText } from './github-text';
 import { GmailActivityRow, GmailDraftCard, GmailDraftsContext, useThreadDrafts } from './gmail-thread';
 import { RecapRow } from './history-mark';
+import {
+  IMessageActivityRow,
+  IMessageDraftCard,
+  IMessageDraftsContext,
+  useIMessageThreadDrafts,
+} from './imessage-thread';
 import { NoteRow } from './note-row';
 import { NoticeRow } from './notice-row';
 import { PdfUnreadRow } from './pdf-unread-row';
@@ -1023,6 +1030,7 @@ const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
   const { entry, at, mode, refusal, folder, names } = props;
   const personal = personalCallOf(entry);
   const gmail = useMemo(() => gmailCallOf(entry), [entry]);
+  const imessage = useMemo(() => imessageCallOf(entry), [entry]);
   const browser = useMemo(() => browserCallOf(entry), [entry]);
   const web = useMemo(() => webCallOf(entry), [entry]);
   const work = useMemo(() => (mode === 'work' ? workCallOf(entry, folder) : null), [mode, entry, folder]);
@@ -1052,6 +1060,12 @@ const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
     return (
       <EntryAnchor at={at}>
         <GmailActivityRow entry={entry} call={gmail.call} result={gmail.result} live={props.live} />
+      </EntryAnchor>
+    );
+  if (imessage !== null)
+    return (
+      <EntryAnchor at={at}>
+        <IMessageActivityRow entry={entry} call={imessage.call} result={imessage.result} live={props.live} />
       </EntryAnchor>
     );
   if (browser !== null)
@@ -1583,6 +1597,17 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
       );
       continue;
     }
+    const imessageDraft = !props.readOnlyDrafts && entry.kind === 'tool' ? imessageDraftOf(entry) : null;
+    if (entry.kind === 'tool' && imessageDraft !== null) {
+      i += 1;
+      push(
+        <EntryAnchor key={at} at={at}>
+          <IMessageDraftCard entry={entry} draft={imessageDraft} />
+        </EntryAnchor>,
+        false,
+      );
+      continue;
+    }
     const proposal = mode === 'personal' ? proposalOf(entry) : null;
     if (entry.kind === 'tool' && proposal !== null) {
       i += 1;
@@ -1618,7 +1643,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
         if (
           next.entry.kind !== 'tool' ||
           next.entry.ask !== undefined ||
-          (!props.readOnlyDrafts && draftOf(next.entry) !== null) ||
+          (!props.readOnlyDrafts && (draftOf(next.entry) !== null || imessageDraftOf(next.entry) !== null)) ||
           (mode === 'personal' && proposalOf(next.entry) !== null) ||
           (rows.length > 0 && before?.has(next.at) === true) ||
           (mode === 'work' && launchBlock(next.entry, next.at) !== undefined)
@@ -2761,6 +2786,11 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
     [readOnlyDrafts, shape],
   );
   const threadDrafts = useThreadDrafts(pdfSession, hasDraft);
+  const hasIMessageDraft = useMemo(
+    () => !readOnlyDrafts && shape.some((entry) => entry.kind === 'tool' && imessageDraftOf(entry) !== null),
+    [readOnlyDrafts, shape],
+  );
+  const imessageThreadDrafts = useIMessageThreadDrafts(pdfSession, hasIMessageDraft);
   const agentHandlers = props.agentHandlers;
   const openAgent = props.openAgent ?? null;
   const marksOpen = props.agentMarksOpen ?? null;
@@ -2930,7 +2960,9 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
                 <PdfContext.Provider value={threadPdf}>
                   <LoginEndsContext.Provider value={props.loginEnds ?? NO_LOGIN_ENDS}>
                     <GmailDraftsContext.Provider value={threadDrafts}>
-                      <AboutContext.Provider value={props.about ?? NO_ABOUT}>{thread}</AboutContext.Provider>
+                      <IMessageDraftsContext.Provider value={imessageThreadDrafts}>
+                        <AboutContext.Provider value={props.about ?? NO_ABOUT}>{thread}</AboutContext.Provider>
+                      </IMessageDraftsContext.Provider>
                     </GmailDraftsContext.Provider>
                   </LoginEndsContext.Provider>
                 </PdfContext.Provider>

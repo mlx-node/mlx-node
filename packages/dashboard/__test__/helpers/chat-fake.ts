@@ -242,6 +242,10 @@ export interface FakeHostOptions {
   onWebDenied?: AgentHostListener['onWebDenied'];
   /** Gmail: the source the host asks whether a session gets `mlx_gmail` (its server then is `gmailServer`). */
   gmail?: AgentHostOptions['gmail'];
+  /** iMessage: the source the host asks whether a session gets `mlx_imessage`. */
+  imessage?: AgentHostOptions['imessage'];
+  /** External remote-control isolation predicate passed to `AgentHost`. */
+  isIsolatedExternal?: AgentHostOptions['isIsolatedExternal'];
   /** Sign-in: the source the host asks whether a session gets `mlx_logins` (its server then is `loginsServer`). */
   logins?: AgentHostOptions['logins'];
   /** Added to the Work environment (`CDPATH`, …). */
@@ -405,6 +409,13 @@ export async function fakeHost(name: string, options: FakeHostOptions = {}): Pro
     ...(options.gmail === undefined
       ? {}
       : { gmail: options.gmail, gmailServer: { command: process.execPath, script: join(root, 'no-gmail.js') } }),
+    ...(options.imessage === undefined
+      ? {}
+      : {
+          imessage: options.imessage,
+          imessageServer: { command: process.execPath, script: join(root, 'no-imessage.js') },
+        }),
+    ...(options.isIsolatedExternal === undefined ? {} : { isIsolatedExternal: options.isIsolatedExternal }),
     ...(options.logins === undefined
       ? {}
       : { logins: options.logins, loginsServer: { command: process.execPath, script: join(root, 'no-logins.js') } }),
@@ -607,6 +618,10 @@ export async function storedWhen(
 export interface FakeServiceOptions {
   /** Gmail of the service (default: none, Gmail reads as unavailable). */
   gmail?: ChatServiceOptions['gmail'];
+  /** iMessage of the service (default: none, iMessage reads as unavailable). */
+  imessage?: ChatServiceOptions['imessage'];
+  /** How the agent starts `mlx_imessage` (default: a dummy script path when `imessage` is set). */
+  imessageServer?: ChatServiceOptions['imessageServer'];
   /** The agent tabs (default: none, no session gets `mlx_browser`). */
   browser?: ChatServiceOptions['browser'];
   /** The sign-in tools of the service (default: none, no session gets `mlx_logins`). */
@@ -775,6 +790,15 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
       ...(options.contextSizes === undefined ? {} : { contextSizes: options.contextSizes }),
       ...(options.modelSize === undefined ? {} : { modelSize: options.modelSize }),
       ...(options.gmail === undefined ? {} : { gmail: options.gmail }),
+      ...(options.imessage === undefined
+        ? {}
+        : {
+            imessage: options.imessage,
+            imessageServer: options.imessageServer ?? {
+              command: process.execPath,
+              script: join(root, 'no-imessage.js'),
+            },
+          }),
       ...(options.browser === undefined
         ? {}
         : {

@@ -5,6 +5,7 @@ import {
   Globe,
   ImagePlus,
   Mail,
+  MessageCircle,
   NotebookPen,
   Paperclip,
   Plus,
@@ -49,9 +50,18 @@ import {
   storeText,
 } from '../../lib/gmail-view';
 import { IMAGES } from '../../lib/images/strings';
+import { IMESSAGE } from '../../lib/imessage-strings';
+import type { IMessageState } from '../../lib/imessage-types';
+import {
+  IMESSAGE_SETTINGS_PATH,
+  imessageComposerRow,
+  imessageSyncSummary,
+  type IMessageComposerRow,
+} from '../../lib/imessage-view';
 import { PROVIDERS } from '../../lib/providers-strings';
 import type { ProviderId, ProvidersResponse, ProviderState, SearchProviderId } from '../../lib/providers-types';
 import { CRAWLER_BODIES, type CrawlerValue, crawlerValue, SEARCH_IDS } from '../../lib/providers-view';
+import { useRemoteSnapshot } from '../../lib/remote';
 import { toast } from '../../lib/toast';
 import type { TranscriptEntry } from '../../lib/types';
 import { providerName } from '../../lib/web-tools';
@@ -911,6 +921,118 @@ function GmailPanel({
   );
 }
 
+/** A caption over the iMessage panel: a toggle error, missing macOS permissions, sync error, or read-only status. */
+function imessageCaption(imessage: IMessageState, error: string | null): Caption {
+  if (error !== null) return { text: error, tone: 'danger' };
+  if (imessage.status === 'needs-permissions') {
+    const text =
+      imessage.permissions.fullDiskAccess !== 'granted'
+        ? IMESSAGE.statusNeedsFullDisk
+        : IMESSAGE.statusNeedsPermissions;
+    return { text, tone: 'warning' };
+  }
+  if (imessage.status === 'error') {
+    const text =
+      imessage.sync.lastError !== null && imessage.sync.lastError.trim() !== ''
+        ? fill(IMESSAGE.syncFailed, { error: imessage.sync.lastError })
+        : IMESSAGE.statusError;
+    return { text, tone: 'danger' };
+  }
+  if (imessage.status === 'ready' && imessage.permissions.automation !== 'granted') {
+    return { text: IMESSAGE.statusReadyReadOnly, tone: 'secondary' };
+  }
+  return null;
+}
+
+function imessageMenuName(imessage: IMessageState, row: IMessageComposerRow): string {
+  if (imessage.status === 'needs-permissions') return IMESSAGE.nameNeedsPermissions;
+  if (imessage.status === 'error') return IMESSAGE.nameError;
+  return row.on ? IMESSAGE.nameOn : IMESSAGE.nameOff;
+}
+
+/**
+ * The iMessage panel in the composer `+` menu: On and Off for the whole app (Chat and Work), local mirror status,
+ * and a link to Settings › Integrations.
+ */
+function IMessagePanel({
+  imessage,
+  row,
+  mode,
+  open,
+}: {
+  imessage: IMessageState;
+  row: IMessageComposerRow;
+  mode: ChatMode;
+  open: boolean;
+}): ReactElement {
+  const navigate = useNavigate();
+  const isRemoteSession = useRemoteSnapshot()?.isRemoteSession === true;
+  const [busy, setBusy] = useState<boolean | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const mounted = useMounted();
+  const both = imessage.useInChat && imessage.useInWork;
+  const neither = !imessage.useInChat && !imessage.useInWork;
+
+  useEffect(() => {
+    if (busy !== null && (busy ? both : neither)) setBusy(null);
+  }, [busy, both, neither]);
+  useEffect(() => {
+    if (!open) setError(null);
+  }, [open]);
+
+  const pick = (on: boolean): void => {
+    if (isRemoteSession || busy !== null || (on ? both : neither)) return;
+    setBusy(on);
+    setError(null);
+    mutate<IMessageState>('PUT', '/imessage/switches', { useInChat: on, useInWork: on }).catch(() => {
+      if (!mounted.current) return;
+      setBusy(null);
+      setError(IMESSAGE.switchFailed);
+    });
+  };
+
+  const notes: string[] = [];
+  if (row.ready && !row.on) notes.push(mode === 'chat' ? IMESSAGE.menuOffChat : IMESSAGE.menuOffWork);
+  if (row.ready && imessage.permissions.automation !== 'granted') notes.push(IMESSAGE.menuReadOnly);
+
+  return (
+    <>
+      <PanelCaption caption={imessageCaption(imessage, error)} />
+      <MenuList>
+        {row.ready ? (
+          <>
+            <MenuGroup label={IMESSAGE.menuGroup}>
+              {[true, false].map((on) => (
+                <MenuRadio
+                  key={on ? 'on' : 'off'}
+                  label={on ? IMESSAGE.endOn : IMESSAGE.endOff}
+                  name={on ? IMESSAGE.endOn : IMESSAGE.endOff}
+                  checked={busy === null ? row.on === on : busy === on}
+                  disabled={isRemoteSession || (busy !== null && busy !== on)}
+                  end={busy === on ? IMESSAGE.switching : undefined}
+                  onSelect={() => pick(on)}
+                />
+              ))}
+            </MenuGroup>
+            <MenuSeparator />
+            <MenuItem
+              label={imessageSyncSummary(imessage.sync)}
+              note={notes.length > 0 ? notes.join(' · ') : undefined}
+              onSelect={() => navigate(IMESSAGE_SETTINGS_PATH)}
+            />
+          </>
+        ) : null}
+        <MenuSeparator />
+        <MenuItem
+          label={IMESSAGE.settings}
+          note={IMESSAGE.settingsNote}
+          onSelect={() => navigate(IMESSAGE_SETTINGS_PATH)}
+        />
+      </MenuList>
+    </>
+  );
+}
+
 /** The conversation's last mode line: its key (index and time) and the mode; null when it has none. */
 export function lastModeLine(entries: readonly TranscriptEntry[]): { key: string; mode: PlanMode } | null {
   for (let i = entries.length - 1; i >= 0; i -= 1) {
@@ -1043,6 +1165,7 @@ function modalOpen(): boolean {
 export function ComposerMenu({
   providers,
   gmail = null,
+  imessage = null,
   mode,
   attach,
   folder,
@@ -1052,6 +1175,8 @@ export function ComposerMenu({
   providers: ChatHostState['providers'] | null;
   /** The live Gmail state; null or absent before the host's first state. */
   gmail?: GmailState | null;
+  /** The live iMessage state; null or absent before the host's first state. */
+  imessage?: IMessageState | null;
   mode: ChatMode;
   attach: AttachRow;
   folder?: FolderRow;
@@ -1068,6 +1193,7 @@ export function ComposerMenu({
   const crawler = useCrawlerPanel(providersRead, shown, providers);
   const crawl = providers === null ? null : crawlerRow(providers, providersRead.body);
   const mail = gmail === null ? null : gmailRow(gmail, mode);
+  const imsg = imessage === null || mode === 'personal' ? null : imessageComposerRow(imessage, mode);
   useHotkeys([
     {
       key: 'u',
@@ -1161,6 +1287,17 @@ export function ComposerMenu({
               name={mail.name}
             >
               <GmailPanel gmail={gmail} row={mail} mode={mode} open={shown} />
+            </MenuSub>
+          ) : null}
+          {imessage !== null && imsg !== null ? (
+            <MenuSub
+              icon={<MessageCircle size={14} strokeWidth={1.75} />}
+              label={imsg.label}
+              end={imsg.statusText}
+              endTone={imsg.needsAttention ? (imessage.status === 'error' ? 'danger' : 'warning') : undefined}
+              name={imessageMenuName(imessage, imsg)}
+            >
+              <IMessagePanel imessage={imessage} row={imsg} mode={mode} open={shown} />
             </MenuSub>
           ) : null}
         </>

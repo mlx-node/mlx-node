@@ -17,8 +17,10 @@ export function SendCountdown(props: {
   startedAt: number;
   onDue: (now: number) => void;
   onUndo: () => void;
+  sendingText?: (seconds: number) => string;
+  undoLabel?: string;
 }): ReactElement {
-  const { startedAt, onDue } = props;
+  const { startedAt, onDue, sendingText, undoLabel } = props;
   const still = useStaticMotion();
   const [now, setNow] = useState(() => Date.now());
   const [moving, setMoving] = useState(false);
@@ -51,13 +53,16 @@ export function SendCountdown(props: {
   }, [still]);
 
   const left = secondsLeft({ kind: 'counting', startedAt }, now);
+  const seconds = Math.max(left, 1);
   // Reduced motion: the bar steps by whole seconds with no transition.
   const scale = still ? left / (UNDO_MS / 1000) : moving ? 0 : 1;
   const remaining = Math.max(0, startedAt + UNDO_MS - Date.now());
   return (
     <>
       <span className={styles.countdown}>
-        <span className="text-caption text-foreground">{fill(GMAIL.sendingIn, { n: Math.max(left, 1) })}</span>
+        <span className="text-caption text-foreground">
+          {sendingText !== undefined ? sendingText(seconds) : fill(GMAIL.sendingIn, { n: seconds })}
+        </span>
         <span className={styles.track} aria-hidden="true">
           <span
             className={styles.fill}
@@ -69,7 +74,7 @@ export function SendCountdown(props: {
         </span>
       </span>
       <Button ref={undoRef} type="button" variant="secondary" size="sm" onClick={props.onUndo}>
-        {GMAIL.undo}
+        {undoLabel ?? GMAIL.undo}
       </Button>
     </>
   );
