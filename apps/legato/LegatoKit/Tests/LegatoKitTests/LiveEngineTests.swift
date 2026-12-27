@@ -210,6 +210,12 @@ struct LiveEngineTests {
     #expect(hidden.problem == .badAnswer && !hidden.values.contains { $0.contains("The task:") })
   }
 
+  @Test func aShortTaskThatComesBackIsNoAnswer() async {
+    let model = FakeModel { _ in ["The task: Shorter."] }
+    let run = await Rewriter.run(shorter, on: "Hello", not: [], settings: WritingSettings(), model: model).all()
+    #expect(run.problem == .badAnswer && model.prompts.count == 2)
+  }
+
   /// The task of the person's own text names another language than the one of the request.
   @Test func aTranslationAboutATaskIsAnAnswer() async {
     var settings = WritingSettings()

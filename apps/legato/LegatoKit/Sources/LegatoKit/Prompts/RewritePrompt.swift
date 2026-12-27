@@ -242,8 +242,8 @@ enum RewritePrompt {
 
   /// How the task of a request begins. The text of the person comes before it.
   static func task(in user: String) -> String {
-    let start = user.range(of: "\n\n" + taskMark, options: .backwards)?.lowerBound
-    return start.map { String(user[$0...].dropFirst(2).prefix(60)) } ?? taskMark
+    guard let mark = user.range(of: "\n\n" + taskMark, options: .backwards) else { return taskMark }
+    return taskMark + user[mark.upperBound...].prefix(60).prefix { !$0.isNewline }
   }
 
   private static let piece = """
