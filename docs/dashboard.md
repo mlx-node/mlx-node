@@ -33,6 +33,7 @@ CONTROL PANEL  utilityProcess               no @mlx-node/core
                     └─ Work agent ─ mlx_web (when configured), mlx_browser (desktop app), optional mlx_gmail and mlx_logins, shell, files, the user's MCP servers and hooks
                   BrowserService / BrowserBroker (local socket for mlx_browser, backed by MAIN's agent tabs)
                   GithubService: gh (sign-in check, token), HTTPS to api.github.com (link lookups)
+                  Voice input: HTTP to the engine of this computer
     worker thread DashboardDb + every synchronous FS walk
                   (both session homes: ~/.mlx-agent and ~/.mlx-node/chat/chat-agent)
   ⟵ MessagePort ⟶ Control Panel renderer   (MAIN brokers the port once, then leaves)
@@ -46,8 +47,9 @@ made during a heavy query returns in 0.2 ms instead of 296 ms.
 Route ownership is data on the route (`mainRoute` / `workerRoute`), so a new route
 cannot silently land on the wrong thread. The transport thread keeps the five download
 routes (the Update plan is one), the catalog update check, the two coding-agent action
-routes, the three GitHub routes (`/api/github/*`: `gh` and the link lookups talk to the network) and
-`/api/runtime/live`: network I/O, progress events and the live snapshot must never
+routes, the three GitHub routes (`/api/github/*`: `gh` and the link lookups talk to the network),
+the three voice input routes (`/api/dictation*`: each holds a call to the engine open while a model
+works) and `/api/runtime/live`: network I/O, progress events and the live snapshot must never
 queue behind a synchronous query. `/api/runtime/live` lists the runtime directory and
 reads each small heartbeat file and `supervisor.json` with async fs; none of the others
 touches the database.
@@ -4192,6 +4194,47 @@ Images page ──▶ ImagesService (Control Panel process) ──HTTP, SSE─�
 - **This device's engine only.** While the app uses the engine of another device the page draws nothing and says so.
   A device paired with Full control gets the page, without the two Finder actions.
 
+## Voice input
+
+The microphone beside Send in Chat and Work turns speech into a dictation, a translation or an edit of the draft. The
+prompts and the workflow are those of Voxt (`@mlx-node/asr/dictation`, see
+[the API](../packages/asr/README.md#dictation-workflow)). The microphone sends nothing by itself: the user looks at the
+text first and puts it in the draft.
+
+```
+page ── clip ──▶ POST /api/dictation/transcribe ── /v1/audio/transcriptions ──▶ speech model
+     ◀── words ─┘
+     ── words ─▶ POST /api/dictation ── /v1/responses, once or more ──▶ the conversation's model
+     ◀── text ──┘
+```
+
+- **Two calls** (`src/api/handlers/dictation.ts`), so that the page still has the clip and the words when one fails.
+- **This computer's engine only.** A connected device and a window on the engine of another computer get 403. The token
+  of the engine stays on the transport thread. The page keeps the clip in memory, the engine deletes its temporary copy
+  with the answer, and the text model gets `store: false`.
+- **No time limit.** The engine sends its headers only after the model load and the whole answer, and `fetch` gives up
+  after 300 s without headers, so the calls go over `node:http` (`askEngine` in `src/chat/agent/select-model.ts`). A call
+  ends when the engine answers, the socket drops or the page cancels. The page passes a `timeoutMs` far above
+  any run, because the port ends a call without one after 30 s.
+- **A clip without speech is not sent.** A speech model answers one with "Okay, thank you for your time." or with the
+  terms. `hasSpeech` of `@mlx-node/asr/dictation` measures the clip first, and the page gets 422 with the reason
+  `silent-clip`: the one failure without Try again.
+- **Terms** are one word a line, with what the speech model hears in its place: `MLX=em el ex`. They go to the speech
+  model as its prompt (not to Cohere ASR, which takes none), a heard alias becomes its term before any text model, and
+  the text model gets the list. **Rules** of the user add to the built-in prompt and never replace it.
+- **The main language** picks the prompts. The speech model takes many short sentences in Chinese, Cantonese, Japanese and
+  Korean for English and translates them, so it is told these languages (`recognizerLanguage`). It gets no other name: it
+  hears the other languages right, and a named language makes it translate English speech. It writes Simplified
+  characters, and `writeHeard` turns them into Traditional ones for a user who writes those.
+- **A long text goes in parts.** A part that failed keeps its words and gives the warning `kept-original`. When every part
+  failed, the call fails with the reason.
+- **The panel follows the user.** It stays open when the conversation changes, and its text goes into the draft that
+  shows. The words it replaces are followed through each edit of their draft (`follow` in
+  `ui/src/pages/chat/dictation-target.ts`). When they changed, the text goes in at the cursor, with a note.
+- **A hidden window is told to the page.** Hiding or minimizing the window, a locked screen and sleep keep the page
+  alive, so MAIN tells it (`WINDOW_HIDDEN_MESSAGE` in `packages/desktop/src/main/window-policy.ts`) and a recording does
+  not go on unseen. A window that another one covers is not hidden.
+
 ## Data sources
 
 All state lives on disk; SQLite is only an index.
@@ -5004,6 +5047,9 @@ Common params of the metrics routes, parsed by hand: `from`, `to` (epoch ms), `m
 | `/api/images/:id/reveal`              | POST         | transport | No body (400). Shows the picture in Finder; 503 outside the desktop app; refused for a paired device                                                                                                                                                                                                                                                                                                                                                            |
 | `/api/images/reveal-folder`           | POST         | transport | The same for the pictures folder                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `/api/images/unload`                  | POST         | transport | No body (400). Frees the picture model; 409 while the line has a run                                                                                                                                                                                                                                                                                                                                                                                            |
+| `/api/dictation/models`               | GET          | transport | `{models}`: the names of the speech models of this computer's engine. For all three: 403 for a connected device and for the engine of another computer, 503 with no engine or a busy one                                                                                                                                                                                                                                                                        |
+| `/api/dictation/transcribe`           | POST         | transport | `{asr, wav, mainLanguage?, terms?}` (`wav`: base64, at most two minutes of 16 kHz mono PCM16) → `{text}`, aliases already replaced; 422 no speech, or a transcript that was cut                                                                                                                                                                                                                                                                                 |
+| `/api/dictation`                      | POST         | transport | `{task, model, text, spoken, selection?, targetLanguage?, mainLanguage?, structure?, terms?, rules?}`, `task` `transcribe` \| `translate` \| `rewrite` → `{text, warnings}`, `warnings` of `kept-original` and `maybe-not-translated`. See [Voice input](#voice-input)                                                                                                                                                                                          |
 | `/api/app/whats-new`                  | GET          | transport | `{current, show}`: the running app version, and whether the What's new window opens by itself on its notes. A fresh install's start records `current`. See [What's new](#whats-new)                                                                                                                                                                                                                                                                             |
 | `/api/app/whats-new/seen`             | POST         | transport | No body (400). Records the running version as seen, unless a newer one is stored; the same answer as the GET with `show: false`                                                                                                                                                                                                                                                                                                                                 |
 

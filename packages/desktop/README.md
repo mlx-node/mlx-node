@@ -17,6 +17,51 @@ find them; `ldconfig -p | grep -E 'libcudart.so.13|libcudnn.so.9'` shows both.
 Linux support is a preview, like the CUDA backend itself. `sudo apt remove portato`
 uninstalls it and leaves models and settings in place.
 
+## Voice input in Chat and Work
+
+With the local engine running, click the microphone beside Send and speak.
+Click **Finish**, check the text, then insert it. Nothing is sent to the
+conversation by itself. A clip ends after two minutes.
+
+- **Dictate** cleans up what you said, **Translate** puts it into another
+  language, and **Rewrite** treats it as an instruction. You can change your
+  choice while you speak.
+- Select part of your draft first to clean up, translate or rewrite that part.
+  You can click or type in another part while you speak. With no selection, the
+  panel can work on the whole draft. The result replaces the selection or the
+  draft, and Undo brings the old text back.
+- The text model is the one selected in the composer. Without one, your words
+  go in as you said them.
+- If a step fails, your recording and the recognized words stay in the panel:
+  **Try again** repeats only that step. Closing the panel deletes them.
+- You can open another conversation while Portato works. The panel stays, and
+  the text goes into the draft you see.
+- If you hide or minimize the window or lock the screen while you speak, the
+  microphone turns off at once and Portato works with the part it has. On Linux
+  a locked screen does not end the recording: it stops after two minutes.
+- **Voice settings** holds your main language, the speech model, a vocabulary,
+  your own rules for each action (they add to the built-in ones), and whether
+  long dictation gets lists and paragraphs. Portato remembers them on this
+  device.
+- **Main language** is the language you speak. With Chinese, Cantonese, Japanese
+  or Korean, Portato tells it to the speech model, and speech in another
+  language can come back translated. Change it before you dictate in English.
+
+Recording needs a speech model. The Models page does not have one yet, so add
+Qwen3-ASR with two commands, then restart the engine:
+
+```bash
+~/.mlx-node/bin/mlx download model -m Qwen/Qwen3-ASR-1.7B-hf -o ~/Downloads/qwen3-asr-1.7b-hf
+~/.mlx-node/bin/mlx convert -i ~/Downloads/qwen3-asr-1.7b-hf -o ~/.mlx-node/models/qwen3-asr-1.7b -d bfloat16
+```
+
+Download it outside the models folder, as above. The engine can only read the
+converted copy.
+
+Speech and text are processed on this device. The panel is not available while
+you use a remote host, and it does not record audio from other apps. The text
+steps follow the [Voxt workflow](../asr/README.md#dictation-workflow).
+
 ## Coding Agents
 
 The **Coding Agents** page is hidden for now (not feature complete): it has no menu entry.

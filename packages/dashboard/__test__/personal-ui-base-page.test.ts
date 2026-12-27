@@ -77,7 +77,8 @@ describe('what stands in the place of the tabs', () => {
       '/personal/state': { state: personalState({ on: false, isSetUp: false }) },
       'POST /personal/start': { state: personalState() },
     });
-    await shows(PERSONAL.firstRun.title);
+    // The title is also the word of the sidebar, which shows before the state is here.
+    await shows(PERSONAL.firstRun.description);
     expect(allByRole(container, 'tab')).toHaveLength(0);
     for (let i = 0; i < 4; i++) {
       // The button that goes on is the last one of each question.

@@ -18,6 +18,7 @@ import type { CatalogGpuInfo } from '@mlx-node/agent/catalog';
 
 import type { AgentSessionsReader } from '../agent-sessions/reader.js';
 import type { AppUpdateAction, AppUpdateFeed } from '../app-update.js';
+import type { EndpointReader } from '../chat/agent/endpoint.js';
 import type { GmailService } from '../chat/gmail-account/service.js';
 import type { IMessageService } from '../chat/imessage-account/service.js';
 import type { WorkIndex } from '../chat/index-file.js';
@@ -116,6 +117,8 @@ export interface MainApiContext extends ApiPaths {
   codingAgents?: CodingAgentsService;
   /** Chat and Work conversations and their agent processes. */
   chat?: ChatService;
+  /** Local desktop engine. Its token stays on the transport thread. */
+  dictationEndpoint?: EndpointReader;
   /** User and project skills installer, updater, and marketplace manager. */
   userSkills?: UserSkillsService;
   /** Web search providers: selection, keys, skill folders. */

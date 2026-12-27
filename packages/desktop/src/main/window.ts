@@ -25,6 +25,7 @@ import {
   nativeTheme,
   session,
   shell,
+  systemPreferences,
   webContents,
   type ContextMenuParams,
   type IpcMainEvent,
@@ -86,6 +87,7 @@ import {
   createBrowserAnswer,
   createCloseQuery,
   createFolderPicker,
+  createHiddenNotice,
   createNoticesAllow,
   createNotificationsGet,
   createNotificationsSet,
@@ -656,6 +658,8 @@ export interface ControlPanelWindowManager {
   showsOwnApp(): boolean;
   /** `notifications.isBlocked()` answers something else now: tells the page. */
   noticesBlockedChanged(): void;
+  /** The screen is locked or the computer goes to sleep: the page ends a recording, as when its window hides. */
+  screenGone(): void;
 }
 
 export function createControlPanelWindowManager(options: ControlPanelWindowOptions): ControlPanelWindowManager {
@@ -747,6 +751,13 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
   const targets = createTargetLink<WebContents>({
     contents: () => (win === null || win.isDestroyed() ? null : win.webContents),
   });
+  const hiddenNotice = createHiddenNotice<WebContents>({
+    contents: () => (win === null || win.isDestroyed() ? null : win.webContents),
+    platform: process.platform,
+  });
+  if (process.platform === 'darwin') {
+    systemPreferences.subscribeLocalNotification('NSApplicationDidHideNotification', () => hiddenNotice.onAway());
+  }
   const closeQuery = createCloseQuery<WebContents, BrowserWindow>({
     window: () =>
       win === null || win.isDestroyed() || win.webContents.isDestroyed() ? null : { win, contents: win.webContents },
@@ -937,7 +948,12 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       if (win === created) hiddenByClose = false;
     });
     created.on('hide', () => {
-      if (win === created) closeQuery.cancel();
+      if (win !== created) return;
+      closeQuery.cancel();
+      hiddenNotice.onHide();
+    });
+    created.on('minimize', () => {
+      if (win === created) hiddenNotice.onAway();
     });
 
     created.on('close', (event) => {
@@ -957,6 +973,7 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
         event.preventDefault();
         if (win === created) hiddenByClose = true;
         created.hide();
+        if (win === created) hiddenNotice.onAway();
         return;
       }
       options.onCloseWithoutTray?.();
@@ -1074,5 +1091,6 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       if (win === null || win.isDestroyed()) return;
       win.webContents.send(CONTROL_PANEL_NOTICES_BLOCKED_CHANNEL, options.notifications.isBlocked());
     },
+    screenGone: () => hiddenNotice.onAway(),
   };
 }

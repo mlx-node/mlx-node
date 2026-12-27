@@ -16,12 +16,12 @@ npm install @mlx-node/asr @mlx-node/tts
 The package runs Qwen3-ASR. Download the checkpoint and convert it once:
 
 ```bash
-mlx download model -m Qwen/Qwen3-ASR-1.7B-hf
-mlx convert -i ~/.mlx-node/models/qwen3-asr-1.7b-hf \
+mlx download model -m Qwen/Qwen3-ASR-1.7B-hf -o ~/Downloads/qwen3-asr-1.7b-hf
+mlx convert -i ~/Downloads/qwen3-asr-1.7b-hf \
   -o ~/.mlx-node/models/qwen3-asr-1.7b-mlx-mxfp4 -d bfloat16 -q --q-mode mxfp4
 ```
 
-The converted folder is the one the sample loads.
+The converted folder is the one the sample loads. The download is not usable by itself, so keep it out of the models folder, where Portato looks for speech models.
 
 ## Transcribe a file
 

@@ -186,6 +186,7 @@ import {
   RenameDialog,
   type RenameTarget,
 } from './chat/conversation-actions';
+import { DictationButton } from './chat/dictation';
 import {
   allFailedInScope,
   attachDrafts,
@@ -4307,6 +4308,19 @@ export default function Chat(): ReactElement {
                 }
                 onCancelEdit={queueControls.editing !== null ? () => queueControls.setEditing(null) : undefined}
                 tools={tools}
+                voice={
+                  present && (remote?.active.mode ?? 'local') === 'local' ? (
+                    <DictationButton
+                      key={hostScope}
+                      area={composerRef}
+                      thread={place}
+                      model={modelValue}
+                      value={draft}
+                      read={() => readDraft(place)}
+                      onChange={onDraftChange}
+                    />
+                  ) : undefined
+                }
                 context={context}
                 contextPanel={
                   isNew || conversationId === null

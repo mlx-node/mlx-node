@@ -160,155 +160,91 @@
   background: var(--border-strong);
 }
 
-/* A short thread fills from the top, as in the app, so a new part moves none of the others. */
-:is(.sales, .start, .nano) .thread {
-  justify-content: flex-start;
-}
-
-/* A picture under the row that read it. */
-.sales {
-  --h: 314px;
-  --min-w: 460px;
+/* The message box at the bottom, and the panel over its microphone. */
+.voice {
+  --h: 236px;
+  --min-w: 420px;
 
   flex-direction: column;
+  justify-content: flex-end;
 }
 
-/* As the thread sets its pictures under a row (components/chat-thread.tsx). */
-.salesPicture {
-  padding: 2px 10px 0 32px;
+.voicePanel {
+  position: absolute;
+  z-index: 1;
+  right: 44px;
+  bottom: 48px;
+  box-sizing: border-box;
+  display: grid;
+  width: 312px;
+  gap: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  padding: var(--space-3) var(--space-4) var(--space-4);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-floating);
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  transform-origin: bottom right;
 }
 
-.chart {
-  display: block;
-  width: 100%;
-  height: 100%;
-  background: var(--surface);
-  font-size: 11px;
-}
-
-.chart text {
-  fill: var(--text-secondary);
-}
-
-.chart path {
-  fill: var(--border-strong);
-}
-
-.chart line {
-  stroke: var(--border);
-}
-
-.chart [data-best] path {
-  fill: var(--accent);
-}
-
-.chart [data-best] text {
-  fill: var(--foreground);
+.voiceHead {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  font-size: var(--text-base);
   font-weight: 500;
 }
 
-/* A computer beside an iPhone: each with a new conversation. */
-.start {
-  --h: 256px;
-  --min-w: 500px;
-
-  gap: var(--space-4);
-  overflow: visible;
-}
-
-.start .desk {
-  display: flex;
-  flex-direction: column;
-}
-
-.start .phone {
-  width: 184px;
-  padding: 26px 8px 14px;
-}
-
-.hero {
-  display: grid;
+.voiceHead > span {
   flex: 1 1 auto;
-  align-content: center;
-  justify-items: center;
-  gap: 2px;
+}
+
+.voiceHead > svg:last-child {
+  color: var(--text-secondary);
+}
+
+.voiceRecord,
+.voiceStep {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+}
+
+.voiceStep > button {
+  justify-self: end;
+}
+
+.voiceRecord button:last-child,
+.voiceStep button,
+.voiceMic button {
+  scale: var(--press);
+}
+
+.voiceNote {
   margin: 0;
   color: var(--text-secondary);
-  font-size: var(--text-sm);
+  font-size: var(--text-xs);
   text-align: center;
-  text-wrap: balance;
 }
 
-.hero b {
-  color: var(--foreground);
-  font-size: var(--text-md);
-  font-weight: 500;
-}
-
-.phoneBox {
-  display: grid;
-  flex: none;
-  gap: var(--space-2);
-  padding: var(--space-2);
-  border: 1px solid var(--border-strong);
-  border-radius: 20px;
-  background: var(--surface);
-  color: var(--text-muted);
-}
-
-.phoneBox > span {
-  padding-inline: var(--space-1);
-}
-
-.phonePill {
-  display: flex;
-  box-sizing: border-box;
-  height: 28px;
-  align-items: center;
-  justify-self: start;
-  padding-inline: var(--space-2);
+.voiceWords {
+  margin: 0;
   border: 1px solid var(--border);
-  border-radius: var(--radius-pill);
-}
-
-.model {
-  display: inline-flex;
-  min-width: 0;
-  align-items: center;
-  gap: var(--space-1-5);
-}
-
-.box .model {
-  height: var(--control-height-sm);
-}
-
-/* The color of the model's charts means nothing here, and would stand as a second dot. */
-.model [data-model] > [data-pattern] {
-  display: none;
-}
-
-/* Its place is held from the start, so no word moves when the dot comes. */
-.modelDot {
-  display: inline-flex;
-  width: 6px;
-  flex: none;
-}
-
-/* The model menu over the message box. */
-.nano {
-  --h: 282px;
-  --min-w: 460px;
-
-  flex-direction: column;
-}
-
-.nano .modelMenu {
-  position: absolute;
-  bottom: 57px;
-  left: 21px;
-  transform-origin: 0 100%;
-}
-
-.modelMenu [data-over] {
+  border-radius: var(--radius-control);
+  padding: var(--space-2) var(--space-3);
   background: var(--surface-muted);
+}
+
+.voiceWords > span {
+  display: block;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.voiceWords[data-field] {
+  border-color: var(--border-strong);
+  background: var(--surface);
 }

@@ -25,6 +25,7 @@
     "@huggingface/hub": "^2.17.10",
     "@inquirer/prompts": "^8.7.5",
     "@mlx-node/agent": "workspace:*",
+    "@mlx-node/asr": "workspace:*",
     "@mlx-node/core": "workspace:*",
     "@mlx-node/lm": "workspace:*",
     "@mlx-node/privacy": "workspace:*",

@@ -1,0 +1,71 @@
+/* Adapted from the Arc Pro component dictation-button (uiarc.dev). Arc Pro source, not MIT; see components/arc/PROVENANCE.md. */
+
+.root {
+  display: flex;
+  box-sizing: border-box;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  padding: 3px;
+  background: var(--surface-muted);
+}
+
+.round.round {
+  border-radius: var(--radius-pill);
+}
+
+.round[data-off] {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.wave {
+  display: flex;
+  min-width: 0;
+  height: 22px;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  overflow: hidden;
+  color: var(--text-muted);
+  contain: layout paint;
+  transition: color var(--duration-fast) var(--ease-standard);
+}
+
+.wave[data-live] {
+  color: var(--accent);
+}
+
+/* As high as wide at rest, so silence reads as a row of dots. */
+.wave > span {
+  display: block;
+  width: 3px;
+  height: 3px;
+  flex: none;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+}
+
+.time {
+  min-width: 4ch;
+  flex: none;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  transition: color var(--duration-fast) var(--ease-standard);
+}
+
+.time[data-ending] {
+  color: var(--warning);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wave,
+  .time {
+    transition: none;
+  }
+}

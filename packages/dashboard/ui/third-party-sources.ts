@@ -52,6 +52,7 @@ const PORTATO_SOURCE = 'https://github.com/mlx-node/mlx-node';
 export function licenseSources(): LicenseSources {
   const pdfjs = pdfjsRoot();
   const pdfjsVersion = versionOf(pdfjs);
+  const opencc = packageDir('opencc-js', join(REPO, 'packages/asr'));
   return {
     app: { name: 'Portato', version: versionOf(DASHBOARD) },
     preface:
@@ -70,6 +71,14 @@ export function licenseSources(): LicenseSources {
         license: 'MIT',
         source: PORTATO_SOURCE,
         files: [join(REPO, 'LICENSE')],
+      },
+      {
+        group: 'adapted',
+        name: 'Voxt',
+        license: 'Apache-2.0',
+        source: 'https://github.com/sgl-project/sglang-omni/tree/65c629ec2a9f6b066f6b2af86d4562b8fbb6007b/Voxt',
+        note: 'The voice input prompts and workflow are adapted from Voxt.',
+        files: [join(REPO, 'packages/asr/NOTICE'), join(REPO, 'packages/asr/LICENSE-Voxt')],
       },
       {
         group: 'adapted',
@@ -334,12 +343,33 @@ export function licenseSources(): LicenseSources {
       },
       {
         group: 'adapted',
+        name: 'Arc Pro dictation button',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The recording bar of Voice input is adapted from the Arc Pro component dictation-button. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
         name: 'thinking-orbs',
         version: '0.3.2',
         license: 'MIT',
         source: 'https://github.com/Jakubantalik/Libraries.dev',
         note: 'The geometry of the waiting orb is derived from this package.',
         files: [join(UI, 'src/components/arc-x/wait-orb/LICENSE')],
+      },
+      {
+        group: 'adapted',
+        name: 'opencc-js',
+        version: versionOf(opencc),
+        license: 'MIT AND Apache-2.0',
+        source: 'https://github.com/nk2028/opencc-js',
+        note: 'Voice input writes Traditional Chinese with it. The texts are its own license, then that of its OpenCC dictionaries.',
+        files: [join(opencc, 'LICENSE'), join(opencc, 'THIRD_PARTY_LICENSES.md')],
       },
       {
         group: 'adapted',

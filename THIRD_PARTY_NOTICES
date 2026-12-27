@@ -409,3 +409,10 @@ The marks are trademarks of their owners (Alibaba, Google, Meta, Liquid AI,
 NVIDIA, DeepSeek and Tencent). The website shows them only to name the maker
 of a model that mlx-node runs. They do not mean that a maker endorses or is
 affiliated with mlx-node.
+
+Voxt (https://github.com/sgl-project/sglang-omni/tree/main/Voxt)
+
+packages/asr/src/dictation adapts Voxt's prompt templates and workflow.
+Copyright 2026 ActNow and the SGLang-Omni Team. See packages/asr/NOTICE
+for attribution and modifications and packages/asr/LICENSE-Voxt for the
+Apache License 2.0.

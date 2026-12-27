@@ -19,6 +19,7 @@ Commands:
   convert            Convert model weights to MLX format
   calibrate          Calibrate FP8 activation amax for --q-recipe nvidia models
   eval               Score a checkpoint's output quality against a bf16 teacher
+  dictate            Clean up, translate or rewrite speech and text
   tts                Stream speech to a device or WAV file
   rerank             Rank documents by query relevance
   redact             Redact PII from text using a privacy-filter model
@@ -98,6 +99,12 @@ async function main() {
       break;
     }
 
+    case 'dictate': {
+      const { run } = await import('./commands/dictate.js');
+      await run(args.slice(1));
+      break;
+    }
+
     case 'tts': {
       const { run } = await import('./commands/tts.js');
       await run(args.slice(1));
@@ -153,8 +160,9 @@ Run mlx launch <subcommand> --help for more information.
 }
 
 main().catch((error) => {
-  // The message of this error is a full sentence for the user; a stack adds nothing.
-  if (error instanceof Error && error.name === 'ModelsDirUnavailableError') console.error(error.message);
+  // The message of these errors is a full sentence for the user; a stack adds nothing.
+  if (error instanceof Error && ['ModelsDirUnavailableError', 'DictateError'].includes(error.name))
+    console.error(error.message);
   else console.error(error);
   process.exit(1);
 });

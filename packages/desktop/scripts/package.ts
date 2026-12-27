@@ -310,7 +310,7 @@ run('plutil', [
 if (sign) {
   const identity = process.env.SIGN_IDENTITY ?? findIdentity();
   // The outer app bundle and its main executable carry the privacy entitlements
-  // (Apple Events + Contacts). The plugin helper alone may load a library
+  // (microphone, Apple Events, Contacts). The plugin helper alone may load a library
   // another team signed: the 1Password app's, for the 1Password helper. Every
   // other nested helper, framework, binary, and native addon gets the minimal
   // allow-jit plist.

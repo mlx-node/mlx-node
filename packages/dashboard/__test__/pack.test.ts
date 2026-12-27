@@ -71,6 +71,8 @@ const JS_URL_PREFIXES = [
   'https://portato.si/docs/portato#remote',
   // Export for debug: Open an issue.
   'https://github.com/mlx-node/mlx-node/issues/new',
+  // Voice input without a speech model: How to add it.
+  'https://github.com/mlx-node/mlx-node/blob/main/packages/desktop/README.md',
   // Gmail: Open in Gmail on a sent draft and Check in Gmail (Sent mail) of a draft whose delivery is unknown, in the
   // draft's account (`/mail/?authuser=<address>`): links the person opens, not requests.
   'https://mail.google.com/mail/',
@@ -213,6 +215,7 @@ function workerFile(): { name: string; path: string; text: string } {
 const DEPENDENCIES = [
   '@huggingface/hub',
   '@mlx-node/agent',
+  '@mlx-node/asr',
   '@mlx-node/genui',
   '@mlx-node/image',
   '@mlx-node/lm',
