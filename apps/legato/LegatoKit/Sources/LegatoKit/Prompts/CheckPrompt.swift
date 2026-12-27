@@ -110,7 +110,7 @@ enum CheckPrompt {
   private static func schema(_ rules: CheckRules, _ isThorough: Bool) -> String {
     """
     Answer with the sentences that have a mistake\(isThorough ? " or are hard to follow" : ""), and only those:
-    - n: the number of the sentence.
+    - at: the number of the sentence.
     \(isThorough ? "- kind: mistake or clarity.\n" : "")- corrected: the whole sentence, corrected. Change only the \
     words that are wrong, and copy all others exactly. Correct the form of a word (he go → he goes) and do not \
     take another word for it. A sentence can have several mistakes, also near its end: correct all of them.
@@ -118,7 +118,7 @@ enum CheckPrompt {
     Leave out each sentence that is right. When the whole text has no mistake, the list is empty.
 
     Example: for "[2] I have went to the store yesterday, and I will go again tomorow." the entry is
-    n 2, \(isThorough ? "kind mistake, " : "")corrected "I went to the store yesterday, and I will go again \
+    at 2, \(isThorough ? "kind mistake, " : "")corrected "I went to the store yesterday, and I will go again \
     tomorrow.", reason "\(example.replacing("\"", with: "\\\""))"
     """
   }
@@ -127,7 +127,7 @@ enum CheckPrompt {
 
   static func answerSchema(_ level: CheckLevel) -> JSON {
     var fields: [String: JSON] = [
-      "n": ["type": "integer"], "corrected": ["type": "string"], "reason": ["type": "string"],
+      "at": ["type": "integer"], "corrected": ["type": "string"], "reason": ["type": "string"],
     ]
     if level == .thorough { fields["kind"] = ["type": "string", "enum": ["mistake", "clarity"]] }
     let entry: JSON = [

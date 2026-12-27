@@ -147,7 +147,10 @@ struct PanelDrops {
 
 extension DeskPanel: NSDraggingDestination {
   func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-    guard let drops, sender.draggingPasteboard.availableType(from: GivenText.types) != nil else { return [] }
+    // Only what comes from another app has no source. A marked word of the panel itself is no new text.
+    guard let drops, sender.draggingSource == nil,
+      sender.draggingPasteboard.availableType(from: GivenText.types) != nil
+    else { return [] }
     drops.isOver(true)
     return .copy
   }

@@ -124,7 +124,7 @@ private struct FixChip: View {
         }
     )
     .accessibilityElement(children: .ignore)
-    .accessibilityLabel(label(summary))
+    .accessibilityLabel(label(summary) + (more > 0 ? ", and \(more) more \(more == 1 ? "change" : "changes")" : ""))
     .accessibilityHint("Fixes it")
     .accessibilityAddTraits(.isButton)
     .accessibilityAction { model.fix(correction) }

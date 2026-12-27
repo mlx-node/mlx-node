@@ -21,6 +21,25 @@ extension Provider {
     }
   }
 
+  /// What goes to a company, for the question on the iPhone and on the Mac.
+  static let sentWords = """
+    The text that you work on, what you ask for, your rules, and your words to keep. A check also sends what \
+    “Write it this way” puts in, such as an address for its short form.
+    """
+
+  /// Without numbers of days, because they change.
+  var keptWords: String {
+    "\(company) can keep a text for some weeks, to look for abuse. People there can look at a text that stands out."
+  }
+
+  /// Nil: all keys of the company are the same in this.
+  var freeKeyWords: String? {
+    guard self == .gemini else { return nil }
+    return """
+      Google can use the texts to improve its products, and people can read them for that. With a paid key it does not.
+      """
+  }
+
   /// What is wrong with a key that the person types or pastes. Nil: it can be one.
   func hint(for key: String) -> String? {
     if key.isEmpty { return nil }

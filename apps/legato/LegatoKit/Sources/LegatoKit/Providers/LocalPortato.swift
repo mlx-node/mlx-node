@@ -48,37 +48,6 @@ public struct LocalPortato: Sendable {
     return Status(isReady: endpoint != nil, remoteName: endpoint?.remoteName)
   }
 
-  /// The status now, and then each change of it. End the task to stop. For a page that shows it, while it is open.
-  public func changes(every pause: Duration = .seconds(1)) -> AsyncStream<Status> {
-    AsyncStream { sink in
-      let task = Task {
-        var last: Status?
-        while !Task.isCancelled {
-          let now = status
-          if now != last { sink.yield(now) }
-          last = now
-          try? await Task.sleep(for: pause)
-        }
-        sink.finish()
-      }
-      sink.onTermination = { _ in task.cancel() }
-    }
-  }
-
-  /// Waits for the engine after "Open Portato". Portato starts it by itself, unless the person turned that off. False:
-  /// `limit` is over, or the task ended.
-  public func waitUntilReady(upTo limit: Duration = .seconds(60), every pause: Duration = .milliseconds(500)) async
-    -> Bool
-  {
-    let end = ContinuousClock.now + limit
-    while !Task.isCancelled {
-      if status.isReady { return true }
-      if ContinuousClock.now >= end { return false }
-      try? await Task.sleep(for: pause)
-    }
-    return false
-  }
-
   // MARK: The words of a problem
 
   /// The name in a problem of the app, such as ``WritingProblem/hostAway(name:)``.

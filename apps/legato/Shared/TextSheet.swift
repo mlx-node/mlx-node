@@ -24,6 +24,9 @@ struct TextSheet: View {
   @State private var run: ActionRun
   @State private var check: CheckRun
   @State private var side = AnswerCard.Side.changes
+  /// The language that the person picked for this text. It wins, also when the text is in it already: "Portuguese
+  /// (Portugal)" for a text from Brazil.
+  @State private var to: String?
 
   enum Choice: Hashable {
     case check
@@ -60,6 +63,7 @@ struct TextSheet: View {
         start()
       }
       .onChange(of: picked) { start() }
+      .onChange(of: to) { start() }
       .onDisappear {
         run.stop()
         check.stop()
@@ -130,7 +134,7 @@ struct TextSheet: View {
     if let action {
       // Words of the person can name the language themselves, and then a pick here would do nothing.
       if action.builtin == .translate, action.instruction.contains(WritingAction.languageMark) {
-        TranslateInto(store: store, text: text, again: start)
+        TranslateInto(store: store, text: text, to: $to)
       }
       if let problem = run.problem { SheetProblem(problem: problem, again: run.again) } else {
         AnswerCard(run: run, side: $side)
@@ -151,7 +155,7 @@ struct TextSheet: View {
     guard !text.allSatisfy(\.isWhitespace) else { return }
     if let action {
       check.stop()
-      run.start(action, on: text)
+      run.start(action, on: text, with: RunOptions(to: to))
     } else {
       run.clear()
       check.start(on: text)
@@ -247,10 +251,10 @@ private struct OriginalText: View {
 private struct TranslateInto: View {
   let store: SettingsStore
   let text: String
-  let again: () -> Void
+  @Binding var to: String?
 
   var body: some View {
-    let target = Languages.target(for: text, settings: store.settings)
+    let target = to ?? Languages.target(for: text, settings: store.settings)
     let known = LanguageChoices.known(target)
     Menu {
       Picker("Into", selection: Binding(get: { known }, set: { pick($0, instead: target) })) { LanguageRows() }
@@ -271,7 +275,7 @@ private struct TranslateInto: View {
     // The app can have changed the file since this sheet opened, and a write replaces all of it.
     store.reload()
     if isBack { store.settings.translateBack = tag } else { store.settings.translateTo = tag }
-    again()
+    to = tag
   }
 }
 

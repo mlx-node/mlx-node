@@ -65,11 +65,4 @@ extension WritingEngine {
   }
 
   public func source(of pick: EnginePick?) -> AnswerSource? { source(of: pick, isCheck: false) }
-
-  /// Free words of the person, such as "make it rhyme".
-  public func run(instruction: String, on text: String, not earlier: [String] = []) -> AsyncThrowingStream<
-    String, any Error
-  > {
-    run(WritingAction(name: instruction, instruction: instruction), on: text, not: earlier)
-  }
 }

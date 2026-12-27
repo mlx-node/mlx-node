@@ -60,8 +60,9 @@ excluded app? ─► password field or secure input? ─► allowed? ─► Acce
 | Another one, says nothing | Not known                            | A Copy, when the person asks |
 
 - Noticed on mouse up after a drag, a double click or a Shift click, and after a selection with the keyboard. Wait 80 ms
-  (keyboard: 350 ms), read, and show no pill for the same selection again, but a double click is always a new one. The
-  pill leaves when the person types, scrolls, clicks elsewhere or changes the app.
+  (keyboard: 350 ms), read, and show no pill for the same selection again until the app says that its selection changed.
+  A double click is always a new one. The pill leaves when the person types, scrolls, clicks elsewhere or changes the
+  app.
 - "When the person asks" is the shortcut, or a tap on the pill (`complete`). A web page says its text without the line
   breaks, and an editor in it can shorten it, so without that Copy the text is only for reading.
 - Electron makes its pages readable after `AXManualAccessibility`. It gets that once for each run of the app: while Legato
@@ -76,17 +77,22 @@ excluded app? ─► password field or secure input? ─► allowed? ─► Acce
 - A Copy saves every item of the clipboard, waits 0.4 s for the change, and puts the clipboard back only when nobody else
   wrote to it. A Copy that comes later is undone only when it is the text that Accessibility told. For a web text Legato
   looks at the selection once more right before `⌘C`: another one was not asked for, so nothing is copied.
+- A clipboard that could not come back is left alone, so there is no Copy and no paste: a secret, a promise of a file, more
+  than 20 MB, or an app that does not give what it copied within a second.
+- With no selection, VS Code and its relatives copy the line of the caret, and mark that Copy. Legato takes no text from
+  it, and the panel opens empty. Limit: other editors, such as Sublime Text, copy that line too and do not say so. The
+  panel then has it.
 - Accepted: a change of the clipboard in these 0.4 s counts as the Copy, because the clipboard does not say who wrote to
   it. It also does not say that an item was only for this Mac, so a saved item comes back as a usual one.
 - Longer than 20,000 characters: Legato takes nothing and says so.
 
-| No Replace for                                        | Because                                           |
-| ----------------------------------------------------- | ------------------------------------------------- |
-| A web text that a pinned panel took by itself         | Nobody asked for a Copy. The shortcut on it helps |
-| A web text, with a secret or over 20 MB copied before | Legato could not put that back. The panel says so |
-| The first text of an Electron app, with the pill off  | Its pages are readable from the next one on       |
-| A field that does not say where its selection is      | Nobody could check the place before the write     |
-| Explain, Define and other notes                       | The answer is about the text                      |
+| No Replace for                                       | Because                                           |
+| ---------------------------------------------------- | ------------------------------------------------- |
+| A web text that a pinned panel took by itself        | Nobody asked for a Copy. The shortcut on it helps |
+| A web text, when Legato cannot save the clipboard    | Legato could not put that back. The panel says so |
+| The first text of an Electron app, with the pill off | Its pages are readable from the next one on       |
+| A field that does not say where its selection is     | Nobody could check the place before the write     |
+| Explain, Define and other notes                      | The answer is about the text                      |
 
 **Replace** writes only when the same words are still selected in the same place of the same field. It looks before the
 write, and again right before `⌘V`.
@@ -134,16 +140,16 @@ One view for all ways in. From the menu bar the text field is open and empty; fr
 └───────────────────────────────────────────────┘
 ```
 
-| Keys            | What                                                      |
-| --------------- | --------------------------------------------------------- |
-| `⌘C`            | The answer, or the marked part of it                      |
-| `⌘R`            | Replace                                                   |
-| `⌘T`            | Try again                                                 |
-| `⌘.`            | Stop                                                      |
-| `⌘+` `⌘-` `⌘0`  | Text size                                                 |
-| `⌘1` … `⌘9`     | Another action: those of the pill, Check, then the others |
-| `↩` in the text | Start. `⇧↩` makes a new line                              |
-| `esc`           | Close                                                     |
+| Keys                       | What                                                      |
+| -------------------------- | --------------------------------------------------------- |
+| `⌘C`                       | The answer, or the marked part of it                      |
+| `⌘R`                       | Replace                                                   |
+| `⌘T`                       | Try again                                                 |
+| `⌘.`                       | Stop                                                      |
+| `⌘+` `⌘-` `⌘0`             | Text size                                                 |
+| `⌘1` … `⌘9`                | Another action: those of the pill, Check, then the others |
+| `↩` in the text            | Start. `⇧↩` makes a new line                              |
+| `esc`, also `⌘W` `⌘Q` `⌘H` | Close                                                     |
 
 - 440 pt wide, as high as its text, up to two thirds of the screen; then the text scrolls. Glass (`NSGlassEffectView`)
   under solid cards for the text.
@@ -155,13 +161,17 @@ One view for all ways in. From the menu bar the text field is open and empty; fr
 - An answer that was stopped can be copied, and not put in the place of the text.
 - **Compare** asks the picked models at once, each in its own row with Copy and Replace. The button is for the text that
   is there now, and a new one begins with "Compare each answer" of the settings. A model with a problem says it in its
-  row. One computer has one model in it, so a second model of the same computer cannot be picked.
+  row, and the good answers of the others stay when the first one is asked again. One computer has one model in it, so a
+  second model of the same computer cannot be picked.
 - **Check** is an action too: the corrections of `check`, as a text with its changes, with the reasons under it.
 - **Last texts** has 20 texts with their answers, in memory only. A text that got no answer is there too when the person
   wrote it here, read it from the screen, or goes to the settings because of the model. A click on it asks again.
+- A text that was read from the screen or changed here, and not started, is there as "Not sent yet". A click puts it in
+  the field with its action, and it waits for `↩`.
 
 The keys work while the panel has them, and only then a help tag names them. A pinned panel that took a new selection
-leaves them with the app.
+leaves them with the app. The menu bar shows the app under the panel, so `⌘Q` there does not end Legato, and `⌘H` does
+not hide it.
 
 ## Languages
 
@@ -194,8 +204,8 @@ shortcut ─► picture of each display ─► overlay with that picture ─► 
 - `zh-Hant` alone gives the voice of the mainland: ask for `zh-TW` or `zh-HK`.
 - OpenAI ends its speech API on 2027-01-06, and names a conversation model that can say other words in its place. Claude has
   no voice. So neither is offered.
-- The natural voice asks for the consent of Gemini like a text does, before each part of a long text. When that, the key or the network is missing, the
-  panel says so and offers the Mac voice.
+- The natural voice asks for the consent of Gemini like a text does, before each part of a long text. When that, the key
+  or the network is missing, the panel says so and offers the Mac voice.
 
 ## Portato on this Mac
 
@@ -250,9 +260,10 @@ The Mac app needs Xcode 27.3 or newer: the question about a single app came with
 
 ```bash
 xcodebuild -project apps/legato/Legato.xcodeproj -scheme LegatoMac -derivedDataPath <folder> build
-swift test --package-path apps/legato/LegatoKit       # engine, prompts, and LegatoDesk with a system of its own
-swift test --package-path apps/legato/LegatoMacTests  # what the panel and the settings decide without a view
-Legato.app/Contents/MacOS/Legato -shots <folder>      # every view as a picture, light and dark, without a window
+swift test --package-path apps/legato/LegatoKit            # engine, prompts, and LegatoDesk with a system of its own
+swift test --package-path apps/legato/LegatoMacTests       # what the panel and the settings decide without a view
+swift test --package-path apps/legato/LegatoKeyboardTests  # what the keyboard of the iPhone decides without a view
+Legato.app/Contents/MacOS/Legato -shots <folder>           # every view as a picture, light and dark, without a window
 ```
 
 A debug build has more arguments (`LegatoMac/Debug/DebugArguments.swift`): `-demo` runs on invented texts, and `-selfTest`

@@ -43,10 +43,7 @@ public struct Field: Sendable, Hashable {
   public var isChecked: Bool { isWriting && !refusesSpelling }
   public var corrects: Bool { isWriting && !refusesCorrection }
 
-  /// The content types (`UITextContentType`) of a field with sentences. A type that is not here is a name, an
-  /// address, a code or a card, and it is private.
-  public static func isPrivate(contentType: String?) -> Bool {
-    guard let contentType, !contentType.isEmpty else { return false }
-    return true
-  }
+  /// A field with a content type (`UITextContentType`) holds a name, an address, a code or a card, so each type is
+  /// private.
+  public static func isPrivate(contentType: String?) -> Bool { contentType?.isEmpty == false }
 }

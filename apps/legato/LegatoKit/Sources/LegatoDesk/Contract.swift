@@ -53,8 +53,8 @@
     case tooLong
     /// The app does not say what is selected, and its Copy gave nothing.
     case noAnswer(SourceApp?)
-    /// The text needs a Copy, but Legato could not put back what is on the clipboard now: a secret, or too big. So
-    /// nothing was copied. Another thing on the clipboard helps.
+    /// The text needs a Copy, but Legato could not put back what is on the clipboard now: a secret, a promise of a
+    /// file, too big, or its app does not give it. So nothing was copied. Another thing on the clipboard helps.
     case clipboardNotSaved
   }
 
@@ -71,8 +71,8 @@
     case changed
     /// The text cannot be changed there. Nothing was written.
     case refused
-    /// The text needs a paste, but Legato could not put back what is on the clipboard now: a secret, or too big.
-    /// Nothing was written.
+    /// The text needs a paste, but Legato could not put back what is on the clipboard now, for the same reasons as in
+    /// ``SelectionProblem/clipboardNotSaved``. Nothing was written.
     case clipboardNotSaved
   }
 

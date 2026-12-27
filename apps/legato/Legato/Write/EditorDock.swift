@@ -64,7 +64,7 @@ private struct DockBar: View {
         AssistantMark(phase: model.phase, side: 26).frame(width: 60, height: 48).contentShape(.rect)
       }
       .buttonStyle(.row)
-      .accessibilityHint(model.open.isEmpty ? "Checks the text" : "Opens all suggestions")
+      .accessibilityHint(hint)
       DockLine(model: model, tapProblem: { isProblemOpen.toggle() })
         .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
       if model.isEmpty {
@@ -100,6 +100,11 @@ private struct DockBar: View {
     .padding(.vertical, 2)
     .glassEffect(.regular, in: .capsule)
     .motion(Motion.smooth, value: model.isEmpty)
+  }
+
+  private var hint: String {
+    if !model.open.isEmpty { return "Opens all suggestions" }
+    return model.problem == nil ? "Checks the text" : "Says what helps"
   }
 
   private func tapMark() {

@@ -134,7 +134,7 @@ private struct SavedKeyRow: View {
     guard let key = app.keys.read(provider) else {
       return answer = .refused("macOS did not give the key to Legato. Unlock the keychain, or enter the key again.")
     }
-    answer = await KeyAnswer.ask(app.engine, about: key, of: provider)
+    answer = await KeyAnswer.ask(app.engine, about: key, of: provider, isSaved: true)
   }
 }
 

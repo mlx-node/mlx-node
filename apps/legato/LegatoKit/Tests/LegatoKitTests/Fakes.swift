@@ -93,9 +93,11 @@ final class FakeTransport: ModelTransport {
 @MainActor
 final class FakeSpelling: SpellChecking {
   var words: [String: String]
+  private(set) var asked = 0
   init(_ words: [String: String]) { self.words = words }
   func fixes(_ text: String, language: String, english: EnglishVariant) -> [WordFix] {
-    words.compactMap { from, to in
+    asked += 1
+    return words.compactMap { from, to in
       text.range(of: from).map { WordFix(range: NSRange($0, in: text), replacement: to) }
     }
   }

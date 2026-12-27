@@ -15,8 +15,10 @@ struct Prompt: Sendable {
   /// Only for a computer: a company takes none. Nil is the one of the model.
   var temperature: Double?
 
-  /// Time to the first byte.
+  /// Time to the first byte. Over the web it is also the longest silence inside the answer.
   var limit: Duration { task == .check ? .seconds(20) : .seconds(60) }
+  /// ``limit`` for a company, whose model can be silent for 30 seconds while it thinks.
+  func limit(thinks: Bool) -> Duration { thinks ? max(limit, .seconds(60)) : limit }
 }
 
 /// A way to one provider with its models.
@@ -39,7 +41,7 @@ struct ModelRequest: Sendable {
   var path: String
   var headers: [String: String] = [:]
   var body: JSON?
-  /// Time to the first byte.
+  /// See ``Prompt/limit``.
   var limit: Duration
 }
 

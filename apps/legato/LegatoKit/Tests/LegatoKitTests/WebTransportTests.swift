@@ -26,6 +26,21 @@ struct WebTransportTests {
     #expect(sent.value(forHTTPHeaderField: "Content-Type") == "application/json")
   }
 
+  /// A company writes the fields in the order of the schema: the sentence comes before the reason for it.
+  @Test func theFieldsOfACheckHaveOneOrder() async throws {
+    StubServer.answer("order", .init())
+    let schema = ModelRequest(path: "/v1/x", body: CheckPrompt.answerSchema(.thorough), limit: .seconds(20))
+    _ = try await transport("order").send(schema)
+    let fields =
+      #"{"at":{"type":"integer"},"corrected":{"type":"string"},"kind":{"enum":["mistake","clarity"],"type":"string"},"#
+      + #""reason":{"type":"string"}}"#
+    let wanted =
+      #"{"additionalProperties":false,"properties":{"fixes":{"items":{"additionalProperties":false,"properties":"#
+      + fields + #","required":["at","corrected","kind","reason"],"type":"object"},"type":"array"}},"#
+      + #""required":["fixes"],"type":"object"}"#
+    #expect(StubServer.body("order") == wanted)
+  }
+
   @Test(arguments: [
     ("offline", URLError.Code.notConnectedToInternet, WritingProblem.offline), ("late", .timedOut, .timeout),
     ("dns", .cannotFindHost, .offline), ("tls", .serverCertificateUntrusted, .offline),
@@ -53,6 +68,15 @@ private final class StubServer: URLProtocol, @unchecked Sendable {
 
   static func answer(_ host: String, _ answer: Answer) { state.withLock { $0.answers["\(host).test"] = answer } }
   static func sent(_ host: String) -> URLRequest? { state.withLock { $0.sent["\(host).test"] } }
+  /// A session gives the body of a request as a stream.
+  static func body(_ host: String) -> String? {
+    guard let stream = sent(host)?.httpBodyStream else { return nil }
+    stream.open()
+    defer { stream.close() }
+    var bytes = [UInt8](repeating: 0, count: 64 * 1024)
+    let count = stream.read(&bytes, maxLength: bytes.count)
+    return String(decoding: bytes.prefix(max(0, count)), as: UTF8.self)
+  }
 
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }

@@ -91,6 +91,8 @@ struct SpeakIcon: View {
 /// Who got the text.
 struct SourceLine: View {
   let source: AnswerSource
+  /// False: nobody got it, and the line only names the model.
+  var isSent = true
 
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 5) {
@@ -100,9 +102,9 @@ struct SourceLine: View {
     .font(.ui(.caption))
     .foregroundStyle(Theme.secondary)
     .fixedSize(horizontal: false, vertical: true)
-    .help(source.sentence)
+    .help(isSent ? source.sentence : "")
     .accessibilityElement(children: .ignore)
-    .accessibilityLabel("\(source.words). \(source.sentence).")
+    .accessibilityLabel(isSent ? "\(source.words). \(source.sentence)." : source.words)
   }
 }
 

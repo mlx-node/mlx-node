@@ -53,7 +53,8 @@ struct ControlLevels: View {
     let none = Level(
       access: .none, title: "No app",
       works: """
-        The Services menu, the window in the menu bar, ⌘C twice, pictures, and the shortcut on a text that you copied.
+        The Services menu, the window in the menu bar, ⌘C twice, pictures, and the shortcut on a text that you copied \
+        with ⌘C.
         """)
     let some = Level(
       access: .someApps, title: "Some apps",

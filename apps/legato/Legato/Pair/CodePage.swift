@@ -16,6 +16,9 @@ struct CodePage: View {
   @State private var pin = ""
   @State private var code = ""
   @State private var shakes = 0
+  /// The device compares the verification code by itself, so a wrong one changes neither `isChecking` nor, the second
+  /// time, `problem`.
+  @State private var sends = 0
   /// The end of the countdown stays while the answer is under way.
   @State private var end: Date?
   @FocusState private var focus: Field?
@@ -70,13 +73,8 @@ struct CodePage: View {
     .onAppear { focus = .pin }
     .onChange(of: until, initial: true) { _, until in end = until ?? end }
     .onChange(of: pin) { if pin.count > 7 { pin = cleanPin } }
-    .onChange(of: isChecking) { _, isChecking in
-      guard !isChecking, let problem else { return }
-      if problem == .wrongPin { pin = "" }
-      if problem == .wrongVerificationCode { code = "" }
-      focus = problem == .wrongVerificationCode && foundCode == nil ? .code : .pin
-      shakes += 1
-    }
+    .onChange(of: isChecking) { answered() }
+    .onChange(of: sends) { answered() }
     .sensoryFeedback(.error, trigger: shakes)
   }
 
@@ -108,6 +106,15 @@ struct CodePage: View {
   private func send() {
     guard canSend else { return }
     submit("\(cleanCode.prefix(4))-\(cleanCode.suffix(4))", cleanPin)
+    sends += 1
+  }
+
+  private func answered() {
+    guard !isChecking, let problem else { return }
+    if problem == .wrongPin { pin = "" }
+    if problem == .wrongVerificationCode { code = "" }
+    focus = problem == .wrongVerificationCode && foundCode == nil ? .code : .pin
+    shakes += 1
   }
 }
 

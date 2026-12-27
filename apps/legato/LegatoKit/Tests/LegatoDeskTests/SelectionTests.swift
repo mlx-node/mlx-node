@@ -245,6 +245,27 @@
       #expect(desk.mac.pressed.isEmpty)
     }
 
+    /// VS Code copies the line of the caret when nothing is selected. It can have a key or a password in it.
+    @Test(arguments: [true, false]) func theLineOfTheCaretIsNoSelection(isOnlyLine: Bool) async throws {
+      let desk = Desk(FakeField { $0.values = ["AXRole": .text("AXGroup")] })
+      desk.mac.onPress = { _, board in
+        // As Chromium packs it: the length of each word, and then the word.
+        let said = ["vscode-editor-data", #"{"version":1,"isFromEmptySelection":\#(isOnlyLine),"mode":"swift"}"#]
+        let packed = said.reduce(into: Data()) { data, word in
+          withUnsafeBytes(of: UInt32(word.utf16.count).littleEndian) { data.append(contentsOf: $0) }
+          for unit in word.utf16 { withUnsafeBytes(of: unit.littleEndian) { data.append(contentsOf: $0) } }
+        }
+        board.copy("let code = 0000\n")
+        board.board.setData(packed, forType: .init("org.chromium.web-custom-data"))
+      }
+      if isOnlyLine {
+        #expect(await desk.problem(isAsked: true) == .nothingSelected)
+      } else {
+        #expect(try await desk.selection.read(isAsked: true).text == "let code = 0000\n")
+      }
+      #expect(desk.mac.pressed == ["c"] && desk.mac.fake.text == "mine")
+    }
+
     @Test func anAppThatHangsAndCopiesNothingGivesNoAnswer() async throws {
       let desk = Desk()
       desk.root.state.withLock { $0.problem = .silent }

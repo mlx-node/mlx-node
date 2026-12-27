@@ -36,6 +36,17 @@ struct CleanerTests {
     #expect(shown("use <text> here", for: "Use <text> here").last == "use <text> here")
   }
 
+  /// "Write the command for this and explain it".
+  @Test func codeWithWordsAfterItKeepsItsFences() {
+    for answer in [
+      "```bash\nls -la\n```\n\nThis lists all files.", "```\none\n```\n```\ntwo\n```",
+      "```js\nlet a = 1\n```\nand more",
+    ] { #expect(shown(answer).last == answer) }
+    // One block around the whole answer, with another one in it.
+    #expect(shown("```markdown\n# T\n```js\nx\n```\nmore\n```").last == "# T\n```js\nx\n```\nmore")
+    #expect(shown("```\nHi you").last == "Hi you")
+  }
+
   /// "Make it HTML", and "Put it in quotes".
   @Test func whatTheActionAskedForStays() {
     for answer in ["<p>Hi you</p>", "<p>Hi</p>\n<p>you</p>", "<ul>\n<li>Hi</li>\n</ul>", "<note>Hi you</note>"] {

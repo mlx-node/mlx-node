@@ -102,6 +102,32 @@ private enum Habit: CaseIterable, CustomTestStringConvertible {
     #expect(document.changes == 0)
   }
 
+  /// The person changed the text after the check. The last sentence fits a place, and nobody knows if it is its own.
+  @Test(arguments: [
+    ("We was home. All good. We was home.", "We was home. All fine. We was home."),
+    ("We was home.\nAll good.\nWe was home.", "We was home.\nAll fine.\nWe was home."),
+    ("We was home. All good. We was home.", "We was home. Then it rained."),
+    ("All good. We was home.", "We was home. All fine. We was home."),
+  ])
+  func aSentenceThatIsThereTwiceIsNoPlace(_ checked: String, _ text: String) async {
+    let document = FakeDocument(text)
+    let start = checked.utf16.count - 9
+    let last = DocumentEdit(range: start..<start + 3, original: "was", replacement: "were")
+    await #expect(throws: DocumentError.changed) { try await editor(document).apply([last], to: checked) }
+    #expect(document.marked == text + "|")
+    #expect(document.changes == 0)
+  }
+
+  /// The app shows no first sentence, and the piece that it shows stands in the checked text once.
+  @Test func findsTheSecondOfTwoEqualSentences() async throws {
+    let checked = "We was home. All good. We was home."
+    let document = FakeDocument(checked + " Then it rained.")
+    document.window = 39
+    let second = DocumentEdit(range: 26..<29, original: "was", replacement: "were")
+    try await editor(document).apply([second], to: checked)
+    #expect(document.marked == "We was home. All good. We were home. Then it rained.|")
+  }
+
   @Test func stopsWhenTheEditDoesNotFitItsText() async {
     let document = FakeDocument("I have went home")
     await #expect(throws: DocumentError.changed) {
@@ -402,6 +428,44 @@ private enum Habit: CaseIterable, CustomTestStringConvertible {
     editor.type(.init(insert: "Then"))
     try await editor.undo()
     #expect(document.marked == "she go home. Then|")
+  }
+
+  /// `place`: the sentence that was fixed.
+  @Test(arguments: [" ", "\n"], [0, 2])
+  func undoLeavesAnEqualSentenceAlone(_ space: String, _ place: Int) async throws {
+    var sentences = ["We were home.", "All good.", "We were home."]
+    sentences[place] = "We was home."
+    let document = FakeDocument(sentences.joined(separator: space))
+    let editor = editor(document)
+    try await editor.apply([edit("was", "were", in: document.text)], to: document.text)
+    let changed = document.text.replacing("good", with: "fine")
+    document.write(changed)
+    await #expect(throws: DocumentError.changed) { try await editor.undo() }
+    #expect(document.marked == changed + "|")
+  }
+
+  /// The text goes on for longer than the piece that the app shows.
+  @Test func undoFindsTheOnlyOneOfTheSentences() async throws {
+    let document = FakeDocument("We were home. All good. We was home.")
+    document.window = 40
+    let editor = editor(document)
+    try await editor.apply([edit("was", "were", in: document.text)], to: document.text)
+    editor.type(.init(insert: " Then it rained."))
+    try await editor.undo()
+    #expect(document.marked == "We were home. All good. We was home. Then it rained.|")
+  }
+
+  /// The cursor is at the start of the next sentence, so the app shows nothing of the changed text.
+  @Test func undoComesBackFromTheNextSentence() async throws {
+    let document = FakeDocument("she go home. ", cursor: 12)
+    document.showsSentence = true
+    let editor = editor(document)
+    try await editor.apply([edit("go", "goes", in: document.text)], to: document.text)
+    document.write(document.text + "Then it rained.")
+    document.moveCursor(by: -15)
+    #expect(document.before == nil)
+    try await editor.undo()
+    #expect(document.text == "she go home. Then it rained.")
   }
 
   @Test func undoOfSeveralEditsIsOneStep() async throws {

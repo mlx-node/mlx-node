@@ -63,7 +63,7 @@
       let key = SystemVoices.key(for: job.language)
       let voice = SystemVoices.pick(
         for: job.language, picked: job.settings.systemVoices[key], device: Locale.preferredLanguages,
-        voices: SystemVoices.installed, standard: SystemVoices.standard(of:))
+        voices: SystemVoices.installed, named: SystemVoices.named(_:), standard: SystemVoices.standard(of:))
       guard let voice, let real = AVSpeechSynthesisVoice(identifier: voice.id) else {
         return report(.failed(.noVoice(job.language)))
       }

@@ -4,7 +4,7 @@ import LegatoKit
 struct RewriteCase: Decodable, Identifiable {
   var id: String
   var text: String
-  /// The built-in actions to run. Nil: all but Translate, Write from notes and How it sounds.
+  /// The built-in actions to run. Nil: the six that say the same in other words.
   var actions: [String]?
   /// Words that no answer may lose, such as a name. `|` separates alternatives.
   var must: [String]?

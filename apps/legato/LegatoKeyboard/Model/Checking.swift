@@ -38,6 +38,8 @@ extension KeyboardModel {
     if isTold {
       proof.confirm(now)
       trail.warm(at: .now)
+      // The keys wait for this text, so the word that is not in it stands in another field.
+      if !now.before.hasSuffix(ownWord) { forgetKeys() }
     } else if orGiveUp {
       proof.giveUp()
     }
@@ -47,10 +49,20 @@ extension KeyboardModel {
 
   // MARK: The check
 
+  /// Who has Review open wants to know it of each sentence.
+  private var asksForChecks: Bool { settings.checksWhileTyping || panel == .review }
+
+  /// Review marks nothing in the text of the app, so it also reads a field that wants no marked words.
+  var checkedField: Field {
+    var field = field
+    if panel == .review { field.refusesSpelling = false }
+    return field
+  }
+
   /// In a private field, too: the person can be in another one by now.
   private var isCheckWorthIt: Bool {
     guard field.isWriting else { return !proof.isConfirmed }
-    return settings.checksWhileTyping && gate.wants(checkText.text, in: field)
+    return asksForChecks && gate.wants(checkText.text, in: checkedField)
   }
 
   /// After the pause, when the settings allow it.
@@ -67,10 +79,11 @@ extension KeyboardModel {
   }
 
   private func checkAfterPause() async {
-    // Nobody asked for it, so the step of the cursor must not close a menu of the app, or make VoiceOver read a letter.
-    let canStep = (proof.canStep || panel == .review) && !UIAccessibility.isVoiceOverRunning
+    // Without Review nobody asked for it, so the step of the cursor must not close a menu of the app, or make VoiceOver
+    // read a letter.
+    let canStep = panel == .review || proof.canStep && !UIAccessibility.isVoiceOverRunning
     guard isCheckWorthIt, proof.isConfirmed || canStep else { return }
-    if await prove(), settings.checksWhileTyping { check() }
+    if await prove(), asksForChecks { check() }
   }
 
   /// The person wants it now, also when the text was checked before.
@@ -93,7 +106,7 @@ extension KeyboardModel {
       if review != nil || problem != nil { (review, problem, phase) = (nil, nil, .quiet) }
       return false
     }
-    guard isAsked || gate.wants(text, in: field) else { return false }
+    guard isAsked || gate.wants(text, in: checkedField) else { return false }
     gate.started(text)
     checkWork?.cancel()
     cleanWait?.cancel()
@@ -193,8 +206,11 @@ extension KeyboardModel {
     guard let text = review?.text else { return false }
     let edits = list.flatMap(\.documentEdits)
     var failure = await change { (editor) async throws(DocumentError) in try await editor.apply(edits, to: text) }
-    if failure == .changed, document.lostText == nil, list.count == 1, let only = list.first {
-      // The person wrote on in another sentence, and this one is still there.
+    // The person wrote on in another sentence, and this one is still there. When it stands there twice, nobody knows
+    // which one it was.
+    if failure == .changed, document.lostText == nil, list.count == 1, let only = list.first,
+      document.snapshot.visible.ranges(of: only.original).count == 1
+    {
       failure = await change { (editor) async throws(DocumentError) in
         try await editor.apply(only.ownEdits, to: only.original)
       }
@@ -221,7 +237,8 @@ extension KeyboardModel {
     // The model did not see it yet, or its answer for the old text is on the way.
     if !old.isByModel { return askForCheck() }
     // The model wrote it, so it is right. But it did not see what the person wrote after the check.
-    if left.isEmpty, !gate.finished(text, now: checkText.text, in: field) { phase = .quiet } else { showResult() }
+    let isOld = left.isEmpty && !gate.finished(text, now: checkText.text, in: checkedField)
+    if isOld { phase = .quiet } else { showResult() }
     // The check that waited can have come while the change ran.
     scheduleCheck()
   }

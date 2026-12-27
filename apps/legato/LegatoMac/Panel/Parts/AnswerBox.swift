@@ -14,8 +14,7 @@ struct AnswerBox: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       if answer.isStarting, run.answer.isEmpty {
-        PanelProblem(
-          title: "The engine is starting", advice: "This can take a minute. The answer comes by itself.", tone: nil)
+        EngineStart(model: model)
       } else if let problem = run.problem {
         ProblemBox(problem: problem, isMain: isMain, change: { model.change(since: answer) }) { model.again(answer) }
       } else if run.answer.isEmpty, run.phase == .idle {
@@ -81,8 +80,8 @@ private struct AnswerTools: View {
           .disabled(run.isWorking)
           .opacity(run.isWorking ? 0.4 : 1)
         }
-        if run.isWorking {
-          PanelIcon("Stop", icon: "stop.circle", keys: isMain ? "⌘." : nil) { run.stop() }
+        if run.isWorking || answer.isStarting {
+          PanelIcon("Stop", icon: "stop.circle", keys: isMain ? "⌘." : nil, act: answer.stop)
         } else if run.problem == nil {
           PanelIcon("Try again", icon: "arrow.clockwise", keys: isMain ? "⌘T" : nil) { model.again(answer) }
         }
@@ -104,7 +103,9 @@ private struct AnswerTools: View {
           .help("Put this answer in the place of your text")
       }
       Spacer(minLength: 12)
-      if let source = answer.source { SourceLine(source: source) }
+      if let source = answer.source {
+        SourceLine(source: source, isSent: !run.answer.isEmpty || run.problem?.isBeforeSending != true)
+      }
     }
     .frame(minHeight: Theme.reach)
   }
@@ -120,7 +121,11 @@ struct CheckBox: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      if let problem = check.problem {
+      if answer.isStarting {
+        EngineStart(model: model)
+          .padding(.horizontal, 12).padding(.top, 12)
+          .padding(.bottom, check.corrections.isEmpty ? 0 : 12)
+      } else if let problem = check.problem {
         ProblemBox(problem: problem, isMain: true, change: { model.change(since: answer) }) {
           model.start(isNew: true)
         }
@@ -134,7 +139,7 @@ struct CheckBox: View {
         }
         .padding(.horizontal, 12).padding(.top, 14).padding(.bottom, 4)
         .accessibilityElement(children: .combine)
-      } else if check.problem == nil || !check.corrections.isEmpty {
+      } else if check.problem == nil && !answer.isStarting || !check.corrections.isEmpty {
         ReadingText(text: check.source, pieces: check.changes, size: model.textSize, label: "The corrected text")
           .shimmer(check.isWorking, low: 0.55)
           .padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 10)
@@ -163,15 +168,15 @@ struct CheckBox: View {
         HStack(spacing: 0) {
           HStack(spacing: 0) {
             if let corrected = model.copyable { CopyIcon(model: model, text: corrected, id: PanelAnswer.mainId) }
-            if check.isWorking {
-              PanelIcon("Stop", icon: "stop.circle", keys: "⌘.") { check.stop() }
+            if check.isWorking || answer.isStarting {
+              PanelIcon("Stop", icon: "stop.circle", keys: "⌘.", act: model.stop)
             } else if check.problem == nil {
               PanelIcon("Check again", icon: "arrow.clockwise", keys: "⌘T") { model.start(isNew: true) }
             }
           }
           .padding(.leading, -7)
           Spacer(minLength: 12)
-          if let source = answer.source { SourceLine(source: source) }
+          if !isOnlyDevice, let source = answer.source { SourceLine(source: source) }
         }
         .frame(minHeight: Theme.reach)
         .padding(.horizontal, 12).padding(.vertical, 6)
@@ -181,7 +186,35 @@ struct CheckBox: View {
     .motion(Motion.smooth, value: check.corrections)
     .motion(Motion.standard, value: check.isComplete)
     .accessibilityElement(children: .contain)
+    .onChange(of: check.isComplete) {
+      guard check.isComplete else { return }
+      AccessibilityNotification.Announcement(check.corrections.isEmpty ? "No mistakes found" : "The check is ready")
+        .post()
+    }
+  }
+
+  /// The corrections are from this Mac, and no model got the text. After another problem a part of it can be there.
+  private var isOnlyDevice: Bool {
+    switch check.problem {
+    case .needsConsent, .notSetUp: true
+    default: false
+    }
   }
 
   private var isUnsent: Bool { check.corrections.isEmpty && check.problem?.isBeforeSending == true }
+}
+
+/// The engine of the person's own computer cannot answer yet, and is asked again by itself.
+private struct EngineStart: View {
+  let model: PanelModel
+
+  var body: some View {
+    PanelProblem(
+      title: "The engine is starting",
+      // A text that the person changed waits for Return.
+      advice: model.isChanged
+        ? "This can take a minute. Start again with the text that you changed."
+        : "This can take a minute. The answer comes by itself.",
+      tone: nil)
+  }
 }

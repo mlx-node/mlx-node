@@ -6,7 +6,8 @@ struct CheckAnswerTests {
   private let sentences = ["One.", "a | b are here", "Three."]
 
   /// The answer in pieces of each size gives the same entries.
-  private func read(_ answer: String, _ format: AnswerFormat) throws -> [CheckEntry] {
+  private func read(_ answer: String, _ format: AnswerFormat, of sentences: [String]? = nil) throws -> [CheckEntry] {
+    let sentences = sentences ?? self.sentences
     var all: [[CheckEntry]] = []
     for size in [1, 3, 7, max(1, answer.count)] {
       var reader = CheckAnswerReader(format, sentences: sentences)
@@ -41,6 +42,29 @@ struct CheckAnswerTests {
     #expect(entry.reason == "agreement")
   }
 
+  /// The answer to a sentence with bars, without its number. Nil: nobody can tell the sentence from the reason.
+  @Test(arguments: [
+    ("apples | pears", "apples | pear | agreement", "apples | pear", "agreement"),
+    ("apples | pears", "apples | pear |", "apples | pear", ""),
+    ("apples | pears", "apples, pears", "apples, pears", ""),
+    ("| apples | pears |", "| apples | pear | | agreement", "| apples | pear |", "agreement"),
+    ("Mistake | cost", "Mistake | costs | agreement", "Mistake | costs", "agreement"),
+    // Fewer bars: the last part can be the reason, or the rest of the sentence.
+    ("apples | pears | oranges.", "apples, pears, and oranges. | Replaced separators with commas.", nil, ""),
+    ("apples | pears", "apples | pear", nil, ""),
+    // More bars: they can be in the sentence or in the reason.
+    ("apples | pears", "apples | pear | a sign | is missing", nil, ""),
+  ])
+  func onlyTheRightNumberOfBarsIsCertain(_ old: String, _ answer: String, _ wanted: String?, _ reason: String) throws {
+    for (kind, mark) in [(Correction.Kind.mistake, ""), (.mistake, "mistake | "), (.clarity, "clarity | ")] {
+      // With a kind before it, the first word of this sentence can be a part of either.
+      if old.hasPrefix("Mistake"), !mark.isEmpty { continue }
+      let entries = try read("1 | \(mark)\(answer)", .lines, of: [old])
+      let entry = wanted.map { CheckEntry(number: 1, kind: kind, corrected: $0, reason: reason) }
+      #expect(entries == [entry].compactMap(\.self))
+    }
+  }
+
   @Test(arguments: ["OK", "ok.", "```\nOK\n```"])
   func nothingToFix(_ answer: String) throws { #expect(try read(answer, .lines).isEmpty) }
 
@@ -54,13 +78,13 @@ struct CheckAnswerTests {
 
   @Test func readsAnObjectAsSoonAsItIsWhole() throws {
     var reader = CheckAnswerReader(.schema, sentences: sentences)
-    #expect(reader.add(#"{"fixes":[{"n":1,"corrected":"A \"}\" b","reason":"x"#).isEmpty)
-    #expect(reader.add(#""},{"n":3"#) == [CheckEntry(number: 1, kind: .mistake, corrected: "A \"}\" b", reason: "x")])
+    #expect(reader.add(#"{"fixes":[{"at":1,"corrected":"A \"}\" b","reason":"x"#).isEmpty)
+    #expect(reader.add(#""},{"at":3"#) == [CheckEntry(number: 1, kind: .mistake, corrected: "A \"}\" b", reason: "x")])
     #expect(throws: WritingProblem.badAnswer) { try reader.end() }
   }
 
   @Test func readsTheWholeSchema() throws {
-    let answer = #"{"fixes":[{"n":2,"kind":"clarity","corrected":"é你","reason":""}]}"#
+    let answer = #"{"fixes":[{"at":2,"corrected":"é你","kind":"clarity","reason":""}]}"#
     #expect(try read(answer, .schema) == [CheckEntry(number: 2, kind: .clarity, corrected: "é你", reason: "")])
     #expect(try read(#"{"fixes":[]}"#, .schema).isEmpty)
   }

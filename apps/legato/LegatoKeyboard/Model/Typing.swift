@@ -11,7 +11,8 @@ extension KeyboardModel {
     let isLetter = text.count == 1 && text.first?.isLetter == true
     let sign = isLetter && !isExact && shift.isUpper ? text.uppercased() : text
     var before = editor.snapshot.before
-    if asksFirst(changesOlderText(sign, after: before), again) { return }
+    let isRare = followsPickedWord || followsSpaceKey
+    if asksFirst(changesOlderText(sign, after: before), isRare: isRare, again) { return }
     if let undo = lastCorrection?.undo(for: sign, in: before) {
       editor.type(undo)
       before = before.dropLast(undo.delete) + undo.insert
@@ -41,28 +42,39 @@ extension KeyboardModel {
 
   /// After a pause the person can be in another field of a web page, see ``KeyTrail``. So a key that changes older text
   /// waits until the app told its text. In another field, or when nobody can know, it leaves that text alone.
-  private func asksFirst(_ changesOlderText: @autoclosure () -> Bool, _ key: @escaping () -> Void) -> Bool {
+  /// The step of the cursor makes VoiceOver read a letter, so with it only an `isRare` key makes one.
+  private func asksFirst(
+    _ changesOlderText: @autoclosure () -> Bool, isRare: Bool = false, _ key: @escaping () -> Void
+  ) -> Bool {
     guard prompt == nil else { return false }
     trail.key(at: .now)
     guard trail.isCold, changesOlderText() else { return false }
-    // The step of the cursor makes VoiceOver read a letter.
-    guard !proof.isSilent, !UIAccessibility.isVoiceOverRunning else {
-      forgetKeys()
+    guard !proof.isSilent, isRare || !UIAccessibility.isVoiceOverRunning else {
+      forgetOlder()
       return false
     }
     _ = waitingKeys.holds(true, key)
     Task {
-      if await !ask() { forgetKeys() }
+      if await !ask() { forgetOlder() }
       waitingKeys.run()
     }
     return true
   }
 
+  /// Nobody knows which field it is. The space behind a picked word still counts: a field that tells nothing is the
+  /// same one, or an empty one.
+  private func forgetOlder() {
+    let isPicked = followsPickedWord
+    forgetKeys()
+    followsPickedWord = isPicked
+  }
+
   private func changesOlderText(_ sign: String, after before: String) -> Bool {
-    lastCorrection?.undo(for: sign, in: before) != nil || correction(of: before, ending: sign) != nil
-      || rules.change(
-        for: sign, after: before, followsSpaceKey: followsSpaceKey, followsPickedWord: followsPickedWord
-      ).delete > 0
+    let change = rules.change(
+      for: sign, after: before, followsSpaceKey: followsSpaceKey, followsPickedWord: followsPickedWord)
+    // A space that writes nothing counts on an older one, too.
+    return change.delete > 0 || change.insert.isEmpty || lastCorrection?.undo(for: sign, in: before) != nil
+      || correction(of: before, ending: sign) != nil
   }
 
   /// A sign is typed for one time, and then a person writes on.
@@ -211,12 +223,19 @@ extension KeyboardModel {
 
   /// A tap on a word of the bar.
   func pick(_ candidate: WordSuggestions.Candidate) {
-    if waitingKeys.holds(document.isBusy, { [weak self] in self?.pick(candidate) }) { return }
+    let again = { [weak self] in self?.pick(candidate) ?? () }
+    if waitingKeys.holds(document.isBusy, again) { return }
+    // A key that waited before it can have ended the word.
+    guard words.candidates.contains(candidate) else { return }
+    if asksFirst(true, isRare: true, again) { return }
     let now = editor.snapshot
     // A comma or a period needs no space before it.
     let hasSpace = now.after.first.map { !$0.isLetter && !$0.isNumber } ?? false
     if candidate.kind == .typed { leave(words.typed) }
-    guard editor.replaceWord(words.typed, with: quoted(candidate.text), ending: hasSpace ? "" : " ") else { return }
+    // Without an own word the app told nothing, so nobody knows if the typed letters stand there.
+    let isDone = editor.replaceWord(
+      words.typed, with: quoted(candidate.text), ending: hasSpace ? "" : " ", isWhole: ownWord.isEmpty)
+    guard isDone else { return }
     lastCorrection = nil
     followsSpaceKey = false
     (followsPickedWord, ownWord) = (!hasSpace, "")

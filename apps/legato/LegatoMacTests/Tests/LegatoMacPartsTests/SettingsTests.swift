@@ -218,4 +218,23 @@ struct KeyAnswerTests {
       }
     }
   }
+
+  @Test func aProblemWithoutANameSaysWhatItIs() {
+    let words = "The key has no access to this model."
+    #expect(KeyAnswer(.other(words), of: .claude) == .refused(words + " The key was not saved."))
+    #expect(KeyAnswer(.other(words), of: .claude, isSaved: true) == .refused(words))
+  }
+
+  /// "Test" on a key that stays in the keychain, whatever the answer is.
+  @Test func aSavedKeyIsNotCalledLost() {
+    for problem in [WritingProblem.offline, .timeout, .hostAway(name: "x")] {
+      guard case .refused(let new) = KeyAnswer(problem, of: .claude),
+        case .refused(let saved) = KeyAnswer(problem, of: .claude, isSaved: true)
+      else {
+        Issue.record("\(problem) is no good answer")
+        continue
+      }
+      #expect(new.hasSuffix("not saved.") && !saved.contains("saved"))
+    }
+  }
 }

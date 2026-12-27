@@ -76,9 +76,11 @@
             let samples = reader.read(chunk)
             guard !samples.isEmpty else { continue }
             if sound.added == 0 { try player.start(sampleRate: sampleRate, speed: job.settings.speed.factor) }
-            sound.added += samples.count
+            // Only the number goes into the closure: it lives until the sound was heard, and the player has a copy.
+            let count = samples.count
+            sound.added += count
             player.add(samples) {
-              sound.played += samples.count
+              sound.played += count
               if let end = sound.end { tell(end) }
             }
             begin(sound, report: tell)

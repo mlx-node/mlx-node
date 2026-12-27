@@ -141,7 +141,7 @@ final class KeyboardController: UIInputViewController {
       KeysState(
         layout: KeyLayout(
           letters: model.letters, page: model.page, field: field, shape: size.shape,
-          hasGlobe: needsInputModeSwitchKey, decimalSeparator: Locale.current.decimalSeparator ?? "."),
+          hasGlobe: model.hasGlobe, decimalSeparator: Locale.current.decimalSeparator ?? "."),
         letters: model.letters, shift: model.shift.mode, returnKey: field.returnKey, size: size,
         showsPreview: settings.showsKeyPreview))
     showPanel(model.panel != .keys)

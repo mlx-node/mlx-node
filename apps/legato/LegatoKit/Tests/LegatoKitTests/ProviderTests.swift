@@ -53,6 +53,14 @@ struct ClaudeTests {
     #expect(body.thinking.isNull && body.output_config.effort.string == "low" && body.output_config.format.isNull)
   }
 
+  /// The stream of a model that thinks can be silent for 30 seconds.
+  @Test(arguments: [("claude-haiku-5-5", 20), ("claude-sonnet-5-6", 60), ("claude-opus-5-6", 60)])
+  func aCheckWaitsLongerForAModelThatThinks(_ id: String, _ seconds: Int) async {
+    let transport = FakeTransport([good])
+    _ = await model(transport, ModelChoice(check: id)).answer(check).all()
+    #expect(transport.requests.map(\.limit) == [.seconds(seconds)])
+  }
+
   @Test func aModelThatRefusesTheFieldIsAskedOnceMoreWithoutIt() async {
     let refused = error(400, #"{"error":{"type":"invalid_request_error","message":"thinking.type: not supported"}}"#)
     let transport = FakeTransport([refused, good, good])
@@ -92,6 +100,9 @@ struct ClaudeTests {
     (429, #"{"error":{"type":"rate_limit_error","details":{"error_code":"enforced_spend_limit_reached"}}}"#,
       .noCredit(.claude)),
     (400, #"{"error":{"type":"invalid_request_error","message":"prompt is too long: 9 tokens"}}"#, .textTooLong),
+    (400,
+      #"{"error":{"type":"invalid_request_error","message":"This API key is not scoped to a workspace, so this …"}}"#,
+      .other("This key is for a whole organization. Make one for a single workspace.")),
     (404, #"{"error":{"type":"not_found_error","message":"model"}}"#,
       .modelNotFound(.claude, model: "claude-haiku-5-5")),
     (429, #"{"error":{"type":"rate_limit_error","message":"slow"}}"#,
@@ -140,8 +151,11 @@ struct OpenAITests {
   }
 
   @Test(arguments: [("gpt-6-luna", "none"), ("gpt-6.1-terra", "none"), ("gpt-6.2-sol", "low"), ("gpt-6-lunar", "low")])
-  func theEffortFitsTheModel(_ id: String, _ effort: String) {
+  func theEffortFitsTheModel(_ id: String, _ effort: String) async {
     #expect(OpenAIModel.thinking(id) == .level(effort))
+    let transport = FakeTransport([good])
+    _ = await model(transport, ModelChoice(check: id)).answer(check).all()
+    #expect(transport.requests.map(\.limit) == [.seconds(effort == "none" ? 20 : 60)])
   }
 
   @Test(arguments: [
@@ -156,6 +170,10 @@ struct OpenAITests {
     (403, #"{"error":{"code":"unsupported_country_region_territory","message":""}}"#, .regionNotSupported(.openAI)),
     (403, #"{"error":{"code":null,"message":""}}"#, .other("The key has no access to this model.")),
     (401, #"{"error":{"code":"missing_scope","message":""}}"#, .other("The key has no access to this model.")),
+    (400, #"{"error":{"code":"invalid_prompt","message":"Your prompt was flagged by our usage policy."}}"#, .declined),
+    (400, #"{"error":{"code":"invalid_prompt","message":"The input is empty."}}"#,
+      .other("The model did not take the request (400).")),
+    (403, #"{"error":{"code":"misalignment_policy_violation","message":""}}"#, .declined),
   ])
   func errorsHaveAName(_ status: Int, _ body: String, _ wanted: WritingProblem) async {
     let transport = FakeTransport([error(status, body, ["retry-after": "12"])])
@@ -166,6 +184,7 @@ struct OpenAITests {
     (#"{"type":"response.refusal.delta","delta":"I"}"#, WritingProblem.declined),
     (#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#, .textTooLong),
     (#"{"type":"response.failed","response":{"error":{"code":"server_error","message":""}}}"#, .overloaded(.openAI)),
+    (#"{"type":"response.failed","response":{"error":{"code":"bio_policy","message":""}}}"#, .declined),
     (#"{"type":"error","code":"rate_limit_exceeded","message":""}"#, .rateLimited(.openAI, retryAfter: nil)),
   ])
   func anAnswerCanEndBadly(_ event: String, _ wanted: WritingProblem) async {
@@ -183,15 +202,14 @@ struct OpenAITests {
   @Test(arguments: [("gpt-6.3-astra", "GPT-6.3 Astra"), ("gpt-6.2-sol", "GPT-6.2 Sol"), ("gpt-6-astra-image", nil)])
   func eachFamilyThatWritesIsInTheList(_ id: String, _ name: String?) { #expect(OpenAIModel.info(id)?.name == name) }
 
-  @Test func theListHasOnlyTextModelsAndAllPages() async throws {
-    let transport = FakeTransport([
-      Recorded(body: #"{"data":[{"id":"gpt-6-luna"},{"id":"gpt-image-3"},{"id":"whisper-1"}],"has_more":true}"#),
-      Recorded(body: #"{"data":[{"id":"gpt-6.2-sol"},{"id":"gpt-6.1-terra"},{"id":"gpt-6-luna-tts"}],"has_more":false}"#),
-    ])
+  @Test func theListHasOnlyTextModels() async throws {
+    let ids = ["gpt-6-luna", "gpt-image-3", "whisper-1", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna-tts"]
+    let rows = ids.map { #"{"id":"\#($0)"}"# }.joined(separator: ",")
+    let transport = FakeTransport([Recorded(body: #"{"data":[\#(rows)],"has_more":false}"#)])
     let models = try await model(transport).models()
     #expect(models.map(\.id) == ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"])
     #expect(models[0].name == "GPT-6 Luna")
-    #expect(transport.requests.count == 2 && transport.requests[1].path.contains("after=whisper%2D1"))
+    #expect(transport.requests.map(\.path) == ["/v1/models"])
   }
 }
 
@@ -227,9 +245,13 @@ struct GeminiTests {
     #expect(await model(FakeTransport([error(400, body)])).answer(check).all().problem == .wrongKey(.gemini))
   }
 
-  @Test func theLevelFitsTheModel() {
-    #expect(GeminiModel.thinking("gemini-helium") == .level("minimal"))
-    #expect(GeminiModel.thinking("gemini-3.5-pro") == .level("low"))
+  @Test(arguments: [("gemini-helium", "minimal"), ("gemini-3.5-pro", "low")])
+  func theLevelFitsTheModel(_ id: String, _ level: String) async {
+    #expect(GeminiModel.thinking(id) == .level(level))
+    let transport = FakeTransport([good])
+    let model = GeminiModel(key: "KEY", choice: ModelChoice(check: id), transport: transport)
+    _ = await model.answer(check).all()
+    #expect(transport.requests.map(\.limit) == [.seconds(level == "minimal" ? 20 : 60)])
   }
 
   @Test(arguments: [

@@ -54,6 +54,10 @@ struct AnswerCard: View {
 /// Three lines where the first words will stand.
 struct AnswerWait: View {
   @ScaledMetric(relativeTo: .body) private var height: CGFloat = 12
+  /// For VoiceOver.
+  private let words: String
+
+  init(_ words: String = "The model writes") { self.words = words }
 
   var body: some View {
     VStack(alignment: .leading, spacing: height) {
@@ -64,6 +68,6 @@ struct AnswerWait: View {
     .padding(.vertical, 6)
     .shimmer()
     .accessibilityElement(children: .ignore)
-    .accessibilityLabel("The model writes")
+    .accessibilityLabel(words)
   }
 }

@@ -43,8 +43,7 @@
       guard isAllowed, keys == nil else { return }
       keys = monitor([.keyDown]) { watcher, event in
         guard event.cgEvent?.getIntegerValueField(.eventSourceUserData) != KeyPress.mark else { return }
-        let letter = event.charactersIgnoringModifiers?.lowercased()
-        watcher.key(KeyMeaning(key: Int(event.keyCode), letter: letter, modifiers: event.modifierFlags))
+        watcher.key(KeyMeaning(event))
       }
     }
 

@@ -56,19 +56,24 @@ struct CheckAnswerReader: Sendable {
     lines.sawEntry()
     var fields = line[line.index(after: bar)...].split(separator: "|", omittingEmptySubsequences: false)
       .map(String.init)
+    let old = sentences[number - 1].split(separator: "|", omittingEmptySubsequences: false).map(String.init)
     var kind = Correction.Kind.mistake
-    if fields.count > 1, let named = Self.kind(fields[0]) {
+    // A sentence such as "Mistake | cost" begins with a kind of its own.
+    if fields.count > 1, old.count == 1 || Self.kind(old[0]) == nil, let named = Self.kind(fields[0]) {
       kind = named
       fields.removeFirst()
     }
-    let own = min(sentences[number - 1].count { $0 == "|" } + 1, fields.count)
+    // With another number of bars than the sentence and one more, nobody can tell the end of the sentence from the
+    // reason, and "Fix" would write the reason into the text. One field alone is a sentence without a reason.
+    guard old.count == 1 || fields.count == old.count + 1 || fields.count == 1 else { return nil }
+    let own = min(old.count, fields.count)
     return CheckEntry(
       number: number, kind: kind, corrected: Self.trim(fields[..<own].joined(separator: "|")),
       reason: Self.trim(fields[own...].joined(separator: "|")))
   }
 
   private static func read(object: JSON) -> CheckEntry? {
-    guard let number = object.n.int, let corrected = object.corrected.string else { return nil }
+    guard let number = object.at.int, let corrected = object.corrected.string else { return nil }
     return CheckEntry(
       number: number, kind: object.kind.string.flatMap(kind) ?? .mistake, corrected: trim(corrected),
       reason: trim(object.reason.string ?? ""))

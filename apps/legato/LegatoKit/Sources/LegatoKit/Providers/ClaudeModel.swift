@@ -53,7 +53,8 @@ struct ClaudeModel: TextModel {
         }
         if let schema = prompt.schema { output["format"] = ["type": "json_schema", "schema": schema] }
         if !output.isEmpty { body["output_config"] = .object(output) }
-        return ModelRequest(path: "/v1/messages", headers: headers, body: .object(body), limit: prompt.limit)
+        return ModelRequest(
+          path: "/v1/messages", headers: headers, body: .object(body), limit: prompt.limit(thinks: thinking != .off))
       },
       problem: { status, headers, body in
         MessageEvents.problem(provider, model, status: status, headers: headers, body.error)
@@ -131,6 +132,9 @@ struct MessageEvents: AnswerEvents {
     }
     if words.contains("prompt is too long") || words.contains("context window") || words.contains("context length") {
       return .textTooLong
+    }
+    if words.contains("not scoped to a workspace") {
+      return .other("This key is for a whole organization. Make one for a single workspace.")
     }
     return switch (status, error.type.string) {
     case (401, _), (_, "authentication_error"): .wrongKey(provider)

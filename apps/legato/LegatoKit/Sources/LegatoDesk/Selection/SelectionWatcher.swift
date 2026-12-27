@@ -23,6 +23,11 @@
   enum KeyMeaning: Equatable {
     case selects, copies, types
 
+    init(_ event: NSEvent) {
+      // What the key gives while Command is down: a Russian or Greek layout has its Latin letters only then.
+      self.init(key: Int(event.keyCode), letter: event.characters?.lowercased(), modifiers: event.modifierFlags)
+    }
+
     init(key: Int, letter: String?, modifiers: NSEvent.ModifierFlags) {
       let arrows = [
         kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow, kVK_Home, kVK_End, kVK_PageUp, kVK_PageDown,
@@ -114,11 +119,13 @@
 
     /// The app says that its selection is another one. `isSelecting`: the keys that select are down.
     func selectionChanged(isSelecting: Bool) {
-      if gesture.isDown { return }
-      if isSelecting {
+      if isSelecting, !gesture.isDown {
         key(.selects)
       } else if isShown {
         look(after: pace.pointer) { if $1?.key != $0.known { $0.hide() } }
+      } else {
+        // The same words can then be selected again, and that is a new one.
+        known = nil
       }
     }
 

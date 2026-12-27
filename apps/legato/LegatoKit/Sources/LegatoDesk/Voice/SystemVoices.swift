@@ -52,12 +52,18 @@
       return languages.reduce(into: [:]) { choices, language in
         choices[language] = Choice(
           voices: sorted(all, for: language, device: device),
-          standard: pick(for: language, picked: nil, device: device, voices: all, standard: standard(of:)))
+          standard: pick(
+            for: language, picked: nil, device: device, voices: all, named: named(_:), standard: standard(of:)))
       }
     }
 
     nonisolated static var installed: [SystemVoice] {
       AVSpeechSynthesisVoice.speechVoices().filter { !$0.voiceTraits.contains(.isNoveltyVoice) }.map(SystemVoice.init)
+    }
+
+    /// Nil when it is not installed.
+    nonisolated static func named(_ id: String) -> SystemVoice? {
+      AVSpeechSynthesisVoice(identifier: id).map(SystemVoice.init)
     }
 
     /// The voice of System Settings for a language. An installed one of a better quality comes first.
@@ -76,17 +82,18 @@
       }
     }
 
+    /// `voices` is only asked for when nothing else fits: the system needs a moment for the list.
     nonisolated static func pick(
-      for language: String, picked: String?, device: [String], voices: [SystemVoice],
-      standard: (String) -> SystemVoice?
+      for language: String, picked: String?, device: [String], voices: @autoclosure () -> [SystemVoice],
+      named: (String) -> SystemVoice?, standard: (String) -> SystemVoice?
     ) -> SystemVoice? {
-      if let picked, let voice = voices.first(where: { $0.id == picked }) { return voice }
+      if let voice = picked.flatMap(named) { return voice }
       let key = key(for: language)
       for tag in tags(for: language, device: device) {
         // The system answers with another language when it has none: "zh-Hant" gives a voice of the mainland.
         if let voice = standard(tag), self.key(for: voice.language) == key { return voice }
       }
-      return sorted(voices, for: language, device: device).first
+      return sorted(voices(), for: language, device: device).first
     }
 
     /// The tags to ask for, the best first.

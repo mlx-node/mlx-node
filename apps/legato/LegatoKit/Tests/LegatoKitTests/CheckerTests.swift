@@ -51,6 +51,27 @@ struct CheckerTests {
     #expect(results.last?.corrections.isEmpty == true)
   }
 
+  /// "Fix" would write the reason into the text.
+  @Test func aReasonNeverBecomesAPartOfTheSentence() async {
+    let model = FakeModel { _ in ["1 | Please bring apples, pears, and oranges. | Replaced separators with commas."] }
+    let (results, problem) = await check("Please bring apples | pears | oranges.", model)
+    #expect(problem == nil && results.last?.isComplete == true && results.last?.corrections.isEmpty == true)
+  }
+
+  /// The list of the system is slow for a text with many typos, and the person goes on meanwhile.
+  @Test func theDeviceStopsBetweenTwoSentences() async {
+    let list = FakeSpelling([:])
+    let checker = Checker(spelling: list)
+    let text = (0..<40).map { "Sentence number \($0) stands here." }.joined(separator: " ")
+    let model = FakeModel { _ in ["OK"] }
+    let work = checker.check(text, rules: rules, words: words, model: model, problem: nil)
+    let task = Task { await work.all() }
+    while list.asked == 0 { await Task.yield() }
+    task.cancel()
+    _ = await task.value
+    #expect(list.asked < 40 && model.prompts.isEmpty)
+  }
+
   @Test func onlyNewSentencesGoToTheModel() async throws {
     let model = FakeModel { _ in ["OK"] }
     _ = await check("The first one is here. The second one is here.", model)

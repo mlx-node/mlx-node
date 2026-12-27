@@ -107,25 +107,6 @@ struct LocalPortatoTests {
     #expect(folder.portato(isOpen: false).problem == nil)
   }
 
-  @Test func waitsForTheEngine() async throws {
-    let folder = try Folder()
-    let portato = folder.portato()
-    #expect(await !portato.waitUntilReady(upTo: .milliseconds(20), every: .milliseconds(5)))
-    async let ready = portato.waitUntilReady(upTo: .seconds(20), every: .milliseconds(5))
-    try folder.write()
-    #expect(await ready)
-  }
-
-  @Test func tellsEachChange() async throws {
-    let folder = try Folder()
-    var changes = folder.portato().changes(every: .milliseconds(5)).makeAsyncIterator()
-    #expect(await changes.next() == LocalPortato.Status(isReady: false))
-    try folder.write()
-    #expect(await changes.next() == LocalPortato.Status(isReady: true))
-    try folder.write(["remote": ["name": "Studio Mac"]])
-    #expect(await changes.next() == LocalPortato.Status(isReady: true, remoteName: "Studio Mac"))
-  }
-
   // MARK: Requests
 
   /// Engines by their address. Each one takes one token.

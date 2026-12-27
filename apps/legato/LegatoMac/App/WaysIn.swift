@@ -14,6 +14,8 @@ final class WaysIn {
   private var services: ServicesProvider?
   private var now: (mac: MacSettings, isRecording: Bool)?
   private var isWatching = false
+  /// A text of another app is on its way. A second read would come when the panel has the keys, and get less.
+  private var isReading = false
 
   init(app: DeskModel) {
     self.app = app
@@ -106,8 +108,9 @@ final class WaysIn {
     do { try app.desk.shortcuts.set(keys, for: name, action: action) } catch { app.shortcutProblems[name] = error }
   }
 
-  /// New selections are for the pill, and for a pinned panel also when the pill is off. Without both, Legato looks at
-  /// no other app.
+  /// New selections are for the pill, and for a pinned panel also when the pill is off. Without both, Legato reads no
+  /// selection by itself. It only asks an allowed app that comes to the front for its role, so that Chrome makes its
+  /// pages readable.
   private func watch(_ isWanted: Bool) {
     guard isWanted != isWatching else { return }
     isWatching = isWanted
@@ -128,7 +131,9 @@ final class WaysIn {
   /// A tap on the pill. The panel comes after the whole text is there, because it takes the keys from the app.
   private func open(_ text: DeskText, with choice: ActionChoice.ID, from pill: CGRect) {
     let place = PanelController.Place.pill(pill, selection: text.frame)
+    isReading = true
     Task {
+      defer { isReading = false }
       do throws(SelectionProblem) {
         panel.show(.text(try await app.desk.selection.complete(text), choice), at: place)
       } catch { show(error, at: place) }
@@ -140,9 +145,11 @@ final class WaysIn {
   }
 
   private func openSelection() {
-    guard !overlay.isOpen else { return }
+    guard !overlay.isOpen, !isReading else { return }
+    isReading = true
     pill.close()
     Task {
+      defer { isReading = false }
       // A copy of the app would go to the panel while that has the keys.
       if panel.giveUpKeys() { try? await Task.sleep(for: .milliseconds(60)) }
       do throws(SelectionProblem) {

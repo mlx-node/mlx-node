@@ -35,8 +35,7 @@ extension WritingProblem {
 
 extension SelectionProblem {
   /// Why Legato did not touch the clipboard, for a selection and for Replace.
-  static let clipboardWords =
-    "What you copied last is a secret or too big to put back, so Legato did not use the clipboard."
+  static let clipboardWords = "Legato cannot put back what you copied last, so it did not use the clipboard."
 }
 
 extension ReplaceOutcome {

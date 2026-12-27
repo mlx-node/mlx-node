@@ -87,12 +87,19 @@
       SystemVoice(id: "au", name: "Karen", language: "en-AU", quality: .premium),
     ]
 
-    private func pick(_ language: String, picked: String? = nil, device: [String] = ["en-US"]) -> String? {
-      SystemVoices.pick(for: language, picked: picked, device: device, voices: voices) { tag in
-        // As the system answers.
-        let standard = ["zh-TW": "tw", "zh-HK": "hk", "zh-CN": "cn", "zh-Hant": "cn", "en-US": "us", "en": "gb"]
-        return voices.first { $0.id == standard[tag] }
-      }?.id
+    private func pick(
+      _ language: String, picked: String? = nil, device: [String] = ["en-US"], asked: () -> Void = {}
+    ) -> String? {
+      func all() -> [SystemVoice] {
+        asked()
+        return voices
+      }
+      func named(_ id: String?) -> SystemVoice? { voices.first { $0.id == id } }
+      // As the system answers.
+      let standard = ["zh-TW": "tw", "zh-HK": "hk", "zh-CN": "cn", "zh-Hant": "cn", "en-US": "us", "en": "gb"]
+      let voice = SystemVoices.pick(
+        for: language, picked: picked, device: device, voices: all(), named: named, standard: { named(standard[$0]) })
+      return voice?.id
     }
 
     @Test func traditionalChineseNeverGetsAVoiceOfTheMainland() {
@@ -102,7 +109,8 @@
       #expect(pick("yue-Hant") == "hk")
       #expect(pick("zh-Hans") == "cn")
       // The answer of a Mac that lost its Taiwan voice.
-      let voice = SystemVoices.pick(for: "zh-Hant", picked: nil, device: [], voices: voices) { _ in voices[2] }
+      let voice = SystemVoices.pick(
+        for: "zh-Hant", picked: nil, device: [], voices: voices, named: { _ in nil }, standard: { _ in voices[2] })
       #expect(voice?.language != "zh-CN")
     }
 
@@ -111,6 +119,16 @@
       #expect(pick("en", picked: "gone") == "us")
       #expect(pick("en", device: ["de-DE"]) == "gb")
       #expect(pick("ko") == nil)
+    }
+
+    /// The system needs a moment for it, and the panel stands still meanwhile.
+    @Test func theListOfAllVoicesIsTheLastWay() {
+      var count = 0
+      _ = pick("en", picked: "au") { count += 1 }
+      _ = pick("en") { count += 1 }
+      #expect(count == 0)
+      _ = pick("ko") { count += 1 }
+      #expect(count == 1)
     }
 
     @Test func theListHasTheBestVoicesFirst() {
@@ -128,9 +146,13 @@
       var speed = 0.0
       var isPlaying = false
       var played: [@MainActor @Sendable () -> Void] = []
+      /// The memory of what came last.
+      private(set) weak var memory: AnyObject?
       func start(sampleRate: Double, speed: Double) throws { self.speed = speed }
       func add(_ samples: [Float], played: @escaping @MainActor @Sendable () -> Void) {
         added += samples.count
+        // An array is one reference to an object with its elements, and nothing else can tell when that is gone.
+        memory = unsafeBitCast(samples, to: AnyObject.self)
         self.played.append(played)
       }
       func play() { isPlaying = true }
@@ -179,6 +201,16 @@
       player.playAll()
       await wait { log.events.count == 2 }
       #expect(log.events == [.started, .ended])
+      _ = speaker
+    }
+
+    /// The player made its own copy, and a long text is many minutes ahead of what is heard.
+    @Test func theSoundIsNotKeptUntilItWasHeard() async {
+      let speaker = speak()
+      sink.yield(Data(count: 100))
+      await wait { player.isPlaying }
+      await wait { player.memory == nil }
+      #expect(player.memory == nil && player.played.count == 1)
       _ = speaker
     }
 

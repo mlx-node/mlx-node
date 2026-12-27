@@ -59,9 +59,16 @@ struct ChoiceTests {
     #expect(command("c", held: [.command, .option]) == nil)
   }
 
+  /// The menu bar shows another app, so these are not for the whole of Legato, whose last texts are only in memory.
+  @Test(arguments: ["q", "h", "w"]) func keysOfAWindowOnlyCloseThePanel(letter: String) {
+    #expect(command(letter) == .close)
+  }
+
   @Test func keysOfOtherKeyboards() {
     // Russian: the letter alone is "с", and "c" with Command. French: 1 is behind Shift.
     #expect(command("c", "с") == .copy)
     #expect(command("&", key: kVK_ANSI_1) == .pick(0))
+    // "Dvorak – QWERTY ⌘": Cut stays Cut.
+    #expect(command("x", "q") == nil)
   }
 }

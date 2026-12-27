@@ -68,8 +68,17 @@ final class PanelAnswer: Identifiable {
   /// The person stopped it, so it does not come by itself any more.
   private(set) var isStopped = false
 
+  /// The engine starts, and the check of this answer is asked again until it can answer.
+  func waitForStart() { isStarting = true }
+
   /// Nobody asks it again by itself now.
   func giveUpStart(isStopped: Bool = false) { (isStarting, self.isStopped) = (false, isStopped) }
+
+  /// Also between two tries, while no run is there to stop.
+  func stop() {
+    run.stop()
+    giveUpStart(isStopped: true)
+  }
 
   /// Waits for the end of the run.
   func end(_ engine: any WritingEngine) async -> ActionRun.Phase {
@@ -130,14 +139,18 @@ final class PanelWork: Identifiable {
   /// Nil: ``question`` was not asked yet.
   var answers: Answers? { known[question] }
 
+  /// No model was asked about it yet.
+  var isUnsent: Bool { known.isEmpty }
+
   /// Why the last question has no answer.
   var problem: WritingProblem? { answers.flatMap { $0.check?.problem ?? $0.main.run.problem } }
 
   func show(_ question: Question) { self.question = question }
 
-  /// Forgets what was known for ``question``.
-  func begin(_ engine: any WritingEngine) -> Answers {
+  /// Forgets what was known for ``question``. `keeps`: but not the good answers of the compared models.
+  func begin(_ engine: any WritingEngine, keeps: Bool) -> Answers {
     let new = Answers(main: PanelAnswer(pick: nil, engine: engine))
+    if keeps { new.others = answers?.others.filter { $0.run.phase == .done } ?? [] }
     known[question] = new
     return new
   }

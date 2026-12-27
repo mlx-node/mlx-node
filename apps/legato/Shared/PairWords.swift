@@ -13,6 +13,9 @@ enum ComputerKind {
 }
 
 extension PairingProblem {
+  /// The same code gets the same answer, so "Try again" would do nothing.
+  var needsNewCode: Bool { self == .badPairingCode || self == .pairingCodeExpired }
+
   func title(_ name: String) -> String {
     switch self {
     case .unreachable: "Could not reach \(name)"

@@ -18,9 +18,7 @@ struct ConsentPage: View {
         }
         .padding(.top, 36)
         VStack(alignment: .leading, spacing: 18) {
-          fact(
-            "text.alignleft", "What is sent",
-            "The text that you check or rewrite, your words to keep, and your rules.")
+          fact("text.alignleft", "What is sent", Provider.sentWords)
           fact(
             "clock", "When",
             """
@@ -30,14 +28,9 @@ struct ConsentPage: View {
           fact(
             "arrow.up.forward", "To whom",
             "To \(provider.company), straight from this device with your own key. Legato has no server in between.")
-          if provider == .gemini {
-            fact(
-              "exclamationmark.triangle", "With a free key",
-              """
-              Google can use the texts to improve its products, and people at Google can read them. This is not so \
-              with a paid key.
-              """,
-              tone: .warning)
+          fact("calendar", "How long", provider.keptWords)
+          if let words = provider.freeKeyWords {
+            fact("exclamationmark.triangle", "With a free key", words, tone: .warning)
           }
         }
         if let page = provider.policyPage {

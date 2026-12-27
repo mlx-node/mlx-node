@@ -38,7 +38,7 @@ struct AnswerCleaner {
     }
     if !hasFence {
       if !isOver, Self.fence.hasPrefix(text) { return "" }
-      if text.hasPrefix(Self.fence) {
+      if text.hasPrefix(Self.fence), Self.isOneBlock(text) {
         // The rest of the first line is the name of a language.
         guard let end = text.firstIndex(where: \.isNewline) else { return isOver ? String(text.dropFirst(3)) : "" }
         text = text[end...].drop(while: \.isWhitespace)
@@ -52,6 +52,18 @@ struct AnswerCleaner {
       text = unquoted(text, last, isOver)
     }
     return String(text.trimmingSuffix(while: \.isWhitespace))
+  }
+
+  /// Nothing comes after the block of code that `text` begins with. A fence with a language opens another one in it.
+  private static func isOneBlock(_ text: Substring) -> Bool {
+    let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+    var open = 0
+    for (index, line) in lines.enumerated() where line.hasPrefix(fence) {
+      let hasLanguage = line.contains { $0 != "`" && !$0.isWhitespace }
+      open += index == 0 || hasLanguage ? 1 : -1
+      if open == 0 { return lines[(index + 1)...].allSatisfy { $0.allSatisfy(\.isWhitespace) } }
+    }
+    return true
   }
 
   private enum Tag { case none, half, whole(String) }

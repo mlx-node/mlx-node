@@ -33,7 +33,9 @@ PortatoKit          apps/ios/PortatoKit           pairing, pinned TLS, relay
 iOS has no public way to add an item to the edit menu of other apps, or to be the model of Writing Tools. Translate is the
 only system item that opens another app's view on selected text and can replace it. The person picks Legato once in
 Settings › Apps › Legato › Default Translation App. The sheet starts with the translation, because that is what the person asked
-for, and has the other actions beside it.
+for, and has the other actions beside it. A language that the person picks in the sheet counts for this text, also when
+the text is in that language already, such as "Portuguese (Portugal)" for a text from Brazil. It stays for the next
+text.
 
 ## Check
 
@@ -52,6 +54,10 @@ text ──► sentences (NLTokenizer)
   list of small edits, and the number says where the sentence is. The device finds the small changes itself.
 - Claude, OpenAI and Gemini answer in a JSON schema. A model on the person's computer answers in lines
   (`2 | corrected | reason`), because the engine does not enforce a schema and a quote inside a reason breaks JSON.
+- A company writes its answer in the order of the schema. So the keys of a request are sorted, and their names give the
+  order: the number (`at`), the sentence, and then the reason.
+- Limit: a sentence can have a sign `|` of its own. When its line has more or fewer of them than the sentence and the
+  reason need, nobody can tell the two apart, and the sentence counts as right.
 - Only sentences that changed go to the model as "check these". Their neighbors go along as context.
 - A correction counts as soon as it comes. A sentence without one counts as right only after the whole answer. An answer in
   lines without a word is none: it gets one more try.
@@ -69,10 +75,12 @@ translate a mixed text without it.
 
 On a computer, a rewrite uses thinking level `low` and temperature 0.3 when the model has that level. Without thinking,
 Qwen4-35B-A3B adds sentences, and sometimes writes about the task in place of the text. After "Try again" the
-temperature is the one of the model, so that another text comes. An empty answer gets one more try.
+temperature is the one of the model, so that another text comes. An empty answer gets one more try, and never at
+temperature 0 again, because the same question can get the same nothing.
 
-`AnswerCleaner` takes away what a model puts around its answer: a tag such as `<text>`, a code fence, and quotes. Other
-tags stay, because an action can ask for HTML. The quotes stay for a person's own action, because it can ask for them.
+`AnswerCleaner` takes away what a model puts around its answer: a tag such as `<text>`, a code fence, and quotes. A
+fence stays when words come after its block. Other tags stay, because an action can ask for HTML. The quotes stay for a
+person's own action, because it can ask for them.
 
 `legato-lab` runs the cases of `LegatoKit/Sources/legato-lab/Cases` against a real model. Run it after each change of a
 prompt, and read the answers of a rewrite: the tool finds a lost name, and not a stiff sentence.
@@ -106,21 +114,37 @@ No check changed a right text. The Claude models ran through the `claude` comman
 | Gemini   | `POST /v1beta/interactions` | `gemini-3.5-flash-lite` | `gemini-helium`     | `minimal`, or `low`        |
 
 - OpenAI and Gemini get `store: false`. No request to a company has `temperature`, `top_p` or `top_k`. A check on a computer has `temperature: 0`, so that a sentence keeps its answer.
+- A request to a company ends after 20 s of silence, and after 60 s when its model thinks or the request is a rewrite: a
+  model that thinks can be silent for 30 s in the middle of an answer.
 - The app pairs with a computer as "Engine only". It can run models there, and it cannot read a conversation or start the
   agent. This differs from the Portato app, which always asks for Full control.
 - A request never changes the model that the computer has loaded, unless the person picked another one in Legato. When the
   computer does not have the picked model any more, no text is sent, and Legato says so.
 - Before the first text goes to a company, the person sees who gets it and allows it (App Review 5.1.2(i)). Each request
   looks at this permission again (`ConsentTransport`), so a long check stops when the person takes it back.
+- A company gets the text, the instruction of the action, the rules, and the words to keep: a check sends those that are
+  in the text, and an action sends all. A check puts the person's replacements into the sentences first
+  (`Checker.local`), so the long form goes out before anybody taps Fix. The question on the iPhone and on the Mac says
+  so, and that a company can keep a text for some weeks. Its words are in `Shared/CompanyFacts.swift`.
 
 ## What is stored
 
-| What                              | Where                                                 |
-| --------------------------------- | ----------------------------------------------------- |
-| API keys, the token of a computer | Keychain, the shared group, this device only          |
-| Settings, actions, words          | `settings.json` in the app group                      |
-| Drafts                            | The app's own folder. The extensions cannot read them |
-| Text from the keyboard            | Nowhere. The cache of checked sentences is in memory  |
+| What                                            | Where                                                 |
+| ----------------------------------------------- | ----------------------------------------------------- |
+| API keys, the token and the relay of a computer | Keychain, the shared group, this device only          |
+| Names and addresses of the paired computers     | The defaults of the app group                         |
+| Settings, actions, words, rules, permissions    | `settings.json` in the app group                      |
+| Drafts                                          | The app's own folder. The extensions cannot read them |
+| Text from the keyboard                          | Nowhere. The cache of checked sentences is in memory  |
+
+Portato can keep the beginnings of prompts in its cache on the disk of the computer (`~/.cache/mlx-node`), for a text of
+Legato as for each chat. The Cache page of Portato clears the shared cache, and the cache of each model that no engine
+uses.
+
+An extension writes nothing of a pairing but the relay. A computer names its relay in its answer to a ping, and the
+keyboard can be the only part of Legato that a person uses at home. The extension changes only an item that is in the
+Keychain already, and only while that has the token that the extension used. So a forgotten computer stays forgotten,
+and a newer pairing stays as it is.
 
 ## The keyboard
 
@@ -147,14 +171,19 @@ No check changed a right text. The Claude models ran through the `claude` comman
   web address, a search, a number, a user name or a code.
 - The first fix stands in the bar, and a tap applies it. While a word is typed, the bar has the word suggestions.
 - Review has a card for each sentence: removed words struck in red, new words in green, the reason under it, Skip and Fix.
-  "Fix all" is at the top.
+  "Fix all" is at the top. While Review is open, the keyboard checks each sentence that the person taps in, also with
+  "Check while I type" off, with VoiceOver, and in a field that wants no marked words.
 - iOS shows a keyboard only one or two sentences around the cursor, or a short selection. Actions and checks work on
   that. Of a long selection iOS shows the first and the last sentence: Legato says so and offers no Replace.
+  Limit: a selection with two spaces beside each other counts as cut, because iOS shows two spaces in the place of the
+  part that it left out. Replace is then not offered, and nothing is checked. Spaces at the end of the selection, or at
+  the start of a later line in it, do not count.
 - The answer streams into a preview; Replace puts it in, and the bar then has Undo. "Tell it what to do" takes free words,
   typed with the same keys.
 - No text leaves the keyboard before the app has said where the cursor is, and in which field. Safari says nothing when the
   person goes from a comment into an email field. So the keyboard moves the cursor one step and back after a pause
-  (`LegatoKeys/TextProof`), and the app must tell its text then. With VoiceOver that happens only when the person asks.
+  (`LegatoKeys/TextProof`), and the app must tell its text then. VoiceOver reads a letter for each such step, so with it
+  that happens only when the person asks, or while Review is open.
   That step closes a menu that is open at the cursor. So it does not happen after a tap on the cursor, which the text
   fields of iOS tell the keyboard. Limit: when an app or a page tells nothing of that tap, or the tap comes in the first
   0.4 s after a key, the step can still close the menu with Paste.
@@ -162,12 +191,18 @@ No check changed a right text. The Claude models ran through the `claude` comman
   and the mark says what Full Access adds.
 - The keys use the system font and the look of the system keyboard. The background is clear, because iOS 26 draws the glass.
 - Only `LegatoKeys/DocumentEditor` changes the text of an app. It reads the text again before a change, changes the
-  smallest part, and checks the result. When the text is not the one it knows, it does nothing and says so.
+  smallest part, and checks the result. When the text is not the one it knows, it does nothing and says so. When the
+  text around the words has changed, it looks for them again, and does nothing when they stand there twice.
   Limit: a field can change the answer, such as one with a single line, which has no line breaks. Then the answer stays
   as the field made it, without Undo. With Full Access the bar offers a copy of the old text.
 - No app tells the keyboard of its own keys, and a web page does not tell when the person goes to another field. So after a
   pause of 0.6 s (`LegatoKeys/KeyTrail`) a key that changes older text first makes the same step of the cursor: a word that
-  autocorrect changes, a second space, a delete that takes a correction back. The key comes about 0.1 s late, and in
-  another field it changes nothing old. Limits: with VoiceOver, or in an app that never answers a step, autocorrect leaves
-  a word alone when there was such a pause in it. Safari does not tell of "Select All" either: right behind a corrected
-  word, the first delete then takes the correction back and ends the selection.
+  autocorrect changes, a second space, a delete that takes a correction back, a tap on a word of the bar, and a space or a
+  sign right behind that word. The key comes about 0.1 s late, and in another field it changes nothing old. With VoiceOver
+  only the second space, the tap on a word and the key behind it make the step.
+  Limits: with VoiceOver, or in an app that never answers a step, autocorrect leaves a word alone when there was such a
+  pause in it. In an app that never answers, two spaces with such a pause make no period, and a tap on a word of the bar
+  changes the letters at the cursor, whatever field that is. Safari does not tell of "Select All" either: right behind a
+  corrected word, the first delete then takes the correction back and ends the selection.
+- `swift test --package-path apps/legato/LegatoKeyboardTests` runs the keyboard without a view on fields that tell each
+  change, only a step of the cursor, or nothing.

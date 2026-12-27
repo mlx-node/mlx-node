@@ -104,6 +104,10 @@ struct GuardTests {
       == "Ask Flowt, they answer fast.")
   }
 
+  /// Letters of the Latin script that no keyboard for English has.
+  @Test(arguments: [("Sabah gorusek.", "Sabah görüşək."), ("Men seni sevirem.", "Mən səni sevirəm.")])
+  func aLetterOfTheSameScriptComesIn(_ text: String, _ answer: String) { #expect(corrected(text, answer) == answer) }
+
   @Test func aTranslationIsNoCorrection() {
     #expect(corrected("明天的 meeting 改到三点。", "Tomorrow's meeting moved to three.") == nil)
     #expect(corrected("明天的 meeting 改到三点。", "明天的会议改到三点。") == nil)

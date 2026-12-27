@@ -19,6 +19,7 @@ enum Rewriter {
       let task = Task {
         do {
           var clean = ""
+          var prompt = prompt
           // Now and then a model stops right after its thinking, without a word. The next try has one.
           for _ in 1...2 where clean.isEmpty {
             var raw = ""
@@ -34,6 +35,8 @@ enum Rewriter {
             let last = cleaner.clean(raw, isOver: true)
             if last != clean, !last.isEmpty { sink.yield(last) }
             clean = last
+            // At 0 the same question can get the same nothing.
+            if prompt.temperature == 0 { prompt.temperature = 0.3 }
           }
           if clean.isEmpty { throw WritingProblem.badAnswer }
           sink.finish()

@@ -21,7 +21,11 @@ struct NoticeCard: View {
         .buttonStyle(.portato(.secondary, wide: false, scales: true))
       case .selection(.secure):
         PanelProblem(
-          title: "Legato does not read passwords", advice: "The keyboard is in a password field now.", tone: .warning)
+          title: "Legato does not read passwords",
+          advice: """
+            The keyboard is in a password field, or an app keeps its keys secret, as Terminal does with Secure \
+            Keyboard Entry.
+            """, tone: .warning)
       case .selection(.nothingSelected): EmptyView()
       case .selection(.tooLong):
         PanelProblem(
@@ -112,7 +116,7 @@ private struct OtherWays: View {
         .accessibilityAddTraits(.isHeader)
         .padding(.bottom, 6)
       if let shortcut = app.settings.mac.shortcuts.open?.words {
-        way("doc.on.doc", "Copy the text, then press \(shortcut)")
+        way("doc.on.doc", "Copy the text with ⌘C, then press \(shortcut)")
       }
       way("contextualmenu.and.cursorarrow", "Pick Open in Legato in the Services menu of the app")
       Toggle(isOn: $app.settings.mac.opensOnDoubleCopy) { way("command", "Press ⌘C twice") }.toggleStyle(.desk)

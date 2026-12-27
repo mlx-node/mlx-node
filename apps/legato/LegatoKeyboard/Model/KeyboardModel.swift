@@ -75,6 +75,8 @@ import UIKit
   /// The text after the cursor at the last key. Typing never changes it, so another one means another place.
   @ObservationIgnored var restAtKey = ""
   @ObservationIgnored var hasText = false
+  /// The answer goes into the text now.
+  @ObservationIgnored var isReplacing = false
   @ObservationIgnored var followsDelete = false
   @ObservationIgnored var checkWait: Task<Void, Never>?
   @ObservationIgnored var checkWork: Task<Void, Never>?
@@ -190,7 +192,11 @@ import UIKit
     hasText = !now.visible.isEmpty
     followText(now.before)
     if now.isCut { return dropReview() }
-    guard !field.isWriting || gate.wants(checkText.text, in: field) else { return }
+    guard !field.isWriting || gate.wants(checkText.text, in: checkedField) else {
+      // No check comes for two words, and Review would show the result of the last sentence.
+      if panel == .review, !CheckGate.isEnough(checkText.text) { dropReview() }
+      return
+    }
     // A slide or a selection has many steps, and only the last one counts.
     gate.touched(at: .now)
     scheduleCheck()
@@ -219,7 +225,9 @@ import UIKit
 
   /// Everything that depends on the text before the cursor.
   func followText(_ before: String) {
-    shift.follow(wantsCapital: capitals.wantsCapital(after: before))
+    // A slow app tells its text after Return when the next letters are typed already, and they are not in it.
+    let isInWord = !ownWord.isEmpty && capitals != .all
+    shift.follow(wantsCapital: !isInWord && capitals.wantsCapital(after: before))
     refreshWords(before)
     refreshOffer(before)
     dropLostCorrections()
@@ -287,6 +295,7 @@ import UIKit
 
   func say(_ text: String) {
     notice = text
+    AccessibilityNotification.Announcement(text).post()
     noticeWait?.cancel()
     noticeWait = Task { [weak self] in
       try? await Task.sleep(for: .seconds(3))

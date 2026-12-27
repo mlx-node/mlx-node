@@ -46,7 +46,7 @@ public final class LiveWritingEngine: WritingEngine {
       web: { WebTransport(base: $0) })
   }
 
-  /// An extension: it reads what the app stored, and changes nothing of the pairing.
+  /// An extension: it reads what the app stored. Of a pairing, it changes only the relay that the computer names.
   public static func forExtension() -> LiveWritingEngine {
     LiveWritingEngine(settings: .shared(), keys: KeyVault(), vault: .legato(isReadOnly: true))
   }

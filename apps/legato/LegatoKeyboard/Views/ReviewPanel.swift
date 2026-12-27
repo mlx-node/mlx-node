@@ -12,7 +12,7 @@ struct ReviewPanel: View {
       } else if let problem = model.problem {
         ProblemNote(problem: problem) { model.askForCheck() }.transition(.swap)
       } else if model.phase == .working {
-        AnswerWait().padding(16).card(radius: Theme.panelRadius).padding(8)
+        AnswerWait("Checking").padding(16).card(radius: Theme.panelRadius).padding(8)
           .frame(maxHeight: .infinity, alignment: .top).transition(.swap)
       } else if !model.field.isWriting {
         PanelNote(title: "This field is not checked", text: "Names, addresses, codes and searches stay private.")

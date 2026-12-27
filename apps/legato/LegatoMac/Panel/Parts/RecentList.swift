@@ -1,7 +1,7 @@
 import LegatoKit
 import SwiftUI
 
-/// The last texts with their answers. A click brings both back.
+/// The last texts with their answers. A click brings both back, and a text that was not sent yet waits in the field.
 struct RecentList: View {
   let model: PanelModel
 
@@ -38,8 +38,7 @@ private struct RecentRow: View {
           .accessibilityLabel(choice.name)
         VStack(alignment: .leading, spacing: 2) {
           Text(PlainText.wordsLine(String(work.text.prefix(300)))).lineLimit(2)
-          Text(work.shownAnswer.isEmpty ? "No answer yet" : PlainText.wordsLine(String(work.shownAnswer.prefix(300))))
-            .foregroundStyle(Theme.secondary).lineLimit(2)
+          Text(answer).foregroundStyle(Theme.secondary).lineLimit(2)
         }
         .multilineTextAlignment(.leading)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -50,5 +49,11 @@ private struct RecentRow: View {
       .contentShape(.rect)
     }
     .buttonStyle(.row)
+  }
+
+  private var answer: String {
+    if work.isUnsent { return "Not sent yet" }
+    let answer = work.shownAnswer
+    return answer.isEmpty ? "No answer yet" : PlainText.wordsLine(String(answer.prefix(300)))
   }
 }

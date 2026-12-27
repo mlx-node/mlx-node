@@ -36,7 +36,8 @@ final class WebTransport: ModelTransport {
     for (name, value) in request.headers { web.setValue(value, forHTTPHeaderField: name) }
     if let body = request.body {
       web.setValue("application/json", forHTTPHeaderField: "Content-Type")
-      web.httpBody = body.encodedData()
+      // A company writes its answer in the order of the schema.
+      web.httpBody = body.encodedData(sortsKeys: true)
     }
     do {
       let (bytes, response) = try await session.bytes(for: web)

@@ -66,8 +66,8 @@ struct WordDiff {
   /// How much of both texts is the same, from 0 to 1.
   static func likeness(_ old: String, _ new: String) -> Double {
     let words = share(tokens(old).filter(isWord), tokens(new).filter(isWord))
-    // Most words of a short sentence can have a typo.
-    return words >= 0.5 ? words : max(words, sharedLetters(old, new) - 0.15)
+    // Most words of a short sentence can have a typo. In a long text the letters say nothing, and take half a second.
+    return words >= 0.5 || old.utf16.count > 1000 ? words : max(words, sharedLetters(old, new) - 0.15)
   }
 
   static func sharedLetters(_ old: String, _ new: String) -> Double {

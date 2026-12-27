@@ -143,6 +143,12 @@ struct WordDiffTests {
   @Test func textsThatShareTooLittleHaveNoChanges() {
     #expect(Correction.Piece.changes(from: "We meet on Monday at ten.", to: "Quite another thing, really").isEmpty)
     #expect(!Correction.Piece.changes(from: "We meet on Monday at ten.", to: "We meet Monday at ten.").isEmpty)
+    // The letters of two long texts in one language are nearly always alike.
+    let harbor = "The harbor lies north of the old town and every boat waits there until the wind turns. "
+    let bakery = "Our bakery opens at seven on Linden Street, so people stand in line for fresh rolls. "
+    let texts = [harbor, bakery].map { String(repeating: $0, count: 14) }
+    #expect(Correction.Piece.changes(from: texts[0], to: texts[1]).isEmpty)
+    #expect(!Correction.Piece.changes(from: texts[0], to: texts[0] + bakery).isEmpty)
     let long = String(repeating: "word ", count: 2000)
     #expect(Correction.Piece.changes(from: long, to: long + "more").isEmpty)
   }

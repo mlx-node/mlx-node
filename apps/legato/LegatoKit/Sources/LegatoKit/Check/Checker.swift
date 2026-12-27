@@ -80,7 +80,14 @@ final class Checker {
   ) async throws {
     let sentences = Sentence.split(text)
     let whole = Languages.detect(text)
-    let locals = sentences.map { local($0, rules: rules, words: words, language: whole) }
+    var found: [Local] = []
+    for sentence in sentences {
+      found.append(local(sentence, rules: rules, words: words, language: whole))
+      // To guess a word takes the system 10 ms and more, and the app must go on between two sentences.
+      await Task.yield()
+      try Task.checkCancellation()
+    }
+    let locals = found
     let name = model?.name(for: .check) ?? ""
     let keys = locals.map { Key(sentence: $0.prepared, rules: rules, model: name) }
 

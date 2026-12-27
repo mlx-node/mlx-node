@@ -53,6 +53,18 @@
       #expect(KeyMeaning(key: kVK_RightArrow, letter: nil, modifiers: []) == .types)
       #expect(KeyMeaning(key: 0, letter: "v", modifiers: .command) == .types)
     }
+
+    @Test func aRussianKeyboardHasTheLettersWithCommand() throws {
+      for (letter, own, key, meaning) in [
+        ("a", "ф", kVK_ANSI_A, KeyMeaning.selects), ("c", "с", kVK_ANSI_C, .copies), ("v", "м", kVK_ANSI_V, .types),
+      ] {
+        let event = try #require(
+          NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0, context: nil,
+            characters: letter, charactersIgnoringModifiers: own, isARepeat: false, keyCode: UInt16(key)))
+        #expect(KeyMeaning(event) == meaning)
+      }
+    }
   }
 
   @MainActor
@@ -120,6 +132,30 @@
       }
       await desk.rest()
       #expect(desk.log == ["coat", "end", "coat"])
+    }
+
+    /// The app says in between that its selection changed.
+    @Test func aDragOverTheSameWordsIsNew() async {
+      desk.selected = "warm coat"
+      await desk.click(to: 50)
+      desk.watcher.key(.types)
+      desk.watcher.pointerDown(at: .zero, isShift: false)
+      desk.watcher.selectionChanged(isSelecting: false)
+      desk.watcher.pointerUp(at: CGPoint(x: 50, y: 0), clicks: 1)
+      await desk.rest()
+      #expect(desk.log == ["warm coat", "end", "warm coat"])
+    }
+
+    @Test func theSameWordsSelectedAgainWithTheKeysAreNew() async {
+      desk.selected = "warm coat"
+      desk.watcher.key(.selects)
+      await desk.rest()
+      // An arrow takes the selection away.
+      desk.watcher.key(.types)
+      desk.watcher.selectionChanged(isSelecting: false)
+      desk.watcher.selectionChanged(isSelecting: true)
+      await desk.rest()
+      #expect(desk.log == ["warm coat", "end", "warm coat"])
     }
 
     @Test func aPlainClickAsksNobody() async {

@@ -77,11 +77,14 @@ import Foundation
     if !change.insert.isEmpty { document.insert(change.insert) }
   }
 
-  /// Changes the word before the cursor. False: another text is there.
-  @discardableResult public func replaceWord(_ typed: String, with word: String, ending: String = "") -> Bool {
+  /// Changes the word before the cursor. False: another text is there. `isWhole`: writes all of the word, because the
+  /// cursor can be in an empty field that tells nothing, and no letter of `typed` stays there.
+  @discardableResult public func replaceWord(
+    _ typed: String, with word: String, ending: String = "", isWhole: Bool = false
+  ) -> Bool {
     let before = document.before ?? ""
     guard before.hasSuffix(typed) else { return false }
-    let same = zip(typed, word).prefix { $0 == $1 }.count
+    let same = isWhole ? 0 : zip(typed, word).prefix { $0 == $1 }.count
     type(TypingRules.Change(delete: typed.count - same, insert: word.dropFirst(same) + ending))
     return true
   }
@@ -222,7 +225,13 @@ import Foundation
     _ edit: DocumentEdit, in known: [UInt16], cursor last: (now: Int, old: Int)?
   ) async throws(DocumentError) {
     let now = snapshot
-    let places = (0...known.count).filter { Self.matches(now, known, $0) }
+    let (visible, before) = (Array(now.visible.utf16), Array(now.before.utf16))
+    let places = (0...known.count).filter { place in
+      guard Self.matches(now, known, place), let left = Self.shared(known[..<place], before) else { return false }
+      // When these words stand in the visible text twice, the cursor can be behind the other ones.
+      let right = min(known.count - place, visible.count - before.count)
+      return Self.isOnce(known[place - left..<place + right], in: visible)
+    }
     // Often the cursor is some letters behind the edit, because both texts end with them.
     let behind = places.filter { $0 >= edit.range.upperBound }
     let isLast = last.map { places.contains($0.now) } ?? false
@@ -695,7 +704,8 @@ import Foundation
   }
 
   /// How far `old` is from its place in `visible`. The part that both have must be the same, and there must be only one
-  /// such place.
+  /// such place. When it is not all of `old`, the same words can stand a second time in one of the two, and then nobody
+  /// knows which ones they are.
   static func shift(of old: [UInt16], in visible: [UInt16], for edits: [DocumentEdit]) -> Int? {
     guard let first = edits.map(\.range.lowerBound).min(), let last = edits.map(\.range.upperBound).max() else {
       return nil
@@ -709,12 +719,19 @@ import Foundation
       return old[start..<end] == visible[start + shift..<end + shift]
     }
     for isWhole in [true, false] {
-      if fits(0, isWhole) { return 0 }
-      let places = (-old.count...visible.count).lazy.filter { fits($0, isWhole) }.prefix(2)
-      if places.count == 1 { return places.first }
-      if places.count > 1 { return nil }
+      let all = (-old.count...visible.count).lazy.filter { fits($0, isWhole) }
+      let places = fits(0, isWhole) ? [0] : Array(all.prefix(2))
+      guard let place = places.first else { continue }
+      guard places.count == 1 else { return nil }
+      let part = old[max(0, -place)..<min(old.count, visible.count - place)]
+      return isWhole || isOnce(part, in: old) && isOnce(part, in: visible) ? place : nil
     }
     return nil
+  }
+
+  /// Nothing cannot be there twice.
+  private static func isOnce(_ part: ArraySlice<UInt16>, in units: [UInt16]) -> Bool {
+    part.isEmpty || (0...units.count - part.count).lazy.filter { units[$0...].starts(with: part) }.prefix(2).count == 1
   }
 
   /// The place of the cursor in a text that is known. The app shows a part of the text at each side, so the ends that

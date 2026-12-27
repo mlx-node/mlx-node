@@ -38,7 +38,9 @@ struct OpenAIModel: TextModel {
         if let schema = prompt.schema {
           body["text"] = ["format": ["type": "json_schema", "name": "check", "strict": true, "schema": schema]]
         }
-        return ModelRequest(path: "/v1/responses", headers: headers, body: .object(body), limit: prompt.limit)
+        return ModelRequest(
+          path: "/v1/responses", headers: headers, body: .object(body),
+          limit: prompt.limit(thinks: thinking != .level("none")))
       },
       problem: { status, headers, body in
         ResponseEvents.problem(model, status: status, headers: headers, body.error)
@@ -46,31 +48,21 @@ struct OpenAIModel: TextModel {
   }
 
   func models() async throws -> [ModelInfo] {
-    var models: [ModelInfo] = []
-    var after = ""
-    for _ in 0..<10 {
-      let reply = try await transport.send(
-        ModelRequest(
-          method: "GET", path: "/v1/models?limit=100\(after.isEmpty ? "" : "&after=\(after)")", headers: headers,
-          limit: .seconds(15)))
-      let body = try await reply.json()
-      guard reply.status == 200 else {
-        // A good key, with no permission to read this list.
-        if body.error.message.string?.contains("api.model.read") == true {
-          let own = [Prompt.Task.check, .rewrite].compactMap { provider.defaultModel(for: $0) }
-          return ModelList.sorted(own.compactMap(Self.info), for: provider)
-        }
-        throw ResponseEvents.problem("", status: reply.status, headers: reply.headers, body.error)
+    // Without a limit in the request, this is the whole list.
+    let reply = try await transport.send(
+      ModelRequest(method: "GET", path: "/v1/models", headers: headers, limit: .seconds(15)))
+    let body = try await reply.json()
+    guard reply.status == 200 else {
+      // A good key, with no permission to read this list.
+      if body.error.message.string?.contains("api.model.read") == true {
+        let own = [Prompt.Task.check, .rewrite].compactMap { provider.defaultModel(for: $0) }
+        return ModelList.sorted(own.compactMap(Self.info), for: provider)
       }
-      let ids = body.data.array.compactMap(\.id.string)
-      models += ids.compactMap(Self.info)
-      guard body.has_more.bool == true, let last = body.last_id.string ?? ids.last, last != after,
-        let next = last.addingPercentEncoding(withAllowedCharacters: .alphanumerics)
-      else { break }
-      after = next
+      throw ResponseEvents.problem("", status: reply.status, headers: reply.headers, body.error)
     }
-    // The newest version first: the list has no order that says something.
-    models.sort { $0.id.compare($1.id, options: .numeric) == .orderedDescending }
+    // The newest version first. The list goes by the day of the release, and a small model can come after a larger one.
+    let models = body.data.array.compactMap(\.id.string).compactMap(Self.info)
+      .sorted { $0.id.compare($1.id, options: .numeric) == .orderedDescending }
     return ModelList.sorted(models, for: provider)
   }
 
@@ -116,6 +108,9 @@ struct ResponseEvents: AnswerEvents {
     if code == "credit_balance_exhausted" || code == "insufficient_quota" { return .noCredit(provider) }
     // `rate_limit_exceeded` is a pause. The other limits are those of the money of a project or an organization.
     if code.hasSuffix("_limit_exceeded"), code != "rate_limit_exceeded" { return .noCredit(provider) }
+    // An input that a safety check stopped. `invalid_prompt` is also the code of an input with a mistake.
+    let isBlocked = code == "invalid_prompt" && error.message.string?.lowercased().contains("policy") == true
+    if isBlocked || code.hasSuffix("_policy") || code.hasSuffix("_policy_violation") { return .declined }
     return switch (status, code) {
     case (_, "context_length_exceeded"), (413, _): .textTooLong
     case (_, "model_not_found"), (404, _): .modelNotFound(provider, model: model)

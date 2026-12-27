@@ -26,13 +26,12 @@ struct RootView: View {
     }
     .onAppear(perform: begin)
     .onReceive(NotificationCenter.default.publisher(for: Self.unlock)) { _ in begin() }
-    .onOpenURL { app.open($0) }
     .onChange(of: phase) { _, phase in
       switch phase {
       case .active:
         begin()
         app.refresh()
-        // The app alone may store the relay that a computer names in its answer: the extensions only read.
+        // A paired computer names its relay in the answer, for the next time away from home.
         app.engine.warmUp()
         // The files are closed while the device is locked.
         app.drafts.reload()

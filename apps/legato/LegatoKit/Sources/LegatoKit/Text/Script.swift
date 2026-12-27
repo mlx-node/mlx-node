@@ -34,7 +34,7 @@ enum Script {
     guard character.isLetter, let value = character.unicodeScalars.first?.value else { return nil }
     if isEastAsian(character) { return "han" }
     return switch value {
-    case 0...0x024F, 0x1E00...0x1EFF: "latin"
+    case 0...0x02AF, 0x1E00...0x1EFF: "latin"
     case 0x0370...0x03FF, 0x1F00...0x1FFF: "greek"
     case 0x0400...0x052F: "cyrillic"
     case 0x0590...0x05FF: "hebrew"

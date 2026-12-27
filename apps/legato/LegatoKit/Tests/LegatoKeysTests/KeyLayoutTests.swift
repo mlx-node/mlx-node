@@ -90,6 +90,14 @@ struct KeyLayoutTests {
     #expect(abs(shift.face.width - 45.4) < 0.5)
   }
 
+  /// The view finds the pressed key by it: an iPad has two shift keys, and an email field two "@" on one page.
+  @Test func noKeyOfAPageIsTheSameAsAnother() {
+    each { layout, name in
+      let keys = layout.frames(in: CGSize(width: 390, height: 216), metrics: .phone).map(\.key)
+      #expect(Set(keys).count == keys.count, "\(name)")
+    }
+  }
+
   @Test func noTouchIsLost() throws {
     each { layout, name in
       let size = CGSize(width: 390, height: 216)

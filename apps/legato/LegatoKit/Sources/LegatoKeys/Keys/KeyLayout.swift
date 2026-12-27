@@ -35,6 +35,8 @@ public struct Key: Sendable, Hashable {
   /// The parts of the touch area at both ends that show nothing.
   public var before: Double
   public var after: Double
+  /// The number of the key on its page, from ``KeyLayout/frames(in:metrics:)``. Two keys of a page can do the same.
+  public var place = 0
 
   public init(_ action: Action, width: Double = 1, before: Double = 0, after: Double = 0) {
     self.action = action
@@ -205,9 +207,12 @@ extension KeyLayout {
   public func frames(in size: CGSize, metrics: KeyMetrics) -> [KeyFrame] {
     let unit = max(0, size.width - metrics.margin * 2) / columns
     let height = size.height / Double(rows.count)
+    var count = 0
     return rows.enumerated().flatMap { index, row in
       var x = metrics.margin
       return row.enumerated().map { place, key in
+        var key = key
+        (key.place, count) = (count, count + 1)
         var touch = CGRect(x: x, y: height * Double(index), width: key.width * unit, height: height)
         x = touch.maxX
         var face = touch.insetBy(dx: metrics.inset.width, dy: metrics.inset.height)

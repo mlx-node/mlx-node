@@ -12,21 +12,26 @@ struct ModelPage: View {
 /// The model page over another page, for a person who is in the middle of a text.
 struct ModelSheet: View {
   @Environment(\.dismiss) private var dismiss
-  @State private var path: [SettingsRoute] = []
+  @State private var path: [SettingsRoute]
+
+  /// `provider`: starts with the page of this source.
+  init(provider: Provider?) { _path = State(initialValue: provider.map { [.provider($0)] } ?? []) }
 
   var body: some View {
     NavigationStack(path: $path) {
       ModelPage()
-        .toolbar {
-          ToolbarItem(placement: .topBarLeading) { Button("Close", systemImage: "xmark") { dismiss() } }
-        }
+        .toolbar { ToolbarItem(placement: .topBarLeading) { close } }
         .navigationDestination(for: SettingsRoute.self) { route in
-          if case .provider(let provider) = route { ProviderPage(provider: provider) }
+          if case .provider(let provider) = route {
+            ProviderPage(provider: provider).toolbar { ToolbarItem(placement: .topBarTrailing) { close } }
+          }
         }
     }
     .foregroundStyle(Theme.foreground)
     .presentationDragIndicator(.visible)
   }
+
+  private var close: some View { Button("Close", systemImage: "xmark") { dismiss() } }
 }
 
 struct ProviderPage: View {

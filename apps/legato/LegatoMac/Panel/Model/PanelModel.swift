@@ -115,15 +115,18 @@ final class PanelModel {
   /// The panel goes away, or another text comes.
   func close() {
     keepDraft()
-    if isOpen, work == nil, let origin, canStart, let choice {
-      // Read from the screen, and never started.
-      remember(
-        PanelWork(origin: origin, text: text, compares: store.settings.mac.compares, question: question(choice)))
+    if isOpen {
+      if let work, isLost(work) { remember(work) }
+      // Read from the screen or changed here, and not started. It comes before the older text, because the person can
+      // have taken something out of that one.
+      if isChanged, !isBlank, let origin, let choice {
+        remember(
+          PanelWork(origin: origin, text: text, compares: store.settings.mac.compares, question: question(choice)))
+      }
     }
     isOpen = false
     reading?.cancel()
     (reading, isReading) = (nil, false)
-    if let work, isLost(work) { remember(work) }
     work?.answers?.stop()
     silence()
     (notice, outcome, copied) = (nil, nil, nil)
@@ -247,26 +250,22 @@ final class PanelModel {
         question: question)
     }
     guard let work, isNew || work.answers?.isAnswered != true else { return compare() }
-    ask(work)
+    ask(work, isNew: isNew)
   }
 
   private func question(_ choice: ActionChoice) -> PanelWork.Question {
     .init(choice: choice, from: choice.takesLanguage ? from : nil, to: choice.takesLanguage ? target : nil)
   }
 
-  private func ask(_ work: PanelWork) {
-    let answers = work.begin(engine)
+  private func ask(_ work: PanelWork, isNew: Bool) {
+    let answers = work.begin(engine, keeps: !isNew)
     switch work.question.choice {
     case .check:
       let check = CheckRun(engine: engine)
       answers.check = check
       answers.main.see(engine, isCheck: true)
       check.start(on: work.text)
-      Task { [weak self] in
-        for await isWorking in Observations({ check.isWorking }) where !isWorking { break }
-        answers.main.keepSource()
-        if check.isComplete { self?.remember(work) }
-      }
+      follow(check, answers.main, of: work)
     case .action(let action):
       begin(answers.main, action, of: work)
       compare()
@@ -293,6 +292,25 @@ final class PanelModel {
         self?.retryStart(answer)
       default: break
       }
+    }
+  }
+
+  /// The same for a check, which has a run of its own.
+  private func follow(_ check: CheckRun, _ answer: PanelAnswer, of work: PanelWork) {
+    Task { [weak self, retryPause] in
+      while true {
+        for await isWorking in Observations({ check.isWorking }) where !isWorking { break }
+        guard case .engineStarting? = check.problem, !answer.isStopped else { break }
+        answer.waitForStart()
+        repeat {
+          try? await Task.sleep(for: retryPause)
+        } while answer.isStarting && self?.isShown(answer) == true && self?.isChanged == true
+        guard let self, answer.isStarting, isShown(answer), change(since: answer) == nil else { break }
+        check.start(on: work.text)
+      }
+      if answer.isStarting { answer.giveUpStart() }
+      answer.keepSource()
+      if check.isComplete { self?.remember(work) }
     }
   }
 
@@ -491,11 +509,19 @@ final class PanelModel {
     close()
     isOpen = true
     origin = old.origin
-    work = old
     text = old.text
     pickedId = old.question.choice.id
-    (from, to) = (old.question.from, old.question.to)
-    isTextOpen = false
+    (from, to) = (old.question.from, nil)
+    // The automatic language is no pick of the person: another text can come in the place of this one.
+    if old.question.to != target { to = old.question.to }
+    isTextOpen = old.isUnsent
+    if old.isUnsent {
+      // Only the person sends it. Until then the field has it, and the list again when the panel closes.
+      recent.removeAll { $0 === old }
+      work = nil
+      return
+    }
+    work = old
     if old.answers?.isAnswered != true { return start() }
     // Nobody asked it again while the panel was closed, and it still says that its answer comes by itself.
     for answer in shownAnswers where answer.isStarting { retryStart(answer) }

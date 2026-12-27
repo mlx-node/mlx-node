@@ -37,7 +37,9 @@ struct GeminiModel: TextModel {
         if let schema = prompt.schema {
           body["response_format"] = ["type": "text", "mime_type": "application/json", "schema": schema]
         }
-        return ModelRequest(path: "/v1beta/interactions", headers: headers, body: .object(body), limit: prompt.limit)
+        return ModelRequest(
+          path: "/v1beta/interactions", headers: headers, body: .object(body),
+          limit: prompt.limit(thinks: thinking != .level("minimal")))
       },
       problem: { status, headers, body in
         // Google puts the error of a streamed request in a list.

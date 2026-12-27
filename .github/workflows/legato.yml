@@ -53,6 +53,11 @@ jobs:
           DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
         run: swift test --package-path apps/legato/LegatoMacTests
 
+      - name: Test the parts of the keyboard
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+        run: swift test --package-path apps/legato/LegatoKeyboardTests
+
       - name: Build the iPhone app
         run: |
           xcodebuild build -quiet \

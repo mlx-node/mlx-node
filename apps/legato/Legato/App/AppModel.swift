@@ -93,21 +93,6 @@ final class AppModel {
 
   // MARK: Pages
 
-  func open(_ url: URL) {
-    guard url.scheme == "legato" else { return }
-    switch (url.host(), url.lastPathComponent) {
-    case ("settings", "model"): showModel()
-    case ("settings", _): (tab, settingsPath) = (.settings, [])
-    case ("setup", _): setupStep = setup.next(self) ?? .model
-    default: break
-    }
-  }
-
-  func showModel() {
-    setupStep = nil
-    (tab, settingsPath) = (.settings, [.model])
-  }
-
   func write(_ text: String = "") {
     let draft = drafts.add(text)
     (tab, writePath) = (.write, [draft.id])

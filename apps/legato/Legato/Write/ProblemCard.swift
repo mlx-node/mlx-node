@@ -40,11 +40,7 @@ struct ProblemCard: View {
   }
 
   private func act() {
-    if case .needsConsent(let provider) = problem { page = .consent(provider) } else if problem.isFixedInApp {
-      page = .model
-    } else {
-      again()
-    }
+    if let fix = problem.page { page = fix } else { again() }
   }
 }
 
@@ -53,7 +49,7 @@ extension WritingProblem {
   var adviceHere: String {
     switch self {
     case .notSetUp: "Connect your computer or add an API key. Spelling and your own words work without it."
-    case .needsConsent(let provider): "\(provider.name) gets the text that you check or rewrite, and nothing else."
+    case .needsConsent(let provider): "Read what \(provider.company) gets, and allow it."
     case .wrongKey: "Enter the key again."
     case .noCredit(let provider): "Add credit to your \(provider.company) account, or pick another model."
     case .modelNotFound, .regionNotSupported: "Pick another model."
@@ -61,11 +57,24 @@ extension WritingProblem {
     default: advice
     }
   }
+
+  /// The page where the person can fix it. The list of the sources shows a computer that forgot this device, and a key
+  /// that the company refused, as ready: their own pages have the button that helps.
+  fileprivate var page: ProblemPage? {
+    switch self {
+    case .needsConsent(let provider): .consent(provider)
+    case .notPaired: .model(.portato)
+    case .wrongKey(let provider), .modelNotFound(let provider, _): .model(provider)
+    default: isFixedInApp ? .model(nil) : nil
+    }
+  }
 }
 
 /// What fixes the problem of a ``ProblemCard``.
 enum ProblemPage: Hashable, Identifiable {
-  case model, consent(Provider)
+  /// The page of one source, or the list of all.
+  case model(Provider?)
+  case consent(Provider)
   var id: Self { self }
 }
 
@@ -75,7 +84,7 @@ extension View {
   func problemPages(_ page: Binding<ProblemPage?>, again: @escaping () -> Void) -> some View {
     sheet(item: page, onDismiss: again) { page in
       switch page {
-      case .model: ModelSheet()
+      case .model(let provider): ModelSheet(provider: provider)
       case .consent(let provider): ConsentPage(provider: provider)
       }
     }

@@ -120,6 +120,23 @@ struct PanelModelTests {
     #expect(model.target == "de")
   }
 
+  /// The person did not pick English, so another text goes its own way.
+  @Test func theAutomaticLanguageOfALastTextIsNoPick() async throws {
+    let model = model()
+    model.open(text("Der Wind auf dem oberen Deck ist heute sehr stark."))
+    await wait { model.copyable != nil }
+    let work = try #require(model.work)
+    model.show(work)
+    #expect(model.target == "en" && model.copyable != nil)
+    model.text = "Bring a warm coat for the upper deck."
+    #expect(model.target == "de")
+    model.show(work)
+    model.pickTo("ja")
+    model.show(work)
+    model.text = "Bring a warm coat for the upper deck."
+    #expect(model.target == "ja")
+  }
+
   @Test func swapPutsTheAnswerIntoThePlaceOfTheText() async {
     let model = model()
     model.open(text("Bring a warm coat for the upper deck."))
@@ -172,6 +189,26 @@ struct PanelModelTests {
     #expect(store.settings.mac.compares)
   }
 
+  /// It cost the person money, and only the first model failed.
+  @Test func aGoodComparedAnswerIsNotAskedForAgain() async {
+    store.settings.mac.comparesWith = [EnginePick(provider: .claude)]
+    store.settings.mac.compares = true
+    let engine = FakeEngine()
+    engine.answer = { $0 == nil ? .breaks("", .hostAway(name: "Studio Mac")) : .text("Good") }
+    let model = PanelModel(store: store, engine: engine, pictures: pictures, voice: PreviewVoice())
+    model.open(text("Bring a coat."))
+    await wait { model.recent.count == 1 && model.work?.problem != nil }
+    engine.asked = []
+    engine.answer = { _ in .text("Fine") }
+    model.show(model.recent[0])
+    await wait { model.copyable == "Fine" }
+    #expect(engine.asked == ["main: Bring a coat."])
+    #expect(model.work?.answers?.others.map(\.run.answer) == ["Good"])
+    // The start button asks all of them.
+    model.start(isNew: true)
+    await wait { model.work?.answers?.others.map(\.run.answer) == ["Fine"] }
+  }
+
   @Test func oneComputerGivesOneComparedAnswer() {
     store.settings.provider = .claude
     let computer = EnginePick(provider: .portato)
@@ -191,8 +228,44 @@ struct PanelModelTests {
     model.open(text("The wind is brisk today."))
     await wait { model.work?.answers?.main.isStarting == true }
     engine.problem = nil
-    await wait { model.copyable != nil }
+    await wait { model.copyable != nil && model.work?.answers?.main.isStarting == false }
+  }
+
+  @Test func aCheckAlsoComesByItselfWhenTheEngineIsReady() async {
+    engine.problem = .engineStarting(name: "this Mac")
+    let model = model()
+    model.open(.text(DeskText(text: "I have went home.", way: .copied), ActionChoice.checkId))
+    await wait { model.work?.answers?.main.isStarting == true }
+    engine.problem = nil
+    await wait { model.copyable == "I went home." && model.recent.count == 1 }
     #expect(model.work?.answers?.main.isStarting == false)
+  }
+
+  enum End: CaseIterable { case text, model, stop, close }
+
+  /// The same rules as for an answer.
+  @Test(arguments: End.allCases) func aCheckThatWaitsForTheEngineIsNotAskedAfter(_ end: End) async throws {
+    let engine = FakeEngine()
+    engine.answer = { _ in .breaks("", .engineStarting(name: "this Mac")) }
+    let model = PanelModel(store: store, engine: engine, pictures: pictures, voice: PreviewVoice())
+    model.retryPause = .milliseconds(20)
+    model.open(.text(DeskText(text: "Bring a coat.", way: .copied), ActionChoice.checkId))
+    let (answer, check) = (try #require(model.work?.answers?.main), try #require(model.work?.answers?.check))
+    await wait { answer.isStarting && engine.asked.count > 1 }
+    // Right after the end of a try, before the panel saw it.
+    for _ in 0..<1000 where check.isWorking { await Task.yield() }
+    switch end {
+    case .text: model.text = "Bring a hat."
+    case .model: engine.provider = .claude
+    case .stop: model.stop()
+    case .close: model.close()
+    }
+    // One can be on its way.
+    try await Task.sleep(for: .milliseconds(60))
+    engine.asked = []
+    try await Task.sleep(for: .milliseconds(80))
+    #expect(engine.asked.isEmpty)
+    #expect(answer.isStarting == (end == .text) && answer.isStopped == (end == .stop))
   }
 
   /// Its engine says only after the answer which model it loaded. A later model did not give this answer.
@@ -276,6 +349,24 @@ struct PanelModelTests {
     await wait { model.change(since: answer) == nil }
   }
 
+  /// The icon under one answer. Between two tries there is no run to stop.
+  @Test func stopOfOneAnswerEndsItsWaitAndNoOtherAnswer() async throws {
+    store.settings.mac.comparesWith = [EnginePick(provider: .claude)]
+    store.settings.mac.compares = true
+    let engine = FakeEngine()
+    engine.answer = { $0 == nil ? .breaks("", .engineStarting(name: "this Mac")) : .waits }
+    let model = PanelModel(store: store, engine: engine, pictures: pictures, voice: PreviewVoice())
+    model.retryPause = .milliseconds(20)
+    model.open(text("Bring a coat."))
+    let answer = try #require(model.work?.answers?.main)
+    await wait { answer.isStarting && !answer.run.isWorking }
+    answer.stop()
+    engine.asked = []
+    try await Task.sleep(for: .milliseconds(80))
+    #expect(engine.asked.isEmpty && model.change(since: answer) == .stopped)
+    #expect(model.work?.answers?.others.first?.run.isWorking == true)
+  }
+
   /// "Open Portato" takes a while, and then the answer comes by itself.
   @Test func onlyTheSameTextForTheSameModelComesByItself() async throws {
     let engine = FakeEngine()
@@ -323,9 +414,50 @@ struct PanelModelTests {
     model.close()
     model.open(.empty())
     #expect(model.text == "A half" && model.recent.map(\.text) == ["Gate 17"] && engine.asked.isEmpty)
+    // A look at it sends nothing, and it is in the list again when the panel closes without a start.
+    for _ in 0..<2 {
+      #expect(model.recent.map(\.isUnsent) == [true])
+      model.show(model.recent[0])
+      #expect(model.text == "Gate 17" && model.isTextOpen)
+      try await Task.sleep(for: .milliseconds(30))
+      model.close()
+    }
+    #expect(engine.asked.isEmpty)
     model.show(model.recent[0])
+    model.start()
     await wait { engine.asked == ["main: Gate 17"] && model.copyable != nil }
-    #expect(model.recent.count == 1)
+    #expect(model.recent.map(\.isUnsent) == [false])
+  }
+
+  /// The person changed the text of another app, and then selected something else.
+  @Test func aChangedTextThatWasNotStartedIsInTheLastTexts() async throws {
+    let engine = FakeEngine()
+    let model = PanelModel(store: store, engine: engine, pictures: pictures, voice: PreviewVoice())
+    model.open(.text(DeskText(text: "Bring a coat.", way: .selection, app: .preview, isEditable: true), "explain"))
+    await wait { model.recent.count == 1 }
+    model.text = "Bring a warm coat."
+    model.open(text("Close the door."))
+    await wait { model.recent.map(\.text) == ["Close the door.", "Bring a warm coat.", "Bring a coat."] }
+    engine.asked = []
+    model.show(model.recent[1])
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(model.text == "Bring a warm coat." && model.choice?.id == "explain" && engine.asked.isEmpty)
+    model.start()
+    await wait { model.copyable != nil }
+    // Its place in the app is still known.
+    #expect(engine.asked == ["main: Bring a warm coat."] && model.work?.origin.text == "Bring a coat.")
+  }
+
+  /// The person took something out of the text, and goes to the settings for a model.
+  @Test func aChangedTextComesBeforeTheOlderOneWithoutAnAnswer() async {
+    engine.problem = .notSetUp
+    let model = model()
+    model.open(text("Bring a coat. The code is 0000."))
+    await wait { model.work?.problem == .notSetUp }
+    model.text = "Bring a coat."
+    model.close()
+    model.open(.empty())
+    #expect(model.recent.map(\.text) == ["Bring a coat.", "Bring a coat. The code is 0000."])
   }
 
   @Test func closedPanelAsksNoMore() async throws {
@@ -637,7 +769,19 @@ private final class FakeEngine: WritingEngine {
   func test(key: String, for provider: Provider) async throws {}
   func warmUp() {}
   func dismiss(_ correction: Correction) {}
-  func check(_ text: String) -> AsyncThrowingStream<CheckResult, any Error> { AsyncThrowingStream { $0.finish() } }
+  func check(_ text: String) -> AsyncThrowingStream<CheckResult, any Error> {
+    asked.append("check: \(text)")
+    let answer = answer(nil)
+    return AsyncThrowingStream { sink in
+      switch answer {
+      case .text:
+        sink.yield(CheckResult(text: text, corrections: [], isComplete: true))
+        sink.finish()
+      case .breaks(_, let problem): sink.finish(throwing: problem)
+      case .waits: break
+      }
+    }
+  }
   func run(_ action: WritingAction, on text: String, not earlier: [String], with options: RunOptions)
     -> AsyncThrowingStream<String, any Error>
   {

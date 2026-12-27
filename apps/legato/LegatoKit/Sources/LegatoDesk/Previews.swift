@@ -20,12 +20,7 @@
     /// The next answer of ``read(isAsked:)``.
     public var answer: Result<DeskText, SelectionProblem>
     public var outcome: ReplaceOutcome
-    /// What ``replace(_:with:)`` got last.
-    public private(set) var replaced: String?
     public var excluded: Set<String> = []
-    private var onSelect: ((DeskText) -> Void)?
-    private var onEnd: (() -> Void)?
-    private var onDouble: ((DeskText) -> Void)?
 
     public init(
       _ answer: Result<DeskText, SelectionProblem> = .success(.preview), outcome: ReplaceOutcome = .replaced
@@ -36,22 +31,10 @@
 
     public func read(isAsked: Bool) async throws(SelectionProblem) -> DeskText { try answer.get() }
 
-    public func replace(_ old: DeskText, with text: String) async -> ReplaceOutcome {
-      replaced = text
-      return outcome
-    }
-
-    public func watch(onSelect: @escaping (DeskText) -> Void, onEnd: @escaping () -> Void) {
-      self.onSelect = onSelect
-      self.onEnd = onEnd
-    }
-    public func stopWatching() { (onSelect, onEnd) = (nil, nil) }
-    public func onDoubleCopy(_ action: ((DeskText) -> Void)?) { onDouble = action }
-
-    /// As if the person did it.
-    public func select(_ text: DeskText = .preview) { onSelect?(text) }
-    public func endSelection() { onEnd?() }
-    public func copyTwice(_ text: String) { onDouble?(DeskText(text: text, way: .copied, app: .preview)) }
+    public func replace(_ old: DeskText, with text: String) async -> ReplaceOutcome { outcome }
+    public func watch(onSelect: @escaping (DeskText) -> Void, onEnd: @escaping () -> Void) {}
+    public func stopWatching() {}
+    public func onDoubleCopy(_ action: ((DeskText) -> Void)?) {}
   }
 
   @MainActor @Observable
@@ -90,34 +73,25 @@
   public final class PreviewShortcutKeys: ShortcutKeys {
     /// Set it to see what a view does with it.
     public var problem: ShortcutProblem?
-    public private(set) var keys: [ShortcutName: KeyShortcut] = [:]
-    private var actions: [ShortcutName: () -> Void] = [:]
     public init(problem: ShortcutProblem? = nil) { self.problem = problem }
 
     public func set(
       _ keys: KeyShortcut?, for name: ShortcutName, action: @escaping () -> Void
     ) throws(ShortcutProblem) {
       if keys != nil, let problem { throw problem }
-      self.keys[name] = keys
-      actions[name] = keys == nil ? nil : action
     }
-
-    public func press(_ name: ShortcutName) { actions[name]?() }
   }
 
   @MainActor
   public final class PreviewPictureText: PictureText {
     public var answer: Result<String, PictureProblem>
-    /// Set it to see what a view does with it.
-    public var displayProblem: PictureProblem?
     public init(_ answer: Result<String, PictureProblem> = .success("Mind the step\nThe upper deck closes at 21:00")) {
       self.answer = answer
     }
 
     /// The real displays, each with a plain picture.
     public func displays() async throws(PictureProblem) -> [DisplayPicture] {
-      if let displayProblem { throw displayProblem }
-      return NSScreen.screens.compactMap { screen in
+      NSScreen.screens.compactMap { screen in
         let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
         guard let number, let image = Self.plain(screen.frame.size) else { return nil }
         return DisplayPicture(screenId: number.uint32Value, image: image)
@@ -185,30 +159,6 @@
       speaking = nil
       isWaiting = false
       word = nil
-    }
-  }
-
-  /// A quiet tone for each text, without a network.
-  @MainActor
-  public struct PreviewSpeech: SpeechSource {
-    public var problem: WritingProblem?
-    public init(problem: WritingProblem? = nil) { self.problem = problem }
-    public var samplesPerSecond: Double { 24_000 }
-
-    public func speech(of text: String, language: String?, voice: String) -> AsyncThrowingStream<Data, any Error> {
-      AsyncThrowingStream { sink in
-        if let problem { return sink.finish(throwing: problem) }
-        for second in 0..<2 {
-          var chunk = Data()
-          for place in 0..<24_000 {
-            let time = Double(second) + Double(place) / 24_000
-            let sample = Int16(1500 * sin(2 * .pi * 220 * time) * min(1, 2 - time))
-            withUnsafeBytes(of: sample.littleEndian) { chunk.append(contentsOf: $0) }
-          }
-          sink.yield(chunk)
-        }
-        sink.finish()
-      }
     }
   }
 #endif

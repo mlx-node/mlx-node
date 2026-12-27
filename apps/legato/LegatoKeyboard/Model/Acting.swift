@@ -74,9 +74,11 @@ extension KeyboardModel {
 
   /// Puts the answer into the text.
   func replace() {
-    guard let source, source.canBeReplaced, run.phase == .done else { return }
+    guard let source, source.canBeReplaced, run.phase == .done, !isReplacing else { return }
     let answer = run.answer
+    isReplacing = true
     Task {
+      defer { isReplacing = false }
       let failure = await change { (editor) async throws(DocumentError) in
         try await editor.replace(source.snapshot, with: answer)
       }
@@ -110,6 +112,7 @@ extension KeyboardModel {
     panel = .keys
     show(.letters)
     shift.reset()
+    forgetKeys()
     followText("")
   }
 
@@ -117,7 +120,8 @@ extension KeyboardModel {
     guard prompt != nil else { return }
     prompt = nil
     promptEditor = nil
-    (words, ownWord) = (WordSuggestions(), "")
+    words = WordSuggestions()
+    forgetKeys()
     shift.reset()
   }
 

@@ -161,8 +161,12 @@ struct PairPages: View {
           Image(systemName: "exclamationmark.triangle").font(.display(.largeTitle)).foregroundStyle(Theme.danger)
             .accessibilityHidden(true)
         } actions: {
-          Button("Try again", action: again).buttonStyle(.portato())
-          Button("Back", action: cancel).buttonStyle(.portato(.plain))
+          if problem.needsNewCode {
+            Button("Back", action: cancel).buttonStyle(.portato())
+          } else {
+            Button("Try again", action: again).buttonStyle(.portato())
+            Button("Back", action: cancel).buttonStyle(.portato(.plain))
+          }
         }
       }
     }
