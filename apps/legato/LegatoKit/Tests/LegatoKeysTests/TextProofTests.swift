@@ -76,4 +76,22 @@ struct TextProofTests {
     proof.hear(text("He goes"))
     #expect(proof.canStep)
   }
+
+  // MARK: The place of the cursor
+
+  /// What iOS shows after a step is not always as long as what the keyboard had.
+  @Test(arguments: [
+    ("See yuo", "See yuo"), ("See you ", "See you\u{A0}"), ("It is late. See yuo", "See yuo"),
+    ("See yuo", "It is late. See yuo"), ("Hello\nyuo", "Hello\n\nyuo"), ("Hello\nyuo", "yuo"), ("Hello\n", ""),
+    ("As I said to him in the car on the way yuo", "to him in the car on the way yuo"),
+  ]) func theSameLineIsTheSamePlace(_ old: String, _ new: String) {
+    #expect(text(new).isAtPlace(of: text(old)))
+  }
+
+  @Test(arguments: [
+    ("See yuo", "yuo"), ("yuo", "The label says yuo"), ("See yuo", "The label says yuo"), ("See you ", "Hello "),
+    ("See you ", ""), ("", "Hello"), ("See yuo", "See yuo now"),
+  ]) func anotherLineIsAnotherPlace(_ old: String, _ new: String) {
+    #expect(!text(new).isAtPlace(of: text(old)))
+  }
 }

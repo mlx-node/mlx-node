@@ -34,12 +34,17 @@ public struct DocumentSnapshot: Sendable, Hashable {
   public var hasSelection: Bool { !selection.isEmpty }
   public var visible: String { before + selection + after }
 
-  /// The cursor did not go to another field, as far as the text before it tells. An app can show more or less of the
-  /// same text, and a web page has spaces of its own.
+  /// The cursor did not go to another field, as far as its line tells. A web page has spaces and line breaks of its own.
+  /// An app can show more or less of the same text, but then the shorter one begins with a sentence or has ten words,
+  /// see ``SafariWindow``.
   public func isAtPlace(of old: DocumentSnapshot) -> Bool {
-    let texts = [before, old.before].map { String($0.suffix(40).map { $0.isWhitespace ? " " : $0 }) }
-      .sorted { $0.count < $1.count }
-    return texts[0].isEmpty ? texts[1].isEmpty : texts[1].hasSuffix(texts[0])
+    let lines = [before, old.before].map { text in
+      String(text.reversed().prefix { !$0.isNewline }.prefix(40).reversed().map { $0.isWhitespace ? " " : $0 })
+    }.sorted { $0.count < $1.count }
+    let (short, long) = (lines[0], lines[1])
+    guard short.count < long.count else { return short == long }
+    return !short.isEmpty && long.hasSuffix(short)
+      && (short.count >= 20 || Sentences.canBegin(after: long.dropLast(short.count) + " "))
   }
 
   /// Of a long selection iOS shows only the first and the last sentence, with two spaces between them. They can be

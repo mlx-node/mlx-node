@@ -41,6 +41,7 @@ struct CleanerTests {
     for answer in [
       "```bash\nls -la\n```\n\nThis lists all files.", "```\none\n```\n```\ntwo\n```",
       "```js\nlet a = 1\n```\nand more", "```sh\nls -la\n  ```\n\nThis lists all files.",
+      "```py\nx = 'a\n    ```json'\n```\n\nThis sets x.",
     ] { #expect(shown(answer).last == answer) }
     // One block around the whole answer, with another one in it.
     #expect(shown("```markdown\n# T\n```js\nx\n```\nmore\n```").last == "# T\n```js\nx\n```\nmore")

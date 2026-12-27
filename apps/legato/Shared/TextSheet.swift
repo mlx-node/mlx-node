@@ -27,6 +27,8 @@ struct TextSheet: View {
   /// The language that the person picked for this text. It wins, also when the text is in it already: "Portuguese
   /// (Portugal)" for a text from Brazil.
   @State private var to: String?
+  /// The text is in the first language. From the first pick on, because that one changes the settings.
+  @State private var isBack: Bool?
 
   enum Choice: Hashable {
     case check
@@ -134,7 +136,7 @@ struct TextSheet: View {
     if let action {
       // Words of the person can name the language themselves, and then a pick here would do nothing.
       if action.builtin == .translate, action.instruction.contains(WritingAction.languageMark) {
-        TranslateInto(store: store, text: text, to: $to)
+        TranslateInto(store: store, text: text, to: $to, isBack: $isBack)
       }
       if let problem = run.problem { SheetProblem(problem: problem, again: run.again) } else {
         AnswerCard(run: run, side: $side)
@@ -252,8 +254,7 @@ private struct TranslateInto: View {
   let store: SettingsStore
   let text: String
   @Binding var to: String?
-  /// From the first pick on, because that one changes the settings.
-  @State private var isBack: Bool?
+  @Binding var isBack: Bool?
 
   var body: some View {
     let target = to ?? Languages.target(for: text, settings: store.settings)

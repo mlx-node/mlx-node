@@ -58,13 +58,18 @@ struct AnswerCleaner {
   private static func isOneBlock(_ text: Substring) -> Bool {
     let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
     var open = 0
-    // Markdown allows spaces before a fence.
-    for (index, line) in lines.enumerated() where line.drop(while: { $0 == " " }).hasPrefix(fence) {
+    for (index, line) in lines.enumerated() where isFence(line) {
       let hasLanguage = line.contains { $0 != "`" && !$0.isWhitespace }
       open += index == 0 || hasLanguage ? 1 : -1
       if open == 0 { return lines[(index + 1)...].allSatisfy { $0.allSatisfy(\.isWhitespace) } }
     }
     return true
+  }
+
+  /// Markdown allows up to three spaces before it.
+  private static func isFence(_ line: Substring) -> Bool {
+    let bare = line.drop { $0 == " " }
+    return bare.hasPrefix(fence) && line.count - bare.count < 4
   }
 
   private enum Tag { case none, half, whole(String) }

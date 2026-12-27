@@ -23,16 +23,16 @@ struct PickTests {
     }
   }
 
-  /// The other field ends with the same word.
-  @Test func aPickInAFieldWithTheSameLastWordChangesNothing() async throws {
-    let desk = Desk("", "The label says yuo", app: .web)
+  @Test(arguments: ["The label says yuo", "yuo"])
+  func aPickInAFieldWithTheSameLastWordChangesNothing(_ other: String) async throws {
+    let desk = Desk("", other, app: .web)
     desk.type("see it and yuo")
     let word = try await desk.word("you")
     desk.pause()
     desk.page.tap(1)
     desk.model.pick(word)
     await desk.rest()
-    #expect(desk.page.texts == ["See it and yuo|", "The label says yuo|"])
+    #expect(desk.page.texts == ["See it and yuo|", other + "|"])
   }
 
   /// An empty field tells nothing, so the letters that both words have must come, too.
