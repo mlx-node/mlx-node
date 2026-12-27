@@ -1,5 +1,5 @@
 // Adapted from Voxt internal/dict/alias.go and internal/asr/prompt.go (Apache-2.0, see ../../NOTICE).
-import { fields, isCjk, isDigit, isLetter, isSpace } from './characters.js';
+import { fields, isCjk, isSpace, isWordCharacter } from './characters.js';
 import type { DictationTerm } from './compose.js';
 
 /** The most characters a speech server takes as its prompt. */
@@ -16,8 +16,8 @@ interface Pattern {
 // The first step makes ẞ and ß one letter.
 const foldCase = (ch: string) => ch.toLowerCase().toUpperCase().toLowerCase();
 
-/** A letter or digit of a script that separates its words with spaces. */
-const joinsWord = (ch: string | undefined) => !!ch && (isLetter(ch) || isDigit(ch)) && !isCjk(ch);
+/** A letter, vowel sign or digit of a script that separates its words with spaces. */
+const joinsWord = (ch: string | undefined) => !!ch && isWordCharacter(ch) && !isCjk(ch);
 
 /**
  * Write each term for its aliases, which are what speech recognition hears for it. Aliases match whole words in

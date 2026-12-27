@@ -1,14 +1,12 @@
 // Every pattern here tests one code point; text is scanned by hand.
 const LETTER = /\p{L}/u;
 const WORD_CHARACTER = /[\p{L}\p{N}\p{M}]/u;
-const DIGIT = /\p{Nd}/u;
 const MARK = /[\p{P}\p{S}]/u;
 const CJK = /[\p{Script=Han}\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 const UNSPACED = /[\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}\u3000-\u303f\uff00-\uffef]/u;
 
 export const isLetter = (ch: string) => LETTER.test(ch);
 export const isWordCharacter = (ch: string) => WORD_CHARACTER.test(ch);
-export const isDigit = (ch: string) => DIGIT.test(ch);
 /** Punctuation or a symbol. */
 export const isMark = (ch: string) => MARK.test(ch);
 export const isSpace = (ch: string) => ch.trim() === '';

@@ -501,6 +501,7 @@ describe('vocabulary', () => {
       { term: 'Pixcall', aliases: ['pixcall', ''] },
       { term: 'ActNow', aliases: ['Or Link'] },
       { term: 'New Vox', aliases: ['nv'] },
+      { term: 'Ram', aliases: ['राम'] },
       { term: ' ', aliases: ['the'] },
     ];
     for (const [heard, written] of [
@@ -509,6 +510,8 @@ describe('vocabulary', () => {
       ['Vox New和Vox都是', 'VoxtNew和VoxtNew都是'],
       ['Voxel and Door Link stay, Or Linked too', 'Voxel and Door Link stay, Or Linked too'],
       ['奥拉林克和奥拉的版本', 'Auralink和Auralink的版本'],
+      // A vowel sign goes on with the word.
+      ['राम ने रामायण पढ़ी।', 'Ram ने रामायण पढ़ी।'],
       // A term that is right already stays, also when it holds an alias.
       ['a New Vox, pixcall and voxtnew', 'a New Vox, pixcall and voxtnew'],
     ]) {
