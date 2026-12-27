@@ -158,15 +158,11 @@ function panelOf(node: HTMLElement | null): HTMLElement | null {
   return node?.closest<HTMLElement>('[role="dialog"]') ?? null;
 }
 
-/** The user writes in a text box outside the panel, such as the draft. */
-function writesOutside(panel: HTMLElement | null): boolean {
-  const at = document.activeElement;
-  return at?.matches('input, textarea, [contenteditable="true"]') === true && panel?.contains(at) !== true;
-}
-
 /** A step can come in by itself while the user writes in the draft: the next letters must stay there. */
 function focusOn(node: HTMLElement | null): void {
-  if (!writesOutside(panelOf(node))) node?.focus({ preventScroll: true });
+  const at = document.activeElement;
+  if (at?.matches('input, textarea, [contenteditable="true"]') && !panelOf(node)?.contains(at)) return;
+  node?.focus({ preventScroll: true });
 }
 
 /** The second click of a double click lands on the step that came in, and must not press a button there. */
@@ -839,8 +835,11 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
 
   const recording = stage === 'recording';
   const escape = (event: KeyboardEvent): boolean => {
-    // A held key, a word of an input method, or a key for the box the user writes in.
-    if (event.repeat || event.isComposing || event.keyCode === 229 || writesOutside(panelOf(head.current))) return true;
+    // A held key, or a word of an input method.
+    if (event.repeat || event.isComposing || event.keyCode === 229) return true;
+    // What has the focus outside the panel may use the key itself: the draft, a question of the agent.
+    const at = document.activeElement;
+    if (at !== null && at !== document.body && panelOf(head.current)?.contains(at) !== true) return true;
     if (settings) {
       setSettings(false);
       return true;
