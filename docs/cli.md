@@ -63,7 +63,8 @@ mlx dictate -m qwen3-0.6b --mic ~/.mlx-node/models/qwen3-asr
 - When the text model fails altogether, `--wav` and `--mic` still print the
   recognized words to stdout, with the reason on stderr and exit code 1. Text
   input prints nothing to stdout and exits with code 1. Empty input and a
-  recording without speech are errors.
+  WAV file without speech are errors. `--mic` has no such check, and a speech
+  model can invent a few words for silence.
 
 ## `mlx tts`
 

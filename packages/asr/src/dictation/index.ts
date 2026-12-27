@@ -1,7 +1,7 @@
 // Adapted from Voxt internal/session (Apache-2.0, see ../../NOTICE).
-import { byteLength } from './characters.js';
+import { byteLength, onlyFillers } from './characters.js';
 import { composeDictation, type DictationInput, type DictationMessage } from './compose.js';
-import { countWords, joinDictation, splitDictation, type Piece } from './pieces.js';
+import { joinDictation, splitDictation, type Piece } from './pieces.js';
 import { cleanReply, readAnswer } from './reply.js';
 import { judgeUntranslated, untranslated } from './translation.js';
 
@@ -29,9 +29,6 @@ export interface DictationResult {
 }
 
 type InputOf<Task> = Extract<DictationInput, { task: Task }>;
-
-/** An answer without words may drop up to this many: fillers such as "um, you know". */
-const MAX_FILLER_WORDS = 3;
 
 const MIN_ANSWER_TOKENS = 4096;
 /** A new text is as long as the user asks for. */
@@ -63,8 +60,8 @@ async function cleanUp(input: InputOf<'transcribe'>, complete: DictationCompleti
     try {
       const reply = await complete(messages, answerLimit(MIN_ANSWER_TOKENS, text));
       const answer = cleanReply(reply, { source: text, dictation });
-      // Only empty tags say that nothing is left; an empty reply is a model that failed.
-      if (answer || (reply.includes('<output>') && countWords(text, true) <= MAX_FILLER_WORDS)) {
+      // Empty tags say that nothing is left; an empty reply is a model that failed.
+      if (answer || (reply.includes('<output>') && onlyFillers(text))) {
         cleaned.push({ text: answer, after });
         answered = true;
         continue;

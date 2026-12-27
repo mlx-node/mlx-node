@@ -177,8 +177,9 @@ export async function handleDictationTranscribe(ctx: MainApiContext, req: ApiReq
       type: encoded.headers.get('content-type')!,
       bytes: Buffer.from(await encoded.arrayBuffer()),
     });
+    // Not 422, which tells the page that the same clip cannot do better: another speech model can.
     if (result.finish_reason === 'length') {
-      throw ApiError.unprocessable('The recording was cut short. Try a shorter clip.');
+      throw ApiError.payloadTooLarge('The speech model stopped before the end. Try another one or a shorter clip.');
     }
     const text = typeof result.text === 'string' ? replaceAliases(result.text, terms).trim() : '';
     if (!text) throw noSpeech();

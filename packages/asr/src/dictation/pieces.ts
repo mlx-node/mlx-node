@@ -1,5 +1,5 @@
 // Adapted from Voxt internal/compose/pieces.go (Apache-2.0, see ../../NOTICE).
-import { isCjk, isMark, isSpace, isUnspaced, isWordCharacter, share } from './characters.js';
+import { isCjk, isSpace, isUnspaced, isWordCharacter, share } from './characters.js';
 
 export interface Piece {
   text: string;
@@ -52,15 +52,15 @@ function units(text: string, level: number): Piece[] {
 }
 
 /**
- * One character of a script written without spaces, or one run of letters and digits ("don't" is one).
- * Sizes count full-width punctuation too; `spoken` leaves it out.
+ * One character of a script written without spaces, full-width punctuation too, or one run of letters and digits
+ * ("don't" is one).
  */
-export function countWords(text: string, spoken = false): number {
+function countWords(text: string): number {
   let words = 0;
   let inWord = false;
   for (const ch of text) {
     if (isUnspaced(ch)) {
-      if (!spoken || !isMark(ch)) words++;
+      words++;
       inWord = false;
     } else if (isWordCharacter(ch)) {
       if (!inWord) words++;

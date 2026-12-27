@@ -246,9 +246,15 @@ describe('dictation clean-up', () => {
       expect(await run(said, reply)).toMatchObject({ text: said, warnings: [{ code: 'kept-original' }] });
     expect(await run('um, you know', '<output></output>')).toEqual({ text: '', warnings: [] });
     expect(await run('yes please', '')).toMatchObject({ text: 'yes please', warnings: [{ code: 'kept-original' }] });
-    // Three characters and two full-width commas are three words.
-    expect(await run('嗯，啊，哦', '<output></output>')).toEqual({ text: '', warnings: [] });
-    expect((await run('call 555 123 4567', '<output></output>')).text).toBe('call 555 123 4567');
+    for (const fillers of ['Um, uh... umm', '嗯，那个，啊', 'えーと、あの']) {
+      expect(await run(fillers, '<output></output>')).toEqual({ text: '', warnings: [] });
+    }
+    const [short, chinese] = ['Do not ship.', '明天见。'];
+    const both = replies('<output></output>', '<output>' + chinese + '</output>');
+    expect(await runDictation({ task: 'transcribe', text: short + ' ' + chinese }, both)).toMatchObject({
+      text: short + ' ' + chinese,
+      warnings: [{ code: 'kept-original' }],
+    });
   });
 
   it('does not swallow cancellation or send silence for cleanup', async () => {
@@ -317,6 +323,9 @@ describe('translation', () => {
     expect(await echoed('The meeting is at three.', 'en')).toEqual([]);
     expect(await echoed('Meet 李雷 at the station.', 'en')).toEqual([]);
     await expect(echoed('Hello', 'zh')).rejects.toThrow('did not translate');
+    // Japanese, though most of it is kanji; Chinese with one kana may be right.
+    expect(await echoed('東京駅に集合。', 'zh')).toEqual(['maybe-not-translated']);
+    expect(await echoed('打开 Chrome 设置', 'zh')).toEqual([]);
     // Names of more words, and a command.
     expect(await echoed('Visual Studio Code', 'zh')).toEqual(['maybe-not-translated']);
     expect(await echoed('npm install', 'ja')).toEqual(['maybe-not-translated']);

@@ -96,6 +96,11 @@ function hasOtherScript(text: string, has: (ch: string) => boolean): boolean {
   return false;
 }
 
+/** A letter that is neither Latin nor of the target's script. */
+function hasThirdScript(text: string, has: (ch: string) => boolean): boolean {
+  return hasOtherScript(text, (ch) => has(ch) || LATIN.test(ch));
+}
+
 /** Whether a translation looks like it was not made, and is worth asking again with the strict rules. */
 export function untranslated(source: string, result: string, target: string): boolean {
   const from = fold(source);
@@ -105,6 +110,8 @@ export function untranslated(source: string, result: string, target: string): bo
   if (!has) return from === to;
   const before = share(source, has);
   const after = share(result, has);
+  // Mostly kanji, but kana shows that it is Japanese.
+  if (from === to && hasThirdScript(source, has)) return true;
   if (!latin && before.part >= 0.5) return false;
   const foreign = latin || hasOtherScript(source, has);
   if (from === to) return foreign;
@@ -160,8 +167,8 @@ export function judgeUntranslated(source: string, result: string, target: string
   if (!tokens.length || isLoneName(source, tokens)) return 'fine';
   if (!untranslated(withoutLinks(source), withoutLinks(result), target)) return 'fine';
   const { latin, has } = targetScript(target);
-  // A Latin text with a few foreign words may already be in a Latin target.
-  if (has && hasOtherScript(source, has) && !(latin && share(source, has).part >= 0.5)) {
+  // A text with a few foreign words may already be in the target language.
+  if (has && hasOtherScript(source, has) && share(source, has).part < 0.5) {
     // "Visual Studio Code" and "npm install" may be right as they are.
     if (!latin && tokens.length <= MAX_NAME_WORDS && tokens.every((token) => LATIN.test(token) && !isCommon(token))) {
       return 'doubtful';

@@ -51,16 +51,19 @@ export function viewDraft(area: HTMLTextAreaElement, value: string): DraftView {
   return { value, start, end };
 }
 
-/** Where the words of `view` that `scope` replaces are in `value` now, or null when they changed. */
+/** Where the words of `view` that `scope` replaces are in `value` now, or null when they changed or are in doubt. */
 function findRange(scope: Scope, view: DraftView, value: string): { start: number; end: number } | null {
   if (scope === 'draft') return value === view.value ? { start: 0, end: value.length } : null;
   const source = view.value.slice(view.start, view.end);
   if (source === '') return null;
-  if (value.startsWith(view.value.slice(0, view.end))) return { start: view.start, end: view.end };
   const rest = view.value.slice(view.start);
-  return value.endsWith(rest)
-    ? { start: value.length - rest.length, end: value.length - rest.length + source.length }
-    : null;
+  // The text before and in the selection is the same, or the text in and after it.
+  const starts: number[] = [];
+  if (value.startsWith(view.value.slice(0, view.end))) starts.push(view.start);
+  if (value.endsWith(rest)) starts.push(value.length - rest.length);
+  const [start] = starts;
+  if (start === undefined || starts.some((other) => other !== start)) return null;
+  return { start, end: start + source.length };
 }
 
 /** Where `text` goes: over the words it was made from, else at the caret of `now`. */

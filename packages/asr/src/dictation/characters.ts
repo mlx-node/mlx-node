@@ -23,6 +23,23 @@ export function fold(text: string): string {
   return out;
 }
 
+/** What a speaker says while thinking, folded; a longer one stands before its own start. */
+const FILLERS = [
+  'youknow imean sortof kindof like well so erm er uhm uh umm um hmm hm mhm mm ähm äh eh euh ah oh este',
+  'эм э ну 那个 那個 这个 這個 就是 嗯 呃 额 啊 哦 唔 えーと えっと えー あのー あの その うーん 음 어 그',
+].flatMap((words) => words.split(' '));
+
+/** Whether nothing with a meaning is said. */
+export function onlyFillers(text: string): boolean {
+  let rest = fold(text);
+  while (rest) {
+    const filler = FILLERS.find((word) => rest.startsWith(word));
+    if (filler === undefined) return false;
+    rest = rest.slice(filler.length);
+  }
+  return true;
+}
+
 /** The words of a text, split at any white space. */
 export function fields(text: string): string[] {
   const words: string[] = [];
