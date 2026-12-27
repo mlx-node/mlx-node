@@ -3295,10 +3295,12 @@ export class ChatService {
       compacted,
     );
     const { parts } = answer;
-    if (parts === null || (live !== null && !this.hosts[mode].startsAnew())) return answer;
+    // Also when the read of the running agent failed: that agent still has the old threshold.
+    const loaded = live !== null || this.hosts[mode].isLoaded(id);
+    if (parts === null || (loaded && !this.hosts[mode].startsAnew())) return answer;
     const next = await this.nextThreshold(mode, conversation.info.modelId);
     if (next === null || next === parts.autoCompactPercent) return answer;
-    return { ...answer, parts: { ...parts, [live === null ? 'autoCompactPercent' : 'nextCompactPercent']: next } };
+    return { ...answer, parts: { ...parts, [loaded ? 'nextCompactPercent' : 'autoCompactPercent']: next } };
   }
 
   /**

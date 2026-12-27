@@ -1627,6 +1627,11 @@ export class AgentHost {
     return this.sessions.get(sessionId)?.hot === true;
   }
 
+  /** As {@link isHot}, but false from the moment the process begins to stop. */
+  isLoaded(sessionId: string): boolean {
+    return this.running !== null && this.isHot(sessionId);
+  }
+
   /** Work: child session ids of currently running subagents/workflow agents spawned under `sessionId`. */
   activeChildSessionIds(sessionId: string): string[] {
     const session = this.sessions.get(sessionId);

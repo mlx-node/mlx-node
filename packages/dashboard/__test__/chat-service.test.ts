@@ -26,6 +26,7 @@ import { describe, expect, it, onTestFinished, vi } from 'vite-plus/test';
 
 import { AgentSessionsReader } from '../src/agent-sessions/reader.js';
 import { ApiError } from '../src/api/errors.js';
+import { AgentHost } from '../src/chat/agent/agent-host.js';
 import { CLAUDE_CODE_OFF_ENV } from '../src/chat/agent/env.js';
 import { readPdfCommand, readPdfScript } from '../src/chat/agent/pdf-tool.js';
 import { WEB_SEARCH_DENIED_NOTE } from '../src/chat/agent/permissions.js';
@@ -3741,6 +3742,7 @@ describe('Chat service — Claude Code in Work', () => {
 });
 
 describe('Chat service — the answer length', () => {
+  const WAIT = { timeout: 5_000, interval: 10 };
   const work = (scenario: Json): void => {
     scripted(scenario);
     scenario.work = { session: { agentName: 'grok-build-plan' } };
@@ -3820,7 +3822,8 @@ describe('Chat service — the answer length', () => {
         );
         expect(file(fake)).toMatchObject(both);
         const limited = Math.floor((limit * 100) / window);
-        expect(await percent()).toEqual([limited, undefined]);
+        // The record of the answer may still be on its way to the disk.
+        await vi.waitFor(async () => expect(await percent()).toEqual([limited, undefined]), WAIT);
         await svc.prompt(chat.id, 'again');
         await idle(chat.id);
         await svc.prompt(coding.id, 'again');
@@ -3836,10 +3839,7 @@ describe('Chat service — the answer length', () => {
         expect(file(fake)).toEqual(expect.objectContaining({ autoCompactTokens: { 'another model': limit } }));
         expect(await percent()).toEqual([limited, 85]);
         await idle(chat.id);
-        await vi.waitFor(async () => expect(await percent()).toEqual([85, undefined]), {
-          timeout: 5_000,
-          interval: 10,
-        });
+        await vi.waitFor(async () => expect(await percent()).toEqual([85, undefined]), WAIT);
       },
       {
         endpointModels: [{ ...endpointModel('qwen3.5-4b', '/models/qwen3.5-4b'), base: 'Qwen3.5' }],
@@ -3855,6 +3855,57 @@ describe('Chat service — the answer length', () => {
           scenario.prompts = [
             { match: 'long', steps: [{ sleepMs: 500 }, ...steps] },
             { match: '', steps },
+          ];
+        },
+      },
+    );
+  }, 30_000);
+
+  // Mutation: the state of the agent taken from its answer alone → with no answer the next start's limit shows as the
+  // limit of the agent that runs.
+  it('an auto-compact limit saved while a command runs: the old one stays, also when the agent gives no answer', async () => {
+    await withWork(
+      'chat-basic',
+      async (fake, project) => {
+        const svc = fake.service;
+        const { id } = (await svc.create({ mode: 'work', text: 'serve', cwd: project })).conversation;
+        await vi.waitFor(async () => {
+          const state = await svc.state();
+          expect([state.modes.work.tasks, state.active.some((a) => a.busy)]).toEqual([1, false]);
+        }, WAIT);
+        const percent = async (): Promise<unknown[]> => {
+          const { parts } = await svc.context(id);
+          return [parts?.autoCompactPercent, parts?.nextCompactPercent];
+        };
+        expect(await percent()).toEqual([85, undefined]);
+        await svc.setWorkSettings({ autoCompactTokens: { base: 'qwen3.5-4b', tokens: 16_384 } });
+        await vi.waitFor(async () => expect(await percent()).toEqual([85, 50]), WAIT);
+        const unread = vi.spyOn(AgentHost.prototype, 'contextInfo').mockResolvedValue(null);
+        try {
+          // Read from the record: it may still be on its way to the disk.
+          await vi.waitFor(async () => expect(await percent()).toEqual([85, 50]), WAIT);
+        } finally {
+          unread.mockRestore();
+        }
+      },
+      {
+        mutate: (scenario) => {
+          work(scenario);
+          scenario.prompts = [
+            {
+              match: '',
+              steps: [
+                { background: { wake: false } },
+                { text: 'It runs.' },
+                { turnCompleted: { inputTokens: 400, outputTokens: 30 } },
+                {
+                  end: {
+                    stopReason: 'end_turn',
+                    meta: { promptId: true, totalTokens: 430, inputTokens: 400, outputTokens: 30 },
+                  },
+                },
+              ],
+            },
           ];
         },
       },
