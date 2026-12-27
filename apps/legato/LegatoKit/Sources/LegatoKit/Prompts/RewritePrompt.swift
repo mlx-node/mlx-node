@@ -240,10 +240,10 @@ enum RewritePrompt {
 
   private static let taskMark = "The task: "
 
-  /// How the task of a request begins, up to the name of a language.
-  static func opening(of action: WritingAction) -> String {
-    let language = action.instruction.range(of: WritingAction.languageMark)?.lowerBound
-    return taskMark + action.instruction[..<(language ?? action.instruction.endIndex)].prefix(40)
+  /// How the task of a request begins. The text of the person comes before it.
+  static func task(in user: String) -> String {
+    let start = user.range(of: "\n\n" + taskMark, options: .backwards)?.lowerBound
+    return start.map { String(user[$0...].dropFirst(2).prefix(60)) } ?? taskMark
   }
 
   private static let piece = """
@@ -287,7 +287,7 @@ enum RewritePrompt {
     if action.isForReading || action.result == .note {
       let reader = reader(settings, device)
       let explain = Languages.englishName(reader)
-      let marks = marks(reader)
+      let marks = marks(target ?? reader)
       return switch action.builtin {
       case .define:
         """

@@ -202,15 +202,24 @@ struct LiveEngineTests {
       .standard(builtin), on: "Hello there", not: [], settings: WritingSettings(), model: broken
     ).all()
     #expect(failed.problem == .badAnswer && failed.values.last == "" && broken.prompts.count == 2)
+    // The cleaner holds the line after a fence back until the end.
+    let fenced = FakeModel { ["```" + RewritePrompt.task(in: $0.user)] }
+    let hidden = await Rewriter.run(
+      .standard(builtin), on: "Hello there", not: [], settings: WritingSettings(), model: fenced
+    ).all()
+    #expect(hidden.problem == .badAnswer && !hidden.values.contains { $0.contains("The task:") })
   }
 
-  /// A person can rewrite a text about Legato itself.
-  @Test func aTextWithTheWordsOfTheQuestionIsFine() async {
-    let action = WritingAction.standard(.friendly)
-    let text = "Look: \(RewritePrompt.opening(of: action))"
-    let model = FakeModel { _ in [text] }
-    let run = await Rewriter.run(action, on: text, not: [], settings: WritingSettings(), model: model).all()
-    #expect(run.values.last == text && run.problem == nil)
+  /// The task of the person's own text names another language than the one of the request.
+  @Test func aTranslationAboutATaskIsAnAnswer() async {
+    var settings = WritingSettings()
+    settings.translateTo = "en"
+    let answer = "The task: Translate the text into German."
+    let model = FakeModel { _ in [answer] }
+    let run = await Rewriter.run(
+      .standard(.translate), on: "La tâche : traduisez le texte en allemand.", not: [], settings: settings, model: model
+    ).all()
+    #expect(run.values.last == answer && run.problem == nil)
   }
 
   /// At 0 the second answer would be the first one again.
@@ -323,6 +332,12 @@ struct LiveEngineTests {
     #expect(user(.explain, "See you at nine.", settings: settings).contains(marks))
     #expect(!user(.translate, "See you at nine.", RunOptions(to: "de")).contains("Between words write"))
     #expect(!user(.friendly, "明天九点见。").contains("Between words write"))
+    // As a note, a translation still has the marks of its own language.
+    var note = WritingAction.standard(.translate)
+    note.result = .note
+    let request = RewritePrompt.user(
+      note, text: "Bis morgen um neun.", earlier: [], settings: settings, options: RunOptions(to: "en"), device: ["en"])
+    #expect(!request.contains("Between words write"))
   }
 
   /// The frames of the other actions say that the person wrote the text and is about to send it.

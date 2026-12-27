@@ -15,7 +15,9 @@ enum Rewriter {
       // person wants another one.
       temperature: earlier.isEmpty ? action.isForReading ? 0 : 0.3 : nil)
     let cleaner = AnswerCleaner(source: text, keepsQuotes: action.builtin == nil)
-    let question = RewritePrompt.opening(of: action)
+    // Seen on a phone: the model said its whole question again, and "Replace" put it into the message.
+    let asked = RewritePrompt.task(in: prompt.user)
+    let isQuestion = { @Sendable (answer: String) in answer.contains(asked) && !text.contains(asked) }
     return AsyncThrowingStream { sink in
       let task = Task {
         do {
@@ -27,12 +29,7 @@ enum Rewriter {
             for try await piece in model.answer(prompt) {
               raw += piece
               let next = cleaner.clean(raw, isOver: false)
-              // Seen on a phone: the model said its whole question again, and "Replace" put it into the message.
-              if next.contains(question), !text.contains(question) {
-                (raw, clean) = ("", "")
-                sink.yield("")
-                break
-              }
+              if isQuestion(next) { break }
               if next != clean {
                 clean = next
                 sink.yield(clean)
@@ -40,8 +37,13 @@ enum Rewriter {
             }
             try Task.checkCancellation()
             let last = cleaner.clean(raw, isOver: true)
-            if last != clean, !last.isEmpty { sink.yield(last) }
-            clean = last
+            if isQuestion(last) {
+              clean = ""
+              sink.yield("")
+            } else {
+              if last != clean, !last.isEmpty { sink.yield(last) }
+              clean = last
+            }
             // At 0 the same question can get the same nothing.
             if prompt.temperature == 0 { prompt.temperature = 0.3 }
           }
