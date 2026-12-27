@@ -249,7 +249,7 @@ function isOuterAppOrMainExecutable(segments: readonly string[], appName: string
  *   `disable-library-validation` so the 1Password helper can load the 1Password app's library);
  * - the responsible outer `<appName>.app` bundle and its main executable `<appName>.app/Contents/MacOS/<appName>`
  *   (and nothing nested inside `Contents/Frameworks/` or another `.app/Contents/`) get `app`
- *   (`build/entitlements.app.mac.plist`, which adds Apple Events and Contacts privacy entitlements);
+ *   (`build/entitlements.app.mac.plist`, which adds the microphone, Apple Events and Contacts);
  * - every other helper, framework, binary, and native `.node` addon gets minimal `main`
  *   (`build/entitlements.mac.plist`, `allow-jit` only).
  *

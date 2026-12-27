@@ -578,6 +578,22 @@ follows the app's rules (CSS modules, tokens, springs from `arc-x/motion/motion.
 | `notification-preferences.module.css` | `notification-preferences.module.css` | Row and tick rules only; tokens and `var()` durations. |
 | `notification-preferences-data.ts` | none | Not taken. |
 
+`components/arc-x/recording-bar/` is adapted from the Arc Pro component `dictation-button`. Like `update-card` it is Arc
+Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows the app's rules (CSS
+modules, tokens, reduced motion through `arc-x/motion/use-static-motion.ts`, `lucide-react` icons).
+
+| | |
+|---|---|
+| Source | Arc Pro component `dictation-button` (https://uiarc.dev/components/dictation-button): `dictation-button.tsx`, `use-dictation.ts`, `dictation-button-recognizer.ts`, `dictation-button-web-speech.ts`, `dictation-button-marks.tsx`, `dictation-button.module.css` |
+| Taken | 2026-12-27 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `dictation-button.tsx` | `recording-bar.tsx` | Kept: the recording face with cancel, wave, clock and the round confirm button; the wave of 3 px bars that eases each bar in one frame loop without React renders, and its outline for reduced motion. Changed: the bar is as wide as its place, the level comes from the caller, faster rise and fall, no frame is asked for while the page is hidden, the clock is the app's. Added: levels as a function of time for a drawn wave, the warning tone of the last seconds. Gone: the pill that grows out of the microphone, the retry face, the composer around it and the autoplay. |
+| `dictation-button.module.css` | `recording-bar.module.css` | Bar, wave and clock rules only; tokens and `var()` durations. |
+| `use-dictation.ts`, `dictation-button-recognizer.ts`, `dictation-button-web-speech.ts`, `dictation-button-marks.tsx` | none | Not taken. |
+
 ## Generated views
 
 `components/arc-x/gen-ui/` (the parts of a generated view, docs/intelligent-ui-components.md) adds no Arc source of its

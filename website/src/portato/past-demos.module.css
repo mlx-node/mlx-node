@@ -1968,3 +1968,156 @@
     transition: none;
   }
 }
+
+/* A short thread fills from the top, as in the app, so a new part moves none of the others. */
+:is(.sales, .start, .nano) .shortThread {
+  justify-content: flex-start;
+}
+
+/* A picture under the row that read it. */
+.sales {
+  --h: 314px;
+  --min-w: 460px;
+
+  flex-direction: column;
+}
+
+/* As the thread sets its pictures under a row (components/chat-thread.tsx). */
+.salesPicture {
+  padding: 2px 10px 0 32px;
+}
+
+.chart {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--surface);
+  font-size: 11px;
+}
+
+.chart text {
+  fill: var(--text-secondary);
+}
+
+.chart path {
+  fill: var(--border-strong);
+}
+
+.chart line {
+  stroke: var(--border);
+}
+
+.chart [data-best] path {
+  fill: var(--accent);
+}
+
+.chart [data-best] text {
+  fill: var(--foreground);
+  font-weight: 500;
+}
+
+/* A computer beside an iPhone: each with a new conversation. */
+.start {
+  --h: 256px;
+  --min-w: 500px;
+
+  gap: var(--space-4);
+  overflow: visible;
+}
+
+.start .startDesk {
+  display: flex;
+  flex-direction: column;
+}
+
+.start .startPhone {
+  width: 184px;
+  padding: 26px 8px 14px;
+}
+
+.startHero {
+  display: grid;
+  flex: 1 1 auto;
+  align-content: center;
+  justify-items: center;
+  gap: 2px;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  text-align: center;
+  text-wrap: balance;
+}
+
+.startHero b {
+  color: var(--foreground);
+  font-size: var(--text-md);
+  font-weight: 500;
+}
+
+.phoneBox {
+  display: grid;
+  flex: none;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 20px;
+  background: var(--surface);
+  color: var(--text-muted);
+}
+
+.phoneBox > span {
+  padding-inline: var(--space-1);
+}
+
+.phonePill {
+  display: flex;
+  box-sizing: border-box;
+  height: 28px;
+  align-items: center;
+  justify-self: start;
+  padding-inline: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+}
+
+.sameModel {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+
+.modelBox .sameModel {
+  height: var(--control-height-sm);
+}
+
+/* The color of the model's charts means nothing here, and would stand as a second dot. */
+.sameModel [data-model] > [data-pattern] {
+  display: none;
+}
+
+/* Its place is held from the start, so no word moves when the dot comes. */
+.modelDot {
+  display: inline-flex;
+  width: 6px;
+  flex: none;
+}
+
+/* The model menu over the message box. */
+.nano {
+  --h: 282px;
+  --min-w: 460px;
+
+  flex-direction: column;
+}
+
+.nano .modelMenu {
+  position: absolute;
+  bottom: 57px;
+  left: 21px;
+  transform-origin: 0 100%;
+}
+
+.modelMenu [data-over] {
+  background: var(--surface-muted);
+}

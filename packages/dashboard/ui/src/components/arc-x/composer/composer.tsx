@@ -93,6 +93,8 @@ export interface ComposerProps {
   onCancelEdit?: () => void;
   /** Model picker and chips. */
   tools: ReactNode;
+  /** Voice input next to Send on the desktop chat page. */
+  voice?: ReactNode;
   /** How full the context window is: a ring at the end of the tools row while no reason or counter shows. */
   context?: ContextUse;
   /**
@@ -387,6 +389,8 @@ export function Composer(props: ComposerProps): ReactElement {
     }
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
+      // Enter on Insert of the voice panel brings the focus here, and that key may still be down.
+      if (event.repeat) return;
       if (canSend) props.onSend();
       else if (canSendNow && (event.metaKey || event.ctrlKey)) props.onSendNow?.();
       else if (canQueue) props.onQueue?.();
@@ -583,6 +587,7 @@ export function Composer(props: ComposerProps): ReactElement {
               {props.contextPanel.content}
             </ContextPopover>
           ) : null}
+          {props.voice}
           <SendButton
             phase={props.phase}
             canSend={canSend}

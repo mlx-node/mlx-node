@@ -1086,6 +1086,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     codingAgents,
     live,
     chat,
+    dictationEndpoint: readEndpoint,
     userSkills,
     providers,
     gmail,
