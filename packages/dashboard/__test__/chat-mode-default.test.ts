@@ -160,18 +160,25 @@ describe('the default in Settings: only a confirm raises it', () => {
         const refused = await apiError(svc.setWorkSettings({ defaultPermissionMode: mode }));
         expect([mode, refused.code, refused.reason]).toEqual([mode, 'E_CONFLICT', 'mode-changed']);
       }
-      expect(svc.getWorkSettings()).toEqual({ claudeCode: true, defaultPermissionMode: 'ask', maxAnswerTokens: 65536 });
+      expect(svc.getWorkSettings()).toEqual({
+        claudeCode: true,
+        defaultPermissionMode: 'ask',
+        maxAnswerTokens: 65536,
+        autoCompactTokens: {},
+      });
       expect(existsSync(fake.paths.workSettings)).toBe(false);
       expect(await svc.setWorkSettings({ defaultPermissionMode: 'bypass', up: true })).toEqual({
         claudeCode: true,
         defaultPermissionMode: 'bypass',
         maxAnswerTokens: 65536,
+        autoCompactTokens: {},
       });
       expect(savedFile(fake)).toEqual({
         version: 1,
         claudeCode: true,
         defaultPermissionMode: 'bypass',
         maxAnswerTokens: 65536,
+        autoCompactTokens: {},
       });
       expect((await svc.state()).permissionDefault).toBe('bypass');
       // A move down needs no confirm; the same mode is no change.
@@ -186,18 +193,21 @@ describe('the default in Settings: only a confirm raises it', () => {
         claudeCode: true,
         defaultPermissionMode: 'auto',
         maxAnswerTokens: 65536,
+        autoCompactTokens: {},
       });
       // claudeCode alone keeps the default.
       expect(await svc.setWorkSettings({ claudeCode: false })).toEqual({
         claudeCode: false,
         defaultPermissionMode: 'auto',
         maxAnswerTokens: 65536,
+        autoCompactTokens: {},
       });
       await svc.close();
       expect(fake.restart().getWorkSettings()).toEqual({
         claudeCode: false,
         defaultPermissionMode: 'auto',
         maxAnswerTokens: 65536,
+        autoCompactTokens: {},
       });
     });
   }, 30_000);
@@ -487,16 +497,23 @@ describe('the default in Settings: an older save never undoes a newer one', () =
       expect(svc.getWorkSettings().defaultPermissionMode).toBe('ask');
       hold.release();
       expect(await code).toMatchObject({ claudeCode: false });
-      expect(await ask).toEqual({ claudeCode: false, defaultPermissionMode: 'ask', maxAnswerTokens: 65536 });
+      expect(await ask).toEqual({
+        claudeCode: false,
+        defaultPermissionMode: 'ask',
+        maxAnswerTokens: 65536,
+        autoCompactTokens: {},
+      });
       expect(svc.getWorkSettings()).toEqual({
         claudeCode: false,
         defaultPermissionMode: 'ask',
         maxAnswerTokens: 65536,
+        autoCompactTokens: {},
       });
       expect(readWorkSettingsSync(fake.paths.workSettings)).toEqual({
         claudeCode: false,
         defaultPermissionMode: 'ask',
         maxAnswerTokens: 65536,
+        autoCompactTokens: {},
       });
     });
   }, 30_000);
@@ -629,6 +646,7 @@ describe('the default in Settings: a save that failed is written again', () => {
         claudeCode: false,
         defaultPermissionMode: 'auto',
         maxAnswerTokens: 65536,
+        autoCompactTokens: {},
       });
     });
   }, 30_000);

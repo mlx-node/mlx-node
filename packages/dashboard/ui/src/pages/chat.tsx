@@ -269,6 +269,7 @@ import { slashDraft, slashHint, slashListClosed, slashRows } from './chat/slash'
 import { useTabToComposer } from './chat/tab-focus';
 import { ActivityToggle, ModeSwitch, NewButton, ThreadBar, ThreadMenu } from './chat/thread-bar';
 import { type ListBody, useListedRows } from './chat/unlisted';
+import { useAutoCompact } from './chat/use-auto-compact';
 import { useChatHost } from './chat/use-chat-host';
 import { contextFacts, useContextPanel } from './chat/use-context-panel';
 import { forgetConversation, useConversation } from './chat/use-conversation';
@@ -1948,6 +1949,7 @@ export default function Chat(): ReactElement {
     focusComposer();
   }, [conversationId, focusComposer]);
   const compactionEnd = conv?.compactionEnd ?? null;
+  const autoCompact = useAutoCompact(modelRow?.base ?? null);
   // The Context panel: the ring opens it, `/context` and the palette too (historyActions.showContext).
   const contextPanel = useContextPanel(
     isNew ? null : conversationId,
@@ -1955,7 +1957,13 @@ export default function Chat(): ReactElement {
     compactionEnd,
     conv?.conversation.hot === true,
     `${conv?.conversation.modelId ?? ''} ${modelWorking}`,
+    autoCompact?.saved ?? null,
   );
+  const reloadLimit = autoCompact?.reload;
+  const contextOpen = contextPanel.open;
+  useEffect(() => {
+    if (contextOpen) reloadLimit?.();
+  }, [contextOpen, reloadLimit]);
   const turnMetrics = conv?.turns;
   const usage = useMemo(() => sessionUsage(turnMetrics ?? []), [turnMetrics]);
   const threadEntriesNow = convShape;
@@ -4365,6 +4373,7 @@ export default function Chat(): ReactElement {
                                 void historyActions.compact(conversationId);
                               },
                             }}
+                            autoCompact={autoCompact}
                           />
                         ),
                       }

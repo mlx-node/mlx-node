@@ -27,6 +27,8 @@ export interface ContextPanelState {
 
 interface Read {
   id: string;
+  /** The limit it was read under. */
+  limit: number | null;
   used: number | null;
   parts: ContextParts | null;
   failed: boolean;
@@ -42,6 +44,12 @@ export interface ContextFacts {
   counted: boolean;
   /** The newest finished compaction; its counts and its summary's size are the agent's estimates. */
   last: { ts: number; before?: number; after?: number; summary?: number; reason?: CompactionReason } | null;
+}
+
+/** The parts a read with none keeps: under a new limit their threshold is an old one. */
+function keptParts(before: Read | null, id: string, limit: number | null): ContextParts | null {
+  if (before === null || before.id !== id || before.parts === null) return null;
+  return before.limit === limit ? before.parts : { ...before.parts, autoCompactPercent: null };
 }
 
 /** What the thread tells of the panel's numbers while no answer and no compaction runs. */
@@ -76,7 +84,8 @@ export function contextFacts(entries: readonly TranscriptEntry[], marks: readonl
 /**
  * `conversationId` null: no panel (a new conversation has no ring). `turns` and `compactionEnd` change at each answer's
  * end and each manual compaction's end, `hot` when the agent loads or unloads the conversation, `model` when a model
- * change starts or ends (the host then drops `measured`); an open panel reads the parts again then.
+ * change starts or ends (the host then drops `measured`), `limit` when an auto-compact limit is saved; an open panel
+ * reads the parts again then.
  */
 export function useContextPanel(
   conversationId: string | null,
@@ -84,6 +93,7 @@ export function useContextPanel(
   compactionEnd: object | null,
   hot: boolean,
   model: string | null,
+  limit: number | null = null,
 ): ContextPanelState {
   const [open, setOpen] = useState(false);
   const [read, setRead] = useState<Read | null>(null);
@@ -109,13 +119,14 @@ export function useContextPanel(
       if (asked.current !== ask) return;
       setRead((before) => ({
         id: conversationId,
+        limit,
         used: answer?.used ?? null,
-        parts: answer?.parts ?? (before !== null && before.id === conversationId ? before.parts : null),
+        parts: answer?.parts ?? keptParts(before, conversationId, limit),
         failed: answer === null,
         measured: answer?.measured === true,
       }));
     });
-  }, [open, conversationId, turns, compactionEnd, hot, model]);
+  }, [open, conversationId, turns, compactionEnd, hot, model, limit]);
 
   useEffect(() => {
     if (!open) asked.current += 1;

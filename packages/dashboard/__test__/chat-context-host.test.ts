@@ -776,8 +776,8 @@ describe('the session folder and the engine’s trace rows', () => {
     }
   }, 30_000);
 
-  // Mutations: seed from the record only → the cold use is not measured; read signals.json after the guess → 85; take
-  // the folder's summary first → the older summary's 25.
+  // Mutations: seed from the record only → the cold use is not measured; read signals.json after the guess → no
+  // threshold; take the folder's summary first → the older summary's 25.
   it('mlx-agent v0.3.10, cold with no record: the turn end’s count, the threshold of signals.json, the compaction’s summary', async () => {
     const fake = fakeService('chat-basic', {
       mutate: (scenario) => {
@@ -795,6 +795,8 @@ describe('the session folder and the engine’s trace rows', () => {
       writeFolder(dir);
       writeFileSync(join(dir, 'signals.json'), JSON.stringify({ turnCount: 1, autoCompactThresholdPercent: 70 }));
       await fake.service.close();
+      // A threshold of the user's own: only the agent can say which one it took.
+      writeFileSync(join(fake.paths.chatAgent, 'config.toml'), '[session]\nauto_compact_threshold_percent = 70\n');
       rmSync(join(fake.paths.context, `${id}.json`));
 
       const next = fake.restart();

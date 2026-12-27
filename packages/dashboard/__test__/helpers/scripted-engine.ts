@@ -1,6 +1,7 @@
 /**
  * An inference engine on 127.0.0.1 that answers the agent's model calls from a script, in the shapes the server
- * package writes: `GET /v1/models` (the host's `listModels` entry), the select and unload calls, and one model route
+ * package writes: `GET /v1/models` (the host's `listModels` entry, with the thresholds of `auto_compact_tokens`), the
+ * select and unload calls, and one model route
  * streamed as Anthropic SSE (`message_start`, progress `ping`s, content blocks, `message_delta`, `message_stop`), or
  * one JSON message for a request without a stream.
  * The first model call names the route; a model call on any other path is answered 404 and kept in `strays`.
@@ -10,6 +11,8 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+
+import { autoCompactLimit, autoCompactPercent, autoCompactQuery } from '@mlx-node/server/host/auto-compact';
 
 import {
   DEFAULT_ENGINE_SCRIPT,
@@ -21,6 +24,13 @@ import {
 } from './fake-engine.js';
 
 type Json = Record<string, unknown>;
+
+/** What the server's `handleListModels` adds to a row of a list asked with limits. */
+function thresholdOf(url: string | undefined, base: string, window: number): Json {
+  const tokens = autoCompactLimit(autoCompactQuery(url), base);
+  const percent = tokens === null ? null : autoCompactPercent(tokens, window);
+  return percent === null ? {} : { auto_compact_threshold_percent: percent };
+}
 
 export interface ModelRequest {
   /** 0-based, in arrival order over every model call. */
@@ -64,6 +74,8 @@ export type ModelScript = (request: ModelRequest) => ModelReply;
 
 export interface ScriptedModel {
   id: string;
+  /** The row's base model; the id by default. */
+  base?: string;
   contextWindow: number;
   /** The row's `reasoningEfforts`, as an engine with `thinkingLevels` lists them; absent by default. */
   reasoningEfforts?: unknown[];
@@ -261,6 +273,8 @@ export async function startScriptedEngine(models: ScriptedModel[], reply: ModelS
           api_backend: 'messages',
           model_family: 'qwen3_5',
           supports_images: m.supportsImages ?? false,
+          base: m.base ?? m.id,
+          ...thresholdOf(message.url, m.base ?? m.id, m.contextWindow),
           ...(m.reasoningEfforts !== undefined ? { reasoningEfforts: m.reasoningEfforts } : {}),
         }));
         send(200, {

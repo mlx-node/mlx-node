@@ -61,6 +61,8 @@ export interface PublicModelEntry {
   /** Splash names; the served window once the model is loaded, else the trained window. */
   max_model_len?: number;
   context_length?: number;
+  /** Only for a list asked with `auto_compact_tokens` (`host/auto-compact.ts`): where the agent compacts this model. */
+  auto_compact_threshold_percent?: number;
   api_backend?: 'messages' | 'responses';
   model_family?: string;
   supports_images?: boolean;
