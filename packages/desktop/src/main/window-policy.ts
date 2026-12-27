@@ -819,7 +819,7 @@ export interface HiddenNoticeDeps<Sender> {
 }
 
 export interface HiddenNotice {
-  /** The window closed to the tray or was minimized, or macOS hid the whole app, as with Command-H. */
+  /** The window closed to the tray or was minimized, macOS hid the whole app (Command-H), or the screen locked. */
   onAway(): void;
   /** The window's `hide` event. */
   onHide(): void;

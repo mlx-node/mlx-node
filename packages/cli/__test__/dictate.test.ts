@@ -18,6 +18,7 @@ const mic = vi.hoisted(() => ({
   load: async (): Promise<void> => {},
   text: '',
   cut: false,
+  droppedFrames: 0,
   stopped: 0,
   disposed: 0,
 }));
@@ -32,7 +33,10 @@ vi.mock('@mlx-node/asr', () => ({
     deviceName: 'Fake microphone',
     async stop() {
       mic.stopped++;
-      return { result: { text: mic.text, reachedMaxTokens: mic.cut } };
+      return {
+        result: { text: mic.text, reachedMaxTokens: mic.cut },
+        capture: { capturedFrames: 1, droppedFrames: mic.droppedFrames },
+      };
     },
   }),
 }));
@@ -77,7 +81,14 @@ beforeEach(async () => {
   heard = 'um test em el ex';
   finish = 'stop';
   reply = () => says('Test.');
-  Object.assign(mic, { load: async () => {}, text: 'um from the mic', cut: false, stopped: 0, disposed: 0 });
+  Object.assign(mic, {
+    load: async () => {},
+    text: 'um from the mic',
+    cut: false,
+    droppedFrames: 0,
+    stopped: 0,
+    disposed: 0,
+  });
   server = createServer(async (req: IncomingMessage, res) => {
     const call = { path: req.url!, auth: req.headers.authorization, body: await text(req) };
     calls.push(call);
@@ -321,6 +332,17 @@ describe('the microphone', () => {
     terminal.write('\n');
     await done;
     expect(mic.disposed).toBe(1);
+  });
+
+  it('says when sound was lost, and keeps the words', async () => {
+    mic.droppedFrames = 480;
+    const terminal = stdin(true);
+    const done = dictate('--mic', 'model', '--raw', '--json');
+    await vi.waitFor(() => expect(errors).toHaveLength(1));
+    terminal.write('\n');
+    await done;
+    expect(errors[1]).toContain('words may be missing');
+    expect(JSON.parse(output[0]!)).toMatchObject({ text: 'um from the mic' });
   });
 
   it('needs a terminal', async () => {

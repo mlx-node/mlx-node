@@ -1244,12 +1244,16 @@ async function bootstrap(): Promise<void> {
   powerMonitor.on('lock-screen', () => {
     notices?.locked();
     powerWatch.locked();
+    controlPanel?.screenGone();
   });
   powerMonitor.on('unlock-screen', () => {
     notices?.unlocked();
     powerWatch.unlocked();
   });
-  powerMonitor.on('suspend', () => powerWatch.slept());
+  powerMonitor.on('suspend', () => {
+    powerWatch.slept();
+    controlPanel?.screenGone();
+  });
   powerMonitor.on('resume', () => powerWatch.woke());
   powerMonitor.on('on-ac', () => powerWatch.batteryChanged());
   powerMonitor.on('on-battery', () => powerWatch.batteryChanged());

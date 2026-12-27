@@ -1094,6 +1094,12 @@ describe('the notice that nobody sees the page', () => {
     expect(part("created.on('minimize'", '});')).toContain('hiddenNotice.onAway();');
     expect(part("if (action === 'hide') {", 'return;')).toContain('hiddenNotice.onAway();');
     expect(part("'NSApplicationDidHideNotification'", ');')).toContain('hiddenNotice.onAway()');
+    expect(part('screenGone: ', ',')).toContain('hiddenNotice.onAway()');
+    const main = readFileSync(fileURLToPath(new URL('../src/main/index.ts', import.meta.url)), 'utf8');
+    for (const event of ['lock-screen', 'suspend']) {
+      const start = main.indexOf(`powerMonitor.on('${event}'`);
+      expect(main.slice(start, main.indexOf('});', start))).toContain('controlPanel?.screenGone();');
+    }
   });
 });
 

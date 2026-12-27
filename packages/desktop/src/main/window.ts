@@ -658,6 +658,8 @@ export interface ControlPanelWindowManager {
   showsOwnApp(): boolean;
   /** `notifications.isBlocked()` answers something else now: tells the page. */
   noticesBlockedChanged(): void;
+  /** The screen is locked or the computer goes to sleep: the page ends a recording, as when its window hides. */
+  screenGone(): void;
 }
 
 export function createControlPanelWindowManager(options: ControlPanelWindowOptions): ControlPanelWindowManager {
@@ -1089,5 +1091,6 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       if (win === null || win.isDestroyed()) return;
       win.webContents.send(CONTROL_PANEL_NOTICES_BLOCKED_CHANNEL, options.notifications.isBlocked());
     },
+    screenGone: () => hiddenNotice.onAway(),
   };
 }

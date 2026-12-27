@@ -30,8 +30,8 @@ export interface Capture {
 
 export interface CaptureEvents {
   onStart: (capture: Capture) => void;
-  /** The microphone is off: finished, at the limit, or unplugged. The clip still has to be read. */
-  onEnd: () => void;
+  /** The microphone is off, and the clip still has to be read. `cut`: it was unplugged or failed. */
+  onEnd: (cut: boolean) => void;
 }
 
 function micProblem(error: unknown): MicProblem {
@@ -113,14 +113,16 @@ async function record(stream: MediaStream, signal: AbortSignal, events: CaptureE
   const recorder = new MediaRecorder(stream);
   const meter = meterOf(stream);
   let on = true;
+  let asked = false;
   const release = (): void => {
     if (!on) return;
     on = false;
     for (const track of stream.getTracks()) track.stop();
     meter.stop();
-    if (!signal.aborted) events.onEnd();
+    if (!signal.aborted) events.onEnd(!asked);
   };
   const finish = (): void => {
+    asked = true;
     if (recorder.state !== 'inactive') recorder.stop();
     release();
   };

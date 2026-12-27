@@ -152,8 +152,11 @@ async function record(path: string): Promise<string> {
       recording = true;
       console.error('Listening on ' + session.deviceName + '. Press Enter to finish.');
       await finished;
-      const { result } = await session.stop();
+      const { result, capture } = await session.stop();
       if (result.reachedMaxTokens) fail('Incomplete microphone transcript');
+      if (capture.droppedFrames > 0) {
+        console.error('The model was too slow for the microphone. Some sound is lost, and words may be missing.');
+      }
       return result.text;
     } finally {
       await model.dispose();

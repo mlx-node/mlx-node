@@ -90,6 +90,8 @@ interface Job {
   scope: Scope;
   view: DraftView;
   targetLanguage: string;
+  /** The microphone stopped by itself, so the clip may miss words. */
+  cut: boolean;
 }
 
 interface Note {
@@ -634,7 +636,7 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
   };
 
   const show = (made: Job, text: string, warnings: Warning[], scope: Scope): void => {
-    setResult({ text, warnings, scope, view: made.view });
+    setResult({ text, warnings: made.cut ? ['cut', ...warnings] : warnings, scope, view: made.view });
     setStage('result');
   };
 
@@ -689,7 +691,7 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
     }
   };
 
-  const jobFor = (spoken: boolean): Job => {
+  const jobFor = (spoken: boolean, cut = false): Job => {
     const { model: writer, task: wanted, prefs: chosen, view: read } = live.current;
     const now = read();
     const selected = now.start !== now.end;
@@ -705,6 +707,7 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
       scope: spoken && wanted !== 'rewrite' && !selected ? 'insert' : over,
       view: now,
       targetLanguage: chosen.targetLanguage,
+      cut,
     };
   };
 
@@ -730,8 +733,8 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
           startedAt = started.startedAt;
           setCapture(started);
         },
-        onEnd: () => {
-          ended.job = jobFor(true);
+        onEnd: (cut) => {
+          ended.job = jobFor(true, cut);
           // A recording this short may be empty, and then the panel goes back at once.
           if (Date.now() - startedAt < SHORT_MS) return;
           setJob(ended.job);
@@ -775,6 +778,21 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
       stop();
     };
   }, []);
+
+  // A speech model added while a clip waits for one is in the list then.
+  useEffect(() => {
+    if (!settings) return;
+    const controller = new AbortController();
+    getJson<{ models: string[] }>('/dictation/models', { signal: controller.signal }).then(
+      (data) => {
+        if (controller.signal.aborted) return;
+        knownModels = data.models;
+        setModels(data.models);
+      },
+      () => undefined,
+    );
+    return () => controller.abort();
+  }, [settings]);
 
   const recording = stage === 'recording';
   useLayoutEffect(() => {

@@ -75,6 +75,7 @@ export const CHAT = {
     nothing: 'Nothing was recorded.',
     moved: 'The draft changed, so this text goes in at the cursor.',
     warnings: {
+      cut: 'The recording ended early, so the last words may be missing.',
       'kept-original': 'Some parts could not be cleaned up and are still in your own words.',
       'maybe-not-translated': 'Some of this may not be translated. Check it before you use it.',
     },
