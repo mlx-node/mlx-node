@@ -79,9 +79,9 @@ export default function PrivacyPage() {
                 <li>
                   What you say with voice input. Portato uses the microphone only while you record in the voice panel,
                   which opens when you click the microphone in Chat or Work. The recording is turned into text on your
-                  computer. Portato does not keep it: it is deleted at the latest when you insert the text or close the
-                  panel. While the speech model reads it, it is also in a temporary file, which is deleted after that.
-                  If Portato crashes at that moment, the file can stay in the temporary folder of your system.
+                  computer, and Portato does not keep it. The panel drops it at the latest when you insert the text or
+                  close the panel. The speech model reads it from a temporary file, which is deleted when the model is
+                  done. If Portato crashes before that, the file can stay in the temporary folder of your system.
                 </li>
                 <li>
                   The inference server listens on 127.0.0.1 only, and every inference request needs a token. The Control

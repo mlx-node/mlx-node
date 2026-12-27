@@ -35,8 +35,9 @@ conversation by itself. A clip ends after two minutes.
 - If a step fails, your recording and the recognized words stay in the panel:
   **Try again** repeats only that step. Closing the panel deletes them.
 - **Esc** cancels. After ten seconds of speech, or when a text waits for your
-  review, press it twice: one wrong key does not delete your words. While you
-  type in the draft, Esc belongs to the draft.
+  review, the panel asks you to press it again within five seconds, so one wrong
+  key does not delete your words. While you type in the draft, Esc does nothing
+  to the panel.
 - You can open another conversation while Portato works. The panel stays, and
   the text goes into the draft you see.
 - If you hide or minimize the window or lock the screen while you speak, the
