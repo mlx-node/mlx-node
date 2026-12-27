@@ -36,7 +36,8 @@ conversation by itself. A clip ends after two minutes.
 - You can open another conversation while Portato works. The panel stays, and
   the text goes into the draft you see.
 - If you hide or minimize the window or lock the screen while you speak, the
-  microphone turns off at once and Portato works with the part it has.
+  microphone turns off at once and Portato works with the part it has. On Linux
+  a locked screen does not end the recording: it stops after two minutes.
 - **Voice settings** holds your main language, the speech model, a vocabulary,
   your own rules for each action (they add to the built-in ones), and whether
   long dictation gets lists and paragraphs. Portato remembers them on this

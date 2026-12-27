@@ -37,6 +37,8 @@ const KANA_OR_HANGUL: Record<string, RegExp> = {
   Jpan: /[\p{Script=Hiragana}\p{Script=Katakana}]/u,
   Kore: /\p{Script=Hangul}/u,
 };
+/** Letters that show that a Cyrillic text is not in this language. */
+const NOT_IN: Record<string, string> = { uk: 'ыэъё', ru: 'іїєґ' };
 /** A shorter text may be a noun, such as 会議室. */
 const HAN_SENTENCE = 5;
 
@@ -120,6 +122,8 @@ export function untranslated(source: string, result: string, target: string): bo
   const after = share(result, has);
   // Han characters are shared: kana shows that a source is not Chinese, and a sentence without them is not Japanese.
   if (from === to && hasThirdScript(source, has)) return true;
+  const wrong = NOT_IN[canonicalLanguage(target) ?? ''] ?? '';
+  if (from === to && Array.from(from).some((ch) => wrong.includes(ch))) return true;
   if (from === to && own && before.words > HAN_SENTENCE && !Array.from(source).some((ch) => own.test(ch))) return true;
   if (!latin && before.part >= 0.5) return false;
   const foreign = latin || hasOtherScript(source, has);

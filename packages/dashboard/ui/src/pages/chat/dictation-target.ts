@@ -1,6 +1,6 @@
 /** Which part of the draft the panel works on, and where its text goes when the draft changed meanwhile. */
 
-import { boundarySpace, isInsideWord } from '../../lib/boundary-space';
+import { attachedTo, boundarySpace, hasLetterOrDigit } from '../../lib/boundary-space';
 import { isWhitespace } from '../../lib/text-scan';
 
 /** The draft and the selection in it; `start` is `end` when nothing is selected. */
@@ -59,8 +59,9 @@ export interface Origin extends DraftView {
   edited: boolean;
   /** The words are not as they were. */
   lost: boolean;
-  /** Only a part of a word was selected there. */
-  splitsWord: { start: boolean; end: boolean };
+  /** What stood against the words, such as the rest of a word that was selected in part. */
+  before: string;
+  after: string;
 }
 
 export function originOf(view: DraftView): Origin {
@@ -69,7 +70,8 @@ export function originOf(view: DraftView): Origin {
     ...view,
     edited: false,
     lost: false,
-    splitsWord: { start: isInsideWord(value, start), end: isInsideWord(value, end) },
+    before: attachedTo(value, start, 'before'),
+    after: attachedTo(value, end, 'after'),
   };
 }
 
@@ -103,11 +105,13 @@ export function follow(origin: Origin, now: DraftView): Origin {
 function findRange(scope: Scope, origin: Origin, now: DraftView): { start: number; end: number } | null {
   if (now.thread !== origin.thread) return null;
   if (scope === 'draft') return origin.edited ? null : { start: 0, end: now.value.length };
-  const { start, end, splitsWord } = origin;
+  const { start, end } = origin;
   if (origin.lost || start === end) return null;
-  // "May 1" is not in "May 10", though its letters are.
-  if (isInsideWord(now.value, start) && !splitsWord.start) return null;
-  return isInsideWord(now.value, end) && !splitsWord.end ? null : { start, end };
+  // "May 1" is not in "May 10", nor "10" in "10,000", though the letters are.
+  const before = attachedTo(now.value, start, 'before');
+  const after = attachedTo(now.value, end, 'after');
+  if (before !== origin.before && hasLetterOrDigit(before)) return null;
+  return after !== origin.after && hasLetterOrDigit(after) ? null : { start, end };
 }
 
 /** Where `text` goes: over the words it was made from, else at the caret of `now`. */
