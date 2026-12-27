@@ -719,7 +719,7 @@ export class IMessageService implements IMessageSource {
       if (status === 'granted' && this.permissions.fullDiskAccess === 'granted' && this.isOptedIn()) {
         this.ensureMirrorOpen();
         await this.refreshContactsLocked();
-        if (this.mirror.isOpen()) {
+        if (!this.closed && this.mirror.isOpen()) {
           try {
             this.mirror.upsertContacts(this.contacts);
           } catch {
@@ -1701,7 +1701,8 @@ export class IMessageService implements IMessageSource {
   }
 
   private syncMirrorLocked(ingestRemote: boolean): boolean {
-    if (!this.mirror.isOpen()) return false;
+    // `close()` can have ended the contacts read before: that directory must not replace the stored one.
+    if (this.closed || !this.mirror.isOpen()) return false;
     try {
       const beforeFp = sourceFilesFingerprint(this.opts.paths.chatDb);
       const result = this.mirror.syncFromChatDb(this.opts.paths.chatDb, this.contacts, this.opts.paths.homeDir);
