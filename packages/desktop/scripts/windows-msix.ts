@@ -265,6 +265,8 @@ export function renderAppxManifest(config: AppxManifestConfig): string {
       '  </Dependencies>',
       '  <Capabilities>',
       '    <rescap:Capability Name="runFullTrust" />',
+      // The schema wants every DeviceCapability after the Capability elements.
+      '    <DeviceCapability Name="microphone" />',
       '  </Capabilities>',
       '  <Applications>',
       '    <Application',

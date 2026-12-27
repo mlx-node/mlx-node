@@ -134,6 +134,10 @@
   text-align: center;
 }
 
+.caption[data-again] {
+  color: var(--foreground);
+}
+
 /* Most of the time the microphone starts before these words are worth reading. */
 .caption[data-late] {
   animation: caption-in var(--duration-fast) var(--ease-enter) var(--duration-considered) both;

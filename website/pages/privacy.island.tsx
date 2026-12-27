@@ -22,7 +22,7 @@ export default function PrivacyPage() {
         <div className={`${c.column} ${s.column}`}>
           <header className={c.header}>
             <h1 className={c.heading}>Privacy policy</h1>
-            <p className={c.lead}>Last updated: December 17, 2026</p>
+            <p className={c.lead}>Last updated: December 27, 2026</p>
           </header>
           <div className={s.body}>
             <section className={s.section}>
@@ -75,6 +75,12 @@ export default function PrivacyPage() {
                 <li>
                   Your conversations and settings. Portato keeps them in folders on your computer, most of them in the{' '}
                   <code className={s.code}>.mlx-node</code> folder of your home folder.
+                </li>
+                <li>
+                  What you say with voice input. Portato uses the microphone only while you record in the voice panel,
+                  which opens when you click the microphone in Chat or Work. The recording is turned into text on your
+                  computer. Portato does not keep it: it is deleted at the latest when you insert the text or close the
+                  panel.
                 </li>
                 <li>
                   The inference server listens on 127.0.0.1 only, and every inference request needs a token. The Control

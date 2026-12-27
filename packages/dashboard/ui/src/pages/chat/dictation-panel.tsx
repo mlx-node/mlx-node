@@ -63,6 +63,10 @@ const GUIDE = 'https://github.com/mlx-node/mlx-node/blob/main/packages/desktop/R
 /** A slow model that still works must not lose the recording: only Cancel, × or a real failure ends a request. */
 const REQUEST_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const SHORT_MS = 400;
+/** One press of Escape never deletes this much speech. */
+const LONG_MS = 10_000;
+/** How long the next press of Escape counts as the second one. */
+const AGAIN_MS = 5000;
 /** The clock takes the warning tone for the last seconds of a clip. */
 const ENDING_MS = (CLIP_SECONDS - 10) * 1000;
 
@@ -93,6 +97,8 @@ interface Job {
   targetLanguage: string;
   /** The microphone stopped by itself, so the clip may miss words. */
   cut: boolean;
+  /** Too much speech for one press of Escape. */
+  long: boolean;
 }
 
 interface Note {
@@ -114,12 +120,14 @@ interface Result {
 
 /** What the button around the panel may ask of it. */
 export interface PanelControl {
-  /** The panel holds a recording or words: only Cancel, Back and × may drop them. */
+  /** The panel holds a recording or words: only Cancel, Back, × and Escape may drop them. */
   held: boolean;
   /** An instruction is written: a press or a focus outside must not close the panel. */
   typed: boolean;
   /** Ends a recording. In the other steps the panel takes the focus, which may be in the draft. */
   finish: () => void;
+  /** One step back, as Cancel and Back do. False: there is none, and Escape closes the panel. */
+  escape: (event: KeyboardEvent) => boolean;
   /** Lets go of the microphone and of every request. */
   stop: () => void;
 }
@@ -150,11 +158,15 @@ function panelOf(node: HTMLElement | null): HTMLElement | null {
   return node?.closest<HTMLElement>('[role="dialog"]') ?? null;
 }
 
+/** The user writes in a text box outside the panel, such as the draft. */
+function writesOutside(panel: HTMLElement | null): boolean {
+  const at = document.activeElement;
+  return at?.matches('input, textarea, [contenteditable="true"]') === true && panel?.contains(at) !== true;
+}
+
 /** A step can come in by itself while the user writes in the draft: the next letters must stay there. */
 function focusOn(node: HTMLElement | null): void {
-  const at = document.activeElement;
-  if (at?.matches('input, textarea, [contenteditable="true"]') && !panelOf(node)?.contains(at)) return;
-  node?.focus({ preventScroll: true });
+  if (!writesOutside(panelOf(node))) node?.focus({ preventScroll: true });
 }
 
 /** The second click of a double click lands on the step that came in, and must not press a button there. */
@@ -345,10 +357,13 @@ function StartStage({
 function RecordingStage({
   capture,
   rewriting,
+  again,
   onCancel,
 }: {
   capture: Capture | null;
   rewriting: boolean;
+  /** What a second press of Escape does, while it counts. */
+  again: string | null;
   onCancel: () => void;
 }): ReactElement {
   const finish = useRef<HTMLButtonElement>(null);
@@ -367,8 +382,12 @@ function RecordingStage({
         onCancel={onCancel}
         onFinish={() => capture?.finish()}
       />
-      <p className={styles.caption} data-late={capture === null ? '' : undefined}>
-        {capture === null ? copy.starting : rewriting ? copy.speakInstruction : copy.speak}
+      <p
+        className={styles.caption}
+        data-late={capture === null ? '' : undefined}
+        data-again={again === null ? undefined : ''}
+      >
+        {again ?? (capture === null ? copy.starting : rewriting ? copy.speakInstruction : copy.speak)}
       </p>
     </div>
   );
@@ -596,6 +615,8 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
   });
   const [stage, setStage] = useState<Stage>(direct ? 'recording' : 'start');
   const [settings, setSettings] = useState(false);
+  /** Escape was pressed where it would delete much: the next press does it. */
+  const [warned, setWarned] = useState(false);
   const [models, setModels] = useState(knownModels);
   const [note, setNote] = useState<Note | null>(null);
   const [instruction, setInstruction] = useState('');
@@ -698,7 +719,7 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
     }
   };
 
-  const jobFor = (spoken: boolean, cut = false): Job => {
+  const jobFor = (spoken: boolean, cut = false, long = false): Job => {
     const { model: writer, task: wanted, prefs: chosen, view: read } = live.current;
     const now = read();
     const held = spoken ? marked.current : null;
@@ -716,6 +737,7 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
       scope: spoken && wanted !== 'rewrite' && !selected ? 'insert' : over,
       targetLanguage: chosen.targetLanguage,
       cut,
+      long,
     };
   };
 
@@ -745,9 +767,10 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
           setCapture(started);
         },
         onEnd: (cut) => {
-          ended.job = jobFor(true, cut);
+          const lasted = Date.now() - startedAt;
+          ended.job = jobFor(true, cut, lasted >= LONG_MS);
           // A recording this short may be empty, and then the panel goes back at once.
-          if (Date.now() - startedAt < SHORT_MS) return;
+          if (lasted < SHORT_MS) return;
           setJob(ended.job);
           setStep('speech');
           setStage('working');
@@ -815,11 +838,33 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
   }, [settings]);
 
   const recording = stage === 'recording';
+  const escape = (event: KeyboardEvent): boolean => {
+    // A held key, a word of an input method, or a key for the box the user writes in.
+    if (event.repeat || event.isComposing || event.keyCode === 229 || writesOutside(panelOf(head.current))) return true;
+    if (settings) {
+      setSettings(false);
+      return true;
+    }
+    if (stage === 'start') return false;
+    const much = recording
+      ? capture !== null && Date.now() - capture.startedAt >= LONG_MS
+      : stage === 'result' || job?.long === true;
+    if (much && !warned) setWarned(true);
+    else toStart(null);
+    return true;
+  };
+  useEffect(() => {
+    if (!warned) return;
+    const timer = setTimeout(() => setWarned(false), AGAIN_MS);
+    return () => clearTimeout(timer);
+  }, [warned]);
+
   useLayoutEffect(() => {
     control.current = {
       held: stage !== 'start',
       typed: hasNonWhitespace(instruction),
       finish: () => (recording ? capture?.finish() : focusOn(panelOf(head.current))),
+      escape,
       stop,
     };
     return () => {
@@ -843,11 +888,17 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
   const shown = settings ? 'settings' : stage;
   // A step that comes back gets a new pane also while its old one still leaves, so it takes the focus and its height.
   const [turn, setTurn] = useState({ shown, count: 0 });
-  if (turn.shown !== shown) setTurn({ shown, count: turn.count + 1 });
+  if (turn.shown !== shown) {
+    setTurn({ shown, count: turn.count + 1 });
+    setWarned(false);
+  }
   const choosing = !settings && model !== null && (stage === 'start' || recording);
 
+  const again = !warned ? null : stage === 'result' ? copy.again.text : copy.again.recording;
+
   const status =
-    recording && capture !== null
+    again ??
+    (recording && capture !== null
       ? copy.speak
       : stage === 'working' && job !== null
         ? workingText(job, step)
@@ -855,14 +906,16 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
           ? copy.ready
           : stage === 'start' && note?.tone === 'neutral'
             ? note.text
-            : '';
+            : '');
 
   const body = (): ReactNode => {
     if (settings) {
       return <SettingsStage prefs={prefs} models={models ?? []} asr={asr} onDone={() => setSettings(false)} />;
     }
     if (recording) {
-      return <RecordingStage capture={capture} rewriting={task === 'rewrite'} onCancel={() => toStart(null)} />;
+      return (
+        <RecordingStage capture={capture} rewriting={task === 'rewrite'} again={again} onCancel={() => toStart(null)} />
+      );
     }
     if (stage === 'working' && job !== null) {
       const excerpt = job.spoken
@@ -959,6 +1012,11 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
       <StageSwap stage={`${shown}:${turn.count}`} order={ORDER[shown]}>
         {body()}
       </StageSwap>
+      <Fold open={again !== null && !recording}>
+        <p className={styles.caption} data-again="">
+          {again}
+        </p>
+      </Fold>
       <span role="status" className={styles.srOnly}>
         {status}
       </span>

@@ -68,7 +68,7 @@ export function DictationButton({ area, thread, model, read, onChange }: Dictati
 
   const onOpenChange = (next: boolean): void => {
     if (!next) {
-      // A second press of the microphone ends the recording. The other steps hold words that only Cancel or × drop.
+      // A second press of the microphone ends the recording. In the other steps it does not drop the words.
       if (control.current?.held === true) control.current.finish();
       else close();
       return;
@@ -103,9 +103,7 @@ export function DictationButton({ area, thread, model, read, onChange }: Dictati
         // Each step puts the focus on its own control.
         onOpenAutoFocus={(event) => event.preventDefault()}
         onEscapeKeyDown={(event) => {
-          keep(event);
-          // This Escape takes back a word of an input method.
-          if (event.isComposing || event.keyCode === 229) event.preventDefault();
+          if (control.current?.escape(event) === true) event.preventDefault();
         }}
         onInteractOutside={(event) => {
           keep(event);

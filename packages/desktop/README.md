@@ -34,6 +34,9 @@ conversation by itself. A clip ends after two minutes.
   go in as you said them.
 - If a step fails, your recording and the recognized words stay in the panel:
   **Try again** repeats only that step. Closing the panel deletes them.
+- **Esc** cancels. After ten seconds of speech, or when a text waits for your
+  review, press it twice: one wrong key does not delete your words. While you
+  type in the draft, Esc belongs to the draft.
 - You can open another conversation while Portato works. The panel stays, and
   the text goes into the draft you see.
 - If you hide or minimize the window or lock the screen while you speak, the
@@ -202,8 +205,9 @@ Stable Windows ARM64 builds also produce two workflow artifacts (kept off GitHub
 
 Stable `package:windows` runs invoke the Windows SDK's `MakePri.exe` and `MakeAppx.exe`
 to produce `Portato-<version>-win32-arm64.msix` using the Partner Center Store identity
-`LongYinan.Portato` (reserved Store display name `Portato`, `runFullTrust`, `arm64`,
-`Windows.Desktop` `MinVersion="10.0.26100.0"`, and `Microsoft.VCLibs.140.00.UWPDesktop`).
+`LongYinan.Portato` (reserved Store display name `Portato`, `runFullTrust`, `microphone`
+for voice input, `arm64`, `Windows.Desktop` `MinVersion="10.0.26100.0"`, and
+`Microsoft.VCLibs.140.00.UWPDesktop`).
 Because Microsoft Store Partner Center rejects packages whose `<Identity Version>` starts
 with `0.` (Major must be `1..65535`, Minor/Build `0..65535`, Revision `0`), each stable
 semver `MAJOR.MINOR.PATCH` (`MAJOR <= 65534`) is mapped to Store identity version
