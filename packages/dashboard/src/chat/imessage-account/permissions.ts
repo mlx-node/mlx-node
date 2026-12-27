@@ -14,6 +14,8 @@ export interface ExecFileOptions {
   input?: string;
   timeout?: number;
   maxBuffer?: number;
+  /** Kills the child once aborted. */
+  signal?: AbortSignal;
 }
 
 export interface ExecFileResult {
@@ -33,7 +35,7 @@ export interface ExecFileError extends Error {
 
 const DEFAULT_MAX_BUFFER = 8 * 1024 * 1024;
 
-/** Default async `execFile` wrapper supporting optional stdin `input`, `timeout`, and `maxBuffer`. */
+/** Default async `execFile` wrapper supporting optional stdin `input`, `timeout`, `maxBuffer`, and `signal`. */
 export function defaultExecFile(
   file: string,
   args: readonly string[],
@@ -47,6 +49,7 @@ export function defaultExecFile(
         encoding: 'utf8',
         timeout: options.timeout,
         maxBuffer: options.maxBuffer ?? DEFAULT_MAX_BUFFER,
+        signal: options.signal,
       },
       (error, stdout, stderr) => {
         if (error !== null) {

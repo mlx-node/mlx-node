@@ -1334,6 +1334,30 @@ describe('IMessageService', () => {
     expect(afterPrompt.permissions.automation).toBe('denied');
   });
 
+  // Mutations: `close()` aborts nothing; a contacts read starts after `close()`.
+  it('close() ends a permission probe that Messages never answers, and starts no contacts read after it', async () => {
+    const root = makeTempDir();
+    const paths = makePaths(root);
+    seedStandardChatDb(paths.chatDb, Date.UTC(2026, 6, 1, 12, 0, 0));
+    writeFileSync(paths.settings, JSON.stringify({ version: 1, useInChat: true }));
+
+    const silent = vi.fn<ExecFileFn>(
+      (_file, _args, options) =>
+        new Promise((_resolve, reject) => {
+          options?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        }),
+    );
+    const svc = new IMessageService({ paths, platform: 'darwin', execFile: silent, fallbackSweepMs: 0 });
+    services.push(svc);
+    const started = svc.start();
+    await waitFor(() => silent.mock.calls.length === 2);
+    await svc.close();
+    await started;
+    expect(svc.state().permissions.fullDiskAccess).toBe('granted');
+    expect(svc.state().useInChat).toBe(true);
+    expect(silent).toHaveBeenCalledTimes(2);
+  }, 5_000);
+
   it('scopes discard() and markNotSent() to the owning conversation and preserves unrelated unknown records', async () => {
     const root = makeTempDir();
     const paths = makePaths(root);

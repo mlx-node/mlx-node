@@ -90,6 +90,8 @@ function start(
         token: INFERENCE_TOKEN,
         models: [endpointModel('qwen3.5-4b', '/models/qwen3.5-4b')],
       }),
+      // No permission probe asks the Messages app of this Mac.
+      imessage: { platform: 'linux' },
       timings: { stopEofMs: 300, stopTermMs: 300 },
       flushMs: 5,
       stateCoalesceMs: 5,

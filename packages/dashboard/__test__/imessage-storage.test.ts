@@ -52,6 +52,7 @@ import {
 import { IMessageMirror, mergeSyncMessageRows } from '../src/chat/imessage-account/mirror.js';
 import { unixMsToAppleNs } from '../src/chat/imessage-account/normalize.js';
 import {
+  defaultExecFile,
   type ExecFileError,
   type ExecFileFn,
   PRIVACY_URLS,
@@ -1901,6 +1902,13 @@ describe('permissions.ts TCC probes and prompts', () => {
       }
     }
   });
+
+  it('defaultExecFile kills the child once its signal is aborted', async () => {
+    const end = new AbortController();
+    const run = defaultExecFile('/bin/sleep', ['60'], { signal: end.signal });
+    end.abort();
+    await expect(run).rejects.toMatchObject({ name: 'AbortError' });
+  }, 5_000);
 
   it('probes and prompts Automation and Contacts via injectable execFileFn', async () => {
     expect(await probeAutomationPermission(async () => ({ stdout: '0\n', stderr: '' }), 'darwin')).toEqual({
