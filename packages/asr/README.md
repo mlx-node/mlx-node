@@ -214,8 +214,8 @@ console.log(result.text, result.warnings);
   `previous` turns. Use `polishInstruction: true` for a spoken instruction.
   A new answer without source text may include a `title`.
 - Every reply is read the same way: a leading `<think>` block, repeated request
-  tags, a preamble around a clean-up and quotes around the whole answer are
-  dropped, unless your text has them itself.
+  tags, a preamble around a clean-up and quotes around a whole clean-up or
+  translation are dropped, unless your text has them itself.
 - `replaceAliases(text, glossary)` writes each term for what the speech model
   heard instead, before any text model. `recognizerPrompt(glossary)` is the
   prompt that tells the speech model the terms, at most 4,096 characters.

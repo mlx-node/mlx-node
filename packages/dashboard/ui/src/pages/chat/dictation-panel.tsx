@@ -640,7 +640,6 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
 
   /** From the clip or the written words to the result. A step that is done is not done again. */
   const work = async (made: Job, signal: AbortSignal): Promise<void> => {
-    let now: Step = 'speech';
     try {
       const options = { signal, timeoutMs: REQUEST_TIMEOUT_MS, keepsCache: true };
       const { terms, mainLanguage, organize, rules } = live.current.prefs;
@@ -658,7 +657,6 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
       }
       const text = made.spoken ? (said.current ?? '') : made.text;
       if (made.model === null) return show(made, text, [], made.scope);
-      now = 'text';
       setStep('text');
       const answer = await mutate<{ text: string; warnings: string[] }>(
         'POST',
@@ -684,8 +682,8 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
       const known = error instanceof DashboardApiError;
       setFailure({
         text: known ? error.message : copy.failure,
-        // The same clip gives the same words, so no speech in it stays no speech.
-        again: !(known && error.status === 422 && now === 'speech'),
+        // Another speech model may read a clip that this one could not, but not a silent one.
+        again: !(known && error.reason === 'silent-clip'),
       });
       setStage('failed');
     }

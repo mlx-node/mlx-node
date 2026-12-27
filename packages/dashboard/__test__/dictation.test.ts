@@ -166,15 +166,16 @@ describe('speech to words', () => {
   });
 
   it.each([
-    [{ text: '  ', finish_reason: 'stop' }, 422, 'No speech was found. Try again.'],
+    [{ text: '  ', finish_reason: 'stop' }, 'No speech was found. Try again.'],
     [
       { text: 'um Mon', finish_reason: 'length' },
-      413,
       'The speech model stopped before the end. Try another one or a shorter clip.',
     ],
-  ])('refuses %o', async (json, status, message) => {
+  ])('refuses %o, and lets the page try the clip again', async (json, message) => {
     speech = () => ({ json });
-    expect(await transcribe()).toMatchObject({ status, message });
+    const answer = await transcribe();
+    expect(answer).toMatchObject({ status: 422, message });
+    expect((answer as { reason?: string }).reason).toBeUndefined();
   });
 
   it('does not send a clip without speech', async () => {
@@ -194,6 +195,7 @@ describe('speech to words', () => {
     expect(await transcribe({ wav: silence.toString('base64'), terms: 'MLX' })).toMatchObject({
       status: 422,
       message: 'No speech was found. Try again.',
+      reason: 'silent-clip',
     });
     expect(calls(SPEECH)).toHaveLength(0);
   });

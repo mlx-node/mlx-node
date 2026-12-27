@@ -435,8 +435,8 @@ describe('rewriting', () => {
     const formal = 'Dear team, the documents are ready.';
     expect(await run('hey team', '<selected_text>\n' + formal + '\n</selected_text>')).toBe(formal);
     expect(await run('hey team', '<selected_text>\n' + formal)).toBe(formal);
-    expect(await run('hey team', '“' + formal + '”')).toBe(formal);
-    expect(await run('“hey team”', '“' + formal + '”')).toBe('“' + formal + '”');
+    // "Put it in quotes" is an instruction too.
+    expect(await run('hey team', '“' + formal + '”')).toBe('“' + formal + '”');
     const template = '<instruction>Be formal.</instruction> Then answer.';
     expect(await run('hey team', template)).toBe(template);
     const own = '<instruction>Be brief.</instruction>';

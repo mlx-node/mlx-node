@@ -17,13 +17,16 @@ export interface ReplyContext {
   sent?: readonly string[];
   /** A dictation clean-up, whose contract asks for <output> tags. A custom prompt owns the form of its answer. */
   dictation?: 'built-in' | 'custom';
+  /** An instruction may ask for quotes around its answer. */
+  keepsQuotes?: boolean;
 }
 
 /** The answer without what a model writes around it: thinking, echoed tags, a preamble, outer quotes. */
-export function cleanReply(reply: string, { source, sent = [source], dictation }: ReplyContext): string {
+export function cleanReply(reply: string, { source, sent = [source], dictation, keepsQuotes }: ReplyContext): string {
   let text = withoutThinking(reply, source).trim();
   if (dictation) text = taggedOutput(text, source) ?? (dictation === 'custom' ? text : cleanedSpan(text, source));
-  return withoutQuotes(withoutEchoedTags(text, sent), source);
+  text = withoutEchoedTags(text, sent);
+  return keepsQuotes ? text : withoutQuotes(text, source);
 }
 
 /** A leading block of thoughts; one that never closed was cut off before the answer. */

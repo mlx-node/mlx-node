@@ -4217,7 +4217,8 @@ page ── clip ──▶ POST /api/dictation/transcribe ── /v1/audio/trans
   ends when the engine answers, the socket drops or the page cancels. The page passes a `timeoutMs` far above
   any run, because the port ends a call without one after 30 s.
 - **A clip without speech is not sent.** A speech model answers one with "Okay, thank you for your time." or with the
-  terms. `hasSpeech` of `@mlx-node/asr/dictation` measures the clip first, and the page gets 422.
+  terms. `hasSpeech` of `@mlx-node/asr/dictation` measures the clip first, and the page gets 422 with the reason
+  `silent-clip`: the one failure without Try again.
 - **Terms** are one word a line, with what the speech model hears in its place: `MLX=em el ex`. They go to the speech
   model as its prompt (not to Cohere ASR, which takes none), a heard alias becomes its term before any text model, and
   the text model gets the list. **Rules** of the user add to the built-in prompt and never replace it.

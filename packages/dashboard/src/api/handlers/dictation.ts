@@ -24,6 +24,8 @@ const TEXT_MAX = 100_000;
 /** The one speech family of the engine that answers 400 to a prompt. */
 const NO_PROMPT_FAMILY = 'cohere_asr_v2';
 const ENGINE_TEXT_MAX = 300;
+/** The reason of a clip that no speech model can read. The page (`dictation-panel.tsx`) offers no second try for it. */
+const SILENT_CLIP = 'silent-clip';
 
 async function localEngine(ctx: MainApiContext, req: ApiRequest): Promise<InferenceEndpoint> {
   if (req.peer) throw ApiError.forbidden('Voice input is not available from a connected device.');
@@ -161,8 +163,8 @@ export async function handleDictationTranscribe(ctx: MainApiContext, req: ApiReq
   if (!asr) throw ApiError.badRequest('Choose a speech model first.');
   if (!wav) throw ApiError.badRequest('Record something first.');
   const clip = Buffer.from(wav, 'base64');
-  const noSpeech = () => ApiError.unprocessable('No speech was found. Try again.');
-  if (!hasSpeech(clip)) throw noSpeech();
+  const noSpeech = 'No speech was found. Try again.';
+  if (!hasSpeech(clip)) throw new ApiError('E_UNPROCESSABLE', noSpeech, SILENT_CLIP);
   return untilCancelled(req, async () => {
     // Asked before the upload: a server that refuses without reading it closes the socket, and its answer is lost.
     const model = (await speechModels(engine, req.signal)).find(({ id }) => id === asr);
@@ -177,12 +179,11 @@ export async function handleDictationTranscribe(ctx: MainApiContext, req: ApiReq
       type: encoded.headers.get('content-type')!,
       bytes: Buffer.from(await encoded.arrayBuffer()),
     });
-    // Not 422, which tells the page that the same clip cannot do better: another speech model can.
     if (result.finish_reason === 'length') {
-      throw ApiError.payloadTooLarge('The speech model stopped before the end. Try another one or a shorter clip.');
+      throw ApiError.unprocessable('The speech model stopped before the end. Try another one or a shorter clip.');
     }
     const text = typeof result.text === 'string' ? replaceAliases(result.text, terms).trim() : '';
-    if (!text) throw noSpeech();
+    if (!text) throw ApiError.unprocessable(noSpeech);
     return { text };
   });
 }
