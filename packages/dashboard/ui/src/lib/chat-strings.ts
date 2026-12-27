@@ -73,6 +73,11 @@ export const CHAT = {
     writing: 'Writing…',
     ready: 'The text is ready to review',
     nothing: 'Nothing was recorded.',
+    /** Escape would delete a long recording, or a text to review: only a second press does. */
+    again: {
+      recording: 'Press Esc again to delete the recording',
+      text: 'Press Esc again to delete this text',
+    },
     moved: 'The draft changed, so this text goes in at the cursor.',
     warnings: {
       cut: 'The recording ended by itself, so the last words may be missing.',
