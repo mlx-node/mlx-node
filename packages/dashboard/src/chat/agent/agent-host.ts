@@ -13,6 +13,7 @@ import { homedir, totalmem, userInfo } from 'node:os';
 import { basename, join } from 'node:path';
 
 import { compareReleaseTags, MLX_AGENT_MIN_RELEASE, type AgentInstallProbe } from '@mlx-node/agent/binary';
+import type { AutoCompactLimits } from '@mlx-node/server/host/auto-compact';
 
 import { readRunState, type RunState } from '../../agent-sessions/run-state.js';
 import {
@@ -869,6 +870,8 @@ export interface AgentHostOptions {
   claudeCode?: () => boolean;
   /** The Max output tokens setting, read at each start. */
   maxAnswerTokens: () => number;
+  /** The Auto-compact setting, read at each start; every model on Auto when absent. */
+  autoCompactTokens?: () => AutoCompactLimits;
   /** `GROK_HOME` of the Work agent: the runtime's agent home. Every other mode's is `paths.chatAgent`. */
   agentHome: string;
   /** The folder the agent stores a session in, as the sessions reader finds it; null when it finds none. */
@@ -1624,6 +1627,11 @@ export class AgentHost {
     return this.sessions.get(sessionId)?.hot === true;
   }
 
+  /** As {@link isHot}, but false from the moment the process begins to stop. */
+  isLoaded(sessionId: string): boolean {
+    return this.running !== null && this.isHot(sessionId);
+  }
+
   /** Work: child session ids of currently running subagents/workflow agents spawned under `sessionId`. */
   activeChildSessionIds(sessionId: string): string[] {
     const session = this.sessions.get(sessionId);
@@ -2012,6 +2020,11 @@ export class AgentHost {
     if (this.running === null && this.starting === null) return;
     this.staleSoon = true;
     this.restartIfIdle();
+  }
+
+  /** A setting changed since the running process started: its next start reads the new one. */
+  startsAnew(): boolean {
+    return this.stale || this.staleSoon;
   }
 
   /** Leaves `failed` and `blocked`: stops the process; the next use starts a new one. */
@@ -4253,6 +4266,7 @@ export class AgentHost {
             loginPath,
             claudeCode: this.opts.claudeCode?.() ?? true,
             maxAnswerTokens: this.opts.maxAnswerTokens(),
+            autoCompactTokens: this.opts.autoCompactTokens?.(),
             nodeMaxOldSpaceMb,
           })
         : chatAgentEnv({
@@ -4260,6 +4274,7 @@ export class AgentHost {
             endpoint,
             username: this.opts.username ?? userInfo().username,
             maxAnswerTokens: this.opts.maxAnswerTokens(),
+            autoCompactTokens: this.opts.autoCompactTokens?.(),
             ...(this.mode === 'personal' ? { maxRetries: PERSONAL_MODEL_TRIES } : {}),
           });
     if (launch.env !== undefined) Object.assign(env, launch.env);

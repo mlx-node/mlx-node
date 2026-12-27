@@ -18,13 +18,14 @@
   padding: var(--space-4);
 }
 
-/* Compact now comes after the grid in the DOM (legend rows first in tab order) and sits on the head row. */
+/* Compact now and the limit come after the grid in the DOM (legend rows first in tab order) and sit above it. */
 .root {
   container: context-window / inline-size;
   display: grid;
   min-width: 0;
   grid-template-areas:
     'head action'
+    'limit limit'
     'body body'
     'usage usage';
   grid-template-columns: minmax(0, 1fr) auto;
@@ -49,6 +50,11 @@
   display: flex;
   grid-area: action;
   justify-self: end;
+}
+
+.limit {
+  grid-area: limit;
+  min-width: 0;
 }
 
 .compact[aria-disabled='true'] {

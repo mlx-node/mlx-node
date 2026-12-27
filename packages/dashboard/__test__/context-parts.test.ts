@@ -578,19 +578,12 @@ describe('the agent’s threshold with no record', () => {
     expect(await reader.read(home, {})).toBe(DEFAULT_THRESHOLD);
     rmSync(join(home, 'config.toml'));
     writeFileSync(join(home, 'config.toml'), '[session]\nmodel = "m"\n');
-    writeFileSync(
-      join(home, 'models_cache.json'),
-      JSON.stringify({ models: [{ auto_compact_threshold_percent: null }] }),
-    );
-    expect(await reader.read(home, {})).toBe(DEFAULT_THRESHOLD);
+    // The thresholds of its model list are the app's own setting.
     writeFileSync(
       join(home, 'models_cache.json'),
       JSON.stringify({ models: [{ auto_compact_threshold_percent: 70 }] }),
     );
-    expect(await reader.read(home, {})).toBeNull();
-    writeFileSync(join(home, 'models_cache.json'), '{');
-    expect(await reader.read(home, {})).toBeNull();
-    rmSync(join(home, 'models_cache.json'));
+    expect(await reader.read(home, {})).toBe(DEFAULT_THRESHOLD);
     writeFileSync(join(home, 'config.toml'), '[session]\nauto_compact_threshold_percent = 70\n');
     expect(await reader.read(home, {})).toBeNull();
     rmSync(join(home, 'config.toml'));

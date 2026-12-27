@@ -29,6 +29,7 @@ import {
 } from './errors.js';
 import type { PublicModelEntry } from './handler.js';
 import { toMinimalHealth, type ServerHealth } from './health.js';
+import { autoCompactQuery } from './host/auto-compact.js';
 import type { IdleSweeper } from './idle-sweeper.js';
 import type { ImageService } from './image-service.js';
 import type { ModelWorkCoordinator } from './model-work-coordinator.js';
@@ -357,7 +358,7 @@ export async function routeRequest(
       sendMethodNotAllowed(res, 'GET');
       return;
     }
-    handleListModels(res, registry, listModels, extras?.thinkingLevels === true);
+    handleListModels(res, registry, listModels, extras?.thinkingLevels === true, autoCompactQuery(req.url));
     return;
   }
 

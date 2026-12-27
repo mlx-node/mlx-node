@@ -54,6 +54,7 @@ import {
   workWebEnabled,
   workWebGuardHookName,
 } from '../src/chat/agent/profiles.js';
+import type { AutoCompactLimits } from '../src/chat/auto-compact.js';
 import { chatPaths, writeWorkGuard, writeWorkWebGuardFlag } from '../src/chat/paths.js';
 import { UI_CHAT_PROMPT } from '../src/chat/ui/prompt.js';
 
@@ -61,6 +62,34 @@ const paths = chatPaths('/r');
 const endpoint = { url: 'http://127.0.0.1:4321', token: 'tok-INFERENCE' };
 const AGENT_HOME = '/Users/dev/.mlx-agent';
 const ROOM = 65_536;
+
+describe('the auto-compact limits', () => {
+  // Mutation: the query on the list URL alone → the agent takes the rows for another route and sends no thinking
+  // level (chat-auto-compact-real-agent.test.ts).
+  it('are one query on the model list and on the model calls of both agents; Auto adds none', () => {
+    const settings: (AutoCompactLimits | undefined)[] = [{ 'qwen3.8-27b': 204_800, 'a & b': 51_200 }, {}, undefined];
+    for (const autoCompactTokens of settings) {
+      const chat = chatAgentEnv({ paths, endpoint, username: 'dev', maxAnswerTokens: ROOM, autoCompactTokens });
+      const work = workAgentEnv({
+        base: { PATH: '/bin' },
+        endpoint,
+        agentHome: AGENT_HOME,
+        maxAnswerTokens: ROOM,
+        autoCompactTokens,
+      });
+      const query =
+        Object.keys(autoCompactTokens ?? {}).length === 0
+          ? ''
+          : '?auto_compact_tokens=51200%3Aa+%26+b&auto_compact_tokens=204800%3Aqwen3.8-27b';
+      for (const env of [chat, work]) {
+        expect(env.GROK_MODELS_BASE_URL).toBe(`http://127.0.0.1:4321/v1${query}`);
+        expect(env.GROK_MODELS_LIST_URL).toBe(query === '' ? undefined : `http://127.0.0.1:4321/v1/models${query}`);
+        expect(env.GROK_CLI_CHAT_PROXY_BASE_URL).toBe('http://127.0.0.1:4321/v1');
+        expect(env.GROK_XAI_API_BASE_URL).toBe('http://127.0.0.1:4321/v1');
+      }
+    }
+  });
+});
 
 describe('chatAgentEnv', () => {
   it('is exactly the Chat table and inherits nothing', () => {

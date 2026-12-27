@@ -520,7 +520,7 @@ export function handleChatDraftLeave(ctx: MainApiContext, req: ApiRequest): Prom
   });
 }
 
-/** `GET /api/chat/work/settings`: the app-wide Work settings; `maxAnswerTokens` is for Chat too. */
+/** `GET /api/chat/work/settings`: the app-wide Work settings; the two token numbers are for every mode. */
 export function handleChatWorkSettings(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
   return guarded('chat', () => {
     noBody(req.body);
@@ -529,10 +529,10 @@ export function handleChatWorkSettings(ctx: MainApiContext, req: ApiRequest): Pr
 }
 
 /**
- * `PUT /api/chat/work/settings {claudeCode} | {defaultPermissionMode, up?, temp?} | {maxAnswerTokens}`: saves one; the
- * Work agent gets `claudeCode`, and both agents `maxAnswerTokens`, at their next start. A raise of the default needs
- * `up: true` (its confirm), else 409 `mode-changed`; a raise to Auto names the temp folder a default Auto start covers,
- * else 409 `temp-unnamed`.
+ * `PUT /api/chat/work/settings {claudeCode} | {defaultPermissionMode, up?, temp?} | {maxAnswerTokens} |
+ * {autoCompactTokens}`: saves one; the Work agent gets `claudeCode`, and every agent the two token numbers, at their
+ * next start. A raise of the default needs `up: true` (its confirm), else 409 `mode-changed`; a raise to Auto names the
+ * temp folder a default Auto start covers, else 409 `temp-unnamed`.
  */
 export function handleChatWorkSettingsPut(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
   return guarded('chat', () => service(ctx).setWorkSettings(workSettingsInput(requireBody(req))));

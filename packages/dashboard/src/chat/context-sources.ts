@@ -9,6 +9,8 @@ import type { Stats } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
+import { AUTO_COMPACT_DEFAULT_PERCENT } from '@mlx-node/server/host/auto-compact';
+
 import type { ContextKinds, MessageLabel, WireMessage } from '../agent-sessions/context-parts.js';
 import type { TranscriptEntry, TurnMetric } from '../agent-sessions/types.js';
 import { recordMatches } from './context-record.js';
@@ -374,7 +376,7 @@ function addLabelled(out: ExactParts, label: MessageLabel, n: number, bytes: num
 }
 
 /** The agent's default when no source sets the threshold. */
-export const DEFAULT_THRESHOLD = 85;
+export const DEFAULT_THRESHOLD = AUTO_COMPACT_DEFAULT_PERCENT;
 /** The session's signals file and its key for the threshold the agent resolved (mlx-agent v0.3.9+). */
 const SIGNALS_FILE = 'signals.json';
 const SIGNALS_KEY = 'autoCompactThresholdPercent';
@@ -384,31 +386,11 @@ const THRESHOLD_KEY = 'auto_compact_threshold_percent';
 /** The agent's inline config overlay: it can carry the threshold too. */
 const OVERLAY_ENV = 'GROK_CONFIG';
 const SOURCE_MAX_BYTES = 4 * 1024 * 1024;
-/** The agent home's files that can set the threshold. */
-const HOME_FILES = ['config.toml', 'managed_config.toml', 'requirements.toml', 'models_cache.json'];
+/** The agent home's files that can set the threshold. Its model list is not one: only the app's own setting is in it. */
+const HOME_FILES = ['config.toml', 'managed_config.toml', 'requirements.toml'];
 /** The system layers the agent merges on a Unix host. */
 const SYSTEM_DIR = '/etc/grok';
 const SYSTEM_FILES = ['managed_config.toml', 'requirements.toml'];
-
-function hasValue(value: unknown, depth: number): boolean {
-  if (depth > 8 || typeof value !== 'object' || value === null) return false;
-  if (Array.isArray(value)) return value.some((item) => hasValue(item, depth + 1));
-  for (const [key, inner] of Object.entries(value)) {
-    if (key === THRESHOLD_KEY && inner !== null) return true;
-    if (hasValue(inner, depth + 1)) return true;
-  }
-  return false;
-}
-
-/** Whether a source file's text may set the threshold; a file that does not read may. */
-function overrides(path: string, text: string): boolean {
-  if (!path.endsWith('.json')) return text.includes(THRESHOLD_KEY);
-  try {
-    return hasValue(JSON.parse(text), 0);
-  } catch {
-    return true;
-  }
-}
 
 interface SourceMemo {
   mtimeMs: number;
@@ -479,7 +461,7 @@ export class ThresholdReader {
     if (kept !== undefined && kept.mtimeMs === st.mtimeMs && kept.size === st.size) return kept.sets;
     let sets: boolean;
     try {
-      sets = overrides(path, await readFile(path, 'utf8'));
+      sets = (await readFile(path, 'utf8')).includes(THRESHOLD_KEY);
     } catch {
       sets = true;
     }

@@ -1911,6 +1911,15 @@ export const CHAT = {
     contextAuto: 'Compacts by itself at {n}%',
     /** The threshold key: the line, and the window past it that never fills. */
     contextAutoPast: 'Compacts by itself at {n}% · {x} past the line',
+    /** The auto-compact limit: its row, and the rows of its menu. */
+    contextLimit: 'Auto-compact at',
+    contextLimitNote: 'Lower is faster, but summarizes sooner. Shared by every {model} quant and conversation.',
+    contextLimitWaits: 'The work that runs now keeps the old limit.',
+    contextLimitAuto: 'Auto',
+    contextLimitNow: 'Would compact now',
+    /** A saved limit past the line where the model compacts anyway. */
+    contextLimitOver: 'Same as Auto here',
+    contextLimitFailed: 'Could not save the auto-compact limit',
     partFiles: 'Files and memory',
     partRules: 'Rules and AGENTS.md',
     partSkills: 'Skills and workflows',

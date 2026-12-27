@@ -113,6 +113,7 @@ import {
   sentViews,
   storedPictureChars,
 } from './attachment-rule.js';
+import { autoCompactLimit, compactsAtPercent, sameAutoCompactLimits, withAutoCompactLimit } from './auto-compact.js';
 import type { BrowserService } from './browser-host/service.js';
 import {
   copyBrowserShotsAsync,
@@ -1341,6 +1342,7 @@ export class ChatService {
         extraCaCerts: options.extraCaCerts,
         username: options.username,
         maxAnswerTokens: () => this.workSettings.maxAnswerTokens,
+        autoCompactTokens: () => this.workSettings.autoCompactTokens,
         sessionDir: (id) => this.sessionDir('chat', id),
         listener: this.listenerFor('chat'),
       }),
@@ -1353,6 +1355,7 @@ export class ChatService {
         loginPath: options.workLoginPath,
         claudeCode: () => this.workSettings.claudeCode,
         maxAnswerTokens: () => this.workSettings.maxAnswerTokens,
+        autoCompactTokens: () => this.workSettings.autoCompactTokens,
         tempRoots: this.tempRoots,
         refused: this.folderRules.refused.map((f) => realFolder(f)),
         checkCwd: (path) => checkWorkFolder(path, this.folderRules),
@@ -1377,6 +1380,7 @@ export class ChatService {
         extraCaCerts: options.extraCaCerts,
         username: options.username,
         maxAnswerTokens: () => this.workSettings.maxAnswerTokens,
+        autoCompactTokens: () => this.workSettings.autoCompactTokens,
         sessionDir: (id) => this.sessionDir('personal', id),
         listener: this.personalListener(),
       }),
@@ -1923,8 +1927,8 @@ export class ChatService {
   /**
    * Saves the Work settings. A change of `claudeCode` marks the Work host stale: an idle agent stops at once, a
    * running answer keeps the agent it started with, and the next start reads the new value. A change of
-   * `maxAnswerTokens` does the same to both hosts, but it also waits for a paused run; the other two settings never
-   * touch Chat.
+   * `maxAnswerTokens` or `autoCompactTokens` does the same to every host, but it also waits for a paused run; the
+   * other two settings never touch Chat.
    * `defaultPermissionMode` keeps the laws of a conversation's mode: a move down is in memory in this tick (the New
    * screen and the next create see it at once), calls back a raise that waits, and answers once it is on disk; a raise
    * needs `up` (the confirm's answer), is written before memory takes it, and is refused when another request named
@@ -1966,9 +1970,13 @@ export class ChatService {
         patch.maxAnswerTokens !== undefined && this.maxAnswerTokensEpoch === maxAnswerTokensEpoch
           ? patch.maxAnswerTokens
           : null;
+      // No epoch: a save names one model, so an older one still counts, and the saves run in order.
+      const limit = patch.autoCompactTokens;
       const next: WorkSettings = { ...this.workSettings };
       if (code !== null) next.claudeCode = code;
       if (answerTokens !== null) next.maxAnswerTokens = answerTokens;
+      if (limit !== undefined)
+        next.autoCompactTokens = withAutoCompactLimit(next.autoCompactTokens, limit.base, limit.tokens);
       if (raise !== null) next.defaultPermissionMode = raise;
       await this.saveWorkSettings(next);
       // Only what this save changed, and only where no newer request named the field since.
@@ -1976,14 +1984,17 @@ export class ChatService {
       if (code !== null && this.claudeCodeEpoch === claudeCodeEpoch) live.claudeCode = code;
       if (answerTokens !== null && this.maxAnswerTokensEpoch === maxAnswerTokensEpoch)
         live.maxAnswerTokens = answerTokens;
+      live.autoCompactTokens = next.autoCompactTokens;
       const raised = raise !== null && this.defaultEpoch === defaultEpoch ? raise : null;
       if (raised !== null) live.defaultPermissionMode = raised;
       const stale = live.claudeCode !== this.workSettings.claudeCode;
-      const answerStale = live.maxAnswerTokens !== this.workSettings.maxAnswerTokens;
+      const tokensStale =
+        live.maxAnswerTokens !== this.workSettings.maxAnswerTokens ||
+        !sameAutoCompactLimits(live.autoCompactTokens, this.workSettings.autoCompactTokens);
       const moved = live.defaultPermissionMode !== this.workSettings.defaultPermissionMode;
       this.workSettings = live;
       if (stale) this.hosts.work.markStale();
-      if (answerStale) for (const mode of CHAT_MODES) this.hosts[mode].markStaleSoon();
+      if (tokensStale) for (const mode of CHAT_MODES) this.hosts[mode].markStaleSoon();
       if (moved) {
         this.draft.epoch += 1;
         this.scheduleState();
@@ -2005,7 +2016,8 @@ export class ChatService {
     if (
       next.claudeCode === saved.claudeCode &&
       next.defaultPermissionMode === saved.defaultPermissionMode &&
-      next.maxAnswerTokens === saved.maxAnswerTokens
+      next.maxAnswerTokens === saved.maxAnswerTokens &&
+      sameAutoCompactLimits(next.autoCompactTokens, saved.autoCompactTokens)
     ) {
       return;
     }
@@ -3241,8 +3253,10 @@ export class ChatService {
    * The Context panel: the agent's split of the context while the conversation is loaded in the running agent, else
    * the split its context record kept while that record holds, else its session folder's; the messages by kind from
    * that folder. With no record that holds, the engine's own count of the newest turn is taken when its trace rows
-   * check out. When the engine sized that turn's final call message by message, every part is its exact size. Never
-   * starts or loads the agent; answers while the conversation works too.
+   * check out. When the engine sized that turn's final call message by message, every part is its exact size. The
+   * threshold is the running agent's own, with the next start's beside it when a changed setting waits for that start;
+   * with no agent it is the next start's.
+   * Never starts or loads the agent; answers while the conversation works too.
    */
   async context(id: string): Promise<ConversationContext> {
     this.assertOpen();
@@ -3270,7 +3284,35 @@ export class ChatService {
         : null;
     const used = conversation.contextUsed();
     const compacted = compactedSummary(conversation.shownEntries());
-    return conversationContext(info, used, conversation.contextMeasured(), kept, disk, threshold, exact, compacted);
+    const answer = conversationContext(
+      info,
+      used,
+      conversation.contextMeasured(),
+      kept,
+      disk,
+      threshold,
+      exact,
+      compacted,
+    );
+    const { parts } = answer;
+    // Also when the read of the running agent failed: that agent still has the old threshold.
+    const loaded = live !== null || this.hosts[mode].isLoaded(id);
+    if (parts === null || (loaded && !this.hosts[mode].startsAnew())) return answer;
+    const next = await this.nextThreshold(mode, conversation.info.modelId);
+    if (next === null || next === parts.autoCompactPercent) return answer;
+    return { ...answer, parts: { ...parts, [loaded ? 'nextCompactPercent' : 'autoCompactPercent']: next } };
+  }
+
+  /**
+   * Where the agent's next start compacts a conversation of the model; null when a source of the user's own may say, or
+   * while the engine does not serve the model.
+   */
+  private async nextThreshold(mode: ChatMode, modelId: string): Promise<number | null> {
+    const [own, endpoint] = await Promise.all([this.agentThreshold(mode, null), this.endpoint()]);
+    const base = endpoint?.models.find((m) => m.name === modelId)?.base;
+    if (own === null || base === undefined) return null;
+    const limit = autoCompactLimit(this.workSettings.autoCompactTokens, base);
+    return compactsAtPercent(limit, this.windows.get(modelId) ?? null);
   }
 
   /** The agent's session folder of the conversation; null when it is not found. */

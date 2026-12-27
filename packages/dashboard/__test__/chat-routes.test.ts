@@ -294,7 +294,12 @@ describe('Chat routes — the Work settings', () => {
       const reply = await call('GET', path);
       return reply.ok && reply.body;
     };
-    expect(await read()).toEqual({ claudeCode: true, defaultPermissionMode: 'ask', maxAnswerTokens: 65536 });
+    expect(await read()).toEqual({
+      claudeCode: true,
+      defaultPermissionMode: 'ask',
+      maxAnswerTokens: 65536,
+      autoCompactTokens: {},
+    });
     for (const body of [
       {},
       { claudeCode: 'false' },
@@ -308,18 +313,34 @@ describe('Chat routes — the Work settings', () => {
     ]) {
       expect([body, failureOf(await call('PUT', path, body)).code]).toEqual([body, 'E_BAD_REQUEST']);
     }
-    expect(await read()).toEqual({ claudeCode: true, defaultPermissionMode: 'ask', maxAnswerTokens: 65536 });
+    expect(await read()).toEqual({
+      claudeCode: true,
+      defaultPermissionMode: 'ask',
+      maxAnswerTokens: 65536,
+      autoCompactTokens: {},
+    });
     const put = await call('PUT', path, { claudeCode: false });
-    expect(put.ok && put.body).toEqual({ claudeCode: false, defaultPermissionMode: 'ask', maxAnswerTokens: 65536 });
+    expect(put.ok && put.body).toEqual({
+      claudeCode: false,
+      defaultPermissionMode: 'ask',
+      maxAnswerTokens: 65536,
+      autoCompactTokens: {},
+    });
     expect(JSON.parse(readFileSync(join(base, 'chat', 'work-settings.json'), 'utf8'))).toEqual({
       version: 1,
       claudeCode: false,
       defaultPermissionMode: 'ask',
       maxAnswerTokens: 65536,
+      autoCompactTokens: {},
     });
     await runtime.close();
     start('chat-basic');
-    expect(await read()).toEqual({ claudeCode: false, defaultPermissionMode: 'ask', maxAnswerTokens: 65536 });
+    expect(await read()).toEqual({
+      claudeCode: false,
+      defaultPermissionMode: 'ask',
+      maxAnswerTokens: 65536,
+      autoCompactTokens: {},
+    });
   });
 
   // Mutation: a raise of the default saved without the confirm's `up`.
@@ -331,14 +352,25 @@ describe('Chat routes — the Work settings', () => {
       expect([body, refused.code, refused.reason]).toEqual([body, 'E_CONFLICT', 'mode-changed']);
     }
     const up = await call('PUT', path, { defaultPermissionMode: 'bypass', up: true });
-    expect(up.ok && up.body).toEqual({ claudeCode: true, defaultPermissionMode: 'bypass', maxAnswerTokens: 65536 });
+    expect(up.ok && up.body).toEqual({
+      claudeCode: true,
+      defaultPermissionMode: 'bypass',
+      maxAnswerTokens: 65536,
+      autoCompactTokens: {},
+    });
     const down = await call('PUT', path, { defaultPermissionMode: 'auto' });
-    expect(down.ok && down.body).toEqual({ claudeCode: true, defaultPermissionMode: 'auto', maxAnswerTokens: 65536 });
+    expect(down.ok && down.body).toEqual({
+      claudeCode: true,
+      defaultPermissionMode: 'auto',
+      maxAnswerTokens: 65536,
+      autoCompactTokens: {},
+    });
     expect(JSON.parse(readFileSync(join(base, 'chat', 'work-settings.json'), 'utf8'))).toEqual({
       version: 1,
       claudeCode: true,
       defaultPermissionMode: 'auto',
       maxAnswerTokens: 65536,
+      autoCompactTokens: {},
     });
   });
 });
