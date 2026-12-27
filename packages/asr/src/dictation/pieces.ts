@@ -128,25 +128,25 @@ export function splitDictation(text: string, limit = 300): Piece[] {
   );
 }
 
-/** Join cleaned pieces with the white space their source had there: a paragraph, an indented line, a space or nothing. */
-export function joinDictation(pieces: readonly Piece[]): string {
+/** How much a gap separates: a paragraph, a line, a space or nothing. */
+const strength = (gap: string) => (gap.includes('\n\n') ? 3 : gap.includes('\n') ? 2 : gap ? 1 : 0);
+
+/**
+ * Join cleaned pieces with the white space their source had there, around a piece that is empty now the stronger one.
+ * A piece that got lines of its own, such as a list, also stands on its own lines.
+ */
+export function joinDictation(pieces: readonly (Piece & { newLines?: boolean })[]): string {
   let result = '';
-  let previous = '';
-  let gap = 0;
-  let indent = '';
-  for (const { text, after } of pieces) {
+  let gap = '';
+  let apart = false;
+  for (const { text, after, newLines = false } of pieces) {
     if (text) {
-      if (previous) {
-        const lines = previous.includes('\n') || text.includes('\n') ? 2 : 0;
-        result += ['', ' ', '\n', '\n\n'][Math.max(gap, lines)] + indent;
-      }
+      if (result) result += (apart || newLines) && strength(gap) < 2 ? '\n' : gap;
       result += text;
-      previous = text;
-      gap = 0;
-      indent = '';
+      gap = '';
+      apart = newLines;
     }
-    if (after.includes('\n')) indent = after.slice(after.lastIndexOf('\n') + 1);
-    gap = Math.max(gap, after.includes('\n\n') ? 3 : after.includes('\n') ? 2 : after ? 1 : 0);
+    if (strength(after) >= strength(gap)) gap = after;
   }
   return result;
 }

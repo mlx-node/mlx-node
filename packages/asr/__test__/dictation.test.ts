@@ -157,10 +157,17 @@ describe('splitting and joining', () => {
     ['numbers', '3,000 ', 301],
     ['Chinese', '今天的会议三点开始，请提前发资料。', 20],
     ['an indented list', '- Ship it tomorrow.\n  - 请勿提前发布。\n', 3],
+    ['two languages on a line', 'First line.\nIt is done. 谢谢大家。 ', 3],
   ])('gives %s back with the white space it had', async (_, words, count) => {
     const text = words.repeat(count).trim();
     expect(splitDictation(text).length).toBeGreaterThan(1);
     expect((await runDictation({ task: 'transcribe', text }, echo)).text).toBe(text);
+  });
+
+  it('puts an answer that became a list on lines of its own', async () => {
+    const complete = replies('<output>- One\n- two three</output>', '<output>四五六。</output>');
+    const { text } = await runDictation({ task: 'transcribe', text: 'One two three. 四五六。' }, complete);
+    expect(text).toBe('- One\n- two three\n四五六。');
   });
 
   it.each(['One two three. 嗯。\n\nFour five six.', 'One two three.\n\n嗯。Four five six.'])(

@@ -50,7 +50,7 @@ function keptOriginal(what: string, error: unknown): DictationWarning {
 async function cleanUp(input: InputOf<'transcribe'>, complete: DictationCompletion): Promise<DictationResult> {
   const warnings: DictationWarning[] = [];
   const parts = splitDictation(input.text, input.pieceWords);
-  const cleaned: Piece[] = [];
+  const cleaned: (Piece & { newLines?: boolean })[] = [];
   const dictation = input.taskPrompt?.trim() ? 'custom' : 'built-in';
   let answered = false;
   let failure: { error: unknown } | undefined;
@@ -62,7 +62,7 @@ async function cleanUp(input: InputOf<'transcribe'>, complete: DictationCompleti
       const answer = cleanReply(reply, { source: text, dictation });
       // Empty tags say that nothing is left; an empty reply is a model that failed.
       if (answer || (reply.includes('<output>') && onlyFillers(text))) {
-        cleaned.push({ text: answer, after });
+        cleaned.push({ text: answer, after, newLines: answer.split('\n').length > text.split('\n').length });
         answered = true;
         continue;
       }

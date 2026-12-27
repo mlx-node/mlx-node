@@ -4,6 +4,7 @@ import {
   useEffect,
   useEffectEvent,
   useLayoutEffect,
+  useReducer,
   useRef,
   useState,
   type ReactElement,
@@ -114,7 +115,7 @@ interface Result {
 export interface PanelControl {
   /** The panel holds a recording or words: only Cancel, Back and × may drop them. */
   held: boolean;
-  /** An instruction is written: a control that takes the focus by itself must not close the panel. */
+  /** An instruction is written: a press or a focus outside must not close the panel. */
   typed: boolean;
   /** Ends a recording; nothing in the other steps. */
   finish: () => void;
@@ -784,6 +785,15 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
       stop();
     };
   }, []);
+
+  // The first step shows the selected words, and the user may select others while an instruction keeps it open.
+  const [, look] = useReducer((n: number) => n + 1, 0);
+  const starting = stage === 'start';
+  useEffect(() => {
+    if (!starting) return;
+    document.addEventListener('selectionchange', look);
+    return () => document.removeEventListener('selectionchange', look);
+  }, [starting]);
 
   // A speech model added while a clip waits for one is in the list then.
   useEffect(() => {

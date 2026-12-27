@@ -6,7 +6,8 @@ import { isWhitespace } from './text-scan';
 const UNSPACED =
   /^[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script_Extensions=Thai}\p{Script_Extensions=Lao}\p{Script_Extensions=Khmer}\p{Script_Extensions=Myanmar}]$/u;
 
-const LETTER_OR_DIGIT = /^[\p{L}\p{N}]$/u;
+/** With the marks that are vowels in Hindi or Thai. */
+const LETTER_OR_DIGIT = /^[\p{L}\p{M}\p{N}]$/u;
 
 const OPENING = '([{<«‹“‘„‚¿¡';
 const CLOSING = ')]}>»›”’.,;:!?…%،؛؟।॥';
