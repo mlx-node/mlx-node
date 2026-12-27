@@ -4311,8 +4311,9 @@ export default function Chat(): ReactElement {
                 voice={
                   present && (remote?.active.mode ?? 'local') === 'local' ? (
                     <DictationButton
-                      key={`${hostScope}:${threadKey}`}
+                      key={hostScope}
                       area={composerRef}
+                      thread={threadKey}
                       model={modelValue}
                       value={draft}
                       read={() => readDraft(place)}

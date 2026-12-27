@@ -33,6 +33,8 @@ conversation by itself. A clip ends after two minutes.
   go in as you said them.
 - If a step fails, your recording and the recognized words stay in the panel:
   **Try again** repeats only that step. Closing the panel deletes them.
+- You can open another conversation while Portato works. The panel stays, and
+  the text goes into the draft you see.
 - If you hide or minimize the window or lock the screen while you speak, the
   microphone turns off at once and Portato works with the part it has.
 - **Voice settings** holds your main language, the speech model, a vocabulary,

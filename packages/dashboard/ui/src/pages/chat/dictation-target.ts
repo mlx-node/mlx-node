@@ -5,6 +5,8 @@ import { isWhitespace } from '../../lib/text-scan';
 
 /** The draft and the selection in it; `start` is `end` when nothing is selected. */
 export interface DraftView {
+  /** The conversation of the draft. */
+  thread: string;
   value: string;
   start: number;
   end: number;
@@ -41,37 +43,76 @@ export function watchCaret(area: HTMLTextAreaElement): () => void {
 }
 
 /** The draft with its selection, less the white space around the selected words: a triple click takes the line break. */
-export function viewDraft(area: HTMLTextAreaElement, value: string): DraftView {
+export function viewDraft(area: HTMLTextAreaElement, thread: string, value: string): DraftView {
   let start = Math.min(area.selectionStart, value.length);
   let end = Math.min(area.selectionEnd, value.length);
-  if (end === 0 && !touched.has(area)) return { value, start: value.length, end: value.length };
-  if (start === end) return { value, start, end };
+  if (end === 0 && !touched.has(area)) return { thread, value, start: value.length, end: value.length };
+  if (start === end) return { thread, value, start, end };
   while (end > start && isWhitespace(value.charAt(end - 1))) end -= 1;
   while (start < end && isWhitespace(value.charAt(start))) start += 1;
-  return { value, start, end };
+  return { thread, value, start, end };
 }
 
-/** Where the words of `view` that `scope` replaces are in `value` now, or null when they changed or are in doubt. */
-function findRange(scope: Scope, view: DraftView, value: string): { start: number; end: number } | null {
-  if (scope === 'draft') return value === view.value ? { start: 0, end: value.length } : null;
-  const source = view.value.slice(view.start, view.end);
-  if (source === '') return null;
-  const rest = view.value.slice(view.start);
-  // The text before and in the selection is the same, or the text in and after it.
-  const starts: number[] = [];
-  if (value.startsWith(view.value.slice(0, view.end))) starts.push(view.start);
-  if (value.endsWith(rest)) starts.push(value.length - rest.length);
-  const [start] = starts;
-  if (start === undefined || starts.some((other) => other !== start)) return null;
-  const end = start + source.length;
+/** The words that a request works on, followed through the edits of their draft. */
+export interface Origin extends DraftView {
+  /** The draft is not as it was. */
+  edited: boolean;
+  /** The words are not as they were. */
+  lost: boolean;
+  /** Only a part of a word was selected there. */
+  splitsWord: { start: boolean; end: boolean };
+}
+
+export function originOf(view: DraftView): Origin {
+  const { value, start, end } = view;
+  return {
+    ...view,
+    edited: false,
+    lost: false,
+    splitsWord: { start: isInsideWord(value, start), end: isInsideWord(value, end) },
+  };
+}
+
+function sharedStart(a: string, b: string, max: number): number {
+  let at = 0;
+  while (at < max && a.charAt(at) === b.charAt(at)) at += 1;
+  return at;
+}
+
+/** `origin` after the edit that made `now`. The caret stands after what was typed, so equal words are no trouble. */
+export function follow(origin: Origin, now: DraftView): Origin {
+  const { value } = origin;
+  if (now.thread !== origin.thread || now.value === value) return origin;
+  let kept = now.value.length - now.end;
+  if (now.start !== now.end || !value.endsWith(now.value.slice(now.end))) {
+    // Not typed there: the longest end that both have.
+    kept = 0;
+    const most = Math.min(value.length, now.value.length);
+    while (kept < most && value.at(-1 - kept) === now.value.at(-1 - kept)) kept += 1;
+  }
+  const editEnd = value.length - kept;
+  const editStart = sharedStart(value, now.value, Math.min(editEnd, now.value.length - kept));
+  const next = { ...origin, value: now.value, edited: true };
+  if (origin.lost || origin.end <= editStart) return next;
+  if (origin.start < editEnd) return { ...next, lost: true };
+  const moved = now.value.length - value.length;
+  return { ...next, start: origin.start + moved, end: origin.end + moved };
+}
+
+/** What `scope` replaces in `now`, or null when that changed. */
+function findRange(scope: Scope, origin: Origin, now: DraftView): { start: number; end: number } | null {
+  if (now.thread !== origin.thread) return null;
+  if (scope === 'draft') return origin.edited ? null : { start: 0, end: now.value.length };
+  const { start, end, splitsWord } = origin;
+  if (origin.lost || start === end) return null;
   // "May 1" is not in "May 10", though its letters are.
-  const grew = (at: number, before: number): boolean => isInsideWord(value, at) && !isInsideWord(view.value, before);
-  return grew(start, view.start) || grew(end, view.end) ? null : { start, end };
+  if (isInsideWord(now.value, start) && !splitsWord.start) return null;
+  return isInsideWord(now.value, end) && !splitsWord.end ? null : { start, end };
 }
 
 /** Where `text` goes: over the words it was made from, else at the caret of `now`. */
-export function place(text: string, scope: Scope, made: DraftView, now: DraftView): Placement {
-  const range = scope === 'insert' ? null : findRange(scope, made, now.value);
+export function place(text: string, scope: Scope, origin: Origin, now: DraftView): Placement {
+  const range = scope === 'insert' ? null : findRange(scope, follow(origin, now), now);
   if (range !== null) return { scope, ...range, text, moved: false };
   const at = now.end;
   const before = boundarySpace(now.value.slice(0, at), text);

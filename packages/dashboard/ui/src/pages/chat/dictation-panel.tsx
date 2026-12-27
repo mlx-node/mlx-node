@@ -44,7 +44,7 @@ import {
 } from '../../lib/voice-prefs';
 import { onWindowHidden } from '../../lib/window-hidden';
 import { CLIP_SECONDS, MicError, recordClip, type Capture } from './dictation-audio';
-import { place, type DraftView, type Placement, type Scope } from './dictation-target';
+import { follow, originOf, place, type DraftView, type Origin, type Placement, type Scope } from './dictation-target';
 import styles from './dictation.module.css';
 
 const copy = CHAT.voice;
@@ -88,7 +88,6 @@ interface Job {
   /** What Rewrite changes. */
   selection: string;
   scope: Scope;
-  view: DraftView;
   targetLanguage: string;
   /** The microphone stopped by itself, so the clip may miss words. */
   cut: boolean;
@@ -109,7 +108,6 @@ interface Result {
   text: string;
   warnings: Warning[];
   scope: Scope;
-  view: DraftView;
 }
 
 /** What the button around the panel may ask of it. */
@@ -603,6 +601,8 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
   const [words, setWords] = useState<string | null>(null);
   const [failure, setFailure] = useState<Failure | null>(null);
   const [result, setResult] = useState<Result | null>(null);
+  /** The words of the job in the draft of now. */
+  const [origin, setOrigin] = useState<Origin | null>(null);
   /** What went into the draft; the panel shows it while it fades out. */
   const [applied, setApplied] = useState<Placement | null>(null);
   /** The recording and its words outlive a failed step: Try again repeats only that step. */
@@ -636,7 +636,7 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
   };
 
   const show = (made: Job, text: string, warnings: Warning[], scope: Scope): void => {
-    setResult({ text, warnings: made.cut ? ['cut', ...warnings] : warnings, scope, view: made.view });
+    setResult({ text, warnings: made.cut ? ['cut', ...warnings] : warnings, scope });
     setStage('result');
   };
 
@@ -696,6 +696,7 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
     const now = read();
     const selected = now.start !== now.end;
     const source = selected ? now.value.slice(now.start, now.end) : now.value;
+    setOrigin(originOf(now));
     const over: Scope = selected ? 'selection' : hasNonWhitespace(source) ? 'draft' : 'insert';
     return {
       task: wanted,
@@ -705,7 +706,6 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
       selection: source,
       // Speech goes in at the caret; only an instruction works on the draft around it.
       scope: spoken && wanted !== 'rewrite' && !selected ? 'insert' : over,
-      view: now,
       targetLanguage: chosen.targetLanguage,
       cut,
     };
@@ -816,7 +816,10 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
   useEffect(() => onWindowHidden(() => onHidden()), []);
 
   const now = view();
-  const placement = applied ?? (result === null ? null : place(result.text, result.scope, result.view, now));
+  const followed = origin === null ? null : follow(origin, now);
+  if (followed !== origin) setOrigin(followed);
+  const placement =
+    applied ?? (result === null || followed === null ? null : place(result.text, result.scope, followed, now));
   const shown = settings ? 'settings' : stage;
   // A step that comes back gets a new pane also while its old one still leaves, so it takes the focus and its height.
   const [turn, setTurn] = useState({ shown, count: 0 });
@@ -866,7 +869,7 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
         />
       );
     }
-    if (stage === 'result' && result !== null && placement !== null) {
+    if (stage === 'result' && result !== null && followed !== null && placement !== null) {
       return (
         <ResultStage
           result={result}
@@ -874,7 +877,7 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
           onText={(text) => setResult({ ...result, text })}
           onBack={() => toStart(null)}
           onApply={() => {
-            const last = place(result.text, result.scope, result.view, view());
+            const last = place(result.text, result.scope, followed, view());
             setApplied(last);
             onApply(last);
           }}

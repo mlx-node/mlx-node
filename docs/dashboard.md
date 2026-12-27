@@ -4224,6 +4224,9 @@ page ── clip ──▶ POST /api/dictation/transcribe ── /v1/audio/trans
   the text model gets the list. **Rules** of the user add to the built-in prompt and never replace it.
 - **A long text goes in parts.** A part that failed keeps its words and gives the warning `kept-original`. When every part
   failed, the call fails with the reason.
+- **The panel follows the user.** It stays open when the conversation changes, and its text goes into the draft that
+  shows. The words it replaces are followed through each edit of their draft (`follow` in
+  `ui/src/pages/chat/dictation-target.ts`). When they changed, the text goes in at the cursor, with a note.
 - **A hidden window is told to the page.** Hiding or minimizing the window, a locked screen and sleep keep the page
   alive, so MAIN tells it (`WINDOW_HIDDEN_MESSAGE` in `packages/desktop/src/main/window-policy.ts`) and a recording does
   not go on unseen. A

@@ -10,6 +10,8 @@ import styles from './dictation.module.css';
 
 export interface DictationButtonProps {
   area: RefObject<HTMLTextAreaElement | null>;
+  /** The conversation of the draft. The panel stays open when it changes, and its text goes into the draft shown. */
+  thread: string;
   /** The text model of the composer. Null: speech goes in as it was said. */
   model: string | null;
   /** The draft; a change of it draws the panel again. */
@@ -29,7 +31,7 @@ function typeInto(area: HTMLTextAreaElement, { start, end, text }: Placement): b
 }
 
 /** The microphone of the composer and its panel. The panel never sends: its text goes into the draft. */
-export function DictationButton({ area, model, read, onChange }: DictationButtonProps): ReactElement {
+export function DictationButton({ area, thread, model, read, onChange }: DictationButtonProps): ReactElement {
   const [open, setOpen] = useState(false);
   /** One panel for each time it opens; it stays drawn while it fades out. */
   const [visit, setVisit] = useState(0);
@@ -44,7 +46,9 @@ export function DictationButton({ area, model, read, onChange }: DictationButton
   const view = (): DraftView => {
     const node = area.current;
     const text = read();
-    return node === null ? { value: text, start: text.length, end: text.length } : viewDraft(node, text);
+    return node === null
+      ? { thread, value: text, start: text.length, end: text.length }
+      : viewDraft(node, thread, text);
   };
 
   const close = (): void => {

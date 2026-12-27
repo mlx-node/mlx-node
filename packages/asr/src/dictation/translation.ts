@@ -32,6 +32,14 @@ const SCRIPTS: Record<string, RegExp> = {
   Sinh: /\p{Script=Sinhala}/u,
 };
 
+/** The letters that a Japanese or Korean sentence has beside Han characters. */
+const KANA_OR_HANGUL: Record<string, RegExp> = {
+  Jpan: /[\p{Script=Hiragana}\p{Script=Katakana}]/u,
+  Kore: /\p{Script=Hangul}/u,
+};
+/** A shorter text may be a noun, such as 会議室. */
+const HAN_SENTENCE = 5;
+
 // Function words and greetings that tell Latin languages apart. Shared words score for every language that has them.
 const COMMON_WORDS = Object.entries({
   en: 'the a an and or but if then else when where why how what who which is are am was were be been do does did have has had will would can could should may might must to of in on at by from with without this that these those i me my we us our you your he she it its they them their good morning goodbye hello hi night evening day week month year time work life world friends people person man woman new old big small long short high low early late right left next last first second best better worse worst nice happy sad easy hard free full sure real great little own same different thank thanks please yes no son comment con non est english',
@@ -53,7 +61,7 @@ const MAX_NAME_WORDS = 4;
 function targetScript(target: string) {
   const script = languageScript(target) ?? '';
   const pattern = SCRIPTS[script];
-  return { latin: script === 'Latn', has: pattern && ((ch: string) => pattern.test(ch)) };
+  return { latin: script === 'Latn', has: pattern && ((ch: string) => pattern.test(ch)), own: KANA_OR_HANGUL[script] };
 }
 
 /** Runs of letters, also cut where Latin meets another script. */
@@ -106,12 +114,13 @@ export function untranslated(source: string, result: string, target: string): bo
   const from = fold(source);
   const to = fold(result);
   if (!from || !to) return false;
-  const { latin, has } = targetScript(target);
+  const { latin, has, own } = targetScript(target);
   if (!has) return from === to;
   const before = share(source, has);
   const after = share(result, has);
-  // Mostly kanji, but kana shows that it is Japanese.
+  // Han characters are shared: kana shows that a source is not Chinese, and a sentence without them is not Japanese.
   if (from === to && hasThirdScript(source, has)) return true;
+  if (from === to && own && before.words > HAN_SENTENCE && !Array.from(source).some((ch) => own.test(ch))) return true;
   if (!latin && before.part >= 0.5) return false;
   const foreign = latin || hasOtherScript(source, has);
   if (from === to) return foreign;
