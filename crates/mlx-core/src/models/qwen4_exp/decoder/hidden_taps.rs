@@ -130,9 +130,17 @@ impl HiddenTaps {
         self.keep = rows;
     }
 
+    pub(super) fn keep(&self) -> Option<usize> {
+        self.keep
+    }
+
     /// Skip tapping passes whose end row is `<= cutoff`; `None` disables skipping.
     pub(super) fn set_skip_before_row(&mut self, row: Option<usize>) {
         self.skip_before_row = row;
+    }
+
+    pub(super) fn skip_before_row(&self) -> Option<usize> {
+        self.skip_before_row
     }
 
     /// A pass starts at its first layer.

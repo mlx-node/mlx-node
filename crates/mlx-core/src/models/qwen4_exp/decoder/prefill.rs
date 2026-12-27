@@ -577,6 +577,35 @@ impl Decoder {
         CudaGraphsGuard::disable_if(active && super::super::cuda_qwen4_fast_enabled())
     }
 
+    fn hidden_taps_keep(&self) -> Option<usize> {
+        self.hidden_taps
+            .as_ref()
+            .and_then(hidden_taps::HiddenTaps::keep)
+    }
+
+    fn hidden_taps_skip_before_row(&self) -> Option<usize> {
+        self.hidden_taps
+            .as_ref()
+            .and_then(hidden_taps::HiddenTaps::skip_before_row)
+    }
+
+    /// Poll background `DirectFill` completion and, once all direct identity
+    /// slots and prefill device slots are ready across `0..layers`, drain any
+    /// retained slot readers so layer-grouped SSD KV prefill can engage
+    /// `DeviceRouteMode::DirectIdentity`.
+    fn try_enable_layer_prefill_direct_identity(&mut self, layers: usize) -> Result<bool> {
+        if !self.weights.refresh_direct_fill_ready() {
+            return Ok(false);
+        }
+        if !(self.weights.direct_identity_ready(layers)
+            && self.weights.prefill_device_slots_ready(layers))
+        {
+            return Ok(false);
+        }
+        self.weights.complete_device_readers()?;
+        Ok(true)
+    }
+
     /// A whole prompt: layer-major groups (the last with the tail) when
     /// [`Decoder::group_limit`] allows them, else one window at a time with
     /// the next window's rows requested while this one runs. The admitted
@@ -585,6 +614,20 @@ impl Decoder {
         let _cuda_graphs_guard = Self::cuda_prefill_graphs_guard(tokens.len() > 1);
         self.pre_reserve_flat_kv_for_prefill(tokens.len())?;
         let prev_capture = self.set_capture_chunk_hidden(ChunkHiddenCapture::Off);
+        let prev_skip = self.hidden_taps_skip_before_row();
+        let applied_auto_skip = if prev_skip.is_none()
+            && let Some(keep) = self.hidden_taps_keep()
+        {
+            let cutoff = self
+                .history
+                .len()
+                .saturating_add(tokens.len())
+                .saturating_sub(keep);
+            self.set_hidden_taps_skip_before_row(Some(cutoff));
+            true
+        } else {
+            false
+        };
         let result = (|| -> Result<MxArray> {
             if let Some(logits) = self.try_prefill_ssd_kv_layer_grouped(tokens, true)? {
                 return Ok(logits);
@@ -625,6 +668,9 @@ impl Decoder {
             }
             logits.ok_or_else(|| Error::from_reason("Empty qwen4_exp prefill"))
         })();
+        if applied_auto_skip {
+            self.set_hidden_taps_skip_before_row(prev_skip);
+        }
         self.set_capture_chunk_hidden(prev_capture);
         result
     }
@@ -2600,6 +2646,32 @@ impl Decoder {
             return Ok(None);
         }
         let _cuda_graphs_guard = Self::cuda_prefill_graphs_guard(tokens.len() > 1);
+        let prev_skip = self.hidden_taps_skip_before_row();
+        let applied_auto_skip = if prev_skip.is_none()
+            && let Some(keep) = self.hidden_taps_keep()
+        {
+            let cutoff = self
+                .history
+                .len()
+                .saturating_add(tokens.len())
+                .saturating_sub(keep);
+            self.set_hidden_taps_skip_before_row(Some(cutoff));
+            true
+        } else {
+            false
+        };
+        let result = self.try_prefill_ssd_kv_layer_grouped_inner(tokens, project_final);
+        if applied_auto_skip {
+            self.set_hidden_taps_skip_before_row(prev_skip);
+        }
+        result
+    }
+
+    fn try_prefill_ssd_kv_layer_grouped_inner(
+        &mut self,
+        tokens: &[u32],
+        project_final: bool,
+    ) -> Result<Option<MxArray>> {
         self.clear_ssd_kv_prefetch_history();
         if tokens.iter().any(|&t| t as usize >= self.config.vocab_size) {
             return Err(Error::from_reason(
@@ -2751,9 +2823,8 @@ impl Decoder {
             return Err(err);
         }
 
-        let direct_identity = !super::super::cuda_qwen4_fast_enabled()
-            && self.weights.direct_identity_ready(layers)
-            && !self.weights.direct_fill_pending()
+        let direct_identity_static_ok = !super::super::cuda_qwen4_fast_enabled()
+            && self.weights.plan.direct
             && self.gguf()
             && self.weights.embedding_is_bf16()
             && self.verification.is_none()
@@ -2765,19 +2836,25 @@ impl Decoder {
                 true,
             )
             && crate::engine::persistence::compiled_forward_backend_available()
-            && super::super::tf32_enabled()
-            && self.weights.prefill_device_slots_ready(layers);
-        if direct_identity && let Err(err) = self.weights.complete_device_readers() {
-            if let Some(ssd_kv) = &mut self.ssd_kv
-                && let Err(abort_err) = ssd_kv.abort_layer_prefill()
-            {
-                tracing::warn!(
-                    "Qwen4Exp ssd_kv_layer_prefill: abort_layer_prefill failed after complete_device_readers error: {abort_err}"
-                );
+            && super::super::tf32_enabled();
+        let mut direct_identity = if direct_identity_static_ok {
+            match self.try_enable_layer_prefill_direct_identity(layers) {
+                Ok(ready) => ready,
+                Err(err) => {
+                    if let Some(ssd_kv) = &mut self.ssd_kv
+                        && let Err(abort_err) = ssd_kv.abort_layer_prefill()
+                    {
+                        tracing::warn!(
+                            "Qwen4Exp ssd_kv_layer_prefill: abort_layer_prefill failed after complete_device_readers error: {abort_err}"
+                        );
+                    }
+                    self.reset();
+                    return Err(err);
+                }
             }
-            self.reset();
-            return Err(err);
-        }
+        } else {
+            false
+        };
 
         tracing::info!(
             "Qwen4Exp ssd_kv_layer_prefill: tokens={} blocks={} hot_slots={} groups={} width={} chunk_size={} chunks={} direct_identity={}",
@@ -2865,6 +2942,19 @@ impl Decoder {
 
                 for (c_idx, &(c_start, c_end)) in chunks.iter().enumerate() {
                     decoder.check_cancelled()?;
+                    if !direct_identity
+                        && direct_identity_static_ok
+                        && decoder.try_enable_layer_prefill_direct_identity(layers)?
+                    {
+                        direct_identity = true;
+                        tracing::info!(
+                            "Qwen4Exp ssd_kv_layer_prefill: DirectFill completed mid-prefill (group={}/{}, chunk={}/{}); switching to direct_identity=true",
+                            g_idx + 1,
+                            num_groups,
+                            c_idx + 1,
+                            chunks.len(),
+                        );
+                    }
                     let chunk_tokens = &tokens[c_start..c_end];
                     let next_chunk_tokens = chunks
                         .get(c_idx + 1)

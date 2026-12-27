@@ -6203,23 +6203,9 @@ impl Inner {
                 .decoder
                 .try_prefill_ssd_kv_layer_grouped(tokens, project_final)?
             {
-                let reached = tokens.len();
-                let cut_ok = self
-                    .prefix_states
-                    .turns
-                    .get(&seq)
-                    .is_some_and(|turn| turn.cold_pass(0, reached));
-                if self.should_capture_draft_window(seq) {
-                    let passes = self.decoder.take_hidden_taps();
-                    let queued = self.record_taps_range_to_draft_window(seq, &passes, 0, reached);
-                    self.record_earlier_draft_taps(seq, passes);
-                    self.reach_prefix_point(seq, reached, cut_ok);
-                    if queued {
-                        self.flush_live_draft_window_async(seq);
-                    }
-                } else {
-                    self.reach_prefix_point(seq, reached, cut_ok);
-                }
+                // Layer-grouped SSD KV prefill only runs when `seq` has no
+                // active prefix-state turn, so hidden taps stay in
+                // `self.decoder` for `draft_stepper()` to drain into the lane.
                 if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
                     ssd_kv.log_phase_delta("prefill_end");
                 }

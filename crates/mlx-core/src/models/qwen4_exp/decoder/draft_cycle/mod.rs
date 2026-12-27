@@ -1627,6 +1627,18 @@ impl<'a> DraftStepper<'a> {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    pub fn decoder_mut(&mut self) -> &mut Decoder {
+        self.decoder
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_verified_logits_lazy_for_test(&mut self, lazy: MxArray) {
+        if let Some(Verified::States { logits, .. }) = self.verified.as_mut() {
+            *logits = lazy;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_tree_enabled_for_test(&mut self, enabled: bool) {
         self.tree_enabled = enabled;
         if !enabled {
@@ -1836,7 +1848,13 @@ impl<'a> DraftStepper<'a> {
             )));
         }
         if !unsafe { mlx_sys::mlx_array_is_available(logits.as_raw_ptr()) } {
-            crate::array::synchronize();
+            if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                ssd_kv.sync_all_layers_for_commit("qwen4::draft::commit_verified_states")?;
+            } else {
+                crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                    "qwen4::draft::commit_verified_states",
+                )?;
+            }
         }
         let passes = self.decoder.take_hidden_taps();
         let rows = tapped_rows(&passes, position, position + keep)?;
@@ -1879,7 +1897,18 @@ impl<'a> DraftStepper<'a> {
         } else if self.decoder.ssd_kv.is_some() {
             self.decoder.abort_ssd_kv_prefetch();
             if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
-                ssd_kv.rollback_to_len(position + keep)?;
+                if keep == total_written && ssd_kv.request_tokens().len() == position + keep {
+                    ssd_kv.ensure_all_layers_gpu_quiescent_checked(
+                        "qwen4::draft::commit_verified_states",
+                    )?;
+                    ssd_kv.check_writer_health()?;
+                    ssd_kv.refresh_evicted_any_for_len(position + keep);
+                } else {
+                    let _ = ssd_kv.confirm_submitted_gpu_completed_checked(
+                        "qwen4::draft::commit_verified_states",
+                    )?;
+                    ssd_kv.rollback_to_len(position + keep)?;
+                }
             }
         }
         self.decoder.restore_state(state);
@@ -3399,9 +3428,6 @@ impl super::super::Inner {
     /// The draft's stepper over the active sequence, `rows` rows a verify;
     /// `None` without a draft.
     pub fn draft_stepper(&mut self, rows: usize) -> Result<Option<DraftStepper<'_>>> {
-        if let Some(seq) = self.active_seq {
-            self.drain_active_taps_to_lane(seq);
-        }
         let effective_context = self.effective_context_limit();
         let physical_limit = self.physical_context_limit();
         let ssd_kv_plan = self.ssd_kv_plan;
@@ -3443,6 +3469,11 @@ impl super::super::Inner {
                 .or_insert_with(|| DraftLane::new(&slot.model));
             lane.last_used_gen = use_gen;
             lane.metal_decode_ahead = None;
+            let active_passes = self.decoder.take_hidden_taps();
+            if !active_passes.is_empty() {
+                let keep = ring_rows(&slot.model);
+                lane.push_taps(active_passes, keep);
+            }
             if let Some(packed) = self.prefix_states.take_restored_draft_window(seq) {
                 let end = packed.end() as usize;
                 let history = self.decoder.history.as_slice();
@@ -6795,12 +6826,22 @@ impl crate::engine::dspark_turn::FlatDsparkBackend for super::super::Inner {
             })?
             .model
             .clone();
-        let last_logits = {
+        let total_len = self
+            .decoder
+            .history
+            .len()
+            .saturating_add(prefix.prefill_tokens.len());
+        let skip_before = total_len.saturating_sub(ring_rows(&draft_model));
+        self.decoder
+            .set_hidden_taps_skip_before_row(Some(skip_before));
+        let prefill_res = {
             let _context = crate::stream::StreamContext::new(stream);
             self.decoder
                 .prefill_prompt(&prefix.prefill_tokens)
                 .and_then(|logits| logits.squeeze(Some(&[1])))
-        }?;
+        };
+        self.decoder.set_hidden_taps_skip_before_row(None);
+        let last_logits = prefill_res?;
         if let Some(slot) = self.draft.as_mut() {
             self.decoder
                 .draft_follow(&draft_model, &mut slot.solo_context)?;
