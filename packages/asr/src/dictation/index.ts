@@ -7,6 +7,7 @@ import { judgeUntranslated, untranslated } from './translation.js';
 
 export * from './compose.js';
 export { splitDictation } from './pieces.js';
+export { recognizerLanguage, transcriptionForm, writeHeard, type SpeechModel } from './recognize.js';
 export { hasSpeech } from './speech.js';
 export { recognizerPrompt, replaceAliases } from './terms.js';
 

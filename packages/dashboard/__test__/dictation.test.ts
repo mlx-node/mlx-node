@@ -159,6 +159,15 @@ describe('speech to words', () => {
     for (const { body } of calls(SPEECH)) expect(body).not.toContain('name="prompt"');
   });
 
+  it('names the main language to the speech model and writes its words in that script', async () => {
+    speech = () => ({ json: { text: '请把会议改到明天。', finish_reason: 'stop' } });
+    expect(await transcribe({ mainLanguage: 'zh-Hant' })).toMatchObject({ body: { text: '請把會議改到明天。' } });
+    expect(calls(SPEECH)[0]!.body).toContain('name="language"\r\n\r\nzh\r\n');
+    expect(calls(SPEECH)[0]!.body).toContain('{"max_tokens":256}');
+    await transcribe({ mainLanguage: 'en' });
+    expect(calls(SPEECH)[1]!.body).not.toContain('name="language"');
+  });
+
   it('takes a clip of two minutes, whole', async () => {
     expect(await transcribe({ wav: clip(120 * 16_000) })).toMatchObject({ ok: true });
     expect(Number(calls(SPEECH)[0]!.headers['content-length'])).toBeGreaterThan(120 * 16_000 * 2 + 44);

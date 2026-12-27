@@ -7,6 +7,7 @@ import {
   useReducer,
   useRef,
   useState,
+  type MouseEvent,
   type ReactElement,
   type ReactNode,
   type RefObject,
@@ -144,13 +145,23 @@ function workingText(job: Job, step: Step): string {
   return job.selection === '' ? copy.writing : copy.rewriting;
 }
 
-function focusOn(node: HTMLElement | null | undefined): void {
-  node?.focus({ preventScroll: true });
-}
-
 /** The panel itself takes the focus where no control should: it must never fall to the page. */
 function panelOf(node: HTMLElement | null): HTMLElement | null {
   return node?.closest<HTMLElement>('[role="dialog"]') ?? null;
+}
+
+/** A step can come in by itself while the user writes in the draft: the next letters must stay there. */
+function focusOn(node: HTMLElement | null): void {
+  const at = document.activeElement;
+  if (at?.matches('input, textarea, [contenteditable="true"]') && !panelOf(node)?.contains(at)) return;
+  node?.focus({ preventScroll: true });
+}
+
+/** The second click of a double click lands on the step that came in, and must not press a button there. */
+function once(press: () => void): (event: MouseEvent) => void {
+  return (event) => {
+    if (event.detail < 2) press();
+  };
 }
 
 /** A part that opens and closes its own height. */
@@ -276,7 +287,7 @@ function StartStage({
       size="sm"
       variant={recordFirst ? 'secondary' : 'primary'}
       disabled={rewriting && !hasNonWhitespace(instruction)}
-      onClick={onText}
+      onClick={once(onText)}
     >
       {label}
     </Button>
@@ -289,7 +300,7 @@ function StartStage({
       size="sm"
       variant={recordFirst ? 'primary' : 'secondary'}
       disabled={asr === undefined}
-      onClick={onRecord}
+      onClick={once(onRecord)}
     >
       <Mic size={14} aria-hidden="true" />
       {copy.record}
@@ -382,15 +393,7 @@ function WorkingStage({
         <span className={styles.status}>
           <LiveLabel active>{text}</LiveLabel>
         </span>
-        <Button
-          type="button"
-          size="sm"
-          variant="ghost"
-          onClick={(event) => {
-            // The second click of a double click on Finish or Try again lands here, and must not drop the recording.
-            if (event.detail < 2) onCancel();
-          }}
-        >
+        <Button type="button" size="sm" variant="ghost" onClick={once(onCancel)}>
           {copy.cancel}
         </Button>
       </div>
@@ -653,7 +656,7 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
         const heard = await mutate<{ text: string }>(
           'POST',
           '/dictation/transcribe',
-          { asr: live.current.asr, wav: clip.current, terms },
+          { asr: live.current.asr, wav: clip.current, mainLanguage, terms },
           options,
         );
         signal.throwIfAborted();

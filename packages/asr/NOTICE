@@ -13,7 +13,7 @@ presets and the Keychain code) came back in 2.1.
 Derived from https://github.com/sgl-project/sglang-omni/tree/65c629ec2a9f6b066f6b2af86d4562b8fbb6007b/Voxt
 under Apache-2.0 (see LICENSE-Voxt). mlx-node adapted the English and
 Simplified Chinese prompt templates, ported the prompt composer, the
-translation check, the answer cleaning, the dictionary matching and the
-check for a recording without speech, and adapted the text segmentation
+translation check, the answer cleaning, the dictionary matching, the
+request to the speech model and the check for a recording without speech, and adapted the text segmentation
 and session logic to TypeScript in src/dictation. The original product name
 in prompts has been changed.

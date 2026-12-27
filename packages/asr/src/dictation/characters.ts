@@ -2,6 +2,8 @@
 const LETTER = /\p{L}/u;
 const WORD_CHARACTER = /[\p{L}\p{N}\p{M}]/u;
 const MARK = /[\p{P}\p{S}]/u;
+const ACCENT = /\p{M}/u;
+const KANA = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
 const CJK = /[\p{Script=Han}\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 const UNSPACED = /[\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}\u3000-\u303f\uff00-\uffef]/u;
 
@@ -9,6 +11,9 @@ export const isLetter = (ch: string) => LETTER.test(ch);
 export const isWordCharacter = (ch: string) => WORD_CHARACTER.test(ch);
 /** Punctuation or a symbol. */
 export const isMark = (ch: string) => MARK.test(ch);
+/** A sign that belongs to the letter before it. */
+export const isAccent = (ch: string) => ACCENT.test(ch);
+export const isKana = (ch: string) => KANA.test(ch);
 export const isSpace = (ch: string) => ch.trim() === '';
 export const isCjk = (ch: string) => CJK.test(ch);
 /** Written without spaces between words, or full-width punctuation. */

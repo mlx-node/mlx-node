@@ -102,7 +102,11 @@ export function DictationButton({ area, thread, model, read, onChange }: Dictati
         className={styles.panel}
         // Each step puts the focus on its own control.
         onOpenAutoFocus={(event) => event.preventDefault()}
-        onEscapeKeyDown={keep}
+        onEscapeKeyDown={(event) => {
+          keep(event);
+          // This Escape takes back a word of an input method.
+          if (event.isComposing || event.keyCode === 229) event.preventDefault();
+        }}
         onInteractOutside={(event) => {
           keep(event);
           if (control.current?.typed === true) event.preventDefault();

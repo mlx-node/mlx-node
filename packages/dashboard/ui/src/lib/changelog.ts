@@ -50,7 +50,7 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
     changes: [
       {
         type: 'new',
-        text: 'In the terminal, use "mlx dictate" with a microphone, a WAV file or text.',
+        text: 'In the terminal, use "mlx dictate" with a WAV file, text or, on a Mac, the microphone.',
         pr: 621,
       },
     ],

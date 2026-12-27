@@ -4313,7 +4313,7 @@ export default function Chat(): ReactElement {
                     <DictationButton
                       key={hostScope}
                       area={composerRef}
-                      thread={threadKey}
+                      thread={place}
                       model={modelValue}
                       value={draft}
                       read={() => readDraft(place)}

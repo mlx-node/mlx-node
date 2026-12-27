@@ -7,6 +7,8 @@ import {
   replaceAliases,
   runDictation,
   splitDictation,
+  transcriptionForm,
+  writeHeard,
   type DictationCompletion,
   type DictationInput,
   type DictationMessage,
@@ -207,6 +209,13 @@ describe('dictation clean-up', () => {
     expect(await cleanUp('我刚才跟他确认过了，他说没有问题。他的电话是一三八零零一三八零零零。', phone)).toBe(phone);
     const price = '3580元。我刚才跟他确认过了，他说没有问题。';
     expect(await cleanUp('三千五百八十元。我刚才跟他确认过了，他说没有问题。', price)).toBe(price);
+    // The other sentences have most pairs of letters of "zero one two three".
+    const talk =
+      'I looked at the budget with Mark this morning. We think the travel part is too high for this quarter. Can you check the hotel prices again and send me a new version?';
+    const spoken = 'Call me at four one five five five five zero one two three.';
+    const call = 'Call me at 415-555-0123.';
+    expect(await cleanUp('So ' + talk + ' ' + spoken, talk + ' ' + call)).toBe(talk + ' ' + call);
+    expect(await cleanUp(spoken + ' ' + talk, call + ' ' + talk)).toBe(call + ' ' + talk);
   });
 
   it('takes an answer in other words whole', async () => {
@@ -330,6 +339,8 @@ describe('translation', () => {
     expect(await echoed('https://github.com/mlx-node', 'zh')).toEqual([]);
     expect(await echoed('The meeting is at three.', 'en')).toEqual([]);
     expect(await echoed('Meet 李雷 at the station.', 'en')).toEqual([]);
+    const half = 'Please tell him 明天上午开会 at the office, thank you.';
+    expect(await echoed(half, 'en')).toEqual(['maybe-not-translated']);
     await expect(echoed('Hello', 'zh')).rejects.toThrow('did not translate');
     // "No" is Spanish too.
     expect(await echoed('No, no funciona.', 'en')).toEqual(['maybe-not-translated']);
@@ -352,10 +363,26 @@ describe('translation', () => {
     expect(await echoed('npm install', 'ja')).toEqual(['maybe-not-translated']);
   });
 
+  it('returns a brand name in its Latin form with a warning', async () => {
+    const run = (text: string, answer: string) => runDictation(translate(text, 'zh-Hans'), async () => answer);
+    expect(await run('유튜브', 'YouTube')).toMatchObject({
+      text: 'YouTube',
+      warnings: [{ code: 'maybe-not-translated' }],
+    });
+    await expect(run('안녕', 'Hello')).rejects.toThrow('did not translate');
+  });
+
   it('keeps the quotes and the closing tags of the user', async () => {
     const run = async (text: string, reply: string) =>
       (await runDictation(translate(text, 'en'), async () => reply)).text;
-    for (const text of ['„Guten Morgen, Anna“', '«Bonjour Anna»', '『おはよう』']) {
+    for (const text of [
+      '„Guten Morgen, Anna“',
+      '»Guten Morgen, Anna«',
+      '„Dzień dobry”',
+      '«Bonjour Anna»',
+      '『おはよう』',
+      '《早安》',
+    ]) {
       expect(await run(text, '"Good morning, Anna"')).toBe('"Good morning, Anna"');
     }
     expect(await run('<b>名前</b><input></input>', '<b>Name</b><input><\\/input>')).toBe('<b>Name</b><input></input>');
@@ -441,10 +468,31 @@ describe('rewriting', () => {
     expect(result.text).toBe('Hi "Anna",\n\n\tthe docs are {ready}.');
   });
 
+  it.each([
+    [
+      'quotes without a backslash',
+      '{"title":"引用小明的话","content":"小明说："我明天来。"我很期待。"}',
+      '小明说："我明天来。"我很期待。',
+    ],
+    [
+      'a fence and escaped line breaks',
+      '```json\n{"title":"对话","content":"客服："您好？"\\n客户："再见。""}```',
+      '客服："您好？"\n客户："再见。"',
+    ],
+    ['a missing last brace', '{"title":"Q","content":"Bye."', 'Bye.'],
+  ])('reads a card that is not valid JSON: %s', async (_, reply, text) => {
+    const result = await runDictation({ task: 'rewrite', instruction: 'write' }, async () => reply);
+    expect(result).toEqual({ text, warnings: [] });
+  });
+
   it('takes an answer that is no card as text', async () => {
     const run = async (reply: string) =>
       (await runDictation({ task: 'rewrite', instruction: 'write a config' }, async () => reply)).text;
-    for (const reply of ['Set {"user":{"name":"anna"}} in the file.', '{"title":"Hi","content":"cut']) {
+    for (const reply of [
+      'Set {"user":{"name":"anna"}} in the file.',
+      '{"title":"Hi","content":"cut',
+      '{"content":"Say "hi" and',
+    ]) {
       expect(await run(reply)).toBe(reply);
     }
     await expect(run('{"title":"Hi","content":""}')).rejects.toThrow('Empty rewrite');
@@ -521,6 +569,20 @@ describe('vocabulary', () => {
     expect(replaceAliases('Or Link')).toBe('Or Link');
   });
 
+  it('leaves contractions alone and finds words in Thai', () => {
+    const glossary = [
+      { term: 'Dawn', aliases: ['Don'] },
+      { term: 'Voxt', aliases: ['วอกซ์'] },
+      { term: 'Ka', aliases: ['ก'] },
+    ];
+    expect(replaceAliases("I don't know if Don's plan works, they don’t. Don'll see.", glossary)).toBe(
+      "I don't know if Dawn's plan works, they don’t. Dawn'll see.",
+    );
+    expect(replaceAliases('เปิดแอปวอกซ์ครับ', glossary)).toBe('เปิดแอปVoxtครับ');
+    // A vowel sign belongs to the letter before it.
+    expect(replaceAliases('กิน', glossary)).toBe('กิน');
+  });
+
   it('gives the speech model the terms without aliases, up to its limit', () => {
     const term = (value: string) => ({ term: value, aliases: ['wrong'] });
     expect(recognizerPrompt(['VoxtNew', 'Kubernetes', 'voxtnew', '  火山 \n引擎 ', ' '].map(term))).toBe(
@@ -528,11 +590,60 @@ describe('vocabulary', () => {
     );
     expect(recognizerPrompt([])).toBeUndefined();
     expect(recognizerPrompt()).toBeUndefined();
-    // 41 characters with the line break; characters outside the BMP count once.
+    // 42 characters with the line break, which a form sends as two; characters outside the BMP count once.
     const many = Array.from({ length: 200 }, (_, i) => term('𠀀'.repeat(37) + String(i).padStart(3, '0')));
     const prompt = recognizerPrompt(many) ?? '';
-    expect(Array.from(prompt).length).toBe(4058);
-    expect(prompt.split('\n')).toHaveLength(99);
+    expect(Array.from(prompt).length).toBe(3976);
+    expect(prompt.split('\n')).toHaveLength(97);
+  });
+});
+
+describe('the request to the speech model', () => {
+  const clip = (seconds: number) => new Uint8Array(seconds * 32_000);
+  const form = (mainLanguage?: string, capabilities = {}, seconds = 1) =>
+    transcriptionForm(clip(seconds), { id: 'speech', capabilities }, { mainLanguage, glossary: [{ term: 'MLX' }] });
+
+  it('names the main language only where the model takes speech for English', () => {
+    for (const [main, language] of [
+      ['zh-Hant', 'zh'],
+      ['Cantonese', 'yue'],
+      ['ja', 'ja'],
+      ['ko-KR', 'ko'],
+      ['en', null],
+      ['de', null],
+      ['uk', null],
+      [undefined, null],
+    ] as const) {
+      expect(form(main).get('language')).toBe(language);
+    }
+  });
+
+  it('asks a model only for what it can take', () => {
+    const cohere = { family: 'cohere_asr_v2', languages: ['en', 'zh'] };
+    expect(form('zh', cohere).get('language')).toBe('zh');
+    expect(form('yue', cohere).get('language')).toBeNull();
+    expect(form('zh', cohere).get('prompt')).toBeNull();
+    expect(form('zh').get('prompt')).toBe('MLX');
+  });
+
+  it('leaves room for scripts that need many tokens', () => {
+    const limit = (seconds: number) => JSON.parse(form('hi', {}, seconds).get('sampling') as string).max_tokens;
+    expect([1, 60, 600].map(limit)).toEqual([256, 60 * 28 + 64, 8192]);
+  });
+});
+
+describe('what the speech model heard', () => {
+  it('is written in the Chinese script of the user, before the vocabulary', async () => {
+    const glossary = [{ term: 'Voxt', aliases: ['軟體'] }];
+    const heard = '这个软体的设定在里面。';
+    expect(await writeHeard(heard, { mainLanguage: 'zh-Hant' })).toBe('這個軟體的設定在裡面。');
+    expect(await writeHeard(heard, { mainLanguage: 'zh-Hant', glossary })).toBe('這個Voxt的設定在裡面。');
+    expect(await writeHeard('我哋喺里面开会。', { mainLanguage: 'yue' })).toBe('我哋喺裏面開會。');
+    for (const mainLanguage of ['zh-Hans', 'zh', 'en', undefined]) {
+      expect(await writeHeard(heard, { mainLanguage })).toBe(heard);
+    }
+    // Japanese has characters of its own.
+    expect(await writeHeard('会議室は国の中です。', { mainLanguage: 'zh-Hant' })).toBe('会議室は国の中です。');
   });
 });
 

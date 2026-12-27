@@ -43,6 +43,9 @@ conversation by itself. A clip ends after two minutes.
   your own rules for each action (they add to the built-in ones), and whether
   long dictation gets lists and paragraphs. Portato remembers them on this
   device.
+- **Main language** is the language you speak. With Chinese, Cantonese, Japanese
+  or Korean, Portato tells it to the speech model, and speech in another
+  language can come back translated. Change it before you dictate in English.
 
 Recording needs a speech model. The Models page does not have one yet, so add
 Qwen3-ASR with two commands, then restart the engine:

@@ -8,7 +8,18 @@ const QUOTES = [
   ['「', '」'],
 ] as const;
 /** Quotes around the user's own text, which its translation keeps in the form of its own language. */
-const SOURCE_QUOTES = [...QUOTES, ['„', '“'], ['«', '»'], ['『', '』'], ['‘', '’'], ["'", "'"]] as const;
+const SOURCE_QUOTES = [
+  ...QUOTES,
+  ['„', '“'],
+  ['„', '”'],
+  ['”', '”'],
+  ['«', '»'],
+  ['»', '«'],
+  ['『', '』'],
+  ['《', '》'],
+  ['‘', '’'],
+  ["'", "'"],
+] as const;
 
 /** The tags around the user's texts in a Rewrite request. */
 const REWRITE_TAGS = ['selected_text', 'typed_text', 'instruction'];
@@ -165,9 +176,10 @@ function cleanedSpan(text: string, source: string): string {
   }
   if (first < 0) return text;
   const kept = folded.slice(first, last + 1).flat();
-  const keptPairs = new Set(kept.slice(1).map((ch, i) => kept[i] + ch));
-  const holds = (end: string[]) =>
-    end.slice(1).filter((ch, i) => keptPairs.has(end[i] + ch)).length >= (end.length - 1) / 2;
+  // Three in a row: a few English sentences have most pairs of letters.
+  const runs = (chars: string[]) => chars.slice(2).map((ch, i) => chars[i] + chars[i + 1] + ch);
+  const keptRuns = new Set(runs(kept));
+  const holds = (end: string[]) => runs(end).filter((run) => keptRuns.has(run)).length >= (end.length - 2) / 2;
   if (!holds(said.slice(0, SOURCE_END))) first = 0;
   if (!holds(said.slice(-SOURCE_END))) last = parts.length - 1;
   while (first > 0 && folded[first - 1].length < 4) first--;
@@ -205,10 +217,37 @@ function firstObject(text: string): Record<string, unknown> | undefined {
   return undefined;
 }
 
+/** The content of a card that is not valid JSON: small models write the quotes of a text without a backslash. */
+function brokenContent(text: string): string | undefined {
+  const key = '"content"';
+  const at = text.indexOf(key);
+  const before = text.slice(0, Math.max(at, 0)).trimEnd();
+  if (!before.endsWith('{') && !(before.endsWith(',') && before.includes('{'))) return undefined;
+  const value = text.slice(at + key.length).trimStart();
+  const quoted = value.slice(1).trimStart();
+  const end = quoted.lastIndexOf('"');
+  if (!value.startsWith(':') || !quoted.startsWith('"') || end < 1) return undefined;
+  // Words after the last quote: its own closing quote is missing, and they must not get lost.
+  if (Array.from(quoted.slice(end + 1)).some((ch) => !isSpace(ch) && !'}`'.includes(ch))) return undefined;
+  let json = '';
+  for (let i = 1; i < end; i++) {
+    const ch = quoted[i];
+    if (ch === '\\') json += ch + quoted[++i];
+    else json += ch === '"' || ch < ' ' ? JSON.stringify(ch).slice(1, -1) : ch;
+  }
+  try {
+    return JSON.parse('"' + json + '"') as string;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The {title, content} card asked for a new text; undefined when the model answered in plain text. */
 export function readAnswer(reply: string, sent: readonly string[]): { title?: string; text: string } | undefined {
-  const answer = firstObject(withoutThinking(reply, ''));
-  if (typeof answer?.content !== 'string') return undefined;
+  const card = withoutThinking(reply, '');
+  let answer = firstObject(card);
+  if (typeof answer?.content !== 'string') answer = { content: brokenContent(card) };
+  if (typeof answer.content !== 'string') return undefined;
   const text = withoutEchoedTags(answer.content, sent, REWRITE_TAGS);
   const title = typeof answer.title === 'string' ? bareTitle(withoutEchoedTags(answer.title, sent, REWRITE_TAGS)) : '';
   return title ? { title, text } : { text };

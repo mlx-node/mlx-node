@@ -30,7 +30,7 @@ export interface Capture {
 
 export interface CaptureEvents {
   onStart: (capture: Capture) => void;
-  /** The microphone is off, and the clip still has to be read. `cut`: it was unplugged or failed. */
+  /** The microphone is off, and the clip still has to be read. `cut`: nobody ended it, so words may be missing. */
   onEnd: (cut: boolean) => void;
 }
 
@@ -121,12 +121,15 @@ async function record(stream: MediaStream, signal: AbortSignal, events: CaptureE
     meter.stop();
     if (!signal.aborted) events.onEnd(!asked);
   };
-  const finish = (): void => {
-    asked = true;
+  const end = (): void => {
     if (recorder.state !== 'inactive') recorder.stop();
     release();
   };
-  const limit = setTimeout(finish, CLIP_SECONDS * 1000);
+  const finish = (): void => {
+    asked = true;
+    end();
+  };
+  const limit = setTimeout(end, CLIP_SECONDS * 1000);
   signal.addEventListener('abort', finish, { once: true });
   try {
     await new Promise<void>((resolve) => {

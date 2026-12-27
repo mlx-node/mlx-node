@@ -1,5 +1,5 @@
 // Adapted from Voxt internal/compose/translate.go (Apache-2.0, see ../../NOTICE).
-import { fold, isLetter, share } from './characters.js';
+import { fold, isCjk, isLetter, share } from './characters.js';
 import { canonicalLanguage, languageScript } from './language.js';
 
 const HAN = /\p{Script=Han}/u;
@@ -162,6 +162,24 @@ function withoutLinks(text: string): string {
 /** Whether a word is common in a Latin language: "Hello" is not a name. */
 const isCommon = (token: string) => COMMON_WORDS.some(({ words }) => words.has(token));
 
+const areNames = (tokens: string[]) =>
+  tokens.length > 0 &&
+  tokens.length <= MAX_NAME_WORDS &&
+  tokens.every((token) => LATIN.test(token) && !isCommon(token));
+
+/** Whether more words in a row than a name has are in another script. */
+function hasForeignRun(text: string, has: (ch: string) => boolean): boolean {
+  let run = 0;
+  let inWord = false;
+  for (const ch of text) {
+    const letter = isLetter(ch);
+    if (letter && has(ch)) run = 0;
+    else if (letter && (isCjk(ch) || !inWord) && ++run > MAX_NAME_WORDS) return true;
+    inWord = letter;
+  }
+  return false;
+}
+
 /** One capitalized name, which stays the same in every language. */
 function isLoneName(source: string, tokens: string[]): boolean {
   if (tokens.length !== 1 || isCommon(tokens[0])) return false;
@@ -188,11 +206,10 @@ export function judgeUntranslated(source: string, result: string, target: string
   // A text with foreign names may already be in the target language.
   const own = has ? share(source, has).part : 0;
   if (has && hasOtherScript(source, has) && (latin ? own < 0.5 : own === 0)) {
-    // "Visual Studio Code" and "npm install" may be right as they are.
-    if (!latin && tokens.length <= MAX_NAME_WORDS && tokens.every((token) => LATIN.test(token) && !isCommon(token))) {
-      return 'doubtful';
-    }
+    // "Visual Studio Code" and "npm install" may be right as they are, and so may "YouTube" for 유튜브.
+    if (!latin && (areNames(tokens) || areNames(letterTokens(result)))) return 'doubtful';
     return share(result, has).part > 0 && !containsWholeSource(source, result) ? 'doubtful' : 'failed';
   }
-  return latin && readsAs(canonicalLanguage(target), tokens) ? 'fine' : 'doubtful';
+  if (!latin || !has || hasForeignRun(result, has)) return 'doubtful';
+  return readsAs(canonicalLanguage(target), tokens) ? 'fine' : 'doubtful';
 }

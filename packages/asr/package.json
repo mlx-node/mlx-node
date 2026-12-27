@@ -41,7 +41,8 @@
     "build": "tsc -b"
   },
   "dependencies": {
-    "@mlx-node/core": "workspace:*"
+    "@mlx-node/core": "workspace:*",
+    "opencc-js": "^1.4.2"
   },
   "devDependencies": {
     "@types/node": "^26.6.6"

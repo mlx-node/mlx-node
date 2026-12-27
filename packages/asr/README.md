@@ -168,7 +168,13 @@ chat messages and `{ maxTokens }`, and returns the model's final text. For the
 CLI, see [`mlx dictate`](../../docs/cli.md#mlx-dictate).
 
 ```ts
-import { recognizerPrompt, replaceAliases, runDictation, type DictationCompletion } from '@mlx-node/asr/dictation';
+import {
+  recognizerLanguage,
+  recognizerPrompt,
+  runDictation,
+  writeHeard,
+  type DictationCompletion,
+} from '@mlx-node/asr/dictation';
 
 const complete: DictationCompletion = async (input, { maxTokens }) => {
   const response = await fetch('http://127.0.0.1:8080/v1/responses', {
@@ -188,13 +194,17 @@ const complete: DictationCompletion = async (input, { maxTokens }) => {
   return result.output_text;
 };
 
-const glossary = [{ term: 'MLX', aliases: ['em el ex'] }];
-const heard = await model.transcribe(pcm, { sampleRate: 16_000, prompt: recognizerPrompt(glossary) });
+const speaker = { mainLanguage: 'zh-Hant', glossary: [{ term: 'MLX', aliases: ['em el ex'] }] };
+const heard = await model.transcribe(pcm, {
+  sampleRate: 16_000,
+  language: recognizerLanguage(speaker.mainLanguage),
+  prompt: recognizerPrompt(speaker.glossary),
+});
 const result = await runDictation(
   {
+    ...speaker,
     task: 'transcribe',
-    text: replaceAliases(heard.text, glossary),
-    glossary,
+    text: await writeHeard(heard.text, speaker),
     scene: { appName: 'Messages', prompt: 'Keep it conversational.' },
   },
   complete,
@@ -216,9 +226,14 @@ console.log(result.text, result.warnings);
 - Every reply is read the same way: a leading `<think>` block, repeated request
   tags, a preamble around a clean-up and quotes around a whole clean-up or
   translation are dropped, unless your text has them itself.
-- `replaceAliases(text, glossary)` writes each term for what the speech model
-  heard instead, before any text model. `recognizerPrompt(glossary)` is the
-  prompt that tells the speech model the terms, at most 4,096 characters.
+- `recognizerPrompt(glossary)` is the prompt that tells the speech model the
+  terms, at most 4,096 characters. `recognizerLanguage(mainLanguage)` is the
+  language to name to it: only Chinese, Cantonese, Japanese and Korean, which
+  Qwen3-ASR often takes for English. `transcriptionForm(wav, model, speaker)`
+  puts both in the body of a `/v1/audio/transcriptions` request.
+- `writeHeard(text, speaker)` writes Chinese in Traditional characters when the
+  main language is `zh-Hant` or `yue`, and then each term for its aliases, before
+  any text model. `replaceAliases(text, glossary)` does only the second step.
 - `hasSpeech(wav)` is false for a PCM16 WAV without anything that can be speech.
   Ask it before the speech model, which answers such a clip with words nobody
   said or with the terms of its prompt.

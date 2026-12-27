@@ -45,9 +45,9 @@ mlx dictate -m qwen3-0.6b --mic ~/.mlx-node/models/qwen3-asr
   and records until you press Enter. Only finalized speech goes to the text model.
   Use `--raw` to skip text generation.
 - `--term WORD=ALIAS` names a word and what is heard in its place. The alias
-  becomes the word before any text model, with `--raw` too. `--wav` also gives
-  the words to the speech model (not to Cohere ASR, which takes no prompt), and
-  the text model gets the whole list.
+  becomes the word before any text model, with `--raw` too. The speech model
+  gets the words as well (not Cohere ASR, which takes no prompt), and the text
+  model gets the whole list.
 - Dictation removes fillers and handles self-corrections. Add `--structure` for
   paragraphs and lists. It is for dictation only. A long text goes in parts.
   When the cleanup of a part fails, its words are retained and a warning is
@@ -56,8 +56,12 @@ mlx dictate -m qwen3-0.6b --mic ~/.mlx-node/models/qwen3-asr
   of written text and skips speech examples. `--rewrite` treats speech as the
   instruction, cleans it first, and uses `--selection` as the material to edit.
   Without a selection it generates a new answer. Use `--json` to keep its title.
-- `--language` sets the main language for prompt wording. Chinese and Cantonese
-  use Simplified Chinese templates. Other languages use English templates.
+- `--language` sets your main language. Chinese and Cantonese use Simplified
+  Chinese prompts, other languages English ones. The speech model is told
+  Chinese, Cantonese, Japanese and Korean, which it often takes for English
+  otherwise. English speech can then come back translated, so leave the option
+  out for it. `zh-Hant` and `yue` give the recognized words in Traditional
+  characters.
   `--rules FILE` supplies a trusted replacement task prompt. See the
   [TypeScript API](../packages/asr/README.md#dictation-workflow) for more options.
 - When the text model fails altogether, `--wav` and `--mic` still print the

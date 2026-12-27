@@ -180,6 +180,13 @@ describe('speech from a file', () => {
     await expect(dictate('--wav', WAV, '--asr', 'writer', '--raw')).rejects.toThrow('It has: speech, cohere');
   });
 
+  it('names the main language to the speech model and writes its words in that script', async () => {
+    heard = '请把会议改到明天。';
+    await dictate(...SPEECH, '--raw', '--language', 'zh-Hant');
+    expect(calls[1]!.body).toContain('name="language"\r\n\r\nzh\r\n');
+    expect(output).toEqual(['請把會議改到明天。']);
+  });
+
   it('--raw writes a term for its alias and asks no text model', async () => {
     await dictate(...SPEECH, '--raw', '--json', '--term', 'MLX=em el ex');
     expect(JSON.parse(output[0]!)).toEqual({ text: 'um test MLX', warnings: [] });

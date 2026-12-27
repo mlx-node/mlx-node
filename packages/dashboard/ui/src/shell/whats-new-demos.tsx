@@ -236,5 +236,5 @@ export function demoFor(key: DemoKey | undefined): ReactNode | ((time: number) =
 
 /** The still frame of each demo under reduced motion: the moment that shows the change. */
 export function posterFor(key: DemoKey | undefined): number | undefined {
-  return key === 'voice-input' ? 2400 : undefined;
+  return key === 'voice-input' ? 4600 : undefined;
 }

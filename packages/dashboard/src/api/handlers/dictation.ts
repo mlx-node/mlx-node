@@ -5,12 +5,13 @@
 
 import {
   hasSpeech,
-  recognizerPrompt,
-  replaceAliases,
   runDictation,
+  transcriptionForm,
+  writeHeard,
   type DictationInput,
   type DictationTerm,
   type DictationWarning,
+  type SpeechModel,
 } from '@mlx-node/asr/dictation';
 
 import { servesChatModel, type InferenceEndpoint } from '../../chat/agent/endpoint.js';
@@ -21,8 +22,6 @@ import { ApiError } from '../errors.js';
 /** Two minutes of 16 kHz mono PCM16 WAV in base64 are 5,120,060. */
 const WAV_MAX = 5_200_000;
 const TEXT_MAX = 100_000;
-/** The one speech family of the engine that answers 400 to a prompt. */
-const NO_PROMPT_FAMILY = 'cohere_asr_v2';
 const ENGINE_TEXT_MAX = 300;
 /** The reason of a clip that no speech model can read. The page (`dictation-panel.tsx`) offers no second try for it. */
 const SILENT_CLIP = 'silent-clip';
@@ -95,23 +94,10 @@ async function untilCancelled<T>(req: ApiRequest, work: () => Promise<T>): Promi
   }
 }
 
-interface SpeechModel {
-  id: string;
-  takesPrompt: boolean;
-}
-
 async function speechModels(engine: InferenceEndpoint, signal?: AbortSignal): Promise<SpeechModel[]> {
   const { data } = await ask(engine, '/v1/models', signal);
   if (!Array.isArray(data)) throw ApiError.unavailable('Could not list the speech models.');
-  const models: SpeechModel[] = [];
-  for (const row of data as unknown[]) {
-    if (typeof row !== 'object' || row === null) continue;
-    const { id, task, capabilities } = row as { id?: unknown; task?: unknown; capabilities?: { family?: unknown } };
-    if (task === 'asr' && typeof id === 'string') {
-      models.push({ id, takesPrompt: capabilities?.family !== NO_PROMPT_FAMILY });
-    }
-  }
-  return models;
+  return (data as (SpeechModel & { task?: string })[]).filter(({ task }) => task === 'asr');
 }
 
 interface Fields {
@@ -159,7 +145,10 @@ export async function handleDictationTranscribe(ctx: MainApiContext, req: ApiReq
   const fields = fieldsOf(req);
   const asr = fields.text('asr', 512);
   const wav = fields.text('wav', WAV_MAX);
-  const terms = readTerms(fields.text('terms', 4000));
+  const speaker = {
+    mainLanguage: fields.text('mainLanguage', 64),
+    glossary: readTerms(fields.text('terms', 4000)),
+  };
   if (!asr) throw ApiError.badRequest('Choose a speech model first.');
   if (!wav) throw ApiError.badRequest('Record something first.');
   const clip = Buffer.from(wav, 'base64');
@@ -169,12 +158,7 @@ export async function handleDictationTranscribe(ctx: MainApiContext, req: ApiReq
     // Asked before the upload: a server that refuses without reading it closes the socket, and its answer is lost.
     const model = (await speechModels(engine, req.signal)).find(({ id }) => id === asr);
     if (model === undefined) throw ApiError.badRequest('Choose an installed speech model.');
-    const form = new FormData();
-    form.set('model', asr);
-    const prompt = model.takesPrompt ? recognizerPrompt(terms) : undefined;
-    if (prompt !== undefined) form.set('prompt', prompt);
-    form.set('file', new Blob([clip], { type: 'audio/wav' }), 'dictation.wav');
-    const encoded = new Response(form);
+    const encoded = new Response(transcriptionForm(clip, model, speaker));
     const result = await ask(engine, '/v1/audio/transcriptions', req.signal, {
       type: encoded.headers.get('content-type')!,
       bytes: Buffer.from(await encoded.arrayBuffer()),
@@ -182,7 +166,7 @@ export async function handleDictationTranscribe(ctx: MainApiContext, req: ApiReq
     if (result.finish_reason === 'length') {
       throw ApiError.unprocessable('The speech model stopped before the end. Try another one or a shorter clip.');
     }
-    const text = typeof result.text === 'string' ? replaceAliases(result.text, terms).trim() : '';
+    const text = typeof result.text === 'string' ? (await writeHeard(result.text, speaker)).trim() : '';
     if (!text) throw ApiError.unprocessable(noSpeech);
     return { text };
   });

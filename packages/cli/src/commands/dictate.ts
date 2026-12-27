@@ -7,12 +7,16 @@ import { parseArgs } from 'node:util';
 import {
   composeDictation,
   hasSpeech,
+  recognizerLanguage,
   recognizerPrompt,
   replaceAliases,
   runDictation,
+  transcriptionForm,
+  writeHeard,
   type DictationInput,
   type DictationResult,
   type DictationTerm,
+  type SpeechModel,
 } from '@mlx-node/asr/dictation';
 
 const help = `Use Voxt's dictation, translation and writing prompts with mlx serve.
@@ -29,7 +33,7 @@ Input defaults to stdin. For rewrite the input is the instruction.
   --raw                Only transcribe, skipping text inference
   --translate CODE     Translate speech or --selected text into this language
   --rewrite            Edit --selection or write from scratch
-  --language CODE      Main language for prompts (default en, zh/yue use Chinese)
+  --language CODE      Your main language (default en; zh and yue use the Chinese prompts)
   --structure          Allow paragraphs and lists in dictation (not with --translate or --rewrite)
   --term WORD[=ALIAS]  A word to spell this way, and what is heard in its place (repeatable)
   --rules FILE         Use a custom Voxt system prompt from a UTF-8 file
@@ -46,8 +50,10 @@ function fail(message: string): never {
   throw new DictateError(message);
 }
 
-/** The one speech family of the server that answers 400 to a prompt. */
-const NO_PROMPT_FAMILY = 'cohere_asr_v2';
+interface Speaker {
+  mainLanguage?: string;
+  glossary: DictationTerm[];
+}
 
 interface Payload {
   type: string;
@@ -102,24 +108,19 @@ async function serve(port: number, path: string, payload?: Payload): Promise<Rec
   return fail(`mlx serve answered HTTP ${status}` + (typeof message === 'string' && message ? ': ' + message : '.'));
 }
 
-async function transcribe(port: number, wav: string, asr: string, terms: readonly DictationTerm[]): Promise<string> {
+async function transcribe(port: number, wav: string, asr: string, speaker: Speaker): Promise<string> {
   const clip = await readFile(wav);
   if (!hasSpeech(clip)) return '';
   // Asked before the upload: a server that refuses without reading it closes the socket, and its answer is lost.
   const { data } = await serve(port, 'models');
-  const rows = (Array.isArray(data) ? data : []) as { id: string; task?: string; capabilities?: { family?: string } }[];
+  const rows = (Array.isArray(data) ? data : []) as (SpeechModel & { task?: string })[];
   const speech = rows.filter(({ task }) => task === 'asr');
   const model = speech.find(({ id }) => id === asr);
   if (!model) {
     const names = speech.map(({ id }) => id).join(', ');
     fail(`mlx serve has no speech model "${asr}". ` + (names ? `It has: ${names}` : 'It has none.'));
   }
-  const form = new FormData();
-  form.set('model', asr);
-  const prompt = model.capabilities?.family === NO_PROMPT_FAMILY ? undefined : recognizerPrompt(terms);
-  if (prompt !== undefined) form.set('prompt', prompt);
-  form.set('file', new Blob([clip], { type: 'audio/wav' }), 'recording.wav');
-  const encoded = new Response(form);
+  const encoded = new Response(transcriptionForm(clip, model, speaker));
   const result = await serve(port, 'audio/transcriptions', {
     type: encoded.headers.get('content-type')!,
     bytes: Buffer.from(await encoded.arrayBuffer()),
@@ -129,7 +130,7 @@ async function transcribe(port: number, wav: string, asr: string, terms: readonl
   return result.text;
 }
 
-async function record(path: string): Promise<{ text: string; cut: boolean }> {
+async function record(path: string, { mainLanguage, glossary }: Speaker): Promise<{ text: string; cut: boolean }> {
   const { stdin } = process;
   if (!stdin.isTTY) fail('--mic needs an interactive terminal');
   const { Qwen3AsrModel, startRealtimeTranscription } = await import('@mlx-node/asr');
@@ -145,6 +146,7 @@ async function record(path: string): Promise<{ text: string; cut: boolean }> {
     const model = await Qwen3AsrModel.load(path);
     try {
       const session = await startRealtimeTranscription(model, {
+        stream: { language: recognizerLanguage(mainLanguage), prompt: recognizerPrompt(glossary) },
         onResult: () => {}, // Only a final result is safe to send for cleanup.
         onError: () => finish(),
       });
@@ -214,21 +216,18 @@ export async function run(args: string[]): Promise<void> {
   if (v.text === undefined && !v.mic && !v.wav && process.stdin.isTTY)
     fail('Provide text on stdin or use --text, --wav or --mic');
 
-  const terms = (v.term ?? []).map(readTerm);
-  const settings = {
-    mainLanguage: v.language,
-    taskPrompt: v.rules ? await readFile(v.rules, 'utf8') : undefined,
-    glossary: terms,
-  };
+  const speaker = { mainLanguage: v.language, glossary: (v.term ?? []).map(readTerm) };
+  const settings = { ...speaker, taskPrompt: v.rules ? await readFile(v.rules, 'utf8') : undefined };
 
   const recorded = !!(v.wav || v.mic);
   let text: string;
   let cut = false;
-  if (v.wav && v.asr) text = await transcribe(port, v.wav, v.asr, terms);
-  else if (v.mic) ({ text, cut } = await record(v.mic));
+  if (v.wav && v.asr) text = await transcribe(port, v.wav, v.asr, speaker);
+  else if (v.mic) ({ text, cut } = await record(v.mic, speaker));
   else text = v.text ?? (await readText(process.stdin));
+  if (recorded) text = await writeHeard(text, speaker);
   // Text for dictation or translation stands for speech too, unless --selected says that it was written.
-  if (recorded || (!v.rewrite && !v.selected)) text = replaceAliases(text, terms);
+  else if (!v.rewrite && !v.selected) text = replaceAliases(text, speaker.glossary);
   if (!text.trim()) fail(recorded ? 'No speech was found.' : 'The input is empty.');
 
   const input: DictationInput = v.translate

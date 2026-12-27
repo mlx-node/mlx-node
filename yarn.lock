@@ -1954,6 +1954,7 @@ __metadata:
   dependencies:
     "@mlx-node/core": "workspace:*"
     "@types/node": "npm:^26.6.6"
+    opencc-js: "npm:^1.4.2"
   languageName: unknown
   linkType: soft
 
@@ -10204,6 +10205,13 @@ __metadata:
     zod:
       optional: true
   checksum: 10c0/ede2f3ca1f8c49c415c8751776ef46faa9740135510c02665854375fd2c7788d89bf1d67a331e4732c7cf978e16323563d74072e6fc2bb2a8f34587c7865038d
+  languageName: node
+  linkType: hard
+
+"opencc-js@npm:^1.4.2":
+  version: 1.4.2
+  resolution: "opencc-js@npm:1.4.2"
+  checksum: 10c0/68e7bcb24b46301861b87f2b4070cad19518d77d728ef8fc8c8e096e922806441f7bff6dcb03f9602248dd883ffe75cd36f0f522150a4e22f1910a342968bfd6
   languageName: node
   linkType: hard
 
