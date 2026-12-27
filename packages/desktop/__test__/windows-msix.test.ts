@@ -111,7 +111,9 @@ describe('AppxManifest rendering and parsing', () => {
       '<TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.26100.0" MaxVersionTested="10.0.26100.0" />',
     );
     expect(xml).toContain('Name="Microsoft.VCLibs.140.00.UWPDesktop"');
-    expect(xml).toContain('<rescap:Capability Name="runFullTrust" />');
+    expect(xml).toContain(
+      '<rescap:Capability Name="runFullTrust" />\n    <DeviceCapability Name="microphone" />\n  </Capabilities>',
+    );
     expect(xml).toContain('Executable="app\\Portato.exe"');
     expect(xml).toContain('<uap5:ExecutionAlias Alias="Portato.exe" />');
 

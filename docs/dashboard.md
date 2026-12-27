@@ -4268,6 +4268,10 @@ page ── clip ──▶ POST /api/dictation/transcribe ── /v1/audio/trans
 - **The panel follows the user.** It stays open when the conversation changes, and its text goes into the draft that
   shows. The words it replaces are followed through each edit of their draft (`follow` in
   `ui/src/pages/chat/dictation-target.ts`). When they changed, the text goes in at the cursor, with a note.
+- **Escape is Cancel, with a net.** It goes one step back (`escape` in `ui/src/pages/chat/dictation-panel.tsx`). Nothing
+  that the panel deletes can come back, so from ten seconds of speech, and for a text in review, the first press only
+  shows a line and the recording goes on; a second press within five seconds deletes. A held key counts once. With
+  the focus outside the panel, such as in the message box, Escape does nothing to the panel.
 - **A hidden window is told to the page.** Hiding or minimizing the window, a locked screen and sleep keep the page
   alive, so MAIN tells it (`WINDOW_HIDDEN_MESSAGE` in `packages/desktop/src/main/window-policy.ts`) and a recording does
   not go on unseen. A window that another one covers is not hidden.
