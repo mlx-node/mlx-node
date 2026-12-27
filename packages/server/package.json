@@ -34,6 +34,11 @@
       "types": "./dist/host/agent-thinking.d.ts",
       "import": "./dist/host/agent-thinking.js"
     },
+    "./host/auto-compact": {
+      "@mlx-node/source": "./src/host/auto-compact.ts",
+      "types": "./dist/host/auto-compact.d.ts",
+      "import": "./dist/host/auto-compact.js"
+    },
     "./host/thinking-levels": {
       "@mlx-node/source": "./src/host/thinking-levels.ts",
       "types": "./dist/host/thinking-levels.d.ts",

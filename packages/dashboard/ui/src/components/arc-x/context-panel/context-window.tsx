@@ -32,6 +32,7 @@ import { LiveLabel } from '../live-label/live-label';
 import { MotionGate } from '../motion/use-entrance';
 import { NumberValue } from '../number-value/number-value';
 import { SwapText } from '../swap-text/swap-text';
+import { AutoCompactField } from './auto-compact-field';
 import styles from './context-window.module.css';
 
 export interface ContextWindowProps {
@@ -61,6 +62,8 @@ export interface ContextWindowProps {
     busy?: boolean;
     onCompact: () => void;
   };
+  /** The saved auto-compact limit (null: Auto); absent while it is not known, or on a computer without the setting. */
+  autoCompact?: { model: string; tokens: number | null; onChange: (tokens: number | null) => void };
 }
 
 type Status =
@@ -380,9 +383,9 @@ function usageItems(usage: SessionUsage): KeyValueItem[] {
 
 /**
  * The context window: how full it is (head), what fills it (a 200-cell grid with its legend beside), where the agent
- * compacts by itself, one status line, Compact now, and the conversation's totals. Only data the app reads gets a
- * cell; every estimate carries `~`, read aloud as "about". Compact now follows the grid in the DOM, so the legend rows
- * come first in tab order, and is placed on the head row by the grid areas.
+ * compacts by itself, one status line, Compact now, the auto-compact limit, and the conversation's totals. Only data
+ * the app reads gets a cell; every estimate carries `~`, read aloud as "about". Compact now and the limit follow the
+ * grid in the DOM, so the legend rows come first in tab order, and the grid areas place them above it.
  */
 export function ContextWindow(props: ContextWindowProps): ReactElement {
   const statusId = useId();
@@ -607,6 +610,18 @@ export function ContextWindow(props: ContextWindowProps): ReactElement {
           </span>
         ) : null}
       </div>
+      {props.autoCompact !== undefined && window !== null && window > 0 ? (
+        <div className={styles.limit}>
+          <AutoCompactField
+            model={props.autoCompact.model}
+            tokens={props.autoCompact.tokens}
+            window={window}
+            used={used}
+            waits={known?.nextCompactPercent !== undefined}
+            onChange={props.autoCompact.onChange}
+          />
+        </div>
+      ) : null}
       <section className={styles.usage}>
         <h2 className={styles.title}>{CHAT.history.usage}</h2>
         <KeyValue items={usageItems(props.usage)} ariaLabel={CHAT.history.usage} className={styles.kv} />

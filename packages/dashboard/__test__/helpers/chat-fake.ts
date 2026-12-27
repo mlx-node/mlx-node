@@ -225,6 +225,8 @@ export interface FakeHostOptions {
   timings?: Partial<HostTimings>;
   /** The `models` of the endpoint file (default: one model). */
   endpointModels?: InferenceEndpoint['models'];
+  /** The Auto-compact setting; every model on Auto when absent. */
+  autoCompactTokens?: Readonly<Record<string, number>>;
   providers?: ProviderSource;
   mutate?: (scenario: Json) => void;
   /** How the fake engine answers (default: 200 to every select call). */
@@ -394,6 +396,7 @@ export async function fakeHost(name: string, options: FakeHostOptions = {}): Pro
     providers: options.providers ?? noProviders(),
     clientVersion: '0.0.0-test',
     maxAnswerTokens: () => ANSWER_TOKENS_DEFAULT,
+    autoCompactTokens: () => options.autoCompactTokens ?? {},
     chatSkills: { help: 'TEST CHAT HELP', web: 'TEST CHAT WEB' },
     webServer: options.webServer ?? { command: process.execPath, script: join(root, 'no-server.js') },
     personal: () => options.personal,

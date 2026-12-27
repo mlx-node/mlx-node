@@ -4,21 +4,27 @@ import type { ServerResponse } from 'node:http';
 
 import { sendError, sendInternalError } from '../errors.js';
 import type { PublicModelEntry } from '../handler.js';
+import { autoCompactLimit, autoCompactPercent, type AutoCompactLimits } from '../host/auto-compact.js';
 import { reasoningEffortsFor, type CheckpointEffortOption } from '../host/thinking-levels.js';
 import type { IdleSweeper } from '../idle-sweeper.js';
 import type { ModelWorkCoordinator } from '../model-work-coordinator.js';
 import type { ModelRegistry } from '../registry.js';
 import { stringifyStrictJson } from '../strict-json.js';
 
-/** With `thinkingLevels`, a row that names a family with levels lists them as `reasoningEfforts`. */
+/**
+ * With `thinkingLevels`, a row that names a family with levels lists them as `reasoningEfforts`. A row whose base model
+ * has one of the `limits` names the threshold that holds it, when its window needs one.
+ */
 export function handleListModels(
   res: ServerResponse,
   registry: ModelRegistry,
   listModels?: () => PublicModelEntry[],
   thinkingLevels = false,
+  limits: AutoCompactLimits = {},
 ): void {
   const listed = listedRows(registry, listModels);
-  const models = thinkingLevels ? listed.map(withReasoningEfforts) : listed;
+  const leveled = thinkingLevels ? listed.map(withReasoningEfforts) : listed;
+  const models = leveled.map((entry) => withAutoCompact(entry, limits));
   const body = {
     object: 'list',
     data: models,
@@ -31,8 +37,21 @@ export function handleListModels(
 function listedRows(
   registry: ModelRegistry,
   listModels?: () => PublicModelEntry[],
-): Array<{ id: string; model_family?: string; reasoning_efforts?: readonly CheckpointEffortOption[] }> {
+): Array<{
+  id: string;
+  base?: string;
+  model_family?: string;
+  context_window?: number;
+  reasoning_efforts?: readonly CheckpointEffortOption[];
+}> {
   return listModels ? listModels() : registry.list();
+}
+
+function withAutoCompact<T extends { base?: string; context_window?: number }>(entry: T, limits: AutoCompactLimits): T {
+  const tokens = entry.base === undefined ? null : autoCompactLimit(limits, entry.base);
+  const percent =
+    tokens === null || entry.context_window === undefined ? null : autoCompactPercent(tokens, entry.context_window);
+  return percent === null ? entry : { ...entry, auto_compact_threshold_percent: percent };
 }
 
 function withReasoningEfforts<

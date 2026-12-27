@@ -65,6 +65,7 @@ record({
   // Not secrets: the Claude Code switches, by name.
   claudeSwitches: Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith('GROK_CLAUDE_'))),
   // Not a secret: the output cap each request of this process carries.
+  modelList: process.env.GROK_MODELS_LIST_URL ?? null,
   outputCap: JSON.parse(process.env.GROK_CONFIG ?? '{}').models?.max_completion_tokens ?? null,
   cwd: process.cwd(),
 });
@@ -678,6 +679,16 @@ function infoResult(session) {
   };
 }
 
+// The threshold the engine's model list gives for the model (`auto_compact_tokens` of the list URL); 85 with none. The
+// engine compares a limit's name with the row's base; here a model's id starts with it.
+function thresholdOf(modelId, window) {
+  const url = process.env.GROK_MODELS_LIST_URL;
+  const limits = url === undefined ? [] : new URL(url).searchParams.getAll('auto_compact_tokens');
+  const limit = limits.find((part) => modelId.toLowerCase().startsWith(part.slice(part.indexOf(':') + 1)));
+  const percent = limit === undefined ? 0 : Math.floor((parseInt(limit, 10) * 100) / window);
+  return percent > 0 && percent < 85 ? percent : 85;
+}
+
 // The numbers of `ContextInfo` as the agent fills them (`build_session_info`): `used` is the last `totalTokens` it sent,
 // `total` the model's window, `messageTokens` an estimate apart from both. The scenario's `contextInfo` replaces any.
 function contextOf(session, categories) {
@@ -696,7 +707,7 @@ function contextOf(session, categories) {
     messageTokens: Math.max(0, used - 693),
     freeTokens: Math.max(0, total - used),
     usagePct: Math.min(100, Math.round((used / total) * 100)),
-    autoCompactThresholdPercent: 85,
+    autoCompactThresholdPercent: thresholdOf(session.model ?? '', total),
     usageCategories: categories,
     ...scenario.contextInfo,
   };

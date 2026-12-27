@@ -53,6 +53,11 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
         text: 'In the terminal, use "mlx dictate" with a WAV file, text or, on a Mac, the microphone.',
         pr: 621,
       },
+      {
+        type: 'new',
+        text: 'Choose how full a conversation gets before the agent summarizes it: set "Auto-compact at" in the Context panel. Each model has its own limit, for all its quants and conversations.',
+        pr: 623,
+      },
     ],
   },
 ];

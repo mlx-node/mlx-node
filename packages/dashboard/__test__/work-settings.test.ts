@@ -23,16 +23,18 @@ describe('work-settings.json', () => {
       claudeCode: false,
       defaultPermissionMode: 'bypass',
       maxAnswerTokens: 65536,
+      autoCompactTokens: {},
     });
     expect(read({ version: 1, claudeCode: true, defaultPermissionMode: 'auto' })).toEqual({
       claudeCode: true,
       defaultPermissionMode: 'auto',
       maxAnswerTokens: 65536,
+      autoCompactTokens: {},
     });
     for (const bad of [undefined, null, 'Bypass', 'yolo', 2, true, ['auto'], { mode: 'auto' }]) {
       expect([bad, read({ version: 1, claudeCode: false, defaultPermissionMode: bad })]).toEqual([
         bad,
-        { claudeCode: false, defaultPermissionMode: 'ask', maxAnswerTokens: 65536 },
+        { claudeCode: false, defaultPermissionMode: 'ask', maxAnswerTokens: 65536, autoCompactTokens: {} },
       ]);
     }
     // The file of an older build: no default.
@@ -40,14 +42,25 @@ describe('work-settings.json', () => {
       claudeCode: false,
       defaultPermissionMode: 'ask',
       maxAnswerTokens: 65536,
+      autoCompactTokens: {},
     });
     for (const body of [
       { version: 2, claudeCode: false, defaultPermissionMode: 'bypass' },
       { defaultPermissionMode: 'bypass' },
     ]) {
-      expect(read(body)).toEqual({ claudeCode: true, defaultPermissionMode: 'ask', maxAnswerTokens: 65536 });
+      expect(read(body)).toEqual({
+        claudeCode: true,
+        defaultPermissionMode: 'ask',
+        maxAnswerTokens: 65536,
+        autoCompactTokens: {},
+      });
     }
-    expect(parseWorkSettings('{')).toEqual({ claudeCode: true, defaultPermissionMode: 'ask', maxAnswerTokens: 65536 });
+    expect(parseWorkSettings('{')).toEqual({
+      claudeCode: true,
+      defaultPermissionMode: 'ask',
+      maxAnswerTokens: 65536,
+      autoCompactTokens: {},
+    });
   });
 
   it('reads a stored maxAnswerTokens; a missing or out-of-range value is the default', () => {
@@ -60,6 +73,20 @@ describe('work-settings.json', () => {
     }
   });
 
+  it('reads the stored auto-compact limits, one per base model without case; an entry that is no limit is left out', () => {
+    const read = (autoCompactTokens: unknown): unknown =>
+      parseWorkSettings(JSON.stringify({ version: 1, claudeCode: true, autoCompactTokens })).autoCompactTokens;
+    expect(read({ 'Qwen3.8-27B': 204800, 'gemma-4-12b': 16384, x: 1048576 })).toEqual({
+      'qwen3.8-27b': 204800,
+      'gemma-4-12b': 16384,
+      x: 1048576,
+    });
+    expect(read({ a: null, b: '204800', c: 16383, d: 1048577, e: 20480.5, '': 204800, ok: 51200 })).toEqual({
+      ok: 51200,
+    });
+    for (const bad of [undefined, null, 204800, '204800', true, [204800]]) expect(read(bad)).toEqual({});
+  });
+
   it('writes version 1 with every field, 0600, and reads it back', async () => {
     const root = mkdtempSync(join(tmpdir(), 'mlx-work-settings-'));
     try {
@@ -68,25 +95,34 @@ describe('work-settings.json', () => {
         claudeCode: true,
         defaultPermissionMode: 'ask',
         maxAnswerTokens: 65536,
+        autoCompactTokens: {},
       });
-      await writeWorkSettings(path, { claudeCode: false, defaultPermissionMode: 'auto', maxAnswerTokens: 32768 });
+      await writeWorkSettings(path, {
+        claudeCode: false,
+        defaultPermissionMode: 'auto',
+        maxAnswerTokens: 32768,
+        autoCompactTokens: { 'qwen3.8-27b': 204800 },
+      });
       expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({
         version: 1,
         claudeCode: false,
         defaultPermissionMode: 'auto',
         maxAnswerTokens: 32768,
+        autoCompactTokens: { 'qwen3.8-27b': 204800 },
       });
       expect(statSync(path).mode & 0o777).toBe(0o600);
       expect(readWorkSettingsSync(path)).toEqual({
         claudeCode: false,
         defaultPermissionMode: 'auto',
         maxAnswerTokens: 32768,
+        autoCompactTokens: { 'qwen3.8-27b': 204800 },
       });
       writeFileSync(path, 'not json');
       expect(readWorkSettingsSync(path)).toEqual({
         claudeCode: true,
         defaultPermissionMode: 'ask',
         maxAnswerTokens: 65536,
+        autoCompactTokens: {},
       });
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -121,6 +157,30 @@ describe('PUT /api/chat/work/settings body', () => {
       { defaultPermissionMode: 'auto', mode: 'work' },
       [],
       null,
+    ]) {
+      expect(() => workSettingsInput(body)).toThrow();
+    }
+  });
+
+  it('takes the limit of one base model on its own, within bounds; null is Auto', () => {
+    for (const tokens of [null, 16384, 204800, 1048576]) {
+      expect(workSettingsInput({ autoCompactTokens: { 'Qwen3.8-27B': tokens } })).toEqual({
+        autoCompactTokens: { base: 'Qwen3.8-27B', tokens },
+      });
+    }
+    for (const body of [
+      ...[0, 16383, 1048577, 20480.5, '204800', undefined].map((tokens) => ({ autoCompactTokens: { a: tokens } })),
+      { autoCompactTokens: {} },
+      { autoCompactTokens: { a: 204800, b: 204800 } },
+      { autoCompactTokens: { '': 204800 } },
+      { autoCompactTokens: { ['a'.repeat(201)]: 204800 } },
+      { autoCompactTokens: null },
+      { autoCompactTokens: [204800] },
+      { autoCompactTokens: 204800 },
+      { autoCompactTokens: { a: null }, maxAnswerTokens: 32768 },
+      { autoCompactTokens: { a: null }, up: true },
+      { claudeCode: null },
+      { maxAnswerTokens: null },
     ]) {
       expect(() => workSettingsInput(body)).toThrow();
     }

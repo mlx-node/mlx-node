@@ -6,6 +6,7 @@
  */
 
 import { GROK_BUILD_ENV_REMOVED, LOOPBACK_CONNECT_ATTEMPTS } from '@mlx-node/agent/paths';
+import { autoCompactSearch, type AutoCompactLimits } from '@mlx-node/server/host/auto-compact';
 
 import { maxCompletionTokens } from '../answer-tokens.js';
 import type { ChatPaths } from '../paths.js';
@@ -69,9 +70,17 @@ function compactionEnv(env: Record<string, string>): void {
   env.GROK_COMPACTION_WALL_CLOCK_SECS = '0';
 }
 
-function baseUrls(endpoint: InferenceAccess): Record<string, string> {
+/**
+ * With auto-compact limits the agent asks for its model list with them, and the rows name their thresholds. The model
+ * calls carry the same query, which the engine ignores: what a row says of thinking levels and pictures holds only for
+ * the URL that served the list, so without it the agent would send no thinking level.
+ */
+function baseUrls(endpoint: InferenceAccess, limits: AutoCompactLimits = {}): Record<string, string> {
   const v1 = `${endpoint.url}/v1`;
-  return { GROK_MODELS_BASE_URL: v1, GROK_CLI_CHAT_PROXY_BASE_URL: v1, GROK_XAI_API_BASE_URL: v1 };
+  const urls = { GROK_MODELS_BASE_URL: v1, GROK_CLI_CHAT_PROXY_BASE_URL: v1, GROK_XAI_API_BASE_URL: v1 };
+  const search = autoCompactSearch(limits);
+  if (search === '') return urls;
+  return { ...urls, GROK_MODELS_BASE_URL: `${v1}${search}`, GROK_MODELS_LIST_URL: `${v1}/models${search}` };
 }
 
 export interface ChatEnvInput {
@@ -80,6 +89,8 @@ export interface ChatEnvInput {
   username: string;
   /** The Max output tokens setting. */
   maxAnswerTokens: number;
+  /** The Auto-compact setting; every model on Auto when absent. */
+  autoCompactTokens?: AutoCompactLimits;
   /** How often in all a model call is tried that fails or comes back empty. Left out: the agent's own number. */
   maxRetries?: number;
   platform?: NodeJS.Platform;
@@ -129,7 +140,7 @@ export function chatAgentEnv(input: ChatEnvInput): Record<string, string> {
   const env: Record<string, string> = {
     ...baseEnv,
     GROK_HOME: input.paths.chatAgent,
-    ...baseUrls(input.endpoint),
+    ...baseUrls(input.endpoint, input.autoCompactTokens),
     XAI_API_KEY: input.endpoint.token,
     GROK_LOOPBACK_CONNECT_MAX_ATTEMPTS: LOOPBACK_CONNECT_ATTEMPTS,
     GROK_IMAGE_GEN: '0',
@@ -167,6 +178,8 @@ export interface WorkEnvInput {
   agentHome: string;
   /** The Max output tokens setting. */
   maxAnswerTokens: number;
+  /** The Auto-compact setting; every model on Auto when absent. */
+  autoCompactTokens?: AutoCompactLimits;
   /** The user's login-shell `PATH` (`login-path.ts`): its entries go first, then the inherited ones it lacks. */
   loginPath?: string | null;
   /** The user's Claude Code setup loads (on when absent); off sets {@link CLAUDE_CODE_OFF_ENV}. */
@@ -239,7 +252,7 @@ export function workInherited(
 
 export function workAgentEnv(input: WorkEnvInput): Record<string, string> {
   const env = workInherited(withLoginPath(input.base, input.loginPath), input.platform);
-  Object.assign(env, baseUrls(input.endpoint));
+  Object.assign(env, baseUrls(input.endpoint, input.autoCompactTokens));
   env.XAI_API_KEY = input.endpoint.token;
   env.GROK_LOOPBACK_CONNECT_MAX_ATTEMPTS ??= LOOPBACK_CONNECT_ATTEMPTS;
   for (const name of ['GROK_IMAGE_GEN', 'GROK_IMAGE_EDIT', 'GROK_VIDEO_GEN']) env[name] ??= '0';

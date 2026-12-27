@@ -54,6 +54,7 @@ import {
   utf8Bytes,
   type AttachmentInput,
 } from './attachment-rule.js';
+import { AUTO_COMPACT_MAX, AUTO_COMPACT_MIN, isAutoCompactName, isAutoCompactTokens } from './auto-compact.js';
 import { parseSlash, refusedName, startsWithSlash } from './commands.js';
 import { isCallId } from './gmail-account/drafts.js';
 import type {
@@ -106,7 +107,7 @@ function bad(message: string): ApiError {
   return ApiError.badRequest(message);
 }
 
-type FieldKind = 'string' | 'boolean' | 'array' | 'number';
+type FieldKind = 'string' | 'boolean' | 'array' | 'number' | 'object';
 
 /**
  * The body as a plain object whose keys are all in `allowed` with the listed types, and every `required` key set.
@@ -122,7 +123,11 @@ function exactBody(
   for (const key of Object.keys(record)) {
     const kind = Object.hasOwn(allowed, key) ? allowed[key] : undefined;
     if (kind === undefined) throw bad(`Unknown field "${fieldName(key)}".`);
-    const fits = kind === 'array' ? Array.isArray(record[key]) : typeof record[key] === kind;
+    const value = record[key];
+    const fits =
+      kind === 'array'
+        ? Array.isArray(value)
+        : typeof value === kind && (kind !== 'object' || (value !== null && !Array.isArray(value)));
     if (!fits) throw bad(`Field "${fieldName(key)}" has the wrong type.`);
   }
   for (const key of required) if (!Object.hasOwn(record, key)) throw bad(`Field "${key}" is required.`);
@@ -967,13 +972,15 @@ export interface WorkSettingsPatch {
   claudeCode?: boolean;
   defaultPermissionMode?: PermissionMode;
   maxAnswerTokens?: number;
+  /** The limit of one base model (null: Auto). */
+  autoCompactTokens?: { base: string; tokens: number | null };
   up?: boolean;
   temp?: string;
 }
 
 /**
- * `PUT /api/chat/work/settings`: `{claudeCode}`, `{defaultPermissionMode, up?, temp?}` or `{maxAnswerTokens}`, exactly
- * one; `up` and `temp` only with `defaultPermissionMode`.
+ * `PUT /api/chat/work/settings`: `{claudeCode}`, `{defaultPermissionMode, up?, temp?}`, `{maxAnswerTokens}` or
+ * `{autoCompactTokens: {<base>: tokens | null}}`, exactly one; `up` and `temp` only with `defaultPermissionMode`.
  */
 export function workSettingsInput(body: unknown): WorkSettingsPatch {
   const record = exactBody(
@@ -982,14 +989,15 @@ export function workSettingsInput(body: unknown): WorkSettingsPatch {
       claudeCode: 'boolean',
       defaultPermissionMode: 'string',
       maxAnswerTokens: 'number',
+      autoCompactTokens: 'object',
       up: 'boolean',
       temp: 'string',
     },
     [],
   );
-  const { claudeCode, defaultPermissionMode: mode, maxAnswerTokens } = record;
-  if ([claudeCode, mode, maxAnswerTokens].filter((value) => value !== undefined).length !== 1) {
-    throw bad('Name one setting: "claudeCode", "defaultPermissionMode" or "maxAnswerTokens".');
+  const { claudeCode, defaultPermissionMode: mode, maxAnswerTokens, autoCompactTokens } = record;
+  if ([claudeCode, mode, maxAnswerTokens, autoCompactTokens].filter((value) => value !== undefined).length !== 1) {
+    throw bad('Name one setting: "claudeCode", "defaultPermissionMode", "maxAnswerTokens" or "autoCompactTokens".');
   }
   if (mode === undefined && (record.up !== undefined || record.temp !== undefined)) {
     throw bad('Fields "up" and "temp" go with "defaultPermissionMode".');
@@ -1000,6 +1008,19 @@ export function workSettingsInput(body: unknown): WorkSettingsPatch {
       throw bad(`Field "maxAnswerTokens" must be a whole number from ${ANSWER_TOKENS_MIN} to ${ANSWER_TOKENS_MAX}.`);
     }
     return { maxAnswerTokens };
+  }
+  if (autoCompactTokens !== undefined) {
+    const [limit, ...more] = Object.entries(autoCompactTokens as Record<string, unknown>);
+    if (limit === undefined || more.length > 0 || !isAutoCompactName(limit[0])) {
+      throw bad('Field "autoCompactTokens" must name one model.');
+    }
+    const [base, tokens] = limit;
+    if (tokens !== null && !isAutoCompactTokens(tokens)) {
+      throw bad(
+        `The limit in "autoCompactTokens" must be null or a whole number from ${AUTO_COMPACT_MIN} to ${AUTO_COMPACT_MAX}.`,
+      );
+    }
+    return { autoCompactTokens: { base, tokens } };
   }
   if (mode !== 'ask' && mode !== 'auto' && mode !== 'bypass') {
     throw bad('Field "defaultPermissionMode" must be "ask", "auto" or "bypass".');

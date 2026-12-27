@@ -10604,6 +10604,51 @@ describe('createHandler', () => {
       ]);
       expect('reasoning_efforts' in parsed.data[1]!).toBe(false);
     });
+
+    it('names the threshold that holds a limit on every quant of its base model whose window needs one', async () => {
+      const row = (id: string, base?: string, context_window?: number) => ({
+        id,
+        object: 'model' as const,
+        created: 1,
+        owned_by: 'mlx-node',
+        ...(base === undefined ? {} : { base }),
+        ...(context_window === undefined ? {} : { context_window }),
+      });
+      const handler = createHandler(new ModelRegistry(), {
+        listModels: () => [
+          row('q-4bit', 'Qwen Large', 1_048_576),
+          row('q-8bit', 'Qwen Large', 262_144),
+          row('q-bf16', 'Qwen Large', 131_072),
+          row('other', 'Other', 262_144),
+          row('no-base', undefined, 262_144),
+          row('no-window', 'Qwen Large'),
+        ],
+      });
+      const thresholds = async (...limits: string[]): Promise<Record<string, number>> => {
+        const query = new URLSearchParams(limits.map((limit) => ['auto_compact_tokens', limit]));
+        const { res, getStatus, getBody, waitForEnd } = createMockRes();
+        await handler(createMockReq('GET', `/v1/models?${query}`), res);
+        await waitForEnd();
+        expect(getStatus()).toBe(200);
+        const { data } = JSON.parse(getBody()) as {
+          data: Array<{ id: string; auto_compact_threshold_percent?: number }>;
+        };
+        return Object.fromEntries(
+          data.flatMap((entry) =>
+            entry.auto_compact_threshold_percent === undefined
+              ? []
+              : [[entry.id, entry.auto_compact_threshold_percent]],
+          ),
+        );
+      };
+      expect(await thresholds('204800:qwen large')).toEqual({ 'q-4bit': 19, 'q-8bit': 78 });
+      expect(await thresholds('204800:qwen large', '102400:OTHER')).toEqual({ 'q-4bit': 19, 'q-8bit': 78, other: 39 });
+      expect(await thresholds('1:Other')).toEqual({ other: 1 });
+      for (const bad of ['204800', ':other', '0:other', '1.5:other', 'many:other', '204800:', '204800:toString']) {
+        expect([bad, await thresholds(bad)]).toEqual([bad, {}]);
+      }
+      expect(await thresholds()).toEqual({});
+    });
   });
 
   describe('routing', () => {

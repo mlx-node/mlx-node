@@ -345,6 +345,8 @@ export interface ContextParts {
   toolTokens: number;
   /** Where the agent compacts by itself, 0–100 of the window; null when no source tells it (no line drawn). */
   autoCompactPercent: number | null;
+  /** What `autoCompactPercent` becomes once the running agent, which has an older limit, ends its work. */
+  nextCompactPercent?: number;
   /** Null when the session folder gave no items. */
   files: ContextFiles | null;
   /** Null when no compaction summary is in the conversation. */

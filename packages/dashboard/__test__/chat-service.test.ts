@@ -22,7 +22,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
 import type { CatalogGpuInfo } from '@mlx-node/agent/catalog';
-import { describe, expect, it, onTestFinished } from 'vite-plus/test';
+import { describe, expect, it, onTestFinished, vi } from 'vite-plus/test';
 
 import { AgentSessionsReader } from '../src/agent-sessions/reader.js';
 import { ApiError } from '../src/api/errors.js';
@@ -3710,6 +3710,7 @@ describe('Chat service — Claude Code in Work', () => {
           claudeCode: false,
           defaultPermissionMode: 'ask',
           maxAnswerTokens: 65536,
+          autoCompactTokens: {},
         });
         for (const end = Date.now() + 5_000; (await svc.state()).modes.work.state !== 'stopped';) {
           if (Date.now() > end) throw new Error('the Work agent did not stop');
@@ -3726,6 +3727,7 @@ describe('Chat service — Claude Code in Work', () => {
           claudeCode: false,
           defaultPermissionMode: 'ask',
           maxAnswerTokens: 65536,
+          autoCompactTokens: {},
         });
       },
       {
@@ -3770,6 +3772,7 @@ describe('Chat service — the answer length', () => {
           claudeCode: true,
           defaultPermissionMode: 'ask',
           maxAnswerTokens: 32_768,
+          autoCompactTokens: {},
         });
         await until(() => host?.modes.chat.state === 'stopped' && host.modes.work.state === 'stopped', 5_000);
         await svc.prompt(chat.id, 'again');
@@ -3783,6 +3786,78 @@ describe('Chat service — the answer length', () => {
         expect(fake.restart().getWorkSettings()).toMatchObject({ maxAnswerTokens: 32_768 });
       },
       { mutate: work },
+    );
+  }, 30_000);
+
+  // Mutations: `autoCompactTokens` left out of the comparison in `saveWorkSettings`, a host not marked stale or made with
+  // no limit, a limit kept by the model's id and not by its base, the panel's threshold taken from the context record (it
+  // still says 85, and after Auto the limit's percent), or the next start's shown while the old agent still answers.
+  it('an auto-compact limit: on disk, the next agent asks its model list with it, the panel shows it at once; Auto takes it back', async () => {
+    await withWork(
+      'chat-basic',
+      async (fake, project) => {
+        const svc = fake.service;
+        const lists = (): unknown[] => fake.records().flatMap((r) => (r.kind === 'start' ? [r.modelList] : []));
+        const idle = (id: string): Promise<void> => until(() => !svc.busyConversations().includes(id), 5_000);
+        const chat = (await svc.create({ mode: 'chat', text: 'hi' })).conversation;
+        await idle(chat.id);
+        const coding = (await svc.create({ mode: 'work', text: 'hi', cwd: project })).conversation;
+        await idle(coding.id);
+        expect(lists()).toEqual([null, null]);
+        const percent = async (): Promise<unknown[]> => {
+          const { parts } = await svc.context(chat.id);
+          return [parts?.autoCompactPercent, parts?.nextCompactPercent];
+        };
+        expect(await percent()).toEqual([85, undefined]);
+        const window = (await svc.state()).models.find((m) => m.id === chat.modelId)!.contextTokens!;
+        const limit = 16_384;
+
+        await svc.setWorkSettings({ autoCompactTokens: { base: 'Another model', tokens: limit } });
+        expect(await percent()).toEqual([85, undefined]);
+        const both = { autoCompactTokens: { 'another model': limit, 'qwen3.5': limit } };
+        expect(await svc.setWorkSettings({ autoCompactTokens: { base: 'Qwen3.5', tokens: limit } })).toMatchObject(
+          both,
+        );
+        expect(file(fake)).toMatchObject(both);
+        const limited = Math.floor((limit * 100) / window);
+        expect(await percent()).toEqual([limited, undefined]);
+        await svc.prompt(chat.id, 'again');
+        await idle(chat.id);
+        await svc.prompt(coding.id, 'again');
+        await idle(coding.id);
+        expect(lists().slice(2)).toEqual(
+          Array.from({ length: 2 }, () =>
+            expect.stringMatching(/\?auto_compact_tokens=16384%3Aanother\+model&auto_compact_tokens=16384%3Aqwen3\.5$/),
+          ),
+        );
+
+        await svc.prompt(chat.id, 'long');
+        await svc.setWorkSettings({ autoCompactTokens: { base: 'Qwen3.5', tokens: null } });
+        expect(file(fake)).toEqual(expect.objectContaining({ autoCompactTokens: { 'another model': limit } }));
+        expect(await percent()).toEqual([limited, 85]);
+        await idle(chat.id);
+        await vi.waitFor(async () => expect(await percent()).toEqual([85, undefined]), {
+          timeout: 5_000,
+          interval: 10,
+        });
+      },
+      {
+        endpointModels: [{ ...endpointModel('qwen3.5-4b', '/models/qwen3.5-4b'), base: 'Qwen3.5' }],
+        mutate: (scenario) => {
+          work(scenario);
+          // The counts a finished answer names: its context record keeps the parts for the time with no agent.
+          const meta = { promptId: true, totalTokens: 430, inputTokens: 400, outputTokens: 30 };
+          const steps = [
+            { text: 'Hi.' },
+            { turnCompleted: { inputTokens: 400, outputTokens: 30 } },
+            { end: { stopReason: 'end_turn', meta } },
+          ];
+          scenario.prompts = [
+            { match: 'long', steps: [{ sleepMs: 500 }, ...steps] },
+            { match: '', steps },
+          ];
+        },
+      },
     );
   }, 30_000);
 

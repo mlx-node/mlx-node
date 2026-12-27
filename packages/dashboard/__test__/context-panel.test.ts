@@ -6,6 +6,7 @@ import { act, createElement, useState, type ReactElement } from 'react';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import { Composer, type ComposerProps } from '../ui/src/components/arc-x/composer/composer.js';
+import { limitRows } from '../ui/src/components/arc-x/context-panel/auto-compact-field.js';
 import { ContextWindow, type ContextWindowProps } from '../ui/src/components/arc-x/context-panel/context-window.js';
 import { CHAT, fill } from '../ui/src/lib/chat-strings.js';
 import type { ContextParts } from '../ui/src/lib/chat-types.js';
@@ -217,5 +218,31 @@ describe('ContextWindow: model-switch compaction status and tip', () => {
       summary: undefined,
     });
     expect('reason' in contextFacts(regular, []).last!).toBe(false);
+  });
+});
+
+describe('the rows of the auto-compact limit', () => {
+  const K = 1024;
+  const labels = (saved: number | null, window: number, used: number | null = 0): string[] =>
+    limitRows(saved, window, used).map((row) => `${row.label}${row.disabled === true ? ' off' : ''}`);
+
+  it('are Auto and the limits under the line where Auto compacts', () => {
+    expect(labels(null, 1024 * K)).toEqual(['Auto', '500K', '400K', '300K', '200K', '150K', '100K', '50K']);
+    expect(labels(null, 256 * K)).toEqual(['Auto', '200K', '150K', '100K', '50K']);
+    expect(labels(null, 128 * K)).toEqual(['Auto', '100K', '50K']);
+    expect(labels(null, 16 * K)).toEqual(['Auto']);
+    expect(limitRows(null, 256 * K, 0)[0]!.end).toBe('218K');
+  });
+
+  it('are off when the context is past them, but never Auto or the saved one', () => {
+    expect(labels(null, 256 * K, 120 * K)).toEqual(['Auto', '200K', '150K', '100K off', '50K off']);
+    expect(labels(100 * K, 256 * K, 240 * K)).toEqual(['Auto', '200K off', '150K off', '100K', '50K off']);
+    expect(limitRows(null, 256 * K, 120 * K)[3]!.end).toBe(CHAT.history.contextLimitNow);
+  });
+
+  it('keep a saved limit that does nothing for this model, and say so', () => {
+    const rows = limitRows(500 * K, 256 * K, 0);
+    expect(rows.map((row) => row.label)).toEqual(['Auto', '500K', '200K', '150K', '100K', '50K']);
+    expect(rows[1]!.end).toBe(CHAT.history.contextLimitOver);
   });
 });
