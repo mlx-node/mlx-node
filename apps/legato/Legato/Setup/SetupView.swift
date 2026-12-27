@@ -65,7 +65,9 @@ struct SetupView: View {
       return close()
     }
     guard only == nil, case .step(let step) = page else { return close() }
-    page = SetupStep(rawValue: step.rawValue + 1).map(Page.step) ?? .tryIt
+    guard let after = SetupStep(rawValue: step.rawValue + 1) else { return page = .tryIt }
+    app.setup.reached = after
+    page = .step(after)
   }
 }
 

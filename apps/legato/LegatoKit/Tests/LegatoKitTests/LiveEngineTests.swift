@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 
 @testable import LegatoKit
@@ -186,6 +187,32 @@ struct LiveEngineTests {
     #expect(model.prompts.count == 2)
   }
 
+  @Test(arguments: [WritingAction.Builtin.friendly, .translate, .explain])
+  func aQuestionThatComesBackIsNoAnswer(_ builtin: WritingAction.Builtin) async {
+    let asked = Mutex(0)
+    let model = FakeModel { prompt in
+      asked.withLock { $0 += 1 }
+      return asked.withLock { $0 } == 1 ? ["User: Hello", " there\n\n", prompt.user] : ["Hi", " there"]
+    }
+    let run = Rewriter.run(.standard(builtin), on: "Hello there", not: [], settings: WritingSettings(), model: model)
+    let values = await run.all().values
+    #expect(values.last == "Hi there" && !values.contains { $0.contains("The task:") })
+    let broken = FakeModel { [$0.user] }
+    let failed = await Rewriter.run(
+      .standard(builtin), on: "Hello there", not: [], settings: WritingSettings(), model: broken
+    ).all()
+    #expect(failed.problem == .badAnswer && failed.values.last == "" && broken.prompts.count == 2)
+  }
+
+  /// A person can rewrite a text about Legato itself.
+  @Test func aTextWithTheWordsOfTheQuestionIsFine() async {
+    let action = WritingAction.standard(.friendly)
+    let text = "Look: \(RewritePrompt.opening(of: action))"
+    let model = FakeModel { _ in [text] }
+    let run = await Rewriter.run(action, on: text, not: [], settings: WritingSettings(), model: model).all()
+    #expect(run.values.last == text && run.problem == nil)
+  }
+
   /// At 0 the second answer would be the first one again.
   @Test func anExplanationIsAskedOnceMoreInAnotherWay() async {
     let model = FakeModel { $0.temperature == 0 ? [] : ["An answer."] }
@@ -285,6 +312,17 @@ struct LiveEngineTests {
       #expect(user(builtin, "The wind is\nstrong.", RunOptions(isFromPicture: true)).contains(words))
       #expect(!user(builtin, "The wind is\nstrong.").contains(words))
     }
+  }
+
+  @Test(arguments: [("zh-Hans", "，"), ("zh-Hant", "，"), ("ja", "、")])
+  func chineseAndJapaneseHaveTheirOwnMarks(_ language: String, _ comma: String) {
+    let marks = "Between words write \(comma)"
+    #expect(user(.translate, "See you at nine.", RunOptions(to: language)).contains(marks))
+    var settings = WritingSettings()
+    settings.explainIn = language
+    #expect(user(.explain, "See you at nine.", settings: settings).contains(marks))
+    #expect(!user(.translate, "See you at nine.", RunOptions(to: "de")).contains("Between words write"))
+    #expect(!user(.friendly, "明天九点见。").contains("Between words write"))
   }
 
   /// The frames of the other actions say that the person wrote the text and is about to send it.

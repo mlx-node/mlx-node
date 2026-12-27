@@ -142,10 +142,8 @@ extension KeyboardModel {
   }
 
   func showResult() {
-    if !corrections.isEmpty {
-      phase = .found(corrections.count)
-    } else if problem != nil {
-      phase = .trouble
+    if !corrections.isEmpty || problem != nil {
+      showRest()
     } else if review?.isByModel == true {
       phase = .clean
       cleanWait?.cancel()
@@ -158,6 +156,15 @@ extension KeyboardModel {
     }
   }
 
+  /// What is still open: corrections, or the reason why the model gave no answer.
+  private func showRest() {
+    if corrections.isEmpty {
+      phase = problem == nil ? .quiet : .trouble
+    } else {
+      phase = .found(corrections.count, isPart: problem != nil)
+    }
+  }
+
   /// The person fixed a sentence by hand, or it is not visible any more. The next check brings the rest.
   func dropLostCorrections() {
     guard let review, !review.corrections.isEmpty, fixing == nil, !document.isBusy else { return }
@@ -165,7 +172,7 @@ extension KeyboardModel {
     let left = review.corrections.filter { now.has($0.original) }
     guard left.count != review.corrections.count else { return }
     self.review?.corrections = left
-    if phase != .working { phase = left.isEmpty ? .quiet : .found(left.count) }
+    if phase != .working { showRest() }
   }
 
   // MARK: Fix and skip
@@ -201,7 +208,7 @@ extension KeyboardModel {
   func skip(_ correction: Correction) {
     engine.dismiss(correction)
     review?.corrections.removeAll { $0.place == correction.place }
-    if corrections.isEmpty { phase = .quiet } else { phase = .found(corrections.count) }
+    showRest()
   }
 
   private func apply(_ list: [Correction]) async -> Bool {

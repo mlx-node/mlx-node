@@ -5,7 +5,8 @@ struct AssistantMark: View {
   enum Phase: Equatable {
     case quiet
     case working
-    case found(Int)
+    /// `isPart`: the device found these by itself, because the model gave no answer.
+    case found(Int, isPart: Bool = false)
     /// The text was checked and is right. The owner of the view goes back to ``quiet`` after a moment.
     case clean
     case trouble
@@ -51,14 +52,14 @@ struct AssistantMark: View {
 
   @ViewBuilder private var badge: some View {
     switch phase {
-    case .found(let count):
+    case .found(let count, let isPart):
       Text(count > 9 ? "9+" : "\(count)")
         .font(.system(size: side * 0.42, weight: .semibold)).monospacedDigit()
         .contentTransition(.numericText(value: Double(count)))
         .foregroundStyle(Theme.background)
         .padding(.horizontal, side * 0.14)
         .frame(minWidth: side * 0.62, minHeight: side * 0.62)
-        .background(Theme.danger, in: .capsule)
+        .background(isPart ? Theme.warning : Theme.danger, in: .capsule)
         .transition(.scale(scale: 0.6).combined(with: .opacity))
     case .trouble:
       Circle().fill(Theme.warning).frame(width: side * 0.34, height: side * 0.34)
@@ -71,7 +72,8 @@ struct AssistantMark: View {
     switch phase {
     case .quiet: "Assistant"
     case .working: "Assistant, checking"
-    case .found(let count): "Assistant, \(count) \(count == 1 ? "suggestion" : "suggestions")"
+    case .found(let count, let isPart):
+      "Assistant, \(count) \(count == 1 ? "suggestion" : "suggestions")\(isPart ? ", needs attention" : "")"
     case .clean: "Assistant, no mistakes found"
     case .trouble: "Assistant, needs attention"
     }

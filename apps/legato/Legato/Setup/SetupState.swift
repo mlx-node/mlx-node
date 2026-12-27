@@ -39,6 +39,7 @@ final class SetupState {
   @ObservationIgnored private let firstRun: InstallMark?
   private static let translateKey = "translateIsSet"
   private static let listedKey = "keyboardWasListed"
+  private static let stepKey = "setupStep"
   private static let keyboardId = "ai.mlxnode.legato.keyboard"
 
   private static let freshDays = 14.0
@@ -65,6 +66,12 @@ final class SetupState {
     self.keyboard = keyboard
     self.isTranslateSeen = isTranslateSeen
     self.isFirstRunOver = isFirstRunOver
+  }
+
+  /// Where the first run is. iOS closes the app when the person turns on Full Access, in the middle of it.
+  var reached: SetupStep {
+    get { SetupStep(rawValue: defaults.integer(forKey: Self.stepKey)) ?? .model }
+    set { if folder != nil { defaults.set(newValue.rawValue, forKey: Self.stepKey) } }
   }
 
   func endFirstRun() {

@@ -12,12 +12,12 @@ struct Desk {
 
   init(
     _ fields: String..., app: Page.Habit, field: Field = Field(), capitals: Capitalization = .sentences,
-    checksWhileTyping: Bool = false
+    checksWhileTyping: Bool = false, problem: WritingProblem? = nil
   ) {
     let store = SettingsStore(file: nil)
     store.settings.checksWhileTyping = checksWhileTyping
     page = Page(fields, app)
-    model = KeyboardModel(document: page, engine: PreviewWritingEngine(pace: .zero), store: store)
+    model = KeyboardModel(document: page, engine: PreviewWritingEngine(problem: problem, pace: .zero), store: store)
     model.appear(field, capitals, asksForQuotes: false, hasFullAccess: true)
     page.onNews = { [weak model] in model?.documentChanged() }
   }

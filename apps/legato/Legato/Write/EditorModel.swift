@@ -44,7 +44,7 @@ final class EditorModel {
   var isEmpty: Bool { text.allSatisfy(\.isWhitespace) }
   var hasSelection: Bool { selection.length > 0 }
   var phase: AssistantMark.Phase {
-    if !open.isEmpty { return .found(open.count) }
+    if !open.isEmpty { return .found(open.count, isPart: problem != nil) }
     if isChecking { return .working }
     if problem != nil { return .trouble }
     return isFresh ? .clean : .quiet

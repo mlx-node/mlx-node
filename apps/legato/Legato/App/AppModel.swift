@@ -75,7 +75,7 @@ final class AppModel {
     hasBegun = true
     removeOldKeys()
     setup.refresh()
-    if !setup.isFirstRunOver { setupStep = .model }
+    if !setup.isFirstRunOver { setupStep = setup.reached }
   }
 
   /// iOS keeps the Keychain when a person deletes the app, and the keys must not come back with a new install. The mark

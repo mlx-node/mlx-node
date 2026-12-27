@@ -70,6 +70,8 @@ struct ButtonRow: View {
 struct NumberedStep: View {
   let number: Int
   let text: LocalizedStringKey
+  /// For a text with a symbol in it: VoiceOver leaves the symbol out.
+  var spoken: LocalizedStringKey?
 
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -77,6 +79,7 @@ struct NumberedStep: View {
         .iconColumn(14)
       Text(text).font(.ui(.subheadline)).foregroundStyle(Theme.foreground)
         .fixedSize(horizontal: false, vertical: true)
+        .accessibilityLabel(Text(spoken ?? text))
     }
     .accessibilityElement(children: .combine)
   }

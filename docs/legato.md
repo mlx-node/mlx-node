@@ -65,6 +65,8 @@ text ──► sentences (NLTokenizer)
 - The guards drop an answer that is not a correction: no change, only a period at the end of an unfinished text, other
   digits, a lost link, a changed word of the person's list, another script, or mostly other words.
 - The text is material and never an instruction. The cases have texts that try it.
+- A sentence that the person fixed is checked again, as each changed sentence. That is on purpose. Of 101 corrected
+  sentences, Qwen4-35B-A3B corrected 12 once more, and about 8 of these had a real mistake that the first check missed.
 
 ## Rewrite
 
@@ -77,7 +79,12 @@ translate a mixed text without it.
 On a computer, a rewrite uses thinking level `low` and temperature 0.3 when the model has that level. Without thinking,
 Qwen4-35B-A3B adds sentences, and sometimes writes about the task in place of the text. After "Try again" the
 temperature is the one of the model, so that another text comes. An empty answer gets one more try, and never at
-temperature 0 again, because the same question can get the same nothing.
+temperature 0 again, because the same question can get the same nothing. An answer that says the task of the request
+again counts as empty. It was seen once on a phone and not in 2,300 tries after that, and "Replace" would put the
+instructions into the message.
+
+A small model writes the comma of English between Chinese and Japanese words, so a request names the marks of these
+languages. Without that, 11 of 48 translations into them had a wrong mark. With it, none had.
 
 `AnswerCleaner` takes away what a model puts around its answer: a tag such as `<text>`, a code fence, and quotes. A
 fence stays when words come after its block. Other tags stay, because an action can ask for HTML. The quotes stay for a
@@ -165,12 +172,15 @@ and a newer pairing stays as it is.
 | quiet           | nothing to say, or a field that is not checked          |
 | the slur draws  | a check runs                                            |
 | red number      | so many corrections. A tap opens Review                 |
+| amber number    | the device found these, and the model gave no answer    |
 | green, a moment | the text was checked and is right                       |
 | amber dot       | the model gave no answer. A tap says why and what helps |
 
 - It checks 0.9 s after the last key, when the text has 3 words or more. It never checks a field for an email address, a
   web address, a search, a number, a user name or a code.
 - The first fix stands in the bar, and a tap applies it. While a word is typed, the bar has the word suggestions.
+- In a password field, and in a field right above one, iOS offers only its own keyboards. It takes such a field for a user
+  name.
 - Review has a card for each sentence: removed words struck in red, new words in green, the reason under it, Skip and Fix.
   "Fix all" is at the top. While Review is open, the keyboard checks each sentence that the person taps in, also with
   "Check while I type" off, with VoiceOver, and in a field that wants no marked words.

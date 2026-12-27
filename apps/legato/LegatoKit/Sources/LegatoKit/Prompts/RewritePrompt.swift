@@ -209,9 +209,8 @@ enum RewritePrompt {
     let translates = action.instruction.contains(WritingAction.languageMark)
     let target =
       translates
-      ? Languages.englishName(
-        options.to ?? Languages.target(for: text, from: options.from, settings: settings, device: device)) : nil
-    let task = action.instruction.replacing(WritingAction.languageMark, with: target ?? "")
+      ? options.to ?? Languages.target(for: text, from: options.from, settings: settings, device: device) : nil
+    let task = action.instruction.replacing(WritingAction.languageMark, with: target.map(Languages.englishName) ?? "")
 
     var parts: [String] = []
     if text.contains(where: { !$0.isWhitespace }) {
@@ -229,7 +228,7 @@ enum RewritePrompt {
       parts.append("There is no text yet. Write the one that the task asks for.")
     }
     if isPiece(text, action) { parts.append(piece) }
-    parts.append("The task: \(task)")
+    parts.append(taskMark + task)
     let refused = earlier.suffix(3)
     if !refused.isEmpty {
       parts.append("The person did not take these answers. Write one with clearly other words:")
@@ -237,6 +236,14 @@ enum RewritePrompt {
     }
     parts.append(last(action, target: target, settings: settings, options: options, device: device))
     return parts.joined(separator: "\n\n")
+  }
+
+  private static let taskMark = "The task: "
+
+  /// How the task of a request begins, up to the name of a language.
+  static func opening(of action: WritingAction) -> String {
+    let language = action.instruction.range(of: WritingAction.languageMark)?.lowerBound
+    return taskMark + action.instruction[..<(language ?? action.instruction.endIndex)].prefix(40)
   }
 
   private static let piece = """
@@ -263,14 +270,24 @@ enum RewritePrompt {
     return "The text is in \(name) with words of another language in it. Keep that mix."
   }
 
+  /// Without this, a small model writes Chinese and Japanese with the comma of English.
+  private static func marks(_ language: String) -> String {
+    let comma: String
+    switch Languages.base(language) {
+    case "zh-Hans", "zh-Hant": comma = "，"
+    case "ja": comma = "、"
+    default: return ""
+    }
+    return " Between words write \(comma)。：（）？！ and not the marks of English. A time such as 21:30 keeps its colon."
+  }
+
   private static func last(
     _ action: WritingAction, target: String?, settings: WritingSettings, options: RunOptions, device: [String]
   ) -> String {
     if action.isForReading || action.result == .note {
       let reader = reader(settings, device)
       let explain = Languages.englishName(reader)
-      // Without this, a small model writes Chinese with the comma of English.
-      let marks = Languages.base(reader).hasPrefix("zh") ? " Write ，。：（） and not the marks of English." : ""
+      let marks = marks(reader)
       return switch action.builtin {
       case .define:
         """
@@ -284,7 +301,10 @@ enum RewritePrompt {
     }
     if let target {
       let lines = options.isFromPicture ? "" : ", with the same line breaks"
-      return "Answer with the translation only, in \(target)\(lines). It says the same, with nothing added."
+      return """
+        Answer with the translation only, in \(Languages.englishName(target))\(lines). It says the same, with nothing \
+        added.\(marks(target))
+        """
     }
     return "Answer with the new text only. It says all that the old text says, and nothing more."
   }

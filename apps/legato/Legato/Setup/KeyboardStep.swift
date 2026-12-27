@@ -25,8 +25,11 @@ struct KeyboardStep: View {
         RowLine()
         NumberedStep(number: 3, text: "Turn on **Allow Full Access**.").row()
         RowLine()
-        NumberedStep(number: 4, text: "Here, hold \(Image(systemName: "globe")) on the keyboard and pick **Legato**.")
-          .row()
+        NumberedStep(
+          number: 4, text: "Here, hold \(Image(systemName: "globe")) on the keyboard and pick **Legato**.",
+          spoken: "Here, hold the globe key on the keyboard and pick Legato."
+        )
+        .row()
         TextField("Try", text: $text, prompt: Text("Type here to try it").foregroundStyle(Theme.tertiary))
           .font(.ui(.body))
           .padding(.horizontal, 14)
@@ -35,8 +38,15 @@ struct KeyboardStep: View {
           .padding([.horizontal, .bottom], 16)
       }
       .card()
-      StateBadge(text: state.text, tone: state.tone)
-        .motion(Motion.fast, value: state.text)
+      VStack(alignment: .leading, spacing: 10) {
+        StateBadge(text: state.text, tone: state.tone)
+        if app.setup.keyboard == .missing {
+          // A Settings app that was open before the install shows its old page.
+          Text("No Keyboards in the settings of Legato? Close the Settings app and open it again.")
+            .font(.ui(.footnote)).foregroundStyle(Theme.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      .motion(Motion.fast, value: state.text)
       VStack(alignment: .leading, spacing: 12) {
         CardHeading(title: "Why Full Access")
         Text(

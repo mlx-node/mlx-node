@@ -67,6 +67,18 @@ struct ReviewTests {
     }
   }
 
+  /// The device finds the spelling by itself. Without the model that is only a part, and the mark must say so.
+  @Test func aSilentModelStaysVisible() async throws {
+    let desk = Desk("They come tomorow. We leave tomorow.", app: .native, problem: .timeout)
+    desk.model.tapMark()
+    await wait { desk.model.phase == .found(2, isPart: true) }
+    desk.model.skip(try #require(desk.model.corrections.first))
+    #expect(desk.model.phase == .found(1, isPart: true))
+    desk.page.show("We leave today.")
+    desk.model.dropLostCorrections()
+    #expect(desk.model.phase == .trouble)
+  }
+
   // MARK: Fix
 
   /// The person changed the text between the check and the tap.
