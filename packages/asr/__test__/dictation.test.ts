@@ -299,7 +299,7 @@ describe('translation', () => {
     ['an echo', 'The report is due.', 'The report is due!'],
     ['the source beside its translation', 'The report is due.', 'The report is due. 报告到期了。'],
     ['other words of the source language', 'The report is due.', 'The report is almost due.'],
-    ['Japanese', '東京で会議があります', '東京で会議があります'],
+    ['Russian', 'Встреча в три часа', 'Встреча в три часа'],
   ])('asks once more with the strict rules after %s, and throws when that stays', async (_, text, reply) => {
     const complete = replies(reply, '报告到期了。');
     expect((await runDictation(translate(text, 'zh'), complete)).text).toBe('报告到期了。');
@@ -327,6 +327,7 @@ describe('translation', () => {
     expect(await echoed('No, no funciona.', 'en')).toEqual(['maybe-not-translated']);
     // Japanese, though most of it is kanji; Chinese with one kana may be right.
     expect(await echoed('東京駅に集合。', 'zh')).toEqual(['maybe-not-translated']);
+    expect(await echoed('我用 Visual Studio Code。', 'zh')).toEqual(['maybe-not-translated']);
     expect(await echoed('打开 Chrome 设置', 'zh')).toEqual([]);
     // Names of more words, and a command.
     expect(await echoed('Visual Studio Code', 'zh')).toEqual(['maybe-not-translated']);

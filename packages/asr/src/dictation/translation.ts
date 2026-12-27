@@ -167,8 +167,9 @@ export function judgeUntranslated(source: string, result: string, target: string
   if (!tokens.length || isLoneName(source, tokens)) return 'fine';
   if (!untranslated(withoutLinks(source), withoutLinks(result), target)) return 'fine';
   const { latin, has } = targetScript(target);
-  // A text with a few foreign words may already be in the target language.
-  if (has && hasOtherScript(source, has) && share(source, has).part < 0.5) {
+  // A text with foreign names may already be in the target language.
+  const own = has ? share(source, has).part : 0;
+  if (has && hasOtherScript(source, has) && (latin ? own < 0.5 : own === 0)) {
     // "Visual Studio Code" and "npm install" may be right as they are.
     if (!latin && tokens.length <= MAX_NAME_WORDS && tokens.every((token) => LATIN.test(token) && !isCommon(token))) {
       return 'doubtful';

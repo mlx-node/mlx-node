@@ -6,7 +6,8 @@ import { isWhitespace } from './text-scan';
 const UNSPACED =
   /^[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script_Extensions=Thai}\p{Script_Extensions=Lao}\p{Script_Extensions=Khmer}\p{Script_Extensions=Myanmar}]$/u;
 
-const LETTER_OR_DIGIT = /^[\p{L}\p{N}]$/u;
+/** With the apostrophe of "can't". */
+const IN_WORD = /^[\p{L}\p{N}'’]$/u;
 
 const OPENING = '([{<«‹“‘„‚¿¡';
 const CLOSING = ')]}>»›”’.,;:!?…%،؛؟।॥';
@@ -30,7 +31,7 @@ function isUnspaced(point: string): boolean {
 /** Whether `at` stands inside a word or a number. */
 export function isInsideWord(text: string, at: number): boolean {
   const joins = (point: string | undefined): boolean =>
-    point !== undefined && LETTER_OR_DIGIT.test(point) && !UNSPACED.test(point);
+    point !== undefined && IN_WORD.test(point) && !UNSPACED.test(point);
   return joins(Array.from(text.slice(Math.max(0, at - 2), at)).at(-1)) && joins(Array.from(text.slice(at, at + 2))[0]);
 }
 
