@@ -91,6 +91,18 @@ struct ReviewTests {
     #expect(desk.page.text == "Then they was late. Fine. Then they was late.|")
   }
 
+  /// The person went to the first one, and iOS shows only the sentence at the cursor.
+  @Test func fixChangesNoneOfTwoEqualSentencesWhenOneIsVisible() async throws {
+    let desk = Desk("Then they was late. Good. Then they was late.", app: .native)
+    desk.model.tapMark()
+    await wait { desk.model.phase == .found(2) }
+    desk.page.show("Then they was late.")
+    desk.model.fix(try #require(desk.model.corrections.last))
+    await wait { desk.model.notice != nil }
+    #expect(desk.model.notice == "The text has changed")
+    #expect(desk.page.text == "Then they was late.|")
+  }
+
   // MARK: Replace
 
   private func answered(_ text: String) async -> Desk {

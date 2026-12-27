@@ -252,6 +252,8 @@ private struct TranslateInto: View {
   let store: SettingsStore
   let text: String
   @Binding var to: String?
+  /// From the first pick on, because that one changes the settings.
+  @State private var isBack: Bool?
 
   var body: some View {
     let target = to ?? Languages.target(for: text, settings: store.settings)
@@ -268,13 +270,13 @@ private struct TranslateInto: View {
     }
   }
 
-  /// The text can go the way back now. Then the new language is that of the way back.
   private func pick(_ tag: String?, instead old: String) {
     guard let tag, tag != old else { return }
-    let isBack = store.settings.translateTo.map { $0 != old } ?? (Locale.preferredLanguages.first != old)
+    let isBack = isBack ?? Languages.isInFirst(text, settings: store.settings)
+    self.isBack = isBack
     // The app can have changed the file since this sheet opened, and a write replaces all of it.
     store.reload()
-    if isBack { store.settings.translateBack = tag } else { store.settings.translateTo = tag }
+    Languages.save(tag, isBack: isBack, in: &store.settings)
     to = tag
   }
 }

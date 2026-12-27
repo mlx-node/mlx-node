@@ -81,7 +81,7 @@ excluded app? ─► password field or secure input? ─► allowed? ─► Acce
   than 20 MB, or an app that does not give what it copied within a second.
 - With no selection, VS Code and its relatives copy the line of the caret, and mark that Copy. Legato takes no text from
   it, and the panel opens empty. Limit: other editors, such as Sublime Text, copy that line too and do not say so. The
-  panel then has it.
+  panel then has it. The same is true for VS Code with more than one caret.
 - Accepted: a change of the clipboard in these 0.4 s counts as the Copy, because the clipboard does not say who wrote to
   it. It also does not say that an item was only for this Mac, so a saved item comes back as a usual one.
 - Longer than 20,000 characters: Legato takes nothing and says so.

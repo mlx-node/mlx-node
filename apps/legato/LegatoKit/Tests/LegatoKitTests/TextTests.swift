@@ -103,6 +103,25 @@ struct LanguageTests {
     #expect(Languages.target(for: german, settings: settings, device: ["en"]) == "en")
     #expect(Languages.target(for: "Can we move the meeting to Monday?", settings: settings, device: ["en"]) == "de")
   }
+
+  /// A text from Brazil, and the first language is the one of Portugal.
+  @Test func aPickKeepsTheLanguageOfTheOtherWay() {
+    var settings = WritingSettings()
+    settings.translateTo = "pt-PT"
+    settings.translateBack = "en"
+    let text = "Você pode me mandar o endereço da loja amanhã?"
+    #expect(Languages.isInFirst(text, settings: settings, device: ["en"]))
+    Languages.save("pt-PT", isBack: true, in: &settings, device: ["en"])
+    #expect(settings.translateBack == "en")
+    Languages.save("de", isBack: true, in: &settings, device: ["en"])
+    #expect(settings.translateTo == "pt-PT")
+    #expect(Languages.target(for: text, settings: settings, device: ["en"]) == "de")
+    let french = "Pouvez-vous m'envoyer l'adresse du magasin demain ?"
+    #expect(!Languages.isInFirst(french, settings: settings, device: ["en"]))
+    Languages.save("it", isBack: false, in: &settings, device: ["en"])
+    #expect(settings.translateTo == "it")
+    #expect(settings.translateBack == "de")
+  }
 }
 
 struct WordDiffTests {

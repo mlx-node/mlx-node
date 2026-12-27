@@ -78,12 +78,32 @@ public enum Languages {
     for text: String, from: String? = nil, settings: WritingSettings, device: [String] = Locale.preferredLanguages,
     turnsBack: Bool? = nil
   ) -> String {
-    let to = settings.translateTo ?? device.first ?? "en"
-    guard turnsBack ?? settings.turnsTranslationsBack, let own = from ?? detect(text, device: device), isSame(own, to)
+    let to = first(settings, device: device)
+    guard turnsBack ?? settings.turnsTranslationsBack, isInFirst(text, from: from, settings: settings, device: device)
     else { return to }
     if let back = settings.translateBack, !isSame(back, to) { return back }
     if let other = device.first(where: { !isSame($0, to) }) { return other }
     return isSame(to, "en") ? "es" : "en"
+  }
+
+  /// The text goes the way back.
+  public static func isInFirst(
+    _ text: String, from: String? = nil, settings: WritingSettings, device: [String] = Locale.preferredLanguages
+  ) -> Bool {
+    (from ?? detect(text, device: device)).map { isSame($0, first(settings, device: device)) } ?? false
+  }
+
+  /// Saves the language that the person picked in Translate for a text. `isBack`: the text is in the first language.
+  /// Another form of that one is not saved, because all texts in it would then have no way back.
+  public static func save(
+    _ tag: String, isBack: Bool, in settings: inout WritingSettings, device: [String] = Locale.preferredLanguages
+  ) {
+    if !isBack { settings.translateTo = tag }
+    if isBack, !isSame(tag, first(settings, device: device)) { settings.translateBack = tag }
+  }
+
+  private static func first(_ settings: WritingSettings, device: [String]) -> String {
+    settings.translateTo ?? device.first ?? "en"
   }
 
   /// American and British English are one language here. Simplified and Traditional Chinese are two.

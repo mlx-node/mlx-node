@@ -9,7 +9,7 @@ struct CheckingPage: View {
     GroupPage(title: "Checking") {
       RowGroup {
         SwitchRow(
-          title: "Check while I type", detail: "Off: you tap the mark when you want a check.",
+          title: "Check while I type", detail: "Off: you tap the mark for a check. While its cards are open, a tap in another sentence checks that one.",
           isOn: $store.settings.checksWhileTyping)
       }
       RowGroup("How much") {

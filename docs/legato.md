@@ -35,7 +35,8 @@ only system item that opens another app's view on selected text and can replace 
 Settings › Apps › Legato › Default Translation App. The sheet starts with the translation, because that is what the person asked
 for, and has the other actions beside it. A language that the person picks in the sheet counts for this text, also when
 the text is in that language already, such as "Portuguese (Portugal)" for a text from Brazil. It stays for the next
-text.
+text: for the way back when the text is in the first language, and else as the first language. Another form of the first
+language counts only for this text, because without it no text in that language would have a way back.
 
 ## Check
 
@@ -125,7 +126,7 @@ No check changed a right text. The Claude models ran through the `claude` comman
 - A company gets the text, the instruction of the action, the rules, and the words to keep: a check sends those that are
   in the text, and an action sends all. A check puts the person's replacements into the sentences first
   (`Checker.local`), so the long form goes out before anybody taps Fix. The question on the iPhone and on the Mac says
-  so, and that a company can keep a text for some weeks. Its words are in `Shared/CompanyFacts.swift`.
+  so, and how long a company can keep a text. Its words are in `Shared/CompanyFacts.swift`.
 
 ## What is stored
 

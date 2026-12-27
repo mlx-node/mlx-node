@@ -29,6 +29,8 @@ extension KeyboardModel {
   /// more by itself.
   func ask(orGiveUp: Bool = false) async -> Bool {
     let old = document.snapshot
+    // During the step the text looks like that of another place.
+    let isFirst = proofWork == nil
     // A task of its own: the pauses in a cancelled one are no pauses.
     let work = proofWork ?? Task { [document] in await document.prove() }
     proofWork = work
@@ -38,8 +40,8 @@ extension KeyboardModel {
     if isTold {
       proof.confirm(now)
       trail.warm(at: .now)
-      // The keys wait for this text, so the word that is not in it stands in another field.
-      if !now.before.hasSuffix(ownWord) { forgetKeys() }
+      // The keys wait for this text, so another one before the cursor is that of another field.
+      if !now.before.hasSuffix(ownWord) || isFirst && !now.isAtPlace(of: old) { forgetKeys() }
     } else if orGiveUp {
       proof.giveUp()
     }
@@ -206,10 +208,10 @@ extension KeyboardModel {
     guard let text = review?.text else { return false }
     let edits = list.flatMap(\.documentEdits)
     var failure = await change { (editor) async throws(DocumentError) in try await editor.apply(edits, to: text) }
-    // The person wrote on in another sentence, and this one is still there. When it stands there twice, nobody knows
-    // which one it was.
+    // The person wrote on in another sentence, and this one is still there. When it stood or stands there twice, nobody
+    // knows which one it was.
     if failure == .changed, document.lostText == nil, list.count == 1, let only = list.first,
-      document.snapshot.visible.ranges(of: only.original).count == 1
+      [text, document.snapshot.visible].allSatisfy({ $0.ranges(of: only.original).count == 1 })
     {
       failure = await change { (editor) async throws(DocumentError) in
         try await editor.apply(only.ownEdits, to: only.original)

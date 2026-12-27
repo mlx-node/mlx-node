@@ -23,6 +23,18 @@ struct PickTests {
     }
   }
 
+  /// The other field ends with the same word.
+  @Test func aPickInAFieldWithTheSameLastWordChangesNothing() async throws {
+    let desk = Desk("", "The label says yuo", app: .web)
+    desk.type("see it and yuo")
+    let word = try await desk.word("you")
+    desk.pause()
+    desk.page.tap(1)
+    desk.model.pick(word)
+    await desk.rest()
+    #expect(desk.page.texts == ["See it and yuo|", "The label says yuo|"])
+  }
+
   /// An empty field tells nothing, so the letters that both words have must come, too.
   @Test func aPickInAnEmptyFieldWritesTheWholeWord() async throws {
     let desk = Desk("", "", app: .web)
@@ -109,10 +121,14 @@ struct PickTests {
   }
 
   /// The space behind the picked word is not in the field where the person types now.
-  @Test(arguments: [(" and you", "Hello and you|"), (".", "Hello.|")], [false, true])
-  func theFirstKeyInAnotherFieldIsTyped(_ keys: (typed: String, result: String), _ hasVoice: Bool) async throws {
+  @Test(
+    arguments: [("Hello", " and you", "Hello and you|"), ("Hello", ".", "Hello.|"), ("Hello ", ".", "Hello .|")],
+    [false, true])
+  func theFirstKeyInAnotherFieldIsTyped(
+    _ keys: (field: String, typed: String, result: String), _ hasVoice: Bool
+  ) async throws {
     try await withVoiceOver(hasVoice) {
-      let desk = Desk("", "Hello", app: .web)
+      let desk = Desk("", keys.field, app: .web)
       desk.type("tom")
       desk.model.pick(try await desk.word("Tomorrow"))
       await desk.rest()

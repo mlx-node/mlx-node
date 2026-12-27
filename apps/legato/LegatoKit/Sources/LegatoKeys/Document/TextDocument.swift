@@ -34,6 +34,14 @@ public struct DocumentSnapshot: Sendable, Hashable {
   public var hasSelection: Bool { !selection.isEmpty }
   public var visible: String { before + selection + after }
 
+  /// The cursor did not go to another field, as far as the text before it tells. An app can show more or less of the
+  /// same text, and a web page has spaces of its own.
+  public func isAtPlace(of old: DocumentSnapshot) -> Bool {
+    let texts = [before, old.before].map { String($0.suffix(40).map { $0.isWhitespace ? " " : $0 }) }
+      .sorted { $0.count < $1.count }
+    return texts[0].isEmpty ? texts[1].isEmpty : texts[1].hasSuffix(texts[0])
+  }
+
   /// Of a long selection iOS shows only the first and the last sentence, with two spaces between them. They can be
   /// short, so the length says nothing: 102 units came as "Hi Ana.  See you." One of them can be an empty line, so the
   /// two spaces can stand at the start, or before a line break. Only the indent of a later line looks another way.

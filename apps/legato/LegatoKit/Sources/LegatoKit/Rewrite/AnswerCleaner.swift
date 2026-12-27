@@ -58,7 +58,8 @@ struct AnswerCleaner {
   private static func isOneBlock(_ text: Substring) -> Bool {
     let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
     var open = 0
-    for (index, line) in lines.enumerated() where line.hasPrefix(fence) {
+    // Markdown allows spaces before a fence.
+    for (index, line) in lines.enumerated() where line.drop(while: { $0 == " " }).hasPrefix(fence) {
       let hasLanguage = line.contains { $0 != "`" && !$0.isWhitespace }
       open += index == 0 || hasLanguage ? 1 : -1
       if open == 0 { return lines[(index + 1)...].allSatisfy { $0.allSatisfy(\.isWhitespace) } }

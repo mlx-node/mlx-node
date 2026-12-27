@@ -15,7 +15,8 @@ extension Provider {
   var policyPage: URL? {
     switch self {
     case .portato: nil
-    case .claude: URL(string: "https://privacy.claude.com")
+    case .claude: URL(
+        string: "https://privacy.claude.com/en/articles/7996866-how-long-do-you-store-my-organization-s-data")
     case .openAI: URL(string: "https://openai.com/enterprise-privacy/")
     case .gemini: URL(string: "https://ai.google.dev/gemini-api/terms")
     }
@@ -29,7 +30,10 @@ extension Provider {
 
   /// Without numbers of days, because they change.
   var keptWords: String {
-    "\(company) can keep a text for some weeks, to look for abuse. People there can look at a text that stands out."
+    let words = "\(company) can keep a text for some weeks, to look for abuse."
+    return self == .claude
+      ? "\(words) One that seems to break its rules can stay for years, and people there can look at it."
+      : "\(words) People there can look at a text that stands out."
   }
 
   /// Nil: all keys of the company are the same in this.
