@@ -129,7 +129,7 @@ async function transcribe(port: number, wav: string, asr: string, terms: readonl
   return result.text;
 }
 
-async function record(path: string): Promise<string> {
+async function record(path: string): Promise<{ text: string; cut: boolean }> {
   const { stdin } = process;
   if (!stdin.isTTY) fail('--mic needs an interactive terminal');
   const { Qwen3AsrModel, startRealtimeTranscription } = await import('@mlx-node/asr');
@@ -153,11 +153,10 @@ async function record(path: string): Promise<string> {
       console.error('Listening on ' + session.deviceName + '. Press Enter to finish.');
       await finished;
       const { result, capture } = await session.stop();
-      if (result.reachedMaxTokens) fail('Incomplete microphone transcript');
       if (capture.droppedFrames > 0) {
         console.error('The model was too slow for the microphone. Some sound is lost, and words may be missing.');
       }
-      return result.text;
+      return { text: result.text, cut: result.reachedMaxTokens };
     } finally {
       await model.dispose();
     }
@@ -224,8 +223,9 @@ export async function run(args: string[]): Promise<void> {
 
   const recorded = !!(v.wav || v.mic);
   let text: string;
+  let cut = false;
   if (v.wav && v.asr) text = await transcribe(port, v.wav, v.asr, terms);
-  else if (v.mic) text = await record(v.mic);
+  else if (v.mic) ({ text, cut } = await record(v.mic));
   else text = v.text ?? (await readText(process.stdin));
   // Text for dictation or translation stands for speech too, unless --selected says that it was written.
   if (recorded || (!v.rewrite && !v.selected)) text = replaceAliases(text, terms);
@@ -241,6 +241,7 @@ export async function run(args: string[]): Promise<void> {
   let result: DictationResult;
   let failed = false;
   try {
+    if (cut) fail('The speech model stopped before the end, so the last words are missing.');
     result = v.raw
       ? { text, warnings: [] }
       : await runDictation(input, async (messages, { maxTokens }) => {

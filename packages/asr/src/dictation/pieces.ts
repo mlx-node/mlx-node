@@ -128,21 +128,24 @@ export function splitDictation(text: string, limit = 300): Piece[] {
   );
 }
 
-/** Join cleaned pieces with the white space their source had there: a paragraph, a line, a space or nothing. */
+/** Join cleaned pieces with the white space their source had there: a paragraph, an indented line, a space or nothing. */
 export function joinDictation(pieces: readonly Piece[]): string {
   let result = '';
   let previous = '';
   let gap = 0;
+  let indent = '';
   for (const { text, after } of pieces) {
     if (text) {
       if (previous) {
         const lines = previous.includes('\n') || text.includes('\n') ? 2 : 0;
-        result += ['', ' ', '\n', '\n\n'][Math.max(gap, lines)];
+        result += ['', ' ', '\n', '\n\n'][Math.max(gap, lines)] + indent;
       }
       result += text;
       previous = text;
       gap = 0;
+      indent = '';
     }
+    if (after.includes('\n')) indent = after.slice(after.lastIndexOf('\n') + 1);
     gap = Math.max(gap, after.includes('\n\n') ? 3 : after.includes('\n') ? 2 : after ? 1 : 0);
   }
   return result;

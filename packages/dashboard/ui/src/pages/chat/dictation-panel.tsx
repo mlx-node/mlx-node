@@ -697,7 +697,8 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
     const { model: writer, task: wanted, prefs: chosen, view: read } = live.current;
     const now = read();
     const held = spoken ? marked.current : null;
-    const selected = held !== null || now.start !== now.end;
+    // Speech goes in at the caret, so words selected only while the user speaks are for an instruction.
+    const selected = held !== null || (now.start !== now.end && (!spoken || wanted === 'rewrite'));
     const source = held ?? (selected ? now.value.slice(now.start, now.end) : now.value);
     if (held === null) setOrigin(originOf(now));
     const over: Scope = selected ? 'selection' : hasNonWhitespace(source) ? 'draft' : 'insert';
@@ -707,7 +708,6 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
       spoken,
       text: spoken ? '' : wanted === 'rewrite' ? instruction : source,
       selection: source,
-      // Speech goes in at the caret; only an instruction works on the draft around it.
       scope: spoken && wanted !== 'rewrite' && !selected ? 'insert' : over,
       targetLanguage: chosen.targetLanguage,
       cut,

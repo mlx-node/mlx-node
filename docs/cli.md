@@ -61,7 +61,8 @@ mlx dictate -m qwen3-0.6b --mic ~/.mlx-node/models/qwen3-asr
   `--rules FILE` supplies a trusted replacement task prompt. See the
   [TypeScript API](../packages/asr/README.md#dictation-workflow) for more options.
 - When the text model fails altogether, `--wav` and `--mic` still print the
-  recognized words to stdout, with the reason on stderr and exit code 1. Text
+  recognized words to stdout, with the reason on stderr and exit code 1. `--mic`
+  also does this when the speech model stops before the end. Text
   input prints nothing to stdout and exits with code 1. Empty input and a
   WAV file without speech are errors. `--mic` has no such check, and a speech
   model can invent a few words for silence.

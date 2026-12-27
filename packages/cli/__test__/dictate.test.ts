@@ -324,13 +324,16 @@ describe('the microphone', () => {
     expect(process.exitCode).toBe(1);
   });
 
-  it('refuses a transcript that was cut', async () => {
+  it.each([['--raw'], ['--model', 'writer']])('prints the words of a transcript that was cut (%s)', async (...how) => {
     mic.cut = true;
     const terminal = stdin(true);
-    const done = expect(dictate('--mic', 'model', '--raw')).rejects.toThrow('Incomplete microphone transcript');
+    const done = dictate('--mic', 'model', ...how);
     await vi.waitFor(() => expect(errors).toHaveLength(1));
     terminal.write('\n');
     await done;
+    expect(output).toEqual(['um from the mic']);
+    expect(errors[1]).toContain('the last words are missing');
+    expect(process.exitCode).toBe(1);
     expect(mic.disposed).toBe(1);
   });
 

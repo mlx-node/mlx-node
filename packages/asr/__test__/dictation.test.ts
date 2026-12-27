@@ -156,6 +156,7 @@ describe('splitting and joining', () => {
     ['closing quotes', 'She said “send it.” ', 80],
     ['numbers', '3,000 ', 301],
     ['Chinese', '今天的会议三点开始，请提前发资料。', 20],
+    ['an indented list', '- Ship it tomorrow.\n  - 请勿提前发布。\n', 3],
   ])('gives %s back with the white space it had', async (_, words, count) => {
     const text = words.repeat(count).trim();
     expect(splitDictation(text).length).toBeGreaterThan(1);
