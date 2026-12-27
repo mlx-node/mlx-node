@@ -46,8 +46,11 @@ public enum JSON: Sendable, Hashable {
     }
   }
 
-  public func encodedData() -> Data {
-    (try? JSONSerialization.data(withJSONObject: any, options: [.fragmentsAllowed, .withoutEscapingSlashes])) ?? Data()
+  /// `sortsKeys`: the keys by the alphabet. Without it, their order is another one in each run of the app.
+  public func encodedData(sortsKeys: Bool = false) -> Data {
+    var options: JSONSerialization.WritingOptions = [.fragmentsAllowed, .withoutEscapingSlashes]
+    if sortsKeys { options.insert(.sortedKeys) }
+    return (try? JSONSerialization.data(withJSONObject: any, options: options)) ?? Data()
   }
 
   public func encodedText() -> String { String(decoding: encodedData(), as: UTF8.self) }

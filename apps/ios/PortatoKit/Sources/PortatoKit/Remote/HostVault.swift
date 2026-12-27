@@ -22,13 +22,15 @@ public final class HostVault {
   }
 
   /// The app was not on this device, or was deleted meanwhile. The Keychain can still have what an earlier install put
-  /// there, and an app clears its own items then. Never true for a read-only vault, which can tell nothing from an app
-  /// group that it may not read.
-  public let isNewInstall: Bool
+  /// there, so the vault clears it then. Never true for a read-only vault, which can tell nothing from an app group
+  /// that it may not read.
+  let isNewInstall: Bool
 
   @ObservationIgnored private let defaults: UserDefaults
   @ObservationIgnored private let secrets: any SecretStore
-  /// Nothing goes to the defaults or the Keychain. What a host teaches lives as long as this object.
+  /// Nothing goes to the defaults, and what a host teaches lives as long as this object. Only its relay goes to the
+  /// Keychain, into the item that is there: a keyboard is a short process, and the next one needs the relay away from
+  /// home.
   @ObservationIgnored private let isReadOnly: Bool
   /// A random label of this device in the place of a desktop's host id. It proves nothing.
   @ObservationIgnored let deviceId: String
@@ -171,7 +173,7 @@ public final class HostVault {
     let dialer = HostDialer(
       target: HostDialer.Target(
         id: host.id, addresses: host.addresses, port: host.port, fingerprint: host.fingerprint, relay: known?.relay),
-      tell: { [weak self] news in await self?.learned(news, about: host.id) })
+      tell: { [weak self] news in await self?.learned(news, about: host.id, with: known?.token) })
     return HostClient(
       dialer: dialer,
       credentials: known.map {
@@ -180,7 +182,8 @@ public final class HostVault {
       })
   }
 
-  func learned(_ news: HostNews, about id: String) {
+  /// `token`: the one of the connection that brought the news.
+  func learned(_ news: HostNews, about id: String, with token: String?) {
     guard let index = hosts.firstIndex(where: { $0.id == id }) else { return }
     var host = hosts[index]
     switch news {
@@ -191,15 +194,23 @@ public final class HostVault {
       heard?(ping, id)
       host.name = ping.name
       if let kind = ping.deviceKind { host.deviceKind = kind }
-      if ping.relay != .keep, var known = secrets.read(id) {
-        if case .route(let route) = ping.relay { known.relay = route } else { known.relay = nil }
-        if !isReadOnly, known != secrets.read(id), !secrets.write(known, for: id) { break }
-        host.hasRelay = known.relay != nil
+      if ping.relay != .keep, let known = secrets.read(id) {
+        var new = known
+        if case .route(let route) = ping.relay { new.relay = route } else { new.relay = nil }
+        if new != known, !keep(new, for: id, with: token) { break }
+        host.hasRelay = new.relay != nil
       }
     }
     guard host != hosts[index] else { return }
     hosts[index] = host
     store()
+  }
+
+  /// The app can forget a host or pair with it again while an extension still talks to it. So a read-only vault makes
+  /// no item, and leaves the one of a newer pairing alone.
+  private func keep(_ new: HostSecrets, for id: String, with token: String?) -> Bool {
+    if !isReadOnly { return secrets.write(new, for: id) }
+    return new.token == token && secrets.update(new, for: id)
   }
 
   private func store() {
