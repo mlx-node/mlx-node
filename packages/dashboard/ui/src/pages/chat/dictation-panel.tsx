@@ -118,7 +118,7 @@ export interface PanelControl {
   held: boolean;
   /** An instruction is written: a press or a focus outside must not close the panel. */
   typed: boolean;
-  /** Ends a recording; nothing in the other steps. */
+  /** Ends a recording. In the other steps the panel takes the focus, which may be in the draft. */
   finish: () => void;
   /** Lets go of the microphone and of every request. */
   stop: () => void;
@@ -615,6 +615,7 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
   const clip = useRef<string | null>(null);
   const said = useRef<string | null>(null);
   const operation = useRef<AbortController | null>(null);
+  const head = useRef<HTMLDivElement>(null);
   const asr = models?.includes(prefs.asr) === true ? prefs.asr : models?.[0];
 
   const live = useRef({ model, task, prefs, asr, view });
@@ -818,7 +819,7 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
     control.current = {
       held: stage !== 'start',
       typed: hasNonWhitespace(instruction),
-      finish: () => capture?.finish(),
+      finish: () => (recording ? capture?.finish() : focusOn(panelOf(head.current))),
       stop,
     };
     return () => {
@@ -924,7 +925,7 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
 
   return (
     <>
-      <div className={styles.head}>
+      <div ref={head} className={styles.head}>
         <AudioLines size={16} strokeWidth={1.75} aria-hidden="true" />
         <h2 className={styles.title}>{settings ? copy.settings : copy.label}</h2>
         {!settings && (stage === 'start' || stage === 'failed') ? (

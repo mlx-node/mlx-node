@@ -21,8 +21,8 @@ const NO_PROMPT_FAMILY = 'cohere_asr_v2';
  */
 const HINTED = ['zh', 'yue', 'ja', 'ko'];
 
-/** Voxt's limits: the server's own allows 10 tokens a second, and Hindi needs more. */
-const tokenLimit = (seconds: number) => Math.min(8192, Math.max(256, Math.ceil(seconds * 28) + 64));
+/** Voxt's limit, up to the most the server takes. Its own limit is 10 tokens a second, and Hindi needs more. */
+const tokenLimit = (seconds: number) => Math.min(16_384, Math.max(256, Math.ceil(seconds * 28) + 64));
 
 /** The language to name to the speech model; undefined lets it hear the language itself. */
 export function recognizerLanguage(mainLanguage = '', known?: readonly string[]): string | undefined {

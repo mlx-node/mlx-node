@@ -206,8 +206,11 @@ export function judgeUntranslated(source: string, result: string, target: string
   // A text with foreign names may already be in the target language.
   const own = has ? share(source, has).part : 0;
   if (has && hasOtherScript(source, has) && (latin ? own < 0.5 : own === 0)) {
-    // "Visual Studio Code" and "npm install" may be right as they are, and so may "YouTube" for 유튜브.
-    if (!latin && (areNames(tokens) || areNames(letterTokens(result)))) return 'doubtful';
+    // "Visual Studio Code" and "npm install" may be right as they are.
+    if (!latin && areNames(tokens)) return 'doubtful';
+    // So may "YouTube" for 유튜브, but "Okay" is no name for a sentence.
+    const written = areNames(letterTokens(result)) && fold(source).length <= 2 * fold(result).length;
+    if (!latin && written) return 'doubtful';
     return share(result, has).part > 0 && !containsWholeSource(source, result) ? 'doubtful' : 'failed';
   }
   if (!latin || !has || hasForeignRun(result, has)) return 'doubtful';

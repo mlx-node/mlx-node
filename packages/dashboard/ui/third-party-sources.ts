@@ -52,6 +52,7 @@ const PORTATO_SOURCE = 'https://github.com/mlx-node/mlx-node';
 export function licenseSources(): LicenseSources {
   const pdfjs = pdfjsRoot();
   const pdfjsVersion = versionOf(pdfjs);
+  const opencc = packageDir('opencc-js', join(REPO, 'packages/asr'));
   return {
     app: { name: 'Portato', version: versionOf(DASHBOARD) },
     preface:
@@ -360,6 +361,15 @@ export function licenseSources(): LicenseSources {
         source: 'https://github.com/Jakubantalik/Libraries.dev',
         note: 'The geometry of the waiting orb is derived from this package.',
         files: [join(UI, 'src/components/arc-x/wait-orb/LICENSE')],
+      },
+      {
+        group: 'adapted',
+        name: 'opencc-js',
+        version: versionOf(opencc),
+        license: 'MIT AND Apache-2.0',
+        source: 'https://github.com/nk2028/opencc-js',
+        note: 'Voice input writes Traditional Chinese with it. The texts are its own license, then that of its OpenCC dictionaries.',
+        files: [join(opencc, 'LICENSE'), join(opencc, 'THIRD_PARTY_LICENSES.md')],
       },
       {
         group: 'adapted',

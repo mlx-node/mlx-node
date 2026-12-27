@@ -370,6 +370,7 @@ describe('translation', () => {
       warnings: [{ code: 'maybe-not-translated' }],
     });
     await expect(run('안녕', 'Hello')).rejects.toThrow('did not translate');
+    await expect(run('이 회의는 내일 열립니다.', 'Okay.')).rejects.toThrow('did not translate');
   });
 
   it('keeps the quotes and the closing tags of the user', async () => {
@@ -628,7 +629,7 @@ describe('the request to the speech model', () => {
 
   it('leaves room for scripts that need many tokens', () => {
     const limit = (seconds: number) => JSON.parse(form('hi', {}, seconds).get('sampling') as string).max_tokens;
-    expect([1, 60, 600].map(limit)).toEqual([256, 60 * 28 + 64, 8192]);
+    expect([1, 60, 600].map(limit)).toEqual([256, 60 * 28 + 64, 16_384]);
   });
 });
 
