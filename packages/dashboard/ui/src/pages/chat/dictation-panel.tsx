@@ -605,6 +605,8 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
   const [origin, setOrigin] = useState<Origin | null>(null);
   /** What went into the draft; the panel shows it while it fades out. */
   const [applied, setApplied] = useState<Placement | null>(null);
+  /** The words selected when Record was pressed. A click into the draft while the user speaks does not change them. */
+  const marked = useRef<string | null>(null);
   /** The recording and its words outlive a failed step: Try again repeats only that step. */
   const clip = useRef<string | null>(null);
   const said = useRef<string | null>(null);
@@ -694,9 +696,10 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
   const jobFor = (spoken: boolean, cut = false): Job => {
     const { model: writer, task: wanted, prefs: chosen, view: read } = live.current;
     const now = read();
-    const selected = now.start !== now.end;
-    const source = selected ? now.value.slice(now.start, now.end) : now.value;
-    setOrigin(originOf(now));
+    const held = spoken ? marked.current : null;
+    const selected = held !== null || now.start !== now.end;
+    const source = held ?? (selected ? now.value.slice(now.start, now.end) : now.value);
+    if (held === null) setOrigin(originOf(now));
     const over: Scope = selected ? 'selection' : hasNonWhitespace(source) ? 'draft' : 'insert';
     return {
       task: wanted,
@@ -721,6 +724,9 @@ export function VoicePanel({ control, model, view, onApply, onClose }: VoicePane
   const record = async (): Promise<void> => {
     stop();
     const signal = begin();
+    const at = live.current.view();
+    marked.current = at.start === at.end ? null : at.value.slice(at.start, at.end);
+    setOrigin(marked.current === null ? null : originOf(at));
     setNote(null);
     setWords(null);
     setCapture(null);

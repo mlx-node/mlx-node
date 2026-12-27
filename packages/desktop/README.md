@@ -27,8 +27,9 @@ conversation by itself. A clip ends after two minutes.
   language, and **Rewrite** treats it as an instruction. You can change your
   choice while you speak.
 - Select part of your draft first to clean up, translate or rewrite that part.
-  With no selection, the panel can work on the whole draft. The result replaces
-  the selection or the draft, and Undo brings the old text back.
+  You can click or type in another part while you speak. With no selection, the
+  panel can work on the whole draft. The result replaces the selection or the
+  draft, and Undo brings the old text back.
 - The text model is the one selected in the composer. Without one, your words
   go in as you said them.
 - If a step fails, your recording and the recognized words stay in the panel:

@@ -27,11 +27,15 @@ function isUnspaced(point: string): boolean {
   return UNSPACED.test(point) || isFullwidthMark(point);
 }
 
-/** What stands against `at` with no space between, after it or before it: "0" in "May 1|0", ",000" in "10|,000". */
+/**
+ * What stands against `at` with no space between, after it or before it: "0" in "May 1|0", ",000" in "10|,000". Of a
+ * script without spaces only the next letter: "大" in "北京|大学".
+ */
 export function attachedTo(text: string, at: number, side: 'before' | 'after'): string {
   const near = Array.from(side === 'after' ? text.slice(at, at + 64) : text.slice(Math.max(0, at - 64), at));
   if (side === 'before') near.reverse();
   const end = near.findIndex((point) => isWhitespace(point) || isUnspaced(point));
+  if (end === 0 && hasLetterOrDigit(near[0]!)) return near[0]!;
   return (end < 0 ? near : near.slice(0, end)).join('');
 }
 

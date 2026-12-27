@@ -335,6 +335,9 @@ describe('translation', () => {
     // Russian and Ukrainian share a script, not all letters.
     expect(await echoed('Мы встретимся в четверг.', 'uk')).toEqual(['maybe-not-translated']);
     expect(await echoed('Ми зустрінемося в четвер.', 'uk')).toEqual([]);
+    expect(await echoed('请尽快确认会议时间。', 'zh-Hant')).toEqual(['maybe-not-translated']);
+    expect(await echoed('請盡快確認會議時間。', 'zh-Hans')).toEqual(['maybe-not-translated']);
+    expect(await echoed('請盡快確認會議時間。', 'zh-Hant')).toEqual([]);
     expect(await echoed('打开 Chrome 设置', 'zh')).toEqual([]);
     // Names of more words, and a command.
     expect(await echoed('Visual Studio Code', 'zh')).toEqual(['maybe-not-translated']);

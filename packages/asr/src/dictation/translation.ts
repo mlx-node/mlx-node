@@ -37,8 +37,13 @@ const KANA_OR_HANGUL: Record<string, RegExp> = {
   Jpan: /[\p{Script=Hiragana}\p{Script=Katakana}]/u,
   Kore: /\p{Script=Hangul}/u,
 };
-/** Letters that show that a Cyrillic text is not in this language. */
-const NOT_IN: Record<string, string> = { uk: 'ыэъё', ru: 'іїєґ' };
+/** Letters that show that a text is not in this language or script, though the script looks the same. */
+const NOT_IN: Record<string, string> = {
+  uk: 'ыэъё',
+  ru: 'іїєґ',
+  Hans: '這們個說時會對來為國請還問樣過電話開關見讓給認謝點確議間現應經長動發東車書買賣錢飯氣兩從進邊門聽寫讀學實業產萬種無當網線號單該誰覺歡愛兒媽嗎歲總頭張難處報變結級約視規',
+  Hant: '这们个说时会对来为国请还问样过电话开关见让给认谢点确议间现应经长动发东车书买卖钱饭气两从进边门听写读学实业产万种无当网线号单该谁觉欢爱儿妈吗岁总头张难处报变结级约视规',
+};
 /** A shorter text may be a noun, such as 会議室. */
 const HAN_SENTENCE = 5;
 
@@ -122,7 +127,7 @@ export function untranslated(source: string, result: string, target: string): bo
   const after = share(result, has);
   // Han characters are shared: kana shows that a source is not Chinese, and a sentence without them is not Japanese.
   if (from === to && hasThirdScript(source, has)) return true;
-  const wrong = NOT_IN[canonicalLanguage(target) ?? ''] ?? '';
+  const wrong = NOT_IN[canonicalLanguage(target) ?? ''] ?? NOT_IN[languageScript(target) ?? ''] ?? '';
   if (from === to && Array.from(from).some((ch) => wrong.includes(ch))) return true;
   if (from === to && own && before.words > HAN_SENTENCE && !Array.from(source).some((ch) => own.test(ch))) return true;
   if (!latin && before.part >= 0.5) return false;
