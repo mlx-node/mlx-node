@@ -159,3 +159,92 @@
   height: 3px;
   background: var(--border-strong);
 }
+
+/* The message box at the bottom, and the panel over its microphone. */
+.voice {
+  --h: 236px;
+  --min-w: 420px;
+
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.voicePanel {
+  position: absolute;
+  z-index: 1;
+  right: 44px;
+  bottom: 48px;
+  box-sizing: border-box;
+  display: grid;
+  width: 312px;
+  gap: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  padding: var(--space-3) var(--space-4) var(--space-4);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-floating);
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  transform-origin: bottom right;
+}
+
+.voiceHead {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 500;
+}
+
+.voiceHead > span {
+  flex: 1 1 auto;
+}
+
+.voiceHead > svg:last-child {
+  color: var(--text-secondary);
+}
+
+.voiceRecord,
+.voiceStep {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+}
+
+.voiceStep > button {
+  justify-self: end;
+}
+
+.voiceRecord button:last-child,
+.voiceStep button,
+.voiceMic button {
+  scale: var(--press);
+}
+
+.voiceNote {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  text-align: center;
+}
+
+.voiceWords {
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-muted);
+}
+
+.voiceWords > span {
+  display: block;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.voiceWords[data-field] {
+  border-color: var(--border-strong);
+  background: var(--surface);
+}

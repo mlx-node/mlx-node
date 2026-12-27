@@ -160,8 +160,9 @@ Run mlx launch <subcommand> --help for more information.
 }
 
 main().catch((error) => {
-  // The message of this error is a full sentence for the user; a stack adds nothing.
-  if (error instanceof Error && error.name === 'ModelsDirUnavailableError') console.error(error.message);
+  // The message of these errors is a full sentence for the user; a stack adds nothing.
+  if (error instanceof Error && ['ModelsDirUnavailableError', 'DictateError'].includes(error.name))
+    console.error(error.message);
   else console.error(error);
   process.exit(1);
 });

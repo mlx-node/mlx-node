@@ -52,5 +52,8 @@ export const WHATS_NEW = {
     remoteModel: 'Qwen4-35B-A3B',
     remoteAsk: 'Review this diff',
     remoteAnswer: 'The change moves the retry into one helper and keeps the old timeout.',
+    /** What is said, and the text that comes out of it. */
+    voiceSaid: 'um book a table for four on Friday, no wait, Saturday at seven',
+    voiceText: 'Book a table for four on Saturday at seven.',
   },
 } as const;

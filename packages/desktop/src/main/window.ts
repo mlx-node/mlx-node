@@ -25,6 +25,7 @@ import {
   nativeTheme,
   session,
   shell,
+  systemPreferences,
   webContents,
   type ContextMenuParams,
   type IpcMainEvent,
@@ -86,6 +87,7 @@ import {
   createBrowserAnswer,
   createCloseQuery,
   createFolderPicker,
+  createHiddenNotice,
   createNoticesAllow,
   createNotificationsGet,
   createNotificationsSet,
@@ -747,6 +749,13 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
   const targets = createTargetLink<WebContents>({
     contents: () => (win === null || win.isDestroyed() ? null : win.webContents),
   });
+  const hiddenNotice = createHiddenNotice<WebContents>({
+    contents: () => (win === null || win.isDestroyed() ? null : win.webContents),
+    platform: process.platform,
+  });
+  if (process.platform === 'darwin') {
+    systemPreferences.subscribeLocalNotification('NSApplicationDidHideNotification', () => hiddenNotice.onAway());
+  }
   const closeQuery = createCloseQuery<WebContents, BrowserWindow>({
     window: () =>
       win === null || win.isDestroyed() || win.webContents.isDestroyed() ? null : { win, contents: win.webContents },
@@ -937,7 +946,12 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       if (win === created) hiddenByClose = false;
     });
     created.on('hide', () => {
-      if (win === created) closeQuery.cancel();
+      if (win !== created) return;
+      closeQuery.cancel();
+      hiddenNotice.onHide();
+    });
+    created.on('minimize', () => {
+      if (win === created) hiddenNotice.onAway();
     });
 
     created.on('close', (event) => {
@@ -957,6 +971,7 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
         event.preventDefault();
         if (win === created) hiddenByClose = true;
         created.hide();
+        if (win === created) hiddenNotice.onAway();
         return;
       }
       options.onCloseWithoutTray?.();

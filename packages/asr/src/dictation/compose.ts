@@ -1,4 +1,6 @@
 // Adapted from Voxt internal/compose (Apache-2.0, see ../../NOTICE).
+import { byteLength, isSpace } from './characters.js';
+import { canonicalLanguage, languageName, targetLanguageName } from './language.js';
 import { chinese, english } from './templates.js';
 
 export interface DictationMessage {
@@ -51,11 +53,51 @@ export type DictationInput = DictationSettings &
 
 type Variables = Record<string, string>;
 
+/** The variable name at `at` when "}}" closes it, else ''. */
+function nameAt(template: string, at: number): string {
+  let end = at;
+  while (end < template.length && (template[end] === '_' || (template[end] >= 'A' && template[end] <= 'Z'))) end++;
+  return template.startsWith('}}', end) ? template.slice(at, end) : '';
+}
+
+/** Keep the text of "{{#if NAME}}…{{/if}}" only when NAME has a value. Blocks do not nest. */
+function renderBlocks(template: string, variables: Variables): string {
+  const [open, close] = ['{{#if ', '{{/if}}'];
+  let result = '';
+  let at = 0;
+  for (;;) {
+    const start = template.indexOf(open, at);
+    if (start < 0) break;
+    const name = nameAt(template, start + open.length);
+    if (!name) {
+      result += template.slice(at, start + open.length);
+      at = start + open.length;
+      continue;
+    }
+    const body = start + open.length + name.length + 2;
+    const end = template.indexOf(close, body);
+    if (end < 0) break;
+    result += template.slice(at, start) + (variables[name]?.trim() ? template.slice(body, end) : '');
+    at = end + close.length;
+  }
+  return result + template.slice(at);
+}
+
+/** Fill a template once: a value is never expanded again, and an unknown name stays as written. */
 function render(template: string, variables: Variables): string {
-  return template
-    .replace(/\{\{#if ([A-Z_]+)\}\}([\s\S]*?)\{\{\/if\}\}/g, (_, key, body) => (variables[key]?.trim() ? body : ''))
-    .replace(/\{\{([A-Z_]+)\}\}/g, (token, key) => variables[key] ?? token)
-    .trim();
+  const text = renderBlocks(template, variables);
+  let result = '';
+  let at = 0;
+  while (at < text.length) {
+    const start = text.indexOf('{{', at);
+    if (start < 0) break;
+    const name = nameAt(text, start + 2);
+    const value = name ? variables[name] : undefined;
+    const end = value === undefined ? start + 1 : start + name.length + 4;
+    result += text.slice(at, start) + (value ?? text[start]);
+    at = end;
+  }
+  return (result + text.slice(at)).trim();
 }
 
 function wrap(tag: string, text: string): string {
@@ -74,7 +116,10 @@ function rewriteMessage({ instruction, selection, typed }: Omit<RewriteTurn, 'an
 }
 
 function glossary(input: DictationInput, zh: boolean) {
-  const normalize = (s: string) => s.toLowerCase().replace(/[\s_-]/gu, '');
+  const normalize = (s: string) =>
+    Array.from(s.toLowerCase())
+      .filter((ch) => !isSpace(ch) && ch !== '_' && ch !== '-')
+      .join('');
   const text = normalize(
     input.task === 'rewrite' ? [input.instruction, input.selection, input.typed].join('\n') : input.text,
   );
@@ -101,7 +146,7 @@ function glossary(input: DictationInput, zh: boolean) {
     let line = '- ' + term;
     if (aliases.length)
       line += zh ? '（可能被听成：' + aliases.join('、') + '）' : ' (heard as: ' + aliases.join(', ') + ')';
-    bytes += new TextEncoder().encode(line).length;
+    bytes += byteLength(line);
     if (lines.length >= 60 || bytes > 2000) break;
     lines.push(line);
     bytes++;
@@ -109,8 +154,9 @@ function glossary(input: DictationInput, zh: boolean) {
   return { large, content: lines.join('\n') };
 }
 
-function baseLanguage(code: string): string {
-  return code.trim().toLowerCase().split(/[-_]/)[0];
+/** Equal for two spellings of one language, also of one we do not know. */
+function languageKey(tag: string): string {
+  return canonicalLanguage(tag) ?? tag.trim().toLowerCase();
 }
 
 /** Compose one chat request. No model, filesystem or network access. */
@@ -118,21 +164,10 @@ export function composeDictation(
   input: DictationInput,
   { strict, piece }: { strict?: boolean; piece?: string } = {},
 ): DictationMessage[] {
-  const main = baseLanguage(input.mainLanguage || 'en');
+  const mainLanguage = input.mainLanguage?.trim() || 'en';
+  const main = languageKey(mainLanguage);
   const zh = main === 'zh' || main === 'yue';
   const templates = zh ? chinese : english;
-  const names = new Intl.DisplayNames(zh ? 'zh-Hans' : 'en', { type: 'language' });
-  function name(code: string): string {
-    const key = baseLanguage(code);
-    if (key === 'zh') return zh ? '中文' : 'Chinese';
-    if (key === 'yue') return zh ? '粤语' : 'Cantonese';
-    return /^[a-z]{2,3}$/.test(key) ? (names.of(key) ?? code) : code.trim();
-  }
-  function targetName(code: string): string {
-    if (/^zh[-_](hant|tw|hk|mo)$/i.test(code)) return zh ? '繁体中文' : 'Traditional Chinese';
-    if (/^zh[-_](hans|cn|sg)$/i.test(code)) return zh ? '简体中文' : 'Simplified Chinese';
-    return name(code);
-  }
   const target = input.task === 'translate' ? input.targetLanguage.trim() : '';
   if (input.task === 'translate' && !target) throw new Error('Translation needs a target language');
   if (input.task === 'rewrite' && !input.instruction.trim()) throw new Error('Rewrite needs an instruction');
@@ -142,12 +177,12 @@ export function composeDictation(
       : input.task === 'translate' && input.selected;
   const history: DictationMessage[] = [];
   const variables = {
-    USER_MAIN_LANGUAGE: name(main || 'en'),
+    USER_MAIN_LANGUAGE: languageName(mainLanguage, zh),
     USER_OTHER_LANGUAGES: (input.otherLanguages ?? [])
-      .filter((code) => code.trim() && baseLanguage(code) !== main)
-      .map(name)
+      .filter((code) => code.trim() && languageKey(code) !== main)
+      .map((code) => languageName(code, zh))
       .join(zh ? '、' : ', '),
-    TARGET_LANGUAGE: targetName(target),
+    TARGET_LANGUAGE: targetLanguageName(target, zh),
     APP_NAME: input.scene?.appName.trim() ?? '',
   };
   const flags = {
@@ -190,13 +225,13 @@ export function composeDictation(
         if (!selected) add('form');
         const back = input.backLanguage?.trim();
         add('task-translate', {
-          BACK_LANGUAGE: back && baseLanguage(back) !== baseLanguage(target) ? targetName(back) : '',
+          BACK_LANGUAGE: back && languageKey(back) !== languageKey(target) ? targetLanguageName(back, zh) : '',
         });
         if (strict) add('strict');
       }
       if (!selected && input.cleanup !== false) {
-        const example =
-          baseLanguage(target) === 'en' ? chinese : /^zh([_-](hans|cn|sg))?$/i.test(target) ? english : undefined;
+        const simplified = ['zh', 'zh-hans', 'zh-cn', 'zh-sg'].includes(target.toLowerCase().replace('_', '-'));
+        const example = languageKey(target) === 'en' ? chinese : simplified ? english : undefined;
         if (example)
           history.push(
             { role: 'user', content: wrap('input', example['example-input']) },

@@ -164,17 +164,23 @@ Audio tap and does not mute normal speaker playback.
 and works without loading the native addon. Use `composeDictation(input)`
 to inspect one request or `runDictation(input, complete)` to handle splitting,
 cleanup, translation retries and rewrite answers. The callback receives ordered
-chat messages and returns the model's final text. For the CLI, see
-[`mlx dictate`](../../docs/cli.md#mlx-dictate).
+chat messages and `{ maxTokens }`, and returns the model's final text. For the
+CLI, see [`mlx dictate`](../../docs/cli.md#mlx-dictate).
 
 ```ts
-import { runDictation, type DictationCompletion } from '@mlx-node/asr/dictation';
+import { recognizerPrompt, replaceAliases, runDictation, type DictationCompletion } from '@mlx-node/asr/dictation';
 
-const complete: DictationCompletion = async (input) => {
+const complete: DictationCompletion = async (input, { maxTokens }) => {
   const response = await fetch('http://127.0.0.1:8080/v1/responses', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'qwen3-0.6b', input, store: false, reasoning: { effort: 'none' } }),
+    body: JSON.stringify({
+      model: 'qwen3-0.6b',
+      input,
+      max_output_tokens: maxTokens,
+      store: false,
+      reasoning: { effort: 'none' },
+    }),
   });
   if (!response.ok) throw new Error('Server returned ' + response.status);
   const result = await response.json();
@@ -182,11 +188,13 @@ const complete: DictationCompletion = async (input) => {
   return result.output_text;
 };
 
+const glossary = [{ term: 'MLX', aliases: ['em el ex'] }];
+const heard = await model.transcribe(pcm, { sampleRate: 16_000, prompt: recognizerPrompt(glossary) });
 const result = await runDictation(
   {
     task: 'transcribe',
-    text: 'um run em el ex on Friday no Monday', // or (await session.stop()).result.text
-    glossary: [{ term: 'MLX', aliases: ['em el ex'] }],
+    text: replaceAliases(heard.text, glossary),
+    glossary,
     scene: { appName: 'Messages', prompt: 'Keep it conversational.' },
   },
   complete,
@@ -195,18 +203,44 @@ console.log(result.text, result.warnings);
 ```
 
 - `transcribe` splits long input at sentence, clause and word boundaries
-  (default 300 words) and separates sentences that switch between CJK and
-  other scripts. A failed part keeps its original text. Supply `before` for
-  already cleaned context when processing successive finalized blocks.
-- `translate` takes `text` and `targetLanguage`. Set `selected: true` for written
-  text. An echo or script mismatch can trigger one stricter retry.
+  (default 300 words), separates sentences that switch between CJK and other
+  scripts, and joins the parts with the white space the source had there.
+  Supply `before` for already cleaned context when processing successive
+  finalized blocks.
+- `translate` takes `text` and `targetLanguage`: a code such as `zh-Hans`, or an
+  English name such as `Chinese`. Set `selected: true` for written text. An
+  answer that looks untranslated gets one stricter retry.
 - `rewrite` takes an `instruction`, optional `selection`, `typed` context and
   `previous` turns. Use `polishInstruction: true` for a spoken instruction.
   A new answer without source text may include a `title`.
+- Every reply is read the same way: a leading `<think>` block, repeated request
+  tags, a preamble around a clean-up and quotes around the whole answer are
+  dropped, unless your text has them itself.
+- `replaceAliases(text, glossary)` writes each term for what the speech model
+  heard instead, before any text model. `recognizerPrompt(glossary)` is the
+  prompt that tells the speech model the terms, at most 4,096 characters.
+- `hasSpeech(wav)` is false for a PCM16 WAV without anything that can be speech.
+  Ask it before the speech model, which answers such a clip with words nobody
+  said or with the terms of its prompt.
+- `maxTokens` is at least 4,096, or 32,768 for `rewrite`, and grows with the text,
+  so it only ends a model that repeats itself. Reject in the callback when the
+  answer was cut short.
 - Keep speech and selections in their input fields. Only pass trusted settings
   as `dictionary`, `glossary`, `scene` or `taskPrompt`. The latter replaces the
   built-in task rules and supports `{{USER_MAIN_LANGUAGE}}`, `{{USER_OTHER_LANGUAGES}}`,
-  `{{TARGET_LANGUAGE}}`, `{{APP_NAME}}` and `{{#if APP_NAME}}…{{/if}}`.
+  `{{TARGET_LANGUAGE}}`, `{{APP_NAME}}` and `{{#if APP_NAME}}…{{/if}}`. Rules in
+  `scene` add to the built-in prompt instead.
   Transcription still adds cleanup and its example unless `cleanup: false`.
+
+`runDictation` rejects when the model failed for every part, when a translation
+clearly did not happen, and when an answer is empty. Otherwise it returns the
+text with `warnings`, each with a `code` and a plain `message`:
+
+| Code                   | Meaning                                                                           |
+| ---------------------- | --------------------------------------------------------------------------------- |
+| `kept-original`        | A part, or the spoken instruction, keeps its words: the model failed or lost them |
+| `maybe-not-translated` | The answer still looks like the source after the stricter retry                   |
+
+A transcript that only held fillers gives an empty `text`.
 
 See [NOTICE](NOTICE) and [LICENSE-Voxt](LICENSE-Voxt) for attribution and license.

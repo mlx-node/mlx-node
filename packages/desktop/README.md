@@ -19,27 +19,41 @@ uninstalls it and leaves models and settings in place.
 
 ## Voice input in Chat and Work
 
-With the local engine running, choose the microphone beside Send. Choose
-**Dictate**, **Translate** or **Rewrite**. The text model is the one selected
-in the composer. Without a text model, you can record speech as-is.
+With the local engine running, click the microphone beside Send and speak.
+Click **Finish**, check the text, then insert it. Nothing is sent to the
+conversation by itself. A clip ends after two minutes.
 
-- For speech, place a [converted Qwen3-ASR checkpoint](../asr/README.md)
-  under the engine's models directory and restart the engine. Choose a speech
-  model if more than one is available. Press **Record**, allow microphone
-  access, then **Finish**. A clip ends after two minutes. Closing the panel
-  cancels the request.
-- For text, select part of your draft before opening the panel. With no
-  selection, **Clean up** and **Translate** act on the whole draft. In
-  **Rewrite**, type or record an instruction. An empty draft starts a new answer.
-- Open **Voice settings** for the main language, vocabulary, optional
-  paragraph and list formatting, and a custom prompt for the active action.
-  These settings stay in memory for the current composer.
-- Review and edit the result, then insert it at the cursor or replace the
-  selection or draft. Nothing is sent to the conversation automatically.
-  The panel is unavailable while using a remote host.
+- **Dictate** cleans up what you said, **Translate** puts it into another
+  language, and **Rewrite** treats it as an instruction. You can change your
+  choice while you speak.
+- Select part of your draft first to clean up, translate or rewrite that part.
+  With no selection, the panel can work on the whole draft. The result replaces
+  the selection or the draft, and Undo brings the old text back.
+- The text model is the one selected in the composer. Without one, your words
+  go in as you said them.
+- If a step fails, your recording and the recognized words stay in the panel:
+  **Try again** repeats only that step. Closing the panel deletes them.
+- If you hide or minimize the window while you speak, the microphone turns off
+  at once and Portato works with the part it has.
+- **Voice settings** holds your main language, the speech model, a vocabulary,
+  your own rules for each action (they add to the built-in ones), and whether
+  long dictation gets lists and paragraphs. Portato remembers them on this
+  device.
 
-Portato uses the [Voxt workflow](../asr/README.md#dictation-workflow) on the
-finalized transcript. Voice input does not record audio from other apps.
+Recording needs a speech model. The Models page does not have one yet, so add
+Qwen3-ASR with two commands, then restart the engine:
+
+```bash
+~/.mlx-node/bin/mlx download model -m Qwen/Qwen3-ASR-1.7B-hf -o ~/Downloads/qwen3-asr-1.7b-hf
+~/.mlx-node/bin/mlx convert -i ~/Downloads/qwen3-asr-1.7b-hf -o ~/.mlx-node/models/qwen3-asr-1.7b -d bfloat16
+```
+
+Download it outside the models folder, as above. The engine can only read the
+converted copy.
+
+Speech and text are processed on this device. The panel is not available while
+you use a remote host, and it does not record audio from other apps. The text
+steps follow the [Voxt workflow](../asr/README.md#dictation-workflow).
 
 ## Coding Agents
 

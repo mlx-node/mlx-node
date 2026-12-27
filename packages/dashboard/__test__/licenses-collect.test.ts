@@ -515,6 +515,7 @@ describe('the real sources', () => {
       ['Arc Pro source cards', 'Arc Pro license'],
       ['Arc Pro agent plan', 'Arc Pro license'],
       ['Arc Pro notification preferences', 'Arc Pro license'],
+      ['Arc Pro dictation button', 'Arc Pro license'],
       ['Liberation Sans', 'GPL-2.0-only WITH Font-exception-2.0'],
       ['toml grammar', 'TextMate bundle license'],
     ]);

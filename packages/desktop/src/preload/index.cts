@@ -184,6 +184,13 @@ const OPEN_TARGET_READY_MESSAGE = 'mlx:open-target-ready';
 const OPEN_TARGET_TAKEN_CHANNEL = 'mlx:open-target-taken';
 const OPEN_TARGET_TAKEN_MESSAGE = 'mlx:open-target-taken';
 
+/**
+ * The window is hidden or minimized while the page stays alive. Keep in sync with `WINDOW_HIDDEN_CHANNEL` and
+ * `WINDOW_HIDDEN_MESSAGE` in `src/main/window-policy.ts`.
+ */
+const WINDOW_HIDDEN_CHANNEL = 'mlx:window-hidden';
+const WINDOW_HIDDEN_MESSAGE = 'mlx:window-hidden';
+
 /** MAIN's close-shortcut focus query and this preload's answer. Keep in sync with `src/main/window-policy.ts`. */
 const CONTROL_PANEL_CLOSE_QUERY_CHANNEL = 'mlx:close-query';
 const CONTROL_PANEL_CLOSE_ANSWER_CHANNEL = 'mlx:close-answer';
@@ -820,6 +827,10 @@ ipcRenderer.on(OPEN_TARGET_CHANNEL, (_event: IpcRendererEvent, value: unknown) =
   const target = readOpenTarget(value);
   if (target === null) return;
   window.postMessage({ type: OPEN_TARGET_MESSAGE, target }, '*');
+});
+
+ipcRenderer.on(WINDOW_HIDDEN_CHANNEL, () => {
+  window.postMessage({ type: WINDOW_HIDDEN_MESSAGE }, '*');
 });
 
 ipcRenderer.on(CONTROL_PANEL_CLOSE_QUERY_CHANNEL, (_event: IpcRendererEvent, requestId: unknown) => {

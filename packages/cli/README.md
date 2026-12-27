@@ -31,6 +31,7 @@ mlx dictate -m qwen3-0.6b --text 'Um, Friday, no, Monday.'
 ```
 
 Preview a Voxt prompt offline or use a text model on `mlx serve --port 8080`.
+With speech input, a failed text model still leaves the recognized words on stdout.
 See [the dictation guide](../../docs/cli.md#mlx-dictate) for microphone capture,
 WAV files, translation, and rewriting selected text.
 

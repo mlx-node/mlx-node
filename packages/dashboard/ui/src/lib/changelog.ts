@@ -43,7 +43,7 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
     highlights: [
       {
         title: 'Use your voice in Chat and Work',
-        text: 'With the local engine, click the microphone beside Send to dictate a message, translate it or rewrite a draft. Review the result before inserting it.',
+        text: 'With the local engine, click the microphone beside Send and speak. Portato cleans up your words, translates them or rewrites your draft, and you check the text before it goes in. You need a speech model such as Qwen3-ASR; the panel shows how to add one.',
         demo: 'voice-input',
       },
     ],
@@ -51,6 +51,7 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
       {
         type: 'new',
         text: 'In the terminal, use "mlx dictate" with a microphone, a WAV file or text.',
+        pr: 621,
       },
     ],
   },

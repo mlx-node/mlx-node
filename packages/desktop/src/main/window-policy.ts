@@ -805,6 +805,48 @@ export function createTargetLink<Sender extends { send(channel: string, ...args:
 }
 
 /**
+ * MAIN → renderer, with no arguments: nobody can see the page any more, though it stays alive and keeps recording. The
+ * preload posts `{ type: WINDOW_HIDDEN_MESSAGE }`. Duplicated as literals in the preload and in
+ * `ui/src/lib/window-hidden.ts`.
+ */
+export const WINDOW_HIDDEN_CHANNEL = 'mlx:window-hidden';
+export const WINDOW_HIDDEN_MESSAGE = 'mlx:window-hidden';
+
+export interface HiddenNoticeDeps<Sender> {
+  /** Our window's `webContents`, or null while there is none. */
+  contents(): Sender | null;
+  platform: NodeJS.Platform;
+}
+
+export interface HiddenNotice {
+  /** The window closed to the tray or was minimized, or macOS hid the whole app, as with Command-H. */
+  onAway(): void;
+  /** The window's `hide` event. */
+  onHide(): void;
+}
+
+/** Tells the page when its window is hidden or minimized. */
+export function createHiddenNotice<Sender extends { send(channel: string, ...args: unknown[]): void }>(
+  deps: HiddenNoticeDeps<Sender>,
+): HiddenNotice {
+  const onAway = (): void => {
+    try {
+      deps.contents()?.send(WINDOW_HIDDEN_CHANNEL);
+    } catch {
+      // The window went away.
+    }
+  };
+  return {
+    onAway,
+    onHide() {
+      // On macOS this event says that another window covers ours, where the user may read while they talk; and it
+      // does not come again when the app hides after that.
+      if (deps.platform !== 'darwin') onAway();
+    },
+  };
+}
+
+/**
  * MAIN → renderer: one agent tab message (`agent-tabs/tabs.ts` `AgentTabMessage`). The preload checks its shape and
  * posts `{ type: AGENT_TAB_MESSAGE, event }`. Renderer → MAIN: `(ticket, action)` on {@link AGENT_TAB_ACTION_CHANNEL}
  * and `(ticket, id, ok)` on {@link AGENT_TAB_FOCUS_CHANNEL}. Duplicated as literals in the preload.

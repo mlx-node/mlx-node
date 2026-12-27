@@ -179,7 +179,6 @@ import {
 } from './chat/blockers';
 import { BrowserAskCard } from './chat/browser-ask';
 import { ComposerMenu, modelBases, PerfMetricsChip, PlanChip, planChip, startModel } from './chat/composer-tools';
-import { DictationButton } from './chat/dictation';
 import {
   conversationPath,
   deleteContent,
@@ -187,6 +186,7 @@ import {
   RenameDialog,
   type RenameTarget,
 } from './chat/conversation-actions';
+import { DictationButton } from './chat/dictation';
 import {
   allFailedInScope,
   attachDrafts,

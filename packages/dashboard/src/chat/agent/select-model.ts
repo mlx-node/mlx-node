@@ -9,7 +9,8 @@
  * - `POST /v1/messages` of Export for debug's model check, and of Personal's own questions (its notes, the hand-over
  *   note): one non-streamed answer, with no tools;
  * - `POST /v1/messages` of the UI pass (`chat/ui/pass.ts`): one streamed answer on the conversation's model, no
- *   thinking, no tools, after the turn.
+ *   thinking, no tools, after the turn;
+ * - the calls of voice input (`api/handlers/dictation.ts`), through {@link askEngine}.
  */
 
 import { request } from 'node:http';
@@ -79,26 +80,34 @@ export function selectUrl(base: string): URL | null {
 /** The engine keeps it with the request: `ChatHostState.requests[].session`, `CLIENT_SESSION_HEADER` of the server. */
 const SESSION_HEADER = 'x-grok-session-id';
 
-type PostResult = { status: number; body: string } | 'socket' | 'timeout' | 'aborted';
+/** `whole`: the engine sent all of the body, and `body` holds all of it. */
+type CallResult = { status: number; body: string; whole: boolean } | 'socket' | 'timeout' | 'aborted';
 
-/** One POST. Resolves; never rejects. Reads at most `bodyMax` bytes of the answer. */
-function post(
-  url: URL,
-  token: string,
-  payload: string | null,
-  options: { maxMs: number; signal?: AbortSignal; bodyMax: number; session?: string },
-): Promise<PostResult> {
+interface CallOptions {
+  /** Default POST. */
+  method?: 'GET' | 'POST';
+  /** Of the payload; default JSON. */
+  type?: string;
+  /** Absent: the call lasts until the engine answers, the socket drops or `signal` aborts. */
+  maxMs?: number;
+  signal?: AbortSignal;
+  bodyMax: number;
+  session?: string;
+}
+
+/** One call. Resolves; never rejects. Reads at most `bodyMax` bytes of the answer. */
+function call(url: URL, token: string, payload: string | Buffer | null, options: CallOptions): Promise<CallResult> {
   if (options.signal?.aborted === true) return Promise.resolve('aborted');
-  return new Promise<PostResult>((resolve) => {
+  return new Promise<CallResult>((resolve) => {
     let done = false;
     const headers: Record<string, string | number> = { 'x-api-key': token };
     if (payload !== null) {
-      headers['content-type'] = 'application/json';
+      headers['content-type'] = options.type ?? 'application/json';
       headers['content-length'] = Buffer.byteLength(payload);
     }
     if (options.session !== undefined) headers[SESSION_HEADER] = options.session;
-    const req = request(url, { method: 'POST', agent: false, headers });
-    const finish = (result: PostResult): void => {
+    const req = request(url, { method: options.method ?? 'POST', agent: false, headers });
+    const finish = (result: CallResult): void => {
       if (done) return;
       done = true;
       clearTimeout(timer);
@@ -107,7 +116,7 @@ function post(
       resolve(result);
     };
     const onAbort = (): void => finish('aborted');
-    const timer = setTimeout(() => finish('timeout'), options.maxMs);
+    const timer = options.maxMs === undefined ? undefined : setTimeout(() => finish('timeout'), options.maxMs);
     options.signal?.addEventListener('abort', onAbort, { once: true });
     req.on('response', (res) => {
       const status = res.statusCode ?? 0;
@@ -118,7 +127,12 @@ function post(
         if (size <= options.bodyMax) chunks.push(chunk);
       });
       res.on('error', () => {});
-      const end = (): void => finish({ status, body: Buffer.concat(chunks).toString('utf8') });
+      const end = (): void =>
+        finish({
+          status,
+          body: Buffer.concat(chunks).toString('utf8'),
+          whole: res.complete && size <= options.bodyMax,
+        });
       res.on('end', end);
       res.on('close', end);
     });
@@ -137,7 +151,7 @@ export async function selectModel(
   const url = selectUrl(target.url);
   if (url === null) return 'socket';
   const body = JSON.stringify({ model: modelId, messages: [{ role: 'user', content: '.' }] });
-  const result = await post(url, target.token, body, { ...options, bodyMax: 0 });
+  const result = await call(url, target.token, body, { ...options, bodyMax: 0 });
   if (result === 'timeout') return 'failed';
   if (result === 'socket' || result === 'aborted') return result;
   return answerOfStatus(result.status);
@@ -149,7 +163,7 @@ export type UnloadAnswer = { unloaded: string[] } | 'busy' | 'auth' | 'failed' |
 export async function unloadModels(target: SelectTarget, options: { maxMs: number }): Promise<UnloadAnswer> {
   const url = engineUrl(target.url, '/v1/models/unload');
   if (url === null) return 'socket';
-  const result = await post(url, target.token, null, { maxMs: options.maxMs, bodyMax: UNLOAD_BODY_MAX });
+  const result = await call(url, target.token, null, { maxMs: options.maxMs, bodyMax: UNLOAD_BODY_MAX });
   if (result === 'socket' || result === 'aborted') return 'socket';
   if (result === 'timeout') return 'failed';
   if (result.status === 409) return 'busy';
@@ -177,7 +191,7 @@ export async function refreshModels(
 ): Promise<RefreshAnswer> {
   const url = engineUrl(target.url, '/v1/models/refresh');
   if (url === null) return 'socket';
-  const result = await post(url, target.token, null, { maxMs: options.maxMs, bodyMax: REFRESH_BODY_MAX });
+  const result = await call(url, target.token, null, { maxMs: options.maxMs, bodyMax: REFRESH_BODY_MAX });
   if (result === 'socket' || result === 'aborted') return 'socket';
   if (result === 'timeout') return 'failed';
   if (result.status === 401 || result.status === 403) return 'auth';
@@ -204,7 +218,7 @@ export async function setPerfMetrics(
   const url = engineUrl(target.url, '/v1/debug/perf-metrics');
   if (url === null) return 'socket';
   const body = JSON.stringify({ sessionIds: [...sessionIds], enabled });
-  const result = await post(url, target.token, body, { ...options, bodyMax: PERF_METRICS_BODY_MAX });
+  const result = await call(url, target.token, body, { ...options, bodyMax: PERF_METRICS_BODY_MAX });
   if (result === 'socket' || result === 'aborted') return result;
   if (result === 'timeout') return 'failed';
   if (result.status === 200) return 'ok';
@@ -251,7 +265,7 @@ export async function sendMessage(
 ): Promise<MessageAnswer | MessageRefusal> {
   const url = engineUrl(target.url, '/v1/messages');
   if (url === null) return 'socket';
-  const result = await post(url, target.token, payload, { ...options, bodyMax: MESSAGE_BODY_MAX });
+  const result = await call(url, target.token, payload, { ...options, bodyMax: MESSAGE_BODY_MAX });
   if (typeof result === 'string') return result;
   if (result.status === 401 || result.status === 403) return 'auth';
   if (result.status === 409 || result.status === 429 || result.status === 503) return 'busy';
@@ -272,4 +286,44 @@ export async function sendMessage(
     if (b.type === 'text' && typeof b.text === 'string') text += b.text;
   }
   return { text, stopReason: typeof stop === 'string' ? stop : null };
+}
+
+/** Above any transcript or text answer. */
+const ASK_BODY_MAX = 16 * 1024 * 1024;
+
+/** The engine's answer of any status, with the JSON object of its body, or null when it is none. */
+export interface EngineReply {
+  status: number;
+  json: Record<string, unknown> | null;
+}
+
+/**
+ * One call with no time limit: the engine sends its headers only after the model load and the whole answer, and a slow
+ * one is healthy. GET without `payload`, else POST. `socket` also for an answer that broke off. Resolves; never rejects.
+ */
+export async function askEngine(
+  target: Pick<SelectTarget, 'url' | 'token'>,
+  path: string,
+  options: { payload?: { type: string; bytes: string | Buffer }; signal?: AbortSignal } = {},
+): Promise<EngineReply | 'socket' | 'aborted'> {
+  const url = engineUrl(target.url, path);
+  if (url === null) return 'socket';
+  const { payload, signal } = options;
+  const result = await call(url, target.token, payload?.bytes ?? null, {
+    method: payload === undefined ? 'GET' : 'POST',
+    type: payload?.type,
+    signal,
+    bodyMax: ASK_BODY_MAX,
+  });
+  if (result === 'timeout' || result === 'socket') return 'socket';
+  if (result === 'aborted') return result;
+  if (result.status === 200 && !result.whole) return 'socket';
+  let json: unknown = null;
+  try {
+    json = JSON.parse(result.body);
+  } catch {
+    // The status alone.
+  }
+  const isObject = typeof json === 'object' && json !== null && !Array.isArray(json);
+  return { status: result.status, json: isObject ? (json as Record<string, unknown>) : null };
 }

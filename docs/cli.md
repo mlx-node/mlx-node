@@ -28,7 +28,8 @@ mlx dictate --print-prompt --text 'Um, send the report Friday, no, Monday.'
 For inference, start `mlx serve --port 8080` with a text model installed.
 Substitute your own model directory names from `GET /v1/models` below.
 The CLI sends requests to 127.0.0.1, uses `MLX_SERVER_AUTH_TOKEN` if set,
-and requests `store: false` for text generation.
+and requests `store: false` for text generation. It waits for a slow model as
+long as the model works.
 
 ```sh
 echo 'Um, send the report Friday, no, Monday.' | mlx dictate -m qwen3-0.6b
@@ -41,11 +42,16 @@ mlx dictate -m qwen3-0.6b --mic ~/.mlx-node/models/qwen3-asr
 
 - `--wav` uses [server transcription](serve-audio.md#uploaded-transcription).
   On Apple Silicon Macs, `--mic` loads a local [converted Qwen3-ASR directory](../packages/asr/README.md)
-  and records until Enter. Only finalized speech goes to the text model.
+  and records until you press Enter. Only finalized speech goes to the text model.
   Use `--raw` to skip text generation.
+- `--term WORD=ALIAS` names a word and what is heard in its place. The alias
+  becomes the word before any text model, with `--raw` too. `--wav` also gives
+  the words to the speech model (not to Cohere ASR, which takes no prompt), and
+  the text model gets the whole list.
 - Dictation removes fillers and handles self-corrections. Add `--structure` for
-  paragraphs and lists. When cleanup fails, the original passage is retained
-  and a warning is printed to stderr or included in `--json`.
+  paragraphs and lists. It is for dictation only. A long text goes in parts.
+  When the cleanup of a part fails, its words are retained and a warning is
+  printed to stderr or included in `--json`.
 - `--translate` takes a target language code. `--selected` preserves the form
   of written text and skips speech examples. `--rewrite` treats speech as the
   instruction, cleans it first, and uses `--selection` as the material to edit.
@@ -54,6 +60,10 @@ mlx dictate -m qwen3-0.6b --mic ~/.mlx-node/models/qwen3-asr
   use Simplified Chinese templates. Other languages use English templates.
   `--rules FILE` supplies a trusted replacement task prompt. See the
   [TypeScript API](../packages/asr/README.md#dictation-workflow) for more options.
+- When the text model fails altogether, `--wav` and `--mic` still print the
+  recognized words to stdout, with the reason on stderr and exit code 1. Text
+  input prints nothing to stdout and exits with code 1. Empty input and a
+  recording without speech are errors.
 
 ## `mlx tts`
 

@@ -1,425 +1,122 @@
-import { AudioLines, Check, Mic, Settings2, Square, X } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { Mic } from 'lucide-react';
+import { useEffect, useRef, useState, type ReactElement, type RefObject } from 'react';
 
 import { IconButton } from '../../components/arc-x/icon-button/icon-button';
-import { Button } from '../../components/arc/button/button';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/arc/popover/popover';
-import SegmentedControl from '../../components/arc/segmented-control/segmented-control';
-import { Select } from '../../components/arc/select/select';
-import { Switch } from '../../components/arc/switch/switch';
-import { Textarea } from '../../components/arc/textarea/textarea';
-import { DashboardApiError, getJson, mutate } from '../../lib/api';
-import { CHAT, fill } from '../../lib/chat-strings';
-import { CLIP_SECONDS, recordClip } from './dictation-audio';
+import { CHAT } from '../../lib/chat-strings';
+import { VoicePanel, type PanelControl } from './dictation-panel';
+import { viewDraft, watchCaret, type DraftView, type Placement } from './dictation-target';
 import styles from './dictation.module.css';
 
-const copy = CHAT.voice;
-const modes = [
-  { value: 'transcribe', label: copy.dictate },
-  { value: 'translate', label: copy.translate },
-  { value: 'rewrite', label: copy.rewrite },
-];
-type Task = 'transcribe' | 'translate' | 'rewrite';
-type Phase = 'ready' | 'permission' | 'recording' | 'working';
-interface Draft {
-  value: string;
-  start: number;
-  end: number;
-}
-interface Result {
-  text: string;
-  warnings: string[];
-  start: number;
-  end: number;
-}
-interface Props {
+export interface DictationButtonProps {
   area: RefObject<HTMLTextAreaElement | null>;
+  /** The text model of the composer. Null: speech goes in as it was said. */
   model: string | null;
+  /** The draft; a change of it draws the panel again. */
   value: string;
+  /** The draft now, also between two renders. */
   read: () => string;
   onChange: (text: string) => void;
 }
 
-const names = new Intl.DisplayNames('en', { type: 'language' });
-const languages = [
-  'en',
-  'zh-Hans',
-  'zh-Hant',
-  'yue',
-  'ja',
-  'ko',
-  'es',
-  'fr',
-  'de',
-  'it',
-  'pt',
-  'ru',
-  'nl',
-  'tr',
-  'pl',
-  'uk',
-  'ar',
-  'he',
-  'hi',
-  'th',
-  'vi',
-  'id',
-  'ms',
-].map((value) => ({ value, label: names.of(value) ?? value }));
-
-function initialPreferences() {
-  const language = navigator.language?.split('-')[0];
-  const mainLanguage = language === 'zh' ? 'zh-Hans' : (languages.find((l) => l.value === language)?.value ?? 'en');
-  return {
-    mainLanguage,
-    targetLanguage: mainLanguage === 'en' ? 'es' : 'en',
-    asr: '',
-    structure: false,
-    terms: '',
-    rules: { transcribe: '', translate: '', rewrite: '' },
-  };
+/** Types `text` over `start` to `end` of the box as the user would, so Undo takes it back. False: nothing was typed. */
+function typeInto(area: HTMLTextAreaElement, { start, end, text }: Placement): boolean {
+  area.focus({ preventScroll: true });
+  // A page over the chat makes the box inert, and the command would type into the panel.
+  if (document.activeElement !== area) return false;
+  area.setSelectionRange(start, end);
+  return typeof document.execCommand === 'function' && document.execCommand('insertText', false, text);
 }
-type Preferences = ReturnType<typeof initialPreferences>;
 
-/** Freeze the target before focus moves into the popover. A review is never a send. */
-export function DictationButton(props: Props) {
-  const [draft, setDraft] = useState<Draft | null>(null);
-  const [prefs, setPrefs] = useState(initialPreferences);
+/** The microphone of the composer and its panel. The panel never sends: its text goes into the draft. */
+export function DictationButton({ area, model, read, onChange }: DictationButtonProps): ReactElement {
+  const [open, setOpen] = useState(false);
+  /** One panel for each time it opens; it stays drawn while it fades out. */
+  const [visit, setVisit] = useState(0);
+  const control = useRef<PanelControl | null>(null);
+  /** Where the caret goes once the panel is gone. Null: the focus goes back to the microphone. */
   const caret = useRef<number | null>(null);
-  function open(show: boolean) {
-    const area = props.area.current;
-    if (!show || !area) return setDraft(null);
+  /** The focus comes back from the panel by itself: no tooltip over the draft. */
+  const returning = useRef(false);
+
+  useEffect(() => (area.current === null ? undefined : watchCaret(area.current)), [area]);
+
+  const view = (): DraftView => {
+    const node = area.current;
+    const text = read();
+    return node === null ? { value: text, start: text.length, end: text.length } : viewDraft(node, text);
+  };
+
+  const close = (): void => {
+    control.current?.stop();
+    setOpen(false);
+  };
+
+  const apply = (placement: Placement): void => {
+    const node = area.current;
+    if (node === null) return;
+    const { start, end, text } = placement;
+    const now = read();
+    caret.current = start + text.length;
+    if (!typeInto(node, placement)) onChange(now.slice(0, start) + text + now.slice(end));
+    close();
+  };
+
+  const onOpenChange = (next: boolean): void => {
+    if (!next) {
+      // A second press of the microphone ends the recording. The other steps hold words that only Cancel or × drop.
+      if (control.current?.held === true) control.current.finish();
+      else close();
+      return;
+    }
     caret.current = null;
-    setDraft({ value: props.read(), start: area.selectionStart, end: area.selectionEnd });
-  }
-  function apply(result: Result) {
-    if (!draft || props.read() !== draft.value) return;
-    const { start, end, text } = result;
-    const prefix = draft.value.slice(0, start);
-    const suffix = draft.value.slice(end);
-    const space = (a: string, b: string) =>
-      /[\p{Script=Latin}\d.!?]$/u.test(a) && /^[\p{Script=Latin}\d]/u.test(b) ? ' ' : '';
-    const inserted = prefix + (start === end ? space(prefix, text) : '') + text;
-    props.onChange(inserted + (start === end ? space(text, suffix) : '') + suffix);
-    caret.current = inserted.length;
-    setDraft(null);
-  }
+    setVisit((n) => n + 1);
+    setOpen(true);
+  };
+
+  const keep = (event: Event): void => {
+    if (control.current?.held === true) event.preventDefault();
+  };
+
   return (
-    <Popover open={draft !== null} onOpenChange={open}>
+    <Popover open={open} onOpenChange={onOpenChange}>
       <PopoverTrigger asChild>
-        <IconButton label={copy.label} size="md" icon={<Mic size={17} aria-hidden="true" />} />
+        <IconButton
+          label={CHAT.voice.label}
+          size="md"
+          icon={<Mic size={17} aria-hidden="true" />}
+          onFocus={(event) => {
+            if (returning.current) event.preventDefault();
+            returning.current = false;
+          }}
+        />
       </PopoverTrigger>
       <PopoverContent
         side="top"
         align="end"
-        aria-label={copy.label}
+        aria-label={CHAT.voice.label}
         className={styles.panel}
+        // Each step puts the focus on its own control.
+        onOpenAutoFocus={(event) => event.preventDefault()}
+        onEscapeKeyDown={keep}
+        onInteractOutside={keep}
+        onFocusOutside={(event) => {
+          if (control.current?.typed === true) event.preventDefault();
+        }}
         onCloseAutoFocus={(event) => {
-          if (caret.current === null) return;
+          const at = caret.current;
+          returning.current = at === null;
+          if (at === null) return;
           event.preventDefault();
-          props.area.current?.focus({ preventScroll: true });
-          props.area.current?.setSelectionRange(caret.current, caret.current);
           caret.current = null;
+          const node = area.current;
+          if (node === null || document.activeElement === node) return;
+          node.focus({ preventScroll: true });
+          node.setSelectionRange(at, at);
         }}
       >
-        {draft && (
-          <VoicePanel
-            draft={draft}
-            changed={draft.value !== props.value}
-            model={props.model}
-            prefs={prefs}
-            update={(patch) => setPrefs((prev) => ({ ...prev, ...patch }))}
-            close={() => setDraft(null)}
-            apply={apply}
-          />
-        )}
+        <VoicePanel key={visit} control={control} model={model} view={view} onApply={apply} onClose={close} />
       </PopoverContent>
     </Popover>
   );
-}
-
-function VoicePanel({
-  draft,
-  changed,
-  model,
-  prefs,
-  update,
-  close,
-  apply,
-}: {
-  draft: Draft;
-  changed: boolean;
-  model: string | null;
-  prefs: Preferences;
-  update: (patch: Partial<Preferences>) => void;
-  close: () => void;
-  apply: (result: Result) => void;
-}) {
-  const [task, setTask] = useState<Task>('transcribe');
-  const [settings, setSettings] = useState(false);
-  const [models, setModels] = useState<string[] | null>(null);
-  const [phase, setPhase] = useState<Phase>('ready');
-  const [seconds, setSeconds] = useState(0);
-  const [instruction, setInstruction] = useState('');
-  const [result, setResult] = useState<Result | null>(null);
-  const [error, setError] = useState('');
-  const operation = useRef<AbortController | null>(null);
-  const finish = useRef<(() => void) | null>(null);
-  const hasSelection = draft.start !== draft.end;
-  const source = hasSelection ? draft.value.slice(draft.start, draft.end) : draft.value;
-  const asr = models?.includes(prefs.asr) ? prefs.asr : models?.[0];
-  const busy = phase !== 'ready';
-
-  useLayoutEffect(() => () => operation.current?.abort(), []);
-  useEffect(() => {
-    const controller = new AbortController();
-    void getJson<{ models: string[] }>('/dictation/models', { signal: controller.signal }).then(
-      (data) => {
-        if (!controller.signal.aborted) setModels(data.models);
-      },
-      () => {
-        if (!controller.signal.aborted) setError(copy.noEngine);
-      },
-    );
-    return () => controller.abort();
-  }, []);
-  useEffect(() => {
-    if (phase !== 'recording') return;
-    const start = Date.now();
-    const timer = setInterval(() => setSeconds(Math.floor((Date.now() - start) / 1000)), 500);
-    return () => clearInterval(timer);
-  }, [phase]);
-
-  async function run(record: boolean) {
-    if (operation.current || changed) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    operation.current = controller;
-    setError('');
-    let capturing = record;
-    try {
-      let wav: string | undefined;
-      if (record) {
-        setPhase('permission');
-        wav = await recordClip(signal, (stop) => {
-          finish.current = stop;
-          setSeconds(0);
-          setPhase('recording');
-        });
-        signal.throwIfAborted();
-        capturing = false;
-      }
-      setPhase('working');
-      const response = await mutate<{ text: string; warnings: string[] }>(
-        'POST',
-        '/dictation',
-        {
-          task,
-          model,
-          asr,
-          wav,
-          text: record ? undefined : task === 'rewrite' ? instruction : source,
-          selection: task === 'rewrite' ? source : undefined,
-          targetLanguage: prefs.targetLanguage,
-          mainLanguage: prefs.mainLanguage,
-          structure: prefs.structure,
-          terms: prefs.terms,
-          rules: prefs.rules[task],
-        },
-        { signal, timeoutMs: 300_000, keepsCache: true },
-      );
-      signal.throwIfAborted();
-      const full = !hasSelection && (!record || task === 'rewrite');
-      setResult({ ...response, start: full ? 0 : draft.start, end: full ? draft.value.length : draft.end });
-    } catch (err) {
-      if (!signal.aborted)
-        setError(capturing ? copy.micError : err instanceof DashboardApiError ? err.message : copy.failure);
-    } finally {
-      finish.current = null;
-      operation.current = null;
-      if (!signal.aborted) setPhase('ready');
-    }
-  }
-
-  const current = modes.find((m) => m.value === task)!;
-  const label = task === 'transcribe' ? copy.clean : current.label;
-  const canType = !!model && (task === 'rewrite' ? !!instruction.trim() : !!source.trim());
-  return (
-    <>
-      <div className={styles.row}>
-        <strong className={styles.heading}>
-          <AudioLines size={17} aria-hidden="true" />
-          {settings ? copy.settings : copy.label}
-        </strong>
-        {!busy && !result && !settings && (
-          <IconButton label={copy.settings} icon={<Settings2 size={16} />} onClick={() => setSettings(true)} />
-        )}
-        <IconButton label={copy.close} icon={<X size={16} />} onClick={close} />
-      </div>
-      {settings ? (
-        <>
-          <Select
-            label={copy.mainLanguage}
-            value={prefs.mainLanguage}
-            options={languages}
-            onValueChange={(mainLanguage) => update({ mainLanguage })}
-          />
-          <Textarea
-            label={copy.terms}
-            placeholder={copy.termHint}
-            rows={2}
-            maxLength={4000}
-            value={prefs.terms}
-            onChange={(event) => update({ terms: event.target.value })}
-          />
-          <Textarea
-            label={fill(copy.prompt, { task: current.label })}
-            placeholder={copy.promptHint}
-            rows={3}
-            maxLength={8000}
-            value={prefs.rules[task]}
-            onChange={(event) => update({ rules: { ...prefs.rules, [task]: event.target.value } })}
-          />
-          {task === 'transcribe' && (
-            <div className={styles.row}>
-              <span>{copy.structure}</span>
-              <Switch
-                label={copy.structure}
-                checked={prefs.structure}
-                onCheckedChange={(structure) => update({ structure })}
-              />
-            </div>
-          )}
-          <Button type="button" size="sm" onClick={() => setSettings(false)}>
-            {copy.done}
-          </Button>
-        </>
-      ) : result ? (
-        <>
-          <Textarea
-            label={copy.result}
-            rows={5}
-            value={result.text}
-            onChange={(event) => setResult({ ...result, text: event.target.value })}
-          />
-          {result.warnings.map((warning) => (
-            <span key={warning} role="status" className={styles.note}>
-              {warning}
-            </span>
-          ))}
-          <div className={styles.actions}>
-            <Button type="button" size="sm" variant="ghost" onClick={() => setResult(null)}>
-              {copy.back}
-            </Button>
-            <Button type="button" size="sm" disabled={changed || !result.text.trim()} onClick={() => apply(result)}>
-              <Check size={14} />
-              {result.start === result.end ? copy.insert : hasSelection ? copy.replace : copy.replaceDraft}
-            </Button>
-          </div>
-        </>
-      ) : busy ? (
-        <>
-          <div role="status" className={styles.status}>
-            {phase === 'recording' ? (
-              <>
-                <span className={styles.dot} />
-                {copy.recording} · {clock(seconds)} / {clock(CLIP_SECONDS)}
-              </>
-            ) : phase === 'permission' ? (
-              copy.permission
-            ) : (
-              copy.working
-            )}
-          </div>
-          <div className={styles.actions}>
-            <Button type="button" size="sm" variant="ghost" onClick={close}>
-              {copy.cancel}
-            </Button>
-            {phase === 'recording' && (
-              <Button type="button" size="sm" onClick={() => finish.current?.()}>
-                <Square size={12} fill="currentColor" />
-                {copy.finish}
-              </Button>
-            )}
-          </div>
-        </>
-      ) : (
-        <>
-          {model && (
-            <SegmentedControl
-              label={copy.task}
-              options={modes}
-              value={task}
-              onValueChange={(value) => {
-                setTask(value as Task);
-                setError('');
-              }}
-            />
-          )}
-          {source.trim() && (
-            <div className={styles.excerpt}>
-              <span>{hasSelection ? copy.source : copy.draft}</span>
-              <span>{source}</span>
-            </div>
-          )}
-          {task === 'translate' && (
-            <Select
-              label={copy.language}
-              options={languages}
-              value={prefs.targetLanguage}
-              onValueChange={(targetLanguage) => update({ targetLanguage })}
-            />
-          )}
-          {task === 'rewrite' && (
-            <Textarea
-              label={copy.instruction}
-              value={instruction}
-              rows={2}
-              placeholder={source ? copy.instructionHint : copy.generateHint}
-              onChange={(event) => setInstruction(event.target.value)}
-            />
-          )}
-          {models && models.length > 1 && (
-            <Select
-              label={copy.model}
-              options={models.map((value) => ({ value, label: value }))}
-              value={asr}
-              onValueChange={(asr) => update({ asr })}
-            />
-          )}
-          {!model && <span className={styles.note}>{copy.speechOnly}</span>}
-          {models?.length === 0 && <span className={styles.note}>{copy.missing}</span>}
-          <div className={styles.actions}>
-            {asr && (
-              <Button
-                type="button"
-                size="sm"
-                variant={canType ? 'secondary' : 'primary'}
-                disabled={changed}
-                onClick={() => void run(true)}
-              >
-                <Mic size={15} />
-                {copy.record}
-              </Button>
-            )}
-            {canType && (
-              <Button type="button" size="sm" disabled={changed} onClick={() => void run(false)}>
-                {label}
-              </Button>
-            )}
-          </div>
-          <span className={styles.note}>{models === null && !error ? copy.loading : copy.local}</span>
-        </>
-      )}
-      {(changed || error) && (
-        <span role="alert" className={styles.error}>
-          {changed ? copy.changed : error}
-        </span>
-      )}
-    </>
-  );
-}
-
-function clock(seconds: number) {
-  return Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
 }

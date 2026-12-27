@@ -1,141 +1,139 @@
-// Adapted from Voxt internal/compose and internal/session (Apache-2.0, see ../../NOTICE).
+// Adapted from Voxt internal/session (Apache-2.0, see ../../NOTICE).
+import { byteLength } from './characters.js';
 import { composeDictation, type DictationInput, type DictationMessage } from './compose.js';
-import { joinDictation, splitDictation } from './pieces.js';
+import { countWords, joinDictation, splitDictation, type Piece } from './pieces.js';
+import { cleanReply, readAnswer } from './reply.js';
+import { judgeUntranslated, untranslated } from './translation.js';
 
 export * from './compose.js';
 export { splitDictation } from './pieces.js';
+export { hasSpeech } from './speech.js';
+export { recognizerPrompt, replaceAliases } from './terms.js';
 
-export type DictationCompletion = (messages: DictationMessage[]) => Promise<string>;
+/**
+ * Asks the text model for its final answer. `maxTokens` is far above a healthy answer and only ends a model
+ * that repeats itself. Reject when the answer was cut short.
+ */
+export type DictationCompletion = (messages: DictationMessage[], options: { maxTokens: number }) => Promise<string>;
+
+export interface DictationWarning {
+  /** 'kept-original': words stayed as heard. 'maybe-not-translated': the answer repeats the source. */
+  code: 'kept-original' | 'maybe-not-translated';
+  message: string;
+}
 
 export interface DictationResult {
   text: string;
   title?: string;
-  /** A failed cleanup keeps the original speech. Surface these failures to the caller. */
-  warnings: string[];
+  warnings: DictationWarning[];
 }
 
-function cleanOutput(reply: string, source: string): string {
-  const text = reply.trim();
-  if (source.includes('<output>')) {
-    return text.replace(/^<output>([\s\S]*)<\/output>$/, '$1').trim();
-  }
-  const tagged = text.match(/<output>([\s\S]*?)(?:<\/output>|$)/);
-  if (tagged) return tagged[1].trim();
-  return source.includes('<input>') ? text : text.replace(/^<input>([\s\S]*)<\/input>$/, '$1').trim();
+type InputOf<Task> = Extract<DictationInput, { task: Task }>;
+
+/** An answer without words may drop up to this many: fillers such as "um, you know". */
+const MAX_FILLER_WORDS = 3;
+
+const MIN_ANSWER_TOKENS = 4096;
+/** A new text is as long as the user asks for. */
+const MIN_REWRITE_TOKENS = 32_768;
+/** A text in a script of three bytes a letter can take as many tokens as its English source has bytes. */
+const ANSWER_GROWTH = 3;
+
+function answerLimit(least: number, ...texts: string[]) {
+  return { maxTokens: Math.max(least, ANSWER_GROWTH * byteLength(texts.join(''))) };
 }
 
-// The source can already be in the target language. Retry echoes once, but
-// fail only on clear script mismatch. Names and numbers alone are ambiguous.
-function translationCheck(source: string, result: string, target: string) {
-  const fold = (s: string) => s.toLowerCase().replace(/[\s\p{P}\p{S}]/gu, '');
-  const echo = !!fold(source) && fold(source) === fold(result);
-  let script: string | undefined;
-  try {
-    script = new Intl.Locale(target).maximize().script;
-  } catch {
-    // The prompt may name a language in free text.
-  }
-  if (!script) return { retry: echo, failed: false };
-  const matcher =
-    script === 'Jpan'
-      ? /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}]/u
-      : script === 'Kore'
-        ? /[\p{sc=Han}\p{sc=Hangul}]/u
-        : ['Hans', 'Hant'].includes(script)
-          ? /\p{sc=Han}/u
-          : regexForScript(script);
-  if (!matcher) return { retry: echo, failed: false };
-  function share(text: string) {
-    const letters = text.match(/\p{L}/gu) ?? [];
-    return letters.length ? letters.filter((c) => matcher?.test(c)).length / letters.length : 1;
-  }
-  const from = share(source);
-  const failed = from < 0.5 && share(result) < 0.25;
-  return { retry: failed || (echo && (script === 'Latn' || from < 0.5)), failed };
+const isAbort = (error: unknown) => error instanceof Error && error.name === 'AbortError';
+
+function keptOriginal(what: string, error: unknown): DictationWarning {
+  const reason = error instanceof Error ? error.message : String(error);
+  return { code: 'kept-original', message: what + ' was not cleaned up and keeps your original words: ' + reason };
 }
 
-function regexForScript(script: string) {
-  try {
-    return new RegExp('\\p{sc=' + script + '}', 'u');
-  } catch {
-    return undefined;
-  }
-}
-
-function readAnswer(text: string): { title?: string; text: string } {
-  const start = text.indexOf('{'),
-    end = text.lastIndexOf('}');
-  if (start >= 0 && end > start) {
+async function cleanUp(input: InputOf<'transcribe'>, complete: DictationCompletion): Promise<DictationResult> {
+  const warnings: DictationWarning[] = [];
+  const parts = splitDictation(input.text, input.pieceWords);
+  const cleaned: Piece[] = [];
+  const dictation = input.taskPrompt?.trim() ? 'custom' : 'built-in';
+  let answered = false;
+  let failure: { error: unknown } | undefined;
+  for (const [i, { text, after }] of parts.entries()) {
+    const part = parts.length > 1 ? 'Part ' + (i + 1) + ' of ' + parts.length : 'The text';
+    const messages = composeDictation(input, { piece: text });
     try {
-      const answer = JSON.parse(text.slice(start, end + 1));
-      if (typeof answer.content === 'string') {
-        return {
-          text: answer.content.trim(),
-          title: typeof answer.title === 'string' ? answer.title.trim() : undefined,
-        };
+      const reply = await complete(messages, answerLimit(MIN_ANSWER_TOKENS, text));
+      const answer = cleanReply(reply, { source: text, dictation });
+      // Only empty tags say that nothing is left; an empty reply is a model that failed.
+      if (answer || (reply.includes('<output>') && countWords(text, true) <= MAX_FILLER_WORDS)) {
+        cleaned.push({ text: answer, after });
+        answered = true;
+        continue;
       }
-    } catch {
-      // Models without structured output may answer in plain text or Markdown.
+      warnings.push(keptOriginal(part, 'the model returned no words'));
+    } catch (error) {
+      if (isAbort(error)) throw error;
+      failure = { error };
+      warnings.push(keptOriginal(part, error));
     }
+    cleaned.push({ text, after });
   }
-  return { text };
+  if (failure && !answered) throw failure.error;
+  return { text: joinDictation(cleaned), warnings };
 }
 
-/** Run after ASR has finalized the transcript, or pass selected/typed text directly. */
-export async function runDictation(input: DictationInput, complete: DictationCompletion): Promise<DictationResult> {
-  const warnings: string[] = [];
-  if (input.task === 'transcribe') {
-    const pieces = splitDictation(input.text, input.pieceWords);
-    for (const [index, part] of pieces.entries()) {
-      const messages = composeDictation(input, { piece: part.text });
-      try {
-        const reply = await complete(messages);
-        if (!reply.trim()) throw new Error('Empty model reply');
-        part.text = cleanOutput(reply, part.text);
-      } catch (error) {
-        if (error instanceof Error && error.name === 'AbortError') throw error;
-        warnings.push(
-          'Kept original speech for part ' +
-            (index + 1) +
-            ': ' +
-            (error instanceof Error ? error.message : String(error)),
-        );
-      }
-    }
-    return { text: joinDictation(pieces), warnings };
+async function translate(input: InputOf<'translate'>, complete: DictationCompletion): Promise<DictationResult> {
+  const { text: source, targetLanguage: target } = input;
+  const ask = async (strict: boolean) =>
+    cleanReply(await complete(composeDictation(input, { strict }), answerLimit(MIN_ANSWER_TOKENS, source)), { source });
+  if (!source.trim()) return { text: '', warnings: [] };
+  let text = await ask(false);
+  if (!text) throw new Error('Empty translation');
+  if (input.taskPrompt?.trim() || !untranslated(source, text, target)) return { text, warnings: [] };
+  try {
+    text = (await ask(true)) || text;
+  } catch (error) {
+    // The first answer may still be usable, for example a text of names.
+    if (isAbort(error)) throw error;
   }
-  if (input.task === 'translate') {
-    const messages = composeDictation(input);
-    if (!input.text.trim()) return { text: '', warnings };
-    let text = (await complete(messages)).trim();
-    if (!input.taskPrompt?.trim() && translationCheck(input.text, text, input.targetLanguage).retry) {
-      text = (await complete(composeDictation(input, { strict: true }))).trim();
-      if (translationCheck(input.text, text, input.targetLanguage).failed)
-        throw new Error('Model did not translate the text');
-    }
-    if (!text) throw new Error('Empty translation');
-    return { text, warnings };
-  }
+  const verdict = untranslated(source, text, target) ? judgeUntranslated(source, text, target) : 'fine';
+  if (verdict === 'failed') throw new Error('Model did not translate the text');
+  if (verdict === 'fine') return { text, warnings: [] };
+  return { text, warnings: [{ code: 'maybe-not-translated', message: 'The model may not have translated the text.' }] };
+}
 
-  let instruction = input.instruction;
+async function rewrite(input: InputOf<'rewrite'>, complete: DictationCompletion): Promise<DictationResult> {
+  const warnings: DictationWarning[] = [];
+  const { selection = '', typed = '', previous = [] } = input;
+  let { instruction } = input;
   if (input.polishInstruction && instruction.trim()) {
-    const polished = await runDictation(
-      {
-        task: 'transcribe',
-        text: instruction,
-        mainLanguage: input.mainLanguage,
-        otherLanguages: input.otherLanguages,
-        dictionary: input.dictionary,
-        glossary: input.glossary,
-      },
-      complete,
-    );
-    warnings.push(...polished.warnings);
-    instruction = polished.text || instruction;
+    const { mainLanguage, otherLanguages, dictionary, glossary } = input;
+    try {
+      const polished = await cleanUp(
+        { task: 'transcribe', text: instruction, mainLanguage, otherLanguages, dictionary, glossary },
+        complete,
+      );
+      warnings.push(...polished.warnings);
+      instruction = polished.text || instruction;
+    } catch (error) {
+      if (isAbort(error)) throw error;
+      warnings.push(keptOriginal('The instruction', error));
+    }
   }
-  const text = (await complete(composeDictation({ ...input, instruction }))).trim();
-  const card = !input.taskPrompt?.trim() && !input.selection?.trim() && !input.typed?.trim() && !input.previous?.length;
-  const answer = card ? readAnswer(text) : { text };
+  // A follow-up works on the earlier texts and answers too.
+  const earlier = previous.flatMap((turn) => [turn.instruction, turn.selection ?? '', turn.typed ?? '', turn.answer]);
+  const sent = [selection, typed, instruction, ...earlier];
+  const reply = await complete(composeDictation({ ...input, instruction }), answerLimit(MIN_REWRITE_TOKENS, ...sent));
+  const fromScratch = !input.taskPrompt?.trim() && !selection.trim() && !typed.trim() && !previous.length;
+  const answer = (fromScratch && readAnswer(reply, sent)) || {
+    text: cleanReply(reply, { source: selection.trim() || typed.trim() || instruction, sent }),
+  };
   if (!answer.text) throw new Error('Empty rewrite');
   return { ...answer, warnings };
+}
+
+/** Run after ASR has finalized the transcript, or pass selected or typed text directly. */
+export async function runDictation(input: DictationInput, complete: DictationCompletion): Promise<DictationResult> {
+  if (input.task === 'transcribe') return cleanUp(input, complete);
+  if (input.task === 'translate') return translate(input, complete);
+  return rewrite(input, complete);
 }

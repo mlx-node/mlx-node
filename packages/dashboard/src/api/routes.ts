@@ -114,6 +114,7 @@ import {
 } from './handlers/chat.js';
 import { handleCodingAgents, handleCodingAgentAction } from './handlers/coding-agents.js';
 import { handleContextCalls } from './handlers/context-calls.js';
+import { handleDictation, handleDictationModels, handleDictationTranscribe } from './handlers/dictation.js';
 import {
   handleDownloadAdoptPlan,
   handleDownloadLocatePlan,
@@ -122,7 +123,6 @@ import {
   handleDownloadStart,
   handleDownloadsList,
 } from './handlers/downloads.js';
-import { handleDictation, handleDictationModels } from './handlers/dictation.js';
 import { handleEngineStart, handleEngineStop } from './handlers/engine.js';
 import {
   handleExportCheckCancel,
@@ -429,10 +429,12 @@ export const ROUTES: Route[] = [
   mainRoute('DELETE', '/api/sessions/:id/export/check/:check', handleExportCheckCancel),
   workerRoute('PATCH', '/api/sessions/:id', handleSessionRename),
   workerRoute('DELETE', '/api/sessions/:id', handleSessionDelete),
+  // Voice input holds a call to the engine open for as long as the models work.
+  mainRoute('GET', '/api/dictation/models', handleDictationModels),
+  mainRoute('POST', '/api/dictation/transcribe', handleDictationTranscribe),
+  mainRoute('POST', '/api/dictation', handleDictation),
   // Chat routes own agent processes and their streams, so they live with the transport. Only the list reads the
   // session folders synchronously, on the worker.
-  mainRoute('GET', '/api/dictation/models', handleDictationModels),
-  mainRoute('POST', '/api/dictation', handleDictation),
   mainRoute('GET', '/api/chat/state', handleChatState),
   mainRoute('GET', '/api/chat/ui', handleChatUi),
   workerRoute('GET', '/api/chat/conversations', handleChatConversations),

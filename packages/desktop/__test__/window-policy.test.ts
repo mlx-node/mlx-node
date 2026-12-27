@@ -52,6 +52,7 @@ import {
   AGENT_TAB_MESSAGE as UI_AGENT_TAB_MESSAGE,
   AGENT_TAB_READY_MESSAGE as UI_AGENT_TAB_READY_MESSAGE,
 } from '../../dashboard/ui/src/lib/web-view.js';
+import { WINDOW_HIDDEN_MESSAGE as UI_WINDOW_HIDDEN_MESSAGE } from '../../dashboard/ui/src/lib/window-hidden.js';
 import { createPreviewStore, PREVIEW_PARTITION, type Preview } from '../src/main/preview.js';
 import { DEFAULT_SETTINGS, type NotificationSettings } from '../src/main/settings.js';
 import {
@@ -124,6 +125,8 @@ import {
   WEB_COMMANDS,
   WEB_PARTITION,
   WINDOW_BACKGROUND,
+  WINDOW_HIDDEN_CHANNEL,
+  WINDOW_HIDDEN_MESSAGE,
   classifyGuestNavigation,
   classifyLocalNavigation,
   classifyNavigation,
@@ -133,6 +136,7 @@ import {
   createBrowserAnswer,
   createCloseQuery,
   createFolderPicker,
+  createHiddenNotice,
   createNoticesAllow,
   createNotificationsGet,
   createNotificationsSet,
@@ -1037,6 +1041,62 @@ describe('the background handlers', () => {
   });
 });
 
+describe('the notice that nobody sees the page', () => {
+  function setup(platform: NodeJS.Platform) {
+    const sent: unknown[][] = [];
+    const page = { send: (...args: unknown[]) => sent.push(args) };
+    const state = { page: page as typeof page | null };
+    const notice = createHiddenNotice<typeof page>({
+      contents: () => state.page,
+      platform,
+    });
+    return { sent, state, notice };
+  }
+
+  it('goes out when the window closes to the tray or is minimized, or macOS hides the app', () => {
+    const t = setup('darwin');
+    t.notice.onAway();
+    expect(t.sent).toEqual([[WINDOW_HIDDEN_CHANNEL]]);
+    t.state.page = null;
+    expect(() => t.notice.onAway()).not.toThrow();
+    expect(t.sent).toHaveLength(1);
+  });
+
+  it('on macOS takes no hide event: another window covers ours then', () => {
+    const t = setup('darwin');
+    t.notice.onHide();
+    expect(t.sent).toEqual([]);
+  });
+
+  it.each(['win32', 'linux'] as const)('on %s takes every hide event', (platform) => {
+    const t = setup(platform);
+    t.notice.onHide();
+    expect(t.sent).toEqual([[WINDOW_HIDDEN_CHANNEL]]);
+  });
+
+  it('does not throw when the window goes away during the send', () => {
+    const page = {
+      send(): void {
+        throw new Error('Object has been destroyed');
+      },
+    };
+    const notice = createHiddenNotice({ contents: () => page, platform: 'linux' });
+    expect(() => notice.onAway()).not.toThrow();
+  });
+
+  it('is wired to the close to the tray, the hide and the minimize of the window, and to the hide of the app', () => {
+    const source = readFileSync(fileURLToPath(new URL('../src/main/window.ts', import.meta.url)), 'utf8');
+    const part = (from: string, to: string): string => {
+      const start = source.indexOf(from);
+      return source.slice(start, source.indexOf(to, start));
+    };
+    expect(part("created.on('hide'", '});')).toContain('hiddenNotice.onHide();');
+    expect(part("created.on('minimize'", '});')).toContain('hiddenNotice.onAway();');
+    expect(part("if (action === 'hide') {", 'return;')).toContain('hiddenNotice.onAway();');
+    expect(part("'NSApplicationDidHideNotification'", ');')).toContain('hiddenNotice.onAway()');
+  });
+});
+
 describe('the target of a clicked notification', () => {
   const TARGET: OpenTarget = { kind: 'conversation', id: 'conv-1', mode: 'work' };
 
@@ -1364,7 +1424,7 @@ describe('the preload contract', () => {
     expect(UI_STATUS_ICON_MESSAGE).toBe(STATUS_ICON_MESSAGE);
   });
 
-  it('hard-codes the notification settings, background and open target channels and page messages', () => {
+  it('hard-codes the notification settings, background, open target and hidden window channels and page messages', () => {
     for (const [name, value] of Object.entries({
       CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL,
       CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL,
@@ -1388,6 +1448,8 @@ describe('the preload contract', () => {
       OPEN_TARGET_READY_MESSAGE,
       OPEN_TARGET_TAKEN_CHANNEL,
       OPEN_TARGET_TAKEN_MESSAGE,
+      WINDOW_HIDDEN_CHANNEL,
+      WINDOW_HIDDEN_MESSAGE,
     })) {
       expect(source).toContain(`const ${name} = '${value}';`);
     }
@@ -1399,6 +1461,7 @@ describe('the preload contract', () => {
     expect(UI_OPEN_TARGET_MESSAGE).toBe(OPEN_TARGET_MESSAGE);
     expect(UI_OPEN_TARGET_READY_MESSAGE).toBe(OPEN_TARGET_READY_MESSAGE);
     expect(UI_OPEN_TARGET_TAKEN_MESSAGE).toBe(OPEN_TARGET_TAKEN_MESSAGE);
+    expect(UI_WINDOW_HIDDEN_MESSAGE).toBe(WINDOW_HIDDEN_MESSAGE);
   });
 
   describe('the preload, run', () => {
@@ -1459,6 +1522,12 @@ describe('the preload contract', () => {
       ]);
       t.fromPage({ type: NOTICES_ALLOW_MESSAGE, url: 'https://example.com' });
       expect(t.sent).toEqual([{ channel: CONTROL_PANEL_NOTICES_ALLOW_CHANNEL, args: [] }]);
+    });
+
+    it('tells the page that its window is hidden, with nothing of what MAIN sent', () => {
+      const t = run();
+      t.fromMain(WINDOW_HIDDEN_CHANNEL, { url: 'https://example.com' });
+      expect(t.posted).toEqual([{ type: WINDOW_HIDDEN_MESSAGE }]);
     });
 
     it('asks MAIN about the background and passes its answer, and only with every field right', () => {

@@ -30,6 +30,7 @@ The shell samples on these pages use macOS and Linux shell syntax. On Windows, p
 | `mlx convert`                      | Change dtype, quantize, or turn a GGUF into SafeTensors |
 | `mlx calibrate`                    | Collect activation ranges for a quantization recipe     |
 | `mlx eval cache`, `mlx eval score` | Score a checkpoint against a reference model            |
+| `mlx dictate`                      | Clean up, translate or rewrite speech and text          |
 | `mlx tts`                          | Speak text to the speakers or a WAV file                |
 | `mlx rerank`                       | Rank documents for a query (JSON in, JSON out)          |
 | `mlx redact`                       | Find and mask personal data in text                     |
@@ -95,6 +96,7 @@ You do not need this for the quickstart model. Use it when you want another dtyp
 ## Speech, reranking and redaction {#speech-reranking-and-redaction}
 
 - `mlx tts` reads text from `--text`, `--file` or stdin. `-m` names the model folder. It needs one voice (`--voice` for a preset, `--reference-audio` to clone one, or `--voice-description`) and at least one of `--play` and `-o`: `--play` plays it on a Mac, `-o` writes a WAV file.
+- `mlx dictate` cleans up dictated words with the models of a running `mlx serve`. The input is stdin, `--text`, a WAV file (`--wav`, with a speech model in `--asr`) or, on a Mac, the microphone (`--mic <folder>`). `-m` names the text model. `--translate <language>` translates, `--rewrite` edits `--selection` or writes new text, and `--raw` prints the recognized words alone.
 - `mlx rerank -m <model> -i <file>` reads JSON with `query` and `documents` and prints the ranking as JSON.
 - `mlx redact -m <model> -i <file>` masks personal data. `--labels` limits the kinds, `--threshold` sets the score cut (default 0.5), `--json` also writes the entities as JSON.
 

@@ -389,6 +389,8 @@ export function Composer(props: ComposerProps): ReactElement {
     }
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
+      // Enter on Insert of the voice panel brings the focus here, and that key may still be down.
+      if (event.repeat) return;
       if (canSend) props.onSend();
       else if (canSendNow && (event.metaKey || event.ctrlKey)) props.onSendNow?.();
       else if (canQueue) props.onQueue?.();

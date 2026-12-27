@@ -1,76 +1,177 @@
 .panel[data-state] {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-3);
-  width: min(22rem, calc(100vw - 20px));
+  display: flex;
+  box-sizing: border-box;
+  width: min(24rem, calc(100vw - 20px));
+  max-width: none;
   max-height: var(--radix-popover-content-available-height);
-  overflow: auto;
+  flex-direction: column;
+  overflow: hidden auto;
   overscroll-behavior: contain;
+  /* A step that is taller than the last one overflows until the height has sprung: no scrollbar may flash for that. */
+  scrollbar-width: none;
   font-size: var(--text-sm);
+  line-height: var(--leading-body);
 }
 
-.row,
-.heading,
-.actions,
-.status {
+/* Each part has its own space above it, so a part that closes takes that space with it. */
+.stage,
+.folded {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+}
+
+.folded > .fold {
+  margin-top: calc(-1 * var(--space-3));
+}
+
+.fold {
+  flex: none;
+  min-width: 0;
+  overflow: clip;
+  overflow-clip-margin: 4px;
+}
+
+.head {
   display: flex;
+  min-height: var(--control-height-sm);
+  flex: none;
   align-items: center;
   gap: var(--space-2);
 }
 
-.row {
-  justify-content: space-between;
+.head > :last-child {
+  margin-inline-end: calc(-1 * var(--space-1-5));
 }
 
-.heading {
-  margin-right: auto;
-  font-weight: 600;
+.title {
+  min-width: 0;
+  flex: 1 1 auto;
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 500;
 }
 
-.actions {
-  justify-content: flex-end;
-}
-
-.actions:empty {
-  display: none;
+.tasks > div,
+.tasks button {
+  flex: 1 1 0;
 }
 
 .excerpt {
   display: grid;
-  gap: var(--space-1);
+  min-width: 0;
+  gap: var(--space-0-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
   padding: var(--space-2) var(--space-3);
   background: var(--surface-muted);
-  border-radius: var(--radius-control);
 }
 
-.excerpt > span:last-child {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
-  overflow: hidden;
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
-}
-
-.excerpt > span:first-child,
-.note {
+.excerptLabel,
+.caption {
   color: var(--text-secondary);
   font-size: var(--text-xs);
 }
 
-.error {
+.excerptText {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.note {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.note > svg {
+  height: 1lh;
+  flex: none;
+}
+
+.note[data-tone='warning'] > svg {
+  color: var(--warning);
+}
+
+.note[data-tone='danger'] {
   color: var(--danger);
 }
 
-.status {
-  justify-content: center;
-  padding: var(--space-4) 0;
-  font-variant-numeric: tabular-nums;
+.guide {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-1);
 }
 
-.dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--danger);
+.guide > a {
+  margin-inline-start: calc(-1 * var(--space-3));
+}
+
+.actions {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.status {
+  min-width: 0;
+  margin-inline-end: auto;
+}
+
+.caption {
+  margin: calc(-1 * var(--space-1)) 0 0;
+  text-align: center;
+}
+
+/* Most of the time the microphone starts before these words are worth reading. */
+.caption[data-late] {
+  animation: caption-in var(--duration-fast) var(--ease-enter) var(--duration-considered) both;
+}
+
+@keyframes caption-in {
+  from {
+    opacity: 0;
+  }
+}
+
+.stage .field {
+  min-height: 0;
+  field-sizing: content;
+  max-height: 8lh;
+  padding-block: var(--space-2);
+  resize: none;
+}
+
+.stage .review {
+  min-height: 5lh;
+  field-sizing: content;
+  /* In the smallest window (480 px) the buttons below it still fit. */
+  max-height: clamp(5lh, 75vh - 220px, 16lh);
+  resize: none;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .caption[data-late] {
+    animation: none;
+  }
 }
