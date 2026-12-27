@@ -176,7 +176,8 @@ describe('speech from a file', () => {
   });
 
   it('cleans a spoken instruction before it follows it, and a typed one not', async () => {
-    reply = ({ body }) => says(body.includes('my draft') ? 'Edited.' : 'Make it shorter.');
+    const edited = { json: { status: 'completed', output_text: 'Edited.' } };
+    reply = ({ body }) => (body.includes('my draft') ? edited : says('Make it shorter.'));
     await dictate(...SPEECH, '-m', 'writer', '--rewrite', '--selection', 'my draft');
     expect(writes()).toHaveLength(2);
     expect(writes()[1]!.body).toContain('Make it shorter.');

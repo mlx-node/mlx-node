@@ -151,11 +151,11 @@ function isLoneName(source: string, tokens: string[]): boolean {
   return LATIN.test(first) && first !== first.toLowerCase();
 }
 
-/** Whether the common words of a Latin text fit the language best, alone or with others. */
+/** Whether the common words of a Latin text fit the language better than any other. */
 function readsAs(language: string | undefined, tokens: string[]): boolean {
   const scores = COMMON_WORDS.map(({ code, words }) => ({ code, score: tokens.filter((t) => words.has(t)).length }));
   const own = scores.find(({ code }) => code === language)?.score ?? 0;
-  return own > 0 && scores.every(({ score }) => score <= own);
+  return own > 0 && scores.every(({ code, score }) => code === language || score < own);
 }
 
 /**

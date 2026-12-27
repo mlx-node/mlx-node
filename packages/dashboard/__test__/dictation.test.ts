@@ -274,7 +274,8 @@ describe('words to text', () => {
 
   it('cleans a spoken instruction first, and takes a typed one as it is', async () => {
     const rewrite = { task: 'rewrite', text: 'um shorter', selection: 'my draft' };
-    write = (request) => says(request.body.includes('my draft') ? 'draft' : 'Make it shorter.');
+    const edited = { json: { status: 'completed', output_text: 'draft' } };
+    write = (request) => (request.body.includes('my draft') ? edited : says('Make it shorter.'));
     expect(await clean({ ...rewrite, spoken: false })).toMatchObject({ body: { text: 'draft' } });
     expect(calls(WRITE)).toHaveLength(1);
     expect(prompt(0).user).toContain('um shorter');

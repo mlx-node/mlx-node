@@ -323,6 +323,8 @@ describe('translation', () => {
     expect(await echoed('The meeting is at three.', 'en')).toEqual([]);
     expect(await echoed('Meet 李雷 at the station.', 'en')).toEqual([]);
     await expect(echoed('Hello', 'zh')).rejects.toThrow('did not translate');
+    // "No" is Spanish too.
+    expect(await echoed('No, no funciona.', 'en')).toEqual(['maybe-not-translated']);
     // Japanese, though most of it is kanji; Chinese with one kana may be right.
     expect(await echoed('東京駅に集合。', 'zh')).toEqual(['maybe-not-translated']);
     expect(await echoed('打开 Chrome 设置', 'zh')).toEqual([]);
@@ -441,8 +443,12 @@ describe('rewriting', () => {
     expect(await run('hey team', template)).toBe(template);
     const own = '<instruction>Be brief.</instruction>';
     expect(await run('<instruction>be brief</instruction>', own)).toBe(own);
-    const element = '<output id="total"></output>';
-    expect(await run('an output element', element)).toBe(element);
+    for (const element of ['<output id="total"></output>', '<output>42</output>']) {
+      expect(await run('an HTML output element', element)).toBe(element);
+      const card = JSON.stringify({ title: 'Total', content: element });
+      const made = await runDictation({ task: 'rewrite', instruction: 'write HTML' }, async () => card);
+      expect(made.text).toBe(element);
+    }
     // Not an answer card: the user is editing JSON.
     const json = '{"title": "Hi", "content": "Dear team"}';
     expect(await run('{"title": "Hi", "content": "hey team"}', json)).toBe(json);

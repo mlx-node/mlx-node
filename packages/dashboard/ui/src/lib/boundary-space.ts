@@ -1,10 +1,12 @@
-/** Whether words put beside other text need a space between them. */
+/** Where words end, and whether words put beside other text need a space between them. */
 
 import { isWhitespace } from './text-scan';
 
 /** One code point of a script written without spaces between words, or the punctuation those scripts share. */
 const UNSPACED =
   /^[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script_Extensions=Thai}\p{Script_Extensions=Lao}\p{Script_Extensions=Khmer}\p{Script_Extensions=Myanmar}]$/u;
+
+const LETTER_OR_DIGIT = /^[\p{L}\p{N}]$/u;
 
 const OPENING = '([{<«‹“‘„‚¿¡';
 const CLOSING = ')]}>»›”’.,;:!?…%،؛؟।॥';
@@ -23,6 +25,13 @@ function isFullwidthMark(point: string): boolean {
 
 function isUnspaced(point: string): boolean {
   return UNSPACED.test(point) || isFullwidthMark(point);
+}
+
+/** Whether `at` stands inside a word or a number. */
+export function isInsideWord(text: string, at: number): boolean {
+  const joins = (point: string | undefined): boolean =>
+    point !== undefined && LETTER_OR_DIGIT.test(point) && !UNSPACED.test(point);
+  return joins(Array.from(text.slice(Math.max(0, at - 2), at)).at(-1)) && joins(Array.from(text.slice(at, at + 2))[0]);
 }
 
 /** A straight quote opens after white space, an opening mark or nothing. */

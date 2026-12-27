@@ -10,6 +10,9 @@ const QUOTES = [
 /** Quotes around the user's own text, which its translation keeps in the form of its own language. */
 const SOURCE_QUOTES = [...QUOTES, ['„', '“'], ['«', '»'], ['『', '』'], ['‘', '’'], ["'", "'"]] as const;
 
+/** The tags around the user's texts in a Rewrite request. */
+const REWRITE_TAGS = ['selected_text', 'typed_text', 'instruction'];
+
 export interface ReplyContext {
   /** The text the answer replaces. */
   source: string;
@@ -17,16 +20,16 @@ export interface ReplyContext {
   sent?: readonly string[];
   /** A dictation clean-up, whose contract asks for <output> tags. A custom prompt owns the form of its answer. */
   dictation?: 'built-in' | 'custom';
-  /** An instruction may ask for quotes around its answer. */
-  keepsQuotes?: boolean;
+  /** An answer to an instruction, which may ask for quotes or for HTML with its own <output> element. */
+  rewrite?: boolean;
 }
 
 /** The answer without what a model writes around it: thinking, echoed tags, a preamble, outer quotes. */
-export function cleanReply(reply: string, { source, sent = [source], dictation, keepsQuotes }: ReplyContext): string {
+export function cleanReply(reply: string, { source, sent = [source], dictation, rewrite }: ReplyContext): string {
   let text = withoutThinking(reply, source).trim();
   if (dictation) text = taggedOutput(text, source) ?? (dictation === 'custom' ? text : cleanedSpan(text, source));
-  text = withoutEchoedTags(text, sent);
-  return keepsQuotes ? text : withoutQuotes(text, source);
+  if (rewrite) return withoutEchoedTags(text, sent, REWRITE_TAGS);
+  return withoutQuotes(withoutEchoedTags(text, sent, ['output', 'input']), source);
 }
 
 /** A leading block of thoughts; one that never closed was cut off before the answer. */
@@ -69,10 +72,10 @@ function taggedOutput(text: string, source: string): string | undefined {
  * Tags of the request that the model repeated: a pair around the whole answer or around exactly a text the
  * user sent, or one lone tag at an end. Other pairs belong to the answer.
  */
-function withoutEchoedTags(text: string, sent: readonly string[]): string {
+function withoutEchoedTags(text: string, sent: readonly string[], tags: readonly string[]): string {
   const all = '\n' + sent.join('\n') + '\n';
   text = text.trim();
-  for (const tag of ['output', 'input', 'selected_text', 'typed_text', 'instruction']) {
+  for (const tag of tags) {
     const open = '<' + tag + '>';
     const close = '</' + tag + '>';
     // The request escapes a closing tag of the user, and the model copies that.
@@ -93,7 +96,7 @@ function withoutEchoedTags(text: string, sent: readonly string[]): string {
     }
     text = text.trim();
     if (text.startsWith(open) && !text.includes(close)) text = text.slice(open.length).trim() || text;
-    else if (text.endsWith(close) && !text.includes('<' + tag)) text = text.slice(0, -close.length).trim();
+    else if (text.endsWith(close) && !text.includes(open)) text = text.slice(0, -close.length).trim();
   }
   return text;
 }
@@ -206,8 +209,8 @@ function firstObject(text: string): Record<string, unknown> | undefined {
 export function readAnswer(reply: string, sent: readonly string[]): { title?: string; text: string } | undefined {
   const answer = firstObject(withoutThinking(reply, ''));
   if (typeof answer?.content !== 'string') return undefined;
-  const text = withoutEchoedTags(answer.content, sent);
-  const title = typeof answer.title === 'string' ? bareTitle(withoutEchoedTags(answer.title, sent)) : '';
+  const text = withoutEchoedTags(answer.content, sent, REWRITE_TAGS);
+  const title = typeof answer.title === 'string' ? bareTitle(withoutEchoedTags(answer.title, sent, REWRITE_TAGS)) : '';
   return title ? { title, text } : { text };
 }
 

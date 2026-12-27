@@ -1,6 +1,6 @@
 /** Which part of the draft the panel works on, and where its text goes when the draft changed meanwhile. */
 
-import { boundarySpace } from '../../lib/boundary-space';
+import { boundarySpace, isInsideWord } from '../../lib/boundary-space';
 import { isWhitespace } from '../../lib/text-scan';
 
 /** The draft and the selection in it; `start` is `end` when nothing is selected. */
@@ -63,7 +63,10 @@ function findRange(scope: Scope, view: DraftView, value: string): { start: numbe
   if (value.endsWith(rest)) starts.push(value.length - rest.length);
   const [start] = starts;
   if (start === undefined || starts.some((other) => other !== start)) return null;
-  return { start, end: start + source.length };
+  const end = start + source.length;
+  // "May 1" is not in "May 10", though its letters are.
+  const grew = (at: number, before: number): boolean => isInsideWord(value, at) && !isInsideWord(view.value, before);
+  return grew(start, view.start) || grew(end, view.end) ? null : { start, end };
 }
 
 /** Where `text` goes: over the words it was made from, else at the caret of `now`. */

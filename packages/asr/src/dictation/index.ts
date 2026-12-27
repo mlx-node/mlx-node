@@ -122,7 +122,7 @@ async function rewrite(input: InputOf<'rewrite'>, complete: DictationCompletion)
   const reply = await complete(composeDictation({ ...input, instruction }), answerLimit(MIN_REWRITE_TOKENS, ...sent));
   const fromScratch = !input.taskPrompt?.trim() && !selection.trim() && !typed.trim() && !previous.length;
   const answer = (fromScratch && readAnswer(reply, sent)) || {
-    text: cleanReply(reply, { source: selection.trim() || typed.trim() || instruction, sent, keepsQuotes: true }),
+    text: cleanReply(reply, { source: selection.trim() || typed.trim() || instruction, sent, rewrite: true }),
   };
   if (!answer.text) throw new Error('Empty rewrite');
   return { ...answer, warnings };
