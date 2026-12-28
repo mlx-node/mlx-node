@@ -414,7 +414,7 @@ export function isPairedApp(value: unknown): value is PairedApp {
 
 /**
  * Only a device with Full control may give an app a key, so only such a record can have app records. Never ask for
- * `mobile` here: a phone that paired before 0.0.35 has a record without it.
+ * `mobile` here: a phone that paired before 0.0.35 has a record without it. A new pairing of a phone always has it.
  */
 function mayHaveApps(device: StoredDeviceRecord): boolean {
   return device.scope === 'control';
@@ -1283,7 +1283,7 @@ export class RemoteStore {
       for (const device of devices) {
         if (replacedIds.has(device.id)) continue;
         if (device.on === undefined || !replacedIds.has(device.on)) next.push(device);
-        else if (mayHaveApps(record)) next.push({ ...device, on: record.id });
+        else if (mobile && mayHaveApps(record)) next.push({ ...device, on: record.id });
       }
       return [...next, record];
     };

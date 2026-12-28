@@ -5031,7 +5031,7 @@ class of bug is deleted rather than mitigated. What remains:
     the same id (the app paired with a PIN before). It replaces no other device: the owner approved those.
   - An app ends with its phone: Revoke on the computer or Forget on the phone ends both in one write. The tokens are dead
     and the connections are closed before that write ends. An app can also end alone, and its phone stays.
-  - When the phone pairs again with Full control, its apps stay with it. With less, they end.
+  - When the phone pairs again with Full control, its apps stay with it. With less, or as a computer, they end.
   - Settings, Remote shows an app under its phone, with its own Revoke. The number of paired devices does not count it.
 - **Mutations are still the dangerous part** — model delete, cache clear, model cache delete, session rename/delete —
   and they are reachable by anything that gets the port. The port is minted
