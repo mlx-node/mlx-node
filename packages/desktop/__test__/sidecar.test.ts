@@ -95,6 +95,7 @@ async function realHost(overrides: Partial<SidecarHost> = {}): Promise<SidecarHo
       },
     ],
     logDir: null,
+    wake: () => {},
     close: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
@@ -327,6 +328,20 @@ describe('requests', () => {
     expect(replies.every((r) => r.ok === true)).toBe(true);
     expect((replies[0].value as { url: string }).url).toBe(host.url);
     expect(replies[1].value).toEqual([{ name: 'a-model', path: '/models/a-model', modelType: 'qwen3' }]);
+  });
+
+  it('wakes the host when the supervisor says that the engine is ready', async () => {
+    let wakes = 0;
+    const host = await realHost({ wake: () => void (wakes += 1) });
+    const h = harness(async () => host);
+    await runSidecar(h.deps);
+    expect(wakes).toBe(0);
+
+    h.deliver({ kind: 'mlx:request', id: 9, payload: { op: 'wake' } });
+    await tick();
+
+    expect(wakes).toBe(1);
+    expect(h.sent.at(-1)).toMatchObject({ kind: 'mlx:response', id: 9, ok: true });
   });
 
   it('reports a failure rather than dropping a request it cannot answer', async () => {

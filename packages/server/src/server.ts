@@ -341,6 +341,8 @@ export interface ServerConfig {
   unloadModels?: () => Promise<string[]>;
   /** Backs `POST /v1/models/refresh`. See `HandlerOptions.refreshModels`. */
   refreshModels?: () => Promise<void>;
+  /** Backs `POST /v1/memory/standby`. See `HandlerOptions.setStandby`. */
+  setStandby?: (on: boolean) => void;
   /** Optional process identity key (`<startedAt>-<pid>`) joining turn traces to runtime `proc` records. */
   procKey?: string;
 }
@@ -644,6 +646,7 @@ export async function createServer(config?: ServerConfig): Promise<ServerInstanc
     listModels: config?.listModels,
     unloadModels: config?.unloadModels,
     ...(config?.refreshModels !== undefined ? { refreshModels: config.refreshModels } : {}),
+    ...(config?.setStandby !== undefined ? { setStandby: config.setStandby } : {}),
     authToken,
     health,
     ...(weights !== null

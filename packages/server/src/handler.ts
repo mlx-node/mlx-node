@@ -175,6 +175,8 @@ export interface HandlerOptions {
   turnJournal?: TurnJournal;
   /** Serves `POST /v1/memory/release`; supplied by `createServer` when it can release the weights. */
   releaseMemory?: () => Promise<MemoryReleaseAnswer>;
+  /** Backs `POST /v1/memory/standby`: keeps the chat model in memory, or lets the idle release free it. */
+  setStandby?: (on: boolean) => void;
   /** Per-session perf-metrics toggle registry for `POST /v1/debug/perf-metrics`; defaults to `registry.perfMetrics`. */
   perfMetrics?: PerfMetricsRegistry;
 }
@@ -284,6 +286,7 @@ export function createHandler(
           ...(options?.thinkingLevels === true ? { thinkingLevels: true } : {}),
           ...(options?.turnJournal !== undefined ? { turnJournal: options.turnJournal } : {}),
           ...(options?.releaseMemory !== undefined ? { releaseMemory: options.releaseMemory } : {}),
+          ...(options?.setStandby !== undefined ? { setStandby: options.setStandby } : {}),
           perfMetrics: options?.perfMetrics ?? registry.perfMetrics,
         },
       );

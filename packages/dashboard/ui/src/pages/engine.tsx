@@ -255,6 +255,7 @@ function EngineContent({
                 locals={locals.data?.models}
                 modelUrl={modelUrl}
                 unload={process.host === 'desktop' ? unload.control : undefined}
+                ownEngine={remote === null && process.host === 'desktop'}
                 noModels={noModels}
               />
             </>

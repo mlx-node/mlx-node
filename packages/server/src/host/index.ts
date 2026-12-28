@@ -126,6 +126,7 @@ import {
   type RuntimeSampler,
   type TimedLoadInfo,
 } from './runtime-sampler.js';
+import { createStandby, type Standby } from './standby.js';
 import { makeSwapController, type ChatSwapController, type SwapController } from './swap.js';
 import { hostTempDirPrefix, sweepOrphanHostTempRoots } from './temp-root.js';
 
@@ -328,6 +329,13 @@ export interface InferenceHostOptions {
    */
   idleReleaseSeconds?: number;
   /**
+   * Standby: the chat model stays in memory, and {@link InferenceHost.wake} loads it. `POST /v1/memory/standby` changes
+   * it while the host runs. Default `false`.
+   */
+  standby?: boolean;
+  /** The chat model that Standby loads while none was used yet, by name. Omitted or null: the default model. */
+  standbyModel?: (models: readonly DiscoveredModel[]) => Promise<string | null>;
+  /**
    * Model types whose loads read a config clone with `use_block_paged_cache:
    * true`. Default none: Qwen3.5 dense/MoE ignore the key (on Metal they
    * always serve from the pool).
@@ -440,6 +448,11 @@ export interface InferenceHost {
    * during a scan share one more scan after it, which sees everything on disk when they called.
    */
   refreshModels(): Promise<void>;
+  /**
+   * The host's program is ready. With Standby on this loads the chat model, in the background. It is no part of the
+   * start: a supervisor waits only a short time for a host to be ready, and a load can take longer.
+   */
+  wake(): void;
   /**
    * Stop accepting new HTTP and out-of-band load work, wait for every
    * out-of-band load already admitted, close the loaded models' SSD caches
@@ -611,6 +624,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
   const chatRef: { current: ChatSwapController | null } = { current: null };
   // Started once the port is known; loads before that are not timed.
   const samplerRef: { current: RuntimeSampler | null } = { current: null };
+  const standbyRef: { current: Standby | null } = { current: null };
   const timedLoad = <T>(info: TimedLoadInfo<T>, load: () => Promise<T>): Promise<T> =>
     samplerRef.current === null ? load() : samplerRef.current.timedLoad(info, load);
   let acceptingHttpModelLoads = true;
@@ -657,10 +671,12 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     listModels: () => ctrlRef.current!.listModels(),
     idleReleaseMs: idleReleaseSeconds * 1000,
     releaseWeights: async () => {
+      standbyRef.current?.unloaded();
       await server.registry.images.disposeAll();
       await chatRef.current!.releaseAll();
     },
     unloadModels: async (): Promise<string[]> => {
+      standbyRef.current?.unloaded();
       const names = new Set(inventory.chat.map((m) => m.name).filter((name) => server.registry.getAny(name)));
       const resident = chatRef.current!.residentName();
       if (resident !== null) names.add(resident);
@@ -672,6 +688,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
       return [...names];
     },
     refreshModels: () => refreshModels(),
+    setStandby: (on: boolean) => standbyRef.current?.set(on),
     ...(opts.authToken !== undefined ? { authToken: opts.authToken } : {}),
     ...(opts.storePath !== undefined ? { storePath: opts.storePath } : {}),
     ...(opts.disableStore !== undefined ? { disableStore: opts.disableStore } : {}),
@@ -756,7 +773,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     try {
       // The chat load plans its context from the memory that is free now.
       await server.registry.images.disposeAll();
-      return await timedLoad(
+      const loaded = await timedLoad(
         {
           model: entry.name,
           modelType: String(entry.modelType),
@@ -767,6 +784,8 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
         },
         () => (Object.keys(options).length === 0 ? loadModelFn(resolvedPath) : loadModelFn(resolvedPath, options)),
       );
+      if (isChat(entry)) standbyRef.current?.loaded(entry.name);
+      return loaded;
     } catch (error) {
       if (leasedDir !== undefined) releaseNativeGgufLease(leasedDir);
       throw error;
@@ -1017,6 +1036,56 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     }
   };
 
+  const loadModel = (name: string): Promise<void> => {
+    if (closeStarted) return Promise.reject(new InferenceHostClosedError());
+    const assertListed = (): void => {
+      if (!namesNow().includes(name)) throw new ModelNotFoundError(name, modelsDir, namesNow());
+    };
+    try {
+      assertListed();
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    // Same nesting as `runGuardedModelLoad`: the drain suspension must be
+    // OUTSIDE the writer lock so the armed `clearCache()` timer cannot fire
+    // while we are parked waiting for the lock. The HTTP path takes the
+    // locks in this same order, so the two can never deadlock against each
+    // other on the controller's internal serialization.
+    const operation = server.withSuspendedDrains(async () => {
+      await server.modelWork.withModelLoad(() => {
+        // The wait can be long, and a refresh can take the name off the list meanwhile.
+        assertListed();
+        return controller.resolveModel(name);
+      }, name);
+    });
+    activeHostLoads.add(operation);
+    // Use a two-arm `then`, rather than an ignored `finally()` promise:
+    // cleanup must not manufacture an unhandled rejection when the caller
+    // legitimately observes a failed load through `operation`.
+    void operation.then(
+      () => activeHostLoads.delete(operation),
+      () => activeHostLoads.delete(operation),
+    );
+    return operation;
+  };
+
+  const standby = createStandby({
+    on: opts.standby === true,
+    apply: (on) => {
+      (opts.setResidencyKeepAlive ?? setResidencyKeepAliveNative)(on ? Infinity : idleReleaseSeconds);
+      server.weights?.keep(on ? () => standbyRef.current?.idle() : null);
+    },
+    resident: () => chatController.residentName(),
+    isDisplaced: () => server.registry.images.resident !== null,
+    startModel: async () => {
+      const name = (await opts.standbyModel?.(inventory.chat)) ?? boundModel;
+      return inventory.chat.find((entry) => entry.name === name && isChat(entry))?.name ?? null;
+    },
+    load: loadModel,
+    ...(opts.log !== undefined ? { log: opts.log } : {}),
+  });
+  standbyRef.current = standby;
+
   const sampler = startRuntimeSampler({
     registry: server.registry,
     health: () => server.health(),
@@ -1058,38 +1127,9 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     server,
     health: () => server.health(),
 
-    loadModel(name: string): Promise<void> {
-      if (closeStarted) return Promise.reject(new InferenceHostClosedError());
-      const assertListed = (): void => {
-        if (!namesNow().includes(name)) throw new ModelNotFoundError(name, modelsDir, namesNow());
-      };
-      try {
-        assertListed();
-      } catch (error) {
-        return Promise.reject(error);
-      }
-      // Same nesting as `runGuardedModelLoad`: the drain suspension must be
-      // OUTSIDE the writer lock so the armed `clearCache()` timer cannot fire
-      // while we are parked waiting for the lock. The HTTP path takes the
-      // locks in this same order, so the two can never deadlock against each
-      // other on the controller's internal serialization.
-      const operation = server.withSuspendedDrains(async () => {
-        await server.modelWork.withModelLoad(() => {
-          // The wait can be long, and a refresh can take the name off the list meanwhile.
-          assertListed();
-          return controller.resolveModel(name);
-        }, name);
-      });
-      activeHostLoads.add(operation);
-      // Use a two-arm `then`, rather than an ignored `finally()` promise:
-      // cleanup must not manufacture an unhandled rejection when the caller
-      // legitimately observes a failed load through `operation`.
-      void operation.then(
-        () => activeHostLoads.delete(operation),
-        () => activeHostLoads.delete(operation),
-      );
-      return operation;
-    },
+    loadModel,
+
+    wake: () => standby.wake(),
 
     refreshModels,
 

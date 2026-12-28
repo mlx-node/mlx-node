@@ -78,6 +78,12 @@ export const ENGINE = {
     startFailed: 'Could not start the engine',
     stopFailed: 'Could not stop the engine',
   },
+  standby: {
+    label: 'Standby',
+    on: 'Standby keeps the model in memory while nobody uses it.',
+    off: 'The engine frees the model after 10 minutes without a request.',
+    failed: 'Could not change Standby',
+  },
   noModels: { title: 'No models yet', body: 'Download one to start.', open: 'Open Models' },
   /** The engine of a paired host. `off` and `startAction` go by `RemoteEngineOffReason`. */
   host: {

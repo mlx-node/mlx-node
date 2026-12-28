@@ -20,7 +20,12 @@ import { randomBytes } from 'node:crypto';
 import { familyDataFor } from '@mlx-node/lm/family-data';
 import { AGENT_HOST_THINKING } from '@mlx-node/server/host/agent-thinking';
 import { parseMaxCacheDisk } from '@mlx-node/server/host/cache-disk';
-import { inferenceSettingsPath, readCacheDiskSettingSync } from '@mlx-node/server/host/inference-settings';
+import { startModelField } from '@mlx-node/server/host/desktop-endpoint';
+import {
+  inferenceSettingsPath,
+  readCacheDiskSettingSync,
+  readStandbySettingSync,
+} from '@mlx-node/server/host/inference-settings';
 import { SERVER_CLOSE_MS } from '@mlx-node/server/supervision';
 
 import { EXIT_STARTUP_FAILED, STARTUP_FAILURE_PREFIX } from './exit-codes.js';
@@ -90,6 +95,7 @@ export function newSidecarAuthToken(): string {
 export function sidecarHostOptions(
   env: NodeJS.ProcessEnv = process.env,
   cacheDisk: string = 'auto',
+  standby = false,
 ): SidecarHostOptions {
   const turnJournal = turnJournalFromEnv(env);
   return {
@@ -100,6 +106,7 @@ export function sidecarHostOptions(
     persistPagedCache: { byDefault: true },
     persistWholePrompt: true,
     cacheDisk,
+    standby,
     thinkingTokenBudget: AGENT_HOST_THINKING.tokenBudget,
     thinkingCycleGuard: AGENT_HOST_THINKING.cycleGuard,
     thinkingEndText: AGENT_HOST_THINKING.endText,
@@ -136,6 +143,8 @@ export interface SidecarHostOptions {
    * value saved in the app's shared settings file. `auto` when none was saved.
    */
   cacheDisk: string;
+  /** The chat model stays in memory while nobody uses it: {@link sidecarStandbySetting}. */
+  standby: boolean;
   /**
    * The engine runs the app's agents: Messages thinking gets the agent hosts'
    * budget, cycle guard and end text (`AGENT_HOST_THINKING`).
@@ -158,6 +167,16 @@ export function turnJournalFromEnv(env: NodeJS.ProcessEnv): SidecarTurnJournal |
   const dir = env[TURN_JOURNAL_ENV];
   if (dir === undefined || dir === '') return null;
   return { dir, quarantined: parseFingerprintList(env[QUARANTINED_ENV] ?? '') };
+}
+
+/** Whether the app saved Standby as on, from the same file. */
+export function sidecarStandbySetting(path: string = inferenceSettingsPath()): boolean {
+  return readStandbySettingSync(path);
+}
+
+/** The model that Standby loads first: the one of the last message that the app sent. */
+export async function sidecarStandbyModel(models: SidecarHost['models']): Promise<string | null> {
+  return (await startModelField(endpointModels(models))).startModel ?? null;
 }
 
 /** The saved SSD state-cache limit the desktop engine starts with. */
@@ -213,6 +232,8 @@ export interface SidecarHost {
     reasoningEfforts?: readonly { readonly value: string; readonly label: string; readonly default?: true }[];
   }[];
   logDir: string | null;
+  /** With Standby on, loads the chat model in the background. */
+  wake(): void;
   close(opts?: { timeoutMs?: number }): Promise<void>;
 }
 
@@ -361,6 +382,7 @@ export function isPermanentStartupFailure(error: unknown): boolean {
  *
  * - `{ op: 'info' }` — url, port, models dir and log dir, settled at startup, and the bound model now.
  * - `{ op: 'models' }` — the models under the models dir as of the last scan, alphabetical.
+ * - `{ op: 'wake' }` — the supervisor saw a serving `/health`: Standby may load its model now. Answers at once.
  */
 export async function handleSidecarRequest(host: SidecarHost, payload: unknown): Promise<unknown> {
   if (typeof payload !== 'object' || payload === null) {
@@ -382,6 +404,9 @@ export async function handleSidecarRequest(host: SidecarHost, payload: unknown):
       // is the server package's business — a non-clonable member added there
       // would break this channel with an error naming neither side.
       return host.models.map((model) => ({ name: model.name, path: model.path, modelType: model.modelType }));
+    case 'wake':
+      host.wake();
+      return {};
     default:
       throw new Error(`unknown op ${JSON.stringify(request.op)}`);
   }

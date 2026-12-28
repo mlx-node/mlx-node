@@ -3886,10 +3886,11 @@ function answering(calls: RemoteHostApiRequest[]): (request: RemoteHostApiReques
 }
 
 describe('Remote host management for paired devices', () => {
-  it("does not pass on the engine's own refresh route", async () => {
+  it("does not pass on the engine's own refresh and standby routes", async () => {
     const host = await createHostFixture({ initialMode: 'control', callRuntime: answering([]) });
     const { deviceToken } = await pairDevice(host, 'control');
     expect((await callManage(host, deviceToken, 'POST', '/v1/models/refresh')).status).toBe(404);
+    expect((await callManage(host, deviceToken, 'POST', '/v1/memory/standby')).status).toBe(404);
   });
 
   it('serves the nine calls to a device of either scope', async () => {

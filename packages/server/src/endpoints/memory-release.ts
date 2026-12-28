@@ -137,6 +137,29 @@ export function weightsJson(weights: WeightsSnapshot): Record<string, unknown> {
   };
 }
 
+/** `POST /v1/memory/standby` with `{"on": true | false}`: answers at once, and a load that follows runs behind it. */
+export async function handleStandby(
+  req: IncomingMessage,
+  res: ServerResponse,
+  setStandby: (on: boolean) => void,
+): Promise<void> {
+  let body: Record<string, unknown>;
+  try {
+    body = await readJsonObject(req);
+  } catch (error) {
+    if (!(error instanceof BodyError)) throw error;
+    sendError(res, error.status, 'invalid_request_error', error.message, null, error.code);
+    return;
+  }
+  if (typeof body.on !== 'boolean') {
+    sendError(res, 400, 'invalid_request_error', '"on" must be true or false', 'on');
+    return;
+  }
+  setStandby(body.on);
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(stringifyStrictJson({ on: body.on }));
+}
+
 export async function handleMemoryRelease(
   req: IncomingMessage,
   res: ServerResponse,

@@ -11,6 +11,9 @@
  *
  * mlx-node releases by unloading the chat model, so the KV pool, the prefix
  * cache and the sessions go with the weights (Splash keeps them).
+ *
+ * While `keep` holds the weights (Standby), the same clock calls its function
+ * in the place of the release.
  */
 
 import type { IdleSweeper } from './idle-sweeper.js';
@@ -21,7 +24,7 @@ export const WEIGHT_RELEASE_RETRY_MS = 500;
 /** Node fires a longer timeout after 1 ms: a longer wait is armed in chunks (Splash polls its deadline). */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
-/** Splash `WeightsSnapshot`; `idleReleaseSeconds` is `null` for `off`. */
+/** Splash `WeightsSnapshot`; `idleReleaseSeconds` is `null` for `off` and while the weights are kept. */
 export interface WeightsSnapshot {
   idleReleaseSeconds: number | null;
   released: boolean;
@@ -62,6 +65,8 @@ export interface WeightResidency {
    * says which (Splash `release_weights`).
    */
   release(reason: 'idle' | 'request'): Promise<WeightsSnapshot>;
+  /** Keeps the weights: the clock calls `onIdle` and releases nothing. `null` releases them again when idle. */
+  keep(onIdle: (() => void) | null): void;
   snapshot(): WeightsSnapshot;
   close(): void;
   readonly inFlight: number;
@@ -105,6 +110,7 @@ export function createWeightResidency(options: WeightResidencyOptions): WeightRe
   let restores = 0;
   let restoreFailures = 0;
   let closed = false;
+  let kept: (() => void) | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let releasing: Promise<WeightsSnapshot> | null = null;
   /** Splash `WeightResidency` `idleSince_`: the release is due `delayMs` after it. */
@@ -135,7 +141,7 @@ export function createWeightResidency(options: WeightResidencyOptions): WeightRe
   const snapshot = (): WeightsSnapshot => {
     const isOut = isReleased();
     return {
-      idleReleaseSeconds: off ? null : delayMs / 1000,
+      idleReleaseSeconds: off || kept !== null ? null : delayMs / 1000,
       released: isOut,
       restoring: isOut && (inFlight > 0 || loads > 0 || options.busy()),
       restores,
@@ -181,6 +187,10 @@ export function createWeightResidency(options: WeightResidencyOptions): WeightRe
     }
     if (releasing === null && options.busy()) {
       arm(WEIGHT_RELEASE_RETRY_MS);
+      return;
+    }
+    if (kept !== null) {
+      kept();
       return;
     }
     release('idle').catch((error: unknown) => {
@@ -251,6 +261,11 @@ export function createWeightResidency(options: WeightResidencyOptions): WeightRe
     },
     withLoad,
     release,
+    keep(onIdle): void {
+      kept = onIdle;
+      // The clock starts now: a model that was idle for hours does not leave at the moment Standby ends.
+      if (inFlight === 0 && loads === 0) idleFrom();
+    },
     snapshot,
     close(): void {
       closed = true;
