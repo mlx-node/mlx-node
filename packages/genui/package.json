@@ -32,7 +32,7 @@
     "build": "oxnode ./build.ts --release"
   },
   "devDependencies": {
-    "@napi-rs/cli": "~3.11.0",
+    "@napi-rs/cli": "~3.13.0",
     "@oxc-node/cli": "^1.0.1",
     "vite-plus": "catalog:"
   },
