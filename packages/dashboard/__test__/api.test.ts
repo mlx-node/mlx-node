@@ -1562,7 +1562,7 @@ describe('dashboard api — cache', () => {
     });
     expect(put.status).toBe(200);
     expect(await put.json()).toEqual({ cacheDisk: '100G', problem: null });
-    expect(readFileSync(inferenceSettingsPath, 'utf8')).toBe('{"version":1,"cacheDisk":"100G"}\n');
+    expect(readFileSync(inferenceSettingsPath, 'utf8')).toBe('{"version":1,"cacheDisk":"100G","standby":false}\n');
     expect(readdirSync(dirname(inferenceSettingsPath))).toEqual(['inference-settings.json']);
     expect(await get('/api/cache/disk-limit')).toEqual({ cacheDisk: '100G', problem: null });
 
@@ -1573,7 +1573,24 @@ describe('dashboard api — cache', () => {
     });
     expect(off.status).toBe(200);
     expect(await off.json()).toEqual({ cacheDisk: '0', problem: null });
-    expect(readFileSync(inferenceSettingsPath, 'utf8')).toBe('{"version":1,"cacheDisk":"0"}\n');
+    expect(readFileSync(inferenceSettingsPath, 'utf8')).toBe('{"version":1,"cacheDisk":"0","standby":false}\n');
+  });
+
+  it('saves Standby for the next engine start, beside the cache limit', async () => {
+    const put = (body: unknown) =>
+      api.fetch('/api/engine/standby', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    expect(await get('/api/engine/standby')).toEqual({ on: false });
+    expect((await put({ on: 'yes' })).status).toBe(400);
+    expect(existsSync(inferenceSettingsPath)).toBe(false);
+
+    const saved = await put({ on: true });
+    expect([saved.status, await saved.json()]).toEqual([200, { on: true }]);
+    expect(readFileSync(inferenceSettingsPath, 'utf8')).toBe('{"version":1,"cacheDisk":"auto","standby":true}\n');
+    expect(await get('/api/engine/standby')).toEqual({ on: true });
   });
 
   it('rejects an invalid cache limit with a 400 and does not touch the saved file', async () => {
@@ -1594,7 +1611,7 @@ describe('dashboard api — cache', () => {
       const error = (await res.json()) as { error: string };
       expect(error.error).toContain('Cache disk limit must be auto');
     }
-    expect(readFileSync(inferenceSettingsPath, 'utf8')).toBe('{"version":1,"cacheDisk":"100G"}\n');
+    expect(readFileSync(inferenceSettingsPath, 'utf8')).toBe('{"version":1,"cacheDisk":"100G","standby":false}\n');
   });
 
   it('reports an unusable saved limit as auto, keeps the file, and lets a save repair it', async () => {
@@ -1613,7 +1630,7 @@ describe('dashboard api — cache', () => {
     });
     expect(repaired.status).toBe(200);
     expect(await repaired.json()).toEqual({ cacheDisk: '100G', problem: null });
-    expect(readFileSync(inferenceSettingsPath, 'utf8')).toBe('{"version":1,"cacheDisk":"100G"}\n');
+    expect(readFileSync(inferenceSettingsPath, 'utf8')).toBe('{"version":1,"cacheDisk":"100G","standby":false}\n');
   });
 });
 

@@ -5,6 +5,7 @@
  *   engine binds every later request (the agent's title helper included) to it. The engine sends the response headers
  *   only after the load, so the call has no header timeout of its own (`fetch` gives up after 300 s without headers);
  * - `POST /v1/models/unload`, and `POST /v1/models/refresh` after the models folder changed;
+ * - `POST /v1/memory/standby`, after the Engine page's Standby switch;
  * - `POST /v1/debug/perf-metrics`, toggling opt-in per-session profiling;
  * - `POST /v1/messages` of Export for debug's model check, and of Personal's own questions (its notes, the hand-over
  *   note): one non-streamed answer, with no tools;
@@ -23,6 +24,9 @@ const UNLOAD_BODY_MAX = 64 * 1024;
 /** The refresh answers after the engine read its models folder, which can be on a slow disk. */
 export const REFRESH_MAX_MS = 60_000;
 const REFRESH_BODY_MAX = 1024;
+/** The engine answers before it loads anything; this only bounds a hung engine. */
+export const STANDBY_MAX_MS = 5_000;
+const STANDBY_BODY_MAX = 1024;
 /** The per-session perf-metrics toggle answers at once; this only bounds a hung engine. */
 export const PERF_METRICS_MAX_MS = 5_000;
 const PERF_METRICS_BODY_MAX = 1024;
@@ -204,6 +208,18 @@ export async function refreshModels(
   }
   const models = typeof parsed === 'object' && parsed !== null ? (parsed as { models?: unknown }).models : null;
   return typeof models === 'number' ? { models } : 'failed';
+}
+
+/** Tells the running engine that Standby is on or off. Whether it took it; never rejects. */
+export async function setStandby(
+  target: Pick<SelectTarget, 'url' | 'token'>,
+  on: boolean,
+  options: { maxMs: number },
+): Promise<boolean> {
+  const url = engineUrl(target.url, '/v1/memory/standby');
+  if (url === null) return false;
+  const result = await call(url, target.token, JSON.stringify({ on }), { ...options, bodyMax: STANDBY_BODY_MAX });
+  return typeof result === 'object' && result.status === 200;
 }
 
 export type PerfMetricsAnswer = 'ok' | 'unsupported' | 'auth' | 'failed' | 'socket' | 'aborted';

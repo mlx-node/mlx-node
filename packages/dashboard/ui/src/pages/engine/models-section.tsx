@@ -23,6 +23,7 @@ import {
 import { parseModelDisplay } from '../../lib/model-display';
 import { findLocalModel } from '../../lib/model-usage';
 import type { LocalModel, RuntimeProcessLive } from '../../lib/types';
+import { StandbySwitch, useStandby } from './standby-switch';
 
 type LoadedModel = RuntimeProcessLive['models'][number];
 
@@ -48,6 +49,7 @@ export function ModelsSection({
   locals,
   modelUrl,
   unload,
+  ownEngine = false,
   noModels = false,
 }: {
   process: RuntimeProcessLive;
@@ -57,6 +59,8 @@ export function ModelsSection({
   modelUrl: (name: string) => string;
   /** The engine's Unload action for these models; the engine unloads all of them at once. */
   unload?: (modelId: string) => UnloadControl;
+  /** The app's own engine, and not one of a paired computer: it has the Standby switch. */
+  ownEngine?: boolean;
   /** This engine has no model on its disk. */
   noModels?: boolean;
 }): ReactElement {
@@ -64,6 +68,8 @@ export function ModelsSection({
   for (const load of [...process.loading].reverse())
     rows.unshift({ kind: 'loading', name: load.model, startedAt: load.startedAt });
   const live = process.status === 'running';
+  const standby = useStandby();
+  const hasStandby = ownEngine && standby.on !== null;
 
   const columns: DataColumn<Row>[] = [
     {
@@ -208,13 +214,17 @@ export function ModelsSection({
     <Panel
       title="Loaded models"
       padding="none"
+      description={hasStandby ? (standby.on === true ? ENGINE.standby.on : ENGINE.standby.off) : undefined}
       actions={
-        unload !== undefined && live && process.models.length > 0 ? (
-          <UnloadButton
-            control={unload(process.models.map((model) => parseModelDisplay(model.name).name).join(', '))}
-            label={process.models.length > 1 ? CHAT.engine.unloadAll : CHAT.engine.unload}
-          />
-        ) : null
+        <>
+          {unload !== undefined && live && process.models.length > 0 ? (
+            <UnloadButton
+              control={unload(process.models.map((model) => parseModelDisplay(model.name).name).join(', '))}
+              label={process.models.length > 1 ? CHAT.engine.unloadAll : CHAT.engine.unload}
+            />
+          ) : null}
+          {hasStandby ? <StandbySwitch on={standby.on === true} onChange={standby.set} /> : null}
+        </>
       }
     >
       <DataTable

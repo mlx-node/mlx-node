@@ -1,13 +1,16 @@
 /**
  * The desktop app's shared inference settings, at
  * `~/.mlx-node/desktop/inference-settings.json`:
- * `{"version":1,"cacheDisk":"auto"}`.
+ * `{"version":1,"cacheDisk":"auto","standby":false}`.
  *
  * `cacheDisk` is the local inference engine's SSD state-cache limit in the
  * native `--max-cache-disk` text: `'auto'` (the host's own default), `'0'` (off),
  * or a size such as `'100G'`. The Control Panel writes it and the desktop
  * inference sidecar reads it at startup, so one saved value survives both
  * restarts without an environment variable.
+ *
+ * `standby` keeps the chat model in memory while nobody uses it (`standby.ts`); absent is off. The sidecar reads it at
+ * startup, and the Control Panel also tells a running engine.
  *
  * A missing file is the default and no error. A file that exists but cannot be
  * read, parsed, or validated falls back to `'auto'` and says why: falling back
@@ -72,8 +75,12 @@ export interface CacheDiskSetting {
   problem: string | null;
 }
 
-function fallback(problem: string): CacheDiskSetting {
-  return { cacheDisk: DEFAULT_CACHE_DISK, problem };
+interface InferenceSettings extends CacheDiskSetting {
+  standby: boolean;
+}
+
+function fallback(problem: string | null, standby = false): InferenceSettings {
+  return { cacheDisk: DEFAULT_CACHE_DISK, standby, problem };
 }
 
 function reasonOf(error: unknown): string {
@@ -81,7 +88,7 @@ function reasonOf(error: unknown): string {
 }
 
 /** Interpret one file body. Only a version-1 object with a valid `cacheDisk` is the setting. */
-function parseSettingsText(text: string, path: string): CacheDiskSetting {
+function parseSettingsText(text: string, path: string): InferenceSettings {
   let raw: unknown;
   try {
     raw = JSON.parse(text);
@@ -93,34 +100,35 @@ function parseSettingsText(text: string, path: string): CacheDiskSetting {
   }
   const fields = raw as Record<string, unknown>;
   if (fields.version !== 1) return fallback(`${path} has an unsupported version`);
-  if (typeof fields.cacheDisk !== 'string') return fallback(`${path} has no cacheDisk string`);
+  const standby = fields.standby === true;
+  if (typeof fields.cacheDisk !== 'string') return fallback(`${path} has no cacheDisk string`, standby);
   try {
-    return { cacheDisk: normalizeCacheDiskSetting(fields.cacheDisk), problem: null };
+    return { cacheDisk: normalizeCacheDiskSetting(fields.cacheDisk), standby, problem: null };
   } catch (error) {
-    return fallback(`${path}: ${reasonOf(error)}`);
+    return fallback(`${path}: ${reasonOf(error)}`, standby);
   }
 }
 
-function readSync(path: string): CacheDiskSetting {
+function readSync(path: string): InferenceSettings {
   let text: string;
   try {
     text = readFileSync(path, 'utf8');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return { cacheDisk: DEFAULT_CACHE_DISK, problem: null };
+      return fallback(null);
     }
     return fallback(`Could not read ${path}: ${reasonOf(error)}`);
   }
   return parseSettingsText(text, path);
 }
 
-async function read(path: string): Promise<CacheDiskSetting> {
+async function read(path: string): Promise<InferenceSettings> {
   let text: string;
   try {
     text = await readFile(path, 'utf8');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return { cacheDisk: DEFAULT_CACHE_DISK, problem: null };
+      return fallback(null);
     }
     return fallback(`Could not read ${path}: ${reasonOf(error)}`);
   }
@@ -132,12 +140,48 @@ async function read(path: string): Promise<CacheDiskSetting> {
  * problem; a file that cannot be read or used is `auto` with the reason.
  */
 export function readCacheDiskSettingSync(path: string = inferenceSettingsPath()): CacheDiskSetting {
-  return readSync(path);
+  const { cacheDisk, problem } = readSync(path);
+  return { cacheDisk, problem };
 }
 
 /** Async form for the Control Panel API, which must not block its thread on a file read. */
-export function readCacheDiskSetting(path: string = inferenceSettingsPath()): Promise<CacheDiskSetting> {
-  return read(path);
+export async function readCacheDiskSetting(path: string = inferenceSettingsPath()): Promise<CacheDiskSetting> {
+  const { cacheDisk, problem } = await read(path);
+  return { cacheDisk, problem };
+}
+
+/** Whether Standby is on. A file that cannot be read is off. */
+export function readStandbySettingSync(path: string = inferenceSettingsPath()): boolean {
+  return readSync(path).standby;
+}
+
+/** Async form for the Control Panel API. */
+export async function readStandbySetting(path: string = inferenceSettingsPath()): Promise<boolean> {
+  return (await read(path)).standby;
+}
+
+/** One write at a time: each one keeps the other setting as it is then. */
+let writing: Promise<unknown> = Promise.resolve();
+
+function update(path: string, change: Partial<Pick<InferenceSettings, 'cacheDisk' | 'standby'>>): Promise<void> {
+  const write = writing.then(async () => {
+    const { cacheDisk, standby } = { ...(await read(path)), ...change };
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    const temp = `${path}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temp, `${JSON.stringify({ version: 1, cacheDisk, standby })}\n`, { mode: 0o600, flag: 'wx' });
+      await rename(temp, path);
+    } finally {
+      await unlink(temp).catch(() => {});
+    }
+  });
+  writing = write.catch(() => undefined);
+  return write;
+}
+
+/** Atomically saves whether Standby is on. */
+export function writeStandbySetting(path: string, standby: boolean): Promise<void> {
+  return update(path, { standby });
 }
 
 /**
@@ -147,13 +191,6 @@ export function readCacheDiskSetting(path: string = inferenceSettingsPath()): Pr
  */
 export async function writeCacheDiskSetting(path: string, value: string): Promise<string> {
   const cacheDisk = normalizeCacheDiskSetting(value);
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  const temp = `${path}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(temp, `${JSON.stringify({ version: 1, cacheDisk })}\n`, { mode: 0o600, flag: 'wx' });
-    await rename(temp, path);
-  } finally {
-    await unlink(temp).catch(() => {});
-  }
+  await update(path, { cacheDisk });
   return cacheDisk;
 }

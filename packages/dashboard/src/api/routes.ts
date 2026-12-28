@@ -297,6 +297,7 @@ import {
   handleSkillsRemove,
   handleSkillsUpdate,
 } from './handlers/skills.js';
+import { handleStandbyGet, handleStandbyPut } from './handlers/standby.js';
 import {
   handleSystemOneHistoryDelete,
   handleSystemOneJobCancel,
@@ -406,6 +407,8 @@ export const ROUTES: Route[] = [
   workerRoute('DELETE', '/api/cache', handleCacheDelete),
   // The saved limit for the NEXT engine start: async fs on the transport thread, no database or scan involved, and
   // deliberately not part of the engine-reported quota on `/api/cache`.
+  mainRoute('GET', '/api/engine/standby', handleStandbyGet),
+  mainRoute('PUT', '/api/engine/standby', handleStandbyPut),
   mainRoute('GET', '/api/cache/disk-limit', handleCacheDiskLimitGet),
   mainRoute('PUT', '/api/cache/disk-limit', handleCacheDiskLimitPut),
   workerRoute('GET', '/api/cache/prefix', handlePrefixCacheGet),

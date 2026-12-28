@@ -507,6 +507,50 @@ describe('createInferenceHost — lazy load on the first request', () => {
     expect(host.health().weights).toMatchObject({ released: false, restores: 1 });
   });
 
+  it('Standby loads its model on wake, and the switch works while the host runs', async () => {
+    const { loads, start: startHost } = countingHost();
+    const keepAlive: number[] = [];
+    const lines: string[] = [];
+    const host = await startHost({
+      standby: true,
+      standbyModel: async (models) => models.find((model) => model.name === 'alpha')?.name ?? null,
+      setResidencyKeepAlive: (seconds) => void keepAlive.push(seconds),
+      loadModel: async (path: string) => {
+        loads.push(path);
+        return { dispose: async () => {} } as unknown as LoadableModel;
+      },
+      log: (line) => lines.push(line),
+    });
+    const send = (path: string, body?: unknown): Promise<Response> =>
+      fetch(`${host.url}${path}`, {
+        method: 'POST',
+        ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+      });
+    const settled = async (count: number): Promise<void> => {
+      await vi.waitFor(() => {
+        expect(loads).toHaveLength(count);
+        expect(host.health().status).toBe('ok');
+      });
+    };
+    expect([loads, host.health().weights?.idleReleaseSeconds]).toEqual([[], null]);
+    host.wake(true);
+    await settled(1);
+    expect(host.server.registry.get('alpha')).toBeDefined();
+
+    // Unload wins over Standby until somebody asks for a model again, or turns it on again.
+    expect((await send('/v1/models/unload')).status).toBe(200);
+    expect(host.server.registry.list()).toHaveLength(0);
+    expect((await send('/v1/memory/standby', { on: 'yes' })).status).toBe(400);
+    expect(await (await send('/v1/memory/standby', { on: false })).json()).toEqual({ on: false });
+    expect(host.health().weights?.idleReleaseSeconds).toBe(600);
+    expect(loads).toHaveLength(1);
+    expect(await (await send('/v1/memory/standby', { on: true })).json()).toEqual({ on: true });
+    await settled(2);
+    expect(host.server.registry.get('alpha')).toBeDefined();
+    expect(keepAlive).toEqual([600, Infinity, 600, Infinity]);
+    expect(lines.filter((line) => line.includes('Standby'))).toEqual([]);
+  });
+
   // The control: the Anthropic path already behaved. If this ever regresses the
   // comparison above stops meaning anything.
   it('still resolves for POST /v1/messages', async () => {

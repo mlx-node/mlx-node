@@ -19,9 +19,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { AGENT_HOST_THINKING } from '@mlx-node/server/host/agent-thinking';
-import { afterEach, describe, expect, it } from 'vite-plus/test';
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
-import { writeCacheDiskSetting } from '../../server/src/host/inference-settings.js';
+import { writeCacheDiskSetting, writeStandbySetting } from '../../server/src/host/inference-settings.js';
 import { ModelsDirUnavailableError } from '../../server/src/host/paths.js';
 import { STARTUP_FAILURE_PREFIX } from '../src/inference/exit-codes.js';
 import {
@@ -95,6 +95,7 @@ async function realHost(overrides: Partial<SidecarHost> = {}): Promise<SidecarHo
       },
     ],
     logDir: null,
+    wake: () => {},
     close: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
@@ -327,6 +328,26 @@ describe('requests', () => {
     expect(replies.every((r) => r.ok === true)).toBe(true);
     expect((replies[0].value as { url: string }).url).toBe(host.url);
     expect(replies[1].value).toEqual([{ name: 'a-model', path: '/models/a-model', modelType: 'qwen3' }]);
+  });
+
+  it('wakes the host when the supervisor says that the engine is ready', async () => {
+    const wakes: boolean[] = [];
+    const home = mkdtempSync(join(tmpdir(), 'mlx-standby-'));
+    tempDirs.push(home);
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    await writeStandbySetting(join(home, '.mlx-node', 'desktop', 'inference-settings.json'), true);
+    const host = await realHost({ wake: (on) => void wakes.push(on) });
+    const h = harness(async () => host);
+    await runSidecar(h.deps);
+    expect(wakes).toEqual([]);
+
+    h.deliver({ kind: 'mlx:request', id: 9, payload: { op: 'wake' } });
+    await tick();
+
+    vi.unstubAllEnvs();
+    expect(wakes).toEqual([true]);
+    expect(h.sent.at(-1)).toMatchObject({ kind: 'mlx:response', id: 9, ok: true });
   });
 
   it('reports a failure rather than dropping a request it cannot answer', async () => {

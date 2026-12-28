@@ -445,6 +445,20 @@ new generation starts, then while the state is `starting`. With answers running 
 models' `inFlight`), Stop first asks "Stop the engine?" ("{n} answers are running. They stop now, and the model leaves
 memory.").
 
+The head of "Loaded models" has the **Standby** switch (`pages/engine/standby-switch.tsx`), for the app's own engine
+only. Off (default): the engine frees the chat model after 10 minutes without a request, and the next request waits for
+the load. On: the model stays in memory, so a short request, for example a translation in Legato, starts at once.
+`PUT /api/engine/standby` saves it in `~/.mlx-node/desktop/inference-settings.json`, which each engine start reads, and
+tells a running engine with `POST /v1/memory/standby`. The rules are in `packages/server/src/host/standby.ts`:
+
+| When                                        | With Standby on                                                                          |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| The switch goes on, or the app starts       | The model of the last message loads. MAIN asks for it (`wake`) when the engine is ready  |
+| The engine crashed twice in a row           | MAIN does not ask. The next request loads the model, and then it stays                   |
+| A picture model took the place of the model | After 10 minutes without a request the picture model goes, and the chat model comes back |
+| Somebody unloads the model                  | It stays out until the next request                                                      |
+| Another model is used                       | That one stays                                                                           |
+
 The app starts its engine at launch (`autoStartInference` in `settings.json`, on by default; not while it uses another
 device's engine), with or without a model. With an empty models folder the engine runs, its `/v1/models` is an empty
 list, and a model request answers 404 "No models on this device yet. Download one first."; Chat then says "No models
@@ -2988,7 +3002,7 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   thread's end line says the same. Unload calls `POST /api/chat/engine/unload`, which calls the engine's
   `POST /v1/models/unload`. It is off while an answer runs in Chat or Work or the engine loads a model (409
   `engine-busy`, also when the engine itself answers 409). After it, no place says the model is in memory, and the
-  next message loads it again. The Engine page has no Unload.
+  next message loads it again. The Engine page has the same Unload, and beside it the Standby switch.
 - A model the running agent does not know: the agent reads `/v1/models` once, at its start, and no ACP call reads it
   again, so a model that came later (a download here, or on the device whose engine is used) is missing from its list.
   The picker offers it at once. A pick, also in an open conversation, only stores it (`AgentHost.offers`, `setModel`);

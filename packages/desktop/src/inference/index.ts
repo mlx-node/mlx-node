@@ -30,6 +30,8 @@ import {
   runSidecar,
   sidecarCacheDiskSetting,
   sidecarHostOptions,
+  sidecarStandbyModel,
+  sidecarStandbySetting,
 } from './sidecar.js';
 
 /** stdout/stderr are async pipes under both transports; an exit right after a write truncates it. */
@@ -55,12 +57,12 @@ const channel = (() => {
 // carries. Calling `sidecarHostOptions()` twice would mint two.
 const cacheDisk = sidecarCacheDiskSetting();
 if (cacheDisk.problem !== null) logError(`[mlx] ${cacheDisk.problem}; using auto`);
-const hostOptions = sidecarHostOptions(process.env, cacheDisk.cacheDisk);
+const hostOptions = sidecarHostOptions(process.env, cacheDisk.cacheDisk, sidecarStandbySetting());
 
 void runSidecar({
   channel,
   createHost: (onModelsChanged) => {
-    const options = { ...hostOptions, onModelsChanged };
+    const options = { ...hostOptions, onModelsChanged, standbyModel: sidecarStandbyModel };
     return createInferenceHost(options);
   },
   authToken: hostOptions.authToken,

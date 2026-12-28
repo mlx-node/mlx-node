@@ -71,7 +71,7 @@ describe('the shared settings file', () => {
   it('writes versioned JSON atomically with private permissions and reads it back', async () => {
     const path = settingsFile();
     expect(await writeCacheDiskSetting(path, '100G')).toBe('100G');
-    expect(readFileSync(path, 'utf8')).toBe('{"version":1,"cacheDisk":"100G"}\n');
+    expect(readFileSync(path, 'utf8')).toBe('{"version":1,"cacheDisk":"100G","standby":false}\n');
     expect(readdirSync(dirname(path))).toEqual(['inference-settings.json']);
     if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(0o600);
     expect(readCacheDiskSettingSync(path)).toEqual({ cacheDisk: '100G', problem: null });
@@ -122,7 +122,7 @@ describe('the shared settings file', () => {
 
     expect(await writeCacheDiskSetting(path, '0')).toBe('0');
     await expect(writeCacheDiskSetting(path, 'lots')).rejects.toThrow(CacheDiskSettingError);
-    expect(readFileSync(path, 'utf8')).toBe('{"version":1,"cacheDisk":"0"}\n');
+    expect(readFileSync(path, 'utf8')).toBe('{"version":1,"cacheDisk":"0","standby":false}\n');
     expect(readdirSync(dirname(path))).toEqual(['inference-settings.json']);
   });
 });

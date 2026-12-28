@@ -5,7 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ResponseStore } from '@mlx-node/core';
 
 import type { AudioService } from './audio-service.js';
-import { handleMemoryRelease, type MemoryReleaseAnswer } from './endpoints/memory-release.js';
+import { handleMemoryRelease, handleStandby, type MemoryReleaseAnswer } from './endpoints/memory-release.js';
 import { handleCountMessageTokens } from './endpoints/messages-count-tokens.js';
 import { handleCreateMessage } from './endpoints/messages.js';
 import {
@@ -213,6 +213,8 @@ export interface RouteExtras {
   turnJournal?: TurnJournal;
   /** `POST /v1/memory/release`; omitted ⇒ the route is not served. */
   releaseMemory?: () => Promise<MemoryReleaseAnswer>;
+  /** Backs `POST /v1/memory/standby`; the route answers 404 without it. */
+  setStandby?: (on: boolean) => void;
   /** Backs `POST /v1/models/unload`; the route answers 404 without it. */
   unloadModels?: () => Promise<string[]>;
   /** Backs `POST /v1/models/refresh`; the route answers 404 without it. */
@@ -350,6 +352,15 @@ export async function routeRequest(
       return;
     }
     await handleMemoryRelease(req, res, extras.releaseMemory);
+    return;
+  }
+
+  if (path === '/v1/memory/standby' && extras?.setStandby) {
+    if (req.method !== 'POST') {
+      sendMethodNotAllowed(res, 'POST');
+      return;
+    }
+    await handleStandby(req, res, extras.setStandby);
     return;
   }
 

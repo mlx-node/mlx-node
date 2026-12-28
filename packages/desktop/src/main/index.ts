@@ -817,6 +817,13 @@ async function bootstrap(): Promise<void> {
       stateWriter.write(projectSupervisorState(event.snapshot, process.pid, Date.now()));
       return;
     }
+    if (event.type === 'ready') {
+      // Standby loads its model now. One crash in a row can have any cause; after two the load itself may be it.
+      if (supervisor !== null && supervisor.snapshot().streak <= 1) {
+        supervisor.request({ op: 'wake' }).catch((error: unknown) => console.error('[mlx] standby:', error));
+      }
+      return;
+    }
     if (event.type === 'crashed') {
       // For a class-(c) failure — a C++ throw unwinding across an `extern "C"`
       // shim, which makes Rust `abort()` — the stderr line is the only

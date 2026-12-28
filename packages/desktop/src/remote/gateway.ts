@@ -630,9 +630,9 @@ function declaresBody(headers: IncomingHttpHeaders): boolean {
 /** What the key of an app may ask the engine. It also exposes calls that unload the models of everybody. */
 const APP_ENGINE_CALLS: ReadonlySet<string> = new Set(['GET /v1/models', 'GET /v1/health', 'POST /v1/messages']);
 
-/** `/v1/models/refresh` is for this host's own app. */
+/** These two are for this host's own app. */
 function isInferenceProxyPath(pathname: string): boolean {
-  if (pathname === '/v1/models/refresh') return false;
+  if (pathname === '/v1/models/refresh' || pathname === '/v1/memory/standby') return false;
   return pathname === '/health' || pathname === '/v1/health' || pathname === '/v1' || pathname.startsWith('/v1/');
 }
 

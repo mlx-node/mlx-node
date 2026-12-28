@@ -125,6 +125,28 @@ describe('weight residency idle release', () => {
     expect(state.lines).toEqual(['Weights released on request; the next request restores them']);
   });
 
+  it('kept weights stay, and the clock calls its owner in the place of the release', async () => {
+    const { state, weights } = harness();
+    let idle = 0;
+    weights.keep(() => void (idle += 1));
+    expect(weights.snapshot().idleReleaseSeconds).toBeNull();
+    await vi.advanceTimersByTimeAsync(LIMIT_MS);
+    weights.beginRequest();
+    await vi.advanceTimersByTimeAsync(LIMIT_MS);
+    expect([idle, state.releases]).toEqual([1, 0]);
+    weights.endRequest();
+    await vi.advanceTimersByTimeAsync(LIMIT_MS);
+    expect([idle, state.releases]).toEqual([2, 0]);
+
+    // The whole limit starts when the keep ends.
+    weights.keep(null);
+    expect(weights.snapshot().idleReleaseSeconds).toBe(LIMIT_MS / 1000);
+    await vi.advanceTimersByTimeAsync(LIMIT_MS - 1);
+    expect(state.releases).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(state.releases).toBe(1);
+  });
+
   it('refuses while a request is in service or other work holds the model', async () => {
     const { state, weights } = harness();
     weights.beginRequest();
