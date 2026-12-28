@@ -34,14 +34,20 @@ public struct AnswerSource: Sendable, Hashable {
   public var provider: Provider
   /// The name of the model, when it is known.
   public var model: String?
+  /// The build of an open model, such as "UD-Q6_K".
+  public var build: String?
   /// The computer of ``Provider/portato``. Nil for this Mac and for a company.
   public var computer: String?
   /// Portato on this Mac uses the engine of ``computer``.
   public var isByWayOfThisMac: Bool
 
-  public init(provider: Provider, model: String? = nil, computer: String? = nil, isByWayOfThisMac: Bool = false) {
+  public init(
+    provider: Provider, model: String? = nil, build: String? = nil, computer: String? = nil,
+    isByWayOfThisMac: Bool = false
+  ) {
     self.provider = provider
     self.model = model
+    self.build = build
     self.computer = computer
     self.isByWayOfThisMac = isByWayOfThisMac
   }

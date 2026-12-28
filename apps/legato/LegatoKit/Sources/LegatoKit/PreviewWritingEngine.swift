@@ -67,7 +67,7 @@
       let model = Self.models(of: provider).first {
         if let id = pick?.model { $0.id == id } else { isCheck ? $0.isDefaultForChecks : $0.isDefaultForRewrites }
       }
-      return AnswerSource(provider: provider, model: model?.name ?? pick?.model)
+      return AnswerSource(provider: provider, model: model?.name ?? pick?.model, build: model?.build)
     }
 
     public func run(_ action: WritingAction, on text: String, not earlier: [String], with options: RunOptions)
@@ -214,9 +214,9 @@
       case .portato:
         return [
           ModelInfo(
-            id: "Qwen4-35B-A3B-UD-Q4_K_XL", name: "Qwen4-35B-A3B", detail: "Loaded now", isDefaultForChecks: true,
-            isDefaultForRewrites: true),
-          ModelInfo(id: "Muse-Glimmer-1.5-30B-UD-Q4_K_XL", name: "Muse-Glimmer-1.5-30B"),
+            id: "Qwen4-35B-A3B-UD-Q4_K_XL", name: "Qwen 4 35B-A3B", build: "UD-Q4_K_XL", detail: "Loaded now",
+            isDefaultForChecks: true, isDefaultForRewrites: true),
+          ModelInfo(id: "Muse-Glimmer-1.5-30B-UD-Q4_K_XL", name: "Muse Glimmer 1.5 30B", build: "UD-Q4_K_XL"),
         ]
       case .claude:
         return [

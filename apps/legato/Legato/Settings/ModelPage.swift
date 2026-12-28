@@ -79,7 +79,12 @@ private struct SourceRow: View {
       return (provider == .portato ? "No computer paired yet" : "Needs a key", isPicked ? .warning : .neutral)
     }
     if !app.isAllowed(provider) { return ("Waits for your OK", .warning) }
-    return (provider == .portato ? app.host?.name ?? "" : "Key saved", .neutral)
+    return (provider == .portato ? app.ownModel?.model ?? "" : "Key saved", .neutral)
+  }
+  /// The build of the model, and the computer.
+  private var place: String? {
+    guard provider == .portato, canUse, let host = app.host else { return nil }
+    return app.ownModel?.build.map { "\($0) on \(host.name)" } ?? "On \(host.name)"
   }
 
   var body: some View {
@@ -118,9 +123,11 @@ private struct SourceRow: View {
       VStack(alignment: .leading, spacing: 2) {
         Text(provider.name).font(.ui(.body, .medium))
         if !state.text.isEmpty { Text(state.text).font(.ui(.footnote)).foregroundStyle(state.tone.color) }
+        if let place { Text(place).font(.ui(.footnote)).foregroundStyle(Theme.secondary) }
       }
       .multilineTextAlignment(.leading)
     }
+    .padding(.vertical, 10)
     .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
     .padding(.leading, 16)
     .contentShape(.rect)
@@ -178,7 +185,7 @@ struct ModelChoiceRows: View {
       ModelPickPage(
         title: title, provider: provider, models: models, isForChecks: isForChecks, path: path, setsBoth: setsBoth)
     } label: {
-      LinkRow(title: title, value: name(picked, isForChecks: isForChecks))
+      LinkRow(title: title, value: name(picked, isForChecks: isForChecks), detail: detail(picked))
     }
     .buttonStyle(.row)
     .disabled(models.isEmpty)
@@ -186,9 +193,19 @@ struct ModelChoiceRows: View {
 
   private func name(_ id: String?, isForChecks: Bool) -> String {
     if let id { return models.first { $0.id == id }?.name ?? id }
-    if provider == .portato { return "The one that runs there" }
+    if provider == .portato { return running?.name ?? "The one that runs there" }
     let standard = models.first { isForChecks ? $0.isDefaultForChecks : $0.isDefaultForRewrites }
     return standard?.name ?? (isLoading ? "Loading" : "Default")
+  }
+
+  /// The model that answers when the person picked none.
+  private var running: ModelInfo? { models.first(where: \.isDefaultForChecks) }
+
+  private func detail(_ id: String?) -> String? {
+    guard provider == .portato else { return nil }
+    if let id { return models.first { $0.id == id }?.build }
+    return running.map { [$0.build, "the one that runs there"].compactMap(\.self).joined(separator: ", ") }
+      .map { $0.prefix(1).uppercased() + $0.dropFirst() }
   }
 
   private func load() async {
@@ -214,13 +231,21 @@ private struct ModelPickPage: View {
   @Environment(\.dismiss) private var dismiss
 
   private var picked: String? { app.settings.choice(for: provider)[keyPath: path] }
+  private func detail(_ model: ModelInfo) -> String {
+    guard let build = model.build else { return model.detail }
+    return model.detail.isEmpty ? build : "\(build), \(model.detail.lowercased())"
+  }
+  private var runningDetail: String {
+    let name = models.first(where: \.isDefaultForChecks)?.name
+    return (name.map { "\($0) now. " } ?? "") + "Legato never changes the model of your computer."
+  }
 
   var body: some View {
     GroupPage(title: title) {
       RowGroup {
         if provider == .portato {
           ChoiceRow(
-            title: "The one that runs there", detail: "Legato never changes the model of your computer.",
+            title: "The one that runs there", detail: runningDetail,
             tag: "Recommended", isPicked: picked == nil, presses: true
           ) { pick(nil) }
           RowLine()
@@ -229,7 +254,7 @@ private struct ModelPickPage: View {
           let isDefault = provider != .portato && (isForChecks ? model.isDefaultForChecks : model.isDefaultForRewrites)
           if model.id != models.first?.id { RowLine() }
           ChoiceRow(
-            title: model.name, detail: model.detail, tag: isDefault ? "Default" : nil,
+            title: model.name, detail: detail(model), tag: isDefault ? "Default" : nil,
             isPicked: picked == model.id || (picked == nil && isDefault), presses: true
           ) { pick(isDefault ? nil : model.id) }
         }

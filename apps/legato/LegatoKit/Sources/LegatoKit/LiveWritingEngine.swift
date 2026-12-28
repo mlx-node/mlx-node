@@ -12,10 +12,15 @@ public final class LiveWritingEngine: WritingEngine {
   /// Portato on this Mac. Nil on an iPhone.
   public let localPortato: LocalPortato?
 
-  /// The names that the lists of the companies gave, by the id of a model.
-  private var modelNames: [String: String] = [:]
+  private struct ModelName: Equatable {
+    var name: String
+    var build: String?
+  }
+
+  /// The names that the lists of the companies and the computers gave, by the id of a model.
+  private var modelNames: [String: ModelName] = [:]
   /// The model that answers on each computer, by its id.
-  private var answering: [String: String] = [:]
+  private var answering: [String: ModelName] = [:]
   @ObservationIgnored private let checker: Checker
   @ObservationIgnored private let web: @Sendable (_ address: String) -> any ModelTransport
   @ObservationIgnored private var transports: [String: any ModelTransport] = [:]
@@ -97,19 +102,23 @@ public final class LiveWritingEngine: WritingEngine {
     let picked = isCheck ? choice.check : choice.rewrite
     guard provider == .portato else {
       let id = picked ?? provider.defaultModel(for: isCheck ? .check : .rewrite) ?? ""
-      return AnswerSource(provider: provider, model: modelNames[id] ?? provider.modelName(id))
+      return AnswerSource(provider: provider, model: modelNames[id]?.name ?? provider.modelName(id))
     }
-    func name(at computer: String) -> String? { picked.map { modelNames[$0] ?? $0 } ?? answering[computer] }
+    func source(at id: String, _ computer: String? = nil, isByWayOfThisMac: Bool = false) -> AnswerSource {
+      let model = picked.map { modelNames[$0] ?? ModelName(name: $0) } ?? answering[id]
+      return AnswerSource(
+        provider: .portato, model: model?.name, build: model?.build, computer: computer,
+        isByWayOfThisMac: isByWayOfThisMac)
+    }
     #if DEBUG
-      if DebugEngine.isOn { return AnswerSource(provider: .portato, model: name(at: DebugEngine.key)) }
+      if DebugEngine.isOn { return source(at: DebugEngine.key) }
     #endif
     switch place {
     case nil: return nil
-    case .paired(let host): return AnswerSource(provider: .portato, model: name(at: host.id), computer: host.name)
+    case .paired(let host): return source(at: host.id, host.name)
     case .local(let portato):
       let remote = portato.status.remoteName
-      return AnswerSource(
-        provider: .portato, model: name(at: LocalPortato.hostId), computer: remote, isByWayOfThisMac: remote != nil)
+      return source(at: LocalPortato.hostId, remote, isByWayOfThisMac: remote != nil)
     }
   }
 
@@ -204,12 +213,13 @@ public final class LiveWritingEngine: WritingEngine {
   }
 
   private func learn(_ facts: PortatoEngine.Facts, of computer: String) {
-    let name = facts.answering.map(facts.name)
+    let rows = facts.rows.map { (id: $0.id, name: ModelName(name: $0.name, build: $0.build)) }
+    let name = rows.first { $0.id == facts.answering }?.name
     if answering[computer] != name { answering[computer] = name }
-    remember(facts.rows.map { ($0.id, facts.name($0.id)) })
+    remember(rows)
   }
 
-  private func remember(_ names: [(id: String, name: String)]) {
+  private func remember(_ names: [(id: String, name: ModelName)]) {
     let new = names.filter { modelNames[$0.id] != $0.name }
     for (id, name) in new { modelNames[id] = name }
   }
@@ -270,7 +280,7 @@ public final class LiveWritingEngine: WritingEngine {
 
   public func models(of provider: Provider) async throws -> [ModelInfo] {
     let models = try await model(of: provider, settings.settings.choice(for: provider), key: nil).models()
-    remember(models.map { ($0.id, $0.name) })
+    remember(models.map { ($0.id, ModelName(name: $0.name, build: $0.build)) })
     return models
   }
 

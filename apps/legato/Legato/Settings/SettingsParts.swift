@@ -4,24 +4,28 @@ import SwiftUI
 struct LinkRow: View {
   let title: String
   var value: String?
+  var detail: String?
   var tone = Tone.neutral
 
   var body: some View {
     HStack(spacing: 12) {
-      // A value that does not fit beside its title goes under it, and nothing is cut.
-      ViewThatFits(in: .horizontal) {
-        HStack(spacing: 12) {
-          words
-          Spacer(minLength: 0)
-          state
+      VStack(alignment: .leading, spacing: 2) {
+        // A value that does not fit beside its title goes under it, and nothing is cut.
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 12) {
+            words
+            Spacer(minLength: 0)
+            state
+          }
+          .lineLimit(1)
+          VStack(alignment: .leading, spacing: 4) {
+            words
+            state
+          }
         }
-        .lineLimit(1)
-        VStack(alignment: .leading, spacing: 4) {
-          words
-          state
-        }
-        .multilineTextAlignment(.leading)
+        if let detail { Text(detail).font(.ui(.footnote)).foregroundStyle(Theme.secondary) }
       }
+      .multilineTextAlignment(.leading)
       .frame(maxWidth: .infinity, alignment: .leading)
       Image(systemName: "chevron.right").font(.ui(.footnote, .medium)).foregroundStyle(Theme.tertiary)
         .accessibilityHidden(true)

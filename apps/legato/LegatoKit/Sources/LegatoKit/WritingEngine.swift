@@ -4,6 +4,8 @@ import Foundation
 public struct ModelInfo: Sendable, Hashable, Identifiable {
   public var id: String
   public var name: String
+  /// The build of an open model, such as "UD-Q6_K". Two builds of one model have the same ``name``.
+  public var build: String?
   /// One short line, such as "Fast". Empty when nothing is known.
   public var detail: String
   /// The one that ``WritingEngine`` takes when the person picks none.
@@ -11,10 +13,12 @@ public struct ModelInfo: Sendable, Hashable, Identifiable {
   public var isDefaultForRewrites: Bool
 
   public init(
-    id: String, name: String, detail: String = "", isDefaultForChecks: Bool = false, isDefaultForRewrites: Bool = false
+    id: String, name: String, build: String? = nil, detail: String = "", isDefaultForChecks: Bool = false,
+    isDefaultForRewrites: Bool = false
   ) {
     self.id = id
     self.name = name
+    self.build = build
     self.detail = detail
     self.isDefaultForChecks = isDefaultForChecks
     self.isDefaultForRewrites = isDefaultForRewrites

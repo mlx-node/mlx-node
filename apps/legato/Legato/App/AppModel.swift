@@ -117,7 +117,10 @@ final class AppModel {
   // MARK: The model
 
   /// Only for a tap of the person on `provider`, and only when ``isAllowed(_:)`` says yes: the next text goes there.
-  func pick(_ provider: Provider) { settings.provider = provider }
+  func pick(_ provider: Provider) {
+    settings.provider = provider
+    engine.warmUp()
+  }
 
   /// Takes the OK away too. A new key can be there for another account, and it must not make the company the model
   /// without a question.
@@ -141,6 +144,7 @@ final class AppModel {
     guard settings.hostId != host?.id else { return }
     settings.models[Provider.portato.rawValue] = nil
     settings.hostId = host?.id
+    engine.warmUp()
   }
 
   func canUse(_ provider: Provider) -> Bool {
@@ -155,7 +159,7 @@ final class AppModel {
 
   func paired(_ host: SavedHost) {
     use(host)
-    settings.provider = .portato
+    pick(.portato)
     portato?.withdraw()
   }
 
@@ -188,9 +192,18 @@ final class AppModel {
     settings.provider.map { canUse($0) && isAllowed($0) } ?? false
   }
 
+  /// The model of the person's computer, and nil as long as the computer did not name it.
+  var ownModel: AnswerSource? {
+    let picked = settings.choice(for: .portato).rewrite
+    return engine.source(of: EnginePick(provider: .portato, model: picked)).flatMap { $0.model == nil ? nil : $0 }
+  }
+
   var modelLine: String {
     guard let provider = settings.provider else { return "Not picked yet" }
-    if provider == .portato { return host?.name ?? "No computer paired" }
+    if provider == .portato {
+      guard canUse(provider) else { return host == nil ? "No computer paired" : "Not connected" }
+      return ownModel?.model ?? provider.name
+    }
     return canUse(provider) ? provider.name : "\(provider.name), no key"
   }
 }
