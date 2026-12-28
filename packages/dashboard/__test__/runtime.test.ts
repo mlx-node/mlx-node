@@ -761,6 +761,8 @@ describe('dashboard runtime — route ownership', () => {
       'GET /api/runtime/live',
       'POST /api/engine/start',
       'POST /api/engine/stop',
+      'GET /api/engine/standby',
+      'PUT /api/engine/standby',
       'GET /api/cache/disk-limit',
       'PUT /api/cache/disk-limit',
       'POST /api/sessions/:id/export/check',
