@@ -126,6 +126,19 @@ describe('Standby', () => {
     }
   });
 
+  it('a request that loads a model while the start model is looked up wins', async () => {
+    let found = (_name: string): void => {};
+    const { standby, memory, loads, settle } = setup({
+      startModel: () => new Promise((resolve) => (found = resolve)),
+    });
+    standby.wake();
+    memory.model = 'other';
+    standby.loaded('other');
+    found('start');
+    await settle();
+    expect(loads).toEqual([]);
+  });
+
   it('loads after the idle time when a model for images was there first', async () => {
     const { standby, memory, loads, settle } = setup({ on: false });
     memory.displaced = true;

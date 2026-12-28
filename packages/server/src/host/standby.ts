@@ -43,9 +43,9 @@ export function createStandby(deps: StandbyDeps): Standby {
   const load = async (find: () => Promise<string | null>): Promise<void> => {
     if (loading) return;
     loading = true;
+    const used = last;
     try {
       const name = await find();
-      const used = last;
       if (name !== null) await deps.load(name, () => on && !isParked && last === used && deps.resident() !== name);
     } catch (error) {
       log(`Standby could not load the model: ${error instanceof Error ? error.message : String(error)}`);
