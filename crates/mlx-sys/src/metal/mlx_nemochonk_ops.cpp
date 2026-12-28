@@ -72,6 +72,7 @@ enum class NcKernel : uint8_t {
   DsaPagedMqaSplitkI8,
   DsaPagedMqaReduce,
   DsaPagedMqaPrefillDenseNaxBf16,
+  DsaPagedMqaPrefillDenseNaxBf16Direct,
   DsaPagedMqaPrefillDenseNaxI8,
   DsaPagedMqaPrefillSparseNaxBf16,
   DsaPagedMqaPrefillSparseNaxI8,
@@ -188,6 +189,8 @@ const char* nc_kernel_symbol(NcKernel k) {
       return "nemochonk_dsa_paged_mqa_reduce";
     case NcKernel::DsaPagedMqaPrefillDenseNaxBf16:
       return "nemochonk_dsa_paged_mqa_prefill_dense_nax_bf16";
+    case NcKernel::DsaPagedMqaPrefillDenseNaxBf16Direct:
+      return "nemochonk_dsa_paged_mqa_prefill_dense_nax_bf16_direct";
     case NcKernel::DsaPagedMqaPrefillDenseNaxI8:
       return "nemochonk_dsa_paged_mqa_prefill_dense_nax_i8";
     case NcKernel::DsaPagedMqaPrefillSparseNaxBf16:
@@ -2635,12 +2638,24 @@ class NemochonkDsaPagedMqa final : public mlx::core::fast::Custom {
         (use_sparse_ ? (Q >= 32u) : (Q >= 48u && Q >= num_seqs * 16u)) &&
         mlx::core::metal_helpers::supports_apple10_cached(d);
     if (use_nax_prefill) {
+      // When every 32-token tile fits inside one contiguous physical page
+      // (`block_size % 32 == 0` for paged pools or `max_blocks == 1` for flat
+      // single-page views), BF16 dense prefill reads K/V directly from device
+      // memory (13.1 KiB TG -> 2 TGs/core, 3 barriers/tile vs 29.7 KiB / 5).
+      const bool use_direct_bf16_kv =
+          !use_sparse_ && !is_int8_ &&
+          ((block_size % 32u) == 0u || max_blocks == 1u);
       const NcKernel nax_k = use_sparse_
           ? (is_int8_ ? NcKernel::DsaPagedMqaPrefillSparseNaxI8
                       : NcKernel::DsaPagedMqaPrefillSparseNaxBf16)
           : (is_int8_ ? NcKernel::DsaPagedMqaPrefillDenseNaxI8
-                      : NcKernel::DsaPagedMqaPrefillDenseNaxBf16);
+                      : (use_direct_bf16_kv
+                             ? NcKernel::DsaPagedMqaPrefillDenseNaxBf16Direct
+                             : NcKernel::DsaPagedMqaPrefillDenseNaxBf16));
       auto* pipe_nax = try_get_nc_pipe(d, nax_k);
+      if (!pipe_nax && use_direct_bf16_kv) {
+        pipe_nax = try_get_nc_pipe(d, NcKernel::DsaPagedMqaPrefillDenseNaxBf16);
+      }
       if (pipe_nax) {
         const NemochonkDsaMqaParams params{
             Q, H_q, head_groups, 256u, block_size, num_pages, max_blocks, num_seqs,

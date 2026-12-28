@@ -30,6 +30,13 @@ R"(
     constexpr int N_READS = 4;
     constexpr int SIMD_SIZE = 32;
     constexpr int HALF = ROT / 2;
+    constexpr bool kSingleSg = (D <= SIMD_SIZE * N_READS);
+    constexpr bool kShuffleRope =
+        (ROT <= SIMD_SIZE * N_READS) && ((HALF % N_READS) == 0);
+    constexpr bool kZeroBarrierShuffle =
+        !TRADITIONAL && kShuffleRope && (kSingleSg || !APPLY_NORM);
+    constexpr bool kNeedNormTg = APPLY_NORM && !kSingleSg;
+    constexpr bool kNeedRopeTg = !TRADITIONAL && !kZeroBarrierShuffle;
     const uint row = thread_position_in_grid.y;
     const uint lid = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
@@ -57,10 +64,10 @@ R"(
     x += base_d;
 
     threadgroup float local_inv_mean[1];
-    threadgroup float local_sums[SIMD_SIZE];
-    threadgroup T normed[D];
+    threadgroup float local_sums[kNeedNormTg ? SIMD_SIZE : 1];
+    threadgroup T normed[kNeedRopeTg ? D : 1];
 
-    if (TRADITIONAL) {
+    if (TRADITIONAL || kZeroBarrierShuffle) {
       T vals[N_READS];
       if (APPLY_NORM) {
         // rms_single_row, full-chunk branch (D % N_READS == 0).
@@ -73,23 +80,28 @@ R"(
           }
         }
         acc = simd_sum(acc);
-        if (sgid == 0) {
-          local_sums[lane] = 0;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0) {
-          local_sums[sgid] = acc;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sgid == 0) {
-          acc = simd_sum(local_sums[lane]);
-          if (lane == 0) {
-            local_inv_mean[0] = metal::precise::rsqrt(acc / uint(D) + eps);
+        float inv_mean;
+        if constexpr (kSingleSg) {
+          inv_mean = metal::precise::rsqrt(acc / uint(D) + eps);
+        } else {
+          if (sgid == 0) {
+            local_sums[lane] = 0;
           }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (lane == 0) {
+            local_sums[sgid] = acc;
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (sgid == 0) {
+            acc = simd_sum(local_sums[lane]);
+            if (lane == 0) {
+              local_inv_mean[0] = metal::precise::rsqrt(acc / uint(D) + eps);
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          inv_mean = local_inv_mean[0];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (active) {
-          const float inv_mean = local_inv_mean[0];
           for (int i = 0; i < N_READS; i++) {
             const uint d = base_d + i;
             vals[i] = w[d] * static_cast<T>(thread_x[i] * inv_mean);
@@ -101,27 +113,61 @@ R"(
         }
       }
 
-      // rope_impl, forward, traditional: adjacent pairs (2*p, 2*p + 1), p < HALF.
-      // Because base_d = lid * 4 is even and ROT is even, both elements of each
-      // pair live in this thread's `vals` registers (zero extra barriers).
-      if (active) {
+      if constexpr (TRADITIONAL) {
+        // rope_impl, forward, traditional: adjacent pairs (2*p, 2*p + 1), p < HALF.
+        // Because base_d = lid * 4 is even and ROT is even, both elements of each
+        // pair live in this thread's `vals` registers (zero extra barriers).
+        if (active) {
+          const float L = scale * static_cast<float>(uint(t) + offsets[b]);
+          for (int i = 0; i < N_READS; i += 2) {
+            const uint d0 = base_d + i;
+            if (d0 < uint(ROT)) {
+              const uint p = d0 >> 1;
+              const float dd = static_cast<float>(p) / static_cast<float>(HALF);
+              const float inv_freq = metal::exp2(-dd * base);
+              const float theta = L * inv_freq;
+              const float costheta = metal::fast::cos(theta);
+              const float sintheta = metal::fast::sin(theta);
+              const float x1 = static_cast<float>(vals[i]);
+              const float x2 = static_cast<float>(vals[i + 1]);
+              out[d0] = static_cast<T>(x1 * costheta - x2 * sintheta);
+              out[d0 + 1] = static_cast<T>(x1 * sintheta + x2 * costheta);
+            } else {
+              out[d0] = vals[i];
+              out[d0 + 1] = vals[i + 1];
+            }
+          }
+        }
+      } else {
+        // Zero-TG, zero-barrier non-traditional RoPE via intra-SG simd_shuffle:
+        // when ROT <= 128 and HALF % 4 == 0, every pair (p, p + HALF) lives in
+        // the same simdgroup at `lane` and `lane +/- (HALF / 4)`.
+        constexpr uint kHalfLanes = uint(HALF / N_READS);
+        const ushort partner_lane = ushort(
+            lane < kHalfLanes ? (lane + kHalfLanes) : (lane - kHalfLanes));
         const float L = scale * static_cast<float>(uint(t) + offsets[b]);
-        for (int i = 0; i < N_READS; i += 2) {
-          const uint d0 = base_d + i;
-          if (d0 < uint(ROT)) {
-            const uint p = d0 >> 1;
-            const float dd = static_cast<float>(p) / static_cast<float>(HALF);
-            const float inv_freq = metal::exp2(-dd * base);
-            const float theta = L * inv_freq;
-            const float costheta = metal::fast::cos(theta);
-            const float sintheta = metal::fast::sin(theta);
-            const float x1 = static_cast<float>(vals[i]);
-            const float x2 = static_cast<float>(vals[i + 1]);
-            out[d0] = static_cast<T>(x1 * costheta - x2 * sintheta);
-            out[d0 + 1] = static_cast<T>(x1 * sintheta + x2 * costheta);
-          } else {
-            out[d0] = vals[i];
-            out[d0 + 1] = vals[i + 1];
+        for (int i = 0; i < N_READS; i++) {
+          const float self_f = active ? static_cast<float>(vals[i]) : 0.0f;
+          const float partner_f = simd_shuffle(self_f, partner_lane);
+          if (active) {
+            const uint d = base_d + i;
+            T v = vals[i];
+            if (d < uint(ROT)) {
+              const uint p = d < uint(HALF) ? d : d - uint(HALF);
+              const float dd = static_cast<float>(p) / static_cast<float>(HALF);
+              const float inv_freq = metal::exp2(-dd * base);
+              const float theta = L * inv_freq;
+              const float costheta = metal::fast::cos(theta);
+              const float sintheta = metal::fast::sin(theta);
+              float r;
+              if (d < uint(HALF)) {
+                r = self_f * costheta - partner_f * sintheta;
+              } else {
+                r = partner_f * sintheta + self_f * costheta;
+              }
+              v = static_cast<T>(r);
+            }
+            out[d] = v;
           }
         }
       }
@@ -137,25 +183,31 @@ R"(
           }
         }
         acc = simd_sum(acc);
-        if (sgid == 0) {
-          local_sums[lane] = 0;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0) {
-          local_sums[sgid] = acc;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sgid == 0) {
-          acc = simd_sum(local_sums[lane]);
-          if (lane == 0) {
-            local_inv_mean[0] = metal::precise::rsqrt(acc / uint(D) + eps);
+        float inv_mean;
+        if constexpr (kSingleSg) {
+          inv_mean = metal::precise::rsqrt(acc / uint(D) + eps);
+        } else {
+          if (sgid == 0) {
+            local_sums[lane] = 0;
           }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (lane == 0) {
+            local_sums[sgid] = acc;
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (sgid == 0) {
+            acc = simd_sum(local_sums[lane]);
+            if (lane == 0) {
+              local_inv_mean[0] = metal::precise::rsqrt(acc / uint(D) + eps);
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          inv_mean = local_inv_mean[0];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (active) {
           for (int i = 0; i < N_READS; i++) {
             const uint d = base_d + i;
-            normed[d] = w[d] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
+            normed[d] = w[d] * static_cast<T>(thread_x[i] * inv_mean);
           }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

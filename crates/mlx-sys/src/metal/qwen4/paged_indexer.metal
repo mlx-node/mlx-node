@@ -40,20 +40,12 @@ constant constexpr uint kIdxDim = 128u;
 constant constexpr uint kIdxScoreRows = 8u;
 constant constexpr uint kIdxScoreBlocks = 32u;
 constant constexpr uint kIdxScoreThreads = 256u;
-constant constexpr uint kIdxChunks = (kIdxDim * sizeof(bfloat)) / sizeof(uint4); // 16 uint4s per 128 bf16
 
 struct IndexerScoreTile {
-  union {
-    alignas(16) bfloat q[kIdxScoreRows * kIdxHeads * kIdxDim];                 // 8 KB
-    alignas(16) float products_q[kIdxScoreRows * kIdxHeads * kIdxScoreBlocks]; // 4 KB
-    alignas(16) ulong k_row_off[kIdxScoreBlocks];                              // 256 B
-  };
-  union {
-    alignas(16) bfloat k[kIdxScoreBlocks * kIdxDim];                           // 8 KB
-    alignas(16) float products_k[kIdxScoreRows * kIdxHeads * kIdxScoreBlocks]; // 4 KB
-  };
+  alignas(16) bfloat k[kIdxScoreBlocks * kIdxDim];                         // 8 KB
+  alignas(16) float products[kIdxScoreRows * kIdxHeads * kIdxScoreBlocks]; // 4 KB
 };
-static_assert(sizeof(IndexerScoreTile) == 16384, "IndexerScoreTile 16KB ABI");
+static_assert(sizeof(IndexerScoreTile) == 12288, "IndexerScoreTile 12KB ABI");
 
 inline bool load_paged_index_key_ptr(
     uint blk,
@@ -197,56 +189,49 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
   }
 
   if (same_lane && n_rows >= 4u) {
-    if (n_rows <= kIdxScoreRows) {
-      // Persistent q-resident path: one 8-row Q load per threadgroup, then a
-      // walk over the contiguous 32-block K tiles assigned to this TG. The
-      // consumed K buffer is reused for the MPP products, and the next tile's
-      // K is prefetched into registers before the current matmul.
-      const device uint4* q_src = reinterpret_cast<const device uint4*>(
-          iq_rot + ulong(row0) * ulong(kIdxHeads * kIdxDim));
-      for (uint chunk = tid; chunk < kIdxScoreRows * kIdxHeads * kIdxChunks;
-           chunk += kIdxScoreThreads) {
-        const uint r = chunk / (kIdxHeads * kIdxChunks);
-        reinterpret_cast<threadgroup uint4*>(tile.q)[chunk] =
-            (r < n_rows) ? q_src[chunk] : uint4(0u);
+    constexpr ushort M = kIdxScoreRows * kIdxHeads;
+    constexpr ushort N = kIdxScoreBlocks;
+    constexpr ushort D = kIdxDim;
+    auto kt = tensor(tile.k, dextents<int, 2>{D, N}, array<int, 2>{1, D});
+    auto pt = tensor(tile.products, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+    auto k0 = kt.template slice<D, N>(0, 0);
+    constexpr auto desc = matmul2d_descriptor(
+        M, N, D, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<kIdxScoreThreads / 32u>> product;
+
+    // Each thread owns chunks `tid` and `tid + 256`: blocks `tid >> 4` and
+    // `16 + (tid >> 4)`, both at chunk column `tid & 15`.
+    const uint b_lo = tid >> 4u;
+    const uint b_hi = b_lo + 16u;
+    const uint chunk_col = tid & 15u;
+    auto fetch_k_chunk = [&](uint block0, uint b) -> uint4 {
+      const uint blk = block0 + b;
+      if (lane0 < 0 || blk >= max_nb) {
+        return uint4(0u);
       }
+      const ulong row_off =
+          index_block_row_off(blk, max_nb, lane0, block_tables, p);
+      if (row_off == ~0ul) {
+        return uint4(0u);
+      }
+      return reinterpret_cast<const device uint4*>(plane + row_off)[chunk_col];
+    };
 
-      constexpr ushort M = kIdxScoreRows * kIdxHeads;
-      constexpr ushort N = kIdxScoreBlocks;
-      constexpr ushort D = kIdxDim;
-      auto qt = tensor(tile.q, dextents<int, 2>{D, M}, array<int, 2>{1, D});
-      auto kt = tensor(tile.k, dextents<int, 2>{D, N}, array<int, 2>{1, D});
-      auto pt = tensor(tile.products_k, dextents<int, 2>{N, M}, array<int, 2>{1, N});
-      auto q0 = qt.template slice<D, M>(0, 0);
-      auto k0 = kt.template slice<D, N>(0, 0);
-      constexpr auto desc = matmul2d_descriptor(
-          M, N, D, false, true, false, matmul2d_descriptor::mode::multiply);
-      matmul2d<desc, execution_simdgroups<kIdxScoreThreads / 32u>> product;
+    // Direct-device Q (iq_rot is already contiguous [all_rows, 4, 128] BF16)
+    // keeps `tile.k` (8 KB) and `tile.products` (4 KB) un-aliased, halving the
+    // barrier count (2 barriers/K-tile for <=8 rows, 4 total for 9..16 rows).
+    uint4 cur0 = fetch_k_chunk(tile_begin * kIdxScoreBlocks, b_lo);
+    uint4 cur1 = fetch_k_chunk(tile_begin * kIdxScoreBlocks, b_hi);
+    reinterpret_cast<threadgroup uint4*>(tile.k)[tid] = cur0;
+    reinterpret_cast<threadgroup uint4*>(tile.k)[tid + kIdxScoreThreads] = cur1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      // Each thread owns chunks `tid` and `tid + 256`: blocks `tid >> 4` and
-      // `16 + (tid >> 4)`, both at chunk column `tid & 15`.
-      const uint b_lo = tid >> 4u;
-      const uint b_hi = b_lo + 16u;
-      const uint chunk_col = tid & 15u;
-      auto fetch_k_chunk = [&](uint block0, uint b) -> uint4 {
-        const uint blk = block0 + b;
-        if (lane0 < 0 || blk >= max_nb) {
-          return uint4(0u);
-        }
-        const ulong row_off =
-            index_block_row_off(blk, max_nb, lane0, block_tables, p);
-        if (row_off == ~0ul) {
-          return uint4(0u);
-        }
-        return reinterpret_cast<const device uint4*>(plane + row_off)[chunk_col];
-      };
-
-      uint4 cur0 = fetch_k_chunk(tile_begin * kIdxScoreBlocks, b_lo);
-      uint4 cur1 = fetch_k_chunk(tile_begin * kIdxScoreBlocks, b_hi);
-      reinterpret_cast<threadgroup uint4*>(tile.k)[tid] = cur0;
-      reinterpret_cast<threadgroup uint4*>(tile.k)[tid + kIdxScoreThreads] = cur1;
-      // Also publishes the one-time Q load above.
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (n_rows <= kIdxScoreRows) {
+      device bfloat* q_dev = const_cast<device bfloat*>(
+          iq_rot + ulong(row0) * ulong(kIdxHeads * kIdxDim));
+      auto qt_full = tensor(q_dev, extents<int, D, M>(), array<int, 2>{1, D});
+      tensor<device bfloat, dextents<int, 2>, tensor_inline> qt_dyn(
+          q_dev, dextents<int, 2>{D, int(n_rows * kIdxHeads)}, array<int, 2>{1, D});
 
       for (uint tile_idx = tile_begin; tile_idx < tile_end; ++tile_idx) {
         const uint block0 = tile_idx * kIdxScoreBlocks;
@@ -259,13 +244,25 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
           pref1 = fetch_k_chunk(next_block0, b_hi);
         }
 
-        auto dots = product.template get_destination_cooperative_tensor<
-            decltype(q0), decltype(k0), float>();
-        product.run(q0, k0, dots);
-        // Every thread must finish reading `tile.k` before products alias it.
+        if (n_rows == kIdxScoreRows) {
+          auto dots = product.template get_destination_cooperative_tensor<
+              decltype(qt_full), decltype(k0), float>();
+          product.run(qt_full, k0, dots);
+          dots.store(pt.template slice<N, M>(0, 0));
+        } else {
+          auto dots = product.template get_destination_cooperative_tensor<
+              decltype(qt_dyn), decltype(k0), float>();
+          product.run(qt_dyn, k0, dots);
+          dots.store(pt.template slice<N, M>(0, 0));
+        }
+        // Barrier 1: `tile.products` is published and all threads finished reading `tile.k`.
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        dots.store(pt.template slice<N, M>(0, 0));
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Refill `tile.k` with prefetched next-tile chunks while reducing `tile.products`.
+        if (has_next) {
+          reinterpret_cast<threadgroup uint4*>(tile.k)[tid] = pref0;
+          reinterpret_cast<threadgroup uint4*>(tile.k)[tid + kIdxScoreThreads] = pref1;
+        }
 
         for (uint idx = tid; idx < kIdxScoreRows * kIdxScoreBlocks;
              idx += kIdxScoreThreads) {
@@ -280,105 +277,85 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
           float s = 0.0f;
 #pragma unroll
           for (uint h = 0u; h < kIdxHeads; ++h) {
-            s += max(tile.products_k[(r * kIdxHeads + h) * kIdxScoreBlocks + b], 0.0f);
+            s += max(tile.products[(r * kIdxHeads + h) * kIdxScoreBlocks + b], 0.0f);
           }
           scores[ulong(r_local0 + r) * ulong(p.score_stride) + ulong(blk)] =
               s * p.scale;
         }
 
         if (has_next) {
-          // Join before overwriting products/K, then stage the prefetched K.
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-          reinterpret_cast<threadgroup uint4*>(tile.k)[tid] = pref0;
-          reinterpret_cast<threadgroup uint4*>(tile.k)[tid + kIdxScoreThreads] =
-              pref1;
+          // Barrier 2: next `tile.k` ready and `tile.products` fully consumed.
           threadgroup_barrier(mem_flags::mem_threadgroup);
         }
       }
       return;
     }
 
-    // 9..16-row spans (> 8 rows, m16 only): keep Q sub-tiled (two 8-row
-    // matmuls) and product-aliased Q as before. The host keeps these spans on
-    // one tile per threadgroup (`tile_stride == tile_block_groups`).
-    const uint block0 = tile_begin * kIdxScoreBlocks;
-    // Lift page-table lookup out of the 512-chunk loop: 32 threads resolve the
-    // 32 block row offsets ONCE into aliased `tile.k_row_off[0..31]`.
-    constexpr ulong kInvalidRow = ~0ul;
-    if (tid < kIdxScoreBlocks) {
-      const uint blk = block0 + tid;
-      tile.k_row_off[tid] =
-          index_block_row_off(blk, max_nb, lane0, block_tables, p);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Load 32 paged BF16 keys for `lane0` into tile.k ONCE per TG (zero-pad >= max_nb).
-    for (uint chunk = tid; chunk < kIdxScoreBlocks * kIdxChunks;
-         chunk += kIdxScoreThreads) {
-      const uint b = chunk >> 4u;
-      const uint c = chunk & 15u;
-      const ulong row_off = tile.k_row_off[b];
-      const uint4 data = (row_off != kInvalidRow)
-          ? reinterpret_cast<const device uint4*>(plane + row_off)[c]
-          : uint4(0u);
-      reinterpret_cast<threadgroup uint4*>(tile.k)[chunk] = data;
-    }
-    // Barrier before writing `tile.q`, which aliases `tile.k_row_off`.
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    constexpr ushort M = kIdxScoreRows * kIdxHeads;
-    constexpr ushort N = kIdxScoreBlocks;
-    constexpr ushort D = kIdxDim;
-    auto qt = tensor(tile.q, dextents<int, 2>{D, M}, array<int, 2>{1, D});
-    auto kt = tensor(tile.k, dextents<int, 2>{D, N}, array<int, 2>{1, D});
-    auto pt = tensor(tile.products_q, dextents<int, 2>{N, M}, array<int, 2>{1, N});
-    auto q0 = qt.template slice<D, M>(0, 0);
-    auto k0 = kt.template slice<D, N>(0, 0);
-    constexpr auto desc = matmul2d_descriptor(
-        M, N, D, false, true, false, matmul2d_descriptor::mode::multiply);
-    matmul2d<desc, execution_simdgroups<kIdxScoreThreads / 32u>> product;
-
-    for (uint sub = 0u; sub < n_rows; sub += kIdxScoreRows) {
-      if (sub > 0u) {
-        // Ensure prior sub-tile finished reading aliased `tile.products` before refilling `tile.q`.
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    // 9..16-row spans (> 8 rows, m16 only): two direct-device Q sub-tiles against
+    // the shared `tile.k` without Q staging or Q/product aliasing barriers.
+    for (uint tile_idx = tile_begin; tile_idx < tile_end; ++tile_idx) {
+      const uint block0 = tile_idx * kIdxScoreBlocks;
+      const bool has_next = tile_idx + 1u < tile_end;
+      uint4 pref0 = uint4(0u);
+      uint4 pref1 = uint4(0u);
+      if (has_next) {
+        const uint next_block0 = block0 + kIdxScoreBlocks;
+        pref0 = fetch_k_chunk(next_block0, b_lo);
+        pref1 = fetch_k_chunk(next_block0, b_hi);
       }
-      const uint sub_rows = min(kIdxScoreRows, n_rows - sub);
-      const device uint4* q_src = reinterpret_cast<const device uint4*>(
-          iq_rot + ulong(row0 + sub) * ulong(kIdxHeads * kIdxDim));
-      for (uint chunk = tid; chunk < kIdxScoreRows * kIdxHeads * kIdxChunks;
-           chunk += kIdxScoreThreads) {
-        const uint r = chunk / (kIdxHeads * kIdxChunks);
-        reinterpret_cast<threadgroup uint4*>(tile.q)[chunk] =
-            (r < sub_rows) ? q_src[chunk] : uint4(0u);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      auto dots = product.template get_destination_cooperative_tensor<
-          decltype(q0), decltype(k0), float>();
-      product.run(q0, k0, dots);
-      // Barrier BEFORE storing into `tile.products` because `tile.products` aliases `tile.q`.
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      dots.store(pt.template slice<N, M>(0, 0));
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      for (uint idx = tid; idx < kIdxScoreRows * kIdxScoreBlocks;
-           idx += kIdxScoreThreads) {
-        const uint r = idx / kIdxScoreBlocks;
-        const uint b = idx % kIdxScoreBlocks;
-        if (r >= sub_rows) continue;
-        const uint r_off = sub + r;
-        const uint blk = block0 + b;
-        const int nb_r = nb_per_row[row0 + r_off];
-        if ((p.emit_scores == 0u && nb_r <= int(p.topk)) || nb_r <= 0) continue;
-        const uint nb_u = min(uint(nb_r), p.max_blocks);
-        if (blk >= nb_u) continue;
-        float s = 0.0f;
-#pragma unroll
-        for (uint h = 0u; h < kIdxHeads; ++h) {
-          s += max(tile.products_q[(r * kIdxHeads + h) * kIdxScoreBlocks + b], 0.0f);
+      for (uint sub = 0u; sub < n_rows; sub += kIdxScoreRows) {
+        if (sub > 0u) {
+          // Ensure prior sub-tile finished reading `tile.products` before next store.
+          threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        scores[ulong(r_local0 + r_off) * ulong(p.score_stride) + ulong(blk)] = s * p.scale;
+        const uint sub_rows = min(kIdxScoreRows, n_rows - sub);
+        const bool is_last_sub = (sub + kIdxScoreRows >= n_rows);
+        device bfloat* q_dev = const_cast<device bfloat*>(
+            iq_rot + ulong(row0 + sub) * ulong(kIdxHeads * kIdxDim));
+        if (sub_rows == kIdxScoreRows) {
+          auto qt_full = tensor(q_dev, extents<int, D, M>(), array<int, 2>{1, D});
+          auto dots = product.template get_destination_cooperative_tensor<
+              decltype(qt_full), decltype(k0), float>();
+          product.run(qt_full, k0, dots);
+          dots.store(pt.template slice<N, M>(0, 0));
+        } else {
+          tensor<device bfloat, dextents<int, 2>, tensor_inline> qt_dyn(
+              q_dev, dextents<int, 2>{D, int(sub_rows * kIdxHeads)}, array<int, 2>{1, D});
+          auto dots = product.template get_destination_cooperative_tensor<
+              decltype(qt_dyn), decltype(k0), float>();
+          product.run(qt_dyn, k0, dots);
+          dots.store(pt.template slice<N, M>(0, 0));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (is_last_sub && has_next) {
+          reinterpret_cast<threadgroup uint4*>(tile.k)[tid] = pref0;
+          reinterpret_cast<threadgroup uint4*>(tile.k)[tid + kIdxScoreThreads] = pref1;
+        }
+
+        for (uint idx = tid; idx < kIdxScoreRows * kIdxScoreBlocks;
+             idx += kIdxScoreThreads) {
+          const uint r = idx / kIdxScoreBlocks;
+          const uint b = idx % kIdxScoreBlocks;
+          if (r >= sub_rows) continue;
+          const uint r_off = sub + r;
+          const uint blk = block0 + b;
+          const int nb_r = nb_per_row[row0 + r_off];
+          if ((p.emit_scores == 0u && nb_r <= int(p.topk)) || nb_r <= 0) continue;
+          const uint nb_u = min(uint(nb_r), p.max_blocks);
+          if (blk >= nb_u) continue;
+          float s = 0.0f;
+#pragma unroll
+          for (uint h = 0u; h < kIdxHeads; ++h) {
+            s += max(tile.products[(r * kIdxHeads + h) * kIdxScoreBlocks + b], 0.0f);
+          }
+          scores[ulong(r_local0 + r_off) * ulong(p.score_stride) + ulong(blk)] = s * p.scale;
+        }
+      }
+
+      if (has_next) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
       }
     }
     return;
