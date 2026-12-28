@@ -47,6 +47,7 @@ import { sweepOutbox, validateAttachmentForSend } from './media.js';
 import { IMessageMirror, type ResolvedIMessageTarget } from './mirror.js';
 import { canonicalHandlesEqual, formatLocalDateTime, parseChatGuid, parseDateFilter } from './normalize.js';
 import {
+  defaultExecFile,
   type ExecFileFn,
   openPrivacyPane,
   PRIVACY_URLS,
@@ -341,6 +342,9 @@ export class IMessageService implements IMessageSource {
   private readonly opts: IMessageServiceOptions;
   private readonly platform: NodeJS.Platform;
   private readonly now: () => number;
+  /** For `osascript` calls that only read: `close()` kills them, as Messages can leave a probe without an answer. */
+  private readonly execRead: ExecFileFn;
+  private readonly readsEnd = new AbortController();
   private readonly drafts: IMessageDraftStore;
   private readonly broker: IMessageBroker;
   private readonly mirror: IMessageMirror;
@@ -369,6 +373,8 @@ export class IMessageService implements IMessageSource {
     this.opts = options;
     this.platform = options.platform ?? process.platform;
     this.now = options.now ?? Date.now;
+    const exec = options.execFile ?? defaultExecFile;
+    this.execRead = (file, args, opts) => exec(file, args, { ...opts, signal: this.readsEnd.signal });
     this.permissions = initialPermissions(this.platform);
 
     this.drafts = new IMessageDraftStore(
@@ -469,7 +475,7 @@ export class IMessageService implements IMessageSource {
       const probed = await probeAllPermissions({
         chatDbPath: this.opts.paths.chatDb,
         platform: this.platform,
-        execFileFn: this.opts.execFile,
+        execFileFn: this.execRead,
         now: this.now(),
       });
       this.permissions = probed;
@@ -528,6 +534,7 @@ export class IMessageService implements IMessageSource {
 
   private async closeNow(): Promise<void> {
     this.closed = true;
+    this.readsEnd.abort();
     this.stopWatcher();
     await this.broker.close();
     await this.remoteControl.close();
@@ -712,7 +719,7 @@ export class IMessageService implements IMessageSource {
       if (status === 'granted' && this.permissions.fullDiskAccess === 'granted' && this.isOptedIn()) {
         this.ensureMirrorOpen();
         await this.refreshContactsLocked();
-        if (this.mirror.isOpen()) {
+        if (!this.closed && this.mirror.isOpen()) {
           try {
             this.mirror.upsertContacts(this.contacts);
           } catch {
@@ -1613,11 +1620,12 @@ export class IMessageService implements IMessageSource {
   }
 
   private async refreshContactsLocked(): Promise<void> {
+    if (this.closed) return;
     try {
       const loaded = await loadContactDirectory({
         homeDir: this.opts.paths.homeDir,
         platform: this.platform,
-        execFileFn: this.opts.execFile,
+        execFileFn: this.execRead,
       });
       this.contacts = loaded.directory;
       this.permissions = {
@@ -1654,7 +1662,7 @@ export class IMessageService implements IMessageSource {
     const probed = await probeAllPermissions({
       chatDbPath: this.opts.paths.chatDb,
       platform: this.platform,
-      execFileFn: this.opts.execFile,
+      execFileFn: this.execRead,
       contactsViaAddressBook: this.permissions.contactsViaAddressBook,
       now: this.now(),
     });
@@ -1693,7 +1701,8 @@ export class IMessageService implements IMessageSource {
   }
 
   private syncMirrorLocked(ingestRemote: boolean): boolean {
-    if (!this.mirror.isOpen()) return false;
+    // `close()` can have ended the contacts read before: that directory must not replace the stored one.
+    if (this.closed || !this.mirror.isOpen()) return false;
     try {
       const beforeFp = sourceFilesFingerprint(this.opts.paths.chatDb);
       const result = this.mirror.syncFromChatDb(this.opts.paths.chatDb, this.contacts, this.opts.paths.homeDir);
@@ -1883,7 +1892,7 @@ export class IMessageService implements IMessageSource {
   private async refreshAutomationPermission(): Promise<void> {
     if (this.closed || this.platform !== 'darwin') return;
     try {
-      const res = await probeAutomationPermission(this.opts.execFile, this.platform);
+      const res = await probeAutomationPermission(this.execRead, this.platform);
       this.permissions = {
         ...this.permissions,
         automation: res.status === 'unavailable' ? 'denied' : res.status,
