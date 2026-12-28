@@ -31,7 +31,7 @@ struct SettingsPage: View {
           }
           RowLine()
           Button { app.setupStep = .translate } label: {
-            LinkRow(title: "Use it on selected text", value: app.setup.isTranslateSeen ? "Ready" : nil)
+            LinkRow(title: "Use it on selected text", value: translate)
           }
         }
         RowGroup {
@@ -68,6 +68,11 @@ struct SettingsPage: View {
     case .old: ("Check that it is on", .neutral)
     case .missing: ("Not added yet", .neutral)
     }
+  }
+
+  private var translate: String? {
+    if app.setup.isTranslateSeen { return "Ready" }
+    return app.setup.isTranslatePicked ? "Not used yet" : nil
   }
 
   private static let version =

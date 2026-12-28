@@ -38,6 +38,10 @@ the text is in that language already, such as "Portuguese (Portugal)" for a text
 text: for the way back when the text is in the first language, and else as the first language. Another form of the first
 language counts only for this text, because without it no text in that language would have a way back.
 
+iOS does not tell an app that it is the default translation app. So "Use it on selected text" in the settings says Ready
+only after the sheet opened once. After a tap on "I picked Legato" alone it says "Not used yet". When the person picks
+another app later, it still says Ready.
+
 ## Check
 
 ```

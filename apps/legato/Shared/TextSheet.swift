@@ -192,6 +192,8 @@ private struct ChoiceBar: View {
         .padding(.vertical, 8)
       }
       .scrollIndicators(.hidden)
+      .scrollClipDisabled()
+      .readableWidth()
       .onChange(of: picked) { withAnimation(Motion.pick(Motion.smooth, reduce: reduce)) { scroll.scrollTo(picked) } }
     }
     .dynamicTypeSize(...DynamicTypeSize.accessibility2)

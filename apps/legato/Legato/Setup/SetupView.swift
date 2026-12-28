@@ -128,7 +128,14 @@ private struct SetupButtons: View {
   @Environment(AppModel.self) private var app
   @Environment(\.openURL) private var openURL
 
-  private var isDone: Bool { if case .step(let step) = page { app.setup.isDone(step, app) } else { true } }
+  private var isDone: Bool {
+    switch page {
+    // With only the word of the person, the way to the settings stays here.
+    case .step(.translate): app.setup.isTranslateSeen
+    case .step(let step): app.setup.isDone(step, app)
+    case .tryIt: true
+    }
+  }
 
   var body: some View {
     VStack(spacing: 4) {

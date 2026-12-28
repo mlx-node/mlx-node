@@ -30,7 +30,10 @@ final class SetupState {
   }
 
   private(set) var keyboard = Keyboard.missing
+  /// The Translate sheet opened, so Legato was the translation app at least once.
   private(set) var isTranslateSeen = false
+  /// The person said that Legato is the translation app. Nothing proves it.
+  private(set) var isTranslatePicked = false
   /// The first run ended, by its last page or by a skip.
   private(set) var isFirstRunOver: Bool
 
@@ -98,23 +101,23 @@ final class SetupState {
       now = added || note != nil ? .added : .missing
     }
     if keyboard != now { keyboard = now }
-    let isSeen =
-      defaults.bool(forKey: Self.translateKey)
-      || FileManager.default.fileExists(atPath: folder.appending(path: TranslateNote.file).path)
+    let isSeen = FileManager.default.fileExists(atPath: folder.appending(path: TranslateNote.file).path)
     if isTranslateSeen != isSeen { isTranslateSeen = isSeen }
+    let isPicked = defaults.bool(forKey: Self.translateKey)
+    if isTranslatePicked != isPicked { isTranslatePicked = isPicked }
   }
 
   /// The person says that Legato is the translation app now.
   func markTranslate() {
     defaults.set(true, forKey: Self.translateKey)
-    isTranslateSeen = true
+    isTranslatePicked = true
   }
 
   func isDone(_ step: SetupStep, _ app: AppModel) -> Bool {
     switch step {
     case .model: app.isModelReady
     case .keyboard: keyboard == .ready
-    case .translate: isTranslateSeen
+    case .translate: isTranslateSeen || isTranslatePicked
     }
   }
 

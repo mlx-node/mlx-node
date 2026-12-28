@@ -20,7 +20,12 @@ struct TranslateStep: View {
         NumberedStep(number: 3, text: "Pick **Legato**.").row()
       }
       .card()
-      if app.setup.isTranslateSeen { StateBadge(text: "Ready", tone: .success) }
+      if app.setup.isTranslateSeen {
+        StateBadge(text: "Ready", tone: .success)
+      } else if app.setup.isTranslatePicked {
+        Text("Now select text in any app and tap Translate. This page says Ready after that.")
+          .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+      }
     }
     .onAppear { app.setup.refresh() }
   }
