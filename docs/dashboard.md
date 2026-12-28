@@ -1933,13 +1933,18 @@ from the address alone (parse only, no network): `[kind icon] owner/repo#91`. Wh
 answer for. An answer that finds `gh` missing or not signed in turns the links already rich back to parse only at once.
 Every GitHub link, bare or with its own words, opens a hover card (below).
 
-| Address path (`https:` or `http:`, host `github.com` or `www.github.com`, no port or user)      | Kind       | Parse only / rich                                     | Rich data (pull requests, issues, commits: one GraphQL `POST` per batch; advisories: one REST `GET` each)                                                               |
+| Address path (`https:` or `http:`, host `github.com` or `www.github.com`, no port or user)      | Kind       | Parse only / rich                                     | Rich data (pull requests, issues, commits, releases: one GraphQL `POST` per batch; advisories: one REST `GET` each)                                                     |
 | ----------------------------------------------------------------------------------------------- | ---------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `/{owner}/{repo}/pull/{n}`, also with `/files`, `/commits`, `/checks` or `/changes`             | `pull`     | `owner/repo#n` / `Title #n`                           | `repository.issueOrPullRequest(number)`: title, state, draft, merged; author, opened, merged or closed time, labels (at most 10), body, line counts                     |
 | `/{owner}/{repo}/issues/{n}`                                                                    | `issue`    | `owner/repo#n` / `Title #n`                           | the same field: title, state, state reason; author, opened and closed time, labels, body                                                                                |
 | `/{owner}/{repo}/commit/{sha}` or `/{owner}/{repo}/pull/{n}/commits/{sha}` (7 to 40 hex digits) | `commit`   | `owner/repo@abc1234` / `abc1234` (code font)          | `repository.object(expression: sha)`: the first line of the message, the rest of it, author login (else the commit's name), committer time, line counts                 |
+| `/{owner}/{repo}/releases/tag/{tag}`                                                            | `release`  | `owner/repo tag` / the same                           | `repository.release(tagName)`: name (else the tag), latest, pre-release, draft; author login, created and published time, notes                                         |
 | `/{owner}/{repo}/security/advisories/{GHSA id}`                                                 | `advisory` | `GHSA-xxxx-xxxx-xxxx` / `Summary GHSA-xxxx-xxxx-xxxx` | REST `repos/{o}/{r}/security-advisories/{id}` (GraphQL has no repository advisories): summary, severity, state; author, created and published time, CVE id, description |
 
+- A release link keeps `owner/repo tag` when GitHub answers, because a release's name is often its version alone; the
+  name is in the card. The tag is 1 to 100 printable ASCII characters that a git ref name may hold, read with its
+  `%40` and `%2F` decoded (github.com writes `@napi-rs/image@1.17.1` that way) or as typed. It is a GraphQL variable
+  only, never part of a path. `/releases`, `/releases/latest` and `/releases/download/…` stay ordinary links.
 - `issueOrPullRequest` answers both pull requests and issues, so a `/pull/9` that GitHub says is an issue draws an
   issue icon: the rich icon follows the answer, not the address. GraphQL drops the `[bot]` of an app's login on a pull
   request or an issue; the host adds it back (`dependabot[bot]`), as a commit's login already has it.
@@ -1953,8 +1958,8 @@ Every GitHub link, bare or with its own words, opens a hover card (below).
   403 for a token with no right to read advisories) is a plain chip.
 - Everything else stays an ordinary link: other hosts (gists, `api.github.com`, `raw.githubusercontent.com`, GitHub
   Enterprise), `/pulls`, `/issues/new`, `/pull/new/…`, deeper paths (`/pull/{n}/commits/{sha}/…` too), `.patch`
-  and `.diff` addresses, `/compare`, `/tree`, `/blob`, discussions, releases, Actions, a repository or user page,
-  `/security/policy`, and any part with `%`.
+  and `.diff` addresses, `/compare`, `/tree`, `/blob`, discussions, Actions, a repository or user page,
+  `/security/policy`, and any part with `%` outside a release's tag.
 - Where: the sent message (`ui/src/components/github-text.tsx` inside `ExpandableText`: an address ends before the
   first character above U+007F and before trailing `. , ; : ! ? ' " ) ] > }`, at most 50 links a message) and answer
   links (`ui/src/components/arc-x/chat-markdown/md-nodes.tsx` `Link`) in Chat, Work and the Sessions transcript. A bare
@@ -1973,16 +1978,17 @@ Every GitHub link, bare or with its own words, opens a hover card (below).
   height holds. Pull request: open (green), draft (muted), merged (violet), closed (red). Issue: open (green),
   completed (violet), not planned (muted). Advisory: a shield whose shape is the state (triage, draft, published,
   closed, withdrawn) and whose color is the severity (critical and high red, moderate amber, low and none neutral;
-  closed and withdrawn muted). Parse-only icons are neutral. Visually hidden words on the link name the state
+  closed and withdrawn muted). Release: a neutral tag. Parse-only icons are neutral. Visually hidden words on the link name the state
   (", merged pull request", ", published security advisory, high severity"), so color never carries it alone. The
   upgrade swaps the icon and fades the new words in; the width is not animated, and nothing moves with reduced
   motion.
 - Hover card (`github-card.tsx` in Arc's `HoverCard`, `ui/src/components/arc/hover-card/`): opens after 500 ms of
   hover, at once on keyboard focus, and on a tap; Esc closes it; one card on the page at a time; read only. Rich:
-  `owner/repo on {date}` (opened; a commit's time; an advisory's published, else created) with the state badge on the
-  right (Open, Draft, Merged, Closed; Open, Completed, Not planned; an advisory's state and severity), the state icon
-  with the title in medium and `#91` (GHSA id, short sha) muted, up to 3 lines of the description as plain text,
-  labels (name, with GitHub's color as a dot only), and a muted line: "Opened by {login}" (commit and advisory: "By
+  `owner/repo on {date}` (opened; a commit's time; an advisory's or a release's published, else created) with the state badge
+  on the right (Open, Draft, Merged, Closed; Open, Completed, Not planned; an advisory's state and severity; Latest,
+  Pre-release, Draft), the state icon with the title in medium and `#91` (GHSA id, short sha, a tag that is not the
+  title) muted, up to 3 lines of the description as plain text,
+  labels (name, with GitHub's color as a dot only), and a muted line: "Opened by {login}" (commit, advisory and release: "By
   {login}"), "Merged {date}" or "Closed {date}", an advisory's CVE id, a commit's or a pull request's
   `+added −removed`. Parse only: the repository, the kind with its number, and one muted line saying why: the answer
   still streams, loading, sign in to the GitHub CLI, install or update it, no details from GitHub yet (`missing`),
@@ -2005,8 +2011,8 @@ Every GitHub link, bare or with its own words, opens a hover card (below).
 - Host (`src/github/service.ts`, `api.ts`, `graphql.ts`): keeps no answer. Every answer body has the token removed
   (`redactDeep` in `apiCall`) before any field is cut, so a token written into an issue, a commit or an advisory never
   reaches the page, whole or in part. A `refs` call while the kept sign-in state is
-  `signed-in` sends one GraphQL `POST` to `https://api.github.com/graphql` for its pull requests, issues and commits
-  (an alias per lookup, every owner, repository, number and commit id a variable, only the fragments in use; a pull
+  `signed-in` sends one GraphQL `POST` to `https://api.github.com/graphql` for its pull requests, issues, commits and
+  releases (an alias per lookup, every owner, repository, number, commit id and tag a variable, only the fragments in use; a pull
   request and an issue of one number, and two spellings of one repository, share one alias) and one REST `GET` per
   advisory, side by side; otherwise every entry is `unasked` and nothing is sent. Each request has one 10 s deadline
   for connect, headers and body, reads at most 4 MiB, and follows a redirect by hand: a `GET` at most twice and only to
@@ -2023,7 +2029,7 @@ Every GitHub link, bare or with its own words, opens a hover card (below).
 | Answer of one ref (`GhRefResult`)                                                                                                                                                           | Link  | Page keeps it                                                         |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----- | --------------------------------------------------------------------- |
 | `rich`                                                                                                                                                                                      | rich  | 5 min, a commit too (the answer is how the page sees another account) |
-| `missing`: HTTP 404, 410, 422, GraphQL `NOT_FOUND`, a commit id GitHub does not know (null with no error)                                                                                   | plain | 10 min                                                                |
+| `missing`: HTTP 404, 410, 422, GraphQL `NOT_FOUND`, a commit id or a tag GitHub does not know (null with no error)                                                                          | plain | 10 min                                                                |
 | `refused`: HTTP 403, 429, GraphQL `FORBIDDEN` (SAML SSO) or `RATE_LIMITED`, with `resetAt` when GitHub names it (`retry-after`, else `x-ratelimit-reset` once `x-ratelimit-remaining` is 0) | plain | until `resetAt` (1 min to 1 h), else 5 min                            |
 | `failed`: a 5xx, a query-level GraphQL error (every ref of the batch), a timeout, the network, a redirect not followed, an answer that does not read                                        | plain | 1 min                                                                 |
 | `unasked`: the answer's `auth` is not `signed-in`                                                                                                                                           | plain | 1 min                                                                 |

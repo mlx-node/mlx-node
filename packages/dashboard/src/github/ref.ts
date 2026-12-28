@@ -1,21 +1,26 @@
 /**
  * The scanner: a page key `owner/repo/kind/id` is checked character by character before any part of it reaches a
  * GraphQL variable or an API path. A key it rejects is never asked and never named in an answer. No part it takes can
- * start with `-` or hold `/`, `%`, `?`, `#`, `@`, `{`, `}`, a space or a control character.
+ * start with `-` or hold `/`, `%`, `?`, `#`, `@`, `{`, `}`, a space or a control character, except a release tag
+ * (`@scope/name@1.0.0`), which reaches a GraphQL variable only, never a path.
  */
 
 export type GhRefParts =
   | { kind: 'number'; owner: string; repo: string; number: string }
   | { kind: 'commit'; owner: string; repo: string; sha: string }
-  | { kind: 'advisory'; owner: string; repo: string; ghsa: string };
+  | { kind: 'advisory'; owner: string; repo: string; ghsa: string }
+  | { kind: 'release'; owner: string; repo: string; tag: string };
 
-const KEY_MAX = 200;
+const KEY_MAX = 256;
 const OWNER_MAX = 39;
 const REPO_MAX = 100;
 const NUMBER_DIGITS_MAX = 10;
 const NUMBER_MAX = 2_147_483_647;
 const SHA_MIN = 7;
 const SHA_MAX = 40;
+const TAG_MAX = 100;
+/** What a git ref name cannot hold, besides a space and a control character. */
+const TAG_REFUSED = '~^:?*[\\';
 const GHSA_PREFIX = 'GHSA-';
 const GHSA_LENGTH = 19;
 const GHSA_GROUP = 4;
@@ -96,13 +101,28 @@ function isGhsa(text: string): boolean {
   return at === text.length;
 }
 
-/** The parts of a page key, or null when any part fails the grammar. */
+/** A git tag of printable ASCII: `v1.2.3`, `@scope/name@1.2.3`. */
+function isTag(text: string): boolean {
+  if (text.length < 1 || text.length > TAG_MAX || text.charCodeAt(0) === HYPHEN) return false;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x20 || code >= 0x7f || TAG_REFUSED.includes(text.charAt(i))) return false;
+  }
+  return !text.startsWith('/') && !text.endsWith('/') && !text.includes('//');
+}
+
+/** The parts of a page key, or null when any part fails the grammar. Only a release tag may hold a `/`. */
 export function parseRefKey(key: string): GhRefParts | null {
   if (key.length < 1 || key.length > KEY_MAX) return null;
   const parts = key.split('/');
-  if (parts.length !== 4) return null;
+  if (parts.length < 4) return null;
   const [owner, repo, kind, id] = parts as [string, string, string, string];
   if (!isOwner(owner) || !isRepo(repo)) return null;
+  if (kind === 'release') {
+    const tag = parts.slice(3).join('/');
+    return isTag(tag) ? { kind: 'release', owner, repo, tag } : null;
+  }
+  if (parts.length !== 4) return null;
   switch (kind) {
     case 'pull':
     case 'issue':
@@ -129,5 +149,7 @@ export function refLookupKey(parts: GhRefParts): string {
       return `${repo}@${parts.sha}`;
     case 'advisory':
       return `${repo}!${parts.ghsa}`;
+    case 'release':
+      return `${repo}:${parts.tag}`;
   }
 }

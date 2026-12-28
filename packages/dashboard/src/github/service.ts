@@ -144,8 +144,8 @@ export class GithubService {
 
   /**
    * What GitHub says about each distinct key that passes the scanner, keyed by the strings sent: one GraphQL request
-   * for the pull requests, issues and commits, one REST request per advisory. Not signed in: every entry is 'unasked'
-   * and nothing is sent. A 401 drops the token, checks the sign-in once and asks once more; a second 401 reads as a
+   * for the pull requests, issues, commits and releases, one REST request per advisory. Not signed in: every entry is
+   * 'unasked' and nothing is sent. A 401 drops the token, checks the sign-in once and asks once more; a second 401 reads as a
    * refused token.
    */
   async refs(keys: readonly string[]): Promise<GhRefsResponse> {

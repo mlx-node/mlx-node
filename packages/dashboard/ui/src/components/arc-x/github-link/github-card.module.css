@@ -83,6 +83,11 @@
   white-space: nowrap;
 }
 
+/* A tag can be 100 characters long, so it wraps. */
+.tag {
+  color: var(--text-secondary);
+}
+
 .code {
   font-family: var(--font-code);
   font-size: calc(1em * 12 / 13);

@@ -5,6 +5,7 @@ export const GITHUB = {
     issue: 'Issue',
     commit: 'Commit',
     advisory: 'Security advisory',
+    release: 'Release',
   },
   pull: {
     open: 'Open pull request',
@@ -25,6 +26,12 @@ export const GITHUB = {
     closed: 'Closed security advisory',
     withdrawn: 'Withdrawn security advisory',
   },
+  release: {
+    latest: 'Latest release',
+    published: 'Release',
+    prerelease: 'Pre-release',
+    draft: 'Draft release',
+  },
   /** GitHub's own labels: the API's `medium` reads "Moderate". */
   severity: { critical: 'Critical', high: 'High', medium: 'Moderate', low: 'Low' },
   withSeverity: '{words}, {level} severity',
@@ -34,6 +41,7 @@ export const GITHUB = {
     pull: { open: 'Open', draft: 'Draft', merged: 'Merged', closed: 'Closed' },
     issue: { open: 'Open', completed: 'Completed', 'not-planned': 'Not planned' },
     advisory: { triage: 'Triage', draft: 'Draft', published: 'Published', closed: 'Closed', withdrawn: 'Withdrawn' },
+    release: { latest: 'Latest', prerelease: 'Pre-release', draft: 'Draft' },
   },
   card: {
     repoOn: '{repo} on {date}',

@@ -1,7 +1,7 @@
 /**
- * github.com addresses of a pull request, an issue, a commit or a repository security advisory, read by a hand-written
- * scanner. The key it makes is what the page asks the host for (`GET /api/github/refs`), in the grammar of the host's
- * own scanner (`src/github/ref.ts`).
+ * github.com addresses of a pull request, an issue, a commit, a release or a repository security advisory, read by a
+ * hand-written scanner. The key it makes is what the page asks the host for (`GET /api/github/refs`), in the grammar of
+ * the host's own scanner (`src/github/ref.ts`).
  */
 
 import type { GhRefKind } from './github-types';
@@ -12,11 +12,11 @@ export interface GithubRef {
   kind: GhRefKind;
   owner: string;
   repo: string;
-  /** The number, the lower-cased sha or the GHSA id. */
+  /** The number, the lower-cased sha, the GHSA id or the release's tag, decoded (`@scope/name@1.0.0`). */
   id: string;
   /** `owner/repo/kind/id`: the host request key and the page cache key. */
   key: string;
-  /** `owner/repo#91`, `owner/repo@abc1234` or `owner/repo GHSA-xxxx-xxxx-xxxx`. */
+  /** `owner/repo#91`, `owner/repo@abc1234`, `owner/repo GHSA-xxxx-xxxx-xxxx` or `owner/repo v1.2.3`. */
   label: string;
 }
 
@@ -26,6 +26,8 @@ export type GithubSegment = string | { ref: GithubRef; href: string };
 const MAX_LINKS = 50;
 const PULL_TABS = new Set(['files', 'commits', 'checks', 'changes']);
 const GHSA_ALPHABET = '23456789cfghjmpqrvwx';
+/** What a git ref name cannot hold, besides a space and a control character. */
+const TAG_REFUSED = '~^:?*[\\';
 const TRAILING = '.,;:!?\'")]>}';
 
 function isDigit(code: number): boolean {
@@ -88,11 +90,31 @@ function isGhsa(text: string): boolean {
   return true;
 }
 
+/** A git tag of printable ASCII, as the host's scanner takes one. */
+function isTag(text: string): boolean {
+  if (text.length < 1 || text.length > 100 || text[0] === '-') return false;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x20 || code >= 0x7f || TAG_REFUSED.includes(text[i]!)) return false;
+  }
+  return !text.startsWith('/') && !text.endsWith('/') && !text.includes('//');
+}
+
+/** The tag of `/releases/tag/{tag}`: github.com escapes its `/` and `@`, a typed address may not. */
+function tagOf(parts: readonly string[]): string | null {
+  try {
+    const tag = decodeURIComponent(parts.join('/'));
+    return isTag(tag) ? tag : null;
+  } catch {
+    return null;
+  }
+}
+
 function make(kind: GhRefKind, owner: string, repo: string, id: string): GithubRef {
   const label =
     kind === 'commit'
       ? `${owner}/${repo}@${id.slice(0, 7)}`
-      : kind === 'advisory'
+      : kind === 'advisory' || kind === 'release'
         ? `${owner}/${repo} ${id}`
         : `${owner}/${repo}#${id}`;
   return { kind, owner, repo, id, key: `${owner}/${repo}/${kind}/${id}`, label };
@@ -110,6 +132,11 @@ export function githubRef(href: string): GithubRef | null {
   if (url.username !== '' || url.password !== '' || url.port !== '') return null;
   const parts = url.pathname.slice(1).split('/');
   if (parts.length > 1 && parts[parts.length - 1] === '') parts.pop();
+  if (parts[2] === 'releases' && parts[3] === 'tag') {
+    const [owner, repo] = parts as [string, string];
+    const tag = tagOf(parts.slice(4));
+    return isOwner(owner) && isRepo(repo) && tag !== null ? make('release', owner, repo, tag) : null;
+  }
   for (const part of parts) if (part === '' || part.includes('%')) return null;
   const [owner, repo, kind, id, extra, sha] = parts;
   if (owner === undefined || repo === undefined || kind === undefined || id === undefined) return null;

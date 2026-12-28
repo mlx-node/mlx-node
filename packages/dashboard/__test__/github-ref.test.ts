@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vite-plus/test';
 import { parseRefKey, refLookupKey } from '../src/github/ref.js';
 
 describe('parseRefKey', () => {
-  it('takes the four kinds', () => {
+  it('takes the five kinds', () => {
     expect(parseRefKey('oxc-project/oxc/pull/91')).toEqual({
       kind: 'number',
       owner: 'oxc-project',
@@ -30,6 +30,37 @@ describe('parseRefKey', () => {
       repo: 'napi-rs',
       ghsa: 'GHSA-2mgv-3h6m-5c38',
     });
+    expect(parseRefKey('Brooooooklyn/Image/release/@napi-rs/image@1.17.1')).toEqual({
+      kind: 'release',
+      owner: 'Brooooooklyn',
+      repo: 'Image',
+      tag: '@napi-rs/image@1.17.1',
+    });
+  });
+
+  it('takes a tag as written, up to 100 characters', () => {
+    for (const tag of ['v2.60.0', '1.0.0+build.5', 'release/2026/12', 'V1', 'a%b', 'a'.repeat(100)]) {
+      expect(parseRefKey(`o/r/release/${tag}`)).toEqual({ kind: 'release', owner: 'o', repo: 'r', tag });
+    }
+  });
+
+  it.each([
+    ['nothing', ''],
+    ['a leading -', '-v1'],
+    ['a leading /', '/v1'],
+    ['a trailing /', 'v1/'],
+    ['an empty part', 'a//b'],
+    ['a space', 'v 1'],
+    ['a control character', 'v\u00001'],
+    ['a line break', 'v1\n'],
+    ['a bidi control', '\u202ev1'],
+    ['a non-ASCII letter', 'vé'],
+    ['a colon', 'a:b'],
+    ['a question mark', 'v1?x'],
+    ['a backslash', 'a\\b'],
+    ['101 characters', 'a'.repeat(101)],
+  ])('rejects a tag with %s', (_what, tag) => {
+    expect(parseRefKey(`o/r/release/${tag}`)).toBeNull();
   });
 
   it('keeps the case of owner and repo, and takes the edges of each part', () => {
@@ -71,7 +102,8 @@ describe('parseRefKey', () => {
     ['a non-ASCII letter', 'o/ré/pull/1'],
     ['a 40-character owner', `${'a'.repeat(40)}/r/pull/1`],
     ['a 101-character repo', `o/${'r'.repeat(101)}/pull/1`],
-    ['a 201-character key', `o/r/pull/${'1'.repeat(192)}`],
+    ['a 257-character key', `o/r/pull/${'1'.repeat(248)}`],
+    ['releases', 'o/r/releases/v1'],
     ['an empty key', ''],
     ['__proto__', '__proto__'],
     ['a minus number', 'o/r/pull/-1'],
@@ -80,8 +112,8 @@ describe('parseRefKey', () => {
   });
 
   it('takes the longest key the grammar allows', () => {
-    const key = `${'a'.repeat(39)}/${'r'.repeat(100)}/commit/${'a'.repeat(40)}`;
-    expect(key.length).toBe(188);
+    const key = `${'a'.repeat(39)}/${'r'.repeat(100)}/release/${'a'.repeat(100)}`;
+    expect(key.length).toBe(249);
     expect(parseRefKey(key)).not.toBeNull();
   });
 
@@ -122,5 +154,6 @@ describe('refLookupKey', () => {
     expect(refLookupKey(issue)).toBe('cli/cli#1');
     expect(refLookupKey(parseRefKey('o/r/commit/ABCDEF0')!)).toBe('o/r@abcdef0');
     expect(refLookupKey(parseRefKey('N/R/advisory/GHSA-2mgv-3h6m-5c38')!)).toBe('n/r!GHSA-2mgv-3h6m-5c38');
+    expect(refLookupKey(parseRefKey('N/R/release/@s/Pkg@1.0.0')!)).toBe('n/r:@s/Pkg@1.0.0');
   });
 });
