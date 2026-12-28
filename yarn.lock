@@ -1265,38 +1265,38 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@fontsource-variable/geist-mono@npm:5.3.0":
-  version: 5.3.0
-  resolution: "@fontsource-variable/geist-mono@npm:5.3.0"
-  checksum: 10c0/21a4097b3ccce08cbc181199f68a9193adc17d997ef8d883eab7565c6d79a82b2f8d7656f32f97b66f1f0b4ebba78a1a822c6318d55e0c5f572d74683ab036ee
+"@fontsource-variable/geist-mono@npm:6.0.1":
+  version: 6.0.1
+  resolution: "@fontsource-variable/geist-mono@npm:6.0.1"
+  checksum: 10c0/cbda6c21e8de0bb48c5e12cea800b86c9dfeeb7159b1d4998f2b5792e00b97b456607891bdb4ebb14e3dc3ac1ac6af015b9c30b9ede604d06b3c99968450c736
   languageName: node
   linkType: hard
 
-"@fontsource-variable/geist@npm:5.3.0":
-  version: 5.3.0
-  resolution: "@fontsource-variable/geist@npm:5.3.0"
-  checksum: 10c0/6b1d1d249643377c885d040769bf0964f242e8d03c4470535329ad4eed3d30a8134fea0d45c0b99b8069924a1f506a3bcb5b8d9cea77b7b5234dc7dd57371842
+"@fontsource-variable/geist@npm:6.0.1":
+  version: 6.0.1
+  resolution: "@fontsource-variable/geist@npm:6.0.1"
+  checksum: 10c0/9015feec1cb0a43df71f6f3e1081aef360daffb1cdc4262eafe7445d8645e54d4798b84452be227a46b6f7420385b40373766971cbfd9975d9cffb9be1e66378
   languageName: node
   linkType: hard
 
-"@fontsource-variable/inter@npm:5.3.0":
-  version: 5.3.0
-  resolution: "@fontsource-variable/inter@npm:5.3.0"
-  checksum: 10c0/46fbe41e8482a718f99634c8254346c6081d615415059be12e177224c903d688199125967825e75d4b8122668fd83f70880e11d4e02d08c20b503c65fe2a96d1
+"@fontsource-variable/inter@npm:6.0.1":
+  version: 6.0.1
+  resolution: "@fontsource-variable/inter@npm:6.0.1"
+  checksum: 10c0/665781305f25155885b01501fea3dd1f2efb64ad21da1f96dcc65984234204562447c1c063c59c2c70fd91ba3c935074d4762650e9db1d950069032f3a7a3820
   languageName: node
   linkType: hard
 
-"@fontsource/geist@npm:5.3.0":
-  version: 5.3.0
-  resolution: "@fontsource/geist@npm:5.3.0"
-  checksum: 10c0/e30cc521d63978e4004b0f6dc403282bcbf5cc9a9fea90fa0a97ca55e3454fb57a1e469963837700667bd128cb8fe1f62f61afc9a48e6c6c24ef28aa551e63bd
+"@fontsource/geist@npm:6.0.1":
+  version: 6.0.1
+  resolution: "@fontsource/geist@npm:6.0.1"
+  checksum: 10c0/c0d6d6678457dd275ed2598936e7cb861358effdefcd0ef36f149aee00fc5e3429b794d249fbc60a8557379df185ef1ff57f4ea1db2ca7e983538dec26828e0a
   languageName: node
   linkType: hard
 
-"@fontsource/inter@npm:5.3.0":
-  version: 5.3.0
-  resolution: "@fontsource/inter@npm:5.3.0"
-  checksum: 10c0/568601c10c83601c23005f8cd7434499df6e007eaa22c4dabbb1dcae327cc8e4a148ece8d4a4edaa8bafc5d2371ea97a37d1cc91ffbed77a43e2d8c15a6e831b
+"@fontsource/inter@npm:6.0.1":
+  version: 6.0.1
+  resolution: "@fontsource/inter@npm:6.0.1"
+  checksum: 10c0/4f3c5564b27c20aeddf1d37e9cbec529a81f8840ef3a840ce325c2c69b0acd9cdc02cab81dee6dbdff4604b8467949f446819f18d2e5610be09ce226f932c119
   languageName: node
   linkType: hard
 
@@ -2260,9 +2260,9 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@mlx-node/dashboard@workspace:packages/dashboard"
   dependencies:
-    "@fontsource-variable/geist": "npm:5.3.0"
-    "@fontsource-variable/geist-mono": "npm:5.3.0"
-    "@fontsource-variable/inter": "npm:5.3.0"
+    "@fontsource-variable/geist": "npm:6.0.1"
+    "@fontsource-variable/geist-mono": "npm:6.0.1"
+    "@fontsource-variable/inter": "npm:6.0.1"
     "@huggingface/hub": "npm:^2.17.10"
     "@mlx-node/agent": "workspace:*"
     "@mlx-node/asr": "workspace:*"
@@ -10102,11 +10102,11 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "mlx-node-website@workspace:website"
   dependencies:
-    "@fontsource-variable/geist": "npm:5.3.0"
-    "@fontsource-variable/geist-mono": "npm:5.3.0"
-    "@fontsource-variable/inter": "npm:5.3.0"
-    "@fontsource/geist": "npm:5.3.0"
-    "@fontsource/inter": "npm:5.3.0"
+    "@fontsource-variable/geist": "npm:6.0.1"
+    "@fontsource-variable/geist-mono": "npm:6.0.1"
+    "@fontsource-variable/inter": "npm:6.0.1"
+    "@fontsource/geist": "npm:6.0.1"
+    "@fontsource/inter": "npm:6.0.1"
     "@radix-ui/react-tabs": "npm:1.2.1"
     "@resvg/resvg-js": "npm:2.6.2"
     "@tailwindcss/vite": "npm:4.3.5"
