@@ -7853,7 +7853,7 @@ describe('RemoteManager: an app on a paired phone', () => {
     const app = await connectApp(phone);
     const shown = studio.states.at(-1);
     // It gives up by itself after 10 s, so a test waits less than that for the host to cut it off.
-    void phone.request('GET', '/v1/messages', undefined, app.token).catch(() => null);
+    void phone.request('POST', '/v1/messages', {}, app.token).catch(() => null);
     await waitFor(() => open === 1, 3_000, 'the answer of the engine');
     return { studio, phone, app, shown, cut: () => cut };
   }

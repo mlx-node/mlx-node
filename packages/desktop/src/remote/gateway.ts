@@ -627,6 +627,9 @@ function declaresBody(headers: IncomingHttpHeaders): boolean {
   return headers['transfer-encoding'] !== undefined || (length !== undefined && length !== '0');
 }
 
+/** What the key of an app may ask the engine. It also exposes calls that unload the models of everybody. */
+const APP_ENGINE_CALLS: ReadonlySet<string> = new Set(['GET /v1/models', 'GET /v1/health', 'POST /v1/messages']);
+
 /** `/v1/models/refresh` is for this host's own app. */
 function isInferenceProxyPath(pathname: string): boolean {
   if (pathname === '/v1/models/refresh') return false;
@@ -807,6 +810,11 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       return null;
     }
     return device;
+  };
+
+  const refuseApp = (req: IncomingMessage, res: ServerResponse): void => {
+    const error = { type: 'models_only', message: 'This key is only for the models of this host.' };
+    sendJson(res, 403, { error }, declaresBody(req.headers) ? { connection: 'close' } : undefined);
   };
 
   const disconnectDevice = (deviceId: string): void => {
@@ -1281,6 +1289,11 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       return;
     }
 
+    if (authed.device.app !== undefined) {
+      refuseApp(req, res);
+      return;
+    }
+
     const fetchLive = opts.getEngineLive;
     if (fetchLive === undefined) {
       sendJson(res, 503, {
@@ -1413,7 +1426,8 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       return;
     }
 
-    sendJson(res, 200, series);
+    // An app needs the model that this host loaded last, and not the use of others.
+    sendJson(res, 200, authed.device.app === undefined ? series : { loads: series.loads });
   };
 
   /** `path` is the raw text after {@link MANAGE_PREFIX}: nothing here may decode or normalize it. */
@@ -1442,7 +1456,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       return;
     }
     if (authed.device.app !== undefined) {
-      refuse(403, { type: 'models_only', message: 'This key is only for the models of this host.' });
+      refuseApp(req, res);
       return;
     }
 
@@ -1557,6 +1571,11 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     const device = authenticateRequest(req.headers)?.device ?? null;
     if (device === null) {
       sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
+      return;
+    }
+
+    if (device.app !== undefined && !APP_ENGINE_CALLS.has(`${req.method ?? ''} ${parsedUrl.pathname}`)) {
+      refuseApp(req, res);
       return;
     }
 

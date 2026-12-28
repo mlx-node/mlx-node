@@ -84,9 +84,9 @@ Portato       the sheet: "Let Legato use the models on Studio Mac?"
 Legato        saves the key as its own, and removes the item
 ```
 
-- The new key can use the models only: its scope is `inference`, and the computer refuses it `/remote/manage/*` too.
-  Legato never gets the token of Portato: with that one, an app can run commands on the computer. `LegatoAccess` refuses
-  an answer with another scope or from another host.
+- The new key can use the models only: its scope is `inference`, and the computer takes only the calls that Legato needs
+  ([the list](dashboard.md)). Legato never gets the token of Portato: with that one, an app can run commands on the
+  computer. `LegatoAccess` refuses an answer with another scope or from another host.
 - The computer lists Legato under this phone. Revoke there ends both keys, and Legato can be ended alone. Forget in this
   app ends both only when the computer answers: this app has no key any more to ask it again. Legato has its own Forget.
 - A link has no data, because any app can open one. Portato looks for a request when it starts, when it comes to the

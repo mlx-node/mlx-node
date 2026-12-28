@@ -150,7 +150,10 @@ public final class LegatoAccess {
     let secrets = HostSecrets(token: token, relay: relay)
     var isGiven = false
     defer { if !isGiven { revoke(Key(secrets: secrets, deviceId: device), on: host) } }
-    guard mine == round, let request else { return }
+    guard mine == round else { return }
+    // Legato can have asked once more meanwhile, and it takes only the answer to its last request. Without one, it took
+    // the request back.
+    guard let id = items.request?.id else { return end() }
     // Read again: the way to the host can be another one now.
     guard reply.hostId.string == host.id, reply.scope.string == RemoteScope.inference.rawValue,
       var known = vault.hosts.first(where: { $0.id == host.id })
@@ -159,8 +162,6 @@ public final class LegatoAccess {
     if let kind = reply.deviceKind.string { known.deviceKind = kind }
     known.hasRelay = relay != nil
     known.pairedAt = now()
-    // Legato can have asked once more meanwhile, and it takes only the answer to its last request.
-    let id = items.request?.id ?? request.id
     isGiven = items.write(AppGrant(id: id, host: known, secrets: secrets))
     if !isGiven { throw .notStored }
     items.removeRequest()

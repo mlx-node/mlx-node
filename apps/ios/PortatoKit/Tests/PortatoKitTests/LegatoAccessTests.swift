@@ -483,6 +483,19 @@ private final class FullSecrets: SecretStore {
     #expect(items.grant?.id == "two" && items.grant?.secrets.token == "next-token")
   }
 
+  @Test func aRequestTakenBackDuringTheWorkEndsTheKeyThatComes() async throws {
+    leave()
+    let access = access()
+    access.look(open: nil)
+    allow(access)
+    let line = try await world.line(0, asked: "/remote/pair/app")
+    items.removeRequest()
+    line.pipe.say(reply())
+    #expect(try await world.line(1, asked: "DELETE /remote/pair ").pipe.sent.contains("Bearer legato-token\r\n"))
+    try await reach(access, nil)
+    #expect(items.grant == nil && world.opened == 0)
+  }
+
   // MARK: A computer that is forgotten meanwhile
 
   @Test func aForgottenComputerGivesNothing() async throws {

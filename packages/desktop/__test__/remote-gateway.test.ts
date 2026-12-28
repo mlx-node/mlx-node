@@ -4673,7 +4673,9 @@ describe('a key for an app on a paired phone', () => {
       socket.destroy();
     });
     socket.on('error', () => {});
-    socket.write(`GET /v1/messages HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\n\r\n`);
+    socket.write(
+      `POST /v1/messages HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\nContent-Length: 0\r\n\r\n`,
+    );
     await until(() => started, 'the answer of the engine');
     host.setInferenceTarget(null);
     return { ended: () => ended };
@@ -4774,6 +4776,50 @@ describe('a key for an app on a paired phone', () => {
     }
     expect(calls).toEqual([]);
     expect((await callManage(host, phone.deviceToken, 'GET', '/remote/manage/host')).status).toBe(200);
+  });
+
+  it('lets an app ask for models and answers, and keeps the rest of the engine from it', async () => {
+    const seen: string[] = [];
+    const engine = await startHttpServer((req, res) => {
+      seen.push(`${req.method ?? ''} ${req.url ?? ''}`);
+      res.writeHead(200, { 'content-type': 'application/json' }).end('{}');
+    });
+    const loads = [{ ts: 1, model: 'qwen3.8-27b', ok: true, capability: 'chat' }];
+    const series = { loads, turns: [{ inputTokens: 41 }], processes: [{ pid: 7 }] };
+    const host = await createHostFixture({
+      initialMode: 'control',
+      getEngineLive: async () => ({ turns: [{ inputTokens: 41 }] }),
+      getEngineSeries: async () => series,
+    });
+    host.setInferenceTarget({ url: engine.url, authToken: 'engine-token' });
+    const phone = await pairPhone(host, 'control', PHONE_ID);
+    const app = await grant(host, phone.deviceToken);
+    const ask = async (token: string, method: string, path: string) =>
+      await call(host, token, method === 'POST' ? {} : undefined, { method, path });
+
+    const allowed = ['GET /v1/models', 'GET /v1/health', 'POST /v1/messages'];
+    for (const line of allowed) {
+      const [method = '', path = ''] = line.split(' ');
+      expect((await ask(app.deviceToken, method, path)).status, line).toBe(200);
+    }
+    expect(seen).toEqual(allowed);
+    for (const line of [
+      'POST /v1/models/unload',
+      'POST /v1/memory/release',
+      'POST /v1/models',
+      'GET /v1/messages',
+      'GET /v1/models/',
+      'GET /remote/engine/live',
+    ]) {
+      const [method = '', path = ''] = line.split(' ');
+      expect(await ask(app.deviceToken, method, path), line).toMatchObject({ status: 403, type: 'models_only' });
+    }
+    expect(seen).toEqual(allowed);
+
+    const history = '/remote/engine/series?from=0&to=1000&bucketMs=1000';
+    expect((await ask(app.deviceToken, 'GET', history)).body).toEqual({ loads });
+    expect((await ask(phone.deviceToken, 'GET', history)).body).toEqual(series);
+    expect((await ask(phone.deviceToken, 'POST', '/v1/models/unload')).status).toBe(200);
   });
 
   it('takes a request only from a phone with Full control, while this host shares', async () => {

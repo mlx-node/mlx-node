@@ -10,7 +10,12 @@ struct LegatoCare: ViewModifier {
     let access = portato.legato
     content
       .onOpenURL { _ in look() }
-      .onChange(of: phase, initial: true) { if phase == .active { look() } }
+      .onChange(of: phase, initial: true) {
+        guard phase == .active else { return }
+        look()
+        // An iPad can show another window of this app than the one with the question.
+        if access.stage != nil { LegatoWindow.show(access) }
+      }
       // The end of the first pairing, too.
       .onChange(of: portato.session?.id) { look() }
       .onChange(of: access.stage != nil) { _, asks in if asks { LegatoWindow.show(access) } }
@@ -30,8 +35,11 @@ struct LegatoCare: ViewModifier {
 
   static func show(_ access: LegatoAccess) {
     let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-    guard window == nil, let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+    guard window?.windowScene?.activationState != .foregroundActive,
+      let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first,
+      window?.windowScene !== scene
     else { return }
+    end()
     let page = UIHostingController(rootView: LegatoQuestion(access: access, end: end))
     page.view.backgroundColor = .clear
     let new = UIWindow(windowScene: scene)
@@ -56,7 +64,7 @@ private struct LegatoQuestion: View {
     // A drag down sets it, and ends the question before `onDismiss`: a window that stays takes each touch of the app.
     let isOpen = Binding(get: { isReady && access.stage != nil }, set: { if !$0 { access.decline() } })
     Color.clear
-      .onAppear { isReady = true }
+      .onAppear { if access.stage == nil { end() } else { isReady = true } }
       .sheet(isPresented: isOpen, onDismiss: { if access.stage == nil { end() } }) {
         LegatoSheet(
           stage: access.stage, hosts: access.hosts, host: access.host, pick: access.pick,
