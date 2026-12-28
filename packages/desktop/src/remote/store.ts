@@ -196,6 +196,8 @@ export interface AuthenticatedDevice {
   name: string;
   scope: RemoteScope;
   mobile: boolean;
+  /** An app on a paired phone, for the models only. */
+  app?: PairedApp;
 }
 
 export interface PairingCodePayload {
@@ -1737,6 +1739,7 @@ export class RemoteStore {
       name: matched.name,
       scope: matched.scope,
       mobile: matched.mobile === true,
+      ...(matched.app !== undefined ? { app: matched.app } : {}),
     };
   }
 

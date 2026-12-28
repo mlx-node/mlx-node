@@ -65,15 +65,17 @@ enum AppItems {
     func removeRequest() { remove(Self.request) }
     func removeGrant() { remove(Self.grant) }
 
-    private func query(_ service: String) -> [CFString: Any] {
-      [
+    /// With the group: without it, iOS also looks into the ones that an extension can write to.
+    private func query(_ service: String) -> [CFString: Any]? {
+      guard let group = KeychainGroup.ofOurApps else { return nil }
+      return [
         kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: AppRequest.legato,
-        kSecUseDataProtectionKeychain: true,
+        kSecAttrAccessGroup: group, kSecUseDataProtectionKeychain: true,
       ]
     }
 
     private func read<Item: Decodable>(_ service: String) -> Item? {
-      var query = query(service)
+      guard var query = query(service) else { return nil }
       query[kSecReturnData] = true
       var found: CFTypeRef?
       guard SecItemCopyMatching(query as CFDictionary, &found) == errSecSuccess, let data = found as? Data else {
@@ -86,17 +88,15 @@ enum AppItems {
     }
 
     private func write(_ item: some Encodable, as service: String) -> Bool {
-      guard let group = KeychainGroup.ofOurApps, let data = try? JSONEncoder().encode(item) else { return false }
+      guard var new = query(service), let data = try? JSONEncoder().encode(item) else { return false }
       remove(service)
-      var new = query(service)
-      new[kSecAttrAccessGroup] = group
       new[kSecValueData] = data
       new[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
       new[kSecAttrSynchronizable] = false
       return SecItemAdd(new as CFDictionary, nil) == errSecSuccess
     }
 
-    private func remove(_ service: String) { SecItemDelete(query(service) as CFDictionary) }
+    private func remove(_ service: String) { if let query = query(service) { SecItemDelete(query as CFDictionary) } }
   }
 #endif
 

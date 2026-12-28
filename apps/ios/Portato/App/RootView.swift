@@ -37,7 +37,7 @@ struct RootView: View {
       }
     }
     .modifier(NotificationCare(portato: portato, navigators: navigators))
-    .modifier(LegatoCare(portato: portato, navigators: navigators))
+    .modifier(LegatoCare(portato: portato))
     .modifier(KeepAwake(session: portato.session))
     .foldsKeyboard()
   }

@@ -36,7 +36,7 @@ struct PortatoPage: View {
             }
           }
           RowLine()
-          ButtonRow("Pair another computer", symbol: "plus") { isPairing = true }
+          ButtonRow("Connect another computer", symbol: "plus") { isPairing = true }
             .buttonStyle(.row)
         } note: {
           Text("Legato can use the models there, and nothing else.")
@@ -45,7 +45,7 @@ struct PortatoPage: View {
           Button("Use Portato") { app.pick(.portato) }.buttonStyle(.portato(scales: true))
         }
         // A new pairing asks the computer again, also when it is the same one.
-        ModelChoiceRows(provider: .portato).id(app.host?.pairedAt)
+        ModelChoiceRows(provider: .portato, connect: { isPairing = true }).id(app.host?.pairedAt)
       }
     }
     .sheet(isPresented: $isPairing) { PairSheet() }

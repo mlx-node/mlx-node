@@ -4750,6 +4750,32 @@ describe('a key for an app on a paired phone', () => {
     expect(ids(host)).toEqual([phone.body.deviceId, granted.body.deviceId]);
   });
 
+  it('manages neither the engine nor the models with the key of an app', async () => {
+    const calls: RemoteHostApiRequest[] = [];
+    const host = await createHostFixture({ initialMode: 'control', callRuntime: answering(calls) });
+    const phone = await pairPhone(host, 'control', PHONE_ID);
+    const app = await grant(host, phone.deviceToken);
+    for (const [method, path, body] of [
+      ['GET', 'host'],
+      ['GET', 'models'],
+      ['GET', 'catalog'],
+      ['GET', 'catalog/updates'],
+      ['GET', 'downloads'],
+      ['POST', 'downloads', { slug: 'qwen3.8-27b' }],
+      ['DELETE', `downloads/${JOB_ID}`],
+      ['POST', 'engine/start'],
+      ['POST', 'engine/stop'],
+    ] as const) {
+      const manage = { method, path: `/remote/manage/${path}` };
+      expect(await call(host, app.deviceToken, body, manage), `${method} ${path}`).toMatchObject({
+        status: 403,
+        type: 'models_only',
+      });
+    }
+    expect(calls).toEqual([]);
+    expect((await callManage(host, phone.deviceToken, 'GET', '/remote/manage/host')).status).toBe(200);
+  });
+
   it('takes a request only from a phone with Full control, while this host shares', async () => {
     const host = await createHostFixture({ initialMode: 'control' });
     const phone = await pairPhone(host, 'control', PHONE_ID);

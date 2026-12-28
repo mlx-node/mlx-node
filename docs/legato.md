@@ -133,7 +133,8 @@ No check changed a right text. The Claude models ran through the `claude` comman
 - With Portato on the same iPhone or iPad, "Connect with Portato" gets this key without a PIN. Legato opens Portato, the
   person taps Allow there, and Portato opens Legato again ([how](ios-app.md#a-key-for-legato)). `AppModel` takes the key
   when the app comes to the front, also when iOS ended Legato meanwhile, and then the setup goes on at its step. The key
-  ends when the computer forgets the phone or Legato, or when Portato on the phone forgets the computer.
+  ends when the computer forgets the phone or Legato, and when Portato on the phone forgets the computer while that
+  answers.
 - Without Portato, or with "Pair without it", Legato pairs by itself: a computer on the network, an address or a pairing
   code. Legato for Mac always pairs this way.
 - A request never changes the model that the computer has loaded, unless the person picked another one in Legato. When the

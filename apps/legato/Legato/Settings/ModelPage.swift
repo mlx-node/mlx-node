@@ -130,6 +130,8 @@ private struct SourceRow: View {
 /// The model for checks and the one for rewrites, from the list of the provider.
 struct ModelChoiceRows: View {
   let provider: Provider
+  /// For a computer that forgot this device.
+  var connect: (() -> Void)?
   @Environment(AppModel.self) private var app
   @State private var models: [ModelInfo] = []
   @State private var problem: WritingProblem?
@@ -149,8 +151,14 @@ struct ModelChoiceRows: View {
         RowLine()
         VStack(alignment: .leading, spacing: 10) {
           ProblemLine(text: "\(problem.title). \(problem.adviceHere)", tone: .warning)
-          Button("Try again") { Task { await load() } }
-            .buttonStyle(.portato(.secondary, wide: false, scales: true))
+          Group {
+            if case .notPaired = problem, let connect {
+              Button("Connect again", action: connect)
+            } else {
+              Button("Try again") { Task { await load() } }
+            }
+          }
+          .buttonStyle(.portato(.secondary, wide: false, scales: true))
         }
         .row()
       }

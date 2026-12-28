@@ -5022,7 +5022,8 @@ class of bug is deleted rather than mitigated. What remains:
 - **An app on a paired phone gets a key for the engine only, and nobody at the computer approves it.** Portato on the
   phone asks for it with its own token: `POST /remote/pair/app` and exactly `{app: "legato", deviceHostId}`, where the id
   is that of the app. Only a phone with Full control may ask, while sharing is on, and it may do more here than the key
-  it gets. The host sets the scope to `inference`, so an app cannot open Work and cannot give a key to another app.
+  it gets. The host sets the scope to `inference`, so an app cannot open Work and cannot give a key to another app. An
+  app is less than an "Engine only" device: `/remote/manage/*` answers it 403 `models_only`.
   - One key for each app of each phone. A new key replaces the older one, and also a phone's "Engine only" pairing with
     the same id (the app paired with a PIN before). It replaces no other device: the owner approved those.
   - An app ends with its phone: Revoke on the computer or Forget on the phone ends both in one write. The tokens are dead

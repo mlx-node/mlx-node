@@ -4,8 +4,6 @@ import SwiftUI
 /// Looks for the question of Legato when the app comes to the front, and shows it above everything else.
 struct LegatoCare: ViewModifier {
   let portato: Portato
-  let navigators: Navigators
-  @State private var isOpen = false
   @Environment(\.scenePhase) private var phase
 
   func body(content: Content) -> some View {
@@ -15,14 +13,7 @@ struct LegatoCare: ViewModifier {
       .onChange(of: phase, initial: true) { if phase == .active { look() } }
       // The end of the first pairing, too.
       .onChange(of: portato.session?.id) { look() }
-      .onChange(of: access.stage != nil) { _, asks in if asks { show() } else { isOpen = false } }
-      // Also for a drag down.
-      .onChange(of: isOpen) { if !isOpen { access.decline() } }
-      .sheet(isPresented: $isOpen) {
-        LegatoSheet(
-          stage: access.stage, hosts: access.hosts, host: access.host, pick: access.pick,
-          allow: { access.allow(openLegato: openLegato) }, close: access.decline)
-      }
+      .onChange(of: access.stage != nil) { _, asks in if asks { LegatoWindow.show(access) } }
   }
 
   private func look() {
@@ -30,14 +21,47 @@ struct LegatoCare: ViewModifier {
     guard let session = portato.session, !session.isDemo else { return }
     portato.legato.look(open: session.id)
   }
+}
 
-  private func show() {
-    if let session = portato.session { navigators.of(session).uncover() }
-    // The sheets, alerts and pickers of the pages stay. SwiftUI shows no second sheet over one of them.
-    let windows = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }
-    let covered = windows.compactMap(\.rootViewController).first { $0.presentedViewController != nil }
-    guard let covered else { return isOpen = true }
-    covered.dismiss(animated: true) { isOpen = portato.legato.stage != nil }
+/// SwiftUI shows no second sheet over an open one. In a window of its own, the question closes nothing: a sheet below it
+/// can have a text that is not saved.
+@MainActor private enum LegatoWindow {
+  private static var window: UIWindow?
+
+  static func show(_ access: LegatoAccess) {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    guard window == nil, let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+    else { return }
+    let page = UIHostingController(rootView: LegatoQuestion(access: access, end: end))
+    page.view.backgroundColor = .clear
+    let new = UIWindow(windowScene: scene)
+    new.windowLevel = .alert
+    new.rootViewController = page
+    new.makeKeyAndVisible()
+    window = new
+  }
+
+  private static func end() {
+    window?.isHidden = true
+    window = nil
+  }
+}
+
+private struct LegatoQuestion: View {
+  let access: LegatoAccess
+  let end: () -> Void
+  @State private var isReady = false
+
+  var body: some View {
+    // A drag down sets it, and ends the question before `onDismiss`: a window that stays takes each touch of the app.
+    let isOpen = Binding(get: { isReady && access.stage != nil }, set: { if !$0 { access.decline() } })
+    Color.clear
+      .onAppear { isReady = true }
+      .sheet(isPresented: isOpen, onDismiss: { if access.stage == nil { end() } }) {
+        LegatoSheet(
+          stage: access.stage, hosts: access.hosts, host: access.host, pick: access.pick,
+          allow: { access.allow(openLegato: openLegato) }, close: access.decline)
+      }
   }
 
   private func openLegato() async -> Bool {

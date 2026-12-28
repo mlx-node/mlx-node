@@ -72,13 +72,18 @@ function rowName(device: PairedClientDevice): string {
   return device.app === undefined ? device.name : APP_NAMES[device.app];
 }
 
+/** An app can do less than an "Engine only" device: it cannot start or stop the engine, or download a model. */
+function accessLabel(device: PairedClientDevice): string {
+  return device.app === undefined ? scopeLabel(device.scope) : 'Models only';
+}
+
 function deviceLine(device: PairedClientDevice, nearby: boolean): string {
   const seen = device.connected
     ? 'Online'
     : device.lastSeenAt !== null
       ? `Last seen ${formatRelativeTime(device.lastSeenAt)}`
       : 'Not connected yet';
-  const line = `${seen} · ${scopeLabel(device.scope)}`;
+  const line = `${seen} · ${accessLabel(device)}`;
   return nearby ? `${line} · Nearby` : line;
 }
 
@@ -185,7 +190,7 @@ function DeviceRow({ device, apps = [], phone, nearby, fresh, refresh }: DeviceR
         <span className={shared.rowActions}>
           {device.connected ? <LiveDot tone="success" size={6} label="Online" /> : null}
           <span className={styles.scope}>
-            <ScopeBadge scope={device.scope} />
+            <ScopeBadge scope={device.scope} label={accessLabel(device)} />
           </span>
           <ConfirmPopover
             trigger={{ kind: 'button', label: 'Revoke', size: 'sm', variant: 'ghost' }}

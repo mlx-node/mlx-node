@@ -1441,6 +1441,10 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       refuse(401, { type: 'unauthorized', message: 'Valid paired device token is required.' });
       return;
     }
+    if (authed.device.app !== undefined) {
+      refuse(403, { type: 'models_only', message: 'This key is only for the models of this host.' });
+      return;
+    }
 
     const method = req.method ?? '';
     const route = manageRoute(method, path);

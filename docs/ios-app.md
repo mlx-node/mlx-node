@@ -84,12 +84,15 @@ Portato       the sheet: "Let Legato use the models on Studio Mac?"
 Legato        saves the key as its own, and removes the item
 ```
 
-- The new key can use the models only (`scope: "inference"`). Legato never gets the token of Portato: with that one, an
-  app can run commands on the computer. `LegatoAccess` refuses an answer with another scope or from another host.
-- The computer lists Legato under this phone. Forget there, or in this app, ends both keys. Legato can be ended alone.
+- The new key can use the models only: its scope is `inference`, and the computer refuses it `/remote/manage/*` too.
+  Legato never gets the token of Portato: with that one, an app can run commands on the computer. `LegatoAccess` refuses
+  an answer with another scope or from another host.
+- The computer lists Legato under this phone. Revoke there ends both keys, and Legato can be ended alone. Forget in this
+  app ends both only when the computer answers: this app has no key any more to ask it again. Legato has its own Forget.
 - A link has no data, because any app can open one. Portato looks for a request when it starts, when it comes to the
   front, when a link opens it, and after a pairing. A request counts for 10 minutes, and "Not now" removes it.
-- The sheet closes what is open, as a tap on a notification does, and also the sheets and alerts of a page.
+- The sheet has a window of its own above the app (`LegatoCare`). It closes nothing: a sheet below it can have a text that
+  is not saved.
 - When the computer gave a key and Legato cannot get it, the app ends that key with `DELETE /remote/pair` and the new
   token. This covers a Keychain that does not take it, a wrong answer, and "Not now" while the computer still answers.
 - Only the two apps have the group. No extension can read it, and each item is for this device only. The Keychain

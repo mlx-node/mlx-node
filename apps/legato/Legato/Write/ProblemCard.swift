@@ -58,12 +58,12 @@ extension WritingProblem {
     }
   }
 
-  /// The page where the person can fix it. The list of the sources shows a computer that forgot this device, and a key
-  /// that the company refused, as ready: their own pages have the button that helps.
+  /// The page where the person can fix it. The list of the sources shows a key that the company refused as ready: its own
+  /// page has the button that helps.
   fileprivate var page: ProblemPage? {
     switch self {
     case .needsConsent(let provider): .consent(provider)
-    case .notPaired: .model(.portato)
+    case .notPaired: .connect
     case .wrongKey(let provider), .modelNotFound(let provider, _): .model(provider)
     default: isFixedInApp ? .model(nil) : nil
     }
@@ -75,6 +75,8 @@ enum ProblemPage: Hashable, Identifiable {
   /// The page of one source, or the list of all.
   case model(Provider?)
   case consent(Provider)
+  /// A computer forgot this device.
+  case connect
   var id: Self { self }
 }
 
@@ -86,6 +88,7 @@ extension View {
       switch page {
       case .model(let provider): ModelSheet(provider: provider)
       case .consent(let provider): ConsentPage(provider: provider)
+      case .connect: PairSheet()
       }
     }
   }

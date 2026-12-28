@@ -712,8 +712,10 @@ describe('RemoteStore apps on a paired phone', () => {
         name: 'iPhone',
         scope: 'inference',
         mobile: true,
+        app: 'legato',
       });
     }
+    expect(disk.store.authenticateDevice(phone.token)).not.toHaveProperty('app');
   });
 
   it('knows only a phone with Full control as the phone of an app', async () => {
