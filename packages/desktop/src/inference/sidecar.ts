@@ -232,8 +232,8 @@ export interface SidecarHost {
     reasoningEfforts?: readonly { readonly value: string; readonly label: string; readonly default?: true }[];
   }[];
   logDir: string | null;
-  /** With Standby on, loads the chat model in the background. */
-  wake(): void;
+  /** Sets Standby, and loads the chat model in the background when it is on. */
+  wake(on: boolean): void;
   close(opts?: { timeoutMs?: number }): Promise<void>;
 }
 
@@ -405,7 +405,8 @@ export async function handleSidecarRequest(host: SidecarHost, payload: unknown):
       // would break this channel with an error naming neither side.
       return host.models.map((model) => ({ name: model.name, path: model.path, modelType: model.modelType }));
     case 'wake':
-      host.wake();
+      // The switch can have changed after the host read it, and before the Control Panel could reach the host.
+      host.wake(sidecarStandbySetting());
       return {};
     default:
       throw new Error(`unknown op ${JSON.stringify(request.op)}`);

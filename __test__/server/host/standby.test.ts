@@ -18,13 +18,17 @@ function setup(change: Partial<StandbyDeps> = {}) {
   const loads: string[] = [];
   const applied: boolean[] = [];
   const lines: string[] = [];
+  /** A load waits for this before it asks if it is still wanted. */
+  const turn = { now: Promise.resolve() };
   const standby = createStandby({
     on: true,
     apply: (on) => applied.push(on),
     resident: () => memory.model,
     isDisplaced: () => memory.displaced,
     startModel: async () => 'start',
-    load: async (name) => {
+    load: async (name, isWanted) => {
+      await turn.now;
+      if (!isWanted()) return;
       loads.push(name);
       memory.model = name;
       memory.displaced = false;
@@ -34,7 +38,7 @@ function setup(change: Partial<StandbyDeps> = {}) {
     ...change,
   });
   const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
-  return { standby, memory, loads, applied, lines, settle };
+  return { standby, memory, loads, applied, lines, turn, settle };
 }
 
 describe('Standby', () => {
@@ -100,6 +104,43 @@ describe('Standby', () => {
   it('the idle clock loads nothing in a process that had no model: its load may be what crashes the engine', async () => {
     const { standby, loads, settle } = setup();
     standby.idle();
+    await settle();
+    expect(loads).toEqual([]);
+  });
+
+  it('a load that waited does not push out the model that a request loaded, and not after Standby went off', async () => {
+    for (const change of ['request', 'off', 'unload'] as const) {
+      const { standby, memory, loads, turn, settle } = setup();
+      let go = (): void => {};
+      turn.now = new Promise((resolve) => (go = resolve));
+      standby.wake();
+      await settle();
+      if (change === 'request') {
+        memory.model = 'other';
+        standby.loaded('other');
+      } else if (change === 'off') standby.set(false);
+      else standby.unloaded();
+      go();
+      await settle();
+      expect(loads, change).toEqual([]);
+    }
+  });
+
+  it('loads after the idle time when a model for images was there first', async () => {
+    const { standby, memory, loads, settle } = setup({ on: false });
+    memory.displaced = true;
+    standby.set(true);
+    await settle();
+    expect(loads).toEqual([]);
+    standby.idle();
+    await settle();
+    expect(loads).toEqual(['start']);
+  });
+
+  it('the start of the app does not undo an Unload', async () => {
+    const { standby, loads, settle } = setup();
+    standby.unloaded();
+    standby.wake();
     await settle();
     expect(loads).toEqual([]);
   });

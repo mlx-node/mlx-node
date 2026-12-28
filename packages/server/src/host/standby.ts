@@ -13,7 +13,8 @@ export interface StandbyDeps {
   isDisplaced: () => boolean;
   /** The chat model to start with while none was loaded in this process. */
   startModel: () => Promise<string | null>;
-  load: (name: string) => Promise<void>;
+  /** Waits for its turn, and asks `isWanted` then: a request can have loaded another model meanwhile. */
+  load: (name: string, isWanted: () => boolean) => Promise<void>;
   log?: (line: string) => void;
 }
 
@@ -35,6 +36,8 @@ export function createStandby(deps: StandbyDeps): Standby {
   let on = false;
   let last: string | null = null;
   let isParked = false;
+  /** A model for images was in the way of the first load. */
+  let isOwed = false;
   let loading = false;
 
   const load = async (find: () => Promise<string | null>): Promise<void> => {
@@ -42,7 +45,8 @@ export function createStandby(deps: StandbyDeps): Standby {
     loading = true;
     try {
       const name = await find();
-      if (name !== null && on && !isParked && deps.resident() !== name) await deps.load(name);
+      const used = last;
+      if (name !== null) await deps.load(name, () => on && !isParked && last === used && deps.resident() !== name);
     } catch (error) {
       log(`Standby could not load the model: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
@@ -50,14 +54,14 @@ export function createStandby(deps: StandbyDeps): Standby {
     }
   };
   const wake = (): void => {
-    if (!on) return;
-    isParked = false;
-    if (deps.resident() !== null || deps.isDisplaced()) return;
-    void load(async () => last ?? (await deps.startModel()));
+    if (!on || isParked || deps.resident() !== null) return;
+    isOwed = deps.isDisplaced();
+    if (!isOwed) void load(async () => last ?? (await deps.startModel()));
   };
   const set = (next: boolean): void => {
     if (next === on) return;
     on = next;
+    isParked = false;
     deps.apply(on);
     wake();
   };
@@ -73,9 +77,10 @@ export function createStandby(deps: StandbyDeps): Standby {
     },
     set,
     wake,
-    // Only a model that loaded before in this process: one that crashes the engine must not do it every ten minutes.
+    // Never the first load of a process that nobody asked for: a model that crashes the engine would do it again and
+    // again.
     idle: () => {
-      if (on && !isParked && last !== null) void load(async () => last);
+      if (on && !isParked && (last !== null || isOwed)) void load(async () => last ?? (await deps.startModel()));
     },
     loaded: (name) => {
       last = name;

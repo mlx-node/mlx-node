@@ -533,7 +533,7 @@ describe('createInferenceHost — lazy load on the first request', () => {
       });
     };
     expect([loads, host.health().weights?.idleReleaseSeconds]).toEqual([[], null]);
-    host.wake();
+    host.wake(true);
     await settled(1);
     expect(host.server.registry.get('alpha')).toBeDefined();
 

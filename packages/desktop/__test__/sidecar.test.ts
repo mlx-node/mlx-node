@@ -19,9 +19,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { AGENT_HOST_THINKING } from '@mlx-node/server/host/agent-thinking';
-import { afterEach, describe, expect, it } from 'vite-plus/test';
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
-import { writeCacheDiskSetting } from '../../server/src/host/inference-settings.js';
+import { writeCacheDiskSetting, writeStandbySetting } from '../../server/src/host/inference-settings.js';
 import { ModelsDirUnavailableError } from '../../server/src/host/paths.js';
 import { STARTUP_FAILURE_PREFIX } from '../src/inference/exit-codes.js';
 import {
@@ -331,16 +331,22 @@ describe('requests', () => {
   });
 
   it('wakes the host when the supervisor says that the engine is ready', async () => {
-    let wakes = 0;
-    const host = await realHost({ wake: () => void (wakes += 1) });
+    const wakes: boolean[] = [];
+    const home = mkdtempSync(join(tmpdir(), 'mlx-standby-'));
+    tempDirs.push(home);
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    await writeStandbySetting(join(home, '.mlx-node', 'desktop', 'inference-settings.json'), true);
+    const host = await realHost({ wake: (on) => void wakes.push(on) });
     const h = harness(async () => host);
     await runSidecar(h.deps);
-    expect(wakes).toBe(0);
+    expect(wakes).toEqual([]);
 
     h.deliver({ kind: 'mlx:request', id: 9, payload: { op: 'wake' } });
     await tick();
 
-    expect(wakes).toBe(1);
+    vi.unstubAllEnvs();
+    expect(wakes).toEqual([true]);
     expect(h.sent.at(-1)).toMatchObject({ kind: 'mlx:response', id: 9, ok: true });
   });
 

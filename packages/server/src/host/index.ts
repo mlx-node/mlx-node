@@ -449,10 +449,11 @@ export interface InferenceHost {
    */
   refreshModels(): Promise<void>;
   /**
-   * The host's program is ready. With Standby on this loads the chat model, in the background. It is no part of the
-   * start: a supervisor waits only a short time for a host to be ready, and a load can take longer.
+   * The host's program is ready, and Standby is as `on` says now. When it is on, this loads the chat model in the
+   * background. It is no part of the start: a supervisor waits only a short time for a host to be ready, and a load can
+   * take longer.
    */
-  wake(): void;
+  wake(on: boolean): void;
   /**
    * Stop accepting new HTTP and out-of-band load work, wait for every
    * out-of-band load already admitted, close the loaded models' SSD caches
@@ -1036,7 +1037,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     }
   };
 
-  const loadModel = (name: string): Promise<void> => {
+  const loadModel = (name: string, isWanted?: () => boolean): Promise<void> => {
     if (closeStarted) return Promise.reject(new InferenceHostClosedError());
     const assertListed = (): void => {
       if (!namesNow().includes(name)) throw new ModelNotFoundError(name, modelsDir, namesNow());
@@ -1055,6 +1056,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
       await server.modelWork.withModelLoad(() => {
         // The wait can be long, and a refresh can take the name off the list meanwhile.
         assertListed();
+        if (isWanted !== undefined && (closeStarted || !isWanted())) return;
         return controller.resolveModel(name);
       }, name);
     });
@@ -1127,9 +1129,12 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     server,
     health: () => server.health(),
 
-    loadModel,
+    loadModel: (name) => loadModel(name),
 
-    wake: () => standby.wake(),
+    wake: (on) => {
+      standby.set(on);
+      standby.wake();
+    },
 
     refreshModels,
 
