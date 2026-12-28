@@ -25,12 +25,14 @@ struct RootView: View {
       }
     }
     .onAppear(perform: begin)
+    .onOpenURL { _ in app.lookAtPortato() }
     .onReceive(NotificationCenter.default.publisher(for: Self.unlock)) { _ in begin() }
     .onChange(of: phase) { _, phase in
       switch phase {
       case .active:
         begin()
         app.refresh()
+        app.lookAtPortato()
         // A paired computer names its relay in the answer, for the next time away from home.
         app.engine.warmUp()
         // The files are closed while the device is locked.

@@ -425,8 +425,8 @@ struct PanelModelTests {
     #expect(engine.asked.isEmpty)
     model.show(model.recent[0])
     model.start()
-    await wait { engine.asked == ["main: Gate 17"] && model.copyable != nil }
-    #expect(model.recent.map(\.isUnsent) == [false])
+    // The answer can be copied a moment before its text is in the list.
+    await wait { engine.asked == ["main: Gate 17"] && model.recent.map(\.isUnsent) == [false] }
   }
 
   /// The person changed the text of another app, and then selected something else.

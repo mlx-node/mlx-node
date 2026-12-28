@@ -62,7 +62,8 @@
         vault: HostVault(defaults: hosts(), isReadOnly: true),
         engine: PreviewWritingEngine(), drafts: DraftStore(folder: nil, drafts: isNew ? [] : drafts),
         setup: SetupState(
-          keyboard: isNew ? .missing : .ready, isTranslateSeen: screen == "settings", isFirstRunOver: !isNew))
+          keyboard: isNew ? .missing : .ready, isTranslateSeen: screen == "settings", isFirstRunOver: !isNew),
+        hasPortato: screen == "model-connect")
       route(app)
       return app
     }
@@ -88,7 +89,8 @@
       case "model": (app.tab, app.settingsPath) = (.settings, [.model])
       case "model-key", "consent": (app.tab, app.settingsPath) = (.settings, [.model, .provider(.claude)])
       case "model-new-key": (app.tab, app.settingsPath) = (.settings, [.model, .provider(.gemini)])
-      case "model-portato": (app.tab, app.settingsPath) = (.settings, [.model, .provider(.portato)])
+      case "model-connect", "model-no-computer", "model-portato":
+        (app.tab, app.settingsPath) = (.settings, [.model, .provider(.portato)])
       case "model-two-computers":
         (app.tab, app.settingsPath) = (.settings, [.model, .provider(.portato)])
         app.use(host)
@@ -157,13 +159,22 @@
 
     var body: some View {
       PairPages(
+        hasPortato: Demo.screen.hasPrefix("pair-connect"),
         hosts: [
           NearbyHost(id: "1", name: "Studio Mac", deviceKind: "mac", canPair: true),
           NearbyHost(id: "2", name: "spark-living-room", deviceKind: "dgx-spark", canPair: true),
           NearbyHost(id: "3", name: "Office Mac", deviceKind: "mac", canPair: false),
         ], isDenied: Demo.screen == "pair-denied", stage: stage, asked: Demo.host.name,
-        foundCode: Demo.screen == "pair-typed" ? nil : "4F7A-09C2", send: { _ in play() },
+        foundCode: Demo.screen == "pair-typed" ? nil : "4F7A-09C2", connect: connect, find: {}, send: { _ in play() },
         submit: { _, pin in check(pin) }, again: play, cancel: { stage = nil }, close: { stage = nil })
+    }
+
+    /// `pair-connect` ends with the connected computer, and `pair-connect-failed` does not find Portato.
+    private func connect() async -> Bool {
+      try? await Task.sleep(for: .seconds(1))
+      if Demo.screen == "pair-connect-failed" { return false }
+      stage = .paired(Demo.host)
+      return true
     }
 
     private func play() {

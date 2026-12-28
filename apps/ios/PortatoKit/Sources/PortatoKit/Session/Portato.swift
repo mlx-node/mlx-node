@@ -7,6 +7,7 @@ import PortatoPush
 public final class Portato {
   public let vault: HostVault
   public let push: PushRegistration
+  public let legato: LegatoAccess
   public let pages: KeptPages
   public private(set) var session: HostSession?
 
@@ -25,6 +26,7 @@ public final class Portato {
     copies: URL? = PersonalStore.copies
   ) {
     self.vault = vault
+    legato = LegatoAccess(vault: vault)
     self.pages = pages
     self.defaults = defaults
     self.copies = copies
@@ -40,6 +42,7 @@ public final class Portato {
     /// Opens a session that is not in the vault: a debug screen.
     public init(demo session: HostSession, defaults: UserDefaults = .standard) {
       vault = HostVault()
+      legato = LegatoAccess(vault: vault)
       pages = KeptPages()
       self.defaults = defaults
       copies = nil

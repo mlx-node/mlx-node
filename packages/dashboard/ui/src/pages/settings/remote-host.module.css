@@ -114,6 +114,17 @@
   place-items: center;
 }
 
+.scope {
+  display: inline-flex;
+}
+
+/* The line of the row says the access too, so a narrow card gives the room of the badge to the name. */
+@container (max-width: 440px) {
+  .scope {
+    display: none;
+  }
+}
+
 .devices li:has([data-fresh]) {
   overflow: clip;
   interpolate-size: allow-keywords;

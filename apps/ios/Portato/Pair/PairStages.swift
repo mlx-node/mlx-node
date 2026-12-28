@@ -111,11 +111,12 @@ struct PairStages: View {
   }
 }
 
-/// One centered stage: a picture, a title, a text and the buttons at the end.
-struct StagePage<Picture: View, Actions: View>: View {
+/// One centered stage: a picture, a title, a text, what there is to pick, and the buttons at the end.
+struct StagePage<Picture: View, Choices: View, Actions: View>: View {
   let title: String
   var text: String?
   @ViewBuilder let picture: Picture
+  @ViewBuilder let choices: Choices
   @ViewBuilder let actions: Actions
 
   var body: some View {
@@ -124,6 +125,7 @@ struct StagePage<Picture: View, Actions: View>: View {
         picture.frame(minHeight: 84)
         Text(title).font(.display(.title3)).accessibilityAddTraits(.isHeader)
         if let text { Text(text).font(.ui(.subheadline)).foregroundStyle(Theme.secondary) }
+        choices
       }
       .multilineTextAlignment(.center)
       .frame(maxWidth: 420)
@@ -137,7 +139,18 @@ struct StagePage<Picture: View, Actions: View>: View {
         .frame(maxWidth: 420)
         .padding(.horizontal, 24)
         .padding(.vertical, 12)
+        .frame(maxWidth: .infinity)
+        // A page that is longer than the sheet goes under the buttons.
+        .background(Theme.surface)
     }
+  }
+}
+
+extension StagePage where Choices == EmptyView {
+  init(
+    title: String, text: String? = nil, @ViewBuilder picture: () -> Picture, @ViewBuilder actions: () -> Actions
+  ) {
+    self.init(title: title, text: text, picture: picture, choices: { EmptyView() }, actions: actions)
   }
 }
 

@@ -169,14 +169,14 @@ jobs:
             local has
             # A bundle without entitlements prints nothing.
             has=$(codesign -d --entitlements - --xml "$1" 2> /dev/null | plutil -convert json -o - -) || has='{}'
-            jq -e --arg own "$TEAM.ai.mlxnode.ios" "$2" <<< "$has" > /dev/null \
+            jq -e --arg own "$TEAM.ai.mlxnode.ios" --arg apps "$TEAM.ai.mlxnode.apps" "$2" <<< "$has" > /dev/null \
               || { echo "::error::${1##*/} lost entitlements in the export"; jq . <<< "$has"; exit 1; }
           }
           # A new Keychain item goes to the first group, and the pairing secrets belong in the app's own one.
           check "$APP" '
             .["aps-environment"] == "production"
             and .["com.apple.developer.usernotifications.time-sensitive"] == true
-            and .["keychain-access-groups"][:2] == [$own, $own + ".push"]'
+            and .["keychain-access-groups"][:3] == [$own, $own + ".push", $apps]'
           check "$APP/PlugIns/PortatoNotify.appex" '.["keychain-access-groups"] | index($own + ".push") != null'
 
       - name: Upload

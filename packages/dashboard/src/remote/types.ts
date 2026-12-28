@@ -112,6 +112,9 @@ export interface OutgoingPairRequest {
   savedHostId: string | null;
 }
 
+/** An app on a paired phone that has a key of its own, for this computer's models only. */
+export type PairedApp = 'legato';
+
 export interface PairedClientDevice {
   id: string;
   name: string;
@@ -125,6 +128,10 @@ export interface PairedClientDevice {
   connected: boolean;
   /** This computer sends it a push when a request waits for the person. */
   push?: true;
+  /** Set together with `on`: this is not a device, but an app that got its key through a paired phone. */
+  app?: PairedApp;
+  /** The id of the phone's own record. The app loses its access with it. */
+  on?: string;
 }
 
 export interface DiscoveredPeer {
@@ -661,7 +668,8 @@ function isPairedClientDevice(value: unknown): value is PairedClientDevice {
     isFiniteNumberOrNull(value.lastSeenAt) &&
     isStringOrNull(value.peerHostId) &&
     typeof value.connected === 'boolean' &&
-    (value.push === undefined || value.push === true)
+    (value.push === undefined || value.push === true) &&
+    (value.app === undefined ? value.on === undefined : value.app === 'legato' && typeof value.on === 'string')
   );
 }
 

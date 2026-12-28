@@ -437,7 +437,7 @@ struct PortatoTests {
     let (names, sink) = AsyncStream.makeStream(of: String?.self)
     let model = PortatoModel(
       hostId: "h", hostName: "Studio", choice: ModelChoice(), transport: transport,
-      engine: PortatoEngine(learned: { facts in sink.yield(facts.answering.map(facts.name)) }))
+      engine: PortatoEngine(learned: { facts in sink.yield(facts.rows.first { $0.id == facts.answering }?.name) }))
     #expect(await model.answer(rewrite).all().values == ["OK"])
     var iterator = names.makeAsyncIterator()
     #expect(await iterator.next() == String?.none)
@@ -493,7 +493,32 @@ struct PortatoTests {
     let models = try await model(transport).models()
     #expect(models.map(\.id) == ["beta-35b-Q4", "alpha-8b", "gamma"])
     #expect(models[0].name == "Beta 35B" && models[0].detail == "Loaded now" && models[0].isDefaultForChecks)
+    #expect(models.map(\.build) == ["Q4", nil, nil])
   }
+
+  @Test func twoBuildsOfAModelHaveOneName() async throws {
+    let list = Recorded(
+      body: """
+        {"data":[{"id":"Qwen4-35B-A3B-UD-Q4_K_XL","base":"Qwen4-35B-A3B","variant":"UD-Q4_K_XL"},
+        {"id":"Qwen4-35B-A3B-UD-Q6_K","base":"Qwen4-35B-A3B","variant":"UD-Q6_K"}]}
+        """)
+    let transport = FakeTransport(byPath: [
+      "/v1/models": list, "/v1/health": health(#""Qwen4-35B-A3B-UD-Q6_K""#, last: "{}"),
+    ])
+    let models = try await model(transport).models()
+    #expect(models.map(\.name) == ["Qwen 4 35B-A3B", "Qwen 4 35B-A3B"])
+    #expect(models.map(\.build) == ["UD-Q6_K", "UD-Q4_K_XL"] && models.map(\.detail) == ["Loaded now", ""])
+  }
+
+  @Test(arguments: [
+    ("Qwen4-35B-A3B", "Qwen 4 35B-A3B"), ("qwen4-35b-a3b", "Qwen 4 35B-A3B"), ("Qwen3.8-27B", "Qwen 3.8 27B"),
+    ("Qwen3.8-Flash-Next", "Qwen 3.8 Flash Next"), ("Muse-Glimmer-1.5-30B", "Muse Glimmer 1.5 30B"),
+    ("Hy4-flash", "Hy 4 Flash"), ("Gemma-4-12B", "Gemma 4 12B"), ("gemma-4-26b-a4b-it", "Gemma 4 26B-A4B it"),
+    ("Nemotron-3.5-Lightning-30B-A3B", "Nemotron 3.5 Lightning 30B-A3B"), ("LFM2.5-1.2B", "LFM 2.5 1.2B"),
+    ("Agents-A1-35B", "Agents A1 35B"), ("mlx-community/Qwen3-8B", "Qwen 3 8B"), ("Beta 35B", "Beta 35B"), ("", ""),
+    ("-", "-"),
+  ])
+  func aModelHasANameToRead(_ base: String, _ name: String) { #expect(ModelTitle.words(base) == name) }
 
   @Test func errorsAreThoseOfAComputer() async {
     let missing = error(404, #"{"error":{"type":"not_found_error","message":"no model"}}"#)

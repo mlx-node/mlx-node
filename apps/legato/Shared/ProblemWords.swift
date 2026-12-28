@@ -73,7 +73,7 @@ nonisolated extension WritingProblem {
     case .engineOff: "Start the engine in Portato on that computer."
     case .engineStarting: "This can take a minute."
     case .noModel: "Download a model in Portato on that computer."
-    case .notPaired: "Open Legato, and pair the computer again."
+    case .notPaired: "Open Legato, and connect the computer again."
     case .sharingOff: "In Portato on that computer, open Settings › Remote and turn on sharing."
     case .other(let message): message
     }

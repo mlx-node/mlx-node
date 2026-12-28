@@ -100,10 +100,9 @@ struct PortatoModel: TextModel {
       if facts.rows.isEmpty { throw WritingProblem.noModel(name: hostName) }
       let answering = facts.answering
       let models = facts.rows.map { row in
-        let name = facts.name(row.id)
         let isOwn = row.id == answering
         return ModelInfo(
-          id: row.id, name: name, detail: row.id == facts.loaded ? "Loaded now" : name == row.id ? "" : row.variant,
+          id: row.id, name: row.name, build: row.build, detail: row.id == facts.loaded ? "Loaded now" : "",
           isDefaultForChecks: isOwn, isDefaultForRewrites: isOwn)
       }
       return models.filter(\.isDefaultForChecks) + models.filter { !$0.isDefaultForChecks }
@@ -121,6 +120,9 @@ actor PortatoEngine {
     var variant: String
     /// The least thinking first. Empty when the model has no levels.
     var efforts: [String]
+
+    var name: String { ModelTitle.words(base) }
+    var build: String? { variant.isEmpty ? nil : variant }
   }
 
   struct Facts: Sendable, Equatable {
@@ -130,12 +132,6 @@ actor PortatoEngine {
     var start: String?
     /// The model that will answer, when that is known.
     var answering: String?
-
-    /// The name of a model for a person: without its build when there is only one build of it.
-    func name(_ id: String) -> String {
-      guard let row = rows.first(where: { $0.id == id }) else { return id }
-      return rows.count { $0.base == row.base } == 1 ? row.base : id
-    }
 
     /// A check runs at each pause and must be quick. A rewrite thinks a little: without that, a small model adds
     /// sentences, or writes about the task in place of the text.

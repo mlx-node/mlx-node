@@ -6,6 +6,7 @@
  * - `GET  /remote/info`  — public PQ-bound host identity & capabilities
  * - `POST /remote/pair`  — single-use PIN exchange for a scoped device token
  * - `DELETE /remote/pair` — authenticated: the device ends its own pairing (Forget on the device)
+ * - `POST /remote/pair/app` — authenticated, a device with Full control: a key for another app on it, models only
  * - `POST /remote/pair/request` — ask this Mac's user to approve pairing (shows the PIN on approve)
  * - `GET  /remote/pair/request?wait=<s>` — long-poll the request's status (secret in a header)
  * - `DELETE /remote/pair/request` — the client withdraws its request
@@ -75,7 +76,14 @@ import {
 import { parsePushRegistration } from './push.js';
 import { allowInsecureRelay, isRelayKey, parseRelayUrl, type RelayEndpoint } from './relay/address.js';
 import type { RemotePath } from './relay/dialer.js';
-import type { AuthenticatedDevice, PairRequestClientView, RemoteStore } from './store.js';
+import {
+  isPairedApp,
+  parsePeerHostId,
+  type AuthenticatedDevice,
+  type NewPairedDevice,
+  type PairRequestClientView,
+  type RemoteStore,
+} from './store.js';
 import { acceptWebSocketUpgrade, createWsRpcPort, rejectHttpUpgrade, type WsOptions } from './ws.js';
 
 const MAX_PAIR_BODY_BYTES = 16 * 1024;
@@ -92,6 +100,8 @@ const MAX_CONCURRENT_MANAGE_CALLS = 24;
 const MANAGE_BODY_TIMEOUT_MS = 5_000;
 const MAX_PUSH_BODY_BYTES = 4 * 1024;
 const PUSH_BODY_TIMEOUT_MS = 5_000;
+const MAX_PAIR_APP_BODY_BYTES = 4 * 1024;
+const PAIR_APP_BODY_TIMEOUT_MS = 5_000;
 const INTEGER_QUERY_RE = /^-?\d+$/;
 
 /** The request secret travels only in this header, never in a URL, so it never lands in a log. */
@@ -617,6 +627,9 @@ function declaresBody(headers: IncomingHttpHeaders): boolean {
   return headers['transfer-encoding'] !== undefined || (length !== undefined && length !== '0');
 }
 
+/** What the key of an app may ask the engine. It also exposes calls that unload the models of everybody. */
+const APP_ENGINE_CALLS: ReadonlySet<string> = new Set(['GET /v1/models', 'GET /v1/health', 'POST /v1/messages']);
+
 /** `/v1/models/refresh` is for this host's own app. */
 function isInferenceProxyPath(pathname: string): boolean {
   if (pathname === '/v1/models/refresh') return false;
@@ -773,6 +786,33 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     return { token, device };
   };
 
+  /** The phone with Full control that asks, or null once it is refused. */
+  const admitController = (
+    req: IncomingMessage,
+    refuse: (status: number, type: string, message: string) => void,
+    controlRequired: string,
+  ): AuthenticatedDevice | null => {
+    if (getMode() === 'off') {
+      refuse(403, 'sharing_disabled', 'Remote access is disabled on this host.');
+      return null;
+    }
+    const device = authenticateRequest(req.headers)?.device ?? null;
+    if (device === null) {
+      refuse(401, 'unauthorized', 'Valid paired device token is required.');
+      return null;
+    }
+    if (!mayControl(device)) {
+      refuse(403, 'control_required', controlRequired);
+      return null;
+    }
+    return device;
+  };
+
+  const refuseApp = (req: IncomingMessage, res: ServerResponse): void => {
+    const error = { type: 'models_only', message: 'This key is only for the models of this host.' };
+    sendJson(res, 403, { error }, declaresBody(req.headers) ? { connection: 'close' } : undefined);
+  };
+
   const disconnectDevice = (deviceId: string): void => {
     for (const pending of Array.from(pendingUpgrades)) {
       if (pending.deviceId === deviceId) pending.abort(401, 'Unauthorized');
@@ -805,6 +845,23 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       pairingOpen: mode !== 'off' && activePairing !== null && activePairing.requestId === null,
     };
     sendJson(res, 200, payload);
+  };
+
+  const sendNewDevice = (res: ServerResponse, { device, deviceToken, replacedDeviceIds }: NewPairedDevice): void => {
+    sendJson(res, 200, {
+      deviceId: device.id,
+      deviceToken,
+      scope: device.scope,
+      hostId: identity.hostId,
+      name: getHostName(),
+      certFingerprint256: identity.certFingerprint256,
+      identityPubKeyPem: identity.identityPubKeyPem,
+      certBindingSignature: identity.certBindingSignature,
+      shortCode: identity.shortCode,
+      ...relayReplyField(),
+      ...deviceKindReplyField(),
+    });
+    for (const deviceId of replacedDeviceIds) disconnectDevice(deviceId);
   };
 
   const handlePairRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -884,23 +941,10 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       return;
     }
 
-    sendJson(res, 200, {
-      deviceId: consumed.device.id,
-      deviceToken: consumed.deviceToken,
-      scope: consumed.device.scope,
-      hostId: identity.hostId,
-      name: getHostName(),
-      certFingerprint256: identity.certFingerprint256,
-      identityPubKeyPem: identity.identityPubKeyPem,
-      certBindingSignature: identity.certBindingSignature,
-      shortCode: identity.shortCode,
-      ...relayReplyField(),
-      ...deviceKindReplyField(),
-    });
-    for (const deviceId of consumed.replacedDeviceIds) disconnectDevice(deviceId);
+    sendNewDevice(res, consumed);
   };
 
-  /** Ends the pairing of the token that asks, so a device can only remove itself. */
+  /** Ends the pairing of the token that asks, so a device can only remove itself and the apps on it. */
   const handleUnpairRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const token = extractDeviceToken(req.headers);
     const device = token === null ? null : store.authenticateDevice(token);
@@ -908,11 +952,58 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
       return;
     }
-    // The token is dead before the write ends, so the connections end now, whatever the write does.
+    // The tokens are dead before the write ends, so the connections end now, whatever the write does.
+    const endedIds = store.idsEndedWith(device.id);
     const saved = store.revokeDevice(device.id);
-    disconnectDevice(device.id);
+    for (const deviceId of endedIds) disconnectDevice(deviceId);
     await saved;
     sendJson(res, 200, { ok: true });
+  };
+
+  /** Nobody at this computer approves the app: the phone that asks may do more here than the key it gets. */
+  const handlePairAppRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    // An unread body stays in the socket, where it would be read as the next request.
+    const closing = declaresBody(req.headers) ? { connection: 'close' } : undefined;
+    const refuse = (status: number, type: string, message: string): void => {
+      sendJson(res, status, { error: { type, message } }, closing);
+    };
+    const admit = (): AuthenticatedDevice | null =>
+      admitController(req, refuse, 'Connecting an app needs Full control of this host.');
+
+    if ((req.method ?? 'GET').toUpperCase() !== 'POST') {
+      refuse(405, 'method_not_allowed', 'Method not allowed.');
+      return;
+    }
+    if (admit() === null) return;
+
+    const read = await readJsonBody(req, MAX_PAIR_APP_BODY_BYTES, PAIR_APP_BODY_TIMEOUT_MS);
+    if (!read.ok) {
+      refuse(read.status, read.status === 413 ? 'payload_too_large' : 'invalid_request', read.error);
+      return;
+    }
+    const body = isRecord(read.data) ? read.data : {};
+    if (typeof body.app === 'string' && !isPairedApp(body.app)) {
+      refuse(400, 'unknown_app', 'This host does not know this app.');
+      return;
+    }
+    const appHostId = parsePeerHostId(body.deviceHostId);
+    if (!isPairedApp(body.app) || appHostId === null || Object.keys(body).length !== 2) {
+      refuse(
+        400,
+        'invalid_request',
+        'The request body must be exactly { "app", "deviceHostId" }, with an id of 32 hex characters.',
+      );
+      return;
+    }
+    // The body may have taken seconds: the phone can be removed, or sharing switched off, by now.
+    const phone = admit();
+    if (phone === null) return;
+    const granted = await store.grantApp(phone.id, body.app, appHostId);
+    if (!granted.ok) {
+      refuse(granted.status, granted.status === 401 ? 'unauthorized' : 'invalid_request', granted.error);
+      return;
+    }
+    sendNewDevice(res, granted);
   };
 
   const pairRequestWaits = new Map<string, number>();
@@ -1125,26 +1216,11 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       sendJson(res, status, { error: { type, message } }, closing);
     };
     const refuseToken = (): void => refuse(401, 'unauthorized', 'Valid paired device token is required.');
-    /** The phone that may register, or null once it is refused. */
     const admit = (): AuthenticatedDevice | null => {
-      if (getMode() === 'off') {
-        refuse(403, 'sharing_disabled', 'Remote access is disabled on this host.');
-        return null;
-      }
-      const device = authenticateRequest(req.headers)?.device ?? null;
-      if (device === null) {
-        refuseToken();
-        return null;
-      }
-      if (!mayControl(device)) {
-        refuse(403, 'control_required', 'Notifications need Full control of this host.');
-        return null;
-      }
-      if (!device.mobile) {
-        refuse(403, 'mobile_only', 'Only a phone or a tablet gets notifications from this host.');
-        return null;
-      }
-      return device;
+      const device = admitController(req, refuse, 'Notifications need Full control of this host.');
+      if (device === null || device.mobile) return device;
+      refuse(403, 'mobile_only', 'Only a phone or a tablet gets notifications from this host.');
+      return null;
     };
 
     const method = (req.method ?? 'GET').toUpperCase();
@@ -1204,6 +1280,11 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     const authed = authenticateRequest(req.headers);
     if (authed === null) {
       sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
+      return;
+    }
+
+    if (authed.device.app !== undefined) {
+      refuseApp(req, res);
       return;
     }
 
@@ -1339,7 +1420,8 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       return;
     }
 
-    sendJson(res, 200, series);
+    // An app needs the model that this host loaded last, and not the use of others.
+    sendJson(res, 200, authed.device.app === undefined ? series : { loads: series.loads });
   };
 
   /** `path` is the raw text after {@link MANAGE_PREFIX}: nothing here may decode or normalize it. */
@@ -1365,6 +1447,10 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     const authed = authenticateRequest(req.headers);
     if (authed === null) {
       refuse(401, { type: 'unauthorized', message: 'Valid paired device token is required.' });
+      return;
+    }
+    if (authed.device.app !== undefined) {
+      refuseApp(req, res);
       return;
     }
 
@@ -1479,6 +1565,11 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     const device = authenticateRequest(req.headers)?.device ?? null;
     if (device === null) {
       sendJson(res, 401, { error: { type: 'unauthorized', message: 'Valid paired device token is required.' } });
+      return;
+    }
+
+    if (device.app !== undefined && !APP_ENGINE_CALLS.has(`${req.method ?? ''} ${parsedUrl.pathname}`)) {
+      refuseApp(req, res);
       return;
     }
 
@@ -1688,6 +1779,19 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       void handle(req, res).catch(() => {
         if (!res.headersSent && !res.destroyed) {
           sendJson(res, 500, { error: { type: 'internal_error', message: 'Internal pairing error.' } });
+        }
+      });
+      return;
+    }
+    if (pathname === '/remote/pair/app') {
+      void handlePairAppRequest(req, res).catch(() => {
+        if (!res.headersSent && !res.destroyed) {
+          sendJson(
+            res,
+            500,
+            { error: { type: 'internal_error', message: 'Internal pairing error.' } },
+            { connection: 'close' },
+          );
         }
       });
       return;

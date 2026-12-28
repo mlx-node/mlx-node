@@ -318,6 +318,7 @@ export {
   type ManagedModelsResponse,
   type OutgoingPairRequest,
   type OutgoingPairStatus,
+  type PairedApp,
   type PairedClientDevice,
   type PairHostRequest,
   type PairingSessionInfo,

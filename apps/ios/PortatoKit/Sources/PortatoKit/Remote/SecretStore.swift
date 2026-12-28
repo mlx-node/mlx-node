@@ -6,6 +6,11 @@ import Synchronization
 struct HostSecrets: Sendable, Codable, Equatable {
   var token: String
   var relay: RelayRoute?
+
+  /// The new token in the answer to a pairing. Nil when it cannot stand in a header.
+  static func token(in answer: JSON) -> String? {
+    answer.deviceToken.string.flatMap { $0.isEmpty || $0.contains(where: \.isWhitespace) ? nil : $0 }
+  }
 }
 
 protocol SecretStore: Sendable {

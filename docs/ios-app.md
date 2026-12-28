@@ -69,6 +69,35 @@ certificate on a host outside the local network.
 The token and the relay key are in the Keychain, for this device only, in the app's own Keychain group. The notification
 extension cannot read them.
 
+## A key for Legato
+
+[Legato](legato.md), the writing assistant on the same iPhone or iPad, can use the models of a computer that this app is
+paired with. It needs no PIN: the person taps Allow here, and the computer gives a second key.
+
+```
+Legato        request (id, its device id, date)  ──►  Keychain, group ai.mlxnode.apps
+              opens ai.mlxnode.ios://
+Portato       the sheet: "Let Legato use the models on Studio Mac?"
+              Allow ──► POST /remote/pair/app, with the token of Portato, directly or over the relay
+              the new key  ──►  Keychain, group ai.mlxnode.apps
+              opens ai.mlxnode.legato://
+Legato        saves the key as its own, and removes the item
+```
+
+- The new key can use the models only: its scope is `inference`, and the computer takes only the calls that Legato needs
+  ([the list](dashboard.md)). Legato never gets the token of Portato: with that one, an app can run commands on the
+  computer. `LegatoAccess` refuses an answer with another scope or from another host.
+- The computer lists Legato under this phone. Revoke there ends both keys, and Legato can be ended alone. Forget in this
+  app ends both only when the computer answers: this app has no key any more to ask it again. Legato has its own Forget.
+- A link has no data, because any app can open one. Portato looks for a request when it starts, when it comes to the
+  front, when a link opens it, and after a pairing. A request counts for 10 minutes, and "Not now" removes it.
+- The sheet has a window of its own above the app (`LegatoCare`). It closes nothing: a sheet below it can have a text that
+  is not saved.
+- When the computer gave a key and Legato cannot get it, the app ends that key with `DELETE /remote/pair` and the new
+  token. This covers a Keychain that does not take it, a wrong answer, and "Not now" while the computer still answers.
+- Only the two apps have the group. No extension can read it, and each item is for this device only. The Keychain
+  outlives an app, so Legato takes only the answer to the request whose id is in its own defaults.
+
 ## Rules
 
 - The host can be newer than the app. Read each field from `JSON` with a default, and draw nothing for an unknown kind.
@@ -387,13 +416,14 @@ a push ──► PortatoNotify ──► iOS ──► Notifications (App/Notifi
 
 | Entitlement                                            | App                                                       | `PortatoNotify`              |
 | ------------------------------------------------------ | --------------------------------------------------------- | ---------------------------- |
-| `keychain-access-groups`                               | `<team>.ai.mlxnode.ios`, then the shared group            | `<team>.ai.mlxnode.ios.push` |
+| `keychain-access-groups`                               | `<team>.ai.mlxnode.ios`, then the two shared groups       | `<team>.ai.mlxnode.ios.push` |
 | `aps-environment`                                      | `development`; a build for the App Store has `production` | none                         |
 | `com.apple.developer.usernotifications.time-sensitive` | yes                                                       | none                         |
 
 The app's own group must stay the first one: a new Keychain item goes there, and the pairing secrets must not reach the
-extension. Only the push keys are in the shared group, readable after the first unlock. `PushKeychain` finds the team's
-prefix at run time, because an unsigned archive has no build setting for it.
+extension. Only the push keys are in the group with the extension, readable after the first unlock. The other shared
+group, `<team>.ai.mlxnode.apps`, is the one with Legato. `KeychainGroup` finds the team's prefix at run time, because an
+unsigned archive has no build setting for it.
 
 ## The demo
 
@@ -571,7 +601,7 @@ yarn workspace @mlx-node/desktop dev:remote-host --auto-approve
 
 It listens on port 18443, shows itself over Bonjour as "Dev host", and prints the PIN and the verification code. The
 iOS Simulator reaches it at `127.0.0.1`. Useful flags: `--scope inference` (a phone still gets Full control), `--pin` (prints a whole pairing code),
-`--relay` and `--relay-only`. While it runs, it takes commands such as `off`, `control`, `devices`, `forget` and `drop` to try a lost link.
+`--relay` and `--relay-only`. While it runs, it takes commands such as `off`, `control`, `devices`, `forget`, `forget apps` (only Legato on each phone) and `drop` to try a lost link.
 
 Some words in a prompt start a scripted scene: `run`, `edit`, `plan`, `question`, `mcp`, `slow`, `long`, `diff`,
 `background`, `agentview`, `twoagents`, `picture`, `leftpad`, `genui`, `genui-broken`, `/goal <text>`.
@@ -586,7 +616,8 @@ PORTATO_LIVE=1 swift test --package-path apps/ios/PortatoKit --filter LiveHostTe
 ```
 
 `everyAction` there uses each action of the table above, except the email, and reads the host's answer. `pictures` goes
-through the Images page. `uploadAndSend` breaks the link in the middle of an upload, directly and over the relay, and
+through the Images page. `aKeyForLegato` gets a key for Legato, directly and over the relay, sees that it may not control,
+and that it ends alone and with the phone. `uploadAndSend` breaks the link in the middle of an upload, directly and over the relay, and
 compares the file on the host.
 
 #### Pushes in the Simulator
@@ -628,6 +659,10 @@ finished upload and one that runs, and `chat-upload` has a video that only Work 
 views, settled; `chat-ui-live` plays one while it streams; `chat-ui-broken` has views that did not draw. `sidebar-offline` opens the
 sidebar with kept pages while the computer does not answer. They look like
 a real paired computer. They are not the demo that people open with "Try the demo".
+
+The question of Legato has `legato` and `legato-several` (more than one computer), each also with `-working` and `-away`
+(no answer), then `legato-off`, `legato-unpaired`, `legato-old`, `legato-keychain` and `legato-refused` for the problems,
+and `legato-done` for a Legato that cannot be opened.
 
 Personal has these screens:
 

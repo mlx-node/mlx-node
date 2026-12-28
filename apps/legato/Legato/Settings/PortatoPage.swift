@@ -13,23 +13,18 @@ struct PortatoPage: View {
   var body: some View {
     GroupPage(title: "Portato") {
       if hosts.isEmpty {
-        Text(
-          """
-          Portato is a free app that runs the model on your own Mac or Spark. Pair it with Legato, and your \
-          texts are checked there.
-          """
-        )
-        .foregroundStyle(Theme.secondary)
-        RowGroup {
-          NumberedStep(number: 1, text: "Open Portato on the computer. Get it at [portato.si](https://portato.si).")
-            .row()
-          RowLine()
-          NumberedStep(number: 2, text: "Go to Settings, then Remote.").row()
-          RowLine()
-          NumberedStep(number: 3, text: "Under Sharing mode, choose Engine only or Full control.").row()
+        if app.hasPortato {
+          Text(
+            """
+            Portato runs the model on your own Mac or Spark. Connect it with Legato, and your texts are checked there.
+            """
+          )
+          .foregroundStyle(Theme.secondary)
+          Button("Connect with Portato") { isPairing = true }.buttonStyle(.portato(scales: true))
+        } else {
+          steps
+          Button("Pair a computer") { isPairing = true }.buttonStyle(.portato(scales: true))
         }
-        .tint(Theme.foreground)
-        Button("Pair a computer") { isPairing = true }.buttonStyle(.portato(scales: true))
       } else {
         RowGroup(hosts.count == 1 ? "Your computer" : "Your computers") {
           ForEach(hosts) { host in
@@ -41,30 +36,49 @@ struct PortatoPage: View {
             }
           }
           RowLine()
-          ButtonRow("Pair another computer", symbol: "plus") { isPairing = true }
+          ButtonRow("Connect another computer", symbol: "plus") { isPairing = true }
             .buttonStyle(.row)
         } note: {
-          Text("Legato has Engine only access there: the models, and nothing else.")
+          Text("Legato can use the models there, and nothing else.")
         }
         if app.settings.provider != .portato {
           Button("Use Portato") { app.pick(.portato) }.buttonStyle(.portato(scales: true))
         }
         // A new pairing asks the computer again, also when it is the same one.
-        ModelChoiceRows(provider: .portato).id(app.host?.pairedAt)
+        ModelChoiceRows(provider: .portato, connect: { isPairing = true }).id(app.host?.pairedAt)
       }
     }
-    .sheet(isPresented: $isPairing) { PairSheet(vault: app.vault, paired: app.paired) }
+    .sheet(isPresented: $isPairing) { PairSheet() }
     .alert("Forget \(forgetting?.name ?? "")?", isPresented: isForgetting, presenting: forgetting) { host in
       Button("Forget", role: .destructive) { app.forget(host) }
       Button("Cancel", role: .cancel) {}
     } message: { host in
       // The texts go to another computer then, so say it here.
       if app.host?.id == host.id, let next = app.vault.hosts.first(where: { $0.id != host.id }) {
-        Text("Legato loses access until you pair again. It uses \(next.name) from now on.")
+        Text("Legato loses access until you connect again. It uses \(next.name) from now on.")
       } else {
-        Text("Legato loses access until you pair again.")
+        Text("Legato loses access until you connect again.")
       }
     }
+  }
+
+  @ViewBuilder private var steps: some View {
+    Text(
+      """
+      Portato is a free app that runs the model on your own Mac or Spark. Pair it with Legato, and your \
+      texts are checked there.
+      """
+    )
+    .foregroundStyle(Theme.secondary)
+    RowGroup {
+      NumberedStep(number: 1, text: "Open Portato on the computer. Get it at [portato.si](https://portato.si).")
+        .row()
+      RowLine()
+      NumberedStep(number: 2, text: "Go to Settings, then Remote.").row()
+      RowLine()
+      NumberedStep(number: 3, text: "Under Sharing mode, choose Engine only or Full control.").row()
+    }
+    .tint(Theme.foreground)
   }
 
   private var isForgetting: Binding<Bool> {

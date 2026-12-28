@@ -155,15 +155,36 @@ struct Meter: View {
 struct IconTile: View {
   let systemImage: String
   var tone: Tone = .neutral
+  /// The picture of a page, and not the start of a row.
+  var isLarge = false
   @ScaledMetric(relativeTo: .body) private var side: CGFloat = 36
 
   var body: some View {
+    let side = side * (isLarge ? 1.75 : 1)
     Image(systemName: systemImage)
-      .font(.ui(.body))
+      .font(.ui(isLarge ? .title : .body))
+      .contentTransition(.symbolEffect(.replace))
       .foregroundStyle(tone.color)
       .frame(width: side, height: side)
-      .background(tone.fill, in: .rect(cornerRadius: 10, style: .continuous))
+      .background(tone.fill, in: .rect(cornerRadius: isLarge ? 18 : 10, style: .continuous))
       .accessibilityHidden(true)
+  }
+}
+
+/// Who asks, and what it gets.
+struct LinkedTiles: View {
+  let from: String
+  let to: String
+
+  var body: some View {
+    HStack(spacing: 12) {
+      IconTile(systemImage: from, isLarge: true)
+      Image(systemName: "link").font(.ui(.subheadline, .medium)).foregroundStyle(Theme.tertiary)
+        .accessibilityHidden(true)
+      IconTile(systemImage: to, isLarge: true)
+    }
+    // Two larger ones are wider than a phone.
+    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
   }
 }
 

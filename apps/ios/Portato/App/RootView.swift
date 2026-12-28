@@ -37,6 +37,7 @@ struct RootView: View {
       }
     }
     .modifier(NotificationCare(portato: portato, navigators: navigators))
+    .modifier(LegatoCare(portato: portato))
     .modifier(KeepAwake(session: portato.session))
     .foldsKeyboard()
   }
@@ -45,6 +46,8 @@ struct RootView: View {
     #if DEBUG
       if let stage = Demo.pairing {
         DemoPairView(stage: stage)
+      } else if Demo.isLegato {
+        DemoLegatoView()
       } else {
         host
       }

@@ -397,7 +397,7 @@ struct LiveEngineTests {
     #expect(await answer(.define, RunOptions()).split(separator: "\n").count == 4)
     let claude = EnginePick(provider: .claude, model: "claude-opus-5-6")
     #expect(await answer(.explain, RunOptions(by: claude)) != answer(.explain, RunOptions()))
-    #expect(engine.source(of: claude)?.model == "Claude Opus 5.6" && engine.source(of: nil)?.model == "Qwen4-35B-A3B")
+    #expect(engine.source(of: claude)?.model == "Claude Opus 5.6" && engine.source(of: nil)?.model == "Qwen 4 35B-A3B")
   }
 }
 

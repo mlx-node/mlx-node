@@ -31,7 +31,7 @@ public final class HostVault {
   /// Nothing goes to the defaults, and what a host teaches lives as long as this object. Only its relay goes to the
   /// Keychain, into the item that is there: a keyboard is a short process, and the next one needs the relay away from
   /// home.
-  @ObservationIgnored private let isReadOnly: Bool
+  @ObservationIgnored let isReadOnly: Bool
   /// A random label of this device in the place of a desktop's host id. It proves nothing.
   @ObservationIgnored let deviceId: String
   /// Gets each ping of a paired host.
@@ -167,6 +167,18 @@ public final class HostVault {
 
   /// Requests to the models of `host`, for a device of either scope.
   public func engine(for host: SavedHost) -> HostEngine { HostEngine(client: client(for: host)) }
+
+  /// The way to `host` with the key of another app of this device. What it learns there is not for this vault.
+  func client(for host: SavedHost, with key: HostSecrets, deviceId: String) -> HostClient {
+    let name = deviceName
+    return HostClient(
+      dialer: HostDialer(
+        target: HostDialer.Target(
+          id: host.id, addresses: host.addresses, port: host.port, fingerprint: host.fingerprint, relay: key.relay)),
+      credentials: DeviceCredentials(token: key.token, deviceName: { name }, deviceId: deviceId))
+  }
+
+  func relay(of id: String) -> RelayRoute? { secrets.read(id)?.relay }
 
   func client(for host: SavedHost) -> HostClient {
     let known = secrets.read(host.id)

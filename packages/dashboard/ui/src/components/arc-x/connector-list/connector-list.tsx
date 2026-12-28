@@ -115,6 +115,8 @@ export interface ConnectorRowProps {
   details?: ReactNode;
   /** False while the line only says the row is loading: the line that follows it is not read out. Default true. */
   settled?: boolean;
+  /** A part of the row above it: lower, indented to that row's text, with a line from mark to mark. It has no details. */
+  nested?: boolean;
 }
 
 export function ConnectorRow({
@@ -129,6 +131,7 @@ export function ConnectorRow({
   open,
   details,
   settled = true,
+  nested = false,
 }: ConnectorRowProps): ReactElement {
   const still = useStaticMotion();
   // A changed line is read out once. The first one is not, nor a loading line or the one that replaces it, so opening
@@ -145,7 +148,7 @@ export function ConnectorRow({
     ? { duration: 0 }
     : { height: motionX.spring.expand, opacity: { duration: motionX.swap.in.duration } };
   return (
-    <li className={styles.row} data-active={live || shown || undefined}>
+    <li className={styles.row} data-active={live || shown || undefined} data-nested={nested || undefined}>
       <div className={styles.rowMain}>
         <span className={styles.mark} aria-hidden="true">
           {mark}

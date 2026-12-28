@@ -47,6 +47,8 @@ struct SettingsPage: View {
         }
       }
       .buttonStyle(.row)
+      // The computer can have another model since the last look.
+      .onAppear { app.engine.warmUp() }
       .navigationDestination(for: SettingsRoute.self) { route in
         switch route {
         case .model: ModelPage()

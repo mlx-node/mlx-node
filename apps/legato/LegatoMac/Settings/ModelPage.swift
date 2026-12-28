@@ -190,7 +190,7 @@ struct ModelMenuRow: View {
             .tag(String?.none)
           Divider()
           ForEach(models) { model in
-            Text(model.detail.isEmpty ? model.name : "\(model.name), \(model.detail.lowercased())")
+            Text([full(model), model.detail.lowercased()].filter { !$0.isEmpty }.joined(separator: ", "))
               .tag(String?.some(model.id))
           }
           if let id = picked.wrappedValue, !models.contains(where: { $0.id == id }) {
@@ -210,9 +210,11 @@ struct ModelMenuRow: View {
     .task { await load() }
   }
 
+  private func full(_ model: ModelInfo) -> String { model.build.map { "\(model.name), \($0)" } ?? model.name }
+
   private func name(_ id: String?, _ standard: ModelInfo?) -> String {
     guard let id else { return provider == .portato ? "The one that runs there" : standard?.name ?? "Default" }
-    return models.first { $0.id == id }?.name ?? app.engine.source(of: EnginePick(provider: provider, model: id))?.model
+    return models.first { $0.id == id }.map(full) ?? app.engine.source(of: EnginePick(provider: provider, model: id))?.model
       ?? id
   }
 

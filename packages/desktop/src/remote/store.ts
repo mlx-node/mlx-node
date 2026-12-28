@@ -18,6 +18,7 @@ import type {
   DeviceKind,
   HostSharingMode,
   IncomingPairRequest,
+  PairedApp,
   PairedClientDevice,
   PairingSessionInfo,
   PairRequestStatus,
@@ -71,6 +72,7 @@ const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 const HOST_MODES: readonly HostSharingMode[] = ['off', 'inference', 'control'];
 const REMOTE_SCOPES: readonly RemoteScope[] = ['inference', 'control'];
 const ACTIVE_MODES: readonly ActiveConnectionMode[] = ['local', 'remote-engine', 'remote-control'];
+const PAIRED_APPS: readonly PairedApp[] = ['legato'];
 
 // ---------------------------------------------------------------------------
 // SecretBox Abstraction
@@ -177,6 +179,10 @@ export interface StoredDeviceRecord {
   peerHostId: string | null;
   /** Where a phone gets its pushes: a sealed {@link PushRegistration}. In this record, it ends in the same write. */
   push?: StoredSecretEntry;
+  /** Set together with `on`: an app that a paired phone got this key for. Its scope is always `inference`. */
+  app?: PairedApp;
+  /** The id of that phone's record. This record ends with it. */
+  on?: string;
 }
 
 /** What a paired client says about itself on an authenticated call; null when it did not say. */
@@ -190,6 +196,8 @@ export interface AuthenticatedDevice {
   name: string;
   scope: RemoteScope;
   mobile: boolean;
+  /** An app on a paired phone, for the models only. */
+  app?: PairedApp;
 }
 
 export interface PairingCodePayload {
@@ -300,15 +308,17 @@ export type ApprovePairRequestResult =
 
 export type DenyPairRequestResult = { ok: true } | { ok: false; status: 404 | 409; error: string };
 
-export type ConsumePairingResult =
-  | {
-      ok: true;
-      device: PairedClientDevice;
-      deviceToken: string;
-      /** The older pairings of the same device, which this one ended. Their connections must end too. */
-      replacedDeviceIds: string[];
-    }
-  | { ok: false; status: 400 | 401 | 403 | 429; error: string };
+export interface NewPairedDevice {
+  ok: true;
+  device: PairedClientDevice;
+  deviceToken: string;
+  /** The older records that this one ended. Their connections must end too. */
+  replacedDeviceIds: string[];
+}
+
+export type ConsumePairingResult = NewPairedDevice | { ok: false; status: 400 | 401 | 403 | 429; error: string };
+
+export type GrantAppResult = NewPairedDevice | { ok: false; status: 400 | 401; error: string };
 
 export type PrivateFileWriter = (filePath: string, content: string) => Promise<void>;
 
@@ -398,8 +408,25 @@ export function parsePeerHostId(value: unknown): string | null {
   return parseHex(value, HOST_ID_HEX_CHARS);
 }
 
+export function isPairedApp(value: unknown): value is PairedApp {
+  return typeof value === 'string' && PAIRED_APPS.includes(value as PairedApp);
+}
+
+/**
+ * Only a device with Full control may give an app a key, so only such a record can have app records. Never ask for
+ * `mobile` here: a phone that paired before 0.0.35 has a record without it. A new pairing of a phone always has it.
+ */
+function mayHaveApps(device: StoredDeviceRecord): boolean {
+  return device.scope === 'control';
+}
+
 function digestPairRequestSecret(secret: string): Buffer {
   return createHash('sha256').update(secret, 'utf8').digest();
+}
+
+function newDeviceToken(): { deviceToken: string; tokenDigest: Buffer } {
+  const deviceToken = randomBytes(32).toString('base64url');
+  return { deviceToken, tokenDigest: createHash('sha256').update(deviceToken, 'utf8').digest() };
 }
 
 function hasControlChar(value: string): boolean {
@@ -641,9 +668,18 @@ function createDefaultConfig(): PersistedRemoteConfig {
   };
 }
 
+/** Null for a record with a broken `app` or `on`: read without them, it would be a device that nobody approved. */
+function parseAppFields(raw: Record<string, unknown>): Pick<StoredDeviceRecord, 'app' | 'on'> | null {
+  const { app, on, scope } = raw;
+  if (app === undefined && on === undefined) return {};
+  return isPairedApp(app) && typeof on === 'string' && scope === 'inference' ? { app, on } : null;
+}
+
 function parseDeviceRecord(raw: unknown): StoredDeviceRecord | null {
   if (!isRecord(raw)) return null;
+  const appFields = parseAppFields(raw);
   if (
+    appFields === null ||
     typeof raw.id !== 'string' ||
     raw.id.length === 0 ||
     typeof raw.name !== 'string' ||
@@ -667,6 +703,22 @@ function parseDeviceRecord(raw: unknown): StoredDeviceRecord | null {
     lastSeenAt: raw.lastSeenAt,
     peerHostId: parsePeerHostId(raw.peerHostId),
     ...(isStoredSecretEntry(raw.push) ? { push: { encrypted: raw.push.encrypted, data: raw.push.data } } : {}),
+    ...appFields,
+  };
+}
+
+/** What the page may know of a record. */
+function deviceView(device: StoredDeviceRecord): PairedClientDevice {
+  return {
+    id: device.id,
+    name: device.name,
+    scope: device.scope,
+    ...(device.mobile === true ? { mobile: true } : {}),
+    createdAt: device.createdAt,
+    lastSeenAt: device.lastSeenAt,
+    peerHostId: device.peerHostId,
+    connected: false,
+    ...(device.app !== undefined ? { app: device.app, on: device.on } : {}),
   };
 }
 
@@ -754,6 +806,7 @@ function parsePersistedConfig(rawText: string): PersistedRemoteConfig {
       }
     }
   }
+  const phoneIds = new Set(devices.filter(mayHaveApps).map((device) => device.id));
 
   const savedHosts: SavedRemoteHost[] = [];
   const seenHostIds = new Set<string>();
@@ -780,7 +833,7 @@ function parsePersistedConfig(rawText: string): PersistedRemoteConfig {
   return {
     version: 1,
     host,
-    devices,
+    devices: devices.filter((device) => device.on === undefined || phoneIds.has(device.on)),
     savedHosts,
     activePreference: {
       mode: prefMode,
@@ -1210,33 +1263,36 @@ export class RemoteStore {
     const boundRequestId = active.boundRequestId;
     if (boundRequestId !== null) this._committingRequestIds.add(boundRequestId);
 
-    const deviceToken = randomBytes(32).toString('base64url');
-    const tokenDigest = createHash('sha256').update(deviceToken, 'utf8').digest();
-    const tokenHash = tokenDigest.toString('hex');
-    const createdAt = this._now();
-
+    const { deviceToken, tokenDigest } = newDeviceToken();
     const record: StoredDeviceRecord = {
       id,
       name: deviceName,
       scope: effectiveScope,
       ...(mobile ? { mobile } : {}),
-      tokenHash,
-      createdAt,
+      tokenHash: tokenDigest.toString('hex'),
+      createdAt: this._now(),
       lastSeenAt: null,
       peerHostId: parsePeerHostId(opts.deviceHostId) ?? boundRecord?.peerHostId ?? null,
     };
     // One write for both: the new pairing and the end of the older ones are on disk together, or neither is.
-    const isReplaced = (device: StoredDeviceRecord): boolean =>
-      record.peerHostId !== null && device.peerHostId === record.peerHostId;
+    const withRecord = (devices: readonly StoredDeviceRecord[]): StoredDeviceRecord[] => {
+      const isReplaced = (device: StoredDeviceRecord): boolean =>
+        record.peerHostId !== null && device.peerHostId === record.peerHostId;
+      const replacedIds = new Set(devices.filter(isReplaced).map((device) => device.id));
+      const next: StoredDeviceRecord[] = [];
+      for (const device of devices) {
+        if (replacedIds.has(device.id)) continue;
+        if (device.on === undefined || !replacedIds.has(device.on)) next.push(device);
+        else if (mobile && mayHaveApps(record)) next.push({ ...device, on: record.id });
+      }
+      return [...next, record];
+    };
     let replacedDeviceIds: string[] = [];
     try {
       await this._persistConfig(
-        (current) => ({ ...current, devices: [...current.devices.filter((device) => !isReplaced(device)), record] }),
+        (current) => ({ ...current, devices: withRecord(current.devices) }),
         () => {
-          const { devices } = this._config;
-          replacedDeviceIds = devices.filter(isReplaced).map((device) => device.id);
-          this._config.devices = [...devices.filter((device) => !isReplaced(device)), record];
-          for (const deviceId of replacedDeviceIds) this._deviceHashMap.delete(deviceId);
+          replacedDeviceIds = this._takeDevices(withRecord(this._config.devices));
           this._deviceHashMap.set(id, tokenDigest);
         },
       );
@@ -1246,21 +1302,16 @@ export class RemoteStore {
     }
     this._settleCommittingRequest(boundRequestId, 'paired', { deviceId: id, scope: effectiveScope });
 
-    return {
-      ok: true,
-      device: {
-        id: record.id,
-        name: record.name,
-        scope: record.scope,
-        ...(mobile ? { mobile } : {}),
-        createdAt: record.createdAt,
-        lastSeenAt: record.lastSeenAt,
-        peerHostId: record.peerHostId,
-        connected: false,
-      },
-      deviceToken,
-      replacedDeviceIds,
-    };
+    return { ok: true, device: deviceView(record), deviceToken, replacedDeviceIds };
+  }
+
+  /** Memory takes the list that is on disk now. Gives the ids that it ended. */
+  private _takeDevices(next: StoredDeviceRecord[]): string[] {
+    const kept = new Set(next.map((device) => device.id));
+    const ended = this._config.devices.filter((device) => !kept.has(device.id)).map((device) => device.id);
+    for (const deviceId of ended) this._deviceHashMap.delete(deviceId);
+    this._config.devices = next;
+    return ended;
   }
 
   private _sessionView(active: ActivePairingInternal): PairingSessionInfo {
@@ -1691,6 +1742,7 @@ export class RemoteStore {
       name: matched.name,
       scope: matched.scope,
       mobile: matched.mobile === true,
+      ...(matched.app !== undefined ? { app: matched.app } : {}),
     };
   }
 
@@ -1715,42 +1767,75 @@ export class RemoteStore {
 
   listDevices(connectedIds?: ReadonlySet<string>): PairedClientDevice[] {
     const devices: PairedClientDevice[] = this._config.devices.map((device) => ({
-      id: device.id,
-      name: device.name,
-      scope: device.scope,
-      ...(device.mobile === true ? { mobile: true } : {}),
-      createdAt: device.createdAt,
-      lastSeenAt: device.lastSeenAt,
-      peerHostId: device.peerHostId,
+      ...deviceView(device),
       ...(this._openPush(device)?.needsPerson === true ? { push: true as const } : {}),
       connected: connectedIds !== undefined ? connectedIds.has(device.id) : false,
     }));
-    for (const device of this._pendingRevocations.values()) {
-      devices.push({
-        id: device.id,
-        name: device.name,
-        scope: device.scope,
-        ...(device.mobile === true ? { mobile: true } : {}),
-        createdAt: device.createdAt,
-        lastSeenAt: device.lastSeenAt,
-        peerHostId: device.peerHostId,
-        connected: false,
-      });
-    }
+    for (const device of this._pendingRevocations.values()) devices.push(deviceView(device));
     return devices;
   }
 
-  async revokeDevice(deviceId: string): Promise<boolean> {
-    const idx = this._config.devices.findIndex((device) => device.id === deviceId);
-    if (idx !== -1) {
-      const [removed] = this._config.devices.splice(idx, 1);
-      this._deviceHashMap.delete(deviceId);
-      if (removed !== undefined) {
-        this._pendingRevocations.set(deviceId, removed);
-      }
-    } else if (!this._pendingRevocations.has(deviceId)) {
-      return false;
+  /**
+   * A key for an app on this phone, for the models only. Nobody at the computer approves it, so it takes the place of an
+   * older key of the same app only, and never of a device that the owner approved.
+   */
+  async grantApp(phoneId: string, app: PairedApp, appHostId: string): Promise<GrantAppResult> {
+    const gone: GrantAppResult = { ok: false, status: 401, error: 'Valid paired device token is required.' };
+    const phone = this._config.devices.find((device) => device.id === phoneId);
+    if (phone === undefined || !mayHaveApps(phone)) return gone;
+    if (phone.peerHostId === appHostId) {
+      return { ok: false, status: 400, error: 'Field "deviceHostId" must be the id of the app, not of this device.' };
     }
+
+    const { deviceToken, tokenDigest } = newDeviceToken();
+    const record: StoredDeviceRecord = {
+      id: randomUUID(),
+      name: phone.name,
+      scope: 'inference',
+      mobile: true,
+      tokenHash: tokenDigest.toString('hex'),
+      createdAt: this._now(),
+      lastSeenAt: null,
+      peerHostId: appHostId,
+      app,
+      on: phoneId,
+    };
+    const isReplaced = (device: StoredDeviceRecord): boolean =>
+      (device.app === app && device.on === phoneId) ||
+      (device.peerHostId === appHostId && device.mobile === true && device.scope === 'inference');
+    // The phone can be revoked, or paired again, while this waits for its write and while it is written.
+    const withRecord = (devices: StoredDeviceRecord[]): StoredDeviceRecord[] =>
+      devices.some((device) => device.id === phoneId)
+        ? [...devices.filter((device) => !isReplaced(device)), record]
+        : devices;
+    let replacedDeviceIds: string[] = [];
+    let granted = false;
+    await this._persistConfig(
+      (current) => ({ ...current, devices: withRecord(current.devices) }),
+      () => {
+        replacedDeviceIds = this._takeDevices(withRecord(this._config.devices));
+        granted = this._config.devices.includes(record);
+        if (granted) this._deviceHashMap.set(record.id, tokenDigest);
+      },
+    );
+    return granted ? { ok: true, device: deviceView(record), deviceToken, replacedDeviceIds } : gone;
+  }
+
+  /** What {@link revokeDevice} ends: this record and, for a phone, the apps on it. Ask before the revoke. */
+  idsEndedWith(deviceId: string): string[] {
+    return [deviceId, ...this._config.devices.filter((device) => device.on === deviceId).map((device) => device.id)];
+  }
+
+  async revokeDevice(deviceId: string): Promise<boolean> {
+    const known = this._config.devices.some((device) => device.id === deviceId);
+    if (!known && !this._pendingRevocations.has(deviceId)) return false;
+    const ended = new Set(this.idsEndedWith(deviceId));
+    this._config.devices = this._config.devices.filter((device) => {
+      if (!ended.has(device.id)) return true;
+      this._deviceHashMap.delete(device.id);
+      this._pendingRevocations.set(device.id, device);
+      return false;
+    });
 
     await this._persistConfig();
     this._pendingRevocations.delete(deviceId);

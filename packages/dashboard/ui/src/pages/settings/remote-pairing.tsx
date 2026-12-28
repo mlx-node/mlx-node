@@ -18,10 +18,10 @@ export function scopeLabel(scope: RemoteScope): string {
 }
 
 /** Full control reads as info, Engine only as neutral, wherever a paired device's access shows. */
-export function ScopeBadge({ scope }: { scope: RemoteScope }): ReactElement {
+export function ScopeBadge({ scope, label = scopeLabel(scope) }: { scope: RemoteScope; label?: string }): ReactElement {
   return (
     <Badge size="sm" tone={scope === 'control' ? 'info' : 'neutral'}>
-      {scopeLabel(scope)}
+      {label}
     </Badge>
   );
 }
