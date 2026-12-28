@@ -233,3 +233,20 @@ and a newer pairing stays as it is.
   corrected word, the first delete then takes the correction back and ends the selection.
 - `swift test --package-path apps/legato/LegatoKeyboardTests` runs the keyboard without a view on fields that tell each
   change, only a step of the cursor, or nothing.
+
+## TestFlight
+
+`.github/workflows/legato.yml` sends the iPhone app to TestFlight. Each merge to `main` that changes `apps/legato`,
+PortatoKit or the shared design makes a build. A manual run on `main` makes one too. The job works as the one of
+[Portato](ios-app.md#testflight), with the same secrets, and it stops before the upload when a part lost an entitlement.
+
+What it needs at Apple:
+
+| Where                     | Value                                                                                                |
+| ------------------------- | ---------------------------------------------------------------------------------------------------- |
+| App ID of the app         | `ai.mlxnode.legato`, with the app group `group.ai.mlxnode.legato` and the translation app capability |
+| App IDs of the extensions | `ai.mlxnode.legato.keyboard`, `.action` and `.translate`, with the same app group                    |
+| App Store Connect         | "Legato Writing" (Apple ID 6853020808). The name on the Home Screen is "Legato"                      |
+| TestFlight group          | An internal group with automatic distribution                                                        |
+
+The version is `MARKETING_VERSION` in the project, and the build number is `<run number>.<attempt>` of the workflow.
