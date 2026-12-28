@@ -33,6 +33,8 @@ import type {
 } from '@mlx-node/dashboard';
 import {
   publishDesktopEndpoint,
+  remoteField,
+  startModelField,
   type DesktopEndpoint,
   type DesktopEndpointModel,
   type DesktopEndpointReasoningEffort,
@@ -1210,7 +1212,8 @@ export function convertRemoteModelsPayload(payload: unknown, hostId: string): De
 
 export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteEngineProxy {
   const publishEndpoint: DesktopEndpointPublisher =
-    opts.publishEndpoint ?? ((endpoint) => publishDesktopEndpoint(endpoint));
+    opts.publishEndpoint ??
+    (async (endpoint) => publishDesktopEndpoint({ ...endpoint, ...(await startModelField(endpoint.models)) }));
   const healthIntervalMs = opts.healthIntervalMs ?? DEFAULT_HEALTH_INTERVAL_MS;
   const probeTimeoutMs = opts.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
 
@@ -2011,6 +2014,7 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
         url: localUrl,
         token: localToken,
         models,
+        ...remoteField(opts.target.hostName),
       });
       if (stopped) {
         unpublishHandle = null;
@@ -2248,6 +2252,7 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
           url: localUrl,
           token: localToken,
           models,
+          ...remoteField(opts.target.hostName),
         });
         if (stopped) {
           unpublishHandle = null;

@@ -1,0 +1,74 @@
+[
+  {
+    "id": "neighbor",
+    "text": "Hi, your dog was barking the whole night again and I have to get up at 5. Can you please keep him inside after 10?",
+    "must": ["10"],
+    "mustNot": ["thank"]
+  },
+  {
+    "id": "job",
+    "text": "I am writing because I seen your ad for the baker position. I worked 4 years in Hartwell Bakery and I can start on the 1st of May.",
+    "must": ["Hartwell", "May"]
+  },
+  {
+    "id": "refund",
+    "text": "The blender I ordered (order 48213) came broken, the glass has a crack from top to bottom. I dont want a new one, I want my money back.",
+    "must": ["48213", "money|refund"]
+  },
+  {
+    "id": "standup",
+    "text": "so basically what i did yesterday was i finished the login page and today im gonna do the password reset, but im kinda blocked because i still dont have the api docs from Noor",
+    "must": ["login", "password", "Noor"]
+  },
+  {
+    "id": "sick",
+    "text": "Theo has a fever since last night so he wont come to school today. If there is homework please send it to me.",
+    "must": ["Theo", "homework"]
+  },
+  {
+    "id": "no",
+    "text": "Thanks for the offer but 1200 is too low for this bike. I can go down to 1450, not less.",
+    "must": ["1450"]
+  },
+  {
+    "id": "joke",
+    "text": "lol no way 😂 you actually ate the whole cake?? i left you alone for ONE hour",
+    "must": ["cake"]
+  },
+  {
+    "id": "ask-ai",
+    "text": "Please explain to me in detail how the heating in the guest room works, because last time I was not able to turn it on.",
+    "must": ["guest room"],
+    "mustNot": ["thermostat", "step 1"]
+  },
+  {
+    "id": "list",
+    "text": "For the trip we need:\n- 2 tents\n- the big cooler\n- sunscreen!!\nWho can bring what?",
+    "must": ["2|two", "cooler", "sunscreen"]
+  },
+  {
+    "id": "sorry",
+    "text": "I know I said I would be there and I wasnt. That was not ok. I should have called you.",
+    "must": ["called|call"]
+  },
+  {
+    "id": "zh-boss",
+    "text": "老板，我今天下午想请两个小时假，孩子发烧了要带他去医院，手上的报告我晚上回来会写完发给你。",
+    "must": ["两个小时|2个小时|两小时|2小时", "报告"]
+  },
+  {
+    "id": "zh-friend",
+    "text": "你上次说的那家面馆我去了，说实话一般般吧，排队排了四十分钟，汤还是凉的。",
+    "must": ["四十分钟|40分钟", "汤"]
+  },
+  {
+    "id": "es-hotel",
+    "text": "Hola, reservé una habitación doble para el 12 de junio pero ahora somos tres personas, se puede poner una cama más?",
+    "must": ["12 de junio", "cama"]
+  },
+  {
+    "id": "it-landlord",
+    "text": "Buongiorno, volevo dire che la lavatrice perde acqua da ieri e il pavimento è tutto bagnato, può mandare qualcuno?",
+    "must": ["lavatrice", "ieri"]
+  }
+]

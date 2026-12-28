@@ -68,22 +68,52 @@ nonisolated enum Theme {
   static let otherWork = series[3]
   static let waiting = borderStrong
 
-  static let cardRadius: CGFloat = 20
-  static let panelRadius: CGFloat = 14
-  static let controlRadius: CGFloat = 12
-  static let wellRadius: CGFloat = 10
+  #if os(macOS)
+    static let cardRadius: CGFloat = 12
+    static let panelRadius: CGFloat = 10
+    static let controlRadius: CGFloat = 8
+    static let wellRadius: CGFloat = 8
+    /// The least height of a thing to click.
+    static let reach: CGFloat = 28
+    /// The height of a capital letter of the body text.
+    static let bodyCap: CGFloat = 10
+  #else
+    static let cardRadius: CGFloat = 20
+    static let panelRadius: CGFloat = 14
+    static let controlRadius: CGFloat = 12
+    static let wellRadius: CGFloat = 10
+    /// The least height of a thing to touch.
+    static let reach: CGFloat = 44
+    /// The height of a capital letter of the body text.
+    static let bodyCap: CGFloat = 12
+  #endif
   static let readableWidth: CGFloat = 720
 
-  // UIKit reads a dynamic color on any thread, so nothing here may be on the main actor.
-  static func dynamic(_ light: UInt32, _ dark: UInt32) -> Color {
-    Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? color(dark) : color(light) })
-  }
+  #if os(macOS)
+    static func dynamic(_ light: UInt32, _ dark: UInt32) -> Color { Color(nsColor: paint(light, dark)) }
 
-  private static func color(_ rgb: UInt32) -> UIColor {
-    UIColor(
-      red: CGFloat((rgb >> 16) & 0xFF) / 255, green: CGFloat((rgb >> 8) & 0xFF) / 255,
-      blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
-  }
+    /// For the layers and the windows of AppKit.
+    static func paint(_ light: UInt32, _ dark: UInt32) -> NSColor {
+      NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? color(dark) : color(light) }
+    }
+
+    private static func color(_ rgb: UInt32) -> NSColor {
+      NSColor(
+        srgbRed: CGFloat((rgb >> 16) & 0xFF) / 255, green: CGFloat((rgb >> 8) & 0xFF) / 255,
+        blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
+    }
+  #else
+    // UIKit reads a dynamic color on any thread, so nothing here may be on the main actor.
+    static func dynamic(_ light: UInt32, _ dark: UInt32) -> Color {
+      Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? color(dark) : color(light) })
+    }
+
+    private static func color(_ rgb: UInt32) -> UIColor {
+      UIColor(
+        red: CGFloat((rgb >> 16) & 0xFF) / 255, green: CGFloat((rgb >> 8) & 0xFF) / 255,
+        blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
+    }
+  #endif
 }
 
 /// A state color. On its ``fill``, text takes ``ink`` and a mark takes ``color``.

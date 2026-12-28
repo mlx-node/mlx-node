@@ -35,8 +35,16 @@ struct HTTPResponse: Sendable, Equatable {
 
 enum HTTPError: Error, Equatable { case malformed, tooLarge, cut }
 
-/// Reads one HTTP/1.1 response from pieces of any size.
-struct HTTPResponseParser {
+/// Reads one HTTP/1.1 response from pieces of any size, and gives the body as it comes.
+struct HTTPReader {
+  enum Event: Equatable {
+    /// `headers` has lowercase names.
+    case head(status: Int, headers: [String: String])
+    case body(Data)
+    /// `keepsAlive`: the connection can take one more request.
+    case end(keepsAlive: Bool)
+  }
+
   static let maxHead = 64 * 1024
 
   private enum Part {
@@ -47,6 +55,7 @@ struct HTTPResponseParser {
     case chunkEnd
     case trailer
     case untilClose
+    case over
   }
 
   private let maxBody: Int
@@ -54,79 +63,80 @@ struct HTTPResponseParser {
   private var part = Part.head
   private var buffer = Data()
   private var headBytes = 0
+  private var bodyBytes = 0
   private var status = 0
   private var headers: [String: String] = [:]
   private var isOld = false
-  private var body = Data()
 
-  init(maxBody: Int, method: String = "GET") {
+  init(maxBody: Int = .max, method: String = "GET") {
     self.maxBody = maxBody
     isHead = method == "HEAD"
   }
 
-  /// The response once it is complete.
-  mutating func feed(_ data: Data) throws(HTTPError) -> HTTPResponse? {
+  /// What `data` completes. Nothing comes after ``Event/end(keepsAlive:)``.
+  mutating func feed(_ data: Data) throws(HTTPError) -> [Event] {
     buffer.append(data)
+    var events: [Event] = []
     while true {
       switch part {
       case .head:
-        guard let line = try line() else { return nil }
-        if let done = try head(line) { return done }
+        guard let line = try line() else { return events }
+        try head(line, &events)
       case .sized(let left):
-        guard try take(left) else { return nil }
-        return finished(keepsAlive: true)
+        guard take(left, &events) else { return events }
+        finish(&events)
       case .chunkSize:
-        guard let line = try line() else { return nil }
+        guard let line = try line() else { return events }
         let digits = line.prefix { $0 != ";" }.trimmingCharacters(in: .whitespaces)
         guard !digits.isEmpty, digits.utf8.count <= 8, HostProof.isHex(digits, count: digits.utf8.count),
           let size = Int(digits, radix: 16)
         else { throw .malformed }
-        guard body.count + size <= maxBody else { throw .tooLarge }
+        guard size <= maxBody - bodyBytes else { throw .tooLarge }
         part = size == 0 ? .trailer : .chunk(size)
       case .chunk(let left):
-        guard try take(left) else { return nil }
+        guard take(left, &events) else { return events }
         part = .chunkEnd
       case .chunkEnd:
-        guard let line = try line() else { return nil }
+        guard let line = try line() else { return events }
         guard line.isEmpty else { throw .malformed }
         part = .chunkSize
       case .trailer:
-        guard let line = try line() else { return nil }
-        if line.isEmpty { return finished(keepsAlive: true) }
+        guard let line = try line() else { return events }
+        if line.isEmpty { finish(&events) }
       case .untilClose:
-        guard body.count + buffer.count <= maxBody else { throw .tooLarge }
-        body.append(buffer)
-        buffer.removeAll()
-        return nil
+        guard buffer.count <= maxBody - bodyBytes else { throw .tooLarge }
+        _ = take(buffer.count, &events)
+        return events
+      case .over: return events
       }
     }
   }
 
   /// The connection closed.
-  mutating func end() throws(HTTPError) -> HTTPResponse {
+  mutating func end() throws(HTTPError) -> Event {
     guard case .untilClose = part else { throw .cut }
-    return finished(keepsAlive: false)
+    part = .over
+    return .end(keepsAlive: false)
   }
 
-  private func finished(keepsAlive: Bool) -> HTTPResponse {
+  private mutating func finish(_ events: inout [Event]) {
     let closes = (headers["connection"] ?? "").lowercased().split(separator: ",").contains {
       $0.trimmingCharacters(in: .whitespaces) == "close"
     }
-    return HTTPResponse(
-      status: status, headers: headers, body: body, keepsAlive: keepsAlive && !closes && !isOld && buffer.isEmpty)
+    part = .over
+    events.append(.end(keepsAlive: !closes && !isOld && buffer.isEmpty))
   }
 
   /// Moves `count` more body bytes; false when the buffer ran out first.
-  private mutating func take(_ count: Int) throws(HTTPError) -> Bool {
-    let part = buffer.prefix(count)
-    body.append(part)
-    buffer = Data(buffer.dropFirst(part.count))
-    if part.count == count { return true }
-    if case .chunk = self.part {
-      self.part = .chunk(count - part.count)
-    } else {
-      self.part = .sized(count - part.count)
+  private mutating func take(_ count: Int, _ events: inout [Event]) -> Bool {
+    let piece = Data(buffer.prefix(count))
+    if !piece.isEmpty {
+      events.append(.body(piece))
+      bodyBytes += piece.count
+      buffer = Data(buffer.dropFirst(piece.count))
     }
+    if piece.count == count { return true }
+    if case .chunk = part { part = .chunk(count - piece.count) } else { part = .sized(count - piece.count) }
     return false
   }
 
@@ -136,7 +146,12 @@ struct HTTPResponseParser {
       return nil
     }
     headBytes += buffer.distance(from: buffer.startIndex, to: end) + 1
-    if headBytes > Self.maxHead, !isInBody { throw .tooLarge }
+    if isInBody {
+      // A long stream has many chunks: their size lines are no head.
+      headBytes = 0
+    } else if headBytes > Self.maxHead {
+      throw .tooLarge
+    }
     var bytes = buffer[..<end]
     if bytes.last == 13 { bytes.removeLast() }
     guard let line = String(data: Data(bytes), encoding: .utf8) else { throw .malformed }
@@ -151,8 +166,8 @@ struct HTTPResponseParser {
     }
   }
 
-  /// Takes one line of the head. The response is complete here when it has no body.
-  private mutating func head(_ line: String) throws(HTTPError) -> HTTPResponse? {
+  /// Takes one line of the head. The response is over here when it has no body.
+  private mutating func head(_ line: String, _ events: inout [Event]) throws(HTTPError) {
     if status == 0 {
       let words = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: false)
       guard words.count >= 2, words[0] == "HTTP/1.1" || words[0] == "HTTP/1.0", words[1].utf8.count == 3,
@@ -160,7 +175,7 @@ struct HTTPResponseParser {
       else { throw .malformed }
       isOld = words[0] == "HTTP/1.0"
       status = code
-      return nil
+      return
     }
     if !line.isEmpty {
       guard let colon = line.firstIndex(of: ":"), colon != line.startIndex else { throw .malformed }
@@ -169,27 +184,63 @@ struct HTTPResponseParser {
       guard !name.contains(where: \.isWhitespace) else { throw .malformed }
       if name == "content-length", let old = headers[name], old != value { throw .malformed }
       headers[name] = value
-      return nil
+      return
     }
     headBytes = 0
     if status < 200 {
       guard status != 101 else { throw .malformed }
       status = 0
       headers = [:]
-      return nil
+      return
     }
-    if isHead || status == 204 || status == 304 { return finished(keepsAlive: true) }
-    if let coding = headers["transfer-encoding"] {
+    let next: Part?
+    if isHead || status == 204 || status == 304 {
+      next = nil
+    } else if let coding = headers["transfer-encoding"] {
       guard coding.lowercased() == "chunked", headers["content-length"] == nil else { throw .malformed }
-      part = .chunkSize
+      next = .chunkSize
     } else if let length = headers["content-length"] {
       guard !length.isEmpty, length.utf8.allSatisfy({ (48...57).contains($0) }), let count = Int(length) else {
         throw .malformed
       }
       guard count <= maxBody else { throw .tooLarge }
-      part = .sized(count)
+      next = .sized(count)
     } else {
-      part = .untilClose
+      next = .untilClose
+    }
+    events.append(.head(status: status, headers: headers))
+    if let next { part = next } else { finish(&events) }
+  }
+}
+
+/// Collects one whole response of an ``HTTPReader``.
+struct HTTPResponseParser {
+  static let maxHead = HTTPReader.maxHead
+  private var reader: HTTPReader
+  private var response = HTTPResponse(status: 0, headers: [:], body: Data(), keepsAlive: false)
+
+  init(maxBody: Int, method: String = "GET") { reader = HTTPReader(maxBody: maxBody, method: method) }
+
+  /// The response once it is complete.
+  mutating func feed(_ data: Data) throws(HTTPError) -> HTTPResponse? { collect(try reader.feed(data)) }
+
+  /// The connection closed.
+  mutating func end() throws(HTTPError) -> HTTPResponse {
+    guard let response = collect([try reader.end()]) else { throw .cut }
+    return response
+  }
+
+  private mutating func collect(_ events: [HTTPReader.Event]) -> HTTPResponse? {
+    for event in events {
+      switch event {
+      case .head(let status, let headers):
+        response.status = status
+        response.headers = headers
+      case .body(let data): response.body.append(data)
+      case .end(let keepsAlive):
+        response.keepsAlive = keepsAlive
+        return response
+      }
     }
     return nil
   }

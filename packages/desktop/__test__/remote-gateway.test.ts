@@ -2707,6 +2707,39 @@ describe('request to pair', () => {
     expect((await post('/remote/pair', { pinProof: openProof, deviceKind: 'mobile' })).statusCode).toBe(403);
   });
 
+  it('an app on a phone that asks for the engine gets the engine only', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const requestSecret = newRequestSecret();
+    const post = async (path: string, body: Record<string, unknown>) => {
+      const res = await requestOverPqTls({
+        host: '127.0.0.1',
+        port: host.port,
+        method: 'POST',
+        path,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ requestSecret, deviceName: 'iPhone (Legato)', deviceKind: 'mobile', ...body }),
+        expectedFingerprint256: host.identity.certFingerprint256,
+      });
+      return { statusCode: res.statusCode, body: JSON.parse(res.body.toString('utf8')) as Record<string, unknown> };
+    };
+
+    expect((await post('/remote/pair/request', { scope: 'inference' })).statusCode).toBe(202);
+    const incoming = host.store.listPairRequests()[0]!;
+    expect(incoming).toMatchObject({ requestedScope: 'inference', mobile: true });
+    const approved = host.store.approvePairRequest(incoming.id, pairingStartOptions(host, 'inference'));
+    if (!approved.ok) throw new Error(approved.error);
+    const pinProof = computePairingPinProof(
+      approved.session.pin,
+      host.identity.hostId,
+      host.identity.certFingerprint256,
+    );
+    expect((await post('/remote/pair', { pinProof, scope: 'control' })).statusCode).toBe(403);
+    expect(await post('/remote/pair', { pinProof, scope: 'inference' })).toMatchObject({
+      statusCode: 200,
+      body: { scope: 'inference' },
+    });
+  });
+
   it('rate limits: one open request per address, three open in total, and a 30 s cooldown after Deny', async () => {
     let clock = 1_700_000_000_000;
     const host = await createHostFixture({ initialMode: 'control', now: () => clock });

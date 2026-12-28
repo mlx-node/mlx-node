@@ -5,7 +5,7 @@ struct StatusDot: View {
   let color: Color
   var isPulsing = false
   var size: CGFloat = 8
-  @ScaledMetric(relativeTo: .body) private var bodyCap: CGFloat = 12
+  @ScaledMetric(relativeTo: .body) private var bodyCap = Theme.bodyCap
 
   var body: some View {
     let rise = bodyCap / 2
@@ -20,7 +20,7 @@ struct StatusDot: View {
 /// A small activity mark on the middle of the cap height, like ``StatusDot``.
 struct Spinner: View {
   var tone = Tone.neutral
-  @ScaledMetric(relativeTo: .body) private var bodyCap: CGFloat = 12
+  @ScaledMetric(relativeTo: .body) private var bodyCap = Theme.bodyCap
 
   var body: some View {
     let rise = bodyCap / 2
@@ -200,6 +200,18 @@ struct GroupLabel: View {
   }
 }
 
+/// The pasteboard that all apps share.
+@MainActor enum Pasteboard {
+  static func copy(_ text: String) {
+    #if os(macOS)
+      NSPasteboard.general.clearContents()
+      NSPasteboard.general.setString(text, forType: .string)
+    #else
+      UIPasteboard.general.string = text
+    #endif
+  }
+}
+
 /// Puts its text on the pasteboard and shows a check for a moment.
 struct CopyButton: View {
   let text: String
@@ -209,7 +221,7 @@ struct CopyButton: View {
 
   var body: some View {
     Button {
-      UIPasteboard.general.string = text
+      Pasteboard.copy(text)
       copies += 1
       isCopied = true
     } label: {
@@ -217,7 +229,8 @@ struct CopyButton: View {
         .contentTransition(.symbolEffect(.replace))
         .font(.ui(.footnote))
         .foregroundStyle(isCopied ? Theme.success : Theme.secondary)
-        .frame(width: 44, height: 44)
+        .frame(width: Theme.reach, height: Theme.reach)
+        .hoverGround()
         .contentShape(.rect)
     }
     .buttonStyle(.plain)
