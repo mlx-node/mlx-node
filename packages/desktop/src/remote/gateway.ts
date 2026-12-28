@@ -6,7 +6,7 @@
  * - `GET  /remote/info`  — public PQ-bound host identity & capabilities
  * - `POST /remote/pair`  — single-use PIN exchange for a scoped device token
  * - `DELETE /remote/pair` — authenticated: the device ends its own pairing (Forget on the device)
- * - `POST /remote/pair/app` — authenticated, a phone with Full control: a key for another app on it, models only
+ * - `POST /remote/pair/app` — authenticated, a device with Full control: a key for another app on it, models only
  * - `POST /remote/pair/request` — ask this Mac's user to approve pairing (shows the PIN on approve)
  * - `GET  /remote/pair/request?wait=<s>` — long-poll the request's status (secret in a header)
  * - `DELETE /remote/pair/request` — the client withdraws its request
@@ -787,10 +787,10 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
   };
 
   /** The phone with Full control that asks, or null once it is refused. */
-  const admitPhone = (
+  const admitController = (
     req: IncomingMessage,
     refuse: (status: number, type: string, message: string) => void,
-    messages: { controlRequired: string; mobileOnly: string },
+    controlRequired: string,
   ): AuthenticatedDevice | null => {
     if (getMode() === 'off') {
       refuse(403, 'sharing_disabled', 'Remote access is disabled on this host.');
@@ -802,11 +802,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       return null;
     }
     if (!mayControl(device)) {
-      refuse(403, 'control_required', messages.controlRequired);
-      return null;
-    }
-    if (!device.mobile) {
-      refuse(403, 'mobile_only', messages.mobileOnly);
+      refuse(403, 'control_required', controlRequired);
       return null;
     }
     return device;
@@ -972,10 +968,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       sendJson(res, status, { error: { type, message } }, closing);
     };
     const admit = (): AuthenticatedDevice | null =>
-      admitPhone(req, refuse, {
-        controlRequired: 'Connecting an app needs Full control of this host.',
-        mobileOnly: 'Only a phone or a tablet connects its apps to this host.',
-      });
+      admitController(req, refuse, 'Connecting an app needs Full control of this host.');
 
     if ((req.method ?? 'GET').toUpperCase() !== 'POST') {
       refuse(405, 'method_not_allowed', 'Method not allowed.');
@@ -1223,11 +1216,12 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       sendJson(res, status, { error: { type, message } }, closing);
     };
     const refuseToken = (): void => refuse(401, 'unauthorized', 'Valid paired device token is required.');
-    const admit = (): AuthenticatedDevice | null =>
-      admitPhone(req, refuse, {
-        controlRequired: 'Notifications need Full control of this host.',
-        mobileOnly: 'Only a phone or a tablet gets notifications from this host.',
-      });
+    const admit = (): AuthenticatedDevice | null => {
+      const device = admitController(req, refuse, 'Notifications need Full control of this host.');
+      if (device === null || device.mobile) return device;
+      refuse(403, 'mobile_only', 'Only a phone or a tablet gets notifications from this host.');
+      return null;
+    };
 
     const method = (req.method ?? 'GET').toUpperCase();
     if (method === 'DELETE') {

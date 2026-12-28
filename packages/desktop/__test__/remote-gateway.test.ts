@@ -4822,11 +4822,12 @@ describe('a key for an app on a paired phone', () => {
     expect((await ask(phone.deviceToken, 'POST', '/v1/models/unload')).status).toBe(200);
   });
 
-  it('takes a request only from a phone with Full control, while this host shares', async () => {
+  it('takes a request only from a device with Full control, while this host shares', async () => {
     const host = await createHostFixture({ initialMode: 'control' });
     const phone = await pairPhone(host, 'control', PHONE_ID);
     const engineOnly = await pairPhone(host, 'inference');
-    const computer = await pairDevice(host, 'control');
+    // Portato before 0.0.35 did not save that a device is a phone.
+    const oldPairing = await pairDevice(host, 'control');
     const before = ids(host);
 
     for (const token of [null, 'not-a-token']) {
@@ -4834,11 +4835,10 @@ describe('a key for an app on a paired phone', () => {
       expect(await call(host, token, ASK)).toMatchObject({ status: 401, type: 'unauthorized', connection: 'close' });
     }
     expect(await call(host, engineOnly.deviceToken, ASK)).toMatchObject({ status: 403, type: 'control_required' });
-    expect(await call(host, computer.deviceToken, ASK)).toMatchObject({ status: 403, type: 'mobile_only' });
     host.setMode('off');
     expect(await call(host, phone.deviceToken, ASK)).toMatchObject({ status: 403, type: 'sharing_disabled' });
     host.setMode('inference');
-    expect(await call(host, computer.deviceToken, ASK)).toMatchObject({ status: 403, type: 'control_required' });
+    expect(await call(host, oldPairing.deviceToken, ASK)).toMatchObject({ status: 403, type: 'control_required' });
     for (const method of ['GET', 'PUT', 'DELETE']) {
       expect(await call(host, phone.deviceToken, undefined, { method }), method).toMatchObject({
         status: 405,
@@ -4849,6 +4849,8 @@ describe('a key for an app on a paired phone', () => {
 
     // Engine only does not limit a phone.
     expect((await call(host, phone.deviceToken, ASK)).status).toBe(200);
+    host.setMode('control');
+    expect((await call(host, oldPairing.deviceToken, { ...ASK, deviceHostId: 'e'.repeat(32) })).status).toBe(200);
   });
 
   it('takes exactly an app that it knows and the id of that app, in at most 4 KiB', async () => {

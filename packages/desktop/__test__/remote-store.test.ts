@@ -718,18 +718,29 @@ describe('RemoteStore apps on a paired phone', () => {
     expect(disk.store.authenticateDevice(phone.token)).not.toHaveProperty('app');
   });
 
-  it('knows only a phone with Full control as the phone of an app', async () => {
+  it('knows only a device with Full control as the phone of an app', async () => {
     const disk = await openDisk();
     const phone = await pair(disk.store);
     const app = await grant(disk.store, phone);
     const engineOnly = await pair(disk.store, { hostId: '1'.repeat(32), scope: 'inference' });
-    const computer = await pair(disk.store, { hostId: '2'.repeat(32), mobile: false });
     disk.take();
-    for (const id of [app.id, engineOnly.id, computer.id, 'no such device']) {
+    for (const id of [app.id, engineOnly.id, 'no such device']) {
       expect(await disk.store.grantApp(id, 'legato', '3'.repeat(32))).toMatchObject({ ok: false, status: 401 });
     }
     expect(await disk.store.grantApp(phone.id, 'legato', PHONE_HOST_ID)).toMatchObject({ ok: false, status: 400 });
     expect(disk.take()).toEqual([]);
+  });
+
+  it('gives a key through a phone that paired before the host saved what is a phone, and over a restart', async () => {
+    const disk = await openDisk();
+    const phone = await pair(disk.store, { mobile: false });
+    const app = await grant(disk.store, phone);
+    for (const store of [disk.store, await disk.reopen()]) {
+      expect(rows(store)).toEqual([phoneRow(phone), appRow(app, phone)]);
+      expect(works(store, app)).toEqual([true]);
+    }
+    const again = await pair(disk.store);
+    expect(rows(disk.store)).toEqual([appRow(app, again), phoneRow(again)]);
   });
 
   it('replaces an older key of the app, and no device that the owner approved', async () => {
@@ -813,18 +824,16 @@ describe('RemoteStore apps on a paired phone', () => {
   });
 
   it('ends the app when the new record of its phone may not have one', async () => {
-    for (const now of [{ scope: 'inference' as const }, { mobile: false }]) {
-      const disk = await openDisk();
-      const other = await pair(disk.store, { hostId: 'f'.repeat(32) });
-      const otherApp = await grant(disk.store, other, '1'.repeat(32));
-      const phone = await pair(disk.store);
-      const app = await grant(disk.store, phone);
-      const again = await pair(disk.store, now);
-      expect(again.replaced).toEqual([phone.id, app.id]);
-      for (const store of [disk.store, await disk.reopen()]) {
-        expect(rows(store)).toEqual([phoneRow(other), appRow(otherApp, other), phoneRow(again)]);
-        expect(works(store, app, otherApp)).toEqual([false, true]);
-      }
+    const disk = await openDisk();
+    const other = await pair(disk.store, { hostId: 'f'.repeat(32) });
+    const otherApp = await grant(disk.store, other, '1'.repeat(32));
+    const phone = await pair(disk.store);
+    const app = await grant(disk.store, phone);
+    const again = await pair(disk.store, { scope: 'inference' });
+    expect(again.replaced).toEqual([phone.id, app.id]);
+    for (const store of [disk.store, await disk.reopen()]) {
+      expect(rows(store)).toEqual([phoneRow(other), appRow(otherApp, other), phoneRow(again)]);
+      expect(works(store, app, otherApp)).toEqual([false, true]);
     }
   });
 
@@ -924,11 +933,9 @@ describe('RemoteStore apps on a paired phone', () => {
       });
     }
     expect(await read([savedApp])).toEqual({ rows: [], appWorks: false });
-    for (const noPhone of [{ scope: 'inference' }, { mobile: undefined }]) {
-      expect(await read([{ ...savedPhone, ...noPhone }, savedApp]), JSON.stringify(noPhone)).toEqual({
-        rows: [phoneRow(phone)],
-        appWorks: false,
-      });
-    }
+    expect(await read([{ ...savedPhone, scope: 'inference' }, savedApp])).toEqual({
+      rows: [phoneRow(phone)],
+      appWorks: false,
+    });
   });
 });

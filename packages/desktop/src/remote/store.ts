@@ -412,9 +412,12 @@ export function isPairedApp(value: unknown): value is PairedApp {
   return typeof value === 'string' && PAIRED_APPS.includes(value as PairedApp);
 }
 
-/** Only a phone with Full control may give an app a key, so only such a record can have app records. */
+/**
+ * Only a device with Full control may give an app a key, so only such a record can have app records. Never ask for
+ * `mobile` here: a phone that paired before 0.0.35 has a record without it.
+ */
 function mayHaveApps(device: StoredDeviceRecord): boolean {
-  return device.mobile === true && device.scope === 'control';
+  return device.scope === 'control';
 }
 
 function digestPairRequestSecret(secret: string): Buffer {
