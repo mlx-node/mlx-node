@@ -1,10 +1,11 @@
 import PortatoKit
 import SwiftUI
 
-/// Pairs with a computer for its models only. First the ways to find one, then the steps of the pairing.
+/// Gets the models of a computer, and nothing else there: from Portato on this device, or with a pairing of its own.
 struct PairSheet: View {
-  let vault: HostVault
-  let paired: (SavedHost) -> Void
+  @Environment(AppModel.self) private var app
+  /// The computer that came from Portato while this sheet is open.
+  @State private var given: SavedHost?
   @State private var browser = NearbyBrowser()
   @State private var flow: PairingFlow?
   @State private var request: PairRequest?
@@ -12,17 +13,22 @@ struct PairSheet: View {
 
   var body: some View {
     PairPages(
-      hosts: browser.hosts, isDenied: browser.isDenied, stage: flow?.stage, asked: request?.name ?? "",
-      foundCode: flow?.foundCode, send: send, submit: { flow?.submit(verificationCode: $0, pin: $1) },
-      again: { if let request { send(request) } }, cancel: cancel, close: { dismiss() }
+      hasPortato: app.hasPortato, hosts: browser.hosts, isDenied: browser.isDenied,
+      stage: given.map(PairingFlow.Stage.paired) ?? flow?.stage, asked: request?.name ?? "",
+      foundCode: flow?.foundCode, connect: app.askPortato, find: browser.start, send: send,
+      submit: { flow?.submit(verificationCode: $0, pin: $1) }, again: { if let request { send(request) } },
+      cancel: cancel, close: { dismiss() }
     )
-    .onAppear { browser.start() }
     .onDisappear {
       browser.stop()
       flow?.cancel()
     }
     // At once, and not with Done: the person can leave the app from the last page.
-    .onChange(of: flow?.stage) { _, stage in if case .paired(let host) = stage { paired(host) } }
+    .onChange(of: flow?.stage) { _, stage in if case .paired(let host) = stage { app.paired(host) } }
+    .onChange(of: app.given) { _, host in
+      cancel()
+      given = host
+    }
   }
 
   private func cancel() {
@@ -32,7 +38,7 @@ struct PairSheet: View {
 
   private func send(_ request: PairRequest) {
     flow?.cancel()
-    let flow = PairingFlow(vault: vault, scope: .inference)
+    let flow = PairingFlow(vault: app.vault, scope: .inference)
     self.flow = flow
     self.request = request
     switch request {
@@ -59,6 +65,8 @@ enum PairRequest: Equatable {
 
 /// The pages themselves, on plain values.
 struct PairPages: View {
+  /// The first page then leads there.
+  let hasPortato: Bool
   let hosts: [NearbyHost]
   let isDenied: Bool
   /// Nil: no pairing runs.
@@ -66,6 +74,10 @@ struct PairPages: View {
   let asked: String
   /// See ``PairingFlow/foundCode``.
   let foundCode: String?
+  /// Opens Portato. False when that did not work.
+  let connect: () async -> Bool
+  /// The page with the computers of this network is open. iOS asks for the network when the search starts.
+  let find: () -> Void
   let send: (PairRequest) -> Void
   let submit: (_ code: String, _ pin: String) -> Void
   let again: () -> Void
@@ -73,12 +85,14 @@ struct PairPages: View {
   let close: () -> Void
   @State private var found: String?
   @State private var sawCodes = false
+  @State private var isByHand = false
+  @State private var didNotOpen = false
 
-  private enum Page { case find, wait, ask, codes, paired, failed }
+  private enum Page { case connect, find, wait, ask, codes, paired, failed }
 
   private var page: Page {
     switch stage {
-    case nil: .find
+    case nil: hasPortato && !isByHand ? .connect : .find
     case .idle, .reaching: .wait
     case .asking: .ask
     case .codes: .codes
@@ -105,7 +119,11 @@ struct PairPages: View {
         .navigationTitle(page == .find ? "Pair a computer" : "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-          if page == .find {
+          if page == .find, hasPortato {
+            ToolbarItem(placement: .topBarLeading) {
+              Button("Back", systemImage: "chevron.left") { isByHand = false }
+            }
+          } else if page == .find || page == .connect {
             ToolbarItem(placement: .topBarLeading) { Button("Close", systemImage: "xmark", action: close) }
           }
         }
@@ -124,7 +142,22 @@ struct PairPages: View {
 
   @ViewBuilder private var content: some View {
     switch page {
-    case .find: FindPage(hosts: hosts, isDenied: isDenied, send: send)
+    case .connect:
+      PairStep(
+        title: "Connect with Portato",
+        text: """
+          Portato on this device asks you first. Legato then uses the models of the same computer. You need no PIN.
+          """
+      ) {
+        LinkedTiles(from: "pencil.line", to: "laptopcomputer")
+      } actions: {
+        if didNotOpen {
+          ProblemLine(text: "Legato could not open Portato. Try again, or pair without it.").padding(.bottom, 8)
+        }
+        AsyncButton("Open Portato") { didNotOpen = await !connect() }.buttonStyle(.portato())
+        Button("Pair without it") { isByHand = true }.buttonStyle(.portato(.plain))
+      }
+    case .find: FindPage(hosts: hosts, isDenied: isDenied, send: send).onAppear(perform: find)
     case .wait:
       PairStep(title: isChecking ? "Checking with \(name)" : "Connecting to \(name)") {
         ProgressView().controlSize(.large)

@@ -206,6 +206,20 @@ describe('RemoteFeed & defaultUnavailableRemoteState', () => {
     for (const push of [false, null, 1]) expect(isRemoteState(withPush({ push }))).toBe(false);
   });
 
+  it('accepts an app with the phone that it is on, and neither of the two alone', () => {
+    const base = defaultUnavailableRemoteState();
+    const withApp = (fields: Record<string, unknown>): unknown => {
+      const device = { name: 'iPhone', createdAt: 1, lastSeenAt: null, peerHostId: null, connected: false };
+      const phone = { ...device, id: 'd1', scope: 'control', mobile: true };
+      const app = { ...device, id: 'd2', scope: 'inference', mobile: true, app: 'legato', on: 'd1', ...fields };
+      return { ...base, host: { ...base.host, devices: [phone, app] } };
+    };
+    expect(isRemoteState(withApp({}))).toBe(true);
+    for (const bad of [{ app: undefined }, { on: undefined }, { app: 'notes' }, { app: null }, { on: 1 }]) {
+      expect(isRemoteState(withApp(bad)), JSON.stringify(bad)).toBe(false);
+    }
+  });
+
   it('accepts a Cloudflare state that waits for an account pick, and turns down a bad account list', () => {
     const base = defaultUnavailableRemoteState();
     const withCloudflare = (cloudflare: Record<string, unknown>): unknown => ({

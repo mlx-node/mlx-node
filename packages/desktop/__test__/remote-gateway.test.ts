@@ -3772,6 +3772,49 @@ async function pairDevice(
   });
 }
 
+async function pairPhone(host: HostFixture, scope: RemoteScope = 'control', deviceHostId?: string) {
+  const session = host.store.startPairing(pairingStartOptions(host, scope));
+  const paired = await host.store.consumePairingPin({
+    pin: session.pin,
+    hostId: host.identity.hostId,
+    certFingerprint256: host.identity.certFingerprint256,
+    deviceName: 'iPhone',
+    deviceHostId,
+    mobile: true,
+    maxAllowedScope: scope,
+  });
+  if (!paired.ok) throw new Error(paired.error);
+  return { deviceId: paired.device.id, deviceToken: paired.deviceToken };
+}
+
+/** The headers and a part of the body of a `PUT /remote/push` or the like; `finish` sends the rest. */
+async function sendSlowly(host: HostFixture, token: string, call: string, body: string) {
+  const { socket } = await openVerifiedPqTlsSocket({
+    host: '127.0.0.1',
+    port: host.port,
+    expectedFingerprint256: host.identity.certFingerprint256,
+  });
+  cleanups.push(() => {
+    socket.destroy();
+  });
+  let answer = '';
+  socket.on('data', (chunk: Buffer) => {
+    answer += chunk.toString('utf8');
+  });
+  socket.on('error', () => {});
+  const seen = vi.spyOn(host.store, 'authenticateDevice');
+  socket.write(
+    `${call} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\n` +
+      `Content-Length: ${String(body.length)}\r\n\r\n${body.slice(0, 4)}`,
+  );
+  await until(() => seen.mock.calls.length > 0, 'the request headers');
+  seen.mockRestore();
+  return {
+    finish: () => socket.write(body.slice(4)),
+    answer: () => answer,
+  };
+}
+
 /** `path` goes out as written: Node's client neither decodes nor normalizes it. */
 async function callManage(
   host: HostFixture,
@@ -4366,20 +4409,6 @@ describe('push registration of a phone', () => {
     return registration;
   };
 
-  async function pairPhone(host: HostFixture, scope: RemoteScope = 'control') {
-    const session = host.store.startPairing(pairingStartOptions(host, scope));
-    const paired = await host.store.consumePairingPin({
-      pin: session.pin,
-      hostId: host.identity.hostId,
-      certFingerprint256: host.identity.certFingerprint256,
-      deviceName: 'iPhone',
-      mobile: true,
-      maxAllowedScope: scope,
-    });
-    if (!paired.ok) throw new Error(paired.error);
-    return { deviceId: paired.device.id, deviceToken: paired.deviceToken };
-  }
-
   async function call(host: HostFixture, token: string | null, method: string, body?: unknown) {
     const res = await requestOverPqTls({
       host: '127.0.0.1',
@@ -4408,33 +4437,8 @@ describe('push registration of a phone', () => {
     return JSON.parse(res.body.toString('utf8'));
   }
 
-  /** The headers and a part of the body of a PUT; `finish` sends the rest. */
-  async function startPut(host: HostFixture, token: string, body: string) {
-    const { socket } = await openVerifiedPqTlsSocket({
-      host: '127.0.0.1',
-      port: host.port,
-      expectedFingerprint256: host.identity.certFingerprint256,
-    });
-    cleanups.push(() => {
-      socket.destroy();
-    });
-    let answer = '';
-    socket.on('data', (chunk: Buffer) => {
-      answer += chunk.toString('utf8');
-    });
-    socket.on('error', () => {});
-    const seen = vi.spyOn(host.store, 'authenticateDevice');
-    socket.write(
-      `PUT /remote/push HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\n` +
-        `Content-Length: ${String(body.length)}\r\n\r\n${body.slice(0, 4)}`,
-    );
-    await until(() => seen.mock.calls.length > 0, 'the request headers');
-    seen.mockRestore();
-    return {
-      finish: () => socket.write(body.slice(4)),
-      answer: () => answer,
-    };
-  }
+  const startPut = (host: HostFixture, token: string, body: string) =>
+    sendSlowly(host, token, 'PUT /remote/push', body);
 
   it('keeps and ends the registration of the phone that asks, and tells it in the ping of a phone only', async () => {
     const host = await createHostFixture({ initialMode: 'control', hostName: 'Studio' });
@@ -4596,5 +4600,364 @@ describe('push registration of a phone', () => {
     await host.store.flush();
     expect(await readFile(join(host.dir, 'store', 'config.json'), 'utf8')).not.toContain(body.key);
     expect(await ping(host, deviceToken)).toMatchObject({ push: false });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// POST /remote/pair/app
+// ---------------------------------------------------------------------------
+
+describe('a key for an app on a paired phone', () => {
+  const PHONE_ID = 'c'.repeat(32);
+  const APP_ID = 'd'.repeat(32);
+  const ASK = { app: 'legato', deviceHostId: APP_ID };
+
+  async function call(
+    host: HostFixture,
+    token: string | null,
+    body?: unknown,
+    { method = 'POST', path = '/remote/pair/app', hostId }: { method?: string; path?: string; hostId?: string } = {},
+  ) {
+    const res = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: host.port,
+      method,
+      path,
+      headers: {
+        ...(token !== null ? { authorization: `Bearer ${token}` } : {}),
+        ...(hostId !== undefined ? { [DEVICE_HOST_ID_HEADER]: hostId } : {}),
+      },
+      ...(body !== undefined ? { body: typeof body === 'string' ? body : JSON.stringify(body) } : {}),
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    const parsed = JSON.parse(res.body.toString('utf8')) as Record<string, unknown> & { error?: { type: string } };
+    return { status: res.statusCode, type: parsed.error?.type, body: parsed, connection: res.headers.connection };
+  }
+
+  async function grant(host: HostFixture, token: string, deviceHostId = APP_ID) {
+    const { status, body } = await call(host, token, { app: 'legato', deviceHostId });
+    expect(status).toBe(200);
+    return { deviceId: body.deviceId as string, deviceToken: body.deviceToken as string };
+  }
+
+  const pairOverPin = async (host: HostFixture, pin: string, body: Record<string, unknown>) => {
+    const { hostId, certFingerprint256 } = host.identity;
+    const pinProof = computePairingPinProof(pin, hostId, certFingerprint256);
+    return await call(host, null, { pinProof, ...body }, { path: '/remote/pair' });
+  };
+
+  const pingStatus = async (host: HostFixture, token: string): Promise<number> =>
+    (await call(host, token, undefined, { method: 'GET', path: '/remote/ping' })).status;
+
+  const ids = (host: HostFixture): string[] => host.store.listDevices().map((device) => device.id);
+
+  /** An engine that never finishes an answer, and an answer that this token waits for. */
+  async function openAnswer(host: HostFixture, token: string): Promise<{ ended: () => boolean }> {
+    let started = false;
+    let ended = false;
+    const engine = await startHttpServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {}\n\n');
+      started = true;
+      res.once('close', () => {
+        ended = true;
+      });
+    });
+    host.setInferenceTarget({ url: engine.url, authToken: 'engine-token' });
+    const { socket } = await openVerifiedPqTlsSocket({
+      host: '127.0.0.1',
+      port: host.port,
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    cleanups.push(() => {
+      socket.destroy();
+    });
+    socket.on('error', () => {});
+    socket.write(`GET /v1/messages HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\n\r\n`);
+    await until(() => started, 'the answer of the engine');
+    host.setInferenceTarget(null);
+    return { ended: () => ended };
+  }
+
+  it('answers as a pairing does, with a key that can use the models and nothing else', async () => {
+    const relay: RelayEndpoint = { url: 'https://relay.example.workers.dev', accessKey: newRelayKey() };
+    const host = await createHostFixture({
+      initialMode: 'control',
+      hostName: 'Studio',
+      getDeviceKind: () => 'mac',
+      getRelay: () => relay,
+    });
+    const session = host.store.startPairing(pairingStartOptions(host, 'control'));
+    const phone = await pairOverPin(host, session.pin, {
+      deviceName: 'iPhone',
+      deviceHostId: PHONE_ID,
+      deviceKind: 'mobile',
+    });
+    expect(phone.body.scope).toBe('control');
+
+    const granted = await call(host, phone.body.deviceToken as string, ASK);
+    expect(granted.status).toBe(200);
+    expect(granted.body).toEqual({
+      ...phone.body,
+      scope: 'inference',
+      deviceId: expect.not.stringMatching(phone.body.deviceId as string),
+      deviceToken: expect.not.stringMatching(phone.body.deviceToken as string),
+    });
+    expect(granted.body).toMatchObject({ relay, deviceKind: 'mac', name: 'Studio' });
+    expect(host.store.listDevices()).toEqual([
+      expect.objectContaining({ id: phone.body.deviceId, scope: 'control', mobile: true }),
+      {
+        id: granted.body.deviceId,
+        name: 'iPhone',
+        scope: 'inference',
+        mobile: true,
+        createdAt: expect.any(Number),
+        lastSeenAt: null,
+        peerHostId: APP_ID,
+        connected: false,
+        app: 'legato',
+        on: phone.body.deviceId,
+      },
+    ]);
+    expect(host.store.listDevices()[0]).not.toHaveProperty('app');
+
+    const engine = await startHttpServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' }).end('{"data":[]}');
+    });
+    host.setInferenceTarget({ url: engine.url, authToken: 'engine-token' });
+    const token = granted.body.deviceToken as string;
+    expect(await call(host, token, undefined, { method: 'GET', path: '/v1/models' })).toMatchObject({ status: 200 });
+    expect(await pingStatus(host, token)).toBe(200);
+    await expect(
+      connectWebSocket({
+        host: '127.0.0.1',
+        port: host.port,
+        path: '/remote/rpc',
+        tls: createPqTlsClientOptions({
+          host: '127.0.0.1',
+          port: host.port,
+          expectedFingerprint256: host.identity.certFingerprint256,
+        }),
+        headers: { Authorization: `Bearer ${token}` },
+        wsOptions: NO_KEEPALIVE,
+      }),
+    ).rejects.toThrow('403');
+    // It gives no key to anything else, also not under an id of its own.
+    expect(await call(host, token, { ...ASK, deviceHostId: 'e'.repeat(32) })).toMatchObject({
+      status: 403,
+      type: 'control_required',
+    });
+    expect(ids(host)).toEqual([phone.body.deviceId, granted.body.deviceId]);
+  });
+
+  it('takes a request only from a phone with Full control, while this host shares', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const phone = await pairPhone(host, 'control', PHONE_ID);
+    const engineOnly = await pairPhone(host, 'inference');
+    const computer = await pairDevice(host, 'control');
+    const before = ids(host);
+
+    for (const token of [null, 'not-a-token']) {
+      // The refused body was never read, so the connection cannot serve another request.
+      expect(await call(host, token, ASK)).toMatchObject({ status: 401, type: 'unauthorized', connection: 'close' });
+    }
+    expect(await call(host, engineOnly.deviceToken, ASK)).toMatchObject({ status: 403, type: 'control_required' });
+    expect(await call(host, computer.deviceToken, ASK)).toMatchObject({ status: 403, type: 'mobile_only' });
+    host.setMode('off');
+    expect(await call(host, phone.deviceToken, ASK)).toMatchObject({ status: 403, type: 'sharing_disabled' });
+    host.setMode('inference');
+    expect(await call(host, computer.deviceToken, ASK)).toMatchObject({ status: 403, type: 'control_required' });
+    for (const method of ['GET', 'PUT', 'DELETE']) {
+      expect(await call(host, phone.deviceToken, undefined, { method }), method).toMatchObject({
+        status: 405,
+        type: 'method_not_allowed',
+      });
+    }
+    expect(ids(host)).toEqual(before);
+
+    // Engine only does not limit a phone.
+    expect((await call(host, phone.deviceToken, ASK)).status).toBe(200);
+  });
+
+  it('takes exactly an app that it knows and the id of that app, in at most 4 KiB', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const { deviceToken, deviceId } = await pairPhone(host, 'control', PHONE_ID);
+
+    for (const body of [
+      { ...ASK, app: 'Legato' },
+      { ...ASK, app: '' },
+      { app: 'notes', more: 1 },
+    ]) {
+      expect(await call(host, deviceToken, body), JSON.stringify(body)).toMatchObject({
+        status: 400,
+        type: 'unknown_app',
+      });
+    }
+    const wrong: unknown[] = [
+      '',
+      'not json',
+      '[]',
+      'null',
+      {},
+      { app: 'legato' },
+      { deviceHostId: APP_ID },
+      { ...ASK, app: 1 },
+      { ...ASK, scope: 'control' },
+      { ...ASK, deviceHostId: APP_ID.slice(1) },
+      { ...ASK, deviceHostId: `${APP_ID.slice(1)}g` },
+      { ...ASK, deviceHostId: null },
+      { ...ASK, deviceHostId: PHONE_ID },
+      { ...ASK, deviceHostId: PHONE_ID.toUpperCase() },
+    ];
+    for (const body of wrong) {
+      expect(await call(host, deviceToken, body), JSON.stringify(body)).toMatchObject({
+        status: 400,
+        type: 'invalid_request',
+      });
+    }
+    // The id that the phone has now counts, not the one that it paired with.
+    expect(await call(host, deviceToken, ASK, { hostId: APP_ID })).toMatchObject({
+      status: 400,
+      type: 'invalid_request',
+    });
+    expect(await call(host, deviceToken, JSON.stringify(ASK) + ' '.repeat(4096))).toMatchObject({
+      status: 413,
+      type: 'payload_too_large',
+      connection: 'close',
+    });
+    expect(ids(host)).toEqual([deviceId]);
+    expect((await call(host, deviceToken, ASK, { hostId: PHONE_ID })).status).toBe(200);
+  });
+
+  it('gives nothing to a phone removed, or once sharing is off, while the body was on the way', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const start = (token: string) => sendSlowly(host, token, 'POST /remote/pair/app', JSON.stringify(ASK));
+    const grants = vi.spyOn(host.store, 'grantApp');
+
+    const revoked = await pairPhone(host);
+    const first = await start(revoked.deviceToken);
+    await host.store.revokeDevice(revoked.deviceId);
+    first.finish();
+    await until(() => first.answer() !== '', 'the refusal');
+    expect(first.answer()).toContain('HTTP/1.1 401');
+
+    const kept = await pairPhone(host);
+    const second = await start(kept.deviceToken);
+    host.setMode('off');
+    second.finish();
+    await until(() => second.answer() !== '', 'the refusal');
+    expect(second.answer()).toContain('HTTP/1.1 403');
+    expect(second.answer()).toContain('sharing_disabled');
+    expect(grants).not.toHaveBeenCalled();
+    expect(ids(host)).toEqual([kept.deviceId]);
+  });
+
+  it('answers 401 for a phone removed while its app was written', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const phone = await pairPhone(host);
+    const grantApp = host.store.grantApp.bind(host.store);
+    vi.spyOn(host.store, 'grantApp').mockImplementation(async (...args) => {
+      const granted = grantApp(...args);
+      await host.store.revokeDevice(phone.deviceId);
+      return await granted;
+    });
+    expect(await call(host, phone.deviceToken, ASK)).toMatchObject({ status: 401, type: 'unauthorized' });
+    expect(ids(host)).toEqual([]);
+  });
+
+  it('gives a body that does not arrive five seconds', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const { deviceToken } = await pairPhone(host);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { answer } = await sendSlowly(host, deviceToken, 'POST /remote/pair/app', JSON.stringify(ASK));
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(answer()).toBe('');
+    await vi.advanceTimersByTimeAsync(1);
+    await until(() => answer() !== '', 'the refusal');
+    expect(answer()).toContain('HTTP/1.1 408');
+    expect(answer().toLowerCase()).toContain('connection: close');
+  });
+
+  it('ends the older key of the app and its connections, whichever way it got that one', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const phone = await pairPhone(host, 'control', PHONE_ID);
+    const withPin = await pairPhone(host, 'inference', APP_ID);
+    const pinAnswer = await openAnswer(host, withPin.deviceToken);
+
+    const first = await grant(host, phone.deviceToken);
+    await until(pinAnswer.ended, 'the end of the older connection');
+    expect(ids(host)).toEqual([phone.deviceId, first.deviceId]);
+    expect(await pingStatus(host, withPin.deviceToken)).toBe(401);
+
+    // Legato has a new id after it was installed again.
+    const firstAnswer = await openAnswer(host, first.deviceToken);
+    const second = await grant(host, phone.deviceToken, 'e'.repeat(32));
+    await until(firstAnswer.ended, 'the end of the older connection');
+    expect(ids(host)).toEqual([phone.deviceId, second.deviceId]);
+    expect(await pingStatus(host, first.deviceToken)).toBe(401);
+    expect(await pingStatus(host, second.deviceToken)).toBe(200);
+
+    const session = host.store.startPairing(pairingStartOptions(host, 'inference'));
+    const secondAnswer = await openAnswer(host, second.deviceToken);
+    const again = await pairOverPin(host, session.pin, {
+      deviceName: 'iPhone (Legato)',
+      deviceHostId: 'e'.repeat(32),
+      deviceKind: 'mobile',
+    });
+    expect(again).toMatchObject({ status: 200, body: { scope: 'inference' } });
+    await until(secondAnswer.ended, 'the end of the older connection');
+    expect(ids(host)).toEqual([phone.deviceId, again.body.deviceId]);
+    expect(host.store.listDevices().some((device) => 'app' in device)).toBe(false);
+  });
+
+  it('keeps an app over a new pairing of its phone, and its connections too', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const phone = await pairPhone(host, 'control', PHONE_ID);
+    const app = await grant(host, phone.deviceToken);
+    const answer = await openAnswer(host, app.deviceToken);
+    const pairAgain = async (scope: RemoteScope) => {
+      const session = host.store.startPairing(pairingStartOptions(host, scope));
+      const paired = await pairOverPin(host, session.pin, {
+        deviceName: 'iPhone',
+        deviceHostId: PHONE_ID,
+        deviceKind: 'mobile',
+      });
+      return paired.body.deviceId as string;
+    };
+
+    const again = await pairAgain('control');
+    expect(host.store.listDevices().map(({ id, on }) => [id, on])).toEqual([
+      [app.deviceId, again],
+      [again, undefined],
+    ]);
+    expect(await pingStatus(host, app.deviceToken)).toBe(200);
+    expect(answer.ended()).toBe(false);
+
+    // A phone that may not control this host any more keeps no app here either.
+    const engineOnly = await pairAgain('inference');
+    await until(answer.ended, 'the end of the connection of the app');
+    expect(ids(host)).toEqual([engineOnly]);
+    expect(await pingStatus(host, app.deviceToken)).toBe(401);
+  });
+
+  it('ends the apps of a phone that ends its own pairing, and only the app when the app does', async () => {
+    const host = await createHostFixture({ initialMode: 'control' });
+    const forget = (token: string) => call(host, token, undefined, { method: 'DELETE', path: '/remote/pair' });
+    const other = await pairPhone(host, 'control', OTHER_HOST_ID);
+    const otherApp = await grant(host, other.deviceToken, 'e'.repeat(32));
+    const phone = await pairPhone(host, 'control', PHONE_ID);
+
+    const first = await grant(host, phone.deviceToken);
+    expect((await forget(first.deviceToken)).status).toBe(200);
+    expect(ids(host)).toEqual([other.deviceId, otherApp.deviceId, phone.deviceId]);
+    expect(await pingStatus(host, phone.deviceToken)).toBe(200);
+
+    const second = await grant(host, phone.deviceToken);
+    const answer = await openAnswer(host, second.deviceToken);
+    expect((await forget(phone.deviceToken)).status).toBe(200);
+    await until(answer.ended, 'the end of the connection of the app');
+    expect(await pingStatus(host, second.deviceToken)).toBe(401);
+    expect(ids(host)).toEqual([other.deviceId, otherApp.deviceId]);
+    expect(await pingStatus(host, otherApp.deviceToken)).toBe(200);
   });
 });

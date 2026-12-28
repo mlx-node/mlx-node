@@ -590,6 +590,32 @@ async function createPeerHarness(
   };
 }
 
+/**
+ * Block atomic `rename(tmp, config.json)` with `EISDIR` by swapping `config.json`
+ * with a directory; returns a restore function that puts the original file back.
+ */
+async function blockConfigWrites(remoteDir: string): Promise<() => Promise<void>> {
+  const configPath = join(remoteDir, 'config.json');
+  const backupPath = join(remoteDir, 'config.json.bak');
+  let hadConfig = false;
+  try {
+    await rename(configPath, backupPath);
+    hadConfig = true;
+  } catch {
+    hadConfig = false;
+  }
+  await mkdir(configPath);
+  let restored = false;
+  return async () => {
+    if (restored) return;
+    restored = true;
+    await rm(configPath, { recursive: true, force: true });
+    if (hadConfig) {
+      await rename(backupPath, configPath).catch(() => {});
+    }
+  };
+}
+
 // ===========================================================================
 // 1. Discovery, Pairing (PIN + Pairing Code), and Host Sharing Lifecycle
 // ===========================================================================
@@ -1630,32 +1656,6 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
   // =========================================================================
   // 8. Adversarial Review Regressions (#1, #2, #3, #6, Revocation Persist Fail)
   // =========================================================================
-
-  /**
-   * Block atomic `rename(tmp, config.json)` with `EISDIR` by swapping `config.json`
-   * with a directory; returns a restore function that puts the original file back.
-   */
-  async function blockConfigWrites(remoteDir: string): Promise<() => Promise<void>> {
-    const configPath = join(remoteDir, 'config.json');
-    const backupPath = join(remoteDir, 'config.json.bak');
-    let hadConfig = false;
-    try {
-      await rename(configPath, backupPath);
-      hadConfig = true;
-    } catch {
-      hadConfig = false;
-    }
-    await mkdir(configPath);
-    let restored = false;
-    return async () => {
-      if (restored) return;
-      restored = true;
-      await rm(configPath, { recursive: true, force: true });
-      if (hadConfig) {
-        await rename(backupPath, configPath).catch(() => {});
-      }
-    };
-  }
 
   it('Fix #1: rejects Host & PIN pairing without a valid expectedShortCode with 400 E_BAD_REQUEST', async () => {
     const bus = createMockMdnsBus();
@@ -7639,6 +7639,66 @@ describe('RemoteManager: a paired device manages the engine and models of its ho
   });
 });
 
+interface Phone {
+  id: string;
+  token: string;
+  /** Any call to the host, with the token of the phone or of an app on it. */
+  request: (
+    method: string,
+    path: string,
+    body?: unknown,
+    token?: string,
+  ) => Promise<{ status: number; body: Record<string, unknown> }>;
+  registration: { address: string; key: string; needsPerson: boolean; finished: boolean };
+  call: (method: 'PUT' | 'DELETE') => Promise<number>;
+}
+
+async function pairPhone(studio: TestPeerHarness): Promise<Phone> {
+  const started = await studio.manager.handleAction({ action: 'start-pairing', payload: { scope: 'control' } });
+  const { pin } = (started as { ok: true; body: PairingSessionInfo }).body;
+  const { boundPort, hostId, certFingerprint256 } = studio.manager.getState().host;
+  const request = async (method: string, path: string, body?: unknown, token?: string) => {
+    const res = await requestOverPqTls({
+      host: '127.0.0.1',
+      port: boundPort!,
+      method,
+      path,
+      ...(token !== undefined ? { headers: { authorization: `Bearer ${token}` } } : {}),
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      expectedFingerprint256: certFingerprint256,
+    });
+    return { status: res.statusCode, body: JSON.parse(res.body.toString('utf8')) as Record<string, unknown> };
+  };
+  const paired = await request('POST', '/remote/pair', {
+    pinProof: computePairingPinProof(pin, hostId, certFingerprint256),
+    deviceName: 'iPhone',
+    deviceKind: 'mobile',
+    scope: 'control',
+  });
+  expect(paired.status).toBe(200);
+  const registration = {
+    address: `p1.${randomBytes(120).toString('base64url')}`,
+    key: randomBytes(32).toString('base64url'),
+    needsPerson: true,
+    finished: false,
+  };
+  return {
+    id: paired.body.deviceId as string,
+    token: paired.body.deviceToken as string,
+    request,
+    registration,
+    call: async (method) =>
+      (
+        await request(
+          method,
+          '/remote/push',
+          method === 'PUT' ? { v: 1, ...registration } : undefined,
+          paired.body.deviceToken as string,
+        )
+      ).status,
+  };
+}
+
 describe('RemoteManager: pushes to a paired phone', () => {
   const NOTICE: Notice = {
     id: '6f1c2f0e-8a53-4c0e-9d7b-2d8f0f5f2a11',
@@ -7652,56 +7712,6 @@ describe('RemoteManager: pushes to a paired phone', () => {
     tookMs: null,
     fromPeer: false,
   };
-
-  interface Phone {
-    id: string;
-    registration: { address: string; key: string; needsPerson: boolean; finished: boolean };
-    call: (method: 'PUT' | 'DELETE') => Promise<number>;
-  }
-
-  async function pairPhone(studio: TestPeerHarness): Promise<Phone> {
-    const started = await studio.manager.handleAction({ action: 'start-pairing', payload: { scope: 'control' } });
-    const { pin } = (started as { ok: true; body: PairingSessionInfo }).body;
-    const { boundPort, hostId, certFingerprint256 } = studio.manager.getState().host;
-    const request = async (method: string, path: string, body?: unknown, token?: string) => {
-      const res = await requestOverPqTls({
-        host: '127.0.0.1',
-        port: boundPort!,
-        method,
-        path,
-        ...(token !== undefined ? { headers: { authorization: `Bearer ${token}` } } : {}),
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-        expectedFingerprint256: certFingerprint256,
-      });
-      return { status: res.statusCode, body: JSON.parse(res.body.toString('utf8')) as Record<string, unknown> };
-    };
-    const paired = await request('POST', '/remote/pair', {
-      pinProof: computePairingPinProof(pin, hostId, certFingerprint256),
-      deviceName: 'iPhone',
-      deviceKind: 'mobile',
-      scope: 'control',
-    });
-    expect(paired.status).toBe(200);
-    const registration = {
-      address: `p1.${randomBytes(120).toString('base64url')}`,
-      key: randomBytes(32).toString('base64url'),
-      needsPerson: true,
-      finished: false,
-    };
-    return {
-      id: paired.body.deviceId as string,
-      registration,
-      call: async (method) =>
-        (
-          await request(
-            method,
-            '/remote/push',
-            method === 'PUT' ? { v: 1, ...registration } : undefined,
-            paired.body.deviceToken as string,
-          )
-        ).status,
-    };
-  }
 
   /** The studio with a fake push service; with the `status` null it never answers. */
   async function pushingStudio() {
@@ -7802,5 +7812,95 @@ describe('RemoteManager: pushes to a paired phone', () => {
     expect(push.targets()).toEqual([]);
     push.send(phone.id, { ...NOTICE, id: 'another' });
     expect(service.calls).toHaveLength(2);
+  });
+});
+
+describe('RemoteManager: an app on a paired phone', () => {
+  async function connectApp(phone: Phone): Promise<{ id: string; token: string }> {
+    const ask = { app: 'legato', deviceHostId: 'd'.repeat(32) };
+    const granted = await phone.request('POST', '/remote/pair/app', ask, phone.token);
+    expect(granted.status).toBe(200);
+    return { id: granted.body.deviceId as string, token: granted.body.deviceToken as string };
+  }
+
+  const rowsOf = (state: RemoteState | undefined) =>
+    state?.host.devices.map(({ id, scope, app, on }) => ({ id, scope, app, on }));
+
+  /** A studio with a phone and its app, and an answer of the engine that the app reads until it is cut off. */
+  async function studioWithApp() {
+    let cut = 0;
+    let open = 0;
+    const engine = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {}\n\n');
+      open += 1;
+      res.once('close', () => {
+        cut += 1;
+      });
+    });
+    await new Promise<void>((resolve) => engine.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(async () => {
+      engine.closeAllConnections();
+      await new Promise<void>((resolve) => engine.close(() => resolve()));
+    });
+    const url = `http://127.0.0.1:${String((engine.address() as AddressInfo).port)}`;
+    const studio = await createPeerHarness('Mac Studio', createMockMdnsBus(), {
+      getInferenceTarget: () => ({ url, authToken: 'engine-token' }),
+    });
+    await startHostSharing(studio, 'control', false);
+    const phone = await pairPhone(studio);
+    studio.states.length = 0;
+    const app = await connectApp(phone);
+    const shown = studio.states.at(-1);
+    // It gives up by itself after 10 s, so a test waits less than that for the host to cut it off.
+    void phone.request('GET', '/v1/messages', undefined, app.token).catch(() => null);
+    await waitFor(() => open === 1, 3_000, 'the answer of the engine');
+    return { studio, phone, app, shown, cut: () => cut };
+  }
+
+  const revoke = (studio: TestPeerHarness, deviceId: string) =>
+    studio.manager.handleAction({ action: 'revoke-device', deviceId });
+
+  it('tells the window at once of a new app, and of the end of one that ends itself', async () => {
+    const { studio, phone, app, shown } = await studioWithApp();
+    const phoneRow = { id: phone.id, scope: 'control', app: undefined, on: undefined };
+    expect(rowsOf(shown)).toEqual([phoneRow, { id: app.id, scope: 'inference', app: 'legato', on: phone.id }]);
+    expect(isRemoteState(shown)).toBe(true);
+
+    studio.states.length = 0;
+    expect((await phone.request('DELETE', '/remote/pair', undefined, app.token)).status).toBe(200);
+    expect(rowsOf(studio.states.at(-1))).toEqual([phoneRow]);
+  });
+
+  it('ends an app alone, and with its phone, together with its connections', async () => {
+    for (const which of ['app', 'phone'] as const) {
+      const { studio, phone, app, cut } = await studioWithApp();
+      const ping = async (token: string) => (await phone.request('GET', '/remote/ping', undefined, token)).status;
+      expect((await revoke(studio, which === 'app' ? app.id : phone.id)).ok).toBe(true);
+      await waitFor(() => cut() === 1, 3_000, 'the end of the answer');
+      const left = studio.manager.getState().host.devices.map((device) => device.id);
+      expect([which, left]).toEqual([which, which === 'app' ? [phone.id] : []]);
+      expect([which, await ping(app.token), await ping(phone.token)]).toEqual([
+        which,
+        401,
+        which === 'app' ? 200 : 401,
+      ]);
+    }
+  });
+
+  it('cuts off the app of a revoked phone also when the revoke cannot be written, and shows both until it is', async () => {
+    const { studio, phone, app, cut } = await studioWithApp();
+    const unblock = await blockConfigWrites(studio.remoteDir);
+    cleanups.push(unblock);
+    try {
+      expect(await revoke(studio, phone.id)).toMatchObject({ ok: false, code: 'E_INTERNAL' });
+      await waitFor(() => cut() === 1, 3_000, 'the end of the answer');
+      expect((await phone.request('GET', '/remote/ping', undefined, app.token)).status).toBe(401);
+      expect(rowsOf(studio.manager.getState())).toMatchObject([{ id: phone.id }, { id: app.id, on: phone.id }]);
+    } finally {
+      await unblock();
+    }
+    expect((await revoke(studio, phone.id)).ok).toBe(true);
+    expect(studio.manager.getState().host.devices).toEqual([]);
   });
 });

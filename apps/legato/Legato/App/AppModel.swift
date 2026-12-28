@@ -21,13 +21,19 @@ final class AppModel {
   var settingsPath: [SettingsRoute] = []
   /// The step that the setup pages start with. Nil: they are closed.
   var setupStep: SetupStep?
+  /// Portato is on this device too.
+  private(set) var hasPortato: Bool
+  /// The last computer that came from there. An open ``PairSheet`` shows it.
+  private(set) var given: SavedHost?
+  /// Nil: nothing goes to Portato, as in a preview.
+  @ObservationIgnored private let portato: PortatoAccess?
   /// The keys in the Keychain are of this install. Nil: nothing is ever removed, as in a preview.
   @ObservationIgnored private let ownsKeys: InstallMark?
   @ObservationIgnored private var hasBegun = false
 
   init(
     store: SettingsStore, keys: KeyVault, vault: HostVault, engine: any WritingEngine, drafts: DraftStore,
-    setup: SetupState, ownsKeys: InstallMark? = nil
+    setup: SetupState, ownsKeys: InstallMark? = nil, portato: PortatoAccess? = nil, hasPortato: Bool = false
   ) {
     self.store = store
     self.keys = keys
@@ -36,6 +42,8 @@ final class AppModel {
     self.drafts = drafts
     self.setup = setup
     self.ownsKeys = ownsKeys
+    self.portato = portato
+    self.hasPortato = hasPortato
   }
 
   #if DEBUG
@@ -53,7 +61,7 @@ final class AppModel {
     return AppModel(
       store: store, keys: keys, vault: vault, engine: LiveWritingEngine(settings: store, keys: keys, vault: vault),
       drafts: .own(), setup: SetupState(folder: group, firstRun: InstallMark("first-run-over")),
-      ownsKeys: InstallMark("owns-keys"))
+      ownsKeys: InstallMark("owns-keys"), portato: PortatoAccess(vault: vault))
   }
 
   var settings: WritingSettings {
@@ -148,6 +156,23 @@ final class AppModel {
   func paired(_ host: SavedHost) {
     use(host)
     settings.provider = .portato
+    portato?.withdraw()
+  }
+
+  /// Leaves a request and opens Portato. False when that did not work.
+  func askPortato() async -> Bool {
+    guard let portato, let url = AppLink.portato, portato.ask() else { return false }
+    return await UIApplication.shared.open(url)
+  }
+
+  /// Takes the computer that the person gave in Portato. iOS can have closed this app meanwhile, so it needs no page
+  /// that waits for it.
+  func lookAtPortato() {
+    guard let portato else { return }
+    hasPortato = AppLink.portato.map(UIApplication.shared.canOpenURL) ?? false
+    guard let host = portato.take() else { return }
+    paired(host)
+    given = host
   }
 
   /// Ends the pairing on the computer too, when it answers.

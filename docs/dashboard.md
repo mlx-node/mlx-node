@@ -5019,6 +5019,16 @@ class of bug is deleted rather than mitigated. What remains:
   always asks for Full control, and the dialog names it and offers no other access. The owner still approves each
   request. The gateway keeps `mobile` only from the pairing, so a paired computer cannot get past an "Engine only"
   setting with a later call. "Off" cuts off every device.
+- **An app on a paired phone gets a key for the engine only, and nobody at the computer approves it.** Portato on the
+  phone asks for it with its own token: `POST /remote/pair/app` and exactly `{app: "legato", deviceHostId}`, where the id
+  is that of the app. Only a phone with Full control may ask, while sharing is on, and it may do more here than the key
+  it gets. The host sets the scope to `inference`, so an app cannot open Work and cannot give a key to another app.
+  - One key for each app of each phone. A new key replaces the older one, and also a phone's "Engine only" pairing with
+    the same id (the app paired with a PIN before). It replaces no other device: the owner approved those.
+  - An app ends with its phone: Revoke on the computer or Forget on the phone ends both in one write. The tokens are dead
+    and the connections are closed before that write ends. An app can also end alone, and its phone stays.
+  - When the phone pairs again with Full control, its apps stay with it. With less, they end.
+  - Settings, Remote shows an app under its phone, with its own Revoke. The number of paired devices does not count it.
 - **Mutations are still the dangerous part** — model delete, cache clear, model cache delete, session rename/delete —
   and they are reachable by anything that gets the port. The port is minted
   by MAIN, transferred once to the Control Panel window it created, and consumed on receipt.

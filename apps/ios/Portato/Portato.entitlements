@@ -10,6 +10,7 @@
 	<array>
 		<string>$(AppIdentifierPrefix)ai.mlxnode.ios</string>
 		<string>$(AppIdentifierPrefix)ai.mlxnode.ios.push</string>
+		<string>$(AppIdentifierPrefix)ai.mlxnode.apps</string>
 	</array>
 </dict>
 </plist>

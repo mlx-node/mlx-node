@@ -31,7 +31,7 @@ struct ModelStep: View {
       Text("Without a model, Legato only finds spelling mistakes.")
         .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
     }
-    .sheet(isPresented: $isPairing) { PairSheet(vault: app.vault, paired: app.paired) }
+    .sheet(isPresented: $isPairing) { PairSheet() }
     .sheet(isPresented: $isKeyOpen) { KeySheet() }
   }
 }

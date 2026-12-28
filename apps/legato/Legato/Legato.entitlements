@@ -11,6 +11,7 @@
 	<key>keychain-access-groups</key>
 	<array>
 		<string>$(AppIdentifierPrefix)ai.mlxnode.legato.shared</string>
+		<string>$(AppIdentifierPrefix)ai.mlxnode.apps</string>
 	</array>
 </dict>
 </plist>

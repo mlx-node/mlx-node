@@ -128,8 +128,14 @@ No check changed a right text. The Claude models ran through the `claude` comman
 - OpenAI and Gemini get `store: false`. No request to a company has `temperature`, `top_p` or `top_k`. A check on a computer has `temperature: 0`, so that a sentence keeps its answer.
 - A request to a company ends after 20 s of silence, and after 60 s when its model thinks or the request is a rewrite: a
   model that thinks can be silent for 30 s in the middle of an answer.
-- The app pairs with a computer as "Engine only". It can run models there, and it cannot read a conversation or start the
-  agent. This differs from the Portato app, which always asks for Full control.
+- Legato has a key of its own for a computer, and it is "Engine only". It can run models there, and it cannot read a
+  conversation or start the agent. This differs from the Portato app, which always asks for Full control.
+- With Portato on the same iPhone or iPad, "Connect with Portato" gets this key without a PIN. Legato opens Portato, the
+  person taps Allow there, and Portato opens Legato again ([how](ios-app.md#a-key-for-legato)). `AppModel` takes the key
+  when the app comes to the front, also when iOS ended Legato meanwhile, and then the setup goes on at its step. The key
+  ends when the computer forgets the phone or Legato, or when Portato on the phone forgets the computer.
+- Without Portato, or with "Pair without it", Legato pairs by itself: a computer on the network, an address or a pairing
+  code. Legato for Mac always pairs this way.
 - A request never changes the model that the computer has loaded, unless the person picked another one in Legato. When the
   computer does not have the picked model any more, no text is sent, and Legato says so.
 - Before the first text goes to a company, the person sees who gets it and allows it (App Review 5.1.2(i)). Each request
@@ -147,11 +153,16 @@ No check changed a right text. The Claude models ran through the `claude` comman
 | Names and addresses of the paired computers     | The defaults of the app group                         |
 | Settings, actions, words, rules, permissions    | `settings.json` in the app group                      |
 | Drafts                                          | The app's own folder. The extensions cannot read them |
+| The request to Portato, and its answer          | Keychain, the group of the two apps, until it is used |
+| The id of the last request to Portato           | The app's own defaults                                |
 | Text from the keyboard                          | Nowhere. The cache of checked sentences is in memory  |
 
 Portato can keep the beginnings of prompts in its cache on the disk of the computer (`~/.cache/mlx-node`), for a text of
 Legato as for each chat. The Cache page of Portato clears the shared cache, and the cache of each model that no engine
 uses.
+
+The extensions cannot read the group of the two apps. The answer has a key, so Legato removes the item as soon as it has
+saved the key, and it removes an answer to a request that it does not know.
 
 An extension writes nothing of a pairing but the relay. A computer names its relay in its answer to a ping, and the
 keyboard can be the only part of Legato that a person uses at home. The extension changes only an item that is in the

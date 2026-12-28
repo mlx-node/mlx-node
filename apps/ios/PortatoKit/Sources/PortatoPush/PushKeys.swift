@@ -26,7 +26,7 @@ public struct PushKeychain: PushKeyStore {
 
   public init() {}
 
-  private static func query(_ host: String? = nil, service: String = service) -> [CFString: Any] {
+  private static func query(_ host: String? = nil) -> [CFString: Any] {
     var query: [CFString: Any] = [
       kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecUseDataProtectionKeychain: true,
     ]
@@ -62,21 +62,6 @@ public struct PushKeychain: PushKeyStore {
 
   public func remove(host: String) { SecItemDelete(Self.query(host) as CFDictionary) }
 
-  /// `<team>.ai.mlxnode.ios.push`. The app's own group is the first in its entitlements, so iOS puts an item without a
-  /// group there, and the item tells the team.
-  private static func sharedGroup() -> String? {
-    var probe = query("own", service: "si.portato.keychain-group")
-    probe[kSecReturnAttributes] = true
-    var item: CFTypeRef?
-    var status = SecItemCopyMatching(probe as CFDictionary, &item)
-    if status == errSecItemNotFound {
-      probe[kSecValueData] = Data()
-      probe[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-      status = SecItemAdd(probe as CFDictionary, &item)
-    }
-    guard status == errSecSuccess, let own = (item as? [CFString: Any])?[kSecAttrAccessGroup] as? String else {
-      return nil
-    }
-    return own + ".push"
-  }
+  /// `<team>.ai.mlxnode.ios.push`.
+  private static func sharedGroup() -> String? { KeychainGroup.own.map { $0 + ".push" } }
 }

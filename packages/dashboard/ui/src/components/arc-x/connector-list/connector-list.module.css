@@ -60,6 +60,37 @@
   padding: 10px 12px;
 }
 
+.row[data-nested] > .rowMain {
+  min-height: 52px;
+  padding-block: 7px;
+  padding-inline-start: 44px;
+}
+
+/* The elbow from the mark of a row to the nested mark under it. The row above draws the stem, because its height
+   changes when its text wraps. */
+.row:has(+ .row[data-nested]) > .rowMain::after,
+.row[data-nested] > .rowMain::before {
+  position: absolute;
+  inset-inline-start: 22px;
+  border: 0 solid var(--border);
+  border-inline-start-width: 1px;
+  content: '';
+  pointer-events: none;
+}
+
+.row:has(+ .row[data-nested]) > .rowMain::after {
+  top: calc(50% + 14px);
+  bottom: -2px;
+}
+
+.row[data-nested] > .rowMain::before {
+  top: 0;
+  bottom: 50%;
+  width: 18px;
+  border-block-end-width: 1px;
+  border-end-start-radius: var(--radius-chip);
+}
+
 .mark {
   display: grid;
   width: 20px;

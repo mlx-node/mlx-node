@@ -765,6 +765,90 @@
       try FileManager.default.removeItem(at: home)
     }
 
+    /// Fails when the phone and the host do not agree on the route for a key of another app, when that key can do more
+    /// than use the models, or when it outlives the pairing of the phone.
+    @Test(.timeLimit(.minutes(1)), arguments: [LinkPath.direct, .relay])
+    func aKeyForLegato(over way: LinkPath) async throws {
+      let host =
+        way == .direct
+        ? try DevHost(home: home, "--port", "18563", "--auto-approve")
+        : try DevHost(home: home, "--port", "18563", "--relay-only", "--pin")
+      let flow = flow()
+      let phone: SavedHost
+      if way == .direct {
+        _ = try await host.line("ready")
+        flow.request(address: "127.0.0.1", port: 18563)
+        phone = try await pair(flow, with: host)
+      } else {
+        let code = try await host.line("portato-pair-v1:")
+        _ = try await host.line("relay: connected")
+        flow.pair(code: code)
+        phone = try await paired(flow)
+      }
+
+      let (items, legatoSecrets) = (MemoryAppItems(), MemorySecretStore())
+      let legato = HostVault(
+        defaults: MemoryDefaults(), secrets: legatoSecrets, systemName: "Zoë's iPhone (Legato)")
+      let portato = PortatoAccess(vault: legato, defaults: MemoryDefaults(), items: items)
+      let access = LegatoAccess(vault: vault, items: items)
+      func connect() async throws -> SavedHost {
+        #expect(portato.ask())
+        access.look(open: phone.id)
+        access.allow { true }
+        _ = try await wait("the key") {
+          await MainActor.run { access.stage == .working ? nil : true }
+        }
+        #expect(access.stage == nil)
+        return try #require(portato.take())
+      }
+
+      let first = try await connect()
+      #expect(first.id == phone.id && first.name == phone.name && first.hasRelay == (way == .relay))
+      #expect(first.addresses == phone.addresses)
+      #expect(legatoSecrets.read(first.id)?.token != secrets.read(phone.id)?.token)
+      let old = legato.engine(for: first)
+      // The dev host shares no engine. A key that it refuses would not get so far.
+      #expect(try await old.ping() == .stopped)
+      await #expect(throws: HostEngineProblem.engine(.stopped)) { try await old.send("GET", "/v1/models") }
+      #expect(try await old.send("GET", "/remote/ping").json.scope.string == "inference")
+      await #expect(throws: LinkFailure(problem: .controlOff)) {
+        try await legato.client(for: first).openControl()
+      }
+      let more: JSON = ["app": "legato", "deviceHostId": .string(vault.deviceId)]
+      let refused = try await old.send("POST", "/remote/pair/app", more)
+      #expect(refused.status == 403 && refused.json.error.type.string == "control_required")
+      try host.tell("devices")
+      _ = try await wait("the app on the phone") {
+        host.said("  app legato on Zoë's iPhone: inference") ? true : nil
+      }
+
+      // The next key takes the place of the first one.
+      let second = legato.engine(for: try await connect())
+      #expect(try await second.ping() == .stopped)
+      await #expect(throws: HostEngineProblem.link(.notPaired)) { try await old.ping() }
+
+      // The computer can end the key of Legato alone.
+      #expect(try await host.answer("forget apps", "forgot every app") == "forgot every app")
+      await #expect(throws: HostEngineProblem.link(.notPaired)) { try await second.ping() }
+      #expect(try await vault.engine(for: phone).ping() == .stopped)
+      let engine = legato.engine(for: try await connect())
+      #expect(try await engine.ping() == .stopped)
+
+      Portato(vault: vault, defaults: MemoryDefaults()).forget(phone)
+      _ = try await wait("the end of Legato's key") { () async -> Bool? in
+        do {
+          _ = try await engine.ping()
+          return nil
+        } catch {
+          return error as? HostEngineProblem == .link(.notPaired) ? true : nil
+        }
+      }
+      #expect(try await host.answer("devices", "paired devices: ") == "paired devices: 0")
+      say("the key ended with the phone")
+      try await host.stop()
+      try FileManager.default.removeItem(at: home)
+    }
+
     @Test(.timeLimit(.minutes(1))) func denyAndCancel() async throws {
       let host = try DevHost(home: home, "--port", "18573")
       _ = try await host.line("ready")

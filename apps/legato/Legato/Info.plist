@@ -4,8 +4,23 @@
 <dict>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>ai.mlxnode.legato</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>ai.mlxnode.legato</string>
+			</array>
+		</dict>
+	</array>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>ai.mlxnode.ios</string>
+	</array>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_portato._tcp</string>

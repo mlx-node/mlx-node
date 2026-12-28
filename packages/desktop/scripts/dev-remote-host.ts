@@ -16,8 +16,9 @@
  * restarted host is the same host; `--fresh` makes a new one.
  *
  * Type while it runs: `y` or `n` (a pair request), `pin`, `control`, `inference` or `off` (what the host shares),
- * `forget` (every paired device), `drop` (every relay connection), `push` (the registrations), `push gone` (the next
- * push is refused for good).
+ * `devices` (the paired devices, and the apps on them), `forget` (every paired device, with its apps), `forget apps` (only
+ * the apps), `drop` (every relay connection), `push` (the registrations), `push gone` (the next push is refused for
+ * good).
  *
  * HOME is a folder of the dev home, so nothing here reads or writes `~/.mlx-node` or `~/.mlx-agent`. Secrets are plain
  * files there, never the Keychain. The scripted agent knows the prompt words that
@@ -500,20 +501,33 @@ async function main(): Promise<void> {
         mdns?.update({ capabilities: capabilities() });
         say(`shares ${mode}`);
         break;
-      case 'devices':
-        for (const device of store.listDevices()) {
+      case 'devices': {
+        const records = store.listDevices();
+        const devices = records.filter((record) => record.on === undefined);
+        for (const device of devices) {
           say(`device ${device.name}: ${device.scope}${device.mobile === true ? ', mobile' : ''}`);
+          for (const app of records.filter((record) => record.on === device.id)) {
+            say(`  app ${String(app.app)} on ${device.name}: ${app.scope}`);
+          }
         }
-        say(`paired devices: ${String(store.listDevices().length)}`);
+        say(`paired devices: ${String(devices.length)}`);
         break;
+      }
       case 'forget':
+      case 'forget apps': {
+        const appsOnly = command === 'forget apps';
         void Promise.all(
-          store.listDevices().map(async (device) => {
-            await store.revokeDevice(device.id);
-            gateway.disconnectDevice(device.id);
-          }),
-        ).then(() => say('forgot every device'));
+          store
+            .listDevices()
+            .filter((record) => (record.on !== undefined) === appsOnly)
+            .map(async (record) => {
+              const endedIds = store.idsEndedWith(record.id);
+              await store.revokeDevice(record.id);
+              for (const id of endedIds) gateway.disconnectDevice(id);
+            }),
+        ).then(() => say(appsOnly ? 'forgot every app' : 'forgot every device'));
         break;
+      }
       case 'drop':
         fakeRelay?.dropAll();
         say('dropped the relay connections');
@@ -535,7 +549,7 @@ async function main(): Promise<void> {
       case '':
         break;
       default:
-        say('y, n, pin, control, inference, off, devices, forget, drop, push, push gone');
+        say('y, n, pin, control, inference, off, devices, forget, forget apps, drop, push, push gone');
     }
   });
 

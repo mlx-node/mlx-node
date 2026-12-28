@@ -1,4 +1,4 @@
-import { Laptop, Smartphone } from 'lucide-react';
+import { Laptop, PenLine, Smartphone } from 'lucide-react';
 import { type ReactElement, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 
 import { ConfirmPopover } from '../../components/arc-x/confirm-popover/confirm-popover';
@@ -20,6 +20,7 @@ import {
   deviceKindNoun,
   formatHostPort,
   type HostSharingMode,
+  type PairedApp,
   type PairedClientDevice,
   type PairingSessionInfo,
   PQ_TLS_GROUP,
@@ -64,6 +65,12 @@ const SCOPE_OPTIONS: Segment[] = [
 const FRESH_DEVICE_MS = 2000;
 
 const NO_IDS: ReadonlySet<string> = new Set();
+
+const APP_NAMES: Record<PairedApp, string> = { legato: 'Legato' };
+
+function rowName(device: PairedClientDevice): string {
+  return device.app === undefined ? device.name : APP_NAMES[device.app];
+}
 
 function deviceLine(device: PairedClientDevice, nearby: boolean): string {
   const seen = device.connected
@@ -140,6 +147,64 @@ function useFreshDeviceIds(devices: readonly PairedClientDevice[]): ReadonlySet<
   return fresh;
 }
 
+interface DeviceRowProps {
+  device: PairedClientDevice;
+  /** The apps that got their access through this device. */
+  apps?: readonly PairedClientDevice[];
+  /** For an app: the phone it is on. */
+  phone?: PairedClientDevice;
+  nearby: boolean;
+  fresh: boolean;
+  refresh: () => Promise<void>;
+}
+
+/** One paired device, or one app under its phone. */
+function DeviceRow({ device, apps = [], phone, nearby, fresh, refresh }: DeviceRowProps): ReactElement {
+  const name = rowName(device);
+  const Mark = phone !== undefined ? PenLine : device.mobile === true ? Smartphone : Laptop;
+  const loss =
+    phone !== undefined
+      ? `${name} will lose access immediately. ${phone.name} keeps its access.`
+      : apps.length === 0
+        ? `${name} will lose access immediately and must pair again.`
+        : `${name} and ${apps.map(rowName).join(', ')} on it will lose access immediately and must connect again.`;
+  return (
+    <ConnectorRow
+      name={name}
+      nested={phone !== undefined}
+      mark={
+        <span className={styles.deviceMark} data-fresh={fresh ? '' : undefined}>
+          <Mark size={18} strokeWidth={1.75} />
+        </span>
+      }
+      line={{ text: deviceLine(device, nearby), tone: 'quiet' }}
+      actionKey={`${device.id}:${device.connected ? 'on' : 'off'}`}
+      detailsId={`paired-device-${device.id}`}
+      open={false}
+      action={
+        <span className={shared.rowActions}>
+          {device.connected ? <LiveDot tone="success" size={6} label="Online" /> : null}
+          <span className={styles.scope}>
+            <ScopeBadge scope={device.scope} />
+          </span>
+          <ConfirmPopover
+            trigger={{ kind: 'button', label: 'Revoke', size: 'sm', variant: 'ghost' }}
+            title={phone === undefined ? `Revoke ${name}?` : `Revoke ${name} on ${phone.name}?`}
+            description={loss}
+            confirmLabel="Revoke"
+            workingLabel="Revoking…"
+            successLabel="Revoked"
+            onConfirm={async () => {
+              await revokeRemoteDevice(device.id);
+              await refresh();
+            }}
+          />
+        </span>
+      }
+    />
+  );
+}
+
 function SaveBar({ busy, onReset, onSave }: { busy: boolean; onReset: () => void; onSave: () => void }): ReactElement {
   return (
     <div className={styles.saveBar}>
@@ -174,6 +239,7 @@ export function RemoteHostSection({ remote, refresh }: RemoteHostSectionProps): 
   const [pairingBusy, setPairingBusy] = useState(false);
   const freshIds = useFreshDeviceIds(host.devices);
   const nearbyIds = new Set(remote.discovered.map((peer) => peer.hostId));
+  const devices = host.devices.filter((device) => device.on === undefined);
 
   useEffect(() => {
     if (!nameDirty) setNameDraft(host.hostName);
@@ -398,54 +464,27 @@ export function RemoteHostSection({ remote, refresh }: RemoteHostSectionProps): 
         <div className={shared.subSection}>
           <div className={shared.subHead}>
             <h3 className={shared.subTitle}>
-              Paired devices <span className={shared.subCount}>({host.devices.length})</span>
+              Paired devices <span className={shared.subCount}>({devices.length})</span>
             </h3>
           </div>
-          {host.devices.length === 0 ? (
+          {devices.length === 0 ? (
             <p className={shared.emptyCard}>No devices paired with this {self} yet.</p>
           ) : (
             <div className={styles.devices}>
               <ConnectorList label="Paired devices">
-                {host.devices.map((device) => (
-                  <ConnectorRow
-                    key={device.id}
-                    name={device.name}
-                    mark={
-                      <span className={styles.deviceMark} data-fresh={freshIds.has(device.id) ? '' : undefined}>
-                        {device.mobile === true ? (
-                          <Smartphone size={18} strokeWidth={1.75} />
-                        ) : (
-                          <Laptop size={18} strokeWidth={1.75} />
-                        )}
-                      </span>
-                    }
-                    line={{
-                      text: deviceLine(device, device.peerHostId !== null && nearbyIds.has(device.peerHostId)),
-                      tone: 'quiet',
-                    }}
-                    actionKey={`${device.id}:${device.connected ? 'on' : 'off'}`}
-                    detailsId={`paired-device-${device.id}`}
-                    open={false}
-                    action={
-                      <span className={shared.rowActions}>
-                        {device.connected ? <LiveDot tone="success" size={6} label="Online" /> : null}
-                        <ScopeBadge scope={device.scope} />
-                        <ConfirmPopover
-                          trigger={{ kind: 'button', label: 'Revoke', size: 'sm', variant: 'ghost' }}
-                          title={`Revoke ${device.name}?`}
-                          description={`${device.name} will lose access immediately and must pair again.`}
-                          confirmLabel="Revoke"
-                          workingLabel="Revoking…"
-                          successLabel="Revoked"
-                          onConfirm={async () => {
-                            await revokeRemoteDevice(device.id);
-                            await refresh();
-                          }}
-                        />
-                      </span>
-                    }
-                  />
-                ))}
+                {devices.flatMap((device) => {
+                  const apps = host.devices.filter((other) => other.on === device.id);
+                  return [device, ...apps].map((row) => (
+                    <DeviceRow
+                      key={row.id}
+                      device={row}
+                      {...(row === device ? { apps } : { phone: device })}
+                      nearby={row.peerHostId !== null && nearbyIds.has(row.peerHostId)}
+                      fresh={freshIds.has(row.id)}
+                      refresh={refresh}
+                    />
+                  ));
+                })}
               </ConnectorList>
             </div>
           )}

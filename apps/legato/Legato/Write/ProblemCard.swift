@@ -34,7 +34,7 @@ struct ProblemCard: View {
     case .needsConsent: "Read and allow"
     case .wrongKey: "Change the key"
     case .noCredit, .modelNotFound, .regionNotSupported: "Open the model page"
-    case .notPaired: "Pair again"
+    case .notPaired: "Connect again"
     default: "Try again"
     }
   }
@@ -53,7 +53,7 @@ extension WritingProblem {
     case .wrongKey: "Enter the key again."
     case .noCredit(let provider): "Add credit to your \(provider.company) account, or pick another model."
     case .modelNotFound, .regionNotSupported: "Pick another model."
-    case .notPaired: "Pair the computer again."
+    case .notPaired: "Connect the computer again."
     default: advice
     }
   }

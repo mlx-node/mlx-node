@@ -1706,6 +1706,13 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
             return result;
           };
         }
+        if (prop === 'grantApp') {
+          return async (...args: Parameters<RemoteStore['grantApp']>): ReturnType<RemoteStore['grantApp']> => {
+            const granted = await target.grantApp(...args);
+            if (granted.ok && !disposed) emitState();
+            return granted;
+          };
+        }
         if (prop === 'revokeDevice') {
           return async (deviceId: string): Promise<boolean> => {
             try {
@@ -2756,11 +2763,12 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     if (trimmed.length === 0) {
       return failResponse('E_BAD_REQUEST', 'Device ID is required.');
     }
-    // `store.revokeDevice` removes the device from in-memory auth synchronously before awaiting
-    // disk persistence. Disconnect active sessions immediately so a disk save failure can never
-    // leave a revoked device connected.
+    // `store.revokeDevice` removes the device, and the apps on it, from in-memory auth synchronously
+    // before awaiting disk persistence. Disconnect active sessions immediately so a disk save failure
+    // can never leave a revoked device connected.
+    const endedIds = store.idsEndedWith(trimmed);
     const persistPromise = store.revokeDevice(trimmed);
-    gateway?.disconnectDevice(trimmed);
+    for (const id of endedIds) gateway?.disconnectDevice(id);
     let removed: boolean;
     try {
       removed = await persistPromise;

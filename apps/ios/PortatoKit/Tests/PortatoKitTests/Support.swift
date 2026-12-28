@@ -124,6 +124,53 @@ final class FakeLink: MessageLink {
   }
 }
 
+/// One connection whose other side is the test.
+final class FakePipe: BytePipe {
+  private struct State {
+    var sent = Data()
+    var inbox: [Data?] = []
+    var reader: Latch<Data?>?
+    var isClosed = false
+  }
+  private let state = Mutex(State())
+
+  var sent: String { state.withLock { String(decoding: $0.sent, as: UTF8.self) } }
+  var isClosed: Bool { state.withLock { $0.isClosed } }
+
+  /// Nil: the other side closes.
+  func say(_ text: String?) {
+    let data = text.map { Data($0.utf8) }
+    let reader = state.withLock { state -> Latch<Data?>? in
+      defer { state.reader = nil }
+      if state.reader == nil { state.inbox.append(data) }
+      return state.reader
+    }
+    reader?.set(.success(data))
+  }
+
+  func send(_ data: Data) async throws {
+    if isClosed { throw DialError.unreachable }
+    state.withLock { $0.sent.append(data) }
+  }
+
+  func receive() async throws -> Data? {
+    let latch = Latch<Data?>()
+    let next = state.withLock { state -> Data?? in
+      if state.isClosed { return .some(nil) }
+      if !state.inbox.isEmpty { return .some(state.inbox.removeFirst()) }
+      state.reader = latch
+      return nil
+    }
+    if let next { return next }
+    return try await latch.value()
+  }
+
+  func close() {
+    state.withLock { $0.isClosed = true }
+    say(nil)
+  }
+}
+
 /// Collects what a stream gives.
 final class Recorder<Value: Sendable & Equatable>: Sendable {
   private let state = Mutex<(values: [Value], isOver: Bool)>(([], false))

@@ -368,9 +368,9 @@ public final class PairingFlow {
     guard let proof = HostIdentity.proof(reply, leaf: answer.leaf), proof.id == identity.id,
       proof.fingerprint == identity.fingerprint
     else { throw PairingProblem.identityMismatch }
-    guard let token = reply.deviceToken.string, !token.isEmpty, !token.contains(where: \.isWhitespace),
-      reply.scope.string == scope.rawValue
-    else { throw PairingProblem.refused("The host gave an answer that this app cannot read.") }
+    guard let token = HostSecrets.token(in: reply), reply.scope.string == scope.rawValue else {
+      throw PairingProblem.refused("The host gave an answer that this app cannot read.")
+    }
 
     var relay = code?.relay
     switch HostPing.relay(reply) {
