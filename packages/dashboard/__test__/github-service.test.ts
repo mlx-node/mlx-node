@@ -31,9 +31,11 @@ import {
   NO_ADVISORY,
   NO_COMMIT,
   NO_PULL,
+  NO_RELEASE,
   NO_REPO,
   NO_THREAD,
   pullNode,
+  releaseNode,
   signedIn,
   signedOut,
   TOKEN,
@@ -390,21 +392,34 @@ describe('Recheck', () => {
 
 describe('the GraphQL batch', () => {
   it('pins the query: an alias per lookup, every value a variable', () => {
-    const lookups = ['oxc-project/oxc/pull/91', 'cli/cli/commit/AEC3808'].map((key) => {
+    const keys = ['oxc-project/oxc/pull/91', 'cli/cli/commit/AEC3808', 'o/r/release/@s/p@1.0.0'];
+    const lookups = keys.map((key) => {
       const parts = parseRefKey(key);
       if (parts === null || parts.kind === 'advisory') throw new Error(key);
       return parts;
     });
     expect(buildQuery(lookups)).toEqual({
       query:
-        'query($o0: String!, $n0: String!, $k0: Int!, $o1: String!, $n1: String!, $s1: String!) {\n' +
+        'query($o0: String!, $n0: String!, $k0: Int!, $o1: String!, $n1: String!, $s1: String!, $o2: String!, $n2: String!, $t2: String!) {\n' +
         '  r0: repository(owner: $o0, name: $n0) { issueOrPullRequest(number: $k0) { __typename ...P ...I } }\n' +
         '  r1: repository(owner: $o1, name: $n1) { object(expression: $s1) { __typename ...C } }\n' +
+        '  r2: repository(owner: $o2, name: $n2) { release(tagName: $t2) { __typename ...R } }\n' +
         '}\n' +
         'fragment P on PullRequest { title state isDraft merged mergedAt closedAt createdAt author { __typename login } labels(first: 10) { nodes { name color } } body additions deletions }\n' +
         'fragment I on Issue { title state stateReason createdAt closedAt author { __typename login } labels(first: 10) { nodes { name color } } body }\n' +
-        'fragment C on Commit { message committedDate additions deletions author { name user { login } } }\n',
-      variables: { o0: 'oxc-project', n0: 'oxc', k0: 91, o1: 'cli', n1: 'cli', s1: 'aec3808' },
+        'fragment C on Commit { message committedDate additions deletions author { name user { login } } }\n' +
+        'fragment R on Release { name tagName isDraft isPrerelease isLatest createdAt publishedAt author { __typename login } description }\n',
+      variables: {
+        o0: 'oxc-project',
+        n0: 'oxc',
+        k0: 91,
+        o1: 'cli',
+        n1: 'cli',
+        s1: 'aec3808',
+        o2: 'o',
+        n2: 'r',
+        t2: '@s/p@1.0.0',
+      },
     });
   });
 
@@ -442,7 +457,8 @@ describe('the GraphQL batch', () => {
     const { gh, github } = service();
     await github.refs(['o/r/pull/1']);
     await github.refs(['o/r/commit/abcdef0']);
-    const [threads, commits] = gh.graphCalls.map((call) => call.query);
+    await github.refs(['o/r/release/v1']);
+    const [threads, commits, releases] = gh.graphCalls.map((call) => call.query);
     expect([
       threads!.includes('fragment P '),
       threads!.includes('fragment I '),
@@ -453,6 +469,8 @@ describe('the GraphQL batch', () => {
       commits!.includes('fragment I '),
       commits!.includes('fragment C '),
     ]).toEqual([false, false, true]);
+    expect(['P', 'I', 'C', 'R'].filter((name) => releases!.includes(`fragment ${name} `))).toEqual(['R']);
+    expect([threads, commits].some((query) => query!.includes('fragment R '))).toBe(false);
   });
 
   it('asks once for pull and issue of one number and for two spellings of a repository', async () => {
@@ -619,6 +637,22 @@ describe('the GraphQL batch', () => {
     ],
     ['a commit id GitHub does not know (null, no error)', 'o/r/commit/0000000', null, MISSING],
     ['a commit id that names a tree', 'o/r/commit/abcdef0', { __typename: 'Tree' }, MISSING],
+    [
+      'the latest release, by a scoped tag',
+      'o/r/release/@s/p@1.0.0',
+      releaseNode({ name: null, tagName: '@s/p@1.0.0', isLatest: true, publishedAt: created }),
+      {
+        status: 'rich',
+        info: {
+          kind: 'release',
+          status: 'latest',
+          title: '@s/p@1.0.0',
+          ...NO_RELEASE,
+          publishedAt: Date.UTC(2026, 10, 3, 9, 15),
+        },
+      },
+    ],
+    ['a tag with no release (null, no error)', 'o/r/release/v0', null, MISSING],
     ['a node that does not read', 'o/r/pull/1', pullNode({ title: '' }), FAILED],
   ];
 

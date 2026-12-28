@@ -1,7 +1,7 @@
 /** Wire shapes of the GitHub routes. The host keeps a copy (`src/github/types.ts`), pinned equal by type. */
 
 /** What a github.com address names. For `pull` and `issue` GitHub may answer the other kind. */
-export type GhRefKind = 'pull' | 'issue' | 'commit' | 'advisory';
+export type GhRefKind = 'pull' | 'issue' | 'commit' | 'advisory' | 'release';
 
 export type GhAuthKind = 'signed-in' | 'signed-out' | 'not-installed' | 'outdated' | 'error';
 
@@ -28,6 +28,8 @@ export type GhIssueStatus = 'open' | 'completed' | 'not-planned';
 /** A repository security advisory's `state`. */
 export type GhAdvisoryStatus = 'triage' | 'draft' | 'published' | 'closed' | 'withdrawn';
 export type GhAdvisorySeverity = 'critical' | 'high' | 'medium' | 'low';
+/** `latest` is the one release GitHub marks so; `published` any other that is neither a draft nor a pre-release. */
+export type GhReleaseStatus = 'latest' | 'published' | 'prerelease' | 'draft';
 
 /** A label of a pull request or an issue; `color` is 6 lower-case hex digits with no `#`, null when GitHub's does not read. */
 export interface GhLabel {
@@ -85,6 +87,16 @@ export type GhRefInfo =
       publishedAt: number | null;
       /** `CVE-2026-12345`, or null. */
       cve: string | null;
+      excerpt: string | null;
+    }
+  | {
+      kind: 'release';
+      status: GhReleaseStatus;
+      title: string;
+      author: string | null;
+      /** Epoch ms it was created, and published (null for a draft). */
+      openedAt: number | null;
+      publishedAt: number | null;
       excerpt: string | null;
     };
 

@@ -44,6 +44,12 @@ function marks(info: GhRefInfo): Mark[] {
     }
     case 'commit':
       return [];
+    case 'release': {
+      if (info.status === 'published') return [];
+      const text = GITHUB.badge.release[info.status];
+      if (info.status === 'latest') return [{ text, tone: 'success' }];
+      return info.status === 'prerelease' ? [{ text, tone: 'warning' }] : [{ text }];
+    }
     case 'advisory': {
       const state: Mark = { text: GITHUB.badge.advisory[info.status] };
       if (info.severity === null) return [state];
@@ -58,7 +64,7 @@ function marks(info: GhRefInfo): Mark[] {
 /** The date of the top line: opened, committed, or published (else opened). */
 function topDay(info: GhRefInfo): number | null {
   if (info.kind === 'commit') return info.committedAt;
-  if (info.kind === 'advisory') return info.publishedAt ?? info.openedAt;
+  if (info.kind === 'advisory' || info.kind === 'release') return info.publishedAt ?? info.openedAt;
   return info.openedAt;
 }
 
@@ -116,10 +122,14 @@ function Head({ look, children }: { look: Look; children: ReactNode }): ReactEle
   );
 }
 
-/** The number or id after a title, as on github.com: `#886`, a GHSA id, a short sha. */
+/** The number or id after a title, as on github.com: `#886`, a GHSA id, a short sha, a tag. */
 function idOf(target: GithubRef): ReactNode {
   if (target.kind === 'commit') return <span className={styles.code}>{target.id.slice(0, 7)}</span>;
-  return target.kind === 'advisory' ? target.id : `#${target.id}`;
+  return target.kind === 'advisory' || target.kind === 'release' ? target.id : `#${target.id}`;
+}
+
+function Id({ target }: { target: GithubRef }): ReactElement {
+  return <span className={target.kind === 'release' ? styles.tag : styles.id}>{idOf(target)}</span>;
 }
 
 function noteOf(status: GhRefStatus, ask: boolean): string {
@@ -159,7 +169,7 @@ export function GithubCard({ target, ask, href }: GithubCardProps): ReactElement
           <bdi>{repo}</bdi>
         </p>
         <Head look={look}>
-          {GITHUB.parseOnly[target.kind]} <span className={styles.id}>{idOf(target)}</span>
+          {GITHUB.parseOnly[target.kind]} <Id target={target} />
         </Head>
         <p className={styles.note}>{noteOf(status, ask)}</p>
         <Actions href={href} />
@@ -188,8 +198,14 @@ export function GithubCard({ target, ask, href }: GithubCardProps): ReactElement
         ) : null}
       </div>
       <Head look={look}>
-        <bdi className={styles.titleText}>{visibleText(info.title)}</bdi>{' '}
-        <span className={styles.id}>{idOf(target)}</span>
+        <bdi className={styles.titleText}>{visibleText(info.title)}</bdi>
+        {/* A release with no name of its own is titled by its tag. */}
+        {info.title === target.id ? null : (
+          <>
+            {' '}
+            <Id target={target} />
+          </>
+        )}
       </Head>
       {info.excerpt === null ? null : <p className={styles.excerpt}>{visibleText(info.excerpt)}</p>}
       {info.kind === 'pull' || info.kind === 'issue' ? <Labels labels={info.labels} /> : null}

@@ -14,6 +14,7 @@ import {
   ShieldOff,
   ShieldQuestionMark,
   ShieldX,
+  Tag,
 } from 'lucide-react';
 
 import { fill } from '../../../lib/chat-strings';
@@ -36,6 +37,7 @@ const PARSE_ONLY: Record<GhRefKind, Look> = {
   issue: { icon: CircleDot, name: 'issue', tone: 'secondary', words: GITHUB.parseOnly.issue },
   commit: { icon: GitCommitHorizontal, name: 'commit', tone: 'secondary', words: GITHUB.parseOnly.commit },
   advisory: { icon: Shield, name: 'advisory', tone: 'secondary', words: GITHUB.parseOnly.advisory },
+  release: { icon: Tag, name: 'release', tone: 'secondary', words: GITHUB.parseOnly.release },
 };
 
 export function severityTone(severity: GhAdvisorySeverity | null): Tone {
@@ -63,6 +65,8 @@ export function lookOf(kind: GhRefKind, info: GhRefInfo | null): Look {
     }
     case 'commit':
       return { icon: GitCommitHorizontal, name: 'commit-rich', tone: 'secondary', words: GITHUB.commit };
+    case 'release':
+      return { icon: Tag, name: 'release', tone: 'secondary', words: GITHUB.release[info.status] };
     case 'advisory': {
       const state = GITHUB.advisory[info.status];
       const words =

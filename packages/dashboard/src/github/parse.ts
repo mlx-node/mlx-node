@@ -14,6 +14,7 @@ import type {
   GhLabel,
   GhPullStatus,
   GhRefInfo,
+  GhReleaseStatus,
 } from './types.js';
 
 const VERSION_MAX = 32;
@@ -311,6 +312,29 @@ export function readCommit(node: unknown): GhRefInfo | null {
     additions: cleanCount(node.additions),
     deletions: cleanCount(node.deletions),
     excerpt: end === -1 ? null : plainExcerpt(message.slice(end + 1)),
+  };
+}
+
+/**
+ * A release from GraphQL `release(tagName:)`: its name as the title, its tag when it has none, and the start of its
+ * notes as the excerpt. Null when the node does not read.
+ */
+export function readRelease(node: unknown): GhRefInfo | null {
+  if (!isObject(node) || node.__typename !== 'Release') return null;
+  const title = cleanTitle(node.name) ?? cleanTitle(node.tagName);
+  if (title === null) return null;
+  let status: GhReleaseStatus = 'published';
+  if (node.isDraft === true) status = 'draft';
+  else if (node.isPrerelease === true) status = 'prerelease';
+  else if (node.isLatest === true) status = 'latest';
+  return {
+    kind: 'release',
+    status,
+    title,
+    author: actorLogin(node.author),
+    openedAt: cleanTime(node.createdAt),
+    publishedAt: cleanTime(node.publishedAt),
+    excerpt: plainExcerpt(node.description),
   };
 }
 

@@ -40,10 +40,10 @@ export interface ApiRequestLog {
 /** One alias of a GraphQL request, read back from its variables. */
 export interface GraphAlias {
   alias: string;
-  kind: 'number' | 'commit';
+  kind: 'number' | 'commit' | 'release';
   owner: unknown;
   repo: unknown;
-  /** The number, or the commit expression. */
+  /** The number, the commit expression or the tag. */
   id: unknown;
 }
 
@@ -119,6 +119,28 @@ export function commitNode(fields: Record<string, unknown> = {}): Record<string,
   };
 }
 
+export function releaseNode(fields: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    __typename: 'Release',
+    name: 'Version 1.2.3',
+    tagName: 'v1.2.3',
+    isDraft: false,
+    isPrerelease: false,
+    isLatest: false,
+    createdAt: null,
+    publishedAt: null,
+    author: null,
+    description: null,
+    ...fields,
+  };
+}
+
+const NODES = {
+  number: { field: 'issueOrPullRequest', node: pullNode },
+  commit: { field: 'object', node: commitNode },
+  release: { field: 'release', node: releaseNode },
+} as const;
+
 /** Marks an alias whose repository GitHub answers null. */
 export const NO_REPO = Symbol('no repository');
 
@@ -134,9 +156,10 @@ export function graphAnswer(
   const data: Record<string, unknown> = {};
   for (const alias of call.aliases) {
     const given = nodeOf(alias);
-    const node = given === undefined ? (alias.kind === 'number' ? pullNode() : commitNode()) : given;
+    const { field, node: made } = NODES[alias.kind];
+    const node = given === undefined ? made() : given;
     if (node === NO_REPO) data[alias.alias] = null;
-    else data[alias.alias] = alias.kind === 'number' ? { issueOrPullRequest: node } : { object: node };
+    else data[alias.alias] = { [field]: node };
   }
   return json(errors === undefined ? { data } : { data, errors }, 200, headers);
 }
@@ -145,6 +168,7 @@ export function graphAnswer(
 export const NO_THREAD: GhThreadDetail = { author: null, openedAt: null, endedAt: null, labels: [], excerpt: null };
 export const NO_PULL = { ...NO_THREAD, additions: null, deletions: null };
 export const NO_COMMIT = { author: null, committedAt: null, additions: null, deletions: null, excerpt: null } as const;
+export const NO_RELEASE = { author: null, openedAt: null, publishedAt: null, excerpt: null } as const;
 export const NO_ADVISORY = { author: null, openedAt: null, publishedAt: null, cve: null, excerpt: null } as const;
 
 export interface Deferred<T> {
@@ -195,13 +219,17 @@ function aliasesOf(variables: Record<string, unknown>): GraphAlias[] {
   const out: GraphAlias[] = [];
   for (let i = 0; Object.hasOwn(variables, `o${String(i)}`); i += 1) {
     const n = String(i);
-    const number = Object.hasOwn(variables, `k${n}`);
+    const kind = Object.hasOwn(variables, `k${n}`)
+      ? 'number'
+      : Object.hasOwn(variables, `t${n}`)
+        ? 'release'
+        : 'commit';
     out.push({
       alias: `r${n}`,
-      kind: number ? 'number' : 'commit',
+      kind,
       owner: variables[`o${n}`],
       repo: variables[`n${n}`],
-      id: number ? variables[`k${n}`] : variables[`s${n}`],
+      id: variables[`${{ number: 'k', commit: 's', release: 't' }[kind]}${n}`],
     });
   }
   return out;

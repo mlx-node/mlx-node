@@ -68,7 +68,8 @@ function BareWords({ target, info, look }: { target: GithubRef; info: GhRefInfo 
       </span>
     );
   }
-  if (info === null) {
+  // A release's name is often its version alone, so the repository and the tag stay; the card has the name.
+  if (info === null || target.kind === 'release') {
     return (
       <>
         <Glyph look={look} />
@@ -117,8 +118,8 @@ function press(event: KeyboardEvent<HTMLElement>): void {
 }
 
 /**
- * A github.com pull request, issue, commit or security advisory link. A bare address reads as github.com draws it;
- * link words stay as written. Hover, keyboard focus or a tap opens a card with what GitHub says about it.
+ * A github.com pull request, issue, commit, release or security advisory link. A bare address reads as github.com
+ * draws it; link words stay as written. Hover, keyboard focus or a tap opens a card with what GitHub says about it.
  */
 export function GithubLink({
   target,
@@ -132,10 +133,12 @@ export function GithubLink({
   const [first] = useState(info);
   const look = lookOf(target.kind, info);
   const bare = children === undefined;
+  // A release's words are the same before and after the answer, so they do not fade in again.
+  const fresh = info !== null && info !== first && target.kind !== 'release';
   const body = (
     <>
       {bare ? (
-        <span className={styles.words} data-fresh={info !== null && info !== first ? '' : undefined}>
+        <span className={styles.words} data-fresh={fresh ? '' : undefined}>
           <BareWords target={target} info={info} look={look} />
         </span>
       ) : (

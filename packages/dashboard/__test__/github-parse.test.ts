@@ -19,11 +19,22 @@ import {
   parseVersion,
   readAdvisory,
   readCommit,
+  readRelease,
   readThread,
   readToken,
   TITLE_MAX,
 } from '../src/github/parse.js';
-import { commitNode, issueNode, NO_ADVISORY, NO_COMMIT, NO_PULL, NO_THREAD, pullNode } from './helpers/fake-gh.js';
+import {
+  commitNode,
+  issueNode,
+  NO_ADVISORY,
+  NO_COMMIT,
+  NO_PULL,
+  NO_RELEASE,
+  NO_THREAD,
+  pullNode,
+  releaseNode,
+} from './helpers/fake-gh.js';
 
 const PATH = '/opt/homebrew/bin/gh';
 const AT = 1_764_400_000_000;
@@ -425,6 +436,50 @@ describe('readCommit', () => {
       additions: null,
       excerpt: null,
     });
+  });
+});
+
+describe('readRelease', () => {
+  it('reads the name, the author, both times and the start of the notes', () => {
+    const node = releaseNode({
+      createdAt: '2026-12-28T08:38:59Z',
+      publishedAt: '2026-12-28T08:50:22Z',
+      author: { __typename: 'User', login: 'github-actions[bot]' },
+      description: '## Fixes\n\n- One **fix**',
+    });
+    expect(readRelease(node)).toEqual({
+      kind: 'release',
+      status: 'published',
+      title: 'Version 1.2.3',
+      author: 'github-actions[bot]',
+      openedAt: Date.UTC(2026, 11, 28, 8, 38, 59),
+      publishedAt: Date.UTC(2026, 11, 28, 8, 50, 22),
+      excerpt: 'Fixes One fix',
+    });
+  });
+
+  it('is titled by its tag when it has no name', () => {
+    for (const name of [null, '', '  ']) {
+      expect(readRelease(releaseNode({ name, tagName: '@napi-rs/image@1.17.1' }))).toEqual({
+        kind: 'release',
+        status: 'published',
+        title: '@napi-rs/image@1.17.1',
+        ...NO_RELEASE,
+      });
+    }
+  });
+
+  it('reads a draft before a pre-release, and a pre-release before the latest', () => {
+    const status = (fields: Record<string, unknown>) => readRelease(releaseNode(fields));
+    expect(status({ isLatest: true })).toMatchObject({ status: 'latest' });
+    expect(status({ isPrerelease: true, isLatest: true })).toMatchObject({ status: 'prerelease' });
+    expect(status({ isDraft: true, isPrerelease: true })).toMatchObject({ status: 'draft' });
+  });
+
+  it('refuses what is not a release', () => {
+    expect(readRelease(null)).toBeNull();
+    expect(readRelease(commitNode())).toBeNull();
+    expect(readRelease(releaseNode({ name: null, tagName: null }))).toBeNull();
   });
 });
 
