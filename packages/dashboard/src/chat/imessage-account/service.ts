@@ -721,7 +721,6 @@ export class IMessageService implements IMessageSource {
       this.permissions = {
         ...this.permissions,
         contacts: status,
-        checkedAt: this.now(),
       };
       if (status === 'granted' && this.permissions.fullDiskAccess === 'granted' && this.isOptedIn()) {
         this.ensureMirrorOpen();
@@ -750,7 +749,6 @@ export class IMessageService implements IMessageSource {
       this.permissions = {
         ...this.permissions,
         fullDiskAccess: fda,
-        checkedAt: this.now(),
       };
       if (fda !== 'granted') {
         this.revokeFdaAccessLocked();
@@ -812,7 +810,7 @@ export class IMessageService implements IMessageSource {
           if (!this.mirror.isOpen()) {
             const liveFda = probeFullDiskAccess(this.opts.paths.chatDb);
             if (liveFda !== 'granted') {
-              this.permissions = { ...this.permissions, fullDiskAccess: liveFda, checkedAt: this.now() };
+              this.permissions = { ...this.permissions, fullDiskAccess: liveFda };
               this.revokeFdaAccessLocked();
             } else {
               this.ensureMirrorOpen();
@@ -955,7 +953,7 @@ export class IMessageService implements IMessageSource {
       const beforeServed = this.servedKey();
       const fda = probeFullDiskAccess(this.opts.paths.chatDb);
       if (fda !== this.permissions.fullDiskAccess) {
-        this.permissions = { ...this.permissions, fullDiskAccess: fda, checkedAt: this.now() };
+        this.permissions = { ...this.permissions, fullDiskAccess: fda };
         if (fda !== 'granted') {
           this.revokeFdaAccessLocked();
         }
@@ -1762,7 +1760,7 @@ export class IMessageService implements IMessageSource {
     if (fda === 'granted') {
       if (prevFda !== 'granted') {
         const beforeServed = this.servedKey();
-        this.permissions = { ...this.permissions, fullDiskAccess: fda, checkedAt: this.now() };
+        this.permissions = { ...this.permissions, fullDiskAccess: fda };
         if (openMirror) this.ensureMirrorOpen();
         this.afterServed(beforeServed);
         this.hooks.stateChanged();
@@ -1776,7 +1774,7 @@ export class IMessageService implements IMessageSource {
       return null;
     }
     const beforeServed = this.servedKey();
-    this.permissions = { ...this.permissions, fullDiskAccess: fda, checkedAt: this.now() };
+    this.permissions = { ...this.permissions, fullDiskAccess: fda };
     this.revokeFdaAccessLocked();
     this.afterServed(beforeServed);
     this.hooks.stateChanged();
@@ -1810,7 +1808,7 @@ export class IMessageService implements IMessageSource {
       const fda = probeFullDiskAccess(this.opts.paths.chatDb);
       const fdaChanged = fda !== this.permissions.fullDiskAccess;
       if (fdaChanged) {
-        this.permissions = { ...this.permissions, fullDiskAccess: fda, checkedAt: this.now() };
+        this.permissions = { ...this.permissions, fullDiskAccess: fda };
       }
       if (fda === 'unavailable') {
         this.revokeFdaAccessLocked();
@@ -1841,7 +1839,7 @@ export class IMessageService implements IMessageSource {
       if (!synced) {
         const postFda = probeFullDiskAccess(this.opts.paths.chatDb);
         if (postFda !== this.permissions.fullDiskAccess) {
-          this.permissions = { ...this.permissions, fullDiskAccess: postFda, checkedAt: this.now() };
+          this.permissions = { ...this.permissions, fullDiskAccess: postFda };
         }
         if (postFda === 'unavailable') {
           this.revokeFdaAccessLocked();
@@ -1898,7 +1896,7 @@ export class IMessageService implements IMessageSource {
       const beforeState = this.stateFingerprint();
       const fda = probeFullDiskAccess(this.opts.paths.chatDb);
       if (fda !== 'granted') {
-        this.permissions = { ...this.permissions, fullDiskAccess: fda, checkedAt: this.now() };
+        this.permissions = { ...this.permissions, fullDiskAccess: fda };
         this.revokeFdaAccessLocked();
         this.afterServed(beforeServed);
         this.hooks.stateChanged();

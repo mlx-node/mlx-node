@@ -359,6 +359,13 @@ describe('IMessageService', () => {
     ['its settings open', (svc: IMessageService) => svc.read()],
     ['Chat turns on', (svc: IMessageService) => svc.setSwitches({ useInChat: true })],
     ['remote control turns on', (svc: IMessageService) => svc.setRemoteControl({ enabled: true })],
+    [
+      'Chat turns on after a sync, which reads only Full Disk Access',
+      async (svc: IMessageService) => {
+        expect((await svc.syncNow()).permissions.checkedAt).toBe(0);
+        return svc.setSwitches({ useInChat: true });
+      },
+    ],
   ])('asks Messages nothing at the start while iMessage is off, and asks once %s', async (_name, use) => {
     const paths = makePaths(makeTempDir());
     seedStandardChatDb(paths.chatDb, Date.UTC(2026, 6, 1, 12, 0, 0));

@@ -28,7 +28,7 @@ export interface IMessagePermissions {
   messagesAppRunning: boolean;
   /** True when AddressBook SQLite databases can be read via Full Disk Access as a contact-name fallback. */
   contactsViaAddressBook: boolean;
-  /** Epoch ms of the last TCC probe, or 0 before the first check. */
+  /** Epoch ms of the last Automation check, or 0 while Messages was never asked. Full Disk Access alone never sets it. */
   checkedAt: number;
 }
 

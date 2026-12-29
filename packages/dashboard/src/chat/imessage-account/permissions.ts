@@ -372,7 +372,7 @@ export async function probeAllPermissions(options: ProbeAllPermissionsOptions): 
       contacts: 'not-determined',
       messagesAppRunning: false,
       contactsViaAddressBook: false,
-      checkedAt,
+      checkedAt: 0,
     };
   }
   const [automation, contacts] = await Promise.all([

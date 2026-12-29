@@ -1980,7 +1980,7 @@ describe('permissions.ts TCC probes and prompts', () => {
       platform: 'darwin',
       execFileFn,
     });
-    expect(noDb.fullDiskAccess).toBe('unavailable');
+    expect(noDb).toMatchObject({ fullDiskAccess: 'unavailable', automation: 'not-determined', checkedAt: 0 });
     expect(execFileFn).not.toHaveBeenCalled();
 
     const nonMac = await probeAllPermissions({ chatDbPath: dbFile, automation, platform: 'linux', now: 999 });
