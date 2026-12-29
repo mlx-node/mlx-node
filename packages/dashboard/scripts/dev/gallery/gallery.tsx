@@ -81,6 +81,7 @@ import {
 import {
   AgentMarkSection,
   ChoiceSection,
+  MuseSection,
   DownloadSection,
   MessageSection,
   PlanEventSection,
@@ -656,6 +657,12 @@ function Gallery(): ReactElement {
       </Section>
       <Section title="ChoiceCard" note="Radio cards: selected, plain, blocked; a loading card. Click to choose.">
         <ChoiceSection />
+      </Section>
+      <Section
+        title="MuseCard"
+        note="The wide card of Muse Glimmer 1.5: plain, downloading, on disk, disk short, blocked. Point at the mark or click."
+      >
+        <MuseSection />
       </Section>
       <Section
         title="Steps"

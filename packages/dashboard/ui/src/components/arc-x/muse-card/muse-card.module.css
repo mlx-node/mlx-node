@@ -1,0 +1,393 @@
+.root {
+  --art: 224px;
+  --pitch: 7px;
+  --mark-edge: #0a8bff;
+  --mark-middle: #0064e0;
+  --mark-light: #8fd0ff;
+  --dot-off: color-mix(in oklab, var(--foreground) 21%, var(--surface));
+  --dot-lattice: color-mix(in oklab, var(--foreground) 12%, var(--surface));
+  position: relative;
+  display: block;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 196px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  cursor: pointer;
+  container-type: inline-size;
+  transition:
+    border-color var(--duration-standard) var(--ease-standard),
+    box-shadow var(--duration-standard) var(--ease-standard),
+    transform var(--duration-instant) var(--ease-standard);
+}
+
+:global(:root[data-theme='dark']) .root {
+  --mark-edge: #5cb0ff;
+  --mark-middle: #2b85ff;
+  --mark-light: #e2f2ff;
+}
+
+.root[data-selected] {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.root[data-blocked] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.root:has(.input:focus-visible) {
+  outline: var(--focus-outline-width, 2px) solid
+    var(--focus-outline, color-mix(in oklab, var(--accent-strong) 72%, transparent));
+  outline-offset: var(--focus-outline-offset, 2px);
+}
+
+.input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  opacity: 0;
+}
+
+.art {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--art);
+  overflow: hidden;
+  border-radius: calc(var(--radius-surface) - 1px) 0 0 calc(var(--radius-surface) - 1px);
+}
+
+.defs {
+  position: absolute;
+}
+
+.edge {
+  stop-color: var(--mark-edge);
+}
+
+.middle {
+  stop-color: var(--mark-middle);
+}
+
+/* 30 rows above the dots' own box, so both share one lattice at every card height. */
+.lattice {
+  position: absolute;
+  top: calc(50% - 108px - 30 * var(--pitch));
+  left: 0;
+  width: 100%;
+  height: calc(91 * var(--pitch));
+  background: radial-gradient(circle at center, var(--dot-lattice) 0.6px, transparent 1.1px) 0 0 / var(--pitch)
+    var(--pitch);
+  mask-image: linear-gradient(to right, black 72%, transparent);
+}
+
+.off,
+.lit,
+.glimmer {
+  position: absolute;
+  top: calc(50% - 108px);
+  left: 0;
+  fill: none;
+  stroke-linecap: round;
+}
+
+.off {
+  stroke: var(--dot-off);
+}
+
+.lit {
+  clip-path: inset(0 var(--dark) 0 0);
+  transition: clip-path var(--duration-considered) var(--ease-standard);
+}
+
+.glimmer {
+  opacity: 0;
+  stroke: var(--mark-light);
+  mask-image: linear-gradient(115deg, transparent 42%, black 50%, transparent 58%);
+  mask-position: 130% 0;
+  mask-repeat: no-repeat;
+  mask-size: 300% 100%;
+}
+
+.body {
+  position: relative;
+  display: grid;
+  box-sizing: border-box;
+  min-height: 194px;
+  grid-template-columns: minmax(0, 1fr) 240px;
+  gap: var(--space-6);
+  padding: 18px var(--space-5) var(--space-4) calc(var(--art) + var(--space-2));
+}
+
+.main {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.words {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-1-5);
+}
+
+.badge {
+  display: flex;
+  min-height: 20px;
+}
+
+.title {
+  margin-top: var(--space-0-5);
+  font-family: var(--font-display);
+  font-size: var(--text-xl);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+
+.description {
+  margin: 0;
+  color: var(--text-secondary);
+  text-wrap: pretty;
+}
+
+.figures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) 18px;
+  margin: 0;
+}
+
+.figure {
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 1px;
+  white-space: nowrap;
+}
+
+.figure dd {
+  margin: 0;
+  font-size: var(--text-base);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+
+.figure dt {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.figure[data-warning] dd,
+.figure[data-warning] dt {
+  color: var(--warning);
+}
+
+.scores {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+}
+
+.heading {
+  height: 20px;
+  margin-bottom: var(--space-2);
+  align-content: center;
+  font-weight: 500;
+}
+
+.rows {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.row {
+  --bar: currentColor;
+  display: grid;
+  height: 22px;
+  grid-template-columns: 110px minmax(0, 1fr) 28px;
+  align-items: center;
+  gap: var(--space-2-5);
+  color: var(--text-secondary);
+  transition: color var(--duration-standard) var(--ease-standard);
+}
+
+.row[data-own],
+.row[data-selected] {
+  color: var(--foreground);
+}
+
+.row[data-own] {
+  --bar: var(--mark-middle);
+}
+
+.name {
+  white-space: nowrap;
+}
+
+/* Whole dots only: a dot every 6 px, both widths rounded to that step. */
+.track {
+  position: relative;
+  width: round(down, 100%, 6px);
+  height: 6px;
+  background: radial-gradient(circle at center, var(--dot-lattice) 2.1px, transparent 2.6px) 0 0 / 6px 6px repeat-x;
+}
+
+.track::before {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: round(calc(var(--score) * 1%), 6px);
+  background: radial-gradient(circle at center, var(--bar) 2.1px, transparent 2.6px) 0 0 / 6px 6px repeat-x;
+  content: '';
+}
+
+.score {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.note {
+  margin: auto 0 0;
+  padding-top: var(--space-2);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  line-height: 1.35;
+  text-wrap: balance;
+}
+
+.mark {
+  position: absolute;
+  top: 18px;
+  right: 18px;
+  display: inline-grid;
+  width: 16px;
+  height: 16px;
+  place-items: center;
+  border-radius: var(--radius-pill);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+  transition:
+    background-color var(--duration-standard) var(--ease-standard),
+    box-shadow var(--duration-standard) var(--ease-standard);
+}
+
+.root[data-selected] .mark {
+  background: var(--accent);
+  box-shadow: none;
+  color: var(--accent-foreground);
+}
+
+.check {
+  animation:
+    muse-check-in var(--duration-spring) var(--ease-spring) both,
+    muse-check-fade var(--duration-fast) var(--ease-enter) both;
+}
+
+@container (max-width: 760px) {
+  .body {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-5);
+  }
+}
+
+@container (max-width: 520px) {
+  .art {
+    display: none;
+  }
+  .body {
+    padding-left: var(--space-5);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .root:not([data-blocked]):hover {
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-resting);
+  }
+  .root[data-selected]:not([data-blocked]):hover {
+    border-color: var(--accent);
+    box-shadow:
+      inset 0 0 0 1px var(--accent),
+      var(--shadow-resting);
+  }
+  .root:not([data-blocked]):not([data-selected]):hover .glimmer {
+    animation: muse-glimmer-point var(--duration-trace) var(--ease-in-out);
+  }
+}
+
+/* Its own keyframes: with the hover's, a click on the card would not start the light again. */
+.root[data-selected] .glimmer {
+  animation: muse-glimmer-select var(--duration-trace) var(--ease-in-out);
+}
+
+.root:not([data-blocked]):active {
+  transform: scale(0.995);
+}
+
+@keyframes muse-glimmer-point {
+  from {
+    opacity: 1;
+    mask-position: 130% 0;
+  }
+  to {
+    opacity: 1;
+    mask-position: -30% 0;
+  }
+}
+
+@keyframes muse-glimmer-select {
+  from {
+    opacity: 1;
+    mask-position: 130% 0;
+  }
+  to {
+    opacity: 1;
+    mask-position: -30% 0;
+  }
+}
+
+@keyframes muse-check-in {
+  from {
+    transform: scale(0.5);
+  }
+  to {
+    transform: none;
+  }
+}
+
+@keyframes muse-check-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .root,
+  .row,
+  .mark {
+    transition-duration: var(--duration-instant);
+  }
+  .lit {
+    transition: none;
+  }
+  .root:not([data-blocked]):active {
+    transform: none;
+  }
+  .root:not([data-blocked]):not([data-selected]):hover .glimmer,
+  .root[data-selected] .glimmer,
+  .check {
+    animation: none;
+  }
+}

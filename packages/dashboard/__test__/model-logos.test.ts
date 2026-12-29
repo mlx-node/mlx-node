@@ -42,7 +42,7 @@ describe('classifyModel', () => {
     expect(Object.fromEntries(MODEL_CATALOG.map((entry) => [entry.label, classifyModel(entry.label)]))).toEqual({
       'Qwen3.8-27B': 'qwen',
       'Inkling-2-Mini': 'generic',
-      'Muse-Glimmer-1.5-30B': 'generic',
+      'Muse-Glimmer-1.5-30B': 'meta',
       'Qwen4-35B-A3B': 'qwen',
       'Qwen3.8-Flash-Next': 'qwen',
       'Hy4-flash': 'hy',
@@ -71,6 +71,9 @@ describe('classifyModel', () => {
     ['qwen-agentworld-35b-a3b-gguf', 'qwen'],
     ['Qwen4-35B-A3B-UD-Q4_K_XL', 'qwen'],
     ['Qwen3.8-Flash-Next-UD-Q4_K_XL', 'qwen'],
+    ['muse-glimmer-1.5-30b-gguf', 'meta'],
+    ['Muse-Glimmer-1.5-30B-UD-Q4_K_XL', 'meta'],
+    ['muse_glimmer', 'meta'],
     ['Llama-3.2-3B-Instruct-4bit', 'generic'],
   ])('%s is %s', (name, family) => {
     expect(classifyModel(name)).toBe(family);

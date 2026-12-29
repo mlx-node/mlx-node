@@ -13,6 +13,7 @@ import { ChoiceCard } from '../../../ui/src/components/arc-x/choice-card/choice-
 import { EventRow, RuleLabel } from '../../../ui/src/components/arc-x/event-row/event-row';
 import { Message } from '../../../ui/src/components/arc-x/message/message';
 import { ModelBadge } from '../../../ui/src/components/arc-x/model-badge/model-badge';
+import { MuseCard } from '../../../ui/src/components/arc-x/muse-card/muse-card';
 import { PlanList } from '../../../ui/src/components/arc-x/plan-list/plan-list';
 import { ReasoningBlock } from '../../../ui/src/components/arc-x/reasoning-block/reasoning-block';
 import { Steps } from '../../../ui/src/components/arc-x/steps/steps';
@@ -27,6 +28,7 @@ import {
   type ProgressState,
 } from '../../../ui/src/components/download-progress';
 import { Transcript } from '../../../ui/src/components/transcript';
+import { MUSE_BLURB, MUSE_GLIMMER, MUSE_SCORES, MUSE_SCORES_NOTE, museFigures } from '../../../ui/src/lib/muse-glimmer';
 import type { LineMark } from '../../../ui/src/lib/permission-text';
 import type { TranscriptEntry, TurnMetric } from '../../../ui/src/lib/types';
 
@@ -295,6 +297,45 @@ export function ChoiceSection(): ReactElement {
         description=""
         loading
       />
+    </div>
+  );
+}
+
+const MUSE_STATES = [
+  { value: 'plain', first: { value: '17.6 GB', label: 'Download' } },
+  { value: 'downloading', first: { value: '42%', label: 'of 17.6 GB' } },
+  { value: 'on-disk', first: { value: '17.6 GB', label: 'On disk' } },
+  { value: 'disk-short', first: { value: '17.6 GB', label: 'Only 16.4 GB free', warning: true } },
+  { value: 'blocked', first: { value: '17.6 GB', label: 'Folder needs cleanup' } },
+];
+
+export function MuseSection(): ReactElement {
+  const [value, setValue] = useState('plain');
+  return (
+    <div style={{ display: 'grid', maxWidth: 832, gap: 12 }}>
+      {MUSE_STATES.map((state) => (
+        <MuseCard
+          key={state.value}
+          name={`gallery-muse-${state.value}`}
+          value={MUSE_GLIMMER}
+          checked={value === state.value}
+          disabled={state.value === 'blocked'}
+          onChange={() => setValue(state.value)}
+          title="Muse Glimmer 1.5 30B"
+          description={MUSE_BLURB}
+          descriptionId={`gallery-muse-${state.value}`}
+          badge={
+            <Badge tone={state.value === 'on-disk' ? 'success' : 'info'} size="sm">
+              {state.value === 'on-disk' ? 'On this Mac' : 'For coding'}
+            </Badge>
+          }
+          fill={state.value === 'downloading' ? 0.42 : 1}
+          figures={[state.first, ...museFigures('darwin')]}
+          scores={MUSE_SCORES}
+          scoresNote={MUSE_SCORES_NOTE}
+          selected={MUSE_GLIMMER}
+        />
+      ))}
     </div>
   );
 }

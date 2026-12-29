@@ -56,7 +56,8 @@ const GIB = 2 ** 30;
 
 type HostWarning = { kind: 'disk'; free: number } | { kind: 'memory'; memory: number };
 
-function hostWarning(
+/** Why `build` has no room on this Mac, or null. */
+export function hostWarning(
   build: Pick<CatalogBuildItem, 'sizeGb' | 'present' | 'minMemoryGb'>,
   minMemoryGb: number | undefined,
   host: HostResponse | undefined,

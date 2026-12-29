@@ -128,7 +128,7 @@ function OnboardingModels(): ReactElement {
       catalog={catalog}
       models={models}
       host={host}
-      activeSlugs={Object.keys(downloads.active)}
+      active={downloads.active}
       downloadError={downloads.downloadError}
       downloadsLoading={downloads.downloadsLoading}
       downloadsError={downloads.downloadsError}
