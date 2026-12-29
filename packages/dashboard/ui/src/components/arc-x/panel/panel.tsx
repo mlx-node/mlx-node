@@ -12,7 +12,7 @@ export interface PanelProps {
   description?: string;
   /** Right of the header. */
   actions?: ReactNode;
-  /** 16 px | 0 (tables bring their own). Default 'default'. */
+  /** The card inset | 0 (tables bring their own). Default 'default'. */
   padding?: 'default' | 'none';
   /** Default 2. */
   headingLevel?: 2 | 3;

@@ -61,6 +61,11 @@
   scroll-snap-align: start;
 }
 
+/* On the card's text edge; the end gives the room back, so the row stays as wide. */
+.item:first-child {
+  padding-inline: var(--card-inset) var(--space-2);
+}
+
 .item + .item::before {
   position: absolute;
   top: var(--space-3);
@@ -201,7 +206,7 @@
   flex-direction: column;
   justify-content: center;
   gap: var(--space-0-5);
-  padding: 0 var(--space-4);
+  padding: 0 var(--card-inset);
   box-shadow: inset -1px 0 0 var(--border);
   color: var(--text-muted);
   font-size: var(--text-xs);

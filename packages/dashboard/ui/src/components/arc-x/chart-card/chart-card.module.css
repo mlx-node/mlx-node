@@ -3,7 +3,7 @@
   min-width: 0;
   box-sizing: border-box;
   overflow: clip;
-  padding: var(--space-4);
+  padding: var(--card-inset);
   border: 1px solid var(--border);
   border-radius: var(--radius-surface);
   background: var(--surface);

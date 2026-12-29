@@ -2,6 +2,8 @@
 // portal. The app's hover card, picture viewer and tooltips portal onto <body>, outside every `.portato` element, and
 // the app's styles apply only inside one (src/build/portato-scope.ts). This portal's default container is one
 // `.portato` layer at the end of <body>, fixed and sized 0 so it takes no room.
+// `export *` passes on the rest of the package: the popover also needs its portal registry. Keep the version in
+// package.json in step with the one @radix-ui/react-popover uses.
 import { Portal as RadixPortal, type PortalProps } from '@radix-ui/react-portal';
 import { forwardRef } from 'react';
 
@@ -26,4 +28,5 @@ export const Portal = forwardRef<HTMLDivElement, PortalProps>(function Portal(pr
   return <RadixPortal {...props} ref={ref} container={props.container ?? portatoLayer()} />;
 });
 
-export { Portal as Root, type PortalProps };
+export { Portal as Root };
+export * from '@radix-ui/react-portal';

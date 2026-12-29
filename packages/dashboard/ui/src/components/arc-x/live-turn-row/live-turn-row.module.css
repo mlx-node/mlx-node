@@ -36,30 +36,35 @@
   gap: var(--space-1-5);
 }
 
-/* The checkpoint name wins the model cell: the alias and then the dispatch word give way first. */
+/*
+ * The checkpoint name wins the model cell: the alias and then the dispatch word give way first. Each shows whole or not
+ * at all: the zero-width space holds the first line, so words that do not fit wrap onto a second one, which is clipped.
+ */
 .modelName {
   min-width: 0;
   flex: 0 1 auto;
 }
 
-.alias {
+.alias,
+.dispatch {
+  display: flex;
+  height: 1lh;
   min-width: 0;
-  flex: 1 1 0;
+  flex: 0 1000 auto;
+  flex-wrap: wrap;
   overflow: hidden;
   color: var(--text-muted);
   font-size: var(--text-xs);
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.dispatch {
-  min-width: 0;
-  flex: 0 1 auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-muted);
-  font-size: var(--text-xs);
+.alias {
+  flex: 1 1 0;
+}
+
+.alias::before,
+.dispatch::before {
+  content: '\200b';
 }
 
 .phase {

@@ -1,6 +1,15 @@
 import { Maximize2 } from 'lucide-react';
 import { LayoutGroup, motion } from 'motion/react';
-import { type CSSProperties, useCallback, useContext, useId, useRef, type ReactElement, type ReactNode } from 'react';
+import {
+  type CSSProperties,
+  Fragment,
+  type ReactElement,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useId,
+  useRef,
+} from 'react';
 import { Link } from 'react-router-dom';
 
 import { cn } from '../../../lib/cn';
@@ -22,7 +31,7 @@ export interface StatDelta {
   previous: number | null;
   /** Which direction is good. Decides the tone; 'neutral' = grey. */
   goodWhen: 'up' | 'down' | 'neutral';
-  /** Names the comparison: "vs previous 7 days". */
+  /** Names the comparison: "vs previous 7d". */
   versus: string;
 }
 
@@ -36,7 +45,7 @@ export interface StatTileProps {
   /** Hidden when formatDelta() is null. */
   delta?: StatDelta;
   spark?: { data: readonly (number | null)[]; label: string; color?: string };
-  /** One line under the value. */
+  /** Under the value: facts joined with ` · `, on one line while they fit. */
   hint?: ReactNode;
   /** e.g. <Meter/> */
   footer?: ReactNode;
@@ -116,6 +125,23 @@ export function StatReading(props: {
         </>
       ) : null}
     </span>
+  );
+}
+
+const FACT_JOIN = ' · ';
+
+/** Facts joined with ` · `: a narrow tile breaks the line between two of them. */
+export function HintFacts({ text }: { text: string }): ReactElement {
+  const facts = text.split(FACT_JOIN);
+  return (
+    <>
+      {facts.map((fact, i) => (
+        <Fragment key={i}>
+          <span className={styles.fact}>{i < facts.length - 1 ? `${fact} ·` : fact}</span>
+          {i < facts.length - 1 ? ' ' : null}
+        </Fragment>
+      ))}
+    </>
   );
 }
 
@@ -203,8 +229,8 @@ export function StatTile(props: StatTileProps): ReactElement {
         ) : null}
         {props.hint !== undefined ? (
           <Placeholder loading={loading} width="60%" step={2}>
-            <span className={styles.hint} title={typeof props.hint === 'string' ? props.hint : undefined}>
-              {props.hint}
+            <span className={styles.hint}>
+              {typeof props.hint === 'string' ? <HintFacts text={props.hint} /> : props.hint}
             </span>
           </Placeholder>
         ) : null}

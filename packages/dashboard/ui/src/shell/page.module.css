@@ -138,6 +138,7 @@
   min-width: 0;
 }
 
+.stack,
 .section {
   display: grid;
   min-width: 0;

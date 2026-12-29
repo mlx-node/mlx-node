@@ -22,7 +22,7 @@ import type {
 import { CatalogEntryCard, CatalogGrid, useChosenBuilds } from '@dashboard/pages/models/catalog';
 import { LocalModels, type UsageView } from '@dashboard/pages/models/local-models';
 import { useModelDownloads } from '@dashboard/pages/models/use-model-downloads';
-import { Page, PageHeader, PageSection } from '@dashboard/shell/page';
+import { Page, PageHeader, PageSection, PageStack } from '@dashboard/shell/page';
 import { Link } from 'react-router-dom';
 
 import { useRuntimeLive } from './live.mock';
@@ -108,27 +108,29 @@ export function ModelsView() {
         description={storeText('Checkpoints on {device} and the recommended list.', {}, 'mac')}
       />
 
-      <StatGroup label="Models summary">
-        <StatTile
-          label="Installed"
-          value={formatCount(localModels.length)}
-          hint={companions.length > 0 ? `${formatCount(companions.length)} companion weights` : undefined}
-        />
-        <StatTile label="On disk" value={disk.value} unit={disk.unit} hint={diskHint} />
-        <StatTile label="Used in 30 days" value={usageTile.value} hint={usageTile.hint} />
-        <StatTile label="Ready now" value={loaded.value} hint={loaded.hint} to="/engine" />
-      </StatGroup>
+      <PageStack>
+        <StatGroup label="Models summary">
+          <StatTile
+            label="Installed"
+            value={formatCount(localModels.length)}
+            hint={companions.length > 0 ? `${formatCount(companions.length)} companion weights` : undefined}
+          />
+          <StatTile label="On disk" value={disk.value} unit={disk.unit} hint={diskHint} />
+          <StatTile label="Used in 30 days" value={usageTile.value} hint={usageTile.hint} />
+          <StatTile label="Ready now" value={loaded.value} hint={loaded.hint} to="/engine" />
+        </StatGroup>
 
-      <LocalModels
-        data={models.data}
-        loading={false}
-        error={undefined}
-        retry={noop}
-        usage={view}
-        live={live}
-        focus={null}
-        onDeleted={noop}
-      />
+        <LocalModels
+          data={models.data}
+          loading={false}
+          error={undefined}
+          retry={noop}
+          usage={view}
+          live={live}
+          focus={null}
+          onDeleted={noop}
+        />
+      </PageStack>
 
       <div id="recommended-models" className="min-w-0">
         <PageSection

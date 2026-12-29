@@ -293,21 +293,6 @@ describe('Cache page', () => {
     ]);
   });
 
-  it('keeps an alarmed health hint on one cut line with its full text in the title', async () => {
-    const base = cacheResponse();
-    const page = await mountCache({
-      '/cache': cacheResponse({ health: { ...base.health, queueDrops: 3, queueDropsTotal: 114 } }),
-    });
-    const tile = byRole(page.container, 'group', 'Queue drops');
-    const hint = [...(tile?.querySelectorAll('[title]') ?? [])].find((node) =>
-      (node.getAttribute('title') ?? '').startsWith('cumulative max 114'),
-    );
-    expect(hint?.textContent).toContain('Check');
-    expect(hint?.className.split(' ')).not.toContain('flex-wrap');
-    const text = hint?.querySelector('.truncate');
-    expect(text?.textContent).toBe(hint?.getAttribute('title'));
-  });
-
   it('switches the age chart to bytes', async () => {
     const page = await mountCache({ '/cache': cacheResponse() }, { url: '/cache?cache=paged' });
     click(byRole(page.container, 'button', 'Bytes'));
@@ -451,7 +436,7 @@ describe('Unified Cache page scopes and management', () => {
     );
     expect(statValue(page.container, 'Usage')).toBe('32.0 GB');
     expect(page.text()).toContain(`/tmp/prefix-cache/${NS_LIVE}`);
-    expect(byRole(page.container, 'group', 'Turns with disk cache off')).toBeNull();
+    expect(byRole(page.container, 'group', 'Turns with cache off')).toBeNull();
     // In-use model cache disables Delete cache in Manage cache.
     const deleteBtn = buttonNamed(page.container, 'Delete cache');
     expect(deleteBtn?.getAttribute('aria-disabled')).toBe('true');

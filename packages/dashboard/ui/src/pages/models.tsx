@@ -22,7 +22,7 @@ import { toast } from '../lib/toast';
 import type { MetricsSummary, MetricsTimeseries, ModelsResponse, RuntimeLive } from '../lib/types';
 import { useJson } from '../lib/use-api';
 import { useCommands, type AppCommand } from '../shell/commands';
-import { Page, PageHeader, PageSection } from '../shell/page';
+import { Page, PageHeader, PageSection, PageStack } from '../shell/page';
 import {
   buildFullName,
   CatalogCardPlaceholder,
@@ -483,65 +483,67 @@ function ModelsOf({ on, engineOn, onLists }: ModelsOfProps): ReactElement {
 
   return (
     <>
-      <StatGroup label="Models summary">
-        <StatTile
-          label="Installed"
-          value={models.data === undefined ? null : formatCount(localModels.length)}
-          hint={companions.length > 0 ? `${formatCount(companions.length)} companion weights` : undefined}
-          loading={modelsLoading}
-          error={modelsError}
-        />
-        <StatTile
-          label="On disk"
-          value={models.data === undefined ? null : disk.value}
-          unit={disk.unit}
-          hint={diskHint}
-          loading={modelsLoading}
-          error={modelsError}
-        />
-        {on === undefined ? (
+      <PageStack>
+        <StatGroup label="Models summary">
           <StatTile
-            label="Used in 30 days"
-            value={usageTile.value}
-            hint={usageTile.hint}
-            loading={modelsLoading || (summary.data === undefined && summary.error === undefined)}
+            label="Installed"
+            value={models.data === undefined ? null : formatCount(localModels.length)}
+            hint={companions.length > 0 ? `${formatCount(companions.length)} companion weights` : undefined}
+            loading={modelsLoading}
+            error={modelsError}
           />
+          <StatTile
+            label="On disk"
+            value={models.data === undefined ? null : disk.value}
+            unit={disk.unit}
+            hint={diskHint}
+            loading={modelsLoading}
+            error={modelsError}
+          />
+          {on === undefined ? (
+            <StatTile
+              label="Used in 30 days"
+              value={usageTile.value}
+              hint={usageTile.hint}
+              loading={modelsLoading || (summary.data === undefined && summary.error === undefined)}
+            />
+          ) : null}
+          <StatTile label="Ready now" value={loaded.value} hint={loaded.hint} to="/engine" />
+        </StatGroup>
+
+        {on !== undefined && trouble !== undefined ? (
+          <Alert tone="warning" title={hostTroubleTitle(trouble, on.name)}>
+            <span className="grid justify-items-start gap-2">
+              <span>{trouble.message}</span>
+              <Button variant="secondary" size="sm" onClick={retryAll}>
+                Try again
+              </Button>
+            </span>
+          </Alert>
         ) : null}
-        <StatTile label="Ready now" value={loaded.value} hint={loaded.hint} to="/engine" />
-      </StatGroup>
+        {on === undefined && models.error !== undefined && models.data !== undefined ? (
+          <Alert tone="warning" title="Could not refresh the model list">
+            <span className="grid justify-items-start gap-2">
+              <span>{models.error.message}</span>
+              <Button variant="secondary" size="sm" onClick={models.reload}>
+                Try again
+              </Button>
+            </span>
+          </Alert>
+        ) : null}
 
-      {on !== undefined && trouble !== undefined ? (
-        <Alert tone="warning" title={hostTroubleTitle(trouble, on.name)}>
-          <span className="grid justify-items-start gap-2">
-            <span>{trouble.message}</span>
-            <Button variant="secondary" size="sm" onClick={retryAll}>
-              Try again
-            </Button>
-          </span>
-        </Alert>
-      ) : null}
-      {on === undefined && models.error !== undefined && models.data !== undefined ? (
-        <Alert tone="warning" title="Could not refresh the model list">
-          <span className="grid justify-items-start gap-2">
-            <span>{models.error.message}</span>
-            <Button variant="secondary" size="sm" onClick={models.reload}>
-              Try again
-            </Button>
-          </span>
-        </Alert>
-      ) : null}
-
-      <LocalModels
-        on={on?.name}
-        data={models.data}
-        loading={modelsLoading}
-        error={models.data === undefined ? models.error : undefined}
-        retry={models.reload}
-        usage={view}
-        live={live}
-        focus={focus}
-        onDeleted={onDeleted}
-      />
+        <LocalModels
+          on={on?.name}
+          data={models.data}
+          loading={modelsLoading}
+          error={models.data === undefined ? models.error : undefined}
+          retry={models.reload}
+          usage={view}
+          live={live}
+          focus={focus}
+          onDeleted={onDeleted}
+        />
+      </PageStack>
 
       <div id="recommended-models" className="min-w-0">
         <PageSection

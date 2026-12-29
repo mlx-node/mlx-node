@@ -136,6 +136,11 @@ export function PageGrid({ children }: { children: ReactNode }): ReactElement {
   return <div className={styles.grid}>{children}</div>;
 }
 
+/** Cards one under another, 12 px apart as in `PageGrid`. The page's own gap sets off the header and titled sections. */
+export function PageStack({ children }: { children: ReactNode }): ReactElement {
+  return <div className={styles.stack}>{children}</div>;
+}
+
 export function PageSection({
   title,
   description,

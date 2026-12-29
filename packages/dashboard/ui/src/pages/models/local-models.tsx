@@ -515,11 +515,11 @@ export function LocalModels(props: LocalModelsProps): ReactElement {
     >
       <div className="grid min-w-0 gap-3">
         {props.loading ? (
-          <div className="px-4">
+          <div className="px-5">
             <Placeholder height={8} radius="pill" />
           </div>
         ) : settled && models.length > 0 ? (
-          <div className="px-4">
+          <div className="px-5">
             <SplitBar
               label="Disk use by model"
               size="thin"
@@ -556,8 +556,8 @@ export function LocalModels(props: LocalModelsProps): ReactElement {
           }
         />
         {settled && companions.length > 0 ? (
-          <Disclosure title={`Companion weights (${formatCount(companions.length)})`}>
-            <div className="grid gap-2 px-4 pb-3">
+          <Disclosure className="px-2.5" title={`Companion weights (${formatCount(companions.length)})`}>
+            <div className="grid gap-2 px-2.5 pb-3">
               <p className="m-0 text-caption text-secondary">Optional weights used with a model.</p>
               <ul className="m-0 grid list-none gap-1 p-0">
                 {companions.map((companion) => {
@@ -594,9 +594,10 @@ export function LocalModels(props: LocalModelsProps): ReactElement {
         ) : null}
         {settled && warnings.length > 0 ? (
           <Disclosure
+            className="px-2.5"
             title={`${formatCount(warnings.length)} ${warnings.length === 1 ? 'directory' : 'directories'} skipped`}
           >
-            <ul className="m-0 grid gap-0.5 px-4 pb-3 pl-8 text-caption text-secondary">
+            <ul className="m-0 grid gap-0.5 px-2.5 pb-3 pl-8 text-caption text-secondary">
               {warnings.map((warning) => (
                 <li key={warning}>{warning}</li>
               ))}

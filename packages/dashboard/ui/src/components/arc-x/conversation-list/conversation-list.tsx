@@ -73,8 +73,6 @@ export interface ConversationGroup {
   label: string | null;
   /** The label's hover text, and the list's description. */
   title?: string;
-  /** The label starts on the row titles' edge (Work's Recents), not the list's (Chat's days). */
-  inset?: boolean;
   items: readonly ConversationItem[];
   fold?: GroupFold;
   more?: GroupMore;
@@ -586,12 +584,7 @@ export function ConversationList(props: ConversationListProps): ReactElement {
               </div>
             ) : group.label !== null ? (
               <>
-                <p
-                  id={labelId}
-                  className={styles.groupLabel}
-                  title={group.title}
-                  data-inset={group.inset === true ? '' : undefined}
-                >
+                <p id={labelId} className={styles.groupLabel} title={group.title}>
                   {group.label}
                 </p>
                 {described ? (

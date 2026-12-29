@@ -193,7 +193,7 @@ describe('Overview engine panel', () => {
     expect(aliased?.getAttribute('aria-label')?.startsWith('qwen3-8b,')).toBe(true);
     const badge = aliased?.querySelector('[data-model="qwen3-8b"]');
     expect(badge?.className).toContain('modelName');
-    expect(badge?.nextElementSibling?.getAttribute('title')).toBe('claude-haiku-x');
+    expect(badge?.parentElement?.lastElementChild?.getAttribute('title')).toBe('claude-haiku-x');
     expect(turns?.querySelectorAll('[title="qwen3-8b"]')).toHaveLength(0);
   });
 

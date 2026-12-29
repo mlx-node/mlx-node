@@ -9,6 +9,18 @@ import type { MarkdownIt, ParsedNode } from 'stream-markdown-parser';
 /** The `:::name` containers stream-markdown-parser registers. */
 const CONTAINERS = ['admonition', 'info', 'warning', 'error', 'tip', 'danger', 'note', 'caution'] as const;
 
+/** The most characters the tree builder may read for the literal `*` of one text: a few tenths of a second. */
+const STAR_SCAN_MAX = 100_000_000;
+
+/** How many `*` of a text stand alone, not in a run. */
+function loneStars(text: string): number {
+  let count = 0;
+  for (let i = text.indexOf('*'); i !== -1; i = text.indexOf('*', i + 1)) {
+    if (text[i - 1] !== '*' && text[i + 1] !== '*') count++;
+  }
+  return count;
+}
+
 interface LinkifySettings {
   set: (options: { fuzzyLink?: boolean; fuzzyEmail?: boolean }) => unknown;
 }
@@ -65,6 +77,16 @@ export function chatMarkdownIt(md: MarkdownIt): MarkdownIt {
       const text = new state.Token('text', '', 0);
       text.content = token.content;
       token.children = [text];
+    }
+  });
+  // The tree builder reads a text from its start again for each `*` in it: 20,000 of them froze the page for seconds.
+  // Past the limit the answer is refused, and ChatMarkdown shows its plain text.
+  md.core.ruler.push('chat_star_cap', (state) => {
+    for (const token of state.tokens) {
+      for (const child of token.children ?? []) {
+        if (child.type !== 'text' || loneStars(child.content) * child.content.length <= STAR_SCAN_MAX) continue;
+        throw new RangeError('Too many asterisks in one text');
+      }
     }
   });
   return md;
