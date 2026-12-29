@@ -45,7 +45,7 @@ struct NewActionSheet: View {
     var body: some View {
       Button(action: pick) {
         HStack(alignment: .top, spacing: 12) {
-          IconTile(systemImage: symbol)
+          ActionIconTile(symbol: symbol)
           VStack(alignment: .leading, spacing: 4) {
             Text(name).font(.ui(.body, .medium)).foregroundStyle(Theme.foreground)
             Text(detail).font(.ui(.footnote)).foregroundStyle(Theme.secondary)

@@ -142,7 +142,7 @@ genui ── its own small addon (no core, no Metal); the Control Panel loads it
 
 ```
 mlx-node/
-├── Cargo.toml                  workspace manifest (6 crates)
+├── Cargo.toml                  workspace manifest (`crates/*`)
 ├── package.json                npm workspaces (12 top-level packages + examples + website), one yarn.lock
 ├── vite.config.ts              Vitest + Oxlint + Oxfmt config
 ├── tsconfig.json               TypeScript project references
@@ -152,6 +152,7 @@ mlx-node/
 │   │   └── mlx/                MLX submodule (our fork, 12 patches) — see mlx-fork.md
 │   ├── mlx-core/               All NAPI exports: models, training, ops, vision
 │   ├── mlx-core-tests/         mlx-core test suites built outside its lib (qwen4_exp)
+│   ├── mlx-tokenizer/          Hugging Face `tokenizers` v1 plus byte offsets and literal encoding
 │   ├── mlx-paged-attn/         PagedAttention + Metal shaders — see paged-cache.md
 │   ├── mlx-db/                 SQLite training persistence
 │   ├── mlx-genui/              Intelligent UI engine (`ui` fences → view trees), NAPI addon of @mlx-node/genui

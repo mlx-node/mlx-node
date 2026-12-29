@@ -730,9 +730,45 @@ struct PanelModelTests {
     for _ in 0..<12 { model.resize(by: 1) }
     #expect(store.settings.mac.textSize == 6)
     for _ in 0..<12 { model.resize(by: -1) }
-    #expect(PanelModel.points(of: store.settings.mac.textSize) == 11)
+    #expect(PanelModel.points(of: store.settings.mac.textSize) == 12)
     model.resize(by: nil)
-    #expect(model.textSize == 14)
+    #expect(model.textSize == 15)
+  }
+
+  // MARK: The answer that stays
+
+  @Test func theLastAnswerStaysUntilTheFirstWord() async throws {
+    let model = model()
+    model.open(text("Bring a warm coat for the upper deck."))
+    await wait { model.copyable != nil }
+    let first = try #require(model.work?.answers?.main)
+    let seen = try #require(first.seen)
+    #expect(first.old == nil && seen.text == model.copyable)
+    engine.pace = .seconds(60)
+    model.again()
+    #expect(first.run.answer.isEmpty && first.old == seen)
+    // Another action on the same text also has it under its waiting time, and a new text does not.
+    model.pick(.action(.standard(.shorten)))
+    let second = try #require(model.work?.answers?.main)
+    #expect(second !== first && second.old == seen)
+    #expect(model.copyable == nil && model.replacement == nil)
+    model.open(text("The wind is brisk today."))
+    #expect(model.work?.answers?.main.old == nil)
+    model.close()
+  }
+
+  @Test func aProblemAndACheckLeaveNoOldAnswer() async throws {
+    let model = model()
+    model.open(text("Bring a warm coat for the upper deck."))
+    await wait { model.copyable != nil }
+    engine.problem = .offline
+    model.again()
+    await wait { model.work?.problem == .offline }
+    #expect(model.work?.answers?.main.seen == nil)
+    (engine.problem, engine.pace) = (nil, .seconds(60))
+    model.again()
+    #expect(model.work?.answers?.main.old == nil)
+    model.close()
   }
 }
 

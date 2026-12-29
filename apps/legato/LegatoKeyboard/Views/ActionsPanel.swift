@@ -14,7 +14,7 @@ struct ActionsPanel: View {
       VStack(spacing: 8) {
         Button { model.openPrompt() } label: {
           HStack(spacing: 10) {
-            Image(systemName: "text.cursor").font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
+            LegatoIcon("text.cursor", size: 18).foregroundStyle(Theme.secondary)
             Text("Tell it what to do").font(.ui(.body)).foregroundStyle(Theme.secondary)
             Spacer(minLength: 0)
           }
@@ -47,7 +47,7 @@ struct ActionsPanel: View {
     var body: some View {
       Button(action: start) {
         VStack(spacing: 3) {
-          Image(systemName: action.symbol).font(.ui(.subheadline)).foregroundStyle(Theme.secondary).frame(height: 18)
+          LegatoIcon(action.symbol, size: 18).foregroundStyle(Theme.secondary)
           Text(action.shownName).font(.ui(.caption, .medium)).lines(1).minimumScaleFactor(0.85)
         }
         .padding(.horizontal, 6)

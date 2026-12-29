@@ -2826,7 +2826,7 @@ impl Drop for ClairicEngine<'_> {
 }
 
 impl ClairicBackend for ClairicEngine<'_> {
-    fn tokenizer(&self) -> mlx_clairic::Result<Arc<tokenizers::Tokenizer>> {
+    fn tokenizer(&self) -> mlx_clairic::Result<Arc<mlx_tokenizer::Tokenizer>> {
         self.inner
             .tokenizer
             .as_ref()

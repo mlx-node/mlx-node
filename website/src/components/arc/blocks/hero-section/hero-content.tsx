@@ -33,7 +33,7 @@ export interface HeroInstallCommand {
 export interface HeroContentProps {
   layout: "centered" | "split" | "minimal";
   announcement?: HeroAction | null;
-  title: string;
+  title: ReactNode;
   description?: string;
   primaryAction?: HeroAction | null;
   secondaryAction?: HeroAction | null;

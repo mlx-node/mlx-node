@@ -1,0 +1,403 @@
+.root {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-5);
+}
+
+.choices {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.choice {
+  display: inline-flex;
+  min-height: 36px;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  padding: 0 14px;
+  background: var(--surface);
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.choice[aria-pressed='true'] {
+  border-color: var(--foreground);
+  background: var(--foreground);
+  color: var(--background);
+}
+
+.choice[aria-pressed='true'] svg {
+  color: inherit;
+}
+
+.slot {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: flex-start;
+  justify-content: inherit;
+  grid-area: 1 / 1;
+}
+
+.slot > * {
+  margin-inline: auto 0;
+}
+
+@container desk (max-width: 879.98px) {
+  .slot > * {
+    margin-inline: auto;
+  }
+}
+
+.ghost {
+  visibility: hidden;
+}
+
+/* It leaves with a short fade, and keeps its place for the next time. */
+.slot[data-closed] {
+  opacity: 0;
+  transition:
+    opacity 120ms var(--ease-standard),
+    visibility 0s 120ms;
+  visibility: hidden;
+}
+
+/* The ring around the languages needs some room. */
+.grow {
+  overflow: clip;
+  overflow-clip-margin: 4px;
+  transition: height var(--duration-spring) var(--ease-spring);
+}
+
+.grow[data-still] {
+  transition: none;
+}
+
+.pill {
+  animation: rise 160ms var(--ease-standard);
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+.item,
+.close,
+.language {
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+/* A press makes the ground darker and what is on it smaller. The button stays where it is. */
+.item > * {
+  transition: transform var(--duration-fast) var(--ease-standard);
+}
+
+.item:is(:active, [data-pressed]) {
+  background: var(--down);
+}
+
+.item:is(:active, [data-pressed]) > * {
+  transform: scale(0.97);
+}
+
+.press {
+  position: relative;
+  cursor: pointer;
+  transition:
+    transform var(--duration-fast) var(--ease-standard),
+    opacity var(--duration-fast) var(--ease-standard),
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.press:active {
+  transform: scale(0.97);
+}
+
+.press:disabled {
+  background: color-mix(in oklab, var(--foreground) 3%, transparent);
+  color: var(--text-muted);
+  cursor: default;
+  transform: none;
+}
+
+/* The dark button only gets paler. */
+.press[data-main]:disabled {
+  background: var(--foreground);
+  color: var(--background);
+  opacity: 0.4;
+}
+
+.copy {
+  transition: opacity 160ms var(--ease-standard);
+}
+
+.copy[data-off] {
+  opacity: 0;
+}
+
+.done {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+}
+
+.close {
+  position: relative;
+  border: 0;
+  border-radius: 10px;
+  padding: 0;
+  background: transparent;
+}
+
+.choose {
+  display: inline-grid;
+  max-width: 100%;
+  align-items: center;
+}
+
+.choose > * {
+  grid-area: 1 / 1;
+}
+
+.choose > svg {
+  justify-self: end;
+  margin-right: 10px;
+  pointer-events: none;
+  transition: rotate 260ms var(--ease-spring);
+}
+
+.choose:has(select:open) > svg {
+  rotate: 180deg;
+}
+
+.choose > .language {
+  max-width: 100%;
+  border: 0;
+  border-radius: 10px;
+  padding-right: 28px;
+  appearance: none;
+  background: transparent;
+  color: inherit;
+  field-sizing: content;
+  font: inherit;
+  font-weight: 500;
+}
+
+/* ---------- the words ---------- */
+
+.stack {
+  display: grid;
+}
+
+.stack > * {
+  min-width: 0;
+  grid-area: 1 / 1;
+}
+
+.words {
+  display: block;
+}
+
+/* The first words come into focus, and each one after them only fades in. */
+.words[data-comes] {
+  animation: focus 160ms var(--ease-standard);
+}
+
+.fresh,
+.marks ins {
+  animation: focus-in 140ms ease-out;
+}
+
+.marks del {
+  animation: strike 140ms ease-out;
+}
+
+.old {
+  opacity: 0.45;
+  animation: dim 160ms var(--ease-standard);
+}
+
+.old[data-gone] {
+  visibility: hidden;
+}
+
+@keyframes focus {
+  from {
+    opacity: 0;
+    filter: blur(2px);
+  }
+}
+
+@keyframes focus-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes strike {
+  from {
+    color: var(--foreground);
+    text-decoration-color: transparent;
+  }
+}
+
+@keyframes dim {
+  from {
+    opacity: 1;
+  }
+}
+
+/* The answer that just came into the message. */
+.new {
+  background: color-mix(in oklab, var(--success) 16%, transparent);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  animation: settle 1600ms 500ms var(--ease-standard) forwards;
+}
+
+@keyframes settle {
+  to {
+    background: transparent;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .choice:hover:not([aria-pressed='true']) {
+    background: var(--surface-muted);
+  }
+
+  .item:hover:not(:active, [data-pressed]),
+  .close:hover,
+  .language:hover {
+    background: var(--over);
+  }
+
+  .press:hover:enabled:not([data-main]) {
+    background: var(--over, var(--surface-muted));
+  }
+
+  /* The menu of the languages as the app draws it, where the browser lets a page do that. */
+  @supports (appearance: base-select) {
+    .choose > .language,
+    .language::picker(select) {
+      appearance: base-select;
+    }
+
+    .language::picker-icon {
+      display: none;
+    }
+
+    .language::picker(select) {
+      max-height: 320px;
+      box-sizing: border-box;
+      margin-top: 4px;
+      border: 1px solid var(--edge);
+      border-radius: 16px;
+      padding: 5px;
+      background: var(--surface-raised);
+      box-shadow: var(--shadow-floating);
+      color: var(--foreground);
+      opacity: 0;
+      transform: translateY(-5px) scale(0.97);
+      transform-origin: 20px 0;
+      transition:
+        opacity 160ms var(--ease-standard),
+        transform 160ms var(--ease-standard),
+        display 160ms allow-discrete,
+        overlay 160ms allow-discrete;
+    }
+
+    .language:open::picker(select) {
+      opacity: 1;
+      transform: none;
+
+      @starting-style {
+        opacity: 0;
+        transform: translateY(-5px) scale(0.97);
+      }
+    }
+
+    .language option {
+      display: flex;
+      min-width: 200px;
+      min-height: 30px;
+      align-items: center;
+      gap: 10px;
+      border-radius: 11px;
+      padding: 0 9px;
+      font-weight: 400;
+    }
+
+    .language option:is(:hover, :focus-visible) {
+      --focus-outline: transparent;
+      background: var(--over);
+    }
+
+    .language option::checkmark {
+      width: 5px;
+      height: 9px;
+      order: 1;
+      margin: -3px 5px 0 auto;
+      border: solid;
+      border-width: 0 1.5px 1.5px 0;
+      content: '';
+      rotate: 45deg;
+    }
+  }
+}
+
+@media (pointer: coarse) {
+  .choice {
+    min-height: 44px;
+  }
+
+  .item {
+    min-height: 36px;
+  }
+
+  /* The buttons keep the size of the app, and a finger gets more room around them. */
+  .close::after,
+  .press::after {
+    position: absolute;
+    inset: -6px;
+    content: '';
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .slot,
+  .slot[data-closed],
+  .grow,
+  .item > *,
+  .press,
+  .copy,
+  .choose > svg,
+  .language::picker(select) {
+    transition: none;
+  }
+
+  .pill,
+  .new {
+    animation: none;
+  }
+
+  .press:active,
+  .item:is(:active, [data-pressed]) > * {
+    transform: none;
+  }
+}

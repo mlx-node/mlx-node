@@ -22,8 +22,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use mlx_tokenizer::Tokenizer;
 use serde_json::Value;
-use tokenizers::Tokenizer;
 
 use super::ToolCallResult;
 use super::chatml::sanitize_json_string;
@@ -361,10 +361,7 @@ impl InklingTokenizer for Tokenizer {
         }
         let encoding = encode_literal_text_encoding(self, text)
             .map_err(|e| InklingRenderError::TokenizerError(e.to_string()))?;
-        Ok((
-            encoding.get_ids().to_vec(),
-            Some(encoding.get_offsets().to_vec()),
-        ))
+        Ok((encoding.ids().to_vec(), Some(encoding.offsets().to_vec())))
     }
 
     fn encode_special(&self, token: &str) -> Result<u32, InklingRenderError> {

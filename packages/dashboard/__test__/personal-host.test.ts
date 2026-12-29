@@ -127,7 +127,7 @@ function runInput(more: Partial<HostRunInput> = {}): HostRunInput {
     system: 'PERSONAL RUN SYSTEM',
     prompt: 'Job',
     addresses: [],
-    web: false,
+    reads: 'nothing',
     schema: { type: 'object' },
     askAgain: 'Once more.',
     maxTurns: 6,
@@ -470,7 +470,7 @@ describe('what a message lets the agent open', () => {
     const { fake } = rig({ prompts: [answers], runs: [answers] }, WEB);
     const id = await thread(fake);
     await say(fake, id, `What is new on ${channel} ?`);
-    const input = { prompt: `Job: what is new on ${channel} ?`, addresses: [channel], web: true };
+    const input = { prompt: `Job: what is new on ${channel} ?`, addresses: [channel], reads: 'web' as const };
     await fake.service.runHost.run(runInput(input));
     expect(notesOf(fake)).toEqual([]);
     const sent = sentOf(fake, 'session/prompt').map((params) => String((params.prompt as Json[])[0]!.text));
@@ -629,7 +629,7 @@ describe('what a message lets the agent open', () => {
       { end: { stopReason: 'end_turn', meta: { structuredOutput: { result: 'silent' } } } },
     ];
     const { fake } = rig({ runs: [{ steps }] }, WEB);
-    const input = { prompt: `Job: read ${feed} and ${other}`, addresses: [feed, other], web: true };
+    const input = { prompt: `Job: read ${feed} and ${other}`, addresses: [feed, other], reads: 'web' as const };
     await fake.service.runHost.run(runInput({ ...input, maxTurns: 20 }));
     expect(notesOf(fake)).toEqual([RUN_LINKS_USED_NOTE]);
   });

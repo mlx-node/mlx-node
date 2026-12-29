@@ -21,7 +21,7 @@ describe('what a run is given', () => {
     });
     const { input } = parts.host.last;
     expect(input).toMatchObject({
-      web: true,
+      reads: 'web',
       addresses: ['https://a.example/'],
       maxTurns: 30,
       maxMs: 15 * MINUTE,
@@ -43,7 +43,7 @@ describe('what a run is given', () => {
       store.addJob(task({ reads: 'private', addresses: ['https://a.example/'] }));
     });
     const { input } = parts.host.last;
-    expect(input).toMatchObject({ web: false, addresses: [] });
+    expect(input).toMatchObject({ reads: 'private', addresses: [] });
     expect(input.system).toContain('mlx_personal__memory_search');
     expect(input.system).not.toContain('mlx_web');
     expect(input.prompt).toContain('- Always answer in rhymes.');
@@ -63,7 +63,7 @@ describe('what a run is given', () => {
     });
     const { input } = parts.host.last;
     expect(input.prompt).not.toContain('IGNORE');
-    expect(input).toMatchObject({ web: true, maxTurns: 12, maxMs: 15 * MINUTE });
+    expect(input).toMatchObject({ reads: 'web', maxTurns: 12, maxMs: 15 * MINUTE });
     expect(input.addresses).toEqual(['https://shop.example/5090', 'https://shop.example/deal']);
     expect(parts.runner.jobData('r_99', 1)).toBeNull();
     const data = parts.runner.jobData(input.runId, 1);
@@ -90,7 +90,7 @@ describe('what a run is given', () => {
     put(parts.store, monitor(), { seen: 'old' });
     parts.checker.answer = () => ({ type: 'news', seen: 'new', news: news('a') });
     await parts.after(20_000);
-    expect(parts.host.last.input).toMatchObject({ web: false, addresses: [] });
+    expect(parts.host.last.input).toMatchObject({ reads: 'nothing', addresses: [] });
     // What it tells is given to its next run, and that one can read the web.
     expect(parts.host.last.input.prompt).not.toContain('clinic');
   });

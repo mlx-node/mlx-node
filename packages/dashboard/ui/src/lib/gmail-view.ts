@@ -70,9 +70,23 @@ export function connectTarget(state: GmailState): string | null {
   return null;
 }
 
+/** The account's switch for the mode. */
+export function usesGmail(account: GmailAccount, mode: ChatMode): boolean {
+  if (mode === 'chat') return account.useInChat;
+  return mode === 'work' ? account.useInWork : account.useInPersonal;
+}
+
+/** "Chat, Work and Personal": where the account is on. Empty when nowhere. */
+export function onWords(account: GmailAccount): string {
+  const modes = (['chat', 'work', 'personal'] as const).filter((mode) => usesGmail(account, mode));
+  const names = modes.map((mode) => GMAIL.modeNames[mode]);
+  if (names.length < 2) return names.join('');
+  return fill(GMAIL.andMode, { modes: names.slice(0, -1).join(', '), last: names.at(-1)! });
+}
+
 /** On for the mode: some account that may read has the mode's switch on. */
 export function onForMode(state: GmailState, mode: ChatMode): boolean {
-  return readableAccounts(state).some((account) => (mode === 'chat' ? account.useInChat : account.useInWork));
+  return readableAccounts(state).some((account) => usesGmail(account, mode));
 }
 
 export interface GmailRowView {

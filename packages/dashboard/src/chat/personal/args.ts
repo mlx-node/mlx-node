@@ -82,8 +82,16 @@ const to: ArgSpec = {
 const reads: ArgSpec = {
   type: 'text',
   max: 20,
-  description: 'web (public pages), private (notes, jobs and earlier talks) or nothing. Never two of them',
-  words: { web: [], private: ['notes'], nothing: ['none'] },
+  description:
+    'web (public pages), private (notes, jobs and earlier talks), mail, messages, github or nothing. Never two of them',
+  words: {
+    web: [],
+    private: ['notes'],
+    mail: ['email', 'emails', 'gmail'],
+    messages: ['message', 'imessage', 'imessages'],
+    github: [],
+    nothing: ['none'],
+  },
 };
 
 export const TOOL_SPECS: Readonly<Record<PersonalToolName, ToolSpec>> = {

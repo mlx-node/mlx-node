@@ -176,7 +176,7 @@ pub(crate) fn build_synthetic_multimodal_inkling2_tokenizer() -> Qwen3Tokenizer 
             "unk_token": "?"
         }
     });
-    let tok = tokenizers::Tokenizer::from_bytes(tokenizer_json.to_string().as_bytes())
+    let tok = mlx_tokenizer::Tokenizer::from_bytes(tokenizer_json.to_string().as_bytes())
         .expect("build multimodal WordLevel tokenizer");
     assert_eq!(tok.token_to_id(CONTENT_IMAGE), Some(CONTENT_IMAGE_ID));
     assert_eq!(tok.token_to_id(IMAGE_PAD), Some(IMAGE_PAD_ID));

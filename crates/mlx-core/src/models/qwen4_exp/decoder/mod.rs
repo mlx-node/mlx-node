@@ -848,6 +848,10 @@ pub struct Decoder {
     /// Reusable per-step Int32 metadata for solo paged CUDA AR attention
     /// (`cuda_paged_attention_single`), shared across all 12 QSA layers of a token.
     cuda_solo_ar_qsa_meta: Option<attention_window::SoloArQsaMeta>,
+    /// Reusable per-step `(pos, pos_arr, qends)` metadata for solo CUDA SSD-KV
+    /// AR decode (`cuda_ssd_kv_attention_single`), shared across all QSA layers
+    /// of a token.
+    cuda_ssd_ar_step_meta: Option<(usize, MxArray, MxArray)>,
     /// Reusable per-window Int32 metadata for paged CUDA prefill attention
     /// (`cuda_paged_attention_window`), shared across all QSA layers of a chunk.
     cuda_prefill_window_qsa_meta: Option<attention_window::PrefillWindowQsaMeta>,
@@ -1255,6 +1259,7 @@ impl Decoder {
             gather_block_cache: Default::default(),
             cuda_qk_norm_bf16: Default::default(),
             cuda_solo_ar_qsa_meta: None,
+            cuda_ssd_ar_step_meta: None,
             cuda_prefill_window_qsa_meta: None,
             yarn,
             cuda_yarn_params,
@@ -1950,6 +1955,7 @@ impl Decoder {
     pub(super) fn clear_gather_block_cache(&mut self) {
         self.gather_block_cache.get_mut().clear();
         self.cuda_prefill_window_qsa_meta = None;
+        self.cuda_ssd_ar_step_meta = None;
     }
 
     /// Cached linear-chain parent index array `[-1, 0, ..., rows - 2]` (`[rows]` Int32)
@@ -3130,11 +3136,16 @@ impl Decoder {
         {
             return false;
         }
+        let backend_ok = if super::cuda_qwen4_fast_enabled() {
+            pool.format() != super::ssd_kv::SsdKvFormat::Int8
+                && self.can_use_cuda_ssd_kv_qsa(DType::BFloat16)
+        } else {
+            crate::engine::persistence::compiled_forward_backend_available()
+        };
         self.config.indexer_n_heads == 4
             && self.config.indexer_head_dim == 128
             && self.config.indexer_compress_ratio == super::ssd_kv::SSD_KV_PAGE_TOKENS
-            && crate::engine::persistence::compiled_forward_backend_available()
-            && !super::cuda_qwen4_fast_enabled()
+            && backend_ok
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -3190,7 +3201,7 @@ impl Decoder {
         self.ssd_kv_prefetch.layer_ready = None;
     }
 
-    fn set_step_ahead_ids(&mut self, q: usize, ids: MxArray) {
+    pub(super) fn set_step_ahead_ids(&mut self, q: usize, ids: MxArray) {
         if self.ssd_kv_prefetch.step_ahead_ids.len() <= q {
             self.ssd_kv_prefetch.step_ahead_ids.resize(q + 1, None);
         }
@@ -3245,7 +3256,10 @@ impl Decoder {
         let hot_slots = self.ssd_kv.as_ref().map_or(0, |p| p.hot_slots() as usize);
         let step_ahead_row = self.ssd_kv_prefetch.step_ahead_row;
 
-        let mut layer_vecs: Vec<(usize, Vec<u32>)> = Vec::with_capacity(num_qsa);
+        // Collect all cold layers' `sel_next` arrays so CUDA can batch their
+        // D2H copies into ONE `mlx_cuda_kv_copy_d2h_batch` call (eliminating
+        // K-1 separate GPU->host round-trips and syncing `default_stream(Gpu)` once).
+        let mut pending_layers: Vec<(usize, MxArray)> = Vec::with_capacity(num_qsa);
         for q in 0..num_qsa {
             let has_cold = self
                 .ssd_kv
@@ -3254,28 +3268,100 @@ impl Decoder {
             if !has_cold {
                 continue;
             }
-            let Some(arr) = self
+            if let Some(arr) = self
                 .ssd_kv_prefetch
                 .pass_prev_ids
                 .get_mut(q)
                 .and_then(Option::take)
-            else {
-                continue;
-            };
-            let vals = arr.to_int32()?;
-            let row_slice: &[i32] = if arr.ndim()? >= 2 {
-                let nrows = arr.shape_at(0)?.max(0) as usize;
-                let ncols = arr.shape_at(1)?.max(0) as usize;
-                if nrows == 0 || ncols == 0 || vals.len() < nrows * ncols {
-                    continue;
+            {
+                pending_layers.push((q, arr));
+            }
+        }
+        self.ssd_kv_prefetch.pass_prev_ids.clear();
+
+        let mut batched_rows: Option<Vec<(usize, Vec<i32>)>> = None;
+        let mut already_synced_active_stream = false;
+        if !pending_layers.is_empty()
+            && crate::accelerator::active_backend() == crate::accelerator::ActiveBackend::CudaGpu
+        {
+            let mut specs: Vec<(usize, usize, usize, usize)> =
+                Vec::with_capacity(pending_layers.len());
+            let mut total_elems = 0usize;
+            let mut eligible = true;
+            for (idx, (_q, arr)) in pending_layers.iter().enumerate() {
+                if !arr.is_available() || arr.dtype()? != DType::Int32 {
+                    eligible = false;
+                    break;
                 }
-                let row_idx = step_ahead_row.min(nrows - 1);
-                &vals[row_idx * ncols..(row_idx + 1) * ncols]
-            } else {
-                &vals
-            };
+                let (row_off_elems, row_len_elems) = if arr.ndim()? >= 2 {
+                    let nrows = arr.shape_at(0)?.max(0) as usize;
+                    let ncols = arr.shape_at(1)?.max(0) as usize;
+                    if nrows == 0 || ncols == 0 {
+                        continue;
+                    }
+                    let row_idx = step_ahead_row.min(nrows - 1);
+                    (row_idx * ncols, ncols)
+                } else {
+                    let len = arr.size()? as usize;
+                    if len == 0 {
+                        continue;
+                    }
+                    (0usize, len)
+                };
+                specs.push((idx, row_off_elems, total_elems, row_len_elems));
+                total_elems = total_elems.saturating_add(row_len_elems);
+            }
+            if eligible && !specs.is_empty() {
+                let mut host_buf = vec![0i32; total_elems];
+                let mut srcs: Vec<*const mlx_sys::mlx_array> = Vec::with_capacity(specs.len());
+                let mut src_offsets: Vec<usize> = Vec::with_capacity(specs.len());
+                let mut host_dsts: Vec<*mut std::ffi::c_void> = Vec::with_capacity(specs.len());
+                let mut nbytes: Vec<usize> = Vec::with_capacity(specs.len());
+                let base_ptr = host_buf.as_mut_ptr();
+                for &(idx, row_off_elems, dst_off_elems, row_len_elems) in &specs {
+                    srcs.push(pending_layers[idx].1.as_raw_ptr() as *const mlx_sys::mlx_array);
+                    src_offsets.push(row_off_elems * std::mem::size_of::<i32>());
+                    // SAFETY: `dst_off_elems + row_len_elems <= host_buf.len()` and slices are disjoint.
+                    host_dsts
+                        .push(unsafe { base_ptr.add(dst_off_elems) }.cast::<std::ffi::c_void>());
+                    nbytes.push(row_len_elems * std::mem::size_of::<i32>());
+                }
+                // SAFETY: Every `srcs[i]` is a live available Int32 `MxArray`,
+                // and every `host_dsts[i]` points to a disjoint slice in `host_buf`.
+                let ok = unsafe {
+                    mlx_sys::mlx_cuda_kv_copy_d2h_batch(
+                        srcs.as_ptr(),
+                        src_offsets.as_ptr(),
+                        host_dsts.as_ptr(),
+                        nbytes.as_ptr(),
+                        srcs.len(),
+                    )
+                };
+                if ok {
+                    // `mlx_cuda_kv_copy_d2h_batch` synchronized `default_stream(Gpu)`.
+                    // Skip the second stream sync inside `begin_async_prefetch_wave`
+                    // iff every prior step's pending KV/index writes and readers were
+                    // already submitted before this barrier.
+                    already_synced_active_stream = self.ssd_kv.as_ref().is_some_and(
+                        super::ssd_kv::SsdKvPool::all_layers_writers_and_readers_submitted,
+                    );
+                    let mut rows_out = Vec::with_capacity(specs.len());
+                    for &(idx, _, dst_off_elems, row_len_elems) in &specs {
+                        let q = pending_layers[idx].0;
+                        rows_out.push((
+                            q,
+                            host_buf[dst_off_elems..dst_off_elems + row_len_elems].to_vec(),
+                        ));
+                    }
+                    batched_rows = Some(rows_out);
+                }
+            }
+        }
+
+        let mut layer_vecs: Vec<(usize, Vec<u32>)> = Vec::with_capacity(pending_layers.len());
+        let mut push_filtered = |q: usize, row_slice: &[i32]| {
             let Some(ssd_kv) = self.ssd_kv.as_ref() else {
-                break;
+                return;
             };
             let mut filtered: Vec<u32> = Vec::with_capacity(row_slice.len() + 1);
             for &b in row_slice {
@@ -3305,11 +3391,32 @@ impl Decoder {
                 tracing::debug!(
                     "Qwen4Exp ssd_kv_prefetch: wave layer {q} unique predicted+write blocks ({unique_count}) exceed hot_slots ({hot_slots}); skipping layer"
                 );
-                continue;
+                return;
             }
             layer_vecs.push((q, filtered));
+        };
+
+        if let Some(rows_out) = batched_rows {
+            for (q, row) in rows_out {
+                push_filtered(q, &row);
+            }
+        } else {
+            for (q, arr) in pending_layers {
+                let vals = arr.to_int32()?;
+                let row_slice: &[i32] = if arr.ndim()? >= 2 {
+                    let nrows = arr.shape_at(0)?.max(0) as usize;
+                    let ncols = arr.shape_at(1)?.max(0) as usize;
+                    if nrows == 0 || ncols == 0 || vals.len() < nrows * ncols {
+                        continue;
+                    }
+                    let row_idx = step_ahead_row.min(nrows - 1);
+                    &vals[row_idx * ncols..(row_idx + 1) * ncols]
+                } else {
+                    &vals
+                };
+                push_filtered(q, row_slice);
+            }
         }
-        self.ssd_kv_prefetch.pass_prev_ids.clear();
 
         if !layer_vecs.is_empty() {
             let req_slices: Vec<(usize, &[u32])> =
@@ -3318,12 +3425,13 @@ impl Decoder {
                 .ssd_kv
                 .as_mut()
                 .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?
-                .begin_async_prefetch_wave(
+                .begin_async_prefetch_wave_with_sync_hint(
                     base,
                     &req_slices,
                     total_blocks,
                     write_pos_range,
                     min_write_headroom,
+                    already_synced_active_stream,
                 )?;
             self.ssd_kv_prefetch.wave = Some(wave);
         }
@@ -3455,6 +3563,17 @@ impl Decoder {
         pos: usize,
         project_output: bool,
     ) -> Result<MxArray> {
+        if super::cuda_qwen4_fast_enabled() {
+            return self.cuda_ssd_kv_attention_single(
+                x,
+                i,
+                layer,
+                cache,
+                projections,
+                pos,
+                project_output,
+            );
+        }
         let c = self.config.clone();
         let layer_idx = layer as usize;
         let page_size = super::ssd_kv::SSD_KV_PAGE_TOKENS;
@@ -3712,7 +3831,7 @@ impl Decoder {
         (p3, media)
     }
 
-    fn compress_index_tail_block(
+    pub(super) fn compress_index_tail_block(
         &mut self,
         i: usize,
         cache: &mut LayerCache,
@@ -4640,6 +4759,9 @@ impl Decoder {
         projections: &AttentionProjections,
         saved: &mut [LayerCache],
     ) -> Result<MxArray> {
+        if super::cuda_qwen4_fast_enabled() {
+            return self.cuda_ssd_kv_verify_qsa_rows(mixed, tokens, i, cache, projections, saved);
+        }
         let base = self.history.len();
         let rows = tokens.len();
         let c = self.config.clone();
@@ -6096,15 +6218,28 @@ impl Decoder {
                     .as_ref()
                     .map(crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval)
                     .unwrap_or_default();
+                let (ssd_writes, ssd_prefetch) = if let Some(ssd_kv) = self.ssd_kv.as_ref() {
+                    (
+                        ssd_kv.pending_gpu_write_arrays(),
+                        self.pending_ssd_kv_prefetch_arrays(),
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
                 let mut completed = vec![&out];
                 completed.extend(self.pending_state_arrays());
                 completed.extend(pool_writes.iter());
+                completed.extend(ssd_writes.iter());
+                completed.extend(ssd_prefetch.iter());
                 if let Some(taps) = &self.hidden_taps {
                     completed.extend(taps.last_pass_arrays().iter());
                 }
                 MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::logits")?;
                 if let Some(adapter) = self.paged.as_mut() {
                     adapter.mark_pending_pool_writes_submitted();
+                }
+                if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+                    ssd_kv.mark_pending_gpu_writes_submitted();
                 }
             } else {
                 let ssd_writes = self

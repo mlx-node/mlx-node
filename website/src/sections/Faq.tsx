@@ -1,6 +1,6 @@
-import { FaqSection } from '@/components/arc/blocks/faq-section/faq-section';
+import { FaqSection, type FaqItem } from '@/components/arc/blocks/faq-section/faq-section';
 import arc from '@/components/arc/blocks/faq-section/faq-section.module.css';
-import { faq, faqContact, faqTitle } from '@/data/faq';
+import { faqContact } from '@/data/faq';
 import { IslandIds } from '@/ui/IslandIds';
 import { ArrowRight, Plus } from 'lucide-react';
 
@@ -14,16 +14,16 @@ import styles from './Faq.module.css';
  * question and answer from the same data in the built HTML, as native details elements that open without a script,
  * drawn with the block's own classes.
  */
-export default function Faq() {
+export default function Faq({ title, items }: { title: string; items: FaqItem[] }) {
   return (
     <IslandIds name="faq">
       <div data-js-only="">
         <FaqSection
           variant="accordion"
           multiple={false}
-          title={faqTitle}
+          title={title}
           description=""
-          items={faq}
+          items={items}
           contact={faqContact}
         />
       </div>
@@ -32,11 +32,11 @@ export default function Faq() {
           <div className={arc.stack}>
             <div className={arc.intro}>
               <h2 id="faq-plain-title" className={arc.title}>
-                {faqTitle}
+                {title}
               </h2>
             </div>
             <ul className={arc.list}>
-              {faq.map((item, index) => (
+              {items.map((item, index) => (
                 <li key={item.question} className={arc.item}>
                   <details className={styles.details} open={index === 0}>
                     <summary className={`${arc.trigger} ${styles.summary}`}>

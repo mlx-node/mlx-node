@@ -290,7 +290,7 @@ struct PersonalTests {
     ]
     func job(_ more: [String: JSON]) -> PersonalJob? { PersonalJob(.object(known.merging(more) { $1 })) }
     #expect(job([:])?.input.isUnknown == false)
-    let news: [[String: JSON]] = [["reads": "mail"], ["delivery": "sms"], ["target": ["type": "mail"]], ["target": nil]]
+    let news: [[String: JSON]] = [["reads": "calendar"], ["delivery": "sms"], ["target": ["type": "mail"]], ["target": nil]]
     for new in news { #expect(job(new)?.input.isUnknown == true, "\(new)") }
     #expect(job(["kind": "routine", "target": nil])?.input.isUnknown == false)
     #expect(job([:])?.isFromPage == false && job(["fromPage": true])?.isFromPage == true)
@@ -364,6 +364,35 @@ struct PersonalTests {
       ]
       #expect(try #require(JobInput(json)).json == json)
     }
+  }
+
+  @Test func aJobCanReadOneAccount() throws {
+    for reads in ["mail", "messages", "github"] {
+      let json: JSON = [
+        "kind": "routine", "title": "T", "task": "Do", "tellWhen": "", "stopWhen": "", "reads": .string(reads),
+        "delivery": "message", "plan": ["type": "every", "minutes": 90], "target": nil, "atNight": false,
+      ]
+      let input = try #require(JobInput(json))
+      #expect(!input.isUnknown && input.json == json)
+    }
+  }
+
+  @Test func aMailAccountHasASwitchForPersonal() throws {
+    let state = GmailState(["accounts": [["email": "a@example.com", "useInPersonal": true], ["email": "b@example.com"]]])
+    #expect(state.accounts.map { $0.isOn(.personal) } == [true, false])
+    #expect(state.accounts.map { $0.isOn(.chat) } == [false, false])
+  }
+
+  @Test func anErrorOfAnAccountIsAFailedCall() {
+    func call(_ name: String, _ output: String) -> ToolCall {
+      ToolCall(["name": .string(name), "status": "completed", "output": .string(output)])
+    }
+    #expect(call("mlx_github__github_inbox", "GITHUB_ERROR off\nGitHub is off.").isFailed)
+    #expect(!call("mlx_github__github_inbox", "GITHUB_INBOX reviews=0").isFailed)
+    #expect(!call("read_file", "GITHUB_ERROR off").isFailed)
+    #expect(call("mlx_gmail__gmail_search", "GMAIL_ERROR access-ended\nSign in again.").isFailed)
+    #expect(call("mlx_imessage__list_chats", "IMESSAGE_ERROR unavailable\nNot here.").isFailed)
+    #expect(!call("mlx_gmail__gmail_read", "IMESSAGE_ERROR unavailable").isFailed)
   }
 
   // MARK: Later

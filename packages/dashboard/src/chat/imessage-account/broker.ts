@@ -28,6 +28,7 @@ import {
   type IMessageBrokerRequest,
 } from '../imessage/broker-wire.js';
 import { formatErrorText } from '../imessage/result-text.js';
+import type { KeyUse } from '../key-use.js';
 import type { ChatMode } from '../types.js';
 
 /** `sun_path` holds 104 bytes on macOS (108 on Linux) with its trailing NUL: a path stays at or under this. */
@@ -196,10 +197,12 @@ function keyHash(key: string): string {
 /** Per-session host state for `mlx_imessage`: its mode and whether it has read private iMessage content. */
 export class IMessageBrokerSession {
   readonly mode: ChatMode;
+  readonly use: KeyUse;
   private readPrivate = false;
 
-  constructor(mode: ChatMode) {
+  constructor(mode: ChatMode, use: KeyUse) {
     this.mode = mode;
+    this.use = use;
   }
 
   /** Whether this session has read private iMessage data since it started or was last cleared. */
@@ -226,7 +229,7 @@ export interface IMessageBrokerOptions {
    * Called right after a session's private read succeeds, before the socket reply reaches `mlx_imessage`.
    * Returning `false` (or throwing) clears `privateRead` and refuses to deliver the private text (fail closed).
    */
-  onPrivateRead?: (key: string) => boolean | void;
+  onPrivateRead?: (key: string, mode: ChatMode) => boolean | void;
 }
 
 export class IMessageBroker {
@@ -258,10 +261,10 @@ export class IMessageBroker {
   }
 
   /** A new key for a session of `mode`, or null while the endpoint is not up. */
-  issue(mode: ChatMode): string | null {
+  issue(mode: ChatMode, use: KeyUse = 'session'): string | null {
     if (this.closed || this.path === null) return null;
     const key = randomBytes(32).toString('hex');
-    this.keys.set(keyHash(key), { key, session: new IMessageBrokerSession(mode) });
+    this.keys.set(keyHash(key), { key, session: new IMessageBrokerSession(mode, use) });
     return key;
   }
 
@@ -420,7 +423,7 @@ export class IMessageBroker {
       } else if (!wasRead && entry.session.hasReadPrivate) {
         let allowed = true;
         try {
-          allowed = this.opts.onPrivateRead?.(entry.key) !== false;
+          allowed = this.opts.onPrivateRead?.(entry.key, entry.session.mode) !== false;
         } catch {
           allowed = false;
         }

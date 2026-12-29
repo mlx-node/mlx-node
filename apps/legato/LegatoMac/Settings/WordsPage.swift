@@ -23,8 +23,15 @@ struct WordsPage: View {
         }
         RowLine()
         SettingRow(title: "English") {
-          ChoiceMenu(title: "English", value: app.settings.english.name, picked: $app.settings.english) {
-            ForEach(EnglishVariant.allCases, id: \.self) { Text($0.name) }
+          SelectField(title: "English", value: app.settings.english.name) {
+            [
+              MenuGroup(
+                EnglishVariant.allCases.map { kind in
+                  MenuRow(id: kind, title: kind.name, isPicked: kind == app.settings.english) {
+                    app.settings.english = kind
+                  }
+                })
+            ]
           }
         }
       }
@@ -82,7 +89,7 @@ private struct WordChip: View {
     HStack(spacing: 2) {
       Text(word).padding(.leading, 10).padding(.vertical, 5)
       Button(action: remove) {
-        Image(systemName: "xmark").font(.ui(.caption2, .medium)).foregroundStyle(Theme.tertiary)
+        LegatoIcon("xmark", size: 13).foregroundStyle(Theme.tertiary)
           .frame(minWidth: 26, minHeight: Theme.reach).contentShape(.rect)
       }
       .buttonStyle(.row)
@@ -104,8 +111,7 @@ private struct ReplaceSection: View {
     RowGroup("Write it this way") {
       HStack(spacing: 10) {
         input("You write", label: "What you write", text: $from, field: .from)
-        Image(systemName: "arrow.forward").font(.ui(.footnote)).foregroundStyle(Theme.tertiary).accessibilityHidden(
-          true)
+        LegatoIcon("arrow.forward", size: 14).foregroundStyle(Theme.tertiary)
         input("It becomes", label: "What it becomes", text: $to, field: .to)
         Button("Add", action: add).buttonStyle(.portato(.plain, wide: false, scales: true))
           .disabled(WordList.adding(from, to, to: rows) == nil)
@@ -146,15 +152,14 @@ private struct ReplaceRow: View {
     HStack(spacing: 10) {
       HStack(alignment: .firstTextBaseline, spacing: 8) {
         Text(row.from).foregroundStyle(Theme.secondary)
-        Image(systemName: "arrow.forward").font(.ui(.caption)).foregroundStyle(Theme.tertiary)
-          .accessibilityLabel("becomes")
-        Text(row.to)
+        LegatoIcon("arrow.forward", size: 13).foregroundStyle(Theme.tertiary)
+        Text(row.to).accessibilityLabel("becomes \(row.to)")
       }
       .fixedSize(horizontal: false, vertical: true)
       .frame(maxWidth: .infinity, alignment: .leading)
       .accessibilityElement(children: .combine)
       IconButton("Remove \(row.from)", icon: "xmark", action: remove)
-        .font(.ui(.caption, .medium)).foregroundStyle(Theme.tertiary)
+        .environment(\.markSize, 14).foregroundStyle(Theme.tertiary)
     }
     .padding(.leading, 14)
     .padding(.trailing, 6)
@@ -180,7 +185,7 @@ private struct RulesSection: View {
               rules = old.isEmpty ? example : "\(old)\n\(example)"
             } label: {
               HStack(spacing: 6) {
-                Image(systemName: "plus").font(.ui(.caption, .medium)).foregroundStyle(Theme.tertiary)
+                LegatoIcon("plus", size: 13).foregroundStyle(Theme.tertiary)
                 Text(example).multilineTextAlignment(.leading)
               }
               .font(.ui(.footnote))
@@ -189,7 +194,7 @@ private struct RulesSection: View {
               .hoverGround(radius: Theme.wellRadius)
               .card(radius: Theme.wellRadius)
             }
-            .buttonStyle(.plain)
+            .plainButton()
             .accessibilityHint("Adds the rule")
           }
         }

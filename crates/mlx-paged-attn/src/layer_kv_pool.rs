@@ -6609,6 +6609,458 @@ impl LayerKVPool {
     ) -> Result<(), String> {
         Err("read_page_layer_split_4tok requires macOS Metal unified memory".to_string())
     }
+
+    /// Format-aware extraction of one 32-token page at `(layer_idx, block_id)`
+    /// split into 8 contiguous 4-token packed KV records (`out_kv`, length
+    /// `8 * format.record_bytes()`) and its 8-row index page (`out_index`,
+    /// length `format.index_page_bytes()`).
+    ///
+    /// Works on both macOS Metal (`Int8` + `BF16` index) and CUDA (`Nvfp4` +
+    /// `Fp8E4M3` index, `Bf16` + `BF16` index).
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`Self::read_page_layer_split_4tok`]: all prior
+    /// GPU writes to `block_id` must have completed and no concurrent GPU
+    /// kernel or host writer may mutate `block_id` while this call runs.
+    pub unsafe fn read_page_layer_split_4tok_slice(
+        &self,
+        layer_idx: usize,
+        block_id: u32,
+        format: crate::ssd_kv_planes::SsdKvFormat,
+        out_kv: &mut [u8],
+        out_index: &mut [u8],
+    ) -> Result<(), String> {
+        // SAFETY: Preconditions forwarded directly to `read_pages_layer_split_4tok_batch`.
+        unsafe {
+            self.read_pages_layer_split_4tok_batch(
+                layer_idx,
+                &[block_id],
+                format,
+                out_kv,
+                out_index,
+            )
+        }
+    }
+
+    /// Batched format-aware extraction of `block_ids.len()` 32-token pages at
+    /// `layer_idx`, splitting each page into 8 contiguous 4-token packed KV
+    /// records (`out_kv`, length `block_ids.len() * 8 * format.record_bytes()`)
+    /// and copying each page's 8-row index plane (`out_index`, length
+    /// `block_ids.len() * format.index_page_bytes()`).
+    ///
+    /// On CUDA, all requested blocks' K, V, optional scale, and index planes
+    /// are transferred from VRAM in a single `mlx_cuda_kv_copy_d2h_batch` call
+    /// before de-interleaving `[Hkv=2, 32, row_bytes]` into 8 packed 4-token
+    /// `[Hkv=2, 4, row_bytes]` records on the host.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`Self::read_page_layer_split_4tok`] for every
+    /// block in `block_ids`.
+    pub unsafe fn read_pages_layer_split_4tok_batch(
+        &self,
+        layer_idx: usize,
+        block_ids: &[u32],
+        format: crate::ssd_kv_planes::SsdKvFormat,
+        out_kv: &mut [u8],
+        out_index: &mut [u8],
+    ) -> Result<(), String> {
+        use crate::ssd_kv_planes::{
+            SSD_KV_HEAD_DIM, SSD_KV_INDEX_DIM, SSD_KV_INDEX_ROWS_PER_PAGE, SSD_KV_NUM_HEADS,
+            SSD_KV_PAGE_TOKENS,
+        };
+
+        const CTX: &str = "LayerKVPool::read_pages_layer_split_4tok_batch";
+        const PAGE_TOKENS: u32 = 32;
+        const SUB_BLOCKS: usize = (PAGE_TOKENS as usize) / SSD_KV_PAGE_TOKENS;
+
+        if self.cache_dtype != format.metal_dtype() {
+            return Err(format!(
+                "{CTX}: format {format:?} requires cache_dtype {:?}, got {:?}",
+                format.metal_dtype(),
+                self.cache_dtype
+            ));
+        }
+        if self.index_dtype != format.index_metal_dtype() {
+            return Err(format!(
+                "{CTX}: format {format:?} requires index_dtype {:?}, got {:?}",
+                format.index_metal_dtype(),
+                self.index_dtype
+            ));
+        }
+        if self.config.block_size != PAGE_TOKENS
+            || self.config.num_kv_heads != SSD_KV_NUM_HEADS as u32
+            || self.config.head_size != SSD_KV_HEAD_DIM as u32
+        {
+            return Err(format!(
+                "{CTX}: requires (block_size=32, num_kv_heads=2, head_size=256), got ({}, {}, {})",
+                self.config.block_size, self.config.num_kv_heads, self.config.head_size
+            ));
+        }
+        if !self.layout.values_token_major
+            || self.layout.index_rows != SSD_KV_INDEX_ROWS_PER_PAGE as u32
+            || self.layout.index_dimension != SSD_KV_INDEX_DIM as u32
+        {
+            return Err(format!(
+                "{CTX}: requires token-major values with 8x128 index plane, got {:?}",
+                self.layout
+            ));
+        }
+
+        let rec_bytes = format.record_bytes();
+        let idx_bytes = format.index_page_bytes();
+        let expected_kv_len = block_ids
+            .len()
+            .checked_mul(SUB_BLOCKS)
+            .and_then(|v| v.checked_mul(rec_bytes))
+            .ok_or_else(|| format!("{CTX}: out_kv length overflows usize"))?;
+        if out_kv.len() != expected_kv_len {
+            return Err(format!(
+                "{CTX}: out_kv length {} != expected {} ({} blocks x {SUB_BLOCKS} x {rec_bytes})",
+                out_kv.len(),
+                expected_kv_len,
+                block_ids.len()
+            ));
+        }
+        let expected_idx_len = block_ids
+            .len()
+            .checked_mul(idx_bytes)
+            .ok_or_else(|| format!("{CTX}: out_index length overflows usize"))?;
+        if out_index.len() != expected_idx_len {
+            return Err(format!(
+                "{CTX}: out_index length {} != expected {} ({} blocks x {idx_bytes})",
+                out_index.len(),
+                expected_idx_len,
+                block_ids.len()
+            ));
+        }
+
+        let bytes = self.plane_bytes()?;
+        let page_kv_bytes = usize::try_from(bytes.key)
+            .map_err(|_| format!("{CTX}: key plane block size overflows usize"))?;
+        let page_scale_bytes = usize::try_from(bytes.scale)
+            .map_err(|_| format!("{CTX}: scale plane block size overflows usize"))?;
+        let kv_row_bytes = format.kv_row_bytes();
+        let scale_row_bytes = format.scale_row_bytes();
+        let head_kv_chunk = SSD_KV_PAGE_TOKENS * kv_row_bytes;
+        let head_scale_chunk = SSD_KV_PAGE_TOKENS * scale_row_bytes;
+        let v_off = format.v_record_offset();
+        let ks_off = format.k_scale_record_offset();
+        let vs_off = format.v_scale_record_offset();
+
+        if page_kv_bytes != SSD_KV_NUM_HEADS * (PAGE_TOKENS as usize) * kv_row_bytes
+            || usize::try_from(bytes.value) != Ok(page_kv_bytes)
+            || page_scale_bytes != SSD_KV_NUM_HEADS * (PAGE_TOKENS as usize) * scale_row_bytes
+            || usize::try_from(bytes.index) != Ok(idx_bytes)
+        {
+            return Err(format!(
+                "{CTX}: internal PlaneBytes mismatch for format {format:?}: {bytes:?}"
+            ));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let inner = self.inner_read();
+            let layer = inner.layers.get(layer_idx).ok_or_else(|| {
+                format!(
+                    "{CTX}: layer_idx {layer_idx} out of range (num_layers = {})",
+                    inner.layers.len()
+                )
+            })?;
+            if !layer.all_shared() {
+                return Err(format!(
+                    "{CTX}: layer {layer_idx} buffers are not StorageModeShared"
+                ));
+            }
+            if format.has_scales() != layer.scales.is_some() {
+                return Err(format!(
+                    "{CTX}: layer {layer_idx} scale plane presence ({}) does not match format {:?}",
+                    layer.scales.is_some(),
+                    format
+                ));
+            }
+            let index = layer
+                .index
+                .as_ref()
+                .ok_or_else(|| format!("{CTX}: layer {layer_idx} has no index plane"))?;
+
+            for &block_id in block_ids {
+                if block_id >= inner.num_blocks {
+                    return Err(format!(
+                        "{CTX}: block_id {block_id} >= num_blocks {}",
+                        inner.num_blocks
+                    ));
+                }
+                Self::check_slot_fits_layer(CTX, layer_idx, layer, block_id, &bytes)?;
+            }
+            if block_ids.is_empty() {
+                return Ok(());
+            }
+
+            let key_ptr = layer.key.contents() as *const u8;
+            let val_ptr = layer.value.contents() as *const u8;
+            let idx_ptr = index.contents() as *const u8;
+            if key_ptr.is_null() || val_ptr.is_null() || idx_ptr.is_null() {
+                return Err(format!(
+                    "{CTX}: layer {layer_idx} has a Metal buffer with null contents pointer"
+                ));
+            }
+            let scale_ptrs = match layer.scales.as_ref() {
+                Some((ks, vs)) => {
+                    let kp = ks.contents() as *const u8;
+                    let vp = vs.contents() as *const u8;
+                    if kp.is_null() || vp.is_null() {
+                        return Err(format!(
+                            "{CTX}: layer {layer_idx} has a scale buffer with null contents pointer"
+                        ));
+                    }
+                    Some((kp, vp))
+                }
+                None => None,
+            };
+
+            let _staging_guard = self
+                .restore_staging
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+
+            for (page_i, &block_id) in block_ids.iter().enumerate() {
+                let page = usize::try_from(block_id)
+                    .map_err(|_| format!("{CTX}: block_id {block_id} overflows usize"))?;
+                let kv_page_off = page
+                    .checked_mul(page_kv_bytes)
+                    .ok_or_else(|| format!("{CTX}: KV page offset overflows usize"))?;
+                let scale_page_off = page
+                    .checked_mul(page_scale_bytes)
+                    .ok_or_else(|| format!("{CTX}: scale page offset overflows usize"))?;
+                let idx_page_off = page
+                    .checked_mul(idx_bytes)
+                    .ok_or_else(|| format!("{CTX}: index page offset overflows usize"))?;
+
+                // SAFETY: `inner_read()` pins `layer`, `_staging_guard`
+                // serializes host copies, every Metal buffer is
+                // `StorageModeShared` with non-null `contents()`, and
+                // `check_slot_fits_layer` validated `block_id` fits every plane.
+                unsafe {
+                    let k_page = key_ptr.add(kv_page_off);
+                    let v_page = val_ptr.add(kv_page_off);
+                    for sub in 0..SUB_BLOCKS {
+                        let rec_base = (page_i * SUB_BLOCKS + sub) * rec_bytes;
+                        let dst_ptr = out_kv.as_mut_ptr().add(rec_base);
+                        for h in 0..SSD_KV_NUM_HEADS {
+                            let tok_base = h * (PAGE_TOKENS as usize) + sub * SSD_KV_PAGE_TOKENS;
+                            let kv_src_off = tok_base * kv_row_bytes;
+                            std::ptr::copy_nonoverlapping(
+                                k_page.add(kv_src_off),
+                                dst_ptr.add(h * head_kv_chunk),
+                                head_kv_chunk,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                v_page.add(kv_src_off),
+                                dst_ptr.add(v_off + h * head_kv_chunk),
+                                head_kv_chunk,
+                            );
+                            if let Some((ks_ptr, vs_ptr)) = scale_ptrs {
+                                let sc_src_off = tok_base * scale_row_bytes;
+                                std::ptr::copy_nonoverlapping(
+                                    ks_ptr.add(scale_page_off + sc_src_off),
+                                    dst_ptr.add(ks_off + h * head_scale_chunk),
+                                    head_scale_chunk,
+                                );
+                                std::ptr::copy_nonoverlapping(
+                                    vs_ptr.add(scale_page_off + sc_src_off),
+                                    dst_ptr.add(vs_off + h * head_scale_chunk),
+                                    head_scale_chunk,
+                                );
+                            }
+                        }
+                    }
+                    std::ptr::copy_nonoverlapping(
+                        idx_ptr.add(idx_page_off),
+                        out_index.as_mut_ptr().add(page_i * idx_bytes),
+                        idx_bytes,
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let per_page_host_kv = page_kv_bytes
+                .checked_mul(2)
+                .and_then(|v| v.checked_add(page_scale_bytes.checked_mul(2)?))
+                .ok_or_else(|| format!("{CTX}: per-page staging size overflows usize"))?;
+            let total_host_kv = per_page_host_kv
+                .checked_mul(block_ids.len())
+                .ok_or_else(|| format!("{CTX}: total staging size overflows usize"))?;
+
+            let mut host_kv_buf: Vec<u8> = Vec::new();
+            {
+                let inner = self.inner_read();
+                let layer = inner.layers.get(layer_idx).ok_or_else(|| {
+                    format!(
+                        "{CTX}: layer_idx {layer_idx} out of range (num_layers = {})",
+                        inner.layers.len()
+                    )
+                })?;
+                if format.has_scales() != layer.scales.is_some() {
+                    return Err(format!(
+                        "{CTX}: layer {layer_idx} scale plane presence ({}) does not match format {:?}",
+                        layer.scales.is_some(),
+                        format
+                    ));
+                }
+                let index = layer
+                    .index
+                    .as_ref()
+                    .ok_or_else(|| format!("{CTX}: layer {layer_idx} has no index plane"))?;
+
+                for &block_id in block_ids {
+                    if block_id >= inner.num_blocks {
+                        return Err(format!(
+                            "{CTX}: block_id {block_id} >= num_blocks {}",
+                            inner.num_blocks
+                        ));
+                    }
+                    Self::check_slot_fits_cuda_layer(CTX, layer_idx, layer, block_id, &bytes)?;
+                }
+                if block_ids.is_empty() {
+                    return Ok(());
+                }
+
+                host_kv_buf.resize(total_host_kv, 0u8);
+
+                let ops_per_block = if layer.scales.is_some() {
+                    5usize
+                } else {
+                    3usize
+                };
+                let cap = block_ids.len().saturating_mul(ops_per_block);
+                let mut srcs: Vec<*const mlx_sys::mlx_array> = Vec::with_capacity(cap);
+                let mut src_offsets: Vec<usize> = Vec::with_capacity(cap);
+                let mut host_dsts: Vec<*mut std::ffi::c_void> = Vec::with_capacity(cap);
+                let mut nbytes: Vec<usize> = Vec::with_capacity(cap);
+
+                let kv_base = host_kv_buf.as_mut_ptr();
+                let idx_base = out_index.as_mut_ptr();
+                let k_off_in_page = 0usize;
+                let v_off_in_page = page_kv_bytes;
+                let ks_off_in_page = 2 * page_kv_bytes;
+                let vs_off_in_page = 2 * page_kv_bytes + page_scale_bytes;
+
+                for (page_i, &block_id) in block_ids.iter().enumerate() {
+                    let page = usize::try_from(block_id)
+                        .map_err(|_| format!("{CTX}: block_id {block_id} overflows usize"))?;
+                    let kv_src_off = page
+                        .checked_mul(page_kv_bytes)
+                        .ok_or_else(|| format!("{CTX}: KV offset overflows usize"))?;
+                    let idx_src_off = page
+                        .checked_mul(idx_bytes)
+                        .ok_or_else(|| format!("{CTX}: index offset overflows usize"))?;
+                    // SAFETY: `page_i * per_page_host_kv + per_page_host_kv <= host_kv_buf.len()`.
+                    let page_dst = unsafe { kv_base.add(page_i * per_page_host_kv) };
+
+                    srcs.push(layer.key.as_ptr() as *const mlx_sys::mlx_array);
+                    src_offsets.push(kv_src_off);
+                    // SAFETY: `k_off_in_page + page_kv_bytes <= per_page_host_kv`.
+                    host_dsts.push(unsafe { page_dst.add(k_off_in_page) } as *mut std::ffi::c_void);
+                    nbytes.push(page_kv_bytes);
+
+                    srcs.push(layer.value.as_ptr() as *const mlx_sys::mlx_array);
+                    src_offsets.push(kv_src_off);
+                    // SAFETY: `v_off_in_page + page_kv_bytes <= per_page_host_kv`.
+                    host_dsts.push(unsafe { page_dst.add(v_off_in_page) } as *mut std::ffi::c_void);
+                    nbytes.push(page_kv_bytes);
+
+                    if let Some((ref ks, ref vs)) = layer.scales {
+                        let scale_src_off = page
+                            .checked_mul(page_scale_bytes)
+                            .ok_or_else(|| format!("{CTX}: scale offset overflows usize"))?;
+                        srcs.push(ks.as_ptr() as *const mlx_sys::mlx_array);
+                        src_offsets.push(scale_src_off);
+                        // SAFETY: `ks_off_in_page + page_scale_bytes <= per_page_host_kv`.
+                        host_dsts
+                            .push(unsafe { page_dst.add(ks_off_in_page) } as *mut std::ffi::c_void);
+                        nbytes.push(page_scale_bytes);
+
+                        srcs.push(vs.as_ptr() as *const mlx_sys::mlx_array);
+                        src_offsets.push(scale_src_off);
+                        // SAFETY: `vs_off_in_page + page_scale_bytes <= per_page_host_kv`.
+                        host_dsts
+                            .push(unsafe { page_dst.add(vs_off_in_page) } as *mut std::ffi::c_void);
+                        nbytes.push(page_scale_bytes);
+                    }
+
+                    srcs.push(index.as_ptr() as *const mlx_sys::mlx_array);
+                    src_offsets.push(idx_src_off);
+                    // SAFETY: `page_i * idx_bytes + idx_bytes <= out_index.len()`.
+                    host_dsts
+                        .push(unsafe { idx_base.add(page_i * idx_bytes) } as *mut std::ffi::c_void);
+                    nbytes.push(idx_bytes);
+                }
+
+                let ok = {
+                    let _io_guard = self.io_lock.lock().unwrap_or_else(|p| p.into_inner());
+                    // SAFETY: `inner` read lock keeps every CUDA plane alive,
+                    // `host_kv_buf` and `out_index` are exclusively owned with
+                    // disjoint destination slices, and `check_slot_fits_cuda_layer`
+                    // bounds-checked every `(block_id, plane)` range.
+                    unsafe {
+                        mlx_sys::mlx_cuda_kv_copy_d2h_batch(
+                            srcs.as_ptr(),
+                            src_offsets.as_ptr(),
+                            host_dsts.as_ptr(),
+                            nbytes.as_ptr(),
+                            srcs.len(),
+                        )
+                    }
+                };
+                if !ok {
+                    return Err(format!("{CTX}: mlx_cuda_kv_copy_d2h_batch failed"));
+                }
+            }
+
+            // De-interleave each 32-token page `[Hkv=2, 32, row_bytes]` into 8
+            // contiguous 4-token packed records `[sub][H0_4tok | H1_4tok]`.
+            let has_scales = format.has_scales();
+            for page_i in 0..block_ids.len() {
+                let page_slice =
+                    &host_kv_buf[page_i * per_page_host_kv..(page_i + 1) * per_page_host_kv];
+                let k_page = &page_slice[..page_kv_bytes];
+                let v_page = &page_slice[page_kv_bytes..2 * page_kv_bytes];
+                let ks_page = &page_slice[2 * page_kv_bytes..2 * page_kv_bytes + page_scale_bytes];
+                let vs_page = &page_slice[2 * page_kv_bytes + page_scale_bytes
+                    ..2 * page_kv_bytes + 2 * page_scale_bytes];
+
+                for sub in 0..SUB_BLOCKS {
+                    let rec_base = (page_i * SUB_BLOCKS + sub) * rec_bytes;
+                    let rec = &mut out_kv[rec_base..rec_base + rec_bytes];
+                    for h in 0..SSD_KV_NUM_HEADS {
+                        let tok_base = h * (PAGE_TOKENS as usize) + sub * SSD_KV_PAGE_TOKENS;
+                        let kv_src_off = tok_base * kv_row_bytes;
+                        rec[h * head_kv_chunk..(h + 1) * head_kv_chunk]
+                            .copy_from_slice(&k_page[kv_src_off..kv_src_off + head_kv_chunk]);
+                        rec[v_off + h * head_kv_chunk..v_off + (h + 1) * head_kv_chunk]
+                            .copy_from_slice(&v_page[kv_src_off..kv_src_off + head_kv_chunk]);
+                        if has_scales {
+                            let sc_src_off = tok_base * scale_row_bytes;
+                            rec[ks_off + h * head_scale_chunk..ks_off + (h + 1) * head_scale_chunk]
+                                .copy_from_slice(
+                                    &ks_page[sc_src_off..sc_src_off + head_scale_chunk],
+                                );
+                            rec[vs_off + h * head_scale_chunk..vs_off + (h + 1) * head_scale_chunk]
+                                .copy_from_slice(
+                                    &vs_page[sc_src_off..sc_src_off + head_scale_chunk],
+                                );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

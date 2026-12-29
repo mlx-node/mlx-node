@@ -69,10 +69,21 @@ nonisolated enum Theme {
   static let waiting = borderStrong
 
   #if os(macOS)
-    static let cardRadius: CGFloat = 12
-    static let panelRadius: CGFloat = 10
-    static let controlRadius: CGFloat = 8
-    static let wellRadius: CGFloat = 8
+    /// The desktop's `--surface-raised`: the ground of a window that floats over other apps, and its lines. The dark
+    /// ``border`` and ``borderSubtle`` belong to ``surface`` and cannot be seen here.
+    static let raised = dynamic(0xFFFFFF, 0x1F1F1F)
+    static let raisedBorder = dynamic(0xE9E9E9, 0x2F2F2F)
+    static let raisedLine = dynamic(0xF3F3F3, 0x292929)
+    static let raisedWell = dynamic(0xF8F8F8, 0x262626)
+    /// Under the pointer, and under a button that is down.
+    static let hover = Color(nsColor: paint(0x0B0B0B, 0xF2F2F2, alpha: (0.055, 0.075)))
+    static let pressed = Color(nsColor: paint(0x0B0B0B, 0xF2F2F2, alpha: (0.1, 0.13)))
+    static let focus = accentStrong.opacity(0.72)
+
+    static let cardRadius: CGFloat = 20
+    static let panelRadius: CGFloat = 14
+    static let controlRadius: CGFloat = 10
+    static let wellRadius: CGFloat = 10
     /// The least height of a thing to click.
     static let reach: CGFloat = 28
     /// The height of a capital letter of the body text.
@@ -93,14 +104,16 @@ nonisolated enum Theme {
     static func dynamic(_ light: UInt32, _ dark: UInt32) -> Color { Color(nsColor: paint(light, dark)) }
 
     /// For the layers and the windows of AppKit.
-    static func paint(_ light: UInt32, _ dark: UInt32) -> NSColor {
-      NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? color(dark) : color(light) }
+    static func paint(_ light: UInt32, _ dark: UInt32, alpha: (light: CGFloat, dark: CGFloat) = (1, 1)) -> NSColor {
+      NSColor(name: nil) {
+        $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? color(dark, alpha.dark) : color(light, alpha.light)
+      }
     }
 
-    private static func color(_ rgb: UInt32) -> NSColor {
+    private static func color(_ rgb: UInt32, _ alpha: CGFloat) -> NSColor {
       NSColor(
         srgbRed: CGFloat((rgb >> 16) & 0xFF) / 255, green: CGFloat((rgb >> 8) & 0xFF) / 255,
-        blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
+        blue: CGFloat(rgb & 0xFF) / 255, alpha: alpha)
     }
   #else
     // UIKit reads a dynamic color on any thread, so nothing here may be on the main actor.

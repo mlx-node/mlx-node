@@ -3,10 +3,10 @@
 import { callAgain, type PersonalArgs, type PersonalToolName } from '../chat/personal/args.js';
 import { headLine, refusalText, type PersonalHead } from '../chat/personal/result-text.js';
 import type { DayClock } from './day-words.js';
-import type { PersonalStore, RunDataSource } from './ports.js';
+import type { MessageRow, PersonalStore, RunDataSource, SaidRow } from './ports.js';
 import type { PersonalSkill } from './skills.js';
 import { fitLines } from './tool-text.js';
-import type { JobInput, JobPreview, JobReads, PersonalRun, PersonalSettings } from './types.js';
+import type { AccountSource, JobInput, JobPreview, JobReads, PersonalRun, PersonalSettings } from './types.js';
 
 /** What the user has typed and what the agent has seen in a session of the thread. */
 export interface ToolTurn {
@@ -19,6 +19,21 @@ export interface ToolTurn {
    * wish of that text, so a tool that changes something looks for the wish in the user's own words.
    */
   hasRead?: boolean;
+  /**
+   * The session has text of the user's accounts: what the agent writes can be from there, so words that the user did not
+   * type go into a run that reads the web only after a card.
+   */
+  isSealed?: boolean;
+}
+
+/** Records whose words an answer of a tool holds. */
+export interface Shown {
+  /** Ids of jobs: their titles, tasks and problems. */
+  jobs?: ReadonlyArray<string | null>;
+  /** Ids of runs. */
+  runs?: readonly string[];
+  messages?: readonly MessageRow[];
+  said?: readonly SaidRow[];
 }
 
 /** What the tools need from the rest of Personal. */
@@ -33,10 +48,19 @@ export interface ToolDeps {
   webOn(): boolean;
   /** The model is on another computer, and no words of a note go there. */
   notesStay?(): boolean;
+  /**
+   * Before an answer with these goes out. A refusal: some of it is text of the user's accounts, and it may not reach
+   * the model here, or the app could not note that this chat or this run has it now.
+   */
+  shows?(to: Pick<ToolContext, 'sessionId' | 'runId'>, what: Shown): string | null;
+  /** The title of this job can hold text of the user's accounts. */
+  isSealedJob?(jobId: string): boolean;
   /** Null for a session that is not the live one of the thread. */
   turn(sessionId: string): ToolTurn | null;
   /** What a run may read, as it was when the run started; null when it does not run now. */
   reads(runId: string): JobReads | null;
+  /** Why no run can read this account, as a sentence for the user; null when it can. */
+  sourceProblem?(source: AccountSource): string | null;
   /** What `job_data` answers. */
   runs: RunDataSource;
   /** The plan and the target checked as for the form, for a target that the agent wrote: it sends nothing. */
@@ -60,11 +84,14 @@ export interface ToolContext {
   store: PersonalStore;
   settings: PersonalSettings;
   sessionId: string;
+  /** Null in the thread. */
+  runId: string | null;
   clock: DayClock;
   typed: readonly string[];
   addresses: readonly string[];
   /** As in `ToolTurn`. */
   hasRead: boolean;
+  isSealed: boolean;
   signal: AbortSignal;
 }
 
@@ -86,6 +113,11 @@ export function numberArg(args: PersonalArgs, name: string): number | undefined 
 /** A result: its first line for the page, then short lines for the model. An empty line is kept, a null one is not. */
 export function answer(head: Exclude<PersonalHead, { kind: 'error' }>, ...lines: ReadonlyArray<string | null>): string {
   return fitLines([headLine(head), ...lines.filter((line) => line !== null)]);
+}
+
+/** The refusal, when the answer may not hold the words of these; null when it may. */
+export function mayNotShow(ctx: ToolContext, what: Shown): string | null {
+  return ctx.deps.shows?.(ctx, what) ?? null;
 }
 
 export function refuse(code: string, sentence: string): string {

@@ -50,8 +50,15 @@ import type { ConversationFacts, NoticeTracker, RunFacts, WatchOrigin, WorkEnd }
 import { PERSONAL_SUBJECT } from '../notices/types.js';
 import { requestWords } from '../notices/words.js';
 import type { LoginsSource } from '../onepassword/agent-logins.js';
-import type { PersonalAgentSource, RunHost, ThreadEvents, ThreadHost, ThreadPrompt } from '../personal/ports.js';
-import type { PersonalState } from '../personal/types.js';
+import type {
+  AccountsOn,
+  PersonalAgentSource,
+  RunHost,
+  ThreadEvents,
+  ThreadHost,
+  ThreadPrompt,
+} from '../personal/ports.js';
+import type { AccountSource, PersonalState } from '../personal/types.js';
 import type { ChatScope } from '../rpc/protocol.js';
 import type { SessionInfoFacts } from './acp/messages.js';
 import {
@@ -156,6 +163,7 @@ import {
 import { Conversation, type ConversationSink, type HostView } from './conversation.js';
 import { PermissionDraft } from './draft-mode.js';
 import { withFileMarks } from './file-marks.js';
+import type { GithubSource } from './github-account/source.js';
 import type { GmailService } from './gmail-account/service.js';
 import type { GmailState } from './gmail-account/types.js';
 import { parseGmailResultText } from './gmail/result-text.js';
@@ -199,6 +207,7 @@ import {
   type WorkSettingsPatch,
 } from './route-input.js';
 import { defaultSkillsDir, readChatHelp, readChatSkill } from './skills/manifest.js';
+import type { SourceGap } from './source-gap.js';
 import { stepLevel } from './thinking-levels.js';
 import { agentTitle, promptTitle, resolveTitle } from './titles.js';
 import { typedOf } from './typed-words.js';
@@ -554,6 +563,10 @@ export interface ChatServiceOptions {
   imessage?: IMessageService;
   /** How the agent starts `mlx_imessage`. Default: the web server's command and the iMessage server entry next to this file. */
   imessageServer?: { command: string; script: string };
+  /** GitHub; without it no session of Personal gets `mlx_github`. */
+  github?: GithubSource;
+  /** How the agent starts `mlx_github`. Default: the web server's command and the GitHub server entry next to this file. */
+  githubServer?: { command: string; script: string };
   /** The desktop app's agent tabs; without it no session gets `mlx_browser`. */
   browser?: BrowserService;
   /** How the agent starts `mlx_browser`. Default: the web server's command and the browser server entry next to this file. */
@@ -684,6 +697,13 @@ export function imessageServerScript(): string {
   return fileURLToPath(new URL('./imessage/server-ts-bootstrap.ts', import.meta.url));
 }
 
+/** The GitHub server entry: the built `server.js` when it exists, else the source bootstrap. */
+export function githubServerScript(): string {
+  const built = new URL('./github/server.js', import.meta.url);
+  if (existsSync(fileURLToPath(built))) return fileURLToPath(built);
+  return fileURLToPath(new URL('./github/server-ts-bootstrap.ts', import.meta.url));
+}
+
 /** The browser server entry: the built `server.js` when it exists, else the source bootstrap. */
 export function browserServerScript(): string {
   const built = new URL('./browser/server.js', import.meta.url);
@@ -738,6 +758,7 @@ const IMESSAGE_UNAVAILABLE: IMessageState = {
   },
   useInChat: false,
   useInWork: false,
+  useInPersonal: false,
   askBeforeWeb: true,
   sync: {
     chatCount: 0,
@@ -1172,16 +1193,13 @@ export class ChatService {
         }),
     });
     options.gmail?.attach({
-      servedChanged: () => {
-        this.hosts.chat.markStale();
-        this.hosts.work.markStale();
-        this.scheduleState();
-      },
+      servedChanged: (modes) => this.servedMoved(modes),
       stateChanged: () => {
         this.hosts.work.syncWebGuard();
         this.scheduleState();
       },
-      mailRead: (key) => {
+      mailRead: (key, mode) => {
+        if (mode === 'personal') return this.hosts.personal.readsAccount(key, true);
         const chatOk = this.hosts.chat.markMailReadByKey(key);
         const workOk = this.hosts.work.markMailReadByKey(key);
         return chatOk && workOk;
@@ -1196,16 +1214,13 @@ export class ChatService {
       },
     });
     options.imessage?.attach({
-      servedChanged: () => {
-        this.hosts.chat.markStale();
-        this.hosts.work.markStale();
-        this.scheduleState();
-      },
+      servedChanged: (modes) => this.servedMoved(modes),
       stateChanged: () => {
         this.hosts.work.syncWebGuard();
         this.scheduleState();
       },
-      privateRead: (key) => {
+      privateRead: (key, mode) => {
+        if (mode === 'personal') return this.hosts.personal.readsAccount(key, true);
         const chatOk = this.hosts.chat.markIMessageReadByKey(key);
         const workOk = this.hosts.work.markIMessageReadByKey(key);
         return chatOk && workOk;
@@ -1220,6 +1235,12 @@ export class ChatService {
       },
       verifyDraft: (conversationId, callId) => this.verifyIMessageDraft(conversationId, callId),
       runRemotePrompt: (input) => this.runIMessageRemotePrompt(input),
+    });
+    options.github?.attach({
+      servedChanged: (modes) => this.servedMoved(modes),
+      stateChanged: () => {},
+      privateRead: (key) => this.hosts.personal.readsAccount(key, true),
+      textRead: (key) => this.hosts.personal.readsAccount(key, false),
     });
     options.logins?.attach({
       servedChanged: () => {
@@ -1306,6 +1327,11 @@ export class ChatService {
       imessageServer: options.imessageServer ?? {
         command: (options.webServer ?? { command: process.execPath }).command,
         script: imessageServerScript(),
+      },
+      github: options.github,
+      githubServer: options.githubServer ?? {
+        command: (options.webServer ?? { command: process.execPath }).command,
+        script: githubServerScript(),
       },
       isIsolatedExternal: (id: string) => this.isolatedExternalConversations.has(id),
       browser: options.browser,
@@ -1399,6 +1425,7 @@ export class ChatService {
       busy: (id) => this.threadBusy(id),
       turn: (id) => this.hosts.personal.turnState(id),
       addresses: (id) => this.hosts.personal.ledger(id)?.members() ?? [],
+      accounts: (id) => this.hosts.personal.sessionAccounts(id),
       hasRead: (id) => this.hosts.personal.hasRead(id),
       entries: (id) => this.threadEntries(id),
       close: (id) => this.threadClose(id),
@@ -4688,6 +4715,44 @@ export class ChatService {
     return search === null && fetch === null ? null : this.webSkill;
   }
 
+  /** The accounts that are connected and on for Personal, from memory. */
+  personalAccounts(): AccountsOn {
+    const { gmail, imessage, github } = this.opts;
+    return {
+      mail: gmail?.accounts('personal') ?? [],
+      messages: imessage?.serves('personal') ?? false,
+      github: github?.serves('personal') ?? false,
+    };
+  }
+
+  /** Why this account is not among {@link personalAccounts}. */
+  personalGap(source: AccountSource): SourceGap {
+    const { gmail, imessage, github } = this.opts;
+    return { mail: gmail, messages: imessage, github }[source]?.gap('personal') ?? 'off';
+  }
+
+  /** {@link personalAccounts} is known: each account is read, for a limited time. Never throws. */
+  async accountsReady(): Promise<void> {
+    const { gmail, imessage, github } = this.opts;
+    await Promise.allSettled([gmail?.fresh(), imessage?.fresh(), github?.fresh()]);
+  }
+
+  /**
+   * What these modes reach of an account changed: only their agents start again when they rest. A change for Personal
+   * alone must not end a Work run that waits for the user.
+   */
+  private servedMoved(modes: readonly ChatMode[]): void {
+    for (const mode of modes) if (mode !== 'personal') this.hosts[mode].markStale();
+    if (modes.includes('personal')) this.accountsMoved();
+    this.scheduleState();
+  }
+
+  /** What Personal can read changed: its agent starts again when it rests, and its page shows the new state. */
+  private accountsMoved(): void {
+    this.hosts.personal.markStale();
+    this.tellThread((events) => events.moved(this.threadId ?? ''));
+  }
+
   /** The keys and tokens that this process knows now: no text of the app shows one. */
   knownSecrets(): string[] {
     return needleList(this.needles());
@@ -4890,6 +4955,8 @@ export class ChatService {
     await this.forgetQueue(id);
     await this.contextStore.remove(id).catch(() => {});
     await this.removeSizes(id);
+    await this.opts.gmail?.forgetConversation(id);
+    await this.opts.imessage?.forgetConversation(id);
     this.conversations.get(id)?.gone('deleted');
     this.conversations.delete(id);
     this.livePictures.keep(id);
@@ -5272,6 +5339,7 @@ export class ChatService {
       ...this.providers.secretNeedles(),
       ...(this.opts.gmail?.secretNeedles() ?? []),
       ...(this.opts.imessage?.secretNeedles() ?? []),
+      ...(this.opts.github?.secretNeedles() ?? []),
       ...(this.opts.browser?.secretNeedles() ?? []),
       ...(this.opts.logins?.secretNeedles() ?? []),
       ...(this.personal?.agent.secretNeedles() ?? []),
@@ -6123,8 +6191,9 @@ export class ChatService {
     attachmentSha256: string | null;
     participantsSha256: string | null;
   } | null> {
+    // A background run of Personal is no conversation: none is found.
     const conversation = await this.resolve(conversationId).catch(() => null);
-    if (conversation === null || conversation.info.mode === 'personal') return null;
+    if (conversation === null) return null;
     if (!conversation.hasBase()) await this.loadBase(conversation).catch(() => {});
     const entries = conversation.shownEntries();
     for (let i = entries.length - 1; i >= 0; i -= 1) {

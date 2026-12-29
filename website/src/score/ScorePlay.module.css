@@ -1,0 +1,34 @@
+.root[hidden] {
+  display: none;
+}
+
+.button {
+  display: inline-flex;
+  min-width: 84px;
+  height: var(--control-height-sm);
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  padding-inline: var(--space-3);
+  background: var(--surface);
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .button:hover {
+    background: var(--surface-muted);
+  }
+}
+
+@media (pointer: coarse) {
+  .button {
+    height: 44px;
+  }
+}

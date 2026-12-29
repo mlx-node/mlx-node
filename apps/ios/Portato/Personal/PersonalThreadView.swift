@@ -171,6 +171,7 @@ struct PersonalThreadView: View {
         if !Task.isCancelled { navigator.opened = nil }
       }
     }
+    .environment(\.gmail, session.state?.gmail)
   }
 
   /// This phone keeps the messages, but not what was said.

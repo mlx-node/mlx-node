@@ -6,6 +6,7 @@ import { browserCallOf, browserNotAllowedCalls, isBrowserDeniedNote } from '../l
 import { CHAT, fill } from '../lib/chat-strings';
 import { thoughtDuration } from '../lib/chat-turns';
 import { formatClock, formatDuration } from '../lib/format';
+import { githubCallOf } from '../lib/github-tools';
 import { gmailCallOf } from '../lib/gmail-tools';
 import { rowWords } from '../lib/helper-words';
 import { imessageCallOf } from '../lib/imessage-tools';
@@ -44,6 +45,7 @@ import { SearchField } from './arc/search-field/search-field';
 import SegmentedControl, { type Segment } from './arc/segmented-control/segmented-control';
 import { Tooltip } from './arc/tooltip/tooltip';
 import { CompactionMark } from './compaction-mark';
+import { GithubActivityRow } from './github-thread';
 import { GmailActivityRow } from './gmail-thread';
 import { RecapRow } from './history-mark';
 import { IMessageActivityRow } from './imessage-thread';
@@ -306,6 +308,9 @@ function renderFormattedTool(
   const imessage = imessageCallOf(tool);
   if (imessage !== null)
     return <IMessageActivityRow key={key} entry={tool} call={imessage.call} result={imessage.result} live={live} />;
+  const github = githubCallOf(tool);
+  if (github !== null)
+    return <GithubActivityRow key={key} entry={tool} call={github.call} result={github.result} live={live} />;
   const browser = browserCallOf(tool);
   if (browser !== null)
     return (

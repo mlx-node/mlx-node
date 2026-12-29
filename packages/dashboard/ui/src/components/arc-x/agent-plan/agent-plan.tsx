@@ -18,7 +18,7 @@ import { AutoHeight } from './auto-height';
  */
 export type AgentPlanState = 'waiting' | 'on' | 'done' | 'discarded' | 'replaced';
 export type AgentPlanKind = 'routine' | 'monitor' | 'reminder' | 'task';
-export type AgentPlanReads = 'web' | 'private' | 'nothing';
+export type AgentPlanReads = 'web' | 'private' | 'mail' | 'messages' | 'github' | 'nothing';
 
 export interface AgentPlanWords {
   kinds: Record<AgentPlanKind, string>;

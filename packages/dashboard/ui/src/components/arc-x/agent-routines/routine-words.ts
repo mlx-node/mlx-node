@@ -89,10 +89,14 @@ export const ROUTINES = {
     `${title}, last ${count === 1 ? unit : `${count} ${unit}s`}: ${parts}`,
 
   /** The marks of a row, as one sentence for a screen reader. */
-  readsLine: { web: 'Reads the web', private: 'Reads your notes and records', nothing: '' } satisfies Record<
-    RoutineReads,
-    string
-  >,
+  readsLine: {
+    web: 'Reads the web',
+    private: 'Reads your notes and records',
+    mail: 'Reads your mail',
+    messages: 'Reads your messages',
+    github: 'Reads GitHub',
+    nothing: '',
+  } satisfies Record<RoutineReads, string>,
   goesLine: {
     message: 'Sends a message',
     brief: 'Goes in the brief',
@@ -123,6 +127,9 @@ export const ROUTINES = {
   reads: {
     web: 'The web, not your notes',
     private: 'Your notes and records, not the web',
+    mail: 'Your mail, not the web',
+    messages: 'Your messages, not the web',
+    github: 'GitHub, not the web',
     nothing: 'Only this text',
   } satisfies Record<RoutineReads, string>,
   /** For `nothing` with a target. */
@@ -355,20 +362,36 @@ export const ROUTINE_FORM = {
 
   reads: 'What it reads',
   itReads: 'It reads',
-  readsValue: { web: 'the web', private: 'my notes and records', nothing: 'only this text' },
+  readsValue: {
+    web: 'the web',
+    private: 'my notes and records',
+    mail: 'my mail',
+    messages: 'my messages',
+    github: 'GitHub',
+    nothing: 'only this text',
+  },
   readsMonitor: {
     web: 'what it looks at and the web',
     private: 'my notes and records',
+    mail: 'my mail',
+    messages: 'my messages',
+    github: 'GitHub',
     nothing: 'only what it looks at',
   },
   readsNote: {
     web: 'Searches and opens public pages',
     private: 'Notes, earlier conversations and routines. No web',
+    mail: 'Searches and reads mail. No web, no notes',
+    messages: 'Searches and reads messages. No web, no notes',
+    github: 'Reviews, pull requests, issues and checks. No web, no notes',
     nothing: 'No web, no notes',
   },
   readsMonitorNote: {
     web: 'Can look up more about it',
     private: '',
+    mail: '',
+    messages: '',
+    github: '',
     nothing: 'What is new, gone or changed',
   },
 

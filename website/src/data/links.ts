@@ -6,6 +6,8 @@ export const gh = (path: string) => `${REPO}/blob/main/${path}`;
 
 /** The site's own route (routes/download.ts): a redirect to the latest build for the visitor's system. */
 export const DOWNLOAD = '/download';
+/** The same for Legato for Mac (routes/download/legato.ts). */
+export const LEGATO_DOWNLOAD = '/download/legato';
 /** Links to the release pages. Never a link to a file: file names carry a version (O14). */
 export const RELEASE = `${REPO}/releases/latest`;
 export const RELEASES = `${REPO}/releases`;
@@ -25,5 +27,7 @@ export const DEEPSEEK_NOTES = gh('docs/models.md#deepseek-v41-flash');
 export const DESKTOP_UPDATES = gh('packages/desktop/README.md#updates');
 /** Portato for iPhone has no store page yet: the public link of its external TestFlight group. */
 export const TESTFLIGHT = 'https://testflight.apple.com/join/1NSyRSWV';
+/** Legato for iPhone and iPad: the public link of its TestFlight group, once the group is open to all. */
+export const LEGATO_TESTFLIGHT: string | null = null;
 /** Portato in the Microsoft Store: Windows 11 on ARM64. */
 export const STORE = 'https://apps.microsoft.com/detail/9NR38V5FCX2N';

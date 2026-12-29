@@ -341,6 +341,8 @@ describe('dashboard npm pack ships the SPA', () => {
       const urls = urlsIn(withoutComments(readFileSync(join(webDir, path), 'utf8'), false));
       const unlisted = urls.filter((url) => {
         if (url === 'http://' || url === 'https://') return false;
+        // The base of the page of a GitHub reference, a link that the person opens. Exact, so it lists no other URL.
+        if (url === 'https://github.com/') return false;
         return !JS_URL_PREFIXES.some((prefix) => url.startsWith(prefix));
       });
       expect({ path, unlisted }).toEqual({ path, unlisted: [] });

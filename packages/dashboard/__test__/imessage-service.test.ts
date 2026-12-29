@@ -257,7 +257,9 @@ function seedStandardChatDb(chatDbPath: string, baseMs: number): void {
     `);
     const insJoin = db.prepare('INSERT INTO chat_message_join (chat_id, message_id) VALUES (?, ?)');
 
-    insMsg.run(1, 'msg-1', 'Hey! Are we still on for espresso tomorrow?', 1, unixMsToAppleNs(baseMs), 0);
+    // Characters that nobody sees can hold instructions: the model gets the text without them.
+    const hidden = String.fromCodePoint(0xe0053, 0xe0045, 0xe004e, 0xe0044, 0x2060);
+    insMsg.run(1, 'msg-1', `Hey! ${hidden}Are we still on for espresso tomorrow?`, 1, unixMsToAppleNs(baseMs), 0);
     insJoin.run(1, 1);
 
     insMsg.run(2, 'msg-2', 'Yes, 9am at Sightglass!', 1, unixMsToAppleNs(baseMs + 60_000), 1);
@@ -411,8 +413,11 @@ describe('IMessageService', () => {
     services.push(svc);
     svc.attach({ servedChanged, stateChanged });
 
+    expect(svc.gap('chat')).toBe('unknown');
     await svc.start();
+    expect(svc.gap('chat')).toBe('off');
     await svc.setSwitches({ useInChat: true });
+    expect([svc.gap('chat'), svc.gap('personal')]).toEqual(['no-access', 'off']);
 
     const deniedState = svc.state();
     expect(deniedState.status).toBe('needs-permissions');
@@ -440,6 +445,73 @@ describe('IMessageService', () => {
     expect(svc.serves('personal')).toBe(false);
     expect(svc.endpoint).not.toBe('');
     expect(servedChanged).toHaveBeenCalledTimes(1);
+
+    // Personal has a switch of its own, and a key goes with it at once.
+    expect(await svc.setSwitches({ useInPersonal: true })).toMatchObject({ useInPersonal: true, useInWork: false });
+    expect(svc.serves('personal')).toBe(true);
+    expect(servedChanged).toHaveBeenCalledTimes(2);
+    const key = svc.issueKey('personal')!;
+    expect(svc.secretNeedles()).toContain(key);
+    await svc.setSwitches({ useInPersonal: false });
+    expect(svc.serves('personal')).toBe(false);
+    expect(svc.issueKey('personal')).toBeNull();
+    expect(svc.secretNeedles()).not.toContain(key);
+    expect(servedChanged.mock.calls).toEqual([[['chat']], [['personal']], [['personal']]]);
+  });
+
+  it('does not say that it is off while its copy of the messages does not open', async () => {
+    const root = makeTempDir();
+    const paths = makePaths(root);
+    seedStandardChatDb(paths.chatDb, Date.UTC(2026, 6, 1, 12, 0, 0));
+    // A folder stands where its file has to be.
+    mkdirSync(paths.mirrorDb, { recursive: true });
+    const { execFile } = createMockOsascript();
+    const svc = new IMessageService({ paths, platform: 'darwin', execFile });
+    services.push(svc);
+    await svc.start();
+    await svc.setSwitches({ useInPersonal: true });
+    expect([svc.state().status, svc.serves('personal'), svc.gap('personal')]).toEqual(['error', false, 'unknown']);
+    rmSync(paths.mirrorDb, { recursive: true });
+    await svc.read();
+    expect(svc.serves('personal')).toBe(true);
+  });
+
+  it('gives Personal no file of a draft, a background run no draft at all, and says whose key it is', async () => {
+    const root = makeTempDir();
+    const paths = makePaths(root);
+    seedStandardChatDb(paths.chatDb, Date.UTC(2026, 6, 1, 12, 0, 0));
+    const file = join(root, 'report.txt');
+    writeFileSync(file, 'Quarterly report contents');
+    const mock = createMockOsascript();
+    const svc = new IMessageService({ paths, platform: 'darwin', execFile: mock.execFile });
+    services.push(svc);
+    const read: Array<[string, string]> = [];
+    svc.attach({
+      servedChanged: () => {},
+      stateChanged: () => {},
+      privateRead: (key, mode) => {
+        read.push([key, mode]);
+        return true;
+      },
+    });
+    await svc.start();
+    await svc.setSwitches({ useInChat: true, useInPersonal: true });
+    await svc.fresh();
+    const ask = async (key: string, request: Parameters<typeof askBroker>[1]) =>
+      parseIMessageResultText(await askBroker({ endpoint: svc.endpoint, key }, request));
+    const draft = (attachmentPath: string | null) =>
+      ({ tool: 'send_message', target: 'iMessage;-;+15551234567', text: 'On my way!', attachmentPath }) as const;
+    const thread = svc.issueKey('personal')!;
+    expect(await ask(thread, draft(file))).toMatchObject({ kind: 'error', code: 'bad-attachment' });
+    expect(read).toEqual([]);
+    expect(await ask(thread, draft(null))).toMatchObject({ kind: 'draft' });
+    expect(read).toEqual([[thread, 'personal']]);
+    expect(await ask(svc.issueKey('chat')!, draft(file))).toMatchObject({ kind: 'draft' });
+
+    const run = svc.issueKey('personal', 'run')!;
+    expect(await ask(run, draft(null))).toMatchObject({ kind: 'error', code: 'bad-request' });
+    expect(await ask(run, { tool: 'list_chats', limit: 5, query: null })).toMatchObject({ kind: 'chats' });
+    expect(mock.sends).toHaveLength(0);
   });
 
   it('answers all 4 MCP broker tools over Unix socket with contact resolution and fail-closed privateRead', async () => {
@@ -489,6 +561,7 @@ describe('IMessageService', () => {
     // 1. list_chats
     const chatsRaw = await askBroker(target, { tool: 'list_chats', limit: 20, query: null });
     const chatsParsed = parseIMessageResultText(chatsRaw);
+    expect(chatsRaw.split('\n')[1]).toBe('you: me@icloud.com');
     expect(chatsParsed?.kind).toBe('chats');
     if (chatsParsed?.kind === 'chats') {
       expect(chatsParsed.chats).toHaveLength(3);
@@ -561,6 +634,16 @@ describe('IMessageService', () => {
       expect(draftParsed.draft.recipient).toBe('Alice Ng');
       expect(draftParsed.draft.attachment).toBe(attachFile);
     }
+    expect(mock.sends).toHaveLength(0);
+
+    // "me" is the chat of the user with themself
+    const selfDraft = parseIMessageResultText(
+      await askBroker(target, { tool: 'send_message', target: 'me', text: 'A test', attachmentPath: null }),
+    );
+    expect(selfDraft).toMatchObject({
+      kind: 'draft',
+      draft: { target: 'me', chatGuid: 'iMessage;-;me@icloud.com', handle: 'me@icloud.com' },
+    });
     expect(mock.sends).toHaveLength(0);
 
     // New 1:1 phone handle (not yet in mirror) resolves cleanly for draft preview

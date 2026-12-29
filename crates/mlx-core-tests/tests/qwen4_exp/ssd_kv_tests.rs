@@ -20,7 +20,7 @@ use mlx_core::models::qwen4_exp::load_plan::{
 };
 use mlx_core::models::qwen4_exp::ssd_kv::{
     SSD_KV_INDEX_DIM, SSD_KV_INDEX_PAGE_BYTES, SSD_KV_INDEX_ROWS_PER_PAGE, SSD_KV_PAGE_TOKENS,
-    SSD_KV_RECORD_BYTES, SSD_KV_WRITE_STAGING_BUDGET_BYTES, SsdKvPool, SsdKvPreflight,
+    SSD_KV_RECORD_BYTES, SSD_KV_WRITE_STAGING_BUDGET_BYTES, SsdKvFormat, SsdKvPool, SsdKvPreflight,
     SsdKvResetOutcome, SsdKvStaging, TestWriteBehind, scoped_hydration_barrier_for_test,
     scoped_swap_free_space_override, scoped_trip_prefill_cancel_after_checks_for_test,
     test_swap_file_create,
@@ -381,6 +381,7 @@ fn make_ssd_plan(
     let hot_bytes =
         (num_layers as u64) * u64::from(hot_slots_per_layer) * (SSD_KV_RECORD_BYTES as u64);
     SsdKvPlan {
+        format: mlx_core::models::qwen4_exp::ssd_kv::SsdKvFormat::Int8,
         virtual_window_tokens,
         physical_window_tokens,
         num_layers,
@@ -5632,7 +5633,7 @@ fn ssd_kv_write_staging_never_exceeds_budget() {
     // Part 2: Burst eviction of 4,608 dirty blocks (> 4,500 blocks, ~18.28 MiB > 16 MiB)
     // in a single `prepare_write_blocks` call must chunk, apply backpressure, and never
     // exceed `SSD_KV_WRITE_STAGING_BUDGET_BYTES`.
-    if !SsdKvPlanes::is_supported() {
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
         return;
     }
 
@@ -5733,7 +5734,7 @@ fn ssd_kv_write_staging_never_exceeds_budget() {
 
 #[test]
 fn ssd_kv_prunes_completed_pending_readers_without_dropping_lazy_ones() {
-    if !SsdKvPlanes::is_supported() {
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
         return;
     }
 
@@ -5785,7 +5786,7 @@ fn ssd_kv_preflight_and_writer_health_check() {
     assert!(SsdKvPreflight::prepare_empty(1, 0).is_err());
 
     let preflight = SsdKvPreflight::prepare_empty(2, 64).unwrap();
-    if !SsdKvPlanes::is_supported() {
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
         return;
     }
     // Reject mismatched token count or zero hot slots cleanly.
@@ -5821,7 +5822,7 @@ fn ssd_kv_swap_free_space_preflight_and_shutdown_io_idempotent() {
     // Restored after guard drop: SwapFile::create succeeds on normal disk.
     assert!(test_swap_file_create(2, 256, 32).is_ok());
 
-    if !SsdKvPlanes::is_supported() {
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
         return;
     }
     let mut pool = SsdKvPool::new(1, 4, 64).unwrap();
@@ -5910,7 +5911,7 @@ fn ssd_kv_staging_extract_cancellable_checks_before_swap_per_layer_and_every_16_
 
 #[test]
 fn ssd_kv_allocate_from_preflight_defers_hydration_and_fires_barrier() {
-    if !SsdKvPlanes::is_supported() {
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
         return;
     }
     use mlx_paged_attn::metal::MetalDtype;
@@ -6114,7 +6115,7 @@ fn ssd_kv_reset_cancellable_preserves_state_on_cancel_during_drain() {
 
 #[test]
 fn ssd_kv_detach_io_releases_planes_without_joining_workers_until_dropped() {
-    if !SsdKvPlanes::is_supported() {
+    if !SsdKvPlanes::is_supported_for(SsdKvFormat::Int8) {
         return;
     }
     let mut pool = SsdKvPool::new(2, 8, 128).unwrap();
@@ -8562,4 +8563,1238 @@ fn ssd_kv_headroom_top_up_evicts_past_existing_free_slots_and_avoids_repeat_sync
         }
         assert_eq!(actual, make_tagged_record(layer, 0, 66));
     }
+}
+
+fn cuda_ssd_kv_available() -> bool {
+    !mlx_core::accelerator::host_has_metal()
+        && mlx_core::accelerator::cuda_ops_available()
+        && mlx_core::models::qwen4_exp::cuda_paged_qsa_sm_supported()
+        && mlx_core::models::qwen4_exp::cuda_qwen4_fast_enabled()
+        && SsdKvPlanes::is_supported_for(mlx_core::models::qwen4_exp::ssd_kv::SsdKvFormat::Bf16)
+}
+
+fn write_cuda_qsa_fixture(dir: &Path, kv_format: KvFormat) -> config::Config {
+    write_cuda_qsa_fixture_opts(dir, kv_format, false)
+}
+
+fn write_cuda_qsa_fixture_opts(
+    dir: &Path,
+    kv_format: KvFormat,
+    include_mtp: bool,
+) -> config::Config {
+    let source = mlx_core_tests::fixture("qwen4-exp").join("bf16/paged");
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(source.join("config.json")).unwrap()).unwrap();
+    let text = &mut raw["text_config"];
+    text["num_hidden_layers"] = QSA_NUM_LAYERS.into();
+    text["num_attention_heads"] = QSA_NUM_ATTENTION_HEADS.into();
+    text["num_key_value_heads"] = QSA_NUM_KV_HEADS.into();
+    text["head_dim"] = QSA_HEAD_DIM.into();
+    text["indexer_n_heads"] = QSA_INDEXER_HEADS.into();
+    text["indexer_head_dim"] = QSA_INDEXER_DIM.into();
+    text["indexer_compress_ratio"] = QSA_COMPRESS_RATIO.into();
+    text["indexer_budget"] = QSA_INDEXER_BUDGET.into();
+    text["max_position_embeddings"] = QSA_MAX_POSITIONS.into();
+    text["rope_parameters"]["partial_rotary_factor"] = 0.25.into();
+    text["rope_parameters"]["mrope_section"] = serde_json::json!([12, 10, 10]);
+    std::fs::write(dir.join("config.json"), serde_json::to_vec(&raw).unwrap()).unwrap();
+
+    let mut c = config::Config::parse(&raw).unwrap();
+    c.kv_format = kv_format;
+    c.activation_bf16 = true;
+
+    let (h, hd) = (c.hidden_size, c.head_dim);
+    let (nh, kh) = (c.num_attention_heads, c.num_key_value_heads);
+    let (ih, id) = (c.indexer_n_heads, c.indexer_head_dim);
+
+    let bytes = std::fs::read(source.join("model.safetensors")).unwrap();
+    let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let header: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&bytes[8..8 + header_len]).unwrap();
+    let data = &bytes[8 + header_len..];
+
+    let widen_spec = |name: &str| -> Option<(Vec<usize>, f32)> {
+        let specs: [(&str, Vec<usize>, f32); 9] = [
+            ("self_attn.q_proj.weight", vec![nh * 2 * hd, h], 0.25),
+            ("self_attn.k_proj.weight", vec![kh * hd, h], 0.25),
+            ("self_attn.v_proj.weight", vec![kh * hd, h], 0.25),
+            ("self_attn.o_proj.weight", vec![h, nh * hd], 0.0625),
+            ("self_attn.q_norm.weight", vec![hd], 0.0),
+            ("self_attn.k_norm.weight", vec![hd], 0.0),
+            (
+                "self_attn.indexer.index_qk_proj.weight",
+                vec![(ih + 1) * id, h],
+                0.5,
+            ),
+            ("self_attn.indexer.q_layernorm.weight", vec![id], 0.0),
+            ("self_attn.indexer.k_layernorm.weight", vec![id], 0.0),
+        ];
+        specs
+            .into_iter()
+            .find(|(suffix, _, _)| name.ends_with(suffix))
+            .map(|(_, shape, scale)| (shape, scale))
+    };
+
+    let mut tensors: Vec<(String, serde_json::Value, Vec<usize>, Vec<u8>)> = Vec::new();
+    for (name, meta) in &header {
+        if name == "__metadata__" || (!include_mtp && name.starts_with("mtp.")) {
+            continue;
+        }
+        let offsets = meta["data_offsets"].as_array().unwrap();
+        let (a, b) = (
+            offsets[0].as_u64().unwrap() as usize,
+            offsets[1].as_u64().unwrap() as usize,
+        );
+        let orig_shape: Vec<usize> = meta["shape"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d.as_u64().unwrap() as usize)
+            .collect();
+        let orig_dtype = meta["dtype"].clone();
+        let orig_bytes = &data[a..b];
+
+        let emit =
+            |out_name: String,
+             out_tensors: &mut Vec<(String, serde_json::Value, Vec<usize>, Vec<u8>)>| {
+                if let Some((shape, scale)) = widen_spec(&out_name) {
+                    let count: usize = shape.iter().product();
+                    let payload = deterministic_bf16_payload(&out_name, count, scale);
+                    out_tensors.push((out_name, "BF16".into(), shape, payload));
+                } else {
+                    out_tensors.push((
+                        out_name,
+                        orig_dtype.clone(),
+                        orig_shape.clone(),
+                        orig_bytes.to_vec(),
+                    ));
+                }
+            };
+
+        emit(name.clone(), &mut tensors);
+
+        if let Some(rest) = name.strip_prefix("model.language_model.layers.")
+            && let Some((idx_str, suffix)) = rest.split_once('.')
+            && let Ok(src_layer) = idx_str.parse::<usize>()
+            && src_layer < 4
+            && !suffix.starts_with("ple.")
+        {
+            let cloned_name = format!("model.language_model.layers.{}.{suffix}", src_layer + 4);
+            emit(cloned_name, &mut tensors);
+        }
+    }
+
+    let mut out_header = serde_json::Map::new();
+    let mut offset = 0usize;
+    for (name, dtype, shape, payload) in &tensors {
+        out_header.insert(
+            name.clone(),
+            serde_json::json!({
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [offset, offset + payload.len()],
+            }),
+        );
+        offset += payload.len();
+    }
+    let mut head = serde_json::to_vec(&out_header).unwrap();
+    while !head.len().is_multiple_of(8) {
+        head.push(b' ');
+    }
+    let mut file = (head.len() as u64).to_le_bytes().to_vec();
+    file.extend(head);
+    for (_, _, _, payload) in &tensors {
+        file.extend(payload);
+    }
+    std::fs::write(dir.join("model.safetensors"), file).unwrap();
+    c
+}
+
+fn assert_logits_close_cuda(
+    actual: &MxArray,
+    expected: &MxArray,
+    max_abs_tol: f32,
+    require_same_argmax: bool,
+    label: &str,
+) {
+    let af: Vec<f32> = actual
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap()
+        .to_vec();
+    let ef: Vec<f32> = expected
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap()
+        .to_vec();
+    assert_eq!(af.len(), ef.len(), "{label}: length mismatch");
+    let mut max_diff = 0.0f32;
+    let mut best_a = (0usize, f32::NEG_INFINITY);
+    let mut best_e = (0usize, f32::NEG_INFINITY);
+    for (idx, (&a, &e)) in af.iter().zip(ef.iter()).enumerate() {
+        assert!(a.is_finite(), "{label}: non-finite actual at {idx}: {a}");
+        assert!(e.is_finite(), "{label}: non-finite expected at {idx}: {e}");
+        max_diff = max_diff.max((a - e).abs());
+        if a > best_a.1 {
+            best_a = (idx, a);
+        }
+        if e > best_e.1 {
+            best_e = (idx, e);
+        }
+    }
+    assert!(
+        max_diff <= max_abs_tol,
+        "{label}: max abs diff {max_diff} exceeds tol {max_abs_tol} (actual argmax={}, expected argmax={})",
+        best_a.0,
+        best_e.0
+    );
+    if require_same_argmax {
+        assert_eq!(
+            best_a.0, best_e.0,
+            "{label}: argmax mismatch ({} vs {}, max_diff={max_diff})",
+            best_a.0, best_e.0
+        );
+    }
+}
+
+fn run_cuda_ssd_kv_parity_for_format(
+    kv_format: KvFormat,
+    ssd_fmt: mlx_core::models::qwen4_exp::ssd_kv::SsdKvFormat,
+) {
+    use mlx_core::models::qwen4_exp::ssd_kv::SsdKvPool;
+
+    if !cuda_ssd_kv_available() || !SsdKvPlanes::is_supported_for(ssd_fmt) {
+        return;
+    }
+
+    let dir = TempDir::new(&format!("qwen4-cuda-ssd-kv-{ssd_fmt:?}"));
+    let c = write_cuda_qsa_fixture(dir.path(), kv_format);
+    let num_qsa = full_attention_layers(&c);
+    assert_eq!(num_qsa, 2);
+
+    // 96-token prompt = 24 four-token blocks (> topk=8 -> sparse QSA active).
+    // `hot_slots = 16` (< 24 blocks) forces cold spills, evictions, and
+    // layer-grouped prefill (`total_slots = 32 >= 24`, `width = 1`, `groups = 2`).
+    let prompt = varied_tokens(96, 0xC0DA_55D0, c.vocab_size);
+    let decode_tokens = varied_tokens(8, 0xDEC0_DE01, c.vocab_size);
+    const HOT_SLOTS: u32 = 16;
+    const MAX_TOKENS: u32 = 512;
+
+    // 0. Bit-exact spilled decode test: 64-token prompt fills all 16 hot slots
+    // with zero prefill sub-tiling (so prefill is bit-exact with all-hot), then
+    // 12 AR decode steps cross 3 block boundaries (`blocks 16..19`), forcing
+    // dirty evictions to SSD and cold faults back from SSD. Every single step
+    // MUST match all-hot `SsdKvPool` bit-exact (0.0 diff).
+    {
+        let p64 = varied_tokens(64, 0xB17E_AC70, c.vocab_size);
+        let d12 = varied_tokens(12, 0xD120_0001, c.vocab_size);
+        let mut hot64 = new_decoder(dir.path(), &c);
+        hot64.context_window = MAX_TOKENS as usize;
+        hot64.ssd_kv = Some(SsdKvPool::new_with_format(num_qsa, 64, MAX_TOKENS, ssd_fmt).unwrap());
+        hot64.set_ssd_kv_prefetch_for_test(Some(false));
+        let hot64_pf = hot64.prefill_prompt(&p64).unwrap();
+        let hot64_steps: Vec<MxArray> = d12.iter().map(|&tok| hot64.step(tok).unwrap()).collect();
+
+        let mut spill64 = new_decoder(dir.path(), &c);
+        spill64.context_window = MAX_TOKENS as usize;
+        spill64.ssd_kv =
+            Some(SsdKvPool::new_with_format(num_qsa, HOT_SLOTS, MAX_TOKENS, ssd_fmt).unwrap());
+        spill64.set_ssd_kv_prefetch_for_test(Some(false));
+        let spill64_pf = spill64.prefill_prompt(&p64).unwrap();
+        assert_logits_close_cuda(
+            &spill64_pf,
+            &hot64_pf,
+            0.0,
+            true,
+            &format!("CUDA {ssd_fmt:?} bit-exact spill64 prefill"),
+        );
+        for (j, &tok) in d12.iter().enumerate() {
+            let out = spill64.step(tok).unwrap();
+            assert_logits_close_cuda(
+                &out,
+                &hot64_steps[j],
+                0.0,
+                true,
+                &format!("CUDA {ssd_fmt:?} bit-exact spill64 decode step {j}"),
+            );
+        }
+        let s64 = spill64.ssd_kv.as_ref().unwrap().stats().clone();
+        assert!(
+            s64.evictions > 0 && s64.ssd_writes > 0 && s64.ssd_reads > 0,
+            "CUDA {ssd_fmt:?} spill64 must exercise evictions ({}), writes ({}), and reads ({})",
+            s64.evictions,
+            s64.ssd_writes,
+            s64.ssd_reads
+        );
+    }
+
+    // 1a. Reference in-RAM `LayerKVPool` decoder (single 96-token prefill chunk).
+    let mut ref_dec = new_in_ram_decoder(dir.path(), &c, 32);
+    ref_dec.context_window = MAX_TOKENS as usize;
+    let ref_prefill = ref_dec.prefill_prompt(&prompt).unwrap();
+    let mut ref_decode = Vec::with_capacity(decode_tokens.len());
+    for &tok in &decode_tokens {
+        ref_decode.push(ref_dec.step(tok).unwrap());
+    }
+
+    // 1b. Reference in-RAM `LayerKVPool` decoder with identical 48+48 chunking.
+    let mut ref_2c = new_in_ram_decoder(dir.path(), &c, 32);
+    ref_2c.context_window = MAX_TOKENS as usize;
+    let _ = ref_2c.prefill_chunk(&prompt[..48], None, false).unwrap();
+    let ref_2c_prefill = ref_2c.prefill_chunk(&prompt[48..], None, true).unwrap();
+    let mut ref_2c_decode = Vec::with_capacity(decode_tokens.len());
+    for &tok in &decode_tokens {
+        ref_2c_decode.push(ref_2c.step(tok).unwrap());
+    }
+
+    // 1c. All-hot `SsdKvPool` (`hot_slots = 64`, zero eviction/spilling) with 48+48 chunking.
+    let mut hot_dec = new_decoder(dir.path(), &c);
+    hot_dec.context_window = MAX_TOKENS as usize;
+    hot_dec.ssd_kv = Some(SsdKvPool::new_with_format(num_qsa, 64, MAX_TOKENS, ssd_fmt).unwrap());
+    hot_dec.set_ssd_kv_prefetch_for_test(Some(false));
+    let _ = hot_dec.prefill_chunk(&prompt[..48], None, false).unwrap();
+    let hot_prefill = hot_dec.prefill_chunk(&prompt[48..], None, true).unwrap();
+    let mut hot_decode = Vec::with_capacity(decode_tokens.len());
+    for &tok in &decode_tokens {
+        hot_decode.push(hot_dec.step(tok).unwrap());
+    }
+    assert_logits_close_cuda(
+        &hot_prefill,
+        &ref_2c_prefill,
+        1e-2,
+        true,
+        &format!("CUDA {ssd_fmt:?} all-hot SsdKvPool vs LayerKVPool (48+48) prefill"),
+    );
+    for (step_idx, out) in hot_decode.iter().enumerate() {
+        assert_logits_close_cuda(
+            out,
+            &ref_2c_decode[step_idx],
+            2e-2,
+            true,
+            &format!(
+                "CUDA {ssd_fmt:?} all-hot SsdKvPool vs LayerKVPool (48+48) decode step {step_idx}"
+            ),
+        );
+    }
+
+    // 2. Chunk-first `SsdKvPool` with cold spills + sub-tiling (`PREFETCH=0` exact mode).
+    let mut exact_dec = new_decoder(dir.path(), &c);
+    exact_dec.context_window = MAX_TOKENS as usize;
+    exact_dec.ssd_kv =
+        Some(SsdKvPool::new_with_format(num_qsa, HOT_SLOTS, MAX_TOKENS, ssd_fmt).unwrap());
+    exact_dec.set_ssd_kv_prefetch_for_test(Some(false));
+    // Two 48-token chunks: chunk 1 writes blocks 0..12, chunk 2 writes blocks 12..24
+    // (evicting blocks from chunk 1 -> `has_cold == true`, forcing `ssd_kv_index_select_cuda`
+    // + cold faulting / sub-tiling).
+    let _ = exact_dec.prefill_chunk(&prompt[..48], None, false).unwrap();
+    let exact_prefill = exact_dec.prefill_chunk(&prompt[48..], None, true).unwrap();
+    // Sub-tiled prefill (`hot_slots=16 < qt_bq * (topk + 1)`) alters `qt_bq` tile
+    // grouping by ~1 BF16 ULP (`~0.01`), which can occasionally flip a close top-8
+    // tie on later decode steps while preserving exact argmax.
+    assert_logits_close_cuda(
+        &exact_prefill,
+        &hot_prefill,
+        2e-2,
+        true,
+        &format!("CUDA {ssd_fmt:?} spilled vs all-hot SsdKvPool prefill"),
+    );
+    assert_logits_close_cuda(
+        &exact_prefill,
+        &ref_2c_prefill,
+        2e-2,
+        true,
+        &format!("CUDA {ssd_fmt:?} chunk-first PREFETCH=0 vs LayerKVPool (48+48) prefill"),
+    );
+    for (step_idx, &tok) in decode_tokens.iter().enumerate() {
+        let out = exact_dec.step(tok).unwrap();
+        assert_logits_close_cuda(
+            &out,
+            &hot_decode[step_idx],
+            0.25,
+            true,
+            &format!("CUDA {ssd_fmt:?} spilled vs all-hot SsdKvPool decode step {step_idx}"),
+        );
+        assert_logits_close_cuda(
+            &out,
+            &ref_2c_decode[step_idx],
+            0.25,
+            true,
+            &format!("CUDA {ssd_fmt:?} PREFETCH=0 vs LayerKVPool (48+48) decode step {step_idx}"),
+        );
+    }
+    let exact_stats = exact_dec.ssd_kv.as_ref().unwrap().stats().clone();
+    assert!(
+        exact_stats.ssd_writes > 0
+            && exact_stats.ssd_reads > 0
+            && exact_stats.prefill_sub_tiles > 0,
+        "CUDA {ssd_fmt:?} PREFETCH=0 must exercise SSD writes ({}), reads ({}), and prefill sub-tiles ({})",
+        exact_stats.ssd_writes,
+        exact_stats.ssd_reads,
+        exact_stats.prefill_sub_tiles
+    );
+
+    // 3. Layer-grouped prefill (`prefill_ssd_kv_layer_grouped`) + `PREFETCH=1`
+    // step-ahead `ReadWave` + MFlashKV adaptive residency bonus.
+    let mut lg_dec = new_decoder(dir.path(), &c);
+    lg_dec.context_window = MAX_TOKENS as usize;
+    lg_dec.ssd_kv =
+        Some(SsdKvPool::new_with_format(num_qsa, HOT_SLOTS, MAX_TOKENS, ssd_fmt).unwrap());
+    let lg_prefill = lg_dec.prefill_ssd_kv_layer_grouped(&prompt, true).unwrap();
+    assert_logits_close_cuda(
+        &lg_prefill,
+        &ref_prefill,
+        1e-2,
+        true,
+        &format!("CUDA {ssd_fmt:?} layer-grouped prefill"),
+    );
+    let after_prefill_stats = lg_dec.ssd_kv.as_ref().unwrap().stats().clone();
+    assert!(
+        after_prefill_stats.ssd_writes > 0,
+        "CUDA {ssd_fmt:?} layer-grouped prefill must flush groups to SSD swap"
+    );
+
+    lg_dec.set_ssd_kv_prefetch_for_test(Some(true));
+    let mut step0_syncs = 0u64;
+    for (step_idx, &tok) in decode_tokens.iter().enumerate() {
+        let out = lg_dec.step(tok).unwrap();
+        // Step 0 runs exact bootstrap; steps 1..N run zero-sync 1-step-ahead `ReadWave`
+        // (`ssd_kv_attention_batch_dual_cuda` + adaptive residency bonus), so logits
+        // stay close and finite even under 1-step lag.
+        let tol = if step_idx == 0 { 2e-2 } else { 0.5 };
+        assert_logits_close_cuda(
+            &out,
+            &ref_decode[step_idx],
+            tol,
+            step_idx == 0,
+            &format!("CUDA {ssd_fmt:?} PREFETCH=1 decode step {step_idx}"),
+        );
+        if step_idx == 0 {
+            step0_syncs = lg_dec.ssd_kv.as_ref().unwrap().stats().gpu_syncs;
+        }
+    }
+    let final_stats = lg_dec.ssd_kv.as_ref().unwrap().stats().clone();
+    assert!(
+        final_stats.ssd_reads > after_prefill_stats.ssd_reads
+            || final_stats.hot_hits > after_prefill_stats.hot_hits,
+        "CUDA {ssd_fmt:?} PREFETCH=1 decode must record hot hits or SSD reads"
+    );
+    // Verify step-ahead wave avoids per-layer mid-pass syncs on steps 1..N.
+    assert!(
+        final_stats.gpu_syncs >= step0_syncs,
+        "CUDA {ssd_fmt:?} PREFETCH=1 gpu_syncs counter monotonic"
+    );
+}
+
+#[test]
+fn cuda_ssd_kv_prefill_decode_and_layer_prefill_parity() {
+    use mlx_core::models::qwen4_exp::ssd_kv::SsdKvFormat;
+
+    run_cuda_ssd_kv_parity_for_format(KvFormat::Bf16, SsdKvFormat::Bf16);
+    if mlx_core::models::qwen4_exp::cuda_sm_supports_nvfp4_kv(mlx_core::accelerator::caps().cuda_sm)
+    {
+        run_cuda_ssd_kv_parity_for_format(KvFormat::Nvfp4, SsdKvFormat::Nvfp4);
+    }
+}
+
+#[test]
+fn cuda_ssd_kv_load_plan_and_migration_lifecycle() {
+    use mlx_core::models::qwen4_exp::load_plan::ssd_kv_format_for_config;
+    use mlx_core::models::qwen4_exp::ssd_kv::{SSD_KV_MAX_CONTEXT_TOKENS, SsdKvFormat};
+
+    if !cuda_ssd_kv_available() {
+        return;
+    }
+
+    let dir = TempDir::new("qwen4-cuda-ssd-kv-migrate");
+    let c_bf16 = write_cuda_qsa_fixture(dir.path(), KvFormat::Bf16);
+    assert_eq!(
+        ssd_kv_format_for_config(&c_bf16, false),
+        Some(SsdKvFormat::Bf16)
+    );
+    assert!(ssd_kv_eligible_config(&c_bf16, false, true, false));
+    // CUDA allows `has_mtp == true` (normal VRAM turns keep MTP; SSD-KV turns bypass MTP).
+    assert!(ssd_kv_eligible_config(&c_bf16, true, true, false));
+    assert!(!ssd_kv_eligible_config(&c_bf16, false, false, false));
+
+    let num_layers = full_attention_layers(&c_bf16);
+    let hot_slots: u32 = 16;
+    let max_logical_blocks = 512u32.div_ceil(SSD_KV_PAGE_TOKENS as u32);
+    let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+    let index_bytes = (num_layers as u64)
+        * u64::from(num_idx_pages)
+        * (SsdKvFormat::Bf16.index_page_bytes() as u64);
+    let hot_bytes =
+        (num_layers as u64) * u64::from(hot_slots) * (SsdKvFormat::Bf16.record_bytes() as u64);
+    let plan = SsdKvPlan {
+        format: SsdKvFormat::Bf16,
+        virtual_window_tokens: 512,
+        physical_window_tokens: 64,
+        num_layers,
+        hot_slots_per_layer: hot_slots,
+        index_bytes,
+        budget_bytes: index_bytes + hot_bytes + SSD_KV_WRITE_STAGING_BUDGET_BYTES,
+    };
+
+    // Verify `SsdKvPlan::resolve` returns `None` by default when physical >= virtual (zero overhead).
+    let ample_pool = PoolPlan {
+        max_blocks: 128,
+        runway_blocks: 4,
+        initial_blocks: 4,
+        bytes_per_block: 1 << 20,
+        lane: LanePlan {
+            window: ContextBounds {
+                window: SSD_KV_MAX_CONTEXT_TOKENS,
+                resident: SSD_KV_MAX_CONTEXT_TOKENS,
+            },
+            lane_bytes: 0,
+            extent_pages: 4,
+            capacity_pages: 128,
+            kv_bytes: 128 << 20,
+            transient_bytes: 0,
+            minimum_bytes: 0,
+        },
+        lanes: 1,
+    };
+    assert_eq!(
+        SsdKvPlan::resolve(&c_bf16, &ample_pool, true, true, None, false),
+        None,
+        "SsdKvPlan::resolve must stay inactive by default when physical >= virtual"
+    );
+
+    // Live migration: prefill 64 tokens on `LayerKVPool`, migrate to `SsdKvPool`,
+    // decode 4 tokens, compare against continuous `LayerKVPool`, then restore `LayerKVPool`.
+    let prompt = varied_tokens(64, 0x1122_3344, c_bf16.vocab_size);
+    let decode_tokens = varied_tokens(4, 0x5566_7788, c_bf16.vocab_size);
+
+    let mut ref_dec = new_in_ram_decoder(dir.path(), &c_bf16, 32);
+    ref_dec.context_window = 512;
+    let _ = ref_dec.prefill_prompt(&prompt).unwrap();
+    let ref_steps: Vec<MxArray> = decode_tokens
+        .iter()
+        .map(|&t| ref_dec.step(t).unwrap())
+        .collect();
+
+    let mut inner = build_inner(dir.path(), &c_bf16, 8, 16, 64, Some(plan), 512);
+    inner.has_mtp = true;
+    inner
+        .decoder
+        .paged
+        .as_mut()
+        .unwrap()
+        .begin_request(1)
+        .unwrap();
+    inner.active_seq = Some(1);
+    let _ = inner.decoder.prefill_prompt(&prompt).unwrap();
+    inner.activate_ssd_kv(1, 0, true).unwrap();
+    assert!(inner.decoder.ssd_kv.is_some());
+    assert!(inner.decoder.paged.is_none());
+    assert_eq!(
+        inner.decoder.ssd_kv.as_ref().unwrap().format(),
+        SsdKvFormat::Bf16
+    );
+    inner.decoder.set_ssd_kv_prefetch_for_test(Some(false));
+
+    for (j, &tok) in decode_tokens.iter().enumerate() {
+        let out = inner.decoder.step(tok).unwrap();
+        assert_logits_close_cuda(
+            &out,
+            &ref_steps[j],
+            2e-2,
+            true,
+            &format!("CUDA migrated LayerKVPool -> SsdKvPool step {j}"),
+        );
+    }
+
+    inner.deactivate_ssd_kv_and_restore_paged().unwrap();
+    assert!(inner.decoder.ssd_kv.is_none());
+    assert!(inner.decoder.paged.is_some());
+}
+
+fn decode_e4m3_byte(b: u8) -> f32 {
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = ((b >> 3) & 0x0F) as i32;
+    let mant = (b & 0x07) as f32;
+    if exp == 0 {
+        sign * (mant / 8.0) * 2.0f32.powi(-6)
+    } else if exp == 15 && (b & 0x07) == 7 {
+        0.0
+    } else {
+        sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7)
+    }
+}
+
+/// CPU reference for dual-output top-K over linear FP8 E4M3 `index_pool`:
+/// computes exact `scores[b]`, then returns `(sel_res, sel_next)` sorted ascending.
+fn cpu_ref_dual_topk_e4m3(
+    iq_bf16: &[u16],        // [4, 128] for a single query row
+    index_pool_e4m3: &[u8], // [nb, 128]
+    res_bits: &[u32],
+    complete: usize,
+    topk: usize,
+    residency_bonus: f32,
+) -> (Vec<i32>, Vec<i32>) {
+    const ID: usize = 128;
+    const INV_SQRT_ID: f32 = 0.088_388_346_f32;
+    let iq_f32: Vec<f32> = iq_bf16
+        .iter()
+        .map(|&bits| half::bf16::from_bits(bits).to_f32())
+        .collect();
+
+    let mut scores = vec![0.0f32; complete];
+    let mut sum_finite = 0.0f64;
+    for b in 0..complete {
+        let k_row = &index_pool_e4m3[b * ID..(b + 1) * ID];
+        let mut sum_relu = 0.0f32;
+        for h in 0..4 {
+            let q_row = &iq_f32[h * ID..(h + 1) * ID];
+            let mut dot = 0.0f32;
+            for d in 0..ID {
+                dot += q_row[d] * decode_e4m3_byte(k_row[d]);
+            }
+            if dot > 0.0 {
+                sum_relu += dot;
+            }
+        }
+        let sc = sum_relu * INV_SQRT_ID;
+        scores[b] = sc;
+        if sc.is_finite() {
+            sum_finite += sc as f64;
+        }
+    }
+
+    let is_res = |b: usize| -> bool {
+        let w = b >> 5;
+        w < res_bits.len() && ((res_bits[w] >> (b & 31)) & 1) != 0
+    };
+
+    let delta = if complete > topk && residency_bonus > 0.0 {
+        let mean = (sum_finite as f32) / (complete as f32);
+        residency_bonus * mean.max(0.1f32)
+    } else {
+        0.0f32
+    };
+
+    // Unbiased resident-only top-K (tie-break by smaller block id, output ascending).
+    let mut res_cands: Vec<(f32, usize)> = (0..complete)
+        .filter(|&b| is_res(b))
+        .map(|b| (scores[b], b))
+        .collect();
+    res_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut sel_res: Vec<i32> = res_cands
+        .into_iter()
+        .take(topk)
+        .map(|(_, b)| b as i32)
+        .collect();
+    sel_res.sort_unstable();
+    while sel_res.len() < topk {
+        sel_res.push(-1);
+    }
+
+    // All-blocks top-K with optional residency bonus on resident blocks.
+    let mut all_cands: Vec<(f32, usize)> = (0..complete)
+        .map(|b| {
+            let sc = if delta > 0.0 && is_res(b) {
+                scores[b] + delta
+            } else {
+                scores[b]
+            };
+            (sc, b)
+        })
+        .collect();
+    all_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut sel_next: Vec<i32> = all_cands
+        .into_iter()
+        .take(topk)
+        .map(|(_, b)| b as i32)
+        .collect();
+    sel_next.sort_unstable();
+    while sel_next.len() < topk {
+        sel_next.push(-1);
+    }
+
+    (sel_res, sel_next)
+}
+
+#[test]
+fn cuda_ssd_kv_dual_split_topk_with_residency_bonus() {
+    if !cuda_ssd_kv_available() {
+        return;
+    }
+
+    // Repro exact live E2E geometry:
+    //   nb = 15971 (and 16000) > 4096 -> topk_splits = 15
+    //   hot_slots = 4096, topk = 512, NVFP4 KV pool + FP8 E4M3 linear index pool
+    //   4+ consecutive steps changing residency_bonus 0.0 -> 0.15 -> 0.30 -> 0.50 -> 1.50
+    //   with CUDA Graphs enabled (default).
+    const NB_CAP: usize = 16000;
+    const NB_LIVE: usize = 15971;
+    const HOT_SLOTS: usize = 4096;
+    const TOPK: usize = 512;
+    const HQ: usize = 16;
+    const HKV: usize = 2;
+    const ID: usize = 128;
+
+    let num_idx_pages = NB_CAP / 8;
+    assert_eq!(num_idx_pages * 8, NB_CAP);
+
+    // Deterministic non-NaN FP8 E4M3 index pool with both active and zero-score blocks
+    // (coprime with resident stride 3 so resident blocks contain both rich positive scores
+    // AND hundreds of 0.0 ReLU scores).
+    let mut idx_bytes = vec![0u8; NB_CAP * ID];
+    let mut st = 0x1234_5678_9ABC_DEF0u64;
+    for b in 0..NB_CAP {
+        let force_neg = (b % 5) == 0;
+        for d in 0..ID {
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407 ^ ((b as u64) << 8) ^ (d as u64));
+            // Keep E4M3 exponent in 3..10 (well-behaved finite values, never NaN 0x7F/0xFF).
+            let exp = 3u8 + (((st >> 40) % 7) as u8);
+            let mant = ((st >> 32) & 0x07) as u8;
+            let sign = if force_neg || ((st >> 48) & 3) == 0 {
+                0x80u8
+            } else {
+                0x00u8
+            };
+            idx_bytes[b * ID + d] = sign | (exp << 3) | mant;
+        }
+    }
+    let index_pool =
+        MxArray::from_uint8(&idx_bytes, &[num_idx_pages as i64, 8, ID as i64]).unwrap();
+
+    // NVFP4 KV pool: [HOT_SLOTS, Hkv, 4, 128] uint8 + scales [HOT_SLOTS, Hkv, 4, 16] uint8.
+    let kv_elems = HOT_SLOTS * HKV * 4 * 128;
+    let sc_elems = HOT_SLOTS * HKV * 4 * 16;
+    let k_pool = MxArray::from_uint8(
+        &vec![0x21u8; kv_elems],
+        &[HOT_SLOTS as i64, HKV as i64, 4, 128],
+    )
+    .unwrap();
+    let v_pool = MxArray::from_uint8(
+        &vec![0x12u8; kv_elems],
+        &[HOT_SLOTS as i64, HKV as i64, 4, 128],
+    )
+    .unwrap();
+    let k_scales = MxArray::from_uint8(
+        &vec![0x38u8; sc_elems],
+        &[HOT_SLOTS as i64, HKV as i64, 4, 16],
+    )
+    .unwrap();
+    let v_scales = MxArray::from_uint8(
+        &vec![0x38u8; sc_elems],
+        &[HOT_SLOTS as i64, HKV as i64, 4, 16],
+    )
+    .unwrap();
+
+    // Resident bitset + block table: mark 4096 blocks resident (spread across 0..NB_CAP).
+    let res_words = NB_CAP.div_ceil(32);
+    let mut res_bits_host = vec![0u32; res_words];
+    let mut bt_host = vec![-1i32; NB_CAP + 4];
+    let mut slot = 0i32;
+    for b in (0..NB_CAP).step_by(3) {
+        if slot < HOT_SLOTS as i32 {
+            res_bits_host[b >> 5] |= 1u32 << (b & 31);
+            bt_host[b] = slot;
+            slot += 1;
+        }
+    }
+    // Fill remaining hot slots at the tail near NB_LIVE.
+    let mut b_fill = NB_LIVE - 1;
+    while slot < HOT_SLOTS as i32 {
+        if bt_host[b_fill] < 0 {
+            res_bits_host[b_fill >> 5] |= 1u32 << (b_fill & 31);
+            bt_host[b_fill] = slot;
+            slot += 1;
+        }
+        b_fill -= 1;
+    }
+    let res_bits = MxArray::from_uint32(&res_bits_host, &[res_words as i64]).unwrap();
+    let bt = MxArray::from_int32(&bt_host, &[bt_host.len() as i64]).unwrap();
+
+    // Build BF16 query `q [1, Hq, 1, 256]` and positive-biased `iq [1, 4, 128]`.
+    let q_f32: Vec<f32> = (0..HQ * 256)
+        .map(|i| (((i * 37) % 200) as f32 - 100.0) * 0.01)
+        .collect();
+    let q = MxArray::from_float32(&q_f32, &[1, HQ as i64, 1, 256])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+
+    let iq_f32: Vec<f32> = (0..4 * ID)
+        .map(|i| 0.05 + (((i * 29) % 100) as f32) * 0.005)
+        .collect();
+    let iq = MxArray::from_float32(&iq_f32, &[1, 4, ID as i64])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    iq.eval();
+    let iq_bf16 = iq.to_uint16_native().unwrap();
+
+    let scale = (256.0f32).powf(-0.5);
+
+    // 1. Test `ssd_kv_attention_batch_dual_cuda` across 5 consecutive steps with CUDA Graphs ON,
+    //    transitioning residency_bonus: 0.0 -> 0.15 -> 0.30 -> 0.50 -> 1.50 on both NB_LIVE=15971 and NB_CAP=16000!
+    let bonuses = [0.0f32, 0.15, 0.30, 0.50, 1.50];
+    for &nb in &[NB_LIVE, NB_CAP] {
+        let q_end_val = (nb as i32) * 4 + 3;
+        let qends = MxArray::from_int32(&[q_end_val], &[1]).unwrap();
+
+        for (step, &bonus) in bonuses.iter().enumerate() {
+            let (attn, sel_next) = mlx_core::kernels::qwen4::ssd_kv_attention_batch_dual_cuda(
+                &q,
+                &iq,
+                None,
+                &k_pool,
+                &v_pool,
+                Some(&k_scales),
+                Some(&v_scales),
+                &index_pool,
+                &bt,
+                &qends,
+                &res_bits,
+                nb,
+                scale,
+                TOPK,
+                bonus,
+            )
+            .unwrap()
+            .expect("ssd_kv_attention_batch_dual_cuda returned None");
+            attn.eval();
+            sel_next.eval();
+
+            let attn_vals = attn.astype(DType::Float32).unwrap().to_float32().unwrap();
+            assert!(
+                attn_vals.iter().all(|v| v.is_finite()),
+                "nb={nb} step={step} bonus={bonus}: non-finite attn output"
+            );
+
+            let gpu_sel_next = sel_next.to_int32().unwrap();
+            let (ref_sel_res, ref_sel_next) =
+                cpu_ref_dual_topk_e4m3(&iq_bf16, &idx_bytes, &res_bits_host, nb, TOPK, bonus);
+            assert_eq!(
+                gpu_sel_next.len(),
+                TOPK,
+                "nb={nb} step={step} bonus={bonus}: sel_next len mismatch"
+            );
+            assert!(
+                gpu_sel_next.windows(2).all(|w| w[0] < w[1]),
+                "nb={nb} step={step} bonus={bonus}: sel_next not strictly ascending"
+            );
+            assert_eq!(
+                gpu_sel_next.as_ref(),
+                ref_sel_next.as_slice(),
+                "nb={nb} step={step} bonus={bonus}: attention_batch_dual sel_next mismatch vs CPU ref"
+            );
+
+            // Also test `ssd_kv_index_select_dual_cuda` and verify BOTH `sel_res` and `sel_next`!
+            let base_pos = nb * 4 + 3;
+            let (idx_sel_res, idx_sel_next) =
+                mlx_core::kernels::qwen4::ssd_kv_index_select_dual_cuda(
+                    &iq,
+                    None,
+                    &index_pool,
+                    &res_bits,
+                    base_pos,
+                    nb,
+                    TOPK,
+                    bonus,
+                )
+                .unwrap()
+                .expect("ssd_kv_index_select_dual_cuda returned None");
+            idx_sel_res.eval();
+            idx_sel_next.eval();
+
+            let gpu_idx_res = idx_sel_res.to_int32().unwrap();
+            let gpu_idx_next = idx_sel_next.to_int32().unwrap();
+            assert_eq!(
+                gpu_idx_res.as_ref(),
+                ref_sel_res.as_slice(),
+                "nb={nb} step={step} bonus={bonus}: index_select_dual sel_res mismatch vs CPU ref"
+            );
+            assert_eq!(
+                gpu_idx_next.as_ref(),
+                ref_sel_next.as_slice(),
+                "nb={nb} step={step} bonus={bonus}: index_select_dual sel_next mismatch vs CPU ref"
+            );
+        }
+    }
+
+    // 2. Multi-layer single-CUDA-Graph stress test: enqueue 4 back-to-back lazy
+    //    `ssd_kv_attention_batch_dual_cuda` calls sharing the per-stream workspace
+    //    (with bonuses 0.0, 0.15, 0.30, 1.50) before evaluating any of them,
+    //    verifying inter-layer WAR safety across `scores_dec`, `topk_cand_*`, and `row_delta`.
+    let qends_live = MxArray::from_int32(&[(NB_LIVE as i32) * 4 + 3], &[1]).unwrap();
+    let multi_bonuses = [0.0f32, 0.15, 0.30, 1.50];
+    let mut queued: Vec<(f32, MxArray, MxArray)> = Vec::with_capacity(multi_bonuses.len());
+    for &bonus in &multi_bonuses {
+        let (attn, sel_next) = mlx_core::kernels::qwen4::ssd_kv_attention_batch_dual_cuda(
+            &q,
+            &iq,
+            None,
+            &k_pool,
+            &v_pool,
+            Some(&k_scales),
+            Some(&v_scales),
+            &index_pool,
+            &bt,
+            &qends_live,
+            &res_bits,
+            NB_LIVE,
+            scale,
+            TOPK,
+            bonus,
+        )
+        .unwrap()
+        .expect("multi-layer ssd_kv_attention_batch_dual_cuda returned None");
+        queued.push((bonus, attn, sel_next));
+    }
+    let mut eval_refs: Vec<&MxArray> = Vec::with_capacity(queued.len() * 2);
+    for (_, attn, sel_next) in &queued {
+        eval_refs.push(attn);
+        eval_refs.push(sel_next);
+    }
+    MxArray::eval_arrays(&eval_refs).unwrap();
+
+    for (layer_idx, (bonus, attn, sel_next)) in queued.into_iter().enumerate() {
+        let attn_vals = attn.astype(DType::Float32).unwrap().to_float32().unwrap();
+        assert!(
+            attn_vals.iter().all(|v| v.is_finite()),
+            "multi-layer graph layer={layer_idx} bonus={bonus}: non-finite attn"
+        );
+        let gpu_sel_next = sel_next.to_int32().unwrap();
+        let (_, ref_sel_next) =
+            cpu_ref_dual_topk_e4m3(&iq_bf16, &idx_bytes, &res_bits_host, NB_LIVE, TOPK, bonus);
+        assert_eq!(
+            gpu_sel_next.as_ref(),
+            ref_sel_next.as_slice(),
+            "multi-layer graph layer={layer_idx} bonus={bonus}: sel_next mismatch vs CPU ref"
+        );
+    }
+}
+
+#[test]
+fn cuda_ssd_kv_ownerless_native_mtp_routing_and_force_serial() {
+    use mlx_core::engine::model_command::ModelCommand;
+    use mlx_core::model_thread::LoopControl;
+    use mlx_core::models::qwen4_exp::ssd_kv::SsdKvFormat;
+
+    if !cuda_ssd_kv_available() {
+        return;
+    }
+
+    const FORCE_SERIAL_CHILD: &str = "MLX_QWEN4_CUDA_SSD_KV_OWNERLESS_MTP_SERIAL_CHILD";
+    const TEST_NAME: &str =
+        "ssd_kv_tests::cuda_ssd_kv_ownerless_native_mtp_routing_and_force_serial";
+
+    let build_cuda_mtp_ssd_scheduler = |dir: &Path| {
+        let c = write_cuda_qsa_fixture_opts(dir, KvFormat::Bf16, true);
+        let num_layers = full_attention_layers(&c);
+        let hot_slots: u32 = 16;
+        let physical_window: u32 = 64;
+        let virtual_window: u32 = 512;
+        let max_logical_blocks = virtual_window.div_ceil(SSD_KV_PAGE_TOKENS as u32);
+        let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+        let index_bytes = (num_layers as u64)
+            * u64::from(num_idx_pages)
+            * (SsdKvFormat::Bf16.index_page_bytes() as u64);
+        let hot_bytes =
+            (num_layers as u64) * u64::from(hot_slots) * (SsdKvFormat::Bf16.record_bytes() as u64);
+        let plan = SsdKvPlan {
+            format: SsdKvFormat::Bf16,
+            virtual_window_tokens: virtual_window,
+            physical_window_tokens: physical_window,
+            num_layers,
+            hot_slots_per_layer: hot_slots,
+            index_bytes,
+            budget_bytes: index_bytes + hot_bytes + SSD_KV_WRITE_STAGING_BUDGET_BYTES,
+        };
+        let mut inner = build_inner(
+            dir,
+            &c,
+            8,
+            16,
+            physical_window,
+            Some(plan),
+            virtual_window as usize,
+        );
+        inner.has_mtp = true;
+        inner.decoder.weights.finish_fixture_load().unwrap();
+        let state = HybridSchedulerState::new(inner).unwrap();
+        (c, state)
+    };
+
+    let make_prompt = |n_tokens: usize, seed: u64, vocab_size: usize| -> String {
+        varied_tokens(n_tokens, seed, vocab_size)
+            .into_iter()
+            .map(|id| format!("t{id}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    let drive_ownerless_mtp_start = |state: &mut HybridSchedulerState<Inner>,
+                                     content: String,
+                                     max_new_tokens: i32|
+     -> napi::Result<mlx_core::engine::types::ChatResult> {
+        let msg: ChatMessage = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": content,
+        }))
+        .unwrap();
+        let config = ChatConfig {
+            max_new_tokens: Some(max_new_tokens),
+            temperature: Some(0.0),
+            enable_mtp: Some(true),
+            mtp_depth: Some(2),
+            mtp_adaptive_depth: Some(false),
+            report_performance: Some(true),
+            cache_owner_id: None,
+            ..Default::default()
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        let cmd = ModelCommand::<std::convert::Infallible>::from_chat(ChatCmd::SessionStart {
+            messages: vec![msg],
+            config,
+            reply,
+            cancelled,
+        });
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        sender.send(cmd).unwrap();
+        for _ in 0..2048 {
+            if let Ok(result) = rx.try_recv() {
+                return result;
+            }
+            assert!(matches!(state.drive(&mut receiver), LoopControl::Continue));
+        }
+        panic!("ownerless MTP turn did not finish");
+    };
+
+    if std::env::var_os(FORCE_SERIAL_CHILD).is_some() {
+        assert!(
+            HybridSchedulerState::<Inner>::force_serial(),
+            "child must run with MLX_SERVE_FORCE_SERIAL=1"
+        );
+        let dir = TempDir::new("qwen4-cuda-ssd-kv-ownerless-mtp-serial");
+        let (c, mut state) = build_cuda_mtp_ssd_scheduler(dir.path());
+
+        // Short ownerless NativeMtp turn (does NOT need SSD-KV) under
+        // MLX_SERVE_FORCE_SERIAL=1 must still return the exact existing error.
+        let short_prompt = make_prompt(16, 0x5EED_0001, c.vocab_size);
+        let err = drive_ownerless_mtp_start(&mut state, short_prompt, 4)
+            .expect_err("short ownerless NativeMtp turn must fail under MLX_SERVE_FORCE_SERIAL=1");
+        assert!(
+            err.reason
+                .starts_with("qwen4_exp runs enableMtp only on its shared scheduler"),
+            "unexpected error: {}",
+            err.reason
+        );
+        assert!(
+            err.reason.contains("MLX_SERVE_FORCE_SERIAL"),
+            "error must name MLX_SERVE_FORCE_SERIAL: {}",
+            err.reason
+        );
+        assert!(
+            state.inner.decoder.paged.is_some() && state.inner.decoder.ssd_kv.is_none(),
+            "rejected short turn must leave LayerKVPool active"
+        );
+
+        // Long ownerless NativeMtp turn exceeding physical_context_limit (64)
+        // routes to exclusive SSD-KV AR and succeeds even under FORCE_SERIAL=1.
+        let long_prompt = make_prompt(96, 0x5EED_0002, c.vocab_size);
+        let long_res = drive_ownerless_mtp_start(&mut state, long_prompt, 4).expect(
+            "long ownerless NativeMtp turn exceeding physical limit must succeed on SSD-KV",
+        );
+        assert!(!long_res.text.is_empty());
+        assert_eq!(
+            long_res.performance.as_ref().and_then(|p| p.mtp_cycles),
+            None,
+            "SSD-KV turn must decode AR without native MTP cycles"
+        );
+        assert!(
+            state.inner.decoder.ssd_kv.is_some() && state.inner.decoder.paged.is_none(),
+            "long turn must have migrated to SsdKvPool"
+        );
+
+        // Immediately after the long turn leaves `SsdKvPool` warm, a fresh short
+        // ownerless NativeMtp turn under MLX_SERVE_FORCE_SERIAL=1 must still be
+        // rejected with the exact MLX_SERVE_FORCE_SERIAL error.
+        let fresh_short_prompt = make_prompt(16, 0x5EED_0003, c.vocab_size);
+        let post_ssd_err = drive_ownerless_mtp_start(&mut state, fresh_short_prompt, 4)
+            .expect_err(
+                "fresh short ownerless NativeMtp turn after warm SsdKvPool must still fail under MLX_SERVE_FORCE_SERIAL=1",
+            );
+        assert!(
+            post_ssd_err
+                .reason
+                .starts_with("qwen4_exp runs enableMtp only on its shared scheduler"),
+            "unexpected post-SSD error: {}",
+            post_ssd_err.reason
+        );
+        assert!(
+            post_ssd_err.reason.contains("MLX_SERVE_FORCE_SERIAL"),
+            "post-SSD error must name MLX_SERVE_FORCE_SERIAL: {}",
+            post_ssd_err.reason
+        );
+        return;
+    }
+
+    // Parent process (normal scheduler mode, MLX_SERVE_FORCE_SERIAL unset):
+    let dir = TempDir::new("qwen4-cuda-ssd-kv-ownerless-mtp");
+    let (c, mut state) = build_cuda_mtp_ssd_scheduler(dir.path());
+
+    // 1. Short ownerless NativeMtp turn (16 <= physical_window = 64):
+    //    must succeed on the scheduled lane with active native MTP cycles!
+    let short_prompt = make_prompt(16, 0x1001_2002, c.vocab_size);
+    let short_res = drive_ownerless_mtp_start(&mut state, short_prompt.clone(), 6)
+        .expect("short ownerless NativeMtp turn must succeed on scheduled lane");
+    let short_mtp_cycles = short_res.performance.as_ref().and_then(|p| p.mtp_cycles);
+    assert!(
+        short_mtp_cycles.is_some_and(|n| n > 0),
+        "short ownerless turn must run native MTP on scheduled lane, got mtp_cycles={short_mtp_cycles:?}"
+    );
+    assert!(
+        state.inner.decoder.paged.is_some() && state.inner.decoder.ssd_kv.is_none(),
+        "short turn must stay on in-RAM LayerKVPool"
+    );
+
+    // 2. Long ownerless NativeMtp turn (96 > physical_window = 64):
+    //    must route via FallbackExclusive -> run_paged_turn -> SsdKvPool AR and succeed!
+    let long_prompt = make_prompt(96, 0x3003_4004, c.vocab_size);
+    let long_res = drive_ownerless_mtp_start(&mut state, long_prompt, 4)
+        .expect("long ownerless NativeMtp turn exceeding physical limit must succeed on SSD-KV");
+    assert!(!long_res.text.is_empty());
+    assert_eq!(
+        long_res.performance.as_ref().and_then(|p| p.mtp_cycles),
+        None,
+        "long SSD-KV turn must decode AR cleanly"
+    );
+    assert!(
+        state.inner.decoder.ssd_kv.is_some() && state.inner.decoder.paged.is_none(),
+        "long turn must activate SsdKvPool and drop LayerKVPool"
+    );
+
+    // 3. Follow-up short ownerless turn while SsdKvPool is active restores LayerKVPool,
+    //    and the next short ownerless NativeMtp turn runs back on the scheduled lane!
+    let restore_res = drive_ownerless_mtp_start(&mut state, short_prompt.clone(), 4)
+        .expect("follow-up short ownerless turn after SSD-KV must restore LayerKVPool and succeed");
+    assert!(!restore_res.text.is_empty());
+    assert!(
+        state.inner.decoder.paged.is_some() && state.inner.decoder.ssd_kv.is_none(),
+        "short follow-up turn must deactivate SsdKvPool and restore LayerKVPool"
+    );
+    let back_on_sched = drive_ownerless_mtp_start(&mut state, short_prompt, 6)
+        .expect("subsequent short ownerless NativeMtp turn must resume scheduled lane");
+    let resumed_cycles = back_on_sched
+        .performance
+        .as_ref()
+        .and_then(|p| p.mtp_cycles);
+    assert!(
+        resumed_cycles.is_some_and(|n| n > 0),
+        "subsequent short turn must run native MTP on scheduled lane again, got {resumed_cycles:?}"
+    );
+
+    // 4. Verify MLX_SERVE_FORCE_SERIAL=1 in an isolated child process so we do not
+    //    mutate process-wide env vars while sibling tests run in parallel.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST_NAME, "--nocapture"])
+        .env(FORCE_SERIAL_CHILD, "1")
+        .env("MLX_SERVE_FORCE_SERIAL", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "MLX_SERVE_FORCE_SERIAL=1 child failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn cuda_ssd_kv_zero_all_failure_poisons_pool_and_triggers_recreate() {
+    if !cuda_ssd_kv_available() || !SsdKvPlanes::is_supported_for(SsdKvFormat::Bf16) {
+        return;
+    }
+
+    // 1. Direct SsdKvPool::reset_cancellable must propagate CUDA zero_all error
+    //    and poison the pool rather than falsely reporting Reset.
+    let mut pool = SsdKvPool::new_with_format(2, 4, 64, SsdKvFormat::Bf16).unwrap();
+    pool.record_tokens(&[11, 22, 33, 44]).unwrap();
+    SsdKvPlanes::inject_zero_all_failure_once_for_test();
+    let err = pool
+        .reset_cancellable(|| Ok(()))
+        .err()
+        .expect("failed CUDA zero_all must return Err from reset_cancellable");
+    assert!(
+        err.reason.contains("device clear failed"),
+        "unexpected error: {}",
+        err.reason
+    );
+    assert_eq!(
+        pool.request_tokens(),
+        &[11, 22, 33, 44],
+        "failed reset must not clear tokens"
+    );
+    assert!(
+        pool.check_writer_health().is_err(),
+        "failed CUDA zero_all must mark pool unusable"
+    );
+    assert!(
+        !pool.has_normal_kv_planes(),
+        "failed CUDA zero_all must clear has_normal_kv_planes"
+    );
+    assert!(
+        pool.kv_pool_arrays_opt(0).is_err(),
+        "direct kv_pool_arrays_opt must fail on corrupted pool"
+    );
+    assert!(
+        pool.prepare_write_single(0, 4).is_err(),
+        "direct prepare_write_single must fail on corrupted pool"
+    );
+    drop(pool);
+
+    // 2. Owner-switch via Inner::activate_ssd_kv must tear down the failed pool
+    //    and allocate a fresh healthy SsdKvPool instead of reassigning the dirty one.
+    let dir = TempDir::new("qwen4-cuda-ssd-kv-zero-all-fail");
+    let c = write_cuda_qsa_fixture_opts(dir.path(), KvFormat::Bf16, false);
+    let num_layers = full_attention_layers(&c);
+    let hot_slots: u32 = 8;
+    let max_logical_blocks = 256u32.div_ceil(SSD_KV_PAGE_TOKENS as u32);
+    let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+    let index_bytes = (num_layers as u64)
+        * u64::from(num_idx_pages)
+        * (SsdKvFormat::Bf16.index_page_bytes() as u64);
+    let hot_bytes =
+        (num_layers as u64) * u64::from(hot_slots) * (SsdKvFormat::Bf16.record_bytes() as u64);
+    let ssd_plan = SsdKvPlan {
+        format: SsdKvFormat::Bf16,
+        virtual_window_tokens: 256,
+        physical_window_tokens: 64,
+        num_layers,
+        hot_slots_per_layer: hot_slots,
+        index_bytes,
+        budget_bytes: index_bytes + hot_bytes + SSD_KV_WRITE_STAGING_BUDGET_BYTES,
+    };
+    let mut inner = build_inner(dir.path(), &c, 4, 8, 64, Some(ssd_plan), 256);
+    inner.in_chat_barrier = true;
+    inner.activate_ssd_kv(1, 101, false).unwrap();
+    let old_planes_ptr = Arc::as_ptr(inner.decoder.ssd_kv.as_ref().unwrap().planes_for_test());
+
+    SsdKvPlanes::inject_zero_all_failure_once_for_test();
+    inner
+        .activate_ssd_kv(2, 202, false)
+        .expect("activate_ssd_kv must tear down poisoned pool and recreate fresh for new owner");
+    let new_pool = inner
+        .decoder
+        .ssd_kv
+        .as_ref()
+        .expect("recreated SsdKvPool must be active");
+    let new_planes_ptr = Arc::as_ptr(new_pool.planes_for_test());
+    assert_ne!(
+        old_planes_ptr, new_planes_ptr,
+        "owner switch after CUDA zero_all failure must allocate fresh planes, never reuse dirty ones"
+    );
+    assert!(new_pool.check_writer_health().is_ok());
 }

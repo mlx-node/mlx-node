@@ -693,6 +693,12 @@ const SAFE_PLE_MAX_RECYCLED_BUFS: usize = 2;
 #[cfg(any(unix, windows))]
 const SAFE_PLE_MAX_RECYCLED_ELEMS: usize = 32 * 1024 * 1024;
 
+/// Maximum per-buffer element capacity kept warm in [`SafePlePool`] once all
+/// turns go idle (2 MiB = 1M `u16` elements). Larger prefill scratch buffers
+/// are dropped on idle so up to 128 MiB of host RAM is returned to the OS.
+#[cfg(any(unix, windows))]
+const SAFE_PLE_IDLE_KEEP_ELEMS: usize = 1024 * 1024;
+
 /// Persistent worker pool serving parallel `mmap`-backed safetensors PLE
 /// gather/decode across prefills without spawning fresh OS threads per turn.
 #[cfg(any(unix, windows))]
@@ -767,6 +773,14 @@ impl SafePlePool {
         if recycled.len() < SAFE_PLE_MAX_RECYCLED_BUFS {
             recycled.push(buf);
         }
+    }
+
+    /// Drop oversized recycled prefill buffers (`> 2 MiB`) once all turns have
+    /// closed, keeping small decode-sized buffers warm while returning up to
+    /// 128 MiB of prefill host decode scratch to the allocator/OS.
+    pub(super) fn trim_idle(&self) {
+        let mut recycled = self.recycled.lock().unwrap_or_else(|e| e.into_inner());
+        recycled.retain(|buf| buf.capacity() <= SAFE_PLE_IDLE_KEEP_ELEMS);
     }
 
     fn submit(&self, job: Arc<SafePleJob>) -> SafePleDecodeHandle {
@@ -1243,6 +1257,15 @@ impl Store {
         let pool = Arc::new(SafePlePool::new());
         self.safe_ple_pool = Some(Arc::clone(&pool));
         pool
+    }
+
+    /// Release oversized recycled safetensors PLE prefill decode buffers
+    /// (`> 2 MiB`) once all turns have closed.
+    pub(in super::super) fn trim_idle_safe_ple_buffers(&self) {
+        #[cfg(any(unix, windows))]
+        if let Some(pool) = &self.safe_ple_pool {
+            pool.trim_idle();
+        }
     }
 
     /// True when `name` is an `mmap`-backed safetensors PLE n-gram shard

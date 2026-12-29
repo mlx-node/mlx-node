@@ -116,6 +116,14 @@ own actions and copies. The Claude models have no number for these yet.
 No check changed a right text. The Claude models ran through the `claude` command, not through the API. A strict judge
 (Claude Opus 5.6, blind) counted the last column. OpenAI and Gemini are not measured yet.
 
+## Icons
+
+The app, the keyboard and the sheets of the two extensions draw the actions and their buttons with `LegatoIcon`
+(`Shared`). It finds a drawing by the name of an SF Symbol, which is what a saved action has, and shows that symbol when it
+has none. The drawings are paths and not pictures, so the keyboard pays almost no memory for them. SF Symbols stay where
+iOS owns the look: bars, swipe actions, menus, Shortcuts, the row of the share sheet, the keys, and where a symbol changes
+with an effect. Many drawings are from [Lucide](https://lucide.dev); its license is in Settings › Licenses.
+
 ## Providers
 
 | Provider | Request                     | Model for checks        | Model for rewrites  | Thinking                   |

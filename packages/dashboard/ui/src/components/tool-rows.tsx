@@ -42,6 +42,7 @@ import type { ChatMode, LiveActivity, TaskLive } from '../lib/chat-types';
 import type { CodeLang } from '../lib/code-lang';
 import { commandProgram, programBrand } from '../lib/command-program';
 import { formatCount, formatNumber } from '../lib/format';
+import { githubCallOf } from '../lib/github-tools';
 import { gmailCallOf } from '../lib/gmail-tools';
 import { imessageCallOf } from '../lib/imessage-tools';
 import { truncateMiddle } from '../lib/labels';
@@ -66,7 +67,7 @@ import {
 import { LINK_ACTIONS, showAgentTab, useAgentTabHost, webViewAvailable } from '../lib/web-view';
 import { visibleText, type WorkCall, workCallOf, workflowFormOf } from '../lib/work-tools';
 import { TaskEvents } from './arc-x/activity-rail/task-events';
-import { CommandMark, ProviderGlyph } from './arc-x/brand-mark/brand-mark';
+import { CommandMark, GithubMark, ProviderGlyph } from './arc-x/brand-mark/brand-mark';
 import { ButtonLink } from './arc-x/button-link/button-link';
 import { CodePanel } from './arc-x/code-panel/code-panel';
 import { diffStateOf, EditDiffs, editCounts } from './arc-x/diff-view/diff-view';
@@ -155,6 +156,7 @@ export const WORK_ICONS: Record<Exclude<WorkCall['kind'], 'run'>, ReactNode> = {
   grep: <Search size={14} strokeWidth={1.75} />,
 };
 
+const GITHUB_MARK = <GithubMark size={14} />;
 const SEARCH_MARK = <Search size={14} strokeWidth={1.75} />;
 const PAGE_MARK = <FileText size={14} strokeWidth={1.75} />;
 const PROVIDER_GLYPHS: Readonly<Record<string, ReactElement>> = {
@@ -204,6 +206,8 @@ export function toolMark(entry: ToolEntry, options: ToolMarkOptions = {}): { key
   }
   const imessage = imessageCallOf(entry);
   if (imessage !== null) return { key: `imessage:${imessage.call.kind}`, icon: IMESSAGE_MARK };
+  const github = githubCallOf(entry);
+  if (github !== null) return { key: `github:${github.call.kind}`, icon: GITHUB_MARK };
   const browser = browserCallOf(entry);
   if (browser !== null) {
     const verb = browserVerb(browser);

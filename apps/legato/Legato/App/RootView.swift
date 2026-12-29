@@ -8,11 +8,12 @@ struct RootView: View {
 
   var body: some View {
     @Bindable var app = app
+    // One set, drawn from the parts of the mark: notes, the slur and a line of the staff.
     TabView(selection: $app.tab) {
-      Tab("Write", systemImage: "pencil.line", value: .write) { WritePage() }
-      Tab("Actions", systemImage: "wand.and.stars", value: .actions) { ActionsPage() }
-      Tab("Words", systemImage: "character.book.closed", value: .words) { WordsPage() }
-      Tab("Settings", systemImage: "gearshape", value: .settings) { SettingsPage() }
+      Tab("Write", image: "TabWrite", value: .write) { WritePage() }
+      Tab("Actions", image: "TabActions", value: .actions) { ActionsPage() }
+      Tab("Words", image: "TabWords", value: .words) { WordsPage() }
+      Tab("Settings", image: "TabSettings", value: .settings) { SettingsPage() }
     }
     .tabViewStyle(.sidebarAdaptable)
     .tint(Theme.foreground)

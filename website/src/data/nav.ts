@@ -1,11 +1,10 @@
-import { DOWNLOAD, RELEASE, REPO } from './links.ts';
+import { DOWNLOAD, REPO } from './links.ts';
 import { packagesIn, type PackageRow } from './packages.ts';
 import type { HeaderSection } from './routes.ts';
 
 /**
- * The header's destinations (B2), as data. SiteTop turns the icon keys into icons and the mark keys into the feature
- * card's picture; scripts/check-site.mjs reads every href here, because a closed menu is not in the built HTML (J6). The
- * `.ts` extensions let plain node import this file.
+ * The header's destinations (B2), as data. SiteTop turns the icon keys into icons; scripts/check-site.mjs reads every
+ * href here, because a closed menu is not in the built HTML (J6). The `.ts` extensions let plain node import this file.
  */
 export interface NavLink {
   label: string;
@@ -19,8 +18,8 @@ export interface NavMenu {
   value: HeaderSection;
   label: string;
   groups: { title: string; links: NavLink[] }[];
-  /** `mark` picks the card's picture in SiteTop: the app icon or the mlx-node mark. */
-  feature?: { title: string; description: string; cta: string; href: string; mark: 'app' | 'engine' };
+  /** SiteTop draws the mlx-node mark on the card. */
+  feature?: { title: string; description: string; cta: string; href: string };
 }
 
 export interface NavPage {
@@ -39,40 +38,64 @@ const packageLink = (row: PackageRow): NavLink => ({
 export const navItems: (NavMenu | NavPage)[] = [
   {
     value: 'product',
-    label: 'Product',
+    label: 'Apps',
+    // Short descriptions: the three groups stand in one row from 768 px.
     groups: [
       {
-        title: 'Features',
+        title: 'Portato',
         links: [
           {
             label: 'Chat and Work',
-            description: 'A local model, or an agent in a folder',
+            description: 'Answers, and work in a folder',
             href: '/#chat-work',
             icon: 'chat',
           },
           {
-            label: 'Control Panel',
-            description: 'Speed, sessions, models and caches',
-            href: '/#control-panel',
-            icon: 'panel',
-          },
-          {
             label: 'iPhone app',
-            description: 'Your own models, from your pocket',
+            description: 'Your models, from your pocket',
             href: '/#iphone',
             icon: 'phone',
           },
           {
+            label: 'Control Panel',
+            description: 'Speed, sessions and caches',
+            href: '/#control-panel',
+            icon: 'panel',
+          },
+          {
             label: 'Remote',
-            description: 'Use your bigger computer from your laptop',
+            description: 'Use your bigger computer',
             href: '/#remote',
             icon: 'remote',
           },
+        ],
+      },
+      {
+        title: 'Legato',
+        links: [
           {
-            label: 'Privacy',
-            description: 'What stays on your device, and what leaves it',
-            href: '/#privacy',
-            icon: 'local',
+            label: 'What it does',
+            description: 'Fix, rewrite and translate',
+            href: '/legato',
+            icon: 'legato',
+          },
+          {
+            label: 'On the Mac',
+            description: 'A bar beside your selection',
+            href: '/legato#mac',
+            icon: 'desk',
+          },
+          {
+            label: 'On the iPhone',
+            description: 'It checks as you type',
+            href: '/legato#iphone',
+            icon: 'keyboard',
+          },
+          {
+            label: 'Computer or key',
+            description: 'Pick the model that answers',
+            href: '/legato#model',
+            icon: 'key',
           },
         ],
       },
@@ -81,15 +104,21 @@ export const navItems: (NavMenu | NavPage)[] = [
         links: [
           {
             label: 'Download',
-            description: 'macOS, and two preview builds',
+            description: 'Every app, for each device',
             href: '/#download',
             icon: 'download',
           },
           {
             label: 'Portato guide',
-            description: 'Install, first run, permissions',
+            description: 'Install and first run',
             href: '/docs/portato',
             icon: 'guide',
+          },
+          {
+            label: 'Privacy',
+            description: 'What stays, and what leaves',
+            href: '/#privacy',
+            icon: 'local',
           },
           {
             label: 'Changelog',
@@ -100,13 +129,6 @@ export const navItems: (NavMenu | NavPage)[] = [
         ],
       },
     ],
-    feature: {
-      title: 'Download for Mac',
-      description: 'Apple Silicon, macOS 26.2 or newer.',
-      cta: 'Open the latest release',
-      href: RELEASE,
-      mark: 'app',
-    },
   },
   {
     value: 'libraries',
@@ -120,7 +142,6 @@ export const navItems: (NavMenu | NavPage)[] = [
       description: 'The open source engine inside Portato. Use it from the terminal, over HTTP or from TypeScript.',
       cta: 'Read the quickstart',
       href: '/docs',
-      mark: 'engine',
     },
   },
   { value: 'docs', label: 'Docs', href: '/docs/portato' },

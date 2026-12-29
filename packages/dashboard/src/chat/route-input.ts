@@ -1071,6 +1071,22 @@ export function gmailConnectInput(body: unknown): GmailConnectInput {
   return Object.hasOwn(record, 'account') ? { account: gmailAccountField(record.account) } : {};
 }
 
+const SWITCHES = {
+  useInChat: 'boolean',
+  useInWork: 'boolean',
+  useInPersonal: 'boolean',
+  askBeforeWeb: 'boolean',
+} as const satisfies Readonly<Record<string, FieldKind>>;
+type Switches = { [Name in keyof typeof SWITCHES]?: boolean };
+
+function switchesOf(record: Record<string, unknown>): Switches {
+  const names = (Object.keys(SWITCHES) as Array<keyof Switches>).filter((name) => Object.hasOwn(record, name));
+  if (names.length === 0) {
+    throw bad('Field "useInChat", "useInWork", "useInPersonal" or "askBeforeWeb" is required.');
+  }
+  return Object.fromEntries(names.map((name) => [name, record[name] as boolean]));
+}
+
 /** `POST /api/gmail/disconnect`: `{account}` disconnects it; no body only finishes the pending Disconnects. */
 export function gmailDisconnectInput(body: unknown): GmailDisconnectInput {
   if (body === undefined || body === null) return {};
@@ -1085,23 +1101,13 @@ export function gmailAccountInput(body: unknown): GmailAccountInput {
 }
 
 /**
- * `PUT /api/gmail/switches`: `{account?, useInChat?, useInWork?, askBeforeWeb?}`, each switch a boolean, at least one
- * switch.
+ * `PUT /api/gmail/switches`: `{account?, useInChat?, useInWork?, useInPersonal?, askBeforeWeb?}`, each switch a boolean,
+ * at least one switch.
  */
 export function gmailSwitchesInput(body: unknown): GmailSwitchesInput {
-  const record = exactBody(
-    body,
-    { account: 'string', useInChat: 'boolean', useInWork: 'boolean', askBeforeWeb: 'boolean' },
-    [],
-  );
-  const input: GmailSwitchesInput = {};
+  const record = exactBody(body, { account: 'string', ...SWITCHES }, []);
+  const input: GmailSwitchesInput = switchesOf(record);
   if (Object.hasOwn(record, 'account')) input.account = gmailAccountField(record.account);
-  if (Object.hasOwn(record, 'useInChat')) input.useInChat = record.useInChat as boolean;
-  if (Object.hasOwn(record, 'useInWork')) input.useInWork = record.useInWork as boolean;
-  if (Object.hasOwn(record, 'askBeforeWeb')) input.askBeforeWeb = record.askBeforeWeb as boolean;
-  if (input.useInChat === undefined && input.useInWork === undefined && input.askBeforeWeb === undefined) {
-    throw bad('Field "useInChat", "useInWork" or "askBeforeWeb" is required.');
-  }
   return input;
 }
 
@@ -1167,18 +1173,11 @@ function isAsciiDigits(text: string): boolean {
 }
 
 /**
- * `PUT /api/imessage/switches`: `{useInChat?, useInWork?, askBeforeWeb?}`, each switch a boolean, at least one switch.
+ * `PUT /api/imessage/switches`: `{useInChat?, useInWork?, useInPersonal?, askBeforeWeb?}`, each switch a boolean, at
+ * least one switch.
  */
 export function imessageSwitchesInput(body: unknown): IMessageSwitchesInput {
-  const record = exactBody(body, { useInChat: 'boolean', useInWork: 'boolean', askBeforeWeb: 'boolean' }, []);
-  const input: IMessageSwitchesInput = {};
-  if (Object.hasOwn(record, 'useInChat')) input.useInChat = record.useInChat as boolean;
-  if (Object.hasOwn(record, 'useInWork')) input.useInWork = record.useInWork as boolean;
-  if (Object.hasOwn(record, 'askBeforeWeb')) input.askBeforeWeb = record.askBeforeWeb as boolean;
-  if (input.useInChat === undefined && input.useInWork === undefined && input.askBeforeWeb === undefined) {
-    throw bad('Field "useInChat", "useInWork" or "askBeforeWeb" is required.');
-  }
-  return input;
+  return switchesOf(exactBody(body, SWITCHES, []));
 }
 
 const IMESSAGE_RC_KEYS: ReadonlySet<string> = new Set([

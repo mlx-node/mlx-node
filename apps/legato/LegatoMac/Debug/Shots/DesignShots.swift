@@ -48,23 +48,19 @@
         }
         VStack(spacing: 0) {
           ChoiceRow(title: "Portato on this Mac", detail: "No key, no code", isPicked: true) {}
-          Divider()
+          RowLine()
           ChoiceRow(title: "Claude", detail: "With your API key", isPicked: false) {}
         }
         .card()
         HStack(spacing: 16) {
           DrawnCheck(size: 24)
           Spinner()
-          Picker("Voice", selection: .constant(0)) {
-            Text("Mac").tag(0)
-            Text("Natural").tag(1)
-          }
-          .pickerStyle(.segmented).fixedSize()
-          Picker("Language", selection: .constant(0)) { Text("Japanese").tag(0) }.fixedSize()
+          Segments(title: "Voice", choices: [(0, "Mac"), (1, "Natural")], picked: .constant(0))
+          SelectField(title: "Language", value: "Japanese") { [] }.fixedSize()
         }
         Toggle("A switch that is on", isOn: .constant(true)).toggleStyle(.desk)
         Toggle("A switch that is off", isOn: .constant(false)).toggleStyle(.desk)
-        TextField("Write here", text: .constant("A text field")).textFieldStyle(.roundedBorder)
+        FieldBox { TextField("Write here", text: .constant("A text field")) }
       }
       .padding(24)
       .frame(width: 520, alignment: .leading)

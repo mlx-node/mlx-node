@@ -7,6 +7,7 @@
   ///     -demo [panel|settings|setup]   invented texts and answers, all in memory. No monitor, no sign in the menu bar.
   ///     -shots <folder> [-only <word>] draws the views of ``Shot`` to PNG files, light and dark, and quits. `-only`
   ///                                    takes those with this word in their name. `-wait <seconds>` waits longer.
+  ///     -frames <folder> [-only <word>] draws each ``Film`` at several times to PNG files, and quits.
   ///     -selfTest <text>               sends the text through three actions and prints what came of them, without a
   ///                                    window. It needs the next argument, and one of the last two.
   ///     -settingsFolder <folder>       `settings.json` is there. Keys and pairings are in memory.
@@ -16,6 +17,7 @@
     static let isDemo = all.contains("-demo")
     static let demoScreen = value(of: "-demo") ?? "panel"
     static let shots = file("-shots")
+    static let frames = file("-frames")
     static let only = value(of: "-only")
     static let wait = value(of: "-wait").flatMap(Double.init).map { Duration.seconds($0) }
     static let selfTest = value(of: "-selfTest")

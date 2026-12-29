@@ -463,9 +463,8 @@ impl QwenStepExecutor<'_> {
 
     fn stream_token(turn: &mut TurnState<QwenScheduledTurn>, token_id: u32, is_reasoning: bool) {
         let payload = &mut turn.payload;
-        let text = match tokenizers::tokenizer::step_decode_stream(
-            payload.tokenizer.inner(),
-            vec![token_id],
+        let text = match payload.tokenizer.inner().step_decode_stream(
+            token_id,
             payload.stream_skip_special,
             &mut payload.decode_ids,
             &mut payload.decode_prefix,
@@ -479,9 +478,8 @@ impl QwenStepExecutor<'_> {
                 payload.decode_prefix_index = 0;
                 let mut replayed = String::new();
                 for &token in &payload.generated_tokens {
-                    if let Ok(Some(text)) = tokenizers::tokenizer::step_decode_stream(
-                        payload.tokenizer.inner(),
-                        vec![token],
+                    if let Ok(Some(text)) = payload.tokenizer.inner().step_decode_stream(
+                        token,
                         payload.stream_skip_special,
                         &mut payload.decode_ids,
                         &mut payload.decode_prefix,

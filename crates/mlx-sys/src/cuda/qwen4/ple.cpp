@@ -23,8 +23,9 @@ static const char qwen4_ple_source[] =
 
 // Persistent per-(device, stream) workspace for Qwen4PleGateConvCuda.
 // Eliminates 2 cudaMallocAsync calls per decode/prefill PLE step, keeps small
-// decode/verify buffers (<= 16 MiB) resident across inter-step idle for CUDA
-// Graph address stability, and releases large prefill buffers on stream idle.
+// decode/verify and moderate prefill buffers (<= 16 MiB) resident across
+// inter-step idle for CUDA Graph address stability, and releases large burst
+// prefill buffers (> 16 MiB) on stream idle.
 constexpr size_t kPleIdleResidentBytes = 16ULL << 20;
 
 struct Qwen4PleWorkspace {

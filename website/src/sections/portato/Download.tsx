@@ -1,12 +1,14 @@
 import { Badge } from '@/components/arc/badge/badge';
 import { ActionLink } from '@/components/arc/blocks/hero-section/hero-content';
-import { RELEASE, TESTFLIGHT } from '@/data/links';
+import { LEGATO_DOWNLOAD, RELEASE, TESTFLIGHT } from '@/data/links';
 import { portatoBuilds, statusLabel, type SupportStatus } from '@/data/models';
+import { LegatoIcon } from '@/legato/Mark';
 import { FactTable, type FactColumn } from '@/ui/FactTable';
 import { JoinedCells, type JoinedCell } from '@/ui/JoinedCells';
 import { SectionHeader } from '@/ui/SectionHeader';
 import { direct, storeAction } from '@/ui/StoreAction';
 import { TermList, type Term } from '@/ui/TermList';
+import { SquareTerminal } from 'lucide-react';
 import type { ReactNode } from 'react';
 
 import l from '../landing.module.css';
@@ -17,6 +19,42 @@ const COLUMNS: FactColumn[] = [
   { key: 'file', label: 'Install from', nowrap: true },
   { key: 'status', label: 'Status' },
   { key: 'notes', label: 'Notes' },
+];
+
+/** The other parts of the hero's score, each with its own way to get it. */
+const FAMILY: { name: string; text: string; href: string; link: string; icon: ReactNode }[] = [
+  {
+    name: 'Portato for iPhone',
+    text: 'Chat, Work and the engine from your pocket. A beta for iOS 26.',
+    href: TESTFLIGHT,
+    link: 'Get the iPhone app',
+    icon: <img src="/portato-icon.png" width={44} height={44} alt="" loading="lazy" />,
+  },
+  {
+    name: 'Legato for Mac',
+    text: 'Fixes and translates what you write in other apps. macOS 26 or newer.',
+    href: LEGATO_DOWNLOAD,
+    link: 'Download Legato',
+    icon: <LegatoIcon size={44} />,
+  },
+  {
+    name: 'Legato for iPhone',
+    text: 'A keyboard with the same help. The public beta is not open yet.',
+    href: '/legato#iphone',
+    link: 'See Legato for iPhone',
+    icon: <LegatoIcon size={44} />,
+  },
+  {
+    name: 'The mlx command',
+    text: 'Models, coding agents and a server in your terminal. One npm install.',
+    href: '/docs',
+    link: 'Read the quickstart',
+    icon: (
+      <span className={styles.tile}>
+        <SquareTerminal size={22} strokeWidth={1.75} aria-hidden="true" />
+      </span>
+    ),
+  },
 ];
 
 const CELLS: JoinedCell[] = [
@@ -118,12 +156,23 @@ export default function Download({ command }: { command: ReactNode }) {
                 Read the Portato guide
               </a>
             </p>
-            <p className={l.note}>
-              Portato for iPhone is a beta on TestFlight, for iOS 26.{' '}
-              <a className={l.link} href={TESTFLIGHT}>
-                Get the iPhone app
-              </a>
-            </p>
+          </div>
+          <div className={styles.block}>
+            <h3 className={l.subheading}>For your other devices and tools</h3>
+            <ul className={styles.family}>
+              {FAMILY.map((item) => (
+                <li key={item.name}>
+                  {item.icon}
+                  <span className={styles.member}>
+                    <b>{item.name}</b>
+                    <span>{item.text}</span>
+                  </span>
+                  <a className={l.link} href={item.href}>
+                    {item.link}
+                  </a>
+                </li>
+              ))}
+            </ul>
           </div>
           <div id="in-the-box" className={styles.block}>
             <h3 id="in-the-box-title" className={l.subheading}>

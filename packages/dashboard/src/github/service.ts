@@ -1,8 +1,9 @@
 /**
- * GitHub on the transport thread: the sign-in check through the GitHub CLI, and the link lookups over HTTPS with the
- * token `gh auth token` hands over. `gh` runs through `runBin` (no shell, stdin closed, its own process group, a
- * deadline) with argument arrays only. The token lives in this object's private state and in the `Authorization`
- * header of requests to api.github.com, nowhere else. Nothing is kept of the answers: the page's store is the cache.
+ * GitHub on the transport thread: the sign-in check through the GitHub CLI, and the link lookups and the reads for
+ * Personal over HTTPS with the token `gh auth token` hands over. `gh` runs through `runBin` (no shell, stdin closed, its
+ * own process group, a deadline) with argument arrays only. The token lives in this object's private state and in the
+ * `Authorization` header of requests to api.github.com, nowhere else. Nothing is kept of the answers: the page's store is
+ * the cache.
  */
 
 import { stat } from 'node:fs/promises';
@@ -15,7 +16,7 @@ import { ghEnv, hostsFile } from './env.js';
 import { buildQuery, type GraphLookup, readBatch } from './graphql.js';
 import { parseAuthStatus, parseVersion, readAdvisory, readToken } from './parse.js';
 import { parseRefKey, refLookupKey, type GhRefParts } from './ref.js';
-import type { GhAuthState, GhRefResult, GhRefsResponse } from './types.js';
+import type { GhAuthKind, GhAuthState, GhRefResult, GhRefsResponse } from './types.js';
 
 export const VERSION_ARGS: readonly string[] = ['--version'];
 export const AUTH_ARGS: readonly string[] = [
@@ -84,6 +85,23 @@ interface Flight {
 const UNAUTHORIZED = Symbol('unauthorized');
 type Asked = Map<string, GhRefResult> | typeof UNAUTHORIZED;
 
+export interface GhRequest {
+  method: 'GET' | 'POST';
+  /** An address of `https://api.github.com`; any other fails. */
+  url: string;
+  /** JSON text, POST only. */
+  body?: string;
+}
+
+/**
+ * What {@link GithubService.request} got. `unsigned`: there is no working sign-in, and nothing was sent or GitHub
+ * refused the token twice. `failed`: the network, a deadline, a body too large, or the caller's signal.
+ */
+export type GhReply =
+  | { kind: 'answer'; status: number; body: unknown; /** Of a refusal. */ resetAt: number | null }
+  | { kind: 'unsigned'; auth: Exclude<GhAuthKind, 'signed-in'> }
+  | { kind: 'failed' };
+
 const FAILED: GhRefResult = { status: 'failed' };
 const MISSING: GhRefResult = { status: 'missing' };
 const UNASKED: GhRefResult = { status: 'unasked' };
@@ -98,6 +116,7 @@ export class GithubService {
   /** The number of the newest check started. */
   #seq = 0;
   #flight: Flight | null = null;
+  #onAuth: (state: GhAuthState) => void = () => {};
 
   constructor(deps: Partial<GithubDeps> = {}) {
     const platform = deps.platform ?? process.platform;
@@ -132,6 +151,11 @@ export class GithubService {
     return this.#current?.token ?? null;
   }
 
+  /** Called with the sign-in state after each check, and when GitHub refuses a token that `gh` called good. */
+  watchAuth(listener: (state: GhAuthState) => void): void {
+    this.#onAuth = listener;
+  }
+
   /** A state from a check that started after this call: one already running is waited for and its answer dropped. */
   async recheck(): Promise<GhAuthState> {
     const after = this.#seq;
@@ -144,9 +168,8 @@ export class GithubService {
 
   /**
    * What GitHub says about each distinct key that passes the scanner, keyed by the strings sent: one GraphQL request
-   * for the pull requests, issues, commits and releases, one REST request per advisory. Not signed in: every entry is
-   * 'unasked' and nothing is sent. A 401 drops the token, checks the sign-in once and asks once more; a second 401 reads as a
-   * refused token.
+   * for the pull requests, issues, commits and releases, one REST request per advisory. Not signed in, or a token
+   * GitHub refuses twice: every entry is 'unasked'.
    */
   async refs(keys: readonly string[]): Promise<GhRefsResponse> {
     const wanted = new Map<string, GhRefParts>();
@@ -155,21 +178,64 @@ export class GithubService {
       const parts = parseRefKey(key);
       if (parts !== null) wanted.set(key, parts);
     }
-    let session = await this.#session();
-    let asked = await this.#ask(wanted, session);
-    if (asked === UNAUTHORIZED) {
-      if (this.#current === session) this.#current = null;
-      session = await this.#session();
-      asked = await this.#ask(wanted, session);
-      if (asked === UNAUTHORIZED) {
-        if (this.#current === session) this.#current = this.#refusedToken(session);
-        return this.#unasked(wanted, 'signed-out', null);
-      }
-    }
+    const { session, answer: asked } = await this.#authorized((token) => this.#ask(wanted, token));
     if (asked === null) return this.#unasked(wanted, session.state.kind, session.state.login);
     const refs = new Map<string, GhRefResult>();
     for (const [key, parts] of wanted) refs.set(key, asked.get(refLookupKey(parts)) ?? FAILED);
     return { auth: session.state.kind, login: session.state.login, refs: Object.fromEntries(refs) };
+  }
+
+  /** One request to GitHub as the signed-in account; `signal` ends it. The token is in no answer. */
+  async request(request: GhRequest, signal?: AbortSignal): Promise<GhReply> {
+    const { session, answer } = await this.#authorized<GhReply>(async (token) => {
+      if (signal?.aborted === true) return { kind: 'failed' };
+      const reply = await apiCall(this.#deps.fetch, new URL(request.url), {
+        method: request.method,
+        body: request.body,
+        token,
+        timeoutMs: this.#deps.fetchMs,
+        signal,
+      });
+      if (!reply.ok) return { kind: 'failed' };
+      if (reply.status === 401) return UNAUTHORIZED;
+      return {
+        kind: 'answer',
+        status: reply.status,
+        body: reply.body,
+        resetAt: resetAtOf(reply.headers, this.#deps.now()),
+      };
+    });
+    if (answer !== null) return answer;
+    const { kind } = session.state;
+    return kind === 'signed-in' ? { kind: 'failed' } : { kind: 'unsigned', auth: kind };
+  }
+
+  /**
+   * `ask` with the token of the sign-in; null when there is none, and nothing was asked. A 401 drops the token, checks
+   * the sign-in once and asks once more; a second 401 reads as a refused token.
+   */
+  async #authorized<T>(
+    ask: (token: string) => Promise<T | typeof UNAUTHORIZED>,
+  ): Promise<{ session: Session; answer: T | null }> {
+    let session = await this.#session();
+    for (let last = false; ; last = true) {
+      const token = session.state.kind === 'signed-in' ? session.token : null;
+      if (token === null) return { session, answer: null };
+      const answer = await ask(token);
+      if (answer !== UNAUTHORIZED) return { session, answer };
+      if (last) {
+        const refused = this.#refusedToken(session);
+        if (this.#current === session) this.#keep(refused);
+        return { session: refused, answer: null };
+      }
+      if (this.#current === session) this.#current = null;
+      session = await this.#session();
+    }
+  }
+
+  #keep(session: Session): void {
+    this.#current = session;
+    this.#onAuth(session.state);
   }
 
   #unasked(wanted: ReadonlyMap<string, GhRefParts>, auth: GhAuthState['kind'], login: string | null): GhRefsResponse {
@@ -225,7 +291,7 @@ export class GithubService {
       };
     }
     if (this.#flight?.seq === seq) this.#flight = null;
-    this.#current = session;
+    this.#keep(session);
     return session;
   }
 
@@ -281,10 +347,8 @@ export class GithubService {
     return ghEnv(this.#deps.base, this.#deps.home, loginPath, this.#deps.platform);
   }
 
-  /** The result of each lookup key, {@link UNAUTHORIZED} on any 401, or null when the session has no token. */
-  async #ask(wanted: ReadonlyMap<string, GhRefParts>, session: Session): Promise<Asked | null> {
-    const token = session.state.kind === 'signed-in' ? session.token : null;
-    if (token === null) return null;
+  /** The result of each lookup key, or {@link UNAUTHORIZED} on any 401. */
+  async #ask(wanted: ReadonlyMap<string, GhRefParts>, token: string): Promise<Asked> {
     const lookups = new Map<string, GhRefParts>();
     for (const parts of wanted.values()) {
       const key = refLookupKey(parts);

@@ -4,6 +4,7 @@
  */
 
 import { BRIEF_LATE_MAX_MS, briefPlan, nextBriefAt } from './brief.js';
+import { isSealedJob, mark } from './marks.js';
 import { firstTime, lastMissed, nextTime, ROUTINE_LATE_MAX_MS, timeAfter } from './plan.js';
 import type { JobPatch, JobRow, MessageRow, PersonalNotices, PersonalStore } from './ports.js';
 import { LATE_MS, plainMessage, plannedAt, reminderText } from './run-end.js';
@@ -322,17 +323,20 @@ export class Clock {
     const now = this.options.now();
     const zone = this.zone();
     const due = store.dueJobs(now);
+    const missed = due.filter((job) => job.plan.type === 'once');
+    const dropped = ends.dropped();
     const rows = [
-      ...due
-        .filter((job) => job.plan.type === 'once')
-        .map((job) => `- ${job.title} (${storedMoment(job.nextAt!, now, zone)})`),
-      ...ends.dropped().map((title) => `- ${title} (stopped)`),
+      ...missed.map((job) => `- ${job.title} (${storedMoment(job.nextAt!, now, zone)})`),
+      ...dropped.map(({ title }) => `- ${title} (stopped)`),
     ];
     // The list first: when a write fails, what is not in it comes late like any other, and nothing is lost.
     if (rows.length > 0) {
       const text = ['This did not happen while Personal was off:', ...rows.slice(0, LIST_ROWS)].join('\n');
       const report = rows.length > LIST_ROWS ? rows.join('\n') : null;
-      store.addMessage({ ...plainMessage('reminder', 'While Personal was off', text), report }, now);
+      const told = store.addMessage({ ...plainMessage('reminder', 'While Personal was off', text), report }, now);
+      // It has no job of its own that could say it.
+      const jobs = [...missed.map((job) => job.id), ...dropped.map((task) => task.jobId)];
+      if (jobs.some((id) => isSealedJob(store, id))) mark(store, 'messages.sealed', told.id);
       ends.forgetDropped();
     }
     for (const job of due) {

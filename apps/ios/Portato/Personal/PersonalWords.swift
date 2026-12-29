@@ -79,6 +79,9 @@ enum PersonalWords {
     switch input.reads {
     case .web: "The web, not your notes"
     case .private: "Your notes and records, not the web"
+    case .mail: "Your mail, not the web"
+    case .messages: "Your messages, not the web"
+    case .github: "GitHub, not the web"
     case .nothing: input.target == nil ? "Only this text" : "Only what it looks at"
     }
   }

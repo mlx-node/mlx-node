@@ -15,7 +15,10 @@ import { GMAIL_ORIGIN, googleRequest, list, record, text, type GoogleReply } fro
 import { header } from '../gmail/message.js';
 import { isGmailId } from '../gmail/result-text.js';
 import { formatDraftText, formatErrorText, type GmailErrorCode } from '../gmail/result-text.js';
-import type { ChatMode } from '../types.js';
+import type { KeyUse } from '../key-use.js';
+import type { SourceGap } from '../source-gap.js';
+import { CHAT_MODES, type ChatMode } from '../types.js';
+import { withoutHidden } from '../web/normalize.js';
 import { GmailBroker, type BrokerSession } from './broker.js';
 import { DRAFTS_MAX, DraftsFullError, DraftsUnreadableError, type ForkLines, GmailDraftStore } from './drafts.js';
 import { startLoopback, type CallbackAnswer, type Loopback } from './loopback.js';
@@ -108,12 +111,12 @@ export interface GmailServiceOptions {
 
 /** What the Chat service hears. */
 export interface GmailHooks {
-  /** Which modes get `mlx_gmail` changed: both agent hosts restart when idle. */
-  servedChanged(): void;
+  /** What `mlx_gmail` reaches changed for these modes: their agent hosts restart when idle, and no other one. */
+  servedChanged(modes: readonly ChatMode[]): void;
   /** Anything in {@link GmailState} changed: the host state is pushed to the page. */
   stateChanged(): void;
   /** A live `mlx_gmail` session key just read mail (fires before the broker sends the reply; false refuses delivery). */
-  mailRead?(key: string): boolean | void;
+  mailRead?(key: string, mode: ChatMode): boolean | void;
   /** Which stored conversations are forks, and of which: a conversation and its forks share their draft records. */
   forks?(): ForkLines;
 }
@@ -201,6 +204,11 @@ function draftStoreError(error: unknown, otherwise: () => Error): Error {
   return otherwise();
 }
 
+function isSwitchedOn(entry: GmailAccountSettings, mode: ChatMode): boolean {
+  if (mode === 'personal') return entry.useInPersonal;
+  return mode === 'chat' ? entry.useInChat : entry.useInWork;
+}
+
 export class GmailService implements GmailSource {
   private readonly opts: GmailServiceOptions;
   private readonly now: () => number;
@@ -225,6 +233,8 @@ export class GmailService implements GmailSource {
   private readonly routes = new Set<Promise<unknown>>();
   private chain: Promise<void> = Promise.resolve();
   private started: Promise<void> | null = null;
+  /** The settings are read: before that nothing is known of the accounts. */
+  private isRead = false;
   private closed = false;
   private closing: Promise<void> | null = null;
   /** Aborted at quit: every request to Google stops. */
@@ -241,8 +251,8 @@ export class GmailService implements GmailSource {
     this.broker = new GmailBroker({
       dir: options.paths.brokerDir,
       platform: options.platform,
-      answer: (session, request, signal) => this.answer(session, request, signal),
-      onMailRead: (key) => this.hooks.mailRead?.(key),
+      answer: async (session, request, signal) => withoutHidden(await this.answer(session, request, signal)),
+      onMailRead: (key, mode) => this.hooks.mailRead?.(key, mode),
     });
   }
 
@@ -258,8 +268,8 @@ export class GmailService implements GmailSource {
   }
 
   /** A key for a session of `mode` that gets `mlx_gmail` now, or null (Gmail off for it, no endpoint). */
-  issueKey(mode: ChatMode): string | null {
-    return this.serves(mode) ? this.broker.issue(mode) : null;
+  issueKey(mode: ChatMode, use: KeyUse = 'session'): string | null {
+    return this.serves(mode) ? this.broker.issue(mode, use) : null;
   }
 
   /** The session's `mlx_gmail` is gone (the session ended or loaded again, the agent exited). */
@@ -309,6 +319,17 @@ export class GmailService implements GmailSource {
     return this.held()
       .filter((entry) => this.isOn(entry, mode))
       .map((entry) => entry.email);
+  }
+
+  /** Why {@link serves} says no. The answer counts only then. */
+  gap(mode: ChatMode): SourceGap {
+    if (!this.isRead) return 'unknown';
+    if (this.opts.client === null) return 'no-access';
+    const held = this.held();
+    const on = held.filter((entry) => isSwitchedOn(entry, mode));
+    if (on.length === 0) return held.some((entry) => !entry.ended) ? 'off' : 'no-access';
+    const waits = on.some((entry) => !entry.ended && (this.live.get(entry.email)?.refreshToken ?? null) === null);
+    return waits ? 'unknown' : 'no-access';
   }
 
   async fresh(): Promise<void> {
@@ -478,7 +499,7 @@ export class GmailService implements GmailSource {
         if (entry === undefined) throw sendError('not-connected');
         targetEmail = entry.email;
       }
-      const before = this.servedKey();
+      const before = this.servedKeys();
       const next = this.snapshot();
       const targets =
         targetEmail === null
@@ -487,6 +508,7 @@ export class GmailService implements GmailSource {
       for (const entry of targets) {
         if (input.useInChat !== undefined) entry.useInChat = input.useInChat;
         if (input.useInWork !== undefined) entry.useInWork = input.useInWork;
+        if (input.useInPersonal !== undefined) entry.useInPersonal = input.useInPersonal;
       }
       if (input.askBeforeWeb !== undefined) next.askBeforeWeb = input.askBeforeWeb;
       try {
@@ -523,11 +545,13 @@ export class GmailService implements GmailSource {
       const entry = id === null ? undefined : this.entry(id);
       let token: string | null = null;
       if (entry !== undefined) {
-        const before = this.servedKey();
+        const before = this.servedKeys();
         token = this.live.get(entry.email)?.refreshToken ?? null;
         this.forget(entry.email);
         this.settings.accounts = this.settings.accounts.map((a) =>
-          a.email === entry.email ? { ...a, cleanup: true, ended: false, useInChat: false, useInWork: false } : a,
+          a.email === entry.email
+            ? { ...a, cleanup: true, ended: false, useInChat: false, useInWork: false, useInPersonal: false }
+            : a,
         );
         if (this.held().length === 0) this.settings.askBeforeWeb = true;
         await writeGmailSettings(this.opts.paths.settings, this.settings).catch(() => {});
@@ -782,6 +806,7 @@ export class GmailService implements GmailSource {
       this.settings = read.settings;
       if (read.legacy) await this.resetLegacy();
       for (const entry of this.held()) this.live.set(entry.email, newLive());
+      this.isRead = true;
       if (this.settings.accounts.some((entry) => entry.cleanup)) {
         void this.exclusive(() => this.runCleanups()).catch(() => {});
       }
@@ -839,6 +864,7 @@ export class GmailService implements GmailSource {
       checkedAt: held ? entry.checkedAt : null,
       useInChat: held && entry.useInChat,
       useInWork: held && entry.useInWork,
+      useInPersonal: held && entry.useInPersonal,
       addedAt: entry.addedAt,
     };
   }
@@ -846,8 +872,7 @@ export class GmailService implements GmailSource {
   private isOn(entry: GmailAccountSettings, mode: ChatMode): boolean {
     if (this.opts.client === null || this.accountStatus(entry) !== 'connected') return false;
     if ((this.live.get(entry.email)?.refreshToken ?? null) === null || !grants(entry.scopes).canRead) return false;
-    if (mode === 'personal') return false;
-    return mode === 'chat' ? entry.useInChat : entry.useInWork;
+    return isSwitchedOn(entry, mode);
   }
 
   private status(): GmailStatus {
@@ -861,22 +886,25 @@ export class GmailService implements GmailSource {
   }
 
   private servesAny(): boolean {
-    return this.serves('chat') || this.serves('work');
+    return CHAT_MODES.some((mode) => this.serves(mode));
   }
 
-  /** Which accounts each mode reaches: when it changes, sessions are told (keys, then a restart when idle). */
-  private servedKey(): string {
-    return `${this.accounts('chat').join(',')}\n${this.accounts('work').join(',')}`;
+  /** Which accounts each mode reaches, in the order of {@link CHAT_MODES}. */
+  private servedKeys(): string[] {
+    return CHAT_MODES.map((mode) => this.accounts(mode).join(','));
   }
 
-  private afterServed(before: string): void {
-    if (this.servedKey() !== before) this.servedChanged();
-    else this.syncKeys();
+  /** The keys follow at once, then the agent hosts of the modes with another list restart when idle. */
+  private afterServed(before: readonly string[]): void {
+    this.syncKeys();
+    const now = this.servedKeys();
+    const moved = CHAT_MODES.filter((_mode, i) => now[i] !== before[i]);
+    if (moved.length > 0) this.hooks.servedChanged(moved);
   }
 
   /** The accounts on for a mode whose access token has `margin` or less left. */
   private dueAccounts(margin: number): string[] {
-    const on = new Set([...this.accounts('chat'), ...this.accounts('work')]);
+    const on = new Set(CHAT_MODES.flatMap((mode) => this.accounts(mode)));
     return [...on].filter((email) => this.accessLeft(email) <= margin);
   }
 
@@ -1039,7 +1067,7 @@ export class GmailService implements GmailSource {
     }
     // From here only local writes: a Cancel waits for them.
     sign.committing = true;
-    const before = this.servedKey();
+    const before = this.servedKeys();
     const item = gmailKeychainAccount(email);
     const newToken = grant.refreshToken;
     const write = await this.race(() => this.opts.secrets.set(item, newToken));
@@ -1059,6 +1087,7 @@ export class GmailService implements GmailSource {
         checkedAt: now,
         useInChat: true,
         useInWork: true,
+        useInPersonal: true,
         ended: false,
         cleanup: false,
         addedAt: now,
@@ -1153,7 +1182,7 @@ export class GmailService implements GmailSource {
   private async loadRefreshToken(email: string): Promise<void> {
     const account = this.live.get(email);
     if (account === undefined || this.entry(email) === undefined) return;
-    const before = this.servedKey();
+    const before = this.servedKeys();
     const read = await this.race(() => this.opts.secrets.get(gmailKeychainAccount(email)));
     if (read.kind !== 'value') {
       account.keychain = 'down';
@@ -1190,7 +1219,7 @@ export class GmailService implements GmailSource {
       this.scheduleRefresh(email, this.opts.retryMs ?? RETRY_MS);
       return 'failed';
     }
-    const before = this.servedKey();
+    const before = this.servedKeys();
     this.setAccess(account, result.grant.accessToken, result.grant.expiresAt);
     if (result.grant.scopes !== null) entry.scopes = result.grant.scopes;
     entry.checkedAt = this.now();
@@ -1281,7 +1310,7 @@ export class GmailService implements GmailSource {
     if (dropKeychain) await this.race(() => this.opts.secrets.delete(gmailKeychainAccount(email)));
     const entry = this.entry(email);
     if (entry === undefined) return;
-    const before = this.servedKey();
+    const before = this.servedKeys();
     this.forget(email);
     this.live.set(email, newLive());
     entry.ended = true;
@@ -1319,12 +1348,6 @@ export class GmailService implements GmailSource {
     this.broker.revokeWhere((mode) => !this.serves(mode));
   }
 
-  /** Which accounts a mode reaches changed: keys follow at once, then both agent hosts restart when idle. */
-  private servedChanged(): void {
-    this.syncKeys();
-    this.hooks.servedChanged();
-  }
-
   /**
    * One call of a live key. The accounts are the ones on for the session's mode now, never the ones its prompt
    * listed: an account turned off, ended or disconnected is not reached, also when the model names it, and every
@@ -1335,7 +1358,10 @@ export class GmailService implements GmailSource {
     const on = this.accounts(session.mode);
     if (on.length === 0) return formatErrorText('needs-token');
     const several = on.length > 1;
-    if (request.tool === 'gmail_draft') return this.draftAccount(session, request, on);
+    if (request.tool === 'gmail_draft') {
+      // A background run only reads, whatever its tool list says.
+      return session.use === 'run' ? formatErrorText('bad-request') : this.draftAccount(session, request, on);
+    }
     const deps = { fetch: this.fetchFn(), baseUrl: this.opts.gmailBase ?? GMAIL_ORIGIN };
     const callSignal = AbortSignal.any([signal, this.life.signal]);
     if (request.tool === 'gmail_read') {
@@ -1439,7 +1465,7 @@ export class GmailService implements GmailSource {
     if (account === undefined) return;
     if (account.refreshTimer !== null) clearTimeout(account.refreshTimer);
     account.refreshTimer = null;
-    const isServed = (): boolean => this.accounts('chat').includes(email) || this.accounts('work').includes(email);
+    const isServed = (): boolean => CHAT_MODES.some((mode) => this.accounts(mode).includes(email));
     if (this.closed || !isServed()) return;
     account.refreshTimer = setTimeout(() => {
       account.refreshTimer = null;

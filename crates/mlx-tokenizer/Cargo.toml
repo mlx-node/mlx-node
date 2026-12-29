@@ -1,0 +1,14 @@
+[package]
+name = "mlx-tokenizer"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+description = "Hugging Face tokenizer with byte offsets into the original text"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+serde_json = { workspace = true }
+tokenizers = { workspace = true }
+unicode-normalization = { workspace = true }

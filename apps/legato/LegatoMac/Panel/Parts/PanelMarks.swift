@@ -23,29 +23,33 @@ private struct KeyHelp: ViewModifier {
   }
 }
 
-/// An icon of the panel, with its name in a help tag.
-struct PanelIcon: View {
+/// An icon of a ``GlideArea``, with its name in a help tag.
+struct PanelIcon<Over: View>: View {
   let name: String
   let icon: String
-  var keys: String?
-  var tint = Theme.secondary
+  let keys: String?
+  let part: String
+  let tint: Color
   let act: () -> Void
+  /// Drawn over the icon.
+  let over: Over
 
-  init(_ name: String, icon: String, keys: String? = nil, tint: Color = Theme.secondary, act: @escaping () -> Void) {
-    (self.name, self.icon, self.keys, self.tint, self.act) = (name, icon, keys, tint, act)
+  /// `part`: for a button whose name changes.
+  init(
+    _ name: String, icon: String, keys: String? = nil, part: String? = nil, tint: Color = Theme.secondary,
+    act: @escaping () -> Void, @ViewBuilder over: () -> Over = { EmptyView() }
+  ) {
+    (self.name, self.icon, self.keys, self.part, self.tint) = (name, icon, keys, part ?? name, tint)
+    (self.act, self.over) = (act, over())
   }
 
   var body: some View {
     Button(action: act) {
-      Image(systemName: icon)
-        .contentTransition(.symbolEffect(.replace))
-        .font(.ui(.callout))
+      LegatoIcon(icon, draws: .onChange).overlay { over }
         .foregroundStyle(tint)
-        .frame(width: Theme.reach, height: Theme.reach)
-        .contentShape(.rect)
+        .frame(width: 30, height: 30)
     }
-    .buttonStyle(.row)
-    .motion(Motion.snappy, value: icon)
+    .buttonStyle(.glide(part))
     .help(name, keys: keys)
     .accessibilityLabel(name)
   }
@@ -61,7 +65,7 @@ struct CopyIcon: View {
     let isCopied = model.copied == id
     PanelIcon(
       isCopied ? "Copied" : "Copy", icon: isCopied ? "checkmark" : "square.on.square",
-      keys: id == PanelAnswer.mainId ? "⌘C" : nil, tint: isCopied ? Theme.success : Theme.secondary
+      keys: id == PanelAnswer.mainId ? "⌘C" : nil, part: "copy", tint: isCopied ? Theme.success : Theme.secondary
     ) {
       model.copy(text, id: id)
     }
@@ -76,13 +80,12 @@ struct SpeakIcon: View {
 
   var body: some View {
     let isOn = model.voice.speaking == id
-    ZStack {
-      PanelIcon(
-        isOn ? "Stop reading" : "Read aloud", icon: isOn ? "stop.fill" : "speaker.wave.2",
-        tint: isOn ? Theme.foreground : Theme.secondary, act: speak
-      )
-      .opacity(isOn && model.voice.isWaiting ? 0 : 1)
-      if isOn, model.voice.isWaiting { ProgressView().controlSize(.mini).allowsHitTesting(false) }
+    let waits = isOn && model.voice.isWaiting
+    PanelIcon(
+      isOn ? "Stop reading" : "Read aloud", icon: isOn ? "stop.fill" : "speaker.wave.2", part: "speak",
+      tint: waits ? .clear : isOn ? Theme.foreground : Theme.secondary, act: speak
+    ) {
+      if waits { ProgressView().controlSize(.mini) }
     }
     .motion(Motion.fast, value: isOn)
   }
@@ -95,12 +98,12 @@ struct SourceLine: View {
   var isSent = true
 
   var body: some View {
-    HStack(alignment: .firstTextBaseline, spacing: 5) {
-      Image(systemName: source.symbol).accessibilityHidden(true)
+    HStack(alignment: .firstTextBaseline, spacing: 6) {
+      LegatoIcon(source.symbol, size: 14)
       Text(source.words).multilineTextAlignment(.trailing)
     }
     .font(.ui(.caption))
-    .foregroundStyle(Theme.secondary)
+    .foregroundStyle(Theme.tertiary)
     .fixedSize(horizontal: false, vertical: true)
     .help(isSent ? source.sentence : "")
     .accessibilityElement(children: .ignore)
@@ -126,7 +129,7 @@ struct HintLine: View {
 
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 8) {
-      Image(systemName: tone.mark).foregroundStyle(tone.color).accessibilityHidden(true)
+      LegatoIcon(tone.mark, size: 15).foregroundStyle(tone.color)
       Text(text).foregroundStyle(Theme.foreground).fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 0)
     }

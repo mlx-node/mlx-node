@@ -70,8 +70,8 @@ Send button (after the page's 5 s Undo) ─▶ POST …/drafts/:call/send {accou
   back as an account Portato holds replaces its tokens and scopes (a sign-in again) and adds no copy; at 5 accounts the
   route refuses with `accounts-full` before the browser opens. One sign-in at a time.
 - `~/.mlx-node/chat/gmail.json` (0600, no token):
-  `{version: 2, askBeforeWeb, accounts: [{email, scopes, checkedAt, useInChat, useInWork, ended, cleanup, addedAt}]}`
-  in add order. An entry with `cleanup: true` is only a pending Disconnect, not an account.
+  `{version: 2, askBeforeWeb, accounts: [{email, scopes, checkedAt, useInChat, useInWork, useInPersonal, ended, cleanup, addedAt}]}`
+  in add order. `useInPersonal` missing in a file means off; an account that is added gets all three on. An entry with `cleanup: true` is only a pending Disconnect, not an account.
 - A version 1 file (the single-account build; Gmail had not shipped) is not carried over: at start Portato revokes the
   token of the old item `mlx-node / gmail` at Google and deletes the item, each once and best effort, and writes the
   empty v2 file. Nothing of it is tried again.
@@ -104,12 +104,17 @@ no token, no Send, no change to the mailbox. On Windows the pipe has libuv's def
 there (not yet tried on Windows). While Gmail is on for Work, the Work agent's tools and shell commands can read mail
 through Portato this way.
 
-More accounts change none of this: a key reaches the accounts on for its mode, and nothing more.
+More accounts change none of this: a key reaches the accounts on for its mode, and nothing more. The key of a background
+run of Personal reads, and `gmail_draft` answers `bad-request` to it.
 
 Chat and Work (`mlx_web` and `mlx_browser`): mail text leaves the computer through `mlx_web` or an `mlx_browser`
 `browser_open` / `browser_type` call only after the person allows that call on its card
 ([below](#web-calls-after-a-mail-read)), or after the person turned **Ask before web search** off. In Work, shell
 commands and other tools still follow the Work permission mode.
+
+Personal opens no card. A conversation of it that read mail is sealed instead: a web search takes only words that the
+user typed ([personal-agent.md](personal-agent.md#mail-messages-and-github)). **Ask before web search** does not change
+that.
 
 ## Platforms
 
@@ -170,7 +175,7 @@ sees `connecting → connected` with no polling):
   status: 'unavailable' | 'not-connected' | 'connecting' | 'connected' | 'access-ended' | 'keychain-error';
   accounts: Array<{ email: string; status: 'connected' | 'access-ended' | 'keychain-error';
     canRead: boolean; canSend: boolean; checkedAt: number | null; useInChat: boolean; useInWork: boolean;
-    addedAt: number }>;   // add order
+    useInPersonal: boolean; addedAt: number }>;   // add order
   askBeforeWeb: boolean;
   signIn: { purpose: 'connect' | 'allow-send'; account: string | null; authUrl: string; startedAt: number;
     expiresAt: number } | null;   // account: null for an Add
@@ -182,20 +187,21 @@ sees `connecting → connected` with no polling):
 // when an account is; else not-connected.
 ```
 
-| Route                                                     | Body                                                | Reply                                        |
-| --------------------------------------------------------- | --------------------------------------------------- | -------------------------------------------- |
-| `GET /api/gmail`                                          | none                                                | `GmailState`                                 |
-| `POST /api/gmail/connect` (Add; `account`: sign in again) | none, or `{account}`                                | `{authUrl, opened, gmail}`                   |
-| `POST /api/gmail/connect/open` (Open again)               | none                                                | `{authUrl, opened, gmail}`                   |
-| `POST /api/gmail/connect/cancel`                          | none                                                | `GmailState`                                 |
-| `POST /api/gmail/allow-send` (asks both scopes again)     | `{account}`                                         | `{authUrl, opened, gmail}`                   |
-| `PUT /api/gmail/switches` (no `account`: every account)   | `{account?, useInChat?, useInWork?, askBeforeWeb?}` | `GmailState`                                 |
-| `POST /api/gmail/disconnect` (none: Finish disconnecting) | `{account}`, or none                                | `GmailState`                                 |
-| `GET /api/gmail/conversations/:id/drafts`                 | none                                                | `{drafts: {[toolCallId]: GmailDraftRecord}}` |
-| `POST /api/gmail/conversations/:id/drafts/:call/send`     | `{account, to, cc?, subject, body, threadId?}`      | `{draft, gmail}`                             |
-| `POST /api/gmail/conversations/:id/drafts/:call/discard`  | none                                                | `{draft, gmail}`                             |
-| `POST /api/gmail/conversations/:id/drafts/:call/not-sent` | none                                                | `{gmail}`                                    |
+| Route                                                     | Body                                                                | Reply                                        |
+| --------------------------------------------------------- | ------------------------------------------------------------------- | -------------------------------------------- |
+| `GET /api/gmail`                                          | none                                                                | `GmailState`                                 |
+| `POST /api/gmail/connect` (Add; `account`: sign in again) | none, or `{account}`                                                | `{authUrl, opened, gmail}`                   |
+| `POST /api/gmail/connect/open` (Open again)               | none                                                                | `{authUrl, opened, gmail}`                   |
+| `POST /api/gmail/connect/cancel`                          | none                                                                | `GmailState`                                 |
+| `POST /api/gmail/allow-send` (asks both scopes again)     | `{account}`                                                         | `{authUrl, opened, gmail}`                   |
+| `PUT /api/gmail/switches` (no `account`: every account)   | `{account?, useInChat?, useInWork?, useInPersonal?, askBeforeWeb?}` | `GmailState`                                 |
+| `POST /api/gmail/disconnect` (none: Finish disconnecting) | `{account}`, or none                                                | `GmailState`                                 |
+| `GET /api/gmail/conversations/:id/drafts`                 | none                                                                | `{drafts: {[toolCallId]: GmailDraftRecord}}` |
+| `POST /api/gmail/conversations/:id/drafts/:call/send`     | `{account, to, cc?, subject, body, threadId?}`                      | `{draft, gmail}`                             |
+| `POST /api/gmail/conversations/:id/drafts/:call/discard`  | none                                                                | `{draft, gmail}`                             |
+| `POST /api/gmail/conversations/:id/drafts/:call/not-sent` | none                                                                | `{gmail}`                                    |
 
+- A paired device may call `PUT /api/gmail/switches`, for Personal as for Chat and Work. Connect and Allow sending stay on the host, and so do the switches of GitHub and iMessage.
 - `opened: false` means no desktop app (dev harness): the page opens `authUrl` itself. Copy link copies `authUrl`.
 - `GmailDraftRecord`: `{state: 'sent', account, messageId, threadId, to, cc?, subject?, body?, at}`,
   `{state: 'unknown', account, to, cc?, subject?, body?, at}`, `{state: 'discarded', at}`, or (only in a reply, never on disk)

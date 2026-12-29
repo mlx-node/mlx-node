@@ -13,6 +13,8 @@ struct ModelPage: View {
 
 /// The sources, for the settings and for the first run.
 struct ModelChooser: View {
+  /// The way to Portato is the main button of the page, as long as no model is ready.
+  var isMain = false
   @Environment(DeskModel.self) private var app
   @State private var isPairing = false
   @State private var asking: Provider?
@@ -30,7 +32,7 @@ struct ModelChooser: View {
   var body: some View {
     let hosts = app.vault.hosts
     RowGroup("On your own computer") {
-      ThisMacRow()
+      ThisMacRow(isMain: isMain)
       ForEach(hosts) { host in
         RowLine()
         ComputerRow(host: host)
@@ -78,9 +80,7 @@ struct SourceButton: View {
   var body: some View {
     Button(action: pick) {
       HStack(alignment: .firstTextBaseline, spacing: 10) {
-        Image(systemName: isPicked ? "largecircle.fill.circle" : "circle").iconColumn(18)
-          .contentTransition(.symbolEffect(.replace))
-          .foregroundStyle(isPicked ? Theme.foreground : Theme.tertiary)
+        RadioMark(isPicked: isPicked)
         VStack(alignment: .leading, spacing: 2) {
           Text(title).font(.ui(.callout, .medium))
           Text(detail).font(.ui(.footnote)).foregroundStyle(tone.color)
@@ -93,13 +93,13 @@ struct SourceButton: View {
       .padding(.vertical, 10)
       .contentShape(.rect)
     }
-    .buttonStyle(.plain)
-    .motion(Motion.press, value: isPicked)
+    .plainButton()
     .accessibilityAddTraits(isPicked ? .isSelected : [])
   }
 }
 
 private struct ThisMacRow: View {
+  let isMain: Bool
   @Environment(DeskModel.self) private var app
   @Environment(PortatoWatch.self) private var portato
   @Environment(\.openURL) private var openURL
@@ -120,7 +120,7 @@ private struct ThisMacRow: View {
           case .ready: EmptyView()
           }
         }
-        .buttonStyle(.portato(.secondary, wide: false, scales: true))
+        .buttonStyle(.portato(isMain && !app.isModelReady(portato) ? .primary : .secondary, wide: false, scales: true))
         .fixedSize()
       }
     }
@@ -171,32 +171,19 @@ struct ModelMenuRow: View {
   @State private var problem: WritingProblem?
 
   private var isForChecks: Bool { path == \.check }
-  private var picked: Binding<String?> {
-    Binding {
-      app.settings.choice(for: provider)[keyPath: path]
-    } set: {
-      app.setModel($0, path, of: provider)
-      // One computer has one model in it, so a check uses the same one.
-      if provider == .portato { app.setModel($0, \.check, of: provider) }
-    }
+  private var picked: String? { app.settings.choice(for: provider)[keyPath: path] }
+
+  private func pick(_ id: String?) {
+    app.setModel(id, path, of: provider)
+    // One computer has one model in it, so a check uses the same one.
+    if provider == .portato { app.setModel(id, \.check, of: provider) }
   }
 
   var body: some View {
     let standard = models.first { isForChecks ? $0.isDefaultForChecks : $0.isDefaultForRewrites }
     VStack(alignment: .leading, spacing: 0) {
       SettingRow(title: title, detail: detail) {
-        ChoiceMenu(title: title, value: name(picked.wrappedValue, standard), picked: picked) {
-          Text(provider == .portato ? "The one that runs there" : standard.map { "Default, \($0.name)" } ?? "Default")
-            .tag(String?.none)
-          Divider()
-          ForEach(models) { model in
-            Text([full(model), model.detail.lowercased()].filter { !$0.isEmpty }.joined(separator: ", "))
-              .tag(String?.some(model.id))
-          }
-          if let id = picked.wrappedValue, !models.contains(where: { $0.id == id }) {
-            Text(name(id, nil)).tag(String?.some(id))
-          }
-        }
+        SelectField(title: title, value: name(picked, standard), search: "Find a model") { groups(standard) }
       }
       if let problem {
         HStack(spacing: 12) {
@@ -208,6 +195,23 @@ struct ModelMenuRow: View {
       }
     }
     .task { await load() }
+  }
+
+  private func groups(_ standard: ModelInfo?) -> [MenuGroup] {
+    let picked = picked
+    let first = MenuRow(
+      id: "", title: provider == .portato ? "The one that runs there" : "Default", note: standard?.name,
+      isPicked: picked == nil
+    ) { pick(nil) }
+    var rows = models.map { model in
+      MenuRow(id: model.id, title: full(model), note: model.detail.isEmpty ? nil : model.detail,
+        isPicked: model.id == picked) { pick(model.id) }
+    }
+    // The provider does not name it any more.
+    if let picked, !models.contains(where: { $0.id == picked }) {
+      rows.append(MenuRow(id: picked, title: name(picked, nil), isPicked: true) {})
+    }
+    return [MenuGroup([first]), MenuGroup(rows)]
   }
 
   private func full(_ model: ModelInfo) -> String { model.build.map { "\(model.name), \($0)" } ?? model.name }

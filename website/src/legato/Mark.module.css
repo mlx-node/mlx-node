@@ -1,0 +1,9 @@
+.icon {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  border-radius: 23%;
+  background: #1a1a1a;
+  color: #f5f5f5;
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 12%);
+}

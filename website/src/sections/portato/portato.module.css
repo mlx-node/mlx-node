@@ -96,6 +96,68 @@
   }
 }
 
+/* One row for each app: its icon, what it is, and the way to get it. */
+.family {
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  padding: 0;
+  list-style: none;
+}
+
+.family li {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-4) var(--space-5);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+.family li + li {
+  border-top: 1px solid var(--border);
+}
+
+.family li > a {
+  grid-column: 2;
+  justify-self: start;
+}
+
+.member {
+  display: grid;
+}
+
+.member b {
+  font-size: var(--text-base);
+  font-weight: 500;
+}
+
+.member span {
+  color: var(--text-secondary);
+}
+
+.tile {
+  display: grid;
+  width: 44px;
+  height: 44px;
+  box-sizing: border-box;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 23%;
+  background: var(--surface);
+}
+
+@media (min-width: 720px) {
+  .family li {
+    grid-template-columns: 44px minmax(0, 1fr) auto;
+  }
+
+  .family li > a {
+    grid-column: 3;
+  }
+}
+
 .icon {
   flex: none;
   width: 64px;

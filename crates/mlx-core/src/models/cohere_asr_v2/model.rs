@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use mlx_tokenizer::Tokenizer;
 use napi::bindgen_prelude::{Env, Error, Float32Array, PromiseRaw, Result};
 use napi_derive::napi;
-use tokenizers::Tokenizer;
 use tokio::sync::oneshot;
 
 use crate::array::MxArray;

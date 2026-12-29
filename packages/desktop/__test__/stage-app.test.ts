@@ -232,7 +232,7 @@ function seedApp(root: string): void {
   );
   write(
     join(dashboard, 'dist', 'chat', 'service.js'),
-    "export const serviceScripts = () => [new URL('./web/server.js', import.meta.url).href, new URL('./gmail/server.js', import.meta.url).href, new URL('./imessage/server.js', import.meta.url).href, new URL('./browser/server.js', import.meta.url).href, new URL('./logins/server.js', import.meta.url).href, new URL('./personal/server.js', import.meta.url).href];\nexport const secrets = () => import('@napi-rs/keyring');\n",
+    "export const serviceScripts = () => [new URL('./web/server.js', import.meta.url).href, new URL('./gmail/server.js', import.meta.url).href, new URL('./imessage/server.js', import.meta.url).href, new URL('./github/server.js', import.meta.url).href, new URL('./browser/server.js', import.meta.url).href, new URL('./logins/server.js', import.meta.url).href, new URL('./personal/server.js', import.meta.url).href];\nexport const secrets = () => import('@napi-rs/keyring');\n",
   );
   write(
     join(dashboard, 'dist', 'chat', 'skills', 'manifest.js'),
@@ -243,6 +243,7 @@ function seedApp(root: string): void {
     'chat/web/server.js',
     'chat/gmail/server.js',
     'chat/imessage/server.js',
+    'chat/github/server.js',
     'chat/browser/server.js',
     'chat/logins/server.js',
     'chat/personal/server.js',
@@ -414,6 +415,7 @@ describe('stageApp', () => {
       join(stage, 'dist', 'chat', 'web', 'server.js'),
       join(stage, 'dist', 'chat', 'gmail', 'server.js'),
       join(stage, 'dist', 'chat', 'imessage', 'server.js'),
+      join(stage, 'dist', 'chat', 'github', 'server.js'),
       join(stage, 'dist', 'chat', 'browser', 'server.js'),
       join(stage, 'dist', 'chat', 'logins', 'server.js'),
       join(stage, 'dist', 'chat', 'personal', 'server.js'),
@@ -571,25 +573,18 @@ describe('stageApp', () => {
     );
   });
 
-  it('refuses a chat/browser/server entry that reaches the native addon', async () => {
-    write(
-      join(root, 'packages', 'dashboard', 'dist', 'chat', 'browser', 'server.js'),
-      "import { getRuntimeCapabilities } from '@mlx-node/core';\nexport default getRuntimeCapabilities;\n",
-    );
-    await expect(stageApp({ repoRoot: root, stageDir: stage })).rejects.toThrow(
-      'dist/chat/browser/server.js reaches @mlx-node/core',
-    );
-  });
-
-  it('refuses a chat/imessage/server entry that reaches the native addon', async () => {
-    write(
-      join(root, 'packages', 'dashboard', 'dist', 'chat', 'imessage', 'server.js'),
-      "import { getRuntimeCapabilities } from '@mlx-node/core';\nexport default getRuntimeCapabilities;\n",
-    );
-    await expect(stageApp({ repoRoot: root, stageDir: stage })).rejects.toThrow(
-      'dist/chat/imessage/server.js reaches @mlx-node/core',
-    );
-  });
+  it.each(['browser', 'imessage', 'github'])(
+    'refuses a chat/%s/server entry that reaches the native addon',
+    async (server) => {
+      write(
+        join(root, 'packages', 'dashboard', 'dist', 'chat', server, 'server.js'),
+        "import { getRuntimeCapabilities } from '@mlx-node/core';\nexport default getRuntimeCapabilities;\n",
+      );
+      await expect(stageApp({ repoRoot: root, stageDir: stage })).rejects.toThrow(
+        `dist/chat/${server}/server.js reaches @mlx-node/core`,
+      );
+    },
+  );
 
   it('refuses a bundled module that reads its own location without a rule for where it lands', async () => {
     write(

@@ -152,6 +152,17 @@ struct Meter: View {
   }
 }
 
+/// The mark of a control or a row. The Mac draws it, and the iPhone app of Portato has no drawings.
+struct MarkIcon: View {
+  let name: String
+  #if os(macOS)
+    var size: CGFloat = 16
+    var body: some View { LegatoIcon(name, size: size) }
+  #else
+    var body: some View { Image(systemName: name) }
+  #endif
+}
+
 struct IconTile: View {
   let systemImage: String
   var tone: Tone = .neutral
@@ -161,14 +172,20 @@ struct IconTile: View {
 
   var body: some View {
     let side = side * (isLarge ? 1.75 : 1)
-    Image(systemName: systemImage)
-      .font(.ui(isLarge ? .title : .body))
-      .contentTransition(.symbolEffect(.replace))
+    icon
       .foregroundStyle(tone.color)
       .frame(width: side, height: side)
       .background(tone.fill, in: .rect(cornerRadius: isLarge ? 18 : 10, style: .continuous))
       .accessibilityHidden(true)
   }
+
+  #if os(macOS)
+    private var icon: some View { MarkIcon(name: systemImage, size: isLarge ? 30 : 18) }
+  #else
+    private var icon: some View {
+      MarkIcon(name: systemImage).font(.ui(isLarge ? .title : .body)).contentTransition(.symbolEffect(.replace))
+    }
+  #endif
 }
 
 /// Who asks, and what it gets.
@@ -179,7 +196,7 @@ struct LinkedTiles: View {
   var body: some View {
     HStack(spacing: 12) {
       IconTile(systemImage: from, isLarge: true)
-      Image(systemName: "link").font(.ui(.subheadline, .medium)).foregroundStyle(Theme.tertiary)
+      MarkIcon(name: "link").font(.ui(.subheadline, .medium)).foregroundStyle(Theme.tertiary)
         .accessibilityHidden(true)
       IconTile(systemImage: to, isLarge: true)
     }
@@ -195,7 +212,7 @@ struct ProblemLine: View {
 
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 8) {
-      Image(systemName: "exclamationmark.triangle").foregroundStyle(tone.color)
+      MarkIcon(name: "exclamationmark.triangle").foregroundStyle(tone.color)
         .accessibilityHidden(true)
       Text(text).foregroundStyle(tone == .danger ? Theme.danger : Theme.foreground)
         .fixedSize(horizontal: false, vertical: true)
@@ -246,7 +263,7 @@ struct CopyButton: View {
       copies += 1
       isCopied = true
     } label: {
-      Image(systemName: isCopied ? "checkmark" : "square.on.square")
+      MarkIcon(name: isCopied ? "checkmark" : "square.on.square")
         .contentTransition(.symbolEffect(.replace))
         .font(.ui(.footnote))
         .foregroundStyle(isCopied ? Theme.success : Theme.secondary)
@@ -254,7 +271,7 @@ struct CopyButton: View {
         .hoverGround()
         .contentShape(.rect)
     }
-    .buttonStyle(.plain)
+    .plainButton()
     .motion(Motion.snappy, value: isCopied)
     .sensoryFeedback(.selection, trigger: copies)
     .accessibilityLabel(isCopied ? "Copied" : label)
@@ -290,6 +307,9 @@ struct DrawnCheck: View {
 }
 
 private struct CheckShape: Shape {
+  /// A check is the same from right to left.
+  nonisolated let layoutDirectionBehavior = LayoutDirectionBehavior.fixed
+
   nonisolated func path(in rect: CGRect) -> Path {
     var path = Path()
     path.move(to: CGPoint(x: rect.minX, y: rect.minY + rect.height * 0.55))

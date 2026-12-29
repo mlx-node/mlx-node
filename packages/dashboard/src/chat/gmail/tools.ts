@@ -169,16 +169,14 @@ export function draftArgs(args: unknown): { threadId: string | null; from: strin
   if (r === null) return null;
   const ok = (v: unknown, optional: boolean): boolean =>
     v === undefined || v === null ? optional : typeof v === 'string';
-  if (
-    !(
-      typeof r.to === 'string' &&
-      r.to.trim() !== '' &&
-      ok(r.subject, false) &&
-      ok(r.body, false) &&
-      ok(r.cc, true) &&
-      ok(r.threadId, true)
-    )
-  ) {
+  if (!(
+    typeof r.to === 'string' &&
+    r.to.trim() !== '' &&
+    ok(r.subject, false) &&
+    ok(r.body, false) &&
+    ok(r.cc, true) &&
+    ok(r.threadId, true)
+  )) {
     return null;
   }
   const from = accountArg(r.from ?? r.account);

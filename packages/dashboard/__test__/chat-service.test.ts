@@ -2929,6 +2929,7 @@ describe('Chat service — Work', () => {
           checkedAt: 1,
           useInChat: false,
           useInWork: true,
+          useInPersonal: false,
           ended: false,
           cleanup: false,
           addedAt: 1,

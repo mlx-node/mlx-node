@@ -19,6 +19,7 @@ import type { CatalogGpuInfo } from '@mlx-node/agent/catalog';
 import type { AgentSessionsReader } from '../agent-sessions/reader.js';
 import type { AppUpdateAction, AppUpdateFeed } from '../app-update.js';
 import type { EndpointReader } from '../chat/agent/endpoint.js';
+import type { GithubAccountService } from '../chat/github-account/service.js';
 import type { GmailService } from '../chat/gmail-account/service.js';
 import type { IMessageService } from '../chat/imessage-account/service.js';
 import type { WorkIndex } from '../chat/index-file.js';
@@ -100,6 +101,8 @@ export interface WorkerApiContext extends ApiPaths {
   exportDir?: string;
   /** Export for debug's snapshots, between the scan and the save. */
   exportSnapshots?: SnapshotStore;
+  /** Resolves when the trace totals hold all but a few rows. Absent where nothing fills them in the background. */
+  traceTotalsSettled?: () => Promise<void>;
 }
 
 /** What the Engine page asks of the app's inference engine. */
@@ -135,6 +138,8 @@ export interface MainApiContext extends ApiPaths {
   images?: ImagesService;
   /** The GitHub CLI: sign-in state and link lookups, in memory only. */
   github?: GithubService;
+  /** GitHub for the agents: the sign-in state with the switch for Personal, and the reads of `mlx_github`. */
+  githubAccount?: GithubAccountService;
   /** 1Password: where the app is, the saved accounts, and Connect through the helper. */
   onePassword?: OnePasswordService;
   /** The Password book: the 1Password logins Portato may ask for, by reference, and its two switches. */

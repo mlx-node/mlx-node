@@ -30,6 +30,8 @@ interface PageLink {
 export class PageLinks {
   /** By normal form. */
   private readonly links = new Map<string, PageLink>();
+  /** What the searches of the session listed, by normal form. */
+  private readonly searched = new Set<string>();
   /** What this turn opened, by the first page of its chain. */
   private opened: { turn: string; byPage: Map<string, Set<string>> } | null = null;
   /** What a run opened. */
@@ -45,7 +47,14 @@ export class PageLinks {
 
   /** Before the result goes into the ledger: an address that is there already is no new link. */
   learn(result: WebResult, ledger: AddressLedger, turn: string | null): void {
-    if (result.kind === 'search') this.known(result.results.map(({ url }) => url));
+    if (result.kind === 'search') {
+      const listed = result.results.map(({ url }) => url);
+      this.known(listed);
+      for (const address of listed) {
+        const normal = normalizeAddress(address);
+        if (normal !== null) this.searched.add(normal);
+      }
+    }
     const page = result.kind === 'page' ? normalizeAddress(result.url) : null;
     if (result.kind !== 'page' || page === null) return;
     const from = this.links.get(page)?.from ?? page;
@@ -53,6 +62,11 @@ export class PageLinks {
       const normal = normalizeAddress(address);
       if (normal !== null && !ledger.has(normal)) this.links.set(normal, { site: siteOf(page), from, turn });
     }
+  }
+
+  wasSearched(address: string): boolean {
+    const normal = normalizeAddress(address);
+    return normal !== null && this.searched.has(normal);
   }
 
   /** The agent wants to open it in this turn: null lets it, a sentence for the model refuses it. */

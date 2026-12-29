@@ -71,7 +71,7 @@ pub fn gguf_tokenizer(first: &Path) -> Result<(Qwen3Tokenizer, u32)> {
     let json = embedded_gpt2_tokenizer_json(&g.metadata)?
         .ok_or_else(|| bad("GGUF lacks a supported embedded tokenizer"))?;
     let bytes = serde_json::to_vec(&json).map_err(|e| bad(e.to_string()))?;
-    let tok = tokenizers::Tokenizer::from_bytes(bytes).map_err(|e| bad(e.to_string()))?;
+    let tok = mlx_tokenizer::Tokenizer::from_bytes(bytes).map_err(|e| bad(e.to_string()))?;
     let template = match g.metadata.get("tokenizer.chat_template") {
         Some(GgufMetaValue::String(t)) => Some(t.clone()),
         _ => None,

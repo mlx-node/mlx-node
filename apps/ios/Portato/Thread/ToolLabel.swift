@@ -138,6 +138,30 @@ struct ToolLabel: Equatable {
       return ToolLabel("envelope.open", Words("Reading", "Read", "Could not read"), "Email thread")
     case "mlx_gmail__gmail_draft":
       return ToolLabel("square.and.pencil", Words("Drafting", "Draft email", "Could not draft"), "")
+    case "mlx_imessage__list_chats":
+      return ToolLabel("message", Words("Listing chats", "Listed chats", "Could not list chats"), "")
+    case "mlx_imessage__get_messages":
+      return ToolLabel("message", Words("Reading a chat", "Read a chat", "Could not read a chat"), "")
+    case "mlx_imessage__search_messages":
+      return ToolLabel(
+        "magnifyingglass", Words("Searching messages", "Searched messages", "Message search failed"), "")
+    case "mlx_imessage__send_message":
+      // Only the computer has the card that sends it.
+      return ToolLabel(
+        "square.and.pencil",
+        Words("Drafting a message", "Message draft. Send it on the computer.", "Could not draft a message"), "")
+    case "mlx_github__github_inbox":
+      return github(Words("Checking GitHub", "Checked GitHub", "Could not check GitHub"), "")
+    case "mlx_github__github_search":
+      guard let query = input.query.string else { return nil }
+      var label = quoted("magnifyingglass", Words("Searching GitHub", "Searched GitHub", "GitHub search failed"), query, "Query")
+      label.icon = .brand("github")
+      return label
+    case "mlx_github__github_read":
+      return github(Words("Reading", "Read", "Could not read"), input.ref.string ?? "on GitHub")
+    case "mlx_github__github_checks":
+      return github(
+        Words("Looking at checks of", "Looked at checks of", "Could not look at checks of"), input.target.string ?? "GitHub")
     case "mlx_logins__list_logins":
       let site = PlainText.oneLine(input.site.string ?? "")
       return ToolLabel("book.closed", nil, "Looking for \(site) in the Password book")
@@ -152,6 +176,12 @@ struct ToolLabel: Equatable {
       if let call = PersonalCall(tool) { return personal(call) }
       return name.hasPrefix("mlx_browser__browser_") ? browser(name, input, tool) : nil
     }
+  }
+
+  private static func github(_ words: Words, _ object: String) -> ToolLabel {
+    var label = ToolLabel("", words, PlainText.oneLine(object))
+    label.icon = .brand("github")
+    return label
   }
 
   /// A call of Personal that runs, failed or only read something. One that made a record is a ``RecordRow``.

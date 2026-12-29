@@ -3661,3 +3661,47 @@ fn fit_initial_pool_plan_falls_back_to_runway_blocks_when_upfront_exceeds_reside
     assert_eq!(stepped.runway_blocks, pool.runway_blocks);
     assert_eq!(stepped.max_blocks, pool.max_blocks);
 }
+
+#[test]
+fn fit_initial_pool_plan_clamps_to_runway_blocks_when_zero_copy_cuda_vmm_active() {
+    use mlx_core::models::qwen4_exp::load_plan::fit_initial_pool_plan_with_zero_copy_vmm;
+
+    let cfn = int8_config();
+    let live_128_fn = LiveMemory {
+        working_set_bytes: 96 * GIB,
+        active_bytes: 65 * GIB,
+        registered_pool_bytes: 0,
+    };
+    let plan = plan_engine(
+        "Qwen4Exp",
+        &cfn,
+        live_128_fn,
+        0,
+        None,
+        false,
+        true,
+        DraftPrice::default(),
+        states_reserve(&cfn, false, 65_536),
+    )
+    .expect("128 GiB Flash-Next plan must succeed");
+    let pool = plan.pool.expect("plan has pool");
+    assert!(
+        pool.initial_blocks > pool.runway_blocks,
+        "MemoryPlan::evaluate must still scale initial_blocks ({}) above runway_blocks ({})",
+        pool.initial_blocks,
+        pool.runway_blocks
+    );
+
+    // Non-VMM (Metal / legacy CUDA) keeps scaled `initial_blocks`.
+    let non_vmm =
+        fit_initial_pool_plan_with_zero_copy_vmm("Qwen4Exp", &cfn, &plan, false).expect("pool");
+    assert_eq!(non_vmm.initial_blocks, pool.initial_blocks);
+
+    // Zero-copy CUDA VMM clamps `initial_blocks` down to `runway_blocks` even
+    // under abundant dynamic budget, preserving `max_blocks` for on-demand growth.
+    let vmm =
+        fit_initial_pool_plan_with_zero_copy_vmm("Qwen4Exp", &cfn, &plan, true).expect("pool");
+    assert_eq!(vmm.initial_blocks, pool.runway_blocks);
+    assert_eq!(vmm.runway_blocks, pool.runway_blocks);
+    assert_eq!(vmm.max_blocks, pool.max_blocks);
+}

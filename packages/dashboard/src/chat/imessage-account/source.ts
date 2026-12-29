@@ -1,5 +1,6 @@
 /** What the agent hosts need from iMessage. Every member but `fresh` reads memory only. */
 
+import type { KeyUse } from '../key-use.js';
 import type { ChatMode } from '../types.js';
 
 export interface IMessageSource {
@@ -7,8 +8,11 @@ export interface IMessageSource {
   serves(mode: ChatMode): boolean;
   /** The host's socket path or pipe `mlx_imessage` asks for reads and draft previews; `''` until it is listening. */
   readonly endpoint: string;
-  /** A new key for one session of `mode` (its `mlx_imessage` env), or null while iMessage is off for it. */
-  issueKey(mode: ChatMode): string | null;
+  /**
+   * A new key for one session of `mode` (its `mlx_imessage` env), or null while iMessage is off for it. A key of a
+   * background run makes no draft.
+   */
+  issueKey(mode: ChatMode, use?: KeyUse): string | null;
   /** The session's `mlx_imessage` is gone: its key reads nothing more. */
   revokeKey(key: string | null): void;
   /** Before a session starts or loads: ensures the broker endpoint is up (bounded, never throws). */

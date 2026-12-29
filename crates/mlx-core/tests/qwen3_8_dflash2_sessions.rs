@@ -737,13 +737,13 @@ fn token_truncator(target: &Path) -> impl Fn(&str, usize) -> String {
         target
     };
     let path = dir.join("tokenizer.json");
-    let tokenizer = tokenizers::Tokenizer::from_file(&path)
+    let tokenizer = mlx_tokenizer::Tokenizer::from_file(&path)
         .unwrap_or_else(|error| panic!("load {}: {error}", path.display()));
     move |text, budget| {
         let encoding = tokenizer
             .encode(text, false)
             .unwrap_or_else(|error| panic!("encode tool result: {error}"));
-        let ids = encoding.get_ids();
+        let ids = encoding.ids();
         if ids.len() <= budget {
             return text.to_string();
         }

@@ -22,6 +22,13 @@ export const routes: RouteMeta[] = [
       'Portato is a desktop app for chat and coding work, with an iPhone app that uses it from your pocket. Models run in the unified memory of an Apple Silicon Mac, an NVIDIA DGX Spark or an NVIDIA RTX Spark. One download has it all, so you need no Node.js and no terminal.',
   },
   {
+    path: '/legato',
+    section: 'product',
+    title: 'Legato',
+    description:
+      'Legato fixes, rewrites and translates text in the app you already write in, on the Mac, the iPhone and the iPad. It works with the model on your own computer, or with your own key for Claude, OpenAI or Gemini.',
+  },
+  {
     path: '/changelog',
     section: 'product',
     title: 'Changelog',

@@ -25,7 +25,9 @@ export type RoutineTarget =
   | { type: 'feed'; url: string }
   | { type: 'folder'; path: string };
 
-export type RoutineReads = 'web' | 'private' | 'nothing';
+export type RoutineReads = 'web' | 'private' | 'mail' | 'messages' | 'github' | 'nothing';
+/** The accounts of the user that a routine or a task can read. */
+export type RoutineSources = Readonly<Record<'mail' | 'messages' | 'github', boolean>>;
 export type RoutineDelivery = 'message' | 'brief' | 'log';
 /** Where a result ends up. `silent`: the brief is off, so what was for it comes as a message without a notification. */
 export type RoutinePlace = RoutineDelivery | 'silent';

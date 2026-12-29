@@ -10,13 +10,31 @@ import { capChars } from '../chat/web/normalize.js';
 import { privateForWeb, withoutUserName } from './evidence.js';
 import { firstTime, isEveryDays, nextTime, planLabel, planProblem } from './plan.js';
 import type { JobRow, NewJob, PersonalStore } from './ports.js';
+import { isAllTyped } from './sealed-web.js';
 import { addressesOf, knownAddresses } from './tool-addresses.js';
-import { answer, numberArg, refuse, refuseCall, textArg, typedNow, type ToolContext } from './tool-context.js';
+import {
+  answer,
+  mayNotShow,
+  numberArg,
+  refuse,
+  refuseCall,
+  textArg,
+  typedNow,
+  type ToolContext,
+} from './tool-context.js';
 import { changedPlan, isRefusal, readOnce, readRepeated, repeats, type Planned, type PlanWords } from './tool-plan.js';
 import { quoted } from './tool-text.js';
 import { wantsChange, wantsReminder, wantsTask } from './tool-wish.js';
-import { PERSONAL_LIMITS, type JobInput, type JobKind, type JobReads, type PersonalRun, type Plan } from './types.js';
-import { localOf, momentLabel } from './zone-time.js';
+import {
+  isAccountSource,
+  PERSONAL_LIMITS,
+  type JobInput,
+  type JobKind,
+  type JobReads,
+  type PersonalRun,
+  type Plan,
+} from './types.js';
+import { dateIn, localOf, momentLabel } from './zone-time.js';
 
 /** Jobs that count against the limit. */
 export const LIVE_STATES = ['on', 'paused', 'draft'] as const;
@@ -48,6 +66,9 @@ const CHANGES_WITH: Readonly<Record<Exclude<JobKind, 'task'>, PersonalToolName>>
 export function jobToChange(ctx: ToolContext, id: string, kind: JobKind): JobRow | string {
   const job = jobOf(ctx.store, id);
   if (job === null) return refuse('not-found', NO_JOB);
+  // The answer has its title.
+  const kept = mayNotShow(ctx, { jobs: [job.id] });
+  if (kept !== null) return kept;
   if (job.kind === kind) return job;
   const how =
     job.kind === 'task'
@@ -144,8 +165,12 @@ export function localText(ctx: ToolContext, at: number): string {
   return `${date}T${time}`;
 }
 
-/** Without a search provider a run cannot read the web. */
-export function webProblem(ctx: ToolContext, reads: JobReads): string | null {
+/** Without a search provider a run cannot read the web, and no run reads an account that is off for Personal. */
+export function readsProblem(ctx: ToolContext, reads: JobReads): string | null {
+  if (isAccountSource(reads)) {
+    const why = ctx.deps.sourceProblem?.(reads) ?? null;
+    return why === null ? null : refuse('source-off', why);
+  }
   if (reads !== 'web' || ctx.deps.webOn()) return null;
   return refuse(
     'no-web',
@@ -155,6 +180,9 @@ export function webProblem(ctx: ToolContext, reads: JobReads): string | null {
 
 /** Why a run that reads the web may not have this text without the user's yes; null when it may. */
 export function privateText(ctx: ToolContext, text: string): string | null {
+  if (ctx.isSealed && !isUsersOwn(ctx, text)) {
+    return "words that the user did not type here, and this chat has text of the user's accounts";
+  }
   const known = knownAddresses(ctx);
   const why = privateForWeb({ text: addressesOf(text, known).rest, typed: ctx.typed, notes: ctx.store.notes() });
   if (why === null) return null;
@@ -164,6 +192,12 @@ export function privateText(ctx: ToolContext, text: string): string | null {
     note: 'words of a note about the user',
   };
   return what[why];
+}
+
+/** Only an address that the user typed counts here: which link of a page the agent picks can say something too. */
+function isUsersOwn(ctx: ToolContext, text: string): boolean {
+  const { rest } = addressesOf(text, knownAddresses({ typed: ctx.typed, addresses: [] }));
+  return isAllTyped(rest, ctx.typed, dateIn(ctx.clock.now, ctx.clock.zone));
 }
 
 export const CLOSED_ADDRESS =
@@ -346,8 +380,8 @@ export function taskStart(ctx: ToolContext, args: PersonalArgs): string {
   const title = textArg(args, 'title')!;
   const reads = textArg(args, 'reads') as JobReads;
   const task = taskFor(ctx, reads, textArg(args, 'task')!);
-  const noWeb = webProblem(ctx, reads);
-  if (noWeb !== null) return noWeb;
+  const unread = readsProblem(ctx, reads);
+  if (unread !== null) return unread;
   const at = startTime(ctx, args);
   if (typeof at === 'string') return at;
   const twin = ctx.store

@@ -25,6 +25,11 @@ export const faq: FaqItem[] = [
       "Yes, for iPhone, as a beta. It pairs with Portato on your computer and gives you its Chat, Work, Images and Engine pages. No model runs on the phone. It needs iOS 26. It is not on the App Store yet, so you install it with TestFlight, Apple's free app for betas.",
   },
   {
+    question: 'What is Legato?',
+    answer:
+      'Legato is a second app for the same model. It fixes, rewrites and translates text in the app where you type: beside a selection on the Mac, and as a keyboard on the iPhone. It also works without Portato, with your own key for Claude, OpenAI or Gemini.',
+  },
+  {
     question: 'Do I need Node.js or a terminal to use Portato?',
     answer:
       'No. Portato bundles the engine, the mlx command and the agent. The first run asks you to pick a model and downloads it. Node.js is needed only for the npm packages.',

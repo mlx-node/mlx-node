@@ -45,17 +45,10 @@
         },
         page("permissions", .permissions, access: PreviewAccess(control: .someApps, mayReadScreen: false)),
         page("permissions-old", .permissions, access: PreviewAccess(control: .none, hasAppList: false)),
-        page("general", .general), page("general-small", .general, size: CGSize(width: 760, height: 480)),
+        page("general", .general),
         page("general-updates", .general, updates: Updates()),
         page("general-update-ready", .general, updates: Updates(.ready("0.2.0"))),
         Shot("settings-licenses") { LicensesSheet() },
-        Shot("settings-app-picker") {
-          AppPicker(known: [], pick: { _ in }) {
-            [ExcludedApp(id: "com.example.letters", name: "Letters")]
-          } installed: {
-            ["Atlas", "Kanzleisoftwareverwaltung", "天气", "Ledger"].map { ExcludedApp(id: $0, name: $0) }
-          }
-        },
         Shot("settings-consent") { ConsentSheet(provider: .claude) },
         Shot("settings-consent-gemini") { ConsentSheet(provider: .gemini) },
         Shot("settings-key") { KeyForm(provider: .openAI) { _ in }.padding(20).frame(width: 580) },
@@ -81,10 +74,11 @@
         ]
       }
       let pages: [SettingsPage] = [
-        .model, .compare, .pill, .shortcuts, .actions, .words, .voice, .apps, .permissions,
+        .model, .compare, .pill, .shortcuts, .actions, .languages, .words, .voice, .apps, .permissions, .general,
       ]
-      let shots = pages.map { mirror("\($0)", $0, change) }
-      return shots + [mirror("action", .actions, draft: arabic, change)]
+      return pages.map { mirror("\($0)", $0, change) } + [mirror("action", .actions, draft: arabic, change)]
+        // The smallest window. Text of a Mac has one size, so this is where a page has the least room.
+        + pages.map { page("small-\($0)", $0, size: CGSize(width: 760, height: 480), change: change) }
     }
 
     private static func mirror(

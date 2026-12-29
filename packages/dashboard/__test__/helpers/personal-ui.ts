@@ -21,6 +21,7 @@ export function personalState(more: Partial<PersonalState> = {}): PersonalState 
     unread: [],
     notSet: null,
     engineElsewhere: null,
+    sources: { mail: false, messages: false, github: false },
     rev: { thread: 1, messages: 1, jobs: 1, notes: 1, activity: 1, settings: 1 },
     ...more,
   };

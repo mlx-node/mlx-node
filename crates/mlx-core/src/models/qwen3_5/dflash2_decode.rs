@@ -2759,7 +2759,7 @@ pub mod tests {
                 }}
             }}"#
         );
-        let tokenizer = tokenizers::Tokenizer::from_bytes(json.as_bytes())
+        let tokenizer = mlx_tokenizer::Tokenizer::from_bytes(json.as_bytes())
             .unwrap_or_else(|error| panic!("fixture tokenizer: {error}"));
         std::sync::Arc::new(
             crate::tokenizer::Qwen3Tokenizer::from_tokenizer(

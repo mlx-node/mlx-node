@@ -415,7 +415,7 @@ pub fn load_qwen4_tokenizer(assets: &Path, is_gguf: bool) -> Result<Qwen3Tokeniz
     if template.is_none() && used_compat {
         template = read_chat_template_in_dir(assets);
     }
-    let raw = tokenizers::Tokenizer::from_bytes(patched_bytes.as_deref().unwrap_or(&bytes))
+    let raw = mlx_tokenizer::Tokenizer::from_bytes(patched_bytes.as_deref().unwrap_or(&bytes))
         .map_err(|e| Error::from_reason(format!("Failed to load tokenizer: {e}")))?;
     Qwen3Tokenizer::from_tokenizer(raw, template)
 }
@@ -662,7 +662,12 @@ impl Inner {
         if let Err(error) = self.promote_store(&mut memory::admit_direct) {
             tracing::warn!("qwen4 residency: the partial store stays: {error}");
         }
+        if crate::array::cuda_memory_pressure_is_tight_now() {
+            self.release_idle_vmm_pool_extents();
+            self.decoder.weights.trim_idle_safe_ple_buffers();
+        }
         crate::array::trim_metal_cache_on_idle();
+        crate::array::trim_cuda_cache_on_idle();
         if !cfg!(any(test, feature = "test-hooks"))
             && !crate::accelerator::host_has_metal()
             && cuda_qwen4_fast_enabled()
@@ -902,7 +907,7 @@ impl ChatBackend for Inner {
                 supports_paged_attention: has_kv,
                 supports_streaming: true,
             })
-        } else if self.has_mtp && self.decoder.paged.is_some() {
+        } else if self.has_mtp && has_kv {
             Some(SpeculativePlan {
                 kind: SpeculativeKind::NativeMtp,
                 supported_input_media: MediaCapabilities::NONE,
@@ -950,29 +955,56 @@ impl ChatBackend for Inner {
         &mut self,
         args: &mut crate::engine::backend::WholeTurnArgs<'_>,
     ) -> Result<crate::engine::backend::TurnOutput> {
+        let was_paged_restore_pending = self.paged_restore_pending;
         self.ensure_kv_pool_restored()?;
+        let explicit_max_new = args
+            .config
+            .explicit_max_new_tokens()
+            .filter(|&m| m > 0)
+            .map(|m| m as usize);
+        let reuse_cache = if args.plan.is_delta {
+            true
+        } else {
+            args.params.reuse_cache
+        };
+        let seq = self.active_seq.unwrap_or(0);
+        let warm_ssd_prefix = self
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .is_some_and(|s| s.check_writer_health().is_ok() && s.has_normal_kv_planes())
+            && reuse_cache
+            && self.ssd_kv_owner == Some((seq, args.params.cache_salt))
+            && self.decoder.media_digests.is_empty()
+            && !self.decoder.history.is_empty()
+            && args.tokens.len() > self.decoder.history.len()
+            && args.tokens.starts_with(&self.decoder.history);
+        let will_use_ssd_kv = self.turn_uses_ssd_kv(
+            args.tokens.len(),
+            explicit_max_new.unwrap_or(0),
+            warm_ssd_prefix,
+        );
+        let force_serial =
+            crate::engine::hybrid_scheduler::HybridSchedulerState::<Self>::force_serial();
+        let allow_ssd_kv_ar_fallback = will_use_ssd_kv
+            || (!force_serial && (self.decoder.ssd_kv.is_some() || was_paged_restore_pending));
         // Native MTP runs only on the scheduled lane; an ownerless MTP request
-        // that lands here would otherwise decode AR under `enableMtp: true`.
+        // that lands here would otherwise decode AR under `enableMtp: true`,
+        // unless it was legitimately routed to the exclusive SSD-KV lane.
         if matches!(
             args.plan.decoder,
             crate::engine::plan::DecoderPlan::Speculative(
                 crate::engine::plan::SpeculativeKind::NativeMtp
             )
         ) && args.params.cache_owner_id.is_empty()
+            && !allow_ssd_kv_ar_fallback
         {
-            return Err(Error::from_reason(
-                if crate::engine::hybrid_scheduler::HybridSchedulerState::<Self>::force_serial() {
-                    "qwen4_exp runs enableMtp only on its shared scheduler, which MLX_SERVE_FORCE_SERIAL turns off; set enableMtp: false or unset MLX_SERVE_FORCE_SERIAL"
-                } else {
-                    "qwen4_exp runs enableMtp only on its shared scheduler, and this ownerless request was routed to the exclusive lane; set enableMtp: false"
-                },
-            ));
+            return Err(Error::from_reason(if force_serial {
+                "qwen4_exp runs enableMtp only on its shared scheduler, which MLX_SERVE_FORCE_SERIAL turns off; set enableMtp: false or unset MLX_SERVE_FORCE_SERIAL"
+            } else {
+                "qwen4_exp runs enableMtp only on its shared scheduler, and this ownerless request was routed to the exclusive lane; set enableMtp: false"
+            }));
         }
-        let explicit_max_new = args
-            .config
-            .explicit_max_new_tokens()
-            .filter(|&m| m > 0)
-            .map(|m| m as usize);
         let clamped_budget = if self.ssd_kv_plan.is_some() {
             let effective_window = self.effective_context_limit().min(u32::MAX as usize) as u32;
             let max_output = crate::engine::scheduler::context_output_budget(
@@ -1001,6 +1033,17 @@ impl ChatBackend for Inner {
         }
         self.turn_explicit_max_new_tokens = explicit_max_new;
         let result = if let Some((ref clamped_params, ref clamped_config)) = clamped_budget {
+            let mut plan = args.plan;
+            if allow_ssd_kv_ar_fallback
+                && matches!(
+                    plan.decoder,
+                    crate::engine::plan::DecoderPlan::Speculative(
+                        crate::engine::plan::SpeculativeKind::NativeMtp
+                    )
+                )
+            {
+                plan.decoder = crate::engine::plan::DecoderPlan::Autoregressive;
+            }
             let mut clamped_args = crate::engine::backend::WholeTurnArgs {
                 tokens: args.tokens,
                 tokenizer: args.tokenizer,
@@ -1008,7 +1051,7 @@ impl ChatBackend for Inner {
                 config: clamped_config,
                 params: clamped_params,
                 thinking: args.thinking,
-                plan: args.plan,
+                plan,
                 sink: args.sink,
                 cancelled: args.cancelled,
                 media: args.media,
@@ -1225,7 +1268,10 @@ impl ChatBackend for Inner {
                 adapter
                     .release_request_and_purge_prefix_cache()
                     .map_err(Error::from_reason)?;
+                self.release_idle_vmm_pool_extents();
             }
+            self.decoder.weights.trim_idle_safe_ple_buffers();
+            crate::array::trim_cuda_cache_on_reset();
             return Ok(());
         }
         self.decoder.reset();
@@ -2088,6 +2134,11 @@ impl Qwen4ExpModel {
                         }
                         decoder.weights.prepare_hot()?;
                         decoder.weights.prepare_post_hot_banks()?;
+                        if !crate::accelerator::host_has_metal()
+                            && crate::accelerator::cuda_ops_available()
+                        {
+                            crate::array::memory::clear_cache();
+                        }
                         let (pool_guard, memory_plan, pool_bytes, ssd_kv_plan) = {
                             let mut growth_guard = Some(
                                 crate::cache_limit::pool_growth_lock()
@@ -2502,7 +2553,8 @@ impl Qwen4ExpModel {
                             context_limits.effective_window_tokens =
                                 ssd_plan.virtual_window_tokens.min(cap);
                             tracing::info!(
-                                "{LABEL} ssd_kv: virtual_window={} tokens (physical_ram={} tokens, hot_slots={}/layer [~{} tokens], index={:.1} MiB, budget={:.1} MiB)",
+                                "{LABEL} ssd_kv: format={:?}, virtual_window={} tokens (physical_ram={} tokens, hot_slots={}/layer [~{} tokens], index={:.1} MiB, budget={:.1} MiB)",
+                                ssd_plan.format,
                                 context_limits.effective_window_tokens,
                                 ssd_plan.physical_window_tokens,
                                 ssd_plan.hot_slots_per_layer,

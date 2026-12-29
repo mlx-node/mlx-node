@@ -74,7 +74,8 @@ const LARGE = split(
   'hundred thousand million billion hundert tausend millionen cent cents mille millions cien ciento cientos mil millones ' +
     'cento milioni milhões honderd duizend miljoen',
 );
-const MONTHS = counted(
+/** Without accents. */
+export const MONTHS: ReadonlyMap<string, number> = counted(
   [
     'january february march april may june july august september october november december',
     'januar februar märz april mai juni juli august september oktober november dezember',
@@ -299,8 +300,8 @@ const NEXT = split(
   'next nächste nächsten nächster nächstes kommende kommenden kommender prochain prochaine próximo próxima prossimo ' +
     'prossima volgende',
 );
-/** Monday is 0. */
-const WEEKDAYS = counted(
+/** Without accents. Monday is 0. */
+export const WEEKDAYS: ReadonlyMap<string, number> = counted(
   [
     'monday tuesday wednesday thursday friday saturday sunday',
     'montag dienstag mittwoch donnerstag freitag samstag sonntag',

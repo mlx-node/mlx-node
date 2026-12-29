@@ -60,6 +60,25 @@
         keychainService: "ai.mlxnode.legato.mac.demo", isReadOnly: true)
     }
 
+    /// Apps of every Mac, and an invented one. The pictures never show what the person has.
+    static let apps = AppSource {
+      [("com.apple.mail", "Mail"), ("com.apple.Notes", "Notes"), ("com.apple.Safari", "Safari")].map(ExcludedApp.init)
+    } installed: {
+      [
+        ("com.apple.iCal", "Calendar"), ("com.example.office", "Kanzleisoftwareverwaltung"),
+        ("com.apple.Preview", "Preview"), ("com.apple.TextEdit", "TextEdit"), ("com.apple.TV", "TV"),
+        ("com.apple.VoiceMemos", "Voice Memos"),
+      ].map(ExcludedApp.init)
+    }
+
+    /// The same apps on a Mac that needs a while to read its folders.
+    static let slowApps = AppSource {
+      apps.running()
+    } installed: {
+      try? await Task.sleep(for: .milliseconds(1800))
+      return await apps.installed()
+    }
+
     /// A selection of an app, as the pill and the panel get it.
     static func selection(_ text: String = PreviewWritingEngine.sampleText, isEditable: Bool = true) -> DeskText {
       var selection = DeskText.preview

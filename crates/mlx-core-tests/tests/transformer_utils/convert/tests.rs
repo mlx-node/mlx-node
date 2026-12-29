@@ -15067,7 +15067,7 @@ async fn fish_atd_recipe_sanitizes_quantizes_copies_mel_calibration_and_loads() 
 #[tokio::test]
 async fn fish_omni_recipe_rejects_drama3_sanitizes_mixed_experts_and_loads() {
     use mlx_core::models::fish_omni::persistence::load_fish_omni_inner;
-    use tokenizers::{AddedToken, Tokenizer, pre_tokenizers::byte_level::ByteLevel};
+    use mlx_tokenizer::{AddedToken, TokenizerSpec, byte_level, byte_level_alphabet};
 
     // 1. Drama 3 rejection (non-null audio_decoder_config) & missing audio_encoder_config
     let drama3_cfg = serde_json::json!({
@@ -15107,34 +15107,31 @@ async fn fish_omni_recipe_rejects_drama3_sanitizes_mixed_experts_and_loads() {
     fs::create_dir_all(&input).unwrap();
 
     // Write minimal tokenizer.json with Fish audio tokens
-    let vocab_map: serde_json::Map<String, serde_json::Value> = ByteLevel::alphabet()
-        .into_iter()
+    let vocab_map: serde_json::Map<String, serde_json::Value> = byte_level_alphabet()
+        .iter()
         .enumerate()
         .map(|(id, c)| (c.to_string(), serde_json::json!(id)))
         .collect();
-    let bpe: tokenizers::models::bpe::BPE = serde_json::from_str(
-        &serde_json::json!({ "type": "BPE", "vocab": vocab_map, "merges": [] }).to_string(),
-    )
-    .unwrap();
-    let mut tok = Tokenizer::new(bpe);
-    tok.with_pre_tokenizer(Some(ByteLevel::new(false, true, true)));
-    tok.with_decoder(Some(ByteLevel::default()));
-    tok.add_tokens([
-        AddedToken::from("<|endoftext|>", true),
-        AddedToken::from("<|im_start|>", true),
-        AddedToken::from("<|im_end|>", true),
-        AddedToken::from("<|audio_start|>", true),
-        AddedToken::from("<|audio_end|>", true),
-        AddedToken::from("<|audio_pad|>", true),
-    ])
-    .unwrap();
+    let bpe = serde_json::json!({ "type": "BPE", "vocab": vocab_map, "merges": [] });
+    let spec = TokenizerSpec::new(bpe)
+        .pre_tokenizer(byte_level(true))
+        .decoder(byte_level(true))
+        .added_tokens([
+            AddedToken::from("<|endoftext|>", true),
+            AddedToken::from("<|im_start|>", true),
+            AddedToken::from("<|im_end|>", true),
+            AddedToken::from("<|audio_start|>", true),
+            AddedToken::from("<|audio_end|>", true),
+            AddedToken::from("<|audio_pad|>", true),
+        ]);
+    fs::write(input.join("tokenizer.json"), spec.to_bytes().unwrap()).unwrap();
+    let tok = spec.build().unwrap();
     let vocab_size = tok.get_vocab_size(true) as i64;
     let pad_id = tok.token_to_id("<|endoftext|>").unwrap() as i32;
     let eos_id = tok.token_to_id("<|im_end|>").unwrap() as i32;
     let audio_start_id = tok.token_to_id("<|audio_start|>").unwrap() as i32;
     let audio_end_id = tok.token_to_id("<|audio_end|>").unwrap() as i32;
     let audio_pad_id = tok.token_to_id("<|audio_pad|>").unwrap() as i32;
-    tok.save(input.join("tokenizer.json"), false).unwrap();
 
     let hidden = 64i64;
     let moe_inter = 64i64;

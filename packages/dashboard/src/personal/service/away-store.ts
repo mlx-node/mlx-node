@@ -1,8 +1,10 @@
 /**
  * The store as the agent of the thread reads it while the engine is on another computer and the notes stay on this one.
- * It still says what happened and when, but it has no words of a note, and none of a run that could read the notes.
+ * It still says what happened and when, but it has no words of a note, and none of a run that could read the notes or
+ * an account of the user.
  */
 
+import { isMarked, isSealedMessage } from '../marks.js';
 import type { MessageRow, PersonalStore } from '../ports.js';
 import type { ActivityItem, PersonalRun } from '../types.js';
 
@@ -16,12 +18,15 @@ export function withoutNotes(store: PersonalStore): PersonalStore {
    */
   const readsNotes = (jobId: string | null): boolean => {
     const job = jobId === null ? null : store.job(jobId);
-    if (job === null || job.reads === 'private') return true;
+    if (job === null || (job.reads !== 'web' && job.reads !== 'nothing')) return true;
     return job.reads === 'nothing' && (job.kind === 'routine' || job.kind === 'task');
   };
-  const isOpenRun = (run: PersonalRun): boolean => !readsNotes(run.jobId) && store.mayRepeatRun(run.id);
-  const isOpenMessage = ({ id, kind, jobId }: MessageRow): boolean =>
-    kind === 'hello' || kind === 'reminder' || (!readsNotes(jobId) && store.mayRepeat(id));
+  const isOpenRun = (run: PersonalRun): boolean =>
+    !readsNotes(run.jobId) && store.mayRepeatRun(run.id) && !isMarked(store, 'runs.sealed', run.id);
+  const isOpenMessage = (row: MessageRow): boolean =>
+    row.kind === 'hello' ||
+    row.kind === 'reminder' ||
+    (!readsNotes(row.jobId) && store.mayRepeat(row.id) && !isSealedMessage(store, row));
 
   const message = (row: MessageRow): MessageRow => {
     if (isOpenMessage(row)) return row;

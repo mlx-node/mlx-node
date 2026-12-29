@@ -30,7 +30,8 @@ const MAX_PATH_CHARS = 2048;
 export const TOOL_DEFINITIONS = [
   {
     name: 'list_chats',
-    description: 'List recent 1:1 and group iMessage/SMS/RCS conversations with resolved contact names and chat.guid.',
+    description:
+      'List recent 1:1 and group iMessage/SMS/RCS conversations with resolved contact names and chat.guid. The "you:" line holds the name and addresses of the user.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -61,7 +62,8 @@ export const TOOL_DEFINITIONS = [
           type: 'string',
           minLength: 1,
           maxLength: MAX_TARGET_CHARS,
-          description: 'The chat.guid from list_chats, or a contact handle (phone number or email)',
+          description:
+            'The chat.guid from list_chats, a contact handle (phone number or email), or "me" for the chat of the user with themself',
         },
         since: {
           type: 'string',
@@ -145,7 +147,7 @@ export const TOOL_DEFINITIONS = [
           type: 'string',
           minLength: 1,
           maxLength: MAX_TARGET_CHARS,
-          description: 'The chat.guid from list_chats, or a recipient phone number or email handle',
+          description: 'The chat.guid from list_chats, a recipient phone number or email handle, or "me" for the user',
         },
         text: {
           type: 'string',

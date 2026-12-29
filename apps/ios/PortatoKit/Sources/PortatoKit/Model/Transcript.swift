@@ -223,7 +223,15 @@ public struct ToolCall: Sendable, Equatable {
     let fields = input.tool_input
     return (inner, fields.string.flatMap { try? JSON(text: $0) } ?? fields)
   }
-  public var isFailed: Bool { status == "failed" || (exitCode ?? 0) != 0 || signal != nil || timedOut }
+  public var isFailed: Bool {
+    status == "failed" || (exitCode ?? 0) != 0 || signal != nil || timedOut || isAccountError
+  }
+  /// The tools of an account answer what went wrong as text, and the agent counts the call as done.
+  private var isAccountError: Bool {
+    guard let output else { return false }
+    let servers = [("GITHUB_ERROR ", "mlx_github__"), ("GMAIL_ERROR ", "mlx_gmail__"), ("IMESSAGE_ERROR ", "mlx_imessage__")]
+    return servers.contains { output.hasPrefix($0.0) && inner.name.hasPrefix($0.1) }
+  }
 
   init(_ json: JSON) {
     id = json.id.string ?? ""

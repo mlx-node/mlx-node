@@ -2719,7 +2719,8 @@ mod mock_backend_tests {
                 "unk_token": "<unk>"
             }
         });
-        let raw_tok = tokenizers::Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap();
+        let raw_tok =
+            mlx_tokenizer::Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap();
         let template = "{% for message in messages %}<|im_start|>{{ message.role }} {% if message.get('reasoning_content') and preserve_thinking %}{{ message.reasoning_content }}</think>{% endif %}{{ message.content }}<|im_end|>{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant {% endif %}";
         let tok =
             Arc::new(Qwen3Tokenizer::from_tokenizer(raw_tok, Some(template.to_string())).unwrap());
@@ -2804,37 +2805,32 @@ mod mock_backend_tests {
     /// `TurnTokenHistory` and preserve split BPE output on Turn 3.
     #[test]
     fn start_continue_start_with_continuation_drift_preserves_split_bpe() {
-        use tokenizers::{AddedToken, Tokenizer, pre_tokenizers::byte_level::ByteLevel};
+        use mlx_tokenizer::{AddedToken, TokenizerSpec, byte_level, byte_level_alphabet};
 
         // Full ByteLevel BPE tokenizer with merge `("a", "b") -> "ab"` so any
         // sentinel string used by `render_live_continuation` round-trips losslessly.
-        let mut vocab: serde_json::Map<String, serde_json::Value> = ByteLevel::alphabet()
-            .into_iter()
+        let mut vocab: serde_json::Map<String, serde_json::Value> = byte_level_alphabet()
+            .iter()
             .enumerate()
             .map(|(id, c)| (c.to_string(), serde_json::json!(id)))
             .collect();
         let ab_id = vocab.len();
         vocab.insert("ab".to_string(), serde_json::json!(ab_id));
-        let model: tokenizers::models::bpe::BPE = serde_json::from_str(
-            &serde_json::json!({
-                "type": "BPE",
-                "vocab": vocab,
-                "merges": [["a", "b"]],
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let mut raw_tok = Tokenizer::new(model);
-        raw_tok.with_pre_tokenizer(Some(ByteLevel::new(false, true, false)));
-        raw_tok.with_post_processor(Some(ByteLevel::new(false, false, false)));
-        raw_tok.with_decoder(Some(ByteLevel::default()));
-        raw_tok
-            .add_special_tokens([
+        let model = serde_json::json!({
+            "type": "BPE",
+            "vocab": vocab,
+            "merges": [["a", "b"]],
+        });
+        let raw_tok = TokenizerSpec::new(model)
+            .pre_tokenizer(byte_level(false))
+            .decoder(byte_level(true))
+            .added_tokens([
                 AddedToken::from("<|im_start|>", true),
                 AddedToken::from("<|im_end|>", true),
                 AddedToken::from("<think>", false),
                 AddedToken::from("</think>", false),
             ])
+            .build()
             .unwrap();
         // Template emits `\n` around `</think>` for historical assistant turns.
         let template = "{% for message in messages %}<|im_start|>{{ message.role }}\n{% if message.get('reasoning_content') and preserve_thinking %}{{ message.reasoning_content }}\n</think>\n{{ message.content }}{% else %}{{ message.content }}{% endif %}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";

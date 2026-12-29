@@ -1,0 +1,636 @@
+/* Legato for Mac at its own sizes (LegatoMac/Panel, LegatoMac/Pill): one raised ground, and hairlines between its parts.
+   The lines are mixed from the ground: in dark, the site's own borders cannot be seen on it. */
+.panel,
+.pill {
+  --edge: color-mix(in oklab, var(--foreground) 8%, var(--surface-raised));
+  --hairline: color-mix(in oklab, var(--foreground) 5%, var(--surface-raised));
+  --over: color-mix(in oklab, var(--foreground) 6.5%, transparent);
+  --down: color-mix(in oklab, var(--foreground) 12%, transparent);
+  color: var(--foreground);
+  font-family: var(--font-body);
+  line-height: 1.4;
+}
+
+.panel {
+  position: relative;
+  isolation: isolate;
+  width: 100%;
+  max-width: 440px;
+  font-size: 13px;
+  text-align: left;
+}
+
+/* The ground is apart from the page on it: when the panel grows, the page is cut to the ground, and its shadow is not. */
+.panel::before {
+  position: absolute;
+  z-index: -1;
+  box-sizing: border-box;
+  border: 1px solid var(--edge);
+  border-radius: 20px;
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-floating);
+  content: '';
+  inset: 0;
+}
+
+.page {
+  container: panel / inline-size;
+  /* The hairlines end at the edge. */
+  clip-path: inset(0 1px);
+}
+
+.tone,
+.chevron {
+  flex: none;
+}
+
+.tone {
+  color: var(--text-secondary);
+}
+
+.tone[data-tone='success'] {
+  color: var(--success);
+}
+
+.tone[data-tone='info'] {
+  color: var(--tone-sky);
+}
+
+.tone[data-tone='violet'] {
+  color: var(--tone-violet);
+}
+
+.tone[data-tone='warning'] {
+  color: var(--warning);
+}
+
+.chevron {
+  color: var(--text-muted);
+}
+
+/* ---------- the head, the text, the languages ---------- */
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 8px 2px;
+}
+
+.name,
+.label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.name {
+  min-height: 32px;
+  padding: 0 10px;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.tools {
+  display: inline-flex;
+  align-items: center;
+}
+
+.tool {
+  display: grid;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  place-items: center;
+  color: var(--text-secondary);
+}
+
+/* One line, as in the app. It fades, so no letter is cut. */
+.source {
+  display: flex;
+  align-items: center;
+  padding: 0 8px 6px;
+  color: var(--text-secondary);
+}
+
+.source p {
+  overflow: hidden;
+  min-width: 0;
+  flex: 1;
+  margin: 0 10px;
+  white-space: nowrap;
+  -webkit-mask-image: linear-gradient(to right, #000 88%, transparent);
+  mask-image: linear-gradient(to right, #000 88%, transparent);
+}
+
+.languages {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 0 8px 6px;
+}
+
+.language {
+  display: inline-flex;
+  min-height: 28px;
+  align-items: center;
+  gap: 5px;
+  padding: 0 10px;
+  font-weight: 500;
+}
+
+/* ---------- an answer ---------- */
+
+.answer,
+.models,
+.foot,
+.reasons li {
+  border-top: 1px solid var(--hairline);
+}
+
+.text {
+  padding: 14px 18px 0;
+  font-size: 15px;
+  line-height: 23px;
+  overflow-wrap: break-word;
+}
+
+.by {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 12px;
+  padding: 8px 18px 6px 10px;
+}
+
+.swap {
+  display: grid;
+  flex: none;
+}
+
+/* The old tools are gone before the new ones come. */
+.swap > * {
+  grid-area: 1 / 1;
+  transition: opacity 200ms 100ms ease-out;
+}
+
+.swap[data-busy] > :first-child,
+.swap:not([data-busy]) > :nth-child(2) {
+  opacity: 0;
+  transition: opacity 100ms ease-out;
+}
+
+.model {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 22px;
+  margin-left: auto;
+  color: var(--text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.model svg {
+  flex: none;
+}
+
+.also {
+  padding: 0 8px;
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.writing {
+  --low: 40%;
+  padding-left: 4px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.done {
+  color: var(--success);
+}
+
+.done path {
+  animation: draw 240ms var(--ease-in-out);
+}
+
+.was {
+  color: var(--danger);
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in oklab, var(--danger) 70%, transparent);
+}
+
+.now {
+  background: color-mix(in oklab, var(--success) 11%, transparent);
+  color: var(--success);
+  text-decoration: none;
+}
+
+.reasons {
+  margin: 14px 0 0;
+  padding: 0;
+  font-size: 12px;
+  list-style: none;
+}
+
+.reasons li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 18px;
+  color: var(--text-secondary);
+}
+
+.reasons li > :first-child {
+  padding: 9px 0;
+  text-wrap: pretty;
+}
+
+.reasons + .by {
+  border-top: 1px solid var(--hairline);
+  padding-top: 6px;
+}
+
+.kind {
+  margin-right: 4px;
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.skip {
+  font-weight: 500;
+}
+
+.models {
+  margin: 0;
+  padding: 11px 18px 12px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.wait {
+  --low: 60%;
+  display: grid;
+  align-content: start;
+  transition: opacity 160ms var(--ease-standard);
+}
+
+.wait i {
+  display: flex;
+  height: 23px;
+  align-items: center;
+}
+
+.wait i::before {
+  width: 100%;
+  height: 10px;
+  border-radius: 5px;
+  background: linear-gradient(to right, var(--edge), var(--surface-muted));
+  content: '';
+  transition:
+    width 160ms var(--ease-standard),
+    height 160ms var(--ease-standard);
+}
+
+.wait i:nth-child(2)::before {
+  width: 86%;
+}
+
+.wait i:nth-child(3)::before {
+  width: 58%;
+}
+
+.wait[data-gone] {
+  opacity: 0;
+}
+
+.wait[data-gone] i::before {
+  width: 100%;
+  height: 23px;
+}
+
+/* The text while the model reads it. */
+.checking {
+  --low: 55%;
+}
+
+/* A light goes over it from the left to the right. */
+.writing,
+.wait,
+.checking {
+  -webkit-mask: linear-gradient(to right, rgb(0 0 0 / var(--low)) 34%, #000 50%, rgb(0 0 0 / var(--low)) 66%) 100% 0 /
+    300% 100%;
+  mask: linear-gradient(to right, rgb(0 0 0 / var(--low)) 34%, #000 50%, rgb(0 0 0 / var(--low)) 66%) 100% 0 / 300% 100%;
+  animation: shimmer 1600ms linear infinite;
+}
+
+/* It is still in the row while the model rests. */
+.swap:not([data-busy]) .writing {
+  animation-play-state: paused;
+}
+
+@keyframes shimmer {
+  to {
+    -webkit-mask-position: 0 0;
+    mask-position: 0 0;
+  }
+}
+
+/* ---------- the foot ---------- */
+
+.foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+}
+
+.compare {
+  display: inline-flex;
+  min-height: 32px;
+  align-items: center;
+  gap: 7px;
+  border-radius: 12px;
+  padding: 0 10px;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.compare[data-on] {
+  background: var(--over);
+  color: var(--foreground);
+}
+
+.buttons {
+  display: inline-flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.button {
+  display: inline-grid;
+  min-height: 32px;
+  box-sizing: border-box;
+  place-items: center;
+  border: 1px solid var(--edge, var(--border));
+  border-radius: 12px;
+  padding: 0 13px;
+  background: transparent;
+  color: var(--foreground);
+  font: 500 13px / 1.4 var(--font-body);
+  white-space: nowrap;
+}
+
+.main {
+  border-color: transparent;
+  background: var(--foreground);
+  color: var(--background);
+}
+
+/* A narrow panel first leaves out what changed, and then the word Compare. */
+@container panel (max-width: 339.98px) {
+  .by .tool:nth-child(4) {
+    display: none;
+  }
+}
+
+@container panel (max-width: 299.98px) {
+  .compare > span {
+    position: absolute;
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+  }
+}
+
+/* ---------- the pill ---------- */
+
+/* With little room the pill gets tighter, and then it has only its icons, which is a choice in the app too. */
+.pillRoom {
+  container: pill / inline-size;
+  width: 100%;
+}
+
+.pill {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  gap: 2px;
+  box-sizing: border-box;
+  border: 1px solid var(--edge);
+  border-radius: 14px;
+  padding: 4px;
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-floating);
+}
+
+.item {
+  display: inline-flex;
+  min-height: 30px;
+  align-items: center;
+  gap: 7px;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: 10px;
+  padding: 0 10px;
+  background: transparent;
+  color: inherit;
+  font: 500 13px / 1.4 var(--font-body);
+  white-space: nowrap;
+}
+
+.item > svg {
+  flex: none;
+}
+
+.item > svg:not([data-tone]) {
+  margin: 0 -3px;
+  color: var(--text-secondary);
+}
+
+.item[data-gone] {
+  visibility: hidden;
+}
+
+.line {
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--edge);
+}
+
+@container pill (max-width: 353.98px) {
+  .item {
+    gap: 5px;
+    padding: 0 6px;
+  }
+
+  .item > svg:not([data-tone]) {
+    margin: 0;
+  }
+
+  .line {
+    margin: 0 1px;
+  }
+}
+
+@container pill (max-width: 303.98px) {
+  .item {
+    padding: 0 9px;
+  }
+
+  .words {
+    position: absolute;
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+  }
+}
+
+/* ---------- how the panel comes ---------- */
+
+/* Out of the pill (LegatoMac/App/DeskPanel.swift): the ground goes from the frame of the pill to its own. The page has
+   its last size from the start, and the ground shows more and more of it. */
+.panel[data-motion='grow'] {
+  animation: travel var(--duration-spring) var(--ease-spring);
+}
+
+.panel[data-motion='grow']::before {
+  animation: ground var(--duration-spring) var(--ease-spring);
+}
+
+.panel[data-motion='grow'] > .page {
+  animation: uncover var(--duration-spring) var(--ease-spring);
+}
+
+.panel[data-motion='grow'] :is(.page > :not(.head), .head > :not(.name), .name:not([data-picked]), .name > .chevron) {
+  animation: show 160ms 60ms var(--ease-standard) backwards;
+}
+
+/* The picked action goes from the pill to the head, where it is a little larger. */
+.panel[data-motion='grow'] .name[data-picked] .label {
+  transform-origin: left center;
+  animation: label var(--duration-spring) var(--ease-spring);
+}
+
+.rest {
+  position: absolute;
+  top: 0;
+  left: 0;
+  opacity: 0;
+  animation: leave 80ms linear;
+  pointer-events: none;
+}
+
+.rest .pill {
+  border-color: transparent;
+  background: none;
+  box-shadow: none;
+}
+
+.panel[data-motion='open'] {
+  animation: open 160ms var(--ease-standard);
+}
+
+.panel[data-motion='change'] .label > span {
+  animation: rise 160ms 50ms var(--ease-standard) backwards;
+}
+
+.panel[data-motion='change'] .label path:not([data-solid]) {
+  animation: draw 240ms var(--ease-in-out);
+}
+
+.panel[data-motion='change'] .label path[data-solid] {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: fill 240ms var(--ease-in-out);
+}
+
+@keyframes travel {
+  from {
+    transform: translate(var(--x), var(--y));
+  }
+}
+
+@keyframes ground {
+  from {
+    right: calc(100% - var(--w));
+    bottom: calc(100% - var(--h));
+    border-radius: 14px;
+  }
+}
+
+@keyframes uncover {
+  from {
+    clip-path: inset(0 calc(100% - var(--w)) calc(100% - var(--h)) 0 round 14px);
+  }
+
+  to {
+    clip-path: inset(0 0 0 0 round 20px);
+  }
+}
+
+@keyframes label {
+  from {
+    transform: translate(var(--icon-x), var(--icon-y)) scale(0.94);
+  }
+}
+
+@keyframes show {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes leave {
+  from {
+    opacity: 1;
+  }
+}
+
+@keyframes open {
+  from {
+    opacity: 0;
+    transform: translateY(-5px) scale(0.97);
+  }
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+}
+
+@keyframes draw {
+  from {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+  }
+
+  to {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes fill {
+  from {
+    opacity: 0;
+    transform: scale(0.6);
+  }
+}
+
+/* The demo gives a panel no motion there (DeskDemo.tsx). */
+@media (prefers-reduced-motion: reduce) {
+  .done path {
+    animation: none;
+  }
+}

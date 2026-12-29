@@ -97,7 +97,7 @@ struct PairPages: View {
   }
 
   var body: some View {
-    ZStack(alignment: .top) { content.id(page).transition(.stage) }
+    ZStack(alignment: .top) { content.id(page).transition(.page(from: CGSize(width: 24, height: 0))) }
       .frame(width: 460, height: 480, alignment: .top)
       .motion(Motion.smooth, value: page)
       .clipped()
@@ -148,8 +148,7 @@ struct PairPages: View {
     case .failed:
       if case .failed(let problem) = stage {
         PairStep(title: problem.title(name), text: problem.advice(name)) {
-          Image(systemName: "exclamationmark.triangle").font(.display(.largeTitle)).foregroundStyle(Theme.danger)
-            .accessibilityHidden(true)
+          LegatoIcon("exclamationmark.triangle", size: 36).foregroundStyle(Theme.danger)
         } actions: {
           if problem.needsNewCode {
             Button("Back", action: cancel).buttonStyle(.portato(wide: false, scales: true))

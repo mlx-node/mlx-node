@@ -88,11 +88,14 @@ inline uint32_t nv_persistent_grid(
 }
 
 // Persistent per-(device, stream) workspace for Qwen4MoeNvfp4Cuda.
-// Keeps decode/verify workspaces (<= 32 MiB) resident for CUDA Graph pointer
-// stability and releases large prefill workspaces on stream idle.
+// Keeps decode/verify workspaces (`m1_*`, `few_*`) and moderate prefill
+// workspaces (`<= 32 MiB`) resident for CUDA Graph pointer stability and zero
+// cold-realloc churn across back-to-back prefills, releasing only oversized
+// burst prefill buffers (`> 32 MiB`) on stream idle.
 struct Qwen4MoeNvfp4Workspace {
   std::mutex mu;
   uint64_t use_gen = 0;
+  uint64_t pf_use_gen = 0;
 
   // M == 1 decode buffer
   int cap_m1_k = 0;
@@ -171,6 +174,12 @@ struct Qwen4MoeNvfp4Workspace {
     cap_pf_i = 0;
     cap_pf_tiles = 0;
     cap_pf_fp4 = false;
+  }
+
+  void release_idle_locked() {
+    if (prefill_bytes_locked() > kNvIdleResidentBytes) {
+      reset_prefill_locked();
+    }
   }
 
   void reset_all_locked() {
@@ -341,6 +350,7 @@ Qwen4MoeNvfp4Workspace& get_nv_workspace(int dev, int stream_idx) {
       for (auto* ws : entries) {
         std::lock_guard<std::mutex> lk(ws->mu);
         ++ws->use_gen;
+        ++ws->pf_use_gen;
         ws->reset_all_locked();
       }
     });
@@ -731,7 +741,7 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
     const int max_cold = std::min(E_, P) + 1;
     const int max_tiles = max_hot + max_cold;
 
-    uint64_t my_gen = 0;
+    uint64_t my_pf_gen = 0;
     size_t pf_bytes = 0;
     std::optional<array> st_ref, sw_ref, p2s_ref, te_ref, tb_ref, tnd_ref, nt_ref;
     std::optional<array> xq_ref, xs_ref, xig_ref, mq_ref, ms_ref, acc_ref;
@@ -739,7 +749,8 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
     {
       std::lock_guard<std::mutex> lk(ws.mu);
       ws.ensure_prefill_locked(M, P, H_, I_, max_tiles, use_fp4, encoder);
-      my_gen = ++ws.use_gen;
+      ++ws.use_gen;
+      my_pf_gen = ++ws.pf_use_gen;
       pf_bytes = ws.prefill_bytes_locked();
       st_ref = ws.pf_sorted_tokens;
       sw_ref = ws.pf_sorted_weights;
@@ -758,11 +769,10 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
       dn_ref = ws.pf_down_out;
     }
     if (pf_bytes > kNvIdleResidentBytes) {
-      encoder.add_completed_handler([&ws, my_gen]() {
+      encoder.add_completed_handler([&ws, my_pf_gen]() {
         std::lock_guard<std::mutex> lk(ws.mu);
-        if (ws.use_gen == my_gen &&
-            ws.prefill_bytes_locked() > kNvIdleResidentBytes) {
-          ws.reset_prefill_locked();
+        if (ws.pf_use_gen == my_pf_gen) {
+          ws.release_idle_locked();
         }
       });
     }

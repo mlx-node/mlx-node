@@ -8,8 +8,8 @@ final class PanelController {
   enum Place {
     /// Under a selection, or over it.
     case beside(CGRect)
-    /// In the place of the pill.
-    case pill(CGRect, selection: CGRect?)
+    /// In the place of the pill, and out of it.
+    case pill(PillPick, selection: CGRect?)
     /// Under the mark in the menu bar.
     case mark(CGRect)
     case pointer
@@ -55,7 +55,9 @@ final class PanelController {
 
   /// The app under the panel gets the keys. A panel that is not pinned closes. False: it had none.
   func giveUpKeys() -> Bool {
-    guard let window, window.isKeyWindow else { return false }
+    let hasKeys = hasKeys
+    MenuCenter.shared.close(of: window)
+    guard let window, hasKeys else { return false }
     if !model.isPinned {
       close()
     } else {
@@ -73,7 +75,8 @@ final class PanelController {
     let mouse = CGRect(origin: NSEvent.mouseLocation, size: .zero)
     let anchor: CGRect? =
       switch place {
-      case .beside(let frame), .mark(let frame), .pill(let frame, _): frame
+      case .beside(let frame), .mark(let frame): frame
+      case .pill(let pick, _): pick.frame
       case .pointer: mouse
       case .middle: nil
       }
@@ -83,27 +86,34 @@ final class PanelController {
       switch place {
       case .beside(let frame): .beside(frame, width: width, in: area)
       case .pointer: .beside(mouse, width: width, in: area, gap: 14)
-      case .pill(let pill, let selection): .over(pill: pill, selection: selection, width: width, in: area)
+      case .pill(let pill, let selection): .over(pill: pill.frame, selection: selection, width: width, in: area)
       case .mark(let mark): .under(mark: mark, width: width, in: area)
       case .middle: .middle(width: width, in: area)
       }
-    (bounds.edge, bounds.most, bounds.isTarget, bounds.hasKeys) = (found.edge, found.most, false, false)
-    let view = PanelView(model: model, bounds: bounds) { [weak self] in self?.close() }
-    let window = DeskPanel(takesKeys: true, glass: PanelView.radius, content: view.desk(app))
+    (bounds.edge, bounds.most, bounds.isTarget, bounds.hasKeys) = (found.edge, found.most, false, takesKeys)
+    let entrance = PanelEntrance()
+    let view = PanelView(model: model, bounds: bounds, entrance: entrance) { [weak self] in self?.close() }
+    let window = DeskPanel(takesKeys: true, ground: DeskGround(radius: PanelView.radius), content: view.desk(app))
     window.title = "Legato"
     window.fixedEdge = found.edge
     window.isMovableByWindowBackground = true
     window.drops = PanelDrops { [bounds] in bounds.isTarget = $0 } take: { [model] in model.take($0) }
-    window.setFrame(found.frame(of: CGSize(width: width, height: window.wantedSize.height)), display: true)
     self.window = window
-    let origin = anchor.map { CGPoint(x: $0.midX, y: $0.midY) } ?? CGPoint(x: window.frame.midX, y: window.frame.maxY)
-    window.reveal(from: origin)
+    let frame = found.frame(of: CGSize(width: width, height: window.wantedSize.height))
+    if case .pill(let pick, _) = place {
+      entrance.begin(from: pick)
+      window.come(to: frame, .grow(from: pick.frame, radius: PillView.radius, step: entrance.go))
+    } else {
+      window.come(
+        to: frame, .open(from: anchor.map { CGPoint(x: $0.midX, y: $0.midY) } ?? CGPoint(x: frame.midX, y: frame.maxY)))
+    }
     listen(to: window)
     if takesKeys { window.makeKey() }
   }
 
   private func close(tells: Bool) {
     guard let window else { return }
+    MenuCenter.shared.close(of: window)
     monitors.forEach(NSEvent.removeMonitor)
     monitors = []
     observers.forEach(NotificationCenter.default.removeObserver)
@@ -122,13 +132,18 @@ final class PanelController {
     let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
     monitors = [
       // The clicks in other apps, and then the ones in other windows of Legato.
-      NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in self?.clickedOutside() },
+      NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] event in self?.clickedOutside(event) },
       NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self, weak window] event in
-        if let other = event.window, other !== window, other.level == .normal { self?.clickedOutside() }
+        if let other = event.window, other !== window, other.level == .normal { self?.clickedOutside(event) }
         return event
       },
       NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak window] event in
         guard let self, let window, event.window === window, let command = PanelCommand(event) else { return event }
+        if MenuCenter.shared.isOpen {
+          // Escape is for the menu alone.
+          if command == .close { return event }
+          MenuCenter.shared.close()
+        }
         return run(command, in: window) ? nil : event
       },
     ].compactMap { $0 }
@@ -141,10 +156,18 @@ final class PanelController {
         let other = (note.object as? NSWindow).map(ObjectIdentifier.init)
         MainActor.assumeIsolated { self?.tookKeys(other) }
       },
-      center.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: nil) { [bounds] _ in
-        MainActor.assumeIsolated { bounds.hasKeys = false }
+      // A menu of the panel can have the keys for its search field, and gives them back.
+      center.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: nil) { [weak self] _ in
+        Task { @MainActor in
+          if let self { self.bounds.hasKeys = self.hasKeys }
+        }
       },
     ]
+  }
+
+  /// The panel, or its menu with a search field.
+  private var hasKeys: Bool {
+    window?.isKeyWindow == true || window?.childWindows?.contains(where: \.isKeyWindow) == true
   }
 
   /// The settings opened from here, and the panel would stand over them. Not while Replace hides it: then another
@@ -157,9 +180,10 @@ final class PanelController {
   }
 
   /// A press in another app can be the start of a drag to the panel, so it only counts when the button is up again.
-  /// Not while Replace hides the panel: it can still have something to say.
-  private func clickedOutside() {
-    guard window?.isVisible == true, !model.isPinned, click == nil else { return }
+  /// Not while Replace hides the panel: it can still have something to say. The click that closes a menu does only
+  /// that.
+  private func clickedOutside(_ event: NSEvent) {
+    guard window?.isVisible == true, !model.isPinned, click == nil, !MenuCenter.shared.owns(event) else { return }
     click = Task { [weak self] in
       while NSEvent.pressedMouseButtons != 0, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(20)) }
       guard let self, !Task.isCancelled else { return }

@@ -45,10 +45,13 @@ const TOOLS: Readonly<Record<Exclude<PersonalToolName, 'job_data'>, Tool>> = {
   skill_open: skillOpen,
 };
 
-/** What a run may call beside `job_data`: a run that reads the web never sees a note. */
+/** What a run may call beside `job_data`: a run that reads the web or an account never sees a note. */
 const RUN_TOOLS: Readonly<Record<JobReads, readonly PersonalToolName[]>> = {
   private: ['memory_search', 'jobs_list', 'activity_read'],
   web: [],
+  mail: [],
+  messages: [],
+  github: [],
   nothing: [],
 };
 
@@ -100,9 +103,11 @@ export class PersonalToolbox implements PersonalTools {
       signal,
       store: deps.store,
       sessionId: call.sessionId,
+      runId: call.kind === 'run' ? call.runId : null,
       typed: turn.typed,
       addresses: turn.addresses,
       hasRead: turn.hasRead ?? false,
+      isSealed: turn.isSealed ?? false,
       isPaused: deps.isPaused?.() ?? false,
       clock: { now: deps.now?.() ?? Date.now(), zone: zoneOf(settings.timeZone) },
     };

@@ -14,15 +14,18 @@ final class WaysIn {
   private var services: ServicesProvider?
   private var now: (mac: MacSettings, isRecording: Bool)?
   private var isWatching = false
-  /// A text of another app is on its way. A second read would come when the panel has the keys, and get less.
-  private var isReading = false
+  /// How many texts of other apps are on their way. A second read would come when the panel has the keys, and get less.
+  private var reads = 0
+  private let picked = LatestWay()
+  /// An app has the keys again after this time.
+  private static let handBack = Duration.milliseconds(60)
 
   init(app: DeskModel) {
     self.app = app
     pill = PillController(app: app)
     panel = PanelController(app: app)
     overlay = ScreenOverlay(app: app)
-    pill.onPick = { [weak self] in self?.open($0, with: $1, from: $2) }
+    pill.onPick = { [weak self] in self?.open($0, with: $1) }
     panel.onClose = { [weak self] in self?.status?.panelClosed() }
     panel.model.onReadScreen = { [weak self] in self?.readScreen() }
     panel.model.onReadAgain = { [weak self] in self?.openSelection() }
@@ -31,10 +34,13 @@ final class WaysIn {
   /// The mark in the menu bar, the shortcuts, the selections and the Services menu.
   func start() {
     let menu = NSMenu()
-    menu.addItem(.with("Open Legato") { [weak self] in self?.open() })
-    menu.addItem(.with("Read text from the screen") { [weak self] in self?.readScreen() })
+    let mark = NSImage(resource: .menuMark).copy() as? NSImage
+    mark?.size = NSSize(width: 16, height: 16)
+    menu.addItem(.with("Open Legato", image: mark) { [weak self] in self?.open() })
+    menu.addItem(
+      .with("Read text from the screen", image: .legato("text.viewfinder")) { [weak self] in self?.readScreen() })
     menu.addItem(.separator())
-    menu.addItem(.with("Settings…") { [app] in app.showSettings() })
+    menu.addItem(.with("Settings…", image: .legato("gearshape")) { [app] in app.showSettings() })
     if let updates = app.updates { menu.addItem(updates.menuItem()) }
     menu.addItem(.separator())
     menu.addItem(withTitle: "Quit Legato", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
@@ -61,7 +67,12 @@ final class WaysIn {
   /// The text of the first run has the same pill as a text of another app.
   private func offer(own text: DeskText?) {
     guard let text else { return pill.close() }
-    if app.settings.mac.showsPill { pill.offer(text) }
+    if app.settings.mac.showsPill { showPill(for: text) }
+  }
+
+  private func showPill(for text: DeskText) {
+    picked.begin()
+    pill.offer(text)
   }
 
   /// The person opened the app by hand.
@@ -116,11 +127,11 @@ final class WaysIn {
     guard isWanted != isWatching else { return }
     isWatching = isWanted
     guard isWanted else { return app.desk.selection.stopWatching() }
-    app.desk.selection.watch { [app, pill, panel] text in
+    app.desk.selection.watch { [weak self, app, panel] text in
       if panel.isPinned {
         panel.show(.text(text, nil), at: .pointer, takesKeys: false)
       } else if app.settings.mac.showsPill {
-        pill.offer(text)
+        self?.showPill(for: text)
       }
     } onEnd: { [pill] in
       pill.close()
@@ -130,39 +141,47 @@ final class WaysIn {
   // MARK: Ways
 
   /// A tap on the pill. The panel comes after the whole text is there, because it takes the keys from the app.
-  private func open(_ text: DeskText, with choice: ActionChoice.ID, from pill: CGRect) {
-    let place = PanelController.Place.pill(pill, selection: text.frame)
-    isReading = true
+  private func open(_ text: DeskText, with pick: PillPick) {
+    reads += 1
     Task {
-      defer { isReading = false }
-      do throws(SelectionProblem) {
-        panel.show(.text(try await app.desk.selection.complete(text), choice), at: place)
-      } catch { show(error, at: place) }
+      await picked.open { () -> PanelStart in
+        // The menu of the pill had the keys.
+        if pick.label == nil { try? await Task.sleep(for: Self.handBack) }
+        do throws(SelectionProblem) {
+          return .text(try await app.desk.selection.complete(text), pick.choice.id)
+        } catch { return Self.start(after: error) }
+      } _: {
+        panel.show($0, at: .pill(pick, selection: text.frame))
+        pill.handOver()
+      }
+      reads -= 1
     }
   }
 
-  private func show(_ problem: SelectionProblem, at place: PanelController.Place) {
-    panel.show(problem == .nothingSelected ? .empty(problem) : .notice(.selection(problem)), at: place)
+  private static func start(after problem: SelectionProblem) -> PanelStart {
+    problem == .nothingSelected ? .empty(problem) : .notice(.selection(problem))
   }
 
   private func openSelection() {
-    guard !overlay.isOpen, !isReading else { return }
-    isReading = true
+    guard !overlay.isOpen, reads == 0 else { return }
+    reads += 1
+    let hadMenu = MenuCenter.shared.isOpen
     pill.close()
     Task {
-      defer { isReading = false }
-      // A copy of the app would go to the panel while that has the keys.
-      if panel.giveUpKeys() { try? await Task.sleep(for: .milliseconds(60)) }
+      defer { reads -= 1 }
+      // A copy of the app would go to the panel, or to the menu of the pill, while that has the keys.
+      if panel.giveUpKeys() || hadMenu { try? await Task.sleep(for: Self.handBack) }
       do throws(SelectionProblem) {
         let text: DeskText
         if let own = app.ownSelection { text = own } else { text = try await app.desk.selection.read(isAsked: true) }
         panel.show(.text(text, nil), at: by(text.frame))
-      } catch { show(error, at: .pointer) }
+      } catch { panel.show(Self.start(after: error), at: .pointer) }
     }
   }
 
   private func readScreen() {
     guard !overlay.isOpen else { return }
+    picked.begin()
     pill.close()
     let access = app.desk.access
     guard access.mayReadScreen else {
@@ -199,6 +218,7 @@ final class WaysIn {
   /// A text that another app gave without a permission. When Legato may read that app, the panel knows the place of the
   /// text too, and Replace works.
   func open(_ given: DeskText) {
+    picked.begin()
     pill.close()
     guard given.text.count <= DeskLimits.characters else {
       return panel.show(.notice(.selection(.tooLong)), at: .pointer)

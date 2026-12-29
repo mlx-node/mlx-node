@@ -458,8 +458,18 @@ impl Decoder {
             .as_ref()
             .map(crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval)
             .unwrap_or_default();
+        let (ssd_writes, ssd_prefetch) = if let Some(ssd_kv) = self.ssd_kv.as_ref() {
+            (
+                ssd_kv.pending_gpu_write_arrays(),
+                self.pending_ssd_kv_prefetch_arrays(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let mut completed: Vec<&MxArray> = self.pending_state_arrays();
         completed.extend(pool_writes.iter());
+        completed.extend(ssd_writes.iter());
+        completed.extend(ssd_prefetch.iter());
         if let Some(taps) = &self.hidden_taps {
             completed.extend(taps.last_pass_arrays().iter());
         }
@@ -467,10 +477,13 @@ impl Decoder {
             completed.push(logits);
         }
         completed.push(next_token);
-        if MxArray::async_eval_arrays_with_context(&completed, "qwen4::decoder::ar_step").is_ok()
-            && let Some(adapter) = self.paged.as_mut()
-        {
-            adapter.mark_pending_pool_writes_submitted();
+        if MxArray::async_eval_arrays_with_context(&completed, "qwen4::decoder::ar_step").is_ok() {
+            if let Some(adapter) = self.paged.as_mut() {
+                adapter.mark_pending_pool_writes_submitted();
+            }
+            if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+                ssd_kv.mark_pending_gpu_writes_submitted();
+            }
         }
     }
     /// Submit pending states + dirty KV/index pool writes + last hidden + taps +
@@ -486,9 +499,19 @@ impl Decoder {
             .as_ref()
             .map(crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval)
             .unwrap_or_default();
+        let (ssd_writes, ssd_prefetch) = if let Some(ssd_kv) = self.ssd_kv.as_ref() {
+            (
+                ssd_kv.pending_gpu_write_arrays(),
+                self.pending_ssd_kv_prefetch_arrays(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let mut completed: Vec<&MxArray> = self.pending_state_arrays();
         completed.extend(self.last_chunk_hidden.iter());
         completed.extend(pool_writes.iter());
+        completed.extend(ssd_writes.iter());
+        completed.extend(ssd_prefetch.iter());
         if let Some(taps) = &self.hidden_taps {
             completed.extend(taps.last_pass_arrays().iter());
         }
@@ -496,6 +519,9 @@ impl Decoder {
         MxArray::async_eval_arrays_with_context(&completed, "qwen4::decoder::solo_scheduled_ar")?;
         if let Some(adapter) = self.paged.as_mut() {
             adapter.mark_pending_pool_writes_submitted();
+        }
+        if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+            ssd_kv.mark_pending_gpu_writes_submitted();
         }
         Ok(())
     }
@@ -505,8 +531,18 @@ impl Decoder {
             .as_ref()
             .map(crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval)
             .unwrap_or_default();
+        let (ssd_writes, ssd_prefetch) = if let Some(ssd_kv) = self.ssd_kv.as_ref() {
+            (
+                ssd_kv.pending_gpu_write_arrays(),
+                self.pending_ssd_kv_prefetch_arrays(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let mut completed: Vec<&MxArray> = self.pending_state_arrays();
         completed.extend(pool_writes.iter());
+        completed.extend(ssd_writes.iter());
+        completed.extend(ssd_prefetch.iter());
         if let Some(taps) = &self.hidden_taps {
             completed.extend(taps.last_pass_arrays().iter());
         }
@@ -515,6 +551,9 @@ impl Decoder {
         }
         if let Some(adapter) = self.paged.as_mut() {
             adapter.mark_pending_pool_writes_submitted();
+        }
+        if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+            ssd_kv.mark_pending_gpu_writes_submitted();
         }
         Ok(())
     }

@@ -1,0 +1,187 @@
+.desk {
+  --tint-1: #d3e6f4;
+  --tint-2: #e4ddf6;
+  --tint-3: #d8eee2;
+  --tint-4: #dbe7f3;
+  container: desk / inline-size;
+  border-radius: var(--radius-surface);
+  background:
+    radial-gradient(70% 70% at 6% 4%, var(--tint-1), transparent),
+    radial-gradient(70% 70% at 96% 6%, var(--tint-2), transparent),
+    radial-gradient(80% 70% at 92% 96%, var(--tint-3), transparent),
+    radial-gradient(80% 70% at 10% 98%, var(--tint-4), transparent), var(--surface-muted);
+  text-align: left;
+}
+
+:global(:root[data-theme='dark']) .desk {
+  --tint-1: #172733;
+  --tint-2: #241f38;
+  --tint-3: #172b21;
+  --tint-4: #1b2430;
+}
+
+@media (prefers-color-scheme: dark) {
+  :global(:root:not([data-theme='light'])) .desk {
+    --tint-1: #172733;
+    --tint-2: #241f38;
+    --tint-3: #172b21;
+    --tint-4: #1b2430;
+  }
+}
+
+.scene {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  padding: var(--space-4);
+}
+
+.window {
+  min-width: 0;
+  border: 1px solid var(--shot-border);
+  border-radius: 14px;
+  background: var(--background);
+  box-shadow: 0 18px 40px -20px rgb(0 0 0 / 26%);
+  color: var(--foreground);
+  font-family: var(--font-body);
+}
+
+.top {
+  display: flex;
+  height: 40px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.top span {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #ff5f57;
+}
+
+.top span:nth-child(2) {
+  background: #febc2e;
+}
+
+.top span:nth-child(3) {
+  background: #28c840;
+}
+
+.top b {
+  margin-left: 8px;
+  font-weight: 500;
+}
+
+.fields {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+.fields div {
+  display: flex;
+  gap: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 9px var(--space-4);
+}
+
+.fields dt {
+  color: var(--text-secondary);
+}
+
+.fields dd {
+  margin: 0;
+}
+
+.body {
+  display: grid;
+  align-content: start;
+  gap: var(--space-4);
+  padding: var(--space-5) var(--space-4);
+}
+
+.text {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.65;
+}
+
+.selected {
+  background: color-mix(in oklab, var(--tone-sky) 24%, transparent);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+/* It keeps its room without a pill, so nothing moves. */
+.below {
+  min-height: 40px;
+}
+
+/* The message before this one. It gives the wide window its lower half; a narrow one ends with the text. */
+.quote {
+  display: none;
+}
+
+.over {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+  margin: -20px -4px 0;
+}
+
+@container desk (min-width: 880px) {
+  .scene {
+    grid-template-columns: minmax(0, 1fr) 440px;
+    padding: var(--space-10);
+  }
+
+  .window {
+    grid-area: 1 / 1 / 2 / 3;
+    width: 74%;
+  }
+
+  .body {
+    padding: var(--space-8) var(--space-8) var(--space-10);
+  }
+
+  .fields div,
+  .top {
+    padding-inline: var(--space-8);
+  }
+
+  .top {
+    padding-left: 16px;
+  }
+
+  .text {
+    /* It ends before the panel: 440 px, the paddings and a gap. */
+    max-width: min(24em, 100cqi - 568px);
+    font-size: 18px;
+  }
+
+  .quote {
+    display: block;
+    max-width: min(24em, 100cqi - 568px);
+    margin: var(--space-4) 0 0;
+    border-left: 2px solid var(--border);
+    padding-left: var(--space-4);
+    color: var(--text-secondary);
+    font-size: 15px;
+    line-height: 1.6;
+  }
+
+  .quote p {
+    margin: 0;
+  }
+
+  .over {
+    grid-area: 1 / 2;
+    justify-items: end;
+    margin: 104px 0 0;
+  }
+}

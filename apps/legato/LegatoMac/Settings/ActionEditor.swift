@@ -88,33 +88,36 @@ private struct ActionHead: View {
   @FocusState private var isFocused: Bool
 
   var body: some View {
-    HStack(spacing: 10) {
-      Button {
-        isPicking = true
-      } label: {
-        Image(systemName: symbol).font(.ui(.title3)).foregroundStyle(tone.color)
-          .frame(width: 44, height: 44)
-          .card(radius: Theme.controlRadius)
-          .contentShape(.rect)
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 10) {
+        Button { isPicking.toggle() } label: {
+          LegatoIcon(symbol, size: 22, draws: .onChange).foregroundStyle(tone.color)
+            .frame(width: 44, height: 44)
+            .card(radius: Theme.controlRadius, border: isPicking ? Theme.borderStrong : Theme.border)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.press)
+        .help("Pick another symbol")
+        .accessibilityLabel("Symbol")
+        .accessibilityValue(isPicking ? "Open" : "Closed")
+        .accessibilityHint("Shows the other ones")
+        TextField("Name", text: $name, prompt: Text("Name").foregroundStyle(Theme.tertiary))
+          .textFieldStyle(.plain)
+          .font(.display(.title3))
+          .focused($isFocused)
+          .padding(.horizontal, 12)
+          .frame(minHeight: 44)
+          .card(radius: Theme.controlRadius, border: isFocused ? Theme.focus : Theme.border)
       }
-      .buttonStyle(.press)
-      .help("Pick another symbol")
-      .accessibilityLabel("Symbol")
-      .accessibilityHint("Picks another one")
-      .popover(isPresented: $isPicking, arrowEdge: .bottom) {
+      if isPicking {
         SymbolGrid(picked: symbol) {
           symbol = $0
           isPicking = false
         }
+        .transition(.opacity)
       }
-      TextField("Name", text: $name, prompt: Text("Name").foregroundStyle(Theme.tertiary))
-        .textFieldStyle(.plain)
-        .font(.display(.title3))
-        .focused($isFocused)
-        .padding(.horizontal, 12)
-        .frame(minHeight: 44)
-        .card(radius: Theme.controlRadius)
     }
+    .motion(Motion.smooth, value: isPicking)
     .onAppear { if name.isEmpty { isFocused = true } }
   }
 }
@@ -124,24 +127,24 @@ private struct SymbolGrid: View {
   let pick: (String) -> Void
 
   var body: some View {
-    LazyVGrid(columns: Array(repeating: GridItem(.fixed(36), spacing: 4), count: 8), spacing: 4) {
-      ForEach(ActionTemplates.symbols, id: \.self) { symbol in
-        let isPicked = symbol == picked
-        Button {
-          pick(symbol)
-        } label: {
-          Image(systemName: symbol).font(.system(size: 15))
-            .foregroundStyle(isPicked ? Theme.background : Theme.foreground)
-            .frame(width: 36, height: 36)
-            .hoverGround(radius: Theme.controlRadius)
-            .background(isPicked ? Theme.foreground : .clear, in: .rect(cornerRadius: Theme.controlRadius))
-            .contentShape(.rect)
+    GlideArea(radius: Theme.wellRadius) {
+      LazyVGrid(columns: [GridItem(.adaptive(minimum: 36), spacing: 4)], spacing: 4) {
+        ForEach(ActionTemplates.symbols, id: \.self) { symbol in
+          let isPicked = symbol == picked
+          Button { pick(symbol) } label: {
+            LegatoIcon(symbol, size: 19)
+              .foregroundStyle(isPicked ? Theme.background : Theme.foreground)
+              .frame(maxWidth: .infinity, minHeight: 36)
+              .background(isPicked ? Theme.foreground : .clear, in: .rect(cornerRadius: Theme.wellRadius))
+          }
+          .buttonStyle(.glide(symbol, radius: Theme.wellRadius))
+          .accessibilityLabel(Text(Image(systemName: symbol)))
+          .accessibilityAddTraits(isPicked ? .isSelected : [])
         }
-        .buttonStyle(.press)
-        .accessibilityAddTraits(isPicked ? .isSelected : [])
       }
     }
-    .padding(12)
+    .padding(10)
+    .card()
   }
 }
 
@@ -204,58 +207,28 @@ private struct TryAction: View {
 /// What a new action starts with.
 struct NewActionMenu: View {
   let add: (WritingAction) -> Void
-  @State private var isOpen = false
 
   var body: some View {
-    Button("New action") { isOpen = true }
-      .buttonStyle(.portato(wide: false, scales: true))
-      .popover(isPresented: $isOpen, arrowEdge: .bottom) {
-        NewActionList {
-          isOpen = false
-          add($0)
-        }
-      }
-  }
-}
-
-private struct NewActionList: View {
-  let add: (WritingAction) -> Void
-
-  var body: some View {
-    ScrollView {
-      VStack(spacing: 2) {
-        row("plus", "Empty action", "Say in your own words what the model must do.") {
-          add(WritingAction(name: "", symbol: "sparkles", instruction: ""))
-        }
-        ForEach(ActionTemplates.all) { template in
-          row(template.symbol, template.name, template.instruction) {
-            // Two actions of one template are two actions.
-            var action = template
-            action.id = UUID().uuidString
-            add(action)
-          }
-        }
-      }
-      .padding(6)
+    DeskMenu(title: "New action", look: .main) {
+      [
+        MenuGroup([
+          MenuRow(
+            id: "", title: "Empty action", note: "Say in your own words what the model must do.", icon: "plus"
+          ) { add(WritingAction(name: "", symbol: "sparkles", instruction: "")) }
+        ]),
+        MenuGroup(
+          "To begin with",
+          ActionTemplates.all.map { template in
+            MenuRow(id: template.id, title: template.name, note: template.instruction, icon: template.symbol) {
+              // Two actions of one template are two actions.
+              var action = template
+              action.id = UUID().uuidString
+              add(action)
+            }
+          }),
+      ]
+    } label: { _ in
+      Text("New action")
     }
-    .frame(width: 380, height: 420)
-  }
-
-  private func row(_ symbol: String, _ name: String, _ detail: String, pick: @escaping () -> Void) -> some View {
-    Button(action: pick) {
-      HStack(alignment: .firstTextBaseline, spacing: 10) {
-        Image(systemName: symbol).iconColumn(20).foregroundStyle(Theme.secondary)
-        VStack(alignment: .leading, spacing: 2) {
-          Text(name).font(.ui(.callout, .medium))
-          Text(detail).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        .multilineTextAlignment(.leading)
-        Spacer(minLength: 0)
-      }
-      .padding(10)
-      .contentShape(.rect)
-    }
-    .buttonStyle(.row)
   }
 }

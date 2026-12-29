@@ -1202,9 +1202,7 @@ pub async fn convert_import_fixture(fixture: &ImportFixture, output_dir: &Path) 
 /// `<|im_end|>`, USER_DEFINED `<tool_call>` / `</tool_call>` / `<think>` /
 /// `</think>`, and one UNUSED row. `overrides` replace a row's type by token.
 pub fn qwen_tag_tokenizer_metadata(overrides: &[(&str, i32)]) -> HashMap<String, GgufMetaValue> {
-    let mut alphabet: Vec<char> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
-        .into_iter()
-        .collect();
+    let mut alphabet: Vec<char> = mlx_tokenizer::byte_level_alphabet().to_vec();
     alphabet.sort_unstable();
     let mut tokens: Vec<String> = alphabet.iter().map(char::to_string).collect();
     let mut types = vec![1; tokens.len()];

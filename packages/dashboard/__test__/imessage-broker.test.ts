@@ -169,6 +169,7 @@ describe('imessage settings', () => {
       version: 1,
       useInChat: false,
       useInWork: false,
+      useInPersonal: false,
       askBeforeWeb: true,
       remoteControl: {
         enabled: false,
@@ -222,6 +223,8 @@ describe('imessage settings', () => {
 
     expect(low.useInChat).toBe(true);
     expect(low.useInWork).toBe(false);
+    // The file says nothing of Personal, so it is off there.
+    expect(low.useInPersonal).toBe(false);
     expect(low.askBeforeWeb).toBe(false);
     expect(low.remoteControl.enabled).toBe(true);
     expect(low.remoteControl.mode).toBe('allowlist');
@@ -272,6 +275,7 @@ describe('imessage settings', () => {
       version: 1,
       useInChat: true,
       useInWork: false,
+      useInPersonal: true,
       askBeforeWeb: true,
       remoteControl: {
         enabled: true,
@@ -290,6 +294,7 @@ describe('imessage settings', () => {
       version: 1,
       useInChat: true,
       useInWork: false,
+      useInPersonal: true,
       askBeforeWeb: true,
       remoteControl: {
         enabled: true,

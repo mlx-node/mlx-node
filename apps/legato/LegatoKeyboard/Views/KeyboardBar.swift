@@ -108,7 +108,8 @@ struct BarButton: View {
   var body: some View {
     Button(action: action) {
       HStack(spacing: 6) {
-        if let icon { Image(systemName: icon).font(.system(size: 13, weight: .medium)).accessibilityHidden(true) }
+        // The words of the bar have one size, and so has the icon.
+        if let icon { LegatoIcon(icon, size: 16).dynamicTypeSize(.large) }
         Text(title).lineLimit(1)
       }
       .font(.system(size: 15, weight: .medium))

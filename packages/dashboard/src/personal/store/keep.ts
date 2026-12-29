@@ -1,7 +1,8 @@
 /** How long each thing is kept, and the ways to delete it all. */
 
+import { type MarkList, mark, marked } from '../marks.js';
 import type { PersonalStore } from '../ports.js';
-import type { Database } from './database.js';
+import { type Database, idOf } from './database.js';
 import { leaveSession } from './thread.js';
 
 export type KeepStore = Pick<PersonalStore, 'meta' | 'setMeta' | 'dropDeleted' | 'trim' | 'reset'>;
@@ -36,6 +37,35 @@ export function keepStore(db: Database, words: { drop(): void }): KeepStore {
   const idsOf = (sql: string, ...values: number[]): string[] =>
     db.all<{ id: string }>(sql, ...values).map((row) => row.id);
 
+  const values = {
+    meta: (key: string): string | null =>
+      db.one<{ value: string }>('SELECT value FROM meta WHERE key = ?', key)?.value ?? null,
+
+    setMeta(key: string, value: string | null): void {
+      db.write(() => {
+        if (value === null) db.run('DELETE FROM meta WHERE key = ?', key);
+        else {
+          db.run(
+            'INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value',
+            key,
+            value,
+          );
+        }
+      });
+    },
+  };
+
+  /** Runs or jobs go, by the places that `gone` picks. Their messages stay, and with them what the marks say. */
+  function keepSeals(owner: 'run' | 'job', gone: string, ...at: number[]): void {
+    const [list, letter]: [MarkList, 'r' | 'j'] = owner === 'run' ? ['runs.sealed', 'r'] : ['jobs.sealed', 'j'];
+    const sealed = new Set(marked(values, list));
+    if (sealed.size === 0) return;
+    const left = db
+      .all<{ n: number; owner: number }>(`SELECT n, ${owner} AS owner FROM messages WHERE ${owner} IN (${gone})`, ...at)
+      .filter((message) => sealed.has(idOf(letter, message.owner)));
+    mark(values, 'messages.sealed', ...left.map(({ n }) => idOf('m', n)));
+  }
+
   /** Time to take back what the user deleted is over. A time far ahead is one from before the clock was put right. */
   const overdue = (column: string): string => `(${column} <= ?1 OR ${column} > ?2)`;
   /** `now` can be a moment that is long past, so what is far ahead is asked of the clock. */
@@ -63,10 +93,9 @@ export function keepStore(db: Database, words: { drop(): void }): KeepStore {
 
   /** The jobs the user deleted. The answer: how many. */
   function dropGoneJobs(now: number): number {
-    const removed = db.run(
-      `DELETE FROM jobs WHERE deleted_at IS NOT NULL AND ${overdue('deleted_at')}`,
-      ...undoTimes(now),
-    );
+    const isGone = `deleted_at IS NOT NULL AND ${overdue('deleted_at')}`;
+    keepSeals('job', `SELECT n FROM jobs WHERE ${isGone}`, ...undoTimes(now));
+    const removed = db.run(`DELETE FROM jobs WHERE ${isGone}`, ...undoTimes(now));
     if (removed > 0) db.moves('jobs');
     return removed;
   }
@@ -79,6 +108,7 @@ export function keepStore(db: Database, words: { drop(): void }): KeepStore {
 
   function dropJobs(now: number): void {
     dropGoneJobs(now);
+    keepSeals('job', `SELECT n FROM jobs WHERE state = 'ended' AND ended_at <= ?`, now - RUNS_MS);
     const removed =
       db.run(`DELETE FROM jobs WHERE state = 'ended' AND ended_at <= ?`, now - RUNS_MS) +
       // Nobody answered the card.
@@ -95,6 +125,7 @@ export function keepStore(db: Database, words: { drop(): void }): KeepStore {
     const old = now - RUNS_MS;
     const sessions = idsOf('SELECT session_id AS id FROM runs WHERE ended_at <= ? AND session_id IS NOT NULL', old);
     for (const id of sessions) leaveSession(db, id);
+    keepSeals('run', 'SELECT n FROM runs WHERE ended_at <= ?', old);
     const removed =
       db.run('DELETE FROM runs WHERE ended_at <= ?', old) +
       db.run('DELETE FROM looks WHERE last_at <= ?', old) +
@@ -150,22 +181,7 @@ export function keepStore(db: Database, words: { drop(): void }): KeepStore {
   }
 
   return {
-    meta(key) {
-      return db.one<{ value: string }>('SELECT value FROM meta WHERE key = ?', key)?.value ?? null;
-    },
-
-    setMeta(key, value) {
-      db.write(() => {
-        if (value === null) db.run('DELETE FROM meta WHERE key = ?', key);
-        else {
-          db.run(
-            'INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value',
-            key,
-            value,
-          );
-        }
-      });
-    },
+    ...values,
 
     dropDeleted(at) {
       const now = Math.round(at);

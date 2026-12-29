@@ -302,19 +302,22 @@ export function ConnectorToggle({
 }
 
 export interface ConnectorChecksProps {
-  /** "Portato can". With `layout="line"` it names the list for a screen reader only. */
+  /** "Portato can". Only `layout="list"` shows it; the others name the list for a screen reader. */
   label: string;
   checks: readonly string[];
-  /** list: the label over one check per line. line: the checks on one line, the label unseen. Default list. */
-  layout?: 'list' | 'line';
+  /**
+   * list: the label over one check per line. line: up to three checks on one line. columns: four or more, in two
+   * columns when there is room. Default list.
+   */
+  layout?: 'list' | 'line' | 'columns';
 }
 
 /** What the app may do there, one check each. Nothing when the list is empty. */
 export function ConnectorChecks({ label, checks, layout = 'list' }: ConnectorChecksProps): ReactElement | null {
   if (checks.length === 0) return null;
-  if (layout === 'line')
+  if (layout !== 'list')
     return (
-      <ul className={styles.checkLine} aria-label={label}>
+      <ul className={layout === 'line' ? styles.checkLine : styles.checkColumns} aria-label={label}>
         {checks.map((check) => (
           <li key={check} className={styles.check}>
             <Check size={16} strokeWidth={1.75} aria-hidden="true" />

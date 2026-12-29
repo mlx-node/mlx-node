@@ -741,6 +741,127 @@ pub fn verify_and_tighten_managed_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Creates a new Windows temporary file atomically with:
+/// - a protected private DACL (`D:P(...)`, blocking inherited parent ACLs and
+///   granting access only to `SY`, `BA`, and current process `TokenUser`),
+/// - `CREATE_NEW` + `FILE_FLAG_OPEN_REPARSE_POINT`,
+/// - `FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE` (OS deletes on crash),
+/// - minimal share mode (`FILE_SHARE_READ | FILE_SHARE_DELETE` when `allow_shared_read`,
+///   or `FILE_SHARE_DELETE` alone otherwise — never `FILE_SHARE_WRITE`),
+/// - optional `FSCTL_SET_SPARSE` via `DeviceIoControl` when `require_sparse` is `true`
+///   (fails with an explicit `io::Error` if the filesystem does not support sparse files,
+///   closing/deleting the file via `FILE_FLAG_DELETE_ON_CLOSE`).
+pub fn create_private_delete_on_close_file(
+    path: &Path,
+    allow_shared_read: bool,
+    require_sparse: bool,
+) -> io::Result<fs::File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+
+    let mut wide = to_verbatim_windows_path(path)?;
+    wide.push(0);
+    let sd = build_private_sd()?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    let share_mode = if allow_shared_read {
+        FILE_SHARE_READ | FILE_SHARE_DELETE
+    } else {
+        FILE_SHARE_DELETE
+    };
+    let flags_and_attrs =
+        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT;
+
+    // SAFETY: `wide` is NUL-terminated verbatim UTF-16 and `sa` references a
+    // valid `SECURITY_DESCRIPTOR` alive for the `CreateFileW` call.
+    let raw_handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            share_mode,
+            &sa,
+            CREATE_NEW,
+            flags_and_attrs,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw_handle == INVALID_HANDLE_VALUE || raw_handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_handle` is a newly created valid Win32 file handle owned exclusively here.
+    let file = unsafe { fs::File::from_raw_handle(raw_handle as _) };
+
+    if require_sparse {
+        let mut bytes_returned = 0u32;
+        // SAFETY: `file.as_raw_handle()` is a live Win32 file handle opened with
+        // `GENERIC_WRITE`; `FSCTL_SET_SPARSE` takes no input/output buffers.
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle() as _,
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let os_err = io::Error::last_os_error();
+            // Dropping `file` closes the sole handle and immediately removes
+            // the file via `FILE_FLAG_DELETE_ON_CLOSE`.
+            drop(file);
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "filesystem at {} does not support NTFS sparse files (FSCTL_SET_SPARSE failed: {os_err})",
+                    path.display()
+                ),
+            ));
+        }
+    }
+
+    Ok(file)
+}
+
+/// Returns the actual physical disk bytes allocated for `path` on Windows
+/// (via `GetCompressedFileSizeW`), reflecting NTFS sparse-file hole savings.
+pub fn file_allocated_bytes(path: &Path) -> io::Result<u64> {
+    use windows_sys::Win32::Foundation::{GetLastError, NO_ERROR, SetLastError};
+    use windows_sys::Win32::Storage::FileSystem::{GetCompressedFileSizeW, INVALID_FILE_SIZE};
+
+    let mut wide = to_verbatim_windows_path(path)?;
+    wide.push(0);
+    let mut high = 0u32;
+    // SAFETY: Clear thread-local Win32 error before calling `GetCompressedFileSizeW`
+    // so an exact `INVALID_FILE_SIZE` low-word size is disambiguated from failure.
+    unsafe {
+        SetLastError(NO_ERROR);
+    }
+    // SAFETY: `wide` is NUL-terminated verbatim UTF-16 and `high` is writable.
+    let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+    if low == INVALID_FILE_SIZE {
+        // SAFETY: Reads thread-local Win32 error state for `GetCompressedFileSizeW`.
+        let err = unsafe { GetLastError() };
+        if err != NO_ERROR {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+    }
+    Ok((u64::from(high) << 32) | u64::from(low))
+}
+
 /// Inspects the owner SID, `SE_DACL_PROTECTED` bit, and explicit/inherited
 /// allowed-ACE trustee SIDs of an existing file or directory without following
 /// reparse points.
@@ -1076,5 +1197,87 @@ mod tests {
                 "C:\\Windows must be refused by verify_and_tighten_managed_dir"
             );
         }
+    }
+
+    #[test]
+    fn windows_create_private_delete_on_close_file_enforces_dacl_sharing_and_sparse() {
+        use std::os::windows::fs::{FileExt, OpenOptionsExt};
+
+        let base = TestDir::new("private-file");
+        let user_sid = current_user_sid_string().expect("current user SID");
+        let expected_sids = expected_private_ace_sids(&user_sid);
+
+        // 1. Shared-read sparse file (SwapFile mode): protected private DACL,
+        //    secondary reader succeeds, secondary writer is refused, sparse write
+        //    at 128 MiB allocates << 16 MiB on NTFS, and drop deletes the file.
+        let swap_path = base.0.join("swap.bin");
+        let swap_file =
+            create_private_delete_on_close_file(&swap_path, true, true).expect("create swap");
+        let swap_sec = inspect_object_security(&swap_path).expect("inspect swap");
+        assert_eq!(swap_sec.owner_sid, user_sid);
+        assert!(swap_sec.dacl_protected);
+        let swap_sids: BTreeSet<String> = swap_sec.ace_sids.into_iter().collect();
+        assert_eq!(swap_sids, expected_sids);
+
+        // Secondary write open must fail because primary omitted FILE_SHARE_WRITE.
+        let write_err = fs::OpenOptions::new()
+            .write(true)
+            .share_mode(0x1 | 0x2 | 0x4)
+            .open(&swap_path)
+            .unwrap_err();
+        assert_eq!(write_err.raw_os_error(), Some(32));
+
+        // Secondary read open succeeds and reads data written at a 128 MiB sparse offset.
+        const SPARSE_OFFSET: u64 = 128 * 1024 * 1024;
+        let payload = [0xABu8; 4096];
+        swap_file.seek_write(&payload, SPARSE_OFFSET).unwrap();
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2 | 0x4)
+            .custom_flags(0x0020_0000)
+            .open(&swap_path)
+            .expect("secondary read handle");
+        let mut readback = [0u8; 4096];
+        reader.seek_read(&mut readback, SPARSE_OFFSET).unwrap();
+        assert_eq!(readback, payload);
+
+        let logical_len = fs::metadata(&swap_path).unwrap().len();
+        assert!(logical_len >= SPARSE_OFFSET + payload.len() as u64);
+        let allocated = file_allocated_bytes(&swap_path).expect("file_allocated_bytes");
+        assert!(
+            allocated < 16 * 1024 * 1024,
+            "sparse file allocated {allocated} bytes for logical length {logical_len}"
+        );
+
+        drop(reader);
+        drop(swap_file);
+        assert!(
+            !swap_path.exists(),
+            "FILE_FLAG_DELETE_ON_CLOSE must delete swap file when handles close"
+        );
+
+        // 2. Exclusive file (LayerBoundaryFile mode): protected private DACL,
+        //    secondary data read is also refused, and drop deletes the file.
+        let boundary_path = base.0.join("boundary.bin");
+        let boundary_file = create_private_delete_on_close_file(&boundary_path, false, false)
+            .expect("create boundary");
+        let boundary_sec = inspect_object_security(&boundary_path).expect("inspect boundary");
+        assert_eq!(boundary_sec.owner_sid, user_sid);
+        assert!(boundary_sec.dacl_protected);
+        let boundary_sids: BTreeSet<String> = boundary_sec.ace_sids.into_iter().collect();
+        assert_eq!(boundary_sids, expected_sids);
+
+        let read_err = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2 | 0x4)
+            .open(&boundary_path)
+            .unwrap_err();
+        assert_eq!(read_err.raw_os_error(), Some(32));
+
+        drop(boundary_file);
+        assert!(
+            !boundary_path.exists(),
+            "FILE_FLAG_DELETE_ON_CLOSE must delete boundary file on drop"
+        );
     }
 }

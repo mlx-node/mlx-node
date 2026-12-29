@@ -1546,16 +1546,12 @@ fn real_qwen2_5_vl_q6k_and_mmproj_encode_text_and_image() {
     // Sanity-check template prefix drop lengths against the real tokenizer.
     let t2i_prefix = T2I_PROMPT_TEMPLATE.split("{}").next().unwrap();
     assert_eq!(
-        tokenizer.encode(t2i_prefix, false).unwrap().get_ids().len(),
+        tokenizer.encode(t2i_prefix, false).unwrap().ids().len(),
         T2I_DROP_PREFIX
     );
     let edit_prefix = EDIT_PROMPT_TEMPLATE.split("{}").next().unwrap();
     assert_eq!(
-        tokenizer
-            .encode(edit_prefix, false)
-            .unwrap()
-            .get_ids()
-            .len(),
+        tokenizer.encode(edit_prefix, false).unwrap().ids().len(),
         EDIT_DROP_PREFIX
     );
 
@@ -1572,7 +1568,7 @@ fn real_qwen2_5_vl_q6k_and_mmproj_encode_text_and_image() {
     let t2i_ids = tokenizer
         .encode(t2i_formatted.as_str(), false)
         .unwrap()
-        .get_ids()
+        .ids()
         .to_vec();
     let expected_t2i_len = (t2i_ids.len() - T2I_DROP_PREFIX) as i64;
     let text_embeds = encoder.encode_text(&t2i_ids, T2I_DROP_PREFIX).unwrap();
@@ -1612,7 +1608,7 @@ fn real_qwen2_5_vl_q6k_and_mmproj_encode_text_and_image() {
     let edit_ids = tokenizer
         .encode(edit_formatted.as_str(), false)
         .unwrap()
-        .get_ids()
+        .ids()
         .to_vec();
     let expected_edit_len =
         (edit_ids.len() - 1 + processed_meta.num_merged_tokens - EDIT_DROP_PREFIX) as i64;

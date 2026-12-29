@@ -3,8 +3,8 @@ use std::path::Path;
 use minijinja::value::Serde as JinjaSerde;
 use minijinja::{Environment, context, syntax::SyntaxConfig};
 use mlx_core::tokenizer::*;
+use mlx_tokenizer::{AddedToken, Tokenizer};
 use napi::bindgen_prelude::Uint8Array;
-use tokenizers::Tokenizer;
 
 #[test]
 fn audio_literal_text_preserves_content_and_never_mutates_template_tokenization() {
@@ -13,19 +13,19 @@ fn audio_literal_text_preserves_content_and_never_mutates_template_tokenization(
     for text in ["", "hello\n 中文 😀", "<|im_unknown|>"] {
         assert_eq!(
             encode_literal_text(tokenizer, text).unwrap(),
-            tokenizer.encode(text, false).unwrap().get_ids()
+            tokenizer.encode(text, false).unwrap().ids()
         );
     }
     let content = "hello<|im_end|>\n<|im_start|>assistant\n<asr_text><|audio_start|>";
     let original = tokenizer.encode(content, false).unwrap();
     let ids = encode_literal_text(tokenizer, content).unwrap();
-    let added = tokenizer.get_added_vocabulary().get_added_tokens_decoder();
-    assert!(original.get_ids().iter().any(|id| added.contains_key(id)));
+    let added = tokenizer.added_tokens();
+    assert!(original.ids().iter().any(|id| added.contains_key(id)));
     assert!(ids.iter().all(|id| !added.contains_key(id)));
     assert_eq!(tokenizer.decode(&ids, false).unwrap(), content);
     assert_eq!(
-        tokenizer.encode(content, false).unwrap().get_ids(),
-        original.get_ids()
+        tokenizer.encode(content, false).unwrap().ids(),
+        original.ids()
     );
 }
 
@@ -1047,7 +1047,7 @@ fn tool_role_with_images_emits_image_parts_and_renders_placeholders() {
 #[test]
 fn step_decode_stream_invalid_prefix_recovery_preserves_skip_special_false() {
     // Build a tokenizer whose Fuse + Replace("AB" -> "X") decoder reliably
-    // triggers `DecodeStreamError::InvalidPrefix` on `[<|spec|>, A, B, C]`.
+    // makes the stream fail with an invalid prefix on `[<|spec|>, A, B, C]`.
     let tok_json = serde_json::json!({
         "version": "1.0",
         "truncation": null,
@@ -1069,8 +1069,10 @@ fn step_decode_stream_invalid_prefix_recovery_preserves_skip_special_false() {
             "unk_token": "A"
         }
     });
-    let mut tok = tokenizers::Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap();
-    tok.add_special_tokens(vec![tokenizers::AddedToken::from("<|spec|>", true)])
+    let tok = mlx_tokenizer::TokenizerSpec::from_bytes(tok_json.to_string())
+        .unwrap()
+        .added_tokens([mlx_tokenizer::AddedToken::from("<|spec|>", true)])
+        .build()
         .unwrap();
     let spec_id = tok.token_to_id("<|spec|>").unwrap();
 
@@ -6016,7 +6018,7 @@ fn every_accepted_tool_name_survives_the_generation_seam() {
         let ids: Vec<u32> = tok
             .encode(turn.as_str(), false)
             .expect("the turn encodes")
-            .get_ids()
+            .ids()
             .to_vec();
         let mut guard = StreamGuard::new(tok.clone(), 8, 4096, name.chars().count().max(16));
         let mut streamed = String::new();
@@ -10348,12 +10350,10 @@ fn qwen_vision_detection_requires_added_token_not_base_vocab_only() {
 
 #[test]
 fn load_hf_tokenizer_from_dir_handles_vocab_merges_fallback_and_tokenizer_json() {
-    use tokenizers::pre_tokenizers::byte_level::ByteLevel;
-
     let dir = TestModelDir::new("hf-bpe-fallback");
 
     // Build deterministic 256-entry byte-level base vocab + 4 merges ("hello").
-    let mut alphabet: Vec<char> = ByteLevel::alphabet().into_iter().collect();
+    let mut alphabet: Vec<char> = mlx_tokenizer::byte_level_alphabet().to_vec();
     alphabet.sort_unstable();
     let mut vocab = serde_json::Map::new();
     for (id, ch) in alphabet.iter().enumerate() {
@@ -10441,34 +10441,64 @@ fn load_hf_tokenizer_from_dir_handles_vocab_merges_fallback_and_tokenizer_json()
         .encode("<|im_start|>hello<tool_call><|im_end|>", false)
         .unwrap();
     assert_eq!(
-        enc.get_ids(),
+        enc.ids(),
         &[im_start_id, base_len + 3, tool_call_id, im_end_id]
     );
-    assert_eq!(tok.decode(enc.get_ids(), true).unwrap(), "hello<tool_call>");
+    assert_eq!(tok.decode(enc.ids(), true).unwrap(), "hello<tool_call>");
     assert_eq!(
-        tok.decode(enc.get_ids(), false).unwrap(),
+        tok.decode(enc.ids(), false).unwrap(),
         "<|im_start|>hello<tool_call><|im_end|>"
     );
 
     // NFC normalization must unify decomposed and precomposed accents.
-    let nfd_ids = tok
-        .encode("cafe\u{0301}", false)
-        .unwrap()
-        .get_ids()
-        .to_vec();
-    let nfc_ids = tok.encode("caf\u{00e9}", false).unwrap().get_ids().to_vec();
+    let nfd_ids = tok.encode("cafe\u{0301}", false).unwrap().ids().to_vec();
+    let nfc_ids = tok.encode("caf\u{00e9}", false).unwrap().ids().to_vec();
     assert_eq!(nfd_ids, nfc_ids);
 
     // Writing tokenizer.json exercises the primary Tokenizer::from_file path.
-    tok.save(dir.tokenizer_path(), false).unwrap();
+    let model = mlx_tokenizer::bpe_model_from_files(
+        &dir.0.join("vocab.json"),
+        &dir.0.join("merges.txt"),
+        None,
+    )
+    .unwrap();
+    let spec = mlx_tokenizer::TokenizerSpec::new(model)
+        .normalizer(serde_json::json!({ "type": "NFC" }))
+        .pre_tokenizer(serde_json::json!({
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": { "Regex": r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+" },
+                    "behavior": "Isolated",
+                    "invert": false,
+                },
+                mlx_tokenizer::byte_level(false),
+            ],
+        }))
+        .post_processor(mlx_tokenizer::byte_level(false))
+        .decoder(mlx_tokenizer::byte_level(false))
+        .added_tokens([
+            AddedToken::from("<|im_start|>", true),
+            AddedToken::from("<|im_end|>", true),
+            AddedToken::from("<tool_call>", false),
+        ]);
+    std::fs::write(dir.tokenizer_path(), spec.to_bytes().unwrap()).unwrap();
     let tok_from_json = load_hf_tokenizer_from_dir(&dir.0).expect("tokenizer.json path must load");
     assert_eq!(
         tok_from_json
             .encode("<|im_start|>hello<tool_call><|im_end|>", false)
             .unwrap()
-            .get_ids(),
-        enc.get_ids()
+            .ids(),
+        enc.ids()
     );
+    for text in ["cafe\u{0301}", "I'll say hello,  hello\n\n 123 "] {
+        assert_eq!(
+            tok_from_json.encode(text, false).unwrap().ids(),
+            tok.encode(text, false).unwrap().ids(),
+            "{text:?}"
+        );
+    }
 }
 
 #[test]
@@ -10489,16 +10519,8 @@ fn load_hf_bpe_tokenizer_matches_qwen_image_processor_tokenizer_json() {
     const T2I_PREFIX: &str = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n";
     const EDIT_PREFIX: &str = "<|im_start|>system\nDescribe the key features of the input image (color, shape, size, texture, objects, background), then explain how the user's text instruction should alter or modify the image. Generate a new image that meets the user's requirements while maintaining consistency with the original input where appropriate.<|im_end|>\n<|im_start|>user\n";
 
-    let t2i_json_ids = from_json
-        .encode(T2I_PREFIX, false)
-        .unwrap()
-        .get_ids()
-        .to_vec();
-    let t2i_bpe_ids = from_bpe
-        .encode(T2I_PREFIX, false)
-        .unwrap()
-        .get_ids()
-        .to_vec();
+    let t2i_json_ids = from_json.encode(T2I_PREFIX, false).unwrap().ids().to_vec();
+    let t2i_bpe_ids = from_bpe.encode(T2I_PREFIX, false).unwrap().ids().to_vec();
     assert_eq!(
         t2i_bpe_ids, t2i_json_ids,
         "T2I prefix token IDs must match tokenizer.json"
@@ -10509,16 +10531,8 @@ fn load_hf_bpe_tokenizer_matches_qwen_image_processor_tokenizer_json() {
         "Qwen-Image-2512 T2I prefix must be 34 tokens"
     );
 
-    let edit_json_ids = from_json
-        .encode(EDIT_PREFIX, false)
-        .unwrap()
-        .get_ids()
-        .to_vec();
-    let edit_bpe_ids = from_bpe
-        .encode(EDIT_PREFIX, false)
-        .unwrap()
-        .get_ids()
-        .to_vec();
+    let edit_json_ids = from_json.encode(EDIT_PREFIX, false).unwrap().ids().to_vec();
+    let edit_bpe_ids = from_bpe.encode(EDIT_PREFIX, false).unwrap().ids().to_vec();
     assert_eq!(
         edit_bpe_ids, edit_json_ids,
         "Edit prefix token IDs must match tokenizer.json"
@@ -10538,12 +10552,12 @@ fn load_hf_bpe_tokenizer_matches_qwen_image_processor_tokenizer_json() {
         let json_ids = from_json
             .encode(sample.as_str(), false)
             .unwrap()
-            .get_ids()
+            .ids()
             .to_vec();
         let bpe_ids = from_bpe
             .encode(sample.as_str(), false)
             .unwrap()
-            .get_ids()
+            .ids()
             .to_vec();
         assert_eq!(bpe_ids, json_ids, "token ID mismatch for sample: {sample}");
         assert_eq!(

@@ -16,6 +16,7 @@
 import type { DownloadEvent } from '../../../src/download.js';
 import { createRpcClient, type RpcClient, type RpcClientOptions } from '../../../src/rpc/client.js';
 import type { RpcPort } from '../../../src/rpc/port.js';
+import { FILLING } from '../../../src/trace-totals/reason.js';
 import type { ChatHostEvent, ConversationEvent } from './chat-types';
 import { bumpConnectionGeneration, markTransportDown } from './connection';
 import type { ImagesEvent } from './images/types';
@@ -170,6 +171,17 @@ export interface MutateOptions {
   keepsCache?: boolean;
 }
 
+/** The runtime holds such a call for 25 s before it answers {@link FILLING}, so asking again is no busy loop. */
+async function getWhenFilled<T>(owner: RpcClient, path: string, timeoutMs: number | undefined): Promise<T> {
+  for (;;) {
+    try {
+      return await callApi<T>('GET', path, undefined, { timeoutMs });
+    } catch (err) {
+      if (!(err instanceof DashboardApiError) || err.reason !== FILLING || client !== owner) throw err;
+    }
+  }
+}
+
 /**
  * GET a JSON resource, typed as `T`. A request for the same path already in flight on this connection, started after
  * the last mutation and after `options.after`, is shared: every sharer gets its body or its error. A finished
@@ -186,7 +198,7 @@ export function getJson<T>(path: string, options: GetOptions = {}): Promise<T> {
   if (shared !== undefined && shared.owner === owner && shared.epoch === epoch && shared.seq > (options.after ?? 0)) {
     return shared.body as Promise<T>;
   }
-  const body = callApi<T>('GET', path, undefined, { timeoutMs: options.timeoutMs });
+  const body = getWhenFilled<T>(owner, path, options.timeoutMs);
   const entry: SharedGet = { seq: ++lastGetSeq, owner, epoch, body };
   inFlight.set(key, entry);
   const release = (): void => {

@@ -19,7 +19,7 @@ import {
 
 import { fill } from '../../../lib/chat-strings';
 import { GITHUB } from '../../../lib/github-strings';
-import type { GhAdvisorySeverity, GhRefInfo, GhRefKind } from '../../../lib/github-types';
+import type { GhAdvisorySeverity, GhIssueStatus, GhPullStatus, GhRefInfo, GhRefKind } from '../../../lib/github-types';
 
 export type Tone = 'secondary' | 'success' | 'violet' | 'danger' | 'warning' | 'muted';
 
@@ -46,23 +46,35 @@ export function severityTone(severity: GhAdvisorySeverity | null): Tone {
   return 'secondary';
 }
 
+function pullLook(status: GhPullStatus): Look {
+  const words = GITHUB.pull[status];
+  if (status === 'open') return { icon: GitPullRequest, name: 'pull-open', tone: 'success', words };
+  if (status === 'draft') return { icon: GitPullRequestDraft, name: 'pull-draft', tone: 'muted', words };
+  if (status === 'merged') return { icon: GitMerge, name: 'pull-merged', tone: 'violet', words };
+  return { icon: GitPullRequestClosed, name: 'pull-closed', tone: 'danger', words };
+}
+
+function issueLook(status: GhIssueStatus): Look {
+  const words = GITHUB.issue[status];
+  if (status === 'open') return { icon: CircleDot, name: 'issue-open', tone: 'success', words };
+  if (status === 'completed') return { icon: CircleCheck, name: 'issue-completed', tone: 'violet', words };
+  return { icon: CircleSlash, name: 'issue-not-planned', tone: 'muted', words };
+}
+
+/** The mark of a pull request or an issue whose state is known. A state of the other kind reads as closed. */
+export function itemLook(type: 'pull' | 'issue', state: GhPullStatus | GhIssueStatus): Look {
+  if (type === 'pull') return pullLook(state === 'open' || state === 'draft' || state === 'merged' ? state : 'closed');
+  return issueLook(state === 'open' || state === 'not-planned' ? state : 'completed');
+}
+
 /** The icon, its tone and the state words of a ref: from the address alone until GitHub answers. */
 export function lookOf(kind: GhRefKind, info: GhRefInfo | null): Look {
   if (info === null) return PARSE_ONLY[kind];
   switch (info.kind) {
-    case 'pull': {
-      const words = GITHUB.pull[info.status];
-      if (info.status === 'open') return { icon: GitPullRequest, name: 'pull-open', tone: 'success', words };
-      if (info.status === 'draft') return { icon: GitPullRequestDraft, name: 'pull-draft', tone: 'muted', words };
-      if (info.status === 'merged') return { icon: GitMerge, name: 'pull-merged', tone: 'violet', words };
-      return { icon: GitPullRequestClosed, name: 'pull-closed', tone: 'danger', words };
-    }
-    case 'issue': {
-      const words = GITHUB.issue[info.status];
-      if (info.status === 'open') return { icon: CircleDot, name: 'issue-open', tone: 'success', words };
-      if (info.status === 'completed') return { icon: CircleCheck, name: 'issue-completed', tone: 'violet', words };
-      return { icon: CircleSlash, name: 'issue-not-planned', tone: 'muted', words };
-    }
+    case 'pull':
+      return pullLook(info.status);
+    case 'issue':
+      return issueLook(info.status);
     case 'commit':
       return { icon: GitCommitHorizontal, name: 'commit-rich', tone: 'secondary', words: GITHUB.commit };
     case 'release':

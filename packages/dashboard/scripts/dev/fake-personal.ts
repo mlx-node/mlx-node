@@ -236,6 +236,7 @@ export class FakePersonal implements PersonalApi {
       unread: works ? this.store.unread(50) : [],
       notSet: works ? this.notSet : null,
       engineElsewhere: null,
+      sources: { mail: false, messages: false, github: false },
       rev: { ...this.rev },
     };
   }

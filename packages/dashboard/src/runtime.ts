@@ -51,6 +51,7 @@ import type { AllowedRoot } from './chat/agent/roots.js';
 import { createMessage } from './chat/agent/select-model.js';
 import { BrowserService } from './chat/browser-host/service.js';
 import type { BrowserControl } from './chat/browser/main-wire.js';
+import { GithubAccountService } from './chat/github-account/service.js';
 import { readGoogleClient, type GoogleClient } from './chat/gmail-account/oauth.js';
 import { KeyringGmailSecretStore, type GmailSecretStore } from './chat/gmail-account/secrets.js';
 import { GmailService } from './chat/gmail-account/service.js';
@@ -68,8 +69,8 @@ import type { AppEnd, ChatHostEvent, ConversationEvent } from './chat/types.js';
 import type { GenuiModule } from './chat/ui/types.js';
 import { UserSkillsService, type UserSkillsServiceOptions } from './chat/user-skills/service.js';
 import type { GitDeps } from './chat/work-git.js';
-import { CodingAgentsService } from './coding-agents.js';
 import type { CodingAgentsOptions } from './coding-agents.js';
+import { CodingAgentsService } from './coding-agents.js';
 import { DownloadManager, type DownloadEvent } from './download.js';
 import { exportHostInput, exportKeys } from './export/host.js';
 import { checkModel, ModelChecks } from './export/model-check.js';
@@ -874,6 +875,12 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       ? undefined
       : new BrowserService({ dir: paths.browserBroker, control: opts.browserControl });
   const github = new GithubService({ base: workBase, home: workHome, loginPath: workLoginPath, ...opts.github });
+  const githubAccount = new GithubAccountService({
+    github,
+    paths: { settings: paths.github, brokerDir: paths.githubBroker },
+    now: opts.github?.now,
+  });
+  void githubAccount.start().catch(() => {});
   // Capture in MAIN follows the saved accounts: each Connect save and Remove tells the book.
   const watchedAccounts: AccountList = {
     list: () => onePasswordAccounts.list(),
@@ -938,6 +945,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     providers,
     gmail,
     imessage,
+    github: githubAccount,
     browser,
     logins: agentLogins,
     live: localReadLive,
@@ -1095,6 +1103,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     systemone,
     images,
     github,
+    githubAccount,
     onePassword,
     passwordBook,
     peek,
@@ -1205,7 +1214,14 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       ]);
       // After the agents: the token file, the browser socket and the sign-in socket go with the app, and no provider step
       // (the skill sync) is left writing.
-      await Promise.all([gmail.close(), imessage.close(), providers.close(), browser?.close(), agentLogins.close()]);
+      await Promise.all([
+        gmail.close(),
+        imessage.close(),
+        githubAccount.close(),
+        providers.close(),
+        browser?.close(),
+        agentLogins.close(),
+      ]);
       // `clearInterval` only stops FUTURE ticks: a rescan already in flight kept
       // running while the database closed underneath it, which only ever looked
       // harmless because the ingest catch swallowed the resulting "database is
