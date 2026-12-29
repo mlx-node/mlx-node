@@ -2096,7 +2096,7 @@ __metadata:
     drizzle-orm: "npm:1.0.0-rc.5-ab785fc"
     happy-dom: "npm:21.0.4"
     lucide-react: "npm:^1.70.0"
-    markstream-react: "npm:2.0.43"
+    markstream-react: "npm:2.0.44"
     motion: "npm:14.14.0"
     oxc-parser: "npm:^0.165.0"
     pdfjs-dist: "npm:^6.5.438"
@@ -2104,7 +2104,7 @@ __metadata:
     react: "npm:^19.3.1"
     react-dom: "npm:^19.3.1"
     react-router-dom: "npm:^7.18.5"
-    stream-markdown-parser: "npm:1.2.41"
+    stream-markdown-parser: "npm:1.2.42"
     tailwindcss: "npm:^4.3.5"
     tldts: "npm:7.6.10"
     tm-grammars: "npm:1.34.6"
@@ -10516,21 +10516,21 @@ __metadata:
   languageName: node
   linkType: hard
 
-"markstream-core@npm:2.0.43":
-  version: 2.0.43
-  resolution: "markstream-core@npm:2.0.43"
-  checksum: 10c0/a8da7da7e4ed88316f72ab32edaa78566e12fd0a837303645fb18929b5906db9ea40a6993a9078b20f443a6bdbb05b4817095ef4b0d8f03dda25de569c0c4071
+"markstream-core@npm:2.0.44":
+  version: 2.0.44
+  resolution: "markstream-core@npm:2.0.44"
+  checksum: 10c0/ee376f44f8fc60742c832b2848451d235d5322dd3e408c5c13f4396ca3af41e594e676b8b20d2587698af980ae72b8f78884d239b7fd2f5af7aa15201320d9a4
   languageName: node
   linkType: hard
 
-"markstream-react@npm:2.0.43":
-  version: 2.0.43
-  resolution: "markstream-react@npm:2.0.43"
+"markstream-react@npm:2.0.44":
+  version: 2.0.44
+  resolution: "markstream-react@npm:2.0.44"
   dependencies:
     "@floating-ui/dom": "npm:^1.8.0"
     clsx: "npm:^2.1.1"
-    markstream-core: "npm:2.0.43"
-    stream-markdown-parser: "npm:1.2.41"
+    markstream-core: "npm:2.0.44"
+    stream-markdown-parser: "npm:1.2.42"
   peerDependencies:
     "@antv/infographic": ^0.2.3
     "@d2lang/d2": ">=0.1.33"
@@ -10550,7 +10550,7 @@ __metadata:
       optional: true
     stream-diffs:
       optional: true
-  checksum: 10c0/0bd36a2ff4a932698116b90dacf6b61c79adfa5682e839fc62f629e521a3ea26316d50b6679e20dc2628f7bb5b72a73c5905e06d908d445d76c2c042554a4a5e
+  checksum: 10c0/a6ed7ea577a361e6bb052436d47364a592433bf44afb79341b92f294136cc491f973ac87061a3b4496b4fbafac4aef2faafb5e6112399322723b6e7d9e75ee22
   languageName: node
   linkType: hard
 
@@ -12372,9 +12372,9 @@ __metadata:
   languageName: node
   linkType: hard
 
-"stream-markdown-parser@npm:1.2.41":
-  version: 1.2.41
-  resolution: "stream-markdown-parser@npm:1.2.41"
+"stream-markdown-parser@npm:1.2.42":
+  version: 1.2.42
+  resolution: "stream-markdown-parser@npm:1.2.42"
   dependencies:
     markdown-it-container: "npm:^4.0.0"
     markdown-it-footnote: "npm:^4.0.0"
@@ -12383,7 +12383,7 @@ __metadata:
     markdown-it-sup: "npm:^2.0.0"
     markdown-it-task-checkbox: "npm:^1.0.6"
     markdown-it-ts: "npm:^1.1.8"
-  checksum: 10c0/32698610ce5446f6d165f2a1055f8f448fe1e7952f70372ffc6d2833db2088ffa7a1d600753a9302b8ac22d1c8ab7156984544c8ab01cd1d7252fe30e2786803
+  checksum: 10c0/0bca68e6ec99d45686b09eeec096641bd0ab995caa39126511e2f5fa31f4ed1062250c7cca3df87f74338d3d6189822d3341b40f019940224645d7a90c651a88
   languageName: node
   linkType: hard
 
