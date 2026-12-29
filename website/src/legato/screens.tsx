@@ -1,7 +1,8 @@
-import { ArrowUp, ChevronDown, ChevronLeft, ChevronsUpDown, Plus } from 'lucide-react';
+import { ArrowUp, ChevronLeft, ChevronsUpDown, Plus } from 'lucide-react';
 import type { ReactNode } from 'react';
 
 import { ACTIONS } from './actions';
+import { Chevron } from './icons';
 import { actionsIcon, AnswerButtons, BarTitle, Fix, Keyboard, Rewritten, Suggestions } from './Keyboard';
 import { ActionIcon } from './Panel';
 import { PIECES, REASONS, SHORT, TEXT, TRANSLATIONS, type Piece } from './sample';
@@ -86,14 +87,14 @@ function TranslateScreen() {
         <span className={styles.tabs}>
           {(['translate', 'check', 'improve'] as const).map((action, index) => (
             <span key={action} className={styles.tab} data-on={index === 0 ? '' : undefined}>
-              <ActionIcon action={action} size={17} />
+              <ActionIcon action={action} />
               {ACTIONS[action].name}
             </span>
           ))}
         </span>
         <p className={styles.source}>
           <span>{TEXT}</span>
-          <ChevronDown size={18} strokeWidth={1.8} />
+          <Chevron size={14} />
         </p>
         <p className={styles.into}>
           Into {CHINESE.language}

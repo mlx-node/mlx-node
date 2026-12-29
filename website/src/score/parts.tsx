@@ -1,15 +1,6 @@
+import { Explain, Translate } from '@/legato/icons';
 import { LegatoIcon } from '@/legato/Mark';
-import {
-  Check,
-  Camera,
-  FileText,
-  GitMerge,
-  Languages,
-  Lightbulb,
-  Image as Picture,
-  SquareTerminal,
-  Braces,
-} from 'lucide-react';
+import { Check, Camera, FileText, GitMerge, Image as Picture, SquareTerminal, Braces } from 'lucide-react';
 import type { ReactNode } from 'react';
 
 /** Where something stands on its staff, in percent of the staff's width: the start and the length. */
@@ -128,7 +119,7 @@ export const PARTS: Part[] = [
       {
         id: 'coat',
         text: 'Bring a warm coat',
-        icon: <Languages {...glyph} />,
+        icon: <Translate size={15} />,
         tone: 'sky',
         places: { wide: [6, 20], middle: [4, 31], narrow: [2, 52] },
       },
@@ -141,7 +132,7 @@ export const PARTS: Part[] = [
       {
         id: 'explain',
         text: 'Explain “force majeure”',
-        icon: <Lightbulb {...glyph} />,
+        icon: <Explain size={15} />,
         tone: 'violet',
         places: { wide: [72, 24], middle: [64, 34] },
       },
