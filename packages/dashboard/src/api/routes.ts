@@ -58,6 +58,7 @@ import {
   handlePersonalTyping,
 } from '../personal/routes.js';
 import type { Handler, MainApiContext, WorkerApiContext } from './context.js';
+import { toFailure } from './errors.js';
 import { handleAppUpdate, handleAppUpdateAction, handleWhatsNew, handleWhatsNewSeen } from './handlers/app.js';
 import { handleCacheDiskLimitGet, handleCacheDiskLimitPut } from './handlers/cache-disk-limit.js';
 import { handleCacheDelete, handleCacheGet } from './handlers/cache.js';
@@ -370,6 +371,17 @@ function withTotals(handler: Handler<WorkerApiContext>): Handler<WorkerApiContex
   };
 }
 
+/** The Cache page is where a person frees space, so it answers without the turns when they cannot be read in time. */
+const cacheGet: Handler<WorkerApiContext> = async (ctx) => {
+  let missing: string | null = null;
+  try {
+    await ctx.traceTotalsSettled?.();
+  } catch (err) {
+    missing = toFailure(err).message;
+  }
+  return handleCacheGet(ctx, missing);
+};
+
 export const ROUTES: Route[] = [
   // Health answers from the worker deliberately: a supervisor pinging it wants to
   // know the thread that holds the database is still servicing messages, which a
@@ -411,7 +423,7 @@ export const ROUTES: Route[] = [
   // The desktop app's engine Start / Stop: a message to MAIN, never a wait on the worker.
   mainRoute('POST', '/api/engine/start', handleEngineStart),
   mainRoute('POST', '/api/engine/stop', handleEngineStop),
-  workerRoute('GET', '/api/cache', withTotals(handleCacheGet)),
+  workerRoute('GET', '/api/cache', cacheGet),
   workerRoute('DELETE', '/api/cache', handleCacheDelete),
   // The saved limit for the NEXT engine start: async fs on the transport thread, no database or scan involved, and
   // deliberately not part of the engine-reported quota on `/api/cache`.

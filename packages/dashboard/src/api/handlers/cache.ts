@@ -10,7 +10,7 @@ import { metricsBuckets, readColdTier, type Group } from '../../trace-totals/rea
 import { NO_ROOT } from '../../trace-totals/store.js';
 import type { ApiPaths, ApiRequest, WorkerApiContext } from '../context.js';
 import { requireBody } from '../context.js';
-import { ApiError } from '../errors.js';
+import { ApiError, toFailure } from '../errors.js';
 import { prefixCacheRoots } from './prefix-cache.js';
 
 /** Local days the trend, the excluded buckets and the health counters cover: the Cache page's "last 30 days". */
@@ -151,6 +151,8 @@ function stateTierCandidates(
   ctx: WorkerApiContext,
   scopeRoot: string,
   windowRoots: ReadonlySet<string>,
+  /** The newest turn of each `cold_root`, over all stored history: a folder on disk may have had its last turn before the window. */
+  latest: ReadonlyMap<string, ColdCell['latest']>,
   now: number,
 ): StateTierCandidate[] {
   const roots = prefixCacheRoots(ctx, now);
@@ -196,9 +198,6 @@ function stateTierCandidates(
   }
 
   const knownPrefixRoots = new Set(roots.map((root) => root.canonical));
-  // All stored history: a folder on disk may have had its last turn before the window.
-  const history = readColdTier(ctx.dash.sqlite, { from: null, to: null }, null);
-  const latest = new Map(history.map(({ subject, cell }) => [subject, cell.latest]));
   const latestModelFor = (coldRoot: string): { model: string | null; ts: number } =>
     latest.get(coldRoot) ?? { model: null, ts: -Infinity };
   for (const root of windowRoots) {
@@ -285,6 +284,25 @@ interface Lookups {
   turns: number;
   hits: number;
   misses: number;
+}
+
+interface ColdTurns {
+  days: Array<Group<ColdCell>>;
+  latest: Map<string, ColdCell['latest']>;
+  /** Why there are none here although some may be recorded; null when all are here. */
+  missing: string | null;
+}
+
+/** What the recorded turns say about the caches. Never throws: the disk numbers do not depend on it. */
+function coldTurns({ dash: { sqlite } }: WorkerApiContext, since: number, missing: string | null): ColdTurns {
+  if (missing !== null) return { days: [], latest: new Map(), missing };
+  try {
+    const days = readColdTier(sqlite, { from: since, to: null }, metricsBuckets('day'));
+    const history = readColdTier(sqlite, { from: null, to: null }, null);
+    return { days, latest: new Map(history.map(({ subject, cell }) => [subject, cell.latest])), missing };
+  } catch (err) {
+    return { days: [], latest: new Map(), missing: toFailure(err).message };
+  }
 }
 
 /**
@@ -377,8 +395,11 @@ interface Lookups {
  * have no total and are SUMMED, because unlike a corruption a decline has a
  * legitimate non-zero steady state — every prompt's first turn declines — so a
  * "did this ever happen" latch would be pinned on from the first minute.
+ *
+ * `turnsMissing` says why the recorded turns could not be read; every number
+ * from them is then 0 or empty and means nothing. The disk numbers still hold.
  */
-export function handleCacheGet(ctx: WorkerApiContext): unknown {
+export function handleCacheGet(ctx: WorkerApiContext, turnsMissing: string | null = null): unknown {
   const requestedRoot = coldCacheRoot(ctx.cacheRoot);
   const disk = scanColdCache(requestedRoot);
   // Both sides of the join canonicalize through the SAME helper the agent used
@@ -390,10 +411,10 @@ export function handleCacheGet(ctx: WorkerApiContext): unknown {
   const now = Date.now();
   const since = trendWindowStart(now);
   // Local-day buckets on the same epoch-ms axis every other page uses.
-  const days = readColdTier(ctx.dash.sqlite, { from: since, to: null }, metricsBuckets('day'));
+  const { days, latest, missing } = coldTurns(ctx, since, turnsMissing);
   const windowRoots = new Set(days.map((day) => day.subject));
   windowRoots.delete(NO_ROOT);
-  const stateCandidates = stateTierCandidates(ctx, scopeRoot, windowRoots, now);
+  const stateCandidates = stateTierCandidates(ctx, scopeRoot, windowRoots, latest, now);
   const stateDisks = scanStateTiersBatch(
     stateCandidates.map((candidate) => ({ root: candidate.root, limitBytes: candidate.limitBytes })),
   );
@@ -448,6 +469,7 @@ export function handleCacheGet(ctx: WorkerApiContext): unknown {
 
   return {
     disk,
+    turnsMissing: missing,
     trend: trendForRoots(days, scoped),
     scope: {
       root: scopeRoot,

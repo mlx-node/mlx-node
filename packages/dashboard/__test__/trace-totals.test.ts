@@ -7,6 +7,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import type { ApiRequest, WorkerApiContext } from '../src/api/context.js';
+import { dispatchWorker } from '../src/api/dispatch.js';
+import type { ApiResponse } from '../src/api/errors.js';
 import { handleCacheGet } from '../src/api/handlers/cache.js';
 import {
   handleMetricsDistributions,
@@ -663,12 +665,13 @@ describe('the fill', () => {
   /** More rows than a handler reads raw. */
   const ROWS = 12_000;
 
-  function insertPlain(count: number): void {
+  /** Values spread over many bins, so that the first step already needs a new page. */
+  function insertPlain(count: number, name = 'r', from = Date.UTC(2026, 9, 30)): void {
     const add = dash.sqlite.prepare(
-      `INSERT INTO traces (trace_id, ts, model_key, outcome, output_tokens) VALUES (?, ?, 'alpha', 'ok', 1)`,
+      `INSERT INTO traces (trace_id, ts, model_key, outcome, output_tokens) VALUES (?, ?, 'alpha', 'ok', ?)`,
     );
     dash.sqlite.exec('BEGIN');
-    for (let i = 0; i < count; i++) add.run(`r${String(i)}`, Date.UTC(2026, 9, 30) + i * 1000);
+    for (let i = 0; i < count; i++) add.run(`${name}${String(i)}`, from + i * 1000, i * 7);
     dash.sqlite.exec('COMMIT');
   }
 
@@ -690,36 +693,169 @@ describe('the fill', () => {
     expect(handleMetricsModels(contextOf(dash)).models[0]?.turns).toBe(ROWS);
   });
 
-  it('fails a call that waited too long, and never lets it read the rows that are left', async () => {
+  /** No page is left for a write, as on a full disk; `false` gives the space back. */
+  function fillDisk(full: boolean): void {
+    const { page_count: pages } = dash.sqlite.prepare('PRAGMA page_count').get() as { page_count: number };
+    dash.sqlite.exec(`PRAGMA max_page_count = ${String(full ? pages : 1_000_000)}`);
+  }
+
+  /** Runs `test` with a clock of its own; `setImmediate` stays real. */
+  async function withClock(test: () => Promise<void>): Promise<void> {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await test();
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  async function turnsOfLoop(count: number): Promise<void> {
+    for (let i = 0; i < count; i++) await turnOfLoop();
+  }
+
+  const turnsOnModelsPage = (): number | undefined => handleMetricsModels(contextOf(dash)).models[0]?.turns;
+
+  it('tries again after 1, 5, 30 and 60 s while the disk is full, whatever calls run, and after 1 s once a step worked', async () => {
+    insertPlain(ROWS);
+    fillDisk(true);
+    const begin = vi.spyOn(dash.sqlite, 'exec');
+    const steps = (): number => begin.mock.calls.filter(([sql]) => sql === 'BEGIN IMMEDIATE').length;
+    await withClock(async () => {
+      const fill = new TotalsFill(dash.sqlite);
+      fill.start();
+      await turnsOfLoop(3);
+      expect(steps()).toBe(1);
+      for (let i = 0; i < 80; i++) {
+        await fill.during(async () => {});
+        await turnOfLoop();
+      }
+      expect([steps(), vi.getTimerCount()]).toEqual([1, 1]);
+      let expected = 1;
+      for (const wait of [1000, 5000, 30_000, 60_000, 60_000]) {
+        vi.advanceTimersByTime(wait - 1);
+        await turnsOfLoop(3);
+        expect(steps()).toBe(expected);
+        vi.advanceTimersByTime(1);
+        await turnsOfLoop(3);
+        expect([steps(), vi.getTimerCount()]).toEqual([++expected, 1]);
+      }
+
+      fillDisk(false);
+      vi.advanceTimersByTime(60_000);
+      while (pendingRows(dash.sqlite) > 0) await turnOfLoop();
+      insertPlain(ROWS, 'later', Date.UTC(2026, 10, 30));
+      fillDisk(true);
+      fill.start();
+      await turnsOfLoop(20);
+      const failed = steps();
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(1000);
+      await turnsOfLoop(3);
+      expect(steps()).toBe(failed + 1);
+      fill.stop();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
+  it('two failed steps let the waiting calls read the rows raw', async () => {
+    insertPlain(ROWS);
+    fillDisk(true);
+    await withClock(async () => {
+      const fill = new TotalsFill(dash.sqlite);
+      let seen: number | undefined;
+      const call = fill.during(async () => {
+        await fill.settled();
+        seen = turnsOnModelsPage();
+      });
+      await turnsOfLoop(3);
+      expect(seen).toBeUndefined();
+      vi.advanceTimersByTime(1000);
+      await turnsOfLoop(3);
+      expect(seen).toBe(ROWS);
+      await call;
+      expect(pendingRows(dash.sqlite)).toBe(ROWS);
+      // The next call does not wait at all.
+      await fill.during(() => fill.settled());
+
+      fillDisk(false);
+      vi.advanceTimersByTime(5000);
+      while (pendingRows(dash.sqlite) > 0) await turnOfLoop();
+      expect(turnsOnModelsPage()).toBe(ROWS);
+      fill.stop();
+    });
+  });
+
+  it('more rows than a call may read raw: the call says why, and the Cache page answers without the turns', async () => {
+    insertPlain(ROWS);
+    dash.sqlite.exec(
+      `INSERT INTO traces (id, trace_id, ts, model_key, outcome) VALUES (300000, 'far', 1, 'alpha', 'ok')`,
+    );
+    for (const name of STATE_ROOTS) writeFileSync(join(home, 'prefix', name, 'lock'), '');
+    fillDisk(true);
+    await withClock(async () => {
+      const fill = new TotalsFill(dash.sqlite);
+      const ctx = { ...contextOf(dash), traceTotalsSettled: () => fill.settled() };
+      const get = (pathname: string): Promise<ApiResponse> =>
+        fill.during(() => dispatchWorker(ctx, { method: 'GET', pathname, query: new URLSearchParams() }));
+      const answers = Promise.all([get('/api/metrics/models'), get('/api/cache')]);
+      await turnsOfLoop(3);
+      vi.advanceTimersByTime(1000);
+      const [models, cache] = await Promise.race([answers, turnsOfLoop(50).then((): ApiResponse[] => [])]);
+      expect(models).toMatchObject({ ok: false, code: 'E_UNAVAILABLE' });
+      expect(models).toHaveProperty('message', expect.stringContaining('disk is full'));
+      expect(models).not.toHaveProperty('reason');
+      expect(cache).toMatchObject({
+        ok: true,
+        body: { disk: { root: join(home, 'cold') }, trend: [], turnsMissing: expect.stringContaining('disk is full') },
+      });
+      expect((cache as { body: { stateTiers: unknown[] } }).body.stateTiers).toHaveLength(STATE_ROOTS.length);
+      fill.stop();
+    });
+  });
+
+  it('a lock of another process fails no call that is done, throws from no timer, and does not stop the fill', async () => {
     const path = join(base, 'locked.db');
     dash.close();
     dash = openDashboardDb(path);
     insertPlain(ROWS);
     const other = new DatabaseSync(path);
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const uncaught: unknown[] = [];
+    const note = (err: unknown): void => void uncaught.push(err);
+    process.on('uncaughtException', note);
     try {
-      other.exec('BEGIN IMMEDIATE');
-      const fill = new TotalsFill(dash.sqlite);
-      const waiting = expect(fill.during(() => fill.settled())).rejects.toThrow('database is locked');
-      for (let i = 0; i < 5; i++) await turnOfLoop();
-      vi.advanceTimersByTime(25_000);
-      await waiting;
-      expect(pendingRows(dash.sqlite)).toBe(ROWS);
-
-      other.exec('ROLLBACK');
-      vi.advanceTimersByTime(1000);
-      while (pendingRows(dash.sqlite) > 0) await turnOfLoop();
-      fill.stop();
+      await withClock(async () => {
+        const fill = new TotalsFill(dash.sqlite);
+        other.exec('BEGIN EXCLUSIVE');
+        await expect(fill.during(async () => 'done')).resolves.toBe('done');
+        // A wide call that meets the lock waits for the fill like any other.
+        const wide = fill.during(() => fill.settled());
+        await turnsOfLoop(3);
+        other.exec('ROLLBACK');
+        vi.advanceTimersByTime(1000);
+        await wide;
+        insertPlain(ROWS, 'later', Date.UTC(2026, 10, 30));
+        other.exec('BEGIN EXCLUSIVE');
+        await expect(fill.during(async () => 'done')).resolves.toBe('done');
+        await turnsOfLoop(3);
+        vi.advanceTimersByTime(1000);
+        await turnsOfLoop(3);
+        await expect(fill.during(async () => 'done')).resolves.toBe('done');
+        expect(handleCacheGet(contextOf(dash))).toMatchObject({ turnsMissing: 'database is locked' });
+        other.exec('ROLLBACK');
+        vi.advanceTimersByTime(5000);
+        while (pendingRows(dash.sqlite) > 0) await turnOfLoop();
+        fill.stop();
+      });
+      expect(uncaught).toEqual([]);
     } finally {
-      vi.useRealTimers();
+      process.off('uncaughtException', note);
       other.close();
     }
   });
 
   it('tells a call it could not serve in time to ask again', async () => {
     insertPlain(ROWS);
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    try {
+    await withClock(async () => {
       const fill = new TotalsFill(dash.sqlite);
       let release = (): void => {};
       const long = fill.during(() => new Promise<void>((resolve) => (release = resolve)));
@@ -729,9 +865,7 @@ describe('the fill', () => {
       release();
       await long;
       fill.stop();
-    } finally {
-      vi.useRealTimers();
-    }
+    });
   });
 
   it('a stop ends it after the step it is in, and a waiting call does not read the rest', async () => {
