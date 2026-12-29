@@ -173,7 +173,7 @@ describe('runFirstRunWizard', () => {
       'Qwen3.8-27B',
       'Muse-Glimmer-1.5-30B',
     ]);
-    expect(mac32Calls[0]!.choices[0]!.name).toContain('Qwen4-35B-A3B (~47.4 GB)');
+    expect(mac32Calls[0]!.choices[0]!.name).toContain('Qwen4-35B-A3B (~47.8 GB)');
 
     const { io: smallIo, selectCalls: smallSelectCalls } = makeIO();
     await runFirstRunWizard({
@@ -255,7 +255,7 @@ describe('runFirstRunWizard', () => {
     expect(selectCalls.map((call) => call.message)).toEqual(['Model to download', 'Build of Qwen4-35B-A3B']);
     expect(selectCalls[1]!.choices).toEqual([
       { name: 'UD-Q6_K (~51.9 GB) — Unsloth GGUF · Recommended', value: 'UD-Q6_K' },
-      { name: 'UD-Q4_K_XL (~47.4 GB) — Unsloth GGUF', value: 'UD-Q4_K_XL' },
+      { name: 'UD-Q4_K_XL (~47.8 GB) — Unsloth GGUF', value: 'UD-Q4_K_XL' },
     ]);
     expect(folder).toBe('qwen4-35b-a3b-gguf-ud-q6_k');
     expect(calls).toEqual([

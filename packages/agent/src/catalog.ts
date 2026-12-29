@@ -262,7 +262,7 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
         hfRepo: 'unsloth/Qwen4-35B-A3B-GGUF',
         globs: ['*UD-Q4_K_XL-00001-of-00002.gguf', 'engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file', 'mmproj-BF16.gguf'],
         assetsRepo: 'Qwen/Qwen4-35B-A3B',
-        sizeGb: 47.4,
+        sizeGb: 47.8,
         source: 'Unsloth GGUF',
         included: 'Q8_0 Engram streams from SSD · Vision and MTP fallback included',
         minGpuMemoryGb: 32,
