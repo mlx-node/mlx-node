@@ -933,18 +933,6 @@ impl SwapFile {
         self.write_all_at(offset, buf)
     }
 
-    #[cfg(target_os = "macos")]
-    fn write_all_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
-        let mut scratch = AlignedSwapBuf::new();
-        self.write_all_at_with_buf(offset, buf, &mut scratch)
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    fn write_all_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
-        use std::os::unix::fs::FileExt;
-        self.file.write_all_at(buf, offset)
-    }
-
     #[cfg(windows)]
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let file = self
@@ -7304,6 +7292,7 @@ impl TestSwapFile {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_os = "macos"))]
     fn make_pattern_record(rec_bytes: usize, layer: usize, block: u32, salt: u8) -> Vec<u8> {
         (0..rec_bytes)
             .map(|i| {
@@ -7473,8 +7462,7 @@ mod tests {
                     unsafe { pool.planes.write_kv_slot_slice(layer, slot, &rec) }.unwrap();
                 }
             }
-            pool.record_tokens(&vec![7u32; 8 * SSD_KV_PAGE_TOKENS])
-                .unwrap();
+            pool.record_tokens(&[7u32; 8 * SSD_KV_PAGE_TOKENS]).unwrap();
             pool.writer.drain().unwrap();
             // Exercise a cold SSD read so ReadPool's WorkerReader opens secondary
             // shared read handles while the primary SwapFile holds DELETE_ON_CLOSE.

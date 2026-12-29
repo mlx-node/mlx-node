@@ -4264,7 +4264,7 @@ mod layer_boundary {
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(all(windows, any(test, feature = "test-hooks")))]
 pub(in super::super) fn test_create_and_write_layer_boundary_file() -> Result<Box<dyn std::any::Any>>
 {
     let mut boundary = layer_boundary::LayerBoundaryFile::create(&[4], 64, 0)?

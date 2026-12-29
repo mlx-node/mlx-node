@@ -9136,7 +9136,7 @@ fn cpu_ref_dual_topk_e4m3(
     residency_bonus: f32,
 ) -> (Vec<i32>, Vec<i32>) {
     const ID: usize = 128;
-    const INV_SQRT_ID: f32 = 0.08838834764831845f32;
+    const INV_SQRT_ID: f32 = 0.088_388_346_f32;
     let iq_f32: Vec<f32> = iq_bf16
         .iter()
         .map(|&bits| half::bf16::from_bits(bits).to_f32())
@@ -9253,9 +9253,7 @@ fn cuda_ssd_kv_dual_split_topk_with_residency_bonus() {
             // Keep E4M3 exponent in 3..10 (well-behaved finite values, never NaN 0x7F/0xFF).
             let exp = 3u8 + (((st >> 40) % 7) as u8);
             let mant = ((st >> 32) & 0x07) as u8;
-            let sign = if force_neg {
-                0x80u8
-            } else if ((st >> 48) & 3) == 0 {
+            let sign = if force_neg || ((st >> 48) & 3) == 0 {
                 0x80u8
             } else {
                 0x00u8
