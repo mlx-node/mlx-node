@@ -15,8 +15,8 @@ extension EnvironmentValues {
 struct AppsPage: View {
   @Environment(DeskModel.self) private var app
   @Environment(\.apps) private var apps
-  /// Read before the menu opens, because a menu does not grow under the pointer.
-  @State private var others: [ExcludedApp] = []
+  /// Nil until all folders are read.
+  @State private var installed: [ExcludedApp]?
 
   var body: some View {
     let excluded = app.settings.mac.excludedApps
@@ -42,18 +42,21 @@ struct AppsPage: View {
         }
         RowLine()
         SettingRow(title: excluded.isEmpty ? "Your first one" : "Another app") {
-          SelectField(title: "Add an app", value: "Add an app", search: "Find an app") { groups(without: excluded) }
+          SelectField(
+            title: "Add an app", value: "Add an app", search: "Find an app",
+            looking: installed == nil ? "Looking for more apps" : nil
+          ) { groups(without: excluded) }
         }
       } note: {
         Text("A password field is never read, in any app. The text from the screen works everywhere.")
       }
     }
     .motion(Motion.smooth, value: excluded)
-    .task { others = await apps.installed() }
+    .task { installed = await apps.installed() }
   }
 
   private func groups(without excluded: [ExcludedApp]) -> [MenuGroup] {
-    let (open, others) = AppList.offers(apps.running(), others, without: excluded.map(\.id))
+    let (open, others) = AppList.offers(apps.running(), installed ?? [], without: excluded.map(\.id))
     let row = { (new: ExcludedApp) in
       MenuRow(id: new.id, title: new.name, app: new.id) { app.settings.mac.exclude(new) }
     }

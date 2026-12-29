@@ -10,7 +10,7 @@
         select("select-languages-rtl", .languages, "First language", isRightToLeft: true),
         select("select-compare", .compare, "Add a model"), select("select-pill", .pill, "Second"),
         select("select-apps", .apps, "Add an app"), select("select-new-action", .actions, "New action"),
-        select("select-voice", .voice, "Voice for English"), hold, symbols, details,
+        select("select-voice", .voice, "Voice for English"), looking, hold, symbols, details,
         Film("page") { stage in
           let app = Demo.app(pace: .zero)
           app.settingsPage = .languages
@@ -55,6 +55,24 @@
     }
 
     private static let kVKDown = 0x7D
+
+    /// The menu is open before the folders are read, and the other apps come while a row has the highlight.
+    private static let looking = Film("select-apps-looking") { stage in
+      let app = Demo.app(pace: .zero)
+      app.settingsPage = .apps
+      stage.settings(app, apps: Demo.slowApps)
+      try await stage.wait(500)
+      guard let menu = stage.open("Add an app") else { return print("no menu") }
+      menu.settle()
+      try await stage.wait(300)
+      for _ in 0..<2 { stage.type(kVKDown) }
+      try await stage.wait(200)
+      try stage.take(at: 0)
+      try await stage.wait(1400)
+      try stage.take(at: 1000)
+      MenuCenter.shared.close()
+      try await stage.wait(200)
+    }
 
     /// The button of the mouse goes down on a field, stays down on the way to a row, and goes up there.
     private static let hold = Film("select-hold") { stage in
@@ -116,9 +134,9 @@
 
   extension FilmStage {
     /// A whole window of Legato.
-    func window(_ view: some View, _ app: DeskModel, size: CGSize) {
+    func window(_ view: some View, _ app: DeskModel, size: CGSize, apps: AppSource = Demo.apps) {
       area = CGRect(origin: CGPoint(x: 300, y: 300), size: CGSize(width: size.width + 120, height: size.height + 60))
-      let host = NSHostingView(rootView: view.desk(app).environment(\.apps, Demo.apps))
+      let host = NSHostingView(rootView: view.desk(app).environment(\.apps, apps))
       host.sizingOptions = []
       let window = ShotWindow(
         contentRect: CGRect(origin: CGPoint(x: 330, y: 330), size: size), styleMask: .borderless, backing: .buffered,
@@ -129,10 +147,11 @@
       windows.append(window)
     }
 
-    func settings(_ app: DeskModel, isRightToLeft: Bool = false) {
+    func settings(_ app: DeskModel, isRightToLeft: Bool = false, apps: AppSource = Demo.apps) {
       window(
         SettingsView(portato: PortatoWatch { .ready(by: nil) }, draft: app.draft).safeAreaPadding(.top, 28)
-          .environment(\.layoutDirection, isRightToLeft ? .rightToLeft : .leftToRight), app, size: SettingsWindow.size)
+          .environment(\.layoutDirection, isRightToLeft ? .rightToLeft : .leftToRight),
+        app, size: SettingsWindow.size, apps: apps)
     }
 
     /// Opens the menu of the trigger with this name for VoiceOver.

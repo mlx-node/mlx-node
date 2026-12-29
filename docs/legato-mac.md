@@ -121,6 +121,8 @@ write, and again right before `⌘V`.
 - It stands 8 pt under the end of the selection, or over it when there is no room, and never covers the selected line.
 - Delay 0, 0.5 or 1 s. Color or one tone. Names or icons only.
 - It is a panel that never takes the keys. It comes with a fade and a 4 pt rise. A tap opens the panel out of it.
+- The whole text of a page can need a moment after the tap. When the person selects another text meanwhile, that text
+  has the pill, and the late one opens nothing (`LatestWay`).
 
 ## The panel
 
@@ -202,12 +204,27 @@ Menu/Model   what a menu decides without a view: its place, the next row, type t
 - It opens when the mouse goes down. Drag to a row and let go: that picks it. A click leaves the menu open.
 - `MenuPad` stands over the trigger, but only a press of the mouse finds it. Hover, the wheel and drops go to what is
   below, and the keys and VoiceOver use the button of SwiftUI.
-- From nine rows on, a menu with `search` has a field, such as the languages. Only then it takes the keys, and gives them
-  back when it closes. In the menu of the pill, which never takes the keys, there is no field.
+- From nine rows on, a menu with `search` has a field, such as the languages.
+- `looking` is for rows that come later, such as the installed apps. The menu says that it still looks, has its whole size
+  and its field from the start, and puts the new rows under the ones that are there.
 - The questions before something is lost (Delete, Forget, Remove a key, Save) are alerts of the system.
 - A click outside closes the menu and nothing else: the panel stays.
 - A menu window is a child of the window of its trigger, and the key and click monitors of the panel ask `MenuCenter`
   first. A new monitor must do that too.
+
+**An open menu has all keys** (`MenuKeyboard`), as a menu of the system. A key that goes past it writes in the app under
+it, and Return would put a new line in the place of the selection.
+
+| The window of the trigger               | The keys while the menu is open                 | After it                 |
+| --------------------------------------- | ----------------------------------------------- | ------------------------ |
+| Has the keys, and the menu has no field | Stay there, and the menu hears them first       | Stay there               |
+| Has the keys, and the menu has a field  | In the window of the menu                       | Back in that window      |
+| Has none, such as the pill              | In the window of the menu, also without a field | Back in the app under it |
+
+- The app under the pill stays in front and keeps its selection. It has the keys again a few milliseconds after the menu,
+  so WaysIn waits 60 ms before it asks that app for the whole text.
+- When another window gets the keys, such as the overlay for "Read text from the screen", the menu closes and gives
+  nothing back. Keys of other windows are never for the menu.
 
 ## Look and motion
 

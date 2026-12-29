@@ -14,6 +14,8 @@ struct ReadingText: NSViewRepresentable {
   var word: NSRange?
   /// The model writes it now, so what is new fades in.
   var isLive = false
+  /// It only holds the place of a new text: nobody can mark or copy it.
+  var isOld = false
   let label: String
 
   func makeNSView(context: Context) -> ReadingTextView { .make() }
@@ -22,6 +24,7 @@ struct ReadingText: NSViewRepresentable {
     view.changes = pieces.isEmpty ? nil : ShownChanges(pieces)
     view.show(PanelText.attributed(text, changes: view.changes, size: size, language: language), isLive: isLive)
     view.mark(word)
+    view.isOld = isOld
     view.setAccessibilityLabel(label)
     // VoiceOver does not say what is struck.
     view.spoken = pieces.isEmpty ? nil : DiffText.spoken(pieces)
@@ -40,6 +43,16 @@ final class ReadingTextView: NSTextView {
   /// The storage changes the font of characters that are not in it, so only this tells whether a text grew.
   private var shown = NSAttributedString()
   private var marked: NSRange?
+  var isOld = false {
+    didSet {
+      guard isOld != oldValue else { return }
+      isSelectable = !isOld
+      guard isOld else { return }
+      // What the person marked before stays marked, and ⌘C asks the view that has the focus.
+      setSelectedRange(NSRange(location: 0, length: 0))
+      if window?.firstResponder === self { window?.makeFirstResponder(nil) }
+    }
+  }
   /// The parts that fade in, and when each of them began.
   private var fresh: [(range: NSRange, start: CFTimeInterval)] = []
   private var isFading = false

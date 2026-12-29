@@ -67,7 +67,7 @@ private struct AnswerText: View {
         ReadingText(
           text: old?.text ?? run.answer, pieces: answer.showsChanges ? run.changes : [], size: model.textSize,
           language: old == nil ? model.answerLanguage : old?.language, word: isSpoken ? model.voice.word : nil,
-          isLive: run.isWorking, label: "Answer"
+          isLive: run.isWorking, isOld: old != nil, label: old == nil ? "Answer" : "Last answer"
         )
         .opacity(old == nil ? 1 : 0.45)
         .transition(.focus)

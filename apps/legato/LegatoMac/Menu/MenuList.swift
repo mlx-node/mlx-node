@@ -6,6 +6,8 @@ struct MenuList: View {
   private static let edge: CGFloat = 5
   /// The most width, when its trigger is not wider.
   private static let most: CGFloat = 340
+  /// The least width when longer names can come later.
+  private static let roomy: CGFloat = 280
 
   @Bindable var model: MenuModel
   /// The least width.
@@ -28,6 +30,7 @@ struct MenuList: View {
   }
 
   var body: some View {
+    let least = model.keepsRoom ? max(least, Self.roomy) : least
     FitWidth(least: least, most: max(least, Self.most)) {
       VStack(spacing: 0) {
         if let prompt = model.prompt {
@@ -60,10 +63,15 @@ struct MenuList: View {
             if let start = model.start { scroll.scrollTo(start, anchor: .center) }
           }
         }
-        .frame(height: rows.map { min($0, max(0, room.most - (model.prompt == nil ? 0 : field + 1))) })
+        .frame(height: height)
       }
     }
     .onAppear { isSearching = model.prompt != nil }
+  }
+
+  private var height: CGFloat? {
+    let most = max(0, room.most - (model.prompt == nil ? 0 : field + 1))
+    return rows.map { model.keepsRoom && most.isFinite ? most : min($0, most) }
   }
 
   private var list: some View {
@@ -85,14 +93,20 @@ struct MenuList: View {
             .id(row.id)
           }
         }
-        if groups.allSatisfy(\.rows.isEmpty) {
-          Text("Nothing with this name").font(.ui(.callout)).foregroundStyle(Theme.secondary)
-            .padding(.horizontal, 9).frame(minHeight: 30)
+        if let looking = model.looking {
+          if !groups.allSatisfy(\.rows.isEmpty) { Hairline().padding(.horizontal, 4).padding(.vertical, 5) }
+          line(looking)
+        } else if groups.allSatisfy(\.rows.isEmpty) {
+          line("Nothing with this name")
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
     }
     .onHover { if !$0, !model.isByKey { model.point(at: nil) } }
+  }
+
+  private func line(_ words: String) -> some View {
+    Text(words).font(.ui(.callout)).foregroundStyle(Theme.secondary).padding(.horizontal, 9).frame(minHeight: 30)
   }
 
   /// The end of a list that goes on is soft.

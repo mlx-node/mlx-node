@@ -8,6 +8,8 @@ struct DeskMenu<Label: View>: View {
   var value = ""
   /// The words in the empty search field, for a menu that can have many rows.
   var search: String?
+  /// More rows are on their way, and this line under the ones that are there says so. Nil: all are there.
+  var looking: String?
   var look = MenuLook.quiet
   let groups: () -> [MenuGroup]
   @ViewBuilder let label: (_ isOpen: Bool) -> Label
@@ -28,12 +30,13 @@ struct DeskMenu<Label: View>: View {
       .accessibilityLabel(title)
       .accessibilityValue(value)
       .accessibilityHint("Opens a menu")
+      .onChange(of: looking) { if looking == nil { center.add(groups(), to: anchor) } }
       .onDisappear { if center.owner === anchor { center.close() } }
   }
 
   private func open() {
     let isByKey = [.keyDown, .keyUp].contains(NSApp.currentEvent?.type)
-    center.open(title, groups(), search: search, from: anchor, isByKey: isByKey)
+    center.open(title, groups(), search: search, looking: looking, from: anchor, isByKey: isByKey)
   }
 }
 
@@ -128,10 +131,11 @@ struct SelectField: View {
   var icon: String?
   var tone = Tone.neutral
   var search: String?
+  var looking: String?
   let groups: () -> [MenuGroup]
 
   var body: some View {
-    DeskMenu(title: title, value: value, search: search, look: .field, groups: groups) { isOpen in
+    DeskMenu(title: title, value: value, search: search, looking: looking, look: .field, groups: groups) { isOpen in
       HStack(spacing: 8) {
         if let icon { LegatoIcon(icon).foregroundStyle(tone.color) }
         Text(value).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)

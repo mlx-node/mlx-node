@@ -43,9 +43,13 @@ final class MenuModel {
   static let manyRows = 9
 
   let title: String
-  let groups: [MenuGroup]
+  private(set) var groups: [MenuGroup]
   /// The words in the empty search field. Nil: no field.
   let prompt: String?
+  /// The line under the rows while more of them are on their way.
+  private(set) var looking: String?
+  /// It has the room for them from the start, so it does not grow under the pointer.
+  let keepsRoom: Bool
   var query = "" { didSet { if query != oldValue { found() } } }
   private(set) var highlighted: AnyHashable?
   /// The keys moved the highlight, so the list follows it.
@@ -59,10 +63,29 @@ final class MenuModel {
   @ObservationIgnored var onMove: () -> Void = {}
   @ObservationIgnored private var typed = TypedLetters()
 
-  init(title: String, groups: [MenuGroup], prompt: String? = nil) {
+  init(title: String, groups: [MenuGroup], prompt: String? = nil, looking: String? = nil) {
     self.title = title
     self.groups = groups.filter { !$0.rows.isEmpty }
-    self.prompt = groups.map(\.rows.count).reduce(0, +) >= Self.manyRows ? prompt : nil
+    self.looking = looking
+    keepsRoom = looking != nil
+    // A field that comes later would push the rows down.
+    self.prompt = keepsRoom || groups.map(\.rows.count).reduce(0, +) >= Self.manyRows ? prompt : nil
+  }
+
+  /// The rows that came later. They stand after the ones that a person sees already.
+  func add(_ new: [MenuGroup]) {
+    looking = nil
+    let known = Set(groups.flatMap(\.rows).map(\.id))
+    for var group in new {
+      group.rows.removeAll { known.contains($0.id) }
+      guard !group.rows.isEmpty else { continue }
+      if let last = groups.indices.last, groups[last].title == group.title {
+        groups[last].rows += group.rows
+      } else {
+        groups.append(group)
+      }
+    }
+    if !query.isEmpty, row == nil { found() }
   }
 
   var shown: [MenuGroup] { MenuFinder.filter(groups, by: query) }

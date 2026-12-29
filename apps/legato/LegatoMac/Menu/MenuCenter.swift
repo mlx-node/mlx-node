@@ -11,6 +11,7 @@ final class MenuCenter {
   @ObservationIgnored private var window: DeskPanel?
   @ObservationIgnored private var model: MenuModel?
   @ObservationIgnored private var room = MenuRoom()
+  @ObservationIgnored private var keyboard = MenuKeyboard(hasField: false, parentHasKeys: false)
   @ObservationIgnored private var monitors: [Any] = []
   @ObservationIgnored private var observers: [any NSObjectProtocol] = []
   /// The time of the click that closed a menu.
@@ -21,23 +22,28 @@ final class MenuCenter {
   /// The click is for the menu alone, and not for the window under it: "outside" of the menu is not "outside" of that.
   func owns(_ event: NSEvent) -> Bool { isOpen || closingClick == event.timestamp }
 
-  /// `search`: the words in the empty search field, for many rows. A window that never takes the keys has no field.
-  func open(_ title: String, _ groups: [MenuGroup], search: String?, from anchor: MenuAnchor, isByKey: Bool) {
+  /// `search`: the words in the empty search field, for many rows. `looking`: more rows are on their way, and this line
+  /// says so until ``add(_:to:)``.
+  func open(
+    _ title: String, _ groups: [MenuGroup], search: String?, looking: String? = nil, from anchor: MenuAnchor,
+    isByKey: Bool
+  ) {
     close()
     guard let parent = anchor.view?.window, let trigger = anchor.frame else { return }
-    let model = MenuModel(title: title, groups: groups, prompt: parent.canBecomeKey ? search : nil)
+    let model = MenuModel(title: title, groups: groups, prompt: search, looking: looking)
     if isByKey { model.highlightFirst() }
+    let keyboard = MenuKeyboard(hasField: model.prompt != nil, parentHasKeys: parent.isKeyWindow)
     let room = MenuRoom(most: anchor.most)
     let list = MenuList(model: model, least: max(180, trigger.width), room: room) { [weak self] row in
       self?.pick(row)
     }
     let ground = MenuGround(model: model) { [weak self] in self?.pick($0) }
     let window = DeskPanel(
-      takesKeys: model.prompt != nil, ground: ground,
+      takesKeys: keyboard.isTaken, ground: ground,
       content: list.font(.ui(.body)).foregroundStyle(Theme.foreground).tint(Theme.foreground)
         .environment(\.layoutDirection, anchor.isRightToLeft ? .rightToLeft : .leftToRight))
     window.setAccessibilityLabel(title)
-    (owner, self.window, self.model, self.room) = (anchor, window, model, room)
+    (owner, self.window, self.model, self.room, self.keyboard) = (anchor, window, model, room, keyboard)
     guard let place = place() else { return close() }
     window.fixedEdge = place.edge
     window.setFrame(place.frame, display: true)
@@ -49,21 +55,23 @@ final class MenuCenter {
         from: CGPoint(
           x: anchor.isFromRight ? trigger.maxX : trigger.minX, y: place.edge == .top ? trigger.minY : trigger.maxY)))
     listen(to: window, of: parent)
-    if model.prompt != nil { window.makeKey() }
+    if keyboard.isTaken { window.makeKey() }
     ground.tellOpened()
   }
 
-  /// `givesBack` false: another window has the keys already.
+  /// The rows that the menu of `anchor` waited for.
+  func add(_ groups: [MenuGroup], to anchor: MenuAnchor) { if owner === anchor { model?.add(groups) } }
+
+  /// `givesBack` false: the window of the trigger goes too, or another one has the keys already.
   func close(givesBack: Bool = true) {
     guard let window else { return }
     monitors.forEach(NSEvent.removeMonitor)
     observers.forEach(NotificationCenter.default.removeObserver)
     (monitors, observers) = ([], [])
     let parent = window.parent
-    let hadKeys = window.isKeyWindow
     (owner, self.window, model) = (nil, nil, nil)
     parent?.removeChildWindow(window)
-    if hadKeys, givesBack { parent?.makeKey() }
+    if givesBack, window.isKeyWindow, keyboard.goesBackToParent { parent?.makeKey() }
     // Without a fade when it still has the keys: the next ones are for the app under it.
     if window.isKeyWindow { window.orderOut(nil) } else { window.leave(goesBack: true) }
   }
@@ -113,7 +121,7 @@ final class MenuCenter {
       },
       NSEvent.addLocalMonitorForEvents(matching: clicks.union([.scrollWheel, .keyDown])) { [weak self] event in
         guard let self, isOpen else { return event }
-        if event.type == .keyDown { return take(event) ? nil : event }
+        if event.type == .keyDown { return keyboard.hears(name(event.window)) && take(event) ? nil : event }
         if event.window === self.window { return event }
         // Fingers that only rest on the trackpad also send events.
         if event.type == .scrollWheel, abs(event.scrollingDeltaX) + abs(event.scrollingDeltaY) < 1 { return event }
@@ -135,10 +143,35 @@ final class MenuCenter {
         MainActor.assumeIsolated { self?.follow() }
       }
     }
+    let look: (Notification.Name) -> any NSObjectProtocol = { [weak self] name in
+      center.addObserver(forName: name, object: nil, queue: nil) { _ in
+        // One window loses the keys before the next one has them.
+        Task { @MainActor in self?.keysMoved() }
+      }
+    }
     observers = [
       end(NSApplication.didResignActiveNotification, NSApp), end(NSWindow.willCloseNotification, parent),
       follow(NSWindow.didMoveNotification), follow(NSWindow.didResizeNotification),
+      look(NSWindow.didBecomeKeyNotification), look(NSWindow.didResignKeyNotification),
     ]
+  }
+
+  private func name(_ window: NSWindow?) -> MenuKeyboard.Window {
+    #if DEBUG
+      // The windows of a film are never on the screen, so its events have no window.
+      if DeskPanel.staysHidden { return keyboard.isTaken ? .menu : .parent }
+    #endif
+    guard let window else { return .other }
+    return window === self.window ? .menu : window === self.window?.parent ? .parent : .other
+  }
+
+  private func keysMoved() {
+    guard let window else { return }
+    switch keyboard.moved(to: NSApp.keyWindow.map(name)) {
+    case .stays: break
+    case .takesAgain: window.makeKey()
+    case .ends: close(givesBack: false)
+    }
   }
 
   /// The panel grew while the menu is open, and its trigger went up.
@@ -158,8 +191,8 @@ final class MenuCenter {
       return true
     }
     guard let key = MenuKey(event) else {
-      // The controls under the menu get no key.
-      return field == nil && event.modifierFlags.isDisjoint(with: [.command, .option, .control])
+      // The controls under the menu get no key. The panel gets its own ones, such as ⌘1, when it has the keys.
+      return field == nil && (keyboard.isTaken || event.modifierFlags.isDisjoint(with: [.command, .option, .control]))
     }
     switch key {
     case .up: model.move(by: -1)

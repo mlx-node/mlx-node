@@ -71,6 +71,14 @@
       ].map(ExcludedApp.init)
     }
 
+    /// The same apps on a Mac that needs a while to read its folders.
+    static let slowApps = AppSource {
+      apps.running()
+    } installed: {
+      try? await Task.sleep(for: .milliseconds(1800))
+      return await apps.installed()
+    }
+
     /// A selection of an app, as the pill and the panel get it.
     static func selection(_ text: String = PreviewWritingEngine.sampleText, isEditable: Bool = true) -> DeskText {
       var selection = DeskText.preview

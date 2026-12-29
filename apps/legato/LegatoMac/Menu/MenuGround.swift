@@ -34,6 +34,7 @@ final class MenuGround: DeskGround {
   override func isAccessibilityElement() -> Bool { true }
   override func accessibilityRole() -> NSAccessibility.Role? { .menu }
   override func accessibilityLabel() -> String? { model.title }
+  override func accessibilityValue() -> Any? { model.looking }
 
   override func accessibilityChildren() -> [Any]? {
     // The search field stays a field of its own.

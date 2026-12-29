@@ -107,6 +107,69 @@ struct MenuTests {
     #expect(model.row(at: CGPoint(x: 200, y: 95)) == nil)
   }
 
+  // MARK: Who has the keys
+
+  @Test func aMenuTakesTheKeysFromAnAppUnderThePill() {
+    let ofPill = MenuKeyboard(hasField: false, parentHasKeys: false)
+    #expect(ofPill.isTaken && ofPill.hears(.menu) && !ofPill.hears(.parent) && !ofPill.hears(.other))
+    // They are for the app again, and not for the pill.
+    #expect(!ofPill.goesBackToParent)
+  }
+
+  @Test func aWindowThatHasTheKeysKeepsThemWithoutAField() {
+    let plain = MenuKeyboard(hasField: false, parentHasKeys: true)
+    #expect(!plain.isTaken && plain.hears(.parent) && !plain.hears(.other) && !plain.goesBackToParent)
+    let search = MenuKeyboard(hasField: true, parentHasKeys: true)
+    #expect(search.isTaken && search.hears(.menu) && !search.hears(.parent) && search.goesBackToParent)
+    #expect(!MenuKeyboard(hasField: true, parentHasKeys: false).goesBackToParent)
+  }
+
+  @Test func aMenuEndsWhenAnotherWindowGetsTheKeys() {
+    for hasField in [true, false] {
+      for parentHasKeys in [true, false] {
+        var keyboard = MenuKeyboard(hasField: hasField, parentHasKeys: parentHasKeys)
+        #expect(keyboard.moved(to: .menu) == .stays)
+        #expect(keyboard.moved(to: .other) == .ends && keyboard.moved(to: nil) == .ends)
+      }
+    }
+  }
+
+  @Test func theClickThatOpensAMenuCanBringItsWindowToTheFront() {
+    var plain = MenuKeyboard(hasField: false, parentHasKeys: false)
+    #expect(plain.moved(to: .parent) == .stays && plain.hears(.parent))
+    var search = MenuKeyboard(hasField: true, parentHasKeys: false)
+    #expect(search.moved(to: .parent) == .takesAgain && search.hears(.menu) && search.goesBackToParent)
+  }
+
+  // MARK: Rows that come later
+
+  @Test func laterRowsStandAfterTheOnesThatAreThere() {
+    let model = MenuModel(
+      title: "", groups: [MenuGroup("Open now", [row("Mail"), row("Notes")])], prompt: "Find", looking: "Looking")
+    // The field is there from the start, because it would push the rows down.
+    #expect(model.prompt == "Find" && model.looking == "Looking" && model.keepsRoom)
+    model.point(at: "Notes")
+    model.add([
+      MenuGroup("Open now", [row("Mail"), row("Notes")]), MenuGroup("On this Mac", [row("Calendar"), row("Mail")]),
+    ])
+    #expect(titles(model.shown) == ["Mail", "Notes", "Calendar"])
+    #expect(model.shown.map(\.title) == ["Open now", "On this Mac"])
+    #expect(model.row?.title == "Notes" && model.looking == nil && model.keepsRoom)
+  }
+
+  @Test func laterRowsJoinASearchAndLeaveWhatReturnWouldPick() {
+    let model = MenuModel(title: "", groups: [MenuGroup([row("Mail")])], prompt: "Find", looking: "Looking")
+    model.query = "cal"
+    #expect(model.row == nil)
+    model.add([MenuGroup("On this Mac", [row("Calendar"), row("Calculator")])])
+    #expect(model.row?.title == "Calendar")
+
+    let found = MenuModel(title: "", groups: [MenuGroup([row("Local mail")])], prompt: "Find", looking: "Looking")
+    found.query = "mail"
+    found.add([MenuGroup("On this Mac", [row("Mail")])])
+    #expect(titles(found.shown) == ["Mail", "Local mail"] && found.row?.title == "Local mail")
+  }
+
   @Test func keysOfTheMenu() {
     let key = { MenuKey(key: $0, letters: $1, held: $2) }
     #expect(key(kVK_DownArrow, "\u{F701}", [.function, .numericPad]) == .down)
