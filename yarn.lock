@@ -10749,6 +10749,7 @@ __metadata:
     "@fontsource-variable/inter": "npm:6.0.1"
     "@fontsource/geist": "npm:6.0.1"
     "@fontsource/inter": "npm:6.0.1"
+    "@radix-ui/react-portal": "npm:1.3.3"
     "@radix-ui/react-tabs": "npm:1.2.8"
     "@resvg/resvg-js": "npm:2.6.2"
     "@tailwindcss/vite": "npm:4.3.5"
