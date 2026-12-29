@@ -49,7 +49,7 @@ struct ConsentFacts: View {
   @Environment(\.openURL) private var openURL
 
   var body: some View {
-    VStack(alignment: .leading, spacing: isSmall ? 10 : 14) {
+    VStack(alignment: .leading, spacing: isSmall ? 8 : 14) {
       fact("text.alignleft", "What is sent", Provider.sentWords + " Never a picture.")
       fact("clock", "When", when)
       fact(
@@ -64,7 +64,7 @@ struct ConsentFacts: View {
       Button { openURL(page) } label: {
         HStack(spacing: 6) {
           Text("What \(provider.company) does with your data").underline()
-          Image(systemName: "arrow.up.right").font(.ui(.caption2))
+          LegatoIcon("arrow.up.right", size: 13)
         }
         .font(.ui(isSmall ? .footnote : .callout))
         .frame(minHeight: 22)
@@ -83,8 +83,7 @@ struct ConsentFacts: View {
   private func fact(_ symbol: String, _ title: String, _ text: String, tone: Tone = .neutral) -> some View {
     HStack(alignment: isSmall ? .firstTextBaseline : .top, spacing: isSmall ? 10 : 12) {
       if isSmall {
-        Image(systemName: symbol).font(.ui(.footnote)).foregroundStyle(tone.color).frame(width: 18)
-          .accessibilityHidden(true)
+        LegatoIcon(symbol).foregroundStyle(tone.color)
       } else {
         IconTile(systemImage: symbol, tone: tone)
       }

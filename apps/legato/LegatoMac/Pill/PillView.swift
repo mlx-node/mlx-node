@@ -4,117 +4,90 @@ import SwiftUI
 
 /// The actions for a selection, beside each other.
 struct PillView: View {
-  static let radius: CGFloat = 12
+  static let radius: CGFloat = 14
 
   /// Nil: as the settings say, for a text with a sentence in it.
   var choices: [ActionChoice]?
   /// The app of the selection, for "Not in …".
   var source: SourceApp?
+  /// It went to the head of the panel already, so its place is empty.
+  var gone: ActionChoice.ID?
+  var places = PillPlaces()
   var close: () -> Void = {}
   let pick: (ActionChoice) -> Void
-  @State private var over: String?
-  @Namespace private var space
   @Environment(DeskModel.self) private var app
-  @Environment(\.accessibilityReduceMotion) private var reduce
-
-  private static let more = "more"
 
   var body: some View {
     let settings = app.settings.mac
     let choices = choices ?? ActionChoice.pill(app.settings, for: "A sentence.")
-    HStack(spacing: 2) {
-      ForEach(choices) { choice in
-        Button { pick(choice) } label: {
-          PillItem(
-            choice: choice, showsName: settings.pillShowsNames,
-            tint: settings.pillStyle == .color ? choice.tone.color : Theme.secondary)
+    GlideArea(radius: Self.radius - 4) {
+      HStack(spacing: 2) {
+        ForEach(choices) { choice in
+          Button { pick(choice) } label: {
+            PillLabel(
+              choice: choice, showsName: settings.pillShowsNames,
+              tint: settings.pillStyle == .color ? choice.tone.color : Theme.secondary
+            )
+            .opacity(choice.id == gone ? 0 : 1)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { places.frames[choice.id] = $0 }
+            .padding(.horizontal, settings.pillShowsNames ? 10 : 0)
+            .frame(minWidth: 34, minHeight: 30)
+          }
+          .buttonStyle(.glide(choice.id, squeeze: 0.97))
+          .help(settings.pillShowsNames ? "" : choice.name)
+          .accessibilityLabel(choice.name)
         }
-        .buttonStyle(.press)
-        .help(settings.pillShowsNames ? "" : choice.name)
-        .accessibilityLabel(choice.name)
-        .background { ground(choice.id) }
-        .onHover { hover(choice.id, $0) }
+        Theme.raisedBorder.frame(width: 1, height: 16).padding(.horizontal, 3).accessibilityHidden(true)
+        DeskMenu(title: "More", look: .part("more"), groups: { more(than: choices) }) { _ in
+          LegatoIcon("ellipsis").foregroundStyle(Theme.secondary).frame(width: 30, height: 30)
+        }
       }
-      PillMore(others: others(than: choices), source: source, pick: pick, close: close)
-        .background { ground(Self.more) }
-        .onHover { hover(Self.more, $0) }
+      .padding(4)
     }
-    .padding(4)
     .fixedSize()
   }
 
-  /// One highlight for all items: it slides under the pointer.
-  @ViewBuilder private func ground(_ id: String) -> some View {
-    if over == id {
-      RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.picked)
-        .matchedGeometryEffect(id: reduce ? id : "over", in: space)
-        .transition(.opacity)
+  /// All other actions, and the way out for this app.
+  private func more(than choices: [ActionChoice]) -> [MenuGroup] {
+    var last = [
+      MenuRow(id: "settings", title: "Settings", icon: "gearshape") {
+        close()
+        app.showSettings(.pill)
+      }
+    ]
+    if let source, !source.bundleId.isEmpty {
+      last.insert(
+        MenuRow(id: "exclude", title: "Not in \(source.name)", icon: "eye.slash") {
+          app.settings.mac.exclude(ExcludedApp(id: source.bundleId, name: source.name))
+          close()
+        }, at: 0)
     }
-  }
-
-  private func hover(_ id: String, _ isOver: Bool) {
-    withAnimation(Motion.pick(Motion.press, reduce: reduce)) {
-      if isOver { over = id } else if over == id { over = nil }
-    }
-  }
-
-  private func others(than choices: [ActionChoice]) -> [ActionChoice] {
-    ActionChoice.all(app.settings).filter { choice in !choices.contains { $0.id == choice.id } }
+    let others = ActionChoice.all(app.settings).filter { choice in !choices.contains { $0.id == choice.id } }
+    return [
+      MenuGroup(others.map { choice in
+        MenuRow(id: choice.id, title: choice.name, icon: choice.symbol, tone: choice.tone) { pick(choice) }
+      }),
+      MenuGroup(last),
+    ]
   }
 }
 
-private struct PillItem: View {
+/// Where the icons and the names stand in the pill, from its top. One of them goes from there into the panel.
+final class PillPlaces {
+  var frames: [ActionChoice.ID: CGRect] = [:]
+}
+
+/// The icon and the name of an action in the pill.
+private struct PillLabel: View {
   let choice: ActionChoice
   let showsName: Bool
   let tint: Color
 
   var body: some View {
-    HStack(spacing: 6) {
-      Image(systemName: choice.symbol).foregroundStyle(tint)
+    HStack(spacing: 7) {
+      LegatoIcon(choice.symbol).foregroundStyle(tint)
       if showsName { Text(choice.name) }
     }
     .font(.ui(.callout, .medium))
-    .padding(.horizontal, showsName ? 9 : 0)
-    .frame(minWidth: 32, minHeight: Theme.reach)
-    .contentShape(.rect)
-  }
-}
-
-/// All other actions, and the way out for this app.
-private struct PillMore: View {
-  let others: [ActionChoice]
-  let source: SourceApp?
-  let pick: (ActionChoice) -> Void
-  let close: () -> Void
-  @Environment(DeskModel.self) private var app
-
-  var body: some View {
-    Menu {
-      ForEach(others) { choice in
-        Button { pick(choice) } label: {
-          Label { Text(choice.name) } icon: { Image(nsImage: .symbol(choice.symbol, choice.tone)) }
-        }
-      }
-      if let source, !source.bundleId.isEmpty {
-        Divider()
-        Button("Not in \(source.name)") {
-          app.settings.mac.exclude(ExcludedApp(id: source.bundleId, name: source.name))
-          close()
-        }
-      }
-      Divider()
-      Button("Settings") {
-        close()
-        app.showSettings(.pill)
-      }
-    } label: {
-      Image(systemName: "ellipsis").font(.ui(.callout, .medium)).foregroundStyle(Theme.secondary)
-        .frame(width: 30, height: Theme.reach)
-        .contentShape(.rect)
-    }
-    .menuStyle(.button)
-    .buttonStyle(.plain)
-    .menuIndicator(.hidden)
-    .accessibilityLabel("More")
   }
 }

@@ -6,14 +6,24 @@ struct RecentList: View {
   let model: PanelModel
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
+    GlideArea(radius: 12) {
       VStack(spacing: 0) {
         ForEach(model.recent) { work in
-          if work !== model.recent.first { Divider().overlay(Theme.border) }
+          if work !== model.recent.first { Hairline().padding(.horizontal, 10).padding(.vertical, 1) }
           RecentRow(work: work) { model.show(work) }
         }
       }
-      .card()
+    }
+    .padding(8)
+  }
+}
+
+struct RecentFoot: View {
+  let model: PanelModel
+
+  var body: some View {
+    VStack(spacing: 0) {
+      Hairline()
       HStack(spacing: 8) {
         Text("They are only in memory, until Legato quits.").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -21,7 +31,8 @@ struct RecentList: View {
         Button("Forget them", action: model.forgetRecent)
           .buttonStyle(.portato(.secondary, wide: false, scales: true))
       }
-      .padding(.leading, 4)
+      .padding(.leading, 10)
+      .padding(8)
     }
   }
 }
@@ -32,23 +43,23 @@ private struct RecentRow: View {
 
   var body: some View {
     let choice = work.question.choice
+    let text = PlainText.wordsLine(String(work.text.prefix(300)))
     Button(action: open) {
       HStack(alignment: .firstTextBaseline, spacing: 10) {
-        Image(systemName: choice.symbol).foregroundStyle(choice.tone.color).frame(width: 18)
-          .accessibilityLabel(choice.name)
+        LegatoIcon(choice.symbol).foregroundStyle(choice.tone.color)
         VStack(alignment: .leading, spacing: 2) {
-          Text(PlainText.wordsLine(String(work.text.prefix(300)))).lineLimit(2)
+          Text(text).lineLimit(2)
           Text(answer).foregroundStyle(Theme.secondary).lineLimit(2)
         }
         .multilineTextAlignment(.leading)
         .frame(maxWidth: .infinity, alignment: .leading)
       }
       .font(.ui(.callout))
-      .padding(.horizontal, 12)
+      .padding(.horizontal, 10)
       .padding(.vertical, 9)
-      .contentShape(.rect)
     }
-    .buttonStyle(.row)
+    .buttonStyle(.glide(ObjectIdentifier(work), radius: 12, squeeze: 1))
+    .accessibilityLabel("\(choice.name), \(text), \(answer)")
   }
 
   private var answer: String {

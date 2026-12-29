@@ -31,6 +31,9 @@
           "panel-check-stopped", .text(Demo.selection(), ActionChoice.checkId),
           app: { Demo.app(pace: .seconds(60)) }, later: { $0.stop() }),
         panel("panel-compare", .text(short, nil), app: compared),
+        Shot("panel-drop", ground: .raised(PanelView.radius), wait: .milliseconds(700)) {
+          PanelShot(start: .text(short, nil), isTarget: true)
+        },
         panel("panel-copied", .text(short, nil), later: { $0.copy() }),
         panel(
           "panel-speaks", .text(Demo.selection(), "improve"), wait: .seconds(2),
@@ -53,7 +56,7 @@
             model.toggleCompare()
           }),
         panel(
-          "panel-recent", .text(short, nil),
+          "panel-recent", .text(short, nil), wait: .seconds(1),
           later: { model in
             model.open(.text(Demo.selection(), "shorten"))
             Task {
@@ -81,6 +84,13 @@
         panel("panel-arabic", .text(Demo.selection(arabic), "improve")),
         panel("panel-chinese", .text(Demo.selection(chinese), "improve"), change: { $0.isTextOpen = true }),
         panel("panel-long", .text(Demo.selection(long), "improve")),
+        Shot("panel-right-to-left", ground: .raised(PanelView.radius), wait: .milliseconds(700)) {
+          PanelShot(start: .text(Demo.selection(arabic), nil)).environment(\.layoutDirection, .rightToLeft)
+        },
+        Shot("panel-check-right-to-left", ground: .raised(PanelView.radius), wait: .milliseconds(900)) {
+          PanelShot(start: .text(Demo.selection(DeskText.preview.text), ActionChoice.checkId))
+            .environment(\.layoutDirection, .rightToLeft)
+        },
         panel("panel-large", .text(Demo.selection(german), "improve"), app: large, change: { $0.isTextOpen = true }),
         panel("panel-too-long", .empty(), change: { $0.text = String(repeating: "Bring a coat. ", count: 1600) }),
       ]
@@ -132,9 +142,10 @@
           })
         }
         + portato.map { name, watch, change in
-          Shot("problem-portato-\(name)", ground: .glass(PanelView.radius)) {
+          Shot("problem-portato-\(name)", ground: .raised(PanelView.radius)) {
             PortatoHelp(problem: .hostAway(name: "Portato"), change: { change }, watch: watch) {}
-              .padding(12).frame(width: PanelView.width - 24, alignment: .leading).card().padding(12)
+              .padding(18).frame(width: PanelView.width, alignment: .leading)
+              .environment(\.controlRadius, 12)
           }
         } + problems.map { name, problem in
           panel("problem-\(name)", .text(short, nil), app: { Demo.app(pace: .zero, problem: problem) })
@@ -147,7 +158,7 @@
       app: @escaping () -> DeskModel = { Demo.app(pace: .zero) }, change: @escaping (PanelModel) -> Void = { _ in },
       later: @escaping (PanelModel) -> Void = { _ in }
     ) -> Shot {
-      Shot(name, ground: .glass(PanelView.radius), wait: wait, app: app) {
+      Shot(name, ground: .raised(PanelView.radius), wait: wait, app: app) {
         PanelShot(start: start, change: change, later: later)
       }
     }
@@ -155,8 +166,9 @@
 
   private struct PanelShot: View {
     let start: PanelStart
-    let change: (PanelModel) -> Void
-    let later: (PanelModel) -> Void
+    var isTarget = false
+    var change: (PanelModel) -> Void = { _ in }
+    var later: (PanelModel) -> Void = { _ in }
     @Environment(DeskModel.self) private var app
     @State private var model: PanelModel?
     @State private var bounds = PanelBounds()
@@ -166,12 +178,12 @@
         if let model { PanelView(model: model, bounds: bounds) {} }
       }
       .task {
-        let new = PanelModel(store: app.store, engine: app.engine, pictures: app.desk.pictures, voice: app.desk.voice)
-        new.copies = { _ in }
+        let new = PanelModel.shot(app)
         new.open(start)
         change(new)
         model = new
         try? await Task.sleep(for: .milliseconds(150))
+        bounds.isTarget = isTarget
         later(new)
       }
     }

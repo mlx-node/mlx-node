@@ -273,6 +273,7 @@ final class PanelModel {
   }
 
   private func begin(_ answer: PanelAnswer, _ action: WritingAction, of work: PanelWork) {
+    answer.stand(for: answer.seen ?? work.before(answer), language: answerLanguage)
     let options = RunOptions(
       from: work.question.from, to: work.question.to, by: answer.pick, isFromPicture: work.origin.way == .picture)
     answer.run.start(action, on: work.text, with: options)
@@ -357,6 +358,7 @@ final class PanelModel {
     guard let work, isShown(answer) else { return }
     if speech?.id == answer.id { silence() }
     outcome = nil
+    answer.stand(for: answer.seen, language: answerLanguage)
     answer.run.again()
     follow(answer, of: work)
   }
@@ -580,7 +582,7 @@ final class PanelModel {
   var textSize: CGFloat { Self.points(of: store.settings.mac.textSize) }
 
   static func points(of step: Int) -> CGFloat {
-    [11, 12, 13, 14, 15, 16, 18, 20, 23, 26][min(max(step, sizes.lowerBound), sizes.upperBound) - sizes.lowerBound]
+    [12, 13, 14, 15, 16, 18, 20, 22, 24, 27][min(max(step, sizes.lowerBound), sizes.upperBound) - sizes.lowerBound]
   }
 
   /// Nil: the normal size.

@@ -10,34 +10,42 @@ struct SourceBox: View {
     VStack(alignment: .leading, spacing: 0) {
       if model.isTextOpen { OpenSource(model: model) } else { FoldedSource(model: model) }
     }
-    .motion(Motion.smooth, value: model.isTextOpen)
+    .padding(.horizontal, 8)
+    .padding(.bottom, 6)
   }
 }
 
 private struct FoldedSource: View {
   let model: PanelModel
+  @Environment(\.layoutDirection) private var direction
 
   var body: some View {
     let line = PlainText.wordsLine(String(model.text.prefix(400)))
     let isRight = model.detected.map { Locale.Language(identifier: $0).characterDirection == .rightToLeft } == true
-    HStack(spacing: 2) {
+    let isAlong = isRight == (direction == .rightToLeft)
+    HStack(spacing: 0) {
       Button { model.isTextOpen = true } label: {
-        Text(line)
-          .lineLimit(1)
+        // It is longer than its place, and goes out softly there.
+        ZStack { Text(line).lineLimit(1).fixedSize().id(line).transition(.swap) }
+          .font(.ui(.callout))
           .foregroundStyle(Theme.secondary)
-          .frame(maxWidth: .infinity, alignment: isRight ? .trailing : .leading)
-          .padding(.horizontal, 8)
-          .frame(minHeight: Theme.reach)
-          .contentShape(.rect)
+          .frame(minWidth: 0, maxWidth: .infinity, alignment: isAlong ? .leading : .trailing)
+          .mask {
+            LinearGradient(
+              stops: [.init(color: .black, location: 0.88), .init(color: .clear, location: 1)],
+              startPoint: isAlong ? .leading : .trailing, endPoint: isAlong ? .trailing : .leading)
+          }
+          .padding(.horizontal, 10)
+          .frame(minHeight: 30)
       }
-      .buttonStyle(.row)
+      .buttonStyle(.quiet())
       .help("Change the text")
       .accessibilityLabel("Your text")
       .accessibilityValue(model.text)
       .accessibilityHint("Opens it to change it")
-      SpeakIcon(model: model, id: PanelModel.sourceId, speak: model.speakText)
+      GlideArea(radius: 10) { SpeakIcon(model: model, id: PanelModel.sourceId, speak: model.speakText) }
     }
-    .transition(.opacity)
+    .transition(.swap)
   }
 }
 
@@ -56,8 +64,8 @@ private struct OpenSource: View {
           return model.take(board)
         }
       )
-      .padding(.horizontal, 12)
-      .padding(.top, 10)
+      .padding(.horizontal, 10)
+      .padding(.top, 9)
       if model.isTooLong {
         HintLine(
           text: """
@@ -65,16 +73,20 @@ private struct OpenSource: View {
             at once.
             """
         )
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
       }
-      HStack(spacing: 2) {
-        if model.isBlank {
-          PanelIcon("Text from the screen", icon: "text.viewfinder", act: model.onReadScreen)
-        } else {
-          SpeakIcon(model: model, id: PanelModel.sourceId, speak: model.speakText)
-          PanelIcon("Empty the field", icon: "xmark.circle", act: model.forgetText)
-          if model.work != nil {
-            PanelIcon("Show one line", icon: "chevron.up") { model.isTextOpen = false }
+      HStack(spacing: 0) {
+        GlideArea(radius: 10) {
+          HStack(spacing: 0) {
+            if model.isBlank {
+              PanelIcon("Text from the screen", icon: "text.viewfinder", act: model.onReadScreen)
+            } else {
+              SpeakIcon(model: model, id: PanelModel.sourceId, speak: model.speakText)
+              PanelIcon("Empty the field", icon: "xmark.circle", act: model.forgetText)
+              if model.work != nil {
+                PanelIcon("Show one line", icon: "chevron.up") { model.isTextOpen = false }
+              }
+            }
           }
         }
         Spacer(minLength: 0)
@@ -82,11 +94,12 @@ private struct OpenSource: View {
           model.start(isNew: !model.isChanged)
         }
       }
-      .padding(.horizontal, 6)
-      .padding(.bottom, 5)
+      .padding(.leading, 2)
+      .padding(.trailing, 4)
+      .padding(.bottom, 2)
     }
-    .card(radius: Theme.panelRadius)
-    .transition(.opacity)
+    .background(Theme.raisedWell, in: .rect(cornerRadius: 12, style: .continuous))
+    .transition(.swap)
   }
 }
 
@@ -99,11 +112,11 @@ private struct StartButton: View {
   var body: some View {
     let isDark = isOn && isNew
     Button(action: start) {
-      Image(systemName: "arrow.up").font(.ui(.footnote, .bold))
+      LegatoIcon("arrow.up", size: 15)
         .foregroundStyle(isDark ? Theme.background : isOn ? Theme.secondary : Theme.tertiary)
         .frame(width: 24, height: 24)
-        .background(isDark ? Theme.foreground : Theme.foreground.opacity(0.08), in: .circle)
-        .frame(width: Theme.reach, height: Theme.reach)
+        .background(isDark ? Theme.foreground : Theme.hover, in: .circle)
+        .frame(width: 30, height: 30)
         .contentShape(.rect)
     }
     .buttonStyle(.press)

@@ -7,8 +7,8 @@
     enum Ground {
       /// The color of a window.
       case window
-      /// Glass over a desktop with a text in it. The number is the corner of the glass.
-      case glass(CGFloat)
+      /// The pill, the panel or a menu over a desktop with a text in it. The number is its corner.
+      case raised(CGFloat)
       /// Nothing. The view fills the picture.
       case none
     }
@@ -36,6 +36,6 @@
       self.view = { AnyView(view()) }
     }
 
-    static var all: [Shot] { design + pill + panel + overlay + settings + setup }
+    static var all: [Shot] { design + pill + panel + menu + overlay + settings + setup }
   }
 #endif

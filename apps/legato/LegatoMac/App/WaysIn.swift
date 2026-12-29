@@ -22,7 +22,7 @@ final class WaysIn {
     pill = PillController(app: app)
     panel = PanelController(app: app)
     overlay = ScreenOverlay(app: app)
-    pill.onPick = { [weak self] in self?.open($0, with: $1, from: $2) }
+    pill.onPick = { [weak self] in self?.open($0, with: $1) }
     panel.onClose = { [weak self] in self?.status?.panelClosed() }
     panel.model.onReadScreen = { [weak self] in self?.readScreen() }
     panel.model.onReadAgain = { [weak self] in self?.openSelection() }
@@ -31,10 +31,13 @@ final class WaysIn {
   /// The mark in the menu bar, the shortcuts, the selections and the Services menu.
   func start() {
     let menu = NSMenu()
-    menu.addItem(.with("Open Legato") { [weak self] in self?.open() })
-    menu.addItem(.with("Read text from the screen") { [weak self] in self?.readScreen() })
+    let mark = NSImage(resource: .menuMark).copy() as? NSImage
+    mark?.size = NSSize(width: 16, height: 16)
+    menu.addItem(.with("Open Legato", image: mark) { [weak self] in self?.open() })
+    menu.addItem(
+      .with("Read text from the screen", image: .legato("text.viewfinder")) { [weak self] in self?.readScreen() })
     menu.addItem(.separator())
-    menu.addItem(.with("Settings…") { [app] in app.showSettings() })
+    menu.addItem(.with("Settings…", image: .legato("gearshape")) { [app] in app.showSettings() })
     if let updates = app.updates { menu.addItem(updates.menuItem()) }
     menu.addItem(.separator())
     menu.addItem(withTitle: "Quit Legato", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
@@ -130,14 +133,15 @@ final class WaysIn {
   // MARK: Ways
 
   /// A tap on the pill. The panel comes after the whole text is there, because it takes the keys from the app.
-  private func open(_ text: DeskText, with choice: ActionChoice.ID, from pill: CGRect) {
-    let place = PanelController.Place.pill(pill, selection: text.frame)
+  private func open(_ text: DeskText, with pick: PillPick) {
+    let place = PanelController.Place.pill(pick, selection: text.frame)
     isReading = true
     Task {
       defer { isReading = false }
       do throws(SelectionProblem) {
-        panel.show(.text(try await app.desk.selection.complete(text), choice), at: place)
+        panel.show(.text(try await app.desk.selection.complete(text), pick.choice.id), at: place)
       } catch { show(error, at: place) }
+      pill.handOver()
     }
   }
 

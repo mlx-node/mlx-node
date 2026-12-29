@@ -205,7 +205,7 @@ private struct ChoiceBar: View {
     let isPicked = choice == picked
     return Button { picked = choice } label: {
       HStack(spacing: 6) {
-        Image(systemName: symbol).font(.ui(.footnote))
+        LegatoIcon(symbol, size: 16)
         Text(name).font(.ui(.subheadline, .medium))
       }
       .foregroundStyle(isPicked ? Theme.background : Theme.foreground)
@@ -234,7 +234,7 @@ private struct OriginalText: View {
           .lineLimit(isOpen ? nil : 1)
           .multilineTextAlignment(.leading)
           .frame(maxWidth: .infinity, alignment: .leading)
-        Image(systemName: "chevron.down").font(.ui(.caption, .medium)).foregroundStyle(Theme.tertiary)
+        LegatoIcon("chevron.down", size: 14).foregroundStyle(Theme.tertiary)
           .rotationEffect(.degrees(isOpen ? 180 : 0))
       }
       .foregroundStyle(Theme.secondary)
@@ -364,8 +364,10 @@ private struct SheetButtons: View {
     VStack(spacing: 8) {
       HStack(spacing: 8) {
         if let again {
-          Button("Try again", systemImage: "arrow.clockwise", action: again)
-            .labelStyle(.iconOnly)
+          Button(action: again) {
+            Label { Text("Try again") } icon: { LegatoIcon("arrow.clockwise", size: 20) }
+          }
+          .labelStyle(.iconOnly)
             .buttonStyle(.portato(.secondary, wide: false, scales: true))
         }
         if let replace = host.replace, !isNote {

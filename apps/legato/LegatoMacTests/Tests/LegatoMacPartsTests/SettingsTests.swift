@@ -154,6 +154,14 @@ struct ShortcutWordTests {
   }
 }
 
+struct PermissionTests {
+  @Test func aPermissionWaitsOnlyUntilItIsAllowed() {
+    #expect(PermissionState(isAllowed: false, hasAsked: false) == .needed)
+    #expect(PermissionState(isAllowed: false, hasAsked: true) == .waits)
+    #expect(PermissionState(isAllowed: true, hasAsked: true) == .allowed)
+  }
+}
+
 struct AppListTests {
   /// An app with nothing in it but its name and id.
   private func make(_ name: String, _ id: String, in folder: URL) throws {
@@ -182,11 +190,12 @@ struct AppListTests {
     #expect(ids.contains("com.apple.finder") && ids.contains("com.apple.Safari"))
   }
 
-  @Test func searchLeavesOutWhatIsThere() {
-    let apps = ["Étoffe", "Letters", "Ledger"].map { ExcludedApp(id: $0, name: $0) }
-    #expect(AppList.found(apps, " le", without: ["Ledger"]).map(\.id) == ["Letters"])
-    #expect(AppList.found(apps, "etof", without: []).map(\.id) == ["Étoffe"])
-    #expect(AppList.found(apps, " ", without: []).count == 3)
+  @Test func eachAppIsOfferedOnceAndNotWhenItIsThere() {
+    let apps = { (names: [String]) in names.map { ExcludedApp(id: $0, name: $0) } }
+    let (open, others) = AppList.offers(
+      apps(["Letters", "Ledger"]), apps(["Atlas", "Ledger", "Letters", "Vault"]), without: ["Ledger", "Vault"])
+    #expect(open.map(\.id) == ["Letters"])
+    #expect(others.map(\.id) == ["Atlas"])
   }
 
   @Test func anAppIsExcludedOnce() {

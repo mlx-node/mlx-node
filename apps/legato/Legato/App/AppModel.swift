@@ -4,7 +4,7 @@ import SwiftUI
 
 enum AppTab: Hashable { case write, actions, words, settings }
 
-enum SettingsRoute: Hashable { case model, provider(Provider), checking, rules, keyboard, privacy }
+enum SettingsRoute: Hashable { case model, provider(Provider), checking, rules, keyboard, privacy, licenses }
 
 /// What the whole app shares: the settings, the engine, the drafts, and which page is open.
 @MainActor @Observable

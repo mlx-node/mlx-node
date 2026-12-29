@@ -11,9 +11,11 @@ struct LanguageBar: View {
     let source = model.from ?? model.detected
     HStack(spacing: 0) {
       LanguageMenu(title: "Language of the text", words: from, side: 1) {
-        Toggle("Detect it", isOn: Binding(get: { model.from == nil }, set: { _ in model.pickFrom(nil) }))
-        Divider()
-        LanguageItems(model: model, picked: model.from) { model.pickFrom($0) }
+        [
+          MenuGroup([
+            MenuRow(id: "", title: "Detect it", isPicked: model.from == nil, also: "automatic") { model.pickFrom(nil) }
+          ])
+        ] + languages(picked: model.from) { model.pickFrom($0) }
       }
       Button {
         withAnimation(Motion.pick(Motion.smooth, reduce: reduce)) {
@@ -21,23 +23,24 @@ struct LanguageBar: View {
           model.swap()
         }
       } label: {
-        Image(systemName: "arrow.left.arrow.right")
-          .font(.ui(.footnote, .medium))
+        LegatoIcon("arrow.left.arrow.right", size: 15)
           .foregroundStyle(model.canSwap ? Theme.secondary : Theme.tertiary)
           .rotationEffect(.degrees(reduce ? 0 : turns * 180))
-          .frame(width: Theme.reach, height: Theme.reach)
-          .contentShape(.rect)
+          .frame(width: 30, height: 30)
       }
-      .buttonStyle(.row)
+      .buttonStyle(.quiet())
       .disabled(!model.canSwap)
       .help("Swap the languages")
       .accessibilityLabel("Swap the languages")
       .accessibilityHint(source == nil ? "" : "The answer becomes the text")
       LanguageMenu(title: "Into", words: name(model.target), side: -1) {
-        LanguageItems(model: model, picked: LanguageChoices.known(model.target)) { model.pickTo($0) }
+        languages(picked: LanguageChoices.known(model.target)) { model.pickTo($0) }
       }
       Spacer(minLength: 0)
     }
+    .environment(\.controlRadius, 10)
+    .padding(.horizontal, 8)
+    .padding(.bottom, 6)
   }
 
   private var from: String {
@@ -46,56 +49,41 @@ struct LanguageBar: View {
   }
 
   private func name(_ tag: String) -> String { Languages.englishName(LanguageChoices.known(tag) ?? tag) }
+
+  /// The ones used last, and then all.
+  private func languages(picked: String?, pick: @escaping (String) -> Void) -> [MenuGroup] {
+    let recent = model.store.settings.mac.recentLanguages
+    let row = { (tag: String, name: String) in
+      MenuRow.language(tag, name, isPicked: tag == picked) { pick(tag) }
+    }
+    return [
+      MenuGroup(recent.map { row($0, Languages.englishName($0)) }),
+      MenuGroup(LanguageChoices.all.filter { !recent.contains($0.tag) }.map { row($0.tag, $0.name) }),
+    ]
+  }
 }
 
-private struct LanguageMenu<Items: View>: View {
+private struct LanguageMenu: View {
   let title: String
   let words: String
   /// Where the other language is.
   let side: CGFloat
-  @ViewBuilder let items: Items
+  let groups: () -> [MenuGroup]
 
   var body: some View {
-    Menu {
-      items
-    } label: {
+    DeskMenu(title: title, value: words, search: "Find a language", groups: groups) { isOpen in
       HStack(spacing: 5) {
         ZStack(alignment: .leading) {
           Text(words)
             .id(words)
             .multilineTextAlignment(.leading)
-            .transition(Travel(enter: CGSize(width: 24 * side, height: 0), leave: CGSize(width: 24 * side, height: 0)))
+            .transition(.slide(24 * side))
         }
-        Image(systemName: "chevron.down").font(.ui(.caption2, .medium)).foregroundStyle(Theme.tertiary)
+        MenuChevron(isOpen: isOpen)
       }
-      .font(.ui(.footnote, .medium))
-      .padding(.horizontal, 8)
-      .frame(minHeight: Theme.reach)
-      .hoverGround()
-      .contentShape(.rect)
+      .font(.ui(.callout, .medium))
+      .padding(.horizontal, 10)
+      .frame(minHeight: 28)
     }
-    .menuStyle(.button)
-    .buttonStyle(.plain)
-    .menuIndicator(.hidden)
-    .accessibilityLabel(title)
-    .accessibilityValue(words)
-  }
-}
-
-/// The languages used last, and then all.
-private struct LanguageItems: View {
-  let model: PanelModel
-  let picked: String?
-  let pick: (String) -> Void
-
-  var body: some View {
-    let recent = model.store.settings.mac.recentLanguages
-    ForEach(recent, id: \.self) { item($0, Languages.englishName($0)) }
-    if !recent.isEmpty { Divider() }
-    ForEach(LanguageChoices.all.filter { !recent.contains($0.tag) }, id: \.tag) { item($0.tag, $0.name) }
-  }
-
-  private func item(_ tag: String, _ name: String) -> some View {
-    Toggle(name, isOn: Binding(get: { tag == picked }, set: { _ in pick(tag) }))
   }
 }

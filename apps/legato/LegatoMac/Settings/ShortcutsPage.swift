@@ -52,14 +52,14 @@ struct ShortcutRow: View {
           }
           if keys != nil, !isRecording {
             IconButton("Remove the shortcut", icon: "xmark") { recorder.clear(name, app) }
-              .font(.ui(.caption, .medium)).foregroundStyle(Theme.tertiary)
+              .environment(\.markSize, 14).foregroundStyle(Theme.tertiary)
           }
           if keys != Shortcuts.standard(name), !isRecording {
             IconButton("Back to \(Shortcuts.standard(name).words)", icon: "arrow.counterclockwise") {
               recorder.start(name, app)
               recorder.take(Shortcuts.standard(name), app)
             }
-            .font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
+            .environment(\.markSize, 14).foregroundStyle(Theme.tertiary)
             .help("Back to \(Shortcuts.standard(name).words)")
           }
         }
@@ -112,7 +112,7 @@ private struct KeysButton: View {
       .card(radius: Theme.controlRadius, border: isRecording ? Theme.foreground : Theme.border)
       .contentShape(.rect)
     }
-    .buttonStyle(.plain)
+    .plainButton()
     .accessibilityLabel(title)
     .accessibilityValue(isRecording ? "Press the new keys. Escape stops." : keys?.spoken ?? "No shortcut")
     .accessibilityHint(isRecording ? "" : "Records new keys")

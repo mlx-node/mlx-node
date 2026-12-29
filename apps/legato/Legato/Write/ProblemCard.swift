@@ -14,9 +14,13 @@ struct ProblemCard: View {
       HStack(alignment: .firstTextBaseline, spacing: 8) {
         Text(problem.title).font(.ui(.body, .medium)).frame(maxWidth: .infinity, alignment: .leading)
         if let close {
-          IconButton("Close", icon: "xmark", area: CGSize(width: 32, height: 32), action: close)
-            .font(.ui(.footnote, .medium)).foregroundStyle(Theme.tertiary)
-            .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
+          Button(action: close) {
+            LegatoIcon("xmark", size: 16).frame(width: 32, height: 32).contentShape(.rect)
+          }
+          .buttonStyle(.row)
+          .accessibilityLabel("Close")
+          .foregroundStyle(Theme.tertiary)
+          .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
         }
       }
       Text(problem.adviceHere).font(.ui(.subheadline)).foregroundStyle(Theme.secondary)

@@ -74,10 +74,9 @@ struct PanelProblem: View {
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 9) {
       // The spinner has the place of the mark, so the words stay where they are when it comes.
-      Image(systemName: (tone ?? .warning).mark)
+      LegatoIcon((tone ?? .warning).mark, size: 17)
         .foregroundStyle(tone?.color ?? .clear)
         .overlay { if tone == nil { Spinner() } }
-        .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 3) {
         Text(title).font(.ui(.body, .medium))
         Text(advice).font(.ui(.callout)).foregroundStyle(Theme.secondary)
