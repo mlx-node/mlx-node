@@ -4797,7 +4797,7 @@ describe('Models page — the Install affordance', () => {
       expect(card32!.querySelector('button[data-value]')).toBeNull();
       expect(card32!.textContent).toContain('UD-Q4_K_XL');
       expect(card32!.textContent).not.toContain('UD-Q6_K');
-      expect(card32!.textContent).toContain('47.4 GB · Unsloth GGUF');
+      expect(card32!.textContent).toContain('47.8 GB · Unsloth GGUF');
       expect(
         mounted!.container.querySelector('[data-model="inkling-2-mini-gguf-ud-q4_k_m"] [data-row="title"]')
           ?.textContent,

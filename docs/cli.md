@@ -1083,7 +1083,7 @@ Each build installs to its own folder under the models directory. The catalog (`
 | Model                   | Build      | HuggingFace repo                  | Folder                          | Size      | Globs (`-g`)                                                                |
 | ----------------------- | ---------- | --------------------------------- | ------------------------------- | --------- | --------------------------------------------------------------------------- |
 | Qwen4-35B-A3B (default) | UD-Q6_K    | `unsloth/Qwen4-35B-A3B-GGUF`      | `qwen4-35b-a3b-gguf-ud-q6_k`    | ~51.9 GB  | `*UD-Q6_K-*.gguf`, `mmproj-BF16.gguf`                                       |
-| Qwen4-35B-A3B           | UD-Q4_K_XL | `unsloth/Qwen4-35B-A3B-GGUF`      | `qwen4-35b-a3b-gguf`            | ~47.4 GB  | `*UD-Q4_K_XL-00001-of-00002.gguf`, the Q8_0 Engram file, `mmproj-BF16.gguf` |
+| Qwen4-35B-A3B           | UD-Q4_K_XL | `unsloth/Qwen4-35B-A3B-GGUF`      | `qwen4-35b-a3b-gguf`            | ~47.8 GB  | `*UD-Q4_K_XL-00001-of-00002.gguf`, the Q8_0 Engram file, `mmproj-BF16.gguf` |
 | Inkling-2-Mini          | UD-Q4_K_M  | `unsloth/Inkling-2-Mini-GGUF`     | `inkling-2-mini-gguf-ud-q4_k_m` | ~17.7 GB  | `*UD-Q4_K_M.gguf`, `mmproj-BF16.gguf`, `dspark-Inkling-2-Mini-Q8_0.gguf`    |
 | Inkling-2-Mini          | UD-Q4_K_XL | `unsloth/Inkling-2-Mini-GGUF`     | `inkling-2-mini-gguf`           | ~18.7 GB  | `*UD-Q4_K_XL.gguf`, `mmproj-BF16.gguf`, `dspark-Inkling-2-Mini-Q8_0.gguf`   |
 | Inkling-2-Mini          | Original   | `thinkingmachines/Inkling-2-Mini` | `inkling-2-mini`                | ~20.2 GB  | none (default filter)                                                       |

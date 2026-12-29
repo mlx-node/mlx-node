@@ -72,7 +72,7 @@ For a GGUF that takes images, the download also fetches the matching vision file
 
 | Model                       | Download                                                                                   | Offered on                                                                          |
 | --------------------------- | ------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
-| Qwen4-35B-A3B (the default) | 51.9 GB (UD-Q6_K, needs 64 GiB of RAM) or 47.4 GB (UD-Q4_K_XL), plus a 0.79 GB draft model | 32 GiB of RAM or more. On Windows and Linux, also an NVIDIA GPU with 32 GiB or more |
+| Qwen4-35B-A3B (the default) | 51.9 GB (UD-Q6_K, needs 64 GiB of RAM) or 47.8 GB (UD-Q4_K_XL), plus a 0.79 GB draft model | 32 GiB of RAM or more. On Windows and Linux, also an NVIDIA GPU with 32 GiB or more |
 | Inkling-2-Mini              | 18.7 GB, 17.7 GB or 20.2 GB by build, plus a 1.0 GB draft model                            | Every supported machine                                                             |
 | Qwen3.8-27B                 | 18.6 GB (UD-Q4_K_XL) or 17.5 GB (UD-Q4_K_M), plus a 3.85 GB draft model                    | Every supported machine                                                             |
 | Qwen3.8-Flash-Next          | 112.2 GB                                                                                   | 96 GiB of RAM or more                                                               |

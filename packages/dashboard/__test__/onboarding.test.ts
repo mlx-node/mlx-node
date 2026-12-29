@@ -188,7 +188,7 @@ describe('first model onboarding', () => {
       expect(page.text()).toContain('About 51.9 GB to download.');
       expect(page.text()).toContain('Build UD-Q6_K. More builds are on the Models page.');
     } else if (gib >= 32) {
-      expect(page.text()).toContain('About 47.4 GB to download.');
+      expect(page.text()).toContain('About 47.8 GB to download.');
       expect(page.text()).not.toContain('More builds are on the Models page.');
     }
     if (gib >= 32) expect(page.text()).not.toContain("larger than this computer's memory");
@@ -256,7 +256,7 @@ describe('first model onboarding', () => {
       page = await renderPage(createElement(App), (text) => text.includes('Download model'));
       expect(page.container.querySelector<HTMLInputElement>('input:checked')?.value).toBe('Qwen4-35B-A3B');
       expect(page.text()).toContain('Build UD-Q4_K_XL. More builds are on the Models page.');
-      expect(page.text()).toContain('About 47.4 GB to download.');
+      expect(page.text()).toContain('About 47.8 GB to download.');
 
       page.unmount();
       page = undefined;
@@ -637,7 +637,7 @@ describe('first model onboarding', () => {
     await mount();
     expect(page!.container.querySelector<HTMLInputElement>('input:checked')?.value).toBe('Qwen4-35B-A3B');
     expect(page!.text()).not.toContain('More builds are on the Models page.');
-    expect(page!.text()).toContain('About 47.4 GB to download.');
+    expect(page!.text()).toContain('About 47.8 GB to download.');
   });
 
   it('stands a model for its build on disk when that is not its first build', async () => {
@@ -1046,7 +1046,7 @@ describe('first model onboarding', () => {
     );
     await mount();
     expect(page!.container.querySelector<HTMLInputElement>('input:checked')?.value).toBe('Qwen4-35B-A3B');
-    expect(page!.text()).toContain('About 47.4 GB to download.');
+    expect(page!.text()).toContain('About 47.8 GB to download.');
     expect(page!.text()).not.toContain('More builds are on the Models page.');
     expect(page!.text()).toContain('Includes Qwen4-35B-A3B DFlash2 (0.79 GB) for faster replies.');
 

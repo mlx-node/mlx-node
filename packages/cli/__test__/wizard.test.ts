@@ -388,7 +388,7 @@ describe('runFirstRunWizard', () => {
       'Qwen3.8-27B',
       'Muse-Glimmer-1.5-30B',
     ]);
-    expect(darwin32Choices[0]!.name).toContain('~47.4 GB');
+    expect(darwin32Choices[0]!.name).toContain('~47.8 GB');
     expect(darwin32Choices[0]!.name).toContain('recommended default');
     expect(select32).toHaveBeenCalledTimes(1);
     expect(slug32).toBe('qwen4-35b-a3b-gguf');
@@ -435,7 +435,7 @@ describe('runFirstRunWizard', () => {
     });
     expect(darwin64Builds).toEqual([
       { name: 'UD-Q6_K (~51.9 GB) — Unsloth GGUF · Recommended', value: 'UD-Q6_K' },
-      { name: 'UD-Q4_K_XL (~47.4 GB) — Unsloth GGUF', value: 'UD-Q4_K_XL' },
+      { name: 'UD-Q4_K_XL (~47.8 GB) — Unsloth GGUF', value: 'UD-Q4_K_XL' },
     ]);
     expect(slug64).toBe('qwen4-35b-a3b-gguf-ud-q6_k');
     expect(downloads64).toEqual([

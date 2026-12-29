@@ -79,7 +79,7 @@ Three models keep their experts on the SSD and read only the ones each token nee
 
 Reading experts from the SSD is slow. DeepSeek V4.1 Flash decoded at 2.09 to 2.50 tokens per second on an M5 Max with 128 GB. The numbers and their setup are on the [performance page](/docs/performance#a-500-gb-model-on-a-128-gb-mac).
 
-Qwen4-35B-A3B keeps a smaller part on the SSD: its Engram table, 21.8 GB of embedding rows for short runs of tokens. Each token reads only its own rows. The picker offers its 47.4 GB build from 32 GiB of RAM.
+Qwen4-35B-A3B keeps a smaller part on the SSD: its Engram table, 21.8 GB of embedding rows for short runs of tokens. Each token reads only its own rows. The picker offers its 47.8 GB build from 32 GiB of RAM.
 
 ## Speculative decoding {#speculative-decoding}
 

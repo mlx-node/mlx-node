@@ -402,7 +402,7 @@
       {
         "id": "UD-Q4_K_XL",
         "hfRepo": "unsloth/Qwen4-35B-A3B-GGUF",
-        "sizeGb": 47.4,
+        "sizeGb": 47.8,
         "source": "Unsloth GGUF",
         "slug": "qwen4-35b-a3b-gguf",
         "installed": false,

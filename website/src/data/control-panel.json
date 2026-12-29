@@ -18060,7 +18060,7 @@
           {
             "id": "UD-Q4_K_XL",
             "hfRepo": "unsloth/Qwen4-35B-A3B-GGUF",
-            "sizeGb": 47.4,
+            "sizeGb": 47.8,
             "source": "Unsloth GGUF",
             "included": "Q8_0 Engram streams from SSD · Vision and MTP fallback included",
             "minGpuMemoryGb": 32,
