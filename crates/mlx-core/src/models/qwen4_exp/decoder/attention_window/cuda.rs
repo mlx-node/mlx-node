@@ -3196,4 +3196,1388 @@ impl Decoder {
             .collect::<Result<_>>()?;
         Ok(())
     }
+
+    /// Whether the native 4-token CUDA SSD-KV QSA kernels (`ssd_kv_prefill_cuda`,
+    /// `ssd_kv_attention_batch_cuda`, `ssd_kv_attention_batch_dual_cuda`,
+    /// `ssd_kv_index_select_cuda`) can serve this decoder.
+    pub fn can_use_cuda_ssd_kv_qsa(&self, dtype: DType) -> bool {
+        let c = &self.config;
+        let Some(ssd_kv) = self.ssd_kv.as_ref() else {
+            return false;
+        };
+        matches!(
+            ssd_kv.format(),
+            super::super::super::ssd_kv::SsdKvFormat::Bf16
+                | super::super::super::ssd_kv::SsdKvFormat::Nvfp4
+        ) && super::super::super::cuda_paged_qsa_sm_supported()
+            && super::super::super::cuda_qwen4_fast_enabled()
+            && c.head_dim == 256
+            && c.num_key_value_heads == 2
+            && c.num_attention_heads > 0
+            && c.num_attention_heads.is_multiple_of(2)
+            && (c.num_attention_heads / 2) <= 16
+            && c.indexer_compress_ratio == super::super::super::ssd_kv::SSD_KV_PAGE_TOKENS
+            && c.indexer_n_heads == 4
+            && c.indexer_head_dim == 128
+            && (1..=512).contains(&(c.indexer_budget / c.indexer_compress_ratio))
+            && (self.yarn.is_none() || self.cuda_yarn_params.is_some())
+            && self.position_override.is_none()
+            && dtype == DType::BFloat16
+    }
+
+    /// CUDA prefill attention over [`super::super::super::ssd_kv::SsdKvPool`]
+    /// (NVFP4+FP8 or BF16+BF16, `page_size = 4`):
+    /// - Writes current window directly into hot 4-token slots via
+    ///   `paged_qk_norm_rope_kv_write_cuda` (`block_size = 4`).
+    /// - Fast hot / layer-grouped prefill path (`!has_cold`): single-dispatch
+    ///   `ssd_kv_prefill_cuda` (dense or inline linear-index sparse, fused gate).
+    /// - Spilled chunk-first path (`has_cold`): runs `ssd_kv_index_select_cuda`,
+    ///   faults needed blocks (or sub-tiles greedily by `qt_bq` when the window's
+    ///   union exceeds `hot_slots`), and dispatches `ssd_kv_prefill_cuda` with
+    ///   `preselected_block_ids` + `sel_row_offset`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cuda_ssd_kv_attention_window(
+        &mut self,
+        i: usize,
+        layer: usize,
+        cache: &mut LayerCache,
+        projections: &AttentionProjections,
+        qg: &MxArray,
+        base: usize,
+        t: usize,
+        sparse: bool,
+        scale: f64,
+    ) -> Result<Option<MxArray>> {
+        if cache.draft_rows.is_some() || t == 0 {
+            return Ok(None);
+        }
+        let c = self.config.clone();
+        let ratio = super::super::super::ssd_kv::SSD_KV_PAGE_TOKENS;
+        let topk = c.indexer_budget / ratio;
+        let in_layer_prefill = self
+            .ssd_kv
+            .as_ref()
+            .is_some_and(super::super::super::ssd_kv::SsdKvPool::in_layer_prefill);
+
+        let (write_bt, slot_vec, k_pool, v_pool, opt_scales) = {
+            let ssd_kv = self
+                .ssd_kv
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+            let (write_bt, slot_vec) = ssd_kv.prepare_write_blocks(layer, base, t)?;
+            let (k_pool, v_pool, opt_scales) = ssd_kv.kv_pool_arrays_opt(layer)?;
+            (write_bt, slot_vec, k_pool, v_pool, opt_scales)
+        };
+        let slot_mapping = super::super::super::ssd_kv::from_i32_cuda_pooled(
+            &slot_vec,
+            &[t as i64],
+            "qwen4::cuda_ssd_kv::slot_mapping",
+        )?;
+        let positions: Vec<i32> = (base..base + t)
+            .map(|p| {
+                i32::try_from(p)
+                    .map_err(|_| Error::from_reason("Qwen4 SSD KV position overflows i32"))
+            })
+            .collect::<Result<_>>()?;
+        let pos_arr = super::super::super::ssd_kv::from_i32_cuda_pooled(
+            &positions,
+            &[t as i64],
+            "qwen4::cuda_ssd_kv::pos_arr",
+        )?;
+
+        let p = format!("layers.{i}.self_attn");
+        let g = format!("blk.{i}");
+        let qw = self.cuda_qk_norm_weight_bf16(
+            &format!("{p}.q_norm.weight"),
+            &format!("{g}.attn_q_norm.weight"),
+        )?;
+        let kw = self.cuda_qk_norm_weight_bf16(
+            &format!("{p}.k_norm.weight"),
+            &format!("{g}.attn_k_norm.weight"),
+        )?;
+        let (kh, hd) = (c.num_key_value_heads as i64, c.head_dim as i64);
+        let k_in = projections.k.reshape(&[1, t as i64, kh, hd])?;
+        let v_in = projections.v.reshape(&[1, t as i64, kh, hd])?;
+        let media = !self.in_mtp() && self.has_media_rope();
+        let (inv_freq, mscale, cos_sin) = if media {
+            (None, 1.0f32, Some(self.rotary_cos_sin_window(base, t)?))
+        } else {
+            match self.cuda_yarn_params.clone() {
+                Some((inv, ms)) => (Some(inv), ms, None),
+                None => (None, 1.0f32, None),
+            }
+        };
+        let (cos_tbl, sin_tbl) = match &cos_sin {
+            Some((cos, sin)) => (Some(cos), Some(sin)),
+            None => (None, None),
+        };
+        let Some((q, k_pool_out, v_pool_out, k_scale_out, v_scale_out)) =
+            crate::kernels::qwen4::paged_qk_norm_rope_kv_write_cuda(
+                qg,
+                &k_in,
+                &v_in,
+                &qw,
+                &kw,
+                &k_pool,
+                &v_pool,
+                opt_scales.as_ref().map(|(ks, _)| ks),
+                opt_scales.as_ref().map(|(_, vs)| vs),
+                &slot_mapping,
+                &pos_arr,
+                inv_freq.as_ref(),
+                c.rms_norm_eps as f32,
+                c.rope_dims(),
+                c.rope_theta() as f32,
+                1.0,
+                mscale,
+                2 * c.head_dim,
+                0.0,
+                cos_tbl,
+                sin_tbl,
+            )?
+        else {
+            if !in_layer_prefill && let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.unpin_layer(layer);
+            }
+            return Ok(None);
+        };
+        let committed_scales = match (k_scale_out, v_scale_out) {
+            (Some(ks), Some(vs)) => Some((ks, vs)),
+            _ => opt_scales,
+        };
+        if let Some(ssd_kv) = &mut self.ssd_kv {
+            ssd_kv.commit_kv_write_opt(layer, k_pool_out, v_pool_out, committed_scales);
+        }
+
+        let total_blocks = (base + t).div_ceil(ratio);
+        let use_sparse = sparse && cache.index_blocks > topk;
+        let iq_rot = if use_sparse {
+            Some(self.qsa_query(i, &projections.iq, base, t)?)
+        } else {
+            None
+        };
+        let fuse_gate = qg.dtype()? == DType::BFloat16
+            && qg.shape()?.as_ref() == [1, t as i64, c.num_attention_heads as i64, 512];
+        let has_cold = !in_layer_prefill
+            && self
+                .ssd_kv
+                .as_ref()
+                .is_some_and(|pool| pool.has_cold_blocks(layer));
+
+        let gated = if !has_cold {
+            let (attn_bt, kp, vp, opt_s, index_pool) = {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+                let attn_bt = if in_layer_prefill {
+                    write_bt.reshape(&[-1])?
+                } else {
+                    ssd_kv
+                        .build_current_block_table(layer, total_blocks)?
+                        .reshape(&[-1])?
+                };
+                let (kp, vp, opt_s) = ssd_kv.kv_pool_arrays_opt(layer)?;
+                let index_pool = if use_sparse {
+                    Some(ssd_kv.index_pool_array(layer)?)
+                } else {
+                    None
+                };
+                (attn_bt, kp, vp, opt_s, index_pool)
+            };
+            let Some(out) = crate::kernels::qwen4::ssd_kv_prefill_cuda(
+                &q,
+                iq_rot.as_ref(),
+                None,
+                &kp,
+                &vp,
+                opt_s.as_ref().map(|(ks, _)| ks),
+                opt_s.as_ref().map(|(_, vs)| vs),
+                index_pool.as_ref(),
+                &attn_bt,
+                None,
+                0,
+                base,
+                Some(cache.index_blocks),
+                scale as f32,
+                topk,
+                fuse_gate.then_some(qg),
+            )?
+            else {
+                if !in_layer_prefill && let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.unpin_layer(layer);
+                }
+                return Ok(None);
+            };
+            let gated = if fuse_gate {
+                out
+            } else {
+                math::attention_output(&out, qg)?
+            };
+            if let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.record_kv_reader(layer, &gated);
+                if !in_layer_prefill {
+                    ssd_kv.unpin_layer(layer);
+                }
+            }
+            gated
+        } else {
+            let selected = if use_sparse {
+                let index_pool = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?
+                    .index_pool_array(layer)?;
+                let iq_ref = iq_rot.as_ref().ok_or_else(|| {
+                    Error::from_reason("Qwen4 CUDA SSD KV prefill missing rotated indexer query")
+                })?;
+                let sel = crate::kernels::qwen4::ssd_kv_index_select_cuda(
+                    iq_ref,
+                    None,
+                    &index_pool,
+                    base,
+                    cache.index_blocks,
+                    topk,
+                )?
+                .ok_or_else(|| {
+                    if let Some(ssd_kv) = &mut self.ssd_kv {
+                        ssd_kv.unpin_layer(layer);
+                    }
+                    Error::from_reason("Qwen4 CUDA ssd_kv_index_select_cuda failed")
+                })?;
+                Some(sel)
+            } else {
+                None
+            };
+            let sel_vals = {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+                if let Some(ref sel) = selected {
+                    ssd_kv.eval_with_layer_sync(layer, &[sel])?;
+                    Some(sel.to_int32()?)
+                } else {
+                    ssd_kv.sync_layer_before_cpu_touch(layer)?;
+                    None
+                }
+            };
+            if let Some(ref vals) = sel_vals
+                && vals.len() != t * topk
+            {
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.unpin_layer(layer);
+                }
+                return Err(Error::from_reason(format!(
+                    "Qwen4 CUDA SSD KV prefill: selected block list len {} != {} * {}",
+                    vals.len(),
+                    t,
+                    topk
+                )));
+            }
+            let cached_idx_blocks = cache.index_blocks;
+            let row_blocks = |r: usize, visit: &mut dyn FnMut(u32)| {
+                let q_end = base + r + 1;
+                if let Some(ref vals) = sel_vals {
+                    let row_slice = &vals[r * topk..(r + 1) * topk];
+                    for &b in row_slice {
+                        if b >= 0 && (b as usize) < total_blocks {
+                            visit(b as u32);
+                        }
+                    }
+                    let complete = (q_end / ratio).min(cached_idx_blocks);
+                    let tail_end = q_end.div_ceil(ratio).min(total_blocks);
+                    for tb in complete..tail_end {
+                        visit(tb as u32);
+                    }
+                } else {
+                    let end_b = q_end.div_ceil(ratio).min(total_blocks);
+                    for b in 0..end_b {
+                        visit(b as u32);
+                    }
+                }
+            };
+            let mut stamp_buf = vec![0u32; total_blocks];
+            let mut stamp = 1u32;
+            let mut union_blocks: Vec<u32> = Vec::new();
+            for r in 0..t {
+                row_blocks(r, &mut |b| {
+                    let bi = b as usize;
+                    if stamp_buf[bi] != stamp {
+                        stamp_buf[bi] = stamp;
+                        union_blocks.push(b);
+                    }
+                });
+            }
+            let hot_slots = self
+                .ssd_kv
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?
+                .hot_slots() as usize;
+            if union_blocks.len() <= hot_slots {
+                let (attn_bt, kp, vp, opt_s) = {
+                    let ssd_kv = self
+                        .ssd_kv
+                        .as_mut()
+                        .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+                    let attn_bt = ssd_kv
+                        .ensure_blocks_resident_and_build_table(layer, &union_blocks, total_blocks)?
+                        .reshape(&[-1])?;
+                    let (kp, vp, opt_s) = ssd_kv.fresh_kv_pool_arrays_opt(layer)?;
+                    (attn_bt, kp, vp, opt_s)
+                };
+                let Some(out) = crate::kernels::qwen4::ssd_kv_prefill_cuda(
+                    &q,
+                    None,
+                    None,
+                    &kp,
+                    &vp,
+                    opt_s.as_ref().map(|(ks, _)| ks),
+                    opt_s.as_ref().map(|(_, vs)| vs),
+                    None,
+                    &attn_bt,
+                    selected.as_ref(),
+                    0,
+                    base,
+                    Some(cache.index_blocks),
+                    scale as f32,
+                    topk,
+                    fuse_gate.then_some(qg),
+                )?
+                else {
+                    if let Some(ssd_kv) = &mut self.ssd_kv {
+                        ssd_kv.unpin_layer(layer);
+                    }
+                    return Ok(None);
+                };
+                let gated = if fuse_gate {
+                    out
+                } else {
+                    math::attention_output(&out, qg)?
+                };
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.record_kv_reader(layer, &gated);
+                    ssd_kv.unpin_layer(layer);
+                }
+                gated
+            } else {
+                // Align sub-tile boundaries to CUDA's `qt_bq` (`8` for GQA=8, `5` otherwise)
+                // whenever one full query tile fits in `hot_slots`.
+                let gqa = c.num_attention_heads / c.num_key_value_heads.max(1);
+                let tile_rows = if gqa == 8 { 8 } else { 5 };
+                let step_rows = if tile_rows * (topk + 1) <= hot_slots {
+                    tile_rows
+                } else {
+                    1
+                };
+                let mut slices: Vec<(usize, usize, Vec<u32>)> = Vec::new();
+                let mut cur_r0 = 0usize;
+                let mut cur_blocks: Vec<u32> = Vec::new();
+                stamp += 1;
+                let mut cur_stamp = stamp;
+                let mut r = 0usize;
+                while r < t {
+                    let mut group_end = (r + step_rows).min(t);
+                    stamp += 1;
+                    let probe_stamp = stamp;
+                    let mut new_for_group: Vec<u32> = Vec::new();
+                    for row in r..group_end {
+                        row_blocks(row, &mut |b| {
+                            let bi = b as usize;
+                            if stamp_buf[bi] != cur_stamp && stamp_buf[bi] != probe_stamp {
+                                stamp_buf[bi] = probe_stamp;
+                                new_for_group.push(b);
+                            }
+                        });
+                    }
+                    if cur_blocks.len() + new_for_group.len() <= hot_slots {
+                        for &b in &new_for_group {
+                            stamp_buf[b as usize] = cur_stamp;
+                            cur_blocks.push(b);
+                        }
+                        r = group_end;
+                        continue;
+                    }
+                    if r > cur_r0 {
+                        slices.push((cur_r0, r, std::mem::take(&mut cur_blocks)));
+                        cur_r0 = r;
+                        stamp += 1;
+                        cur_stamp = stamp;
+                        continue;
+                    }
+                    if group_end - r > 1 {
+                        group_end = r + 1;
+                        new_for_group.clear();
+                        stamp += 1;
+                        let single_stamp = stamp;
+                        row_blocks(r, &mut |b| {
+                            let bi = b as usize;
+                            if stamp_buf[bi] != single_stamp {
+                                stamp_buf[bi] = single_stamp;
+                                new_for_group.push(b);
+                            }
+                        });
+                        if new_for_group.len() <= hot_slots {
+                            cur_stamp = single_stamp;
+                            cur_blocks = new_for_group;
+                            r = group_end;
+                            continue;
+                        }
+                    }
+                    if let Some(ssd_kv) = &mut self.ssd_kv {
+                        ssd_kv.unpin_layer(layer);
+                    }
+                    return Err(Error::from_reason(format!(
+                        "Qwen4 CUDA SSD KV prefill: single query row {} requires {} unique KV blocks, exceeding hot_slots {}",
+                        base + r,
+                        new_for_group.len(),
+                        hot_slots
+                    )));
+                }
+                if cur_r0 < t {
+                    slices.push((cur_r0, t, cur_blocks));
+                }
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.add_prefill_sub_tiles(slices.len() as u64);
+                }
+                let mut sub_outs: Vec<MxArray> = Vec::with_capacity(slices.len());
+                for (r0, r1, slice_blocks) in slices {
+                    let sub_total_blocks = (base + r1).div_ceil(ratio);
+                    let (attn_bt, kp, vp, opt_s) = {
+                        let ssd_kv = self
+                            .ssd_kv
+                            .as_mut()
+                            .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+                        let attn_bt = ssd_kv
+                            .ensure_blocks_resident_and_build_table(
+                                layer,
+                                &slice_blocks,
+                                sub_total_blocks,
+                            )?
+                            .reshape(&[-1])?;
+                        let (kp, vp, opt_s) = ssd_kv.fresh_kv_pool_arrays_opt(layer)?;
+                        (attn_bt, kp, vp, opt_s)
+                    };
+                    let q_sub = q.slice_axis(2, r0 as i64, r1 as i64)?;
+                    let qg_sub = qg.slice_axis(1, r0 as i64, r1 as i64)?;
+                    let Some(sub_out) = crate::kernels::qwen4::ssd_kv_prefill_cuda(
+                        &q_sub,
+                        None,
+                        None,
+                        &kp,
+                        &vp,
+                        opt_s.as_ref().map(|(ks, _)| ks),
+                        opt_s.as_ref().map(|(_, vs)| vs),
+                        None,
+                        &attn_bt,
+                        selected.as_ref(),
+                        r0,
+                        base + r0,
+                        Some(cache.index_blocks),
+                        scale as f32,
+                        topk,
+                        fuse_gate.then_some(&qg_sub),
+                    )?
+                    else {
+                        if let Some(ssd_kv) = &mut self.ssd_kv {
+                            ssd_kv.unpin_layer(layer);
+                        }
+                        return Ok(None);
+                    };
+                    let sub_gated = if fuse_gate {
+                        sub_out
+                    } else {
+                        math::attention_output(&sub_out, &qg_sub)?
+                    };
+                    if let Some(ssd_kv) = &mut self.ssd_kv {
+                        ssd_kv.record_kv_reader(layer, &sub_gated);
+                    }
+                    sub_outs.push(sub_gated);
+                }
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.unpin_layer(layer);
+                }
+                if sub_outs.len() == 1 {
+                    sub_outs.pop().ok_or_else(|| {
+                        Error::from_reason("Qwen4 CUDA SSD KV prefill sub-tile lost output")
+                    })?
+                } else {
+                    MxArray::concatenate_many(sub_outs.iter().collect(), Some(1))?
+                }
+            }
+        };
+
+        cache.keys = None;
+        cache.values = None;
+        cache.paged_kv_prewritten = true;
+        Ok(Some(gated))
+    }
+
+    /// Solo autoregressive CUDA decode attention backed by
+    /// [`super::super::super::ssd_kv::SsdKvPool`] (NVFP4+FP8 or BF16+BF16):
+    /// - Fast path 1 (zero-sync step-ahead `ReadWave` + MFlashKV adaptive
+    ///   residency bonus): single `ssd_kv_attention_batch_dual_cuda` ->
+    ///   `(attn_out, sel_next)`!
+    /// - Fast path 2 (all-hot, `!has_cold`): single `ssd_kv_attention_batch_cuda`
+    ///   (dense or inline linear-index sparse, zero GPU sync).
+    /// - Path 3 (`PREFETCH=0` exact mode or Step-0 bootstrap when `has_cold &&
+    ///   !layer_ready`): `ssd_kv_index_select_cuda` -> `eval_with_layer_sync` ->
+    ///   `ensure_blocks_resident_and_build_table` -> `ssd_kv_attention_batch_cuda`.
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn cuda_ssd_kv_attention_single(
+        &mut self,
+        x: &MxArray,
+        i: usize,
+        layer: u32,
+        cache: &mut LayerCache,
+        projections: &AttentionProjections,
+        pos: usize,
+        project_output: bool,
+    ) -> Result<MxArray> {
+        let dtype = x.dtype()?;
+        if !self.can_use_cuda_ssd_kv_qsa(dtype) {
+            return Err(Error::from_reason(
+                "Qwen4 CUDA SSD KV decode requires BF16/NVFP4 fast paged QSA support",
+            ));
+        }
+        let c = self.config.clone();
+        let layer_idx = layer as usize;
+        let page_size = super::super::super::ssd_kv::SSD_KV_PAGE_TOKENS;
+        let ratio = c.indexer_compress_ratio;
+        let topk = c.indexer_budget / ratio;
+        let (nh, kh, hd) = (
+            c.num_attention_heads as i64,
+            c.num_key_value_heads as i64,
+            c.head_dim as i64,
+        );
+
+        let (abs_slot, k_pool, v_pool, opt_scales) = {
+            let ssd_kv = self
+                .ssd_kv
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+            let abs_slot = ssd_kv.prepare_write_single(layer_idx, pos)?;
+            let (k_pool, v_pool, opt_scales) = ssd_kv.kv_pool_arrays_opt(layer_idx)?;
+            (abs_slot, k_pool, v_pool, opt_scales)
+        };
+        let slot_mapping = MxArray::from_int32(&[abs_slot], &[1])?;
+        let (pos_arr, qends) = match self.cuda_ssd_ar_step_meta.as_ref() {
+            Some((cached_pos, p_arr, q_arr)) if *cached_pos == pos => {
+                (p_arr.clone(), q_arr.clone())
+            }
+            _ => {
+                let p_arr = MxArray::from_int32(&[pos as i32], &[1])?;
+                let q_arr = MxArray::from_int32(&[(pos + 1) as i32], &[1])?;
+                self.cuda_ssd_ar_step_meta = Some((pos, p_arr.clone(), q_arr.clone()));
+                (p_arr, q_arr)
+            }
+        };
+
+        let p = format!("layers.{i}.self_attn");
+        let g = format!("blk.{i}");
+        let qw = self.cuda_qk_norm_weight_bf16(
+            &format!("{p}.q_norm.weight"),
+            &format!("{g}.attn_q_norm.weight"),
+        )?;
+        let kw = self.cuda_qk_norm_weight_bf16(
+            &format!("{p}.k_norm.weight"),
+            &format!("{g}.attn_k_norm.weight"),
+        )?;
+        let qg = projections.qg.reshape(&[1, 1, nh, 2 * hd])?;
+        let k_in = projections.k.reshape(&[1, 1, kh, hd])?;
+        let v_in = projections.v.reshape(&[1, 1, kh, hd])?;
+        let media = !self.in_mtp() && self.has_media_rope();
+        let (inv_freq, mscale, cos_sin) = if media {
+            (None, 1.0f32, Some(self.rotary_cos_sin_window(pos, 1)?))
+        } else {
+            match self.cuda_yarn_params.clone() {
+                Some((inv, ms)) => (Some(inv), ms, None),
+                None => (None, 1.0f32, None),
+            }
+        };
+        let (cos_tbl, sin_tbl) = match &cos_sin {
+            Some((cos, sin)) => (Some(cos), Some(sin)),
+            None => (None, None),
+        };
+        let Some((q, k_pool_out, v_pool_out, k_scale_out, v_scale_out)) =
+            crate::kernels::qwen4::paged_qk_norm_rope_kv_write_cuda(
+                &qg,
+                &k_in,
+                &v_in,
+                &qw,
+                &kw,
+                &k_pool,
+                &v_pool,
+                opt_scales.as_ref().map(|(ks, _)| ks),
+                opt_scales.as_ref().map(|(_, vs)| vs),
+                &slot_mapping,
+                &pos_arr,
+                inv_freq.as_ref(),
+                c.rms_norm_eps as f32,
+                c.rope_dims(),
+                c.rope_theta() as f32,
+                1.0,
+                mscale,
+                2 * c.head_dim,
+                0.0,
+                cos_tbl,
+                sin_tbl,
+            )?
+        else {
+            if let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.unpin_layer(layer_idx);
+            }
+            return Err(Error::from_reason(
+                "Qwen4 CUDA SSD KV decode: paged_qk_norm_rope_kv_write_cuda unavailable",
+            ));
+        };
+        let committed_scales = match (k_scale_out, v_scale_out) {
+            (Some(ks), Some(vs)) => Some((ks, vs)),
+            _ => opt_scales,
+        };
+        if let Some(ssd_kv) = &mut self.ssd_kv {
+            ssd_kv.commit_kv_write_opt(layer_idx, k_pool_out, v_pool_out, committed_scales);
+        }
+
+        let id = c.indexer_head_dim as i64;
+        cache.index_tail.push(projections.ik.reshape(&[1, id])?);
+        if cache.index_tail.len() == ratio {
+            self.compress_index_tail_block(i, cache, pos + 1 - ratio, dtype)?;
+        }
+        let nb = cache.index_block_count()?;
+        let total_blocks = (pos + 1).div_ceil(page_size);
+        let has_cold = self
+            .ssd_kv
+            .as_ref()
+            .is_some_and(|pool| pool.has_cold_blocks(layer_idx));
+        let prefetch_enabled = self.ssd_kv_prefetch_enabled();
+        let layer_ready = self.ssd_kv_prefetch.layer_ready == Some(layer_idx);
+        let scale = (c.head_dim as f32).powf(-0.5);
+
+        let attn_out = if has_cold && nb > topk && prefetch_enabled && layer_ready {
+            // Fast path 1: zero-sync step-ahead ReadWave + MFlashKV adaptive residency bonus.
+            let iq_rot = self.qsa_query(i, &projections.iq, pos, 1)?;
+            let (bt, kp, vp, opt_s, index_pool, res_bits, residency_bonus) = {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+                let bt = ssd_kv
+                    .build_current_block_table(layer_idx, total_blocks)?
+                    .reshape(&[-1])?;
+                let (kp, vp, opt_s) = ssd_kv.kv_pool_arrays_opt(layer_idx)?;
+                let index_pool = ssd_kv.index_pool_array(layer_idx)?;
+                let res_bits = ssd_kv.resident_bits_array(layer_idx)?;
+                let bonus = ssd_kv.residency_bonus_for_layer(layer_idx);
+                (bt, kp, vp, opt_s, index_pool, res_bits, bonus)
+            };
+            let Some((attn, sel_next)) = crate::kernels::qwen4::ssd_kv_attention_batch_dual_cuda(
+                &q,
+                &iq_rot,
+                None,
+                &kp,
+                &vp,
+                opt_s.as_ref().map(|(ks, _)| ks),
+                opt_s.as_ref().map(|(_, vs)| vs),
+                &index_pool,
+                &bt,
+                &qends,
+                &res_bits,
+                nb,
+                scale,
+                topk,
+                residency_bonus,
+            )?
+            else {
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                return Err(Error::from_reason(
+                    "Qwen4 CUDA SSD KV decode: ssd_kv_attention_batch_dual_cuda failed",
+                ));
+            };
+            self.set_step_ahead_ids(layer_idx, sel_next);
+            attn
+        } else if !has_cold {
+            // Fast path 2: all-hot, zero GPU sync (dense or inline linear-index sparse).
+            let iq_rot = if nb > topk {
+                Some(self.qsa_query(i, &projections.iq, pos, 1)?)
+            } else {
+                None
+            };
+            let (bt, kp, vp, opt_s, index_pool) = {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+                let bt = ssd_kv
+                    .build_current_block_table(layer_idx, total_blocks)?
+                    .reshape(&[-1])?;
+                let (kp, vp, opt_s) = ssd_kv.kv_pool_arrays_opt(layer_idx)?;
+                let index_pool = if nb > topk {
+                    Some(ssd_kv.index_pool_array(layer_idx)?)
+                } else {
+                    None
+                };
+                (bt, kp, vp, opt_s, index_pool)
+            };
+            crate::kernels::qwen4::ssd_kv_attention_batch_cuda(
+                &q,
+                iq_rot.as_ref(),
+                None,
+                &kp,
+                &vp,
+                opt_s.as_ref().map(|(ks, _)| ks),
+                opt_s.as_ref().map(|(_, vs)| vs),
+                index_pool.as_ref(),
+                &bt,
+                &qends,
+                None,
+                nb,
+                scale,
+                topk,
+            )?
+            .ok_or_else(|| {
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                Error::from_reason("Qwen4 CUDA SSD KV decode: ssd_kv_attention_batch_cuda failed")
+            })?
+        } else if nb > topk {
+            // Path 3a: PREFETCH=0 exact mode or Step-0 bootstrap when cold blocks exist.
+            let iq_rot = self.qsa_query(i, &projections.iq, pos, 1)?;
+            let index_pool = self
+                .ssd_kv
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?
+                .index_pool_array(layer_idx)?;
+            let sel = crate::kernels::qwen4::ssd_kv_index_select_cuda(
+                &iq_rot,
+                None,
+                &index_pool,
+                pos,
+                nb,
+                topk,
+            )?
+            .ok_or_else(|| {
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                Error::from_reason("Qwen4 CUDA SSD KV decode: ssd_kv_index_select_cuda failed")
+            })?;
+            let (bt, kp, vp, opt_s) = {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+                ssd_kv.eval_with_layer_sync(layer_idx, &[&sel])?;
+                let sel_vals = sel.to_int32()?;
+                let mut needed = Vec::with_capacity(sel_vals.len() + 1);
+                for &b in sel_vals.iter() {
+                    if b >= 0 && (b as usize) < total_blocks {
+                        needed.push(b as u32);
+                    }
+                }
+                needed.push((pos / page_size) as u32);
+                let bt = ssd_kv
+                    .ensure_blocks_resident_and_build_table(layer_idx, &needed, total_blocks)?
+                    .reshape(&[-1])?;
+                let (kp, vp, opt_s) = ssd_kv.fresh_kv_pool_arrays_opt(layer_idx)?;
+                (bt, kp, vp, opt_s)
+            };
+            let attn = crate::kernels::qwen4::ssd_kv_attention_batch_cuda(
+                &q,
+                None,
+                None,
+                &kp,
+                &vp,
+                opt_s.as_ref().map(|(ks, _)| ks),
+                opt_s.as_ref().map(|(_, vs)| vs),
+                None,
+                &bt,
+                &qends,
+                Some(&sel),
+                nb,
+                scale,
+                topk,
+            )?
+            .ok_or_else(|| {
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                Error::from_reason("Qwen4 CUDA SSD KV decode: ssd_kv_attention_batch_cuda failed")
+            })?;
+            if prefetch_enabled {
+                self.set_step_ahead_ids(layer_idx, sel);
+            }
+            attn
+        } else {
+            // Path 3b: dense decode with cold blocks (`nb <= topk`).
+            let (bt, kp, vp, opt_s) = {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+                ssd_kv.sync_layer_before_cpu_touch(layer_idx)?;
+                let needed: Vec<u32> = (0..total_blocks as u32).collect();
+                let bt = ssd_kv
+                    .ensure_blocks_resident_and_build_table(layer_idx, &needed, total_blocks)?
+                    .reshape(&[-1])?;
+                let (kp, vp, opt_s) = ssd_kv.fresh_kv_pool_arrays_opt(layer_idx)?;
+                (bt, kp, vp, opt_s)
+            };
+            crate::kernels::qwen4::ssd_kv_attention_batch_cuda(
+                &q,
+                None,
+                None,
+                &kp,
+                &vp,
+                opt_s.as_ref().map(|(ks, _)| ks),
+                opt_s.as_ref().map(|(_, vs)| vs),
+                None,
+                &bt,
+                &qends,
+                None,
+                nb,
+                scale,
+                topk,
+            )?
+            .ok_or_else(|| {
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                Error::from_reason(
+                    "Qwen4 CUDA SSD KV dense decode: ssd_kv_attention_batch_cuda failed",
+                )
+            })?
+        };
+
+        let out = math::attention_output(&attn_out, &qg)?;
+        if let Some(ssd_kv) = &mut self.ssd_kv {
+            ssd_kv.record_kv_reader(layer_idx, &out);
+            ssd_kv.unpin_layer(layer_idx);
+        }
+        if project_output {
+            self.qsa_out_proj(&out, i)
+        } else {
+            Ok(out)
+        }
+    }
+
+    /// Multi-row causal linear verification (`DFlash2`) on CUDA backed by
+    /// [`super::super::super::ssd_kv::SsdKvPool`] (NVFP4+FP8 or BF16+BF16).
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn cuda_ssd_kv_verify_qsa_rows(
+        &mut self,
+        mixed: &MxArray,
+        tokens: &[u32],
+        i: usize,
+        cache: &mut LayerCache,
+        projections: &AttentionProjections,
+        saved: &mut [LayerCache],
+    ) -> Result<MxArray> {
+        let dtype = mixed.dtype()?;
+        let rows = tokens.len();
+        if !self.can_use_cuda_ssd_kv_qsa(dtype) || !(1..=32).contains(&rows) {
+            return Err(Error::from_reason(
+                "Qwen4 CUDA SSD KV verify requires BF16/NVFP4 fast paged QSA support and 1..=32 rows",
+            ));
+        }
+        let base = self.history.len();
+        let c = self.config.clone();
+        let (nh, kh, hd) = (
+            c.num_attention_heads as i64,
+            c.num_key_value_heads as i64,
+            c.head_dim as i64,
+        );
+        let id = c.indexer_head_dim as i64;
+        let layer = self.pool_layer(i);
+        let layer_idx = layer as usize;
+        let page_size = super::super::super::ssd_kv::SSD_KV_PAGE_TOKENS;
+        let ratio = c.indexer_compress_ratio;
+        let topk = c.indexer_budget / ratio;
+
+        let (slot_vec, k_pool, v_pool, opt_scales) = {
+            let ssd_kv = self
+                .ssd_kv
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+            let (_, slot_vec) = ssd_kv.prepare_write_blocks(layer_idx, base, rows)?;
+            let (k_pool, v_pool, opt_scales) = ssd_kv.kv_pool_arrays_opt(layer_idx)?;
+            (slot_vec, k_pool, v_pool, opt_scales)
+        };
+        let slot_mapping = MxArray::from_int32(&slot_vec, &[rows as i64])?;
+        let pos_vec: Vec<i32> = (base..base + rows).map(|p| p as i32).collect();
+        let pos_arr = MxArray::from_int32(&pos_vec, &[rows as i64])?;
+
+        let p = format!("layers.{i}.self_attn");
+        let g = format!("blk.{i}");
+        let qw = self.cuda_qk_norm_weight_bf16(
+            &format!("{p}.q_norm.weight"),
+            &format!("{g}.attn_q_norm.weight"),
+        )?;
+        let kw = self.cuda_qk_norm_weight_bf16(
+            &format!("{p}.k_norm.weight"),
+            &format!("{g}.attn_k_norm.weight"),
+        )?;
+        let qg_4d = projections.qg.reshape(&[1, rows as i64, nh, 2 * hd])?;
+        let k_in = projections.k.reshape(&[1, rows as i64, kh, hd])?;
+        let v_in = projections.v.reshape(&[1, rows as i64, kh, hd])?;
+        let media = !self.in_mtp() && self.has_media_rope();
+        let (inv_freq, mscale, cos_sin) = if media {
+            (None, 1.0f32, Some(self.rotary_cos_sin_window(base, rows)?))
+        } else {
+            match self.cuda_yarn_params.clone() {
+                Some((inv, ms)) => (Some(inv), ms, None),
+                None => (None, 1.0f32, None),
+            }
+        };
+        let (cos_tbl, sin_tbl) = match &cos_sin {
+            Some((cos, sin)) => (Some(cos), Some(sin)),
+            None => (None, None),
+        };
+        let Some((q_all, k_pool_out, v_pool_out, k_scale_out, v_scale_out)) =
+            crate::kernels::qwen4::paged_qk_norm_rope_kv_write_cuda(
+                &qg_4d,
+                &k_in,
+                &v_in,
+                &qw,
+                &kw,
+                &k_pool,
+                &v_pool,
+                opt_scales.as_ref().map(|(ks, _)| ks),
+                opt_scales.as_ref().map(|(_, vs)| vs),
+                &slot_mapping,
+                &pos_arr,
+                inv_freq.as_ref(),
+                c.rms_norm_eps as f32,
+                c.rope_dims(),
+                c.rope_theta() as f32,
+                1.0,
+                mscale,
+                2 * c.head_dim,
+                0.0,
+                cos_tbl,
+                sin_tbl,
+            )?
+        else {
+            if let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.unpin_layer(layer_idx);
+            }
+            return Err(Error::from_reason(
+                "Qwen4 CUDA SSD KV verify: paged_qk_norm_rope_kv_write_cuda unavailable",
+            ));
+        };
+        let committed_scales = match (k_scale_out, v_scale_out) {
+            (Some(ks), Some(vs)) => Some((ks, vs)),
+            _ => opt_scales,
+        };
+        if let Some(ssd_kv) = &mut self.ssd_kv {
+            ssd_kv.commit_kv_write_opt(layer_idx, k_pool_out, v_pool_out, committed_scales);
+        }
+
+        let mut dense_mode = vec![1i32; rows];
+        let mut query_ends = Vec::with_capacity(rows);
+        let mut nb_per_row = Vec::with_capacity(rows);
+        let mut any_sparse = false;
+        let idx_res: Result<()> = (|| {
+            for (j, (&token, saved_j)) in tokens.iter().zip(saved.iter_mut()).enumerate() {
+                self.check_cancelled()?;
+                let pos = base + j;
+                query_ends.push((pos + 1) as i32);
+                let jj = j as i64;
+                let ik = projections.ik.slice_axis(1, jj, jj + 1)?;
+                cache.index_tail.push(ik.reshape(&[1, id])?);
+                if cache.index_tail.len() == ratio {
+                    self.compress_index_tail_block(i, cache, pos + 1 - ratio, dtype)?;
+                }
+                let nb = cache.index_block_count()?;
+                nb_per_row.push(nb as i32);
+                if nb > topk {
+                    any_sparse = true;
+                    dense_mode[j] = 0;
+                }
+                self.history.push(token);
+                saved_j.index_tail = cache.index_tail.clone();
+                saved_j.index_keys = cache.index_keys.clone();
+                saved_j.flat_index_blocks = cache.flat_index_blocks;
+                saved_j.index_blocks = cache.index_blocks;
+            }
+            Ok(())
+        })();
+        self.history.truncate(base);
+        if let Err(err) = idx_res {
+            if let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.unpin_layer(layer_idx);
+            }
+            return Err(err);
+        }
+
+        let all_sparse = dense_mode.iter().all(|&d| d == 0);
+        let max_nb = nb_per_row.iter().copied().max().unwrap_or(0).max(0) as usize;
+        let total_blocks = (base + rows).div_ceil(page_size);
+        let has_cold = self
+            .ssd_kv
+            .as_ref()
+            .is_some_and(|pool| pool.has_cold_blocks(layer_idx));
+        let prefetch_enabled = self.ssd_kv_prefetch_enabled();
+        let layer_ready = self.ssd_kv_prefetch.layer_ready == Some(layer_idx);
+        let scale = (c.head_dim as f32).powf(-0.5);
+        let qends = MxArray::from_int32(&query_ends, &[rows as i64])?;
+
+        // Fast zero-sync verify path when step-ahead wave blocks are already resident.
+        if has_cold && all_sparse && prefetch_enabled && layer_ready {
+            let iq_rot = self.qsa_query(i, &projections.iq, base, rows)?;
+            let (bt, kp, vp, opt_s, index_pool, res_bits, residency_bonus) = {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+                let bt = ssd_kv
+                    .build_current_block_table(layer_idx, total_blocks)?
+                    .reshape(&[-1])?;
+                let (kp, vp, opt_s) = ssd_kv.kv_pool_arrays_opt(layer_idx)?;
+                let index_pool = ssd_kv.index_pool_array(layer_idx)?;
+                let res_bits = ssd_kv.resident_bits_array(layer_idx)?;
+                let bonus = ssd_kv.residency_bonus_for_layer(layer_idx);
+                (bt, kp, vp, opt_s, index_pool, res_bits, bonus)
+            };
+            let Some((attn, sel_next)) = crate::kernels::qwen4::ssd_kv_attention_batch_dual_cuda(
+                &q_all,
+                &iq_rot,
+                None,
+                &kp,
+                &vp,
+                opt_s.as_ref().map(|(ks, _)| ks),
+                opt_s.as_ref().map(|(_, vs)| vs),
+                &index_pool,
+                &bt,
+                &qends,
+                &res_bits,
+                max_nb,
+                scale,
+                topk,
+                residency_bonus,
+            )?
+            else {
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                return Err(Error::from_reason(
+                    "Qwen4 CUDA SSD KV verify: ssd_kv_attention_batch_dual_cuda failed",
+                ));
+            };
+            self.set_step_ahead_ids(layer_idx, sel_next);
+            let gated = math::attention_output(&attn, &qg_4d)?;
+            if let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.record_kv_reader(layer_idx, &gated);
+                ssd_kv.unpin_layer(layer_idx);
+            }
+            return Ok(gated);
+        }
+
+        if !has_cold {
+            let iq_rot = if any_sparse {
+                Some(self.qsa_query(i, &projections.iq, base, rows)?)
+            } else {
+                None
+            };
+            let (bt, kp, vp, opt_s, index_pool) = {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+                let bt = ssd_kv
+                    .build_current_block_table(layer_idx, total_blocks)?
+                    .reshape(&[-1])?;
+                let (kp, vp, opt_s) = ssd_kv.kv_pool_arrays_opt(layer_idx)?;
+                let index_pool = if any_sparse {
+                    Some(ssd_kv.index_pool_array(layer_idx)?)
+                } else {
+                    None
+                };
+                (bt, kp, vp, opt_s, index_pool)
+            };
+            let attn = if !any_sparse || all_sparse {
+                crate::kernels::qwen4::ssd_kv_attention_batch_cuda(
+                    &q_all,
+                    iq_rot.as_ref(),
+                    None,
+                    &kp,
+                    &vp,
+                    opt_s.as_ref().map(|(ks, _)| ks),
+                    opt_s.as_ref().map(|(_, vs)| vs),
+                    index_pool.as_ref(),
+                    &bt,
+                    &qends,
+                    None,
+                    max_nb,
+                    scale,
+                    topk,
+                )?
+            } else {
+                // Mixed dense + sparse verify rows: `ssd_kv_index_select_cuda` outputs
+                // `0..complete-1` with `-1` padding for dense rows and top-K for sparse rows.
+                let iq_rot_ref = iq_rot.as_ref().ok_or_else(|| {
+                    if let Some(ssd_kv) = &mut self.ssd_kv {
+                        ssd_kv.unpin_layer(layer_idx);
+                    }
+                    Error::from_reason("Qwen4 CUDA SSD KV verify: missing rotated indexer query")
+                })?;
+                let index_pool_ref = index_pool.as_ref().ok_or_else(|| {
+                    if let Some(ssd_kv) = &mut self.ssd_kv {
+                        ssd_kv.unpin_layer(layer_idx);
+                    }
+                    Error::from_reason("Qwen4 CUDA SSD KV verify: missing indexer pool")
+                })?;
+                let sel = crate::kernels::qwen4::ssd_kv_index_select_cuda(
+                    iq_rot_ref,
+                    None,
+                    index_pool_ref,
+                    base,
+                    max_nb,
+                    topk,
+                )?
+                .ok_or_else(|| {
+                    if let Some(ssd_kv) = &mut self.ssd_kv {
+                        ssd_kv.unpin_layer(layer_idx);
+                    }
+                    Error::from_reason("Qwen4 CUDA SSD KV verify: ssd_kv_index_select_cuda failed")
+                })?;
+                crate::kernels::qwen4::ssd_kv_attention_batch_cuda(
+                    &q_all,
+                    None,
+                    None,
+                    &kp,
+                    &vp,
+                    opt_s.as_ref().map(|(ks, _)| ks),
+                    opt_s.as_ref().map(|(_, vs)| vs),
+                    None,
+                    &bt,
+                    &qends,
+                    Some(&sel),
+                    max_nb,
+                    scale,
+                    topk,
+                )?
+            }
+            .ok_or_else(|| {
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                Error::from_reason("Qwen4 CUDA SSD KV verify: ssd_kv_attention_batch_cuda failed")
+            })?;
+            let gated = math::attention_output(&attn, &qg_4d)?;
+            if let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.record_kv_reader(layer_idx, &gated);
+                ssd_kv.unpin_layer(layer_idx);
+            }
+            return Ok(gated);
+        }
+
+        // Cold blocks exist: select indices, sync, fault union (or row-by-row fallback).
+        let sel_opt = if any_sparse {
+            let iq_rot = self.qsa_query(i, &projections.iq, base, rows)?;
+            let index_pool = self
+                .ssd_kv
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?
+                .index_pool_array(layer_idx)?;
+            let sel = crate::kernels::qwen4::ssd_kv_index_select_cuda(
+                &iq_rot,
+                None,
+                &index_pool,
+                base,
+                max_nb,
+                topk,
+            )?
+            .ok_or_else(|| {
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                Error::from_reason("Qwen4 CUDA SSD KV verify: ssd_kv_index_select_cuda failed")
+            })?;
+            Some(sel)
+        } else {
+            None
+        };
+        let sel_vals = {
+            let ssd_kv = self
+                .ssd_kv
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+            if let Some(ref sel) = sel_opt {
+                ssd_kv.eval_with_layer_sync(layer_idx, &[sel])?;
+                Some(sel.to_int32()?)
+            } else {
+                ssd_kv.sync_layer_before_cpu_touch(layer_idx)?;
+                None
+            }
+        };
+        let mut seen = vec![false; total_blocks];
+        let mut union_blocks: Vec<u32> = Vec::new();
+        let mut push_unique = |b: usize| {
+            if b < total_blocks && !seen[b] {
+                seen[b] = true;
+                union_blocks.push(b as u32);
+            }
+        };
+        if let Some(ref vals) = sel_vals {
+            for &b in vals.iter() {
+                if b >= 0 {
+                    push_unique(b as usize);
+                }
+            }
+            for (j, &is_dense) in dense_mode.iter().enumerate() {
+                if is_dense != 0 {
+                    let end_b = (base + j + 1).div_ceil(page_size).min(total_blocks);
+                    for b in 0..end_b {
+                        push_unique(b);
+                    }
+                }
+            }
+            for b in (base / page_size)..total_blocks {
+                push_unique(b);
+            }
+        } else {
+            for b in 0..total_blocks {
+                push_unique(b);
+            }
+        }
+
+        let hot_slots = self
+            .ssd_kv
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?
+            .hot_slots() as usize;
+        let out = if union_blocks.len() <= hot_slots {
+            let (bt, kp, vp, opt_s) = {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+                let bt = ssd_kv
+                    .ensure_blocks_resident_and_build_table(layer_idx, &union_blocks, total_blocks)?
+                    .reshape(&[-1])?;
+                let (kp, vp, opt_s) = ssd_kv.fresh_kv_pool_arrays_opt(layer_idx)?;
+                (bt, kp, vp, opt_s)
+            };
+            let attn = crate::kernels::qwen4::ssd_kv_attention_batch_cuda(
+                &q_all,
+                None,
+                None,
+                &kp,
+                &vp,
+                opt_s.as_ref().map(|(ks, _)| ks),
+                opt_s.as_ref().map(|(_, vs)| vs),
+                None,
+                &bt,
+                &qends,
+                sel_opt.as_ref(),
+                max_nb,
+                scale,
+                topk,
+            )?
+            .ok_or_else(|| {
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                Error::from_reason("Qwen4 CUDA SSD KV verify: ssd_kv_attention_batch_cuda failed")
+            })?;
+            let gated = math::attention_output(&attn, &qg_4d)?;
+            if let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.record_kv_reader(layer_idx, &gated);
+                ssd_kv.unpin_layer(layer_idx);
+            }
+            gated
+        } else {
+            let mut row_outs = Vec::with_capacity(rows);
+            for (j, &is_dense) in dense_mode.iter().enumerate() {
+                let pos = base + j;
+                let row_total_blocks = (pos + 1).div_ceil(page_size);
+                let mut row_needed: Vec<u32> = Vec::new();
+                if is_dense != 0 {
+                    row_needed.extend(0..row_total_blocks as u32);
+                } else if let Some(ref vals) = sel_vals {
+                    let row_slice = &vals[j * topk..(j + 1) * topk];
+                    for &b in row_slice {
+                        if b >= 0 && (b as usize) < row_total_blocks {
+                            row_needed.push(b as u32);
+                        }
+                    }
+                    row_needed.push((pos / page_size) as u32);
+                }
+                let (bt, kp, vp, opt_s) = {
+                    let ssd_kv = self
+                        .ssd_kv
+                        .as_mut()
+                        .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
+                    let bt = ssd_kv
+                        .ensure_blocks_resident_and_build_table(
+                            layer_idx,
+                            &row_needed,
+                            row_total_blocks,
+                        )?
+                        .reshape(&[-1])?;
+                    let (kp, vp, opt_s) = ssd_kv.fresh_kv_pool_arrays_opt(layer_idx)?;
+                    (bt, kp, vp, opt_s)
+                };
+                let jj = j as i64;
+                let q_j = q_all.slice_axis(2, jj, jj + 1)?;
+                let qg_j = qg_4d.slice_axis(1, jj, jj + 1)?;
+                let qends_j = MxArray::from_int32(&[(pos + 1) as i32], &[1])?;
+                let sel_j = if is_dense == 0 {
+                    sel_opt
+                        .as_ref()
+                        .map(|s| s.slice_axis(0, jj, jj + 1))
+                        .transpose()?
+                } else {
+                    None
+                };
+                let attn_j = crate::kernels::qwen4::ssd_kv_attention_batch_cuda(
+                    &q_j,
+                    None,
+                    None,
+                    &kp,
+                    &vp,
+                    opt_s.as_ref().map(|(ks, _)| ks),
+                    opt_s.as_ref().map(|(_, vs)| vs),
+                    None,
+                    &bt,
+                    &qends_j,
+                    sel_j.as_ref(),
+                    nb_per_row[j].max(0) as usize,
+                    scale,
+                    topk,
+                )?
+                .ok_or_else(|| {
+                    if let Some(ssd_kv) = &mut self.ssd_kv {
+                        ssd_kv.unpin_layer(layer_idx);
+                    }
+                    Error::from_reason(
+                        "Qwen4 CUDA SSD KV verify row: ssd_kv_attention_batch_cuda failed",
+                    )
+                })?;
+                let out_j = math::attention_output(&attn_j, &qg_j)?;
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.record_kv_reader(layer_idx, &out_j);
+                }
+                row_outs.push(out_j);
+            }
+            if let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.unpin_layer(layer_idx);
+            }
+            MxArray::concatenate_many(row_outs.iter().collect(), Some(1))?
+        };
+
+        if prefetch_enabled
+            && has_cold
+            && all_sparse
+            && let Some(sel) = sel_opt
+        {
+            self.set_step_ahead_ids(layer_idx, sel);
+        }
+
+        Ok(out)
+    }
 }

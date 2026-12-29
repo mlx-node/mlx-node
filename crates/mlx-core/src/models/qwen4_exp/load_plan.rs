@@ -252,11 +252,12 @@ fn ssd_kv_override() -> Option<bool> {
     parse_ssd_kv_env(raw.as_deref())
 }
 
-/// Planned SSD-backed 4-token-block KV swap pool extending a physical Int8 KV
+/// Planned SSD-backed 4-token-block KV swap pool extending a physical KV
 /// pool budget up to [`super::ssd_kv::SSD_KV_MAX_CONTEXT_TOKENS`] (256K)
 /// without stealing any RAM from routed experts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SsdKvPlan {
+    pub format: super::ssd_kv::SsdKvFormat,
     pub virtual_window_tokens: u32,
     pub physical_window_tokens: u32,
     pub num_layers: usize,
@@ -265,39 +266,83 @@ pub struct SsdKvPlan {
     pub budget_bytes: u64,
 }
 
+/// Resolve the [`super::ssd_kv::SsdKvFormat`] supported for `c` on the target
+/// accelerator (`Int8` on macOS Metal, `Nvfp4` or `Bf16` on fast paged CUDA).
+pub fn ssd_kv_format_for_config(c: &Config, has_metal: bool) -> Option<super::ssd_kv::SsdKvFormat> {
+    if cfg!(target_os = "macos") && has_metal && !crate::accelerator::cuda_ops_available() {
+        return match c.kv_format {
+            KvFormat::Int8 => Some(super::ssd_kv::SsdKvFormat::Int8),
+            _ => None,
+        };
+    }
+    if !has_metal
+        && crate::accelerator::cuda_ops_available()
+        && super::paged_cuda_enabled()
+        && super::cuda_paged_qsa_sm_supported()
+        && super::cuda_qwen4_fast_enabled()
+    {
+        return match c.kv_format {
+            KvFormat::Nvfp4 => Some(super::ssd_kv::SsdKvFormat::Nvfp4),
+            KvFormat::Bf16 => Some(super::ssd_kv::SsdKvFormat::Bf16),
+            _ => None,
+        };
+    }
+    None
+}
+
 /// Whether `c` and the load's runtime configuration are eligible for SSD-backed
-/// KV streaming (macOS unified-memory Metal with compiled QSA kernels, disk
-/// tier enabled, no native MTP head, Int8 KV, BF16 activations, supported QSA
-/// + indexer head geometry, and not disabled via `MLX_QWEN4_SSD_KV`).
+/// KV streaming:
+/// - macOS unified-memory Metal: compiled QSA kernels, disk tier enabled, no
+///   native MTP head, Int8 KV, BF16 activations, 16/24 Q heads + 2 KV heads.
+/// - CUDA: fast paged QSA kernels (`sm >= 12.0` for NVFP4 or supported SM for
+///   BF16), disk tier enabled, BF16 activations, 2 KV heads, GQA <= 16,
+///   head_dim=256, indexer_compress_ratio=4, indexer_n_heads=4,
+///   indexer_head_dim=128. Allows `has_mtp == true` (normal VRAM turns keep
+///   full MTP; exclusive SSD-KV turns gracefully bypass MTP and run AR).
 pub fn ssd_kv_eligible_config(c: &Config, has_mtp: bool, disk: bool, has_metal: bool) -> bool {
     if ssd_kv_override() == Some(false) {
         return false;
     }
-    cfg!(target_os = "macos")
-        && has_metal
-        && !crate::accelerator::cuda_ops_available()
-        && disk
-        && !has_mtp
-        && c.kv_format == KvFormat::Int8
-        && c.activation_bf16
-        && matches!(c.num_attention_heads, 16 | 24)
+    let Some(format) = ssd_kv_format_for_config(c, has_metal) else {
+        return false;
+    };
+    if format == super::ssd_kv::SsdKvFormat::Int8 {
+        return disk
+            && !has_mtp
+            && c.activation_bf16
+            && matches!(c.num_attention_heads, 16 | 24)
+            && c.num_key_value_heads == 2
+            && c.head_dim == 256
+            && c.indexer_compress_ratio == 4
+            && c.indexer_n_heads == 4
+            && c.indexer_head_dim == 128
+            && full_attention_layers(c) > 0
+            && crate::engine::persistence::compiled_forward_backend_available()
+            && mlx_paged_attn::ssd_kv_planes::is_supported()
+            && super::memory::metal_tiled_qsa_native_supported(c)
+            && crate::kernels::qwen4::metal::sparse_qsa_varpage_supported();
+    }
+    disk && c.activation_bf16
         && c.num_key_value_heads == 2
         && c.head_dim == 256
         && c.indexer_compress_ratio == 4
         && c.indexer_n_heads == 4
         && c.indexer_head_dim == 128
+        && c.num_attention_heads > 0
+        && c.num_attention_heads.is_multiple_of(2)
+        && (c.num_attention_heads / 2) <= 16
+        && (1..=512).contains(&(c.indexer_budget / c.indexer_compress_ratio))
         && full_attention_layers(c) > 0
-        && crate::engine::persistence::compiled_forward_backend_available()
-        && mlx_paged_attn::ssd_kv_planes::is_supported()
-        && super::memory::metal_tiled_qsa_native_supported(c)
-        && crate::kernels::qwen4::metal::sparse_qsa_varpage_supported()
+        && mlx_paged_attn::SsdKvPlanes::is_supported_for(format)
 }
 
 impl SsdKvPlan {
     /// Resolve an [`SsdKvPlan`] from an already-sized physical [`PoolPlan`].
     /// Returns `None` when SSD KV is ineligible, when physical RAM already
-    /// covers the target window, or when the pool budget cannot fit the index
-    /// pages, staging reserve, and minimum hot slots per layer.
+    /// covers the target window (unless explicitly forced via
+    /// `MLX_QWEN4_SSD_KV=1` together with `MLX_QWEN4_SSD_KV_HOT_SLOTS`), or
+    /// when the pool budget cannot fit the index pages, staging reserve, and
+    /// minimum hot slots per layer.
     pub fn resolve(
         c: &Config,
         pool_plan: &PoolPlan,
@@ -309,13 +354,18 @@ impl SsdKvPlan {
         if !ssd_kv_eligible_config(c, has_mtp, disk, has_metal) {
             return None;
         }
-        let physical_window_tokens = pool_plan.lane.window.maximum();
+        let format = ssd_kv_format_for_config(c, has_metal)?;
+        let mut physical_window_tokens = pool_plan.lane.window.maximum();
         let cap = max_context.unwrap_or_else(|| c.served_context_tokens());
         let virtual_window_tokens = c
             .served_context_tokens()
             .min(cap)
             .min(super::ssd_kv::SSD_KV_MAX_CONTEXT_TOKENS);
-        if physical_window_tokens >= virtual_window_tokens {
+        let env_hot_slots = std::env::var("MLX_QWEN4_SSD_KV_HOT_SLOTS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u32>().ok());
+        let forced_spill = ssd_kv_override() == Some(true) && env_hot_slots.is_some();
+        if !forced_spill && physical_window_tokens >= virtual_window_tokens {
             return None;
         }
         let num_layers = full_attention_layers(c);
@@ -327,11 +377,11 @@ impl SsdKvPlan {
             max_logical_blocks.div_ceil(super::ssd_kv::SSD_KV_INDEX_ROWS_PER_PAGE as u32);
         let index_bytes = (num_layers as u64)
             .saturating_mul(u64::from(num_idx_pages))
-            .saturating_mul(super::ssd_kv::SSD_KV_INDEX_PAGE_BYTES as u64);
+            .saturating_mul(format.index_page_bytes() as u64);
         let staging = super::ssd_kv::SSD_KV_WRITE_STAGING_BUDGET_BYTES;
         let hot_kv_bytes = budget_bytes.checked_sub(index_bytes.saturating_add(staging))?;
         let bytes_per_slot_all_layers =
-            (num_layers as u64).saturating_mul(super::ssd_kv::SSD_KV_RECORD_BYTES as u64);
+            (num_layers as u64).saturating_mul(format.record_bytes() as u64);
         if bytes_per_slot_all_layers == 0 {
             return None;
         }
@@ -339,19 +389,39 @@ impl SsdKvPlan {
             (hot_kv_bytes / bytes_per_slot_all_layers).min(u64::from(u32::MAX)) as u32;
         let topk =
             (c.indexer_budget / c.indexer_compress_ratio.max(1)).min(u32::MAX as usize) as u32;
-        let tile_rows: u32 = if c.num_attention_heads == 16 { 4 } else { 8 };
+        let tile_rows: u32 = if format == super::ssd_kv::SsdKvFormat::Int8 {
+            if c.num_attention_heads == 16 { 4 } else { 8 }
+        } else if c.num_attention_heads <= 16 {
+            4
+        } else {
+            5
+        };
         let min_tile_slots = tile_rows.saturating_mul(topk.saturating_add(1));
         let min_hot_slots = super::ssd_kv::SSD_KV_MIN_HOT_SLOTS_PER_LAYER.max(min_tile_slots);
-        if let Ok(raw) = std::env::var("MLX_QWEN4_SSD_KV_HOT_SLOTS")
-            && let Ok(override_slots) = raw.trim().parse::<u32>()
-            && override_slots >= min_hot_slots
-        {
-            hot_slots_per_layer = hot_slots_per_layer.min(override_slots);
+        if let Some(override_slots) = env_hot_slots {
+            if override_slots < min_hot_slots {
+                tracing::warn!(
+                    requested = override_slots,
+                    clamped = min_hot_slots,
+                    "MLX_QWEN4_SSD_KV_HOT_SLOTS below minimum tile slots; clamping up"
+                );
+            }
+            hot_slots_per_layer = hot_slots_per_layer.min(override_slots.max(min_hot_slots));
         }
         if hot_slots_per_layer < min_hot_slots {
             return None;
         }
+        if forced_spill && physical_window_tokens >= virtual_window_tokens {
+            let forced_physical = hot_slots_per_layer
+                .saturating_mul(super::ssd_kv::SSD_KV_PAGE_TOKENS as u32)
+                .min(physical_window_tokens);
+            if forced_physical >= virtual_window_tokens {
+                return None;
+            }
+            physical_window_tokens = forced_physical;
+        }
         Some(Self {
+            format,
             virtual_window_tokens,
             physical_window_tokens,
             num_layers,
@@ -1072,17 +1142,46 @@ pub fn validate_initial_pool_vmm_budget(label: &str, c: &Config, plan: &MemoryPl
 }
 
 /// Resolve the upfront [`crate::engine::memory_plan::PoolPlan`] to allocate for
-/// `plan`: keeps scaled `initial_blocks` when its projected resident footprint
-/// fits [`check_initial_pool_resident_budget`], otherwise steps back cleanly to
-/// `runway_blocks` (which [`validate_initial_pool_vmm_budget`] already cleared).
+/// `plan`:
+/// - On live CUDA hosts with zero-copy CUDA VMM (`cuMemMap` in-place growth),
+///   clamps `initial_blocks` down to `runway_blocks` instead of pre-committing
+///   Metal's scaled upfront runway (which wastes ~1.52 GiB on 8,192-block BF16
+///   pools even though VMM expands with zero copy overhead).
+/// - Otherwise keeps scaled `initial_blocks` when its projected resident
+///   footprint fits [`check_initial_pool_resident_budget`], or steps back
+///   cleanly to `runway_blocks` (which [`validate_initial_pool_vmm_budget`]
+///   already cleared).
 pub fn fit_initial_pool_plan(
     label: &str,
     c: &Config,
     plan: &MemoryPlan,
 ) -> Option<crate::engine::memory_plan::PoolPlan> {
+    let zero_copy_vmm = super::memory::tiled_cuda_prefill_scratch_active()
+        && !crate::accelerator::host_has_metal()
+        && crate::accelerator::cuda_ops_available()
+        && super::paged_cuda_enabled()
+        && unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() };
+    fit_initial_pool_plan_with_zero_copy_vmm(label, c, plan, zero_copy_vmm)
+}
+
+/// Pure helper behind [`fit_initial_pool_plan`] taking `zero_copy_vmm`
+/// explicitly so unit tests can verify both the zero-copy CUDA VMM clamp and
+/// the Metal/non-VMM scaled-initial-runway path deterministically on any host.
+pub fn fit_initial_pool_plan_with_zero_copy_vmm(
+    label: &str,
+    c: &Config,
+    plan: &MemoryPlan,
+    zero_copy_vmm: bool,
+) -> Option<crate::engine::memory_plan::PoolPlan> {
     let pool = plan.pool?;
     if pool.initial_blocks <= pool.runway_blocks {
         return Some(pool);
+    }
+    if zero_copy_vmm {
+        return Some(crate::engine::memory_plan::PoolPlan {
+            initial_blocks: pool.runway_blocks,
+            ..pool
+        });
     }
     let projected = projected_initial_pool_resident_bytes(c, pool.initial_blocks, pool.max_blocks);
     if check_initial_pool_resident_budget(label, c, plan, projected).is_ok() {

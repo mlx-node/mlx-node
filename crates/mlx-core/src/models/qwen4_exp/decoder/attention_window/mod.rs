@@ -584,6 +584,7 @@ impl Decoder {
         }
         let use_metal_qsa = crate::engine::persistence::compiled_forward_backend_available();
         let use_cuda_paged_qsa = self.can_use_cuda_paged_qsa(dtype);
+        let use_cuda_ssd_kv_qsa = self.can_use_cuda_ssd_kv_qsa(dtype);
         // F32 fixtures retain singleton SDPA accumulation (wide NAX uses TF32).
         if dtype == DType::Float32
             || self.verification.is_some()
@@ -594,7 +595,10 @@ impl Decoder {
                         && (!head_dim.is_multiple_of(32)
                             // The Metal kernel attends at most 32 incomplete-block tokens.
                             || ratio > 33))
-                    || (!use_metal_qsa && !use_cuda_paged_qsa && self.has_kv_pool())))
+                    || (!use_metal_qsa
+                        && !use_cuda_paged_qsa
+                        && !use_cuda_ssd_kv_qsa
+                        && self.has_kv_pool())))
         {
             return Ok(None);
         }
@@ -918,9 +922,30 @@ impl Decoder {
             }
         }
         let scale = (head_dim as f64).powf(-0.5);
-        // Metal SSD-backed 4-token-block KV swap pool prefill (fast hot path,
-        // single-dispatch spilled path, and query-row sub-tiling fallback).
+        // SSD-backed 4-token-block KV swap pool prefill (CUDA BF16/NVFP4 or
+        // Metal Int8: fast hot path, single-dispatch spilled path, and
+        // query-row sub-tiling fallback).
         if self.ssd_kv.is_some() {
+            let layer = self.pool_layer(i) as usize;
+            if use_cuda_ssd_kv_qsa {
+                let qg = projections.qg.reshape(&[1, t as i64, nh, 2 * hd])?;
+                if let Some(gated) = self.cuda_ssd_kv_attention_window(
+                    i,
+                    layer,
+                    cache,
+                    projections,
+                    &qg,
+                    base,
+                    t,
+                    sparse,
+                    scale,
+                )? {
+                    return Ok(Some(gated));
+                }
+                return Err(Error::from_reason(
+                    "Qwen4 SSD KV prefill CUDA kernel dispatch failed",
+                ));
+            }
             if !super::super::cuda_qwen4_fast_enabled()
                 && use_metal_qsa
                 && dtype == DType::BFloat16
@@ -931,9 +956,7 @@ impl Decoder {
                 && indexer_n_heads == 4
                 && indexer_head_dim == 128
                 && super::super::memory::metal_tiled_qsa_native_supported(&self.config)
-            {
-                let layer = self.pool_layer(i) as usize;
-                if let Some(gated) = self.ssd_kv_attention_window(
+                && let Some(gated) = self.ssd_kv_attention_window(
                     i,
                     layer,
                     cache,
@@ -942,12 +965,12 @@ impl Decoder {
                     t,
                     sparse,
                     scale,
-                )? {
-                    return Ok(Some(gated));
-                }
+                )?
+            {
+                return Ok(Some(gated));
             }
             return Err(Error::from_reason(
-                "Qwen4 SSD KV prefill requires Metal BF16 tiled QSA support",
+                "Qwen4 SSD KV prefill requires Metal or CUDA BF16 tiled QSA support",
             ));
         }
         // Metal paged write-before-attention + AOT Sparse/Dense QSA prefill:

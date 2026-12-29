@@ -990,12 +990,15 @@ impl Inner {
         Ok(false)
     }
     /// Whether `observe_mtp` for `seq` would record the hidden rows it is
-    /// given: a prefill builds its per-token views only then.
+    /// given: a prefill builds its per-token views only then. Always `false`
+    /// while exclusive `SsdKvPool` is active (SSD-KV turns bypass native MTP).
     pub(super) fn mtp_tracking(&self, seq: u32) -> bool {
-        self.mtp
-            .owners
-            .get(&seq)
-            .is_some_and(|owner| owner.tracking)
+        self.decoder.ssd_kv.is_none()
+            && self
+                .mtp
+                .owners
+                .get(&seq)
+                .is_some_and(|owner| owner.tracking)
     }
     pub fn observe_mtp(&mut self, seq: u32, tokens: &[u32], hidden: &[MxArray]) -> Result<()> {
         let Some(mut owner) = self.mtp.owners.remove(&seq) else {

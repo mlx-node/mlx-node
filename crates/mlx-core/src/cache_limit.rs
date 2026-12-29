@@ -148,7 +148,7 @@ use napi_derive::napi;
 use tracing::{debug, info, warn};
 
 use crate::array::memory::{
-    SetCacheLimitError, WIN_WDDM_CUDA_WORKING_CAP_BYTES,
+    CUDA_AUTO_CACHE_LIMIT_BYTES, SetCacheLimitError,
     configure_win_wddm_cuda_mempool_release_threshold, get_active_memory, get_cache_memory,
     get_peak_memory, set_cache_limit, synchronize_and_clear_cache,
 };
@@ -1186,22 +1186,19 @@ fn cache_policy_with_pools_sum(
         budget.wired,
         budget.headroom,
     );
-    // On Windows WDDM CUDA, clamp the automatic `mlx_set_cache_limit` ceiling
-    // to `WIN_WDDM_CUDA_WORKING_CAP_BYTES` (4 GiB) instead of overwriting
-    // `CudaAllocator`'s 8 GiB Windows cap with tens of GiB of unified RAM.
-    // This lets `CudaAllocator::free()` evict stale prefill buckets
-    // incrementally around 4 GiB into the warm CUDA mempool instead of letting
-    // `BufferCache` drift above 4 GiB and triggering synchronous multi-GiB
-    // cliff trims. Explicit `MLX_CACHE_LIMIT_GB` overrides bypass this above.
-    let limit = if cfg!(target_os = "windows") && crate::accelerator::host_has_cuda() {
-        raw_limit.min(WIN_WDDM_CUDA_WORKING_CAP_BYTES)
-    } else {
-        raw_limit
-    };
-    let wddm_note = if limit < raw_limit {
+    // On all CUDA hosts (both Windows WDDM and Linux CUDA), clamp the
+    // automatic `mlx_set_cache_limit` ceiling to `CUDA_AUTO_CACHE_LIMIT_BYTES`
+    // (4 GiB) instead of letting `BufferCache` grow to tens of GiB on
+    // unified-memory or large-VRAM GPUs. This lets `CudaAllocator::free()`
+    // evict stale prefill buckets incrementally around 4 GiB into the warm
+    // CUDA mempool instead of letting `BufferCache` drift above 4 GiB and
+    // triggering synchronous multi-GiB cliff trims. Explicit
+    // `MLX_CACHE_LIMIT_GB` overrides bypass this above.
+    let limit = apply_cuda_auto_cache_cap(raw_limit, crate::accelerator::host_has_cuda());
+    let cuda_note = if limit < raw_limit {
         format!(
-            ", wddm_cap={:.1}GB",
-            WIN_WDDM_CUDA_WORKING_CAP_BYTES as f64 / ONE_GIB
+            ", cuda_cap={:.1}GB",
+            CUDA_AUTO_CACHE_LIMIT_BYTES as f64 / ONE_GIB
         )
     } else {
         String::new()
@@ -1212,7 +1209,7 @@ fn cache_policy_with_pools_sum(
             summed_weights as f64 / ONE_GIB,
             summed_pools as f64 / ONE_GIB,
             limit as f64 / ONE_GIB,
-            wddm_note,
+            cuda_note,
             state.profiles.len(),
         )
     } else {
@@ -1224,7 +1221,7 @@ fn cache_policy_with_pools_sum(
             budget.headroom as f64 / ONE_GIB,
             budget.wired as f64 / ONE_GIB,
             limit as f64 / ONE_GIB,
-            wddm_note,
+            cuda_note,
             state.profiles.len(),
         )
     };
@@ -1289,6 +1286,18 @@ pub fn compute_cache_limit(weights: u64, pool_bytes: u64, wired: u64) -> u64 {
         estimate_user_headroom(wired)
     };
     compute_cache_limit_with_headroom(weights, pool_bytes, wired, headroom)
+}
+
+/// Apply the automatic CUDA `BufferCache` ceiling ([`CUDA_AUTO_CACHE_LIMIT_BYTES`],
+/// 4 GiB) on all CUDA hosts (Windows WDDM and Linux CUDA) while leaving
+/// non-CUDA hosts untouched. Tight-fit budgets below 4 GiB are never raised.
+#[inline]
+pub fn apply_cuda_auto_cache_cap(raw_limit: u64, is_cuda: bool) -> u64 {
+    if is_cuda {
+        raw_limit.min(CUDA_AUTO_CACHE_LIMIT_BYTES)
+    } else {
+        raw_limit
+    }
 }
 
 /// Steady-state working-set ceiling for the automatic Metal free-buffer

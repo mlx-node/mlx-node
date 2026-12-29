@@ -733,10 +733,113 @@ bool execute_d2h_device_run_locked(CudaAllocStream& s,
       continue;
     }
 
-    // Oversized single op: stream through `pinned_stage` in `pinned_cap` slices.
+    // Oversized single op: double-buffer through two pinned `upload_ring`
+    // slots (up to 16 MiB each) so D2H DMA of slice `k+1` on `stream` overlaps
+    // CPU `memcpy` of slice `k`, falling back to `pinned_stage` if ring alloc
+    // fails.
     if (ops[idx].nbytes > chunk_cap) {
       const auto* src_bytes = static_cast<const uint8_t*>(ops[idx].src);
       auto* dst_bytes = static_cast<uint8_t*>(ops[idx].dst);
+      const size_t half =
+          std::max<size_t>((ops[idx].nbytes + 1) / 2, kKvStageAlignBytes);
+      const size_t cap0 = s.ensure_upload_slot_locked(0, half);
+      const size_t cap1 = s.ensure_upload_slot_locked(1, half);
+      if (cap0 > 0 && cap1 > 0) {
+        for (size_t r = 0; r < 2; ++r) {
+          if (s.upload_ring[r].in_flight) {
+            cudaError_t wait_err =
+                cudaEventSynchronize(s.upload_ring[r].done_event);
+            if (wait_err != cudaSuccess) {
+              cudaStreamSynchronize(stream);
+              s.clear_upload_in_flight_locked();
+              s.kv_alloc_pending = false;
+              std::fprintf(
+                  stderr,
+                  "[MLX] %s: cudaEventSynchronize pre-D2H failed: %s\n",
+                  label, cudaGetErrorString(wait_err));
+              return false;
+            }
+            s.upload_ring[r].in_flight = false;
+          }
+        }
+        void* bufs[2] = {s.upload_ring[0].ptr, s.upload_ring[1].ptr};
+        cudaEvent_t events[2] = {
+            s.upload_ring[0].done_event, s.upload_ring[1].done_event};
+        const size_t slice_cap = std::min(cap0, cap1);
+        size_t cur_off = 0;
+        size_t cur_len = std::min(slice_cap, ops[idx].nbytes);
+        int cur_slot = 0;
+
+        cudaError_t err = cudaMemcpyAsync(
+            bufs[cur_slot], src_bytes + cur_off, cur_len,
+            cudaMemcpyDeviceToHost, stream);
+        if (err != cudaSuccess) {
+          cudaStreamSynchronize(stream);
+          s.clear_upload_in_flight_locked();
+          s.kv_alloc_pending = false;
+          std::fprintf(stderr, "[MLX] %s: cudaMemcpyAsync D2H failed: %s\n",
+                       label, cudaGetErrorString(err));
+          return false;
+        }
+        err = cudaEventRecord(events[cur_slot], stream);
+        if (err != cudaSuccess) {
+          cudaStreamSynchronize(stream);
+          s.clear_upload_in_flight_locked();
+          s.kv_alloc_pending = false;
+          std::fprintf(stderr, "[MLX] %s: cudaEventRecord D2H failed: %s\n",
+                       label, cudaGetErrorString(err));
+          return false;
+        }
+
+        while (cur_off < ops[idx].nbytes) {
+          const size_t next_off = cur_off + cur_len;
+          const int next_slot = cur_slot ^ 1;
+          size_t next_len = 0;
+          if (next_off < ops[idx].nbytes) {
+            next_len = std::min(slice_cap, ops[idx].nbytes - next_off);
+            err = cudaMemcpyAsync(
+                bufs[next_slot], src_bytes + next_off, next_len,
+                cudaMemcpyDeviceToHost, stream);
+            if (err != cudaSuccess) {
+              cudaStreamSynchronize(stream);
+              s.clear_upload_in_flight_locked();
+              s.kv_alloc_pending = false;
+              std::fprintf(stderr, "[MLX] %s: cudaMemcpyAsync D2H failed: %s\n",
+                           label, cudaGetErrorString(err));
+              return false;
+            }
+            err = cudaEventRecord(events[next_slot], stream);
+            if (err != cudaSuccess) {
+              cudaStreamSynchronize(stream);
+              s.clear_upload_in_flight_locked();
+              s.kv_alloc_pending = false;
+              std::fprintf(stderr, "[MLX] %s: cudaEventRecord D2H failed: %s\n",
+                           label, cudaGetErrorString(err));
+              return false;
+            }
+          }
+
+          err = cudaEventSynchronize(events[cur_slot]);
+          if (err != cudaSuccess) {
+            cudaStreamSynchronize(stream);
+            s.clear_upload_in_flight_locked();
+            s.kv_alloc_pending = false;
+            std::fprintf(
+                stderr,
+                "[MLX] %s: cudaEventSynchronize D2H failed: %s\n",
+                label, cudaGetErrorString(err));
+            return false;
+          }
+          std::memcpy(dst_bytes + cur_off, bufs[cur_slot], cur_len);
+          cur_off = next_off;
+          cur_len = next_len;
+          cur_slot = next_slot;
+        }
+        s.kv_alloc_pending = false;
+        ++idx;
+        continue;
+      }
+
       size_t off = 0;
       while (off < ops[idx].nbytes) {
         const size_t slice = std::min(pinned_cap, ops[idx].nbytes - off);
@@ -1873,6 +1976,106 @@ mlx_array* make_vmm_view_after_reg(std::shared_ptr<CudaVmmPlane> plane,
 }
 #endif
 
+#ifdef MLX_NODE_CUDA_ENABLED
+bool cuda_kv_copy_d2h_batch_impl(const mlx_array* const* srcs,
+                                 const size_t* src_offsets,
+                                 void* const* host_dsts,
+                                 const size_t* nbytes,
+                                 size_t count,
+                                 bool sync_compute_stream,
+                                 const char* label) {
+  try {
+    if (!mlx::core::cu::is_available()) {
+      return false;
+    }
+    if (count == 0) {
+      return true;
+    }
+    if (srcs == nullptr || src_offsets == nullptr || host_dsts == nullptr ||
+        nbytes == nullptr) {
+      return false;
+    }
+    CudaGraphsEvalReadLock graphs_eval_lock;
+    const auto gpu_stream = mlx::core::default_stream(mlx::core::Device::gpu);
+    if (sync_compute_stream) {
+      mlx::core::cu::get_command_encoder(gpu_stream).synchronize();
+    }
+
+    std::vector<ResolvedKvCopy> ops;
+    ops.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      const size_t len = nbytes[i];
+      void* src_ptr = nullptr;
+      int src_device = -1;
+      if (!resolve_kv_array_slice(
+              reinterpret_cast<const array*>(srcs[i]), src_offsets[i], len,
+              src_ptr, &src_device)) {
+        return false;
+      }
+      if (len > 0 && host_dsts[i] == nullptr) {
+        return false;
+      }
+      ops.push_back(ResolvedKvCopy{host_dsts[i], src_ptr, len, src_device});
+    }
+    return execute_batched_kv_d2h(gpu_stream.device.index, ops, label);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[MLX] %s: %s\n", label, e.what());
+    return false;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool cuda_kv_copy_h2d_batch_impl(mlx_array* const* dsts,
+                                 const size_t* dst_offsets,
+                                 const void* const* host_srcs,
+                                 const size_t* nbytes,
+                                 size_t count,
+                                 bool sync_compute_stream,
+                                 const char* label) {
+  try {
+    if (!mlx::core::cu::is_available()) {
+      return false;
+    }
+    if (count == 0) {
+      return true;
+    }
+    if (dsts == nullptr || dst_offsets == nullptr || host_srcs == nullptr ||
+        nbytes == nullptr) {
+      return false;
+    }
+    CudaGraphsEvalReadLock graphs_eval_lock;
+    const auto gpu_stream = mlx::core::default_stream(mlx::core::Device::gpu);
+    if (sync_compute_stream) {
+      mlx::core::cu::get_command_encoder(gpu_stream).synchronize();
+    }
+
+    std::vector<ResolvedKvCopy> ops;
+    ops.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      const size_t len = nbytes[i];
+      void* dst_ptr = nullptr;
+      int dst_device = -1;
+      if (!resolve_kv_array_slice(
+              reinterpret_cast<const array*>(dsts[i]), dst_offsets[i], len,
+              dst_ptr, &dst_device)) {
+        return false;
+      }
+      if (len > 0 && host_srcs[i] == nullptr) {
+        return false;
+      }
+      ops.push_back(ResolvedKvCopy{dst_ptr, host_srcs[i], len, dst_device});
+    }
+    return execute_batched_kv_h2d(gpu_stream.device.index, ops, label);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[MLX] %s: %s\n", label, e.what());
+    return false;
+  } catch (...) {
+    return false;
+  }
+}
+#endif
+
 }  // namespace
 
 struct mlx_cuda_vmm_plane {
@@ -2589,45 +2792,37 @@ bool mlx_cuda_kv_copy_d2h_batch(const mlx_array* const* srcs,
                                 const size_t* nbytes,
                                 size_t count) {
 #ifdef MLX_NODE_CUDA_ENABLED
-  try {
-    if (!mlx::core::cu::is_available()) {
-      return false;
-    }
-    if (count == 0) {
-      return true;
-    }
-    if (srcs == nullptr || src_offsets == nullptr || host_dsts == nullptr ||
-        nbytes == nullptr) {
-      return false;
-    }
-    CudaGraphsEvalReadLock graphs_eval_lock;
-    const auto gpu_stream = mlx::core::default_stream(mlx::core::Device::gpu);
-    mlx::core::cu::get_command_encoder(gpu_stream).synchronize();
+  return cuda_kv_copy_d2h_batch_impl(
+      srcs, src_offsets, host_dsts, nbytes, count,
+      /*sync_compute_stream=*/true, "mlx_cuda_kv_copy_d2h_batch");
+#else
+  (void)srcs;
+  (void)src_offsets;
+  (void)host_dsts;
+  (void)nbytes;
+  (void)count;
+  return false;
+#endif
+}
 
-    std::vector<ResolvedKvCopy> ops;
-    ops.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-      const size_t len = nbytes[i];
-      void* src_ptr = nullptr;
-      int src_device = -1;
-      if (!resolve_kv_array_slice(
-              reinterpret_cast<const array*>(srcs[i]), src_offsets[i], len,
-              src_ptr, &src_device)) {
-        return false;
-      }
-      if (len > 0 && host_dsts[i] == nullptr) {
-        return false;
-      }
-      ops.push_back(ResolvedKvCopy{host_dsts[i], src_ptr, len, src_device});
-    }
-    return execute_batched_kv_d2h(
-        gpu_stream.device.index, ops, "mlx_cuda_kv_copy_d2h_batch");
-  } catch (const std::exception& e) {
-    std::fprintf(stderr, "[MLX] mlx_cuda_kv_copy_d2h_batch: %s\n", e.what());
-    return false;
-  } catch (...) {
-    return false;
-  }
+// Batched D2H copy on `cuda_alloc_stream()` WITHOUT synchronizing MLX's
+// default GPU compute stream.
+//
+// Safety contract: Caller MUST have already synchronized all GPU streams that
+// read/write the source plane slices before invoking this function, and source
+// slices must be disjoint from any work concurrently executing on `gpu_stream`.
+// `execute_batched_kv_d2h` still synchronizes `cuda_alloc_stream()` before
+// returning so host buffers are 100% populated on return.
+bool mlx_cuda_kv_copy_d2h_batch_no_compute_sync(const mlx_array* const* srcs,
+                                                const size_t* src_offsets,
+                                                void* const* host_dsts,
+                                                const size_t* nbytes,
+                                                size_t count) {
+#ifdef MLX_NODE_CUDA_ENABLED
+  return cuda_kv_copy_d2h_batch_impl(
+      srcs, src_offsets, host_dsts, nbytes, count,
+      /*sync_compute_stream=*/false,
+      "mlx_cuda_kv_copy_d2h_batch_no_compute_sync");
 #else
   (void)srcs;
   (void)src_offsets;
@@ -2644,45 +2839,38 @@ bool mlx_cuda_kv_copy_h2d_batch(mlx_array* const* dsts,
                                 const size_t* nbytes,
                                 size_t count) {
 #ifdef MLX_NODE_CUDA_ENABLED
-  try {
-    if (!mlx::core::cu::is_available()) {
-      return false;
-    }
-    if (count == 0) {
-      return true;
-    }
-    if (dsts == nullptr || dst_offsets == nullptr || host_srcs == nullptr ||
-        nbytes == nullptr) {
-      return false;
-    }
-    CudaGraphsEvalReadLock graphs_eval_lock;
-    const auto gpu_stream = mlx::core::default_stream(mlx::core::Device::gpu);
-    mlx::core::cu::get_command_encoder(gpu_stream).synchronize();
+  return cuda_kv_copy_h2d_batch_impl(
+      dsts, dst_offsets, host_srcs, nbytes, count,
+      /*sync_compute_stream=*/true, "mlx_cuda_kv_copy_h2d_batch");
+#else
+  (void)dsts;
+  (void)dst_offsets;
+  (void)host_srcs;
+  (void)nbytes;
+  (void)count;
+  return false;
+#endif
+}
 
-    std::vector<ResolvedKvCopy> ops;
-    ops.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-      const size_t len = nbytes[i];
-      void* dst_ptr = nullptr;
-      int dst_device = -1;
-      if (!resolve_kv_array_slice(
-              reinterpret_cast<const array*>(dsts[i]), dst_offsets[i], len,
-              dst_ptr, &dst_device)) {
-        return false;
-      }
-      if (len > 0 && host_srcs[i] == nullptr) {
-        return false;
-      }
-      ops.push_back(ResolvedKvCopy{dst_ptr, host_srcs[i], len, dst_device});
-    }
-    return execute_batched_kv_h2d(
-        gpu_stream.device.index, ops, "mlx_cuda_kv_copy_h2d_batch");
-  } catch (const std::exception& e) {
-    std::fprintf(stderr, "[MLX] mlx_cuda_kv_copy_h2d_batch: %s\n", e.what());
-    return false;
-  } catch (...) {
-    return false;
-  }
+// Batched H2D copy on `cuda_alloc_stream()` WITHOUT synchronizing MLX's
+// default GPU compute stream.
+//
+// Safety contract: Caller MUST have already synchronized all GPU streams that
+// read/write the destination plane slices before invoking this function, and
+// destination slices must be disjoint from any work concurrently executing on
+// `gpu_stream`. `execute_batched_kv_h2d` still synchronizes
+// `cuda_alloc_stream()` before returning so device memory is 100% written
+// before CPU returns and encodes subsequent kernels on `gpu_stream`.
+bool mlx_cuda_kv_copy_h2d_batch_no_compute_sync(mlx_array* const* dsts,
+                                                const size_t* dst_offsets,
+                                                const void* const* host_srcs,
+                                                const size_t* nbytes,
+                                                size_t count) {
+#ifdef MLX_NODE_CUDA_ENABLED
+  return cuda_kv_copy_h2d_batch_impl(
+      dsts, dst_offsets, host_srcs, nbytes, count,
+      /*sync_compute_stream=*/false,
+      "mlx_cuda_kv_copy_h2d_batch_no_compute_sync");
 #else
   (void)dsts;
   (void)dst_offsets;

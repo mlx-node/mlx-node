@@ -15,7 +15,9 @@
 //!   `LayerKVPool` and allocates [`SsdKvPlanes`].
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(not(target_os = "windows"))]
+use std::fs::OpenOptions;
 use std::io;
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
@@ -26,6 +28,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use mlx_paged_attn::SsdKvPlanes;
+pub use mlx_paged_attn::ssd_kv_planes::SsdKvFormat;
 use napi::{Error, Result};
 use uuid::Uuid;
 
@@ -61,17 +64,100 @@ const SSD_KV_INDEX_DIM: usize = mlx_paged_attn::ssd_kv_planes::SSD_KV_INDEX_DIM;
 pub const SSD_KV_INDEX_DIM: usize = mlx_paged_attn::ssd_kv_planes::SSD_KV_INDEX_DIM;
 const SOURCE_PAGE_TOKENS: u32 = (SSD_KV_PAGE_TOKENS * SSD_KV_INDEX_ROWS_PER_PAGE) as u32;
 const MAX_COALESCE_BLOCKS: usize = 64;
+
 /// Maximum dirty 4-token blocks packed into a single write-behind sub-batch
-/// (`1024 * 4,160 = 4,259,840 B` ≈ `4.06 MiB`, strictly `<= 16 MiB`).
-const MAX_WRITE_BATCH_BLOCKS: usize = 1024;
+/// (~4 MiB, clamped to `256..=2048` blocks, strictly `<= 16 MiB` for every format).
+#[inline]
+const fn max_write_batch_blocks(format: SsdKvFormat) -> usize {
+    let n = (4 * 1024 * 1024) / format.record_bytes();
+    if n < 256 {
+        256
+    } else if n > 2048 {
+        2048
+    } else {
+        n
+    }
+}
 
 const _: () = {
-    assert!(MAX_WRITE_BATCH_BLOCKS > 0);
+    assert!(max_write_batch_blocks(SsdKvFormat::Int8) > 0);
     assert!(
-        (MAX_WRITE_BATCH_BLOCKS as u64) * (SSD_KV_RECORD_BYTES as u64)
+        (max_write_batch_blocks(SsdKvFormat::Int8) as u64)
+            * (SsdKvFormat::Int8.record_bytes() as u64)
+            <= SSD_KV_WRITE_STAGING_BUDGET_BYTES
+    );
+    assert!(
+        (max_write_batch_blocks(SsdKvFormat::Nvfp4) as u64)
+            * (SsdKvFormat::Nvfp4.record_bytes() as u64)
+            <= SSD_KV_WRITE_STAGING_BUDGET_BYTES
+    );
+    assert!(
+        (max_write_batch_blocks(SsdKvFormat::Bf16) as u64)
+            * (SsdKvFormat::Bf16.record_bytes() as u64)
             <= SSD_KV_WRITE_STAGING_BUDGET_BYTES
     );
 };
+
+/// Chunk size (in 4-token blocks) for direct layer-prefill flush/warm transfers
+/// (`flush_layer_prefill_group` and `exit_layer_prefill_and_warm`, which bypass
+/// `WriteBehind`'s 16 MiB staging ring). Uses 32 MiB chunks on non-macOS (CUDA)
+/// so each layer group needs ~8x fewer D2H/H2D stream synchronizations.
+#[inline]
+const fn prefill_transfer_chunk_blocks(format: SsdKvFormat) -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        max_write_batch_blocks(format)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let n = (32 * 1024 * 1024) / format.record_bytes();
+        if n < 256 { 256 } else { n }
+    }
+}
+
+/// Upload an `i32` host slice into an [`MxArray`], routing payloads `>= 16 KiB`
+/// on CUDA through the persistent pinned staging ring (`sync_after_copy = true`)
+/// so MLX's 16 KiB `move_to_device_memory` `encoder.synchronize()` cliff never
+/// stalls the compute stream.
+#[inline]
+pub(super) fn from_i32_cuda_pooled(
+    data: &[i32],
+    shape: &[i64],
+    ctx: &'static str,
+) -> Result<MxArray> {
+    let nbytes = std::mem::size_of_val(data);
+    if crate::accelerator::active_backend() == crate::accelerator::ActiveBackend::CudaGpu
+        && nbytes >= 16_384
+    {
+        // SAFETY: `data` and `shape` are valid for the duration of this
+        // synchronized call; null return falls back cleanly to `from_int32`.
+        let handle = unsafe {
+            mlx_sys::mlx_array_from_host_bytes_cuda_pooled(
+                data.as_ptr().cast(),
+                nbytes,
+                shape.as_ptr(),
+                shape.len(),
+                DType::Int32 as i32,
+                true,
+            )
+        };
+        if !handle.is_null() {
+            return MxArray::from_handle(handle, ctx);
+        }
+    }
+    MxArray::from_int32(data, shape)
+}
+
+/// Upload a `u32` host slice into an [`MxArray`], routing payloads `>= 16 KiB`
+/// on CUDA through the persistent pinned staging ring (`sync_after_copy = true`)
+/// so MLX's 16 KiB `move_to_device_memory` `encoder.synchronize()` cliff never
+/// stalls the compute stream.
+#[cfg(target_os = "macos")]
+#[inline]
+fn from_u32_cuda_pooled(data: &[u32], shape: &[i64], ctx: &'static str) -> Result<MxArray> {
+    let _ = ctx;
+    MxArray::from_uint32(data, shape)
+}
 
 /// Telemetry counters for [`SsdKvPool`].
 #[derive(Debug, Clone, Default)]
@@ -169,8 +255,8 @@ pub(super) fn swap_temp_dir() -> PathBuf {
 }
 
 pub(super) fn query_swap_available_bytes(
-    #[cfg(unix)] file: &File,
-    #[cfg(not(unix))] _file: &File,
+    #[cfg(any(unix, windows))] file: &File,
+    #[cfg(all(not(unix), not(windows)))] _file: &File,
 ) -> Option<u64> {
     #[cfg(any(test, feature = "test-hooks"))]
     if let Some(avail) = SWAP_FREE_SPACE_OVERRIDE.with(std::cell::Cell::get) {
@@ -195,7 +281,79 @@ pub(super) fn query_swap_available_bytes(
         None
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::ffi::{OsStr, OsString};
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use std::os::windows::io::AsRawHandle;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lpDirectoryName: *const u16,
+                lpFreeBytesAvailableToCaller: *mut u64,
+                lpTotalNumberOfBytes: *mut u64,
+                lpTotalNumberOfFreeBytes: *mut u64,
+            ) -> i32;
+            fn GetFinalPathNameByHandleW(
+                hFile: *mut std::ffi::c_void,
+                lpszFilePath: *mut u16,
+                cchFilePath: u32,
+                dwFlags: u32,
+            ) -> u32;
+        }
+
+        // Resolve the volume/parent directory directly from the open handle so
+        // this works for any `&File`, falling back to `swap_temp_dir()`.
+        let dir_path = (|| -> Option<PathBuf> {
+            let handle = file.as_raw_handle();
+            let mut buf = vec![0u16; 1024];
+            // SAFETY: `handle` is a live Win32 file handle and `buf` is writable for `buf.len()`.
+            let len =
+                unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+            let final_len = if len == 0 {
+                return None;
+            } else if (len as usize) >= buf.len() {
+                buf.resize((len as usize) + 1, 0);
+                // SAFETY: `buf` has been resized to hold `len + 1` UTF-16 code units.
+                let len2 = unsafe {
+                    GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0)
+                };
+                if len2 == 0 || (len2 as usize) >= buf.len() {
+                    return None;
+                }
+                len2 as usize
+            } else {
+                len as usize
+            };
+            let path = PathBuf::from(OsString::from_wide(&buf[..final_len]));
+            path.parent().map(PathBuf::from)
+        })()
+        .unwrap_or_else(swap_temp_dir);
+
+        let wide: Vec<u16> = OsStr::new(&dir_path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_bytes_avail: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let mut total_free_bytes: u64 = 0;
+        // SAFETY: `wide` is null-terminated UTF-16 and all out-pointers are valid `u64`s.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_bytes_avail,
+                &mut total_bytes,
+                &mut total_free_bytes,
+            )
+        };
+        if ok != 0 {
+            return Some(free_bytes_avail);
+        }
+        None
+    }
+
+    #[cfg(all(not(unix), not(windows)))]
     {
         None
     }
@@ -316,15 +474,70 @@ fn pwrite_all_aligned(file: &File, offset: u64, src: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+static NEXT_SWAP_FILE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(windows)]
+fn windows_read_exact_at(file: &File, offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut cur_off = offset;
+    while !buf.is_empty() {
+        match file.seek_read(buf, cur_off) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("SwapFile short seek_read at offset {cur_off}"),
+                ));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+                cur_off = cur_off.saturating_add(n as u64);
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_write_all_at(file: &File, offset: u64, mut buf: &[u8]) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut cur_off = offset;
+    while !buf.is_empty() {
+        match file.seek_write(buf, cur_off) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "SwapFile seek_write returned 0 bytes",
+                ));
+            }
+            Ok(n) => {
+                buf = &buf[n..];
+                cur_off = cur_off.saturating_add(n as u64);
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 struct SwapFile {
     #[cfg(unix)]
     file: File,
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    id: u64,
+    #[cfg(windows)]
+    file: Option<File>,
+    #[cfg(all(not(unix), not(windows)))]
     file: Mutex<File>,
     #[cfg(not(unix))]
+    #[cfg_attr(all(windows, not(any(test, feature = "test-hooks"))), allow(dead_code))]
     path: PathBuf,
     #[cfg(target_os = "macos")]
     page_locks: Box<[RwLock<()>; SWAP_PAGE_LOCK_STRIPES]>,
+    format: SsdKvFormat,
     max_logical_blocks: u32,
     num_idx_pages: u32,
     index_area_base: u64,
@@ -332,15 +545,22 @@ struct SwapFile {
 }
 
 impl SwapFile {
-    fn create(num_layers: usize, max_logical_blocks: u32, num_idx_pages: u32) -> Result<Self> {
+    fn create(
+        num_layers: usize,
+        max_logical_blocks: u32,
+        num_idx_pages: u32,
+        format: SsdKvFormat,
+    ) -> Result<Self> {
         if num_layers == 0 || max_logical_blocks == 0 || num_idx_pages == 0 {
             return Err(Error::from_reason(format!(
                 "SwapFile::create: invalid geometry (layers={num_layers}, max_blocks={max_logical_blocks}, idx_pages={num_idx_pages})"
             )));
         }
+        let rec_bytes = format.record_bytes() as u64;
+        let idx_page_bytes = format.index_page_bytes() as u64;
         let kv_area_bytes = (num_layers as u64)
             .checked_mul(u64::from(max_logical_blocks))
-            .and_then(|blocks| blocks.checked_mul(SSD_KV_RECORD_BYTES as u64))
+            .and_then(|blocks| blocks.checked_mul(rec_bytes))
             .ok_or_else(|| {
                 Error::from_reason("SwapFile::create: KV area byte size overflows u64")
             })?;
@@ -353,7 +573,7 @@ impl SwapFile {
             })?;
         let idx_area_bytes = (num_layers as u64)
             .checked_mul(u64::from(num_idx_pages))
-            .and_then(|pages| pages.checked_mul(SSD_KV_INDEX_PAGE_BYTES as u64))
+            .and_then(|pages| pages.checked_mul(idx_page_bytes))
             .ok_or_else(|| {
                 Error::from_reason("SwapFile::create: index staging area byte size overflows u64")
             })?;
@@ -375,21 +595,33 @@ impl SwapFile {
             std::process::id(),
             Uuid::new_v4()
         ));
-        let mut open_opts = OpenOptions::new();
-        open_opts.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // Restrict swap file permissions to the current user so prompt-derived
-            // KV records cannot be opened by other local accounts in shared temp dirs.
-            open_opts.mode(0o600);
-        }
-        let file = open_opts.open(&path).map_err(|e| {
-            Error::from_reason(format!(
-                "SwapFile::create: failed to create swap file {}: {e}",
-                path.display()
-            ))
-        })?;
+        #[cfg(target_os = "windows")]
+        let file =
+            mlx_paged_attn::win_security::create_private_delete_on_close_file(&path, true, true)
+                .map_err(|e| {
+                    Error::from_reason(format!(
+                        "SwapFile::create: failed to create private sparse swap file {}: {e}",
+                        path.display()
+                    ))
+                })?;
+        #[cfg(not(target_os = "windows"))]
+        let file = {
+            let mut open_opts = OpenOptions::new();
+            open_opts.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // Restrict swap file permissions to the current user so prompt-derived
+                // KV records cannot be opened by other local accounts in shared temp dirs.
+                open_opts.mode(0o600);
+            }
+            open_opts.open(&path).map_err(|e| {
+                Error::from_reason(format!(
+                    "SwapFile::create: failed to create swap file {}: {e}",
+                    path.display()
+                ))
+            })?
+        };
 
         #[cfg(unix)]
         {
@@ -438,12 +670,17 @@ impl SwapFile {
         Ok(Self {
             #[cfg(unix)]
             file,
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            id: NEXT_SWAP_FILE_ID.fetch_add(1, Ordering::Relaxed),
+            #[cfg(windows)]
+            file: Some(file),
+            #[cfg(all(not(unix), not(windows)))]
             file: Mutex::new(file),
             #[cfg(not(unix))]
             path,
             #[cfg(target_os = "macos")]
             page_locks,
+            format,
             max_logical_blocks,
             num_idx_pages,
             index_area_base,
@@ -452,16 +689,53 @@ impl SwapFile {
     }
 
     #[inline]
+    fn record_bytes(&self) -> usize {
+        self.format.record_bytes()
+    }
+
+    #[inline]
     fn kv_offset(&self, layer: usize, block: u32) -> u64 {
         ((layer as u64) * u64::from(self.max_logical_blocks) + u64::from(block))
-            * (SSD_KV_RECORD_BYTES as u64)
+            * (self.format.record_bytes() as u64)
     }
 
     #[inline]
     fn index_staging_offset(&self, layer: usize, page_idx: u32) -> u64 {
         self.index_area_base
             + ((layer as u64) * u64::from(self.num_idx_pages) + u64::from(page_idx))
-                * (SSD_KV_INDEX_PAGE_BYTES as u64)
+                * (self.format.index_page_bytes() as u64)
+    }
+
+    #[cfg(windows)]
+    fn open_read_handle(&self) -> io::Result<File> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile,
+        };
+        let primary = self
+            .file
+            .as_ref()
+            .ok_or_else(|| io::Error::other("SwapFile handle already closed"))?;
+        // Re-open an independent read-only handle directly from the live kernel
+        // file object (no filesystem pathname re-resolution, immune to ancestor
+        // renames/TOCTOU). Include `FILE_SHARE_WRITE` because the primary handle
+        // holds `GENERIC_WRITE`.
+        // SAFETY: `primary.as_raw_handle()` is a valid open file handle for the
+        // duration of this call.
+        let raw = unsafe {
+            ReOpenFile(
+                primary.as_raw_handle() as _,
+                FILE_GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                0,
+            )
+        };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a fresh owned Win32 file handle returned by `ReOpenFile`.
+        Ok(unsafe { File::from_raw_handle(raw as _) })
     }
 
     /// Read `len` bytes at `offset` into `scratch` and return the exact slice.
@@ -659,19 +933,25 @@ impl SwapFile {
         self.write_all_at(offset, buf)
     }
 
-    #[cfg(target_os = "macos")]
-    fn write_all_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
-        let mut scratch = AlignedSwapBuf::new();
-        self.write_all_at_with_buf(offset, buf, &mut scratch)
+    #[cfg(windows)]
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| io::Error::other("SwapFile handle already closed"))?;
+        windows_read_exact_at(file, offset, buf)
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(windows)]
     fn write_all_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
-        use std::os::unix::fs::FileExt;
-        self.file.write_all_at(buf, offset)
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| io::Error::other("SwapFile handle already closed"))?;
+        windows_write_all_at(file, offset, buf)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(all(not(unix), not(windows)))]
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         use std::io::{Read, Seek, SeekFrom};
         let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
@@ -679,7 +959,7 @@ impl SwapFile {
         file.read_exact(buf)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(all(not(unix), not(windows)))]
     fn write_all_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
         use std::io::{Seek, SeekFrom, Write};
         let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
@@ -691,7 +971,17 @@ impl SwapFile {
 #[cfg(not(unix))]
 impl Drop for SwapFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        #[cfg(windows)]
+        {
+            // `SwapFile::create` opens with `FILE_FLAG_DELETE_ON_CLOSE`, so
+            // closing the handle deletes the exact kernel file object without
+            // re-resolving `self.path` in the filesystem namespace.
+            let _ = self.file.take();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -938,8 +1228,9 @@ impl WriteBehind {
                 let generation = state.next_gen;
                 state.next_gen = state.next_gen.wrapping_add(1).max(1);
 
+                let rec_bytes = self.shared.swap_file.record_bytes();
                 for (i, &block) in blocks.iter().enumerate() {
-                    let byte_off = i * SSD_KV_RECORD_BYTES;
+                    let byte_off = i * rec_bytes;
                     state
                         .in_flight
                         .insert((layer, block), (generation, Arc::clone(&data), byte_off));
@@ -963,12 +1254,14 @@ impl WriteBehind {
         Ok(())
     }
 
-    fn lookup_in_flight(
-        &self,
-        layer: usize,
-        block: u32,
-        dst: &mut [u8; SSD_KV_RECORD_BYTES],
-    ) -> Result<bool> {
+    fn lookup_in_flight(&self, layer: usize, block: u32, dst: &mut [u8]) -> Result<bool> {
+        let rec_bytes = self.shared.swap_file.record_bytes();
+        if dst.len() != rec_bytes {
+            return Err(Error::from_reason(format!(
+                "SsdKvPool in-flight staging buffer length {} != expected {rec_bytes}",
+                dst.len()
+            )));
+        }
         let hit = {
             let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(err) = &state.io_error {
@@ -984,7 +1277,7 @@ impl WriteBehind {
         let Some((data, off)) = hit else {
             return Ok(false);
         };
-        let end = off.saturating_add(SSD_KV_RECORD_BYTES);
+        let end = off.saturating_add(rec_bytes);
         let Some(src) = data.get(off..end) else {
             return Err(Error::from_reason(format!(
                 "SsdKvPool in-flight staging slice out of bounds ({off}..{end}, len={})",
@@ -1037,6 +1330,15 @@ impl WriteBehind {
             ));
         }
         Ok(())
+    }
+
+    /// Poison the pool with a sticky error (e.g. after a failed CUDA device
+    /// clear) so `check_health` / future resets force pool teardown & recreation.
+    fn mark_unusable(&self, msg: String) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.io_error.get_or_insert(msg);
+        self.shared.cv_space.notify_all();
+        self.shared.cv_work.notify_all();
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1202,9 +1504,10 @@ fn writer_loop(shared: Arc<WriteBehindShared>) {
             }
         };
 
+        let rec_bytes = shared.swap_file.record_bytes();
         let mut write_err: Option<String> = None;
         for run in &batch.runs {
-            let byte_len = (run.count as usize).saturating_mul(SSD_KV_RECORD_BYTES);
+            let byte_len = (run.count as usize).saturating_mul(rec_bytes);
             let end = run.data_offset.saturating_add(byte_len);
             let Some(slice) = batch.data.get(run.data_offset..end) else {
                 write_err = Some(format!(
@@ -1283,8 +1586,15 @@ struct WaveCompletion {
 
 struct ReadJob {
     swap_file: Arc<SwapFile>,
+    #[cfg(target_os = "macos")]
     planes: Arc<SsdKvPlanes>,
     runs: Vec<ReadRun>,
+    /// On non-macOS (CUDA), background `ReadPool` workers perform pure parallel
+    /// SSD reads into these per-run host buffers (zero CUDA calls on worker
+    /// threads!). The main thread then uploads all completed runs for a layer
+    /// in one batched `SsdKvPlanes::write_kv_slots_batch` call.
+    #[cfg(not(target_os = "macos"))]
+    run_buffers: Vec<Mutex<Vec<u8>>>,
     /// Exclusive end index in `runs` for each layer `0..num_layers` (non-decreasing
     /// because `runs` are ordered ascending by `layer`).
     layer_run_ends: Vec<usize>,
@@ -1307,7 +1617,8 @@ struct ReadJob {
 impl ReadJob {
     fn new(
         swap_file: &Arc<SwapFile>,
-        planes: &Arc<SsdKvPlanes>,
+        #[cfg(target_os = "macos")] planes: &Arc<SsdKvPlanes>,
+        #[cfg(not(target_os = "macos"))] _planes: &Arc<SsdKvPlanes>,
         runs: Vec<ReadRun>,
         layer_run_ends: Vec<usize>,
         layer_counts: Vec<usize>,
@@ -1321,10 +1632,15 @@ impl ReadJob {
             layer_remaining,
         });
         let layer_elapsed_us = (0..num_layers).map(|_| AtomicU64::new(0)).collect();
+        #[cfg(not(target_os = "macos"))]
+        let run_buffers = (0..num_runs).map(|_| Mutex::new(Vec::new())).collect();
         Arc::new(Self {
             swap_file: Arc::clone(swap_file),
+            #[cfg(target_os = "macos")]
             planes: Arc::clone(planes),
             runs,
+            #[cfg(not(target_os = "macos"))]
+            run_buffers,
             layer_run_ends,
             completion,
             layer_elapsed_us,
@@ -1353,6 +1669,85 @@ impl ReadJob {
         let mut layer_counts = vec![0usize; num_layers];
         layer_counts[layer] = num_runs;
         Self::new(swap_file, planes, runs, layer_run_ends, layer_counts)
+    }
+
+    /// Upload all completed host-buffered SSD runs for `layer` into `planes`
+    /// together with sorted, non-overlapping `bt_runs` and `res_runs` delta
+    /// patches in ONE batched `write_kv_slots_and_patch_meta(..., false)` call
+    /// on the main thread (without stalling MLX's default GPU compute stream).
+    ///
+    /// # Safety
+    ///
+    /// Caller must have already observed `layer_remaining[layer] == 0` with
+    /// `Ordering::Acquire` and ensured all prior GPU streams touching `layer`'s
+    /// planes have synchronized and that `layer`'s target slots/meta planes
+    /// are disjoint from any concurrent work on MLX's default GPU compute stream.
+    #[cfg(not(target_os = "macos"))]
+    unsafe fn upload_layer_to_planes_with_meta(
+        &self,
+        planes: &SsdKvPlanes,
+        layer: usize,
+        bt_runs: &[(u32, &[i32])],
+        res_runs: &[(u32, &[u32])],
+    ) -> Result<()> {
+        let run_end = self.layer_run_ends.get(layer).copied().unwrap_or(0);
+        let run_start = if layer == 0 {
+            0
+        } else {
+            self.layer_run_ends.get(layer - 1).copied().unwrap_or(0)
+        };
+        if run_start >= run_end {
+            if bt_runs.is_empty() && res_runs.is_empty() {
+                return Ok(());
+            }
+            // SAFETY: Preconditions forwarded from caller.
+            return unsafe {
+                planes.write_kv_slots_and_patch_meta(layer, &[], &[], bt_runs, res_runs, false)
+            }
+            .map_err(Error::from_reason);
+        }
+        if run_end - run_start == 1 {
+            let run = &self.runs[run_start];
+            let buf = std::mem::take(
+                &mut *self.run_buffers[run_start]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            // SAFETY: Preconditions forwarded from caller.
+            return unsafe {
+                planes.write_kv_slots_and_patch_meta(
+                    layer, &run.slots, &buf, bt_runs, res_runs, false,
+                )
+            }
+            .map_err(Error::from_reason);
+        }
+        let rec_bytes = self.swap_file.record_bytes();
+        let total_slots: usize = self.runs[run_start..run_end]
+            .iter()
+            .map(|r| r.slots.len())
+            .sum();
+        let mut slots = Vec::with_capacity(total_slots);
+        let mut bytes = Vec::with_capacity(total_slots * rec_bytes);
+        for idx in run_start..run_end {
+            slots.extend_from_slice(&self.runs[idx].slots);
+            let buf = std::mem::take(
+                &mut *self.run_buffers[idx]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            bytes.extend_from_slice(&buf);
+        }
+        // SAFETY: Preconditions forwarded from caller.
+        unsafe {
+            planes.write_kv_slots_and_patch_meta(layer, &slots, &bytes, bt_runs, res_runs, false)
+        }
+        .map_err(Error::from_reason)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    unsafe fn upload_layer_to_planes(&self, planes: &SsdKvPlanes, layer: usize) -> Result<()> {
+        // SAFETY: Preconditions forwarded directly to `upload_layer_to_planes_with_meta`.
+        unsafe { self.upload_layer_to_planes_with_meta(planes, layer, &[], &[]) }
     }
 
     fn signal_abort(&self) {
@@ -1439,10 +1834,54 @@ impl Drop for WorkerJobGuard<'_> {
     }
 }
 
+/// Per-thread reader state: 16 KiB-aligned scratch buffer on macOS (`F_NOCACHE`),
+/// or a lazily opened independent read-only `File` handle on Windows for lock-free
+/// parallel NVMe queue depth across `ReadPool` threads.
+struct WorkerReader {
+    #[cfg(target_os = "macos")]
+    scratch: AlignedSwapBuf,
+    #[cfg(windows)]
+    cached_handle: Option<(u64, File)>,
+}
+
+impl WorkerReader {
+    fn new() -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            scratch: AlignedSwapBuf::new(),
+            #[cfg(windows)]
+            cached_handle: None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn clear_handle(&mut self) {
+        self.cached_handle = None;
+    }
+
+    #[cfg(windows)]
+    fn read_exact_at(
+        &mut self,
+        swap_file: &SwapFile,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> io::Result<()> {
+        let id = swap_file.id;
+        let file = match &self.cached_handle {
+            Some((hid, file)) if *hid == id => file,
+            _ => {
+                let file = swap_file.open_read_handle()?;
+                &self.cached_handle.insert((id, file)).1
+            }
+        };
+        windows_read_exact_at(file, offset, dst)
+    }
+}
+
 struct ReadPool {
     shared: Arc<ReadPoolShared>,
     workers: Vec<JoinHandle<()>>,
-    inline_buf: AlignedSwapBuf,
+    inline_reader: WorkerReader,
 }
 
 impl ReadPool {
@@ -1468,7 +1907,7 @@ impl ReadPool {
         let mut pool = Self {
             shared: Arc::clone(&shared),
             workers: Vec::with_capacity(num_workers),
-            inline_buf: AlignedSwapBuf::new(),
+            inline_reader: WorkerReader::new(),
         };
         for idx in 0..num_workers {
             let worker_shared = Arc::clone(&shared);
@@ -1547,7 +1986,7 @@ impl ReadPool {
         // Help finish (or fast-drain on abort) only unclaimed runs at index `< limit`
         // so the main thread never delays encoding `layer` by executing later layers.
         while rem.load(Ordering::Acquire) > 0 {
-            if !execute_one_run_below(job, limit, &mut self.inline_buf) {
+            if !execute_one_run_below(job, limit, &mut self.inline_reader) {
                 break;
             }
         }
@@ -1588,7 +2027,7 @@ impl ReadPool {
         if abort {
             job.signal_abort();
         } else if !job.done.load(Ordering::Acquire) {
-            execute_read_job(&job, &mut self.inline_buf);
+            execute_read_job(&job, &mut self.inline_reader);
             if !job.done.load(Ordering::Acquire) {
                 let mut guard = job.done_mu.lock().unwrap_or_else(|e| e.into_inner());
                 while !job.done.load(Ordering::Acquire) {
@@ -1638,11 +2077,50 @@ impl ReadPool {
             return Ok(());
         }
         if inline_only || runs.len() <= 3 || self.workers.is_empty() {
-            for run in &runs {
-                read_single_run(swap_file, planes, run, &mut self.inline_buf)
-                    .map_err(Error::from_reason)?;
+            #[cfg(target_os = "macos")]
+            {
+                for run in &runs {
+                    read_single_run_macos(swap_file, planes, run, &mut self.inline_reader.scratch)
+                        .map_err(Error::from_reason)?;
+                }
+                return Ok(());
             }
-            return Ok(());
+            #[cfg(not(target_os = "macos"))]
+            {
+                let rec_bytes = swap_file.record_bytes();
+                let total_slots: usize = runs.iter().map(|r| r.slots.len()).sum();
+                let mut all_slots = Vec::with_capacity(total_slots);
+                let mut all_bytes = vec![0u8; total_slots * rec_bytes];
+                let mut byte_cursor = 0usize;
+                for run in &runs {
+                    let run_bytes =
+                        run.slots.len().checked_mul(rec_bytes).ok_or_else(|| {
+                            Error::from_reason("SSD KV read run byte size overflow")
+                        })?;
+                    let offset = swap_file.kv_offset(run.layer, run.start_block);
+                    let dst = &mut all_bytes[byte_cursor..byte_cursor + run_bytes];
+                    #[cfg(windows)]
+                    let read_res = self.inline_reader.read_exact_at(swap_file, offset, dst);
+                    #[cfg(not(windows))]
+                    let read_res = swap_file.read_exact_at(offset, dst);
+                    read_res.map_err(|e| {
+                        Error::from_reason(format!(
+                            "SSD KV pread failed (layer={}, block={}, count={}): {e}",
+                            run.layer,
+                            run.start_block,
+                            run.slots.len()
+                        ))
+                    })?;
+                    all_slots.extend_from_slice(&run.slots);
+                    byte_cursor += run_bytes;
+                }
+                // SAFETY: Caller synchronized GPU work for `layer`, slots are
+                // strictly disjoint, and this executes on the main thread.
+                return unsafe {
+                    planes.write_kv_slots_batch_no_compute_sync(layer, &all_slots, &all_bytes)
+                }
+                .map_err(Error::from_reason);
+            }
         }
 
         let num_runs = runs.len();
@@ -1661,8 +2139,26 @@ impl ReadPool {
         }
 
         // Participate inline so the caller makes progress even if workers wake slowly.
-        execute_read_job(&job, &mut self.inline_buf);
-        self.finish_wave(job, false)
+        execute_read_job(&job, &mut self.inline_reader);
+        #[cfg(target_os = "macos")]
+        {
+            self.finish_wave(job, false)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let wait_res = self.wait_for_wave_layer(&job, layer);
+            let upload_res = match wait_res {
+                Ok(_) => {
+                    // SAFETY: `wait_for_wave_layer` observed `layer_remaining[layer] == 0`,
+                    // caller synchronized GPU work for `layer`, and we upload on the main thread.
+                    unsafe { job.upload_layer_to_planes(planes, layer) }
+                }
+                Err(err) => Err(err),
+            };
+            let finish_res = self.finish_wave(job, upload_res.is_err());
+            upload_res?;
+            finish_res
+        }
     }
 
     /// Abort any active `ReadJob`, clear it from worker dispatch, and wait
@@ -1705,6 +2201,8 @@ impl ReadPool {
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
+        #[cfg(windows)]
+        self.inline_reader.clear_handle();
     }
 }
 
@@ -1716,7 +2214,7 @@ impl Drop for ReadPool {
 
 fn reader_worker_loop(shared: Arc<ReadPoolShared>) {
     let mut last_job_id = 0u64;
-    let mut scratch = AlignedSwapBuf::new();
+    let mut reader = WorkerReader::new();
     loop {
         let job = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1748,7 +2246,7 @@ fn reader_worker_loop(shared: Arc<ReadPoolShared>) {
             job: Some(job),
         };
         if let Some(job_ref) = guard.job.as_deref() {
-            execute_read_job(job_ref, &mut scratch);
+            execute_read_job(job_ref, &mut reader);
         }
     }
 }
@@ -1756,7 +2254,7 @@ fn reader_worker_loop(shared: Arc<ReadPoolShared>) {
 /// Atomically claim and execute at most one run at index `< limit` (so a main
 /// thread waiting on `layer` only helps on `0..=layer` and never delays
 /// returning to encode `layer` by executing runs belonging to later layers).
-fn execute_one_run_below(job: &ReadJob, limit: usize, scratch: &mut AlignedSwapBuf) -> bool {
+fn execute_one_run_below(job: &ReadJob, limit: usize, reader: &mut WorkerReader) -> bool {
     let mut cur = job.next_run.load(Ordering::Acquire);
     let idx = loop {
         if cur >= limit {
@@ -1776,14 +2274,14 @@ fn execute_one_run_below(job: &ReadJob, limit: usize, scratch: &mut AlignedSwapB
         layer: run.layer,
     };
     if !job.completion.aborted.load(Ordering::Acquire)
-        && let Err(err) = read_single_run(&job.swap_file, &job.planes, run, scratch)
+        && let Err(err) = read_single_run(job, idx, reader)
     {
         job.record_error(err);
     }
     true
 }
 
-fn execute_read_job(job: &ReadJob, scratch: &mut AlignedSwapBuf) {
+fn execute_read_job(job: &ReadJob, reader: &mut WorkerReader) {
     let total = job.runs.len();
     loop {
         if job.next_run.load(Ordering::Acquire) >= total {
@@ -1801,23 +2299,25 @@ fn execute_read_job(job: &ReadJob, scratch: &mut AlignedSwapBuf) {
         if job.completion.aborted.load(Ordering::Acquire) {
             continue;
         }
-        if let Err(err) = read_single_run(&job.swap_file, &job.planes, run, scratch) {
+        if let Err(err) = read_single_run(job, idx, reader) {
             job.record_error(err);
         }
     }
 }
 
-fn read_single_run(
+#[cfg(target_os = "macos")]
+fn read_single_run_macos(
     swap_file: &SwapFile,
     planes: &SsdKvPlanes,
     run: &ReadRun,
     scratch: &mut AlignedSwapBuf,
 ) -> std::result::Result<(), String> {
     let layer = run.layer;
+    let rec_bytes = swap_file.record_bytes();
     let total_bytes = run
         .slots
         .len()
-        .checked_mul(SSD_KV_RECORD_BYTES)
+        .checked_mul(rec_bytes)
         .ok_or_else(|| "SSD KV read run byte size overflow".to_string())?;
     let offset = swap_file.kv_offset(layer, run.start_block);
     let buf = swap_file
@@ -1829,20 +2329,61 @@ fn read_single_run(
                 run.slots.len()
             )
         })?;
-    for (i, &slot) in run.slots.iter().enumerate() {
-        let start = i * SSD_KV_RECORD_BYTES;
-        let rec: &[u8; SSD_KV_RECORD_BYTES] = buf[start..start + SSD_KV_RECORD_BYTES]
-            .try_into()
-            .map_err(|_| "SSD KV read record length mismatch".to_string())?;
-        // SAFETY: Callers synchronized or quiesced GPU work for `layer` before
-        // dispatching `ReadPool`, `allocate_slots_for_layer` assigned strictly
-        // disjoint physical slots across all runs in this `ReadJob`, and no
-        // other thread accesses `(layer, slot)` until this run finishes.
-        unsafe {
-            planes.write_kv_slot(layer, slot, rec)?;
-        }
+    // SAFETY: Callers synchronized or quiesced GPU work for `layer` before
+    // dispatching `ReadPool`, `allocate_slots_for_layer` assigned strictly
+    // disjoint physical slots across all runs in this `ReadJob`, and no
+    // other thread accesses `(layer, slot)` until this run finishes.
+    unsafe {
+        planes.write_kv_slots_batch(layer, &run.slots, buf)?;
     }
     Ok(())
+}
+
+fn read_single_run(
+    job: &ReadJob,
+    run_idx: usize,
+    reader: &mut WorkerReader,
+) -> std::result::Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        read_single_run_macos(
+            &job.swap_file,
+            &job.planes,
+            &job.runs[run_idx],
+            &mut reader.scratch,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let run = &job.runs[run_idx];
+        let layer = run.layer;
+        let rec_bytes = job.swap_file.record_bytes();
+        let total_bytes = run
+            .slots
+            .len()
+            .checked_mul(rec_bytes)
+            .ok_or_else(|| "SSD KV read run byte size overflow".to_string())?;
+        let offset = job.swap_file.kv_offset(layer, run.start_block);
+        let mut buf = vec![0u8; total_bytes];
+        #[cfg(windows)]
+        let read_res = reader.read_exact_at(&job.swap_file, offset, &mut buf);
+        #[cfg(not(windows))]
+        let read_res = {
+            let _ = reader;
+            job.swap_file.read_exact_at(offset, &mut buf)
+        };
+        read_res.map_err(|e| {
+            format!(
+                "SSD KV pread failed (layer={layer}, block={}, count={}): {e}",
+                run.start_block,
+                run.slots.len()
+            )
+        })?;
+        *job.run_buffers[run_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = buf;
+        Ok(())
+    }
 }
 
 // ============================================================================
@@ -1857,6 +2398,7 @@ fn read_single_run(
 /// in unified memory.
 pub struct SsdKvStaging {
     swap_file: Arc<SwapFile>,
+    format: SsdKvFormat,
     num_layers: usize,
     max_tokens: u32,
     max_logical_blocks: u32,
@@ -1866,23 +2408,27 @@ pub struct SsdKvStaging {
 }
 
 impl SsdKvStaging {
-    /// Streams live K/V/scales and index pages from `source_pool` into a freshly
-    /// created unlinked swap file BEFORE the caller drops `LayerKVPool`,
+    /// On-GPU / on-SSD KV storage format of this staged snapshot.
+    pub fn format(&self) -> SsdKvFormat {
+        self.format
+    }
+
+    /// Streams live K/V/scales and index pages from `source_pool` in `format`
+    /// into a freshly created swap file BEFORE the caller drops `LayerKVPool`,
     /// polling `check_cancelled` before swap-file creation, at the start of
-    /// every layer, and every 16 pages within a layer so cancelled migrations
-    /// abort promptly without disturbing live paged state.
-    /// Allocates ZERO GPU memory and only O(1) (~35 KiB) host RAM.
+    /// every layer, and between page batches (<= 1 MiB host staging per batch).
     ///
     /// # Safety
     ///
     /// All prior GPU writes to every page in `page_ids` within `source_pool`
     /// MUST have completed on every GPU stream, and no concurrent GPU work or
     /// host thread may mutate those pages while staging runs.
-    pub unsafe fn extract_from_paged_cancellable<F: Fn() -> Result<()>>(
+    pub unsafe fn extract_from_paged_cancellable_with_format<F: Fn() -> Result<()>>(
         source_pool: &mlx_paged_attn::LayerKVPool,
         page_ids: &[u32],
         seq_tokens: usize,
         max_tokens: u32,
+        format: SsdKvFormat,
         check_cancelled: F,
     ) -> Result<Self> {
         validate_max_tokens(max_tokens, "SsdKvStaging::extract_from_paged")?;
@@ -1923,62 +2469,80 @@ impl SsdKvStaging {
             num_layers,
             max_logical_blocks,
             num_idx_pages,
+            format,
         )?);
 
-        // Single O(1) (~35 KiB) host staging buffer reused across all layers & pages.
-        let mut kv_vec = vec![[0u8; SSD_KV_RECORD_BYTES]; SSD_KV_INDEX_ROWS_PER_PAGE];
-        let kv_batch: &mut [[u8; SSD_KV_RECORD_BYTES]; SSD_KV_INDEX_ROWS_PER_PAGE] = kv_vec
-            .as_mut_slice()
-            .try_into()
-            .map_err(|_| Error::from_reason("SsdKvStaging: internal kv staging buffer mismatch"))?;
-        let mut idx_buf = [0u8; SSD_KV_INDEX_PAGE_BYTES];
+        let rec_bytes = format.record_bytes();
+        let idx_bytes = format.index_page_bytes();
+        // Keep host staging <= 1 MiB across all formats (16 pages for Int8 to
+        // preserve the 16-page cancel cadence, up to 32 pages for Nvfp4, 15 for Bf16).
+        let max_batch_pages = match format {
+            SsdKvFormat::Int8 => 16,
+            SsdKvFormat::Nvfp4 => 32,
+            SsdKvFormat::Bf16 => 15,
+        };
+        let batch_cap = max_batch_pages.min(needed_32tok_pages.max(1));
+        let mut kv_buf = vec![0u8; batch_cap * SSD_KV_INDEX_ROWS_PER_PAGE * rec_bytes];
+        let mut idx_buf = vec![0u8; batch_cap * idx_bytes];
+        let mut swap_scratch = AlignedSwapBuf::new();
 
         for layer in 0..num_layers {
             check_cancelled()?;
-            for (logical_page_idx, &phys_block_id) in
-                page_ids.iter().take(needed_32tok_pages).enumerate()
-            {
-                if logical_page_idx > 0 && logical_page_idx.is_multiple_of(16) {
+            let mut batch_start = 0usize;
+            while batch_start < needed_32tok_pages {
+                if batch_start > 0 {
                     check_cancelled()?;
                 }
+                let batch_pages = (needed_32tok_pages - batch_start).min(max_batch_pages);
+                let batch_page_ids = &page_ids[batch_start..batch_start + batch_pages];
+                let kv_len = batch_pages * SSD_KV_INDEX_ROWS_PER_PAGE * rec_bytes;
+                let idx_len = batch_pages * idx_bytes;
+
                 // SAFETY: Caller guarantees all prior GPU writes to `page_ids`
                 // in `source_pool` have completed on every GPU stream and no
                 // concurrent GPU or host thread mutates those pages during staging.
                 unsafe {
-                    source_pool.read_page_layer_split_4tok(
+                    source_pool.read_pages_layer_split_4tok_batch(
                         layer,
-                        phys_block_id,
-                        kv_batch,
-                        &mut idx_buf,
+                        batch_page_ids,
+                        format,
+                        &mut kv_buf[..kv_len],
+                        &mut idx_buf[..idx_len],
                     )
                 }
                 .map_err(Error::from_reason)?;
 
-                let base_block = (logical_page_idx * SSD_KV_INDEX_ROWS_PER_PAGE) as u32;
-                let sub_count = (num_blocks.saturating_sub(base_block as usize))
-                    .min(SSD_KV_INDEX_ROWS_PER_PAGE);
-                if sub_count > 0 {
+                let base_block = (batch_start * SSD_KV_INDEX_ROWS_PER_PAGE) as u32;
+                let batch_blocks = (num_blocks.saturating_sub(base_block as usize))
+                    .min(batch_pages * SSD_KV_INDEX_ROWS_PER_PAGE);
+                if batch_blocks > 0 {
                     let kv_off = swap_file.kv_offset(layer, base_block);
+                    let kv_write_len = batch_blocks * rec_bytes;
                     swap_file
-                        .write_all_at(kv_off, kv_batch[..sub_count].as_flattened())
+                        .write_all_at_with_buf(kv_off, &kv_buf[..kv_write_len], &mut swap_scratch)
                         .map_err(|e| {
                             Error::from_reason(format!(
-                                "SsdKvStaging::extract_from_paged: failed writing KV blocks (layer={layer}, page={logical_page_idx}): {e}"
+                                "SsdKvStaging::extract_from_paged: failed writing KV blocks (layer={layer}, page={batch_start}): {e}"
                             ))
                         })?;
                 }
 
-                let idx_off = swap_file.index_staging_offset(layer, logical_page_idx as u32);
-                swap_file.write_all_at(idx_off, &idx_buf).map_err(|e| {
-                    Error::from_reason(format!(
-                        "SsdKvStaging::extract_from_paged: failed writing index page (layer={layer}, page={logical_page_idx}): {e}"
-                    ))
-                })?;
+                let idx_off = swap_file.index_staging_offset(layer, batch_start as u32);
+                swap_file
+                    .write_all_at_with_buf(idx_off, &idx_buf[..idx_len], &mut swap_scratch)
+                    .map_err(|e| {
+                        Error::from_reason(format!(
+                            "SsdKvStaging::extract_from_paged: failed writing index pages (layer={layer}, page={batch_start}): {e}"
+                        ))
+                    })?;
+
+                batch_start += batch_pages;
             }
         }
 
         Ok(Self {
             swap_file,
+            format,
             num_layers,
             max_tokens,
             max_logical_blocks,
@@ -1988,9 +2552,67 @@ impl SsdKvStaging {
         })
     }
 
-    /// Streams live K/V/scales and index pages from `source_pool` into a freshly
-    /// created unlinked swap file BEFORE the caller drops `LayerKVPool`.
-    /// Allocates ZERO GPU memory and only O(1) (~35 KiB) host RAM.
+    /// Streams live K/V/scales and index pages from `source_pool` (`Int8`
+    /// default) into a freshly created unlinked swap file BEFORE the caller
+    /// drops `LayerKVPool`, polling `check_cancelled` before swap-file
+    /// creation, at the start of every layer, and every 16 pages within a layer.
+    ///
+    /// # Safety
+    ///
+    /// All prior GPU writes to every page in `page_ids` within `source_pool`
+    /// MUST have completed on every GPU stream, and no concurrent GPU work or
+    /// host thread may mutate those pages while staging runs.
+    pub unsafe fn extract_from_paged_cancellable<F: Fn() -> Result<()>>(
+        source_pool: &mlx_paged_attn::LayerKVPool,
+        page_ids: &[u32],
+        seq_tokens: usize,
+        max_tokens: u32,
+        check_cancelled: F,
+    ) -> Result<Self> {
+        // SAFETY: Identical preconditions to `extract_from_paged_cancellable_with_format`.
+        unsafe {
+            Self::extract_from_paged_cancellable_with_format(
+                source_pool,
+                page_ids,
+                seq_tokens,
+                max_tokens,
+                SsdKvFormat::Int8,
+                check_cancelled,
+            )
+        }
+    }
+
+    /// Format-aware non-cancellable variant of
+    /// [`Self::extract_from_paged_cancellable_with_format`].
+    ///
+    /// # Safety
+    ///
+    /// All prior GPU writes to every page in `page_ids` within `source_pool`
+    /// MUST have completed on every GPU stream, and no concurrent GPU work or
+    /// host thread may mutate those pages while staging runs.
+    pub unsafe fn extract_from_paged_with_format(
+        source_pool: &mlx_paged_attn::LayerKVPool,
+        page_ids: &[u32],
+        seq_tokens: usize,
+        max_tokens: u32,
+        format: SsdKvFormat,
+    ) -> Result<Self> {
+        // SAFETY: Identical preconditions to `extract_from_paged_cancellable_with_format`.
+        unsafe {
+            Self::extract_from_paged_cancellable_with_format(
+                source_pool,
+                page_ids,
+                seq_tokens,
+                max_tokens,
+                format,
+                || Ok(()),
+            )
+        }
+    }
+
+    /// Streams live K/V/scales and index pages from `source_pool` (`Int8`
+    /// default) into a freshly created unlinked swap file BEFORE the caller
+    /// drops `LayerKVPool`.
     ///
     /// # Safety
     ///
@@ -2023,9 +2645,12 @@ impl SsdKvStaging {
 /// swap-directory or thread-spawn failure returns `Err` without disturbing live
 /// paged state.
 pub struct SsdKvPreflight {
-    swap_file: Arc<SwapFile>,
-    writer: WriteBehind,
+    // Drop `readers` BEFORE `writer` and `swap_file` so on Windows all worker
+    // read handles are closed before `SwapFile::drop` unlinks the swap file.
     readers: ReadPool,
+    writer: WriteBehind,
+    swap_file: Arc<SwapFile>,
+    format: SsdKvFormat,
     num_layers: usize,
     max_tokens: u32,
     max_logical_blocks: u32,
@@ -2035,9 +2660,18 @@ pub struct SsdKvPreflight {
 }
 
 impl SsdKvPreflight {
-    /// Validate geometry, create an unlinked swap file, and spawn async
+    /// On-GPU / on-SSD KV storage format of this preflighted swap pool.
+    pub fn format(&self) -> SsdKvFormat {
+        self.format
+    }
+
+    /// Validate geometry, create a swap file in `format`, and spawn async
     /// write-behind and parallel read workers with zero GPU memory allocation.
-    pub fn prepare_empty(num_layers: usize, max_tokens: u32) -> Result<Self> {
+    pub fn prepare_empty_with_format(
+        num_layers: usize,
+        max_tokens: u32,
+        format: SsdKvFormat,
+    ) -> Result<Self> {
         if num_layers == 0 {
             return Err(Error::from_reason(
                 "SsdKvPreflight::prepare_empty: num_layers must be > 0".to_string(),
@@ -2050,13 +2684,15 @@ impl SsdKvPreflight {
             num_layers,
             max_logical_blocks,
             num_idx_pages,
+            format,
         )?);
         let writer = WriteBehind::new(Arc::clone(&swap_file))?;
         let readers = ReadPool::new()?;
         Ok(Self {
-            swap_file,
-            writer,
             readers,
+            writer,
+            swap_file,
+            format,
             num_layers,
             max_tokens,
             max_logical_blocks,
@@ -2066,15 +2702,23 @@ impl SsdKvPreflight {
         })
     }
 
+    /// Validate geometry, create an unlinked swap file (`Int8` default), and
+    /// spawn async write-behind and parallel read workers with zero GPU memory
+    /// allocation.
+    pub fn prepare_empty(num_layers: usize, max_tokens: u32) -> Result<Self> {
+        Self::prepare_empty_with_format(num_layers, max_tokens, SsdKvFormat::Int8)
+    }
+
     /// Spawn async write-behind and parallel read workers on an existing
     /// [`SsdKvStaging`] snapshot with zero GPU memory allocation.
     pub fn from_staging(staging: SsdKvStaging) -> Result<Self> {
         let writer = WriteBehind::new(Arc::clone(&staging.swap_file))?;
         let readers = ReadPool::new()?;
         Ok(Self {
-            swap_file: staging.swap_file,
-            writer,
             readers,
+            writer,
+            swap_file: staging.swap_file,
+            format: staging.format,
             num_layers: staging.num_layers,
             max_tokens: staging.max_tokens,
             max_logical_blocks: staging.max_logical_blocks,
@@ -2108,6 +2752,108 @@ impl EvictPolicy {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ResidencyBonusConfig {
+    Disabled,
+    Adaptive { base_scale: f32 },
+}
+
+impl ResidencyBonusConfig {
+    fn parse(raw: Option<&str>) -> Self {
+        let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Adaptive { base_scale: 0.0 };
+        };
+        if s.eq_ignore_ascii_case("auto") {
+            return Self::Adaptive { base_scale: 0.0 };
+        }
+        if s.eq_ignore_ascii_case("off")
+            || s.eq_ignore_ascii_case("false")
+            || s.eq_ignore_ascii_case("none")
+        {
+            return Self::Disabled;
+        }
+        if let Ok(v) = s.parse::<f32>()
+            && v.is_finite()
+        {
+            if v <= 0.0 {
+                return Self::Disabled;
+            }
+            return Self::Adaptive { base_scale: v };
+        }
+        Self::Adaptive { base_scale: 0.0 }
+    }
+
+    fn from_env() -> Self {
+        let raw = std::env::var("MLX_QWEN4_SSD_KV_RESIDENCY_BONUS").ok();
+        Self::parse(raw.as_deref())
+    }
+}
+
+/// Persistent CUDA device `bt` & `res_bits` view + delta patch tracker for a
+/// single QSA layer. Avoids re-uploading the full `[1, total_blocks]` Int32
+/// block table (64 KiB at 64K ctx) on every decode step by coalescing tiny
+/// per-block delta patches into the layer's KV slot H2D batch.
+#[cfg(not(target_os = "macos"))]
+struct MetaDeviceState {
+    bt_view: Option<MxArray>,
+    res_view: Option<MxArray>,
+    dirty_bt_blocks: Vec<u32>,
+    meta_full_sync: bool,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn collect_meta_patch_runs<'a>(
+    logical_to_slot: &'a [i32],
+    resident_bits: &'a [u32],
+    meta: &mut MetaDeviceState,
+) -> (Vec<(u32, &'a [i32])>, Vec<(u32, &'a [u32])>) {
+    if meta.meta_full_sync {
+        return (vec![(0u32, logical_to_slot)], vec![(0u32, resident_bits)]);
+    }
+    if meta.dirty_bt_blocks.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    meta.dirty_bt_blocks.sort_unstable();
+    meta.dirty_bt_blocks.dedup();
+    let mut bt_runs: Vec<(u32, &'a [i32])> = Vec::new();
+    let mut run_start = meta.dirty_bt_blocks[0];
+    let mut run_end = run_start + 1;
+    for &b in &meta.dirty_bt_blocks[1..] {
+        if b == run_end {
+            run_end += 1;
+        } else {
+            bt_runs.push((
+                run_start,
+                &logical_to_slot[run_start as usize..run_end as usize],
+            ));
+            run_start = b;
+            run_end = b + 1;
+        }
+    }
+    bt_runs.push((
+        run_start,
+        &logical_to_slot[run_start as usize..run_end as usize],
+    ));
+
+    let mut res_runs: Vec<(u32, &'a [u32])> = Vec::new();
+    let mut w_start = meta.dirty_bt_blocks[0] >> 5;
+    let mut w_end = w_start + 1;
+    for &b in &meta.dirty_bt_blocks[1..] {
+        let w = b >> 5;
+        if w < w_end {
+            continue;
+        } else if w == w_end {
+            w_end += 1;
+        } else {
+            res_runs.push((w_start, &resident_bits[w_start as usize..w_end as usize]));
+            w_start = w;
+            w_end = w + 1;
+        }
+    }
+    res_runs.push((w_start, &resident_bits[w_start as usize..w_end as usize]));
+    (bt_runs, res_runs)
+}
+
 struct LayerSlots {
     logical_to_slot: Vec<i32>,
     slot_to_logical: Vec<i32>,
@@ -2124,12 +2870,22 @@ struct LayerSlots {
     lru_head: i32,
     lru_tail: i32,
     evicted_any: bool,
-    current_kv_views: Option<(MxArray, MxArray, MxArray, MxArray)>,
+    current_kv_views: Option<(MxArray, MxArray, Option<(MxArray, MxArray)>)>,
     pending_writers: Vec<MxArray>,
     pending_readers: Vec<MxArray>,
     index_array: Option<MxArray>,
     index_dirty: bool,
     gpu_busy: bool,
+    /// Cached `[1, total_logical_blocks]` Int32 block table for this layer on
+    /// macOS unified memory; invalidated on every `logical_to_slot` mutation.
+    #[cfg(target_os = "macos")]
+    cached_bt: Mutex<Option<(usize, MxArray)>>,
+    /// Cached `[num_words]` Uint32 residency bitmap for this layer on macOS.
+    #[cfg(target_os = "macos")]
+    cached_resident_bits: Mutex<Option<MxArray>>,
+    /// Persistent device `bt` + `res_bits` view and delta patch list on CUDA.
+    #[cfg(not(target_os = "macos"))]
+    meta_device: Mutex<MetaDeviceState>,
 }
 
 impl LayerSlots {
@@ -2158,17 +2914,84 @@ impl LayerSlots {
             index_array: None,
             index_dirty: false,
             gpu_busy: false,
+            #[cfg(target_os = "macos")]
+            cached_bt: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            cached_resident_bits: Mutex::new(None),
+            #[cfg(not(target_os = "macos"))]
+            meta_device: Mutex::new(MetaDeviceState {
+                bt_view: None,
+                res_view: None,
+                dirty_bt_blocks: Vec::new(),
+                meta_full_sync: true,
+            }),
+        }
+    }
+
+    #[inline]
+    fn mark_bt_dirty_block(&mut self, block: usize) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = block;
+            *self.cached_bt.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+            *self
+                .cached_resident_bits
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let meta = self
+                .meta_device
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner());
+            if !meta.meta_full_sync {
+                if meta.dirty_bt_blocks.len() >= 256 {
+                    meta.dirty_bt_blocks.clear();
+                    meta.meta_full_sync = true;
+                } else {
+                    meta.dirty_bt_blocks.push(block as u32);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn mark_meta_full_sync(&mut self, drop_views: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = drop_views;
+            *self.cached_bt.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+            *self
+                .cached_resident_bits
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let meta = self
+                .meta_device
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner());
+            meta.dirty_bt_blocks.clear();
+            meta.meta_full_sync = true;
+            if drop_views {
+                meta.bt_view = None;
+                meta.res_view = None;
+            }
         }
     }
 
     #[inline]
     fn set_resident_bit(&mut self, block: usize) {
         self.resident_bits[block >> 5] |= 1u32 << (block & 31);
+        self.mark_bt_dirty_block(block);
     }
 
     #[inline]
     fn clear_resident_bit(&mut self, block: usize) {
         self.resident_bits[block >> 5] &= !(1u32 << (block & 31));
+        self.mark_bt_dirty_block(block);
     }
 
     #[inline]
@@ -2236,6 +3059,7 @@ impl LayerSlots {
         self.index_array = None;
         self.index_dirty = false;
         self.gpu_busy = false;
+        self.mark_meta_full_sync(true);
     }
 }
 
@@ -2373,19 +3197,22 @@ pub enum SsdKvResetOutcome {
 /// `pool_growth_lock()` BEFORE reading staged index pages and any partial
 /// frontier block from the swap file.
 pub struct SsdKvHydration {
+    format: SsdKvFormat,
     staged_idx_pages: u32,
     seq_tokens: usize,
 }
 
 /// Detached background I/O workers (`WriteBehind` + `ReadPool`) split out of
-/// [`SsdKvPool`] via [`SsdKvPool::detach_io`] after releasing Metal GPU planes.
+/// [`SsdKvPool`] via [`SsdKvPool::detach_io`] after releasing GPU planes.
 ///
 /// Dropping `SsdKvDetachedIo` shuts down and joins both worker pools so callers
 /// can drop GPU planes under `pool_growth_lock()` and join threads strictly
 /// OUTSIDE the lock.
 pub struct SsdKvDetachedIo {
-    _writer: WriteBehind,
+    // Drop `_readers` BEFORE `_writer` so on Windows all worker read handles
+    // close before `_writer` drops the last `Arc<SwapFile>` and unlinks `path`.
     _readers: ReadPool,
+    _writer: WriteBehind,
 }
 
 /// SSD-tiered 4-token-block KV swap pool with Clock/LRU eviction, FIFO async
@@ -2395,10 +3222,13 @@ pub struct SsdKvPool {
     prefetch_epoch: u64,
     active_prefetch: Option<u64>,
     active_wave_job: Option<Arc<ReadJob>>,
+    // Drop `readers` BEFORE `writer` and `swap_file` so on Windows all worker
+    // read handles are closed before `SwapFile::drop` unlinks `path`.
+    readers: ReadPool,
+    writer: WriteBehind,
     planes: Arc<SsdKvPlanes>,
     swap_file: Arc<SwapFile>,
-    writer: WriteBehind,
-    readers: ReadPool,
+    format: SsdKvFormat,
     layers: Vec<LayerSlots>,
     hot_slots: u32,
     max_tokens: u32,
@@ -2409,6 +3239,9 @@ pub struct SsdKvPool {
     stamp_counter: u32,
     evict_policy: EvictPolicy,
     layer_prefill: Option<LayerPrefillPhase>,
+    planes_corrupted: bool,
+    layer_residency_price: Vec<f32>,
+    residency_bonus_cfg: ResidencyBonusConfig,
     stats: SsdKvStats,
     last_logged_stats: SsdKvStats,
 }
@@ -2440,8 +3273,13 @@ impl SsdKvPool {
         }
 
         let planes = Arc::new(
-            SsdKvPlanes::new(preflight.num_layers, hot_slots, preflight.num_idx_pages)
-                .map_err(Error::from_reason)?,
+            SsdKvPlanes::new_with_format(
+                preflight.num_layers,
+                hot_slots,
+                preflight.num_idx_pages,
+                preflight.format,
+            )
+            .map_err(Error::from_reason)?,
         );
 
         let layers: Vec<LayerSlots> = (0..preflight.num_layers)
@@ -2452,6 +3290,7 @@ impl SsdKvPool {
 
         let hydration = (preflight.seq_tokens > 0 || preflight.staged_idx_pages > 0).then_some(
             SsdKvHydration {
+                format: preflight.format,
                 staged_idx_pages: preflight.staged_idx_pages,
                 seq_tokens: preflight.seq_tokens,
             },
@@ -2462,10 +3301,11 @@ impl SsdKvPool {
             prefetch_epoch: 0,
             active_prefetch: None,
             active_wave_job: None,
+            readers: preflight.readers,
+            writer: preflight.writer,
             planes,
             swap_file: preflight.swap_file,
-            writer: preflight.writer,
-            readers: preflight.readers,
+            format: preflight.format,
             layers,
             hot_slots,
             max_tokens: preflight.max_tokens,
@@ -2476,6 +3316,9 @@ impl SsdKvPool {
             stamp_counter: 0,
             evict_policy: EvictPolicy::from_env(),
             layer_prefill: None,
+            planes_corrupted: false,
+            layer_residency_price: vec![0.0f32; preflight.num_layers],
+            residency_bonus_cfg: ResidencyBonusConfig::from_env(),
             stats: SsdKvStats::default(),
             last_logged_stats: SsdKvStats::default(),
         };
@@ -2507,27 +3350,49 @@ impl SsdKvPool {
             }
         }
 
+        if hydration.format != self.format {
+            return Err(Error::from_reason(format!(
+                "SsdKvPool::hydrate_from_staging: hydration format {:?} != pool format {:?}",
+                hydration.format, self.format
+            )));
+        }
+
         if hydration.seq_tokens == 0 && hydration.staged_idx_pages == 0 {
             return Ok(());
         }
 
+        const HYDRATE_IDX_BATCH_PAGES: usize = 128;
         let num_layers = self.layers.len();
-        // Stream index pages back from the staging area into Metal index planes.
-        let mut idx_buf = [0u8; SSD_KV_INDEX_PAGE_BYTES];
+        let idx_bytes = self.format.index_page_bytes();
+        let rec_bytes = self.format.record_bytes();
+        let staged_pages = hydration.staged_idx_pages as usize;
+        let mut scratch = AlignedSwapBuf::new();
+        let mut page_ids = Vec::with_capacity(HYDRATE_IDX_BATCH_PAGES.min(staged_pages));
+
+        // Stream index pages back from the staging area in batched reads/uploads.
         for layer in 0..num_layers {
-            for page_idx in 0..hydration.staged_idx_pages {
-                let off = self.swap_file.index_staging_offset(layer, page_idx);
-                self.swap_file
-                    .read_exact_at(off, &mut idx_buf)
+            let mut page_start = 0usize;
+            while page_start < staged_pages {
+                let count = (staged_pages - page_start).min(HYDRATE_IDX_BATCH_PAGES);
+                let byte_len = count * idx_bytes;
+                let off = self
+                    .swap_file
+                    .index_staging_offset(layer, page_start as u32);
+                let slice = self
+                    .swap_file
+                    .read_exact_at_aligned(off, byte_len, &mut scratch)
                     .map_err(|e| {
                         Error::from_reason(format!(
-                            "SsdKvPool::hydrate_from_staging: failed reading index page (layer={layer}, page={page_idx}): {e}"
+                            "SsdKvPool::hydrate_from_staging: failed reading index pages (layer={layer}, page={page_start}, count={count}): {e}"
                         ))
                     })?;
+                page_ids.clear();
+                page_ids.extend((page_start..page_start + count).map(|p| p as u32));
                 // SAFETY: `self.planes` was freshly allocated and is exclusively
                 // owned by `&mut self`; no GPU work or worker threads reference it.
-                unsafe { self.planes.write_index_page(layer, page_idx, &idx_buf) }
+                unsafe { self.planes.write_index_pages_batch(layer, &page_ids, slice) }
                     .map_err(Error::from_reason)?;
+                page_start += count;
             }
         }
 
@@ -2545,7 +3410,7 @@ impl SsdKvPool {
         let has_partial_frontier = !hydration.seq_tokens.is_multiple_of(SSD_KV_PAGE_TOKENS);
         let frontier_block = (hydration.seq_tokens / SSD_KV_PAGE_TOKENS) as u32;
 
-        let mut rec_buf = [0u8; SSD_KV_RECORD_BYTES];
+        let mut rec_buf = vec![0u8; rec_bytes];
         for (layer, state) in self.layers.iter_mut().enumerate() {
             state.on_disk[..num_blocks].fill(1);
             if has_partial_frontier {
@@ -2567,7 +3432,7 @@ impl SsdKvPool {
                 debug_assert_eq!(slot, 0);
                 // SAFETY: `self.planes` was freshly allocated and is exclusively
                 // owned by `&mut self`; no GPU work or worker threads reference it.
-                unsafe { self.planes.write_kv_slot(layer, slot, &rec_buf) }
+                unsafe { self.planes.write_kv_slot_slice(layer, slot, &rec_buf) }
                     .map_err(Error::from_reason)?;
                 state.logical_to_slot[frontier_block as usize] = slot as i32;
                 state.slot_to_logical[slot as usize] = frontier_block as i32;
@@ -2583,7 +3448,7 @@ impl SsdKvPool {
         Ok(())
     }
 
-    /// Allocate Metal [`SsdKvPlanes`] and assemble [`SsdKvPool`] from a
+    /// Allocate Metal/CUDA [`SsdKvPlanes`] and assemble [`SsdKvPool`] from a
     /// preflighted [`SsdKvPreflight`] (swap file + workers already ready).
     pub fn from_preflight(
         preflight: SsdKvPreflight,
@@ -2597,15 +3462,30 @@ impl SsdKvPool {
         Ok(pool)
     }
 
-    /// Create a fresh zero-initialized SSD-tiered KV pool.
+    /// Create a fresh zero-initialized SSD-tiered KV pool in `format`.
+    pub fn new_with_format(
+        num_layers: usize,
+        hot_slots: u32,
+        max_tokens: u32,
+        format: SsdKvFormat,
+    ) -> Result<Self> {
+        if hot_slots == 0 {
+            return Err(Error::from_reason(
+                "SsdKvPool::new_with_format: hot_slots must be > 0".to_string(),
+            ));
+        }
+        let preflight = SsdKvPreflight::prepare_empty_with_format(num_layers, max_tokens, format)?;
+        Self::from_preflight(preflight, hot_slots, Vec::new())
+    }
+
+    /// Create a fresh zero-initialized SSD-tiered KV pool (`Int8` default).
     pub fn new(num_layers: usize, hot_slots: u32, max_tokens: u32) -> Result<Self> {
         if hot_slots == 0 {
             return Err(Error::from_reason(
                 "SsdKvPool::new: hot_slots must be > 0".to_string(),
             ));
         }
-        let preflight = SsdKvPreflight::prepare_empty(num_layers, max_tokens)?;
-        Self::from_preflight(preflight, hot_slots, Vec::new())
+        Self::new_with_format(num_layers, hot_slots, max_tokens, SsdKvFormat::Int8)
     }
 
     /// Construct [`SsdKvPool`] from a [`SsdKvStaging`] snapshot after the caller
@@ -2630,6 +3510,11 @@ impl SsdKvPool {
     /// Non-blocking health check for the async write-behind worker. Returns
     /// `Err` if a prior background `pwrite` failed or the worker shut down.
     pub fn check_writer_health(&self) -> Result<()> {
+        if self.planes_corrupted {
+            return Err(Error::from_reason(
+                "SsdKvPool: planes corrupted after failed device clear",
+            ));
+        }
         self.writer.check_health()
     }
 
@@ -2637,21 +3522,23 @@ impl SsdKvPool {
     /// and warmed for every layer (false while in layer-prefill mode, if warmup
     /// did not finish, or if a prior `exit_layer_prefill()` allocation failed).
     pub fn has_normal_kv_planes(&self) -> bool {
-        self.layer_prefill.is_none() && self.planes.has_all_normal_kv_planes()
+        !self.planes_corrupted
+            && self.layer_prefill.is_none()
+            && self.planes.has_all_normal_kv_planes()
     }
 
-    /// Shut down and join the background `WriteBehind` and `ReadPool` worker
+    /// Shut down and join the background `ReadPool` and `WriteBehind` worker
     /// threads. Idempotent so callers can join I/O threads outside
     /// `pool_growth_lock()` before dropping `SsdKvPool`.
     pub fn shutdown_io(&mut self) {
-        self.writer.shutdown();
         self.readers.shutdown();
+        self.writer.shutdown();
     }
 
-    /// Immediately release Metal GPU planes (`SsdKvPlanes`), `MxArray` views,
+    /// Immediately release GPU planes (`SsdKvPlanes`), `MxArray` views,
     /// layer/token tables, and this pool's `SwapFile` handle WITHOUT joining
     /// background I/O threads, returning [`SsdKvDetachedIo`] whose `Drop` shuts
-    /// down and joins `WriteBehind` and `ReadPool`.
+    /// down and joins `ReadPool` and `WriteBehind`.
     ///
     /// Safe because `WriteBehind` only holds `Arc<SwapFile>` (never touches
     /// `SsdKvPlanes`), and taking `self` by value guarantees no `ReadJob` is
@@ -2664,10 +3551,11 @@ impl SsdKvPool {
             prefetch_epoch: _,
             active_prefetch: _,
             active_wave_job,
+            readers,
+            writer,
             planes,
             swap_file,
-            writer,
-            readers,
+            format: _,
             layers,
             index_block_table,
             tokens,
@@ -2678,13 +3566,16 @@ impl SsdKvPool {
             stamp_counter: _,
             evict_policy: _,
             layer_prefill,
+            planes_corrupted: _,
+            layer_residency_price: _,
+            residency_bonus_cfg: _,
             stats: _,
             last_logged_stats: _,
         } = self;
         // Signal abort on and release the pool's strong `ReadJob` handle and
         // ensure no reader worker still holds an `Arc<ReadJob>` referencing
         // `planes`, then drop `MxArray` views before dropping `SsdKvPlanes` so
-        // Metal buffer retain counts drop to zero immediately inside `detach_io`.
+        // GPU buffer retain counts drop to zero immediately inside `detach_io`.
         if let Some(job) = active_wave_job {
             job.signal_abort();
         }
@@ -2698,8 +3589,8 @@ impl SsdKvPool {
         drop(tokens);
         drop(seen_stamp);
         SsdKvDetachedIo {
-            _writer: writer,
             _readers: readers,
+            _writer: writer,
         }
     }
 
@@ -2828,6 +3719,71 @@ impl SsdKvPool {
     #[doc(hidden)]
     pub fn writer_peak_reserved_bytes_for_test(&self) -> u64 {
         self.writer.peak_reserved_bytes()
+    }
+
+    /// On-GPU / on-SSD KV storage format of this pool.
+    pub fn format(&self) -> SsdKvFormat {
+        self.format
+    }
+
+    /// Whether this pool stores its 8-row index planes as FP8 E4M3 (`uint8`).
+    pub fn index_is_fp8(&self) -> bool {
+        self.format.index_is_fp8()
+    }
+
+    /// Per-layer adaptive residency prices (`price[q]` in `[0.0, 2.5]`).
+    pub fn layer_residency_prices(&self) -> &[f32] {
+        &self.layer_residency_price
+    }
+
+    /// Effective residency bonus for QSA `layer` (`0.0` when `layer` has no
+    /// cold blocks or when disabled via `MLX_QWEN4_SSD_KV_RESIDENCY_BONUS`).
+    ///
+    /// Quantized to `0.25` steps so `Qwen4SsdKvAttentionBatchCuda::is_equivalent`
+    /// hits MLX's CUDA Graph cache across consecutive decode tokens instead of
+    /// re-capturing graphs on every floating-point controller drift.
+    pub fn residency_bonus_for_layer(&self, layer: usize) -> f32 {
+        if !self.has_cold_blocks(layer) {
+            return 0.0;
+        }
+        match self.residency_bonus_cfg {
+            ResidencyBonusConfig::Disabled => 0.0,
+            ResidencyBonusConfig::Adaptive { base_scale } => {
+                let raw = base_scale
+                    + self
+                        .layer_residency_price
+                        .get(layer)
+                        .copied()
+                        .unwrap_or(0.0);
+                (raw * 4.0).round() * 0.25
+            }
+        }
+    }
+
+    /// Update MFlashKV's per-layer adaptive residency price (`price[q]`) using
+    /// an integral controller with a per-row miss budget of 16 blocks (capped
+    /// at 128 blocks/step).
+    pub fn update_layer_residency_price(&mut self, layer: usize, misses: usize, batch_rows: usize) {
+        let Some(p) = self.layer_residency_price.get_mut(layer) else {
+            return;
+        };
+        let bs = batch_rows.max(1);
+        let budget = (16 * bs).min(128);
+        let excess = (misses as f32 - budget as f32) / (192.0 * bs as f32);
+        *p = (*p + excess).clamp(0.0, 2.5);
+    }
+
+    /// Whether every layer's pending GPU KV/index write arrays and reader
+    /// outputs have already been submitted/evaluated (`is_available() == true`),
+    /// meaning an immediately preceding `default_stream(Gpu)` sync guarantees
+    /// all prior GPU work on every layer has completed.
+    pub fn all_layers_writers_and_readers_submitted(&self) -> bool {
+        self.layers.iter().all(|state| {
+            state.pending_writers.iter().all(MxArray::is_available)
+                && state.pending_readers.iter().all(MxArray::is_available)
+                && (!state.index_dirty
+                    || state.index_array.as_ref().is_none_or(MxArray::is_available))
+        })
     }
 
     pub fn allocated_bytes(&self) -> u64 {
@@ -3030,6 +3986,7 @@ impl SsdKvPool {
                 state.index_array = None;
                 state.index_dirty = false;
                 state.gpu_busy = false;
+                state.mark_meta_full_sync(true);
             }
             if let Some(planes_mut) = Arc::get_mut(&mut self.planes) {
                 planes_mut.exit_layer_prefill().map_err(|err| {
@@ -3039,8 +3996,11 @@ impl SsdKvPool {
                 })?;
                 // SAFETY: `self.tokens.is_empty()`, all views and active reader jobs
                 // were cleared above, and `&mut self` guarantees exclusive CPU access.
-                unsafe {
-                    planes_mut.zero_all();
+                if let Err(err) = unsafe { planes_mut.zero_all() } {
+                    let msg = format!("{ctx}: failed to clear restored KV planes: {err}");
+                    self.planes_corrupted = true;
+                    self.writer.mark_unusable(msg.clone());
+                    return Err(Error::from_reason(msg));
                 }
                 return Ok(());
             }
@@ -3121,8 +4081,42 @@ impl SsdKvPool {
     /// (`bit b` is `1` iff logical block `b` is currently resident in GPU hot slots).
     pub fn resident_bits_array(&self, layer: usize) -> Result<MxArray> {
         self.validate_layer(layer, "SsdKvPool::resident_bits_array")?;
-        let bits = &self.layers[layer].resident_bits;
-        MxArray::from_uint32(bits, &[bits.len() as i64])
+        #[cfg(target_os = "macos")]
+        {
+            let state = &self.layers[layer];
+            {
+                let guard = state
+                    .cached_resident_bits
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(cached) = guard.as_ref() {
+                    return Ok(cached.clone());
+                }
+            }
+            let bits = &state.resident_bits;
+            let arr = from_u32_cuda_pooled(bits, &[bits.len() as i64], "ssd_kv_resident_bits")?;
+            *state
+                .cached_resident_bits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(arr.clone());
+            Ok(arr)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.flush_layer_meta_to_device(layer)?;
+            let state = &self.layers[layer];
+            let mut meta = state.meta_device.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(view) = meta.res_view.as_ref() {
+                return Ok(view.clone());
+            }
+            let raw = self
+                .planes
+                .res_bits_array_raw(layer)
+                .map_err(Error::from_reason)?;
+            let view = MxArray::from_handle(raw, "ssd_kv_res_bits_view")?;
+            meta.res_view = Some(view.clone());
+            Ok(view)
+        }
     }
 
     /// Enter zero-extra-RAM layer-grouped prefill mode if `prompt_tokens`
@@ -3157,6 +4151,7 @@ impl SsdKvPool {
         })?;
 
         self.quiesce_for_reset()?;
+        self.layer_residency_price.fill(0.0);
         let hot = self.hot_slots;
         for state in &mut self.layers {
             state.reset(hot);
@@ -3170,16 +4165,19 @@ impl SsdKvPool {
             .map_err(Error::from_reason)?;
 
         let linear_ids: Vec<i32> = (0..window_slots).map(|b| b as i32).collect();
-        let linear_block_table =
-            match MxArray::from_int32(&linear_ids, &[1, i64::from(window_slots)]) {
-                Ok(bt) => bt,
-                Err(err) => {
-                    if let Some(planes_mut) = Arc::get_mut(&mut self.planes) {
-                        let _ = planes_mut.exit_layer_prefill();
-                    }
-                    return Err(err);
+        let linear_block_table = match from_i32_cuda_pooled(
+            &linear_ids,
+            &[1, i64::from(window_slots)],
+            "ssd_kv_linear_bt",
+        ) {
+            Ok(bt) => bt,
+            Err(err) => {
+                if let Some(planes_mut) = Arc::get_mut(&mut self.planes) {
+                    let _ = planes_mut.exit_layer_prefill();
                 }
-            };
+                return Err(err);
+            }
+        };
 
         self.layer_prefill = Some(LayerPrefillPhase::Active(LayerPrefillState {
             width,
@@ -3252,7 +4250,7 @@ impl SsdKvPool {
             let refs: Vec<&MxArray> = to_eval.iter().collect();
             MxArray::eval_arrays(&refs)?;
         }
-        crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+        crate::transformer::paged_kv_cache_adapter::synchronize_active_gpu_stream_checked(
             "qwen4::ssd_kv::flush_layer_prefill_group",
         )?;
         self.stats.gpu_syncs = self.stats.gpu_syncs.saturating_add(1);
@@ -3274,60 +4272,168 @@ impl SsdKvPool {
             return Ok(());
         }
 
-        // Sequential ~4 MiB chunked `F_NOCACHE` pwrite of `0..prompt_blocks`.
-        const FLUSH_CHUNK_BLOCKS: usize = MAX_WRITE_BATCH_BLOCKS;
-        let chunk_cap = FLUSH_CHUNK_BLOCKS.min(prompt_blocks);
-        let mut pack_buf = vec![0u8; chunk_cap * SSD_KV_RECORD_BYTES];
-        let mut swap_scratch = AlignedSwapBuf::new();
-        let zero_rec = [0u8; SSD_KV_RECORD_BYTES];
+        let rec_bytes = self.format.record_bytes();
+        let flush_chunk_blocks = prefill_transfer_chunk_blocks(self.format);
+        let chunk_cap = flush_chunk_blocks.min(prompt_blocks);
+        let mut slot_ids = Vec::with_capacity(chunk_cap);
+        let zero_rec = vec![0u8; rec_bytes];
 
-        for q in qsa_start..qsa_end {
-            check_prefill_cancelled(cancelled)?;
-            let mut b = 0usize;
-            while b < prompt_blocks {
+        #[cfg(target_os = "macos")]
+        {
+            // Sequential ~4 MiB chunked `F_NOCACHE` pwrite of `0..prompt_blocks`.
+            let mut pack_buf = vec![0u8; chunk_cap * rec_bytes];
+            let mut swap_scratch = AlignedSwapBuf::new();
+
+            for q in qsa_start..qsa_end {
                 check_prefill_cancelled(cancelled)?;
-                let count = (prompt_blocks - b).min(FLUSH_CHUNK_BLOCKS);
-                let byte_len = count * SSD_KV_RECORD_BYTES;
-                for i in 0..count {
-                    let off = i * SSD_KV_RECORD_BYTES;
-                    let dst: &mut [u8; SSD_KV_RECORD_BYTES] = (&mut pack_buf
-                        [off..off + SSD_KV_RECORD_BYTES])
-                        .try_into()
-                        .map_err(|_| {
-                            Error::from_reason(
-                                "SsdKvPool::flush_layer_prefill_group: internal pack mismatch",
-                            )
-                        })?;
+                let mut b = 0usize;
+                while b < prompt_blocks {
+                    check_prefill_cancelled(cancelled)?;
+                    let count = (prompt_blocks - b).min(flush_chunk_blocks);
+                    let byte_len = count * rec_bytes;
+                    slot_ids.clear();
+                    slot_ids.extend((b..b + count).map(|s| s as u32));
                     // SAFETY: GPU streams were synchronized above, `&mut self`
-                    // guarantees exclusive CPU access, and `b + i < prompt_blocks <= window_slots`.
-                    unsafe { self.planes.read_kv_slot(q, (b + i) as u32, dst) }
-                        .map_err(Error::from_reason)?;
+                    // guarantees exclusive CPU access, and `b + count <= prompt_blocks <= window_slots`.
+                    unsafe {
+                        self.planes.read_kv_slots_batch_no_compute_sync(
+                            q,
+                            &slot_ids,
+                            &mut pack_buf[..byte_len],
+                        )
+                    }
+                    .map_err(Error::from_reason)?;
+                    let file_off = self.swap_file.kv_offset(q, b as u32);
+                    self.swap_file
+                        .write_all_at_with_buf(file_off, &pack_buf[..byte_len], &mut swap_scratch)
+                        .map_err(|e| {
+                            Error::from_reason(format!(
+                                "SsdKvPool::flush_layer_prefill_group: pwrite failed (layer={q}, block={b}, count={count}): {e}"
+                            ))
+                        })?;
+                    self.stats.ssd_writes = self.stats.ssd_writes.saturating_add(1);
+                    self.stats.ssd_write_blocks =
+                        self.stats.ssd_write_blocks.saturating_add(count as u64);
+                    self.stats.ssd_write_bytes =
+                        self.stats.ssd_write_bytes.saturating_add(byte_len as u64);
+                    b += count;
                 }
-                let file_off = self.swap_file.kv_offset(q, b as u32);
-                self.swap_file
-                    .write_all_at_with_buf(file_off, &pack_buf[..byte_len], &mut swap_scratch)
-                    .map_err(|e| {
-                        Error::from_reason(format!(
-                            "SsdKvPool::flush_layer_prefill_group: pwrite failed (layer={q}, block={b}, count={count}): {e}"
-                        ))
-                    })?;
-                self.stats.ssd_writes = self.stats.ssd_writes.saturating_add(1);
-                self.stats.ssd_write_blocks =
-                    self.stats.ssd_write_blocks.saturating_add(count as u64);
-                self.stats.ssd_write_bytes =
-                    self.stats.ssd_write_bytes.saturating_add(byte_len as u64);
-                b += count;
+                self.layers[q].on_disk[..prompt_blocks].fill(1);
             }
-            self.layers[q].on_disk[..prompt_blocks].fill(1);
         }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Double-buffered 32 MiB D2H + NVMe write pipeline: while a scoped
+            // writer thread writes chunk `k` to `self.swap_file`, the main thread
+            // D2H-copies chunk `k+1` via `read_kv_slots_batch_no_compute_sync`.
+            let buf_bytes = chunk_cap * rec_bytes;
+            let (tx_work, rx_work) =
+                std::sync::mpsc::sync_channel::<(usize, usize, usize, u64, Vec<u8>)>(2);
+            let (tx_free, rx_free) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+            let _ = tx_free.send(vec![0u8; buf_bytes]);
+            let _ = tx_free.send(vec![0u8; buf_bytes]);
+
+            let swap_file_ref = &self.swap_file;
+            let planes_ref = &self.planes;
+            let mut total_writes = 0u64;
+            let mut total_write_blocks = 0u64;
+            let mut total_write_bytes = 0u64;
+            let mut completed_layers: Vec<usize> = Vec::with_capacity(qsa_end - qsa_start);
+
+            let pipe_res: Result<()> = std::thread::scope(|scope| {
+                let writer_handle = scope.spawn(move || -> Result<()> {
+                    let mut swap_scratch = AlignedSwapBuf::new();
+                    while let Ok((q, b, byte_len, file_off, buf)) = rx_work.recv() {
+                        swap_file_ref
+                            .write_all_at_with_buf(file_off, &buf[..byte_len], &mut swap_scratch)
+                            .map_err(|e| {
+                                Error::from_reason(format!(
+                                    "SsdKvPool::flush_layer_prefill_group: pwrite failed (layer={q}, block={b}, bytes={byte_len}): {e}"
+                                ))
+                            })?;
+                        let _ = tx_free.send(buf);
+                    }
+                    Ok(())
+                });
+
+                let prod_res: Result<()> = (|| {
+                    for q in qsa_start..qsa_end {
+                        check_prefill_cancelled(cancelled)?;
+                        let mut b = 0usize;
+                        while b < prompt_blocks {
+                            check_prefill_cancelled(cancelled)?;
+                            let count = (prompt_blocks - b).min(flush_chunk_blocks);
+                            let byte_len = count * rec_bytes;
+                            let mut pack_buf = rx_free.recv().map_err(|_| {
+                                Error::from_reason(
+                                    "SsdKvPool::flush_layer_prefill_group: writer thread exited early",
+                                )
+                            })?;
+                            slot_ids.clear();
+                            slot_ids.extend((b..b + count).map(|s| s as u32));
+                            // SAFETY: GPU streams were synchronized above, `&mut self`
+                            // guarantees exclusive CPU access, and `b + count <= prompt_blocks <= window_slots`.
+                            unsafe {
+                                planes_ref.read_kv_slots_batch_no_compute_sync(
+                                    q,
+                                    &slot_ids,
+                                    &mut pack_buf[..byte_len],
+                                )
+                            }
+                            .map_err(Error::from_reason)?;
+                            let file_off = swap_file_ref.kv_offset(q, b as u32);
+                            tx_work
+                                .send((q, b, byte_len, file_off, pack_buf))
+                                .map_err(|_| {
+                                    Error::from_reason(
+                                        "SsdKvPool::flush_layer_prefill_group: writer channel closed",
+                                    )
+                                })?;
+                            total_writes = total_writes.saturating_add(1);
+                            total_write_blocks = total_write_blocks.saturating_add(count as u64);
+                            total_write_bytes = total_write_bytes.saturating_add(byte_len as u64);
+                            b += count;
+                        }
+                        completed_layers.push(q);
+                    }
+                    Ok(())
+                })();
+
+                drop(tx_work);
+                let writer_res = writer_handle.join().map_err(|_| {
+                    Error::from_reason(
+                        "SsdKvPool::flush_layer_prefill_group: writer thread panicked",
+                    )
+                })?;
+                writer_res?;
+                prod_res
+            });
+
+            self.stats.ssd_writes = self.stats.ssd_writes.saturating_add(total_writes);
+            self.stats.ssd_write_blocks = self
+                .stats
+                .ssd_write_blocks
+                .saturating_add(total_write_blocks);
+            self.stats.ssd_write_bytes =
+                self.stats.ssd_write_bytes.saturating_add(total_write_bytes);
+            pipe_res?;
+            for q in completed_layers {
+                self.layers[q].on_disk[..prompt_blocks].fill(1);
+            }
+        }
+
         // Clear the trailing slot AFTER every layer in the group has flushed
         // successfully so a mid-group cancellation/error never leaves an
         // earlier layer's trailing window slot zeroed.
         for q in qsa_start..qsa_end {
             // SAFETY: GPU streams were synchronized above and `&mut self` holds exclusive access.
             unsafe {
-                self.planes
-                    .write_kv_slot(q, (prompt_blocks - 1) as u32, &zero_rec)
+                self.planes.write_kv_slots_batch_no_compute_sync(
+                    q,
+                    &[(prompt_blocks - 1) as u32],
+                    &zero_rec,
+                )
             }
             .map_err(Error::from_reason)?;
         }
@@ -3389,7 +4495,7 @@ impl SsdKvPool {
         // Release all MLX views of the prefill window BEFORE reallocating planes
         // while keeping `index_array` views intact (index buffers are preserved).
         self.invalidate_inflight_prefetches();
-        self.sync_all_layers_gpu(false, "qwen4::ssd_kv::exit_layer_prefill")?;
+        self.sync_all_layers_gpu(false, true, "qwen4::ssd_kv::exit_layer_prefill")?;
         check_prefill_cancelled(cancelled)?;
 
         let planes_mut = Arc::get_mut(&mut self.planes).ok_or_else(|| {
@@ -3422,14 +4528,139 @@ impl SsdKvPool {
             !self.tokens.is_empty() && !self.tokens.len().is_multiple_of(SSD_KV_PAGE_TOKENS);
         let frontier_block = prompt_blocks.saturating_sub(1);
 
-        const WARM_CHUNK_BLOCKS: usize = 1024;
-        let mut scratch = AlignedSwapBuf::new();
+        let rec_bytes = self.format.record_bytes();
+        #[cfg(target_os = "macos")]
+        let warm_chunk_blocks = prefill_transfer_chunk_blocks(self.format);
         let num_layers = self.layers.len();
         let hot_u32 = self.hot_slots;
 
-        for layer in 0..num_layers {
-            check_prefill_cancelled(cancelled)?;
-            {
+        #[cfg(target_os = "macos")]
+        {
+            let mut scratch = AlignedSwapBuf::new();
+            let mut warm_slots = Vec::with_capacity(warm_chunk_blocks.min(budget));
+
+            for layer in 0..num_layers {
+                check_prefill_cancelled(cancelled)?;
+                {
+                    let state = &mut self.layers[layer];
+                    state.logical_to_slot.fill(-1);
+                    state.slot_to_logical.fill(-1);
+                    state.resident_bits.fill(0);
+                    state.dirty.fill(0);
+                    state.referenced.fill(0);
+                    state.pinned.fill(0);
+                    state.reserved_count = 0;
+                    state.free_slots.clear();
+                    state.free_slots.extend((0..hot_u32).rev());
+                    state.clock_hand = 0;
+                    state.lru_prev.fill(-1);
+                    state.lru_next.fill(-1);
+                    state.lru_head = -1;
+                    state.lru_tail = -1;
+                    state.current_kv_views = None;
+                    state.mark_meta_full_sync(false);
+                }
+
+                let ranges = [(0usize, sink_end), (tail_start, prompt_blocks)];
+                let mut warm_loaded = 0usize;
+                for (r_start, r_end) in ranges {
+                    let mut b = r_start;
+                    while b < r_end {
+                        check_prefill_cancelled(cancelled)?;
+                        let count = (r_end - b).min(warm_chunk_blocks);
+                        let byte_len = count * rec_bytes;
+                        let file_off = self.swap_file.kv_offset(layer, b as u32);
+                        let t_warm = Instant::now();
+                        let slice = self
+                            .swap_file
+                            .read_exact_at_aligned(file_off, byte_len, &mut scratch)
+                            .map_err(|e| {
+                                Error::from_reason(format!(
+                                    "SsdKvPool::exit_layer_prefill_and_warm: pread failed (layer={layer}, block={b}, count={count}): {e}"
+                                ))
+                            })?;
+                        let elapsed_us = t_warm.elapsed().as_micros() as u64;
+                        self.stats.ssd_reads = self.stats.ssd_reads.saturating_add(1);
+                        self.stats.ssd_read_blocks =
+                            self.stats.ssd_read_blocks.saturating_add(count as u64);
+                        self.stats.ssd_read_bytes =
+                            self.stats.ssd_read_bytes.saturating_add(byte_len as u64);
+                        self.stats.ssd_read_micros =
+                            self.stats.ssd_read_micros.saturating_add(elapsed_us);
+                        self.stats.prefill_warm_read_blocks = self
+                            .stats
+                            .prefill_warm_read_blocks
+                            .saturating_add(count as u64);
+                        warm_slots.clear();
+                        {
+                            let state = &mut self.layers[layer];
+                            for _ in 0..count {
+                                let Some(slot) = state.free_slots.pop() else {
+                                    break;
+                                };
+                                warm_slots.push(slot);
+                            }
+                        }
+                        let load_count = warm_slots.len();
+                        if load_count > 0 {
+                            // SAFETY: Planes were freshly reallocated and GPU was synchronized
+                            // above; `&mut self` guarantees exclusive CPU access.
+                            unsafe {
+                                self.planes.write_kv_slots_batch_no_compute_sync(
+                                    layer,
+                                    &warm_slots,
+                                    &slice[..load_count * rec_bytes],
+                                )
+                            }
+                            .map_err(Error::from_reason)?;
+                            let state = &mut self.layers[layer];
+                            for (i, &slot) in warm_slots.iter().enumerate() {
+                                let block = b + i;
+                                let s = slot as usize;
+                                state.logical_to_slot[block] = slot as i32;
+                                state.slot_to_logical[s] = block as i32;
+                                state.set_resident_bit(block);
+                                state.dirty[s] =
+                                    u8::from(is_partial_frontier && block == frontier_block);
+                                state.referenced[s] = 1;
+                                state.pinned[s] = 0;
+                                state.lru_touch(slot);
+                                warm_loaded += 1;
+                            }
+                        }
+                        b += count;
+                    }
+                }
+                let spilled = prompt_blocks.saturating_sub(warm_loaded);
+                self.layers[layer].evicted_any = spilled > 0;
+                self.stats.evictions = self.stats.evictions.saturating_add(spilled as u64);
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Dispatch all `num_layers` sink + tail cold warmup ranges in parallel
+            // via `ReadPool`, uploading each layer's KV slots + initial full `bt`
+            // and `res_bits` planes via `upload_layer_to_planes_with_meta` as each
+            // layer completes on NVMe.
+            let ranges = [(0usize, sink_end), (tail_start, prompt_blocks)];
+            // Bound peak host staging during parallel warmup to <= 64 MiB so
+            // large BF16 hot caches (e.g. 12L x 16K slots = 1.5 GiB) never
+            // spike host RAM while device KV planes are already resident.
+            const MAX_WARMUP_WAVE_BYTES: usize = 64 * 1024 * 1024;
+            const MAX_WARMUP_RUN_BYTES: usize = 16 * 1024 * 1024;
+            let run_chunk_blocks = (MAX_WARMUP_RUN_BYTES / rec_bytes).max(1);
+            let max_wave_blocks = (MAX_WARMUP_WAVE_BYTES / rec_bytes).max(run_chunk_blocks);
+
+            struct WarmChunk {
+                layer: usize,
+                start_block: usize,
+                slots: Vec<u32>,
+            }
+            let mut pending_chunks: Vec<WarmChunk> = Vec::new();
+            let mut layer_total_chunks = vec![0usize; num_layers];
+
+            for layer in 0..num_layers {
                 let state = &mut self.layers[layer];
                 state.logical_to_slot.fill(-1);
                 state.slot_to_logical.fill(-1);
@@ -3446,73 +4677,206 @@ impl SsdKvPool {
                 state.lru_head = -1;
                 state.lru_tail = -1;
                 state.current_kv_views = None;
-            }
+                state.mark_meta_full_sync(false);
 
-            let ranges = [(0usize, sink_end), (tail_start, prompt_blocks)];
-            let mut warm_loaded = 0usize;
-            for (r_start, r_end) in ranges {
-                let mut b = r_start;
-                while b < r_end {
-                    check_prefill_cancelled(cancelled)?;
-                    let count = (r_end - b).min(WARM_CHUNK_BLOCKS);
-                    let byte_len = count * SSD_KV_RECORD_BYTES;
-                    let file_off = self.swap_file.kv_offset(layer, b as u32);
-                    let t_warm = Instant::now();
-                    let slice = self
-                        .swap_file
-                        .read_exact_at_aligned(file_off, byte_len, &mut scratch)
-                        .map_err(|e| {
-                            Error::from_reason(format!(
-                                "SsdKvPool::exit_layer_prefill_and_warm: pread failed (layer={layer}, block={b}, count={count}): {e}"
-                            ))
-                        })?;
-                    let elapsed_us = t_warm.elapsed().as_micros() as u64;
-                    self.stats.ssd_reads = self.stats.ssd_reads.saturating_add(1);
-                    self.stats.ssd_read_blocks =
-                        self.stats.ssd_read_blocks.saturating_add(count as u64);
-                    self.stats.ssd_read_bytes =
-                        self.stats.ssd_read_bytes.saturating_add(byte_len as u64);
-                    self.stats.ssd_read_micros =
-                        self.stats.ssd_read_micros.saturating_add(elapsed_us);
-                    self.stats.prefill_warm_read_blocks = self
-                        .stats
-                        .prefill_warm_read_blocks
-                        .saturating_add(count as u64);
-                    let state = &mut self.layers[layer];
-                    for i in 0..count {
-                        let block = b + i;
-                        let Some(slot) = state.free_slots.pop() else {
+                for (r_start, r_end) in ranges {
+                    let mut b = r_start;
+                    while b < r_end {
+                        let count = (r_end - b).min(run_chunk_blocks);
+                        let mut slots = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            let Some(slot) = state.free_slots.pop() else {
+                                break;
+                            };
+                            slots.push(slot);
+                        }
+                        if slots.is_empty() {
                             break;
-                        };
-                        let off = i * SSD_KV_RECORD_BYTES;
-                        let rec: &[u8; SSD_KV_RECORD_BYTES] = slice[off..off + SSD_KV_RECORD_BYTES]
-                            .try_into()
-                            .map_err(|_| {
-                                Error::from_reason(
-                                    "SsdKvPool::exit_layer_prefill_and_warm: record length mismatch",
-                                )
-                            })?;
-                        // SAFETY: Planes were freshly reallocated and GPU was synchronized
-                        // above; `&mut self` guarantees exclusive CPU access.
-                        unsafe { self.planes.write_kv_slot(layer, slot, rec) }
-                            .map_err(Error::from_reason)?;
-                        let s = slot as usize;
-                        state.logical_to_slot[block] = slot as i32;
-                        state.slot_to_logical[s] = block as i32;
-                        state.set_resident_bit(block);
-                        state.dirty[s] = u8::from(is_partial_frontier && block == frontier_block);
-                        state.referenced[s] = 1;
-                        state.pinned[s] = 0;
-                        state.lru_touch(slot);
-                        warm_loaded += 1;
+                        }
+                        let load_count = slots.len();
+                        pending_chunks.push(WarmChunk {
+                            layer,
+                            start_block: b,
+                            slots,
+                        });
+                        layer_total_chunks[layer] += 1;
+                        b += load_count;
                     }
-                    b += count;
                 }
             }
-            let spilled = prompt_blocks.saturating_sub(warm_loaded);
-            self.layers[layer].evicted_any = spilled > 0;
-            self.stats.evictions = self.stats.evictions.saturating_add(spilled as u64);
+
+            let mut layer_done_chunks = vec![0usize; num_layers];
+            let mut layer_loaded_blocks = vec![0usize; num_layers];
+            let mut cursor = 0usize;
+
+            while cursor < pending_chunks.len() {
+                check_prefill_cancelled(cancelled)?;
+                let wave_start = cursor;
+                let mut wave_blocks = 0usize;
+                while cursor < pending_chunks.len() {
+                    let n = pending_chunks[cursor].slots.len();
+                    if cursor > wave_start && wave_blocks + n > max_wave_blocks {
+                        break;
+                    }
+                    wave_blocks += n;
+                    cursor += 1;
+                }
+
+                let mut wave_runs: Vec<ReadRun> = Vec::with_capacity(cursor - wave_start);
+                let mut wave_layer_counts = vec![0usize; num_layers];
+                for chunk in &pending_chunks[wave_start..cursor] {
+                    wave_runs.push(ReadRun {
+                        layer: chunk.layer,
+                        start_block: chunk.start_block as u32,
+                        slots: chunk.slots.clone(),
+                    });
+                    wave_layer_counts[chunk.layer] += 1;
+                }
+                let mut wave_layer_ends = vec![0usize; num_layers];
+                let mut acc = 0usize;
+                for l in 0..num_layers {
+                    acc += wave_layer_counts[l];
+                    wave_layer_ends[l] = acc;
+                }
+
+                let job = self.readers.start_async_wave(
+                    &self.swap_file,
+                    &self.planes,
+                    wave_runs,
+                    wave_layer_ends,
+                    wave_layer_counts.clone(),
+                );
+
+                let wave_res: Result<()> = (|| {
+                    let mut idx = wave_start;
+                    for layer in 0..num_layers {
+                        let count = wave_layer_counts[layer];
+                        if count == 0 {
+                            continue;
+                        }
+                        check_prefill_cancelled(cancelled)?;
+                        let elapsed_us = if let Some(ref j) = job {
+                            self.readers.wait_for_wave_layer(j, layer)?
+                        } else {
+                            0
+                        };
+
+                        let mut wave_layer_blocks = 0usize;
+                        for chunk in &pending_chunks[idx..idx + count] {
+                            let state = &mut self.layers[layer];
+                            for (i, &slot) in chunk.slots.iter().enumerate() {
+                                let block = chunk.start_block + i;
+                                let s = slot as usize;
+                                state.logical_to_slot[block] = slot as i32;
+                                state.slot_to_logical[s] = block as i32;
+                                state.set_resident_bit(block);
+                                state.dirty[s] =
+                                    u8::from(is_partial_frontier && block == frontier_block);
+                                state.referenced[s] = 1;
+                                state.pinned[s] = 0;
+                                state.lru_touch(slot);
+                                wave_layer_blocks += 1;
+                            }
+                        }
+                        idx += count;
+                        layer_done_chunks[layer] += count;
+                        layer_loaded_blocks[layer] += wave_layer_blocks;
+                        let layer_complete = layer_done_chunks[layer] == layer_total_chunks[layer];
+
+                        {
+                            let state = &mut self.layers[layer];
+                            if layer_complete {
+                                let spilled =
+                                    prompt_blocks.saturating_sub(layer_loaded_blocks[layer]);
+                                state.evicted_any = spilled > 0;
+                                let bt_runs = [(0u32, state.logical_to_slot.as_slice())];
+                                let res_runs = [(0u32, state.resident_bits.as_slice())];
+                                if let Some(ref j) = job {
+                                    // SAFETY: `wait_for_wave_layer` observed `layer_remaining[layer] == 0`,
+                                    // planes were freshly reallocated after GPU sync, and `&mut self`
+                                    // guarantees exclusive main-thread access.
+                                    unsafe {
+                                        j.upload_layer_to_planes_with_meta(
+                                            &self.planes,
+                                            layer,
+                                            &bt_runs,
+                                            &res_runs,
+                                        )?;
+                                    }
+                                }
+                                let meta = state
+                                    .meta_device
+                                    .get_mut()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                meta.dirty_bt_blocks.clear();
+                                meta.meta_full_sync = false;
+                            } else if let Some(ref j) = job {
+                                // SAFETY: Same invariants; `bt` and `res_bits` publish on final wave.
+                                unsafe {
+                                    j.upload_layer_to_planes(&self.planes, layer)?;
+                                }
+                            }
+                        }
+
+                        let byte_len = (wave_layer_blocks as u64).saturating_mul(rec_bytes as u64);
+                        self.stats.ssd_reads = self.stats.ssd_reads.saturating_add(count as u64);
+                        self.stats.ssd_read_blocks = self
+                            .stats
+                            .ssd_read_blocks
+                            .saturating_add(wave_layer_blocks as u64);
+                        self.stats.ssd_read_bytes =
+                            self.stats.ssd_read_bytes.saturating_add(byte_len);
+                        self.stats.ssd_read_micros =
+                            self.stats.ssd_read_micros.saturating_add(elapsed_us);
+                        self.stats.prefill_warm_read_blocks = self
+                            .stats
+                            .prefill_warm_read_blocks
+                            .saturating_add(wave_layer_blocks as u64);
+                    }
+                    Ok(())
+                })();
+
+                if let Some(j) = job {
+                    let finish_res = self.readers.finish_wave(j, wave_res.is_err());
+                    wave_res?;
+                    finish_res?;
+                } else {
+                    wave_res?;
+                }
+            }
+
+            // Publish empty metadata planes and eviction stats for any layer
+            // with 0 warmup chunks (e.g. `prompt_blocks == 0`).
+            for layer in 0..num_layers {
+                if layer_total_chunks[layer] == 0 {
+                    let state = &mut self.layers[layer];
+                    state.evicted_any = prompt_blocks > 0;
+                    let bt_runs = [(0u32, state.logical_to_slot.as_slice())];
+                    let res_runs = [(0u32, state.resident_bits.as_slice())];
+                    // SAFETY: Planes were freshly reallocated after GPU sync.
+                    unsafe {
+                        self.planes.write_kv_slots_and_patch_meta(
+                            layer,
+                            &[],
+                            &[],
+                            &bt_runs,
+                            &res_runs,
+                            false,
+                        )
+                    }
+                    .map_err(Error::from_reason)?;
+                    let meta = state
+                        .meta_device
+                        .get_mut()
+                        .unwrap_or_else(|e| e.into_inner());
+                    meta.dirty_bt_blocks.clear();
+                    meta.meta_full_sync = false;
+                }
+                let spilled = prompt_blocks.saturating_sub(layer_loaded_blocks[layer]);
+                self.stats.evictions = self.stats.evictions.saturating_add(spilled as u64);
+            }
         }
+
         self.layer_prefill = None;
         Ok(())
     }
@@ -3550,16 +4914,23 @@ impl SsdKvPool {
             state.index_array = None;
             state.index_dirty = false;
             state.gpu_busy = false;
+            state.mark_meta_full_sync(true);
         }
         let restore_res = if let Some(planes_mut) = Arc::get_mut(&mut self.planes) {
             match planes_mut.exit_layer_prefill() {
                 Ok(()) => {
                     // SAFETY: Checked GPU sync succeeded above, all `MxArray` views
                     // were dropped, and `&mut self` guarantees exclusive CPU access.
-                    unsafe {
-                        planes_mut.zero_all();
+                    if let Err(err) = unsafe { planes_mut.zero_all() } {
+                        let msg = format!(
+                            "SsdKvPool::abort_layer_prefill: failed to clear KV planes: {err}"
+                        );
+                        self.planes_corrupted = true;
+                        self.writer.mark_unusable(msg.clone());
+                        Err(Error::from_reason(msg))
+                    } else {
+                        Ok(())
                     }
-                    Ok(())
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -3568,8 +4939,11 @@ impl SsdKvPool {
                     // SAFETY: Checked GPU sync succeeded above, all `MxArray` views
                     // were dropped, and `&mut self` guarantees exclusive CPU access;
                     // `zero_all` safely zeroes remaining index buffers when `kv` is `None`.
-                    unsafe {
-                        planes_mut.zero_all();
+                    if let Err(zerr) = unsafe { planes_mut.zero_all() } {
+                        self.planes_corrupted = true;
+                        self.writer.mark_unusable(format!(
+                            "SsdKvPool::abort_layer_prefill: failed to clear remaining planes: {zerr}"
+                        ));
                     }
                     Err(Error::from_reason(format!(
                         "SsdKvPool::abort_layer_prefill: failed to restore normal KV planes: {err}"
@@ -3587,6 +4961,7 @@ impl SsdKvPool {
         };
         self.layer_prefill = None;
         self.tokens.clear();
+        self.layer_residency_price.fill(0.0);
         let hot = self.hot_slots;
         for state in &mut self.layers {
             state.reset(hot);
@@ -3610,6 +4985,30 @@ impl SsdKvPool {
         total_logical_blocks: usize,
         write_pos_range: Option<(usize, usize)>,
         min_write_headroom: usize,
+    ) -> Result<PendingSsdPrefetchWave> {
+        self.begin_async_prefetch_wave_with_sync_hint(
+            base,
+            layer_requests,
+            total_logical_blocks,
+            write_pos_range,
+            min_write_headroom,
+            false,
+        )
+    }
+
+    /// Variant of [`Self::begin_async_prefetch_wave`] that accepts
+    /// `already_synced_active_stream`: when `true` and
+    /// [`Self::all_layers_writers_and_readers_submitted`] holds (e.g. right
+    /// after a batched `sel_next` D2H call synchronized `default_stream(Gpu)`),
+    /// skips issuing a redundant second GPU stream synchronization.
+    pub fn begin_async_prefetch_wave_with_sync_hint(
+        &mut self,
+        base: usize,
+        layer_requests: &[(usize, &[u32])],
+        total_logical_blocks: usize,
+        write_pos_range: Option<(usize, usize)>,
+        min_write_headroom: usize,
+        already_synced_active_stream: bool,
     ) -> Result<PendingSsdPrefetchWave> {
         if self.layer_prefill.is_some() {
             return Err(Error::from_reason(
@@ -3675,11 +5074,26 @@ impl SsdKvPool {
             (0..num_layers).map(|_| None).collect();
         let mut all_runs: Vec<ReadRun> = Vec::new();
         let mut layer_counts: Vec<usize> = vec![0; num_layers];
+        let mut layer_step_misses: Vec<(usize, usize)> = Vec::with_capacity(order.len());
+        let batch_rows = write_pos_range.map_or(1, |(_, rows)| rows.max(1));
         let target_free = self.pre_evict_headroom().max(min_write_headroom);
-        let mut rec_buf = [0u8; SSD_KV_RECORD_BYTES];
+        let rec_bytes = self.format.record_bytes();
+        let mut rec_buf = vec![0u8; rec_bytes];
+
+        let pre_synced =
+            already_synced_active_stream && self.all_layers_writers_and_readers_submitted();
+        if pre_synced {
+            for state in &mut self.layers {
+                state.pending_writers.clear();
+                state.pending_readers.clear();
+                state.current_kv_views = None;
+                state.index_dirty = false;
+                state.gpu_busy = false;
+            }
+        }
 
         let build_res = (|| -> Result<()> {
-            let mut synced_gpu = false;
+            let mut synced_gpu = pre_synced;
             for req_idx in order {
                 let (layer, predicted_blocks) = layer_requests[req_idx];
 
@@ -3715,6 +5129,7 @@ impl SsdKvPool {
 
                 let mut cold_predicted: Vec<u32> = Vec::new();
                 let mut cold_writes: Vec<(u32, bool)> = Vec::new();
+                let mut layer_miss_count = 0usize;
                 {
                     let state = &mut self.layers[layer];
                     for &b in &unique_predicted {
@@ -3735,6 +5150,7 @@ impl SsdKvPool {
                                     self.stats.layer_hits[layer].saturating_add(1);
                             }
                         } else {
+                            layer_miss_count += 1;
                             if layer < self.stats.layer_misses.len() {
                                 self.stats.layer_misses[layer] =
                                     self.stats.layer_misses[layer].saturating_add(1);
@@ -3769,6 +5185,7 @@ impl SsdKvPool {
                         }
                     }
                 }
+                layer_step_misses.push((layer, layer_miss_count));
 
                 let total_missing = cold_predicted.len() + cold_writes.len();
                 let free_now = self.layers[layer].free_slots.len();
@@ -3779,7 +5196,11 @@ impl SsdKvPool {
 
                 if (needs_eviction || needs_cpu_plane_write || needs_headroom_evict) && !synced_gpu
                 {
-                    self.sync_all_layers_gpu(false, "qwen4::ssd_kv::begin_async_prefetch_wave")?;
+                    self.sync_all_layers_gpu(
+                        false,
+                        false,
+                        "qwen4::ssd_kv::begin_async_prefetch_wave",
+                    )?;
                     synced_gpu = true;
                 }
 
@@ -3828,19 +5249,13 @@ impl SsdKvPool {
                 }
 
                 let mut disk_misses: Vec<(u32, u32)> = Vec::new();
+                let mut inflight_slots: Vec<u32> = Vec::new();
+                let mut inflight_bytes: Vec<u8> = Vec::new();
                 for &(b, slot) in &to_load {
                     match self.writer.lookup_in_flight(layer, b, &mut rec_buf) {
                         Ok(true) => {
-                            // SAFETY: `layer`'s own GPU arrays were evaluated above and
-                            // `&mut self` guarantees exclusive CPU access before starting
-                            // the wave `ReadJob`.
-                            if let Err(err) =
-                                unsafe { self.planes.write_kv_slot(layer, slot, &rec_buf) }
-                                    .map_err(Error::from_reason)
-                            {
-                                self.release_unmapped_slots(layer, &allocated);
-                                return Err(err);
-                            }
+                            inflight_slots.push(slot);
+                            inflight_bytes.extend_from_slice(&rec_buf);
                             self.stats.inflight_hits = self.stats.inflight_hits.saturating_add(1);
                         }
                         Ok(false) => {
@@ -3850,6 +5265,22 @@ impl SsdKvPool {
                             self.release_unmapped_slots(layer, &allocated);
                             return Err(err);
                         }
+                    }
+                }
+                if !inflight_slots.is_empty() {
+                    // SAFETY: `sync_all_layers_gpu` completed above and `&mut self`
+                    // guarantees exclusive CPU access before starting the wave `ReadJob`.
+                    if let Err(err) = unsafe {
+                        self.planes.write_kv_slots_batch_no_compute_sync(
+                            layer,
+                            &inflight_slots,
+                            &inflight_bytes,
+                        )
+                    }
+                    .map_err(Error::from_reason)
+                    {
+                        self.release_unmapped_slots(layer, &allocated);
+                        return Err(err);
                     }
                 }
 
@@ -3892,6 +5323,10 @@ impl SsdKvPool {
         if let Err(err) = build_res {
             self.release_wave_layers(&mut wave_layers);
             return Err(err);
+        }
+
+        for (layer, misses) in layer_step_misses {
+            self.update_layer_residency_price(layer, misses, batch_rows);
         }
 
         let mut layer_run_ends = vec![0usize; num_layers];
@@ -3958,79 +5393,238 @@ impl SsdKvPool {
             _ => return Ok(None),
         };
 
-        if num_runs > 0
-            && let Some(job) = self.active_wave_job.clone()
+        #[cfg(target_os = "macos")]
         {
-            let t_wait = Instant::now();
-            let res = self.readers.wait_for_wave_layer(&job, layer);
-            drop(job);
-            let wait_us = t_wait.elapsed().as_micros() as u64;
-            match res {
-                Ok(elapsed_us) => {
-                    self.stats.async_wait_micros =
-                        self.stats.async_wait_micros.saturating_add(wait_us);
-                    self.stats.ssd_reads = self.stats.ssd_reads.saturating_add(num_runs);
-                    self.stats.ssd_read_blocks =
-                        self.stats.ssd_read_blocks.saturating_add(num_blocks);
-                    self.stats.ssd_read_bytes = self
-                        .stats
-                        .ssd_read_bytes
-                        .saturating_add(num_blocks.saturating_mul(SSD_KV_RECORD_BYTES as u64));
-                    self.stats.ssd_read_micros =
-                        self.stats.ssd_read_micros.saturating_add(elapsed_us);
-                }
-                Err(err) => {
-                    // `wait_for_wave_layer` already waited for `layer_remaining[layer] == 0`
-                    // so releasing `layer`'s slots here cannot race with any worker.
-                    if let Some(failed) = slot_opt.take() {
-                        let mut all_slots: Vec<u32> =
-                            Vec::with_capacity(failed.mapped.len() + failed.write_slots.len());
-                        all_slots.extend(failed.mapped.iter().map(|&(_, s)| s));
-                        all_slots.extend(failed.write_slots.iter().map(|&(_, s)| s));
-                        self.release_unmapped_slots(layer, &all_slots);
+            if num_runs > 0
+                && let Some(job) = self.active_wave_job.clone()
+            {
+                let t_wait = Instant::now();
+                let res = self.readers.wait_for_wave_layer(&job, layer);
+                drop(job);
+                let wait_us = t_wait.elapsed().as_micros() as u64;
+                let rec_bytes = self.format.record_bytes() as u64;
+                match res {
+                    Ok(elapsed_us) => {
+                        self.stats.async_wait_micros =
+                            self.stats.async_wait_micros.saturating_add(wait_us);
+                        self.stats.ssd_reads = self.stats.ssd_reads.saturating_add(num_runs);
+                        self.stats.ssd_read_blocks =
+                            self.stats.ssd_read_blocks.saturating_add(num_blocks);
+                        self.stats.ssd_read_bytes = self
+                            .stats
+                            .ssd_read_bytes
+                            .saturating_add(num_blocks.saturating_mul(rec_bytes));
+                        self.stats.ssd_read_micros =
+                            self.stats.ssd_read_micros.saturating_add(elapsed_us);
                     }
-                    return Err(err);
+                    Err(err) => {
+                        // `wait_for_wave_layer` already waited for `layer_remaining[layer] == 0`
+                        // so releasing `layer`'s slots here cannot race with any worker.
+                        if let Some(failed) = slot_opt.take() {
+                            let mut all_slots: Vec<u32> =
+                                Vec::with_capacity(failed.mapped.len() + failed.write_slots.len());
+                            all_slots.extend(failed.mapped.iter().map(|&(_, s)| s));
+                            all_slots.extend(failed.write_slots.iter().map(|&(_, s)| s));
+                            self.release_unmapped_slots(layer, &all_slots);
+                        }
+                        return Err(err);
+                    }
                 }
             }
+
+            let Some(mut entry) = slot_opt.take() else {
+                return Ok(None);
+            };
+            entry.committed = true;
+            let touched_planes = !entry.mapped.is_empty() || !entry.write_slots.is_empty();
+            let state = &mut self.layers[layer];
+            for (b, slot) in entry.mapped {
+                let s = slot as usize;
+                if state.pinned[s] == 2 {
+                    state.reserved_count = state.reserved_count.saturating_sub(1);
+                }
+                state.logical_to_slot[b as usize] = slot as i32;
+                state.slot_to_logical[s] = b as i32;
+                state.set_resident_bit(b as usize);
+                state.dirty[s] = 0;
+                state.referenced[s] = 1;
+                state.pinned[s] = 1;
+                state.lru_touch(slot);
+            }
+            for (b, slot) in entry.write_slots {
+                let s = slot as usize;
+                if state.pinned[s] == 2 {
+                    state.reserved_count = state.reserved_count.saturating_sub(1);
+                }
+                state.logical_to_slot[b as usize] = slot as i32;
+                state.slot_to_logical[s] = b as i32;
+                state.set_resident_bit(b as usize);
+                state.dirty[s] = 1;
+                state.referenced[s] = 1;
+                state.pinned[s] = 1;
+                state.lru_touch(slot);
+            }
+            debug_assert_eq!(state.reserved_count, 0);
+            if touched_planes {
+                state.current_kv_views = None;
+            }
+            Ok(Some(num_blocks as usize))
         }
 
-        let Some(mut entry) = slot_opt.take() else {
-            return Ok(None);
-        };
-        entry.committed = true;
-        let touched_planes = !entry.mapped.is_empty() || !entry.write_slots.is_empty();
-        let state = &mut self.layers[layer];
-        for (b, slot) in entry.mapped {
-            let s = slot as usize;
-            if state.pinned[s] == 2 {
-                state.reserved_count = state.reserved_count.saturating_sub(1);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let t_wait = Instant::now();
+            let wave_job = if num_runs > 0 {
+                self.active_wave_job.clone()
+            } else {
+                None
+            };
+            let elapsed_us = if let Some(ref job) = wave_job {
+                match self.readers.wait_for_wave_layer(job, layer) {
+                    Ok(us) => us,
+                    Err(err) => {
+                        drop(wave_job);
+                        // `wait_for_wave_layer` already waited for `layer_remaining[layer] == 0`
+                        // so releasing `layer`'s slots here cannot race with any worker.
+                        if let Some(failed) = slot_opt.take() {
+                            let mut all_slots: Vec<u32> =
+                                Vec::with_capacity(failed.mapped.len() + failed.write_slots.len());
+                            all_slots.extend(failed.mapped.iter().map(|&(_, s)| s));
+                            all_slots.extend(failed.write_slots.iter().map(|&(_, s)| s));
+                            self.release_unmapped_slots(layer, &all_slots);
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                0
+            };
+
+            let Some(mut entry) = slot_opt.take() else {
+                return Ok(None);
+            };
+            entry.committed = true;
+            let touched_planes = !entry.mapped.is_empty() || !entry.write_slots.is_empty();
+
+            // Commit `mapped` and `write_slots` into host `logical_to_slot` /
+            // `resident_bits` BEFORE H2D so we can coalesce all KV slots + all
+            // `bt` / `res_bits` delta patches (from both `begin_async_prefetch_wave`
+            // evictions and this layer's faults/writes) into ONE single
+            // `write_kv_slots_and_patch_meta(..., false)` call.
+            {
+                let state = &mut self.layers[layer];
+                for &(b, slot) in &entry.mapped {
+                    let s = slot as usize;
+                    if state.pinned[s] == 2 {
+                        state.reserved_count = state.reserved_count.saturating_sub(1);
+                    }
+                    state.logical_to_slot[b as usize] = slot as i32;
+                    state.slot_to_logical[s] = b as i32;
+                    state.set_resident_bit(b as usize);
+                    state.dirty[s] = 0;
+                    state.referenced[s] = 1;
+                    state.pinned[s] = 1;
+                    state.lru_touch(slot);
+                }
+                for &(b, slot) in &entry.write_slots {
+                    let s = slot as usize;
+                    if state.pinned[s] == 2 {
+                        state.reserved_count = state.reserved_count.saturating_sub(1);
+                    }
+                    state.logical_to_slot[b as usize] = slot as i32;
+                    state.slot_to_logical[s] = b as i32;
+                    state.set_resident_bit(b as usize);
+                    state.dirty[s] = 1;
+                    state.referenced[s] = 1;
+                    state.pinned[s] = 1;
+                    state.lru_touch(slot);
+                }
             }
-            state.logical_to_slot[b as usize] = slot as i32;
-            state.slot_to_logical[s] = b as i32;
-            state.set_resident_bit(b as usize);
-            state.dirty[s] = 0;
-            state.referenced[s] = 1;
-            state.pinned[s] = 1;
-            state.lru_touch(slot);
-        }
-        for (b, slot) in entry.write_slots {
-            let s = slot as usize;
-            if state.pinned[s] == 2 {
-                state.reserved_count = state.reserved_count.saturating_sub(1);
+
+            let upload_res = {
+                let state = &mut self.layers[layer];
+                let mut meta = state.meta_device.lock().unwrap_or_else(|e| e.into_inner());
+                let (bt_runs, res_runs) = collect_meta_patch_runs(
+                    &state.logical_to_slot,
+                    &state.resident_bits,
+                    &mut meta,
+                );
+                let res = if let Some(ref job) = wave_job {
+                    // SAFETY: `wait_for_wave_layer` observed `layer_remaining[layer] == 0`,
+                    // GPU work for `layer` was synchronized in `begin_async_prefetch_wave`
+                    // with disjoint target slots/meta planes, and this runs on the main thread.
+                    unsafe {
+                        job.upload_layer_to_planes_with_meta(
+                            &self.planes,
+                            layer,
+                            &bt_runs,
+                            &res_runs,
+                        )
+                    }
+                } else if !bt_runs.is_empty() || !res_runs.is_empty() {
+                    // SAFETY: `begin_async_prefetch_wave` synchronized GPU work for `layer`
+                    // before Layer 0 started, and `layer`'s `bt`/`res_bits` planes are
+                    // disjoint from earlier layers executing on `gpu_stream`.
+                    unsafe {
+                        self.planes.write_kv_slots_and_patch_meta(
+                            layer,
+                            &[],
+                            &[],
+                            &bt_runs,
+                            &res_runs,
+                            false,
+                        )
+                    }
+                    .map_err(Error::from_reason)
+                } else {
+                    Ok(())
+                };
+                if res.is_ok() {
+                    meta.dirty_bt_blocks.clear();
+                    meta.meta_full_sync = false;
+                }
+                res
+            };
+            drop(wave_job);
+
+            if let Err(err) = upload_res {
+                // Roll back newly mapped slots cleanly and force full meta resync on next use.
+                let state = &mut self.layers[layer];
+                for &(b, slot) in entry.mapped.iter().chain(entry.write_slots.iter()) {
+                    let s = slot as usize;
+                    state.logical_to_slot[b as usize] = -1;
+                    state.clear_resident_bit(b as usize);
+                    state.slot_to_logical[s] = -1;
+                    state.dirty[s] = 0;
+                    state.referenced[s] = 0;
+                    state.pinned[s] = 0;
+                    state.lru_remove(slot);
+                    state.free_slots.push(slot);
+                }
+                state.mark_meta_full_sync(false);
+                return Err(err);
             }
-            state.logical_to_slot[b as usize] = slot as i32;
-            state.slot_to_logical[s] = b as i32;
-            state.set_resident_bit(b as usize);
-            state.dirty[s] = 1;
-            state.referenced[s] = 1;
-            state.pinned[s] = 1;
-            state.lru_touch(slot);
+
+            if num_runs > 0 {
+                let wait_us = t_wait.elapsed().as_micros() as u64;
+                let rec_bytes = self.format.record_bytes() as u64;
+                self.stats.async_wait_micros = self.stats.async_wait_micros.saturating_add(wait_us);
+                self.stats.ssd_reads = self.stats.ssd_reads.saturating_add(num_runs);
+                self.stats.ssd_read_blocks = self.stats.ssd_read_blocks.saturating_add(num_blocks);
+                self.stats.ssd_read_bytes = self
+                    .stats
+                    .ssd_read_bytes
+                    .saturating_add(num_blocks.saturating_mul(rec_bytes));
+                self.stats.ssd_read_micros = self.stats.ssd_read_micros.saturating_add(elapsed_us);
+            }
+
+            let state = &mut self.layers[layer];
+            debug_assert_eq!(state.reserved_count, 0);
+            if touched_planes {
+                state.current_kv_views = None;
+            }
+            Ok(Some(num_blocks as usize))
         }
-        debug_assert_eq!(state.reserved_count, 0);
-        if touched_planes {
-            state.current_kv_views = None;
-        }
-        Ok(Some(num_blocks as usize))
     }
 
     /// Close a [`PendingSsdPrefetchWave`] cleanly, waiting ONCE for all workers
@@ -4170,6 +5764,21 @@ impl SsdKvPool {
         Ok(written)
     }
 
+    fn maybe_dequant_index_rows(&self, layer: usize, rows: MxArray) -> Result<MxArray> {
+        if !self.format.index_is_fp8() {
+            return Ok(rows);
+        }
+        // SAFETY: `rows` is a valid owning `MxArray` of dtype `uint8` (FP8 E4M3);
+        // returns null on non-CUDA builds or error.
+        let raw = unsafe { mlx_sys::mlx_paged_index_dequant_fp8_cuda(rows.as_raw_ptr()) };
+        if raw.is_null() {
+            return Err(Error::from_reason(format!(
+                "SsdKvPool::index_rows: FP8 E4M3 dequantization failed (layer {layer})"
+            )));
+        }
+        MxArray::from_handle(raw, "ssd_kv_index_dequant_fp8_cuda")
+    }
+
     pub fn index_rows(&mut self, layer: usize, num_blocks: u32) -> Result<MxArray> {
         self.validate_layer(layer, "SsdKvPool::index_rows")?;
         let total_rows =
@@ -4180,9 +5789,10 @@ impl SsdKvPool {
             )));
         }
         let plane = self.index_pool_array(layer)?;
-        plane
+        let sliced = plane
             .reshape(&[total_rows, SSD_KV_INDEX_DIM as i64])?
-            .slice_axis(0, 0, i64::from(num_blocks))
+            .slice_axis(0, 0, i64::from(num_blocks))?;
+        self.maybe_dequant_index_rows(layer, sliced)
     }
 
     /// Read-only `&self` variant of [`Self::index_rows`] for callers without `&mut self`.
@@ -4205,44 +5815,36 @@ impl SsdKvPool {
                 .map_err(Error::from_reason)?;
             MxArray::from_handle(raw, "ssd_kv_index_view_ref")?
         };
-        plane
+        let sliced = plane
             .reshape(&[total_rows, SSD_KV_INDEX_DIM as i64])?
-            .slice_axis(0, 0, i64::from(num_blocks))
+            .slice_axis(0, 0, i64::from(num_blocks))?;
+        self.maybe_dequant_index_rows(layer, sliced)
     }
 
-    pub fn kv_pool_arrays(&mut self, layer: usize) -> Result<(MxArray, MxArray, MxArray, MxArray)> {
-        self.validate_layer(layer, "SsdKvPool::kv_pool_arrays")?;
-        if !self.in_layer_prefill() {
-            self.ensure_normal_kv_planes("SsdKvPool::kv_pool_arrays")?;
+    /// Optional scale plane views `(k_scales, v_scales)` for `layer`, returning
+    /// `Ok(None)` when `!self.format.has_scales()` (e.g. [`SsdKvFormat::Bf16`]).
+    pub fn opt_scale_arrays(&self, layer: usize) -> Result<Option<(MxArray, MxArray)>> {
+        self.validate_layer(layer, "SsdKvPool::opt_scale_arrays")?;
+        self.ensure_not_warm_incomplete("SsdKvPool::opt_scale_arrays")?;
+        if !self.in_layer_prefill() && !self.planes.has_all_normal_kv_planes() {
+            return Err(Error::from_reason(
+                "SsdKvPool::opt_scale_arrays: normal KV planes are missing; call reset() or replace SsdKvPool"
+                    .to_string(),
+            ));
         }
-        if let Some(views) = &self.layers[layer].current_kv_views {
-            return Ok(views.clone());
+        if !self.format.has_scales() {
+            return Ok(None);
         }
-        self.fresh_kv_pool_arrays(layer)
-    }
-
-    pub fn fresh_kv_pool_arrays(
-        &mut self,
-        layer: usize,
-    ) -> Result<(MxArray, MxArray, MxArray, MxArray)> {
-        self.validate_layer(layer, "SsdKvPool::fresh_kv_pool_arrays")?;
-        if !self.in_layer_prefill() {
-            self.ensure_normal_kv_planes("SsdKvPool::fresh_kv_pool_arrays")?;
+        if let Some((_, _, Some((ks, vs)))) = &self.layers[layer].current_kv_views {
+            return Ok(Some((ks.clone(), vs.clone())));
         }
-        let k_raw = self
+        let Some((ks_raw, vs_raw)) = self
             .planes
-            .key_array_raw(layer)
-            .map_err(Error::from_reason)?;
-        let k = MxArray::from_handle(k_raw, "ssd_kv_key_view")?;
-        let v_raw = self
-            .planes
-            .value_array_raw(layer)
-            .map_err(Error::from_reason)?;
-        let v = MxArray::from_handle(v_raw, "ssd_kv_value_view")?;
-        let (ks_raw, vs_raw) = self
-            .planes
-            .scale_arrays_raw(layer)
-            .map_err(Error::from_reason)?;
+            .opt_scale_arrays_raw(layer)
+            .map_err(Error::from_reason)?
+        else {
+            return Ok(None);
+        };
         let ks = match MxArray::from_handle(ks_raw, "ssd_kv_k_scale_view") {
             Ok(arr) => arr,
             Err(err) => {
@@ -4254,9 +5856,114 @@ impl SsdKvPool {
             }
         };
         let vs = MxArray::from_handle(vs_raw, "ssd_kv_v_scale_view")?;
-        let views = (k, v, ks, vs);
+        Ok(Some((ks, vs)))
+    }
+
+    /// Format-aware KV plane views `(key, value, Option<(k_scales, v_scales)>)`,
+    /// supporting both scaled (`Int8`, `Nvfp4`) and scaleless (`Bf16`) formats.
+    pub fn kv_pool_arrays_opt(
+        &mut self,
+        layer: usize,
+    ) -> Result<(MxArray, MxArray, Option<(MxArray, MxArray)>)> {
+        self.validate_layer(layer, "SsdKvPool::kv_pool_arrays_opt")?;
+        if !self.in_layer_prefill() {
+            self.ensure_normal_kv_planes("SsdKvPool::kv_pool_arrays_opt")?;
+        }
+        if let Some(views) = &self.layers[layer].current_kv_views {
+            return Ok(views.clone());
+        }
+        self.fresh_kv_pool_arrays_opt(layer)
+    }
+
+    /// Fresh format-aware KV plane views `(key, value, Option<(k_scales, v_scales)>)`.
+    pub fn fresh_kv_pool_arrays_opt(
+        &mut self,
+        layer: usize,
+    ) -> Result<(MxArray, MxArray, Option<(MxArray, MxArray)>)> {
+        self.validate_layer(layer, "SsdKvPool::fresh_kv_pool_arrays_opt")?;
+        if !self.in_layer_prefill() {
+            self.ensure_normal_kv_planes("SsdKvPool::fresh_kv_pool_arrays_opt")?;
+        }
+        let k_raw = self
+            .planes
+            .key_array_raw(layer)
+            .map_err(Error::from_reason)?;
+        let k = MxArray::from_handle(k_raw, "ssd_kv_key_view")?;
+        let v_raw = self
+            .planes
+            .value_array_raw(layer)
+            .map_err(Error::from_reason)?;
+        let v = MxArray::from_handle(v_raw, "ssd_kv_value_view")?;
+        let scales = match self
+            .planes
+            .opt_scale_arrays_raw(layer)
+            .map_err(Error::from_reason)?
+        {
+            Some((ks_raw, vs_raw)) => {
+                let ks = match MxArray::from_handle(ks_raw, "ssd_kv_k_scale_view") {
+                    Ok(arr) => arr,
+                    Err(err) => {
+                        // SAFETY: `vs_raw` is uniquely owned here and not yet adopted.
+                        unsafe {
+                            mlx_sys::mlx_array_delete(vs_raw);
+                        }
+                        return Err(err);
+                    }
+                };
+                let vs = MxArray::from_handle(vs_raw, "ssd_kv_v_scale_view")?;
+                Some((ks, vs))
+            }
+            None => None,
+        };
+        let views = (k, v, scales);
         self.layers[layer].current_kv_views = Some(views.clone());
         Ok(views)
+    }
+
+    pub fn kv_pool_arrays(&mut self, layer: usize) -> Result<(MxArray, MxArray, MxArray, MxArray)> {
+        let (k, v, scales) = self.kv_pool_arrays_opt(layer)?;
+        let (ks, vs) = scales.ok_or_else(|| {
+            Error::from_reason(format!(
+                "SsdKvPool::kv_pool_arrays: format {:?} has no scale planes; use kv_pool_arrays_opt",
+                self.format
+            ))
+        })?;
+        Ok((k, v, ks, vs))
+    }
+
+    pub fn fresh_kv_pool_arrays(
+        &mut self,
+        layer: usize,
+    ) -> Result<(MxArray, MxArray, MxArray, MxArray)> {
+        let (k, v, scales) = self.fresh_kv_pool_arrays_opt(layer)?;
+        let (ks, vs) = scales.ok_or_else(|| {
+            Error::from_reason(format!(
+                "SsdKvPool::fresh_kv_pool_arrays: format {:?} has no scale planes; use fresh_kv_pool_arrays_opt",
+                self.format
+            ))
+        })?;
+        Ok((k, v, ks, vs))
+    }
+
+    /// Format-aware commit of GPU-written KV planes `(k, v, optional scales)`.
+    pub fn commit_kv_write_opt(
+        &mut self,
+        layer: usize,
+        k: MxArray,
+        v: MxArray,
+        scales: Option<(MxArray, MxArray)>,
+    ) {
+        let Some(state) = self.layers.get_mut(layer) else {
+            return;
+        };
+        state.current_kv_views = Some((k.clone(), v.clone(), scales.clone()));
+        state.pending_writers.push(k);
+        state.pending_writers.push(v);
+        if let Some((ks, vs)) = scales {
+            state.pending_writers.push(ks);
+            state.pending_writers.push(vs);
+        }
+        state.gpu_busy = true;
     }
 
     pub fn commit_kv_write(
@@ -4267,15 +5974,7 @@ impl SsdKvPool {
         ks: MxArray,
         vs: MxArray,
     ) {
-        let Some(state) = self.layers.get_mut(layer) else {
-            return;
-        };
-        state.current_kv_views = Some((k.clone(), v.clone(), ks.clone(), vs.clone()));
-        state.pending_writers.push(k);
-        state.pending_writers.push(v);
-        state.pending_writers.push(ks);
-        state.pending_writers.push(vs);
-        state.gpu_busy = true;
+        self.commit_kv_write_opt(layer, k, v, Some((ks, vs)));
     }
 
     pub fn record_kv_reader(&mut self, layer: usize, out: &MxArray) {
@@ -4672,21 +6371,16 @@ impl SsdKvPool {
             let headroom = self.pre_evict_headroom();
             self.top_up_pre_evict_headroom(layer, headroom);
 
+            let rec_bytes = self.format.record_bytes();
             let mut disk_misses: Vec<(u32, u32)> = Vec::new();
-            let mut rec_buf = [0u8; SSD_KV_RECORD_BYTES];
+            let mut inflight_slots: Vec<u32> = Vec::new();
+            let mut inflight_bytes: Vec<u8> = Vec::new();
+            let mut rec_buf = vec![0u8; rec_bytes];
             for (&b, &slot) in missing.iter().zip(allocated.iter()) {
                 match self.writer.lookup_in_flight(layer, b, &mut rec_buf) {
                     Ok(true) => {
-                        // SAFETY: `sync_layer_before_cpu_touch(layer)` completed all
-                        // GPU work on `layer`, and `&mut self` guarantees exclusive
-                        // CPU access on this thread (no `ReadPool` job is running).
-                        if let Err(err) =
-                            unsafe { self.planes.write_kv_slot(layer, slot, &rec_buf) }
-                                .map_err(Error::from_reason)
-                        {
-                            self.release_unmapped_slots(layer, &allocated);
-                            return Err(err);
-                        }
+                        inflight_slots.push(slot);
+                        inflight_bytes.extend_from_slice(&rec_buf);
                         self.stats.inflight_hits = self.stats.inflight_hits.saturating_add(1);
                     }
                     Ok(false) => {
@@ -4696,6 +6390,23 @@ impl SsdKvPool {
                         self.release_unmapped_slots(layer, &allocated);
                         return Err(err);
                     }
+                }
+            }
+            if !inflight_slots.is_empty() {
+                // SAFETY: `sync_layer_before_cpu_touch(layer)` completed all
+                // GPU work on `layer`, and `&mut self` guarantees exclusive
+                // CPU access on this thread (no `ReadPool` job is running).
+                if let Err(err) = unsafe {
+                    self.planes.write_kv_slots_batch_no_compute_sync(
+                        layer,
+                        &inflight_slots,
+                        &inflight_bytes,
+                    )
+                }
+                .map_err(Error::from_reason)
+                {
+                    self.release_unmapped_slots(layer, &allocated);
+                    return Err(err);
                 }
             }
 
@@ -4740,7 +6451,7 @@ impl SsdKvPool {
                 self.stats.ssd_read_bytes = self
                     .stats
                     .ssd_read_bytes
-                    .saturating_add(num_blocks.saturating_mul(SSD_KV_RECORD_BYTES as u64));
+                    .saturating_add(num_blocks.saturating_mul(rec_bytes as u64));
                 self.stats.ssd_read_micros = self.stats.ssd_read_micros.saturating_add(elapsed_us);
             }
 
@@ -4798,14 +6509,78 @@ impl SsdKvPool {
                 self.max_logical_blocks
             )));
         }
-        let t_bt = Instant::now();
-        let arr = MxArray::from_int32(
-            &self.layers[layer].logical_to_slot[..total_logical_blocks],
-            &[1, total_logical_blocks as i64],
-        )?;
-        // Note: build_current_block_table takes &self; record timing inside callers if needed.
-        let _ = t_bt;
-        Ok(arr)
+        #[cfg(target_os = "macos")]
+        {
+            let state = &self.layers[layer];
+            {
+                let guard = state.cached_bt.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((cached_len, cached_arr)) = guard.as_ref()
+                    && *cached_len == total_logical_blocks
+                {
+                    return Ok(cached_arr.clone());
+                }
+            }
+            let t_bt = Instant::now();
+            let arr = from_i32_cuda_pooled(
+                &state.logical_to_slot[..total_logical_blocks],
+                &[1, total_logical_blocks as i64],
+                "ssd_kv_block_table",
+            )?;
+            *state.cached_bt.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((total_logical_blocks, arr.clone()));
+            // Note: build_current_block_table takes &self; record timing inside callers if needed.
+            let _ = t_bt;
+            Ok(arr)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.flush_layer_meta_to_device(layer)?;
+            let state = &self.layers[layer];
+            let mut meta = state.meta_device.lock().unwrap_or_else(|e| e.into_inner());
+            let bt_view = if let Some(view) = meta.bt_view.as_ref() {
+                view.clone()
+            } else {
+                let raw = self
+                    .planes
+                    .bt_array_raw(layer)
+                    .map_err(Error::from_reason)?;
+                let view = MxArray::from_handle(raw, "ssd_kv_bt_view")?;
+                meta.bt_view = Some(view.clone());
+                view
+            };
+            drop(meta);
+            bt_view.slice_axis(1, 0, total_logical_blocks as i64)
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn flush_layer_meta_to_device(&self, layer: usize) -> Result<()> {
+        let state = &self.layers[layer];
+        let mut meta = state.meta_device.lock().unwrap_or_else(|e| e.into_inner());
+        if !meta.meta_full_sync && meta.dirty_bt_blocks.is_empty() {
+            return Ok(());
+        }
+        let (bt_runs, res_runs) =
+            collect_meta_patch_runs(&state.logical_to_slot, &state.resident_bits, &mut meta);
+        if !bt_runs.is_empty() || !res_runs.is_empty() {
+            // SAFETY: `self.planes` owns `layer`'s persistent `bt`/`res_bits` planes;
+            // `sync_compute_stream = state.gpu_busy` synchronizes MLX's default GPU
+            // stream whenever prior kernels on `layer` may still read `bt`/`res_bits`.
+            unsafe {
+                self.planes.write_kv_slots_and_patch_meta(
+                    layer,
+                    &[],
+                    &[],
+                    &bt_runs,
+                    &res_runs,
+                    state.gpu_busy,
+                )
+            }
+            .map_err(Error::from_reason)?;
+        }
+        meta.dirty_bt_blocks.clear();
+        meta.meta_full_sync = false;
+        Ok(())
     }
 
     pub fn unpin_layer(&mut self, layer: usize) {
@@ -4838,7 +6613,7 @@ impl SsdKvPool {
         self.invalidate_inflight_prefetches();
         self.stats.rollback_calls = self.stats.rollback_calls.saturating_add(1);
         let t_rb0 = Instant::now();
-        self.sync_all_layers_gpu(false, "qwen4::ssd_kv::rollback")?;
+        self.sync_all_layers_gpu(false, true, "qwen4::ssd_kv::rollback")?;
         self.stats.rollback_sync_micros = self
             .stats
             .rollback_sync_micros
@@ -4852,6 +6627,9 @@ impl SsdKvPool {
             .rollback_drain_micros
             .saturating_add(t_rb1.elapsed().as_micros() as u64);
         self.tokens.truncate(new_len);
+        if new_len == 0 {
+            self.layer_residency_price.fill(0.0);
+        }
 
         let max_b = self.max_logical_blocks as usize;
         for state in &mut self.layers {
@@ -4872,6 +6650,7 @@ impl SsdKvPool {
                 state.on_disk[b] = 0;
             }
             state.evicted_any = (0..keep_blocks).any(|b| state.logical_to_slot[b] < 0);
+            state.mark_meta_full_sync(false);
         }
         Ok(())
     }
@@ -4938,7 +6717,7 @@ impl SsdKvPool {
     /// mutating layer tables.
     pub fn quiesce_for_reset(&mut self) -> Result<()> {
         self.invalidate_inflight_prefetches();
-        self.sync_all_layers_gpu(false, "qwen4::ssd_kv::quiesce")?;
+        self.sync_all_layers_gpu(false, true, "qwen4::ssd_kv::quiesce")?;
         self.writer.drain()
     }
 
@@ -4966,6 +6745,7 @@ impl SsdKvPool {
         }
         for state in &mut self.layers {
             state.index_array = None;
+            state.mark_meta_full_sync(true);
         }
         if self.layer_prefill.is_some() || !self.planes.has_all_normal_kv_planes() {
             let planes_mut = Arc::get_mut(&mut self.planes).ok_or_else(|| {
@@ -4987,10 +6767,14 @@ impl SsdKvPool {
         // and drained async write-behind, all `index_array` views were dropped,
         // and `&mut self` guarantees no `ReadPool` job or other CPU thread
         // accesses `self.planes`.
-        unsafe {
-            self.planes.zero_all();
+        if let Err(err) = unsafe { self.planes.zero_all() } {
+            let msg = format!("SsdKvPool::reset_cancellable: device clear failed: {err}");
+            self.planes_corrupted = true;
+            self.writer.mark_unusable(msg.clone());
+            return Err(Error::from_reason(msg));
         }
         self.tokens.clear();
+        self.layer_residency_price.fill(0.0);
         let hot = self.hot_slots;
         for state in &mut self.layers {
             state.reset(hot);
@@ -5012,6 +6796,11 @@ impl SsdKvPool {
     // ------------------------------------------------------------------------
 
     fn validate_layer(&self, layer: usize, ctx: &str) -> Result<()> {
+        if self.planes_corrupted {
+            return Err(Error::from_reason(format!(
+                "{ctx}: SsdKvPool planes corrupted after failed device clear"
+            )));
+        }
         if layer >= self.layers.len() {
             return Err(Error::from_reason(format!(
                 "{ctx}: layer {layer} out of range (num_layers = {})",
@@ -5021,7 +6810,12 @@ impl SsdKvPool {
         Ok(())
     }
 
-    fn sync_all_layers_gpu(&mut self, clear_index_arrays: bool, context: &str) -> Result<()> {
+    fn sync_all_layers_gpu(
+        &mut self,
+        clear_index_arrays: bool,
+        sync_generation_stream: bool,
+        context: &str,
+    ) -> Result<()> {
         let t_sync = Instant::now();
         let mut to_eval: Vec<MxArray> = Vec::new();
         for state in &self.layers {
@@ -5045,7 +6839,13 @@ impl SsdKvPool {
             let refs: Vec<&MxArray> = to_eval.iter().collect();
             MxArray::eval_arrays(&refs)?;
         }
-        crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(context)?;
+        if sync_generation_stream {
+            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(context)?;
+        } else {
+            crate::transformer::paged_kv_cache_adapter::synchronize_active_gpu_stream_checked(
+                context,
+            )?;
+        }
         self.stats.gpu_syncs = self.stats.gpu_syncs.saturating_add(1);
         self.stats.gpu_sync_micros = self
             .stats
@@ -5065,7 +6865,8 @@ impl SsdKvPool {
     }
 
     fn fault_single_block_into_slot(&mut self, layer: usize, block: u32, slot: u32) -> Result<()> {
-        let mut rec = [0u8; SSD_KV_RECORD_BYTES];
+        let rec_bytes = self.format.record_bytes();
+        let mut rec = vec![0u8; rec_bytes];
         if self.writer.lookup_in_flight(layer, block, &mut rec)? {
             self.stats.inflight_hits = self.stats.inflight_hits.saturating_add(1);
         } else {
@@ -5079,16 +6880,17 @@ impl SsdKvPool {
             let elapsed_us = t0.elapsed().as_micros() as u64;
             self.stats.ssd_reads = self.stats.ssd_reads.saturating_add(1);
             self.stats.ssd_read_blocks = self.stats.ssd_read_blocks.saturating_add(1);
-            self.stats.ssd_read_bytes = self
-                .stats
-                .ssd_read_bytes
-                .saturating_add(SSD_KV_RECORD_BYTES as u64);
+            self.stats.ssd_read_bytes = self.stats.ssd_read_bytes.saturating_add(rec_bytes as u64);
             self.stats.ssd_read_micros = self.stats.ssd_read_micros.saturating_add(elapsed_us);
         }
         // SAFETY: Callers (`prepare_write_blocks`, `prepare_write_single`) ran
         // `sync_layer_before_cpu_touch(layer)` whenever `needs_partial_fault`
         // holds, and `&mut self` guarantees exclusive CPU access to `(layer, slot)`.
-        unsafe { self.planes.write_kv_slot(layer, slot, &rec) }.map_err(Error::from_reason)
+        unsafe {
+            self.planes
+                .write_kv_slots_batch_no_compute_sync(layer, &[slot], &rec)
+        }
+        .map_err(Error::from_reason)
     }
 
     fn release_unmapped_slots(&mut self, layer: usize, slots: &[u32]) {
@@ -5209,7 +7011,7 @@ impl SsdKvPool {
                 new_hand = hand;
             }
 
-            // Pack and submit dirty victims in bounded chunks (`<= MAX_WRITE_BATCH_BLOCKS`),
+            // Pack and submit dirty victims in bounded chunks (`<= max_write_batch_blocks`),
             // reserving staging budget BEFORE allocating each chunk's `Vec<u8>` so
             // live producer + queued/active write-behind memory stays <= 16 MiB.
             let mut dirty_victims: Vec<(u32, u32)> = victims
@@ -5221,9 +7023,11 @@ impl SsdKvPool {
 
             if !dirty_victims.is_empty() {
                 dirty_victims.sort_unstable_by_key(|&(logical, _)| logical);
+                let rec_bytes = self.format.record_bytes();
+                let write_batch_blocks = max_write_batch_blocks(self.format);
 
-                for chunk in dirty_victims.chunks(MAX_WRITE_BATCH_BLOCKS) {
-                    let chunk_bytes_usize = chunk.len() * SSD_KV_RECORD_BYTES;
+                for chunk in dirty_victims.chunks(write_batch_blocks) {
+                    let chunk_bytes_usize = chunk.len() * rec_bytes;
                     let chunk_bytes = chunk_bytes_usize as u64;
 
                     let lease = match self.writer.reserve_staging(chunk_bytes) {
@@ -5237,35 +7041,27 @@ impl SsdKvPool {
                     };
 
                     let mut data = vec![0u8; chunk_bytes_usize];
+                    let slots: Vec<u32> = chunk.iter().map(|&(_, slot)| slot).collect();
+                    // SAFETY: Callers synchronized GPU streams for `layer` via
+                    // `sync_layer_before_cpu_touch(layer)` or `sync_all_layers_gpu`
+                    // whenever eviction is required, and `&mut self` guarantees
+                    // exclusive CPU access to `self.planes` while packing dirty victim slots.
+                    if let Err(err) = unsafe {
+                        self.planes
+                            .read_kv_slots_batch_no_compute_sync(layer, &slots, &mut data)
+                    }
+                    .map_err(Error::from_reason)
+                    {
+                        for &(v_slot, _, _) in &victims {
+                            self.layers[layer].pinned[v_slot as usize] = 0;
+                        }
+                        return Err(err);
+                    }
+
                     let mut blocks = Vec::with_capacity(chunk.len());
                     let mut runs: Vec<WriteRun> = Vec::new();
-
-                    for (i, &(logical, slot)) in chunk.iter().enumerate() {
-                        let off = i * SSD_KV_RECORD_BYTES;
-                        let rec_dst: &mut [u8; SSD_KV_RECORD_BYTES] =
-                            match (&mut data[off..off + SSD_KV_RECORD_BYTES]).try_into() {
-                                Ok(dst) => dst,
-                                Err(_) => {
-                                    for &(v_slot, _, _) in &victims {
-                                        self.layers[layer].pinned[v_slot as usize] = 0;
-                                    }
-                                    return Err(Error::from_reason(
-                                        "SsdKvPool: internal write pack mismatch",
-                                    ));
-                                }
-                            };
-                        // SAFETY: Callers synchronized GPU streams for `layer` via
-                        // `sync_layer_before_cpu_touch(layer)` whenever eviction is
-                        // required, and `&mut self` guarantees exclusive CPU access
-                        // to `self.planes` while packing dirty victim slots.
-                        if let Err(err) = unsafe { self.planes.read_kv_slot(layer, slot, rec_dst) }
-                            .map_err(Error::from_reason)
-                        {
-                            for &(v_slot, _, _) in &victims {
-                                self.layers[layer].pinned[v_slot as usize] = 0;
-                            }
-                            return Err(err);
-                        }
+                    for (i, &(logical, _)) in chunk.iter().enumerate() {
+                        let off = i * rec_bytes;
                         blocks.push(logical);
                         let extend = runs
                             .last()
@@ -5366,7 +7162,7 @@ fn validate_max_tokens(max_tokens: u32, ctx: &str) -> Result<()> {
 
 fn build_index_block_table(num_idx_pages: u32) -> Result<MxArray> {
     let ids: Vec<i32> = (0..num_idx_pages).map(|p| p as i32).collect();
-    MxArray::from_int32(&ids, &[1, i64::from(num_idx_pages)])
+    from_i32_cuda_pooled(&ids, &[1, i64::from(num_idx_pages)], "ssd_kv_index_bt")
 }
 
 #[cfg(feature = "test-hooks")]
@@ -5385,6 +7181,7 @@ impl TestWriteBehind {
             num_layers,
             max_logical_blocks,
             num_idx_pages,
+            SsdKvFormat::Int8,
         )?);
         WriteBehind::new(swap).map(Self)
     }
@@ -5405,7 +7202,13 @@ pub fn test_swap_file_create(
     max_logical_blocks: u32,
     num_idx_pages: u32,
 ) -> Result<()> {
-    SwapFile::create(num_layers, max_logical_blocks, num_idx_pages).map(|_| ())
+    SwapFile::create(
+        num_layers,
+        max_logical_blocks,
+        num_idx_pages,
+        SsdKvFormat::Int8,
+    )
+    .map(|_| ())
 }
 
 #[cfg(all(feature = "test-hooks", target_os = "macos"))]
@@ -5440,7 +7243,13 @@ pub struct TestSwapFile(SwapFile);
 #[doc(hidden)]
 impl TestSwapFile {
     pub fn create(num_layers: usize, max_logical_blocks: u32, num_idx_pages: u32) -> Result<Self> {
-        SwapFile::create(num_layers, max_logical_blocks, num_idx_pages).map(Self)
+        SwapFile::create(
+            num_layers,
+            max_logical_blocks,
+            num_idx_pages,
+            SsdKvFormat::Int8,
+        )
+        .map(Self)
     }
 
     pub fn index_area_base(&self) -> u64 {
@@ -5476,5 +7285,779 @@ impl TestSwapFile {
     pub fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
         use std::os::unix::io::AsRawFd;
         self.0.file.as_raw_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    fn make_pattern_record(rec_bytes: usize, layer: usize, block: u32, salt: u8) -> Vec<u8> {
+        (0..rec_bytes)
+            .map(|i| {
+                ((layer as u32)
+                    .wrapping_mul(37)
+                    .wrapping_add(block.wrapping_mul(17))
+                    .wrapping_add((i as u32).wrapping_mul(13))
+                    .wrapping_add(u32::from(salt))
+                    & 0xFF) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn residency_bonus_config_parses_env_values() {
+        assert_eq!(
+            ResidencyBonusConfig::parse(None),
+            ResidencyBonusConfig::Adaptive { base_scale: 0.0 }
+        );
+        assert_eq!(
+            ResidencyBonusConfig::parse(Some("")),
+            ResidencyBonusConfig::Adaptive { base_scale: 0.0 }
+        );
+        assert_eq!(
+            ResidencyBonusConfig::parse(Some("auto")),
+            ResidencyBonusConfig::Adaptive { base_scale: 0.0 }
+        );
+        assert_eq!(
+            ResidencyBonusConfig::parse(Some("AUTO")),
+            ResidencyBonusConfig::Adaptive { base_scale: 0.0 }
+        );
+        assert_eq!(
+            ResidencyBonusConfig::parse(Some("0")),
+            ResidencyBonusConfig::Disabled
+        );
+        assert_eq!(
+            ResidencyBonusConfig::parse(Some("0.0")),
+            ResidencyBonusConfig::Disabled
+        );
+        assert_eq!(
+            ResidencyBonusConfig::parse(Some("off")),
+            ResidencyBonusConfig::Disabled
+        );
+        assert_eq!(
+            ResidencyBonusConfig::parse(Some("false")),
+            ResidencyBonusConfig::Disabled
+        );
+        assert_eq!(
+            ResidencyBonusConfig::parse(Some("0.15")),
+            ResidencyBonusConfig::Adaptive { base_scale: 0.15 }
+        );
+        assert_eq!(
+            ResidencyBonusConfig::parse(Some("-0.5")),
+            ResidencyBonusConfig::Disabled
+        );
+    }
+
+    #[test]
+    fn max_write_batch_blocks_respects_budget_per_format() {
+        for fmt in [SsdKvFormat::Int8, SsdKvFormat::Nvfp4, SsdKvFormat::Bf16] {
+            let blocks = max_write_batch_blocks(fmt);
+            assert!((256..=2048).contains(&blocks));
+            assert!(
+                (blocks as u64) * (fmt.record_bytes() as u64) <= SSD_KV_WRITE_STAGING_BUDGET_BYTES
+            );
+        }
+        assert_eq!(max_write_batch_blocks(SsdKvFormat::Nvfp4), 1820);
+        assert_eq!(max_write_batch_blocks(SsdKvFormat::Int8), 1008);
+        assert_eq!(max_write_batch_blocks(SsdKvFormat::Bf16), 512);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_query_swap_available_bytes_returns_positive_and_enforces_preflight() {
+        let swap = SwapFile::create(2, 16, 2, SsdKvFormat::Nvfp4).unwrap();
+        let file = swap.file.as_ref().expect("SwapFile open on Windows");
+        let avail = query_swap_available_bytes(file)
+            .expect("GetDiskFreeSpaceExW must return Some on Windows");
+        assert!(avail > 0, "expected positive free bytes, got {avail}");
+        let swap_path = swap.path.clone();
+        assert!(swap_path.exists());
+        drop(swap);
+        assert!(
+            !swap_path.exists(),
+            "SwapFile::drop must delete swap file on Windows"
+        );
+
+        let _guard = scoped_swap_free_space_override(Some(1));
+        let err = SwapFile::create(2, 16, 2, SsdKvFormat::Bf16)
+            .err()
+            .expect("insufficient disk space must fail SwapFile::create");
+        assert!(err.reason.contains("insufficient free disk space"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_swap_file_parallel_reads_across_independent_handles() {
+        for fmt in [SsdKvFormat::Nvfp4, SsdKvFormat::Bf16] {
+            let rec_bytes = fmt.record_bytes();
+            let swap = Arc::new(SwapFile::create(2, 32, 4, fmt).unwrap());
+            let swap_path = swap.path.clone();
+            for layer in 0..2 {
+                for block in 0..32u32 {
+                    let rec = make_pattern_record(rec_bytes, layer, block, 0x5A);
+                    swap.write_all_at(swap.kv_offset(layer, block), &rec)
+                        .unwrap();
+                }
+            }
+
+            let mut threads = Vec::new();
+            for tid in 0..4usize {
+                let s = Arc::clone(&swap);
+                threads.push(thread::spawn(move || {
+                    let mut reader = WorkerReader::new();
+                    let mut buf = vec![0u8; rec_bytes];
+                    for round in 0..3 {
+                        for layer in 0..2 {
+                            for block in ((tid + round) as u32..32).step_by(4) {
+                                reader
+                                    .read_exact_at(&s, s.kv_offset(layer, block), &mut buf)
+                                    .unwrap();
+                                let expected = make_pattern_record(rec_bytes, layer, block, 0x5A);
+                                assert_eq!(buf, expected);
+                            }
+                        }
+                    }
+                    reader.clear_handle();
+                }));
+            }
+            for h in threads {
+                h.join().unwrap();
+            }
+            drop(swap);
+            assert!(
+                !swap_path.exists(),
+                "SwapFile temp file must be cleaned up after parallel readers drop"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ssd_kv_swap_and_boundary_files_deleted_on_abrupt_kill() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        const CHILD_ENV: &str = "MLX_QWEN4_SSD_KV_CRASH_CLEANUP_CHILD";
+        const TEST_NAME: &str = "models::qwen4_exp::ssd_kv::tests::windows_ssd_kv_swap_and_boundary_files_deleted_on_abrupt_kill";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            // Child process: create both an SsdKvPool (SwapFile + WriteBehind +
+            // ReadPool secondary WorkerReader handle) and a LayerBoundaryFile,
+            // write non-empty bytes to both, signal readiness, and sleep until
+            // abruptly terminated (`TerminateProcess` via `child.kill()`).
+            let fmt = SsdKvFormat::Bf16;
+            let rec_bytes = fmt.record_bytes();
+            let mut pool = SsdKvPool::new_with_format(2, 4, 64, fmt).unwrap();
+            for b in 0..8usize {
+                for layer in 0..2usize {
+                    let (_bt, mapping) = pool
+                        .prepare_write_blocks(layer, b * SSD_KV_PAGE_TOKENS, SSD_KV_PAGE_TOKENS)
+                        .unwrap();
+                    let slot = (mapping[0] / SSD_KV_PAGE_TOKENS as i32) as u32;
+                    let rec = make_pattern_record(rec_bytes, layer, b as u32, 0xA5);
+                    // SAFETY: Single-threaded test with exclusive `&mut pool` and no GPU kernels.
+                    unsafe { pool.planes.write_kv_slot_slice(layer, slot, &rec) }.unwrap();
+                }
+            }
+            pool.record_tokens(&[7u32; 8 * SSD_KV_PAGE_TOKENS]).unwrap();
+            pool.writer.drain().unwrap();
+            // Exercise a cold SSD read so ReadPool's WorkerReader opens secondary
+            // shared read handles while the primary SwapFile holds DELETE_ON_CLOSE.
+            let bt = pool
+                .ensure_blocks_resident_and_build_table(0, &[0, 1, 2, 3], 8)
+                .unwrap();
+            bt.eval();
+
+            let boundary =
+                super::super::decoder::prefill::test_create_and_write_layer_boundary_file()
+                    .unwrap();
+
+            println!("\nSSD_KV_CRASH_CHILD_READY");
+            use std::io::Write;
+            std::io::stdout().flush().unwrap();
+            // Sleep while holding both handles alive until the parent kills us
+            // (bounded at 30s so a broken parent can never orphan this child).
+            for _ in 0..300 {
+                std::thread::sleep(Duration::from_millis(100));
+                std::hint::black_box((&pool, &boundary));
+            }
+            std::process::exit(2);
+        }
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "mlx-qwen4-ssd-kv-crash-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .env("MLX_QWEN4_SSD_KV_DIR", &temp_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let mut ready = false;
+        while reader.read_line(&mut line).unwrap() > 0 {
+            if line.contains("SSD_KV_CRASH_CHILD_READY") {
+                ready = true;
+                break;
+            }
+            line.clear();
+        }
+        assert!(ready, "child process exited before signaling READY");
+
+        let before_entries: Vec<(PathBuf, u64)> = std::fs::read_dir(&temp_dir)
+            .unwrap()
+            .map(|e| {
+                let path = e.unwrap().path();
+                let len = std::fs::metadata(&path).unwrap().len();
+                (path, len)
+            })
+            .collect();
+        assert_eq!(
+            before_entries.len(),
+            2,
+            "expected SwapFile + LayerBoundaryFile in {}, got {:?}",
+            temp_dir.display(),
+            before_entries
+        );
+        assert!(
+            before_entries.iter().all(|(_, len)| *len > 0),
+            "both SwapFile and LayerBoundaryFile must have non-empty bytes written before kill: {:?}",
+            before_entries
+        );
+
+        child.kill().unwrap();
+        let status = child.wait().unwrap();
+        assert!(
+            !status.success(),
+            "killed child must not report clean exit: {status}"
+        );
+
+        let remaining: Vec<PathBuf> = std::fs::read_dir(&temp_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert!(
+            remaining.is_empty(),
+            "expected 0 swap/boundary files after abrupt child termination, found {:?}",
+            remaining
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_swap_and_boundary_files_have_private_protected_dacl_and_sparse_allocation() {
+        use std::collections::BTreeSet;
+
+        let user_sid = mlx_paged_attn::win_security::current_user_sid_string()
+            .expect("current Windows process token must yield user SID");
+        let mut allowed_sids = BTreeSet::new();
+        allowed_sids.insert(user_sid.clone());
+        allowed_sids.insert("S-1-5-18".to_string());
+        allowed_sids.insert("S-1-5-32-544".to_string());
+
+        // 1. Multi-GiB 256K virtual BF16 swap file (10 layers * 65,536 blocks * 8,192 B = 5 GiB
+        //    KV region before `index_area_base`). Write a single index page past `index_area_base`
+        //    so logical EOF > 5 GiB, while NTFS sparse allocation stays tiny (< 16 MiB).
+        let num_layers = 10usize;
+        let max_logical_blocks = SSD_KV_MAX_CONTEXT_TOKENS.div_ceil(SSD_KV_PAGE_TOKENS as u32);
+        let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+        let swap = SwapFile::create(
+            num_layers,
+            max_logical_blocks,
+            num_idx_pages,
+            SsdKvFormat::Bf16,
+        )
+        .expect("create 256K BF16 sparse SwapFile");
+        assert!(
+            swap.index_area_base >= 5u64 * 1024 * 1024 * 1024,
+            "expected multi-GiB KV region before index area, got {}",
+            swap.index_area_base
+        );
+
+        let idx_page = vec![0x3Cu8; SsdKvFormat::Bf16.index_page_bytes()];
+        swap.write_all_at(swap.index_staging_offset(0, 0), &idx_page)
+            .expect("write index page past multi-GiB KV region");
+
+        let swap_path = swap.path.clone();
+        let swap_sec = mlx_paged_attn::win_security::inspect_object_security(&swap_path)
+            .expect("inspect SwapFile security");
+        assert_eq!(swap_sec.owner_sid, user_sid);
+        assert!(
+            swap_sec.dacl_protected,
+            "SwapFile DACL must be protected (no inherited parent ACEs)"
+        );
+        assert!(
+            !swap_sec.ace_sids.is_empty()
+                && swap_sec
+                    .ace_sids
+                    .iter()
+                    .all(|sid| allowed_sids.contains(sid)),
+            "SwapFile DACL contains unexpected ACE SIDs: {:?} (allowed: {:?})",
+            swap_sec.ace_sids,
+            allowed_sids
+        );
+
+        let logical_len = std::fs::metadata(&swap_path).unwrap().len();
+        assert!(
+            logical_len > swap.index_area_base,
+            "expected logical EOF ({logical_len}) > index_area_base ({})",
+            swap.index_area_base
+        );
+        let allocated = mlx_paged_attn::win_security::file_allocated_bytes(&swap_path)
+            .expect("query physical NTFS allocation for SwapFile");
+        assert!(
+            allocated < 16 * 1024 * 1024,
+            "expected NTFS sparse allocation < 16 MiB for {logical_len}-byte logical SwapFile, got {allocated} bytes"
+        );
+
+        // 2. LayerBoundaryFile must also carry a protected private DACL.
+        let (boundary_guard, boundary_path) =
+            super::super::decoder::prefill::test_create_and_write_layer_boundary_file_with_path()
+                .expect("create LayerBoundaryFile");
+        let boundary_sec = mlx_paged_attn::win_security::inspect_object_security(&boundary_path)
+            .expect("inspect LayerBoundaryFile security");
+        assert_eq!(boundary_sec.owner_sid, user_sid);
+        assert!(
+            boundary_sec.dacl_protected,
+            "LayerBoundaryFile DACL must be protected (no inherited parent ACEs)"
+        );
+        assert!(
+            !boundary_sec.ace_sids.is_empty()
+                && boundary_sec
+                    .ace_sids
+                    .iter()
+                    .all(|sid| allowed_sids.contains(sid)),
+            "LayerBoundaryFile DACL contains unexpected ACE SIDs: {:?} (allowed: {:?})",
+            boundary_sec.ace_sids,
+            allowed_sids
+        );
+
+        drop(boundary_guard);
+        drop(swap);
+        assert!(!swap_path.exists());
+        assert!(!boundary_path.exists());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn run_cuda_pool_lifecycle_for_format(fmt: SsdKvFormat) {
+        if !SsdKvPlanes::is_supported_for(fmt) {
+            return;
+        }
+        let rec_bytes = fmt.record_bytes();
+        let num_layers = 2usize;
+        let hot_slots = 4u32;
+        let max_tokens = 64u32; // 16 logical blocks, 2 index pages
+
+        let mut pool = SsdKvPool::new_with_format(num_layers, hot_slots, max_tokens, fmt).unwrap();
+        assert_eq!(pool.format(), fmt);
+        assert_eq!(pool.index_is_fp8(), fmt.index_is_fp8());
+        if fmt.has_scales() {
+            assert!(pool.opt_scale_arrays(0).unwrap().is_some());
+            assert!(pool.kv_pool_arrays(0).is_ok());
+        } else {
+            assert!(pool.opt_scale_arrays(0).unwrap().is_none());
+            assert!(pool.kv_pool_arrays(0).is_err());
+            let (_k, _v, sc) = pool.kv_pool_arrays_opt(0).unwrap();
+            assert!(sc.is_none());
+        }
+
+        // Write 10 logical blocks across both layers (spilling > 4 hot slots -> SSD).
+        let total_blocks = 10usize;
+        for b in 0..total_blocks {
+            for layer in 0..num_layers {
+                let (_bt, mapping) = pool
+                    .prepare_write_blocks(layer, b * SSD_KV_PAGE_TOKENS, SSD_KV_PAGE_TOKENS)
+                    .unwrap();
+                let slot = (mapping[0] / SSD_KV_PAGE_TOKENS as i32) as u32;
+                let rec = make_pattern_record(rec_bytes, layer, b as u32, 0x11);
+                // SAFETY: Single-threaded test with exclusive `&mut pool` and no GPU kernels.
+                unsafe { pool.planes.write_kv_slot_slice(layer, slot, &rec) }.unwrap();
+            }
+        }
+        pool.record_tokens(&vec![42u32; total_blocks * SSD_KV_PAGE_TOKENS])
+            .unwrap();
+        pool.writer.drain().unwrap();
+
+        assert!(pool.has_cold_blocks(0));
+        assert!(pool.has_cold_blocks(1));
+        assert!(pool.stats().evictions >= 12);
+        assert_eq!(
+            pool.stats().ssd_write_bytes,
+            pool.stats().ssd_write_blocks * (rec_bytes as u64)
+        );
+
+        // Synchronous fault-in via `ensure_blocks_resident_and_build_table`.
+        let bt0 = pool
+            .ensure_blocks_resident_and_build_table(0, &[0, 1, 2, 3], total_blocks)
+            .unwrap();
+        bt0.eval();
+        let bt0_vals = bt0.to_int32().unwrap();
+        let mut readback = vec![0u8; rec_bytes];
+        for b in 0..4u32 {
+            let slot = bt0_vals[b as usize] as u32;
+            // SAFETY: Single-threaded test with no GPU kernels running.
+            unsafe { pool.planes.read_kv_slot_slice(0, slot, &mut readback) }.unwrap();
+            assert_eq!(readback, make_pattern_record(rec_bytes, 0, b, 0x11));
+        }
+        assert_eq!(
+            pool.stats().ssd_read_bytes,
+            pool.stats().ssd_read_blocks * (rec_bytes as u64)
+        );
+
+        // Async ReadWave across both layers (parallel ReadPool host reads +
+        // main-thread batched H2D upload inside `finish_async_prefetch_wave_layer`).
+        let reqs: [(usize, &[u32]); 2] = [(0, &[4, 5, 6, 7]), (1, &[0, 1, 2, 3])];
+        let mut wave = pool
+            .begin_async_prefetch_wave(
+                total_blocks * SSD_KV_PAGE_TOKENS,
+                &reqs,
+                total_blocks,
+                None,
+                0,
+            )
+            .unwrap();
+        for layer in 0..num_layers {
+            assert!(wave.has_pending_layer(layer));
+            let fetched = pool
+                .finish_async_prefetch_wave_layer(&mut wave, layer)
+                .unwrap();
+            assert!(fetched.is_some());
+            assert!(!wave.has_pending_layer(layer));
+        }
+        pool.finish_async_prefetch_wave(wave).unwrap();
+
+        for &(layer, blocks) in &reqs {
+            for &b in blocks {
+                let slot = pool.layers[layer].logical_to_slot[b as usize];
+                assert!(slot >= 0, "layer {layer} block {b} must be hot after wave");
+                // SAFETY: Single-threaded test with no GPU kernels running.
+                unsafe {
+                    pool.planes
+                        .read_kv_slot_slice(layer, slot as u32, &mut readback)
+                }
+                .unwrap();
+                assert_eq!(readback, make_pattern_record(rec_bytes, layer, b, 0x11));
+            }
+        }
+        assert_eq!(
+            pool.stats().ssd_read_bytes,
+            pool.stats().ssd_read_blocks * (rec_bytes as u64)
+        );
+
+        // Index store + readback (verifies FP8 E4M3 quantization/dequantization for Nvfp4
+        // and BF16 round-trip for Bf16).
+        let idx_vals: Vec<f32> = (0..(4 * SSD_KV_INDEX_DIM))
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.25)
+            .collect();
+        let keys = MxArray::from_float32(&idx_vals, &[4, SSD_KV_INDEX_DIM as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let written = pool.store_index_rows(0, &keys, 0).unwrap();
+        written.eval();
+        let got = pool.index_rows(0, 4).unwrap();
+        let got_ref = pool.index_rows_ref(0, 4).unwrap();
+        assert_eq!(got.dtype().unwrap(), DType::BFloat16);
+        assert_eq!(got_ref.dtype().unwrap(), DType::BFloat16);
+        let got_f32 = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+        let got_ref_f32 = got_ref
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap();
+        assert_eq!(got_f32.as_ref(), got_ref_f32.as_ref());
+        for (a, b) in got_f32.iter().zip(idx_vals.iter()) {
+            assert!(
+                (a - b).abs() <= 0.125,
+                "index row mismatch for {fmt:?}: got {a}, expected {b}"
+            );
+        }
+
+        // MFlashKV per-layer adaptive residency price convergence.
+        pool.residency_bonus_cfg = ResidencyBonusConfig::Adaptive { base_scale: 0.0 };
+        assert_eq!(pool.layer_residency_prices(), &[0.0, 0.0]);
+        for _ in 0..8 {
+            pool.update_layer_residency_price(0, 64, 1);
+        }
+        let p0 = pool.layer_residency_prices()[0];
+        assert!(p0 > 0.5, "price[0] should rise when misses > budget: {p0}");
+        let expected_q = (p0 * 4.0).round() * 0.25;
+        assert!((pool.residency_bonus_for_layer(0) - expected_q).abs() < 1e-6);
+        // Saturates at 2.5 under heavy sustained misses.
+        for _ in 0..100 {
+            pool.update_layer_residency_price(0, 128, 1);
+        }
+        assert!((pool.layer_residency_prices()[0] - 2.5).abs() < 1e-6);
+        // Decays back to 0.0 when misses drop below budget.
+        for _ in 0..200 {
+            pool.update_layer_residency_price(0, 0, 1);
+        }
+        assert_eq!(pool.layer_residency_prices()[0], 0.0);
+
+        // Rollback to len > 0 keeps prefix; rollback_to_len(0) resets prices.
+        pool.update_layer_residency_price(0, 80, 1);
+        assert!(pool.layer_residency_prices()[0] > 0.0);
+        pool.rollback_to_len(8).unwrap();
+        assert_eq!(pool.request_tokens().len(), 8);
+        assert!(pool.is_block_available(0, 0));
+        assert!(pool.is_block_available(0, 1));
+        assert!(!pool.is_block_available(0, 2));
+
+        pool.rollback_to_len(0).unwrap();
+        assert_eq!(pool.request_tokens().len(), 0);
+        assert_eq!(pool.layer_residency_prices(), &[0.0, 0.0]);
+
+        // Layer-grouped prefill: prompt_tokens = 24 (6 blocks > hot_slots=4,
+        // total_slots = 2 * 4 = 8 => width = 1, 2 groups of 1 layer).
+        let prompt_tokens = 24usize;
+        let prompt_blocks = prompt_tokens.div_ceil(SSD_KV_PAGE_TOKENS);
+        let width = pool
+            .enter_layer_prefill(prompt_tokens)
+            .unwrap()
+            .expect("must enter layer prefill");
+        assert_eq!(width, 1);
+        assert!(pool.in_layer_prefill());
+        pool.record_tokens(&vec![7u32; prompt_tokens]).unwrap();
+
+        for q in 0..num_layers {
+            for b in 0..prompt_blocks {
+                let rec = make_pattern_record(rec_bytes, q, b as u32, 0x77);
+                // SAFETY: Single-threaded test with exclusive `&mut pool`.
+                unsafe { pool.planes.write_kv_slot_slice(q, b as u32, &rec) }.unwrap();
+            }
+            pool.flush_layer_prefill_group(q, q + 1, prompt_blocks, None)
+                .unwrap();
+        }
+        pool.exit_layer_prefill_and_warm(prompt_blocks, None)
+            .unwrap();
+        assert!(!pool.in_layer_prefill());
+        assert!(pool.has_normal_kv_planes());
+
+        // Fault in all 6 blocks per layer (4 at a time since hot_slots = 4) and verify.
+        for q in 0..num_layers {
+            for chunk in [&[0u32, 1, 2, 3][..], &[2u32, 3, 4, 5][..]] {
+                let bt = pool
+                    .ensure_blocks_resident_and_build_table(q, chunk, prompt_blocks)
+                    .unwrap();
+                bt.eval();
+                let vals = bt.to_int32().unwrap();
+                for &b in chunk {
+                    let slot = vals[b as usize] as u32;
+                    // SAFETY: Single-threaded test with no GPU kernels running.
+                    unsafe { pool.planes.read_kv_slot_slice(q, slot, &mut readback) }.unwrap();
+                    assert_eq!(readback, make_pattern_record(rec_bytes, q, b, 0x77));
+                }
+            }
+        }
+
+        pool.reset().unwrap();
+        assert_eq!(pool.request_tokens().len(), 0);
+        assert_eq!(pool.layer_residency_prices(), &[0.0, 0.0]);
+        let detached = pool.detach_io();
+        drop(detached);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cuda_ssd_kv_pool_nvfp4_full_lifecycle() {
+        run_cuda_pool_lifecycle_for_format(SsdKvFormat::Nvfp4);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cuda_ssd_kv_pool_bf16_full_lifecycle() {
+        run_cuda_pool_lifecycle_for_format(SsdKvFormat::Bf16);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn run_cuda_staging_and_hydration_for_format(fmt: SsdKvFormat) {
+        if !SsdKvPlanes::is_supported_for(fmt) {
+            return;
+        }
+        let num_layers = 2usize;
+        let num_pages = 3u32;
+        // 70 tokens = 2 full 32-token pages + 6 tokens in page 2 =>
+        // 18 logical 4-token blocks with a partial frontier at block 17 (70 % 4 == 2).
+        let seq_tokens = 70usize;
+        let config = mlx_paged_attn::PagedAttentionConfig {
+            num_kv_heads: 2,
+            head_size: 256,
+            block_size: 32,
+            num_layers: num_layers as u32,
+            ..Default::default()
+        };
+        let layout = mlx_paged_attn::PageLayout {
+            values_token_major: true,
+            keys_token_major: false,
+            index_rows: 8,
+            index_dimension: 128,
+        };
+        let source_pool = mlx_paged_attn::LayerKVPool::new_with_index_dtype(
+            config,
+            num_pages,
+            num_pages,
+            fmt.metal_dtype(),
+            layout,
+            fmt.index_metal_dtype(),
+        )
+        .unwrap();
+        let page_ids: Vec<u32> = (0..num_pages).collect();
+
+        // Populate deterministic host blobs into `source_pool` and capture
+        // ground-truth split 4-token records + index pages.
+        let (k_blob_len, v_blob_len) = source_pool.block_blob_bytes().unwrap();
+        for &pid in &page_ids {
+            let blobs: Vec<(Vec<u8>, Vec<u8>)> = (0..num_layers)
+                .map(|layer| {
+                    let k_blob: Vec<u8> = (0..k_blob_len as usize)
+                        .map(|i| ((layer * 53 + pid as usize * 29 + i * 7 + 3) & 0xFF) as u8)
+                        .collect();
+                    let v_blob: Vec<u8> = (0..v_blob_len as usize)
+                        .map(|i| ((layer * 61 + pid as usize * 31 + i * 11 + 5) & 0xFF) as u8)
+                        .collect();
+                    (k_blob, v_blob)
+                })
+                .collect();
+            let refs: Vec<(&[u8], &[u8])> = blobs
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            source_pool.write_block_all_layers(pid, &refs).unwrap();
+        }
+
+        let rec_bytes = fmt.record_bytes();
+        let idx_bytes = fmt.index_page_bytes();
+        let mut expected_kv = vec![vec![0u8; (num_pages as usize) * 8 * rec_bytes]; num_layers];
+        let mut expected_idx = vec![vec![0u8; (num_pages as usize) * idx_bytes]; num_layers];
+        for layer in 0..num_layers {
+            // SAFETY: Single-threaded test with exclusive ownership of `source_pool`.
+            unsafe {
+                source_pool.read_pages_layer_split_4tok_batch(
+                    layer,
+                    &page_ids,
+                    fmt,
+                    &mut expected_kv[layer],
+                    &mut expected_idx[layer],
+                )
+            }
+            .unwrap();
+        }
+
+        // SAFETY: Single-threaded test with exclusive ownership of `source_pool`.
+        let staging = unsafe {
+            SsdKvStaging::extract_from_paged_with_format(
+                &source_pool,
+                &page_ids,
+                seq_tokens,
+                128,
+                fmt,
+            )
+        }
+        .unwrap();
+        assert_eq!(staging.format(), fmt);
+        drop(source_pool);
+
+        let tokens = vec![9u32; seq_tokens];
+        let mut pool = SsdKvPool::from_staging(staging, 4, tokens).unwrap();
+        assert_eq!(pool.format(), fmt);
+        assert!(pool.has_cold_blocks(0));
+
+        // Partial frontier block (17) must already be pre-faulted into hot slot 0 (`dirty = 1`).
+        let mut got_rec = vec![0u8; rec_bytes];
+        let mut got_idx = vec![0u8; idx_bytes];
+        for layer in 0..num_layers {
+            assert_eq!(pool.layers[layer].logical_to_slot[17], 0);
+            assert_eq!(pool.layers[layer].dirty[0], 1);
+            // SAFETY: Single-threaded test with no GPU kernels running.
+            unsafe { pool.planes.read_kv_slot_slice(layer, 0, &mut got_rec) }.unwrap();
+            assert_eq!(got_rec, expected_kv[layer][17 * rec_bytes..18 * rec_bytes]);
+
+            for page in 0..num_pages {
+                // SAFETY: Single-threaded test with no GPU kernels running.
+                unsafe { pool.planes.read_index_page_slice(layer, page, &mut got_idx) }.unwrap();
+                let off = (page as usize) * idx_bytes;
+                assert_eq!(got_idx, expected_idx[layer][off..off + idx_bytes]);
+            }
+
+            // Fault in cold blocks 0, 5, 11, 16 and verify byte-exact match.
+            let bt = pool
+                .ensure_blocks_resident_and_build_table(layer, &[0, 5, 11, 16], 18)
+                .unwrap();
+            bt.eval();
+            let vals = bt.to_int32().unwrap();
+            for &b in &[0u32, 5, 11, 16] {
+                let slot = vals[b as usize] as u32;
+                // SAFETY: Single-threaded test with no GPU kernels running.
+                unsafe { pool.planes.read_kv_slot_slice(layer, slot, &mut got_rec) }.unwrap();
+                let off = (b as usize) * rec_bytes;
+                assert_eq!(got_rec, expected_kv[layer][off..off + rec_bytes]);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cuda_ssd_kv_staging_and_hydration_nvfp4() {
+        run_cuda_staging_and_hydration_for_format(SsdKvFormat::Nvfp4);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cuda_ssd_kv_staging_and_hydration_bf16() {
+        run_cuda_staging_and_hydration_for_format(SsdKvFormat::Bf16);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cuda_ssd_kv_block_table_and_resident_bits_cache_invalidation() {
+        if !SsdKvPlanes::is_supported_for(SsdKvFormat::Nvfp4) {
+            return;
+        }
+        // Use 20,000 tokens (5,000 logical blocks -> 20,000 B > 16 KiB) so the
+        // pooled CUDA i32 upload path is exercised alongside cache hit/invalidation.
+        let mut pool = SsdKvPool::new_with_format(1, 8, 20_000, SsdKvFormat::Nvfp4).unwrap();
+        let (_bt0, _) = pool.prepare_write_blocks(0, 0, 16).unwrap();
+        let bt_a = pool.build_current_block_table(0, 5_000).unwrap();
+        let bt_b = pool.build_current_block_table(0, 5_000).unwrap();
+        assert_eq!(
+            bt_a.to_int32().unwrap().as_ref(),
+            bt_b.to_int32().unwrap().as_ref()
+        );
+
+        let rb_a = pool.resident_bits_array(0).unwrap();
+        let rb_b = pool.resident_bits_array(0).unwrap();
+        assert_eq!(
+            rb_a.to_uint32().unwrap().as_ref(),
+            rb_b.to_uint32().unwrap().as_ref()
+        );
+        assert_eq!(rb_a.to_uint32().unwrap().as_ref()[0] & 0xF, 0xF);
+
+        // Mutating a new logical block must invalidate both caches.
+        let _ = pool.prepare_write_single(0, 16).unwrap();
+        let bt_c = pool.build_current_block_table(0, 5_000).unwrap();
+        let bt_c_vals = bt_c.to_int32().unwrap();
+        assert!(bt_c_vals.as_ref()[4] >= 0);
+        let rb_c = pool.resident_bits_array(0).unwrap();
+        assert_eq!(rb_c.to_uint32().unwrap().as_ref()[0] & 0x1F, 0x1F);
+
+        // Rollback must also invalidate both caches.
+        pool.rollback_to_len(8).unwrap();
+        let bt_d = pool.build_current_block_table(0, 5_000).unwrap();
+        assert_eq!(bt_d.to_int32().unwrap().as_ref()[2], -1);
+        let rb_d = pool.resident_bits_array(0).unwrap();
+        assert_eq!(rb_d.to_uint32().unwrap().as_ref()[0] & 0x1F, 0x3);
     }
 }

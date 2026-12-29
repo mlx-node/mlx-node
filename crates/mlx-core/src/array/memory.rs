@@ -244,12 +244,21 @@ pub const CUDA_MEMPOOL_RELEASE_THRESHOLD_MB_ENV: &str = "MLX_CUDA_MEMPOOL_RELEAS
 /// Default steady-state working-set cap for MLX's `BufferCache` on Windows
 /// WDDM CUDA (4 GiB).
 ///
-/// Shared between [`crate::cache_limit::CacheLimitCoordinator`]'s WDDM cap,
+/// Shared between [`crate::cache_limit::CacheLimitCoordinator`]'s CUDA cap,
 /// [`win_wddm_prefill_soft_trim_target`]'s high-water mark, and the steady
 /// CUDA default mempool `ReleaseThreshold` headroom so `CudaAllocator::free()`
 /// evicts stale prefill buckets incrementally around 4 GiB into the warm CUDA
 /// mempool with zero WDDM kernel unmap stalls.
 pub const WIN_WDDM_CUDA_WORKING_CAP_BYTES: u64 = 4u64 << 30;
+
+/// Automatic steady-state working-set cap for MLX's `BufferCache` on all CUDA
+/// hosts (Windows WDDM and Linux CUDA, 4 GiB) unless overridden via
+/// `MLX_CACHE_LIMIT_GB`.
+pub const CUDA_AUTO_CACHE_LIMIT_BYTES: u64 = WIN_WDDM_CUDA_WORKING_CAP_BYTES;
+
+/// Decode-warm MLX `BufferCache` target retained when a CUDA engine
+/// transitions from active serving back to idle (256 MiB).
+pub const CUDA_IDLE_CACHE_TARGET_BYTES: u64 = 256 << 20;
 
 /// Maximum bytes evicted in a single Windows WDDM `SoftTrimPhase::Prefill`
 /// trim when cache memory exceeds the steady working cap.
@@ -273,11 +282,12 @@ pub fn parse_cuda_mempool_release_threshold_mb(env_value: Option<&str>) -> Optio
 /// WDDM `D3DKMTDestroyAllocation` unmaps on every sync.
 ///
 /// Instead, when models/pools are resident (`summed_weights + summed_pools > 0`),
-/// we set the threshold to `resident + 2 × working_cap` (clamped to 85% of
-/// `total_device_bytes`), giving 4 GiB for MLX's `BufferCache` plus 4 GiB for
-/// active prefill scratch and warm evicted segments while capping total pool
-/// retention. When no models or pools remain (`resident == 0`), the threshold
-/// returns to `0` so unloaded memory returns to Windows OS cleanly.
+/// we set the threshold to `resident + working_cap + working_cap / 4` (clamped
+/// to 85% of `total_device_bytes`), giving 4 GiB for MLX's `BufferCache` plus
+/// 1 GiB for active prefill scratch and warm evicted segments while capping
+/// total pool retention (avoiding excessive +8 GiB slack). When no models or
+/// pools remain (`resident == 0`), the threshold returns to `0` so unloaded
+/// memory returns to Windows OS cleanly.
 pub fn compute_win_wddm_mempool_release_threshold(
     summed_weights: u64,
     summed_pools: u64,
@@ -295,7 +305,8 @@ pub fn compute_win_wddm_mempool_release_threshold(
     let working_cap = policy_cap_bytes
         .unwrap_or(WIN_WDDM_CUDA_WORKING_CAP_BYTES)
         .min(WIN_WDDM_CUDA_WORKING_CAP_BYTES);
-    let desired = resident.saturating_add(working_cap.saturating_mul(2));
+    let slack = working_cap.saturating_add(working_cap / 4);
+    let desired = resident.saturating_add(slack);
     if total_device_bytes > 0 {
         let max_safe = (total_device_bytes / 20).saturating_mul(17);
         desired.min(max_safe)
@@ -528,6 +539,113 @@ pub fn trim_metal_cache_on_idle() -> u64 {
         .unwrap_or_else(|| crate::accelerator::caps().total_device_bytes);
     let (high_water, target) = soft_trim_bounds_for_metal_cap(SoftTrimPhase::Decode, cap);
     trim_cache_if_above(high_water, target)
+}
+
+/// Pure predicate deciding whether CUDA device memory pressure is currently
+/// tight enough to justify releasing warm idle caches / VMM extents / scratch.
+///
+/// When memory is plentiful, warm CUDA `BufferCache` (`<= 4 GiB`), default
+/// mempool segments, VMM extents, and `SafePlePool` buffers stay resident so
+/// back-to-back prefill/decode pays zero WDDM/allocator/remap overhead.
+///
+/// Rules:
+/// - Tight when an explicit or tight-fit coordinator cap is `<= 1 GiB`
+///   (including `Some(0)`).
+/// - Tight when dynamic free memory is known (`Some(free)`) on a positive
+///   `total_bytes` device and `free < floor`, where
+///   `floor = (total / 10).max(min(4 GiB, total / 4)).min(12 GiB)`.
+/// - Otherwise `false` (never speculatively evict warm CUDA pools when
+///   pressure cannot be proven).
+#[inline]
+pub fn cuda_memory_pressure_is_tight(
+    free_bytes: Option<u64>,
+    total_bytes: u64,
+    active_cap_bytes: Option<u64>,
+) -> bool {
+    const GIB_1: u64 = 1u64 << 30;
+    const GIB_4: u64 = 4u64 << 30;
+    const GIB_12: u64 = 12u64 << 30;
+
+    if active_cap_bytes.is_some_and(|cap| cap <= GIB_1) {
+        return true;
+    }
+    if let Some(free) = free_bytes
+        && total_bytes > 0
+    {
+        let floor = (total_bytes / 10)
+            .max(GIB_4.min(total_bytes / 4))
+            .min(GIB_12);
+        return free < floor;
+    }
+    false
+}
+
+/// Live wrapper around [`cuda_memory_pressure_is_tight`] querying the active
+/// CUDA device's free/total memory and the `CacheLimitCoordinator`'s active
+/// cap. Always `false` on Metal / CPU hosts.
+pub fn cuda_memory_pressure_is_tight_now() -> bool {
+    if crate::accelerator::host_has_metal() || !crate::accelerator::cuda_ops_available() {
+        return false;
+    }
+    // Preserve `Some(0)` when the CUDA probe succeeds with 0 free bytes (an
+    // exhausted device MUST still reclaim), returning `None` only on probe error.
+    let mut free_raw = 0u64;
+    let rc = unsafe { sys::mlx_device_free_memory(&mut free_raw) };
+    let free = (rc == 0).then_some(free_raw);
+    let total = crate::accelerator::caps().total_device_bytes;
+    let active_cap = crate::cache_limit::coordinator()
+        .active_cap_bytes()
+        .map(|c| c as u64);
+    cuda_memory_pressure_is_tight(free, total, active_cap)
+}
+
+/// Pure target computation for [`trim_cuda_cache_on_idle`] and
+/// [`trim_cuda_cache_on_reset`]: retains at most [`CUDA_IDLE_CACHE_TARGET_BYTES`]
+/// (256 MiB) of decode-warm MLX `BufferCache` buffers, or tighter when
+/// `active_cap_bytes` is smaller (including `Some(0)`).
+#[inline]
+pub fn cuda_idle_cache_target_bytes(active_cap_bytes: Option<u64>) -> u64 {
+    match active_cap_bytes {
+        Some(cap) => cap.min(CUDA_IDLE_CACHE_TARGET_BYTES),
+        None => CUDA_IDLE_CACHE_TARGET_BYTES,
+    }
+}
+
+/// Release excess warm CUDA `BufferCache` and default-mempool memory once the
+/// engine transitions from active serving back to idle **only** when CUDA
+/// memory pressure is tight ([`cuda_memory_pressure_is_tight_now`]).
+///
+/// When memory is plentiful, returns `0` immediately without trimming
+/// `BufferCache` or calling `mlx_cuda_trim_default_mempool(0)` so back-to-back
+/// prefill/decode keeps its warm `<= 4 GiB` `BufferCache` and default mempool
+/// resident with zero WDDM/allocator overhead. No-op on Metal / CPU hosts.
+pub fn trim_cuda_cache_on_idle() -> u64 {
+    if !cuda_memory_pressure_is_tight_now() {
+        return 0;
+    }
+    trim_cuda_cache_on_reset()
+}
+
+/// Unconditionally LRU-trim CUDA's `BufferCache` down to at most
+/// [`CUDA_IDLE_CACHE_TARGET_BYTES`] (256 MiB, or tighter under smaller caps)
+/// and trim the CUDA default mempool (`min_bytes_to_keep = 0`).
+///
+/// Intended strictly for explicit `reset_caches(ResetScope::Command)` paths so
+/// operator/caller-initiated resets still reclaim burst prefill memory even on
+/// abundant-memory machines. No-op on Metal / CPU hosts.
+pub fn trim_cuda_cache_on_reset() -> u64 {
+    if crate::accelerator::host_has_metal() || !crate::accelerator::cuda_ops_available() {
+        return 0;
+    }
+    let active_cap = crate::cache_limit::coordinator()
+        .active_cap_bytes()
+        .map(|c| c as u64);
+    let target = cuda_idle_cache_target_bytes(active_cap);
+    let freed = trim_cache_if_above(target, target);
+    unsafe {
+        let _ = sys::mlx_cuda_trim_default_mempool(0);
+    }
+    freed
 }
 
 /// Soft-trim MLX's caching allocator using backend-aware hysteresis bounds for
