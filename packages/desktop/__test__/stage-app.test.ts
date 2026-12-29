@@ -631,6 +631,44 @@ describe('stageApp', () => {
   });
 
   it.each([
+    ['at the top of a module', "exports.color = require('NAME').name;\n"],
+    ['in a catch block', "try {\n  null.x;\n} catch {\n  exports.color = require('NAME').name;\n}\n"],
+    ['in a try without a catch', "try {\n  exports.color = require('NAME').name;\n} finally {\n}\n"],
+    [
+      'in a function that outlives the try around it',
+      "try {\n  exports.color = () => require('NAME').name;\n} catch {}\n",
+    ],
+    [
+      'both probed and needed',
+      "try {\n  exports.color = require('NAME').name;\n} catch {}\nexports.color ??= require('NAME').name;\n",
+    ],
+  ])('refuses a missing package that is require()d %s', async (_, source) => {
+    write(
+      join(root, 'packages', 'desktop', 'dist', 'main', 'index.js'),
+      "import updater from 'electron-updater';\nexport const color = updater.color;\n",
+    );
+    seedPkg(root, 'electron-updater');
+    for (const name of ['supports-color', 'missing-peer']) {
+      write(join(root, 'node_modules', 'electron-updater', 'index.js'), source.replaceAll('NAME', name));
+      await expect(stageApp({ repoRoot: root, stageDir: stage })).rejects.toThrow(
+        `dist/main/index.js imports "${name}", which is neither bundled nor kept`,
+      );
+    }
+  });
+
+  it('refuses a workspace module from src, which would load beside its dist copy', async () => {
+    const desktop = join(root, 'packages', 'desktop');
+    write(join(desktop, 'src', 'shared.ts'), "export const shared: string = 'shared';\n");
+    write(
+      join(desktop, 'dist', 'main', 'index.js'),
+      "export { shared } from '../shared.js';\nexport { shared as copy } from '../../src/shared.ts';\n",
+    );
+    await expect(stageApp({ repoRoot: root, stageDir: stage })).rejects.toThrow(
+      'bundles @mlx-node/desktop/src/shared.ts, not its dist',
+    );
+  });
+
+  it.each([
     ['a static import', "import color from 'supports-color';\nexport default color;\n"],
     ['import()', "export const color = () => import('supports-color');\n"],
   ])('refuses an unshipped optional peer reached through %s', async (_, source) => {

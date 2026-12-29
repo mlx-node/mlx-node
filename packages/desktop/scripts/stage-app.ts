@@ -19,7 +19,7 @@ import { parseAst } from 'vite-plus';
 import { build } from 'vite-plus/pack';
 
 import { APP_NAME } from '../src/app-name.js';
-import { importSpecifiers } from './app-imports.js';
+import { importSpecifiers, probedPackages } from './app-imports.js';
 import {
   APP_ASSET_DIRS,
   APP_ENTRIES,
@@ -414,8 +414,16 @@ function toPosix(path: string): string {
   return path.split(sep).join('/');
 }
 
+/** The file of a workspace package a bundled module is, or null for any other module. */
+function workspaceModule(repoRoot: string, id: string): { name: string; file: string } | null {
+  const parts = toPosix(relative(repoRoot, id)).split('/');
+  if (parts[0] !== 'packages' || parts.length < 3 || parts.includes('node_modules')) return null;
+  return { name: `@mlx-node/${parts[1]}`, file: parts.slice(2).join('/') };
+}
+
 interface Chunk {
   fileName: string;
+  isEntry: boolean;
   code: string;
   imports: string[];
   dynamicImports: string[];
@@ -423,15 +431,19 @@ interface Chunk {
 }
 
 /**
- * What would break the packaged app, one message per problem: an import with nothing behind it, a file looked up in
- * the wrong place, or the native addon in a process that must not map it. How tidy the bundle is (which packages it
- * holds, or who declares them) is not checked. Rolldown output metadata is the input, so the rules see the module
+ * What would break the packaged app, one message per problem: an entry or a package that is not there, a workspace
+ * module loaded twice, a file looked up in the wrong place, or the native addon in a process that must not map it.
+ * Which third-party packages the bundle holds, and who declares them, is not checked: they run either way. Rolldown output metadata is the input, so the rules see the module
  * graph the app will run, not the source graph.
  */
 function bundleProblems(repoRoot: string, chunks: Chunk[]): string[] {
   const problems: string[] = [];
   const byFile = new Map(chunks.map((chunk) => [chunk.fileName, chunk]));
   const samePath = (a: string, b: string): boolean => resolve(a) === resolve(b);
+
+  for (const name of Object.keys(APP_ENTRIES)) {
+    if (byFile.get(`${name}.js`)?.isEntry !== true) problems.push(`entry dist/${name}.js was not emitted`);
+  }
 
   for (const [name, source] of Object.entries(APP_PINNED_MODULES)) {
     const path = workspacePath(repoRoot, source);
@@ -453,17 +465,24 @@ function bundleProblems(repoRoot: string, chunks: Chunk[]): string[] {
       (id) => !byFile.has(id) && !isBuiltin(id) && id !== 'electron' && !isKeptImport(id),
     );
     if (missing.length > 0) {
-      // Rolldown also lists the externals a module body `require()`s, such as an optional peer probed in try/catch.
-      // Only an `import` of a missing package is certain to fail.
+      // Rolldown also lists the externals a module body `require()`s. One that is only probed for in try/catch, such
+      // as an optional peer, may be missing; any other fails when the app reaches it.
       const program = parseAst(chunk.code, { lang: 'js', sourceType: 'module' }, chunk.fileName);
       const imported = new Set(importSpecifiers(program));
+      const probed = probedPackages(program);
       for (const specifier of missing) {
-        if (!imported.has(specifier)) continue;
+        if (probed.has(specifier) && !imported.has(specifier)) continue;
         problems.push(`dist/${chunk.fileName} imports "${specifier}", which is neither bundled nor kept`);
       }
     }
     for (const [id, module] of Object.entries(chunk.modules)) {
       if (id.startsWith('\0')) continue;
+      const own = workspaceModule(repoRoot, id);
+      // Entries come from `dist`, so a module from `src` is a second copy with its own state. `package.json` is inlined
+      // by `import … with { type: 'json' }`.
+      if (own !== null && !own.file.startsWith('dist/') && own.file !== 'package.json') {
+        problems.push(`dist/${chunk.fileName} bundles ${own.name}/${own.file}, not its dist`);
+      }
       const code = module.code ?? '';
       const readsLocation = ['import.meta', '__dirname', '__filename'].some((token) => code.includes(token));
       if (readsLocation && !located.some((path) => samePath(id, path))) {
@@ -553,6 +572,7 @@ export async function bundleApp(repoRoot: string, appDir: string): Promise<numbe
       if (chunk.type !== 'chunk') continue;
       chunks.push({
         fileName: chunk.fileName,
+        isEntry: chunk.isEntry,
         code: chunk.code,
         imports: chunk.imports,
         dynamicImports: chunk.dynamicImports,
