@@ -209,7 +209,7 @@ export function TurnsTab(): ReactElement {
       id: 'total',
       header: 'Total',
       align: 'end',
-      width: 66,
+      width: 70,
       cell: (row) =>
         row.durationMs === null && row.preDispatchMs === null
           ? '—'

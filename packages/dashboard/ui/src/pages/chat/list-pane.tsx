@@ -221,7 +221,6 @@ export function ListPane(props: ListPaneProps): ReactElement {
         key: NO_FOLDER_KEY,
         label: CHAT.list.recents,
         title: fill(CHAT.list.noneTitle, { root }),
-        inset: true,
         items: recents.items,
       });
     }

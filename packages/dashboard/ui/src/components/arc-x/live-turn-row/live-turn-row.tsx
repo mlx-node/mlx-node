@@ -419,14 +419,14 @@ export function LiveTurnRow(props: LiveTurnRowProps): ReactElement {
     <>
       <span className={styles.model}>
         <ModelBadge name={props.model} size="sm" className={styles.modelName} />
-        {props.alias !== undefined ? (
-          <span className={styles.alias} title={props.alias}>
-            {props.alias}
-          </span>
-        ) : null}
         {props.dispatchLabel !== undefined ? (
           <span className={styles.dispatch} title={props.dispatchLabel}>
             {props.dispatchLabel}
+          </span>
+        ) : null}
+        {props.alias !== undefined ? (
+          <span className={styles.alias} title={props.alias}>
+            {props.alias}
           </span>
         ) : null}
       </span>

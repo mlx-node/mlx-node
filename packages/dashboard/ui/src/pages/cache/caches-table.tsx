@@ -173,7 +173,7 @@ export function CachesTable(props: CachesTableProps): ReactElement {
     {
       id: 'lastUsed',
       header: 'Last used',
-      width: 112,
+      width: 100,
       minTableWidth: 560,
       sortValue: (entry) =>
         entry.kind === 'state' && entry.lock === 'held' ? Number.MAX_SAFE_INTEGER : entry.lastUsedMs,
@@ -254,7 +254,7 @@ export function CachesTable(props: CachesTableProps): ReactElement {
     >
       <div className="grid min-w-0 gap-3">
         {hasAlerts ? (
-          <div className="grid gap-2 px-4">
+          <div className="grid gap-2 px-5">
             {prefixError !== undefined ? (
               <Alert
                 tone="warning"

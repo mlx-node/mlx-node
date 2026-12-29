@@ -20,7 +20,7 @@ import { activeHostName, useRemoteSnapshot, type ManagedHostInfo, type RemoteSta
 import { errorReason, hostApiPath, useHostEngineAction, useHostEngineOff } from '../lib/remote-engine';
 import type { ModelsResponse, RuntimeSeries } from '../lib/types';
 import { LIVE_REFETCH_FAST_MS, useJson } from '../lib/use-api';
-import { Page, PageHeader } from '../shell/page';
+import { Page, PageHeader, PageStack } from '../shell/page';
 import { useChatHost } from './chat/use-chat-host';
 import { useUnload } from './chat/use-unload';
 import { useEngineControl } from './engine/engine-control';
@@ -243,7 +243,7 @@ function EngineContent({
           />
         )
       ) : (
-        <>
+        <PageStack>
           <NowTicker live={live} process={process} history={history} />
           {live === undefined || process === null ? null : (
             <>
@@ -260,7 +260,7 @@ function EngineContent({
               />
             </>
           )}
-        </>
+        </PageStack>
       )}
       <PoolSection
         series={series.data}

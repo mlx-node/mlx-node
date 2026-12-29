@@ -293,7 +293,7 @@ export function RateAndMemory({
                 value: proc?.totalMemBytes == null ? null : formatBytes(proc.totalMemBytes),
                 numeric: true,
               },
-              { key: 'chip', label: 'Chip', value: proc?.chip ?? null },
+              { key: 'chip', label: 'Chip', value: proc?.chip ?? null, numeric: true },
               ...(mem.kvPool == null
                 ? [
                     {

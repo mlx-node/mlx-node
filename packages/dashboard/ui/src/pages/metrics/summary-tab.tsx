@@ -385,7 +385,7 @@ function TimePanel({ summary }: { summary: MetricsSummary | undefined }): ReactE
 
 /** A latency cell: the median (nowrap) + gap + the bar. */
 const LATENCY_BAR = 76;
-const LATENCY_COLUMN = 166;
+const LATENCY_COLUMN = 162;
 
 function ModelsTable({
   summary,
@@ -486,7 +486,7 @@ function ModelsTable({
       id: 'failed',
       header: 'Failed',
       align: 'end',
-      width: 72,
+      width: 76,
       cell: (row) => (
         <span className="whitespace-nowrap tabular-nums">
           {formatRate(row.totals.error, row.totals.turns)}
@@ -536,7 +536,7 @@ function ModelsTable({
       id: 'last',
       header: 'Last used',
       align: 'end',
-      width: 84,
+      width: 88,
       minTableWidth: 660,
       cell: (row) => <span className="whitespace-nowrap tabular-nums">{formatRelativeTime(row.lastTs)}</span>,
       sortValue: (row) => row.lastTs,

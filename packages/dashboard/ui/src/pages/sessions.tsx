@@ -30,7 +30,7 @@ import type { SessionListResponse, SessionRow, SessionTokens } from '../lib/type
 import { useJson } from '../lib/use-api';
 import { type AppCommand, useCommands } from '../shell/commands';
 import { usePageSearch } from '../shell/hotkeys';
-import { Page, PageHeader } from '../shell/page';
+import { Page, PageHeader, PageStack } from '../shell/page';
 
 /** The server's cap; asked for explicitly so the footnote below is the only truncation. */
 export const SESSIONS_LIST_LIMIT = 500;
@@ -343,7 +343,7 @@ export default function Sessions(): ReactElement {
       cell: (row) => <TokenCell row={row} max={maxTokens} />,
       sortValue: tokenTotal,
       align: 'end',
-      width: 148,
+      width: 140,
       minTableWidth: 560,
     },
     {
@@ -359,7 +359,7 @@ export default function Sessions(): ReactElement {
         />
       ),
       align: 'end',
-      width: 120,
+      width: 124,
     },
   ];
 
@@ -420,94 +420,96 @@ export default function Sessions(): ReactElement {
         }
       />
 
-      <StatGroup label={filtersActive ? 'Matching sessions' : 'Sessions summary'}>
-        <StatTile
-          label="Sessions"
-          value={total === undefined ? null : formatCount(total)}
-          hint={
-            capped && held.data !== undefined ? `newest ${formatNumber(held.data.sessions.length)} listed` : undefined
-          }
-          held={held.held}
-          loading={tilesLoading}
-          error={tilesError}
-        />
-        <StatTile
-          label="Live now"
-          value={held.data === undefined ? null : formatCount(liveCount)}
-          onSelect={() => update({ live: liveOnly ? null : '1' })}
-          selected={liveOnly}
-          held={held.held}
-          loading={tilesLoading}
-          error={tilesError}
-        />
-        <StatTile
-          label="Tokens"
-          value={held.data === undefined ? null : sums.withUsage === 0 ? '—' : formatCount(sums.input + sums.output)}
-          hint={held.data === undefined ? undefined : tokenHint}
-          held={held.held}
-          loading={tilesLoading}
-          error={tilesError}
-        />
-        <StatTile
-          label="Prompt from cache"
-          value={held.data === undefined ? null : formatRate(sums.cached, sums.input)}
-          hint={capped && sums.input > 0 ? 'listed sessions only' : undefined}
-          footer={
-            sums.input > 0 ? (
-              <SplitBar
-                label="Prompt tokens"
-                size="dense"
-                legend={false}
-                formatValue={formatCount}
-                segments={[
-                  { key: 'cached', label: 'Cached', value: sums.cached, color: 'var(--data-cached)' },
-                  { key: 'input', label: 'New', value: sums.input - sums.cached, color: 'var(--data-input)' },
-                ]}
-              />
-            ) : undefined
-          }
-          held={held.held}
-          loading={tilesLoading}
-          error={tilesError}
-        />
-      </StatGroup>
+      <PageStack>
+        <StatGroup label={filtersActive ? 'Matching sessions' : 'Sessions summary'}>
+          <StatTile
+            label="Sessions"
+            value={total === undefined ? null : formatCount(total)}
+            hint={
+              capped && held.data !== undefined ? `newest ${formatNumber(held.data.sessions.length)} listed` : undefined
+            }
+            held={held.held}
+            loading={tilesLoading}
+            error={tilesError}
+          />
+          <StatTile
+            label="Live now"
+            value={held.data === undefined ? null : formatCount(liveCount)}
+            onSelect={() => update({ live: liveOnly ? null : '1' })}
+            selected={liveOnly}
+            held={held.held}
+            loading={tilesLoading}
+            error={tilesError}
+          />
+          <StatTile
+            label="Tokens"
+            value={held.data === undefined ? null : sums.withUsage === 0 ? '—' : formatCount(sums.input + sums.output)}
+            hint={held.data === undefined ? undefined : tokenHint}
+            held={held.held}
+            loading={tilesLoading}
+            error={tilesError}
+          />
+          <StatTile
+            label="Prompt from cache"
+            value={held.data === undefined ? null : formatRate(sums.cached, sums.input)}
+            hint={capped && sums.input > 0 ? 'listed sessions only' : undefined}
+            footer={
+              sums.input > 0 ? (
+                <SplitBar
+                  label="Prompt tokens"
+                  size="dense"
+                  legend={false}
+                  formatValue={formatCount}
+                  segments={[
+                    { key: 'cached', label: 'Cached', value: sums.cached, color: 'var(--data-cached)' },
+                    { key: 'input', label: 'New', value: sums.input - sums.cached, color: 'var(--data-input)' },
+                  ]}
+                />
+              ) : undefined
+            }
+            held={held.held}
+            loading={tilesLoading}
+            error={tilesError}
+          />
+        </StatGroup>
 
-      <Panel padding="none" ariaLabel="Sessions">
-        <DataTable
-          caption="Sessions"
-          columns={columns}
-          rows={rows}
-          rowKey={(row) => row.id}
-          rowAttrs={(row) => ({ 'data-session-id': row.id })}
-          rowTo={(row) => sessionUrl(row.id)}
-          defaultSort={{ id: 'last', direction: 'desc' }}
-          loading={sessions.data === undefined && sessions.error === undefined}
-          loadingRows={6}
-          error={
-            sessions.error !== undefined && sessions.data === undefined
-              ? { message: sessions.error.message, retry: reload }
-              : undefined
-          }
-          empty={
-            filtersActive
-              ? {
-                  title: 'No sessions match these filters.',
-                  description: 'Clear the search or pick another directory.',
-                  action: (
-                    <Button variant="secondary" size="sm" onClick={clearFilters}>
-                      Clear filters
-                    </Button>
-                  ),
-                }
-              : { title: 'No agent sessions yet.', description: 'Sessions appear here after you run mlx agent.' }
-          }
-          footer={
-            sessions.data !== undefined && sessions.data.total > listed.length
-              ? `Showing the newest ${formatNumber(listed.length)} of ${formatNumber(sessions.data.total)} matching sessions. Narrow with search or the directory filter to reach older ones.`
-              : undefined
-          }
-        />
-      </Panel>
+        <Panel padding="none" ariaLabel="Sessions">
+          <DataTable
+            caption="Sessions"
+            columns={columns}
+            rows={rows}
+            rowKey={(row) => row.id}
+            rowAttrs={(row) => ({ 'data-session-id': row.id })}
+            rowTo={(row) => sessionUrl(row.id)}
+            defaultSort={{ id: 'last', direction: 'desc' }}
+            loading={sessions.data === undefined && sessions.error === undefined}
+            loadingRows={6}
+            error={
+              sessions.error !== undefined && sessions.data === undefined
+                ? { message: sessions.error.message, retry: reload }
+                : undefined
+            }
+            empty={
+              filtersActive
+                ? {
+                    title: 'No sessions match these filters.',
+                    description: 'Clear the search or pick another directory.',
+                    action: (
+                      <Button variant="secondary" size="sm" onClick={clearFilters}>
+                        Clear filters
+                      </Button>
+                    ),
+                  }
+                : { title: 'No agent sessions yet.', description: 'Sessions appear here after you run mlx agent.' }
+            }
+            footer={
+              sessions.data !== undefined && sessions.data.total > listed.length
+                ? `Showing the newest ${formatNumber(listed.length)} of ${formatNumber(sessions.data.total)} matching sessions. Narrow with search or the directory filter to reach older ones.`
+                : undefined
+            }
+          />
+        </Panel>
+      </PageStack>
     </Page>
   );
 }

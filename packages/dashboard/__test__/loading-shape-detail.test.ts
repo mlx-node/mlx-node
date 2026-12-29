@@ -152,7 +152,7 @@ const HEALTH_TILES = [
   'Sidecar captures',
   'Sidecar installs',
   'Evictions',
-  'Turns with disk cache off',
+  'Turns with cache off',
 ];
 
 function cacheLoaded(page: RenderedPage): boolean {

@@ -31,7 +31,6 @@
 
 .scroller {
   min-width: 0;
-  padding-inline-end: var(--control-height-sm);
   font-family: var(--font-code);
   font-size: var(--text-code);
   letter-spacing: 0;
@@ -88,6 +87,7 @@
 
 .text {
   min-width: 0;
+  padding-inline-end: var(--control-height-sm);
   color: var(--foreground);
   white-space: pre-wrap;
   overflow-wrap: anywhere;

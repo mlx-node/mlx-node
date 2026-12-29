@@ -4,7 +4,7 @@
   overflow: clip;
   border: 1px solid var(--border);
   border-radius: var(--radius-surface);
-  padding: var(--space-5);
+  padding: var(--card-inset);
   background: var(--surface);
   color: var(--foreground);
 }
@@ -28,7 +28,7 @@
 
 .root[data-padding='none'] > .header {
   margin-bottom: 0;
-  padding: var(--space-4) var(--space-5);
+  padding: var(--space-4) var(--card-inset);
 }
 
 .heading {

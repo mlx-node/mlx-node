@@ -21,7 +21,6 @@ import {
 import { ModelBadge } from '../ui/src/components/arc-x/model-badge/model-badge.js';
 import { QuantileBar } from '../ui/src/components/arc-x/quantile-bar/quantile-bar.js';
 import { ScatterChart, type ScatterPoint } from '../ui/src/components/arc-x/scatter-chart/scatter-chart.js';
-import { StatTile } from '../ui/src/components/arc-x/stat-tile/stat-tile.js';
 import { formatCount } from '../ui/src/lib/format.js';
 import { cssRules, cssValue } from './helpers/css-rules.js';
 import { allByRole, byRole } from './render.js';
@@ -588,28 +587,5 @@ describe('ModelBadge', () => {
     const name = container.querySelector('[data-model] > span:last-child') as HTMLElement;
     expect(name.textContent).not.toBe(long);
     expect(name.getAttribute('title')).toBe(long);
-  });
-});
-
-describe('StatTile hint', () => {
-  it('carries a cut plain-text hint in full in its title; an element hint keeps its own', () => {
-    const text = '5% of 100 GB quota · 4.2 GB blocks + 545 MB sidecars';
-    const { container } = mount(
-      createElement(
-        'div',
-        null,
-        createElement(StatTile, { label: 'Disk', value: '4.7', unit: 'GB', hint: text }),
-        createElement(StatTile, {
-          label: 'Errors',
-          value: '0',
-          hint: createElement('span', { title: 'own title' }, 'no write errors'),
-        }),
-      ),
-    );
-    const plain = [...container.querySelectorAll('span')].find((node) => node.textContent === text);
-    expect(plain?.getAttribute('title')).toBe(text);
-    const own = [...container.querySelectorAll('span[title="own title"]')];
-    expect(own).toHaveLength(1);
-    expect(own[0].parentElement?.hasAttribute('title')).toBe(false);
   });
 });

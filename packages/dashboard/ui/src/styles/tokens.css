@@ -72,6 +72,8 @@
   --radius-chip: 0.375rem;
   --radius-bar: 0.25rem;
   --radius-mark: 0.1875rem;
+  /* From a card's edge to its text: panels, tiles, charts and table edges share it. */
+  --card-inset: var(--space-5);
   --row-height: 2.25rem;
   --row-height-dense: 1.75rem;
   --row-height-two-line: 3rem;

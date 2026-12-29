@@ -478,16 +478,16 @@ export function bucketWord(bucket: MetricsBucket): string {
   return BUCKET_WORD[bucket];
 }
 
-const RANGE_WORDS: Record<RangeKey, { label: string; window: string }> = {
-  '1h': { label: 'hour', window: 'the last hour' },
-  '24h': { label: '24 hours', window: 'the last 24 hours' },
-  '7d': { label: '7 days', window: 'the last 7 days' },
-  '30d': { label: '30 days', window: 'the last 30 days' },
+const RANGE_WORDS: Record<RangeKey, { label: string; short: string; window: string }> = {
+  '1h': { label: 'hour', short: 'hour', window: 'the last hour' },
+  '24h': { label: '24 hours', short: '24h', window: 'the last 24 hours' },
+  '7d': { label: '7 days', short: '7d', window: 'the last 7 days' },
+  '30d': { label: '30 days', short: '30d', window: 'the last 30 days' },
 };
 
-/** `vs previous 7 days`, `vs previous hour`. */
+/** `vs previous 7d`, `vs previous hour`: short, so the narrowest tile holds it. */
 export function versusText(key: RangeKey): string {
-  return `vs previous ${RANGE_WORDS[key].label}`;
+  return `vs previous ${RANGE_WORDS[key].short}`;
 }
 
 /** `Previous 7 days`: the ghost line's legend key. */

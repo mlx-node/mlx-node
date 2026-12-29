@@ -98,7 +98,7 @@ export function FailuresTab(): ReactElement {
     {
       id: 'when',
       header: 'When',
-      width: 112,
+      width: 116,
       cell: (row) => (
         <span className="whitespace-nowrap tabular-nums" title={new Date(row.ts).toISOString()}>
           {whenText(row.ts)}

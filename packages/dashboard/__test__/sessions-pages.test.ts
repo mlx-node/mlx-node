@@ -618,8 +618,8 @@ describe('Sessions page', () => {
     expect(cssValue(rules, '.compact input', 'text-overflow')).toBe('ellipsis');
     await mountList({ 'GET /sessions': { body: listBody() } });
     const cols = [...mounted!.container.querySelectorAll<HTMLTableColElement>('colgroup col')];
-    // three 28 px buttons, two 4 px gaps, 12 px cell start padding, 16 px end padding of the last cell
-    expect(Number.parseFloat(cols.at(-1)!.style.width)).toBeGreaterThanOrEqual(3 * 28 + 2 * 4 + 12 + 16);
+    // three 28 px buttons, two 4 px gaps, 12 px cell start padding, 20 px end padding of the last cell
+    expect(Number.parseFloat(cols.at(-1)!.style.width)).toBeGreaterThanOrEqual(3 * 28 + 2 * 4 + 12 + 20);
   });
 
   it('renames through PATCH {title} and refetches the list', async () => {
