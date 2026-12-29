@@ -49,6 +49,19 @@
   height: 32px;
 }
 
+/* A model with no mark has its letters on a tile, as in the app, for twice the size. */
+.one span.logo {
+  display: block;
+  align-content: center;
+  border-radius: 23%;
+  background: color-mix(in oklab, var(--foreground) 12%, transparent);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1;
+  text-align: center;
+  text-box: trim-both cap alphabetic;
+}
+
 .letter {
   display: inline-block;
 }
