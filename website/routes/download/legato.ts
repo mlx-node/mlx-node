@@ -19,13 +19,15 @@ async function isOut(): Promise<boolean> {
       headers: { 'User-Agent': 'portato-site-download' },
       signal: AbortSignal.timeout(5000),
     });
-    const found = status !== 404;
-    memo = { found, until: Date.now() + (found ? FOUND_MS : MISSING_MS) };
-    return found;
+    // An error such as 429 or 503 says nothing about the file.
+    if (status < 400 || status === 404) {
+      const found = status !== 404;
+      memo = { found, until: Date.now() + (found ? FOUND_MS : MISSING_MS) };
+    }
   } catch {
-    // The file is there far more often than GitHub is down for a moment.
-    return memo?.found ?? true;
+    // Not reached, or too slow: the last answer stays.
   }
+  return memo?.found ?? false;
 }
 
 /** 302 to Legato for Mac, or to the list of releases while there is no file. */
