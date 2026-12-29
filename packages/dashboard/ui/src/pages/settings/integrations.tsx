@@ -25,7 +25,7 @@ import { mutate } from '../../lib/api';
 import { fill } from '../../lib/chat-strings';
 import { formatClock, formatRelativeTime } from '../../lib/format';
 import { githubAuthChanged, githubRechecked } from '../../lib/github-refs';
-import type { GhAuthState } from '../../lib/github-types';
+import type { GhAuthAnswer, GhAuthState } from '../../lib/github-types';
 import {
   cancelGmailSignIn,
   releaseInlineOutcome,
@@ -51,6 +51,7 @@ import {
   signInChecks,
 } from '../../lib/integrations-view';
 import { hostOs } from '../../lib/platform';
+import { useRemoteSnapshot } from '../../lib/remote';
 import { SETTINGS } from '../../lib/settings-strings';
 import { toast } from '../../lib/toast';
 import { useJson } from '../../lib/use-api';
@@ -316,6 +317,7 @@ function GmailAccountBlock(props: {
   const off = pending !== null || keychain || noRead;
   const chat = pending?.useInChat ?? account.useInChat;
   const work = pending?.useInWork ?? account.useInWork;
+  const personal = pending?.useInPersonal ?? account.useInPersonal;
   const signInAgain = (): void => void startGmailSignIn('connect', email, 'inline');
 
   let state: ReactNode;
@@ -401,6 +403,14 @@ function GmailAccountBlock(props: {
               checked={work}
               disabled={off}
               onChange={(useInWork) => write({ account: email, useInWork })}
+            />
+            <SwitchRow
+              title={GMAIL.useInPersonal}
+              note={GMAIL.useInPersonalNote}
+              ariaLabel={fill(INTEGRATIONS.gmail.useInPersonalAria, { email })}
+              checked={personal}
+              disabled={off}
+              onChange={(useInPersonal) => write({ account: email, useInPersonal })}
             />
           </div>
           <p className={styles.caption}>
@@ -688,7 +698,7 @@ function Extra({ extra }: { extra: GithubExtra }): ReactNode {
 }
 
 /** The newer of the state the page read and the one a Recheck returned. */
-function newest(read: GhAuthState | undefined, rechecked: GhAuthState | null): GhAuthState | undefined {
+function newest(read: GhAuthAnswer | undefined, rechecked: GhAuthAnswer | null): GhAuthAnswer | undefined {
   if (rechecked === null) return read;
   if (read === undefined) return rechecked;
   return read.checkedAt > rechecked.checkedAt ? read : rechecked;
@@ -696,10 +706,46 @@ function newest(read: GhAuthState | undefined, rechecked: GhAuthState | null): G
 
 const GITHUB_MARK = <GithubMark size={16} />;
 
+/** Whether Personal reads GitHub. It is chosen on the computer that holds the sign-in: a paired device only sees it. */
+function GithubSwitch(props: { checked: boolean; onChanged: (answer: GhAuthAnswer) => void }): ReactElement {
+  const isRemote = useRemoteSnapshot()?.isRemoteSession === true;
+  const [pending, setPending] = useState<boolean | null>(null);
+  const write = (useInPersonal: boolean): void => {
+    setPending(useInPersonal);
+    mutate<GhAuthAnswer>('PUT', '/github/switches', { useInPersonal }).then(
+      (answer) => {
+        props.onChanged(answer);
+        setPending(null);
+      },
+      () => {
+        toast.error(INTEGRATIONS.github.switchFailed);
+        setPending(null);
+      },
+    );
+  };
+  return (
+    <div className={styles.switches}>
+      <SwitchRow
+        title={INTEGRATIONS.github.useInPersonal}
+        note={INTEGRATIONS.github.useInPersonalNote}
+        ariaLabel={INTEGRATIONS.github.useInPersonalAria}
+        checked={pending ?? props.checked}
+        disabled={isRemote || pending !== null}
+        onChange={write}
+      />
+      {isRemote ? (
+        <p className={styles.caption} role="note">
+          {INTEGRATIONS.github.hostOnly}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 function GithubRow(): ReactElement {
   const detailsId = useId();
-  const auth = useJson<GhAuthState>('/github/auth');
-  const [rechecked, setRechecked] = useState<GhAuthState | null>(null);
+  const auth = useJson<GhAuthAnswer>('/github/auth');
+  const [rechecked, setRechecked] = useState<GhAuthAnswer | null>(null);
   const [checking, setChecking] = useState(false);
   const [recheckFailed, setRecheckFailed] = useState(false);
   const state = newest(auth.data, rechecked);
@@ -714,7 +760,7 @@ function GithubRow(): ReactElement {
     if (checking) return;
     setChecking(true);
     setRecheckFailed(false);
-    mutate<GhAuthState>('POST', '/github/auth/recheck').then(
+    mutate<GhAuthAnswer>('POST', '/github/auth/recheck').then(
       (next) => {
         githubRechecked(next);
         setRechecked(next);
@@ -758,7 +804,8 @@ function GithubRow(): ReactElement {
   if (state !== undefined && model.details === 'account') {
     details = (
       <>
-        <ConnectorChecks label={INTEGRATIONS.can} checks={[INTEGRATIONS.github.can]} />
+        <ConnectorChecks label={INTEGRATIONS.can} checks={[INTEGRATIONS.github.can, INTEGRATIONS.github.canPersonal]} />
+        <GithubSwitch checked={state.useInPersonal} onChanged={setRechecked} />
         <p className={styles.caption}>{GH.description}</p>
         <KeyValue layout="rows" ariaLabel={GH.rows.label} items={rowsOf(state)} />
         <ConnectorFoot text={INTEGRATIONS.github.signOut} actions={recheckButton} />
@@ -768,6 +815,7 @@ function GithubRow(): ReactElement {
     details = (
       <>
         <Extra extra={githubHead(state).extra} />
+        {state.useInPersonal ? <GithubSwitch checked onChanged={setRechecked} /> : null}
         <p className={styles.caption}>{GH.description}</p>
         <KeyValue layout="rows" ariaLabel={GH.rows.label} items={rowsOf(state)} />
       </>

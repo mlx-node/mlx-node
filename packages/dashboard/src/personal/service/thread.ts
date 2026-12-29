@@ -10,11 +10,12 @@ import { capChars } from '../../chat/web/normalize.js';
 import { repeatsNote } from '../evidence.js';
 import { noteAfter } from '../handover.js';
 import { asksForReminder, asksToRemember } from '../intent-words.js';
+import { isMarked, mark } from '../marks.js';
 import { type AboutUserInput, aboutPart, type EarlierInput, earlierPart } from '../now-block.js';
 import type { PersonalApi, SaidRow, SessionRow, ThreadEvents, ThreadPrompt } from '../ports.js';
 import type { NoteChange, PersonalNote, PersonalState, ThreadPart } from '../types.js';
 import { isOtherDay } from '../zone-time.js';
-import type { PersonalCore, Room } from './core.js';
+import { keyOf, NO_SOURCES, type PersonalCore, type Room } from './core.js';
 import type { EngineDesk } from './engine.js';
 import { type Subject, subjectOf, subjectWords } from './subject.js';
 
@@ -30,12 +31,11 @@ const CHANGES_MAX = 1_000;
 const LATER_MAX = 10_000;
 const FILES_KEY = 'thread.files';
 const GOT_KEY = 'thread.got';
-/** The sessions that hold text of somebody else, the newest last. */
-const READ_KEY = 'thread.read';
-const READ_MAX = 1_000;
 const NOTE_READ_MS = 7 * 86_400_000;
 /** The last session that ended without a note of the user in it. */
 const NO_NOTES_KEY = 'thread.no-notes';
+/** The accounts that the live session was made with servers for. */
+const SOURCES_KEY = 'thread.sources';
 /** The session that began with words of a part that the user deleted since. */
 const PART_GONE_KEY = 'thread.part-gone';
 const FILES_MAX = 10;
@@ -148,22 +148,32 @@ export class ThreadDesk {
 
   /** Such a text came in this session itself. */
   didRead(sessionId: string): boolean {
-    return this.readSessions().includes(sessionId) || this.core.deps.thread.hasRead(sessionId);
+    return isMarked(this.core.store(), 'thread.read', sessionId) || this.core.deps.thread.hasRead(sessionId);
   }
 
   markRead(sessionId: string): void {
-    const read = this.readSessions();
-    if (read.includes(sessionId)) return;
-    this.core.store().setMeta(READ_KEY, JSON.stringify([...read, sessionId].slice(-READ_MAX)));
+    mark(this.core.store(), 'thread.read', sessionId);
+  }
+
+  /**
+   * The session holds text of the user's accounts, until it ends and also after a restart. Then only words that the user
+   * typed go to the web, and the next session gets nothing else of it.
+   */
+  isSealed(sessionId: string): boolean {
+    return isMarked(this.core.store(), 'thread.sealed', sessionId);
+  }
+
+  /** Before such a text goes out. False: the store did not take it, so the text stays here. */
+  seal(sessionId: string): boolean {
+    return this.core.attempt('seal', () => {
+      mark(this.core.store(), 'thread.sealed', sessionId);
+      this.markRead(sessionId);
+    });
   }
 
   /** What the host saw in the session is known after it has gone too: an earlier talk can be found years later. */
   private keepRead(sessionId: string): void {
     if (this.core.deps.thread.hasRead(sessionId)) this.markRead(sessionId);
-  }
-
-  private readSessions(): string[] {
-    return JSON.parse(this.core.store().meta(READ_KEY) ?? '[]') as string[];
   }
 
   /** A tool of the thread made or changed a record. */
@@ -286,10 +296,24 @@ export class ThreadDesk {
     if (this.core.deps.thread.busy(live.sessionId)) return null;
     const { now, zone } = this.core.clock();
     if (!goesOn && isOtherDay(live.lastAt, now, zone)) return 'day';
-    if (this.hasForgotten(live) || (this.core.notesStay() && this.hasNotes(live))) return 'forgot';
+    if (this.hasForgotten(live) || (this.core.notesStay() && this.staysHere(live))) return 'forgot';
     if (this.core.store().meta(PART_GONE_KEY) === live.sessionId) return 'forgot';
     if ((this.core.deps.webRules() !== null) !== live.web) return 'web';
+    if (this.hasOtherSources(live.sessionId)) return 'web';
     return !goesOn && this.isFull(live) ? 'full' : null;
+  }
+
+  /**
+   * The accounts of the user are others than the ones it has servers for. While new sessions start without them nothing
+   * is compared: else one slow start would end this one now, and the one after it when they are back. What the user
+   * turned off meanwhile is closed already, as its key is gone.
+   */
+  private hasOtherSources(sessionId: string): boolean {
+    if (this.core.isWithoutSources() && !this.core.notesStay()) return false;
+    const has = this.core.deps.thread.accounts(sessionId);
+    return this.core.isOtherSources(
+      has === null ? (this.keptFor<string>(SOURCES_KEY, sessionId)[0] ?? NO_SOURCES) : keyOf(has),
+    );
   }
 
   private isFull({ sessionId, lastAt }: SessionRow): boolean {
@@ -304,8 +328,13 @@ export class ThreadDesk {
    * With the engine on another computer the whole session would go there, and its notes with it. What was saved while
    * the engine was there already is known to it.
    */
-  hasNotes({ sessionId, noteIds }: SessionRow): boolean {
+  private hasNotes({ sessionId, noteIds }: SessionRow): boolean {
     return noteIds.length > 0 || [...(this.talkOf(sessionId)?.got.values() ?? [])].some(({ isAway }) => !isAway);
+  }
+
+  /** It holds what may not go to an engine on another computer: notes, or text of the user's accounts. */
+  staysHere(session: SessionRow): boolean {
+    return this.isSealed(session.sessionId) || this.hasNotes(session);
   }
 
   /** The person forgot or changed a note after the agent read it here. */
@@ -331,7 +360,7 @@ export class ThreadDesk {
     const { deps } = this.core;
     const before = store.sessions(1)[0] ?? null;
     const web = deps.webRules() !== null;
-    if (before?.endedAt === null) store.setMeta(NO_NOTES_KEY, this.hasNotes(before) ? null : before.sessionId);
+    if (before?.endedAt === null) store.setMeta(NO_NOTES_KEY, this.staysHere(before) ? null : before.sessionId);
     const files = before === null ? [] : this.keptFor<string>(FILES_KEY, before.sessionId);
     const earlier = before === null ? null : earlierPart(this.earlier(before, files), this.core.zone());
     const { conversationId } = await deps.thread.create({
@@ -352,6 +381,9 @@ export class ThreadDesk {
       noteIds: aboutPart(this.aboutUser(), this.core.clock()).noteIds,
       web,
     });
+    // Only the host knows what it got: a sign-in can become known, or a server fail, while the session starts.
+    const got = deps.thread.accounts(conversationId);
+    store.setMeta(SOURCES_KEY, JSON.stringify([conversationId, [got === null ? this.core.sourcesKey() : keyOf(got)]]));
     this.talk = null;
     if (before?.endedAt === null) void this.core.attemptWait('session', () => deps.thread.close(before.sessionId));
     return conversationId;
@@ -370,7 +402,10 @@ export class ThreadDesk {
   private earlier(session: SessionRow, closedFiles: readonly string[]): EarlierInput {
     const { sessionId, lastAt } = session;
     const store = this.core.store();
-    const said = store.said({ sessionId, limit: EARLIER_ROWS, last: true });
+    const isSealed = this.isSealed(sessionId);
+    const rows = store.said({ sessionId, limit: EARLIER_ROWS, last: true });
+    // The answers of a session that read an account can quote it, so they stay behind with the seal.
+    const said = isSealed ? rows.filter((row) => row.who === 'user') : rows;
     const isAway = this.core.notesStay();
     // A hand-over note is written on this computer, out of answers that can hold notes of the user.
     const note = isAway ? null : noteAfter(store, session, this.core.now());

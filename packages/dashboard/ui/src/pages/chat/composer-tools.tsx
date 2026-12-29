@@ -48,6 +48,7 @@ import {
   gmailRow,
   type GmailRowView,
   storeText,
+  usesGmail,
 } from '../../lib/gmail-view';
 import { IMAGES } from '../../lib/images/strings';
 import { IMESSAGE } from '../../lib/imessage-strings';
@@ -833,8 +834,7 @@ function accountItem(account: GmailAccount, mode: ChatMode): { end?: string; end
   const issue = accountIssue(account);
   if (issue !== null) return { end: issue, endTone: 'warning' };
   const notes: string[] = [];
-  if (!(mode === 'chat' ? account.useInChat : account.useInWork))
-    notes.push(mode === 'chat' ? GMAIL.menuOffChat : GMAIL.menuOffWork);
+  if (!usesGmail(account, mode)) notes.push(mode === 'chat' ? GMAIL.menuOffChat : GMAIL.menuOffWork);
   if (!account.canSend) notes.push(GMAIL.menuReadOnly);
   return notes.length === 0 ? {} : { note: notes.join(' · ') };
 }

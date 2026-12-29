@@ -11,6 +11,7 @@ import { tellsAlways, type GateInput } from './gate.js';
 import { inParts, NO_DATA, toldLastTime } from './job-data.js';
 import { firstJsonObject } from './json-text.js';
 import { Looks } from './looks.js';
+import { hadSealedRun, isSealedJob, mark } from './marks.js';
 import { NO_PROVIDER } from './monitor/search.js';
 import {
   BRIEF_POINTS,
@@ -35,7 +36,17 @@ import type {
 } from './ports.js';
 import { ASK_AGAIN, BRIEF_SCHEMA, briefTask, MONITOR_TASK, RUN_SCHEMA, runMessage, runSystem } from './prompts.js';
 import { plannedAt, RunEnds } from './run-end.js';
-import type { JobReads, PersonalNow, PersonalRun, PersonalSettings, PersonalSource, WaitReason } from './types.js';
+import {
+  type AccountSource,
+  isAccountSource,
+  isJobReads,
+  type JobReads,
+  type PersonalNow,
+  type PersonalRun,
+  type PersonalSettings,
+  type PersonalSource,
+  type WaitReason,
+} from './types.js';
 import { dateIn, dayLabel, momentLabel } from './zone-time.js';
 
 const MINUTE_MS = 60_000;
@@ -74,6 +85,8 @@ export interface RunnerOptions {
   mayRun: (options: { mayUseBattery: boolean }) => Promise<RunGate>;
   /** The web rules of Chat; null when no search provider is set. A run has words of its own for the web. */
   webRules: () => string | null;
+  /** Why no run can read this account now, as a sentence for the user; null when it can. */
+  sourceProblem?: (source: AccountSource) => string | null;
   /** Personal is paused: routines, monitors and the brief wait. Reminders, tasks and Run now do not. */
   isPaused: () => boolean;
   now: () => number;
@@ -205,7 +218,7 @@ export class Runner implements RunDataSource {
     this.payOwed();
     this.attempt('off', () => {
       const tasks = this.store.openRuns().filter((run) => run.kind === 'task' && !this.over.has(run.id));
-      this.ends.keepDropped(tasks.map((run) => run.title));
+      this.ends.keepDropped(tasks);
     });
     this.stopLive({ by: 'person', why });
     await Promise.all([this.live?.done, this.looks.close()]);
@@ -452,8 +465,9 @@ export class Runner implements RunDataSource {
     if (this.isTooLate(run)) return this.leaveLate(run);
     const lines = run.kind === 'brief' ? collectBrief(this.store, this.ends.clock()) : [];
     if (run.kind === 'brief' && lines.length <= BRIEF_POINTS) return this.writeBrief(run, lines);
-    if (job !== null && job.reads === 'web' && job.kind !== 'monitor' && this.options.webRules() === null) {
-      this.ends.finish(run, { ok: false, why: NO_PROVIDER });
+    const cannotRead = job === null ? null : this.readsProblem(job);
+    if (cannotRead !== null) {
+      this.ends.finish(run, { ok: false, why: cannotRead });
       this.ends.send();
       return this.goOn(run);
     }
@@ -468,6 +482,14 @@ export class Runner implements RunDataSource {
     if (brief !== undefined && this.briefWithout(brief, gate.why)) return;
     this.block(gate.why);
     if (gate.why === 'busy') this.lookSoon();
+  }
+
+  /** Why this run cannot read what its job is for: it has failed, and it never starts with something else instead. */
+  private readsProblem({ kind, reads }: JobRow): string | null {
+    // A newer version of the app wrote it. What it means is not known here, so it is no run without access either.
+    if (!isJobReads(reads) || (kind === 'monitor' && isAccountSource(reads))) return UNKNOWN_READS;
+    if (isAccountSource(reads)) return this.options.sourceProblem?.(reads) ?? null;
+    return reads === 'web' && kind !== 'monitor' && this.options.webRules() === null ? NO_PROVIDER : null;
   }
 
   /** The engine is not free: the app writes a short brief, and one that waited too long. False: it waits on. */
@@ -537,6 +559,8 @@ export class Runner implements RunDataSource {
     { modelId, loads }: Extract<RunGate, { free: true }>,
   ): void {
     this.block(null);
+    // First: when the store does not take the mark, the run does not start.
+    if (job !== null && this.isOfAccount(job)) mark(this.store, 'runs.sealed', run.id);
     const clock = this.ends.clock();
     const input = this.store.runInput(run.id);
     const data = job === null ? briefData(lines, clock.zone) : this.dataOf(job, input?.input ?? null);
@@ -562,6 +586,12 @@ export class Runner implements RunDataSource {
       this.pump();
     });
     this.moved();
+  }
+
+  /** It reads an account, or it hears of one: from the words of its job, or from what the job told before. */
+  private isOfAccount(job: JobRow): boolean {
+    if (isAccountSource(job.reads)) return true;
+    return job.reads !== 'web' && (isSealedJob(this.store, job.id) || hadSealedRun(this.store, job.id));
   }
 
   private dataOf(job: JobRow, input: string | null): string {
@@ -636,7 +666,7 @@ export class Runner implements RunDataSource {
       system: runSystem(reads, job === null),
       prompt: this.promptOf(live, slot),
       addresses: reads === 'web' && job !== null ? addressesOf(job, live.sources) : [],
-      web: reads === 'web',
+      reads,
       schema: job === null ? BRIEF_SCHEMA : RUN_SCHEMA,
       askAgain: ASK_AGAIN,
       maxTurns: limits.turns,
@@ -803,9 +833,12 @@ function tellsLastWords(job: JobRow, end: HostRunEnd): boolean {
   return job.kind === 'task' || (job.kind === 'routine' && tellsAlways(job.tellWhen) && end.cut === null);
 }
 
+const UNKNOWN_READS = 'This version of the app does not know what it reads. Update the app.';
+
 /** Why a run could not start, by its code. */
 const START_FAILS: Readonly<Record<string, string>> = {
   'no-web': 'Web search was not ready.',
+  'no-source': 'What it reads was not ready.',
   'model-load-failed': 'The model did not load.',
   'model-unavailable': 'The model is not there any more.',
   'inference-stopped': 'The engine was off.',
@@ -868,6 +901,15 @@ const STEP_WORDS: Readonly<Record<string, string>> = {
   memory_search: 'Looks in memory',
   jobs_list: 'Looks at your routines',
   activity_read: 'Looks at the activity',
+  gmail_search: 'Searches your mail',
+  gmail_read: 'Reads your mail',
+  list_chats: 'Looks at your messages',
+  get_messages: 'Reads your messages',
+  search_messages: 'Searches your messages',
+  github_inbox: 'Looks at GitHub',
+  github_search: 'Searches GitHub',
+  github_read: 'Reads on GitHub',
+  github_checks: 'Looks at the checks on GitHub',
   StructuredOutput: 'Writes the result',
 };
 

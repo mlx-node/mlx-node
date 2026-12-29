@@ -154,7 +154,11 @@ function addressesIn(text: string): Set<string> {
  * another list those that the words say without digits.
  */
 export function coveredBy(text: string, words: string, more: readonly string[] = saidNumbers(words)): boolean {
-  if (!numbersCovered(text, words, more)) return false;
+  return numbersCovered(text, words, more) && addressesCovered(text, words);
+}
+
+/** Every web address and email of `text` is in `words`. */
+export function addressesCovered(text: string, words: string): boolean {
   const emails = emailsIn(words);
   if (!emailsIn(text).every((email) => emails.includes(email))) return false;
   const addresses = addressesIn(words);

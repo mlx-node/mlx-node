@@ -133,7 +133,12 @@ import {
   handleExportScan,
   handleReveal,
 } from './handlers/export.js';
-import { handleGithubAuth, handleGithubAuthRecheck, handleGithubRefs } from './handlers/github.js';
+import {
+  handleGithubAuth,
+  handleGithubAuthRecheck,
+  handleGithubRefs,
+  handleGithubSwitches,
+} from './handlers/github.js';
 import {
   handleGmailAllowSend,
   handleGmailConnect,
@@ -533,6 +538,7 @@ export const ROUTES: Route[] = [
   // gh runs as a child process and talks to the network, so its routes stay with the transport.
   mainRoute('GET', '/api/github/auth', handleGithubAuth),
   mainRoute('POST', '/api/github/auth/recheck', handleGithubAuthRecheck),
+  mainRoute('PUT', '/api/github/switches', handleGithubSwitches),
   mainRoute('GET', '/api/github/refs', handleGithubRefs),
   // 1Password: file checks, `op account list`, and Connect through MAIN to the 1Password helper.
   mainRoute('GET', '/api/onepassword', handleOnePasswordState),

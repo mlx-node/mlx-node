@@ -1,6 +1,7 @@
 /** Pure view rules of iMessage in Portato: Settings row, composer Tools row, macOS permission steps, remote control. */
 
 import { fill } from './chat-strings';
+import type { ChatMode } from './chat-types';
 import { IMESSAGE } from './imessage-strings';
 import {
   IMESSAGE_TRIGGER_DEFAULT,
@@ -68,14 +69,15 @@ export function imessageSyncSummary(sync: IMessageSyncStats): string {
 }
 
 /** True when iMessage is ready and enabled for the given composer mode. */
-export function imessageOnForMode(state: IMessageState, mode: 'chat' | 'work'): boolean {
+export function imessageOnForMode(state: IMessageState, mode: ChatMode): boolean {
   if (state.status !== 'ready') return false;
-  return mode === 'chat' ? state.useInChat : state.useInWork;
+  if (mode === 'chat') return state.useInChat;
+  return mode === 'work' ? state.useInWork : state.useInPersonal;
 }
 
-/** True when neither Chat nor Work uses iMessage. */
+/** True when none of Chat, Work and Personal uses iMessage. */
 export function imessageOff(state: IMessageState): boolean {
-  return !state.useInChat && !state.useInWork;
+  return !state.useInChat && !state.useInWork && !state.useInPersonal;
 }
 
 /** True when Portato may read messages but not send them. While iMessage is off nothing checks that, so it is not said. */
@@ -189,7 +191,7 @@ export function imessageRowModel(
 }
 
 /** The iMessage row in the composer `+` Tools menu; returns null when iMessage is unavailable on this device. */
-export function imessageComposerRow(state: IMessageState, mode: 'chat' | 'work'): IMessageComposerRow | null {
+export function imessageComposerRow(state: IMessageState, mode: ChatMode): IMessageComposerRow | null {
   switch (state.status) {
     case 'unavailable':
       return null;

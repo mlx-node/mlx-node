@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vite-plus/test';
 import {
   capBytes,
   capChars,
+  cleanText,
   collapseBlankLines,
   isoDate,
   MAX_RESULTS,
@@ -21,6 +22,7 @@ import {
   searchText,
   SNIPPET_CHARS,
   TITLE_CHARS,
+  withoutHidden,
 } from '../src/chat/web/normalize.js';
 import { formatSearchText, parseWebResultText, PAGE_CUT_NOTE } from '../src/chat/web/result-text.js';
 import { fetchArgs } from '../src/chat/web/tools.js';
@@ -132,6 +134,13 @@ describe('search text', () => {
 
   it('removes control, zero-width and bidi characters and redacts an echoed key', () => {
     expect(oneLineField('a\u0000b\u0007c​d‮e⁦f﻿g\u009bh')).toBe('abcdefgh');
+    // Tag characters and word joiners say things to a model that nobody sees.
+    const tags = String.fromCodePoint(0xe0001, 0xe0053, 0xe007f);
+    expect(oneLineField(`a${tags}b\u2060c`)).toBe('abc');
+    expect(cleanText(`a${tags}b\u2060c\nd`)).toBe('abc\nd');
+    // Two halves do not become one when what stood between them is gone.
+    expect(cleanText('a\udb40\u2060\udc53b')).toBe('a\ufffd\ufffdb');
+    expect(withoutHidden('👩‍🚀 na\u200bme 😀')).toBe('👩‍🚀 na\u200bme 😀');
     expect(oneLineField('  many    spaces \n\n here ')).toBe('many spaces here');
     const result = parseWebResultText(searchText('exa', [raw(1, { snippet: `the key is ${KEY}!` })], 1, [KEY]));
     expect(result).toMatchObject({ results: [{ snippet: 'the key is [redacted]!' }] });

@@ -16,7 +16,7 @@ import {
 import { asksNotToRemember, asksToForget, asksToForgetAll, asksToRemember } from './intent-words.js';
 import type { PersonalStore, SaidRow } from './ports.js';
 import { saidDays } from './said-time.js';
-import { answer, numberArg, refuse, textArg, typedNow, type ToolContext } from './tool-context.js';
+import { answer, mayNotShow, numberArg, refuse, textArg, typedNow, type ToolContext } from './tool-context.js';
 import { DAY_SENTENCE } from './tool-plan.js';
 import { excerpt, quoted } from './tool-text.js';
 import { wantsToForget } from './tool-wish.js';
@@ -37,6 +37,8 @@ export function memorySearch(ctx: ToolContext, args: PersonalArgs): string {
     .searchSaid(query, max * 4)
     .filter((row) => row.sessionId !== ctx.sessionId)
     .slice(0, max);
+  const kept = mayNotShow(ctx, { said: talks });
+  if (kept !== null) return kept;
   ctx.store.usedNotes(
     notes.map((note) => note.id),
     ctx.clock.now,

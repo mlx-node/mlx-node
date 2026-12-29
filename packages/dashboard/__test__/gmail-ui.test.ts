@@ -72,6 +72,7 @@ function account(change: Partial<GmailAccount> = {}): GmailAccount {
     checkedAt: 1,
     useInChat: true,
     useInWork: true,
+    useInPersonal: false,
     addedAt: 1,
     ...change,
   };

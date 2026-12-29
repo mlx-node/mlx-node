@@ -32,6 +32,7 @@ import {
 } from '../src/chat/gmail-account/settings.js';
 import type { GmailDraftRecord, GmailDraftsResponse } from '../src/chat/gmail-account/types.js';
 import { redactText, REDACTED } from '../src/chat/redact.js';
+import { CHAT_MODES, type ChatMode } from '../src/chat/types.js';
 
 const OAUTH = 'http://127.0.0.1:9';
 const GMAIL = 'http://127.0.0.1:8';
@@ -220,6 +221,8 @@ interface Harness {
   opened: string[];
   focused: number;
   served: number;
+  /** The modes that each of them was for. */
+  moved: Array<readonly ChatMode[]>;
 }
 
 function harness(
@@ -236,6 +239,7 @@ function harness(
     opened: [],
     focused: 0,
     served: 0,
+    moved: [],
   };
   h.service = new GmailService({
     paths: {
@@ -255,7 +259,13 @@ function harness(
     keychainCallMs: 200,
     ...over,
   });
-  h.service.attach({ servedChanged: () => (h.served += 1), stateChanged: () => {} });
+  h.service.attach({
+    servedChanged: (modes) => {
+      h.served += 1;
+      h.moved.push(modes);
+    },
+    stateChanged: () => {},
+  });
   return h;
 }
 
@@ -290,6 +300,7 @@ function stored(email: string, over: Partial<GmailAccountSettings> = {}): GmailA
     checkedAt: null,
     useInChat: true,
     useInWork: true,
+    useInPersonal: false,
     ended: false,
     cleanup: false,
     addedAt: 1,
@@ -307,7 +318,7 @@ describe('Gmail unavailable', () => {
 });
 
 describe('Connect', () => {
-  it('opens the browser, takes the callback, and turns Gmail on for Chat and Work', async () => {
+  it('opens the browser, takes the callback, and turns Gmail on for Chat, Work and Personal', async () => {
     const h = harness();
     const reply = await h.service.connect('connect');
     expect(reply.opened).toBe(true);
@@ -330,6 +341,7 @@ describe('Connect', () => {
           canSend: true,
           useInChat: true,
           useInWork: true,
+          useInPersonal: true,
         },
       ],
       signIn: null,
@@ -337,7 +349,7 @@ describe('Connect', () => {
     });
     expect(h.focused).toBe(1);
     expect(h.served).toBeGreaterThan(0);
-    expect(h.service.serves('chat') && h.service.serves('work')).toBe(true);
+    expect(CHAT_MODES.map((mode) => h.service.serves(mode))).toEqual([true, true, true]);
 
     const exchange = h.google.calls.find((c) => c.form?.get('grant_type') === 'authorization_code')!;
     expect(exchange.form?.get('code')).toBe('4/code');
@@ -646,6 +658,66 @@ describe('Send, Discard, Disconnect', () => {
     await h.service.setSwitches({ useInWork: true });
     expect(h.service.issueKey('work')).not.toBeNull();
     expect(h.service.issueKey('chat')).toBeNull();
+
+    const personal = h.service.issueKey('personal')!;
+    const before = h.served;
+    expect(await h.service.setSwitches({ useInPersonal: false })).toMatchObject({
+      accounts: [{ useInWork: true, useInPersonal: false }],
+    });
+    expect(h.served).toBe(before + 1);
+    expect(h.service.secretNeedles()).not.toContain(personal);
+    expect(h.service.issueKey('personal')).toBeNull();
+    await h.service.close();
+  });
+
+  it('tells which modes a switch changed, and no other one', async () => {
+    const h = harness();
+    await connected(h);
+    expect(h.moved).toEqual([['chat', 'work', 'personal']]);
+    await h.service.setSwitches({ useInPersonal: false });
+    await h.service.setSwitches({ useInPersonal: true });
+    await h.service.setSwitches({ useInChat: false, useInWork: false });
+    expect(h.moved.slice(1)).toEqual([['personal'], ['personal'], ['chat', 'work']]);
+    await h.service.close();
+  });
+
+  it('says why Personal has no mail: off, not known yet, or no sign-in', async () => {
+    const h = harness();
+    expect(h.service.gap('personal')).toBe('unknown');
+    await h.service.start();
+    // No account at all.
+    expect(h.service.gap('personal')).toBe('no-access');
+    await connected(h);
+    await h.service.setSwitches({ useInPersonal: false });
+    expect(h.service.gap('personal')).toBe('off');
+    await h.service.close();
+
+    const locked = harness({ retryMs: 60_000 });
+    writeFileSync(
+      join(locked.root, 'gmail.json'),
+      JSON.stringify({ version: 2, askBeforeWeb: true, accounts: [stored(DANA, { useInPersonal: true })] }),
+    );
+    vi.spyOn(locked.secrets, 'get').mockRejectedValue(new Error('locked'));
+    await locked.service.start();
+    expect([locked.service.serves('personal'), locked.service.gap('personal')]).toEqual([false, 'unknown']);
+    expect(locked.service.gap('chat')).toBe('unknown');
+    await locked.service.close();
+
+    const ended = harness({}, locked.root);
+    // The keychain answers, and has no sign-in of this account any more.
+    await ended.service.start();
+    expect([ended.service.serves('personal'), ended.service.gap('personal')]).toEqual([false, 'no-access']);
+    await ended.service.close();
+  });
+
+  it('is off for Personal when the file of an account says nothing of it', async () => {
+    const h = harness();
+    const { useInPersonal: _none, ...account } = stored(DANA);
+    writeFileSync(join(h.root, 'gmail.json'), JSON.stringify({ version: 2, askBeforeWeb: true, accounts: [account] }));
+    await h.secrets.set(DANA_ITEM, '1//refresh');
+    await h.service.fresh();
+    expect(CHAT_MODES.map((mode) => h.service.serves(mode))).toEqual([true, true, false]);
+    expect((await h.service.read()).accounts).toMatchObject([{ useInPersonal: false }]);
     await h.service.close();
   });
 

@@ -73,6 +73,7 @@ export interface GmailAccount {
   checkedAt: number | null;
   useInChat: boolean;
   useInWork: boolean;
+  useInPersonal: boolean;
   /** Epoch ms. */
   addedAt: number;
 }
@@ -127,13 +128,14 @@ export interface GmailDisconnectInput {
 }
 
 /**
- * `PUT /api/gmail/switches`: each field optional, at least one switch. `useInChat` and `useInWork` set that account's
- * switches, or every account's when `account` is absent. `askBeforeWeb` is one setting for all accounts.
+ * `PUT /api/gmail/switches`: each field optional, at least one switch. `useInChat`, `useInWork` and `useInPersonal` set
+ * that account's switches, or every account's when `account` is absent. `askBeforeWeb` is one setting for all accounts.
  */
 export interface GmailSwitchesInput {
   account?: string;
   useInChat?: boolean;
   useInWork?: boolean;
+  useInPersonal?: boolean;
   askBeforeWeb?: boolean;
 }
 

@@ -47,6 +47,7 @@ const CONNECTED = gmail({
       checkedAt: Date.now(),
       useInChat: true,
       useInWork: false,
+      useInPersonal: false,
       addedAt: Date.now(),
     },
   ],
@@ -97,7 +98,7 @@ describe('Settings, Integrations', () => {
     const shown = await mount(NOT_CONNECTED, SIGNED_IN);
     const text = shown.text();
     expect(text).toContain('Integrations');
-    expect(text).toContain('Apps Portato can use in Chat, Work and Peek.');
+    expect(text).toContain('Apps Portato can use in Chat, Work, Personal and Peek.');
     expect(text).toContain('Search, read and draft mail. Only you can send.');
     expect(text).toContain('octo · github.com');
     expect(text).toContain('Portato has no server.');

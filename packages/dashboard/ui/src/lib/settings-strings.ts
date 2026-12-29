@@ -76,7 +76,7 @@ export const SETTINGS = {
   github: {
     title: 'GitHub',
     description:
-      'Portato uses the sign-in of the GitHub CLI (gh) to ask api.github.com for the title and state of pull request, issue, commit and security advisory links in conversations. It sends the repository and the number, commit id or advisory id, never message text, and saves nothing.',
+      'Portato uses the sign-in of the GitHub CLI (gh) to ask api.github.com. For a pull request, issue, commit or security advisory link in a conversation it sends the repository and the number or id, never message text. With Use in Personal on, Personal also reads the text and comments of issues and pull requests, and its answers stay in its thread.',
     recheck: 'Recheck',
     checking: 'Checking',
     group: 'GitHub CLI',

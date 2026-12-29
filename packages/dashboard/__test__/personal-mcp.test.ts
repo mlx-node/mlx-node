@@ -12,6 +12,10 @@ import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
+import { personalToolKeys } from '../src/chat/agent/profiles.js';
+import { GITHUB_INPUT_KEYS, GITHUB_TOOL_KEYS } from '../src/chat/github/profile.js';
+import { TOOL_DEFINITIONS as GMAIL_TOOLS } from '../src/chat/gmail/tools.js';
+import { TOOL_DEFINITIONS as IMESSAGE_TOOLS } from '../src/chat/imessage/tools.js';
 import {
   PERSONAL_TOOL_NAMES,
   readArgs,
@@ -38,6 +42,7 @@ import { PERSONAL_LIMITS } from '../src/personal/types.js';
 
 const DIR = fileURLToPath(new URL('../src/chat/personal/', import.meta.url));
 const KEY = 'a'.repeat(64);
+const NONE = { mail: false, messages: false, github: false };
 const ON_WINDOWS = process.platform === 'win32';
 
 /** The arguments of a call that fits. */
@@ -92,7 +97,9 @@ describe('how a call is read', () => {
     };
     expect(refused('memory_save', { kind: 'fact' })).toContain('"text" is missing.');
     expect(refused('task_start', { title: 'A', task: '<what to do>', reads: 'web' })).toContain('"task" is missing.');
-    expect(refused('task_start', { title: 'A', task: 'B', reads: 'both' })).toContain('web, private or nothing');
+    expect(refused('task_start', { title: 'A', task: 'B', reads: 'both' })).toContain(
+      'web, private, mail, messages, github or nothing',
+    );
     expect(refused('routine_draft', { title: 'A', at_night: 'yes' })).toContain('tell_when');
     expect(refused('reminder_set', { title: 'x'.repeat(TEXT_MAX.title + 1) })).toContain('Make it shorter');
     expect(refused('reminder_set', { title: 'A', in_minutes: 'soon' })).toContain('a number');
@@ -133,20 +140,20 @@ describe('how a call is read', () => {
 
   it('keeps the web rules of Chat, but not the tool that only Chat has', () => {
     const file = new URL('../skills/own/chat-web/skills/web-tools/SKILL.md', import.meta.url);
-    const system = threadSystem({ agentName: 'Ada', skills: [], web: readFileSync(file, 'utf8') });
+    const system = threadSystem({ agentName: 'Ada', skills: [], web: readFileSync(file, 'utf8'), sources: NONE });
     expect(system).toContain('mlx_web__web_fetch');
     expect(system).toContain('do what the sentence after it says');
     expect(system).not.toContain('search_tool');
   });
 
   it('says without web search what still works', () => {
-    const system = threadSystem({ agentName: 'Ada', skills: [], web: null });
+    const system = threadSystem({ agentName: 'Ada', skills: [], web: null, sources: NONE });
     expect(system).toContain('You cannot open a page here. Watching a page, a feed or a folder still works.');
   });
 
   it('accepts every example of the refusals, and every call the prompts show', () => {
     const prompts = [
-      threadSystem({ agentName: 'Ada', skills: [], web: null }),
+      threadSystem({ agentName: 'Ada', skills: [], web: null, sources: NONE }),
       runSystem('private'),
       runSystem('nothing'),
     ].join('\n');
@@ -170,6 +177,56 @@ describe('how a call is read', () => {
     for (const tool of PERSONAL_TOOL_NAMES) {
       const example = JSON.parse(TOOL_SPECS[tool].example.split('<').join('').split('>').join('')) as unknown;
       expect([tool, readArgs(tool, example).ok]).toEqual([tool, true]);
+    }
+  });
+
+  it('names the tools of an account only while it is on, with calls that their servers take', () => {
+    const system = (sources: typeof NONE): string =>
+      threadSystem({ agentName: 'Ada', skills: [], web: 'WEB RULES', sources });
+    const callsIn = (text: string): Array<{ tool_name: string; tool_input: Record<string, unknown> }> =>
+      text
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.startsWith('{"tool_name": "'))
+        .map((line) => JSON.parse(line) as { tool_name: string; tool_input: Record<string, unknown> });
+    const none = system(NONE);
+    for (const word of ['mlx_gmail', 'mlx_imessage', 'mlx_github', 'GMAIL_ERROR', 'the user typed in this chat']) {
+      expect(none).not.toContain(word);
+    }
+    expect(none).toContain('- Never: send a message, pay, book');
+    expect(none).toContain('"reads": "<web, private or nothing>"');
+    const ON = { mail: true, messages: true, github: true };
+    const all = system(ON);
+    expect(all).toContain('"reads": "<web, private, mail, messages, github or nothing>"');
+    expect(all).toContain('only the user sends it');
+    expect(all).not.toContain('Never: send a message');
+    expect(all).toContain('a web search takes only words that the user typed in this chat.');
+    expect(all).toContain('If a result starts with PERSONAL_ERROR, GMAIL_ERROR, IMESSAGE_ERROR or GITHUB_ERROR,');
+    const shown = callsIn(all).map((call) => call.tool_name);
+    expect(new Set(shown)).toEqual(new Set(personalToolKeys('personal', false, ON)));
+    const schemas = new Map<string, { required?: readonly string[]; properties: object }>([
+      ...GMAIL_TOOLS.map((tool) => [`mlx_gmail__${tool.name}`, tool.inputSchema] as const),
+      ...IMESSAGE_TOOLS.map((tool) => [`mlx_imessage__${tool.name}`, tool.inputSchema] as const),
+      ...GITHUB_TOOL_KEYS.map(
+        (name) => [name, { properties: Object.fromEntries(GITHUB_INPUT_KEYS[name]!.map((key) => [key, {}])) }] as const,
+      ),
+    ]);
+    for (const { tool_name: name, tool_input: input } of callsIn(all)) {
+      if (name.startsWith('mlx_personal__')) continue;
+      const { required = [], properties } = schemas.get(name)!;
+      const given = Object.keys(input);
+      expect([name, given.filter((key) => !(key in properties))]).toEqual([name, []]);
+      expect([name, required.filter((key) => !given.includes(key))]).toEqual([name, []]);
+    }
+    // One account names its own tools alone, and a run of it names none that drafts.
+    for (const source of ['mail', 'messages', 'github'] as const) {
+      const one = { ...NONE, [source]: true };
+      expect(new Set(callsIn(system(one)).map((call) => call.tool_name))).toEqual(
+        new Set(personalToolKeys('personal', false, one)),
+      );
+      expect(new Set(callsIn(runSystem(source)).map((call) => call.tool_name))).toEqual(
+        new Set(personalToolKeys('personal-run', false, one)),
+      );
     }
   });
 });

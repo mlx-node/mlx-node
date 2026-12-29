@@ -106,11 +106,11 @@ export const SETTINGS_PERSONAL = {
     notes: 'Your notes',
     notesNote: 'Read, change, export or delete them.',
     notesNoteThere: 'Read, change or export them.',
-    elsewhere: 'Notes with the engine of another computer',
+    elsewhere: 'Notes and accounts with the engine of another computer',
     elsewhereOn:
-      'Your notes go to the other computer when you write. Routines, tasks and monitors wait until Portato uses this computer again.',
+      'Your notes and what Personal reads of your mail, messages and GitHub go to the other computer when you write. Routines, tasks and monitors wait until Portato uses this computer again.',
     elsewhereOff:
-      'Your notes stay here, and answers do without them. Routines, tasks and monitors wait until Portato uses this computer again.',
+      'Your notes stay here, and Personal reads no mail, messages or GitHub. Routines, tasks and monitors wait until Portato uses this computer again.',
   },
 
   work: {

@@ -5,9 +5,13 @@ import {
   type RoutineDraft,
   type RoutineKind,
   type RoutinePlan,
+  type RoutineReads,
+  type RoutineSources,
   type RoutineTarget,
 } from './routine-types';
 import { dayStart } from './routine-words';
+
+const ACCOUNTS = ['mail', 'messages', 'github'] as const;
 
 export const DAYS: readonly RoutineDay[] = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
 const WORKDAYS: readonly RoutineDay[] = DAYS.slice(0, 5);
@@ -189,6 +193,16 @@ export function retarget(draft: RoutineDraft, type: RoutineTarget['type']): Rout
     reads: type === 'folder' ? 'nothing' : draft.reads,
     plan: isUsual || isShort ? { type: 'every', minutes: usual } : plan,
   };
+}
+
+/**
+ * What the form offers as the thing to read. A monitor reads what it looks at, with or without the web. An account is
+ * offered while Personal can read it, and stays as a choice where the draft has it.
+ */
+export function readsChoices(kind: RoutineKind, chosen: RoutineReads, sources: RoutineSources): RoutineReads[] {
+  if (kind === 'monitor') return ['nothing', 'web'];
+  const accounts = ACCOUNTS.filter((account) => sources[account] || chosen === account);
+  return ['web', 'private', ...accounts, 'nothing'];
 }
 
 /** A new, empty one of `kind`. */

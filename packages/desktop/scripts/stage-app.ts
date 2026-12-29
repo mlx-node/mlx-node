@@ -373,7 +373,7 @@ export function assertAppFileBudget(fileCount: number, max: number = APP_MAX_FIL
 /** Electron 45 runs Node 24. */
 const ELECTRON_NODE_TARGET = 'node24';
 
-/** Entries whose process never maps the native addon: MAIN, the Control Panel with its DB worker, the 1Password helper, the browser and iMessage MCP servers. */
+/** Entries whose process never maps the native addon: MAIN, the Control Panel with its DB worker, the 1Password helper, the browser, iMessage and GitHub MCP servers. */
 const ADDON_FREE_ENTRIES = [
   'main/index',
   'control-panel/index',
@@ -381,6 +381,7 @@ const ADDON_FREE_ENTRIES = [
   'worker/db-worker',
   'chat/browser/server',
   'chat/imessage/server',
+  'chat/github/server',
 ];
 
 /**

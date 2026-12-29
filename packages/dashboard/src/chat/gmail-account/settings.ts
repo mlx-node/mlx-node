@@ -17,6 +17,8 @@ export interface GmailAccountSettings {
   checkedAt: number | null;
   useInChat: boolean;
   useInWork: boolean;
+  /** It stays through an end of access: signing in again must not turn Personal on when the user had it off. */
+  useInPersonal: boolean;
   /** Google ended this account's sign-in; cleared by signing in again or by Disconnect. */
   ended: boolean;
   /**
@@ -96,6 +98,7 @@ function readAccount(value: unknown): GmailAccountSettings | null {
     checkedAt: typeof r.checkedAt === 'number' && Number.isFinite(r.checkedAt) ? r.checkedAt : null,
     useInChat: on && r.useInChat === true,
     useInWork: on && r.useInWork === true,
+    useInPersonal: !cleanup && r.useInPersonal === true,
     ended,
     cleanup,
     addedAt: typeof r.addedAt === 'number' && Number.isFinite(r.addedAt) && r.addedAt >= 0 ? r.addedAt : 0,
@@ -153,6 +156,7 @@ export async function writeGmailSettings(path: string, settings: GmailSettings):
       checkedAt: a.checkedAt,
       useInChat: a.useInChat,
       useInWork: a.useInWork,
+      useInPersonal: a.useInPersonal,
       ended: a.ended,
       cleanup: a.cleanup,
       addedAt: a.addedAt,

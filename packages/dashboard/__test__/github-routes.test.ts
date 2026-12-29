@@ -1,10 +1,10 @@
 /**
- * The three GitHub routes through `createDashboardRuntime({ github })`, with a scripted `gh` and a scripted GitHub
+ * The GitHub routes through `createDashboardRuntime({ github })`, with a scripted `gh` and a scripted GitHub
  * API: request checks, the answer keyed by the strings sent, and the seam with the page's types
  * (`ui/src/lib/github-types.ts`).
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -14,6 +14,7 @@ import type { MainApiContext } from '../src/api/context.js';
 import { dispatchMain } from '../src/api/dispatch.js';
 import type * as Host from '../src/github/types.js';
 import { GH_REFS_MAX as HOST_REFS_MAX, GH_REFS_PARAM as HOST_REFS_PARAM } from '../src/github/types.js';
+import { createRemoteScopedRuntime, type PeerRuntime } from '../src/remote/scope.js';
 import { createDashboardRuntime, type DashboardRuntime } from '../src/runtime.js';
 import type * as Page from '../ui/src/lib/github-types.js';
 import { GH_REFS_MAX, GH_REFS_PARAM } from '../ui/src/lib/github-types.js';
@@ -72,6 +73,7 @@ async function body<T>(call: Promise<{ ok: boolean; status: number }>): Promise<
 describe('GitHub routes: the page types', () => {
   it('are the host types', () => {
     expectTypeOf<Page.GhAuthState>().branded.toEqualTypeOf<Host.GhAuthState>();
+    expectTypeOf<Page.GhAuthAnswer>().branded.toEqualTypeOf<Host.GhAuthAnswer>();
     expectTypeOf<Page.GhRefsResponse>().branded.toEqualTypeOf<Host.GhRefsResponse>();
     expectTypeOf<Page.GhRefInfo>().branded.toEqualTypeOf<Host.GhRefInfo>();
     expectTypeOf<Page.GhRefResult>().branded.toEqualTypeOf<Host.GhRefResult>();
@@ -87,15 +89,24 @@ describe('GitHub routes: the page types', () => {
 });
 
 describe('GET /api/github/auth', () => {
-  it('answers the page its GhAuthState, field by field', async () => {
+  it('answers the page its GhAuthAnswer, field by field', async () => {
     start();
-    const state = await body<Page.GhAuthState>(runtime!.call({ method: 'GET', path: '/api/github/auth' }));
-    expect(Object.keys(state).sort()).toEqual(['checkedAt', 'kind', 'login', 'path', 'reason', 'version']);
+    const state = await body<Page.GhAuthAnswer>(runtime!.call({ method: 'GET', path: '/api/github/auth' }));
+    expect(Object.keys(state).sort()).toEqual([
+      'checkedAt',
+      'kind',
+      'login',
+      'path',
+      'reason',
+      'useInPersonal',
+      'version',
+    ]);
     expect(state.kind).toBe('signed-in');
     expect(state.reason).toBeNull();
     expect(state.login).toBe('octocat');
     expect(state.path).toBe(GH);
     expect(state.version).toBe('2.105.0');
+    expect(state.useInPersonal).toBe(false);
     expect(typeof state.checkedAt).toBe('number');
   });
 
@@ -105,6 +116,7 @@ describe('GET /api/github/auth', () => {
     for (const [method, pathname] of [
       ['GET', '/api/github/auth'],
       ['POST', '/api/github/auth/recheck'],
+      ['PUT', '/api/github/switches'],
       ['GET', '/api/github/refs'],
     ] as const) {
       const response = await dispatchMain(ctx, { method, pathname, query, body: null });
@@ -137,6 +149,62 @@ describe('POST /api/github/auth/recheck', () => {
     const response = await runtime!.call({ method: 'POST', path: '/api/github/auth/recheck', body: { force: true } });
     expect(response.status).toBe(400);
     expect(gh.calls).toHaveLength(0);
+  });
+});
+
+describe('PUT /api/github/switches', () => {
+  const put = (sent: unknown) => runtime!.call({ method: 'PUT', path: '/api/github/switches', body: sent });
+
+  it('turns GitHub on for Personal, answers the sign-in state with it, and keeps it for the next start', async () => {
+    start();
+    expect(await body<Page.GhAuthAnswer>(put({ useInPersonal: true }))).toMatchObject({
+      kind: 'signed-in',
+      login: 'octocat',
+      useInPersonal: true,
+    });
+    expect(JSON.parse(readFileSync(join(base, 'chat', 'github.json'), 'utf8'))).toEqual({
+      version: 1,
+      useInPersonal: true,
+    });
+    await runtime!.close();
+    start();
+    const auth = body<Page.GhAuthAnswer>(runtime!.call({ method: 'GET', path: '/api/github/auth' }));
+    expect((await auth).useInPersonal).toBe(true);
+    const again = body<Page.GhAuthAnswer>(runtime!.call({ method: 'POST', path: '/api/github/auth/recheck' }));
+    expect((await again).useInPersonal).toBe(true);
+    expect((await body<Page.GhAuthAnswer>(put({ useInPersonal: false }))).useInPersonal).toBe(false);
+  });
+
+  it('takes exactly its one field', async () => {
+    const gh = start();
+    for (const sent of [null, {}, [], { useInPersonal: 'yes' }, { useInPersonal: true, useInChat: true }]) {
+      expect(await put(sent)).toMatchObject({ status: 400, code: 'E_BAD_REQUEST' });
+    }
+    expect(gh.calls).toHaveLength(0);
+  });
+
+  it('is refused to a paired device, which may still read the state and check again', async () => {
+    const forwarded: string[] = [];
+    const host: PeerRuntime = {
+      call: async () => ({ ok: true, status: 200, body: {} }),
+      callPeer: async (call) => {
+        forwarded.push(call.path);
+        return { ok: true, status: 200, body: {} };
+      },
+      subscribe: () => () => {},
+      watchLive: () => () => {},
+    };
+    const scoped = createRemoteScopedRuntime(host);
+    for (const path of ['/api/github/switches', '/api/github/auth/../switches']) {
+      expect(await scoped.call({ method: 'PUT', path, body: { useInPersonal: true } })).toMatchObject({
+        status: 403,
+        code: 'E_FORBIDDEN',
+      });
+    }
+    expect(forwarded).toEqual([]);
+    await scoped.call({ method: 'GET', path: '/api/github/auth' });
+    await scoped.call({ method: 'POST', path: '/api/github/auth/recheck' });
+    expect(forwarded).toEqual(['/api/github/auth', '/api/github/auth/recheck']);
   });
 });
 

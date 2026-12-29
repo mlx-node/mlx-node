@@ -28,10 +28,10 @@ import {
   planWordsOf,
   privateText,
   proposalOf,
+  readsProblem,
   sameWords,
   taskFor,
   timeWords,
-  webProblem,
   whenLine,
 } from './tool-jobs.js';
 import { changedPlan, isRefusal, readRepeated, repeats } from './tool-plan.js';
@@ -266,8 +266,8 @@ function folderTarget(ctx: ToolContext, text: string): MonitorTarget | string {
 
 /** Why this job cannot work, as a refusal; null when it can. */
 async function problemOf(ctx: ToolContext, input: JobInput): Promise<string | null> {
-  const noWeb = input.kind === 'routine' ? webProblem(ctx, input.reads) : null;
-  if (noWeb !== null) return noWeb;
+  const unread = input.kind === 'routine' ? readsProblem(ctx, input.reads) : null;
+  if (unread !== null) return unread;
   const { problem } = await ctx.deps.preview(input);
   return problem === null ? null : refuse('cannot-work', problem);
 }
@@ -396,6 +396,9 @@ function changeAtOnce(ctx: ToolContext, job: JobRow, args: PersonalArgs, { input
 const READS_WORDS: Readonly<Record<JobReads, string>> = {
   web: 'It reads public web pages and no notes.',
   private: 'It reads notes, jobs and earlier talks, and no web pages.',
+  mail: "It reads the user's mail, and neither the web nor the notes.",
+  messages: "It reads the user's messages, and neither the web nor the notes.",
+  github: 'It reads GitHub, and neither the web nor the notes.',
   nothing: 'It reads neither the web nor the notes.',
 };
 

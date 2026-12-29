@@ -6,6 +6,7 @@
 import { briefMessage, collectBrief, keptMessage, NOTHING_TODAY, type BriefLine } from './brief.js';
 import type { DayClock } from './day-words.js';
 import { judge, quietEnd, sentence, type GateInput, type Verdict } from './gate.js';
+import { hasSealedWords, isSealedPart, mark } from './marks.js';
 import { namesOf } from './monitor/text.js';
 import { shownLine, type BriefOutput } from './output.js';
 import type { JobPatch, JobRow, MessageRow, NewMessage, PersonalNotices, PersonalStore, RunEnd } from './ports.js';
@@ -52,10 +53,13 @@ export interface PendingSeen {
 const pendingKey = (jobId: string): string => `monitor.next:${jobId}`;
 /** The change whose run the user stopped. */
 const stoppedKey = (jobId: string): string => `monitor.stopped:${jobId}`;
-/** Titles of the tasks that ended because Personal went off. */
+/** The tasks that ended because Personal went off. */
 const DROPPED_KEY = 'tasks.dropped';
 const NAMES_MAX = 5;
 const NAME_CHARS = 60;
+
+/** A task that ended because Personal went off. Its job says whether the title is of an account of the user. */
+export type DroppedTask = Pick<PersonalRun, 'title' | 'jobId'>;
 
 export class RunEnds {
   constructor(private readonly deps: RunEndsDeps) {}
@@ -205,13 +209,16 @@ export class RunEnds {
   }
 
   /** Personal goes off: the user hears of these tasks when it is on again. */
-  keepDropped(titles: readonly string[]): void {
-    if (titles.length > 0) this.deps.store.setMeta(DROPPED_KEY, JSON.stringify([...this.dropped(), ...titles]));
+  keepDropped(tasks: readonly DroppedTask[]): void {
+    if (tasks.length === 0) return;
+    const all = [...this.dropped(), ...tasks.map(({ title, jobId }) => ({ title, jobId }))];
+    this.deps.store.setMeta(DROPPED_KEY, JSON.stringify(all));
   }
 
-  dropped(): string[] {
-    const text = this.deps.store.meta(DROPPED_KEY);
-    return text === null ? [] : (JSON.parse(text) as string[]);
+  dropped(): DroppedTask[] {
+    const kept = JSON.parse(this.deps.store.meta(DROPPED_KEY) ?? '[]') as Array<DroppedTask | string>;
+    // An earlier version kept the titles alone.
+    return kept.map((task) => (typeof task === 'string' ? { title: task, jobId: null } : task));
   }
 
   forgetDropped(): void {
@@ -248,6 +255,7 @@ export class RunEnds {
     use: RunUse & { why?: string } = {},
   ): void {
     const { store } = this.deps;
+    this.markBrief(run, lines);
     const message = this.briefFor(run, lines, picked);
     const isEmpty = message.points.length === 0;
     const why = sentence(use.why ?? '') || (isEmpty ? NOTHING_TODAY : 'It is the brief of the day.');
@@ -264,6 +272,16 @@ export class RunEnds {
       { message },
     );
     if (done !== null) dropLines(store, lines);
+  }
+
+  /**
+   * Before the message is there: a line of it can quote an account of the user. The line of a paused job quotes why its
+   * last run failed, and has no run of its own.
+   */
+  private markBrief(run: PersonalRun, lines: readonly BriefLine[]): void {
+    const { store } = this.deps;
+    const isIn = lines.some((line) => isSealedPart(store, line) || hasSealedWords(store, line.jobId));
+    if (isIn) mark(store, 'runs.sealed', run.id);
   }
 
   private briefFor(run: PersonalRun, lines: readonly BriefLine[], picked: BriefOutput['points'] | null): NewMessage {
@@ -284,7 +302,10 @@ export class RunEnds {
     if (items.length === 0) return;
     const now = this.deps.now();
     const kept = keptMessage(store, now);
-    if (kept !== null) store.addMessage({ ...plainMessage('brief', 'Kept for the brief', kept.text), ...kept }, now);
+    if (kept !== null) {
+      const told = store.addMessage({ ...plainMessage('brief', 'Kept for the brief', kept.text), ...kept }, now);
+      if (items.some((item) => isSealedPart(store, item))) mark(store, 'messages.sealed', told.id);
+    }
     store.dropBriefItems(items.map((item) => item.id));
   }
 
@@ -294,6 +315,7 @@ export class RunEnds {
     const { now } = this.clock();
     if (run.kind === 'brief') {
       const lines = collectBrief(store, this.clock());
+      this.markBrief(run, lines);
       store.addMessage(this.briefFor(run, lines, null), now);
       return dropLines(store, lines);
     }

@@ -14,7 +14,9 @@ import { readPlan } from './plan.js';
 import type { ThreadPrompt } from './ports.js';
 import { changedSettings } from './settings.js';
 import {
+  isAccountSource,
   JOB_KINDS,
+  JOB_READS,
   NOTE_KINDS,
   PERSONAL_LIMITS,
   type JobInput,
@@ -261,7 +263,7 @@ const JOB_FIELDS: Shape<JobInput> = {
   task: words('The task', PERSONAL_LIMITS.task),
   tellWhen: words('A condition', PERSONAL_LIMITS.condition),
   stopWhen: words('A condition', PERSONAL_LIMITS.condition),
-  reads: oneOf(['web', 'private', 'nothing']),
+  reads: oneOf(JOB_READS),
   delivery: oneOf(['message', 'brief', 'log']),
   plan: planOf,
   target: orNull(targetOf),
@@ -294,6 +296,7 @@ export function targetProblem({ kind, target, reads }: Pick<JobInput, 'kind' | '
     if (target !== null) return 'Only a monitor watches something.';
     return kind === 'reminder' && reads !== 'nothing' ? 'A reminder reads nothing. It only tells you its title.' : null;
   }
+  if (isAccountSource(reads)) return 'A monitor cannot read your mail, messages or GitHub. A routine can.';
   if (target === null) return 'Choose what the monitor watches.';
   if (target.type === 'folder') {
     return reads === 'nothing' ? null : 'A monitor of a folder reads only that folder.';

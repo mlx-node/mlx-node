@@ -117,7 +117,7 @@ describe('a day with Personal', () => {
 
     // 09:00: the routine runs, and its result is told.
     await test.at(at(9));
-    expect(test.runs.last.input).toMatchObject({ modelId: 'model-1', web: true });
+    expect(test.runs.last.input).toMatchObject({ modelId: 'model-1', reads: 'web' });
     expect(service.state().now.running).toMatchObject({ title: 'Papers' });
     await test.runs.last.end({ value: told('One new paper has measured results.') });
     expect(notices.told.at(-1)).toMatchObject({ kind: 'routine', needsPerson: false });

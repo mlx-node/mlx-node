@@ -133,6 +133,7 @@ export function personalState(more: Partial<PersonalState> = {}): PersonalState 
     unread: [],
     notSet: null,
     engineElsewhere: null,
+    sources: { mail: false, messages: false, github: false },
     rev: { thread: 0, messages: 0, jobs: 0, notes: 0, activity: 0, settings: 0 },
     ...more,
   };
@@ -150,6 +151,15 @@ export class FakePersonal implements PersonalSide {
   block: { text: string; addresses: string[] } | null = { text: nowBlock('The clock says 08:14.'), addresses: [] };
   /** The sentence that refuses a web call, or null. */
   refusal: (value: string) => string | null = () => null;
+  readonly webCalls: Array<Parameters<PersonalAgentSource['refuseWeb']>[0]> = [];
+  /** The accounts that a session of the thread gets. */
+  accounts: PersonalState['sources'] = { mail: false, messages: false, github: false };
+  /** How often a session did not start with their servers. */
+  accountsFailed = 0;
+  /** What a session read of an account, before the text went out. */
+  readonly accountReads: Array<Parameters<PersonalAgentSource['readsAccount']>[0]> = [];
+  /** The store takes the mark of such a session. */
+  takesMark = true;
   /** Why no message may go to the agent now, or null. */
   stays: string | null = null;
   needles: string[] = [];
@@ -187,14 +197,29 @@ export class FakePersonal implements PersonalSide {
         if (key !== null) this.revoked.push(key);
       },
       fresh: () => Promise.resolve(),
-      threadSystem: ({ web }) => `PERSONAL THREAD SYSTEM${web === null ? '' : `\n${web}`}`,
+      threadSystem: ({ web, sources }) => {
+        const on = Object.entries(sources).flatMap(([name, isOn]) => (isOn ? [`ACCOUNT ${name}`] : []));
+        return ['PERSONAL THREAD SYSTEM', ...(web === null ? [] : [web]), ...on].join('\n');
+      },
+      sources: () => ({ ...this.accounts }),
+      sourcesFailed: () => {
+        this.accountsFailed += 1;
+        this.accounts = { mail: false, messages: false, github: false };
+      },
+      readsAccount: (input) => {
+        this.accountReads.push(input);
+        return this.takesMark;
+      },
       note: (input) => {
         this.notes.push(input);
         return this.block;
       },
       typed: () => this.typed,
       refuseSend: () => this.stays,
-      refuseWeb: ({ value }) => this.refusal(value),
+      refuseWeb: (input) => {
+        this.webCalls.push(input);
+        return this.refusal(input.value);
+      },
       secretNeedles: () => this.needles,
       makeWay: () => {
         this.madeWay += 1;
@@ -623,6 +648,8 @@ export interface FakeServiceOptions {
   gmail?: ChatServiceOptions['gmail'];
   /** iMessage of the service (default: none, iMessage reads as unavailable). */
   imessage?: ChatServiceOptions['imessage'];
+  /** GitHub: the source of `mlx_github`, for Personal only. */
+  github?: ChatServiceOptions['github'];
   /** How the agent starts `mlx_imessage` (default: a dummy script path when `imessage` is set). */
   imessageServer?: ChatServiceOptions['imessageServer'];
   /** The agent tabs (default: none, no session gets `mlx_browser`). */
@@ -793,6 +820,12 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
       ...(options.contextSizes === undefined ? {} : { contextSizes: options.contextSizes }),
       ...(options.modelSize === undefined ? {} : { modelSize: options.modelSize }),
       ...(options.gmail === undefined ? {} : { gmail: options.gmail }),
+      ...(options.github === undefined
+        ? {}
+        : {
+            github: options.github,
+            githubServer: { command: process.execPath, script: join(root, 'no-github.js') },
+          }),
       ...(options.imessage === undefined
         ? {}
         : {

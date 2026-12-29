@@ -9,6 +9,7 @@ import { firstTime, isEveryDays, nextTimes, planProblem, planWords } from '../pl
 import type { JobPatch, JobRow, MonitorChecker, PersonalApi } from '../ports.js';
 import { jobProblem } from '../route-input.js';
 import {
+  isAccountSource,
   type JobInput,
   type JobPreview,
   type MonitorTarget,
@@ -104,7 +105,7 @@ export class JobDesk {
           : input.kind === 'task'
             ? [firstTime({ ...input, plan }, now, zone)!]
             : this.previewTimes({ ...input, plan }, jobId),
-      problem: wrong ?? this.webProblem(input) ?? (await this.targetProblem(input, this.targetBy(input, jobId))),
+      problem: wrong ?? this.readsProblem(input) ?? (await this.targetProblem(input, this.targetBy(input, jobId))),
     };
   }
 
@@ -126,7 +127,8 @@ export class JobDesk {
   }
 
   /** A monitor looks without the web's rules too, so only its search needs a provider, and the checker says that. */
-  private webProblem({ kind, reads }: JobInput): string | null {
+  private readsProblem({ kind, reads }: JobInput): string | null {
+    if (isAccountSource(reads)) return this.core.sourceProblem(reads);
     return kind !== 'monitor' && reads === 'web' && this.core.deps.webRules() === null ? NO_WEB : null;
   }
 
@@ -193,7 +195,7 @@ export class JobDesk {
     const wanted = { ...inputOf(before), ...change };
     this.refuse(jobProblem(wanted));
     if (change.plan !== undefined || change.target !== undefined) this.refusePlan(wanted);
-    if (change.reads !== undefined) this.refuse(this.webProblem(wanted));
+    if (change.reads !== undefined) this.refuse(this.readsProblem(wanted));
     if (change.target !== undefined) this.refuse(await this.targetProblem(wanted, 'person'));
     // The agent can have changed it while the site answered.
     const job = this.need(id);

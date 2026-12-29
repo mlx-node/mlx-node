@@ -12,6 +12,7 @@ import {
 import { LiveLabel } from '../../../components/arc-x/live-label/live-label';
 import { useSettings } from '../../../lib/personal/lists';
 import { problemWords } from '../../../lib/personal/problem-words';
+import { usePersonalValue } from '../../../lib/personal/state';
 import { useTimes } from '../../../lib/personal/times';
 import { JOB_KINDS, type JobInput, type PersonalJob } from '../../../lib/personal/types';
 import { movedPlan, shownJob, type Wall, wallOf } from '../../../lib/personal/wall-time';
@@ -87,6 +88,7 @@ export function JobForm({
   const [job] = useState(given);
   const times = useTimes();
   const isBriefOff = useSettings().data?.brief.on === false;
+  const sources = usePersonalValue((state) => state?.sources);
   const wall = wallOf(times.zone);
   const now = wall.shown(times.now);
   const [typed] = useState(() => (job === null ? null : (keptForm(job) ?? null)));
@@ -149,6 +151,7 @@ export function JobForm({
       autoFocus={focus ?? true}
       isTyped={isTyped === true || typed !== null}
       gap={gap}
+      sources={sources}
       // A refusal is about what was sent: the next change takes it away.
       problem={refused?.draft === draft ? refused.problem : preview.problem}
       preview={

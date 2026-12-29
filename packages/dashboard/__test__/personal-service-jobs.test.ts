@@ -311,7 +311,7 @@ describe('messages', () => {
     service.runJob(id);
     await settle();
     const { input } = test.runs.last;
-    expect(input.web).toBe(true);
+    expect(input.reads).toBe('web');
     const { runner } = (test.service as unknown as { core: { room: { runner: Runner } } }).core.room;
     const given = `${input.prompt}${runner.jobData(input.runId, 1)?.text}`;
     expect(given).toContain('Told last time: nothing yet.');

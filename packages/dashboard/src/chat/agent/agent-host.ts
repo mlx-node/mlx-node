@@ -33,7 +33,8 @@ import {
 import type { TranscriptEntry } from '../../agent-sessions/types.js';
 import type { RuntimeLive } from '../../live.js';
 import type { LoginsSource } from '../../onepassword/agent-logins.js';
-import type { PersonalAgentSource } from '../../personal/ports.js';
+import type { AccountsOn, PersonalAgentSource } from '../../personal/ports.js';
+import type { AccountSource, JobReads } from '../../personal/types.js';
 import {
   ACP_TIMEOUTS,
   AcpRpcError,
@@ -98,6 +99,8 @@ import {
   type AppWorkflow,
 } from '../commands.js';
 import { withoutFileMarks } from '../file-marks.js';
+import type { GithubSource } from '../github-account/source.js';
+import { GITHUB_SERVER_NAME, type GithubServerInput } from '../github/profile.js';
 import type { GmailSource } from '../gmail-account/source.js';
 import type { IMessageSource } from '../imessage-account/source.js';
 import {
@@ -296,6 +299,7 @@ import {
   LOGINS_SERVER_NAME,
   type LoginsServerInput,
   loadSessionParams,
+  NO_ACCOUNTS,
   NO_WEB,
   personalSessionParams,
   personalToolKeys,
@@ -303,6 +307,7 @@ import {
   type PromptMeta,
   promptParams,
   REJECT_ONCE_OPTION_ID,
+  type SessionAccounts,
   type SessionProfile,
   skillBody,
   WEB_SERVER_NAME,
@@ -711,8 +716,8 @@ export interface RunStart {
   runId: string;
   /** The whole system prompt. */
   system: string;
-  /** `mlx_web` is in the session. */
-  web: boolean;
+  /** The one thing beside its job's data that the run reads: the session gets a server for that and for nothing else. */
+  reads: JobReads;
   maxTurns: number;
   tap: RunTap;
 }
@@ -842,6 +847,10 @@ export interface AgentHostOptions {
   imessage?: IMessageSource;
   /** How the agent starts `mlx_imessage` (the app's Node and the server script). */
   imessageServer?: { command: string; script: string };
+  /** GitHub: only sessions of Personal get `mlx_github`. */
+  github?: GithubSource;
+  /** How the agent starts `mlx_github` (the app's Node and the server script). */
+  githubServer?: { command: string; script: string };
   /** Returns true when `sessionId` is an external remote-control conversation that must never attach private tools. */
   isIsolatedExternal?: (sessionId: string) => boolean;
   /** The desktop app's agent tabs: every session gets `mlx_browser` while its endpoint is up. */
@@ -1021,6 +1030,8 @@ interface CreateRecord {
   readonly create: true;
   /** Personal: the session is for a background run. */
   readonly run: boolean;
+  /** Personal: the session was asked for with a server of the user's accounts. */
+  hadAccounts?: boolean;
 }
 
 /**
@@ -1215,12 +1226,18 @@ interface HostSession {
   web: ChatWebEnv;
   /** The session was started or loaded with `mlx_gmail`: its calls are allowed with no card. */
   gmail: boolean;
+  /** The accounts it was told of then. */
+  gmailAccounts: readonly string[];
   /** The key of this session's `mlx_gmail`; revoked when the session goes, loads again, or the agent exits. */
   gmailKey: string | null;
   /** The session was started or loaded with `mlx_imessage`: its calls are allowed with no card. */
   imessage: boolean;
   /** The key of this session's `mlx_imessage`; revoked when the session goes, loads again, or the agent exits. */
   imessageKey: string | null;
+  /** Personal: the session was started or loaded with `mlx_github`. */
+  github: boolean;
+  /** The key of this session's `mlx_github`; revoked when the session goes, loads again, or the agent exits. */
+  githubKey: string | null;
   /** The session was started or loaded with `mlx_logins`: its calls are allowed with no card. */
   logins: boolean;
   /** The key of this session's `mlx_logins`; revoked when the session goes, loads again, or the agent exits. */
@@ -1436,6 +1453,8 @@ export interface CreatedSession {
   toolCount: number | null;
   /** The session has `mlx_web`. */
   web: boolean;
+  /** Personal: the accounts of the user whose server the session has. */
+  accounts: SessionAccounts;
 }
 
 type ExitWaiter = (exit: AgentExit) => void;
@@ -1959,6 +1978,13 @@ export class AgentHost {
     return this.sessions.get(sessionId)?.hasRead === true;
   }
 
+  /** Personal: the accounts whose servers the session has; null while the running process does not hold it. */
+  sessionAccounts(sessionId: string): AccountsOn | null {
+    const session = this.sessions.get(sessionId);
+    if (session?.hot !== true) return null;
+    return { mail: session.gmailAccounts, messages: session.imessage, github: session.github };
+  }
+
   /**
    * The host's sessions with their flags. `busy`: a typed turn runs; `stopping`: it ends for a recorded cause;
    * `asks`: open requests; `background`: engine work (a workflow run, a wake turn, a helper) or a history op is live;
@@ -2480,6 +2506,7 @@ export class AgentHost {
     await Promise.all([
       this.opts.gmail?.fresh(),
       this.opts.imessage?.serves(this.mode) ? this.opts.imessage.fresh() : undefined,
+      this.mode === 'personal' ? this.opts.github?.fresh() : undefined,
       this.opts.browser?.fresh(),
     ]);
     await this.opts.logins?.fresh();
@@ -2498,15 +2525,21 @@ export class AgentHost {
     const create: CreateRecord = { create: true, run: input.run !== undefined };
     this.creates.add(create);
     this.syncMemoryGuardActive();
+    const make = async (): Promise<CreatedSession> =>
+      this.createOn(input, await this.ensureRunning(create, true, input.modelId), create);
     try {
-      return await this.createOn(input, await this.ensureRunning(create, true, input.modelId));
+      return await make().catch((error: unknown) => {
+        const isLost = create.run || create.hadAccounts !== true || !isServerFault(error) || this.clears !== clears;
+        if (isLost || !this.leaveAccountsOut()) throw error;
+        return make();
+      });
     } finally {
       this.creates.delete(create);
       this.idleStep();
     }
   }
 
-  private async createOn(input: CreateInput, running: Running): Promise<CreatedSession> {
+  private async createOn(input: CreateInput, running: Running, create: CreateRecord): Promise<CreatedSession> {
     this.clearIdle();
     if (!listsModel(running, input.modelId)) throw new AgentHostError('model-unavailable');
     const cwd = await this.sessionCwd(input.cwd);
@@ -2514,11 +2547,14 @@ export class AgentHost {
     const isolatedExternal = input.isolatedExternal === true;
     const web = this.sessionWeb(run);
     const images = await this.modelImages(input.modelId);
-    const gmail = isolatedExternal ? null : this.sessionGmail();
-    const imessage = isolatedExternal ? null : this.sessionIMessage();
+    const gmail = isolatedExternal ? null : this.sessionGmail(run);
+    const imessage = isolatedExternal ? null : this.sessionIMessage(run);
+    const github = this.sessionGithub(run);
     const browser = isolatedExternal ? null : this.sessionBrowser(images);
     const logins = isolatedExternal ? null : this.sessionLogins();
-    const personal = this.sessionPersonal(run, web);
+    const accounts: SessionAccounts = { mail: gmail !== null, messages: imessage !== null, github: github !== null };
+    create.hadAccounts = this.mode === 'personal' && Object.values(accounts).includes(true);
+    let personal: PersonalParts | null = null;
     const ledgerFile = this.newLedgerFile();
     const gateFile = this.gateFileFor(ledgerFile);
     const ledger = new AddressLedger();
@@ -2528,6 +2564,7 @@ export class AgentHost {
     if (gateFile !== null) saveGateFile(gateFile, { mode: 'open' });
     this.sessionsNew += 1;
     try {
+      personal = this.sessionPersonal(run, web, accounts);
       const params = this.newParams(
         running,
         cwd,
@@ -2537,6 +2574,7 @@ export class AgentHost {
         gateFile,
         gmail,
         imessage,
+        github,
         browser,
         logins,
         images,
@@ -2549,6 +2587,7 @@ export class AgentHost {
       removeLedgerFile(gateFile);
       this.opts.gmail?.revokeKey(gmail?.key ?? null);
       this.opts.imessage?.revokeKey(imessage?.key ?? null);
+      this.opts.github?.revokeKey(github?.key ?? null);
       this.opts.browser?.revokeKey(browser?.key ?? null);
       this.opts.logins?.revokeKey(logins?.key ?? null);
       this.personal?.revokeKey(personal?.server.key ?? null);
@@ -2565,9 +2604,12 @@ export class AgentHost {
     session.web = web;
     session.isolatedExternal = isolatedExternal;
     session.gmail = gmail !== null;
+    session.gmailAccounts = gmail?.accounts ?? [];
     session.gmailKey = gmail?.key ?? null;
     session.imessage = imessage !== null;
     session.imessageKey = imessage?.key ?? null;
+    session.github = github !== null;
+    session.githubKey = github?.key ?? null;
     session.browser = browser !== null;
     session.browserImages = browser !== null && images;
     session.browserImagesStale = false;
@@ -2595,7 +2637,19 @@ export class AgentHost {
       agentName: guard.agentName,
       toolCount: guard.toolCount,
       web: sessionServers(session, this.mode, this.opts.webServer !== undefined).includes(WEB_SERVER_NAME),
+      accounts,
     };
+  }
+
+  /** A session of Personal with a server that can be the one that did not start. */
+  private hadAccounts(session: HostSession): boolean {
+    return this.mode === 'personal' && Object.values(accountsOf(session)).includes(true);
+  }
+
+  /** The next session of the thread starts without the servers of the user's accounts. False: it would still get one. */
+  private leaveAccountsOut(): boolean {
+    this.personal?.sourcesFailed();
+    return !Object.values(this.personal?.sources() ?? NO_ACCOUNTS).includes(true);
   }
 
   /**
@@ -4006,6 +4060,22 @@ export class AgentHost {
   }
 
   /**
+   * Personal, before the host answers a call of a session with text of the user's accounts: the session is marked first.
+   * False: the text must not go out. A run was marked before it began.
+   */
+  readsAccount(key: string, isPrivate: boolean): boolean {
+    for (const session of this.sessions.values()) {
+      if (session.gmailKey !== key && session.imessageKey !== key && session.githubKey !== key) continue;
+      if (session.run === null && this.personal?.readsAccount({ sessionId: session.id, isPrivate }) !== true) {
+        return false;
+      }
+      session.hasRead = true;
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * Work: syncs every live Work session's `MLX_WEB_GATE` file and `<workGuard>/ask-web` with current `mailRead` /
    * `imessageRead` and `askBeforeWeb` state. Silent (session absent from `ask-web`) otherwise so user `PreToolUse`
    * hooks keep working.
@@ -4388,9 +4458,10 @@ export class AgentHost {
     const crashed = !exit.asked || protocolError;
     if (this.running === null) this.engineLost = false;
     for (const s of this.sessions.values()) {
-      // Its `mlx_gmail`, `mlx_imessage`, `mlx_browser` and `mlx_logins` went with the agent.
+      // Its `mlx_gmail`, `mlx_imessage`, `mlx_github`, `mlx_browser` and `mlx_logins` went with the agent.
       this.setGmailKey(s, null);
       this.setIMessageKey(s, null);
+      this.setGithubKey(s, null);
       this.setBrowserKey(s, null);
       this.setLoginKey(s, null);
       this.setPersonalKey(s, null);
@@ -4726,9 +4797,12 @@ export class AgentHost {
       gateGrants: [],
       web: NO_WEB,
       gmail: false,
+      gmailAccounts: [],
       gmailKey: null,
       imessage: false,
       imessageKey: null,
+      github: false,
+      githubKey: null,
       logins: false,
       loginKey: null,
       peerLed: false,
@@ -4792,6 +4866,7 @@ export class AgentHost {
       clearRunStateTimers(session);
       this.setGmailKey(session, null);
       this.setIMessageKey(session, null);
+      this.setGithubKey(session, null);
       this.setBrowserKey(session, null);
       session.helperOwners.clear();
       session.stoppingHelpers.clear();
@@ -4957,14 +5032,20 @@ export class AgentHost {
 
   /** A run that does not read the web gets no web tools, whatever is set up. */
   private sessionWeb(run: RunStart | null = null): ChatWebEnv {
-    return run !== null && !run.web ? NO_WEB : this.opts.providers.chatWeb();
+    return run !== null && run.reads !== 'web' ? NO_WEB : this.opts.providers.chatWeb();
+  }
+
+  /** Personal: whether a session that starts or loads now may read the account. A run reads only what its job says. */
+  private mayRead(source: AccountSource, run: RunStart | null): boolean {
+    if (this.mode !== 'personal') return true;
+    return run === null ? this.personal?.sources()[source] === true : run.reads === source;
   }
 
   /**
    * Personal: `mlx_personal` for a session that starts or loads now, with a new key, and the session's system prompt.
    * Without its tools a session of Personal is of no use, so it does not start.
    */
-  private sessionPersonal(run: RunStart | null, web: ChatWebEnv): PersonalParts | null {
+  private sessionPersonal(run: RunStart | null, web: ChatWebEnv, accounts: SessionAccounts): PersonalParts | null {
     if (this.mode !== 'personal') return null;
     const source = this.personal;
     const { personalServer: server, chatSkills } = this.opts;
@@ -4974,7 +5055,7 @@ export class AgentHost {
     const onWeb = this.opts.webServer !== undefined && workWebEnabled(web);
     if (run === null && onWeb && chatSkills === undefined) throw new AgentHostError('skill-bundle-corrupt');
     const rules = onWeb && chatSkills !== undefined ? skillBody(chatSkills.web).trimEnd() : null;
-    const system = run?.system ?? source.threadSystem({ web: rules });
+    const system = run?.system ?? source.threadSystem({ web: rules, sources: accounts });
     const key = run === null ? source.issueKey('thread') : source.issueKey('run', run.runId);
     if (key === null) throw new AgentHostError('agent-crashed');
     const kind = run === null ? 'thread' : 'run';
@@ -4989,13 +5070,13 @@ export class AgentHost {
   }
 
   /** `mlx_gmail` for a session that starts or loads now, with a new key, or null while Gmail is off for this mode. */
-  private sessionGmail(): GmailServerInput | null {
+  private sessionGmail(run: RunStart | null = null): GmailServerInput | null {
     const gmail = this.opts.gmail;
     const server = this.opts.gmailServer;
-    if (this.mode === 'personal') return null;
+    if (!this.mayRead('mail', run)) return null;
     if (gmail === undefined || server === undefined || !gmail.serves(this.mode) || gmail.endpoint === '') return null;
     const accounts = gmail.accounts(this.mode);
-    const key = gmail.issueKey(this.mode);
+    const key = gmail.issueKey(this.mode, run === null ? 'session' : 'run');
     if (key === null || accounts.length === 0) {
       gmail.revokeKey(key);
       return null;
@@ -5010,14 +5091,14 @@ export class AgentHost {
   }
 
   /** `mlx_imessage` for a session that starts or loads now, with a new key, or null while iMessage is off for this mode. */
-  private sessionIMessage(): IMessageServerInput | null {
+  private sessionIMessage(run: RunStart | null = null): IMessageServerInput | null {
     const imessage = this.opts.imessage;
     const server = this.opts.imessageServer;
-    if (this.mode === 'personal') return null;
+    if (!this.mayRead('messages', run)) return null;
     if (imessage === undefined || server === undefined || !imessage.serves(this.mode) || imessage.endpoint === '') {
       return null;
     }
-    const key = imessage.issueKey(this.mode);
+    const key = imessage.issueKey(this.mode, run === null ? 'session' : 'run');
     if (key === null) return null;
     return { ...server, endpoint: imessage.endpoint, key };
   }
@@ -5026,6 +5107,24 @@ export class AgentHost {
   private setIMessageKey(session: HostSession, key: string | null): void {
     if (session.imessageKey !== key) this.opts.imessage?.revokeKey(session.imessageKey);
     session.imessageKey = key;
+  }
+
+  /** `mlx_github` for a session of Personal that starts or loads now, with a new key, or null while GitHub is off. */
+  private sessionGithub(run: RunStart | null = null): GithubServerInput | null {
+    const github = this.opts.github;
+    const server = this.opts.githubServer;
+    if (this.mode !== 'personal' || !this.mayRead('github', run)) return null;
+    if (github === undefined || server === undefined || !github.serves('personal') || github.endpoint === '') {
+      return null;
+    }
+    const key = github.issueKey('personal', run === null ? 'session' : 'run');
+    return key === null ? null : { ...server, endpoint: github.endpoint, key };
+  }
+
+  /** The session's `mlx_github` key now; the one it had is revoked. */
+  private setGithubKey(session: HostSession, key: string | null): void {
+    if (session.githubKey !== key) this.opts.github?.revokeKey(session.githubKey);
+    session.githubKey = key;
   }
 
   /** Whether the model takes images now; false when unknown. */
@@ -5109,6 +5208,7 @@ export class AgentHost {
     gateFile: string | null,
     gmail: GmailServerInput | null,
     imessage: IMessageServerInput | null,
+    github: GithubServerInput | null,
     browser: BrowserServerInput | null,
     logins: LoginsServerInput | null,
     images: boolean,
@@ -5126,6 +5226,9 @@ export class AgentHost {
           server !== undefined && ledgerFile !== null && workWebEnabled(web)
             ? { server, config: web, ledgerFile, extraCaCerts: this.opts.extraCaCerts }
             : null,
+        gmail,
+        imessage,
+        github,
         run: personal.run,
       });
     }
@@ -5233,6 +5336,8 @@ export class AgentHost {
       session.hot = true;
       return result;
     }
+    // This says nothing of the agent, and three of them would end Personal.
+    const isAccountServer = result.row === 4 && this.hadAccounts(session) && this.waitsForAccount(session.id, servers);
     this.drop(session.id);
     if (fresh && this.running === running) {
       running.process.client
@@ -5243,7 +5348,7 @@ export class AgentHost {
         )
         .catch(() => {});
     }
-    if (result.reason === 'profile-mismatch') {
+    if (result.reason === 'profile-mismatch' && !isAccountServer) {
       this.mismatches += 1;
       if (this.mismatches >= MISMATCHES_TO_BLOCK) {
         this.failure = chatFailure('agent-incompatible');
@@ -5253,6 +5358,13 @@ export class AgentHost {
       }
     }
     return result;
+  }
+
+  /** Of `names` only servers of the user's accounts did not start. */
+  private waitsForAccount(sessionId: string, names: readonly string[]): boolean {
+    const ready = this.readyServers.get(sessionId);
+    const missing = names.filter((name) => ready?.has(name) !== true);
+    return missing.length > 0 && missing.every((name) => ACCOUNT_SERVERS.includes(name));
   }
 
   private waitReady(sessionId: string, names: readonly string[]): Promise<boolean> {
@@ -5302,10 +5414,14 @@ export class AgentHost {
     const images = await this.modelImages(load.modelId);
     const gmail = isolatedExternal ? null : this.sessionGmail();
     session.gmail = gmail !== null;
+    session.gmailAccounts = gmail?.accounts ?? [];
     this.setGmailKey(session, gmail?.key ?? null);
     const imessage = isolatedExternal ? null : this.sessionIMessage();
     session.imessage = imessage !== null;
     this.setIMessageKey(session, imessage?.key ?? null);
+    const github = this.sessionGithub();
+    session.github = github !== null;
+    this.setGithubKey(session, github?.key ?? null);
     const browser = isolatedExternal ? null : this.sessionBrowser(images);
     session.browser = browser !== null;
     session.browserImages = browser !== null && images;
@@ -5314,7 +5430,7 @@ export class AgentHost {
     const logins = isolatedExternal ? null : this.sessionLogins();
     session.logins = logins !== null;
     this.setLoginKey(session, logins?.key ?? null);
-    const personal = this.sessionPersonal(null, web);
+    const personal = this.sessionPersonal(null, web, accountsOf(session));
     this.setPersonalKey(session, personal?.server.key ?? null);
     this.saveLedger(session);
     session.gateGrants = [];
@@ -5330,6 +5446,7 @@ export class AgentHost {
         session.gateFile,
         gmail,
         imessage,
+        github,
         browser,
         logins,
         images,
@@ -5454,9 +5571,21 @@ export class AgentHost {
       session.loadHard = true;
       session.loadCall?.client.harden(session.loadCall.id, ACP_TIMEOUTS['session/load']);
     }
-    const guard = turn ? await loading : await this.softWait(loading);
+    let guard: GuardResult;
+    try {
+      guard = turn ? await loading : await this.softWait(loading);
+    } catch (error) {
+      if (this.hadAccounts(session) && isServerFault(error)) this.leaveAccountsOut();
+      throw error;
+    }
     if (gone()) return null;
-    return guard.ok ? { running } : { refused: guard.reason };
+    if (guard.ok) return { running };
+    const isServer = guard.reason === 'profile-mismatch' && this.hadAccounts(session);
+    if (!isServer || !this.leaveAccountsOut()) return { refused: guard.reason };
+    // The process keeps the prompt that a session was first loaded with, so the next try needs a new one.
+    this.sessions.set(session.id, session);
+    this.stale = true;
+    return this.ensureLoaded(session, load, caller, gone);
   }
 
   /** `loading` within {@link HostTimings.loadSoftMs}, else `load-slow`: the load runs on with no waiter. */
@@ -6951,8 +7080,8 @@ export class AgentHost {
   }
 
   /**
-   * A session's `mlx_web`, `mlx_browser`, `mlx_gmail` or `mlx_logins` stopped after it was ready: the host restarts
-   * before its next use.
+   * A server of a session, such as `mlx_web` or `mlx_gmail`, stopped after it was ready: the host restarts before its
+   * next use.
    */
   private webServerLost(sessionId: string, name: string): void {
     const session = this.sessions.get(sessionId);
@@ -7101,7 +7230,7 @@ export class AgentHost {
     const { run } = session;
     const profile = run === null ? 'personal' : 'personal-run';
     const web = sessionServers(session, this.mode, this.opts.webServer !== undefined).includes(WEB_SERVER_NAME);
-    const tools = personalToolKeys(profile, web);
+    const tools = personalToolKeys(profile, web, accountsOf(session));
     const decision = decidePersonalPermission(req, {
       sessionGuarded: session.guarded,
       tools,
@@ -7135,7 +7264,8 @@ export class AgentHost {
     value: string,
   ): string | null {
     if (session.run !== null) return tool === 'web_fetch' ? session.links.openInRun(value) : null;
-    const why = this.personal?.refuseWeb({ sessionId: session.id, tool, value }) ?? null;
+    const listed = tool === 'web_fetch' && session.links.wasSearched(value);
+    const why = this.personal?.refuseWeb({ sessionId: session.id, tool, value, listed }) ?? null;
     if (why !== null || tool === 'web_search') return why;
     return session.links.open(value, turn.turnId);
   }
@@ -8668,6 +8798,19 @@ function profileOf(mode: ChatMode, session: HostSession): SessionProfile {
   return mode === 'personal' && session.run !== null ? 'personal-run' : mode;
 }
 
+const ACCOUNT_SERVERS: readonly string[] = [GMAIL_SERVER_NAME, IMESSAGE_SERVER_NAME, GITHUB_SERVER_NAME];
+
+/** The accounts whose server the session was started or loaded with. */
+function accountsOf({ gmail, imessage, github }: HostSession): SessionAccounts {
+  return { mail: gmail, messages: imessage, github };
+}
+
+/** Whether a session can fail like this because one of its servers did not start. */
+function isServerFault(error: unknown): boolean {
+  if (error instanceof AcpRpcError) return true;
+  return error instanceof AgentHostError && ['profile-mismatch', 'agent-protocol-error'].includes(error.code);
+}
+
 /** The tool of `tools` that a call names, without its server. */
 function calledTool(req: PermissionRequest, tools: readonly string[]): string {
   const name = webCallShape(req, tools)?.toolName ?? '';
@@ -8685,6 +8828,7 @@ function sessionServers(session: HostSession | undefined, mode: ChatMode = 'chat
     ...(session?.browser === true ? [BROWSER_SERVER_NAME] : []),
     ...(session?.gmail === true ? [GMAIL_SERVER_NAME] : []),
     ...(session?.imessage === true ? [IMESSAGE_SERVER_NAME] : []),
+    ...(session?.github === true ? [GITHUB_SERVER_NAME] : []),
     ...(session?.logins === true ? [LOGINS_SERVER_NAME] : []),
   ];
 }

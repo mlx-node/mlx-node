@@ -46,7 +46,7 @@ export const IMESSAGE = {
   // Integration row & general labels.
   name: 'iMessage',
   nav: 'iMessage',
-  description: 'Read, search, and draft iMessages in Chat and Work. Everything stays on this Mac.',
+  description: 'Read, search, and draft iMessages in Chat, Work and Personal. Everything stays on this Mac.',
   loading: 'Loading iMessage settings…',
   checking: 'Checking…',
   loadError: 'iMessage settings could not be loaded',
@@ -64,7 +64,7 @@ export const IMESSAGE = {
   statusNeedsPermissions: 'Needs permissions',
   statusReady: 'Ready',
   statusReadyReadOnly: 'Ready · read only',
-  statusOff: 'Off in Chat and Work',
+  statusOff: 'Off in Chat, Work and Personal',
   statusConnected: 'Connected',
   statusSyncing: 'Syncing',
   statusError: 'Sync error',
@@ -127,13 +127,15 @@ export const IMESSAGE = {
   syncFailed: 'Sync failed: {error}',
 
   // Switches.
-  offText: 'iMessage is off in Chat and Work, so the model cannot read or draft a message.',
+  offText: 'iMessage is off in Chat, Work and Personal, so the model cannot read or draft a message.',
   turnOn: 'Turn on',
-  turnOnAria: 'Turn on iMessage in Chat and Work',
+  turnOnAria: 'Turn on iMessage in Chat, Work and Personal',
   useInChat: 'Use in Chat',
   useInChatNote: 'Chat can list, read, search, and draft iMessages.',
   useInWork: 'Use in Work',
   useInWorkNote: 'The Work agent can list, read, search, and draft iMessages.',
+  useInPersonal: 'Use in Personal',
+  useInPersonalNote: 'Personal can list, read, search and draft iMessages.',
   askBeforeWeb: 'Ask before web search',
   askBeforeWebOn:
     'After Chat or Work reads iMessages, Portato asks before each web search, page read, or browser action.',

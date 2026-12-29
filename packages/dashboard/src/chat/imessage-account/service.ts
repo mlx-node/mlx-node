@@ -31,7 +31,10 @@ import {
   type IMessageHistoryItem,
   type IMessageToolAttachment,
 } from '../imessage/result-text.js';
-import type { ChatMode } from '../types.js';
+import type { KeyUse } from '../key-use.js';
+import type { SourceGap } from '../source-gap.js';
+import { CHAT_MODES, type ChatMode } from '../types.js';
+import { withoutHidden } from '../web/normalize.js';
 import { IMessageBroker, type IMessageBrokerSession } from './broker.js';
 import { hashCanonicalParticipants, readChatParticipantsByGuid, readLiveMessageByRowId } from './chatdb.js';
 import { buildContactDirectory, type ContactDirectory, loadContactDirectory } from './contacts.js';
@@ -125,9 +128,10 @@ export interface VerifiedIMessageDraft {
 }
 
 export interface IMessageHooks {
-  servedChanged(): void;
+  /** `mlx_imessage` came or went for these modes: their agent hosts restart when idle, and no other one. */
+  servedChanged(modes: readonly ChatMode[]): void;
   stateChanged(): void;
-  privateRead?(key: string): boolean | void;
+  privateRead?(key: string, mode: ChatMode): boolean | void;
   forks?(): ForkLines;
   verifyDraft?(
     conversationId: string,
@@ -157,6 +161,12 @@ export interface IMessageServiceOptions {
 
 /** What holds a draft, and from which conversation: one Send, Discard, or Mark as not sent at a time. */
 type DraftHold = { kind: 'send' | 'discard' | 'reopen'; at: number; conversationId: string };
+
+const SWITCH_OF = {
+  chat: 'useInChat',
+  work: 'useInWork',
+  personal: 'useInPersonal',
+} as const satisfies Record<ChatMode, keyof IMessageSwitchesInput>;
 
 const SEND_FAILURES: Readonly<Record<IMessageSendFailure, { code: ApiErrorCode; message: string }>> = {
   unavailable: { code: 'E_UNAVAILABLE', message: 'iMessage is not available on this device.' },
@@ -365,6 +375,8 @@ export class IMessageService implements IMessageSource {
   private readonly routes = new Set<Promise<unknown>>();
   private chain: Promise<void> = Promise.resolve();
   private started: Promise<void> | null = null;
+  /** The settings and the permissions are read: before that nothing is known of the messages. */
+  private isRead = false;
   private closed = false;
   private closing: Promise<void> | null = null;
   private hooks: IMessageHooks = { servedChanged: () => {}, stateChanged: () => {} };
@@ -395,8 +407,9 @@ export class IMessageService implements IMessageSource {
     this.broker = new IMessageBroker({
       dir: options.paths.brokerDir,
       platform: this.platform,
-      answer: (session, request, signal) => this.answerBrokerRequest(session, request, signal),
-      onPrivateRead: (key) => this.hooks.privateRead?.(key),
+      answer: async (session, request, signal) =>
+        withoutHidden(await this.answerBrokerRequest(session, request, signal)),
+      onPrivateRead: (key, mode) => this.hooks.privateRead?.(key, mode),
     });
     this.remoteControl = new IMessageRemoteControl(
       {
@@ -472,8 +485,7 @@ export class IMessageService implements IMessageSource {
   start(): Promise<void> {
     this.started ??= this.exclusive(async () => {
       if (this.closed) return;
-      const prevServedChat = this.serves('chat');
-      const prevServedWork = this.serves('work');
+      const beforeServed = this.servedModes();
       this.settings = await readIMessageSettings(this.opts.paths.settings);
       if (this.platform !== 'darwin') return;
 
@@ -487,6 +499,7 @@ export class IMessageService implements IMessageSource {
         };
       }
 
+      this.isRead = true;
       if (this.permissions.fullDiskAccess === 'granted') {
         if (this.isOptedIn()) {
           this.ensureMirrorOpen();
@@ -524,10 +537,7 @@ export class IMessageService implements IMessageSource {
         await this.broker.listen();
       }
       if (!this.closed) {
-        const servedChanged = this.serves('chat') !== prevServedChat || this.serves('work') !== prevServedWork;
-        if (servedChanged) {
-          this.hooks.servedChanged();
-        }
+        this.tellServed(beforeServed);
         this.hooks.stateChanged();
       }
     });
@@ -558,18 +568,27 @@ export class IMessageService implements IMessageSource {
   // ── IMessageSource (memory-only except `fresh`) ─────────────────────────────────────────────────────────────
 
   serves(mode: ChatMode): boolean {
-    if (this.closed || mode === 'personal' || this.platform !== 'darwin') return false;
+    if (this.closed || this.platform !== 'darwin') return false;
     if (this.permissions.fullDiskAccess !== 'granted') return false;
     if (this.computeStatus().status !== 'ready') return false;
-    return mode === 'chat' ? this.settings.useInChat : this.settings.useInWork;
+    return this.settings[SWITCH_OF[mode]];
+  }
+
+  /** Why {@link serves} says no. The answer counts only then. */
+  gap(mode: ChatMode): SourceGap {
+    if (this.platform !== 'darwin') return 'no-access';
+    if (!this.isRead) return 'unknown';
+    if (!this.settings[SWITCH_OF[mode]]) return 'off';
+    const { status } = this.computeStatus();
+    return status === 'unavailable' || status === 'needs-permissions' ? 'no-access' : 'unknown';
   }
 
   get endpoint(): string {
     return this.broker.endpoint ?? '';
   }
 
-  issueKey(mode: ChatMode): string | null {
-    return this.serves(mode) ? this.broker.issue(mode) : null;
+  issueKey(mode: ChatMode, use: KeyUse = 'session'): string | null {
+    return this.serves(mode) ? this.broker.issue(mode, use) : null;
   }
 
   revokeKey(key: string | null): void {
@@ -603,12 +622,12 @@ export class IMessageService implements IMessageSource {
     try {
       const startedInTime = await raceWithBudget(this.start());
       if (!startedInTime || this.closed || this.platform !== 'darwin') return;
-      if (!this.settings.useInChat && !this.settings.useInWork) return;
+      if (!this.isOnForAny()) return;
       const stale = this.permissions.checkedAt === 0 || this.now() - this.permissions.checkedAt > FRESH_STALE_MS;
       if (stale) {
         const refresh = this.exclusive(async () => {
           if (this.closed) return;
-          const beforeServed = this.servedKey();
+          const beforeServed = this.servedModes();
           const beforeState = this.stateFingerprint();
           await this.refreshPermissionsAndSyncLocked();
           if (!this.closed && this.servesAny()) await this.broker.listen();
@@ -652,6 +671,7 @@ export class IMessageService implements IMessageSource {
       permissions: { ...this.permissions },
       useInChat: this.settings.useInChat,
       useInWork: this.settings.useInWork,
+      useInPersonal: this.settings.useInPersonal,
       askBeforeWeb: this.settings.askBeforeWeb,
       sync: this.currentSyncStats(),
       remoteControl: {
@@ -668,7 +688,7 @@ export class IMessageService implements IMessageSource {
     if (this.platform !== 'darwin' || this.closed) return this.state();
     await this.exclusive(async () => {
       if (this.closed) return;
-      const beforeServed = this.servedKey();
+      const beforeServed = this.servedModes();
       const beforeState = this.stateFingerprint();
       await this.refreshPermissionsAndSyncLocked();
       if (!this.closed && this.servesAny()) await this.broker.listen();
@@ -743,7 +763,7 @@ export class IMessageService implements IMessageSource {
     if (this.platform !== 'darwin' || this.closed) return this.state();
     return this.exclusive(async () => {
       if (this.closed) return this.state();
-      const beforeServed = this.servedKey();
+      const beforeServed = this.servedModes();
       const prevFda = this.permissions.fullDiskAccess;
       const fda = probeFullDiskAccess(this.opts.paths.chatDb);
       this.permissions = {
@@ -791,11 +811,12 @@ export class IMessageService implements IMessageSource {
     await this.start();
     return this.exclusive(async () => {
       if (this.closed) return this.state();
-      const beforeServed = this.servedKey();
+      const beforeServed = this.servedModes();
       const next: IMessageSettings = {
         ...this.settings,
         useInChat: input.useInChat !== undefined ? input.useInChat === true : this.settings.useInChat,
         useInWork: input.useInWork !== undefined ? input.useInWork === true : this.settings.useInWork,
+        useInPersonal: input.useInPersonal !== undefined ? input.useInPersonal === true : this.settings.useInPersonal,
         askBeforeWeb: input.askBeforeWeb !== undefined ? input.askBeforeWeb === true : this.settings.askBeforeWeb,
       };
       try {
@@ -950,7 +971,7 @@ export class IMessageService implements IMessageSource {
     if (this.closed || this.platform !== 'darwin') return this.permissions.fullDiskAccess;
     return this.exclusive(async () => {
       if (this.closed) return this.permissions.fullDiskAccess;
-      const beforeServed = this.servedKey();
+      const beforeServed = this.servedModes();
       const fda = probeFullDiskAccess(this.opts.paths.chatDb);
       if (fda !== this.permissions.fullDiskAccess) {
         this.permissions = { ...this.permissions, fullDiskAccess: fda };
@@ -1394,7 +1415,7 @@ export class IMessageService implements IMessageSource {
         messages: Math.max(0, Math.trunc(chat.messageCount)),
         preview: chat.lastMessagePreview,
       }));
-      const out = formatChatsText(items, request.query);
+      const out = formatChatsText(items, request.query, this.mirror.owner());
       if (out.length > SEARCH_MAX_CHARS) return formatErrorText('imessage-error');
       session.markPrivateRead();
       return out;
@@ -1488,9 +1509,12 @@ export class IMessageService implements IMessageSource {
     request: Extract<IMessageBrokerRequest, { tool: 'send_message' }>,
     signal: AbortSignal,
   ): Promise<string> {
-    if (request.text.trim() === '' && request.attachmentPath === null) {
+    // A background run only reads, whatever its tool list says.
+    if (session.use === 'run' || (request.text.trim() === '' && request.attachmentPath === null)) {
       return formatErrorText('bad-request');
     }
+    // Personal opens no file that the user did not put into a message, so the path is not even looked at.
+    if (session.mode === 'personal' && request.attachmentPath !== null) return formatErrorText('bad-attachment');
     let approvedSha256: string | null = null;
     if (request.attachmentPath !== null) {
       const validated = validateAttachmentForSend(request.attachmentPath);
@@ -1592,27 +1616,34 @@ export class IMessageService implements IMessageSource {
     });
   }
 
+  private isOnForAny(): boolean {
+    return CHAT_MODES.some((mode) => this.settings[SWITCH_OF[mode]]);
+  }
+
   private isOptedIn(): boolean {
-    return this.settings.useInChat || this.settings.useInWork || this.settings.remoteControl.enabled;
+    return this.isOnForAny() || this.settings.remoteControl.enabled;
   }
 
   private servesAny(): boolean {
-    return this.serves('chat') || this.serves('work');
+    return CHAT_MODES.some((mode) => this.serves(mode));
   }
 
-  private servedKey(): string {
-    return `${this.serves('chat') ? '1' : '0'}:${this.serves('work') ? '1' : '0'}`;
+  private servedModes(): ChatMode[] {
+    return CHAT_MODES.filter((mode) => this.serves(mode));
+  }
+
+  private tellServed(before: readonly ChatMode[]): void {
+    const moved = CHAT_MODES.filter((mode) => this.serves(mode) !== before.includes(mode));
+    if (moved.length > 0) this.hooks.servedChanged(moved);
   }
 
   private syncKeys(): void {
     this.broker.revokeWhere((mode) => !this.serves(mode));
   }
 
-  private afterServed(before: string): void {
+  private afterServed(before: readonly ChatMode[]): void {
     this.syncKeys();
-    if (this.servedKey() !== before) {
-      this.hooks.servedChanged();
-    }
+    this.tellServed(before);
   }
 
   private ensureMirrorOpen(): void {
@@ -1759,7 +1790,7 @@ export class IMessageService implements IMessageSource {
     const fda = probeFullDiskAccess(this.opts.paths.chatDb);
     if (fda === 'granted') {
       if (prevFda !== 'granted') {
-        const beforeServed = this.servedKey();
+        const beforeServed = this.servedModes();
         this.permissions = { ...this.permissions, fullDiskAccess: fda };
         if (openMirror) this.ensureMirrorOpen();
         this.afterServed(beforeServed);
@@ -1773,7 +1804,7 @@ export class IMessageService implements IMessageSource {
       }
       return null;
     }
-    const beforeServed = this.servedKey();
+    const beforeServed = this.servedModes();
     this.permissions = { ...this.permissions, fullDiskAccess: fda };
     this.revokeFdaAccessLocked();
     this.afterServed(beforeServed);
@@ -1804,7 +1835,7 @@ export class IMessageService implements IMessageSource {
   private ensureSyncedForRead(): Promise<IMessageErrorCode | null> {
     return this.exclusive(async (): Promise<IMessageErrorCode | null> => {
       if (this.closed || this.platform !== 'darwin') return 'unavailable';
-      const beforeServed = this.servedKey();
+      const beforeServed = this.servedModes();
       const fda = probeFullDiskAccess(this.opts.paths.chatDb);
       const fdaChanged = fda !== this.permissions.fullDiskAccess;
       if (fdaChanged) {
@@ -1892,7 +1923,7 @@ export class IMessageService implements IMessageSource {
     void this.exclusive(async () => {
       this.watcherSyncQueued = false;
       if (this.closed || this.platform !== 'darwin' || !this.mirror.isOpen()) return;
-      const beforeServed = this.servedKey();
+      const beforeServed = this.servedModes();
       const beforeState = this.stateFingerprint();
       const fda = probeFullDiskAccess(this.opts.paths.chatDb);
       if (fda !== 'granted') {

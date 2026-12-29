@@ -8,12 +8,19 @@ import type { UpdateLine } from '../../agent-sessions/transcript.js';
 import { awakeTimer } from '../../personal/awake-timer.js';
 import { firstJsonObject } from '../../personal/json-text.js';
 import type { HostRunEnd, HostRunInput, RunHost } from '../../personal/ports.js';
-import type { PersonalSource } from '../../personal/types.js';
+import { isAccountSource, type PersonalSource } from '../../personal/types.js';
 import { withoutFileMarks } from '../file-marks.js';
 import { needleList, redactText } from '../redact.js';
 import type { TurnOutcome } from '../types.js';
 import type { WebResult } from '../web/result-text.js';
-import { AgentHostError, chatFailure, type AgentHost, type RunTap, type TurnResult } from './agent-host.js';
+import {
+  AgentHostError,
+  chatFailure,
+  type AgentHost,
+  type CreatedSession,
+  type RunTap,
+  type TurnResult,
+} from './agent-host.js';
 
 /** From the new session to its first prompt: the engine reads a model from the disk in it. */
 export const RUN_START_MAX_MS = 10 * 60_000;
@@ -143,23 +150,24 @@ export class PersonalRuns implements RunHost {
   async run(input: HostRunInput): Promise<HostRunEnd> {
     const watch = new RunWatch(input);
     if (input.signal.aborted) return this.ended(null, watch, { outcome: 'cancelled' });
-    let sessionId: string;
-    let web: boolean;
+    let created: CreatedSession;
     try {
-      const created = await this.host.createSession({
+      created = await this.host.createSession({
         modelId: input.modelId,
         addresses: input.addresses,
         // Nobody may be there: a key that 1Password has to ask for is not read.
         unlinkedOnly: true,
-        run: { runId: input.runId, system: input.system, web: input.web, maxTurns: input.maxTurns, tap: watch },
+        run: { runId: input.runId, system: input.system, reads: input.reads, maxTurns: input.maxTurns, tap: watch },
       });
-      ({ sessionId, web } = created);
     } catch (error) {
       if (input.signal.aborted) return this.ended(null, watch, { outcome: 'cancelled' });
       return this.ended(null, watch, { error: codeOf(error) });
     }
+    const { sessionId, web, accounts } = created;
     try {
-      if (input.web && !web) return this.ended(sessionId, watch, { error: 'no-web' });
+      const { reads } = input;
+      if (reads === 'web' && !web) return this.ended(sessionId, watch, { error: 'no-web' });
+      if (isAccountSource(reads) && !accounts[reads]) return this.ended(sessionId, watch, { error: 'no-source' });
       input.onSession(sessionId);
       return await this.ask(sessionId, input, watch);
     } catch (error) {

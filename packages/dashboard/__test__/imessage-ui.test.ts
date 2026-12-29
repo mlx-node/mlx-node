@@ -121,6 +121,7 @@ function makeState(
     permissions: makePermissions(permissionsChange),
     useInChat: true,
     useInWork: false,
+    useInPersonal: false,
     askBeforeWeb: true,
     sync: makeSync(syncChange),
     remoteControl: makeRemoteControl(rcChange),

@@ -27,6 +27,7 @@ import {
   type BrokerRequest,
 } from '../gmail/broker-wire.js';
 import { formatErrorText, isGmailId } from '../gmail/result-text.js';
+import type { KeyUse } from '../key-use.js';
 import type { ChatMode } from '../types.js';
 import { isEmailText } from './settings.js';
 
@@ -124,11 +125,13 @@ function keyHash(key: string): string {
 /** What the host knows of one session's `mlx_gmail`: its mode, whether it read mail, and the account of each thread it found or read. */
 export class BrokerSession {
   readonly mode: ChatMode;
+  readonly use: KeyUse;
   private readonly threads = new Map<string, string>();
   private readMail = false;
 
-  constructor(mode: ChatMode) {
+  constructor(mode: ChatMode, use: KeyUse) {
     this.mode = mode;
+    this.use = use;
   }
 
   /** Whether this session has read mail (a search or thread read) since it started or last cleared. */
@@ -169,7 +172,7 @@ export interface BrokerOptions {
    * Called right after a session's mail read succeeds, before the socket reply reaches `mlx_gmail`.
    * Returning `false` (or throwing) refuses to deliver the mail text (fail closed).
    */
-  onMailRead?: (key: string) => boolean | void;
+  onMailRead?: (key: string, mode: ChatMode) => boolean | void;
 }
 
 export class GmailBroker {
@@ -201,10 +204,10 @@ export class GmailBroker {
   }
 
   /** A new key for a session of `mode`, or null while the endpoint is not up. */
-  issue(mode: ChatMode): string | null {
+  issue(mode: ChatMode, use: KeyUse = 'session'): string | null {
     if (this.closed || this.path === null) return null;
     const key = randomBytes(32).toString('hex');
-    this.keys.set(keyHash(key), { key, session: new BrokerSession(mode) });
+    this.keys.set(keyHash(key), { key, session: new BrokerSession(mode, use) });
     return key;
   }
 
@@ -344,7 +347,7 @@ export class GmailBroker {
       else if (!wasRead && entry.session.hasReadMail) {
         let allowed = true;
         try {
-          allowed = this.opts.onMailRead?.(entry.key) !== false;
+          allowed = this.opts.onMailRead?.(entry.key, entry.session.mode) !== false;
         } catch {
           allowed = false;
         }

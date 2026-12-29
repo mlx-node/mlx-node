@@ -3,10 +3,13 @@
  *
  * Remote clients may operate the host's dashboard and browse host folders (`/api/remote/fs`), but cannot mutate
  * or inspect the host's own remote-access configuration, open Finder on the host, initiate interactive Gmail OAuth
- * on the host, reach the host's 1Password at all (not by a Check of a web search key linked from 1Password, nor by Chat
- * work they start or send words into, which uses such a key only when the host already read it and fills no login),
- * delete the data of Personal (its reset route refuses a peer itself), use voice input (its routes refuse a peer
- * themselves), or receive the host's private `{ type: 'remote' }` live state (such as active pairing PINs).
+ * on the host, change its iMessage switches (Chat, Work and Personal) or whether Personal reads GitHub, reach the host's
+ * 1Password at all (not by a Check of a web search key linked from 1Password, nor by Chat work they start or send words
+ * into, which uses such a key only when the host already read it and fills no login), delete the data of Personal (its
+ * reset route refuses a peer itself), use voice input (its routes refuse a peer themselves), or receive the host's
+ * private `{ type: 'remote' }` live state (such as active pairing PINs).
+ *
+ * The switches of a Gmail account are not among these: a peer turns mail on or off for Chat, Work and Personal alike.
  */
 
 import { splitSegments } from '../api/dispatch.js';
@@ -67,6 +70,11 @@ export function createRemoteScopedRuntime(runtime: PeerRuntime): RpcRuntime {
           (segments.length === 4 && segments[2] === 'connect' && (segments[3] === 'open' || segments[3] === 'cancel')))
       ) {
         return failure('E_FORBIDDEN', 'Gmail sign-in must be completed directly on the host Mac.');
+      }
+
+      // Whether Personal reads GitHub is chosen on the host, as with iMessage. Mail is not: see above.
+      if (segments[0] === 'api' && segments[1] === 'github' && segments[2] === 'switches') {
+        return failure('E_FORBIDDEN', 'This GitHub setting can only be changed on the host device.');
       }
 
       // Host-only iMessage actions (TCC permissions, switches, remote-control config, mirror sync, chat previews,

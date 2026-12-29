@@ -42,6 +42,9 @@ function aborted(signal: AbortSignal | null): Promise<never> {
   });
 }
 
+/** "Hi" with characters that nobody sees and a model can read as instructions. */
+const HIDDEN = `H${String.fromCodePoint(0xe0053, 0xe0045, 0xe004e, 0xe0044, 0x2060)}i`;
+
 async function connectedService(stall = false): Promise<{ service: GmailService; root: string; seen: Seen[] }> {
   const root = mkdtempSync(join(tmpdir(), 'mlxgb-'));
   await writeGmailSettings(join(root, 'gmail.json'), {
@@ -53,6 +56,7 @@ async function connectedService(stall = false): Promise<{ service: GmailService;
         checkedAt: null,
         useInChat: true,
         useInWork: true,
+        useInPersonal: false,
         ended: false,
         cleanup: false,
         addedAt: 1,
@@ -84,7 +88,7 @@ async function connectedService(stall = false): Promise<{ service: GmailService;
         id: 'm1',
         threadId: 't1',
         snippet: 'hello',
-        payload: { headers: [{ name: 'Subject', value: 'Hi' }] },
+        payload: { headers: [{ name: 'Subject', value: HIDDEN }] },
       });
     }
     if (url.pathname === '/gmail/v1/users/me/threads/t1') {
@@ -155,6 +159,29 @@ describe('the host endpoint', () => {
     expect(await askBroker({ endpoint, key: chat }, read)).toBe(formatErrorText('needs-token'));
     await service.setSwitches({ useInWork: false });
     expect(await askBroker({ endpoint, key: work }, read)).toBe(formatErrorText('needs-token'));
+    await service.close();
+  });
+
+  it('gives a background run of Personal no draft, and says whose key read mail', async () => {
+    const { service } = await connectedService();
+    await service.setSwitches({ useInPersonal: true });
+    const read: Array<[string, string]> = [];
+    service.attach({
+      servedChanged: () => {},
+      stateChanged: () => {},
+      mailRead: (key, mode) => {
+        read.push([key, mode]);
+      },
+    });
+    const ask = (key: string, request: Parameters<typeof askBroker>[1]) =>
+      askBroker({ endpoint: service.endpoint, key }, request);
+    const draft = { tool: 'gmail_draft', threadId: null, from: null } as const;
+    const run = service.issueKey('personal', 'run')!;
+    expect(await ask(run, draft)).toBe(formatErrorText('bad-request'));
+    expect(await ask(run, { tool: 'gmail_read', threadId: 't1', account: null })).toContain('GMAIL_THREAD ');
+    const thread = service.issueKey('personal')!;
+    expect(parseGmailResultText(await ask(thread, draft))).toMatchObject({ kind: 'draft' });
+    expect(read).toEqual([[run, 'personal']]);
     await service.close();
   });
 
@@ -416,6 +443,7 @@ describe('the host endpoint', () => {
           checkedAt: null,
           useInChat: true,
           useInWork: true,
+          useInPersonal: false,
           ended: false,
           cleanup: false,
           addedAt: 1,

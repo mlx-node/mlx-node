@@ -81,6 +81,8 @@ export interface NowInput {
   now: number;
   zone: string;
   web: boolean;
+  /** Full sentences about accounts that are on and that this session does not have. */
+  missing?: readonly string[];
   /** Null: not paused. */
   paused: { until: number | null } | null;
   next: ComingItem | null;
@@ -166,7 +168,7 @@ function switches(input: NowInput): string {
     const { until } = input.paused;
     personal = `paused until ${until === null ? 'the user resumes it' : whenWords(until, input)}`;
   }
-  return `Web search: ${input.web ? 'on' : 'off'}. Personal: ${personal}.`;
+  return [`Web search: ${input.web ? 'on' : 'off'}. Personal: ${personal}.`, ...(input.missing ?? [])].join(' ');
 }
 
 function plans(input: NowInput): string {

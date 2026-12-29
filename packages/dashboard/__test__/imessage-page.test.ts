@@ -95,6 +95,7 @@ function makeIMessage(
     },
     useInChat: true,
     useInWork: false,
+    useInPersonal: false,
     askBeforeWeb: true,
     sync: {
       chatCount: 12,

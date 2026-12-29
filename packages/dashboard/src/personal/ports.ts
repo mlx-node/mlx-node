@@ -377,8 +377,20 @@ export interface PersonalAgentSource {
   revokeKey(key: string | null): void;
   /** Before a session starts or loads: the endpoint is up. Bounded, never throws. */
   fresh(): Promise<void>;
-  /** The system prompt of a thread session. The same bytes for each session with the same name and `web`. */
-  threadSystem(input: { web: string | null }): string;
+  /**
+   * The system prompt of a thread session. The same bytes for each session with the same name, `web` and `sources`.
+   * `sources`: the accounts whose server the session gets.
+   */
+  threadSystem(input: { web: string | null; sources: PersonalState['sources'] }): string;
+  /** The accounts that a new or loaded session of the thread may read now. */
+  sources(): PersonalState['sources'];
+  /** A session of the thread did not start with their servers: they stay out for a while. */
+  sourcesFailed(): void;
+  /**
+   * Before text of an account goes to the model of a thread session. `isPrivate`: the session is sealed with it until
+   * it ends. False: the store did not take the mark, so the text must not go out.
+   */
+  readsAccount(input: { sessionId: string; isPrivate: boolean }): boolean;
   /**
    * The hidden block of the message that is about to go to `sessionId`: the clock, what happened since, and for the
    * first message of a session what the agent knows about the user. `addresses` go into the session's ledger.
@@ -393,7 +405,13 @@ export interface PersonalAgentSource {
   /** Null: a message may go to the agent in this session now. A sentence for the user: it may not, and stays here. */
   refuseSend(sessionId: string): string | null;
   /** A web call of the thread: null lets it go, a sentence for the model refuses it. */
-  refuseWeb(input: { sessionId: string; tool: 'web_search' | 'web_fetch'; value: string }): string | null;
+  refuseWeb(input: {
+    sessionId: string;
+    tool: 'web_search' | 'web_fetch';
+    value: string;
+    /** `web_fetch`: a search of this session listed the address. */
+    listed: boolean;
+  }): string | null;
   secretNeedles(): string[];
   /**
    * A message of the user needs a new agent process: the background run on the old one stops and waits again. Resolves
@@ -412,8 +430,8 @@ export interface HostRunInput {
   prompt: string;
   /** The only addresses `web_fetch` may open beside those that web tools of this run return. */
   addresses: readonly string[];
-  /** `mlx_web` is in the session. */
-  web: boolean;
+  /** The one thing beside `job_data` that the session has a server or tools for. */
+  reads: JobReads;
   schema: Record<string, unknown>;
   /** Sent once into the same session when the turn ended without a fitting value and nobody stopped it. */
   askAgain: string;
@@ -464,6 +482,13 @@ export interface ThreadPrompt {
 }
 
 /** The chat service, as the thread needs it. */
+/** Accounts of the user. `mail`: the addresses. */
+export interface AccountsOn {
+  mail: readonly string[];
+  messages: boolean;
+  github: boolean;
+}
+
 export interface ThreadHost {
   /** `addresses`: what `web_fetch` may open from the start. */
   create(input: {
@@ -483,6 +508,8 @@ export interface ThreadHost {
   turn(conversationId: string): { startedAt: number } | null;
   /** The session's address ledger. */
   addresses(conversationId: string): readonly string[];
+  /** The accounts that the session has servers for; null while the agent does not hold it: it gets them as it loads. */
+  accounts(conversationId: string): AccountsOn | null;
   /** The session has text of somebody else, until it ends: a page, a search result, a file or a pasted part. */
   hasRead(conversationId: string): boolean;
   entries(sessionId: string): Promise<Pick<ThreadPartBody, 'entries' | 'turns' | 'transcriptError'>>;

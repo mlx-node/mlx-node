@@ -84,7 +84,7 @@ describe('what is in it', () => {
     const parts = await setup(four);
     await parts.at(NINE);
     const { input } = parts.host.last;
-    expect(input).toMatchObject({ web: false, addresses: [] });
+    expect(input).toMatchObject({ reads: 'nothing', addresses: [] });
     expect(input.prompt).toContain('No sport.');
     expect(input.prompt).not.toContain('tax letter');
     const data = parts.runner.jobData(input.runId, 1)?.text;

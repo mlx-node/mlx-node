@@ -753,6 +753,7 @@ export function IMessageRow(): ReactElement {
     const steps = imessagePermissionSteps(state.permissions);
     const useInChat = switchPending?.useInChat ?? state.useInChat;
     const useInWork = switchPending?.useInWork ?? state.useInWork;
+    const useInPersonal = switchPending?.useInPersonal ?? state.useInPersonal;
     const askBeforeWeb = switchPending?.askBeforeWeb ?? state.askBeforeWeb;
     const ready = state.status === 'ready';
     const canSync = ready || (state.status === 'error' && state.permissions.fullDiskAccess === 'granted');
@@ -775,7 +776,7 @@ export function IMessageRow(): ReactElement {
             label={IMESSAGE.turnOn}
             ariaLabel={IMESSAGE.turnOnAria}
             disabled={isRemoteSession || switchPending !== null}
-            onClick={() => writeSwitch({ useInChat: true, useInWork: true })}
+            onClick={() => writeSwitch({ useInChat: true, useInWork: true, useInPersonal: true })}
           />
         ) : null}
         <Rule />
@@ -811,6 +812,13 @@ export function IMessageRow(): ReactElement {
                 checked={useInWork}
                 disabled={isRemoteSession || switchPending !== null}
                 onChange={(next) => writeSwitch({ useInWork: next })}
+              />
+              <SwitchRow
+                title={IMESSAGE.useInPersonal}
+                note={IMESSAGE.useInPersonalNote}
+                checked={useInPersonal}
+                disabled={isRemoteSession || switchPending !== null}
+                onChange={(next) => writeSwitch({ useInPersonal: next })}
               />
               <SwitchRow
                 title={IMESSAGE.askBeforeWeb}

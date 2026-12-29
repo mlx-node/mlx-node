@@ -148,7 +148,7 @@ const BOARD: BookCandidates = {
 describe('the Integrations row', () => {
   it('says the board description on each system through the device word', () => {
     expect(storeText(INTEGRATIONS.description, {}, 'mac')).toBe(
-      'Apps Portato can use in Chat, Work and Peek. Each one talks to its own service from this Mac.',
+      'Apps Portato can use in Chat, Work, Personal and Peek. Each one talks to its own service from this Mac.',
     );
     expect(storeText(INTEGRATIONS.description, {}, 'windows')).toContain('from this PC.');
     expect(storeText(INTEGRATIONS.description, {}, 'linux')).toContain('from this computer.');

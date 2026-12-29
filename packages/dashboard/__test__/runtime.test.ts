@@ -860,6 +860,7 @@ describe('dashboard runtime — route ownership', () => {
       'POST /api/imessage/conversations/:id/drafts/:call/not-sent',
       'GET /api/github/auth',
       'POST /api/github/auth/recheck',
+      'PUT /api/github/switches',
       'GET /api/github/refs',
       'GET /api/onepassword',
       'POST /api/onepassword/check',

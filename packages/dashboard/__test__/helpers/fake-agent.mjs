@@ -827,7 +827,7 @@ function setConfigOption(id, params) {
   return reply(id, { configOptions: configOptions(session) });
 }
 
-const APP_SERVERS = ['mlx_web', 'mlx_browser', 'mlx_gmail', 'mlx_imessage', 'mlx_logins', 'mlx_personal'];
+const APP_SERVERS = ['mlx_web', 'mlx_browser', 'mlx_gmail', 'mlx_imessage', 'mlx_github', 'mlx_logins', 'mlx_personal'];
 
 /** `webCall.ask`: what the server `mlx_personal` does with a call, one line each way over the socket of the app. */
 function askApp(session, call) {
@@ -849,7 +849,9 @@ function scheduleReady(session, mcpServers) {
   if (!Array.isArray(mcpServers) || after === null) return;
   // Every app server it was given (`mlx_web`, `mlx_browser`, `mlx_gmail` with Gmail, `mlx_logins` with sign-in) reports
   // ready.
-  const names = mcpServers.filter((s) => s && APP_SERVERS.includes(s.name)).map((s) => s.name);
+  // `faults.deadServers`: these never do.
+  const dead = faults.deadServers ?? [];
+  const names = mcpServers.map((s) => s?.name).filter((name) => APP_SERVERS.includes(name) && !dead.includes(name));
   if (names.length === 0) return;
   setTimeout(() => {
     session.mcpReady = true;
@@ -3387,11 +3389,13 @@ async function runPrompt(id, params) {
         ? 'mlx_gmail'
         : call.tool_name.startsWith('mlx_imessage__')
           ? 'mlx_imessage'
-          : call.tool_name.startsWith('mlx_browser__')
-            ? 'mlx_browser'
-            : call.tool_name.startsWith('mlx_personal__')
-              ? 'mlx_personal'
-              : 'mlx_web';
+          : call.tool_name.startsWith('mlx_github__')
+            ? 'mlx_github'
+            : call.tool_name.startsWith('mlx_browser__')
+              ? 'mlx_browser'
+              : call.tool_name.startsWith('mlx_personal__')
+                ? 'mlx_personal'
+                : 'mlx_web';
       const webTool =
         call.tool_name === 'mlx_web__web_search' ||
         call.tool_name === 'mlx_web__web_fetch' ||
@@ -3399,6 +3403,7 @@ async function runPrompt(id, params) {
         call.tool_name === 'mlx_gmail__gmail_read' ||
         call.tool_name === 'mlx_gmail__gmail_draft' ||
         call.tool_name.startsWith('mlx_imessage__') ||
+        call.tool_name.startsWith('mlx_github__') ||
         call.tool_name.startsWith('mlx_personal__') ||
         call.tool_name.startsWith('mlx_browser__browser_');
       const failed = (text, message) =>

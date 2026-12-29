@@ -7,8 +7,10 @@ import { onTestFinished } from 'vite-plus/test';
 
 import { ApiError } from '../../src/api/errors.js';
 import { askPersonal } from '../../src/chat/personal/broker-client.js';
+import type { SourceGap } from '../../src/chat/source-gap.js';
 import type { TurnOutcome } from '../../src/chat/types.js';
 import type {
+  AccountsOn,
   PersonalCommand,
   PersonalControl,
   PersonalMainPort,
@@ -32,7 +34,10 @@ interface FakeSession {
   turn: { startedAt: number } | null;
   addresses: Set<string>;
   used: { used: number; window: number } | null;
+  /** Of its tools. Null: the agent does not hold the session. */
   key: string | null;
+  /** What it got servers for as it was made or loaded. */
+  accounts: AccountsOn;
   isClosed: boolean;
   entries: ThreadPartBody['entries'];
 }
@@ -47,6 +52,8 @@ export class FakeThread implements ThreadHost {
   /** `create` waits for it. */
   gate: Promise<void> | null = null;
   service!: PersonalService;
+  /** The accounts that are connected and on now. */
+  on: () => AccountsOn = () => ({ mail: [], messages: false, github: false });
   private made = 0;
 
   constructor(private readonly now: () => number) {}
@@ -80,10 +87,17 @@ export class FakeThread implements ThreadHost {
       addresses: new Set(input.addresses),
       used: null,
       key,
+      accounts: this.accountsNow(),
       isClosed: false,
       entries: [],
     });
     return { conversationId: id };
+  }
+
+  /** As the host asks: Personal says for which of them a session of the thread gets a server. */
+  private accountsNow(): AccountsOn {
+    const [on, may] = [this.on(), this.service.agent.sources()];
+    return { mail: may.mail ? on.mail : [], messages: may.messages && on.messages, github: may.github && on.github };
   }
 
   private async newKey(id: string): Promise<string | null> {
@@ -103,7 +117,10 @@ export class FakeThread implements ThreadHost {
       return { queued: `q${session.queue.length}` };
     }
     // The process ended since: the session gets its tools again.
-    session.key ??= await this.newKey(id);
+    if (session.key === null) {
+      session.key = await this.newKey(id);
+      session.accounts = this.accountsNow();
+    }
     this.start(session, input, modelId);
     return { turnId: `t${session.sent.length}` };
   }
@@ -158,6 +175,11 @@ export class FakeThread implements ThreadHost {
 
   addresses(id: string): readonly string[] {
     return [...(this.sessions.get(id)?.addresses ?? [])];
+  }
+
+  accounts(id: string): AccountsOn | null {
+    const session = this.sessions.get(id);
+    return session === undefined || session.key === null ? null : session.accounts;
   }
 
   async entries(id: string): ReturnType<ThreadHost['entries']> {
@@ -244,7 +266,17 @@ export interface TestService {
   checker: FakeChecker;
   main: FakeMain;
   /** What the deps answer now. */
-  world: { web: string | null; model: string | null; elsewhere: boolean; zone: string; engine: EngineState };
+  world: {
+    web: string | null;
+    model: string | null;
+    elsewhere: boolean;
+    zone: string;
+    engine: EngineState;
+    /** The accounts of the user that are connected and on for Personal. */
+    accounts: AccountsOn;
+    /** Why one is not among them. */
+    gap: SourceGap;
+  };
   /** The answers of the model to the app's own questions, one each. */
   answers: string[];
   states: PersonalState[];
@@ -266,11 +298,15 @@ export async function testService(
 ): Promise<TestService> {
   const clock = { now: START };
   const beats = new Set<() => void>();
+  /** No session of an earlier start has the name of a new one. */
+  let starts = 0;
   const world: TestService['world'] = {
     web: '# Web rules',
     model: 'model-1',
     elsewhere: false,
     zone: 'Europe/Berlin',
+    accounts: { mail: [], messages: false, github: false },
+    gap: 'off',
     engine: {
       inference: 'ready',
       loading: [],
@@ -308,6 +344,8 @@ export async function testService(
       webRules: () => world.web,
       startModel: () => world.model,
       engineElsewhere: () => world.elsewhere,
+      sources: () => world.accounts,
+      sourceGap: () => world.gap,
       secrets: () => [],
       changed: (state) => test.states.push(state),
       now: () => clock.now,
@@ -324,6 +362,7 @@ export async function testService(
       ...options.deps,
     });
     thread.service = test.service;
+    thread.on = () => world.accounts;
   };
   const test: TestService = {
     service: undefined as unknown as PersonalService,
@@ -352,9 +391,11 @@ export async function testService(
     async restart() {
       await test.service.close();
       const next = new FakeThread(() => clock.now);
-      // The agent keeps no session before its first message.
-      for (const [id, session] of test.thread.sessions) if (session.sent.length > 0) next.sessions.set(id, session);
-      make(Object.assign(next, { made: 100 }));
+      // The agent keeps no session before its first message, and holds none of them until it loads it again.
+      for (const [id, session] of test.thread.sessions) {
+        if (session.sent.length > 0) next.sessions.set(id, Object.assign(session, { key: null }));
+      }
+      make(Object.assign(next, { made: 100 * ++starts }));
       await test.service.open();
       await settle();
     },

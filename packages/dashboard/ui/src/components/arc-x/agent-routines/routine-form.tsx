@@ -40,6 +40,7 @@ import {
   oftenOf,
   pickDays,
   planFor,
+  readsChoices,
   retarget,
   tidyDraft,
   timeOf,
@@ -50,7 +51,7 @@ import {
   type RoutineDraft,
   type RoutineKind,
   type RoutinePlan,
-  type RoutineReads,
+  type RoutineSources,
   type RoutineTarget,
 } from './routine-types';
 import {
@@ -71,8 +72,7 @@ export { ROUTINE_FORM } from './routine-words';
 
 const TARGETS = ['page', 'search', 'feed', 'folder'] as const;
 const DELIVERIES = ['message', 'brief', 'log'] as const;
-const READS = ['web', 'private', 'nothing'] as const;
-const MONITOR_READS = ['nothing', 'web'] as const;
+const NO_SOURCES: RoutineSources = { mail: false, messages: false, github: false };
 
 export interface NextTimesProps {
   /** The next times, soonest first. */
@@ -308,6 +308,8 @@ export interface RoutineFormProps {
   kinds?: readonly RoutineKind[];
   /** Under the sentence while there is no `problem`: {@link NextTimes} with the server's next three times. */
   preview?: ReactNode;
+  /** The accounts that a routine or a task can read now. */
+  sources?: RoutineSources;
   /** A full sentence when the draft cannot work as it is. */
   problem?: string | null;
   /** The folder dialog, for a folder to watch. Without it the path is typed. */
@@ -343,6 +345,7 @@ export function RoutineForm(props: RoutineFormProps): ReactElement {
     busy = false,
     isBriefOff = false,
     autoFocus = true,
+    sources = NO_SOURCES,
   } = props;
   const { kind, plan, target } = value;
   const form = useRef<HTMLFormElement>(null);
@@ -418,8 +421,8 @@ export function RoutineForm(props: RoutineFormProps): ReactElement {
       label={FORM.reads}
       value={value.reads}
       text={readsOf[value.reads]}
-      options={(isMonitor ? MONITOR_READS : READS).map((reads) => ({
-        value: reads as RoutineReads,
+      options={readsChoices(kind, value.reads, sources).map((reads) => ({
+        value: reads,
         label: capital(readsOf[reads]),
         note: readsNotes[reads],
       }))}
