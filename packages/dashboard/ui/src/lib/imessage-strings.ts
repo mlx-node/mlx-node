@@ -64,12 +64,13 @@ export const IMESSAGE = {
   statusNeedsPermissions: 'Needs permissions',
   statusReady: 'Ready',
   statusReadyReadOnly: 'Ready · read only',
+  statusOff: 'Off in Chat and Work',
   statusConnected: 'Connected',
   statusSyncing: 'Syncing',
   statusError: 'Sync error',
   badgeNeedsAccess: 'Needs access',
   badgeReadOnly: 'Read only',
-  badgeReady: 'Ready',
+  badgeOff: 'Off',
   badgeConnected: 'Connected',
   badgeError: 'Error',
 
@@ -126,6 +127,9 @@ export const IMESSAGE = {
   syncFailed: 'Sync failed: {error}',
 
   // Switches.
+  offText: 'iMessage is off in Chat and Work, so the model cannot read or draft a message.',
+  turnOn: 'Turn on',
+  turnOnAria: 'Turn on iMessage in Chat and Work',
   useInChat: 'Use in Chat',
   useInChatNote: 'Chat can list, read, search, and draft iMessages.',
   useInWork: 'Use in Work',

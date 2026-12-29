@@ -340,8 +340,18 @@ describe('Settings › Integrations: <IMessageRow />', () => {
     expect(shown.text()).toContain(IMESSAGE.remoteGuardrailNote);
   });
 
+  it('has no Allow button for a permission that is already allowed', async () => {
+    const shown = await mountRow(makeIMessage(), [], {}, '12 chats · 340 messages');
+    await press(shown.container.querySelector<HTMLButtonElement>('button[aria-expanded]')!);
+    await waitFor(() => shown.text().includes(IMESSAGE.openAutomation));
+    expect(byRole(shown.container, 'button', IMESSAGE.allowAutomation)).toBeNull();
+    expect(byRole(shown.container, 'button', IMESSAGE.allowContacts)).toBeNull();
+    expect(byRole(shown.container, 'button', IMESSAGE.openContacts)).not.toBeNull();
+  });
+
   it('disables host-Mac-only controls during a remote session', async () => {
-    const ready = makeIMessage({}, {}, {}, { enabled: true });
+    const missing = { automation: 'not-determined', contacts: 'not-determined' } as const;
+    const ready = makeIMessage({}, missing, {}, { enabled: true });
     const shown = await mountRow(ready, [], {}, '12 chats · 340 messages');
 
     // Push remote-session state before opening details.

@@ -272,7 +272,7 @@ function SlotBody({ slot }: { slot: GmailSlot }): ReactElement | null {
 }
 
 /** A caption with one action on its right: Allow sending, Connect again. */
-function InlineAction(props: {
+export function InlineAction(props: {
   text: string;
   label: string;
   ariaLabel: string;

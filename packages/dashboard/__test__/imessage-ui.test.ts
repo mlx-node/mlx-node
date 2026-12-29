@@ -294,8 +294,8 @@ describe('imessage-view: Settings row, composer row, permissions, and remote con
     );
     expect(readyIdle).toEqual({
       key: 'ready',
-      line: { text: IMESSAGE.statusReady, tone: 'quiet' },
-      badge: IMESSAGE.badgeReady,
+      line: { text: IMESSAGE.statusOff, tone: 'quiet' },
+      badge: IMESSAGE.badgeOff,
       needsAttention: false,
       canToggle: true,
       details: 'ready',
@@ -318,7 +318,7 @@ describe('imessage-view: Settings row, composer row, permissions, and remote con
     // Off since the start: nothing checked Automation yet, so the row does not say "Read only".
     const unchecked = makeState({ useInChat: false }, { automation: 'not-determined', checkedAt: 0 });
     expect(imessageReadOnly(unchecked)).toBe(false);
-    expect(imessageRowModel(unchecked, false, false).badge).toBe(IMESSAGE.badgeReady);
+    expect(imessageRowModel(unchecked, false, false).badge).toBe(IMESSAGE.badgeOff);
     expect(imessageDraftBlock(unchecked)).toBeNull();
 
     expect(imessageRowModel(makeState(), false, true).line).toEqual({ text: IMESSAGE.checking, tone: 'live' });

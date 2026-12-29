@@ -73,6 +73,11 @@ export function imessageOnForMode(state: IMessageState, mode: 'chat' | 'work'): 
   return mode === 'chat' ? state.useInChat : state.useInWork;
 }
 
+/** True when neither Chat nor Work uses iMessage. */
+export function imessageOff(state: IMessageState): boolean {
+  return !state.useInChat && !state.useInWork;
+}
+
 /** True when Portato may read messages but not send them. While iMessage is off nothing checks that, so it is not said. */
 export function imessageReadOnly(state: IMessageState): boolean {
   return state.status === 'ready' && state.permissions.checkedAt !== 0 && state.permissions.automation !== 'granted';
@@ -155,11 +160,13 @@ export function imessageRowModel(
 
     case 'ready': {
       const canSend = !imessageReadOnly(state);
-      const active = state.useInChat || state.useInWork || state.remoteControl.enabled;
-      const badge = !canSend ? IMESSAGE.badgeReadOnly : active ? IMESSAGE.badgeConnected : IMESSAGE.badgeReady;
+      const off = imessageOff(state) && !state.remoteControl.enabled;
+      const badge = off ? IMESSAGE.badgeOff : canSend ? IMESSAGE.badgeConnected : IMESSAGE.badgeReadOnly;
       let line: IMessageRowLine;
       if (checking) {
         line = checkingLine;
+      } else if (off) {
+        line = { text: IMESSAGE.statusOff, tone: 'quiet' };
       } else if (state.sync.chatCount > 0 || state.sync.messageCount > 0) {
         const counts = fill(IMESSAGE.syncRowSummary, {
           chats: countLabel(state.sync.chatCount, IMESSAGE.syncOneChat, IMESSAGE.syncChats),
