@@ -340,16 +340,44 @@ describe('IMessageService', () => {
   it('reports unavailable/no-messages-db on macOS when chat.db does not exist', async () => {
     const root = makeTempDir();
     const paths = makePaths(root);
-    const mock = createMockOsascript();
-    const svc = new IMessageService({ paths, platform: 'darwin', execFile: mock.execFile });
+    writeFileSync(paths.settings, JSON.stringify({ version: 1, useInChat: true }));
+    const execFile = vi.fn<ExecFileFn>(createMockOsascript().execFile);
+    const svc = new IMessageService({ paths, platform: 'darwin', execFile });
     services.push(svc);
 
     await svc.start();
-    const state = svc.state();
+    const state = await svc.read();
     expect(state.status).toBe('unavailable');
     expect(state.unavailableReason).toBe('no-messages-db');
     expect(state.permissions.fullDiskAccess).toBe('unavailable');
     expect(svc.serves('chat')).toBe(false);
+    expect(execFile).not.toHaveBeenCalled();
+  });
+
+  // Mutations: `start()` asks while iMessage is off; the first switch on does not ask.
+  it.each([
+    ['its settings open', (svc: IMessageService) => svc.read()],
+    ['Chat turns on', (svc: IMessageService) => svc.setSwitches({ useInChat: true })],
+    ['remote control turns on', (svc: IMessageService) => svc.setRemoteControl({ enabled: true })],
+  ])('asks Messages nothing at the start while iMessage is off, and asks once %s', async (_name, use) => {
+    const paths = makePaths(makeTempDir());
+    seedStandardChatDb(paths.chatDb, Date.UTC(2026, 6, 1, 12, 0, 0));
+    const execFile = vi.fn<ExecFileFn>(createMockOsascript().execFile);
+    const svc = new IMessageService({ paths, platform: 'darwin', execFile, fallbackSweepMs: 0 });
+    services.push(svc);
+
+    await svc.start();
+    expect(svc.state()).toMatchObject({
+      status: 'ready',
+      permissions: { fullDiskAccess: 'granted', automation: 'not-determined', checkedAt: 0 },
+    });
+    expect(execFile).not.toHaveBeenCalled();
+
+    const state = await use(svc);
+    expect(state.permissions.automation).toBe('granted');
+    expect(state.permissions.checkedAt).toBeGreaterThan(0);
+    const asked = execFile.mock.calls.filter(([, , o]) => o?.input?.includes('AEDeterminePermissionToAutomateTarget'));
+    expect(asked).toHaveLength(1);
   });
 
   it('reports needs-permissions when FDA is denied, opens privacy panes, and recovers on read()', async () => {

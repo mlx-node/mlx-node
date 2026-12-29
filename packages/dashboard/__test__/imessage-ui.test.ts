@@ -47,6 +47,7 @@ import {
   imessageComposerRow,
   imessageOnForMode,
   imessagePermissionSteps,
+  imessageReadOnly,
   imessageRemoteControlSummary,
   imessageRowModel,
   imessageSyncSummary,
@@ -313,6 +314,12 @@ describe('imessage-view: Settings row, composer row, permissions, and remote con
       canToggle: true,
       details: 'ready',
     });
+
+    // Off since the start: nothing checked Automation yet, so the row does not say "Read only".
+    const unchecked = makeState({ useInChat: false }, { automation: 'not-determined', checkedAt: 0 });
+    expect(imessageReadOnly(unchecked)).toBe(false);
+    expect(imessageRowModel(unchecked, false, false).badge).toBe(IMESSAGE.badgeReady);
+    expect(imessageDraftBlock(unchecked)).toBeNull();
 
     expect(imessageRowModel(makeState(), false, true).line).toEqual({ text: IMESSAGE.checking, tone: 'live' });
   });

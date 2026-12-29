@@ -146,7 +146,7 @@ function parseSignedInt(raw: string): number | null {
   return Number.isSafeInteger(n) ? n : null;
 }
 
-function mapAutomationCode(code: number | null): { status: IMessagePermissionStatus; messagesAppRunning: boolean } {
+function mapAutomationCode(code: number | null): AutomationAnswer {
   if (code === 0) return { status: 'granted', messagesAppRunning: true };
   if (code === -1743) return { status: 'denied', messagesAppRunning: true };
   if (code === -1744) return { status: 'not-determined', messagesAppRunning: true };
@@ -192,59 +192,98 @@ export function probeFullDiskAccess(chatDbPath: string): IMessagePermissionStatu
   }
 }
 
-/**
- * Probes Automation TCC permission for `com.apple.MobileSMS` without showing a user prompt (`askUserIfNeeded = 0`).
- */
-export async function probeAutomationPermission(
-  execFileFn?: ExecFileFn,
-  platform?: NodeJS.Platform,
-): Promise<{ status: IMessagePermissionStatus; messagesAppRunning: boolean }> {
-  if (shouldSkipNonDarwin(platform, execFileFn)) {
-    return { status: 'unavailable', messagesAppRunning: false };
-  }
-  const exec = execFileFn ?? defaultExecFile;
-  try {
-    const { stdout } = await exec('/usr/bin/osascript', ['-l', 'JavaScript', '-'], {
-      input: AUTOMATION_PROBE_JXA,
-      timeout: 10_000,
-    });
-    return mapAutomationCode(parseSignedInt(stdout));
-  } catch {
-    return { status: 'unavailable', messagesAppRunning: false };
-  }
+export interface AutomationAnswer {
+  status: IMessagePermissionStatus;
+  messagesAppRunning: boolean;
 }
 
+export interface AutomationPermissionOptions {
+  execFileFn?: ExecFileFn;
+  platform?: NodeJS.Platform;
+  /** Ends an open question, and allows no other one. */
+  signal?: AbortSignal;
+  probeWaitMs?: number;
+  promptWaitMs?: number;
+}
+
+const NO_ANSWER: AutomationAnswer = { status: 'unavailable', messagesAppRunning: false };
+
 /**
- * Launches Messages.app in the background if it is not running (`-600`), then triggers the macOS Automation prompt
- * (`askUserIfNeeded = 1`).
+ * Asks macOS whether Portato may control Messages, one question at a time.
+ *
+ * Messages itself answers, and it can leave a question without an answer for ever. Each such question holds one of its
+ * threads, also after the asker is killed, and at 90 of them Messages freezes. So a question that gets no answer in
+ * time stays open, and no other one goes out until it ends: when Messages answers, or when it quits.
  */
-export async function promptAutomationPermission(
-  execFileFn?: ExecFileFn,
-  platform?: NodeJS.Platform,
-): Promise<{ status: IMessagePermissionStatus; messagesAppRunning: boolean }> {
-  if (shouldSkipNonDarwin(platform, execFileFn)) {
-    return { status: 'unavailable', messagesAppRunning: false };
-  }
-  const exec = execFileFn ?? defaultExecFile;
-  const initial = await probeAutomationPermission(exec, platform);
-  if (initial.status === 'granted') return initial;
+export class AutomationPermission {
+  private readonly exec: ExecFileFn;
+  private readonly skip: boolean;
+  private readonly signal: AbortSignal | undefined;
+  private readonly probeWaitMs: number;
+  private readonly promptWaitMs: number;
+  /** `join`: a probe still in time, so another caller can wait for the same answer. */
+  private open: { answer: Promise<AutomationAnswer>; join: boolean } | null = null;
+  private last: AutomationAnswer = NO_ANSWER;
 
-  if (!initial.messagesAppRunning) {
-    try {
-      await exec('/usr/bin/open', ['-g', '-b', 'com.apple.MobileSMS'], { timeout: 5_000 });
-    } catch {
-      return { status: 'unavailable', messagesAppRunning: false };
+  constructor(options: AutomationPermissionOptions = {}) {
+    this.exec = options.execFileFn ?? defaultExecFile;
+    this.skip = shouldSkipNonDarwin(options.platform, options.execFileFn);
+    this.signal = options.signal;
+    this.probeWaitMs = options.probeWaitMs ?? 10_000;
+    this.promptWaitMs = options.promptWaitMs ?? 30_000;
+  }
+
+  /** Reads the permission without a prompt (`askUserIfNeeded = 0`). */
+  async probe(): Promise<AutomationAnswer> {
+    if (this.open === null) return this.ask(AUTOMATION_PROBE_JXA, this.probeWaitMs, true);
+    return this.open.join ? this.open.answer : this.last;
+  }
+
+  /**
+   * Launches Messages in the background if it is not running (`-600`), then shows the macOS Automation prompt
+   * (`askUserIfNeeded = 1`).
+   */
+  async prompt(): Promise<AutomationAnswer> {
+    const initial = await this.probe();
+    if (initial.status === 'granted' || this.ended()) return initial;
+    if (!initial.messagesAppRunning) {
+      try {
+        await this.exec('/usr/bin/open', ['-g', '-b', 'com.apple.MobileSMS'], { timeout: 5_000, signal: this.signal });
+      } catch {
+        return NO_ANSWER;
+      }
+      if (this.open?.join === true) await this.open.answer;
+      if (this.ended()) return this.last;
     }
+    return this.ask(AUTOMATION_PROMPT_JXA, this.promptWaitMs, false);
   }
 
-  try {
-    const { stdout } = await exec('/usr/bin/osascript', ['-l', 'JavaScript', '-'], {
-      input: AUTOMATION_PROMPT_JXA,
-      timeout: 30_000,
+  private ended(): boolean {
+    return this.skip || this.open !== null || this.signal?.aborted === true;
+  }
+
+  private ask(script: string, waitMs: number, join: boolean): Promise<AutomationAnswer> {
+    if (this.ended()) return Promise.resolve(NO_ANSWER);
+    const answer = new Promise<AutomationAnswer>((resolve) => {
+      const late = setTimeout(() => {
+        if (this.open !== null) this.open.join = false;
+        this.last = NO_ANSWER;
+        resolve(NO_ANSWER);
+      }, waitMs);
+      const end = (got: AutomationAnswer): void => {
+        clearTimeout(late);
+        this.open = null;
+        this.last = got;
+        resolve(got);
+      };
+      // No `timeout`: a killed question still holds its thread in Messages.
+      this.exec('/usr/bin/osascript', ['-l', 'JavaScript', '-'], { input: script, signal: this.signal }).then(
+        ({ stdout }) => end(mapAutomationCode(parseSignedInt(stdout))),
+        () => end(NO_ANSWER),
+      );
     });
-    return mapAutomationCode(parseSignedInt(stdout));
-  } catch {
-    return { status: 'unavailable', messagesAppRunning: false };
+    this.open = { answer, join };
+    return answer;
   }
 }
 
@@ -302,6 +341,7 @@ export async function openPrivacyPane(
 
 export interface ProbeAllPermissionsOptions {
   chatDbPath: string;
+  automation: AutomationPermission;
   platform?: NodeJS.Platform;
   execFileFn?: ExecFileFn;
   contactsViaAddressBook?: boolean;
@@ -324,8 +364,19 @@ export async function probeAllPermissions(options: ProbeAllPermissionsOptions): 
   }
 
   const fullDiskAccess = probeFullDiskAccess(options.chatDbPath);
+  if (fullDiskAccess === 'unavailable') {
+    // No Messages database: iMessage cannot run here, so nothing asks the Messages app.
+    return {
+      fullDiskAccess,
+      automation: 'not-determined',
+      contacts: 'not-determined',
+      messagesAppRunning: false,
+      contactsViaAddressBook: false,
+      checkedAt,
+    };
+  }
   const [automation, contacts] = await Promise.all([
-    probeAutomationPermission(options.execFileFn, effectivePlatform),
+    options.automation.probe(),
     probeContactsPermission(options.execFileFn, effectivePlatform),
   ]);
 

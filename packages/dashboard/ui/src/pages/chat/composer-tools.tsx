@@ -55,6 +55,7 @@ import type { IMessageState } from '../../lib/imessage-types';
 import {
   IMESSAGE_SETTINGS_PATH,
   imessageComposerRow,
+  imessageReadOnly,
   imessageSyncSummary,
   type IMessageComposerRow,
 } from '../../lib/imessage-view';
@@ -938,7 +939,7 @@ function imessageCaption(imessage: IMessageState, error: string | null): Caption
         : IMESSAGE.statusError;
     return { text, tone: 'danger' };
   }
-  if (imessage.status === 'ready' && imessage.permissions.automation !== 'granted') {
+  if (imessageReadOnly(imessage)) {
     return { text: IMESSAGE.statusReadyReadOnly, tone: 'secondary' };
   }
   return null;
@@ -993,7 +994,7 @@ function IMessagePanel({
 
   const notes: string[] = [];
   if (row.ready && !row.on) notes.push(mode === 'chat' ? IMESSAGE.menuOffChat : IMESSAGE.menuOffWork);
-  if (row.ready && imessage.permissions.automation !== 'granted') notes.push(IMESSAGE.menuReadOnly);
+  if (imessageReadOnly(imessage)) notes.push(IMESSAGE.menuReadOnly);
 
   return (
     <>
