@@ -1,0 +1,27 @@
+.mesh {
+  --mesh-base: var(--background);
+  --mesh-1: #d6e7f4;
+  --mesh-2: #e6e0f7;
+  --mesh-3: #d9efe4;
+  --mesh-4: #dfeaf5;
+  z-index: -1;
+  bottom: auto;
+  height: 860px;
+  -webkit-mask-image: linear-gradient(to bottom, #000 55%, transparent);
+  mask-image: linear-gradient(to bottom, #000 55%, transparent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :global(:root:not([data-theme='light'])) .mesh {
+    --mesh-1: #14232e;
+    --mesh-2: #221d35;
+    --mesh-3: #15281f;
+    --mesh-4: #19222d;
+  }
+}
+:global(:root[data-theme='dark']) .mesh {
+  --mesh-1: #14232e;
+  --mesh-2: #221d35;
+  --mesh-3: #15281f;
+  --mesh-4: #19222d;
+}

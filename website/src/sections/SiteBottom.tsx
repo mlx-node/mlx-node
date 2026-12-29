@@ -14,16 +14,27 @@ const ICON = <img src="/portato-icon.png" width={22} height={22} alt="" />;
 /** Every link of the header menus is here too, as static HTML, because a closed menu is not in the page (B3). */
 const COLUMNS: SiteFooterColumn[] = [
   {
-    title: 'Product',
+    title: 'Portato',
+    group: 'Apps',
     links: [
       { label: 'Chat and Work', href: '/#chat-work' },
-      { label: 'Control Panel', href: '/#control-panel' },
       { label: 'iPhone app', href: '/#iphone' },
+      { label: 'Control Panel', href: '/#control-panel' },
       { label: 'Remote', href: '/#remote' },
-      { label: 'Privacy', href: '/#privacy' },
       { label: 'Download', href: '/#download' },
       { label: 'Guide', href: '/docs/portato' },
+      { label: 'Privacy', href: '/#privacy' },
       { label: 'Changelog', href: '/changelog' },
+    ],
+  },
+  {
+    title: 'Legato',
+    group: 'Apps',
+    links: [
+      { label: 'What it does', href: '/legato' },
+      { label: 'On the Mac', href: '/legato#mac' },
+      { label: 'On the iPhone', href: '/legato#iphone' },
+      { label: 'Computer or key', href: '/legato#model' },
     ],
   },
   { title: 'Run models', group: 'Libraries', links: pkg('run') },

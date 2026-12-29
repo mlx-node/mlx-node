@@ -2,6 +2,7 @@ import { MlxMark } from '@/brand/MlxMark';
 import { MegaMenuMorph, type MegaMenuItem, type MegaMenuLink } from '@/components/arc/mega-menu-morph/mega-menu-morph';
 import { navActions, navItems, type NavLink } from '@/data/nav';
 import type { HeaderSection } from '@/data/routes';
+import { LegatoMark } from '@/legato/Mark';
 import { IslandIds } from '@/ui/IslandIds';
 import {
   BookOpen,
@@ -10,6 +11,8 @@ import {
   Gauge,
   GraduationCap,
   History,
+  KeyRound,
+  Keyboard,
   LaptopMinimal,
   ListOrdered,
   LockKeyhole,
@@ -21,17 +24,22 @@ import {
   ShieldCheck,
   Smartphone,
   SquareTerminal,
+  TextCursorInput,
   Volume2,
   type LucideIcon,
 } from 'lucide-react';
 import { type FocusEvent, useEffect, useState } from 'react';
 
-const ICONS: Record<string, LucideIcon> = {
+const ICONS: Record<string, LucideIcon | typeof LegatoMark> = {
   chat: MessageSquareCode,
   panel: Gauge,
   phone: Smartphone,
   remote: LaptopMinimal,
   local: LockKeyhole,
+  legato: LegatoMark,
+  desk: TextCursorInput,
+  keyboard: Keyboard,
+  key: KeyRound,
   download: Download,
   guide: BookOpen,
   changelog: History,
@@ -57,12 +65,7 @@ const withIcon = (link: NavLink): MegaMenuLink => {
   };
 };
 
-const MARKS = {
-  app: <img src="/portato-icon.png" width={48} height={48} alt="" />,
-  engine: <MlxMark height={28} className="nav-mark" />,
-};
-
-/** The destinations come from data/nav.ts; the icons and the feature cards' pictures are added here. */
+/** The destinations come from data/nav.ts; the icons and the feature card's picture are added here. */
 const ITEMS: MegaMenuItem[] = navItems.map((item) =>
   'href' in item
     ? item
@@ -76,7 +79,7 @@ const ITEMS: MegaMenuItem[] = navItems.map((item) =>
               description: item.feature.description,
               cta: item.feature.cta,
               href: item.feature.href,
-              media: MARKS[item.feature.mark],
+              media: <MlxMark height={28} className="nav-mark" />,
             }
           : undefined,
       },

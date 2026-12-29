@@ -27,7 +27,7 @@
 // J6 every internal link and #anchor resolves, the pinned ids of D0 exist, the header menu links (src/data/nav.ts,
 //    not in the HTML while a menu is closed) and the footer links resolve, no heading or outline label holds "{#",
 //    frontmatter titles are unique and equal routes.ts, GitHub links point at files that exist (and at headings that
-//    exist in markdown files), docs/cuda.md exists, every download link is DOWNLOAD (the /download route, which must be
+//    exist in markdown files), docs/cuda.md exists, every download link is one of DOWNLOADS (the /download routes, which must be
 //    in the built Worker), and no link goes to a release file, the WebGPU course, docs/dashboard.md or
 //    docs/paged-cache.md.
 // Assets: every image, icon, og:image, stylesheet and script URL in the built HTML, and every url() in the linked
@@ -57,7 +57,7 @@ const { routes } = await import('../src/data/routes.ts');
 const { ogImagePath, routeForOgImage } = await import('../src/og/paths.ts');
 const { navHrefs } = await import('../src/data/nav.ts');
 const { packages } = await import('../src/data/packages.ts');
-const { DOWNLOAD, RELEASE, RELEASES } = await import('../src/data/links.ts');
+const { DOWNLOAD, LEGATO_DOWNLOAD, RELEASE, RELEASES } = await import('../src/data/links.ts');
 const familyData = await import('../src/data/models.ts');
 
 const raw = process.env.SITE_URL ?? 'https://portato.si';
@@ -73,6 +73,7 @@ const PINNED = {
     'chat-work',
     'work',
     'iphone',
+    'legato',
     'control-panel',
     'remote',
     'privacy',
@@ -83,6 +84,7 @@ const PINNED = {
     'models',
     'faq',
   ],
+  '/legato': ['mac', 'iphone', 'actions', 'model', 'privacy', 'faq', 'get'],
   '/docs': ['libraries'],
   '/docs/portato': ['install', 'work', 'keyboard'],
   '/docs/cli': ['coding-agents', 'speech-reranking-and-redaction'],
@@ -722,7 +724,8 @@ function anchorsOf(rel) {
 
 /** Void registers each route file on the Worker's Hono app as `app.get("<pattern>", …)`. */
 const WORKER = join(SITE, 'dist', 'ssr', 'index.js');
-const downloadRouteBuilt = existsSync(WORKER) && readFileSync(WORKER, 'utf8').includes(`.get("${DOWNLOAD}",`);
+const DOWNLOADS = [DOWNLOAD, LEGATO_DOWNLOAD];
+const worker = existsSync(WORKER) ? readFileSync(WORKER, 'utf8') : '';
 
 function checkHref(where, href, label) {
   if (href.startsWith('#')) {
@@ -730,8 +733,9 @@ function checkHref(where, href, label) {
     if (id && !idsOf(where).has(id)) fail(where, 'J6', `anchor ${href} ("${label}") has no element`);
     return;
   }
-  if (href === DOWNLOAD) {
-    if (!downloadRouteBuilt) fail(where, 'J6', `${DOWNLOAD} ("${label}") has no route in dist/ssr/index.js`);
+  if (DOWNLOADS.includes(href)) {
+    if (!worker.includes(`.get("${href}",`))
+      fail(where, 'J6', `${href} ("${label}") has no route in dist/ssr/index.js`);
     return;
   }
   if (href.startsWith('/')) {
@@ -766,7 +770,7 @@ function checkHref(where, href, label) {
     fail(where, 'J6', `release link that is not the latest release or the list: ${href}`);
   }
   if (label.toLowerCase().includes('download'))
-    fail(where, 'J6', `download link "${label}" goes to ${href}, not ${DOWNLOAD}`);
+    fail(where, 'J6', `download link "${label}" goes to ${href}, not ${DOWNLOADS.join(' or ')}`);
   if (href.startsWith(GITHUB_PREFIX)) {
     const rest = url.pathname.slice('/mlx-node/mlx-node/'.length);
     for (const kind of ['blob/', 'tree/']) {

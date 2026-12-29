@@ -6,6 +6,7 @@ import { TermList } from '@/ui/TermList';
 import type { ReactNode } from 'react';
 
 import l from '../landing.module.css';
+import { BothModes } from './BothModes';
 import styles from './portato.module.css';
 
 const CELLS: JoinedCell[] = [
@@ -21,11 +22,11 @@ const CELLS: JoinedCell[] = [
 ];
 
 /**
- * The two modes as a joined pair, then the permission modes with the app's own control (`picker`, an island the page
- * passes in) beside one edit as each mode meets it. The Work window itself is in the hero's picture. Without
- * JavaScript the modes are a list and the edit shows Ask.
+ * Both modes in one picture (`modes` is the island that switches it), then as a joined pair, then the permission modes
+ * with the app's own control (`picker`) beside one edit as each mode meets it. Without JavaScript the picture shows
+ * Chat, the modes are a list and the edit shows Ask.
  */
-export default function ChatWork({ picker }: { picker: ReactNode }) {
+export default function ChatWork({ modes, picker }: { modes: ReactNode; picker: ReactNode }) {
   return (
     <section id="chat-work" className={l.section} aria-labelledby="chat-work-title">
       <div className={l.inner}>
@@ -35,6 +36,7 @@ export default function ChatWork({ picker }: { picker: ReactNode }) {
           lead="Chat talks to a local model. Work gives the same agent a folder you choose, with a shell, your files and your MCP servers."
         />
         <div className={styles.stack}>
+          <BothModes control={modes} />
           <JoinedCells cells={CELLS} />
           <div className={styles.modes}>
             <div className={styles.block}>

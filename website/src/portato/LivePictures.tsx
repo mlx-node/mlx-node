@@ -9,7 +9,7 @@ import { LIVE_ATTRIBUTE } from './portal.site';
 /**
  * Makes one list of an inert picture the only live part of it: the picture's root loses `inert` and every element
  * beside the path from the root down to the list gains it. Above the root, a wrapper that presented the picture as one
- * image (`role="img"`, the hero) or hid it (`aria-hidden`, a bento cell) now holds a control, so it becomes a group or
+ * image (`role="img"`, the Chat and Work windows) or hid it (`aria-hidden`, a bento cell) now holds a control, so it becomes a group or
  * stops hiding; its inert parts stay out of the accessibility tree.
  */
 function openPath(list: Element): void {

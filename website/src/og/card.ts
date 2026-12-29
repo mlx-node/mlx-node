@@ -81,6 +81,12 @@ h1.code { font-family: 'Geist Mono'; font-size: 66px; letter-spacing: -0.04em; }
 .unit { font-size: 20px; color: oklch(62% 0 0); }
 `;
 
+/** The mark of Legato on its tile (src/legato/Mark.tsx). */
+const LEGATO =
+  '<svg width="56" height="56" viewBox="-7.2 -7.2 38.4 38.4"><rect x="-7.2" y="-7.2" width="38.4" height="38.4" rx="8.8" fill="#fff"/>' +
+  '<g fill="#1a1a1a"><circle cx="7" cy="7.1" r="2.5"/><circle cx="17" cy="7.1" r="2.5"/>' +
+  '<path d="M2.6 12.6Q12 25.4 21.4 12.6Q12 20.2 2.6 12.6Z" stroke="#1a1a1a" stroke-width="1.1" stroke-linejoin="round"/></g></svg>';
+
 const SITE_HOST = new URL(__SITE_URL__).host;
 
 function wordmark(): HtmlEscapedString {
@@ -158,6 +164,13 @@ function body(route: RouteMeta) {
       ${chips(DEVICES)}
     </main>`;
   }
+  if (route.path === '/legato') {
+    return html`<main class="body">
+      <h1>From what you wrote to what you meant</h1>
+      <p class="lead">Fix, rewrite and translate in the app where you type, with your own model or your own key.</p>
+      ${chips(['Mac', 'iPhone', 'iPad'])}
+    </main>`;
+  }
   const pkg = packages.find((row) => row.docs === route.path);
   if (pkg || route.path === '/docs') {
     // The docs' install line also names the packages its sample imports; the card names only its own.
@@ -218,7 +231,9 @@ export function ogCard(route: RouteMeta, origin: string) {
   const brand =
     route.section === 'libraries'
       ? wordmark()
-      : html`<img src="${origin}/portato-icon.png" alt="" /><span>Portato</span>`;
+      : route.path === '/legato'
+        ? html`${raw(LEGATO)}<span>Legato</span>`
+        : html`<img src="${origin}/portato-icon.png" alt="" /><span>Portato</span>`;
   return html`<style>
       ${raw(STYLE)}
     </style>

@@ -1,0 +1,33 @@
+/* The stage of the home page's phone in Legato's colors. */
+.grid .stage {
+  --tint-1: #d3e6f4;
+  --tint-2: #e4ddf6;
+  --tint-3: #d8eee2;
+  --tint-4: #dbe7f3;
+}
+
+:global(:root[data-theme='dark']) .grid .stage {
+  --tint-1: #172733;
+  --tint-2: #241f38;
+  --tint-3: #172b21;
+  --tint-4: #1b2430;
+}
+
+@media (prefers-color-scheme: dark) {
+  :global(:root:not([data-theme='light'])) .grid .stage {
+    --tint-1: #172733;
+    --tint-2: #241f38;
+    --tint-3: #172b21;
+    --tint-4: #1b2430;
+  }
+}
+
+@media (min-width: 900px) {
+  .grid > :first-child {
+    align-self: center;
+  }
+
+  .grid > figure {
+    grid-area: 1 / 2;
+  }
+}

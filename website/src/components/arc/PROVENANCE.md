@@ -125,15 +125,15 @@ outside the six Pro folders.
 - `blocks/hero-section/hero-content.tsx`: `HeroContent` takes an optional `tertiaryAction`, a third link in the
   secondary style after `secondaryAction`, and an action takes an optional `className` (the hero's TestFlight link
   needs both) and an optional `icon` before its label (the Microsoft Store link). `meta` takes nodes, not only strings,
-  for the link to all builds. Without them the hero renders as shipped.
+  for the link to all builds, and so does `title`, for the slur in the title of `/legato`. Without them the hero renders as shipped.
 
-- `blocks/site-footer/site-footer.module.css`: one rule added at the end, so a wide footer holds its five link columns
-  in one row beside the brand instead of three plus two. Nothing upstream is changed.
+- `blocks/site-footer/site-footer.module.css`: one rule added at the end, so a wide footer holds its six link columns
+  in one row beside the brand instead of three plus three. Nothing upstream is changed.
 
   ```css
   @container site-footer (min-width: 960px) {
-    .top { grid-template-columns: minmax(0, 1fr) minmax(0, 2.6fr); }
-    .columns { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    .top { grid-template-columns: minmax(0, 1fr) auto; }
+    .columns { grid-template-columns: repeat(6, auto); white-space: nowrap; }
   }
   ```
 

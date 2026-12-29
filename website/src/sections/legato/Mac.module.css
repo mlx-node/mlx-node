@@ -1,0 +1,131 @@
+.cells {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-5);
+  margin: 0 0 var(--space-12);
+  padding: 0;
+  list-style: none;
+}
+
+.cell {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  padding: var(--space-3);
+  background: var(--surface);
+}
+
+.picture {
+  --tint-1: #d3e6f4;
+  --tint-2: #e4ddf6;
+  display: grid;
+  flex: 1;
+  place-items: center;
+  border-radius: calc(var(--radius-surface) - var(--space-3));
+  padding: var(--space-8) var(--space-4);
+  background:
+    radial-gradient(90% 90% at 0% 0%, var(--tint-1), transparent),
+    radial-gradient(90% 90% at 100% 100%, var(--tint-2), transparent), var(--surface-muted);
+}
+
+:global(:root[data-theme='dark']) .picture {
+  --tint-1: #172733;
+  --tint-2: #241f38;
+}
+
+@media (prefers-color-scheme: dark) {
+  :global(:root:not([data-theme='light'])) .picture {
+    --tint-1: #172733;
+    --tint-2: #241f38;
+  }
+}
+
+.inside {
+  display: grid;
+  width: 100%;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+}
+
+.words {
+  padding: var(--space-5) var(--space-4) var(--space-4);
+}
+
+.words p {
+  max-width: 60ch;
+  margin: var(--space-2) 0 0;
+  color: var(--text-secondary);
+  font-size: var(--text-base);
+  line-height: var(--leading-body);
+  text-wrap: pretty;
+}
+
+.sample {
+  margin: 0 0 var(--space-4);
+  font-size: 18px;
+  line-height: 1.6;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.sample span {
+  background: color-mix(in oklab, var(--tone-sky) 26%, transparent);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.center {
+  width: 100%;
+  text-align: center;
+}
+
+.sign {
+  position: relative;
+  display: grid;
+  gap: 4px;
+  border: 3px solid #ffffff;
+  border-radius: 8px;
+  padding: 16px 28px 18px;
+  background: #15538c;
+  box-shadow: 0 10px 24px -10px rgb(0 0 0 / 40%);
+  color: #ffffff;
+  text-align: center;
+}
+
+.sign b {
+  font-size: 24px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.sign span {
+  font-size: 16px;
+}
+
+/* The frame that the person draws. */
+.sign i {
+  position: absolute;
+  inset: -12px -14px;
+  border: 1.5px dashed var(--foreground);
+  border-radius: 4px;
+}
+
+.under {
+  display: grid;
+  width: 100%;
+  max-width: 340px;
+  justify-items: center;
+  margin-top: var(--space-6);
+}
+
+@media (min-width: 960px) {
+  .cells {
+    grid-template-columns: minmax(0, 7fr) minmax(0, 6fr);
+  }
+
+  .tall {
+    grid-row: span 2;
+  }
+}

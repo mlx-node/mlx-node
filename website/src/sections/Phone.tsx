@@ -123,13 +123,13 @@ export default function Phone({ steps }: { steps: ReactNode }) {
               <div className={styles.device}>
                 <Fit min={PHONE_WIDTH} max={PHONE_WIDTH}>
                   <Device>
-                    {PHONE_STEPS.map((step, index) => (
+                    {PHONE_STEPS.map(({ id }, index) => (
                       <div
-                        key={step}
+                        key={id}
                         className={styles.screen}
-                        {...{ [SCREEN_ATTRIBUTE]: step, [SCREEN_OFF]: index === 0 ? undefined : '' }}
+                        {...{ [SCREEN_ATTRIBUTE]: id, [SCREEN_OFF]: index === 0 ? undefined : '' }}
                       >
-                        {SCREENS[step]}
+                        {SCREENS[id]}
                       </div>
                     ))}
                   </Device>
@@ -141,13 +141,13 @@ export default function Phone({ steps }: { steps: ReactNode }) {
                   {HOST}
                 </p>
                 <div className={styles.sides}>
-                  {PHONE_STEPS.map((step, index) => (
+                  {PHONE_STEPS.map(({ id }, index) => (
                     <div
-                      key={step}
+                      key={id}
                       className={styles.side}
-                      {...{ [SCREEN_ATTRIBUTE]: step, [SCREEN_OFF]: index === 0 ? undefined : '' }}
+                      {...{ [SCREEN_ATTRIBUTE]: id, [SCREEN_OFF]: index === 0 ? undefined : '' }}
                     >
-                      {COMPUTER[step]}
+                      {COMPUTER[id]}
                     </div>
                   ))}
                 </div>

@@ -13,11 +13,11 @@ import {
   SCENE,
   VIEW_ATTRIBUTE,
   type FigureMode,
-} from '../portato/modes';
-import { LIVE_ATTRIBUTE } from '../portato/portal.site';
-import { IslandIds } from '../ui/IslandIds';
-import '../portato/portato.css';
-import styles from './HeroModes.module.css';
+} from '../../portato/modes';
+import { LIVE_ATTRIBUTE } from '../../portato/portal.site';
+import { IslandIds } from '../../ui/IslandIds';
+import '../../portato/portato.css';
+import styles from './ModesSwitch.module.css';
 
 /** The options of the app's ModeSwitch (pages/chat/thread-bar.tsx), with no conversation running. */
 const OPTIONS: Segment[] = (['chat', 'work'] as const).map((value) => ({
@@ -90,7 +90,7 @@ function show(
 }
 
 /**
- * The switch of the hero's picture (ModesFigure): the app's own Chat and Work control, live, drawn over the window's
+ * The switch of the picture of both modes (ModesFigure): the app's own Chat and Work control, live, drawn over the window's
  * switch at its place and scale (on a narrow page, above the phone). It switches the two pictures and their
  * captions. Until the reader uses it, the picture switches by itself every 10 seconds; it holds while the pointer is
  * over the picture or the focus is in it, while the picture is off screen and while the tab is hidden, and each hold
@@ -98,7 +98,7 @@ function show(
  * phone and the run ends. With reduced motion it never switches by itself and the command keeps waiting. Without
  * JavaScript the picture shows Chat and no live switch.
  */
-export default function HeroModes() {
+export default function ModesSwitch() {
   const [mode, setMode] = useState<FigureMode>('chat');
   const [place, setPlace] = useState<CSSProperties | null>(null);
   const still = useStaticMotion();
@@ -208,7 +208,7 @@ export default function HeroModes() {
   };
   const control = <SegmentedControl label={CHAT.mode} options={OPTIONS} value={mode} onValueChange={choose} />;
   return (
-    <IslandIds name="hero-modes">
+    <IslandIds name="modes">
       <div className={styles.root} data-js-only="">
         <div className={`portato ${styles.scope} ${styles.narrow}`} {...{ [LIVE_ATTRIBUTE]: '' }}>
           {control}

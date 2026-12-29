@@ -1,0 +1,229 @@
+/* The iPhone's screen in points: 402 by 874. The status bar is over the top 54. */
+.app {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-body);
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 62px 16px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 17px;
+}
+
+.head b {
+  font-weight: 500;
+}
+
+.person {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  place-items: center;
+  border-radius: 50%;
+  background: color-mix(in oklab, var(--tone-violet) 18%, var(--background));
+  color: var(--tone-violet);
+  font-weight: 500;
+}
+
+.thread {
+  display: grid;
+  flex: 1;
+  align-content: end;
+  gap: 4px;
+  padding: 0 16px 16px;
+}
+
+.thread p {
+  margin: 0;
+}
+
+.theirs {
+  max-width: 280px;
+  justify-self: start;
+  border-radius: 20px;
+  padding: 9px 15px;
+  background: var(--surface-muted);
+  font-size: 17px;
+  line-height: 1.35;
+}
+
+.message {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 0 12px 12px;
+}
+
+.plus {
+  display: grid;
+  width: 38px;
+  height: 38px;
+  flex: none;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+}
+
+.box {
+  position: relative;
+  min-width: 0;
+  flex: 1;
+  border: 1px solid var(--border-strong);
+  border-radius: 20px;
+  padding: 7px 44px 7px 14px;
+  font-size: 17px;
+  line-height: 1.4;
+}
+
+.caret {
+  display: inline-block;
+  width: 2px;
+  height: 20px;
+  margin-left: 1px;
+  background: var(--tone-sky);
+  vertical-align: -4px;
+}
+
+.selected {
+  background: color-mix(in oklab, var(--tone-sky) 26%, transparent);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.send {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  display: grid;
+  width: 30px;
+  height: 30px;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--tone-sky);
+  color: var(--background);
+}
+
+/* The height of the keyboard: 50 + 216 + 62. */
+.room {
+  height: 328px;
+  flex: none;
+}
+
+.sheetRoom {
+  height: 440px;
+  flex: none;
+}
+
+.sheet {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  left: 6px;
+  display: flex;
+  height: 430px;
+  box-sizing: border-box;
+  flex-direction: column;
+  gap: 12px;
+  border-radius: 38px 38px 48px 48px;
+  padding: 22px 14px 34px;
+  background: color-mix(in oklab, var(--background) 88%, var(--foreground));
+  box-shadow:
+    0 0 0 0.5px color-mix(in oklab, var(--foreground) 18%, transparent),
+    0 -12px 40px rgb(0 0 0 / 14%);
+  color: var(--foreground);
+  font-family: var(--font-body);
+}
+
+.sheet p {
+  margin: 0;
+}
+
+.grab {
+  position: absolute;
+  top: 7px;
+  left: 50%;
+  width: 56px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--border-strong);
+  translate: -50% 0;
+}
+
+.tabs {
+  display: flex;
+  gap: 8px;
+}
+
+.tab {
+  display: inline-flex;
+  height: 38px;
+  align-items: center;
+  gap: 8px;
+  border-radius: 19px;
+  padding: 0 14px;
+  background: var(--background);
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.tab[data-on] {
+  background: var(--foreground);
+  color: var(--background);
+}
+
+.tab[data-on] svg {
+  color: inherit;
+}
+
+.source {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-radius: 13px;
+  padding: 9px 12px 9px 14px;
+  background: color-mix(in oklab, var(--background) 72%, transparent);
+  color: var(--text-secondary);
+  font-size: 15px;
+}
+
+.source span {
+  overflow: hidden;
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 48px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 48px), transparent);
+}
+
+.source svg {
+  flex: none;
+}
+
+.into {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.answer {
+  border-radius: 18px;
+  padding: 14px 16px;
+  background: var(--background);
+  font-size: 17px;
+  line-height: 1.5;
+}
+
+.sheetEnd {
+  margin-top: auto;
+}

@@ -18,7 +18,7 @@ const SLOTS = {
   'whats-new': 11,
   changelog: 12,
   toc: 13,
-  'hero-modes': 14,
+  modes: 14,
   'phone-steps': 15,
 } as const;
 

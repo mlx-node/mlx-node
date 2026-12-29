@@ -310,11 +310,11 @@ gh workflow run legato-mac-release.yml --ref main
 gh workflow run legato-mac-release.yml --ref main -f run=<number of the first run>
 ```
 
-| Result                                                  | For                                       |
-| ------------------------------------------------------- | ----------------------------------------- |
-| Release `legato-v<version>` with `Legato-<version>.dmg` | The version, for good                     |
-| Release `legato-mac` with `appcast.xml`                 | The feed that installed apps read         |
-| Release `legato-mac` with `Legato.dmg`                  | A link that always has the newest version |
+| Result                                                  | For                                                                                |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| Release `legato-v<version>` with `Legato-<version>.dmg` | The version, for good                                                              |
+| Release `legato-mac` with `appcast.xml`                 | The feed that installed apps read                                                  |
+| Release `legato-mac` with `Legato.dmg`                  | A link that always has the newest version. `portato.si/download/legato` goes to it |
 
 - **Each release of Legato stays a "prerelease" on GitHub.** Installed Portato apps and the download page of portato.si
   read the latest release of the repository, and a prerelease can never become that one.
@@ -331,5 +331,4 @@ gh workflow run legato-mac-release.yml --ref main -f run=<number of the first ru
 
 ## Not here yet
 
-- A page on portato.si with the download.
 - Settings that go between the iPhone and the Mac.
