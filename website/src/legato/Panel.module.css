@@ -1,0 +1,291 @@
+/* Legato for Mac at its own sizes (LegatoMac/Panel, Shared/AnswerCard.swift): a soft plate with solid cards on it. */
+.panel {
+  --plate: color-mix(in oklab, var(--background) 52%, #cfe2ee);
+  --card: var(--background);
+  width: 100%;
+  max-width: 440px;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in oklab, var(--foreground) 12%, transparent);
+  border-radius: 16px;
+  padding: 12px;
+  background: var(--plate);
+  box-shadow:
+    0 1px 2px rgb(0 0 0 / 8%),
+    0 24px 48px -16px rgb(0 0 0 / 28%);
+  color: var(--foreground);
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 1.5;
+  text-align: left;
+}
+
+:global(:root[data-theme='dark']) .panel {
+  --plate: #22303a;
+  --card: #181818;
+}
+
+@media (prefers-color-scheme: dark) {
+  :global(:root:not([data-theme='light'])) .panel {
+    --plate: #22303a;
+    --card: #181818;
+  }
+}
+
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 0 4px 0 6px;
+  color: var(--text-secondary);
+}
+
+.name {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: auto;
+  color: var(--foreground);
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.name > :last-child {
+  color: var(--text-secondary);
+}
+
+.tone {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.tone[data-tone='success'] {
+  color: var(--success);
+}
+
+.tone[data-tone='info'] {
+  color: var(--tone-sky);
+}
+
+.tone[data-tone='violet'] {
+  color: var(--tone-violet);
+}
+
+.tone[data-tone='warning'] {
+  color: var(--warning);
+}
+
+.tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+}
+
+/* One line, as in the app. It fades, so no letter is cut. */
+.source {
+  overflow: hidden;
+  margin: 8px 4px 0 6px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 56px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 56px), transparent);
+}
+
+.languages {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin: 6px 4px 0 6px;
+  font-weight: 500;
+}
+
+.answer {
+  margin-top: 10px;
+  border-radius: 12px;
+  background: var(--card);
+}
+
+.text {
+  padding: 11px 12px 0;
+  font-size: 15px;
+  line-height: 1.45;
+  overflow-wrap: break-word;
+}
+
+.by {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  padding: 10px 12px 11px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.model {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.also {
+  color: var(--foreground);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.was {
+  color: var(--danger);
+  text-decoration: line-through;
+}
+
+.now {
+  border-radius: 3px;
+  background: color-mix(in oklab, var(--success) 13%, transparent);
+  color: var(--success);
+  text-decoration: none;
+}
+
+.reasons {
+  margin: 10px 0 0;
+  padding: 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.4;
+  list-style: none;
+  text-wrap: pretty;
+}
+
+.reasons li {
+  border-top: 1px solid var(--border);
+  padding: 8px 12px;
+}
+
+.reasons + .by {
+  border-top: 1px solid var(--border);
+}
+
+.kind {
+  margin-right: 4px;
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.compare {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: auto;
+  border-radius: 8px;
+  padding: 5px 10px;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.compare[data-on] {
+  background: color-mix(in oklab, var(--foreground) 9%, transparent);
+  color: var(--foreground);
+}
+
+.button {
+  display: inline-flex;
+  min-height: 30px;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: 8px;
+  padding: 0 12px;
+  background: var(--card);
+  color: var(--foreground);
+  font: inherit;
+  font-weight: 500;
+}
+
+.main {
+  background: var(--foreground);
+  color: var(--background);
+}
+
+/* ---------- the pill ---------- */
+
+/* With little room the pill gets tighter, and then it has only its icons, which is a choice in the app too. */
+.pillRoom {
+  container: pill / inline-size;
+  width: 100%;
+}
+
+.pill {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in oklab, var(--foreground) 12%, transparent);
+  border-radius: 12px;
+  padding: 3px;
+  background: color-mix(in oklab, var(--background) 52%, #cfe2ee);
+  box-shadow: 0 10px 24px -8px rgb(0 0 0 / 28%);
+  color: var(--foreground);
+  font-family: var(--font-body);
+}
+
+:global(:root[data-theme='dark']) .pill {
+  background: #22303a;
+}
+
+@media (prefers-color-scheme: dark) {
+  :global(:root:not([data-theme='light'])) .pill {
+    background: #22303a;
+  }
+}
+
+.item {
+  display: inline-flex;
+  min-height: 28px;
+  align-items: center;
+  gap: 7px;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: 9px;
+  padding: 0 9px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.item > svg:not([data-tone]) {
+  color: var(--text-secondary);
+}
+
+@container pill (max-width: 335.98px) {
+  .item {
+    gap: 5px;
+    padding: 0 6px;
+    font-size: 13px;
+  }
+}
+
+@container pill (max-width: 291.98px) {
+  .item {
+    padding: 0 9px;
+  }
+
+  .label {
+    position: absolute;
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+  }
+}

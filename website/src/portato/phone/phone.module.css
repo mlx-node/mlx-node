@@ -393,7 +393,7 @@ ol.list {
   color: var(--background);
 }
 
-/* ---------- the hero's approval (Approve.module.css sets when the finished run comes in) ---------- */
+/* ---------- the Work picture's approval (Approve.module.css sets when the finished run comes in) ---------- */
 
 .steps {
   display: flex;

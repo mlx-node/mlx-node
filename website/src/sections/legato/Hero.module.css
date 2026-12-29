@@ -1,0 +1,120 @@
+.hero h1 {
+  max-width: none;
+}
+
+/* Two lines that end together, so the slur joins the two words at their right. */
+.title {
+  position: relative;
+  display: inline-grid;
+  justify-items: end;
+  padding-inline: 0.55em;
+  font-size: clamp(1.75rem, 8.4cqi, 3.5rem);
+  white-space: nowrap;
+}
+
+.phrase {
+  display: contents;
+}
+
+.first {
+  grid-area: 1 / 1;
+}
+
+.title > .line {
+  grid-area: 1 / 1;
+  padding-right: 2.74em;
+}
+
+.phrase > .line {
+  grid-area: 2 / 1;
+}
+
+.under,
+.side {
+  position: absolute;
+  overflow: visible;
+  fill: var(--tone-sky);
+}
+
+.under {
+  display: none;
+}
+
+.side {
+  top: 0.56em;
+  right: 0;
+  width: 0.42em;
+  height: calc(1em * var(--leading-display));
+  animation: down 900ms 350ms cubic-bezier(0.65, 0, 0.35, 1) backwards;
+}
+
+@keyframes down {
+  from {
+    clip-path: inset(0 -4px 100% -4px);
+  }
+
+  to {
+    clip-path: inset(0 -4px 0 -4px);
+  }
+}
+
+@keyframes along {
+  from {
+    clip-path: inset(-4px 100% -40px 0);
+  }
+
+  to {
+    clip-path: inset(-4px 0 -40px 0);
+  }
+}
+
+@container hero (min-width: 1080px) {
+  .title {
+    display: inline-block;
+    padding: 0 0 0.42em;
+    font-size: clamp(3.25rem, 4.6cqi, 4.25rem);
+  }
+
+  .title > .line {
+    padding: 0;
+  }
+
+  .phrase {
+    position: relative;
+    display: inline-block;
+  }
+
+  .side {
+    display: none;
+  }
+
+  .under {
+    top: calc(100% + 0.02em);
+    left: 1.15em;
+    display: block;
+    width: calc(100% - 2.5em);
+    height: 0.4em;
+    animation: along 900ms 350ms cubic-bezier(0.65, 0, 0.35, 1) backwards;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .under,
+  .side {
+    animation: none;
+  }
+}
+
+.demo {
+  margin: var(--space-10) auto 0;
+  max-width: 1120px;
+}
+
+.caption {
+  margin-top: var(--space-4);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  text-align: center;
+  text-wrap: balance;
+}

@@ -1,0 +1,16 @@
+/* Two devices side by side are wider than the page's column: from 1168 px the picture reaches past it, to 1280 px. */
+.shot {
+  margin-inline: calc(-1 * clamp(0px, (100vw - 1168px) / 2, 80px));
+}
+
+/* A model or machine name stays on one line in the caption (the line breaker would split Qwen3.8-27B at its hyphen). */
+.name {
+  white-space: nowrap;
+}
+
+/* Only where the picture has both devices (ModesFigure.module.css). */
+@container mock (max-width: 939.98px) {
+  .both {
+    display: none;
+  }
+}

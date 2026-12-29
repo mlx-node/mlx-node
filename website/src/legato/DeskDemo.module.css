@@ -1,0 +1,212 @@
+.root {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-5);
+}
+
+.choices {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.choice {
+  display: inline-flex;
+  min-height: 36px;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  padding: 0 14px;
+  background: var(--surface);
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.choice[aria-pressed='true'] {
+  border-color: var(--foreground);
+  background: var(--foreground);
+  color: var(--background);
+}
+
+.choice[aria-pressed='true'] svg {
+  color: inherit;
+}
+
+.slot {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: flex-start;
+  justify-content: inherit;
+  grid-area: 1 / 1;
+}
+
+.slot > * {
+  margin-inline: auto 0;
+}
+
+@container desk (max-width: 879.98px) {
+  .slot > * {
+    margin-inline: auto;
+  }
+}
+
+.ghost {
+  visibility: hidden;
+}
+
+/* It comes from the text it belongs to. */
+.slot[data-live] {
+  animation: open 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes open {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+}
+
+.pill {
+  animation: open 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.item {
+  cursor: pointer;
+}
+
+.item[data-pressed] {
+  background: color-mix(in oklab, var(--foreground) 12%, transparent);
+}
+
+.press {
+  cursor: pointer;
+  transition:
+    transform var(--duration-fast) var(--ease-standard),
+    opacity var(--duration-fast) var(--ease-standard);
+}
+
+.press:active {
+  transform: scale(0.97);
+}
+
+.press:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+
+.close {
+  position: relative;
+  display: grid;
+  width: 24px;
+  height: 24px;
+  margin: 0 -4px 0 -5px;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.close::after {
+  position: absolute;
+  inset: -10px;
+  content: '';
+}
+
+.back {
+  min-height: 34px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 0 12px;
+  background: var(--surface);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.language {
+  max-width: 100%;
+  margin-left: -4px;
+  border: 0;
+  border-radius: 6px;
+  padding: 2px 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.working {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+}
+
+.words {
+  display: block;
+}
+
+/* The answer that just came into the message. */
+.new {
+  background: color-mix(in oklab, var(--success) 16%, transparent);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  animation: settle 1600ms 500ms var(--ease-standard) forwards;
+}
+
+@keyframes settle {
+  to {
+    background: transparent;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .choice:hover:not([aria-pressed='true']) {
+    background: var(--surface-muted);
+  }
+
+  .item:hover,
+  .close:hover,
+  .language:hover {
+    background: color-mix(in oklab, var(--foreground) 8%, transparent);
+  }
+}
+
+@media (pointer: coarse) {
+  .choice {
+    min-height: 44px;
+  }
+
+  .item {
+    min-height: 36px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .slot[data-live],
+  .pill,
+  .new {
+    animation: none;
+  }
+
+  .press {
+    transition: none;
+  }
+
+  .press:active {
+    transform: none;
+  }
+}

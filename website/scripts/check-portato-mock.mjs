@@ -826,7 +826,7 @@ const GLUE = [
   },
   {
     app: 'packages/dashboard/ui/src/pages/chat/thread-bar.tsx',
-    glue: 'website/src/sections/HeroModes.tsx',
+    glue: 'website/src/sections/portato/ModesSwitch.tsx',
     needles: ["label: value === 'work' ? CHAT.modeWork : CHAT.modeChat,", 'label={CHAT.mode}'],
   },
 ];

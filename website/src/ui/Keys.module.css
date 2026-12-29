@@ -1,0 +1,24 @@
+.keys {
+  display: inline-flex;
+  gap: 4px;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.key {
+  display: inline-grid;
+  min-width: 26px;
+  height: 26px;
+  box-sizing: border-box;
+  place-items: center;
+  border: 1px solid var(--border-strong);
+  border-bottom-width: 2px;
+  border-radius: 7px;
+  padding: 0 6px;
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+}

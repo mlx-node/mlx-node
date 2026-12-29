@@ -1,5 +1,5 @@
-import { HeroMesh } from '@/components/arc/blocks/hero-section/hero-mesh';
 import type { HeroMeshPoint } from '@/components/arc/blocks/hero-section/hero-mesh';
+import { HeroMesh } from '@/components/arc/blocks/hero-section/hero-mesh';
 
 import styles from './HeroBackdrop.module.css';
 

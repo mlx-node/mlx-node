@@ -74,10 +74,10 @@
   .link, .external, .newsletterRow { transition: none; }
 }
 
-/* mlx-node local change (PROVENANCE.md): on a wide footer the five link columns sit in one row beside the brand. */
+/* mlx-node local change (PROVENANCE.md): on a wide footer the six link columns sit in one row beside the brand. */
 @container site-footer (min-width: 960px) {
-  .top { grid-template-columns: minmax(0, 1fr) minmax(0, 2.6fr); }
-  .columns { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .top { grid-template-columns: minmax(0, 1fr) auto; }
+  .columns { grid-template-columns: repeat(6, auto); white-space: nowrap; }
 }
 
 /* mlx-node local change (G1, PROVENANCE.md): top-level titles share the first row; a group's title spans its columns,

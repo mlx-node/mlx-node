@@ -23,7 +23,7 @@ function answerOf(entries: readonly TranscriptEntry[]): string {
 /** The folder's last part, as the phone names it. */
 const folderName = (path: string): string => path.slice(path.lastIndexOf('/') + 1);
 
-/** The conversation of the hero's Chat window on the phone: the same recorded answer, at its end. */
+/** The conversation of the Chat window on the phone: the same recorded answer, at its end. */
 export function ChatPhone() {
   const { pdf } = conversations;
   return (
@@ -62,7 +62,7 @@ function Steps({ entries }: { entries: readonly TranscriptEntry[] }) {
 }
 
 /**
- * The conversation of the hero's Work window on the phone, at its end: the merge command that waits for an answer, or
+ * The conversation of the Work window on the phone, at its end: the merge command that waits for an answer, or
  * the finished run.
  */
 export function WorkPhone({ state }: { state: 'waiting' | 'done' }) {

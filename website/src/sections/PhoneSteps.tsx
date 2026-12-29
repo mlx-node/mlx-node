@@ -1,43 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
 
-import { PHONE_ATTRIBUTE, PHONE_STEPS, SCREEN_ATTRIBUTE, SCREEN_OFF, type PhoneStep } from '../portato/phone/steps';
+import { PHONE_ATTRIBUTE, SCREEN_ATTRIBUTE, SCREEN_OFF, type StepCopy } from '../portato/phone/steps';
 import { IslandIds } from '../ui/IslandIds';
 import styles from './PhoneSteps.module.css';
-
-const STEPS: Record<PhoneStep, { tab: string; title: string; text: string }> = {
-  pair: {
-    tab: 'Pair',
-    title: 'Pair once',
-    text: 'The phone finds your computer on the network. You approve it there and type the PIN that the computer shows.',
-  },
-  ask: {
-    tab: 'Ask',
-    title: 'Ask your own models',
-    text: 'Pick a model that is on your computer, attach a photo or a file, and read the answer as it comes in.',
-  },
-  approve: {
-    tab: 'Approve',
-    title: 'Answer the agent',
-    text: 'Work stops when it needs you. Read the command or the edit on the phone, then allow it or deny it.',
-  },
-  watch: {
-    tab: 'Watch',
-    title: 'Watch the engine',
-    text: 'See how fast it answers and how much memory it uses. Start or stop it from the sofa.',
-  },
-};
 
 /** Lets the app's scope move inside the stage (portato.css stops every animation elsewhere). */
 const MOVING = 'data-portato-play';
 
 /**
- * The steps of the phone section. A step shows its screen in the phone beside it. Until the reader picks one, the bar
+ * The steps beside a phone (sections/Phone.tsx and sections/legato/IPhone.tsx). A step shows its screen in the phone. Until the reader picks one, the bar
  * of the shown step fills and its end goes to the next step; the fill is the timer, so it waits while the pointer or
  * the focus is in the section, off screen and in a hidden tab. With reduced motion nothing plays by itself. On a
  * narrow page the steps are four tabs over one text.
  */
-export default function PhoneSteps() {
-  const [step, setStep] = useState<PhoneStep>('pair');
+export default function PhoneSteps({ steps }: { steps: StepCopy[] }) {
+  const [at, setAt] = useState(0);
+  const step = steps[at]?.id;
   const [auto, setAuto] = useState(false);
   const [held, setHeld] = useState(true);
   const list = useRef<HTMLOListElement | null>(null);
@@ -100,7 +78,7 @@ export default function PhoneSteps() {
   }, []);
 
   const next = (): void => {
-    setStep(PHONE_STEPS[(PHONE_STEPS.indexOf(step) + 1) % PHONE_STEPS.length] ?? 'pair');
+    setAt((at + 1) % steps.length);
   };
 
   return (
@@ -112,17 +90,16 @@ export default function PhoneSteps() {
         data-auto={auto ? '' : undefined}
         data-held={held ? '' : undefined}
       >
-        {PHONE_STEPS.map((name) => {
-          const { tab, title, text } = STEPS[name];
+        {steps.map(({ id, tab, title, text }, index) => {
           return (
-            <li key={name} className={styles.step} data-on={name === step ? '' : undefined}>
+            <li key={id} className={styles.step} data-on={index === at ? '' : undefined}>
               <button
                 type="button"
                 className={styles.button}
-                aria-pressed={name === step}
+                aria-pressed={index === at}
                 onClick={() => {
                   setAuto(false);
-                  setStep(name);
+                  setAt(index);
                 }}
               >
                 <span className={styles.title}>{title}</span>

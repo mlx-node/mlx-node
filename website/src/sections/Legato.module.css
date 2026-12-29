@@ -1,0 +1,96 @@
+.action {
+  display: flex;
+}
+
+.figure {
+  margin: 0 0 var(--space-10);
+}
+
+.stage {
+  --tint-1: #d3e6f4;
+  --tint-2: #e4ddf6;
+  --tint-3: #d8eee2;
+  --tint-4: #dbe7f3;
+  container: legato / inline-size;
+  border-radius: var(--radius-surface);
+  background:
+    radial-gradient(70% 70% at 6% 4%, var(--tint-1), transparent),
+    radial-gradient(70% 70% at 96% 6%, var(--tint-2), transparent),
+    radial-gradient(80% 70% at 92% 96%, var(--tint-3), transparent),
+    radial-gradient(80% 70% at 10% 98%, var(--tint-4), transparent), var(--surface-muted);
+}
+
+:global(:root[data-theme='dark']) .stage {
+  --tint-1: #172733;
+  --tint-2: #241f38;
+  --tint-3: #172b21;
+  --tint-4: #1b2430;
+}
+
+@media (prefers-color-scheme: dark) {
+  :global(:root:not([data-theme='light'])) .stage {
+    --tint-1: #172733;
+    --tint-2: #241f38;
+    --tint-3: #172b21;
+    --tint-4: #1b2430;
+  }
+}
+
+/* A narrow page has room for one device. */
+.desk {
+  display: none;
+}
+
+.phone {
+  width: 100%;
+  max-width: 344px;
+  box-sizing: border-box;
+  margin: 0 auto;
+  padding: var(--space-6) var(--space-4);
+}
+
+.phone > * {
+  filter: drop-shadow(0 24px 32px rgb(0 0 0 / 22%));
+}
+
+@container legato (min-width: 640px) {
+  .scene {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-8);
+    padding: var(--space-8);
+  }
+
+  .desk {
+    display: block;
+    min-width: 0;
+    max-width: 620px;
+    flex: 1;
+  }
+
+  .panel {
+    position: relative;
+    display: grid;
+    justify-items: end;
+    margin: -64px -12px 0 24px;
+  }
+
+  .phone {
+    width: 232px;
+    flex: none;
+    margin: 0;
+    padding: 0;
+  }
+}
+
+@container legato (min-width: 900px) {
+  .scene {
+    gap: var(--space-12);
+    padding: var(--space-10);
+  }
+
+  .phone {
+    width: 288px;
+  }
+}
