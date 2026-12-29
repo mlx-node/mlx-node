@@ -2,11 +2,9 @@ import { ModelLogo } from '@dashboard/components/arc-x/model-badge/model-logos';
 import type { CSSProperties, ReactNode } from 'react';
 
 import { Brace } from './Brace';
-import { HOURS, PARTS, type Note, type Places, type Slur } from './parts';
-import { HEAD_ATTRIBUTE, SCORE_ATTRIBUTE } from './play';
+import { HOURS, MODELS, PARTS, type Note, type Places, type Slur } from './parts';
+import { HEAD_ATTRIBUTE, MODELS_ATTRIBUTE, NOW_ATTRIBUTE, SCORE_ATTRIBUTE } from './play';
 import styles from './Score.module.css';
-
-const MODEL = 'Qwen4-35B-A3B';
 
 /** The places as custom properties, and the layouts that have one: the stylesheet picks the pair of its layout. */
 function place({ wide, middle, narrow }: Places): { style: CSSProperties; 'data-in': string } {
@@ -35,6 +33,34 @@ function NoteView({ note }: { note: Note }) {
   );
 }
 
+/** The loadable models on one place; the first one is there at rest. Its letters come one after another. */
+function ModelsView() {
+  return (
+    <div className={styles.models} {...{ [MODELS_ATTRIBUTE]: '' }}>
+      {MODELS.map((model, index) => (
+        <div
+          key={model}
+          className={styles.one}
+          aria-hidden={index === 0 ? undefined : true}
+          {...(index === 0 ? { [NOW_ATTRIBUTE]: '' } : {})}
+        >
+          <ModelLogo model={model} className={styles.logo} />
+          <p className={styles.modelName}>
+            <span className="sr-only">{model}</span>
+            <span aria-hidden="true">
+              {[...model].map((letter, place) => (
+                <span key={place} className={styles.letter} style={{ '--place': place } as CSSProperties}>
+                  {letter}
+                </span>
+              ))}
+            </span>
+          </p>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /** The slur of the Legato mark, as long as the way between the notes it joins. */
 function SlurView({ slur }: { slur: Slur }) {
   return (
@@ -56,8 +82,7 @@ export function Score({ control }: { control: ReactNode }) {
     <figure className={styles.figure} {...{ [SCORE_ATTRIBUTE]: '' }}>
       <div className={styles.sheet}>
         <div className={styles.model}>
-          <ModelLogo model={MODEL} className={styles.logo} />
-          <p className={styles.modelName}>{MODEL}</p>
+          <ModelsView />
           <p className={styles.modelState}>Loaded on your Mac</p>
         </div>
         <span className={styles.brace}>
@@ -98,7 +123,7 @@ export function Score({ control }: { control: ReactNode }) {
       </div>
       <div className={styles.foot}>
         <figcaption className={styles.caption}>
-          A day with one model, from 8:00 to 18:00. The requests are examples.
+          A day on one computer, from 8:00 to 18:00. Every app uses the model that is loaded. The requests are examples.
         </figcaption>
         {control}
       </div>

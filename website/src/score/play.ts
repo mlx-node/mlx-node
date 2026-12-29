@@ -6,3 +6,8 @@ export const PLAYING_ATTRIBUTE = 'data-playing';
 export const READY_ATTRIBUTE = 'data-ready';
 /** On the line that goes over the staves. Its animation is the clock: it ends when the day ends. */
 export const HEAD_ATTRIBUTE = 'data-score-head';
+/** On the place of the models. While the day plays, each turn of its animation loads the next one. */
+export const MODELS_ATTRIBUTE = 'data-score-models';
+/** On the model that is loaded, and on the one that just left. */
+export const NOW_ATTRIBUTE = 'data-now';
+export const WAS_ATTRIBUTE = 'data-was';

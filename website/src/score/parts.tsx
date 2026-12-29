@@ -46,6 +46,9 @@ export interface Part {
   slurs?: Slur[];
 }
 
+/** The models that take turns in the score, each with the mark of its maker. */
+export const MODELS = ['Qwen4-35B-A3B', 'Muse-Glimmer-30B', 'Hy4-flash'];
+
 const ICON = 32;
 const portato = <img src="/portato-icon.png" width={ICON} height={ICON} alt="" />;
 const legato = <LegatoIcon size={ICON} />;
