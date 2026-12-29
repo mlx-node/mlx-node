@@ -5,7 +5,6 @@
 #   release.sh notes                   what is new in it
 #   release.sh package <app> <folder>  signs a Legato.app that was built without a signature, and writes
 #                                      Legato-<version>.dmg and appcast.xml into the folder
-#   release.sh unpublished             fails when the version, or a newer one, is out
 #   release.sh publish <folder>        puts what `package` wrote on GitHub, and offers it to installed apps. It can run
 #                                      again after a failure
 #   release.sh new-key                 makes the update key: into the login keychain, and to GitHub. Once, by the owner
@@ -17,6 +16,8 @@
 #   NOTARY_KEY, NOTARY_KEY_ID, NOTARY_ISSUER
 #                   the file, the id and the issuer of an App Store Connect key. Without them Apple gets nothing, and
 #                   other Macs refuse the app
+#
+# `publish` needs COMMIT, the commit that the app was built from.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -146,16 +147,6 @@ newest() {
     --jq '.[].ref | ltrimstr("refs/tags/legato-v")' | sort -V | tail -1
 }
 
-unpublished() {
-  local version newest
-  version=$(version)
-  newest=$(newest)
-  if [ "$newest" = "$version" ] || [ "$(printf '%s\n' "$newest" "$version" | sort -V | tail -1)" != "$version" ]; then
-    fail "Version $newest is out. CHANGELOG.md needs a newer one than that, and has $version." \
-      "Did a run stop after it published $version? Then use 'Re-run failed jobs' in that run."
-  fi
-}
-
 # `gh release upload --clobber` deletes the old file before it sends the new one, and after a failure there installed
 # apps find no feed.
 replace() { # <file> <its name in the release>
@@ -171,14 +162,16 @@ replace() { # <file> <its name in the release>
 
 publish() { # <folder>
   local version tag image newest state
+  : "${COMMIT:?}"
   version=$(version)
   tag=legato-v$version
   image=$1/Legato-$version.dmg
-  if [ ! -s "$image" ] || [ ! -s "$1/appcast.xml" ]; then fail "$1 has no disk image or no feed"; fi
+  [ -s "$image" ] || fail "there is no ${image##*/}"
+  [ -s "$1/appcast.xml" ] || fail "there is no appcast.xml, because the app was packaged without the update key"
   WORK=$(mktemp -d)
   trap 'rm -rf "$WORK"' EXIT
 
-  # An old run that somebody starts again must not take the newest version away.
+  # An older build must not take the newest version away.
   newest=$(newest)
   if [ "$(printf '%s\n' "$newest" "$version" | sort -V | tail -1)" != "$version" ]; then
     fail "Version $newest is out, and it is newer than $version"
@@ -190,16 +183,16 @@ publish() { # <folder>
   if [ "$state" != false ]; then
     notes > "$WORK/notes.md"
     # A prerelease can never become the "latest" release, which installed Portato apps read for their own updates.
-    gh release create "$tag" "$image" --prerelease --target "$GITHUB_SHA" --repo "$REPOSITORY" \
+    gh release create "$tag" "$image" --prerelease --target "$COMMIT" --repo "$REPOSITORY" \
       --title "Legato for Mac $version" --notes-file "$WORK/notes.md"
   fi
   # The feed has the signature of these bytes.
   curl -fsSL --retry 5 --retry-all-errors -o "$WORK/public.dmg" \
     "https://github.com/$REPOSITORY/releases/download/$tag/${image##*/}"
-  cmp "$WORK/public.dmg" "$image" || fail "the release $tag has another disk image"
+  cmp "$WORK/public.dmg" "$image" || fail "Version $version is out already, with another disk image. CHANGELOG.md needs a newer version"
 
   if ! gh release view "$CHANNEL" --repo "$REPOSITORY" > /dev/null 2>&1; then
-    gh release create "$CHANNEL" --prerelease --target "$GITHUB_SHA" --repo "$REPOSITORY" \
+    gh release create "$CHANNEL" --prerelease --target "$COMMIT" --repo "$REPOSITORY" \
       --title "Legato for Mac, newest version" \
       --notes "Legato.dmg is always the newest version of Legato for Mac. Installed apps find their updates in appcast.xml."
   fi
@@ -222,9 +215,9 @@ new_key() {
 }
 
 case "${1:-}" in
-  version | notes | unpublished) "$1" ;;
+  version | notes) "$1" ;;
   package) [ $# = 3 ] || fail "package needs an app and a folder"; package "$2" "$3" ;;
   publish) [ $# = 2 ] || fail "publish needs a folder"; publish "$2" ;;
   new-key) new_key ;;
-  *) fail "it knows version, notes, package, unpublished, publish and new-key" ;;
+  *) fail "it knows version, notes, package, publish and new-key" ;;
 esac

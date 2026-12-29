@@ -4,10 +4,15 @@ name: Legato for Mac release
 # person, and `apps/legato/LegatoMacRelease/release.sh` does the work. The version and its notes are the first section
 # of the CHANGELOG.md beside it.
 #
+# Two runs make a release. The first one has no `run`:
+#
 #   build    tests and builds the app, without a secret
-#   package  signs and notarizes it: Legato-<version>.dmg and appcast.xml, the update feed
-#   publish  only with `publish` on: the release `legato-v<version>`, then the release `legato-mac`. That one has the
-#            feed that installed apps read, and Legato.dmg, the newest version under an address that never changes
+#   package  signs and notarizes it: Legato-<version>.dmg and appcast.xml, the update feed. A person tries that file
+#
+# The second one has the number of the first one as `run`, so it publishes exactly the file that the person tried:
+#
+#   publish  the release `legato-v<version>`, then the release `legato-mac`. That one has the feed that installed apps
+#            read, and Legato.dmg, the newest version under an address that never changes
 #
 # Installed Portato apps and the download page of portato.si read the "latest" release of this repository. So each
 # release of Legato is a prerelease, which GitHub never makes the latest one. Its tags do not begin with `v`, because
@@ -22,10 +27,10 @@ name: Legato for Mac release
 on:
   workflow_dispatch:
     inputs:
-      publish:
-        description: 'Publish the version. Off: sign and notarize it, and keep the files in this run for a test'
-        type: boolean
-        default: false
+      run:
+        description: 'Empty: build, sign and notarize. The number of a run that did so (from its address): publish it'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -37,6 +42,7 @@ concurrency:
 jobs:
   build:
     name: Test and build
+    if: inputs.run == ''
     runs-on: xcode-27
     timeout-minutes: 30
     env:
@@ -46,12 +52,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - name: Check that the version is new
-        if: inputs.publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: apps/legato/LegatoMacRelease/release.sh unpublished
 
       - name: Test
         run: |
@@ -96,17 +96,12 @@ jobs:
           name: legato-mac-unsigned
           path: ${{ runner.temp }}
 
-      - name: Check the update key
+      - name: Look for the update key
         env:
           UPDATE_KEY: ${{ secrets.LEGATO_UPDATE_KEY }}
-          PUBLISH: ${{ inputs.publish }}
         run: |
-          [ -z "$UPDATE_KEY" ] || exit 0
-          if [ "$PUBLISH" = true ]; then
-            echo "::error::LEGATO_UPDATE_KEY is not set, so this version could never update itself. Run release.sh new-key."
-            exit 1
-          fi
-          echo "::warning::LEGATO_UPDATE_KEY is not set. This build has no updates and no appcast.xml."
+          [ -n "$UPDATE_KEY" ] \
+            || echo "::warning::LEGATO_UPDATE_KEY is not set, so this build has no updates and cannot be published. Run release.sh new-key."
 
       # As in desktop-release.yml: a keychain of its own, and the partition list, without which codesign waits for a
       # person.
@@ -151,6 +146,7 @@ jobs:
 
           tar -xzf "$RUNNER_TEMP/Legato.app.tar.gz" -C "$RUNNER_TEMP"
           apps/legato/LegatoMacRelease/release.sh package "$RUNNER_TEMP/Legato.app" "$RUNNER_TEMP/release"
+          echo "Try Legato-*.dmg from the files of this run, then publish it with \`run\` = $GITHUB_RUN_ID." >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -165,15 +161,34 @@ jobs:
 
   publish:
     name: Publish
-    needs: package
-    if: inputs.publish
+    if: inputs.run != '' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
+      # The files of the other run.
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: ${{ inputs.run }}
     steps:
+      - name: Look at the run
+        id: run
+        run: |
+          set -euo pipefail
+          case "$RUN" in *[!0-9]*) echo "::error::'$RUN' is not the number of a run"; exit 1 ;; esac
+          FACTS=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" \
+            --jq '"\(.path) \(.head_branch) \(.event) \(.conclusion)"')
+          if [ "$FACTS" != ".github/workflows/legato-mac-release.yml main workflow_dispatch success" ]; then
+            echo "::error::Run $RUN did not sign and notarize Legato on main: $FACTS"
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" --jq '"commit=\(.head_sha)"' >> "$GITHUB_OUTPUT"
+
+      # The version and its notes are those of the build.
       - uses: actions/checkout@v7
         with:
+          ref: ${{ steps.run.outputs.commit }}
           sparse-checkout: apps/legato/LegatoMacRelease
           persist-credentials: false
 
@@ -181,10 +196,12 @@ jobs:
         with:
           name: legato-mac
           path: ${{ runner.temp }}/release
+          run-id: ${{ inputs.run }}
+          github-token: ${{ github.token }}
 
       - name: Publish
         env:
-          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.run.outputs.commit }}
         run: |
           set -euo pipefail
           apps/legato/LegatoMacRelease/release.sh publish "$RUNNER_TEMP/release" | tee "$RUNNER_TEMP/publish.log"

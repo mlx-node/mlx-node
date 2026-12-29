@@ -274,7 +274,8 @@ screen in real apps.
 ## Updates
 
 [Sparkle](https://sparkle-project.org) looks once a day, downloads a new version without a window, and installs it when
-the person quits Legato. The settings and the menu then say "Restart". The person can switch this off and look by hand.
+the person quits Legato. Until then the settings and the menu have "Install now", and Sparkle reminds after a week. The
+person can switch this off and look by hand.
 
 ```
 appcast.xml ──► newer? ──► Legato-<version>.dmg ──► signed with the update key? ──► install when Legato quits
@@ -293,16 +294,20 @@ appcast.xml ──► newer? ──► Legato-<version>.dmg ──► signed wit
 ## Release
 
 ```
-CHANGELOG.md ─► merge ─► run the workflow ─► test, build ─► sign ─► notarize ─► disk image, feed ─► publish
- (new section)            on `main`                                                        (only with "publish" on)
+first run    CHANGELOG.md ─► merge ─► test, build ─► sign ─► notarize ─► disk image and feed, in the files of the run
+second run   a person tried that disk image ─► publish the same file ─► offer it to installed apps
 ```
 
 1. Write a new first section in `apps/legato/LegatoMacRelease/CHANGELOG.md`: the version and what is new. Merge it.
-2. Run `legato-mac-release.yml` on `main` with `publish` off. Install the disk image of the run on a Mac and try it.
-3. Run it again with `publish` on.
+2. Run `legato-mac-release.yml` on `main`. Install the disk image `legato-mac` of the run on a Mac and try it.
+3. Run it again with the number of the first run. That publishes the file that you tried, and builds nothing.
 
 ```bash
-gh workflow run legato-mac-release.yml --ref main -f publish=false
+gh workflow run legato-mac-release.yml --ref main
+```
+
+```bash
+gh workflow run legato-mac-release.yml --ref main -f run=<number of the first run>
 ```
 
 | Result                                                  | For                                       |
@@ -313,7 +318,7 @@ gh workflow run legato-mac-release.yml --ref main -f publish=false
 
 - **Each release of Legato stays a "prerelease" on GitHub.** Installed Portato apps and the download page of portato.si
   read the latest release of the repository, and a prerelease can never become that one.
-- A run stopped while it published? Use "Re-run failed jobs" in that run. A new run refuses a version that is out.
+- A run stopped while it published? Start it again with the same number: it goes on where it stopped.
 - **Never use a `v*` tag.** It starts the release of Portato.
 - The secrets are those of Portato in the `desktop-release` environment, and `LEGATO_UPDATE_KEY`. Its owner makes it once
   with `release.sh new-key`, which also keeps a copy in the login keychain ("Legato update key").

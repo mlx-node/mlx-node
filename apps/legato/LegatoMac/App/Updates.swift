@@ -9,7 +9,6 @@ final class Updates: NSObject {
   var isAutomatic: Bool { didSet { sparkle?.updater.automaticallyChecksForUpdates = isAutomatic } }
 
   @ObservationIgnored private var sparkle: SPUStandardUpdaterController?
-  @ObservationIgnored private var restart: (() -> Void)?
 
   init(_ state: UpdateState = .none, isAutomatic: Bool = true) {
     self.state = state
@@ -29,10 +28,8 @@ final class Updates: NSObject {
     return updates
   }
 
-  /// What the button and the menu item do: install the version that is ready, else look for one, or show the one found.
-  func go() {
-    if let restart { restart() } else { sparkle?.updater.checkForUpdates() }
-  }
+  /// What the button and the menu item do. Sparkle looks for a version, or shows the one that it has.
+  func go() { sparkle?.updater.checkForUpdates() }
 
   func menuItem() -> NSMenuItem {
     let item = NSMenuItem.with(state.menuTitle) { self.go() }
@@ -48,24 +45,36 @@ extension Updates: SPUUpdaterDelegate {
     _ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem,
     immediateInstallationBlock immediateInstallHandler: @escaping () -> Void
   ) -> Bool {
-    (state, restart) = (.ready(item.displayVersionString), immediateInstallHandler)
-    return true
+    state = .ready(item.displayVersionString)
+    // True would end the daily look and the reminder of Sparkle until Legato quits, which can take weeks.
+    return false
   }
 
-  /// Sparkle is done with the version that it found, also because its installer stopped. The next click looks again.
+  func updater(
+    _ updater: SPUUpdater, userDidMake choice: SPUUserUpdateChoice, forUpdate updateItem: SUAppcastItem,
+    state: SPUUserUpdateState
+  ) {
+    let staysReady = choice == .dismiss && state.stage == .installing
+    self.state = staysReady ? .ready(updateItem.displayVersionString) : .none
+  }
+
+  func updaterDidNotFindUpdate(_ updater: SPUUpdater, error: any Error) { state = .none }
+
   func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: (any Error)?) {
-    (state, restart) = (.none, nil)
+    if case .found = state { state = .none }
   }
 }
 
-/// For a version that Sparkle cannot install by itself, such as when macOS wants a password for the folder. Its window comes
-/// without the front, so the menu and the settings lead to it.
+/// For a version that waits, or that Sparkle cannot install by itself, such as when macOS wants a password for the
+/// folder. Its window comes without the front, so the menu and the settings lead to it.
 extension Updates: SPUStandardUserDriverDelegate {
   var supportsGentleScheduledUpdateReminders: Bool { true }
 
   func standardUserDriverWillHandleShowingUpdate(
     _ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState
   ) {
-    if !state.userInitiated { self.state = .found(update.displayVersionString) }
+    guard !state.userInitiated else { return }
+    let version = update.displayVersionString
+    self.state = state.stage == .installing ? .ready(version) : .found(version)
   }
 }

@@ -10,7 +10,7 @@ enum UpdateState: Equatable {
     switch self {
     case .none: "Check for Updates…"
     case .found(let version): "Update to Legato \(version)…"
-    case .ready(let version): "Restart to Update to \(version)"
+    case .ready(let version): "Install Legato \(version)…"
     }
   }
 
@@ -34,7 +34,7 @@ enum UpdateState: Equatable {
     switch self {
     case .none: "Check now"
     case .found: "Show it"
-    case .ready: "Restart now"
+    case .ready: "Install now"
     }
   }
 }
