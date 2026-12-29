@@ -19,8 +19,8 @@ const IMPORT_NODES = new Set([
   'ImportExpression',
 ]);
 
-/** `./` and `../` specifiers of static imports, re-exports and string-literal `import()` calls. */
-function relativeSpecifiers(program: unknown): string[] {
+/** Specifiers of static imports, re-exports and string-literal `import()` calls. A `require()` is none of these. */
+export function importSpecifiers(program: unknown): string[] {
   const found: string[] = [];
   const stack: unknown[] = [program];
   for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
@@ -33,7 +33,7 @@ function relativeSpecifiers(program: unknown): string[] {
     if (typeof record.type === 'string' && IMPORT_NODES.has(record.type)) {
       const source = record.source as { type?: unknown; value?: unknown } | null | undefined;
       const value = source?.type === 'Literal' ? source.value : undefined;
-      if (typeof value === 'string' && (value.startsWith('./') || value.startsWith('../'))) found.push(value);
+      if (typeof value === 'string') found.push(value);
     }
     for (const value of Object.values(record)) {
       if (value !== null && typeof value === 'object') stack.push(value);
@@ -68,7 +68,8 @@ export function brokenAppImports(appDir: string): string[] {
       problems.push(`${appRelative(file)} does not parse: ${reason}`);
       continue;
     }
-    for (const specifier of relativeSpecifiers(program)) {
+    for (const specifier of importSpecifiers(program)) {
+      if (!specifier.startsWith('./') && !specifier.startsWith('../')) continue;
       const target = resolve(dirname(file), specifier);
       const inside = relative(appDir, target);
       const escapes = inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside);
