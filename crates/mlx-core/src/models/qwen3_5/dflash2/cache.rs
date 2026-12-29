@@ -1471,17 +1471,28 @@ impl DFlash2ContextCache {
     ) -> Result<DFlash2ContextCache> {
         let depth = u32::try_from(lineage.len())
             .map_err(|_| Error::from_reason("DFlash2 state lineage exceeds u32"))?;
-        if window.end() != depth || window.width() as usize != model.config.hidden_size {
+        let ring_rows = (model.config.sliding_window as u32).saturating_sub(1);
+        let needed_first = depth.saturating_sub(ring_rows);
+        // When a live window holds rows past `depth` (e.g. after rollback), it
+        // still covers the full `[needed_first, depth)` slice as long as
+        // `window.end() >= depth && window.begin() <= needed_first`. Preserve
+        // exact-end partial windows (`window.end() == depth`), where `first`
+        // clamps to `window.begin().max(needed_first)`.
+        let covers_depth = if window.end() == depth {
+            true
+        } else {
+            window.end() > depth && window.begin() <= needed_first
+        };
+        if !covers_depth || window.width() as usize != model.config.hidden_size {
             return Err(Error::from_reason(format!(
-                "DFlash2 context window [{}, {}) of width {} does not end the {depth}-token state",
+                "DFlash2 context window [{}, {}) of width {} does not cover [{needed_first}, {depth}) for the {depth}-token state",
                 window.begin(),
                 window.end(),
                 window.width()
             )));
         }
         ring.reset();
-        let ring_rows = (model.config.sliding_window as u32).saturating_sub(1);
-        let first = window.begin().max(depth.saturating_sub(ring_rows));
+        let first = window.begin().max(needed_first);
         ring.record_only(&lineage[..first as usize])?;
         if first < depth {
             let rows = window.load_rows(first, depth - first)?;

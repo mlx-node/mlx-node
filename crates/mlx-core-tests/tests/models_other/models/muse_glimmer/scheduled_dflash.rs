@@ -788,12 +788,16 @@ mod tests {
         ];
         inner.verify_scheduled_dflash(&wave1).unwrap().eval();
 
-        // Allow `PreEval` to run `eval_arrays_with_context` to completion on GPU, then
+        // Allow `PreEval` to run `flush_commit_draft_arrays` to completion, then
         // fail in `PostEval` (completion-time error) on the first Batch flush. This proves:
-        //   1. `append_committed_taps_batch` calls `flush_commit_draft_arrays` with
-        //      `async_overlap == false` (synchronous checked eval), AND
-        //   2. `rollbacks` are still alive at completion time so every lane restores its
-        //      pre-append ring state and rebuilds independently via solo `append_taps`.
+        //   1. On async-overlap hosts (Metal / CUDA), `commit_scheduled_dflash` defers
+        //      `CommitDraftEvalTarget::Batch` into ONE single async submit (`async_overlap == true`),
+        //      eliminating SYNC #3, while non-overlap hosts still run synchronous checked eval
+        //      (`async_overlap == false`) inside `append_committed_taps_batch` before dropping rollbacks, AND
+        //   2. On `Batch` failure in either mode, every lane isolates/rebuilds independently via
+        //      synchronous per-lane `DraftContext` eval (`async_overlap == false`).
+        let expected_batch_async = mlx_core::accelerator::supports_async_overlap()
+            || mlx_core::accelerator::cuda_ops_available();
         let events: Arc<Mutex<Vec<(CommitDraftEvalTarget, bool, CommitDraftEvalPhase)>>> =
             Arc::new(Mutex::new(Vec::new()));
         let events_hook = Arc::clone(&events);
@@ -807,9 +811,10 @@ mod tests {
                 && phase == CommitDraftEvalPhase::PostEval
                 && !injected_batch_completion_err
             {
-                assert!(
-                    !async_overlap,
-                    "append_committed_taps_batch must run synchronous checked eval (async_overlap == false) before dropping rollbacks"
+                assert_eq!(
+                    async_overlap, expected_batch_async,
+                    "Batch commit draft eval must use single-CB async overlap on async hosts \
+                     and synchronous checked eval on non-async fallback hosts"
                 );
                 injected_batch_completion_err = true;
                 return Err(Error::from_reason(
@@ -830,7 +835,7 @@ mod tests {
                     keep: 1,
                 },
             ])
-            .expect("completion-time batch failure must recover via rollback + solo rebuild");
+            .expect("completion-time batch failure must recover via per-lane isolation/rebuild");
         assert_eq!(wave1_res.len(), 2);
         assert!(wave1_res[0].is_ok(), "lane 81 failed: {:?}", wave1_res[0]);
         assert!(wave1_res[1].is_ok(), "lane 82 failed: {:?}", wave1_res[1]);
@@ -844,19 +849,19 @@ mod tests {
             recorded[0],
             (
                 CommitDraftEvalTarget::Batch,
-                false,
+                expected_batch_async,
                 CommitDraftEvalPhase::PreEval
             ),
-            "first batch flush must be synchronous PreEval"
+            "first batch flush PreEval must match host async-overlap mode"
         );
         assert_eq!(
             recorded[1],
             (
                 CommitDraftEvalTarget::Batch,
-                false,
+                expected_batch_async,
                 CommitDraftEvalPhase::PostEval
             ),
-            "first batch flush must hit synchronous PostEval before dropping rollbacks"
+            "first batch flush PostEval must match host async-overlap mode"
         );
         assert!(
             recorded.contains(&(
@@ -1040,15 +1045,17 @@ mod tests {
                 .unwrap();
 
             // Inject wave-1 completion-time batch failure + solo rebuild failure ONLY for lane 91.
+            let expected_batch_async = mlx_core::accelerator::supports_async_overlap()
+                || mlx_core::accelerator::cuda_ops_available();
             let mut failed_batch_once = false;
             set_commit_draft_eval_hook_for_test(Some(Box::new(
                 move |target, async_overlap, phase| match (target, phase) {
                     (CommitDraftEvalTarget::Batch, CommitDraftEvalPhase::PostEval)
                         if !failed_batch_once =>
                     {
-                        assert!(
-                            !async_overlap,
-                            "batched commit draft eval must be synchronous"
+                        assert_eq!(
+                            async_overlap, expected_batch_async,
+                            "batched commit draft eval must match host async-overlap capability"
                         );
                         failed_batch_once = true;
                         Err(Error::from_reason(
@@ -2128,8 +2135,9 @@ mod tests {
         assert_eq!(ctx.committed_len(), 56);
 
         // 3. After wrapping past `slots = 40` on two concurrent lanes in `MuseGlimmerInner`,
-        //    an injected completion-time batch failure still rolls back both lanes cleanly
-        //    and rebuilds them independently via solo `append_taps`.
+        //    an injected completion-time batch failure still recovers both lanes cleanly
+        //    (via single-CB async batch -> per-lane sync isolation on async-overlap hosts,
+        //    or synchronous batch rollback -> solo `append_taps` rebuild on non-async hosts).
         let Some(mut inner) = make_dflash2_inner(4202) else {
             return;
         };
@@ -2177,21 +2185,25 @@ mod tests {
         ];
         inner.verify_scheduled_dflash(&wave).unwrap().eval();
 
+        let expected_batch_async = mlx_core::accelerator::supports_async_overlap()
+            || mlx_core::accelerator::cuda_ops_available();
         let mut failed_once = false;
-        set_commit_draft_eval_hook_for_test(Some(Box::new(
-            move |target, _async_overlap, phase| {
-                if target == CommitDraftEvalTarget::Batch
-                    && phase == CommitDraftEvalPhase::PostEval
-                    && !failed_once
-                {
-                    failed_once = true;
-                    return Err(Error::from_reason(
-                        "simulated post-wrap guard-slot batch completion failure",
-                    ));
-                }
-                Ok(())
-            },
-        )));
+        set_commit_draft_eval_hook_for_test(Some(Box::new(move |target, async_overlap, phase| {
+            if target == CommitDraftEvalTarget::Batch
+                && phase == CommitDraftEvalPhase::PostEval
+                && !failed_once
+            {
+                assert_eq!(
+                    async_overlap, expected_batch_async,
+                    "batched commit draft eval must match host async-overlap capability"
+                );
+                failed_once = true;
+                return Err(Error::from_reason(
+                    "simulated post-wrap guard-slot batch completion failure",
+                ));
+            }
+            Ok(())
+        })));
         let res = inner
             .commit_scheduled_dflash(&[
                 ScheduledVerifyCommit {
@@ -2236,18 +2248,67 @@ mod tests {
         rope_traditional: bool,
         selector_top_k: usize,
     ) -> Option<(MuseGlimmerInner, MuseGlimmerInner)> {
+        make_d128_tree_pair_with_layers(seed, full_int8, rope_traditional, selector_top_k, 4)
+    }
+
+    fn make_d128_tree_pair_with_layers(
+        seed: u64,
+        full_int8: bool,
+        rope_traditional: bool,
+        selector_top_k: usize,
+        num_layers: usize,
+    ) -> Option<(MuseGlimmerInner, MuseGlimmerInner)> {
+        make_d128_tree_pair_with_capacity(
+            seed,
+            full_int8,
+            rope_traditional,
+            selector_top_k,
+            num_layers,
+            64,
+            64,
+        )
+    }
+
+    fn make_d128_tree_pair_with_capacity(
+        seed: u64,
+        full_int8: bool,
+        rope_traditional: bool,
+        selector_top_k: usize,
+        num_layers: usize,
+        initial_blocks: u32,
+        max_blocks: u32,
+    ) -> Option<(MuseGlimmerInner, MuseGlimmerInner)> {
         use mlx_core::models::muse_glimmer::dflash2::load_muse_dflash2_from_dir;
-        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_d128_tree_inner;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_d128_tree_inner_with_capacity;
         use mlx_core::models::qwen3_5::dflash2::write_test_checkpoint;
 
-        let mut a = seeded_d128_tree_inner(seed, full_int8, rope_traditional)?;
-        let mut b = seeded_d128_tree_inner(seed, full_int8, rope_traditional)?;
+        let mut a = seeded_d128_tree_inner_with_capacity(
+            seed,
+            full_int8,
+            rope_traditional,
+            num_layers,
+            initial_blocks,
+            max_blocks,
+        )?;
+        let mut b = seeded_d128_tree_inner_with_capacity(
+            seed,
+            full_int8,
+            rope_traditional,
+            num_layers,
+            initial_blocks,
+            max_blocks,
+        )?;
         let dir = std::env::temp_dir().join(format!(
             "mlx-muse-d128-tree-test-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4()
         ));
         let _ = std::fs::remove_dir_all(&dir);
+        let target_layer_ids = if num_layers == 4 {
+            vec![0usize, 2, 3]
+        } else {
+            vec![0usize, num_layers / 2 - 1, num_layers - 1]
+        };
         let json = serde_json::json!({
             "architectures": ["DFlash2DraftModel"],
             "dflash_config": {
@@ -2257,7 +2318,7 @@ mod tests {
                 "mask_token_id": 63,
                 "selector_rank": 64,
                 "selector_top_k": selector_top_k,
-                "target_layer_ids": [0, 2, 3]
+                "target_layer_ids": target_layer_ids
             },
             "head_dim": 64,
             "hidden_size": 256,
@@ -2268,7 +2329,7 @@ mod tests {
             "num_attention_heads": 4,
             "num_hidden_layers": 1,
             "num_key_value_heads": 1,
-            "num_target_layers": 4,
+            "num_target_layers": num_layers,
             "rms_norm_eps": 1e-5,
             "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
             "sliding_window": 32,
@@ -2328,6 +2389,38 @@ mod tests {
             .max_by(|(_, a), (_, b)| a.total_cmp(b))
             .map(|(idx, _)| idx as u32)
             .unwrap()
+    }
+
+    /// Pin Group 1 (SWA) blocks with dummy filler sequences until `free_blocks == target_free`,
+    /// without touching Group 0 (Full) blocks or `active_scheduled_seqs`.
+    fn pin_swa_free_blocks_down_to(
+        inner: &mut MuseGlimmerInner,
+        target_free: u32,
+        mut next_filler_seq: u32,
+    ) {
+        let swa = inner
+            .paged
+            .as_mut()
+            .unwrap()
+            .coordinator
+            .sliding_adapter_mut()
+            .unwrap();
+        let bs = swa.block_size() as usize;
+        // Stay comfortably below `logical_max_tokens = 512` (32 blocks) per filler seq.
+        const MAX_BLOCKS_PER_FILLER: u32 = 24;
+        loop {
+            let free = swa.block_telemetry().unwrap().free_blocks;
+            if free <= target_free {
+                break;
+            }
+            let take = (free - target_free).min(MAX_BLOCKS_PER_FILLER);
+            let filler_seq = next_filler_seq;
+            next_filler_seq += 1;
+            swa.begin_request(filler_seq).unwrap();
+            let tokens = vec![4u32; take as usize * bs];
+            swa.record_tokens_for(filler_seq, &tokens).unwrap();
+        }
+        assert_eq!(swa.block_telemetry().unwrap().free_blocks, target_free);
     }
 
     #[test]
@@ -2449,8 +2542,8 @@ mod tests {
             let fused_ragged_vals = fused_ragged.to_float32().unwrap().to_vec();
             assert_eq!(
                 take_muse_qkv_prep_call_count(),
-                8,
-                "2-lane ragged verify must invoke muse_qkv_prep_d128 per lane across all 4 layers"
+                4,
+                "2-lane ragged verify must invoke one batched muse_qkv_prep_d128 per layer across all 4 layers"
             );
             let unfused_ragged_vals = with_muse_qkv_prep_disabled(|| {
                 let out = unfused.verify_scheduled_dflash(&ragged_rows).unwrap();
@@ -3300,19 +3393,24 @@ mod tests {
             assert_eq!(tree_argmax[node_idx], ref_top);
         }
 
-        // Part B: Introduce an active peer sequence (`active_seqs == 2`) while seq 701
+        // Part B1: Introduce an active peer sequence (`active_seqs == 2`) while seq 701
         // still holds unpruned expired block 0 (`committed == 49`, `first_live_block == 1`).
-        // The next commit MUST run SWA-only Group 1 settle+prune `(0, 1, 0)` (NEVER blocking
-        // Group 0 Full INT8!) and return expired block 0 to Group 1's free list.
+        // `needed_headroom = (16.div_ceil(16) + 2) * 2 = 6`. With ample SWA free headroom
+        // (`free_blocks >= 6`), commit MUST STILL take the async skip path `(1, 0, 0)` even
+        // when `active_seqs == 2`!
         tree_inner
             .reserve_swa_blocks_for_peer_for_test(702, &[5u32; 16])
             .unwrap();
         tree_inner.activate_paged_seq(701).unwrap();
         tree_inner.set_active_scheduled_seqs(&[701, 702]);
-        let swa_free_before = tree_inner
+        let swa_free_before_b1 = tree_inner
             .swa_block_telemetry_for_test()
             .unwrap()
             .free_blocks;
+        assert!(
+            swa_free_before_b1 >= 6,
+            "Part B1 expects ample SWA headroom >= needed_headroom (6), got {swa_free_before_b1}"
+        );
 
         let mut greedy_params = extract_chat_params(&ChatConfig {
             temperature: Some(0.0),
@@ -3325,8 +3423,7 @@ mod tests {
         history.push(42);
 
         let _ = take_muse_solo_tree_commit_settle_counts();
-        // Fixed 8-row tree at pos=49 (`49 + 8 = 57 <= 64`) allocates 0 new blocks in block 3.
-        let cycle_b = with_muse_verify_tree_fixed_rows(Some(8), || {
+        let cycle_b1 = with_muse_verify_tree_fixed_rows(Some(4), || {
             tree_inner
                 .try_verify_scheduled_solo_tree(ScheduledSoloTreeVerifyRequest {
                     seq_id: 701,
@@ -3342,7 +3439,60 @@ mod tests {
                 })
                 .unwrap()
         })
-        .expect("Part B solo verify tree");
+        .expect("Part B1 solo verify tree");
+        let keep_b1 = &cycle_b1.tree.accepted_nodes[..1];
+        let emit_b1 = &cycle_b1.tree.emitted_tokens[..1];
+        tree_inner
+            .commit_scheduled_solo_verify_tree(701, keep_b1, true, emit_b1)
+            .unwrap();
+        assert_eq!(
+            take_muse_solo_tree_commit_settle_counts(),
+            (1, 0, 0),
+            "active_seqs == 2 with ample SWA headroom (>= needed_headroom) must skip synchronous SWA prune"
+        );
+        assert_eq!(
+            tree_inner
+                .swa_block_telemetry_for_test()
+                .unwrap()
+                .free_blocks,
+            swa_free_before_b1,
+            "async skip must leave expired block 0 unpruned while SWA headroom is ample"
+        );
+        let ref_tok_b1 = argmax_of(&step_1d_decode_logits(&mut ref_inner, 701, 42));
+        assert_eq!(emit_b1[0], ref_tok_b1);
+        history.push(ref_tok_b1);
+
+        // Part B2: Tighten SWA free headroom strictly below `needed_headroom = 6` (`free = 4`)
+        // while seq 701 still holds unpruned expired block 0 (`committed == 50`).
+        // The next commit MUST run SWA-only Group 1 settle+prune `(0, 1, 0)` (NEVER blocking
+        // Group 0 Full INT8!) and return expired block 0 to Group 1's free list.
+        pin_swa_free_blocks_down_to(&mut tree_inner, 4, 790);
+        tree_inner.activate_paged_seq(701).unwrap();
+        let swa_free_before = tree_inner
+            .swa_block_telemetry_for_test()
+            .unwrap()
+            .free_blocks;
+        assert_eq!(swa_free_before, 4);
+
+        let _ = take_muse_solo_tree_commit_settle_counts();
+        // Fixed 8-row tree at pos=50 (`50 + 8 = 58 <= 64`) allocates 0 new blocks in block 3.
+        let cycle_b = with_muse_verify_tree_fixed_rows(Some(8), || {
+            tree_inner
+                .try_verify_scheduled_solo_tree(ScheduledSoloTreeVerifyRequest {
+                    seq_id: 701,
+                    anchor: ref_tok_b1,
+                    first_position: 50,
+                    max_nodes: 16,
+                    max_depth: 15,
+                    token_history: &history,
+                    params: &greedy_params,
+                    suppressed_open_token: None,
+                    stop_tokens: &[63],
+                    rng: &mut rng,
+                })
+                .unwrap()
+        })
+        .expect("Part B2 solo verify tree");
         tree_inner
             .commit_scheduled_solo_verify_tree(
                 701,
@@ -3354,7 +3504,7 @@ mod tests {
         assert_eq!(
             take_muse_solo_tree_commit_settle_counts(),
             (0, 1, 0),
-            "when SWA prune is needed, commit must settle ONLY Group 1 SWA (never Group 0)"
+            "when SWA free headroom < needed_headroom (4 < 6), commit must settle ONLY Group 1 SWA (never Group 0)"
         );
         let swa_free_after = tree_inner
             .swa_block_telemetry_for_test()
@@ -3366,7 +3516,7 @@ mod tests {
             "SWA-only settle must free expired block 0 back to Group 1 free list"
         );
 
-        let mut ref_anchor = 42u32;
+        let mut ref_anchor = ref_tok_b1;
         for &tok in &cycle_b.tree.emitted_tokens {
             let ref_tok = argmax_of(&step_1d_decode_logits(&mut ref_inner, 701, ref_anchor));
             assert_eq!(tok, ref_tok);
@@ -4403,15 +4553,69 @@ mod tests {
                 0
             );
 
+            let seq_ample = 910u32;
             let seq = 911u32;
             let peer_seq = 912u32;
             let prompt: Vec<u32> = (0..96).map(|i| ((i * 7 + 5) % 58) as u32 + 1).collect();
 
-            // Active peer makes `active_seqs == 2 > 1`, so `need_prune` is true whenever
-            // `has_prunable_sliding_blocks(seq, sub_end)` is true.
+            // First verify ample headroom (`free_blocks >= remaining_blocks * active_seqs`)
+            // skips synchronous SWA pruning on `active_seqs == 2` (`seq_ample` + `peer_seq`):
+            // chunk `[0..48)` leaves expired block 0 unpruned until headroom becomes tight.
             inner
                 .reserve_swa_blocks_for_peer_for_test(peer_seq, &[3u32; 16])
                 .unwrap();
+            let prefix_ample = match inner
+                .prepare_scheduled_prefix(seq_ample, &prompt, &[], true, 0, 16)
+                .unwrap()
+            {
+                ScheduledPrefixAdmission::Ready(p) => p,
+                ScheduledPrefixAdmission::Waiting { .. } => unreachable!(),
+            };
+            inner.activate_paged_seq(seq_ample).unwrap();
+            inner.set_active_scheduled_seqs(&[seq_ample, peer_seq]);
+            assert!(
+                inner
+                    .run_scheduled_prefill_slice(
+                        seq_ample,
+                        &prompt,
+                        &prefix_ample,
+                        0,
+                        48,
+                        Stream::default(DeviceType::Gpu),
+                        false,
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+            {
+                let swa = inner
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .coordinator
+                    .sliding_adapter()
+                    .unwrap();
+                let null_id = swa.null_block_for_test().unwrap().block_id;
+                let table = swa.block_table_for(seq_ample).unwrap();
+                assert_ne!(
+                    table.blocks()[0].block_id,
+                    null_id,
+                    "ample SWA headroom with active_seqs == 2 must take async skip without pruning block 0"
+                );
+            }
+            inner
+                .paged
+                .as_mut()
+                .unwrap()
+                .coordinator
+                .release_request_all(seq_ample)
+                .unwrap();
+
+            // Now pin SWA free blocks down to 6 with `active_seqs == 2` so:
+            //   - Chunk 0 `[0..48)` allocates 3 blocks -> free=3 < needed_headroom (3*2=6)
+            //     -> `need_prune == true`, prunes expired block 0 -> free=4.
+            //   - Chunk 1 `[48..64)` allocates 1 block -> free=3 < needed_headroom (2*2=4)
+            //     -> `need_prune == true`, submits `"muse_prefill_subslice_full_async"`.
             let prefix = match inner
                 .prepare_scheduled_prefix(seq, &prompt, &[], true, 0, 16)
                 .unwrap()
@@ -4421,6 +4625,8 @@ mod tests {
             };
             inner.activate_paged_seq(seq).unwrap();
             inner.set_active_scheduled_seqs(&[seq, peer_seq]);
+            pin_swa_free_blocks_down_to(&mut inner, 6, 990);
+            inner.activate_paged_seq(seq).unwrap();
 
             // Chunk 0 `[0..48)`: succeeds cleanly, pruning block 0 (`[0..16)`), keeping
             // live blocks 1 (`[16..32)`) and 2 (`[32..48)`).
@@ -5081,10 +5287,12 @@ mod tests {
         };
         let ref_decode_logits = step_1d_decode_logits(&mut ref_inner, seq_b, 5);
 
-        // Pin 60 of Group 0 (Full)'s 64 blocks (1 via `peer_hold` on both groups so
-        // `active_seqs == 2` triggers `need_prune`, plus 59 via `full_filler` on Full only),
-        // leaving EXACTLY 4 free Full blocks: 3 for `seq_a` chunk 0 `[0..48)` and EXACTLY 1
-        // sole free Full block for `seq_a` chunk 1 `[48..64)`.
+        // Pin 60 of Group 0 (Full)'s 64 blocks (1 via `peer_hold` on both groups + 59 via
+        // `full_filler` on Full only), leaving EXACTLY 4 free Full blocks: 3 for `seq_a`
+        // chunk 0 `[0..48)` and EXACTLY 1 sole free Full block for `seq_a` chunk 1 `[48..64)`.
+        // Also pin Group 1 (SWA) down to 6 free blocks below so chunk 0 (`free=3 < 3*2=6`)
+        // and chunk 1 (`free=3 < 2*2=4`) satisfy `!swa_has_free_headroom(needed_headroom)`
+        // and route through `"muse_prefill_subslice_full_async"`.
         inner
             .reserve_swa_blocks_for_peer_for_test(peer_hold, &[3u32; 16])
             .unwrap();
@@ -5106,6 +5314,8 @@ mod tests {
         inner.activate_paged_seq(seq_a).unwrap();
         assert!(inner.begin_scheduled_dflash(seq_a, 0).unwrap());
         inner.set_active_scheduled_seqs(&[seq_a, peer_hold]);
+        pin_swa_free_blocks_down_to(&mut inner, 6, 995);
+        inner.activate_paged_seq(seq_a).unwrap();
 
         // Chunk 0 `[0..48)` consumes 3 Full blocks, leaving EXACTLY 1 free Full block!
         assert!(
@@ -5282,5 +5492,3668 @@ mod tests {
         let _ = inner.close_state_disk_for_test(Instant::now() + Duration::from_secs(10));
         drop(inner);
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn ffi_shape_and_index_ops_return_err_instead_of_aborting_on_invalid_inputs() {
+        use mlx_core::array::MxArray;
+
+        // Exact crash reproducers from unequal-budget / mixed spec+AR VerifyTree:
+        // `[1, 11]` + `[1, 10]` on axis 0 and `[1, 8]` + `[1]` on axis 0 MUST return Err
+        // rather than throwing an uncaught C++ `std::invalid_argument` across `extern "C"`.
+        let a_1_11 = MxArray::from_uint32(&[1u32; 11], &[1, 11]).unwrap();
+        let b_1_10 = MxArray::from_uint32(&[2u32; 10], &[1, 10]).unwrap();
+        assert!(MxArray::concatenate_many(vec![&a_1_11, &b_1_10], Some(0)).is_err());
+
+        let a_1_8 = MxArray::from_uint32(&[3u32; 8], &[1, 8]).unwrap();
+        let ar_1 = MxArray::from_uint32(&[4u32], &[1]).unwrap();
+        assert!(MxArray::concatenate_many(vec![&a_1_8, &ar_1], Some(0)).is_err());
+
+        // Reshape element-count mismatch, out-of-range slice_axis / take / split_sections.
+        assert!(a_1_8.reshape(&[3, 3]).is_err());
+        assert!(a_1_8.slice_axis(5, 0, 1).is_err());
+        let bad_idx = MxArray::from_int32(&[0], &[1]).unwrap();
+        assert!(a_1_8.take(&bad_idx, 5).is_err());
+        assert!(a_1_8.split_sections(&[4], 5).is_err());
+    }
+
+    #[test]
+    fn multi_lane_verify_tree_three_lane_unequal_and_four_lane_greedy_match_1d_decode() {
+        use mlx_core::accelerator::{ActiveBackend, active_backend};
+        use mlx_core::engine::extract_chat_params;
+        use mlx_core::engine::hybrid_scheduler::{
+            ScheduledMultiLaneTreeCommit, ScheduledMultiLaneTreeLaneRequest,
+        };
+        use mlx_core::engine::types::ChatConfig;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::{
+            take_muse_decode_ahead_counts, take_muse_gpu_tree_select_count,
+            with_muse_gpu_tree_override, with_muse_verify_tree_fixed_rows,
+            with_muse_verify_tree_override,
+        };
+        use rand::{SeedableRng, rngs::StdRng};
+
+        let async_overlap = mlx_core::accelerator::supports_async_overlap()
+            || mlx_core::accelerator::cuda_ops_available();
+        let gpu_tree_backend = matches!(
+            active_backend(),
+            ActiveBackend::MetalGpu | ActiveBackend::CudaGpu
+        );
+
+        let mut greedy_params = extract_chat_params(&ChatConfig {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+        greedy_params.mtp_depth = 8;
+
+        // Part A: 3-lane unequal-budget greedy (`11 + 11 + 10 = 32`), covering:
+        //   - Wave 0 (cold): `select_tree_gpu_v2` emits `[1, 11], [1, 11], [1, 10]` ->
+        //     flattened to `[11], [11], [10]` before `concatenate_many`, matching 1D AR.
+        //   - Wave 1 (hot): 3-lane `MultiLaneDecodeAhead` hit (`(3, 0)` on async hosts).
+        //   - Wave 2 (suppressed): `suppressed_open_token` on lane 1 only (`use_fused_argmax == false`),
+        //     verifying unequal `[11, V], [11, V], [10, V]` slicing + masked 2nd-best parity.
+        {
+            let Some((mut tree_inner, mut ref_inner)) =
+                make_d128_tree_pair_with_top_k(5801, true, false, 16)
+            else {
+                return;
+            };
+            let seqs = [1001u32, 1002, 1003];
+            let prompts: [Vec<u32>; 3] = [
+                vec![
+                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 1, 2, 3, 4, 5, 6, 7, 8,
+                ],
+                vec![
+                    5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 5, 6, 7, 8,
+                    9, 10, 11, 12, 13, 14,
+                ],
+                vec![
+                    10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+                    30, 31, 32, 33, 10, 11, 12, 13, 14, 15, 16, 17,
+                ],
+            ];
+            let mut histories: Vec<Vec<u32>> = Vec::with_capacity(3);
+            let mut anchors: Vec<u32> = Vec::with_capacity(3);
+            for (i, &seq) in seqs.iter().enumerate() {
+                let t_logits = seed_d128(&mut tree_inner, seq, &prompts[i], true);
+                let r_logits = seed_d128(&mut ref_inner, seq, &prompts[i], false);
+                let a = argmax_of(&t_logits);
+                assert_eq!(a, argmax_of(&r_logits));
+                let mut h = prompts[i].clone();
+                h.push(a);
+                histories.push(h);
+                anchors.push(a);
+            }
+            let mut rngs: Vec<StdRng> = (0..3)
+                .map(|i| StdRng::seed_from_u64(0x5801_0000 + i as u64))
+                .collect();
+
+            for wave in 0..3usize {
+                let positions: Vec<u32> = seqs
+                    .iter()
+                    .map(|&seq| {
+                        tree_inner
+                            .paged
+                            .as_ref()
+                            .unwrap()
+                            .coordinator
+                            .request_token_count_all(seq)
+                            .unwrap()
+                    })
+                    .collect();
+
+                // On wave 2, suppress lane 1's unmasked 1D argmax so `any_suppressed == true`.
+                let suppressed_lane1 = if wave == 2 {
+                    let ref_l1 = step_1d_decode_logits(&mut ref_inner, seqs[1], anchors[1]);
+                    let top = argmax_of(&ref_l1);
+                    let mut masked = ref_l1;
+                    masked[top as usize] = f32::NEG_INFINITY;
+                    let second = argmax_of(&masked);
+                    assert_ne!(second, top);
+                    Some((top, second))
+                } else {
+                    None
+                };
+
+                let _ = take_muse_gpu_tree_select_count();
+                let _ = take_muse_decode_ahead_counts();
+                let wave_out = with_muse_verify_tree_override(Some(true), || {
+                    with_muse_gpu_tree_override(Some(true), || {
+                        with_muse_verify_tree_fixed_rows(None, || {
+                            let mut rng_iter = rngs.iter_mut();
+                            let mut reqs = vec![
+                                ScheduledMultiLaneTreeLaneRequest {
+                                    seq_id: seqs[0],
+                                    anchor: anchors[0],
+                                    first_position: positions[0],
+                                    max_nodes: 16,
+                                    max_depth: 15,
+                                    speculative: true,
+                                    token_history: &histories[0],
+                                    params: &greedy_params,
+                                    suppressed_open_token: None,
+                                    stop_tokens: &[63],
+                                    rng: Some(rng_iter.next().unwrap() as &mut dyn rand::Rng),
+                                },
+                                ScheduledMultiLaneTreeLaneRequest {
+                                    seq_id: seqs[1],
+                                    anchor: anchors[1],
+                                    first_position: positions[1],
+                                    max_nodes: 16,
+                                    max_depth: 15,
+                                    speculative: true,
+                                    token_history: &histories[1],
+                                    params: &greedy_params,
+                                    suppressed_open_token: suppressed_lane1.map(|(top, _)| top),
+                                    stop_tokens: &[63],
+                                    rng: Some(rng_iter.next().unwrap() as &mut dyn rand::Rng),
+                                },
+                                ScheduledMultiLaneTreeLaneRequest {
+                                    seq_id: seqs[2],
+                                    anchor: anchors[2],
+                                    first_position: positions[2],
+                                    max_nodes: 16,
+                                    max_depth: 15,
+                                    speculative: true,
+                                    token_history: &histories[2],
+                                    params: &greedy_params,
+                                    suppressed_open_token: None,
+                                    stop_tokens: &[63],
+                                    rng: Some(rng_iter.next().unwrap() as &mut dyn rand::Rng),
+                                },
+                            ];
+                            tree_inner
+                                .try_verify_scheduled_multi_lane_tree(&mut reqs)
+                                .unwrap()
+                        })
+                    })
+                })
+                .expect("3-lane unequal-budget (11+11+10) greedy multi-lane VerifyTree must run");
+
+                if gpu_tree_backend {
+                    assert_eq!(take_muse_gpu_tree_select_count(), 1);
+                    // Verify exact unequal `gpu_budgets = [11, 11, 10]` booked & patched cleanly.
+                    let coord = &tree_inner.paged.as_ref().unwrap().coordinator;
+                    for (i, (&seq, &expected_budget)) in
+                        seqs.iter().zip(&[11usize, 11, 10]).enumerate()
+                    {
+                        let full_open = coord.full_adapter().request_tokens_for(seq).unwrap();
+                        let swa_open = coord
+                            .sliding_adapter()
+                            .unwrap()
+                            .request_tokens_for(seq)
+                            .unwrap();
+                        assert_eq!(full_open, swa_open);
+                        assert_eq!(
+                            full_open.len(),
+                            positions[i] as usize + expected_budget,
+                            "wave {wave} lane {i} must book exact unequal budget {expected_budget}"
+                        );
+                        assert!(full_open.iter().all(|&tok| tok != u32::MAX));
+                    }
+                }
+                if async_overlap && wave >= 1 {
+                    assert_eq!(
+                        take_muse_decode_ahead_counts(),
+                        (3, 0),
+                        "wave {wave}: 3-lane MultiLaneDecodeAhead must hit all 3 lanes"
+                    );
+                }
+
+                let lane_res: Vec<_> = wave_out.into_iter().map(|r| r.unwrap().tree).collect();
+                if let Some((_, expected_second)) = suppressed_lane1 {
+                    assert_eq!(
+                        lane_res[1].emitted_tokens[0], expected_second,
+                        "suppressed_open_token on unequal 3-lane wave must emit exact 2nd-best token"
+                    );
+                }
+                let commits: Vec<ScheduledMultiLaneTreeCommit<'_>> = seqs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &seq)| {
+                        if i == 1 && suppressed_lane1.is_some() {
+                            ScheduledMultiLaneTreeCommit {
+                                seq_id: seq,
+                                keep_nodes: &lane_res[i].accepted_nodes[..1],
+                                is_contiguous_prefix: true,
+                                emitted_tokens: &lane_res[i].emitted_tokens[..1],
+                            }
+                        } else {
+                            ScheduledMultiLaneTreeCommit {
+                                seq_id: seq,
+                                keep_nodes: &lane_res[i].accepted_nodes,
+                                is_contiguous_prefix: lane_res[i].is_contiguous_prefix,
+                                emitted_tokens: &lane_res[i].emitted_tokens,
+                            }
+                        }
+                    })
+                    .collect();
+                let commit_out = tree_inner
+                    .commit_scheduled_multi_lane_verify_tree_with_continue(
+                        &commits,
+                        &[true, true, true],
+                    )
+                    .unwrap();
+                for (i, r) in commit_out.into_iter().enumerate() {
+                    assert!(r.is_ok(), "wave {wave} lane {i} commit failed: {r:?}");
+                }
+
+                for (i, &seq) in seqs.iter().enumerate() {
+                    if i == 1
+                        && let Some((_, expected_second)) = suppressed_lane1
+                    {
+                        histories[i].push(expected_second);
+                        anchors[i] = expected_second;
+                    } else {
+                        let mut ref_anchor = anchors[i];
+                        for (step_idx, &emitted) in lane_res[i].emitted_tokens.iter().enumerate() {
+                            let ref_tok =
+                                argmax_of(&step_1d_decode_logits(&mut ref_inner, seq, ref_anchor));
+                            assert_eq!(
+                                emitted, ref_tok,
+                                "3-lane wave {wave} lane {i} step {step_idx}: {emitted} != 1D AR {ref_tok}"
+                            );
+                            ref_anchor = ref_tok;
+                        }
+                        histories[i].extend_from_slice(&lane_res[i].emitted_tokens);
+                        anchors[i] = ref_anchor;
+                    }
+                    let ref_recorded = ref_inner
+                        .paged_adapter()
+                        .unwrap()
+                        .request_tokens_for(seq)
+                        .unwrap();
+                    let coord = &tree_inner.paged.as_ref().unwrap().coordinator;
+                    assert_eq!(
+                        coord.full_adapter().request_tokens_for(seq).unwrap(),
+                        ref_recorded
+                    );
+                    assert_eq!(
+                        coord
+                            .sliding_adapter()
+                            .unwrap()
+                            .request_tokens_for(seq)
+                            .unwrap(),
+                        ref_recorded
+                    );
+                    assert_eq!(
+                        tree_inner.scheduled_dflash_context_len(seq),
+                        Some(ref_recorded.len() as i32)
+                    );
+                }
+            }
+
+            // Follow-up 1D decode verifies Full INT8 + SWA BF16 parity across all 3 lanes.
+            for (i, &seq) in seqs.iter().enumerate() {
+                let t_logits = step_1d_decode_logits(&mut tree_inner, seq, anchors[i]);
+                let r_logits = step_1d_decode_logits(&mut ref_inner, seq, anchors[i]);
+                let err = t_logits
+                    .iter()
+                    .zip(&r_logits)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                assert!(err < 0.05, "3-lane post-tree decode lane {i} err={err}");
+            }
+        }
+
+        // Part B: 4-lane concurrent greedy covering:
+        //   - Wave 0 & 1: equal `8 + 8 + 8 + 8 = 32` (`uniform_8_lanes` + 4-lane DecodeAhead hit)
+        //   - Wave 2: unequal 4-lane caps (`8 + 8 + 8 + 5 = 29`)
+        //   - Wave 3: mixed 3 spec + 1 AR peer (`11 + 10 + 10 + 1 = 32`, `will_continue = [true, false, true, false]`)
+        //   - Wave 4: 4-lane `abort_scheduled_multi_lane_verify_tree` rollback parity
+        {
+            let Some((mut tree_inner, mut ref_inner)) =
+                make_d128_tree_pair_with_top_k(5802, true, false, 16)
+            else {
+                return;
+            };
+            let seqs = [1011u32, 1012, 1013, 1014];
+            let prompts: [Vec<u32>; 4] = [
+                (0..20).map(|i| ((i * 3 + 1) % 58) as u32 + 1).collect(),
+                (0..22).map(|i| ((i * 5 + 7) % 58) as u32 + 1).collect(),
+                (0..24).map(|i| ((i * 7 + 11) % 58) as u32 + 1).collect(),
+                (0..26).map(|i| ((i * 11 + 13) % 58) as u32 + 1).collect(),
+            ];
+            let mut histories: Vec<Vec<u32>> = Vec::with_capacity(4);
+            let mut anchors: Vec<u32> = Vec::with_capacity(4);
+            for (i, &seq) in seqs.iter().enumerate() {
+                let t_logits = seed_d128(&mut tree_inner, seq, &prompts[i], true);
+                let r_logits = seed_d128(&mut ref_inner, seq, &prompts[i], false);
+                let a = argmax_of(&t_logits);
+                assert_eq!(a, argmax_of(&r_logits));
+                let mut h = prompts[i].clone();
+                h.push(a);
+                histories.push(h);
+                anchors.push(a);
+            }
+            let mut rngs: Vec<StdRng> = (0..4)
+                .map(|i| StdRng::seed_from_u64(0x5802_0000 + i as u64))
+                .collect();
+
+            for wave in 0..4usize {
+                if wave == 3 {
+                    // Downgrade lane 3 (`1014`) to an AR peer so wave 3 tests 3 spec + 1 AR (`11+10+10+1`).
+                    tree_inner.release_scheduled_speculation(seqs[3]);
+                }
+                let positions: Vec<u32> = seqs
+                    .iter()
+                    .map(|&seq| {
+                        tree_inner
+                            .paged
+                            .as_ref()
+                            .unwrap()
+                            .coordinator
+                            .request_token_count_all(seq)
+                            .unwrap()
+                    })
+                    .collect();
+                let lane_caps: [usize; 4] = match wave {
+                    0 | 1 => [16, 16, 16, 16],
+                    2 => [16, 16, 16, 5],
+                    3 => [16, 16, 16, 1],
+                    _ => unreachable!(),
+                };
+                let lane_spec: [bool; 4] = [true, true, true, wave < 3];
+                let expected_budgets: [usize; 4] = match wave {
+                    0 | 1 => [8, 8, 8, 8],
+                    2 => [8, 8, 8, 5],
+                    3 => [11, 10, 10, 1],
+                    _ => unreachable!(),
+                };
+
+                let _ = take_muse_gpu_tree_select_count();
+                let _ = take_muse_decode_ahead_counts();
+                let wave_out = with_muse_verify_tree_override(Some(true), || {
+                    with_muse_gpu_tree_override(Some(true), || {
+                        with_muse_verify_tree_fixed_rows(None, || {
+                            let mut rng_iter = rngs.iter_mut();
+                            let mut reqs = Vec::with_capacity(4);
+                            for i in 0..4 {
+                                let r = rng_iter.next().unwrap();
+                                reqs.push(ScheduledMultiLaneTreeLaneRequest {
+                                    seq_id: seqs[i],
+                                    anchor: anchors[i],
+                                    first_position: positions[i],
+                                    max_nodes: lane_caps[i],
+                                    max_depth: lane_caps[i].saturating_sub(1),
+                                    speculative: lane_spec[i],
+                                    token_history: &histories[i],
+                                    params: &greedy_params,
+                                    suppressed_open_token: None,
+                                    stop_tokens: &[63],
+                                    rng: lane_spec[i].then_some(r as &mut dyn rand::Rng),
+                                });
+                            }
+                            tree_inner
+                                .try_verify_scheduled_multi_lane_tree(&mut reqs)
+                                .unwrap()
+                        })
+                    })
+                })
+                .expect("4-lane greedy multi-lane VerifyTree must run");
+
+                if gpu_tree_backend {
+                    assert_eq!(take_muse_gpu_tree_select_count(), 1);
+                    let coord = &tree_inner.paged.as_ref().unwrap().coordinator;
+                    for i in 0..4 {
+                        let full_open = coord.full_adapter().request_tokens_for(seqs[i]).unwrap();
+                        assert_eq!(
+                            full_open.len(),
+                            positions[i] as usize + expected_budgets[i],
+                            "4-lane wave {wave} lane {i} must book exact budget {}",
+                            expected_budgets[i]
+                        );
+                        assert!(full_open.iter().all(|&tok| tok != u32::MAX));
+                    }
+                }
+                if async_overlap && wave == 1 {
+                    assert_eq!(take_muse_decode_ahead_counts(), (4, 0));
+                } else if async_overlap && wave == 3 {
+                    assert_eq!(take_muse_decode_ahead_counts(), (3, 0));
+                }
+
+                let lane_res: Vec<_> = wave_out.into_iter().map(|r| r.unwrap().tree).collect();
+                if wave == 3 {
+                    assert_eq!(lane_res[3].tree_nodes, 1);
+                    assert_eq!(lane_res[3].emitted_tokens.len(), 1);
+                }
+                let commits: Vec<ScheduledMultiLaneTreeCommit<'_>> = seqs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &seq)| ScheduledMultiLaneTreeCommit {
+                        seq_id: seq,
+                        keep_nodes: &lane_res[i].accepted_nodes,
+                        is_contiguous_prefix: lane_res[i].is_contiguous_prefix,
+                        emitted_tokens: &lane_res[i].emitted_tokens,
+                    })
+                    .collect();
+                let will_cont = if wave == 3 {
+                    [true, false, true, false]
+                } else {
+                    [true, true, true, true]
+                };
+                for (i, r) in tree_inner
+                    .commit_scheduled_multi_lane_verify_tree_with_continue(&commits, &will_cont)
+                    .unwrap()
+                    .into_iter()
+                    .enumerate()
+                {
+                    assert!(
+                        r.is_ok(),
+                        "4-lane wave {wave} lane {i} commit failed: {r:?}"
+                    );
+                }
+
+                for (i, &seq) in seqs.iter().enumerate() {
+                    let mut ref_anchor = anchors[i];
+                    for (step_idx, &emitted) in lane_res[i].emitted_tokens.iter().enumerate() {
+                        let ref_tok =
+                            argmax_of(&step_1d_decode_logits(&mut ref_inner, seq, ref_anchor));
+                        assert_eq!(
+                            emitted, ref_tok,
+                            "4-lane wave {wave} lane {i} step {step_idx}: {emitted} != 1D AR {ref_tok}"
+                        );
+                        ref_anchor = ref_tok;
+                    }
+                    histories[i].extend_from_slice(&lane_res[i].emitted_tokens);
+                    anchors[i] = ref_anchor;
+                    let ref_recorded = ref_inner
+                        .paged_adapter()
+                        .unwrap()
+                        .request_tokens_for(seq)
+                        .unwrap();
+                    let coord = &tree_inner.paged.as_ref().unwrap().coordinator;
+                    assert_eq!(
+                        coord.full_adapter().request_tokens_for(seq).unwrap(),
+                        ref_recorded
+                    );
+                    assert_eq!(
+                        coord
+                            .sliding_adapter()
+                            .unwrap()
+                            .request_tokens_for(seq)
+                            .unwrap(),
+                        ref_recorded
+                    );
+                    if lane_spec[i] {
+                        assert_eq!(
+                            tree_inner.scheduled_dflash_context_len(seq),
+                            Some(ref_recorded.len() as i32)
+                        );
+                    }
+                }
+            }
+
+            // Wave 4: Abort an open 4-lane wave and verify clean rollback on all 4 lanes.
+            let pre_abort: Vec<u32> = seqs
+                .iter()
+                .map(|&seq| {
+                    tree_inner
+                        .paged
+                        .as_ref()
+                        .unwrap()
+                        .coordinator
+                        .request_token_count_all(seq)
+                        .unwrap()
+                })
+                .collect();
+            let opened = with_muse_verify_tree_override(Some(true), || {
+                with_muse_gpu_tree_override(Some(true), || {
+                    with_muse_verify_tree_fixed_rows(None, || {
+                        let mut rng_iter = rngs.iter_mut();
+                        let mut reqs = Vec::with_capacity(4);
+                        for i in 0..4 {
+                            let r = rng_iter.next().unwrap();
+                            let is_spec = i < 3;
+                            reqs.push(ScheduledMultiLaneTreeLaneRequest {
+                                seq_id: seqs[i],
+                                anchor: anchors[i],
+                                first_position: pre_abort[i],
+                                max_nodes: if is_spec { 16 } else { 1 },
+                                max_depth: if is_spec { 15 } else { 0 },
+                                speculative: is_spec,
+                                token_history: &histories[i],
+                                params: &greedy_params,
+                                suppressed_open_token: None,
+                                stop_tokens: &[63],
+                                rng: is_spec.then_some(r as &mut dyn rand::Rng),
+                            });
+                        }
+                        tree_inner
+                            .try_verify_scheduled_multi_lane_tree(&mut reqs)
+                            .unwrap()
+                    })
+                })
+            });
+            assert!(opened.is_some());
+            tree_inner.abort_scheduled_multi_lane_verify_tree(&seqs);
+            for (i, &seq) in seqs.iter().enumerate() {
+                let ref_recorded = ref_inner
+                    .paged_adapter()
+                    .unwrap()
+                    .request_tokens_for(seq)
+                    .unwrap();
+                let coord = &tree_inner.paged.as_ref().unwrap().coordinator;
+                assert_eq!(coord.request_token_count_all(seq).unwrap(), pre_abort[i]);
+                assert_eq!(
+                    coord.full_adapter().request_tokens_for(seq).unwrap(),
+                    ref_recorded
+                );
+                assert_eq!(
+                    coord
+                        .sliding_adapter()
+                        .unwrap()
+                        .request_tokens_for(seq)
+                        .unwrap(),
+                    ref_recorded
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multi_lane_verify_tree_sampled_and_mixed_greedy_ar_three_and_four_lanes() {
+        use mlx_core::engine::extract_chat_params;
+        use mlx_core::engine::hybrid_scheduler::{
+            ScheduledMultiLaneTreeCommit, ScheduledMultiLaneTreeLaneRequest,
+        };
+        use mlx_core::engine::types::ChatConfig;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::{
+            with_muse_verify_tree_fixed_rows, with_muse_verify_tree_override,
+        };
+        use mlx_core::models::qwen3_5::verify_tree::sampled::sampled_tree_kernel_supported;
+        use rand::{SeedableRng, rngs::StdRng};
+
+        if !sampled_tree_kernel_supported() {
+            return;
+        }
+
+        let Some((mut tree_inner, mut ref_inner)) =
+            make_d128_tree_pair_with_top_k(5803, true, false, 16)
+        else {
+            return;
+        };
+
+        let seqs = [1101u32, 1102, 1103, 1104];
+        let prompts: [Vec<u32>; 4] = [
+            (0..20).map(|i| ((i * 5 + 3) % 58) as u32 + 1).collect(),
+            (0..22).map(|i| ((i * 7 + 5) % 58) as u32 + 1).collect(),
+            (0..24).map(|i| ((i * 3 + 9) % 58) as u32 + 1).collect(),
+            (0..26).map(|i| ((i * 11 + 1) % 58) as u32 + 1).collect(),
+        ];
+        let mut histories: Vec<Vec<u32>> = Vec::with_capacity(4);
+        let mut anchors: Vec<u32> = Vec::with_capacity(4);
+        for (i, &seq) in seqs.iter().enumerate() {
+            let logits = seed_d128(&mut tree_inner, seq, &prompts[i], true);
+            if i == 0 {
+                let _ = seed_d128(&mut ref_inner, seq, &prompts[i], false);
+            }
+            let a = argmax_of(&logits);
+            let mut h = prompts[i].clone();
+            h.push(a);
+            histories.push(h);
+            anchors.push(a);
+        }
+
+        let mut sampled_t1_params = extract_chat_params(&ChatConfig {
+            temperature: Some(1.0),
+            top_k: Some(16),
+            top_p: Some(0.95),
+            ..Default::default()
+        });
+        sampled_t1_params.mtp_depth = 8;
+
+        let mut sampled_t08_params = extract_chat_params(&ChatConfig {
+            temperature: Some(0.8),
+            top_k: Some(16),
+            top_p: Some(0.95),
+            ..Default::default()
+        });
+        sampled_t08_params.mtp_depth = 8;
+
+        let mut greedy_params = extract_chat_params(&ChatConfig {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+        greedy_params.mtp_depth = 8;
+
+        let mut rngs: Vec<StdRng> = (0..4)
+            .map(|i| StdRng::seed_from_u64(0x5803_0000 + i as u64))
+            .collect();
+
+        // Part A: 4-lane homogeneous sampled (`temperature = 1.0`, Path 4B
+        // `submit_sampled_tree_rows_batched`), 2 consecutive waves (`total_rows <= 32`).
+        for wave in 0..2usize {
+            let positions: Vec<u32> = seqs
+                .iter()
+                .map(|&seq| {
+                    tree_inner
+                        .paged
+                        .as_ref()
+                        .unwrap()
+                        .coordinator
+                        .request_token_count_all(seq)
+                        .unwrap()
+                })
+                .collect();
+            let wave_out = with_muse_verify_tree_override(Some(true), || {
+                with_muse_verify_tree_fixed_rows(Some(8), || {
+                    let mut rng_iter = rngs.iter_mut();
+                    let mut reqs = Vec::with_capacity(4);
+                    for i in 0..4 {
+                        reqs.push(ScheduledMultiLaneTreeLaneRequest {
+                            seq_id: seqs[i],
+                            anchor: anchors[i],
+                            first_position: positions[i],
+                            max_nodes: 16,
+                            max_depth: 15,
+                            speculative: true,
+                            token_history: &histories[i],
+                            params: &sampled_t1_params,
+                            suppressed_open_token: None,
+                            stop_tokens: &[63],
+                            rng: Some(rng_iter.next().unwrap() as &mut dyn rand::Rng),
+                        });
+                    }
+                    tree_inner
+                        .try_verify_scheduled_multi_lane_tree(&mut reqs)
+                        .unwrap()
+                })
+            })
+            .expect("4-lane homogeneous sampled (T=1.0) multi-lane VerifyTree must run");
+
+            let lane_res: Vec<_> = wave_out
+                .into_iter()
+                .map(|r| {
+                    let out = r.unwrap();
+                    assert!(out.trailing_empty_row_error.is_none());
+                    out.tree
+                })
+                .collect();
+            let total_nodes: usize = lane_res.iter().map(|t| t.tree_nodes).sum();
+            assert!(
+                total_nodes > 4 && total_nodes <= 32,
+                "wave {wave}: expected 4 < total_nodes <= 32, got {total_nodes}"
+            );
+            for (i, t) in lane_res.iter().enumerate() {
+                assert!(!t.emitted_tokens.is_empty());
+                assert_eq!(t.accepted_nodes.len(), t.emitted_tokens.len());
+                assert_eq!(t.accepted_nodes[0], 0);
+                assert!(t.accepted_nodes.windows(2).all(|w| w[0] < w[1]));
+                assert!(
+                    t.emitted_tokens.iter().all(|&tok| tok < 64),
+                    "4-lane sampled wave {wave} lane {i} emitted out-of-vocab token: {:?}",
+                    t.emitted_tokens
+                );
+            }
+            let commits: Vec<ScheduledMultiLaneTreeCommit<'_>> = seqs
+                .iter()
+                .enumerate()
+                .map(|(i, &seq)| ScheduledMultiLaneTreeCommit {
+                    seq_id: seq,
+                    keep_nodes: &lane_res[i].accepted_nodes,
+                    is_contiguous_prefix: lane_res[i].is_contiguous_prefix,
+                    emitted_tokens: &lane_res[i].emitted_tokens,
+                })
+                .collect();
+            for (i, r) in tree_inner
+                .commit_scheduled_multi_lane_verify_tree_with_continue(
+                    &commits,
+                    &[true, true, true, true],
+                )
+                .unwrap()
+                .into_iter()
+                .enumerate()
+            {
+                assert!(
+                    r.is_ok(),
+                    "4-lane sampled wave {wave} lane {i} commit failed: {r:?}"
+                );
+            }
+            for (i, &seq) in seqs.iter().enumerate() {
+                if i == 0 {
+                    // Keep `ref_inner` in lockstep for lane 0 so Part B can check exact greedy parity.
+                    let mut ref_a = anchors[0];
+                    for &tok in &lane_res[0].emitted_tokens {
+                        let _ = step_1d_decode_logits(&mut ref_inner, seq, ref_a);
+                        ref_a = tok;
+                    }
+                }
+                histories[i].extend_from_slice(&lane_res[i].emitted_tokens);
+                anchors[i] = *lane_res[i].emitted_tokens.last().unwrap();
+                let expected_committed = positions[i] + lane_res[i].accepted_nodes.len() as u32;
+                assert_eq!(
+                    tree_inner
+                        .paged
+                        .as_ref()
+                        .unwrap()
+                        .coordinator
+                        .request_token_count_all(seq)
+                        .unwrap(),
+                    expected_committed
+                );
+                assert_eq!(
+                    tree_inner.scheduled_dflash_context_len(seq),
+                    Some(expected_committed as i32)
+                );
+            }
+        }
+
+        // Part B: 3-lane heterogeneous Path 4B wave:
+        //   - Lane 0 (`1101`): greedy speculative (`T=0.0`)
+        //   - Lane 1 (`1102`): sampled speculative (`T=0.8`)
+        //   - Lane 2 (`1103`): sampled AR peer (`T=1.0`, `speculative = false`, `rng = None`)
+        tree_inner.release_scheduled_speculation(seqs[2]);
+        let pos_b: Vec<u32> = seqs[..3]
+            .iter()
+            .map(|&seq| {
+                tree_inner
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .coordinator
+                    .request_token_count_all(seq)
+                    .unwrap()
+            })
+            .collect();
+        let mixed_out = with_muse_verify_tree_override(Some(true), || {
+            with_muse_verify_tree_fixed_rows(Some(12), || {
+                let mut rng_iter = rngs.iter_mut();
+                let r0 = rng_iter.next().unwrap();
+                let r1 = rng_iter.next().unwrap();
+                let mut reqs = vec![
+                    ScheduledMultiLaneTreeLaneRequest {
+                        seq_id: seqs[0],
+                        anchor: anchors[0],
+                        first_position: pos_b[0],
+                        max_nodes: 12,
+                        max_depth: 11,
+                        speculative: true,
+                        token_history: &histories[0],
+                        params: &greedy_params,
+                        suppressed_open_token: None,
+                        stop_tokens: &[63],
+                        rng: Some(r0 as &mut dyn rand::Rng),
+                    },
+                    ScheduledMultiLaneTreeLaneRequest {
+                        seq_id: seqs[1],
+                        anchor: anchors[1],
+                        first_position: pos_b[1],
+                        max_nodes: 12,
+                        max_depth: 11,
+                        speculative: true,
+                        token_history: &histories[1],
+                        params: &sampled_t08_params,
+                        suppressed_open_token: None,
+                        stop_tokens: &[63],
+                        rng: Some(r1 as &mut dyn rand::Rng),
+                    },
+                    ScheduledMultiLaneTreeLaneRequest {
+                        seq_id: seqs[2],
+                        anchor: anchors[2],
+                        first_position: pos_b[2],
+                        max_nodes: 1,
+                        max_depth: 0,
+                        speculative: false,
+                        token_history: &histories[2],
+                        params: &sampled_t1_params,
+                        suppressed_open_token: None,
+                        stop_tokens: &[63],
+                        rng: None,
+                    },
+                ];
+                tree_inner
+                    .try_verify_scheduled_multi_lane_tree(&mut reqs)
+                    .unwrap()
+            })
+        })
+        .expect("3-lane mixed greedy+sampled+AR Path 4B multi-lane VerifyTree must run");
+
+        let mixed_res: Vec<_> = mixed_out
+            .into_iter()
+            .map(|r| {
+                let out = r.unwrap();
+                assert!(out.trailing_empty_row_error.is_none());
+                out.tree
+            })
+            .collect();
+        assert_eq!(mixed_res[2].tree_nodes, 1);
+        assert_eq!(mixed_res[2].emitted_tokens.len(), 1);
+        assert!(mixed_res[2].emitted_tokens[0] < 64);
+
+        let mixed_commits: Vec<ScheduledMultiLaneTreeCommit<'_>> = (0..3)
+            .map(|i| ScheduledMultiLaneTreeCommit {
+                seq_id: seqs[i],
+                keep_nodes: &mixed_res[i].accepted_nodes,
+                is_contiguous_prefix: mixed_res[i].is_contiguous_prefix,
+                emitted_tokens: &mixed_res[i].emitted_tokens,
+            })
+            .collect();
+        for (i, r) in tree_inner
+            .commit_scheduled_multi_lane_verify_tree_with_continue(
+                &mixed_commits,
+                &[true, true, false],
+            )
+            .unwrap()
+            .into_iter()
+            .enumerate()
+        {
+            assert!(r.is_ok(), "3-lane mixed commit lane {i} failed: {r:?}");
+        }
+
+        // Verify greedy lane 0 matches 1D AR reference argmax token-for-token!
+        let mut ref_a0 = anchors[0];
+        for (step_idx, &emitted) in mixed_res[0].emitted_tokens.iter().enumerate() {
+            let ref_tok = argmax_of(&step_1d_decode_logits(&mut ref_inner, seqs[0], ref_a0));
+            assert_eq!(
+                emitted, ref_tok,
+                "3-lane mixed greedy lane 0 step {step_idx}: {emitted} != 1D AR {ref_tok}"
+            );
+            ref_a0 = ref_tok;
+        }
+
+        // Follow-up 1D decode produces finite logits on all 3 lanes.
+        for i in 0..3 {
+            let next_a = *mixed_res[i].emitted_tokens.last().unwrap();
+            let logits = step_1d_decode_logits(&mut tree_inner, seqs[i], next_a);
+            assert!(
+                logits.iter().all(|v| v.is_finite()),
+                "3-lane mixed post-tree decode lane {i} returned non-finite logits"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_lane_verify_tree_mid_wave_failure_discards_lazy_writes_before_peer_reuses_tail_blocks()
+    {
+        use mlx_core::engine::extract_chat_params;
+        use mlx_core::engine::hybrid_scheduler::ScheduledMultiLaneTreeLaneRequest;
+        use mlx_core::engine::types::ChatConfig;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::{
+            fail_next_multi_lane_verify_tree_after_layer_for_test, with_muse_gpu_tree_override,
+            with_muse_verify_tree_fixed_rows, with_muse_verify_tree_override,
+        };
+        use rand::{SeedableRng, rngs::StdRng};
+
+        struct FailLayerGuard;
+        impl Drop for FailLayerGuard {
+            fn drop(&mut self) {
+                fail_next_multi_lane_verify_tree_after_layer_for_test(None);
+            }
+        }
+
+        let mut greedy_params = extract_chat_params(&ChatConfig {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+        greedy_params.mtp_depth = 8;
+
+        // Exercise BOTH Path 4A (`use_gpu_tree = true`) and Path 4B (`use_gpu_tree = false`).
+        for (case_idx, &use_gpu_tree) in [true, false].iter().enumerate() {
+            let Some((mut inner, mut ref_inner)) =
+                make_d128_tree_pair_with_top_k(5901 + case_idx as u64, true, false, 16)
+            else {
+                return;
+            };
+
+            let seq_a1 = 1201u32;
+            let seq_a2 = 1202u32;
+            let seq_peer1 = 1203u32;
+            let seq_peer2 = 1204u32;
+            // Exact block-boundary prompts (16 tokens = 1 full block) so a multi-lane
+            // VerifyTree wave MUST allocate 1 fresh physical tail block per lane on BOTH
+            // Group 0 (Full INT8) and Group 1 (SWA BF16).
+            let prompt_a1: Vec<u32> = (0..16).map(|i| ((i * 5 + 3) % 58) as u32 + 1).collect();
+            let prompt_a2: Vec<u32> = (0..16).map(|i| ((i * 7 + 5) % 58) as u32 + 1).collect();
+            let prompt_peer: Vec<u32> = (0..16).map(|i| ((i * 11 + 9) % 58) as u32 + 1).collect();
+
+            // Clean reference KV blocks + follow-up decode logits for `seq_peer1`.
+            let _ = seed_d128(&mut ref_inner, seq_peer1, &prompt_peer, false);
+            let (ref_full_block_bytes, ref_swa_block_bytes) = {
+                let coord = &mut ref_inner.paged.as_mut().unwrap().coordinator;
+                coord.eval_pending_pool_writes_all().unwrap();
+                let full = coord.full_adapter();
+                let swa = coord.sliding_adapter().unwrap();
+                let b_full = full.block_table_for(seq_peer1).unwrap().blocks()[0].block_id;
+                let b_swa = swa.block_table_for(seq_peer1).unwrap().blocks()[0].block_id;
+                (
+                    full.layer_kv_pool().read_block_all_layers(b_full).unwrap(),
+                    swa.layer_kv_pool().read_block_all_layers(b_swa).unwrap(),
+                )
+            };
+            let ref_decode_logits = step_1d_decode_logits(&mut ref_inner, seq_peer1, 5);
+
+            // Seed the two active speculative lanes at exact position 16.
+            let logits_a1 = seed_d128(&mut inner, seq_a1, &prompt_a1, true);
+            let logits_a2 = seed_d128(&mut inner, seq_a2, &prompt_a2, true);
+            let anchor_a1 = argmax_of(&logits_a1);
+            let anchor_a2 = argmax_of(&logits_a2);
+            let mut hist_a1 = prompt_a1.clone();
+            hist_a1.push(anchor_a1);
+            let mut hist_a2 = prompt_a2.clone();
+            hist_a2.push(anchor_a2);
+            {
+                let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+                coord.eval_pending_pool_writes_all().unwrap();
+                mlx_core::array::synchronize();
+            }
+
+            // Pin BOTH Group 0 (Full) and Group 1 (SWA) down to EXACTLY 2 free blocks:
+            // the exact 2 physical tail blocks the multi-lane wave must reserve for
+            // `seq_a1` and `seq_a2`!
+            {
+                let full = inner.paged.as_mut().unwrap().coordinator.full_adapter_mut();
+                let bs = full.block_size() as usize;
+                let mut filler_seq = 1280u32;
+                loop {
+                    let free = full.block_telemetry().unwrap().free_blocks;
+                    if free <= 2 {
+                        break;
+                    }
+                    let take = (free - 2).min(24);
+                    full.begin_request(filler_seq).unwrap();
+                    full.record_tokens_for(filler_seq, &vec![4u32; take as usize * bs])
+                        .unwrap();
+                    filler_seq += 1;
+                }
+                assert_eq!(full.block_telemetry().unwrap().free_blocks, 2);
+            }
+            pin_swa_free_blocks_down_to(&mut inner, 2, 1290);
+
+            // Fail mid-wave right after layer 3 (all 3 SWA layers + 1 Full layer have
+            // built lazy QKV pool writes targeting the 2 reserved tail blocks AND lazy
+            // `prefill_workspaces`, BEFORE early submission / eval).
+            let mut rng1 = StdRng::seed_from_u64(0x5901_0001 + case_idx as u64);
+            let mut rng2 = StdRng::seed_from_u64(0x5901_0002 + case_idx as u64);
+            let wave_res = {
+                let _fail_guard = FailLayerGuard;
+                fail_next_multi_lane_verify_tree_after_layer_for_test(Some(3));
+                with_muse_verify_tree_override(Some(true), || {
+                    with_muse_gpu_tree_override(Some(use_gpu_tree), || {
+                        with_muse_verify_tree_fixed_rows(Some(8), || {
+                            let mut reqs = vec![
+                                ScheduledMultiLaneTreeLaneRequest {
+                                    seq_id: seq_a1,
+                                    anchor: anchor_a1,
+                                    first_position: 16,
+                                    max_nodes: 8,
+                                    max_depth: 7,
+                                    speculative: true,
+                                    token_history: &hist_a1,
+                                    params: &greedy_params,
+                                    suppressed_open_token: None,
+                                    stop_tokens: &[63],
+                                    rng: Some(&mut rng1 as &mut dyn rand::Rng),
+                                },
+                                ScheduledMultiLaneTreeLaneRequest {
+                                    seq_id: seq_a2,
+                                    anchor: anchor_a2,
+                                    first_position: 16,
+                                    max_nodes: 8,
+                                    max_depth: 7,
+                                    speculative: true,
+                                    token_history: &hist_a2,
+                                    params: &greedy_params,
+                                    suppressed_open_token: None,
+                                    stop_tokens: &[63],
+                                    rng: Some(&mut rng2 as &mut dyn rand::Rng),
+                                },
+                            ];
+                            inner.try_verify_scheduled_multi_lane_tree(&mut reqs)
+                        })
+                    })
+                })
+            };
+            assert!(
+                wave_res.is_err(),
+                "use_gpu_tree={use_gpu_tree}: expected injected mid-wave failure after layer 3"
+            );
+
+            // Verify token counts rewound, BOTH tail blocks returned to the allocator,
+            // AND zero abandoned lazy pool writes or prefill workspaces survived!
+            {
+                let coord = &inner.paged.as_ref().unwrap().coordinator;
+                assert_eq!(coord.request_token_count_all(seq_a1).unwrap(), 16);
+                assert_eq!(coord.request_token_count_all(seq_a2).unwrap(), 16);
+                let full = coord.full_adapter();
+                let swa = coord.sliding_adapter().unwrap();
+                assert_eq!(
+                    full.block_telemetry().unwrap().free_blocks,
+                    2,
+                    "use_gpu_tree={use_gpu_tree}: rolled-back Full tail blocks must be freed after clean GPU fence"
+                );
+                assert_eq!(
+                    swa.block_telemetry().unwrap().free_blocks,
+                    2,
+                    "use_gpu_tree={use_gpu_tree}: rolled-back SWA tail blocks must be freed after clean GPU fence"
+                );
+                assert!(
+                    full.pending_pool_write_arrays_for_eval().is_empty(),
+                    "use_gpu_tree={use_gpu_tree}: multi-lane rollback must discard abandoned lazy Full KV writes"
+                );
+                assert!(
+                    swa.pending_pool_write_arrays_for_eval().is_empty(),
+                    "use_gpu_tree={use_gpu_tree}: multi-lane rollback must discard abandoned lazy SWA KV writes"
+                );
+                assert!(
+                    !full.has_prefill_workspace_for_test(),
+                    "use_gpu_tree={use_gpu_tree}: multi-lane rollback must clear Full prefill_workspaces"
+                );
+                assert!(
+                    !swa.has_prefill_workspace_for_test(),
+                    "use_gpu_tree={use_gpu_tree}: multi-lane rollback must clear SWA prefill_workspaces"
+                );
+            }
+
+            // Peers `seq_peer1` & `seq_peer2` allocate those EXACT 2 freed Full + 2 freed SWA
+            // physical tail blocks (`free_blocks == 0` proves exact physical block reuse!)
+            // and populate them with clean reference KV bytes.
+            let reused_blocks = {
+                let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+                let mut ids = Vec::with_capacity(2);
+                for peer in [seq_peer1, seq_peer2] {
+                    coord.reset_scheduled_request(peer).unwrap();
+                    coord.record_tokens_all(peer, &prompt_peer).unwrap();
+                    let full = coord.full_adapter();
+                    let swa = coord.sliding_adapter().unwrap();
+                    let b_full = full.block_table_for(peer).unwrap().blocks()[0].block_id;
+                    let b_swa = swa.block_table_for(peer).unwrap().blocks()[0].block_id;
+                    let full_refs: Vec<(&[u8], &[u8])> = ref_full_block_bytes
+                        .iter()
+                        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                        .collect();
+                    let swa_refs: Vec<(&[u8], &[u8])> = ref_swa_block_bytes
+                        .iter()
+                        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                        .collect();
+                    full.layer_kv_pool()
+                        .write_block_all_layers(b_full, &full_refs)
+                        .unwrap();
+                    swa.layer_kv_pool()
+                        .write_block_all_layers(b_swa, &swa_refs)
+                        .unwrap();
+                    ids.push((b_full, b_swa));
+                }
+                assert_eq!(
+                    coord.full_adapter().block_telemetry().unwrap().free_blocks,
+                    0,
+                    "peers must have reused both freed Full physical tail blocks"
+                );
+                assert_eq!(
+                    coord
+                        .sliding_adapter()
+                        .unwrap()
+                        .block_telemetry()
+                        .unwrap()
+                        .free_blocks,
+                    0,
+                    "peers must have reused both freed SWA physical tail blocks"
+                );
+                ids
+            };
+
+            // Evaluate any pending pool writes and synchronize: if any abandoned lazy write
+            // survived rollback, it would clobber the reused physical blocks right here!
+            {
+                let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+                coord.eval_pending_pool_writes_all().unwrap();
+                mlx_core::array::synchronize();
+                for &(b_full, b_swa) in &reused_blocks {
+                    let actual_full = coord
+                        .full_adapter()
+                        .layer_kv_pool()
+                        .read_block_all_layers(b_full)
+                        .unwrap();
+                    let actual_swa = coord
+                        .sliding_adapter()
+                        .unwrap()
+                        .layer_kv_pool()
+                        .read_block_all_layers(b_swa)
+                        .unwrap();
+                    assert_eq!(
+                        actual_full, ref_full_block_bytes,
+                        "use_gpu_tree={use_gpu_tree}: reused Full KV block {b_full} must be bit-exact"
+                    );
+                    assert_eq!(
+                        actual_swa, ref_swa_block_bytes,
+                        "use_gpu_tree={use_gpu_tree}: reused SWA KV block {b_swa} must be bit-exact"
+                    );
+                }
+            }
+
+            // Release `seq_peer2` to give `seq_peer1` 1 fresh block for decode token 16,
+            // then run a live 1D decode step on `seq_peer1` against its reused blocks.
+            inner
+                .paged
+                .as_mut()
+                .unwrap()
+                .coordinator
+                .release_request_all(seq_peer2)
+                .unwrap();
+            let actual_decode_logits = step_1d_decode_logits(&mut inner, seq_peer1, 5);
+            let max_err = actual_decode_logits
+                .iter()
+                .zip(&ref_decode_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                max_err < 0.01,
+                "use_gpu_tree={use_gpu_tree}: seq_peer1 decode logits on reused KV blocks diverged: max_err={max_err}"
+            );
+            let (reused_full_id, reused_swa_id) = reused_blocks[0];
+            {
+                let coord = &inner.paged.as_ref().unwrap().coordinator;
+                assert_eq!(
+                    coord
+                        .full_adapter()
+                        .layer_kv_pool()
+                        .read_block_all_layers(reused_full_id)
+                        .unwrap(),
+                    ref_full_block_bytes,
+                    "use_gpu_tree={use_gpu_tree}: reused Full KV block must stay bit-exact after live decode"
+                );
+                assert_eq!(
+                    coord
+                        .sliding_adapter()
+                        .unwrap()
+                        .layer_kv_pool()
+                        .read_block_all_layers(reused_swa_id)
+                        .unwrap(),
+                    ref_swa_block_bytes,
+                    "use_gpu_tree={use_gpu_tree}: reused SWA KV block must stay bit-exact after live decode"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multi_lane_verify_tree_rollback_quarantines_tail_blocks_on_gpu_fence_failure() {
+        use mlx_core::engine::extract_chat_params;
+        use mlx_core::engine::hybrid_scheduler::ScheduledMultiLaneTreeLaneRequest;
+        use mlx_core::engine::types::ChatConfig;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::{
+            fail_next_multi_lane_verify_tree_after_layer_for_test, with_muse_gpu_tree_override,
+            with_muse_verify_tree_fixed_rows, with_muse_verify_tree_override,
+        };
+        use rand::{SeedableRng, rngs::StdRng};
+
+        struct FailLayerGuard;
+        impl Drop for FailLayerGuard {
+            fn drop(&mut self) {
+                fail_next_multi_lane_verify_tree_after_layer_for_test(None);
+            }
+        }
+
+        let Some((mut inner, _ref_inner)) = make_d128_tree_pair_with_top_k(5911, true, false, 16)
+        else {
+            return;
+        };
+
+        let seq_a1 = 1211u32;
+        let seq_a2 = 1212u32;
+        let prompt_a1: Vec<u32> = (0..16).map(|i| ((i * 5 + 3) % 58) as u32 + 1).collect();
+        let prompt_a2: Vec<u32> = (0..16).map(|i| ((i * 7 + 5) % 58) as u32 + 1).collect();
+        let anchor_a1 = argmax_of(&seed_d128(&mut inner, seq_a1, &prompt_a1, true));
+        let anchor_a2 = argmax_of(&seed_d128(&mut inner, seq_a2, &prompt_a2, true));
+        let mut hist_a1 = prompt_a1.clone();
+        hist_a1.push(anchor_a1);
+        let mut hist_a2 = prompt_a2.clone();
+        hist_a2.push(anchor_a2);
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.eval_pending_pool_writes_all().unwrap();
+            mlx_core::array::synchronize();
+        }
+
+        // Pin Full & SWA down to exactly 2 free blocks (1 tail block per lane).
+        {
+            let full = inner.paged.as_mut().unwrap().coordinator.full_adapter_mut();
+            let bs = full.block_size() as usize;
+            let mut filler_seq = 1260u32;
+            loop {
+                let free = full.block_telemetry().unwrap().free_blocks;
+                if free <= 2 {
+                    break;
+                }
+                let take = (free - 2).min(24);
+                full.begin_request(filler_seq).unwrap();
+                full.record_tokens_for(filler_seq, &vec![4u32; take as usize * bs])
+                    .unwrap();
+                filler_seq += 1;
+            }
+            assert_eq!(full.block_telemetry().unwrap().free_blocks, 2);
+        }
+        pin_swa_free_blocks_down_to(&mut inner, 2, 1270);
+
+        let mut greedy_params = extract_chat_params(&ChatConfig {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+        greedy_params.mtp_depth = 8;
+        let mut rng1 = StdRng::seed_from_u64(0x5911_0001);
+        let mut rng2 = StdRng::seed_from_u64(0x5911_0002);
+
+        // Fail mid-wave after layer 3 AND inject GPU rollback fence failure.
+        let wave_res = {
+            let _fail_guard = FailLayerGuard;
+            fail_next_multi_lane_verify_tree_after_layer_for_test(Some(3));
+            let _fail_fence = mlx_core::array::fail_native_call_at(
+                "muse_multi_lane_tree_rollback",
+                "simulated GPU rollback fence failure",
+            );
+            with_muse_verify_tree_override(Some(true), || {
+                with_muse_gpu_tree_override(Some(true), || {
+                    with_muse_verify_tree_fixed_rows(Some(8), || {
+                        let mut reqs = vec![
+                            ScheduledMultiLaneTreeLaneRequest {
+                                seq_id: seq_a1,
+                                anchor: anchor_a1,
+                                first_position: 16,
+                                max_nodes: 8,
+                                max_depth: 7,
+                                speculative: true,
+                                token_history: &hist_a1,
+                                params: &greedy_params,
+                                suppressed_open_token: None,
+                                stop_tokens: &[63],
+                                rng: Some(&mut rng1 as &mut dyn rand::Rng),
+                            },
+                            ScheduledMultiLaneTreeLaneRequest {
+                                seq_id: seq_a2,
+                                anchor: anchor_a2,
+                                first_position: 16,
+                                max_nodes: 8,
+                                max_depth: 7,
+                                speculative: true,
+                                token_history: &hist_a2,
+                                params: &greedy_params,
+                                suppressed_open_token: None,
+                                stop_tokens: &[63],
+                                rng: Some(&mut rng2 as &mut dyn rand::Rng),
+                            },
+                        ];
+                        inner.try_verify_scheduled_multi_lane_tree(&mut reqs)
+                    })
+                })
+            })
+        };
+        assert!(wave_res.is_err());
+
+        // Lazy writes and prefill_workspaces MUST still be discarded, token counts
+        // rewound, AND the 2 affected tail blocks on each group MUST be quarantined
+        // rather than freed back to BlockAllocator!
+        {
+            let coord = &inner.paged.as_ref().unwrap().coordinator;
+            assert_eq!(coord.request_token_count_all(seq_a1).unwrap(), 16);
+            assert_eq!(coord.request_token_count_all(seq_a2).unwrap(), 16);
+            let full = coord.full_adapter();
+            let swa = coord.sliding_adapter().unwrap();
+            assert!(full.pending_pool_write_arrays_for_eval().is_empty());
+            assert!(swa.pending_pool_write_arrays_for_eval().is_empty());
+            assert!(!full.has_prefill_workspace_for_test());
+            assert!(!swa.has_prefill_workspace_for_test());
+            assert!(full.is_gpu_sync_faulted_for_test());
+            assert!(swa.is_gpu_sync_faulted_for_test());
+            assert_eq!(
+                full.quarantined_block_count_for_test(),
+                2,
+                "failed GPU fence must quarantine both Full tail blocks"
+            );
+            assert_eq!(
+                swa.quarantined_block_count_for_test(),
+                2,
+                "failed GPU fence must quarantine both SWA tail blocks"
+            );
+            assert_eq!(
+                full.block_telemetry().unwrap().free_blocks,
+                0,
+                "quarantined Full tail blocks must NOT return to free pool"
+            );
+            assert_eq!(
+                swa.block_telemetry().unwrap().free_blocks,
+                0,
+                "quarantined SWA tail blocks must NOT return to free pool"
+            );
+        }
+
+        // Even after releasing both failed lanes, the quarantined tail blocks stay
+        // out of the allocator free list (only the 2 pre-wave blocks return).
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.release_request_all(seq_a1).unwrap();
+            coord.release_request_all(seq_a2).unwrap();
+            let full = coord.full_adapter();
+            let swa = coord.sliding_adapter().unwrap();
+            assert_eq!(full.quarantined_block_count_for_test(), 2);
+            assert_eq!(swa.quarantined_block_count_for_test(), 2);
+            assert_eq!(full.block_telemetry().unwrap().free_blocks, 2);
+            assert_eq!(swa.block_telemetry().unwrap().free_blocks, 2);
+        }
+
+        // A full cache purge once the GPU stream syncs cleanly reclaims the quarantine.
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.release_all_and_purge().unwrap();
+            assert_eq!(coord.full_adapter().quarantined_block_count_for_test(), 0);
+            assert_eq!(
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .quarantined_block_count_for_test(),
+                0
+            );
+            assert!(!coord.full_adapter().is_gpu_sync_faulted_for_test());
+        }
+    }
+
+    #[test]
+    fn multi_lane_verify_tree_commit_swa_settle_failure_drops_full_compaction_before_peer_reuse() {
+        use mlx_core::engine::extract_chat_params;
+        use mlx_core::engine::hybrid_scheduler::{
+            ScheduledMultiLaneTreeCommit, ScheduledMultiLaneTreeLaneRequest,
+        };
+        use mlx_core::engine::types::ChatConfig;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::{
+            with_muse_gpu_tree_override, with_muse_verify_tree_fixed_rows,
+            with_muse_verify_tree_override,
+        };
+        use rand::{SeedableRng, rngs::StdRng};
+        use std::collections::HashSet;
+
+        if !(mlx_core::accelerator::supports_async_overlap()
+            || mlx_core::accelerator::cuda_ops_available())
+        {
+            return;
+        }
+
+        let Some((mut inner, mut ref_inner)) =
+            make_d128_tree_pair_with_top_k(5921, true, false, 16)
+        else {
+            return;
+        };
+
+        let seq_a1 = 1301u32;
+        let seq_a2 = 1302u32;
+        let peer_seqs = [1303u32, 1304, 1305, 1306];
+        // `anchor_pos = 46` (block_size = 16, sliding_window = 32):
+        // - At pre-Step-1 anchor 46: `(46 - 32) / 16 = 0` -> zero prunable SWA blocks,
+        //   so the pre-Step-1 zero-sync SWA prune does NOT fire.
+        // - After Step 1 non-contiguous commit `[0, 2, 3, 4]` (`keep = 4`, `committed = 50`):
+        //   `(50 - 32) / 16 = 1` -> Step 3 MUST call `settle_sliding_kv_only`, AFTER
+        //   Step 1 has queued cross-block (`48 -> 47`) and intra-block (`49 -> 48`,
+        //   `50 -> 49`) lazy KV compaction writes on BOTH Full INT8 and SWA BF16!
+        let prompt_a1: Vec<u32> = (0..46).map(|i| ((i * 5 + 3) % 58) as u32 + 1).collect();
+        let prompt_a2: Vec<u32> = (0..46).map(|i| ((i * 7 + 5) % 58) as u32 + 1).collect();
+        // 32 tokens = 2 full blocks (<= sliding_window = 32, so zero SWA pruning on ref).
+        let prompt_peer: Vec<u32> = (0..32).map(|i| ((i * 11 + 9) % 58) as u32 + 1).collect();
+
+        // Clean reference 2-block KV bytes + follow-up decode logits for `peer_seqs[0]`.
+        let _ = seed_d128(&mut ref_inner, peer_seqs[0], &prompt_peer, false);
+        let (ref_full_blocks, ref_swa_blocks) = {
+            let coord = &mut ref_inner.paged.as_mut().unwrap().coordinator;
+            coord.eval_pending_pool_writes_all().unwrap();
+            let full = coord.full_adapter();
+            let swa = coord.sliding_adapter().unwrap();
+            let full_ids: Vec<u32> = full
+                .block_table_for(peer_seqs[0])
+                .unwrap()
+                .blocks()
+                .iter()
+                .map(|b| b.block_id)
+                .collect();
+            let swa_ids: Vec<u32> = swa
+                .block_table_for(peer_seqs[0])
+                .unwrap()
+                .blocks()
+                .iter()
+                .map(|b| b.block_id)
+                .collect();
+            assert_eq!(full_ids.len(), 2);
+            assert_eq!(swa_ids.len(), 2);
+            let full_bytes: Vec<_> = full_ids
+                .iter()
+                .map(|&id| full.layer_kv_pool().read_block_all_layers(id).unwrap())
+                .collect();
+            let swa_bytes: Vec<_> = swa_ids
+                .iter()
+                .map(|&id| swa.layer_kv_pool().read_block_all_layers(id).unwrap())
+                .collect();
+            (full_bytes, swa_bytes)
+        };
+        let ref_decode_logits = step_1d_decode_logits(&mut ref_inner, peer_seqs[0], 5);
+
+        let anchor_a1 = argmax_of(&seed_d128(&mut inner, seq_a1, &prompt_a1, true));
+        let anchor_a2 = argmax_of(&seed_d128(&mut inner, seq_a2, &prompt_a2, true));
+        let mut hist_a1 = prompt_a1.clone();
+        hist_a1.push(anchor_a1);
+        let mut hist_a2 = prompt_a2.clone();
+        hist_a2.push(anchor_a2);
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.eval_pending_pool_writes_all().unwrap();
+            mlx_core::array::synchronize();
+        }
+
+        let mut greedy_params = extract_chat_params(&ChatConfig {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+        greedy_params.mtp_depth = 8;
+        let mut rng1 = StdRng::seed_from_u64(0x5921_0001);
+        let mut rng2 = StdRng::seed_from_u64(0x5921_0002);
+
+        // Open a 2-lane VerifyTree wave (`tree_len = 8` per lane -> 4 blocks per lane).
+        let wave_out = with_muse_verify_tree_override(Some(true), || {
+            with_muse_gpu_tree_override(Some(true), || {
+                with_muse_verify_tree_fixed_rows(Some(8), || {
+                    let mut reqs = vec![
+                        ScheduledMultiLaneTreeLaneRequest {
+                            seq_id: seq_a1,
+                            anchor: anchor_a1,
+                            first_position: 46,
+                            max_nodes: 8,
+                            max_depth: 7,
+                            speculative: true,
+                            token_history: &hist_a1,
+                            params: &greedy_params,
+                            suppressed_open_token: None,
+                            stop_tokens: &[63],
+                            rng: Some(&mut rng1 as &mut dyn rand::Rng),
+                        },
+                        ScheduledMultiLaneTreeLaneRequest {
+                            seq_id: seq_a2,
+                            anchor: anchor_a2,
+                            first_position: 46,
+                            max_nodes: 8,
+                            max_depth: 7,
+                            speculative: true,
+                            token_history: &hist_a2,
+                            params: &greedy_params,
+                            suppressed_open_token: None,
+                            stop_tokens: &[63],
+                            rng: Some(&mut rng2 as &mut dyn rand::Rng),
+                        },
+                    ];
+                    inner
+                        .try_verify_scheduled_multi_lane_tree(&mut reqs)
+                        .unwrap()
+                })
+            })
+        })
+        .expect("2-lane VerifyTree wave must run");
+        assert_eq!(wave_out.len(), 2);
+        assert!(wave_out[0].is_ok());
+        assert!(wave_out[1].is_ok());
+
+        // Pin BOTH Full and SWA down to 0 free blocks so:
+        // 1. `!swa_has_free_headroom(needed_headroom)` triggers Step 3 `settle_sliding_kv_only`,
+        // 2. After releasing `seq_a1` and `seq_a2`, ONLY their 8 physical blocks (including
+        //    all 4 compaction-targeted Full & SWA blocks `[2, 3]`) are free for peers!
+        {
+            let full = inner.paged.as_mut().unwrap().coordinator.full_adapter_mut();
+            let bs = full.block_size() as usize;
+            let mut filler_seq = 1380u32;
+            loop {
+                let free = full.block_telemetry().unwrap().free_blocks;
+                if free == 0 {
+                    break;
+                }
+                let take = free.min(24);
+                full.begin_request(filler_seq).unwrap();
+                full.record_tokens_for(filler_seq, &vec![4u32; take as usize * bs])
+                    .unwrap();
+                filler_seq += 1;
+            }
+            assert_eq!(full.block_telemetry().unwrap().free_blocks, 0);
+        }
+        pin_swa_free_blocks_down_to(&mut inner, 0, 1370);
+
+        let (touched_full_ids, touched_swa_ids): (HashSet<u32>, HashSet<u32>) = {
+            let coord = &inner.paged.as_ref().unwrap().coordinator;
+            let full = coord.full_adapter();
+            let swa = coord.sliding_adapter().unwrap();
+            let mut full_set = HashSet::new();
+            let mut swa_set = HashSet::new();
+            for seq in [seq_a1, seq_a2] {
+                let f_blocks = full.block_table_for(seq).unwrap().blocks();
+                let s_blocks = swa.block_table_for(seq).unwrap().blocks();
+                assert_eq!(f_blocks.len(), 4);
+                assert_eq!(s_blocks.len(), 4);
+                full_set.insert(f_blocks[2].block_id);
+                full_set.insert(f_blocks[3].block_id);
+                swa_set.insert(s_blocks[2].block_id);
+                swa_set.insert(s_blocks[3].block_id);
+            }
+            assert_eq!(full_set.len(), 4);
+            assert_eq!(swa_set.len(), 4);
+            (full_set, swa_set)
+        };
+
+        // Commit non-contiguous `[0, 2, 3, 4]` on both lanes while injecting an SWA
+        // settle failure in Step 3 right AFTER Step 1 queued Full + SWA KV compaction!
+        let keep_nodes = [0usize, 2, 3, 4];
+        let emitted = [1u32, 2, 3, 4];
+        let commits = [
+            ScheduledMultiLaneTreeCommit {
+                seq_id: seq_a1,
+                keep_nodes: &keep_nodes,
+                is_contiguous_prefix: false,
+                emitted_tokens: &emitted,
+            },
+            ScheduledMultiLaneTreeCommit {
+                seq_id: seq_a2,
+                keep_nodes: &keep_nodes,
+                is_contiguous_prefix: false,
+                emitted_tokens: &emitted,
+            },
+        ];
+        let commit_err = {
+            let _fail_swa_settle = mlx_core::array::fail_native_call_at(
+                "eval_pending_pool_writes",
+                "simulated SWA settle failure",
+            );
+            inner
+                .commit_scheduled_multi_lane_verify_tree(&commits)
+                .expect_err("expected injected Step 3 SWA settle failure")
+        };
+        assert!(
+            commit_err.reason.contains("simulated SWA settle failure"),
+            "expected injected SWA settle error, got: {}",
+            commit_err.reason
+        );
+
+        // Unified commit-abort cleanup MUST have dropped ALL abandoned Full + SWA
+        // compaction writes, cleared prefill_workspaces, invalidated draft states,
+        // rewound tokens to 46, and released both newly allocated tail blocks!
+        {
+            let coord = &inner.paged.as_ref().unwrap().coordinator;
+            assert_eq!(coord.request_token_count_all(seq_a1).unwrap(), 46);
+            assert_eq!(coord.request_token_count_all(seq_a2).unwrap(), 46);
+            let full = coord.full_adapter();
+            let swa = coord.sliding_adapter().unwrap();
+            assert!(
+                full.pending_pool_write_arrays_for_eval().is_empty(),
+                "Step 3 SWA settle failure MUST drop abandoned Full compaction lazy writes"
+            );
+            assert!(
+                swa.pending_pool_write_arrays_for_eval().is_empty(),
+                "Step 3 SWA settle failure MUST drop abandoned SWA compaction lazy writes"
+            );
+            assert!(!full.has_prefill_workspace_for_test());
+            assert!(!swa.has_prefill_workspace_for_test());
+            assert_eq!(full.block_telemetry().unwrap().free_blocks, 2);
+            assert_eq!(swa.block_telemetry().unwrap().free_blocks, 2);
+        }
+        assert!(!inner.has_scheduled_dflash_state(seq_a1));
+        assert!(!inner.has_scheduled_dflash_state(seq_a2));
+
+        // Release both failed lanes (scheduler teardown) -> all 8 blocks return.
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.release_request_all(seq_a1).unwrap();
+            coord.release_request_all(seq_a2).unwrap();
+            assert_eq!(
+                coord.full_adapter().block_telemetry().unwrap().free_blocks,
+                8
+            );
+            assert_eq!(
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .block_telemetry()
+                    .unwrap()
+                    .free_blocks,
+                8
+            );
+        }
+
+        // Allocate 4 peers (2 blocks each = 8 blocks total -> `free_blocks == 0`),
+        // proving peers reuse EVERY SINGLE physical page targeted by Step 1 compaction!
+        let peer_blocks: Vec<(Vec<u32>, Vec<u32>)> = {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            let mut allocated_full = HashSet::new();
+            let mut allocated_swa = HashSet::new();
+            let mut per_peer = Vec::with_capacity(peer_seqs.len());
+            for &peer in &peer_seqs {
+                coord.reset_scheduled_request(peer).unwrap();
+                coord.record_tokens_all(peer, &prompt_peer).unwrap();
+                let full = coord.full_adapter();
+                let swa = coord.sliding_adapter().unwrap();
+                let f_ids: Vec<u32> = full
+                    .block_table_for(peer)
+                    .unwrap()
+                    .blocks()
+                    .iter()
+                    .map(|b| b.block_id)
+                    .collect();
+                let s_ids: Vec<u32> = swa
+                    .block_table_for(peer)
+                    .unwrap()
+                    .blocks()
+                    .iter()
+                    .map(|b| b.block_id)
+                    .collect();
+                for (slot_idx, &b_full) in f_ids.iter().enumerate() {
+                    let refs: Vec<(&[u8], &[u8])> = ref_full_blocks[slot_idx]
+                        .iter()
+                        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                        .collect();
+                    full.layer_kv_pool()
+                        .write_block_all_layers(b_full, &refs)
+                        .unwrap();
+                    allocated_full.insert(b_full);
+                }
+                for (slot_idx, &b_swa) in s_ids.iter().enumerate() {
+                    let refs: Vec<(&[u8], &[u8])> = ref_swa_blocks[slot_idx]
+                        .iter()
+                        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                        .collect();
+                    swa.layer_kv_pool()
+                        .write_block_all_layers(b_swa, &refs)
+                        .unwrap();
+                    allocated_swa.insert(b_swa);
+                }
+                per_peer.push((f_ids, s_ids));
+            }
+            assert_eq!(
+                coord.full_adapter().block_telemetry().unwrap().free_blocks,
+                0
+            );
+            assert_eq!(
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .block_telemetry()
+                    .unwrap()
+                    .free_blocks,
+                0
+            );
+            assert!(
+                touched_full_ids.is_subset(&allocated_full),
+                "peers must reuse all 4 compaction-targeted Full physical blocks"
+            );
+            assert!(
+                touched_swa_ids.is_subset(&allocated_swa),
+                "peers must reuse all 4 compaction-targeted SWA physical blocks"
+            );
+            per_peer
+        };
+
+        // Evaluate pending pool writes & synchronize: any surviving lazy Full/SWA
+        // compaction graph would clobber the reused peer physical blocks right here!
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.eval_pending_pool_writes_all().unwrap();
+            mlx_core::array::synchronize();
+            for (f_ids, s_ids) in &peer_blocks {
+                for (slot_idx, &b_full) in f_ids.iter().enumerate() {
+                    let actual = coord
+                        .full_adapter()
+                        .layer_kv_pool()
+                        .read_block_all_layers(b_full)
+                        .unwrap();
+                    assert_eq!(
+                        actual, ref_full_blocks[slot_idx],
+                        "reused Full KV block {b_full} must be bit-exact after Step 3 abort"
+                    );
+                }
+                for (slot_idx, &b_swa) in s_ids.iter().enumerate() {
+                    let actual = coord
+                        .sliding_adapter()
+                        .unwrap()
+                        .layer_kv_pool()
+                        .read_block_all_layers(b_swa)
+                        .unwrap();
+                    assert_eq!(
+                        actual, ref_swa_blocks[slot_idx],
+                        "reused SWA KV block {b_swa} must be bit-exact after Step 3 abort"
+                    );
+                }
+            }
+        }
+
+        // Release `peer_seqs[3]` so `peer_seqs[0]` has a fresh block for token 32,
+        // then verify live 1D decode logit parity and bit-exact KV persistence!
+        inner
+            .paged
+            .as_mut()
+            .unwrap()
+            .coordinator
+            .release_request_all(peer_seqs[3])
+            .unwrap();
+        let actual_decode_logits = step_1d_decode_logits(&mut inner, peer_seqs[0], 5);
+        let max_err = actual_decode_logits
+            .iter()
+            .zip(&ref_decode_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_err < 0.01,
+            "peer decode logits on reused KV blocks diverged after Step 3 abort: max_err={max_err}"
+        );
+        {
+            let coord = &inner.paged.as_ref().unwrap().coordinator;
+            let (f_ids, s_ids) = &peer_blocks[0];
+            for (slot_idx, &b_full) in f_ids.iter().enumerate() {
+                assert_eq!(
+                    coord
+                        .full_adapter()
+                        .layer_kv_pool()
+                        .read_block_all_layers(b_full)
+                        .unwrap(),
+                    ref_full_blocks[slot_idx],
+                    "reused Full KV block {b_full} must remain bit-exact after live decode"
+                );
+            }
+            for (slot_idx, &b_swa) in s_ids.iter().enumerate() {
+                assert_eq!(
+                    coord
+                        .sliding_adapter()
+                        .unwrap()
+                        .layer_kv_pool()
+                        .read_block_all_layers(b_swa)
+                        .unwrap(),
+                    ref_swa_blocks[slot_idx],
+                    "reused SWA KV block {b_swa} must remain bit-exact after live decode"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multi_lane_verify_tree_rollback_quarantines_anchor_lookahead_and_tail_blocks_on_gpu_fence_failure()
+     {
+        use mlx_core::engine::extract_chat_params;
+        use mlx_core::engine::hybrid_scheduler::ScheduledMultiLaneTreeLaneRequest;
+        use mlx_core::engine::types::ChatConfig;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::{
+            fail_next_multi_lane_verify_tree_after_layer_for_test,
+            take_muse_multi_lane_early_submit_count, with_muse_gpu_tree_override,
+            with_muse_verify_tree_fixed_rows, with_muse_verify_tree_override,
+        };
+        use rand::{SeedableRng, rngs::StdRng};
+
+        if !(mlx_core::accelerator::supports_async_overlap()
+            || mlx_core::accelerator::cuda_ops_available())
+        {
+            return;
+        }
+
+        struct FailLayerGuard;
+        impl Drop for FailLayerGuard {
+            fn drop(&mut self) {
+                fail_next_multi_lane_verify_tree_after_layer_for_test(None);
+            }
+        }
+
+        // 20-layer fixture (`n_layers = 20 > 16`) triggers REAL production layer-8
+        // early submission (`muse_multi_lane_verify_tree_early_submit`) across BOTH
+        // Full (layers 3, 7) and SWA (layers 0,1,2,4,5,6) KV pools before layer 10 fails!
+        let Some((mut inner, _ref_inner)) =
+            make_d128_tree_pair_with_layers(5912, true, false, 16, 20)
+        else {
+            return;
+        };
+
+        let seq_a1 = 1311u32;
+        let seq_a2 = 1312u32;
+        let seq_peer = 1313u32;
+        let seq_peer_oom = 1314u32;
+        // Unaligned anchor (`28 = 1 * 16 + 12`, `anchor_pos % 16 == 12 != 0`):
+        // - block 0 (`0..16`): untouched full prefix block (MUST free on release)
+        // - block 1 (`16..28`): partially filled anchor block (MUST quarantine!)
+        // - block 2 (`32..48`):
+        //   * on `seq_a1`: newly allocated tail block (`>= prior_blocks`, MUST quarantine!)
+        //   * on `seq_a2`: pre-reserved lookahead block (`< prior_blocks`, MUST quarantine!)
+        let prompt_a1: Vec<u32> = (0..28).map(|i| ((i * 5 + 3) % 58) as u32 + 1).collect();
+        let prompt_a2: Vec<u32> = (0..28).map(|i| ((i * 7 + 5) % 58) as u32 + 1).collect();
+        let anchor_a1 = argmax_of(&seed_d128(&mut inner, seq_a1, &prompt_a1, true));
+        let anchor_a2 = argmax_of(&seed_d128(&mut inner, seq_a2, &prompt_a2, true));
+        let mut hist_a1 = prompt_a1.clone();
+        hist_a1.push(anchor_a1);
+        let mut hist_a2 = prompt_a2.clone();
+        hist_a2.push(anchor_a2);
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.eval_pending_pool_writes_all().unwrap();
+            mlx_core::array::synchronize();
+            // Pre-reserve 8 lookahead rows on `seq_a2` (`28 + 8 = 36 -> 3` blocks) so
+            // block 2 is already in `seq_a2`'s block table at index `< prior_blocks`!
+            assert_eq!(coord.reserve_rows_all(seq_a2, 8).unwrap(), 2);
+        }
+
+        // Capture pre-wave physical block IDs for both lanes.
+        let (
+            a1_prefix_full,
+            a1_anchor_full,
+            a2_prefix_full,
+            a2_anchor_full,
+            a2_lookahead_full,
+            a1_prefix_swa,
+            a1_anchor_swa,
+            a2_prefix_swa,
+            a2_anchor_swa,
+            a2_lookahead_swa,
+        ) = {
+            let coord = &inner.paged.as_ref().unwrap().coordinator;
+            let full = coord.full_adapter();
+            let swa = coord.sliding_adapter().unwrap();
+            let a1_f = full.block_table_for(seq_a1).unwrap().blocks();
+            let a2_f = full.block_table_for(seq_a2).unwrap().blocks();
+            let a1_s = swa.block_table_for(seq_a1).unwrap().blocks();
+            let a2_s = swa.block_table_for(seq_a2).unwrap().blocks();
+            assert_eq!(a1_f.len(), 2);
+            assert_eq!(a2_f.len(), 3);
+            assert_eq!(a1_s.len(), 2);
+            assert_eq!(a2_s.len(), 3);
+            (
+                a1_f[0].block_id,
+                a1_f[1].block_id,
+                a2_f[0].block_id,
+                a2_f[1].block_id,
+                a2_f[2].block_id,
+                a1_s[0].block_id,
+                a1_s[1].block_id,
+                a2_s[0].block_id,
+                a2_s[1].block_id,
+                a2_s[2].block_id,
+            )
+        };
+
+        // Pin Full & SWA down to EXACTLY 1 free block (the single newly allocated tail
+        // block `seq_a1` needs for `28 + 8 = 36`; `seq_a2` already has its lookahead block).
+        {
+            let full = inner.paged.as_mut().unwrap().coordinator.full_adapter_mut();
+            let bs = full.block_size() as usize;
+            let mut filler_seq = 1360u32;
+            loop {
+                let free = full.block_telemetry().unwrap().free_blocks;
+                if free <= 1 {
+                    break;
+                }
+                let take = (free - 1).min(24);
+                full.begin_request(filler_seq).unwrap();
+                full.record_tokens_for(filler_seq, &vec![4u32; take as usize * bs])
+                    .unwrap();
+                filler_seq += 1;
+            }
+            assert_eq!(full.block_telemetry().unwrap().free_blocks, 1);
+        }
+        pin_swa_free_blocks_down_to(&mut inner, 1, 1390);
+
+        let mut greedy_params = extract_chat_params(&ChatConfig {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+        greedy_params.mtp_depth = 8;
+        let mut rng1 = StdRng::seed_from_u64(0x5912_0001);
+        let mut rng2 = StdRng::seed_from_u64(0x5912_0002);
+
+        let _ = take_muse_multi_lane_early_submit_count();
+        let wave_res = {
+            let _fail_guard = FailLayerGuard;
+            fail_next_multi_lane_verify_tree_after_layer_for_test(Some(10));
+            let _fail_fence = mlx_core::array::fail_native_call_at(
+                "muse_multi_lane_tree_rollback",
+                "simulated GPU rollback fence failure",
+            );
+            with_muse_verify_tree_override(Some(true), || {
+                with_muse_gpu_tree_override(Some(true), || {
+                    with_muse_verify_tree_fixed_rows(Some(8), || {
+                        let mut reqs = vec![
+                            ScheduledMultiLaneTreeLaneRequest {
+                                seq_id: seq_a1,
+                                anchor: anchor_a1,
+                                first_position: 28,
+                                max_nodes: 8,
+                                max_depth: 7,
+                                speculative: true,
+                                token_history: &hist_a1,
+                                params: &greedy_params,
+                                suppressed_open_token: None,
+                                stop_tokens: &[63],
+                                rng: Some(&mut rng1 as &mut dyn rand::Rng),
+                            },
+                            ScheduledMultiLaneTreeLaneRequest {
+                                seq_id: seq_a2,
+                                anchor: anchor_a2,
+                                first_position: 28,
+                                max_nodes: 8,
+                                max_depth: 7,
+                                speculative: true,
+                                token_history: &hist_a2,
+                                params: &greedy_params,
+                                suppressed_open_token: None,
+                                stop_tokens: &[63],
+                                rng: Some(&mut rng2 as &mut dyn rand::Rng),
+                            },
+                        ];
+                        inner.try_verify_scheduled_multi_lane_tree(&mut reqs)
+                    })
+                })
+            })
+        };
+        assert!(wave_res.is_err());
+        assert_eq!(
+            take_muse_multi_lane_early_submit_count(),
+            1,
+            "20-layer fixture must execute real layer-8 early submission before layer-10 failure"
+        );
+
+        let (q_full, q_swa) = {
+            let coord = &inner.paged.as_ref().unwrap().coordinator;
+            assert_eq!(coord.request_token_count_all(seq_a1).unwrap(), 28);
+            assert_eq!(coord.request_token_count_all(seq_a2).unwrap(), 28);
+            let full = coord.full_adapter();
+            let swa = coord.sliding_adapter().unwrap();
+            assert_eq!(full.block_table_for(seq_a1).unwrap().num_blocks(), 2);
+            assert_eq!(full.block_table_for(seq_a2).unwrap().num_blocks(), 3);
+            assert_eq!(swa.block_table_for(seq_a1).unwrap().num_blocks(), 2);
+            assert_eq!(swa.block_table_for(seq_a2).unwrap().num_blocks(), 3);
+            assert!(full.is_gpu_sync_faulted_for_test());
+            assert!(swa.is_gpu_sync_faulted_for_test());
+            assert_eq!(
+                full.quarantined_block_count_for_test(),
+                4,
+                "failed fence must quarantine both partial anchors, pre-reserved lookahead, and tail block on Full"
+            );
+            assert_eq!(
+                swa.quarantined_block_count_for_test(),
+                4,
+                "failed fence must quarantine both partial anchors, pre-reserved lookahead, and tail block on SWA"
+            );
+            let q_full = full.quarantined_block_ids_for_test();
+            let q_swa = swa.quarantined_block_ids_for_test();
+            assert_eq!(q_full.len(), 4);
+            assert_eq!(q_swa.len(), 4);
+            for id in [a1_anchor_full, a2_anchor_full, a2_lookahead_full] {
+                assert!(q_full.contains(&id), "Full quarantine missed block {id}");
+            }
+            for id in [a1_prefix_full, a2_prefix_full] {
+                assert!(
+                    !q_full.contains(&id),
+                    "untouched Full prefix block {id} must not be quarantined"
+                );
+            }
+            for id in [a1_anchor_swa, a2_anchor_swa, a2_lookahead_swa] {
+                assert!(q_swa.contains(&id), "SWA quarantine missed block {id}");
+            }
+            for id in [a1_prefix_swa, a2_prefix_swa] {
+                assert!(
+                    !q_swa.contains(&id),
+                    "untouched SWA prefix block {id} must not be quarantined"
+                );
+            }
+            assert_eq!(full.block_telemetry().unwrap().free_blocks, 0);
+            assert_eq!(swa.block_telemetry().unwrap().free_blocks, 0);
+            (q_full, q_swa)
+        };
+
+        // Request teardown (`release_request_all`) MUST keep ALL 4 anchor/lookahead/tail
+        // block IDs out of `BlockAllocator`'s free list (only the 2 untouched prefix blocks
+        // return!) and any new peer MUST receive strictly disjoint physical `block_id`s!
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.release_request_all(seq_a1).unwrap();
+            coord.release_request_all(seq_a2).unwrap();
+            assert_eq!(coord.full_adapter().quarantined_block_count_for_test(), 4);
+            assert_eq!(
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .quarantined_block_count_for_test(),
+                4
+            );
+            assert_eq!(
+                coord.full_adapter().block_telemetry().unwrap().free_blocks,
+                2,
+                "release_request_all must return ONLY the 2 untouched Full prefix blocks"
+            );
+            assert_eq!(
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .block_telemetry()
+                    .unwrap()
+                    .free_blocks,
+                2,
+                "release_request_all must return ONLY the 2 untouched SWA prefix blocks"
+            );
+
+            coord.reset_scheduled_request(seq_peer).unwrap();
+            coord.record_tokens_all(seq_peer, &[7u32; 32]).unwrap();
+            assert_eq!(
+                coord.full_adapter().block_telemetry().unwrap().free_blocks,
+                0
+            );
+            assert_eq!(
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .block_telemetry()
+                    .unwrap()
+                    .free_blocks,
+                0
+            );
+            for block in coord
+                .full_adapter()
+                .block_table_for(seq_peer)
+                .unwrap()
+                .blocks()
+            {
+                assert!(
+                    !q_full.contains(&block.block_id),
+                    "new peer allocated quarantined Full block_id {}",
+                    block.block_id
+                );
+            }
+            for block in coord
+                .sliding_adapter()
+                .unwrap()
+                .block_table_for(seq_peer)
+                .unwrap()
+                .blocks()
+            {
+                assert!(
+                    !q_swa.contains(&block.block_id),
+                    "new peer allocated quarantined SWA block_id {}",
+                    block.block_id
+                );
+            }
+            // No quarantined block may be handed out to another peer.
+            coord.reset_scheduled_request(seq_peer_oom).unwrap();
+            assert!(
+                coord.record_tokens_all(seq_peer_oom, &[9u32; 16]).is_err(),
+                "quarantined anchor/lookahead/tail blocks must remain unallocatable"
+            );
+        }
+
+        // Once the GPU stream fence succeeds, `release_all_and_purge()` cleanly reclaims
+        // every quarantined block with zero refcount leak and zero double-free!
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.release_all_and_purge().unwrap();
+            let full = coord.full_adapter();
+            let swa = coord.sliding_adapter().unwrap();
+            assert_eq!(full.quarantined_block_count_for_test(), 0);
+            assert!(full.quarantined_block_ids_for_test().is_empty());
+            assert_eq!(swa.quarantined_block_count_for_test(), 0);
+            assert!(swa.quarantined_block_ids_for_test().is_empty());
+            assert!(!full.is_gpu_sync_faulted_for_test());
+            assert!(!swa.is_gpu_sync_faulted_for_test());
+            assert_eq!(
+                full.block_telemetry().unwrap().free_blocks,
+                64,
+                "release_all_and_purge must reclaim all 64 Full blocks cleanly"
+            );
+            assert_eq!(
+                swa.block_telemetry().unwrap().free_blocks,
+                63,
+                "release_all_and_purge must reclaim all 63 non-null SWA blocks cleanly"
+            );
+        }
+    }
+
+    #[test]
+    fn solo_verify_tree_commit_submit_and_fallback_failure_rolls_back_before_peer_reuse() {
+        use mlx_core::engine::extract_chat_params;
+        use mlx_core::engine::hybrid_scheduler::ScheduledSoloTreeVerifyRequest;
+        use mlx_core::engine::types::ChatConfig;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::{
+            with_muse_verify_tree_fixed_rows, with_muse_verify_tree_override,
+        };
+        use rand::{SeedableRng, rngs::StdRng};
+        use std::collections::HashSet;
+
+        if !(mlx_core::accelerator::supports_async_overlap()
+            || mlx_core::accelerator::cuda_ops_available())
+        {
+            return;
+        }
+
+        let Some((mut inner, mut ref_inner)) =
+            make_d128_tree_pair_with_top_k(5931, true, false, 16)
+        else {
+            return;
+        };
+
+        let seq_a = 1401u32;
+        let seq_peer = 1402u32;
+        // `anchor_pos = 14` (`block_size = 16`, `sliding_window = 32`):
+        // - Pre-wave `seq_a` owns 1 block (`block 0`: tokens `0..14`).
+        // - An 8-row VerifyTree allocates 1 new tail block (`block 1`: tokens `16..22`).
+        // - Non-contiguous commit `[0, 2, 3, ...]` copies `16 -> 15` (cross-block:
+        //   block 1 -> block 0) and intra-block slots on BOTH Full INT8 & SWA BF16!
+        // - Committed length `<= 18 <= sliding_window (32)` so Step 3 skips SWA-only
+        //   sync and BOTH Full INT8 and SWA BF16 reach Step 4 with lazy compaction writes.
+        let prompt_a: Vec<u32> = (0..14).map(|i| ((i * 5 + 3) % 58) as u32 + 1).collect();
+        let prompt_peer: Vec<u32> = (0..32).map(|i| ((i * 11 + 7) % 58) as u32 + 1).collect();
+
+        // Build clean reference 2-block KV bytes + follow-up decode logits for `seq_peer`.
+        let _ = seed_d128(&mut ref_inner, seq_peer, &prompt_peer, false);
+        let (ref_full_blocks, ref_swa_blocks) = {
+            let coord = &mut ref_inner.paged.as_mut().unwrap().coordinator;
+            coord.eval_pending_pool_writes_all().unwrap();
+            let full = coord.full_adapter();
+            let swa = coord.sliding_adapter().unwrap();
+            let f_ids: Vec<u32> = full
+                .block_table_for(seq_peer)
+                .unwrap()
+                .blocks()
+                .iter()
+                .map(|b| b.block_id)
+                .collect();
+            let s_ids: Vec<u32> = swa
+                .block_table_for(seq_peer)
+                .unwrap()
+                .blocks()
+                .iter()
+                .map(|b| b.block_id)
+                .collect();
+            assert_eq!(f_ids.len(), 2);
+            assert_eq!(s_ids.len(), 2);
+            let f_bytes: Vec<_> = f_ids
+                .iter()
+                .map(|&id| full.layer_kv_pool().read_block_all_layers(id).unwrap())
+                .collect();
+            let s_bytes: Vec<_> = s_ids
+                .iter()
+                .map(|&id| swa.layer_kv_pool().read_block_all_layers(id).unwrap())
+                .collect();
+            (f_bytes, s_bytes)
+        };
+        let ref_decode_logits = step_1d_decode_logits(&mut ref_inner, seq_peer, 5);
+
+        // --- Subcase A: Sampled CB A/B path — CB B + KV fallback both fail (clean fence) ---
+        let anchor_a = argmax_of(&seed_d128(&mut inner, seq_a, &prompt_a, true));
+        let mut hist_a = prompt_a.clone();
+        hist_a.push(anchor_a);
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.eval_pending_pool_writes_all().unwrap();
+            mlx_core::array::synchronize();
+        }
+
+        let mut sampled_params = extract_chat_params(&ChatConfig {
+            temperature: Some(0.8),
+            ..Default::default()
+        });
+        sampled_params.mtp_depth = 8;
+        let mut rng_a = StdRng::seed_from_u64(0x5931_0001);
+
+        let verify_res = with_muse_verify_tree_override(Some(true), || {
+            with_muse_verify_tree_fixed_rows(Some(8), || {
+                inner
+                    .try_verify_scheduled_solo_tree(ScheduledSoloTreeVerifyRequest {
+                        seq_id: seq_a,
+                        anchor: anchor_a,
+                        first_position: 14,
+                        max_nodes: 8,
+                        max_depth: 7,
+                        token_history: &hist_a,
+                        params: &sampled_params,
+                        suppressed_open_token: None,
+                        stop_tokens: &[63],
+                        rng: &mut rng_a,
+                    })
+                    .unwrap()
+            })
+        })
+        .expect("sampled solo VerifyTree must run");
+        assert!(
+            inner.has_open_solo_tree_for_test(seq_a),
+            "open_solo_tree must be present before commit"
+        );
+        let tree_nodes = verify_res.tree.tree_nodes;
+        assert!(
+            tree_nodes >= 4,
+            "expected sampled solo tree with >= 4 nodes, got {tree_nodes}"
+        );
+        let keep_nodes: Vec<usize> = std::iter::once(0).chain(2..tree_nodes.min(5)).collect();
+        let emitted: Vec<u32> = (1..=keep_nodes.len() as u32).collect();
+
+        // Pin Full & SWA down to 0 free blocks so releasing `seq_a` exposes ONLY
+        // `seq_a`'s 2 compaction-touched blocks for exact physical reuse by `seq_peer`.
+        let full_filler_last = {
+            let full = inner.paged.as_mut().unwrap().coordinator.full_adapter_mut();
+            let bs = full.block_size() as usize;
+            let mut filler_seq = 1460u32;
+            loop {
+                let free = full.block_telemetry().unwrap().free_blocks;
+                if free == 0 {
+                    break;
+                }
+                let take = free.min(24);
+                full.begin_request(filler_seq).unwrap();
+                full.record_tokens_for(filler_seq, &vec![4u32; take as usize * bs])
+                    .unwrap();
+                filler_seq += 1;
+            }
+            assert_eq!(full.block_telemetry().unwrap().free_blocks, 0);
+            filler_seq - 1
+        };
+        pin_swa_free_blocks_down_to(&mut inner, 0, 1470);
+
+        let (touched_full_ids, touched_swa_ids): (HashSet<u32>, HashSet<u32>) = {
+            let coord = &inner.paged.as_ref().unwrap().coordinator;
+            let f_blocks = coord
+                .full_adapter()
+                .block_table_for(seq_a)
+                .unwrap()
+                .blocks();
+            let s_blocks = coord
+                .sliding_adapter()
+                .unwrap()
+                .block_table_for(seq_a)
+                .unwrap()
+                .blocks();
+            assert_eq!(f_blocks.len(), 2);
+            assert_eq!(s_blocks.len(), 2);
+            (
+                f_blocks.iter().map(|b| b.block_id).collect(),
+                s_blocks.iter().map(|b| b.block_id).collect(),
+            )
+        };
+
+        let commit_err = {
+            let _fail_both = mlx_core::array::fail_native_calls_at(&[
+                (
+                    "muse_solo_tree_commit_kv_window",
+                    "simulated solo sampled CB B failure",
+                ),
+                (
+                    "muse_scheduled_solo_tree_kv_fallback",
+                    "simulated solo KV fallback failure",
+                ),
+            ]);
+            with_muse_verify_tree_override(Some(true), || {
+                inner
+                    .commit_scheduled_solo_verify_tree_with_continue(
+                        seq_a,
+                        &keep_nodes,
+                        false,
+                        &emitted,
+                        true,
+                    )
+                    .expect_err("expected terminal solo KV fallback failure")
+            })
+        };
+        assert!(
+            commit_err
+                .reason
+                .contains("simulated solo KV fallback failure"),
+            "unexpected error: {}",
+            commit_err.reason
+        );
+
+        assert!(
+            !inner.has_open_solo_tree_for_test(seq_a),
+            "open_solo_tree must be consumed on terminal commit failure"
+        );
+        assert!(
+            !inner.has_scheduled_dflash_state(seq_a),
+            "draft state must be cleared on terminal solo commit failure"
+        );
+        assert_eq!(inner.prefetched_tree_lattice_key(seq_a), None);
+        assert_eq!(inner.draft_window_bounds_for_test(seq_a), None);
+        {
+            let coord = &inner.paged.as_ref().unwrap().coordinator;
+            assert_eq!(coord.request_token_count_all(seq_a).unwrap(), 14);
+            let full = coord.full_adapter();
+            let swa = coord.sliding_adapter().unwrap();
+            assert!(
+                full.pending_pool_write_arrays_for_eval().is_empty(),
+                "terminal solo commit failure must drop abandoned Full compaction writes"
+            );
+            assert!(
+                swa.pending_pool_write_arrays_for_eval().is_empty(),
+                "terminal solo commit failure must drop abandoned SWA compaction writes"
+            );
+            assert!(!full.has_prefill_workspace_for_test());
+            assert!(!swa.has_prefill_workspace_for_test());
+            assert_eq!(full.block_table_for(seq_a).unwrap().num_blocks(), 1);
+            assert_eq!(swa.block_table_for(seq_a).unwrap().num_blocks(), 1);
+            assert_eq!(full.block_telemetry().unwrap().free_blocks, 1);
+            assert_eq!(swa.block_telemetry().unwrap().free_blocks, 1);
+        }
+
+        // Release `seq_a` -> ONLY its 2 compaction-touched blocks are free; `seq_peer`
+        // MUST allocate both exact physical pages and keep reference KV bit-exact!
+        let (peer_full_ids, peer_swa_ids) = {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.release_request_all(seq_a).unwrap();
+            assert_eq!(
+                coord.full_adapter().block_telemetry().unwrap().free_blocks,
+                2
+            );
+            assert_eq!(
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .block_telemetry()
+                    .unwrap()
+                    .free_blocks,
+                2
+            );
+            coord.reset_scheduled_request(seq_peer).unwrap();
+            coord.record_tokens_all(seq_peer, &prompt_peer).unwrap();
+            let full = coord.full_adapter();
+            let swa = coord.sliding_adapter().unwrap();
+            let f_ids: Vec<u32> = full
+                .block_table_for(seq_peer)
+                .unwrap()
+                .blocks()
+                .iter()
+                .map(|b| b.block_id)
+                .collect();
+            let s_ids: Vec<u32> = swa
+                .block_table_for(seq_peer)
+                .unwrap()
+                .blocks()
+                .iter()
+                .map(|b| b.block_id)
+                .collect();
+            let f_set: HashSet<u32> = f_ids.iter().copied().collect();
+            let s_set: HashSet<u32> = s_ids.iter().copied().collect();
+            assert_eq!(
+                f_set, touched_full_ids,
+                "peer must reuse both compaction-touched Full physical blocks"
+            );
+            assert_eq!(
+                s_set, touched_swa_ids,
+                "peer must reuse both compaction-touched SWA physical blocks"
+            );
+            for (slot_idx, &b_full) in f_ids.iter().enumerate() {
+                let refs: Vec<(&[u8], &[u8])> = ref_full_blocks[slot_idx]
+                    .iter()
+                    .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                    .collect();
+                full.layer_kv_pool()
+                    .write_block_all_layers(b_full, &refs)
+                    .unwrap();
+            }
+            for (slot_idx, &b_swa) in s_ids.iter().enumerate() {
+                let refs: Vec<(&[u8], &[u8])> = ref_swa_blocks[slot_idx]
+                    .iter()
+                    .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                    .collect();
+                swa.layer_kv_pool()
+                    .write_block_all_layers(b_swa, &refs)
+                    .unwrap();
+            }
+            (f_ids, s_ids)
+        };
+
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.eval_pending_pool_writes_all().unwrap();
+            mlx_core::array::synchronize();
+            for (slot_idx, &b_full) in peer_full_ids.iter().enumerate() {
+                assert_eq!(
+                    coord
+                        .full_adapter()
+                        .layer_kv_pool()
+                        .read_block_all_layers(b_full)
+                        .unwrap(),
+                    ref_full_blocks[slot_idx],
+                    "reused Full KV block {b_full} must be bit-exact (zero stale compaction replay)"
+                );
+            }
+            for (slot_idx, &b_swa) in peer_swa_ids.iter().enumerate() {
+                assert_eq!(
+                    coord
+                        .sliding_adapter()
+                        .unwrap()
+                        .layer_kv_pool()
+                        .read_block_all_layers(b_swa)
+                        .unwrap(),
+                    ref_swa_blocks[slot_idx],
+                    "reused SWA KV block {b_swa} must be bit-exact (zero stale compaction replay)"
+                );
+            }
+            // Free filler blocks so `seq_peer` has room for decode token 32.
+            coord
+                .full_adapter_mut()
+                .release_request_for(full_filler_last)
+                .unwrap();
+            coord
+                .sliding_adapter_mut()
+                .unwrap()
+                .release_request_for(1470)
+                .unwrap();
+        }
+        let actual_decode_logits = step_1d_decode_logits(&mut inner, seq_peer, 5);
+        let max_err = actual_decode_logits
+            .iter()
+            .zip(&ref_decode_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_err < 0.01,
+            "peer decode logits on reused KV blocks diverged after solo CB B rollback: max_err={max_err}"
+        );
+
+        // --- Subcase B: Sampled CB A + KV fallback + rollback fence ALL fail -> quarantine ---
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.release_all_and_purge().unwrap();
+        }
+        let seq_b = 1403u32;
+        let anchor_b = argmax_of(&seed_d128(&mut inner, seq_b, &prompt_a, true));
+        let mut hist_b = prompt_a.clone();
+        hist_b.push(anchor_b);
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.eval_pending_pool_writes_all().unwrap();
+            mlx_core::array::synchronize();
+        }
+        let mut rng_b = StdRng::seed_from_u64(0x5931_0002);
+        let verify_b = with_muse_verify_tree_override(Some(true), || {
+            with_muse_verify_tree_fixed_rows(Some(8), || {
+                inner
+                    .try_verify_scheduled_solo_tree(ScheduledSoloTreeVerifyRequest {
+                        seq_id: seq_b,
+                        anchor: anchor_b,
+                        first_position: 14,
+                        max_nodes: 8,
+                        max_depth: 7,
+                        token_history: &hist_b,
+                        params: &sampled_params,
+                        suppressed_open_token: None,
+                        stop_tokens: &[63],
+                        rng: &mut rng_b,
+                    })
+                    .unwrap()
+            })
+        })
+        .expect("sampled solo VerifyTree B must run");
+        let keep_b: Vec<usize> = std::iter::once(0)
+            .chain(2..verify_b.tree.tree_nodes.min(5))
+            .collect();
+        let emit_b: Vec<u32> = (1..=keep_b.len() as u32).collect();
+        let (b_full_ids, b_swa_ids): (HashSet<u32>, HashSet<u32>) = {
+            let coord = &inner.paged.as_ref().unwrap().coordinator;
+            (
+                coord
+                    .full_adapter()
+                    .block_table_for(seq_b)
+                    .unwrap()
+                    .blocks()
+                    .iter()
+                    .map(|b| b.block_id)
+                    .collect(),
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .block_table_for(seq_b)
+                    .unwrap()
+                    .blocks()
+                    .iter()
+                    .map(|b| b.block_id)
+                    .collect(),
+            )
+        };
+        assert_eq!(b_full_ids.len(), 2);
+        assert_eq!(b_swa_ids.len(), 2);
+
+        let commit_b_err = {
+            let _fail_all = mlx_core::array::fail_native_calls_at(&[
+                (
+                    "muse_solo_tree_commit_draft_ahead",
+                    "simulated solo sampled CB A failure",
+                ),
+                (
+                    "muse_scheduled_solo_tree_kv_fallback",
+                    "simulated solo CB A KV fallback failure",
+                ),
+                (
+                    "muse_solo_tree_commit_rollback",
+                    "simulated solo commit rollback fence failure",
+                ),
+            ]);
+            with_muse_verify_tree_override(Some(true), || {
+                inner
+                    .commit_scheduled_solo_verify_tree_with_continue(
+                        seq_b, &keep_b, false, &emit_b, true,
+                    )
+                    .expect_err("expected terminal CB A KV fallback failure")
+            })
+        };
+        assert!(
+            commit_b_err
+                .reason
+                .contains("simulated solo CB A KV fallback failure"),
+            "unexpected error: {}",
+            commit_b_err.reason
+        );
+        assert!(!inner.has_open_solo_tree_for_test(seq_b));
+        assert!(!inner.has_scheduled_dflash_state(seq_b));
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            assert_eq!(coord.request_token_count_all(seq_b).unwrap(), 14);
+            let full = coord.full_adapter();
+            let swa = coord.sliding_adapter().unwrap();
+            assert!(full.pending_pool_write_arrays_for_eval().is_empty());
+            assert!(swa.pending_pool_write_arrays_for_eval().is_empty());
+            assert!(full.is_gpu_sync_faulted_for_test());
+            assert!(swa.is_gpu_sync_faulted_for_test());
+            assert_eq!(
+                full.quarantined_block_ids_for_test(),
+                b_full_ids,
+                "failed commit rollback fence must quarantine both partial anchor and detached tail on Full"
+            );
+            assert_eq!(
+                swa.quarantined_block_ids_for_test(),
+                b_swa_ids,
+                "failed commit rollback fence must quarantine both partial anchor and detached tail on SWA"
+            );
+            coord.release_request_all(seq_b).unwrap();
+            assert_eq!(
+                coord.full_adapter().block_telemetry().unwrap().free_blocks,
+                62,
+                "quarantined Full blocks must remain pinned out of free list after release_request_all"
+            );
+            assert_eq!(
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .block_telemetry()
+                    .unwrap()
+                    .free_blocks,
+                61,
+                "quarantined SWA blocks must remain pinned out of free list after release_request_all"
+            );
+            coord.release_all_and_purge().unwrap();
+        }
+
+        // --- Subcase C: Single-CB merged path (greedy) primary + KV fallback both fail ---
+        let seq_c = 1404u32;
+        let anchor_c = argmax_of(&seed_d128(&mut inner, seq_c, &prompt_a, true));
+        let mut hist_c = prompt_a.clone();
+        hist_c.push(anchor_c);
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.eval_pending_pool_writes_all().unwrap();
+            mlx_core::array::synchronize();
+        }
+        let mut greedy_params = extract_chat_params(&ChatConfig {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+        greedy_params.mtp_depth = 8;
+        let mut rng_c = StdRng::seed_from_u64(0x5931_0003);
+        let verify_c = with_muse_verify_tree_override(Some(true), || {
+            with_muse_verify_tree_fixed_rows(Some(8), || {
+                inner
+                    .try_verify_scheduled_solo_tree(ScheduledSoloTreeVerifyRequest {
+                        seq_id: seq_c,
+                        anchor: anchor_c,
+                        first_position: 14,
+                        max_nodes: 8,
+                        max_depth: 7,
+                        token_history: &hist_c,
+                        params: &greedy_params,
+                        suppressed_open_token: None,
+                        stop_tokens: &[63],
+                        rng: &mut rng_c,
+                    })
+                    .unwrap()
+            })
+        })
+        .expect("greedy solo VerifyTree C must run");
+        let keep_c: Vec<usize> = std::iter::once(0)
+            .chain(2..verify_c.tree.tree_nodes.min(5))
+            .collect();
+        let emit_c: Vec<u32> = (1..=keep_c.len() as u32).collect();
+        let commit_c_err = {
+            let _fail_merged = mlx_core::array::fail_native_calls_at(&[
+                (
+                    "muse_scheduled_solo_tree_commit_async",
+                    "simulated solo merged async failure",
+                ),
+                (
+                    "muse_scheduled_solo_tree_kv_fallback",
+                    "simulated solo merged KV fallback failure",
+                ),
+            ]);
+            with_muse_verify_tree_override(Some(true), || {
+                inner
+                    .commit_scheduled_solo_verify_tree_with_continue(
+                        seq_c, &keep_c, false, &emit_c, true,
+                    )
+                    .expect_err("expected terminal merged KV fallback failure")
+            })
+        };
+        assert!(
+            commit_c_err
+                .reason
+                .contains("simulated solo merged KV fallback failure"),
+            "unexpected error: {}",
+            commit_c_err.reason
+        );
+        assert!(!inner.has_open_solo_tree_for_test(seq_c));
+        assert!(!inner.has_scheduled_dflash_state(seq_c));
+        {
+            let coord = &inner.paged.as_ref().unwrap().coordinator;
+            assert_eq!(coord.request_token_count_all(seq_c).unwrap(), 14);
+            assert!(
+                coord
+                    .full_adapter()
+                    .pending_pool_write_arrays_for_eval()
+                    .is_empty()
+            );
+            assert!(
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .pending_pool_write_arrays_for_eval()
+                    .is_empty()
+            );
+            assert_eq!(
+                coord
+                    .full_adapter()
+                    .block_table_for(seq_c)
+                    .unwrap()
+                    .num_blocks(),
+                1
+            );
+            assert_eq!(
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .block_table_for(seq_c)
+                    .unwrap()
+                    .num_blocks(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn transient_rollback_fence_failure_quarantines_blocks_and_recovers_via_scheduler_boundary() {
+        use mlx_core::disk_tier::state_disk::Tick;
+        use mlx_core::engine::extract_chat_params;
+        use mlx_core::engine::hybrid_scheduler::{
+            HybridSchedulerBackend, ScheduledSoloTreeVerifyRequest,
+        };
+        use mlx_core::engine::types::ChatConfig;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::{
+            with_muse_verify_tree_fixed_rows, with_muse_verify_tree_override,
+        };
+        use rand::{SeedableRng, rngs::StdRng};
+        use std::sync::Arc;
+
+        // Growable KV pools: initial = 64 blocks, max = 76 blocks (3 grow steps of 4).
+        let Some((mut inner, _ref_inner)) =
+            make_d128_tree_pair_with_capacity(5941, true, false, 16, 4, 64, 76)
+        else {
+            return;
+        };
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.full_adapter_mut().set_extent_growth(4);
+            coord
+                .full_adapter_mut()
+                .set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+            let swa = coord.sliding_adapter_mut().unwrap();
+            swa.set_extent_growth(4);
+            swa.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+            assert_eq!(coord.full_adapter().block_capacity(), 64);
+            assert_eq!(coord.sliding_adapter().unwrap().block_capacity(), 64);
+        }
+
+        let prompt: Vec<u32> = (0..28).map(|i| ((i * 5 + 3) % 58) as u32 + 1).collect();
+        let mut greedy_params = extract_chat_params(&ChatConfig {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+        greedy_params.mtp_depth = 8;
+
+        let open_and_abort_with_failed_fence =
+            |inner: &mut MuseGlimmerInner, seq: u32, seed: u64| {
+                let anchor = argmax_of(&seed_d128(inner, seq, &prompt, true));
+                let mut hist = prompt.clone();
+                hist.push(anchor);
+                {
+                    let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+                    coord.eval_pending_pool_writes_all().unwrap();
+                    mlx_core::array::synchronize();
+                }
+                let mut rng = StdRng::seed_from_u64(seed);
+                with_muse_verify_tree_override(Some(true), || {
+                    with_muse_verify_tree_fixed_rows(Some(8), || {
+                        inner
+                            .try_verify_scheduled_solo_tree(ScheduledSoloTreeVerifyRequest {
+                                seq_id: seq,
+                                anchor,
+                                first_position: 28,
+                                max_nodes: 8,
+                                max_depth: 7,
+                                token_history: &hist,
+                                params: &greedy_params,
+                                suppressed_open_token: None,
+                                stop_tokens: &[63],
+                                rng: &mut rng,
+                            })
+                            .unwrap()
+                            .expect("solo VerifyTree must open")
+                    })
+                });
+                {
+                    let _fail_fence = mlx_core::array::fail_native_call_at(
+                        "muse_solo_tree_rollback",
+                        "simulated transient rollback fence failure",
+                    );
+                    inner.abort_scheduled_solo_verify_tree(seq);
+                }
+            };
+
+        // --- Phase 1: One-shot rollback fence failure quarantines touched blocks and blocks try_grow_pool ---
+        let seq_1 = 1501u32;
+        open_and_abort_with_failed_fence(&mut inner, seq_1, 0x5941_0001);
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            assert!(coord.has_quarantined_blocks_any());
+            assert_eq!(coord.full_adapter().quarantined_block_count_for_test(), 2);
+            assert_eq!(
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .quarantined_block_count_for_test(),
+                2
+            );
+            assert!(coord.full_adapter().is_gpu_sync_faulted_for_test());
+            assert!(
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .is_gpu_sync_faulted_for_test()
+            );
+            assert!(
+                !coord.full_adapter_mut().try_grow_pool(4),
+                "try_grow_pool on Full must stay blocked while quarantined"
+            );
+            assert!(
+                !coord.sliding_adapter_mut().unwrap().try_grow_pool(4),
+                "try_grow_pool on SWA must stay blocked while quarantined"
+            );
+            assert_eq!(coord.full_adapter().block_capacity(), 64);
+            assert_eq!(coord.sliding_adapter().unwrap().block_capacity(), 64);
+
+            coord.release_request_all(seq_1).unwrap();
+            assert_eq!(
+                coord.full_adapter().block_telemetry().unwrap().free_blocks,
+                62,
+                "2 quarantined Full blocks must stay out of free_blocks after release_request_all"
+            );
+            assert_eq!(
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .block_telemetry()
+                    .unwrap()
+                    .free_blocks,
+                61,
+                "2 quarantined SWA blocks must stay out of free_blocks after release_request_all"
+            );
+        }
+
+        // --- Phase 2: Failing `release_request_and_purge_prefix_cache` fence returns Err and retains pins ---
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            let purge_err = {
+                let _fail_purge = mlx_core::array::fail_native_call_at(
+                    "paged_kv_quarantine_release",
+                    "simulated persistent purge fence failure",
+                );
+                coord
+                    .full_adapter_mut()
+                    .release_request_and_purge_prefix_cache()
+                    .expect_err("failing quarantine release fence must return Err, not false Ok")
+            };
+            assert!(
+                purge_err.contains("simulated persistent purge fence failure"),
+                "unexpected purge error: {purge_err}"
+            );
+            let full = coord.full_adapter_mut();
+            assert_eq!(full.quarantined_block_count_for_test(), 2);
+            assert_eq!(full.block_telemetry().unwrap().free_blocks, 62);
+            assert!(full.is_gpu_sync_faulted_for_test());
+            assert!(!full.try_grow_pool(4));
+        }
+
+        // --- Phase 3: Failing recovery retains pins; subsequent healthy `try_recover_quarantined_blocks_all` recovers all ---
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            let rec_err = {
+                let _fail_rec = mlx_core::array::fail_native_call_at(
+                    "paged_kv_quarantine_recovery",
+                    "simulated transient recovery fence failure",
+                );
+                coord
+                    .try_recover_quarantined_blocks_all()
+                    .expect_err("recovery must propagate first group's fence failure")
+            };
+            assert!(
+                rec_err.contains("simulated transient recovery fence failure"),
+                "unexpected recovery error: {rec_err}"
+            );
+            // Group 0 (Full) retained its pins; Group 1 (SWA) recovered after the one-shot fault.
+            assert_eq!(coord.full_adapter().quarantined_block_count_for_test(), 2);
+            assert!(coord.full_adapter().is_gpu_sync_faulted_for_test());
+            assert_eq!(
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .quarantined_block_count_for_test(),
+                0
+            );
+            assert!(
+                !coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .is_gpu_sync_faulted_for_test()
+            );
+
+            let freed = coord
+                .try_recover_quarantined_blocks_all()
+                .expect("healthy fence must release remaining Full quarantine pins");
+            assert_eq!(freed, 2);
+            assert!(!coord.has_quarantined_blocks_any());
+            assert_eq!(coord.full_adapter().quarantined_block_count_for_test(), 0);
+            assert_eq!(
+                coord.full_adapter().block_telemetry().unwrap().free_blocks,
+                64
+            );
+            assert_eq!(
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .block_telemetry()
+                    .unwrap()
+                    .free_blocks,
+                63
+            );
+            assert!(!coord.full_adapter().is_gpu_sync_faulted_for_test());
+            assert!(
+                coord.full_adapter_mut().try_grow_pool(4),
+                "Full try_grow_pool must succeed after quarantine recovery"
+            );
+            assert!(
+                coord.sliding_adapter_mut().unwrap().try_grow_pool(4),
+                "SWA try_grow_pool must succeed after quarantine recovery"
+            );
+            assert_eq!(coord.full_adapter().block_capacity(), 68);
+            assert_eq!(coord.sliding_adapter().unwrap().block_capacity(), 68);
+
+            // Fast path with zero quarantined blocks must not invoke GPU sync.
+            let _must_not_sync = mlx_core::array::fail_native_call_at(
+                "paged_kv_quarantine_recovery",
+                "fast path must not synchronize when no blocks are quarantined",
+            );
+            assert_eq!(coord.try_recover_quarantined_blocks_all().unwrap(), 0);
+        }
+
+        // --- Phase 4: Recovery via Muse-Glimmer scheduler step boundary (`tick_state_disk`) ---
+        let seq_2 = 1502u32;
+        open_and_abort_with_failed_fence(&mut inner, seq_2, 0x5941_0002);
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.release_request_all(seq_2).unwrap();
+            assert!(coord.has_quarantined_blocks_any());
+            assert_eq!(coord.full_adapter().quarantined_block_count_for_test(), 2);
+            assert_eq!(
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .quarantined_block_count_for_test(),
+                2
+            );
+            assert!(!coord.full_adapter_mut().try_grow_pool(4));
+            assert!(!coord.sliding_adapter_mut().unwrap().try_grow_pool(4));
+        }
+
+        // Top-of-pass scheduler boundary recovers quarantined pins even without StateDisk!
+        <MuseGlimmerInner as HybridSchedulerBackend>::tick_state_disk(
+            &mut inner,
+            Tick::Full { command_pages: 0 },
+        );
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            assert!(
+                !coord.has_quarantined_blocks_any(),
+                "scheduler boundary must recover quarantined blocks on all groups"
+            );
+            assert_eq!(
+                coord.full_adapter().block_telemetry().unwrap().free_blocks,
+                68
+            );
+            assert_eq!(
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .block_telemetry()
+                    .unwrap()
+                    .free_blocks,
+                67
+            );
+            assert!(!coord.full_adapter().is_gpu_sync_faulted_for_test());
+            assert!(
+                !coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .is_gpu_sync_faulted_for_test()
+            );
+            assert!(coord.full_adapter_mut().try_grow_pool(4));
+            assert!(coord.sliding_adapter_mut().unwrap().try_grow_pool(4));
+            assert_eq!(coord.full_adapter().block_capacity(), 72);
+            assert_eq!(coord.sliding_adapter().unwrap().block_capacity(), 72);
+        }
+
+        // --- Phase 5: Non-quarantine sync fault stays latched across quarantine recovery ---
+        let seq_3 = 1503u32;
+        {
+            let full = inner.paged.as_mut().unwrap().coordinator.full_adapter_mut();
+            let _fail_grow = mlx_core::array::fail_native_call_at(
+                "paged_kv_pool_grow",
+                "simulated non-quarantine pool grow sync failure",
+            );
+            assert!(!full.try_grow_pool(4));
+            assert!(full.is_gpu_sync_faulted_for_test());
+        }
+        open_and_abort_with_failed_fence(&mut inner, seq_3, 0x5941_0003);
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.release_request_all(seq_3).unwrap();
+            assert_eq!(coord.full_adapter().quarantined_block_count_for_test(), 2);
+            assert_eq!(
+                coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .quarantined_block_count_for_test(),
+                2
+            );
+            assert_eq!(coord.try_recover_quarantined_blocks_all().unwrap(), 4);
+            assert!(!coord.has_quarantined_blocks_any());
+            assert_eq!(
+                coord.full_adapter().block_telemetry().unwrap().free_blocks,
+                72
+            );
+            // SWA had only a quarantine fault -> cleared; Full also had a non-quarantine fault -> stays latched!
+            assert!(
+                !coord
+                    .sliding_adapter()
+                    .unwrap()
+                    .is_gpu_sync_faulted_for_test()
+            );
+            assert!(
+                coord.full_adapter().is_gpu_sync_faulted_for_test(),
+                "quarantine recovery must NOT clear an unrelated non-quarantine sync fault"
+            );
+            assert!(!coord.full_adapter_mut().try_grow_pool(4));
+
+            // Full cache purge clears the non-quarantine latch and restores `try_grow_pool`.
+            coord.release_all_and_purge().unwrap();
+            assert!(!coord.full_adapter().is_gpu_sync_faulted_for_test());
+            assert!(coord.full_adapter_mut().try_grow_pool(4));
+            assert_eq!(coord.full_adapter().block_capacity(), 76);
+        }
+    }
+
+    #[test]
+    fn need_prune_checks_next_chunk_demand_not_entire_remaining_prompt() {
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_d128_tree_inner;
+        use mlx_core::models::muse_glimmer::state_disk::CHECKPOINT_INTERVAL_OVERRIDE;
+        use std::time::{Duration, Instant};
+
+        if !(mlx_core::accelerator::supports_async_overlap()
+            || mlx_core::accelerator::cuda_ops_available())
+        {
+            return;
+        }
+
+        struct CheckpointIntervalGuard(Option<u32>);
+        impl CheckpointIntervalGuard {
+            fn set(interval: Option<u32>) -> Self {
+                let prev = CHECKPOINT_INTERVAL_OVERRIDE.with(|c| c.replace(interval));
+                Self(prev)
+            }
+        }
+        impl Drop for CheckpointIntervalGuard {
+            fn drop(&mut self) {
+                CHECKPOINT_INTERVAL_OVERRIDE.with(|c| c.set(self.0));
+            }
+        }
+
+        let Some(mut inner) = seeded_d128_tree_inner(5951, true, false) else {
+            return;
+        };
+        let _cp_guard = CheckpointIntervalGuard::set(Some(4096));
+        // Configure chunk_size = 32 tokens (2 blocks at bs = 16) while total prompt is
+        // 512 tokens (32 blocks total -> remaining after [0..48) is 29 blocks).
+        inner.set_prefill_chunk_size_for_test(32);
+
+        let work = std::env::temp_dir().join(format!(
+            "mlx-muse-need-prune-next-chunk-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let cache_dir = work.join("cache");
+        let model_dir = work.join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        assert_eq!(
+            inner
+                .attach_persistent_state_disk_for_test(&cache_dir, &model_dir)
+                .unwrap(),
+            0
+        );
+
+        let prompt: Vec<u32> = (0..512).map(|i| ((i * 7 + 3) % 58) as u32 + 1).collect();
+
+        // 1. Scheduled prefill (`finish_muse_prefill_subslice`):
+        // Pin SWA free blocks down to 8 before chunk [0..48):
+        // - Chunk [0..48) consumes 3 SWA blocks -> 5 free blocks remain.
+        // - Remaining prompt is 464 tokens = 29 blocks (>> 5 free blocks!),
+        //   but the NEXT chunk only needs `chunk_size / bs = 32 / 16 = 2` blocks (<= 5 free)!
+        // - Therefore `need_prune` MUST be `false` (no synchronous SWA GPU drain;
+        //   expired block 0 stays unpruned while headroom covers the next chunk).
+        let seq_sched = 1510u32;
+        let prefix = match inner
+            .prepare_scheduled_prefix(seq_sched, &prompt, &[], true, 0, 16)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Ready(p) => p,
+            ScheduledPrefixAdmission::Waiting { .. } => unreachable!(),
+        };
+        inner.activate_paged_seq(seq_sched).unwrap();
+        inner.set_active_scheduled_seqs(&[seq_sched]);
+        pin_swa_free_blocks_down_to(&mut inner, 8, 1580);
+        inner.activate_paged_seq(seq_sched).unwrap();
+
+        assert!(
+            inner
+                .run_scheduled_prefill_slice(
+                    seq_sched,
+                    &prompt,
+                    &prefix,
+                    0,
+                    48,
+                    Stream::default(DeviceType::Gpu),
+                    false,
+                )
+                .unwrap()
+                .is_none()
+        );
+        {
+            let swa = inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .coordinator
+                .sliding_adapter()
+                .unwrap();
+            let null_id = swa.null_block_for_test().unwrap().block_id;
+            let table = swa.block_table_for(seq_sched).unwrap();
+            assert_eq!(swa.block_telemetry().unwrap().free_blocks, 5);
+            assert_ne!(
+                table.blocks()[0].block_id,
+                null_id,
+                "SWA with 5 free blocks (>= 2-block next chunk demand) must NOT force sync prune even when total remaining prompt (29 blocks) exceeds free blocks"
+            );
+        }
+
+        // Next chunks continue cleanly: [48..80) consumes 2 blocks (free=3 >= 2 -> still no prune),
+        // then [80..112) consumes 2 blocks (free=1 < 2 -> NOW need_prune fires and reclaims
+        // all expired blocks cleanly without OOM or pool growth!).
+        assert!(
+            inner
+                .run_scheduled_prefill_slice(
+                    seq_sched,
+                    &prompt,
+                    &prefix,
+                    48,
+                    80,
+                    Stream::default(DeviceType::Gpu),
+                    false,
+                )
+                .unwrap()
+                .is_none()
+        );
+        {
+            let swa = inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .coordinator
+                .sliding_adapter()
+                .unwrap();
+            let null_id = swa.null_block_for_test().unwrap().block_id;
+            assert_eq!(swa.block_telemetry().unwrap().free_blocks, 3);
+            assert_ne!(
+                swa.block_table_for(seq_sched).unwrap().blocks()[0].block_id,
+                null_id,
+                "free=3 >= next_chunk_blocks=2 must still defer SWA prune"
+            );
+        }
+        assert!(
+            inner
+                .run_scheduled_prefill_slice(
+                    seq_sched,
+                    &prompt,
+                    &prefix,
+                    80,
+                    112,
+                    Stream::default(DeviceType::Gpu),
+                    false,
+                )
+                .unwrap()
+                .is_none()
+        );
+        {
+            let swa = inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .coordinator
+                .sliding_adapter()
+                .unwrap();
+            let null_id = swa.null_block_for_test().unwrap().block_id;
+            assert_eq!(
+                swa.block_table_for(seq_sched).unwrap().blocks()[0].block_id,
+                null_id,
+                "once free (1) drops below next_chunk_blocks (2), SWA prune must fire and reclaim expired blocks"
+            );
+            assert!(
+                swa.block_telemetry().unwrap().free_blocks >= 5,
+                "pruning expired prefix blocks must restore SWA free headroom"
+            );
+        }
+        inner.release_scheduled_cache(seq_sched).unwrap();
+
+        // 2. Solo `run_paged_prefill_slice_opt` (`model.rs`):
+        // With ample SWA headroom (`free >= 2`), non-final slice `[0..48)` past
+        // `sliding_window = 32` must stay async and NOT prune block 0 synchronously.
+        let seq_solo = 1511u32;
+        inner.set_active_scheduled_seqs(&[seq_solo]);
+        inner
+            .paged
+            .as_mut()
+            .unwrap()
+            .coordinator
+            .reset_scheduled_request(seq_solo)
+            .unwrap();
+        assert!(
+            inner
+                .run_paged_prefill_slice_opt_for_test(seq_solo, &prompt[0..48], 0, false)
+                .unwrap()
+                .is_none()
+        );
+        {
+            let swa = inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .coordinator
+                .sliding_adapter()
+                .unwrap();
+            let null_id = swa.null_block_for_test().unwrap().block_id;
+            assert_ne!(
+                swa.block_table_for(seq_solo).unwrap().blocks()[0].block_id,
+                null_id,
+                "solo run_paged_prefill_slice_opt with ample SWA headroom must defer SWA prune instead of draining synchronously"
+            );
+        }
+        inner.release_scheduled_cache(seq_solo).unwrap();
+
+        let _ = inner.close_state_disk_for_test(Instant::now() + Duration::from_secs(10));
+        drop(inner);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn need_prune_short_tail_with_active_peer_prunes_swa_for_peer_chunk_headroom() {
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_d128_tree_inner;
+        use mlx_core::models::muse_glimmer::state_disk::CHECKPOINT_INTERVAL_OVERRIDE;
+        use std::time::{Duration, Instant};
+
+        if !(mlx_core::accelerator::supports_async_overlap()
+            || mlx_core::accelerator::cuda_ops_available())
+        {
+            return;
+        }
+
+        struct CheckpointIntervalGuard(Option<u32>);
+        impl CheckpointIntervalGuard {
+            fn set(interval: Option<u32>) -> Self {
+                let prev = CHECKPOINT_INTERVAL_OVERRIDE.with(|c| c.replace(interval));
+                Self(prev)
+            }
+        }
+        impl Drop for CheckpointIntervalGuard {
+            fn drop(&mut self) {
+                CHECKPOINT_INTERVAL_OVERRIDE.with(|c| c.set(self.0));
+            }
+        }
+
+        let Some(mut inner) = seeded_d128_tree_inner(5953, true, false) else {
+            return;
+        };
+        let _cp_guard = CheckpointIntervalGuard::set(Some(4096));
+        // `bs = 16`, `sliding_window = 32`, `chunk_size = 64` (`peer_chunk_blocks = 4`).
+        // Prompt len = 65 (`junction = 64 != 48`): after non-final slice `[0..48)`,
+        // own remaining tail is 17 tokens (`own_next_blocks = 2`), while an active peer
+        // can demand a full `peer_chunk_blocks = 4` chunk.
+        inner.set_prefill_chunk_size_for_test(64);
+
+        let work = std::env::temp_dir().join(format!(
+            "mlx-muse-need-prune-short-tail-peer-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let cache_dir = work.join("cache");
+        let model_dir = work.join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        assert_eq!(
+            inner
+                .attach_persistent_state_disk_for_test(&cache_dir, &model_dir)
+                .unwrap(),
+            0
+        );
+
+        let prompt: Vec<u32> = (0..65).map(|i| ((i * 7 + 5) % 58) as u32 + 1).collect();
+
+        // 1. Concurrent (`active_scheduled_seqs = [seq_sched, peer_seq]`):
+        // Pin SWA free blocks to 8 before `[0..48)`:
+        // - `[0..48)` uses 3 SWA blocks -> 5 free blocks remain.
+        // - `needed_headroom = own_next_blocks (2) + peer_seqs (1) * peer_chunk_blocks (4) = 6 > 5`!
+        //   (Under the buggy `own_next_blocks * active_seqs = 2 * 2 = 4 <= 5`, expired block 0
+        //   was left stranded instead of being pruned for the peer!)
+        let seq_sched = 1610u32;
+        let peer_seq = 1611u32;
+        let prefix = match inner
+            .prepare_scheduled_prefix(seq_sched, &prompt, &[], true, 0, 16)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Ready(p) => p,
+            ScheduledPrefixAdmission::Waiting { .. } => unreachable!(),
+        };
+        inner.activate_paged_seq(seq_sched).unwrap();
+        inner.set_active_scheduled_seqs(&[seq_sched, peer_seq]);
+        pin_swa_free_blocks_down_to(&mut inner, 8, 1680);
+        inner.activate_paged_seq(seq_sched).unwrap();
+
+        assert!(
+            inner
+                .run_scheduled_prefill_slice(
+                    seq_sched,
+                    &prompt,
+                    &prefix,
+                    0,
+                    48,
+                    Stream::default(DeviceType::Gpu),
+                    false,
+                )
+                .unwrap()
+                .is_none()
+        );
+        {
+            let swa = inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .coordinator
+                .sliding_adapter()
+                .unwrap();
+            let null_id = swa.null_block_for_test().unwrap().block_id;
+            assert_eq!(
+                swa.block_table_for(seq_sched).unwrap().blocks()[0].block_id,
+                null_id,
+                "short remaining tail with an active peer must prune expired SWA blocks when free (5) < own_next (2) + peer_chunk (4)"
+            );
+            assert!(
+                swa.block_telemetry().unwrap().free_blocks >= 6,
+                "pruning expired block 0 must restore SWA free headroom for the active peer"
+            );
+        }
+        inner.release_scheduled_cache(seq_sched).unwrap();
+
+        // 2. Solo (`active_scheduled_seqs = [seq_solo]`) with the exact same 8 free blocks:
+        // - `[0..48)` uses 3 SWA blocks -> 5 free blocks remain.
+        // - `needed_headroom = own_next_blocks (2) <= 5` -> must stay async and NOT prune!
+        let seq_solo = 1612u32;
+        let prefix_solo = match inner
+            .prepare_scheduled_prefix(seq_solo, &prompt, &[], true, 0, 16)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Ready(p) => p,
+            ScheduledPrefixAdmission::Waiting { .. } => unreachable!(),
+        };
+        inner.activate_paged_seq(seq_solo).unwrap();
+        inner.set_active_scheduled_seqs(&[seq_solo]);
+        pin_swa_free_blocks_down_to(&mut inner, 8, 1690);
+        inner.activate_paged_seq(seq_solo).unwrap();
+
+        assert!(
+            inner
+                .run_scheduled_prefill_slice(
+                    seq_solo,
+                    &prompt,
+                    &prefix_solo,
+                    0,
+                    48,
+                    Stream::default(DeviceType::Gpu),
+                    false,
+                )
+                .unwrap()
+                .is_none()
+        );
+        {
+            let swa = inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .coordinator
+                .sliding_adapter()
+                .unwrap();
+            let null_id = swa.null_block_for_test().unwrap().block_id;
+            assert_eq!(swa.block_telemetry().unwrap().free_blocks, 5);
+            assert_ne!(
+                swa.block_table_for(seq_solo).unwrap().blocks()[0].block_id,
+                null_id,
+                "solo sequence with free (5) >= own_next_blocks (2) must defer SWA prune"
+            );
+        }
+        inner.release_scheduled_cache(seq_solo).unwrap();
+
+        let _ = inner.close_state_disk_for_test(Instant::now() + Duration::from_secs(10));
+        drop(inner);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn muse_qkv_prep_prefill_hoists_rope_offsets_and_uses_q_shape_carrier_with_exact_parity() {
+        use mlx_core::engine::hybrid_scheduler::ScheduledPrefillPass;
+        use mlx_core::models::muse_glimmer::attention::{
+            take_muse_qkv_prep_call_count, take_prefill_q_carrier_hit_count,
+            take_prefill_rope_offsets_build_count, with_muse_qkv_prep_disabled,
+        };
+
+        let Some((mut fused, mut unfused)) = make_d128_tree_pair(5952, true, false) else {
+            return;
+        };
+
+        // 1. Scheduled prefill (`seed_d128` with draft taps enabled) over 40 tokens (> VERIFY_TREE_ROWS=16):
+        //    - All 4 layers run full attention (3 SWA RoPE + 1 Full INT8 NoPE)
+        //    - `rope_offsets` MUST be built EXACTLY 1x (not 3x!)
+        //    - On macOS Metal, `q_shape_carrier` MUST hit all 4 layers (0 dead slice+transpose+reshape nodes)
+        //    - Logits MUST match unfused reference!
+        let prompt: Vec<u32> = (0..40).map(|i| ((i * 5 + 7) % 60) as u32 + 1).collect();
+        let _ = take_muse_qkv_prep_call_count();
+        let _ = take_prefill_rope_offsets_build_count();
+        let _ = take_prefill_q_carrier_hit_count();
+        let fused_solo = seed_d128(&mut fused, 1520, &prompt, true);
+        assert_eq!(take_muse_qkv_prep_call_count(), 4);
+        assert_eq!(
+            take_prefill_rope_offsets_build_count(),
+            1,
+            "prefill chunk must build rope_offsets ONCE across all 3 SWA RoPE layers"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            take_prefill_q_carrier_hit_count(),
+            4,
+            "Metal prefill must hit q_shape_carrier on all 4 layers (3 SWA BF16 + 1 Full INT8)"
+        );
+
+        let unfused_solo =
+            with_muse_qkv_prep_disabled(|| seed_d128(&mut unfused, 1520, &prompt, true));
+        assert_eq!(take_prefill_rope_offsets_build_count(), 0);
+        assert_eq!(take_prefill_q_carrier_hit_count(), 0);
+
+        let solo_err = fused_solo
+            .iter()
+            .zip(&unfused_solo)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            solo_err < 0.05,
+            "hoisted rope_offsets + q_shape_carrier solo prefill diverged: max_err={solo_err}"
+        );
+
+        // 2. Scheduled paused/resumed prefill pass (`run_scheduled_prefill_pass` with budget=0.0):
+        //    even when paused across multiple passes within one chunk, `PrefillChunkCache` stored
+        //    on `MusePrefillRun` keeps `rope_offsets` built EXACTLY 1x for the entire 4-layer chunk!
+        let seq_sched = 1521u32;
+        let prefix = match fused
+            .prepare_scheduled_prefix(seq_sched, &prompt, &[], false, 0, 16)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Ready(p) => p,
+            ScheduledPrefixAdmission::Waiting { .. } => unreachable!(),
+        };
+        fused.activate_paged_seq(seq_sched).unwrap();
+        let _ = take_muse_qkv_prep_call_count();
+        let _ = take_prefill_rope_offsets_build_count();
+        let _ = take_prefill_q_carrier_hit_count();
+        let gpu_stream = Stream::default(DeviceType::Gpu);
+        let mut paused_passes = 0usize;
+        let sched_logits = loop {
+            match fused
+                .run_scheduled_prefill_pass(
+                    seq_sched,
+                    &prompt,
+                    &prefix,
+                    0,
+                    prompt.len(),
+                    gpu_stream,
+                    paused_passes == 0,
+                    Some(0.0),
+                )
+                .unwrap()
+            {
+                ScheduledPrefillPass::Paused => paused_passes += 1,
+                ScheduledPrefillPass::Done(Some(logits)) => break logits,
+                ScheduledPrefillPass::Done(None) => panic!("expected final logits"),
+            }
+        };
+        sched_logits.eval();
+        let sched_vals = sched_logits.to_float32().unwrap().to_vec();
+        assert!(
+            paused_passes >= 1,
+            "expected budget=0.0 to pause across multiple passes"
+        );
+        assert_eq!(
+            take_prefill_rope_offsets_build_count(),
+            1,
+            "paused/resumed scheduled prefill chunk must STILL build rope_offsets only ONCE"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            take_prefill_q_carrier_hit_count(),
+            3,
+            "scheduled final-chunk Layer-last trim runs muse_qkv_prep on layers 0..2 and hits q_shape_carrier on all 3"
+        );
+        let sched_vs_solo_err = sched_vals
+            .iter()
+            .zip(&fused_solo)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            sched_vs_solo_err < 1e-5,
+            "paused/resumed hoisted prefill must match single-pass fused prefill bit-for-bit: max_err={sched_vs_solo_err}"
+        );
+        let sched_err = sched_vals
+            .iter()
+            .zip(&unfused_solo)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            sched_err < 0.05,
+            "scheduled paused/resumed hoisted prefill diverged: max_err={sched_err}"
+        );
+
+        // 3. Unaligned INT8 straddle fallback safety:
+        //    Configure `Activations::Auto` + `int8_query_threshold = 16`, prefill `[0..10)` then
+        //    `[10..74)` (`len = 64`, `chunk_stride = 64`): on Apple10+ where `int8_queries_from()`
+        //    is `Some(16)`, Piece 0 is `(10, 6, bf16)` and Piece 1 is `(16, 58, int8)` with
+        //    `q_off + align8(58) = 6 + 64 = 70 > 64`, so the Full INT8 layer MUST fall back to
+        //    `lazy_q_3d_from_staged` (ONLY the 3 SWA BF16 layers use `q_shape_carrier`) and
+        //    preserve exact parity against unfused execution!
+        let long_prompt: Vec<u32> = (0..74).map(|i| ((i * 11 + 3) % 60) as u32 + 1).collect();
+        for model in [&mut fused, &mut unfused] {
+            model.set_activations_for_test(mlx_core::transformer::Activations::Auto);
+            model
+                .paged
+                .as_mut()
+                .unwrap()
+                .coordinator
+                .full_adapter_mut()
+                .set_int8_query_threshold(16);
+            model
+                .paged
+                .as_mut()
+                .unwrap()
+                .coordinator
+                .reset_scheduled_request(1522)
+                .unwrap();
+        }
+        let int8_straddle_active = fused
+            .paged
+            .as_ref()
+            .unwrap()
+            .coordinator
+            .full_adapter()
+            .int8_queries_from()
+            == Some(16);
+        assert!(
+            fused
+                .run_paged_prefill_slice_opt_for_test(1522, &long_prompt[0..10], 0, false)
+                .unwrap()
+                .is_none()
+        );
+        with_muse_qkv_prep_disabled(|| {
+            assert!(
+                unfused
+                    .run_paged_prefill_slice_opt_for_test(1522, &long_prompt[0..10], 0, false)
+                    .unwrap()
+                    .is_none()
+            );
+        });
+        let _ = take_prefill_q_carrier_hit_count();
+        let _ = take_prefill_rope_offsets_build_count();
+        let fused_straddle = fused
+            .run_paged_prefill_slice_opt_for_test(1522, &long_prompt[10..74], 10, false)
+            .unwrap();
+        assert!(fused_straddle.is_none());
+        assert_eq!(take_prefill_rope_offsets_build_count(), 1);
+        #[cfg(target_os = "macos")]
+        {
+            // Layers 0..2 (SWA BF16, int8_queries_from == None) all hit q_shape_carrier;
+            // Layer 3 (Full INT8) is KV-only on non-final `compute_logits=false`.
+            assert_eq!(take_prefill_q_carrier_hit_count(), 3);
+        }
+        with_muse_qkv_prep_disabled(|| {
+            assert!(
+                unfused
+                    .run_paged_prefill_slice_opt_for_test(1522, &long_prompt[10..74], 10, false)
+                    .unwrap()
+                    .is_none()
+            );
+        });
+        // Follow-up decode validates KV cache + straddled INT8 prefill parity!
+        let dec_fused = step_1d_decode_logits(&mut fused, 1522, 19);
+        let dec_unfused = step_1d_decode_logits(&mut unfused, 1522, 19);
+        let straddle_err = dec_fused
+            .iter()
+            .zip(&dec_unfused)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            straddle_err < 0.05,
+            "post-straddle decode diverged: max_err={straddle_err}"
+        );
+
+        // Also test `[10..74)` through `run_paged_layer_loop_for_test` (where Layer 3 runs
+        // FULL attention — not KV-only and not last-row-trim) so Layer 3 explicitly exercises
+        // the `can_use_pre_staged_prefill_q_carrier == false` fallback to `lazy_q_3d_from_staged`!
+        use mlx_core::models::muse_glimmer::model::MusePagedSettle;
+        for model in [&mut fused, &mut unfused] {
+            model
+                .paged
+                .as_mut()
+                .unwrap()
+                .coordinator
+                .reset_scheduled_request(1523)
+                .unwrap();
+            model.set_active_paged_owner(1523);
+        }
+        let _ = fused
+            .run_paged_layer_loop_for_test(
+                &long_prompt[0..10],
+                0,
+                true,
+                MusePagedSettle::Cursor,
+                None,
+            )
+            .unwrap();
+        let _ = with_muse_qkv_prep_disabled(|| {
+            unfused
+                .run_paged_layer_loop_for_test(
+                    &long_prompt[0..10],
+                    0,
+                    true,
+                    MusePagedSettle::Cursor,
+                    None,
+                )
+                .unwrap()
+        });
+        let _ = take_muse_qkv_prep_call_count();
+        let _ = take_prefill_q_carrier_hit_count();
+        let _ = take_prefill_rope_offsets_build_count();
+        let fused_hidden = fused
+            .run_paged_layer_loop_for_test(
+                &long_prompt[10..74],
+                10,
+                true,
+                MusePagedSettle::Cursor,
+                None,
+            )
+            .unwrap();
+        fused_hidden.eval();
+        assert_eq!(take_muse_qkv_prep_call_count(), 4);
+        assert_eq!(take_prefill_rope_offsets_build_count(), 1);
+        #[cfg(target_os = "macos")]
+        {
+            let expected_hits = if int8_straddle_active { 3 } else { 4 };
+            assert_eq!(
+                take_prefill_q_carrier_hit_count(),
+                expected_hits,
+                "on [10..74) with int8_straddle_active={int8_straddle_active}, expected {expected_hits} q_shape_carrier hits"
+            );
+        }
+        let unfused_hidden = with_muse_qkv_prep_disabled(|| {
+            let h = unfused
+                .run_paged_layer_loop_for_test(
+                    &long_prompt[10..74],
+                    10,
+                    true,
+                    MusePagedSettle::Cursor,
+                    None,
+                )
+                .unwrap();
+            h.eval();
+            h
+        });
+        let fh = fused_hidden.to_float32().unwrap();
+        let uh = unfused_hidden.to_float32().unwrap();
+        let hidden_err = fh
+            .iter()
+            .zip(uh.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        // Raw pre-final_norm hidden states have magnitude ~8-16 where 1 BF16 ULP is 0.0625.
+        assert!(
+            hidden_err <= 0.125,
+            "Full INT8 unaligned straddle fallback diverged from unfused hidden states: max_err={hidden_err}"
+        );
     }
 }

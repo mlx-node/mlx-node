@@ -328,7 +328,7 @@ unsafe extern "C-unwind" {
         axis: usize,
         start: i64,
         end: i64,
-    );
+    ) -> bool;
     // Optimized slice along a single axis - no shape allocation
     pub fn mlx_array_slice_axis(
         src_handle: *mut mlx_array,
@@ -4634,6 +4634,19 @@ unsafe extern "C-unwind" {
         k: i32,
     ) -> *mut mlx_array;
 
+    // 1-dispatch zero-budget IQ4_XS embedding lookup on Metal (row-major or
+    // Tiled64). Returns null on non-Metal hosts or unsupported inputs so the
+    // caller falls back cleanly.
+    pub fn mlx_iq4xs_embedding_lookup(
+        ids: *mut mlx_array,
+        w: *mut mlx_array,
+        scales: *mut mlx_array,
+        biases: *mut mlx_array,
+        is_tiled64: bool,
+        out_dtype: i32,
+        k: i32,
+    ) -> *mut mlx_array;
+
     // The DFlash2 4-bit draft context window: a u8 buffer of `slots` rows of
     // `width` values (codes first, then fp16 scale/minimum per 64-value
     // group); row p lives in slot p % slots. The store writes bf16 `rows`
@@ -5589,6 +5602,44 @@ unsafe extern "C" {
     /// Whether Apple10+ Metal 4 NAX MatmulLaneQuads Q4_K kernels (and uniform
     /// `q4ku` compaction) are supported on the active GPU device.
     pub fn mlx_kquant_q4k_matrix_nax_supported() -> bool;
+    /// Whether Apple10+ Metal 4 NAX MatmulLaneQuads non-uniform UpWithGate
+    /// SwiGLU decode kernels (`M = 1..32`, BF16) are supported for `mode`
+    /// (`"q4k@t64"` or `"iq3s@t64"`) on the active GPU device.
+    pub fn mlx_kquant_matrix_swiglu_supported(mode: *const std::ffi::c_char) -> bool;
+    /// Whether Apple10+ Metal 4 NAX MatmulLaneQuads fused stacked `gate|up`
+    /// SwiGLU decode kernels (`M = 1..32`, BF16) are supported for `mode`
+    /// (`"q4k@t64"`, `"iq3s@t64"`, or `"a4g64@t64"`) on the active GPU device.
+    pub fn mlx_kquant_matrix_swiglu_stacked_supported(mode: *const std::ffi::c_char) -> bool;
+    /// Fused single-dispatch stacked `gate|up` SwiGLU 8-SG MatmulLaneQuads
+    /// projection computing `silu(x @ W_gate.T) * (x @ W_up.T)` directly from
+    /// merged `[2 * N_half, K]` Tiled64 weights into `[..., N_half]` BF16 for
+    /// `"q4k@t64"` (general or uniform `q4ku`), `"iq3s@t64"`, and `"a4g64@t64"`.
+    /// Returns 1 on success, 0 when off-contract or unsupported, -1 on error.
+    pub fn mlx_kquant_matmul_swiglu_stacked(
+        x: *mut mlx_array,
+        weight: *mut mlx_array,
+        scales: *mut mlx_array,
+        biases: *mut mlx_array,
+        mode: *const std::ffi::c_char,
+        lane_tiers: bool,
+        output: *mut *mut mlx_array,
+    ) -> i32;
+    /// Fused single-dispatch dual-quant 8-SG `matrix_nax` projection computing
+    /// `concat(x @ w_a.T, x @ w_b.T, axis=-1)` for `1 <= M <= 32` BF16 `x` and
+    /// supported `(mode_a, mode_b)` Tiled64 pairs (`(q5k, iq3s)`, `(q5k, q4k)`,
+    /// `(q4k, iq3s)`, `(q6k, iq3s)`). Returns null when off-contract or
+    /// unsupported so callers fall back cleanly.
+    pub fn mlx_kquant_dual_matrix_matmul(
+        x: *mut mlx_array,
+        w_a: *mut mlx_array,
+        scales_a: *mut mlx_array,
+        biases_a: *mut mlx_array,
+        mode_a: *const std::ffi::c_char,
+        w_b: *mut mlx_array,
+        scales_b: *mut mlx_array,
+        biases_b: *mut mlx_array,
+        mode_b: *const std::ffi::c_char,
+    ) -> *mut mlx_array;
     /// Direct FP32-output `x @ w.T` on a Tiled64 Q4_K (general `M = 3..32` or
     /// uniform `q4ku` `M = 1..32`) weight via MatmulLaneQuads / uniform column
     /// kernels. Returns 1 on success, 0 when unsupported, -1 on error.
@@ -5599,10 +5650,10 @@ unsafe extern "C" {
         biases: *mut mlx_array,
         output: *mut *mut mlx_array,
     ) -> i32;
-    /// Fused 2-stage uniform `q4ku@t64` (`3 <= M <= 32`, `N % 64 == 0`,
-    /// `K % 256 == 0`, BF16 `x`) GPU argmax with optional exact softcap
-    /// (`softcap > 0.0`) returning `[M]` Int32 without writing `[M, N]` logits
-    /// to DRAM. Returns 1 on success, 0 when unsupported, -1 on error.
+    /// Fused 2-stage Tiled64 `q4k@t64` (general or uniform `q4ku`, `1 <= M <= 32`,
+    /// `N % 64 == 0`, `K % 256 == 0`, BF16 `x`) GPU argmax with optional exact
+    /// softcap (`softcap > 0.0`) returning `[M]` Int32 without writing `[M, N]`
+    /// logits to DRAM. Returns 1 on success, 0 when unsupported, -1 on error.
     pub fn mlx_kquant_matmul_q4k_argmax(
         x: *mut mlx_array,
         weight: *mut mlx_array,
@@ -5610,6 +5661,25 @@ unsafe extern "C" {
         biases: *mut mlx_array,
         softcap: f32,
         out_ids: *mut *mut mlx_array,
+    ) -> i32;
+    /// Fused 2-stage zero-DRAM Tiled64 `q4k@t64` (general or uniform `q4ku`,
+    /// `1 <= M <= 32`) softcap + suppressed-token mask + full-vocab online-softmax
+    /// mass + top-K (`1 <= top_k <= 64`) returning `(out_ids [M, top_k] i32,
+    /// out_vals [M, top_k] f32, out_masses [M, 3] u32)` (`uint32`: bit-packed
+    /// `(max_bits, sum_bits, admissible_count)`) descending by `(val DESC, id ASC)`.
+    /// `suppressed_token == u32::MAX` disables suppression. Returns 1/0/-1.
+    pub fn mlx_kquant_matmul_q4k_topk64(
+        x: *mut mlx_array,
+        weight: *mut mlx_array,
+        scales: *mut mlx_array,
+        biases: *mut mlx_array,
+        valid_vocab: i32,
+        top_k: i32,
+        softcap: f32,
+        suppressed_token: u32,
+        out_ids: *mut *mut mlx_array,
+        out_vals: *mut *mut mlx_array,
+        out_masses: *mut *mut mlx_array,
     ) -> i32;
     /// Fused Tiled64 Q4_K / uniform Q4_KU INT8-activation prefill GEMM + SwiGLU
     /// (`silu(aux) * (x @ w.T)`) directly emitting `(out_xq, out_x_sa,
@@ -5692,10 +5762,31 @@ unsafe extern "C" {
     pub fn mlx_dflash2_sampled_rows_supported() -> bool;
     /// Whether [`mlx_dflash2_sampled_tree_rows`] launches on this GPU (Metal or CUDA).
     pub fn mlx_dflash2_sampled_tree_supported() -> bool;
+    /// Whether [`mlx_dflash2_sampled_tree_rows_sparse`] launches on this GPU (Metal).
+    pub fn mlx_dflash2_sampled_tree_sparse_supported() -> bool;
     /// Exact multi-child VerifyTree rejection sampling without replacement on GPU
     /// (Metal or CUDA). Returns 1 when constructed, 0 when declined, -1 on error.
     pub fn mlx_dflash2_sampled_tree_rows(
         logits: *mut mlx_array,
+        candidate_ids: *mut mlx_array,
+        candidate_probabilities: *mut mlx_array,
+        child_draws: *mut mlx_array,
+        child_uniforms: *mut mlx_array,
+        residual_uniforms: *mut mlx_array,
+        temperature: f32,
+        top_k: i32,
+        top_p: f32,
+        min_p: f32,
+        output: *mut *mut mlx_array,
+    ) -> i32;
+    /// Zero-DRAM sparse multi-child VerifyTree rejection sampling over pre-selected
+    /// `(top_ids [R, K] i32, top_vals [R, K] f32, masses [R, 3] u32)` (`uint32`:
+    /// bit-packed `(max_bits, sum_bits, admissible_count)`). Returns 1/0/-1.
+    pub fn mlx_dflash2_sampled_tree_rows_sparse(
+        top_ids: *mut mlx_array,
+        top_vals: *mut mlx_array,
+        masses: *mut mlx_array,
+        vocab: i32,
         candidate_ids: *mut mlx_array,
         candidate_probabilities: *mut mlx_array,
         child_draws: *mut mlx_array,

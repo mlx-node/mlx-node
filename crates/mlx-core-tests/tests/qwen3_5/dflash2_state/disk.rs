@@ -12,7 +12,7 @@ pub(crate) use mlx_core::cold_tier::{CheckpointFiles, CheckpointLoadGuard, Shard
 pub(crate) use mlx_core::disk_tier::source_hold::open_disk_tier_with_source;
 #[allow(unused_imports)]
 pub(crate) use mlx_core::disk_tier::state_disk::{
-    ChainCursor, KvPoolHandle, StateDiskCodec, StateDiskEngine, chain_keys, part_page_keys,
+    KvPoolHandle, StateDiskCodec, StateDiskEngine, chain_keys, part_page_keys,
 };
 #[allow(unused_imports)]
 pub(crate) use mlx_core::disk_tier::store::PART_PAGE_ROWS;

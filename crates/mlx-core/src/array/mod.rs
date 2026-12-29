@@ -79,6 +79,9 @@ pub use memory::{
 pub use data::fail_native_call_at;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
+pub use data::fail_native_calls_at;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
 pub use data::fail_next_native_call;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]

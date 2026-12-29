@@ -256,10 +256,15 @@ describe('planGgufDrafts — muse-glimmer', () => {
     'dflash/dflash-Muse-Glimmer-1.5-30B-BF16.gguf',
   ];
 
-  it('adds dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf by default over root Q4_K_M and sibling Q8_0/BF16', () => {
+  const expectedDefaultDraft =
+    process.platform === 'darwin'
+      ? 'dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf'
+      : 'dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf';
+
+  it('adds the platform-preferred draft by default over root Q4_K_M and sibling drafts', () => {
     const target = ['Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf'];
     expect(planGgufDrafts([target], ['muse-glimmer'], unslothRepo, target)).toEqual({
-      add: [{ path: 'dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf', weight: target[0] }],
+      add: [{ path: expectedDefaultDraft, weight: target[0] }],
       without: [],
       conflicts: [],
     });
@@ -287,7 +292,7 @@ describe('planGgufDrafts — muse-glimmer', () => {
     const t1 = ['Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf'];
     const t2 = ['Muse-Glimmer-1.5-30B-NVFP4.gguf'];
     expect(planGgufDrafts([t1, t2], ['muse-glimmer', 'muse-glimmer'], unslothRepo, [...t1, ...t2])).toEqual({
-      add: [{ path: 'dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf', weight: t1[0] }],
+      add: [{ path: expectedDefaultDraft, weight: t1[0] }],
       without: [],
       conflicts: [],
     });

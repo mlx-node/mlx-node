@@ -167,6 +167,38 @@ unsafe extern "C" {
     ) -> bool;
 }
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn mlx_muse_verify_batch_supported() -> bool;
+
+    fn mlx_paged_prefill_attention_multi_lane(
+        q_staged: *mut mlx_sys::mlx_array,
+        k_pool: *mut mlx_sys::mlx_array,
+        v_pool: *mut mlx_sys::mlx_array,
+        k_scale: *mut mlx_sys::mlx_array,
+        v_scale: *mut mlx_sys::mlx_array,
+        workspace: *mut mlx_sys::mlx_array,
+        gate: *mut mlx_sys::mlx_array,
+        num_lanes: i32,
+        block_tables: *const *mut mlx_sys::mlx_array,
+        tree_rows: *const *mut mlx_sys::mlx_array,
+        committed_tokens: *const i32,
+        rows: *const i32,
+        q_row_offsets: *const i32,
+        splits: *const i32,
+        int8_queries: *const u8,
+        block_size: i32,
+        num_q_heads: i32,
+        num_kv_heads: i32,
+        head_size: i32,
+        sliding_window: i32,
+        kv_dtype: u8,
+        scale: f32,
+        out_attention: *mut *mut mlx_sys::mlx_array,
+        out_workspace: *mut *mut mlx_sys::mlx_array,
+    ) -> bool;
+}
+
 thread_local! {
     static BASE_GPU_STREAM: std::cell::Cell<Option<crate::stream::Stream>> =
         const { std::cell::Cell::new(None) };
@@ -299,6 +331,54 @@ const PAGED_ATTENTION_V2_AUX_ELEM_LIMIT: u128 = i32::MAX as u128;
 /// Row-partitions the varlen dispatch tiles an int8 prefill's partials to
 /// (`kVarlenWorkspaceRows` in `mlx_paged_dispatch.cpp`).
 const PAGED_ATTENTION_VARLEN_WORKSPACE_ROWS: u64 = 2048;
+/// Independent per-lane prefill/verify attention workspace slots so concurrent
+/// verify lanes (`lane_idx % PREFILL_WORKSPACE_SLOTS`) do not serialize on a
+/// single shared MLX/Metal workspace buffer.
+const PREFILL_WORKSPACE_SLOTS: usize = 8;
+
+/// Required float32 elements for an in-place paged prefill / verify workspace
+/// slot. `Pass::Prefill` keeps the full chunk bound unchanged; `Pass::Verify`
+/// and `Pass::VerifyTree` size each slot to the actual needed floats using
+/// `splits.next_power_of_two().min(pass.max_splits())` so concurrent SWA lanes
+/// stay small (~1 MiB/lane) and only grow at power-of-two split or tile steps.
+fn prefill_workspace_needed_floats(
+    pass: mlx_paged_attn::prefill_plan::Pass,
+    rows: u32,
+    splits: u32,
+    query_heads: u32,
+    kv_heads: u32,
+    head_size: u32,
+    needs_q8_tail: bool,
+) -> u64 {
+    use mlx_paged_attn::prefill_plan;
+    match pass {
+        prefill_plan::Pass::Prefill => {
+            let base = prefill_plan::workspace_bound_floats(pass, query_heads, head_size);
+            if needs_q8_tail
+                && head_size == 128
+                && kv_heads > 0
+                && query_heads == kv_heads.saturating_mul(16)
+            {
+                base.saturating_add(prefill_plan::muse_chunk_q8_tail_floats(
+                    prefill_plan::PREFILL_MAX_ROWS,
+                    query_heads,
+                    kv_heads,
+                    head_size,
+                ))
+            } else {
+                base
+            }
+        }
+        prefill_plan::Pass::Verify | prefill_plan::Pass::VerifyTree => {
+            let max_splits = pass.max_splits().max(1);
+            let ws_splits = splits
+                .clamp(1, max_splits)
+                .next_power_of_two()
+                .min(max_splits);
+            prefill_plan::workspace_floats(rows, ws_splits, query_heads, head_size)
+        }
+    }
+}
 
 /// The `[start, end)` row pieces a bf16 portable prefill of `rows` rows at
 /// `committed` launches: each holds at most
@@ -838,6 +918,21 @@ fn require_paged_gpu_backend(op: &str) -> Result<(), String> {
     }
 }
 
+/// GPU core count of the active Metal device (`0` when Metal is unavailable).
+fn device_gpu_cores() -> u32 {
+    static CORES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            u32::try_from(unsafe { mlx_sys::mlx_gpu_core_count() }).unwrap_or(0)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0
+        }
+    })
+}
+
 /// Pages per split of this device's prefill launches (Splash
 /// `KernelCalibration::of` over the planned GPU cores on Metal; CUDA
 /// FlashAttention-2 TC prefill heuristic on NVIDIA GPUs).
@@ -905,6 +1000,26 @@ pub(crate) fn device_prefill_mpp_builds() -> bool {
             );
         }
         builds
+    })
+}
+
+/// Whether this GPU + loaded `paged_attn.metallib` supports the Apple10
+/// `MatmulLaneQuads` `M = 32` single-dispatch batched VerifyTree ABI.
+fn device_muse_verify_batch_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            if !crate::accelerator::host_has_metal() {
+                return false;
+            }
+            // SAFETY: nullary probe that catches internally.
+            unsafe { mlx_muse_verify_batch_supported() }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     })
 }
 
@@ -1164,6 +1279,29 @@ pub(crate) use paged_ragged_row::PagedRaggedRow;
 #[doc(hidden)]
 pub use paged_ragged_row::PagedRaggedRow;
 
+mod paged_verify_multi_lane_spec {
+    use super::SeqId;
+    use crate::array::MxArray;
+
+    /// One request lane inside a single-dispatch Apple10 `M = 32` batched
+    /// verify / verify-tree attention launch (`1..=8` lanes).
+    #[derive(Clone, Copy)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub struct PagedVerifyMultiLaneSpec<'a> {
+        pub seq_id: SeqId,
+        pub committed: u32,
+        pub rows: u32,
+        pub q_row_offset: u32,
+        pub tree_rows: Option<&'a MxArray>,
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use paged_verify_multi_lane_spec::PagedVerifyMultiLaneSpec;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use paged_verify_multi_lane_spec::PagedVerifyMultiLaneSpec;
+
 /// All state whose meaning is scoped to one logical sequence.
 ///
 /// `PagedKVCacheAdapter` keeps the selected sequence in a hot workspace so
@@ -1406,11 +1544,11 @@ pub struct PagedKVCacheAdapter {
     /// raw pool views, otherwise MLX has no write-before-read graph edge.
     native_pool_arrays: Vec<Option<NativePoolArrays>>,
 
-    /// The one f32 workspace every in-place prefill / verify attention
-    /// launch of this adapter writes, chained through each launch's second
-    /// output so the full-attention layers take it in turn (Splash
+    /// Per-lane f32 workspaces written by in-place prefill / verify attention
+    /// launches, chained through each launch's second output so layers within
+    /// a lane reuse one slot without serializing concurrent lanes (Splash
     /// `RuntimeArenas` `AttentionPartials` / `AttentionStatistics`).
-    prefill_workspace: Option<MxArray>,
+    prefill_workspaces: [Option<MxArray>; PREFILL_WORKSPACE_SLOTS],
 
     /// The load's int8 activations (Splash `--activations`): with `Auto`,
     /// a query row over INT8 pages at or past `int8_queries_from` scores
@@ -1477,8 +1615,14 @@ pub struct PagedKVCacheAdapter {
 
     /// Latched when a GPU stream synchronization or pool-write flush fails so
     /// a cleared one-shot MLX stream error cannot let a subsequent retry copy
-    /// or publish incomplete KV pages before a full cache purge/reset.
+    /// or publish incomplete KV pages before a full cache purge/reset (or a
+    /// checked quarantine recovery drain when only quarantine pins latched it).
     gpu_sync_faulted: bool,
+    /// Latched when a non-quarantine GPU sync / flush fault occurs (e.g. pool
+    /// grow/shrink or disk prefix flush) so recovering quarantined rollback
+    /// blocks via [`Self::try_recover_quarantined_blocks`] never prematurely
+    /// clears an unrelated sticky fault before a full cache purge/reset.
+    non_quarantine_sync_faulted: bool,
     /// Cumulative successful pool-grow timings, recorded exactly where
     /// [`Self::grow_pool_to`] emits the `[MLX_TRACE] paged pool_grow` line.
     /// Failed/partial grow attempts have no trace line stats and stay out.
@@ -1488,6 +1632,19 @@ pub struct PagedKVCacheAdapter {
     /// fault raised during an open wave from an older sticky `gpu_sync_faulted`
     /// left by a prior unrelated pool resize.
     gpu_sync_fault_epoch: u64,
+
+    /// Physical blocks pinned out of `BlockAllocator` recycling when a rollback
+    /// GPU stream fence fails and in-flight writes could not be proven drained.
+    /// Each entry owns exactly one logical `PhysicalBlock::ref_count` (either
+    /// transferred from a detached tail block or taken via `incref()` for a
+    /// retained anchor / pre-reserved lookahead block), keeping its allocator
+    /// `ref_count > 0` across `release_request` / `prune_sliding_window` until
+    /// a full cache purge confirms the GPU streams are idle (or the adapter is
+    /// dropped).
+    quarantined_blocks: Vec<Arc<PhysicalBlock>>,
+    /// Set of physical `block_id`s currently pinned in `quarantined_blocks`,
+    /// used to deduplicate quarantine pins without double-counting `ref_count`.
+    quarantined_block_ids: HashSet<u32>,
 
     /// The memory plan's ceiling a pool growth is probed against; `None`
     /// probes the automatic hard budget.
@@ -1573,7 +1730,7 @@ impl PagedKVCacheAdapter {
         self.native_pool_arrays
             .iter_mut()
             .for_each(|slot| *slot = None);
-        self.prefill_workspace = None;
+        self.clear_prefill_workspace();
         self.meta.invalidate(MetadataClear::ActiveRequest);
     }
 
@@ -1746,7 +1903,7 @@ impl PagedKVCacheAdapter {
             unit_kv_scale_array,
             meta: PagedMetadataCache::default(),
             native_pool_arrays: (0..num_layers).map(|_| None).collect(),
-            prefill_workspace: None,
+            prefill_workspaces: [const { None }; PREFILL_WORKSPACE_SLOTS],
             activations: crate::transformer::Activations::Bf16,
             planes_route: None,
             tile_query_launches: [0; 2],
@@ -1763,8 +1920,11 @@ impl PagedKVCacheAdapter {
             refusals: Mutex::new(BTreeMap::new()),
             growth_hold: false,
             gpu_sync_faulted: false,
+            non_quarantine_sync_faulted: false,
             pool_grow_totals: PoolGrowStats::default(),
             gpu_sync_fault_epoch: 0,
+            quarantined_blocks: Vec::new(),
+            quarantined_block_ids: HashSet::new(),
             memory_ceiling: None,
             admission: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -5363,6 +5523,62 @@ impl PagedKVCacheAdapter {
         self.reserve_rows(extra)
     }
 
+    /// Detach unrecorded tail lookahead blocks past `target_blocks` for `seq_id`
+    /// from its block table, returning the non-null removed physical blocks.
+    ///
+    /// Refuses to shrink below `ceil(recorded_tokens / block_size)` so recorded
+    /// KV tokens can never lose their backing physical blocks.
+    fn detach_unrecorded_tail_blocks_for(
+        &mut self,
+        seq_id: SeqId,
+        target_blocks: usize,
+        op_name: &str,
+    ) -> Result<Vec<Arc<PhysicalBlock>>, String> {
+        if self.block_size == 0 {
+            return Err("block_size must be > 0".to_string());
+        }
+        let recorded_tokens = self
+            .request_tokens_for(seq_id)
+            .ok_or_else(|| format!("{op_name}: unknown sequence {seq_id}"))?
+            .len() as u32;
+        let min_blocks = recorded_tokens.div_ceil(self.block_size) as usize;
+        if target_blocks < min_blocks {
+            return Err(format!(
+                "{op_name}: target_blocks {target_blocks} is below \
+                 recorded-token floor {min_blocks} (recorded_tokens={recorded_tokens}, \
+                 block_size={})",
+                self.block_size
+            ));
+        }
+        let current_blocks = self
+            .block_table_for(seq_id)
+            .ok_or_else(|| format!("{op_name}: missing block table for {seq_id}"))?
+            .num_blocks();
+        if current_blocks <= target_blocks {
+            return Ok(Vec::new());
+        }
+        let removed = if self.active_seq == Some(seq_id) {
+            let table = self
+                .block_table
+                .as_mut()
+                .ok_or_else(|| format!("{op_name} called before begin_request"))?;
+            self.first_unpruned_swa_block = self.first_unpruned_swa_block.min(target_blocks);
+            table.truncate_blocks(target_blocks)
+        } else {
+            let state = self
+                .requests
+                .get_mut(&seq_id)
+                .ok_or_else(|| format!("{op_name}: unknown parked sequence {seq_id}"))?;
+            state.first_unpruned_swa_block = state.first_unpruned_swa_block.min(target_blocks);
+            state.block_table.truncate_blocks(target_blocks)
+        };
+        let null_id = self.null_block.as_ref().map(|block| block.block_id);
+        Ok(removed
+            .into_iter()
+            .filter(|block| Some(block.block_id) != null_id)
+            .collect())
+    }
+
     /// Release unrecorded tail lookahead blocks past `target_blocks` for `seq_id`
     /// back to the block allocator (e.g. rolling back an earlier KV group when a
     /// later group refuses an optional cross-group lookahead reservation).
@@ -5374,65 +5590,144 @@ impl PagedKVCacheAdapter {
         seq_id: SeqId,
         target_blocks: usize,
     ) -> Result<u32, String> {
-        if self.block_size == 0 {
-            return Err("block_size must be > 0".to_string());
-        }
-        let recorded_tokens = self
-            .request_tokens_for(seq_id)
-            .ok_or_else(|| {
-                format!("release_unrecorded_tail_blocks_for: unknown sequence {seq_id}")
-            })?
-            .len() as u32;
-        let min_blocks = recorded_tokens.div_ceil(self.block_size) as usize;
-        if target_blocks < min_blocks {
-            return Err(format!(
-                "release_unrecorded_tail_blocks_for: target_blocks {target_blocks} is below \
-                 recorded-token floor {min_blocks} (recorded_tokens={recorded_tokens}, \
-                 block_size={})",
-                self.block_size
-            ));
-        }
-        let current_blocks = self
-            .block_table_for(seq_id)
-            .ok_or_else(|| {
-                format!("release_unrecorded_tail_blocks_for: missing block table for {seq_id}")
-            })?
-            .num_blocks();
-        if current_blocks <= target_blocks {
-            return Ok(0);
-        }
-        let removed = if self.active_seq == Some(seq_id) {
-            let table = self.block_table.as_mut().ok_or_else(|| {
-                "release_unrecorded_tail_blocks_for called before begin_request".to_string()
-            })?;
-            self.first_unpruned_swa_block = self.first_unpruned_swa_block.min(target_blocks);
-            table.truncate_blocks(target_blocks)
-        } else {
-            let state = self.requests.get_mut(&seq_id).ok_or_else(|| {
-                format!("release_unrecorded_tail_blocks_for: unknown parked sequence {seq_id}")
-            })?;
-            state.first_unpruned_swa_block = state.first_unpruned_swa_block.min(target_blocks);
-            state.block_table.truncate_blocks(target_blocks)
-        };
+        let removed = self.detach_unrecorded_tail_blocks_for(
+            seq_id,
+            target_blocks,
+            "release_unrecorded_tail_blocks_for",
+        )?;
         if removed.is_empty() {
             return Ok(0);
         }
-        let null_id = self.null_block.as_ref().map(|block| block.block_id);
         let mut released_count = 0u32;
         let mut guard = self
             .allocator
             .lock()
             .map_err(|e| format!("BlockAllocator mutex poisoned: {e}"))?;
         for block in removed {
-            if Some(block.block_id) == null_id {
-                continue;
-            }
             guard.free(block);
             released_count = released_count.saturating_add(1);
         }
         drop(guard);
         self.meta.invalidate(MetadataClear::AttentionInputs);
         Ok(released_count)
+    }
+
+    /// Quarantine every physical block of `seq_id` from logical position
+    /// `first_touched_pos` onward (covering any partially filled anchor block,
+    /// any pre-reserved lookahead blocks, and any newly allocated tail blocks
+    /// past `target_blocks`), detaching unrecorded tail blocks past
+    /// `target_blocks` from the sequence's block table.
+    ///
+    /// Retained blocks (`first_block..detach_from`) take one extra logical
+    /// `PhysicalBlock::ref_count` (`incref`) owned by `self.quarantined_blocks`
+    /// so subsequent `release_request` / `prune_sliding_window` calls cannot
+    /// drop their `ref_count` to 0 and return their `block_id`s to
+    /// `BlockAllocator`'s free list while unfenced GPU work could still write
+    /// to them. Detached tail blocks (`detach_from..`) transfer their table
+    /// reference directly into `self.quarantined_blocks` (or release the
+    /// duplicate table reference if that `block_id` is already quarantined).
+    ///
+    /// Returns the number of newly quarantined physical blocks.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn quarantine_blocks_from_token_for(
+        &mut self,
+        seq_id: SeqId,
+        first_touched_pos: u32,
+        target_blocks: usize,
+    ) -> Result<usize, String> {
+        self.quarantine_blocks_from_token_for_inner(seq_id, first_touched_pos, target_blocks)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn quarantine_blocks_from_token_for(
+        &mut self,
+        seq_id: SeqId,
+        first_touched_pos: u32,
+        target_blocks: usize,
+    ) -> Result<usize, String> {
+        self.quarantine_blocks_from_token_for_inner(seq_id, first_touched_pos, target_blocks)
+    }
+
+    fn quarantine_blocks_from_token_for_inner(
+        &mut self,
+        seq_id: SeqId,
+        first_touched_pos: u32,
+        target_blocks: usize,
+    ) -> Result<usize, String> {
+        const OP: &str = "quarantine_blocks_from_token_for";
+        if self.block_size == 0 {
+            return Err("block_size must be > 0".to_string());
+        }
+        let recorded_tokens = self
+            .request_tokens_for(seq_id)
+            .ok_or_else(|| format!("{OP}: unknown sequence {seq_id}"))?
+            .len() as u32;
+        let min_blocks = recorded_tokens.div_ceil(self.block_size) as usize;
+        let detach_from = target_blocks.max(min_blocks);
+        let first_block = (first_touched_pos / self.block_size) as usize;
+        let null_id = self.null_block.as_ref().map(|block| block.block_id);
+
+        // 1. Collect retained blocks `[first_block..keep_end)` that remain in
+        //    `seq_id`'s block table (partially filled anchor block + any
+        //    pre-reserved lookahead blocks).
+        let retained_to_pin: Vec<Arc<PhysicalBlock>> = {
+            let table = self
+                .block_table_for(seq_id)
+                .ok_or_else(|| format!("{OP}: missing block table for {seq_id}"))?;
+            let keep_end = detach_from.min(table.num_blocks());
+            if first_block < keep_end {
+                table.blocks()[first_block..keep_end]
+                    .iter()
+                    .filter(|block| Some(block.block_id) != null_id)
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+
+        // 2. Detach unrecorded tail blocks `[detach_from..)` from `seq_id`'s
+        //    block table.
+        let had_retained = !retained_to_pin.is_empty();
+        let detached = self.detach_unrecorded_tail_blocks_for(seq_id, detach_from, OP)?;
+        let had_detached = !detached.is_empty();
+
+        let mut newly_quarantined = 0usize;
+        for block in retained_to_pin {
+            if self.quarantined_block_ids.insert(block.block_id) {
+                block.incref();
+                self.quarantined_blocks.push(block);
+                newly_quarantined += 1;
+            }
+        }
+
+        let mut dup_detached = Vec::new();
+        for block in detached {
+            if self.quarantined_block_ids.insert(block.block_id) {
+                self.quarantined_blocks.push(block);
+                newly_quarantined += 1;
+            } else {
+                dup_detached.push(block);
+            }
+        }
+        if !dup_detached.is_empty() {
+            let mut guard = self
+                .allocator
+                .lock()
+                .map_err(|e| format!("BlockAllocator mutex poisoned: {e}"))?;
+            for block in dup_detached {
+                guard.free(block);
+            }
+        }
+
+        if newly_quarantined > 0 || had_detached {
+            self.record_quarantine_sync_fault();
+            self.meta.invalidate(MetadataClear::AttentionInputs);
+        } else if had_retained {
+            self.record_quarantine_sync_fault();
+        }
+        Ok(newly_quarantined)
     }
 
     /// Release physical blocks that are wholly older than this adapter's
@@ -7063,6 +7358,31 @@ impl PagedKVCacheAdapter {
                     if !arr.is_available() {
                         arrays.push(arr.clone());
                     }
+                }
+            }
+        }
+        arrays
+    }
+
+    /// Collect all live-generation `dirty` native pool-write arrays regardless
+    /// of `MxArray::is_available()` so deterministic barrier tests can force a
+    /// sub-slice pause evaluation even if a tiny async GPU write already
+    /// completed before the pause point.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn dirty_pending_pool_write_arrays_for_test(&self) -> Vec<MxArray> {
+        let mut arrays: Vec<MxArray> = Vec::new();
+        let pool_generation = self.layer_kv_pool.generation();
+        for slot in &self.native_pool_arrays {
+            let Some(state) = slot.as_ref() else {
+                continue;
+            };
+            if state.generation == pool_generation && state.dirty {
+                for arr in [&state.key, &state.value, &state.k_scale, &state.v_scale]
+                    .into_iter()
+                    .chain(state.index.iter())
+                    .chain(state.index_scale.iter())
+                {
+                    arrays.push(arr.clone());
                 }
             }
         }
@@ -9695,7 +10015,8 @@ impl PagedKVCacheAdapter {
     /// pool pages, its rows already stored (Splash `PagedAttention::addPrefill`
     /// and `addVerify`): `queries` `[rows, Hq, D]` at positions
     /// `[committed, committed + rows)`; returns `[rows, Hq, D]` bf16. Every
-    /// launch writes the adapter's one workspace, sized by the pass's bound.
+    /// launch writes the adapter's workspace slot (`0` by default; concurrent
+    /// verify lanes use `paged_prefill_attention_with_slot` with `lane_idx % 8`).
     /// Rows at or past `int8_queries_from` score INT8 codes: a chunk that
     /// holds rows on both sides runs as two launches, one per side.
     #[cfg(not(feature = "test-hooks"))]
@@ -9707,7 +10028,7 @@ impl PagedKVCacheAdapter {
         pass: mlx_paged_attn::prefill_plan::Pass,
         scale: f32,
     ) -> Result<MxArray, String> {
-        self.paged_prefill_attention_inner(layer_idx, queries, committed, pass, scale)
+        self.paged_prefill_attention_inner(layer_idx, queries, committed, pass, scale, 0)
     }
 
     #[cfg(feature = "test-hooks")]
@@ -9720,9 +10041,56 @@ impl PagedKVCacheAdapter {
         pass: mlx_paged_attn::prefill_plan::Pass,
         scale: f32,
     ) -> Result<MxArray, String> {
-        self.paged_prefill_attention_inner(layer_idx, queries, committed, pass, scale)
+        self.paged_prefill_attention_inner(layer_idx, queries, committed, pass, scale, 0)
     }
 
+    /// Variant of [`Self::paged_prefill_attention`] selecting an explicit
+    /// `workspace_slot` (indexed modulo 8) so concurrent verify lanes do not
+    /// serialize on a shared workspace buffer.
+    #[cfg(not(feature = "test-hooks"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paged_prefill_attention_with_slot(
+        &mut self,
+        layer_idx: u32,
+        queries: &MxArray,
+        committed: u32,
+        pass: mlx_paged_attn::prefill_plan::Pass,
+        scale: f32,
+        workspace_slot: usize,
+    ) -> Result<MxArray, String> {
+        self.paged_prefill_attention_inner(
+            layer_idx,
+            queries,
+            committed,
+            pass,
+            scale,
+            workspace_slot,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged_prefill_attention_with_slot(
+        &mut self,
+        layer_idx: u32,
+        queries: &MxArray,
+        committed: u32,
+        pass: mlx_paged_attn::prefill_plan::Pass,
+        scale: f32,
+        workspace_slot: usize,
+    ) -> Result<MxArray, String> {
+        self.paged_prefill_attention_inner(
+            layer_idx,
+            queries,
+            committed,
+            pass,
+            scale,
+            workspace_slot,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn paged_prefill_attention_inner(
         &mut self,
         layer_idx: u32,
@@ -9730,6 +10098,7 @@ impl PagedKVCacheAdapter {
         committed: u32,
         pass: mlx_paged_attn::prefill_plan::Pass,
         scale: f32,
+        workspace_slot: usize,
     ) -> Result<MxArray, String> {
         if (layer_idx as usize) >= self.layer_kv_pool.num_layers() {
             return Err(format!(
@@ -9759,6 +10128,7 @@ impl PagedKVCacheAdapter {
                 pass,
                 scale,
                 int8_queries,
+                workspace_slot,
             );
         }
         let mut outputs = Vec::with_capacity(pieces.len());
@@ -9774,6 +10144,7 @@ impl PagedKVCacheAdapter {
                 pass,
                 scale,
                 int8_queries,
+                workspace_slot,
             )?);
         }
         MxArray::concatenate_many(outputs.iter().collect(), Some(0))
@@ -9781,6 +10152,7 @@ impl PagedKVCacheAdapter {
     }
 
     /// One tile launch of rows on one side of the position rule.
+    #[allow(clippy::too_many_arguments)]
     fn paged_prefill_launch(
         &mut self,
         layer_idx: u32,
@@ -9789,6 +10161,7 @@ impl PagedKVCacheAdapter {
         pass: mlx_paged_attn::prefill_plan::Pass,
         scale: f32,
         int8_queries: bool,
+        workspace_slot: usize,
     ) -> Result<MxArray, String> {
         use mlx_paged_attn::prefill_plan;
         let q_meta = KvTensorMeta::from_array(queries, "prefill_queries")?;
@@ -9844,13 +10217,45 @@ impl PagedKVCacheAdapter {
                 prefill_plan::Pass::Verify | prefill_plan::Pass::VerifyTree
             ) {
             prefill_plan::cuda_verify_splits(effective_history, rows)
+        } else if pass == prefill_plan::Pass::VerifyTree {
+            if self.supports_muse_verify_multi_lane_inner(query_heads) {
+                let active_pages =
+                    prefill_plan::verify_tree_active_pages(committed, rows, self.sliding_window);
+                let base_tgs = num_kv_heads.saturating_mul(rows.div_ceil(2)).max(1);
+                prefill_plan::verify_tree_m32_wave_splits(
+                    active_pages,
+                    base_tgs,
+                    device_gpu_cores(),
+                )
+            } else {
+                let group = query_heads.checked_div(num_kv_heads).unwrap_or(0);
+                prefill_plan::verify_tree_splits_for_device(
+                    effective_history,
+                    rows,
+                    num_kv_heads,
+                    group,
+                    device_gpu_cores(),
+                )
+            }
         } else {
             prefill_plan::splits(pass, rows, effective_history, device_pages_per_split())
         };
-        let bound = prefill_plan::workspace_bound_floats(pass, query_heads, head_size);
-        let workspace = match self.prefill_workspace.take() {
-            Some(held) if held.size().map_err(|e| e.to_string())? >= bound => held,
-            _ => MxArray::zeros(&[bound as i64], Some(DType::Float32))
+        let slot = workspace_slot % self.prefill_workspaces.len();
+        let needs_q8_tail = self.sliding_window == 0
+            && self.layer_kv_pool.cache_dtype() == mlx_paged_attn::metal::MetalDtype::Int8
+            && self.int8_queries_from().is_some();
+        let needed = prefill_workspace_needed_floats(
+            pass,
+            rows,
+            splits,
+            query_heads,
+            num_kv_heads,
+            head_size,
+            needs_q8_tail,
+        );
+        let workspace = match self.prefill_workspaces[slot].take() {
+            Some(held) if held.size().map_err(|e| e.to_string())? >= needed => held,
+            _ => MxArray::zeros(&[needed as i64], Some(DType::Float32))
                 .map_err(|e| format!("paged_prefill_attention: workspace: {e}"))?,
         };
         let mut attention = std::ptr::null_mut();
@@ -9891,7 +10296,7 @@ impl PagedKVCacheAdapter {
             .map_err(|e| format!("paged_prefill_attention: {e}"))?;
         let workspace = MxArray::from_handle(workspace_out, "paged_prefill_workspace")
             .map_err(|e| format!("paged_prefill_attention: {e}"))?;
-        self.prefill_workspace = Some(workspace);
+        self.prefill_workspaces[slot] = Some(workspace);
         Ok(attention)
     }
 
@@ -9904,8 +10309,9 @@ impl PagedKVCacheAdapter {
     /// - `offsets`: optional `[T]` Int32 per-row RoPE positions (required when
     ///   `rope_dims > 0`; may be `None` for NoPE layers with `rope_dims == 0`).
     /// - `slot_mapping`: `[T]` Int64 paged KV slots (`slot < 0` skips KV write).
-    /// - Returns `q_staged` (Metal: `[H_kv, align32(T), H_q / H_kv, 128]` BF16
-    ///   zero-padded in `[T, align32(T))`; CUDA: contiguous row-major
+    /// - Returns `q_staged` (Metal: `[H_kv, chunk_stride, H_q / H_kv, 128]` BF16
+    ///   zero-padded in `[T, chunk_stride)` where `chunk_stride = align32(T + 7)` for
+    ///   `1 < T <= 32` and `align32(T)` otherwise; CUDA: contiguous row-major
     ///   `[T, H_q, 128]` BF16) and commits the updated pool arrays.
     #[allow(clippy::too_many_arguments)]
     pub fn muse_qkv_prep_d128(
@@ -10030,6 +10436,7 @@ impl PagedKVCacheAdapter {
     ///   `committed + depth[r]`).
     /// - Never splits the tree across `tile_pieces` so Tile 0 (`0..7`) and Tile 1
     ///   (`8..15`) share the exact tree anchor `committed`.
+    #[allow(clippy::too_many_arguments)]
     pub fn paged_prefill_attention_tree(
         &mut self,
         layer_idx: u32,
@@ -10038,6 +10445,25 @@ impl PagedKVCacheAdapter {
         tree_rows: &MxArray,
         pass: mlx_paged_attn::prefill_plan::Pass,
         scale: f32,
+    ) -> Result<MxArray, String> {
+        self.paged_prefill_attention_tree_with_slot(
+            layer_idx, queries, committed, tree_rows, pass, scale, 0,
+        )
+    }
+
+    /// Variant of [`Self::paged_prefill_attention_tree`] selecting an explicit
+    /// `workspace_slot` (indexed modulo 8) so concurrent verify-tree lanes do
+    /// not serialize on a shared workspace buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged_prefill_attention_tree_with_slot(
+        &mut self,
+        layer_idx: u32,
+        queries: &MxArray,
+        committed: u32,
+        tree_rows: &MxArray,
+        pass: mlx_paged_attn::prefill_plan::Pass,
+        scale: f32,
+        workspace_slot: usize,
     ) -> Result<MxArray, String> {
         {
             use mlx_paged_attn::prefill_plan;
@@ -10130,13 +10556,48 @@ impl PagedKVCacheAdapter {
                     prefill_plan::Pass::Verify | prefill_plan::Pass::VerifyTree
                 ) {
                 prefill_plan::cuda_verify_splits(effective_history, rows)
+            } else if pass == prefill_plan::Pass::VerifyTree {
+                if self.supports_muse_verify_multi_lane_inner(query_heads) {
+                    let active_pages = prefill_plan::verify_tree_active_pages(
+                        committed,
+                        rows,
+                        self.sliding_window,
+                    );
+                    let base_tgs = num_kv_heads.saturating_mul(rows.div_ceil(2)).max(1);
+                    prefill_plan::verify_tree_m32_wave_splits(
+                        active_pages,
+                        base_tgs,
+                        device_gpu_cores(),
+                    )
+                } else {
+                    let group = query_heads.checked_div(num_kv_heads).unwrap_or(0);
+                    prefill_plan::verify_tree_splits_for_device(
+                        effective_history,
+                        rows,
+                        num_kv_heads,
+                        group,
+                        device_gpu_cores(),
+                    )
+                }
             } else {
                 prefill_plan::splits(pass, rows, effective_history, device_pages_per_split())
             };
-            let bound = prefill_plan::workspace_bound_floats(pass, query_heads, head_size);
-            let workspace = match self.prefill_workspace.take() {
-                Some(held) if held.size().map_err(|e| e.to_string())? >= bound => held,
-                _ => MxArray::zeros(&[bound as i64], Some(DType::Float32))
+            let slot = workspace_slot % self.prefill_workspaces.len();
+            let needs_q8_tail = self.sliding_window == 0
+                && self.layer_kv_pool.cache_dtype() == mlx_paged_attn::metal::MetalDtype::Int8
+                && self.int8_queries_from().is_some();
+            let needed = prefill_workspace_needed_floats(
+                pass,
+                rows,
+                splits,
+                query_heads,
+                num_kv_heads,
+                head_size,
+                needs_q8_tail,
+            );
+            let workspace = match self.prefill_workspaces[slot].take() {
+                Some(held) if held.size().map_err(|e| e.to_string())? >= needed => held,
+                _ => MxArray::zeros(&[needed as i64], Some(DType::Float32))
                     .map_err(|e| format!("paged_prefill_attention_tree: workspace: {e}"))?,
             };
             // Keep the entire verify tree in one launch so Tile 0 and Tile 1 share
@@ -10184,7 +10645,280 @@ impl PagedKVCacheAdapter {
                 .map_err(|e| format!("paged_prefill_attention_tree: {e}"))?;
             let workspace = MxArray::from_handle(workspace_out, "paged_prefill_workspace")
                 .map_err(|e| format!("paged_prefill_attention_tree: {e}"))?;
-            self.prefill_workspace = Some(workspace);
+            self.prefill_workspaces[slot] = Some(workspace);
+            Ok(attention)
+        }
+    }
+
+    /// Whether this adapter + active Metal device supports the single-dispatch
+    /// Apple10 `MatmulLaneQuads` `M = 32` batched VerifyTree kernel
+    /// (`G = 16, D = 128, block_size = 16`, vLLM BF16 or INT8 pool).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn supports_muse_verify_multi_lane(&self, num_q_heads: u32) -> bool {
+        self.supports_muse_verify_multi_lane_inner(num_q_heads)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn supports_muse_verify_multi_lane(&self, num_q_heads: u32) -> bool {
+        self.supports_muse_verify_multi_lane_inner(num_q_heads)
+    }
+
+    fn supports_muse_verify_multi_lane_inner(&self, num_q_heads: u32) -> bool {
+        if !device_muse_verify_batch_supported() || !self.paged_prefill_attention_supported_inner()
+        {
+            return false;
+        }
+        let config = self.layer_kv_pool.config();
+        let layout = self.layer_kv_pool.layout();
+        self.block_size == 16
+            && config.head_size == 128
+            && config.num_kv_heads > 0
+            && num_q_heads == config.num_kv_heads.saturating_mul(16)
+            && !layout.values_token_major
+            && !layout.keys_token_major
+            && matches!(
+                self.layer_kv_pool.cache_dtype(),
+                mlx_paged_attn::metal::MetalDtype::BFloat16
+                    | mlx_paged_attn::metal::MetalDtype::Int8
+            )
+    }
+
+    /// Single-dispatch batched multi-lane Apple10 `M = 32` VerifyTree attention
+    /// (`1..=8` lanes, `G = 16, D = 128, block_size = 16`).
+    ///
+    /// Consumes the pre-staged `q_staged` (`[H_kv, chunk_stride, 16, 128]` BF16)
+    /// from `muse_qkv_prep_d128` plus an optional BF16 `gate` (`[total_rows, H_q*D]`
+    /// or `[total_rows, H_q, D]`), computes joint wave-aligned splits across all
+    /// lanes, launches ONE split dispatch + ONE shared barrier + ONE batched
+    /// reduce dispatch, and writes directly into `[total_rows, H_q, 128]` BF16
+    /// without per-lane `concatenate_many` copies.
+    #[cfg(not(feature = "test-hooks"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paged_prefill_attention_multi_lane_m32(
+        &mut self,
+        layer_idx: u32,
+        q_staged: &MxArray,
+        gate: Option<&MxArray>,
+        lanes: &[PagedVerifyMultiLaneSpec<'_>],
+        num_q_heads: u32,
+        scale: f32,
+    ) -> Result<MxArray, String> {
+        self.paged_prefill_attention_multi_lane_m32_inner(
+            layer_idx,
+            q_staged,
+            gate,
+            lanes,
+            num_q_heads,
+            scale,
+        )
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn paged_prefill_attention_multi_lane_m32(
+        &mut self,
+        layer_idx: u32,
+        q_staged: &MxArray,
+        gate: Option<&MxArray>,
+        lanes: &[PagedVerifyMultiLaneSpec<'_>],
+        num_q_heads: u32,
+        scale: f32,
+    ) -> Result<MxArray, String> {
+        self.paged_prefill_attention_multi_lane_m32_inner(
+            layer_idx,
+            q_staged,
+            gate,
+            lanes,
+            num_q_heads,
+            scale,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paged_prefill_attention_multi_lane_m32_inner(
+        &mut self,
+        layer_idx: u32,
+        q_staged: &MxArray,
+        gate: Option<&MxArray>,
+        lanes: &[PagedVerifyMultiLaneSpec<'_>],
+        num_q_heads: u32,
+        scale: f32,
+    ) -> Result<MxArray, String> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (layer_idx, q_staged, gate, lanes, num_q_heads, scale);
+            return Err(
+                "paged_prefill_attention_multi_lane_m32 is only supported on macOS Metal"
+                    .to_string(),
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use mlx_paged_attn::prefill_plan;
+            if (layer_idx as usize) >= self.layer_kv_pool.num_layers() {
+                return Err(format!(
+                    "paged_prefill_attention_multi_lane_m32: layer_idx {layer_idx} out of range \
+                     (num_layers = {})",
+                    self.layer_kv_pool.num_layers()
+                ));
+            }
+            if lanes.is_empty() || lanes.len() > 8 {
+                return Err(format!(
+                    "paged_prefill_attention_multi_lane_m32: num_lanes {} outside 1..=8",
+                    lanes.len()
+                ));
+            }
+            if !self.supports_muse_verify_multi_lane_inner(num_q_heads) {
+                return Err(
+                    "paged_prefill_attention_multi_lane_m32: unsupported device or pool geometry"
+                        .to_string(),
+                );
+            }
+            let config = self.layer_kv_pool.config();
+            let (num_kv_heads, head_size) = (config.num_kv_heads, config.head_size);
+            let kv_dtype_raw = match self.layer_kv_pool.cache_dtype() {
+                mlx_paged_attn::metal::MetalDtype::BFloat16 => 1u8,
+                mlx_paged_attn::metal::MetalDtype::Int8 => 3u8,
+                other => {
+                    return Err(format!(
+                        "paged_prefill_attention_multi_lane_m32: requires bf16 or int8 pool, \
+                         got {other:?}"
+                    ));
+                }
+            };
+            let int8_from = self.int8_queries_from();
+            let mut block_tables: Vec<MxArray> = Vec::with_capacity(lanes.len());
+            let mut wave_specs: Vec<(u32, u32)> = Vec::with_capacity(lanes.len());
+            let mut lane_committed: Vec<i32> = Vec::with_capacity(lanes.len());
+            let mut lane_rows: Vec<i32> = Vec::with_capacity(lanes.len());
+            let mut lane_q_offsets: Vec<i32> = Vec::with_capacity(lanes.len());
+            let mut lane_int8_q: Vec<u8> = Vec::with_capacity(lanes.len());
+            let mut tree_ptrs: Vec<*mut mlx_sys::mlx_array> = Vec::with_capacity(lanes.len());
+
+            for lane in lanes {
+                if lane.rows == 0 || lane.rows > prefill_plan::VERIFY_TREE_ROWS {
+                    return Err(format!(
+                        "paged_prefill_attention_multi_lane_m32: lane rows {} outside 1..={}",
+                        lane.rows,
+                        prefill_plan::VERIFY_TREE_ROWS
+                    ));
+                }
+                if let Some(tr) = lane.tree_rows {
+                    let tr_dtype = tr.dtype().map_err(|e| {
+                        format!("paged_prefill_attention_multi_lane_m32: tree_rows dtype: {e}")
+                    })?;
+                    let tr_shape = tr.shape().map_err(|e| {
+                        format!("paged_prefill_attention_multi_lane_m32: tree_rows shape: {e}")
+                    })?;
+                    if tr_dtype != DType::Uint32 || tr_shape.as_ref() != [i64::from(lane.rows), 2] {
+                        return Err(format!(
+                            "paged_prefill_attention_multi_lane_m32: tree_rows must be UInt32 \
+                             [{}, 2], got {tr_dtype:?} {:?}",
+                            lane.rows,
+                            tr_shape.as_ref()
+                        ));
+                    }
+                    tree_ptrs.push(tr.as_raw_ptr());
+                } else {
+                    tree_ptrs.push(std::ptr::null_mut());
+                }
+                self.activate_request(lane.seq_id)?;
+                let (bt, _, _) = self.varlen_prefill_block_table(lane.committed, lane.rows)?;
+                block_tables.push(bt);
+                wave_specs.push((lane.committed, lane.rows));
+                lane_committed.push(lane.committed as i32);
+                lane_rows.push(lane.rows as i32);
+                lane_q_offsets.push(lane.q_row_offset as i32);
+                let use_i8q = int8_from.is_some_and(|from| lane.committed >= from);
+                lane_int8_q.push(u8::from(use_i8q));
+            }
+
+            let lane_splits_u32 = prefill_plan::verify_tree_wave_splits_for_device(
+                &wave_specs,
+                self.sliding_window,
+                num_kv_heads,
+                device_gpu_cores(),
+            );
+            let lane_splits: Vec<i32> = lane_splits_u32.iter().map(|&s| s as i32).collect();
+
+            let mut ws_needed = 0u64;
+            for (&rows_l, (&split_l, &i8q_l)) in lane_rows
+                .iter()
+                .zip(lane_splits.iter().zip(lane_int8_q.iter()))
+            {
+                let eff_splits = (split_l as u32).clamp(1, prefill_plan::VERIFY_MAX_SPLITS);
+                if eff_splits > 1 || i8q_l != 0 {
+                    let parts = u64::from((rows_l as u32).div_ceil(2));
+                    let slots = u64::from(num_kv_heads) * parts * u64::from(eff_splits);
+                    ws_needed += slots * 32 * (u64::from(head_size) + 2);
+                }
+            }
+            let alloc_floats = ws_needed.max(1);
+            let workspace = match self.prefill_workspaces[0].take() {
+                Some(held) if held.size().map_err(|e| e.to_string())? >= alloc_floats => held,
+                _ => MxArray::zeros(&[alloc_floats as i64], Some(DType::Float32)).map_err(|e| {
+                    format!("paged_prefill_attention_multi_lane_m32: workspace: {e}")
+                })?,
+            };
+
+            let PoolLayerArrays {
+                key: k_pool,
+                value: v_pool,
+                k_scale,
+                v_scale,
+            } = self.native_pool_arrays_for_layer(layer_idx)?;
+
+            let bt_ptrs: Vec<*mut mlx_sys::mlx_array> =
+                block_tables.iter().map(MxArray::as_raw_ptr).collect();
+            let gate_ptr = gate.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+            let mut attention = std::ptr::null_mut();
+            let mut workspace_out = std::ptr::null_mut();
+            // SAFETY: all input arrays and slices stay alive for the duration of the FFI call.
+            let ok = unsafe {
+                mlx_paged_prefill_attention_multi_lane(
+                    q_staged.as_raw_ptr(),
+                    k_pool.as_raw_ptr(),
+                    v_pool.as_raw_ptr(),
+                    k_scale.as_raw_ptr(),
+                    v_scale.as_raw_ptr(),
+                    workspace.as_raw_ptr(),
+                    gate_ptr,
+                    lanes.len() as i32,
+                    bt_ptrs.as_ptr(),
+                    tree_ptrs.as_ptr(),
+                    lane_committed.as_ptr(),
+                    lane_rows.as_ptr(),
+                    lane_q_offsets.as_ptr(),
+                    lane_splits.as_ptr(),
+                    lane_int8_q.as_ptr(),
+                    self.block_size as i32,
+                    num_q_heads as i32,
+                    num_kv_heads as i32,
+                    head_size as i32,
+                    self.sliding_window as i32,
+                    kv_dtype_raw,
+                    scale,
+                    &mut attention,
+                    &mut workspace_out,
+                )
+            };
+            if !ok || attention.is_null() || workspace_out.is_null() {
+                return Err(format!(
+                    "paged_prefill_attention_multi_lane_m32: native op refused layer {layer_idx} \
+                     ({} lanes)",
+                    lanes.len()
+                ));
+            }
+            for &i8q in &lane_int8_q {
+                self.tile_query_launches[usize::from(i8q != 0)] += 1;
+            }
+            let attention = MxArray::from_handle(attention, "paged_prefill_attention_multi_lane")
+                .map_err(|e| format!("paged_prefill_attention_multi_lane_m32: {e}"))?;
+            let workspace = MxArray::from_handle(workspace_out, "paged_prefill_workspace")
+                .map_err(|e| format!("paged_prefill_attention_multi_lane_m32: {e}"))?;
+            self.prefill_workspaces[0] = Some(workspace);
             Ok(attention)
         }
     }
@@ -11046,6 +11780,20 @@ impl PagedKVCacheAdapter {
         )
     }
 
+    /// Count the leading prefix of `blocks` containing no quarantined physical
+    /// block IDs so no unfenced/quarantined block can ever be published into
+    /// `BlockAllocator`'s prefix cache (or SSD cold tier) from any caller.
+    fn clean_prefix_block_count(&self, blocks: &[Arc<PhysicalBlock>]) -> usize {
+        if self.quarantined_block_ids.is_empty() {
+            blocks.len()
+        } else {
+            blocks
+                .iter()
+                .position(|block| self.quarantined_block_ids.contains(&block.block_id))
+                .unwrap_or(blocks.len())
+        }
+    }
+
     fn register_full_blocks_for_reuse_with_keys_inner(
         &mut self,
         keys: PrefixKeys<'_>,
@@ -11115,8 +11863,12 @@ impl PagedKVCacheAdapter {
         }
 
         // Take only the first `num_full_blocks` from the table — there may
-        // be a trailing under-filled block beyond this.
-        let blocks_slice = &block_table.blocks()[..num_full_blocks.min(block_table.num_blocks())];
+        // be a trailing under-filled block beyond this — and stop strictly
+        // before the first quarantined physical block so unfenced KV can never
+        // be published into the hot prefix cache or SSD cold tier.
+        let full_blocks = &block_table.blocks()[..num_full_blocks.min(block_table.num_blocks())];
+        let clean_blocks = self.clean_prefix_block_count(full_blocks);
+        let blocks_slice = &full_blocks[..clean_blocks];
         let actual_blocks_to_register = blocks_slice.len();
         if actual_blocks_to_register == 0 {
             return Ok(0);
@@ -11325,6 +12077,7 @@ impl PagedKVCacheAdapter {
         }
         let blocks = upto.min(self.request_tokens.len()) / block_size;
         let blocks = blocks.min(block_table.num_blocks());
+        let blocks = self.clean_prefix_block_count(&block_table.blocks()[..blocks]);
         if blocks == 0 {
             return Ok(());
         }
@@ -11400,6 +12153,11 @@ impl PagedKVCacheAdapter {
             return Err(format!(
                 "{OP}: upto_tokens ({upto_tokens}) requires {blocks} blocks, but block_table has {}",
                 block_table.num_blocks()
+            ));
+        }
+        if self.clean_prefix_block_count(&block_table.blocks()[..blocks]) < blocks {
+            return Err(format!(
+                "{OP}: refusing to publish quarantined physical block(s) into the prefix cache"
             ));
         }
         if expected_hashes.len() < blocks {
@@ -11514,6 +12272,7 @@ impl PagedKVCacheAdapter {
         }
         let blocks =
             (upto.min(self.request_tokens.len()) / block_size).min(block_table.num_blocks());
+        let blocks = self.clean_prefix_block_count(&block_table.blocks()[..blocks]);
         if blocks == 0 {
             out_chain.clear();
             *cursor_removal_epoch = 0;
@@ -11561,17 +12320,19 @@ impl PagedKVCacheAdapter {
     ///
     /// Returns the number of block Arc references that were freed (i.e.
     /// the number of blocks in the table at release time).
-    /// Drop any lazy `prefill_workspace` handle so an aborted prefill graph
-    /// cannot be replayed by a subsequent peer prefill reusing freed blocks.
+    /// Drop all lazy `prefill_workspaces` handles so an aborted prefill/verify
+    /// graph cannot be replayed by a subsequent peer reusing freed blocks.
     pub(crate) fn clear_prefill_workspace(&mut self) {
-        self.prefill_workspace = None;
+        for slot in &mut self.prefill_workspaces {
+            *slot = None;
+        }
     }
 
     pub fn release_request(&mut self) -> Result<u32, String> {
-        // A failed turn leaves the workspace lazy on its abandoned attention
+        // A failed turn leaves workspaces lazy on its abandoned attention
         // graph and pool writes; the next launch would evaluate that graph.
         // Splash `AttentionPartials` is plain scratch with no graph.
-        self.prefill_workspace = None;
+        self.clear_prefill_workspace();
         if let Some(seq_id) = self.active_seq {
             self.clear_refusal(seq_id);
         }
@@ -11649,6 +12410,7 @@ impl PagedKVCacheAdapter {
 
     /// Release every logical request owned by this adapter.
     pub fn release_all_requests(&mut self) -> Result<u32, String> {
+        self.clear_prefill_workspace();
         self.meta.invalidate(MetadataClear::RaggedInputs);
         let mut released = 0u32;
         if self.active_seq.is_some() {
@@ -11693,19 +12455,84 @@ impl PagedKVCacheAdapter {
     /// design's entire point.
     pub fn release_request_and_purge_prefix_cache(&mut self) -> Result<u32, String> {
         let released = self.release_all_requests()?;
+        let quarantine_sync = if self.quarantined_blocks.is_empty() {
+            Ok(())
+        } else {
+            synchronize_gpu_streams_checked("paged_kv_quarantine_release")
+        };
         let mut guard = self
             .allocator
             .lock()
             .map_err(|e| format!("BlockAllocator mutex poisoned: {e}"))?;
+        if quarantine_sync.is_ok() && !self.quarantined_blocks.is_empty() {
+            self.quarantined_block_ids.clear();
+            for block in std::mem::take(&mut self.quarantined_blocks) {
+                guard.free(block);
+            }
+        }
         guard.purge_prefix_cache();
         drop(guard);
         // Purging the hot prefix cache does not touch the SSD cold tier, so
         // arm a one-shot suppressor: the next lookup must NOT restore the
         // just-cleared prefix from disk (see `suppress_cold_restore_once`).
         self.suppress_cold_restore_once = true;
-        self.gpu_sync_faulted = false;
         self.clear_native_graph_state();
-        Ok(released)
+        match quarantine_sync {
+            Ok(()) => {
+                self.gpu_sync_faulted = false;
+                self.non_quarantine_sync_faulted = false;
+                Ok(released)
+            }
+            Err(err) => {
+                self.gpu_sync_faulted = true;
+                Err(format!(
+                    "paged KV cache purge could not release {} quarantined block(s): {}",
+                    self.quarantined_blocks.len(),
+                    err.reason
+                ))
+            }
+        }
+    }
+
+    /// True when one or more physical blocks are pinned in quarantine awaiting
+    /// a successful checked GPU stream drain.
+    pub fn has_quarantined_blocks(&self) -> bool {
+        !self.quarantined_blocks.is_empty()
+    }
+
+    /// Attempt to drain all GPU streams and release any quarantined physical
+    /// blocks back to the [`BlockAllocator`].
+    ///
+    /// Fast-paths immediately with `Ok(0)` (zero GPU sync, zero lock) when no
+    /// blocks are quarantined. On a successful checked drain of all GPU
+    /// streams, frees every quarantined block, clears `quarantined_block_ids`,
+    /// and restores `gpu_sync_faulted` to `non_quarantine_sync_faulted`. On
+    /// drain failure, keeps all pins intact and keeps `gpu_sync_faulted = true`.
+    pub fn try_recover_quarantined_blocks(&mut self) -> Result<usize, String> {
+        if self.quarantined_blocks.is_empty() {
+            return Ok(0);
+        }
+        if let Err(err) = synchronize_gpu_streams_checked("paged_kv_quarantine_recovery") {
+            self.gpu_sync_faulted = true;
+            return Err(format!(
+                "paged KV quarantine recovery GPU sync failed ({} block(s) still pinned): {}",
+                self.quarantined_blocks.len(),
+                err.reason
+            ));
+        }
+        let mut guard = self
+            .allocator
+            .lock()
+            .map_err(|e| format!("BlockAllocator mutex poisoned: {e}"))?;
+        self.quarantined_block_ids.clear();
+        let blocks = std::mem::take(&mut self.quarantined_blocks);
+        let freed = blocks.len();
+        for block in blocks {
+            guard.free(block);
+        }
+        drop(guard);
+        self.gpu_sync_faulted = self.non_quarantine_sync_faulted;
+        Ok(freed)
     }
 
     /// Clear the one-shot cold-restore suppressor armed by
@@ -11718,7 +12545,17 @@ impl PagedKVCacheAdapter {
 
     fn record_gpu_sync_fault(&mut self) {
         self.gpu_sync_faulted = true;
+        self.non_quarantine_sync_faulted = true;
         self.gpu_sync_fault_epoch = self.gpu_sync_fault_epoch.wrapping_add(1);
+    }
+
+    fn record_quarantine_sync_fault(&mut self) {
+        self.gpu_sync_faulted = true;
+        self.gpu_sync_fault_epoch = self.gpu_sync_fault_epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn mark_quarantine_sync_faulted(&mut self) {
+        self.record_quarantine_sync_fault();
     }
 
     pub(crate) fn is_gpu_sync_faulted(&self) -> bool {
@@ -13291,7 +14128,22 @@ impl PagedKVCacheAdapter {
 
     #[doc(hidden)]
     pub fn has_prefill_workspace_for_test(&self) -> bool {
-        self.prefill_workspace.is_some()
+        self.prefill_workspaces.iter().any(Option::is_some)
+    }
+
+    #[doc(hidden)]
+    pub fn quarantined_block_count_for_test(&self) -> usize {
+        self.quarantined_blocks.len()
+    }
+
+    #[doc(hidden)]
+    pub fn quarantined_block_ids_for_test(&self) -> HashSet<u32> {
+        self.quarantined_block_ids.clone()
+    }
+
+    #[doc(hidden)]
+    pub fn is_gpu_sync_faulted_for_test(&self) -> bool {
+        self.gpu_sync_faulted
     }
 
     #[doc(hidden)]
@@ -13812,5 +14664,1562 @@ mod compact_kv_path_batch_tests {
             vt.astype(DType::Float32).unwrap().to_float32_vec().unwrap(),
             "lazy transposed BF16 qkv_gate must match contiguous V pool writes bit-for-bit"
         );
+    }
+}
+
+#[cfg(test)]
+mod muse_verify_m32_tests {
+    use std::sync::{Arc, Mutex};
+
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::prefill_plan::Pass;
+    use mlx_paged_attn::{BlockAllocator, LayerKVPool, PagedAttentionConfig};
+
+    use super::{PagedKVCacheAdapter, PagedVerifyMultiLaneSpec};
+    use crate::array::{DType, MxArray};
+
+    fn make_muse_adapter(
+        num_layers: usize,
+        num_blocks: u32,
+        cache_dtype: MetalDtype,
+        sliding_window: Option<u32>,
+        activations: crate::transformer::Activations,
+    ) -> Option<PagedKVCacheAdapter> {
+        if !crate::accelerator::host_has_metal() {
+            return None;
+        }
+        let cfg = PagedAttentionConfig {
+            block_size: 16,
+            gpu_memory_mb: 512,
+            head_size: 128,
+            num_kv_heads: 2,
+            num_layers: num_layers as u32,
+            max_seq_len: Some(num_blocks * 16),
+            max_batch_size: Some(8),
+        };
+        let pool = match LayerKVPool::new(cfg, num_blocks, num_blocks, cache_dtype) {
+            Ok(pool) => Arc::new(pool),
+            Err(e) if e.contains("No Metal device found") => return None,
+            Err(e) => panic!("LayerKVPool::new failed: {e}"),
+        };
+        let alloc = Arc::new(Mutex::new(BlockAllocator::new(num_blocks, num_blocks, 16)));
+        let mut adapter = match sliding_window {
+            Some(sw) => {
+                PagedKVCacheAdapter::new_sliding(alloc, pool, 16, sw, num_blocks * 16 + 4096)
+                    .expect("new_sliding")
+            }
+            None => PagedKVCacheAdapter::new(alloc, pool, 16).expect("new"),
+        };
+        adapter.set_activations(activations);
+        Some(adapter)
+    }
+
+    fn bf16_round(x: f32) -> f32 {
+        let bits = x.to_bits();
+        let lsb = (bits >> 16) & 1;
+        let rounded = bits.wrapping_add(0x7fff + lsb) & 0xffff_0000;
+        f32::from_bits(rounded)
+    }
+
+    fn synth_val(seed: usize) -> f32 {
+        let mut x = (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        let u = ((x >> 40) & 0xffff) as f32 / 65535.0;
+        bf16_round((u - 0.5) * 0.6)
+    }
+
+    /// Build a deterministic non-causal branching tree of `rows` nodes (`1..=16`):
+    /// root `0` (depth 0), up to 4 branches whose siblings cannot attend each other.
+    fn build_branching_tree(rows: u32) -> Vec<[u32; 2]> {
+        let parents: [Option<usize>; 16] = [
+            None,     // 0: root (d=0)
+            Some(0),  // 1: branch A (d=1)
+            Some(1),  // 2: branch A (d=2)
+            Some(2),  // 3: branch A (d=3)
+            Some(0),  // 4: branch B (d=1)
+            Some(4),  // 5: branch B (d=2)
+            Some(0),  // 6: branch C (d=1)
+            Some(6),  // 7: branch C (d=2)
+            Some(7),  // 8: branch C (d=3)
+            Some(8),  // 9: branch C (d=4)
+            Some(4),  // 10: sub-branch B2 (d=2)
+            Some(10), // 11: sub-branch B2 (d=3)
+            Some(1),  // 12: sub-branch A2 (d=2)
+            Some(12), // 13: sub-branch A2 (d=3)
+            Some(6),  // 14: sub-branch C2 (d=2)
+            Some(14), // 15: sub-branch C2 (d=3)
+        ];
+        let mut out = Vec::with_capacity(rows as usize);
+        for node in 0..rows as usize {
+            let mut mask = 1u32 << node;
+            let mut depth = 0u32;
+            let mut cur = parents[node];
+            while let Some(p) = cur {
+                mask |= 1u32 << p;
+                depth += 1;
+                cur = parents[p];
+            }
+            out.push([mask, depth]);
+        }
+        out
+    }
+
+    fn tree_rows_array(tree: &[[u32; 2]]) -> MxArray {
+        let mut flat = Vec::with_capacity(tree.len() * 2);
+        for &[m, d] in tree {
+            flat.push(m);
+            flat.push(d);
+        }
+        MxArray::from_uint32(&flat, &[tree.len() as i64, 2]).unwrap()
+    }
+
+    /// Quantize/dequantize a `[T, 2, 128]` tensor the same way the INT8 vLLM
+    /// store does (per-token-head absmax / 127) so CPU reference isolates
+    /// attention math accuracy from KV store quantization.
+    fn sim_stored_kv(vals: &[f32], num_tokens: usize, int8_pool: bool) -> Vec<f32> {
+        if !int8_pool {
+            return vals.to_vec();
+        }
+        let mut out = vec![0.0f32; vals.len()];
+        for t in 0..num_tokens {
+            for h in 0..2usize {
+                let base = (t * 2 + h) * 128;
+                let mut amax = 0.0f32;
+                for d in 0..128 {
+                    amax = amax.max(vals[base + d].abs());
+                }
+                let scale = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+                let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                for d in 0..128 {
+                    let q = (vals[base + d] * inv).round().clamp(-127.0, 127.0);
+                    out[base + d] = q * scale;
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cpu_reference_attention(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        committed: usize,
+        rows: usize,
+        sliding_window: usize,
+        tree: Option<&[[u32; 2]]>,
+        gate: Option<&[f32]>,
+    ) -> Vec<f32> {
+        let num_q_heads = 32usize;
+        let num_kv_heads = 2usize;
+        let group = 16usize;
+        let d = 128usize;
+        let scale = 1.0f64 / (d as f64).sqrt();
+        let visible = committed + rows;
+        let mut out = vec![0.0f32; rows * num_q_heads * d];
+        for r in 0..rows {
+            let (mask, depth) = tree.map_or((0u32, r as u32), |t| (t[r][0], t[r][1]));
+            let q_end = committed + depth as usize + 1;
+            let lower = if sliding_window > 0 && q_end > sliding_window {
+                q_end - sliding_window
+            } else {
+                0
+            };
+            let upper = if tree.is_some() {
+                visible
+            } else {
+                q_end.min(visible)
+            };
+            for qh in 0..num_q_heads {
+                let kvh = qh / group;
+                let q_off = (r * num_q_heads + qh) * d;
+                let mut scores = Vec::with_capacity(upper.saturating_sub(lower));
+                let mut max_s = f64::NEG_INFINITY;
+                for kp in lower..upper {
+                    let ok = if let Some(tr) = tree {
+                        if kp < committed {
+                            true
+                        } else {
+                            let kn = kp - committed;
+                            let mut vis = kn < 32 && ((mask >> kn) & 1) != 0;
+                            if vis && sliding_window > 0 && depth as usize >= sliding_window {
+                                vis = (committed + tr[kn][1] as usize) >= lower;
+                            }
+                            vis
+                        }
+                    } else {
+                        true
+                    };
+                    if !ok {
+                        continue;
+                    }
+                    let k_off = (kp * num_kv_heads + kvh) * d;
+                    let mut dot = 0.0f64;
+                    for i in 0..d {
+                        dot += f64::from(q[q_off + i]) * f64::from(k[k_off + i]);
+                    }
+                    let s = dot * scale;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                    scores.push((kp, s));
+                }
+                let mut denom = 0.0f64;
+                let mut acc = [0.0f64; 128];
+                for &(kp, s) in &scores {
+                    let w = (s - max_s).exp();
+                    denom += w;
+                    let v_off = (kp * num_kv_heads + kvh) * d;
+                    for i in 0..d {
+                        acc[i] += w * f64::from(v[v_off + i]);
+                    }
+                }
+                let o_off = (r * num_q_heads + qh) * d;
+                for i in 0..d {
+                    let mut val = if denom > 0.0 {
+                        (acc[i] / denom) as f32
+                    } else {
+                        0.0f32
+                    };
+                    if let Some(g) = gate {
+                        let gx = bf16_round(g[o_off + i]);
+                        let sig = bf16_round(1.0 / (1.0 + (-gx).exp()));
+                        val = bf16_round(bf16_round(val) * sig);
+                    }
+                    out[o_off + i] = val;
+                }
+            }
+        }
+        out
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        let mut worst = 0.0f32;
+        for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            assert!(
+                x.is_finite() && y.is_finite(),
+                "non-finite value at index {i}: actual={x}, expected={y}"
+            );
+            let d = (x - y).abs();
+            if d > worst {
+                worst = d;
+            }
+        }
+        worst
+    }
+
+    fn stage_q_4d(q_3d: &MxArray, total_rows: usize) -> MxArray {
+        let chunk_stride = if total_rows > 1 && total_rows <= 32 {
+            (total_rows + 7).div_ceil(32) * 32
+        } else {
+            total_rows.div_ceil(32) * 32
+        }
+        .max(32);
+        let q_f32 = q_3d
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32_vec()
+            .unwrap();
+        let mut staged = vec![0.0f32; 2 * chunk_stride * 16 * 128];
+        for r in 0..total_rows {
+            for kvh in 0..2usize {
+                for g in 0..16usize {
+                    let src = (r * 32 + kvh * 16 + g) * 128;
+                    let dst = ((kvh * chunk_stride + r) * 16 + g) * 128;
+                    staged[dst..dst + 128].copy_from_slice(&q_f32[src..src + 128]);
+                }
+            }
+        }
+        let arr = MxArray::from_float32(&staged, &[2, chunk_stride as i64, 16, 128])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        arr.eval();
+        arr
+    }
+
+    #[test]
+    fn verify_tree_m32_solo_accuracy_bf16_swa_and_int8_full() {
+        let Some(probe) = make_muse_adapter(
+            1,
+            16,
+            MetalDtype::BFloat16,
+            None,
+            crate::transformer::Activations::Bf16,
+        ) else {
+            return;
+        };
+        if !probe.supports_muse_verify_multi_lane(32) {
+            return;
+        }
+        drop(probe);
+
+        let scale = 1.0f32 / 128.0f32.sqrt();
+        // Cover rows = 1, 4, 8, 12, 16; has_tree = 0/1; L = 16, 256, 1024, 4096;
+        // SWA window = 2048 (BF16) and Full INT8 window = 0 (both q8 and q8q).
+        let cases: &[(
+            MetalDtype,
+            Option<u32>,
+            crate::transformer::Activations,
+            u32,
+            u32,
+            bool,
+        )] = &[
+            (
+                MetalDtype::BFloat16,
+                Some(2048),
+                crate::transformer::Activations::Bf16,
+                16,
+                1,
+                false,
+            ),
+            (
+                MetalDtype::BFloat16,
+                Some(2048),
+                crate::transformer::Activations::Bf16,
+                256,
+                4,
+                true,
+            ),
+            (
+                MetalDtype::BFloat16,
+                Some(2048),
+                crate::transformer::Activations::Bf16,
+                1024,
+                8,
+                false,
+            ),
+            (
+                MetalDtype::BFloat16,
+                Some(2048),
+                crate::transformer::Activations::Bf16,
+                2400,
+                12,
+                true,
+            ),
+            (
+                MetalDtype::BFloat16,
+                Some(2048),
+                crate::transformer::Activations::Bf16,
+                4096,
+                16,
+                true,
+            ),
+            (
+                MetalDtype::Int8,
+                None,
+                crate::transformer::Activations::Auto,
+                16,
+                1,
+                true,
+            ),
+            (
+                MetalDtype::Int8,
+                None,
+                crate::transformer::Activations::Auto,
+                256,
+                4,
+                false,
+            ),
+            (
+                MetalDtype::Int8,
+                None,
+                crate::transformer::Activations::Auto,
+                1024,
+                8,
+                true,
+            ),
+            (
+                MetalDtype::Int8,
+                None,
+                crate::transformer::Activations::Auto,
+                4096,
+                12,
+                true,
+            ),
+            (
+                MetalDtype::Int8,
+                None,
+                crate::transformer::Activations::Auto,
+                4096,
+                16,
+                false,
+            ),
+            (
+                MetalDtype::Int8,
+                None,
+                crate::transformer::Activations::Bf16,
+                1024,
+                16,
+                true,
+            ),
+        ];
+
+        for &(dtype, sw, act, committed, rows, has_tree) in cases {
+            let total = (committed + rows) as usize;
+            let num_blocks = ((total as u32).div_ceil(16) + 4).max(16);
+            let mut adapter = make_muse_adapter(1, num_blocks, dtype, sw, act).unwrap();
+            let toks: Vec<u32> = (1..=total as u32).collect();
+            adapter.reset_for_new_request(1).unwrap();
+            adapter.record_tokens(&toks).unwrap();
+
+            let k_raw: Vec<f32> = (0..total * 2 * 128)
+                .map(|i| synth_val(i + 17 + committed as usize))
+                .collect();
+            let v_raw: Vec<f32> = (0..total * 2 * 128)
+                .map(|i| synth_val(i + 91_003 + rows as usize))
+                .collect();
+            let q_raw: Vec<f32> = (0..rows as usize * 32 * 128)
+                .map(|i| synth_val(i + 500_007 + total))
+                .collect();
+
+            let k_arr = MxArray::from_float32(&k_raw, &[total as i64, 2, 128])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let v_arr = MxArray::from_float32(&v_raw, &[total as i64, 2, 128])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let q_arr = MxArray::from_float32(&q_raw, &[rows as i64, 32, 128])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            adapter
+                .update_keys_values_native(0, &k_arr, &v_arr, 0)
+                .unwrap();
+            adapter.eval_pending_pool_writes().unwrap();
+
+            let tree_vec = has_tree.then(|| build_branching_tree(rows));
+            let out_gpu = if let Some(ref tv) = tree_vec {
+                let tr = tree_rows_array(tv);
+                adapter
+                    .paged_prefill_attention_tree_with_slot(
+                        0,
+                        &q_arr,
+                        committed,
+                        &tr,
+                        Pass::VerifyTree,
+                        scale,
+                        0,
+                    )
+                    .unwrap()
+            } else {
+                adapter
+                    .paged_prefill_attention_with_slot(
+                        0,
+                        &q_arr,
+                        committed,
+                        Pass::VerifyTree,
+                        scale,
+                        0,
+                    )
+                    .unwrap()
+            };
+            let got = out_gpu
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32_vec()
+                .unwrap();
+            let k_ref = sim_stored_kv(&k_raw, total, dtype == MetalDtype::Int8);
+            let v_ref = sim_stored_kv(&v_raw, total, dtype == MetalDtype::Int8);
+            let expected = cpu_reference_attention(
+                &q_raw,
+                &k_ref,
+                &v_ref,
+                committed as usize,
+                rows as usize,
+                sw.unwrap_or(0) as usize,
+                tree_vec.as_deref(),
+                None,
+            );
+            let diff = max_abs_diff(&got, &expected);
+            let tol = if dtype == MetalDtype::Int8 {
+                0.02
+            } else {
+                0.01
+            };
+            assert!(
+                diff <= tol,
+                "solo M=32 mismatch (dtype={dtype:?}, sw={sw:?}, act={act:?}, L={committed}, \
+                 rows={rows}, has_tree={has_tree}): max_abs_diff={diff} > {tol}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_tree_m32_batched_multi_lane_parity_2_3_4_lanes() {
+        let Some(probe) = make_muse_adapter(
+            1,
+            16,
+            MetalDtype::BFloat16,
+            None,
+            crate::transformer::Activations::Bf16,
+        ) else {
+            return;
+        };
+        if !probe.supports_muse_verify_multi_lane(32) {
+            return;
+        }
+        drop(probe);
+
+        let scale = 1.0f32 / 128.0f32.sqrt();
+
+        // Test 2-lane, 3-lane, and 4-lane configurations across:
+        //  - INT8 Full (`Auto` -> mixed q8 + q8q straddling 256, plus all-q8q)
+        //  - BF16 SWA (`window = 2048`, crossing window boundary)
+        //  - Non-causal branching trees + causal lanes mixed in one wave
+        //  - Fused strided 2D gate (`combined[:, v_end..]`) AND ungated (`None`)
+        let waves: &[(&str, MetalDtype, Option<u32>, bool, &[(u32, u32, bool)])] = &[
+            (
+                "2-lane INT8 mixed tree+causal + strided gate",
+                MetalDtype::Int8,
+                None,
+                true,
+                &[(1024, 8, true), (2048, 12, false)],
+            ),
+            (
+                "3-lane SWA BF16 crossing window 2048 + gate",
+                MetalDtype::BFloat16,
+                Some(2048),
+                true,
+                &[(64, 4, false), (2100, 16, true), (3200, 9, true)],
+            ),
+            (
+                "4-lane INT8 mixed q8/q8q straddling 256 + odd rows + strided gate",
+                MetalDtype::Int8,
+                None,
+                true,
+                &[
+                    (64, 1, false),
+                    (512, 8, true),
+                    (1536, 12, true),
+                    (4096, 15, false),
+                ],
+            ),
+            (
+                "4-lane uniform r=16 INT8 Full ungated",
+                MetalDtype::Int8,
+                None,
+                false,
+                &[
+                    (1024, 16, true),
+                    (1024, 16, true),
+                    (2048, 16, true),
+                    (4096, 16, true),
+                ],
+            ),
+        ];
+
+        for &(label, dtype, sw, use_strided_gate, lane_cfgs) in waves {
+            let total_blocks: u32 = lane_cfgs
+                .iter()
+                .map(|&(c, r, _)| (c + r).div_ceil(16) + 2)
+                .sum::<u32>()
+                + 16;
+            let mut adapter = make_muse_adapter(
+                1,
+                total_blocks,
+                dtype,
+                sw,
+                crate::transformer::Activations::Auto,
+            )
+            .unwrap();
+
+            let total_rows: usize = lane_cfgs.iter().map(|&(_, r, _)| r as usize).sum();
+            let mut q_all_raw = Vec::with_capacity(total_rows * 32 * 128);
+            let mut tree_arrays: Vec<Option<MxArray>> = Vec::with_capacity(lane_cfgs.len());
+            let mut solo_refs: Vec<Vec<f32>> = Vec::with_capacity(lane_cfgs.len());
+
+            // Seed each lane's KV independently.
+            for (idx, &(committed, rows, has_tree)) in lane_cfgs.iter().enumerate() {
+                let seq_id = (idx + 1) as u32;
+                let total = (committed + rows) as usize;
+                let toks: Vec<u32> = (0..total as u32)
+                    .map(|t| seq_id * 100_000 + t + 1)
+                    .collect();
+                adapter.activate_request(seq_id).unwrap();
+                adapter.record_tokens(&toks).unwrap();
+
+                let k_raw: Vec<f32> = (0..total * 2 * 128)
+                    .map(|i| synth_val(i + seq_id as usize * 1_000_003))
+                    .collect();
+                let v_raw: Vec<f32> = (0..total * 2 * 128)
+                    .map(|i| synth_val(i + seq_id as usize * 2_000_003))
+                    .collect();
+                let k_arr = MxArray::from_float32(&k_raw, &[total as i64, 2, 128])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let v_arr = MxArray::from_float32(&v_raw, &[total as i64, 2, 128])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                adapter
+                    .update_keys_values_native(0, &k_arr, &v_arr, 0)
+                    .unwrap();
+
+                let q_lane_raw: Vec<f32> = (0..rows as usize * 32 * 128)
+                    .map(|i| synth_val(i + seq_id as usize * 3_000_007))
+                    .collect();
+                q_all_raw.extend_from_slice(&q_lane_raw);
+
+                tree_arrays.push(has_tree.then(|| tree_rows_array(&build_branching_tree(rows))));
+            }
+            adapter.eval_pending_pool_writes().unwrap();
+
+            // Build optional strided 2D gate (mimicking `combined[:, v_end..v_end+q_dim]`).
+            let q_dim = 32usize * 128;
+            let prefix_cols = 256usize;
+            let stride_cols = prefix_cols + q_dim;
+            let gate_raw: Vec<f32> = (0..total_rows * q_dim)
+                .map(|i| synth_val(i + 777_777) * 3.0)
+                .collect();
+            let gate_view = if use_strided_gate {
+                let mut combined = vec![0.0f32; total_rows * stride_cols];
+                for r in 0..total_rows {
+                    combined[r * stride_cols + prefix_cols..r * stride_cols + stride_cols]
+                        .copy_from_slice(&gate_raw[r * q_dim..(r + 1) * q_dim]);
+                }
+                let full =
+                    MxArray::from_float32(&combined, &[total_rows as i64, stride_cols as i64])
+                        .unwrap()
+                        .astype(DType::BFloat16)
+                        .unwrap();
+                full.eval();
+                Some(
+                    full.slice(
+                        &[0, prefix_cols as i64],
+                        &[total_rows as i64, stride_cols as i64],
+                    )
+                    .unwrap(),
+                )
+            } else {
+                None
+            };
+
+            // Compute per-lane solo references (+ explicit sigmoid gate if gated).
+            let mut row_off = 0usize;
+            for (idx, &(committed, rows, _)) in lane_cfgs.iter().enumerate() {
+                let seq_id = (idx + 1) as u32;
+                let r_us = rows as usize;
+                let q_slice = &q_all_raw[row_off * q_dim..(row_off + r_us) * q_dim];
+                let q_arr = MxArray::from_float32(q_slice, &[rows as i64, 32, 128])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                adapter.activate_request(seq_id).unwrap();
+                let solo = if let Some(ref tr) = tree_arrays[idx] {
+                    adapter
+                        .paged_prefill_attention_tree_with_slot(
+                            0,
+                            &q_arr,
+                            committed,
+                            tr,
+                            Pass::VerifyTree,
+                            scale,
+                            idx,
+                        )
+                        .unwrap()
+                } else {
+                    adapter
+                        .paged_prefill_attention_with_slot(
+                            0,
+                            &q_arr,
+                            committed,
+                            Pass::VerifyTree,
+                            scale,
+                            idx,
+                        )
+                        .unwrap()
+                };
+                let mut solo_f32 = solo
+                    .astype(DType::Float32)
+                    .unwrap()
+                    .to_float32_vec()
+                    .unwrap();
+                if use_strided_gate {
+                    let g_slice = &gate_raw[row_off * q_dim..(row_off + r_us) * q_dim];
+                    for (o, &g) in solo_f32.iter_mut().zip(g_slice.iter()) {
+                        let gx = bf16_round(g);
+                        let sig = bf16_round(1.0 / (1.0 + (-gx).exp()));
+                        *o = bf16_round(bf16_round(*o) * sig);
+                    }
+                }
+                solo_refs.push(solo_f32);
+                row_off += r_us;
+            }
+
+            // Run ONE single-dispatch batched multi-lane call!
+            let q_all_3d =
+                MxArray::from_float32(&q_all_raw, &[total_rows as i64, 32, 128]).unwrap();
+            let q_staged = stage_q_4d(&q_all_3d, total_rows);
+            let mut specs = Vec::with_capacity(lane_cfgs.len());
+            let mut q_off = 0u32;
+            for (idx, &(committed, rows, _)) in lane_cfgs.iter().enumerate() {
+                specs.push(PagedVerifyMultiLaneSpec {
+                    seq_id: (idx + 1) as u32,
+                    committed,
+                    rows,
+                    q_row_offset: q_off,
+                    tree_rows: tree_arrays[idx].as_ref(),
+                });
+                q_off += rows;
+            }
+            let batched = adapter
+                .paged_prefill_attention_multi_lane_m32(
+                    0,
+                    &q_staged,
+                    gate_view.as_ref(),
+                    &specs,
+                    32,
+                    scale,
+                )
+                .unwrap();
+            let batched_f32 = batched
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32_vec()
+                .unwrap();
+
+            let mut off = 0usize;
+            for (idx, &(_, rows, _)) in lane_cfgs.iter().enumerate() {
+                let len = rows as usize * q_dim;
+                let diff = max_abs_diff(&batched_f32[off..off + len], &solo_refs[idx]);
+                assert!(
+                    diff <= 0.01,
+                    "{label}: lane {idx} batched vs solo max_abs_diff={diff} > 0.01"
+                );
+                off += len;
+            }
+        }
+    }
+
+    #[test]
+    fn verify_tree_m32_deep_65k_block_table_cache_and_chunk_1024() {
+        let Some(probe) = make_muse_adapter(
+            1,
+            16,
+            MetalDtype::Int8,
+            None,
+            crate::transformer::Activations::Auto,
+        ) else {
+            return;
+        };
+        if !probe.supports_muse_verify_multi_lane(32) {
+            return;
+        }
+        drop(probe);
+
+        let scale = 1.0f32 / 128.0f32.sqrt();
+
+        // 1. Deep 65,536-token context across 2 layers (exercises `block_table`
+        //    validation cache hit on layer 1 + Apple10 M=32 VerifyTree at 64K).
+        let committed = 65_536u32;
+        let rows = 16u32;
+        let total = (committed + rows) as usize;
+        let num_blocks = (total as u32).div_ceil(16) + 2;
+        let mut adapter = make_muse_adapter(
+            2,
+            num_blocks,
+            MetalDtype::Int8,
+            None,
+            crate::transformer::Activations::Auto,
+        )
+        .unwrap();
+        let toks: Vec<u32> = (1..=total as u32).collect();
+        adapter.reset_for_new_request(1).unwrap();
+        adapter.record_tokens(&toks).unwrap();
+
+        // Fill KV with a deterministic periodic pattern (tile 256 tokens -> fast setup,
+        // non-trivial distinct keys/values across the full 64K context).
+        let period = 256usize;
+        let k_period: Vec<f32> = (0..period * 2 * 128).map(|i| synth_val(i + 41)).collect();
+        let v_period: Vec<f32> = (0..period * 2 * 128)
+            .map(|i| synth_val(i + 123_457))
+            .collect();
+        let k_p_arr = MxArray::from_float32(&k_period, &[period as i64, 2, 128])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let v_p_arr = MxArray::from_float32(&v_period, &[period as i64, 2, 128])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let full_reps = total / period;
+        let rem = total % period;
+        let k_tile = k_p_arr.tile(&[full_reps as i32, 1, 1]).unwrap();
+        let v_tile = v_p_arr.tile(&[full_reps as i32, 1, 1]).unwrap();
+        let k_rem = k_p_arr.slice_axis(0, 0, rem as i64).unwrap();
+        let v_rem = v_p_arr.slice_axis(0, 0, rem as i64).unwrap();
+        let k_64k = MxArray::concatenate(&k_tile, &k_rem, 0).unwrap();
+        let v_64k = MxArray::concatenate(&v_tile, &v_rem, 0).unwrap();
+        for layer in 0..2u32 {
+            adapter
+                .update_keys_values_native(layer, &k_64k, &v_64k, 0)
+                .unwrap();
+        }
+        adapter.eval_pending_pool_writes().unwrap();
+
+        let q_raw: Vec<f32> = (0..rows as usize * 32 * 128)
+            .map(|i| synth_val(i + 9_999_991))
+            .collect();
+        let q_arr = MxArray::from_float32(&q_raw, &[rows as i64, 32, 128])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let tree = build_branching_tree(rows);
+        let tr = tree_rows_array(&tree);
+
+        let out_l0 = adapter
+            .paged_prefill_attention_tree_with_slot(
+                0,
+                &q_arr,
+                committed,
+                &tr,
+                Pass::VerifyTree,
+                scale,
+                0,
+            )
+            .unwrap();
+        // Layer 1 hits the thread-local `block_table` validation cache and
+        // produces identical outputs since both layers hold identical KV.
+        let out_l1 = adapter
+            .paged_prefill_attention_tree_with_slot(
+                1,
+                &q_arr,
+                committed,
+                &tr,
+                Pass::VerifyTree,
+                scale,
+                0,
+            )
+            .unwrap();
+        let f0 = out_l0
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32_vec()
+            .unwrap();
+        let f1 = out_l1
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32_vec()
+            .unwrap();
+        assert_eq!(
+            f0, f1,
+            "64K layer 0 vs cached layer 1 must be bit-identical"
+        );
+        assert!(
+            f0.iter().all(|v| v.is_finite()),
+            "64K outputs must be finite"
+        );
+
+        // Also check single-dispatch multi-lane (2 lanes pointing at seq 1) matches solo!
+        let q_2x = MxArray::concatenate(&q_arr, &q_arr, 0).unwrap();
+        let q_staged = stage_q_4d(&q_2x, (rows * 2) as usize);
+        let specs = [
+            PagedVerifyMultiLaneSpec {
+                seq_id: 1,
+                committed,
+                rows,
+                q_row_offset: 0,
+                tree_rows: Some(&tr),
+            },
+            PagedVerifyMultiLaneSpec {
+                seq_id: 1,
+                committed,
+                rows,
+                q_row_offset: rows,
+                tree_rows: Some(&tr),
+            },
+        ];
+        let out_batch = adapter
+            .paged_prefill_attention_multi_lane_m32(0, &q_staged, None, &specs, 32, scale)
+            .unwrap();
+        let fb = out_batch
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32_vec()
+            .unwrap();
+        let half = f0.len();
+        let d0 = max_abs_diff(&fb[..half], &f0);
+        let d1 = max_abs_diff(&fb[half..], &f0);
+        assert!(
+            d0 <= 0.005 && d1 <= 0.005,
+            "64K 2-lane batched vs solo diff: lane0={d0}, lane1={d1}"
+        );
+
+        // 2. SLC multi-pass `rows = 1024` prefill parity (`dispatch_muse_chunk_attention`
+        //    with `chunk_splits = 1` multi-pass fix). `32,768 + 1,024 = 33,792` tokens
+        //    = `1,056` 32-token pages >= `2 * 512` (4 MiB INT8 pass budget), genuinely
+        //    exercising 2 SLC passes + cross-pass barrier + FP32 state resume!
+        let pref_committed = 32_768u32;
+        let pref_rows = 1024u32;
+        let pref_total = (pref_committed + pref_rows) as usize;
+        let pref_blocks = (pref_total as u32).div_ceil(16) + 2;
+        let mut pref_adapter = make_muse_adapter(
+            1,
+            pref_blocks,
+            MetalDtype::Int8,
+            None,
+            crate::transformer::Activations::Auto,
+        )
+        .unwrap();
+        let pref_toks: Vec<u32> = (1..=pref_total as u32).collect();
+        pref_adapter.reset_for_new_request(1).unwrap();
+        pref_adapter.record_tokens(&pref_toks).unwrap();
+        let kp_raw: Vec<f32> = (0..pref_total * 2 * 128)
+            .map(|i| synth_val(i + 303))
+            .collect();
+        let vp_raw: Vec<f32> = (0..pref_total * 2 * 128)
+            .map(|i| synth_val(i + 707_707))
+            .collect();
+        let qp_raw: Vec<f32> = (0..pref_rows as usize * 32 * 128)
+            .map(|i| synth_val(i + 1_234_567))
+            .collect();
+        let kp_arr = MxArray::from_float32(&kp_raw, &[pref_total as i64, 2, 128])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let vp_arr = MxArray::from_float32(&vp_raw, &[pref_total as i64, 2, 128])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let qp_arr = MxArray::from_float32(&qp_raw, &[pref_rows as i64, 32, 128])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        pref_adapter
+            .update_keys_values_native(0, &kp_arr, &vp_arr, 0)
+            .unwrap();
+        pref_adapter.eval_pending_pool_writes().unwrap();
+
+        let out_1024 = pref_adapter
+            .paged_prefill_attention_with_slot(0, &qp_arr, pref_committed, Pass::Prefill, scale, 0)
+            .unwrap();
+        let got_1024 = out_1024
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32_vec()
+            .unwrap();
+        // Verify sampled rows (first, middle, last) against exact CPU reference.
+        let kp_ref = sim_stored_kv(&kp_raw, pref_total, true);
+        let vp_ref = sim_stored_kv(&vp_raw, pref_total, true);
+        for &sample_row in &[0usize, 511, 1023] {
+            let q_dim = 32 * 128;
+            let expected_row = cpu_reference_attention(
+                &qp_raw[sample_row * q_dim..(sample_row + 1) * q_dim],
+                &kp_ref,
+                &vp_ref,
+                pref_committed as usize + sample_row,
+                1,
+                0,
+                None,
+                None,
+            );
+            let diff = max_abs_diff(
+                &got_1024[sample_row * q_dim..(sample_row + 1) * q_dim],
+                &expected_row,
+            );
+            assert!(
+                diff <= 0.02,
+                "1024-row 2-pass SLC chunk_attention row {sample_row} diff={diff} > 0.02"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "M5 Max silicon microbenchmark; run with --ignored --nocapture"]
+    fn bench_muse_chunk_attention_q8q_m2048_silicon() {
+        unsafe extern "C" {
+            fn mlx_paged_prefill_scope_arm(
+                gate: *mut mlx_sys::mlx_array,
+                q_staged: *mut mlx_sys::mlx_array,
+                base_committed: i32,
+                total_rows: i32,
+                num_q_heads: i32,
+                num_kv_heads: i32,
+                head_size: i32,
+            ) -> bool;
+            fn mlx_paged_prefill_scope_disarm() -> i32;
+        }
+
+        let max_ctx: u32 = 131_072;
+        let num_blocks = max_ctx.div_ceil(16) + 8;
+        let Some(mut adapter) = make_muse_adapter(
+            1,
+            num_blocks,
+            MetalDtype::Int8,
+            None,
+            crate::transformer::Activations::Auto,
+        ) else {
+            eprintln!("no Metal device");
+            return;
+        };
+
+        let toks: Vec<u32> = (1..=max_ctx).collect();
+        adapter.reset_for_new_request(1).unwrap();
+        adapter.record_tokens(&toks).unwrap();
+
+        let period = 256usize;
+        let k_period: Vec<f32> = (0..period * 2 * 128).map(|i| synth_val(i + 41)).collect();
+        let v_period: Vec<f32> = (0..period * 2 * 128)
+            .map(|i| synth_val(i + 123_457))
+            .collect();
+        let k_p_arr = MxArray::from_float32(&k_period, &[period as i64, 2, 128])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let v_p_arr = MxArray::from_float32(&v_period, &[period as i64, 2, 128])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let reps = (max_ctx as usize) / period;
+        let k_all = k_p_arr.tile(&[reps as i32, 1, 1]).unwrap();
+        let v_all = v_p_arr.tile(&[reps as i32, 1, 1]).unwrap();
+        adapter
+            .update_keys_values_native(0, &k_all, &v_all, 0)
+            .unwrap();
+        adapter.eval_pending_pool_writes().unwrap();
+
+        let rows: u32 = 2048;
+        let q_raw: Vec<f32> = (0..rows as usize * 32 * 128)
+            .map(|i| synth_val(i + 9_999_991))
+            .collect();
+        let q_arr = MxArray::from_float32(&q_raw, &[rows as i64, 32, 128])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        q_arr.eval();
+        let q_staged = stage_q_4d(&q_arr, rows as usize);
+        let gate_arr = MxArray::from_float32(&q_raw, &[rows as i64, 32, 128])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        gate_arr.eval();
+
+        let scale = 1.0f32 / 128.0f32.sqrt();
+        let contexts: &[u32] = &[
+            4_096, 16_384, 28_672, 32_768, 45_056, 61_440, 65_536, 131_072,
+        ];
+
+        eprintln!(
+            "\n=== muse_chunk_attention_q8q_g16_d128 (M={rows}, H_q=32, H_kv=2, D=128, gated) ==="
+        );
+        eprintln!(
+            "{:<10} {:<10} {:<10} {:<10} {:<10}",
+            "ctx_len", "committed", "med_ms", "min_ms", "TFLOPS"
+        );
+        for &ctx_len in contexts {
+            let committed = ctx_len - rows;
+            let iters = if ctx_len <= 32_768 { 7usize } else { 5usize };
+            let warmup = 2usize;
+            for _ in 0..warmup {
+                unsafe {
+                    assert!(mlx_paged_prefill_scope_arm(
+                        gate_arr.as_raw_ptr(),
+                        q_staged.as_raw_ptr(),
+                        committed as i32,
+                        rows as i32,
+                        32,
+                        2,
+                        128,
+                    ));
+                }
+                let out = adapter
+                    .paged_prefill_attention_with_slot(
+                        0,
+                        &q_arr,
+                        committed,
+                        Pass::Prefill,
+                        scale,
+                        0,
+                    )
+                    .unwrap();
+                unsafe {
+                    mlx_paged_prefill_scope_disarm();
+                }
+                out.eval();
+            }
+            let mut times_ms = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = std::time::Instant::now();
+                unsafe {
+                    assert!(mlx_paged_prefill_scope_arm(
+                        gate_arr.as_raw_ptr(),
+                        q_staged.as_raw_ptr(),
+                        committed as i32,
+                        rows as i32,
+                        32,
+                        2,
+                        128,
+                    ));
+                }
+                let out = adapter
+                    .paged_prefill_attention_with_slot(
+                        0,
+                        &q_arr,
+                        committed,
+                        Pass::Prefill,
+                        scale,
+                        0,
+                    )
+                    .unwrap();
+                unsafe {
+                    mlx_paged_prefill_scope_disarm();
+                }
+                out.eval();
+                times_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            times_ms.sort_by(|a, b| a.total_cmp(b));
+            let med_ms = times_ms[times_ms.len() / 2];
+            let min_ms = times_ms[0];
+            let pairs = f64::from(rows) * f64::from(committed)
+                + f64::from(rows) * f64::from(rows + 1) * 0.5;
+            let flops = 4.0 * 32.0 * 128.0 * pairs;
+            let tflops = flops / (med_ms * 1e9);
+            eprintln!(
+                "{:<10} {:<10} {:<10.3} {:<10.3} {:<10.2}",
+                ctx_len, committed, med_ms, min_ms, tflops
+            );
+        }
+
+        // Also benchmark SWA BF16 (window=2048) at 32K for reference.
+        let swa_blocks = 32_768u32.div_ceil(16) + 8;
+        let mut swa_adapter = make_muse_adapter(
+            1,
+            swa_blocks,
+            MetalDtype::BFloat16,
+            Some(2048),
+            crate::transformer::Activations::Bf16,
+        )
+        .unwrap();
+        let swa_toks: Vec<u32> = (1..=32_768u32).collect();
+        swa_adapter.reset_for_new_request(1).unwrap();
+        swa_adapter.record_tokens(&swa_toks).unwrap();
+        let swa_k = k_p_arr.tile(&[128, 1, 1]).unwrap();
+        let swa_v = v_p_arr.tile(&[128, 1, 1]).unwrap();
+        swa_adapter
+            .update_keys_values_native(0, &swa_k, &swa_v, 0)
+            .unwrap();
+        swa_adapter.eval_pending_pool_writes().unwrap();
+        for _ in 0..2 {
+            unsafe {
+                assert!(mlx_paged_prefill_scope_arm(
+                    gate_arr.as_raw_ptr(),
+                    q_staged.as_raw_ptr(),
+                    30_720,
+                    rows as i32,
+                    32,
+                    2,
+                    128,
+                ));
+            }
+            let out = swa_adapter
+                .paged_prefill_attention_with_slot(0, &q_arr, 30_720, Pass::Prefill, scale, 0)
+                .unwrap();
+            unsafe {
+                mlx_paged_prefill_scope_disarm();
+            }
+            out.eval();
+        }
+        let mut swa_times = Vec::with_capacity(7);
+        for _ in 0..7 {
+            let t0 = std::time::Instant::now();
+            unsafe {
+                assert!(mlx_paged_prefill_scope_arm(
+                    gate_arr.as_raw_ptr(),
+                    q_staged.as_raw_ptr(),
+                    30_720,
+                    rows as i32,
+                    32,
+                    2,
+                    128,
+                ));
+            }
+            let out = swa_adapter
+                .paged_prefill_attention_with_slot(0, &q_arr, 30_720, Pass::Prefill, scale, 0)
+                .unwrap();
+            unsafe {
+                mlx_paged_prefill_scope_disarm();
+            }
+            out.eval();
+            swa_times.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        swa_times.sort_by(|a, b| a.total_cmp(b));
+        let swa_med = swa_times[swa_times.len() / 2];
+        let swa_flops = 4.0 * 32.0 * 128.0 * (f64::from(rows) * 2048.0);
+        eprintln!(
+            "\n=== SWA BF16 (M={rows}, window=2048, ctx=32768) ===\nmed_ms={:.3} min_ms={:.3} TFLOPS={:.2}\n",
+            swa_med,
+            swa_times[0],
+            swa_flops / (swa_med * 1e9)
+        );
+    }
+
+    fn rel_l2(actual: &[f32], expected: &[f32]) -> f64 {
+        assert_eq!(actual.len(), expected.len());
+        let mut diff_sq = 0.0f64;
+        let mut ref_sq = 0.0f64;
+        for (i, (&a, &b)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                a.is_finite() && b.is_finite(),
+                "non-finite value at index {i}: actual={a}, expected={b}"
+            );
+            let d = f64::from(a) - f64::from(b);
+            diff_sq += d * d;
+            ref_sq += f64::from(b) * f64::from(b);
+        }
+        if ref_sq == 0.0 {
+            diff_sq.sqrt()
+        } else {
+            (diff_sq / ref_sq).sqrt()
+        }
+    }
+
+    #[test]
+    fn muse_chunk_q8q_int8_pv_numerical_parity_suite() {
+        let Some(probe) = make_muse_adapter(
+            1,
+            16,
+            MetalDtype::Int8,
+            None,
+            crate::transformer::Activations::Auto,
+        ) else {
+            return;
+        };
+        if !probe.supports_muse_verify_multi_lane(32) {
+            return;
+        }
+        drop(probe);
+
+        let scale = 1.0f32 / 128.0f32.sqrt();
+        let q_dim = 32usize * 128;
+
+        #[derive(Clone, Copy)]
+        enum Pattern {
+            Uniformish,
+            Spiky,
+            SinkVScale100x,
+            SinkVScaleAndLogit,
+            SinkLogitOnly,
+            ExtremeNegAndZeroV,
+        }
+
+        let cases: &[(&str, u32, u32, Pattern, f32, f64)] = &[
+            (
+                "uniform_prefill_c512_r128",
+                512,
+                128,
+                Pattern::Uniformish,
+                0.02,
+                0.02,
+            ),
+            ("spiky_c512_r128", 512, 128, Pattern::Spiky, 0.04, 0.025),
+            (
+                "sink_vscale_100x_c512_r64",
+                512,
+                64,
+                Pattern::SinkVScale100x,
+                0.5,
+                0.03,
+            ),
+            (
+                "sink_vscale_and_logit_c512_r64",
+                512,
+                64,
+                Pattern::SinkVScaleAndLogit,
+                0.5,
+                0.03,
+            ),
+            (
+                "sink_logit_only_c512_r64",
+                512,
+                64,
+                Pattern::SinkLogitOnly,
+                0.03,
+                0.02,
+            ),
+            (
+                "extreme_neg_and_zero_v_c512_r64",
+                512,
+                64,
+                Pattern::ExtremeNegAndZeroV,
+                0.02,
+                0.02,
+            ),
+            (
+                "odd_rows_c384_r65",
+                384,
+                65,
+                Pattern::Uniformish,
+                0.02,
+                0.02,
+            ),
+            (
+                "straddle_256_c0_r384",
+                0,
+                384,
+                Pattern::Uniformish,
+                0.02,
+                0.02,
+            ),
+        ];
+
+        eprintln!("\n=== INT8 PV (q8q) vs FP16 PV (q8) Numerical Parity vs CPU FP32 ===");
+        eprintln!(
+            "{:<34} {:<12} {:<12} {:<12} {:<12}",
+            "case", "q8q_max_abs", "q8q_relL2", "q8_max_abs", "q8_relL2"
+        );
+
+        for &(label, committed, rows, pat, max_abs_tol, rel_l2_tol) in cases {
+            let total = (committed + rows) as usize;
+            let num_blocks = (total as u32).div_ceil(16) + 4;
+
+            let mut k_raw: Vec<f32> = (0..total * 2 * 128)
+                .map(|i| synth_val(i + 101 + committed as usize))
+                .collect();
+            let mut v_raw: Vec<f32> = (0..total * 2 * 128)
+                .map(|i| synth_val(i + 55_109 + rows as usize))
+                .collect();
+            let mut q_raw: Vec<f32> = (0..rows as usize * q_dim)
+                .map(|i| synth_val(i + 777_103 + total))
+                .collect();
+
+            match pat {
+                Pattern::Uniformish => {}
+                Pattern::Spiky => {
+                    for x in &mut q_raw {
+                        *x = bf16_round(*x * 6.0);
+                    }
+                    for x in &mut k_raw {
+                        *x = bf16_round(*x * 4.0);
+                    }
+                }
+                Pattern::SinkVScale100x => {
+                    // Token 0 has 100x larger V magnitude while other tokens have 0.05x ->
+                    // stress-tests dynamic quantization range inside step 0!
+                    for h in 0..2usize {
+                        for d in 0..128usize {
+                            v_raw[h * 128 + d] = bf16_round(v_raw[h * 128 + d] * 50.0);
+                        }
+                    }
+                    for t in 1..total {
+                        for h in 0..2usize {
+                            for d in 0..128usize {
+                                v_raw[(t * 2 + h) * 128 + d] =
+                                    bf16_round(v_raw[(t * 2 + h) * 128 + d] * 0.5);
+                            }
+                        }
+                    }
+                }
+                Pattern::SinkVScaleAndLogit => {
+                    // Token 0 is an attention sink: aligned K (strong positive logit) AND 100x V scale!
+                    for h in 0..2usize {
+                        for d in 0..128usize {
+                            k_raw[h * 128 + d] = bf16_round(1.5);
+                            v_raw[h * 128 + d] = bf16_round(v_raw[h * 128 + d] * 50.0);
+                        }
+                    }
+                    for r in 0..rows as usize {
+                        for qh in 0..32usize {
+                            for d in 0..128usize {
+                                q_raw[(r * 32 + qh) * 128 + d] =
+                                    bf16_round(q_raw[(r * 32 + qh) * 128 + d] + 0.5);
+                            }
+                        }
+                    }
+                    for t in 1..total {
+                        for h in 0..2usize {
+                            for d in 0..128usize {
+                                v_raw[(t * 2 + h) * 128 + d] =
+                                    bf16_round(v_raw[(t * 2 + h) * 128 + d] * 0.5);
+                            }
+                        }
+                    }
+                }
+                Pattern::SinkLogitOnly => {
+                    // Token 0 has +8 logit boost while tokens 1..total have moderate logits.
+                    for h in 0..2usize {
+                        for d in 0..128usize {
+                            k_raw[h * 128 + d] = bf16_round(2.0);
+                        }
+                    }
+                    for r in 0..rows as usize {
+                        for qh in 0..32usize {
+                            for d in 0..128usize {
+                                q_raw[(r * 32 + qh) * 128 + d] =
+                                    bf16_round(q_raw[(r * 32 + qh) * 128 + d] + 0.4);
+                            }
+                        }
+                    }
+                }
+                Pattern::ExtremeNegAndZeroV => {
+                    // Strongly negative Q*K logits + zero-V tokens (v_scale == 0.0) in blocks 1 & 3.
+                    for x in &mut q_raw {
+                        *x = bf16_round(x.abs() + 1.5);
+                    }
+                    for x in &mut k_raw {
+                        *x = bf16_round(-(x.abs() + 1.5));
+                    }
+                    for t in (16..32).chain(48..64) {
+                        for h in 0..2usize {
+                            for d in 0..128usize {
+                                v_raw[(t * 2 + h) * 128 + d] = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let k_arr = MxArray::from_float32(&k_raw, &[total as i64, 2, 128])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let v_arr = MxArray::from_float32(&v_raw, &[total as i64, 2, 128])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let q_arr = MxArray::from_float32(&q_raw, &[rows as i64, 32, 128])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+
+            let run_mode = |act: crate::transformer::Activations| -> Vec<f32> {
+                let mut adapter =
+                    make_muse_adapter(1, num_blocks, MetalDtype::Int8, None, act).unwrap();
+                let toks: Vec<u32> = (1..=total as u32).collect();
+                adapter.reset_for_new_request(1).unwrap();
+                adapter.record_tokens(&toks).unwrap();
+                adapter
+                    .update_keys_values_native(0, &k_arr, &v_arr, 0)
+                    .unwrap();
+                adapter.eval_pending_pool_writes().unwrap();
+                let out = adapter
+                    .paged_prefill_attention_with_slot(
+                        0,
+                        &q_arr,
+                        committed,
+                        Pass::Prefill,
+                        scale,
+                        0,
+                    )
+                    .unwrap();
+                out.astype(DType::Float32)
+                    .unwrap()
+                    .to_float32_vec()
+                    .unwrap()
+            };
+
+            let got_q8q = run_mode(crate::transformer::Activations::Auto);
+            let got_q8 = run_mode(crate::transformer::Activations::Bf16);
+            let k_ref = sim_stored_kv(&k_raw, total, true);
+            let v_ref = sim_stored_kv(&v_raw, total, true);
+            let expected = cpu_reference_attention(
+                &q_raw,
+                &k_ref,
+                &v_ref,
+                committed as usize,
+                rows as usize,
+                0,
+                None,
+                None,
+            );
+
+            let q8q_max = max_abs_diff(&got_q8q, &expected);
+            let q8q_l2 = rel_l2(&got_q8q, &expected);
+            let q8_max = max_abs_diff(&got_q8, &expected);
+            let q8_l2 = rel_l2(&got_q8, &expected);
+            eprintln!(
+                "{:<34} {:<12.6} {:<12.6} {:<12.6} {:<12.6}",
+                label, q8q_max, q8q_l2, q8_max, q8_l2
+            );
+            assert!(
+                q8q_max <= max_abs_tol && q8q_l2 <= rel_l2_tol,
+                "{label}: q8q_max={q8q_max} (tol {max_abs_tol}), q8q_relL2={q8q_l2} (tol {rel_l2_tol})"
+            );
+        }
+
+        // Long-context multi-pass (32K and 64K) parity check on sampled rows (first, mid, last),
+        // exercising balanced multi-pass splitting + dedicated non-aliasing q_i8 tail reuse!
+        for &(ctx_len, rows) in &[(32_768u32, 1024u32), (65_536u32, 512u32)] {
+            let committed = ctx_len - rows;
+            let total = ctx_len as usize;
+            let num_blocks = ctx_len.div_ceil(16) + 4;
+            let mut adapter = make_muse_adapter(
+                1,
+                num_blocks,
+                MetalDtype::Int8,
+                None,
+                crate::transformer::Activations::Auto,
+            )
+            .unwrap();
+            let toks: Vec<u32> = (1..=ctx_len).collect();
+            adapter.reset_for_new_request(1).unwrap();
+            adapter.record_tokens(&toks).unwrap();
+            let k_raw: Vec<f32> = (0..total * 2 * 128).map(|i| synth_val(i + 409)).collect();
+            let v_raw: Vec<f32> = (0..total * 2 * 128)
+                .map(|i| synth_val(i + 808_808))
+                .collect();
+            let q_raw: Vec<f32> = (0..rows as usize * q_dim)
+                .map(|i| synth_val(i + 2_345_678))
+                .collect();
+            let k_arr = MxArray::from_float32(&k_raw, &[total as i64, 2, 128])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let v_arr = MxArray::from_float32(&v_raw, &[total as i64, 2, 128])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let q_arr = MxArray::from_float32(&q_raw, &[rows as i64, 32, 128])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            adapter
+                .update_keys_values_native(0, &k_arr, &v_arr, 0)
+                .unwrap();
+            adapter.eval_pending_pool_writes().unwrap();
+            let out = adapter
+                .paged_prefill_attention_with_slot(0, &q_arr, committed, Pass::Prefill, scale, 0)
+                .unwrap();
+            let got = out
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32_vec()
+                .unwrap();
+            let k_ref = sim_stored_kv(&k_raw, total, true);
+            let v_ref = sim_stored_kv(&v_raw, total, true);
+            let mut worst_max = 0.0f32;
+            let mut worst_l2 = 0.0f64;
+            for &sr in &[0usize, (rows as usize) / 2, rows as usize - 1] {
+                let expected = cpu_reference_attention(
+                    &q_raw[sr * q_dim..(sr + 1) * q_dim],
+                    &k_ref,
+                    &v_ref,
+                    committed as usize + sr,
+                    1,
+                    0,
+                    None,
+                    None,
+                );
+                let got_row = &got[sr * q_dim..(sr + 1) * q_dim];
+                worst_max = worst_max.max(max_abs_diff(got_row, &expected));
+                worst_l2 = worst_l2.max(rel_l2(got_row, &expected));
+            }
+            eprintln!(
+                "long_ctx_{:<25} {:<12.6} {:<12.6}",
+                format!("{ctx_len}_r{rows}"),
+                worst_max,
+                worst_l2
+            );
+            assert!(
+                worst_max <= 0.02 && worst_l2 <= 0.02,
+                "long ctx {ctx_len}: worst_max={worst_max}, worst_l2={worst_l2}"
+            );
+        }
     }
 }

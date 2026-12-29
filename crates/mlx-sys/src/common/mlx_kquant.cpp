@@ -665,6 +665,69 @@ KQuantMatmulInt8::output_shapes(const std::vector<array> &) {
   return {out_shape_};
 }
 
+bool KQuantMatmulSwigluStacked::is_equivalent(const Primitive &other) const {
+  if (typeid(*this) != typeid(other)) {
+    return false;
+  }
+  const auto &o = static_cast<const KQuantMatmulSwigluStacked &>(other);
+  return mode_ == o.mode_ && lane_tiers_ == o.lane_tiers_;
+}
+
+std::vector<Shape>
+KQuantMatmulSwigluStacked::output_shapes(const std::vector<array> &inputs) {
+  if (inputs.size() != 4 || inputs[0].ndim() < 1 || inputs[1].ndim() != 2) {
+    throw std::invalid_argument(
+        "[kquant_matmul_swiglu_stacked] Invalid operand count or ranks.");
+  }
+  const int64_t K = inputs[0].shape(-1);
+  const int64_t N_full = inputs[1].shape(0);
+  if (K <= 0 || K % 256 != 0 || N_full <= 0 ||
+      N_full % (2 * kTileRows) != 0 ||
+      inputs[0].size() % static_cast<size_t>(K) != 0) {
+    throw std::invalid_argument(
+        "[kquant_matmul_swiglu_stacked] Invalid operand dimensions.");
+  }
+  auto out_shape = inputs[0].shape();
+  out_shape.back() = static_cast<ShapeElem>(N_full / 2);
+  return {std::move(out_shape)};
+}
+
+bool KQuantDualMatmulMatrix::is_equivalent(const Primitive &other) const {
+  if (typeid(*this) != typeid(other)) {
+    return false;
+  }
+  const auto &o = static_cast<const KQuantDualMatmulMatrix &>(other);
+  return mode_a_ == o.mode_a_ && mode_b_ == o.mode_b_;
+}
+
+std::vector<Shape>
+KQuantDualMatmulMatrix::output_shapes(const std::vector<array> &inputs) {
+  if (inputs.size() != 7 || inputs[0].ndim() < 1 || inputs[1].ndim() != 2 ||
+      inputs[4].ndim() != 2) {
+    throw std::invalid_argument(
+        "[kquant_dual_matrix_matmul] Invalid operand count or ranks.");
+  }
+  const int64_t K = inputs[0].shape(-1);
+  const int64_t Na = inputs[1].shape(0);
+  const int64_t Nb = inputs[4].shape(0);
+  if (K <= 0 || K % 256 != 0 || Na <= 0 || Na % kTileRows != 0 || Nb <= 0 ||
+      Nb % kTileRows != 0 ||
+      Na > std::numeric_limits<int>::max() - Nb ||
+      inputs[0].size() % static_cast<size_t>(K) != 0) {
+    throw std::invalid_argument(
+        "[kquant_dual_matrix_matmul] Invalid operand dimensions.");
+  }
+  const int64_t M =
+      static_cast<int64_t>(inputs[0].size() / static_cast<size_t>(K));
+  if (M < 1 || M > 32) {
+    throw std::invalid_argument(
+        "[kquant_dual_matrix_matmul] Row count out of supported range [1, 32].");
+  }
+  auto out_shape = inputs[0].shape();
+  out_shape.back() = static_cast<ShapeElem>(Na + Nb);
+  return {std::move(out_shape)};
+}
+
 bool KQuantMatmulQ4KF32::is_equivalent(const Primitive &other) const {
   return typeid(*this) == typeid(other);
 }
@@ -727,11 +790,58 @@ KQuantMatmulQ4KArgmax::output_shapes(const std::vector<array> &inputs) {
         "[kquant_matmul_q4k_argmax] Invalid input dimensions for Q4_K argmax.");
   }
   const int64_t M64 = static_cast<int64_t>(x.size() / static_cast<size_t>(K));
-  if (M64 < 3 || M64 > 32) {
+  if (M64 < 1 || M64 > 32) {
     throw std::invalid_argument(
-        "[kquant_matmul_q4k_argmax] Q4_K argmax requires 3 <= M <= 32.");
+        "[kquant_matmul_q4k_argmax] Q4_K argmax requires 1 <= M <= 32.");
   }
   return {Shape{static_cast<int>(M64)}};
+}
+
+bool KQuantMatmulQ4KTopK64::is_equivalent(const Primitive &other) const {
+  if (typeid(*this) != typeid(other)) {
+    return false;
+  }
+  const auto &o = static_cast<const KQuantMatmulQ4KTopK64 &>(other);
+  uint32_t lhs_bits = 0;
+  uint32_t rhs_bits = 0;
+  std::memcpy(&lhs_bits, &softcap_, sizeof(lhs_bits));
+  std::memcpy(&rhs_bits, &o.softcap_, sizeof(rhs_bits));
+  return valid_vocab_ == o.valid_vocab_ && top_k_ == o.top_k_ &&
+         lhs_bits == rhs_bits && suppressed_token_ == o.suppressed_token_;
+}
+
+std::vector<Shape>
+KQuantMatmulQ4KTopK64::output_shapes(const std::vector<array> &inputs) {
+  if (inputs.size() < 2) {
+    throw std::invalid_argument(
+        "[kquant_matmul_q4k_topk64] Expected at least 2 inputs.");
+  }
+  const auto &x = inputs[0];
+  const auto &w = inputs[1];
+  if (x.ndim() < 1 || w.ndim() != 2) {
+    throw std::invalid_argument(
+        "[kquant_matmul_q4k_topk64] Requires x.ndim() >= 1 and 2-D weight.");
+  }
+  const int K = x.shape(-1);
+  const int N = w.shape(0);
+  if (K <= 0 || K % 256 != 0 || N <= 0 || N % kTileRows != 0 ||
+      static_cast<int64_t>(K) != static_cast<int64_t>(w.shape(1)) * 8 ||
+      x.size() % static_cast<size_t>(K) != 0) {
+    throw std::invalid_argument(
+        "[kquant_matmul_q4k_topk64] Invalid input dimensions for Q4_K topk64.");
+  }
+  const int eff_vocab = (valid_vocab_ > 0) ? valid_vocab_ : N;
+  if (eff_vocab < 1 || eff_vocab > N || top_k_ < 1 || top_k_ > 64) {
+    throw std::invalid_argument(
+        "[kquant_matmul_q4k_topk64] Invalid valid_vocab or top_k for Q4_K topk64.");
+  }
+  const int64_t M64 = static_cast<int64_t>(x.size() / static_cast<size_t>(K));
+  if (M64 < 1) {
+    throw std::invalid_argument(
+        "[kquant_matmul_q4k_topk64] Q4_K topk64 requires M >= 1.");
+  }
+  const int M = static_cast<int>(M64);
+  return {Shape{M, top_k_}, Shape{M, top_k_}, Shape{M, 3}};
 }
 
 bool KQuantMatmulInt8SwigluI8Out::is_equivalent(const Primitive &other) const {
@@ -1614,6 +1724,18 @@ void KQuantMatmulInt8::eval_cpu(const std::vector<array> &, array &) {
       "[kquant_matmul_int8] INT8 prefill matmul runs on the Metal GPU only.");
 }
 
+void KQuantMatmulSwigluStacked::eval_cpu(const std::vector<array> &, array &) {
+  throw std::runtime_error(
+      "[kquant_matmul_swiglu_stacked] Stacked gate|up SwiGLU matmul runs on "
+      "the Metal GPU only.");
+}
+
+void KQuantDualMatmulMatrix::eval_cpu(const std::vector<array> &, array &) {
+  throw std::runtime_error(
+      "[kquant_dual_matrix_matmul] Dual-quant matrix matmul runs on the Metal "
+      "GPU only.");
+}
+
 void KQuantMatmulQ4KF32::eval_cpu(const std::vector<array> &, array &) {
   throw std::runtime_error(
       "[kquant_matmul_q4k_f32] Q4_K FP32 matrix matmul runs on the Metal GPU "
@@ -1623,6 +1745,13 @@ void KQuantMatmulQ4KF32::eval_cpu(const std::vector<array> &, array &) {
 void KQuantMatmulQ4KArgmax::eval_cpu(const std::vector<array> &, array &) {
   throw std::runtime_error(
       "[kquant_matmul_q4k_argmax] Q4_K argmax matrix matmul runs on the Metal "
+      "GPU only.");
+}
+
+void KQuantMatmulQ4KTopK64::eval_cpu(const std::vector<array> &,
+                                     std::vector<array> &) {
+  throw std::runtime_error(
+      "[kquant_matmul_q4k_topk64] Q4_K top-64 matrix matmul runs on the Metal "
       "GPU only.");
 }
 
@@ -1884,6 +2013,139 @@ bool mlx_kquant_q4k_matrix_nax_supported() {
   }
 }
 
+bool mlx_kquant_matrix_swiglu_supported(const char *mode) {
+#ifdef MLX_NODE_METAL_ENABLED
+  using namespace mlx::core;
+  try {
+    if (!mode) {
+      return false;
+    }
+    auto parsed = kquant::parse_mode_layout(mode);
+    return parsed && parsed->layout == kquant::Layout::Tiled64 &&
+           kquant::matrix_nax_swiglu_supported(parsed->mode);
+  } catch (const std::exception &) {
+    return false;
+  }
+#else
+  (void)mode;
+  return false;
+#endif
+}
+
+bool mlx_kquant_matrix_swiglu_stacked_supported(const char *mode) {
+#ifdef MLX_NODE_METAL_ENABLED
+  using namespace mlx::core;
+  try {
+    if (!mode) {
+      return false;
+    }
+    auto parsed = kquant::parse_mode_layout(mode);
+    return parsed && parsed->layout == kquant::Layout::Tiled64 &&
+           kquant::is_swiglu_stacked_mode(parsed->mode) &&
+           kquant::matrix_nax_swiglu_stacked_supported(parsed->mode);
+  } catch (const std::exception &) {
+    return false;
+  }
+#else
+  (void)mode;
+  return false;
+#endif
+}
+
+int mlx_kquant_matmul_swiglu_stacked(mlx_array *x, mlx_array *w,
+                                     mlx_array *scales, mlx_array *biases,
+                                     const char *mode, bool lane_tiers,
+                                     mlx_array **output) {
+#ifdef MLX_NODE_METAL_ENABLED
+  using namespace mlx::core;
+  if (output) {
+    *output = nullptr;
+  }
+  try {
+    if (!x || !w || !scales || !biases || !mode || !output) {
+      return -1;
+    }
+    auto parsed = kquant::parse_mode_layout(mode);
+    if (!parsed || parsed->layout != kquant::Layout::Tiled64 ||
+        !kquant::is_swiglu_stacked_mode(parsed->mode)) {
+      return 0;
+    }
+    auto result = kquant::quantized_matmul_swiglu_stacked(
+        *reinterpret_cast<array *>(x), *reinterpret_cast<array *>(w),
+        *reinterpret_cast<array *>(scales), *reinterpret_cast<array *>(biases),
+        parsed->mode, lane_tiers);
+    if (!result) {
+      return 0;
+    }
+    *output = reinterpret_cast<mlx_array *>(new array(std::move(*result)));
+    return 1;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "mlx_kquant_matmul_swiglu_stacked: %s\n", e.what());
+    return -1;
+  }
+#else
+  (void)x;
+  (void)w;
+  (void)scales;
+  (void)biases;
+  (void)mode;
+  (void)lane_tiers;
+  if (output) {
+    *output = nullptr;
+  }
+  return 0;
+#endif
+}
+
+mlx_array *mlx_kquant_dual_matrix_matmul(
+    mlx_array *x, mlx_array *w_a, mlx_array *scales_a, mlx_array *biases_a,
+    const char *mode_a, mlx_array *w_b, mlx_array *scales_b,
+    mlx_array *biases_b, const char *mode_b) {
+#ifdef MLX_NODE_METAL_ENABLED
+  using namespace mlx::core;
+  try {
+    if (!x || !w_a || !scales_a || !biases_a || !mode_a || !w_b ||
+        !scales_b || !biases_b || !mode_b) {
+      return nullptr;
+    }
+    auto parsed_a = kquant::parse_mode_layout(mode_a);
+    auto parsed_b = kquant::parse_mode_layout(mode_b);
+    if (!parsed_a || !parsed_b ||
+        parsed_a->layout != kquant::Layout::Tiled64 ||
+        parsed_b->layout != kquant::Layout::Tiled64 ||
+        !kquant::is_dual_matrix_pair(parsed_a->mode, parsed_b->mode)) {
+      return nullptr;
+    }
+    auto result = kquant::quantized_matmul_dual_matrix(
+        *reinterpret_cast<array *>(x),
+        *reinterpret_cast<array *>(w_a),
+        *reinterpret_cast<array *>(scales_a),
+        *reinterpret_cast<array *>(biases_a), parsed_a->mode,
+        *reinterpret_cast<array *>(w_b),
+        *reinterpret_cast<array *>(scales_b),
+        *reinterpret_cast<array *>(biases_b), parsed_b->mode);
+    if (!result) {
+      return nullptr;
+    }
+    return reinterpret_cast<mlx_array *>(new array(std::move(*result)));
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "mlx_kquant_dual_matrix_matmul: %s\n", e.what());
+    return nullptr;
+  }
+#else
+  (void)x;
+  (void)w_a;
+  (void)scales_a;
+  (void)biases_a;
+  (void)mode_a;
+  (void)w_b;
+  (void)scales_b;
+  (void)biases_b;
+  (void)mode_b;
+  return nullptr;
+#endif
+}
+
 int mlx_kquant_matmul_q4k_f32(mlx_array *x, mlx_array *w, mlx_array *scales,
                               mlx_array *biases, mlx_array **output) {
   using namespace mlx::core;
@@ -1947,6 +2209,46 @@ int mlx_kquant_matmul_q4k_argmax(mlx_array *x, mlx_array *w, mlx_array *scales,
   }
 }
 
+int mlx_kquant_matmul_q4k_topk64(mlx_array *x, mlx_array *w, mlx_array *scales,
+                                 mlx_array *biases, int valid_vocab, int top_k,
+                                 float softcap, uint32_t suppressed_token,
+                                 mlx_array **out_ids, mlx_array **out_vals,
+                                 mlx_array **out_masses) {
+  using namespace mlx::core;
+  if (out_ids) {
+    *out_ids = nullptr;
+  }
+  if (out_vals) {
+    *out_vals = nullptr;
+  }
+  if (out_masses) {
+    *out_masses = nullptr;
+  }
+  try {
+    if (!x || !w || !scales || !biases || !out_ids || !out_vals ||
+        !out_masses) {
+      return -1;
+    }
+    auto result = kquant::quantized_matmul_q4k_topk64(
+        *reinterpret_cast<array *>(x), *reinterpret_cast<array *>(w),
+        *reinterpret_cast<array *>(scales), *reinterpret_cast<array *>(biases),
+        valid_vocab, top_k, softcap, suppressed_token);
+    if (!result) {
+      return 0;
+    }
+    auto ids_ptr = std::make_unique<array>(std::move(std::get<0>(*result)));
+    auto vals_ptr = std::make_unique<array>(std::move(std::get<1>(*result)));
+    auto masses_ptr = std::make_unique<array>(std::move(std::get<2>(*result)));
+    *out_ids = reinterpret_cast<mlx_array *>(ids_ptr.release());
+    *out_vals = reinterpret_cast<mlx_array *>(vals_ptr.release());
+    *out_masses = reinterpret_cast<mlx_array *>(masses_ptr.release());
+    return 1;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "mlx_kquant_matmul_q4k_topk64: %s\n", e.what());
+    return -1;
+  }
+}
+
 int mlx_kquant_matmul_int8_swiglu_i8out(
     mlx_array *xq, mlx_array *x_sa, mlx_array *x_ysum, mlx_array *w,
     mlx_array *scales, mlx_array *biases, mlx_array *aux,
@@ -1970,7 +2272,8 @@ int mlx_kquant_matmul_int8_swiglu_i8out(
     }
     auto parsed = kquant::parse_mode_layout(mode);
     if (!parsed || parsed->layout != kquant::Layout::Tiled64 ||
-        parsed->mode != kquant::Mode::Q4K) {
+        (parsed->mode != kquant::Mode::Q4K &&
+         parsed->mode != kquant::Mode::IQ3S)) {
       return 0;
     }
     Shape shape;

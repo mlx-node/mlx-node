@@ -231,9 +231,6 @@ impl RotatingKVCache {
             )
         })?)?;
 
-        let current_len = ordered_keys.shape_at(2)? as i32;
-        self.idx = current_len;
-
         // For multi-token prefill, attention must see the previous sliding
         // window plus the entire current chunk. Store the trimmed rotating
         // window below, but return the untrimmed attention view just like the
@@ -243,11 +240,12 @@ impl RotatingKVCache {
 
         let new_keys = self.bounded_storage_from_attention_view(&attention_keys)?;
         let new_values = self.bounded_storage_from_attention_view(&attention_values)?;
+        let new_idx = new_keys.shape_at(2)? as i32;
 
-        self.keys = Some(new_keys.clone());
-        self.values = Some(new_values.clone());
+        self.keys = Some(new_keys);
+        self.values = Some(new_values);
         self.offset += seq_len;
-        self.idx = new_keys.shape_at(2)? as i32;
+        self.idx = new_idx;
 
         Ok(vec![attention_keys, attention_values])
     }
@@ -261,6 +259,7 @@ impl RotatingKVCache {
         let v_head_dim = values.shape_at(3)? as i32;
 
         let prev = self.offset;
+        let mut next_idx = self.idx;
 
         let needs_grow = if let Some(existing_keys) = &self.keys {
             let cache_size = existing_keys.shape_at(2)? as i32;
@@ -269,15 +268,19 @@ impl RotatingKVCache {
             true
         };
 
-        if needs_grow {
+        // Stage allocation/growth, optional trimming, and handle cloning into
+        // local `(next_k, next_v, next_idx)` without mutating `self`. A failure
+        // in either K or V update (including on an empty cache) leaves
+        // `self.keys`, `self.values`, `self.offset`, and `self.idx` untouched.
+        let (mut next_k, mut next_v, mut fresh_handles) = if needs_grow {
             let new_size = std::cmp::min(256, self.max_size - prev);
-            let k_shape = vec![
+            let k_shape = [
                 batch_size as i64,
                 n_kv_heads as i64,
                 new_size as i64,
                 k_head_dim as i64,
             ];
-            let v_shape = vec![
+            let v_shape = [
                 batch_size as i64,
                 n_kv_heads as i64,
                 new_size as i64,
@@ -287,86 +290,79 @@ impl RotatingKVCache {
             let new_k = MxArray::zeros(&k_shape, Some(keys.dtype()?))?;
             let new_v = MxArray::zeros(&v_shape, Some(values.dtype()?))?;
 
-            if let Some(existing_keys) = &self.keys {
-                self.keys = Some(MxArray::concatenate(existing_keys, &new_k, 2)?);
-                self.values = Some(MxArray::concatenate(
-                    self.values.as_ref().ok_or_else(|| {
-                        Error::new(
-                            Status::InvalidArg,
-                            "Values not existing on rotating kv cache",
-                        )
-                    })?,
-                    &new_v,
-                    2,
-                )?);
+            let (grown_k, grown_v) = if let Some(existing_keys) = &self.keys {
+                let existing_values = self.values.as_ref().ok_or_else(|| {
+                    Error::new(
+                        Status::InvalidArg,
+                        "Values not existing on rotating kv cache",
+                    )
+                })?;
+                (
+                    MxArray::concatenate(existing_keys, &new_k, 2)?,
+                    MxArray::concatenate(existing_values, &new_v, 2)?,
+                )
             } else {
-                self.keys = Some(new_k);
-                self.values = Some(new_v);
-            }
-            self.idx = prev;
-        }
+                (new_k, new_v)
+            };
+            next_idx = prev;
+            (grown_k, grown_v, true)
+        } else {
+            let (Some(existing_keys), Some(existing_values)) = (&self.keys, &self.values) else {
+                return Err(Error::new(
+                    Status::InvalidArg,
+                    "Keys or values missing on rotating kv cache",
+                ));
+            };
+            (existing_keys.clone(), existing_values.clone(), false)
+        };
 
-        let self_keys = self.keys.as_ref().ok_or_else(|| {
-            Error::new(Status::InvalidArg, "Keys not existing on rotating kv cache")
-        })?;
-        let self_values = self.values.as_ref().ok_or_else(|| {
-            Error::new(
-                Status::InvalidArg,
-                "Values not existing on rotating kv cache",
-            )
-        })?;
-
-        let current_cache_size = self_keys.shape_at(2)? as i32;
+        let current_cache_size = next_k.shape_at(2)? as i32;
         let trim_size = current_cache_size - self.max_size;
         if trim_size > 0 {
-            let trimmed_keys = self.trim(trim_size, self_keys, None)?;
-            let trimmed_values = self.trim(trim_size, self_values, None)?;
-            self.keys = Some(trimmed_keys);
-            self.values = Some(trimmed_values);
-            self.idx = self.max_size;
+            next_k = self.trim(trim_size, &next_k, None)?;
+            next_v = self.trim(trim_size, &next_v, None)?;
+            next_idx = self.max_size;
+            fresh_handles = true;
         }
 
-        if self.idx == self.max_size {
-            self.idx = self.keep;
+        let start = if next_idx == self.max_size {
+            self.keep
+        } else {
+            next_idx
+        };
+        let end = start + seq_len;
+
+        if !fresh_handles {
+            next_k = MxArray::from_handle(
+                unsafe { mlx_sys::mlx_array_clone_handle(next_k.as_raw_ptr()) },
+                "rotating_kv_cache_slice_assign_clone_k",
+            )?;
+            next_v = MxArray::from_handle(
+                unsafe { mlx_sys::mlx_array_clone_handle(next_v.as_raw_ptr()) },
+                "rotating_kv_cache_slice_assign_clone_v",
+            )?;
         }
 
-        let start = self.idx;
-        let end = self.idx + seq_len;
+        next_k.slice_assign_axis_inplace(2, start as i64, end as i64, keys)?;
+        next_v.slice_assign_axis_inplace(2, start as i64, end as i64, values)?;
 
-        if let Some(cache_keys) = self.keys.as_mut() {
-            cache_keys.slice_assign_axis_inplace(2, start as i64, end as i64, keys)?;
-        }
-        if let Some(cache_values) = self.values.as_mut() {
-            cache_values.slice_assign_axis_inplace(2, start as i64, end as i64, values)?;
-        }
-        self.offset += seq_len;
-        self.idx += seq_len;
+        let new_offset = prev + seq_len;
+        let result = if new_offset < self.max_size {
+            let keys_result = next_k.slice_axis(2, 0, new_offset as i64)?;
+            let values_result = next_v.slice_axis(2, 0, new_offset as i64)?;
+            vec![keys_result, values_result]
+        } else {
+            vec![next_k.clone(), next_v.clone()]
+        };
 
-        let self_keys = self.keys.as_ref().ok_or_else(|| {
-            Error::new(Status::InvalidArg, "Keys not existing on rotating kv cache")
-        })?;
-        let self_values = self.values.as_ref().ok_or_else(|| {
-            Error::new(
-                Status::InvalidArg,
-                "Values not existing on rotating kv cache",
-            )
-        })?;
+        // Publish updated buffers and cursors ONLY after BOTH K and V writes
+        // (and view slicing) have succeeded.
+        self.keys = Some(next_k);
+        self.values = Some(next_v);
+        self.offset = new_offset;
+        self.idx = end;
 
-        if self.offset < self.max_size {
-            let result_shape = self_keys.shape()?;
-            let starts = [0, 0, 0, 0];
-            let stops = [
-                result_shape[0],
-                result_shape[1],
-                self.offset as i64,
-                result_shape[3],
-            ];
-            let keys_result = self_keys.slice(&starts, &stops)?;
-            let values_result = self_values.slice(&starts, &stops)?;
-            return Ok(vec![keys_result, values_result]);
-        }
-
-        Ok(vec![self_keys.clone(), self_values.clone()])
+        Ok(result)
     }
 
     /// Updates the cache with new keys and values.

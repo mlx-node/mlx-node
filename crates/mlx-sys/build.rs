@@ -384,6 +384,7 @@ fn compile_paged_attn_metallib(
         args: vec![
             "-x".to_string(),
             "metal".to_string(),
+            "-O3".to_string(),
             "-fno-fast-math".to_string(),
             "-I".to_string(),
             mlx_dir.display().to_string(),

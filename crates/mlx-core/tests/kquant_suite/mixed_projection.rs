@@ -50,6 +50,19 @@ fn call(x: &MxArray, projections: &[QuantizedLinear]) -> (i32, Vec<*mut mlx_sys:
     (status, outputs)
 }
 
+struct RestoreEnv(&'static str, Option<std::ffi::OsString>);
+impl Drop for RestoreEnv {
+    fn drop(&mut self) {
+        // SAFETY: callers hold SERIAL so env mutation is serialized in this suite.
+        unsafe {
+            match &self.1 {
+                Some(v) => std::env::set_var(self.0, v),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+}
+
 #[test]
 fn mixed_target_projections_match_standalone_bits() {
     let _guard = SERIAL.lock().unwrap();
@@ -57,6 +70,15 @@ fn mixed_target_projections_match_standalone_bits() {
         eprintln!("skipping: no NAX tensor-op kernels on this host");
         return;
     }
+    // `mlx_mixed_projection` executes the 2-SG staged `qmm_m8_nax` schedule;
+    // compare bitwise against standalone 2-SG `qmm_m8_nax_t64` with the 8-SG
+    // Apple10+ `matrix_nax` decode path disabled.
+    let _matrix_nax_off = RestoreEnv(
+        "MLX_KQUANT_MATRIX_NAX",
+        std::env::var_os("MLX_KQUANT_MATRIX_NAX"),
+    );
+    // SAFETY: serialized under SERIAL and restored on drop.
+    unsafe { std::env::set_var("MLX_KQUANT_MATRIX_NAX", "0") };
     // Exact 35B full-attention and GDN widths, plus small mixed-format grids
     // whose segments select different split counts from the wide segments.
     for (k, dimensions) in [

@@ -6232,6 +6232,13 @@ fn one_rows_oom_fails_the_peer_its_step_completed() {
     let Some((mut state, governor, mut replies)) = judged_state(&[1, 2]) else {
         return;
     };
+    // Make lane 1 a decoding lane beside prefilling lane 2 so both rows run
+    // in the same step even with serial single-lane prefill planning.
+    if let Some(lane1) = state.scheduler.turns_mut().find(|t| t.seq_id == 1) {
+        lane1.num_computed_tokens = lane1.prompt_tokens;
+        lane1.token_history.push(1);
+        lane1.num_tokens = lane1.prompt_tokens + 1;
+    }
     let step = state
         .step_with(&mut OneRowOutOfMemory)
         .unwrap_or_else(|_| panic!("the step runs"));

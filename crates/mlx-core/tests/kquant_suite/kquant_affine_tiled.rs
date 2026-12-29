@@ -487,12 +487,45 @@ fn affine_tiled_routes_match_exact_and_mlx() {
                 // The GEMM heights split K when the output tiles alone leave
                 // the GPU short of threadgroups (`qmm_splitk`), else take the
                 // GEMM.
-                let took = if family == gemm && family_count("qmm_t_splitk_t64") == 1 {
+                // On Apple10+ with `has_a4g64_matrix`, `a4g64@t64` routes:
+                // - M = 1 to the 8-SG column kernel (`a4g64_matrix_nax_t64_col`)
+                //   ahead of `qmv_t64`, and
+                // - M = 8..=32 with `(N / 32) >= cores` (or M = 3..=32 under
+                //   `MLX_KQUANT_A4G64_MATRIX_ALL_M=1`) to `a4g64_matrix_nax_t64`
+                //   recording the matching `qmm_m{8,16,32}_nax_t64` row tier
+                //   even when the 2-SG `tensor_op_tier` grid rule falls back.
+                let a4g64_matrix_expected = kq.mode == "a4g64"
+                    && unsafe { mlx_sys::mlx_kquant_q4k_matrix_nax_supported() }
+                    && std::env::var_os("MLX_PAGED_ATTN_METALLIB").is_none();
+                let used_a4g64_matrix_col =
+                    kq.mode == "a4g64" && m == 1 && family_count("a4g64_matrix_nax_t64_col") == 1;
+                let used_a4g64_matrix = kq.mode == "a4g64"
+                    && (3..=32).contains(&m)
+                    && family_count("a4g64_matrix_nax_t64") == 1;
+                let took = if used_a4g64_matrix_col {
+                    "a4g64_matrix_nax_t64_col"
+                } else if used_a4g64_matrix {
+                    if m <= 8 {
+                        "qmm_m8_nax_t64"
+                    } else if m <= 16 {
+                        "qmm_m16_nax_t64"
+                    } else {
+                        "qmm_m32_nax_t64"
+                    }
+                } else if family == gemm && family_count("qmm_t_splitk_t64") == 1 {
                     "qmm_t_splitk_t64"
                 } else {
                     family
                 };
-                assert_eq!(family_count(took), 1, "{what}: must take {took}");
+                if a4g64_matrix_expected && m == 1 {
+                    assert_eq!(
+                        family_count("a4g64_matrix_nax_t64_col"),
+                        1,
+                        "{what}: Apple10+ built-in NAX metallib must dispatch a4g64_matrix_nax_t64_col"
+                    );
+                } else {
+                    assert_eq!(family_count(took), 1, "{what}: must take {took}");
+                }
                 if m >= 65
                     && nax_available()
                     && std::env::var_os("MLX_PAGED_ATTN_METALLIB").is_none()
@@ -507,7 +540,7 @@ fn affine_tiled_routes_match_exact_and_mlx() {
                 stop_counting();
                 let rel =
                     worst_rel_to_exact_cached(&ours, &xf, &decoded_cols, k as usize, n as usize);
-                let tol = if tier.is_some() {
+                let tol = if tier.is_some() || used_a4g64_matrix {
                     f64::from(BF16_TILE_TOL)
                 } else {
                     1e-2
@@ -572,6 +605,7 @@ fn affine_tiled_routes_are_deterministic() {
     const REPEATS: usize = 3;
     let shapes: [(i64, i64); 4] = [(1536, 256), (12288, 1536), (2560, 12288), (4096, 2560)];
     let tiers = [
+        "a4g64_matrix_nax_t64_col",
         "qmv_t64",
         "qmv_wide_t64",
         "qmm_m8_nax_t64",

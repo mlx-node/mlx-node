@@ -607,20 +607,36 @@ inline void paged_prefill_page_loop(
     } else {
       const uint blocks_per_page = N / block_size;
       const uint vectors = Chunks * block_size;
+      constexpr uint TotalVectors = Chunks * N;
+      const uint block_shift = (block_size == 32u) ? 5u : 4u;
+      const uint block_mask = block_size - 1u;
+      const uint logical0 = page * blocks_per_page;
+      const bool valid0 = logical0 >= first_active_block && logical0 < visible_blocks;
+      device const uint4 *source0 = valid0
+          ? reinterpret_cast<device const uint4 *>(
+                key_pool + (ulong(uint(table[logical0])) * kv_heads + kv_head) * D * block_size)
+          : nullptr;
+      const uint logical1 = logical0 + 1u;
+      const bool valid1 = (blocks_per_page > 1u) &&
+                          logical1 >= first_active_block && logical1 < visible_blocks;
+      device const uint4 *source1 = valid1
+          ? reinterpret_cast<device const uint4 *>(
+                key_pool + (ulong(uint(table[logical1])) * kv_heads + kv_head) * D * block_size)
+          : nullptr;
       threadgroup uint4 *staged = reinterpret_cast<threadgroup uint4 *>(keys);
       // Stage the page's keys token-major: a block's (chunk, token) vectors are
-      // contiguous in the pool, vector v = chunk * block_size + token.
-      for (uint j = 0; j < blocks_per_page; ++j) {
-        const uint logical = page * blocks_per_page + j;
-        if (logical >= first_active_block && logical < visible_blocks) {
-          device const uint4 *source = reinterpret_cast<device const uint4 *>(
-              key_pool + (ulong(uint(table[logical])) * kv_heads + kv_head) * D * block_size);
-          for (uint v = thread_index; v < vectors; v += PAGED_PREFILL_THREADS)
-            staged[(j * block_size + v % block_size) * Chunks + v / block_size] = source[v];
-        } else {
-          for (uint v = thread_index; v < vectors; v += PAGED_PREFILL_THREADS)
-            staged[(j * block_size + v % block_size) * Chunks + v / block_size] = uint4(0);
-        }
+      // contiguous in the pool, vector lv = chunk * block_size + token.
+      // Unify across `blocks_per_page` so all 256 threads cooperatively stage
+      // both 16-token blocks in one coalesced pass when `vectors == 128`
+      // (INT8, D = 128, block_size = 16).
+      for (uint v = thread_index; v < TotalVectors; v += PAGED_PREFILL_THREADS) {
+        const uint j = (v >= vectors) ? 1u : 0u;
+        const uint lv = v - j * vectors;
+        const uint tok = j * block_size + (lv & block_mask);
+        const uint chunk = lv >> block_shift;
+        const bool valid = (j == 0u) ? valid0 : valid1;
+        device const uint4 *src = (j == 0u) ? source0 : source1;
+        staged[tok * Chunks + chunk] = valid ? src[lv] : uint4(0);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1666,7 +1682,7 @@ inline void muse_qkv_prep_impl(
 // threadgroup barriers per page), lazy base-2 FP16-weight softmax, KV-head-major
 // 1D grid, multi-pass (4 MiB) + split-K, fused `paged_prefill_sigmoid_bf16(gate)`,
 // and sliding_window support.
-// Mirrored by host `MuseChunkAttnParams` (48 bytes).
+// Mirrored by host `MuseChunkAttnParams` (56 bytes).
 struct MuseChunkAttnParams {
   uint committed_tokens;
   uint rows;
@@ -1680,6 +1696,8 @@ struct MuseChunkAttnParams {
   uint pass_pages;
   uint has_gate;
   uint gate_row_stride;
+  uint q_tail_float_offset;
+  uint _pad0;
 };
 
 constant constexpr float MuseChunkLog2E = 1.44269504088896f;
@@ -1714,6 +1732,8 @@ inline float muse_chunk_row_max(float v) {
 // ~9.2 KiB threadgroup scratch: `weights` (8 KiB = 4 * 2048 B) is overlaid
 // per-simdgroup with the K slice staging buffer (BF16: 32x32x2 = 2048 B;
 // INT8: 32x64x1 = 2048 B) during Phase 1 (QK) with zero cross-SG barriers.
+// For INT8 PV (`q8q`), each SG writes 32x32 int8 weights into [0..1024) of
+// its 2048 B slot and its 32 per-row float scales into [1024..1152).
 struct MuseChunkScratch {
   static constexpr constant uint Simdgroups = 4u, Pages = 4u, M = 32u, N = 32u;
   alignas(16) half weights[Pages * M * N];
@@ -1759,6 +1779,56 @@ __attribute__((always_inline)) inline void muse_chunk_raise(
 #pragma unroll
   for (ushort e = 0; e < M; ++e) {
     running[e] *= scratch.rescale[running.get_multidimensional_index(e)[1]];
+  }
+}
+
+template <class Scratch>
+__attribute__((always_inline)) inline void muse_chunk_raise_quads(
+    threadgroup Scratch &scratch,
+    thread float (&running)[32],
+    ushort thread_index,
+    ushort y) {
+  using Lanes = MuseChunkMatmulQuads;
+  constexpr ushort M = 32u;
+  constexpr ushort OwnRows = M / 8u;
+  constexpr ushort Runs = 2u;
+  constexpr ushort Run = Lanes::Run;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (thread_index < M) {
+    const float before = scratch.reference[thread_index];
+    float largest = before;
+    const uint raised_bits =
+        atomic_load_explicit(&scratch.raised[0], memory_order_relaxed);
+    if ((raised_bits >> thread_index) & 1u) {
+#pragma unroll
+      for (ushort g = 0; g < MuseChunkScratch::Simdgroups; ++g) {
+        largest = max(largest, scratch.reduced[g * M + thread_index]);
+      }
+    }
+    const float prev_sum = scratch.sums[thread_index];
+    const float rescale =
+        (largest == before)
+            ? 1.0f
+            : (prev_sum == 0.0f ? 0.0f : fast::exp2(before - largest));
+    scratch.reference[thread_index] = largest;
+    scratch.rescale[thread_index] = rescale;
+    scratch.sums[thread_index] = prev_sum * rescale;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (thread_index == 0u) {
+    atomic_store_explicit(&scratch.raised[0], 0u, memory_order_relaxed);
+  }
+#pragma unroll
+  for (ushort r = 0; r < OwnRows; ++r) {
+    const float scale = scratch.rescale[y + 8u * r];
+#pragma unroll
+    for (ushort j = 0; j < Runs; ++j) {
+      const ushort base = Lanes::element(r, j, Runs);
+#pragma unroll
+      for (ushort i = 0; i < Run; ++i) {
+        running[base + i] *= scale;
+      }
+    }
   }
 }
 
@@ -2316,6 +2386,622 @@ inline void muse_chunk_attention_impl(
   }
 }
 
+// ~5.5 KiB threadgroup scratch for `muse_chunk_attention_q8q_g16_d128`:
+// halving `weights` from 8 KiB (FP16) to 4 KiB (INT8, 4 x 1024 B) overlaid
+// with K slices of width `Slice = 32` (32x32x1 = 1024 B/SG) and overlaying
+// `p_scales` onto `rescale` brings TG memory to 5,648 B (5 TGs/core = 20 SGs/core
+// on 32 KiB TG SRAM vs 3 TGs/core at 9.2 KiB).
+struct MuseChunkQ8qScratch {
+  static constexpr constant uint Simdgroups = 4u, Pages = 4u, M = 32u, N = 32u;
+  alignas(16) int8_t weights[Pages * M * N];
+  float reference[M];
+  float sums[M];
+  float rescale[M];
+  float scales[M];
+  float reduced[Simdgroups * M];
+  float max_w[Simdgroups * M];
+  atomic_uint raised[1];
+};
+
+// Dedicated Apple10 INT8-NAX QK + INT8-NAX PV chunk attention kernel
+// (`muse_chunk_attention_q8q_g16_d128`): both QxK^T (`int8 x int8 -> int32`,
+// K=32) and PxV (`int8 x int8 -> int32`, K=16 direct device V via NAX matrix
+// load engine) run on the 131 TFLOPS Apple10 INT8 NAX pipe with 5.5 KiB TG
+// scratch.
+inline void muse_chunk_attention_q8q_impl(
+    device bfloat *queries,
+    device float *partials,
+    device float *statistics,
+    device const int *table,
+    device int8_t *key_pool,
+    device int8_t *value_pool,
+    device const float *key_scales,
+    device const float *value_scales,
+    device bfloat *output,
+    device const bfloat *gate,
+    constant MuseChunkAttnParams &params,
+    threadgroup MuseChunkQ8qScratch &scratch,
+    uint group_id,
+    ushort lane,
+    ushort simd_group) {
+  using Lanes = MuseChunkMatmulQuads;
+  constexpr ushort Group = 16u;
+  constexpr ushort D = 128u;
+  constexpr ushort M = 32u;
+  constexpr ushort N = 32u;
+  constexpr ushort BlockSize = 16u;
+  constexpr ushort Pages = 4u;
+  constexpr ushort Run = Lanes::Run;
+  constexpr ushort Stride = Lanes::Stride;
+  constexpr ushort Runs = N / Stride;
+  constexpr ushort OwnRows = M / 8u;
+  constexpr ushort X = 16u;
+  constexpr ushort Slice = 32u;
+  constexpr ushort SliceChunks = Slice / X;
+  using Few = vec<float, Run>;
+
+  const uint kv_heads = params.kv_heads;
+  const uint total_fused = params.rows * Group;
+  const uint parts = (total_fused + M - 1u) / M;
+  const uint split = group_id / (parts * kv_heads);
+  const uint place = group_id % (parts * kv_heads);
+  const uint kv_head = place / parts;
+  const uint part = place % parts;
+  if (kv_head >= kv_heads || part >= parts || split >= params.split_count) {
+    return;
+  }
+
+  const uint part_first = part * M;
+  const uint part_active = min(uint(M), total_fused - part_first);
+  const uint first_pos = params.committed_tokens + part_first / Group;
+  const uint last_pos = params.committed_tokens + (part_first + part_active - 1u) / Group;
+  const uint visible_tokens = last_pos + 1u;
+  const uint visible_blocks = (visible_tokens + BlockSize - 1u) / BlockSize;
+  const uint part_min_k =
+      (params.sliding_window > 0u && first_pos + 1u > params.sliding_window)
+          ? (first_pos + 1u - params.sliding_window)
+          : 0u;
+  const uint first_active_block = part_min_k / BlockSize;
+  const uint full_page_begin = part_min_k / N;
+  const uint full_page_end = paged_prefill_pages(visible_tokens);
+
+  const uint pass_begin = params.pass * params.pass_pages;
+  const uint pass_end =
+      (params.pass + 1u < params.passes) ? (pass_begin + params.pass_pages) : full_page_end;
+  if (params.pass >= params.passes || pass_begin >= full_page_end) {
+    return;
+  }
+  const bool resumes = full_page_begin < pass_begin;
+  const bool pauses = full_page_end > pass_end;
+  const uint eff_begin = max(full_page_begin, pass_begin);
+  const uint eff_end = min(full_page_end, pass_end);
+  if (eff_begin >= eff_end) {
+    return;
+  }
+  const uint active_pages = eff_end - eff_begin;
+  const uint pages_per_split = paged_prefill_pages_per_split(active_pages, params.split_count);
+  const uint page_begin = eff_begin + split * pages_per_split;
+  if (page_begin >= eff_end) {
+    return;
+  }
+  const uint page_end = min(page_begin + pages_per_split, eff_end);
+  const bool writes_rows = (params.split_count == 1u) && !pauses;
+
+  const ulong tg_slot =
+      (ulong(kv_head) * ulong(parts) + ulong(part)) * ulong(params.split_count) + ulong(split);
+  device float *state = partials + tg_slot * M * D;
+  device float2 *state_statistics = reinterpret_cast<device float2 *>(statistics) + tg_slot * M;
+
+  const ushort2 at = Lanes::at(lane);
+  const ushort x = at.x;
+  const ushort y = at.y;
+  const ushort thread_index = simd_group * 32u + lane;
+
+  constexpr auto qk_set_descriptor =
+      matmul2d_descriptor(M, N, Slice, false, true, false,
+                          matmul2d_descriptor::mode::multiply);
+  constexpr auto qk_acc_descriptor =
+      matmul2d_descriptor(M, N, Slice, false, true, false,
+                          matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto pv_i8_set_descriptor =
+      matmul2d_descriptor(M, 32, BlockSize, false, true, false,
+                          matmul2d_descriptor::mode::multiply);
+  constexpr auto pv_i8_acc_descriptor =
+      matmul2d_descriptor(M, 32, BlockSize, false, true, false,
+                          matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<qk_set_descriptor, execution_simdgroup> qk_set;
+  matmul2d<qk_acc_descriptor, execution_simdgroup> qk_acc;
+  matmul2d<pv_i8_set_descriptor, execution_simdgroup> pv_i8_set;
+  matmul2d<pv_i8_acc_descriptor, execution_simdgroup> pv_i8_acc;
+
+  float running_f[M];
+#pragma unroll
+  for (ushort r = 0; r < OwnRows; ++r) {
+    const ushort row = y + 8u * r;
+#pragma unroll
+    for (ushort j = 0; j < Runs; ++j) {
+      const ushort col = simd_group * 32u + x + Stride * j;
+      Few value(0.0f);
+      if (resumes) {
+        value = *reinterpret_cast<device const Few *>(state + row * D + col);
+      }
+      const ushort base = Lanes::element(r, j, Runs);
+#pragma unroll
+      for (ushort i = 0; i < Run; ++i) {
+        running_f[base + i] = value[i];
+      }
+    }
+  }
+  const bool has_q_tail = (params.q_tail_float_offset != 0u);
+  const ulong q_part_slot = ulong(kv_head) * ulong(parts) + ulong(part);
+  const ulong q_parts_total = ulong(kv_heads) * ulong(parts);
+  device int8_t *scored = has_q_tail
+      ? (reinterpret_cast<device int8_t *>(partials + ulong(params.q_tail_float_offset)) +
+         q_part_slot * M * D)
+      : reinterpret_cast<device int8_t *>(state);
+  device float *q_scales_slot = has_q_tail
+      ? (partials + ulong(params.q_tail_float_offset) +
+         q_parts_total * ulong(M * D / 4u) + q_part_slot * M)
+      : nullptr;
+
+  if (resumes && !has_q_tail) {
+    threadgroup_barrier(mem_flags::mem_device);
+  }
+
+  constexpr float ScoreScale = paged_prefill_scale<D>() * MuseChunkLog2E;
+  if (has_q_tail && resumes) {
+    if (thread_index < M) {
+      scratch.scales[thread_index] = q_scales_slot[thread_index];
+    }
+  } else {
+    device bfloat *part_queries =
+        queries + (ulong(kv_head) * ulong(params.chunk_stride) * Group + ulong(part_first)) * D;
+    for (ushort row = simd_group; row < M; row += Pages) {
+      device char4 *codes = reinterpret_cast<device char4 *>(scored + row * D);
+      if (row < part_active) {
+        device const bfloat4 *source =
+            reinterpret_cast<device const bfloat4 *>(part_queries + row * D);
+        const bfloat4 query = source[lane];
+        const float4 val = abs(float4(query));
+        const float largest = max(max(val.x, val.y), max(val.z, val.w));
+        const bool finite = !paged_int8_activation_not_finite(query);
+        const PagedInt8Block blk = paged_int8_activation_block(simd_max(largest));
+        codes[lane] = char4(paged_int8_activation_code(float4(query), blk.inverse));
+        const float scale =
+            as_type<float>(paged_int8_activation_bits(blk.scale, simd_all(finite)));
+        if (lane == 0u) {
+          const float scaled_q = ScoreScale * scale;
+          scratch.scales[row] = scaled_q;
+          if (has_q_tail) {
+            q_scales_slot[row] = scaled_q;
+          }
+        }
+      } else {
+        codes[lane] = char4(0);
+        if (lane == 0u) {
+          scratch.scales[row] = 0.0f;
+          if (has_q_tail) {
+            q_scales_slot[row] = 0.0f;
+          }
+        }
+      }
+    }
+  }
+  if (thread_index < M) {
+    const float2 resumed =
+        resumes ? state_statistics[thread_index] : float2(MuseChunkNegHuge, 0.0f);
+    scratch.reference[thread_index] = resumed.x;
+    scratch.sums[thread_index] = resumed.y;
+  }
+  if (thread_index == 0u) {
+    atomic_store_explicit(&scratch.raised[0], resumes ? 0u : ~0u, memory_order_relaxed);
+  }
+  threadgroup_barrier((has_q_tail && resumes)
+                          ? mem_flags::mem_threadgroup
+                          : (mem_flags::mem_threadgroup | mem_flags::mem_device));
+
+  const uint whole_min_k =
+      (params.sliding_window > 0u && visible_tokens > params.sliding_window)
+          ? (visible_tokens - params.sliding_window)
+          : 0u;
+  const uint whole_begin = (whole_min_k + N - 1u) / N;
+  const uint whole_end = first_pos / N;
+
+  const auto position = [&](ushort row) __attribute__((always_inline)) {
+    return params.committed_tokens + (part_first + min(uint(row), part_active - 1u)) / Group;
+  };
+
+  auto qk_q_dummy = tensor(static_cast<device int8_t *>(nullptr),
+                           extents<int, Slice, M>(), array<int, 2>{1, D});
+  auto qk_k_dummy = tensor(static_cast<threadgroup int8_t *>(nullptr),
+                           extents<int, Slice, N>(), array<int, 2>{1, Slice});
+  auto pv_i8_w_dummy = tensor(static_cast<threadgroup int8_t *>(nullptr),
+                              extents<int, BlockSize, M>(), array<int, 2>{1, N});
+  auto pv_i8_v_dummy = tensor(static_cast<device int8_t *>(nullptr),
+                              extents<int, BlockSize, 32>(), array<int, 2>{1, BlockSize});
+  threadgroup int8_t *w_i8_base = scratch.weights;
+  threadgroup int8_t *sg_keys = w_i8_base + simd_group * 1024u;
+  threadgroup uint4 *sg_keys_u4 = reinterpret_cast<threadgroup uint4 *>(sg_keys);
+
+  const auto step = [&](uint first, bool raise, auto general) __attribute__((always_inline)) {
+    constexpr bool General = decltype(general)::value;
+    const uint page = first + simd_group;
+    const bool held = !General || page < page_end;
+    const uint b0 = page * 2u;
+    const uint b1 = b0 + 1u;
+    const bool has_b0 = held && (!General || (b0 >= first_active_block && b0 < visible_blocks));
+    const bool has_b1 = held && (!General || (b1 >= first_active_block && b1 < visible_blocks));
+
+    ulong base_k0 = 0u, base_k1 = 0u;
+    device const float *ks0_ptr = nullptr;
+    device const float *ks1_ptr = nullptr;
+    device const float *vs0_ptr = nullptr;
+    device const float *vs1_ptr = nullptr;
+    if (has_b0) {
+      const ulong bh0 = ulong(uint(table[b0])) * kv_heads + kv_head;
+      base_k0 = bh0 * D * BlockSize;
+      ks0_ptr = key_scales + bh0 * BlockSize;
+      vs0_ptr = value_scales + bh0 * BlockSize;
+    }
+    if (has_b1) {
+      const ulong bh1 = ulong(uint(table[b1])) * kv_heads + kv_head;
+      base_k1 = bh1 * D * BlockSize;
+      ks1_ptr = key_scales + bh1 * BlockSize;
+      vs1_ptr = value_scales + bh1 * BlockSize;
+    }
+
+    auto scores = qk_set.template get_destination_cooperative_tensor<
+        decltype(qk_q_dummy), decltype(qk_k_dummy), int>();
+    if (held) {
+      device const uint4 *src0 = reinterpret_cast<device const uint4 *>(key_pool + base_k0);
+      device const uint4 *src1 = reinterpret_cast<device const uint4 *>(key_pool + base_k1);
+      const bool is_b1 = (lane >= 16u);
+      const uint tok_in_blk = lane & 15u;
+      const uint dst_tok = is_b1 ? (16u + tok_in_blk) : tok_in_blk;
+      const bool blk_valid = is_b1 ? has_b1 : has_b0;
+      device const uint4 *blk_src = is_b1 ? src1 : src0;
+      uint4 k_cur0 = blk_valid ? blk_src[0u * BlockSize + tok_in_blk] : uint4(0);
+      uint4 k_cur1 = blk_valid ? blk_src[1u * BlockSize + tok_in_blk] : uint4(0);
+#pragma unroll
+      for (ushort s = 0; s < D / Slice; ++s) {
+        sg_keys_u4[dst_tok * SliceChunks + 0u] = k_cur0;
+        sg_keys_u4[dst_tok * SliceChunks + 1u] = k_cur1;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (s + 1u < D / Slice) {
+          const uint next_base = (s + 1u) * SliceChunks;
+          k_cur0 = blk_valid ? blk_src[(next_base + 0u) * BlockSize + tok_in_blk] : uint4(0);
+          k_cur1 = blk_valid ? blk_src[(next_base + 1u) * BlockSize + tok_in_blk] : uint4(0);
+        }
+        auto q_slice = tensor(scored + s * Slice, extents<int, Slice, M>(), array<int, 2>{1, D});
+        auto k_slice = tensor(sg_keys, extents<int, Slice, N>(), array<int, 2>{1, Slice});
+        if (s == 0u) {
+          qk_set.run(q_slice, k_slice, scores);
+        } else {
+          qk_acc.run(q_slice, k_slice, scores);
+        }
+        if (s + 1u < D / Slice) {
+          simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+      }
+    }
+
+    const auto scaled = [&](ushort row, ushort r, ushort j, Few kscales, Few offset)
+        __attribute__((always_inline)) {
+      Few raw;
+#pragma unroll
+      for (ushort i = 0; i < Run; ++i) {
+        raw[i] = float(scores[Lanes::element(r, j, Runs) + i]);
+      }
+      return fma(raw, kscales * scratch.scales[row], offset);
+    };
+    const auto seen = [&](ushort row, ushort j) __attribute__((always_inline)) {
+      const uint last = position(row);
+      const uint start =
+          (params.sliding_window > 0u && last + 1u > params.sliding_window)
+              ? (last + 1u - params.sliding_window)
+              : 0u;
+      vec<bool, Run> result;
+#pragma unroll
+      for (ushort i = 0; i < Run; ++i) {
+        const uint tok = page * N + x + Stride * j + i;
+        result[i] = (tok >= start) && (tok <= last);
+      }
+      return result;
+    };
+
+    const Few ks0 = has_b0 ? *reinterpret_cast<device const Few *>(ks0_ptr + x) : Few(0.0f);
+    const Few ks1 = has_b1 ? *reinterpret_cast<device const Few *>(ks1_ptr + x) : Few(0.0f);
+    const Few vs0 = has_b0 ? *reinterpret_cast<device const Few *>(vs0_ptr + x) : Few(0.0f);
+    const Few vs1 = has_b1 ? *reinterpret_cast<device const Few *>(vs1_ptr + x) : Few(0.0f);
+
+    if constexpr (General) {
+      if (raise) {
+#pragma unroll
+        for (ushort r = 0; r < OwnRows; ++r) {
+          const ushort row = y + 8u * r;
+          float largest = MuseChunkNegHuge;
+          if (held) {
+            const Few s0 = scaled(row, r, 0u, ks0, Few(0.0f));
+            const Few s1 = scaled(row, r, 1u, ks1, Few(0.0f));
+            const vec<bool, Run> vis0 = seen(row, 0u);
+            const vec<bool, Run> vis1 = seen(row, 1u);
+#pragma unroll
+            for (ushort i = 0; i < Run; ++i) {
+              if (vis0[i]) {
+                largest = max(largest, s0[i]);
+              }
+              if (vis1[i]) {
+                largest = max(largest, s1[i]);
+              }
+            }
+          }
+          largest = muse_chunk_row_max(largest);
+          if (x == 0u) {
+            scratch.reduced[simd_group * M + row] =
+                (largest > MuseChunkNegHugeThresh) ? (largest - MuseChunkHead) : MuseChunkNegHuge;
+          }
+        }
+        muse_chunk_raise_quads(scratch, running_f, thread_index, y);
+      }
+    }
+
+    Few ws_buf[OwnRows][2];
+    uint raised_mask = 0u;
+#pragma unroll
+    for (ushort r = 0; r < OwnRows; ++r) {
+      const ushort row = y + 8u * r;
+      if (held) {
+        const float ref = scratch.reference[row];
+        const bool ref_unset = (ref <= MuseChunkNegHugeThresh);
+        Few diff0 = ref_unset ? Few(0.0f) : scaled(row, r, 0u, ks0, Few(-ref));
+        Few diff1 = ref_unset ? Few(0.0f) : scaled(row, r, 1u, ks1, Few(-ref));
+        Few w0, w1, ws0, ws1;
+        bool need_raise_r = false;
+        if constexpr (General) {
+          const vec<bool, Run> vis0 = seen(row, 0u);
+          const vec<bool, Run> vis1 = seen(row, 1u);
+          bool any_vis = false;
+          bool any_big = false;
+#pragma unroll
+          for (ushort i = 0; i < Run; ++i) {
+            if (vis0[i]) {
+              any_vis = true;
+              if (diff0[i] > 40.0f) {
+                any_big = true;
+                diff0[i] = 40.0f;
+              }
+            }
+            if (vis1[i]) {
+              any_vis = true;
+              if (diff1[i] > 40.0f) {
+                any_big = true;
+                diff1[i] = 40.0f;
+              }
+            }
+          }
+          if (!raise && (any_big || (any_vis && ref_unset))) {
+            need_raise_r = true;
+          }
+          w0 = ref_unset
+                   ? Few(0.0f)
+                   : as_type<Few>(select(uint4(0), as_type<uint4>(fast::exp2(diff0)), vis0));
+          w1 = ref_unset
+                   ? Few(0.0f)
+                   : as_type<Few>(select(uint4(0), as_type<uint4>(fast::exp2(diff1)), vis1));
+          ws0 = as_type<Few>(select(uint4(0), as_type<uint4>(w0 * vs0), vis0));
+          ws1 = as_type<Few>(select(uint4(0), as_type<uint4>(w1 * vs1), vis1));
+        } else {
+          const float max_diff = max(
+              max(max(diff0.x, diff0.y), max(diff0.z, diff0.w)),
+              max(max(diff1.x, diff1.y), max(diff1.z, diff1.w)));
+          need_raise_r = (max_diff > 40.0f) || ref_unset;
+          w0 = fast::exp2(diff0);
+          w1 = fast::exp2(diff1);
+          ws0 = w0 * vs0;
+          ws1 = w1 * vs1;
+        }
+        ws_buf[r][0] = ws0;
+        ws_buf[r][1] = ws1;
+        const float added_r = (w0.x + w0.y + w0.z + w0.w) + (w1.x + w1.y + w1.z + w1.w);
+        if (!raise && row < part_active && (need_raise_r || added_r >= 0x1p30f)) {
+          raised_mask |= (1u << row);
+        }
+        const float local_max = max(
+            max(max(ws0.x, ws0.y), max(ws0.z, ws0.w)),
+            max(max(ws1.x, ws1.y), max(ws1.z, ws1.w)));
+        const float w_max = muse_chunk_row_max(local_max);
+        const float row_sum = muse_chunk_row_sum(added_r);
+        if (x == 0u) {
+          scratch.max_w[simd_group * M + row] = w_max;
+          scratch.reduced[simd_group * M + row] = row_sum;
+        }
+      } else {
+        ws_buf[r][0] = Few(0.0f);
+        ws_buf[r][1] = Few(0.0f);
+        if (x == 0u) {
+          scratch.max_w[simd_group * M + row] = 0.0f;
+          scratch.reduced[simd_group * M + row] = 0.0f;
+        }
+      }
+    }
+    if (held && !raise && raised_mask != 0u) {
+      atomic_fetch_or_explicit(&scratch.raised[0], raised_mask, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!raise && atomic_load_explicit(&scratch.raised[0], memory_order_relaxed) != 0u) {
+      return false;
+    }
+    if (thread_index < M) {
+      float sum = scratch.sums[thread_index];
+      float step_max = 0.0f;
+#pragma unroll
+      for (ushort g = 0; g < Pages; ++g) {
+        sum += scratch.reduced[g * M + thread_index];
+        step_max = max(step_max, scratch.max_w[g * M + thread_index]);
+      }
+      scratch.sums[thread_index] = sum;
+      scratch.rescale[thread_index] =
+          (step_max > 0x1p-120f) ? (step_max * (1.0f / 127.0f)) : 0.0f;
+    }
+    if (held) {
+#pragma unroll
+      for (ushort r = 0; r < OwnRows; ++r) {
+        const ushort row = y + 8u * r;
+        const float step_max = max(
+            max(scratch.max_w[0u * M + row], scratch.max_w[1u * M + row]),
+            max(scratch.max_w[2u * M + row], scratch.max_w[3u * M + row]));
+        const float p_inv = (step_max > 0x1p-120f) ? (127.0f / step_max) : 0.0f;
+        *reinterpret_cast<threadgroup char4 *>(sg_keys + row * N + x) =
+            char4(min(rint(ws_buf[r][0] * p_inv), 127.0f));
+        *reinterpret_cast<threadgroup char4 *>(sg_keys + row * N + Stride + x) =
+            char4(min(rint(ws_buf[r][1] * p_inv), 127.0f));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto pv_i32 = pv_i8_set.template get_destination_cooperative_tensor<
+        decltype(pv_i8_w_dummy), decltype(pv_i8_v_dummy), int>();
+    bool pv_init = false;
+#pragma unroll
+    for (ushort p = 0; p < Pages; ++p) {
+      const uint cur_page = first + p;
+      if (General && cur_page >= page_end) {
+        break;
+      }
+      const uint pb0 = cur_page * 2u;
+      const uint pb1 = pb0 + 1u;
+      const bool has_pb0 = !General || (pb0 >= first_active_block && pb0 < visible_blocks);
+      const bool has_pb1 = !General || (pb1 >= first_active_block && pb1 < visible_blocks);
+      if (has_pb0) {
+        const ulong v_base0 = (ulong(uint(table[pb0])) * kv_heads + kv_head) * D * BlockSize;
+        auto w0 = tensor(w_i8_base + p * 1024u, extents<int, BlockSize, M>(),
+                         array<int, 2>{1, N});
+        auto v0 = tensor(value_pool + v_base0 + ulong(simd_group) * 32u * BlockSize,
+                         extents<int, BlockSize, 32>(), array<int, 2>{1, BlockSize});
+        if (!General && p == 0u) {
+          pv_i8_set.run(w0, v0, pv_i32);
+        } else if (General && !pv_init) {
+          pv_i8_set.run(w0, v0, pv_i32);
+          pv_init = true;
+        } else {
+          pv_i8_acc.run(w0, v0, pv_i32);
+        }
+      }
+      if (has_pb1) {
+        const ulong v_base1 = (ulong(uint(table[pb1])) * kv_heads + kv_head) * D * BlockSize;
+        auto w1 = tensor(w_i8_base + p * 1024u + BlockSize, extents<int, BlockSize, M>(),
+                         array<int, 2>{1, N});
+        auto v1 = tensor(value_pool + v_base1 + ulong(simd_group) * 32u * BlockSize,
+                         extents<int, BlockSize, 32>(), array<int, 2>{1, BlockSize});
+        if (General && !pv_init) {
+          pv_i8_set.run(w1, v1, pv_i32);
+          pv_init = true;
+        } else {
+          pv_i8_acc.run(w1, v1, pv_i32);
+        }
+      }
+    }
+    if (!General || pv_init) {
+#pragma unroll
+      for (ushort r = 0; r < OwnRows; ++r) {
+        const float ps = scratch.rescale[y + 8u * r];
+#pragma unroll
+        for (ushort j = 0; j < Runs; ++j) {
+          const ushort base = Lanes::element(r, j, Runs);
+#pragma unroll
+          for (ushort i = 0; i < Run; ++i) {
+            running_f[base + i] = fma(float(pv_i32[base + i]), ps, running_f[base + i]);
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return true;
+  };
+
+  const uint plain_begin = max(whole_begin, page_begin);
+  const uint plain_end = min(whole_end, page_end);
+  bool raise = !resumes;
+  for (uint first = page_begin; first < page_end;) {
+    const bool plain = !raise && first >= plain_begin && first + Pages <= plain_end;
+    raise = !(plain ? step(first, false, false_type()) : step(first, raise, true_type()));
+    if (!raise) {
+      first += Pages;
+    }
+  }
+
+  if (!writes_rows && !has_q_tail) {
+    threadgroup_barrier(mem_flags::mem_device);
+  }
+  if (thread_index < M) {
+    const float sum = scratch.sums[thread_index];
+    const float ref = scratch.reference[thread_index];
+    if (pauses) {
+      state_statistics[thread_index] = float2(ref, sum);
+    } else if (writes_rows) {
+      scratch.rescale[thread_index] = sum;
+    } else {
+      const float maximum =
+          (sum > 0.0f && ref > MuseChunkNegHugeThresh) ? (ref / MuseChunkLog2E) : MuseChunkNegHuge;
+      state_statistics[thread_index] = float2(maximum, sum);
+    }
+  }
+  if (!writes_rows) {
+#pragma unroll
+    for (ushort r = 0; r < OwnRows; ++r) {
+      const ushort row = y + 8u * r;
+#pragma unroll
+      for (ushort j = 0; j < Runs; ++j) {
+        const ushort col = simd_group * 32u + x + Stride * j;
+        const ushort base = Lanes::element(r, j, Runs);
+        Few value;
+#pragma unroll
+        for (ushort i = 0; i < Run; ++i) {
+          value[i] = running_f[base + i];
+        }
+        *reinterpret_cast<device Few *>(state + row * D + col) = value;
+      }
+    }
+    return;
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint query_heads = kv_heads * Group;
+  const bool has_gate = (params.has_gate != 0u);
+#pragma unroll
+  for (ushort r = 0; r < OwnRows; ++r) {
+    const uint row = y + 8u * r;
+    if (row >= part_active) {
+      continue;
+    }
+    const uint fused = part_first + row;
+    const uint token_row = fused / Group;
+    const uint q_head = kv_head * Group + (fused % Group);
+    const float denom = scratch.rescale[row];
+#pragma unroll
+    for (ushort j = 0; j < Runs; ++j) {
+      const uint col = simd_group * 32u + x + Stride * j;
+      const ushort base = Lanes::element(r, j, Runs);
+      vec<bfloat, Run> value;
+#pragma unroll
+      for (ushort i = 0; i < Run; ++i) {
+        value[i] = bfloat(denom > 0.0f ? running_f[base + i] / denom : 0.0f);
+      }
+      if (has_gate) {
+        const ulong gate_idx = ulong(token_row) * ulong(params.gate_row_stride) +
+                               ulong(q_head) * D + ulong(col);
+#pragma unroll
+        for (ushort i = 0; i < Run; ++i) {
+          const bfloat g_sig = paged_prefill_sigmoid_bf16(gate[gate_idx + i]);
+          value[i] = bfloat(float(value[i]) * float(g_sig));
+        }
+      }
+      *reinterpret_cast<device vec<bfloat, Run> *>(
+          output + (ulong(token_row) * query_heads + q_head) * D + col) = value;
+    }
+  }
+}
+
 #define MUSE_CHUNK_ATTENTION(Name, CacheElement, Int8Queries)                  \
   [[kernel, max_total_threads_per_threadgroup(128)]] void Name(                \
       device bfloat *queries [[buffer(0)]],                                    \
@@ -2341,7 +3027,28 @@ inline void muse_chunk_attention_impl(
 
 MUSE_CHUNK_ATTENTION(muse_chunk_attention_bf16_g16_d128, bfloat, false)
 MUSE_CHUNK_ATTENTION(muse_chunk_attention_q8_g16_d128, int8_t, false)
-MUSE_CHUNK_ATTENTION(muse_chunk_attention_q8q_g16_d128, int8_t, true)
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+muse_chunk_attention_q8q_g16_d128(
+    device bfloat *queries [[buffer(0)]],
+    device float *partials [[buffer(1)]],
+    device float *statistics [[buffer(2)]],
+    device const int *table [[buffer(3)]],
+    device int8_t *key_pool [[buffer(4)]],
+    device int8_t *value_pool [[buffer(5)]],
+    device const float *key_scales [[buffer(6)]],
+    device const float *value_scales [[buffer(7)]],
+    device bfloat *output [[buffer(8)]],
+    device const bfloat *gate [[buffer(9)]],
+    constant MuseChunkAttnParams &params [[buffer(10)]],
+    uint group_id [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup MuseChunkQ8qScratch scratch;
+  muse_chunk_attention_q8q_impl(
+      queries, partials, statistics, table, key_pool, value_pool, key_scales,
+      value_scales, output, gate, params, scratch, group_id, lane, simd_group);
+}
 
 [[kernel, max_total_threads_per_threadgroup(128)]] void
 muse_chunk_attention_reduce_g16_d128(
@@ -2416,14 +3123,868 @@ muse_chunk_attention_reduce_g16_d128(
   float denominator = 0.0f;
   for (uint s = 0u; s < written; ++s) {
     const float w = weights[s];
-    const ulong slot = (head_slot + s) * M + local_row;
-    numerator += w * partials[slot * D + thread_index];
-    denominator += w * statistics[slot * 2u + 1u];
+    if (w > 0.0f) {
+      const ulong slot = (head_slot + s) * M + local_row;
+      numerator += w * partials[slot * D + thread_index];
+      denominator += w * statistics[slot * 2u + 1u];
+    }
   }
   bfloat out_val = bfloat(denominator > 0.0f ? numerator / denominator : 0.0f);
   if (params.has_gate != 0u) {
     const ulong gate_idx = ulong(token_row) * ulong(params.gate_row_stride) +
                            ulong(q_head) * D + ulong(thread_index);
+    const bfloat g_sig = paged_prefill_sigmoid_bf16(gate[gate_idx]);
+    out_val = bfloat(float(out_val) * float(g_sig));
+  }
+  row_output[thread_index] = out_val;
+}
+
+// =============================================================================
+// Apple10 MatmulLaneQuads VerifyTree Attention (G = 16, D = 128, M = 32, 1..=8 lanes)
+// =============================================================================
+// Distinct kernel prefix `muse_verify_attention_batch_*` (outside `paged_prefill_attention_`).
+// Reuses Apple10 MatmulLaneQuads 4-SG (128-thread), 9.2 KiB TG (`MuseChunkScratch`,
+// 4 TGs/core = 16 SGs/core on M5 Max), 4 pages (128 tokens) per step, 0.5 TG
+// barriers per page, lazy base-2 `exp2` (`MuseChunkHead`), half weights x int8/bf16 V,
+// unmasked plain fast path for all committed pages before the final tree window,
+// and single-dispatch multi-lane (`1..=8` lanes) execution eliminating Metal
+// hazard-tracker serialization and per-lane `concatenate_many` copies.
+// Mirrored by host `MuseVerifyBatchLane` (64 B) & `MuseVerifyBatchParams` (544 B).
+#define MUSE_VERIFY_MAX_BATCH_LANES 8u
+
+struct MuseVerifyBatchLane {
+  uint committed_tokens;
+  uint rows;
+  uint q_row_offset;
+  uint out_row_offset;
+  uint gate_row_offset;
+  uint table_entries;
+  uint split_count;
+  uint has_tree;
+  uint tg_start;
+  uint tg_count;
+  uint fused_row_start;
+  uint _pad0;
+  ulong partials_float_offset;
+  ulong stats_float_offset;
+};
+
+struct MuseVerifyBatchParams {
+  uint num_lanes;
+  uint total_tgs;
+  uint total_fused_rows;
+  uint chunk_stride;
+  uint kv_heads;
+  uint sliding_window;
+  uint has_gate;
+  uint gate_row_stride;
+  MuseVerifyBatchLane lanes[MUSE_VERIFY_MAX_BATCH_LANES];
+};
+
+template <typename CacheElement, bool Int8Queries>
+inline void muse_verify_attention_batch_impl(
+    device bfloat *queries,
+    device float *workspace,
+    device bfloat *output,
+    device const bfloat *gate,
+    device CacheElement *key_pool,
+    device CacheElement *value_pool,
+    device const float *key_scales,
+    device const float *value_scales,
+    constant MuseVerifyBatchParams &params,
+    device const int *bt0,
+    device const int *bt1,
+    device const int *bt2,
+    device const int *bt3,
+    device const int *bt4,
+    device const int *bt5,
+    device const int *bt6,
+    device const int *bt7,
+    device const uint2 *tr0,
+    device const uint2 *tr1,
+    device const uint2 *tr2,
+    device const uint2 *tr3,
+    device const uint2 *tr4,
+    device const uint2 *tr5,
+    device const uint2 *tr6,
+    device const uint2 *tr7,
+    threadgroup MuseChunkScratch &scratch,
+    uint global_gid,
+    ushort lane,
+    ushort simd_group) {
+  using Lanes = MuseChunkMatmulQuads;
+  constexpr ushort Group = 16u;
+  constexpr ushort D = 128u;
+  constexpr ushort M = 32u;
+  constexpr ushort N = 32u;
+  constexpr ushort BlockSize = 16u;
+  constexpr ushort Pages = 4u;
+  constexpr ushort TileRows = 2u;
+  constexpr ushort Run = Lanes::Run;
+  constexpr ushort Stride = Lanes::Stride;
+  constexpr ushort Runs = N / Stride;
+  constexpr ushort OwnRows = M / 8u;
+  constexpr bool Quantized = is_same<CacheElement, int8_t>::value;
+  static_assert(Quantized || !Int8Queries, "INT8 queries take INT8 keys");
+  constexpr ushort X = 16u / sizeof(CacheElement);
+  // BF16: Slice = 32 (4 slices, 32*32*2 = 2048 B/SG);
+  // INT8: Slice = 64 (2 slices, 32*64*1 = 2048 B/SG).
+  constexpr ushort Slice = Quantized ? 64u : 32u;
+  constexpr ushort SliceChunks = Slice / X;
+  static_assert(SliceChunks == 4u && N * Slice * sizeof(CacheElement) == M * N * sizeof(half),
+                "per-SG K slice fits exactly inside one weights[sg] plane");
+  using QueryElement = conditional_t<Int8Queries, int8_t, bfloat>;
+  using Score = conditional_t<Int8Queries, int, float>;
+  using Few = vec<float, Run>;
+
+  if (global_gid >= params.total_tgs) {
+    return;
+  }
+  uint lane_idx = 0u;
+  for (; lane_idx < params.num_lanes; ++lane_idx) {
+    const uint start = params.lanes[lane_idx].tg_start;
+    const uint count = params.lanes[lane_idx].tg_count;
+    if (global_gid >= start && global_gid < start + count) {
+      break;
+    }
+  }
+  if (lane_idx >= params.num_lanes) {
+    return;
+  }
+  const MuseVerifyBatchLane ln = params.lanes[lane_idx];
+  const uint group_id = global_gid - ln.tg_start;
+
+  device const int *table =
+      (lane_idx == 0u) ? bt0 : (lane_idx == 1u) ? bt1 :
+      (lane_idx == 2u) ? bt2 : (lane_idx == 3u) ? bt3 :
+      (lane_idx == 4u) ? bt4 : (lane_idx == 5u) ? bt5 :
+      (lane_idx == 6u) ? bt6 : bt7;
+  device const uint2 *tree_rows =
+      (lane_idx == 0u) ? tr0 : (lane_idx == 1u) ? tr1 :
+      (lane_idx == 2u) ? tr2 : (lane_idx == 3u) ? tr3 :
+      (lane_idx == 4u) ? tr4 : (lane_idx == 5u) ? tr5 :
+      (lane_idx == 6u) ? tr6 : tr7;
+
+  const uint kv_heads = params.kv_heads;
+  const uint total_fused = ln.rows * Group;
+  const uint parts = (total_fused + M - 1u) / M;
+  const uint split = group_id / (parts * kv_heads);
+  const uint place = group_id % (parts * kv_heads);
+  const uint kv_head = place / parts;
+  const uint part = place % parts;
+  if (kv_head >= kv_heads || part >= parts || split >= ln.split_count) {
+    return;
+  }
+
+  const ushort thread_index = simd_group * 32u + lane;
+  const uint part_first = part * M;
+  const uint part_active = min(uint(M), total_fused - part_first);
+  const uint part_first_row = part * TileRows;
+  const uint part_active_rows = part_active / Group;
+  const uint part_last_row = part_first_row + part_active_rows - 1u;
+  const bool in_tree = (ln.has_tree != 0u);
+  const uint anchor = ln.committed_tokens;
+  const uint window_pos = in_tree ? anchor : (anchor + part_first_row);
+  const uint visible_tokens =
+      in_tree ? (anchor + ln.rows) : (anchor + part_last_row + 1u);
+  const uint visible_blocks = (visible_tokens + BlockSize - 1u) / BlockSize;
+  const uint part_min_k =
+      (params.sliding_window > 0u && window_pos + 1u > params.sliding_window)
+          ? (window_pos + 1u - params.sliding_window)
+          : 0u;
+  const uint first_active_block = part_min_k / BlockSize;
+  const uint full_page_begin = part_min_k / N;
+  const uint full_page_end = paged_prefill_pages(visible_tokens);
+  const uint active_pages =
+      full_page_end > full_page_begin ? (full_page_end - full_page_begin) : 0u;
+  const uint pages_per_split =
+      active_pages > 0u ? paged_prefill_pages_per_split(active_pages, ln.split_count) : 0u;
+  const uint page_begin = full_page_begin + split * pages_per_split;
+  const bool writes_rows = (ln.split_count == 1u);
+
+  if (active_pages == 0u || page_begin >= full_page_end) {
+    if (writes_rows) {
+      const uint query_heads = kv_heads * Group;
+      const uint total_elems = part_active * D;
+      for (uint idx = thread_index; idx < total_elems; idx += 128u) {
+        const uint d = idx % D;
+        const uint local_fused = idx / D;
+        const uint token_row = part_first_row + local_fused / Group;
+        const uint q_head = kv_head * Group + (local_fused % Group);
+        output[(ulong(ln.out_row_offset + token_row) * query_heads + q_head) * D + d] =
+            bfloat(0.0f);
+      }
+    }
+    return;
+  }
+  const uint page_end = min(page_begin + pages_per_split, full_page_end);
+
+  // Hoist the 2 distinct query rows covered by this M=32 part (`r = 0,1` -> lo, `r = 2,3` -> hi).
+  const uint q_row_lo = min(part_first_row, ln.rows - 1u);
+  const uint q_row_hi = min(part_first_row + 1u, ln.rows - 1u);
+  uint tree_mask_lo = 0u, tree_depth_lo = 0u, causal_limit_lo = 0u;
+  uint tree_mask_hi = 0u, tree_depth_hi = 0u, causal_limit_hi = 0u;
+  ulong row_lower_lo = 0ull, row_lower_hi = 0ull;
+  if (in_tree) {
+    const uint2 tlo = tree_rows[q_row_lo];
+    const uint2 thi = tree_rows[q_row_hi];
+    tree_mask_lo = tlo.x;
+    tree_depth_lo = tlo.y;
+    tree_mask_hi = thi.x;
+    tree_depth_hi = thi.y;
+    const ulong q_end_lo = ulong(anchor) + ulong(tree_depth_lo) + 1ull;
+    const ulong q_end_hi = ulong(anchor) + ulong(tree_depth_hi) + 1ull;
+    const ulong sw_u64 = ulong(params.sliding_window);
+    row_lower_lo = (params.sliding_window > 0u && q_end_lo > sw_u64)
+                       ? (q_end_lo - sw_u64)
+                       : 0ull;
+    row_lower_hi = (params.sliding_window > 0u && q_end_hi > sw_u64)
+                       ? (q_end_hi - sw_u64)
+                       : 0ull;
+  } else {
+    const uint c_end_lo = anchor + q_row_lo + 1u;
+    const uint c_end_hi = anchor + q_row_hi + 1u;
+    causal_limit_lo = min(visible_tokens, c_end_lo);
+    causal_limit_hi = min(visible_tokens, c_end_hi);
+    row_lower_lo = (params.sliding_window > 0u && c_end_lo > params.sliding_window)
+                       ? ulong(c_end_lo - params.sliding_window)
+                       : 0ull;
+    row_lower_hi = (params.sliding_window > 0u && c_end_hi > params.sliding_window)
+                       ? ulong(c_end_hi - params.sliding_window)
+                       : 0ull;
+  }
+
+  uint whole_begin = 0u;
+  if (params.sliding_window > 0u) {
+    const ulong max_q_end = in_tree
+                                ? (ulong(anchor) + ulong(max(tree_depth_lo, tree_depth_hi)) + 1ull)
+                                : (ulong(anchor) + ulong(part_last_row) + 1ull);
+    const ulong sw_u64 = ulong(params.sliding_window);
+    const ulong whole_min_k =
+        (max_q_end > sw_u64) ? (max_q_end - sw_u64) : 0ull;
+    whole_begin = uint(min((whole_min_k + ulong(N) - 1ull) / ulong(N),
+                           ulong(full_page_end)));
+  }
+  const uint whole_end = window_pos / N;
+
+  const ulong tg_slot =
+      (ulong(kv_head) * ulong(parts) + ulong(part)) * ulong(ln.split_count) + ulong(split);
+  device float *state = workspace + ln.partials_float_offset + tg_slot * M * D;
+  device float2 *state_statistics =
+      reinterpret_cast<device float2 *>(workspace + ln.stats_float_offset) + tg_slot * M;
+
+  const ushort2 at = Lanes::at(lane);
+  const ushort x = at.x;
+  const ushort y = at.y;
+
+  constexpr auto qk_descriptor =
+      matmul2d_descriptor(M, N, Slice, false, true, false,
+                          matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto pv_descriptor =
+      matmul2d_descriptor(M, 32, BlockSize, false, true, false,
+                          matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<qk_descriptor, execution_simdgroup> qk;
+  matmul2d<pv_descriptor, execution_simdgroup> pv;
+
+  auto pv_w_dummy = tensor(static_cast<threadgroup half *>(nullptr),
+                           extents<int, BlockSize, M>(), array<int, 2>{1, N});
+  auto pv_v_dummy = tensor(static_cast<device CacheElement *>(nullptr),
+                           extents<int, BlockSize, 32>(), array<int, 2>{1, BlockSize});
+  auto running = pv.template get_destination_cooperative_tensor<
+      decltype(pv_w_dummy), decltype(pv_v_dummy), float>();
+#pragma unroll
+  for (ushort e = 0; e < M; ++e) {
+    running[e] = 0.0f;
+  }
+
+  device bfloat *part_queries =
+      queries +
+      ((ulong(kv_head) * ulong(params.chunk_stride) + ulong(ln.q_row_offset)) * Group +
+       ulong(part_first)) *
+          D;
+  constexpr float ScoreScale = paged_prefill_scale<D>() * MuseChunkLog2E;
+  device QueryElement *scored;
+  if constexpr (Int8Queries) {
+    scored = reinterpret_cast<device int8_t *>(state);
+    for (ushort row = simd_group; row < M; row += Pages) {
+      device char4 *codes = reinterpret_cast<device char4 *>(scored + row * D);
+      if (row < part_active) {
+        device const bfloat4 *source =
+            reinterpret_cast<device const bfloat4 *>(part_queries + row * D);
+        const bfloat4 query = source[lane];
+        const float4 val = abs(float4(query));
+        const float largest = max(max(val.x, val.y), max(val.z, val.w));
+        const bool finite = !paged_int8_activation_not_finite(query);
+        const PagedInt8Block blk = paged_int8_activation_block(simd_max(largest));
+        codes[lane] = char4(paged_int8_activation_code(float4(query), blk.inverse));
+        const float scale = as_type<float>(paged_int8_activation_bits(blk.scale, simd_all(finite)));
+        if (lane == 0u) {
+          scratch.scales[row] = ScoreScale * scale;
+        }
+      } else {
+        codes[lane] = char4(0);
+        if (lane == 0u) {
+          scratch.scales[row] = 0.0f;
+        }
+      }
+    }
+  } else {
+    scored = part_queries;
+    if (thread_index < M) {
+      scratch.scales[thread_index] = thread_index < part_active ? ScoreScale : 0.0f;
+    }
+  }
+  if (thread_index < M) {
+    scratch.reference[thread_index] = MuseChunkNegHuge;
+    scratch.sums[thread_index] = 0.0f;
+  }
+  if (thread_index == 0u) {
+    atomic_store_explicit(&scratch.raised[0], ~0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(Int8Queries ? (mem_flags::mem_threadgroup | mem_flags::mem_device)
+                                  : mem_flags::mem_threadgroup);
+
+  auto qk_q_dummy = tensor(static_cast<device QueryElement *>(nullptr),
+                           extents<int, Slice, M>(), array<int, 2>{1, D});
+  auto qk_k_dummy = tensor(static_cast<threadgroup CacheElement *>(nullptr),
+                           extents<int, Slice, N>(), array<int, 2>{1, Slice});
+  threadgroup CacheElement *sg_keys =
+      reinterpret_cast<threadgroup CacheElement *>(scratch.weights + simd_group * M * N);
+  threadgroup uint4 *sg_keys_u4 = reinterpret_cast<threadgroup uint4 *>(sg_keys);
+
+  const auto step = [&](uint first, bool raise, auto general) __attribute__((always_inline)) {
+    constexpr bool General = decltype(general)::value;
+    const uint page = first + simd_group;
+    const bool held = !General || page < page_end;
+    const uint b0 = page * 2u;
+    const uint b1 = b0 + 1u;
+    const bool has_b0 = held && (!General || (b0 >= first_active_block && b0 < visible_blocks));
+    const bool has_b1 = held && (!General || (b1 >= first_active_block && b1 < visible_blocks));
+
+    ulong base_k0 = 0u, base_k1 = 0u;
+    device const float *ks0 = nullptr;
+    device const float *ks1 = nullptr;
+    device const float *vs0 = nullptr;
+    device const float *vs1 = nullptr;
+    if (has_b0) {
+      const ulong bh0 = ulong(uint(table[b0])) * kv_heads + kv_head;
+      base_k0 = bh0 * D * BlockSize;
+      if constexpr (Quantized) {
+        ks0 = key_scales + bh0 * BlockSize;
+        vs0 = value_scales + bh0 * BlockSize;
+      }
+    }
+    if (has_b1) {
+      const ulong bh1 = ulong(uint(table[b1])) * kv_heads + kv_head;
+      base_k1 = bh1 * D * BlockSize;
+      if constexpr (Quantized) {
+        ks1 = key_scales + bh1 * BlockSize;
+        vs1 = value_scales + bh1 * BlockSize;
+      }
+    }
+
+    auto scores = qk.template get_destination_cooperative_tensor<
+        decltype(qk_q_dummy), decltype(qk_k_dummy), Score>();
+    if (held) {
+#pragma unroll
+      for (ushort e = 0; e < M; ++e) {
+        scores[e] = Score(0);
+      }
+      device const uint4 *src0 = reinterpret_cast<device const uint4 *>(key_pool + base_k0);
+      device const uint4 *src1 = reinterpret_cast<device const uint4 *>(key_pool + base_k1);
+#pragma unroll
+      for (ushort offset = 0; offset < D; offset += Slice) {
+        const uint chunk_base = offset / X;
+        const bool is_b1 = (lane >= 16u);
+        const uint tok_in_blk = lane & 15u;
+        const uint dst_tok = is_b1 ? (16u + tok_in_blk) : tok_in_blk;
+        const bool blk_valid = is_b1 ? has_b1 : has_b0;
+        device const uint4 *blk_src = is_b1 ? src1 : src0;
+#pragma unroll
+        for (ushort c = 0; c < SliceChunks; ++c) {
+          sg_keys_u4[dst_tok * SliceChunks + c] =
+              blk_valid ? blk_src[(chunk_base + c) * BlockSize + tok_in_blk] : uint4(0);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        auto q_slice = tensor(scored + offset, extents<int, Slice, M>(), array<int, 2>{1, D});
+        auto k_slice = tensor(sg_keys, extents<int, Slice, N>(), array<int, 2>{1, Slice});
+        qk.run(q_slice, k_slice, scores);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+
+    const auto key_scale_run = [&](ushort j) __attribute__((always_inline)) {
+      if constexpr (Quantized) {
+        if (j == 0u) {
+          return has_b0 ? *reinterpret_cast<device const Few *>(ks0 + x) : Few(0.0f);
+        }
+        return has_b1 ? *reinterpret_cast<device const Few *>(ks1 + x) : Few(0.0f);
+      } else {
+        return Few(1.0f);
+      }
+    };
+    const auto val_scale_run = [&](ushort j) __attribute__((always_inline)) {
+      if constexpr (Quantized) {
+        if (j == 0u) {
+          return has_b0 ? *reinterpret_cast<device const Few *>(vs0 + x) : Few(0.0f);
+        }
+        return has_b1 ? *reinterpret_cast<device const Few *>(vs1 + x) : Few(0.0f);
+      } else {
+        return Few(1.0f);
+      }
+    };
+    const auto scaled = [&](ushort row, ushort r, ushort j, Few kscales, Few offset_v)
+        __attribute__((always_inline)) {
+      Few raw;
+#pragma unroll
+      for (ushort i = 0; i < Run; ++i) {
+        raw[i] = float(scores[Lanes::element(r, j, Runs) + i]);
+      }
+      return fma(raw, kscales * scratch.scales[row], offset_v);
+    };
+    const auto seen = [&](ushort r, ushort j) __attribute__((always_inline)) {
+      const bool is_hi = (r >= 2u);
+      const ulong row_lower = is_hi ? row_lower_hi : row_lower_lo;
+      vec<bool, Run> result;
+      if (in_tree) {
+        const uint mask = is_hi ? tree_mask_hi : tree_mask_lo;
+        const uint depth = is_hi ? tree_depth_hi : tree_depth_lo;
+#pragma unroll
+        for (ushort i = 0; i < Run; ++i) {
+          const uint k_pos = page * N + x + Stride * j + i;
+          if (k_pos < anchor) {
+            result[i] = (ulong(k_pos) >= row_lower);
+          } else if (k_pos < visible_tokens) {
+            const uint k_node = k_pos - anchor;
+            bool ok = (k_node < 32u) && (((mask >> k_node) & 1u) != 0u);
+            if (ok && params.sliding_window > 0u && depth >= params.sliding_window) {
+              ok = (ulong(anchor) + ulong(tree_rows[k_node].y)) >= row_lower;
+            }
+            result[i] = ok;
+          } else {
+            result[i] = false;
+          }
+        }
+      } else {
+        const uint limit = is_hi ? causal_limit_hi : causal_limit_lo;
+#pragma unroll
+        for (ushort i = 0; i < Run; ++i) {
+          const uint k_pos = page * N + x + Stride * j + i;
+          result[i] = (ulong(k_pos) >= row_lower) && (k_pos < limit);
+        }
+      }
+      return result;
+    };
+
+    if constexpr (General) {
+      if (raise) {
+#pragma unroll
+        for (ushort r = 0; r < OwnRows; ++r) {
+          const ushort row = y + 8u * r;
+          float largest = MuseChunkNegHuge;
+          if (held && row < part_active) {
+#pragma unroll
+            for (ushort j = 0; j < Runs; ++j) {
+              const Few vscales = max(val_scale_run(j), Few(MuseChunkLeastValueScale));
+              const Few kscales = key_scale_run(j);
+              const Few s_val = scaled(row, r, j, kscales, log2(vscales));
+              const vec<bool, Run> vis = seen(r, j);
+#pragma unroll
+              for (ushort i = 0; i < Run; ++i) {
+                if (vis[i]) {
+                  largest = max(largest, s_val[i]);
+                }
+              }
+            }
+          }
+          largest = muse_chunk_row_max(largest);
+          if (x == 0u) {
+            scratch.reduced[simd_group * M + row] =
+                (largest > MuseChunkNegHugeThresh) ? (largest - MuseChunkHead) : MuseChunkNegHuge;
+          }
+        }
+        muse_chunk_raise(scratch, running, thread_index);
+      }
+    }
+
+    float added[OwnRows];
+    float largest_scale[General ? OwnRows : 1];
+    bool need_raise[OwnRows];
+#pragma unroll
+    for (ushort r = 0; r < OwnRows; ++r) {
+      added[r] = 0.0f;
+      largest_scale[General ? r : 0] = Quantized ? 0.0f : 1.0f;
+      need_raise[r] = false;
+    }
+    if (held) {
+#pragma unroll
+      for (ushort j = 0; j < Runs; ++j) {
+        const Few kscales = key_scale_run(j);
+        const Few vscales = val_scale_run(j);
+        if constexpr (Quantized && !General) {
+#pragma unroll
+          for (ushort i = 0; i < Run; ++i) {
+            largest_scale[0] = max(largest_scale[0], vscales[i]);
+          }
+        }
+#pragma unroll
+        for (ushort r = 0; r < OwnRows; ++r) {
+          const ushort row = y + 8u * r;
+          if (row >= part_active) {
+            *reinterpret_cast<threadgroup vec<half, Run> *>(
+                scratch.weights + (simd_group * M + row) * N + Stride * j + x) =
+                vec<half, Run>(0.0h);
+            continue;
+          }
+          const float ref = scratch.reference[row];
+          const bool ref_unset = (ref <= MuseChunkNegHugeThresh);
+          Few diff = ref_unset ? Few(0.0f) : scaled(row, r, j, kscales, Few(-ref));
+          if constexpr (General) {
+            const vec<bool, Run> vis = seen(r, j);
+            bool any_vis = false;
+            bool any_big = false;
+#pragma unroll
+            for (ushort i = 0; i < Run; ++i) {
+              if (vis[i]) {
+                any_vis = true;
+                if (diff[i] > 80.0f) {
+                  any_big = true;
+                  diff[i] = 80.0f;
+                }
+              }
+            }
+            if (!raise && (any_big || (any_vis && ref_unset))) {
+              need_raise[r] = true;
+            }
+            const Few weight = ref_unset ? Few(0.0f) : select(Few(0.0f), fast::exp2(diff), vis);
+            const vec<half, Run> weighted = as_type<vec<half, Run>>(
+                select(vec<ushort, Run>(0),
+                       as_type<vec<ushort, Run>>(vec<half, Run>(weight * vscales)), vis));
+            if constexpr (Quantized) {
+#pragma unroll
+              for (ushort i = 0; i < Run; ++i) {
+                largest_scale[r] = max(largest_scale[r], vis[i] ? vscales[i] : 0.0f);
+              }
+            }
+#pragma unroll
+            for (ushort i = 0; i < Run; ++i) {
+              added[r] += weight[i];
+            }
+            *reinterpret_cast<threadgroup vec<half, Run> *>(
+                scratch.weights + (simd_group * M + row) * N + Stride * j + x) = weighted;
+          } else {
+            bool any_big = false;
+#pragma unroll
+            for (ushort i = 0; i < Run; ++i) {
+              if (diff[i] > 80.0f) {
+                any_big = true;
+                diff[i] = 80.0f;
+              }
+            }
+            if (!raise && (any_big || ref_unset)) {
+              need_raise[r] = true;
+            }
+            const Few weight = ref_unset ? Few(0.0f) : fast::exp2(diff);
+            const vec<half, Run> weighted = vec<half, Run>(weight * vscales);
+#pragma unroll
+            for (ushort i = 0; i < Run; ++i) {
+              added[r] += weight[i];
+            }
+            *reinterpret_cast<threadgroup vec<half, Run> *>(
+                scratch.weights + (simd_group * M + row) * N + Stride * j + x) = weighted;
+          }
+        }
+      }
+      if (!raise) {
+#pragma unroll
+        for (ushort r = 0; r < OwnRows; ++r) {
+          const ushort row = y + 8u * r;
+          const float eff_scale = max(largest_scale[General ? r : 0], MuseChunkLeastValueScale);
+          if (row < part_active &&
+              (need_raise[r] || added[r] * eff_scale >= MuseChunkMostWeight)) {
+            atomic_fetch_or_explicit(&scratch.raised[0], 1u << row, memory_order_relaxed);
+          }
+        }
+      }
+    }
+
+#pragma unroll
+    for (ushort r = 0; r < OwnRows; ++r) {
+      const float sum = muse_chunk_row_sum(added[r]);
+      if (x == 0u) {
+        scratch.reduced[simd_group * M + y + 8u * r] = sum;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!raise && atomic_load_explicit(&scratch.raised[0], memory_order_relaxed) != 0u) {
+      return false;
+    }
+    if (thread_index < M) {
+      float sum = scratch.sums[thread_index];
+#pragma unroll
+      for (ushort g = 0; g < Pages; ++g) {
+        sum += scratch.reduced[g * M + thread_index];
+      }
+      scratch.sums[thread_index] = sum;
+    }
+
+#pragma unroll
+    for (ushort p = 0; p < Pages; ++p) {
+      const uint cur_page = first + p;
+      if (General && cur_page >= page_end) {
+        break;
+      }
+      const uint pb0 = cur_page * 2u;
+      const uint pb1 = pb0 + 1u;
+      if (!General || (pb0 >= first_active_block && pb0 < visible_blocks)) {
+        const ulong v_base0 = (ulong(uint(table[pb0])) * kv_heads + kv_head) * D * BlockSize;
+        auto w0 = tensor(scratch.weights + p * M * N, extents<int, BlockSize, M>(),
+                         array<int, 2>{1, N});
+        auto v0 = tensor(value_pool + v_base0 + ulong(simd_group) * 32u * BlockSize,
+                         extents<int, BlockSize, 32>(), array<int, 2>{1, BlockSize});
+        pv.run(w0, v0, running);
+      }
+      if (!General || (pb1 >= first_active_block && pb1 < visible_blocks)) {
+        const ulong v_base1 = (ulong(uint(table[pb1])) * kv_heads + kv_head) * D * BlockSize;
+        auto w1 = tensor(scratch.weights + p * M * N + BlockSize, extents<int, BlockSize, M>(),
+                         array<int, 2>{1, N});
+        auto v1 = tensor(value_pool + v_base1 + ulong(simd_group) * 32u * BlockSize,
+                         extents<int, BlockSize, 32>(), array<int, 2>{1, BlockSize});
+        pv.run(w1, v1, running);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return true;
+  };
+
+  const uint plain_begin = max(whole_begin, page_begin);
+  const uint plain_end = min(whole_end, page_end);
+  bool raise = true;
+  for (uint first = page_begin; first < page_end;) {
+    const bool plain = !raise && first >= plain_begin && first + Pages <= plain_end;
+    raise = !(plain ? step(first, false, false_type()) : step(first, raise, true_type()));
+    if (!raise) {
+      first += Pages;
+    }
+  }
+
+  if (Int8Queries) {
+    threadgroup_barrier(mem_flags::mem_device);
+  }
+  if (thread_index < M) {
+    const float sum = scratch.sums[thread_index];
+    const float ref = scratch.reference[thread_index];
+    if (writes_rows) {
+      scratch.rescale[thread_index] = sum;
+    } else {
+      // Base-2 reference reduced directly with `fast::exp2` in batch reduce.
+      const float ref_out =
+          (sum > 0.0f && ref > MuseChunkNegHugeThresh) ? ref : MuseChunkNegHuge;
+      state_statistics[thread_index] = float2(ref_out, sum);
+    }
+  }
+  if (!writes_rows) {
+#pragma unroll
+    for (ushort e = 0; e < M; e += Run) {
+      const auto index = running.get_multidimensional_index(e);
+      Few value;
+#pragma unroll
+      for (ushort i = 0; i < Run; ++i) {
+        value[i] = running[e + i];
+      }
+      *reinterpret_cast<device Few *>(
+          state + index[1] * D + simd_group * 32u + index[0]) = value;
+    }
+    return;
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint query_heads = kv_heads * Group;
+  const bool has_gate = (params.has_gate != 0u);
+#pragma unroll
+  for (ushort e = 0; e < M; e += Run) {
+    const auto index = running.get_multidimensional_index(e);
+    const uint row = index[1];
+    if (row >= part_active) {
+      continue;
+    }
+    const uint fused = part_first + row;
+    const uint token_row = fused / Group;
+    const uint q_head = kv_head * Group + (fused % Group);
+    const uint col = simd_group * 32u + index[0];
+    const float denom = scratch.rescale[row];
+    vec<bfloat, Run> value;
+#pragma unroll
+    for (ushort i = 0; i < Run; ++i) {
+      value[i] = bfloat(denom > 0.0f ? running[e + i] / denom : 0.0f);
+    }
+    if (has_gate) {
+      const ulong gate_idx =
+          ulong(ln.gate_row_offset + token_row) * ulong(params.gate_row_stride) +
+          ulong(q_head) * D + ulong(col);
+#pragma unroll
+      for (ushort i = 0; i < Run; ++i) {
+        const bfloat g_sig = paged_prefill_sigmoid_bf16(gate[gate_idx + i]);
+        value[i] = bfloat(float(value[i]) * float(g_sig));
+      }
+    }
+    *reinterpret_cast<device vec<bfloat, Run> *>(
+        output + (ulong(ln.out_row_offset + token_row) * query_heads + q_head) * D + col) = value;
+  }
+}
+
+#define MUSE_VERIFY_ATTENTION_BATCH(Name, CacheElement, Int8Queries)           \
+  [[kernel, max_total_threads_per_threadgroup(128)]] void Name(                \
+      device bfloat *queries [[buffer(0)]],                                    \
+      device float *workspace [[buffer(1)]],                                   \
+      device bfloat *output [[buffer(2)]],                                     \
+      device const bfloat *gate [[buffer(3)]],                                 \
+      device CacheElement *key_pool [[buffer(4)]],                             \
+      device CacheElement *value_pool [[buffer(5)]],                           \
+      device const float *key_scales [[buffer(6)]],                            \
+      device const float *value_scales [[buffer(7)]],                          \
+      constant MuseVerifyBatchParams &params [[buffer(8)]],                    \
+      device const int *bt0 [[buffer(9)]],                                     \
+      device const int *bt1 [[buffer(10)]],                                    \
+      device const int *bt2 [[buffer(11)]],                                    \
+      device const int *bt3 [[buffer(12)]],                                    \
+      device const int *bt4 [[buffer(13)]],                                    \
+      device const int *bt5 [[buffer(14)]],                                    \
+      device const int *bt6 [[buffer(15)]],                                    \
+      device const int *bt7 [[buffer(16)]],                                    \
+      device const uint2 *tr0 [[buffer(17)]],                                  \
+      device const uint2 *tr1 [[buffer(18)]],                                  \
+      device const uint2 *tr2 [[buffer(19)]],                                  \
+      device const uint2 *tr3 [[buffer(20)]],                                  \
+      device const uint2 *tr4 [[buffer(21)]],                                  \
+      device const uint2 *tr5 [[buffer(22)]],                                  \
+      device const uint2 *tr6 [[buffer(23)]],                                  \
+      device const uint2 *tr7 [[buffer(24)]],                                  \
+      uint global_gid [[threadgroup_position_in_grid]],                        \
+      ushort lane [[thread_index_in_simdgroup]],                               \
+      ushort simd_group [[simdgroup_index_in_threadgroup]]) {                  \
+    threadgroup MuseChunkScratch scratch;                                      \
+    muse_verify_attention_batch_impl<CacheElement, Int8Queries>(               \
+        queries, workspace, output, gate, key_pool, value_pool, key_scales,    \
+        value_scales, params, bt0, bt1, bt2, bt3, bt4, bt5, bt6, bt7, tr0,     \
+        tr1, tr2, tr3, tr4, tr5, tr6, tr7, scratch, global_gid, lane,          \
+        simd_group);                                                           \
+  }
+
+MUSE_VERIFY_ATTENTION_BATCH(muse_verify_attention_batch_bf16_g16_d128, bfloat, false)
+MUSE_VERIFY_ATTENTION_BATCH(muse_verify_attention_batch_q8_g16_d128, int8_t, false)
+MUSE_VERIFY_ATTENTION_BATCH(muse_verify_attention_batch_q8q_g16_d128, int8_t, true)
+
+// Unified solo + batched multi-lane (1..=8 lanes) FP32 split-K reducer for
+// `muse_verify_attention_batch_*_g16_d128` (`M = 32`, base-2 `exp2`, fused BF16 sigmoid gate).
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+muse_verify_attention_batch_reduce_g16_d128(
+    device const float *workspace [[buffer(0)]],
+    device bfloat *output [[buffer(1)]],
+    device const bfloat *gate [[buffer(2)]],
+    constant MuseVerifyBatchParams &params [[buffer(3)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+  constexpr uint Group = 16u;
+  constexpr uint D = 128u;
+  constexpr uint M = 32u;
+  constexpr uint N = 32u;
+  constexpr uint TileRows = 2u;
+  const uint kv_head = group.x;
+  const uint global_fused = group.y;
+  if (kv_head >= params.kv_heads || global_fused >= params.total_fused_rows ||
+      thread_index >= D) {
+    return;
+  }
+
+  uint lane_idx = 0u;
+  for (; lane_idx < params.num_lanes; ++lane_idx) {
+    const uint start = params.lanes[lane_idx].fused_row_start;
+    const uint count = params.lanes[lane_idx].rows * Group;
+    if (global_fused >= start && global_fused < start + count) {
+      break;
+    }
+  }
+  if (lane_idx >= params.num_lanes) {
+    return;
+  }
+  const MuseVerifyBatchLane ln = params.lanes[lane_idx];
+  const uint fused_row = global_fused - ln.fused_row_start;
+  const uint total_fused = ln.rows * Group;
+  const uint parts = (total_fused + M - 1u) / M;
+  const uint part = fused_row / M;
+  const uint local_row = fused_row % M;
+  const uint part_first = part * M;
+  const uint part_active = min(M, total_fused - part_first);
+  const uint part_first_row = part * TileRows;
+  const uint part_last_row = part_first_row + (part_active / Group) - 1u;
+  const bool in_tree = (ln.has_tree != 0u);
+  const uint anchor = ln.committed_tokens;
+  const uint window_pos = in_tree ? anchor : (anchor + part_first_row);
+  const uint visible_tokens =
+      in_tree ? (anchor + ln.rows) : (anchor + part_last_row + 1u);
+  const uint part_min_k =
+      (params.sliding_window > 0u && window_pos + 1u > params.sliding_window)
+          ? (window_pos + 1u - params.sliding_window)
+          : 0u;
+  const uint page_begin = part_min_k / N;
+  const uint page_end = paged_prefill_pages(visible_tokens);
+  const uint active_pages = page_end > page_begin ? (page_end - page_begin) : 0u;
+
+  const uint token_row = fused_row / Group;
+  const uint query_heads = params.kv_heads * Group;
+  const uint q_head = kv_head * Group + (fused_row % Group);
+  device bfloat *row_output =
+      output + (ulong(ln.out_row_offset + token_row) * query_heads + q_head) * D;
+  if (active_pages == 0u) {
+    row_output[thread_index] = bfloat(0.0f);
+    return;
+  }
+  const uint per_split = paged_prefill_pages_per_split(active_pages, ln.split_count);
+  const uint written = (active_pages + per_split - 1u) / per_split;
+  const ulong head_slot =
+      (ulong(kv_head) * ulong(parts) + ulong(part)) * ulong(ln.split_count);
+
+  device const float *partials = workspace + ln.partials_float_offset;
+  device const float *statistics = workspace + ln.stats_float_offset;
+
+  threadgroup float weights[PAGED_PREFILL_MAX_SPLITS];
+  threadgroup float group_values[D / 32u];
+  const uint lane = thread_index % 32u;
+  const uint sg = thread_index / 32u;
+  const ulong stat = ((head_slot + thread_index) * M + local_row) * 2u;
+  const float sum_val = thread_index < written ? statistics[stat + 1u] : 0.0f;
+  const float maximum =
+      (thread_index < written && sum_val > 0.0f) ? statistics[stat] : MuseChunkNegHuge;
+  const float group_maximum = simd_max(maximum);
+  if (lane == 0u) {
+    group_values[sg] = group_maximum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float row_maximum = simd_max(lane < (D / 32u) ? group_values[lane] : MuseChunkNegHuge);
+  if (thread_index < written) {
+    weights[thread_index] =
+        (sum_val > 0.0f && row_maximum > MuseChunkNegHugeThresh)
+            ? fast::exp2(maximum - row_maximum)
+            : 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float numerator = 0.0f;
+  float denominator = 0.0f;
+  for (uint s = 0u; s < written; ++s) {
+    const float w = weights[s];
+    if (w > 0.0f) {
+      const ulong slot = (head_slot + s) * M + local_row;
+      numerator += w * partials[slot * D + thread_index];
+      denominator += w * statistics[slot * 2u + 1u];
+    }
+  }
+  bfloat out_val = bfloat(denominator > 0.0f ? numerator / denominator : 0.0f);
+  if (params.has_gate != 0u) {
+    const ulong gate_idx =
+        ulong(ln.gate_row_offset + token_row) * ulong(params.gate_row_stride) +
+        ulong(q_head) * D + ulong(thread_index);
     const bfloat g_sig = paged_prefill_sigmoid_bf16(gate[gate_idx]);
     out_val = bfloat(float(out_val) * float(g_sig));
   }

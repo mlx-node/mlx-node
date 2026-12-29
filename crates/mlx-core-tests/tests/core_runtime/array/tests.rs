@@ -495,6 +495,44 @@ mod shape_ops {
         let values = b.to_float32().unwrap();
         assert_arrays_close(&values, &[1.0, 2.0, 3.0, 1.0, 2.0, 3.0], 1e-5);
     }
+
+    #[test]
+    fn test_slice_assign_axis_inplace_returns_err_on_invalid_update() {
+        let mut base = MxArray::from_float32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]).unwrap();
+
+        // Out-of-bounds axis MUST return Err and leave `base` unchanged.
+        let ok_patch = MxArray::from_float32(&[9.0, 10.0], &[2, 1]).unwrap();
+        let oob_err = base.slice_assign_axis_inplace(5, 0, 1, &ok_patch);
+        assert!(
+            oob_err.is_err(),
+            "slice_assign_axis_inplace with OOB axis must return Err, not Ok(())"
+        );
+        assert_eq!(
+            base.to_float32().unwrap().as_ref(),
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        );
+
+        // Non-broadcastable update shape MUST return Err and leave `base` unchanged.
+        let bad_shape = MxArray::from_float32(&[7.0; 10], &[2, 5]).unwrap();
+        let shape_err = base.slice_assign_axis_inplace(1, 0, 2, &bad_shape);
+        assert!(
+            shape_err.is_err(),
+            "slice_assign_axis_inplace with non-broadcastable shape must return Err, not Ok(())"
+        );
+        assert_eq!(
+            base.to_float32().unwrap().as_ref(),
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        );
+
+        // Valid update returns Ok(()) and writes the target slice.
+        let good_patch = MxArray::from_float32(&[10.0, 20.0, 30.0, 40.0], &[2, 2]).unwrap();
+        base.slice_assign_axis_inplace(1, 0, 2, &good_patch)
+            .unwrap();
+        assert_eq!(
+            base.to_float32().unwrap().as_ref(),
+            &[10.0, 20.0, 3.0, 30.0, 40.0, 6.0]
+        );
+    }
 }
 
 // ========================================

@@ -536,10 +536,13 @@ impl DFlash2Mlp {
         let rows = hidden.shape_at(1)?;
         match self.gate_up.as_ref().filter(|_| rows <= max_rows) {
             Some((gate_up, split)) => {
-                if let LinearProj::Quantized(ql) = gate_up
-                    && let Some(activated) = ql.try_cuda_nvfp4_swiglu_stacked(hidden, *split)?
-                {
-                    return Ok(activated);
+                if let LinearProj::Quantized(ql) = gate_up {
+                    if let Some(activated) = ql.try_cuda_nvfp4_swiglu_stacked(hidden, *split)? {
+                        return Ok(activated);
+                    }
+                    if let Some(activated) = ql.try_metal_kquant_swiglu_stacked(hidden, *split)? {
+                        return Ok(activated);
+                    }
                 }
                 let combined = gate_up.forward(hidden)?;
                 let last = combined.ndim()? - 1;

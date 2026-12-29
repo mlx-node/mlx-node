@@ -2829,15 +2829,32 @@ export async function handleCreateResponse(
           // Lease only after every request-shape validation has passed. Once a
           // session is removed from the warm slot, the try/finally below owns
           // it until a clean turn adopts it again.
+          //
+          // On block-paged models (`pagedActive === true`), stateless turns
+          // (no `previous_response_id` and no `prompt_cache_key`) allocate a
+          // fresh session via `createFreshSession()` matching `/v1/messages`,
+          // avoiding peer warm-slot eviction and disposal-flush stalls.
+          // Stateful turns (`previous_response_id` or `prompt_cache_key`) use
+          // `getOrCreate` against the multi-warm registry and only await
+          // `flushPendingDisposals()` when an eviction actually occurred.
           const pagedActive = leaseModel.hasBlockPagedCache?.() === true;
-          const lookup = sessionReg.getOrCreate(
-            previousResponseId ?? null,
-            requestedInstructions,
-            effectivePromptCacheKey,
-            config.cacheSalt ?? null,
-          );
+          const isStatelessPaged = pagedActive && previousResponseId == null && effectivePromptCacheKey == null;
+          const lookup = isStatelessPaged
+            ? sessionReg.createFreshSession()
+            : sessionReg.getOrCreate(
+                previousResponseId ?? null,
+                requestedInstructions,
+                effectivePromptCacheKey,
+                config.cacheSalt ?? null,
+              );
           const session = lookup.session;
-          await sessionReg.flushPendingDisposals();
+          let shouldFlushDisposals = !pagedActive || lookup.evicted === true;
+          if (shouldFlushDisposals) {
+            await sessionReg.flushPendingDisposals();
+            shouldFlushDisposals = !pagedActive;
+          } else if (sessionReg.hasFailedDisposals) {
+            await sessionReg.retryFailedDisposals();
+          }
           let sessionRetained = false;
           let sessionCleanupStarted = false;
           const disposeUnretainedSession = async (): Promise<void> => {
@@ -3433,8 +3450,8 @@ export async function handleCreateResponse(
             // malformed double-response.
             const safeToSuppress = visibility.responseBodyWritten || visibility.terminalEmitted;
 
-            if (previousResponseId) {
-              sessionReg.drop(previousResponseId);
+            if (previousResponseId && sessionReg.drop(previousResponseId)) {
+              shouldFlushDisposals = true;
             }
             // Only adopt if the turn committed AND either the handler
             // succeeded or a terminal artefact is already on the wire.
@@ -3477,6 +3494,7 @@ export async function handleCreateResponse(
             // stream path completed cleanly and the adopted session
             // is genuinely reachable via the responseId.
             if (
+              !isStatelessPaged &&
               committed &&
               (handlerError == null || safeToSuppress) &&
               streamFailureMode === null &&
@@ -3496,13 +3514,17 @@ export async function handleCreateResponse(
               // tier-2 hit and lease rA's chain session — a cross-chain
               // corruption the precedence rule was explicitly designed
               // to prevent. Keep adopt's key aligned with lookup's key.
-              sessionReg.adopt(
-                responseId,
-                session,
-                requestedInstructions,
-                effectivePromptCacheKey,
-                config.cacheSalt ?? null,
-              );
+              if (
+                sessionReg.adopt(
+                  responseId,
+                  session,
+                  requestedInstructions,
+                  effectivePromptCacheKey,
+                  config.cacheSalt ?? null,
+                )
+              ) {
+                shouldFlushDisposals = true;
+              }
               sessionRetained = true;
             }
 
@@ -3587,7 +3609,11 @@ export async function handleCreateResponse(
           } finally {
             endTurn?.();
             await disposeUnretainedSession();
-            await sessionReg.flushPendingDisposals();
+            if (!pagedActive || shouldFlushDisposals) {
+              await sessionReg.flushPendingDisposals();
+            } else if (sessionReg.hasFailedDisposals) {
+              await sessionReg.retryFailedDisposals();
+            }
           }
         });
       };

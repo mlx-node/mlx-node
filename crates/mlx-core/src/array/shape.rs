@@ -124,30 +124,6 @@ impl MxArray {
         MxArray::from_handle(handle, "array_slice_axis")
     }
 
-    /// In-place slice assignment along a single axis
-    /// Modifies the array in-place (no new allocation!)
-    /// Optimized to avoid shape allocation during operation
-    /// This matches Python's behavior: self.keys[..., prev:offset, :] = keys
-    pub(crate) fn slice_assign_axis_inplace(
-        &mut self,
-        axis: usize,
-        start: i64,
-        end: i64,
-        update: &MxArray,
-    ) -> Result<()> {
-        unsafe {
-            sys::mlx_array_slice_assign_axis_inplace(
-                self.handle.0,
-                update.handle.0,
-                axis,
-                start,
-                end,
-            );
-        }
-
-        Ok(())
-    }
-
     #[napi]
     pub fn sort(&self, axis: Option<i32>) -> Result<MxArray> {
         let (axis_value, has_axis) = match axis {
@@ -305,6 +281,63 @@ impl MxArray {
 }
 
 impl MxArray {
+    /// In-place slice assignment along a single axis
+    /// Modifies the array in-place (no new allocation!)
+    /// Optimized to avoid shape allocation during operation
+    /// This matches Python's behavior: self.keys[..., prev:offset, :] = keys
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn slice_assign_axis_inplace(
+        &mut self,
+        axis: usize,
+        start: i64,
+        end: i64,
+        update: &MxArray,
+    ) -> Result<()> {
+        self.slice_assign_axis_inplace_inner(axis, start, end, update)
+    }
+
+    /// In-place slice assignment along a single axis
+    /// Modifies the array in-place (no new allocation!)
+    /// Optimized to avoid shape allocation during operation
+    /// This matches Python's behavior: self.keys[..., prev:offset, :] = keys
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn slice_assign_axis_inplace(
+        &mut self,
+        axis: usize,
+        start: i64,
+        end: i64,
+        update: &MxArray,
+    ) -> Result<()> {
+        self.slice_assign_axis_inplace_inner(axis, start, end, update)
+    }
+
+    fn slice_assign_axis_inplace_inner(
+        &mut self,
+        axis: usize,
+        start: i64,
+        end: i64,
+        update: &MxArray,
+    ) -> Result<()> {
+        let ok = unsafe {
+            sys::mlx_array_slice_assign_axis_inplace(
+                self.handle.0,
+                update.handle.0,
+                axis,
+                start,
+                end,
+            )
+        };
+        if !ok {
+            let detail = super::data::take_native_error()
+                .unwrap_or_else(|| "slice update rejected by MLX".to_owned());
+            return Err(Error::from_reason(format!(
+                "slice_assign_axis_inplace failed (axis={axis}, start={start}, end={end}): {detail}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Unequal split: `indices` are the N-1 cut points on `axis`, producing
     /// `indices.len() + 1` sections through a single Split primitive — one GPU
     /// dispatch instead of N separate `slice_axis` copies.

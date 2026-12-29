@@ -372,8 +372,21 @@ export function isGgufDraftName(name: string): boolean {
   return base.toLowerCase().startsWith(DRAFT_PREFIX);
 }
 
-/** Precision tiers for Muse-Glimmer DFlash drafts, best first (matching native `muse_glimmer_dflash_dtype_tier`). */
-const DFLASH_PRECISION_TIERS: readonly (readonly string[])[] = [
+/**
+ * Precision tiers for Muse-Glimmer DFlash drafts, best first (matching native
+ * `muse_glimmer_dflash_dtype_tier_for`):
+ * - Metal (`preferMetal = true`): `Q8_0`/`Q8` > `BF16` > `F16`/`F32` > `NVFP4` > `Q4_*` > other.
+ * - CUDA/other (`preferMetal = false`): `NVFP4` > `Q8_0`/`Q8` > `BF16` > `F16`/`F32` > `Q4_*` > other.
+ */
+const DFLASH_PRECISION_TIERS_METAL: readonly (readonly string[])[] = [
+  ['q8_0', 'q8'],
+  ['bf16'],
+  ['f16', 'f32'],
+  ['nvfp4'],
+  ['q4_k_m', 'q4_k', 'q4_0'],
+];
+
+const DFLASH_PRECISION_TIERS_CUDA: readonly (readonly string[])[] = [
   ['nvfp4'],
   ['q8_0', 'q8'],
   ['bf16'],
@@ -381,12 +394,17 @@ const DFLASH_PRECISION_TIERS: readonly (readonly string[])[] = [
   ['q4_k_m', 'q4_k', 'q4_0'],
 ];
 
-function dflashPrecisionRank(name: string): number {
+function defaultPreferMetalDraft(): boolean {
+  const proc = (globalThis as { readonly process?: { readonly platform?: string } }).process;
+  return proc?.platform === 'darwin';
+}
+
+function dflashPrecisionRank(name: string, tiers: readonly (readonly string[])[]): number {
   const base = withoutGgufExtension(name);
-  if (base === undefined) return DFLASH_PRECISION_TIERS.length;
+  if (base === undefined) return tiers.length;
   const lower = base.toLowerCase();
-  const rank = DFLASH_PRECISION_TIERS.findIndex((tokens) => tokens.some((token) => hasNameToken(lower, token)));
-  return rank < 0 ? DFLASH_PRECISION_TIERS.length : rank;
+  const rank = tiers.findIndex((tokens) => tokens.some((token) => hasNameToken(lower, token)));
+  return rank < 0 ? tiers.length : rank;
 }
 
 export interface GgufDraftChoice {
@@ -394,6 +412,11 @@ export interface GgufDraftChoice {
   readonly name: string | undefined;
   /** The paths that share the best precision when there is no single one; else empty. */
   readonly tied: readonly string[];
+}
+
+export interface PickGgufDraftOptions {
+  /** Prefer Metal precision order (`Q8_0 > BF16 > F16/F32 > NVFP4`) over CUDA order (`NVFP4 > Q8_0 > ...`). Defaults to `process.platform === 'darwin'`. */
+  readonly preferMetal?: boolean;
 }
 
 /**
@@ -405,8 +428,11 @@ export function pickGgufDraft(
   architecture: string,
   weightName: string,
   folderNames: readonly string[],
+  options?: PickGgufDraftOptions,
 ): GgufDraftChoice | undefined {
   if (architecture !== 'muse-glimmer') return undefined;
+  const preferMetal = options?.preferMetal ?? defaultPreferMetalDraft();
+  const tiers = preferMetal ? DFLASH_PRECISION_TIERS_METAL : DFLASH_PRECISION_TIERS_CUDA;
   const seen = new Set<string>();
   const rootCandidates: string[] = [];
   const allCandidates: { readonly entry: string; readonly fileName: string }[] = [];
@@ -428,10 +454,10 @@ export function pickGgufDraft(
   const exact = `${DRAFT_PREFIX}${weightName}`;
   if (rootCandidates.includes(exact)) return { name: exact, tied: [] };
   if (rootCandidates.includes(DRAFT_KQUANT_NAME)) return { name: DRAFT_KQUANT_NAME, tied: [] };
-  let best = DFLASH_PRECISION_TIERS.length + 1;
+  let best = tiers.length + 1;
   let atBest: string[] = [];
   for (const { entry, fileName } of allCandidates) {
-    const rank = dflashPrecisionRank(fileName);
+    const rank = dflashPrecisionRank(fileName, tiers);
     if (rank > best) continue;
     if (rank < best) {
       best = rank;

@@ -847,7 +847,7 @@ fn interleaved_tight_quota_writes_cannot_evict_held_shared_prefix_or_state_blob(
         .recv_timeout(Duration::from_secs(5))
         .expect("interleaved kX settled")
     {
-        Landed::Block { key, ok } => {
+        Landed::Block { key, ok, .. } => {
             assert_eq!(key, key_x);
             assert!(ok, "interleaved kX must fit by evicting unheld sA/kB");
         }
@@ -1175,7 +1175,7 @@ fn interleaved_quota_evicting_write_racing_already_landed_durability_check() {
         .recv_timeout(Duration::from_secs(5))
         .expect("kC settled")
     {
-        Landed::Block { key, ok } => {
+        Landed::Block { key, ok, .. } => {
             assert_eq!(key, key_c);
             assert!(ok);
         }
@@ -3616,4 +3616,1023 @@ fn write_behind_step_does_not_starve_older_persistent_head_under_continuous_arri
         Some((initial_newer, false)),
         "subsequent due points must continue draining in FIFO publication order"
     );
+}
+
+struct CapOneCodec;
+
+impl StateDiskCodec for CapOneCodec {
+    type State = DummyState;
+    type EncodeCtx<'a> = ();
+    const MAX_CHAIN_CAPTURES_PER_TICK: Option<usize> = Some(1);
+
+    fn encode_into(
+        &self,
+        _ctx: (),
+        _spans: &[u64],
+        _entry: &Entry<DummyState>,
+        _state: &DummyState,
+        into: &mut [u8],
+    ) -> Option<u32> {
+        into.fill(0x5A);
+        Some(0)
+    }
+
+    fn adopt_copy(&self, spans: &[u64], _label: &ColdStateLabel) -> Option<(u64, u32)> {
+        Some((spans.iter().sum(), 0))
+    }
+}
+
+fn seed_cached_blocks_allowing_shared(
+    pool: &LayerKVPool,
+    allocator: &Mutex<BlockAllocator>,
+    tokens: &[u32],
+    block_size: u32,
+    expected_new: usize,
+) -> Vec<Arc<mlx_paged_attn::PhysicalBlock>> {
+    let count = tokens.len() / block_size as usize;
+    let mut blocks = Vec::with_capacity(count);
+    {
+        let mut alloc = allocator.lock().expect("lock allocator");
+        for _ in 0..count {
+            blocks.push(alloc.allocate().expect("allocate test KV block"));
+        }
+    }
+    let (key_bytes, value_bytes) = pool.block_blob_bytes().expect("block_blob_bytes");
+    let k_data = vec![0x11u8; key_bytes as usize];
+    let v_data = vec![0x22u8; value_bytes as usize];
+    let layers: Vec<(&[u8], &[u8])> = (0..pool.num_layers())
+        .map(|_| (k_data.as_slice(), v_data.as_slice()))
+        .collect();
+    for block in &blocks {
+        pool.write_block_all_layers(block.block_id, &layers)
+            .expect("seed KV block");
+    }
+    let cached = allocator
+        .lock()
+        .expect("lock allocator")
+        .cache_full_blocks(tokens, &blocks, block_size, &[], 0)
+        .expect("cache full blocks");
+    assert_eq!(
+        cached, expected_new,
+        "expected exact count of newly cached blocks"
+    );
+    blocks
+}
+
+/// Deterministic end-to-end regression for the Case D segmented-SSD zombie-block
+/// race: when `ChainCursor` queues multiple `MakeRoom::Evict` blocks (`b2_B`,
+/// `b3_B`) separated into distinct writer batches and `b2_B` fails quota while
+/// `seg-1` is held, dropping `ChainCursor` on `poll_offload` MUST NOT let the
+/// queued tail `b3_B` evict durable sibling `E_short` or `seg-1`. Instead `b3_B`
+/// is cancelled with 0 evictions, `E_short` stays durable, fallback junction `J`
+/// persists alongside `E_short`, and reopen adopts both.
+#[test]
+fn failed_chain_block_cancels_queued_tail_without_evicting_durable_sibling_in_segmented_mode() {
+    let seg_align = 16u64 * 1024;
+    let _storage_mode = StorageModeGuard::set(ColdStorageMode::Segmented {
+        segment_bytes: 1 << 20,
+    });
+    let block_size = 16u32;
+    let (pool, _cfg) = test_kv_pool(16, block_size);
+    let blk_bytes = probe_kv_block_disk_bytes(&pool, block_size);
+    let slot_bytes = (blk_bytes + 128).next_multiple_of(seg_align);
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "state-disk-zombie-chain-cancel-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let cache_dir = temp_root.join("cache");
+    std::fs::create_dir_all(&cache_dir).expect("create cache dir");
+
+    let fp = ColdCacheFingerprint::from_components([b"state-disk-zombie-chain-cancel".as_slice()]);
+    let id_fn = move || {
+        Some(PersistentIdentity {
+            namespace: fp.to_hex()[..32].to_string(),
+            state: fp,
+            kv: fp,
+        })
+    };
+
+    let spans = vec![256u64];
+    let mut store = HybridStateStore::<DummyState>::new(block_size);
+
+    // Shared 2-block junction `J` (32 tokens), durable sibling `E_short` (48 tokens:
+    // 2 shared + 1 unique), and failing reclaimed tip `B` (64 tokens: 2 shared + 2 unique).
+    let shared: Vec<u32> = (1000u32..1032u32).collect();
+    let mut toks_short = shared.clone();
+    toks_short.extend(2000u32..2016u32);
+    let mut toks_b = shared.clone();
+    toks_b.extend(3000u32..3032u32);
+
+    let j_id = store
+        .insert(
+            Lineage::text(&shared, 0),
+            DummyState(256),
+            StateClass::Ordinary,
+        )
+        .expect("insert J")
+        .id;
+    let e_short_id = store
+        .insert(
+            Lineage::text(&toks_short, 0),
+            DummyState(256),
+            StateClass::Ordinary,
+        )
+        .expect("insert E_short")
+        .id;
+    let b_id = store
+        .insert(
+            Lineage::text(&toks_b, 0),
+            DummyState(256),
+            StateClass::Ordinary,
+        )
+        .expect("insert B")
+        .id;
+
+    let state_b_bytes = state_object_bytes(
+        &ColdStateLayout {
+            boundary_tokens: 64,
+            spans: spans.clone(),
+            geometry: "dummy:v1".to_string(),
+        },
+        &label_of(store.get(b_id).unwrap()),
+    );
+    // Exact tight quota: fits `seg-1` (16 KiB header + 3 aligned KV slots of `E_short`)
+    // plus 2 state blobs (`E_short` + `B` or `E_short` + `J`), while refusing `B`'s first
+    // unique KV slot (`b2_B`) when `seg-1` + `B` are held.
+    let quota = seg_align + slot_bytes * 3 + state_b_bytes * 2 + 512;
+    assert!(slot_bytes > state_b_bytes + 512);
+
+    let opts = DiskTierOptions {
+        cache_disk: CacheDisk::Bytes(quota),
+        persistent: true,
+        cache_dir: Some(cache_dir.clone()),
+        temp_root: Some(temp_root.clone()),
+    };
+    let tier = open_disk_tier(&opts, id_fn, blk_bytes).expect("open persistent tier");
+    let mut engine = StateDiskEngine::new(
+        Arc::clone(&tier),
+        spans.clone(),
+        "dummy:v1".to_string(),
+        blk_bytes,
+        CapOneCodec,
+    )
+    .expect("engine");
+
+    let alloc = Arc::new(Mutex::new(BlockAllocator::new(16, 16, block_size)));
+    let _pins_short = seed_cached_blocks(&pool, &alloc, &toks_short, block_size);
+    let _pins_b = seed_cached_blocks_allowing_shared(&pool, &alloc, &toks_b, block_size, 2);
+    let kv = KvPoolHandle {
+        pool: Arc::clone(&pool),
+        allocator: Arc::clone(&alloc),
+    };
+
+    // 1. Make `E_short` durable on SSD (`seg-1` holds shared[0..2) + short[2], plus E_short blob).
+    let wait_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let _ = engine.poll_offload(&mut store);
+        let step = engine.persist(&mut store, Some(&kv), e_short_id, true, ());
+        if step.status == PersistStatus::Durable {
+            break;
+        }
+        assert_ne!(step.status, PersistStatus::Refused);
+        assert!(engine.await_landing(wait_dl));
+    }
+    let e_short_state_key = store.get(e_short_id).unwrap().disk().unwrap().key;
+    let e_short_kv_keys = chain_keys(
+        ColdGroup::Kv,
+        tier.kv_fingerprint,
+        store.get(e_short_id).unwrap(),
+    );
+    let b_kv_keys = chain_keys(ColdGroup::Kv, tier.kv_fingerprint, store.get(b_id).unwrap());
+    assert_eq!(tier.manager.stats().evictions, 0);
+
+    // 2. Stage reclaimed disk-only `B` (`keep_ram = false`) and let its state blob land.
+    assert_eq!(
+        engine.stage(&mut store, b_id, MakeRoom::Evict, false, ()),
+        Staged::Started
+    );
+    while engine.writing() {
+        assert!(engine.await_landing(wait_dl));
+        let _ = engine.poll_offload(&mut store);
+    }
+    assert!(
+        store.get(b_id).is_some_and(
+            |e| e.ram().is_none() && e.disk().is_some_and(|c| c.landed && c.chain_owed)
+        )
+    );
+
+    // Make `E_short` strictly oldest in LRU so any unguarded zombie eviction would hit it first.
+    assert!(tier.manager.set_modified(&e_short_state_key, 1_000));
+
+    // 3. Deterministically stage the exact Case D race:
+    //    Pause writer -> enqueue `b2_B` (cap 1) -> insert Barrier -> enqueue `b3_B` (cap 1)
+    //    -> unpause writer -> wait for `b2_B` to fail & hit Barrier -> `poll_offload` drops
+    //    `ChainCursor` while `b3_B` is queued/finishing -> drain remaining queue.
+    let pause = tier.manager.pause_writer_for_test().expect("pause writer");
+    let step1 = engine.chain_step(&mut store, &kv, Instant::now());
+    assert_eq!(step1.step.enqueued, 1, "must enqueue b2_B only");
+    let barrier = tier
+        .manager
+        .begin_drain(Duration::from_secs(5))
+        .expect("enqueue barrier between b2_B and b3_B");
+    let step2 = engine.chain_step(&mut store, &kv, Instant::now());
+    assert_eq!(step2.step.enqueued, 1, "must enqueue b3_B behind barrier");
+    assert_eq!(
+        engine.chain.as_ref().map(|c| c.in_flight.len()),
+        Some(2),
+        "both b2_B and b3_B must be in_flight on the same ChainCursor"
+    );
+    drop(pause);
+
+    assert_eq!(
+        barrier.wait_timeout(Duration::from_secs(5)),
+        Some(false),
+        "b2_B must fail quota before barrier"
+    );
+    let polled = engine.poll_offload(&mut store);
+    assert_eq!(polled.chain_failed_id, Some(b_id));
+    assert!(
+        engine.chain.is_none(),
+        "ChainCursor must be dropped after b2_B fails"
+    );
+    assert!(
+        store.get(b_id).is_none(),
+        "failed disk-only B must be removed from store"
+    );
+
+    // Drain cancelled `b3_B` and poll its stale completion.
+    assert!(
+        tier.manager.drain(Duration::from_secs(5)),
+        "cancelled b3_B must not fail subsequent drain"
+    );
+    let _ = engine.poll_offload(&mut store);
+
+    // 4. Verify zero evictions and complete survival of `E_short` and `seg-1`.
+    assert_eq!(
+        tier.manager.stats().evictions,
+        0,
+        "zombie b3_B must be cancelled with zero evictions"
+    );
+    assert!(
+        tier.manager
+            .contains_in(&e_short_state_key, ColdGroup::DFlash2State)
+    );
+    for k in &e_short_kv_keys {
+        assert!(tier.manager.contains_in(k, ColdGroup::Kv));
+    }
+    assert!(!tier.manager.contains_in(&b_kv_keys[2], ColdGroup::Kv));
+    assert!(!tier.manager.contains_in(&b_kv_keys[3], ColdGroup::Kv));
+    assert!(
+        store
+            .get(e_short_id)
+            .and_then(Entry::disk)
+            .is_some_and(|c| c.landed && !c.chain_owed),
+        "durable sibling E_short must stay intact in store and on disk"
+    );
+
+    // 5. Persist fallback junction `J` (reusing shared KV blocks in `seg-1`) and verify reopen
+    //    adopts BOTH `E_short` and `J`.
+    loop {
+        let _ = engine.poll_offload(&mut store);
+        let step = engine.persist(&mut store, Some(&kv), j_id, true, ());
+        if step.status == PersistStatus::Durable {
+            break;
+        }
+        assert_ne!(step.status, PersistStatus::Refused);
+        assert!(engine.await_landing(wait_dl));
+    }
+    assert!(tier.close(Instant::now() + Duration::from_secs(5)));
+    drop(engine);
+    drop(tier);
+
+    let reopened_tier = open_disk_tier(&opts, id_fn, blk_bytes).expect("reopen persistent tier");
+    let mut reopened_engine = StateDiskEngine::new(
+        Arc::clone(&reopened_tier),
+        spans,
+        "dummy:v1".to_string(),
+        blk_bytes,
+        CapOneCodec,
+    )
+    .expect("reopened engine");
+    let mut reopened_store = HybridStateStore::<DummyState>::new(block_size);
+    let adopted = reopened_engine.adopt_all(&mut reopened_store, false);
+    assert_eq!(
+        adopted, 2,
+        "reopen must adopt both surviving sibling E_short and fallback junction J"
+    );
+
+    let _ = reopened_tier.close(Instant::now() + Duration::from_secs(5));
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+/// When a copy-ahead `ChainCursor` `P` is preempted by a reclaim `ChainCursor` `R`
+/// that shares a missing prefix block `k0`, `P`'s `ChainCursor::drop` cancels `P`'s
+/// queued `k0` and records `k0` as stale so `poll_offload` discards `P`'s cancelled
+/// `Landed::Block { key: k0, ok: false }` without aborting `R`.
+#[test]
+fn preempted_chain_cursor_stale_cancel_does_not_abort_new_cursor_on_shared_block() {
+    let block_size = 16u32;
+    let (pool, _cfg) = test_kv_pool(16, block_size);
+    let blk_bytes = probe_kv_block_disk_bytes(&pool, block_size);
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "state-disk-preempt-shared-k0-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let cache_dir = temp_root.join("cache");
+    std::fs::create_dir_all(&cache_dir).expect("create cache dir");
+
+    let fp = ColdCacheFingerprint::from_components([b"state-disk-preempt-shared-k0".as_slice()]);
+    let id_fn = move || {
+        Some(PersistentIdentity {
+            namespace: fp.to_hex()[..32].to_string(),
+            state: fp,
+            kv: fp,
+        })
+    };
+    let opts = DiskTierOptions {
+        cache_disk: CacheDisk::Bytes(64u64 << 20),
+        persistent: true,
+        cache_dir: Some(cache_dir),
+        temp_root: Some(temp_root.clone()),
+    };
+    let tier = open_disk_tier(&opts, id_fn, blk_bytes).expect("open persistent tier");
+    let mut engine = StateDiskEngine::new(
+        Arc::clone(&tier),
+        vec![256],
+        "dummy:v1".to_string(),
+        blk_bytes,
+        CapOneCodec,
+    )
+    .expect("engine");
+
+    let mut store = HybridStateStore::<DummyState>::new(block_size);
+    let shared_k0: Vec<u32> = (4000u32..4016u32).collect();
+    let mut toks_p = shared_k0.clone();
+    toks_p.extend(4100u32..4116u32);
+    let mut toks_r = shared_k0;
+    toks_r.extend(4200u32..4216u32);
+
+    let p_id = store
+        .insert(
+            Lineage::text(&toks_p, 0),
+            DummyState(256),
+            StateClass::Ordinary,
+        )
+        .expect("insert P")
+        .id;
+    let r_id = store
+        .insert(
+            Lineage::text(&toks_r, 0),
+            DummyState(256),
+            StateClass::Ordinary,
+        )
+        .expect("insert R")
+        .id;
+
+    let alloc = Arc::new(Mutex::new(BlockAllocator::new(16, 16, block_size)));
+    let _pins_p = seed_cached_blocks(&pool, &alloc, &toks_p, block_size);
+    let _pins_r = seed_cached_blocks_allowing_shared(&pool, &alloc, &toks_r, block_size, 1);
+    let kv = KvPoolHandle {
+        pool: Arc::clone(&pool),
+        allocator: Arc::clone(&alloc),
+    };
+
+    let wait_dl = Instant::now() + Duration::from_secs(5);
+    // Stage P (copy-ahead: keep_ram = true) and let its state blob land.
+    assert_eq!(
+        engine.stage(&mut store, p_id, MakeRoom::Evict, true, ()),
+        Staged::Started
+    );
+    while engine.writing() {
+        assert!(engine.await_landing(wait_dl));
+        let _ = engine.poll_offload(&mut store);
+    }
+
+    // Pause writer so `P`'s `k0` stays queued while `R` (reclaim: keep_ram = false)
+    // lands its state blob and preempts `P`'s cursor.
+    let pause = tier.manager.pause_writer_for_test().expect("pause writer");
+    let step_p = engine.chain_step(&mut store, &kv, Instant::now());
+    assert_eq!(step_p.step.enqueued, 1, "P must enqueue shared k0");
+    assert_eq!(engine.chain.as_ref().map(|c| c.id), Some(p_id));
+
+    // Stage R (reclaim: keep_ram = false) on the state lane while writer is paused.
+    assert_eq!(
+        engine.stage(&mut store, r_id, MakeRoom::Evict, false, ()),
+        Staged::Started
+    );
+    // Next `chain_step` preempts P's cursor with R's cursor and enqueues R's copy of `k0`!
+    let step_r = engine.chain_step(&mut store, &kv, Instant::now());
+    assert_eq!(
+        step_r.step.enqueued, 1,
+        "R must preempt P and enqueue shared k0"
+    );
+    assert_eq!(engine.chain.as_ref().map(|c| c.id), Some(r_id));
+    drop(pause);
+
+    // Unpause writer: state lane lands R's state blob; block lane skips P's cancelled `k0`
+    // (`ok: false`, old `chain_id`) and commits R's `k0` (`ok: true`, new `chain_id`).
+    assert!(tier.manager.drain(Duration::from_secs(5)));
+    // Exercise `await_landing` twice while BOTH P's failure and R's success for the same
+    // shared block key `k0` are in `landed_rx`: `await_landing` pops and re-queues from the
+    // front, rotating P's cancelled failure BEHIND R's success! Explicit `Landed::Block::tag`
+    // matching MUST still accept R's success and ignore P's stale failure regardless of order.
+    assert!(engine.await_landing(wait_dl));
+    assert!(engine.await_landing(wait_dl));
+    let polled = engine.poll_offload(&mut store);
+    assert_eq!(
+        polled.chain_failed_id, None,
+        "P's reordered stale cancelled k0 must not fail R's ChainCursor"
+    );
+    assert!(store.get(r_id).is_some(), "R must still be live in store");
+
+    // Finish R's remaining block (`k1_R`) and settle R as durable.
+    let step_r2 = engine.chain_step(&mut store, &kv, Instant::now() + Duration::from_secs(5));
+    assert!(!step_r2.step.failed);
+    assert!(tier.manager.drain(Duration::from_secs(5)));
+    let _ = engine.poll_offload(&mut store);
+    let settled = engine.chain_step(&mut store, &kv, Instant::now());
+    assert!(settled.step.landed_all && !settled.step.failed);
+    assert!(
+        store
+            .get(r_id)
+            .and_then(Entry::disk)
+            .is_some_and(|c| c.landed && !c.chain_owed),
+        "R must finish durable after preempting P on shared prefix block k0 even under await_landing reordering"
+    );
+
+    let _ = tier.close(Instant::now() + Duration::from_secs(5));
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+/// Finding 2 + Round 2 Finding 4 regression: when a temporary-tier copy-ahead
+/// `ChainCursor` `P` (`MakeRoom::Refuse`) has queued KV blocks on the block lane
+/// under tight quota (holding the only reclaimable space on SSD), staging a
+/// high-priority reclaim `R` (`keep_ram = false`) via `stage(...)` MUST preempt
+/// `P`'s cursor and immediately release `P`'s `ColdKeyHold` (since no admission
+/// is active yet) BEFORE enqueueing `s_R` onto the priority state lane — so `s_R`
+/// succeeds instead of failing quota behind `P`'s cancelled block jobs.
+#[test]
+fn cancelled_copy_ahead_releases_hold_immediately_for_preempting_reclaim_state_write() {
+    let seg_align = 16u64 * 1024;
+    let _storage_mode = StorageModeGuard::set(ColdStorageMode::Segmented {
+        segment_bytes: 1 << 20,
+    });
+    let block_size = 16u32;
+    let (pool, _cfg) = test_kv_pool(16, block_size);
+    let blk_bytes = probe_kv_block_disk_bytes(&pool, block_size);
+    let slot_bytes = (blk_bytes + 128).next_multiple_of(seg_align);
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "state-disk-preempt-release-hold-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&temp_root).expect("create temp root");
+
+    let id_fn = || None;
+
+    // Large state payload (48 KiB) so `s_P` + `seg-1(k0_P)` fill almost 100% of quota and
+    // `s_R` CANNOT fit unless `s_P` or `seg-1` is unheld and evictable!
+    let state_payload_bytes = 48u64 * 1024;
+    let spans = vec![state_payload_bytes];
+    let mut store = HybridStateStore::<DummyState>::new(block_size);
+    let toks_p: Vec<u32> = (5000u32..5032u32).collect(); // 2 blocks: k0_P, k1_P
+    let toks_r: Vec<u32> = (6000u32..6032u32).collect(); // 2 disjoint blocks: k0_R, k1_R
+
+    let p_id = store
+        .insert(
+            Lineage::text(&toks_p, 0),
+            DummyState(state_payload_bytes),
+            StateClass::Ordinary,
+        )
+        .expect("insert P")
+        .id;
+    let r_id = store
+        .insert(
+            Lineage::text(&toks_r, 0),
+            DummyState(state_payload_bytes),
+            StateClass::Ordinary,
+        )
+        .expect("insert R")
+        .id;
+
+    let state_bytes = state_object_bytes(
+        &ColdStateLayout {
+            boundary_tokens: 32,
+            spans: spans.clone(),
+            geometry: "dummy:v1".to_string(),
+        },
+        &label_of(store.get(p_id).unwrap()),
+    );
+    // Tight quota: fits `seg-1(header + k0_P)` + `s_P` (~97 KiB), and fits `s_R` + 2 blocks
+    // alone (`point_fits`), but CANNOT fit `seg-1(k0_P) + s_P + s_R` simultaneously!
+    let quota = seg_align + slot_bytes + state_bytes + 4096;
+    assert!(
+        seg_align + slot_bytes + state_bytes * 2 > quota,
+        "s_R must require evicting P's previously held state or segment"
+    );
+
+    let opts = DiskTierOptions {
+        cache_disk: CacheDisk::Bytes(quota),
+        persistent: false,
+        cache_dir: None,
+        temp_root: Some(temp_root.clone()),
+    };
+    let tier = open_disk_tier(&opts, id_fn, blk_bytes).expect("open temporary tier");
+    let mut engine = StateDiskEngine::new(
+        Arc::clone(&tier),
+        spans,
+        "dummy:v1".to_string(),
+        blk_bytes,
+        CapOneCodec,
+    )
+    .expect("engine");
+
+    let alloc = Arc::new(Mutex::new(BlockAllocator::new(16, 16, block_size)));
+    let _pins_p = seed_cached_blocks(&pool, &alloc, &toks_p, block_size);
+    let _pins_r = seed_cached_blocks(&pool, &alloc, &toks_r, block_size);
+    let kv = KvPoolHandle {
+        pool: Arc::clone(&pool),
+        allocator: Arc::clone(&alloc),
+    };
+
+    let wait_dl = Instant::now() + Duration::from_secs(5);
+    // 1. Land temporary-tier copy-ahead `P`'s state blob `s_P` (`MakeRoom::Refuse`) and first
+    //    KV block `k0_P` (leaving `k1_P` owed on a `MakeRoom::Refuse` cursor).
+    assert_eq!(
+        engine.stage(&mut store, p_id, MakeRoom::Refuse, true, ()),
+        Staged::Started
+    );
+    while engine.writing() {
+        assert!(engine.await_landing(wait_dl));
+        let _ = engine.poll_offload(&mut store);
+    }
+    let step_p0 = engine.chain_step(&mut store, &kv, Instant::now());
+    assert_eq!(step_p0.step.enqueued, 1, "must enqueue k0_P");
+    assert_eq!(
+        engine.chain.as_ref().map(|c| (c.id, c.room)),
+        Some((p_id, MakeRoom::Refuse)),
+        "temporary-tier copy-ahead cursor must use MakeRoom::Refuse"
+    );
+    assert!(tier.manager.drain(Duration::from_secs(5)));
+    let _ = engine.poll_offload(&mut store);
+    let p_state_key = store.get(p_id).unwrap().disk().unwrap().key;
+    let p_kv_keys = chain_keys(ColdGroup::Kv, tier.kv_fingerprint, store.get(p_id).unwrap());
+    assert!(
+        tier.manager
+            .contains_in(&p_state_key, ColdGroup::DFlash2State)
+    );
+    assert!(tier.manager.contains_in(&p_kv_keys[0], ColdGroup::Kv));
+    assert!(!tier.manager.contains_in(&p_kv_keys[1], ColdGroup::Kv));
+
+    // 2. Pause writer and enqueue copy-ahead `P`'s `k1_P` on the block lane while `P`'s
+    //    `ChainCursor` holds `{k0_P, k1_P, s_P}`.
+    let pause = tier.manager.pause_writer_for_test().expect("pause writer");
+    let step_p1 = engine.chain_step(&mut store, &kv, Instant::now());
+    assert_eq!(
+        step_p1.step.enqueued, 1,
+        "must enqueue k1_P on paused writer"
+    );
+    assert!(tier.manager.is_held_for_test(&p_state_key));
+    assert!(tier.manager.is_held_for_test(&p_kv_keys[0]));
+
+    // 3. Directly stage high-priority reclaim `R` (`keep_ram = false`) while `k1_P` is STILL
+    //    queued in the paused block lane (no manual `engine.chain = None`!). `stage_inner`
+    //    MUST automatically preempt `P`'s `MakeRoom::Refuse` cursor and release `P`'s
+    //    `ColdKeyHold` immediately before enqueueing `s_R` onto the priority state lane!
+    assert_eq!(
+        engine.stage(&mut store, r_id, MakeRoom::Evict, false, ()),
+        Staged::Started
+    );
+    let r_state_key = store.get(r_id).unwrap().disk().unwrap().key;
+    assert!(
+        engine.chain.is_none(),
+        "staging reclaim R must preempt active MakeRoom::Refuse copy-ahead cursor"
+    );
+    assert!(
+        !tier.manager.is_held_for_test(&p_state_key)
+            && !tier.manager.is_held_for_test(&p_kv_keys[0]),
+        "preempted copy-ahead cursor must release its ColdKeyHold immediately while writer is paused"
+    );
+    assert!(
+        tier.manager.is_held_for_test(&r_state_key),
+        "reclaim R must hold its own state key before enqueueing"
+    );
+    drop(pause);
+
+    while engine.writing() {
+        assert!(engine.await_landing(wait_dl));
+        let _ = engine.poll_offload(&mut store);
+    }
+    assert!(
+        tier.manager.drain(Duration::from_secs(5)),
+        "cancelled k1_P must not fail drain barrier"
+    );
+    let _ = engine.poll_offload(&mut store);
+
+    assert!(
+        store
+            .get(r_id)
+            .is_some_and(|e| e.ram().is_none() && e.disk().is_some_and(|c| c.landed)),
+        "preempting reclaim R must land its state blob without failing quota behind cancelled k1_P"
+    );
+    assert!(
+        tier.manager
+            .contains_in(&r_state_key, ColdGroup::DFlash2State)
+    );
+    assert!(
+        !tier.manager.contains_in(&p_kv_keys[1], ColdGroup::Kv),
+        "cancelled copy-ahead k1_P must never be written"
+    );
+    assert_eq!(
+        tier.manager.stats().write_errors,
+        0,
+        "reclaim R must land cleanly and cancelled k1_P must not count as a write error"
+    );
+
+    let _ = tier.close(Instant::now() + Duration::from_secs(5));
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+/// Regression for CI shard 4/6 (`inkling2` shared capture-budget tick):
+/// When `engine.tick` enqueues a missing KV block for healthy copy-ahead entry
+/// `A` (`landed && chain_owed`, `ram().is_some()`), and in the same tick
+/// `WriteBehind::step` calls `persist` on another copy-ahead entry `B`,
+/// replacing `engine.chain` with `B`'s cursor is a benign handoff and MUST
+/// NOT cancel `A`'s already-enqueued KV block on drop.
+#[test]
+fn benign_persist_cursor_handoff_preserves_previous_cursors_queued_kv_block() {
+    let block_size = 16u32;
+    let (pool, _cfg) = test_kv_pool(16, block_size);
+    let blk_bytes = probe_kv_block_disk_bytes(&pool, block_size);
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "state-disk-benign-handoff-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let cache_dir = temp_root.join("cache");
+    std::fs::create_dir_all(&cache_dir).expect("create cache dir");
+
+    let fp = ColdCacheFingerprint::from_components([b"state-disk-benign-handoff".as_slice()]);
+    let id_fn = move || {
+        Some(PersistentIdentity {
+            namespace: fp.to_hex()[..32].to_string(),
+            state: fp,
+            kv: fp,
+        })
+    };
+    let opts = DiskTierOptions {
+        cache_disk: CacheDisk::Bytes(64u64 << 20),
+        persistent: true,
+        cache_dir: Some(cache_dir),
+        temp_root: Some(temp_root.clone()),
+    };
+    let tier = open_disk_tier(&opts, id_fn, blk_bytes).expect("open persistent tier");
+    let mut engine = StateDiskEngine::new(
+        Arc::clone(&tier),
+        vec![256],
+        "dummy:v1".to_string(),
+        blk_bytes,
+        CapOneCodec,
+    )
+    .expect("engine");
+
+    let mut store = HybridStateStore::<DummyState>::new(block_size);
+    let toks_a: Vec<u32> = (7000u32..7016u32).collect(); // 1 KV block
+    let toks_b: Vec<u32> = (8000u32..8032u32).collect(); // 2 KV blocks
+
+    let a_id = store
+        .insert(
+            Lineage::text(&toks_a, 0),
+            DummyState(256),
+            StateClass::Ordinary,
+        )
+        .expect("insert A")
+        .id;
+    let b_id = store
+        .insert(
+            Lineage::text(&toks_b, 0),
+            DummyState(256),
+            StateClass::Ordinary,
+        )
+        .expect("insert B")
+        .id;
+
+    let alloc = Arc::new(Mutex::new(BlockAllocator::new(16, 16, block_size)));
+    let _pins_a = seed_cached_blocks(&pool, &alloc, &toks_a, block_size);
+    let _pins_b = seed_cached_blocks(&pool, &alloc, &toks_b, block_size);
+    let kv = KvPoolHandle {
+        pool: Arc::clone(&pool),
+        allocator: Arc::clone(&alloc),
+    };
+
+    // 1. Land A's state blob (`keep_ram = true`, so A is healthy with `landed && chain_owed`).
+    let wait_dl = Instant::now() + Duration::from_secs(5);
+    assert_eq!(
+        engine.stage(&mut store, a_id, MakeRoom::Evict, true, ()),
+        Staged::Started
+    );
+    while engine.writing() {
+        assert!(engine.await_landing(wait_dl));
+        let _ = engine.poll_offload(&mut store);
+    }
+    let a_kv = chain_keys(ColdGroup::Kv, tier.kv_fingerprint, store.get(a_id).unwrap());
+    let b_kv = chain_keys(ColdGroup::Kv, tier.kv_fingerprint, store.get(b_id).unwrap());
+    assert!(!tier.manager.contains_in(&a_kv[0], ColdGroup::Kv));
+
+    // 2. Pause writer so A's block stays queued while `persist` switches `engine.chain` to B.
+    let pause = tier.manager.pause_writer_for_test().expect("pause writer");
+    let step_a = engine.chain_step(&mut store, &kv, Instant::now());
+    assert_eq!(step_a.step.enqueued, 1, "A must enqueue its KV block");
+    assert_eq!(engine.chain.as_ref().map(|c| c.id), Some(a_id));
+
+    let step_b = engine.persist(&mut store, Some(&kv), b_id, true, ());
+    assert_eq!(step_b.status, PersistStatus::Started);
+    assert_eq!(step_b.chain_enqueued, 1, "B must enqueue 1 KV block");
+    assert_eq!(engine.chain.as_ref().map(|c| c.id), Some(b_id));
+    drop(pause);
+
+    // 3. Unpause & drain: BOTH A's already-enqueued KV block AND B's block must land cleanly.
+    assert!(tier.manager.drain(Duration::from_secs(5)));
+    let _ = engine.poll_offload(&mut store);
+    assert!(
+        tier.manager.contains_in(&a_kv[0], ColdGroup::Kv),
+        "benign cursor handoff in persist must not cancel A's queued KV block"
+    );
+    assert!(
+        tier.manager.contains_in(&b_kv[0], ColdGroup::Kv),
+        "B's first KV block must also land cleanly"
+    );
+
+    let _ = tier.close(Instant::now() + Duration::from_secs(5));
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+/// Companion regression for Codex Finding 3:
+/// 1. After a benign cursor handoff moves `A`'s queued KV block into
+///    `handed_off_chains`, calling `discard_state(A)` before the writer
+///    resumes MUST cancel `A`'s queued block (0 evictions, 0 disk writes).
+/// 2. If a handed-off block fails quota on the writer thread (`MakeRoom::Refuse`
+///    on a temporary tier), `poll_offload` MUST attribute the failure to `A`,
+///    report `chain_failed_id == Some(A)`, and drop `A`'s disk copy cleanly.
+#[test]
+fn handed_off_chain_cancels_on_discard_and_attributes_failure_in_poll_offload() {
+    let block_size = 16u32;
+    let (pool, _cfg) = test_kv_pool(16, block_size);
+    let blk_bytes = probe_kv_block_disk_bytes(&pool, block_size);
+
+    // Part 1: hand off A's queued MakeRoom::Evict block to B, then discard A before unpausing.
+    {
+        let temp_root = std::env::temp_dir().join(format!(
+            "state-disk-handoff-discard-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cache_dir = temp_root.join("cache");
+        std::fs::create_dir_all(&cache_dir).expect("create cache dir");
+
+        let fp = ColdCacheFingerprint::from_components([b"state-disk-handoff-discard".as_slice()]);
+        let id_fn = move || {
+            Some(PersistentIdentity {
+                namespace: fp.to_hex()[..32].to_string(),
+                state: fp,
+                kv: fp,
+            })
+        };
+        let opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(64u64 << 20),
+            persistent: true,
+            cache_dir: Some(cache_dir),
+            temp_root: Some(temp_root.clone()),
+        };
+        let tier = open_disk_tier(&opts, id_fn, blk_bytes).expect("open persistent tier");
+        let mut engine = StateDiskEngine::new(
+            Arc::clone(&tier),
+            vec![256],
+            "dummy:v1".to_string(),
+            blk_bytes,
+            CapOneCodec,
+        )
+        .expect("engine");
+
+        let mut store = HybridStateStore::<DummyState>::new(block_size);
+        let toks_a: Vec<u32> = (7100u32..7116u32).collect();
+        let toks_b: Vec<u32> = (8100u32..8132u32).collect();
+        let a_id = store
+            .insert(
+                Lineage::text(&toks_a, 0),
+                DummyState(256),
+                StateClass::Ordinary,
+            )
+            .expect("insert A")
+            .id;
+        let b_id = store
+            .insert(
+                Lineage::text(&toks_b, 0),
+                DummyState(256),
+                StateClass::Ordinary,
+            )
+            .expect("insert B")
+            .id;
+
+        let alloc = Arc::new(Mutex::new(BlockAllocator::new(16, 16, block_size)));
+        let _pins_a = seed_cached_blocks(&pool, &alloc, &toks_a, block_size);
+        let _pins_b = seed_cached_blocks(&pool, &alloc, &toks_b, block_size);
+        let kv = KvPoolHandle {
+            pool: Arc::clone(&pool),
+            allocator: Arc::clone(&alloc),
+        };
+
+        let wait_dl = Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            engine.stage(&mut store, a_id, MakeRoom::Evict, true, ()),
+            Staged::Started
+        );
+        while engine.writing() {
+            assert!(engine.await_landing(wait_dl));
+            let _ = engine.poll_offload(&mut store);
+        }
+        let a_kv = chain_keys(ColdGroup::Kv, tier.kv_fingerprint, store.get(a_id).unwrap());
+        let b_kv = chain_keys(ColdGroup::Kv, tier.kv_fingerprint, store.get(b_id).unwrap());
+
+        let pause = tier.manager.pause_writer_for_test().expect("pause writer");
+        let step_a = engine.chain_step(&mut store, &kv, Instant::now());
+        assert_eq!(step_a.step.enqueued, 1, "A must enqueue its KV block");
+        let step_b = engine.persist(&mut store, Some(&kv), b_id, true, ());
+        assert_eq!(step_b.status, PersistStatus::Started);
+        assert_eq!(engine.chain.as_ref().map(|c| c.id), Some(b_id));
+
+        // Discard A while its handed-off KV block is still queued on the paused writer!
+        assert!(engine.discard_state(&mut store, a_id));
+        drop(pause);
+
+        assert!(tier.manager.drain(Duration::from_secs(5)));
+        let _ = engine.poll_offload(&mut store);
+        assert!(
+            !tier.manager.contains_in(&a_kv[0], ColdGroup::Kv),
+            "discard_state(A) must cancel A's handed-off queued KV block with zero disk writes"
+        );
+        assert_eq!(
+            tier.manager.stats().evictions,
+            0,
+            "cancelled handed-off block must cause zero evictions"
+        );
+        assert!(
+            tier.manager.contains_in(&b_kv[0], ColdGroup::Kv),
+            "B's own KV block must still land cleanly"
+        );
+
+        let _ = tier.close(Instant::now() + Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    // Part 2: handed-off MakeRoom::Refuse block fails quota -> poll_offload attributes
+    // the failure to A and drops A's disk copy cleanly while keeping B healthy.
+    {
+        let seg_align = 16u64 * 1024;
+        let _storage_mode = StorageModeGuard::set(ColdStorageMode::Segmented {
+            segment_bytes: 1 << 20,
+        });
+        let slot_bytes = (blk_bytes + 128).next_multiple_of(seg_align);
+
+        let temp_root =
+            std::env::temp_dir().join(format!("state-disk-handoff-fail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_root).expect("create temp root");
+
+        let spans = vec![256u64];
+        let mut store = HybridStateStore::<DummyState>::new(block_size);
+        let toks_a: Vec<u32> = (7200u32..7232u32).collect(); // 2 blocks
+        let toks_b: Vec<u32> = (8200u32..8216u32).collect(); // 1 block
+        let a_id = store
+            .insert(
+                Lineage::text(&toks_a, 0),
+                DummyState(256),
+                StateClass::Ordinary,
+            )
+            .expect("insert A")
+            .id;
+        let b_id = store
+            .insert(
+                Lineage::text(&toks_b, 0),
+                DummyState(256),
+                StateClass::Ordinary,
+            )
+            .expect("insert B")
+            .id;
+
+        let state_bytes_a = state_object_bytes(
+            &ColdStateLayout {
+                boundary_tokens: 32,
+                spans: spans.clone(),
+                geometry: "dummy:v1".to_string(),
+            },
+            &label_of(store.get(a_id).unwrap()),
+        );
+        let state_bytes_b = state_object_bytes(
+            &ColdStateLayout {
+                boundary_tokens: 16,
+                spans: spans.clone(),
+                geometry: "dummy:v1".to_string(),
+            },
+            &label_of(store.get(b_id).unwrap()),
+        );
+        // `slot_bytes = (blk_bytes + 128).next_multiple_of(seg_align)` is strictly
+        // larger than `blk_bytes`. Setting `quota` to fit `s_A + seg-1(k0_A) + s_B + blk_bytes + 64`
+        // lets `persist(b_id)` pass `point_fits(MakeRoom::Refuse)` before `s_B` lands,
+        // then once priority state write `s_B` lands, only `blk_bytes + 64 < slot_bytes`
+        // remains so handed-off `k1_A` fails quota on the writer thread!
+        assert!(slot_bytes >= blk_bytes + 128);
+        let quota = state_bytes_a + seg_align + slot_bytes + state_bytes_b + blk_bytes + 64;
+
+        let opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(quota),
+            persistent: false,
+            cache_dir: None,
+            temp_root: Some(temp_root.clone()),
+        };
+        let tier = open_disk_tier(&opts, || None, blk_bytes).expect("open temporary tier");
+        let mut engine = StateDiskEngine::new(
+            Arc::clone(&tier),
+            spans,
+            "dummy:v1".to_string(),
+            blk_bytes,
+            CapOneCodec,
+        )
+        .expect("engine");
+
+        let alloc = Arc::new(Mutex::new(BlockAllocator::new(16, 16, block_size)));
+        let _pins_a = seed_cached_blocks(&pool, &alloc, &toks_a, block_size);
+        let _pins_b = seed_cached_blocks(&pool, &alloc, &toks_b, block_size);
+        let kv = KvPoolHandle {
+            pool: Arc::clone(&pool),
+            allocator: Arc::clone(&alloc),
+        };
+
+        let wait_dl = Instant::now() + Duration::from_secs(5);
+        // 1. Land `s_A` and `k0_A` cleanly (`seg-1` holds header + `k0_A`).
+        assert_eq!(
+            engine.stage(&mut store, a_id, MakeRoom::Refuse, true, ()),
+            Staged::Started
+        );
+        while engine.writing() {
+            assert!(engine.await_landing(wait_dl));
+            let _ = engine.poll_offload(&mut store);
+        }
+        assert_eq!(
+            engine
+                .chain_step(&mut store, &kv, Instant::now())
+                .step
+                .enqueued,
+            1
+        );
+        assert!(tier.manager.drain(Duration::from_secs(5)));
+        let _ = engine.poll_offload(&mut store);
+        assert!(
+            store
+                .get(a_id)
+                .and_then(Entry::disk)
+                .is_some_and(|c| c.landed && c.chain_owed),
+            "A must still owe k1_A"
+        );
+
+        // 2. Pause writer -> enqueue `k1_A` -> `persist(b_id)` stages `s_B` and hands
+        //    off `k1_A` into `handed_off_chains` while switching `engine.chain` to `b_id`.
+        let pause = tier.manager.pause_writer_for_test().expect("pause writer");
+        let step_a1 = engine.chain_step(&mut store, &kv, Instant::now());
+        assert_eq!(step_a1.step.enqueued, 1, "A must enqueue k1_A");
+        assert_eq!(engine.chain.as_ref().map(|c| c.id), Some(a_id));
+
+        let step_b = engine.persist(&mut store, Some(&kv), b_id, true, ());
+        assert_eq!(step_b.status, PersistStatus::Started);
+        assert_eq!(engine.chain.as_ref().map(|c| c.id), Some(b_id));
+        drop(pause);
+
+        // 3. Unpause: priority state lane lands `s_B`, then block lane runs handed-off
+        //    `k1_A` which fails quota (`MakeRoom::Refuse`). `poll_offload` MUST attribute
+        //    the failure back to `a_id` and drop `a_id`'s disk copy cleanly!
+        let _ = tier.manager.drain(Duration::from_secs(5));
+        let polled = engine.poll_offload(&mut store);
+        assert_eq!(
+            polled.chain_failed_id,
+            Some(a_id),
+            "poll_offload must attribute handed-off k1_A quota failure to A: {polled:?}"
+        );
+        assert!(
+            polled.chain_failed_ids.contains(&a_id),
+            "chain_failed_ids must contain A: {polled:?}"
+        );
+        assert!(
+            polled.offload_failures >= 1 && polled.resync,
+            "handed-off block failure must increment offload_failures and request resync: {polled:?}"
+        );
+        assert!(
+            store
+                .get(a_id)
+                .is_some_and(|e| e.ram().is_some() && e.disk().is_none()),
+            "A's disk copy must be dropped on handed-off failure while preserving its RAM copy"
+        );
+
+        let _ = tier.close(Instant::now() + Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
 }

@@ -261,17 +261,25 @@ enum HostBudgetTarget {
     Local(Arc<crate::cache_limit::CacheLimitCoordinator>),
 }
 
+/// Maximum number of SWA-blocked parked restores allowed to retain a decoded
+/// [`MuseStateAnchor`] concurrently (~78–85 MiB on Muse-Glimmer-30B), matching
+/// the single `state_staging_bytes` slot reserved in [`super::memory::MuseGlimmerPoolPlan`].
+pub const MAX_RETAINED_SWA_WAIT_BLOBS: usize = 1;
+
 struct HostBudgetAccountInner {
     target: Option<HostBudgetTarget>,
     guard: Option<crate::cache_limit::HostPoolCacheLimitGuard>,
     store_non_dw_bytes: u64,
     packed_dw_bytes: u64,
+    retained_restore_swa_bytes: u64,
+    retained_restore_total_bytes: u64,
+    swa_wait_retained_slots: usize,
     reported_bytes: u64,
 }
 
 /// Shared host-budget accounting owner charging [`MuseStateStore`]'s host-RAM
-/// buffers (lineage + SWA anchors + live [`TrackedPackedBytes`] draft windows)
-/// into [`crate::cache_limit::CacheLimitCoordinator`].
+/// buffers (lineage + SWA anchors + live [`TrackedPackedBytes`] draft windows +
+/// retained parked-restore anchors) into [`crate::cache_limit::CacheLimitCoordinator`].
 pub struct HostBudgetAccount {
     inner: Mutex<HostBudgetAccountInner>,
 }
@@ -284,6 +292,9 @@ impl HostBudgetAccount {
                 guard: None,
                 store_non_dw_bytes: 0,
                 packed_dw_bytes: 0,
+                retained_restore_swa_bytes: 0,
+                retained_restore_total_bytes: 0,
+                swa_wait_retained_slots: 0,
                 reported_bytes: 0,
             }),
         })
@@ -297,7 +308,8 @@ impl HostBudgetAccount {
         };
         let total = inner
             .store_non_dw_bytes
-            .saturating_add(inner.packed_dw_bytes);
+            .saturating_add(inner.packed_dw_bytes)
+            .saturating_add(inner.retained_restore_swa_bytes);
         if total == 0 {
             inner.guard = None;
             inner.reported_bytes = 0;
@@ -362,6 +374,38 @@ impl HostBudgetAccount {
         Self::sync_locked(&mut inner);
     }
 
+    fn add_retained_restore_bytes(&self, swa_bytes: u64, total_bytes: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.retained_restore_swa_bytes =
+            inner.retained_restore_swa_bytes.saturating_add(swa_bytes);
+        inner.retained_restore_total_bytes = inner
+            .retained_restore_total_bytes
+            .saturating_add(total_bytes);
+        Self::sync_locked(&mut inner);
+    }
+
+    fn sub_retained_restore_bytes(&self, swa_bytes: u64, total_bytes: u64, release_swa_slot: bool) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.retained_restore_swa_bytes =
+            inner.retained_restore_swa_bytes.saturating_sub(swa_bytes);
+        inner.retained_restore_total_bytes = inner
+            .retained_restore_total_bytes
+            .saturating_sub(total_bytes);
+        if release_swa_slot {
+            inner.swa_wait_retained_slots = inner.swa_wait_retained_slots.saturating_sub(1);
+        }
+        Self::sync_locked(&mut inner);
+    }
+
+    fn try_acquire_swa_wait_slot(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.swa_wait_retained_slots >= MAX_RETAINED_SWA_WAIT_BLOBS {
+            return false;
+        }
+        inner.swa_wait_retained_slots += 1;
+        true
+    }
+
     pub fn packed_dw_bytes(&self) -> u64 {
         self.inner
             .lock()
@@ -369,11 +413,86 @@ impl HostBudgetAccount {
             .packed_dw_bytes
     }
 
+    pub fn retained_restore_swa_bytes(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retained_restore_swa_bytes
+    }
+
+    pub fn retained_restore_total_bytes(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retained_restore_total_bytes
+    }
+
+    pub fn swa_wait_retained_slots(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .swa_wait_retained_slots
+    }
+
     pub fn total_bytes(&self) -> u64 {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .store_non_dw_bytes
             .saturating_add(inner.packed_dw_bytes)
+            .saturating_add(inner.retained_restore_swa_bytes)
+    }
+}
+
+/// RAII host-budget charge (and optional bounded SWA-wait retention slot permit)
+/// for a decoded [`MuseStateAnchor`] held inside [`MuseBlobRestore::Ready`].
+///
+/// Dropping the lease automatically subtracts its `swa_data` charge from
+/// [`HostBudgetAccount`] / [`crate::cache_limit::CacheLimitCoordinator`] and
+/// releases any claimed SWA-wait retention slot.
+pub struct RetainedRestoreLease {
+    account: Arc<HostBudgetAccount>,
+    swa_bytes: u64,
+    total_bytes: u64,
+    swa_wait_slot: bool,
+}
+
+impl RetainedRestoreLease {
+    pub(crate) fn acquire(account: Arc<HostBudgetAccount>, anchor: &MuseStateAnchor) -> Self {
+        if let Some(dw) = anchor.draft_window.as_ref() {
+            dw.attach_to(&account);
+        }
+        let swa_bytes = anchor.swa_data.len() as u64;
+        let total_bytes = anchor.state_bytes();
+        account.add_retained_restore_bytes(swa_bytes, total_bytes);
+        Self {
+            account,
+            swa_bytes,
+            total_bytes,
+            swa_wait_slot: false,
+        }
+    }
+
+    /// Claim the single bounded SWA-wait retention slot (idempotent if already held).
+    pub(crate) fn try_claim_swa_wait_slot(&mut self) -> bool {
+        if self.swa_wait_slot {
+            return true;
+        }
+        if self.account.try_acquire_swa_wait_slot() {
+            self.swa_wait_slot = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for RetainedRestoreLease {
+    fn drop(&mut self) {
+        self.account.sub_retained_restore_bytes(
+            self.swa_bytes,
+            self.total_bytes,
+            self.swa_wait_slot,
+        );
     }
 }
 
@@ -1873,11 +1992,33 @@ pub enum ReclaimOutcome {
     Erased,
 }
 
+/// Snapshot of a qualifying Ordinary entry's lineage `(chain, extra_keys, depth)` whose SSD
+/// spill was refused or failed and was subsequently erased/removed before `flush_to_disk` could
+/// persist a shallower fitting RAM-only ancestor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FailedSpillLineage {
+    chain: Vec<u64>,
+    extra_keys: Vec<Vec<u64>>,
+    depth: usize,
+}
+
+/// Maximum number of erased/failed Ordinary lineages retained across turns until `flush_to_disk`
+/// persists a shallower fitting ancestor or confirms none remains.
+const MAX_FAILED_SPILL_LINEAGES: usize = 64;
+
+fn extra_keys_prefix_matches(prefix: &[Vec<u64>], full: &[Vec<u64>], prefix_blocks: usize) -> bool {
+    (0..prefix_blocks).all(|i| {
+        let a = prefix.get(i).map(Vec::as_slice).unwrap_or(&[]);
+        let b = full.get(i).map(Vec::as_slice).unwrap_or(&[]);
+        a == b
+    })
+}
+
 /// Complete Muse-Glimmer hybrid prefix state store (in-memory RAM store + optional StateDisk).
 pub struct MuseStateStore {
     pub store: HybridStateStore<MuseStateAnchor>,
     pub disk: Option<MuseStateDisk>,
-    host_budget: Option<Arc<HostBudgetAccount>>,
+    host_budget: Arc<HostBudgetAccount>,
     /// Hard byte cap on RAM-resident state anchors (`ram_anchor_bytes()`).
     pub ram_cap: u64,
     /// Active state-blob geometry (39 SWA layers + optional DFlash2 draft context window).
@@ -1896,6 +2037,9 @@ pub struct MuseStateStore {
     pub adopted_unverified_window: HashSet<EntryId>,
     /// Backoff deadline per entry whose recent SSD spill failed or was refused.
     spill_backoff: HashMap<EntryId, Instant>,
+    /// Bounded, deduplicated lineages of qualifying Ordinary tips whose SSD spill failed or was
+    /// refused and that were erased/removed (or left pending fallback across a flush deadline).
+    failed_spill_lineages: Vec<FailedSpillLineage>,
     /// Counters tracked even when `disk` is disabled.
     pub ram_hits: u64,
     pub checkpoints_published: u64,
@@ -1905,9 +2049,7 @@ pub struct MuseStateStore {
 
 impl Drop for MuseStateStore {
     fn drop(&mut self) {
-        if let Some(account) = self.host_budget.as_ref() {
-            account.set_store_non_dw_bytes(0);
-        }
+        self.host_budget.set_store_non_dw_bytes(0);
     }
 }
 
@@ -1919,7 +2061,7 @@ impl MuseStateStore {
         Self {
             store,
             disk: None,
-            host_budget: None,
+            host_budget: HostBudgetAccount::new(),
             ram_cap: MUSE_DEFAULT_RAM_CAP_BYTES,
             geometry: None,
             seq_checkpoints: HashMap::new(),
@@ -1928,6 +2070,7 @@ impl MuseStateStore {
             entries_missing_draft_window: HashSet::new(),
             adopted_unverified_window: HashSet::new(),
             spill_backoff: HashMap::new(),
+            failed_spill_lineages: Vec::new(),
             ram_hits: 0,
             checkpoints_published: 0,
             ordinary_published: 0,
@@ -1938,10 +2081,7 @@ impl MuseStateStore {
     /// Wire this store to charge its resident host-RAM bytes into the process-wide
     /// [`crate::cache_limit::coordinator()`].
     pub fn attach_host_budget(&mut self) {
-        let account = self
-            .host_budget
-            .get_or_insert_with(HostBudgetAccount::new)
-            .clone();
+        let account = Arc::clone(&self.host_budget);
         account.attach_global();
         self.attach_existing_draft_windows(&account);
         self.sync_host_budget();
@@ -1951,17 +2091,14 @@ impl MuseStateStore {
     /// `BoundaryDraftWindow` buffers).
     pub fn attach_host_budget_account(&mut self, account: Arc<HostBudgetAccount>) {
         self.attach_existing_draft_windows(&account);
-        self.host_budget = Some(account);
+        self.host_budget = account;
         self.sync_host_budget();
     }
 
     /// Test-only: wire this store to an isolated [`crate::cache_limit::CacheLimitCoordinator`].
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn attach_host_budget_to(&mut self, coord: Arc<crate::cache_limit::CacheLimitCoordinator>) {
-        let account = self
-            .host_budget
-            .get_or_insert_with(HostBudgetAccount::new)
-            .clone();
+        let account = Arc::clone(&self.host_budget);
         account.attach_local(coord);
         self.attach_existing_draft_windows(&account);
         self.sync_host_budget();
@@ -1976,7 +2113,29 @@ impl MuseStateStore {
     }
 
     pub fn host_budget(&self) -> Option<&Arc<HostBudgetAccount>> {
-        self.host_budget.as_ref()
+        Some(&self.host_budget)
+    }
+
+    /// Charge a decoded parked-restore [`MuseStateAnchor`] into this store's
+    /// [`HostBudgetAccount`] (deduplicating its optional draft window) and return
+    /// an RAII [`RetainedRestoreLease`] that releases the charge on drop.
+    pub(crate) fn track_ready_restore_blob(
+        &self,
+        anchor: &MuseStateAnchor,
+    ) -> RetainedRestoreLease {
+        RetainedRestoreLease::acquire(Arc::clone(&self.host_budget), anchor)
+    }
+
+    /// Total host-RAM bytes (`swa_data + draft_window`) held by parked
+    /// `MuseBlobRestore::Ready` anchors outside `self.store`.
+    pub fn retained_restore_bytes(&self) -> u64 {
+        self.host_budget.retained_restore_total_bytes()
+    }
+
+    /// Number of SWA-blocked parked restores currently holding a retained
+    /// `MuseBlobRestore::Ready` anchor slot (bounded by [`MAX_RETAINED_SWA_WAIT_BLOBS`]).
+    pub fn swa_wait_retained_slots(&self) -> usize {
+        self.host_budget.swa_wait_retained_slots()
     }
 
     pub fn set_ram_cap(&mut self, cap_bytes: u64) {
@@ -2003,6 +2162,7 @@ impl MuseStateStore {
     }
 
     pub fn take_disk(&mut self) -> Option<MuseStateDisk> {
+        self.failed_spill_lineages.clear();
         self.disk.take()
     }
 
@@ -2105,32 +2265,17 @@ impl MuseStateStore {
         total
     }
 
-    /// Exact deduplicated host-heap bytes accounted to this state store.
+    /// Exact deduplicated host-heap bytes accounted to this state store
+    /// (including any parked `MuseBlobRestore::Ready` anchors tracked by `self.host_budget`).
     pub fn host_resident_bytes(&self) -> u64 {
-        let non_dw = self.store_non_dw_host_bytes();
-        let dw_bytes = if let Some(account) = self.host_budget.as_ref() {
-            account.packed_dw_bytes()
-        } else {
-            let mut seen_ptrs: HashSet<*const u8> = HashSet::new();
-            let mut sum = 0u64;
-            for entry in self.store.entries() {
-                if let Some(dw) = entry.ram().and_then(|a| a.draft_window.as_ref())
-                    && !dw.bytes.is_empty()
-                    && seen_ptrs.insert(dw.ptr_id())
-                {
-                    sum = sum.saturating_add(dw.bytes.len() as u64);
-                }
-            }
-            sum
-        };
-        non_dw.saturating_add(dw_bytes)
+        self.store_non_dw_host_bytes()
+            .saturating_add(self.host_budget.packed_dw_bytes())
+            .saturating_add(self.host_budget.retained_restore_swa_bytes())
     }
 
     pub fn sync_host_budget(&mut self) {
-        if let Some(account) = self.host_budget.as_ref() {
-            let non_dw = self.store_non_dw_host_bytes();
-            account.set_store_non_dw_bytes(non_dw);
-        }
+        let non_dw = self.store_non_dw_host_bytes();
+        self.host_budget.set_store_non_dw_bytes(non_dw);
     }
 
     /// Number of entries currently holding a host-RAM anchor copy.
@@ -2627,10 +2772,8 @@ impl MuseStateStore {
             None => None,
         };
         let anchor = capture_muse_state_anchor(coordinator, seq_id, boundary, &geom, packed_dw)?;
-        if let Some(account) = self.host_budget.as_ref()
-            && let Some(dw) = anchor.draft_window.as_ref()
-        {
-            dw.attach_to(account);
+        if let Some(dw) = anchor.draft_window.as_ref() {
+            dw.attach_to(&self.host_budget);
         }
 
         // Detach any prior rolling checkpoint for `seq_id`; only retire when replacing it.
@@ -2743,12 +2886,62 @@ impl MuseStateStore {
                 .is_some_and(|d| d.entry_disk_restorable(entry))
     }
 
+    fn has_deeper_restorable_descendant(
+        &self,
+        coordinator: &HybridKVCacheCoordinator,
+        entry: &Entry<MuseStateAnchor>,
+    ) -> bool {
+        let depth = entry.chain().len();
+        if depth == 0 {
+            return false;
+        }
+        self.store.entries().any(|other| {
+            !other.checkpoint()
+                && other.chain().len() > depth
+                && other.chain()[..depth] == entry.chain()[..]
+                && self.is_durably_backed_for_supersede(coordinator, other.id())
+        })
+    }
+
+    /// True if `entry` is at least two generations behind a deeper restorable descendant
+    /// (`entry < mid < deep` on the same prefix chain). Identifies older intermediate turn
+    /// junctions even when a dead `<thinking>` leaf branched off `entry`, without touching
+    /// the current turn's immediate prompt junction (`entry < E_N`, 1 step) or explicit
+    /// `prompt_heads`.
+    fn has_two_gen_restorable_descendant(
+        &self,
+        coordinator: &HybridKVCacheCoordinator,
+        entry: &Entry<MuseStateAnchor>,
+    ) -> bool {
+        let depth = entry.chain().len();
+        if depth == 0 {
+            return false;
+        }
+        self.store.entries().any(|deep| {
+            let deep_len = deep.chain().len();
+            !deep.checkpoint()
+                && deep_len > depth
+                && deep.chain()[..depth] == entry.chain()[..]
+                && self.is_durably_backed_for_supersede(coordinator, deep.id())
+                && self.store.entries().any(|mid| {
+                    let mid_len = mid.chain().len();
+                    !mid.checkpoint()
+                        && mid_len > depth
+                        && mid_len < deep_len
+                        && mid.chain()[..depth] == entry.chain()[..]
+                        && deep.chain()[..mid_len] == mid.chain()[..]
+                })
+        })
+    }
+
     /// Enforce `self.ram_cap` (in host-RAM anchor bytes):
     /// 1. Retire oldest unused `Checkpoint` with RAM copy.
     /// 2. Drop RAM on LRU `Ordinary` entry already durably backed on SSD (`landed && !chain_owed`).
     /// 3. Erase superseded non-head RAM-only `Ordinary` entries covered by a deeper durable descendant.
     /// 4. If SSD is writable and idle (no read waiters), stage LRU `Ordinary` entry to SSD.
-    /// 5. Otherwise erase LRU non-in-use `Ordinary` entry (prompt heads last).
+    /// 5. Otherwise erase LRU non-in-use `Ordinary` entry (pruning superseded intermediate
+    ///    lineage ancestors BEFORE any conversation's newest lineage tip, and prompt heads last
+    ///    within each tier).
     pub fn trim_ram_to_cap(
         &mut self,
         coordinator: &HybridKVCacheCoordinator,
@@ -2819,36 +3012,31 @@ impl MuseStateStore {
                 continue;
             }
 
-            // Priority 2b: superseded RAM-only non-head Ordinary covered by a deeper durable entry.
+            // Priority 2b: superseded RAM-only non-head Ordinary covered by a deeper durable entry
+            // (either linear `superseded` continuation or an older >=2-generation intermediate
+            // ancestor past a dead `<thinking>` leaf branch).
             let superseded_victim = self
                 .store
                 .entries()
                 .filter(|entry| {
                     let id = entry.id();
-                    let depth = entry.chain().len();
                     !entry.checkpoint()
                         && entry.ram().is_some()
                         && entry.disk().is_none()
-                        && depth > 0
+                        && !entry.chain().is_empty()
                         && Some(id) != protect
                         && !self.store.in_use(entry.mark())
                         && pending_id != Some(id)
                         && !self.is_prompt_head(id)
-                        && self.store.superseded(id)
-                        && self.store.entries().any(|other| {
-                            !other.checkpoint()
-                                && other.chain().len() > depth
-                                && other.chain()[..depth] == entry.chain()[..]
-                                && self.is_durably_backed_for_supersede(coordinator, other.id())
-                        })
+                        && ((self.store.superseded(id)
+                            && self.has_deeper_restorable_descendant(coordinator, entry))
+                            || self.has_two_gen_restorable_descendant(coordinator, entry))
                 })
                 .min_by_key(|entry| (entry.last_used(), entry.id()))
                 .map(Entry::id);
             if let Some(id) = superseded_victim {
-                if let Some(disk) = self.disk.as_mut()
-                    && disk.engine.chain.as_ref().is_some_and(|c| c.id == id)
-                {
-                    disk.engine.chain = None;
+                if let Some(disk) = self.disk.as_mut() {
+                    disk.engine.cancel_chain_for(id);
                 }
                 self.remove_entry_metadata(id);
                 self.store.remove(id);
@@ -2928,11 +3116,14 @@ impl MuseStateStore {
                         && chain_id != Some(entry.id())
                 })
                 .min_by_key(|entry| {
+                    let id = entry.id();
+                    let is_lineage_tip = !self.has_deeper_restorable_descendant(coordinator, entry);
                     (
-                        self.is_prompt_head(entry.id()),
+                        is_lineage_tip,
+                        self.is_prompt_head(id),
                         entry.disk().is_some_and(|c| c.landed && c.chain_owed),
                         entry.last_used(),
-                        entry.id(),
+                        id,
                     )
                 })
                 .map(Entry::id);
@@ -3005,6 +3196,7 @@ impl MuseStateStore {
         self.entries_missing_draft_window.clear();
         self.adopted_unverified_window.clear();
         self.spill_backoff.clear();
+        self.failed_spill_lineages.clear();
         let ids: Vec<EntryId> = self.store.entries().map(Entry::id).collect();
         for id in ids {
             self.store.remove(id);
@@ -3029,7 +3221,116 @@ impl MuseStateStore {
             }
         }
         self.spill_backoff.clear();
+        self.failed_spill_lineages.clear();
         self.sync_host_budget();
+    }
+
+    fn snapshot_qualifying_lineage(&self, id: EntryId) -> Option<FailedSpillLineage> {
+        if !self.disk.as_ref().is_some_and(|d| d.tier.persistent) {
+            return None;
+        }
+        let entry = self.store.get(id)?;
+        if entry.checkpoint() || entry.chain().is_empty() {
+            return None;
+        }
+        let qualified = entry.disk().is_some()
+            || self.is_prompt_head(id)
+            || entry.depth() >= write_behind_min_tokens();
+        if !qualified {
+            return None;
+        }
+        Some(FailedSpillLineage {
+            chain: entry.chain().to_vec(),
+            extra_keys: entry.extra_keys().to_vec(),
+            depth: entry.depth(),
+        })
+    }
+
+    fn snapshot_inflight_disk_only_lineages(
+        &self,
+        include_owed_chains: bool,
+    ) -> HashMap<EntryId, FailedSpillLineage> {
+        let Some(disk) = self.disk.as_ref().filter(|d| d.tier.persistent) else {
+            return HashMap::new();
+        };
+        let handed_off_ids = disk.engine.handed_off_chain_ids();
+        if !include_owed_chains
+            && !disk.writing()
+            && disk.engine.chain.is_none()
+            && handed_off_ids.is_empty()
+        {
+            return HashMap::new();
+        }
+        let mut out = HashMap::new();
+        let mut maybe_insert = |id: EntryId| {
+            if out.contains_key(&id) {
+                return;
+            }
+            if let Some(entry) = self.store.get(id)
+                && !entry.checkpoint()
+                && !entry.chain().is_empty()
+                && entry.ram().is_none()
+                && entry.disk().is_some()
+            {
+                out.insert(
+                    id,
+                    FailedSpillLineage {
+                        chain: entry.chain().to_vec(),
+                        extra_keys: entry.extra_keys().to_vec(),
+                        depth: entry.depth(),
+                    },
+                );
+            }
+        };
+        if let Some(pending) = disk.engine.pending.as_ref() {
+            maybe_insert(pending.id);
+        }
+        if let Some(chain) = disk.engine.chain.as_ref() {
+            maybe_insert(chain.id);
+        }
+        for handed_id in handed_off_ids {
+            maybe_insert(handed_id);
+        }
+        if include_owed_chains || disk.engine.has_pending_relabels() {
+            for entry in self.store.entries() {
+                let id = entry.id();
+                if !entry.checkpoint()
+                    && !entry.chain().is_empty()
+                    && entry.ram().is_none()
+                    && entry.disk().is_some_and(|c| {
+                        !c.landed
+                            || (include_owed_chains && c.chain_owed)
+                            || disk.engine.has_pending_relabel(id)
+                    })
+                {
+                    out.entry(id).or_insert_with(|| FailedSpillLineage {
+                        chain: entry.chain().to_vec(),
+                        extra_keys: entry.extra_keys().to_vec(),
+                        depth: entry.depth(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn record_failed_spill_lineage(&mut self, lineage: FailedSpillLineage) {
+        if lineage.chain.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.failed_spill_lineages.iter().position(|existing| {
+            existing.chain == lineage.chain
+                && existing.extra_keys == lineage.extra_keys
+                && existing.depth == lineage.depth
+        }) {
+            let item = self.failed_spill_lineages.remove(pos);
+            self.failed_spill_lineages.push(item);
+            return;
+        }
+        if self.failed_spill_lineages.len() >= MAX_FAILED_SPILL_LINEAGES {
+            self.failed_spill_lineages.remove(0);
+        }
+        self.failed_spill_lineages.push(lineage);
     }
 
     // -----------------------------------------------------------------------
@@ -3138,10 +3439,14 @@ impl MuseStateStore {
                 self.sync_host_budget();
                 return ReclaimOutcome::Spilled;
             }
+            let failed_lineage = self.snapshot_qualifying_lineage(id);
             if let Some(disk) = self.disk.as_mut() {
                 disk.engine.erase(&mut self.store, id);
             } else {
                 self.store.remove(id);
+            }
+            if let Some(lineage) = failed_lineage {
+                self.record_failed_spill_lineage(lineage);
             }
             self.remove_entry_metadata(id);
             self.sync_marks(coordinator);
@@ -3149,6 +3454,7 @@ impl MuseStateStore {
             return ReclaimOutcome::Erased;
         }
 
+        let failed_lineage = self.snapshot_qualifying_lineage(id);
         let step = {
             let Some(disk) = self.disk.as_mut() else {
                 return ReclaimOutcome::Erased;
@@ -3160,6 +3466,11 @@ impl MuseStateStore {
             step
         };
         if self.store.get(id).is_none() {
+            if step.outcome == Reclaimed::Erased
+                && let Some(lineage) = failed_lineage
+            {
+                self.record_failed_spill_lineage(lineage);
+            }
             self.remove_entry_metadata(id);
         }
         if step.resync {
@@ -3207,6 +3518,7 @@ impl MuseStateStore {
 
     /// Poll completed SSD writes, off-thread blob reads, off-thread relabels, and LRU evictions.
     pub fn poll_offload(&mut self, coordinator: &HybridKVCacheCoordinator) -> bool {
+        let mut disk_only_lineages = self.snapshot_inflight_disk_only_lineages(false);
         let (blob_polled, out) = {
             let Some(disk) = self.disk.as_mut() else {
                 return false;
@@ -3222,10 +3534,17 @@ impl MuseStateStore {
             self.spill_backoff.insert(id, spill_retry_after());
             failed_ids.push(id);
         }
-        if let Some(id) = out.chain_failed_id {
+        for id in out.chain_failed_ids {
             self.spill_backoff.insert(id, spill_retry_after());
             if !failed_ids.contains(&id) {
                 failed_ids.push(id);
+            }
+        }
+        for &id in &failed_ids {
+            if self.store.get(id).is_none()
+                && let Some(lineage) = disk_only_lineages.remove(&id)
+            {
+                self.record_failed_spill_lineage(lineage);
             }
         }
         if out.landed || out.resync {
@@ -3239,21 +3558,89 @@ impl MuseStateStore {
         blob_polled || out.landed || out.resync
     }
 
+    /// Whether an already-in-flight disk entry's 13-layer Global KV chain can make
+    /// immediate, bounded, non-blocking progress via [`Self::chain_step`] with
+    /// `deadline = Instant::now()`, without staging any new state blob or running
+    /// `WriteBehind::step`:
+    /// - Active [`ChainCursor`]: either all in-flight blocks and the state blob landed
+    ///   (ready to verify & finalize), or the writer queue has free room and uncaptured
+    ///   blocks remain.
+    /// - No active cursor yet, while an already-staged disk entry still owes its KV chain
+    ///   (not backed off) and the writer queue has free room.
+    pub(crate) fn has_ready_active_chain_write(&self) -> bool {
+        let Some(disk) = self.disk.as_ref() else {
+            return false;
+        };
+        if disk.tier.is_closed() {
+            return false;
+        }
+        if let Some(cursor) = disk.engine.chain.as_ref() {
+            let Some(entry) = self.store.get(cursor.id) else {
+                return false;
+            };
+            let Some(copy) = entry.disk() else {
+                return false;
+            };
+            if !copy.chain_owed {
+                return false;
+            }
+            if cursor.in_flight.is_empty() && copy.landed {
+                return true;
+            }
+            return disk.writable()
+                && disk.tier.manager.has_block_room()
+                && cursor.keys.len() > cursor.landed.saturating_add(cursor.in_flight.len());
+        }
+        disk.writable()
+            && disk.tier.manager.has_block_room()
+            && disk
+                .engine
+                .has_ready_chain_work(&self.store, Instant::now())
+    }
+
     /// Advance persistence of 13-layer Global KV blocks owed by disk-backed states.
     pub fn chain_step(
         &mut self,
         coordinator: &HybridKVCacheCoordinator,
         deadline: Instant,
     ) -> bool {
+        self.chain_step_inner(coordinator, deadline, None)
+    }
+
+    /// Like [`Self::chain_step`], capping newly captured/enqueued KV blocks at `max_captures`
+    /// once `deadline` elapses (used by throttled active-turn ticks so in-flight chains stream
+    /// without saturating active decode latency).
+    pub(crate) fn chain_step_bounded(
+        &mut self,
+        coordinator: &HybridKVCacheCoordinator,
+        deadline: Instant,
+        max_captures: usize,
+    ) -> bool {
+        self.chain_step_inner(coordinator, deadline, Some(max_captures))
+    }
+
+    fn chain_step_inner(
+        &mut self,
+        coordinator: &HybridKVCacheCoordinator,
+        deadline: Instant,
+        max_captures: Option<usize>,
+    ) -> bool {
         if self.disk.as_ref().is_some_and(|d| d.tier.is_closed()) {
             return false;
         }
+        let mut disk_only_lineages = self.snapshot_inflight_disk_only_lineages(true);
         let kv = KvPoolHandle::from_adapter(coordinator.full_adapter());
         let out = {
             let Some(disk) = self.disk.as_mut() else {
                 return false;
             };
-            let out = disk.engine.chain_step(&mut self.store, &kv, deadline);
+            let out = match max_captures {
+                Some(cap) => {
+                    disk.engine
+                        .chain_step_with_cap(&mut self.store, &kv, deadline, Some(cap))
+                }
+                None => disk.engine.chain_step(&mut self.store, &kv, deadline),
+            };
             disk.counters.invalidations += out.invalidations;
             disk.counters.offload_failures += out.offload_failures;
             out
@@ -3262,6 +3649,11 @@ impl MuseStateStore {
         if let Some(id) = out.failed_id {
             self.spill_backoff.insert(id, spill_retry_after());
             failed_ids.push(id);
+            if self.store.get(id).is_none()
+                && let Some(lineage) = disk_only_lineages.remove(&id)
+            {
+                self.record_failed_spill_lineage(lineage);
+            }
         }
         if out.step.failed || out.step.landed_all {
             self.prune_entry_tracking();
@@ -3276,6 +3668,8 @@ impl MuseStateStore {
 
     /// Advance one StateDisk tick (landings + owed Global KV chain + RAM cap enforcement).
     pub fn tick(&mut self, coordinator: &HybridKVCacheCoordinator, tick: Tick) -> bool {
+        let mut disk_only_lineages =
+            self.snapshot_inflight_disk_only_lineages(!matches!(tick, Tick::Poll));
         let kv = KvPoolHandle::from_adapter(coordinator.full_adapter());
         let (blob_polled, out) = {
             let Some(disk) = self.disk.as_mut() else {
@@ -3294,10 +3688,17 @@ impl MuseStateStore {
             self.spill_backoff.insert(id, spill_retry_after());
             failed_ids.push(id);
         }
-        for id in out.chain_failed_ids.into_iter().flatten() {
+        for id in out.chain_failed_ids {
             self.spill_backoff.insert(id, spill_retry_after());
             if !failed_ids.contains(&id) {
                 failed_ids.push(id);
+            }
+        }
+        for &id in &failed_ids {
+            if self.store.get(id).is_none()
+                && let Some(lineage) = disk_only_lineages.remove(&id)
+            {
+                self.record_failed_spill_lineage(lineage);
             }
         }
         if out.resync || out.progressed {
@@ -3376,6 +3777,115 @@ impl MuseStateStore {
         if let Some(disk) = self.disk.as_mut() {
             let _ = disk.cancel_and_drain_blob_read(deadline);
         }
+        let min_tokens = write_behind_min_tokens();
+        let entry_is_durable_on_disk = |this: &Self, entry: &Entry<MuseStateAnchor>| -> bool {
+            entry.disk().is_some_and(|c| c.landed && !c.chain_owed)
+                && this
+                    .disk
+                    .as_ref()
+                    .is_some_and(|d| d.entry_disk_restorable(entry))
+        };
+        let now = Instant::now();
+        let mut tried: HashSet<EntryId> = HashSet::new();
+        let mut initially_durable: HashSet<EntryId> = HashSet::new();
+        let mut durable_succeeded: HashSet<EntryId> = HashSet::new();
+        // Snapshot every Ordinary entry's `(chain, extra_keys, depth)` before polling or
+        // advancing writes: if a reclaimed disk-only tip fails its KV write and is removed
+        // from `self.store`, `select_lineage_fallbacks` still has its lineage to persist the
+        // deepest fitting RAM-only ancestor on its path (even alongside a durable sibling).
+        let mut entry_lineages: HashMap<EntryId, FailedSpillLineage> = HashMap::new();
+        for entry in self.store.entries() {
+            if !entry.checkpoint() && !entry.chain().is_empty() {
+                entry_lineages.insert(
+                    entry.id(),
+                    FailedSpillLineage {
+                        chain: entry.chain().to_vec(),
+                        extra_keys: entry.extra_keys().to_vec(),
+                        depth: entry.depth(),
+                    },
+                );
+            }
+            if entry.disk().is_some() {
+                if entry_is_durable_on_disk(self, entry) {
+                    initially_durable.insert(entry.id());
+                    durable_succeeded.insert(entry.id());
+                } else {
+                    tried.insert(entry.id());
+                }
+            }
+        }
+
+        // Prompt-junction anchors stay RAM-hot (`enqueue_write_behind: false`) during active
+        // turns to avoid double-writing both junction and turn-end anchors to SSD. On clean
+        // shutdown of a persistent tier, enqueue any unsuperseded RAM-only Ordinary tip (e.g.,
+        // prefill-only turns) first; if a deeper tip is refused or fails without becoming
+        // durable on SSD (e.g., exceeds the SSD tier limit), fall back to the deepest shallower
+        // RAM-only Ordinary junction in that lineage that fits.
+        let unqueued_tips: Vec<(EntryId, u32, bool)> = if self
+            .disk
+            .as_ref()
+            .is_some_and(|d| d.writable() && d.tier.persistent)
+        {
+            self.store
+                .entries()
+                .filter_map(|entry| {
+                    let id = entry.id();
+                    if entry.checkpoint() || entry.ram().is_none() || entry.disk().is_some() {
+                        return None;
+                    }
+                    let is_head = self.is_prompt_head(id);
+                    if !is_head && self.store.superseded(id) {
+                        return None;
+                    }
+                    let depth = u32::try_from(entry.depth()).ok()?;
+                    if !is_head && (depth as usize) < min_tokens {
+                        return None;
+                    }
+                    // Skip tips currently in `spill_backoff` when a shallower ancestor in the
+                    // same lineage is already durably persisted (e.g., a second `flush_to_disk`
+                    // inside `close_cache` after an earlier flush fell back to the junction),
+                    // so retrying the backed-off tip cannot evict the durable fallback.
+                    let backed_off = self
+                        .spill_backoff
+                        .get(&id)
+                        .is_some_and(|&retry| now < retry);
+                    if backed_off {
+                        let chain_len = entry.chain().len();
+                        let has_durable_ancestor = self.store.entries().any(|anc| {
+                            let anc_len = anc.chain().len();
+                            !anc.checkpoint()
+                                && anc_len > 0
+                                && anc_len < chain_len
+                                && entry.chain()[..anc_len] == anc.chain()[..]
+                                && initially_durable.contains(&anc.id())
+                        });
+                        if has_durable_ancestor {
+                            return None;
+                        }
+                    }
+                    Some((id, depth, is_head))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !unqueued_tips.is_empty()
+            && let Some(disk) = self.disk.as_mut()
+        {
+            let writable = disk.writable();
+            let persistent = disk.tier.persistent;
+            for (id, depth, is_head) in unqueued_tips {
+                disk.write_behind.record_published(
+                    &self.store,
+                    writable,
+                    persistent,
+                    id,
+                    depth,
+                    0.0,
+                    is_head,
+                );
+            }
+        }
         let has_work = |this: &Self| {
             let Some(d) = this.disk.as_ref() else {
                 return false;
@@ -3404,10 +3914,275 @@ impl MuseStateStore {
                 .any(|e| e.disk().is_some_and(|c| c.chain_owed));
             disk_ok && no_owed
         };
+        let select_lineage_fallbacks = |this: &Self,
+                                        tried: &HashSet<EntryId>,
+                                        initially_durable: &HashSet<EntryId>,
+                                        durable_succeeded: &HashSet<EntryId>,
+                                        entry_lineages: &HashMap<EntryId, FailedSpillLineage>|
+         -> Vec<(EntryId, u32)> {
+            if !this
+                .disk
+                .as_ref()
+                .is_some_and(|d| d.writable() && d.tier.persistent)
+            {
+                return Vec::new();
+            }
+            let mut selected: Vec<(EntryId, u32)> = Vec::new();
+            let mut selected_ids: HashSet<EntryId> = HashSet::new();
+            let mut push_candidate = |id: EntryId, depth: u32| {
+                if selected_ids.insert(id) {
+                    selected.push((id, depth));
+                }
+            };
+
+            // 1. Per-failed-tip lineage fallback: for each attempted Ordinary entry that did
+            //    not become durable on SSD (including reclaimed disk-only tips removed from
+            //    `self.store` upon write failure) AND any pre-flush / prior-flush erased
+            //    qualifying lineage recorded in `this.failed_spill_lineages`, inspect
+            //    strictly its snapshotted token-chain ancestors. Persist the deepest fitting
+            //    untried RAM-only ancestor on *that refused tip's path* deeper than any
+            //    ancestor on that same path that is already durable (so a durable divergent
+            //    sibling branch never suppresses the shared prompt junction needed by the
+            //    refused tip's branch).
+            let mut failed_tip_ids: Vec<EntryId> = tried
+                .iter()
+                .copied()
+                .filter(|tip_id| {
+                    !durable_succeeded.contains(tip_id)
+                        && !this
+                            .store
+                            .get(*tip_id)
+                            .is_some_and(|e| entry_is_durable_on_disk(this, e))
+                })
+                .collect();
+            failed_tip_ids.sort_unstable();
+            let mut failed_lineages: Vec<&FailedSpillLineage> = Vec::new();
+            for tip_id in failed_tip_ids {
+                if let Some(lineage) = entry_lineages.get(&tip_id)
+                    && !lineage.chain.is_empty()
+                {
+                    failed_lineages.push(lineage);
+                }
+            }
+            for lineage in &this.failed_spill_lineages {
+                if !lineage.chain.is_empty() {
+                    failed_lineages.push(lineage);
+                }
+            }
+            for lineage in failed_lineages {
+                let tip_chain = &lineage.chain;
+                let tip_extra_keys = &lineage.extra_keys;
+                let tip_depth = lineage.depth;
+                // Skip if a durable SSD entry already covers this exact chain at or beyond
+                // `tip_depth` (e.g., an intermediate entry was reclaimed while its deeper
+                // continuation succeeded on SSD).
+                let covered_at_or_beyond = this.store.entries().any(|e| {
+                    let e_id = e.id();
+                    let e_len = e.chain().len();
+                    !e.checkpoint()
+                        && e_len >= tip_chain.len()
+                        && e.depth() >= tip_depth
+                        && e.chain()[..tip_chain.len()] == tip_chain[..]
+                        && extra_keys_prefix_matches(
+                            tip_extra_keys,
+                            e.extra_keys(),
+                            tip_chain.len(),
+                        )
+                        && (entry_is_durable_on_disk(this, e)
+                            || (durable_succeeded.contains(&e_id)
+                                && (tried.contains(&e_id) || !initially_durable.contains(&e_id))))
+                });
+                if covered_at_or_beyond {
+                    continue;
+                }
+                let matches_tip_lineage = |anc: &Entry<MuseStateAnchor>| {
+                    let anc_len = anc.chain().len();
+                    !anc.checkpoint()
+                        && anc_len > 0
+                        && anc_len < tip_chain.len()
+                        && anc.depth() < tip_depth
+                        && tip_chain[..anc_len] == anc.chain()[..]
+                        && extra_keys_prefix_matches(anc.extra_keys(), tip_extra_keys, anc_len)
+                };
+                let mut durable_depth = 0usize;
+                for anc in this.store.entries() {
+                    if !matches_tip_lineage(anc) {
+                        continue;
+                    }
+                    let anc_id = anc.id();
+                    let anc_len = anc.chain().len();
+                    // An initially-durable ancestor that was evicted during this flush without
+                    // being re-attempted does not cover the failed tip and stays eligible for
+                    // one-shot re-persistence below.
+                    let covers_tip_path = entry_is_durable_on_disk(this, anc)
+                        || (durable_succeeded.contains(&anc_id)
+                            && (tried.contains(&anc_id) || !initially_durable.contains(&anc_id)));
+                    if covers_tip_path {
+                        durable_depth = durable_depth.max(anc_len);
+                    }
+                }
+                let deepest_fallback = this
+                    .store
+                    .entries()
+                    .filter_map(|anc| {
+                        if !matches_tip_lineage(anc) {
+                            return None;
+                        }
+                        let anc_id = anc.id();
+                        let anc_len = anc.chain().len();
+                        if anc.ram().is_none()
+                            || anc.disk().is_some()
+                            || anc_len <= durable_depth
+                            || tried.contains(&anc_id)
+                        {
+                            return None;
+                        }
+                        if durable_succeeded.contains(&anc_id)
+                            && !initially_durable.contains(&anc_id)
+                        {
+                            return None;
+                        }
+                        // No `min_tokens` gate here: the refused deeper tip ALREADY qualified
+                        // for SSD persistence, and fallbacks are enqueued with `head = true`.
+                        let depth = u32::try_from(anc.depth()).ok()?;
+                        Some((anc_len, anc_id, depth))
+                    })
+                    .max_by_key(|&(anc_len, anc_id, _)| (anc_len, anc_id));
+                if let Some((_, anc_id, depth)) = deepest_fallback {
+                    push_candidate(anc_id, depth);
+                }
+            }
+
+            // 2. Also pick up any untried RAM-only Ordinary entry that became unsuperseded
+            //    during this flush (e.g., a disk-only reclaimed descendant failed and was
+            //    removed from `self.store`).
+            for entry in this.store.entries() {
+                let id = entry.id();
+                if entry.checkpoint()
+                    || entry.ram().is_none()
+                    || entry.disk().is_some()
+                    || entry.chain().is_empty()
+                    || tried.contains(&id)
+                    || durable_succeeded.contains(&id)
+                {
+                    continue;
+                }
+                let is_head = this.is_prompt_head(id);
+                if !is_head && this.store.superseded(id) {
+                    continue;
+                }
+                let Ok(depth) = u32::try_from(entry.depth()) else {
+                    continue;
+                };
+                if !is_head && (depth as usize) < min_tokens {
+                    continue;
+                }
+                push_candidate(id, depth);
+            }
+
+            selected
+        };
+        let enqueue_lineage_fallbacks = |this: &mut Self, selected: Vec<(EntryId, u32)>| -> bool {
+            if selected.is_empty() {
+                return false;
+            }
+            let Some(disk) = this.disk.as_mut() else {
+                return false;
+            };
+            let before = disk.write_behind.snapshot().waiting;
+            let writable = disk.writable();
+            let persistent = disk.tier.persistent;
+            for (id, depth) in selected {
+                // Pass `head = true` so `StateDiskEngine::persist` does not skip a
+                // fallback junction as `Unneeded` while its refused deeper tip still
+                // resides in RAM (`store.superseded(id) == true`).
+                disk.write_behind.record_published(
+                    &this.store,
+                    writable,
+                    persistent,
+                    id,
+                    depth,
+                    0.0,
+                    true,
+                );
+            }
+            disk.write_behind.snapshot().waiting > before
+        };
+        let finish_at_deadline = |this: &mut Self,
+                                  tried: &HashSet<EntryId>,
+                                  initially_durable: &HashSet<EntryId>,
+                                  durable_succeeded: &HashSet<EntryId>,
+                                  entry_lineages: &HashMap<EntryId, FailedSpillLineage>|
+         -> bool {
+            if this
+                .disk
+                .as_ref()
+                .is_some_and(|d| d.writable() && d.tier.persistent)
+            {
+                let mut failed_ids: Vec<EntryId> = tried
+                    .iter()
+                    .copied()
+                    .filter(|tip_id| {
+                        !durable_succeeded.contains(tip_id)
+                            && !this
+                                .store
+                                .get(*tip_id)
+                                .is_some_and(|e| entry_is_durable_on_disk(this, e))
+                    })
+                    .collect();
+                failed_ids.sort_unstable();
+                for tip_id in failed_ids {
+                    if let Some(lineage) = entry_lineages.get(&tip_id) {
+                        this.record_failed_spill_lineage(lineage.clone());
+                    }
+                }
+            }
+            let pending_fallbacks = select_lineage_fallbacks(
+                this,
+                tried,
+                initially_durable,
+                durable_succeeded,
+                entry_lineages,
+            );
+            check_clean(this) && pending_fallbacks.is_empty()
+        };
 
         loop {
             let polled = self.poll_offload(coordinator);
-            if !has_work(self) || Instant::now() >= deadline {
+            for entry in self.store.entries() {
+                if entry_is_durable_on_disk(self, entry) {
+                    durable_succeeded.insert(entry.id());
+                }
+            }
+            if Instant::now() >= deadline {
+                return finish_at_deadline(
+                    self,
+                    &tried,
+                    &initially_durable,
+                    &durable_succeeded,
+                    &entry_lineages,
+                );
+            }
+            if !has_work(self) {
+                let fallbacks = select_lineage_fallbacks(
+                    self,
+                    &tried,
+                    &initially_durable,
+                    &durable_succeeded,
+                    &entry_lineages,
+                );
+                let fallbacks_empty = fallbacks.is_empty();
+                if enqueue_lineage_fallbacks(self, fallbacks) {
+                    continue;
+                }
+                if fallbacks_empty
+                    && self
+                        .disk
+                        .as_ref()
+                        .is_some_and(|d| d.writable() && d.tier.persistent)
+                {
+                    self.failed_spill_lineages.clear();
+                }
                 return check_clean(self);
             }
             let (writable, writing, pending_discard) =
@@ -3430,8 +4205,28 @@ impl MuseStateStore {
             {
                 let mut behind = std::mem::take(&mut disk.write_behind);
                 let _ = behind.flush(self, |store, id, head| {
+                    if tried.contains(&id)
+                        && store.store.get(id).is_some_and(|e| e.disk().is_none())
+                    {
+                        // An earlier persist attempt in this flush already staged `id` and
+                        // its async state or KV chain write failed (dropping `disk()`):
+                        // settle as `Refused` instead of re-staging until deadline so
+                        // `select_lineage_fallbacks` can persist a shallower fitting junction.
+                        return PersistStatus::Refused;
+                    }
                     let effective_head = head || store.is_prompt_head(id);
-                    store.persist_entry(coordinator, id, effective_head)
+                    let status = store.persist_entry(coordinator, id, effective_head);
+                    match status {
+                        PersistStatus::Durable => {
+                            tried.insert(id);
+                            durable_succeeded.insert(id);
+                        }
+                        PersistStatus::Started | PersistStatus::Refused => {
+                            tried.insert(id);
+                        }
+                        PersistStatus::Busy | PersistStatus::Unneeded => {}
+                    }
+                    status
                 });
                 if let Some(disk) = self.disk.as_mut() {
                     disk.write_behind = behind;
@@ -3439,11 +4234,44 @@ impl MuseStateStore {
             }
             let chained = self.chain_step(coordinator, deadline);
             let polled2 = self.poll_offload(coordinator);
+            for entry in self.store.entries() {
+                if entry_is_durable_on_disk(self, entry) {
+                    durable_succeeded.insert(entry.id());
+                }
+            }
             let wb_after = self
                 .disk
                 .as_ref()
                 .map_or(0, |d| d.write_behind.snapshot().waiting);
-            if !has_work(self) || Instant::now() >= deadline {
+            if Instant::now() >= deadline {
+                return finish_at_deadline(
+                    self,
+                    &tried,
+                    &initially_durable,
+                    &durable_succeeded,
+                    &entry_lineages,
+                );
+            }
+            if !has_work(self) {
+                let fallbacks = select_lineage_fallbacks(
+                    self,
+                    &tried,
+                    &initially_durable,
+                    &durable_succeeded,
+                    &entry_lineages,
+                );
+                let fallbacks_empty = fallbacks.is_empty();
+                if enqueue_lineage_fallbacks(self, fallbacks) {
+                    continue;
+                }
+                if fallbacks_empty
+                    && self
+                        .disk
+                        .as_ref()
+                        .is_some_and(|d| d.writable() && d.tier.persistent)
+                {
+                    self.failed_spill_lineages.clear();
+                }
                 return check_clean(self);
             }
             if polled || polled2 || chained || wb_after < wb_before {
@@ -3453,7 +4281,13 @@ impl MuseStateStore {
                 return check_clean(self);
             };
             if !disk.engine.await_landing(deadline) {
-                return check_clean(self);
+                return finish_at_deadline(
+                    self,
+                    &tried,
+                    &initially_durable,
+                    &durable_succeeded,
+                    &entry_lineages,
+                );
             }
         }
     }
@@ -3484,6 +4318,7 @@ impl MuseStateStore {
                 disk.engine.strip_disk_copies(&mut self.store);
             }
             self.spill_backoff.clear();
+            self.failed_spill_lineages.clear();
             self.prune_entry_tracking();
             self.sync_marks(coordinator);
         }
@@ -3517,10 +4352,8 @@ impl MuseStateStore {
         let has_dw_span = self
             .resolve_geometry()
             .is_some_and(|g| g.draft_window_span_bytes > 0);
-        if let Some(account) = self.host_budget.as_ref()
-            && let Some(dw) = anchor.draft_window.as_ref()
-        {
-            dw.attach_to(account);
+        if let Some(dw) = anchor.draft_window.as_ref() {
+            dw.attach_to(&self.host_budget);
         }
         if let Some(disk) = self.disk.as_mut() {
             disk.counters.ssd_hits += 1;
@@ -3684,12 +4517,18 @@ pub enum MuseBlobRestore {
         read_id: u64,
         cancel: Arc<AtomicBool>,
     },
-    /// Off-thread worker finished reading and decoding `id`'s anchor.
+    /// Off-thread worker finished reading and decoding `id`'s anchor; host bytes
+    /// are charged via `lease` into `HostBudgetAccount` until consumed or dropped.
     Ready {
         id: EntryId,
         depth: usize,
         anchor: MuseStateAnchor,
+        lease: Option<RetainedRestoreLease>,
     },
+    /// Decoded anchor was dropped while waiting for Group 1 SWA headroom because
+    /// another SWA-blocked restore already holds the single budgeted retained-anchor
+    /// slot; re-reads off-thread only once SWA headroom returns.
+    DeferredForSwa { id: EntryId, depth: usize },
     /// Off-thread blob read failed, timed out, or entry disappeared.
     Failed,
 }
@@ -3737,6 +4576,26 @@ pub struct MuseRestore {
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub read_wait_since: Option<f64>,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) swa_wait_since: Option<Instant>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub swa_wait_since: Option<Instant>,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) swa_retry_after: Option<Instant>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub swa_retry_after: Option<Instant>,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) swa_needed_blocks: u32,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub swa_needed_blocks: u32,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) swa_deferred_rereads: u8,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub swa_deferred_rereads: u8,
 }
 
 impl Drop for MuseRestore {
@@ -3778,7 +4637,11 @@ impl MuseRestore {
             self.blob,
             MuseBlobRestore::WaitingForStaging { .. } | MuseBlobRestore::Reading { .. }
         );
-        kv_ready && blob_ready
+        let swa_timed_out = self.swa_wait_since.is_some_and(|since| {
+            since.elapsed().as_secs_f64() >= crate::engine::governor::wait::RESOURCE_WAIT_SECONDS
+        });
+        let swa_ready = swa_timed_out || self.swa_retry_after.is_none_or(|at| Instant::now() >= at);
+        kv_ready && blob_ready && swa_ready
     }
 
     pub(crate) fn cancel_blob_read(&mut self) -> Option<u64> {
@@ -3795,14 +4658,39 @@ impl MuseRestore {
         read_id
     }
 
-    pub(crate) fn take_ready_blob(&mut self) -> Option<(EntryId, usize, MuseStateAnchor)> {
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn take_ready_blob(
+        &mut self,
+    ) -> Option<(
+        EntryId,
+        usize,
+        MuseStateAnchor,
+        Option<RetainedRestoreLease>,
+    )> {
         if matches!(self.blob, MuseBlobRestore::Ready { .. }) {
-            let MuseBlobRestore::Ready { id, depth, anchor } =
+            let MuseBlobRestore::Ready {
+                id,
+                depth,
+                anchor,
+                lease,
+            } = std::mem::replace(&mut self.blob, MuseBlobRestore::NotNeeded)
+            else {
+                return None;
+            };
+            Some((id, depth, anchor, lease))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn take_deferred_for_swa(&mut self) -> Option<(EntryId, usize)> {
+        if matches!(self.blob, MuseBlobRestore::DeferredForSwa { .. }) {
+            let MuseBlobRestore::DeferredForSwa { id, depth } =
                 std::mem::replace(&mut self.blob, MuseBlobRestore::NotNeeded)
             else {
                 return None;
             };
-            Some((id, depth, anchor))
+            Some((id, depth))
         } else {
             None
         }
@@ -3850,6 +4738,10 @@ impl MuseRestore {
             parked_at: Instant::now(),
             read_wait: None,
             read_wait_since: None,
+            swa_wait_since: None,
+            swa_retry_after: None,
+            swa_needed_blocks: 0,
+            swa_deferred_rereads: 0,
         }
     }
 
@@ -3869,6 +4761,10 @@ impl MuseRestore {
             parked_at: Instant::now(),
             read_wait,
             read_wait_since,
+            swa_wait_since: None,
+            swa_retry_after: None,
+            swa_needed_blocks: 0,
+            swa_deferred_rereads: 0,
         }
     }
 
@@ -3893,6 +4789,10 @@ impl MuseRestore {
             parked_at: Instant::now(),
             read_wait,
             read_wait_since,
+            swa_wait_since: None,
+            swa_retry_after: None,
+            swa_needed_blocks: 0,
+            swa_deferred_rereads: 0,
         }
     }
 
@@ -3942,6 +4842,10 @@ impl MuseRestore {
             parked_at: Instant::now(),
             read_wait,
             read_wait_since: Some(read_wait_since),
+            swa_wait_since: None,
+            swa_retry_after: None,
+            swa_needed_blocks: 0,
+            swa_deferred_rereads: 0,
         }
     }
 }

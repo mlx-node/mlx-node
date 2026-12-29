@@ -30,6 +30,11 @@ pub const TTFT_PARTS: usize = 4;
 pub struct PassWork {
     /// The requests whose prefill rows ran.
     pub prefill: Vec<SeqId>,
+    /// Per-lane prefill durations (seconds) for rows that ran in this pass.
+    /// When multiple prefill lanes ran serially in one step, [`Self::split_holds`]
+    /// and [`Self::prefill_beside`] charge each lane only its own duration as
+    /// `OwnPrefill` and attribute sibling prefill time to `OtherPrefill`.
+    pub prefill_lane_seconds: Vec<(SeqId, f64)>,
     /// Decode rows ran, or a whole turn.
     pub decode: bool,
     /// The step's prefill-phase wall.
@@ -54,21 +59,71 @@ impl PassWork {
         (!self.prefill.is_empty()).then_some(TtftPart::OtherPrefill)
     }
 
-    /// Split `seconds` into up to two `(duration, part)` attributions for
+    fn split_prefill_phase(
+        &self,
+        prefill_part_s: f64,
+        request: Option<SeqId>,
+        claim_waits: bool,
+    ) -> [(f64, Option<TtftPart>); 2] {
+        let peer_part = if claim_waits {
+            Some(TtftPart::ClaimWait)
+        } else {
+            Some(TtftPart::OtherPrefill)
+        };
+        let Some(id) = request.filter(|id| self.prefill.contains(id)) else {
+            return [(prefill_part_s, peer_part), (0.0, None)];
+        };
+        let mut own_raw = 0.0;
+        let mut other_raw = 0.0;
+        for &(seq_id, secs) in &self.prefill_lane_seconds {
+            if !secs.is_finite() || secs <= 0.0 {
+                continue;
+            }
+            if seq_id == id {
+                own_raw += secs;
+            } else {
+                other_raw += secs;
+            }
+        }
+        let sum_raw = own_raw + other_raw;
+        if other_raw > 0.0 && sum_raw > 0.0 {
+            let own_s = prefill_part_s * (own_raw / sum_raw);
+            let other_s = (prefill_part_s - own_s).max(0.0);
+            let own_entry = if own_s > 0.0 {
+                (own_s, Some(TtftPart::OwnPrefill))
+            } else {
+                (0.0, None)
+            };
+            let other_entry = if other_s > 0.0 {
+                (other_s, peer_part)
+            } else {
+                (0.0, None)
+            };
+            return [own_entry, other_entry];
+        }
+        [(prefill_part_s, Some(TtftPart::OwnPrefill)), (0.0, None)]
+    }
+
+    /// Split `seconds` into up to three `(duration, part)` attributions for
     /// `request` (`claim_waits` when the request's ledger claim waited).
     ///
-    /// When a single pass ran both a decode phase and a prefill phase with
-    /// positive measured walls, the pass is attributed in execution order:
-    /// first the decode sub-interval, then the prefill sub-interval,
-    /// conserving `seconds` (scaling proportionally if `decode_seconds +
-    /// prefill_seconds > seconds`, and folding any overhead remainder into
-    /// the longer phase). Otherwise all `seconds` go to [`Self::holder_of`].
+    /// - When a single pass ran both a decode phase and a prefill phase with
+    ///   positive measured walls, the pass is attributed in execution order:
+    ///   slot 0 is the decode sub-interval, and slots 1..=2 are the prefill
+    ///   sub-interval, conserving `seconds` (scaling proportionally if
+    ///   `decode_seconds + prefill_seconds > seconds`, and folding any
+    ///   overhead remainder into the longer phase).
+    /// - When multiple prefill lanes ran serially with per-lane durations in
+    ///   [`Self::prefill_lane_seconds`], each participating lane's prefill
+    ///   phase splits into its own share (`OwnPrefill`) and its siblings'
+    ///   share (`OtherPrefill` or `ClaimWait`).
+    /// - Otherwise all `seconds` go to [`Self::holder_of`].
     pub fn split_holds(
         &self,
         seconds: f64,
         request: Option<SeqId>,
         claim_waits: bool,
-    ) -> [(f64, Option<TtftPart>); 2] {
+    ) -> [(f64, Option<TtftPart>); 3] {
         let total = if seconds.is_finite() {
             seconds.max(0.0)
         } else {
@@ -99,26 +154,54 @@ impl PassWork {
             } else {
                 Some(TtftPart::Decode)
             };
-            let prefill_part = if request.is_some_and(|id| self.prefill.contains(&id)) {
-                Some(TtftPart::OwnPrefill)
-            } else if claim_waits {
-                Some(TtftPart::ClaimWait)
-            } else {
-                Some(TtftPart::OtherPrefill)
-            };
-            return [(decode_part_s, decode_part), (prefill_part_s, prefill_part)];
+            let [p0, p1] = self.split_prefill_phase(prefill_part_s, request, claim_waits);
+            return [(decode_part_s, decode_part), p0, p1];
         }
-        [(total, self.holder_of(request, claim_waits)), (0.0, None)]
+        if !self.decode
+            && !self.prefill.is_empty()
+            && total > 0.0
+            && request.is_some_and(|id| self.prefill.contains(&id))
+        {
+            let [p0, p1] = self.split_prefill_phase(total, request, claim_waits);
+            return [p0, p1, (0.0, None)];
+        }
+        [
+            (total, self.holder_of(request, claim_waits)),
+            (0.0, None),
+            (0.0, None),
+        ]
     }
 
     /// The prefill units' time `lane` waited through without a row in them
     /// (Splash's batch completion adds a prefill command's wall to every
-    /// lane outside it).
+    /// lane outside it; for multi-lane serial prefill, sibling lanes'
+    /// portion of `prefill_seconds` counts beside `lane`).
     pub fn prefill_beside(&self, lane: SeqId) -> f64 {
-        if self.prefill.contains(&lane) {
-            0.0
+        let prefill_s = if self.prefill_seconds.is_finite() {
+            self.prefill_seconds.max(0.0)
         } else {
-            self.prefill_seconds
+            0.0
+        };
+        if !self.prefill.contains(&lane) {
+            return prefill_s;
+        }
+        let mut own_raw = 0.0;
+        let mut other_raw = 0.0;
+        for &(seq_id, secs) in &self.prefill_lane_seconds {
+            if !secs.is_finite() || secs <= 0.0 {
+                continue;
+            }
+            if seq_id == lane {
+                own_raw += secs;
+            } else {
+                other_raw += secs;
+            }
+        }
+        let sum_raw = own_raw + other_raw;
+        if other_raw > 0.0 && sum_raw > 0.0 {
+            prefill_s * (other_raw / sum_raw)
+        } else {
+            0.0
         }
     }
 }

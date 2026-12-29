@@ -252,10 +252,10 @@ fn case1_96gb_wired_36gb_weights() {
     // overhead = max(4, 96/20=4.8) = 4.8 GB
     // headroom = max(4, 96/10=9.6) = 9.6 GB
     // budget_cap = 96 - 36 - 4.8 - 9.6 = 45.6 GB
-    // On Metal hosts, steady_cap = (96/16).clamp(1, 4) = 4.0 GB caps budget_cap downward.
+    // On Metal hosts, steady_cap = (96/16).clamp(128 MiB, 8 GiB) = 6.0 GB caps budget_cap downward.
     let cap = compute_cache_limit(36 * GB, 0, 96 * GB);
     if mlx_core::accelerator::host_has_metal() {
-        approx_eq_gb(cap, 4.0);
+        approx_eq_gb(cap, 6.0);
     } else {
         approx_eq_gb(cap, 45.6);
     }
@@ -268,7 +268,7 @@ fn case2_48gb_wired_36gb_weights() {
     // overhead = max(4, 48/20=2.4) = 4 GB (floor)
     // headroom = max(4, 48/10=4.8) = 4.8 GB
     // budget_cap = 48 - 36 - 4 - 4.8 = 3.2 GB
-    // On Metal hosts, steady_cap = (48/16).clamp(1, 4) = 3.0 GB.
+    // On Metal hosts, steady_cap = (48/16).clamp(128 MiB, 8 GiB) = 3.0 GB.
     let cap = compute_cache_limit(36 * GB, 0, 48 * GB);
     if mlx_core::accelerator::host_has_metal() {
         approx_eq_gb(cap, 3.0);
@@ -295,10 +295,10 @@ fn case4_192gb_wired_36gb_weights() {
     // overhead = max(4, 192/20=9.6) = 9.6 GB
     // headroom = max(4, 192/10=19.2) = 19.2 GB
     // budget_cap = 192 - 36 - 9.6 - 19.2 = 127.2 GB
-    // On Metal hosts, steady_cap = (192/16).clamp(1, 4) = 4.0 GB.
+    // On Metal hosts, steady_cap = (192/16).clamp(128 MiB, 8 GiB) = 8.0 GB.
     let cap = compute_cache_limit(36 * GB, 0, 192 * GB);
     if mlx_core::accelerator::host_has_metal() {
-        approx_eq_gb(cap, 4.0);
+        approx_eq_gb(cap, 8.0);
     } else {
         approx_eq_gb(cap, 127.2);
     }
@@ -310,10 +310,10 @@ fn case5_192gb_wired_10gb_weights() {
     clear_headroom_env();
     // overhead = 9.6 GB, headroom = 19.2 GB
     // budget_cap = 192 - 10 - 9.6 - 19.2 = 153.2 GB
-    // On Metal hosts, steady_cap = 4.0 GB.
+    // On Metal hosts, steady_cap = 8.0 GB.
     let cap = compute_cache_limit(10 * GB, 0, 192 * GB);
     if mlx_core::accelerator::host_has_metal() {
-        approx_eq_gb(cap, 4.0);
+        approx_eq_gb(cap, 8.0);
     } else {
         approx_eq_gb(cap, 153.2);
     }
@@ -322,18 +322,18 @@ fn case5_192gb_wired_10gb_weights() {
 #[test]
 fn non_metal_backend_keeps_full_budget_cap_without_steady_clamp() {
     // Non-Metal (CPU-only and CUDA) hosts must keep the unclamped budget cap,
-    // while Metal hosts apply the 1..=4 GiB steady-state ceiling.
+    // while Metal hosts apply the 128 MiB..=8 GiB steady-state ceiling.
     let headroom = 96 * GB / 10; // 9.6 GB
     let metal_cap =
         compute_cache_limit_with_headroom_for_backend(36 * GB, 0, 96 * GB, headroom, true);
     let non_metal_cap =
         compute_cache_limit_with_headroom_for_backend(36 * GB, 0, 96 * GB, headroom, false);
-    approx_eq_gb(metal_cap, 4.0);
+    approx_eq_gb(metal_cap, 6.0);
     approx_eq_gb(non_metal_cap, 45.6);
 }
 
 #[test]
-fn metal_steady_cache_cap_scales_and_clamps_1_to_4_gib() {
+fn metal_steady_cache_cap_scales_and_clamps_1_to_8_gib() {
     const MIB: u64 = 1u64 << 20;
     const CI_VM_WIRED: u64 = 5_010_305_024; // ~4.67 GiB on 7 GB CI runner
 
@@ -347,8 +347,9 @@ fn metal_steady_cache_cap_scales_and_clamps_1_to_4_gib() {
     assert_eq!(metal_steady_cache_cap(32 * GB), 2 * GB);
     assert_eq!(metal_steady_cache_cap(48 * GB), 3 * GB);
     assert_eq!(metal_steady_cache_cap(64 * GB), 4 * GB);
-    assert_eq!(metal_steady_cache_cap(96 * GB), 4 * GB);
-    assert_eq!(metal_steady_cache_cap(192 * GB), 4 * GB);
+    assert_eq!(metal_steady_cache_cap(96 * GB), 6 * GB);
+    assert_eq!(metal_steady_cache_cap(128 * GB), 8 * GB);
+    assert_eq!(metal_steady_cache_cap(192 * GB), 8 * GB);
 }
 
 #[test]

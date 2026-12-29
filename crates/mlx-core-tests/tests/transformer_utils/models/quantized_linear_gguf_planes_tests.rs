@@ -92,6 +92,19 @@ fn mutate(m: i32) {
     unsafe { mlx_sys::mlx_test_gguf_planes_mutation(m) };
 }
 
+struct RestoreEnv(&'static str, Option<std::ffi::OsString>);
+impl Drop for RestoreEnv {
+    fn drop(&mut self) {
+        // SAFETY: the tests of this binary run on one thread (RUST_TEST_THREADS=1).
+        unsafe {
+            match &self.1 {
+                Some(v) => std::env::set_var(self.0, v),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+}
+
 fn set_tiled_spread(on: bool) {
     // SAFETY: the tests of this binary run on one thread (RUST_TEST_THREADS=1); the bridge reads it per dispatch.
     unsafe {
@@ -445,6 +458,16 @@ fn planes_match_tiled64_at_the_same_walk() -> Result<()> {
         eprintln!("skipping: no Apple10 GPU with tensor ops");
         return Ok(());
     }
+    // `gguf_planes_a_m8` mirrors the 2-SG staged `qmm_m8_nax_t64` walk, while
+    // Apple10+ defaults `Q4K`/`Q5K`/`Q6K`/`IQ3S` at `M = 8` to the 8-SG
+    // `matrix_nax` kernel. Disable `matrix_nax` so the reference runs
+    // `qmm_m8_nax_t64` at the matching walk.
+    let _matrix_nax_off = RestoreEnv(
+        "MLX_KQUANT_MATRIX_NAX",
+        std::env::var_os("MLX_KQUANT_MATRIX_NAX"),
+    );
+    // SAFETY: the tests of this binary run on one thread (RUST_TEST_THREADS=1); restored on drop.
+    unsafe { std::env::set_var("MLX_KQUANT_MATRIX_NAX", "0") };
     let mut failures = Vec::new();
     for (ti, ty) in ALL.iter().copied().enumerate() {
         if ty == GgufTensorType::Q8_0 {
@@ -1163,6 +1186,16 @@ fn mutation_walk_off_goes_red() -> Result<()> {
     if !available() {
         return Ok(());
     }
+    // `gguf_planes_a_m8` mirrors the 2-SG staged `qmm_m8_nax_t64` walk, while
+    // Apple10+ defaults `Q4K`/`Q5K`/`Q6K`/`IQ3S` at `M = 8` to the 8-SG
+    // `matrix_nax` kernel. Disable `matrix_nax` so the reference runs
+    // `qmm_m8_nax_t64` at the matching walk.
+    let _matrix_nax_off = RestoreEnv(
+        "MLX_KQUANT_MATRIX_NAX",
+        std::env::var_os("MLX_KQUANT_MATRIX_NAX"),
+    );
+    // SAFETY: the tests of this binary run on one thread (RUST_TEST_THREADS=1); restored on drop.
+    unsafe { std::env::set_var("MLX_KQUANT_MATRIX_NAX", "0") };
     let (ty, n, k, seed) = (GgufTensorType::Q5K, HIDDEN, 17408u32, 0x7600u64);
     let f = fmt(ty);
     let ql = projection(ty, n.into(), k.into(), seed)?;

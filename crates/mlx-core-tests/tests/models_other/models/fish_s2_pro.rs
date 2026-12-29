@@ -5775,20 +5775,20 @@ fn bench_fish_cuda_optimizations() {
                     .unwrap();
                 let v = v_bthd.transpose(Some(&[0, 2, 1, 3])).unwrap();
                 unsafe {
-                    mlx_sys::mlx_array_slice_assign_axis_inplace(
+                    assert!(mlx_sys::mlx_array_slice_assign_axis_inplace(
                         kc_base[l].as_raw_ptr(),
                         k.as_raw_ptr(),
                         2,
                         i64::from(write_pos),
                         end_pos,
-                    );
-                    mlx_sys::mlx_array_slice_assign_axis_inplace(
+                    ));
+                    assert!(mlx_sys::mlx_array_slice_assign_axis_inplace(
                         vc_base[l].as_raw_ptr(),
                         v.as_raw_ptr(),
                         2,
                         i64::from(write_pos),
                         end_pos,
-                    );
+                    ));
                 }
                 let k_all = kc_base[l].slice_axis(2, 0, end_pos).unwrap();
                 let v_all = vc_base[l].slice_axis(2, 0, end_pos).unwrap();

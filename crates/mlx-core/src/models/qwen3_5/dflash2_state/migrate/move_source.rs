@@ -681,7 +681,7 @@ impl Move<'_> {
         }
         if !matches!(
             landed.recv_timeout(LANDING_WAIT),
-            Ok(Landed::Block { key: at, ok: true }) if at == key
+            Ok(Landed::Block { key: at, ok: true, .. }) if at == key
         ) {
             return Err(Stop);
         }
@@ -712,6 +712,7 @@ impl Move<'_> {
                 let _ = done.send(Landed::Block {
                     key: block.key,
                     ok: false,
+                    tag: 0,
                 });
                 return Ok(true);
             }

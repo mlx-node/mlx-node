@@ -498,60 +498,6 @@ fn build_governor_paged_pools_inner(
         admit_paged_dispatch_plan(&groups, &vec![WindowCarrier::KernelArgument; groups.len()])
             .map_err(Error::from_reason)?;
 
-    let mut group_configs = Vec::with_capacity(groups.len());
-    let mut runway_bytes = 0u64;
-    for group in &groups {
-        let num_layers = u32::try_from(group.physical_layer_indices.len())
-            .map_err(|_| Error::from_reason("Muse-Glimmer KV group layer count overflows u32"))?;
-        let (initial_blocks, max_blocks, bpb, extent_blocks, metal_dtype) =
-            match group.attention_kind {
-                AttentionKind::Full => (
-                    plan.global_runway_blocks,
-                    plan.global_max_blocks,
-                    plan.global_bytes_per_block,
-                    plan.global_extent_blocks,
-                    full_metal_dtype,
-                ),
-                AttentionKind::SlidingWindow { .. } => (
-                    plan.swa_runway_blocks,
-                    plan.swa_max_blocks,
-                    plan.swa_bytes_per_block,
-                    plan.swa_extent_blocks,
-                    sliding_metal_dtype,
-                ),
-            };
-        let group_memory_mb = bpb
-            .saturating_mul(u64::from(max_blocks))
-            .div_ceil(BYTES_PER_MIB)
-            .max(MIN_POOL_MEMORY_MB);
-        let group_memory_mb = u32::try_from(group_memory_mb).unwrap_or(u32::MAX);
-        let pa_config = PagedAttentionConfig {
-            block_size,
-            gpu_memory_mb: group_memory_mb,
-            head_size: group.physical_layout.head_size,
-            num_kv_heads: group.physical_layout.num_kv_heads,
-            num_layers,
-            max_seq_len: Some(max_model_len),
-            max_batch_size: Some(lanes),
-        };
-        let group_runway_bytes = LayerKVPool::projected_initial_resident_bytes_with_layout(
-            &pa_config,
-            initial_blocks,
-            max_blocks,
-            metal_dtype,
-            page_layout,
-        )
-        .unwrap_or_else(|_| u64::from(initial_blocks).saturating_mul(bpb));
-        runway_bytes = runway_bytes.saturating_add(group_runway_bytes);
-        group_configs.push((
-            pa_config,
-            initial_blocks,
-            max_blocks,
-            extent_blocks,
-            metal_dtype,
-        ));
-    }
-
     let registration = ModelRegistration {
         model_id,
         hard_budget: plan.memory_plan.hard_budget_bytes,
@@ -560,13 +506,76 @@ fn build_governor_paged_pools_inner(
     };
     let ceiling_bytes = plan.memory_plan.ceiling_bytes();
     let recency = Arc::new(CacheRecency::new());
-    let recency_clone = Arc::clone(&recency);
 
-    let (guard, mut coordinator) = governor
-        .load_pool(registration, runway_bytes, || {
+    let build_for_global_initial = |global_initial_blocks: u32| -> std::result::Result<
+        (ModelGuard<'static>, HybridKVCacheCoordinator),
+        String,
+    > {
+        let mut group_configs = Vec::with_capacity(groups.len());
+        let mut runway_bytes = 0u64;
+        for group in &groups {
+            let num_layers = u32::try_from(group.physical_layer_indices.len())
+                .map_err(|_| "Muse-Glimmer KV group layer count overflows u32".to_string())?;
+            let (initial_blocks, runway_blocks, max_blocks, bpb, extent_blocks, metal_dtype) =
+                match group.attention_kind {
+                    AttentionKind::Full => (
+                        global_initial_blocks
+                            .max(plan.global_runway_blocks)
+                            .min(plan.global_max_blocks),
+                        plan.global_runway_blocks.min(plan.global_max_blocks),
+                        plan.global_max_blocks,
+                        plan.global_bytes_per_block,
+                        plan.global_extent_blocks,
+                        full_metal_dtype,
+                    ),
+                    AttentionKind::SlidingWindow { .. } => (
+                        plan.swa_runway_blocks,
+                        plan.swa_runway_blocks,
+                        plan.swa_max_blocks,
+                        plan.swa_bytes_per_block,
+                        plan.swa_extent_blocks,
+                        sliding_metal_dtype,
+                    ),
+                };
+            let group_memory_mb = bpb
+                .saturating_mul(u64::from(max_blocks))
+                .div_ceil(BYTES_PER_MIB)
+                .max(MIN_POOL_MEMORY_MB);
+            let group_memory_mb = u32::try_from(group_memory_mb).unwrap_or(u32::MAX);
+            let pa_config = PagedAttentionConfig {
+                block_size,
+                gpu_memory_mb: group_memory_mb,
+                head_size: group.physical_layout.head_size,
+                num_kv_heads: group.physical_layout.num_kv_heads,
+                num_layers,
+                max_seq_len: Some(max_model_len),
+                max_batch_size: Some(lanes),
+            };
+            let group_runway_bytes = LayerKVPool::projected_initial_resident_bytes_with_layout(
+                &pa_config,
+                initial_blocks,
+                max_blocks,
+                metal_dtype,
+                page_layout,
+            )
+            .unwrap_or_else(|_| u64::from(initial_blocks).saturating_mul(bpb));
+            runway_bytes = runway_bytes.saturating_add(group_runway_bytes);
+            group_configs.push((
+                pa_config,
+                initial_blocks,
+                runway_blocks,
+                max_blocks,
+                extent_blocks,
+                metal_dtype,
+            ));
+        }
+        let recency_clone = Arc::clone(&recency);
+        governor.load_pool(registration, runway_bytes, || {
             let mut adapters = Vec::with_capacity(groups.len());
-            for (group, (pa_config, initial_blocks, max_blocks, extent_blocks, metal_dtype)) in
-                groups.iter().zip(group_configs)
+            for (
+                group,
+                (pa_config, initial_blocks, runway_blocks, max_blocks, extent_blocks, metal_dtype),
+            ) in groups.iter().zip(group_configs)
             {
                 let allocator = match group.attention_kind {
                     AttentionKind::Full => Arc::new(Mutex::new(BlockAllocator::with_recency(
@@ -613,25 +622,45 @@ fn build_governor_paged_pools_inner(
                     )
                 })?;
                 adapter.set_admission(Arc::new(governor));
-                if initial_blocks < max_blocks {
-                    match group.attention_kind {
-                        AttentionKind::Full => {
-                            let extent = extent_blocks.max(1);
-                            adapter.set_extent_growth_geometric(extent, extent.saturating_mul(8));
-                        }
-                        AttentionKind::SlidingWindow { .. } => {
-                            adapter.set_extent_growth(extent_blocks.max(1));
-                        }
+                match group.attention_kind {
+                    AttentionKind::Full if runway_blocks < max_blocks => {
+                        let extent = extent_blocks.max(1);
+                        let max_step = extent.saturating_mul(16).min(max_blocks).max(extent);
+                        adapter.set_extent_growth_geometric(extent, max_step);
+                        adapter.set_extent_runway_blocks(runway_blocks.min(initial_blocks));
                     }
+                    AttentionKind::SlidingWindow { .. } if initial_blocks < max_blocks => {
+                        adapter.set_extent_growth(extent_blocks.max(1));
+                    }
+                    _ => {}
                 }
                 adapter.set_memory_ceiling(ceiling_bytes);
                 adapter.set_activations(activations);
                 adapters.push(adapter);
             }
 
-            HybridKVCacheCoordinator::new(&specs, groups, adapters, lanes)
+            HybridKVCacheCoordinator::new(&specs, groups.clone(), adapters, lanes)
         })
-        .map_err(Error::from_reason)?;
+    };
+
+    let target_initial_blocks = plan
+        .global_initial_blocks
+        .max(plan.global_runway_blocks)
+        .min(plan.global_max_blocks);
+    let min_initial_blocks = plan.global_runway_blocks.min(plan.global_max_blocks);
+    let (guard, mut coordinator) = match build_for_global_initial(target_initial_blocks) {
+        Ok(loaded) => loaded,
+        Err(first_err) if target_initial_blocks > min_initial_blocks => {
+            tracing::warn!(
+                target_initial_blocks,
+                min_initial_blocks,
+                error = %first_err,
+                "Muse-Glimmer Group 0 upfront initial allocation fell back to compact runway"
+            );
+            build_for_global_initial(min_initial_blocks).map_err(Error::from_reason)?
+        }
+        Err(err) => return Err(Error::from_reason(err)),
+    };
 
     coordinator
         .hold_resident_all()
@@ -662,30 +691,21 @@ fn build_governor_paged_pools_inner(
 }
 
 /// Ensure Group 1 (SWA) has free/evictable (or extent-grown) block headroom for
-/// `seq_id` to reach `target_total` logical tokens.
+/// `needed_blocks` newly allocated physical SWA blocks.
 ///
-/// Intended to be called inside each row's governor `Scope` (e.g. `claim_step_rows`
-/// or prefill chunk loops) so extent growth on Group 1 is admitted under that row's
-/// claim before any reclaim/deferral decision.
-pub fn ensure_swa_headroom_for_total(
+/// Intended to be called inside each row's governor `Scope` (e.g. `claim_step_rows`,
+/// prefill chunk loops, or state-anchor restore) so extent growth on Group 1 is
+/// admitted under that row's claim before any reclaim/deferral decision.
+pub fn ensure_swa_headroom_for_blocks(
     coordinator: &mut HybridKVCacheCoordinator,
-    seq_id: SeqId,
-    target_total: u32,
+    needed_blocks: u32,
 ) -> Result<()> {
-    let Some(swa) = coordinator.sliding_adapter_mut() else {
-        return Ok(());
-    };
-    let bs = swa.block_size();
-    if bs == 0 {
-        return Ok(());
-    }
-    let current_blocks = swa
-        .block_table_for(seq_id)
-        .map_or(0, |table| table.num_blocks() as u32);
-    let needed_blocks = target_total.div_ceil(bs).saturating_sub(current_blocks);
     if needed_blocks == 0 {
         return Ok(());
     }
+    let Some(swa) = coordinator.sliding_adapter_mut() else {
+        return Ok(());
+    };
     let tel = swa.block_telemetry().map_err(Error::from_reason)?;
     let available = tel.free_blocks.saturating_add(tel.evictable_blocks);
     if needed_blocks <= available {
@@ -696,4 +716,31 @@ pub fn ensure_swa_headroom_for_total(
         let _ = swa.try_grow_pool(shortfall);
     }
     Ok(())
+}
+
+/// Ensure Group 1 (SWA) has free/evictable (or extent-grown) block headroom for
+/// `seq_id` to reach `target_total` logical tokens.
+///
+/// Intended to be called inside each row's governor `Scope` (e.g. `claim_step_rows`
+/// or prefill chunk loops) so extent growth on Group 1 is admitted under that row's
+/// claim before any reclaim/deferral decision.
+pub fn ensure_swa_headroom_for_total(
+    coordinator: &mut HybridKVCacheCoordinator,
+    seq_id: SeqId,
+    target_total: u32,
+) -> Result<()> {
+    let needed_blocks = {
+        let Some(swa) = coordinator.sliding_adapter() else {
+            return Ok(());
+        };
+        let bs = swa.block_size();
+        if bs == 0 {
+            return Ok(());
+        }
+        let current_blocks = swa
+            .block_table_for(seq_id)
+            .map_or(0, |table| table.num_blocks() as u32);
+        target_total.div_ceil(bs).saturating_sub(current_blocks)
+    };
+    ensure_swa_headroom_for_blocks(coordinator, needed_blocks)
 }

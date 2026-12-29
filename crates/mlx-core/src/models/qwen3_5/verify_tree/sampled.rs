@@ -137,6 +137,13 @@ pub fn sampled_tree_kernel_supported() -> bool {
     unsafe { mlx_sys::mlx_dflash2_sampled_tree_supported() }
 }
 
+/// Whether the zero-DRAM sparse multi-child tree rejection sampling kernel
+/// (`dflash2_rows_tree_select_sparse`) launches on this GPU.
+#[inline]
+pub fn sampled_tree_sparse_kernel_supported() -> bool {
+    unsafe { mlx_sys::mlx_dflash2_sampled_tree_sparse_supported() }
+}
+
 /// Whether exact sampled multi-child VerifyTree is enabled and supported on this GPU.
 #[inline]
 pub fn sampled_tree_active() -> bool {
@@ -1801,6 +1808,421 @@ pub fn submit_sampled_tree_rows_batched(
         min_p,
         "dflash2_sampled_tree_rows_batched",
         "batched sampled tree rows",
+    )?;
+    #[cfg(any(test, feature = "test-hooks"))]
+    TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(|c| c.set(c.get() + 1));
+    Ok(drawn)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_sampled_tree_rows_sparse_packed(
+    top_ids: &MxArray,
+    top_vals: &MxArray,
+    masses: &MxArray,
+    vocab: i32,
+    rows: usize,
+    cand_width: usize,
+    candidate_ids: &[i32],
+    candidate_probs: &[f32],
+    child_draws: &[i32],
+    child_uniforms: &[f32],
+    residual_uniforms: &[f32],
+    temperature: f32,
+    top_k: i32,
+    top_p: f32,
+    min_p: f32,
+    handle_label: &'static str,
+    err_prefix: &'static str,
+) -> Result<MxArray> {
+    let est_words = rows * (2 * cand_width + 2 * SAMPLED_TREE_MAX_CHILDREN + 1) + 20;
+    let mut builder = PackedU32Builder::with_capacity(est_words, 5);
+    let cand_ids_slot = builder.push_i32(candidate_ids, &[rows as i64, cand_width as i64])?;
+    let cand_probs_slot = builder.push_f32(candidate_probs, &[rows as i64, cand_width as i64])?;
+    let child_draws_slot = builder.push_i32(
+        child_draws,
+        &[rows as i64, SAMPLED_TREE_MAX_CHILDREN as i64],
+    )?;
+    let child_uniforms_slot = builder.push_f32(
+        child_uniforms,
+        &[rows as i64, SAMPLED_TREE_MAX_CHILDREN as i64],
+    )?;
+    let residual_uniforms_slot = builder.push_f32(residual_uniforms, &[rows as i64])?;
+    let views = builder.finish()?;
+
+    let mut output = std::ptr::null_mut();
+    let taken = unsafe {
+        mlx_sys::mlx_dflash2_sampled_tree_rows_sparse(
+            top_ids.handle.0,
+            top_vals.handle.0,
+            masses.handle.0,
+            vocab,
+            views[cand_ids_slot.index()].handle.0,
+            views[cand_probs_slot.index()].handle.0,
+            views[child_draws_slot.index()].handle.0,
+            views[child_uniforms_slot.index()].handle.0,
+            views[residual_uniforms_slot.index()].handle.0,
+            temperature,
+            top_k,
+            top_p,
+            min_p,
+            &mut output,
+        )
+    };
+    if taken != 1 {
+        return Err(Error::from_reason(format!(
+            "{err_prefix} kernel refused checked dispatch (status={taken})"
+        )));
+    }
+    MxArray::from_handle(output, handle_label)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_sampled_tree_sparse_tensors(
+    top_ids: &MxArray,
+    top_vals: &MxArray,
+    masses: &MxArray,
+    vocab: usize,
+    rows: usize,
+    config: SamplingConfig,
+    err_prefix: &'static str,
+) -> Result<(i32, f32, i32, f32, f32)> {
+    let vocab_i64 = i64::try_from(vocab).unwrap_or(0);
+    if vocab_i64 <= 0 || vocab_i64 > SAMPLED_TREE_MAX_VOCAB {
+        return Err(Error::from_reason(format!(
+            "{err_prefix} invalid vocab={vocab}"
+        )));
+    }
+    let temperature = config.temperature.unwrap_or(1.0) as f32;
+    let top_k = config.top_k.unwrap_or(0);
+    let top_p = config.top_p.unwrap_or(1.0) as f32;
+    let min_p = config.min_p.unwrap_or(0.0) as f32;
+    if !temperature.is_finite() || is_greedy_temperature(f64::from(temperature)) {
+        return Err(Error::from_reason(format!(
+            "{err_prefix} require positive non-greedy temperature, got {temperature}"
+        )));
+    }
+    if !(1..=SAMPLED_TREE_MAX_TOP_K).contains(&top_k) {
+        return Err(Error::from_reason(format!(
+            "{err_prefix} top_k={top_k} outside 1..={SAMPLED_TREE_MAX_TOP_K}"
+        )));
+    }
+    if !top_p.is_finite() || !min_p.is_finite() {
+        return Err(Error::from_reason(format!(
+            "{err_prefix} require finite top_p/min_p, got top_p={top_p}, min_p={min_p}"
+        )));
+    }
+    let rows_i64 = rows as i64;
+    let top_k_i64 = i64::from(top_k);
+    if top_ids.ndim()? != 2
+        || top_ids.dtype()? != DType::Int32
+        || top_ids.shape_at(0)? != rows_i64
+        || top_ids.shape_at(1)? != top_k_i64
+    {
+        return Err(Error::from_reason(format!(
+            "{err_prefix} top_ids must be Int32 [{rows}, {top_k}]"
+        )));
+    }
+    if top_vals.ndim()? != 2
+        || top_vals.dtype()? != DType::Float32
+        || top_vals.shape_at(0)? != rows_i64
+        || top_vals.shape_at(1)? != top_k_i64
+    {
+        return Err(Error::from_reason(format!(
+            "{err_prefix} top_vals must be Float32 [{rows}, {top_k}]"
+        )));
+    }
+    if masses.ndim()? != 2
+        || masses.dtype()? != DType::Uint32
+        || masses.shape_at(0)? != rows_i64
+        || masses.shape_at(1)? != 3
+    {
+        return Err(Error::from_reason(format!(
+            "{err_prefix} masses must be Uint32 [{rows}, 3]"
+        )));
+    }
+    if !sampled_tree_sparse_kernel_supported() {
+        return Err(Error::from_reason(format!(
+            "{err_prefix} kernel is not supported on this device"
+        )));
+    }
+    Ok((vocab_i64 as i32, temperature, top_k, top_p, min_p))
+}
+
+fn prepare_sampled_tree_rows_sparse_inputs(
+    top_ids: &MxArray,
+    top_vals: &MxArray,
+    masses: &MxArray,
+    vocab: usize,
+    sampled_tree: &SampledVerifyTree,
+    config: SamplingConfig,
+) -> Result<(i32, usize, usize, f32, i32, f32, f32)> {
+    let rows = sampled_tree.tree.len();
+    let cand_width = sampled_tree.candidates_width;
+    if rows == 0
+        || rows > MAX_TREE_NODES
+        || cand_width == 0
+        || cand_width > SAMPLED_TREE_MAX_CANDIDATES
+    {
+        return Err(Error::from_reason(format!(
+            "sparse sampled tree rows invalid dimensions: rows={rows} cand_width={cand_width}"
+        )));
+    }
+    if sampled_tree.candidate_ids.len() != rows * cand_width
+        || sampled_tree.candidate_probs.len() != rows * cand_width
+        || sampled_tree.child_draws.len() != rows * SAMPLED_TREE_MAX_CHILDREN
+    {
+        return Err(Error::from_reason(format!(
+            "sparse sampled tree rows buffer length mismatch: rows={rows} cand_width={cand_width}"
+        )));
+    }
+    let (vocab_i32, temperature, top_k, top_p, min_p) = validate_sampled_tree_sparse_tensors(
+        top_ids,
+        top_vals,
+        masses,
+        vocab,
+        rows,
+        config,
+        "sparse sampled tree rows",
+    )?;
+    Ok((
+        vocab_i32,
+        rows,
+        cand_width,
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+    ))
+}
+
+/// Zero-DRAM counterpart to [`submit_sampled_tree_rows_with_uniforms`] consuming
+/// pre-selected `(top_ids [T, top_k] i32, top_vals [T, top_k] f32, masses [T, 3] u32)`.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_sampled_tree_rows_sparse_with_uniforms(
+    top_ids: &MxArray,
+    top_vals: &MxArray,
+    masses: &MxArray,
+    vocab: usize,
+    sampled_tree: &SampledVerifyTree,
+    config: SamplingConfig,
+    child_uniforms: &[f32],
+    residual_uniforms: &[f32],
+) -> Result<MxArray> {
+    let (vocab_i32, rows, cand_width, temperature, top_k, top_p, min_p) =
+        prepare_sampled_tree_rows_sparse_inputs(
+            top_ids,
+            top_vals,
+            masses,
+            vocab,
+            sampled_tree,
+            config,
+        )?;
+    let expected_cu = rows * SAMPLED_TREE_MAX_CHILDREN;
+    if child_uniforms.len() != expected_cu || residual_uniforms.len() != rows {
+        return Err(Error::from_reason(format!(
+            "sparse sampled tree rows uniform length mismatch: child={} (expected {expected_cu}), residual={} (expected {rows})",
+            child_uniforms.len(),
+            residual_uniforms.len()
+        )));
+    }
+    dispatch_sampled_tree_rows_sparse_packed(
+        top_ids,
+        top_vals,
+        masses,
+        vocab_i32,
+        rows,
+        cand_width,
+        &sampled_tree.candidate_ids,
+        &sampled_tree.candidate_probs,
+        &sampled_tree.child_draws,
+        child_uniforms,
+        residual_uniforms,
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+        "dflash2_sampled_tree_rows_sparse",
+        "sparse sampled tree rows",
+    )
+}
+
+/// Zero-DRAM counterpart to [`submit_sampled_tree_rows`] consuming pre-selected
+/// `(top_ids [T, top_k] i32, top_vals [T, top_k] f32, masses [T, 3] u32)`.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_sampled_tree_rows_sparse(
+    top_ids: &MxArray,
+    top_vals: &MxArray,
+    masses: &MxArray,
+    vocab: usize,
+    sampled_tree: &SampledVerifyTree,
+    config: SamplingConfig,
+    rng: &mut dyn rand::Rng,
+) -> Result<MxArray> {
+    let (vocab_i32, rows, cand_width, temperature, top_k, top_p, min_p) =
+        prepare_sampled_tree_rows_sparse_inputs(
+            top_ids,
+            top_vals,
+            masses,
+            vocab,
+            sampled_tree,
+            config,
+        )?;
+    let child_uniforms_host: Vec<f32> = (0..rows * SAMPLED_TREE_MAX_CHILDREN)
+        .map(|_| rng.random::<f32>())
+        .collect();
+    let residual_uniforms_host: Vec<f32> = (0..rows).map(|_| rng.random::<f32>()).collect();
+    dispatch_sampled_tree_rows_sparse_packed(
+        top_ids,
+        top_vals,
+        masses,
+        vocab_i32,
+        rows,
+        cand_width,
+        &sampled_tree.candidate_ids,
+        &sampled_tree.candidate_probs,
+        &sampled_tree.child_draws,
+        &child_uniforms_host,
+        &residual_uniforms_host,
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+        "dflash2_sampled_tree_rows_sparse",
+        "sparse sampled tree rows",
+    )
+}
+
+/// Zero-DRAM counterpart to [`submit_sampled_tree_rows_batched`] consuming
+/// pre-selected `(top_ids [sum(T_l), top_k] i32, top_vals [sum(T_l), top_k] f32,
+/// masses [sum(T_l), 3] u32)` across `L >= 2` lanes sharing identical `config`.
+///
+/// Validates ALL inputs before invoking `draw_lane_uniforms`, preserving every
+/// lane's RNG state on validation error.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_sampled_tree_rows_sparse_batched(
+    top_ids: &MxArray,
+    top_vals: &MxArray,
+    masses: &MxArray,
+    vocab: usize,
+    sampled_trees: &[&SampledVerifyTree],
+    config: SamplingConfig,
+    mut draw_lane_uniforms: impl FnMut(usize, usize) -> Result<(Vec<f32>, Vec<f32>)>,
+) -> Result<MxArray> {
+    if sampled_trees.len() < 2 {
+        return Err(Error::from_reason(format!(
+            "batched sparse sampled tree rows requires at least 2 lanes, got {}",
+            sampled_trees.len()
+        )));
+    }
+    let mut total_rows = 0usize;
+    let mut max_c = 0usize;
+    for (idx, st) in sampled_trees.iter().enumerate() {
+        let rows = st.tree.len();
+        let cw = st.candidates_width;
+        if rows == 0 || rows > MAX_TREE_NODES || cw == 0 || cw > SAMPLED_TREE_MAX_CANDIDATES {
+            return Err(Error::from_reason(format!(
+                "batched sparse sampled tree rows lane {idx} invalid dimensions: rows={rows} cand_width={cw}"
+            )));
+        }
+        if st.candidate_ids.len() != rows * cw
+            || st.candidate_probs.len() != rows * cw
+            || st.child_draws.len() != rows * SAMPLED_TREE_MAX_CHILDREN
+        {
+            return Err(Error::from_reason(format!(
+                "batched sparse sampled tree rows lane {idx} buffer length mismatch: rows={rows} cand_width={cw}"
+            )));
+        }
+        total_rows = total_rows.saturating_add(rows);
+        max_c = max_c.max(cw);
+    }
+    if total_rows == 0 || total_rows > SAMPLED_TREE_MAX_BATCH_ROWS {
+        return Err(Error::from_reason(format!(
+            "batched sparse sampled tree rows total_rows={total_rows} outside 1..={SAMPLED_TREE_MAX_BATCH_ROWS}"
+        )));
+    }
+    let (vocab_i32, temperature, top_k, top_p, min_p) = validate_sampled_tree_sparse_tensors(
+        top_ids,
+        top_vals,
+        masses,
+        vocab,
+        total_rows,
+        config,
+        "batched sparse sampled tree rows",
+    )?;
+
+    let mut cand_ids_all = Vec::with_capacity(total_rows * max_c);
+    let mut cand_probs_all = Vec::with_capacity(total_rows * max_c);
+    let mut child_draws_all = Vec::with_capacity(total_rows * SAMPLED_TREE_MAX_CHILDREN);
+    for st in sampled_trees {
+        let rows = st.tree.len();
+        let cw = st.candidates_width;
+        if cw == max_c {
+            cand_ids_all.extend_from_slice(&st.candidate_ids);
+            cand_probs_all.extend_from_slice(&st.candidate_probs);
+            child_draws_all.extend_from_slice(&st.child_draws);
+        } else {
+            let pad = max_c - cw;
+            for r in 0..rows {
+                cand_ids_all.extend_from_slice(&st.candidate_ids[r * cw..(r + 1) * cw]);
+                cand_ids_all.extend(std::iter::repeat_n(-1i32, pad));
+                cand_probs_all.extend_from_slice(&st.candidate_probs[r * cw..(r + 1) * cw]);
+                cand_probs_all.extend(std::iter::repeat_n(0.0f32, pad));
+            }
+            child_draws_all.extend(st.child_draws.iter().map(|&d| {
+                if d >= 0 && (d as usize) < cw {
+                    d
+                } else {
+                    SAMPLED_TREE_NO_DRAW
+                }
+            }));
+        }
+    }
+
+    let mut child_uniforms_all = Vec::with_capacity(total_rows * SAMPLED_TREE_MAX_CHILDREN);
+    let mut residual_uniforms_all = Vec::with_capacity(total_rows);
+    for (idx, st) in sampled_trees.iter().enumerate() {
+        let t_l = st.tree.len();
+        let (cu, ru) = draw_lane_uniforms(idx, t_l)?;
+        let expected_cu = t_l * SAMPLED_TREE_MAX_CHILDREN;
+        if cu.len() != expected_cu || ru.len() != t_l {
+            return Err(Error::from_reason(format!(
+                "batched sparse sampled tree rows lane {idx} uniform length mismatch: child={} (expected {expected_cu}), residual={} (expected {t_l})",
+                cu.len(),
+                ru.len()
+            )));
+        }
+        child_uniforms_all.extend_from_slice(&cu);
+        residual_uniforms_all.extend_from_slice(&ru);
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        TEST_SAMPLED_TREE_BATCHED_POST_DRAW_ATTEMPTS.with(|c| c.set(c.get() + 1));
+        if TEST_FAIL_NEXT_SAMPLED_TREE_BATCHED_SUBMIT.with(|c| c.replace(false)) {
+            return Err(Error::from_reason(
+                "injected batched sparse sampled tree rows post-draw submit failure for test",
+            ));
+        }
+    }
+
+    let drawn = dispatch_sampled_tree_rows_sparse_packed(
+        top_ids,
+        top_vals,
+        masses,
+        vocab_i32,
+        total_rows,
+        max_c,
+        &cand_ids_all,
+        &cand_probs_all,
+        &child_draws_all,
+        &child_uniforms_all,
+        &residual_uniforms_all,
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+        "dflash2_sampled_tree_rows_sparse_batched",
+        "batched sparse sampled tree rows",
     )?;
     #[cfg(any(test, feature = "test-hooks"))]
     TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(|c| c.set(c.get() + 1));

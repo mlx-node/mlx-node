@@ -1573,3 +1573,232 @@ describe('SessionRegistry idle probe', () => {
     await expect(reg.withAdmission(async () => 'ran')).resolves.toBe('ran');
   });
 });
+
+describe('SessionRegistry multi-warm capacity (maxConcurrentDispatches > 1)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('retains up to maxConcurrentDispatches warm sessions without evicting peers on lookup or adopt', async () => {
+    const model = makeMockModel();
+    const reg = new SessionRegistry({ model, maxConcurrentDispatches: 3 });
+    const s1 = new ChatSession(model);
+    const s2 = new ChatSession(model);
+    const s3 = new ChatSession(model);
+    await s1.send('seed-1', { config: { cacheOwnerId: 'owner-1' } });
+    await s2.send('seed-2', { config: { cacheOwnerId: 'owner-2' } });
+    await s3.send('seed-3', { config: { cacheOwnerId: 'owner-3' } });
+
+    expect(reg.adopt('resp_1', s1, 'sys-1')).toBe(false);
+    expect(reg.adopt('resp_2', s2, 'sys-2')).toBe(false);
+    expect(reg.adopt('resp_3', s3, 'sys-3')).toBe(false);
+    expect(reg.size).toBe(3);
+    expect(releaseOwnerSpy(model)).not.toHaveBeenCalled();
+
+    // Missing lookup leaves all 3 peer warm slots intact and schedules no disposal.
+    const miss = reg.getOrCreate('resp_unknown', null);
+    expect(miss.hit).toBe(false);
+    expect(miss.evicted).toBeUndefined();
+    expect(reg.size).toBe(3);
+    expect(releaseOwnerSpy(model)).not.toHaveBeenCalled();
+
+    // Leasing resp_2 leaves resp_1 and resp_3 intact.
+    const hit2 = reg.getOrCreate('resp_2', 'sys-2');
+    expect(hit2.hit).toBe(true);
+    expect(hit2.session).toBe(s2);
+    expect(hit2.evicted).toBeUndefined();
+    expect(reg.size).toBe(2);
+
+    // Re-adopting resp_2b brings size back to 3 with zero eviction.
+    expect(reg.adopt('resp_2b', s2, 'sys-2')).toBe(false);
+    expect(reg.size).toBe(3);
+    expect(releaseOwnerSpy(model)).not.toHaveBeenCalled();
+
+    // Adopting a 4th session evicts only the oldest entry (resp_1) and schedules its disposal.
+    const s4 = new ChatSession(model);
+    await s4.send('seed-4', { config: { cacheOwnerId: 'owner-4' } });
+    expect(reg.adopt('resp_4', s4, 'sys-4')).toBe(true);
+    expect(reg.size).toBe(3);
+    await reg.flushPendingDisposals();
+    expect(releaseOwnerSpy(model).mock.calls.map(([ownerId]) => ownerId)).toEqual(['owner-1']);
+
+    // resp_3, resp_2b, and resp_4 all remain warm and leasable.
+    expect(reg.getOrCreate('resp_3', 'sys-3').session).toBe(s3);
+    expect(reg.getOrCreate('resp_2b', 'sys-2').session).toBe(s2);
+    expect(reg.getOrCreate('resp_4', 'sys-4').session).toBe(s4);
+    expect(reg.size).toBe(0);
+  });
+
+  it('evicts only the mismatched entry on instructions/salt drift without disturbing peers', async () => {
+    const model = makeMockModel();
+    const reg = new SessionRegistry({ model, maxConcurrentDispatches: 2 });
+    const s1 = new ChatSession(model);
+    const s2 = new ChatSession(model);
+    await s1.send('seed-1', { config: { cacheOwnerId: 'owner-1' } });
+    await s2.send('seed-2', { config: { cacheOwnerId: 'owner-2' } });
+
+    reg.adopt('resp_1', s1, 'sys-a', null, 'salt-a');
+    reg.adopt('resp_2', s2, 'sys-b', null, 'salt-b');
+
+    const mismatch = reg.getOrCreate('resp_1', 'sys-changed', null, 'salt-a');
+    expect(mismatch.hit).toBe(false);
+    expect(mismatch.evicted).toBe(true);
+    expect(reg.size).toBe(1);
+    await reg.flushPendingDisposals();
+    expect(releaseOwnerSpy(model).mock.calls.map(([ownerId]) => ownerId)).toEqual(['owner-1']);
+
+    const peer = reg.getOrCreate('resp_2', 'sys-b', null, 'salt-b');
+    expect(peer.hit).toBe(true);
+    expect(peer.session).toBe(s2);
+  });
+});
+
+describe('SessionRegistry failed disposal retries and sweep', () => {
+  it('sweep() retries failed disposals without disturbing live warm entries or double-disposing in-flight retries', async () => {
+    let resolveRetry!: () => void;
+    let calls = 0;
+    const model = makeMockModel();
+    const releaseCacheOwner = releaseOwnerSpy(model);
+    releaseCacheOwner.mockImplementation((ownerId: string) => {
+      if (ownerId !== 'failed-owner') return Promise.resolve(undefined);
+      calls += 1;
+      if (calls === 1) return Promise.reject(new Error('transient release failure'));
+      return new Promise<void>((resolve) => {
+        resolveRetry = resolve;
+      });
+    });
+
+    const reg = new SessionRegistry({ model, maxConcurrentDispatches: 2, ttlSec: 60 });
+    const live = new ChatSession(model);
+    await live.send('seed-live', { config: { cacheOwnerId: 'live-owner' } });
+    reg.adopt('resp_live', live, 'sys');
+
+    const failed = new ChatSession(model);
+    await failed.send('seed-failed', { config: { cacheOwnerId: 'failed-owner' } });
+    await expect(reg.disposeSession(failed)).rejects.toThrow('transient release failure');
+    expect(reg.hasFailedDisposals).toBe(true);
+    expect(reg.pendingDisposalCount).toBe(1);
+
+    // First sweep schedules one non-blocking retry; second overlapping sweep
+    // and retryFailedDisposals() must NOT double-dispose while in flight.
+    reg.sweep();
+    expect(calls).toBe(2);
+    expect(reg.hasFailedDisposals).toBe(false);
+    expect(reg.pendingDisposalCount).toBe(1);
+    expect(reg.size).toBe(1);
+
+    reg.sweep();
+    await reg.retryFailedDisposals();
+    expect(calls).toBe(2);
+
+    // Teardown flush awaits the in-flight retry started by sweep().
+    let flushed = false;
+    const flushPromise = reg.flushPendingDisposals().then(() => {
+      flushed = true;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(flushed).toBe(false);
+
+    resolveRetry();
+    await flushPromise;
+    expect(flushed).toBe(true);
+    expect(reg.hasFailedDisposals).toBe(false);
+    expect(reg.pendingDisposalCount).toBe(0);
+    expect(reg.size).toBe(1);
+    expect(reg.getOrCreate('resp_live', 'sys').session).toBe(live);
+  });
+
+  it('retryFailedDisposals() retries only failedDisposals without blocking on unrelated pendingDisposals and stays bounded on persistent failure', async () => {
+    let releaseBlockedEviction!: () => void;
+    const blockedEviction = new Promise<void>((resolve) => {
+      releaseBlockedEviction = resolve;
+    });
+    let failedAttempts = 0;
+    const model = makeMockModel();
+    const releaseCacheOwner = releaseOwnerSpy(model);
+    releaseCacheOwner.mockImplementation((ownerId: string) => {
+      if (ownerId === 'blocked-eviction') return blockedEviction;
+      if (ownerId === 'flaky-owner') {
+        failedAttempts += 1;
+        if (failedAttempts <= 2) return Promise.reject(new Error(`flaky failure #${failedAttempts}`));
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const reg = new SessionRegistry({ model, maxConcurrentDispatches: 2 });
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    try {
+      // Seed an unrelated slow eviction in pendingDisposals.
+      const evicted = new ChatSession(model);
+      await evicted.send('seed-evicted', { config: { cacheOwnerId: 'blocked-eviction' } });
+      reg.adopt('resp_evict', evicted, null);
+      reg.drop('resp_evict');
+      expect(reg.pendingDisposalCount).toBe(1);
+
+      // Fail a separate direct disposal so it enters failedDisposals.
+      const flaky = new ChatSession(model);
+      await flaky.send('seed-flaky', { config: { cacheOwnerId: 'flaky-owner' } });
+      await expect(reg.disposeSession(flaky)).rejects.toThrow('flaky failure #1');
+      expect(reg.hasFailedDisposals).toBe(true);
+      expect(reg.pendingDisposalCount).toBe(2);
+
+      // First retryFailedDisposals(): tries flaky once (attempt #2 fails), returns
+      // boundedly WITHOUT waiting on blockedEviction.
+      await reg.retryFailedDisposals();
+      expect(failedAttempts).toBe(2);
+      expect(reg.hasFailedDisposals).toBe(true);
+      expect(reg.pendingDisposalCount).toBe(2);
+
+      // Second retryFailedDisposals(): attempt #3 succeeds, clearing failedDisposals
+      // while blockedEviction is still pending.
+      await reg.retryFailedDisposals();
+      expect(failedAttempts).toBe(3);
+      expect(reg.hasFailedDisposals).toBe(false);
+      expect(reg.pendingDisposalCount).toBe(1);
+    } finally {
+      releaseBlockedEviction();
+      await reg.flushPendingDisposals();
+      consoleError.mockRestore();
+    }
+
+    expect(reg.pendingDisposalCount).toBe(0);
+  });
+
+  it('concurrent disposeSession() and retryFailedDisposals() deduplicate without calling ChatSession.dispose() twice in flight', async () => {
+    let resolveSecondAttempt!: () => void;
+    let attempts = 0;
+    const model = makeMockModel();
+    const releaseCacheOwner = releaseOwnerSpy(model);
+    releaseCacheOwner.mockImplementation(() => {
+      attempts += 1;
+      if (attempts === 1) return Promise.reject(new Error('first fail'));
+      return new Promise<void>((resolve) => {
+        resolveSecondAttempt = resolve;
+      });
+    });
+
+    const reg = new SessionRegistry({ model, maxConcurrentDispatches: 2 });
+    const session = new ChatSession(model);
+    await session.send('seed', { config: { cacheOwnerId: 'dedup-owner' } });
+    await expect(reg.disposeSession(session)).rejects.toThrow('first fail');
+
+    const retryPromise = reg.retryFailedDisposals();
+    const directDisposePromise = reg.disposeSession(session);
+    const secondRetryPromise = reg.retryFailedDisposals();
+
+    expect(attempts).toBe(2);
+    resolveSecondAttempt();
+    await Promise.all([retryPromise, directDisposePromise, secondRetryPromise]);
+
+    expect(attempts).toBe(2);
+    expect(reg.hasFailedDisposals).toBe(false);
+    expect(reg.pendingDisposalCount).toBe(0);
+  });
+});

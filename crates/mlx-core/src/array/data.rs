@@ -86,15 +86,37 @@ fn read_error(context: &str, fallback: String) -> Error {
 
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
-    static NATIVE_FAILURE_AT: std::cell::RefCell<Option<(String, String)>> =
-        const { std::cell::RefCell::new(None) };
+    static NATIVE_FAILURE_AT: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Test-only: the next checked eval, async_eval or synchronize named `context`
 /// on this thread throws `text` natively. Disarmed when the guard drops.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn fail_native_call_at(context: &str, text: &str) -> NativeFailureGuard {
-    NATIVE_FAILURE_AT.with(|slot| *slot.borrow_mut() = Some((context.to_owned(), text.to_owned())));
+    NATIVE_FAILURE_AT.with(|slot| {
+        let mut queue = slot.borrow_mut();
+        queue.clear();
+        queue.push((context.to_owned(), text.to_owned()));
+    });
+    NativeFailureGuard
+}
+
+/// Test-only: arms multiple one-shot checked native failures by context name on
+/// this thread (consumed one by one as each matching context runs). Disarmed
+/// when the guard drops.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn fail_native_calls_at(failures: &[(&str, &str)]) -> NativeFailureGuard {
+    NATIVE_FAILURE_AT.with(|slot| {
+        let mut queue = slot.borrow_mut();
+        queue.clear();
+        queue.extend(
+            failures
+                .iter()
+                .map(|&(ctx, text)| (ctx.to_owned(), text.to_owned())),
+        );
+    });
     NativeFailureGuard
 }
 
@@ -115,7 +137,7 @@ pub struct NativeFailureGuard;
 #[cfg(any(test, feature = "test-hooks"))]
 impl Drop for NativeFailureGuard {
     fn drop(&mut self) {
-        NATIVE_FAILURE_AT.with(|slot| slot.borrow_mut().take());
+        NATIVE_FAILURE_AT.with(|slot| slot.borrow_mut().clear());
         unsafe { sys::mlx_test_fail_next_native_call(std::ptr::null()) };
     }
 }
@@ -124,12 +146,11 @@ impl Drop for NativeFailureGuard {
 #[allow(clippy::expect_used)]
 pub(crate) fn arm_native_failure_at(context: &str) {
     let armed = NATIVE_FAILURE_AT.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.as_ref().is_some_and(|(at, _)| at == context) {
-            slot.take().map(|(_, text)| text)
-        } else {
-            None
-        }
+        let mut queue = slot.borrow_mut();
+        queue
+            .iter()
+            .position(|(at, _)| at == context)
+            .map(|idx| queue.remove(idx).1)
     });
     if let Some(text) = armed {
         let text = std::ffi::CString::new(text).expect("failure text has no NUL");

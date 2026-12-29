@@ -413,7 +413,7 @@ describe('isGgufDraftName', () => {
 describe('pickGgufDraft', () => {
   const weight = 'Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf';
 
-  it('picks dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf over root Q4_K_M and sibling Q8_0/BF16', () => {
+  it('picks Q8_0 on Metal and NVFP4 on CUDA over root Q4_K_M and sibling drafts', () => {
     const repo = [
       weight,
       'dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf',
@@ -421,13 +421,50 @@ describe('pickGgufDraft', () => {
       'dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf',
       'dflash/dflash-Muse-Glimmer-1.5-30B-BF16.gguf',
     ];
-    expect(pickGgufDraft('muse-glimmer', weight, repo)).toEqual({
+    expect(pickGgufDraft('muse-glimmer', weight, repo, { preferMetal: true })).toEqual({
+      name: 'dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf',
+      tied: [],
+    });
+    expect(pickGgufDraft('muse-glimmer', weight, repo, { preferMetal: false })).toEqual({
       name: 'dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf',
+      tied: [],
+    });
+    const isDarwin =
+      (globalThis as { readonly process?: { readonly platform?: string } }).process?.platform === 'darwin';
+    expect(pickGgufDraft('muse-glimmer', weight, repo)).toEqual({
+      name: isDarwin ? 'dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf' : 'dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf',
       tied: [],
     });
   });
 
-  it('ranks nvfp4 > q8_0/q8 > bf16 > f16/f32 > q4_k_m/q4_k/q4_0 > other', () => {
+  it('ranks q8_0/q8 > bf16 > f16/f32 > nvfp4 > q4_k_m/q4_k/q4_0 > other on Metal', () => {
+    const all = [
+      'dflash-custom.gguf',
+      'dflash-Muse-Q4_K_M.gguf',
+      'dflash-Muse-NVFP4.gguf',
+      'dflash-Muse-F16.gguf',
+      'dflash-Muse-BF16.gguf',
+      'dflash-Muse-Q8_0.gguf',
+    ];
+    expect(pickGgufDraft('muse-glimmer', weight, all, { preferMetal: true })?.name).toBe('dflash-Muse-Q8_0.gguf');
+    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -1), { preferMetal: true })?.name).toBe(
+      'dflash-Muse-BF16.gguf',
+    );
+    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -2), { preferMetal: true })?.name).toBe(
+      'dflash-Muse-F16.gguf',
+    );
+    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -3), { preferMetal: true })?.name).toBe(
+      'dflash-Muse-NVFP4.gguf',
+    );
+    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -4), { preferMetal: true })?.name).toBe(
+      'dflash-Muse-Q4_K_M.gguf',
+    );
+    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -5), { preferMetal: true })?.name).toBe(
+      'dflash-custom.gguf',
+    );
+  });
+
+  it('ranks nvfp4 > q8_0/q8 > bf16 > f16/f32 > q4_k_m/q4_k/q4_0 > other on CUDA', () => {
     const all = [
       'dflash-custom.gguf',
       'dflash-Muse-Q4_K_M.gguf',
@@ -436,12 +473,22 @@ describe('pickGgufDraft', () => {
       'dflash-Muse-Q8_0.gguf',
       'dflash-Muse-NVFP4.gguf',
     ];
-    expect(pickGgufDraft('muse-glimmer', weight, all)?.name).toBe('dflash-Muse-NVFP4.gguf');
-    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -1))?.name).toBe('dflash-Muse-Q8_0.gguf');
-    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -2))?.name).toBe('dflash-Muse-BF16.gguf');
-    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -3))?.name).toBe('dflash-Muse-F16.gguf');
-    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -4))?.name).toBe('dflash-Muse-Q4_K_M.gguf');
-    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -5))?.name).toBe('dflash-custom.gguf');
+    expect(pickGgufDraft('muse-glimmer', weight, all, { preferMetal: false })?.name).toBe('dflash-Muse-NVFP4.gguf');
+    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -1), { preferMetal: false })?.name).toBe(
+      'dflash-Muse-Q8_0.gguf',
+    );
+    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -2), { preferMetal: false })?.name).toBe(
+      'dflash-Muse-BF16.gguf',
+    );
+    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -3), { preferMetal: false })?.name).toBe(
+      'dflash-Muse-F16.gguf',
+    );
+    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -4), { preferMetal: false })?.name).toBe(
+      'dflash-Muse-Q4_K_M.gguf',
+    );
+    expect(pickGgufDraft('muse-glimmer', weight, all.slice(0, -5), { preferMetal: false })?.name).toBe(
+      'dflash-custom.gguf',
+    );
   });
 
   it('prefers exact dflash-<weight> and dflash-kquant.gguf in the weight folder', () => {

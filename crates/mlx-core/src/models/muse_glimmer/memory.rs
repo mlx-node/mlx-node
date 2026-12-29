@@ -56,8 +56,10 @@ pub struct MuseGlimmerPoolPlan {
     pub block_size: u32,
     pub max_chunk: u32,
     pub lanes: usize,
-    /// Group 0 (13 Global layers) initial runway blocks, max ceiling, extent quantum, and block size.
+    /// Group 0 (13 Global layers) shrink runway floor, upfront initial pool blocks,
+    /// max ceiling, extent quantum, and block size.
     pub global_runway_blocks: u32,
+    pub global_initial_blocks: u32,
     pub global_max_blocks: u32,
     pub global_extent_blocks: u32,
     pub global_bytes_per_block: u64,
@@ -201,11 +203,11 @@ pub fn state_blob_bytes(config: &MuseGlimmerConfig, block_size: u32) -> Result<u
 
 /// Compute the initial runway blocks and max ceiling blocks for Group 1 (39 SWA BF16 layers).
 ///
-/// Scales Group 1's max capacity linearly with `lanes` so concurrent sequences at full
-/// sliding window plus one active prefill chunk, per-lane lookahead cushion, and the
-/// reserved null sentinel block never livelock Group 1:
+/// Scales Group 1's max capacity linearly with `lanes` — including per-lane prefill chunk
+/// headroom — so concurrent paused prefills, deferred SWA pruning, and parked restores at
+/// full sliding window never livelock Group 1:
 /// - `runway = 1 + win_blocks + chunk_blocks + 4`
-/// - `max_blocks = (1 + win_blocks * lanes + chunk_blocks + lanes * 4).max(runway)`
+/// - `max_blocks = (1 + (win_blocks + chunk_blocks + 4) * lanes).max(runway)`
 pub fn swa_pool_block_bounds(
     config: &MuseGlimmerConfig,
     block_size: u32,
@@ -221,15 +223,11 @@ pub fn swa_pool_block_bounds(
     let chunk_blocks = max_chunk.max(bs).div_ceil(bs);
     let lanes_u32 = u32::try_from(lanes.max(1)).unwrap_or(u32::MAX);
     // Runway fits one full active sequence prefilling a chunk + 1 null sentinel + cushion.
-    let runway = 1u32
-        .saturating_add(win_blocks)
-        .saturating_add(chunk_blocks)
-        .saturating_add(4);
-    // Max fits `lanes` concurrent windows + 1 active prefill chunk + null sentinel + lookahead.
+    let per_lane = win_blocks.saturating_add(chunk_blocks).saturating_add(4);
+    let runway = 1u32.saturating_add(per_lane);
+    // Max fits `lanes` concurrent full windows + per-lane prefill chunk + lookahead + 1 null sentinel.
     let max_blocks = 1u32
-        .saturating_add(win_blocks.saturating_mul(lanes_u32))
-        .saturating_add(chunk_blocks)
-        .saturating_add(lanes_u32.saturating_mul(4))
+        .saturating_add(per_lane.saturating_mul(lanes_u32))
         .max(runway);
     (runway, max_blocks)
 }
@@ -352,7 +350,7 @@ pub fn resolve_decode_share(label: &str, raw: Option<f64>) -> Result<f64> {
 /// - Group 0 (13 Global layers, `kv_format`: INT8 default or BF16): elastic extent-grown pool
 ///   from a compact initial runway up to the dynamic budget remainder.
 /// - Group 1 (39 SWA layers, BF16): bounded extent-grown pool sized linearly for `lanes`
-///   concurrent sliding windows + one prefill chunk + null sentinel.
+///   concurrent sliding windows + per-lane prefill chunks + null sentinel.
 /// - Concurrent lanes: searches from `max_lanes` down to `1`, preserving the one-lane context
 ///   window (lanes give way before context shrinks).
 #[allow(clippy::too_many_arguments)]
@@ -493,6 +491,26 @@ pub fn evaluate_muse_plan(
     let global_runway_blocks = pool.runway_blocks.max(1);
     let global_max_blocks = pool.max_blocks.max(global_runway_blocks).max(1);
     let global_extent_blocks = extent_growth_blocks(global_bpb).min(global_max_blocks);
+    // Scale Group 0's upfront initial pool size gently when the dynamic budget is generous
+    // (preserving small-RAM hosts, tight budgets, and `global_runway_blocks` as the compact
+    // pressure shrink floor) so multi-lane deep-context sessions avoid repeated GPU-drain grows.
+    const GENEROUS_DYNAMIC_BUDGET_BYTES: u64 = 8 << 30;
+    const MAX_GENTLE_INITIAL_BYTES: u64 = 1 << 30;
+    let dynamic_target_blocks =
+        if global_bpb > 0 && memory_plan.dynamic_budget_bytes >= GENEROUS_DYNAMIC_BUDGET_BYTES {
+            let target_bytes = MAX_GENTLE_INITIAL_BYTES.min(memory_plan.dynamic_budget_bytes / 16);
+            target_bytes
+                .div_ceil(global_bpb)
+                .min(u64::from(global_max_blocks / 4))
+                .min(u64::from(u32::MAX)) as u32
+        } else {
+            0
+        };
+    let global_initial_blocks = pool
+        .initial_blocks
+        .max(dynamic_target_blocks)
+        .max(global_runway_blocks)
+        .min(global_max_blocks);
     let swa_extent_blocks = if swa_max_blocks > 0 {
         extent_growth_blocks(swa_bpb).min(swa_max_blocks)
     } else {
@@ -506,6 +524,7 @@ pub fn evaluate_muse_plan(
         max_chunk,
         lanes: lanes_u32 as usize,
         global_runway_blocks,
+        global_initial_blocks,
         global_max_blocks,
         global_extent_blocks,
         global_bytes_per_block: global_bpb,

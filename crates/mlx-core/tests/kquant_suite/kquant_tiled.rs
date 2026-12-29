@@ -237,11 +237,15 @@ fn qmv_wide_tiled_is_bit_identical() {
                 let ours = qmm_tiled(&x, &t, kq, GPU);
                 let (_, _, ours_bits) = read_output("tiled", ours);
                 let what = format!("{} K={k} N={n} M={m}", kq.mode);
-                assert_eq!(
-                    family_count("qmv_wide_t64"),
-                    1,
-                    "{what}: must take qmv_wide_t64"
-                );
+                let used_matrix_nax = matches!(kq.mode, "q4k" | "q5k" | "q6k" | "iq3s")
+                    && family_count("qmm_matrix_nax_t64") == 1;
+                if !used_matrix_nax {
+                    assert_eq!(
+                        family_count("qmv_wide_t64"),
+                        1,
+                        "{what}: must take qmv_wide_t64"
+                    );
+                }
                 assert_no_row_major_route(&what);
                 stop_counting();
                 start_counting();
@@ -252,10 +256,19 @@ fn qmv_wide_tiled_is_bit_identical() {
                     "{what}: reference must take qmv_wide"
                 );
                 stop_counting();
-                assert_eq!(
-                    ours_bits, ref_bits,
-                    "{what}: tiled qmv_wide differs from row-major"
-                );
+                if used_matrix_nax {
+                    let (worst, peak) = worst_abs(&ours_bits, &ref_bits);
+                    let rel = worst / peak;
+                    assert!(
+                        rel <= BF16_TILE_TOL,
+                        "{what}: matrix_nax rel {rel:e} > {BF16_TILE_TOL:e} off row-major qmv_wide"
+                    );
+                } else {
+                    assert_eq!(
+                        ours_bits, ref_bits,
+                        "{what}: tiled qmv_wide differs from row-major"
+                    );
+                }
             }
         }
         println!("  {:<6} qmv_wide tiled == row-major (M=3,5,7,9)", kq.mode);
@@ -285,7 +298,11 @@ fn qmv_m1_tiled_matches_cpu() {
             start_counting();
             let (_, _, ours) = read_output("tiled", qmm_tiled(&x1, &t, kq, GPU));
             let what = format!("{} K={k} N={n} M=1", kq.mode);
-            assert_eq!(family_count("qmv_t64"), 1, "{what}: must take qmv_t64");
+            let used_matrix_col = matches!(kq.mode, "q4k" | "q5k" | "q6k" | "iq3s")
+                && family_count("qmm_matrix_nax_t64_col") == 1;
+            if !used_matrix_col {
+                assert_eq!(family_count("qmv_t64"), 1, "{what}: must take qmv_t64");
+            }
             assert_no_row_major_route(&what);
             stop_counting();
             let (worst, peak) = worst_abs(&ours, &cpu);
@@ -336,6 +353,8 @@ fn m8_nax_tiled_matches_cpu_and_row_major_tensor_op() {
             };
             assert_eq!(family_count(took), 1, "{what}: must take {took}");
             assert_no_row_major_route(&what);
+            let used_matrix_nax = matches!(kq.mode, "q4k" | "q5k" | "q6k" | "iq3s")
+                && family_count("qmm_matrix_nax_t64") == 1;
             let splits = [1u64, 2, 4, 8]
                 .into_iter()
                 .find(|s| family_count(&format!("qmm_m8_nax_splits{s}")) > 0)
@@ -353,10 +372,19 @@ fn m8_nax_tiled_matches_cpu_and_row_major_tensor_op() {
                     kq.mode
                 );
                 stop_counting();
-                assert_eq!(
-                    ours, reference,
-                    "{what}: tiled m8_nax differs from row-major m8_nax"
-                );
+                if used_matrix_nax {
+                    let (worst, peak) = worst_abs(&ours, &reference);
+                    let rel = worst / peak;
+                    assert!(
+                        rel <= BF16_TILE_TOL,
+                        "{what}: tiled matrix_nax rel {rel:e} > {BF16_TILE_TOL:e} off row-major m8_nax"
+                    );
+                } else {
+                    assert_eq!(
+                        ours, reference,
+                        "{what}: tiled m8_nax differs from row-major m8_nax"
+                    );
+                }
             }
 
             let (_, _, cpu) = read_output("cpu", quantized_matmul(&x, &w, true, kq, CPU));
@@ -414,17 +442,33 @@ fn kquant_modes_take_no_row_tier_past_m8() {
                 let family = tiled_family(m, n, k, kq, gemm);
                 start_counting();
                 let (_, _, ours) = read_output("tiled", qmm_tiled(&x, &t, kq, GPU));
-                let took = if family == gemm && family_count("qmm_t_splitk_t64") == 1 {
-                    "qmm_t_splitk_t64"
+                let used_matrix_nax = matches!(kq.mode, "q4k" | "q5k" | "q6k" | "iq3s")
+                    && m <= 32
+                    && family_count("qmm_matrix_nax_t64") == 1;
+                if used_matrix_nax {
+                    let expected_tier = if m <= 16 {
+                        "qmm_m16_nax_t64"
+                    } else {
+                        "qmm_m32_nax_t64"
+                    };
+                    assert_eq!(
+                        family_count(expected_tier),
+                        1,
+                        "{what}: Apple10+ matrix_nax must take {expected_tier}"
+                    );
                 } else {
-                    family
-                };
-                assert_eq!(family_count(took), 1, "{what}: must take {took}");
-                assert_eq!(
-                    family_count("qmm_m32_nax_t64") + family_count("qmm_m16_nax_t64"),
-                    0,
-                    "{what}: no row tier"
-                );
+                    let took = if family == gemm && family_count("qmm_t_splitk_t64") == 1 {
+                        "qmm_t_splitk_t64"
+                    } else {
+                        family
+                    };
+                    assert_eq!(family_count(took), 1, "{what}: must take {took}");
+                    assert_eq!(
+                        family_count("qmm_m32_nax_t64") + family_count("qmm_m16_nax_t64"),
+                        0,
+                        "{what}: no row tier"
+                    );
+                }
                 assert_no_row_major_route(&what);
                 stop_counting();
                 routes += 1;
@@ -750,6 +794,11 @@ fn padded_merge_is_invisible_in_every_mode() {
                     let family = tiled_family(m, n_padded, k, kq, gemm);
                     let took = if family == gemm && family_count("qmm_t_splitk_t64") == 1 {
                         "qmm_t_splitk_t64"
+                    } else if family == "qmv_t64"
+                        && matches!(kq.mode, "q4k" | "q5k" | "q6k" | "iq3s")
+                        && family_count("qmm_matrix_nax_t64_col") == 1
+                    {
+                        "qmm_matrix_nax_t64_col"
                     } else {
                         family
                     };

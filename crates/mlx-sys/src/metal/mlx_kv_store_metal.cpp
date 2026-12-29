@@ -46,6 +46,10 @@ const char* kQ6KEmbedBody =
 #include "metal/common/q6k_embed.metal.inc"
     ;
 
+const char* kIQ4XSEmbedBody =
+#include "metal/common/iq4xs_embed.metal.inc"
+    ;
+
 // Zero-size shared-buffer alias preserving `arr.offset()` verbatim, Metal
 // residency, intra-encoder RAW/WAR/WAW barriers, cross-CB fences, tracing,
 // and debug-graph verification while charging 0 to
@@ -902,6 +906,158 @@ class Q6KEmbeddingLookup final : public fast::Custom {
   Dtype out_dtype_;
 };
 
+// Mirrors `IQ4XSEmbedParams` in `iq4xs_embed.metal.inc`.
+struct IQ4XSEmbedParams {
+  uint32_t num_tokens;
+  uint32_t vocab;
+  uint32_t k;
+  uint32_t flags;
+};
+static_assert(sizeof(IQ4XSEmbedParams) == 16, "IQ4XSEmbedParams layout");
+
+MTL::ComputePipelineState* iq4xs_embed_pipeline(metal::Device& device,
+                                                Dtype out_dtype) {
+  auto* library = device.get_library("mlx_node_iq4xs_embed", [] {
+    return std::string(metal::utils()) + kIQ4XSEmbedBody;
+  });
+  const char* name = out_dtype == bfloat16 ? "mlx_node_iq4xs_embed_bf16"
+                     : out_dtype == float16 ? "mlx_node_iq4xs_embed_f16"
+                                            : "mlx_node_iq4xs_embed_f32";
+  return device.get_kernel(name, library);
+}
+
+// 1-dispatch zero-budget IQ4_XS embedding lookup (row-major / Tiled64).
+// Inputs: (ids, w, scales, biases); Output: `[...ids.shape, K]` in `out_dtype`.
+// Binds the large packed table and companion tensors through
+// `zero_budget_alias` so repeated lookups in one CB never charge
+// `buffer_sizes_` or trigger `reason="size"` CB splits.
+class IQ4XSEmbeddingLookup final : public fast::Custom {
+ public:
+  IQ4XSEmbeddingLookup(Stream stream, bool is_tiled64, int k, Dtype out_dtype)
+      : Custom(stream,
+               [](std::vector<array>) -> std::vector<array> {
+                 throw std::runtime_error(
+                     "IQ4XSEmbeddingLookup has no fallback");
+               }),
+        is_tiled64_(is_tiled64),
+        k_(k),
+        out_dtype_(out_dtype) {}
+
+  DEFINE_NAME(IQ4XSEmbeddingLookup)
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto& o = static_cast<const IQ4XSEmbeddingLookup&>(other);
+    return is_tiled64_ == o.is_tiled64_ && k_ == o.k_ &&
+        out_dtype_ == o.out_dtype_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    auto out_shape = inputs[0].shape();
+    out_shape.push_back(k_);
+    return {std::move(out_shape)};
+  }
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("IQ4XSEmbeddingLookup requires Metal");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs,
+                std::vector<array>& outputs) override {
+    const auto& ids_in = inputs[0];
+    const auto& w_in = inputs[1];
+    const auto& scales_in = inputs[2];
+    const auto& biases_in = inputs[3];
+    auto& out = outputs[0];
+
+    if (ids_in.dtype() != int32 && ids_in.dtype() != uint32) {
+      throw std::invalid_argument(
+          "IQ4XSEmbeddingLookup: ids must be int32 or uint32");
+    }
+    if (k_ <= 0 || (k_ % 256) != 0) {
+      throw std::invalid_argument(
+          "IQ4XSEmbeddingLookup: k must be a positive multiple of 256");
+    }
+    if (w_in.ndim() != 2 || w_in.dtype() != uint32 || w_in.shape(0) <= 0 ||
+        w_in.shape(1) != k_ / 8) {
+      throw std::invalid_argument(
+          "IQ4XSEmbeddingLookup: invalid weight shape/dtype");
+    }
+    const int vocab = w_in.shape(0);
+    if (is_tiled64_ && (vocab % 64 != 0)) {
+      throw std::invalid_argument(
+          "IQ4XSEmbeddingLookup: Tiled64 requires vocab % 64 == 0");
+    }
+    if (scales_in.ndim() != 2 || scales_in.dtype() != int8 ||
+        scales_in.shape(0) != vocab || scales_in.shape(1) != k_ / 32) {
+      throw std::invalid_argument(
+          "IQ4XSEmbeddingLookup: requires int8 [vocab, K/32] scales");
+    }
+    if (biases_in.ndim() != 2 || biases_in.dtype() != float16 ||
+        biases_in.shape(0) != vocab || biases_in.shape(1) != k_ / 256) {
+      throw std::invalid_argument(
+          "IQ4XSEmbeddingLookup: requires float16 [vocab, K/256] biases");
+    }
+    if (out.dtype() != bfloat16 && out.dtype() != float16 &&
+        out.dtype() != float32) {
+      throw std::invalid_argument(
+          "IQ4XSEmbeddingLookup: out_dtype must be bfloat16, float16, or float32");
+    }
+
+    out.set_data(allocator::malloc(out.nbytes()));
+    const size_t num_tokens = ids_in.size();
+    if (num_tokens == 0) {
+      return;
+    }
+    if (num_tokens > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+      throw std::invalid_argument("IQ4XSEmbeddingLookup: too many tokens");
+    }
+
+    auto& s = stream();
+    // Ensure row-contiguity BEFORE setting pipeline state because
+    // `contiguous_copy_gpu` dispatches onto the same CommandEncoder.
+    array ids = ensure_row_contiguous_metal(ids_in, s);
+    array w = ensure_row_contiguous_metal(w_in, s);
+    array scales = ensure_row_contiguous_metal(scales_in, s);
+    array biases = ensure_row_contiguous_metal(biases_in, s);
+
+    auto& device = metal::device(s.device);
+    auto& encoder = metal::get_command_encoder(s);
+    auto* pipeline = iq4xs_embed_pipeline(device, out.dtype());
+    encoder.set_compute_pipeline_state(pipeline);
+    encoder.set_input_array(ids, 0);
+    encoder.set_input_array(zero_budget_alias(w), 1);
+    encoder.set_input_array(zero_budget_alias(scales), 2);
+    encoder.set_input_array(zero_budget_alias(biases), 3);
+    encoder.set_output_array(out, 4);
+
+    IQ4XSEmbedParams params{
+        static_cast<uint32_t>(num_tokens),
+        static_cast<uint32_t>(vocab),
+        static_cast<uint32_t>(k_),
+        (is_tiled64_ ? 1u : 0u) | (ids.dtype() == int32 ? 2u : 0u)};
+    encoder.set_bytes(params, 5);
+
+    const uint32_t half_k = static_cast<uint32_t>(k_ / 2);
+    const uint32_t max_tg =
+        static_cast<uint32_t>(pipeline->maxTotalThreadsPerThreadgroup());
+    const uint32_t tg_x =
+        std::min<uint32_t>(256u, std::min<uint32_t>(half_k, max_tg));
+    encoder.dispatch_threads(MTL::Size(half_k, num_tokens, 1),
+                             MTL::Size(tg_x, 1, 1));
+  }
+
+  std::vector<array> vjp(const std::vector<array>&, const std::vector<array>&,
+                         const std::vector<int>&,
+                         const std::vector<array>&) override {
+    throw std::runtime_error("IQ4XSEmbeddingLookup is inference-only");
+  }
+
+ private:
+  bool is_tiled64_;
+  int k_;
+  Dtype out_dtype_;
+};
+
 void expect(bool ok, const char* what) {
   if (!ok) {
     throw std::invalid_argument(std::string("mlx_kv_store_rows: ") + what);
@@ -1367,6 +1523,90 @@ extern "C" mlx_array* mlx_q6k_embedding_lookup(
         {std::move(out_shape)}, {dt},
         std::make_shared<Q6KEmbeddingLookup>(default_stream(Device::gpu),
                                              is_tiled64, k, dt),
+        {ids, w, scales, biases});
+    return reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
+  } catch (const std::exception&) {
+    return nullptr;
+  }
+#else
+  (void)ids_ptr;
+  (void)w_ptr;
+  (void)scales_ptr;
+  (void)biases_ptr;
+  (void)is_tiled64;
+  (void)out_dtype;
+  (void)k;
+  return nullptr;
+#endif
+}
+
+// 1-dispatch zero-budget IQ4_XS embedding lookup on Metal.
+// Returns nullptr on non-Metal hosts or unsupported inputs so the caller can
+// fall back cleanly to `take` + `kquant_dequantize`.
+extern "C" mlx_array* mlx_iq4xs_embedding_lookup(
+    mlx_array* ids_ptr, mlx_array* w_ptr, mlx_array* scales_ptr,
+    mlx_array* biases_ptr, bool is_tiled64, int32_t out_dtype, int32_t k) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!ids_ptr || !w_ptr || !scales_ptr || !biases_ptr) {
+      return nullptr;
+    }
+    if (!metal::is_available() || !(default_device() == Device::gpu)) {
+      return nullptr;
+    }
+    if (k <= 0 || (k % 256) != 0) {
+      return nullptr;
+    }
+    Dtype dt = bfloat16;
+    if (out_dtype == BFLOAT16) {
+      dt = bfloat16;
+    } else if (out_dtype == FLOAT16) {
+      dt = float16;
+    } else if (out_dtype == FLOAT32) {
+      dt = float32;
+    } else {
+      return nullptr;
+    }
+
+    const auto& ids = *reinterpret_cast<array*>(ids_ptr);
+    const auto& w = *reinterpret_cast<array*>(w_ptr);
+    const auto& scales = *reinterpret_cast<array*>(scales_ptr);
+    const auto& biases = *reinterpret_cast<array*>(biases_ptr);
+
+    if (ids.dtype() != int32 && ids.dtype() != uint32) {
+      return nullptr;
+    }
+    if (w.ndim() != 2 || w.dtype() != uint32 || w.shape(0) <= 0 ||
+        w.shape(1) != k / 8) {
+      return nullptr;
+    }
+    const int vocab = w.shape(0);
+    if (is_tiled64 && (vocab % 64 != 0)) {
+      return nullptr;
+    }
+    if (scales.ndim() != 2 || scales.dtype() != int8 ||
+        scales.shape(0) != vocab || scales.shape(1) != k / 32) {
+      return nullptr;
+    }
+    if (biases.ndim() != 2 || biases.dtype() != float16 ||
+        biases.shape(0) != vocab || biases.shape(1) != k / 256) {
+      return nullptr;
+    }
+
+    // Resolve the Metal pipeline inside the FFI exception boundary so
+    // environments with `MLX_METAL_RUNTIME_COMPILE=0` decline cleanly
+    // (returning nullptr) and let callers take the prebuilt gather+dequant
+    // fallback instead of failing later in `eval_gpu`.
+    if (iq4xs_embed_pipeline(metal::device(Device::gpu), dt) == nullptr) {
+      return nullptr;
+    }
+
+    Shape out_shape = ids.shape();
+    out_shape.push_back(k);
+    auto outputs = array::make_arrays(
+        {std::move(out_shape)}, {dt},
+        std::make_shared<IQ4XSEmbeddingLookup>(default_stream(Device::gpu),
+                                               is_tiled64, k, dt),
         {ids, w, scales, biases});
     return reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
   } catch (const std::exception&) {

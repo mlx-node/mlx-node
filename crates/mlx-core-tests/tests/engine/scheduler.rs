@@ -3086,4 +3086,30 @@ mod tests {
             "B=4 steady-state decode/prefill ratio should track 1.05, got {ratio:.4}"
         );
     }
+
+    #[test]
+    fn measured_max_prefill_lanes_one_skips_serial_joiners_while_admission_admits_short_peers() {
+        let mut scheduler = measured_scheduler(262_144, 0.0).with_measured_max_prefill_lanes(1);
+        push_prefill(&mut scheduler, 1, 900, 0);
+        // Admission still allows a short peer whose leader finishes in 1 unit
+        // to admit onto a scheduled lane immediately.
+        assert!(scheduler.serves_candidate(2, 0, 1000, None, 0, false));
+        push_prefill(&mut scheduler, 2, 1000, 0);
+
+        // Execution plan runs ONLY leader 1 (no uncontended serial joiner 2),
+        // so leader 1 can immediately enter decode and emit Token 0 in the next
+        // step instead of stalling behind joiner 2's serial forward pass.
+        let plan = scheduler.build_plan_for_test(None);
+        assert!(!plan.contended);
+        assert_eq!(spans(&plan), vec![(1, 0, 900)]);
+
+        // Step 1 finishes leader 1; step 2 decodes leader 1 beside prefiller 2
+        // (with `decode_share == 0.0` so no decode-only debt step intervenes).
+        let mut exec = timed(100);
+        let plan1 = step(&mut scheduler, &mut exec);
+        assert_eq!(spans(&plan1), vec![(1, 0, 900)]);
+        let plan2 = scheduler.build_plan_for_test(None);
+        assert!(plan2.contended);
+        assert_eq!(spans(&plan2), vec![(1, 900, 901), (2, 0, 1000)]);
+    }
 }

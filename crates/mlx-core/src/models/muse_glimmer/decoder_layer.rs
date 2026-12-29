@@ -399,6 +399,44 @@ impl MuseGlimmerDecoderLayer {
         Ok(MusePendingPostFfn { h_mid, mlp_out })
     }
 
+    /// Paged ragged / multi-lane verify-tree `[sum(query_len), 1, H]` pre-normed
+    /// layer step with wave-hoisted `slot_mapping` and per-lane optional
+    /// `[T_i, 2]` UInt32 `lane_tree_rows` (`ancestors_mask, depth`) for
+    /// `1..=16`-row GPU tree attention.
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub(crate) fn forward_paged_ragged_pre_normed_pending_with_slot_mapping_trees(
+        &self,
+        x: &MxArray,
+        normed_in: &MxArray,
+        adapter: &mut PagedKVCacheAdapter,
+        paged_idx: u32,
+        rows: &[PagedRaggedRow],
+        offsets: &MxArray,
+        window: PagedWindowSlot,
+        preserve_owner_projection_graphs: bool,
+        slot_mapping: Option<(&MxArray, u32)>,
+        lane_tree_rows: &[Option<&MxArray>],
+    ) -> Result<MusePendingPostFfn> {
+        let attn = self
+            .attention
+            .forward_paged_ragged_with_slot_mapping_trees(
+                normed_in,
+                adapter,
+                paged_idx,
+                rows,
+                offsets,
+                window,
+                preserve_owner_projection_graphs,
+                slot_mapping,
+                lane_tree_rows,
+            )?;
+        let (h_mid, normed_ffn) = self.fuse_attn_to_ffn(x, &attn)?;
+        let mlp_out =
+            self.mlp
+                .forward_ragged_rows(&normed_ffn, rows, preserve_owner_projection_graphs)?;
+        Ok(MusePendingPostFfn { h_mid, mlp_out })
+    }
+
     #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) fn forward_paged_ragged(
         &self,

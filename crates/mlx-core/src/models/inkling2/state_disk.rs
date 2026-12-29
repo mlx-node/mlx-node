@@ -2476,7 +2476,7 @@ impl Inkling2StateStore {
         pending_before: Option<EntryId>,
         chain_before: Option<EntryId>,
         state_failed_id: Option<EntryId>,
-        chain_failed_ids: &[Option<EntryId>],
+        chain_failed_ids: &[EntryId],
         ordinary_owed_before: &[EntryId],
     ) -> Vec<EntryId> {
         let mut failed_ids = Vec::new();
@@ -2558,7 +2558,7 @@ impl Inkling2StateStore {
         if let Some(sid) = state_failed_id {
             record_failure(self, sid);
         }
-        for cid in chain_failed_ids.iter().copied().flatten() {
+        for &cid in chain_failed_ids {
             record_failure(self, cid);
         }
         if let Some(cid) = chain_before {
@@ -2712,10 +2712,8 @@ impl Inkling2StateStore {
         }
         // Fallback SSD copy is also gone (e.g. corrupt source pruned during relabel):
         // clear any stale `DiskCopy` metadata before repairing from RAM or removing the entry.
-        if let Some(disk) = self.disk.as_mut()
-            && disk.chain.as_ref().is_some_and(|c| c.id == id)
-        {
-            disk.chain = None;
+        if let Some(disk) = self.disk.as_mut() {
+            disk.engine.cancel_chain_for(id);
         }
         if self.store.get(id).is_some_and(|e| e.disk().is_some()) {
             self.store.set_disk(id, None);
@@ -2908,10 +2906,8 @@ impl Inkling2StateStore {
                 .min_by_key(|entry| (entry.last_used(), entry.id()))
                 .map(Entry::id);
             if let Some(id) = superseded_victim {
-                if let Some(disk) = self.disk.as_mut()
-                    && disk.chain.as_ref().is_some_and(|c| c.id == id)
-                {
-                    disk.chain = None;
+                if let Some(disk) = self.disk.as_mut() {
+                    disk.engine.cancel_chain_for(id);
                 }
                 self.seq_checkpoints.retain(|_, v| *v != id);
                 self.clear_window_tracking(id);
@@ -3070,9 +3066,7 @@ impl Inkling2StateStore {
                 continue;
             }
             if let Some(disk) = self.disk.as_mut() {
-                if disk.chain.as_ref().is_some_and(|c| c.id == id) {
-                    disk.chain = None;
-                }
+                disk.engine.cancel_chain_for(id);
                 disk.engine.erase(&mut self.store, id);
             } else {
                 self.store.remove(id);
@@ -4868,9 +4862,7 @@ impl Inkling2StateStore {
                 let disk_unusable = !pending_same && !disk_restorable;
                 if disk_unusable {
                     if let Some(disk) = self.disk.as_mut() {
-                        if disk.chain.as_ref().is_some_and(|c| c.id == old_id) {
-                            disk.chain = None;
-                        }
+                        disk.engine.cancel_chain_for(old_id);
                         if let Some(copy) = old_disk_copy
                             && copy.landed
                         {
@@ -5052,10 +5044,8 @@ impl Inkling2StateStore {
                 // RAM-only entry (`disk().is_none()`): safe to replace directly in RAM.
                 preserved_head = self.prompt_heads.remove(&old_id);
                 self.seq_checkpoints.retain(|_, v| *v != old_id);
-                if let Some(disk) = self.disk.as_mut()
-                    && disk.chain.as_ref().is_some_and(|c| c.id == old_id)
-                {
-                    disk.chain = None;
+                if let Some(disk) = self.disk.as_mut() {
+                    disk.engine.cancel_chain_for(old_id);
                 }
                 self.clear_window_tracking(old_id);
                 self.clear_upgrade_tracking(old_id);
@@ -5172,9 +5162,7 @@ impl Inkling2StateStore {
             return;
         }
         if let Some(disk) = self.disk.as_mut() {
-            if disk.chain.as_ref().is_some_and(|c| c.id == id) {
-                disk.chain = None;
-            }
+            disk.engine.cancel_chain_for(id);
             if let Some(key) = disk_key {
                 let tier = Arc::clone(&disk.tier);
                 let _ = tier.while_held(|| {
@@ -5242,9 +5230,7 @@ impl Inkling2StateStore {
             return;
         }
         if let Some(disk) = self.disk.as_mut() {
-            if disk.chain.as_ref().is_some_and(|c| c.id == id) {
-                disk.chain = None;
-            }
+            disk.engine.cancel_chain_for(id);
             let tier = Arc::clone(&disk.tier);
             let _ = tier.while_held(|| {
                 tier.manager.remove(&copy.key);
@@ -5406,9 +5392,7 @@ impl Inkling2StateStore {
                 // SSD-only `LabelPromote` whose old blob or Global KV chain was already evicted:
                 // no RAM copy exists to repair it. Clean up the dead entry and drop tracking.
                 if let Some(disk) = self.disk.as_mut() {
-                    if disk.chain.as_ref().is_some_and(|c| c.id == id) {
-                        disk.chain = None;
-                    }
+                    disk.engine.cancel_chain_for(id);
                     disk.tier.manager.remove(&old_copy.key);
                 }
                 self.seq_checkpoints.retain(|_, v| *v != id);
@@ -5426,9 +5410,7 @@ impl Inkling2StateStore {
             // fresh-write path (`chain_owed = true`) so both the upgraded blob AND its missing
             // Global KV chain are repaired before the upgrade is marked complete.
             if let Some(disk) = self.disk.as_mut() {
-                if disk.chain.as_ref().is_some_and(|c| c.id == id) {
-                    disk.chain = None;
-                }
+                disk.engine.cancel_chain_for(id);
                 disk.tier.manager.remove(&old_copy.key);
             }
             self.store.set_disk(id, None);
@@ -5624,9 +5606,7 @@ impl Inkling2StateStore {
         self.clear_upgrade_tracking(id);
         self.prompt_heads.remove(&id);
         if let Some(disk) = self.disk.as_mut() {
-            if disk.chain.as_ref().is_some_and(|c| c.id == id) {
-                disk.chain = None;
-            }
+            disk.engine.cancel_chain_for(id);
             disk.engine.erase(&mut self.store, id);
         } else {
             self.store.remove(id);
@@ -5824,9 +5804,7 @@ impl Inkling2StateStore {
             }
             if let Some(disk) = self.disk.as_mut() {
                 disk.engine.cancel_pending_replacement(id);
-                if disk.chain.as_ref().is_some_and(|c| c.id == id) {
-                    disk.chain = None;
-                }
+                disk.engine.cancel_chain_for(id);
                 if let Some(copy) = disk_copy
                     && copy.landed
                 {
@@ -5854,9 +5832,7 @@ impl Inkling2StateStore {
                     return ReclaimOutcome::Pending;
                 }
                 if let Some(disk) = self.disk.as_mut() {
-                    if disk.chain.as_ref().is_some_and(|c| c.id == id) {
-                        disk.chain = None;
-                    }
+                    disk.engine.cancel_chain_for(id);
                     disk.tier.manager.remove(&copy.key);
                 }
                 self.store.set_disk(id, None);
@@ -6359,7 +6335,7 @@ impl Inkling2StateStore {
             pending_before,
             chain_before,
             state_failed_id,
-            &[out.chain_failed_id],
+            &out.chain_failed_ids,
             &ordinary_owed_before,
         );
         let failed_upgrade = self.reconcile_in_flight_disk_upgrade(state_failed_id);
@@ -6444,7 +6420,7 @@ impl Inkling2StateStore {
                 None,
                 chain_before,
                 None,
-                &[out.failed_id],
+                out.failed_id.as_slice(),
                 &[],
             )
         } else {

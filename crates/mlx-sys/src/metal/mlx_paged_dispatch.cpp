@@ -278,6 +278,51 @@ bool metallib_has_muse_round2_abi(mlx::core::metal::Device& device) {
   return cached_result;
 }
 
+// Validates that the loaded `paged_attn.metallib` carries the Apple10
+// MatmulLaneQuads VerifyTree + single-dispatch batched multi-lane ABI
+// (`muse_verify_attention_batch_{bf16,q8,q8q}_g16_d128` +
+// `muse_verify_attention_batch_reduce_g16_d128`).
+bool metallib_has_muse_verify_abi(mlx::core::metal::Device& device) {
+  auto* lib = get_paged_attn_library(device);
+  static std::mutex mu;
+  static MTL::Library* cached_lib = nullptr;
+  static bool cached_result = false;
+  std::lock_guard<std::mutex> lock(mu);
+  if (lib == cached_lib) {
+    return cached_result;
+  }
+  bool has_q8q = false;
+  bool has_q8 = false;
+  bool has_bf16 = false;
+  bool has_reduce = false;
+  if (lib != nullptr) {
+    auto* names = lib->functionNames();
+    if (names != nullptr) {
+      for (NS::UInteger i = 0; i < names->count(); ++i) {
+        auto* name = names->object<NS::String>(i);
+        if (name != nullptr) {
+          const std::string s(name->utf8String());
+          if (s == "muse_verify_attention_batch_q8q_g16_d128") {
+            has_q8q = true;
+          } else if (s == "muse_verify_attention_batch_q8_g16_d128") {
+            has_q8 = true;
+          } else if (s == "muse_verify_attention_batch_bf16_g16_d128") {
+            has_bf16 = true;
+          } else if (s == "muse_verify_attention_batch_reduce_g16_d128") {
+            has_reduce = true;
+          }
+          if (has_q8q && has_q8 && has_bf16 && has_reduce) {
+            break;
+          }
+        }
+      }
+    }
+  }
+  cached_lib = lib;
+  cached_result = has_q8q && has_q8 && has_bf16 && has_reduce;
+  return cached_result;
+}
+
 MTL::ComputePipelineState* get_prebuilt_kernel(
     mlx::core::metal::Device& device,
     const char* tag,
@@ -3155,6 +3200,7 @@ int64_t build_paged_prefill_attention_pipelines(mlx::core::metal::Device& device
 }
 
 extern "C" int32_t mlx_gpu_architecture_gen();
+extern "C" int mlx_gpu_core_count();
 
 bool paged_prefill_int8_queries_supported(mlx::core::metal::Device& device) {
   return device.mtl_device()->supportsFamily(MTL::GPUFamilyApple10) &&
@@ -3224,8 +3270,55 @@ struct MuseChunkAttnParams {
   uint32_t pass_pages;
   uint32_t has_gate;
   uint32_t gate_row_stride;
+  uint32_t q_tail_float_offset;
+  uint32_t _pad0;
 };
-static_assert(sizeof(MuseChunkAttnParams) == 48, "matches the Metal struct");
+static_assert(sizeof(MuseChunkAttnParams) == 56, "matches the Metal struct");
+
+constexpr size_t kMuseVerifyMaxBatchLanes = 8u;
+
+struct MuseVerifyBatchLane {
+  uint32_t committed_tokens;
+  uint32_t rows;
+  uint32_t q_row_offset;
+  uint32_t out_row_offset;
+  uint32_t gate_row_offset;
+  uint32_t table_entries;
+  uint32_t split_count;
+  uint32_t has_tree;
+  uint32_t tg_start;
+  uint32_t tg_count;
+  uint32_t fused_row_start;
+  uint32_t _pad0;
+  uint64_t partials_float_offset;
+  uint64_t stats_float_offset;
+};
+static_assert(sizeof(MuseVerifyBatchLane) == 64, "matches the Metal struct");
+
+struct MuseVerifyBatchParams {
+  uint32_t num_lanes;
+  uint32_t total_tgs;
+  uint32_t total_fused_rows;
+  uint32_t chunk_stride;
+  uint32_t kv_heads;
+  uint32_t sliding_window;
+  uint32_t has_gate;
+  uint32_t gate_row_stride;
+  MuseVerifyBatchLane lanes[kMuseVerifyMaxBatchLanes];
+};
+static_assert(sizeof(MuseVerifyBatchParams) == 544, "matches the Metal struct");
+
+struct MuseVerifyLaneDispatchSpec {
+  const mlx::core::array* block_table;
+  const mlx::core::array* tree_rows;
+  uint32_t committed_tokens;
+  uint32_t rows;
+  uint32_t q_row_offset;
+  uint32_t out_row_offset;
+  uint32_t gate_row_offset;
+  uint32_t split_count;
+  bool int8_queries;
+};
 
 namespace {
 
@@ -3273,7 +3366,6 @@ void dispatch_muse_chunk_attention(
   constexpr uint32_t kPartRows = 32u;
   constexpr uint32_t kPageTokens = 32u;
   constexpr uint32_t kStepPages = 4u;
-  constexpr uint32_t kChunkPassBytes = 4u << 20; // Splash 4 MiB SLC pass target
 
   const uint32_t kv_heads = params.kv_heads;
   const uint32_t total_fused = params.rows * kGroup;
@@ -3287,17 +3379,44 @@ void dispatch_muse_chunk_attention(
   const uint32_t last_page = (last_pos + 1u + kPageTokens - 1u) / kPageTokens;
   const uint32_t total_pages = last_page > first_page ? (last_page - first_page) : 0u;
 
+  const uint32_t cores = static_cast<uint32_t>(std::max(1, mlx_gpu_core_count()));
   uint32_t chunk_splits = std::max(1u, params.split_count);
+  // Fix SLC multi-pass bug: `prefill_plan` returns `splits = 2..16` for
+  // `rows = 128..1535` (e.g. contended 1024-row prefill), which previously made
+  // `chunk_splits != 1u` disable SLC multi-pass tiling and allocate split-K
+  // workspace + reduce even when `kv_heads * parts` already saturates the GPU.
+  if (kv_heads * parts >= cores * 3u) {
+    chunk_splits = 1u;
+  }
+  // Keep each SLC multi-pass tile within the M5 Max 48 MiB SLC budget:
+  // - Single pass (`passes == 1`) writes BF16 output directly with zero FP32
+  //   `partials` traffic, so up to `4 MiB/KV head` (`512` INT8 pages = `16K`)
+  //   stays single-pass.
+  // - Multi-pass holds `33.55 MiB` FP32 `partials` + `8.25 MiB` non-aliasing
+  //   `q_i8` tail (for `q8q`), leaving `6 MiB` (`3 MiB/KV head` = `384` INT8
+  //   pages) for KV (`33.55 + 8.25 + 6.00 = 47.80 MiB <= 48 MiB` SLC).
+  // - Balanced `ceil` splitting prevents piling up to `2 * target_pages - 1`
+  //   remainder pages onto the final pass while aligning `pass_pages` to
+  //   `kStepPages = 4` with zero empty passes.
+  constexpr uint32_t kSinglePassBytes = 4u << 20;
+  const uint32_t chunk_pass_bytes =
+      (cache_dtype == KvDtype::Int8 && int8_queries) ? (3u << 20) : (4u << 20);
   uint32_t passes = 1u;
   uint32_t pass_pages = 0u;
   if (params.sliding_window == 0u && chunk_splits == 1u && total_pages > 0u) {
     const uint32_t elem_bytes = (cache_dtype == KvDtype::Int8) ? 1u : 2u;
     const uint32_t page_bytes = 2u * kPageTokens * kHeadDim * elem_bytes;
     const uint32_t target_pages =
-        (kChunkPassBytes / page_bytes) / kStepPages * kStepPages;
-    if (target_pages > 0u && total_pages >= 2u * target_pages) {
-      passes = std::min<uint32_t>(255u, total_pages / target_pages);
-      pass_pages = target_pages;
+        (chunk_pass_bytes / page_bytes) / kStepPages * kStepPages;
+    const uint32_t single_pass_pages = std::max(
+        target_pages,
+        (kSinglePassBytes / page_bytes) / kStepPages * kStepPages);
+    if (target_pages > 0u && total_pages > single_pass_pages) {
+      const uint32_t raw_passes =
+          std::min<uint32_t>(255u, (total_pages + target_pages - 1u) / target_pages);
+      const uint32_t raw_per_pass = (total_pages + raw_passes - 1u) / raw_passes;
+      pass_pages = ((raw_per_pass + kStepPages - 1u) / kStepPages) * kStepPages;
+      passes = std::min<uint32_t>(255u, (total_pages + pass_pages - 1u) / pass_pages);
     }
   } else if (total_pages > 0u && chunk_splits > total_pages) {
     chunk_splits = total_pages;
@@ -3307,6 +3426,19 @@ void dispatch_muse_chunk_attention(
       static_cast<int64_t>(kv_heads) * static_cast<int64_t>(parts) *
       static_cast<int64_t>(chunk_splits);
   const int64_t partial_floats = total_slots * kPartRows * kHeadDim;
+  const int64_t stats_floats = total_slots * kPartRows * 2;
+  const int64_t q_parts_total =
+      static_cast<int64_t>(kv_heads) * static_cast<int64_t>(parts);
+  const int64_t q_tail_floats =
+      q_parts_total * kPartRows * (kHeadDim / 4 + 1);
+  const int64_t state_and_stats_floats = partial_floats + stats_floats;
+  uint32_t q_tail_float_offset = 0u;
+  if (cache_dtype == KvDtype::Int8 && int8_queries && passes > 1u &&
+      chunk_splits == 1u &&
+      static_cast<int64_t>(workspace.size()) >=
+          state_and_stats_floats + q_tail_floats) {
+    q_tail_float_offset = static_cast<uint32_t>(state_and_stats_floats);
+  }
   const bool direct_store = (chunk_splits == 1u);
   const float dummy_zero = 0.0f;
 
@@ -3329,7 +3461,9 @@ void dispatch_muse_chunk_attention(
       passes,
       pass_pages,
       (gate != nullptr) ? 1u : 0u,
-      (gate != nullptr) ? gate_row_stride : 0u};
+      (gate != nullptr) ? gate_row_stride : 0u,
+      q_tail_float_offset,
+      0u};
 
   const size_t grid_tgs =
       static_cast<size_t>(kv_heads) * static_cast<size_t>(parts) *
@@ -3385,6 +3519,224 @@ void dispatch_muse_chunk_attention(
 }
 
 } // namespace
+
+void dispatch_muse_verify_attention_batch(
+    mlx::core::metal::CommandEncoder& encoder,
+    mlx::core::metal::Device& device,
+    mlx::core::array& out,
+    mlx::core::array& workspace,
+    const mlx::core::array& q_staged,
+    const mlx::core::array& k_pool,
+    const mlx::core::array& v_pool,
+    const mlx::core::array& k_scale,
+    const mlx::core::array& v_scale,
+    const mlx::core::array* gate,
+    uint32_t gate_row_stride,
+    uint32_t chunk_stride,
+    uint32_t kv_heads,
+    uint32_t sliding_window,
+    KvDtype cache_dtype,
+    const MuseVerifyLaneDispatchSpec* lanes,
+    size_t num_lanes) {
+  constexpr uint32_t kGroup = 16u;
+  constexpr uint32_t kHeadDim = 128u;
+  constexpr uint32_t kPartRows = 32u;
+
+  if (num_lanes == 0 || num_lanes > kMuseVerifyMaxBatchLanes || lanes == nullptr) {
+    throw std::invalid_argument(
+        "[muse_verify_batch] num_lanes must be in 1..=8");
+  }
+
+  struct LaneWsLayout {
+    uint64_t partials_off{0};
+    uint64_t stats_off{0};
+    uint32_t parts{0};
+    uint32_t eff_splits{1};
+  };
+  LaneWsLayout ws_layouts[kMuseVerifyMaxBatchLanes];
+  uint64_t ws_cursor = 0;
+  for (size_t i = 0; i < num_lanes; ++i) {
+    const auto& ln = lanes[i];
+    const uint32_t eff_splits =
+        std::clamp<uint32_t>(ln.split_count, 1u, static_cast<uint32_t>(kPagedVerifyMaxSplits));
+    const uint32_t parts = (ln.rows * kGroup + kPartRows - 1u) / kPartRows;
+    ws_layouts[i].parts = parts;
+    ws_layouts[i].eff_splits = eff_splits;
+    if (eff_splits > 1u || ln.int8_queries) {
+      const uint64_t slots =
+          static_cast<uint64_t>(kv_heads) * static_cast<uint64_t>(parts) *
+          static_cast<uint64_t>(eff_splits);
+      const uint64_t partials_floats = slots * kPartRows * kHeadDim;
+      const uint64_t stats_floats = slots * kPartRows * 2u;
+      ws_layouts[i].partials_off = ws_cursor;
+      ws_layouts[i].stats_off = ws_cursor + partials_floats;
+      ws_cursor += partials_floats + stats_floats;
+    }
+  }
+  if (ws_cursor > 0 && ws_cursor > static_cast<uint64_t>(workspace.size())) {
+    throw std::invalid_argument(
+        "[muse_verify_batch] workspace smaller than required batch partials + stats");
+  }
+
+  const float dummy_zero = 0.0f;
+  const int32_t dummy_bt = 0;
+  const uint64_t dummy_tr = 0ull;
+
+  // Group lanes by `int8_queries` (normally 1 single dispatch for all lanes;
+  // at most 2 dispatches if a mixed wave straddles the INT8 query threshold).
+  for (int q_mode = 0; q_mode < 2; ++q_mode) {
+    const bool want_int8_q = (q_mode == 1);
+    if (want_int8_q && cache_dtype != KvDtype::Int8) {
+      continue;
+    }
+    MuseVerifyBatchParams split_params{};
+    split_params.chunk_stride = chunk_stride;
+    split_params.kv_heads = kv_heads;
+    split_params.sliding_window = sliding_window;
+    split_params.has_gate = (gate != nullptr) ? 1u : 0u;
+    split_params.gate_row_stride = (gate != nullptr) ? gate_row_stride : 0u;
+
+    const mlx::core::array* batch_bt[kMuseVerifyMaxBatchLanes] = {};
+    const mlx::core::array* batch_tr[kMuseVerifyMaxBatchLanes] = {};
+    bool batch_needs_ws = false;
+    bool batch_has_direct_store = false;
+
+    for (size_t i = 0; i < num_lanes; ++i) {
+      const auto& ln = lanes[i];
+      if (ln.int8_queries != want_int8_q) {
+        continue;
+      }
+      const uint32_t slot = split_params.num_lanes++;
+      const uint32_t tg_count =
+          kv_heads * ws_layouts[i].parts * ws_layouts[i].eff_splits;
+      split_params.lanes[slot] = MuseVerifyBatchLane{
+          ln.committed_tokens,
+          ln.rows,
+          ln.q_row_offset,
+          ln.out_row_offset,
+          ln.gate_row_offset,
+          static_cast<uint32_t>(ln.block_table->size()),
+          ws_layouts[i].eff_splits,
+          ln.tree_rows != nullptr ? 1u : 0u,
+          split_params.total_tgs,
+          tg_count,
+          split_params.total_fused_rows,
+          0u,
+          ws_layouts[i].partials_off,
+          ws_layouts[i].stats_off};
+      split_params.total_tgs += tg_count;
+      split_params.total_fused_rows += ln.rows * kGroup;
+      batch_bt[slot] = ln.block_table;
+      batch_tr[slot] = ln.tree_rows;
+      if (ws_layouts[i].eff_splits > 1u || want_int8_q) {
+        batch_needs_ws = true;
+      }
+      if (ws_layouts[i].eff_splits == 1u) {
+        batch_has_direct_store = true;
+      }
+    }
+    if (split_params.num_lanes == 0u) {
+      continue;
+    }
+
+    const char* split_name = (cache_dtype == KvDtype::Int8)
+        ? (want_int8_q ? "muse_verify_attention_batch_q8q_g16_d128"
+                       : "muse_verify_attention_batch_q8_g16_d128")
+        : "muse_verify_attention_batch_bf16_g16_d128";
+    auto* split_pipe =
+        muse_round2_pipeline(device, "muse_verify_attention_batch", split_name);
+    encoder.set_compute_pipeline_state(split_pipe);
+    encoder.set_input_array(q_staged, 0);
+    if (batch_needs_ws) {
+      bind_inplace_pool_output(encoder, workspace, 1);
+    } else {
+      encoder.set_bytes(dummy_zero, 1);
+    }
+    if (batch_has_direct_store) {
+      encoder.set_output_array(out, 2);
+    } else {
+      encoder.set_bytes(dummy_zero, 2);
+    }
+    if (batch_has_direct_store && gate != nullptr) {
+      encoder.set_input_array(*gate, 3);
+    } else {
+      encoder.set_bytes(dummy_zero, 3);
+    }
+    bind_zero_budget_pool_planes(encoder, k_pool, v_pool, k_scale, v_scale);
+    encoder.set_bytes(split_params, 8);
+    for (size_t k = 0; k < kMuseVerifyMaxBatchLanes; ++k) {
+      if (k < split_params.num_lanes && batch_bt[k] != nullptr) {
+        encoder.set_input_array(*batch_bt[k], 9 + static_cast<int>(k));
+      } else {
+        encoder.set_bytes(dummy_bt, 9 + static_cast<int>(k));
+      }
+    }
+    for (size_t k = 0; k < kMuseVerifyMaxBatchLanes; ++k) {
+      if (k < split_params.num_lanes && batch_tr[k] != nullptr) {
+        encoder.set_input_array(*batch_tr[k], 17 + static_cast<int>(k));
+      } else {
+        encoder.set_bytes(dummy_tr, 17 + static_cast<int>(k));
+      }
+    }
+    encoder.dispatch_threadgroups(
+        MTL::Size::Make(static_cast<size_t>(split_params.total_tgs), 1, 1),
+        MTL::Size::Make(128, 1, 1));
+  }
+
+  MuseVerifyBatchParams reduce_params{};
+  reduce_params.chunk_stride = chunk_stride;
+  reduce_params.kv_heads = kv_heads;
+  reduce_params.sliding_window = sliding_window;
+  reduce_params.has_gate = (gate != nullptr) ? 1u : 0u;
+  reduce_params.gate_row_stride = (gate != nullptr) ? gate_row_stride : 0u;
+  for (size_t i = 0; i < num_lanes; ++i) {
+    if (ws_layouts[i].eff_splits <= 1u) {
+      continue;
+    }
+    const auto& ln = lanes[i];
+    const uint32_t slot = reduce_params.num_lanes++;
+    reduce_params.lanes[slot] = MuseVerifyBatchLane{
+        ln.committed_tokens,
+        ln.rows,
+        ln.q_row_offset,
+        ln.out_row_offset,
+        ln.gate_row_offset,
+        static_cast<uint32_t>(ln.block_table->size()),
+        ws_layouts[i].eff_splits,
+        ln.tree_rows != nullptr ? 1u : 0u,
+        0u,
+        0u,
+        reduce_params.total_fused_rows,
+        0u,
+        ws_layouts[i].partials_off,
+        ws_layouts[i].stats_off};
+    reduce_params.total_fused_rows += ln.rows * kGroup;
+  }
+  if (reduce_params.num_lanes == 0u) {
+    return;
+  }
+
+  encoder.barrier();
+  auto* reduce_pipe = muse_round2_pipeline(
+      device,
+      "muse_verify_attention_batch",
+      "muse_verify_attention_batch_reduce_g16_d128");
+  encoder.set_compute_pipeline_state(reduce_pipe);
+  bind_pool_input_zero_budget(encoder, workspace, 0);
+  encoder.set_output_array(out, 1);
+  if (gate != nullptr) {
+    encoder.set_input_array(*gate, 2);
+  } else {
+    encoder.set_bytes(dummy_zero, 2);
+  }
+  encoder.set_bytes(reduce_params, 3);
+  encoder.dispatch_threadgroups(
+      MTL::Size::Make(
+          static_cast<size_t>(kv_heads),
+          static_cast<size_t>(reduce_params.total_fused_rows),
+          1),
+      MTL::Size::Make(128, 1, 1));
+}
 
 void dispatch_paged_prefill_attention_gated(
     mlx::core::metal::CommandEncoder& encoder,
@@ -3477,6 +3829,44 @@ void dispatch_paged_prefill_attention_gated(
     return;
   }
 
+  // Apple10 MatmulLaneQuads M=32 VerifyTree / short-prefill kernel (G=16, D=128,
+  // vLLM block_size=16, 1..=32 rows, both causal and tree-masked).
+  if (group == 16 && head_size == 128 &&
+      params.rows <= 32u &&
+      params.block_size == 16u && !keys_token_major &&
+      paged_prefill_int8_queries_supported(device) &&
+      metallib_has_muse_verify_abi(device)) {
+    MuseVerifyLaneDispatchSpec lane{
+        &block_table,
+        params.has_tree != 0u ? tree_rows : nullptr,
+        params.committed_tokens,
+        params.rows,
+        static_cast<uint32_t>(q_row_offset),
+        /*out_row_offset=*/0u,
+        /*gate_row_offset=*/0u,
+        params.split_count,
+        int8_queries};
+    dispatch_muse_verify_attention_batch(
+        encoder,
+        device,
+        out,
+        workspace,
+        q_staged,
+        k_pool,
+        v_pool,
+        k_scale,
+        v_scale,
+        gate,
+        gate_row_stride,
+        params.chunk_stride,
+        params.kv_heads,
+        params.sliding_window,
+        cache_dtype,
+        &lane,
+        1u);
+    return;
+  }
+
   (void)live_blocks;
   const bool direct_store = has_v2_abi && params.split_count == 1u;
   const PagedPrefillGateParams split_gate_params{
@@ -3491,8 +3881,14 @@ void dispatch_paged_prefill_attention_gated(
             : paged_prefill_split_name(cache_dtype, int8_queries, group, head_size));
     encoder.set_compute_pipeline_state(pipeline);
     encoder.set_input_array(q_staged, 0, q_byte_offset);
-    bind_inplace_pool_output(encoder, workspace, 1);
-    bind_inplace_pool_output(encoder, workspace, 2, partial_floats * 4);
+    if (direct_store && !int8_queries) {
+      const uint32_t zero = 0u;
+      encoder.set_bytes(zero, 1);
+      encoder.set_bytes(zero, 2);
+    } else {
+      bind_inplace_pool_output(encoder, workspace, 1);
+      bind_inplace_pool_output(encoder, workspace, 2, partial_floats * 4);
+    }
     encoder.set_input_array(block_table, 3);
     bind_zero_budget_pool_planes(encoder, k_pool, v_pool, k_scale, v_scale);
     encoder.set_bytes(params, 8);

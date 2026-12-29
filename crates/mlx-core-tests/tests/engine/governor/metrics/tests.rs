@@ -6,6 +6,7 @@ use mlx_core::transformer::paged_kv_cache_adapter::SeqId;
 fn pass(prefill: &[SeqId], decode: bool) -> PassWork {
     PassWork {
         prefill: prefill.to_vec(),
+        prefill_lane_seconds: Vec::new(),
         decode,
         prefill_seconds: 0.0,
         decode_seconds: 0.0,
@@ -21,6 +22,7 @@ fn pass(prefill: &[SeqId], decode: bool) -> PassWork {
 fn prefill_inside_a_gap_is_counted() {
     let work = PassWork {
         prefill: vec![9],
+        prefill_lane_seconds: Vec::new(),
         decode: true,
         prefill_seconds: 0.6,
         decode_seconds: 0.0,
@@ -179,9 +181,9 @@ fn whole_turn_waits_are_claim_wait() {
 
 #[test]
 fn split_holds_attributes_mixed_decode_and_prefill_phases_and_conserves_total() {
-    let assert_holds_close = |got: [(f64, Option<TtftPart>); 2],
-                              want: [(f64, Option<TtftPart>); 2]| {
-        for i in 0..2 {
+    let assert_holds_close = |got: [(f64, Option<TtftPart>); 3],
+                              want: [(f64, Option<TtftPart>); 3]| {
+        for i in 0..3 {
             assert_eq!(got[i].1, want[i].1, "part[{i}]: got={got:?} want={want:?}");
             assert!(
                 (got[i].0 - want[i].0).abs() < 1e-12,
@@ -194,6 +196,7 @@ fn split_holds_attributes_mixed_decode_and_prefill_phases_and_conserves_total() 
     let peer: SeqId = 8;
     let work = PassWork {
         prefill: vec![leader],
+        prefill_lane_seconds: Vec::new(),
         decode: true,
         decode_seconds: 0.040,
         prefill_seconds: 0.110,
@@ -206,6 +209,7 @@ fn split_holds_attributes_mixed_decode_and_prefill_phases_and_conserves_total() 
         [
             (0.040, Some(TtftPart::Decode)),
             (0.110, Some(TtftPart::OwnPrefill)),
+            (0.0, None),
         ],
     );
     let peer_holds = work.split_holds(0.150, Some(peer), false);
@@ -214,6 +218,7 @@ fn split_holds_attributes_mixed_decode_and_prefill_phases_and_conserves_total() 
         [
             (0.040, Some(TtftPart::Decode)),
             (0.110, Some(TtftPart::OtherPrefill)),
+            (0.0, None),
         ],
     );
     assert_holds_close(work.split_holds(0.150, None, false), peer_holds);
@@ -235,6 +240,7 @@ fn split_holds_attributes_mixed_decode_and_prefill_phases_and_conserves_total() 
         [
             (0.040, Some(TtftPart::ClaimWait)),
             (0.110, Some(TtftPart::OwnPrefill)),
+            (0.0, None),
         ],
     );
 
@@ -245,11 +251,13 @@ fn split_holds_attributes_mixed_decode_and_prefill_phases_and_conserves_total() 
         [
             (0.040, Some(TtftPart::Decode)),
             (0.125, Some(TtftPart::OwnPrefill)),
+            (0.0, None),
         ],
     );
 
     let decode_dom_work = PassWork {
         prefill: vec![leader],
+        prefill_lane_seconds: Vec::new(),
         decode: true,
         decode_seconds: 0.110,
         prefill_seconds: 0.040,
@@ -259,6 +267,7 @@ fn split_holds_attributes_mixed_decode_and_prefill_phases_and_conserves_total() 
         [
             (0.125, Some(TtftPart::Decode)),
             (0.040, Some(TtftPart::OwnPrefill)),
+            (0.0, None),
         ],
     );
 
@@ -270,18 +279,75 @@ fn split_holds_attributes_mixed_decode_and_prefill_phases_and_conserves_total() 
         [
             (0.020, Some(TtftPart::Decode)),
             (0.055, Some(TtftPart::OtherPrefill)),
+            (0.0, None),
         ],
     );
-    assert!(((clamped[0].0 + clamped[1].0) - 0.075).abs() < 1e-12);
+    assert!(((clamped[0].0 + clamped[1].0 + clamped[2].0) - 0.075).abs() < 1e-12);
 
     // When either phase duration is zero, falls back to single-interval `holder_of`.
     let unmeasured = pass(&[leader], true);
     assert_holds_close(
         unmeasured.split_holds(0.150, Some(leader), false),
-        [(0.150, Some(TtftPart::OwnPrefill)), (0.0, None)],
+        [
+            (0.150, Some(TtftPart::OwnPrefill)),
+            (0.0, None),
+            (0.0, None),
+        ],
     );
     assert_holds_close(
         unmeasured.split_holds(0.150, Some(peer), false),
-        [(0.150, Some(TtftPart::Decode)), (0.0, None)],
+        [(0.150, Some(TtftPart::Decode)), (0.0, None), (0.0, None)],
     );
+}
+
+#[test]
+fn split_holds_splits_multi_lane_serial_prefill_into_own_and_other_prefill() {
+    let lane_a: SeqId = 1;
+    let lane_b: SeqId = 2;
+    let waiter: SeqId = 3;
+
+    // Pure prefill step where A ran 1.0 s and B ran 2.0 s serially (3.0 s wall).
+    let serial = PassWork {
+        prefill: vec![lane_a, lane_b],
+        prefill_lane_seconds: vec![(lane_a, 1.0), (lane_b, 2.0)],
+        decode: false,
+        prefill_seconds: 3.0,
+        decode_seconds: 0.0,
+    };
+    let a_holds = serial.split_holds(3.0, Some(lane_a), false);
+    assert_eq!(a_holds[0].1, Some(TtftPart::OwnPrefill));
+    assert!((a_holds[0].0 - 1.0).abs() < 1e-12, "{a_holds:?}");
+    assert_eq!(a_holds[1].1, Some(TtftPart::OtherPrefill));
+    assert!((a_holds[1].0 - 2.0).abs() < 1e-12, "{a_holds:?}");
+    assert_eq!(a_holds[2], (0.0, None));
+
+    let b_holds = serial.split_holds(3.0, Some(lane_b), false);
+    assert_eq!(b_holds[0].1, Some(TtftPart::OwnPrefill));
+    assert!((b_holds[0].0 - 2.0).abs() < 1e-12, "{b_holds:?}");
+    assert_eq!(b_holds[1].1, Some(TtftPart::OtherPrefill));
+    assert!((b_holds[1].0 - 1.0).abs() < 1e-12, "{b_holds:?}");
+
+    let w_holds = serial.split_holds(3.0, Some(waiter), false);
+    assert_eq!(w_holds[0].1, Some(TtftPart::OtherPrefill));
+    assert!((w_holds[0].0 - 3.0).abs() < 1e-12, "{w_holds:?}");
+
+    assert!((serial.prefill_beside(lane_a) - 2.0).abs() < 1e-12);
+    assert!((serial.prefill_beside(lane_b) - 1.0).abs() < 1e-12);
+    assert!((serial.prefill_beside(waiter) - 3.0).abs() < 1e-12);
+
+    // Mixed decode + multi-lane serial prefill conserves total across 3 slots.
+    let mixed = PassWork {
+        prefill: vec![lane_a, lane_b],
+        prefill_lane_seconds: vec![(lane_a, 0.2), (lane_b, 0.6)],
+        decode: true,
+        decode_seconds: 0.1,
+        prefill_seconds: 0.8,
+    };
+    let a_mixed = mixed.split_holds(0.9, Some(lane_a), false);
+    assert_eq!(a_mixed[0].1, Some(TtftPart::Decode));
+    assert!((a_mixed[0].0 - 0.1).abs() < 1e-12, "{a_mixed:?}");
+    assert_eq!(a_mixed[1].1, Some(TtftPart::OwnPrefill));
+    assert!((a_mixed[1].0 - 0.2).abs() < 1e-12, "{a_mixed:?}");
+    assert_eq!(a_mixed[2].1, Some(TtftPart::OtherPrefill));
+    assert!((a_mixed[2].0 - 0.6).abs() < 1e-12, "{a_mixed:?}");
 }
