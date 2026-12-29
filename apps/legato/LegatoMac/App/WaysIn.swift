@@ -165,11 +165,12 @@ final class WaysIn {
   private func openSelection() {
     guard !overlay.isOpen, reads == 0 else { return }
     reads += 1
+    let hadMenu = MenuCenter.shared.isOpen
     pill.close()
     Task {
       defer { reads -= 1 }
-      // A copy of the app would go to the panel while that has the keys.
-      if panel.giveUpKeys() { try? await Task.sleep(for: Self.handBack) }
+      // A copy of the app would go to the panel, or to the menu of the pill, while that has the keys.
+      if panel.giveUpKeys() || hadMenu { try? await Task.sleep(for: Self.handBack) }
       do throws(SelectionProblem) {
         let text: DeskText
         if let own = app.ownSelection { text = own } else { text = try await app.desk.selection.read(isAsked: true) }

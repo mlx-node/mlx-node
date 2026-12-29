@@ -58,6 +58,8 @@ struct MenuList: View {
           }
           .mask { fades }
           .onChange(of: model.highlighted) { follow(scroll) }
+          // Rows that came later can stand above the highlighted one.
+          .onChange(of: model.looking) { follow(scroll) }
           .onAppear {
             follow(scroll)
             if let start = model.start { scroll.scrollTo(start, anchor: .center) }
