@@ -73,6 +73,11 @@ export function imessageOnForMode(state: IMessageState, mode: 'chat' | 'work'): 
   return mode === 'chat' ? state.useInChat : state.useInWork;
 }
 
+/** True when Portato may read messages but not send them. While iMessage is off nothing checks that, so it is not said. */
+export function imessageReadOnly(state: IMessageState): boolean {
+  return state.status === 'ready' && state.permissions.checkedAt !== 0 && state.permissions.automation !== 'granted';
+}
+
 /** Pure model for the iMessage row in Settings › Integrations. */
 export function imessageRowModel(
   state: IMessageState | null,
@@ -149,7 +154,7 @@ export function imessageRowModel(
     }
 
     case 'ready': {
-      const canSend = state.permissions.automation === 'granted';
+      const canSend = !imessageReadOnly(state);
       const active = state.useInChat || state.useInWork || state.remoteControl.enabled;
       const badge = !canSend ? IMESSAGE.badgeReadOnly : active ? IMESSAGE.badgeConnected : IMESSAGE.badgeReady;
       let line: IMessageRowLine;

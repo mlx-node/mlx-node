@@ -465,7 +465,7 @@ export type IMessageDraftBlock =
     };
 
 /**
- * What keeps Send from working now from the live iMessage state; null when Send may run (or state is not loaded yet).
+ * What keeps Send from working now from the live iMessage state; null when Send may run (or nothing is known yet).
  * Checks `unavailable` first, then Automation permission for Messages.app.
  */
 export function imessageDraftBlock(state: IMessageState | null): IMessageDraftBlock | null {
@@ -479,7 +479,7 @@ export function imessageDraftBlock(state: IMessageState | null): IMessageDraftBl
       action: null,
     };
   }
-  if (state.permissions.automation !== 'granted') {
+  if (state.permissions.checkedAt !== 0 && state.permissions.automation !== 'granted') {
     const promptable = state.permissions.automation === 'not-determined';
     return {
       kind: 'no-automation',

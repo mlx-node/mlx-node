@@ -52,15 +52,14 @@ import {
 import { IMessageMirror, mergeSyncMessageRows } from '../src/chat/imessage-account/mirror.js';
 import { unixMsToAppleNs } from '../src/chat/imessage-account/normalize.js';
 import {
+  AutomationPermission,
   defaultExecFile,
   type ExecFileError,
   type ExecFileFn,
   PRIVACY_URLS,
   probeAllPermissions,
-  probeAutomationPermission,
   probeContactsPermission,
   probeFullDiskAccess,
-  promptAutomationPermission,
   promptContactsPermission,
 } from '../src/chat/imessage-account/permissions.js';
 import {
@@ -1911,24 +1910,26 @@ describe('permissions.ts TCC probes and prompts', () => {
   }, 5_000);
 
   it('probes and prompts Automation and Contacts via injectable execFileFn', async () => {
-    expect(await probeAutomationPermission(async () => ({ stdout: '0\n', stderr: '' }), 'darwin')).toEqual({
+    const probe = (stdout: string) =>
+      new AutomationPermission({ execFileFn: async () => ({ stdout, stderr: '' }), platform: 'darwin' }).probe();
+    expect(await probe('0\n')).toEqual({
       status: 'granted',
       messagesAppRunning: true,
     });
-    expect(await probeAutomationPermission(async () => ({ stdout: '-1743\n', stderr: '' }), 'darwin')).toEqual({
+    expect(await probe('-1743\n')).toEqual({
       status: 'denied',
       messagesAppRunning: true,
     });
-    expect(await probeAutomationPermission(async () => ({ stdout: '-1744\n', stderr: '' }), 'darwin')).toEqual({
+    expect(await probe('-1744\n')).toEqual({
       status: 'not-determined',
       messagesAppRunning: true,
     });
-    expect(await probeAutomationPermission(async () => ({ stdout: '-600\n', stderr: '' }), 'darwin')).toEqual({
+    expect(await probe('-600\n')).toEqual({
       status: 'not-determined',
       messagesAppRunning: false,
     });
 
-    // promptAutomationPermission launches Messages.app when -600 then prompts
+    // prompt() launches Messages.app when -600 then prompts
     const seqCalls: Array<{ file: string; args: readonly string[] }> = [];
     let step = 0;
     const promptExec: ExecFileFn = async (file, args) => {
@@ -1938,7 +1939,7 @@ describe('permissions.ts TCC probes and prompts', () => {
       if (step === 2) return { stdout: '', stderr: '' }; // open -g -b com.apple.MobileSMS
       return { stdout: '0\n', stderr: '' };
     };
-    const prompted = await promptAutomationPermission(promptExec, 'darwin');
+    const prompted = await new AutomationPermission({ execFileFn: promptExec, platform: 'darwin' }).prompt();
     expect(prompted).toEqual({ status: 'granted', messagesAppRunning: true });
     expect(seqCalls[1]).toEqual({ file: '/usr/bin/open', args: ['-g', '-b', 'com.apple.MobileSMS'] });
 
@@ -1950,15 +1951,18 @@ describe('permissions.ts TCC probes and prompts', () => {
     const dir = makeTempDir('imessage-all-perm-');
     const dbFile = join(dir, 'chat.db');
     writeFileSync(dbFile, 'ok');
+    const execFileFn = vi.fn<ExecFileFn>(async (_f, _a, opts) => ({
+      stdout: opts?.input?.includes('AEDeterminePermissionToAutomateTarget') ? '0\n' : '2\n',
+      stderr: '',
+    }));
+    const automation = new AutomationPermission({ execFileFn, platform: 'darwin' });
     const all = await probeAllPermissions({
       chatDbPath: dbFile,
+      automation,
       platform: 'darwin',
       contactsViaAddressBook: true,
       now: 12345,
-      execFileFn: async (_f, _a, opts) => ({
-        stdout: opts?.input?.includes('AEDeterminePermissionToAutomateTarget') ? '0\n' : '2\n',
-        stderr: '',
-      }),
+      execFileFn,
     });
     expect(all).toEqual({
       fullDiskAccess: 'granted',
@@ -1969,10 +1973,91 @@ describe('permissions.ts TCC probes and prompts', () => {
       checkedAt: 12345,
     });
 
-    const nonMac = await probeAllPermissions({ chatDbPath: dbFile, platform: 'linux', now: 999 });
+    execFileFn.mockClear();
+    const noDb = await probeAllPermissions({
+      chatDbPath: join(dir, 'none.db'),
+      automation,
+      platform: 'darwin',
+      execFileFn,
+    });
+    expect(noDb).toMatchObject({ fullDiskAccess: 'unavailable', automation: 'not-determined', checkedAt: 0 });
+    expect(execFileFn).not.toHaveBeenCalled();
+
+    const nonMac = await probeAllPermissions({ chatDbPath: dbFile, automation, platform: 'linux', now: 999 });
     expect(nonMac.fullDiskAccess).toBe('unavailable');
     expect(nonMac.automation).toBe('unavailable');
     expect(nonMac.contacts).toBe('unavailable');
+  });
+
+  // Mutations: a late question gets a second one beside it; its `osascript` gets a `timeout`; its end is not seen.
+  it('sends Messages no second question while one has no answer, and asks again once it ends', async () => {
+    vi.useFakeTimers();
+    try {
+      const questions: Array<{ input: string; timeout: number | undefined; end: (code: string) => void }> = [];
+      const opened: string[] = [];
+      const automation = new AutomationPermission({
+        platform: 'darwin',
+        execFileFn: (file, args, options) => {
+          if (file === '/usr/bin/open') {
+            opened.push(args.join(' '));
+            return Promise.resolve({ stdout: '', stderr: '' });
+          }
+          return new Promise((resolve) => {
+            questions.push({
+              input: options?.input ?? '',
+              timeout: options?.timeout,
+              end: (stdout) => resolve({ stdout, stderr: '' }),
+            });
+          });
+        },
+      });
+      const none = { status: 'unavailable', messagesAppRunning: false };
+
+      const first = automation.probe();
+      const joined = automation.probe();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await Promise.all([first, joined])).toEqual([none, none]);
+      expect(await automation.probe()).toEqual(none);
+      expect(await automation.prompt()).toEqual(none);
+      expect(questions).toHaveLength(1);
+      expect(questions[0]!.timeout).toBeUndefined();
+      expect(opened).toEqual([]);
+
+      // Messages quits: macOS ends the question with -600, and the next one goes to the new Messages.
+      questions[0]!.end('-600\n');
+      await vi.advanceTimersByTimeAsync(0);
+      const again = automation.probe();
+      expect(questions).toHaveLength(2);
+      questions[1]!.end('-1744\n');
+      expect(await again).toEqual({ status: 'not-determined', messagesAppRunning: true });
+
+      // The macOS dialog is a question too: a probe beside it answers at once with what was last known.
+      const prompted = automation.prompt();
+      questions[2]!.end('-1744\n');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(questions[3]!.input).toContain(', true)');
+      expect(await automation.probe()).toEqual({ status: 'not-determined', messagesAppRunning: true });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(await prompted).toEqual(none);
+      expect(questions).toHaveLength(4);
+      questions[3]!.end('0\n');
+      await vi.advanceTimersByTimeAsync(0);
+      const last = automation.probe();
+      questions[4]!.end('0\n');
+      expect(await last).toEqual({ status: 'granted', messagesAppRunning: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('asks nothing after its signal ended', async () => {
+    const execFileFn = vi.fn<ExecFileFn>(async () => ({ stdout: '0\n', stderr: '' }));
+    const end = new AbortController();
+    const automation = new AutomationPermission({ execFileFn, platform: 'darwin', signal: end.signal });
+    end.abort();
+    expect((await automation.probe()).status).toBe('unavailable');
+    expect((await automation.prompt()).status).toBe('unavailable');
+    expect(execFileFn).not.toHaveBeenCalled();
   });
 });
 

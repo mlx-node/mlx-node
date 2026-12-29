@@ -47,14 +47,13 @@ import { sweepOutbox, validateAttachmentForSend } from './media.js';
 import { IMessageMirror, type ResolvedIMessageTarget } from './mirror.js';
 import { canonicalHandlesEqual, formatLocalDateTime, parseChatGuid, parseDateFilter } from './normalize.js';
 import {
+  AutomationPermission,
   defaultExecFile,
   type ExecFileFn,
   openPrivacyPane,
   PRIVACY_URLS,
   probeAllPermissions,
-  probeAutomationPermission,
   probeFullDiskAccess,
-  promptAutomationPermission,
   promptContactsPermission,
 } from './permissions.js';
 import { IMessageRemoteControl, isChatAuthorizedByPolicy } from './remote-control.js';
@@ -345,6 +344,7 @@ export class IMessageService implements IMessageSource {
   /** For `osascript` calls that only read: `close()` kills them, as Messages can leave a probe without an answer. */
   private readonly execRead: ExecFileFn;
   private readonly readsEnd = new AbortController();
+  private readonly automation: AutomationPermission;
   private readonly drafts: IMessageDraftStore;
   private readonly broker: IMessageBroker;
   private readonly mirror: IMessageMirror;
@@ -375,6 +375,11 @@ export class IMessageService implements IMessageSource {
     this.now = options.now ?? Date.now;
     const exec = options.execFile ?? defaultExecFile;
     this.execRead = (file, args, opts) => exec(file, args, { ...opts, signal: this.readsEnd.signal });
+    this.automation = new AutomationPermission({
+      execFileFn: exec,
+      platform: this.platform,
+      signal: this.readsEnd.signal,
+    });
     this.permissions = initialPermissions(this.platform);
 
     this.drafts = new IMessageDraftStore(
@@ -472,15 +477,17 @@ export class IMessageService implements IMessageSource {
       this.settings = await readIMessageSettings(this.opts.paths.settings);
       if (this.platform !== 'darwin') return;
 
-      const probed = await probeAllPermissions({
-        chatDbPath: this.opts.paths.chatDb,
-        platform: this.platform,
-        execFileFn: this.execRead,
-        now: this.now(),
-      });
-      this.permissions = probed;
+      if (this.isOptedIn()) {
+        this.permissions = await this.probePermissions();
+      } else {
+        // iMessage is off: ask neither Messages nor Contacts until the user turns it on or opens its settings.
+        this.permissions = {
+          ...this.permissions,
+          fullDiskAccess: probeFullDiskAccess(this.opts.paths.chatDb),
+        };
+      }
 
-      if (probed.fullDiskAccess === 'granted') {
+      if (this.permissions.fullDiskAccess === 'granted') {
         if (this.isOptedIn()) {
           this.ensureMirrorOpen();
           await this.refreshContactsLocked();
@@ -693,7 +700,7 @@ export class IMessageService implements IMessageSource {
     // Run the interactive macOS OS prompt OUTSIDE `this.chain` so waiting up to 30s for the user dialog
     // never blocks `fresh()`, `state()`, `setSwitches()`, or Chat/Work session creation.
     if (permission === 'automation') {
-      const res = await promptAutomationPermission(this.opts.execFile, this.platform);
+      const res = await this.automation.prompt();
       if (this.closed) return this.state();
       return this.exclusive(async () => {
         if (this.closed) return this.state();
@@ -714,7 +721,6 @@ export class IMessageService implements IMessageSource {
       this.permissions = {
         ...this.permissions,
         contacts: status,
-        checkedAt: this.now(),
       };
       if (status === 'granted' && this.permissions.fullDiskAccess === 'granted' && this.isOptedIn()) {
         this.ensureMirrorOpen();
@@ -743,7 +749,6 @@ export class IMessageService implements IMessageSource {
       this.permissions = {
         ...this.permissions,
         fullDiskAccess: fda,
-        checkedAt: this.now(),
       };
       if (fda !== 'granted') {
         this.revokeFdaAccessLocked();
@@ -799,12 +804,13 @@ export class IMessageService implements IMessageSource {
         throw new ApiError('E_INTERNAL', 'The iMessage setting could not be saved.');
       }
       this.settings = next;
+      await this.probeFirstTimeLocked();
       if (this.platform === 'darwin' && this.permissions.fullDiskAccess === 'granted') {
         if (this.isOptedIn()) {
           if (!this.mirror.isOpen()) {
             const liveFda = probeFullDiskAccess(this.opts.paths.chatDb);
             if (liveFda !== 'granted') {
-              this.permissions = { ...this.permissions, fullDiskAccess: liveFda, checkedAt: this.now() };
+              this.permissions = { ...this.permissions, fullDiskAccess: liveFda };
               this.revokeFdaAccessLocked();
             } else {
               this.ensureMirrorOpen();
@@ -903,6 +909,7 @@ export class IMessageService implements IMessageSource {
         throw new ApiError('E_INTERNAL', 'The iMessage remote-control setting could not be saved.');
       }
       this.settings = next;
+      await this.probeFirstTimeLocked();
 
       if (!merged.enabled) {
         this.pendingRemoteArm = false;
@@ -946,7 +953,7 @@ export class IMessageService implements IMessageSource {
       const beforeServed = this.servedKey();
       const fda = probeFullDiskAccess(this.opts.paths.chatDb);
       if (fda !== this.permissions.fullDiskAccess) {
-        this.permissions = { ...this.permissions, fullDiskAccess: fda, checkedAt: this.now() };
+        this.permissions = { ...this.permissions, fullDiskAccess: fda };
         if (fda !== 'granted') {
           this.revokeFdaAccessLocked();
         }
@@ -1657,18 +1664,29 @@ export class IMessageService implements IMessageSource {
     this.remoteControl.arm(Math.max(this.mirror.lastRowId(), this.lastRawMaxRowId), this.now());
   }
 
-  private async refreshPermissionsAndSyncLocked(): Promise<void> {
-    const prevFda = this.permissions.fullDiskAccess;
-    const probed = await probeAllPermissions({
+  private probePermissions(): Promise<IMessagePermissions> {
+    return probeAllPermissions({
       chatDbPath: this.opts.paths.chatDb,
+      automation: this.automation,
       platform: this.platform,
       execFileFn: this.execRead,
       contactsViaAddressBook: this.permissions.contactsViaAddressBook,
       now: this.now(),
     });
-    this.permissions = probed;
+  }
 
-    if (probed.fullDiskAccess !== 'granted') {
+  /** Turning iMessage on is the first question when it was off at the start and its settings were not opened. */
+  private async probeFirstTimeLocked(): Promise<void> {
+    if (this.platform !== 'darwin' || this.permissions.checkedAt !== 0 || !this.isOptedIn()) return;
+    this.permissions = await this.probePermissions();
+    if (this.permissions.fullDiskAccess !== 'granted') this.revokeFdaAccessLocked();
+  }
+
+  private async refreshPermissionsAndSyncLocked(): Promise<void> {
+    const prevFda = this.permissions.fullDiskAccess;
+    this.permissions = await this.probePermissions();
+
+    if (this.permissions.fullDiskAccess !== 'granted') {
       this.revokeFdaAccessLocked();
       return;
     }
@@ -1742,7 +1760,7 @@ export class IMessageService implements IMessageSource {
     if (fda === 'granted') {
       if (prevFda !== 'granted') {
         const beforeServed = this.servedKey();
-        this.permissions = { ...this.permissions, fullDiskAccess: fda, checkedAt: this.now() };
+        this.permissions = { ...this.permissions, fullDiskAccess: fda };
         if (openMirror) this.ensureMirrorOpen();
         this.afterServed(beforeServed);
         this.hooks.stateChanged();
@@ -1756,7 +1774,7 @@ export class IMessageService implements IMessageSource {
       return null;
     }
     const beforeServed = this.servedKey();
-    this.permissions = { ...this.permissions, fullDiskAccess: fda, checkedAt: this.now() };
+    this.permissions = { ...this.permissions, fullDiskAccess: fda };
     this.revokeFdaAccessLocked();
     this.afterServed(beforeServed);
     this.hooks.stateChanged();
@@ -1790,7 +1808,7 @@ export class IMessageService implements IMessageSource {
       const fda = probeFullDiskAccess(this.opts.paths.chatDb);
       const fdaChanged = fda !== this.permissions.fullDiskAccess;
       if (fdaChanged) {
-        this.permissions = { ...this.permissions, fullDiskAccess: fda, checkedAt: this.now() };
+        this.permissions = { ...this.permissions, fullDiskAccess: fda };
       }
       if (fda === 'unavailable') {
         this.revokeFdaAccessLocked();
@@ -1821,7 +1839,7 @@ export class IMessageService implements IMessageSource {
       if (!synced) {
         const postFda = probeFullDiskAccess(this.opts.paths.chatDb);
         if (postFda !== this.permissions.fullDiskAccess) {
-          this.permissions = { ...this.permissions, fullDiskAccess: postFda, checkedAt: this.now() };
+          this.permissions = { ...this.permissions, fullDiskAccess: postFda };
         }
         if (postFda === 'unavailable') {
           this.revokeFdaAccessLocked();
@@ -1878,7 +1896,7 @@ export class IMessageService implements IMessageSource {
       const beforeState = this.stateFingerprint();
       const fda = probeFullDiskAccess(this.opts.paths.chatDb);
       if (fda !== 'granted') {
-        this.permissions = { ...this.permissions, fullDiskAccess: fda, checkedAt: this.now() };
+        this.permissions = { ...this.permissions, fullDiskAccess: fda };
         this.revokeFdaAccessLocked();
         this.afterServed(beforeServed);
         this.hooks.stateChanged();
@@ -1892,7 +1910,7 @@ export class IMessageService implements IMessageSource {
   private async refreshAutomationPermission(): Promise<void> {
     if (this.closed || this.platform !== 'darwin') return;
     try {
-      const res = await probeAutomationPermission(this.execRead, this.platform);
+      const res = await this.automation.probe();
       this.permissions = {
         ...this.permissions,
         automation: res.status === 'unavailable' ? 'denied' : res.status,
