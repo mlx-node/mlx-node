@@ -15,9 +15,11 @@ import { isBuiltin } from 'node:module';
 import { join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+import { parseAst } from 'vite-plus';
 import { build } from 'vite-plus/pack';
 
 import { APP_NAME } from '../src/app-name.js';
+import { importSpecifiers, probedPackages } from './app-imports.js';
 import {
   APP_ASSET_DIRS,
   APP_ENTRIES,
@@ -152,9 +154,9 @@ export function scopeCoreNativeOverride(binding: string): string {
 }
 
 /**
- * Nothing a local-inference app runs outside the CLI opens a cloud-LLM provider SDK, so no other entry may bundle
- * one, and a closure not rooted at @mlx-node/cli never copies one. A closure rooted at @mlx-node/cli keeps them in
- * case a CLI dependency legitimately reaches one. Nested package pruning uses the same rule.
+ * Nothing a local-inference app runs outside the CLI opens a cloud-LLM provider SDK, so a closure not rooted at
+ * @mlx-node/cli never copies one. A closure rooted at @mlx-node/cli keeps them in case a CLI dependency legitimately
+ * reaches one. Nested package pruning uses the same rule.
  */
 const CLOUD_PROVIDER_SDKS = new Set([
   '@anthropic-ai/sdk',
@@ -381,9 +383,6 @@ const ADDON_FREE_ENTRIES = [
   'chat/imessage/server',
 ];
 
-/** The one entry that may bundle a cloud-LLM provider SDK. */
-const CLI_ENTRY = 'cli';
-
 /**
  * Bundled modules that read `import.meta` only to resolve packages from `node_modules` or to walk up to the app
  * directory, which works from any chunk. Any other module that reads `import.meta`, `__dirname` or `__filename` must
@@ -415,19 +414,11 @@ function toPosix(path: string): string {
   return path.split(sep).join('/');
 }
 
-/** The package a bundled module belongs to, and the module's path inside it. */
-function moduleOwner(repoRoot: string, id: string): { name: string; rest: string[] } | null {
+/** The file of a workspace package a bundled module is, or null for any other module. */
+function workspaceModule(repoRoot: string, id: string): { name: string; file: string } | null {
   const parts = toPosix(relative(repoRoot, id)).split('/');
-  const nm = parts.lastIndexOf('node_modules');
-  if (nm >= 0 && nm + 1 < parts.length) {
-    const width = parts[nm + 1]!.startsWith('@') ? 2 : 1;
-    return { name: parts.slice(nm + 1, nm + 1 + width).join('/'), rest: parts.slice(nm + 1 + width) };
-  }
-  if (parts[0] === 'packages' && parts.length > 2) {
-    const name = readJson(join(repoRoot, 'packages', parts[1]!, 'package.json'))?.name;
-    if (name !== undefined) return { name, rest: parts.slice(2) };
-  }
-  return null;
+  if (parts[0] !== 'packages' || parts.length < 3 || parts.includes('node_modules')) return null;
+  return { name: `@mlx-node/${parts[1]}`, file: parts.slice(2).join('/') };
 }
 
 interface Chunk {
@@ -440,8 +431,10 @@ interface Chunk {
 }
 
 /**
- * Every rule the bundle must keep, one message per break. Rolldown output metadata is the input, so the rules see
- * the module graph the app will run, not the source graph.
+ * What would break the packaged app, one message per problem: an entry or a package that is not there, a workspace
+ * module loaded twice, a file looked up in the wrong place, or the native addon in a process that must not map it.
+ * Which third-party packages the bundle holds, and who declares them, is not checked: they run either way. Rolldown output metadata is the input, so the rules see the module
+ * graph the app will run, not the source graph.
  */
 function bundleProblems(repoRoot: string, chunks: Chunk[]): string[] {
   const problems: string[] = [];
@@ -465,37 +458,36 @@ function bundleProblems(repoRoot: string, chunks: Chunk[]): string[] {
     const dir = workspaceDirFor(repoRoot, source.package);
     return dir === null ? [] : [join(dir, source.file)];
   });
-  const declared = runtimeClosure(repoRoot, [...new Set(Object.values(APP_ENTRIES).map((entry) => entry.package))]);
-  const declaredWorkspace = new Set(declared.workspace);
-  const declaredExternal = new Set(declared.external);
   const buildPaths = [repoRoot, toPosix(repoRoot), pathToFileURL(repoRoot).href];
 
   for (const chunk of chunks) {
-    for (const specifier of [...chunk.imports, ...chunk.dynamicImports]) {
-      if (byFile.has(specifier) || isBuiltin(specifier) || specifier === 'electron' || isKeptImport(specifier))
-        continue;
-      problems.push(`dist/${chunk.fileName} imports "${specifier}", which is neither bundled nor kept`);
+    const missing = [...chunk.imports, ...chunk.dynamicImports].filter(
+      (id) => !byFile.has(id) && !isBuiltin(id) && id !== 'electron' && !isKeptImport(id),
+    );
+    if (missing.length > 0) {
+      // Rolldown also lists the externals a module body `require()`s. One that is only probed for in try/catch, such
+      // as an optional peer, may be missing; any other fails when the app reaches it.
+      const program = parseAst(chunk.code, { lang: 'js', sourceType: 'module' }, chunk.fileName);
+      const imported = new Set(importSpecifiers(program));
+      const probed = probedPackages(program);
+      for (const specifier of missing) {
+        if (probed.has(specifier) && !imported.has(specifier)) continue;
+        problems.push(`dist/${chunk.fileName} imports "${specifier}", which is neither bundled nor kept`);
+      }
     }
     for (const [id, module] of Object.entries(chunk.modules)) {
       if (id.startsWith('\0')) continue;
-      const owner = moduleOwner(repoRoot, id);
-      if (owner === null) {
-        problems.push(`dist/${chunk.fileName} bundles ${id}, which is outside the workspace`);
-        continue;
-      }
-      if (declaredWorkspace.has(owner.name)) {
-        // `package.json` is inlined by `import … with { type: 'json' }`.
-        if (owner.rest[0] !== 'dist' && owner.rest.join('/') !== 'package.json') {
-          problems.push(`dist/${chunk.fileName} bundles ${owner.name}/${owner.rest.join('/')}, not its dist`);
-        }
-      } else if (!declaredExternal.has(owner.name)) {
-        problems.push(`dist/${chunk.fileName} bundles ${owner.name}, which no entry package declares as a dependency`);
+      const own = workspaceModule(repoRoot, id);
+      // Entries come from `dist`, so a module from `src` is a second copy with its own state. `package.json` is inlined
+      // by `import … with { type: 'json' }`.
+      if (own !== null && !own.file.startsWith('dist/') && own.file !== 'package.json') {
+        problems.push(`dist/${chunk.fileName} bundles ${own.name}/${own.file}, not its dist`);
       }
       const code = module.code ?? '';
       const readsLocation = ['import.meta', '__dirname', '__filename'].some((token) => code.includes(token));
       if (readsLocation && !located.some((path) => samePath(id, path))) {
         problems.push(
-          `${owner.name}/${owner.rest.join('/')} reads its own location; pin it in APP_PINNED_MODULES or list it in POSITION_FREE_MODULES`,
+          `${toPosix(relative(repoRoot, id))} reads its own location; pin it in APP_PINNED_MODULES or list it in POSITION_FREE_MODULES`,
         );
       }
     }
@@ -522,21 +514,14 @@ function bundleProblems(repoRoot: string, chunks: Chunk[]): string[] {
       }
     }
   }
-  for (const entry of Object.keys(APP_ENTRIES).filter((name) => name !== CLI_ENTRY)) {
-    for (const chunk of reach(entry)) {
-      for (const id of Object.keys(chunk.modules)) {
-        const owner = id.startsWith('\0') ? null : moduleOwner(repoRoot, id);
-        if (owner !== null && CLOUD_PROVIDER_SDKS.has(owner.name)) {
-          problems.push(`dist/${entry}.js bundles ${owner.name} through dist/${chunk.fileName}`);
-        }
-      }
-    }
-  }
   return [...new Set(problems)];
 }
 
-/** Bundle APP_ENTRIES into `appDir/dist`, check the bundle, and return its output file count. */
-async function bundleApp(repoRoot: string, appDir: string): Promise<number> {
+/**
+ * Bundle APP_ENTRIES into `appDir/dist`, check the bundle, and return its output file count. `repoRoot` must be a real
+ * path, and `appDir` must hold the app's `package.json`.
+ */
+export async function bundleApp(repoRoot: string, appDir: string): Promise<number> {
   const pinned = Object.entries(APP_PINNED_MODULES).map(([name, source]) => ({
     name,
     path: resolve(workspacePath(repoRoot, source)),

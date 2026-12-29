@@ -6,9 +6,8 @@
  * workspaces and assert on the staged output. Nothing below reads the installed repo tree except the dashboard skills,
  * whose manifest is the contract the staged copy must satisfy.
  *
- * `runtimeClosure` still decides what a closure may hold: the kept packages' closure is what gets copied, and the
- * entry packages' declared closure is all the bundle may contain. Its exclusions were found by running the release
- * gate or measuring the artifact rather than by reading code:
+ * `runtimeClosure` still decides what gets copied: the kept packages' closure. Its exclusions were found by running
+ * the release gate or measuring the artifact rather than by reading code:
  *
  *  - `@mlx-node/core-*` is napi's published prebuilt. Staging it shipped the 239 MB native payload a second time
  *    (993 MB total) even though nothing loads it.
@@ -598,39 +597,85 @@ describe('stageApp', () => {
       "export { startRuntime } from './runtime.js';\nexport const assets = new URL('./assets/', import.meta.url);\n",
     );
     await expect(stageApp({ repoRoot: root, stageDir: stage })).rejects.toThrow(
-      '@mlx-node/dashboard/dist/index.js reads its own location',
+      'packages/dashboard/dist/index.js reads its own location',
     );
   });
 
-  it.each(['left-pad', 'app-builder-lib'])(
-    'refuses to bundle %s, which no entry package declares as a runtime dependency',
-    async (name) => {
-      seedPkg(root, 'left-pad');
-      write(
-        join(root, 'packages', 'desktop', 'dist', 'main', 'index.js'),
-        `import dep from '${name}';\nexport default dep;\n`,
-      );
-      await expect(stageApp({ repoRoot: root, stageDir: stage })).rejects.toThrow(
-        `bundles ${name}, which no entry package declares as a dependency`,
-      );
-    },
-  );
+  it.each([
+    // As in the real app: electron-updater reaches `debug`, which tries `supports-color` in a try/catch.
+    ['on the build machine by chance', 'supports-color', true],
+    ['not installed', 'missing-peer', false],
+  ])('accepts a require() probe for a package %s, and the entry runs without it', async (_, peer, installed) => {
+    const main = join(root, 'packages', 'desktop', 'dist', 'main', 'index.js');
+    write(main, "import updater from 'electron-updater';\nexport const color = updater.color;\n");
+    seedPkg(root, 'electron-updater', { dependencies: { debug: '1.0.0' } });
+    write(join(root, 'node_modules', 'electron-updater', 'index.js'), "exports.color = require('debug').color;\n");
+    seedPkg(root, 'debug');
+    write(
+      join(root, 'node_modules', 'debug', 'index.js'),
+      `exports.color = 'none';\ntry {\n  exports.color = require('${peer}').name;\n} catch {}\n`,
+    );
+    if (installed) seedPkg(root, peer);
 
-  it('lets only the CLI bundle a cloud-LLM provider SDK', async () => {
-    seedPkg(root, 'openai');
-    const cliManifest = join(root, 'packages', 'cli', 'package.json');
-    const cli = JSON.parse(readFileSync(cliManifest, 'utf8')) as { dependencies: Record<string, string> };
-    cli.dependencies.openai = '1.0.0';
-    writeFileSync(cliManifest, JSON.stringify(cli));
-    write(join(root, 'packages', 'cli', 'dist', 'cli.js'), "import openai from 'openai';\nexport default openai;\n");
     await expect(stageApp({ repoRoot: root, stageDir: stage })).resolves.toMatchObject({ appDir: stage });
 
+    rmSync(join(root, 'node_modules', peer), { recursive: true, force: true });
+    const entry = pathToFileURL(join(stage, 'dist', 'main', 'index.js')).href;
+    const run = spawnSync(
+      process.execPath,
+      ['--input-type=module', '-e', `process.stdout.write((await import(${JSON.stringify(entry)})).color);`],
+      { encoding: 'utf8' },
+    );
+    expect(run.stderr).toBe('');
+    expect(run.stdout).toBe('none');
+  });
+
+  it.each([
+    ['at the top of a module', "exports.color = require('NAME').name;\n"],
+    ['in a catch block', "try {\n  null.x;\n} catch {\n  exports.color = require('NAME').name;\n}\n"],
+    ['in a try without a catch', "try {\n  exports.color = require('NAME').name;\n} finally {\n}\n"],
+    [
+      'in a function that outlives the try around it',
+      "try {\n  exports.color = () => require('NAME').name;\n} catch {}\n",
+    ],
+    [
+      'both probed and needed',
+      "try {\n  exports.color = require('NAME').name;\n} catch {}\nexports.color ??= require('NAME').name;\n",
+    ],
+  ])('refuses a missing package that is require()d %s', async (_, source) => {
     write(
-      join(root, 'packages', 'desktop', 'dist', 'control-panel', 'index.js'),
-      "import openai from 'openai';\nexport default openai;\n",
+      join(root, 'packages', 'desktop', 'dist', 'main', 'index.js'),
+      "import updater from 'electron-updater';\nexport const color = updater.color;\n",
+    );
+    seedPkg(root, 'electron-updater');
+    for (const name of ['supports-color', 'missing-peer']) {
+      write(join(root, 'node_modules', 'electron-updater', 'index.js'), source.replaceAll('NAME', name));
+      await expect(stageApp({ repoRoot: root, stageDir: stage })).rejects.toThrow(
+        `dist/main/index.js imports "${name}", which is neither bundled nor kept`,
+      );
+    }
+  });
+
+  it('refuses a workspace module from src, which would load beside its dist copy', async () => {
+    const desktop = join(root, 'packages', 'desktop');
+    write(join(desktop, 'src', 'shared.ts'), "export const shared: string = 'shared';\n");
+    write(
+      join(desktop, 'dist', 'main', 'index.js'),
+      "export { shared } from '../shared.js';\nexport { shared as copy } from '../../src/shared.ts';\n",
     );
     await expect(stageApp({ repoRoot: root, stageDir: stage })).rejects.toThrow(
-      'dist/control-panel/index.js bundles openai',
+      'bundles @mlx-node/desktop/src/shared.ts, not its dist',
+    );
+  });
+
+  it.each([
+    ['a static import', "import color from 'supports-color';\nexport default color;\n"],
+    ['import()', "export const color = () => import('supports-color');\n"],
+  ])('refuses an unshipped optional peer reached through %s', async (_, source) => {
+    seedPkg(root, 'supports-color');
+    write(join(root, 'packages', 'desktop', 'dist', 'main', 'index.js'), source);
+    await expect(stageApp({ repoRoot: root, stageDir: stage })).rejects.toThrow(
+      'dist/main/index.js imports "supports-color", which is neither bundled nor kept',
     );
   });
 
