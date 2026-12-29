@@ -1,4 +1,4 @@
-//! Adapter bridging HuggingFace `tokenizers::Tokenizer` into `toktrie::TokEnv`.
+//! Adapter bridging HuggingFace [`Tokenizer`] into `toktrie::TokEnv`.
 //!
 //! Qwen3 / Qwen3.5 and other GPT-2 family models use ByteLevel BPE where
 //! vocabulary strings encode raw bytes through the standard 256-entry
@@ -7,12 +7,12 @@
 //! multi-byte codepoints), which `llguidance` and `toktrie` require for exact
 //! byte-level constrained decoding.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::errors::{ClairicError, Result};
-use serde_json::Value;
-use tokenizers::Tokenizer;
+use mlx_tokenizer::decoders::Decoder;
+use mlx_tokenizer::pipeline::PieceNormalizer;
+use mlx_tokenizer::{ReplacePattern, Tokenizer, byte_level_byte};
 use toktrie::{TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 
 /// Tokenizer-to-bytes decoding strategy inferred from the HF tokenizer pipeline.
@@ -26,7 +26,7 @@ enum DecodeMode {
     Raw,
 }
 
-/// `toktrie::TokenizerEnv` backed by a HuggingFace `tokenizers::Tokenizer`.
+/// `toktrie::TokenizerEnv` backed by a HuggingFace [`Tokenizer`].
 pub struct HfTokEnv {
     tokenizer: Arc<Tokenizer>,
     trie: TokTrie,
@@ -48,7 +48,7 @@ impl TokenizerEnv for HfTokEnv {
         self.trie.tokenize_with_greedy_fallback(s, |text| {
             self.tokenizer
                 .encode(text, false)
-                .map(|enc| enc.get_ids().to_vec())
+                .map(|enc| enc.ids().to_vec())
                 .unwrap_or_else(|_| self.trie.greedy_tokenize(text.as_bytes()))
         })
     }
@@ -62,124 +62,56 @@ impl TokenizerEnv for HfTokEnv {
     }
 }
 
-fn is_byte_level_self_mapped(byte: u8) -> bool {
-    matches!(byte, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF)
-}
-
-/// Build the inverse GPT-2 ByteLevel unicode-char -> raw byte table.
-pub(crate) fn build_byte_level_char_map() -> HashMap<char, u8> {
-    let mut map = HashMap::with_capacity(256);
-    let mut next_codepoint: u32 = 0x100;
-    for byte in 0..=255u8 {
-        if is_byte_level_self_mapped(byte) {
-            map.insert(char::from(byte), byte);
-        } else {
-            if let Some(ch) = char::from_u32(next_codepoint) {
-                map.insert(ch, byte);
-            }
-            next_codepoint += 1;
-        }
+fn detect_decode_mode(tokenizer: &Tokenizer) -> DecodeMode {
+    if tokenizer.is_byte_level() {
+        return DecodeMode::ByteLevel;
     }
-    map
-}
-
-fn inspect_pipeline_json(val: &Value) -> Option<DecodeMode> {
-    let ty = val.get("type").and_then(Value::as_str);
-    match ty {
-        Some("ByteLevel") => return Some(DecodeMode::ByteLevel),
-        Some("ByteFallback") => return Some(DecodeMode::ByteFallback { space_char: '▁' }),
-        Some("Metaspace") => {
-            let space_char = val
-                .get("replacement")
-                .and_then(Value::as_str)
-                .and_then(|s| s.chars().next())
-                .unwrap_or('▁');
-            return Some(DecodeMode::ByteFallback { space_char });
-        }
-        Some("Sequence") => {
-            let children = val
-                .get("decoders")
-                .or_else(|| val.get("pretokenizers"))
-                .and_then(Value::as_array);
-            if let Some(items) = children {
-                let mut is_byte_fallback = false;
-                let mut space_char = '▁';
-                for item in items {
-                    match item.get("type").and_then(Value::as_str) {
-                        Some("ByteLevel") => return Some(DecodeMode::ByteLevel),
-                        Some("ByteFallback") => is_byte_fallback = true,
-                        Some("Metaspace") => {
-                            is_byte_fallback = true;
-                            if let Some(ch) = item
-                                .get("replacement")
-                                .and_then(Value::as_str)
-                                .and_then(|s| s.chars().next())
-                            {
-                                space_char = ch;
-                            }
-                        }
-                        Some("Replace")
-                            if item.get("content").and_then(Value::as_str) == Some(" ") =>
-                        {
-                            if let Some(pattern) = item
-                                .get("pattern")
-                                .and_then(|p| p.get("String"))
-                                .and_then(Value::as_str)
-                            {
-                                let mut chars = pattern.chars();
-                                if let (Some(ch), None) = (chars.next(), chars.next()) {
-                                    space_char = ch;
-                                    is_byte_fallback = true;
-                                }
-                            }
-                        }
-                        _ => {}
+    let mut mode = DecodeMode::Raw;
+    let decoders = match tokenizer.get_decoder() {
+        Some(Decoder::Sequence(decoders)) => decoders.as_slice(),
+        Some(decoder) => std::slice::from_ref(decoder),
+        None => &[],
+    };
+    for decoder in decoders {
+        match decoder {
+            Decoder::ByteLevel(_) => return DecodeMode::ByteLevel,
+            Decoder::ByteFallback(_) if mode == DecodeMode::Raw => {
+                mode = DecodeMode::ByteFallback { space_char: '▁' };
+            }
+            Decoder::Metaspace(metaspace) => {
+                mode = DecodeMode::ByteFallback {
+                    space_char: metaspace.get_replacement(),
+                };
+            }
+            Decoder::Replace(replace) if replace.content() == " " => {
+                if let ReplacePattern::String(pattern) = replace.pattern() {
+                    let mut chars = pattern.chars();
+                    if let (Some(space_char), None) = (chars.next(), chars.next()) {
+                        mode = DecodeMode::ByteFallback { space_char };
                     }
                 }
-                if is_byte_fallback {
-                    return Some(DecodeMode::ByteFallback { space_char });
-                }
             }
+            _ => {}
         }
-        _ => {}
     }
-    None
+    if mode == DecodeMode::Raw
+        && let Some(PieceNormalizer::Metaspace(metaspace)) = tokenizer.get_piece_normalizer()
+    {
+        mode = DecodeMode::ByteFallback {
+            space_char: metaspace.delimiter(),
+        };
+    }
+    mode
 }
 
-fn detect_decode_mode(tokenizer: &Tokenizer) -> DecodeMode {
-    if let Some(decoder) = tokenizer.get_decoder()
-        && let Ok(val) = serde_json::to_value(decoder)
-        && let Some(mode) = inspect_pipeline_json(&val)
-    {
-        return mode;
-    }
-    if let Some(pre_tok) = tokenizer.get_pre_tokenizer()
-        && let Ok(val) = serde_json::to_value(pre_tok)
-        && let Some(mode) = inspect_pipeline_json(&val)
-    {
-        return mode;
-    }
-    DecodeMode::Raw
-}
-
-fn decode_vocab_token(
-    tok_str: &str,
-    mode: DecodeMode,
-    byte_level_map: &HashMap<char, u8>,
-) -> Vec<u8> {
+fn decode_vocab_token(tok_str: &str, mode: DecodeMode) -> Vec<u8> {
     match mode {
-        DecodeMode::ByteLevel => {
-            let mut bytes = Vec::with_capacity(tok_str.len());
-            for ch in tok_str.chars() {
-                if let Some(&b) = byte_level_map.get(&ch) {
-                    bytes.push(b);
-                } else {
-                    // Fallback if a non-ByteLevel control string appears in base vocab.
-                    return tok_str.as_bytes().to_vec();
-                }
-            }
-            bytes
-        }
+        // Fallback if a non-ByteLevel control string appears in base vocab.
+        DecodeMode::ByteLevel => tok_str
+            .chars()
+            .map(byte_level_byte)
+            .collect::<Option<Vec<u8>>>()
+            .unwrap_or_else(|| tok_str.as_bytes().to_vec()),
         DecodeMode::ByteFallback { space_char } => {
             if tok_str.len() == 6
                 && tok_str.starts_with("<0x")
@@ -194,7 +126,7 @@ fn decode_vocab_token(
     }
 }
 
-/// Build a `toktrie::TokEnv` directly from a HuggingFace `tokenizers::Tokenizer`.
+/// Build a `toktrie::TokEnv` directly from a HuggingFace [`Tokenizer`].
 ///
 /// * `vocab_size`: Model vocabulary size (may be larger than the tokenizer's
 ///   vocab when model embeddings are padded, e.g. Qwen3 151,936 vs 151,669).
@@ -230,17 +162,11 @@ pub fn build_tok_env(
     }
 
     let mode = detect_decode_mode(&tokenizer);
-    let byte_level_map = if mode == DecodeMode::ByteLevel {
-        build_byte_level_char_map()
-    } else {
-        HashMap::new()
-    };
 
     let mut words: Vec<Vec<u8>> = vec![Vec::new(); vocab_size];
     let mut is_added = vec![false; vocab_size];
 
-    let added_decoder = tokenizer.get_added_vocabulary().get_added_tokens_decoder();
-    for (&id, added) in added_decoder {
+    for (&id, added) in tokenizer.added_tokens() {
         let idx = id as usize;
         if idx >= vocab_size {
             continue;
@@ -258,7 +184,7 @@ pub fn build_tok_env(
         if idx >= vocab_size || is_added[idx] {
             continue;
         }
-        words[idx] = decode_vocab_token(&tok_str, mode, &byte_level_map);
+        words[idx] = decode_vocab_token(&tok_str, mode);
     }
 
     let info = TokRxInfo::new(vocab_size as u32, eos_token_id);
@@ -314,12 +240,15 @@ mod tests {
         // Build a ByteLevel tokenizer with `<|im_end|>` added token (like Qwen3/Qwen3.5)
         // by cloning the real clef tokenizer and adding `<|im_end|>` + `<|endoftext|>`.
         let path = clef_tokenizer_path();
-        let mut tok = Tokenizer::from_file(&path).expect("load clef tokenizer.json");
-        tok.add_special_tokens([
-            tokenizers::AddedToken::from("<|endoftext|>", true),
-            tokenizers::AddedToken::from("<|im_end|>", true),
-        ])
-        .expect("add special tokens");
+        let bytes = std::fs::read(&path).expect("read clef tokenizer.json");
+        let tok = mlx_tokenizer::TokenizerSpec::from_bytes(bytes)
+            .expect("parse clef tokenizer.json")
+            .added_tokens([
+                mlx_tokenizer::AddedToken::from("<|endoftext|>", true),
+                mlx_tokenizer::AddedToken::from("<|im_end|>", true),
+            ])
+            .build()
+            .expect("build tokenizer");
         let endoftext_id = tok.token_to_id("<|endoftext|>").expect("endoftext id");
         let im_end_id = tok.token_to_id("<|im_end|>").expect("im_end id");
         // Pad vocab_size beyond tokenizer vocab (like Qwen3 151936 vs 151669).

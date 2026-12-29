@@ -48,6 +48,7 @@ mlx-db = { workspace = true }
 mlx-tts = { workspace = true }
 mlx-audio = { workspace = true }
 mlx-clairic = { workspace = true }
+mlx-tokenizer = { workspace = true }
 sqlx = { workspace = true }
 unicode-width = { workspace = true }
 unicode-ident = { workspace = true }
@@ -76,12 +77,7 @@ napi-build = { workspace = true }
 mlx-metal = { workspace = true }
 objc2-foundation = { workspace = true, features = ["NSProcessInfo"] }
 
-[target.'cfg(not(windows))'.dependencies]
-tokenizers = { workspace = true, features = ["esaxx_fast"] }
-
 [target.'cfg(windows)'.dependencies]
-# esaxx_fast forces the static MSVC CRT. The pure Rust trainer works with Node's DLL CRT.
-tokenizers = { workspace = true }
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Security",

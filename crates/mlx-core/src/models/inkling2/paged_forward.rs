@@ -8363,7 +8363,7 @@ impl PagedPrefix for Inkling2PrefixState {
 /// - incomplete multi-byte UTF-8 sequences flush within their own block and
 ///   cannot bleed across marker boundaries into the next block.
 struct TokenRunDecoder {
-    tokenizer: Arc<tokenizers::Tokenizer>,
+    tokenizer: Arc<mlx_tokenizer::Tokenizer>,
     marker_ids: InklingOutputMarkerIds,
     run_tokens: Vec<u32>,
     run_emitted: String,
@@ -8374,7 +8374,7 @@ struct TokenRunDecoder {
 }
 
 impl TokenRunDecoder {
-    fn new(tokenizer: Arc<tokenizers::Tokenizer>) -> Self {
+    fn new(tokenizer: Arc<mlx_tokenizer::Tokenizer>) -> Self {
         let marker_ids = InklingOutputMarkerIds::from_hf_tokenizer(&tokenizer);
         Self {
             tokenizer,
@@ -8393,9 +8393,8 @@ impl TokenRunDecoder {
         if self.stream_broken {
             return String::new();
         }
-        match tokenizers::step_decode_stream(
-            &self.tokenizer,
-            vec![token_id],
+        match self.tokenizer.step_decode_stream(
+            token_id,
             true,
             &mut self.decode_ids,
             &mut self.decode_prefix,
@@ -8483,12 +8482,12 @@ impl Inkling2StreamEmitter {
         }
     }
 
-    pub fn with_tokenizer(tokenizer: Arc<tokenizers::Tokenizer>) -> Self {
+    pub fn with_tokenizer(tokenizer: Arc<mlx_tokenizer::Tokenizer>) -> Self {
         Self::with_tokenizer_and_state(tokenizer, InklingParserState::MessageHeader)
     }
 
     pub fn with_tokenizer_and_state(
-        tokenizer: Arc<tokenizers::Tokenizer>,
+        tokenizer: Arc<mlx_tokenizer::Tokenizer>,
         initial_state: InklingParserState,
     ) -> Self {
         Self {

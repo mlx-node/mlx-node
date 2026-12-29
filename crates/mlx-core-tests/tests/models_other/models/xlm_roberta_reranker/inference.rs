@@ -134,18 +134,15 @@ mod golden_tests {
                 for (i, pair) in pairs.iter().enumerate() {
                     let e = &expected["pairs"][start + i];
                     assert_eq!(json!(pair.index), e["index"]);
-                    assert_eq!(json!(pair.encoding.get_ids()), e["tokens"]);
-                    assert_eq!(json!(pair.encoding.get_attention_mask()), e["mask"]);
-                    assert_eq!(json!(pair.encoding.get_type_ids()), e["types"]);
+                    assert_eq!(json!(pair.ids), e["tokens"]);
+                    assert_eq!(json!(vec![1; pair.ids.len()]), e["mask"]);
+                    assert_eq!(json!(vec![0; pair.ids.len()]), e["types"]);
                     assert_eq!(
-                        json!(position_ids(
-                            pair.encoding.get_ids(),
-                            model.config.pad_token_id
-                        )),
+                        json!(position_ids(&pair.ids, model.config.pad_token_id)),
                         e["positions"]
                     );
                 }
-                padded_tokens += pairs.len() * pairs[0].encoding.len();
+                padded_tokens += pairs.len() * pairs[0].ids.len();
                 logits.extend(output);
                 start = end;
             }

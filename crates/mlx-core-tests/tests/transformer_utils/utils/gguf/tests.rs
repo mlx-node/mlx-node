@@ -1082,10 +1082,10 @@ fn embedded_gpt2_tokenizer_preserves_decomposed_unicode_bytes() {
     let json: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("tokenizer.json")).unwrap()).unwrap();
     assert!(json["normalizer"].is_null());
-    let tokenizer = tokenizers::Tokenizer::from_file(root.join("tokenizer.json")).unwrap();
-    assert!(tokenizer.get_normalizer().is_none());
+    let tokenizer = mlx_tokenizer::Tokenizer::from_file(root.join("tokenizer.json")).unwrap();
+    assert!(tokenizer.get_normalizers().is_empty());
     assert_eq!(
-        tokenizer.encode("e\u{301}", false).unwrap().get_ids(),
+        tokenizer.encode("e\u{301}", false).unwrap().ids(),
         &[0, 1, 2]
     );
     fs::remove_dir_all(root).ok();
@@ -1093,12 +1093,12 @@ fn embedded_gpt2_tokenizer_preserves_decomposed_unicode_bytes() {
 
 /// The tokenizer the pre-Splash rule built: every CONTROL and
 /// USER_DEFINED row special.
-fn all_added_special(json: &serde_json::Value) -> tokenizers::Tokenizer {
+fn all_added_special(json: &serde_json::Value) -> mlx_tokenizer::Tokenizer {
     let mut json = json.clone();
     for token in json["added_tokens"].as_array_mut().unwrap() {
         token["special"] = serde_json::json!(true);
     }
-    tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap()
+    mlx_tokenizer::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap()
 }
 
 #[test]
@@ -1128,15 +1128,16 @@ fn embedded_gpt2_tokenizer_marks_only_control_rows_special() {
             ("</think>", false),
         ])
     );
-    let tokenizer = tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
+    let tokenizer =
+        mlx_tokenizer::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
     let id = |token: &str| tokenizer.token_to_id(token).unwrap();
     assert_eq!(
         tokenizer.decode(&[id("<tool_call>")], true).unwrap(),
         "<tool_call>"
     );
     assert_eq!(tokenizer.decode(&[id("<|im_end|>")], true).unwrap(), "");
-    let a = tokenizer.encode("r", false).unwrap().get_ids()[0];
-    let b = tokenizer.encode("x", false).unwrap().get_ids()[0];
+    let a = tokenizer.encode("r", false).unwrap().ids()[0];
+    let b = tokenizer.encode("x", false).unwrap().ids()[0];
     assert_eq!(
         tokenizer
             .decode(
@@ -1157,9 +1158,7 @@ fn embedded_gpt2_tokenizer_marks_only_control_rows_special() {
 
 #[test]
 fn embedded_gpt2_tokenizer_qwen4_control_tags_and_ignore_merges() {
-    let mut alphabet: Vec<char> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
-        .into_iter()
-        .collect();
+    let mut alphabet: Vec<char> = mlx_tokenizer::byte_level_alphabet().to_vec();
     alphabet.sort_unstable();
     let mut tokens: Vec<String> = alphabet.iter().map(char::to_string).collect();
     // Multi-byte vocab entry with NO merge rule "a b" so we can verify
@@ -1241,8 +1240,8 @@ fn embedded_gpt2_tokenizer_qwen4_control_tags_and_ignore_merges() {
     );
 
     let qwen4_tok =
-        tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&qwen4_json).unwrap()).unwrap();
-    let id = |tok: &tokenizers::Tokenizer, s: &str| tok.token_to_id(s).unwrap();
+        mlx_tokenizer::Tokenizer::from_bytes(serde_json::to_vec(&qwen4_json).unwrap()).unwrap();
+    let id = |tok: &mlx_tokenizer::Tokenizer, s: &str| tok.token_to_id(s).unwrap();
     for tag in [
         "<think>",
         "</think>",
@@ -1251,7 +1250,7 @@ fn embedded_gpt2_tokenizer_qwen4_control_tags_and_ignore_merges() {
         "<tool_response>",
         "</tool_response>",
     ] {
-        let ids = qwen4_tok.encode(tag, false).unwrap().get_ids().to_vec();
+        let ids = qwen4_tok.encode(tag, false).unwrap().ids().to_vec();
         assert_eq!(ids.len(), 1, "{tag} must encode as a single token");
         assert_eq!(
             qwen4_tok.decode(&ids, true).unwrap(),
@@ -1274,7 +1273,7 @@ fn embedded_gpt2_tokenizer_qwen4_control_tags_and_ignore_merges() {
     }
     // `ignore_merges: true` emits the direct vocab entry "ab" without a merge.
     assert_eq!(
-        qwen4_tok.encode("ab", false).unwrap().get_ids(),
+        qwen4_tok.encode("ab", false).unwrap().ids(),
         &[id(&qwen4_tok, "ab")]
     );
 
@@ -1292,9 +1291,9 @@ fn embedded_gpt2_tokenizer_qwen4_control_tags_and_ignore_merges() {
         );
     }
     let qwen35_tok =
-        tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&qwen35_json).unwrap()).unwrap();
+        mlx_tokenizer::Tokenizer::from_bytes(serde_json::to_vec(&qwen35_json).unwrap()).unwrap();
     assert_eq!(
-        qwen35_tok.encode("ab", false).unwrap().get_ids(),
+        qwen35_tok.encode("ab", false).unwrap().ids(),
         &[id(&qwen35_tok, "a"), id(&qwen35_tok, "b")]
     );
 }
@@ -1324,13 +1323,13 @@ fn embedded_gpt2_tokenizer_flags_leave_prompt_ids_unchanged() {
         {"type": "function", "function": {"name": "web_search", "description": "Search", "parameters": {"type": "object", "properties": "{\"q\":{\"type\":\"string\"}}"}}}
     ]))
     .unwrap();
-    let render = |tokenizer: tokenizers::Tokenizer| {
+    let render = |tokenizer: mlx_tokenizer::Tokenizer| {
         mlx_core::tokenizer::Qwen3Tokenizer::from_tokenizer(tokenizer, Some(template.to_string()))
             .unwrap()
             .apply_chat_template_sync(&messages, Some(true), Some(&tools), Some(true), false)
             .unwrap()
     };
-    let ours = tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
+    let ours = mlx_tokenizer::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
     let tag = ours.token_to_id("<tool_call>").unwrap();
     let think_end = ours.token_to_id("</think>").unwrap();
     let ids = render(ours);
@@ -10582,8 +10581,8 @@ fn joyai_tokenizer_matches_hf() {
         ours["pre_tokenizer"], hf_json["pre_tokenizer"],
         "pre_tokenizer"
     );
-    let ours = tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&ours).unwrap()).unwrap();
-    let hf = tokenizers::Tokenizer::from_file(&hf_path).unwrap();
+    let ours = mlx_tokenizer::Tokenizer::from_bytes(serde_json::to_vec(&ours).unwrap()).unwrap();
+    let hf = mlx_tokenizer::Tokenizer::from_file(&hf_path).unwrap();
     let (Some(GgufMetaValue::ArrayString(tokens)), Some(GgufMetaValue::ArrayI32(types))) = (
         g.metadata.get("tokenizer.ggml.tokens"),
         g.metadata.get("tokenizer.ggml.token_type"),
@@ -10614,9 +10613,9 @@ fn joyai_tokenizer_matches_hf() {
     }
     let think_end = ours.token_to_id("</think>").unwrap();
     let text = [
-        ours.encode("reasoning", false).unwrap().get_ids(),
+        ours.encode("reasoning", false).unwrap().ids(),
         &[think_end],
-        ours.encode("answer", false).unwrap().get_ids(),
+        ours.encode("answer", false).unwrap().ids(),
     ]
     .concat();
     assert_eq!(ours.decode(&text, true).unwrap(), "reasoning</think>answer");
@@ -10634,8 +10633,8 @@ fn joyai_tokenizer_matches_hf() {
             .iter()
             .map(|v| v.as_u64().unwrap() as u32)
             .collect();
-        let a = ours.encode(text, false).unwrap().get_ids().to_vec();
-        let b = hf.encode(text, false).unwrap().get_ids().to_vec();
+        let a = ours.encode(text, false).unwrap().ids().to_vec();
+        let b = hf.encode(text, false).unwrap().ids().to_vec();
         assert_eq!(b, want, "HF (rust) vs python on {text:?}");
         assert_eq!(a, want, "GGUF-embedded vs HF on {text:?}");
         n += a.len();
@@ -10714,8 +10713,8 @@ fn hy4_tokenizer_matches_hf() {
         ours["pre_tokenizer"], hf_json["pre_tokenizer"],
         "pre_tokenizer"
     );
-    let ours = tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&ours).unwrap()).unwrap();
-    let hf = tokenizers::Tokenizer::from_file(&hf_path).unwrap();
+    let ours = mlx_tokenizer::Tokenizer::from_bytes(serde_json::to_vec(&ours).unwrap()).unwrap();
+    let hf = mlx_tokenizer::Tokenizer::from_file(&hf_path).unwrap();
     let cases: serde_json::Value = serde_json::from_slice(
         &std::fs::read(mlx_core_tests::fixture("hy-v4-flash/tokenizer-cases.json")).unwrap(),
     )
@@ -10764,8 +10763,8 @@ fn hy4_tokenizer_matches_hf() {
             .iter()
             .map(|v| v.as_u64().unwrap() as u32)
             .collect();
-        let a = ours.encode(text, false).unwrap().get_ids().to_vec();
-        let b = hf.encode(to_hf(text), false).unwrap().get_ids().to_vec();
+        let a = ours.encode(text, false).unwrap().ids().to_vec();
+        let b = hf.encode(&to_hf(text), false).unwrap().ids().to_vec();
         assert_eq!(b, want, "HF (rust) vs python on {text:?}");
         assert_eq!(a, want, "GGUF-embedded vs HF on {text:?}");
         n += a.len();
@@ -10793,7 +10792,7 @@ fn qwen4_gguf_tokenizer_keeps_user_defined_tags() {
         Some("qwen35")
     );
     let json = embedded_gpt2_tokenizer_json(&g.metadata).unwrap().unwrap();
-    let ours = tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
+    let ours = mlx_tokenizer::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
     let (Some(GgufMetaValue::ArrayString(tokens)), Some(GgufMetaValue::ArrayI32(types))) = (
         g.metadata.get("tokenizer.ggml.tokens"),
         g.metadata.get("tokenizer.ggml.token_type"),
@@ -10807,13 +10806,13 @@ fn qwen4_gguf_tokenizer_keeps_user_defined_tags() {
         ("</think>", 248069),
     ] {
         assert_eq!(ours.token_to_id(tag), Some(id), "{tag}");
-        assert_eq!(ours.encode(tag, false).unwrap().get_ids(), &[id], "{tag}");
+        assert_eq!(ours.encode(tag, false).unwrap().ids(), &[id], "{tag}");
         assert_eq!(ours.decode(&[id], true).unwrap(), tag);
     }
     assert_eq!(ours.decode(&[248046], true).unwrap(), "");
     let hf = std::env::var("QWEN38_HF_TOKENIZER")
         .ok()
-        .map(|p| tokenizers::Tokenizer::from_file(p).unwrap());
+        .map(|p| mlx_tokenizer::Tokenizer::from_file(p).unwrap());
     let (mut user_defined, mut control) = (0, 0);
     for (id, ty) in types.iter().enumerate() {
         let ids = [id as u32];
@@ -10853,7 +10852,7 @@ fn qwen4_gguf_tokenizer_keeps_user_defined_tags() {
          "parameters": {"type": "object", "properties": "{\"query\":{\"type\":\"string\"}}", "required": ["query"]}}}
     ]))
     .unwrap();
-    let render = |tokenizer: tokenizers::Tokenizer| {
+    let render = |tokenizer: mlx_tokenizer::Tokenizer| {
         mlx_core::tokenizer::Qwen3Tokenizer::from_tokenizer(tokenizer, Some(template.clone()))
             .unwrap()
             .apply_chat_template_sync(&messages, Some(true), Some(&tools), Some(true), false)
@@ -11550,16 +11549,13 @@ fn inkling2_real_gguf_header_plan_and_tokenizer() {
     let tok_json = embedded_gpt2_tokenizer_json(&gguf.metadata)
         .expect("build embedded tokenizer JSON")
         .expect("inkling2 GGUF embeds gpt2 tokenizer");
-    let tok = tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&tok_json).unwrap())
+    let tok = mlx_tokenizer::Tokenizer::from_bytes(serde_json::to_vec(&tok_json).unwrap())
         .expect("compile GPT4O pre-tokenizer");
     assert!(tok.token_to_id("<|message_user|>").is_some());
     assert!(tok.token_to_id("<|content_thinking|>").is_some());
     let enc = tok.encode("Hello world 123456!", false).expect("encode");
-    assert!(!enc.get_ids().is_empty());
-    assert_eq!(
-        tok.decode(enc.get_ids(), true).unwrap(),
-        "Hello world 123456!"
-    );
+    assert!(!enc.ids().is_empty());
+    assert_eq!(tok.decode(enc.ids(), true).unwrap(), "Hello world 123456!");
 }
 
 #[test]

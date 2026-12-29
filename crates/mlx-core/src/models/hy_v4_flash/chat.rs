@@ -1047,7 +1047,7 @@ impl Inner {
         }}"#,
             vocab_entries.join(", ")
         );
-        let raw = tokenizers::Tokenizer::from_bytes(tok_json.as_bytes())
+        let raw = mlx_tokenizer::Tokenizer::from_bytes(tok_json.as_bytes())
             .map_err(|e| bad(format!("test tokenizer: {e}")))?;
         let tokenizer = Qwen3Tokenizer::from_tokenizer(
             raw,

@@ -15,9 +15,9 @@ use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncode
 use image::imageops::FilterType;
 use image::{DynamicImage, ExtendedColorType, GenericImageView, ImageEncoder, RgbImage};
 use mlx_sys as sys;
+use mlx_tokenizer::Tokenizer;
 use napi::bindgen_prelude::*;
 use rand::RngExt;
-use tokenizers::Tokenizer;
 use tracing::{info, warn};
 
 use crate::array::{DType, MxArray, clear_cache, synchronize_and_clear_cache};
@@ -781,7 +781,7 @@ pub(super) fn tokenize_formatted(
     let encoding = tokenizer
         .encode(formatted, false)
         .map_err(|e| Error::from_reason(format!("Failed to tokenize Qwen-Image prompt: {e}")))?;
-    let mut ids = encoding.get_ids().to_vec();
+    let mut ids = encoding.ids().to_vec();
     if let Some(limit) = max_len
         && ids.len() > limit
     {

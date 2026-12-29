@@ -376,11 +376,10 @@ pub(crate) fn build_continuation_prefix(
         .collect()
 }
 
-/// Owned O(1) incremental token-to-UTF-8 decoder backed by `tokenizers::tokenizer::step_decode_stream`.
+/// O(1) incremental token-to-UTF-8 decoder backed by `Tokenizer::step_decode_stream`.
 ///
-/// Mirrors `engine/hybrid_scheduler.rs` and `models/muse_glimmer/stream_guard.rs` so
-/// `'static` session state avoids self-referential `tokenizers::DecodeStream<'a>` lifetimes
-/// while keeping per-token detokenization O(1) instead of O(N^2).
+/// Mirrors `engine/hybrid_scheduler.rs` and `models/muse_glimmer/stream_guard.rs`: the session
+/// keeps the decode state itself, so per-token detokenization is O(1) instead of O(N^2).
 #[derive(Debug, Default)]
 pub(super) struct OwnedDecodeStream {
     decode_ids: Vec<u32>,
@@ -398,9 +397,8 @@ impl OwnedDecodeStream {
         all_token_ids: &[u32],
     ) -> Result<String> {
         self.finalized = false;
-        let piece = match tokenizers::tokenizer::step_decode_stream(
-            tokenizer.inner(),
-            vec![token_id],
+        let piece = match tokenizer.inner().step_decode_stream(
+            token_id,
             true,
             &mut self.decode_ids,
             &mut self.decode_prefix,

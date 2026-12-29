@@ -1,7 +1,7 @@
 use std::path::Path;
 
+use mlx_tokenizer::Tokenizer;
 use napi::bindgen_prelude::{Error, Result};
-use tokenizers::{NormalizedString, Normalizer as _, Tokenizer};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::array::{DType, MxArray};
@@ -81,7 +81,7 @@ pub fn split_words_for_alignment(
         let mut words = Vec::new();
         let mut byte_ids: Vec<u32> = Vec::new();
 
-        for &id in encoding.get_ids() {
+        for &id in encoding.ids() {
             let decoded = tokenizer
                 .decode(&[id], false)
                 .map_err(|e| Error::from_reason(format!("Failed to decode token {id}: {e}")))?;
@@ -117,13 +117,12 @@ pub fn split_words_for_alignment(
         return Ok(words);
     }
 
-    if let Some(normalizer) = tokenizer.get_normalizer() {
-        let mut normalized = NormalizedString::from(text);
-        normalizer
-            .normalize(&mut normalized)
+    if !tokenizer.get_normalizers().is_empty() {
+        let normalized = tokenizer
+            .normalize(text)
             .map_err(|e| Error::from_reason(format!("Tokenizer normalizer failed: {e}")))?;
         let words = normalized
-            .get()
+            .text()
             .split('▁')
             .filter(|part| !part.is_empty())
             .map(str::to_owned)
@@ -217,7 +216,7 @@ pub fn map_words_to_ctc_labels(
                 ))
             })?;
         let labels: Vec<u32> = encoding
-            .get_ids()
+            .ids()
             .iter()
             .copied()
             .filter(|&id| id != blank_id)

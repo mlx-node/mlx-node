@@ -9864,7 +9864,8 @@ fn tag_tokenizer(overrides: &[(&str, i32)]) -> Qwen3Tokenizer {
     let json = mlx_core::utils::gguf::embedded_gpt2_tokenizer_json(&metadata)
         .unwrap()
         .unwrap();
-    let tokenizer = tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
+    let tokenizer =
+        mlx_tokenizer::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
     Qwen3Tokenizer::from_tokenizer(tokenizer, None).unwrap()
 }
 

@@ -5,7 +5,7 @@ mod tests {
 
     use mlx_core::models::muse_glimmer::stream_guard::test_hooks::*;
     use mlx_core::models::muse_glimmer::stream_guard::{GuardOutcome, StreamGuard, TurnEnd};
-    use tokenizers::Tokenizer;
+    use mlx_tokenizer::Tokenizer;
 
     /// Recipient allowance for guards in these tests. Comfortably over the
     /// checkpoint's own `user`/`self` and the `wx.forecast` fixture, and well under
@@ -97,7 +97,7 @@ mod tests {
     /// UTF-8 scalar split across ids. That claim was wrong, and codex round 6 said
     /// so: `ByteFallback` turns `<0xC3>` into one raw byte and yields `U+FFFD` while
     /// the bytes do not yet form a scalar, which is exactly the condition
-    /// `tokenizers::step_decode_stream` buffers on. No model, no weights, no
+    /// `step_decode_stream` buffers on. No model, no weights, no
     /// checkpoint — so the property belongs in CI, and an avoidable gap in a
     /// correctness property on ordinary user text is not a residual to park.
     ///
@@ -176,9 +176,7 @@ mod tests {
                     "decoder": { "type": "ByteFallback" },
                     "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<unk>" },
                 });
-                let tok: Tokenizer = spec
-                    .to_string()
-                    .parse()
+                let tok = Tokenizer::from_bytes(spec.to_string())
                     .expect("the synthetic tokenizer spec is valid");
                 Arc::new(tok)
             })
@@ -258,8 +256,7 @@ mod tests {
     fn ids_for(text: &str) -> Vec<u32> {
         static PIECES: std::sync::OnceLock<Vec<(String, u32)>> = std::sync::OnceLock::new();
         let pieces = PIECES.get_or_init(|| {
-            let mut all: Vec<(String, u32)> =
-                test_tokenizer().get_vocab(true).into_iter().collect();
+            let mut all: Vec<(String, u32)> = test_tokenizer().get_vocab(true).collect();
             // Longest first, so the match at each position is the longest one.
             all.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
             all
@@ -1775,7 +1772,7 @@ mod tests {
     }
 
     /// Keeps the synthetic vocabulary honest against the real one, by **decoding
-    /// every token id** through `tokenizers::Tokenizer`.
+    /// every token id** through `mlx_tokenizer::Tokenizer`.
     ///
     /// [`LONG_113`] and [`LONG_112`] are stand-ins for real ids 169871 and 162250,
     /// and the default-gate tests are only meaningful if those lengths are real —
@@ -1797,7 +1794,7 @@ mod tests {
         let dir = std::env::var("MLX_TEST_MUSE_GLIMMER_MODEL_PATH")
             .expect("set MLX_TEST_MUSE_GLIMMER_MODEL_PATH to the checkpoint directory");
         let tok =
-            tokenizers::Tokenizer::from_file(std::path::Path::new(&dir).join("tokenizer.json"))
+            mlx_tokenizer::Tokenizer::from_file(std::path::Path::new(&dir).join("tokenizer.json"))
                 .expect("checkpoint has a loadable tokenizer.json");
         let vocab_size = tok.get_vocab_size(true);
 
@@ -1947,7 +1944,7 @@ mod tests {
         let encode = |text: &str| -> Vec<u32> {
             tok.encode(text, false)
                 .expect("fixture encodes")
-                .get_ids()
+                .ids()
                 .to_vec()
         };
         let msg = tok.token_to_id(MSG).expect("checkpoint has <|message|>");
@@ -2044,7 +2041,7 @@ mod tests {
         let encode = |text: &str| -> Vec<u32> {
             tok.encode(text, false)
                 .expect("fixture encodes")
-                .get_ids()
+                .ids()
                 .to_vec()
         };
         let emoji = encode("😀");
@@ -2104,14 +2101,14 @@ mod tests {
             Tokenizer::from_file(std::path::Path::new(&dir).join("tokenizer.json"))
                 .expect("checkpoint has a loadable tokenizer.json"),
         );
-        let emoji = tok.encode("😀", false).expect("encodes").get_ids().to_vec();
+        let emoji = tok.encode("😀", false).expect("encodes").ids().to_vec();
         assert_eq!(emoji.len(), 2, "😀 no longer spans exactly two ids");
         let partial = emoji[0];
 
         let mut ids = tok
             .encode(" to=user", false)
             .expect("encodes")
-            .get_ids()
+            .ids()
             .to_vec();
         ids.push(tok.token_to_id(MSG).expect("checkpoint has <|message|>"));
 
@@ -2159,18 +2156,13 @@ mod tests {
         let mut ids = tok
             .encode(" to=user", false)
             .expect("encodes")
-            .get_ids()
+            .ids()
             .to_vec();
         ids.push(tok.token_to_id(MSG).expect("checkpoint has <|message|>"));
-        ids.extend(
-            tok.encode("done ", false)
-                .expect("encodes")
-                .get_ids()
-                .to_vec(),
-        );
+        ids.extend(tok.encode("done ", false).expect("encodes").ids().to_vec());
         // The FIRST id of `😀` only. `[80883, 222]` is the pair; stopping after
         // 80883 leaves two of the four bytes buffered.
-        let emoji = tok.encode("😀", false).expect("encodes").get_ids().to_vec();
+        let emoji = tok.encode("😀", false).expect("encodes").ids().to_vec();
         assert_eq!(emoji.len(), 2, "😀 no longer spans exactly two ids");
         ids.push(emoji[0]);
 
@@ -2220,11 +2212,11 @@ mod tests {
         let mut ids = tok
             .encode(" to=user", false)
             .expect("encodes")
-            .get_ids()
+            .ids()
             .to_vec();
         ids.push(tok.token_to_id(MSG).expect("checkpoint has <|message|>"));
-        ids.extend(tok.encode("done ", false).expect("encodes").get_ids());
-        let emoji = tok.encode("😀", false).expect("encodes").get_ids().to_vec();
+        ids.extend(tok.encode("done ", false).expect("encodes").ids());
+        let emoji = tok.encode("😀", false).expect("encodes").ids().to_vec();
         assert_eq!(emoji.len(), 2, "😀 no longer spans exactly two ids");
 
         let mut g = StreamGuard::new(tok, 8, 1024, 16);
@@ -2272,7 +2264,7 @@ mod tests {
         let header: Vec<u32> = tok
             .encode(" to=user", false)
             .expect("the header encodes")
-            .get_ids()
+            .ids()
             .to_vec();
         let msg = tok.token_to_id(MSG).expect("checkpoint has <|message|>");
         let mut ids = header;
@@ -2362,7 +2354,7 @@ mod tests {
         let encode = |text: &str| -> Vec<u32> {
             tok.encode(text, false)
                 .expect("fixture encodes")
-                .get_ids()
+                .ids()
                 .to_vec()
         };
 
@@ -4797,7 +4789,7 @@ mod tests {
         );
         let spelled: Vec<String> = tok
             .get_vocab(true)
-            .into_keys()
+            .map(|(key, _)| key)
             .filter(|k| k.contains("start|>"))
             .collect();
         assert!(
@@ -4812,7 +4804,7 @@ mod tests {
         // substring, so no single id can render a marker plus trailing text. Clause
         // (b) exists anyway, because that is the checkpoint's property and not the
         // guard's, and a variant tokenizer would otherwise silently un-gate the scan.
-        let vocab = tok.get_vocab(true);
+        let vocab: Vec<String> = tok.get_vocab(true).map(|(key, _)| key).collect();
         for marker in CONTROL_MARKERS {
             let id = tok
                 .token_to_id(marker)
@@ -4823,7 +4815,7 @@ mod tests {
                 "{marker:?} does not round-trip through its own id"
             );
             let carriers: Vec<&String> = vocab
-                .keys()
+                .iter()
                 .filter(|k| k.contains(marker) && k.as_str() != *marker)
                 .collect();
             assert!(
@@ -4872,7 +4864,7 @@ mod tests {
         let ids: Vec<u32> = tok
             .encode(turn, false)
             .expect("the turn encodes")
-            .get_ids()
+            .ids()
             .to_vec();
 
         let mut g = StreamGuard::new(tok.clone(), 8, 4096, 16);
@@ -4919,7 +4911,7 @@ mod tests {
         let answer_ids: Vec<u32> = tok
             .encode(answer_turn, false)
             .expect("the turn encodes")
-            .get_ids()
+            .ids()
             .to_vec();
         let mut g = StreamGuard::new(tok, 8, 4096, 16);
         let mut streamed = String::new();

@@ -2914,8 +2914,7 @@ fn scheduled_dflash2_cold_restart_recovers_split_bpe_turn_end_anchor_from_chat_m
     {
         return Ok(());
     }
-    use tokenizers::AddedToken;
-    use tokenizers::decoders::fuse::Fuse;
+    use mlx_tokenizer::{AddedToken, TokenizerSpec};
 
     let _plan = SmallPlanGuard::new();
     let _ctx = StreamContext::new(Stream::generation());
@@ -2929,28 +2928,25 @@ fn scheduled_dflash2_cold_restart_recovers_split_bpe_turn_end_anchor_from_chat_m
 {%- if add_generation_prompt -%}<|im_start|>b\n{%- endif -%}";
 
     let build_real_bpe_tokenizer = || -> (Arc<mlx_core::tokenizer::Qwen3Tokenizer>, u32, u32) {
-        let model: tokenizers::models::bpe::BPE = serde_json::from_str(
-            &serde_json::json!({
-                "type": "BPE",
-                "vocab": {
-                    "a": 0, "b": 1, "c": 2, "d": 3,
-                    "e": 4, "f": 5, "g": 6, "h": 7,
-                    " ": 8, "\n": 9, "xx": 10, "x": 11
-                },
-                "merges": [["x", "x"]]
-            })
-            .to_string(),
-        )
-        .expect("build BPE model");
-        let mut raw = tokenizers::Tokenizer::new(model);
-        raw.with_decoder(Some(Fuse::new()));
-        raw.add_special_tokens([
-            AddedToken::from("<|im_start|>", true),
-            AddedToken::from("<|im_end|>", true),
-            AddedToken::from("<think>", true),
-            AddedToken::from("</think>", true),
-        ])
-        .expect("add special tokens");
+        let model = serde_json::json!({
+            "type": "BPE",
+            "vocab": {
+                "a": 0, "b": 1, "c": 2, "d": 3,
+                "e": 4, "f": 5, "g": 6, "h": 7,
+                " ": 8, "\n": 9, "xx": 10, "x": 11
+            },
+            "merges": [["x", "x"]]
+        });
+        let raw = TokenizerSpec::new(model)
+            .decoder(serde_json::json!({ "type": "Fuse" }))
+            .added_tokens([
+                AddedToken::from("<|im_start|>", true),
+                AddedToken::from("<|im_end|>", true),
+                AddedToken::from("<think>", true),
+                AddedToken::from("</think>", true),
+            ])
+            .build()
+            .expect("build tokenizer");
         assert_eq!(raw.get_vocab_size(true) as u32, VOCAB);
         let tok = mlx_core::tokenizer::Qwen3Tokenizer::from_tokenizer(
             raw,

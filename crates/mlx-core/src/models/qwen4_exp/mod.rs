@@ -415,7 +415,7 @@ pub fn load_qwen4_tokenizer(assets: &Path, is_gguf: bool) -> Result<Qwen3Tokeniz
     if template.is_none() && used_compat {
         template = read_chat_template_in_dir(assets);
     }
-    let raw = tokenizers::Tokenizer::from_bytes(patched_bytes.as_deref().unwrap_or(&bytes))
+    let raw = mlx_tokenizer::Tokenizer::from_bytes(patched_bytes.as_deref().unwrap_or(&bytes))
         .map_err(|e| Error::from_reason(format!("Failed to load tokenizer: {e}")))?;
     Qwen3Tokenizer::from_tokenizer(raw, template)
 }

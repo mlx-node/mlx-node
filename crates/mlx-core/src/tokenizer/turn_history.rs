@@ -29,9 +29,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use mlx_tokenizer::{OffsetEncoding, Tokenizer};
 use napi::bindgen_prelude::Result;
 use sha2::{Digest, Sha256};
-use tokenizers::{NormalizedString, Normalizer as _, OffsetReferential, OffsetType, Tokenizer};
 
 use super::prefix_breakpoints::longest_common_utf8_prefix_bytes;
 use super::{Qwen3Tokenizer, encode_literal_text_encoding};
@@ -814,7 +814,7 @@ fn starts_with_combining_or_zwj(s: &str) -> bool {
 /// Extract sorted, non-overlapping pre-normalization added-token spans
 /// (`added_token.normalized == false`) from `canonical_added`.
 ///
-/// In `tokenizers` (`AddedVocabulary::extract_and_normalize`), ONLY added
+/// In `tokenizers`, ONLY added
 /// tokens with `normalized == false` split the input *before* the normalizer
 /// runs. Normalized added tokens (`normalized == true`) are extracted *after*
 /// normalization and therefore do NOT isolate normalization segments.
@@ -867,22 +867,18 @@ fn normalizer_splits_segment(tokenizer: &Tokenizer, segment: &str, split_rel: us
     if split_rel == 0 || split_rel >= segment.len() || !segment.is_char_boundary(split_rel) {
         return false;
     }
-    let Some(normalizer) = tokenizer.get_normalizer() else {
+    if tokenizer.get_normalizers().is_empty() {
         return false;
-    };
-    let mut ns_left = NormalizedString::from(&segment[..split_rel]);
-    let mut ns_right = NormalizedString::from(&segment[split_rel..]);
-    let mut ns_both = NormalizedString::from(segment);
-    if normalizer.normalize(&mut ns_left).is_err()
-        || normalizer.normalize(&mut ns_right).is_err()
-        || normalizer.normalize(&mut ns_both).is_err()
-    {
-        return true;
     }
-    let l = ns_left.get();
-    let r = ns_right.get();
-    let b = ns_both.get();
-    !(b.len() == l.len() + r.len() && b.starts_with(l) && b.ends_with(r))
+    let (left, right) = segment.split_at(split_rel);
+    let (Ok(left), Ok(right), Ok(both)) = (
+        tokenizer.normalize(left),
+        tokenizer.normalize(right),
+        tokenizer.normalize(segment),
+    ) else {
+        return true;
+    };
+    both.text().strip_prefix(left.text()) != Some(right.text())
 }
 
 /// Returns `true` if joining `gen_text` onto `pending.text` at `join_byte`
@@ -902,10 +898,10 @@ fn normalizer_alters_prefix_join(
     if join_byte == 0 || join_byte >= full_text.len() || !full_text.is_char_boundary(join_byte) {
         return false;
     }
-    let Some(normalizer) = tokenizer.get_normalizer() else {
+    if tokenizer.get_normalizers().is_empty() {
         return false;
-    };
-    let added = tokenizer.get_added_vocabulary().get_added_tokens_decoder();
+    }
+    let added = tokenizer.added_tokens();
     let canonical_added = extract_canonical_added_tokens(tokenizer, full_text);
     let pre_norm_added = pre_normalization_added_spans(&canonical_added, |id| {
         added.get(&id).is_some_and(|tok| !tok.normalized)
@@ -920,31 +916,19 @@ fn normalizer_alters_prefix_join(
     }
     let segment = &full_text[seg_start..seg_end];
     let join_rel = join_byte - seg_start;
-    let mut ns_left = NormalizedString::from(&segment[..join_rel]);
-    let mut ns_both = NormalizedString::from(segment);
-    if normalizer.normalize(&mut ns_left).is_err() || normalizer.normalize(&mut ns_both).is_err() {
+    let (Ok(left), Ok(both)) = (
+        tokenizer.normalize(&segment[..join_rel]),
+        tokenizer.normalize(segment),
+    ) else {
         return true;
-    }
-    let left_range = ns_both.convert_offsets(tokenizers::tokenizer::normalizer::Range::Original(
-        0..join_rel,
-    ));
-    let right_range = ns_both.convert_offsets(tokenizers::tokenizer::normalizer::Range::Original(
-        join_rel..segment.len(),
-    ));
-    if ns_left.is_empty() {
-        left_range.is_some_and(|lr| lr.end > 0) || right_range.is_some_and(|rr| rr.start > 0)
-    } else {
-        let Some(lr) = left_range else {
-            return true;
-        };
-        if ns_both.get().get(..lr.end) != Some(ns_left.get()) {
-            return true;
-        }
-        right_range.is_some_and(|rr| rr.start < lr.end)
-    }
+    };
+    // The prefix is unchanged when what `both` holds up to the join is what the
+    // prefix gives alone.
+    both.split_at_original(join_rel)
+        .is_none_or(|join| both.text()[..join] != *left.text())
 }
 
-/// Convert `Encoding::get_offsets()` into `u32` pairs and clean-split flags.
+/// Convert `OffsetEncoding::offsets()` into `u32` pairs and clean-split flags.
 ///
 /// Marks a token `clean_split = false` whenever its span is empty/synthetic
 /// `(0, 0)`, inverted, out of bounds, non-monotonic, not on UTF-8 char
@@ -1199,7 +1183,7 @@ fn has_spurious_metaspace_leading_space(
     match Qwen3Tokenizer::encode_internal(tokenizer, &full_text[prev_start..probe_end], Some(false))
     {
         Ok(probe) => {
-            let probe_ids = probe.get_ids();
+            let probe_ids = probe.ids();
             !(probe_ids.len() >= 2 && probe_ids[0] == prev_id && probe_ids[1] == first_id)
         }
         Err(_) => true,
@@ -1214,16 +1198,8 @@ fn extract_canonical_added_tokens(
     tokenizer: &Arc<Tokenizer>,
     text: &str,
 ) -> Vec<(usize, usize, u32)> {
-    let pre = tokenizer
-        .get_added_vocabulary()
-        .extract_and_normalize(tokenizer.get_normalizer(), text);
-    pre.get_splits(OffsetReferential::Original, OffsetType::Byte)
-        .into_iter()
-        .filter_map(|(_, (s, e), tokens)| {
-            let toks = tokens.as_ref()?;
-            (toks.len() == 1).then(|| (s, e, toks[0].id))
-        })
-        .collect()
+    // A normalizer error fails the encode of the same text, which reports it.
+    tokenizer.added_token_spans(text).unwrap_or_default()
 }
 
 /// Compare the canonical added tokens overlapping `0..split_byte` against the
@@ -1325,7 +1301,7 @@ fn try_splice_jinja_entry(
     let Some(mut k) = find_largest_clean_split(entry, entry.tokens.len(), lcp_bytes) else {
         return Ok(None);
     };
-    let added = tokenizer.get_added_vocabulary().get_added_tokens_decoder();
+    let added = tokenizer.added_tokens();
     let canonical_added = extract_canonical_added_tokens(tokenizer, full_text);
     let pre_norm_added = pre_normalization_added_spans(&canonical_added, |id| {
         added.get(&id).is_some_and(|tok| !tok.normalized)
@@ -1447,9 +1423,10 @@ fn try_splice_jinja_entry(
         // against `full_text`, and reject spurious Metaspace/SentencePiece leading
         // spaces when `suffix_text` does not start with a space.
         let suffix_text = &full_text[split_byte..];
-        let suffix_enc = Qwen3Tokenizer::encode_internal(tokenizer, suffix_text, Some(false))?;
-        let suffix_ids = suffix_enc.get_ids();
-        let suffix_offsets = suffix_enc.get_offsets();
+        let suffix_enc =
+            Qwen3Tokenizer::encode_with_offsets_internal(tokenizer, suffix_text, Some(false))?;
+        let suffix_ids = suffix_enc.ids();
+        let suffix_offsets = suffix_enc.offsets();
         if !suffix_added_tokens_match(
             &canonical_added,
             split_byte,
@@ -1676,10 +1653,7 @@ thread_local! {
 /// `String::from_utf8_lossy` with zero positional or leading-space state once
 /// pending UTF-8 bytes are flushed (`!decoded.ends_with('\u{FFFD}')`).
 pub fn is_context_free_byte_level_decoder(tokenizer: &Tokenizer) -> bool {
-    matches!(
-        tokenizer.get_decoder(),
-        Some(tokenizers::decoders::DecoderWrapper::ByteLevel(_))
-    )
+    tokenizer.decodes_bytes_independently()
 }
 
 fn token_lcp(a: &[u32], b: &[u32]) -> usize {
@@ -2179,8 +2153,8 @@ impl Qwen3Tokenizer {
             }
         };
         let Some(salt) = cache_salt else {
-            let encoding = Self::encode_internal(hf, full_text, Some(false))?;
-            return Ok((encoding.get_ids().to_vec(), encoding.get_offsets().to_vec()));
+            return Self::encode_with_offsets_internal(hf, full_text, Some(false))
+                .map(OffsetEncoding::into_parts);
         };
 
         let query_header = (full_text.len() >= HEADER_HASH_BYTES)
@@ -2376,9 +2350,8 @@ impl Qwen3Tokenizer {
         }
 
         // Cold path or seam-guard fail-open: full BPE encode, then stash.
-        let encoding = Self::encode_internal(hf, full_text, Some(false))?;
-        let tokens = encoding.get_ids().to_vec();
-        let offsets_usize = encoding.get_offsets().to_vec();
+        let (tokens, offsets_usize) =
+            Self::encode_with_offsets_internal(hf, full_text, Some(false))?.into_parts();
 
         if let Some((offsets_u32, clean_split)) =
             offsets_and_clean_split_from_encode(full_text, &offsets_usize, 0)
@@ -2637,8 +2610,9 @@ impl Qwen3Tokenizer {
 
         if !suffix_text.is_empty() || !suffix_tokens.is_empty() {
             let hf = self.tokenizer.as_hf()?;
-            let decoded_suffix_enc = Self::encode_internal(hf, suffix_text, Some(false)).ok()?;
-            if decoded_suffix_enc.get_ids() != suffix_tokens {
+            let decoded_suffix_enc =
+                Self::encode_with_offsets_internal(hf, suffix_text, Some(false)).ok()?;
+            if decoded_suffix_enc.ids() != suffix_tokens {
                 return None;
             }
             // Recover raw suffix spelling (e.g. NFD in the newly appended user
@@ -2653,16 +2627,12 @@ impl Qwen3Tokenizer {
                     &decoded_suffix_enc,
                 )
             });
-            let (chosen_text, chosen_enc): (&str, &tokenizers::Encoding) = match raw_suffix.as_ref()
-            {
+            let (chosen_text, chosen_enc): (&str, &OffsetEncoding) = match raw_suffix.as_ref() {
                 Some((raw_text, raw_enc)) => (raw_text.as_str(), raw_enc),
                 None => (suffix_text, &decoded_suffix_enc),
             };
-            let (suffix_u32, suffix_clean) = offsets_and_clean_split_from_encode(
-                chosen_text,
-                chosen_enc.get_offsets(),
-                text.len(),
-            )?;
+            let (suffix_u32, suffix_clean) =
+                offsets_and_clean_split_from_encode(chosen_text, chosen_enc.offsets(), text.len())?;
             text.push_str(chosen_text);
             offsets.extend_from_slice(&suffix_u32);
             clean_split.extend_from_slice(&suffix_clean);
@@ -2711,8 +2681,8 @@ impl Qwen3Tokenizer {
         full_tokens: &[u32],
         suffix_text: &str,
         suffix_tokens: &[u32],
-        decoded_suffix_enc: &tokenizers::Encoding,
-    ) -> Option<(String, tokenizers::Encoding)> {
+        decoded_suffix_enc: &OffsetEncoding,
+    ) -> Option<(String, OffsetEncoding)> {
         if suffix_tokens.is_empty()
             || own.offsets.len() != full_tokens.len()
             || own.clean_split.len() != full_tokens.len()
@@ -2764,7 +2734,7 @@ impl Qwen3Tokenizer {
                 raw_tail.to_string()
             } else {
                 let seam_toks = suffix_tokens.len() - tail;
-                let dec_offs = decoded_suffix_enc.get_offsets();
+                let dec_offs = decoded_suffix_enc.offsets();
                 if seam_toks >= dec_offs.len() {
                     continue;
                 }
@@ -2779,10 +2749,11 @@ impl Qwen3Tokenizer {
             };
 
             let hf = self.tokenizer.as_hf()?;
-            let Ok(cand_enc) = Self::encode_internal(hf, cand_text.as_str(), Some(false)) else {
+            let Ok(cand_enc) = Self::encode_with_offsets_internal(hf, &cand_text, Some(false))
+            else {
                 continue;
             };
-            if cand_enc.get_ids() == suffix_tokens {
+            if cand_enc.ids() == suffix_tokens {
                 return Some((cand_text, cand_enc));
             }
         }
@@ -3116,7 +3087,7 @@ impl Qwen3Tokenizer {
             return Ok(None);
         }
 
-        let added = hf.get_added_vocabulary().get_added_tokens_decoder();
+        let added = hf.added_tokens();
 
         let mut best: Option<(
             usize,
@@ -3205,7 +3176,7 @@ impl Qwen3Tokenizer {
                 if starts_with_combining_or_zwj(&payload[byte_len..]) {
                     continue;
                 }
-                if hf.get_normalizer().is_some() {
+                if !hf.get_normalizers().is_empty() {
                     if norm_checks >= 8 {
                         break;
                     }
@@ -3223,7 +3194,7 @@ impl Qwen3Tokenizer {
 
             let suffix_text = &payload[split_byte..];
             let suffix_enc = encode_literal_text_encoding(hf, suffix_text)?;
-            let suffix_ids = suffix_enc.get_ids();
+            let suffix_ids = suffix_enc.ids();
 
             // Guard against spurious Metaspace/SentencePiece leading space on the suffix.
             if let Some(&first_id) = suffix_ids.first()
@@ -3244,7 +3215,7 @@ impl Qwen3Tokenizer {
             spliced.extend_from_slice(suffix_ids);
 
             let offs = if need_offsets {
-                let suffix_offsets = suffix_enc.get_offsets();
+                let suffix_offsets = suffix_enc.offsets();
                 let mut all_offsets = Vec::with_capacity(spliced.len());
                 all_offsets.extend_from_slice(&cand_offsets[..matched_toks]);
                 all_offsets.extend(suffix_offsets.iter().map(|&(s, e)| {

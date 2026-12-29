@@ -11,11 +11,11 @@ use super::{
 };
 use bigdecimal::BigDecimal;
 use fancy_regex::Regex as FancyRegex;
+use mlx_tokenizer::Tokenizer;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use tokenizers::Tokenizer;
 
 pub const SYSTEM_PREFIX: &str = concat!(
     "<|im_start|>system\n",
@@ -807,7 +807,7 @@ pub fn tokenize_ids(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>> {
     let enc = tokenizer
         .encode(text, false)
         .map_err(|e| ClairicError::from_reason(format!("tokenizer encode failed: {e}")))?;
-    Ok(enc.get_ids().to_vec())
+    Ok(enc.ids().to_vec())
 }
 
 /// Tokenize untrusted user input splitting any literal special tokens (matching HF
@@ -817,37 +817,15 @@ pub fn tokenize_input_with_char_offsets(
     text: &str,
 ) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
     let encoding = tokenizer
-        .encode(text, false)
+        .encode_literal_with_offsets(text)
         .map_err(|e| ClairicError::from_reason(format!("tokenizer encode failed: {e}")))?;
-    let added = tokenizer.get_added_vocabulary().get_added_tokens_decoder();
-    let final_enc = if encoding.get_ids().iter().any(|id| added.contains_key(id)) {
-        let mut literal = tokenizer.clone();
-        literal
-            .add_special_tokens(
-                added
-                    .values()
-                    .filter(|t| !t.special)
-                    .cloned()
-                    .map(|t| t.special(true)),
-            )
-            .map_err(|e| {
-                ClairicError::from_reason(format!("tokenizer add_special_tokens failed: {e}"))
-            })?;
-        literal.set_encode_special_tokens(true);
-        literal.encode(text, false).map_err(|e| {
-            ClairicError::from_reason(format!("tokenizer literal encode failed: {e}"))
-        })?
-    } else {
-        encoding
-    };
     let b2c = schema::byte_to_char_map(text);
-    let max_b = text.len();
-    let offsets = final_enc
-        .get_offsets()
-        .iter()
-        .map(|&(b0, b1)| (b2c[b0.min(max_b)], b2c[b1.min(max_b)]))
+    let (ids, offsets) = encoding.into_parts();
+    let offsets = offsets
+        .into_iter()
+        .map(|(b0, b1)| (b2c[b0], b2c[b1]))
         .collect();
-    Ok((final_enc.get_ids().to_vec(), offsets))
+    Ok((ids, offsets))
 }
 
 pub fn schema_line(name: &str, spec: &Value, complete_field: bool) -> String {

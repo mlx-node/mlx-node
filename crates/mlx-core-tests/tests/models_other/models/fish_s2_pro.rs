@@ -19,8 +19,8 @@ use mlx_core::models::fish_s2_pro::{
 };
 use mlx_core::nn::{Activations, Linear, RMSNorm, RoPE};
 use mlx_core::utils::safetensors::save_safetensors;
+use mlx_tokenizer::Tokenizer;
 use rand::{SeedableRng, rngs::StdRng};
-use tokenizers::Tokenizer;
 
 struct DisableTf32Guard;
 

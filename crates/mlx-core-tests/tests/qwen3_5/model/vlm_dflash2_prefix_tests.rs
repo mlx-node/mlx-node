@@ -109,7 +109,7 @@ fn vlm_test_tokenizer() -> Arc<Qwen3Tokenizer> {
             }}
         }}"#
     );
-    let tok = tokenizers::Tokenizer::from_bytes(json.as_bytes())
+    let tok = mlx_tokenizer::Tokenizer::from_bytes(json.as_bytes())
         .unwrap_or_else(|error| panic!("vlm fixture tokenizer: {error}"));
     Arc::new(
         Qwen3Tokenizer::from_tokenizer(
@@ -252,7 +252,7 @@ fn decode_word_tokens(tok: &Qwen3Tokenizer, text: &str) -> Vec<u32> {
     tok.inner()
         .encode(text, false)
         .expect("re-encode generated tokens")
-        .get_ids()
+        .ids()
         .to_vec()
 }
 
@@ -703,7 +703,7 @@ fn vlm_session_test_tokenizer() -> Arc<Qwen3Tokenizer> {
         "{%- endfor -%}",
         "{%- if add_generation_prompt -%}t2 t3{%- endif -%}",
     );
-    let tok = tokenizers::Tokenizer::from_bytes(json.as_bytes())
+    let tok = mlx_tokenizer::Tokenizer::from_bytes(json.as_bytes())
         .unwrap_or_else(|error| panic!("vlm session fixture tokenizer: {error}"));
     let wrapped = Arc::new(
         Qwen3Tokenizer::from_tokenizer(tok, Some(template.to_string()))

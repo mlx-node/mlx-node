@@ -11,8 +11,8 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use mlx_tokenizer::Tokenizer;
 use napi::bindgen_prelude::*;
-use tokenizers::Tokenizer;
 
 use crate::array::MxArray;
 use crate::tokenizer::Qwen3Tokenizer;

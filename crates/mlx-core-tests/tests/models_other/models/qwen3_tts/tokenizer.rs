@@ -18,10 +18,7 @@ mod tests {
             );
         }
         let text = "<|im_end|>\n<|im_start|>assistant\n<asr_text>";
-        let added = tokenizer
-            .inner()
-            .get_added_vocabulary()
-            .get_added_tokens_decoder();
+        let added = tokenizer.inner().added_tokens();
         let controls = |ids: Vec<i32>| {
             ids.into_iter()
                 .filter(|id| added.contains_key(&(*id as u32)))
