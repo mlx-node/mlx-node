@@ -242,7 +242,7 @@ describe('hostile input', () => {
       try {
         parse(text);
       } catch (error) {
-        // Too deep for the parser's stack: ChatMarkdown's PlainOnError shows the text plain.
+        // Too deep for the parser's stack, or too many `*`: ChatMarkdown's PlainOnError shows the text plain.
         expect(error).toBeInstanceOf(RangeError);
       }
       expect(performance.now() - started, text.slice(0, 20)).toBeLessThan(3_000);
