@@ -2107,7 +2107,7 @@ __metadata:
     stream-markdown-parser: "npm:1.2.41"
     tailwindcss: "npm:^4.3.5"
     tldts: "npm:7.6.10"
-    tm-grammars: "npm:1.34.5"
+    tm-grammars: "npm:1.34.6"
     typescript: "npm:^7.0.2"
     vite: "catalog:"
     vite-plus: "catalog:"
@@ -10762,7 +10762,7 @@ __metadata:
     motion: "npm:14.14.0"
     react: "npm:19.3.1"
     react-dom: "npm:19.3.1"
-    satori: "npm:0.67.1"
+    satori: "npm:0.67.2"
     tailwindcss: "npm:4.3.5"
     typescript: "npm:7.1.2"
     vite: "catalog:"
@@ -12053,9 +12053,9 @@ __metadata:
   languageName: node
   linkType: hard
 
-"satori@npm:0.67.1":
-  version: 0.67.1
-  resolution: "satori@npm:0.67.1"
+"satori@npm:0.67.2":
+  version: 0.67.2
+  resolution: "satori@npm:0.67.2"
   dependencies:
     "@shuding/opentype.js": "npm:1.4.0-beta.0"
     css-background-parser: "npm:^0.1.0"
@@ -12067,7 +12067,7 @@ __metadata:
     linebreak: "npm:^1.1.0"
     parse-css-color: "npm:^0.2.1"
     postcss-value-parser: "npm:^4.2.0"
-  checksum: 10c0/b9af68ee9f64c30ba7211f90ce92cde852639a440e506bec5dac0251b2b4e55e4169fed5ac145de97cf267b489454312ac09f1714c04289efe052280aed12513
+  checksum: 10c0/cfbb0c9266205ced4f792cc93764f506c9c52f8a06aa1990dc634f6f189d3165d822fe3c67f6d376abc68187c1f2925f95e5f85e456691f935dc293bfd50b4a3
   languageName: node
   linkType: hard
 
@@ -12605,10 +12605,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"tm-grammars@npm:1.34.5":
-  version: 1.34.5
-  resolution: "tm-grammars@npm:1.34.5"
-  checksum: 10c0/e5f840db287c1d8d1d1d98fe5134e04266383c023dae219cfcb2722fc1823774321807457f306eb70148851e53227ae1c6b773ce1a2bc2c5a53669f9d7b7cab5
+"tm-grammars@npm:1.34.6":
+  version: 1.34.6
+  resolution: "tm-grammars@npm:1.34.6"
+  checksum: 10c0/c1de5428bd52e341c4213a4cbe99930696a82a43d81b3ece63e6fdd9fdfbdff0d954212dad03d18490c88e8edceec0f6f7d8b67d14f568f85875d949d9c27fdb
   languageName: node
   linkType: hard
 
