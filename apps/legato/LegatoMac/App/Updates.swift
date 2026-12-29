@@ -32,7 +32,7 @@ final class Updates: NSObject {
   func go() { sparkle?.updater.checkForUpdates() }
 
   func menuItem() -> NSMenuItem {
-    let item = NSMenuItem.with(state.menuTitle) { self.go() }
+    let item = NSMenuItem.with(state.menuTitle, image: .legato("arrow.down")) { self.go() }
     Task {
       for await state in Observations({ self.state }) { item.title = state.menuTitle }
     }

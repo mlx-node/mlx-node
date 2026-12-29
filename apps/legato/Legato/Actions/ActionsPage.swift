@@ -104,7 +104,7 @@ private struct ActionRow: View {
       Button(action: open) {
         HStack(spacing: 12) {
           // The largest letters need the whole width for one word.
-          if !type.isAccessibilitySize { IconTile(systemImage: action.symbol) }
+          if !type.isAccessibilitySize { ActionIconTile(symbol: action.symbol) }
           VStack(alignment: .leading, spacing: 2) {
             Text(action.shownName).font(.ui(.body, .medium)).lines(2)
             if let keyword = action.keyword, !keyword.isEmpty {

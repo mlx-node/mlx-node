@@ -6,6 +6,7 @@
   enum ShotMaker {
     static func run(into folder: URL) {
       NSApp.setActivationPolicy(.prohibited)
+      DeskPanel.staysHidden = true
       Task {
         do {
           try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -26,7 +27,8 @@
 
     private static func draw(_ shot: Shot, _ scheme: ColorScheme) async throws -> Data {
       let app = shot.app()
-      let host = NSHostingView(rootView: ShotFrame(shot: shot, content: shot.view()).desk(app))
+      let frame = ShotFrame(shot: shot, content: shot.view())
+      let host = NSHostingView(rootView: frame.desk(app).environment(\.apps, Demo.apps))
       let window = ShotWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
       window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
       window.backgroundColor = .clear
@@ -39,6 +41,24 @@
       window.setContentSize(shot.size ?? host.fittingSize)
       host.layoutSubtreeIfNeeded()
       try await Task.sleep(for: .milliseconds(50))
+      tellRings(of: host, in: shot.name)
+      guard let data = try picture(of: host).representation(using: .png, properties: [:]) else {
+        throw CocoaError(.fileWriteUnknown)
+      }
+      return data
+    }
+
+    /// Legato draws its own ring. SwiftUI has a view for the ring of the system around each control that still has it.
+    static func tellRings(of view: NSView, in name: String) {
+      func count(_ view: NSView) -> Int {
+        view.subviews.reduce(String(describing: type(of: view)).contains("FocusRing") ? 1 : 0) { $0 + count($1) }
+      }
+      let rings = count(view)
+      if rings > 0 { print("the system rings \(rings) controls of \(name)") }
+    }
+
+    /// The pixels of a Retina screen, also for a window that is on none.
+    static func picture(of host: NSView) throws -> NSBitmapImageRep {
       let size = host.bounds.size
       guard
         let rep = NSBitmapImageRep(
@@ -48,17 +68,18 @@
       else { throw CocoaError(.fileWriteUnknown) }
       rep.size = size
       host.cacheDisplay(in: host.bounds, to: rep)
-      guard let data = rep.representation(using: .png, properties: [:]) else { throw CocoaError(.fileWriteUnknown) }
-      return data
+      return rep
     }
   }
 
   /// Controls look as in the window that has the keys, and text has the pixels of a Retina screen.
-  private final class ShotWindow: NSWindow {
+  final class ShotWindow: NSWindow {
     override var backingScaleFactor: CGFloat { 2 }
     override var isKeyWindow: Bool { true }
     override var isMainWindow: Bool { true }
     override var canBecomeKey: Bool { true }
+    // AppKit would bring the window of a menu to the screen.
+    override func addChildWindow(_ childWin: NSWindow, ordered place: NSWindow.OrderingMode) {}
   }
 
   private struct ShotFrame: View {
@@ -69,15 +90,13 @@
       switch shot.ground {
       case .window: content.background(Theme.background)
       case .none: content
-      case .glass(let radius):
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        content.padding(40).background {
-          // The system draws no glass without a screen. This has its tone.
+      case .raised(let radius):
+        content.raised(radius: radius).padding(40).background {
           ZStack {
             ShotDesktop()
-            shape.padding(40).shadow(color: .black.opacity(0.3), radius: 18, y: 8)
-            ShotDesktop(hasText: false).overlay(Theme.muted.opacity(0.7)).mask(shape.padding(40))
-            shape.strokeBorder(Theme.borderStrong.opacity(0.5)).padding(40)
+            // The window has the shadow of the system.
+            RoundedRectangle(cornerRadius: radius, style: .continuous).padding(40)
+              .shadow(color: .black.opacity(0.3), radius: 18, y: 8)
           }
         }
       }
@@ -85,8 +104,6 @@
   }
 
   private struct ShotDesktop: View {
-    var hasText = true
-
     var body: some View {
       LinearGradient(
         colors: [Theme.series[0].opacity(0.55), Theme.series[2].opacity(0.45)], startPoint: .topLeading,
@@ -94,10 +111,8 @@
       )
       .background(Theme.background)
       .overlay(alignment: .topLeading) {
-        if hasText {
-          Text(String(repeating: "The upper deck is windy, so bring a warm coat. ", count: 60))
-            .font(.ui(.callout)).foregroundStyle(Theme.foreground.opacity(0.7)).padding(12)
-        }
+        Text(String(repeating: "The upper deck is windy, so bring a warm coat. ", count: 60))
+          .font(.ui(.callout)).foregroundStyle(Theme.foreground.opacity(0.7)).padding(12)
       }
       .clipped()
     }

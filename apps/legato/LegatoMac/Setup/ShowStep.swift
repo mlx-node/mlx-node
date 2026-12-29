@@ -158,7 +158,7 @@ private struct ShowStage: View {
         .offset(x: 28, y: top)
       }
       if phase == .pill || phase == .click {
-        Image(systemName: "cursorarrow").font(.system(size: 17, weight: .medium)).foregroundStyle(Theme.foreground)
+        LegatoIcon("cursorarrow", size: 20).foregroundStyle(Theme.foreground)
           .shadow(color: Theme.background, radius: 1)
           .scaleEffect(phase == .click ? 0.9 : 1)
           .offset(pointer)

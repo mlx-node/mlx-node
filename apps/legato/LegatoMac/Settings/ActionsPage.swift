@@ -6,7 +6,7 @@ struct ActionsPage: View {
   @Environment(ActionDraft.self) private var draft
 
   var body: some View {
-    if draft.action == nil { ActionList().transition(.opacity) } else { ActionEditor().transition(.opacity) }
+    if draft.action == nil { ActionList().transition(.page()) } else { ActionEditor().transition(.page()) }
   }
 }
 
@@ -110,11 +110,12 @@ private struct ActionRow: View {
     @Bindable var app = app
     let isOn = action.isOn
     HStack(spacing: 0) {
-      Image(systemName: "line.3.horizontal")
-        .font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
+      LegatoIcon("line.3.horizontal", size: 14)
+        .foregroundStyle(Theme.tertiary)
         .frame(width: 36, height: 40)
         .contentShape(.rect)
         .focusable(interactions: .activate)
+        .focusRing()
         .onKeyPress(keys: [.upArrow, .downArrow]) { press in
           move(press.key == .upArrow ? -1 : 1)
           return .handled
@@ -130,12 +131,11 @@ private struct ActionRow: View {
         .accessibilityAdjustableAction { move($0 == .increment ? -1 : 1) }
       Button(action: open) {
         HStack(spacing: 10) {
-          Image(systemName: action.symbol).iconColumn(20).foregroundStyle(action.tone.color)
+          LegatoIcon(action.symbol, size: 17).foregroundStyle(action.tone.color)
           Text(action.shownName)
           if app.settings.pillPlaces.contains(action.id) { Badge { Text("In the pill") } }
           Spacer(minLength: 0)
-          Image(systemName: "chevron.forward").font(.ui(.caption, .medium)).foregroundStyle(Theme.tertiary)
-            .accessibilityHidden(true)
+          LegatoIcon("chevron.forward", size: 14).foregroundStyle(Theme.tertiary)
         }
         .multilineTextAlignment(.leading)
         .opacity(isOn ? 1 : 0.5)
@@ -144,6 +144,8 @@ private struct ActionRow: View {
       }
       .buttonStyle(.row)
       .accessibilityHint("Opens it to change it")
+      .accessibilityAction(named: "Move up") { move(-1) }
+      .accessibilityAction(named: "Move down") { move(1) }
       Toggle("Show \(action.shownName)", isOn: $app.settings.actions[id: action.id].isOn)
         .labelsHidden().toggleStyle(.bareDesk)
         .padding(.leading, 12)
@@ -151,10 +153,14 @@ private struct ActionRow: View {
     }
     .background(isLifted ? Theme.muted : Theme.surface)
     .overlay(alignment: .top) { if !isFirst { RowLine() } }
-    .contextMenu {
-      Button("Change", systemImage: "pencil", action: open)
-      Button("Move up", systemImage: "arrow.up") { move(-1) }.disabled(place == 1)
-      Button("Move down", systemImage: "arrow.down") { move(1) }.disabled(place == count)
+    .deskContextMenu(action.shownName) {
+      [
+        MenuGroup([MenuRow(id: "change", title: "Change", icon: "pencil", pick: open)]),
+        MenuGroup([
+          MenuRow(id: "up", title: "Move up", icon: "arrow.up", isOn: place > 1) { move(-1) },
+          MenuRow(id: "down", title: "Move down", icon: "arrow.down", isOn: place < count) { move(1) },
+        ]),
+      ]
     }
     .motion(Motion.fast, value: isOn)
     .motion(Motion.fast, value: isLifted)

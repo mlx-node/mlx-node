@@ -10,7 +10,8 @@ enum Motion {
   /// The way of a switch thumb from end to end.
   static let thumb = Animation.spring(duration: 0.3, bounce: 0)
   /// The desktop's `spring.morph`: an indicator that slides, a chart that reshapes.
-  static let morph = Animation.spring(duration: 0.42, bounce: 0)
+  static let morph = Animation.spring(duration: morphTime, bounce: 0)
+  static let morphTime = 0.42
   /// The desktop's `duration.instant` and `duration.fast`: a mark or a word that changes in place.
   static let instant = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.12)
   static let fast = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.16)
@@ -26,6 +27,10 @@ enum Motion {
   /// The map of a route: the dot that goes along a leg to the picked stop, and the ring around its place after it.
   static let trip = Animation.timingCurve(0.65, 0, 0.35, 1, duration: 0.6)
   static let ping = Animation.timingCurve(0.16, 1, 0.3, 1, duration: 0.9)
+  /// An icon that draws itself.
+  static let drawTime = 0.24
+  static let drawCurve = UnitCurve.bezier(
+    startControlPoint: UnitPoint(x: 0.65, y: 0), endControlPoint: UnitPoint(x: 0.35, y: 1))
   /// Between the parts that arrive together.
   static let stagger = 0.035
   /// The sidebar. The desktop's spring (0.576 s here) is too slow under a finger.
@@ -88,6 +93,15 @@ extension AnyTransition {
   static var stage: AnyTransition {
     AnyTransition(Travel(enter: CGSize(width: 36, height: 0), leave: CGSize(width: -36, height: 0)))
   }
+  #if os(macOS)
+    /// A page in the place of another one, which is gone before this one comes. So no text stands over another.
+    static func page(from way: CGSize = CGSize(width: 0, height: 6)) -> AnyTransition {
+      .asymmetric(
+        insertion: AnyTransition(Travel(enter: way, leave: .zero))
+          .animation(Motion.reveal.speed(1.1).delay(0.09)),
+        removal: .opacity.animation(.easeOut(duration: 0.08)))
+    }
+  #endif
   static var fromBottom: AnyTransition {
     AnyTransition(Travel(enter: CGSize(width: 0, height: 120), leave: CGSize(width: 0, height: 24)))
   }

@@ -10,9 +10,10 @@ final class CopiedNote {
     end?.cancel()
     window?.leave()
     guard let screen = NSScreen.with(place) else { return }
-    let new = DeskPanel(takesKeys: false, glass: PillView.radius, content: CopiedView().desk(app))
+    let new = DeskPanel(takesKeys: false, ground: DeskGround(radius: PillView.radius), content: CopiedView().desk(app))
     let pointer = CGPoint(x: place.midX, y: place.minY)
-    new.rise(to: PillPlace.frame(of: new.wantedSize, selection: place, pointer: pointer, in: screen.visibleFrame))
+    new.come(
+      to: PillPlace.frame(of: new.wantedSize, selection: place, pointer: pointer, in: screen.visibleFrame), .rise)
     window = new
     NSAccessibility.post(
       element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: CopiedView.words])
@@ -30,12 +31,12 @@ struct CopiedView: View {
 
   var body: some View {
     HStack(spacing: 8) {
-      Image(systemName: "checkmark").foregroundStyle(Theme.success)
+      LegatoIcon("checkmark", draws: .onAppear).foregroundStyle(Theme.success)
       Text(Self.words)
     }
     .font(.ui(.callout, .medium))
     .padding(.horizontal, 14)
-    .frame(height: 36)
+    .frame(height: 38)
     .fixedSize()
   }
 }

@@ -123,7 +123,9 @@ private struct ActionHead: View {
   var body: some View {
     HStack(spacing: 12) {
       Button { isPicking = true } label: {
-        Image(systemName: symbol).font(.ui(.title3)).foregroundStyle(Theme.foreground)
+        LegatoIcon(symbol, size: 24).foregroundStyle(Theme.foreground)
+          // The box has one size.
+          .dynamicTypeSize(...DynamicTypeSize.accessibility1)
           .frame(width: 56, height: 56)
           .card(radius: Theme.panelRadius)
           .contentShape(.rect)
@@ -159,13 +161,15 @@ private struct SymbolSheet: View {
           ForEach(ActionTemplates.symbols, id: \.self) { symbol in
             let isPicked = symbol == picked
             Button { pick(symbol) } label: {
-              Image(systemName: symbol).font(.system(size: 20))
+              LegatoIcon(symbol, size: 24).dynamicTypeSize(.large)
                 .foregroundStyle(isPicked ? Theme.background : Theme.foreground)
                 .frame(maxWidth: .infinity, minHeight: 52)
                 .background(isPicked ? Theme.foreground : Theme.muted, in: .rect(cornerRadius: Theme.controlRadius))
                 .contentShape(.rect)
             }
             .buttonStyle(.press)
+            // The words of the system for the sign: the drawing has none.
+            .accessibilityLabel(Text(Image(systemName: symbol)))
             .accessibilityAddTraits(isPicked ? .isSelected : [])
           }
         }

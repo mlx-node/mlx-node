@@ -37,6 +37,8 @@ struct SettingsPage: View {
         RowGroup {
           NavigationLink(value: SettingsRoute.privacy) { LinkRow(title: "Privacy") }
           RowLine()
+          NavigationLink(value: SettingsRoute.licenses) { LinkRow(title: "Licenses") }
+          RowLine()
           HStack {
             Text("Version")
             Spacer(minLength: 0)
@@ -58,6 +60,7 @@ struct SettingsPage: View {
         case .rules: RulesPage()
         case .keyboard: KeyboardPage()
         case .privacy: PrivacyPage()
+        case .licenses: LicensePage()
         }
       }
     }

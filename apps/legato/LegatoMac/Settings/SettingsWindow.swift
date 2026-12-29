@@ -45,7 +45,7 @@ struct SettingsView: View {
       Divider().overlay(Theme.border)
       VStack(spacing: 0) {
         SettingsHeader(page: page)
-        ZStack { SettingsContent(page: page).id(page).transition(.opacity) }
+        ZStack { SettingsContent(page: page).id(page).transition(.page()) }
           .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
       .motion(Motion.fast, value: page)
@@ -90,11 +90,10 @@ private struct SettingsHeader: View {
     HStack(spacing: 8) {
       if action != nil {
         IconButton("Back to the actions", icon: "chevron.backward") { draft.leave() }
-          .font(.ui(.body, .medium))
           .keyboardShortcut("[", modifiers: .command)
           .padding(.leading, -8)
       }
-      Text(action.map { $0.name.allSatisfy(\.isWhitespace) ? "New action" : $0.name } ?? page.title)
+      SwapText(action.map { $0.name.allSatisfy(\.isWhitespace) ? "New action" : $0.name } ?? page.title)
         .font(.display(.title2))
         .accessibilityAddTraits(.isHeader)
         .fixedSize(horizontal: false, vertical: true)
@@ -122,13 +121,17 @@ private struct SettingsSidebar: View {
   @Environment(ActionDraft.self) private var draft
   @Environment(PortatoWatch.self) private var portato
   @Namespace private var space
+  @FocusState private var isFocused: Bool
+  @State private var keyboard = KeyboardFocus.shared
   @Environment(\.accessibilityReduceMotion) private var reduce
 
   var body: some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: 14) {
-        ForEach(SettingsPage.groups, id: \.self) { pages in
-          VStack(spacing: 1) { ForEach(pages, id: \.self) { page in row(page) } }
+      GlideArea(radius: Theme.controlRadius) {
+        VStack(alignment: .leading, spacing: 14) {
+          ForEach(SettingsPage.groups, id: \.self) { pages in
+            VStack(spacing: 1) { ForEach(pages, id: \.self) { page in row(page) } }
+          }
         }
       }
       .padding(10)
@@ -138,6 +141,7 @@ private struct SettingsSidebar: View {
     .background { Theme.muted.ignoresSafeArea() }
     // The arrow keys go from page to page.
     .focusable(interactions: .activate)
+    .focused($isFocused)
     .focusEffectDisabled()
     .onMoveCommand { move($0) }
     .accessibilityElement(children: .contain)
@@ -149,8 +153,8 @@ private struct SettingsSidebar: View {
     return Button {
       go(page)
     } label: {
-      HStack(spacing: 8) {
-        Image(systemName: page.symbol).iconColumn(20).foregroundStyle(isPicked ? Theme.foreground : Theme.secondary)
+      HStack(spacing: 10) {
+        LegatoIcon(page.symbol).foregroundStyle(isPicked ? Theme.foreground : Theme.secondary)
         Text(page.title)
         Spacer(minLength: 0)
         if let note = note(page) {
@@ -158,9 +162,8 @@ private struct SettingsSidebar: View {
         }
       }
       .font(.ui(.callout))
-      .padding(.horizontal, 8)
-      .frame(minHeight: 30)
-      .hoverGround(isPicked ? .clear : Theme.foreground.opacity(0.05), radius: Theme.controlRadius)
+      .padding(.horizontal, 9)
+      .frame(minHeight: 32)
       .background {
         if isPicked {
           RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous).fill(Theme.picked)
@@ -169,7 +172,8 @@ private struct SettingsSidebar: View {
       }
       .contentShape(.rect)
     }
-    .buttonStyle(.plain)
+    .buttonStyle(.glide(page, radius: Theme.controlRadius, squeeze: 1))
+    .ring(isPicked && isFocused && keyboard.isUsed, radius: Theme.controlRadius)
     .accessibilityAddTraits(isPicked ? .isSelected : [])
   }
 

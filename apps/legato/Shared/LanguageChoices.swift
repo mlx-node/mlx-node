@@ -19,15 +19,17 @@ nonisolated enum LanguageChoices {
   }
 }
 
-/// The rows of a language picker. `none` is the title of the row for "no language picked".
-struct LanguageRows: View {
-  var none: String?
+#if os(iOS)
+  /// The rows of a language picker. `none` is the title of the row for "no language picked".
+  struct LanguageRows: View {
+    var none: String?
 
-  var body: some View {
-    if let none {
-      Text(none).tag(String?.none)
-      Divider()
+    var body: some View {
+      if let none {
+        Text(none).tag(String?.none)
+        Divider()
+      }
+      ForEach(LanguageChoices.all, id: \.tag) { language in Text(language.name).tag(String?.some(language.tag)) }
     }
-    ForEach(LanguageChoices.all, id: \.tag) { language in Text(language.name).tag(String?.some(language.tag)) }
   }
-}
+#endif

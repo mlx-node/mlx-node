@@ -1,5 +1,14 @@
 import SwiftUI
 
+extension EnvironmentValues {
+  /// The corner of a button. A window with rounder corners gives its buttons rounder ones.
+  @Entry var controlRadius = Theme.controlRadius
+  #if os(macOS)
+    /// The side of the mark in an ``IconButton``. A font does not change a drawing.
+    @Entry var markSize: CGFloat = 16
+  #endif
+}
+
 /// A full width button. `.primary` is the one main action of a screen or card.
 struct PortatoButtonStyle: ButtonStyle {
   enum Kind { case primary, secondary, dangerFill, plain }
@@ -8,36 +17,47 @@ struct PortatoButtonStyle: ButtonStyle {
   /// The desktop's press: smaller under the finger instead of lighter.
   var scales = false
   @Environment(\.isEnabled) private var isEnabled
+  @Environment(\.controlRadius) private var radius
   @Environment(\.accessibilityReduceMotion) private var reduce
 
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
-      .font(.ui(.body, .medium))
+      .font(.ui(Self.type, .medium))
       .multilineTextAlignment(.center)
       .foregroundStyle(text)
       .padding(.horizontal, Self.padding.width)
       .padding(.vertical, Self.padding.height)
       .frame(maxWidth: isWide ? .infinity : nil, minHeight: Self.height)
-      .hoverGround(hover, radius: Theme.controlRadius)
-      .background(fill, in: .rect(cornerRadius: Theme.controlRadius, style: .continuous))
+      .hoverGround(hover, radius: radius)
+      .background(fill, in: .rect(cornerRadius: radius, style: .continuous))
       .overlay {
         if kind == .secondary {
-          RoundedRectangle(cornerRadius: Theme.controlRadius, style: .continuous).strokeBorder(Theme.border, lineWidth: 1)
+          RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Theme.border, lineWidth: 1)
         }
       }
-      .contentShape(.rect(cornerRadius: Theme.controlRadius, style: .continuous))
+      .contentShape(.rect(cornerRadius: radius, style: .continuous))
+      .opacity(isEnabled || !isFilled ? 1 : Self.off)
       .scaleEffect(scales && !reduce && configuration.isPressed ? 0.97 : 1)
       .opacity(configuration.isPressed && (!scales || reduce) ? 0.75 : 1)
       .motion(scales ? Motion.press : Motion.snappy, value: configuration.isPressed)
   }
 
   #if os(macOS)
-    private static let padding = CGSize(width: 12, height: 5)
-    private static let height: CGFloat = 30
+    private static let type = Font.TextStyle.callout
+    private static let padding = CGSize(width: 14, height: 5)
+    private static let height: CGFloat = 32
+    /// A filled button that is off keeps its color, and only gets paler.
+    private static let off = 0.4
   #else
+    private static let type = Font.TextStyle.body
     private static let padding = CGSize(width: 16, height: 10)
     private static let height: CGFloat = 44
+    private static let off = 1.0
   #endif
+
+  private var isFilled: Bool { kind == .primary || kind == .dangerFill }
+  /// The color of a button that is off, and not its opacity, says so.
+  private var isGray: Bool { !isEnabled && (!isFilled || Self.off == 1) }
 
   private var hover: Color {
     switch kind {
@@ -47,7 +67,7 @@ struct PortatoButtonStyle: ButtonStyle {
   }
 
   private var text: Color {
-    guard isEnabled else { return Theme.tertiary }
+    if isGray { return Theme.tertiary }
     return switch kind {
     case .primary: Theme.background
     case .dangerFill: Theme.background
@@ -57,25 +77,49 @@ struct PortatoButtonStyle: ButtonStyle {
   }
 
   private var fill: Color {
-    guard isEnabled || kind == .secondary || kind == .plain else { return Theme.border }
+    if isGray, isFilled { return Theme.border }
     return switch kind {
     case .primary: Theme.foreground
     case .dangerFill: Theme.danger
-    case .secondary: Theme.surface
+    case .secondary: Self.quiet(isEnabled)
     case .plain: .clear
     }
   }
+
+  #if os(macOS)
+    /// The ground of the window shows through, because a button can stand on a raised one.
+    private static func quiet(_ isEnabled: Bool) -> Color { isEnabled ? .clear : Theme.foreground.opacity(0.03) }
+  #else
+    private static func quiet(_ isEnabled: Bool) -> Color { Theme.surface }
+  #endif
 }
 
-extension ButtonStyle where Self == PortatoButtonStyle {
-  static func portato(_ kind: PortatoButtonStyle.Kind = .primary, wide: Bool = true, scales: Bool = false)
-    -> PortatoButtonStyle
-  {
-    PortatoButtonStyle(kind: kind, isWide: wide, scales: scales)
+#if os(macOS)
+  extension PrimitiveButtonStyle where Self == RingedButtonStyle<PortatoButtonStyle> {
+    static func portato(_ kind: PortatoButtonStyle.Kind = .primary, wide: Bool = true, scales: Bool = false) -> Self {
+      Self(base: PortatoButtonStyle(kind: kind, isWide: wide, scales: scales))
+    }
   }
-}
+#else
+  extension ButtonStyle where Self == PortatoButtonStyle {
+    static func portato(_ kind: PortatoButtonStyle.Kind = .primary, wide: Bool = true, scales: Bool = false)
+      -> PortatoButtonStyle
+    {
+      PortatoButtonStyle(kind: kind, isWide: wide, scales: scales)
+    }
+  }
+#endif
 
 extension View {
+  /// For a button that draws its own look.
+  func plainButton() -> some View {
+    #if os(macOS)
+      buttonStyle(.plain).focusRing()
+    #else
+      buttonStyle(.plain)
+    #endif
+  }
+
   /// A tint behind the view while the pointer is over it. A phone has no pointer.
   func hoverGround(_ tint: Color = Theme.foreground.opacity(0.06), radius: CGFloat = 6) -> some View {
     #if os(macOS)
@@ -129,15 +173,21 @@ extension View {
 struct RowButtonStyle: ButtonStyle {
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
-      .hoverGround()
+      .hoverGround(radius: Theme.controlRadius)
       .opacity(configuration.isPressed ? 0.5 : 1)
       .motion(Motion.snappy, value: configuration.isPressed)
   }
 }
 
-extension ButtonStyle where Self == RowButtonStyle {
-  static var row: RowButtonStyle { RowButtonStyle() }
-}
+#if os(macOS)
+  extension PrimitiveButtonStyle where Self == RingedButtonStyle<RowButtonStyle> {
+    static var row: Self { Self(base: RowButtonStyle()) }
+  }
+#else
+  extension ButtonStyle where Self == RowButtonStyle {
+    static var row: RowButtonStyle { RowButtonStyle() }
+  }
+#endif
 
 /// A card or a row that gets smaller under the finger, as the desktop's choices do.
 struct PressButtonStyle: ButtonStyle {
@@ -152,9 +202,15 @@ struct PressButtonStyle: ButtonStyle {
   }
 }
 
-extension ButtonStyle where Self == PressButtonStyle {
-  static var press: PressButtonStyle { PressButtonStyle() }
-}
+#if os(macOS)
+  extension PrimitiveButtonStyle where Self == RingedButtonStyle<PressButtonStyle> {
+    static var press: Self { Self(base: PressButtonStyle()) }
+  }
+#else
+  extension ButtonStyle where Self == PressButtonStyle {
+    static var press: PressButtonStyle { PressButtonStyle() }
+  }
+#endif
 
 /// A mark alone, with a touch area around it.
 struct IconButton: View {
@@ -162,6 +218,9 @@ struct IconButton: View {
   let icon: String
   var area = CGSize(width: Theme.reach, height: Theme.reach)
   let action: () -> Void
+  #if os(macOS)
+    @Environment(\.markSize) private var size
+  #endif
 
   init(
     _ name: String, icon: String, area: CGSize = CGSize(width: Theme.reach, height: Theme.reach),
@@ -172,11 +231,17 @@ struct IconButton: View {
 
   var body: some View {
     Button(action: action) {
-      Image(systemName: icon).frame(width: area.width, height: area.height).contentShape(.rect)
+      mark.frame(width: area.width, height: area.height).contentShape(.rect)
     }
     .buttonStyle(.row)
     .accessibilityLabel(name)
   }
+
+  #if os(macOS)
+    private var mark: some View { MarkIcon(name: icon, size: size) }
+  #else
+    private var mark: some View { MarkIcon(name: icon) }
+  #endif
 }
 
 /// A button that shows a spinner while its action runs, and takes no second press in that time.
@@ -226,22 +291,19 @@ struct ChoiceRow: View {
   let pick: () -> Void
 
   #if os(macOS)
-    private static let edge: CGFloat = 7
+    private static let edge = CGSize(width: 14, height: 10)
   #else
-    private static let edge: CGFloat = 10
+    private static let edge = CGSize(width: 12, height: 10)
   #endif
 
   var body: some View {
-    if presses { button.buttonStyle(.press) } else { button.buttonStyle(.plain) }
+    if presses { button.buttonStyle(.press) } else { button.plainButton() }
   }
 
   private var button: some View {
     Button(action: pick) {
       HStack(alignment: .firstTextBaseline, spacing: 12) {
-        Image(systemName: symbol)
-          .iconColumn(22)
-          .contentTransition(.symbolEffect(.replace))
-          .foregroundStyle(isPicked ? Theme.foreground : Theme.tertiary)
+        mark
         VStack(alignment: .leading, spacing: 2) {
           TaggedTitle(title: title, tag: tag).foregroundStyle(Theme.foreground)
           if let detail, !detail.isEmpty {
@@ -252,8 +314,8 @@ struct ChoiceRow: View {
         Spacer(minLength: 0)
       }
       .font(.ui(.subheadline))
-      .padding(.horizontal, 12)
-      .padding(.vertical, Self.edge)
+      .padding(.horizontal, Self.edge.width)
+      .padding(.vertical, Self.edge.height)
       .frame(minHeight: Theme.reach)
       .hoverGround(Theme.foreground.opacity(0.04), radius: Theme.wellRadius)
       .contentShape(.rect)
@@ -261,7 +323,18 @@ struct ChoiceRow: View {
     .accessibilityAddTraits(isPicked ? .isSelected : [])
   }
 
-  private var symbol: String {
-    isMulti ? (isPicked ? "checkmark.square.fill" : "square") : (isPicked ? "largecircle.fill.circle" : "circle")
-  }
+  #if os(macOS)
+    private var mark: some View { RadioMark(isPicked: isPicked) }
+  #else
+    private var mark: some View {
+      Image(systemName: symbol)
+        .iconColumn(22)
+        .contentTransition(.symbolEffect(.replace))
+        .foregroundStyle(isPicked ? Theme.foreground : Theme.tertiary)
+    }
+
+    private var symbol: String {
+      isMulti ? (isPicked ? "checkmark.square.fill" : "square") : (isPicked ? "largecircle.fill.circle" : "circle")
+    }
+  #endif
 }

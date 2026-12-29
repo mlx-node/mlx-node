@@ -76,57 +76,13 @@ struct SwitchRow: View {
   }
 }
 
-/// A menu that shows the picked choice.
-struct ChoiceMenu<Value: Hashable, Choices: View>: View {
-  /// For VoiceOver. The row has the words for the eye.
-  let title: String
-  /// The name of the picked choice.
-  let value: String
-  @Binding var picked: Value
-  @ViewBuilder let choices: Choices
-
-  var body: some View {
-    MenuButton(title: title, value: value) {
-      Picker(title, selection: $picked) { choices }.pickerStyle(.inline).labelsHidden()
-    }
-  }
-}
-
-/// The look of a menu: its words and the two arrows, on a quiet ground.
-struct MenuButton<Items: View>: View {
-  let title: String
-  let value: String
-  @ViewBuilder let items: Items
-
-  var body: some View {
-    Menu {
-      items
-    } label: {
-      HStack(spacing: 6) {
-        Text(value).multilineTextAlignment(.leading).foregroundStyle(Theme.foreground)
-        Image(systemName: "chevron.up.chevron.down").font(.ui(.caption2, .medium)).foregroundStyle(Theme.tertiary)
-      }
-      .padding(.leading, 10)
-      .padding(.trailing, 8)
-      .frame(minHeight: Theme.reach)
-      .hoverGround(radius: Theme.controlRadius)
-      .background(Theme.muted, in: .rect(cornerRadius: Theme.controlRadius, style: .continuous))
-      .contentShape(.rect)
-    }
-    .menuStyle(.button)
-    .buttonStyle(.plain)
-    .menuIndicator(.hidden)
-    .accessibilityLabel(title)
-    .accessibilityValue(value)
-  }
-}
-
 /// A box for several lines of text. It grows with them.
 struct TextArea: View {
   let label: String
   let prompt: String
   @Binding var text: String
   var least: CGFloat = 72
+  @FocusState private var isFocused: Bool
 
   var body: some View {
     // The text decides the height: an editor takes all that it gets.
@@ -140,6 +96,7 @@ struct TextArea: View {
           .lineSpacing(3)
           .scrollContentBackground(.hidden)
           .scrollDisabled(true)
+          .focused($isFocused)
           .accessibilityLabel(label)
       }
       .overlay(alignment: .topLeading) {
@@ -151,7 +108,7 @@ struct TextArea: View {
       .font(.ui(.callout))
       .padding(.horizontal, 9)
       .padding(.vertical, 11)
-      .card()
+      .card(border: isFocused ? Theme.focus : Theme.border)
   }
 }
 
@@ -160,6 +117,7 @@ struct FieldBox<Field: View, End: View>: View {
   var border = Theme.borderStrong
   @ViewBuilder let field: Field
   @ViewBuilder let end: End
+  @FocusState private var isFocused: Bool
 
   init(
     border: Color = Theme.borderStrong, @ViewBuilder field: () -> Field, @ViewBuilder end: () -> End = { EmptyView() }
@@ -171,13 +129,13 @@ struct FieldBox<Field: View, End: View>: View {
 
   var body: some View {
     HStack(spacing: 4) {
-      field.textFieldStyle(.plain).frame(maxWidth: .infinity)
+      field.textFieldStyle(.plain).frame(maxWidth: .infinity).focused($isFocused)
       end
     }
     .padding(.leading, 12)
     .padding(.trailing, 4)
     .frame(minHeight: 36)
-    .card(radius: Theme.controlRadius, border: border)
+    .card(radius: Theme.controlRadius, border: isFocused && border == Theme.borderStrong ? Theme.focus : border)
   }
 }
 
@@ -212,14 +170,19 @@ struct HintCard<Actions: View>: View {
     ViewThatFits(in: .horizontal) {
       HStack(spacing: 12) {
         ProblemLine(text: text, tone: .warning).frame(minWidth: 280)
-        actions
+        buttons
       }
       VStack(alignment: .leading, spacing: 10) {
         ProblemLine(text: text, tone: .warning)
-        actions
+        buttons
       }
     }
     .padding(12)
     .background(Tone.warning.fill, in: .rect(cornerRadius: Theme.cardRadius, style: .continuous))
+  }
+
+  /// The hairline of a button does not show on a tint.
+  private var buttons: some View {
+    actions.background(Theme.surface, in: .rect(cornerRadius: Theme.controlRadius, style: .continuous))
   }
 }

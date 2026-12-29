@@ -96,8 +96,7 @@ private struct PickRow: View {
   var body: some View {
     let problem = app.problem(of: pick, portato)
     HStack(spacing: 12) {
-      Image(systemName: pick.provider == .portato ? "desktopcomputer" : "cloud").iconColumn(18)
-        .foregroundStyle(Theme.secondary).accessibilityHidden(true)
+      LegatoIcon(pick.provider == .portato ? "desktopcomputer" : "cloud").foregroundStyle(Theme.secondary)
       VStack(alignment: .leading, spacing: 2) {
         Text(name)
         Text(problem.map { "\($0.title). \($0.advice)" } ?? pick.provider.name).font(.ui(.footnote))
@@ -106,7 +105,7 @@ private struct PickRow: View {
       .fixedSize(horizontal: false, vertical: true)
       .frame(maxWidth: .infinity, alignment: .leading)
       IconButton("Remove \(name)", icon: "xmark", action: remove)
-        .font(.ui(.caption, .medium)).foregroundStyle(Theme.tertiary)
+        .environment(\.markSize, 14).foregroundStyle(Theme.tertiary)
     }
     .padding(.trailing, -6)
     .row()
@@ -121,26 +120,28 @@ private struct AddRow: View {
   var body: some View {
     let hasKey = Provider.allCases.contains { $0.needsKey && app.keys.has($0) }
     SettingRow(title: "Another model") {
-      MenuButton(title: "Add a model", value: "Add a model") {
-        if app.settings.provider != .portato {
-          Section("Your own computer") { item(EnginePick(provider: .portato), "The model that runs there") }
-        }
-        ForEach(Provider.allCases.filter { $0.needsKey && app.keys.has($0) }) { provider in
-          Section(provider.name) {
-            if let list = models[provider] {
-              ForEach(list) { model in item(EnginePick(provider: provider, model: model.id), model.name) }
-            } else {
-              item(EnginePick(provider: provider), "Its default model")
-            }
-          }
-        }
-      }
-      .disabled(!hasKey && app.settings.provider == .portato)
+      SelectField(title: "Add a model", value: "Add a model", search: "Find a model", groups: groups)
+        .disabled(!hasKey && app.settings.provider == .portato)
     }
   }
 
-  private func item(_ pick: EnginePick, _ name: String) -> some View {
-    Button(name) { add(pick) }.disabled(app.isFirst(pick) || app.settings.mac.comparesWith.contains(pick))
+  private func groups() -> [MenuGroup] {
+    let computer = MenuGroup("Your own computer", [row(EnginePick(provider: .portato), "The model that runs there")])
+    let companies = Provider.allCases.filter { $0.needsKey && app.keys.has($0) }.map { provider in
+      MenuGroup(
+        provider.name,
+        models[provider]?.map { row(EnginePick(provider: provider, model: $0.id), $0.name, note: $0.detail) }
+          ?? [row(EnginePick(provider: provider), "Its default model")])
+    }
+    return (app.settings.provider == .portato ? [] : [computer]) + companies
+  }
+
+  /// A model that answers already is there, and cannot be added again.
+  private func row(_ pick: EnginePick, _ name: String, note: String = "") -> MenuRow {
+    MenuRow(
+      id: pick.id, title: name, note: note.isEmpty ? nil : note,
+      isOn: !app.isFirst(pick) && !app.settings.mac.comparesWith.contains(pick), also: pick.provider.name
+    ) { add(pick) }
   }
 }
 

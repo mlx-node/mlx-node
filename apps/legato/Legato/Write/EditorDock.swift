@@ -80,7 +80,7 @@ private struct DockBar: View {
           sheet = .actions
         } label: {
           HStack(spacing: 7) {
-            Image(systemName: "wand.and.stars")
+            LegatoIcon("wand.and.stars", size: 18)
             Text("Actions").lineLimit(1).fixedSize()
           }
           .padding(.horizontal, 14)

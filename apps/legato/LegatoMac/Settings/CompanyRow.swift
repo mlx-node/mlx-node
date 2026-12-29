@@ -26,7 +26,7 @@ struct CompanyRow: View {
         Button(action: toggle) {
           HStack(spacing: 6) {
             Text(hasKey ? "Details" : "Add a key")
-            Image(systemName: "chevron.down").font(.ui(.caption, .medium)).rotationEffect(.degrees(isOpen ? 180 : 0))
+            MenuChevron(isOpen: isOpen)
           }
         }
         .buttonStyle(.portato(.plain, wide: false, scales: true))
@@ -185,7 +185,7 @@ struct KeyForm: View {
           } label: {
             HStack(spacing: 6) {
               Text("Get a key from \(provider.company)")
-              Image(systemName: "arrow.up.right").font(.ui(.caption))
+              LegatoIcon("arrow.up.right", size: 13)
             }
           }
           .buttonStyle(.portato(.plain, wide: false, scales: true))
@@ -203,7 +203,12 @@ struct KeyForm: View {
   private var field: some View {
     FieldBox(border: problem == nil ? Theme.borderStrong : Theme.danger) {
       Group {
-        if isShown { TextField("API key", text: $draft) } else { SecureField("API key", text: $draft) }
+        let prompt = Text("API key").foregroundStyle(Theme.tertiary)
+        if isShown {
+          TextField("API key", text: $draft, prompt: prompt)
+        } else {
+          SecureField("API key", text: $draft, prompt: prompt)
+        }
       }
       .font(.code(.callout))
       .privacySensitive()
@@ -214,7 +219,6 @@ struct KeyForm: View {
     } end: {
       IconButton(isShown ? "Hide the key" : "Show the key", icon: isShown ? "eye.slash" : "eye") { isShown.toggle() }
         .foregroundStyle(Theme.secondary)
-        .contentTransition(.symbolEffect(.replace))
     }
   }
 
