@@ -153,9 +153,26 @@ impl ColdCacheManager {
         deadline: Instant,
         done: Sender<Landed>,
     ) -> Result<bool, String> {
+        self.enqueue_tracked_with_guard(block, room, deadline, done, None)
+    }
+
+    /// [`Self::capture_and_enqueue_tracked_with_guard`] for a block made on
+    /// the host: carries an optional [`super::TrackedChainGuard`] until the
+    /// writer retires the block.
+    pub fn enqueue_tracked_with_guard(
+        &self,
+        block: ColdCacheBlock,
+        room: MakeRoom,
+        deadline: Instant,
+        done: Sender<Landed>,
+        guard: Option<Arc<super::TrackedChainGuard>>,
+    ) -> Result<bool, String> {
         block.validate()?;
         if !self.takes_tracked_writes() {
             return Err("cold-cache tracked writes stopped after a failed write".to_string());
+        }
+        if guard.as_ref().is_some_and(|g| g.is_cancelled()) {
+            return Ok(false);
         }
         if !self.wait_block_room(deadline)? {
             self.shared
@@ -165,7 +182,12 @@ impl ColdCacheManager {
             return Ok(false);
         }
         self.send_before(
-            WriteJob::Tracked(Box::new(TrackedBlock { block, room, done })),
+            WriteJob::Tracked(Box::new(TrackedBlock {
+                block,
+                room,
+                done,
+                guard,
+            })),
             deadline,
         )
     }
@@ -605,6 +627,7 @@ impl ColdCacheManager {
                     &mut unclearable,
                     &mut unclearable_segs,
                     dead_id,
+                    None,
                 );
                 continue;
             }
@@ -644,7 +667,7 @@ impl ColdCacheManager {
             match (oldest_standalone, oldest_segment) {
                 (Some((key, leg_ts)), Some((seg_id, seg_ts))) => {
                     if leg_ts <= seg_ts {
-                        let _ = clear_key(&self.shared, &mut index, &mut unclearable, key);
+                        let _ = clear_key(&self.shared, &mut index, &mut unclearable, key, None);
                     } else {
                         let _ = clear_segment(
                             &self.shared,
@@ -652,11 +675,12 @@ impl ColdCacheManager {
                             &mut unclearable,
                             &mut unclearable_segs,
                             seg_id,
+                            None,
                         );
                     }
                 }
                 (Some((key, _)), None) => {
-                    let _ = clear_key(&self.shared, &mut index, &mut unclearable, key);
+                    let _ = clear_key(&self.shared, &mut index, &mut unclearable, key, None);
                 }
                 (None, Some((seg_id, _))) => {
                     let _ = clear_segment(
@@ -665,6 +689,7 @@ impl ColdCacheManager {
                         &mut unclearable,
                         &mut unclearable_segs,
                         seg_id,
+                        None,
                     );
                 }
                 (None, None) => break,

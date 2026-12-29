@@ -807,14 +807,8 @@ fn a_reclaim_chain_goes_before_a_copy_ahead() {
     assert!(owed(&inner, p) && owed(&inner, r));
     let disk = inner.dflash2_states.disk.as_mut().expect("tier");
     let entry = inner.dflash2_states.store.get(p).expect("p");
-    disk.chain = Some(ChainCursor {
-        id: p,
-        keys: chain_keys(ColdGroup::Kv, disk.tier.kv_fingerprint, entry),
-        landed: 0,
-        in_flight: HashSet::new(),
-        room: MakeRoom::Refuse,
-        _hold: None,
-    });
+    let p_keys = chain_keys(ColdGroup::Kv, disk.tier.kv_fingerprint, entry);
+    disk.set_chain_cursor_for_test(p, p_keys, 0, MakeRoom::Refuse);
     tick(
         &mut inner,
         Tick::Wait {

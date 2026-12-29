@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use mlx_paged_attn::{
     ColdCacheFingerprint, ColdCacheKey, ColdGroup, ColdKeyHold, ColdStateLabel, ColdStateLayout,
     ColdStateObject, ColdStateRelabel, EnqueueRefused, FileIdentity, Landed, MakeRoom,
-    RemoveIdentityOutcome, state_object_bytes,
+    RemoveIdentityOutcome, TrackedChainGuard, state_object_bytes,
 };
 
 use crate::disk_tier::DiskTier;
@@ -237,6 +237,10 @@ mod types {
         /// The chain the tier copies under a disk state (Splash
         /// `Cache::persisting_`).
         pub chain: Option<ChainCursor>,
+        /// Monotonic non-zero ID generator for [`ChainCursor::chain_id`],
+        /// echoed in [`Landed::Block::tag`] so stale completions from
+        /// aborted/replaced cursors are ignored regardless of channel order.
+        pub(super) next_chain_id: u64,
         /// Parked restores whose state read waits for the staging buffer.
         pub read_waiters: Arc<AtomicU32>,
         /// The state writes that landed, in landing order.
@@ -397,16 +401,33 @@ mod cursor_vis {
     /// copy has not landed.
     pub struct ChainCursor {
         pub id: EntryId,
+        /// Monotonic non-zero identifier for this cursor instance, echoed in
+        /// [`Landed::Block::tag`] so stale completions from aborted/replaced
+        /// cursors are discarded even if `await_landing` reorders events.
+        pub chain_id: u64,
         /// The chain's KV objects, in block order.
         pub keys: Vec<ColdCacheKey>,
         /// Every block below it is on the tier.
         pub landed: usize,
         pub in_flight: HashSet<ColdCacheKey>,
         pub room: MakeRoom,
-        /// Eviction hold pinning the anchor's full KV chain (plus optional
-        /// part-page fragment) and state blob until the chain finishes or is
-        /// aborted/dropped.
-        pub _hold: Option<ColdKeyHold>,
+        /// Shared cancellation, tag, and eviction-hold coordinator passed to
+        /// every tracked KV block enqueued by this cursor. Dropping a cursor
+        /// with blocks still in flight immediately cancels the guard and
+        /// releases its [`ColdKeyHold`] whenever no writer admission is active
+        /// so higher-priority state writes are never blocked by cancelled
+        /// queued blocks.
+        pub guard: Arc<TrackedChainGuard>,
+    }
+
+    impl Drop for ChainCursor {
+        fn drop(&mut self) {
+            if !self.in_flight.is_empty() {
+                self.guard.cancel();
+            } else {
+                self.guard.release_hold();
+            }
+        }
     }
 }
 
@@ -978,6 +999,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
             relabel_retry_backoff: RELABEL_RETRY_BACKOFF,
             preserve_entry_on_state_failure: None,
             chain: None,
+            next_chain_id: 1,
             read_waiters: Arc::new(AtomicU32::new(0)),
             #[cfg(any(test, feature = "test-hooks"))]
             landed_states: Vec::new(),
@@ -1461,13 +1483,23 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         missing_keys(&self.tier, &kv_object_keys(&self.tier, entry)) == 0
     }
 
+    fn alloc_chain_id(&mut self) -> u64 {
+        let id = self.next_chain_id;
+        self.next_chain_id = id.wrapping_add(1);
+        if self.next_chain_id == 0 {
+            self.next_chain_id = 1;
+        }
+        id
+    }
+
     fn new_chain_cursor(
-        &self,
+        &mut self,
         id: EntryId,
         entry: &Entry<C::State>,
         state_key: ColdCacheKey,
         room: MakeRoom,
     ) -> ChainCursor {
+        let chain_id = self.alloc_chain_id();
         let keys = chain_keys(ColdGroup::Kv, self.tier.kv_fingerprint, entry);
         let hold = self
             .tier
@@ -1475,11 +1507,12 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
             .hold_keys(anchor_hold_keys(&self.tier, entry, state_key));
         ChainCursor {
             id,
+            chain_id,
             keys,
             landed: 0,
             in_flight: HashSet::new(),
             room,
-            _hold: Some(hold),
+            guard: Arc::new(TrackedChainGuard::new(chain_id, Some(Arc::new(hold)))),
         }
     }
 
@@ -1654,6 +1687,14 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
             hold_keys.push(key);
             Some(self.tier.manager.hold_keys(hold_keys))
         };
+        if !keep_ram
+            && self
+                .chain
+                .as_ref()
+                .is_some_and(|c| c.id != id && store.get(c.id).is_some_and(|e| e.ram().is_some()))
+        {
+            self.chain = None;
+        }
         let label = label_of(entry);
         let copy = DiskCopy {
             key,
@@ -1809,12 +1850,11 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
             out.landed = true;
             let (key, ok, payload) = match landing {
                 Landed::State { key, ok, payload } => (key, ok, payload),
-                Landed::Block { key, ok } => {
-                    let Some(id) = self
-                        .chain
-                        .as_mut()
-                        .and_then(|cursor| cursor.in_flight.remove(&key).then_some(cursor.id))
-                    else {
+                Landed::Block { key, ok, tag } => {
+                    let Some(id) = self.chain.as_mut().and_then(|cursor| {
+                        (cursor.chain_id == tag && cursor.in_flight.remove(&key))
+                            .then_some(cursor.id)
+                    }) else {
                         continue;
                     };
                     if ok {
@@ -2215,21 +2255,24 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         };
         if current.is_none() {
             // A reclaim's write makes room; a copy ahead beside its RAM copy
-            // only on a persistent tier.
+            // only on a persistent tier. Acquire the replacement cursor's hold
+            // BEFORE dropping any preempted/replaced cursor so shared prefix
+            // blocks stay continuously pinned across the handoff.
             let room = if entry.ram().is_none() || self.tier.persistent {
                 MakeRoom::Evict
             } else {
                 MakeRoom::Refuse
             };
-            self.chain = Some(self.new_chain_cursor(id, entry, copy.key, room));
+            let next = self.new_chain_cursor(id, entry, copy.key, room);
+            self.chain = Some(next);
         } else if let Some(cursor) = self.chain.as_mut()
-            && cursor._hold.is_none()
+            && !cursor.guard.has_hold()
         {
-            cursor._hold = Some(
+            cursor.guard.set_hold_if_none(Arc::new(
                 self.tier
                     .manager
                     .hold_keys(anchor_hold_keys(&self.tier, entry, copy.key)),
-            );
+            ));
         }
         let manager = &self.tier.manager;
         let gone = copy.landed && !manager.contains_in(&copy.key, ColdGroup::DFlash2State);
@@ -2308,7 +2351,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
                         }
                         touched_chain = true;
                     }
-                    match manager.capture_and_enqueue_tracked(
+                    match manager.capture_and_enqueue_tracked_with_guard(
                         pool,
                         &block,
                         key,
@@ -2317,6 +2360,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
                         deadline,
                         cursor.room,
                         self.landed_tx.clone(),
+                        Some(Arc::clone(&cursor.guard)),
                     ) {
                         Ok(true) => {
                             cursor.in_flight.insert(key);
@@ -2649,7 +2693,10 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         if self.chain.as_ref().is_none_or(|cursor| cursor.id != id)
             && let Some(entry) = store.get(id)
         {
-            self.chain = Some(self.new_chain_cursor(id, entry, copy.key, room));
+            // Acquire the replacement cursor's hold BEFORE dropping the old
+            // cursor so shared prefix blocks stay continuously pinned.
+            let next = self.new_chain_cursor(id, entry, copy.key, room);
+            self.chain = Some(next);
         }
         let step = match kv {
             Some(kv) => {
@@ -2871,13 +2918,15 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         landed: usize,
         room: MakeRoom,
     ) {
+        let chain_id = self.alloc_chain_id();
         self.chain = Some(ChainCursor {
             id,
+            chain_id,
             keys,
             landed,
             in_flight: HashSet::new(),
             room,
-            _hold: None,
+            guard: Arc::new(TrackedChainGuard::new(chain_id, None)),
         });
     }
 

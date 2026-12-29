@@ -3263,7 +3263,7 @@ mod tests {
             .expect("record competing");
         let (competing_key, landed) = s2.enqueue_kv_block(2, &tokens_competing[..32], 0, None);
         match landed {
-            Landed::Block { key, ok } => {
+            Landed::Block { key, ok, .. } => {
                 assert_eq!(key, competing_key);
                 assert!(
                     !ok,
@@ -7908,7 +7908,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(10))
                 .expect("competing KV settle")
             {
-                Landed::Block { key, ok } => {
+                Landed::Block { key, ok, .. } => {
                     assert_eq!(key, competing_key);
                     assert!(
                         ok,
@@ -8195,7 +8195,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(10))
                 .expect("competing KV settle")
             {
-                Landed::Block { key, ok } => {
+                Landed::Block { key, ok, .. } => {
                     assert_eq!(key, competing_key);
                     assert!(
                         ok,

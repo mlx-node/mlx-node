@@ -741,6 +741,10 @@ pub enum Landed {
     Block {
         key: ColdCacheKey,
         ok: bool,
+        /// Caller-assigned monotonic write tag (`0` when unguarded), echoed
+        /// verbatim so callers can discard stale completions from
+        /// aborted/replaced chains even if completions are reordered.
+        tag: u64,
     },
 }
 
@@ -1277,6 +1281,187 @@ impl Drop for ColdKeyHold {
                 }
             }
         }
+    }
+}
+
+struct ChainGuardState {
+    cancelled: bool,
+    hold_released: bool,
+    hold: Option<Arc<ColdKeyHold>>,
+    active_admissions: usize,
+}
+
+/// Shared cancellation, tag, and eviction-hold coordinator for a chain of
+/// tracked cold-cache block writes.
+///
+/// Lock-ordering invariant: `state` is a strict leaf mutex. Never lock
+/// `Shared::seg_append_mu`, `Shared::index`, or `Shared::held` (including by
+/// dropping a [`ColdKeyHold`]) while holding `state`.
+pub struct TrackedChainGuard {
+    tag: u64,
+    cancelled: AtomicBool,
+    state: Mutex<ChainGuardState>,
+}
+
+/// RAII token held by the writer thread across eviction and persistence of an
+/// active tracked block (or coalesced batch from one chain). Keeps the chain's
+/// [`ColdKeyHold`] pinned while eviction/write is actively running, then
+/// releases it strictly outside all locks when the caller has released the
+/// hold and the last active admission exits.
+struct AdmissionGuard {
+    guard: Arc<TrackedChainGuard>,
+    hold: Option<Arc<ColdKeyHold>>,
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        let taken_hold = {
+            let mut state = self
+                .guard
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.active_admissions = state.active_admissions.saturating_sub(1);
+            if state.hold_released && state.active_admissions == 0 {
+                state.hold.take()
+            } else {
+                None
+            }
+        };
+        drop(taken_hold);
+        drop(self.hold.take());
+    }
+}
+
+impl TrackedChainGuard {
+    /// Creates a new chain guard carrying caller-assigned `tag` and an
+    /// optional initial eviction `hold`.
+    pub fn new(tag: u64, hold: Option<Arc<ColdKeyHold>>) -> Self {
+        Self {
+            tag,
+            cancelled: AtomicBool::new(false),
+            state: Mutex::new(ChainGuardState {
+                cancelled: false,
+                hold_released: false,
+                hold,
+                active_admissions: 0,
+            }),
+        }
+    }
+
+    /// Monotonic write tag echoed verbatim in [`Landed::Block::tag`].
+    pub fn tag(&self) -> u64 {
+        self.tag
+    }
+
+    /// Lock-free cancellation probe.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Whether an eviction hold is currently attached to this guard.
+    pub fn has_hold(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .hold
+            .is_some()
+    }
+
+    /// Installs `hold` if no hold is attached yet and the guard is neither
+    /// cancelled nor hold-released. Any rejected hold is dropped strictly
+    /// outside `state`.
+    pub fn set_hold_if_none(&self, hold: Arc<ColdKeyHold>) {
+        let rejected = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.cancelled || state.hold_released || state.hold.is_some() {
+                Some(hold)
+            } else {
+                state.hold = Some(hold);
+                None
+            }
+        };
+        drop(rejected);
+    }
+
+    /// Caller-side cancellation: marks this chain cancelled and releases the
+    /// caller's hold ownership. If no writer admission is currently active
+    /// (`active_admissions == 0`), immediately detaches and drops the
+    /// [`ColdKeyHold`] on the calling thread (outside `state`).
+    pub fn cancel(&self) {
+        let taken_hold = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.cancelled = true;
+            state.hold_released = true;
+            self.cancelled.store(true, Ordering::Release);
+            if state.active_admissions == 0 {
+                state.hold.take()
+            } else {
+                None
+            }
+        };
+        drop(taken_hold);
+    }
+
+    /// Writer-side cancellation on block failure: cancels all remaining queued
+    /// blocks in this chain immediately WITHOUT releasing the caller's
+    /// [`ColdKeyHold`], so the failed entry's state blob and shared prefix
+    /// stay pinned until the caller handles the failure landing and drops its
+    /// cursor.
+    fn cancel_queued_only(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.cancelled = true;
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Releases the attached [`ColdKeyHold`] on normal chain completion
+    /// without marking the guard cancelled, dropping it outside `state` once
+    /// no writer admission is active.
+    pub fn release_hold(&self) {
+        let taken_hold = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.hold_released = true;
+            if state.active_admissions == 0 {
+                state.hold.take()
+            } else {
+                None
+            }
+        };
+        drop(taken_hold);
+    }
+
+    fn cancel_flag(&self) -> &AtomicBool {
+        &self.cancelled
+    }
+
+    fn begin_admission(self: &Arc<Self>) -> Option<AdmissionGuard> {
+        let hold = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.cancelled {
+                return None;
+            }
+            state.active_admissions = state.active_admissions.saturating_add(1);
+            state.hold.clone()
+        };
+        Some(AdmissionGuard {
+            guard: Arc::clone(self),
+            hold,
+        })
     }
 }
 
@@ -2825,6 +3010,25 @@ struct TrackedBlock {
     block: ColdCacheBlock,
     room: MakeRoom,
     done: Sender<Landed>,
+    guard: Option<Arc<TrackedChainGuard>>,
+}
+
+impl TrackedBlock {
+    fn tag(&self) -> u64 {
+        self.guard.as_ref().map_or(0, |guard| guard.tag())
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.guard
+            .as_ref()
+            .is_some_and(|guard| guard.is_cancelled())
+    }
+
+    fn signal_cancel(&self) {
+        if let Some(guard) = &self.guard {
+            guard.cancel_queued_only();
+        }
+    }
 }
 
 /// The state lane's one job. The writer takes it before the next block-lane
@@ -3204,8 +3408,52 @@ impl ColdCacheManager {
         room: MakeRoom,
         done: Sender<Landed>,
     ) -> Result<bool, String> {
+        self.capture_and_enqueue_tracked_with_guard(
+            pool,
+            block,
+            key,
+            fingerprint,
+            tokens,
+            deadline,
+            room,
+            done,
+            None,
+        )
+    }
+
+    /// Like [`Self::capture_and_enqueue_tracked`], attaching an optional
+    /// [`TrackedChainGuard`] carrying the chain's monotonic write tag,
+    /// cancellation state, and eviction hold.
+    ///
+    /// - If `guard` is cancelled before capture, before admission, during
+    ///   eviction, or before disk commit, the block is skipped with zero
+    ///   further evictions and zero disk commits (sending
+    ///   `Landed::Block { key, ok: false, tag }` without bumping `write_errors`
+    ///   or tripping `tracked_failed`).
+    /// - On any write or quota failure, the writer immediately calls
+    ///   `guard.cancel()` before popping the next queued job, preventing later
+    ///   blocks in the same chain from running unguarded evictions.
+    /// - Cancelling `guard` while no admission is active releases its
+    ///   [`ColdKeyHold`] immediately on the caller's thread so higher-priority
+    ///   state writes are never blocked by cancelled queued blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_and_enqueue_tracked_with_guard(
+        &self,
+        pool: &LayerKVPool,
+        block: &Arc<PhysicalBlock>,
+        key: ColdCacheKey,
+        fingerprint: ColdCacheFingerprint,
+        tokens: &[u32],
+        deadline: Instant,
+        room: MakeRoom,
+        done: Sender<Landed>,
+        guard: Option<Arc<TrackedChainGuard>>,
+    ) -> Result<bool, String> {
         if !self.takes_tracked_writes() {
             return Err("cold-cache tracked writes stopped after a failed write".to_string());
+        }
+        if guard.as_ref().is_some_and(|g| g.is_cancelled()) {
+            return Ok(false);
         }
         if !self.wait_block_room(deadline)? {
             self.shared
@@ -3220,6 +3468,7 @@ impl ColdCacheManager {
                 block: captured,
                 room,
                 done,
+                guard,
             })),
             deadline,
         )
@@ -3279,9 +3528,10 @@ impl ColdCacheManager {
                 &mut unclearable,
                 &mut unclearable_segs,
                 None,
+                None,
             ) {
-                Some(true) => evicted += 1,
-                Some(false) => {}
+                Some(ClearOutcome::Cleared) => evicted += 1,
+                Some(ClearOutcome::Skipped | ClearOutcome::Cancelled) => {}
                 None => break,
             }
         }
@@ -4173,6 +4423,7 @@ impl ColdCacheManager {
             &slices,
             segment::TOMBSTONE_SLOT_BYTES,
             false,
+            None,
         ) else {
             return false;
         };
@@ -6298,6 +6549,7 @@ fn relabel_state(
         ColdGroup::DFlash2State,
         new_size,
         room,
+        None,
         PersistCommitGuard::RequireLiveSource {
             expected_identity: observed_identity,
         },
@@ -6443,9 +6695,29 @@ fn persist_encoded(
     bytes: &[u8],
     room: MakeRoom,
 ) -> Result<(), PersistError> {
-    persist_with(shared, key, group, bytes.len() as u64, room, |file| {
-        aligned_io::write_all_aligned_chunks(file, bytes)
-    })
+    persist_encoded_cancellable(shared, key, group, bytes, room, None)
+}
+
+fn persist_encoded_cancellable(
+    shared: &Shared,
+    key: ColdCacheKey,
+    group: ColdGroup,
+    bytes: &[u8],
+    room: MakeRoom,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), PersistError> {
+    persist_with_checked(
+        shared,
+        key,
+        group,
+        bytes.len() as u64,
+        room,
+        cancel,
+        PersistCommitGuard::Always,
+        None,
+        None,
+        |file| aligned_io::write_all_aligned_chunks(file, bytes),
+    )
 }
 
 fn is_space_io_error(error: &std::io::Error) -> bool {
@@ -6485,6 +6757,7 @@ fn is_space_io_error(error: &std::io::Error) -> bool {
 #[derive(Debug)]
 struct PersistError {
     space: bool,
+    cancelled: bool,
     message: String,
 }
 
@@ -6492,13 +6765,23 @@ impl PersistError {
     fn space(message: String) -> Self {
         Self {
             space: true,
+            cancelled: false,
             message,
+        }
+    }
+
+    fn cancelled() -> Self {
+        Self {
+            space: false,
+            cancelled: true,
+            message: "cold-cache tracked write cancelled".to_string(),
         }
     }
 
     fn io(context: &str, error: std::io::Error) -> Self {
         Self {
             space: is_space_io_error(&error),
+            cancelled: false,
             message: format!("{context}: {error}"),
         }
     }
@@ -6508,6 +6791,7 @@ impl From<String> for PersistError {
     fn from(message: String) -> Self {
         Self {
             space: false,
+            cancelled: false,
             message,
         }
     }
@@ -6536,6 +6820,7 @@ fn persist_with(
         group,
         size,
         room,
+        None,
         PersistCommitGuard::Always,
         None,
         None,
@@ -6550,11 +6835,16 @@ fn persist_with_checked(
     group: ColdGroup,
     size: u64,
     room: MakeRoom,
+    cancel: Option<&AtomicBool>,
     guard: PersistCommitGuard,
     mut commit_abort: Option<&mut Option<RelabelCommitAbort>>,
     mut committed_identity: Option<&mut Option<FileIdentity>>,
     write: impl FnOnce(&mut File) -> std::io::Result<()>,
 ) -> Result<(), PersistError> {
+    let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if is_cancelled() {
+        return Err(PersistError::cancelled());
+    }
     let destination = object_file_name(&key, group);
     let mut record_abort = |abort: RelabelCommitAbort| {
         if let Some(slot) = commit_abort.as_mut() {
@@ -6590,12 +6880,20 @@ fn persist_with_checked(
         }
     }
     match room {
-        MakeRoom::Evict => {
-            evict_for_write_for(shared, Some(key), size).map_err(PersistError::space)?
-        }
+        MakeRoom::Evict => evict_for_write_for_cancellable(shared, Some(key), size, cancel)
+            .map_err(|err| match err {
+                EvictError::Cancelled => PersistError::cancelled(),
+                EvictError::Space(msg) => PersistError::space(msg),
+            })?,
         MakeRoom::Refuse => {
-            refuse_unless_room_for(shared, Some(key), size).map_err(PersistError::space)?
+            if is_cancelled() {
+                return Err(PersistError::cancelled());
+            }
+            refuse_unless_room_for(shared, Some(key), size).map_err(PersistError::space)?;
         }
+    }
+    if is_cancelled() {
+        return Err(PersistError::cancelled());
     }
     let temp = format!(
         ".{}.{}.{}.tmp",
@@ -6653,6 +6951,9 @@ fn persist_with_checked(
             .index
             .lock()
             .map_err(|_| "cold-cache index mutex poisoned".to_string())?;
+        if is_cancelled() {
+            return Err(PersistError::cancelled());
+        }
         if let PersistCommitGuard::RequireLiveSource { expected_identity } = guard {
             let still_indexed = index
                 .entries
@@ -7353,6 +7654,8 @@ struct BatchJobMeta {
     key: ColdCacheKey,
     room: MakeRoom,
     tracked_done: Option<Sender<Landed>>,
+    tracked_guard: Option<Arc<TrackedChainGuard>>,
+    admission: Option<AdmissionGuard>,
     slot: Option<QueuedSlotGuard>,
 }
 
@@ -7370,17 +7673,63 @@ impl BatchJobMeta {
         self.tracked_done.is_some()
     }
 
+    fn tag(&self) -> u64 {
+        self.tracked_guard.as_ref().map_or(0, |guard| guard.tag())
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.tracked_guard
+            .as_ref()
+            .is_some_and(|guard| guard.is_cancelled())
+    }
+
+    fn cancel_flag(&self) -> Option<&AtomicBool> {
+        self.tracked_guard
+            .as_deref()
+            .map(TrackedChainGuard::cancel_flag)
+    }
+
+    fn signal_cancel(&self) {
+        if let Some(guard) = &self.tracked_guard {
+            guard.cancel_queued_only();
+        }
+    }
+
+    fn begin_admission(&mut self) -> bool {
+        if let Some(guard) = &self.tracked_guard {
+            match guard.begin_admission() {
+                Some(admission) => {
+                    self.admission = Some(admission);
+                    true
+                }
+                None => false,
+            }
+        } else {
+            true
+        }
+    }
+
+    fn release_admission(&mut self) {
+        self.admission.take();
+    }
+
     fn release_slot(&mut self) {
         self.slot.take();
     }
 
     fn finish_tracked(mut self, shared: &Shared, ok: bool) -> bool {
+        let tag = self.tag();
+        self.release_admission();
         shared.advance_block_writer_completed_seq(self.seq);
         self.release_slot();
         match self.tracked_done.take() {
             None => false,
             Some(done) => {
-                let _ = done.send(Landed::Block { key: self.key, ok });
+                let _ = done.send(Landed::Block {
+                    key: self.key,
+                    ok,
+                    tag,
+                });
                 true
             }
         }
@@ -7422,18 +7771,27 @@ impl BatchBlockJob {
                     key: block.key,
                     room: MakeRoom::Evict,
                     tracked_done: None,
+                    tracked_guard: None,
+                    admission: None,
                     slot: Some(slot),
                 },
                 block,
             ),
             Self::Tracked { seq, job, slot } => {
-                let TrackedBlock { block, room, done } = *job;
+                let TrackedBlock {
+                    block,
+                    room,
+                    done,
+                    guard,
+                } = *job;
                 (
                     BatchJobMeta {
                         seq,
                         key: block.key,
                         room,
                         tracked_done: Some(done),
+                        tracked_guard: guard,
+                        admission: None,
                         slot: Some(slot),
                     },
                     block,
@@ -7451,11 +7809,15 @@ fn commit_synced_temp(
     temp: &str,
     destination: &str,
     size: u64,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), PersistError> {
     let mut index = shared
         .index
         .lock()
         .map_err(|_| "cold-cache index mutex poisoned".to_string())?;
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(PersistError::cancelled());
+    }
     {
         #[cfg(test)]
         let injected = shared.maybe_fail_persist(PersistFaultStage::Rename);
@@ -7577,26 +7939,21 @@ fn persist_block_or_batch_windows(
                 shared.advance_block_writer_completed_seq(seq);
             }
             BatchBlockJob::Tracked { seq, job, slot } => {
-                drop(slot);
-                let ok = persist_tracked(shared, || persist_block_in(shared, &job.block, job.room));
-                if !ok {
-                    shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
-                    *failed = true;
-                }
-                shared.advance_block_writer_completed_seq(seq);
-                let _ = job.done.send(Landed::Block {
-                    key: job.block.key,
-                    ok,
-                });
-                wake_after_landing(shared);
+                persist_tracked_block_per_object(shared, seq, *job, slot, failed);
             }
         }
         return;
     }
 
+    enum EncodedPayload {
+        Ready(Result<Vec<u8>, String>),
+        SkippedTrackedFailed,
+        Cancelled,
+    }
+
     struct EncodedBatchJob {
         meta: BatchJobMeta,
-        encoded: Option<Result<Vec<u8>, String>>,
+        encoded: EncodedPayload,
     }
 
     // Phase 0 (parallel CPU validate + safetensors/SHA-256 encode on the
@@ -7610,12 +7967,19 @@ fn persist_block_or_batch_windows(
     for (idx, job) in jobs.into_iter().enumerate() {
         let is_tracked = job.is_tracked();
         let (mut meta, block) = job.into_parts();
-        if is_tracked && initial_tracked_failed {
+        if meta.is_cancelled() {
             drop(block);
             meta.release_slot();
             encoded_slots[idx] = Some(EncodedBatchJob {
                 meta,
-                encoded: None,
+                encoded: EncodedPayload::Cancelled,
+            });
+        } else if is_tracked && initial_tracked_failed {
+            drop(block);
+            meta.release_slot();
+            encoded_slots[idx] = Some(EncodedBatchJob {
+                meta,
+                encoded: EncodedPayload::SkippedTrackedFailed,
             });
         } else {
             to_encode.push((idx, meta, block));
@@ -7630,7 +7994,7 @@ fn persist_block_or_batch_windows(
         for (idx, meta, res) in pool.encode_all(to_encode) {
             encoded_slots[idx] = Some(EncodedBatchJob {
                 meta,
-                encoded: Some(res),
+                encoded: EncodedPayload::Ready(res),
             });
         }
     }
@@ -7649,6 +8013,9 @@ fn persist_block_or_batch_windows(
             meta: BatchJobMeta,
             poison_tracked: bool,
         },
+        Cancelled {
+            meta: BatchJobMeta,
+        },
     }
 
     while !encoded_jobs.is_empty() {
@@ -7666,7 +8033,23 @@ fn persist_block_or_batch_windows(
             encoded: pre_encoded,
         }) = encoded_jobs.pop_front()
         {
+            if matches!(pre_encoded, EncodedPayload::SkippedTrackedFailed) {
+                meta.signal_cancel();
+                meta.release_slot();
+                sub_batch.push(Phase1Item::Failed {
+                    meta,
+                    poison_tracked: false,
+                });
+                continue;
+            }
+            if matches!(pre_encoded, EncodedPayload::Cancelled) || meta.is_cancelled() {
+                drop(pre_encoded);
+                meta.release_slot();
+                sub_batch.push(Phase1Item::Cancelled { meta });
+                continue;
+            }
             if meta.is_tracked() && batch_tracked_failed {
+                meta.signal_cancel();
                 drop(pre_encoded);
                 meta.release_slot();
                 sub_batch.push(Phase1Item::Failed {
@@ -7675,15 +8058,14 @@ fn persist_block_or_batch_windows(
                 });
                 continue;
             }
-            let encoded = pre_encoded
-                .unwrap_or_else(|| Err("skipped tracked block after earlier failure".to_string()));
-            let bytes = match encoded {
-                Ok(bytes) => bytes,
-                Err(_) => {
+            let bytes = match pre_encoded {
+                EncodedPayload::Ready(Ok(bytes)) => bytes,
+                EncodedPayload::Ready(Err(_)) => {
                     let poison = meta.is_tracked();
                     if poison {
                         batch_tracked_failed = true;
                     }
+                    meta.signal_cancel();
                     meta.release_slot();
                     sub_batch.push(Phase1Item::Failed {
                         meta,
@@ -7691,7 +8073,14 @@ fn persist_block_or_batch_windows(
                     });
                     continue;
                 }
+                EncodedPayload::SkippedTrackedFailed | EncodedPayload::Cancelled => unreachable!(),
             };
+            if !meta.begin_admission() {
+                drop(bytes);
+                meta.release_slot();
+                sub_batch.push(Phase1Item::Cancelled { meta });
+                continue;
+            }
             let key = meta.key();
             let size = bytes.len() as u64;
             let mut ran_eviction = false;
@@ -7711,14 +8100,19 @@ fn persist_block_or_batch_windows(
                     {
                         Ok(())
                     } else if !batch_reserved.is_empty() {
+                        meta.release_admission();
                         encoded_jobs.push_front(EncodedBatchJob {
                             meta,
-                            encoded: Some(Ok(bytes)),
+                            encoded: EncodedPayload::Ready(Ok(bytes)),
                         });
                         break;
                     } else {
                         ran_eviction = true;
-                        evict_for_write_for(shared, Some(key), size).map_err(PersistError::space)
+                        evict_for_write_for_cancellable(shared, Some(key), size, meta.cancel_flag())
+                            .map_err(|err| match err {
+                                EvictError::Cancelled => PersistError::cancelled(),
+                                EvictError::Space(msg) => PersistError::space(msg),
+                            })
                     }
                 }
                 MakeRoom::Refuse => {
@@ -7726,26 +8120,47 @@ fn persist_block_or_batch_windows(
                         .map_err(PersistError::space)
                 }
             };
-            if room_res.is_err() {
-                if !batch_reserved.is_empty() {
-                    // Uncommitted earlier items in this sub-batch consumed
-                    // quota/reserve headroom; flush & commit them first, then
-                    // retry this job with zero batch overhead (reusing its
-                    // encoded buffer).
-                    encoded_jobs.push_front(EncodedBatchJob {
-                        meta,
-                        encoded: Some(Ok(bytes)),
-                    });
-                    break;
+            match room_res {
+                Err(error) if error.cancelled => {
+                    drop(bytes);
+                    meta.release_admission();
+                    meta.release_slot();
+                    sub_batch.push(Phase1Item::Cancelled { meta });
+                    continue;
                 }
-                // Genuine space/quota refusal on the first item (`space == true`,
-                // so never poisons `tracked_failed`).
+                Err(_) => {
+                    if !batch_reserved.is_empty() {
+                        // Uncommitted earlier items in this sub-batch consumed
+                        // quota/reserve headroom; flush & commit them first, then
+                        // retry this job with zero batch overhead (reusing its
+                        // encoded buffer).
+                        meta.release_admission();
+                        encoded_jobs.push_front(EncodedBatchJob {
+                            meta,
+                            encoded: EncodedPayload::Ready(Ok(bytes)),
+                        });
+                        break;
+                    }
+                    // Genuine space/quota refusal on the first item (`space == true`,
+                    // so never poisons `tracked_failed`). Immediately cancel any
+                    // remaining queued blocks in this chain before releasing `admission`.
+                    meta.signal_cancel();
+                    drop(bytes);
+                    meta.release_admission();
+                    meta.release_slot();
+                    sub_batch.push(Phase1Item::Failed {
+                        meta,
+                        poison_tracked: false,
+                    });
+                    continue;
+                }
+                Ok(()) => {}
+            }
+            if meta.is_cancelled() {
                 drop(bytes);
+                meta.release_admission();
                 meta.release_slot();
-                sub_batch.push(Phase1Item::Failed {
-                    meta,
-                    poison_tracked: false,
-                });
+                sub_batch.push(Phase1Item::Cancelled { meta });
                 continue;
             }
 
@@ -7763,7 +8178,9 @@ fn persist_block_or_batch_windows(
                 if poison {
                     batch_tracked_failed = true;
                 }
+                meta.signal_cancel();
                 drop(bytes);
+                meta.release_admission();
                 meta.release_slot();
                 sub_batch.push(Phase1Item::Failed {
                     meta,
@@ -7861,6 +8278,9 @@ fn persist_block_or_batch_windows(
         let mut any_tracked = false;
         for item in sub_batch {
             match item {
+                Phase1Item::Cancelled { meta } => {
+                    any_tracked |= meta.finish_tracked(shared, false);
+                }
                 Phase1Item::Failed {
                     meta,
                     poison_tracked,
@@ -7882,6 +8302,7 @@ fn persist_block_or_batch_windows(
                 } => match sync_result {
                     Err(error) => {
                         let _ = shared.root.unlink(&temp);
+                        meta.signal_cancel();
                         if meta.is_tracked() && !error.space {
                             shared.tracked_failed.store(true, Ordering::Release);
                         }
@@ -7889,10 +8310,15 @@ fn persist_block_or_batch_windows(
                         *failed = true;
                         any_tracked |= meta.finish_tracked(shared, false);
                     }
+                    Ok(()) if meta.is_cancelled() => {
+                        let _ = shared.root.unlink(&temp);
+                        any_tracked |= meta.finish_tracked(shared, false);
+                    }
                     Ok(())
                         if meta.is_tracked() && shared.tracked_failed.load(Ordering::Acquire) =>
                     {
                         let _ = shared.root.unlink(&temp);
+                        meta.signal_cancel();
                         shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
                         *failed = true;
                         any_tracked |= meta.finish_tracked(shared, false);
@@ -7906,12 +8332,18 @@ fn persist_block_or_batch_windows(
                             &temp,
                             &destination,
                             size,
+                            meta.cancel_flag(),
                         ) {
                             Ok(()) => {
                                 any_tracked |= meta.finish_tracked(shared, true);
                             }
+                            Err(error) if error.cancelled => {
+                                let _ = shared.root.unlink(&temp);
+                                any_tracked |= meta.finish_tracked(shared, false);
+                            }
                             Err(error) => {
                                 let _ = shared.root.unlink(&temp);
+                                meta.signal_cancel();
                                 if meta.is_tracked() && !error.space {
                                     shared.tracked_failed.store(true, Ordering::Release);
                                 }
@@ -7953,6 +8385,146 @@ fn wake_after_landing(shared: &Shared) {
     }
 }
 
+fn same_guard_group(
+    a: Option<&Arc<TrackedChainGuard>>,
+    b: Option<&Arc<TrackedChainGuard>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+/// Single-block tracked `PerObject` persistence shared by Unix and Windows
+/// single-item batches. Checks cancellation before encoding, via
+/// [`TrackedChainGuard::begin_admission`], inside `evict_for_write_for_cancellable`,
+/// and before temp create / commit rename; signals `guard.cancel()` immediately
+/// on failure before releasing the admission hold; and always drops
+/// [`AdmissionGuard`] outside every lock.
+fn persist_tracked_block_per_object(
+    shared: &Shared,
+    seq: u64,
+    job: TrackedBlock,
+    slot: QueuedSlotGuard,
+    failed: &mut bool,
+) {
+    let TrackedBlock {
+        block,
+        room,
+        done,
+        guard,
+    } = job;
+    let key = block.key;
+    let tag = guard.as_ref().map_or(0, |g| g.tag());
+    let finish_cancelled = |slot: QueuedSlotGuard, admission: Option<AdmissionGuard>| {
+        drop(admission);
+        shared.advance_block_writer_completed_seq(seq);
+        drop(slot);
+        let _ = done.send(Landed::Block {
+            key,
+            ok: false,
+            tag,
+        });
+        wake_after_landing(shared);
+    };
+    if guard.as_ref().is_some_and(|g| g.is_cancelled()) {
+        drop(block);
+        finish_cancelled(slot, None);
+        return;
+    }
+    if shared.tracked_failed.load(Ordering::Acquire) {
+        if let Some(g) = &guard {
+            g.cancel_queued_only();
+        }
+        drop(block);
+        shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
+        *failed = true;
+        shared.advance_block_writer_completed_seq(seq);
+        drop(slot);
+        let _ = done.send(Landed::Block {
+            key,
+            ok: false,
+            tag,
+        });
+        wake_after_landing(shared);
+        return;
+    }
+    let encoded = block.validate().and_then(|()| encode_block(&block));
+    drop(block);
+    let bytes = match encoded {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            if let Some(g) = &guard {
+                g.cancel_queued_only();
+            }
+            shared.tracked_failed.store(true, Ordering::Release);
+            shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
+            *failed = true;
+            shared.advance_block_writer_completed_seq(seq);
+            drop(slot);
+            let _ = done.send(Landed::Block {
+                key,
+                ok: false,
+                tag,
+            });
+            wake_after_landing(shared);
+            return;
+        }
+    };
+    let admission = if let Some(g) = &guard {
+        match g.begin_admission() {
+            Some(admission) => Some(admission),
+            None => {
+                drop(bytes);
+                finish_cancelled(slot, None);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let cancel_flag = guard.as_deref().map(TrackedChainGuard::cancel_flag);
+    drop(slot);
+    let res = if shared.tracked_failed.load(Ordering::Acquire) {
+        Err(PersistError::from(
+            "cold-cache tracked writes stopped after a failed write".to_string(),
+        ))
+    } else {
+        persist_encoded_cancellable(shared, key, ColdGroup::Kv, &bytes, room, cancel_flag)
+    };
+    drop(bytes);
+    let ok = match res {
+        Ok(()) => true,
+        Err(error) if error.cancelled => {
+            drop(admission);
+            shared.advance_block_writer_completed_seq(seq);
+            let _ = done.send(Landed::Block {
+                key,
+                ok: false,
+                tag,
+            });
+            wake_after_landing(shared);
+            return;
+        }
+        Err(error) => {
+            if !error.space {
+                shared.tracked_failed.store(true, Ordering::Release);
+            }
+            if let Some(g) = &guard {
+                g.cancel_queued_only();
+            }
+            shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
+            *failed = true;
+            false
+        }
+    };
+    drop(admission);
+    shared.advance_block_writer_completed_seq(seq);
+    let _ = done.send(Landed::Block { key, ok, tag });
+    wake_after_landing(shared);
+}
+
 enum SegmentBatchJob {
     Untracked {
         seq: u64,
@@ -7987,6 +8559,13 @@ impl SegmentBatchJob {
         }
     }
 
+    fn guard(&self) -> Option<&Arc<TrackedChainGuard>> {
+        match self {
+            Self::Untracked { .. } => None,
+            Self::Tracked { job, .. } => job.guard.as_ref(),
+        }
+    }
+
     fn est_slot_bytes(&self) -> u64 {
         let enc = match self {
             Self::Untracked { block, .. } => block.encoded_len(),
@@ -8006,7 +8585,35 @@ struct PreparedSegmentRecord {
     last_access: u128,
     buf: aligned_io::AlignedIoBuf,
     tracked_done: Option<Sender<Landed>>,
+    tracked_tag: u64,
     slot: QueuedSlotGuard,
+}
+
+/// Retires cancelled prepared segment records outside all mutexes (no
+/// `write_errors`, no `*failed`, no `tracked_failed`, zero evictions, zero
+/// disk writes).
+fn retire_cancelled_prepared(shared: &Shared, cancelled: Vec<PreparedSegmentRecord>) {
+    let mut notifications = Vec::with_capacity(cancelled.len());
+    let mut slots = Vec::with_capacity(cancelled.len());
+    for rec in cancelled {
+        drop(rec.buf);
+        if let Some(done) = rec.tracked_done {
+            notifications.push((rec.key, done, rec.tracked_tag));
+        }
+        slots.push(rec.slot);
+    }
+    drop(slots);
+    let any_notified = !notifications.is_empty();
+    for (key, done, tag) in notifications {
+        let _ = done.send(Landed::Block {
+            key,
+            ok: false,
+            tag,
+        });
+    }
+    if any_notified {
+        wake_after_landing(shared);
+    }
 }
 
 /// RAII guard keeping `index.segments.active_seg_busy = true` across
@@ -8183,6 +8790,7 @@ fn abandon_unlinked_active_segment(index: &mut CacheIndex, seg_id: u64) {
 /// `prealloc_bytes` MUST be bounded to the already-admitted extent (`header +
 /// payload_slot_bytes`) so preallocation can never breach `quota_bytes` or
 /// `reserve_bytes`.
+#[allow(clippy::too_many_arguments)]
 fn stage_and_publish_segment_inner(
     shared_opt: Option<&Shared>,
     root: &RootDir,
@@ -8191,6 +8799,7 @@ fn stage_and_publish_segment_inner(
     record_slices: &[&[u8]],
     payload_slot_bytes: u64,
     #[allow(unused_variables)] fire_sync_hook: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(u64, String, File, u128, bool), PersistError> {
     let created_ns = now_tick();
     let (mut seg_id, nonce) = alloc_id_nonce(created_ns)?;
@@ -8230,6 +8839,9 @@ fn stage_and_publish_segment_inner(
 
         let mut published_name = None;
         for _ in 0..8 {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(PersistError::cancelled());
+            }
             let final_name = segment::segment_file_name(seg_id);
             match root.link_noclobber(&temp_name, &final_name) {
                 Ok(()) => {
@@ -8308,6 +8920,7 @@ fn stage_and_publish_segment(
     record_slices: &[&[u8]],
     payload_slot_bytes: u64,
     fire_sync_hook: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(u64, String, File, u128, bool), PersistError> {
     stage_and_publish_segment_inner(
         Some(shared),
@@ -8325,6 +8938,7 @@ fn stage_and_publish_segment(
         record_slices,
         payload_slot_bytes,
         fire_sync_hook,
+        cancel,
     )
 }
 
@@ -8348,6 +8962,7 @@ fn stage_and_publish_segment_locked(
         record_slices,
         payload_slot_bytes,
         false,
+        None,
     )
 }
 
@@ -8377,9 +8992,10 @@ fn reclaim_segment_cycle(
     cycle_ids: &[u64],
     update_total_bytes: bool,
     reserve_headroom: Option<u64>,
-) -> bool {
+    cancel: Option<&AtomicBool>,
+) -> ClearOutcome {
     if cycle_ids.len() < 2 {
-        return false;
+        return ClearOutcome::Skipped;
     }
 
     // Step 1: Lock and verify every segment in the cycle upfront.
@@ -8401,20 +9017,24 @@ fn reclaim_segment_cycle(
     };
 
     for &id in cycle_ids {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            release_new_locks(index, &verified);
+            return ClearOutcome::Cancelled;
+        }
         if index.segments.is_busy_active(id) || unclearable_segs.contains(&id) {
             release_new_locks(index, &verified);
             unclearable_segs.insert(id);
-            return false;
+            return ClearOutcome::Skipped;
         }
         let Some(seg) = index.segments.segments.get_mut(&id) else {
             release_new_locks(index, &verified);
-            return false;
+            return ClearOutcome::Skipped;
         };
         let had_lock = seg.holds_lock;
         if !seg.try_acquire_exclusive_lock() {
             release_new_locks(index, &verified);
             unclearable_segs.insert(id);
-            return false;
+            return ClearOutcome::Skipped;
         }
         let kind = match root.stat_identity_result(&seg.file_name) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
@@ -8424,7 +9044,7 @@ fn reclaim_segment_cycle(
                 }
                 release_new_locks(index, &verified);
                 unclearable_segs.insert(id);
-                return false;
+                return ClearOutcome::Skipped;
             }
             Ok((path_id, EntryKind::Regular)) => {
                 let intact = aligned_io::file_is_still_linked(&seg.file)
@@ -8443,7 +9063,7 @@ fn reclaim_segment_cycle(
                     }
                     release_new_locks(index, &verified);
                     unclearable_segs.insert(id);
-                    return false;
+                    return ClearOutcome::Skipped;
                 }
                 Some(EntryKind::Regular)
             }
@@ -8453,7 +9073,7 @@ fn reclaim_segment_cycle(
                 }
                 release_new_locks(index, &verified);
                 unclearable_segs.insert(id);
-                return false;
+                return ClearOutcome::Skipped;
             }
         };
         let file_name = seg.file_name.clone();
@@ -8463,6 +9083,11 @@ fn reclaim_segment_cycle(
             kind,
             had_lock,
         });
+    }
+
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        release_new_locks(index, &verified);
+        return ClearOutcome::Cancelled;
     }
 
     // Step 2: Early hold check before doing any covering-segment I/O.
@@ -8488,7 +9113,7 @@ fn reclaim_segment_cycle(
         drop(held);
         if any_held {
             release_new_locks(index, &verified);
-            return false;
+            return ClearOutcome::Skipped;
         }
     }
 
@@ -8554,7 +9179,7 @@ fn reclaim_segment_cycle(
             for &id in cycle_ids {
                 unclearable_segs.insert(id);
             }
-            return false;
+            return ClearOutcome::Skipped;
         }
         let mut tomb_bufs = Vec::with_capacity(cover_tombstones.len());
         for &(key, tomb_ts) in &cover_tombstones {
@@ -8563,7 +9188,7 @@ fn reclaim_segment_cycle(
                 for &id in cycle_ids {
                     unclearable_segs.insert(id);
                 }
-                return false;
+                return ClearOutcome::Skipped;
             };
             tomb_bufs.push(buf);
         }
@@ -8580,7 +9205,7 @@ fn reclaim_segment_cycle(
             for &id in cycle_ids {
                 unclearable_segs.insert(id);
             }
-            return false;
+            return ClearOutcome::Skipped;
         };
         Some(PublishedCover {
             id,
@@ -8638,6 +9263,27 @@ fn reclaim_segment_cycle(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     });
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        drop(held_guard);
+        release_new_locks(index, &verified);
+        if let Some(cover) = published_cover {
+            if clear_entry(root, &cover.file_name, EntryKind::Regular) {
+                if cover.holds_lock {
+                    aligned_io::unlock_segment(&cover.file);
+                }
+                drop(cover.file);
+            } else {
+                register_cover(
+                    index,
+                    cover,
+                    &cover_tombstones,
+                    max_cover_ts,
+                    update_total_bytes,
+                );
+            }
+        }
+        return ClearOutcome::Cancelled;
+    }
     if let Some(held) = held_guard.as_ref() {
         let mut any_held = false;
         for &id in cycle_ids {
@@ -8672,7 +9318,7 @@ fn reclaim_segment_cycle(
                     );
                 }
             }
-            return false;
+            return ClearOutcome::Skipped;
         }
     }
 
@@ -8769,7 +9415,11 @@ fn reclaim_segment_cycle(
         }
     }
 
-    unlinked_count > 0
+    if unlinked_count > 0 {
+        ClearOutcome::Cleared
+    } else {
+        ClearOutcome::Skipped
+    }
 }
 
 /// Reap all dead (0-live-key) segments including closed mutual tombstone cycles
@@ -8810,7 +9460,7 @@ fn reap_dead_tombstone_cycles(
         let Some(cycle_ids) = dead_cycle else {
             break;
         };
-        if !reclaim_segment_cycle(
+        if reclaim_segment_cycle(
             shared_opt,
             root,
             index,
@@ -8819,7 +9469,9 @@ fn reap_dead_tombstone_cycles(
             &cycle_ids,
             update_total_bytes,
             None,
-        ) {
+            None,
+        ) != ClearOutcome::Cleared
+        {
             for id in cycle_ids {
                 unclearable_segs.insert(id);
             }
@@ -8875,6 +9527,7 @@ fn persist_segment_batch(
     failed: &mut bool,
 ) {
     let batch_room = first.room();
+    let batch_guard = first.guard().cloned();
     let max_batch_bytes = segment::MAX_SEGMENT_BATCH_BYTES
         .min(
             segment_bytes
@@ -8894,8 +9547,10 @@ fn persist_segment_batch(
     let mut jobs = Vec::with_capacity(segment::MAX_SEGMENT_WRITE_BATCH);
     jobs.push(first);
 
-    // Only coalesce `MakeRoom::Evict` jobs together so `MakeRoom::Refuse`
-    // tracked writes retain exact per-write admission/refusal semantics.
+    // Only coalesce `MakeRoom::Evict` jobs in the same guard group so
+    // `MakeRoom::Refuse` writes keep exact per-write admission semantics and
+    // guarded tracked chains never share a failure domain with unrelated
+    // chains or untracked writes.
     if batch_room == MakeRoom::Evict {
         while jobs.len() < segment::MAX_SEGMENT_WRITE_BATCH && est_bytes < max_batch_bytes {
             if shared.stopped.load(Ordering::Acquire) {
@@ -8914,7 +9569,7 @@ fn persist_segment_batch(
                 break;
             };
             match job {
-                WriteJob::Block(block) => {
+                WriteJob::Block(block) if batch_guard.is_none() => {
                     let item = SegmentBatchJob::Untracked { seq, block, slot };
                     let item_est = item.est_slot_bytes();
                     if !seen_keys.contains(&item.key())
@@ -8934,7 +9589,10 @@ fn persist_segment_batch(
                         break;
                     }
                 }
-                WriteJob::Tracked(tjob) if tjob.room == MakeRoom::Evict => {
+                WriteJob::Tracked(tjob)
+                    if tjob.room == MakeRoom::Evict
+                        && same_guard_group(batch_guard.as_ref(), tjob.guard.as_ref()) =>
+                {
                     let item = SegmentBatchJob::Tracked {
                         seq,
                         job: tjob,
@@ -8977,23 +9635,38 @@ fn persist_segment_batch(
     // Phase 1: validate and encode into 16 KiB-aligned buffers; drop raw
     // `ColdCacheBlock`s right away while keeping each `QueuedSlotGuard` alive.
     let mut prepared = Vec::with_capacity(jobs.len());
+    let mut early_cancelled: Vec<(ColdCacheKey, Sender<Landed>, u64, QueuedSlotGuard)> = Vec::new();
     let mut any_early_tracked_fail = false;
     for item in jobs {
-        let (block, tracked_done, slot) = match item {
-            SegmentBatchJob::Untracked { block, slot, .. } => (block, None, slot),
+        let (block, tracked_done, tracked_tag, slot) = match item {
+            SegmentBatchJob::Untracked { block, slot, .. } => (block, None, 0, slot),
             SegmentBatchJob::Tracked { job, slot, .. } => {
+                let tag = job.tag();
+                if job.is_cancelled() {
+                    let key = job.block.key;
+                    let done = job.done;
+                    drop(job.block);
+                    early_cancelled.push((key, done, tag, slot));
+                    continue;
+                }
                 if shared.tracked_failed.load(Ordering::Acquire) {
+                    job.signal_cancel();
                     shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
                     *failed = true;
+                    let key = job.block.key;
+                    let done = job.done;
+                    drop(job.block);
                     drop(slot);
-                    let _ = job.done.send(Landed::Block {
-                        key: job.block.key,
+                    let _ = done.send(Landed::Block {
+                        key,
                         ok: false,
+                        tag,
                     });
                     any_early_tracked_fail = true;
                     continue;
                 }
-                (job.block, Some(job.done), slot)
+                let TrackedBlock { block, done, .. } = *job;
+                (block, Some(done), tag, slot)
             }
         };
         let key = block.key;
@@ -9011,16 +9684,24 @@ fn persist_segment_batch(
                     last_access,
                     buf,
                     tracked_done,
+                    tracked_tag,
                     slot,
                 });
             }
             Err(_) => {
                 shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
                 *failed = true;
+                if let Some(guard) = &batch_guard {
+                    guard.cancel_queued_only();
+                }
                 if let Some(done) = tracked_done {
                     shared.tracked_failed.store(true, Ordering::Release);
                     drop(slot);
-                    let _ = done.send(Landed::Block { key, ok: false });
+                    let _ = done.send(Landed::Block {
+                        key,
+                        ok: false,
+                        tag: tracked_tag,
+                    });
                     any_early_tracked_fail = true;
                 } else {
                     drop(slot);
@@ -9030,19 +9711,74 @@ fn persist_segment_batch(
     }
     if prepared.is_empty() {
         complete_batch.finish();
-        if any_early_tracked_fail {
+        let any_cancelled = !early_cancelled.is_empty();
+        for (key, done, tag, slot) in early_cancelled {
+            drop(slot);
+            let _ = done.send(Landed::Block {
+                key,
+                ok: false,
+                tag,
+            });
+        }
+        if any_early_tracked_fail || any_cancelled {
             wake_after_landing(shared);
         }
         return;
     }
-    if any_early_tracked_fail {
+    if !early_cancelled.is_empty() {
+        for (key, done, tag, slot) in early_cancelled {
+            drop(slot);
+            let _ = done.send(Landed::Block {
+                key,
+                ok: false,
+                tag,
+            });
+        }
+        wake_after_landing(shared);
+    } else if any_early_tracked_fail {
         wake_after_landing(shared);
     }
 
-    let fail_prepared = |prepared: Vec<PreparedSegmentRecord>,
+    // Begin active admission BEFORE locking `seg_append_mu`: if already
+    // cancelled, retire immediately with zero locks/evictions/writes; otherwise
+    // pin the chain's `ColdKeyHold` for the duration of eviction + commit.
+    let admission_guard = if let Some(guard) = &batch_guard {
+        match guard.begin_admission() {
+            Some(admission) => Some(admission),
+            None => {
+                complete_batch.finish();
+                retire_cancelled_prepared(shared, prepared);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let is_batch_cancelled = || batch_guard.as_ref().is_some_and(|g| g.is_cancelled());
+    let cancel_flag = batch_guard.as_deref().map(TrackedChainGuard::cancel_flag);
+
+    let cancel_prepared = |append_guard: Option<std::sync::MutexGuard<'_, ()>>,
+                           admission: Option<AdmissionGuard>,
+                           prepared: Vec<PreparedSegmentRecord>,
+                           complete_batch: &mut CompleteBatchOnExit<'_>| {
+        drop(append_guard);
+        drop(admission);
+        complete_batch.finish();
+        retire_cancelled_prepared(shared, prepared);
+    };
+
+    let fail_prepared = |append_guard: Option<std::sync::MutexGuard<'_, ()>>,
+                         admission: Option<AdmissionGuard>,
+                         prepared: Vec<PreparedSegmentRecord>,
                          is_space_err: bool,
                          failed: &mut bool,
                          complete_batch: &mut CompleteBatchOnExit<'_>| {
+        drop(append_guard);
+        if let Some(guard) = &batch_guard {
+            guard.cancel_queued_only();
+        }
+        drop(admission);
         let mut tracked_notified = false;
         let mut notifications = Vec::new();
         let mut slots = Vec::with_capacity(prepared.len());
@@ -9053,15 +9789,19 @@ fn persist_segment_batch(
                 if !is_space_err {
                     shared.tracked_failed.store(true, Ordering::Release);
                 }
-                notifications.push((rec.key, done));
+                notifications.push((rec.key, done, rec.tracked_tag));
             }
             drop(rec.buf);
             slots.push(rec.slot);
         }
         complete_batch.finish();
         drop(slots);
-        for (key, done) in notifications {
-            let _ = done.send(Landed::Block { key, ok: false });
+        for (key, done, tag) in notifications {
+            let _ = done.send(Landed::Block {
+                key,
+                ok: false,
+                tag,
+            });
             tracked_notified = true;
         }
         if tracked_notified {
@@ -9069,28 +9809,48 @@ fn persist_segment_batch(
         }
     };
 
+    if prepared
+        .iter()
+        .any(|r| usize::try_from(r.slot_bytes).is_err())
+    {
+        fail_prepared(
+            None,
+            admission_guard,
+            prepared,
+            false,
+            failed,
+            &mut complete_batch,
+        );
+        return;
+    }
+
     let batch_bytes: u64 = prepared
         .iter()
         .fold(0u64, |acc, r| acc.saturating_add(r.slot_bytes));
 
-    let slices: Vec<&[u8]> = prepared
-        .iter()
-        .filter_map(|r| {
-            let len = usize::try_from(r.slot_bytes).ok()?;
-            Some(&r.buf.as_slice()[..len])
-        })
-        .collect();
-    if slices.len() != prepared.len() {
-        fail_prepared(prepared, false, failed, &mut complete_batch);
-        return;
-    }
-
     // Serialize active-segment appends/rotations against caller-thread
     // tombstone writes (`remove`). Canonical lock order: `seg_append_mu -> index -> held`.
-    let Ok(_append_guard) = shared.seg_append_mu.lock() else {
-        fail_prepared(prepared, false, failed, &mut complete_batch);
+    let Ok(append_guard) = shared.seg_append_mu.lock() else {
+        fail_prepared(
+            None,
+            admission_guard,
+            prepared,
+            false,
+            failed,
+            &mut complete_batch,
+        );
         return;
     };
+
+    if is_batch_cancelled() {
+        cancel_prepared(
+            Some(append_guard),
+            admission_guard,
+            prepared,
+            &mut complete_batch,
+        );
+        return;
+    }
 
     // Phase 2: decide whether to append to the active segment or stage+publish
     // a brand-new segment containing Page 0 + this entire batch atomically.
@@ -9108,11 +9868,47 @@ fn persist_segment_batch(
     let mut use_existing_active = false;
     if active_fits {
         let room_res = match batch_room {
-            MakeRoom::Evict => evict_for_write_for(shared, None, batch_bytes),
-            MakeRoom::Refuse => refuse_unless_room_for(shared, None, batch_bytes),
+            MakeRoom::Evict => {
+                evict_for_write_for_cancellable(shared, None, batch_bytes, cancel_flag)
+            }
+            MakeRoom::Refuse => {
+                if is_batch_cancelled() {
+                    Err(EvictError::Cancelled)
+                } else {
+                    refuse_unless_room_for(shared, None, batch_bytes).map_err(EvictError::Space)
+                }
+            }
         };
-        if room_res.is_err() {
-            fail_prepared(prepared, true, failed, &mut complete_batch);
+        match room_res {
+            Err(EvictError::Cancelled) => {
+                cancel_prepared(
+                    Some(append_guard),
+                    admission_guard,
+                    prepared,
+                    &mut complete_batch,
+                );
+                return;
+            }
+            Err(EvictError::Space(_)) => {
+                fail_prepared(
+                    Some(append_guard),
+                    admission_guard,
+                    prepared,
+                    true,
+                    failed,
+                    &mut complete_batch,
+                );
+                return;
+            }
+            Ok(()) => {}
+        }
+        if is_batch_cancelled() {
+            cancel_prepared(
+                Some(append_guard),
+                admission_guard,
+                prepared,
+                &mut complete_batch,
+            );
             return;
         }
         // Tight-quota Pass 3 eviction may have reclaimed the active segment, or
@@ -9136,6 +9932,15 @@ fn persist_segment_batch(
 
     let (seg_id, seg_file_name, start_cursor, newly_created, active_busy_guard) =
         if use_existing_active {
+            if is_batch_cancelled() {
+                cancel_prepared(
+                    Some(append_guard),
+                    admission_guard,
+                    prepared,
+                    &mut complete_batch,
+                );
+                return;
+            }
             let target = shared.index.lock().ok().and_then(|mut index| {
                 let seg_id = index.segments.active_seg_id?;
                 let (file_name, file, cursor) = {
@@ -9150,10 +9955,21 @@ fn persist_segment_batch(
                 Some((seg_id, file_name, file, cursor, busy_guard))
             });
             let Some((seg_id, seg_file_name, seg_file, start_cursor, busy_guard)) = target else {
-                fail_prepared(prepared, false, failed, &mut complete_batch);
+                fail_prepared(
+                    Some(append_guard),
+                    admission_guard,
+                    prepared,
+                    false,
+                    failed,
+                    &mut complete_batch,
+                );
                 return;
             };
 
+            let slices: Vec<&[u8]> = prepared
+                .iter()
+                .map(|r| &r.buf.as_slice()[..r.slot_bytes as usize])
+                .collect();
             let io_res: std::io::Result<()> = (|| {
                 // Preallocate ONLY the admitted `batch_bytes` extent right before writing.
                 aligned_io::preallocate_segment_range(&seg_file, start_cursor, batch_bytes);
@@ -9184,6 +10000,8 @@ fn persist_segment_batch(
                     index.total_bytes = index.total_bytes.saturating_sub(reclaimed);
                 }
                 fail_prepared(
+                    Some(append_guard),
+                    admission_guard,
                     prepared,
                     is_space_io_error(&err),
                     failed,
@@ -9193,6 +10011,15 @@ fn persist_segment_batch(
             }
             (seg_id, seg_file_name, start_cursor, None, Some(busy_guard))
         } else {
+            if is_batch_cancelled() {
+                cancel_prepared(
+                    Some(append_guard),
+                    admission_guard,
+                    prepared,
+                    &mut complete_batch,
+                );
+                return;
+            }
             if let Ok(mut index) = shared.index.lock()
                 && let Some(old_id) = index.segments.active_seg_id.take()
                 && let Some(old_seg) = index.segments.segments.get_mut(&old_id)
@@ -9201,16 +10028,57 @@ fn persist_segment_batch(
             }
             let needed = segment::SEGMENT_HEADER_BYTES.saturating_add(batch_bytes);
             let room_res = match batch_room {
-                MakeRoom::Evict => evict_for_write_for(shared, None, needed),
-                MakeRoom::Refuse => refuse_unless_room_for(shared, None, needed),
+                MakeRoom::Evict => {
+                    evict_for_write_for_cancellable(shared, None, needed, cancel_flag)
+                }
+                MakeRoom::Refuse => {
+                    if is_batch_cancelled() {
+                        Err(EvictError::Cancelled)
+                    } else {
+                        refuse_unless_room_for(shared, None, needed).map_err(EvictError::Space)
+                    }
+                }
             };
-            if room_res.is_err() {
-                fail_prepared(prepared, true, failed, &mut complete_batch);
+            match room_res {
+                Err(EvictError::Cancelled) => {
+                    cancel_prepared(
+                        Some(append_guard),
+                        admission_guard,
+                        prepared,
+                        &mut complete_batch,
+                    );
+                    return;
+                }
+                Err(EvictError::Space(_)) => {
+                    fail_prepared(
+                        Some(append_guard),
+                        admission_guard,
+                        prepared,
+                        true,
+                        failed,
+                        &mut complete_batch,
+                    );
+                    return;
+                }
+                Ok(()) => {}
+            }
+            if is_batch_cancelled() {
+                cancel_prepared(
+                    Some(append_guard),
+                    admission_guard,
+                    prepared,
+                    &mut complete_batch,
+                );
                 return;
             }
+            let slices: Vec<&[u8]> = prepared
+                .iter()
+                .map(|r| &r.buf.as_slice()[..r.slot_bytes as usize])
+                .collect();
             // Preallocate ONLY `needed` (the exact bytes admitted above quota & reserve),
             // never an uncharged full `segment_bytes` (e.g. 256 MiB) extent!
-            match stage_and_publish_segment(shared, needed, &slices, batch_bytes, true) {
+            match stage_and_publish_segment(shared, needed, &slices, batch_bytes, true, cancel_flag)
+            {
                 Ok((seg_id, file_name, file, created_ns, holds_lock)) => (
                     seg_id,
                     file_name,
@@ -9218,15 +10086,31 @@ fn persist_segment_batch(
                     Some((file, created_ns, holds_lock)),
                     None,
                 ),
+                Err(err) if err.cancelled => {
+                    cancel_prepared(
+                        Some(append_guard),
+                        admission_guard,
+                        prepared,
+                        &mut complete_batch,
+                    );
+                    return;
+                }
                 Err(err) => {
-                    fail_prepared(prepared, err.space, failed, &mut complete_batch);
+                    fail_prepared(
+                        Some(append_guard),
+                        admission_guard,
+                        prepared,
+                        err.space,
+                        failed,
+                        &mut complete_batch,
+                    );
                     return;
                 }
             }
         };
 
     let mut files_to_unlink: Vec<String> = Vec::new();
-    let mut tracked_acks: Vec<(ColdCacheKey, Sender<Landed>)> = Vec::new();
+    let mut tracked_acks: Vec<(ColdCacheKey, Sender<Landed>, u64)> = Vec::new();
     let mut total_payload_written = 0u64;
     let mut committed = false;
 
@@ -9337,9 +10221,17 @@ fn persist_segment_batch(
             committed = true;
         }
     }
+    drop(append_guard);
 
     if !committed {
-        fail_prepared(prepared, false, failed, &mut complete_batch);
+        fail_prepared(
+            None,
+            admission_guard,
+            prepared,
+            false,
+            failed,
+            &mut complete_batch,
+        );
         return;
     }
 
@@ -9352,23 +10244,25 @@ fn persist_segment_batch(
         let _ = shared.root.unlink(&name);
     }
 
+    drop(admission_guard);
+
     // Publish completion watermark BEFORE dropping `QueuedSlotGuard`s and
     // sending tracked acks so producers immediately observe retired entries as
     // soon as queue slots free up.
     complete_batch.finish();
 
-    // Drop aligned buffers + `QueuedSlotGuard`s BEFORE sending tracked acks so
-    // callers immediately observe freed queue slots.
+    // Drop aligned buffers and `QueuedSlotGuard`s BEFORE sending tracked acks
+    // so callers immediately observe freed queue slots.
     for rec in prepared {
         if let Some(done) = rec.tracked_done {
-            tracked_acks.push((rec.key, done));
+            tracked_acks.push((rec.key, done, rec.tracked_tag));
         }
         drop(rec.buf);
         drop(rec.slot);
     }
     let any_tracked = !tracked_acks.is_empty();
-    for (key, done) in tracked_acks {
-        let _ = done.send(Landed::Block { key, ok: true });
+    for (key, done, tag) in tracked_acks {
+        let _ = done.send(Landed::Block { key, ok: true, tag });
     }
     if any_tracked {
         wake_after_landing(shared);
@@ -9530,47 +10424,60 @@ fn writer_loop(
                         }
                     }
                 },
-                WriteJob::Tracked(job) => match shared.storage_mode {
-                    ColdStorageMode::Segmented { segment_bytes } => {
-                        persist_segment_batch(
-                            shared,
-                            blocks,
-                            states,
-                            &mut pending,
-                            segment_bytes,
-                            SegmentBatchJob::Tracked { seq, job, slot },
-                            &mut failed,
-                        );
+                WriteJob::Tracked(job) => {
+                    if job.is_cancelled() {
+                        let key = job.block.key;
+                        let tag = job.tag();
+                        let done = job.done;
+                        drop(job.block);
+                        shared.advance_block_writer_completed_seq(seq);
+                        drop(slot);
+                        let _ = done.send(Landed::Block {
+                            key,
+                            ok: false,
+                            tag,
+                        });
+                        wake_after_landing(shared);
+                        continue;
                     }
-                    ColdStorageMode::PerObject => {
-                        #[cfg(windows)]
-                        {
-                            persist_block_or_batch_windows(
+                    match shared.storage_mode {
+                        ColdStorageMode::Segmented { segment_bytes } => {
+                            persist_segment_batch(
                                 shared,
                                 blocks,
                                 states,
                                 &mut pending,
-                                &mut flush_pool,
-                                BatchBlockJob::Tracked { seq, job, slot },
+                                segment_bytes,
+                                SegmentBatchJob::Tracked { seq, job, slot },
                                 &mut failed,
                             );
                         }
-                        #[cfg(not(windows))]
-                        {
-                            drop(slot);
-                            let ok = persist_tracked(shared, || {
-                                persist_block_in(shared, &job.block, job.room)
-                            });
-                            record(ok, &mut failed);
-                            shared.advance_block_writer_completed_seq(seq);
-                            let _ = job.done.send(Landed::Block {
-                                key: job.block.key,
-                                ok,
-                            });
-                            wake_after_landing(shared);
+                        ColdStorageMode::PerObject => {
+                            #[cfg(windows)]
+                            {
+                                persist_block_or_batch_windows(
+                                    shared,
+                                    blocks,
+                                    states,
+                                    &mut pending,
+                                    &mut flush_pool,
+                                    BatchBlockJob::Tracked { seq, job, slot },
+                                    &mut failed,
+                                );
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                persist_tracked_block_per_object(
+                                    shared,
+                                    seq,
+                                    *job,
+                                    slot,
+                                    &mut failed,
+                                );
+                            }
                         }
                     }
-                },
+                }
                 WriteJob::Sidecar(sidecar) => {
                     record(persist_sidecar(shared, &sidecar).is_ok(), &mut failed);
                     shared.advance_block_writer_completed_seq(seq);
@@ -9662,9 +10569,14 @@ fn refuse_queued(
                 shared.advance_block_writer_completed_seq(seq);
                 match lane_job {
                     WriteJob::Tracked(job) => {
-                        let _ = job.done.send(Landed::Block {
-                            key: job.block.key,
+                        let key = job.block.key;
+                        let tag = job.tag();
+                        let done = job.done;
+                        drop(job.block);
+                        let _ = done.send(Landed::Block {
+                            key,
                             ok: false,
+                            tag,
                         });
                         landed = true;
                     }
@@ -10180,16 +11092,48 @@ fn evict_for_write(shared: &Shared, incoming: u64) -> Result<(), String> {
     evict_for_write_for(shared, None, incoming)
 }
 
+#[derive(Debug)]
+enum EvictError {
+    /// Owning tracked chain was cancelled before selecting/unlinking the next
+    /// victim. Must not bump `write_errors`, set `*failed`, or trip
+    /// `tracked_failed`.
+    Cancelled,
+    /// Quota, reserve floor, or space-probe failure.
+    Space(String),
+}
+
 fn evict_for_write_for(
     shared: &Shared,
     replace_key: Option<ColdCacheKey>,
     incoming: u64,
 ) -> Result<(), String> {
-    let (_, mut available) = shared.space()?;
+    evict_for_write_for_cancellable(shared, replace_key, incoming, None).map_err(|err| match err {
+        EvictError::Space(msg) => msg,
+        EvictError::Cancelled => unreachable!("uncancellable eviction cannot be cancelled"),
+    })
+}
+
+fn evict_for_write_for_cancellable(
+    shared: &Shared,
+    replace_key: Option<ColdCacheKey>,
+    incoming: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), EvictError> {
+    let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if is_cancelled() {
+        return Err(EvictError::Cancelled);
+    }
+    let (_, mut available) = shared.space().map_err(EvictError::Space)?;
+    if is_cancelled() {
+        return Err(EvictError::Cancelled);
+    }
     let mut index = shared
         .index
         .lock()
-        .map_err(|_| "cold-cache index mutex poisoned".to_string())?;
+        .map_err(|_| EvictError::Space("cold-cache index mutex poisoned".to_string()))?;
+    if is_cancelled() {
+        return Err(EvictError::Cancelled);
+    }
     // Refuse an impossible write BEFORE evicting anything. Both loop
     // conditions below are insensitive to how much has already been reclaimed
     // once `incoming` alone cannot fit: `total_bytes + incoming > quota` stays
@@ -10200,10 +11144,10 @@ fn evict_for_write_for(
     // against a small quota — or any write on a nearly-full disk — silently
     // wipes a cache it was never able to join.
     if incoming > shared.quota_bytes {
-        return Err(format!(
+        return Err(EvictError::Space(format!(
             "cold-cache write of {incoming} bytes exceeds the {} byte quota",
             shared.quota_bytes
-        ));
+        )));
     }
     // When overwriting an existing per-object key, charge only the net delta
     // against the logical quota and never evict `replace_key` itself: its old
@@ -10286,6 +11230,9 @@ fn evict_for_write_for(
         > shared.quota_bytes
         || available < shared.reserve_bytes.saturating_add(incoming)
     {
+        if is_cancelled() {
+            return Err(EvictError::Cancelled);
+        }
         // Re-sync any keys newly pinned via `hold_keys` since the initial
         // snapshot or previous iteration (`index` -> `held` lock order) before
         // checking quota/free-space feasibility or picking the next victim.
@@ -10314,10 +11261,17 @@ fn evict_for_write_for(
             .saturating_add(incoming)
             > shared.quota_bytes
         {
-            return Err("insufficient cold-cache quota for write".to_string());
+            return Err(EvictError::Space(
+                "insufficient cold-cache quota for write".to_string(),
+            ));
         }
         if available.saturating_add(reclaimable) < shared.reserve_bytes.saturating_add(incoming) {
-            return Err("insufficient disk space for cold-cache write".to_string());
+            return Err(EvictError::Space(
+                "insufficient disk space for cold-cache write".to_string(),
+            ));
+        }
+        if is_cancelled() {
+            return Err(EvictError::Cancelled);
         }
         match clear_oldest_victim(
             shared,
@@ -10325,29 +11279,49 @@ fn evict_for_write_for(
             &mut unclearable,
             &mut unclearable_segs,
             Some(available.saturating_sub(shared.reserve_bytes)),
+            cancel,
         ) {
-            None => return Err("insufficient disk space for cold-cache write".to_string()),
-            Some(false) => {
+            None => {
+                return Err(EvictError::Space(
+                    "insufficient disk space for cold-cache write".to_string(),
+                ));
+            }
+            Some(ClearOutcome::Cancelled) => {
+                return Err(EvictError::Cancelled);
+            }
+            Some(ClearOutcome::Skipped) => {
                 reclaimable = compute_reclaimable(&index, &unclearable, &unclearable_segs);
                 continue;
             }
-            Some(true) => {}
+            Some(ClearOutcome::Cleared) => {}
         }
         // Release `shared.index` across `shared.space()` so concurrent index
         // readers (e.g. `contains_in`) never block behind `statvfs` and test
         // space hooks cannot invert lock order with `shared.index`.
         drop(index);
-        let (_, resampled) = shared.space()?;
+        if is_cancelled() {
+            return Err(EvictError::Cancelled);
+        }
+        let (_, resampled) = shared.space().map_err(EvictError::Space)?;
+        if is_cancelled() {
+            return Err(EvictError::Cancelled);
+        }
         available = resampled;
         index = shared
             .index
             .lock()
-            .map_err(|_| "cold-cache index mutex poisoned".to_string())?;
+            .map_err(|_| EvictError::Space("cold-cache index mutex poisoned".to_string()))?;
+        if is_cancelled() {
+            return Err(EvictError::Cancelled);
+        }
         existing_size = replace_key
             .and_then(|key| index.entries.get(&key))
             .filter(|entry| entry.segment.is_none())
             .map_or(0, |entry| entry.size);
         reclaimable = compute_reclaimable(&index, &unclearable, &unclearable_segs);
+    }
+    if is_cancelled() {
+        return Err(EvictError::Cancelled);
     }
     Ok(())
 }
@@ -10363,17 +11337,27 @@ fn held_keys(shared: &Shared) -> HashSet<ColdCacheKey> {
         .collect()
 }
 
-/// Clears `key` from the disk and the index: `true` once cleared, `false` when
-/// its name could not be cleared or `key` became held after the pass began (it
-/// joins `unclearable`).
+/// Outcome of attempting to clear one eviction victim.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClearOutcome {
+    Cleared,
+    Skipped,
+    Cancelled,
+}
+
+/// Clears `key` from the disk and the index: [`ClearOutcome::Cleared`] once
+/// cleared, [`ClearOutcome::Skipped`] when its name could not be cleared or
+/// `key` became held after the pass began (it joins `unclearable`), or
+/// [`ClearOutcome::Cancelled`] if `cancel` fired before unlink.
 fn clear_key(
     shared: &Shared,
     index: &mut CacheIndex,
     unclearable: &mut HashSet<ColdCacheKey>,
     key: ColdCacheKey,
-) -> bool {
+    cancel: Option<&AtomicBool>,
+) -> ClearOutcome {
     let Some(name) = index.entries.get(&key).map(|entry| entry.file_name.clone()) else {
-        return false;
+        return ClearOutcome::Skipped;
     };
     // Keep `shared.held` locked under the already-held `shared.index` lock
     // (canonical lock order: `index -> held`) across the hold check, unlink,
@@ -10386,10 +11370,14 @@ fn clear_key(
         .held
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        drop(held);
+        return ClearOutcome::Cancelled;
+    }
     if held.contains_key(&key) {
         drop(held);
         unclearable.insert(key);
-        return false;
+        return ClearOutcome::Skipped;
     }
     let cleared = match shared.root.stat_identity(&name) {
         Some((_, kind)) => clear_entry(&shared.root, &name, kind),
@@ -10401,7 +11389,7 @@ fn clear_key(
     if !cleared {
         drop(held);
         unclearable.insert(key);
-        return false;
+        return ClearOutcome::Skipped;
     }
     #[cfg(any(test, feature = "test-hooks"))]
     shared.run_after_unlink_before_deindex_hook();
@@ -10418,23 +11406,28 @@ fn clear_key(
             evicted.push(key);
         }
     }
-    true
+    ClearOutcome::Cleared
 }
 
 /// Evicts one `.coldseg` segment under the canonical `index -> held` lock
 /// order. Never unlinks a segment containing any held key or currently active
-/// `pwritev` batch. Open readers holding `Arc<File>` stay valid on Unix until
-/// their read finishes.
+/// `pwritev` batch, and aborts without unlinking if `cancel` fires before
+/// unlink. Open readers holding `Arc<File>` stay valid on Unix until their
+/// read finishes.
 fn clear_segment(
     shared: &Shared,
     index: &mut CacheIndex,
     unclearable: &mut HashSet<ColdCacheKey>,
     unclearable_segs: &mut HashSet<u64>,
     seg_id: u64,
-) -> bool {
+    cancel: Option<&AtomicBool>,
+) -> ClearOutcome {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return ClearOutcome::Cancelled;
+    }
     if index.segments.is_busy_active(seg_id) {
         unclearable_segs.insert(seg_id);
-        return false;
+        return ClearOutcome::Skipped;
     }
     let Some((file_name, had_lock)) = index
         .segments
@@ -10442,7 +11435,7 @@ fn clear_segment(
         .get(&seg_id)
         .map(|seg| (seg.file_name.clone(), seg.holds_lock))
     else {
-        return false;
+        return ClearOutcome::Skipped;
     };
     // Acquire a non-blocking exclusive per-open-file-description lock before
     // unlinking so we NEVER evict a `.coldseg` that another manager/process
@@ -10456,7 +11449,7 @@ fn clear_segment(
         .is_some_and(segment::SegmentMeta::try_acquire_exclusive_lock)
     {
         unclearable_segs.insert(seg_id);
-        return false;
+        return ClearOutcome::Skipped;
     }
     // Under LOCK_EX, confirm no sibling manager appended committed blocks or
     // tombstones past our indexed `write_cursor` (preventing stale managers
@@ -10471,12 +11464,19 @@ fn clear_segment(
             seg.release_exclusive_lock();
         }
         unclearable_segs.insert(seg_id);
-        return false;
+        return ClearOutcome::Skipped;
     }
     let held = shared
         .held
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        drop(held);
+        if !had_lock && let Some(seg) = index.segments.segments.get_mut(&seg_id) {
+            seg.release_exclusive_lock();
+        }
+        return ClearOutcome::Cancelled;
+    }
     if let Some(seg) = index.segments.segments.get(&seg_id) {
         let mut any_held = false;
         for &key in &seg.live_keys {
@@ -10491,7 +11491,7 @@ fn clear_segment(
                 seg.release_exclusive_lock();
             }
             unclearable_segs.insert(seg_id);
-            return false;
+            return ClearOutcome::Skipped;
         }
     }
     #[cfg(test)]
@@ -10504,7 +11504,7 @@ fn clear_segment(
             seg.release_exclusive_lock();
         }
         unclearable_segs.insert(seg_id);
-        return false;
+        return ClearOutcome::Skipped;
     }
     let cleared = match shared.root.stat_identity(&file_name) {
         Some((_, kind)) => clear_entry(&shared.root, &file_name, kind),
@@ -10516,7 +11516,7 @@ fn clear_segment(
             seg.release_exclusive_lock();
         }
         unclearable_segs.insert(seg_id);
-        return false;
+        return ClearOutcome::Skipped;
     }
     #[cfg(any(test, feature = "test-hooks"))]
     shared.run_after_unlink_before_deindex_hook();
@@ -10547,7 +11547,7 @@ fn clear_segment(
             .evictions
             .fetch_add(removed_live, Ordering::Relaxed);
     }
-    true
+    ClearOutcome::Cleared
 }
 
 /// Clears the next eviction victim across both per-object files and `.coldseg`
@@ -10563,7 +11563,11 @@ fn clear_oldest_victim(
     unclearable: &mut HashSet<ColdCacheKey>,
     unclearable_segs: &mut HashSet<u64>,
     reserve_headroom: Option<u64>,
-) -> Option<bool> {
+    cancel: Option<&AtomicBool>,
+) -> Option<ClearOutcome> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Some(ClearOutcome::Cancelled);
+    }
     if index.segments.segments.is_empty() {
         let &key = index
             .entries
@@ -10571,7 +11575,7 @@ fn clear_oldest_victim(
             .filter(|&(key, _)| !unclearable.contains(key))
             .min_by_key(|(_, entry)| entry.last_access)
             .map(|(key, _)| key)?;
-        return Some(clear_key(shared, index, unclearable, key));
+        return Some(clear_key(shared, index, unclearable, key, cancel));
     }
 
     // Pass 1: dead segments (0 live keys, no live tombstone deps, not actively writing).
@@ -10593,6 +11597,7 @@ fn clear_oldest_victim(
             unclearable,
             unclearable_segs,
             dead_id,
+            cancel,
         ));
     }
 
@@ -10623,7 +11628,7 @@ fn clear_oldest_victim(
     match (oldest_legacy, oldest_sealed_seg) {
         (Some((key, leg_ts)), Some((seg_id, seg_ts))) => {
             if leg_ts <= seg_ts {
-                Some(clear_key(shared, index, unclearable, key))
+                Some(clear_key(shared, index, unclearable, key, cancel))
             } else {
                 Some(clear_segment(
                     shared,
@@ -10631,16 +11636,18 @@ fn clear_oldest_victim(
                     unclearable,
                     unclearable_segs,
                     seg_id,
+                    cancel,
                 ))
             }
         }
-        (Some((key, _)), None) => Some(clear_key(shared, index, unclearable, key)),
+        (Some((key, _)), None) => Some(clear_key(shared, index, unclearable, key, cancel)),
         (None, Some((seg_id, _))) => Some(clear_segment(
             shared,
             index,
             unclearable,
             unclearable_segs,
             seg_id,
+            cancel,
         )),
         (None, None) => {
             // Pass 3: tight-quota fallback — seal and reclaim the active segment
@@ -10660,6 +11667,7 @@ fn clear_oldest_victim(
                         unclearable,
                         unclearable_segs,
                         active_id,
+                        cancel,
                     ));
                 }
             }
@@ -10708,6 +11716,7 @@ fn clear_oldest_victim(
                 &chosen_cycle,
                 true,
                 reserve_headroom,
+                cancel,
             ))
         }
     }
@@ -10724,7 +11733,15 @@ fn clear_oldest(
     unclearable: &mut HashSet<ColdCacheKey>,
 ) -> Option<bool> {
     let mut unclearable_segs = HashSet::new();
-    clear_oldest_victim(shared, index, unclearable, &mut unclearable_segs, None)
+    clear_oldest_victim(
+        shared,
+        index,
+        unclearable,
+        &mut unclearable_segs,
+        None,
+        None,
+    )
+    .map(|out| out == ClearOutcome::Cleared)
 }
 
 /// Cleanup after a failed load, under the same index lock the writer holds
@@ -16080,8 +17097,9 @@ mod tests {
             let mut unclearable = HashSet::new();
             {
                 let mut index = manager.shared.index.lock().unwrap();
-                assert!(
-                    !clear_key(&manager.shared, &mut index, &mut unclearable, key(1)),
+                assert_eq!(
+                    clear_key(&manager.shared, &mut index, &mut unclearable, key(1), None),
+                    ClearOutcome::Skipped,
                     "clear_key must refuse to unlink a held key even if missing from initial snapshot"
                 );
                 assert!(
@@ -18914,6 +19932,7 @@ mod tests {
             Landed::Block {
                 key: landed_key,
                 ok,
+                ..
             } => {
                 assert_eq!(landed_key, key);
                 assert!(!ok);
@@ -21567,6 +22586,7 @@ mod tests {
                             block: candidate,
                             room: MakeRoom::Evict,
                             done: tx.clone(),
+                            guard: None,
                         })),
                         Instant::now() + Duration::from_secs(5),
                     )
@@ -21579,7 +22599,7 @@ mod tests {
         let mut landings = Vec::new();
         for _ in 0..4 {
             match landed(&rx) {
-                Landed::Block { key, ok } => landings.push((key, ok)),
+                Landed::Block { key, ok, .. } => landings.push((key, ok)),
                 other => panic!("expected Landed::Block, got {other:?}"),
             }
         }
@@ -21697,6 +22717,7 @@ mod tests {
                                 block: blk,
                                 room: MakeRoom::Evict,
                                 done: tx.clone(),
+                                guard: None,
                             })),
                             Instant::now() + Duration::from_secs(5),
                         )
@@ -21709,7 +22730,7 @@ mod tests {
             let mut landings = Vec::new();
             for _ in 0..3 {
                 match landed(&rx) {
-                    Landed::Block { key, ok } => landings.push((key, ok)),
+                    Landed::Block { key, ok, .. } => landings.push((key, ok)),
                     other => panic!("expected Landed::Block, got {other:?}"),
                 }
             }
@@ -21799,6 +22820,7 @@ mod tests {
                                 block: blk,
                                 room: MakeRoom::Evict,
                                 done: tx.clone(),
+                                guard: None,
                             })),
                             Instant::now() + Duration::from_secs(5),
                         )
@@ -21811,7 +22833,7 @@ mod tests {
             let mut landings = Vec::new();
             for _ in 0..3 {
                 match landed(&rx) {
-                    Landed::Block { key, ok } => landings.push((key, ok)),
+                    Landed::Block { key, ok, .. } => landings.push((key, ok)),
                     other => panic!("expected Landed::Block, got {other:?}"),
                 }
             }
@@ -24604,7 +25626,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("tracked ack");
         assert!(
-            matches!(landed, Landed::Block { key, ok: false } if key == k1),
+            matches!(landed, Landed::Block { key, ok: false, .. } if key == k1),
             "append into unlinked active segment must fail cleanly (got {landed:?})"
         );
         assert!(
@@ -25051,6 +26073,621 @@ mod tests {
                 !manager.close(Duration::from_secs(5)),
                 "watermark polling must never clear failed flag for close()/drain() in {mode:?}"
             );
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn tracked_block_cancel_and_hold_prevents_zombie_eviction_after_quota_failure() {
+        let fp = ColdCacheFingerprint::from_components([b"zombie-chain-cancel-test".as_slice()]);
+        let layout = ColdCacheLayout {
+            block_size: 4,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_size: 4,
+            cache_dtype: "Float16".to_string(),
+            key_bytes_per_layer: 1024,
+            value_bytes_per_layer: 1024,
+        };
+        let make_block = |seed: u32| -> ColdCacheBlock {
+            let tokens = vec![seed, seed + 1, seed + 2, seed + 3];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &tokens, &[], 0, 0);
+            ColdCacheBlock {
+                key,
+                fingerprint: fp,
+                tokens,
+                layout: layout.clone(),
+                layers: vec![ColdLayerBlock {
+                    keys: vec![seed as u8; 1024],
+                    values: vec![!(seed as u8); 1024],
+                }],
+            }
+        };
+        let make_state = |seed: u32| -> ColdStateObject {
+            let tokens: Vec<u32> = (seed..seed + 8).collect();
+            let key = ColdCacheKey::chain(ColdGroup::DFlash2State, fp, None, &tokens, &[], 0, 0);
+            ColdStateObject {
+                key,
+                fingerprint: fp,
+                layout: ColdStateLayout {
+                    boundary_tokens: 8,
+                    spans: vec![128],
+                    geometry: "zombie:v1".to_string(),
+                },
+                label: ColdStateLabel {
+                    tokens,
+                    extra_keys: Vec::new(),
+                    salt: 0,
+                    last_used: u64::from(seed),
+                    checkpoint: false,
+                },
+                payload: vec![seed as u8; 128],
+            }
+        };
+
+        let sample_block = make_block(1);
+        let sample_per_object_bytes = encode_block(&sample_block).unwrap().len() as u64;
+        let sample_slot_bytes =
+            segment::record_slot_bytes(sample_per_object_bytes as usize).unwrap();
+        let sample_state = make_state(100);
+        let state_bytes = state_object_bytes(&sample_state.layout, &sample_state.label);
+        assert!(
+            sample_per_object_bytes > state_bytes + 64,
+            "KV block ({sample_per_object_bytes}B) must exceed state blob + margin ({}B)",
+            state_bytes + 64
+        );
+
+        for (label, mode, quota) in [
+            (
+                "segmented",
+                ColdStorageMode::Segmented {
+                    segment_bytes: MIN_SEGMENT_BYTES,
+                },
+                // Fits `seg-1` (header + 2 blocks) + `E_short` + `B_state`,
+                // refuses 1 additional 16 KiB KV block slot while `seg-1` + `B_state` are held.
+                segment::SEGMENT_HEADER_BYTES + sample_slot_bytes * 2 + state_bytes * 2 + 256,
+            ),
+            (
+                "per-object",
+                ColdStorageMode::PerObject,
+                // Fits 2 KV blocks (`s0`, `s1`) + `E_short` + `B_state`,
+                // refuses 1 additional KV block while `s0`, `s1`, `B_state` are held.
+                sample_per_object_bytes * 2 + state_bytes * 2 + 64,
+            ),
+        ] {
+            // Case 1: Exact CI race — `b5_B` and `b6_B` are both queued with the same
+            // `(cancel, hold)` guard, separated by a `Barrier` so `b5_B` runs solo in batch 1
+            // and `b6_B` runs in batch 2. Even if the caller drops its own `hold` clone before
+            // the writer resumes, `b5_B`'s carried `hold` pins `seg-1` so `b5_B` fails quota
+            // with 0 evictions and IMMEDIATELY sets `cancel = true`, cancelling `b6_B` with
+            // 0 evictions, 0 disk writes, and keeping `E_short` + `seg-1` completely intact!
+            {
+                let root = temp_root(&format!("zombie-cancel-race-{label}"));
+                let manager =
+                    ColdCacheManager::open_at_with_mode(root.clone(), quota, 0, 16, mode).unwrap();
+
+                let s0 = make_block(10);
+                let s1 = make_block(20);
+                let (s0_key, s1_key) = (s0.key, s1.key);
+                assert!(manager.enqueue(s0).unwrap());
+                assert!(manager.enqueue(s1).unwrap());
+                assert!(manager.drain(Duration::from_secs(5)));
+
+                let e_short = make_state(100);
+                let e_short_key = e_short.key;
+                let (st_tx, st_rx) = mpsc::channel();
+                manager
+                    .enqueue_state(e_short, MakeRoom::Evict, st_tx.clone())
+                    .unwrap();
+                assert!(matches!(
+                    landed(&st_rx),
+                    Landed::State { key, ok: true, .. } if key == e_short_key
+                ));
+
+                let b_state = make_state(200);
+                let b_state_key = b_state.key;
+                manager
+                    .enqueue_state(b_state, MakeRoom::Evict, st_tx)
+                    .unwrap();
+                assert!(matches!(
+                    landed(&st_rx),
+                    Landed::State { key, ok: true, .. } if key == b_state_key
+                ));
+                assert_eq!(manager.stats().evictions, 0);
+
+                // Ensure `E_short` is strictly oldest in LRU so any unguarded eviction would
+                // target `E_short` immediately.
+                assert!(manager.set_modified(&e_short_key, 1_000));
+
+                let guard = Arc::new(TrackedChainGuard::new(
+                    7,
+                    Some(Arc::new(manager.hold_keys(vec![
+                        s0_key,
+                        s1_key,
+                        b_state_key,
+                    ]))),
+                ));
+                let b5 = make_block(30);
+                let b6 = make_block(40);
+                let (b5_key, b6_key) = (b5.key, b6.key);
+
+                let (blk_tx, blk_rx) = mpsc::channel();
+                let pause = manager.pause_writer_for_test().unwrap();
+                assert_eq!(
+                    manager.enqueue_tracked_with_guard(
+                        b5,
+                        MakeRoom::Evict,
+                        Instant::now() + Duration::from_secs(5),
+                        blk_tx.clone(),
+                        Some(Arc::clone(&guard)),
+                    ),
+                    Ok(true)
+                );
+                let barrier = manager
+                    .begin_drain(Duration::from_secs(5))
+                    .expect("enqueue barrier between b5 and b6");
+                assert_eq!(
+                    manager.enqueue_tracked_with_guard(
+                        b6,
+                        MakeRoom::Evict,
+                        Instant::now() + Duration::from_secs(5),
+                        blk_tx,
+                        Some(Arc::clone(&guard)),
+                    ),
+                    Ok(true)
+                );
+                drop(pause);
+
+                assert!(matches!(
+                    landed(&blk_rx),
+                    Landed::Block { key, ok: false, tag: 7 } if key == b5_key
+                ));
+                assert_eq!(
+                    barrier.wait_timeout(Duration::from_secs(5)),
+                    Some(false),
+                    "{label}: barrier after failing b5 must report false"
+                );
+                assert!(matches!(
+                    landed(&blk_rx),
+                    Landed::Block { key, ok: false, tag: 7 } if key == b6_key
+                ));
+                assert!(
+                    guard.is_cancelled(),
+                    "{label}: failing b5 must immediately cancel chain guard"
+                );
+                assert!(
+                    guard.has_hold()
+                        && manager.is_held(&s0_key)
+                        && manager.is_held(&s1_key)
+                        && manager.is_held(&b_state_key),
+                    "{label}: writer-side cancel_queued_only must keep caller hold pinned until caller drops cursor"
+                );
+                assert!(
+                    manager.drain(Duration::from_secs(5)),
+                    "{label}: cancelled b6 must not trip the drain failed latch"
+                );
+                assert_eq!(
+                    manager.stats().evictions,
+                    0,
+                    "{label}: neither failing b5 nor cancelled b6 may evict E_short or seg-1"
+                );
+                assert_eq!(
+                    manager.stats().write_errors,
+                    1,
+                    "{label}: only b5 counts as a write error; cancelled b6 must not bump write_errors"
+                );
+                assert!(
+                    manager.takes_tracked_writes(),
+                    "{label}: quota refusal and cancellation must not poison tracked_failed"
+                );
+                assert!(manager.contains_in(&e_short_key, ColdGroup::DFlash2State));
+                assert!(manager.contains_in(&s0_key, ColdGroup::Kv));
+                assert!(manager.contains_in(&s1_key, ColdGroup::Kv));
+                assert!(!manager.contains(&b5_key));
+                assert!(!manager.contains(&b6_key));
+                // Simulate caller (`poll_offload`) handling the failed landing and dropping cursor.
+                guard.cancel();
+                assert!(
+                    !guard.has_hold()
+                        && !manager.is_held(&s0_key)
+                        && !manager.is_held(&s1_key)
+                        && !manager.is_held(&b_state_key),
+                    "{label}: caller guard.cancel() must release ColdKeyHold immediately"
+                );
+                assert!(manager.load(s0_key, fp).is_some());
+                assert!(manager.load(s1_key, fp).is_some());
+
+                assert!(manager.close(Duration::from_secs(5)));
+                let _ = fs::remove_dir_all(root);
+            }
+
+            // Case 2: Caller cancels queued tracked block before the writer unpauses, with an
+            // unrelated uncancelled tracked block right behind it. Cancelling releases the
+            // queued chain's hold IMMEDIATELY (even while paused!), skips with 0 evictions,
+            // 0 write_errors, `*failed == false`, and never poisons or aborts the unrelated block.
+            {
+                let root = temp_root(&format!("zombie-cancel-mixed-{label}"));
+                let generous_quota = quota + sample_slot_bytes * 2;
+                let manager =
+                    ColdCacheManager::open_at_with_mode(root.clone(), generous_quota, 0, 16, mode)
+                        .unwrap();
+
+                let s0 = make_block(50);
+                let s0_key = s0.key;
+                assert!(manager.enqueue(s0).unwrap());
+                assert!(manager.drain(Duration::from_secs(5)));
+
+                let guard = Arc::new(TrackedChainGuard::new(
+                    9,
+                    Some(Arc::new(manager.hold_keys(vec![s0_key]))),
+                ));
+                let zombie = make_block(60);
+                let unrelated = make_block(70);
+                let (zombie_key, unrelated_key) = (zombie.key, unrelated.key);
+
+                let (tx, rx) = mpsc::channel();
+                let pause = manager.pause_writer_for_test().unwrap();
+                assert_eq!(
+                    manager.enqueue_tracked_with_guard(
+                        zombie,
+                        MakeRoom::Evict,
+                        Instant::now() + Duration::from_secs(5),
+                        tx.clone(),
+                        Some(Arc::clone(&guard)),
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    manager.enqueue_tracked_with_guard(
+                        unrelated,
+                        MakeRoom::Evict,
+                        Instant::now() + Duration::from_secs(5),
+                        tx,
+                        None,
+                    ),
+                    Ok(true)
+                );
+                assert!(manager.is_held(&s0_key));
+                // Cancel before writer resumes: hold MUST drop immediately while writer is still paused!
+                guard.cancel();
+                assert!(
+                    !manager.is_held(&s0_key),
+                    "{label}: cancelling guard with 0 active admissions must immediately drop ColdKeyHold"
+                );
+                drop(pause);
+
+                assert!(matches!(
+                    landed(&rx),
+                    Landed::Block { key, ok: false, tag: 9 } if key == zombie_key
+                ));
+                assert!(matches!(
+                    landed(&rx),
+                    Landed::Block { key, ok: true, tag: 0 } if key == unrelated_key
+                ));
+                assert!(
+                    manager.drain(Duration::from_secs(5)),
+                    "{label}: cancelled block must not fail drain barrier"
+                );
+                assert_eq!(manager.stats().write_errors, 0);
+                assert_eq!(manager.stats().evictions, 0);
+                assert!(!manager.contains(&zombie_key));
+                assert!(manager.contains(&unrelated_key));
+                assert!(manager.contains(&s0_key));
+                assert!(!manager.is_held(&s0_key));
+                assert!(manager.load(unrelated_key, fp).is_some());
+
+                assert!(manager.close(Duration::from_secs(5)));
+                let _ = fs::remove_dir_all(root);
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_during_space_probe_before_first_eviction_unlinks_zero_victims() {
+        let fp = ColdCacheFingerprint::from_components([b"cancel-mid-space-probe".as_slice()]);
+        let layout = ColdCacheLayout {
+            block_size: 4,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_size: 4,
+            cache_dtype: "Float16".to_string(),
+            key_bytes_per_layer: 1024,
+            value_bytes_per_layer: 1024,
+        };
+        let make_block = |seed: u32| -> ColdCacheBlock {
+            let tokens = vec![seed, seed + 1, seed + 2, seed + 3];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &tokens, &[], 0, 0);
+            ColdCacheBlock {
+                key,
+                fingerprint: fp,
+                tokens,
+                layout: layout.clone(),
+                layers: vec![ColdLayerBlock {
+                    keys: vec![seed as u8; 1024],
+                    values: vec![!(seed as u8); 1024],
+                }],
+            }
+        };
+
+        let sample = make_block(1);
+        let per_obj_bytes = encode_block(&sample).unwrap().len() as u64;
+        let seg_slot_bytes = segment::record_slot_bytes(per_obj_bytes as usize).unwrap();
+
+        for (label, mode, quota) in [
+            (
+                "segmented",
+                ColdStorageMode::Segmented {
+                    segment_bytes: MIN_SEGMENT_BYTES,
+                },
+                // Fits exactly one sealed segment (header + 1 slot); a 2nd block requires
+                // evicting `seg-1` first!
+                segment::SEGMENT_HEADER_BYTES + seg_slot_bytes,
+            ),
+            (
+                "per-object",
+                ColdStorageMode::PerObject,
+                // Fits exactly 1 KV block; a 2nd block requires evicting the 1st!
+                per_obj_bytes,
+            ),
+        ] {
+            let root = temp_root(&format!("cancel-space-probe-{label}"));
+            let manager =
+                ColdCacheManager::open_at_with_mode(root.clone(), quota, 0, 8, mode).unwrap();
+
+            // Seed one unheld durable victim `e0` filling 100% of quota.
+            let e0 = make_block(10);
+            let e0_key = e0.key;
+            assert!(manager.enqueue(e0).unwrap());
+            assert!(manager.drain(Duration::from_secs(5)));
+            let bytes_before = manager.total_bytes();
+            assert!(manager.contains(&e0_key));
+
+            // Install a space-probe hook that parks the writer INSIDE
+            // `evict_for_write_for_cancellable`'s `shared.space()` call (past every
+            // pre-eviction cancel check, right before the first victim unlink).
+            let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let release_rx = Mutex::new(release_rx);
+            let fired = AtomicBool::new(false);
+            manager.set_space_override_for_test(Some(Box::new(move || {
+                if !fired.swap(true, Ordering::AcqRel) {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+                Ok((100 << 20, 100 << 20))
+            })));
+
+            let guard = Arc::new(TrackedChainGuard::new(42, None));
+            let b_abandoned = make_block(20);
+            let b_key = b_abandoned.key;
+            let (tx, rx) = mpsc::channel();
+            assert_eq!(
+                manager.enqueue_tracked_with_guard(
+                    b_abandoned,
+                    MakeRoom::Evict,
+                    Instant::now() + Duration::from_secs(5),
+                    tx,
+                    Some(Arc::clone(&guard)),
+                ),
+                Ok(true)
+            );
+
+            // Wait until the writer is blocked INSIDE `evict_for_write_for_cancellable`!
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("writer must enter evict_for_write_for_cancellable space probe");
+
+            // Cancel while writer is parked in the space probe, then release!
+            guard.cancel();
+            drop(release_tx);
+
+            assert!(matches!(
+                landed(&rx),
+                Landed::Block { key, ok: false, tag: 42 } if key == b_key
+            ));
+            manager.set_space_override_for_test(None);
+
+            assert!(
+                manager.drain(Duration::from_secs(5)),
+                "{label}: cancellation inside space probe must not fail drain barrier"
+            );
+            assert_eq!(
+                manager.stats().evictions,
+                0,
+                "{label}: cancellation during space probe must unlink ZERO victims"
+            );
+            assert_eq!(
+                manager.stats().write_errors,
+                0,
+                "{label}: cancellation during space probe must not bump write_errors"
+            );
+            assert!(
+                manager.takes_tracked_writes(),
+                "{label}: cancellation during space probe must not poison tracked_failed"
+            );
+            assert!(
+                manager.contains(&e0_key),
+                "{label}: unheld durable victim e0 must stay indexed"
+            );
+            assert!(
+                manager.load(e0_key, fp).is_some(),
+                "{label}: unheld durable victim e0 must remain readable"
+            );
+            assert!(
+                !manager.contains(&b_key),
+                "{label}: abandoned block must never be written or appended"
+            );
+            assert_eq!(
+                manager.total_bytes(),
+                bytes_before,
+                "{label}: cache total_bytes must stay untouched"
+            );
+
+            assert!(manager.close(Duration::from_secs(5)));
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn clear_key_and_clear_segment_abort_before_unlink_when_cancelled() {
+        let fp = ColdCacheFingerprint::from_components([b"clear-victim-cancel".as_slice()]);
+        let layout = ColdCacheLayout {
+            block_size: 4,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_size: 4,
+            cache_dtype: "Float16".to_string(),
+            key_bytes_per_layer: 256,
+            value_bytes_per_layer: 256,
+        };
+        let make_block = |seed: u32| -> ColdCacheBlock {
+            let tokens = vec![seed, seed + 1, seed + 2, seed + 3];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &tokens, &[], 0, 0);
+            ColdCacheBlock {
+                key,
+                fingerprint: fp,
+                tokens,
+                layout: layout.clone(),
+                layers: vec![ColdLayerBlock {
+                    keys: vec![seed as u8; 256],
+                    values: vec![!(seed as u8); 256],
+                }],
+            }
+        };
+
+        let cancelled = AtomicBool::new(true);
+
+        // 1. Per-object `clear_key` aborts before unlink when `cancel == true`.
+        {
+            let root = temp_root("clear-key-cancel-abort");
+            let manager = ColdCacheManager::open_at(root.clone(), 64 << 20, 0, 4).unwrap();
+            let blk = make_block(1);
+            let k = blk.key;
+            assert!(manager.enqueue(blk).unwrap());
+            assert!(manager.drain(Duration::from_secs(5)));
+
+            let mut unclearable = HashSet::new();
+            {
+                let mut index = manager.shared.index.lock().unwrap();
+                assert_eq!(
+                    clear_key(
+                        &manager.shared,
+                        &mut index,
+                        &mut unclearable,
+                        k,
+                        Some(&cancelled)
+                    ),
+                    ClearOutcome::Cancelled
+                );
+                assert!(index.entries.contains_key(&k));
+            }
+            assert_eq!(manager.stats().evictions, 0);
+            assert!(manager.load(k, fp).is_some());
+            assert!(manager.close(Duration::from_secs(5)));
+            let _ = fs::remove_dir_all(root);
+        }
+
+        // 2. Segmented `clear_segment` aborts before unlink when `cancel == true`.
+        {
+            let root = temp_root("clear-seg-cancel-abort");
+            let manager = ColdCacheManager::open_at_with_mode(
+                root.clone(),
+                64 << 20,
+                0,
+                4,
+                ColdStorageMode::Segmented {
+                    segment_bytes: MIN_SEGMENT_BYTES,
+                },
+            )
+            .unwrap();
+            let blk = make_block(2);
+            let k = blk.key;
+            assert!(manager.enqueue(blk).unwrap());
+            assert!(manager.drain(Duration::from_secs(5)));
+
+            let mut unclearable = HashSet::new();
+            let mut unclearable_segs = HashSet::new();
+            {
+                let mut index = manager.shared.index.lock().unwrap();
+                let seg_id = index.entries[&k].segment.unwrap().seg_id;
+                assert_eq!(
+                    clear_segment(
+                        &manager.shared,
+                        &mut index,
+                        &mut unclearable,
+                        &mut unclearable_segs,
+                        seg_id,
+                        Some(&cancelled),
+                    ),
+                    ClearOutcome::Cancelled
+                );
+                assert!(index.segments.segments.contains_key(&seg_id));
+                assert!(index.entries.contains_key(&k));
+            }
+            assert_eq!(manager.stats().evictions, 0);
+            assert!(manager.load(k, fp).is_some());
+            assert!(manager.close(Duration::from_secs(5)));
+            let _ = fs::remove_dir_all(root);
+        }
+
+        // 3. New-segment staging cancelled during SyncPayload cleans up temp file
+        //    and publishes ZERO `.coldseg` files without bumping write_errors.
+        {
+            let root = temp_root("stage-new-seg-cancel-before-publish");
+            let manager = ColdCacheManager::open_at_with_mode(
+                root.clone(),
+                64 << 20,
+                0,
+                4,
+                ColdStorageMode::Segmented {
+                    segment_bytes: MIN_SEGMENT_BYTES,
+                },
+            )
+            .unwrap();
+            let guard = Arc::new(TrackedChainGuard::new(77, None));
+            let hook_guard = Arc::clone(&guard);
+            *manager.shared.persist_fault_hook.lock().unwrap() = Some(Box::new(move |stage| {
+                if stage == PersistFaultStage::SyncPayload {
+                    hook_guard.cancel();
+                }
+                Ok(())
+            }));
+            let blk = make_block(3);
+            let k = blk.key;
+            let (tx, rx) = mpsc::channel();
+            assert_eq!(
+                manager.enqueue_tracked_with_guard(
+                    blk,
+                    MakeRoom::Evict,
+                    Instant::now() + Duration::from_secs(5),
+                    tx,
+                    Some(Arc::clone(&guard)),
+                ),
+                Ok(true)
+            );
+            assert!(matches!(
+                landed(&rx),
+                Landed::Block { key, ok: false, tag: 77 } if key == k
+            ));
+            *manager.shared.persist_fault_hook.lock().unwrap() = None;
+            assert!(
+                manager.drain(Duration::from_secs(5)),
+                "cancelling new-segment publish must not trip drain failed latch"
+            );
+            assert_eq!(manager.stats().write_errors, 0);
+            assert!(manager.takes_tracked_writes());
+            assert!(!manager.contains(&k));
+            assert_eq!(manager.total_bytes(), 0);
+            let entries: Vec<String> = fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect();
+            assert!(
+                entries.is_empty(),
+                "cancelled new-segment staging must leave zero .coldseg or .tmp files: {entries:?}"
+            );
+            assert!(manager.close(Duration::from_secs(5)));
             let _ = fs::remove_dir_all(root);
         }
     }

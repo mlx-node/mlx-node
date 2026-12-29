@@ -107,7 +107,7 @@ fn write(manager: &ColdCacheManager, block: &ColdCacheBlock) -> bool {
         Ok(true)
     );
     match landed.recv_timeout(Duration::from_secs(10)) {
-        Ok(Landed::Block { key, ok }) => {
+        Ok(Landed::Block { key, ok, .. }) => {
             assert_eq!(key, block.key);
             ok
         }

@@ -5351,7 +5351,7 @@ mod state_disk_breakpoint_tests {
             .capture_ordinary_anchor_for_test(60, &shared_40[..35], 32, false)
             .unwrap();
         inner_d.release_scheduled_cache(60).unwrap();
-        let _ = inner_d
+        let e_short_id = inner_d
             .capture_write_behind_anchor_for_test(61, &sibling_short, 48, 0.0)
             .unwrap();
         // Make divergent sibling `E_short (48)` durable on SSD first (leaving `J (32)` RAM-only
@@ -5384,6 +5384,11 @@ mod state_disk_breakpoint_tests {
         assert!(
             !inner_d.state_store_contains_for_test(reclaimed_id),
             "failed reclaimed disk-only tip must have been removed from store"
+        );
+        assert_eq!(
+            inner_d.entry_disk_state_for_test(e_short_id),
+            Some((true, Some((true, false)))),
+            "durable divergent sibling E_short must survive failed reclaimed tip without zombie-block eviction"
         );
         assert_eq!(
             inner_d.entry_disk_state_for_test(j_d_id),
