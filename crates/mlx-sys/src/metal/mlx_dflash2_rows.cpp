@@ -338,6 +338,132 @@ bool available_tree() {
 #endif
 }
 
+bool launches_tree_sparse() {
+#ifdef MLX_NODE_METAL_ENABLED
+  static const bool launch = [] {
+    try {
+      if (!is_available(Device::gpu)) return false;
+      auto& device = metal::device(Device::gpu);
+      if (!device.mtl_device()->supportsFamily(MTL::GPUFamilyApple7))
+        return false;
+      return fits(device, fast::paged::get_prebuilt_kernel(
+                              device, "dflash2_rows", "tree_select_sparse",
+                              "dflash2_rows_tree_select_sparse"),
+                  32);
+    } catch (const std::exception& e) {
+      mlx_trace_native_error("dflash2_sampled_tree_rows_sparse", e.what());
+      return false;
+    }
+  }();
+  return launch;
+#else
+  return false;
+#endif
+}
+
+bool available_tree_sparse() {
+#ifdef MLX_NODE_METAL_ENABLED
+  return !detail::in_grad_tracing() && default_device() == Device::gpu &&
+      launches_tree_sparse();
+#else
+  return false;
+#endif
+}
+
+// top_ids [R, K] i32, top_vals [R, K] f32, masses [R, 3] u32,
+// candidate_ids [R, C] i32, candidate_probabilities [R, C] f32,
+// child_draws [R, 4] i32, child_uniforms [R, 4] f32, residual_uniforms [R] f32.
+bool supported_tree_sparse(const std::vector<array>& a, int vocab, int top_k) {
+  if (a.size() != 8) return false;
+  if (vocab < 1 || vocab > kMaximumVocabulary) return false;
+  if (top_k < 1 || top_k > int(DFLASH2_ROWS_MAX_TOP_K)) return false;
+  const auto& top_ids = a[0];
+  if (top_ids.ndim() != 2 || top_ids.dtype() != int32 ||
+      top_ids.shape(0) < 1 || top_ids.shape(0) > kMaximumRows ||
+      top_ids.shape(1) != top_k)
+    return false;
+  const int rows = top_ids.shape(0);
+  if (a[1].dtype() != float32 || a[1].shape() != top_ids.shape()) return false;
+  if (a[2].dtype() != uint32 || a[2].ndim() != 2 || a[2].shape(0) != rows ||
+      a[2].shape(1) != 3)
+    return false;
+  if (a[3].dtype() != int32 || a[3].ndim() != 2 || a[3].shape(0) != rows ||
+      a[3].shape(1) < 1 || a[3].shape(1) > int(DFLASH2_ROWS_MAX_CANDIDATES))
+    return false;
+  if (a[4].dtype() != float32 || a[4].shape() != a[3].shape()) return false;
+  if (a[5].dtype() != int32 || a[5].ndim() != 2 || a[5].shape(0) != rows ||
+      a[5].shape(1) != int(DFLASH2_ROWS_TREE_CHILDREN))
+    return false;
+  if (a[6].dtype() != float32 || a[6].shape() != a[5].shape()) return false;
+  return a[7].dtype() == float32 && a[7].ndim() == 1 && a[7].shape(0) == rows;
+}
+
+class Dflash2SampledTreeRowsSparse : public fast::Custom {
+ public:
+  Dflash2SampledTreeRowsSparse(Stream s, Dflash2RowsParams params)
+      : Custom(s, [](std::vector<array>) -> std::vector<array> {
+          throw std::runtime_error(
+              "DFlash2 sparse sampled tree rows require Metal");
+        }),
+        params_(params) {}
+  DEFINE_NAME(Dflash2SampledTreeRowsSparse)
+  bool is_equivalent(const Primitive& other) const override {
+    const auto& rhs = static_cast<const Dflash2SampledTreeRowsSparse&>(other);
+    return std::memcmp(&params_, &rhs.params_, sizeof(params_)) == 0;
+  }
+  std::vector<Shape> output_shapes(const std::vector<array>& a) override {
+    return {{a[0].shape(0)}};
+  }
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("DFlash2 sparse sampled tree rows require Metal");
+  }
+  void eval_gpu(const std::vector<array>& a,
+                std::vector<array>& outputs) override {
+#ifdef MLX_NODE_METAL_ENABLED
+    if (!supported_tree_sparse(a, int(params_.vocabulary), int(params_.top_k)) ||
+        a[0].shape(0) != int(params_.rows) ||
+        a[3].shape(1) != int(params_.candidates))
+      throw std::invalid_argument(
+          "DFlash2 sparse sampled tree rows replay changed its contract");
+    auto& s = stream();
+    auto& device = metal::device(s.device);
+    auto& enc = metal::get_command_encoder(s);
+    auto& out = outputs[0];
+    out.set_data(allocator::malloc(out.nbytes()));
+    std::vector<array> in;
+    in.reserve(a.size());
+    for (const auto& input : a) {
+      if (input.flags().row_contiguous) {
+        in.push_back(input);
+        continue;
+      }
+      array contiguous(input.shape(), input.dtype(), nullptr, {});
+      contiguous.set_data(allocator::malloc(contiguous.nbytes()));
+      copy_gpu(input, contiguous, CopyType::General, s);
+      enc.add_temporary(contiguous);
+      in.push_back(std::move(contiguous));
+    }
+    enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
+        device, "dflash2_rows", "tree_select_sparse",
+        "dflash2_rows_tree_select_sparse"));
+    for (unsigned i = 0; i < 8; ++i) {
+      enc.set_input_array(in[i], i);
+    }
+    enc.set_output_array(out, 8);
+    enc.set_bytes(params_, 9);
+    enc.dispatch_threadgroups(MTL::Size(params_.rows, 1, 1),
+                              MTL::Size(32, 1, 1));
+#else
+    (void)a;
+    (void)outputs;
+    throw std::runtime_error("DFlash2 sparse sampled tree rows require Metal");
+#endif
+  }
+
+ private:
+  Dflash2RowsParams params_;
+};
+
 // logits [R, V] f32 (or bf16 on CUDA), candidate_ids [R, C] i32,
 // candidate_probabilities [R, C] f32, child_draws [R, 4] i32, child_uniforms
 // [R, 4] f32, residual_uniforms [R] f32.
@@ -1008,6 +1134,67 @@ extern "C" bool mlx_dflash2_sampled_rows_supported() {
 
 extern "C" bool mlx_dflash2_sampled_tree_supported() {
   return mlx::core::dflash2_rows::launches_tree();
+}
+
+extern "C" bool mlx_dflash2_sampled_tree_sparse_supported() {
+  return mlx::core::dflash2_rows::launches_tree_sparse();
+}
+
+// 1: constructed; 0: not taken (no Metal, stale metallib without sparse kernel,
+// or contract miss); -1: invalid argument or construction error.
+// Consumes pre-selected `(top_ids [R, K] i32, top_vals [R, K] f32,
+// masses [R, 3] u32)` directly without allocating or scanning `[R, V]` logits.
+extern "C" int mlx_dflash2_sampled_tree_rows_sparse(
+    mlx_array* top_ids, mlx_array* top_vals, mlx_array* masses, int vocab,
+    mlx_array* candidate_ids, mlx_array* candidate_probabilities,
+    mlx_array* child_draws, mlx_array* child_uniforms,
+    mlx_array* residual_uniforms, float temperature, int top_k, float top_p,
+    float min_p, mlx_array** output) {
+  if (output) *output = nullptr;
+  try {
+    using namespace mlx::core;
+    if (!top_ids || !top_vals || !masses || !candidate_ids ||
+        !candidate_probabilities || !child_draws || !child_uniforms ||
+        !residual_uniforms || !output || !std::isfinite(temperature) ||
+        temperature <= dflash2_rows::kGreedyTemperature)
+      return -1;
+    if (!dflash2_rows::available_tree_sparse()) return 0;
+    std::vector<array> a{*reinterpret_cast<array*>(top_ids),
+                         *reinterpret_cast<array*>(top_vals),
+                         *reinterpret_cast<array*>(masses),
+                         *reinterpret_cast<array*>(candidate_ids),
+                         *reinterpret_cast<array*>(candidate_probabilities),
+                         *reinterpret_cast<array*>(child_draws),
+                         *reinterpret_cast<array*>(child_uniforms),
+                         *reinterpret_cast<array*>(residual_uniforms)};
+    if (!dflash2_rows::supported_tree_sparse(a, vocab, top_k)) return 0;
+    Dflash2RowsParams params{};
+    params.vocabulary = static_cast<uint32_t>(vocab);
+    params.rows = static_cast<uint32_t>(a[0].shape(0));
+    params.drafted_rows = static_cast<uint32_t>(a[0].shape(0));
+    params.candidates = static_cast<uint32_t>(a[3].shape(1));
+    params.top_k = static_cast<uint32_t>(top_k);
+    if (top_p > 0.0f && top_p < 1.0f) {
+      params.filters |= DFLASH2_ROWS_TOP_P;
+      params.top_p_threshold = 1.0f - (top_p - 1e-7f);
+    }
+    if (min_p > 0.0f) {
+      params.filters |= DFLASH2_ROWS_MIN_P;
+      params.min_p = min_p;
+    }
+    params.inverse_temperature = 1.0f / temperature;
+    const Shape shape{a[0].shape(0)};
+    auto result = array(
+        shape, int32,
+        std::make_shared<dflash2_rows::Dflash2SampledTreeRowsSparse>(
+            to_stream(Device::gpu), params),
+        std::move(a));
+    *output = reinterpret_cast<mlx_array*>(new array(std::move(result)));
+    return 1;
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("dflash2_sampled_tree_rows_sparse", e.what());
+    return -1;
+  }
 }
 
 // 1: constructed; 0: not taken (no Metal, a GPU the kernels do not launch on,

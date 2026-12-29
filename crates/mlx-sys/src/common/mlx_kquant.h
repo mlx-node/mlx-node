@@ -501,7 +501,7 @@ private:
 // (`kquant_prefill_int8_nax.metal`).
 constexpr bool is_int8_prefill_mode(Mode mode) {
   return mode == Mode::Q4K || mode == Mode::Q5K || mode == Mode::IQ4XS ||
-         mode == Mode::IQ4NL;
+         mode == Mode::IQ4NL || mode == Mode::IQ3S;
 }
 
 // Quantize a bfloat16 activation `[..., M, K]` (`K % 256 == 0`) per 64-element
@@ -526,6 +526,85 @@ inline bool is_q4k_uniform(Mode mode, Layout layout, const array &biases) {
 // `paged_attn.metallib`.
 bool q4k_matrix_nax_supported();
 
+// Whether Apple10+ Metal 4 NAX MatmulLaneQuads non-uniform UpWithGate SwiGLU
+// decode kernels (`M = 1..32`, BF16) are supported for `mode` (`Mode::Q4K` or
+// `Mode::IQ3S`) on the active GPU device and present in `paged_attn.metallib`.
+bool matrix_nax_swiglu_supported(Mode mode);
+
+// Supported modes for fused single-dispatch stacked `gate|up` SwiGLU 8-SG
+// MatmulLaneQuads (`silu(gate) * up` directly into `[..., N_half]` BF16 from
+// merged `[2 * N_half, K]` Tiled64 weights).
+constexpr bool is_swiglu_stacked_mode(Mode mode) {
+  return mode == Mode::Q4K || mode == Mode::IQ3S || mode == Mode::A4G64;
+}
+
+// Whether Apple10+ Metal 4 NAX MatmulLaneQuads stacked `gate|up` SwiGLU decode
+// kernels (`M = 1..32`, BF16) are supported for `mode` (`Q4K`, `IQ3S`, `A4G64`)
+// on the active GPU device and present in `paged_attn.metallib`.
+bool matrix_nax_swiglu_stacked_supported(Mode mode);
+
+// Fused stacked `gate|up` SwiGLU 8-SG MatmulLaneQuads matmul computing
+// `silu(x @ W_gate.T) * (x @ W_up.T)` directly from merged `[2 * N_half, K]`
+// Tiled64 weights into `[..., N_half]` BF16 (`N_half % 64 == 0`, `K % 256 == 0`).
+// Returns nullopt when off-contract or unsupported.
+std::optional<array> quantized_matmul_swiglu_stacked(
+    const array &x, const array &w, const array &scales, const array &biases,
+    Mode mode, bool lane_tiers = false, StreamOrDevice s = {});
+
+class KQuantMatmulSwigluStacked : public UnaryPrimitive {
+public:
+  KQuantMatmulSwigluStacked(Stream stream, Mode mode, bool lane_tiers = false)
+      : UnaryPrimitive(stream), mode_(mode), lane_tiers_(lane_tiers) {}
+
+  void eval_cpu(const std::vector<array> &inputs, array &out) override;
+  void eval_gpu(const std::vector<array> &inputs, array &out) override;
+
+  DEFINE_NAME(KQuantMatmulSwigluStacked)
+  bool is_equivalent(const Primitive &other) const override;
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override;
+
+private:
+  Mode mode_;
+  bool lane_tiers_;
+};
+
+// Supported `(mode_a, mode_b)` pairs for fused dual-quant 8-SG MatmulLaneQuads
+// (`concat(x @ w_a.T, x @ w_b.T, axis=-1)` -> `[..., N_a + N_b]` BF16,
+// `1 <= M <= 32`, `N_a % 64 == 0`, `N_b % 64 == 0`, `K % 256 == 0`).
+constexpr bool is_dual_matrix_pair(Mode mode_a, Mode mode_b) {
+  return (mode_a == Mode::Q5K && mode_b == Mode::IQ3S) ||
+         (mode_a == Mode::Q5K && mode_b == Mode::Q4K) ||
+         (mode_a == Mode::Q4K && mode_b == Mode::IQ3S) ||
+         (mode_a == Mode::Q6K && mode_b == Mode::IQ3S);
+}
+
+// Fused dual-quant Tiled64 8-SG MatmulLaneQuads matmul computing
+// `concat(x @ w_a.T, x @ w_b.T, axis=-1)` in one Metal 4 dispatch for
+// `1 <= M <= 32` BF16 activations and supported `(mode_a, mode_b)` pairs.
+// Returns nullopt when off-contract or unsupported.
+std::optional<array> quantized_matmul_dual_matrix(
+    const array &x,
+    const array &w_a, const array &scales_a, const array &biases_a, Mode mode_a,
+    const array &w_b, const array &scales_b, const array &biases_b, Mode mode_b,
+    StreamOrDevice s = {});
+
+class KQuantDualMatmulMatrix : public UnaryPrimitive {
+public:
+  KQuantDualMatmulMatrix(Stream stream, Mode mode_a, Mode mode_b)
+      : UnaryPrimitive(stream), mode_a_(mode_a), mode_b_(mode_b) {}
+
+  void eval_cpu(const std::vector<array> &inputs, array &out) override;
+  void eval_gpu(const std::vector<array> &inputs, array &out) override;
+
+  DEFINE_NAME(KQuantDualMatmulMatrix)
+  bool is_equivalent(const Primitive &other) const override;
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override;
+
+private:
+  Mode mode_a_;
+  Mode mode_b_;
+};
+
 // `x @ w.T` on a Tiled64 Q4_K (general or uniform `q4ku`) weight producing
 // FP32 output directly from the MatmulLaneQuads / uniform column accumulator
 // (`M = 3..32` general, `M = 1..32` uniform; bfloat16 `x`). Returns nullopt
@@ -546,14 +625,28 @@ public:
   std::vector<Shape> output_shapes(const std::vector<array> &inputs) override;
 };
 
-// Fused 2-stage uniform `q4ku@t64` (`3 <= M <= 32`, `N % 64 == 0`,
-// `K % 256 == 0`, bfloat16 `x`) GPU argmax with optional exact softcap
-// (`softcap > 0 ? softcap * tanh(clamp(x / softcap, -20, 20)) : x`) returning
-// `[M]` int32 without writing `[M, N]` logits to DRAM. Returns nullopt when
-// off-contract or unsupported.
+// Fused 2-stage Tiled64 Q4_K (general or uniform `q4ku`, `1 <= M <= 32`,
+// `N % 64 == 0`, `K % 256 == 0`, bfloat16 `x`) GPU argmax with optional exact
+// softcap (`softcap > 0 ? softcap * tanh(clamp(x / softcap, -20, 20)) : x`)
+// returning `[M]` int32 without writing `[M, N]` logits to DRAM. Returns
+// nullopt when off-contract or unsupported.
 std::optional<array> quantized_matmul_q4k_argmax(
     const array &x, const array &w, const array &scales, const array &biases,
     float softcap = 0.0f, StreamOrDevice s = {});
+
+// Fused 2-stage zero-DRAM Tiled64 Q4_K (general or uniform `q4ku`,
+// `1 <= M <= 32`, `N % 64 == 0`, `K % 256 == 0`, `1 <= valid_vocab <= N`,
+// `1 <= top_k <= 64`, bfloat16 `x`) softcap + suppressed-token mask +
+// full-vocab online-softmax mass + top-K returning
+// `(top_ids [M, top_k] int32, top_vals [M, top_k] f32, row_masses [M, 3] uint32)`
+// (`uint32`: bit-packed `(max_bits, sum_bits, admissible_count)`)
+// in descending `(val DESC, id ASC)` order for direct consumption by
+// `dflash2_rows_tree_select_sparse`. `suppressed_token == UINT32_MAX` disables
+// token suppression; `valid_vocab == 0` uses full `N`.
+std::optional<std::tuple<array, array, array>> quantized_matmul_q4k_topk64(
+    const array &x, const array &w, const array &scales, const array &biases,
+    int valid_vocab, int top_k, float softcap, uint32_t suppressed_token,
+    StreamOrDevice s = {});
 
 #ifdef MLX_NODE_CUDA_ENABLED
 // Direct FP32-output Tiled64 Q4_K (standard or uniform) matmul on CUDA
@@ -585,6 +678,29 @@ public:
 
 private:
   float softcap_;
+};
+
+class KQuantMatmulQ4KTopK64 : public Primitive {
+public:
+  KQuantMatmulQ4KTopK64(Stream stream, int valid_vocab, int top_k,
+                        float softcap, uint32_t suppressed_token)
+      : Primitive(stream), valid_vocab_(valid_vocab), top_k_(top_k),
+        softcap_(softcap), suppressed_token_(suppressed_token) {}
+
+  void eval_cpu(const std::vector<array> &inputs,
+                std::vector<array> &outputs) override;
+  void eval_gpu(const std::vector<array> &inputs,
+                std::vector<array> &outputs) override;
+
+  DEFINE_NAME(KQuantMatmulQ4KTopK64)
+  bool is_equivalent(const Primitive &other) const override;
+  std::vector<Shape> output_shapes(const std::vector<array> &inputs) override;
+
+private:
+  int valid_vocab_;
+  int top_k_;
+  float softcap_;
+  uint32_t suppressed_token_;
 };
 
 // `x @ w.T` on a Tiled64 weight using pre-quantized `(xq, x_sa, x_ysum)` from

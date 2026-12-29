@@ -299,10 +299,13 @@ impl KVCache {
         })
     }
 
-    /// Grow the buffers so rows `[prev, prev + seq_len)` exist; `k_dtype` /
-    /// `v_dtype` and the head dims describe the row buffers.
-    fn ensure_rows(
-        &mut self,
+    /// Stage buffer growth for rows `[prev, prev + seq_len)` without mutating
+    /// `self`. Returns `Ok(None)` when existing buffers already have enough
+    /// capacity, or `Ok(Some((grown_keys, grown_values)))` with freshly
+    /// allocated/concatenated buffers.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_grown_rows(
+        &self,
         batch_size: i64,
         n_kv_heads: i64,
         seq_len: i32,
@@ -310,7 +313,7 @@ impl KVCache {
         v_head_dim: i64,
         k_dtype: DType,
         v_dtype: DType,
-    ) -> Result<()> {
+    ) -> Result<Option<(MxArray, MxArray)>> {
         let prev = self.offset;
         let next = prev
             .checked_add(seq_len)
@@ -320,7 +323,7 @@ impl KVCache {
             None => true,
         };
         if !needs_grow {
-            return Ok(());
+            return Ok(None);
         }
         // Calculate how many steps we need to allocate
         let step = i64::from(self.step);
@@ -348,9 +351,77 @@ impl KVCache {
 
         // Align to step boundary if needed; only concatenate when growing
         // the buffer (rare!)
-        self.append_rows(keep_rows, new_k, new_v)?;
-        self.pending_rows = 0;
+        let (grown_k, grown_v) = self.build_appended_rows(keep_rows, new_k, new_v)?;
+        Ok(Some((grown_k, grown_v)))
+    }
+
+    /// Grow the buffers so rows `[prev, prev + seq_len)` exist; `k_dtype` /
+    /// `v_dtype` and the head dims describe the row buffers.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_rows(
+        &mut self,
+        batch_size: i64,
+        n_kv_heads: i64,
+        seq_len: i32,
+        k_head_dim: i64,
+        v_head_dim: i64,
+        k_dtype: DType,
+        v_dtype: DType,
+    ) -> Result<()> {
+        if let Some((new_k, new_v)) = self.stage_grown_rows(
+            batch_size, n_kv_heads, seq_len, k_head_dim, v_head_dim, k_dtype, v_dtype,
+        )? {
+            self.keys = Some(new_k);
+            self.values = Some(new_v);
+            self.pending_rows = 0;
+            self.shared_prefix_out.store(false, Ordering::Release);
+        }
         Ok(())
+    }
+
+    /// Stage allocation/growth and copy-on-write detachment into owned local
+    /// `(keys, values)` handles without mutating `self`.
+    ///
+    /// Returns `(next_keys, next_values, grew, clear_shared)` where both
+    /// handles are independent C++ `mlx::core::array` descriptors safe for
+    /// staged `slice_assign_axis_inplace` writes without mutating `self` on
+    /// partial failure.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_rows_for_write(
+        &self,
+        batch_size: i64,
+        n_kv_heads: i64,
+        seq_len: i32,
+        k_head_dim: i64,
+        v_head_dim: i64,
+        k_dtype: DType,
+        v_dtype: DType,
+    ) -> Result<(MxArray, MxArray, bool, bool)> {
+        if let Some((grown_k, grown_v)) = self.stage_grown_rows(
+            batch_size, n_kv_heads, seq_len, k_head_dim, v_head_dim, k_dtype, v_dtype,
+        )? {
+            return Ok((grown_k, grown_v, true, true));
+        }
+        let (Some(cached_keys), Some(cached_values)) = (&self.keys, &self.values) else {
+            return Err(Error::from_reason(
+                "KV cache buffers missing before slice update",
+            ));
+        };
+        if self.shared_prefix_out.load(Ordering::Acquire) {
+            let detached_k = cached_keys.deep_copy()?;
+            let detached_v = cached_values.deep_copy()?;
+            MxArray::eval_arrays(&[&detached_k, &detached_v])?;
+            return Ok((detached_k, detached_v, false, true));
+        }
+        let cloned_k = MxArray::from_handle(
+            unsafe { mlx_sys::mlx_array_clone_handle(cached_keys.as_raw_ptr()) },
+            "kv_cache_slice_assign_clone_k",
+        )?;
+        let cloned_v = MxArray::from_handle(
+            unsafe { mlx_sys::mlx_array_clone_handle(cached_values.as_raw_ptr()) },
+            "kv_cache_slice_assign_clone_v",
+        )?;
+        Ok((cloned_k, cloned_v, false, false))
     }
 
     /// Updates the cache with new keys and values, returning either contiguous
@@ -373,7 +444,13 @@ impl KVCache {
         let next = prev
             .checked_add(seq_len)
             .ok_or_else(|| Error::from_reason("KV cache sequence is too large"))?;
-        self.ensure_rows(
+
+        // Stage allocation/growth and copy-on-write detachment into local
+        // handles without mutating `self`. If either K or V write fails
+        // (including on an empty cache), `self.keys`, `self.values`,
+        // `self.offset`, `self.pending_rows`, and `self.shared_prefix_out`
+        // remain untouched.
+        let (mut next_k, mut next_v, grew, clear_shared) = self.stage_rows_for_write(
             batch_size,
             n_kv_heads,
             seq_len,
@@ -382,71 +459,63 @@ impl KVCache {
             keys.dtype()?,
             values.dtype()?,
         )?;
-        self.detach_shared_buffers_if_needed()?;
-
-        // In-place assignment: write new keys/values to pre-allocated buffer
-        // This is O(N) instead of O(N²) concatenation!
-        self.offset = next;
 
         // On CUDA, MLX's slice_update copies the whole pre-allocated cache buffer
         // on every step; kernels::kv::store_kv_pair writes only the new rows in place.
         let mut stored_in_place = false;
         if crate::accelerator::cuda_ops_available()
-            && let (Some(cached_keys), Some(cached_values)) = (&self.keys, &self.values)
+            && values.ndim()? == 4
+            && values.shape_at(0)? == batch_size
+            && values.shape_at(1)? == n_kv_heads
+            && values.shape_at(2)? == i64::from(seq_len)
             && let Some((new_k, new_v)) =
-                crate::kernels::kv::store_kv_pair(cached_keys, cached_values, keys, values, prev)?
+                crate::kernels::kv::store_kv_pair(&next_k, &next_v, keys, values, prev)?
         {
-            self.keys = Some(new_k);
-            self.values = Some(new_v);
+            next_k = new_k;
+            next_v = new_v;
             stored_in_place = true;
         }
         if !stored_in_place {
-            // Get mutable references and perform TRUE in-place updates
-            // This modifies the pre-allocated buffers directly without creating new arrays!
-            if let Some(cached_keys) = self.keys.as_mut() {
-                cached_keys.slice_assign_axis_inplace(2, prev as i64, self.offset as i64, keys)?;
-            }
-            if let Some(cached_values) = self.values.as_mut() {
-                cached_values.slice_assign_axis_inplace(
-                    2,
-                    prev as i64,
-                    self.offset as i64,
-                    values,
-                )?;
-            }
+            next_k.slice_assign_axis_inplace(2, prev as i64, next as i64, keys)?;
+            next_v.slice_assign_axis_inplace(2, prev as i64, next as i64, values)?;
         }
 
-        // Return slice of buffer containing valid data [0:offset]
+        // Return slice of buffer containing valid data [0:next]
         // This creates new arrays only for the return value
-        let result_keys = self
-            .keys
-            .as_ref()
-            .ok_or_else(|| Error::from_reason("KV cache keys missing after buffer update"))?
-            .slice_axis(2, 0, self.offset as i64)?;
-        let result_values = self
-            .values
-            .as_ref()
-            .ok_or_else(|| Error::from_reason("KV cache values missing after buffer update"))?
-            .slice_axis(2, 0, self.offset as i64)?;
-
-        if self.prefix_len > 0 {
+        let result_keys = next_k.slice_axis(2, 0, next as i64)?;
+        let result_values = next_v.slice_axis(2, 0, next as i64)?;
+        let fetch = if self.prefix_len > 0 {
             let (Some(pk), Some(pv)) = (&self.prefix_keys, &self.prefix_values) else {
                 return Err(Error::from_reason(
                     "KV cache shared prefix buffers missing while prefix_len > 0",
                 ));
             };
-            Ok(KvFetch::Split {
+            KvFetch::Split {
                 prefix_k: pk.clone(),
                 prefix_v: pv.clone(),
                 suffix_k: result_keys,
                 suffix_v: result_values,
-            })
+            }
         } else {
-            Ok(KvFetch::Contiguous {
+            KvFetch::Contiguous {
                 keys: result_keys,
                 values: result_values,
-            })
+            }
+        };
+
+        // Publish updated buffers, offset, and metadata ONLY after BOTH K and V
+        // writes (and view construction) have succeeded.
+        self.keys = Some(next_k);
+        self.values = Some(next_v);
+        self.offset = next;
+        if grew {
+            self.pending_rows = 0;
         }
+        if clear_shared {
+            self.shared_prefix_out.store(false, Ordering::Release);
+        }
+
+        Ok(fetch)
     }
 
     /// Updates the cache with new keys and values, and returns all cached keys/values.
@@ -1830,31 +1899,25 @@ impl KVCache {
         self.pending_rows
     }
 
-    /// Replace the buffers with `buffer[0:keep_rows]` (the whole buffer when
-    /// `None`) followed by `new_k` / `new_v`, or with the new buffers alone
-    /// before the first allocation or when no row is kept.
-    fn append_rows(
-        &mut self,
+    /// Build `buffer[0:keep_rows]` (the whole buffer when `None`) followed by
+    /// `new_k` / `new_v`, or return `(new_k, new_v)` directly before the first
+    /// allocation or when no row is kept, without mutating `self`.
+    fn build_appended_rows(
+        &self,
         keep_rows: Option<i64>,
         new_k: MxArray,
         new_v: MxArray,
-    ) -> Result<()> {
+    ) -> Result<(MxArray, MxArray)> {
         let (Some(cached_keys), Some(cached_values)) = (&self.keys, &self.values) else {
             if self.keys.is_some() {
                 return Err(Error::from_reason(
                     "KV cache values missing while keys are present",
                 ));
             }
-            self.keys = Some(new_k);
-            self.values = Some(new_v);
-            self.shared_prefix_out.store(false, Ordering::Release);
-            return Ok(());
+            return Ok((new_k, new_v));
         };
         if keep_rows == Some(0) {
-            self.keys = Some(new_k);
-            self.values = Some(new_v);
-            self.shared_prefix_out.store(false, Ordering::Release);
-            return Ok(());
+            return Ok((new_k, new_v));
         }
         let keep = |cached: &MxArray| -> Result<MxArray> {
             match keep_rows {
@@ -1865,6 +1928,19 @@ impl KVCache {
         let (kept_keys, kept_values) = (keep(cached_keys)?, keep(cached_values)?);
         let new_keys = MxArray::concatenate(&kept_keys, &new_k, 2)?;
         let new_values = MxArray::concatenate(&kept_values, &new_v, 2)?;
+        Ok((new_keys, new_values))
+    }
+
+    /// Replace the buffers with `buffer[0:keep_rows]` (the whole buffer when
+    /// `None`) followed by `new_k` / `new_v`, or with the new buffers alone
+    /// before the first allocation or when no row is kept.
+    fn append_rows(
+        &mut self,
+        keep_rows: Option<i64>,
+        new_k: MxArray,
+        new_v: MxArray,
+    ) -> Result<()> {
+        let (new_keys, new_values) = self.build_appended_rows(keep_rows, new_k, new_v)?;
         self.keys = Some(new_keys);
         self.values = Some(new_values);
         self.shared_prefix_out.store(false, Ordering::Release);
@@ -2092,22 +2168,28 @@ impl KVCache {
         let abs_arr = MxArray::from_int32(&abs_indices, &[abs_indices.len() as i64])?;
         let gathered_k = k_cache.take(&abs_arr, 2)?;
         let gathered_v = v_cache.take(&abs_arr, 2)?;
-        if let Some(cached_keys) = self.keys.as_mut() {
-            cached_keys.slice_assign_axis_inplace(
-                2,
-                i64::from(local_base),
-                i64::from(local_target),
-                &gathered_k,
-            )?;
-        }
-        if let Some(cached_values) = self.values.as_mut() {
-            cached_values.slice_assign_axis_inplace(
-                2,
-                i64::from(local_base),
-                i64::from(local_target),
-                &gathered_v,
-            )?;
-        }
+        let mut next_k = MxArray::from_handle(
+            unsafe { mlx_sys::mlx_array_clone_handle(k_cache.as_raw_ptr()) },
+            "kv_cache_compact_clone_k",
+        )?;
+        let mut next_v = MxArray::from_handle(
+            unsafe { mlx_sys::mlx_array_clone_handle(v_cache.as_raw_ptr()) },
+            "kv_cache_compact_clone_v",
+        )?;
+        next_k.slice_assign_axis_inplace(
+            2,
+            i64::from(local_base),
+            i64::from(local_target),
+            &gathered_k,
+        )?;
+        next_v.slice_assign_axis_inplace(
+            2,
+            i64::from(local_base),
+            i64::from(local_target),
+            &gathered_v,
+        )?;
+        self.keys = Some(next_k);
+        self.values = Some(next_v);
         self.offset = local_target;
         Ok(())
     }

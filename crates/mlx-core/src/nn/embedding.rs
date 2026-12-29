@@ -205,10 +205,11 @@ impl Embedding {
         }
         if let Some(ref q) = self.quantized_packed {
             // Fast 1-dispatch zero-budget Metal/CUDA path for Q4_K (row-major &
-            // Tiled64, standard Q4_K & uniform Q4_KU). Avoids 3x `take` (which
-            // binds the full packed table against MLX's 50 MB CB budget and
-            // forces CB splits every decode cycle) plus a separate dequantize.
-            let fused_q4k = if (crate::accelerator::metal_ops_available()
+            // Tiled64, standard Q4_K & uniform Q4_KU) and Metal path for IQ4_XS
+            // (row-major & Tiled64). Avoids 3x `take` (which binds the full
+            // packed table against MLX's 50 MB CB budget and forces CB splits
+            // every decode cycle) plus a separate dequantize.
+            let fused_embed = if (crate::accelerator::metal_ops_available()
                 || crate::accelerator::cuda_ops_available())
                 && q.bits == 4
                 && q.group_size == 32
@@ -240,11 +241,40 @@ impl Embedding {
                 } else {
                     None
                 }
+            } else if crate::accelerator::metal_ops_available()
+                && q.bits == 4
+                && q.group_size == 32
+                && matches!(q.mode.as_str(), "iq4xs" | "iq4xs@t64")
+                && let Some(ref biases) = q.biases
+                && matches!(indices.dtype()?, DType::Int32 | DType::Uint32)
+            {
+                let is_tiled64 = q.mode == "iq4xs@t64";
+                let k_i64 = q.weight.shape_at(1)? * 8;
+                if k_i64 > 0 && k_i64 <= i64::from(i32::MAX) && k_i64 % 256 == 0 {
+                    let raw = unsafe {
+                        sys::mlx_iq4xs_embedding_lookup(
+                            indices.as_raw_ptr(),
+                            q.weight.as_raw_ptr(),
+                            q.scales.as_raw_ptr(),
+                            biases.as_raw_ptr(),
+                            is_tiled64,
+                            DType::BFloat16 as i32,
+                            k_i64 as i32,
+                        )
+                    };
+                    if !raw.is_null() {
+                        Some(MxArray::from_handle(raw, "iq4xs_embedding_lookup")?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
                 None
             };
 
-            let gathered = if let Some(mut g) = fused_q4k {
+            let gathered = if let Some(mut g) = fused_embed {
                 if let Some(ref outer) = q.outer_scale {
                     let orig_dt = g.dtype()?;
                     let g_f32 = if orig_dt == DType::Float32 {
@@ -625,8 +655,9 @@ impl Embedding {
             if let Some(dt) = q.output_dtype {
                 return Some(dt);
             }
-            if q.mode == "q4k"
-                || q.mode == "q4k@t64"
+            let base_mode = q.mode.strip_suffix("@t64").unwrap_or(q.mode.as_str());
+            if crate::utils::gguf_kquant::KQuantFormat::from_mlx_mode(base_mode).is_some()
+                || base_mode == "iq3s8"
                 || matches!(q.mode.as_str(), "mxfp4" | "mxfp8" | "nvfp4")
             {
                 return Some(DType::BFloat16);
@@ -1914,5 +1945,165 @@ mod q4k_embed_tests {
         emb_non_uniform.ensure_cuda_device().unwrap();
         assert!(!emb_non_uniform.try_compact_q4k_uniform().unwrap());
         assert!(!emb_non_uniform.is_q4k_uniform());
+    }
+
+    #[test]
+    fn iq4xs_embedding_lookup_zero_ulp_parity_and_expected_dtype() {
+        let vocab = 128usize;
+        let k = 512usize;
+        let mut rng = Rng(0x0010_4A55_9876);
+        let w_cols = k / 8;
+        let s_cols = k / 32;
+        let b_cols = k / 256;
+
+        let w_data: Vec<u32> = (0..(vocab * w_cols)).map(|_| rng.next_u32()).collect();
+        let s_data: Vec<i8> = (0..(vocab * s_cols))
+            .map(|_| ((rng.next_u8() & 0x3f) as i8) - 32)
+            .collect();
+        let b_f16: Vec<u16> = (0..(vocab * b_cols))
+            .map(|i| match i % 17 {
+                0 => 0x0000u16,
+                1 => 0x0001u16,
+                2 => 0x03ffu16,
+                3 => 0x8001u16,
+                _ => {
+                    let mag = ((rng.next_u32() % 1000) as f32) * 1e-4;
+                    let signed = if (rng.next_u8() & 1) == 0 { mag } else { -mag };
+                    f32_to_f16_bits(signed)
+                }
+            })
+            .collect();
+
+        let w_rm = MxArray::from_uint32(&w_data, &[vocab as i64, w_cols as i64]).unwrap();
+        let s_rm = MxArray::from_int8(&s_data, &[vocab as i64, s_cols as i64]).unwrap();
+        let b_rm = MxArray::from_float16(&b_f16, &[vocab as i64, b_cols as i64]).unwrap();
+
+        let tiles = vocab as i64 / 64;
+        let units = k as i64 / 32;
+        let nsb = k as i64 / 256;
+        let w_t64 = w_rm
+            .reshape(&[tiles, 64, units, 4])
+            .unwrap()
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap()
+            .reshape(&[vocab as i64, w_cols as i64])
+            .unwrap();
+        let s_t64 = s_rm
+            .reshape(&[tiles, 64, nsb, 8])
+            .unwrap()
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap()
+            .reshape(&[vocab as i64, s_cols as i64])
+            .unwrap();
+        let b_t64 = b_rm
+            .reshape(&[tiles, 64, nsb, 1])
+            .unwrap()
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap()
+            .reshape(&[vocab as i64, b_cols as i64])
+            .unwrap();
+        MxArray::eval_arrays(&[&w_t64, &s_t64, &b_t64]).unwrap();
+
+        let mut emb_rm = Embedding::new_uninitialized(vocab as u32, k as u32).unwrap();
+        emb_rm
+            .load_quantized_packed(&w_rm, &s_rm, Some(&b_rm), 32, 4, "iq4xs")
+            .unwrap();
+        let mut emb_t64 = Embedding::new_uninitialized(vocab as u32, k as u32).unwrap();
+        emb_t64
+            .load_quantized_packed(&w_t64, &s_t64, Some(&b_t64), 32, 4, "iq4xs@t64")
+            .unwrap();
+
+        assert_eq!(emb_rm.expected_output_dtype(), Some(DType::BFloat16));
+        assert_eq!(emb_t64.expected_output_dtype(), Some(DType::BFloat16));
+
+        if !crate::accelerator::metal_ops_available() {
+            return;
+        }
+
+        let reference_iq4xs = |ids: &MxArray, out_dtype: DType| -> MxArray {
+            let gw = w_rm.take(ids, 0).unwrap();
+            let gs = s_rm.take(ids, 0).unwrap();
+            let gb = b_rm.take(ids, 0).unwrap();
+            let handle = unsafe {
+                sys::mlx_dequantize(
+                    gw.as_raw_ptr(),
+                    gs.as_raw_ptr(),
+                    gb.as_raw_ptr(),
+                    32,
+                    4,
+                    out_dtype as i32,
+                    c"iq4xs".as_ptr(),
+                )
+            };
+            MxArray::from_handle(handle, "ref_iq4xs_dequant").unwrap()
+        };
+
+        let call_iq4xs_embed = |ids: &MxArray,
+                                w: &MxArray,
+                                scales: &MxArray,
+                                biases: &MxArray,
+                                is_tiled64: bool,
+                                out_dtype: DType|
+         -> MxArray {
+            let raw = unsafe {
+                sys::mlx_iq4xs_embedding_lookup(
+                    ids.as_raw_ptr(),
+                    w.as_raw_ptr(),
+                    scales.as_raw_ptr(),
+                    biases.as_raw_ptr(),
+                    is_tiled64,
+                    out_dtype as i32,
+                    k as i32,
+                )
+            };
+            assert!(
+                !raw.is_null(),
+                "mlx_iq4xs_embedding_lookup returned null on Metal"
+            );
+            MxArray::from_handle(raw, "iq4xs_embed_test").unwrap()
+        };
+
+        for &m in &[1usize, 8, 17] {
+            let ids_i32: Vec<i32> = (0..m)
+                .map(|i| {
+                    let raw = ((i * 37 + 5) % vocab) as i32;
+                    if i % 3 == 0 {
+                        raw - (vocab as i32)
+                    } else {
+                        raw
+                    }
+                })
+                .collect();
+            let ids = MxArray::from_int32(&ids_i32, &[m as i64]).unwrap();
+            for &dt in &[DType::BFloat16, DType::Float16, DType::Float32] {
+                let ref_out = reference_iq4xs(&ids, dt);
+                let got_rm = call_iq4xs_embed(&ids, &w_rm, &s_rm, &b_rm, false, dt);
+                let got_t64 = call_iq4xs_embed(&ids, &w_t64, &s_t64, &b_t64, true, dt);
+                assert_bit_exact(&got_rm, &ref_out, dt, &format!("iq4xs_rm M={m} {dt:?}"));
+                assert_bit_exact(&got_t64, &ref_out, dt, &format!("iq4xs_t64 M={m} {dt:?}"));
+            }
+            let ref_bf16 = reference_iq4xs(&ids, DType::BFloat16);
+            assert_bit_exact(
+                &emb_rm.forward(&ids).unwrap(),
+                &ref_bf16,
+                DType::BFloat16,
+                &format!("iq4xs_fwd_rm M={m}"),
+            );
+            assert_bit_exact(
+                &emb_t64.forward(&ids).unwrap(),
+                &ref_bf16,
+                DType::BFloat16,
+                &format!("iq4xs_fwd_t64 M={m}"),
+            );
+        }
+
+        // OOB positive & negative IDs safely zero-fill.
+        let oob_ids = MxArray::from_int32(&[-(vocab as i32) - 1, vocab as i32], &[2]).unwrap();
+        let oob_out = emb_t64.forward(&oob_ids).unwrap();
+        oob_out.eval();
+        assert!(
+            oob_out.to_uint16_native().unwrap().iter().all(|&b| b == 0),
+            "IQ4_XS OOB token IDs must zero-fill output rows safely"
+        );
     }
 }

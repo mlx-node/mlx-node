@@ -431,6 +431,8 @@ export interface PreDispatchAdmission {
 export interface SessionLookupResult {
   session: ChatSession<SessionCapableModel>;
   hit: boolean;
+  /** True when this lookup evicted one or more prior cached sessions and scheduled their disposal. */
+  evicted?: boolean;
 }
 
 interface SessionEntry {
@@ -536,11 +538,10 @@ export class SessionRegistry {
    */
   private readonly permitConsumers = new WeakMap<PreDispatchAdmission, () => boolean>();
   /**
-   * Holds AT MOST ONE entry under the single-warm invariant (see the
-   * module-level rustdoc). `getOrCreate` and `adopt` both clear the
-   * map as part of their contract so a later lookup cannot hand out
-   * a wrapper whose assumed native state has been overwritten by a
-   * turn on another cached entry.
+   * Holds AT MOST ONE entry under the single-warm invariant on non-paged
+   * models (`maxConcurrentDispatches === 1`), or up to `maxConcurrentDispatches`
+   * concurrent warm entries on block-paged continuous-batching models so
+   * parallel stateful chains do not evict each other's warm slots.
    */
   private readonly entries: Map<string, SessionEntry> = new Map();
   /**
@@ -632,42 +633,130 @@ export class SessionRegistry {
     });
   }
 
-  private scheduleDispose(session: ChatSession<SessionCapableModel>): void {
-    if (this.disposalBySession.has(session)) return;
+  private startDispose(session: ChatSession<SessionCapableModel>): Promise<void> {
+    const existing = this.disposalBySession.get(session);
+    if (existing !== undefined) {
+      this.pendingDisposals.add(existing);
+      return existing;
+    }
 
-    const disposal = this.disposeSession(session)
-      .catch((error: unknown) => {
-        console.error('[server] failed to release an evicted chat-session cache owner:', error);
-      })
-      .finally(() => {
-        this.pendingDisposals.delete(disposal);
-        this.disposalBySession.delete(session);
-      });
+    this.failedDisposals.delete(session);
+    let markDone!: () => void;
+    const disposal = new Promise<void>((resolve) => {
+      markDone = resolve;
+    });
     this.disposalBySession.set(session, disposal);
     this.pendingDisposals.add(disposal);
+
+    void (async () => {
+      try {
+        await session.dispose();
+        this.failedDisposals.delete(session);
+      } catch (error) {
+        console.error('[server] failed to release an evicted chat-session cache owner:', error);
+        this.failedDisposals.add(session);
+      } finally {
+        this.pendingDisposals.delete(disposal);
+        if (this.disposalBySession.get(session) === disposal) {
+          this.disposalBySession.delete(session);
+        }
+        markDone();
+      }
+    })();
+
+    return disposal;
+  }
+
+  private scheduleDispose(session: ChatSession<SessionCapableModel>): void {
+    void this.startDispose(session);
   }
 
   /**
    * Dispose one leased session while retaining failed cleanup for a later
-   * registry flush. `ChatSession.dispose()` removes successful owners as it
-   * goes, so a retry only revisits owners whose native release failed.
+   * registry flush, retry, or sweep. `ChatSession.dispose()` removes successful
+   * owners as it goes, so a retry only revisits owners whose native release
+   * failed.
    */
   async disposeSession(session: ChatSession<SessionCapableModel>): Promise<void> {
+    let waited = false;
+    while (true) {
+      const existing = this.disposalBySession.get(session);
+      if (existing === undefined) break;
+      waited = true;
+      await existing;
+    }
+    if (waited && !this.failedDisposals.has(session)) return;
+
+    this.failedDisposals.delete(session);
+    let markDone!: () => void;
+    const done = new Promise<void>((resolve) => {
+      markDone = resolve;
+    });
+    this.disposalBySession.set(session, done);
     try {
       await session.dispose();
       this.failedDisposals.delete(session);
     } catch (error) {
       this.failedDisposals.add(session);
       throw error;
+    } finally {
+      this.pendingDisposals.delete(done);
+      if (this.disposalBySession.get(session) === done) {
+        this.disposalBySession.delete(session);
+      }
+      markDone();
     }
   }
 
-  /** Remove every cached entry except an optional session being leased. */
-  private evictEntriesExcept(keep?: ChatSession<SessionCapableModel>): void {
+  /** True when this registry retains up to `maxConcurrentDispatches` warm sessions (paged continuous-batching models). */
+  private get isMultiWarm(): boolean {
+    return this.maxConcurrentDispatches > 1;
+  }
+
+  /** Remove every cached entry except an optional session being leased. Returns true if any session was scheduled for disposal. */
+  private evictEntriesExcept(keep?: ChatSession<SessionCapableModel>): boolean {
+    let evicted = false;
     for (const entry of this.entries.values()) {
-      if (entry.session !== keep) this.scheduleDispose(entry.session);
+      if (entry.session !== keep) {
+        this.scheduleDispose(entry.session);
+        evicted = true;
+      }
     }
     this.entries.clear();
+    return evicted;
+  }
+
+  /**
+   * Schedule one non-blocking retry for every session currently recorded in
+   * {@link failedDisposals} without touching unrelated in-flight evictions in
+   * {@link pendingDisposals}. Concurrent callers are deduplicated through
+   * {@link disposalBySession}, and each retry is tracked in
+   * {@link pendingDisposals} so teardown flushes still wait for it.
+   */
+  private scheduleFailedDisposalRetries(): void {
+    if (this.failedDisposals.size === 0) return;
+    for (const session of Array.from(this.failedDisposals)) {
+      if (this.disposalBySession.has(session)) continue;
+      this.scheduleDispose(session);
+    }
+  }
+
+  /**
+   * Retry every session currently recorded in {@link failedDisposals} once and
+   * wait only for those retries to settle — never waiting on unrelated
+   * in-flight evictions in {@link pendingDisposals}. Returns immediately when
+   * no failed disposals are owed. Persistent failures remain in
+   * {@link failedDisposals} for a later retry or {@link sweep}.
+   */
+  async retryFailedDisposals(): Promise<void> {
+    if (this.failedDisposals.size === 0) return;
+    const retries: Promise<void>[] = [];
+    for (const session of Array.from(this.failedDisposals)) {
+      if (this.disposalBySession.has(session)) continue;
+      retries.push(this.startDispose(session));
+    }
+    if (retries.length === 0) return;
+    await Promise.all(retries);
   }
 
   /**
@@ -680,9 +769,10 @@ export class SessionRegistry {
   async flushPendingDisposals(): Promise<void> {
     const retried = new Set<ChatSession<SessionCapableModel>>();
     while (true) {
-      const retries = Array.from(this.failedDisposals).filter((session) => !retried.has(session));
+      const retries = Array.from(this.failedDisposals).filter(
+        (session) => !retried.has(session) && !this.disposalBySession.has(session),
+      );
       for (const session of retries) {
-        this.failedDisposals.delete(session);
         retried.add(session);
         this.scheduleDispose(session);
       }
@@ -691,12 +781,18 @@ export class SessionRegistry {
     }
   }
 
+  /** True when at least one previous session disposal failed and still awaits retry. */
+  get hasFailedDisposals(): boolean {
+    return this.failedDisposals.size > 0;
+  }
+
   /**
    * Disposals started but not yet settled — each one is an in-flight
    * native `releaseCacheOwner` round-trip — plus disposals whose initial
    * attempt and bounded retry both failed and remain owed to the native
    * scheduler ({@link failedDisposals}), retried by the next
-   * {@link flushPendingDisposals}. Endpoints await that flush before
+   * {@link retryFailedDisposals}, {@link sweep}, or
+   * {@link flushPendingDisposals}. Endpoints await that flush or retry before
    * leaving the admission lane, but it runs after the response has
    * finished, so an observer keyed on request completion can still beat
    * the release. `adopt`/`drop`/`sweep` schedule synchronously, so once
@@ -978,6 +1074,45 @@ export class SessionRegistry {
     requestedCacheSalt: string | null = null,
   ): SessionLookupResult {
     const requestedCacheSaltFingerprint = fingerprintCacheSalt(requestedCacheSalt);
+    if (this.isMultiWarm) {
+      // Multi-warm path (block-paged models with `maxConcurrentDispatches > 1`):
+      // each native session owns independent refcounted KV blocks, so looking up
+      // one chain must NOT evict peers' warm slots.
+      if (previousResponseId !== null) {
+        const entry = this.entries.get(previousResponseId);
+        if (entry === undefined) {
+          return { session: this.newSession(), hit: false };
+        }
+        if (
+          entry.expiresAt < nowSec() ||
+          entry.instructions !== requestedInstructions ||
+          entry.cacheSaltFingerprint !== requestedCacheSaltFingerprint
+        ) {
+          this.entries.delete(previousResponseId);
+          this.scheduleDispose(entry.session);
+          return { session: this.newSession(), hit: false, evicted: true };
+        }
+        this.entries.delete(previousResponseId);
+        return { session: entry.session, hit: true };
+      }
+
+      const scopedKey = scopePromptCacheKey(promptCacheKey);
+      if (scopedKey !== null) {
+        const now = nowSec();
+        for (const [key, entry] of this.entries) {
+          if (entry.expiresAt < now) continue;
+          if (entry.promptCacheKey === null) continue;
+          if (entry.promptCacheKey !== scopedKey) continue;
+          if (entry.instructions !== requestedInstructions) continue;
+          if (entry.cacheSaltFingerprint !== requestedCacheSaltFingerprint) continue;
+          this.entries.delete(key);
+          return { session: entry.session, hit: true };
+        }
+      }
+
+      return { session: this.newSession(), hit: false };
+    }
+
     // Tier 1: previousResponseId exact match.
     //
     // Every call is about to overwrite native KV state, so drop any
@@ -988,23 +1123,23 @@ export class SessionRegistry {
     if (previousResponseId !== null) {
       const entry = this.entries.get(previousResponseId);
       if (entry === undefined) {
-        this.evictEntriesExcept();
-        return { session: this.newSession(), hit: false };
+        const evicted = this.evictEntriesExcept();
+        return { session: this.newSession(), hit: false, ...(evicted ? { evicted: true } : {}) };
       }
       if (entry.expiresAt < nowSec()) {
-        this.evictEntriesExcept();
-        return { session: this.newSession(), hit: false };
+        const evicted = this.evictEntriesExcept();
+        return { session: this.newSession(), hit: false, ...(evicted ? { evicted: true } : {}) };
       }
       // Prefix-state mismatch forces cold replay so new instructions are
       // re-primed; cache-salt mismatch below likewise prevents a live native
       // request from crossing prefix-cache security domains.
       if (entry.instructions !== requestedInstructions) {
-        this.evictEntriesExcept();
-        return { session: this.newSession(), hit: false };
+        const evicted = this.evictEntriesExcept();
+        return { session: this.newSession(), hit: false, ...(evicted ? { evicted: true } : {}) };
       }
       if (entry.cacheSaltFingerprint !== requestedCacheSaltFingerprint) {
-        this.evictEntriesExcept();
-        return { session: this.newSession(), hit: false };
+        const evicted = this.evictEntriesExcept();
+        return { session: this.newSession(), hit: false, ...(evicted ? { evicted: true } : {}) };
       }
       // Tier-1 hit: clear and hand the session out as a single-use
       // lease so a concurrent second request against the same id
@@ -1012,8 +1147,8 @@ export class SessionRegistry {
       // that even on a prev-id tier-1 MISS we do NOT fall through to
       // tier 2 — see the docstring above for the precedence
       // rationale.
-      this.evictEntriesExcept(entry.session);
-      return { session: entry.session, hit: true };
+      const evicted = this.evictEntriesExcept(entry.session);
+      return { session: entry.session, hit: true, ...(evicted ? { evicted: true } : {}) };
     }
 
     // Tier 2: promptCacheKey scan (only reached when previousResponseId is null).
@@ -1042,16 +1177,16 @@ export class SessionRegistry {
         if (entry.cacheSaltFingerprint !== requestedCacheSaltFingerprint) continue;
         // Tier-2 hit: clear and lease (same single-warm / single-use
         // semantics as tier 1).
-        this.evictEntriesExcept(entry.session);
-        return { session: entry.session, hit: true };
+        const evicted = this.evictEntriesExcept(entry.session);
+        return { session: entry.session, hit: true, ...(evicted ? { evicted: true } : {}) };
       }
     }
 
     // Fall through: fresh session. Clear any leftover entry so a
     // later lookup cannot hand out a wrapper whose assumed state has
     // been overwritten by this dispatch.
-    this.evictEntriesExcept();
-    return { session: this.newSession(), hit: false };
+    const evicted = this.evictEntriesExcept();
+    return { session: this.newSession(), hit: false, ...(evicted ? { evicted: true } : {}) };
   }
 
   /**
@@ -1218,39 +1353,84 @@ export class SessionRegistry {
     instructions: string | null,
     promptCacheKey: string | null | undefined = null,
     cacheSalt: string | null | undefined = null,
-  ): void {
-    // Scope the caller-supplied key BEFORE storing so a later
-    // `getOrCreate` can only resolve entries via the same opt-in +
-    // HMAC path. When tier-2 reuse is disabled (or the key is too
-    // short / absent) `scopePromptCacheKey` returns `null`, which
-    // disables this entry from ever matching a tier-2 lookup — the
-    // raw caller-supplied key is NEVER stored.
-    this.evictEntriesExcept(session);
-    this.entries.set(responseId, {
+  ): boolean {
+    const now = nowSec();
+    const nextEntry: SessionEntry = {
       session,
       instructions,
       cacheSaltFingerprint: fingerprintCacheSalt(cacheSalt),
       promptCacheKey: scopePromptCacheKey(promptCacheKey ?? null),
-      expiresAt: nowSec() + this.ttlSec,
-    });
+      expiresAt: now + this.ttlSec,
+    };
+    if (!this.isMultiWarm) {
+      // Scope the caller-supplied key BEFORE storing so a later
+      // `getOrCreate` can only resolve entries via the same opt-in +
+      // HMAC path. When tier-2 reuse is disabled (or the key is too
+      // short / absent) `scopePromptCacheKey` returns `null`, which
+      // disables this entry from ever matching a tier-2 lookup — the
+      // raw caller-supplied key is NEVER stored.
+      const evicted = this.evictEntriesExcept(session);
+      this.entries.set(responseId, nextEntry);
+      return evicted;
+    }
+
+    let evicted = false;
+    const existing = this.entries.get(responseId);
+    if (existing !== undefined) {
+      this.entries.delete(responseId);
+      if (existing.session !== session) {
+        this.scheduleDispose(existing.session);
+        evicted = true;
+      }
+    }
+    // Avoid aliasing the same ChatSession under two different response ids.
+    for (const [key, entry] of this.entries) {
+      if (entry.session === session) {
+        this.entries.delete(key);
+      }
+    }
+    // Reclaim expired entries first before evicting live peers at capacity.
+    if (this.entries.size >= this.maxConcurrentDispatches) {
+      for (const [key, entry] of this.entries) {
+        if (entry.expiresAt < now) {
+          this.entries.delete(key);
+          this.scheduleDispose(entry.session);
+          evicted = true;
+        }
+      }
+    }
+    if (this.entries.size >= this.maxConcurrentDispatches) {
+      for (const [oldestKey, oldestEntry] of this.entries) {
+        if (this.entries.size < this.maxConcurrentDispatches) break;
+        this.entries.delete(oldestKey);
+        this.scheduleDispose(oldestEntry.session);
+        evicted = true;
+      }
+    }
+    this.entries.set(responseId, nextEntry);
+    return evicted;
   }
 
   /**
    * Remove a session by response id. No-op if the key is not present.
+   * Returns true if an entry was removed and scheduled for disposal.
    */
-  drop(responseId: string): void {
+  drop(responseId: string): boolean {
     const entry = this.entries.get(responseId);
-    if (entry === undefined) return;
+    if (entry === undefined) return false;
     this.entries.delete(responseId);
     this.scheduleDispose(entry.session);
+    return true;
   }
 
   /**
-   * Walk the map and drop the entry if its TTL has expired.
-   * Intended for periodic cleanup via `setInterval`. Under the
-   * single-warm invariant the map holds at most one entry.
+   * Walk the map and drop expired entries, and schedule one non-blocking retry
+   * for any previously failed session disposals so transient release errors do
+   * not strand native KV cache owners during idle or stateless traffic.
+   * Intended for periodic cleanup via `setInterval`.
    */
   sweep(): void {
+    this.scheduleFailedDisposalRetries();
     const cutoff = nowSec();
     for (const [key, entry] of this.entries) {
       if (entry.expiresAt < cutoff) {

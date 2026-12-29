@@ -401,6 +401,27 @@ fn tap_row_count(tap: &MxArray) -> Result<usize> {
     }
 }
 
+/// Slice `taps` (`[T, H]` or `[1, T, H]`) to `[1, keep, expected_hidden]` BF16
+/// per tap layer for batched DFlash2 context fusion (`append_taps_batched_store_multi_with_fused`).
+pub(crate) fn slice_taps_3d_bf16(
+    taps: &[MxArray],
+    keep: usize,
+    expected_taps: usize,
+    expected_hidden: usize,
+) -> Result<Vec<MxArray>> {
+    if expected_taps == 0 || taps.len() != expected_taps {
+        return Err(Error::from_reason(format!(
+            "Muse-Glimmer DFlash2 slice_taps_3d_bf16 expected {expected_taps} taps, got {}",
+            taps.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(expected_taps);
+    for tap in taps {
+        out.push(slice_tap_2d_bf16(tap, keep, expected_hidden)?.expand_dims(0)?);
+    }
+    Ok(out)
+}
+
 /// Normalize a tap tensor (`[T, H]`, `[1, T, H]`, or `[T, 1, H]`) to 2D `[T, H]`.
 fn tap_as_2d(tap: &MxArray, expected_hidden: usize) -> Result<(MxArray, usize)> {
     let ndim = tap.ndim()?;
@@ -484,6 +505,11 @@ impl MuseDflash2Context {
 
     /// Restore a live [`MuseDflash2Context`] at `lineage.len()` by re-projecting
     /// the sliding draft KV ring from a saved 4-bit [`DraftContextWindow`].
+    ///
+    /// Supports both exact-end windows (`saved_window.end() == lineage.len()`)
+    /// and retained rollback windows (`saved_window.begin() <= first &&
+    /// saved_window.end() > lineage.len()`) so live rollbacks never drop DFlash2
+    /// back to autoregressive decoding.
     pub fn restore_from_window(
         config: &DFlash2Config,
         draft: &DFlash2Model,
@@ -491,11 +517,24 @@ impl MuseDflash2Context {
         lineage: &[u32],
         retain_window: bool,
     ) -> Result<Self> {
+        let depth = u32::try_from(lineage.len())
+            .map_err(|_| Error::from_reason("Muse-Glimmer DFlash2 lineage exceeds u32"))?;
         let ring = DFlash2ContextCache::new_with_guard_slots(config, DRAFT_RING_GUARD_SLOTS);
         let cache = DFlash2ContextCache::restore(ring, draft, saved_window, lineage)?;
         let window = if retain_window {
             let mut live = config.context_window()?;
-            live.copy_from(saved_window)?;
+            if saved_window.end() == depth && saved_window.slots() == live.slots() {
+                live.copy_from(saved_window)?;
+            } else {
+                let target_slots = live.slots();
+                let new_begin = saved_window.begin().max(depth.saturating_sub(target_slots));
+                let raw = saved_window.repack_range_bytes(new_begin, depth, target_slots)?;
+                if !live.read_bytes(&raw, new_begin, depth)? {
+                    return Err(Error::from_reason(
+                        "Muse-Glimmer DFlash2 failed to retain repacked draft context window",
+                    ));
+                }
+            }
             Some(live)
         } else {
             None
@@ -1054,6 +1093,26 @@ impl MuseDflash2Context {
         max_len: usize,
     ) -> Result<(MxArray, MxArray)> {
         draft.propose_tree_lattice_arrays(
+            view.embed_tokens,
+            view.lm_head,
+            &mut self.cache,
+            anchor,
+            max_len,
+        )
+    }
+
+    /// Graph-only counterpart to [`Self::propose_tree_lattice`] for single-CB
+    /// merged `DecodeAhead`: never runs hidden synchronous warmup evals during
+    /// graph construction, keeping `pre_propose_handles` rollback sound until
+    /// the caller's single merged `async_eval`.
+    pub fn propose_tree_lattice_graph(
+        &mut self,
+        draft: &DFlash2Model,
+        view: &MuseGlimmerTargetView<'_>,
+        anchor: u32,
+        max_len: usize,
+    ) -> Result<(MxArray, MxArray)> {
+        draft.propose_tree_lattice_arrays_graph_only(
             view.embed_tokens,
             view.lm_head,
             &mut self.cache,

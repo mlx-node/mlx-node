@@ -760,12 +760,14 @@ impl DFlash2Model {
 
     /// Compiled Metal solo `fuse_context` (`concat 5 taps` + `fc` + `hidden_norm`)
     /// plus 5L context K/V projection (`k_proj`/`v_proj` or merged `context_kv` +
-    /// `k_norm` + `RoPE`) in ONE shapeless compiled graph invocation (`1..=merged_rows`).
+    /// `k_norm` + `RoPE`) in ONE shapeless compiled graph invocation (`1..=merged_rows`),
+    /// returning both the per-layer `(k, v)` pairs and the already-computed
+    /// `fused` (`[1, rows, H]`) tensor with zero extra compute.
     pub(super) fn fuse_and_project_context_compiled_metal(
         &self,
         taps: &[MxArray],
         base: i32,
-    ) -> Result<Option<Vec<(MxArray, MxArray)>>> {
+    ) -> Result<Option<(Vec<(MxArray, MxArray)>, MxArray)>> {
         let num_taps = taps.len();
         if self.compiled.disabled.load(Ordering::Relaxed)
             || !self.execution_policy.compile_draft()
@@ -821,14 +823,20 @@ impl DFlash2Model {
             1,
             num_taps,
         );
-        let n_outputs = self.layers.len() * 2;
+        let n_outputs = self.layers.len() * 2 + 1;
         let mut builder = |args: &[MxArray]| -> Result<Vec<MxArray>> {
             let tap_refs: Vec<&MxArray> = args[..num_taps].iter().collect();
             let cat = MxArray::concatenate_many(tap_refs, Some(2))?;
             let fused = self.hidden_norm.forward(&self.fc.forward(&cat)?)?;
-            self.project_context_layers_for_compiled(&fused, Some(&args[num_taps]), use_merged_kv)
+            let mut out = self.project_context_layers_for_compiled(
+                &fused,
+                Some(&args[num_taps]),
+                use_merged_kv,
+            )?;
+            out.push(fused);
+            Ok(out)
         };
-        let Some(outputs) = crate::compiled_graph::invoke_compiled_graph_with_mode(
+        let Some(mut outputs) = crate::compiled_graph::invoke_compiled_graph_with_mode(
             fn_id,
             &inputs,
             n_outputs,
@@ -839,25 +847,30 @@ impl DFlash2Model {
         else {
             return Ok(None);
         };
+        let fused = outputs.pop().ok_or_else(|| {
+            Error::from_reason("compiled solo context graph missing fused output")
+        })?;
         let mut pairs = Vec::with_capacity(self.layers.len());
         let mut iter = outputs.into_iter();
         while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
             pairs.push((k, v));
         }
-        Ok(Some(pairs))
+        Ok(Some((pairs, fused)))
     }
 
     /// Compiled Metal batched `fuse_context_batched` + all-layer context K/V
     /// projection + 1-dispatch per-token `RoPE` across `N in 2..=16` lanes
     /// (`total_keep <= 32`) in ONE shapeless compiled graph invocation.
     ///
-    /// Returns `Ok(Some(outputs))` holding `[k_0, v_0, ..., k_{L-1}, v_{L-1}]`
-    /// where every `k_i` and `v_i` has shape `[1, HK, total_keep, D]`.
+    /// Returns `Ok(Some((outputs, fused_all)))` where `outputs` holds
+    /// `[k_0, v_0, ..., k_{L-1}, v_{L-1}]` (`[1, HK, total_keep, D]` each) and
+    /// `fused_all` is the already-computed `[1, total_keep, H]` tensor
+    /// returned directly from the compiled graph with zero extra compute.
     pub(super) fn fuse_and_project_context_compiled_batched_metal(
         &self,
         lane_taps: &[&[MxArray]],
         segments: &[(i32, usize)],
-    ) -> Result<Option<Vec<MxArray>>> {
+    ) -> Result<Option<(Vec<MxArray>, MxArray)>> {
         let n = lane_taps.len();
         let num_taps = self.config.target_layers.len();
         if self.compiled.disabled.load(Ordering::Relaxed)
@@ -952,7 +965,7 @@ impl DFlash2Model {
             inputs.extend(taps.iter());
         }
         inputs.push(&token_offsets);
-        let n_outputs = self.layers.len() * 2;
+        let n_outputs = self.layers.len() * 2 + 1;
         let fn_id = compiled_context_fn_id(
             self.compiled.id,
             true,
@@ -972,9 +985,15 @@ impl DFlash2Model {
             }
             let stacked = MxArray::concatenate_many(lane_concat.iter().collect(), Some(1))?;
             let fused = self.hidden_norm.forward(&self.fc.forward(&stacked)?)?;
-            self.project_context_layers_per_token_rope(&fused, &args[offsets_arg], use_merged_kv)
+            let mut out = self.project_context_layers_per_token_rope(
+                &fused,
+                &args[offsets_arg],
+                use_merged_kv,
+            )?;
+            out.push(fused);
+            Ok(out)
         };
-        let Some(outputs) = crate::compiled_graph::invoke_compiled_graph_with_mode(
+        let Some(mut outputs) = crate::compiled_graph::invoke_compiled_graph_with_mode(
             fn_id,
             &inputs,
             n_outputs,
@@ -985,7 +1004,10 @@ impl DFlash2Model {
         else {
             return Ok(None);
         };
-        Ok(Some(outputs))
+        let fused_all = outputs.pop().ok_or_else(|| {
+            Error::from_reason("compiled batched context graph missing fused output")
+        })?;
+        Ok(Some((outputs, fused_all)))
     }
 
     /// Append optional `(mask, broadcast_mask)` and per-layer
@@ -1170,6 +1192,8 @@ impl DFlash2Model {
                     pending.ok_or_else(|| Error::from_reason("compiled draft has no layers"))?;
                 let hidden = output.hidden_and_normalized(&self.norm)?.1;
                 let draft_hidden = hidden.slice_axis(1, 1, rows)?;
+                let mut confidence = None;
+                let anchor = args[0].slice_axis(1, 0, 1)?.reshape(&[1])?;
                 let logits = if let Some(head) = draft_head {
                     head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?
                 } else if self.compiled.project_proposals_only
@@ -1192,8 +1216,6 @@ impl DFlash2Model {
                     };
                     full_logits.slice_axis(1, 1, rows)?
                 };
-                let mut confidence = None;
-                let anchor = args[0].slice_axis(1, 0, 1)?.reshape(&[1])?;
                 let (path, _) = self.selector.select_with_anchor(
                     &draft_hidden,
                     &logits,
@@ -1354,6 +1376,7 @@ impl DFlash2Model {
                     pending.ok_or_else(|| Error::from_reason("compiled draft has no layers"))?;
                 let hidden = output.hidden_and_normalized(&self.norm)?.1;
                 let draft_hidden = hidden.slice_axis(1, 1, 1 + head_rows)?;
+                let mut confidence = None;
                 let logits = if let Some(head) = draft_head {
                     head.forward_proposal_logits(&hidden, &draft_hidden, 1, 1 + head_rows)?
                 } else if crate::accelerator::cuda_ops_available() {
@@ -1366,7 +1389,6 @@ impl DFlash2Model {
                         .forward_logits(&hidden)?
                         .slice_axis(1, 1, 1 + head_rows)?
                 };
-                let mut confidence = None;
                 let (path, _) = self.selector.select_with_anchor(
                     &draft_hidden,
                     &logits,
@@ -1509,6 +1531,7 @@ impl DFlash2Model {
                 pending.ok_or_else(|| Error::from_reason("compiled draft has no layers"))?;
             let hidden = output.hidden_and_normalized(&self.norm)?.1;
             let draft_hidden = hidden.slice_axis(1, 1, rows)?;
+            let anchor = args[0].slice_axis(1, 0, 1)?.reshape(&[1])?;
             let logits = if let Some(head) = draft_head {
                 head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?
             } else if self.compiled.project_proposals_only
@@ -1530,7 +1553,6 @@ impl DFlash2Model {
                 };
                 full_logits.slice_axis(1, 1, rows)?
             };
-            let anchor = args[0].slice_axis(1, 0, 1)?.reshape(&[1])?;
             let (candidates, scores) = self.selector.select_lattice_arrays(
                 &draft_hidden,
                 &logits,
@@ -2140,7 +2162,6 @@ impl DFlash2Model {
         let len_i64 = length as i64;
         let top_k = self.selector.top_k;
         let k_i64 = top_k as i64;
-        let rank_i64 = self.selector.rank as i64;
         let logits_vocab = logits.shape_at(2)? as usize;
         let active_vocab = self
             .selector
@@ -2168,6 +2189,7 @@ impl DFlash2Model {
             let unary = active_logits.take_along_axis(&candidates, -1)?;
             (candidates, unary)
         };
+        let rank_i64 = self.selector.rank as i64;
         let all_candidates = if all_candidates.dtype()? == DType::Int32 {
             all_candidates
         } else {

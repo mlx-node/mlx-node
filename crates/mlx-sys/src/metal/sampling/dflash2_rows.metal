@@ -1974,6 +1974,197 @@ inline bool tree_reject_candidates(
   return false;
 }
 
+// Shared top-K -> top-p -> min-p -> temperature softmax -> multi-child
+// rejection sampling without replacement core shared by both the dense
+// `dflash2_rows_tree_select_impl` kernel and the zero-DRAM sparse
+// `dflash2_rows_tree_select_sparse` kernel.
+template <typename KeysBuf, typename IdsBuf, typename KeptBuf, typename WeightsBuf>
+inline void tree_select_from_sorted_topk(
+    uint count,
+    uint row_index,
+    device const int *candidate_ids,
+    device const float *candidate_probabilities,
+    device const int *child_draws,
+    device const float *child_uniforms,
+    device const float *residual_uniforms,
+    device int *drawn_tokens,
+    constant Dflash2RowsParams &params,
+    KeysBuf keys,
+    IdsBuf ids,
+    KeptBuf kept_flags,
+    WeightsBuf weights) {
+  if (count == 0u) {
+    drawn_tokens[row_index] = -1;
+    return;
+  }
+
+  float cumulative = 0.0f;
+  for (uint end = count; end > 0u;) {
+    uint begin = end - 1u;
+    while (begin > 0u && keys[begin - 1u] == keys[end - 1u])
+      --begin;
+    for (uint index = begin; index < end; ++index) {
+      cumulative += exp(key_logit(keys[index]));
+      kept_flags[index] = (params.filters & DFLASH2_ROWS_TOP_P) == 0u ||
+                                  cumulative > params.top_p_threshold
+                              ? 1u
+                              : 0u;
+    }
+    end = begin;
+  }
+  uint first = count;
+  for (uint index = count; index > 0u; --index)
+    first = kept_flags[index - 1u] ? index - 1u : first;
+  if ((params.filters & DFLASH2_ROWS_MIN_P) != 0u && first < count) {
+    const float limit = key_logit(keys[first]) + log(params.min_p);
+    for (uint index = first + 1u; index < count; ++index)
+      if (key_logit(keys[index]) < limit)
+        kept_flags[index] = 0u;
+  }
+  float peak = -INFINITY;
+  uint kept = 0u;
+  for (uint index = 0u; index < count; ++index)
+    if (kept_flags[index]) {
+      peak = max(peak, key_logit(keys[index]) * params.inverse_temperature);
+      ++kept;
+    }
+  if (kept == 0u) {
+    drawn_tokens[row_index] = -1;
+    return;
+  }
+  float total = 0.0f;
+  for (uint index = 0u; index < count; ++index) {
+    const float weight =
+        kept_flags[index]
+            ? exp(key_logit(keys[index]) * params.inverse_temperature - peak)
+            : 0.0f;
+    weights[index] = weight;
+    total += weight;
+  }
+  if (!(total > 0.0f) || !(total < INFINITY)) {
+    drawn_tokens[row_index] = -1;
+    return;
+  }
+  uint best = first;
+  for (uint index = 0u; index < count; ++index) {
+    weights[index] /= total;
+    if (kept_flags[index] &&
+        (weights[index] > weights[best] ||
+         (weights[index] == weights[best] && ids[index] < ids[best]))) {
+      best = index;
+    }
+  }
+  const uint best_id = ids[best];
+  const float uniform = residual_uniforms[row_index];
+  const uint cand_count = min(params.candidates, DFLASH2_ROWS_MAX_CANDIDATES);
+  device const int *row_draws =
+      child_draws + ulong(row_index) * DFLASH2_ROWS_TREE_CHILDREN;
+
+  if (cand_count > 0u && row_draws[0] >= 0 && uint(row_draws[0]) < cand_count) {
+    device const int *candidates =
+        candidate_ids + ulong(row_index) * params.candidates;
+    device const float *probabilities =
+        candidate_probabilities + ulong(row_index) * params.candidates;
+    device const float *row_child_uniforms =
+        child_uniforms + ulong(row_index) * DFLASH2_ROWS_TREE_CHILDREN;
+    float p[DFLASH2_ROWS_MAX_CANDIDATES];
+    float q[DFLASH2_ROWS_MAX_CANDIDATES];
+    uint seen_ids[DFLASH2_ROWS_MAX_CANDIDATES];
+    uint seen_count = 0u;
+    for (uint i = 0u; i < cand_count; ++i) {
+      p[i] = 0.0f;
+      q[i] = 0.0f;
+      const int id = candidates[i];
+      const float qi = probabilities[i];
+      if (id < 0 || uint(id) >= params.vocabulary || !(qi > 0.0f) || !isfinite(qi))
+        continue;
+      bool dup = false;
+      for (uint prev = 0u; prev < seen_count; ++prev) {
+        if (seen_ids[prev] == uint(id)) {
+          dup = true;
+          break;
+        }
+      }
+      if (dup)
+        continue;
+      seen_ids[seen_count++] = uint(id);
+      q[i] = qi;
+      for (uint k = 0u; k < count; ++k) {
+        if (kept_flags[k] == 1u && int(ids[k]) == id) {
+          p[i] = weights[k];
+          kept_flags[k] = 2u;
+          break;
+        }
+      }
+    }
+    float outside_orig = 0.0f;
+    for (uint k = 0u; k < count; ++k) {
+      if (kept_flags[k] == 1u)
+        outside_orig += weights[k];
+    }
+    float outside = outside_orig;
+    uint selected_token = ROWS_NO_TOKEN;
+    if (tree_reject_candidates(p, q, outside, candidates, cand_count, row_draws,
+                               row_child_uniforms, selected_token)) {
+      drawn_tokens[row_index] = int(selected_token);
+      return;
+    }
+    float inside = 0.0f;
+    for (uint i = 0u; i < cand_count; ++i)
+      inside += p[i];
+    const float point = uniform * (inside + outside);
+    float walked = 0.0f;
+    uint last_cand = DFLASH2_ROWS_MAX_CANDIDATES;
+    for (uint i = 0u; i < cand_count; ++i) {
+      if (!(p[i] > 0.0f))
+        continue;
+      last_cand = i;
+      walked += p[i];
+      if (walked > point) {
+        drawn_tokens[row_index] = candidates[i];
+        return;
+      }
+    }
+    if (!(outside > 0.0f) || !(outside_orig > 0.0f)) {
+      drawn_tokens[row_index] =
+          last_cand < DFLASH2_ROWS_MAX_CANDIDATES ? candidates[last_cand]
+                                                  : int(best_id);
+      return;
+    }
+    const float out_target = max(point - walked, 0.0f) / outside * outside_orig;
+    float out_walked = 0.0f;
+    uint out_token = ROWS_NO_TOKEN;
+    for (uint k = 0u; k < count; ++k) {
+      if (kept_flags[k] != 1u || !(weights[k] > 0.0f))
+        continue;
+      out_token = ids[k];
+      out_walked += weights[k];
+      if (out_walked > out_target)
+        break;
+    }
+    drawn_tokens[row_index] =
+        out_token == ROWS_NO_TOKEN ? int(best_id) : int(out_token);
+    return;
+  }
+
+  float weight_sum = 0.0f;
+  for (uint k = 0u; k < count; ++k)
+    if (kept_flags[k])
+      weight_sum += weights[k];
+  const float target = uniform * weight_sum;
+  float walked = 0.0f;
+  uint token = best_id;
+  for (uint k = 0u; k < count; ++k) {
+    if (!kept_flags[k] || !(weights[k] > 0.0f))
+      continue;
+    token = ids[k];
+    walked += weights[k];
+    if (walked > target)
+      break;
+  }
+  drawn_tokens[row_index] = int(token);
+}
+
 // One 1024-thread group per tree row for top_k in 1..=256.
 template <typename LogitT>
 kernel void dflash2_rows_tree_select_impl(
@@ -2025,183 +2216,89 @@ kernel void dflash2_rows_tree_select_impl(
   }
   if (thread_index != 0)
     return;
-  if (count == 0) {
-    drawn_tokens[row_index] = -1;
-    return;
-  }
-
-  float cumulative = 0.0f;
-  for (uint end = count; end > 0;) {
-    uint begin = end - 1;
-    while (begin > 0 && scratch.keys[begin - 1] == scratch.keys[end - 1])
-      --begin;
-    for (uint index = begin; index < end; ++index) {
-      cumulative += exp(key_logit(scratch.keys[index]));
-      scratch.kept[index] = (params.filters & DFLASH2_ROWS_TOP_P) == 0u ||
-                                    cumulative > params.top_p_threshold
-                                ? 1u
-                                : 0u;
-    }
-    end = begin;
-  }
-  uint first = count;
-  for (uint index = count; index > 0; --index)
-    first = scratch.kept[index - 1] ? index - 1 : first;
-  if ((params.filters & DFLASH2_ROWS_MIN_P) != 0u && first < count) {
-    const float limit = key_logit(scratch.keys[first]) + log(params.min_p);
-    for (uint index = first + 1; index < count; ++index)
-      if (key_logit(scratch.keys[index]) < limit)
-        scratch.kept[index] = 0;
-  }
-  float peak = -INFINITY;
-  uint kept = 0;
-  for (uint index = 0; index < count; ++index)
-    if (scratch.kept[index]) {
-      peak = max(peak, key_logit(scratch.keys[index]) * params.inverse_temperature);
-      ++kept;
-    }
-  if (kept == 0) {
-    drawn_tokens[row_index] = -1;
-    return;
-  }
-  float total = 0.0f;
-  for (uint index = 0; index < count; ++index) {
-    const float weight =
-        scratch.kept[index]
-            ? exp(key_logit(scratch.keys[index]) * params.inverse_temperature - peak)
-            : 0.0f;
-    scratch.weights[index] = weight;
-    total += weight;
-  }
-  if (!(total > 0.0f) || !(total < INFINITY)) {
-    drawn_tokens[row_index] = -1;
-    return;
-  }
-  uint best = first;
-  for (uint index = 0; index < count; ++index) {
-    scratch.weights[index] /= total;
-    if (scratch.kept[index] &&
-        (scratch.weights[index] > scratch.weights[best] ||
-         (scratch.weights[index] == scratch.weights[best] &&
-          scratch.ids[index] < scratch.ids[best]))) {
-      best = index;
-    }
-  }
-  const uint best_id = scratch.ids[best];
-  const float uniform = residual_uniforms[row_index];
-  const uint cand_count = min(params.candidates, DFLASH2_ROWS_MAX_CANDIDATES);
-  device const int *row_draws =
-      child_draws + ulong(row_index) * DFLASH2_ROWS_TREE_CHILDREN;
-
-  if (cand_count > 0u && row_draws[0] >= 0 && uint(row_draws[0]) < cand_count) {
-    device const int *candidates =
-        candidate_ids + ulong(row_index) * params.candidates;
-    device const float *probabilities =
-        candidate_probabilities + ulong(row_index) * params.candidates;
-    device const float *row_child_uniforms =
-        child_uniforms + ulong(row_index) * DFLASH2_ROWS_TREE_CHILDREN;
-    float p[DFLASH2_ROWS_MAX_CANDIDATES];
-    float q[DFLASH2_ROWS_MAX_CANDIDATES];
-    uint seen_ids[DFLASH2_ROWS_MAX_CANDIDATES];
-    uint seen_count = 0u;
-    for (uint i = 0; i < cand_count; ++i) {
-      p[i] = 0.0f;
-      q[i] = 0.0f;
-      const int id = candidates[i];
-      const float qi = probabilities[i];
-      if (id < 0 || uint(id) >= params.vocabulary || !(qi > 0.0f) || !isfinite(qi))
-        continue;
-      bool dup = false;
-      for (uint prev = 0; prev < seen_count; ++prev) {
-        if (seen_ids[prev] == uint(id)) {
-          dup = true;
-          break;
-        }
-      }
-      if (dup)
-        continue;
-      seen_ids[seen_count++] = uint(id);
-      q[i] = qi;
-      for (uint k = 0; k < count; ++k) {
-        if (scratch.kept[k] == 1u && int(scratch.ids[k]) == id) {
-          p[i] = scratch.weights[k];
-          scratch.kept[k] = 2u;
-          break;
-        }
-      }
-    }
-    float outside_orig = 0.0f;
-    for (uint k = 0; k < count; ++k) {
-      if (scratch.kept[k] == 1u)
-        outside_orig += scratch.weights[k];
-    }
-    float outside = outside_orig;
-    uint selected_token = ROWS_NO_TOKEN;
-    if (tree_reject_candidates(p, q, outside, candidates, cand_count, row_draws,
-                               row_child_uniforms, selected_token)) {
-      drawn_tokens[row_index] = int(selected_token);
-      return;
-    }
-    float inside = 0.0f;
-    for (uint i = 0; i < cand_count; ++i)
-      inside += p[i];
-    const float point = uniform * (inside + outside);
-    float walked = 0.0f;
-    uint last_cand = DFLASH2_ROWS_MAX_CANDIDATES;
-    for (uint i = 0; i < cand_count; ++i) {
-      if (!(p[i] > 0.0f))
-        continue;
-      last_cand = i;
-      walked += p[i];
-      if (walked > point) {
-        drawn_tokens[row_index] = candidates[i];
-        return;
-      }
-    }
-    if (!(outside > 0.0f) || !(outside_orig > 0.0f)) {
-      drawn_tokens[row_index] =
-          last_cand < DFLASH2_ROWS_MAX_CANDIDATES ? candidates[last_cand]
-                                                  : int(best_id);
-      return;
-    }
-    const float out_target = max(point - walked, 0.0f) / outside * outside_orig;
-    float out_walked = 0.0f;
-    uint out_token = ROWS_NO_TOKEN;
-    for (uint k = 0; k < count; ++k) {
-      if (scratch.kept[k] != 1u || !(scratch.weights[k] > 0.0f))
-        continue;
-      out_token = scratch.ids[k];
-      out_walked += scratch.weights[k];
-      if (out_walked > out_target)
-        break;
-    }
-    drawn_tokens[row_index] =
-        out_token == ROWS_NO_TOKEN ? int(best_id) : int(out_token);
-    return;
-  }
-
-  float weight_sum = 0.0f;
-  for (uint k = 0; k < count; ++k)
-    if (scratch.kept[k])
-      weight_sum += scratch.weights[k];
-  const float target = uniform * weight_sum;
-  float walked = 0.0f;
-  uint token = best_id;
-  for (uint k = 0; k < count; ++k) {
-    if (!scratch.kept[k] || !(scratch.weights[k] > 0.0f))
-      continue;
-    token = scratch.ids[k];
-    walked += scratch.weights[k];
-    if (walked > target)
-      break;
-  }
-  drawn_tokens[row_index] = int(token);
+  tree_select_from_sorted_topk(
+      count, row_index, candidate_ids, candidate_probabilities, child_draws,
+      child_uniforms, residual_uniforms, drawn_tokens, params,
+      scratch.keys, scratch.ids, scratch.kept, scratch.weights);
 }
 
 template [[host_name("dflash2_rows_tree_select")]] [[kernel]]
 decltype(dflash2_rows_tree_select_impl<float>) dflash2_rows_tree_select_impl<float>;
 template [[host_name("dflash2_rows_tree_select_bf16")]] [[kernel]]
 decltype(dflash2_rows_tree_select_impl<bfloat>) dflash2_rows_tree_select_impl<bfloat>;
+
+struct SparseTreeScratch {
+  uint keys[DFLASH2_ROWS_MAX_TOP_K];
+  uint ids[DFLASH2_ROWS_MAX_TOP_K];
+  uint kept[DFLASH2_ROWS_MAX_TOP_K];
+  float weights[DFLASH2_ROWS_MAX_TOP_K];
+};
+
+// Zero-DRAM sparse multi-child VerifyTree rejection sampling operating
+// exclusively on pre-selected `(top_ids [rows, top_k] i32, top_vals [rows,
+// top_k] f32)` and full-vocab `masses [rows]` (`Dflash2RowsMass`) produced by
+// `q4k_matrix_nax_topk64` (1 simdgroup = 32 threads per row).
+kernel void dflash2_rows_tree_select_sparse(
+    device const int *top_ids [[buffer(0)]],
+    device const float *top_vals [[buffer(1)]],
+    device const Dflash2RowsMass *masses [[buffer(2)]],
+    device const int *candidate_ids [[buffer(3)]],
+    device const float *candidate_probabilities [[buffer(4)]],
+    device const int *child_draws [[buffer(5)]],
+    device const float *child_uniforms [[buffer(6)]],
+    device const float *residual_uniforms [[buffer(7)]],
+    device int *drawn_tokens [[buffer(8)]],
+    constant Dflash2RowsParams &params [[buffer(9)]],
+    uint row_index [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+  threadgroup SparseTreeScratch scratch;
+  if (thread_index != 0u)
+    return;
+  const Dflash2RowsMass merged = masses[row_index];
+  if (merged.admitted == 0u || !(merged.sum > 0.0f)) {
+    drawn_tokens[row_index] = -1;
+    return;
+  }
+  const float lse = merged.maximum + log(merged.sum);
+  if (!isfinite(lse)) {
+    drawn_tokens[row_index] = -1;
+    return;
+  }
+  const uint limit = min(min(merged.admitted, params.top_k),
+                         DFLASH2_ROWS_MAX_TOP_K);
+  device const int *row_ids = top_ids + ulong(row_index) * params.top_k;
+  device const float *row_vals = top_vals + ulong(row_index) * params.top_k;
+  uint count = 0u;
+  for (uint i = 0u; i < limit; ++i) {
+    const int id_i = row_ids[i];
+    const float raw = row_vals[i];
+    if (id_i < 0 || uint(id_i) >= params.vocabulary || !selectable(raw))
+      continue;
+    const uint key = logit_key(raw - lse);
+    const uint id = uint(id_i);
+    // Insertion sort into `(key DESC, id ASC)` so any tie created by `raw - lse`
+    // rounding matches `dflash2_rows_tree_select`'s exact gather ordering.
+    uint pos = count;
+    while (pos > 0u) {
+      const uint pk = scratch.keys[pos - 1u];
+      const uint pi = scratch.ids[pos - 1u];
+      if (key > pk || (key == pk && id < pi)) {
+        scratch.keys[pos] = pk;
+        scratch.ids[pos] = pi;
+        --pos;
+      } else {
+        break;
+      }
+    }
+    scratch.keys[pos] = key;
+    scratch.ids[pos] = id;
+    ++count;
+  }
+  tree_select_from_sorted_topk(
+      count, row_index, candidate_ids, candidate_probabilities, child_draws,
+      child_uniforms, residual_uniforms, drawn_tokens, params,
+      scratch.keys, scratch.ids, scratch.kept, scratch.weights);
+}
 
 // One 256-thread group per tree row for top_k == 0 (full vocabulary): reuses
 // `dflash2_rows_mass`, optional `dflash2_rows_full_search`, and

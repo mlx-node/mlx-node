@@ -360,27 +360,66 @@ mlx_array* mlx_array_full(const int64_t* shape,
                           mlx_array* value_handle,
                           int32_t dtype,
                           bool has_dtype) {
-  auto value = reinterpret_cast<array*>(value_handle);
-  Shape target_shape = make_shape(shape, ndim);
-  array result =
-      has_dtype ? full(std::move(target_shape), *value, to_mlx_dtype(dtype))
-                : full(std::move(target_shape), *value);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  if (!value_handle || (ndim > 0 && !shape)) {
+    return nullptr;
+  }
+  try {
+    auto value = reinterpret_cast<array*>(value_handle);
+    Shape target_shape = make_shape(shape, ndim);
+    array result =
+        has_dtype ? full(std::move(target_shape), *value, to_mlx_dtype(dtype))
+                  : full(std::move(target_shape), *value);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("mlx_array_full", e.what());
+    std::cerr << "[MLX] mlx_array_full: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("mlx_array_full", "unknown exception");
+    std::cerr << "[MLX] mlx_array_full: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_reshape(mlx_array* handle,
                              const int64_t* shape,
                              size_t ndim) {
-  auto arr = reinterpret_cast<mlx::core::array*>(handle);
-  Shape target_shape = make_shape(shape, ndim);
-  array result = reshape(*arr, std::move(target_shape));
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  if (!handle || (ndim > 0 && !shape)) {
+    return nullptr;
+  }
+  try {
+    auto arr = reinterpret_cast<mlx::core::array*>(handle);
+    Shape target_shape = make_shape(shape, ndim);
+    array result = reshape(*arr, std::move(target_shape));
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("mlx_array_reshape", e.what());
+    std::cerr << "[MLX] mlx_array_reshape: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("mlx_array_reshape", "unknown exception");
+    std::cerr << "[MLX] mlx_array_reshape: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_astype(mlx_array* handle, int32_t dtype) {
-  auto arr = reinterpret_cast<array*>(handle);
-  array result = astype(*arr, to_mlx_dtype(dtype));
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  if (!handle) {
+    return nullptr;
+  }
+  try {
+    auto arr = reinterpret_cast<array*>(handle);
+    array result = astype(*arr, to_mlx_dtype(dtype));
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("mlx_array_astype", e.what());
+    std::cerr << "[MLX] mlx_array_astype: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("mlx_array_astype", "unknown exception");
+    std::cerr << "[MLX] mlx_array_astype: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_view(mlx_array* handle, int32_t dtype) {
@@ -493,14 +532,30 @@ mlx_array* mlx_array_mean(mlx_array* handle,
 mlx_array* mlx_array_stack(mlx_array* const* handles,
                            size_t len,
                            int32_t axis) {
-  std::vector<array> inputs;
-  inputs.reserve(len);
-  for (size_t i = 0; i < len; ++i) {
-    auto arr = reinterpret_cast<array*>(handles[i]);
-    inputs.push_back(*arr);
+  if (len == 0 || !handles) {
+    return nullptr;
   }
-  array result = stack(inputs, axis);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  try {
+    std::vector<array> inputs;
+    inputs.reserve(len);
+    for (size_t i = 0; i < len; ++i) {
+      if (!handles[i]) {
+        return nullptr;
+      }
+      auto arr = reinterpret_cast<array*>(handles[i]);
+      inputs.push_back(*arr);
+    }
+    array result = stack(inputs, axis);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("mlx_array_stack", e.what());
+    std::cerr << "[MLX] mlx_array_stack: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("mlx_array_stack", "unknown exception");
+    std::cerr << "[MLX] mlx_array_stack: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_clip(mlx_array* handle, double lo, double hi) {
@@ -599,10 +654,20 @@ mlx_array* mlx_array_take(mlx_array* handle,
   auto arr = reinterpret_cast<array*>(handle);
   auto idx = reinterpret_cast<array*>(indices_handle);
   if (!arr || !idx) {
-    return 0;
+    return nullptr;
   }
-  array result = take(*arr, *idx, axis);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  try {
+    array result = take(*arr, *idx, axis);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("mlx_array_take", e.what());
+    std::cerr << "[MLX] mlx_array_take: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("mlx_array_take", "unknown exception");
+    std::cerr << "[MLX] mlx_array_take: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_take_along_axis(mlx_array* handle,
@@ -611,10 +676,20 @@ mlx_array* mlx_array_take_along_axis(mlx_array* handle,
   auto arr = reinterpret_cast<array*>(handle);
   auto idx = reinterpret_cast<array*>(indices_handle);
   if (!arr || !idx) {
-    return 0;
+    return nullptr;
   }
-  array result = take_along_axis(*arr, *idx, axis);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  try {
+    array result = take_along_axis(*arr, *idx, axis);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("mlx_array_take_along_axis", e.what());
+    std::cerr << "[MLX] mlx_array_take_along_axis: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("mlx_array_take_along_axis", "unknown exception");
+    std::cerr << "[MLX] mlx_array_take_along_axis: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 // Put values into array at specified indices along an axis
@@ -627,11 +702,20 @@ mlx_array* mlx_array_put_along_axis(mlx_array* handle,
   auto indices = reinterpret_cast<array*>(indices_handle);
   auto values = reinterpret_cast<array*>(values_handle);
   if (!arr || !indices || !values) {
-    return 0;
+    return nullptr;
   }
-
-  array result = mlx::core::put_along_axis(*arr, *indices, *values, axis);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  try {
+    array result = mlx::core::put_along_axis(*arr, *indices, *values, axis);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("mlx_array_put_along_axis", e.what());
+    std::cerr << "[MLX] mlx_array_put_along_axis: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("mlx_array_put_along_axis", "unknown exception");
+    std::cerr << "[MLX] mlx_array_put_along_axis: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_arange(double start,
@@ -666,37 +750,77 @@ mlx_array* mlx_array_slice(mlx_array* handle,
                            const int64_t* starts,
                            const int64_t* stops,
                            size_t ndim) {
-  auto arr = reinterpret_cast<array*>(handle);
-  Shape start_shape = make_shape(starts, ndim);
-  Shape stop_shape = make_shape(stops, ndim);
-  array result = slice(*arr, std::move(start_shape), std::move(stop_shape));
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  if (!handle || (ndim > 0 && (!starts || !stops))) {
+    return nullptr;
+  }
+  try {
+    auto arr = reinterpret_cast<array*>(handle);
+    Shape start_shape = make_shape(starts, ndim);
+    Shape stop_shape = make_shape(stops, ndim);
+    array result = slice(*arr, std::move(start_shape), std::move(stop_shape));
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("mlx_array_slice", e.what());
+    std::cerr << "[MLX] mlx_array_slice: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("mlx_array_slice", "unknown exception");
+    std::cerr << "[MLX] mlx_array_slice: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 // Optimized in-place slice assignment along a single axis - no allocation
-// Modifies src directly
-void mlx_array_slice_assign_axis_inplace(mlx_array* src_handle,
-                                          mlx_array* update_handle,
-                                          size_t axis,
-                                          int64_t start,
-                                          int64_t end) {
-  auto src = reinterpret_cast<array*>(src_handle);
-  auto update = reinterpret_cast<array*>(update_handle);
+// Modifies src directly. Returns true on success, false on invalid arguments or exception.
+bool mlx_array_slice_assign_axis_inplace(mlx_array* src_handle,
+                                         mlx_array* update_handle,
+                                         size_t axis,
+                                         int64_t start,
+                                         int64_t end) {
+  mlx_native_error_slot().clear();
+  if (!src_handle || !update_handle) {
+    mlx_native_error_slot() = "null array handle";
+    mlx_trace_native_error("mlx_array_slice_assign_axis_inplace", "null array handle");
+    return false;
+  }
+  try {
+    auto src = reinterpret_cast<array*>(src_handle);
+    auto update = reinterpret_cast<array*>(update_handle);
 
-  // Access shape directly without allocation
-  const Shape& shape = src->shape();
-  size_t ndim = shape.size();
+    // Access shape directly without allocation
+    const Shape& shape = src->shape();
+    size_t ndim = shape.size();
+    if (axis >= ndim) {
+      std::string msg = "axis " + std::to_string(axis) + " out of range for ndim " +
+                        std::to_string(ndim);
+      mlx_native_error_slot() = msg;
+      mlx_trace_native_error("mlx_array_slice_assign_axis_inplace", msg.c_str());
+      std::cerr << "[MLX] mlx_array_slice_assign_axis_inplace: " << msg << std::endl;
+      return false;
+    }
 
-  // Build start and stop shapes
-  Shape start_shape(ndim, 0);
-  Shape stop_shape = shape;
+    // Build start and stop shapes
+    Shape start_shape(ndim, 0);
+    Shape stop_shape = shape;
 
-  start_shape[axis] = start;
-  stop_shape[axis] = end;
+    start_shape[axis] = start;
+    stop_shape[axis] = end;
 
-  // Perform slice update and modify src in-place
-  array result = slice_update(*src, *update, std::move(start_shape), std::move(stop_shape));
-  src->overwrite_descriptor(result);
+    // Perform slice update and modify src in-place
+    array result = slice_update(*src, *update, std::move(start_shape), std::move(stop_shape));
+    src->overwrite_descriptor(result);
+    return true;
+  } catch (const std::exception& e) {
+    mlx_native_error_slot() = e.what();
+    mlx_trace_native_error("mlx_array_slice_assign_axis_inplace", e.what());
+    std::cerr << "[MLX] mlx_array_slice_assign_axis_inplace: " << e.what() << std::endl;
+    return false;
+  } catch (...) {
+    mlx_native_error_slot() = "unknown exception";
+    mlx_trace_native_error("mlx_array_slice_assign_axis_inplace", "unknown exception");
+    std::cerr << "[MLX] mlx_array_slice_assign_axis_inplace: unknown exception" << std::endl;
+    return false;
+  }
 }
 
 // Optimized slice along a single axis - no allocation for shape access
@@ -705,73 +829,173 @@ mlx_array* mlx_array_slice_axis(mlx_array* src_handle,
                                  size_t axis,
                                  int64_t start,
                                  int64_t end) {
-  auto src = reinterpret_cast<array*>(src_handle);
+  if (!src_handle) {
+    return nullptr;
+  }
+  try {
+    auto src = reinterpret_cast<array*>(src_handle);
 
-  // Access shape directly without allocation
-  const Shape& shape = src->shape();
-  size_t ndim = shape.size();
+    // Access shape directly without allocation
+    const Shape& shape = src->shape();
+    size_t ndim = shape.size();
+    if (axis >= ndim) {
+      mlx_trace_native_error("mlx_array_slice_axis", "axis out of range");
+      std::cerr << "[MLX] mlx_array_slice_axis: axis " << axis
+                << " out of range for ndim " << ndim << std::endl;
+      return nullptr;
+    }
 
-  // Build start and stop shapes
-  Shape start_shape(ndim, 0);
-  Shape stop_shape = shape;
+    // Build start and stop shapes
+    Shape start_shape(ndim, 0);
+    Shape stop_shape = shape;
 
-  start_shape[axis] = start;
-  stop_shape[axis] = end;
+    start_shape[axis] = start;
+    stop_shape[axis] = end;
 
-  // Perform slice and return new array
-  array result = slice(*src, std::move(start_shape), std::move(stop_shape));
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+    // Perform slice and return new array
+    array result = slice(*src, std::move(start_shape), std::move(stop_shape));
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("mlx_array_slice_axis", e.what());
+    std::cerr << "[MLX] mlx_array_slice_axis: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("mlx_array_slice_axis", "unknown exception");
+    std::cerr << "[MLX] mlx_array_slice_axis: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_concatenate(mlx_array* const* handles,
                                  size_t len,
                                  int32_t axis) {
-  std::vector<array> inputs;
-  inputs.reserve(len);
-  for (size_t i = 0; i < len; ++i) {
-    auto arr = reinterpret_cast<array*>(handles[i]);
-    inputs.push_back(*arr);
+  if (len == 0 || !handles) {
+    return nullptr;
   }
-  array result = concatenate(std::move(inputs), axis);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  try {
+    std::vector<array> inputs;
+    inputs.reserve(len);
+    for (size_t i = 0; i < len; ++i) {
+      if (!handles[i]) {
+        return nullptr;
+      }
+      auto arr = reinterpret_cast<array*>(handles[i]);
+      inputs.push_back(*arr);
+    }
+    array result = concatenate(std::move(inputs), axis);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("mlx_array_concatenate", e.what());
+    std::cerr << "[MLX] mlx_array_concatenate: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("mlx_array_concatenate", "unknown exception");
+    std::cerr << "[MLX] mlx_array_concatenate: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_sort(mlx_array* handle, int32_t axis, bool has_axis) {
-  auto arr = reinterpret_cast<array*>(handle);
-  array result = has_axis ? sort(*arr, axis) : sort(*arr);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  if (!handle) {
+    return nullptr;
+  }
+  try {
+    auto arr = reinterpret_cast<array*>(handle);
+    array result = has_axis ? sort(*arr, axis) : sort(*arr);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("mlx_array_sort", e.what());
+    std::cerr << "[MLX] mlx_array_sort: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("mlx_array_sort", "unknown exception");
+    std::cerr << "[MLX] mlx_array_sort: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_argsort(mlx_array* handle, int32_t axis, bool has_axis) {
-  auto arr = reinterpret_cast<array*>(handle);
-  array result = has_axis ? argsort(*arr, axis) : argsort(*arr);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  if (!handle) {
+    return nullptr;
+  }
+  try {
+    auto arr = reinterpret_cast<array*>(handle);
+    array result = has_axis ? argsort(*arr, axis) : argsort(*arr);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("mlx_array_argsort", e.what());
+    std::cerr << "[MLX] mlx_array_argsort: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("mlx_array_argsort", "unknown exception");
+    std::cerr << "[MLX] mlx_array_argsort: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_partition(mlx_array* handle,
                                int32_t kth,
                                int32_t axis,
                                bool has_axis) {
-  auto arr = reinterpret_cast<array*>(handle);
-  array result = has_axis ? partition(*arr, kth, axis) : partition(*arr, kth);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  if (!handle) {
+    return nullptr;
+  }
+  try {
+    auto arr = reinterpret_cast<array*>(handle);
+    array result = has_axis ? partition(*arr, kth, axis) : partition(*arr, kth);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("mlx_array_partition", e.what());
+    std::cerr << "[MLX] mlx_array_partition: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("mlx_array_partition", "unknown exception");
+    std::cerr << "[MLX] mlx_array_partition: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_argpartition(mlx_array* handle,
                                   int32_t kth,
                                   int32_t axis,
                                   bool has_axis) {
-  auto arr = reinterpret_cast<array*>(handle);
-  array result =
-      has_axis ? argpartition(*arr, kth, axis) : argpartition(*arr, kth);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  if (!handle) {
+    return nullptr;
+  }
+  try {
+    auto arr = reinterpret_cast<array*>(handle);
+    array result =
+        has_axis ? argpartition(*arr, kth, axis) : argpartition(*arr, kth);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("mlx_array_argpartition", e.what());
+    std::cerr << "[MLX] mlx_array_argpartition: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("mlx_array_argpartition", "unknown exception");
+    std::cerr << "[MLX] mlx_array_argpartition: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_matmul(mlx_array* lhs, mlx_array* rhs) {
-  auto a = reinterpret_cast<array*>(lhs);
-  auto b = reinterpret_cast<array*>(rhs);
-  array result = matmul(*a, *b);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  if (!lhs || !rhs) {
+    return nullptr;
+  }
+  try {
+    auto a = reinterpret_cast<array*>(lhs);
+    auto b = reinterpret_cast<array*>(rhs);
+    array result = matmul(*a, *b);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("mlx_array_matmul", e.what());
+    std::cerr << "[MLX] mlx_array_matmul: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("mlx_array_matmul", "unknown exception");
+    std::cerr << "[MLX] mlx_array_matmul: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 // Fused matrix multiply-add: D = beta * C + alpha * (A @ B).

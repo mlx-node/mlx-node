@@ -449,6 +449,8 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                     }
                     (suppressed, stops)
                 };
+                let solo_prof = running[item_turn_index].payload.profiler.is_enabled();
+                let verify_t0 = solo_prof.then(Instant::now);
                 let solo_tree_res = {
                     let turn = &mut running[item_turn_index];
                     let token_history = &turn.token_history;
@@ -486,6 +488,14 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                         return Ok((results, 0, 0));
                     }
                     Ok(Some(solo_out)) => {
+                        if let Some(t0) = verify_t0 {
+                            let d = t0.elapsed();
+                            running[item_turn_index]
+                                .payload
+                                .profiler
+                                .record_duration("tree_verify", d);
+                        }
+                        let accept_t0 = solo_prof.then(Instant::now);
                         let ScheduledSoloTreeVerifyResult {
                             tree: tree_out,
                             trailing_empty_row_error,
@@ -619,15 +629,30 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                                     &tokens,
                                 )
                         };
-                        if let Err(error) =
+                        if let Some(t0) = accept_t0 {
+                            let d = t0.elapsed();
+                            running[item_turn_index]
+                                .payload
+                                .profiler
+                                .record_duration("tree_accept", d);
+                        }
+                        let commit_t0 = solo_prof.then(Instant::now);
+                        let commit_res =
                             self.inner.commit_scheduled_solo_verify_tree_with_continue(
                                 seq_id,
                                 keep_nodes,
                                 keep_contiguous,
                                 &tokens,
                                 will_continue,
-                            )
-                        {
+                            );
+                        if let Some(t0) = commit_t0 {
+                            let d = t0.elapsed();
+                            running[item_turn_index]
+                                .payload
+                                .profiler
+                                .record_duration("tree_commit", d);
+                        }
+                        if let Err(error) = commit_res {
                             self.inner.abort_scheduled_solo_verify_tree(seq_id);
                             self.inner.release_scheduled_speculation(seq_id);
                             results.push((
@@ -794,6 +819,10 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                     stop_tokens_per_lane.push(stops);
                 }
 
+                let wave_prof = work
+                    .iter()
+                    .any(|item| running[item.turn_index].payload.profiler.is_enabled());
+                let verify_t0 = wave_prof.then(Instant::now);
                 let multi_tree_res = {
                     let mut by_turn: HashMap<usize, &mut TurnState<ScheduledTurn<B::PrefixState>>> =
                         running.iter_mut().enumerate().collect();
@@ -851,6 +880,18 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                         return Ok((results, 0, 0));
                     }
                     Ok(Some(lane_outputs)) => {
+                        if let Some(t0) = verify_t0 {
+                            let verify_elapsed = t0.elapsed();
+                            for item in &work {
+                                let turn = &mut running[item.turn_index];
+                                if turn.payload.profiler.is_enabled() {
+                                    turn.payload
+                                        .profiler
+                                        .record_duration("tree_verify", verify_elapsed);
+                                }
+                            }
+                        }
+                        let accept_t0 = wave_prof.then(Instant::now);
                         if lane_outputs.len() != work.len() {
                             self.inner.abort_scheduled_multi_lane_verify_tree(&seq_ids);
                             let err_msg = format!(
@@ -1069,6 +1110,19 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                                 will_continue,
                             });
                         }
+                        if let Some(t0) = accept_t0
+                            && !staged.is_empty()
+                        {
+                            let accept_elapsed = t0.elapsed();
+                            for st in &staged {
+                                let turn = &mut running[work[st.work_idx].turn_index];
+                                if turn.payload.profiler.is_enabled() {
+                                    turn.payload
+                                        .profiler
+                                        .record_duration("tree_accept", accept_elapsed);
+                                }
+                            }
+                        }
 
                         let commit_results: Vec<Result<()>> = if staged.is_empty() {
                             Vec::new()
@@ -1084,7 +1138,8 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                                 .collect();
                             let will_continue_flags: Vec<bool> =
                                 staged.iter().map(|st| st.will_continue).collect();
-                            match self
+                            let commit_t0 = wave_prof.then(Instant::now);
+                            let res = match self
                                 .inner
                                 .commit_scheduled_multi_lane_verify_tree_with_continue(
                                     &commit_reqs,
@@ -1101,7 +1156,19 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                                 Err(err) => (0..staged.len())
                                     .map(|_| Err(Error::from_reason(err.reason.clone())))
                                     .collect(),
+                            };
+                            if let Some(t0) = commit_t0 {
+                                let commit_elapsed = t0.elapsed();
+                                for st in &staged {
+                                    let turn = &mut running[work[st.work_idx].turn_index];
+                                    if turn.payload.profiler.is_enabled() {
+                                        turn.payload
+                                            .profiler
+                                            .record_duration("tree_commit", commit_elapsed);
+                                    }
+                                }
                             }
+                            res
                         };
                         crate::array::maybe_clear_cache_for_paged_step(plan.global_step as i32);
 

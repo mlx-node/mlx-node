@@ -833,6 +833,39 @@ impl HybridKVCacheCoordinator {
         first_error.map_or(Ok(released), Err)
     }
 
+    /// True when any KV group currently holds quarantined physical blocks.
+    pub fn has_quarantined_blocks_any(&self) -> bool {
+        (0..self.inner.groups().len()).any(|group_id| {
+            self.adapter(group_id)
+                .is_ok_and(PagedKVCacheAdapter::has_quarantined_blocks)
+        })
+    }
+
+    /// Attempt to drain GPU streams and recover quarantined blocks across every
+    /// KV group that currently pins any. Fast-paths immediately with `Ok(0)`
+    /// when no group has quarantined blocks; when multiple groups pin blocks,
+    /// attempts recovery on every group and propagates the first error if any.
+    pub fn try_recover_quarantined_blocks_all(&mut self) -> std::result::Result<usize, String> {
+        if !self.has_quarantined_blocks_any() {
+            return Ok(0);
+        }
+        let mut freed = 0usize;
+        let mut first_error = None;
+        for group_id in 0..self.inner.groups().len() {
+            let adapter = self.adapter_mut(group_id)?;
+            if !adapter.has_quarantined_blocks() {
+                continue;
+            }
+            match adapter.try_recover_quarantined_blocks() {
+                Ok(count) => freed = freed.saturating_add(count),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(freed), Err)
+    }
+
     /// Test helper: simulate hot-RAM eviction under memory pressure (releasing live requests and
     /// purging hot prefix blocks WITHOUT arming `suppress_cold_restore_once`, which is reserved
     /// for user-triggered `reset_caches()`).

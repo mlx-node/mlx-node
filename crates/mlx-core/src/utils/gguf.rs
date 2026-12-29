@@ -1028,6 +1028,22 @@ pub fn parse_gguf_reader(mut reader: impl Read + Seek) -> Result<GgufFile> {
         });
     }
 
+    // Some GGUF writers (e.g. llama-quantize / Unsloth) emit every tensor with
+    // GGML_MAX_DIMS = 4 padded with trailing 1s (`[K, N, 1, 1]`, `[H, 1, 1, 1]`).
+    // Strip trailing 1s back to canonical rank (matching `ggml_n_dims`) so
+    // `plan_tiled_kquant`, embeddings, norms, and 2-D projections see real ranks.
+    let file_uses_4d_padding = !tensors.is_empty()
+        && tensors.iter().all(|t| t.n_dims == 4)
+        && tensors.iter().any(|t| t.dims[2] == 1 && t.dims[3] == 1);
+    if file_uses_4d_padding {
+        for tensor in &mut tensors {
+            while tensor.dims.len() > 1 && tensor.dims.last() == Some(&1) {
+                tensor.dims.pop();
+            }
+            tensor.n_dims = tensor.dims.len() as u32;
+        }
+    }
+
     // Compute data offset: current position aligned to alignment boundary
     let current_pos = reader
         .stream_position()
@@ -8045,6 +8061,27 @@ fn native_gguf_entry_is_current(
     })
 }
 
+/// Verify that a cached `native-gguf` directory's `config.json` marks the exact
+/// same `"layout": "t64"` prefixes as the current GGUF import plan.
+///
+/// Older cache entries created before 4-D GGUF shape trimming (or under a
+/// different `MLX_DISABLE_KQUANT_TILED` setting) can share the same format
+/// version and source/asset digests while marking `0` t64 prefixes; treating
+/// those entries as stale triggers a clean rebuild instead of failing later in
+/// `GgufCheckpoint::check_asset_config`.
+fn native_gguf_cached_t64_matches(
+    output_dir: &Path,
+    expected_tiled_prefixes: &std::collections::BTreeSet<String>,
+) -> bool {
+    let Ok(bytes) = fs::read(output_dir.join("config.json")) else {
+        return false;
+    };
+    let Ok(config) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    crate::engine::checkpoint_source::t64_prefixes(&config) == *expected_tiled_prefixes
+}
+
 // ── Native GGUF cache sweep (issue 173) ─────────────────────────────────────
 
 /// Minimum age before any sweep decision can delete a cache object. Anything
@@ -10221,36 +10258,56 @@ fn has_gguf_name_token(base_lower: &str, token: &str) -> bool {
     false
 }
 
-/// Deterministic precision tier preference for Muse-Glimmer DFlash companions:
-/// `NVFP4` > `Q8_0`/`Q8` > `BF16` > `F16`/`F32` > `Q4_K_M`/`Q4_K`/`Q4_0` > other.
-fn muse_glimmer_dflash_dtype_tier(path: &Path) -> u8 {
+/// Precision tier preference for Muse-Glimmer DFlash companions:
+/// - Metal (`prefer_q8 = true`): `Q8_0`/`Q8` > `BF16` > `F16`/`F32` > `NVFP4` > `Q4_K_M`/`Q4_K`/`Q4_0` > other.
+/// - CUDA/other (`prefer_q8 = false`): `NVFP4` > `Q8_0`/`Q8` > `BF16` > `F16`/`F32` > `Q4_K_M`/`Q4_K`/`Q4_0` > other.
+fn muse_glimmer_dflash_dtype_tier_for(path: &Path, prefer_q8: bool) -> u8 {
     let name = path
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .to_ascii_lowercase();
     let base = name.strip_suffix(".gguf").unwrap_or(&name);
-    const TIERS: &[&[&str]] = &[
+    const METAL_TIERS: &[&[&str]] = &[
+        &["q8_0", "q8"],
+        &["bf16"],
+        &["f16", "f32"],
+        &["nvfp4"],
+        &["q4_k_m", "q4_k", "q4_0"],
+    ];
+    const CUDA_TIERS: &[&[&str]] = &[
         &["nvfp4"],
         &["q8_0", "q8"],
         &["bf16"],
         &["f16", "f32"],
         &["q4_k_m", "q4_k", "q4_0"],
     ];
-    for (tier, tokens) in TIERS.iter().enumerate() {
+    let tiers = if prefer_q8 { METAL_TIERS } else { CUDA_TIERS };
+    for (tier, tokens) in tiers.iter().enumerate() {
         if tokens.iter().any(|token| has_gguf_name_token(base, token)) {
             return tier as u8;
         }
     }
-    TIERS.len() as u8
+    tiers.len() as u8
+}
+
+/// Backend-aware precision tier preference for Muse-Glimmer DFlash companions:
+/// Metal prefers `Q8_0`/`Q8` > `BF16` > `F16`/`F32` > `NVFP4` > `Q4_*` (fast
+/// load-time `a4g64@t64` requantization); CUDA prefers `NVFP4` > `Q8_0`/`Q8` >
+/// `BF16` > `F16`/`F32` > `Q4_*`.
+fn muse_glimmer_dflash_dtype_tier(path: &Path) -> u8 {
+    let prefer_q8 =
+        crate::accelerator::host_has_metal() && !crate::accelerator::cuda_ops_available();
+    muse_glimmer_dflash_dtype_tier_for(path, prefer_q8)
 }
 
 /// Prefer an explicitly paired draft, then the publisher's shared K-quant
 /// draft. Otherwise scan `parent`, `parent/dflash`, and `parent/draft`
-/// together and pick the unique highest-priority precision tier
-/// (`NVFP4` > `Q8_0`/`Q8` > `BF16` > `F16`/`F32` > `Q4_K_M`/`Q4_K`/`Q4_0` >
-/// other), failing closed on a tie at the best tier. Draft geometry and the
-/// complete tensor inventory are validated before any target import.
+/// together and pick the unique highest-priority precision tier for the active
+/// backend (`Q8_0`/`Q8` > `BF16` > `F16`/`F32` > `NVFP4` > `Q4_*` on Metal;
+/// `NVFP4` > `Q8_0`/`Q8` > `BF16` > `F16`/`F32` > `Q4_*` on CUDA), failing
+/// closed on a tie at the best tier. Draft geometry and the complete tensor
+/// inventory are validated before any target import.
 fn muse_glimmer_native_draft(input: &Path) -> Result<Option<PathBuf>> {
     let parent = input.parent().unwrap_or(Path::new("."));
     let exact = parent.join(format!(
@@ -11459,7 +11516,7 @@ async fn prepare_gguf_assets_in_impl(
             &asset_digest,
             cache_dtype,
             family.required_asset_files(),
-        )
+        ) && native_gguf_cached_t64_matches(dir, &main_plan.tiled_prefixes)
     };
     let checkpoint = |asset_dir: PathBuf| GgufCheckpoint {
         asset_dir,
@@ -12318,6 +12375,88 @@ mod nvfp4_dflash_tests {
     }
 
     #[test]
+    fn muse_glimmer_dflash_dtype_tier_for_matches_backend_order() {
+        let q8 = Path::new("dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf");
+        let q8_short = Path::new("dflash-Muse-Glimmer-1.5-30B-Q8.gguf");
+        let bf16 = Path::new("dflash-Muse-Glimmer-1.5-30B-BF16.gguf");
+        let f16 = Path::new("dflash-Muse-Glimmer-1.5-30B-F16.gguf");
+        let f32 = Path::new("dflash-Muse-Glimmer-1.5-30B-F32.gguf");
+        let nvfp4 = Path::new("dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf");
+        let q4 = Path::new("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf");
+        let other = Path::new("dflash-Muse-Glimmer-1.5-30B-custom.gguf");
+
+        // Metal (`prefer_q8 = true`): Q8_0/Q8 < BF16 < F16/F32 < NVFP4 < Q4_* < other.
+        assert_eq!(muse_glimmer_dflash_dtype_tier_for(q8, true), 0);
+        assert_eq!(muse_glimmer_dflash_dtype_tier_for(q8_short, true), 0);
+        assert_eq!(muse_glimmer_dflash_dtype_tier_for(bf16, true), 1);
+        assert_eq!(muse_glimmer_dflash_dtype_tier_for(f16, true), 2);
+        assert_eq!(muse_glimmer_dflash_dtype_tier_for(f32, true), 2);
+        assert_eq!(muse_glimmer_dflash_dtype_tier_for(nvfp4, true), 3);
+        assert_eq!(muse_glimmer_dflash_dtype_tier_for(q4, true), 4);
+        assert_eq!(muse_glimmer_dflash_dtype_tier_for(other, true), 5);
+
+        // CUDA/non-Metal (`prefer_q8 = false`): NVFP4 < Q8_0/Q8 < BF16 < F16/F32 < Q4_* < other.
+        assert_eq!(muse_glimmer_dflash_dtype_tier_for(nvfp4, false), 0);
+        assert_eq!(muse_glimmer_dflash_dtype_tier_for(q8, false), 1);
+        assert_eq!(muse_glimmer_dflash_dtype_tier_for(q8_short, false), 1);
+        assert_eq!(muse_glimmer_dflash_dtype_tier_for(bf16, false), 2);
+        assert_eq!(muse_glimmer_dflash_dtype_tier_for(f16, false), 3);
+        assert_eq!(muse_glimmer_dflash_dtype_tier_for(f32, false), 3);
+        assert_eq!(muse_glimmer_dflash_dtype_tier_for(q4, false), 4);
+        assert_eq!(muse_glimmer_dflash_dtype_tier_for(other, false), 5);
+    }
+
+    #[test]
+    fn native_gguf_cached_t64_matches_invalidates_stale_zero_t64_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "mlx-native-gguf-t64-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let expected: std::collections::BTreeSet<String> =
+            ["model.layers.0.self_attn.q_proj".to_string()]
+                .into_iter()
+                .collect();
+
+        // Missing config.json -> stale.
+        assert!(!native_gguf_cached_t64_matches(&dir, &expected));
+
+        // Corrupt JSON -> stale.
+        fs::write(dir.join("config.json"), "{not-json").unwrap();
+        assert!(!native_gguf_cached_t64_matches(&dir, &expected));
+
+        // Pre-fix 0-t64 config when plan expects tiled prefixes -> stale.
+        fs::write(
+            dir.join("config.json"),
+            r#"{"quantization":{"model.layers.0.self_attn.q_proj":{"bits":4,"group_size":64,"mode":"q4k"}}}"#,
+        )
+        .unwrap();
+        assert!(!native_gguf_cached_t64_matches(&dir, &expected));
+        assert!(native_gguf_cached_t64_matches(
+            &dir,
+            &std::collections::BTreeSet::new()
+        ));
+
+        // Updated config marking the exact expected t64 prefix -> current.
+        fs::write(
+            dir.join("config.json"),
+            r#"{"quantization":{"model.layers.0.self_attn.q_proj":{"bits":4,"group_size":64,"mode":"q4k","layout":"t64"}}}"#,
+        )
+        .unwrap();
+        assert!(native_gguf_cached_t64_matches(&dir, &expected));
+        assert!(!native_gguf_cached_t64_matches(
+            &dir,
+            &std::collections::BTreeSet::new()
+        ));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn muse_glimmer_native_draft_ranks_nvfp4_first_across_root_and_dflash_subdir() {
         let root = std::env::temp_dir().join(format!(
             "mlx-muse-draft-tier-{}-{}",
@@ -12332,7 +12471,10 @@ mod nvfp4_dflash_tests {
         let dflash_dir = root.join("dflash");
         fs::create_dir_all(&dflash_dir).unwrap();
 
-        // Root has Q4_K_M while dflash/ has NVFP4, Q8_0, BF16: NVFP4 must win.
+        let prefer_q8 =
+            crate::accelerator::host_has_metal() && !crate::accelerator::cuda_ops_available();
+
+        // Root has Q4_K_M while dflash/ has NVFP4, Q8_0, BF16.
         let root_q4 = root.join("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf");
         let sub_q8 = dflash_dir.join("dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf");
         let sub_bf16 = dflash_dir.join("dflash-Muse-Glimmer-1.5-30B-BF16.gguf");
@@ -12342,36 +12484,68 @@ mod nvfp4_dflash_tests {
         fs::copy(&root_q4, &sub_bf16).unwrap();
         fs::copy(&root_q4, &sub_nvfp4).unwrap();
 
-        assert_eq!(
-            muse_glimmer_native_draft(&input).unwrap(),
-            Some(sub_nvfp4.canonicalize().unwrap())
-        );
+        if prefer_q8 {
+            // Metal: Q8_0 > BF16 > NVFP4 > root Q4_K_M.
+            assert_eq!(
+                muse_glimmer_native_draft(&input).unwrap(),
+                Some(sub_q8.canonicalize().unwrap())
+            );
 
-        // Removing NVFP4 falls back to Q8_0 over BF16 and root Q4_K_M.
-        fs::remove_file(&sub_nvfp4).unwrap();
-        assert_eq!(
-            muse_glimmer_native_draft(&input).unwrap(),
-            Some(sub_q8.canonicalize().unwrap())
-        );
+            fs::remove_file(&sub_q8).unwrap();
+            assert_eq!(
+                muse_glimmer_native_draft(&input).unwrap(),
+                Some(sub_bf16.canonicalize().unwrap())
+            );
 
-        // Removing Q8_0 falls back to BF16 over root Q4_K_M.
-        fs::remove_file(&sub_q8).unwrap();
-        assert_eq!(
-            muse_glimmer_native_draft(&input).unwrap(),
-            Some(sub_bf16.canonicalize().unwrap())
-        );
+            fs::remove_file(&sub_bf16).unwrap();
+            assert_eq!(
+                muse_glimmer_native_draft(&input).unwrap(),
+                Some(sub_nvfp4.canonicalize().unwrap())
+            );
 
-        // Tie at the best precision tier (two NVFP4 files across root and dflash/) fails closed.
-        let root_nvfp4 = root.join("dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf");
-        fs::copy(&root_q4, &root_nvfp4).unwrap();
-        fs::copy(&root_q4, &sub_nvfp4).unwrap();
-        let err =
-            muse_glimmer_native_draft(&input).expect_err("tie at NVFP4 tier must fail closed");
-        assert!(
-            err.reason.contains("Ambiguous"),
-            "unexpected error: {}",
-            err.reason
-        );
+            // Tie at the best precision tier (two NVFP4 files across root and dflash/) fails closed.
+            let root_nvfp4 = root.join("dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf");
+            fs::copy(&root_q4, &root_nvfp4).unwrap();
+            let err =
+                muse_glimmer_native_draft(&input).expect_err("tie at NVFP4 tier must fail closed");
+            assert!(
+                err.reason.contains("Ambiguous"),
+                "unexpected error: {}",
+                err.reason
+            );
+        } else {
+            // CUDA / non-Metal: NVFP4 > Q8_0 > BF16 > root Q4_K_M.
+            assert_eq!(
+                muse_glimmer_native_draft(&input).unwrap(),
+                Some(sub_nvfp4.canonicalize().unwrap())
+            );
+
+            // Removing NVFP4 falls back to Q8_0 over BF16 and root Q4_K_M.
+            fs::remove_file(&sub_nvfp4).unwrap();
+            assert_eq!(
+                muse_glimmer_native_draft(&input).unwrap(),
+                Some(sub_q8.canonicalize().unwrap())
+            );
+
+            // Removing Q8_0 falls back to BF16 over root Q4_K_M.
+            fs::remove_file(&sub_q8).unwrap();
+            assert_eq!(
+                muse_glimmer_native_draft(&input).unwrap(),
+                Some(sub_bf16.canonicalize().unwrap())
+            );
+
+            // Tie at the best precision tier (two NVFP4 files across root and dflash/) fails closed.
+            let root_nvfp4 = root.join("dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf");
+            fs::copy(&root_q4, &root_nvfp4).unwrap();
+            fs::copy(&root_q4, &sub_nvfp4).unwrap();
+            let err =
+                muse_glimmer_native_draft(&input).expect_err("tie at NVFP4 tier must fail closed");
+            assert!(
+                err.reason.contains("Ambiguous"),
+                "unexpected error: {}",
+                err.reason
+            );
+        }
 
         fs::remove_dir_all(&root).ok();
     }

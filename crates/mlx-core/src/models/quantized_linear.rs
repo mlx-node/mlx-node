@@ -1484,6 +1484,60 @@ impl LinearProj {
         matches!(self, Self::Quantized(q) if q.supports_int8_prefill())
     }
 
+    /// Whether this projection runs the Apple10+ Metal 4 8-SG `matrix_nax`
+    /// decode kernels (returns `false` on CUDA and non-Apple10 devices).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn supports_metal_matrix_nax(&self) -> bool {
+        self.supports_metal_matrix_nax_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn supports_metal_matrix_nax(&self) -> bool {
+        self.supports_metal_matrix_nax_inner()
+    }
+
+    fn supports_metal_matrix_nax_inner(&self) -> bool {
+        matches!(self, Self::Quantized(q) if q.supports_metal_matrix_nax())
+    }
+
+    /// Fused single-dispatch dual-quant 8-SG `matrix_nax` projection computing
+    /// `concat(a(x), b(x), axis=-1)` for `1 <= M <= 32` BF16 activations on
+    /// Apple10+ Metal 4 for supported Tiled64 pairs (`(q5k, iq3s)`, `(q5k, q4k)`,
+    /// `(q4k, iq3s)`, `(q6k, iq3s)`). Returns `Ok(None)` when off-contract or
+    /// unsupported so callers fall back cleanly.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn dual_matrix_forward(
+        x: &MxArray,
+        a: &LinearProj,
+        b: &LinearProj,
+    ) -> Result<Option<MxArray>> {
+        Self::dual_matrix_forward_inner(x, a, b)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn dual_matrix_forward(
+        x: &MxArray,
+        a: &LinearProj,
+        b: &LinearProj,
+    ) -> Result<Option<MxArray>> {
+        Self::dual_matrix_forward_inner(x, a, b)
+    }
+
+    fn dual_matrix_forward_inner(
+        x: &MxArray,
+        a: &LinearProj,
+        b: &LinearProj,
+    ) -> Result<Option<MxArray>> {
+        match (a, b) {
+            (Self::Quantized(qa), Self::Quantized(qb)) => {
+                QuantizedLinear::dual_matrix_forward(x, qa, qb)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Forward using pre-quantized INT8 activation when supported, else `self.forward(x)`.
     pub(crate) fn forward_int8_prefill_or(
         &self,
@@ -1832,9 +1886,9 @@ impl LinearProj {
         }
     }
 
-    /// Fused 2-stage uniform `q4ku@t64` (`3 <= M <= 32`) GPU argmax with
-    /// optional exact softcap (`softcap > 0.0`) returning `[M]` Int32 token IDs
-    /// directly without materializing `[M, N]` logits in DRAM.
+    /// Fused 2-stage `q4k@t64` (general or uniform `q4ku`, `1 <= M <= 32`) GPU
+    /// argmax with optional exact softcap (`softcap > 0.0`) returning `[M]`
+    /// Int32 token IDs directly without materializing `[M, N]` logits in DRAM.
     #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn try_q4k_head_argmax(&self, x: &MxArray, softcap: f32) -> Result<Option<MxArray>> {
         self.try_q4k_head_argmax_inner(x, softcap)
@@ -1849,6 +1903,52 @@ impl LinearProj {
     fn try_q4k_head_argmax_inner(&self, x: &MxArray, softcap: f32) -> Result<Option<MxArray>> {
         match self {
             Self::Quantized(q) => q.try_q4k_head_argmax(x, softcap),
+            Self::Standard(_) | Self::SplashTiled64Q8(_) => Ok(None),
+        }
+    }
+
+    /// Fused 2-stage `q4k@t64` (general or uniform `q4ku`, `1 <= M <= 32`)
+    /// zero-DRAM softcap + optional suppressed-token mask + full-vocab
+    /// `Dflash2RowsMass` + top-K (`1 <= top_k <= 64`) descending by value,
+    /// returning `(top_ids [M, top_k] i32, top_vals [M, top_k] f32,
+    /// masses [M, 3] u32)`.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn try_q4k_head_topk64(
+        &self,
+        x: &MxArray,
+        valid_vocab: usize,
+        top_k: usize,
+        softcap: f32,
+        suppressed_token: Option<u32>,
+    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+        self.try_q4k_head_topk64_inner(x, valid_vocab, top_k, softcap, suppressed_token)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn try_q4k_head_topk64(
+        &self,
+        x: &MxArray,
+        valid_vocab: usize,
+        top_k: usize,
+        softcap: f32,
+        suppressed_token: Option<u32>,
+    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+        self.try_q4k_head_topk64_inner(x, valid_vocab, top_k, softcap, suppressed_token)
+    }
+
+    fn try_q4k_head_topk64_inner(
+        &self,
+        x: &MxArray,
+        valid_vocab: usize,
+        top_k: usize,
+        softcap: f32,
+        suppressed_token: Option<u32>,
+    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+        match self {
+            Self::Quantized(q) => {
+                q.try_q4k_head_topk64(x, valid_vocab, top_k, softcap, suppressed_token)
+            }
             Self::Standard(_) | Self::SplashTiled64Q8(_) => Ok(None),
         }
     }
@@ -2347,18 +2447,20 @@ pub enum MLPVariant {
 }
 
 impl MLPVariant {
-    /// Uniform `q4ku@t64` fused `UpWithGate` decode/small-batch SwiGLU path:
-    /// runs `gate = gate_proj(x)` followed by `up_proj.try_store_epilogue(x, &gate, Swiglu)`,
-    /// eliminating the `[M, 2 * I]` stacked buffer and `FusedSwigluStacked`
-    /// dispatch while preserving 0-ULP BF16 parity with separate ops.
-    fn q4k_uniform_swiglu_store(
+    /// Fused Apple10+ 8-SG `matrix_nax` `UpWithGate` decode/small-batch SwiGLU
+    /// path for uniform `q4ku@t64` (`M >= 1`), non-uniform `q4k@t64`
+    /// (`M = 1..=32`), and `iq3s@t64` (`M = 1..=32`): applies
+    /// `up_proj.try_store_epilogue(x, gate, Swiglu)` with an already-computed
+    /// `gate`, eliminating the `[M, I]` `up` intermediate and separate SwiGLU
+    /// dispatch while preserving 0-ULP BF16 parity.
+    fn matrix_nax_swiglu_with_gate(
         x: &MxArray,
-        gate_proj: &QuantizedLinear,
+        gate: &MxArray,
         up_proj: &QuantizedLinear,
     ) -> Result<Option<MxArray>> {
-        if !gate_proj.supports_q4k_uniform_swiglu()
-            || !up_proj.supports_q4k_uniform_swiglu()
+        if !up_proj.supports_matrix_nax_swiglu()
             || x.dtype()? != crate::array::DType::BFloat16
+            || gate.dtype()? != crate::array::DType::BFloat16
         {
             return Ok(None);
         }
@@ -2371,10 +2473,45 @@ impl MLPVariant {
             return Ok(None);
         }
         let rows = x.size()? as i64 / k;
-        if rows < 1 || !up_proj.swiglu_store_epilogue_route(rows, k)? {
+        if rows < 1
+            || (!up_proj.q4k_uniform && rows > 32)
+            || !up_proj.swiglu_store_epilogue_route(rows, k)?
+        {
+            return Ok(None);
+        }
+        up_proj.try_store_epilogue(x, gate, StoreEpilogue::Swiglu)
+    }
+
+    /// Fused Apple10+ 8-SG `matrix_nax` `UpWithGate` decode/small-batch SwiGLU
+    /// path for unmerged `(gate_proj, up_proj)`: computes `gate = gate_proj(x)`
+    /// followed by `up_proj.try_store_epilogue(x, &gate, Swiglu)`.
+    fn matrix_nax_swiglu_store(
+        x: &MxArray,
+        gate_proj: &QuantizedLinear,
+        up_proj: &QuantizedLinear,
+    ) -> Result<Option<MxArray>> {
+        if !up_proj.supports_matrix_nax_swiglu() || x.dtype()? != crate::array::DType::BFloat16 {
+            return Ok(None);
+        }
+        let ndim = x.ndim()?;
+        if ndim == 0 {
+            return Ok(None);
+        }
+        let k = x.shape_at(ndim - 1)?;
+        if k <= 0 {
+            return Ok(None);
+        }
+        let rows = x.size()? as i64 / k;
+        if rows < 1
+            || (!up_proj.q4k_uniform && rows > 32)
+            || !up_proj.swiglu_store_epilogue_route(rows, k)?
+        {
             return Ok(None);
         }
         let gate = gate_proj.forward(x)?;
+        if gate.dtype()? != crate::array::DType::BFloat16 {
+            return Ok(None);
+        }
         up_proj.try_store_epilogue(x, &gate, StoreEpilogue::Swiglu)
     }
 
@@ -2471,6 +2608,9 @@ impl MLPVariant {
             if let Some(activated) = merged.try_cuda_nvfp4_swiglu_stacked(x, *split)? {
                 return Ok(activated);
             }
+            if let Some(activated) = merged.try_metal_kquant_swiglu_stacked(x, *split)? {
+                return Ok(activated);
+            }
             let combined = merged.forward(x)?;
             let last = combined.ndim()? - 1;
             if combined.shape_at(last)? == *split * 2 {
@@ -2479,13 +2619,13 @@ impl MLPVariant {
             let gu = combined.split_sections(&[*split], last as i32)?;
             return Activations::swiglu_compiled(&gu[0], &gu[1]);
         }
-        if let Some(activated) = Self::q4k_uniform_swiglu_store(x, gate_proj, up_proj)? {
-            return Ok(activated);
-        }
         if let Some(pair) = cuda_kquant_multi_ql(x, &[gate_proj, up_proj])? {
             return Activations::swiglu_compiled(&pair[0], &pair[1]);
         }
         let gate = gate_proj.forward(x)?;
+        if let Some(activated) = Self::matrix_nax_swiglu_with_gate(x, &gate, up_proj)? {
+            return Ok(activated);
+        }
         let up = up_proj.forward(x)?;
         Activations::swiglu_compiled(&gate, &up)
     }
@@ -2501,7 +2641,7 @@ impl MLPVariant {
         gate_up: &Option<Box<(QuantizedLinear, i64)>>,
     ) -> Result<Option<MxArray>> {
         if gate_up.is_none()
-            && let Some(activated) = Self::q4k_uniform_swiglu_store(x, gate_proj, up_proj)?
+            && let Some(activated) = Self::matrix_nax_swiglu_store(x, gate_proj, up_proj)?
         {
             return Ok(Some(activated));
         }
@@ -2718,11 +2858,12 @@ impl MLPVariant {
 
     /// Quantized SwiGLU activation sharing a single `PreparedInt8Prefill`
     /// across `gate_proj` and `up_proj`. When `down_wants_i8` is `true` and
-    /// `up_proj` is `q4k@t64` with `N % 256 == 0`, emits a pre-quantized
-    /// `PreparedInt8Prefill` directly (`Ok(Some(Ok(pre_act)))`) via
-    /// `swiglu_i8out`, eliminating the `[M, N]` BF16 intermediate and the
-    /// downstream quantizer dispatch; otherwise returns BF16
-    /// (`Ok(Some(Err(bf16)))`) or `Ok(None)` when INT8 prefill does not apply.
+    /// `up_proj` supports `swiglu_i8out` (`q4k@t64`, or `iq3s@t64` on Metal)
+    /// with `N % 256 == 0`, emits a pre-quantized `PreparedInt8Prefill`
+    /// directly (`Ok(Some(Ok(pre_act)))`) via `swiglu_i8out`, eliminating the
+    /// `[M, N]` BF16 intermediate and the downstream quantizer dispatch;
+    /// otherwise returns BF16 (`Ok(Some(Err(bf16)))`) or `Ok(None)` when INT8
+    /// prefill does not apply.
     #[allow(clippy::type_complexity)]
     fn int8_prefill_activated_or_i8out(
         x: &MxArray,
@@ -2748,7 +2889,7 @@ impl MLPVariant {
                 None => gate_proj.forward(x)?,
             };
             if down_wants_i8
-                && up_proj.mode == "q4k@t64"
+                && up_proj.supports_int8_swiglu_i8out()
                 && up_proj
                     .weight
                     .shape_at(0)
@@ -2783,7 +2924,7 @@ impl MLPVariant {
             None => gate_proj.forward(x)?,
         };
         if down_wants_i8
-            && up_proj.mode == "q4k@t64"
+            && up_proj.supports_int8_swiglu_i8out()
             && up_proj
                 .weight
                 .shape_at(0)
@@ -3042,6 +3183,15 @@ impl MLPVariant {
     ) -> Result<MxArray> {
         if let Some(pair) = gate_up {
             let (merged, split) = &**pair;
+            let lanes = x.shape_at(0)?;
+            let rows = x.shape_at(1)?;
+            if merged.wave_exact(lanes, rows, x)?
+                && let Some(activated) =
+                    merged.try_metal_kquant_swiglu_stacked_with_lanes(x, *split, true)?
+            {
+                count_lane_route(true);
+                return Ok(activated);
+            }
             let combined = merged.forward_lanes(x)?;
             let last = combined.ndim()? - 1;
             if combined.shape_at(last)? == *split * 2 {
@@ -3210,18 +3360,37 @@ impl MLPVariant {
             } => {
                 let activated = if let Some(pair) = gate_up {
                     let (merged, split) = &**pair;
-                    let combined = merged.forward_lanes(x)?;
-                    let last = combined.ndim()? - 1;
-                    if combined.shape_at(last)? == *split * 2 {
-                        Activations::swiglu_from_stacked(&combined)?
+                    let rows = x.shape_at(1)?;
+                    if merged.wave_exact(lanes, rows, x)?
+                        && let Some(activated) =
+                            merged.try_metal_kquant_swiglu_stacked_with_lanes(x, *split, true)?
+                    {
+                        count_lane_route(true);
+                        activated
                     } else {
-                        let gu = combined.split_sections(&[*split], last as i32)?;
-                        Activations::swiglu_compiled(&gu[0], &gu[1])?
+                        let combined = merged.forward_lanes(x)?;
+                        let last = combined.ndim()? - 1;
+                        if combined.shape_at(last)? == *split * 2 {
+                            Activations::swiglu_from_stacked(&combined)?
+                        } else {
+                            let gu = combined.split_sections(&[*split], last as i32)?;
+                            Activations::swiglu_compiled(&gu[0], &gu[1])?
+                        }
                     }
                 } else {
                     let gate = gate_proj.forward_lanes(x)?;
-                    let up = up_proj.forward_lanes(x)?;
-                    Activations::swiglu_compiled(&gate, &up)?
+                    let rows = x.shape_at(1)?;
+                    if up_proj.supports_matrix_nax_swiglu()
+                        && up_proj.wave_exact(lanes, rows, x)?
+                        && let Some(activated) =
+                            Self::matrix_nax_swiglu_with_gate(x, &gate, up_proj)?
+                    {
+                        count_lane_route(true);
+                        activated
+                    } else {
+                        let up = up_proj.forward_lanes(x)?;
+                        Activations::swiglu_compiled(&gate, &up)?
+                    }
                 };
                 down_proj.forward_lanes(&activated)
             }
@@ -6690,10 +6859,18 @@ impl QuantizedLinear {
         self.q4k_uniform && self.mode == "q4k@t64" && self.store_epilogue_plain()
     }
 
+    /// Whether this projection is a plain `q4ku@t64`, non-uniform `q4k@t64`,
+    /// or `iq3s@t64` weight eligible for the fused Apple10+ 8-SG `matrix_nax`
+    /// `UpWithGate` SwiGLU store epilogue.
+    pub(crate) fn supports_matrix_nax_swiglu(&self) -> bool {
+        matches!(self.mode.as_str(), "q4k@t64" | "iq3s@t64") && self.store_epilogue_plain()
+    }
+
     /// Whether `rows` bfloat16 rows of `k` inputs take the SwiGLU store
-    /// epilogue: uniform `q4ku@t64` takes `kquant_matrix_nax` `UpWithGate` for
-    /// any `rows >= 1` on Apple10+, while non-uniform K-quants follow
-    /// [`Self::store_epilogue_route`].
+    /// epilogue: uniform `q4ku@t64` (`rows >= 1`), non-uniform `q4k@t64`
+    /// (`rows = 1..=32`), and `iq3s@t64` (`rows = 1..=32`) take
+    /// `kquant_matrix_nax` `UpWithGate` on Apple10+, while larger batches and
+    /// other K-quant modes follow [`Self::store_epilogue_route`].
     #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn swiglu_store_epilogue_route(&self, rows: i64, k: i64) -> Result<bool> {
         self.swiglu_store_epilogue_route_inner(rows, k)
@@ -6722,6 +6899,26 @@ impl QuantizedLinear {
             #[cfg(not(target_os = "macos"))]
             {
                 return Ok(false);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if self.supports_matrix_nax_swiglu() && (1..=32).contains(&rows) && k > 0 && k % 256 == 0 {
+            let shape = self.weight.shape()?;
+            let n = shape.first().copied().unwrap_or(0);
+            if shape.len() == 2
+                && n > 0
+                && n % 64 == 0
+                && !(self.mode == "q4k@t64" && rows == 8 && n == 2048 && k == 4096)
+            {
+                let mode_ptr = match self.mode.as_str() {
+                    "q4k@t64" => c"q4k@t64".as_ptr(),
+                    "iq3s@t64" => c"iq3s@t64".as_ptr(),
+                    _ => unreachable!(),
+                };
+                // SAFETY: static NUL-terminated mode string, read-only capability query.
+                if unsafe { sys::mlx_kquant_matrix_swiglu_supported(mode_ptr) } {
+                    return Ok(true);
+                }
             }
         }
         self.store_epilogue_route_inner(rows, k)
@@ -6825,9 +7022,9 @@ impl QuantizedLinear {
 
     /// Whether this projection can execute the Tiled64 INT8-activation NAX
     /// prefill GEMM (`kquant_prefill_int8_nax.metal`): Tiled64 mode in
-    /// `{q4k, q5k, iq4xs, iq4nl}` with no `outer_scale`, Hadamard transform, or
-    /// static FP8 activation quantizer. A physical `QGateBlock` row reorder
-    /// remains valid.
+    /// `{q4k, q5k, iq4xs, iq4nl}` (plus `iq3s@t64` on Metal) with no
+    /// `outer_scale`, Hadamard transform, or static FP8 activation quantizer.
+    /// A physical `QGateBlock` row reorder remains valid.
     #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn supports_int8_prefill(&self) -> bool {
         self.supports_int8_prefill_inner()
@@ -6840,16 +7037,26 @@ impl QuantizedLinear {
     }
 
     fn supports_int8_prefill_inner(&self) -> bool {
-        matches!(
+        let mode_ok = matches!(
             self.mode.as_str(),
             "q4k@t64" | "q5k@t64" | "iq4xs@t64" | "iq4nl@t64"
-        ) && self.biases.is_some()
+        ) || (self.mode == "iq3s@t64" && crate::accelerator::metal_ops_available());
+        mode_ok
+            && self.biases.is_some()
             && self.outer_scale.is_none()
             && self.hadamard.is_none()
             && self.input_amax.is_none()
             && self.fp8_dequant_weight.is_none()
             && self.s_w.is_none()
             && self.decode_sidecars.is_none()
+    }
+
+    /// Whether this projection supports fused `SwiGLU -> INT8` emission
+    /// (`q4k@t64`, or `iq3s@t64` on Metal) during INT8 prefill.
+    pub(crate) fn supports_int8_swiglu_i8out(&self) -> bool {
+        let mode_ok = self.mode == "q4k@t64"
+            || (self.mode == "iq3s@t64" && crate::accelerator::metal_ops_available());
+        mode_ok && self.supports_int8_prefill() && self.store_epilogue_plain()
     }
 
     /// Execute `x @ w.T` using pre-quantized INT8 activations `pre`, returning
@@ -6984,8 +7191,8 @@ impl QuantizedLinear {
 
     /// Execute fused `SwiGLU -> INT8` (`silu(gate) * (x @ w.T)`) directly into
     /// a `PreparedInt8Prefill` `(xq, x_sa, x_ysum)` for downstream `down_proj`
-    /// on `q4k@t64` (general or uniform `q4ku`), eliminating the `[M, N]` BF16
-    /// intermediate tensor in DRAM.
+    /// on `q4k@t64` (general or uniform `q4ku`) or `iq3s@t64` (Metal),
+    /// eliminating the `[M, N]` BF16 intermediate tensor in DRAM.
     #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn try_swiglu_i8out_int8_prefill(
         &self,
@@ -7010,7 +7217,7 @@ impl QuantizedLinear {
         pre: &PreparedInt8Prefill,
         gate: &MxArray,
     ) -> Result<Option<PreparedInt8Prefill>> {
-        if self.mode != "q4k@t64" || !self.supports_int8_prefill() || !self.store_epilogue_plain() {
+        if !self.supports_int8_swiglu_i8out() {
             return Ok(None);
         }
         let Some(biases) = self.biases.as_ref() else {
@@ -7137,9 +7344,9 @@ impl QuantizedLinear {
         }
     }
 
-    /// Fused 2-stage uniform `q4ku@t64` (`3 <= M <= 32`) GPU argmax with
-    /// optional exact softcap (`softcap > 0.0`) returning `[M]` Int32 token IDs
-    /// directly without materializing `[M, N]` logits in DRAM.
+    /// Fused 2-stage `q4k@t64` (general or uniform `q4ku`, `1 <= M <= 32`) GPU
+    /// argmax with optional exact softcap (`softcap > 0.0`) returning `[M]`
+    /// Int32 token IDs directly without materializing `[M, N]` logits in DRAM.
     #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn try_q4k_head_argmax(&self, x: &MxArray, softcap: f32) -> Result<Option<MxArray>> {
         self.try_q4k_head_argmax_inner(x, softcap)
@@ -7152,9 +7359,7 @@ impl QuantizedLinear {
     }
 
     fn try_q4k_head_argmax_inner(&self, x: &MxArray, softcap: f32) -> Result<Option<MxArray>> {
-        let cuda = crate::accelerator::cuda_ops_available();
-        if (!cuda && !self.q4k_uniform)
-            || !softcap.is_finite()
+        if !softcap.is_finite()
             || softcap < 0.0
             || self.mode != "q4k@t64"
             || self.bits != 4
@@ -7187,6 +7392,245 @@ impl QuantizedLinear {
             0 => Ok(None),
             _ => Err(Error::from_reason("Q4K head argmax construction failed")),
         }
+    }
+
+    /// Fused 2-stage `q4k@t64` (general or uniform `q4ku`, `1 <= M <= 32`)
+    /// zero-DRAM softcap + optional suppressed-token mask + full-vocab
+    /// `Dflash2RowsMass` + top-K (`1 <= top_k <= 64`) descending by value,
+    /// returning `(top_ids [M, top_k] i32, top_vals [M, top_k] f32,
+    /// masses [M, 3] u32)`.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn try_q4k_head_topk64(
+        &self,
+        x: &MxArray,
+        valid_vocab: usize,
+        top_k: usize,
+        softcap: f32,
+        suppressed_token: Option<u32>,
+    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+        self.try_q4k_head_topk64_inner(x, valid_vocab, top_k, softcap, suppressed_token)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn try_q4k_head_topk64(
+        &self,
+        x: &MxArray,
+        valid_vocab: usize,
+        top_k: usize,
+        softcap: f32,
+        suppressed_token: Option<u32>,
+    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+        self.try_q4k_head_topk64_inner(x, valid_vocab, top_k, softcap, suppressed_token)
+    }
+
+    fn try_q4k_head_topk64_inner(
+        &self,
+        x: &MxArray,
+        valid_vocab: usize,
+        top_k: usize,
+        softcap: f32,
+        suppressed_token: Option<u32>,
+    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+        if !softcap.is_finite()
+            || softcap < 0.0
+            || !(1..=64).contains(&top_k)
+            || self.mode != "q4k@t64"
+            || self.bits != 4
+            || self.group_size != 32
+            || self.bias.is_some()
+            || self.outer_scale.is_some()
+            || self.hadamard.is_some()
+            || self.input_amax.is_some()
+            || self.output_layout != QuantizedOutputLayout::Native
+        {
+            return Ok(None);
+        }
+        let Ok(valid_vocab_i32) = i32::try_from(valid_vocab) else {
+            return Ok(None);
+        };
+        let Some(biases) = self.biases.as_ref() else {
+            return Ok(None);
+        };
+        let mut out_ids = std::ptr::null_mut();
+        let mut out_vals = std::ptr::null_mut();
+        let mut out_masses = std::ptr::null_mut();
+        // SAFETY: live array handles and writable output slots.
+        let status = unsafe {
+            mlx_sys::mlx_kquant_matmul_q4k_topk64(
+                x.as_raw_ptr(),
+                self.weight.as_raw_ptr(),
+                self.scales.as_raw_ptr(),
+                biases.as_raw_ptr(),
+                valid_vocab_i32,
+                top_k as i32,
+                softcap,
+                suppressed_token.unwrap_or(u32::MAX),
+                &mut out_ids,
+                &mut out_vals,
+                &mut out_masses,
+            )
+        };
+        match status {
+            1 => {
+                let ids = MxArray::from_handle(out_ids, "q4k_head_topk64_ids");
+                let vals = MxArray::from_handle(out_vals, "q4k_head_topk64_vals");
+                let masses = MxArray::from_handle(out_masses, "q4k_head_topk64_masses");
+                Ok(Some((ids?, vals?, masses?)))
+            }
+            0 => Ok(None),
+            _ => Err(Error::from_reason("Q4K head topk64 construction failed")),
+        }
+    }
+
+    /// Whether this projection runs the Apple10+ Metal 4 8-SG `matrix_nax`
+    /// decode kernels (returns `false` on CUDA and non-Apple10 devices).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn supports_metal_matrix_nax(&self) -> bool {
+        self.supports_metal_matrix_nax_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn supports_metal_matrix_nax(&self) -> bool {
+        self.supports_metal_matrix_nax_inner()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn supports_metal_matrix_nax_inner(&self) -> bool {
+        if crate::accelerator::cuda_ops_available()
+            || !crate::accelerator::metal_ops_available()
+            || !crate::accelerator::caps().metal_nax
+            || self.bias.is_some()
+            || self.has_any_outer_scale()
+            || self.hadamard.is_some()
+            || self.input_amax.is_some()
+            || self.capture_input.is_some()
+            || self.decode_sidecars.is_some()
+            || self.output_layout != QuantizedOutputLayout::Native
+            || (self.planes.is_some() && !planes_route_off())
+            || self.biases.is_none()
+        {
+            return false;
+        }
+        let mode_ok = matches!(
+            (self.mode.as_str(), self.bits, self.group_size),
+            ("q4k@t64", 4, 32) | ("q5k@t64", 5, 32) | ("q6k@t64", 6, 16) | ("iq3s@t64", 3, 32)
+        );
+        // SAFETY: read-only capability query on the active Metal GPU.
+        mode_ok && unsafe { sys::mlx_kquant_q4k_matrix_nax_supported() }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn supports_metal_matrix_nax_inner(&self) -> bool {
+        false
+    }
+
+    /// Fused single-dispatch dual-quant 8-SG `matrix_nax` projection computing
+    /// `concat(a(x), b(x), axis=-1)` for `1 <= M <= 32` BF16 activations on
+    /// Apple10+ Metal 4 for supported Tiled64 pairs (`(q5k, iq3s)`, `(q5k, q4k)`,
+    /// `(q4k, iq3s)`, `(q6k, iq3s)`). Returns `Ok(None)` when off-contract or
+    /// unsupported so callers fall back cleanly.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn dual_matrix_forward(
+        x: &MxArray,
+        a: &QuantizedLinear,
+        b: &QuantizedLinear,
+    ) -> Result<Option<MxArray>> {
+        Self::dual_matrix_forward_inner(x, a, b)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn dual_matrix_forward(
+        x: &MxArray,
+        a: &QuantizedLinear,
+        b: &QuantizedLinear,
+    ) -> Result<Option<MxArray>> {
+        Self::dual_matrix_forward_inner(x, a, b)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn dual_matrix_forward_inner(
+        x: &MxArray,
+        a: &QuantizedLinear,
+        b: &QuantizedLinear,
+    ) -> Result<Option<MxArray>> {
+        use crate::array::DType;
+        if crate::accelerator::cuda_ops_available()
+            || !crate::accelerator::metal_ops_available()
+            || !crate::accelerator::caps().metal_nax
+            || x.dtype()? != DType::BFloat16
+        {
+            return Ok(None);
+        }
+        let ndim = x.ndim()?;
+        if ndim < 1 {
+            return Ok(None);
+        }
+        let k = x.shape_at(ndim - 1)?;
+        if k <= 0 || k % 256 != 0 {
+            return Ok(None);
+        }
+        let rows = x.size()? as i64 / k;
+        if !(1..=32).contains(&rows) {
+            return Ok(None);
+        }
+        let side_plain = |q: &QuantizedLinear| -> bool {
+            q.bias.is_none()
+                && !q.has_any_outer_scale()
+                && q.hadamard.is_none()
+                && q.input_amax.is_none()
+                && q.capture_input.is_none()
+                && q.decode_sidecars.is_none()
+                && !q.q4k_uniform
+                && q.output_layout == QuantizedOutputLayout::Native
+                && (q.planes.is_none() || planes_route_off())
+        };
+        if !side_plain(a) || !side_plain(b) {
+            return Ok(None);
+        }
+        let (mode_a, mode_b) = match (
+            (a.mode.as_str(), a.bits, a.group_size),
+            (b.mode.as_str(), b.bits, b.group_size),
+        ) {
+            (("q5k@t64", 5, 32), ("iq3s@t64", 3, 32)) => (c"q5k@t64", c"iq3s@t64"),
+            (("q5k@t64", 5, 32), ("q4k@t64", 4, 32)) => (c"q5k@t64", c"q4k@t64"),
+            (("q4k@t64", 4, 32), ("iq3s@t64", 3, 32)) => (c"q4k@t64", c"iq3s@t64"),
+            (("q6k@t64", 6, 16), ("iq3s@t64", 3, 32)) => (c"q6k@t64", c"iq3s@t64"),
+            _ => return Ok(None),
+        };
+        let (Some(biases_a), Some(biases_b)) = (a.biases.as_ref(), b.biases.as_ref()) else {
+            return Ok(None);
+        };
+        // SAFETY: `x` and both projections' packed tensors are live `MxArray`
+        // handles, and `mode_a` / `mode_b` are NUL-terminated static C strings.
+        let handle = unsafe {
+            sys::mlx_kquant_dual_matrix_matmul(
+                x.as_raw_ptr(),
+                a.weight.as_raw_ptr(),
+                a.scales.as_raw_ptr(),
+                biases_a.as_raw_ptr(),
+                mode_a.as_ptr(),
+                b.weight.as_raw_ptr(),
+                b.scales.as_raw_ptr(),
+                biases_b.as_raw_ptr(),
+                mode_b.as_ptr(),
+            )
+        };
+        if handle.is_null() {
+            return Ok(None);
+        }
+        MxArray::from_handle(handle, "kquant_dual_matrix_matmul").map(Some)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn dual_matrix_forward_inner(
+        _x: &MxArray,
+        _a: &QuantizedLinear,
+        _b: &QuantizedLinear,
+    ) -> Result<Option<MxArray>> {
+        Ok(None)
     }
 
     fn try_head_f32(&self, x: &MxArray) -> Result<Option<MxArray>> {
@@ -9217,6 +9661,124 @@ impl QuantizedLinear {
             return Ok(Some(cached.clone()));
         }
         Ok(Some(build_pair()?))
+    }
+
+    /// Apple10+ Metal 4 NAX fused single-dispatch stacked `gate|up` SwiGLU
+    /// (`silu(gate) * up`) directly into `[..., split]` BF16 for merged
+    /// `[2 * split, K]` Tiled64 `q4k@t64` (general or uniform `q4ku`),
+    /// `iq3s@t64`, and `a4g64@t64` projections (`1 <= M <= 32`, or any `M >= 1`
+    /// for uniform `q4ku`, `split % 64 == 0`, `K % 256 == 0`). Eliminates the
+    /// `[..., 2 * split]` intermediate buffer and separate `FusedSwigluStacked`
+    /// dispatch while preserving 0-ULP BF16 parity.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn try_metal_kquant_swiglu_stacked(
+        &self,
+        x: &MxArray,
+        split: i64,
+    ) -> Result<Option<MxArray>> {
+        self.try_metal_kquant_swiglu_stacked_inner(x, split, false)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn try_metal_kquant_swiglu_stacked(
+        &self,
+        x: &MxArray,
+        split: i64,
+    ) -> Result<Option<MxArray>> {
+        self.try_metal_kquant_swiglu_stacked_inner(x, split, false)
+    }
+
+    pub(crate) fn try_metal_kquant_swiglu_stacked_with_lanes(
+        &self,
+        x: &MxArray,
+        split: i64,
+        lane_tiers: bool,
+    ) -> Result<Option<MxArray>> {
+        self.try_metal_kquant_swiglu_stacked_inner(x, split, lane_tiers)
+    }
+
+    fn try_metal_kquant_swiglu_stacked_inner(
+        &self,
+        x: &MxArray,
+        split: i64,
+        lane_tiers: bool,
+    ) -> Result<Option<MxArray>> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (x, split, lane_tiers);
+            Ok(None)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use crate::array::DType;
+            let (expected_bits, expected_group_size) = match self.mode.as_str() {
+                "q4k@t64" => (4, 32),
+                "iq3s@t64" => (3, 32),
+                "a4g64@t64" => (4, 64),
+                _ => return Ok(None),
+            };
+            if !crate::accelerator::metal_ops_available()
+                || !self.store_epilogue_plain()
+                || self.capture_input.is_some()
+                || self.bits != expected_bits
+                || self.group_size != expected_group_size
+                || x.dtype()? != DType::BFloat16
+            {
+                return Ok(None);
+            }
+            if split <= 0
+                || split % 64 != 0
+                || self.weight.ndim()? != 2
+                || self.weight.shape_at(0)? != split.saturating_mul(2)
+            {
+                return Ok(None);
+            }
+            let ndim = x.ndim()?;
+            if ndim == 0 {
+                return Ok(None);
+            }
+            let k = x.shape_at(ndim - 1)?;
+            if k <= 0 || k % 256 != 0 {
+                return Ok(None);
+            }
+            let rows = x.size()? as i64 / k;
+            if rows < 1 || (!self.q4k_uniform && rows > 32) {
+                return Ok(None);
+            }
+            let Some(biases) = self.biases.as_ref() else {
+                return Ok(None);
+            };
+            let mode_ptr = match self.mode.as_str() {
+                "q4k@t64" => c"q4k@t64".as_ptr(),
+                "iq3s@t64" => c"iq3s@t64".as_ptr(),
+                "a4g64@t64" => c"a4g64@t64".as_ptr(),
+                _ => unreachable!(),
+            };
+            let mut output = std::ptr::null_mut();
+            // SAFETY: live array handles, static NUL-terminated mode string, and out slot.
+            let status = unsafe {
+                sys::mlx_kquant_matmul_swiglu_stacked(
+                    x.handle.0,
+                    self.weight.handle.0,
+                    self.scales.handle.0,
+                    biases.handle.0,
+                    mode_ptr,
+                    lane_tiers,
+                    &mut output,
+                )
+            };
+            match status {
+                1 => Ok(Some(MxArray::from_handle(
+                    output,
+                    "kquant_matmul_swiglu_stacked",
+                )?)),
+                0 => Ok(None),
+                _ => Err(Error::from_reason(
+                    "K-quant stacked gate|up SwiGLU construction failed",
+                )),
+            }
+        }
     }
 
     /// CUDA fused NVFP4 stacked `gate_up` SwiGLU (`silu(gate) * up`) directly into

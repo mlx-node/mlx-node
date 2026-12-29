@@ -4,6 +4,7 @@
 #include "mlx_portable_sdpa.h"
 #include "mlx_sampling.h"
 #include <limits>
+#include <memory>
 #include <mutex>
 
 #ifdef MLX_NODE_CUDA_ENABLED
@@ -636,14 +637,27 @@ bool mlx_sample_fish_logits(mlx_array* logits_handle,
 mlx_array* mlx_array_transpose(mlx_array* handle,
                                const int32_t* axes,
                                size_t axes_len) {
-  auto arr = reinterpret_cast<array*>(handle);
-  std::vector<int> perm;
-  if (axes && axes_len > 0) {
-    perm = make_axes(axes, axes_len);
+  if (!handle || (axes_len > 0 && !axes)) {
+    return nullptr;
   }
-  // When no axes provided, transpose should reverse all dimensions
-  array result = perm.empty() ? transpose(*arr) : transpose(*arr, perm);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  try {
+    auto arr = reinterpret_cast<array*>(handle);
+    std::vector<int> perm;
+    if (axes && axes_len > 0) {
+      perm = make_axes(axes, axes_len);
+    }
+    // When no axes provided, transpose should reverse all dimensions
+    array result = perm.empty() ? transpose(*arr) : transpose(*arr, perm);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("array_transpose", e.what());
+    std::cerr << "[MLX] mlx_array_transpose: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("array_transpose", "unknown exception");
+    std::cerr << "[MLX] mlx_array_transpose: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 bool mlx_array_is_available(mlx_array* handle) {
@@ -1301,24 +1315,63 @@ mlx_array* mlx_array_logical_not(mlx_array* handle) {
 }
 
 mlx_array* mlx_array_where(mlx_array* condition, mlx_array* x, mlx_array* y) {
-  auto cond_arr = reinterpret_cast<array*>(condition);
-  auto x_arr = reinterpret_cast<array*>(x);
-  auto y_arr = reinterpret_cast<array*>(y);
-  array result = mlx::core::where(*cond_arr, *x_arr, *y_arr);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  if (!condition || !x || !y) {
+    return nullptr;
+  }
+  try {
+    auto cond_arr = reinterpret_cast<array*>(condition);
+    auto x_arr = reinterpret_cast<array*>(x);
+    auto y_arr = reinterpret_cast<array*>(y);
+    array result = mlx::core::where(*cond_arr, *x_arr, *y_arr);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("array_where", e.what());
+    std::cerr << "[MLX] mlx_array_where: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("array_where", "unknown exception");
+    std::cerr << "[MLX] mlx_array_where: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 // Advanced reduction operations
 mlx_array* mlx_array_argmax(mlx_array* handle, int32_t axis, bool keepdims) {
-  auto arr = reinterpret_cast<array*>(handle);
-  array result = mlx::core::argmax(*arr, axis, keepdims);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  if (!handle) {
+    return nullptr;
+  }
+  try {
+    auto arr = reinterpret_cast<array*>(handle);
+    array result = mlx::core::argmax(*arr, axis, keepdims);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("array_argmax", e.what());
+    std::cerr << "[MLX] mlx_array_argmax: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("array_argmax", "unknown exception");
+    std::cerr << "[MLX] mlx_array_argmax: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_argmin(mlx_array* handle, int32_t axis, bool keepdims) {
-  auto arr = reinterpret_cast<array*>(handle);
-  array result = mlx::core::argmin(*arr, axis, keepdims);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  if (!handle) {
+    return nullptr;
+  }
+  try {
+    auto arr = reinterpret_cast<array*>(handle);
+    array result = mlx::core::argmin(*arr, axis, keepdims);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("array_argmin", e.what());
+    std::cerr << "[MLX] mlx_array_argmin: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("array_argmin", "unknown exception");
+    std::cerr << "[MLX] mlx_array_argmin: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_max(mlx_array* handle,
@@ -1398,21 +1451,47 @@ mlx_array* mlx_array_pad(mlx_array* handle,
                          const int32_t* pad_width,
                          size_t ndim,
                          float constant_value) {
-  auto arr = reinterpret_cast<array*>(handle);
-  std::vector<std::pair<int, int>> pad_pairs;
-  pad_pairs.reserve(ndim);
-  for (size_t i = 0; i < ndim; ++i) {
-    pad_pairs.push_back({pad_width[i * 2], pad_width[i * 2 + 1]});
+  if (!handle || (ndim > 0 && !pad_width)) {
+    return nullptr;
   }
-  array result =
-      mlx::core::pad(*arr, pad_pairs, array(constant_value, arr->dtype()));
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  try {
+    auto arr = reinterpret_cast<array*>(handle);
+    std::vector<std::pair<int, int>> pad_pairs;
+    pad_pairs.reserve(ndim);
+    for (size_t i = 0; i < ndim; ++i) {
+      pad_pairs.push_back({pad_width[i * 2], pad_width[i * 2 + 1]});
+    }
+    array result =
+        mlx::core::pad(*arr, pad_pairs, array(constant_value, arr->dtype()));
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("array_pad", e.what());
+    std::cerr << "[MLX] mlx_array_pad: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("array_pad", "unknown exception");
+    std::cerr << "[MLX] mlx_array_pad: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_roll(mlx_array* handle, int32_t shift, int32_t axis) {
-  auto arr = reinterpret_cast<array*>(handle);
-  array result = mlx::core::roll(*arr, shift, axis);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  if (!handle) {
+    return nullptr;
+  }
+  try {
+    auto arr = reinterpret_cast<array*>(handle);
+    array result = mlx::core::roll(*arr, shift, axis);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("array_roll", e.what());
+    std::cerr << "[MLX] mlx_array_roll: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("array_roll", "unknown exception");
+    std::cerr << "[MLX] mlx_array_roll: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 // Returns the number of splits, and fills the output array with handles
@@ -1422,14 +1501,28 @@ size_t mlx_array_split_multi(mlx_array* handle,
                              uint64_t* out_handles,
                              size_t max_outputs) {
   if (!handle || !out_handles) return 0;
-  auto arr = reinterpret_cast<array*>(handle);
-  auto splits = mlx::core::split(*arr, indices_or_sections, axis);
-  size_t count = std::min(splits.size(), max_outputs);
-  for (size_t i = 0; i < count; ++i) {
-    out_handles[i] =
-        reinterpret_cast<uint64_t>(new array(std::move(splits[i])));
+  try {
+    auto arr = reinterpret_cast<array*>(handle);
+    auto splits = mlx::core::split(*arr, indices_or_sections, axis);
+    size_t count = std::min(splits.size(), max_outputs);
+    std::vector<std::unique_ptr<array>> owned;
+    owned.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      owned.push_back(std::make_unique<array>(std::move(splits[i])));
+    }
+    for (size_t i = 0; i < count; ++i) {
+      out_handles[i] = reinterpret_cast<uint64_t>(owned[i].release());
+    }
+    return count;
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("array_split_multi", e.what());
+    std::cerr << "[MLX] mlx_array_split_multi: " << e.what() << std::endl;
+    return 0;
+  } catch (...) {
+    mlx_trace_native_error("array_split_multi", "unknown exception");
+    std::cerr << "[MLX] mlx_array_split_multi: unknown exception" << std::endl;
+    return 0;
   }
-  return count;
 }
 
 // Unequal split: `indices` are the N-1 cut points on `axis`, producing N
@@ -1442,34 +1535,74 @@ size_t mlx_array_split_indices(mlx_array* handle,
                                uint64_t* out_handles,
                                size_t max_outputs) {
   if (!handle || !out_handles || (indices_len > 0 && !indices)) return 0;
-  auto arr = reinterpret_cast<array*>(handle);
-  mlx::core::Shape cuts;
-  cuts.reserve(indices_len);
-  for (size_t i = 0; i < indices_len; ++i) {
-    cuts.push_back(indices[i]);
+  try {
+    auto arr = reinterpret_cast<array*>(handle);
+    mlx::core::Shape cuts;
+    cuts.reserve(indices_len);
+    for (size_t i = 0; i < indices_len; ++i) {
+      cuts.push_back(indices[i]);
+    }
+    auto splits = mlx::core::split(*arr, cuts, axis);
+    size_t count = std::min(splits.size(), max_outputs);
+    std::vector<std::unique_ptr<array>> owned;
+    owned.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      owned.push_back(std::make_unique<array>(std::move(splits[i])));
+    }
+    for (size_t i = 0; i < count; ++i) {
+      out_handles[i] = reinterpret_cast<uint64_t>(owned[i].release());
+    }
+    return count;
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("array_split_indices", e.what());
+    std::cerr << "[MLX] mlx_array_split_indices: " << e.what() << std::endl;
+    return 0;
+  } catch (...) {
+    mlx_trace_native_error("array_split_indices", "unknown exception");
+    std::cerr << "[MLX] mlx_array_split_indices: unknown exception" << std::endl;
+    return 0;
   }
-  auto splits = mlx::core::split(*arr, cuts, axis);
-  size_t count = std::min(splits.size(), max_outputs);
-  for (size_t i = 0; i < count; ++i) {
-    out_handles[i] =
-        reinterpret_cast<uint64_t>(new array(std::move(splits[i])));
-  }
-  return count;
 }
 
 mlx_array* mlx_array_tile(mlx_array* handle,
                           const int32_t* reps,
                           size_t reps_len) {
-  auto arr = reinterpret_cast<array*>(handle);
-  std::vector<int> target_reps = make_axes(reps, reps_len);
-  array result = mlx::core::tile(*arr, target_reps);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  if (!handle || (reps_len > 0 && !reps)) {
+    return nullptr;
+  }
+  try {
+    auto arr = reinterpret_cast<array*>(handle);
+    std::vector<int> target_reps = make_axes(reps, reps_len);
+    array result = mlx::core::tile(*arr, target_reps);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("array_tile", e.what());
+    std::cerr << "[MLX] mlx_array_tile: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("array_tile", "unknown exception");
+    std::cerr << "[MLX] mlx_array_tile: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_repeat(mlx_array* handle, int32_t repeats, int32_t axis) {
-  auto arr = reinterpret_cast<array*>(handle);
-  array result = mlx::core::repeat(*arr, repeats, axis);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  if (!handle) {
+    return nullptr;
+  }
+  try {
+    auto arr = reinterpret_cast<array*>(handle);
+    array result = mlx::core::repeat(*arr, repeats, axis);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("array_repeat", e.what());
+    std::cerr << "[MLX] mlx_array_repeat: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("array_repeat", "unknown exception");
+    std::cerr << "[MLX] mlx_array_repeat: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_squeeze(mlx_array* handle,
@@ -1498,18 +1631,44 @@ mlx_array* mlx_array_squeeze(mlx_array* handle,
 }
 
 mlx_array* mlx_array_expand_dims(mlx_array* handle, int32_t axis) {
-  auto arr = reinterpret_cast<array*>(handle);
-  array result = mlx::core::expand_dims(*arr, axis);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  if (!handle) {
+    return nullptr;
+  }
+  try {
+    auto arr = reinterpret_cast<array*>(handle);
+    array result = mlx::core::expand_dims(*arr, axis);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("array_expand_dims", e.what());
+    std::cerr << "[MLX] mlx_array_expand_dims: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("array_expand_dims", "unknown exception");
+    std::cerr << "[MLX] mlx_array_expand_dims: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_broadcast_to(mlx_array* handle,
                                   const int64_t* shape,
                                   size_t ndim) {
-  auto arr = reinterpret_cast<array*>(handle);
-  Shape target_shape = make_shape(shape, ndim);
-  array result = mlx::core::broadcast_to(*arr, target_shape);
-  return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  if (!handle || (ndim > 0 && !shape)) {
+    return nullptr;
+  }
+  try {
+    auto arr = reinterpret_cast<array*>(handle);
+    Shape target_shape = make_shape(shape, ndim);
+    array result = mlx::core::broadcast_to(*arr, target_shape);
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("array_broadcast_to", e.what());
+    std::cerr << "[MLX] mlx_array_broadcast_to: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("array_broadcast_to", "unknown exception");
+    std::cerr << "[MLX] mlx_array_broadcast_to: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 // Additional math operations

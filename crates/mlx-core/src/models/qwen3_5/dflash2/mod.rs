@@ -1786,6 +1786,17 @@ impl DFlash2Model {
         base: i32,
         token_ids: &[u32],
     ) -> Result<()> {
+        let _ = self.append_taps_batched_store_with_fused_inner(cache, taps, base, token_ids)?;
+        Ok(())
+    }
+
+    fn append_taps_batched_store_with_fused_inner(
+        &self,
+        cache: &mut DFlash2ContextCache,
+        taps: &[MxArray],
+        base: i32,
+        token_ids: &[u32],
+    ) -> Result<MxArray> {
         if base != cache.logical_len {
             return Err(Error::from_reason(format!(
                 "DFlash2 context append starts at {base}, expected {}",
@@ -1809,21 +1820,29 @@ impl DFlash2Model {
                 )));
             }
         }
-        let compiled_kv = match self.fuse_and_project_context_compiled_metal(taps, base) {
-            Ok(kv) => kv,
+        let compiled_res = match self.fuse_and_project_context_compiled_metal(taps, base) {
+            Ok(res) => res,
             Err(_) => {
                 self.compiled.disabled.store(true, Ordering::Relaxed);
                 None
             }
         };
-        let kv = match compiled_kv {
-            Some(kv) => kv,
+        let (kv, fused) = match compiled_res {
+            Some(pair) => pair,
             None => {
                 let fused = self.fuse_context(taps)?;
-                self.project_context(&fused, base)?
+                let kv = self.project_context(&fused, base)?;
+                (kv, fused)
             }
         };
-        self.store_projected_kv_single(cache, kv, base, rows, token_ids)
+        self.store_projected_kv_single(cache, kv, base, rows, token_ids)?;
+        let hidden = fused.shape_at(2)?;
+        let fused_bf16 = if fused.dtype()? == DType::BFloat16 {
+            fused
+        } else {
+            fused.astype(DType::BFloat16)?
+        };
+        fused_bf16.reshape(&[rows, hidden])
     }
 
     /// Multi-lane fast-path: fuse all lanes' raw target taps + project all
@@ -1838,7 +1857,8 @@ impl DFlash2Model {
         lane_taps: &[&[MxArray]],
         lanes: &mut [(&mut DFlash2ContextCache, &[u32])],
     ) -> Result<()> {
-        self.append_taps_batched_store_multi_inner(lane_taps, lanes)
+        let _ = self.append_taps_batched_store_multi_with_fused_inner(lane_taps, lanes)?;
+        Ok(())
     }
 
     #[cfg(feature = "test-hooks")]
@@ -1848,23 +1868,48 @@ impl DFlash2Model {
         lane_taps: &[&[MxArray]],
         lanes: &mut [(&mut DFlash2ContextCache, &[u32])],
     ) -> Result<()> {
-        self.append_taps_batched_store_multi_inner(lane_taps, lanes)
+        let _ = self.append_taps_batched_store_multi_with_fused_inner(lane_taps, lanes)?;
+        Ok(())
     }
 
-    fn append_taps_batched_store_multi_inner(
+    /// Like [`Self::append_taps_batched_store_multi`], but also returns each
+    /// lane's already-computed 2-D BF16 `[keep_i, H]` fused context rows
+    /// sliced directly from the single `fused_all` tensor (zero extra `fc`
+    /// matmul) so callers can feed `DraftContextWindow::store_rows` in the
+    /// same graph submission.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn append_taps_batched_store_multi_with_fused(
         &self,
         lane_taps: &[&[MxArray]],
         lanes: &mut [(&mut DFlash2ContextCache, &[u32])],
-    ) -> Result<()> {
-        if lanes.is_empty() {
-            return Ok(());
-        }
+    ) -> Result<Vec<MxArray>> {
+        self.append_taps_batched_store_multi_with_fused_inner(lane_taps, lanes)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn append_taps_batched_store_multi_with_fused(
+        &self,
+        lane_taps: &[&[MxArray]],
+        lanes: &mut [(&mut DFlash2ContextCache, &[u32])],
+    ) -> Result<Vec<MxArray>> {
+        self.append_taps_batched_store_multi_with_fused_inner(lane_taps, lanes)
+    }
+
+    fn append_taps_batched_store_multi_with_fused_inner(
+        &self,
+        lane_taps: &[&[MxArray]],
+        lanes: &mut [(&mut DFlash2ContextCache, &[u32])],
+    ) -> Result<Vec<MxArray>> {
         if lane_taps.len() != lanes.len() {
             return Err(Error::from_reason(format!(
                 "DFlash2 append_taps_batched_store_multi lane_taps ({}) != lanes ({})",
                 lane_taps.len(),
                 lanes.len()
             )));
+        }
+        if lanes.is_empty() {
+            return Ok(Vec::new());
         }
         let expected_taps = self.config.target_layers.len();
         if expected_taps == 0 {
@@ -1898,12 +1943,22 @@ impl DFlash2Model {
 
         if num_lanes == 1 {
             let (base, _) = segments[0];
-            return self.append_taps_batched_store_inner(
+            let fused = self.append_taps_batched_store_with_fused_inner(
                 lanes[0].0,
                 lane_taps[0],
                 base,
                 lanes[0].1,
-            );
+            )?;
+            return Ok(vec![fused]);
+        }
+
+        let mut lane_bounds = Vec::with_capacity(num_lanes.saturating_sub(1));
+        let mut sum_keep = 0i64;
+        for (idx, &(_, keep)) in segments.iter().enumerate() {
+            sum_keep += keep as i64;
+            if idx + 1 < num_lanes {
+                lane_bounds.push(sum_keep);
+            }
         }
 
         let compiled_roped =
@@ -1914,28 +1969,36 @@ impl DFlash2Model {
                     None
                 }
             };
-        let per_lane_kv: Vec<Vec<(MxArray, MxArray)>> = if let Some(outputs) = compiled_roped {
-            let mut lane_bounds = Vec::with_capacity(num_lanes.saturating_sub(1));
-            let mut acc = 0i64;
-            for &(_, keep) in &segments[..num_lanes - 1] {
-                acc += keep as i64;
-                lane_bounds.push(acc);
-            }
-            let mut per_lane: Vec<Vec<(MxArray, MxArray)>> = (0..num_lanes)
-                .map(|_| Vec::with_capacity(num_layers))
-                .collect();
-            for pair in outputs.as_chunks::<2>().0 {
-                let lane_ks = pair[0].split_sections(&lane_bounds, 2)?;
-                let lane_vs = pair[1].split_sections(&lane_bounds, 2)?;
-                for (lane_kv, (k, v)) in per_lane.iter_mut().zip(lane_ks.into_iter().zip(lane_vs)) {
-                    lane_kv.push((k, v));
+        let (per_lane_kv, fused_all): (Vec<Vec<(MxArray, MxArray)>>, MxArray) =
+            if let Some((outputs, fused_all)) = compiled_roped {
+                let mut per_lane: Vec<Vec<(MxArray, MxArray)>> = (0..num_lanes)
+                    .map(|_| Vec::with_capacity(num_layers))
+                    .collect();
+                for pair in outputs.as_chunks::<2>().0 {
+                    let lane_ks = pair[0].split_sections(&lane_bounds, 2)?;
+                    let lane_vs = pair[1].split_sections(&lane_bounds, 2)?;
+                    for (lane_kv, (k, v)) in
+                        per_lane.iter_mut().zip(lane_ks.into_iter().zip(lane_vs))
+                    {
+                        lane_kv.push((k, v));
+                    }
                 }
-            }
-            per_lane
+                (per_lane, fused_all)
+            } else {
+                let fused = self.fuse_context_batched(lane_taps)?;
+                let kv = self.project_context_batched(&fused, &segments)?;
+                (kv, fused)
+            };
+
+        let hidden = fused_all.shape_at(2)?;
+        let fused_all_bf16 = if fused_all.dtype()? == DType::BFloat16 {
+            fused_all
         } else {
-            let fused = self.fuse_context_batched(lane_taps)?;
-            self.project_context_batched(&fused, &segments)?
+            fused_all.astype(DType::BFloat16)?
         };
+        let per_lane_fused = fused_all_bf16
+            .reshape(&[sum_keep, hidden])?
+            .split_sections(&lane_bounds, 0)?;
 
         // Store ALL lanes × ALL layers in ONE `mlx_kv_store_rows` GPU dispatch
         // when every lane's ring buffers are allocated and shapes match.
@@ -2162,7 +2225,7 @@ impl DFlash2Model {
                                 cache.observe_tokens(token_ids);
                                 cache.pre_propose_handles = None;
                             }
-                            return Ok(());
+                            return Ok(per_lane_fused);
                         }
                     } else {
                         for ptr in out_ptrs {
@@ -2184,7 +2247,7 @@ impl DFlash2Model {
         {
             self.store_projected_kv_single(cache, kv, base, keep as i64, token_ids)?;
         }
-        Ok(())
+        Ok(per_lane_fused)
     }
 
     /// Batched context K/V projection across `N` lanes whose kept fused context
@@ -2484,6 +2547,49 @@ impl DFlash2Model {
         anchor: u32,
         max_len: usize,
     ) -> Result<(MxArray, MxArray)> {
+        self.propose_tree_lattice_arrays_inner(
+            target_embedding,
+            target_lm_head,
+            context,
+            anchor,
+            max_len,
+            true,
+        )
+    }
+
+    /// Graph-only counterpart to [`Self::propose_tree_lattice_arrays`] for
+    /// single-CB merged `MetalDecodeAhead`: never runs hidden synchronous
+    /// `MxArray::eval_arrays` warmup (nor synchronous draft-head cache builds)
+    /// during graph construction, so deferred target commits and
+    /// `pre_propose_handles` rollback stay strictly sound until the caller's
+    /// single merged `async_eval` submission.
+    pub(crate) fn propose_tree_lattice_arrays_graph_only(
+        &self,
+        target_embedding: &Embedding,
+        target_lm_head: Option<&LinearProj>,
+        context: &mut DFlash2ContextCache,
+        anchor: u32,
+        max_len: usize,
+    ) -> Result<(MxArray, MxArray)> {
+        self.propose_tree_lattice_arrays_inner(
+            target_embedding,
+            target_lm_head,
+            context,
+            anchor,
+            max_len,
+            false,
+        )
+    }
+
+    fn propose_tree_lattice_arrays_inner(
+        &self,
+        target_embedding: &Embedding,
+        target_lm_head: Option<&LinearProj>,
+        context: &mut DFlash2ContextCache,
+        anchor: u32,
+        max_len: usize,
+        allow_warmup_eval: bool,
+    ) -> Result<(MxArray, MxArray)> {
         if max_len == 0 {
             return Err(Error::from_reason(
                 "DFlash2 propose_tree_lattice_arrays requires max_len > 0",
@@ -2492,9 +2598,10 @@ impl DFlash2Model {
         context.observe_token(anchor);
         let ids = parallel_query_ids(anchor, self.config.mask_token_id, max_len);
         let block = MxArray::from_int32(&ids, &[1, ids.len() as i64])?;
-        let draft_head = self.resolve_draft_head(
+        let draft_head = self.resolve_draft_head_with_mode(
             target_lm_head.map(EmbeddedLmHead::Proj),
             self.context_wide_vocab(context, anchor),
+            allow_warmup_eval,
         )?;
         let compile = max_len == self.config.block_size
             && unsafe { sys::mlx_default_device() } == 1
@@ -2524,12 +2631,15 @@ impl DFlash2Model {
             let hidden = self.forward_embedded(&embedded, query_base, context)?;
             let rows = max_len as i64 + 1;
             let draft_hidden = hidden.slice_axis(1, 1, rows)?;
+            let anchor_ids = MxArray::from_int32(&[anchor as i32], &[1])?;
             let (draft_logits, spanned_layout) = if let Some(head) = draft_head.as_ref() {
                 (
                     head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?,
                     head.spanned_layout(),
                 )
-            } else if crate::accelerator::cuda_ops_available() {
+            } else if self.compiled.project_proposals_only
+                || crate::accelerator::cuda_ops_available()
+            {
                 let draft_logits = match target_lm_head {
                     Some(head) => head.forward_logits(&draft_hidden)?,
                     None => target_embedding.as_linear(&draft_hidden)?,
@@ -2542,7 +2652,6 @@ impl DFlash2Model {
                 };
                 (logits.slice_axis(1, 1, rows)?, None)
             };
-            let anchor_ids = MxArray::from_int32(&[anchor as i32], &[1])?;
             self.selector.select_lattice_arrays(
                 &draft_hidden,
                 &draft_logits,
@@ -2550,7 +2659,7 @@ impl DFlash2Model {
                 spanned_layout,
             )?
         };
-        if compile && !self.compiled.prepared.load(Ordering::Relaxed) {
+        if allow_warmup_eval && compile && !self.compiled.prepared.load(Ordering::Relaxed) {
             MxArray::eval_arrays(&[&candidates, &scores])?;
             self.compiled.prepared.store(true, Ordering::Relaxed);
         }
@@ -2711,6 +2820,7 @@ impl DFlash2Model {
             };
             let rows = max_len as i64 + 1;
             let draft_hidden = hidden.slice_axis(1, 1, rows)?;
+            let anchor_ids = MxArray::from_int32(&[anchor as i32], &[1])?;
             let (draft_logits, spanned_layout) = if let Some(head) = draft_head.as_ref() {
                 (
                     head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?,
@@ -2728,7 +2838,6 @@ impl DFlash2Model {
                 // K-quant M = 8 NAX route and eager/compiled stay bit-identical.
                 (target.logits(&hidden)?.slice_axis(1, 1, rows)?, None)
             };
-            let anchor_ids = MxArray::from_int32(&[anchor as i32], &[1])?;
             self.selector.select_lattice_arrays(
                 &draft_hidden,
                 &draft_logits,
@@ -3642,8 +3751,8 @@ impl DFlash2Model {
             };
 
             let metal_batched_head_eligible = !crate::accelerator::cuda_ops_available()
-                && !has_traced
-                && (draft_head.is_some() || has_tiled_kquant_head);
+                && ((!has_traced && draft_head.is_some())
+                    || (has_embedded_head && has_tiled_kquant_head));
             let cuda_batched_head_eligible =
                 crate::accelerator::cuda_ops_available() && !has_traced && has_embedded_head;
             if compile_batched && (metal_batched_head_eligible || cuda_batched_head_eligible) {
@@ -3982,5 +4091,258 @@ mod tests {
 
         let fp2 = model.context_fusion_fingerprint_32().unwrap();
         assert_eq!(fp2, fp1);
+    }
+
+    #[test]
+    fn propose_tree_lattice_arrays_graph_only_skips_warmup_eval() {
+        let target_cfg = test_target_config();
+        let block_len = 2;
+        let mut model = tiny_dflash2_model_with_block(&target_cfg, block_len).unwrap();
+        model.execution_policy = DraftExecutionPolicy::from_values(Some("1"), Some("1"));
+        assert!(!model.compiled.prepared.load(Ordering::Relaxed));
+
+        let mut embedding =
+            Embedding::new(target_cfg.vocab_size as u32, target_cfg.hidden_size as u32).unwrap();
+        let emb_w = MxArray::random_normal(
+            &[target_cfg.vocab_size as i64, target_cfg.hidden_size as i64],
+            0.0,
+            0.02,
+            Some(DType::BFloat16),
+        )
+        .unwrap();
+        emb_w.eval();
+        embedding.load_weight(&emb_w).unwrap();
+
+        let hidden = target_cfg.hidden_size as i64;
+        let mut ctx = seed_context(&model, hidden);
+        let (cands, scores) = model
+            .propose_tree_lattice_arrays_graph_only(&embedding, None, &mut ctx, 3, block_len)
+            .unwrap();
+        assert!(!model.compiled.prepared.load(Ordering::Relaxed));
+        assert!(!unsafe { sys::mlx_array_is_available(cands.as_raw_ptr()) });
+        assert!(!unsafe { sys::mlx_array_is_available(scores.as_raw_ptr()) });
+        MxArray::eval_arrays(&[&cands, &scores]).unwrap();
+
+        let mut ctx_warm = seed_context(&model, hidden);
+        let (cw, sw) = model
+            .propose_tree_lattice_arrays(&embedding, None, &mut ctx_warm, 4, block_len)
+            .unwrap();
+        if unsafe { sys::mlx_default_device() } == 1 {
+            assert!(model.compiled.prepared.load(Ordering::Relaxed));
+            assert!(unsafe { sys::mlx_array_is_available(cw.as_raw_ptr()) });
+            assert!(unsafe { sys::mlx_array_is_available(sw.as_raw_ptr()) });
+        }
+    }
+
+    #[test]
+    fn append_taps_batched_store_multi_with_fused_returns_exact_per_lane_bf16_rows() {
+        let target_cfg = test_target_config();
+        let model = tiny_dflash2_model_with_block(&target_cfg, 2).unwrap();
+        let hidden = target_cfg.hidden_size as i64;
+        let num_taps = model.config.target_layers.len();
+
+        // Empty batch returns empty Vec.
+        let mut empty_lanes: Vec<(&mut DFlash2ContextCache, &[u32])> = Vec::new();
+        assert!(
+            model
+                .append_taps_batched_store_multi_with_fused(&[], &mut empty_lanes)
+                .unwrap()
+                .is_empty()
+        );
+
+        let make_taps = |rows: i64, seed: f32| -> Vec<MxArray> {
+            (0..num_taps)
+                .map(|t| {
+                    let vals: Vec<f32> = (0..(rows * hidden) as usize)
+                        .map(|i| seed + ((i + t * 7) % 19) as f32 * 0.05)
+                        .collect();
+                    let a = MxArray::from_float32(&vals, &[1, rows, hidden])
+                        .unwrap()
+                        .astype(DType::BFloat16)
+                        .unwrap();
+                    a.eval();
+                    a
+                })
+                .collect()
+        };
+
+        // Solo (N == 1).
+        let mut ctx_solo = seed_context(&model, hidden);
+        let taps_solo = make_taps(3, 0.25);
+        let expected_solo = model
+            .fuse_context(&taps_solo)
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap()
+            .reshape(&[3, hidden])
+            .unwrap();
+        let solo_toks = [10u32, 11, 12];
+        let mut solo_lanes = [(&mut ctx_solo, solo_toks.as_slice())];
+        let solo_fused = model
+            .append_taps_batched_store_multi_with_fused(&[taps_solo.as_slice()], &mut solo_lanes)
+            .unwrap();
+        assert_eq!(solo_fused.len(), 1);
+        assert_eq!(solo_fused[0].dtype().unwrap(), DType::BFloat16);
+        assert_eq!(
+            solo_fused[0].shape().unwrap().as_ref(),
+            [3, hidden].as_slice()
+        );
+        assert_eq!(
+            solo_fused[0].to_uint16_native().unwrap(),
+            expected_solo.to_uint16_native().unwrap()
+        );
+        assert_eq!(ctx_solo.logical_len(), 5);
+
+        // Multi-lane (N == 2, different keep lengths 2 and 4).
+        let mut ctx_a = seed_context(&model, hidden);
+        let mut ctx_b = seed_context(&model, hidden);
+        let taps_a = make_taps(2, -0.5);
+        let taps_b = make_taps(4, 1.0);
+        let expected_a = model
+            .fuse_context(&taps_a)
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap()
+            .reshape(&[2, hidden])
+            .unwrap();
+        let expected_b = model
+            .fuse_context(&taps_b)
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap()
+            .reshape(&[4, hidden])
+            .unwrap();
+        let toks_a = [20u32, 21];
+        let toks_b = [30u32, 31, 32, 33];
+        let mut multi_lanes = [
+            (&mut ctx_a, toks_a.as_slice()),
+            (&mut ctx_b, toks_b.as_slice()),
+        ];
+        let multi_fused = model
+            .append_taps_batched_store_multi_with_fused(
+                &[taps_a.as_slice(), taps_b.as_slice()],
+                &mut multi_lanes,
+            )
+            .unwrap();
+        assert_eq!(multi_fused.len(), 2);
+        assert_eq!(multi_fused[0].dtype().unwrap(), DType::BFloat16);
+        assert_eq!(multi_fused[1].dtype().unwrap(), DType::BFloat16);
+        assert_eq!(
+            multi_fused[0].shape().unwrap().as_ref(),
+            [2, hidden].as_slice()
+        );
+        assert_eq!(
+            multi_fused[1].shape().unwrap().as_ref(),
+            [4, hidden].as_slice()
+        );
+        let max_diff = |a: &MxArray, b: &MxArray| -> f32 {
+            a.to_float32()
+                .unwrap()
+                .iter()
+                .zip(b.to_float32().unwrap().iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        assert!(max_diff(&multi_fused[0], &expected_a) < 1e-2);
+        assert!(max_diff(&multi_fused[1], &expected_b) < 1e-2);
+        assert_eq!(ctx_a.logical_len(), 4);
+        assert_eq!(ctx_b.logical_len(), 6);
+    }
+
+    #[test]
+    fn context_cache_restore_accepts_post_rollback_window_covering_depth() {
+        use crate::models::qwen3_5::draft_context::DraftContextWindow;
+
+        let target_cfg = test_target_config();
+        let model = tiny_dflash2_model_with_block(&target_cfg, 2).unwrap();
+        let hidden = model.config.hidden_size as u32;
+        let ring_rows = (model.config.sliding_window as u32).saturating_sub(1);
+        let guard_slots = ring_rows + 8;
+
+        let total_rows = ring_rows + 6;
+        let depth = total_rows - 4;
+        let vals: Vec<f32> = (0..(total_rows * hidden) as usize)
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let all_rows = MxArray::from_float32(&vals, &[i64::from(total_rows), i64::from(hidden)])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        all_rows.eval();
+        let lineage: Vec<u32> = (0..depth).collect();
+
+        // Exact-end window at `depth`.
+        let mut exact_win = DraftContextWindow::new(hidden, guard_slots).unwrap();
+        exact_win
+            .store_rows(&all_rows.slice_axis(0, 0, i64::from(depth)).unwrap(), 0)
+            .unwrap();
+        let restored_exact = DFlash2ContextCache::restore(
+            DFlash2ContextCache::new(&model.config),
+            &model,
+            &exact_win,
+            &lineage,
+        )
+        .unwrap();
+
+        // Post-rollback window with `window.end() > depth` and `window.begin() <= needed_first`.
+        let mut rolled_win = DraftContextWindow::new(hidden, guard_slots).unwrap();
+        rolled_win.store_rows(&all_rows, 0).unwrap();
+        assert!(rolled_win.end() > depth);
+        assert!(rolled_win.begin() <= depth.saturating_sub(ring_rows));
+        let restored_rolled = DFlash2ContextCache::restore(
+            DFlash2ContextCache::new(&model.config),
+            &model,
+            &rolled_win,
+            &lineage,
+        )
+        .unwrap();
+        assert_eq!(restored_rolled.logical_len(), depth as i32);
+        assert_eq!(restored_rolled.token_history(), lineage.as_slice());
+        for (a, b) in restored_exact
+            .window_views()
+            .into_iter()
+            .zip(restored_rolled.window_views())
+        {
+            let (ak, av) = a.unwrap();
+            let (bk, bv) = b.unwrap();
+            assert_eq!(
+                ak.to_uint16_native().unwrap(),
+                bk.to_uint16_native().unwrap()
+            );
+            assert_eq!(
+                av.to_uint16_native().unwrap(),
+                bv.to_uint16_native().unwrap()
+            );
+        }
+
+        // Window ending before `depth` must fail.
+        let mut short_win = DraftContextWindow::new(hidden, guard_slots).unwrap();
+        short_win
+            .store_rows(&all_rows.slice_axis(0, 0, i64::from(depth - 1)).unwrap(), 0)
+            .unwrap();
+        assert!(
+            DFlash2ContextCache::restore(
+                DFlash2ContextCache::new(&model.config),
+                &model,
+                &short_win,
+                &lineage,
+            )
+            .is_err()
+        );
+
+        // Wrapped window whose oldest needed rows were overwritten (`window.begin() > needed_first`) must fail.
+        let mut tight_win = DraftContextWindow::new(hidden, ring_rows).unwrap();
+        tight_win.store_rows(&all_rows, 0).unwrap();
+        assert!(tight_win.end() > depth);
+        assert!(tight_win.begin() > depth.saturating_sub(ring_rows));
+        assert!(
+            DFlash2ContextCache::restore(
+                DFlash2ContextCache::new(&model.config),
+                &model,
+                &tight_win,
+                &lineage,
+            )
+            .is_err()
+        );
     }
 }

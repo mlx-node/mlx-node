@@ -46,6 +46,7 @@ use crate::transformer::{
     PagedWindowSlot,
 };
 
+use super::attention::PrefillChunkScopeGuard;
 use super::config::{LayerKind, MuseGlimmerConfig};
 use super::decoder_layer::{MuseGlimmerDecoderLayer, MusePendingPostFfn};
 use super::dflash::DFlashModel;
@@ -60,19 +61,23 @@ use super::stream_guard::{GuardOutcome, StreamGuard};
 #[path = "scheduler.rs"]
 mod scheduler;
 pub(crate) use scheduler::MuseSchedulerState;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use scheduler::{
+    Dflash2PrefillSlicePlan, ForcePrefillPrevBarrierEvalGuard, MuseOwnerState, MusePrefillRun,
+    SeqCaptureBoundaries, compute_dflash2_prefill_slice_plan, contended_metal_window_layers,
+    contended_window_known_heavy, force_prefill_prev_barrier_eval_for_test,
+    planned_muse_prefill_breaks, planned_muse_prefill_breaks_with_structural,
+    prefill_sub_boundaries_with_extra, scaled_contended_window_ms,
+};
 #[cfg(not(feature = "test-hooks"))]
 #[allow(unused_imports)]
 pub(crate) use scheduler::{
     Dflash2PrefillSlicePlan, MuseOwnerState, MusePrefillRun, SeqCaptureBoundaries,
-    compute_dflash2_prefill_slice_plan, planned_muse_prefill_breaks,
-    prefill_sub_boundaries_with_extra,
-};
-#[cfg(feature = "test-hooks")]
-#[doc(hidden)]
-pub use scheduler::{
-    Dflash2PrefillSlicePlan, MuseOwnerState, MusePrefillRun, SeqCaptureBoundaries,
-    compute_dflash2_prefill_slice_plan, planned_muse_prefill_breaks,
-    prefill_sub_boundaries_with_extra,
+    compute_dflash2_prefill_slice_plan, contended_metal_window_layers,
+    contended_window_known_heavy, planned_muse_prefill_breaks,
+    planned_muse_prefill_breaks_with_structural, prefill_sub_boundaries_with_extra,
+    scaled_contended_window_ms,
 };
 #[cfg(not(feature = "test-hooks"))]
 #[path = "scheduled_dflash.rs"]
@@ -470,7 +475,7 @@ mod inner_vis {
         pub(crate) seq_extra_capture_boundaries: HashMap<SeqId, SeqCaptureBoundaries>,
         pub(crate) active_scheduled_seqs: HashSet<SeqId>,
         pub(crate) exclusive_turn_active: bool,
-        pub(crate) last_cuda_active_disk_tick: Option<Instant>,
+        pub(crate) last_active_disk_tick: Option<Instant>,
     }
 
     /// Settle basis for one [`MuseGlimmerInner::run_paged_layer_loop`] call.
@@ -510,6 +515,9 @@ mod inner_vis {
         pub(crate) scheduled_dflash_states: HashMap<SeqId, scheduled_dflash::ScheduledDFlashState>,
         pub(crate) scheduled_dflash_verify:
             Option<crate::engine::scheduled_verify::ScheduledVerifyBatch>,
+        pub(crate) open_multi_lane_tree: Option<scheduled_dflash::MuseOpenMultiLaneTree>,
+        pub(crate) prefetched_multi_lane_tree:
+            Option<scheduled_dflash::MusePrefetchedMultiLaneTree>,
         pub(crate) cache_recency: Arc<CacheRecency>,
         pub paged: Option<MusePagedRuntime>,
         pub(crate) pool_guards: Vec<PoolCacheLimitGuard>,
@@ -610,7 +618,7 @@ impl MusePagedRuntime {
             seq_extra_capture_boundaries: HashMap::new(),
             active_scheduled_seqs: HashSet::new(),
             exclusive_turn_active: false,
-            last_cuda_active_disk_tick: None,
+            last_active_disk_tick: None,
         }
     }
 
@@ -780,6 +788,8 @@ impl MuseGlimmerInner {
             dflash2_turn_contexts: HashMap::new(),
             scheduled_dflash_states: HashMap::new(),
             scheduled_dflash_verify: None,
+            open_multi_lane_tree: None,
+            prefetched_multi_lane_tree: None,
             cache_recency: Arc::new(CacheRecency::new()),
             paged,
             pool_guards: Vec::new(),
@@ -937,7 +947,7 @@ impl MuseGlimmerInner {
         win: &DraftContextWindow,
         position: u32,
     ) -> bool {
-        if position == 0 || win.end() != position {
+        if position == 0 || win.end() < position {
             return false;
         }
         if let Some(draft) = self.dflash2.as_ref() {
@@ -1023,10 +1033,28 @@ impl MuseGlimmerInner {
                 std::collections::hash_map::Entry::Occupied(e) => {
                     let w = e.into_mut();
                     if w.end() != first_pos {
-                        if w.slots() < live_slots {
-                            *w = DraftContextWindow::new(width, live_slots)?;
+                        if first_pos > w.begin() && first_pos < w.end() {
+                            // Live rollback inside the retained window: truncate `end`
+                            // back to `first_pos` while preserving `[new_begin, first_pos)`
+                            // so future restores and checkpoints keep full sliding coverage.
+                            let target_slots = w.slots().max(live_slots);
+                            let new_begin = w.begin().max(first_pos.saturating_sub(target_slots));
+                            let raw = w.repack_range_bytes(new_begin, first_pos, target_slots)?;
+                            let mut truncated = DraftContextWindow::new(width, target_slots)?;
+                            if truncated.read_bytes(&raw, new_begin, first_pos)? {
+                                *w = truncated;
+                            } else {
+                                if w.slots() < live_slots {
+                                    *w = DraftContextWindow::new(width, live_slots)?;
+                                }
+                                w.restart(first_pos);
+                            }
+                        } else {
+                            if w.slots() < live_slots {
+                                *w = DraftContextWindow::new(width, live_slots)?;
+                            }
+                            w.restart(first_pos);
                         }
-                        w.restart(first_pos);
                     } else if w.slots() < live_slots {
                         // One-time upgrade of a `logical_slots` window restored
                         // from `PackedDraftWindow::to_window()` so subsequent
@@ -1339,6 +1367,8 @@ impl MuseGlimmerInner {
         )?;
         if !matches!(outcome, PreparedSlidingPrefix::Continued(_)) {
             self.sliding_cold_checkpoints.remove(&seq_id);
+            self.abort_scheduled_multi_lane_verify_tree_dflash2(&[seq_id]);
+            self.clear_prefetched_multi_lane_tree_for(seq_id);
             self.scheduled_dflash_states.remove(&seq_id);
         }
         Ok(outcome.cached_prefix_len())
@@ -1421,7 +1451,9 @@ impl MuseGlimmerInner {
     }
 
     fn release_paged_request_inner(&mut self, seq_id: SeqId) -> std::result::Result<u32, String> {
-        self.abort_prefill_run(seq_id);
+        let _ = self.abort_prefill_run(seq_id);
+        self.abort_scheduled_multi_lane_verify_tree_dflash2(&[seq_id]);
+        self.clear_prefetched_multi_lane_tree_for(seq_id);
         self.sliding_cold_checkpoints.remove(&seq_id);
         self.scheduled_dflash_states.remove(&seq_id);
         self.dflash2_turn_contexts.remove(&seq_id);
@@ -1551,14 +1583,9 @@ impl MuseGlimmerInner {
         }
 
         // 2b. Metal Apple10+ / CUDA fused 2-stage zero-DRAM greedy argmax for `q4k@t64` LM head
-        //     (Metal: uniform `q4ku`, `M = 3..=32` matches `try_q4k_head_f32` MatmulLaneQuads
-        //     bit-for-bit with exact in-kernel `softcap` while `M = 1..=2` falls through to FP32
-        //     column logits for exact parity; CUDA: `M = 1..=32` `Tiled64` `Q4_K`).
-        let q4k_argmax_m_ok = if crate::accelerator::cuda_ops_available() {
-            (1..=32).contains(&m)
-        } else {
-            (3..=32).contains(&m)
-        };
+        //     (Metal: general `q4k@t64` or uniform `q4ku`, `M = 1..=32` matching `try_q4k_head_f32`
+        //     bit-for-bit with exact in-kernel `softcap`; CUDA: `M = 1..=32` `Tiled64` `Q4_K`).
+        let q4k_argmax_m_ok = (1..=32).contains(&m);
         if greedy_argmax
             && !has_bias
             && cap.is_finite()
@@ -1726,6 +1753,64 @@ impl MuseGlimmerInner {
             return Ok(capped);
         }
         fwd::shape_logits(&raw_logits, None, Some(cap as f64))
+    }
+
+    /// Zero-DRAM fused `q4k@t64` (general or uniform `q4ku`, `1 <= M <= 32`)
+    /// `lm_head` + softcap + optional `suppressed_open_token` mask + full-vocab
+    /// online-softmax `Dflash2RowsMass` + top-K (`1 <= top_k <= 64`), returning
+    /// `(top_ids [M, top_k] i32, top_vals [M, top_k] f32, masses [M, 3] u32,
+    /// out_cols)` for direct consumption by `dflash2_rows_tree_select_sparse`.
+    pub(crate) fn try_project_q4k_topk64_from_normed_2d(
+        &self,
+        normed_2d: &MxArray,
+        top_k: usize,
+        suppressed_open_token: Option<u32>,
+    ) -> Result<Option<(MxArray, MxArray, MxArray, usize)>> {
+        if !(1..=64).contains(&top_k) {
+            return Ok(None);
+        }
+        let text = &self.config.text_config;
+        let vocab = text.vocab_size;
+        let cap = text.final_logit_softcapping;
+        let has_bias = lm_head_has_bias(self.lm_head.as_ref());
+        if has_bias || !cap.is_finite() || cap < 0.0 || vocab == 0 {
+            return Ok(None);
+        }
+        let Some(head @ LinearProj::Quantized(ql)) = self.lm_head.as_ref() else {
+            return Ok(None);
+        };
+        if normed_2d.ndim()? != 2 || normed_2d.dtype()? != DType::BFloat16 {
+            return Ok(None);
+        }
+        let m = normed_2d.shape_at(0)?;
+        if !(1..=32).contains(&m) {
+            return Ok(None);
+        }
+        let weight_rows = ql.get_weight().shape_at(0)? as usize;
+        let out_cols = vocab.min(weight_rows);
+        if out_cols == 0 {
+            return Ok(None);
+        }
+
+        let mult = text.output_multiplier;
+        let apply_mult = !self.output_multiplier_folded && (mult - 1.0).abs() > f32::EPSILON;
+        let lm_in = if apply_mult {
+            let scaled = normed_2d.mul_scalar(mult as f64)?;
+            if scaled.dtype()? != DType::BFloat16 {
+                scaled.astype(DType::BFloat16)?
+            } else {
+                scaled
+            }
+        } else {
+            normed_2d.clone()
+        };
+
+        let Some((top_ids, top_vals, masses)) =
+            head.try_q4k_head_topk64(&lm_in, out_cols, top_k, cap, suppressed_open_token)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((top_ids, top_vals, masses, out_cols)))
     }
 
     /// Project pre-normed `[B, T, H]` hidden rows into `[B, T, vocab]` softcapped logits.
@@ -2062,6 +2147,22 @@ impl MuseGlimmerInner {
                 && seq_len > 1;
 
             let layer0: &MuseGlimmerDecoderLayer = unsafe { &*self.layers.as_ptr() };
+            let _prefill_chunk_scope = if is_prefill {
+                let has_rope = self
+                    .config
+                    .text_config
+                    .layer_kinds
+                    .contains(&LayerKind::Sliding);
+                Some(PrefillChunkScopeGuard::enter(
+                    layer0.attention.build_prefill_chunk_cache(
+                        first_logical_position,
+                        seq_len as usize,
+                        has_rope,
+                    )?,
+                ))
+            } else {
+                None
+            };
             let normed0 = layer0.input_layernorm().forward(&hidden)?;
             let mut pending: Option<MusePendingPostFfn> = {
                 let paged = self
@@ -2295,6 +2396,22 @@ impl MuseGlimmerInner {
                 Ok((route.clone(), window))
             };
             let layer0: &MuseGlimmerDecoderLayer = unsafe { &*self.layers.as_ptr() };
+            let _prefill_chunk_scope = if is_prefill {
+                let has_rope = self
+                    .config
+                    .text_config
+                    .layer_kinds
+                    .contains(&LayerKind::Sliding);
+                Some(PrefillChunkScopeGuard::enter(
+                    layer0.attention.build_prefill_chunk_cache(
+                        first_logical_position,
+                        tokens.len(),
+                        has_rope,
+                    )?,
+                ))
+            } else {
+                None
+            };
             let normed0 = layer0.input_layernorm().forward(&hidden)?;
             let mut pending = {
                 let paged = self
@@ -2387,6 +2504,20 @@ impl MuseGlimmerInner {
         for gid in 0..rt.coordinator.groups().len() {
             if let Ok(adapter) = rt.coordinator.adapter(gid) {
                 arrays.extend(adapter.pending_pool_write_arrays_for_eval());
+            }
+        }
+        arrays
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn collect_dirty_pending_pool_write_arrays_for_test(&self) -> Vec<MxArray> {
+        let Some(rt) = self.paged.as_ref() else {
+            return Vec::new();
+        };
+        let mut arrays = Vec::new();
+        for gid in 0..rt.coordinator.groups().len() {
+            if let Ok(adapter) = rt.coordinator.adapter(gid) {
+                arrays.extend(adapter.dirty_pending_pool_write_arrays_for_test());
             }
         }
         arrays
@@ -2578,6 +2709,46 @@ impl MuseGlimmerInner {
         .map_err(Error::from_reason)
     }
 
+    /// Verify-commit KV settle for 1D speculative verify (`MuseSpecPagedCache::settle_committed`).
+    ///
+    /// When async GPU overlap is available (Metal / CUDA):
+    /// - NEVER synchronously drains Group 0 (Full attention) here; pending pool
+    ///   writes submit asynchronously in the single end-of-commit `async_eval`.
+    /// - Only settles Group 1 (SWA) via [`Self::settle_sliding_kv_only`] when
+    ///   legacy cold sidecar rungs are active OR Group 1 has prunable expired
+    ///   blocks without sufficient free headroom across all active sequences.
+    pub(crate) fn settle_paged_kv_step_for_verify_commit(
+        &mut self,
+        seq_id: SeqId,
+        committed: u32,
+    ) -> Result<()> {
+        if !(crate::accelerator::supports_async_overlap()
+            || crate::accelerator::cuda_ops_available())
+        {
+            return self.settle_paged_kv_step(seq_id, MusePagedSettle::Committed(committed));
+        }
+        let (uses_state_disk, bs, active_seqs) =
+            self.paged.as_ref().map_or((false, 16u32, 0usize), |rt| {
+                (
+                    rt.uses_state_disk(),
+                    rt.coordinator.full_adapter().block_size().max(1),
+                    rt.active_scheduled_seqs.len(),
+                )
+            });
+        let per_seq_headroom = (crate::models::qwen3_5::verify_tree::MAX_TREE_NODES as u32)
+            .div_ceil(bs.max(1))
+            .saturating_add(2);
+        let needed_headroom = per_seq_headroom.saturating_mul(active_seqs.max(1) as u32);
+        let needs_legacy_cold = !uses_state_disk && !self.cold_anchor_rungs().is_empty();
+        let needs_swa_prune = needs_legacy_cold
+            || (self.has_prunable_sliding_blocks(seq_id, committed)
+                && !self.swa_has_free_headroom(needed_headroom));
+        if needs_swa_prune {
+            self.settle_sliding_kv_only(seq_id, MusePagedSettle::Committed(committed))?;
+        }
+        Ok(())
+    }
+
     /// Evaluate pending pool writes (in ONE batched GPU eval across all KV groups),
     /// capture cold checkpoints / rungs, and prune sliding groups.
     pub(crate) fn settle_paged_kv_step(
@@ -2631,25 +2802,54 @@ impl MuseGlimmerInner {
             .map_err(Error::from_reason)?;
         let ids = MxArray::from_uint32(tokens, &[1, tokens.len() as i64])?;
         let end_pos = first_logical_position.saturating_add(tokens.len() as u32);
-        let async_no_drain = !compute_logits
-            && self
-                .paged
-                .as_ref()
-                .is_some_and(MusePagedRuntime::uses_state_disk)
-            && (crate::accelerator::supports_async_overlap()
-                || crate::accelerator::cuda_ops_available())
-            && !self.has_prunable_sliding_blocks(self.active_paged_seq, end_pos);
+        let async_gpu = crate::accelerator::supports_async_overlap()
+            || crate::accelerator::cuda_ops_available();
+        let (uses_state_disk, bs, active_seqs, chunk_tokens) = self.paged.as_ref().map_or(
+            (
+                false,
+                16u32,
+                0usize,
+                super::memory::default_prefill_chunk_rows(),
+            ),
+            |rt| {
+                (
+                    rt.uses_state_disk(),
+                    rt.coordinator.full_adapter().block_size().max(1),
+                    rt.active_scheduled_seqs.len(),
+                    u32::try_from(rt.prefill_chunk_size)
+                        .unwrap_or(u32::MAX)
+                        .max(1),
+                )
+            },
+        );
+        let async_non_final = !compute_logits && uses_state_disk && async_gpu;
+        let next_chunk_blocks = chunk_tokens.max(tokens.len() as u32).div_ceil(bs);
+        let needed_headroom = next_chunk_blocks.saturating_mul(active_seqs.max(1) as u32);
+        let need_prune = self.has_prunable_sliding_blocks(self.active_paged_seq, end_pos)
+            && !self.swa_has_free_headroom(needed_headroom);
         let normed = self.run_paged_layer_loop_normed(
             &ids,
             tokens.len() as u32,
             first_logical_position,
             true,
-            (!async_no_drain).then_some(MusePagedSettle::Cursor),
+            (!async_non_final).then_some(MusePagedSettle::Cursor),
             tap,
             compute_logits.then_some(true),
         )?;
-        if async_no_drain {
-            self.submit_pending_pool_writes_async("muse_paged_prefill_slice_async")?;
+        if async_non_final {
+            if !need_prune {
+                self.submit_pending_pool_writes_async("muse_paged_prefill_slice_async")?;
+            } else {
+                // Only settle Group 1 (SWA) before pruning expired SWA blocks,
+                // keeping Group 0 (Full INT8) writes completely async.
+                if let Some(rt) = self.paged.as_mut()
+                    && let Some(swa) = rt.coordinator.sliding_adapter_mut()
+                {
+                    swa.eval_pending_pool_writes().map_err(Error::from_reason)?;
+                }
+                self.submit_full_pending_pool_writes_async("muse_paged_prefill_slice_full_async")?;
+                self.settle_sliding_kv_only(self.active_paged_seq, MusePagedSettle::Cursor)?;
+            }
         }
         match normed {
             Some(n) => self
@@ -3276,6 +3476,9 @@ impl PagedBackend for MuseGlimmerInner {
     ) -> Result<MxArray> {
         let cached = prefix.effective_cached_prefix_len as u32;
         let chunk_size = self.prefill_chunk_size();
+        if cached == 0 && suffix_tokens.len() > chunk_size.max(1) as usize {
+            self.maybe_pregrow_swa_for_async_prefill(self.active_paged_seq, suffix_tokens.len());
+        }
         fwd::chunked_prefill_ranges(
             self,
             suffix_tokens.len() as i64,
@@ -3574,13 +3777,16 @@ impl ChatBackend for MuseGlimmerInner {
         if scope == ResetScope::Command {
             let active_runs: Vec<SeqId> = self.prefill_runs.keys().copied().collect();
             for seq_id in active_runs {
-                self.abort_prefill_run(seq_id);
+                let _ = self.abort_prefill_run(seq_id);
             }
             self.clear_scheduled_dflash()?;
             self.sliding_cold_checkpoints.clear();
             self.dflash2_turn_contexts.clear();
         } else {
-            self.abort_prefill_run(self.active_paged_seq);
+            let _ = self.abort_prefill_run(self.active_paged_seq);
+            self.abort_scheduled_solo_verify_tree_dflash2(self.active_paged_seq);
+            self.abort_scheduled_multi_lane_verify_tree_dflash2(&[self.active_paged_seq]);
+            self.clear_prefetched_multi_lane_tree_for(self.active_paged_seq);
             self.scheduled_dflash_states.remove(&self.active_paged_seq);
             self.sliding_cold_checkpoints.remove(&self.active_paged_seq);
             self.dflash2_turn_contexts.remove(&self.active_paged_seq);
@@ -4260,6 +4466,90 @@ impl MuseGlimmerInner {
         self.close_state_disk(deadline)
     }
 
+    pub fn write_behind_waiting_for_test(&self) -> u32 {
+        self.paged
+            .as_ref()
+            .and_then(|rt| rt.state_store.disk.as_ref())
+            .map_or(0, |d| d.write_behind.snapshot().waiting)
+    }
+
+    pub fn last_active_disk_tick_for_test(&self) -> Option<Instant> {
+        self.paged.as_ref().and_then(|rt| rt.last_active_disk_tick)
+    }
+
+    pub fn set_last_active_disk_tick_for_test(&mut self, ts: Option<Instant>) {
+        if let Some(rt) = self.paged.as_mut() {
+            rt.last_active_disk_tick = ts;
+        }
+    }
+
+    pub fn detach_state_disk_for_test(&mut self) {
+        if let Some(rt) = self.paged.as_mut() {
+            let _ = rt.state_store.take_disk();
+        }
+    }
+
+    pub fn capture_ordinary_anchor_for_test(
+        &mut self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        boundary: u32,
+        is_head: bool,
+    ) -> Result<(crate::disk_tier::store::EntryId, u64)> {
+        let rt = self
+            .paged
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("Muse-Glimmer paged runtime missing"))?;
+        rt.coordinator
+            .reset_scheduled_request(seq_id)
+            .map_err(Error::from_reason)?;
+        rt.coordinator
+            .reserve_rows_all(seq_id, tokens.len() as u32)
+            .map_err(Error::from_reason)?;
+        rt.coordinator
+            .record_tokens_all(seq_id, tokens)
+            .map_err(Error::from_reason)?;
+        rt.seq_reuse_cache.insert(seq_id, true);
+        let id = rt
+            .state_store
+            .capture_boundary(
+                &mut rt.coordinator,
+                seq_id,
+                tokens,
+                boundary,
+                0,
+                crate::disk_tier::store::StateClass::Ordinary,
+                None,
+                CaptureOptions {
+                    keep_prev_checkpoint: true,
+                    enqueue_write_behind: false,
+                    is_head,
+                    now: 0.0,
+                },
+            )?
+            .ok_or_else(|| Error::from_reason("capture_boundary returned None"))?;
+        let bytes = rt
+            .state_store
+            .store
+            .get(id)
+            .and_then(|e| e.ram())
+            .map_or(0, crate::disk_tier::store::StateBytes::state_bytes);
+        Ok((id, bytes))
+    }
+
+    pub fn trim_state_store_ram_cap_for_test(&mut self, cap_bytes: u64) {
+        if let Some(rt) = self.paged.as_mut() {
+            rt.state_store.set_ram_cap(cap_bytes);
+            rt.state_store.trim_ram_to_cap(&rt.coordinator, None);
+        }
+    }
+
+    pub fn state_store_contains_for_test(&self, id: crate::disk_tier::store::EntryId) -> bool {
+        self.paged
+            .as_ref()
+            .is_some_and(|rt| rt.state_store.store.get(id).is_some())
+    }
+
     /// Summary of entries currently in `MuseStateStore`: `(depth, is_checkpoint, is_head)`
     /// sorted ascending by `depth`.
     pub fn state_store_entry_summary_for_test(&self) -> Vec<(usize, bool, bool)> {
@@ -4305,6 +4595,18 @@ impl MuseGlimmerInner {
 
     pub fn has_active_prefill_run_for_test(&self, seq_id: SeqId) -> bool {
         self.prefill_runs.contains_key(&seq_id)
+    }
+
+    pub fn set_prefill_run_unsettled_async_from_for_test(
+        &mut self,
+        seq_id: SeqId,
+        unsettled_from: Option<usize>,
+    ) -> bool {
+        let Some(run) = self.prefill_runs.get_mut(&seq_id) else {
+            return false;
+        };
+        run.unsettled_async_from = unsettled_from;
+        true
     }
 
     pub fn state_tier_cold_cache_stats_for_test(&self) -> crate::cold_tier::ColdCacheStatsJs {
@@ -4568,6 +4870,8 @@ mod spec_paged_settle_tests_inner {
             dflash2_turn_contexts: HashMap::new(),
             scheduled_dflash_states: HashMap::new(),
             scheduled_dflash_verify: None,
+            open_multi_lane_tree: None,
+            prefetched_multi_lane_tree: None,
             cache_recency: Arc::new(CacheRecency::new()),
             paged: Some(paged),
             pool_guards: Vec::new(),
@@ -4724,6 +5028,8 @@ mod draft_window_off_boundary_tests {
             dflash2_turn_contexts: HashMap::new(),
             scheduled_dflash_states: HashMap::new(),
             scheduled_dflash_verify: None,
+            open_multi_lane_tree: None,
+            prefetched_multi_lane_tree: None,
             cache_recency: Arc::new(CacheRecency::new()),
             paged: Some(paged),
             pool_guards: Vec::new(),
@@ -5177,6 +5483,8 @@ mod draft_window_off_boundary_tests {
             dflash2_turn_contexts: HashMap::new(),
             scheduled_dflash_states: HashMap::new(),
             scheduled_dflash_verify: None,
+            open_multi_lane_tree: None,
+            prefetched_multi_lane_tree: None,
             cache_recency: Arc::new(CacheRecency::new()),
             paged: None,
             pool_guards: Vec::new(),

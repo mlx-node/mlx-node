@@ -1551,20 +1551,20 @@ mod cuda_prefill_tests {
         let k_got = MxArray::from_handle(out[0], "k_got").unwrap();
         let v_got = MxArray::from_handle(out[1], "v_got").unwrap();
         unsafe {
-            sys::mlx_array_slice_assign_axis_inplace(
+            assert!(sys::mlx_array_slice_assign_axis_inplace(
                 k_ref.as_raw_ptr(),
                 k_new.as_raw_ptr(),
                 2,
                 37,
                 45,
-            );
-            sys::mlx_array_slice_assign_axis_inplace(
+            ));
+            assert!(sys::mlx_array_slice_assign_axis_inplace(
                 v_ref.as_raw_ptr(),
                 v_new.as_raw_ptr(),
                 2,
                 37,
                 45,
-            );
+            ));
         }
         MxArray::eval_arrays(&[&k_got, &v_got, &k_ref, &v_ref]).unwrap();
         assert_eq!(
@@ -4147,11 +4147,12 @@ mod kquant_tiled_tests {
         }
     }
 
-    /// Regression test (Codex finding #2): fused uniform `q4ku@t64` argmax must
-    /// return `None` for `M = 1, 2` (so those fall back to FP32 column logits)
-    /// and for `M = 3..=32` match materialized softcapped FP32 logits bit-for-bit,
-    /// including saturated ties (`cap = 20.0`, raw logits `200` vs `220` picking
-    /// the lower token ID both intra-tile and cross-tile).
+    /// Regression test: fused uniform `q4ku@t64` argmax declines invalid softcaps,
+    /// out-of-range `M > 32`, and multi-split-K shapes, and for `M = 1..=32`
+    /// (`col_argmax_p1` at `M = 1..=2`, matrix-tier at `M = 3..=32`) matches
+    /// materialized softcapped FP32 logits bit-for-bit, including saturated ties
+    /// (`cap = 20.0`, raw logits `200` vs `220` picking the lower token ID both
+    /// intra-tile and cross-tile).
     #[test]
     fn q4k_uniform_fused_argmax_gates_m1_m2_and_matches_softcap_ties() -> Result<()> {
         #[cfg(not(target_os = "macos"))]
@@ -4169,19 +4170,16 @@ mod kquant_tiled_tests {
             assert!(ql.tile_kquant_layout()?);
             assert!(ql.is_q4k_uniform());
 
-            let x_all = x(32, k, 0xF202).reshape(&[32, k])?;
-            // M = 1, 2 must return None so caller uses FP32 column logits.
-            for m in [1i64, 2] {
-                let xm = x_all.slice_axis(0, 0, m)?;
-                assert!(
-                    ql.try_q4k_head_argmax(&xm, 0.0)?.is_none(),
-                    "M={m} cap=0.0 must decline fused argmax"
-                );
-                assert!(
-                    ql.try_q4k_head_argmax(&xm, 20.0)?.is_none(),
-                    "M={m} cap=20.0 must decline fused argmax"
-                );
-            }
+            let x_all = x(33, k, 0xF202).reshape(&[33, k])?;
+            // M > 32 must return None cleanly.
+            assert!(
+                ql.try_q4k_head_argmax(&x_all, 0.0)?.is_none(),
+                "M=33 cap=0.0 must decline fused argmax"
+            );
+            assert!(
+                ql.try_q4k_head_argmax(&x_all, 20.0)?.is_none(),
+                "M=33 cap=20.0 must decline fused argmax"
+            );
             // Invalid softcap values must also return None cleanly.
             let x8 = x_all.slice_axis(0, 0, 8)?;
             for bad_cap in [-1.0f32, f32::NAN, f32::INFINITY] {
@@ -4198,7 +4196,7 @@ mod kquant_tiled_tests {
             assert!(ql_split.tile_kquant_layout()?);
             assert!(ql_split.is_q4k_uniform());
             let x_split = x(16, 1024, 0xF204).reshape(&[16, 1024])?;
-            for m in [3i64, 8, 16] {
+            for m in [1i64, 2, 3, 8, 16] {
                 let xm = x_split.slice_axis(0, 0, m)?;
                 assert!(
                     ql_split.try_q4k_head_f32(&xm)?.is_some(),
@@ -4214,16 +4212,16 @@ mod kquant_tiled_tests {
                 );
             }
 
-            // M = 3..=32 parity against materialized F32 logits + inkling2_lm_head_softcap + argmax.
+            // M = 1..=32 parity against materialized F32 logits + inkling2_lm_head_softcap + argmax.
             for cap in [0.0f32, 20.0f32] {
-                for m in [3i64, 7, 8, 16, 17, 24, 32] {
+                for m in [1i64, 2, 3, 7, 8, 16, 17, 24, 32] {
                     let xm = x_all.slice_axis(0, 0, m)?;
                     let got = ql
                         .try_q4k_head_argmax(&xm, cap)?
-                        .expect("M=3..=32 uniform q4ku fused argmax must engage");
+                        .expect("M=1..=32 uniform q4ku fused argmax must engage");
                     let f32_logits = ql
                         .try_q4k_head_f32(&xm)?
-                        .expect("M=3..=32 uniform q4ku try_q4k_head_f32 must succeed");
+                        .expect("M=1..=32 uniform q4ku try_q4k_head_f32 must succeed");
                     let capped = mlx_core::models::inkling2::kernels::inkling2_lm_head_softcap(
                         &f32_logits,
                         None,
@@ -4302,7 +4300,7 @@ mod kquant_tiled_tests {
                 ),
             ] {
                 let tie_ql = build_exact_rows(rows)?;
-                for m in [3i64, 16, 32] {
+                for m in [1i64, 2, 3, 16, 32] {
                     let xm = x_ones_32.slice_axis(0, 0, m)?;
                     let raw_ids = tie_ql
                         .try_q4k_head_argmax(&xm, 0.0)?
@@ -6483,6 +6481,18 @@ mod clef_row_gather_tests {
                         .map(|_| 1 + (lcg(&mut st) % 31) as u8)
                         .collect();
                     MxArray::from_uint8(&scales, &[n, scale_cols]).unwrap()
+                } else if mode == PerLayerMode::IQ3S {
+                    // Packed uint8 companion pairs (qh byte, 4-bit scale nibble in 0..15).
+                    let scales: Vec<u8> = (0..n * scale_cols)
+                        .map(|idx| {
+                            if idx % 2 == 0 {
+                                (lcg(&mut st) & 0xFF) as u8
+                            } else {
+                                (lcg(&mut st) & 0x0F) as u8
+                            }
+                        })
+                        .collect();
+                    MxArray::from_uint8(&scales, &[n, scale_cols]).unwrap()
                 } else {
                     // Signed int8 scales in [-24, 24] \ {0}.
                     let scales: Vec<i8> = (0..n * scale_cols)
@@ -6493,9 +6503,14 @@ mod clef_row_gather_tests {
                         .collect();
                     MxArray::from_int8(&scales, &[n, scale_cols]).unwrap()
                 };
-                // Small positive float16 super-scales (~0.015..0.06) to avoid bf16 overflow.
+                // Small positive float16 super-scales to avoid bf16 overflow.
+                let bias_base: u16 = if mode == PerLayerMode::IQ3S {
+                    0x1c00
+                } else {
+                    0x2200
+                };
                 let biases: Vec<u16> = (0..n * bias_cols)
-                    .map(|_| 0x2200 + (lcg(&mut st) % 0x0600) as u16)
+                    .map(|_| bias_base + (lcg(&mut st) % 0x0400) as u16)
                     .collect();
                 let mut ql = QuantizedLinear::new(
                     MxArray::from_uint32(&words, &[n, weight_cols]).unwrap(),
@@ -6520,15 +6535,23 @@ mod clef_row_gather_tests {
             let modes = [
                 PerLayerMode::Q4K,
                 PerLayerMode::Q5K,
+                PerLayerMode::IQ3S,
                 PerLayerMode::IQ4XS,
                 PerLayerMode::IQ4NL,
             ];
             let n = 128i64;
             let mut st = 0x18A5_5EEDu32;
 
-            // Exercise both odd num_sb (K=256 -> num_sb=1, U_pad=16) and even num_sb (K=512),
-            // plus partial tail row counts M = 65, 97, 130.
-            for &(k, m) in &[(256i64, 65i64), (512, 65), (512, 97), (512, 130)] {
+            // Exercise both odd num_sb (K=256 -> num_sb=1, K=768 -> num_sb=3)
+            // and even num_sb (K=512), plus partial tail row counts across
+            // BM=64 and BM=128 boundaries: M = 65, 97, 129, 161.
+            for &(k, m) in &[
+                (256i64, 65i64),
+                (512, 65),
+                (512, 97),
+                (768, 129),
+                (512, 161),
+            ] {
                 let mut x_vals: Vec<f32> = (0..m * k).map(|_| rand_sym(&mut st)).collect();
                 // Make row 0 all zeros to exercise the amax <= 2^-100 zero-group branch.
                 for v in &mut x_vals[0..k as usize] {
@@ -6613,13 +6636,16 @@ mod clef_row_gather_tests {
             }
 
             // Non-finite propagation: NaN, +Inf, -Inf must poison every column of their row
-            // without corrupting neighboring rows (test both K=256 odd num_sb and K=512).
-            for &k in &[256i64, 512] {
-                let m = 65i64;
+            // without corrupting neighboring rows (test odd num_sb K=256, 768 and even K=512
+            // at M=129 covering all 4 SGs of tile 0 + tile 1 of BM=128).
+            for &k in &[256i64, 512, 768] {
+                let m = 129i64;
                 let mut x_nf: Vec<f32> = (0..m * k).map(|_| rand_sym(&mut st)).collect();
                 x_nf[3 * k as usize + 17] = f32::NAN;
                 x_nf[31 * k as usize + 127] = f32::INFINITY;
                 x_nf[64 * k as usize + (k as usize - 1)] = f32::NEG_INFINITY;
+                x_nf[96 * k as usize + 63] = f32::NAN;
+                x_nf[128 * k as usize + 1] = f32::INFINITY;
                 let x_nf_arr = MxArray::from_float32(&x_nf, &[1, m, k])?.astype(DType::BFloat16)?;
                 let aux_nf = MxArray::from_float32(&vec![0.5f32; (m * n) as usize], &[1, m, n])?
                     .astype(DType::BFloat16)?;
@@ -6651,7 +6677,7 @@ mod clef_row_gather_tests {
                         ),
                     ] {
                         let vals = got.astype(DType::Float32)?.to_float32()?;
-                        for &bad_row in &[3usize, 31, 64] {
+                        for &bad_row in &[3usize, 31, 64, 96, 128] {
                             for col in 0..n as usize {
                                 assert!(
                                     vals[bad_row * n as usize + col].is_nan(),
@@ -6660,7 +6686,7 @@ mod clef_row_gather_tests {
                                 );
                             }
                         }
-                        for &good_row in &[0usize, 2, 4, 32, 63] {
+                        for &good_row in &[0usize, 2, 4, 32, 63, 95, 97, 127] {
                             for col in 0..n as usize {
                                 assert!(
                                     vals[good_row * n as usize + col].is_finite(),
@@ -6705,7 +6731,11 @@ mod clef_row_gather_tests {
             //                  (verifies cancellation on 1e36 activations without overflow!)
             //   - cols 56..64: d = dmin = 2^-14 (0x0400), sc = mn = 1, all codes q = 0 -> w = -2^-14
             //                  (verifies finite nonzero output on 1e36 activations without overflow!)
-            fn build_special_q45k(mode: PerLayerMode, k: i64) -> QuantizedLinear {
+            fn build_special_q45k(
+                mode: PerLayerMode,
+                k: i64,
+                non_uniform: bool,
+            ) -> QuantizedLinear {
                 let kq = kquant_mode_params(mode).unwrap();
                 let n = 64i64;
                 let weight_cols = k * i64::from(kq.bits) / 32;
@@ -6737,7 +6767,7 @@ mod clef_row_gather_tests {
                     } else if row < 56 {
                         (true, 1u8, 0x0400u16) // 2^-14 f16, q=1 -> w=0
                     } else {
-                        (false, 1u8, 0x0400u16) // 2^-14 f16, q=0 -> w=-2^-14
+                        (false, 1u8, 0x0400u16) // 2^-14 f16, q=0 -> w=-2^-14 * mn
                     };
                     if q_one {
                         for u in 0..units {
@@ -6746,7 +6776,15 @@ mod clef_row_gather_tests {
                         }
                     }
                     let sbase = row * scale_cols as usize;
-                    scales[sbase..sbase + scale_cols as usize].fill(sc_val);
+                    if non_uniform {
+                        for u in 0..units {
+                            let v = if (u & 1) == 1 { sc_val * 2 } else { sc_val };
+                            scales[sbase + u * 2] = v;
+                            scales[sbase + u * 2 + 1] = v;
+                        }
+                    } else {
+                        scales[sbase..sbase + scale_cols as usize].fill(sc_val);
+                    }
                     let bbase = row * bias_cols as usize;
                     biases[bbase..bbase + bias_cols as usize].fill(d_bits);
                 }
@@ -6761,80 +6799,415 @@ mod clef_row_gather_tests {
                 );
                 assert!(ql.tile_kquant_layout().unwrap(), "{mode:?} must tile");
                 assert!(ql.supports_int8_prefill(), "{mode:?} must support INT8");
+                if mode == PerLayerMode::Q4K {
+                    assert_eq!(
+                        ql.is_q4k_uniform(),
+                        !non_uniform,
+                        "Q4K non_uniform={non_uniform} compaction mismatch"
+                    );
+                }
                 ql
             }
 
-            let m = 65i64;
-            let k = 5120i64;
+            let m = 161i64;
             let n = 64i64;
-            let mut x_vals = vec![0.0f32; (m * k) as usize];
-            for row in 0..m as usize {
-                for col in 0..k as usize {
-                    x_vals[row * k as usize + col] = if row < 32 {
-                        // Exact Codex repro: 31 copies of 127/64 + 1 copy of 126/64 per 32-group
-                        // (sum = 63.484375, which BF16 rounded to 63.5 -> drifted to ~-2.5 at K=5120).
-                        if col % 32 == 31 {
-                            126.0 / 64.0
+            // Test both odd num_sb (K=768) and long even num_sb (K=5120) at M=161
+            // (multi-tile BM128 + partial SG tail), covering cancellation at
+            // |x| = 127/64, 1.0, 100.0, 1e10, 1e-6, and 1e36.
+            for &k in &[768i64, 5120i64] {
+                let mut x_vals = vec![0.0f32; (m * k) as usize];
+                for row in 0..m as usize {
+                    for col in 0..k as usize {
+                        x_vals[row * k as usize + col] = if row < 32 {
+                            // Exact Codex repro: 31 copies of 127/64 + 1 copy of 126/64 per 32-group
+                            // (sum = 63.484375, which BF16 rounded to 63.5 -> drifted to ~-2.5 at K=5120).
+                            if col % 32 == 31 {
+                                126.0 / 64.0
+                            } else {
+                                127.0 / 64.0
+                            }
+                        } else if row < 48 {
+                            // 24-bit repeating amax/127 scale (1.0 / 127.0): 31x 1.0 + 1x 0.5
+                            if col % 32 == 31 { 0.5 } else { 1.0 }
+                        } else if row < 80 {
+                            100.0f32
+                        } else if row < 112 {
+                            1e10f32
+                        } else if row < 144 {
+                            1e-6f32
                         } else {
-                            127.0 / 64.0
+                            // Large finite activations (~1e36): must NOT overflow m-term to Inf/NaN!
+                            1e36f32
+                        };
+                    }
+                }
+                let x = MxArray::from_float32(&x_vals, &[1, m, k])?.astype(DType::BFloat16)?;
+                let pre = PreparedInt8Prefill::try_new(&x)?
+                    .expect("PreparedInt8Prefill::try_new must succeed on Metal NAX");
+
+                for (mode, non_uniform) in [
+                    (PerLayerMode::Q4K, false),
+                    (PerLayerMode::Q4K, true),
+                    (PerLayerMode::Q5K, false),
+                ] {
+                    let ql = build_special_q45k(mode, k, non_uniform);
+                    let out = ql
+                        .forward_int8_prefill(&pre)?
+                        .expect("forward_int8_prefill must succeed");
+                    let got = out.astype(DType::Float32)?.to_float32()?;
+
+                    // 1) Exact affine cancellation across K (cols 0..48, rows 0..144):
+                    //    - cols 0..32 (d=1, sc=1 or {1,2}): exact 0.0 cancellation across all magnitudes
+                    //    - cols 32..48 (d=1+2^-10, sc=3 or {3,6}): each 32-elem unit is 24-bit exact,
+                    //      so summing 160 units exceeds 24-bit FP32; Pass-2-FIRST (`cf = m_acc +
+                    //      sum(t_u)`) stays within <= 1 FP32 ULP (`rel <= 1.3e-7`, vs BF16's
+                    //      ~1000x larger `-2.5` / `~1e10` drift) while cutting live acc regs 64->32.
+                    let nu_scale = if non_uniform { 2.0f32 } else { 1.0f32 };
+                    for row in 0..144usize {
+                        for col in 0..48usize {
+                            let tol = if row < 32 {
+                                if col < 32 { 1e-4 } else { 2e-3 * nu_scale }
+                            } else if row < 48 {
+                                5e-3 * nu_scale
+                            } else if row < 80 {
+                                if col < 32 { 1e-2 } else { 0.25 * nu_scale }
+                            } else if row < 112 {
+                                if col < 32 { 1e5 } else { 4e7 * nu_scale }
+                            } else if col < 32 {
+                                1e-8
+                            } else {
+                                1e-7 * nu_scale
+                            };
+                            let v = got[row * n as usize + col];
+                            assert!(
+                                v.is_finite() && v.abs() <= tol,
+                                "{mode:?} nu={non_uniform} K={k} cancel row={row} col={col}: expected ~0.0 (tol={tol}), got {v}"
+                            );
                         }
-                    } else if row < 48 {
-                        // 24-bit repeating amax/127 scale (1.0 / 127.0): 31x 1.0 + 1x 0.5
-                        if col % 32 == 31 { 0.5 } else { 1.0 }
-                    } else {
-                        // Large finite activations (~1e36): must NOT overflow m-term to Inf/NaN!
-                        1e36f32
-                    };
+                    }
+                    // 2) Large finite 1e36 activations (rows 144..161, spanning BM=128 tile 1):
+                    //    - cols 48..56 have w = 0 (d=dmin=2^-14, q=1) -> exact 0.0 without overflow
+                    //    - cols 56..64 have w = -2^-14 * mn (q=0) -> finite -K * 1e36 * 2^-14 * avg_mn
+                    let avg_mn = if non_uniform { 1.5f64 } else { 1.0f64 };
+                    let expected_big = (-(k as f64) * 1e36f64 * (2.0f64).powi(-14) * avg_mn) as f32;
+                    for row in 144..m as usize {
+                        for col in 48..56usize {
+                            let v = got[row * n as usize + col];
+                            assert!(
+                                v.is_finite() && v.abs() <= 1e29,
+                                "{mode:?} nu={non_uniform} K={k} large-1e36-cancel row={row} col={col}: expected ~0.0, got {v}"
+                            );
+                        }
+                        for col in 56..n as usize {
+                            let v = got[row * n as usize + col];
+                            assert!(
+                                v.is_finite(),
+                                "{mode:?} nu={non_uniform} K={k} large-1e36 row={row} col={col}: got non-finite {v}"
+                            );
+                            let rel = ((v - expected_big) / expected_big).abs();
+                            assert!(
+                                rel < 0.02,
+                                "{mode:?} nu={non_uniform} K={k} large-1e36 row={row} col={col}: got {v}, expected {expected_big} (rel={rel})"
+                            );
+                        }
+                    }
                 }
             }
-            let x = MxArray::from_float32(&x_vals, &[1, m, k])?.astype(DType::BFloat16)?;
-            let pre = PreparedInt8Prefill::try_new(&x)?
-                .expect("PreparedInt8Prefill::try_new must succeed on Metal NAX");
+            Ok(())
+        }
+    }
 
-            for mode in [PerLayerMode::Q4K, PerLayerMode::Q5K] {
-                let ql = build_special_q45k(mode, k);
-                let out = ql
-                    .forward_int8_prefill(&pre)?
-                    .expect("forward_int8_prefill must succeed");
-                let got = out.astype(DType::Float32)?.to_float32()?;
+    #[test]
+    fn int8_prefill_nax_iq3s_and_q4k_swiglu_i8out_and_bm128_edge_cases() -> Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use mlx_core::array::DType;
+            use mlx_core::models::quant_dispatch::test_hooks::mode_to_str;
+            use mlx_core::models::quant_dispatch::{PerLayerMode, kquant_mode_params};
+            use std::ffi::CString;
 
-                // 1) Exact affine cancellation across K=5120 (cols 0..48, rows 0..48):
-                //    - rows 0..32 (power-of-2 scale 1/64): exact 0.0 cancellation (<= 1e-4)
-                //    - rows 32..48 (repeating 1/127 scale, sum ≈ 5040): within 4 FP32 ULPs (<= 5e-3,
-                //      i.e. < 1e-6 relative, vs the old BF16 x_ysum drift of ~2.5).
-                for row in 0..48usize {
-                    let tol = if row < 32 { 1e-4 } else { 5e-3 };
-                    for col in 0..48usize {
-                        let v = got[row * n as usize + col];
-                        assert!(
-                            v.is_finite() && v.abs() <= tol,
-                            "{mode:?} cancel row={row} col={col}: expected ~0.0 (tol={tol}), got {v}"
+            if !unsafe {
+                sys::mlx_metal_is_available()
+                    && sys::mlx_metal_is_nax_available()
+                    && sys::mlx_default_device() == 1
+            } {
+                return Ok(());
+            }
+
+            fn lcg(st: &mut u32) -> u32 {
+                *st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *st
+            }
+            fn rand_sym(st: &mut u32) -> f32 {
+                let u = ((lcg(st) >> 8) as f32) / ((1u32 << 24) as f32);
+                (u - 0.5) * 3.0
+            }
+            fn bits_f32(a: &MxArray) -> Result<Vec<u32>> {
+                Ok(a.to_float32()?.iter().copied().map(f32::to_bits).collect())
+            }
+            fn build_t64(mode: PerLayerMode, n: i64, k: i64, seed: u32) -> QuantizedLinear {
+                let kq = kquant_mode_params(mode).unwrap();
+                let mut st = seed;
+                let weight_cols = k * i64::from(kq.bits) / 32;
+                let scale_cols = k / i64::from(kq.group_size) * i64::from(kq.scale_bytes_per_group);
+                let super_block = i64::from(kq.group_size) * i64::from(kq.super_ratio);
+                let bias_cols = k / super_block * i64::from(kq.bias_entries_per_super_block);
+                let words: Vec<u32> = (0..n * weight_cols).map(|_| lcg(&mut st)).collect();
+                let scales: Vec<u8> = if mode == PerLayerMode::IQ3S {
+                    (0..n * scale_cols)
+                        .map(|idx| {
+                            if idx % 2 == 0 {
+                                (lcg(&mut st) & 0xFF) as u8
+                            } else {
+                                (lcg(&mut st) & 0x0F) as u8
+                            }
+                        })
+                        .collect()
+                } else {
+                    (0..n * scale_cols)
+                        .map(|_| 1 + (lcg(&mut st) % 31) as u8)
+                        .collect()
+                };
+                let bias_base: u16 = if mode == PerLayerMode::IQ3S {
+                    0x1c00
+                } else {
+                    0x2200
+                };
+                let biases: Vec<u16> = (0..n * bias_cols)
+                    .map(|_| bias_base + (lcg(&mut st) % 0x0400) as u16)
+                    .collect();
+                let mut ql = QuantizedLinear::new(
+                    MxArray::from_uint32(&words, &[n, weight_cols]).unwrap(),
+                    MxArray::from_uint8(&scales, &[n, scale_cols]).unwrap(),
+                    Some(MxArray::from_float16(&biases, &[n, bias_cols]).unwrap()),
+                    None,
+                    kq.group_size,
+                    kq.bits,
+                    mode_to_str(mode).to_string(),
+                );
+                assert!(ql.tile_kquant_layout().unwrap(), "{mode:?} must tile");
+                ql
+            }
+
+            let mut st = 0x51A8_C0DEu32;
+
+            // 1) Bit-exact `swiglu_i8out` parity for `IQ3_S` BM128 (8 SGs / 256 threads)
+            //    and non-uniform `Q4_K` BM64 across odd/even `num_sb`, `tail_cols > 0`
+            //    (`N = 256, 768`) and `tail_cols == 0` (`N = 512`), `M` crossing
+            //    BM=64 and BM=128 boundaries (`65, 96, 97, 128, 129, 161`), and NaN/Inf
+            //    in both `x` and `gate`.
+            for mode in [PerLayerMode::IQ3S, PerLayerMode::Q4K] {
+                for &(k, n) in &[(256i64, 256i64), (768, 256), (512, 512), (512, 768)] {
+                    let ql = build_t64(mode, n, k, 0x9100 + k as u32 + n as u32);
+                    for m in [65i64, 96, 97, 128, 129, 161] {
+                        let mut x_vals: Vec<f32> = (0..m * k).map(|_| rand_sym(&mut st)).collect();
+                        let mut g_vals: Vec<f32> = (0..m * n).map(|_| rand_sym(&mut st)).collect();
+                        // Row 0 all zeros (zero-group branch); inject non-finite into x and gate
+                        // on separate rows to verify exact 0x7fc00000 poisoning + clean neighbors.
+                        for v in &mut x_vals[0..k as usize] {
+                            *v = 0.0;
+                        }
+                        x_vals[3 * k as usize + 5] = f32::NAN;
+                        g_vals[33 * n as usize + 7] = f32::INFINITY;
+                        if m > 128 {
+                            x_vals[128 * k as usize + 11] = f32::NEG_INFINITY;
+                        }
+                        let x_arr =
+                            MxArray::from_float32(&x_vals, &[1, m, k])?.astype(DType::BFloat16)?;
+                        let gate_arr =
+                            MxArray::from_float32(&g_vals, &[1, m, n])?.astype(DType::BFloat16)?;
+                        let pre = PreparedInt8Prefill::try_new(&x_arr)?
+                            .expect("PreparedInt8Prefill must succeed");
+                        let bf16_act = ql
+                            .try_store_epilogue_int8_prefill(
+                                &pre,
+                                &gate_arr,
+                                StoreEpilogue::Swiglu,
+                            )?
+                            .expect("swiglu bf16 epilogue must succeed");
+                        let expected = PreparedInt8Prefill::try_new(&bf16_act)?
+                            .expect("separate quantize must succeed");
+                        let fused = ql
+                            .try_swiglu_i8out_int8_prefill(&pre, &gate_arr)?
+                            .expect("fused swiglu_i8out must succeed");
+
+                        assert_eq!(fused.orig_shape, expected.orig_shape);
+                        assert_eq!(
+                            fused.xq.to_int8()?,
+                            expected.xq.to_int8()?,
+                            "{mode:?} K={k} N={n} M={m}: swiglu_i8out xq mismatch"
+                        );
+                        assert_eq!(
+                            bits_f32(&fused.x_sa)?,
+                            bits_f32(&expected.x_sa)?,
+                            "{mode:?} K={k} N={n} M={m}: swiglu_i8out x_sa mismatch"
+                        );
+                        assert_eq!(
+                            bits_f32(&fused.x_ysum)?,
+                            bits_f32(&expected.x_ysum)?,
+                            "{mode:?} K={k} N={n} M={m}: swiglu_i8out x_ysum mismatch"
                         );
                     }
                 }
-                // 2) Large finite 1e36 activations (rows 48..65):
-                //    - cols 48..56 have w = 0 (d=dmin=2^-14, q=1) -> exact 0.0 without overflow
-                //    - cols 56..64 have w = -2^-14 (q=0) -> finite -5120 * 1e36 * 2^-14 ≈ -3.125e35
-                let expected_big = (-5120.0f64 * 1e36f64 * (2.0f64).powi(-14)) as f32;
-                for row in 48..m as usize {
-                    for col in 48..56usize {
-                        let v = got[row * n as usize + col];
-                        assert!(
-                            v.is_finite() && v.abs() <= 1e29,
-                            "{mode:?} large-1e36-cancel row={row} col={col}: expected ~0.0, got {v}"
+            }
+
+            // 2) Direct C++ ABI coverage for small M < 65 (M = 1, 33, 64) on Q4_K BM64,
+            //    Q5_K BM128, and IQ3_S BM128 (plain + res + swiglu + swiglu_i8out),
+            //    confirming `sg_has_rows` guards unused SGs with zero OOB reads/writes.
+            let k = 768i64; // odd num_sb = 3
+            let n = 256i64; // N % 256 == 0 with tail_cols = 8 > 0 in out_x_ysum
+            for mode in [PerLayerMode::Q4K, PerLayerMode::Q5K, PerLayerMode::IQ3S] {
+                let ql = build_t64(mode, n, k, 0xA200 + mode as u32);
+                let mode_c = CString::new(ql.mode()).unwrap();
+                let biases = ql.get_biases().expect("tiled K-quant has biases");
+                for m in [1i64, 33, 64] {
+                    let x_vals: Vec<f32> = (0..m * k).map(|_| rand_sym(&mut st)).collect();
+                    let aux_vals: Vec<f32> = (0..m * n).map(|_| rand_sym(&mut st)).collect();
+                    let x_arr =
+                        MxArray::from_float32(&x_vals, &[1, m, k])?.astype(DType::BFloat16)?;
+                    let aux_arr =
+                        MxArray::from_float32(&aux_vals, &[1, m, n])?.astype(DType::BFloat16)?;
+
+                    let mut q_xq = std::ptr::null_mut();
+                    let mut q_sa = std::ptr::null_mut();
+                    let mut q_ys = std::ptr::null_mut();
+                    assert_eq!(
+                        unsafe {
+                            sys::mlx_kquant_quantize_prefill_int8(
+                                x_arr.as_raw_ptr(),
+                                &mut q_xq,
+                                &mut q_sa,
+                                &mut q_ys,
+                            )
+                        },
+                        1,
+                        "quantize_prefill_int8 must succeed at M={m}"
+                    );
+                    let xq = MxArray::from_handle(q_xq, "small_m_xq")?;
+                    let x_sa = MxArray::from_handle(q_sa, "small_m_xsa")?;
+                    let x_ysum = MxArray::from_handle(q_ys, "small_m_xys")?;
+                    let orig_shape = [1i64, m, k];
+
+                    for (ep, ep_name) in [(0, "none"), (1, "res"), (2, "swiglu")] {
+                        let mut out_ptr = std::ptr::null_mut();
+                        let aux_ptr = if ep == 0 {
+                            std::ptr::null_mut()
+                        } else {
+                            aux_arr.as_raw_ptr()
+                        };
+                        assert_eq!(
+                            unsafe {
+                                sys::mlx_kquant_matmul_int8(
+                                    xq.as_raw_ptr(),
+                                    x_sa.as_raw_ptr(),
+                                    x_ysum.as_raw_ptr(),
+                                    ql.get_weight().as_raw_ptr(),
+                                    ql.get_scales().as_raw_ptr(),
+                                    biases.as_raw_ptr(),
+                                    aux_ptr,
+                                    orig_shape.as_ptr(),
+                                    orig_shape.len(),
+                                    mode_c.as_ptr(),
+                                    ep,
+                                    &mut out_ptr,
+                                )
+                            },
+                            1,
+                            "{mode:?} M={m} ep={ep_name}: mlx_kquant_matmul_int8 must succeed"
                         );
-                    }
-                    for col in 56..n as usize {
-                        let v = got[row * n as usize + col];
+                        let got = MxArray::from_handle(out_ptr, "small_m_out")?;
+                        let ref_arr = if ep == 0 {
+                            ql.forward(&x_arr)?
+                        } else if ep == 1 {
+                            ql.forward(&x_arr)?.add(&aux_arr)?
+                        } else {
+                            let y = ql.forward(&x_arr)?;
+                            mlx_core::nn::Activations::swiglu_compiled(&aux_arr, &y)?
+                        };
+                        let r = ref_arr.astype(DType::Float32)?.to_float32()?;
+                        let g = got.astype(DType::Float32)?.to_float32()?;
+                        let (mut dot, mut rn2, mut gn2) = (0.0f64, 0.0f64, 0.0f64);
+                        for (&rv, &gv) in r.iter().zip(g.iter()) {
+                            assert!(
+                                gv.is_finite(),
+                                "{mode:?} M={m} ep={ep_name}: non-finite {gv}"
+                            );
+                            dot += f64::from(rv) * f64::from(gv);
+                            rn2 += f64::from(rv) * f64::from(rv);
+                            gn2 += f64::from(gv) * f64::from(gv);
+                        }
+                        let cos = dot / (rn2.sqrt() * gn2.sqrt()).max(1e-12);
                         assert!(
-                            v.is_finite(),
-                            "{mode:?} large-1e36 row={row} col={col}: got non-finite {v}"
+                            cos > 0.999,
+                            "{mode:?} M={m} ep={ep_name}: cosine {cos:.6} <= 0.999"
                         );
-                        let rel = ((v - expected_big) / expected_big).abs();
-                        assert!(
-                            rel < 0.02,
-                            "{mode:?} large-1e36 row={row} col={col}: got {v}, expected {expected_big} (rel={rel})"
-                        );
+
+                        if ep == 2 && matches!(mode, PerLayerMode::Q4K | PerLayerMode::IQ3S) {
+                            let mut s_xq = std::ptr::null_mut();
+                            let mut s_sa = std::ptr::null_mut();
+                            let mut s_ys = std::ptr::null_mut();
+                            assert_eq!(
+                                unsafe {
+                                    sys::mlx_kquant_quantize_prefill_int8(
+                                        got.as_raw_ptr(),
+                                        &mut s_xq,
+                                        &mut s_sa,
+                                        &mut s_ys,
+                                    )
+                                },
+                                1
+                            );
+                            let exp_xq = MxArray::from_handle(s_xq, "exp_xq")?;
+                            let exp_sa = MxArray::from_handle(s_sa, "exp_sa")?;
+                            let exp_ys = MxArray::from_handle(s_ys, "exp_ys")?;
+
+                            let mut f_xq = std::ptr::null_mut();
+                            let mut f_sa = std::ptr::null_mut();
+                            let mut f_ys = std::ptr::null_mut();
+                            assert_eq!(
+                                unsafe {
+                                    sys::mlx_kquant_matmul_int8_swiglu_i8out(
+                                        xq.as_raw_ptr(),
+                                        x_sa.as_raw_ptr(),
+                                        x_ysum.as_raw_ptr(),
+                                        ql.get_weight().as_raw_ptr(),
+                                        ql.get_scales().as_raw_ptr(),
+                                        biases.as_raw_ptr(),
+                                        aux_arr.as_raw_ptr(),
+                                        orig_shape.as_ptr(),
+                                        orig_shape.len(),
+                                        mode_c.as_ptr(),
+                                        &mut f_xq,
+                                        &mut f_sa,
+                                        &mut f_ys,
+                                    )
+                                },
+                                1,
+                                "{mode:?} M={m}: swiglu_i8out must succeed"
+                            );
+                            let fused_xq = MxArray::from_handle(f_xq, "fused_xq")?;
+                            let fused_sa = MxArray::from_handle(f_sa, "fused_sa")?;
+                            let fused_ys = MxArray::from_handle(f_ys, "fused_ys")?;
+                            assert_eq!(
+                                fused_xq.to_int8()?,
+                                exp_xq.to_int8()?,
+                                "{mode:?} M={m}: small-M swiglu_i8out xq mismatch"
+                            );
+                            assert_eq!(
+                                bits_f32(&fused_sa)?,
+                                bits_f32(&exp_sa)?,
+                                "{mode:?} M={m}: small-M swiglu_i8out x_sa mismatch"
+                            );
+                            assert_eq!(
+                                bits_f32(&fused_ys)?,
+                                bits_f32(&exp_ys)?,
+                                "{mode:?} M={m}: small-M swiglu_i8out x_ysum mismatch"
+                            );
+                        }
                     }
                 }
             }

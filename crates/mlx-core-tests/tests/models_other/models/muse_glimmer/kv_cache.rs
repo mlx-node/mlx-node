@@ -1867,5 +1867,33 @@ mod tests {
                 bf16_plan.global_max_blocks
             );
         }
+
+        // 5. Group 0 upfront initial blocks scale gently on generous budgets (64g/128g)
+        //    to avoid repeated mid-session pool grows while keeping 32g compact and
+        //    preserving `global_runway_blocks` as the pressure shrink floor.
+        assert_eq!(
+            plan_32_int8.global_initial_blocks, plan_32_int8.global_runway_blocks,
+            "32g INT8 tight dynamic budget must stay at compact runway"
+        );
+        assert_eq!(
+            plan_32_bf16.global_initial_blocks, plan_32_bf16.global_runway_blocks,
+            "32g BF16 tight dynamic budget must stay at compact runway"
+        );
+        assert!(
+            plan_128_int8.global_initial_blocks > plan_128_int8.global_runway_blocks,
+            "128g INT8 must scale global_initial_blocks ({}) above compact runway ({})",
+            plan_128_int8.global_initial_blocks,
+            plan_128_int8.global_runway_blocks
+        );
+        let init_128_int8_bytes = u64::from(plan_128_int8.global_initial_blocks)
+            .saturating_mul(plan_128_int8.global_bytes_per_block);
+        assert!(
+            init_128_int8_bytes >= (512u64 << 20),
+            "128g INT8 upfront Group 0 allocation ({init_128_int8_bytes} B) should be >= 512 MiB"
+        );
+        assert!(
+            plan_128_int8.global_initial_blocks < plan_128_int8.global_max_blocks,
+            "128g INT8 global_initial_blocks must stay strictly below global_max_blocks"
+        );
     }
 }

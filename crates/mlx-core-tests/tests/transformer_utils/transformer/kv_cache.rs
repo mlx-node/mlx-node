@@ -1,6 +1,7 @@
 use mlx_core::array::kv_int8::Int8KvRows;
 use mlx_core::array::{DType, MxArray};
 use mlx_core::transformer::kv_cache::{KVCache, KvBlock, KvFormat};
+use mlx_core::transformer::rotating_kv_cache::RotatingKVCache;
 use napi::bindgen_prelude::{Error, Result};
 
 /// Gate: the geometry default is int8 wherever the int8 kernels read the
@@ -1390,4 +1391,133 @@ fn cuda_shared_prefix_sdpa_respects_prefix_mask_bits() -> Result<()> {
         "sdpa_prefill_d256_shared_prefix MASK_MODE=3 mismatch: max_diff={diff_cv}"
     );
     Ok(())
+}
+
+#[test]
+fn kv_cache_update_and_fetch_preserves_offset_and_state_on_slice_failure() {
+    let mut cache = KVCache::new();
+    let (k0, v0) = rows(2, 1.0);
+    cache.update_and_fetch(&k0, &v0).unwrap();
+    assert_eq!(cache.get_offset(), 2);
+
+    // Valid K (`seq_len = 1`) paired with incompatible V (`seq_len = 3`) so K's
+    // staged slice assign succeeds while V's fails. Both `offset` and buffered
+    // K/V MUST remain untouched at offset 2.
+    let (good_k, _) = rows(1, 5.0);
+    let (_, bad_v) = rows(3, 9.0);
+    assert!(
+        cache.update_and_fetch(&good_k, &bad_v).is_err(),
+        "mismatched V shape must fail update_and_fetch"
+    );
+    assert_eq!(
+        cache.get_offset(),
+        2,
+        "failed slice_assign_axis_inplace must NOT advance KVCache offset"
+    );
+
+    // A subsequent valid update appends cleanly at offset 2 with intact history.
+    let (k1, v1) = rows(1, 3.0);
+    let (got_k, got_v) = cache.update_and_fetch(&k1, &v1).unwrap();
+    assert_eq!(cache.get_offset(), 3);
+    let want_k = MxArray::concatenate(&k0, &k1, 2).unwrap();
+    let want_v = MxArray::concatenate(&v0, &v1, 2).unwrap();
+    assert_eq!(
+        got_k.to_float32().unwrap().as_ref(),
+        want_k.to_float32().unwrap().as_ref()
+    );
+    assert_eq!(
+        got_v.to_float32().unwrap().as_ref(),
+        want_v.to_float32().unwrap().as_ref()
+    );
+}
+
+#[test]
+fn empty_kv_and_rotating_cache_rejected_first_append_does_not_publish_buffers() {
+    let bad_k_vals: Vec<f32> = (0..8).map(|i| i as f32 + 1.0).collect();
+    let bad_v_vals: Vec<f32> = (0..48).map(|i| -(i as f32 + 1.0)).collect();
+    let bad_k = MxArray::from_float32(&bad_k_vals, &[1, 2, 1, 4]).unwrap();
+    let bad_v = MxArray::from_float32(&bad_v_vals, &[1, 2, 3, 8]).unwrap();
+
+    let good_k_vals: Vec<f32> = [1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5].to_vec();
+    let good_v_vals: Vec<f32> = [10.5, 20.5, 30.5, 40.5, 50.5, 60.5, 70.5, 80.5].to_vec();
+    let good_k = MxArray::from_float32(&good_k_vals, &[1, 2, 1, 4]).unwrap();
+    let good_v = MxArray::from_float32(&good_v_vals, &[1, 2, 1, 4]).unwrap();
+
+    // 1. Empty KVCache: rejected first append must not allocate/publish width-8
+    // V buffers or consume a pending reservation.
+    let mut kv = KVCache::new();
+    kv.reserve(300).unwrap();
+    assert!(
+        kv.update_and_fetch(&bad_k, &bad_v).is_err(),
+        "empty KVCache must reject mismatched 1-row K (width 4) + 3-row V (width 8)"
+    );
+    assert_eq!(kv.get_offset(), 0);
+    assert!(kv.keys_ref().is_none());
+    assert!(kv.values_ref().is_none());
+    assert_eq!(kv.capacity().unwrap(), 0);
+
+    let (got_k, got_v) = kv.update_and_fetch(&good_k, &good_v).unwrap();
+    assert_eq!(kv.get_offset(), 1);
+    assert_eq!(kv.capacity().unwrap(), 512);
+    assert_shape(&got_k, &[1, 2, 1, 4]);
+    assert_shape(&got_v, &[1, 2, 1, 4]);
+    assert_eq!(got_k.to_float32().unwrap().as_ref(), good_k_vals.as_slice());
+    assert_eq!(got_v.to_float32().unwrap().as_ref(), good_v_vals.as_slice());
+
+    // 2. Populated KVCache on a growth boundary: failed append must not publish
+    // grown buffers either.
+    let mut growing_kv = KVCache::with_growth_step(1).unwrap();
+    growing_kv.update_and_fetch(&good_k, &good_v).unwrap();
+    assert_eq!(growing_kv.get_offset(), 1);
+    assert_eq!(growing_kv.capacity().unwrap(), 1);
+    let bad_v_same_width = MxArray::from_float32(&vec![-1.0; 24], &[1, 2, 3, 4]).unwrap();
+    assert!(
+        growing_kv
+            .update_and_fetch(&good_k, &bad_v_same_width)
+            .is_err(),
+        "mismatched V seq_len during growth must fail"
+    );
+    assert_eq!(growing_kv.get_offset(), 1);
+    assert_eq!(growing_kv.capacity().unwrap(), 1);
+    let (got_k2, got_v2) = growing_kv.update_and_fetch(&good_k, &good_v).unwrap();
+    assert_eq!(growing_kv.get_offset(), 2);
+    assert_shape(&got_k2, &[1, 2, 2, 4]);
+    assert_shape(&got_v2, &[1, 2, 2, 4]);
+    let want_k2 = MxArray::concatenate(&good_k, &good_k, 2).unwrap();
+    let want_v2 = MxArray::concatenate(&good_v, &good_v, 2).unwrap();
+    assert_eq!(
+        got_k2.to_float32().unwrap().as_ref(),
+        want_k2.to_float32().unwrap().as_ref()
+    );
+    assert_eq!(
+        got_v2.to_float32().unwrap().as_ref(),
+        want_v2.to_float32().unwrap().as_ref()
+    );
+
+    // 3. Empty RotatingKVCache: rejected first single-token append must not
+    // publish width-8 V buffers or advance offset/idx.
+    let mut rotating = RotatingKVCache::new(8, None);
+    assert!(
+        rotating.update_and_fetch(&bad_k, &bad_v).is_err(),
+        "empty RotatingKVCache must reject mismatched 1-row K (width 4) + 3-row V (width 8)"
+    );
+    assert_eq!(rotating.get_offset(), 0);
+    assert_eq!(rotating.get_idx(), 0);
+    assert!(!rotating.is_initialized());
+    assert!(rotating.keys_ref().is_none());
+    assert!(rotating.values_ref().is_none());
+
+    let ret = rotating.update_and_fetch(&good_k, &good_v).unwrap();
+    assert_eq!(rotating.get_offset(), 1);
+    assert_eq!(rotating.get_idx(), 1);
+    assert_shape(&ret[0], &[1, 2, 1, 4]);
+    assert_shape(&ret[1], &[1, 2, 1, 4]);
+    assert_eq!(
+        ret[0].to_float32().unwrap().as_ref(),
+        good_k_vals.as_slice()
+    );
+    assert_eq!(
+        ret[1].to_float32().unwrap().as_ref(),
+        good_v_vals.as_slice()
+    );
 }

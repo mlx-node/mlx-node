@@ -797,14 +797,24 @@ fn m8_nax_leaves_every_other_case_alone() {
         "N % 64 != 0 must fall back to the vector route (qmv_wide gen-15+, qmv below) or the GEMM"
     );
 
-    // Other row counts never reach the 8-row tier, in either layout (tiled
-    // M = 9 is the 16-row tier's or qmv_wide's).
+    // Other row counts never reach the 2-SG 8-row tier in either layout
+    // (Apple10+ tiled Q4_K routes M = 3..32 onto 8-SG `matrix_nax`, while
+    // tiled Q3_K keeps M = 7, 9 off the 8-row tier).
+    let t3 = w3.tiled();
     for m in [7i64, 9] {
         let x = MxArray::from_bfloat16(&activation_bits(m, k, 9 + m as u32, false), &[m, k])
             .expect("x");
         let (m8, _, _, _) = route(&format!("q3k M={m} N=2048 row-major"), &x, &w3);
         assert_eq!(m8, 0, "M={m} must not take qmm_m8_nax");
-        let (m8, _, _, _) = route(&format!("q4k M={m} N=2048 tiled"), &x, &t4);
-        assert_eq!(m8, 0, "M={m} must not take qmm_m8_nax_t64");
+        let (m8, _, _, _) = route(&format!("q3k M={m} N=2048 tiled"), &x, &t3);
+        assert_eq!(m8, 0, "q3k M={m} must not take qmm_m8_nax_t64");
+        counting(true);
+        let _ = read_u16(qmm(&x, &t4));
+        let m8 = family("qmm_m8_nax_t64");
+        let mat = family("qmm_matrix_nax_t64");
+        counting(false);
+        if mat == 0 {
+            assert_eq!(m8, 0, "M={m} must not take qmm_m8_nax_t64");
+        }
     }
 }

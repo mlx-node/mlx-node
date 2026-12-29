@@ -1091,7 +1091,117 @@ fn gguf_requantize_q8_enabled() -> bool {
 #[derive(Default)]
 struct GgufRequantStats {
     requantized_a4g64: usize,
+    requantized_nvfp4_a4g64: usize,
     dense_selector_proj: bool,
+}
+
+/// Dequantize a row-major GGUF `NVFP4` tensor to materialized BF16 using FP32
+/// dequantize arithmetic and optional FP32 outer scalar scale.
+fn dequantize_gguf_nvfp4_to_bf16(
+    weight: &MxArray,
+    scales: &MxArray,
+    outer_scale: Option<f32>,
+) -> Result<MxArray> {
+    let handle = unsafe {
+        sys::mlx_dequantize(
+            weight.as_raw_ptr(),
+            scales.as_raw_ptr(),
+            std::ptr::null_mut(),
+            16,
+            4,
+            DType::Float32 as i32,
+            c"nvfp4".as_ptr(),
+        )
+    };
+    if handle.is_null() {
+        return Err(Error::from_reason(
+            "mlx_dequantize(nvfp4) failed on a DFlash2 GGUF weight",
+        ));
+    }
+    let f32_raw = MxArray::from_handle(handle, "dflash2_gguf_nvfp4_dequant")?;
+    let f32_w = if f32_raw.dtype()? == DType::Float32 {
+        f32_raw
+    } else {
+        f32_raw.astype(DType::Float32)?
+    };
+    let scaled = match outer_scale {
+        Some(s) if (s - 1.0).abs() > 0.0 => f32_w.mul_scalar(f64::from(s))?,
+        _ => f32_w,
+    };
+    let bf16 = scaled.astype(DType::BFloat16)?;
+    bf16.eval();
+    Ok(bf16)
+}
+
+/// Re-quantize a row-major GGUF `NVFP4` draft linear weight to `a4g64@t64`
+/// on Metal (matching HF BF16 / Q8_0 Metal draft checkpoints). Large matrices
+/// (e.g. `fc`) are dequantized and affine-quantized in 1024-row chunks so peak
+/// transient RAM stays bounded while producing identical packed codes, scales,
+/// and biases.
+fn requantize_gguf_nvfp4_to_draft_a4g64(
+    weight: MxArray,
+    scales: MxArray,
+    outer_scale: Option<f32>,
+    prefix: &str,
+    output: usize,
+    input: usize,
+) -> Result<QuantizedLinear> {
+    const CHUNK_ROWS: i64 = 1024;
+    const CHUNK_ELEMS_THRESHOLD: u64 = 32_000_000;
+    let total_elems = (output as u64).saturating_mul(input as u64);
+    if output as i64 <= CHUNK_ROWS || total_elems <= CHUNK_ELEMS_THRESHOLD {
+        let bf16 = dequantize_gguf_nvfp4_to_bf16(&weight, &scales, outer_scale)?;
+        drop(weight);
+        drop(scales);
+        let linear = quantize_draft_weight(&bf16, &format!("{prefix}.weight"))?;
+        drop(bf16);
+        return Ok(linear);
+    }
+
+    let rows = output as i64;
+    let num_chunks = ((rows + CHUNK_ROWS - 1) / CHUNK_ROWS) as usize;
+    let mut q_chunks = Vec::with_capacity(num_chunks);
+    let mut s_chunks = Vec::with_capacity(num_chunks);
+    let mut b_chunks = Vec::with_capacity(num_chunks);
+    let mut start = 0i64;
+    while start < rows {
+        let end = (start + CHUNK_ROWS).min(rows);
+        let w_sub = weight.slice_axis(0, start, end)?;
+        let s_sub = scales.slice_axis(0, start, end)?;
+        let bf16_sub = dequantize_gguf_nvfp4_to_bf16(&w_sub, &s_sub, outer_scale)?;
+        let (q, s, b) = quantize_affine(&bf16_sub, DRAFT_GROUP_SIZE, DRAFT_BITS)?;
+        drop(bf16_sub);
+        q_chunks.push(q);
+        s_chunks.push(s);
+        b_chunks.push(b);
+        start = end;
+    }
+    drop(weight);
+    drop(scales);
+
+    let packed = MxArray::concatenate_many(q_chunks.iter().collect(), Some(0))?;
+    let q_scales = MxArray::concatenate_many(s_chunks.iter().collect(), Some(0))?;
+    let q_biases = MxArray::concatenate_many(b_chunks.iter().collect(), Some(0))?;
+    let mut linear = QuantizedLinear::new(
+        packed,
+        q_scales,
+        Some(q_biases),
+        None,
+        DRAFT_GROUP_SIZE,
+        DRAFT_BITS,
+        "affine".to_string(),
+    );
+    linear.eval_packed_arrays("dflash2_gguf_nvfp4_a4g64")?;
+    linear.ensure_cuda_device()?;
+    drop(q_chunks);
+    drop(s_chunks);
+    drop(b_chunks);
+    if kquant_tiled_enabled() && !linear.tile_kquant_layout_any_shape()? {
+        return Err(Error::from_reason(format!(
+            "DFlash2 GGUF NVFP4 draft projection '{prefix}' [{output}, {input}] did not tile to a{DRAFT_BITS}g{DRAFT_GROUP_SIZE}@t64"
+        )));
+    }
+    Ok(linear)
 }
 
 /// Dequantize a row-major GGUF affine `Q8_0` tensor to materialized BF16
@@ -1313,6 +1423,112 @@ fn build_gguf_or_dense(
                         input,
                     )?;
                     stats.requantized_a4g64 += 1;
+                    return Ok(LinearProj::Quantized(ql));
+                }
+            }
+        }
+
+        // On Metal, re-quantize GGUF `NVFP4` draft linear projections to
+        // `a4g64@t64` (matching HF BF16 / Q8_0 Metal draft checkpoints so
+        // decode hits `qmm_m8_nax_t64` and `q|k|v`/`gate|up`/`context_kv`
+        // row-merging activates) and promote `selector.hidden_projection` to
+        // dense BF16. Opt out via `MLX_DFLASH2_GGUF_KEEP_Q8=1`.
+        if crate::accelerator::host_has_metal()
+            && !crate::accelerator::cuda_ops_available()
+            && gguf_requantize_q8_enabled()
+            && plq.mode == PerLayerMode::Nvfp4
+            && plq.bits == 4
+            && plq.group_size == 16
+            && plq.layout == KQuantLayout::RowMajor
+            && !params.contains_key(&bias_key)
+            && !params.contains_key(&biases_key)
+        {
+            let is_selector_hidden = prefix == "candidate_selector.hidden_projection";
+            let can_requant_a4 = !is_selector_hidden
+                && kquant_tiled_enabled()
+                && kquant_tileable(output as i64, input as i64);
+            if is_selector_hidden || can_requant_a4 {
+                let outer_scale_res: Result<(bool, Option<f32>)> = if let Some(&val) =
+                    scalar_scales.get(&scale_key)
+                {
+                    if !val.is_finite() {
+                        Err(Error::from_reason(format!(
+                            "Non-finite outer scale value on '{scale_key}'"
+                        )))
+                    } else {
+                        Ok((true, Some(val)))
+                    }
+                } else if let Some(scale_arr) = params.get(&scale_key) {
+                    if scale_arr.size()? == 1 {
+                        let f32_arr = if scale_arr.dtype()? == DType::Float32 {
+                            scale_arr.clone()
+                        } else {
+                            scale_arr.astype(DType::Float32)?
+                        };
+                        let vals = f32_arr.to_float32()?;
+                        let val = vals.first().copied().ok_or_else(|| {
+                            Error::from_reason(format!("Empty outer scale tensor '{scale_key}'"))
+                        })?;
+                        if !val.is_finite() {
+                            Err(Error::from_reason(format!(
+                                "Non-finite outer scale value on '{scale_key}'"
+                            )))
+                        } else {
+                            Ok((true, Some(val)))
+                        }
+                    } else {
+                        Ok((false, None))
+                    }
+                } else {
+                    Ok((true, None))
+                };
+                let (scale_ok, outer_scale) = outer_scale_res?;
+                let valid_nvfp4 = scale_ok
+                    && match (params.get(&weight_key), params.get(&scales_key)) {
+                        (Some(w), Some(s)) => {
+                            let w_ok = w.dtype()? == DType::Uint32
+                                && w.ndim()? == 2
+                                && w.shape_at(0)? == output as i64
+                                && input.is_multiple_of(8)
+                                && w.shape_at(1)? * 8 == input as i64;
+                            let s_ok = s.dtype()? == DType::Uint8
+                                && s.ndim()? == 2
+                                && s.shape_at(0)? == output as i64
+                                && input.is_multiple_of(16)
+                                && s.shape_at(1)? * 16 == input as i64;
+                            w_ok && s_ok
+                        }
+                        _ => false,
+                    };
+                if valid_nvfp4 {
+                    let weight = params.remove(&weight_key).ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "DFlash2 GGUF projection '{prefix}' missing '{weight_key}'"
+                        ))
+                    })?;
+                    let scales = params.remove(&scales_key).ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "DFlash2 GGUF projection '{prefix}' missing '{scales_key}'"
+                        ))
+                    })?;
+                    params.remove(&scale_key);
+                    params.remove(&format!("{prefix}.input_scale"));
+                    if is_selector_hidden {
+                        let bf16 = dequantize_gguf_nvfp4_to_bf16(&weight, &scales, outer_scale)?;
+                        drop(weight);
+                        drop(scales);
+                        stats.dense_selector_proj = true;
+                        return Ok(LinearProj::Standard(Linear::from_weights(&bf16, None)?));
+                    }
+                    let ql = requantize_gguf_nvfp4_to_draft_a4g64(
+                        weight,
+                        scales,
+                        outer_scale,
+                        prefix,
+                        output,
+                        input,
+                    )?;
+                    stats.requantized_nvfp4_a4g64 += 1;
                     return Ok(LinearProj::Quantized(ql));
                 }
             }
@@ -2305,10 +2521,13 @@ pub fn load_dflash2_from_gguf_params(
             )
         },
     )?;
-    if stats.requantized_a4g64 > 0 || stats.dense_selector_proj {
+    if stats.requantized_a4g64 > 0 || stats.requantized_nvfp4_a4g64 > 0 || stats.dense_selector_proj
+    {
         tracing::info!(
-            "DFlash2 GGUF Q8_0 load-time Metal optimization: requantized {} draft projections to a{}g{}@t64, dense BF16 selector hidden_projection={}, resident={:.1} MiB",
+            "DFlash2 GGUF load-time Metal optimization: requantized {} draft projections ({} Q8_0, {} NVFP4) to a{}g{}@t64, dense BF16 selector hidden_projection={}, resident={:.1} MiB",
+            stats.requantized_a4g64 + stats.requantized_nvfp4_a4g64,
             stats.requantized_a4g64,
+            stats.requantized_nvfp4_a4g64,
             DRAFT_BITS,
             DRAFT_GROUP_SIZE,
             stats.dense_selector_proj,

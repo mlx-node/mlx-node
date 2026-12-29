@@ -56,8 +56,10 @@ pub struct MuseGlimmerPoolPlan {
     pub block_size: u32,
     pub max_chunk: u32,
     pub lanes: usize,
-    /// Group 0 (13 Global layers) initial runway blocks, max ceiling, extent quantum, and block size.
+    /// Group 0 (13 Global layers) shrink runway floor, upfront initial pool blocks,
+    /// max ceiling, extent quantum, and block size.
     pub global_runway_blocks: u32,
+    pub global_initial_blocks: u32,
     pub global_max_blocks: u32,
     pub global_extent_blocks: u32,
     pub global_bytes_per_block: u64,
@@ -493,6 +495,26 @@ pub fn evaluate_muse_plan(
     let global_runway_blocks = pool.runway_blocks.max(1);
     let global_max_blocks = pool.max_blocks.max(global_runway_blocks).max(1);
     let global_extent_blocks = extent_growth_blocks(global_bpb).min(global_max_blocks);
+    // Scale Group 0's upfront initial pool size gently when the dynamic budget is generous
+    // (preserving small-RAM hosts, tight budgets, and `global_runway_blocks` as the compact
+    // pressure shrink floor) so multi-lane deep-context sessions avoid repeated GPU-drain grows.
+    const GENEROUS_DYNAMIC_BUDGET_BYTES: u64 = 8 << 30;
+    const MAX_GENTLE_INITIAL_BYTES: u64 = 1 << 30;
+    let dynamic_target_blocks =
+        if global_bpb > 0 && memory_plan.dynamic_budget_bytes >= GENEROUS_DYNAMIC_BUDGET_BYTES {
+            let target_bytes = MAX_GENTLE_INITIAL_BYTES.min(memory_plan.dynamic_budget_bytes / 16);
+            target_bytes
+                .div_ceil(global_bpb)
+                .min(u64::from(global_max_blocks / 4))
+                .min(u64::from(u32::MAX)) as u32
+        } else {
+            0
+        };
+    let global_initial_blocks = pool
+        .initial_blocks
+        .max(dynamic_target_blocks)
+        .max(global_runway_blocks)
+        .min(global_max_blocks);
     let swa_extent_blocks = if swa_max_blocks > 0 {
         extent_growth_blocks(swa_bpb).min(swa_max_blocks)
     } else {
@@ -506,6 +528,7 @@ pub fn evaluate_muse_plan(
         max_chunk,
         lanes: lanes_u32 as usize,
         global_runway_blocks,
+        global_initial_blocks,
         global_max_blocks,
         global_extent_blocks,
         global_bytes_per_block: global_bpb,
