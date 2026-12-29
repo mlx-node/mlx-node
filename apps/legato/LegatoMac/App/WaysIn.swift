@@ -35,6 +35,7 @@ final class WaysIn {
     menu.addItem(.with("Read text from the screen") { [weak self] in self?.readScreen() })
     menu.addItem(.separator())
     menu.addItem(.with("Settings…") { [app] in app.showSettings() })
+    if let updates = app.updates { menu.addItem(updates.menuItem()) }
     menu.addItem(.separator())
     menu.addItem(withTitle: "Quit Legato", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
     status = StatusItem(menu: menu) { [panel] mark in

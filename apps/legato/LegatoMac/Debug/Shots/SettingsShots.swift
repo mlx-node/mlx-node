@@ -46,6 +46,9 @@
         page("permissions", .permissions, access: PreviewAccess(control: .someApps, mayReadScreen: false)),
         page("permissions-old", .permissions, access: PreviewAccess(control: .none, hasAppList: false)),
         page("general", .general), page("general-small", .general, size: CGSize(width: 760, height: 480)),
+        page("general-updates", .general, updates: Updates()),
+        page("general-update-ready", .general, updates: Updates(.ready("0.2.0"))),
+        Shot("settings-licenses") { LicensesSheet() },
         Shot("settings-app-picker") {
           AppPicker(known: [], pick: { _ in }) {
             [ExcludedApp(id: "com.example.letters", name: "Letters")]
@@ -106,12 +109,13 @@
     private static func page(
       _ name: String, _ page: SettingsPage, state: PortatoWatch.State = .ready(by: nil), draft: WritingAction? = nil,
       size: CGSize = SettingsWindow.size, wait: Duration = .milliseconds(400), access: PreviewAccess = PreviewAccess(),
-      change: @escaping (inout WritingSettings) -> Void = { _ in }, app also: @escaping (DeskModel) -> Void = { _ in }
+      updates: Updates? = nil, change: @escaping (inout WritingSettings) -> Void = { _ in },
+      app also: @escaping (DeskModel) -> Void = { _ in }
     ) -> Shot {
       Shot(
         "settings-\(name)", size: size, wait: wait,
         app: {
-          let app = Demo.app(pace: .zero, desk: Demo.parts(access: access), change)
+          let app = Demo.app(pace: .zero, desk: Demo.parts(access: access), updates: updates, change)
           app.settingsPage = page
           also(app)
           return app

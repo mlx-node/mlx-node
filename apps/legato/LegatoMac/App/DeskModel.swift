@@ -21,6 +21,8 @@ final class DeskModel {
   let engine: any WritingEngine
   let desk: DeskParts
   let windows = WindowCenter()
+  /// Nil in a build that cannot update itself.
+  let updates: Updates?
   /// The action that the person writes in the settings.
   let draft = ActionDraft()
 
@@ -33,12 +35,16 @@ final class DeskModel {
   /// Why a shortcut of the settings does not work.
   var shortcutProblems: [ShortcutName: ShortcutProblem] = [:]
 
-  init(store: SettingsStore, keys: KeyVault, vault: HostVault, engine: any WritingEngine, desk: DeskParts) {
+  init(
+    store: SettingsStore, keys: KeyVault, vault: HostVault, engine: any WritingEngine, desk: DeskParts,
+    updates: Updates? = nil
+  ) {
     self.store = store
     self.keys = keys
     self.vault = vault
     self.engine = engine
     self.desk = desk
+    self.updates = updates
   }
 
   var settings: WritingSettings {
@@ -72,11 +78,13 @@ extension DeskModel {
         (store, keys, vault) = ({ .shared(in: folder) }, { .memory() }, Demo.vault)
       }
     #endif
-    let own = store(), known = keys(), computers = vault()
+    let own = store()
+    let known = keys()
+    let computers = vault()
     return DeskModel(
       store: own, keys: known, vault: computers,
       engine: LiveWritingEngine(settings: own, keys: known, vault: computers, localPortato: portato),
-      desk: desk(own, known))
+      desk: desk(own, known), updates: .live())
   }
 }
 

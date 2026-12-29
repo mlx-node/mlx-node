@@ -21,6 +21,7 @@ struct GeneralPage: View {
           Button("Open again", action: app.showSetup).buttonStyle(.portato(.secondary, wide: false, scales: true))
         }
       }
+      if let updates = app.updates { UpdateRows(updates: updates) }
       RowGroup("About") {
         HStack(spacing: 12) {
           LegatoMark(side: 32)
@@ -45,7 +46,9 @@ struct GeneralPage: View {
 
   private static var version: String {
     let value = { Bundle.main.object(forInfoDictionaryKey: $0) as? String ?? "1" }
-    return "\(value("CFBundleShortVersionString")) (\(value("CFBundleVersion")))"
+    let (version, build) = (value("CFBundleShortVersionString"), value("CFBundleVersion"))
+    // A release has the same number twice.
+    return version == build ? version : "\(version) (\(build))"
   }
 }
 
@@ -91,18 +94,38 @@ private struct LoginRow: View {
   }
 }
 
-/// The licenses of what others made. The files come with the fonts.
-private struct LicensesSheet: View {
+private struct UpdateRows: View {
+  @Bindable var updates: Updates
+
+  var body: some View {
+    RowGroup("Updates") {
+      SwitchRow(
+        title: "Update automatically",
+        detail: "Once a day, Legato asks GitHub for a new version and downloads it.",
+        isOn: $updates.isAutomatic)
+      RowLine()
+      SettingRow(title: updates.state.title, detail: updates.state.detail) {
+        Button(updates.state.button, action: updates.go).buttonStyle(.portato(.secondary, wide: false, scales: true))
+      }
+    }
+    .motion(Motion.smooth, value: updates.state)
+  }
+}
+
+/// The licenses of what others made.
+struct LicensesSheet: View {
   @Environment(\.dismiss) private var dismiss
   @State private var picked = "Inter"
 
-  private static let works = [("Inter", "Inter-OFL"), ("Geist and Geist Mono", "Geist-OFL")]
+  private static let works = [
+    ("Inter", "Inter-OFL"), ("Geist and Geist Mono", "Geist-OFL"), ("Sparkle", "Sparkle-MIT"),
+  ]
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
       Text("Licenses").font(.display(.title3)).accessibilityAddTraits(.isHeader)
-      Text("Legato uses these fonts under the SIL Open Font License.").foregroundStyle(Theme.secondary)
-      Segments(title: "Font", choices: Self.works.map { ($0.0, $0.0) }, picked: $picked)
+      Text("Legato uses these fonts, and Sparkle for its updates.").foregroundStyle(Theme.secondary)
+      Segments(title: "License of", choices: Self.works.map { ($0.0, $0.0) }, picked: $picked)
       ScrollView {
         Text(Self.text(Self.works.first { $0.0 == picked }?.1 ?? ""))
           .font(.ui(.footnote)).lineSpacing(3).textSelection(.enabled)
@@ -126,6 +149,6 @@ private struct LicensesSheet: View {
 
   private static func text(_ file: String) -> String {
     Bundle.main.url(forResource: file, withExtension: "txt").flatMap { try? String(contentsOf: $0, encoding: .utf8) }
-      ?? "SIL Open Font License 1.1, openfontlicense.org"
+      ?? "This text is missing. You find it with the source of Legato."
   }
 }

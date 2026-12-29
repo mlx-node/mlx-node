@@ -252,6 +252,7 @@ where the person writes.
 | API keys, computer tokens | The login keychain. It needs no provisioning profile for a Developer ID app |
 | Settings, actions, words  | `~/Library/Application Support/Legato/settings.json`                        |
 | Electron apps with switch | The defaults of the app: process number and start time, no text             |
+| Updates on or off         | The defaults of the app, by Sparkle, with the time of the last look         |
 | Texts, answers, pictures  | Nowhere. The last texts are in memory                                       |
 
 ## Build and test
@@ -270,7 +271,60 @@ A debug build has more arguments (`LegatoMac/Debug/DebugArguments.swift`): `-dem
 sends one text through the panel to a test engine. No test can prove what needs a permission: a selection, Replace and the
 screen in real apps.
 
+## Updates
+
+[Sparkle](https://sparkle-project.org) looks once a day, downloads a new version without a window, and installs it when
+the person quits Legato. The settings and the menu then say "Restart". The person can switch this off and look by hand.
+
+```
+appcast.xml ──► newer? ──► Legato-<version>.dmg ──► signed with the update key? ──► install when Legato quits
+ (GitHub)                                            else: signed by our team, and
+                                                     with the key of the new app? ──► the same
+                                                     else: refused, before it is opened
+```
+
+- Only `release.sh` puts the public key (`SUPublicEDKey`) into the app. A build without it has no updates and no words
+  about them, so the build of a developer never replaces itself.
+- The feed is a file of the release `legato-mac`, and its address is in each app that is out. Never delete or rename
+  that release.
+- A lost or changed update key is no disaster: the disk image has the signature of our team, and the next version brings
+  its new key. Both lost at once means that people install by hand.
+
+## Release
+
+```
+CHANGELOG.md ─► merge ─► run the workflow ─► test, build ─► sign ─► notarize ─► disk image, feed ─► publish
+ (new section)            on `main`                                                        (only with "publish" on)
+```
+
+1. Write a new first section in `apps/legato/LegatoMacRelease/CHANGELOG.md`: the version and what is new. Merge it.
+2. Run `legato-mac-release.yml` on `main` with `publish` off. Install the disk image of the run on a Mac and try it.
+3. Run it again with `publish` on.
+
+```bash
+gh workflow run legato-mac-release.yml --ref main -f publish=false
+```
+
+| Result                                                  | For                                       |
+| ------------------------------------------------------- | ----------------------------------------- |
+| Release `legato-v<version>` with `Legato-<version>.dmg` | The version, for good                     |
+| Release `legato-mac` with `appcast.xml`                 | The feed that installed apps read         |
+| Release `legato-mac` with `Legato.dmg`                  | A link that always has the newest version |
+
+- **Each release of Legato stays a "prerelease" on GitHub.** Installed Portato apps and the download page of portato.si
+  read the latest release of the repository, and a prerelease can never become that one.
+- A run stopped while it published? Use "Re-run failed jobs" in that run. A new run refuses a version that is out.
+- **Never use a `v*` tag.** It starts the release of Portato.
+- The secrets are those of Portato in the `desktop-release` environment, and `LEGATO_UPDATE_KEY`. Its owner makes it once
+  with `release.sh new-key`, which also keeps a copy in the login keychain ("Legato update key").
+- The number in the CHANGELOG.md is the version and the build number. The number in the Xcode project is only for the
+  builds of a developer.
+- Each pull request packages the app without a certificate, so a mistake in the script shows there. Notarization has no
+  test before `main`.
+- A build that was signed as "Apple Development" and this one are two apps for macOS: the person allows Accessibility and
+  Screen Recording once more.
+
 ## Not here yet
 
-- Updates by itself, a disk image and notarization: they come with the first release.
+- A page on portato.si with the download.
 - Settings that go between the iPhone and the Mac.
