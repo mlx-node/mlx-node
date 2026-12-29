@@ -363,6 +363,23 @@
 /* ---------- the day plays ---------- */
 
 /* Each note waits until the line reaches it: its delay is its place on the staff, so every layout keeps time. */
+.note,
+.slur {
+  transition:
+    opacity 500ms var(--ease-standard),
+    transform 500ms var(--ease-standard);
+}
+
+/* The moment before it plays: as the first frame of `sound`, so no note jumps when the line starts. */
+.figure[data-ready] .note {
+  opacity: 0.4;
+  transform: translateY(3px);
+}
+
+.figure[data-ready] .slur {
+  opacity: 0;
+}
+
 .figure[data-playing] .head {
   animation: go var(--play) linear both;
 }
@@ -437,7 +454,9 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .staff {
+  .staff,
+  .note,
+  .slur {
     transition: none;
   }
 

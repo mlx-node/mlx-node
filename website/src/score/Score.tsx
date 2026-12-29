@@ -49,7 +49,7 @@ function SlurView({ slur }: { slur: Slur }) {
 /**
  * The hero's picture: one day on one computer, written as a score. Each part is a way to use the model that is loaded,
  * under one brace, and its name opens its page. The notes are requests. The server HTML is the whole day at rest;
- * `control` is the island that plays it once from left to right (ScorePlay).
+ * `control` is the island that plays it from left to right (ScorePlay).
  */
 export function Score({ control }: { control: ReactNode }) {
   return (
