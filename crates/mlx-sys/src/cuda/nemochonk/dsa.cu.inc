@@ -7,13 +7,15 @@ R"cuda(
 //   1. nc_dsa_fp8_roundtrip_128_cuda
 //  1b. nc_dsa_fp8_quantize_128_cuda
 //   2. nc_dsa_kv_index_store_cuda<KV_FMT, IDX_FMT>
+//  2b. nc_dsa_kv_index_store_decoupled_cuda<KV_FMT, IDX_FMT>
 //   3. nc_dsa_indexer_score_simd_cuda<W_F32, HAS_OVERLAY, IDX_FP8>
 //   4. nc_dsa_indexer_score_decode_sharedk_cuda<W_F32, HAS_OVERLAY, IDX_FP8>
 //   5. nc_dsa_indexer_score_tc_cuda<W_F32, HAS_OVERLAY, H_IDX>
 //  5b. nc_dsa_indexer_score_tc_fp8_cuda<W_F32, HAS_OVERLAY, H_IDX>
-//   6. nc_dsa_indexer_select_radix11_cuda
-//   7. nc_dsa_indexer_select_radix11_part_cuda
-//   8. nc_dsa_indexer_select_radix11_merge_cuda
+//   6. nc_dsa_indexer_select_radix11_cuda (+ _res / _bonus)
+//  6b. nc_dsa_score_mean_cuda
+//   7. nc_dsa_indexer_select_radix11_part_cuda (+ _res / _bonus)
+//   8. nc_dsa_indexer_select_radix11_merge_cuda (+ _res)
 //   9. nc_dsa_paged_mqa_splitk_cuda<KV_FMT, USE_SPARSE>
 //  10. nc_dsa_flat_overlay_mqa_splitk_cuda<USE_SPARSE>
 //  11. nc_dsa_mqa_reduce_cuda
@@ -820,6 +822,148 @@ __global__ __launch_bounds__(96, 4) void nc_dsa_kv_index_store_cuda(
 )cuda"
 R"cuda(
 // ============================================================================
+// Kernel 2b: Decoupled Paged Hot-KV + Optional Linear VRAM Index Store (SSD-KV)
+//   KV_FMT:  0 = BF16, 1 = INT8, 2 = FP8_UE8M0
+//   IDX_FMT: -1 = KV-only (Shared DSA layer, 2 warps / 64 thr),
+//             0 = BF16 linear index, 1 = BF16_FP8RT linear index,
+//             2 = FP8_UE8M0 linear index (Full DSA layer, 3 warps / 96 thr)
+// Grid: (T, 1, 1), Block: (IDX_FMT < 0 ? 64 : 96, 1, 1)
+// ============================================================================
+template <int KV_FMT, int IDX_FMT>
+__global__ __launch_bounds__(96, 4) void nc_dsa_kv_index_store_decoupled_cuda(
+    const nv_bfloat16* __restrict__ k,
+    const nv_bfloat16* __restrict__ v,
+    const nv_bfloat16* __restrict__ k_idx,
+    const int* __restrict__ kv_slot_mapping,
+    const int* __restrict__ idx_slot_mapping,
+    void* __restrict__ key_cache,
+    void* __restrict__ value_cache,
+    void* __restrict__ k_scales,
+    void* __restrict__ v_scales,
+    void* __restrict__ index_cache,
+    unsigned char* __restrict__ index_scales,
+    unsigned int T,
+    unsigned long long kv_total_slots,
+    unsigned long long idx_total_slots,
+    unsigned long long k_row_stride,
+    unsigned long long v_row_stride,
+    unsigned long long k_idx_row_stride) {
+  __shared__ unsigned int s_sup[2][3];
+  const unsigned int t = blockIdx.x;
+  const unsigned int tid = threadIdx.x;
+  const unsigned int lane = tid & 31u;
+  const unsigned int warp = tid >> 5u;
+  const unsigned int stride_thr = (IDX_FMT < 0) ? 64u : 96u;
+  if (t >= T) {
+    return;
+  }
+
+  const int kv_slot_i = __ldg(kv_slot_mapping + t);
+  bool do_kv = (kv_slot_i >= 0) &&
+               (static_cast<unsigned long long>(static_cast<unsigned int>(kv_slot_i)) < kv_total_slots);
+
+  [[maybe_unused]] int idx_slot_i = -1;
+  bool do_idx = false;
+  if constexpr (IDX_FMT >= 0) {
+    idx_slot_i = __ldg(idx_slot_mapping + t);
+    do_idx = (idx_slot_i >= 0) &&
+             (static_cast<unsigned long long>(static_cast<unsigned int>(idx_slot_i)) < idx_total_slots);
+  }
+  if (!do_kv && !do_idx) {
+    return;
+  }
+
+  // Deterministic last-row-wins independently for kv_slot_mapping and idx_slot_mapping.
+  if (t + 1u < T) {
+    bool kv_sup = false;
+    bool idx_sup = false;
+    for (unsigned int later = t + 1u + tid; later < T; later += stride_thr) {
+      if (do_kv && __ldg(kv_slot_mapping + later) == kv_slot_i) {
+        kv_sup = true;
+      }
+      if constexpr (IDX_FMT >= 0) {
+        if (do_idx && __ldg(idx_slot_mapping + later) == idx_slot_i) {
+          idx_sup = true;
+        }
+      }
+      if ((!do_kv || kv_sup) && (!do_idx || idx_sup)) {
+        break;
+      }
+    }
+    const int w_kv_sup = __any_sync(0xFFFFFFFFu, kv_sup);
+    const int w_idx_sup = (IDX_FMT >= 0) ? __any_sync(0xFFFFFFFFu, idx_sup) : 0;
+    if (lane == 0u && warp < 3u) {
+      s_sup[0][warp] = w_kv_sup ? 1u : 0u;
+      s_sup[1][warp] = w_idx_sup ? 1u : 0u;
+    }
+    __syncthreads();
+    const unsigned int kv_any = (IDX_FMT < 0)
+        ? (s_sup[0][0] | s_sup[0][1])
+        : (s_sup[0][0] | s_sup[0][1] | s_sup[0][2]);
+    if (kv_any != 0u) {
+      do_kv = false;
+    }
+    if constexpr (IDX_FMT >= 0) {
+      if ((s_sup[1][0] | s_sup[1][1] | s_sup[1][2]) != 0u) {
+        do_idx = false;
+      }
+    }
+  }
+
+  if (do_kv) {
+    const unsigned long long kv_slot =
+        static_cast<unsigned long long>(static_cast<unsigned int>(kv_slot_i));
+    if (warp == 0u) {
+      nc_dsa_store_kv_row<KV_FMT>(
+          k + static_cast<size_t>(t) * static_cast<size_t>(k_row_stride),
+          key_cache, k_scales, kv_slot, lane);
+    } else if (warp == 1u) {
+      nc_dsa_store_kv_row<KV_FMT>(
+          v + static_cast<size_t>(t) * static_cast<size_t>(v_row_stride),
+          value_cache, v_scales, kv_slot, lane);
+    }
+  }
+
+  if constexpr (IDX_FMT >= 0) {
+    if (do_idx && warp == 2u) {
+      const unsigned long long idx_slot =
+          static_cast<unsigned long long>(static_cast<unsigned int>(idx_slot_i));
+      const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
+          k_idx + static_cast<size_t>(t) * static_cast<size_t>(k_idx_row_stride) +
+          lane * 4u));
+      if constexpr (IDX_FMT == 2) {
+        const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        const float2 f0 = __bfloat1622float2(bp[0]);
+        const float2 f1 = __bfloat1622float2(bp[1]);
+        unsigned int out_u32 = 0u;
+        unsigned char e = 0u;
+        nc_fp8_quant_128_warp(f0.x, f0.y, f1.x, f1.y, out_u32, e);
+        *reinterpret_cast<unsigned int*>(
+            reinterpret_cast<unsigned char*>(index_cache) + idx_slot * 128ull + lane * 4u) =
+            out_u32;
+        if (lane == 0u) {
+          index_scales[idx_slot] = e;
+        }
+      } else {
+        uint2 out_u2 = raw;
+        if constexpr (IDX_FMT == 1) {
+          const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&raw);
+          const float2 f0 = __bfloat1622float2(bp[0]);
+          const float2 f1 = __bfloat1622float2(bp[1]);
+          const float4 rt = nc_fp8_roundtrip_128_warp(make_float4(f0.x, f0.y, f1.x, f1.y));
+          out_u2.x = nc_pack_bf16x2(rt.x, rt.y);
+          out_u2.y = nc_pack_bf16x2(rt.z, rt.w);
+        }
+        *reinterpret_cast<uint2*>(
+            reinterpret_cast<nv_bfloat16*>(index_cache) + idx_slot * 128ull + lane * 4u) =
+            out_u2;
+      }
+    }
+  }
+}
+)cuda"
+R"cuda(
+// ============================================================================
 // Kernel 3: Coalesced Half-Warp 128-bit Vectorized Indexer Scorer (SIMD/Decode)
 //   16 half-warps/CTA x 2 steps = 32 keys/CTA; 16 lanes x 8 elems = 128!
 //   IDX_FP8=true reads 8B E4M3FN/lane (128B/key) + 1B UE8M0 scale/key.
@@ -865,7 +1009,7 @@ __device__ __forceinline__ void nc_dsa_score_row_hw16(
   if (num_keys <= topk || s_base >= num_keys) {
     return;
   }
-  const int seq_id = __ldg(q_seq_ids + q);
+  const int seq_id = (q_seq_ids != nullptr) ? __ldg(q_seq_ids + q) : 0;
   const int b_shift = nc_dsa_pow2_shift(block_size);
   const unsigned int b_mask = block_size - 1u;
   const int hw = tid >> 4;
@@ -1312,7 +1456,7 @@ __global__ __launch_bounds__(256, 2) void nc_dsa_indexer_score_decode_sharedk_cu
 
   unsigned int r = 0u;
   while (r < n_rows) {
-    const int run_seq = __ldg(q_seq_ids + q0 + r);
+    const int run_seq = (q_seq_ids != nullptr) ? __ldg(q_seq_ids + q0 + r) : 0;
     unsigned int run_end = r + 1u;
     unsigned int run_max_k = 0u;
     {
@@ -1324,7 +1468,8 @@ __global__ __launch_bounds__(256, 2) void nc_dsa_indexer_score_decode_sharedk_cu
         }
       }
     }
-    while (run_end < n_rows && __ldg(q_seq_ids + q0 + run_end) == run_seq) {
+    while (run_end < n_rows &&
+           (q_seq_ids == nullptr || __ldg(q_seq_ids + q0 + run_end) == run_seq)) {
       const int qp = __ldg(q_positions + q0 + run_end);
       if (qp >= 0) {
         const unsigned int nk = min(static_cast<unsigned int>(qp) + 1u, max_keys);
@@ -1408,11 +1553,11 @@ __global__ __launch_bounds__(256, 2) void nc_dsa_indexer_score_tc_cuda(
   const int lane = tid & 31;
 
   // Parallelized n_rows setup across all 256 threads (warp + block reduction).
-  const int seq0 = __ldg(q_seq_ids + q0);
+  const int seq0 = (q_seq_ids != nullptr) ? __ldg(q_seq_ids + q0) : 0;
   bool local_same = (seq0 >= 0 && static_cast<unsigned int>(seq0) < num_seqs);
   unsigned int local_max_k = 0u;
   for (unsigned int r = static_cast<unsigned int>(tid); r < n_rows; r += 256u) {
-    if (__ldg(q_seq_ids + q0 + r) != seq0) {
+    if (q_seq_ids != nullptr && __ldg(q_seq_ids + q0 + r) != seq0) {
       local_same = false;
     }
     const int qp = __ldg(q_positions + q0 + r);
@@ -1772,11 +1917,11 @@ __global__ __launch_bounds__(256, 2) void nc_dsa_indexer_score_tc_fp8_cuda(
   const int warp = tid >> 5;
   const int lane = tid & 31;
 
-  const int seq0 = __ldg(q_seq_ids + q0);
+  const int seq0 = (q_seq_ids != nullptr) ? __ldg(q_seq_ids + q0) : 0;
   bool local_same = (seq0 >= 0 && static_cast<unsigned int>(seq0) < num_seqs);
   unsigned int local_max_k = 0u;
   for (unsigned int r = static_cast<unsigned int>(tid); r < n_rows; r += 256u) {
-    if (__ldg(q_seq_ids + q0 + r) != seq0) {
+    if (q_seq_ids != nullptr && __ldg(q_seq_ids + q0 + r) != seq0) {
       local_same = false;
     }
     const int qp = __ldg(q_positions + q0 + r);
@@ -1816,7 +1961,7 @@ __global__ __launch_bounds__(256, 2) void nc_dsa_indexer_score_tc_fp8_cuda(
     float* s_out_fb = reinterpret_cast<float*>(sK);
     unsigned int r = 0u;
     while (r < n_rows) {
-      const int run_seq = __ldg(q_seq_ids + q0 + r);
+      const int run_seq = (q_seq_ids != nullptr) ? __ldg(q_seq_ids + q0 + r) : 0;
       unsigned int run_end = r + 1u;
       unsigned int run_max_k = 0u;
       {
@@ -1828,7 +1973,8 @@ __global__ __launch_bounds__(256, 2) void nc_dsa_indexer_score_tc_fp8_cuda(
           }
         }
       }
-      while (run_end < n_rows && __ldg(q_seq_ids + q0 + run_end) == run_seq) {
+      while (run_end < n_rows &&
+             (q_seq_ids == nullptr || __ldg(q_seq_ids + q0 + run_end) == run_seq)) {
         const int qp = __ldg(q_positions + q0 + run_end);
         if (qp >= 0) {
           const unsigned int nk = min(static_cast<unsigned int>(qp) + 1u, max_keys);
@@ -2142,13 +2288,45 @@ __device__ __forceinline__ void nc_radix11_hist_add_warp(
 struct NcRadix11Shared {
   unsigned int scratch[kNcRadixSharedWords];
   unsigned int cand_count;
+  unsigned int total_active;
   unsigned int warp_counts_a[32];
   unsigned int warp_counts_b[32];
   unsigned int thresh_meta[3];
 };
 
-template <bool EMIT_SCORES, bool CACHE_PASS1>
-__device__ __forceinline__ void nc_radix11_select_contiguous_impl(
+__device__ __forceinline__ bool nc_dsa_is_res(
+    unsigned int k,
+    const unsigned int* __restrict__ res_bits,
+    unsigned int res_words,
+    unsigned int b_shift) {
+  const unsigned int blk = k >> b_shift;
+  const unsigned int w = blk >> 5u;
+  return (w < res_words) &&
+         (((__ldg(res_bits + w) >> (blk & 31u)) & 1u) != 0u);
+}
+
+template <int MODE>
+__device__ __forceinline__ unsigned int nc_load_ordered_score_mode(
+    const float* __restrict__ s,
+    unsigned int b,
+    unsigned int global_id,
+    float delta,
+    const unsigned int* __restrict__ res_bits,
+    unsigned int res_words,
+    unsigned int b_shift) {
+  float v = __ldg(s + b);
+  if constexpr (MODE == 2) {
+    if (delta > 0.0f && isfinite(v) &&
+        nc_dsa_is_res(global_id, res_bits, res_words, b_shift)) {
+      v += delta;
+    }
+  }
+  return nc_float_to_ordered_u32(v);
+}
+
+// MODE: 0 = standard all-tokens, 1 = resident-only filter, 2 = residency bonus (+delta).
+template <bool EMIT_SCORES, bool CACHE_PASS1, int MODE>
+__device__ __forceinline__ void nc_radix11_select_contiguous_mode_impl(
     const float* __restrict__ s,
     unsigned int nb,
     unsigned int base_id,
@@ -2156,6 +2334,10 @@ __device__ __forceinline__ void nc_radix11_select_contiguous_impl(
     unsigned int tg_threads,
     int* __restrict__ out_ids,
     unsigned int* __restrict__ out_sc,
+    const unsigned int* __restrict__ res_bits,
+    unsigned int res_words,
+    unsigned int b_shift,
+    float delta,
     NcRadix11Shared& sh,
     unsigned int tid,
     unsigned int lane,
@@ -2175,7 +2357,8 @@ __device__ __forceinline__ void nc_radix11_select_contiguous_impl(
   unsigned int wanted = topk;
   bool all = false;
   bool gathered = false;
-  unsigned int pass1_keys[CACHE_PASS1 ? kNcPass1RegCacheElems : 1u];
+  [[maybe_unused]] unsigned int pass1_keys[CACHE_PASS1 ? kNcPass1RegCacheElems : 1u];
+  [[maybe_unused]] unsigned int pass1_valid_mask = 0u;
 
   for (int high = 31; high >= 0 && !all; high -= static_cast<int>(kNcRadixBits)) {
     const unsigned int width = min(kNcRadixBits, static_cast<unsigned int>(high) + 1u);
@@ -2203,8 +2386,17 @@ __device__ __forceinline__ void nc_radix11_select_contiguous_impl(
         for (unsigned int wi = 0u; wi < kNcPass1RegCacheElems; ++wi) {
           if (wi >= n_words) break;
           const unsigned int b = ((w0 + wi) << 5u) + lane;
-          const bool in_range = b < nb;
-          const unsigned int v = in_range ? nc_float_to_ordered_u32(__ldg(s + b)) : 0u;
+          bool in_range = b < nb;
+          if constexpr (MODE == 1) {
+            in_range = in_range && nc_dsa_is_res(base_id + b, res_bits, res_words, b_shift);
+            if (in_range) {
+              pass1_valid_mask |= (1u << wi);
+            }
+          }
+          const unsigned int v = in_range
+              ? nc_load_ordered_score_mode<MODE>(
+                    s, b, base_id + b, delta, res_bits, res_words, b_shift)
+              : 0u;
           pass1_keys[wi] = v;
           nc_radix11_hist_add_warp(hist, in_range, (v >> shift) & bin_mask, lane);
         }
@@ -2213,7 +2405,9 @@ __device__ __forceinline__ void nc_radix11_select_contiguous_impl(
         for (unsigned int wi = 0u; wi < kNcPass1RegCacheElems; ++wi) {
           if (wi >= n_words) break;
           const unsigned int b = ((w0 + wi) << 5u) + lane;
-          const bool in_range = b < nb;
+          const bool in_range = (MODE == 1)
+              ? (((pass1_valid_mask >> wi) & 1u) != 0u)
+              : (b < nb);
           const unsigned int v = in_range ? pass1_keys[wi] : 0u;
           const bool active = in_range && ((v & prefix_mask) == prefix);
           nc_radix11_hist_add_warp(hist, active, (v >> shift) & bin_mask, lane);
@@ -2222,8 +2416,14 @@ __device__ __forceinline__ void nc_radix11_select_contiguous_impl(
     } else {
       for (unsigned int wi = 0u; wi < n_words; ++wi) {
         const unsigned int b = ((w0 + wi) << 5u) + lane;
-        const bool in_range = b < nb;
-        const unsigned int v = in_range ? nc_float_to_ordered_u32(__ldg(s + b)) : 0u;
+        bool in_range = b < nb;
+        if constexpr (MODE == 1) {
+          in_range = in_range && nc_dsa_is_res(base_id + b, res_bits, res_words, b_shift);
+        }
+        const unsigned int v = in_range
+            ? nc_load_ordered_score_mode<MODE>(
+                  s, b, base_id + b, delta, res_bits, res_words, b_shift)
+            : 0u;
         const bool active = in_range && ((v & prefix_mask) == prefix);
         nc_radix11_hist_add_warp(hist, active, (v >> shift) & bin_mask, lane);
       }
@@ -2245,13 +2445,99 @@ __device__ __forceinline__ void nc_radix11_select_contiguous_impl(
     __syncthreads();
     if (warp == 0u) {
       const unsigned int c = (lane < num_warps) ? sh.warp_counts_a[lane] : 0u;
-      const unsigned int exc = nc_warp_incl_sum_u32(c, lane) - c;
+      const unsigned int incl_w = nc_warp_incl_sum_u32(c, lane);
       if (lane < num_warps) {
-        sh.warp_counts_a[lane] = exc;
+        sh.warp_counts_a[lane] = incl_w - c;
+      }
+      if constexpr (MODE == 1) {
+        if (high == 31 && lane == num_warps - 1u) {
+          sh.total_active = incl_w;
+        }
       }
     }
     __syncthreads();
 
+    if constexpr (MODE == 1) {
+      if (high == 31 && sh.total_active <= topk) {
+        const unsigned int total_res = sh.total_active;
+        unsigned int w_cnt = 0u;
+        if constexpr (CACHE_PASS1) {
+#pragma unroll
+          for (unsigned int wi = 0u; wi < kNcPass1RegCacheElems; ++wi) {
+            if (wi >= n_words) break;
+            const bool valid = ((pass1_valid_mask >> wi) & 1u) != 0u;
+            w_cnt += static_cast<unsigned int>(__popc(__ballot_sync(0xFFFFFFFFu, valid)));
+          }
+        } else {
+          for (unsigned int wi = 0u; wi < n_words; ++wi) {
+            const unsigned int b = ((w0 + wi) << 5u) + lane;
+            const bool valid =
+                (b < nb) && nc_dsa_is_res(base_id + b, res_bits, res_words, b_shift);
+            w_cnt += static_cast<unsigned int>(__popc(__ballot_sync(0xFFFFFFFFu, valid)));
+          }
+        }
+        if (lane == 0u) {
+          sh.warp_counts_a[warp] = w_cnt;
+        }
+        __syncthreads();
+        if (warp == 0u) {
+          const unsigned int c = (lane < num_warps) ? sh.warp_counts_a[lane] : 0u;
+          const unsigned int exc = nc_warp_incl_sum_u32(c, lane) - c;
+          if (lane < num_warps) {
+            sh.warp_counts_a[lane] = exc;
+          }
+        }
+        __syncthreads();
+        unsigned int out_pos = sh.warp_counts_a[warp];
+        if constexpr (CACHE_PASS1) {
+#pragma unroll
+          for (unsigned int wi = 0u; wi < kNcPass1RegCacheElems; ++wi) {
+            if (wi >= n_words) break;
+            const unsigned int b = ((w0 + wi) << 5u) + lane;
+            const bool valid = ((pass1_valid_mask >> wi) & 1u) != 0u;
+            const unsigned int mask = __ballot_sync(0xFFFFFFFFu, valid);
+            if (valid) {
+              const unsigned int dst_idx =
+                  out_pos + static_cast<unsigned int>(__popc(mask & ((1u << lane) - 1u)));
+              if (dst_idx < topk) {
+                out_ids[dst_idx] = static_cast<int>(base_id + b);
+                if constexpr (EMIT_SCORES) {
+                  out_sc[dst_idx] = pass1_keys[wi];
+                }
+              }
+            }
+            out_pos += static_cast<unsigned int>(__popc(mask));
+          }
+        } else {
+          for (unsigned int wi = 0u; wi < n_words; ++wi) {
+            const unsigned int b = ((w0 + wi) << 5u) + lane;
+            const bool valid =
+                (b < nb) && nc_dsa_is_res(base_id + b, res_bits, res_words, b_shift);
+            const unsigned int mask = __ballot_sync(0xFFFFFFFFu, valid);
+            if (valid) {
+              const unsigned int dst_idx =
+                  out_pos + static_cast<unsigned int>(__popc(mask & ((1u << lane) - 1u)));
+              if (dst_idx < topk) {
+                out_ids[dst_idx] = static_cast<int>(base_id + b);
+                if constexpr (EMIT_SCORES) {
+                  out_sc[dst_idx] = nc_float_to_ordered_u32(__ldg(s + b));
+                }
+              }
+            }
+            out_pos += static_cast<unsigned int>(__popc(mask));
+          }
+        }
+        for (unsigned int i = total_res + tid; i < topk; i += tg_threads) {
+          out_ids[i] = -1;
+          if constexpr (EMIT_SCORES) {
+            out_sc[i] = 0u;
+          }
+        }
+        return;
+      }
+    }
+)cuda"
+R"cuda(
     unsigned int above = (inclusive - local) + sh.warp_counts_a[warp];
     if (above < wanted && above + local >= wanted) {
       for (unsigned int j = 0u; j < run_len; ++j) {
@@ -2286,7 +2572,9 @@ __device__ __forceinline__ void nc_radix11_select_contiguous_impl(
         for (unsigned int wi = 0u; wi < kNcPass1RegCacheElems; ++wi) {
           if (wi >= n_words) break;
           const unsigned int b = ((w0 + wi) << 5u) + lane;
-          const bool in_range = b < nb;
+          const bool in_range = (MODE == 1)
+              ? (((pass1_valid_mask >> wi) & 1u) != 0u)
+              : (b < nb);
           const unsigned int v = in_range ? pass1_keys[wi] : 0u;
           const bool match = in_range && ((v & prefix_mask) == prefix);
           const unsigned int m_mask = __ballot_sync(0xFFFFFFFFu, match);
@@ -2310,9 +2598,14 @@ __device__ __forceinline__ void nc_radix11_select_contiguous_impl(
       } else {
         for (unsigned int wi = 0u; wi < n_words; ++wi) {
           const unsigned int b = ((w0 + wi) << 5u) + lane;
-          const bool in_range = b < nb;
-          const unsigned int v =
-              in_range ? nc_float_to_ordered_u32(__ldg(s + b)) : 0u;
+          bool in_range = b < nb;
+          if constexpr (MODE == 1) {
+            in_range = in_range && nc_dsa_is_res(base_id + b, res_bits, res_words, b_shift);
+          }
+          const unsigned int v = in_range
+              ? nc_load_ordered_score_mode<MODE>(
+                    s, b, base_id + b, delta, res_bits, res_words, b_shift)
+              : 0u;
           const bool match = in_range && ((v & prefix_mask) == prefix);
           const unsigned int m_mask = __ballot_sync(0xFFFFFFFFu, match);
           if (m_mask != 0u) {
@@ -2351,7 +2644,9 @@ R"cuda(
     for (unsigned int wi = 0u; wi < kNcPass1RegCacheElems; ++wi) {
       if (wi >= n_words) break;
       const unsigned int b = ((w0 + wi) << 5u) + lane;
-      const bool valid = b < nb;
+      const bool valid = (MODE == 1)
+          ? (((pass1_valid_mask >> wi) & 1u) != 0u)
+          : (b < nb);
       const unsigned int raw_v = valid ? pass1_keys[wi] : 0u;
       const unsigned int v = raw_v & prefix_mask;
       const bool is_gt = valid && (v > prefix);
@@ -2368,9 +2663,14 @@ R"cuda(
   } else {
     for (unsigned int wi = 0u; wi < n_words; ++wi) {
       const unsigned int b = ((w0 + wi) << 5u) + lane;
-      const bool valid = b < nb;
-      const unsigned int raw_v =
-          valid ? nc_float_to_ordered_u32(__ldg(s + b)) : 0u;
+      bool valid = b < nb;
+      if constexpr (MODE == 1) {
+        valid = valid && nc_dsa_is_res(base_id + b, res_bits, res_words, b_shift);
+      }
+      const unsigned int raw_v = valid
+          ? nc_load_ordered_score_mode<MODE>(
+                s, b, base_id + b, delta, res_bits, res_words, b_shift)
+          : 0u;
       const unsigned int v = raw_v & prefix_mask;
       const bool is_gt = valid && (v > prefix);
       const bool is_eq = valid && (v == prefix);
@@ -2444,8 +2744,14 @@ R"cuda(
         is_gt = ((g_m >> lane) & 1u) != 0u;
         is_eq = ((eq_mask >> lane) & 1u) != 0u;
       } else {
-        const bool valid = b < nb;
-        cached_ord = valid ? nc_float_to_ordered_u32(__ldg(s + b)) : 0u;
+        bool valid = b < nb;
+        if constexpr (MODE == 1) {
+          valid = valid && nc_dsa_is_res(base_id + b, res_bits, res_words, b_shift);
+        }
+        cached_ord = valid
+            ? nc_load_ordered_score_mode<MODE>(
+                  s, b, base_id + b, delta, res_bits, res_words, b_shift)
+            : 0u;
         const unsigned int v = cached_ord & prefix_mask;
         is_gt = valid && (v > prefix);
         is_eq = valid && (v == prefix);
@@ -2462,7 +2768,8 @@ R"cuda(
           out_ids[dst_idx] = static_cast<int>(base_id + b);
           if constexpr (EMIT_SCORES) {
             out_sc[dst_idx] = cache_scatter
-                ? nc_float_to_ordered_u32(__ldg(s + b))
+                ? nc_load_ordered_score_mode<MODE>(
+                      s, b, base_id + b, delta, res_bits, res_words, b_shift)
                 : cached_ord;
           }
         }
@@ -2470,6 +2777,37 @@ R"cuda(
       out_pos += static_cast<unsigned int>(__popc(take_mask));
       eq_seen += static_cast<unsigned int>(__popc(eq_mask));
     }
+  }
+}
+
+template <bool EMIT_SCORES, int MODE>
+__device__ __forceinline__ void nc_radix11_select_contiguous_mode(
+    const float* __restrict__ s,
+    unsigned int nb,
+    unsigned int base_id,
+    unsigned int topk,
+    unsigned int tg_threads,
+    int* __restrict__ out_ids,
+    unsigned int* __restrict__ out_sc,
+    const unsigned int* __restrict__ res_bits,
+    unsigned int res_words,
+    unsigned int b_shift,
+    float delta,
+    NcRadix11Shared& sh,
+    unsigned int tid,
+    unsigned int lane,
+    unsigned int warp) {
+  const unsigned int num_warps = tg_threads >> 5u;
+  const unsigned int num_words = (nb + 31u) >> 5u;
+  const unsigned int per = (num_words + num_warps - 1u) / num_warps;
+  if (per <= kNcPass1RegCacheElems) {
+    nc_radix11_select_contiguous_mode_impl<EMIT_SCORES, true, MODE>(
+        s, nb, base_id, topk, tg_threads, out_ids, out_sc, res_bits, res_words,
+        b_shift, delta, sh, tid, lane, warp);
+  } else {
+    nc_radix11_select_contiguous_mode_impl<EMIT_SCORES, false, MODE>(
+        s, nb, base_id, topk, tg_threads, out_ids, out_sc, res_bits, res_words,
+        b_shift, delta, sh, tid, lane, warp);
   }
 }
 
@@ -2486,16 +2824,9 @@ __device__ __forceinline__ void nc_radix11_select_contiguous(
     unsigned int tid,
     unsigned int lane,
     unsigned int warp) {
-  const unsigned int num_warps = tg_threads >> 5u;
-  const unsigned int num_words = (nb + 31u) >> 5u;
-  const unsigned int per = (num_words + num_warps - 1u) / num_warps;
-  if (per <= kNcPass1RegCacheElems) {
-    nc_radix11_select_contiguous_impl<EMIT_SCORES, true>(
-        s, nb, base_id, topk, tg_threads, out_ids, out_sc, sh, tid, lane, warp);
-  } else {
-    nc_radix11_select_contiguous_impl<EMIT_SCORES, false>(
-        s, nb, base_id, topk, tg_threads, out_ids, out_sc, sh, tid, lane, warp);
-  }
+  nc_radix11_select_contiguous_mode<EMIT_SCORES, 0>(
+      s, nb, base_id, topk, tg_threads, out_ids, out_sc, nullptr, 0u, 0u, 0.0f,
+      sh, tid, lane, warp);
 }
 
 )cuda"
@@ -2639,8 +2970,8 @@ __device__ __forceinline__ void nc_radix11_merge_impl(
   unsigned int wanted = topk;
   bool all = false;
   bool gathered = false;
-  unsigned int pass1_keys[CACHE_PASS1 ? kNcPass1RegCacheElems : 1u];
-  unsigned int pass1_valid_mask = 0u;
+  [[maybe_unused]] unsigned int pass1_keys[CACHE_PASS1 ? kNcPass1RegCacheElems : 1u];
+  [[maybe_unused]] unsigned int pass1_valid_mask = 0u;
 
   for (int high = 31; high >= 0 && !all; high -= static_cast<int>(kNcRadixBits)) {
     const unsigned int width = min(kNcRadixBits, static_cast<unsigned int>(high) + 1u);
@@ -2712,12 +3043,82 @@ __device__ __forceinline__ void nc_radix11_merge_impl(
     __syncthreads();
     if (warp == 0u) {
       const unsigned int c = (lane < num_warps) ? sh.warp_counts_a[lane] : 0u;
-      const unsigned int exc = nc_warp_incl_sum_u32(c, lane) - c;
+      const unsigned int incl_w = nc_warp_incl_sum_u32(c, lane);
       if (lane < num_warps) {
-        sh.warp_counts_a[lane] = exc;
+        sh.warp_counts_a[lane] = incl_w - c;
+      }
+      if (high == 31 && lane == num_warps - 1u) {
+        sh.total_active = incl_w;
       }
     }
     __syncthreads();
+
+    if (high == 31 && sh.total_active <= topk) {
+      const unsigned int total_valid = sh.total_active;
+      unsigned int w_cnt = 0u;
+      if constexpr (CACHE_PASS1) {
+#pragma unroll
+        for (unsigned int wi = 0u; wi < kNcPass1RegCacheElems; ++wi) {
+          if (wi >= n_words) break;
+          const bool valid = ((pass1_valid_mask >> wi) & 1u) != 0u;
+          w_cnt += static_cast<unsigned int>(__popc(__ballot_sync(0xFFFFFFFFu, valid)));
+        }
+      } else {
+        for (unsigned int wi = 0u; wi < n_words; ++wi) {
+          const unsigned int idx = ((w0 + wi) << 5u) + lane;
+          const bool valid = (idx < total_cands) && (__ldg(cand_ids_row + idx) >= 0);
+          w_cnt += static_cast<unsigned int>(__popc(__ballot_sync(0xFFFFFFFFu, valid)));
+        }
+      }
+      if (lane == 0u) {
+        sh.warp_counts_a[warp] = w_cnt;
+      }
+      __syncthreads();
+      if (warp == 0u) {
+        const unsigned int c = (lane < num_warps) ? sh.warp_counts_a[lane] : 0u;
+        const unsigned int exc = nc_warp_incl_sum_u32(c, lane) - c;
+        if (lane < num_warps) {
+          sh.warp_counts_a[lane] = exc;
+        }
+      }
+      __syncthreads();
+      unsigned int out_pos = sh.warp_counts_a[warp];
+      if constexpr (CACHE_PASS1) {
+#pragma unroll
+        for (unsigned int wi = 0u; wi < kNcPass1RegCacheElems; ++wi) {
+          if (wi >= n_words) break;
+          const unsigned int idx = ((w0 + wi) << 5u) + lane;
+          const bool valid = ((pass1_valid_mask >> wi) & 1u) != 0u;
+          const unsigned int mask = __ballot_sync(0xFFFFFFFFu, valid);
+          if (valid) {
+            const unsigned int dst_idx =
+                out_pos + static_cast<unsigned int>(__popc(mask & ((1u << lane) - 1u)));
+            if (dst_idx < topk) {
+              out_row[dst_idx] = __ldg(cand_ids_row + idx);
+            }
+          }
+          out_pos += static_cast<unsigned int>(__popc(mask));
+        }
+      } else {
+        for (unsigned int wi = 0u; wi < n_words; ++wi) {
+          const unsigned int idx = ((w0 + wi) << 5u) + lane;
+          const bool valid = (idx < total_cands) && (__ldg(cand_ids_row + idx) >= 0);
+          const unsigned int mask = __ballot_sync(0xFFFFFFFFu, valid);
+          if (valid) {
+            const unsigned int dst_idx =
+                out_pos + static_cast<unsigned int>(__popc(mask & ((1u << lane) - 1u)));
+            if (dst_idx < topk) {
+              out_row[dst_idx] = __ldg(cand_ids_row + idx);
+            }
+          }
+          out_pos += static_cast<unsigned int>(__popc(mask));
+        }
+      }
+      for (unsigned int i = total_valid + tid; i < topk; i += tg_threads) {
+        out_row[i] = -1;
+      }
+      return;
+    }
 
     unsigned int above = (inclusive - local) + sh.warp_counts_a[warp];
     if (above < wanted && above + local >= wanted) {
@@ -2804,6 +3205,8 @@ __device__ __forceinline__ void nc_radix11_merge_impl(
   }
 
   // Phase 2: Ascending scatter over [0..total_cands).
+)cuda"
+R"cuda(
   unsigned int* tg_gt_masks = &sh.scratch[0];
   unsigned int* tg_eq_masks = &sh.scratch[kNcScatterTgMaxWords];
   const bool cache_scatter = (num_words <= kNcScatterTgMaxWords);
@@ -2953,6 +3356,402 @@ __global__ __launch_bounds__(1024, 1) void nc_dsa_indexer_select_radix11_merge_c
         cand_ids_row, cand_scores_row, out_row, total_cands, topk, tg_threads,
         sh, tid, lane, warp);
   }
+}
+)cuda"
+R"cuda(
+// ============================================================================
+// Kernels 6b-8b: SSD-KV Dual-Mode Radix11 Top-K + Deterministic FP64 Score Mean
+//   - nc_dsa_score_mean_cuda: exact FP64 mean -> row_delta[q] = bonus * max(mean, 0.1f)
+//   - nc_dsa_indexer_select_radix11_res_cuda / _part_res_cuda / _merge_res_cuda:
+//       Pass A unbiased resident-only top-K (handles total_active <= topk cleanly)
+//   - nc_dsa_indexer_select_radix11_bonus_cuda / _part_bonus_cuda:
+//       Pass B all-tokens top-K with MFlashKV residency bonus (+delta on resident tokens)
+// ============================================================================
+__device__ __forceinline__ void nc_emit_all_resident_range(
+    unsigned int nb,
+    unsigned int topk,
+    const unsigned int* __restrict__ res_bits,
+    unsigned int res_words,
+    unsigned int b_shift,
+    int* __restrict__ out_row,
+    NcRadix11Shared& sh,
+    unsigned int tg_threads,
+    unsigned int tid,
+    unsigned int lane,
+    unsigned int warp) {
+  const unsigned int num_warps = tg_threads >> 5u;
+  const unsigned int num_words = (nb + 31u) >> 5u;
+  const unsigned int per = (num_words + num_warps - 1u) / num_warps;
+  const unsigned int w0 = min(warp * per, num_words);
+  const unsigned int w1 = min(w0 + per, num_words);
+  const unsigned int n_words = w1 - w0;
+
+  unsigned int w_cnt = 0u;
+  for (unsigned int wi = 0u; wi < n_words; ++wi) {
+    const unsigned int b = ((w0 + wi) << 5u) + lane;
+    const bool valid =
+        (b < nb) && nc_dsa_is_res(b, res_bits, res_words, b_shift);
+    w_cnt += static_cast<unsigned int>(__popc(__ballot_sync(0xFFFFFFFFu, valid)));
+  }
+  if (lane == 0u) {
+    sh.warp_counts_a[warp] = w_cnt;
+  }
+  __syncthreads();
+  if (warp == 0u) {
+    const unsigned int c = (lane < num_warps) ? sh.warp_counts_a[lane] : 0u;
+    const unsigned int incl = nc_warp_incl_sum_u32(c, lane);
+    if (lane < num_warps) {
+      sh.warp_counts_a[lane] = incl - c;
+    }
+    if (lane == num_warps - 1u) {
+      sh.total_active = incl;
+    }
+  }
+  __syncthreads();
+
+  unsigned int out_pos = sh.warp_counts_a[warp];
+  const unsigned int total_res = sh.total_active;
+  for (unsigned int wi = 0u; wi < n_words; ++wi) {
+    const unsigned int b = ((w0 + wi) << 5u) + lane;
+    const bool valid =
+        (b < nb) && nc_dsa_is_res(b, res_bits, res_words, b_shift);
+    const unsigned int mask = __ballot_sync(0xFFFFFFFFu, valid);
+    if (valid) {
+      const unsigned int dst_idx =
+          out_pos + static_cast<unsigned int>(__popc(mask & ((1u << lane) - 1u)));
+      if (dst_idx < topk) {
+        out_row[dst_idx] = static_cast<int>(b);
+      }
+    }
+    out_pos += static_cast<unsigned int>(__popc(mask));
+  }
+  for (unsigned int i = total_res + tid; i < topk; i += tg_threads) {
+    out_row[i] = -1;
+  }
+}
+
+__global__ __launch_bounds__(1024, 1) void nc_dsa_score_mean_cuda(
+    const float* __restrict__ scores,
+    const int* __restrict__ q_positions,
+    float* __restrict__ row_delta,
+    unsigned int total_q,
+    unsigned int q_offset,
+    unsigned int topk,
+    unsigned int max_keys,
+    unsigned int score_stride,
+    float residency_bonus) {
+  __shared__ double s_warp[32];
+  const unsigned int r_local = blockIdx.x;
+  if (r_local >= total_q) {
+    return;
+  }
+  const unsigned int tid = threadIdx.x;
+  const unsigned int lane = tid & 31u;
+  const unsigned int warp = tid >> 5u;
+  const unsigned int q = q_offset + r_local;
+  const int q_pos = __ldg(q_positions + q);
+  const unsigned int nb_raw = (q_pos >= 0) ? (static_cast<unsigned int>(q_pos) + 1u) : 0u;
+  const unsigned int nb = min(nb_raw, max_keys);
+
+  if (nb <= topk || !(residency_bonus > 0.0f)) {
+    if (tid == 0u) {
+      row_delta[r_local] = 0.0f;
+    }
+    return;
+  }
+
+  const float* s = scores + static_cast<size_t>(r_local) * static_cast<size_t>(score_stride);
+  double local_sum = 0.0;
+  for (unsigned int k = tid; k < nb; k += 1024u) {
+    const float v = __ldg(s + k);
+    if (isfinite(v)) {
+      local_sum += static_cast<double>(v);
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_sum += __shfl_down_sync(0xFFFFFFFFu, local_sum, off);
+  }
+  if (lane == 0u) {
+    s_warp[warp] = local_sum;
+  }
+  __syncthreads();
+  if (warp == 0u) {
+    double v = s_warp[lane];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    }
+    if (lane == 0u) {
+      const float mean = static_cast<float>(v / static_cast<double>(nb));
+      const float d = residency_bonus * fmaxf(mean, 0.1f);
+      row_delta[r_local] = isfinite(d) ? d : 0.0f;
+    }
+  }
+}
+
+__global__ __launch_bounds__(1024, 1) void nc_dsa_indexer_select_radix11_res_cuda(
+    const float* __restrict__ scores,
+    const int* __restrict__ q_positions,
+    const unsigned int* __restrict__ res_bits,
+    int* __restrict__ out_topk,
+    unsigned int total_q,
+    unsigned int q_offset,
+    unsigned int topk,
+    unsigned int max_keys,
+    unsigned int score_stride,
+    unsigned int res_words,
+    unsigned int b_shift) {
+  __shared__ NcRadix11Shared sh;
+  const unsigned int r_local = blockIdx.x;
+  if (r_local >= total_q) {
+    return;
+  }
+  const unsigned int tid = threadIdx.x;
+  const unsigned int lane = tid & 31u;
+  const unsigned int warp = tid >> 5u;
+  const unsigned int tg_threads = blockDim.x;
+  const unsigned int q = q_offset + r_local;
+  const int q_pos = __ldg(q_positions + q);
+  const unsigned int nb_raw = (q_pos >= 0) ? (static_cast<unsigned int>(q_pos) + 1u) : 0u;
+  const unsigned int nb = min(nb_raw, max_keys);
+  int* out_row = out_topk + static_cast<size_t>(q) * static_cast<size_t>(topk);
+
+  if (nb <= topk) {
+    nc_emit_all_resident_range(
+        nb, topk, res_bits, res_words, b_shift, out_row, sh, tg_threads, tid, lane, warp);
+    return;
+  }
+  const float* s = scores + static_cast<size_t>(r_local) * static_cast<size_t>(score_stride);
+  nc_radix11_select_contiguous_mode<false, 1>(
+      s, nb, 0u, topk, tg_threads, out_row, nullptr, res_bits, res_words, b_shift, 0.0f,
+      sh, tid, lane, warp);
+}
+)cuda"
+R"cuda(
+__global__ __launch_bounds__(1024, 1) void nc_dsa_indexer_select_radix11_part_res_cuda(
+    const float* __restrict__ scores,
+    const int* __restrict__ q_positions,
+    const unsigned int* __restrict__ res_bits,
+    int* __restrict__ cand_ids,
+    unsigned int* __restrict__ cand_scores,
+    unsigned int total_q,
+    unsigned int q_offset,
+    unsigned int topk,
+    unsigned int max_keys,
+    unsigned int score_stride,
+    unsigned int num_parts,
+    unsigned int res_words,
+    unsigned int b_shift) {
+  __shared__ NcRadix11Shared sh;
+  const unsigned int r_local = blockIdx.x;
+  const unsigned int part = blockIdx.y;
+  if (r_local >= total_q || part >= num_parts) {
+    return;
+  }
+  const unsigned int tid = threadIdx.x;
+  const unsigned int lane = tid & 31u;
+  const unsigned int warp = tid >> 5u;
+  const unsigned int tg_threads = blockDim.x;
+  const unsigned int q = q_offset + r_local;
+  const int q_pos = __ldg(q_positions + q);
+  const unsigned int nb_raw = (q_pos >= 0) ? (static_cast<unsigned int>(q_pos) + 1u) : 0u;
+  const unsigned int nb = min(nb_raw, max_keys);
+  if (nb <= topk) {
+    return;
+  }
+
+  const unsigned int chunk = (nb + num_parts - 1u) / num_parts;
+  const unsigned int lo = min(part * chunk, nb);
+  const unsigned int hi = min(lo + chunk, nb);
+  const unsigned int chunk_len = hi - lo;
+  const float* s_row =
+      scores + static_cast<size_t>(r_local) * static_cast<size_t>(score_stride) + lo;
+
+  const size_t out_base =
+      (static_cast<size_t>(r_local) * static_cast<size_t>(num_parts) +
+       static_cast<size_t>(part)) *
+      static_cast<size_t>(topk);
+  int* out_ids = cand_ids + out_base;
+  unsigned int* out_sc = cand_scores + out_base;
+
+  if (chunk_len <= topk) {
+    for (unsigned int i = tid; i < topk; i += tg_threads) {
+      if (i < chunk_len && nc_dsa_is_res(lo + i, res_bits, res_words, b_shift)) {
+        out_ids[i] = static_cast<int>(lo + i);
+        out_sc[i] = nc_float_to_ordered_u32(__ldg(s_row + i));
+      } else {
+        out_ids[i] = -1;
+        out_sc[i] = 0u;
+      }
+    }
+    return;
+  }
+
+  nc_radix11_select_contiguous_mode<true, 1>(
+      s_row, chunk_len, lo, topk, tg_threads, out_ids, out_sc, res_bits, res_words, b_shift, 0.0f,
+      sh, tid, lane, warp);
+}
+
+__global__ __launch_bounds__(1024, 1) void nc_dsa_indexer_select_radix11_merge_res_cuda(
+    const int* __restrict__ cand_ids,
+    const unsigned int* __restrict__ cand_scores,
+    const int* __restrict__ q_positions,
+    const unsigned int* __restrict__ res_bits,
+    int* __restrict__ out_topk,
+    unsigned int total_q,
+    unsigned int q_offset,
+    unsigned int topk,
+    unsigned int max_keys,
+    unsigned int num_parts,
+    unsigned int res_words,
+    unsigned int b_shift) {
+  __shared__ NcRadix11Shared sh;
+  const unsigned int r_local = blockIdx.x;
+  if (r_local >= total_q) {
+    return;
+  }
+  const unsigned int tid = threadIdx.x;
+  const unsigned int lane = tid & 31u;
+  const unsigned int warp = tid >> 5u;
+  const unsigned int tg_threads = blockDim.x;
+  const unsigned int q = q_offset + r_local;
+  const int q_pos = __ldg(q_positions + q);
+  const unsigned int nb_raw = (q_pos >= 0) ? (static_cast<unsigned int>(q_pos) + 1u) : 0u;
+  const unsigned int nb = min(nb_raw, max_keys);
+  int* out_row = out_topk + static_cast<size_t>(q) * static_cast<size_t>(topk);
+
+  if (nb <= topk) {
+    nc_emit_all_resident_range(
+        nb, topk, res_bits, res_words, b_shift, out_row, sh, tg_threads, tid, lane, warp);
+    return;
+  }
+
+  const unsigned int total_cands = num_parts * topk;
+  const size_t cand_base = static_cast<size_t>(r_local) * static_cast<size_t>(total_cands);
+  const int* cand_ids_row = cand_ids + cand_base;
+  const unsigned int* cand_scores_row = cand_scores + cand_base;
+
+  const unsigned int num_warps = tg_threads >> 5u;
+  const unsigned int num_words = (total_cands + 31u) >> 5u;
+  const unsigned int per = (num_words + num_warps - 1u) / num_warps;
+  if (per <= kNcPass1RegCacheElems) {
+    nc_radix11_merge_impl<true>(
+        cand_ids_row, cand_scores_row, out_row, total_cands, topk, tg_threads,
+        sh, tid, lane, warp);
+  } else {
+    nc_radix11_merge_impl<false>(
+        cand_ids_row, cand_scores_row, out_row, total_cands, topk, tg_threads,
+        sh, tid, lane, warp);
+  }
+}
+
+__global__ __launch_bounds__(1024, 1) void nc_dsa_indexer_select_radix11_bonus_cuda(
+    const float* __restrict__ scores,
+    const int* __restrict__ q_positions,
+    const unsigned int* __restrict__ res_bits,
+    const float* __restrict__ row_delta,
+    int* __restrict__ out_topk,
+    unsigned int total_q,
+    unsigned int q_offset,
+    unsigned int topk,
+    unsigned int max_keys,
+    unsigned int score_stride,
+    unsigned int res_words,
+    unsigned int b_shift) {
+  __shared__ NcRadix11Shared sh;
+  const unsigned int r_local = blockIdx.x;
+  if (r_local >= total_q) {
+    return;
+  }
+  const unsigned int tid = threadIdx.x;
+  const unsigned int lane = tid & 31u;
+  const unsigned int warp = tid >> 5u;
+  const unsigned int tg_threads = blockDim.x;
+  const unsigned int q = q_offset + r_local;
+  const int q_pos = __ldg(q_positions + q);
+  const unsigned int nb_raw = (q_pos >= 0) ? (static_cast<unsigned int>(q_pos) + 1u) : 0u;
+  const unsigned int nb = min(nb_raw, max_keys);
+  int* out_row = out_topk + static_cast<size_t>(q) * static_cast<size_t>(topk);
+
+  if (nb <= topk) {
+    for (unsigned int i = tid; i < topk; i += tg_threads) {
+      out_row[i] = (i < nb) ? static_cast<int>(i) : -1;
+    }
+    return;
+  }
+  const float delta = (row_delta != nullptr) ? __ldg(row_delta + r_local) : 0.0f;
+  const float* s = scores + static_cast<size_t>(r_local) * static_cast<size_t>(score_stride);
+  nc_radix11_select_contiguous_mode<false, 2>(
+      s, nb, 0u, topk, tg_threads, out_row, nullptr, res_bits, res_words, b_shift, delta,
+      sh, tid, lane, warp);
+}
+
+__global__ __launch_bounds__(1024, 1) void nc_dsa_indexer_select_radix11_part_bonus_cuda(
+    const float* __restrict__ scores,
+    const int* __restrict__ q_positions,
+    const unsigned int* __restrict__ res_bits,
+    const float* __restrict__ row_delta,
+    int* __restrict__ cand_ids,
+    unsigned int* __restrict__ cand_scores,
+    unsigned int total_q,
+    unsigned int q_offset,
+    unsigned int topk,
+    unsigned int max_keys,
+    unsigned int score_stride,
+    unsigned int num_parts,
+    unsigned int res_words,
+    unsigned int b_shift) {
+  __shared__ NcRadix11Shared sh;
+  const unsigned int r_local = blockIdx.x;
+  const unsigned int part = blockIdx.y;
+  if (r_local >= total_q || part >= num_parts) {
+    return;
+  }
+  const unsigned int tid = threadIdx.x;
+  const unsigned int lane = tid & 31u;
+  const unsigned int warp = tid >> 5u;
+  const unsigned int tg_threads = blockDim.x;
+  const unsigned int q = q_offset + r_local;
+  const int q_pos = __ldg(q_positions + q);
+  const unsigned int nb_raw = (q_pos >= 0) ? (static_cast<unsigned int>(q_pos) + 1u) : 0u;
+  const unsigned int nb = min(nb_raw, max_keys);
+  if (nb <= topk) {
+    return;
+  }
+
+  const float delta = (row_delta != nullptr) ? __ldg(row_delta + r_local) : 0.0f;
+  const unsigned int chunk = (nb + num_parts - 1u) / num_parts;
+  const unsigned int lo = min(part * chunk, nb);
+  const unsigned int hi = min(lo + chunk, nb);
+  const unsigned int chunk_len = hi - lo;
+  const float* s_row =
+      scores + static_cast<size_t>(r_local) * static_cast<size_t>(score_stride) + lo;
+
+  const size_t out_base =
+      (static_cast<size_t>(r_local) * static_cast<size_t>(num_parts) +
+       static_cast<size_t>(part)) *
+      static_cast<size_t>(topk);
+  int* out_ids = cand_ids + out_base;
+  unsigned int* out_sc = cand_scores + out_base;
+
+  if (chunk_len <= topk) {
+    for (unsigned int i = tid; i < topk; i += tg_threads) {
+      if (i < chunk_len) {
+        out_ids[i] = static_cast<int>(lo + i);
+        out_sc[i] = nc_load_ordered_score_mode<2>(
+            s_row, i, lo + i, delta, res_bits, res_words, b_shift);
+      } else {
+        out_ids[i] = -1;
+        out_sc[i] = 0u;
+      }
+    }
+    return;
+  }
+
+  nc_radix11_select_contiguous_mode<true, 2>(
+      s_row, chunk_len, lo, topk, tg_threads, out_ids, out_sc, res_bits, res_words, b_shift, delta,
+      sh, tid, lane, warp);
 }
 )cuda"
 R"cuda(
@@ -3213,10 +4012,18 @@ __global__ __launch_bounds__(256, 2) void nc_dsa_paged_mqa_splitk_cuda(
     const unsigned int head = h_base + h;
     if (k_splits == 1u) {
       const float val = (total_sum > 0.0f) ? (total_o / total_sum) : 0.0f;
-      out[(static_cast<size_t>(q_idx) * static_cast<size_t>(H_q) +
-           static_cast<size_t>(head)) *
-              256u +
-          tid] = __float2bfloat16_rn(val);
+      const size_t base_qh =
+          static_cast<size_t>(q_idx) * static_cast<size_t>(H_q) +
+          static_cast<size_t>(head);
+      if (partial_o != nullptr) {
+        partial_o[base_qh * 256u + tid] = val;
+      } else {
+        out[base_qh * 256u + tid] = __float2bfloat16_rn(val);
+      }
+      if (partial_m != nullptr && partial_l != nullptr && tid == 0u) {
+        partial_m[base_qh] = g_max;
+        partial_l[base_qh] = total_sum;
+      }
     } else {
       const size_t p_slot =
           (static_cast<size_t>(q_idx) * static_cast<size_t>(H_q) +
@@ -3439,10 +4246,18 @@ __global__ __launch_bounds__(256, 2) void nc_dsa_flat_overlay_mqa_splitk_cuda(
     const unsigned int head = h_base + h;
     if (k_splits == 1u) {
       const float val = (total_sum > 0.0f) ? (total_o / total_sum) : 0.0f;
-      out[(static_cast<size_t>(q_idx) * static_cast<size_t>(H_q) +
-           static_cast<size_t>(head)) *
-              256u +
-          tid] = __float2bfloat16_rn(val);
+      const size_t base_qh =
+          static_cast<size_t>(q_idx) * static_cast<size_t>(H_q) +
+          static_cast<size_t>(head);
+      if (partial_o != nullptr) {
+        partial_o[base_qh * 256u + tid] = val;
+      } else {
+        out[base_qh * 256u + tid] = __float2bfloat16_rn(val);
+      }
+      if (partial_m != nullptr && partial_l != nullptr && tid == 0u) {
+        partial_m[base_qh] = g_max;
+        partial_l[base_qh] = total_sum;
+      }
     } else {
       const size_t p_slot =
           (static_cast<size_t>(q_idx) * static_cast<size_t>(H_q) +
@@ -3761,11 +4576,27 @@ __global__ __launch_bounds__(128, 2) void nc_dsa_paged_mqa_prefill_sparse_tc_cud
 
   if (s_begin >= s_end) {
     if (k_splits == 1u) {
-      nv_bfloat16* o_base =
-          out + (static_cast<size_t>(q_idx) * static_cast<size_t>(H_q) + h_base) * 256u;
+      const size_t base_off =
+          (static_cast<size_t>(q_idx) * static_cast<size_t>(H_q) + h_base) * 256u;
       const unsigned int total_elems = n_h * 256u;
-      for (unsigned int i = static_cast<unsigned int>(tid); i < total_elems; i += 128u) {
-        o_base[i] = __float2bfloat16_rn(0.0f);
+      if (partial_o != nullptr) {
+        float* po_base = partial_o + base_off;
+        for (unsigned int i = static_cast<unsigned int>(tid); i < total_elems; i += 128u) {
+          po_base[i] = 0.0f;
+        }
+      } else {
+        nv_bfloat16* o_base = out + base_off;
+        for (unsigned int i = static_cast<unsigned int>(tid); i < total_elems; i += 128u) {
+          o_base[i] = __float2bfloat16_rn(0.0f);
+        }
+      }
+      if (partial_m != nullptr && partial_l != nullptr &&
+          tid < static_cast<int>(n_h)) {
+        const size_t ml_slot =
+            static_cast<size_t>(q_idx) * static_cast<size_t>(H_q) +
+            static_cast<size_t>(h_base + static_cast<unsigned int>(tid));
+        partial_m[ml_slot] = -INFINITY;
+        partial_l[ml_slot] = 0.0f;
       }
     } else {
       for (unsigned int hl = 0u; hl < n_h; ++hl) {
@@ -4039,21 +4870,53 @@ __global__ __launch_bounds__(128, 2) void nc_dsa_paged_mqa_prefill_sparse_tc_cud
     const float inv1 = (sRowSum[group_id + 8] > 0.0f) ? (1.0f / sRowSum[group_id + 8]) : 0.0f;
 
     if (h0 < H_q) {
-      nv_bfloat16* dst0 =
-          out + (static_cast<size_t>(q_idx) * static_cast<size_t>(H_q) + h0) * 256u;
+      const size_t ml_slot0 =
+          static_cast<size_t>(q_idx) * static_cast<size_t>(H_q) +
+          static_cast<size_t>(h0);
+      if (partial_o != nullptr) {
+        float* po0 = partial_o + ml_slot0 * 256u;
 #pragma unroll
-      for (int t = 0; t < 8; ++t) {
-        *reinterpret_cast<unsigned int*>(dst0 + d_base + t * 8) =
-            nc_pack_bf16x2(accO[t][0] * inv0, accO[t][1] * inv0);
+        for (int t = 0; t < 8; ++t) {
+          *reinterpret_cast<float2*>(po0 + d_base + t * 8) =
+              make_float2(accO[t][0] * inv0, accO[t][1] * inv0);
+        }
+      } else {
+        nv_bfloat16* dst0 = out + ml_slot0 * 256u;
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+          *reinterpret_cast<unsigned int*>(dst0 + d_base + t * 8) =
+              nc_pack_bf16x2(accO[t][0] * inv0, accO[t][1] * inv0);
+        }
+      }
+      if (partial_m != nullptr && partial_l != nullptr &&
+          warp == 0 && tid_in_grp == 0) {
+        partial_m[ml_slot0] = sRowMax[group_id];
+        partial_l[ml_slot0] = sRowSum[group_id];
       }
     }
     if (h1 < H_q) {
-      nv_bfloat16* dst1 =
-          out + (static_cast<size_t>(q_idx) * static_cast<size_t>(H_q) + h1) * 256u;
+      const size_t ml_slot1 =
+          static_cast<size_t>(q_idx) * static_cast<size_t>(H_q) +
+          static_cast<size_t>(h1);
+      if (partial_o != nullptr) {
+        float* po1 = partial_o + ml_slot1 * 256u;
 #pragma unroll
-      for (int t = 0; t < 8; ++t) {
-        *reinterpret_cast<unsigned int*>(dst1 + d_base + t * 8) =
-            nc_pack_bf16x2(accO[t][2] * inv1, accO[t][3] * inv1);
+        for (int t = 0; t < 8; ++t) {
+          *reinterpret_cast<float2*>(po1 + d_base + t * 8) =
+              make_float2(accO[t][2] * inv1, accO[t][3] * inv1);
+        }
+      } else {
+        nv_bfloat16* dst1 = out + ml_slot1 * 256u;
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+          *reinterpret_cast<unsigned int*>(dst1 + d_base + t * 8) =
+              nc_pack_bf16x2(accO[t][2] * inv1, accO[t][3] * inv1);
+        }
+      }
+      if (partial_m != nullptr && partial_l != nullptr &&
+          warp == 0 && tid_in_grp == 0) {
+        partial_m[ml_slot1] = sRowMax[group_id + 8];
+        partial_l[ml_slot1] = sRowSum[group_id + 8];
       }
     }
   } else {

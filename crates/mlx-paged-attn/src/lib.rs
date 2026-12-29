@@ -26,6 +26,7 @@ mod cold_cache;
 mod config;
 mod layer_kv_pool;
 mod live_pool_bytes;
+pub mod nemochonk_ssd_kv;
 pub mod prefill_plan;
 mod prefix_registry;
 pub mod profile;

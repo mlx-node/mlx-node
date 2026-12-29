@@ -31,7 +31,8 @@ use super::forward::{
     LmHeadMode, NemoChonkBlockTableCache, NemoChonkPrefillPassState,
     begin_prefill_paged_pass_cached, compute_lm_logits, forward_decode_paged_batched_cached,
     forward_decode_paged_batched_device_cached, forward_decode_paged_batched_greedy_cached,
-    forward_flat, forward_prefill_paged_opt, step_prefill_paged_pass,
+    forward_flat, forward_prefill_paged_opt, forward_ssd_kv_decode_step,
+    forward_ssd_kv_prefill_chunk, step_prefill_paged_pass,
 };
 use super::memory::{NemoChonkAllocateUnits, NemoChonkStateCounters, next_nemochonk_model_id};
 use super::mtp::{
@@ -43,6 +44,10 @@ use super::persist::{
     NemoChonkPrefixState, NemoChonkStateStore, ROLLING_CHECKPOINT_STRIDE,
     SMALL_HOST_STATE_RAM_CAP_BYTES, compute_prefill_publish_boundaries_for,
     encoded_state_span_bytes, trim_state_store_ram,
+};
+use super::ssd_kv::{
+    NEMOCHONK_SSD_KV_PAGE_TOKENS, NemoChonkSsdIndexFormat, NemoChonkSsdKvFormat,
+    NemoChonkSsdKvPlan, NemoChonkSsdKvPool, NemoChonkSsdKvPreflight,
 };
 use super::vision::{encode_images, merge_image_embeddings, preprocess_mistral_image};
 use super::weights::{NemoChonkWeightLoadOptions, NemoChonkWeights};
@@ -66,8 +71,8 @@ use crate::engine::governor::allocate::{
     allocate as governor_allocate,
 };
 use crate::engine::governor::governor::{
-    DFlash2StateStatus, Governor, MemoryAccounts, ModelGuard, ModelRegistration, Reservation,
-    start_under_growth_lock, whole_turn_spec,
+    DFlash2StateStatus, Failure, Governor, MemoryAccounts, ModelGuard, ModelRegistration,
+    Reservation, start_under_growth_lock, whole_turn_spec,
 };
 use crate::engine::governor::ledger::{
     ClaimClass, ClaimSpec, NeedTiming, ReachClass, Taken as LedgerTaken, UnitRuns, Victim,
@@ -97,7 +102,7 @@ use crate::engine::penalties::{
     ReasoningTracker, apply_all_penalties_with_prompt_len, apply_suppressed_open_token,
 };
 use crate::engine::plan::{
-    ExecutionPlan, MediaCapabilities, MediaPlan, PagedAttentionPlan, SpeculativeKind,
+    DecoderPlan, ExecutionPlan, MediaCapabilities, MediaPlan, PagedAttentionPlan, SpeculativeKind,
     SpeculativePlan,
 };
 use crate::engine::prerender::{PromptDialect, PromptPrerenderer};
@@ -109,7 +114,7 @@ use crate::engine::types::{ChatConfig, ChatResult};
 use crate::models::forward::PREFILL_CANCELLED;
 use crate::nn::Embedding;
 use crate::sampling;
-use crate::stream::{Stream, StreamContext, WiredLimitContext, WiredResidency};
+use crate::stream::{DeviceType, Stream, StreamContext, WiredLimitContext, WiredResidency};
 use crate::tokenizer::tekken::{
     TEKKEN_BEGIN_THINK_ID, TEKKEN_END_THINK_ID, TEKKEN_EOS_ID, apply_image_order,
     chat_image_order_v15,
@@ -201,6 +206,30 @@ impl PagedPrefix for NemoChonkPrefixInfo {
     }
 }
 
+/// Saved `PagedKVCacheAdapter` sizing & admission configuration so
+/// [`NemoChonkInner::deactivate_ssd_kv_and_restore_paged`] can recreate the
+/// multi-lane in-VRAM pool cleanly at `runway_blocks` after an SSD-KV turn.
+#[derive(Clone)]
+struct SavedPagedPoolConfig {
+    max_blocks: u32,
+    runway_blocks: u32,
+    block_size: u32,
+    bytes_per_block: u64,
+    memory_ceiling: u64,
+    recency: Arc<mlx_paged_attn::CacheRecency>,
+}
+
+fn ssd_kv_env_force_enabled() -> bool {
+    let Ok(raw) = std::env::var("MLX_NEMOCHONK_SSD_KV_FORCE") else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("on")
+}
+
 /// Core state owned exclusively by the NemoChonk model thread.
 pub struct NemoChonkInner {
     pub(crate) weights: NemoChonkWeights,
@@ -209,6 +238,17 @@ pub struct NemoChonkInner {
     pub(crate) kv_format: KvFormat,
     pub(crate) generation_defaults: ModelGenerationDefaults,
     pub(crate) paged_adapter: Option<PagedKVCacheAdapter>,
+    pub(crate) ssd_kv_plan: Option<NemoChonkSsdKvPlan>,
+    pub(crate) ssd_kv: Option<NemoChonkSsdKvPool>,
+    ssd_kv_owner: Option<(SeqId, u64)>,
+    ssd_kv_decode_step: u64,
+    pending_ssd_wave_sel_next: Vec<(usize, MxArray)>,
+    pending_ssd_wave_pinned_block: Option<u32>,
+    paged_restore_pending: bool,
+    preserve_warm_paged_on_abort: bool,
+    pub(crate) physical_window_tokens: u32,
+    saved_pool_init: Option<SavedPagedPoolConfig>,
+    turn_explicit_max_new_tokens: Option<usize>,
     block_table_cache: NemoChonkBlockTableCache,
     pub(crate) _cache_limit_guard: CacheLimitGuard,
     pub(crate) _pool_cache_limit_guard: Option<PoolCacheLimitGuard>,
@@ -221,7 +261,8 @@ pub struct NemoChonkInner {
     pub(crate) force_serial: bool,
 
     // Flat (serial / multimodal / fallback) cache & session state.
-    pub(crate) flat_cache: NemoChonkFlatCache,
+    // Lazily allocated (`None` in paged mode until a flat/multimodal turn runs).
+    pub(crate) flat_cache: Option<NemoChonkFlatCache>,
     pub(crate) flat_caches_desynced: bool,
     pub(crate) cached_token_history: Vec<u32>,
     pub(crate) turn_cancel: Option<Arc<AtomicBool>>,
@@ -377,6 +418,89 @@ impl Drop for NemoChonkInner {
 pub enum NemoChonkEngine {
     Paged(Box<HybridSchedulerState<NemoChonkInner>>),
     Flat(Box<NemoChonkInner>),
+}
+
+/// Exact per-token byte cost of NemoChonk's 1-layer flat DSA MTP cache:
+/// - BF16 K/V (`head_dim * 2 * 2`, 1,024 B for `head_dim = 256`)
+/// - plus FP8 E4M3FN+UE8M0 indexer (`index_dim + 1`, 129 B -> 1,153 B/tok)
+///   when `fp8_index` is active, or BF16 indexer (`index_dim * 2`, 256 B -> 1,280 B/tok).
+#[inline]
+pub(crate) fn mtp_bytes_per_token_for_dims(
+    head_dim: usize,
+    index_dim: usize,
+    fp8_index: bool,
+) -> u64 {
+    let head_dim = head_dim as u64;
+    let index_dim = index_dim as u64;
+    let idx_bytes = if fp8_index {
+        index_dim.saturating_add(1)
+    } else {
+        index_dim.saturating_mul(2)
+    };
+    (head_dim * 2 * 2).saturating_add(idx_bytes)
+}
+
+#[inline]
+pub(crate) fn mtp_bytes_per_token_for(config: &NemoChonkConfig, fp8_index: bool) -> u64 {
+    let index_dim = config
+        .mtp
+        .as_ref()
+        .and_then(|m| m.dsa.as_ref())
+        .map_or_else(|| config.dsa_index_dim(), |d| d.head_dim);
+    mtp_bytes_per_token_for_dims(config.head_dim, index_dim, fp8_index)
+}
+
+/// Clamp the upfront paged KV pool `initial_blocks` down to `runway_blocks`
+/// when zero-copy CUDA VMM (`cuMemMap` in-place growth) is active.
+///
+/// On Metal (or non-VMM pools), preserves scaled `initial_blocks` to avoid
+/// copy-on-grow stalls; on CUDA VMM, growing in-place is zero-copy so
+/// pre-committing thousands of idle blocks upfront wastes ~1.30 GiB of VRAM
+/// while keeping `max_blocks` untouched for full 1M-context growth.
+#[inline]
+pub(crate) fn clamp_initial_blocks_for_zero_copy_cuda_vmm(
+    initial_blocks: u32,
+    runway_blocks: u32,
+    max_blocks: u32,
+    zero_copy_cuda_vmm: bool,
+) -> u32 {
+    if zero_copy_cuda_vmm {
+        runway_blocks.min(max_blocks).max(1)
+    } else {
+        initial_blocks.max(runway_blocks).min(max_blocks).max(1)
+    }
+}
+
+/// Synchronize the generation stream and default GPU stream when a GPU backend
+/// is available, or fall back cleanly on CPU-only hosts where `DeviceType::Gpu`
+/// has no backend.
+#[inline]
+fn synchronize_gpu_streams_if_available() {
+    Stream::generation().synchronize();
+    if crate::accelerator::host_has_metal() || crate::accelerator::cuda_ops_available() {
+        Stream::default(DeviceType::Gpu).synchronize();
+    }
+    crate::array::synchronize();
+}
+
+/// Flush any lazy native pool-write graphs and synchronize streams before
+/// releasing/purging paged KV blocks or migrating live pages to SSD-KV.
+///
+/// Returns `Err` if `eval_pending_pool_writes` fails (after discarding dirty
+/// pending write graphs and synchronizing streams) so warm migration callers
+/// never copy stale/unmaterialized pages.
+fn drain_paged_writes_before_release(adapter: &mut PagedKVCacheAdapter) -> Result<()> {
+    synchronize_gpu_streams_if_available();
+    let eval_res = adapter.eval_pending_pool_writes();
+    if eval_res.is_err() {
+        adapter.discard_pending_pool_writes();
+    }
+    synchronize_gpu_streams_if_available();
+    eval_res.map_err(|err| {
+        Error::from_reason(format!(
+            "nemochonk: failed to flush pending paged KV pool writes: {err}"
+        ))
+    })
 }
 
 /// Default DSA K/V cache format for NemoChonk: `Int8` on Metal and SM>=8 CUDA GPUs
@@ -545,16 +669,9 @@ impl NemoChonkInner {
                 .and_then(|m| m.dsa.as_ref())
                 .or(config.dsa.as_ref())
                 .is_some_and(|d| d.fp8_indexer);
-        // Lightweight per-token 1-layer flat DSA MTP cache (~1.15-1.28 KB/tok).
+        // Lightweight per-token 1-layer flat DSA MTP cache (1,153 B/tok FP8 index; 1,280 B/tok BF16).
         let mtp_bytes_per_token: u64 = if mtp_loaded {
-            let head_dim = config.head_dim as u64;
-            let index_dim = config.dsa_index_dim() as u64;
-            let idx_bytes = if mtp_fp8_index {
-                index_dim.saturating_add(1)
-            } else {
-                index_dim.saturating_mul(2)
-            };
-            (head_dim * 2 * 2).saturating_add(idx_bytes)
+            mtp_bytes_per_token_for(&config, mtp_fp8_index)
         } else {
             0
         };
@@ -575,8 +692,11 @@ impl NemoChonkInner {
             memory_registration,
             max_lanes,
             effective_window_tokens,
+            physical_window_tokens,
             paged_block_capacity,
             wired_limit_bytes_val,
+            ssd_kv_plan,
+            saved_pool_init,
         ) = if num_dsa > 0 {
             let use_fp8_index = crate::kernels::nemochonk::cuda_kernels_available()
                 && config.dsa.as_ref().is_some_and(|d| d.fp8_indexer);
@@ -681,31 +801,103 @@ impl NemoChonkInner {
             let pool_plan = plan.pool.as_ref().ok_or_else(|| {
                 Error::from_reason("nemochonk memory plan produced no paged KV pool plan")
             })?;
-            check_max_context(pool_plan.lane.window, plan.bound, max_context_tokens)
-                .map_err(|e| Error::from_reason(e.message("nemochonk")))?;
 
-            let eff_window = max_context_tokens
-                .map_or(pool_plan.lane.window.maximum(), |req| {
-                    req.min(pool_plan.lane.window.maximum())
-                })
-                .max(block_size);
+            let ssd_kv_format = match kv_format {
+                KvFormat::Fp8 => NemoChonkSsdKvFormat::Fp8,
+                KvFormat::Int8 => NemoChonkSsdKvFormat::Int8,
+                _ => NemoChonkSsdKvFormat::Bf16,
+            };
+            let ssd_idx_format = if use_fp8_index {
+                NemoChonkSsdIndexFormat::Fp8
+            } else {
+                NemoChonkSsdIndexFormat::Bf16
+            };
+            let physical_window_unclamped = pool_plan.lane.window.maximum().max(block_size);
+            let pool_budget_bytes = u64::from(pool_plan.max_blocks).saturating_mul(bytes_per_block);
+            let ssd_kv_plan = NemoChonkSsdKvPlan::resolve(
+                &config,
+                ssd_kv_format,
+                ssd_idx_format,
+                physical_window_unclamped,
+                trained_window,
+                pool_budget_bytes,
+                max_context_tokens,
+                force_serial,
+            );
+
+            let (physical_window, eff_window) = if let Some(ref ssd_plan) = ssd_kv_plan {
+                if let Some(req) = max_context_tokens
+                    && req > ssd_plan.virtual_window_tokens
+                {
+                    return Err(Error::from_reason(format!(
+                        "nemochonk: requested max_context_tokens ({req}) exceeds SSD-KV virtual context window ({})",
+                        ssd_plan.virtual_window_tokens
+                    )));
+                }
+                let phys = max_context_tokens
+                    .map_or(ssd_plan.physical_window_tokens, |req| {
+                        req.min(ssd_plan.physical_window_tokens)
+                    })
+                    .max(block_size);
+                let virt = max_context_tokens
+                    .map_or(ssd_plan.virtual_window_tokens, |req| {
+                        req.min(ssd_plan.virtual_window_tokens)
+                    })
+                    .max(phys);
+                tracing::info!(
+                    target: "mlx_core::nemochonk::ssd_kv",
+                    "NemoChonk ssd_kv: kv={:?}, idx={:?}, virtual_window={}, physical_ram={}, hot_slots={}/layer, index={:.1} MiB, budget={:.1} MiB",
+                    ssd_plan.kv_format,
+                    ssd_plan.index_format,
+                    virt,
+                    phys,
+                    ssd_plan.hot_slots_per_layer,
+                    ssd_plan.index_bytes as f64 / (1024.0 * 1024.0),
+                    ssd_plan.budget_bytes as f64 / (1024.0 * 1024.0),
+                );
+                (phys, virt)
+            } else {
+                check_max_context(pool_plan.lane.window, plan.bound, max_context_tokens)
+                    .map_err(|e| Error::from_reason(e.message("nemochonk")))?;
+                let eff = max_context_tokens
+                    .map_or(pool_plan.lane.window.maximum(), |req| {
+                        req.min(pool_plan.lane.window.maximum())
+                    })
+                    .max(block_size);
+                (eff, eff)
+            };
             let wired_bytes = plan.hard_budget_bytes;
 
             if force_serial {
-                (None, None, None, 1, eff_window, 0, Some(wired_bytes))
+                (
+                    None,
+                    None,
+                    None,
+                    1,
+                    eff_window,
+                    physical_window,
+                    0,
+                    Some(wired_bytes),
+                    None,
+                    None,
+                )
             } else {
-                // Size pool block ceiling for `eff_window` plus multi-lane headroom.
-                let min_blocks_for_window = eff_window.div_ceil(block_size).saturating_add(2);
+                // Size pool block ceiling for `physical_window` plus multi-lane headroom.
+                let min_blocks_for_window = physical_window.div_ceil(block_size).saturating_add(2);
                 let max_blocks = pool_plan
                     .max_blocks
                     .max(min_blocks_for_window)
                     .min(pool_plan.max_blocks.max(runway_blocks));
                 let min_initial_blocks = pool_plan.runway_blocks.min(max_blocks).max(1);
-                let initial_blocks = pool_plan
-                    .initial_blocks
-                    .max(pool_plan.runway_blocks)
-                    .min(max_blocks)
-                    .max(1);
+                let zero_copy_cuda_vmm = !crate::accelerator::host_has_metal()
+                    && crate::accelerator::cuda_ops_available()
+                    && unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() };
+                let initial_blocks = clamp_initial_blocks_for_zero_copy_cuda_vmm(
+                    pool_plan.initial_blocks,
+                    pool_plan.runway_blocks,
+                    max_blocks,
+                    zero_copy_cuda_vmm,
+                );
 
                 let (pa_cfg, cache_dtype, page_layout, index_dtype) =
                     nemochonk_paged_pool_spec(&config, block_size, kv_format)?;
@@ -776,21 +968,35 @@ impl NemoChonkInner {
                     crate::cache_limit::coordinator().register_pool(adapter.pool_resident_bytes());
                 crate::engine::persistence::attach_pool_growth_notifier(&mut adapter, &pool_guard);
 
+                let saved_cfg = SavedPagedPoolConfig {
+                    max_blocks,
+                    runway_blocks: pool_plan.runway_blocks.min(max_blocks).max(1),
+                    block_size,
+                    bytes_per_block: adapter.bytes_per_block().unwrap_or(bytes_per_block).max(1),
+                    memory_ceiling: plan.ceiling_bytes(),
+                    recency: Arc::clone(&recency),
+                };
+
                 (
                     Some(adapter),
                     Some(pool_guard),
                     Some(reg_guard),
                     chosen_lanes.max(1),
                     eff_window,
+                    physical_window,
                     max_blocks,
                     Some(wired_bytes),
+                    ssd_kv_plan,
+                    Some(saved_cfg),
                 )
             }
         } else {
             let eff_window = max_context_tokens
                 .map_or(trained_window, |req| req.min(trained_window))
                 .max(block_size);
-            (None, None, None, 1, eff_window, 0, None)
+            (
+                None, None, None, 1, eff_window, eff_window, 0, None, None, None,
+            )
         };
 
         let wired_residency = wired_limit_bytes_val.map(|bytes| {
@@ -798,7 +1004,13 @@ impl NemoChonkInner {
             WiredResidency::new(move || limit)
         });
 
-        let flat_cache = NemoChonkFlatCache::new(&config)?;
+        // Lazily initialize `flat_cache` in paged mode so pure paged serving pays
+        // zero flat GDP/DSA allocation overhead until a flat or multimodal turn runs.
+        let flat_cache = if paged_adapter.is_some() {
+            None
+        } else {
+            Some(NemoChonkFlatCache::new(&config)?)
+        };
         let telemetry = Arc::new(DiskTelemetry::default());
         let mut states = NemoChonkStateStore::new(block_size);
         states.share_recency(recency);
@@ -841,6 +1053,17 @@ impl NemoChonkInner {
             kv_format,
             generation_defaults,
             paged_adapter,
+            ssd_kv_plan,
+            ssd_kv: None,
+            ssd_kv_owner: None,
+            ssd_kv_decode_step: 0,
+            pending_ssd_wave_sel_next: Vec::new(),
+            pending_ssd_wave_pinned_block: None,
+            paged_restore_pending: false,
+            preserve_warm_paged_on_abort: false,
+            physical_window_tokens,
+            saved_pool_init,
+            turn_explicit_max_new_tokens: None,
             block_table_cache: NemoChonkBlockTableCache::default(),
             _cache_limit_guard: cache_limit_guard,
             _pool_cache_limit_guard: pool_guard,
@@ -1076,6 +1299,98 @@ impl NemoChonkInner {
             .is_some_and(|adapter| adapter.try_grow_pool(additional_blocks))
     }
 
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn install_ssd_kv_plan_for_test(
+        &mut self,
+        plan: NemoChonkSsdKvPlan,
+        physical_window_tokens: u32,
+        effective_window_tokens: u32,
+    ) {
+        self.ssd_kv_plan = Some(plan);
+        self.physical_window_tokens = physical_window_tokens;
+        self.effective_window_tokens = effective_window_tokens;
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn has_ssd_kv_for_test(&self) -> bool {
+        self.ssd_kv.is_some()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn has_paged_adapter_for_test(&self) -> bool {
+        self.paged_adapter.is_some()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn ssd_kv_stats_for_test(&self) -> Option<super::ssd_kv::NemoChonkSsdKvStats> {
+        self.ssd_kv.as_ref().map(|p| p.stats().clone())
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn paged_pool_is_zero_copy_vmm_for_test(&self) -> bool {
+        self.paged_adapter
+            .as_ref()
+            .is_some_and(|a| a.layer_kv_pool().is_zero_copy_resizable())
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn end_ssd_kv_decode_for_test(&mut self) -> Result<()> {
+        self.end_ssd_kv_decode()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn poison_ssd_kv_for_test(&mut self) {
+        if let Some(pool) = self.ssd_kv.as_mut() {
+            pool.mark_poisoned_for_test();
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn has_pending_ssd_wave_for_test(&self) -> bool {
+        !self.pending_ssd_wave_sel_next.is_empty()
+            || self.pending_ssd_wave_pinned_block.is_some()
+            || self
+                .ssd_kv
+                .as_ref()
+                .is_some_and(|pool| pool.has_pending_wave_for_test())
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn paged_pool_allocated_bytes_for_test(&self) -> Option<u64> {
+        self.paged_adapter
+            .as_ref()
+            .and_then(|a| a.pool_allocated_bytes().ok())
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn paged_pool_num_blocks_for_test(&self) -> Option<u32> {
+        self.paged_adapter
+            .as_ref()
+            .map(|a| a.layer_kv_pool().num_blocks())
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn kv_format_for_test(&self) -> KvFormat {
+        self.kv_format
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn config_for_test(&self) -> &NemoChonkConfig {
+        &self.weights.config
+    }
+
     #[inline]
     fn effective_host_has_metal(&self) -> bool {
         #[cfg(any(test, feature = "test-hooks"))]
@@ -1181,6 +1496,67 @@ impl NemoChonkInner {
             }
             self.publish_disk_progress_to_governor(progressed);
         }
+        self.maybe_trim_cuda_on_idle();
+    }
+
+    /// Release completely free tail CUDA VMM extents above `runway_blocks`
+    /// once no turns, active scheduled sequences, prefill runs, or pending
+    /// verify waves are in flight.
+    ///
+    /// Never evicts warm cached prefix blocks (`evict_cached = false`), so
+    /// warm-prefix hits stay intact. `PagedKVCacheAdapter::try_release_pool_extents`
+    /// automatically updates `PoolCacheLimitGuard` / `CacheLimitCoordinator` on
+    /// any physical shrink.
+    pub(crate) fn release_idle_vmm_pool_extents(&mut self) -> u64 {
+        if !self.open_turns.is_empty()
+            || !self.active_scheduled_seqs.is_empty()
+            || !self.pending_verify.is_empty()
+            || !self.prefill_runs.is_empty()
+            || !self.pending_prefill_publishes.is_empty()
+        {
+            return 0;
+        }
+        let Some(adapter) = self.paged_adapter.as_mut() else {
+            return 0;
+        };
+        if !adapter.layer_kv_pool().is_zero_copy_resizable() {
+            return 0;
+        }
+        let want = adapter.pool_allocated_bytes().unwrap_or(0);
+        if want == 0 {
+            return 0;
+        }
+        let freed = adapter.try_release_pool_extents(want, false);
+        if freed > 0 {
+            tracing::debug!(
+                target: "mlx_core::nemochonk::memory",
+                released_pool_bytes = freed,
+                "unmapped free tail CUDA VMM KV extents"
+            );
+            self.publish_disk_progress_to_governor(true);
+        }
+        freed
+    }
+
+    /// Pressure-gated idle CUDA reclaim: only runs when no turns, active
+    /// scheduled sequences, prefill runs, or pending verify waves remain AND
+    /// [`crate::array::cuda_memory_pressure_is_tight_now`] is `true`.
+    ///
+    /// When VRAM is plentiful, this is a zero-cost no-op (warm VMM pools and
+    /// `BufferCache` remain resident with zero remap/WDDM overhead).
+    pub(crate) fn maybe_trim_cuda_on_idle(&mut self) {
+        if !self.open_turns.is_empty()
+            || !self.active_scheduled_seqs.is_empty()
+            || !self.pending_verify.is_empty()
+            || !self.prefill_runs.is_empty()
+        {
+            return;
+        }
+        if !crate::array::cuda_memory_pressure_is_tight_now() {
+            return;
+        }
+        self.release_idle_vmm_pool_extents();
+        let _ = crate::array::trim_cuda_cache_on_idle();
     }
 
     pub(crate) fn tick_state_disk_with_defer(
@@ -1297,7 +1673,7 @@ impl NemoChonkInner {
             limits: self.context_limits(),
             governor_model_id: self.memory_registration.as_ref().map(ModelGuard::model_id),
             max_lanes: self.max_lanes,
-            paged_active: self.paged_adapter.is_some(),
+            paged_active: self.has_kv_pool(),
             mtp_active: self.weights.mtp.is_some(),
             vision_active: self.weights.vision.is_some(),
             closer: self.disk.as_ref().map(NemoChonkDisk::closer),
@@ -1308,6 +1684,857 @@ impl NemoChonkInner {
                 .unwrap_or_default(),
             telemetry: Arc::clone(&self.telemetry),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // SSD-KV lifecycle, prefill, and decode helpers
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    pub(crate) fn has_kv_pool(&self) -> bool {
+        self.paged_adapter.is_some() || self.ssd_kv.is_some() || self.paged_restore_pending
+    }
+
+    /// Whether a turn with `prompt_len` tokens and optional explicit `max_new_tokens`
+    /// should run on the exclusive [`NemoChonkSsdKvPool`].
+    #[inline]
+    pub(crate) fn turn_needs_ssd_kv(
+        &self,
+        prompt_len: usize,
+        explicit_max_new: Option<usize>,
+    ) -> bool {
+        if self.ssd_kv_plan.is_none() {
+            return false;
+        }
+        let force = ssd_kv_env_force_enabled();
+        let required = prompt_len.saturating_add(explicit_max_new.unwrap_or(1).max(1));
+        force || required > self.physical_window_tokens as usize
+    }
+
+    #[inline]
+    fn check_turn_cancelled(&self) -> Result<()> {
+        if self
+            .turn_cancel
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+        {
+            return Err(Error::from_reason(PREFILL_CANCELLED));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn is_cancelled_error(err: &Error) -> bool {
+        err.reason == PREFILL_CANCELLED || err.reason.eq_ignore_ascii_case("cancelled")
+    }
+
+    /// Activate (or reuse/reset) the exclusive [`NemoChonkSsdKvPool`] for `(seq, cache_salt)`.
+    ///
+    /// Returns `Ok(true)` if `seq`'s warm prefix was preserved (either reused on an
+    /// already-active healthy `SsdKvPool` or live-migrated from `LayerKVPool`), or
+    /// `Ok(false)` if `SsdKvPool` is freshly zeroed and ready for cold prefill.
+    pub(crate) fn activate_ssd_kv(
+        &mut self,
+        seq: SeqId,
+        cache_salt: u64,
+        migrate_from_paged: bool,
+    ) -> Result<bool> {
+        self.check_turn_cancelled()?;
+        let plan = self
+            .ssd_kv_plan
+            .clone()
+            .ok_or_else(|| Error::from_reason("NemoChonk SSD KV plan unavailable"))?;
+        let expected_ssd_bytes = mlx_paged_attn::nemochonk_ssd_kv::estimate_allocated_bytes(
+            &plan.has_indexer,
+            plan.hot_slots_per_layer,
+            plan.virtual_window_tokens,
+            plan.kv_format,
+            plan.index_format,
+        )
+        .map_err(Error::from_reason)?;
+
+        self.pending_ssd_wave_sel_next.clear();
+        self.pending_ssd_wave_pinned_block = None;
+        self.ssd_kv_decode_step = 0;
+
+        // Case 1: `SsdKvPool` is already active.
+        if self.ssd_kv.is_some() {
+            if migrate_from_paged
+                && self.ssd_kv_owner == Some((seq, cache_salt))
+                && self
+                    .ssd_kv
+                    .as_ref()
+                    .is_some_and(|p| p.check_health().is_ok() && !p.request_tokens().is_empty())
+            {
+                let ssd_len = self.ssd_kv.as_ref().map_or(0, |p| p.request_tokens().len());
+                if self
+                    .seq_recurrent
+                    .get(&seq)
+                    .is_some_and(|r| r.seq_len == ssd_len)
+                {
+                    return Ok(true);
+                }
+            }
+
+            synchronize_gpu_streams_if_available();
+
+            let cancel_flag = self.turn_cancel.clone();
+            let reset_res = self.ssd_kv.as_mut().map_or(Ok(()), |pool| {
+                pool.reset_cancellable(|| {
+                    if cancel_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::Relaxed))
+                    {
+                        return Err(Error::from_reason(PREFILL_CANCELLED));
+                    }
+                    Ok(())
+                })
+            });
+            match reset_res {
+                Ok(()) => {
+                    self.ssd_kv_owner = Some((seq, cache_salt));
+                    self.seq_recurrent.retain(|&id, _| id == seq);
+                    self.seq_mtp.clear();
+                    self.pending_verify.clear();
+                    self.prefill_runs.clear();
+                    return Ok(false);
+                }
+                Err(err)
+                    if Self::is_cancelled_error(&err) || self.check_turn_cancelled().is_err() =>
+                {
+                    return Err(Error::from_reason(PREFILL_CANCELLED));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "mlx_core::nemochonk::ssd_kv",
+                        seq,
+                        error = %err,
+                        "NemoChonkSsdKvPool::reset_cancellable failed (poisoned planes or writer); recreating fresh pool"
+                    );
+                    let old_pool = self.ssd_kv.take();
+                    drop(old_pool);
+                    self.ssd_kv_owner = None;
+                    self.paged_restore_pending = true;
+                    // Preflight swap file + I/O worker threads OUTSIDE `pool_growth_lock()`
+                    // and declare `preflight` BEFORE `_growth_guard` so any error releases
+                    // the lock before joining preflight worker threads.
+                    let mut preflight = Some(NemoChonkSsdKvPreflight::prepare(plan)?);
+                    let _gov_scope = self.ensure_governor_scope();
+                    let pool_res = {
+                        let _growth_guard = crate::cache_limit::pool_growth_lock()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(ref pool_guard) = self._pool_cache_limit_guard {
+                            crate::cache_limit::coordinator()
+                                .set_pool_live_reader(pool_guard.id(), None);
+                            crate::cache_limit::coordinator().update_pool(pool_guard.id(), 0);
+                        }
+                        crate::array::memory::clear_cache();
+                        let reservation = match self.memory_registration.as_ref() {
+                            Some(reg) => match reg.governor().try_reserve(expected_ssd_bytes) {
+                                Ok(res) => Ok(Some(res)),
+                                Err(failure) => Err(Error::from_reason(format!(
+                                    "memory plan: NemoChonk SSD-KV pool ({} MiB) refused by memory governor: {}",
+                                    expected_ssd_bytes / (1 << 20),
+                                    Failure::name(Some(failure)),
+                                ))),
+                            },
+                            None => Ok(None),
+                        };
+                        match reservation {
+                            Ok(reservation) => match preflight.take() {
+                                Some(pf) => match NemoChonkSsdKvPool::try_from_preflight(pf) {
+                                    Ok(pool) => {
+                                        if let Some(ref pool_guard) = self._pool_cache_limit_guard {
+                                            crate::cache_limit::coordinator().update_pool(
+                                                pool_guard.id(),
+                                                pool.allocated_bytes(),
+                                            );
+                                        }
+                                        drop(reservation);
+                                        Ok(pool)
+                                    }
+                                    Err(err_box) => {
+                                        if let Some(ref reg) = self.memory_registration {
+                                            reg.governor().driver_rejected(expected_ssd_bytes);
+                                        }
+                                        drop(reservation);
+                                        let (alloc_err, recovered_pf) = *err_box;
+                                        preflight = Some(recovered_pf);
+                                        Err(alloc_err)
+                                    }
+                                },
+                                None => {
+                                    drop(reservation);
+                                    Err(Error::from_reason(
+                                        "NemoChonk activate_ssd_kv: missing preflight",
+                                    ))
+                                }
+                            },
+                            Err(err) => Err(err),
+                        }
+                    };
+                    drop(preflight);
+                    let pool = pool_res?;
+                    self.ssd_kv = Some(pool);
+                    self.ssd_kv_owner = Some((seq, cache_salt));
+                    self.paged_restore_pending = false;
+                    self.seq_recurrent.clear();
+                    self.seq_mtp.clear();
+                    self.pending_verify.clear();
+                    self.prefill_runs.clear();
+                    return Ok(false);
+                }
+            }
+        }
+
+        // Case 2: transition from in-VRAM `LayerKVPool` -> `NemoChonkSsdKvPool`.
+        // Preflight swap file creation (disk space + directory permissions/ACL) and
+        // I/O worker threads BEFORE draining, clearing parked prefix states, or
+        // dropping `paged_adapter`, so a preflight failure leaves `paged_adapter`,
+        // `states`, and BOTH the requesting owner and parked peers 100% intact.
+        let mut preflight = match NemoChonkSsdKvPreflight::prepare(plan.clone()) {
+            Ok(pf) => Some(pf),
+            Err(err) => {
+                self.preserve_warm_paged_on_abort = true;
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.check_turn_cancelled() {
+            self.preserve_warm_paged_on_abort = true;
+            return Err(err);
+        }
+
+        let mut migrate_from_paged = migrate_from_paged;
+        if let Some(adapter) = self.paged_adapter.as_mut() {
+            if let Err(err) = drain_paged_writes_before_release(adapter) {
+                tracing::warn!(
+                    target: "mlx_core::nemochonk::ssd_kv",
+                    seq,
+                    error = %err,
+                    "NemoChonk activate_ssd_kv: pending paged KV write drain failed; invalidating source request and forcing cold prefill"
+                );
+                let _ = adapter.release_request_for(seq);
+                migrate_from_paged = false;
+            }
+        } else {
+            synchronize_gpu_streams_if_available();
+        }
+        self.check_turn_cancelled()?;
+
+        // Close live disk cursors and clear parked prefix states/aux tables.
+        if let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.paged_adapter.as_ref()) {
+            for live_seq in adapter.live_seq_ids() {
+                disk.close(live_seq);
+            }
+        }
+        self.clear_all_seq_used_states();
+        self.states.clear();
+        self.sync_state_marks_impl();
+        self.prefill_runs.clear();
+        self.seq_mtp.clear();
+        self.pending_verify.clear();
+        self.pending_verify_pool_snapshot = None;
+        self.pending_mtp_seed = None;
+        self.seq_published_rows.clear();
+        self.seq_boundary_candidate.clear();
+        self.pending_prefill_publishes.clear();
+        self.block_table_cache = NemoChonkBlockTableCache::default();
+        self.clear_disk_flush_deferred();
+
+        // Check if `seq` has a live, aligned prefix eligible for live migration.
+        let migrate_info: Option<(Vec<u32>, Vec<u32>, usize)> = if migrate_from_paged {
+            self.paged_adapter.as_ref().and_then(|adapter| {
+                if adapter.request_cache_salt_for(seq) != Some(cache_salt) {
+                    return None;
+                }
+                let seq_len = adapter.current_token_count_for(seq)? as usize;
+                if seq_len == 0 {
+                    return None;
+                }
+                if !self
+                    .seq_recurrent
+                    .get(&seq)
+                    .is_some_and(|r| r.seq_len == seq_len)
+                {
+                    return None;
+                }
+                let page_ids = adapter.block_table_for(seq)?.block_ids();
+                let req_tokens = adapter.request_tokens_for(seq)?.to_vec();
+                if req_tokens.len() != seq_len {
+                    return None;
+                }
+                Some((page_ids, req_tokens, seq_len))
+            })
+        } else {
+            None
+        };
+
+        // Keep only `seq`'s recurrent state if migrating warm; drop parked peers.
+        if migrate_info.is_some() {
+            self.seq_recurrent.retain(|&id, _| id == seq);
+        } else {
+            self.seq_recurrent.clear();
+        }
+
+        // If migrating warm from `LayerKVPool`, first free unrelated sequences &
+        // tail extents on `paged_adapter`, then ask `MemoryGovernor` under
+        // `pool_growth_lock()` to admit the concurrent two-pool footprint before
+        // allocating `SsdKvPool`. If governor or driver rejects the concurrent
+        // footprint, recover `preflight` and fall back cleanly to dropping
+        // `paged_adapter` FIRST (zero double-VRAM peak!) and cold-prefilling.
+        if let Some((page_ids, req_tokens, seq_len)) = migrate_info {
+            if let Some(adapter) = self.paged_adapter.as_mut() {
+                for other in adapter.live_seq_ids() {
+                    if other != seq {
+                        let _ = adapter.release_request_for(other);
+                    }
+                }
+                if adapter.layer_kv_pool().is_zero_copy_resizable() {
+                    let want = adapter.pool_allocated_bytes().unwrap_or(0);
+                    if want > 0 {
+                        let _ = adapter.try_release_pool_extents(want, true);
+                    }
+                }
+            }
+            self.check_turn_cancelled()?;
+
+            let warm_pool: Option<NemoChonkSsdKvPool> = {
+                let _gov_scope = self.ensure_governor_scope();
+                let _growth_guard = crate::cache_limit::pool_growth_lock()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                crate::array::memory::clear_cache();
+                let paged_bytes = self
+                    .paged_adapter
+                    .as_ref()
+                    .map_or(0, PagedKVCacheAdapter::pool_resident_bytes);
+                if let Some(ref pool_guard) = self._pool_cache_limit_guard {
+                    crate::cache_limit::coordinator().update_pool(pool_guard.id(), paged_bytes);
+                }
+
+                let admitted_res = match self.memory_registration.as_ref() {
+                    Some(reg) => match reg.governor().try_reserve(expected_ssd_bytes) {
+                        Ok(res) => Some(Some(res)),
+                        Err(failure) => {
+                            tracing::info!(
+                                target: "mlx_core::nemochonk::ssd_kv",
+                                seq,
+                                expected_mib = expected_ssd_bytes / (1 << 20),
+                                failure = Failure::name(Some(failure)),
+                                "NemoChonk activate_ssd_kv: memory governor denied concurrent two-pool warm migration; falling back to cold drop-then-allocate"
+                            );
+                            None
+                        }
+                    },
+                    None => Some(None),
+                };
+
+                if let Some(reservation) = admitted_res {
+                    match preflight.take() {
+                        Some(pf) => match NemoChonkSsdKvPool::try_from_preflight(pf) {
+                            Ok(pool) => {
+                                // Publish the combined two-pool footprint immediately
+                                // before dropping `reservation` and `_growth_guard`.
+                                // Clear the `LayerKVPool`-only live reader first so
+                                // `update_pool` keeps the combined total authoritative.
+                                if let Some(ref pool_guard) = self._pool_cache_limit_guard {
+                                    crate::cache_limit::coordinator()
+                                        .set_pool_live_reader(pool_guard.id(), None);
+                                    crate::cache_limit::coordinator().update_pool(
+                                        pool_guard.id(),
+                                        paged_bytes.saturating_add(pool.allocated_bytes()),
+                                    );
+                                }
+                                drop(reservation);
+                                Some(pool)
+                            }
+                            Err(err_box) => {
+                                if let Some(ref reg) = self.memory_registration {
+                                    reg.governor().driver_rejected(expected_ssd_bytes);
+                                }
+                                drop(reservation);
+                                let (_err, recovered_pf) = *err_box;
+                                preflight = Some(recovered_pf);
+                                None
+                            }
+                        },
+                        None => {
+                            drop(reservation);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(mut pool) = warm_pool {
+                let cancel_flag = self.turn_cancel.clone();
+                let mig_res = match self.paged_adapter.as_ref() {
+                    Some(adapter) => pool
+                        .migrate_from_paged_pool(
+                            adapter.layer_kv_pool(),
+                            &page_ids,
+                            seq_len,
+                            || {
+                                if cancel_flag
+                                    .as_ref()
+                                    .is_some_and(|f| f.load(Ordering::Relaxed))
+                                {
+                                    return Err(Error::from_reason(PREFILL_CANCELLED));
+                                }
+                                Ok(())
+                            },
+                        )
+                        .and_then(|()| pool.record_tokens(&req_tokens[..seq_len])),
+                    None => Err(Error::from_reason(
+                        "NemoChonk activate_ssd_kv: paged_adapter missing during warm migration",
+                    )),
+                };
+                match mig_res {
+                    Ok(()) => {
+                        let _growth_guard = crate::cache_limit::pool_growth_lock()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(mut adapter) = self.paged_adapter.take() {
+                            let _ = adapter.release_request_and_purge_prefix_cache();
+                            drop(adapter);
+                        }
+                        self.paged_restore_pending = false;
+                        if let Some(ref pool_guard) = self._pool_cache_limit_guard {
+                            crate::cache_limit::coordinator()
+                                .set_pool_live_reader(pool_guard.id(), None);
+                            crate::cache_limit::coordinator()
+                                .update_pool(pool_guard.id(), pool.allocated_bytes());
+                        }
+                        crate::array::memory::clear_cache();
+                        self.ssd_kv = Some(pool);
+                        self.ssd_kv_owner = Some((seq, cache_salt));
+                        return Ok(true);
+                    }
+                    Err(err) => {
+                        // Drop the partially-built `pool` OUTSIDE `pool_growth_lock()`
+                        // (joins I/O threads), then restore coordinator accounting
+                        // back to `paged_adapter` alone.
+                        drop(pool);
+                        {
+                            let _growth_guard = crate::cache_limit::pool_growth_lock()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if let (Some(pool_guard), Some(adapter)) = (
+                                self._pool_cache_limit_guard.as_ref(),
+                                self.paged_adapter.as_ref(),
+                            ) {
+                                crate::engine::persistence::attach_pool_live_reader(
+                                    adapter, pool_guard,
+                                );
+                                crate::cache_limit::coordinator()
+                                    .update_pool(pool_guard.id(), adapter.pool_resident_bytes());
+                            } else if let Some(ref pool_guard) = self._pool_cache_limit_guard {
+                                crate::cache_limit::coordinator()
+                                    .set_pool_live_reader(pool_guard.id(), None);
+                                crate::cache_limit::coordinator().update_pool(pool_guard.id(), 0);
+                            }
+                        }
+                        if Self::is_cancelled_error(&err) || self.check_turn_cancelled().is_err() {
+                            self.seq_recurrent.clear();
+                            return Err(Error::from_reason(PREFILL_CANCELLED));
+                        }
+                        tracing::warn!(
+                            target: "mlx_core::nemochonk::ssd_kv",
+                            seq,
+                            error = %err,
+                            "NemoChonk activate_ssd_kv: warm migration failed; falling back to cold drop-then-allocate"
+                        );
+                    }
+                }
+            }
+            self.seq_recurrent.clear();
+        }
+
+        self.check_turn_cancelled()?;
+
+        // Ensure a live preflight exists OUTSIDE `pool_growth_lock()` (only
+        // needed if warm migration allocated planes but failed data migration).
+        let mut preflight = Some(match preflight {
+            Some(pf) => pf,
+            None => NemoChonkSsdKvPreflight::prepare(plan)?,
+        });
+
+        // Clean drop-then-allocate path (ZERO double-VRAM peak): drop `LayerKVPool`
+        // and reclaim its VRAM, then ask `MemoryGovernor` to admit the single
+        // `NemoChonkSsdKvPool` allocation BEFORE creating CUDA planes.
+        let _gov_scope = self.ensure_governor_scope();
+        let pool_res = {
+            let _growth_guard = crate::cache_limit::pool_growth_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(mut adapter) = self.paged_adapter.take() {
+                let _ = adapter.release_request_and_purge_prefix_cache();
+                drop(adapter);
+            }
+            self.paged_restore_pending = true;
+            if let Some(ref pool_guard) = self._pool_cache_limit_guard {
+                crate::cache_limit::coordinator().set_pool_live_reader(pool_guard.id(), None);
+                crate::cache_limit::coordinator().update_pool(pool_guard.id(), 0);
+            }
+            crate::array::memory::clear_cache();
+
+            let reservation = match self.memory_registration.as_ref() {
+                Some(reg) => match reg.governor().try_reserve(expected_ssd_bytes) {
+                    Ok(res) => Ok(Some(res)),
+                    Err(failure) => Err(Error::from_reason(format!(
+                        "memory plan: NemoChonk SSD-KV pool ({} MiB) refused by memory governor: {}",
+                        expected_ssd_bytes / (1 << 20),
+                        Failure::name(Some(failure)),
+                    ))),
+                },
+                None => Ok(None),
+            };
+            match reservation {
+                Ok(reservation) => match preflight.take() {
+                    Some(pf) => match NemoChonkSsdKvPool::try_from_preflight(pf) {
+                        Ok(pool) => {
+                            if let Some(ref pool_guard) = self._pool_cache_limit_guard {
+                                crate::cache_limit::coordinator()
+                                    .update_pool(pool_guard.id(), pool.allocated_bytes());
+                            }
+                            drop(reservation);
+                            Ok(pool)
+                        }
+                        Err(err_box) => {
+                            if let Some(ref reg) = self.memory_registration {
+                                reg.governor().driver_rejected(expected_ssd_bytes);
+                            }
+                            drop(reservation);
+                            let (alloc_err, recovered_pf) = *err_box;
+                            preflight = Some(recovered_pf);
+                            Err(alloc_err)
+                        }
+                    },
+                    None => {
+                        drop(reservation);
+                        Err(Error::from_reason(
+                            "NemoChonk activate_ssd_kv: missing preflight",
+                        ))
+                    }
+                },
+                Err(err) => Err(err),
+            }
+        };
+        drop(preflight);
+        let pool = pool_res?;
+        self.ssd_kv = Some(pool);
+        self.ssd_kv_owner = Some((seq, cache_salt));
+        self.paged_restore_pending = false;
+        Ok(false)
+    }
+
+    /// Tear down [`NemoChonkSsdKvPool`] and recreate the multi-lane in-VRAM
+    /// [`PagedKVCacheAdapter`] at `runway_blocks` with zero double-allocation peak.
+    pub(crate) fn deactivate_ssd_kv_and_restore_paged(&mut self) -> Result<()> {
+        if self.ssd_kv.is_none() && !self.paged_restore_pending {
+            return Ok(());
+        }
+        self.pending_ssd_wave_sel_next.clear();
+        self.pending_ssd_wave_pinned_block = None;
+        self.ssd_kv_decode_step = 0;
+
+        synchronize_gpu_streams_if_available();
+
+        // Drop `SsdKvPool` (joining `ReadPool` + `WriteBehind` + closing `SwapFile`)
+        // OUTSIDE `pool_growth_lock()` so slow SSD joins never block sibling models.
+        let old_ssd = self.ssd_kv.take();
+        if let Some(ref pool) = old_ssd {
+            let s = pool.stats();
+            tracing::info!(
+                target: "mlx_core::nemochonk::ssd_kv",
+                "NemoChonk ssd_kv deactivated: writes={} reads={} evictions={} hot_hits={} inflight_hits={} waves={} sub_tiles={} syncs={}",
+                s.ssd_writes,
+                s.ssd_reads,
+                s.evictions,
+                s.hot_hits,
+                s.inflight_hits,
+                s.read_waves,
+                s.prefill_sub_tiles,
+                s.gpu_syncs,
+            );
+        }
+        drop(old_ssd);
+
+        self.ssd_kv_owner = None;
+        self.paged_restore_pending = true;
+        self.seq_recurrent.clear();
+        self.seq_mtp.clear();
+        self.pending_verify.clear();
+        self.pending_verify_pool_snapshot = None;
+        self.pending_mtp_seed = None;
+        self.prefill_runs.clear();
+        self.seq_published_rows.clear();
+        self.seq_boundary_candidate.clear();
+        self.pending_prefill_publishes.clear();
+        self.block_table_cache = NemoChonkBlockTableCache::default();
+
+        {
+            let _growth_guard = crate::cache_limit::pool_growth_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref pool_guard) = self._pool_cache_limit_guard {
+                crate::cache_limit::coordinator().update_pool(pool_guard.id(), 0);
+            }
+            crate::array::memory::clear_cache();
+
+            if self.paged_adapter.is_none()
+                && let Some(saved) = self.saved_pool_init.clone()
+            {
+                let restore_blocks = saved.runway_blocks.min(saved.max_blocks).max(1);
+                let mut adapter = create_nemochonk_paged_adapter_with_recency(
+                    &self.weights.config,
+                    restore_blocks,
+                    saved.max_blocks,
+                    saved.block_size,
+                    self.kv_format,
+                    Arc::clone(&saved.recency),
+                )?;
+                if let Some(ref reg) = self.memory_registration {
+                    adapter.set_admission(Arc::new(reg.governor()));
+                }
+                if saved.runway_blocks < saved.max_blocks {
+                    let actual_bpb = adapter
+                        .bytes_per_block()
+                        .unwrap_or(saved.bytes_per_block)
+                        .max(1);
+                    let extent_blocks =
+                        crate::models::qwen3_5::dflash2_decode::runway_pool_extent_blocks(
+                            actual_bpb,
+                        )
+                        .clamp(
+                            16.min(saved.max_blocks.max(1)),
+                            4096.min(saved.max_blocks.max(1)),
+                        );
+                    let mut max_step =
+                        geometric_max_step_blocks(extent_blocks, saved.max_blocks, actual_bpb);
+                    if saved.max_blocks >= 4096 && adapter.layer_kv_pool().is_zero_copy_resizable()
+                    {
+                        max_step = max_step.max(extent_blocks.saturating_mul(16));
+                    }
+                    adapter.set_extent_growth_geometric(extent_blocks, max_step);
+                    adapter.set_extent_runway_blocks(saved.runway_blocks.min(restore_blocks));
+                }
+                adapter.set_memory_ceiling(saved.memory_ceiling);
+                if let Some(ref pool_guard) = self._pool_cache_limit_guard {
+                    crate::cache_limit::coordinator()
+                        .update_pool(pool_guard.id(), adapter.pool_resident_bytes());
+                    crate::engine::persistence::attach_pool_growth_notifier(
+                        &mut adapter,
+                        pool_guard,
+                    );
+                }
+                if let Some(disk) = self.disk.as_mut() {
+                    disk.attach_state_only(&mut adapter);
+                }
+                adapter.set_state_marks(self.states.marks());
+                self.paged_adapter = Some(adapter);
+            }
+            self.paged_restore_pending = false;
+        }
+
+        self.publish_disk_progress_to_governor(false);
+        Ok(())
+    }
+
+    /// Chunked SSD-KV prefill over `full_tokens[start..end)` returning last-token
+    /// logits `[1, vocab_size]` Float32.
+    fn ssd_kv_prefill_range(
+        &mut self,
+        seq_id: SeqId,
+        full_tokens: &[u32],
+        start: usize,
+        end: usize,
+        stream: Stream,
+    ) -> Result<MxArray> {
+        self.last_prefill_slice_synced = false;
+        if start >= end || end > full_tokens.len() {
+            return Err(Error::from_reason(format!(
+                "nemochonk ssd_kv_prefill_range: invalid range [{start}..{end}) for len {}",
+                full_tokens.len()
+            )));
+        }
+        let _cuda_graphs_guard =
+            (end - start >= 256).then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
+
+        let hot_slots = self
+            .ssd_kv
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("nemochonk: ssd_kv pool unavailable during prefill"))?
+            .plan()
+            .hot_slots_per_layer as usize;
+        let max_chunk_tokens = PREFILL_CHUNK_TOKENS
+            .min(hot_slots.saturating_sub(2).max(1) * NEMOCHONK_SSD_KV_PAGE_TOKENS);
+
+        let _ = self.ensure_seq_recurrent(seq_id)?;
+        let mut cursor = start;
+        let mut last_logits: Option<MxArray> = None;
+
+        while cursor < end {
+            self.check_turn_cancelled()?;
+            let chunk_end = (cursor + max_chunk_tokens).min(end);
+            let is_last = chunk_end == end;
+            let chunk_ids = &full_tokens[cursor..chunk_end];
+
+            let out = {
+                let _stream_ctx = StreamContext::new(stream);
+                let Self {
+                    weights,
+                    ssd_kv,
+                    seq_recurrent,
+                    ..
+                } = self;
+                let pool = ssd_kv.as_mut().ok_or_else(|| {
+                    Error::from_reason("nemochonk: ssd_kv pool missing during prefill")
+                })?;
+                let gdp_state = seq_recurrent.get_mut(&seq_id).ok_or_else(|| {
+                    Error::from_reason(format!("nemochonk: missing GDP state for seq {seq_id}"))
+                })?;
+                forward_ssd_kv_prefill_chunk(weights, pool, gdp_state, chunk_ids, cursor, is_last)?
+            };
+
+            if !is_last {
+                // Synchronously materialize intermediate chunk writes + GDP state BEFORE
+                // the next chunk's `prepare_write_tokens` can evict and D2H-read hot slots.
+                let _stream_ctx = StreamContext::new(stream);
+                let mut eval_refs: Vec<&MxArray> = Vec::new();
+                eval_refs.push(&out.hidden_h_final);
+                if let Some(gdp) = self.seq_recurrent.get(&seq_id) {
+                    gdp.collect_arrays_for_eval(&mut eval_refs);
+                }
+                MxArray::eval_arrays_with_context(&eval_refs, "nemochonk_ssd_kv_prefill_chunk")?;
+                crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
+            } else {
+                let _stream_ctx = StreamContext::new(stream);
+                if let Some(gdp) = self.seq_recurrent.get(&seq_id) {
+                    let mut gdp_refs: Vec<&MxArray> = Vec::with_capacity(gdp.layers.len() * 2);
+                    gdp.collect_arrays_for_eval(&mut gdp_refs);
+                    if !gdp_refs.is_empty() {
+                        MxArray::async_eval_arrays(&gdp_refs);
+                    }
+                }
+                last_logits = out.last_logits_f32;
+            }
+            cursor = chunk_end;
+        }
+
+        self.ssd_kv_decode_step = 0;
+        self.pending_ssd_wave_sel_next.clear();
+        self.pending_ssd_wave_pinned_block = None;
+        last_logits
+            .ok_or_else(|| Error::from_reason("nemochonk ssd_kv_prefill_range produced no logits"))
+    }
+
+    /// Single-token SSD-KV autoregressive decode step (`Q = 1`), leaving CUDA Graphs active.
+    fn run_ssd_kv_decode_step(&mut self, token_id: u32) -> Result<MxArray> {
+        let seq_id = self.active_paged_seq;
+        let decode_step = self.ssd_kv_decode_step;
+        let Self {
+            weights,
+            ssd_kv,
+            seq_recurrent,
+            ..
+        } = self;
+        let pool = ssd_kv
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("nemochonk: ssd_kv pool missing during decode"))?;
+        let pos = pool.request_tokens().len();
+        let gdp_state = seq_recurrent.get_mut(&seq_id).ok_or_else(|| {
+            Error::from_reason(format!(
+                "nemochonk ssd_kv decode: missing GDP state for seq {seq_id}"
+            ))
+        })?;
+        let out = forward_ssd_kv_decode_step(weights, pool, gdp_state, token_id, pos, decode_step)?;
+        self.pending_ssd_wave_sel_next = out.wave_sel_next;
+        self.pending_ssd_wave_pinned_block = Some((pos / NEMOCHONK_SSD_KV_PAGE_TOKENS) as u32);
+        self.ssd_kv_decode_step = decode_step.saturating_add(1);
+        Ok(out.logits_f32)
+    }
+
+    /// Evaluate the current SSD-KV decode step's sampled token (+ GDP states + any
+    /// `sel_next` outputs) in ONE GPU sync and immediately dispatch the background
+    /// 1-step-ahead `ReadWave` while CPU handles streaming & next-step prep.
+    fn eval_ssd_kv_decode_step(
+        &mut self,
+        next_token: &MxArray,
+        logits: &MxArray,
+        budget_forced: bool,
+    ) {
+        let seq_id = self.active_paged_seq;
+        let has_wave = !self.pending_ssd_wave_sel_next.is_empty();
+        let mut eval_refs: Vec<&MxArray> =
+            Vec::with_capacity(2 + self.pending_ssd_wave_sel_next.len() + 64);
+        eval_refs.push(next_token);
+        if budget_forced {
+            eval_refs.push(logits);
+        }
+        if let Some(gdp) = self.seq_recurrent.get(&seq_id) {
+            gdp.collect_arrays_for_eval(&mut eval_refs);
+        }
+        for (_, sel_next) in &self.pending_ssd_wave_sel_next {
+            eval_refs.push(sel_next);
+        }
+
+        if has_wave {
+            if let Err(err) =
+                MxArray::eval_arrays_with_context(&eval_refs, "nemochonk_ssd_kv_decode_wave")
+            {
+                tracing::warn!(
+                    target: "mlx_core::nemochonk::ssd_kv",
+                    error = %err,
+                    "NemoChonk SSD-KV decode wave eval failed"
+                );
+                self.pending_ssd_wave_sel_next.clear();
+                self.pending_ssd_wave_pinned_block = None;
+                return;
+            }
+            let pending = std::mem::take(&mut self.pending_ssd_wave_sel_next);
+            let pinned_block = self.pending_ssd_wave_pinned_block.take();
+            if let Some(pool) = self.ssd_kv.as_mut() {
+                let sel_refs: Vec<(usize, &MxArray)> =
+                    pending.iter().map(|(layer, arr)| (*layer, arr)).collect();
+                let pinned_slice: &[u32] = pinned_block.as_slice();
+                if let Err(err) = pool.submit_read_wave_from_sel_next(&sel_refs, pinned_slice) {
+                    tracing::warn!(
+                        target: "mlx_core::nemochonk::ssd_kv",
+                        error = %err,
+                        "NemoChonk SSD-KV ReadWave submit failed"
+                    );
+                }
+            }
+        } else {
+            MxArray::async_eval_arrays(&eval_refs);
+        }
+    }
+
+    /// Quiesce and discard any unused terminal SSD-KV `ReadWave` at the end of
+    /// a decode loop. Never fails a completed response: if the pool is already
+    /// unhealthy (e.g. async writer died or an earlier H2D upload poisoned it),
+    /// logs a warning and tears down the poisoned pool while still returning
+    /// `Ok(())`.
+    fn end_ssd_kv_decode(&mut self) -> Result<()> {
+        self.pending_ssd_wave_sel_next.clear();
+        self.pending_ssd_wave_pinned_block = None;
+        let poisoned_err = self.ssd_kv.as_mut().and_then(|pool| {
+            pool.discard_pending_wave();
+            pool.check_health().err()
+        });
+        if let Some(err) = poisoned_err {
+            tracing::warn!(
+                target: "mlx_core::nemochonk::ssd_kv",
+                error = %err,
+                "NemoChonk SSD-KV pool unhealthy at end_decode; tearing down poisoned pool while preserving completed response"
+            );
+            let _ = self.deactivate_ssd_kv_and_restore_paged();
+        }
+        Ok(())
     }
 
     /// Tick SSD prefix disk when running in flat/serial engine mode.
@@ -1912,7 +3139,24 @@ impl NemoChonkInner {
         is_test_build: bool,
     ) {
         self.last_prefill_slice_synced = false;
+        self.turn_explicit_max_new_tokens = None;
         let seq = self.active_paged_seq;
+        if self.ssd_kv.is_some() || self.paged_restore_pending {
+            self.pending_ssd_wave_sel_next.clear();
+            self.pending_ssd_wave_pinned_block = None;
+            self.ssd_kv_decode_step = 0;
+            synchronize_gpu_streams_if_available();
+            let healthy = self.ssd_kv.as_mut().is_some_and(|pool| {
+                pool.discard_pending_wave();
+                pool.check_health().is_ok()
+            });
+            if !reuse_cache || !healthy {
+                self.release_seq_state(seq);
+                self.cached_token_history.clear();
+                let _ = self.deactivate_ssd_kv_and_restore_paged();
+            }
+            return;
+        }
         self.end_seq_used_state(seq);
         let mode = if self.should_defer_disk_for_seq(seq, host_has_metal, is_test_build)
             && !self.deferred_disk_flush_is_stale()
@@ -1937,6 +3181,7 @@ impl NemoChonkInner {
         if !reuse_cache {
             self.release_seq_state(seq);
         }
+        self.maybe_trim_cuda_on_idle();
     }
 
     fn preempt_scheduled_cache_impl(
@@ -3565,7 +4810,11 @@ impl NemoChonkInner {
                 )?;
             }
 
-            let h_last = hidden_h_final.slice(&[(t - 1) as i64, 0], &[t as i64, d])?;
+            // Detach the 1-row seed slice from the `[T, D]` (`T <= 2048`, 12–16 MiB)
+            // chunk hidden buffer so `hidden_h_final` is freed immediately after this chunk.
+            let h_last = hidden_h_final
+                .slice(&[(t - 1) as i64, 0], &[t as i64, d])?
+                .deep_copy()?;
             lane.seed_hidden = Some(h_last);
             lane.frontier = new_frontier;
             Ok(())
@@ -5144,12 +6393,42 @@ impl NemoChonkInner {
     // Flat / multimodal helpers
     // -----------------------------------------------------------------------
 
+    fn ensure_flat_cache(&mut self) -> Result<&mut NemoChonkFlatCache> {
+        if self.flat_cache.is_none() {
+            self.flat_cache = Some(NemoChonkFlatCache::new(&self.weights.config)?);
+        }
+        self.flat_cache.as_mut().ok_or_else(|| {
+            Error::from_reason("nemochonk: flat_cache missing after lazy initialization")
+        })
+    }
+
+    fn reset_flat_cache_for_turn(&mut self) -> Result<()> {
+        if let Some(fc) = self.flat_cache.as_mut() {
+            fc.reset(&self.weights.config)
+        } else {
+            self.flat_cache = Some(NemoChonkFlatCache::new(&self.weights.config)?);
+            Ok(())
+        }
+    }
+
+    fn reset_or_drop_flat_cache(&mut self) -> Result<()> {
+        if self.has_kv_pool() {
+            self.flat_cache = None;
+            Ok(())
+        } else if let Some(fc) = self.flat_cache.as_mut() {
+            fc.reset(&self.weights.config)
+        } else {
+            Ok(())
+        }
+    }
+
     fn flat_prefill_internal(
         &mut self,
         tokens: &[u32],
         inputs_embeds: Option<&MxArray>,
         stream: Stream,
-    ) -> Result<(MxArray, MxArray)> {
+        return_all_hiddens: bool,
+    ) -> Result<(MxArray, Option<MxArray>)> {
         let total = match inputs_embeds {
             Some(e) => e.shape_at(0)? as usize,
             None => tokens.len(),
@@ -5160,6 +6439,7 @@ impl NemoChonkInner {
         let _cuda_graphs_guard =
             (total > 1).then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
         let d_i64 = self.weights.config.dim as i64;
+        let _ = self.ensure_flat_cache()?;
         let mut start = 0usize;
         let mut last_logits: Option<MxArray> = None;
         let mut h_chunks: Vec<MxArray> = Vec::new();
@@ -5177,33 +6457,43 @@ impl NemoChonkInner {
                 Some(emb) => Some(emb.slice(&[start as i64, 0], &[end as i64, d_i64])?),
                 None => None,
             };
+            let flat_cache = self.flat_cache.as_mut().ok_or_else(|| {
+                Error::from_reason("nemochonk flat_prefill: flat_cache missing after ensure")
+            })?;
             let out = forward_flat(
                 &self.weights,
                 &tokens[start..end],
                 chunk_embeds.as_ref(),
-                &mut self.flat_cache,
+                flat_cache,
             )?;
             if end < total {
                 let mut eval_arrs: Vec<MxArray> = Vec::new();
-                for l in &self.flat_cache.gdp.layers {
+                for l in &flat_cache.gdp.layers {
                     eval_arrs.push(l.rec_state.clone());
                     eval_arrs.push(l.conv_state.clone());
                 }
                 let refs: Vec<&MxArray> = eval_arrs.iter().collect();
                 MxArray::async_eval_arrays(&refs);
+                crate::array::memory::soft_trim_cache(crate::array::memory::SoftTrimPhase::Prefill);
             }
-            h_chunks.push(out.hidden_h_final);
+            if return_all_hiddens {
+                h_chunks.push(out.hidden_h_final);
+            }
             last_logits = Some(out.last_logits_f32);
             start = end;
         }
-        let all_h = if h_chunks.len() == 1 {
-            h_chunks
-                .into_iter()
-                .next()
-                .ok_or_else(|| Error::from_reason("nemochonk flat_prefill missing hidden"))?
+        let all_h = if return_all_hiddens {
+            Some(if h_chunks.len() == 1 {
+                h_chunks
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| Error::from_reason("nemochonk flat_prefill missing hidden"))?
+            } else {
+                let refs: Vec<&MxArray> = h_chunks.iter().collect();
+                MxArray::concatenate_many(refs, Some(0))?
+            })
         } else {
-            let refs: Vec<&MxArray> = h_chunks.iter().collect();
-            MxArray::concatenate_many(refs, Some(0))?
+            None
         };
         let logits = last_logits
             .ok_or_else(|| Error::from_reason("nemochonk flat_prefill produced no logits"))?;
@@ -5211,17 +6501,27 @@ impl NemoChonkInner {
     }
 
     fn flat_decode_one(&mut self, token_id: u32) -> Result<(MxArray, MxArray)> {
-        let out = forward_flat(&self.weights, &[token_id], None, &mut self.flat_cache)?;
+        if self.flat_cache.is_none() {
+            self.flat_cache = Some(NemoChonkFlatCache::new(&self.weights.config)?);
+        }
+        let flat_cache = self
+            .flat_cache
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("nemochonk flat_decode_one: flat_cache missing"))?;
+        let out = forward_flat(&self.weights, &[token_id], None, flat_cache)?;
         Ok((out.last_logits_f32, out.hidden_h_final))
     }
 
     fn async_eval_flat_caches(&self) {
-        let mut arrs: Vec<&MxArray> = Vec::with_capacity(self.flat_cache.gdp.layers.len() * 2);
-        for l in &self.flat_cache.gdp.layers {
+        let Some(flat_cache) = self.flat_cache.as_ref() else {
+            return;
+        };
+        let mut arrs: Vec<&MxArray> = Vec::with_capacity(flat_cache.gdp.layers.len() * 2);
+        for l in &flat_cache.gdp.layers {
             arrs.push(&l.rec_state);
             arrs.push(&l.conv_state);
         }
-        for c in &self.flat_cache.dsa {
+        for c in &flat_cache.dsa {
             c.collect_arrays_for_eval(&mut arrs);
         }
         if !arrs.is_empty() {
@@ -5230,7 +6530,7 @@ impl NemoChonkInner {
     }
 
     #[inline]
-    fn mtp_uses_fp8_index(&self) -> bool {
+    pub(crate) fn mtp_uses_fp8_index(&self) -> bool {
         let mtp_dsa = self
             .weights
             .config
@@ -5240,6 +6540,14 @@ impl NemoChonkInner {
             .or(self.weights.config.dsa.as_ref());
         crate::kernels::nemochonk::cuda_kernels_available()
             && mtp_dsa.is_some_and(|d| d.fp8_indexer)
+    }
+
+    #[inline]
+    pub(crate) fn mtp_bytes_per_token(&self) -> u64 {
+        if self.weights.mtp.is_none() {
+            return 0;
+        }
+        mtp_bytes_per_token_for(&self.weights.config, self.mtp_uses_fp8_index())
     }
 
     fn seed_mtp_state_over_prompt(
@@ -5309,9 +6617,28 @@ impl PagedStepModel for NemoChonkPagedStep<'_> {
     const FINAL_TOKEN_POLICY: FinalTokenPolicy = FinalTokenPolicy::AlwaysDrop;
 
     fn paged_step(&mut self, token_id: u32) -> Result<MxArray> {
+        if self.inner.ssd_kv.is_some() {
+            return self.inner.run_ssd_kv_decode_step(token_id);
+        }
         let seq = self.inner.active_paged_seq;
         // Returns [1, 1, vocab] Float32 logits.
         self.inner.run_batched_decode_step(&[(seq, token_id)])
+    }
+
+    fn eval_step(&mut self, next_token: &MxArray, logits: &MxArray, budget_forced: bool) {
+        if self.inner.ssd_kv.is_some() {
+            self.inner
+                .eval_ssd_kv_decode_step(next_token, logits, budget_forced);
+        } else {
+            Self::EVAL.eval_step(next_token, logits, budget_forced);
+        }
+    }
+
+    fn end_decode(&mut self) -> Result<()> {
+        if self.inner.ssd_kv.is_some() {
+            self.inner.end_ssd_kv_decode()?;
+        }
+        Ok(())
     }
 }
 
@@ -5503,8 +6830,11 @@ impl MtpStepper for NemoChonkMtpStepper<'_> {
                 out.hidden_h_final,
             ))
         } else {
-            self.last_verify_start = self.inner.flat_cache.offset();
-            let out = forward_flat(&self.inner.weights, ids, None, &mut self.inner.flat_cache)?;
+            let flat_cache = self.inner.flat_cache.as_mut().ok_or_else(|| {
+                Error::from_reason("nemochonk flat MTP verify: flat_cache missing")
+            })?;
+            self.last_verify_start = flat_cache.offset();
+            let out = forward_flat(&self.inner.weights, ids, None, flat_cache)?;
             let k_i64 = ids.len() as i64;
             let d_i64 = self.inner.weights.config.dim as i64;
             let all_logits = compute_lm_logits(&self.inner.weights, &out.hidden_h_final)?;
@@ -5518,9 +6848,9 @@ impl MtpStepper for NemoChonkMtpStepper<'_> {
     fn snapshot_main_linear(&mut self) {
         if self.is_paged {
             self.pre_verify_gdp = self.inner.seq_recurrent.get(&self.seq_id).cloned();
-        } else {
-            self.pre_verify_flat_gdp = Some(self.inner.flat_cache.gdp.clone());
-            self.pre_verify_flat_offset = self.inner.flat_cache.offset();
+        } else if let Some(fc) = self.inner.flat_cache.as_ref() {
+            self.pre_verify_flat_gdp = Some(fc.gdp.clone());
+            self.pre_verify_flat_offset = fc.offset();
         }
     }
 
@@ -5606,9 +6936,12 @@ impl MtpStepper for NemoChonkMtpStepper<'_> {
                     )
                 })?;
                 let target = self.pre_verify_flat_offset;
-                self.inner.flat_cache.gdp = pre_gdp.clone();
-                self.inner.flat_cache.offset = target;
-                for c in &mut self.inner.flat_cache.dsa {
+                let flat_cache = self.inner.flat_cache.as_mut().ok_or_else(|| {
+                    Error::from_reason("nemochonk flat MTP rollback: flat_cache missing")
+                })?;
+                flat_cache.gdp = pre_gdp.clone();
+                flat_cache.offset = target;
+                for c in &mut flat_cache.dsa {
                     c.truncate(target)?;
                 }
                 Ok(())
@@ -5636,12 +6969,11 @@ impl MtpStepper for NemoChonkMtpStepper<'_> {
                 "nemochonk MTP restore_and_replay_main: empty replay prefix",
             ));
         }
-        let _ = forward_flat(
-            &self.inner.weights,
-            replay_ids,
-            None,
-            &mut self.inner.flat_cache,
-        )?;
+        let flat_cache =
+            self.inner.flat_cache.as_mut().ok_or_else(|| {
+                Error::from_reason("nemochonk flat MTP replay: flat_cache missing")
+            })?;
+        let _ = forward_flat(&self.inner.weights, replay_ids, None, flat_cache)?;
         Ok(())
     }
 
@@ -5780,20 +7112,18 @@ impl MtpStepper for NemoChonkMtpStepper<'_> {
                     )
                 })?;
                 let target = self.pre_verify_flat_offset;
-                self.inner.flat_cache.gdp = pre_gdp.clone();
-                self.inner.flat_cache.offset = target;
-                for c in &mut self.inner.flat_cache.dsa {
+                let flat_cache = self.inner.flat_cache.as_mut().ok_or_else(|| {
+                    Error::from_reason("nemochonk flat MTP unemitted rollback: flat_cache missing")
+                })?;
+                flat_cache.gdp = pre_gdp.clone();
+                flat_cache.offset = target;
+                for c in &mut flat_cache.dsa {
                     c.truncate(target)?;
                 }
                 if target_keep > 0 {
                     let replay =
                         &self.last_verify_ids[..target_keep.min(self.last_verify_ids.len())];
-                    let _ = forward_flat(
-                        &self.inner.weights,
-                        replay,
-                        None,
-                        &mut self.inner.flat_cache,
-                    )?;
+                    let _ = forward_flat(&self.inner.weights, replay, None, flat_cache)?;
                 }
                 Ok(())
             })();
@@ -5820,9 +7150,10 @@ impl MtpStepper for NemoChonkMtpStepper<'_> {
                 recurrent_tokens: rec,
             })
         } else {
+            let flat_cache = self.inner.flat_cache.as_ref()?;
             Some(SpecFrontier {
-                attn_tokens: self.inner.flat_cache.offset() as u64,
-                recurrent_tokens: Some(self.inner.flat_cache.gdp.seq_len as u64),
+                attn_tokens: flat_cache.offset() as u64,
+                recurrent_tokens: Some(flat_cache.gdp.seq_len as u64),
             })
         }
     }
@@ -6030,7 +7361,7 @@ impl ChatBackend for NemoChonkInner {
         } else {
             MediaPlan::NONE
         };
-        let paged_active = self.paged_adapter.is_some() && !self.force_serial;
+        let paged_active = self.has_kv_pool() && !self.force_serial;
         let paged_attention = paged_active.then_some(PagedAttentionPlan {
             supports_delta: true,
         });
@@ -6053,11 +7384,34 @@ impl ChatBackend for NemoChonkInner {
     }
 
     fn reset_caches(&mut self, scope: ResetScope) -> Result<()> {
-        self.flat_cache.reset(&self.weights.config)?;
+        if matches!(scope, ResetScope::Command) {
+            if let Some(adapter) = self.paged_adapter.as_mut() {
+                if let Err(err) = drain_paged_writes_before_release(adapter) {
+                    tracing::warn!(
+                        target: "mlx_core::nemochonk",
+                        error = %err,
+                        "NemoChonk reset_caches: pending paged KV write drain failed before full cache reset; discarding"
+                    );
+                }
+            } else {
+                synchronize_gpu_streams_if_available();
+            }
+        }
+        self.reset_or_drop_flat_cache()?;
         self.flat_caches_desynced = false;
         self.cached_token_history.clear();
         *self.pending_image_order.borrow_mut() = None;
         if matches!(scope, ResetScope::Command) {
+            self.turn_explicit_max_new_tokens = None;
+            self.pending_ssd_wave_sel_next.clear();
+            self.pending_ssd_wave_pinned_block = None;
+            self.ssd_kv_decode_step = 0;
+            if self.ssd_kv.is_some() || self.paged_restore_pending {
+                self.deactivate_ssd_kv_and_restore_paged()?;
+            }
+            self.block_table_cache = NemoChonkBlockTableCache::default();
+            self.pending_verify_pool_snapshot = None;
+            self.pending_mtp_seed = None;
             self.prefill_runs.clear();
             self.seq_recurrent.clear();
             self.seq_mtp.clear();
@@ -6078,23 +7432,33 @@ impl ChatBackend for NemoChonkInner {
             self.last_prefill_slice_synced = false;
             #[cfg(any(test, feature = "test-hooks"))]
             self.recorded_prefill_chunk_ranges.clear();
-            if let Some(adapter) = self.paged_adapter.as_mut() {
-                let _ = adapter.release_request_and_purge_prefix_cache();
-            }
             if let Some(disk) = self.disk.as_mut() {
                 disk.reset();
             }
             self.states.clear();
             self.sync_state_marks_impl();
+            if let Some(adapter) = self.paged_adapter.as_mut() {
+                let _ = adapter.release_request_and_purge_prefix_cache();
+            }
+            self.release_idle_vmm_pool_extents();
             self.publish_disk_progress_to_governor(false);
+            if !crate::accelerator::host_has_metal() && crate::accelerator::cuda_ops_available() {
+                unsafe {
+                    mlx_sys::mlx_cuda_release_static_workspaces();
+                }
+                let _ = crate::array::trim_cuda_cache_on_reset();
+            }
         }
         Ok(())
     }
 
     fn verify_cache_prefix(&self, tokens: &[u32], reuse_cache: bool) -> usize {
+        let Some(flat_cache) = self.flat_cache.as_ref() else {
+            return 0;
+        };
         if !reuse_cache
             || self.cached_token_history.is_empty()
-            || self.flat_cache.offset() != self.cached_token_history.len()
+            || flat_cache.offset() != self.cached_token_history.len()
         {
             return 0;
         }
@@ -6143,7 +7507,7 @@ impl ChatBackend for NemoChonkInner {
     }
 
     fn prefill(&mut self, prompt_tokens: &[u32], stream: Stream) -> Result<MxArray> {
-        let (logits, _h) = self.flat_prefill_internal(prompt_tokens, None, stream)?;
+        let (logits, _h) = self.flat_prefill_internal(prompt_tokens, None, stream, false)?;
         Ok(logits)
     }
 
@@ -6152,7 +7516,78 @@ impl ChatBackend for NemoChonkInner {
     }
 
     fn run_paged_turn(&mut self, args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
-        crate::engine::paged_turn::run_paged_turn(self, args)
+        let explicit_max_new = args
+            .config
+            .explicit_max_new_tokens()
+            .filter(|&m| m > 0)
+            .map(|m| m as usize);
+        let will_use_ssd_kv = self.turn_needs_ssd_kv(args.tokens.len(), explicit_max_new);
+        if !will_use_ssd_kv && (self.ssd_kv.is_some() || self.paged_restore_pending) {
+            self.deactivate_ssd_kv_and_restore_paged()?;
+        }
+
+        self.turn_explicit_max_new_tokens = explicit_max_new;
+        let res = if will_use_ssd_kv {
+            let max_output =
+                context_output_budget(args.tokens.len(), self.effective_window_tokens)?;
+            let mut clamped_params = args.params.clone();
+            clamped_params.max_new_tokens = clamped_params
+                .max_new_tokens
+                .min(i32::try_from(max_output).unwrap_or(i32::MAX));
+            let mut clamped_config = args.config.clone();
+            if clamped_config.max_new_tokens.is_none() {
+                clamped_config.max_new_tokens_is_default = Some(true);
+            }
+            clamped_config.max_new_tokens = Some(clamped_params.max_new_tokens);
+            let mut plan = args.plan;
+            if matches!(
+                plan.decoder,
+                DecoderPlan::Speculative(SpeculativeKind::NativeMtp)
+            ) {
+                plan.decoder = DecoderPlan::Autoregressive;
+            }
+            let mut ssd_args = WholeTurnArgs {
+                tokens: args.tokens,
+                tokenizer: args.tokenizer,
+                eos_id: args.eos_id,
+                config: &clamped_config,
+                params: &clamped_params,
+                thinking: args.thinking,
+                plan,
+                sink: args.sink,
+                cancelled: args.cancelled,
+                media: args.media,
+            };
+            crate::engine::paged_turn::run_paged_turn(self, &mut ssd_args)
+        } else if self.ssd_kv_plan.is_some() {
+            let max_output = context_output_budget(args.tokens.len(), self.physical_window_tokens)?;
+            let mut clamped_params = args.params.clone();
+            clamped_params.max_new_tokens = clamped_params
+                .max_new_tokens
+                .min(i32::try_from(max_output).unwrap_or(i32::MAX));
+            let mut clamped_config = args.config.clone();
+            if clamped_config.max_new_tokens.is_none() {
+                clamped_config.max_new_tokens_is_default = Some(true);
+            }
+            clamped_config.max_new_tokens = Some(clamped_params.max_new_tokens);
+            let mut ram_args = WholeTurnArgs {
+                tokens: args.tokens,
+                tokenizer: args.tokenizer,
+                eos_id: args.eos_id,
+                config: &clamped_config,
+                params: &clamped_params,
+                thinking: args.thinking,
+                plan: args.plan,
+                sink: args.sink,
+                cancelled: args.cancelled,
+                media: args.media,
+            };
+            crate::engine::paged_turn::run_paged_turn(self, &mut ram_args)
+        } else {
+            crate::engine::paged_turn::run_paged_turn(self, args)
+        };
+        self.turn_explicit_max_new_tokens = None;
+        res
     }
 
     fn run_speculative_turn(&mut self, args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
@@ -6176,12 +7611,35 @@ impl ChatBackend for NemoChonkInner {
             return Err(Error::from_reason(PREFILL_CANCELLED));
         }
 
-        // Enforce `effective_window_tokens` upfront before running ViT or touching caches.
-        let max_output = context_output_budget(args.tokens.len(), self.effective_window_tokens)?;
+        // Enforce `physical_window_tokens` upfront before running ViT or touching caches:
+        // flat multimodal prefill holds full KV in VRAM and cannot spill to SSD-KV.
+        let max_output = context_output_budget(args.tokens.len(), self.physical_window_tokens)?;
         let clamped_max_new_tokens = args
             .params
             .max_new_tokens
             .min(i32::try_from(max_output).unwrap_or(i32::MAX));
+
+        if self.weights.vision.is_none() {
+            return Err(Error::from_reason(
+                "NemoChonk: image inputs require a loaded vision encoder",
+            ));
+        }
+        if self.weights.config.vision_encoder.is_none() {
+            return Err(Error::from_reason(
+                "NemoChonk: vision_encoder config missing",
+            ));
+        }
+
+        let images = match image_order {
+            Some(order) => apply_image_order(images, &order)?,
+            None => images,
+        };
+
+        // Release any active SSD-KV pool upfront before ViT encoding and flat KV
+        // allocation so multimodal prefill never overlaps with SSD-KV VRAM planes.
+        if self.ssd_kv.is_some() || self.paged_restore_pending {
+            self.deactivate_ssd_kv_and_restore_paged()?;
+        }
 
         let vision_w = self.weights.vision.as_ref().ok_or_else(|| {
             Error::from_reason("NemoChonk: image inputs require a loaded vision encoder")
@@ -6192,11 +7650,6 @@ impl ChatBackend for NemoChonkInner {
             .vision_encoder
             .as_ref()
             .ok_or_else(|| Error::from_reason("NemoChonk: vision_encoder config missing"))?;
-
-        let images = match image_order {
-            Some(order) => apply_image_order(images, &order)?,
-            None => images,
-        };
 
         let generation_start = args.params.report_performance.then(Instant::now);
         let mut first_token_instant: Option<Instant> = None;
@@ -6236,7 +7689,7 @@ impl ChatBackend for NemoChonkInner {
         }
 
         // Reset transient flat cache for a clean multimodal prefill.
-        self.flat_cache.reset(&self.weights.config)?;
+        self.reset_flat_cache_for_turn()?;
 
         let tokenizer = Arc::clone(&self.tokenizer);
         let p = args.params;
@@ -6280,8 +7733,12 @@ impl ChatBackend for NemoChonkInner {
                 return Err(Error::from_reason(PREFILL_CANCELLED));
             }
             profiler.begin_prefill();
-            let (last_logits, _h) =
-                self.flat_prefill_internal(args.tokens, Some(&merged_embeds), generation_stream)?;
+            let (last_logits, _h) = self.flat_prefill_internal(
+                args.tokens,
+                Some(&merged_embeds),
+                generation_stream,
+                false,
+            )?;
             profiler.end_prefill();
 
             let y = {
@@ -6347,9 +7804,9 @@ impl ChatBackend for NemoChonkInner {
         })();
         // Release transient flat multimodal KV/GDP buffers immediately: subsequent
         // multimodal continuations replay the full transcript with image embeddings,
-        // and resetting `flat_cache` guarantees `verify_cache_prefix` never reuses
+        // and dropping/resetting `flat_cache` guarantees `verify_cache_prefix` never reuses
         // image-conditioned KV for a plain-text flat turn.
-        let flat_reset_ok = self.flat_cache.reset(&self.weights.config).is_ok();
+        let flat_reset_ok = self.reset_or_drop_flat_cache().is_ok();
         if !flat_reset_ok {
             self.flat_caches_desynced = true;
         }
@@ -6379,6 +7836,9 @@ impl ChatBackend for NemoChonkInner {
         // `reuse_cache` is enabled so both `has_live_session()` and
         // `execute_exclusive_owner_barrier` retain the owner session for follow-ups.
         let active_seq = self.active_paged_seq;
+        if self.ssd_kv.is_some() || self.paged_restore_pending {
+            let _ = self.deactivate_ssd_kv_and_restore_paged();
+        }
         if let Some(adapter) = self.paged_adapter.as_mut()
             && adapter.block_table_for(active_seq).is_some()
         {
@@ -6468,7 +7928,88 @@ impl PagedBackend for NemoChonkInner {
         cache_salt: u64,
     ) -> Result<Self::PrefixState> {
         let seq = self.active_paged_seq;
+        self.preserve_warm_paged_on_abort = false;
         let owner_history = self.cached_token_history.clone();
+        let explicit_max_new = self.turn_explicit_max_new_tokens;
+        if self.turn_needs_ssd_kv(plan.len(), explicit_max_new) {
+            if plan.is_empty() {
+                if self.ssd_kv.is_none() && self.paged_adapter.is_some() {
+                    self.preserve_warm_paged_on_abort = true;
+                }
+                return Err(Error::from_reason("nemochonk: empty prompt tokens"));
+            }
+            if plan.len() > self.effective_window_tokens as usize {
+                if self.ssd_kv.is_none() && self.paged_adapter.is_some() {
+                    self.preserve_warm_paged_on_abort = true;
+                }
+                return Err(Error::from_reason(format!(
+                    "context_length_exceeded: prompt ({}) exceeds effective context window ({})",
+                    plan.len(),
+                    self.effective_window_tokens
+                )));
+            }
+            let warm_candidate = reuse_cache
+                && !owner_history.is_empty()
+                && plan.len() > owner_history.len()
+                && plan.starts_with(&owner_history)
+                && if let Some(pool) = self.ssd_kv.as_ref() {
+                    self.ssd_kv_owner == Some((seq, cache_salt))
+                        && pool.check_health().is_ok()
+                        && pool.request_tokens() == owner_history.as_slice()
+                        && self
+                            .seq_recurrent
+                            .get(&seq)
+                            .is_some_and(|r| r.seq_len == owner_history.len())
+                } else {
+                    self.paged_adapter.as_ref().is_some_and(|a| {
+                        a.request_cache_salt_for(seq) == Some(cache_salt)
+                            && a.current_token_count_for(seq)
+                                .is_some_and(|n| n as usize == owner_history.len())
+                            && a.request_tokens_for(seq)
+                                .is_some_and(|toks| toks == owner_history.as_slice())
+                    }) && self
+                        .seq_recurrent
+                        .get(&seq)
+                        .is_some_and(|r| r.seq_len == owner_history.len())
+                };
+            let preserved = self.activate_ssd_kv(seq, cache_salt, warm_candidate)?;
+            if preserved {
+                let cached = self
+                    .ssd_kv
+                    .as_ref()
+                    .map_or(0, |pool| pool.request_tokens().len());
+                if cached > 0
+                    && cached < plan.len()
+                    && self
+                        .ssd_kv
+                        .as_ref()
+                        .is_some_and(|pool| plan.starts_with(pool.request_tokens()))
+                {
+                    return Ok(NemoChonkPrefixInfo {
+                        effective_cached_prefix_len: cached,
+                        suffix_len: plan.len() - cached,
+                        full_tokens: plan.to_vec(),
+                        cache_salt,
+                        state_aligned: true,
+                        match_source: "warm_live",
+                    });
+                }
+                // Guard fallback: if warm tokens somehow diverged, reset clean to 0.
+                let _ = self.activate_ssd_kv(seq, cache_salt, false)?;
+            }
+            self.reset_seq_recurrent(seq)?;
+            return Ok(NemoChonkPrefixInfo {
+                effective_cached_prefix_len: 0,
+                suffix_len: plan.len(),
+                full_tokens: plan.to_vec(),
+                cache_salt,
+                state_aligned: true,
+                match_source: "none",
+            });
+        }
+        if self.ssd_kv.is_some() || self.paged_restore_pending {
+            self.deactivate_ssd_kv_and_restore_paged()?;
+        }
         self.prime_prefix_state_for(seq, plan, &owner_history, reuse_cache, cache_salt, true)
     }
 
@@ -6486,6 +8027,9 @@ impl PagedBackend for NemoChonkInner {
         let seq = self.active_paged_seq;
         let start = prefix.effective_cached_prefix_len;
         let end = start + suffix_tokens.len();
+        if self.ssd_kv.is_some() {
+            return self.ssd_kv_prefill_range(seq, &prefix.full_tokens, start, end, stream);
+        }
         self.paged_prefill_range(
             seq,
             &prefix.full_tokens,
@@ -6508,7 +8052,7 @@ impl PagedBackend for NemoChonkInner {
     fn admit_paged_speculative_decode(&mut self, params: &ChatParams) -> Result<bool> {
         let seq = self.active_paged_seq;
         self.drain_pending_prefill_publishes(Some(seq));
-        if self.weights.mtp.is_none() || self.paged_adapter.is_none() {
+        if self.ssd_kv.is_some() || self.weights.mtp.is_none() || self.paged_adapter.is_none() {
             return Ok(false);
         }
         let lookahead = (params.mtp_depth.clamp(1, MAX_MTP_DEPTH) + 1) as u32;
@@ -6585,6 +8129,9 @@ impl PagedBackend for NemoChonkInner {
         let seq = self.active_paged_seq;
         // AlwaysDrop policy: final sampled token is never forwarded into cache.
         let target_len = prompt_len + generated.len().saturating_sub(1);
+        if let Some(pool) = self.ssd_kv.as_ref() {
+            return pool.check_health().is_ok() && pool.request_tokens().len() == target_len;
+        }
         let Some(adapter) = self.paged_adapter.as_mut() else {
             return true;
         };
@@ -6628,9 +8175,25 @@ impl PagedBackend for NemoChonkInner {
 
     fn abort_paged_turn(&mut self) {
         let seq = self.active_paged_seq;
+        let preserve_warm_paged = std::mem::take(&mut self.preserve_warm_paged_on_abort);
+        self.turn_explicit_max_new_tokens = None;
+        self.pending_ssd_wave_sel_next.clear();
+        self.pending_ssd_wave_pinned_block = None;
+        self.ssd_kv_decode_step = 0;
         self.open_turns.remove(&seq);
+        self.active_scheduled_seqs.remove(&seq);
         self.last_prefill_slice_synced = false;
         self.rollback_paused_prefill(seq);
+        if self.ssd_kv.is_some() || self.paged_restore_pending {
+            self.release_seq_state(seq);
+            self.cached_token_history.clear();
+            let _ = self.deactivate_ssd_kv_and_restore_paged();
+            return;
+        }
+        if preserve_warm_paged {
+            self.flush_deferred_disk_if_idle();
+            return;
+        }
         if let Some(adapter) = self.paged_adapter.as_mut() {
             let _ = adapter.release_request_for(seq);
         }
@@ -6767,7 +8330,31 @@ impl HybridSchedulerBackend for NemoChonkInner {
     }
 
     fn planned_turn_window(&self, _speculative: bool) -> Option<u32> {
-        Some(self.effective_window_tokens)
+        Some(self.physical_window_tokens)
+    }
+
+    fn supports_exclusive_ssd_kv(&self) -> bool {
+        self.ssd_kv_plan.is_some()
+    }
+
+    fn has_active_ssd_kv(&self) -> bool {
+        self.ssd_kv.is_some() || self.paged_restore_pending
+    }
+
+    fn turn_requires_exclusive_ssd_kv(
+        &self,
+        _seq: SeqId,
+        prompt_tokens: u32,
+        explicit_max_new: Option<i32>,
+    ) -> bool {
+        if self.ssd_kv_plan.is_none() && !self.paged_restore_pending {
+            return false;
+        }
+        if self.ssd_kv.is_some() || self.paged_restore_pending {
+            return true;
+        }
+        let max_new = explicit_max_new.filter(|&m| m > 0).map(|m| m as usize);
+        self.turn_needs_ssd_kv(prompt_tokens as usize, max_new)
     }
 
     /// Conservative admission estimate for a speculative lane's flat 1-layer
@@ -6780,13 +8367,8 @@ impl HybridSchedulerBackend for NemoChonkInner {
     /// `total_tokens` rows. Keeping `per_tok * total_tokens` avoids
     /// under-booking cold long-context prompts at admission.
     fn scheduled_draft_state_bytes(&self, total_tokens: u32) -> u64 {
-        if self.weights.mtp.is_none() {
-            return 0;
-        }
-        let head_dim = self.weights.config.head_dim as u64;
-        let index_dim = self.weights.config.dsa_index_dim() as u64;
-        let per_tok = (head_dim * 2 * 2).saturating_add(index_dim * 2);
-        per_tok.saturating_mul(u64::from(total_tokens))
+        self.mtp_bytes_per_token()
+            .saturating_mul(u64::from(total_tokens))
     }
 
     fn scheduled_prefix_probe(&self, tokens: &[u32], cache_salt: u64) -> u32 {
@@ -6866,6 +8448,13 @@ impl HybridSchedulerBackend for NemoChonkInner {
 
     fn release_scheduled_recurrent_for(&mut self, seq_id: SeqId) {
         self.release_seq_state(seq_id);
+        if self
+            .ssd_kv_owner
+            .is_some_and(|(owner_seq, _)| owner_seq == seq_id)
+        {
+            let _ = self.deactivate_ssd_kv_and_restore_paged();
+            return;
+        }
         self.flush_deferred_disk_if_idle();
     }
 
@@ -6875,6 +8464,7 @@ impl HybridSchedulerBackend for NemoChonkInner {
 
     fn scheduled_turn_closed(&mut self, seq_id: SeqId) {
         self.open_turns.remove(&seq_id);
+        self.active_scheduled_seqs.remove(&seq_id);
         self.last_prefill_slice_synced = false;
         // Roll back any in-flight paused layer-pass prefill run before
         // `finalize_paged_turn` / `abort_paged_turn` / `release_scheduled_cache`.
@@ -6885,6 +8475,7 @@ impl HybridSchedulerBackend for NemoChonkInner {
         // candidates from failed turns into the shared prefix cache before
         // `abort_paged_turn` discards them.
         self.rollback_paused_prefill(seq_id);
+        self.maybe_trim_cuda_on_idle();
     }
 
     fn tick_state_disk(&mut self, tick: Tick) -> bool {
@@ -6897,8 +8488,16 @@ impl HybridSchedulerBackend for NemoChonkInner {
 
     fn release_scheduled_cache(&mut self, seq_id: SeqId) -> Result<()> {
         self.open_turns.remove(&seq_id);
+        self.active_scheduled_seqs.remove(&seq_id);
         self.last_prefill_slice_synced = false;
         self.rollback_paused_prefill(seq_id);
+        if self
+            .ssd_kv_owner
+            .is_some_and(|(owner_seq, _)| owner_seq == seq_id)
+        {
+            self.release_seq_state(seq_id);
+            return self.deactivate_ssd_kv_and_restore_paged();
+        }
         let release_res = if let Some(adapter) = self.paged_adapter.as_mut()
             && adapter.block_table_for(seq_id).is_some()
         {
@@ -7459,12 +9058,16 @@ impl FlatMtpBackend for NemoChonkInner {
         _wired: &mut Option<WiredLimitContext>,
     ) -> Result<FlatMtpPrefill> {
         let tokens = args.tokens;
-        self.flat_cache.reset(&self.weights.config)?;
+        self.reset_flat_cache_for_turn()?;
         self.flat_caches_desynced = false;
 
         profiler.set_prompt_tokens(tokens.len() as u32);
         profiler.begin_prefill();
-        let (last_logits, prompt_hiddens) = self.flat_prefill_internal(tokens, None, stream)?;
+        let (last_logits, prompt_hiddens) =
+            self.flat_prefill_internal(tokens, None, stream, true)?;
+        let prompt_hiddens = prompt_hiddens.ok_or_else(|| {
+            Error::from_reason("nemochonk flat MTP prefill missing prompt hidden states")
+        })?;
         profiler.end_prefill();
 
         let close = self.think_end_for_turn(args.config, args.tokenizer);
@@ -7499,7 +9102,7 @@ impl FlatMtpBackend for NemoChonkInner {
 
     fn fail_closed_flat_mtp(&mut self, error: Error) -> Error {
         self.pending_mtp_seed = None;
-        let _ = self.flat_cache.reset(&self.weights.config);
+        let _ = self.reset_or_drop_flat_cache();
         self.cached_token_history.clear();
         error
     }

@@ -610,6 +610,13 @@ struct Mxfp8PrefillWorkspace {
     return ((need + step - 1) / step) * step;
   }
 
+  size_t allocated_bytes_locked() const noexcept {
+    size_t total = 0;
+    if (x_q) total += x_q->nbytes();
+    if (x_s_swizzled) total += x_s_swizzled->nbytes();
+    return total;
+  }
+
   void reset_locked() {
     x_q.reset();
     x_s_swizzled.reset();
@@ -1070,13 +1077,16 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
               static_cast<size_t>(pad_m) * static_cast<size_t>(pad_k32);
 
           auto& ws = get_mxfp8_prefill_workspace(dev_id, stream().index);
+          uint64_t my_gen = 0;
+          size_t total_bytes = 0;
           std::optional<array> xq_ref;
           std::optional<array> xs_ref;
           bool reserved = false;
           try {
             std::lock_guard<std::mutex> lk(ws.mu);
             ws.ensure_locked(need_xq, need_xs, encoder);
-            ++ws.use_gen;
+            my_gen = ++ws.use_gen;
+            total_bytes = ws.allocated_bytes_locked();
             xq_ref = ws.x_q;
             xs_ref = ws.x_s_swizzled;
             reserved = true;
@@ -1086,6 +1096,15 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
           }
 
           if (reserved) {
+            encoder.add_temporary(*xq_ref);
+            encoder.add_temporary(*xs_ref);
+            mlx_node_mxfp8_lt::schedule_idle_release(
+                ws,
+                my_gen,
+                total_bytes,
+                encoder,
+                mlx_node_mxfp8_lt::kMxfp8LtIdleResidentBytes);
+
             const void* xq_ptr_init = gpu_ptr<void>(*xq_ref);
             const uint8_t xq_align =
                 mlx_node_mxfp8_lt::mxfp8_ptr_align_bucket(xq_ptr_init);
@@ -1101,9 +1120,6 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
           }
 
           if (reserved && plan && plan->has_heuristic && !plan->unsupported) {
-            encoder.add_temporary(*xq_ref);
-            encoder.add_temporary(*xs_ref);
-
             const array& x_q = *xq_ref;
             const array& x_s_swizzled = *xs_ref;
 

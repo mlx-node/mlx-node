@@ -350,6 +350,17 @@ struct NemochonkMoePrefillWorkspace {
   std::optional<array> h_mid_sorted;
   std::optional<array> h2_sorted;
 
+  size_t allocated_bytes_locked() const noexcept {
+    size_t total = 0;
+    if (sorted_tok_slot) total += sorted_tok_slot->nbytes();
+    if (route_to_sorted) total += route_to_sorted->nbytes();
+    if (tiles) total += tiles->nbytes();
+    if (plan) total += plan->nbytes();
+    if (h_mid_sorted) total += h_mid_sorted->nbytes();
+    if (h2_sorted) total += h2_sorted->nbytes();
+    return total;
+  }
+
   void reset_locked() {
     sorted_tok_slot.reset();
     route_to_sorted.reset();
@@ -695,12 +706,15 @@ class NemochonkMxfp4MoeCuda final : public UnaryPrimitive {
       const int mma_threads = use_bm64 ? 256 : 128;
 
       auto& ws = get_prefill_workspace(cuda_dev, stream().index);
+      uint64_t my_gen = 0;
+      size_t total_bytes = 0;
       std::optional<array> sts_ref, r2s_ref, tiles_ref, plan_ref, mid_ref,
           h2_ref;
       {
         std::lock_guard<std::mutex> lk(ws.mu);
         ws.ensure_locked(total_routes, I_exp, D_lat, encoder);
-        ++ws.use_gen;
+        my_gen = ++ws.use_gen;
+        total_bytes = ws.allocated_bytes_locked();
         sts_ref = ws.sorted_tok_slot;
         r2s_ref = ws.route_to_sorted;
         tiles_ref = ws.tiles;
@@ -721,6 +735,7 @@ class NemochonkMxfp4MoeCuda final : public UnaryPrimitive {
       encoder.add_temporary(plan);
       encoder.add_temporary(h_mid_sorted);
       encoder.add_temporary(h2_sorted);
+      schedule_idle_release(ws, my_gen, total_bytes, encoder);
 
       const uint64_t max_tiles = std::min<uint64_t>(
           total_routes, static_cast<uint64_t>(E) + total_routes / tile_bm);

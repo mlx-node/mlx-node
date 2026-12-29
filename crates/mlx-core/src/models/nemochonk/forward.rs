@@ -23,6 +23,10 @@ use super::cache::{
     NemoChonkGdpDeferredTape, NemoChonkRecurrentState,
 };
 use super::config::{DsaConfig, DsaMode, MoeConfig, NemoChonkConfig};
+use super::ssd_kv::{
+    NEMOCHONK_SSD_KV_PAGE_TOKENS, NemoChonkIndexLayerHandles, NemoChonkKvLayerHandles,
+    NemoChonkSsdKvPool,
+};
 use super::weights::{
     NemoChonkBlockFfn, NemoChonkBlockMixer, NemoChonkBlockWeights, NemoChonkDsaWeights,
     NemoChonkGdpWeights, NemoChonkMoeWeights, NemoChonkWeights,
@@ -2613,4 +2617,1098 @@ pub fn forward_flat(
         hidden_h_final: h_final,
         last_logits_f32,
     })
+}
+
+// ============================================================================
+// SSD-Tiered KV Forward Pass (Prefill & Decode)
+// ============================================================================
+
+/// Safe RAII-adopted MLX arrays for one DSA layer's hot KV + metadata planes.
+struct AdoptedSsdKvLayer {
+    k: MxArray,
+    v: MxArray,
+    k_scales: Option<MxArray>,
+    v_scales: Option<MxArray>,
+    bt: MxArray,
+    res_bits: MxArray,
+}
+
+/// Safe RAII-adopted MLX arrays for one `DsaMode::Full` layer's linear indexer planes.
+struct AdoptedSsdIndexLayer {
+    index_k: MxArray,
+    index_scales: Option<MxArray>,
+}
+
+/// Adopt cloned raw [`NemoChonkKvLayerHandles`] into safe [`MxArray`]s, deleting
+/// any un-adopted handles on error so raw handles can never leak or double-free.
+fn adopt_ssd_kv_handles(raw: NemoChonkKvLayerHandles) -> Result<AdoptedSsdKvLayer> {
+    struct Guard(NemoChonkKvLayerHandles);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let rem = NemoChonkKvLayerHandles {
+                k: std::mem::replace(&mut self.0.k, std::ptr::null_mut()),
+                v: std::mem::replace(&mut self.0.v, std::ptr::null_mut()),
+                k_scales: self.0.k_scales.take(),
+                v_scales: self.0.v_scales.take(),
+                bt: std::mem::replace(&mut self.0.bt, std::ptr::null_mut()),
+                res_bits: std::mem::replace(&mut self.0.res_bits, std::ptr::null_mut()),
+            };
+            // SAFETY: Remaining non-null pointers are uniquely owned and un-adopted.
+            unsafe { rem.delete_all() };
+        }
+    }
+    let mut g = Guard(raw);
+    let k = MxArray::from_handle(
+        std::mem::replace(&mut g.0.k, std::ptr::null_mut()),
+        "nemochonk::ssd_kv:k",
+    )?;
+    let v = MxArray::from_handle(
+        std::mem::replace(&mut g.0.v, std::ptr::null_mut()),
+        "nemochonk::ssd_kv:v",
+    )?;
+    let k_scales = match g.0.k_scales.take() {
+        Some(ptr) => Some(MxArray::from_handle(ptr, "nemochonk::ssd_kv:k_scales")?),
+        None => None,
+    };
+    let v_scales = match g.0.v_scales.take() {
+        Some(ptr) => Some(MxArray::from_handle(ptr, "nemochonk::ssd_kv:v_scales")?),
+        None => None,
+    };
+    let bt = MxArray::from_handle(
+        std::mem::replace(&mut g.0.bt, std::ptr::null_mut()),
+        "nemochonk::ssd_kv:bt",
+    )?;
+    let res_bits = MxArray::from_handle(
+        std::mem::replace(&mut g.0.res_bits, std::ptr::null_mut()),
+        "nemochonk::ssd_kv:res_bits",
+    )?;
+    Ok(AdoptedSsdKvLayer {
+        k,
+        v,
+        k_scales,
+        v_scales,
+        bt,
+        res_bits,
+    })
+}
+
+/// Adopt cloned raw [`NemoChonkIndexLayerHandles`] into safe [`MxArray`]s with
+/// zero-leak cleanup on error.
+fn adopt_ssd_index_handles(raw: NemoChonkIndexLayerHandles) -> Result<AdoptedSsdIndexLayer> {
+    struct Guard(NemoChonkIndexLayerHandles);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let rem = NemoChonkIndexLayerHandles {
+                index_k: std::mem::replace(&mut self.0.index_k, std::ptr::null_mut()),
+                index_scales: self.0.index_scales.take(),
+            };
+            // SAFETY: Remaining non-null pointers are uniquely owned and un-adopted.
+            unsafe { rem.delete_all() };
+        }
+    }
+    let mut g = Guard(raw);
+    let index_k = MxArray::from_handle(
+        std::mem::replace(&mut g.0.index_k, std::ptr::null_mut()),
+        "nemochonk::ssd_kv:index_k",
+    )?;
+    let index_scales = match g.0.index_scales.take() {
+        Some(ptr) => Some(MxArray::from_handle(ptr, "nemochonk::ssd_kv:index_scales")?),
+        None => None,
+    };
+    Ok(AdoptedSsdIndexLayer {
+        index_k,
+        index_scales,
+    })
+}
+
+/// Outputs of [`forward_ssd_kv_prefill_chunk`].
+pub struct NemoChonkSsdPrefillChunkOutputs {
+    /// Final readout hidden states for all chunk tokens: `[T, D]` BFloat16.
+    pub hidden_h_final: MxArray,
+    /// Optional last-token vocabulary logits `[1, vocab_size]` Float32.
+    pub last_logits_f32: Option<MxArray>,
+}
+
+/// Outputs of [`forward_ssd_kv_decode_step`].
+pub struct NemoChonkSsdDecodeOutputs {
+    /// Vocabulary logits `[1, 1, vocab_size]` Float32.
+    pub logits_f32: MxArray,
+    /// Per-Full-anchor `(dsa_layer_idx, sel_next)` outputs for 1-step-ahead
+    /// async `ReadWave` prefetching (empty when `ReadWave` was not active).
+    pub wave_sel_next: Vec<(usize, MxArray)>,
+}
+
+/// Partition `[0..total_blocks)` into disjoint contiguous ranges `[p_start..p_end)`
+/// of length `<= hot_slots`, ordered so the **LAST** partition covers the most recent
+/// tail `[total_blocks - min(total_blocks, hot_slots) .. total_blocks)`.
+///
+/// Leaving the tail partition last ensures the most recent `hot_slots` blocks stay
+/// hot in VRAM immediately after prefill finishes, ready for the next chunk or decode.
+fn build_tail_aligned_kv_partitions(total_blocks: u32, hot_slots: u32) -> Vec<(u32, u32)> {
+    if total_blocks == 0 || hot_slots == 0 {
+        return Vec::new();
+    }
+    let mut parts = Vec::with_capacity(total_blocks.div_ceil(hot_slots) as usize);
+    let mut end = total_blocks;
+    while end > 0 {
+        let start = end.saturating_sub(hot_slots);
+        parts.push((start, end));
+        end = start;
+    }
+    parts.reverse();
+    parts
+}
+
+/// Shared SSD-KV DSA mixer step for [`forward_ssd_kv_prefill_chunk`]:
+/// - Case A (Dense hot): `end_pos <= topk && !has_cold_layer` -> zero-sync dense MQA (`block_size = 8`).
+/// - Case B (Sparse hot): `end_pos > topk && !has_cold_layer` -> zero-sync linear top-K + sparse MQA.
+/// - Case C (Cold blocks on SSD): KV-Partitioned Online-Softmax Flash-SSD Prefill —
+///   computes `sel_all [Q, topk]` ONCE on GPU (zero host readback!), flushes dirty
+///   hot slots once, then iterates tail-aligned contiguous KV partitions `[p_start..p_end)`
+///   of length `<= hot_slots`, running full-chunk sparse MQA with exact `(o_p, m_p, l_p)`
+///   LSE statistics and merging online on GPU.
+#[allow(clippy::too_many_arguments)]
+fn forward_dsa_ssd_kv_prefill_layer(
+    x_attn: &MxArray,
+    dsa: &NemoChonkDsaWeights,
+    dsa_layer_idx: usize,
+    dsa_mode: DsaMode,
+    config: &NemoChonkConfig,
+    ssd_kv: &mut NemoChonkSsdKvPool,
+    kv_slot_mapping: &[i32],
+    idx_slot_arr: &MxArray,
+    q_seq_ids: &MxArray,
+    q_positions: &MxArray,
+    end_pos: usize,
+    shared_topk_cache: &mut [Option<MxArray>],
+    cache_shared_topk: bool,
+) -> Result<MxArray> {
+    let q_count = x_attn.shape_at(0)?;
+    let n_heads = config.n_heads as i64;
+    let hd = config.head_dim as i64;
+    let q_dim = n_heads * hd;
+
+    let qkv = dsa.wqkv.forward(x_attn)?;
+    let q = qkv
+        .slice(&[0, 0], &[q_count, q_dim])?
+        .reshape(&[q_count, n_heads, hd])?;
+    let k = qkv.slice(&[0, q_dim], &[q_count, q_dim + hd])?;
+    let v = qkv.slice(&[0, q_dim + hd], &[q_count, q_dim + 2 * hd])?;
+
+    let dsa_cfg = config.dsa.as_ref();
+    let idx_dim = dsa_cfg.map_or(128, |d| d.head_dim) as i64;
+    let idx_heads = dsa_cfg.map_or(4, |d| d.n_heads) as i64;
+    let idx_eps = dsa_cfg.map_or(1e-6_f32, |d| d.norm_eps);
+    let fp8_indexer = dsa_cfg.is_some_and(|d| d.fp8_indexer);
+    let topk = config.dsa_topk();
+
+    let layer_has_cold = ssd_kv.has_cold_layer(dsa_layer_idx);
+    let need_sparse = (end_pos > topk || layer_has_cold) && !matches!(dsa_mode, DsaMode::Off);
+    let kv_layer = adopt_ssd_kv_handles(ssd_kv.kv_handles(dsa_layer_idx)?)?;
+    let max_blocks_i64 = ssd_kv.plan().max_logical_blocks() as i64;
+    let bt_2d = kv_layer.bt.reshape(&[1, max_blocks_i64])?;
+    let kv_slot_arr = from_i32_cuda_pooled_guard(
+        kv_slot_mapping,
+        &[q_count],
+        "nemochonk::ssd_kv_prefill_kv_slots",
+    )?;
+
+    let (stored, idx_weights_opt) = if matches!(dsa_mode, DsaMode::Full) {
+        let idx_w = dsa.indexer.as_ref().ok_or_else(|| {
+            Error::from_reason(format!(
+                "SSD-KV DSA layer {dsa_layer_idx} has DsaMode::Full but no indexer weights"
+            ))
+        })?;
+        let (k_idx, w_proj_opt) = if q_count >= 25 && !need_sparse {
+            let wk = idx_w.wk_wproj.slice_axis(0, 0, idx_dim)?;
+            let k_raw = nc_kernels::bf16_linear(x_attn, &wk, 0.0)?;
+            let k_normed = fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
+            (k_normed, None)
+        } else {
+            let (k_raw, w_proj) =
+                nc_kernels::bf16_linear_split2(x_attn, &idx_w.wk_wproj, idx_dim as usize)?;
+            let k_normed = fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
+            (k_normed, Some(w_proj))
+        };
+        let raw_idx = ssd_kv.index_handles(dsa_layer_idx)?.ok_or_else(|| {
+            Error::from_reason(format!(
+                "SSD-KV DSA Full layer {dsa_layer_idx} missing linear indexer planes"
+            ))
+        })?;
+        let idx_layer = adopt_ssd_index_handles(raw_idx)?;
+        let stored = nc_kernels::dsa_kv_index_store_decoupled_cuda(
+            &k,
+            &v,
+            Some(&k_idx),
+            &kv_slot_arr,
+            Some(idx_slot_arr),
+            &kv_layer.k,
+            &kv_layer.v,
+            kv_layer.k_scales.as_ref(),
+            kv_layer.v_scales.as_ref(),
+            Some(&idx_layer.index_k),
+            idx_layer.index_scales.as_ref(),
+            fp8_indexer,
+        )?;
+        (stored, w_proj_opt)
+    } else {
+        let stored = nc_kernels::dsa_kv_index_store_decoupled_cuda(
+            &k,
+            &v,
+            None,
+            &kv_slot_arr,
+            None,
+            &kv_layer.k,
+            &kv_layer.v,
+            kv_layer.k_scales.as_ref(),
+            kv_layer.v_scales.as_ref(),
+            None,
+            None,
+            fp8_indexer,
+        )?;
+        (stored, None)
+    };
+
+    let sm_scale = config.attention_scale();
+    let max_seq_hint = Some(end_pos as u32);
+
+    // Case A (Dense hot): zero syncs!
+    if !need_sparse {
+        let attn = nc_kernels::dsa_paged_mqa(
+            &q,
+            &stored.key_cache,
+            &stored.value_cache,
+            stored.k_scales.as_ref(),
+            stored.v_scales.as_ref(),
+            &bt_2d,
+            q_seq_ids,
+            q_positions,
+            None,
+            sm_scale,
+            max_seq_hint,
+        )?;
+        let attn_flat = attn.reshape(&[q_count, q_dim])?;
+        return dsa.wo.forward(&attn_flat);
+    }
+
+    let compute_full_sel = || -> Result<MxArray> {
+        let idx_w = dsa.indexer.as_ref().ok_or_else(|| {
+            Error::from_reason(format!(
+                "SSD-KV DSA Full layer {dsa_layer_idx} missing indexer weights"
+            ))
+        })?;
+        let idx_weights = idx_weights_opt.as_ref().ok_or_else(|| {
+            Error::from_reason("SSD-KV DSA Full layer missing indexer weights projection")
+        })?;
+        let stored_ic = stored.index_cache.as_ref().ok_or_else(|| {
+            Error::from_reason("SSD-KV DSA Full layer missing stored index_cache")
+        })?;
+        let q_in = fast_layer_norm(
+            x_attn,
+            &idx_w.q_input_norm_w,
+            &idx_w.q_input_norm_b,
+            idx_eps,
+        )?;
+        let q_idx = idx_w
+            .wq_b
+            .forward(&q_in)?
+            .reshape(&[q_count, idx_heads, idx_dim])?;
+        let idx_scale = dsa_cfg.map_or_else(
+            || ((idx_dim * idx_heads) as f32).sqrt().recip(),
+            DsaConfig::indexer_weight_scale,
+        );
+        nc_kernels::dsa_indexer_topk_linear_cuda(
+            &q_idx,
+            idx_weights,
+            stored_ic,
+            stored.index_scales.as_ref(),
+            q_positions,
+            topk as u32,
+            idx_scale,
+            fp8_indexer,
+            max_seq_hint,
+        )
+    };
+
+    // Case B (Sparse hot): zero syncs!
+    if !layer_has_cold {
+        let sel_all = match dsa_mode {
+            DsaMode::Full => {
+                let tk = compute_full_sel()?;
+                if cache_shared_topk {
+                    shared_topk_cache[dsa_layer_idx] = Some(tk.clone());
+                }
+                tk
+            }
+            DsaMode::Shared { anchor_dsa_idx } => shared_topk_cache
+                .get(anchor_dsa_idx)
+                .and_then(|opt| opt.as_ref())
+                .cloned()
+                .ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "SSD-KV DSA layer {dsa_layer_idx} missing anchor {anchor_dsa_idx} topk"
+                    ))
+                })?,
+            DsaMode::Off => unreachable!("DsaMode::Off handled in dense branch"),
+        };
+        let attn = nc_kernels::dsa_paged_mqa(
+            &q,
+            &stored.key_cache,
+            &stored.value_cache,
+            stored.k_scales.as_ref(),
+            stored.v_scales.as_ref(),
+            &bt_2d,
+            q_seq_ids,
+            q_positions,
+            Some(&sel_all),
+            sm_scale,
+            max_seq_hint,
+        )?;
+        let attn_flat = attn.reshape(&[q_count, q_dim])?;
+        return dsa.wo.forward(&attn_flat);
+    }
+
+    // Case C (Cold blocks on SSD — KV-Partitioned Online-Softmax Flash-SSD Prefill!):
+    // Compute `sel_all [Q, topk]` ONCE on GPU (zero host readback!), materialize
+    // `stored.key_cache` (and `sel_all`) so the chunk's KV writes are committed
+    // before flushing dirty slots and streaming contiguous KV partitions.
+    let sel_all = match dsa_mode {
+        DsaMode::Full => {
+            let tk = compute_full_sel()?;
+            if cache_shared_topk {
+                shared_topk_cache[dsa_layer_idx] = Some(tk.clone());
+            }
+            MxArray::eval_arrays_with_context(
+                &[&tk, &stored.key_cache],
+                "nemochonk::ssd_kv_prefill_cold_topk",
+            )?;
+            tk
+        }
+        DsaMode::Shared { anchor_dsa_idx } => {
+            let tk = shared_topk_cache
+                .get(anchor_dsa_idx)
+                .and_then(|opt| opt.as_ref())
+                .cloned()
+                .ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "SSD-KV DSA cold layer {dsa_layer_idx} missing anchor {anchor_dsa_idx} topk"
+                    ))
+                })?;
+            if tk.is_available() {
+                MxArray::eval_arrays_with_context(
+                    &[&stored.key_cache],
+                    "nemochonk::ssd_kv_prefill_cold_shared_store",
+                )?;
+            } else {
+                MxArray::eval_arrays_with_context(
+                    &[&tk, &stored.key_cache],
+                    "nemochonk::ssd_kv_prefill_cold_shared_topk",
+                )?;
+            }
+            tk
+        }
+        DsaMode::Off => unreachable!("DsaMode::Off handled in dense branch"),
+    };
+
+    // Step 0: Flush all dirty hot slots of this layer ONCE to WriteBehind (in-flight RAM
+    // buffer guarantees 100% RAW consistency for ReadPool), so every partition load below
+    // performs clean overwrites with zero dirty evictions.
+    ssd_kv.flush_dirty_layer_to_swap(dsa_layer_idx)?;
+
+    let total_blocks = end_pos.div_ceil(NEMOCHONK_SSD_KV_PAGE_TOKENS) as u32;
+    let hot_slots = ssd_kv.plan().hot_slots_per_layer;
+    let partitions = build_tail_aligned_kv_partitions(total_blocks, hot_slots);
+
+    let mut acc: Option<(MxArray, MxArray, MxArray)> = None;
+    let mut merge_consts: Option<(MxArray, MxArray, MxArray)> = None;
+
+    for (p_start, p_end) in partitions {
+        ssd_kv.load_contiguous_partition_for_layer(dsa_layer_idx, p_start, p_end)?;
+
+        let (o_p, m_p, l_p) = nc_kernels::dsa_paged_mqa_prefill_sparse_lse_cuda(
+            &q,
+            &kv_layer.k,
+            &kv_layer.v,
+            kv_layer.k_scales.as_ref(),
+            kv_layer.v_scales.as_ref(),
+            &bt_2d,
+            q_seq_ids,
+            q_positions,
+            &sel_all,
+            sm_scale,
+            max_seq_hint,
+        )?;
+
+        let (o_acc, m_acc, l_acc) = match acc.take() {
+            None => (o_p, m_p, l_p),
+            Some((prev_o, prev_m, prev_l)) => {
+                let (zero_f32, one_f32, neg_inf_f32) = match merge_consts.as_ref() {
+                    Some(c) => c,
+                    None => {
+                        let z = MxArray::scalar_float_like(0.0, &l_p)?;
+                        let o = MxArray::scalar_float_like(1.0, &l_p)?;
+                        let n = MxArray::scalar_float_like(f64::NEG_INFINITY, &l_p)?;
+                        merge_consts.insert((z, o, n))
+                    }
+                };
+                let valid_acc = prev_l.greater(zero_f32)?;
+                let valid_p = l_p.greater(zero_f32)?;
+                let any_valid = valid_acc.logical_or(&valid_p)?;
+
+                let m_acc_eff = valid_acc.where_(&prev_m, neg_inf_f32)?;
+                let m_p_eff = valid_p.where_(&m_p, neg_inf_f32)?;
+                let m_new = m_acc_eff.maximum(&m_p_eff)?;
+                // Substitute 0.0 when both partitions had 0 valid keys so (-inf) - (-inf) never yields NaN.
+                let m_ref = any_valid.where_(&m_new, zero_f32)?;
+
+                let w_acc =
+                    valid_acc.where_(&prev_l.mul(&m_acc_eff.sub(&m_ref)?.exp()?)?, zero_f32)?;
+                let w_p = valid_p.where_(&l_p.mul(&m_p_eff.sub(&m_ref)?.exp()?)?, zero_f32)?;
+
+                let l_new = w_acc.add(&w_p)?;
+                let valid_new = l_new.greater(zero_f32)?;
+                let l_safe = valid_new.where_(&l_new, one_f32)?;
+                let inv_l = valid_new.where_(&l_safe.reciprocal()?, zero_f32)?;
+
+                let alpha_acc = w_acc.mul(&inv_l)?.expand_dims(-1)?;
+                let alpha_p = w_p.mul(&inv_l)?.expand_dims(-1)?;
+                let o_new = prev_o.mul(&alpha_acc)?.add(&o_p.mul(&alpha_p)?)?;
+                (o_new, m_new, l_new)
+            }
+        };
+
+        // CRITICAL WAR SAFETY: materialize this partition's GPU reads and merge
+        // BEFORE the next partition overwrites hot KV slots in `planes`.
+        MxArray::eval_arrays_with_context(
+            &[&o_acc, &m_acc, &l_acc],
+            "nemochonk::ssd_kv_prefill_kv_part",
+        )?;
+        ssd_kv.add_prefill_sub_tiles(1);
+        acc = Some((o_acc, m_acc, l_acc));
+    }
+
+    let (o_final, _, _) =
+        acc.ok_or_else(|| Error::from_reason("SSD-KV prefill: empty KV partition schedule"))?;
+    let attn = o_final.astype(DType::BFloat16)?;
+    let attn_flat = attn.reshape(&[q_count, q_dim])?;
+    dsa.wo.forward(&attn_flat)
+}
+
+/// SSD-KV prefill forward pass for one chunk `tokens` at logical `[start_pos..start_pos + T)`.
+///
+/// - Calls `ssd_kv.prepare_write_tokens(start_pos, tokens.len(), None)` once upfront.
+/// - Uses the exact same Wide Residual + GDP + MoE/Dense FFN math as paged prefill.
+/// - Records `tokens` onto `ssd_kv` on completion.
+pub(crate) fn forward_ssd_kv_prefill_chunk(
+    weights: &NemoChonkWeights,
+    ssd_kv: &mut NemoChonkSsdKvPool,
+    gdp_state: &mut NemoChonkRecurrentState,
+    tokens: &[u32],
+    start_pos: usize,
+    return_last_logits: bool,
+) -> Result<NemoChonkSsdPrefillChunkOutputs> {
+    let config = &weights.config;
+    let t_len = tokens.len();
+    if t_len == 0 {
+        return Err(Error::from_reason(
+            "forward_ssd_kv_prefill_chunk: empty token chunk",
+        ));
+    }
+    let t_i64 = t_len as i64;
+    let end_pos = start_pos + t_len;
+
+    let (kv_slot_maps, idx_slots) = ssd_kv.prepare_write_tokens(start_pos, t_len, None)?;
+    let idx_slot_arr =
+        from_i32_cuda_pooled_guard(&idx_slots, &[t_i64], "nemochonk::ssd_kv_prefill_idx_slots")?;
+    let q_seq_ids = MxArray::zeros(&[t_i64], Some(DType::Int32))?;
+    let q_pos_vec: Vec<i32> = (start_pos..end_pos).map(|p| p as i32).collect();
+    let q_positions =
+        from_i32_cuda_pooled_guard(&q_pos_vec, &[t_i64], "nemochonk::ssd_kv_prefill_qpos")?;
+
+    let mut r = init_wide_residual_streams(weights, tokens, None)?;
+    let n_h = config.gdp.num_householder as u32;
+    let decay_lb = config.gdp.kernel_decay_lower_bound();
+    let eps = config.norm_eps;
+    let mut shared_topk: Vec<Option<MxArray>> = vec![None; config.num_dsa_layers()];
+
+    let h_final = if weights.blocks.is_empty() {
+        nc_kernels::wide_read_norm(&r, &weights.wide_readout_logit, &weights.norm_w, eps)?
+    } else {
+        let shared_anchor_mask = dsa_shared_anchor_mask(weights);
+        let (mut x_attn, mut x_sc) = block_prologue_read(&r, &weights.blocks[0], eps)?;
+        for (bi, block) in weights.blocks.iter().enumerate() {
+            let u_attn = match &block.mixer {
+                NemoChonkBlockMixer::Gdp(gdp) => {
+                    let g_idx = block
+                        .spec
+                        .gdp_layer_idx
+                        .ok_or_else(|| Error::from_reason("GDP block missing gdp_layer_idx"))?;
+                    let (qkv_gate, decay_beta) =
+                        project_gdp_prefill_qkv_gate_and_decay_beta(gdp, &x_attn)?;
+                    let (conv_in, rec_in) = if start_pos == 0 {
+                        (None, None)
+                    } else {
+                        (
+                            Some(&gdp_state.layers[g_idx].conv_state),
+                            Some(&gdp_state.layers[g_idx].rec_state),
+                        )
+                    };
+                    let res = nc_kernels::gdp_prefill(
+                        &qkv_gate,
+                        &decay_beta,
+                        &gdp.conv_w,
+                        &gdp.a_log,
+                        &gdp.dt_bias,
+                        &gdp.o_norm_w,
+                        conv_in,
+                        rec_in,
+                        n_h,
+                        decay_lb,
+                        eps,
+                    )?;
+                    gdp_state.layers[g_idx].conv_state = res.conv_state_out;
+                    gdp_state.layers[g_idx].rec_state = res.rec_state_out;
+                    nc_kernels::bf16_linear(&res.out, &gdp.wo, 0.0)?
+                }
+                NemoChonkBlockMixer::Dsa(dsa) => {
+                    let d_idx = block
+                        .spec
+                        .dsa_layer_idx
+                        .ok_or_else(|| Error::from_reason("DSA block missing dsa_layer_idx"))?;
+                    let cache_shared_topk =
+                        dsa_layer_has_shared_consumers_cached(weights, shared_anchor_mask, d_idx);
+                    forward_dsa_ssd_kv_prefill_layer(
+                        &x_attn,
+                        dsa,
+                        d_idx,
+                        block.spec.dsa_mode,
+                        config,
+                        ssd_kv,
+                        &kv_slot_maps[d_idx],
+                        &idx_slot_arr,
+                        &q_seq_ids,
+                        &q_positions,
+                        end_pos,
+                        &mut shared_topk,
+                        cache_shared_topk,
+                    )?
+                }
+            };
+            let next_block = weights.blocks.get(bi + 1);
+            let (r_next, x_next, sc_next) = block_epilogue_ffn_and_read_next(
+                &r,
+                &u_attn,
+                x_sc.as_ref(),
+                block,
+                next_block,
+                weights,
+            )?;
+            r = r_next;
+            x_attn = x_next;
+            x_sc = sc_next;
+        }
+        x_attn
+    };
+
+    gdp_state.seq_len = end_pos;
+    let last_logits_f32 = if return_last_logits {
+        let d_i64 = config.dim as i64;
+        let h_last = h_final.slice(&[t_i64 - 1, 0], &[t_i64, d_i64])?;
+        Some(compute_lm_logits(weights, &h_last)?)
+    } else {
+        None
+    };
+    ssd_kv.record_tokens(tokens)?;
+
+    Ok(NemoChonkSsdPrefillChunkOutputs {
+        hidden_h_final: h_final,
+        last_logits_f32,
+    })
+}
+
+/// SSD-KV single-token autoregressive decode step (`Q = 1`) at logical position `pos`:
+/// - Completes any background `ReadWave` from step `t - 1` and patches hot KV + metadata.
+/// - Prepares the write slot for `pos` across all DSA layers in one batched op.
+/// - Uses 1-step-ahead dual top-K (`dsa_indexer_dual_topk_linear_cuda`) with ZERO mid-pass
+///   GPU syncs when `use_read_wave`, exact anchor-group fault-in on step 0 (or when prefetch
+///   is disabled), or zero-sync hot dense/sparse MQA when no blocks are cold.
+/// - Leaves CUDA Graphs active (no `CudaGraphsGuard::disable_for_prefill`).
+pub(crate) fn forward_ssd_kv_decode_step(
+    weights: &NemoChonkWeights,
+    ssd_kv: &mut NemoChonkSsdKvPool,
+    gdp_state: &mut NemoChonkRecurrentState,
+    token: u32,
+    pos: usize,
+    decode_step: u64,
+) -> Result<NemoChonkSsdDecodeOutputs> {
+    let config = &weights.config;
+    let end_pos = pos + 1;
+    let topk = config.dsa_topk();
+
+    ssd_kv.complete_pending_wave_and_patch(false)?;
+    let (kv_slot_maps, idx_slots) = ssd_kv.prepare_write_tokens(pos, 1, None)?;
+
+    let idx_slot_arr = MxArray::from_int32(&idx_slots, &[1])?;
+    let q_seq_ids = MxArray::zeros(&[1], Some(DType::Int32))?;
+    let q_positions = MxArray::from_int32(&[pos as i32], &[1])?;
+
+    let has_cold_any = ssd_kv.has_cold_any();
+    let use_read_wave =
+        has_cold_any && ssd_kv.prefetch_enabled() && decode_step > 0 && end_pos > topk;
+    let use_exact_cold = has_cold_any && !use_read_wave && end_pos > topk;
+
+    let mut r = init_wide_residual_streams(weights, &[token], None)?;
+    let n_h = config.gdp.num_householder as u32;
+    let decay_lb = config.gdp.kernel_decay_lower_bound();
+    let eps = config.norm_eps;
+    let n_heads = config.n_heads as i64;
+    let hd = config.head_dim as i64;
+    let q_dim = n_heads * hd;
+    let sm_scale = config.attention_scale();
+    let dsa_cfg = config.dsa.as_ref();
+    let idx_dim = dsa_cfg.map_or(128, |d| d.head_dim) as i64;
+    let idx_heads = dsa_cfg.map_or(4, |d| d.n_heads) as i64;
+    let idx_eps = dsa_cfg.map_or(1e-6_f32, |d| d.norm_eps);
+    let fp8_indexer = dsa_cfg.is_some_and(|d| d.fp8_indexer);
+    let idx_scale = dsa_cfg.map_or_else(
+        || ((idx_dim * idx_heads) as f32).sqrt().recip(),
+        DsaConfig::indexer_weight_scale,
+    );
+    let max_blocks_i64 = ssd_kv.plan().max_logical_blocks() as i64;
+    let cur_write_block = (pos / NEMOCHONK_SSD_KV_PAGE_TOKENS) as u32;
+
+    let mut shared_topk: Vec<Option<MxArray>> = vec![None; config.num_dsa_layers()];
+    let mut wave_sel_next: Vec<(usize, MxArray)> = Vec::new();
+
+    let h_final = if weights.blocks.is_empty() {
+        nc_kernels::wide_read_norm(&r, &weights.wide_readout_logit, &weights.norm_w, eps)?
+    } else {
+        let shared_anchor_mask = dsa_shared_anchor_mask(weights);
+        let (mut x_attn, mut x_sc) = block_prologue_read(&r, &weights.blocks[0], eps)?;
+        for (bi, block) in weights.blocks.iter().enumerate() {
+            let u_attn = match &block.mixer {
+                NemoChonkBlockMixer::Gdp(gdp) => {
+                    let g_idx = block
+                        .spec
+                        .gdp_layer_idx
+                        .ok_or_else(|| Error::from_reason("GDP block missing gdp_layer_idx"))?;
+                    let (qkv_gate_2d, decay_beta_2d) =
+                        gdp.project_qkv_gate_and_decay_beta(&x_attn)?;
+                    let (conv_in, rec_in) = if pos == 0 {
+                        (None, None)
+                    } else {
+                        (
+                            Some(&gdp_state.layers[g_idx].conv_state),
+                            Some(&gdp_state.layers[g_idx].rec_state),
+                        )
+                    };
+                    let res = nc_kernels::gdp_prefill(
+                        &qkv_gate_2d,
+                        &decay_beta_2d,
+                        &gdp.conv_w,
+                        &gdp.a_log,
+                        &gdp.dt_bias,
+                        &gdp.o_norm_w,
+                        conv_in,
+                        rec_in,
+                        n_h,
+                        decay_lb,
+                        eps,
+                    )?;
+                    gdp_state.layers[g_idx].conv_state = res.conv_state_out;
+                    gdp_state.layers[g_idx].rec_state = res.rec_state_out;
+                    nc_kernels::bf16_linear(&res.out, &gdp.wo, 0.0)?
+                }
+                NemoChonkBlockMixer::Dsa(dsa) => {
+                    let d_idx = block
+                        .spec
+                        .dsa_layer_idx
+                        .ok_or_else(|| Error::from_reason("DSA block missing dsa_layer_idx"))?;
+                    let dsa_mode = block.spec.dsa_mode;
+                    let cache_shared_topk =
+                        dsa_layer_has_shared_consumers_cached(weights, shared_anchor_mask, d_idx);
+
+                    let qkv = dsa.wqkv.forward(&x_attn)?;
+                    let q = qkv
+                        .slice(&[0, 0], &[1, q_dim])?
+                        .reshape(&[1, n_heads, hd])?;
+                    let k = qkv.slice(&[0, q_dim], &[1, q_dim + hd])?;
+                    let v = qkv.slice(&[0, q_dim + hd], &[1, q_dim + 2 * hd])?;
+
+                    let kv_layer = adopt_ssd_kv_handles(ssd_kv.kv_handles(d_idx)?)?;
+                    let bt_2d = kv_layer.bt.reshape(&[1, max_blocks_i64])?;
+                    let kv_slot_arr = MxArray::from_int32(&kv_slot_maps[d_idx], &[1])?;
+
+                    let (stored, idx_weights_opt) = if matches!(dsa_mode, DsaMode::Full) {
+                        let idx_w = dsa.indexer.as_ref().ok_or_else(|| {
+                            Error::from_reason(format!(
+                                "SSD-KV decode DSA Full layer {d_idx} missing indexer weights"
+                            ))
+                        })?;
+                        let (k_raw, w_proj) = nc_kernels::bf16_linear_split2(
+                            &x_attn,
+                            &idx_w.wk_wproj,
+                            idx_dim as usize,
+                        )?;
+                        let k_idx =
+                            fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
+                        let raw_idx = ssd_kv.index_handles(d_idx)?.ok_or_else(|| {
+                            Error::from_reason(format!(
+                                "SSD-KV decode DSA Full layer {d_idx} missing linear indexer planes"
+                            ))
+                        })?;
+                        let idx_layer = adopt_ssd_index_handles(raw_idx)?;
+                        let stored = nc_kernels::dsa_kv_index_store_decoupled_cuda(
+                            &k,
+                            &v,
+                            Some(&k_idx),
+                            &kv_slot_arr,
+                            Some(&idx_slot_arr),
+                            &kv_layer.k,
+                            &kv_layer.v,
+                            kv_layer.k_scales.as_ref(),
+                            kv_layer.v_scales.as_ref(),
+                            Some(&idx_layer.index_k),
+                            idx_layer.index_scales.as_ref(),
+                            fp8_indexer,
+                        )?;
+                        (stored, Some(w_proj))
+                    } else {
+                        let stored = nc_kernels::dsa_kv_index_store_decoupled_cuda(
+                            &k,
+                            &v,
+                            None,
+                            &kv_slot_arr,
+                            None,
+                            &kv_layer.k,
+                            &kv_layer.v,
+                            kv_layer.k_scales.as_ref(),
+                            kv_layer.v_scales.as_ref(),
+                            None,
+                            None,
+                            fp8_indexer,
+                        )?;
+                        (stored, None)
+                    };
+
+                    let layer_has_cold = ssd_kv.has_cold_layer(d_idx);
+                    let dense_hot =
+                        (end_pos <= topk && !layer_has_cold) || matches!(dsa_mode, DsaMode::Off);
+                    let attn = if dense_hot {
+                        nc_kernels::dsa_paged_mqa(
+                            &q,
+                            &stored.key_cache,
+                            &stored.value_cache,
+                            stored.k_scales.as_ref(),
+                            stored.v_scales.as_ref(),
+                            &bt_2d,
+                            &q_seq_ids,
+                            &q_positions,
+                            None,
+                            sm_scale,
+                            Some(end_pos as u32),
+                        )?
+                    } else if use_read_wave {
+                        let sel_res = match dsa_mode {
+                            DsaMode::Full => {
+                                let idx_w = dsa.indexer.as_ref().ok_or_else(|| {
+                                    Error::from_reason(format!(
+                                        "SSD-KV decode DSA Full layer {d_idx} missing indexer weights"
+                                    ))
+                                })?;
+                                let idx_weights = idx_weights_opt.as_ref().ok_or_else(|| {
+                                    Error::from_reason(
+                                        "SSD-KV decode DSA Full layer missing idx_weights",
+                                    )
+                                })?;
+                                let stored_ic = stored.index_cache.as_ref().ok_or_else(|| {
+                                    Error::from_reason(
+                                        "SSD-KV decode DSA Full layer missing index_cache",
+                                    )
+                                })?;
+                                let q_in = fast_layer_norm(
+                                    &x_attn,
+                                    &idx_w.q_input_norm_w,
+                                    &idx_w.q_input_norm_b,
+                                    idx_eps,
+                                )?;
+                                let q_idx = idx_w
+                                    .wq_b
+                                    .forward(&q_in)?
+                                    .reshape(&[1, idx_heads, idx_dim])?;
+                                let dual = nc_kernels::dsa_indexer_dual_topk_linear_cuda(
+                                    &q_idx,
+                                    idx_weights,
+                                    stored_ic,
+                                    stored.index_scales.as_ref(),
+                                    &q_positions,
+                                    &kv_layer.res_bits,
+                                    NEMOCHONK_SSD_KV_PAGE_TOKENS as u32,
+                                    end_pos as u32,
+                                    topk as u32,
+                                    idx_scale,
+                                    fp8_indexer,
+                                    ssd_kv.effective_residency_bonus(d_idx),
+                                )?;
+                                if cache_shared_topk {
+                                    shared_topk[d_idx] = Some(dual.sel_res.clone());
+                                }
+                                wave_sel_next.push((d_idx, dual.sel_next));
+                                dual.sel_res
+                            }
+                            DsaMode::Shared { anchor_dsa_idx } => shared_topk
+                                .get(anchor_dsa_idx)
+                                .and_then(|opt| opt.as_ref())
+                                .cloned()
+                                .ok_or_else(|| {
+                                    Error::from_reason(format!(
+                                        "SSD-KV decode layer {d_idx} missing anchor {anchor_dsa_idx} sel_res"
+                                    ))
+                                })?,
+                            DsaMode::Off => unreachable!("DsaMode::Off handled in dense branch"),
+                        };
+                        nc_kernels::dsa_paged_mqa(
+                            &q,
+                            &stored.key_cache,
+                            &stored.value_cache,
+                            stored.k_scales.as_ref(),
+                            stored.v_scales.as_ref(),
+                            &bt_2d,
+                            &q_seq_ids,
+                            &q_positions,
+                            Some(&sel_res),
+                            sm_scale,
+                            Some(end_pos as u32),
+                        )?
+                    } else if use_exact_cold || layer_has_cold {
+                        let (sel_all, use_direct_planes) = match dsa_mode {
+                            DsaMode::Full => {
+                                let idx_w = dsa.indexer.as_ref().ok_or_else(|| {
+                                    Error::from_reason(format!(
+                                        "SSD-KV decode DSA Full layer {d_idx} missing indexer weights"
+                                    ))
+                                })?;
+                                let idx_weights = idx_weights_opt.as_ref().ok_or_else(|| {
+                                    Error::from_reason(
+                                        "SSD-KV decode DSA Full layer missing idx_weights",
+                                    )
+                                })?;
+                                let stored_ic = stored.index_cache.as_ref().ok_or_else(|| {
+                                    Error::from_reason(
+                                        "SSD-KV decode DSA Full layer missing index_cache",
+                                    )
+                                })?;
+                                let q_in = fast_layer_norm(
+                                    &x_attn,
+                                    &idx_w.q_input_norm_w,
+                                    &idx_w.q_input_norm_b,
+                                    idx_eps,
+                                )?;
+                                let q_idx = idx_w
+                                    .wq_b
+                                    .forward(&q_in)?
+                                    .reshape(&[1, idx_heads, idx_dim])?;
+                                let sel_all = nc_kernels::dsa_indexer_topk_linear_cuda(
+                                    &q_idx,
+                                    idx_weights,
+                                    stored_ic,
+                                    stored.index_scales.as_ref(),
+                                    &q_positions,
+                                    topk as u32,
+                                    idx_scale,
+                                    fp8_indexer,
+                                    Some(end_pos as u32),
+                                )?;
+                                MxArray::eval_arrays_with_context(
+                                    &[&sel_all, &stored.key_cache],
+                                    "nemochonk::ssd_kv_decode_exact_topk",
+                                )?;
+                                let ids = sel_all.to_int32()?.to_vec();
+                                ssd_kv.ensure_anchor_group_tokens_resident_exact(
+                                    d_idx,
+                                    &ids,
+                                    &[cur_write_block],
+                                )?;
+                                if cache_shared_topk {
+                                    shared_topk[d_idx] = Some(sel_all.clone());
+                                }
+                                (sel_all, true)
+                            }
+                            DsaMode::Shared { anchor_dsa_idx } => {
+                                let sel = shared_topk
+                                    .get(anchor_dsa_idx)
+                                    .and_then(|opt| opt.as_ref())
+                                    .cloned()
+                                    .ok_or_else(|| {
+                                        Error::from_reason(format!(
+                                            "SSD-KV decode exact layer {d_idx} missing anchor {anchor_dsa_idx} topk"
+                                        ))
+                                    })?;
+                                (sel, false)
+                            }
+                            DsaMode::Off => unreachable!("DsaMode::Off handled in dense branch"),
+                        };
+                        let (k_ref, v_ref, ks_ref, vs_ref) = if use_direct_planes {
+                            (
+                                &kv_layer.k,
+                                &kv_layer.v,
+                                kv_layer.k_scales.as_ref(),
+                                kv_layer.v_scales.as_ref(),
+                            )
+                        } else {
+                            (
+                                &stored.key_cache,
+                                &stored.value_cache,
+                                stored.k_scales.as_ref(),
+                                stored.v_scales.as_ref(),
+                            )
+                        };
+                        nc_kernels::dsa_paged_mqa(
+                            &q,
+                            k_ref,
+                            v_ref,
+                            ks_ref,
+                            vs_ref,
+                            &bt_2d,
+                            &q_seq_ids,
+                            &q_positions,
+                            Some(&sel_all),
+                            sm_scale,
+                            Some(end_pos as u32),
+                        )?
+                    } else {
+                        // Sparse, all-hot: zero syncs!
+                        let sel_all = match dsa_mode {
+                            DsaMode::Full => {
+                                let idx_w = dsa.indexer.as_ref().ok_or_else(|| {
+                                    Error::from_reason(format!(
+                                        "SSD-KV decode DSA Full layer {d_idx} missing indexer weights"
+                                    ))
+                                })?;
+                                let idx_weights = idx_weights_opt.as_ref().ok_or_else(|| {
+                                    Error::from_reason(
+                                        "SSD-KV decode DSA Full layer missing idx_weights",
+                                    )
+                                })?;
+                                let stored_ic = stored.index_cache.as_ref().ok_or_else(|| {
+                                    Error::from_reason(
+                                        "SSD-KV decode DSA Full layer missing index_cache",
+                                    )
+                                })?;
+                                let q_in = fast_layer_norm(
+                                    &x_attn,
+                                    &idx_w.q_input_norm_w,
+                                    &idx_w.q_input_norm_b,
+                                    idx_eps,
+                                )?;
+                                let q_idx = idx_w
+                                    .wq_b
+                                    .forward(&q_in)?
+                                    .reshape(&[1, idx_heads, idx_dim])?;
+                                let tk = nc_kernels::dsa_indexer_topk_linear_cuda(
+                                    &q_idx,
+                                    idx_weights,
+                                    stored_ic,
+                                    stored.index_scales.as_ref(),
+                                    &q_positions,
+                                    topk as u32,
+                                    idx_scale,
+                                    fp8_indexer,
+                                    Some(end_pos as u32),
+                                )?;
+                                if cache_shared_topk {
+                                    shared_topk[d_idx] = Some(tk.clone());
+                                }
+                                tk
+                            }
+                            DsaMode::Shared { anchor_dsa_idx } => shared_topk
+                                .get(anchor_dsa_idx)
+                                .and_then(|opt| opt.as_ref())
+                                .cloned()
+                                .ok_or_else(|| {
+                                    Error::from_reason(format!(
+                                        "SSD-KV decode hot layer {d_idx} missing anchor {anchor_dsa_idx} topk"
+                                    ))
+                                })?,
+                            DsaMode::Off => unreachable!("DsaMode::Off handled in dense branch"),
+                        };
+                        nc_kernels::dsa_paged_mqa(
+                            &q,
+                            &stored.key_cache,
+                            &stored.value_cache,
+                            stored.k_scales.as_ref(),
+                            stored.v_scales.as_ref(),
+                            &bt_2d,
+                            &q_seq_ids,
+                            &q_positions,
+                            Some(&sel_all),
+                            sm_scale,
+                            Some(end_pos as u32),
+                        )?
+                    };
+
+                    let attn_flat = attn.reshape(&[1, q_dim])?;
+                    dsa.wo.forward(&attn_flat)?
+                }
+            };
+            let next_block = weights.blocks.get(bi + 1);
+            let (r_next, x_next, sc_next) = block_epilogue_ffn_and_read_next(
+                &r,
+                &u_attn,
+                x_sc.as_ref(),
+                block,
+                next_block,
+                weights,
+            )?;
+            r = r_next;
+            x_attn = x_next;
+            x_sc = sc_next;
+        }
+        x_attn
+    };
+
+    gdp_state.seq_len = end_pos;
+    let vocab_i64 = config.vocab_size as i64;
+    let logits_f32 = compute_lm_logits(weights, &h_final)?.reshape(&[1, 1, vocab_i64])?;
+    ssd_kv.record_tokens(&[token])?;
+
+    Ok(NemoChonkSsdDecodeOutputs {
+        logits_f32,
+        wave_sel_next,
+    })
+}
+
+/// Test-only wrapper exposing [`forward_ssd_kv_prefill_chunk`] to integration tests.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn forward_ssd_kv_prefill_chunk_for_test(
+    weights: &NemoChonkWeights,
+    ssd_kv: &mut NemoChonkSsdKvPool,
+    gdp_state: &mut NemoChonkRecurrentState,
+    tokens: &[u32],
+    start_pos: usize,
+    return_last_logits: bool,
+) -> Result<NemoChonkSsdPrefillChunkOutputs> {
+    forward_ssd_kv_prefill_chunk(
+        weights,
+        ssd_kv,
+        gdp_state,
+        tokens,
+        start_pos,
+        return_last_logits,
+    )
+}
+
+/// Test-only wrapper exposing [`forward_ssd_kv_decode_step`] to integration tests.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn forward_ssd_kv_decode_step_for_test(
+    weights: &NemoChonkWeights,
+    ssd_kv: &mut NemoChonkSsdKvPool,
+    gdp_state: &mut NemoChonkRecurrentState,
+    token: u32,
+    pos: usize,
+    decode_step: u64,
+) -> Result<NemoChonkSsdDecodeOutputs> {
+    forward_ssd_kv_decode_step(weights, ssd_kv, gdp_state, token, pos, decode_step)
 }

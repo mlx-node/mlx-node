@@ -878,16 +878,13 @@ impl NemoChonkInner {
     /// CUDA VMM 2 MiB physical rounding) + parked/live GDP recurrent & MTP
     /// states (embeddings = 0).
     pub(crate) fn nemochonk_memory_accounts(&self) -> Option<MemoryAccounts> {
-        let adapter = self.paged_adapter.as_ref()?;
-        let kv = adapter.pool_resident_bytes();
-        let recurrent_unit = self.recurrent_state_bytes();
-        let mtp_per_tok = if self.weights.mtp.is_some() {
-            let head_dim = self.weights.config.head_dim as u64;
-            let index_dim = self.weights.config.dsa_index_dim() as u64;
-            (head_dim * 2 * 2).saturating_add(index_dim * 2)
+        let kv = if let Some(adapter) = self.paged_adapter.as_ref() {
+            adapter.pool_resident_bytes()
         } else {
-            0
+            self.ssd_kv.as_ref()?.allocated_bytes()
         };
+        let recurrent_unit = self.recurrent_state_bytes();
+        let mtp_per_tok = self.mtp_bytes_per_token();
         let seed_hidden_bytes = (self.weights.config.dim as u64).saturating_mul(2);
         let mtp_bytes: u64 = self
             .seq_mtp
@@ -962,6 +959,9 @@ impl NemoChonkInner {
 #[cfg(test)]
 mod tests {
     use super::next_nemochonk_model_id;
+    use crate::models::nemochonk::model::{
+        clamp_initial_blocks_for_zero_copy_cuda_vmm, mtp_bytes_per_token_for_dims,
+    };
 
     #[test]
     fn nemochonk_model_ids_fit_js_max_safe_integer_and_are_distinct_as_f64() {
@@ -986,5 +986,44 @@ mod tests {
             id1 as f64, id2 as f64,
             "consecutive NemoChonk governor model IDs must remain distinct in JS f64"
         );
+    }
+
+    #[test]
+    fn zero_copy_cuda_vmm_clamps_initial_blocks_to_runway_without_reducing_metal() {
+        // Zero-copy CUDA VMM clamps Metal-scaled 8,192 initial_blocks down to runway (512).
+        assert_eq!(
+            clamp_initial_blocks_for_zero_copy_cuda_vmm(8192, 512, 65536, true),
+            512
+        );
+        // Metal / non-VMM preserves scaled initial_blocks.
+        assert_eq!(
+            clamp_initial_blocks_for_zero_copy_cuda_vmm(8192, 512, 65536, false),
+            8192
+        );
+        // Respects max_blocks ceiling and >= 1 floor in both modes.
+        assert_eq!(
+            clamp_initial_blocks_for_zero_copy_cuda_vmm(8192, 512, 256, true),
+            256
+        );
+        assert_eq!(
+            clamp_initial_blocks_for_zero_copy_cuda_vmm(8192, 512, 256, false),
+            256
+        );
+        assert_eq!(
+            clamp_initial_blocks_for_zero_copy_cuda_vmm(0, 0, 128, true),
+            1
+        );
+        assert_eq!(
+            clamp_initial_blocks_for_zero_copy_cuda_vmm(128, 512, 1024, false),
+            512
+        );
+    }
+
+    #[test]
+    fn mtp_bytes_per_token_matches_bf16_and_fp8_indexer_layouts() {
+        // BF16 KV (256 * 2 * 2 = 1024) + FP8 E4M3FN+UE8M0 indexer (128 + 1 = 129) = 1153 B/tok.
+        assert_eq!(mtp_bytes_per_token_for_dims(256, 128, true), 1153);
+        // BF16 KV (1024) + BF16 indexer (128 * 2 = 256) = 1280 B/tok.
+        assert_eq!(mtp_bytes_per_token_for_dims(256, 128, false), 1280);
     }
 }

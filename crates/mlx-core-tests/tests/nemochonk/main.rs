@@ -7,4 +7,5 @@
 mod engine;
 mod kernels;
 mod model;
+mod ssd_kv_tests;
 mod tokenizer;

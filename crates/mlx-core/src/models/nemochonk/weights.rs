@@ -2072,6 +2072,17 @@ impl NemoChonkWeights {
 
         // 2. Decoder trunk blocks (streamed block-by-block, 1 batched GPU eval per block)
         let mut blocks = Vec::with_capacity(config.blocks.len());
+        let cuda_trim_weights =
+            !crate::accelerator::host_has_metal() && crate::accelerator::cuda_ops_available();
+        const CUDA_WEIGHT_LOAD_TRIM_HIGH_WATER: u64 = 512u64 << 20;
+        let maybe_trim_cuda_weight_cache = || {
+            if cuda_trim_weights
+                && crate::array::memory::cache_memory_bytes() > CUDA_WEIGHT_LOAD_TRIM_HIGH_WATER
+            {
+                let _ = crate::array::memory::trim_cache(0);
+            }
+        };
+
         for &spec in &config.blocks {
             let block = load_decoder_block(
                 &reader,
@@ -2083,6 +2094,7 @@ impl NemoChonkWeights {
             )?;
             eval_batch.flush()?;
             blocks.push(block);
+            maybe_trim_cuda_weight_cache();
         }
 
         // 3. Final wide-residual readout, norm, and LM head
@@ -2099,6 +2111,7 @@ impl NemoChonkWeights {
             ));
         };
         eval_batch.flush()?;
+        maybe_trim_cuda_weight_cache();
 
         // 4. Optional built-in MTP drafter (reuses `scratch` for its MXFP4 experts)
         let mtp = if opts.load_mtp && config.mtp.is_some() && reader.has("mtp_linear.weight") {
@@ -2132,6 +2145,7 @@ impl NemoChonkWeights {
 
         // Drop host expert scratch BEFORE loading vision weights so peak RAM stays minimal.
         drop(scratch);
+        maybe_trim_cuda_weight_cache();
 
         // 5. Optional Pixtral vision encoder
         let vision = if opts.load_vision

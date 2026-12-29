@@ -291,12 +291,18 @@ inline std::pair<array, uint32_t> prepare_prefill_db(
 struct GdpWorkspace {
   std::mutex mu;
   uint64_t use_gen = 0;
+  uint64_t prefill_use_gen = 0;
 
+  // Decode / verify resident scratch (small, <= 128 KiB, CUDA Graph pointer invariant).
   size_t cap_o = 0;
   std::optional<array> o_tmp;
 
   size_t cap_done = 0;
   std::optional<array> done_cnt;
+
+  // Prefill-only scratch (T >= 32; released on idle without touching decode o_tmp/done_cnt).
+  size_t cap_prefill_o = 0;
+  std::optional<array> prefill_o_tmp;
 
   size_t cap_bth = 0;
   size_t cap_bthn = 0;
@@ -316,9 +322,21 @@ struct GdpWorkspace {
     }
   }
 
-  void reset_locked() {
-    o_tmp.reset();
-    done_cnt.reset();
+  size_t prefill_allocated_bytes_locked() const noexcept {
+    size_t total = 0;
+    if (prefill_o_tmp) total += prefill_o_tmp->nbytes();
+    if (q_hat) total += q_hat->nbytes();
+    if (k_hat) total += k_hat->nbytes();
+    if (v_act) total += v_act->nbytes();
+    if (g_buf) total += g_buf->nbytes();
+    if (beta_buf) total += beta_buf->nbytes();
+    if (state_ping) total += state_ping->nbytes();
+    if (state_pong) total += state_pong->nbytes();
+    return total;
+  }
+
+  void release_prefill_locked() {
+    prefill_o_tmp.reset();
     q_hat.reset();
     k_hat.reset();
     v_act.reset();
@@ -326,11 +344,18 @@ struct GdpWorkspace {
     beta_buf.reset();
     state_ping.reset();
     state_pong.reset();
-    cap_o = 0;
-    cap_done = 0;
+    cap_prefill_o = 0;
     cap_bth = 0;
     cap_bthn = 0;
     cap_bh = 0;
+  }
+
+  void reset_locked() {
+    o_tmp.reset();
+    done_cnt.reset();
+    cap_o = 0;
+    cap_done = 0;
+    release_prefill_locked();
   }
 
   static size_t bucket(size_t need, size_t min_sz, size_t step) {
@@ -348,6 +373,18 @@ struct GdpWorkspace {
       cap_o = new_cap;
     }
     return *o_tmp;
+  }
+
+  array ensure_prefill_o_tmp_locked(size_t need_elems, cu::CommandEncoder& enc) {
+    if (!prefill_o_tmp || need_elems > cap_prefill_o) {
+      const size_t new_cap = bucket(std::max(need_elems, cap_prefill_o), 4096, 4096);
+      auto next = alloc_persistent(
+          {static_cast<int>(new_cap)}, mlx::core::float32, enc);
+      retire(prefill_o_tmp, enc);
+      prefill_o_tmp.emplace(std::move(next));
+      cap_prefill_o = new_cap;
+    }
+    return *prefill_o_tmp;
   }
 
   // Zero-initialized once on allocation/growth via cudaMemsetAsync on enc.stream().
@@ -378,7 +415,7 @@ struct GdpWorkspace {
       bool need_pong,
       cu::CommandEncoder& enc) {
     const size_t need_o = need_bth * 64u;
-    ensure_o_tmp_locked(need_o, enc);
+    ensure_prefill_o_tmp_locked(need_o, enc);
 
     if (!q_hat || need_bth > cap_bth) {
       const size_t nc = bucket(std::max(need_bth, cap_bth), 4096, 4096);
@@ -439,6 +476,7 @@ GdpWorkspace& get_gdp_workspace(int cuda_dev, int stream_idx) {
       for (auto* ws : entries) {
         std::lock_guard<std::mutex> lk(ws->mu);
         ++ws->use_gen;
+        ++ws->prefill_use_gen;
         ws->reset_locked();
       }
     });
@@ -450,6 +488,24 @@ GdpWorkspace& get_gdp_workspace(int cuda_dev, int stream_idx) {
       static_cast<uint32_t>(stream_idx);
   std::lock_guard<std::mutex> lk(*mu);
   return map->try_emplace(key).first->second;
+}
+
+inline void schedule_gdp_prefill_idle_release(
+    GdpWorkspace& ws,
+    uint64_t my_prefill_gen,
+    size_t prefill_bytes,
+    cu::CommandEncoder& enc,
+    size_t keep_resident_bytes = kWorkspaceIdleResidentBytes) {
+  if (prefill_bytes <= keep_resident_bytes) {
+    return;
+  }
+  enc.add_completed_handler([&ws, my_prefill_gen, keep_resident_bytes]() {
+    std::lock_guard<std::mutex> lk(ws.mu);
+    if (ws.prefill_use_gen == my_prefill_gen &&
+        ws.prefill_allocated_bytes_locked() > keep_resident_bytes) {
+      ws.release_prefill_locked();
+    }
+  });
 }
 
 inline array borrow_o_tmp(
@@ -1898,19 +1954,22 @@ class GdpPrefillCuda final : public Primitive {
     const size_t need_bh = static_cast<size_t>(B) * H_;
 
     auto& ws = get_gdp_workspace(enc.device().cuda_device(), s.index);
+    uint64_t my_prefill_gen = 0;
+    size_t prefill_bytes = 0;
     std::optional<array> q_hat_ref, k_hat_ref, v_act_ref, g_buf_ref, beta_buf_ref, o_tmp_ref;
     std::optional<array> ping_ref, pong_ref;
     {
       std::lock_guard<std::mutex> lk(ws.mu);
       ws.ensure_prefill_locked(
           need_bth, need_bthn, need_bh, num_chunks > 1u, num_chunks > 2u, enc);
-      ++ws.use_gen;
+      my_prefill_gen = ++ws.prefill_use_gen;
+      prefill_bytes = ws.prefill_allocated_bytes_locked();
       q_hat_ref = ws.q_hat;
       k_hat_ref = ws.k_hat;
       v_act_ref = ws.v_act;
       g_buf_ref = ws.g_buf;
       beta_buf_ref = ws.beta_buf;
-      o_tmp_ref = ws.o_tmp;
+      o_tmp_ref = ws.prefill_o_tmp;
       if (num_chunks > 1u) ping_ref = ws.state_ping;
       if (num_chunks > 2u) pong_ref = ws.state_pong;
     }
@@ -1929,6 +1988,7 @@ class GdpPrefillCuda final : public Primitive {
     enc.add_temporary(o_tmp);
     if (ping_ref) enc.add_temporary(*ping_ref);
     if (pong_ref) enc.add_temporary(*pong_ref);
+    schedule_gdp_prefill_idle_release(ws, my_prefill_gen, prefill_bytes, enc);
 
     auto fn_prep = gdp_kernel(enc.device(), "nemochonk_gdp_prefill_conv_prep");
     ensure_smem_carveout(fn_prep, 0);
