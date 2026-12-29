@@ -16,7 +16,7 @@ import { ModelsSection } from '@dashboard/pages/engine/models-section';
 import { NowTicker, RateAndMemory } from '@dashboard/pages/engine/now-section';
 import { PoolSection } from '@dashboard/pages/engine/pool-section';
 import { StatusAlert, StatusBadge, SupervisorPanel } from '@dashboard/pages/engine/process-section';
-import { Page, PageHeader } from '@dashboard/shell/page';
+import { Page, PageHeader, PageStack } from '@dashboard/shell/page';
 
 import { useRuntimeLive } from './live.mock';
 import { useJson } from './use-api.mock';
@@ -49,20 +49,22 @@ export function EngineView() {
         meta={<StatusBadge status={live?.status} change={change} />}
       />
       <StatusAlert live={live} process={process} />
-      <NowTicker live={live} process={process} history={history} />
-      {live === undefined || process === null ? null : (
-        <>
-          <RateAndMemory live={live} process={process} history={history} series={series.data} />
-          <FlightSection process={process} now={live.now} />
-          <ModelsSection
-            process={process}
-            now={live.now}
-            locals={locals.data?.models}
-            modelUrl={() => '/engine'}
-            unload={process.host === 'desktop' ? unload.control : undefined}
-          />
-        </>
-      )}
+      <PageStack>
+        <NowTicker live={live} process={process} history={history} />
+        {live === undefined || process === null ? null : (
+          <>
+            <RateAndMemory live={live} process={process} history={history} series={series.data} />
+            <FlightSection process={process} now={live.now} />
+            <ModelsSection
+              process={process}
+              now={live.now}
+              locals={locals.data?.models}
+              modelUrl={() => '/engine'}
+              unload={process.host === 'desktop' ? unload.control : undefined}
+            />
+          </>
+        )}
+      </PageStack>
       <PoolSection
         series={series.data}
         state="ready"
