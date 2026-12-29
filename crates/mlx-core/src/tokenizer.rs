@@ -43,59 +43,39 @@
 //! - Untrusted third-party sources
 use minijinja::value::Serde as JinjaSerde;
 use minijinja::{Environment, syntax::SyntaxConfig};
+use mlx_tokenizer::{Encoding, OffsetEncoding, Tokenizer, TokenizerSpec};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
-use tokenizers::{EncodeInput, Encoding, Tokenizer};
 use tracing::warn;
 
-/// Encode caller text into a full [`Encoding`] (IDs + UTF-8 byte offsets)
-/// without allowing added tokens to become template syntax. Ordinary text keeps
-/// its original encoding; only literal control-token spellings require a
-/// tokenizer clone, never mutating the shared tokenizer.
+/// Encode caller text into token ids and UTF-8 byte offsets without allowing
+/// added tokens to become template syntax.
 #[cfg(not(feature = "test-hooks"))]
-pub(crate) fn encode_literal_text_encoding(tokenizer: &Tokenizer, text: &str) -> Result<Encoding> {
+pub(crate) fn encode_literal_text_encoding(
+    tokenizer: &Tokenizer,
+    text: &str,
+) -> Result<OffsetEncoding> {
     encode_literal_text_encoding_inner(tokenizer, text)
 }
 
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub fn encode_literal_text_encoding(tokenizer: &Tokenizer, text: &str) -> Result<Encoding> {
+pub fn encode_literal_text_encoding(tokenizer: &Tokenizer, text: &str) -> Result<OffsetEncoding> {
     encode_literal_text_encoding_inner(tokenizer, text)
 }
 
-fn encode_literal_text_encoding_inner(tokenizer: &Tokenizer, text: &str) -> Result<Encoding> {
-    let encode = |tokenizer: &Tokenizer| {
-        tokenizer
-            .encode(text, false)
-            .map_err(|e| Error::from_reason(e.to_string()))
-    };
-    let encoding = encode(tokenizer)?;
-    let added = tokenizer.get_added_vocabulary().get_added_tokens_decoder();
-    if !encoding.get_ids().iter().any(|id| added.contains_key(id)) {
-        return Ok(encoding);
-    }
-    let mut literal = tokenizer.clone();
-    literal
-        .add_special_tokens(
-            added
-                .values()
-                .filter(|token| !token.special)
-                .cloned()
-                .map(|token| token.special(true)),
-        )
-        .map_err(|e| Error::from_reason(e.to_string()))?;
-    literal.set_encode_special_tokens(true);
-    encode(&literal)
+fn encode_literal_text_encoding_inner(tokenizer: &Tokenizer, text: &str) -> Result<OffsetEncoding> {
+    tokenizer
+        .encode_literal_with_offsets(text)
+        .map_err(|e| Error::from_reason(e.to_string()))
 }
 
 /// Encode audio caller content without allowing added tokens to become template
 /// syntax. Qwen audio vocabularies also register controls such as `<asr_text>`
 /// without the `special` flag. Ordinary text keeps its original encoding.
-/// Only literal control-token spellings require a tokenizer clone; never mutate
-/// the shared tokenizer used to encode trusted template fragments.
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) fn encode_literal_text(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>> {
     encode_literal_text_inner(tokenizer, text)
@@ -108,9 +88,9 @@ pub fn encode_literal_text(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>
 }
 
 fn encode_literal_text_inner(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>> {
-    Ok(encode_literal_text_encoding(tokenizer, text)?
-        .get_ids()
-        .to_vec())
+    tokenizer
+        .encode_literal(text)
+        .map_err(|e| Error::from_reason(e.to_string()))
 }
 
 /// Qwen2 / Qwen2.5-VL GPT-2 regex pre-tokenization pattern (matches HuggingFace
@@ -180,16 +160,8 @@ pub fn load_hf_bpe_tokenizer_from_vocab_merges(dir: &Path) -> Result<Tokenizer> 
 }
 
 fn load_hf_bpe_tokenizer_from_vocab_merges_inner(dir: &Path) -> Result<Tokenizer> {
+    use mlx_tokenizer::AddedToken;
     use std::collections::{BTreeMap, HashSet};
-    use tokenizers::models::bpe::BPE;
-    use tokenizers::normalizers::unicode::NFC;
-    use tokenizers::pre_tokenizers::{
-        PreTokenizerWrapper,
-        byte_level::ByteLevel,
-        sequence::Sequence,
-        split::{Split, SplitPattern},
-    };
-    use tokenizers::{AddedToken, NormalizerWrapper, PostProcessorWrapper, SplitDelimiterBehavior};
 
     let vocab_path = dir.join("vocab.json");
     let merges_path = dir.join("merges.txt");
@@ -311,68 +283,51 @@ fn load_hf_bpe_tokenizer_from_vocab_merges_inner(dir: &Path) -> Result<Tokenizer
         }
     }
 
-    let vocab_str = vocab_path.to_str().ok_or_else(|| {
-        Error::from_reason(format!("Non-UTF-8 vocab path: {}", vocab_path.display()))
-    })?;
-    let merges_str = merges_path.to_str().ok_or_else(|| {
-        Error::from_reason(format!("Non-UTF-8 merges path: {}", merges_path.display()))
-    })?;
-    let mut bpe_builder = BPE::from_file(vocab_str, merges_str)
-        .continuing_subword_prefix(String::new())
-        .end_of_word_suffix(String::new())
-        .fuse_unk(false)
-        .byte_fallback(false)
-        .ignore_merges(false);
-    if let Some(unk) = unk_token {
-        bpe_builder = bpe_builder.unk_token(unk);
-    }
-    let bpe = bpe_builder.build().map_err(|e| {
-        Error::from_reason(format!(
-            "Failed to build BPE model from {} and {}: {e}",
-            vocab_path.display(),
-            merges_path.display()
-        ))
-    })?;
-
-    let mut tokenizer = Tokenizer::new(bpe);
-    tokenizer
-        .with_normalizer(Some(NormalizerWrapper::NFC(NFC)))
-        .map_err(|e| Error::from_reason(format!("Failed to set NFC normalizer: {e}")))?;
-
-    let split = Split::new(
-        SplitPattern::Regex(QWEN2_PRETOKENIZE_REGEX.to_string()),
-        SplitDelimiterBehavior::Isolated,
-        false,
-    )
-    .map_err(|e| {
-        Error::from_reason(format!(
-            "Failed to compile Qwen2 split pre-tokenizer regex: {e}"
-        ))
-    })?;
-    let byte_level = ByteLevel::new(add_prefix_space, false, false);
-    tokenizer.with_pre_tokenizer(Some(PreTokenizerWrapper::Sequence(Sequence::new(vec![
-        PreTokenizerWrapper::Split(split),
-        PreTokenizerWrapper::ByteLevel(byte_level),
-    ]))));
-    tokenizer.with_post_processor(Some(PostProcessorWrapper::ByteLevel(byte_level)));
-    tokenizer.with_decoder(Some(byte_level));
-
-    if !added_by_id.is_empty() {
-        let expected: Vec<(u32, String)> = added_by_id
-            .iter()
-            .map(|(&id, tok)| (id, tok.content.clone()))
-            .collect();
-        tokenizer
-            .add_tokens(added_by_id.into_values())
-            .map_err(|e| Error::from_reason(format!("Failed to add tokens: {e}")))?;
-        for (expected_id, content) in expected {
-            let actual_id = tokenizer.token_to_id(&content);
-            if actual_id != Some(expected_id) {
-                return Err(Error::from_reason(format!(
-                    "Added token '{content}' in {} resolved to id {actual_id:?}, expected {expected_id}",
-                    dir.display()
-                )));
-            }
+    let model =
+        mlx_tokenizer::bpe_model_from_files(&vocab_path, &merges_path, unk_token.as_deref())
+            .map_err(|e| {
+                Error::from_reason(format!(
+                    "Failed to build BPE model from {} and {}: {e}",
+                    vocab_path.display(),
+                    merges_path.display()
+                ))
+            })?;
+    let byte_level = serde_json::json!({
+        "type": "ByteLevel",
+        "add_prefix_space": add_prefix_space,
+        "trim_offsets": false,
+        "use_regex": false,
+    });
+    let expected: Vec<(u32, String)> = added_by_id
+        .iter()
+        .map(|(&id, tok)| (id, tok.content.clone()))
+        .collect();
+    let tokenizer = TokenizerSpec::new(model)
+        .normalizer(serde_json::json!({ "type": "NFC" }))
+        .pre_tokenizer(serde_json::json!({
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": { "Regex": QWEN2_PRETOKENIZE_REGEX },
+                    "behavior": "Isolated",
+                    "invert": false,
+                },
+                byte_level.clone(),
+            ],
+        }))
+        .post_processor(byte_level.clone())
+        .decoder(byte_level)
+        .added_tokens(added_by_id.into_values())
+        .build()
+        .map_err(|e| Error::from_reason(format!("Failed to build tokenizer: {e}")))?;
+    for (expected_id, content) in expected {
+        let actual_id = tokenizer.token_to_id(&content);
+        if actual_id != Some(expected_id) {
+            return Err(Error::from_reason(format!(
+                "Added token '{content}' in {} resolved to id {actual_id:?}, expected {expected_id}",
+                dir.display()
+            )));
         }
     }
 
@@ -824,7 +779,7 @@ impl std::fmt::Debug for ChatMessage {
 }
 
 /// Internal backend backing [`Qwen3Tokenizer`]: either a HuggingFace
-/// `tokenizers::Tokenizer` or a native Mistral [`tekken::TekkenTokenizer`].
+/// `mlx_tokenizer::Tokenizer` or a native Mistral [`tekken::TekkenTokenizer`].
 #[derive(Clone)]
 pub(crate) enum TokenizerBackend {
     Hf(Arc<Tokenizer>),
@@ -878,8 +833,10 @@ impl TokenizerBackend {
 
     fn decode_batch(&self, token_ids_batch: &[&[u32]], skip_special: bool) -> Result<Vec<String>> {
         match self {
-            Self::Hf(tok) => tok
-                .decode_batch(token_ids_batch, skip_special)
+            Self::Hf(tok) => token_ids_batch
+                .iter()
+                .map(|ids| tok.decode(ids, skip_special))
+                .collect::<mlx_tokenizer::Result<_>>()
                 .map_err(|e| Error::from_reason(format!("Batch decoding failed: {e}"))),
             Self::Tekken(tok) => token_ids_batch
                 .iter()
@@ -925,19 +882,12 @@ impl<'t> From<&'t Qwen3Tokenizer> for TokenizerRef<'t> {
     }
 }
 
-/// Concrete HuggingFace `tokenizers::DecodeStream` type alias.
-pub type HfDecodeStream<'t> = tokenizers::DecodeStream<
-    't,
-    tokenizers::ModelWrapper,
-    tokenizers::NormalizerWrapper,
-    tokenizers::PreTokenizerWrapper,
-    tokenizers::PostProcessorWrapper,
-    tokenizers::DecoderWrapper,
->;
+/// Incremental detokenizer stream of a HuggingFace tokenizer.
+pub type HfDecodeStream = mlx_tokenizer::DecodeStream;
 
 /// Incremental detokenizer stream spanning both HuggingFace and Tekken backends.
 pub enum Qwen3DecodeStream<'t> {
-    Hf(HfDecodeStream<'t>),
+    Hf(HfDecodeStream),
     Tekken(tekken::TekkenDecodeStream<'t>),
 }
 
@@ -956,7 +906,7 @@ pub trait DecodeStreamStep<'a> {
     ) -> String;
 }
 
-impl<'a> DecodeStreamStep<'a> for HfDecodeStream<'a> {
+impl<'a> DecodeStreamStep<'a> for HfDecodeStream {
     type Tokenizer = &'a Tokenizer;
 
     fn step_with_recovery(
@@ -1923,7 +1873,7 @@ impl Qwen3Tokenizer {
         self.tokenizer.as_tekken()
     }
 
-    /// Return the underlying HuggingFace `tokenizers::Tokenizer` if HF-backed.
+    /// Return the underlying HuggingFace `mlx_tokenizer::Tokenizer` if HF-backed.
     pub fn try_inner(&self) -> Option<&Tokenizer> {
         self.tokenizer.as_hf().map(Arc::as_ref)
     }
@@ -1944,7 +1894,7 @@ impl Qwen3Tokenizer {
     /// Step an owned incremental decode state for scheduled multi-lane turns
     /// (`hybrid_scheduler`), supporting both HF and Tekken backends.
     ///
-    /// For HF tokenizers this delegates to `tokenizers::tokenizer::step_decode_stream`
+    /// For HF tokenizers this delegates to `Tokenizer::step_decode_stream`
     /// with replay fallback on error. For Tekken tokenizers `decode_ids` stores
     /// the up to 3 pending incomplete UTF-8 bytes as `u32` values so callers do
     /// not need extra backend-specific state fields.
@@ -2009,9 +1959,8 @@ impl Qwen3Tokenizer {
         streamed_text_len: usize,
     ) -> String {
         match &self.tokenizer {
-            TokenizerBackend::Hf(tok) => match tokenizers::tokenizer::step_decode_stream(
-                tok,
-                vec![token_id],
+            TokenizerBackend::Hf(tok) => match tok.step_decode_stream(
+                token_id,
                 skip_special,
                 decode_ids,
                 decode_prefix,
@@ -2025,9 +1974,8 @@ impl Qwen3Tokenizer {
                     *decode_prefix_index = 0;
                     let mut replayed = String::new();
                     for &token in generated_tokens {
-                        if let Ok(Some(text)) = tokenizers::tokenizer::step_decode_stream(
-                            tok,
-                            vec![token],
+                        if let Ok(Some(text)) = tok.step_decode_stream(
+                            token,
                             skip_special,
                             decode_ids,
                             decode_prefix,
@@ -2159,7 +2107,7 @@ impl Qwen3Tokenizer {
             async move {
                 napi::bindgen_prelude::spawn_blocking(move || match &tokenizer {
                     TokenizerBackend::Hf(tok) => {
-                        Self::encode_internal(tok, text, add_special_tokens)
+                        Self::encode_internal(tok, &text, add_special_tokens)
                             .map(|enc| EncodedTokenBuffer::Hf(Box::new(enc)))
                     }
                     TokenizerBackend::Tekken(tok) => {
@@ -2180,18 +2128,25 @@ impl Qwen3Tokenizer {
         )
     }
 
-    fn encode_internal_inner<'s, E>(
-        tokenizer: &Arc<Tokenizer>,
-        text: E,
+    fn encode_internal_inner(
+        tokenizer: &Tokenizer,
+        text: &str,
         add_special_tokens: Option<bool>,
-    ) -> Result<Encoding>
-    where
-        E: Into<EncodeInput<'s>>,
-    {
+    ) -> Result<Encoding> {
         let add_special = add_special_tokens.unwrap_or(true);
         tokenizer
             .encode(text, add_special)
             .map_err(|e| Error::new(Status::InvalidArg, format!("Encoding failed: {}", e)))
+    }
+
+    fn encode_with_offsets_internal(
+        tokenizer: &Tokenizer,
+        text: &str,
+        add_special_tokens: Option<bool>,
+    ) -> Result<OffsetEncoding> {
+        tokenizer
+            .encode_with_offsets(text, add_special_tokens.unwrap_or(true))
+            .map_err(|e| Error::new(Status::InvalidArg, format!("Encoding failed: {e}")))
     }
 
     /// Encode multiple texts in batch
@@ -2434,7 +2389,7 @@ impl Qwen3Tokenizer {
                             )
                             .map_err(Error::from_reason)?;
 
-                        Self::encode_internal(hf, formatted, Some(false)) // Don't add extra special tokens
+                        Self::encode_internal(hf, &formatted, Some(false)) // Don't add extra special tokens
                             .map(|enc| EncodedTokenBuffer::Hf(Box::new(enc)))
                     }
                 })
@@ -4562,7 +4517,7 @@ impl Qwen3Tokenizer {
         match &self.tokenizer {
             TokenizerBackend::Hf(tok) => {
                 let encoding = Self::encode_internal(tok, text, add_special_tokens)?;
-                Ok(encoding.get_ids().to_vec())
+                Ok(encoding.ids().to_vec())
             }
             TokenizerBackend::Tekken(tok) => {
                 let add_bos = add_special_tokens.unwrap_or(true);
@@ -4591,7 +4546,7 @@ impl Qwen3Tokenizer {
         match &self.tokenizer {
             TokenizerBackend::Hf(tok) => tok
                 .encode_batch(texts.to_vec(), add_special)
-                .map(|encodings| encodings.iter().map(|e| e.get_ids().to_vec()).collect())
+                .map(|encodings| encodings.iter().map(|e| e.ids().to_vec()).collect())
                 .map_err(|e| {
                     Error::new(Status::InvalidArg, format!("Batch encoding failed: {}", e))
                 }),
@@ -4605,8 +4560,7 @@ impl Qwen3Tokenizer {
     /// Encode text synchronously and return both token ids and per-token
     /// byte offsets `(start, end)` into the original UTF-8 source string.
     ///
-    /// HF tokenizers expose these offsets via `Encoding::get_offsets`;
-    /// `encode_sync` discards them, so callers that need them (e.g.
+    /// `encode_sync` returns ids only, so callers that need the offsets (e.g.
     /// token-classification span extraction) use this helper instead.
     pub(crate) fn encode_with_offsets_sync(
         &self,
@@ -4615,10 +4569,8 @@ impl Qwen3Tokenizer {
     ) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
         match &self.tokenizer {
             TokenizerBackend::Hf(tok) => {
-                let encoding = Self::encode_internal(tok, text, add_special_tokens)?;
-                let ids = encoding.get_ids().to_vec();
-                let offsets = encoding.get_offsets().to_vec();
-                Ok((ids, offsets))
+                Self::encode_with_offsets_internal(tok, text, add_special_tokens)
+                    .map(OffsetEncoding::into_parts)
             }
             TokenizerBackend::Tekken(tok) => {
                 let add_bos = add_special_tokens.unwrap_or(true);
@@ -4633,7 +4585,7 @@ impl Qwen3Tokenizer {
     }
 
     /// Get a reference to the inner HF tokenizer.
-    fn inner_ref(&self) -> &tokenizers::Tokenizer {
+    fn inner_ref(&self) -> &mlx_tokenizer::Tokenizer {
         match &self.tokenizer {
             TokenizerBackend::Hf(tok) => tok,
             TokenizerBackend::Tekken(_) => unreachable!(
@@ -4646,16 +4598,9 @@ impl Qwen3Tokenizer {
     /// Step the decode stream with error recovery. On InvalidPrefix,
     /// recreates the stream (preserving `skip_special_tokens`), replays all
     /// generated tokens, and returns the delta since `streamed_text_len`.
-    fn step_decode_stream_inner<'a>(
-        decode_stream: &mut tokenizers::DecodeStream<
-            'a,
-            tokenizers::ModelWrapper,
-            tokenizers::NormalizerWrapper,
-            tokenizers::PreTokenizerWrapper,
-            tokenizers::PostProcessorWrapper,
-            tokenizers::DecoderWrapper,
-        >,
-        tokenizer: &'a tokenizers::Tokenizer,
+    fn step_decode_stream_inner(
+        decode_stream: &mut HfDecodeStream,
+        tokenizer: &Tokenizer,
         token_id: u32,
         generated_tokens: &[u32],
         streamed_text_len: usize,
@@ -4663,15 +4608,9 @@ impl Qwen3Tokenizer {
         match decode_stream.step(token_id) {
             Ok(Some(text)) => text,
             Ok(None) => String::new(),
-            Err(err) => {
-                let skip_special = Self::infer_decode_stream_skip_special(
-                    tokenizer,
-                    token_id,
-                    generated_tokens,
-                    streamed_text_len,
-                    err.as_ref(),
-                );
-                // Recreate a clean stream with the inferred skip_special_tokens
+            Err(_) => {
+                let skip_special = decode_stream.skips_special_tokens();
+                // Recreate a clean stream in the same skip_special_tokens
                 // mode, seed it with `token_id` so the next step keeps spacing /
                 // UTF-8 context without re-triggering InvalidPrefix on the old
                 // prefix, and return any newly decoded suffix past
@@ -4700,80 +4639,6 @@ impl Qwen3Tokenizer {
                 }
             }
         }
-    }
-
-    /// Infer whether a `DecodeStream` that just raised an error was created
-    /// with `skip_special_tokens = true` or `false` (`tokenizers::DecodeStream`
-    /// keeps the flag private).
-    fn infer_decode_stream_skip_special(
-        tokenizer: &tokenizers::Tokenizer,
-        token_id: u32,
-        generated_tokens: &[u32],
-        streamed_text_len: usize,
-        err: &(dyn std::error::Error + Send + Sync + 'static),
-    ) -> bool {
-        let prior = generated_tokens
-            .strip_suffix(&[token_id])
-            .unwrap_or(generated_tokens);
-        let replay_len = |skip: bool| -> usize {
-            let mut ds = tokenizer.decode_stream(skip);
-            let mut len = 0usize;
-            for &tid in prior {
-                if let Ok(Some(t)) = ds.step(tid) {
-                    len += t.len();
-                }
-            }
-            len
-        };
-        let len_true = replay_len(true);
-        let len_false = replay_len(false);
-        if len_true != len_false {
-            if len_false == streamed_text_len {
-                return false;
-            }
-            if len_true == streamed_text_len {
-                return true;
-            }
-            return len_true.abs_diff(streamed_text_len) <= len_false.abs_diff(streamed_text_len);
-        }
-
-        if let Some(tokenizers::tokenizer::DecodeStreamError::InvalidPrefix {
-            token_id: failed_id,
-            expected_prefix,
-            actual_string,
-        }) = err.downcast_ref::<tokenizers::tokenizer::DecodeStreamError>()
-        {
-            if let (Ok(s_true), Ok(s_false)) = (
-                tokenizer.decode(&[*failed_id], true),
-                tokenizer.decode(&[*failed_id], false),
-            ) && s_true != s_false
-                && !s_false.is_empty()
-                && actual_string.ends_with(&s_false)
-                && !actual_string.ends_with(&s_true)
-            {
-                return false;
-            }
-            if let (Ok(full_true), Ok(full_false)) = (
-                tokenizer.decode(generated_tokens, true),
-                tokenizer.decode(generated_tokens, false),
-            ) && full_true != full_false
-            {
-                if !actual_string.is_empty()
-                    && full_false.ends_with(actual_string.as_str())
-                    && !full_true.ends_with(actual_string.as_str())
-                {
-                    return false;
-                }
-                if !expected_prefix.is_empty()
-                    && full_false.contains(expected_prefix.as_str())
-                    && !full_true.contains(expected_prefix.as_str())
-                {
-                    return false;
-                }
-            }
-        }
-
-        true
     }
 
     /// Render the same request controls used by native inference and replay.
@@ -4853,8 +4718,8 @@ impl Qwen3Tokenizer {
                 None,
                 inputs.render_ctx.clone(),
             )?;
-            Ok(Self::encode_internal(hf, text, Some(false))?
-                .get_ids()
+            Ok(Self::encode_internal(hf, &text, Some(false))?
+                .ids()
                 .to_vec())
         };
         let suffix = crate::engine::gen_prompt::generation_suffix_from_renders(
@@ -5028,10 +4893,7 @@ impl Qwen3Tokenizer {
     pub(crate) fn turn_opener_id(&self, config: &crate::engine::types::ChatConfig) -> Option<u32> {
         let hf = self.tokenizer.as_hf()?;
         let first = *self.generation_suffix(config).ok()??.first()?;
-        hf.get_added_vocabulary()
-            .get_added_tokens_decoder()
-            .contains_key(&first)
-            .then_some(first)
+        hf.added_tokens().contains_key(&first).then_some(first)
     }
 
     /// Apply chat template synchronously (for internal use by chat())
@@ -5320,27 +5182,21 @@ impl Qwen3Tokenizer {
     }
 
     #[cfg(not(feature = "test-hooks"))]
-    fn encode_internal<'s, E>(
-        tokenizer: &Arc<Tokenizer>,
-        text: E,
+    fn encode_internal(
+        tokenizer: &Tokenizer,
+        text: &str,
         add_special_tokens: Option<bool>,
-    ) -> Result<Encoding>
-    where
-        E: Into<EncodeInput<'s>>,
-    {
+    ) -> Result<Encoding> {
         Self::encode_internal_inner(tokenizer, text, add_special_tokens)
     }
 
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
-    pub fn encode_internal<'s, E>(
-        tokenizer: &Arc<Tokenizer>,
-        text: E,
+    pub fn encode_internal(
+        tokenizer: &Tokenizer,
+        text: &str,
         add_special_tokens: Option<bool>,
-    ) -> Result<Encoding>
-    where
-        E: Into<EncodeInput<'s>>,
-    {
+    ) -> Result<Encoding> {
         Self::encode_internal_inner(tokenizer, text, add_special_tokens)
     }
 
@@ -5469,14 +5325,14 @@ impl Qwen3Tokenizer {
 
     /// Get a reference to the inner tokenizer for creating a DecodeStream.
     #[cfg(not(feature = "test-hooks"))]
-    pub(crate) fn inner(&self) -> &tokenizers::Tokenizer {
+    pub(crate) fn inner(&self) -> &mlx_tokenizer::Tokenizer {
         self.inner_ref()
     }
 
     /// Get a reference to the inner tokenizer for creating a DecodeStream.
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
-    pub fn inner(&self) -> &tokenizers::Tokenizer {
+    pub fn inner(&self) -> &mlx_tokenizer::Tokenizer {
         self.inner_ref()
     }
 
@@ -5784,19 +5640,18 @@ impl Qwen3Tokenizer {
     }
 
     fn detect_think_end_inner(tokenizer: &Tokenizer) -> (Option<u32>, Option<String>) {
-        let vocab = tokenizer.get_vocab(true);
         for tag in &["</think>", "</longcat_think>"] {
-            if let Some(&id) = vocab.get(*tag) {
+            if let Some(id) = tokenizer.token_to_id(tag) {
                 return (Some(id), Some(tag.to_string()));
             }
         }
         // Hy4 spells its close `</think:<suffix>>`, with a suffix that differs
         // between the GGUF (`:6124c78e`) and HF (`:opensource`) vocabularies.
-        vocab
-            .iter()
+        tokenizer
+            .get_vocab(true)
             .filter(|(token, _)| is_suffixed_think_end(token))
-            .min_by_key(|(_, id)| **id)
-            .map_or((None, None), |(token, &id)| (Some(id), Some(token.clone())))
+            .min_by_key(|&(_, id)| id)
+            .map_or((None, None), |(token, id)| (Some(id), Some(token)))
     }
 
     /// Get the think-end token ID, if the tokenizer has thinking support.
@@ -5905,9 +5760,9 @@ impl Qwen3Tokenizer {
         };
         let ids = Self::encode_internal(hf, text, Some(false))
             .map_err(|e| e.reason)?
-            .get_ids()
+            .ids()
             .to_vec();
-        let added = hf.get_added_vocabulary().get_added_tokens_decoder();
+        let added = hf.added_tokens();
         let Some((&last, before)) = ids.split_last() else {
             return Err(format!(
                 "the thinking end {text:?} must end with {tag} and hold no other special token"
@@ -6672,7 +6527,7 @@ fn hy4_control_markers(tokenizer: &Tokenizer) -> Option<&'static [&'static str]>
 /// `<|image_pad|>`. Gating on `IMAGE_TOKEN_ID` keeps those 151K checkpoints
 /// untouched while matching every Qwen 248K checkpoint and VLM test fixture.
 fn qwen_vision_control_markers(tokenizer: &Tokenizer) -> Option<&'static [&'static str]> {
-    let added = tokenizer.get_added_vocabulary().get_added_tokens_decoder();
+    let added = tokenizer.added_tokens();
     let image_pad_id = crate::vision::qwen::prompt::IMAGE_TOKEN_ID as u32;
     if !added
         .get(&image_pad_id)
@@ -7014,7 +6869,7 @@ fn encoding_to_uint32_array<'env>(
     env: &'env Env,
     encoding: Encoding,
 ) -> Result<Uint32ArraySlice<'env>> {
-    let ids = encoding.get_ids();
+    let ids = encoding.ids();
     unsafe {
         Uint32ArraySlice::from_external(
             env,
@@ -7046,29 +6901,23 @@ pub mod turn_history;
 #[doc(hidden)]
 #[allow(clippy::unwrap_used)]
 pub fn audio_test_tokenizer() -> Qwen3Tokenizer {
-    use tokenizers::{AddedToken, pre_tokenizers::byte_level::ByteLevel};
-    let vocab: serde_json::Map<String, serde_json::Value> = ByteLevel::alphabet()
-        .into_iter()
+    use mlx_tokenizer::{AddedToken, byte_level, byte_level_alphabet};
+    let vocab: serde_json::Map<String, serde_json::Value> = byte_level_alphabet()
+        .iter()
         .enumerate()
         .map(|(id, c)| (c.to_string(), serde_json::json!(id)))
         .collect();
-    let model: tokenizers::models::bpe::BPE = serde_json::from_str(
-        &serde_json::json!({
-            "type": "BPE", "vocab": vocab, "merges": []
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let mut tokenizer = Tokenizer::new(model);
-    tokenizer.with_pre_tokenizer(Some(ByteLevel::new(false, true, true)));
-    tokenizer.with_decoder(Some(ByteLevel::default()));
-    tokenizer
-        .add_tokens([
+    let model = serde_json::json!({ "type": "BPE", "vocab": vocab, "merges": [] });
+    let tokenizer = TokenizerSpec::new(model)
+        .pre_tokenizer(byte_level(true))
+        .decoder(byte_level(true))
+        .added_tokens([
             AddedToken::from("<|im_start|>", true),
             AddedToken::from("<|im_end|>", true),
             AddedToken::from("<|audio_start|>", true),
             AddedToken::from("<asr_text>", false),
         ])
+        .build()
         .unwrap();
     Qwen3Tokenizer {
         tokenizer: TokenizerBackend::Hf(Arc::new(tokenizer)),

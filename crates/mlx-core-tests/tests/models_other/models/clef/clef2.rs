@@ -275,7 +275,7 @@ fn clef2_tiktoken_bpe_parity_specials_and_validation() {
     ]);
     let ref_json = embedded_gpt2_tokenizer_json(&meta).unwrap().unwrap();
     let ref_bytes = serde_json::to_vec(&ref_json).unwrap();
-    let ref_tok = tokenizers::Tokenizer::from_bytes(ref_bytes).unwrap();
+    let ref_tok = mlx_tokenizer::Tokenizer::from_bytes(ref_bytes).unwrap();
 
     let samples = [
         "",
@@ -291,7 +291,7 @@ fn clef2_tiktoken_bpe_parity_specials_and_validation() {
     let batch = tok.encode_batch_sync(&samples, None).unwrap();
     for (s, got) in samples.iter().zip(batch) {
         let exp = ref_tok.encode(s.as_str(), false).unwrap();
-        assert_eq!(got, exp.get_ids(), "{s:?}");
+        assert_eq!(got, exp.ids(), "{s:?}");
     }
 
     let b = base as u32;

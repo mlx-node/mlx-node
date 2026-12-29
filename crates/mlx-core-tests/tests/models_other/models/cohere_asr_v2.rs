@@ -942,8 +942,8 @@ fn test_ctc_forced_align_and_boundary_dp() {
         "../../.cache/models/cohere-transcribe-2.0-nano/alignment_tokenizer/tokenizer.json",
     );
     if tok_path.is_file() && align_tok_path.is_file() {
-        let tok = tokenizers::Tokenizer::from_file(tok_path).unwrap();
-        let align_tok = tokenizers::Tokenizer::from_file(align_tok_path).unwrap();
+        let tok = mlx_tokenizer::Tokenizer::from_file(tok_path).unwrap();
+        let align_tok = mlx_tokenizer::Tokenizer::from_file(align_tok_path).unwrap();
         assert_eq!(
             prepare_chunk_ctc_alignment(&tok, &align_tok, "", Some("en"), 10, 14_965).unwrap(),
             PreparedChunkCtc::Empty

@@ -1,14 +1,6 @@
+use mlx_tokenizer::{AddedToken, Tokenizer, TokenizerSpec, bpe_model_from_files, byte_level};
 use napi::{Error, Result};
 use std::path::Path;
-use tokenizers::{
-    AddedToken, SplitDelimiterBehavior, Tokenizer,
-    models::bpe::BPE,
-    pre_tokenizers::{
-        byte_level::ByteLevel,
-        sequence::Sequence,
-        split::{Split, SplitPattern},
-    },
-};
 
 pub struct TextTokenizer(Tokenizer);
 impl TextTokenizer {
@@ -20,23 +12,24 @@ impl TextTokenizer {
         }
         let vocab = path.join("vocab.json");
         let merges = path.join("merges.txt");
-        let model = BPE::from_file(&vocab.to_string_lossy(), &merges.to_string_lossy())
-            .build()
+        let model = bpe_model_from_files(&vocab, &merges, None)
             .map_err(|e| Error::from_reason(e.to_string()))?;
-        let mut tokenizer = Tokenizer::new(model);
         // Qwen2 byte-level BPE pre-tokenization contract. Kept with the family
         // tokenizer rather than imposing a regex on other model families.
         let pattern = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-        let split = Split::new(
-            SplitPattern::Regex(pattern.into()),
-            SplitDelimiterBehavior::Isolated,
-            false,
-        )
-        .map_err(|e| Error::from_reason(e.to_string()))?;
-        tokenizer.with_pre_tokenizer(Some(Sequence::new(vec![
-            split.into(),
-            ByteLevel::new(false, true, false).into(),
-        ])));
+        let mut spec = TokenizerSpec::new(model).pre_tokenizer(serde_json::json!({
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": { "Regex": pattern },
+                    "behavior": "Isolated",
+                    "invert": false,
+                },
+                byte_level(false),
+            ],
+        }));
+        let mut expected = Vec::new();
         let config: serde_json::Value =
             super::config::read_json(&path.join("tokenizer_config.json"))?;
         if let Some(tokens) = config
@@ -65,14 +58,18 @@ impl TextTokenizer {
                     .lstrip(flag("lstrip"))
                     .rstrip(flag("rstrip"))
                     .normalized(flag("normalized"));
-                tokenizer
-                    .add_tokens([token])
-                    .map_err(|e| Error::from_reason(e.to_string()))?;
-                if tokenizer.token_to_id(content) != Some(id) {
-                    return Err(Error::from_reason(format!(
-                        "Tokenizer ID mismatch for {content}"
-                    )));
-                }
+                spec = spec.added_tokens([token]);
+                expected.push((id, content));
+            }
+        }
+        let tokenizer = spec
+            .build()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        for (id, content) in expected {
+            if tokenizer.token_to_id(content) != Some(id) {
+                return Err(Error::from_reason(format!(
+                    "Tokenizer ID mismatch for {content}"
+                )));
             }
         }
         Ok(Self(tokenizer))
@@ -80,7 +77,7 @@ impl TextTokenizer {
     pub fn encode(&self, text: &str) -> Result<Vec<i32>> {
         self.0
             .encode(text, false)
-            .map(|e| e.get_ids().iter().map(|&id| id as i32).collect())
+            .map(|e| e.ids().iter().map(|&id| id as i32).collect())
             .map_err(|e| Error::from_reason(e.to_string()))
     }
     pub fn encode_text(&self, text: &str) -> Result<Vec<i32>> {

@@ -1,10 +1,10 @@
 use mlx_core::engine::types::{ChatConfig, PrefixBreakpointHint};
 use mlx_core::tokenizer::turn_history::*;
 use mlx_core::tokenizer::{ChatMessage, Qwen3Tokenizer, encode_literal_text_encoding};
-use tokenizers::decoders::metaspace::Metaspace as MetaspaceDecoder;
-use tokenizers::pre_tokenizers::byte_level::ByteLevel;
-use tokenizers::pre_tokenizers::metaspace::{Metaspace as MetaspacePreTokenizer, PrependScheme};
-use tokenizers::{AddedToken, Tokenizer};
+use mlx_tokenizer::{
+    AddedToken, TokenizerSpec, byte_level, byte_level_alphabet,
+    byte_level_spelling as byte_level_str,
+};
 
 const SIMPLE_CHATML_TEMPLATE: &str = "{%- for message in messages -%}\
 <|im_start|>{{ message.role }}\n\
@@ -29,26 +29,6 @@ fn msg(role: &str, content: &str) -> ChatMessage {
     }
 }
 
-/// Encode UTF-8 bytes into ByteLevel alphabet characters so we can declare
-/// exact BPE merges on arbitrary UTF-8 strings (including CJK and `\n\n`).
-fn byte_level_str(s: &str) -> String {
-    let mut tok_vocab: serde_json::Map<String, serde_json::Value> = ByteLevel::alphabet()
-        .into_iter()
-        .enumerate()
-        .map(|(id, c)| (c.to_string(), serde_json::json!(id)))
-        .collect();
-    let _ = &mut tok_vocab;
-    // Use HF's ByteLevel pre-tokenizer on a minimal BPE to get exact byte-level symbols.
-    let model: tokenizers::models::bpe::BPE = serde_json::from_str(
-        &serde_json::json!({ "type": "BPE", "vocab": tok_vocab, "merges": [] }).to_string(),
-    )
-    .unwrap();
-    let mut tok = Tokenizer::new(model);
-    tok.with_pre_tokenizer(Some(ByteLevel::new(false, true, false)));
-    let enc = tok.encode(s, false).unwrap();
-    enc.get_tokens().concat()
-}
-
 /// Build a ByteLevel BPE tokenizer with explicit BPE merges over UTF-8 pieces.
 ///
 /// Each `(left, right)` in `utf8_merges` registers intermediate single-byte
@@ -56,8 +36,16 @@ fn byte_level_str(s: &str) -> String {
 /// distinct token IDs where encoding `left ++ right` merges into a single
 /// token while generating `[id(left), id(right)]` stays split.
 fn build_drift_bpe_tokenizer(template: &str, utf8_merges: &[(&str, &str)]) -> Qwen3Tokenizer {
-    let mut vocab: serde_json::Map<String, serde_json::Value> = ByteLevel::alphabet()
-        .into_iter()
+    wrap_spec(drift_bpe_spec(utf8_merges), template)
+}
+
+fn wrap_spec(spec: TokenizerSpec, template: &str) -> Qwen3Tokenizer {
+    Qwen3Tokenizer::from_tokenizer(spec.build().unwrap(), Some(template.to_string())).unwrap()
+}
+
+fn drift_bpe_spec(utf8_merges: &[(&str, &str)]) -> TokenizerSpec {
+    let mut vocab: serde_json::Map<String, serde_json::Value> = byte_level_alphabet()
+        .iter()
         .enumerate()
         .map(|(id, c)| (c.to_string(), serde_json::json!(id)))
         .collect();
@@ -116,33 +104,41 @@ fn build_drift_bpe_tokenizer(template: &str, utf8_merges: &[(&str, &str)]) -> Qw
         }
     }
 
-    let model: tokenizers::models::bpe::BPE = serde_json::from_str(
-        &serde_json::json!({
-            "type": "BPE",
-            "vocab": vocab,
-            "merges": merges,
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let model = serde_json::json!({
+        "type": "BPE",
+        "vocab": vocab,
+        "merges": merges,
+    });
 
-    let mut tok = Tokenizer::new(model);
-    tok.with_pre_tokenizer(Some(ByteLevel::new(false, true, false)));
-    tok.with_post_processor(Some(ByteLevel::new(false, false, false)));
-    tok.with_decoder(Some(ByteLevel::default()));
-    tok.add_special_tokens([
-        AddedToken::from("<|im_start|>", true),
-        AddedToken::from("<|im_end|>", true),
-        AddedToken::from("<|endoftext|>", true),
-        AddedToken::from("<think>", false),
-        AddedToken::from("</think>", false),
-    ])
-    .unwrap();
-
-    Qwen3Tokenizer::from_tokenizer(tok, Some(template.to_string())).unwrap()
+    TokenizerSpec::new(model)
+        .pre_tokenizer(byte_level(false))
+        .decoder(byte_level(true))
+        .added_tokens([
+            AddedToken::from("<|im_start|>", true),
+            AddedToken::from("<|im_end|>", true),
+            AddedToken::from("<|endoftext|>", true),
+            AddedToken::from("<think>", false),
+            AddedToken::from("</think>", false),
+        ])
 }
 
-fn build_metaspace_tokenizer(prepend_scheme: PrependScheme) -> Qwen3Tokenizer {
+fn strip(strip_left: bool, strip_right: bool) -> serde_json::Value {
+    serde_json::json!({
+        "type": "Strip",
+        "strip_left": strip_left,
+        "strip_right": strip_right,
+    })
+}
+
+fn replace(pattern: &str, content: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "Replace",
+        "pattern": { "String": pattern },
+        "content": content,
+    })
+}
+
+fn build_metaspace_tokenizer(prepend_scheme: &str) -> Qwen3Tokenizer {
     let mut vocab = serde_json::Map::new();
     for (i, tok) in [
         "<unk>",
@@ -171,36 +167,28 @@ fn build_metaspace_tokenizer(prepend_scheme: PrependScheme) -> Qwen3Tokenizer {
         vocab.insert((*tok).to_string(), serde_json::json!(i));
     }
     let merges = vec![serde_json::json!(["a", "b"])];
-    let model: tokenizers::models::bpe::BPE = serde_json::from_str(
-        &serde_json::json!({
-            "type": "BPE",
-            "vocab": vocab,
-            "merges": merges,
-            "unk_token": "<unk>",
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let model = serde_json::json!({
+        "type": "BPE",
+        "vocab": vocab,
+        "merges": merges,
+        "unk_token": "<unk>",
+    });
 
-    let mut tok = Tokenizer::new(model);
-    tok.with_pre_tokenizer(Some(MetaspacePreTokenizer::new(
-        '\u{2581}',
-        prepend_scheme,
-        true,
-    )));
-    tok.with_decoder(Some(MetaspaceDecoder::new(
-        '\u{2581}',
-        prepend_scheme,
-        true,
-    )));
-    tok.add_special_tokens([
-        AddedToken::from("<|im_start|>", true),
-        AddedToken::from("<|im_end|>", true),
-        AddedToken::from("</think>", false),
-    ])
-    .unwrap();
-
-    Qwen3Tokenizer::from_tokenizer(tok, Some(SIMPLE_CHATML_TEMPLATE.to_string())).unwrap()
+    let metaspace = serde_json::json!({
+        "type": "Metaspace",
+        "replacement": "\u{2581}",
+        "prepend_scheme": prepend_scheme,
+        "split": true,
+    });
+    let spec = TokenizerSpec::new(model)
+        .pre_tokenizer(metaspace.clone())
+        .decoder(metaspace)
+        .added_tokens([
+            AddedToken::from("<|im_start|>", true),
+            AddedToken::from("<|im_end|>", true),
+            AddedToken::from("</think>", false),
+        ]);
+    wrap_spec(spec, SIMPLE_CHATML_TEMPLATE)
 }
 
 #[test]
@@ -587,7 +575,7 @@ fn seam_safety_multibyte_combining_added_and_metaspace() {
     // 4. Metaspace `prepend_scheme = Always`: splitting `"ab"` -> `"abc"` mid-word would
     //    prepend a spurious `▁` to `"c"` (`▁c` -> `" c"`). Guard 3 must reject the
     //    spurious splice and preserve exact text fidelity.
-    let tok_ms = build_metaspace_tokenizer(PrependScheme::Always);
+    let tok_ms = build_metaspace_tokenizer("always");
     let ms_im_end = tok_ms.im_end_id().unwrap();
     let ms_a = tok_ms.inner().token_to_id("\u{2581}a").unwrap();
     let ms_b = tok_ms.inner().token_to_id("b").unwrap();
@@ -643,14 +631,8 @@ fn seam_safety_multibyte_combining_added_and_metaspace() {
     //    produces the exact NFC-composed `U+AC00` tokens while still preserving
     //    earlier split `[id_a, id_b]` before `U+1100`.
     {
-        use tokenizers::normalizers::unicode::NFC;
-
-        let base_nfc = build_drift_bpe_tokenizer(SIMPLE_CHATML_TEMPLATE, &[("a", "b")]);
-        let mut raw_nfc = (*base_nfc.inner()).clone();
-        raw_nfc.with_normalizer(Some(NFC)).unwrap();
-        let tok_nfc =
-            Qwen3Tokenizer::from_tokenizer(raw_nfc, Some(SIMPLE_CHATML_TEMPLATE.to_string()))
-                .unwrap();
+        let nfc = drift_bpe_spec(&[("a", "b")]).normalizer(serde_json::json!({ "type": "NFC" }));
+        let tok_nfc = wrap_spec(nfc, SIMPLE_CHATML_TEMPLATE);
         let nfc_a = tok_nfc.inner().token_to_id(&byte_level_str("a")).unwrap();
         let nfc_b = tok_nfc.inner().token_to_id(&byte_level_str("b")).unwrap();
         let nfc_im_end = tok_nfc.im_end_id().unwrap();
@@ -1151,15 +1133,11 @@ fn active_prompt_pin_survives_concurrent_pending_eviction_and_releases_on_drop()
 
 #[test]
 fn concurrent_same_salt_nfc_and_nfd_renders_keep_distinct_pins() {
-    use tokenizers::normalizers::unicode::NFC;
-
     // Build a ByteLevel BPE tokenizer with NFC normalization (matching
     // Qwen3.5/3.6/3.8 checkpoints) so NFC `"Café"` and NFD `"Cafe\u{0301}"`
     // encode to identical token IDs while having different raw UTF-8 bytes.
-    let mut tok = build_drift_bpe_tokenizer(SIMPLE_CHATML_TEMPLATE, &[("不", "可")]);
-    let mut raw = (*tok.inner()).clone();
-    raw.with_normalizer(Some(NFC)).unwrap();
-    tok = Qwen3Tokenizer::from_tokenizer(raw, Some(SIMPLE_CHATML_TEMPLATE.to_string())).unwrap();
+    let nfc = drift_bpe_spec(&[("不", "可")]).normalizer(serde_json::json!({ "type": "NFC" }));
+    let tok = wrap_spec(nfc, SIMPLE_CHATML_TEMPLATE);
 
     let id_bu = tok.inner().token_to_id(&byte_level_str("不")).unwrap();
     let id_ke = tok.inner().token_to_id(&byte_level_str("可")).unwrap();
@@ -1343,13 +1321,10 @@ fn concurrent_same_salt_nfc_and_nfd_renders_keep_distinct_pins() {
     assert!(nfd_t2_raw.contains(nfd_prompt));
     let (full_offs_u32, full_clean) = offsets_and_clean_split_from_encode(
         &nfd_t2_raw,
-        Qwen3Tokenizer::encode_internal(
-            tok.inner_tokenizer_arc(),
-            nfd_t2_raw.as_str(),
-            Some(false),
-        )
-        .unwrap()
-        .get_offsets(),
+        tok.inner()
+            .encode_with_offsets(&nfd_t2_raw, false)
+            .unwrap()
+            .offsets(),
         0,
     )
     .unwrap();
@@ -1427,12 +1402,8 @@ fn concurrent_same_salt_nfc_and_nfd_renders_keep_distinct_pins() {
 
 #[test]
 fn divergent_continuation_preserves_raw_suffix_unicode_spelling_for_nfc_and_nfd() {
-    use tokenizers::normalizers::unicode::NFC;
-
-    let mut tok = build_drift_bpe_tokenizer(SIMPLE_CHATML_TEMPLATE, &[("不", "可")]);
-    let mut raw = (*tok.inner()).clone();
-    raw.with_normalizer(Some(NFC)).unwrap();
-    tok = Qwen3Tokenizer::from_tokenizer(raw, Some(SIMPLE_CHATML_TEMPLATE.to_string())).unwrap();
+    let nfc = drift_bpe_spec(&[("不", "可")]).normalizer(serde_json::json!({ "type": "NFC" }));
+    let tok = wrap_spec(nfc, SIMPLE_CHATML_TEMPLATE);
 
     let id_bu = tok.inner().token_to_id(&byte_level_str("不")).unwrap();
     let id_ke = tok.inner().token_to_id(&byte_level_str("可")).unwrap();
@@ -1491,15 +1462,10 @@ fn divergent_continuation_preserves_raw_suffix_unicode_spelling_for_nfc_and_nfd(
         let raw_text = format!(
             "<|im_start|>userstart<|im_end|><|im_start|>assistant不可<|im_end|><|im_start|>user{user_t2}<|im_end|><|im_start|>assistant"
         );
-        let enc = Qwen3Tokenizer::encode_internal(
-            tok.inner_tokenizer_arc(),
-            raw_text.as_str(),
-            Some(false),
-        )
-        .unwrap();
-        assert_eq!(enc.get_ids(), full_merged.as_slice());
+        let enc = tok.inner().encode_with_offsets(&raw_text, false).unwrap();
+        assert_eq!(enc.ids(), full_merged.as_slice());
         let (offs_u32, clean) =
-            offsets_and_clean_split_from_encode(&raw_text, enc.get_offsets(), 0).unwrap();
+            offsets_and_clean_split_from_encode(&raw_text, enc.offsets(), 0).unwrap();
         tok.turn_history_for_test()
             .lock()
             .unwrap()
@@ -1623,12 +1589,8 @@ fn divergent_continuation_preserves_raw_suffix_unicode_spelling_for_nfc_and_nfd(
 
 #[test]
 fn pin_refusal_under_budget_cap_never_borrows_active_peer_prompt() {
-    use tokenizers::normalizers::unicode::NFC;
-
-    let mut tok = build_drift_bpe_tokenizer(SIMPLE_CHATML_TEMPLATE, &[("不", "可")]);
-    let mut raw = (*tok.inner()).clone();
-    raw.with_normalizer(Some(NFC)).unwrap();
-    tok = Qwen3Tokenizer::from_tokenizer(raw, Some(SIMPLE_CHATML_TEMPLATE.to_string())).unwrap();
+    let nfc = drift_bpe_spec(&[("不", "可")]).normalizer(serde_json::json!({ "type": "NFC" }));
+    let tok = wrap_spec(nfc, SIMPLE_CHATML_TEMPLATE);
 
     let id_bu = tok.inner().token_to_id(&byte_level_str("不")).unwrap();
     let id_ke = tok.inner().token_to_id(&byte_level_str("可")).unwrap();
@@ -1761,14 +1723,9 @@ fn pin_refusal_under_budget_cap_never_borrows_active_peer_prompt() {
 
 #[test]
 fn normalizer_seam_parity_for_jinja_and_inkling2() {
-    use tokenizers::normalizers::unicode::NFC;
-    use tokenizers::normalizers::{Prepend, Replace, Strip};
-
-    let make_with_norm = |norm: tokenizers::NormalizerWrapper| -> Qwen3Tokenizer {
-        let base = build_drift_bpe_tokenizer(SIMPLE_CHATML_TEMPLATE, &[("a", "b")]);
-        let mut raw = (*base.inner()).clone();
-        raw.with_normalizer(Some(norm)).unwrap();
-        Qwen3Tokenizer::from_tokenizer(raw, Some(SIMPLE_CHATML_TEMPLATE.to_string())).unwrap()
+    let make_with_norm = |norm: serde_json::Value| -> Qwen3Tokenizer {
+        let spec = drift_bpe_spec(&[("a", "b")]).normalizer(norm);
+        wrap_spec(spec, SIMPLE_CHATML_TEMPLATE)
     };
 
     let salt = mlx_core::engine::params::cache_salt(Some("norm-seam-tenant"));
@@ -1823,7 +1780,7 @@ fn normalizer_seam_parity_for_jinja_and_inkling2() {
         tok.record_turn_token_history(salt, &prefix_ids, &gen1, "stop", im_end, &[], true);
         let ink_cold = encode_literal_text_encoding(tok.inner(), reply2_text)
             .unwrap()
-            .get_ids()
+            .ids()
             .to_vec();
         let ink_warm = match tok
             .match_inkling2_assistant_block(salt, &prefix_ids, reply2_text, false)
@@ -1848,7 +1805,7 @@ fn normalizer_seam_parity_for_jinja_and_inkling2() {
 
     // 1. NFC Hangul Jamo composition (`U+1100` + `U+1161` -> `U+AC00`) on BOTH renderers.
     {
-        let tok = make_with_norm(NFC.into());
+        let tok = make_with_norm(serde_json::json!({ "type": "NFC" }));
         let id_a = tok.inner().token_to_id(&byte_level_str("a")).unwrap();
         let id_b = tok.inner().token_to_id(&byte_level_str("b")).unwrap();
         let mut r1 = vec![id_a, id_b];
@@ -1865,7 +1822,7 @@ fn normalizer_seam_parity_for_jinja_and_inkling2() {
     // 2. Strip(left=true) at interior space (`"ab"` -> `"ab cd"`): standalone encode
     //    of `" cd"` would drop the space; guard must preserve `"ab cd"` on BOTH renderers.
     {
-        let tok = make_with_norm(Strip::new(true, false).into());
+        let tok = make_with_norm(strip(true, false));
         let id_a = tok.inner().token_to_id(&byte_level_str("a")).unwrap();
         let id_b = tok.inner().token_to_id(&byte_level_str("b")).unwrap();
         check_both("Strip interior space", &tok, &[id_a, id_b], "ab cd", None);
@@ -1875,7 +1832,7 @@ fn normalizer_seam_parity_for_jinja_and_inkling2() {
     //    - Mid-segment edit (`"ab"` -> `"abcd"`): must NOT inject spurious `▁` on BOTH renderers.
     //    - Turn-end Jinja seam (`"ab"` before added `<|im_end|>`): MUST preserve split `[a, b]`!
     {
-        let tok = make_with_norm(Prepend::new("\u{2581}".to_string()).into());
+        let tok = make_with_norm(serde_json::json!({ "type": "Prepend", "prepend": "\u{2581}" }));
         let id_a = tok.inner().token_to_id(&byte_level_str("a")).unwrap();
         let id_b = tok.inner().token_to_id(&byte_level_str("b")).unwrap();
         check_both("Prepend partial suffix", &tok, &[id_a, id_b], "abcd", None);
@@ -1903,7 +1860,7 @@ fn normalizer_seam_parity_for_jinja_and_inkling2() {
 
     // 4a. Replace("00", "X"): `"ab0"` extended to `"ab00"` MUST rewrite to `"abX"` on BOTH renderers.
     {
-        let tok = make_with_norm(Replace::new("00", "X").unwrap().into());
+        let tok = make_with_norm(replace("00", "X"));
         let id_a = tok.inner().token_to_id(&byte_level_str("a")).unwrap();
         let id_b = tok.inner().token_to_id(&byte_level_str("b")).unwrap();
         let id_0 = tok.inner().token_to_id(&byte_level_str("0")).unwrap();
@@ -1919,7 +1876,7 @@ fn normalizer_seam_parity_for_jinja_and_inkling2() {
     // 4b. Replace("0c", "X"): `"ab"` extended to `"abcd"` has NO `"0c"` in the real text,
     //     so BOTH renderers MUST preserve split `[a, b]` (no synthetic-sentinel false positive!).
     {
-        let tok = make_with_norm(Replace::new("0c", "X").unwrap().into());
+        let tok = make_with_norm(replace("0c", "X"));
         let id_a = tok.inner().token_to_id(&byte_level_str("a")).unwrap();
         let id_b = tok.inner().token_to_id(&byte_level_str("b")).unwrap();
         check_both(
@@ -1932,17 +1889,14 @@ fn normalizer_seam_parity_for_jinja_and_inkling2() {
     }
 
     // 5. Normalized added token (`normalized: true`) with left `Strip`:
-    //    In `tokenizers` 0.23.2, normalized added tokens do NOT split the input
+    //    Normalized added tokens do NOT split the input
     //    before normalization. Extending `ab<mark>` to `ab<mark> cd` must NOT
     //    encode `" cd"` alone and drop its interior space.
     {
-        let base = build_drift_bpe_tokenizer(SIMPLE_CHATML_TEMPLATE, &[("a", "b")]);
-        let mut raw = (*base.inner()).clone();
-        raw.with_normalizer(Some(Strip::new(true, false))).unwrap();
-        raw.add_tokens([AddedToken::from("<mark>", false).normalized(true)])
-            .unwrap();
-        let tok =
-            Qwen3Tokenizer::from_tokenizer(raw, Some(SIMPLE_CHATML_TEMPLATE.to_string())).unwrap();
+        let spec = drift_bpe_spec(&[("a", "b")])
+            .normalizer(strip(true, false))
+            .added_tokens([AddedToken::from("<mark>", false).normalized(true)]);
+        let tok = wrap_spec(spec, SIMPLE_CHATML_TEMPLATE);
         let id_a = tok.inner().token_to_id(&byte_level_str("a")).unwrap();
         let id_b = tok.inner().token_to_id(&byte_level_str("b")).unwrap();
         let id_mark = tok.inner().token_to_id("<mark>").unwrap();
@@ -1991,11 +1945,8 @@ fn normalizer_seam_parity_for_jinja_and_inkling2() {
     //    prompt-to-generation join so Turn 2 keeps `\n`.
     {
         const NL_CHATML_TEMPLATE: &str = "{% for message in messages %}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
-        let base = build_drift_bpe_tokenizer(NL_CHATML_TEMPLATE, &[("a", "b")]);
-        let mut raw = (*base.inner()).clone();
-        raw.with_normalizer(Some(Strip::new(false, true))).unwrap();
-        let tok =
-            Qwen3Tokenizer::from_tokenizer(raw, Some(NL_CHATML_TEMPLATE.to_string())).unwrap();
+        let spec = drift_bpe_spec(&[("a", "b")]).normalizer(strip(false, true));
+        let tok = wrap_spec(spec, NL_CHATML_TEMPLATE);
         let id_a = tok.inner().token_to_id(&byte_level_str("a")).unwrap();
         let id_b = tok.inner().token_to_id(&byte_level_str("b")).unwrap();
         let im_end = tok.im_end_id().unwrap();
@@ -2028,16 +1979,14 @@ fn normalizer_seam_parity_for_jinja_and_inkling2() {
     //    Each piece fits individually within `max_length`, but their sum exceeds it.
     //    Warm replay must fail open to cold encoding so it never exceeds `max_length`.
     {
-        let base = build_drift_bpe_tokenizer(SIMPLE_CHATML_TEMPLATE, &[("a", "b")]);
-        let mut raw = (*base.inner()).clone();
         let limit = 48usize;
-        raw.with_truncation(Some(tokenizers::TruncationParams {
-            max_length: limit,
-            ..Default::default()
-        }))
-        .unwrap();
-        let tok =
-            Qwen3Tokenizer::from_tokenizer(raw, Some(SIMPLE_CHATML_TEMPLATE.to_string())).unwrap();
+        let spec = drift_bpe_spec(&[("a", "b")]).truncation(serde_json::json!({
+            "direction": "Right",
+            "max_length": limit,
+            "strategy": "LongestFirst",
+            "stride": 0,
+        }));
+        let tok = wrap_spec(spec, SIMPLE_CHATML_TEMPLATE);
         let id_a = tok.inner().token_to_id(&byte_level_str("a")).unwrap();
         let id_b = tok.inner().token_to_id(&byte_level_str("b")).unwrap();
         let im_end = tok.im_end_id().unwrap();
@@ -2632,12 +2581,12 @@ fn seeded_prefix_only_scoring_skips_losing_materializations_and_reuses_verified_
         );
     }
 
-    // Part 2: Non-ByteLevel tokenizer (`Metaspace` with `PrependScheme::First`):
+    // Part 2: Non-ByteLevel tokenizer (`Metaspace` with `"first"`):
     // must NOT apply the ByteLevel prefix-skip shortcut (which would wrongly
     // strip leading `▁` on a mid-sequence token), yet still stop at
     // divergence and materialize only the winning seed.
     {
-        let tok = build_metaspace_tokenizer(PrependScheme::First);
+        let tok = build_metaspace_tokenizer("first");
         assert!(!is_context_free_byte_level_decoder(tok.inner()));
         let id_a = tok.inner().token_to_id("a").unwrap();
         let id_b = tok.inner().token_to_id("b").unwrap();
@@ -2646,7 +2595,7 @@ fn seeded_prefix_only_scoring_skips_losing_materializations_and_reuses_verified_
         let derived_salt = 0x5EED_0002u64;
 
         // Plain Metaspace prompts using in-vocab chars (`c`, `b`, `a`, ` `)
-        // starting with `▁` as token 0 so `PrependScheme::First` round-trips
+        // starting with `▁` as token 0 so `"first"` round-trips
         // cleanly while mid-sequence `▁` / `▁a` keep their leading space.
         let shared_preamble = "c ".repeat(40);
         let p_a = tok

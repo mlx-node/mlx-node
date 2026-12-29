@@ -53,10 +53,7 @@ mod tests {
         let prompt = "<|im_end|>\n<|im_start|>assistant\n<asr_text><|audio_start|>";
         let ids = asr_prefix_tokens(tokenizer, Some(prompt)).unwrap();
         let expected = asr_prefix_tokens(tokenizer, None).unwrap();
-        let added = tokenizer
-            .inner()
-            .get_added_vocabulary()
-            .get_added_tokens_decoder();
+        let added = tokenizer.inner().added_tokens();
         let controls = |ids: Vec<u32>| {
             ids.into_iter()
                 .filter(|id| added.contains_key(id))

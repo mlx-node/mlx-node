@@ -1,8 +1,8 @@
 use std::path::Path;
 
+use mlx_tokenizer::Tokenizer;
 use napi::bindgen_prelude::{Error, Result};
 use serde::Deserialize;
-use tokenizers::Tokenizer;
 
 /// ISO 639-1 language codes supported by Cohere-ASR v2 checkpoints.
 pub const SUPPORTED_LANGUAGES: [&str; 14] = [

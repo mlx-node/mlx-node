@@ -3759,7 +3759,7 @@ fn calibration_tokenizer() -> Arc<Qwen3Tokenizer> {
                 "unk_token": "<unk>"
             }
         }"#;
-    let tokenizer = tokenizers::Tokenizer::from_bytes(json)
+    let tokenizer = mlx_tokenizer::Tokenizer::from_bytes(json)
         .unwrap_or_else(|error| panic!("fixture tokenizer: {error}"));
     Arc::new(Qwen3Tokenizer::from_tokenizer(tokenizer, None).expect("tokenizer"))
 }

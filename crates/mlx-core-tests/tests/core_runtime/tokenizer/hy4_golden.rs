@@ -7,8 +7,8 @@
 use minijinja::value::Serde as JinjaSerde;
 use minijinja::{Environment, syntax::SyntaxConfig};
 use mlx_core::tokenizer::*;
+use mlx_tokenizer::Tokenizer;
 use serde_json::json;
-use tokenizers::Tokenizer;
 
 const DIR: &str = "src/tokenizer/fixtures/hf/hy-v4-flash-09a8ba8fb355";
 const TEMPLATE: &str = include_str!(

@@ -33,7 +33,7 @@ fn tiny_inner() -> mlx_core::models::deepseek_v41::chat::Inner {
     .unwrap();
     let g = parse_gguf(&path).unwrap();
     let json = embedded_gpt2_tokenizer_json(&g.metadata).unwrap().unwrap();
-    let tok = tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
+    let tok = mlx_tokenizer::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
     let tok =
         mlx_core::tokenizer::Qwen3Tokenizer::from_tokenizer(tok, Some(chat_template_fixture()))
             .unwrap();

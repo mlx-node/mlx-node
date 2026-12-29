@@ -426,36 +426,33 @@ fn thinker_chat_template() -> String {
 }
 
 fn build_synthetic_tokenizer() -> (Arc<Qwen3Tokenizer>, i32, i32, i32, i32, i32) {
-    use tokenizers::{AddedToken, Tokenizer, pre_tokenizers::byte_level::ByteLevel};
+    use mlx_tokenizer::{AddedToken, TokenizerSpec, byte_level, byte_level_alphabet};
 
-    let vocab: serde_json::Map<String, serde_json::Value> = ByteLevel::alphabet()
-        .into_iter()
+    let vocab: serde_json::Map<String, serde_json::Value> = byte_level_alphabet()
+        .iter()
         .enumerate()
         .map(|(id, c)| (c.to_string(), serde_json::json!(id)))
         .collect();
-    let model: tokenizers::models::bpe::BPE = serde_json::from_str(
-        &serde_json::json!({
-            "type": "BPE",
-            "vocab": vocab,
-            "merges": []
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let mut tok = Tokenizer::new(model);
-    tok.with_pre_tokenizer(Some(ByteLevel::new(false, true, true)));
-    tok.with_decoder(Some(ByteLevel::default()));
-    tok.add_tokens([
-        AddedToken::from("<|endoftext|>", true),
-        AddedToken::from("<|im_start|>", true),
-        AddedToken::from("<|im_end|>", true),
-        AddedToken::from("<think>", false),
-        AddedToken::from("</think>", false),
-        AddedToken::from(AUDIO_START_TOKEN, true),
-        AddedToken::from(AUDIO_END_TOKEN, true),
-        AddedToken::from(AUDIO_PAD_TOKEN, true),
-    ])
-    .unwrap();
+    let model = serde_json::json!({
+        "type": "BPE",
+        "vocab": vocab,
+        "merges": []
+    });
+    let tok = TokenizerSpec::new(model)
+        .pre_tokenizer(byte_level(true))
+        .decoder(byte_level(true))
+        .added_tokens([
+            AddedToken::from("<|endoftext|>", true),
+            AddedToken::from("<|im_start|>", true),
+            AddedToken::from("<|im_end|>", true),
+            AddedToken::from("<think>", false),
+            AddedToken::from("</think>", false),
+            AddedToken::from(AUDIO_START_TOKEN, true),
+            AddedToken::from(AUDIO_END_TOKEN, true),
+            AddedToken::from(AUDIO_PAD_TOKEN, true),
+        ])
+        .build()
+        .unwrap();
 
     let pad_id = tok.token_to_id("<|endoftext|>").unwrap() as i32;
     let eos_id = tok.token_to_id("<|im_end|>").unwrap() as i32;

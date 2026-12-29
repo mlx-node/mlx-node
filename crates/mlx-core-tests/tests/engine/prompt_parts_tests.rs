@@ -57,7 +57,8 @@ fn fixture_tokenizer(template: &str) -> Qwen3Tokenizer {
             "unk_token": "<unk>"
         }
     });
-    let tokenizer = tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
+    let tokenizer =
+        mlx_tokenizer::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
     Qwen3Tokenizer::from_tokenizer(tokenizer, Some(template.to_string())).unwrap()
 }
 

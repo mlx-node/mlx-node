@@ -9,9 +9,9 @@ use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Instant;
 
 use image::RgbImage;
+use mlx_tokenizer::Tokenizer;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tokenizers::Tokenizer;
 use uuid::Uuid;
 
 use crate::grammar::GrammarSpec;
@@ -889,7 +889,7 @@ fn typed_readout_record(
 
 fn single_token_id(tokenizer: &Tokenizer, text: &str) -> Option<u32> {
     let enc = tokenizer.encode(text, false).ok()?;
-    enc.get_ids().first().copied()
+    enc.ids().first().copied()
 }
 
 fn encode_base<B: ClairicBackend + ?Sized>(

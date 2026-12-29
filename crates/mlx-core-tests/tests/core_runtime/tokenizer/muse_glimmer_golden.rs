@@ -1100,34 +1100,27 @@ fn render_15_raw(ctx: &serde_json::Value) -> std::result::Result<String, String>
 }
 
 fn synthetic_muse_15_tokenizer() -> Qwen3Tokenizer {
-    use tokenizers::{
-        AddedToken, Tokenizer, models::bpe::BPE, pre_tokenizers::byte_level::ByteLevel,
-    };
+    use mlx_tokenizer::{AddedToken, TokenizerSpec, byte_level, byte_level_alphabet};
 
-    let vocab: serde_json::Map<String, serde_json::Value> = ByteLevel::alphabet()
-        .into_iter()
+    let vocab: serde_json::Map<String, serde_json::Value> = byte_level_alphabet()
+        .iter()
         .enumerate()
         .map(|(id, c)| (c.to_string(), serde_json::json!(id)))
         .collect();
-    let model: BPE = serde_json::from_str(
-        &serde_json::json!({
-            "type": "BPE",
-            "vocab": vocab,
-            "merges": []
-        })
-        .to_string(),
-    )
-    .expect("synthetic BPE model must parse");
-    let mut tokenizer = Tokenizer::new(model);
-    tokenizer.with_pre_tokenizer(Some(ByteLevel::new(false, true, true)));
-    tokenizer.with_decoder(Some(ByteLevel::default()));
-    let added: Vec<AddedToken> = MUSE_GLIMMER_CONTROL_MARKERS
+    let model = serde_json::json!({
+        "type": "BPE",
+        "vocab": vocab,
+        "merges": []
+    });
+    let added = MUSE_GLIMMER_CONTROL_MARKERS
         .iter()
-        .map(|&marker| AddedToken::from(marker, true))
-        .collect();
-    tokenizer
-        .add_tokens(added)
-        .expect("Muse-Glimmer control markers must register");
+        .map(|&marker| AddedToken::from(marker, true));
+    let tokenizer = TokenizerSpec::new(model)
+        .pre_tokenizer(byte_level(true))
+        .decoder(byte_level(true))
+        .added_tokens(added)
+        .build()
+        .expect("synthetic Muse-Glimmer tokenizer must load");
     Qwen3Tokenizer::from_tokenizer(tokenizer, Some(MUSE_GLIMMER_15_TEMPLATE.to_string()))
         .expect("synthetic Muse-Glimmer 1.5 tokenizer must construct")
 }

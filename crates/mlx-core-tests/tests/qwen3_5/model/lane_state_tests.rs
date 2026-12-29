@@ -100,7 +100,7 @@ fn tokenizer() -> Arc<Qwen3Tokenizer> {
             }}
         }}"#
     );
-    let tokenizer = tokenizers::Tokenizer::from_bytes(json.as_bytes())
+    let tokenizer = mlx_tokenizer::Tokenizer::from_bytes(json.as_bytes())
         .unwrap_or_else(|error| panic!("fixture tokenizer: {error}"));
     Arc::new(
         Qwen3Tokenizer::from_tokenizer(

@@ -6,7 +6,7 @@ use mlx_core::models::clairic::head::{
     ClairicHead, ClairicHeadConfig, DATE_WIDTH, GROUP_CLASSES, MAX_SPAN, NUMBER_GROUPS,
     NUMBER_WIDTH, PredictionViews, TIME_WIDTH, TRIM_CLASSES, decoded_outputs_from_head,
 };
-use tokenizers::Tokenizer;
+use mlx_tokenizer::Tokenizer;
 
 mod tests {
     use super::*;
