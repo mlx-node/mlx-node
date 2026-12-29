@@ -11,7 +11,7 @@ export interface TokenDay {
   /** cached + input + output. */
   tokens: number;
   cached: number;
-  /** Prompt tokens net of the cached prefix (NET_INPUT_SQL). */
+  /** Prompt tokens net of the cached prefix (`netInput` in `turn-math.ts`). */
   input: number;
   /** Includes `reasoning`. */
   output: number;

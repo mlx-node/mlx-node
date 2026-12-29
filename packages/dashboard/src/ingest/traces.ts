@@ -6,6 +6,7 @@ import { eq, isNotNull } from 'drizzle-orm';
 import type { DashboardDb } from '../db/open.js';
 import { traceFiles, traces } from '../db/schema.js';
 import { metricsTraceDir } from '../paths.js';
+import { dropFileTotals, foldTraces, pendingRows, transaction } from '../trace-totals/store.js';
 import {
   liveSourceNames,
   parseJsonObjectLine,
@@ -21,6 +22,9 @@ export interface TraceIngestResult {
   /** Human-readable notes for a pass that was skipped (unreadable trace root). */
   warnings: string[];
 }
+
+/** Rows a pass adds to the totals; more are left to the worker's fill, which works in short steps. */
+const FOLD_ROWS = 5000;
 
 /** Structural view of a `MetricsTraceRecord` line (v1 or v2). Read defensively. */
 type ParsedTrace = Record<string, unknown>;
@@ -817,10 +821,13 @@ export async function ingestTraces(dash: DashboardDb, dir?: string): Promise<Tra
     // reconciliation the non-empty path does, against an empty live set, so
     // deleting the dir never leaves ingested rows visible forever. Rows with a
     // NULL source_file predate tracking and are left untouched.
-    db.delete(traces).where(isNotNull(traces.sourceFile)).run();
-    // No live files means no valid watermarks; clear them so a recreated dir is
-    // re-ingested from scratch and the table never tracks vanished files.
-    db.delete(traceFiles).run();
+    transaction(sqlite, 'BEGIN', () => {
+      db.delete(traces).where(isNotNull(traces.sourceFile)).run();
+      dropFileTotals(sqlite, null);
+      // No live files means no valid watermarks; clear them so a recreated dir is
+      // re-ingested from scratch and the table never tracks vanished files.
+      db.delete(traceFiles).run();
+    });
     return { files, records, pruned: 0, warnings };
   }
 
@@ -877,8 +884,11 @@ export async function ingestTraces(dash: DashboardDb, dir?: string): Promise<Tra
   const marks = new Map<string, JsonlMark>();
   for (const row of db.select().from(traceFiles).all()) {
     if (!liveFiles.has(row.name)) {
-      db.delete(traces).where(eq(traces.sourceFile, row.name)).run();
-      db.delete(traceFiles).where(eq(traceFiles.name, row.name)).run();
+      transaction(sqlite, 'BEGIN', () => {
+        db.delete(traces).where(eq(traces.sourceFile, row.name)).run();
+        dropFileTotals(sqlite, row.name);
+        db.delete(traceFiles).where(eq(traceFiles.name, row.name)).run();
+      });
       continue;
     }
     marks.set(row.name, {
@@ -910,7 +920,10 @@ export async function ingestTraces(dash: DashboardDb, dir?: string): Promise<Tra
     sqlite.exec('BEGIN');
     let fileRecords = 0;
     try {
-      if (increment.mode === 'replace') db.delete(traces).where(eq(traces.sourceFile, name)).run();
+      if (increment.mode === 'replace') {
+        db.delete(traces).where(eq(traces.sourceFile, name)).run();
+        dropFileTotals(sqlite, name);
+      }
       for (const line of increment.lines) {
         const parsed = parseJsonObjectLine(line);
         if (parsed === null) continue;
@@ -936,6 +949,14 @@ export async function ingestTraces(dash: DashboardDb, dir?: string): Promise<Tra
       sqlite.exec('ROLLBACK');
       continue;
     }
+  }
+
+  // A row in no total yet is still read as a raw row, so a failed step (another process holds the database) costs time
+  // and no numbers.
+  try {
+    if (pendingRows(sqlite) <= FOLD_ROWS) foldTraces(sqlite, FOLD_ROWS);
+  } catch (err) {
+    warnings.push(`trace totals: ${String(err)}`);
   }
 
   return { files, records, pruned: 0, warnings };

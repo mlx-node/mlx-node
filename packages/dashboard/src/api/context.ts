@@ -100,6 +100,8 @@ export interface WorkerApiContext extends ApiPaths {
   exportDir?: string;
   /** Export for debug's snapshots, between the scan and the save. */
   exportSnapshots?: SnapshotStore;
+  /** Resolves when the trace totals hold all but a few rows. Absent where nothing fills them in the background. */
+  traceTotalsSettled?: () => Promise<void>;
 }
 
 /** What the Engine page asks of the app's inference engine. */

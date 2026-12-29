@@ -533,7 +533,7 @@ cache, the SSD state tier its trace row carries as `stateTier`: on when `persist
 engine runs, the line names the one it reads.
 Every trace number on the page (this line, the hit / miss trend, the excluded buckets and the health counters) covers
 the last 30 local days, today included: `CACHE_TREND_WINDOW_DAYS` in `src/api/handlers/cache.ts`, sent as
-`scope.trendWindowDays`. Trace rows are kept forever, so the bound is in the queries themselves.
+`scope.trendWindowDays`. They come from the [trace totals](#trace-totals), by local day.
 Neither the switch nor the turn counts prove a write: a turn with the tier on may write nothing. The written side is
 the rest of the page (bytes and blocks on disk, restores).
 
@@ -573,16 +573,16 @@ it (`?turn=<traceId>`, answered by `/metrics/turns?traceId=`). It is the only us
 
 Where the numbers come from:
 
-| Number                                                                      | Source                                                                                                 |
-| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| Turn counts, tokens, latency, speed, failures                               | trace records (`traces` table). Percentiles are nearest-rank, computed in JS on the database worker    |
-| Token activity (Overview)                                                   | trace records, all of them: per-day totals that the database worker keeps in memory between calls      |
-| Speculation (MTP) acceptance                                                | the MTP fields of trace records with `outcome = 'ok'`                                                  |
-| Memory, busy time, time by phase, output rate, batch size, loads, processes | the runtime series (`runtime_*` tables)                                                                |
-| Anything labelled "now" or "live"                                           | the live channel (heartbeat files + `desktop/supervisor.json`), never the index                        |
-| Cold-tier usage and objects                                                 | a scan of the cold-tier directory on each `/cache` call                                                |
-| Model caches                                                                | a walk of each `prefix-cache/<namespace>` folder per `/cache/prefix` call, ≤ 20,000 entries or 250 ms. |
-| Sessions and transcripts                                                    | the session folders, read on each call                                                                 |
+| Number                                                                      | Source                                                                                                                      |
+| --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Turn counts, tokens, latency, speed, failures                               | trace records (`traces` table), read through the [trace totals](#trace-totals). Percentiles are nearest-rank and within 1 % |
+| Token activity (Overview)                                                   | trace records, all of them, through the trace totals                                                                        |
+| Speculation (MTP) acceptance                                                | the MTP fields of trace records with `outcome = 'ok'`                                                                       |
+| Memory, busy time, time by phase, output rate, batch size, loads, processes | the runtime series (`runtime_*` tables)                                                                                     |
+| Anything labelled "now" or "live"                                           | the live channel (heartbeat files + `desktop/supervisor.json`), never the index                                             |
+| Cold-tier usage and objects                                                 | a scan of the cold-tier directory on each `/cache` call                                                                     |
+| Model caches                                                                | a walk of each `prefix-cache/<namespace>` folder per `/cache/prefix` call, ≤ 20,000 entries or 250 ms.                      |
+| Sessions and transcripts                                                    | the session folders, read on each call                                                                                      |
 
 The Engine page's History part reads the work deltas of the runtime samples (see the work ledger under Runtime
 sampler). **Time by phase** stacks each bucket's lane-ms ÷ the bucket's length, so one lane busy the whole bucket is
@@ -988,17 +988,17 @@ The grid is `ui/src/components/arc-x/activity-terrain/`, adapted from the Arc Pr
 Weekly and Cumulative are one click away and not stored. The hover readout is a layer on `document.body`, because the
 Top view is shorter than the readout and `Panel` clips its content.
 
-| Word           | Rule                                                                                                                                                                         |
-| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Tokens         | cached + new input + output of a trace row (`cached_tokens`, `NET_INPUT_SQL`, `output_tokens`; reasoning is part of output), for every outcome. The total of Metrics > Usage |
-| Turn           | one trace row (one dispatch), any outcome                                                                                                                                    |
-| Longest turn   | the largest `duration_ms` of an `ok` row. Its day is the local day of its `ts`, the end of the dispatch, so a turn that crosses midnight belongs to the day it ended         |
-| Active day     | a local day with more than 0 tokens                                                                                                                                          |
-| Peak day       | the day with the most tokens; the newest wins a tie                                                                                                                          |
-| Longest streak | the longest run of consecutive active days; the newest run wins a tie                                                                                                        |
-| Current streak | the run that ends today; while today has no tokens yet, the run that ends yesterday; else 0                                                                                  |
-| Week           | Monday to Sunday, whatever the locale. The grid starts on the Monday 52 weeks before this week's Monday (`grid.start`), so today is in its last column                       |
-| Day            | the local date of `ts` in the zone of the database worker (SQLite `'localtime'`, the rule of the `day` bucket). After a zone change, old rows group by the new zone          |
+| Word           | Rule                                                                                                                                                                    |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tokens         | cached + new input + output of a trace row (`cached_tokens`, `netInput`, `output_tokens`; reasoning is part of output), for every outcome. The total of Metrics > Usage |
+| Turn           | one trace row (one dispatch), any outcome                                                                                                                               |
+| Longest turn   | the largest `duration_ms` of an `ok` row. Its day is the local day of its `ts`, the end of the dispatch, so a turn that crosses midnight belongs to the day it ended    |
+| Active day     | a local day with more than 0 tokens                                                                                                                                     |
+| Peak day       | the day with the most tokens; the newest wins a tie                                                                                                                     |
+| Longest streak | the longest run of consecutive active days; the newest run wins a tie                                                                                                   |
+| Current streak | the run that ends today; while today has no tokens yet, the run that ends yesterday; else 0                                                                             |
+| Week           | Monday to Sunday, whatever the locale. The grid starts on the Monday 52 weeks before this week's Monday (`grid.start`), so today is in its last column                  |
+| Day            | the local date of `ts` in the zone of the database worker (SQLite `'localtime'`, the rule of the `day` bucket). After a zone change, old rows group by the new zone     |
 
 The answer (`TokenActivity` in `ui/src/lib/types.ts`) lists only the days that have rows, from `grid.start` through
 `today`; a day that is not listed has 0 tokens. `before` is the token total of every day before `grid.start`, so the
@@ -1007,10 +1007,8 @@ the days before it as not recorded, which is not the same as 0. Rows with no tim
 dated after today (a clock that was set ahead) is left out until its day comes. The rules are pure functions in
 `src/api/token-activity-rules.ts`.
 
-One grouped scan over every row gives the per-day totals, and the database worker keeps them in memory. A later call
-reads only the rows with a larger `id` (an AUTOINCREMENT key, so a new row always has one, whatever its `ts`). When
-the row count shows a delete (a trace file that vanished or was rewritten), or the zone changed, it scans again. On a
-synthetic index of 1,000,000 rows the scan took 0.52 s and a call after it 4 ms.
+The per-day totals come from the [trace totals](#trace-totals), so the answer costs the same with a few thousand rows
+and with millions.
 
 Trace JSONL is never pruned, so this history only grows: about 120 MB, 80k rows and 1,450 files a year (30 days on one
 machine: 10 MB, 6,600 rows, 119 files). Every ingest pass lists and stats each trace file, and a schema bump or a
@@ -4422,7 +4420,7 @@ created ──waitMs──► pickup ──[ queued | slot | prepare ]*──►
 The phase bars and the turn drawer place them as `wait` (bounded by duration − time to first token), then `slot` and
 `prepare` inside the time to first token before the prefill; Setup is what is left of it. A turn that never had a
 first token keeps its slot and prepare time in the rest of its duration. The parts never pass the turn's total
-(`api/sql.ts` `PHASE_SQL` and `turnPhases` agree row by row). The drawer lists Model busy, Waiting for a slot and
+(`phaseTimes` in `api/turn-math.ts` and `turnPhases` agree row by row). The drawer lists Model busy, Waiting for a slot and
 Preparing under Speed when the record has them and they are above 0, and "GPU kernels created: n (time)" under the
 details when the turn created any.
 
@@ -4440,14 +4438,14 @@ details when the turn created any.
              setupMs = ttftMs − prefillMs − slotMs − prepareMs = part a + part b
 ```
 
-| Name            | Meaning                                                                                                                                                                                                                                |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ttftMs`        | `generation_start` to the first token emitted. Shown as First token                                                                                                                                                                    |
-| `prefillTokens` | Tokens the prefill window processed (native `ChatStreamProgress.prefillTotal`, the cached prefix excluded)                                                                                                                             |
-| `prefillMs`     | `begin_prefill()` to the first token sampled (native `prefillElapsedMs`, frozen at the first token)                                                                                                                                    |
-| Setup           | `ttftMs − prefillMs − slotMs − prepareMs`, bounded as above (`SETUP_MS_SQL`): prefix lookup, cache restore, allocation before the prefill, or only the wait behind other requests once `prepareMs` > 0; the first decode step after it |
-| Prefill speed   | `prefillTokens × 1000 / prefillMs`, only from `PREFILL_MIN_TOKENS` = 256 tokens up (`src/prefill-rule.ts`)                                                                                                                             |
-| To first token  | `ttftMs` of a turn without a prefill window: setup and prefill cannot be told apart                                                                                                                                                    |
+| Name            | Meaning                                                                                                                                                                                                                                                 |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ttftMs`        | `generation_start` to the first token emitted. Shown as First token                                                                                                                                                                                     |
+| `prefillTokens` | Tokens the prefill window processed (native `ChatStreamProgress.prefillTotal`, the cached prefix excluded)                                                                                                                                              |
+| `prefillMs`     | `begin_prefill()` to the first token sampled (native `prefillElapsedMs`, frozen at the first token)                                                                                                                                                     |
+| Setup           | `ttftMs − prefillMs − slotMs − prepareMs`, bounded as above (`setupMs` in `api/turn-math.ts`): prefix lookup, cache restore, allocation before the prefill, or only the wait behind other requests once `prepareMs` > 0; the first decode step after it |
+| Prefill speed   | `prefillTokens × 1000 / prefillMs`, only from `PREFILL_MIN_TOKENS` = 256 tokens up (`src/prefill-rule.ts`)                                                                                                                                              |
+| To first token  | `ttftMs` of a turn without a prefill window: setup and prefill cannot be told apart                                                                                                                                                                     |
 
 The server reads the window from the stream handle's progress snapshot at the terminal event and writes both fields
 for an `ok` streamed turn only. Non-streamed turns (no progress handle), paths that never call `begin_prefill`, failed
@@ -4529,6 +4527,46 @@ no valid session) and the index `idx_traces_client_session_ts` (`client_session`
 shape again (`src/ingest/traces.ts`); version 16 added `prompt_system`, `prompt_tools`, `prompt_user`,
 `prompt_thinking`, `prompt_text`, `prompt_tool_calls`, `prompt_tool_results` and `prompt_images`, kept only when all
 eight are whole counts that sum to `prompt_tokens`, else all NULL.
+
+#### Trace totals
+
+The pages read ranges of up to 30 days, and Models and Token activity read every row. With millions of rows a scan takes
+half a minute and blocks the one database thread, so these handlers read totals that are added up once
+(`src/trace-totals/`): Models, Summary, Timeseries, Distributions, Speculative, the count of the turns list, Token
+activity and the trace numbers of the Cache page. A page of failed or cancelled turns is found through a small table of
+their ids, because they are rare. Other pages of the turns list, Context calls, Session prefill, the runtime series and
+Export for debug read rows.
+
+```
+ traces ──fold──► trace_totals        by 5 min · 1 h · 4 h · 1 day, model, trace file
+   │              trace_cold_totals   by the same spans, cache root, trace file
+   │              trace_failures      id, time, model, outcome and file of each turn that is not ok
+   │              trace_totals_state  version, folded_id
+   │
+   └─ rows past folded_id, and the ends of a range that cut a 5-minute slot: read raw, through the same code
+```
+
+- **The mark.** The totals hold exactly the rows with `id <= folded_id`. A step adds the next rows and moves the mark in
+  one transaction, so a crash loses or doubles nothing. Rows past the mark are read raw, so an answer is complete at any
+  moment.
+- **Deletes.** Every total and every failure names its trace file. A file that vanished or was rewritten takes its totals along in the
+  transaction that deletes its rows.
+- **Spans.** A range uses the widest spans that fit in it and in one bucket. Every time zone's hours and days start on a
+  5-minute slot, so local hours, local days and clock changes come out as in a scan.
+- **Percentiles.** Values are kept in bins 1 % wide, each with its count and sum, and a percentile is the mean of the bin
+  that holds its rank: within 1 % of the exact nearest rank, and exact when the bin holds one value. The histogram edges
+  are bin edges, so histograms are exact. Counts, sums and maxima are exact.
+- **Version.** The totals have a version of their own, a hash of their tables, columns and bins plus `REVISION` in
+  `store.ts`. Another version rebuilds only the totals, from `traces`; `SCHEMA_VERSION` is not involved. Raise `REVISION`
+  when the math of a cell changes (a test fails until then). At open the row count is checked too: an older app version
+  deletes rows without their totals.
+- **The first fill** (after an update, or a new version) runs in the database worker in steps of about 25 ms between
+  calls, about 40 s for 4.5 million rows, and goes on after a restart. The calls above wait for it, up to 25 s, and then
+  answer `E_UNAVAILABLE` with the reason `totals-filling`; the page's client asks again, so its skeleton stays. Other
+  calls are answered at once.
+
+The totals take 6 MB for one real history of 4.5 million rows that lie in few slots, and about a third of the database
+for 14 models busy in every slot of 120 days.
 
 Ingest runs on boot, then every 30 s, after a finished turn (see the live channel) and on `POST /api/ingest`. It reads
 only the tail appended since the last read of each file. Runtime series files older than 14 days are pruned after

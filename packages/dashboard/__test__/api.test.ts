@@ -38,7 +38,6 @@ import { CACHE_TREND_WINDOW_DAYS } from '../src/api/handlers/cache.js';
 import { probeHostGpu } from '../src/api/handlers/host.js';
 import type { RuntimeSeries as WorkerSeries } from '../src/api/handlers/runtime.js';
 import type { TokenActivity as WorkerTokenActivity } from '../src/api/handlers/token-activity.js';
-import { quantilesOf } from '../src/api/quantiles.js';
 import { ROUTES } from '../src/api/routes.js';
 import { CodingAgentsService } from '../src/coding-agents.js';
 import { openDashboardDb } from '../src/db/open.js';
@@ -437,7 +436,6 @@ describe('dashboard api — metrics', () => {
         .all() as Array<{ g: string; n: number; p05: number; p50: number; p95: number }>;
       expect(rows).toHaveLength(3);
       for (const row of rows) {
-        expect(quantilesOf(values[row.g])).toEqual({ n: row.n, p05: row.p05, p50: row.p50, p95: row.p95 });
         const body = await get<{ latency: { ttftMs: Q } }>(`/api/metrics/summary?model=${row.g}`);
         expect(body.latency.ttftMs).toEqual({ n: row.n, p05: row.p05, p50: row.p50, p95: row.p95 });
       }
@@ -1126,8 +1124,7 @@ describe('dashboard api — token activity', () => {
     expect(body.before + body.days.reduce((sum, d) => sum + d.tokens, 0)).toBe(body.stats.lifetime.tokens);
   });
 
-  // The handler keeps per-day totals between calls and reads only rows with a newer id; a delete makes it start over.
-  it('folds rows added between calls, of any age, and starts over after a delete', async () => {
+  it('counts rows added between calls, of any age, and drops the rows of a deleted file', async () => {
     const day = localDayAt(-3, 10);
     const today = Math.max(localDayAt(0), Date.now() - 60_000);
     writeFileSync(

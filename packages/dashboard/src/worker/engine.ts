@@ -13,6 +13,7 @@ import { ingestRuntime } from '../ingest/runtime.js';
 import { ingestTraces } from '../ingest/traces.js';
 import { metricsContextDir } from '../paths.js';
 import { closePrefixCacheWalks } from '../prefix-cache.js';
+import { TotalsFill } from '../trace-totals/fill.js';
 import type { DbWorkerBootstrap } from './protocol.js';
 
 export interface DbWorkerEngineCall {
@@ -53,6 +54,7 @@ export function createDbWorkerEngine(boot: DbWorkerBootstrap): DbWorkerEngine {
   const composerDir = join(dirname(chatIndexPath), 'composer');
 
   const dash = openDashboardDb(dbPath);
+  const fill = new TotalsFill(dash.sqlite);
 
   // Serialize ingests so overlapping timer/boot/manual runs never interleave
   // SQLite transactions. `doIngest` never throws, so a failed run cannot poison
@@ -80,7 +82,7 @@ export function createDbWorkerEngine(boot: DbWorkerBootstrap): DbWorkerEngine {
   });
 
   const runIngest = (): Promise<IngestSummary> => {
-    ingestChain = ingestChain.then(doIngest);
+    ingestChain = ingestChain.then(() => fill.during(doIngest));
     return ingestChain;
   };
 
@@ -114,6 +116,7 @@ export function createDbWorkerEngine(boot: DbWorkerBootstrap): DbWorkerEngine {
     composerDir,
     exportDir,
     exportSnapshots: new SnapshotStore(),
+    traceTotalsSettled: () => fill.settled(),
   };
 
   sweepTombstones(ctx.agentSessions.sessionsRoot, browserShotsDir);
@@ -126,13 +129,15 @@ export function createDbWorkerEngine(boot: DbWorkerBootstrap): DbWorkerEngine {
       try {
         // A constant, trusted base: only the path + query of `message.path` are used.
         const url = new URL(message.path, 'http://localhost');
-        return await dispatchWorker(ctx, {
-          method: message.method,
-          pathname: url.pathname,
-          query: url.searchParams,
-          body: message.body,
-          ...(message.bodyError !== undefined ? { bodyError: message.bodyError } : {}),
-        });
+        return await fill.during(() =>
+          dispatchWorker(ctx, {
+            method: message.method,
+            pathname: url.pathname,
+            query: url.searchParams,
+            body: message.body,
+            ...(message.bodyError !== undefined ? { bodyError: message.bodyError } : {}),
+          }),
+        );
       } catch (err) {
         return toFailure(err);
       }
@@ -142,6 +147,7 @@ export function createDbWorkerEngine(boot: DbWorkerBootstrap): DbWorkerEngine {
     async close(): Promise<void> {
       if (closed) return;
       closed = true;
+      fill.stop();
       await drainIngest();
       dash.close();
       closePrefixCacheWalks();

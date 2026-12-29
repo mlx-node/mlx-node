@@ -5,10 +5,12 @@ import { canonicalCacheRoot, coldTierRestoreFamilyList } from '@mlx-node/agent/c
 
 import { clearColdCache, coldCacheRoot, evictOlderThan, scanColdCache, scanStateTiersBatch } from '../../cache.js';
 import { canonicalFsRoot, isNamespaceName, NAMESPACES_MAX, ROOT_ENTRIES_MAX } from '../../prefix-cache.js';
+import { ColdCell, type ColdField } from '../../trace-totals/cells.js';
+import { metricsBuckets, readColdTier, type Group } from '../../trace-totals/read.js';
+import { NO_ROOT } from '../../trace-totals/store.js';
 import type { ApiPaths, ApiRequest, WorkerApiContext } from '../context.js';
-import { requireBody, toInt, toNum } from '../context.js';
+import { requireBody } from '../context.js';
 import { ApiError } from '../errors.js';
-import { bucketSql } from '../sql.js';
 import { prefixCacheRoots } from './prefix-cache.js';
 
 /** Local days the trend, the excluded buckets and the health counters cover: the Cache page's "last 30 days". */
@@ -39,26 +41,25 @@ export interface ColdTierHealth {
   sidecarInstalled: number;
 }
 
-function emptyColdTierHealth(): ColdTierHealth {
-  return {
-    enqueued: 0,
-    queueDrops: 0,
-    evictions: 0,
-    corruptions: 0,
-    corruptionsTotal: 0,
-    queueDropsTotal: 0,
-    writeErrors: 0,
-    writeErrorsTotal: 0,
-    restoreDeclines: 0,
-    sidecarCaptureReached: 0,
-    sidecarChainEmpty: 0,
-    sidecarBoundarySkips: 0,
-    sidecarAlreadyPersisted: 0,
-    sidecarEnqueued: 0,
-    sidecarQueueDrops: 0,
-    sidecarInstalled: 0,
-  };
-}
+/** The counters of {@link ColdTierHealth}: the totals use the same names. */
+const HEALTH_FIELDS = [
+  'enqueued',
+  'queueDrops',
+  'evictions',
+  'corruptions',
+  'corruptionsTotal',
+  'queueDropsTotal',
+  'writeErrors',
+  'writeErrorsTotal',
+  'restoreDeclines',
+  'sidecarCaptureReached',
+  'sidecarChainEmpty',
+  'sidecarBoundarySkips',
+  'sidecarAlreadyPersisted',
+  'sidecarEnqueued',
+  'sidecarQueueDrops',
+  'sidecarInstalled',
+] as const satisfies ReadonlyArray<ColdField & keyof ColdTierHealth>;
 
 interface StateTierCandidate {
   /** Canonical namespace folder; the trace join key when the writer recorded it canonically. */
@@ -149,7 +150,7 @@ function listOnDiskNamespaces(root: string): string[] {
 function stateTierCandidates(
   ctx: WorkerApiContext,
   scopeRoot: string,
-  since: number,
+  windowRoots: ReadonlySet<string>,
   now: number,
 ): StateTierCandidate[] {
   const roots = prefixCacheRoots(ctx, now);
@@ -195,26 +196,18 @@ function stateTierCandidates(
   }
 
   const knownPrefixRoots = new Set(roots.map((root) => root.canonical));
-  const traceRoots = ctx.dash.sqlite
-    .prepare(`SELECT DISTINCT cold_root AS root FROM traces WHERE ts >= ? AND cold_root IS NOT NULL`)
-    .all(since) as Array<{ root: unknown }>;
-  const latestModelStmt = ctx.dash.sqlite.prepare(
-    `SELECT ts, model, model_id FROM traces WHERE cold_root = ? ORDER BY ts DESC LIMIT 1`,
-  );
-  const latestModelFor = (coldRoot: string): { model: string | null; ts: number } => {
-    const last = latestModelStmt.get(coldRoot) as { ts?: unknown; model?: unknown; model_id?: unknown } | undefined;
-    if (last === undefined) return { model: null, ts: -Infinity };
-    const modelId = typeof last.model_id === 'string' && last.model_id.length > 0 ? last.model_id : null;
-    const model = modelId ?? (typeof last.model === 'string' && last.model.length > 0 ? last.model : null);
-    return { model, ts: toNum(last.ts) ?? -Infinity };
-  };
-  for (const row of traceRoots) {
-    if (typeof row.root !== 'string' || row.root.length === 0) continue;
-    const folder = canonicalFsRoot(row.root);
+  // All stored history: a folder on disk may have had its last turn before the window.
+  const history = readColdTier(ctx.dash.sqlite, { from: null, to: null }, null);
+  const latest = new Map(history.map(({ subject, cell }) => [subject, cell.latest]));
+  const latestModelFor = (coldRoot: string): { model: string | null; ts: number } =>
+    latest.get(coldRoot) ?? { model: null, ts: -Infinity };
+  for (const root of windowRoots) {
+    if (root.length === 0) continue;
+    const folder = canonicalFsRoot(root);
     const namespace = basename(folder);
     if (!isNamespaceName(namespace) || !knownPrefixRoots.has(dirname(folder))) continue;
-    const last = latestModelFor(row.root);
-    add(folder, namespace, last.model, last.ts, false, null, row.root);
+    const last = latestModelFor(root);
+    add(folder, namespace, last.model, last.ts, false, null, root);
   }
 
   for (const prefixRoot of roots) {
@@ -234,91 +227,49 @@ function stateTierCandidates(
   return [...byRoot.values()];
 }
 
+/** The groups of these `cold_root` spellings as one cell. */
+function coldCellOf(days: ReadonlyArray<Group<ColdCell>>, roots: ReadonlySet<string>): ColdCell {
+  const total = new ColdCell();
+  for (const { subject, cell } of days) if (roots.has(subject)) total.add(cell);
+  return total;
+}
+
+function countsOf<K extends ColdField>(cell: ColdCell, fields: readonly K[]): Record<K, number> {
+  return Object.fromEntries(fields.map((field) => [field, Math.trunc(cell.value(field))])) as Record<K, number>;
+}
+
+/** One point per local day that has rows of these roots, oldest first. */
 function trendForRoots(
-  ctx: WorkerApiContext,
-  roots: readonly string[],
-  since: number,
+  days: ReadonlyArray<Group<ColdCell>>,
+  roots: ReadonlySet<string>,
 ): Array<{ t: number; hits: number; misses: number; bytesWritten: number; bytesRestored: number }> {
-  if (roots.length === 0) return [];
-  const match = roots.length === 1 ? 'cold_root = ?' : `cold_root IN (${roots.map(() => '?').join(', ')})`;
-  return ctx.dash.sqlite
-    .prepare(
-      `SELECT ${bucketSql('day')} AS t,
-              COALESCE(SUM(cold_hits), 0) AS hits, COALESCE(SUM(cold_misses), 0) AS misses,
-              COALESCE(SUM(cold_bytes_written), 0) AS bytesWritten,
-              COALESCE(SUM(cold_bytes_restored), 0) AS bytesRestored
-       FROM traces WHERE ts >= ? AND ${match} GROUP BY t ORDER BY t`,
-    )
-    .all(since, ...roots)
-    .map((row) => ({
-      t: toInt(row.t),
-      hits: toInt(row.hits),
-      misses: toInt(row.misses),
-      bytesWritten: toInt(row.bytesWritten),
-      bytesRestored: toInt(row.bytesRestored),
-    }));
+  const byDay = new Map<number, ColdCell>();
+  for (const { t: key, subject, cell } of days) {
+    if (!roots.has(subject)) continue;
+    const t = typeof key === 'number' ? key : 0;
+    const total = byDay.get(t) ?? new ColdCell();
+    total.add(cell);
+    byDay.set(t, total);
+  }
+  return [...byDay]
+    .sort(([a], [b]) => a - b)
+    .map(([t, cell]) => ({ t, ...countsOf(cell, ['hits', 'misses', 'bytesWritten', 'bytesRestored']) }));
 }
 
 /**
  * Health counters for one cache root (or one state tier's `cold_root` spellings).
- * Cumulative `*_total` counters reduce with MAX (each process restarts at 0);
- * per-turn deltas and declines reduce with SUM.
+ * Cumulative `*Total` counters reduce with MAX (each process restarts at 0);
+ * per-turn deltas and declines reduce with SUM, and so do the seven sidecar
+ * counters: they have no cumulative twin, and a MAX over deltas would only name
+ * the busiest turn. `restoreDeclines` has a normal non-zero steady state (the
+ * first turn of a prompt declines), so it must stay a count and not a latch.
+ *
+ * `sidecarEnqueued` / `sidecarQueueDrops` are the sidecar SHARE of `enqueued` /
+ * `queueDrops` (one admission bumps both), so a consumer reads them as a subset
+ * and never adds the pairs.
  */
-function healthForRoots(ctx: WorkerApiContext, roots: readonly string[], since: number): ColdTierHealth {
-  if (roots.length === 0) return emptyColdTierHealth();
-  const match = roots.length === 1 ? 'cold_root = ?' : `cold_root IN (${roots.map(() => '?').join(', ')})`;
-  const row = ctx.dash.sqlite
-    .prepare(
-      `SELECT COALESCE(SUM(cold_enqueued), 0) AS enqueued,
-              COALESCE(SUM(cold_queue_drops), 0) AS queueDrops,
-              COALESCE(SUM(cold_evictions), 0) AS evictions,
-              COALESCE(SUM(cold_corruptions), 0) AS corruptions,
-              COALESCE(MAX(cold_corruptions_total), 0) AS corruptionsTotal,
-              COALESCE(MAX(cold_queue_drops_total), 0) AS queueDropsTotal,
-              COALESCE(SUM(cold_write_errors), 0) AS writeErrors,
-              COALESCE(MAX(cold_write_errors_total), 0) AS writeErrorsTotal,
-              COALESCE(SUM(cold_restore_declines), 0) AS restoreDeclines,
-              COALESCE(SUM(cold_sidecar_capture_reached), 0) AS sidecarCaptureReached,
-              COALESCE(SUM(cold_sidecar_chain_empty), 0) AS sidecarChainEmpty,
-              COALESCE(SUM(cold_sidecar_boundary_skips), 0) AS sidecarBoundarySkips,
-              COALESCE(SUM(cold_sidecar_already_persisted), 0) AS sidecarAlreadyPersisted,
-              COALESCE(SUM(cold_sidecar_enqueued), 0) AS sidecarEnqueued,
-              COALESCE(SUM(cold_sidecar_queue_drops), 0) AS sidecarQueueDrops,
-              COALESCE(SUM(cold_sidecar_installed), 0) AS sidecarInstalled
-       FROM traces WHERE ts >= ? AND ${match}`,
-    )
-    .get(since, ...roots);
-  return {
-    enqueued: toInt(row?.enqueued),
-    queueDrops: toInt(row?.queueDrops),
-    evictions: toInt(row?.evictions),
-    corruptions: toInt(row?.corruptions),
-    corruptionsTotal: toInt(row?.corruptionsTotal),
-    queueDropsTotal: toInt(row?.queueDropsTotal),
-    writeErrors: toInt(row?.writeErrors),
-    writeErrorsTotal: toInt(row?.writeErrorsTotal),
-    // SUM, not MAX, and deliberately so: unlike corruptions and write
-    // errors this one has a legitimate non-zero steady state (any prompt's
-    // first turn declines), so a "did it ever happen" latch would be pinned
-    // on from the first minute and carry no information.
-    restoreDeclines: toInt(row?.restoreDeclines),
-    // The seven `ColdSidecarStats` counters. Every one is a per-turn
-    // DELTA, so every one SUMS — none has a cumulative `*_total` twin, and
-    // MAX would not stand in for one: over deltas it reports the busiest
-    // single turn rather than "did this ever happen".
-    //
-    // `sidecarEnqueued` / `sidecarQueueDrops` are the sidecar SHARE of the
-    // object-scoped `enqueued` / `queueDrops` above (a sidecar admission
-    // bumps both counters), so a consumer reads them as a subset and never
-    // adds the pairs.
-    sidecarCaptureReached: toInt(row?.sidecarCaptureReached),
-    sidecarChainEmpty: toInt(row?.sidecarChainEmpty),
-    sidecarBoundarySkips: toInt(row?.sidecarBoundarySkips),
-    sidecarAlreadyPersisted: toInt(row?.sidecarAlreadyPersisted),
-    sidecarEnqueued: toInt(row?.sidecarEnqueued),
-    sidecarQueueDrops: toInt(row?.sidecarQueueDrops),
-    sidecarInstalled: toInt(row?.sidecarInstalled),
-  };
+function healthForRoots(days: ReadonlyArray<Group<ColdCell>>, roots: ReadonlySet<string>): ColdTierHealth {
+  return countsOf(coldCellOf(days, roots), HEALTH_FIELDS);
 }
 
 export interface CacheUnrootedFaults {
@@ -330,26 +281,10 @@ export interface CacheUnrootedFaults {
   queueDropsTotal: number;
 }
 
-function unrootedFaultsSince(ctx: WorkerApiContext, since: number): CacheUnrootedFaults {
-  const row = ctx.dash.sqlite
-    .prepare(
-      `SELECT COALESCE(SUM(cold_write_errors), 0) AS writeErrors,
-              COALESCE(MAX(cold_write_errors_total), 0) AS writeErrorsTotal,
-              COALESCE(SUM(cold_corruptions), 0) AS corruptions,
-              COALESCE(MAX(cold_corruptions_total), 0) AS corruptionsTotal,
-              COALESCE(SUM(cold_queue_drops), 0) AS queueDrops,
-              COALESCE(MAX(cold_queue_drops_total), 0) AS queueDropsTotal
-       FROM traces WHERE ts >= ? AND cold_root IS NULL`,
-    )
-    .get(since);
-  return {
-    writeErrors: toInt(row?.writeErrors),
-    writeErrorsTotal: toInt(row?.writeErrorsTotal),
-    corruptions: toInt(row?.corruptions),
-    corruptionsTotal: toInt(row?.corruptionsTotal),
-    queueDrops: toInt(row?.queueDrops),
-    queueDropsTotal: toInt(row?.queueDropsTotal),
-  };
+interface Lookups {
+  turns: number;
+  hits: number;
+  misses: number;
 }
 
 /**
@@ -454,7 +389,11 @@ export function handleCacheGet(ctx: WorkerApiContext): unknown {
   const scopeRoot = canonicalCacheRoot(requestedRoot);
   const now = Date.now();
   const since = trendWindowStart(now);
-  const stateCandidates = stateTierCandidates(ctx, scopeRoot, since, now);
+  // Local-day buckets on the same epoch-ms axis every other page uses.
+  const days = readColdTier(ctx.dash.sqlite, { from: since, to: null }, metricsBuckets('day'));
+  const windowRoots = new Set(days.map((day) => day.subject));
+  windowRoots.delete(NO_ROOT);
+  const stateCandidates = stateTierCandidates(ctx, scopeRoot, windowRoots, now);
   const stateDisks = scanStateTiersBatch(
     stateCandidates.map((candidate) => ({ root: candidate.root, limitBytes: candidate.limitBytes })),
   );
@@ -462,15 +401,14 @@ export function handleCacheGet(ctx: WorkerApiContext): unknown {
     rows.reduce((sum, row) => sum + row.hits + row.misses, 0);
   const stateTiers = stateCandidates
     .map((candidate, index) => {
-      const roots = [...candidate.traceRoots];
       return {
         namespace: candidate.namespace,
         root: candidate.root,
         model: candidate.model,
         live: candidate.live,
         disk: stateDisks[index]!,
-        trend: trendForRoots(ctx, roots, since),
-        health: healthForRoots(ctx, roots, since),
+        trend: trendForRoots(days, candidate.traceRoots),
+        health: healthForRoots(days, candidate.traceRoots),
         trendWindowDays: CACHE_TREND_WINDOW_DAYS,
       };
     })
@@ -481,110 +419,67 @@ export function handleCacheGet(ctx: WorkerApiContext): unknown {
         b.disk.totalBytes - a.disk.totalBytes ||
         a.root.localeCompare(b.root),
     );
-  const stateTierRoots = [...new Set(stateCandidates.flatMap((candidate) => [...candidate.traceRoots]))];
-  const stateTierMatch =
-    stateTierRoots.length === 0 ? '0' : `cold_root IN (${stateTierRoots.map(() => '?').join(', ')})`;
-  // Local-day buckets on the same epoch-ms axis every other page uses.
-  const trend = trendForRoots(ctx, [scopeRoot], since);
+  const stateTierRoots = new Set(stateCandidates.flatMap((candidate) => [...candidate.traceRoots]));
+  const scoped = new Set([scopeRoot]);
 
-  // `CASE WHEN` rather than `FILTER` — portable across whatever SQLite the
-  // bundled `node:sqlite` links. Failed turns carry no cold fields at all, so
-  // without the outcome guard every one of them would count as a legacy turn.
-  const excluded = ctx.dash.sqlite
-    .prepare(
-      `SELECT
-         COUNT(CASE WHEN cold_root IS NULL AND cold_enabled IS NULL THEN 1 END) AS legacyTurns,
-         COALESCE(SUM(CASE WHEN cold_root IS NULL AND cold_enabled IS NULL THEN cold_hits END), 0) AS legacyHits,
-         COALESCE(SUM(CASE WHEN cold_root IS NULL AND cold_enabled IS NULL THEN cold_misses END), 0) AS legacyMisses,
-         COUNT(CASE WHEN cold_root IS NOT NULL AND cold_root <> ? AND NOT (${stateTierMatch}) THEN 1 END)
-           AS otherTurns,
-         COALESCE(SUM(CASE WHEN cold_root IS NOT NULL AND cold_root <> ? AND NOT (${stateTierMatch})
-                           THEN cold_hits END), 0) AS otherHits,
-         COALESCE(SUM(CASE WHEN cold_root IS NOT NULL AND cold_root <> ? AND NOT (${stateTierMatch})
-                           THEN cold_misses END), 0) AS otherMisses,
-         COUNT(CASE WHEN ${stateTierMatch} THEN 1 END) AS stateTierTurns,
-         COALESCE(SUM(CASE WHEN ${stateTierMatch} THEN cold_hits END), 0) AS stateTierHits,
-         COALESCE(SUM(CASE WHEN ${stateTierMatch} THEN cold_misses END), 0) AS stateTierMisses,
-         COUNT(CASE WHEN cold_root IS NULL AND cold_enabled IS NOT NULL
-                         AND (cold_enabled <> 0 OR COALESCE(cold_hits, 0) > 0 OR COALESCE(cold_misses, 0) > 0) THEN 1 END)
-           AS unattributedTurns,
-         COALESCE(SUM(CASE WHEN cold_root IS NULL AND cold_enabled IS NOT NULL
-                                AND (cold_enabled <> 0 OR COALESCE(cold_hits, 0) > 0 OR COALESCE(cold_misses, 0) > 0)
-                           THEN cold_hits END), 0) AS unattributedHits,
-         COALESCE(SUM(CASE WHEN cold_root IS NULL AND cold_enabled IS NOT NULL
-                                AND (cold_enabled <> 0 OR COALESCE(cold_hits, 0) > 0 OR COALESCE(cold_misses, 0) > 0)
-                           THEN cold_misses END), 0) AS unattributedMisses,
-         COUNT(CASE WHEN state_tier IS NULL AND cold_enabled = 0 THEN 1
-                    WHEN state_tier IN ('temp', 'off') THEN 1 END) AS disabledTurns,
-         COUNT(CASE WHEN state_tier IS NULL AND cold_enabled IS NOT NULL AND cold_enabled <> 0 THEN 1
-                    WHEN state_tier = 'persistent' THEN 1 END) AS enabledTurns,
-         COALESCE(SUM(CASE WHEN cold_root IS NULL THEN cold_sidecar_capture_reached END), 0)
-           AS unrootedSidecarCaptures
-       FROM traces WHERE ts >= ? AND outcome = 'ok'`,
-    )
-    .get(
-      scopeRoot,
-      ...stateTierRoots,
-      scopeRoot,
-      ...stateTierRoots,
-      scopeRoot,
-      ...stateTierRoots,
-      ...stateTierRoots,
-      ...stateTierRoots,
-      ...stateTierRoots,
-      since,
-    );
+  // Ok turns only: failed turns carry no cold fields at all, so every one of them would count as a legacy turn.
+  const stateLookups: Lookups = { turns: 0, hits: 0, misses: 0 };
+  const otherLookups: Lookups = { turns: 0, hits: 0, misses: 0 };
+  let [disabledTurns, enabledTurns] = [0, 0];
+  for (const { subject, cell } of days) {
+    disabledTurns += cell.value('disabledTurns');
+    enabledTurns += cell.value('enabledTurns');
+    if (subject === NO_ROOT || (subject === scopeRoot && !stateTierRoots.has(subject))) continue;
+    const lookups = stateTierRoots.has(subject) ? stateLookups : otherLookups;
+    lookups.turns += cell.value('okTurns');
+    lookups.hits += cell.value('okHits');
+    lookups.misses += cell.value('okMisses');
+  }
 
-  // Cumulative counters use MAX, not SUM: each process's total restarts at 0
-  // when its tier opens, so summing across processes double-counts. We only
-  // need 0-vs-non-zero ("did this EVER happen against this cache"), and
-  // MAX > 0 answers exactly that — including for a turn that aborted before it
-  // could record a delta.
-  const health = healthForRoots(ctx, [scopeRoot], since);
-  const unrootedFaults = unrootedFaultsSince(ctx, since);
+  const unrooted = coldCellOf(days, new Set([NO_ROOT]));
+  const unrootedFaults: CacheUnrootedFaults = countsOf(unrooted, [
+    'writeErrors',
+    'writeErrorsTotal',
+    'corruptions',
+    'corruptionsTotal',
+    'queueDrops',
+    'queueDropsTotal',
+  ]);
 
   return {
     disk,
-    trend,
+    trend: trendForRoots(days, scoped),
     scope: {
       root: scopeRoot,
       trendWindowDays: CACHE_TREND_WINDOW_DAYS,
       legacy: {
-        turns: toInt(excluded?.legacyTurns),
-        hits: toInt(excluded?.legacyHits),
-        misses: toInt(excluded?.legacyMisses),
+        turns: unrooted.value('legacyTurns'),
+        hits: unrooted.value('legacyHits'),
+        misses: unrooted.value('legacyMisses'),
       },
-      otherRoots: {
-        turns: toInt(excluded?.otherTurns),
-        hits: toInt(excluded?.otherHits),
-        misses: toInt(excluded?.otherMisses),
-      },
+      otherRoots: otherLookups,
       // Lookups against a recognized model state tier folder. They stay out of
       // `trend` (the process cold tier is not that tier) and out of
       // `otherRoots` (a state tier is not a stray cache directory); the
       // `stateTiers` panels below show their own numbers.
-      stateTiers: {
-        turns: toInt(excluded?.stateTierTurns),
-        hits: toInt(excluded?.stateTierHits),
-        misses: toInt(excluded?.stateTierMisses),
-      },
+      stateTiers: stateLookups,
       unattributed: {
-        turns: toInt(excluded?.unattributedTurns),
-        hits: toInt(excluded?.unattributedHits),
-        misses: toInt(excluded?.unattributedMisses),
+        turns: unrooted.value('unattributedTurns'),
+        hits: unrooted.value('unattributedHits'),
+        misses: unrooted.value('unattributedMisses'),
       },
-      disabledTurns: toInt(excluded?.disabledTurns),
-      enabledTurns: toInt(excluded?.enabledTurns),
+      disabledTurns,
+      enabledTurns,
       // The one counter above that keeps moving after the root is gone, so the
       // one the buckets above cannot stand in for: they carry hits and misses,
       // and a tier-less turn has neither. Reported here rather than merged into
       // `health` because `health` means "this cache root", and these rows name
       // no root at all — merging them would put numbers from a run that never
       // touched the shown cache under a heading that promises it did.
-      unrootedSidecarCaptures: toInt(excluded?.unrootedSidecarCaptures),
+      unrootedSidecarCaptures: unrooted.value('okSidecarCaptures'),
       unrootedFaults,
     },
-    health,
+    health: healthForRoots(days, scoped),
     // Sent over the wire rather than bundled into the SPA: the browser build
     // cannot import `@mlx-node/agent` (it transitively loads the native addon),
     // and a hardcoded copy in the UI would sit outside the drift guard in

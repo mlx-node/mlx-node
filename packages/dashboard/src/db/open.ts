@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { getTableColumns, getTableName } from 'drizzle-orm';
 import { drizzle, type NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 
+import { prepareTraceTotals } from '../trace-totals/store.js';
 import { ALL_TABLES } from './schema.js';
 
 export interface DashboardDb {
@@ -17,6 +18,9 @@ export interface DashboardDb {
  * with an older version (or never stamped, i.e. 0) is quarantined+rebuilt
  * rather than migrated in place. The index is disposable and repopulated from
  * JSONL on boot, so a rebuild never loses source-of-truth data.
+ *
+ * The totals tables (`trace-totals/store.ts`) are not part of it: they have a
+ * version of their own and are filled again from `traces`, not from JSONL.
  */
 export const SCHEMA_VERSION = 22;
 
@@ -436,6 +440,7 @@ function openWithSchema(path: string): DatabaseSync {
     }
     sqlite.exec(DDL);
     sqlite.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+    prepareTraceTotals(sqlite);
   } catch (err) {
     try {
       sqlite.close();
