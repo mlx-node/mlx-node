@@ -206,10 +206,12 @@ impl Decoder {
             && super::super::memory::metal_tiled_qsa_native_supported(&self.config)
     }
 
-    /// Whether CUDA paged BF16 QSA prefill can serve media/M-RoPE turns on
+    /// Whether CUDA paged BF16/NVFP4 QSA prefill can serve media/M-RoPE turns on
     /// this decoder via explicit `(cos_tbl, sin_tbl)` rotary tables.
     pub fn cuda_media_tiled_qsa_eligible(&self) -> bool {
-        super::super::cuda_qwen4_fast_enabled() && self.can_use_cuda_paged_qsa(DType::BFloat16)
+        super::super::cuda_qwen4_fast_enabled()
+            && (self.can_use_cuda_paged_qsa(DType::BFloat16)
+                || self.can_use_cuda_ssd_kv_qsa(DType::BFloat16))
     }
 
     /// The rows of a prefill pass that starts after `history_len` tokens.
@@ -867,6 +869,13 @@ impl Decoder {
                             &refs,
                             "ssd_kv_async_pool_writes",
                         )?;
+                    }
+                    ssd_kv.mark_pending_gpu_writes_submitted();
+                } else if super::super::cuda_qwen4_fast_enabled() {
+                    let pending = ssd_kv.pending_gpu_write_arrays();
+                    if !pending.is_empty() {
+                        let refs: Vec<&MxArray> = pending.iter().collect();
+                        MxArray::async_eval_arrays_with_context(&refs, "ssd_kv_async_pool_writes")?;
                     }
                     ssd_kv.mark_pending_gpu_writes_submitted();
                 } else {
@@ -2533,6 +2542,12 @@ impl Decoder {
         let Some(ssd_kv) = &self.ssd_kv else {
             return false;
         };
+        let metal_ok = !super::super::cuda_qwen4_fast_enabled()
+            && crate::engine::persistence::compiled_forward_backend_available()
+            && ssd_kv.format() == super::super::ssd_kv::SsdKvFormat::Int8;
+        let cuda_ok = super::super::cuda_qwen4_fast_enabled()
+            && ssd_kv.format() != super::super::ssd_kv::SsdKvFormat::Int8
+            && self.can_use_cuda_ssd_kv_qsa(DType::BFloat16);
         if !self.history.is_empty()
             || !ssd_kv.request_tokens().is_empty()
             || self.has_media_rope()
@@ -2543,8 +2558,7 @@ impl Decoder {
             || self.capture_chunk_hidden != ChunkHiddenCapture::Off
             || !self.config.activation_bf16
             || !self.weights.embedding_is_bf16()
-            || super::super::cuda_qwen4_fast_enabled()
-            || !crate::engine::persistence::compiled_forward_backend_available()
+            || !(metal_ok || cuda_ok)
         {
             return false;
         }
@@ -2585,6 +2599,7 @@ impl Decoder {
         if !self.can_use_ssd_kv_layer_prefill(tokens) {
             return Ok(None);
         }
+        let _cuda_graphs_guard = Self::cuda_prefill_graphs_guard(tokens.len() > 1);
         self.clear_ssd_kv_prefetch_history();
         if tokens.iter().any(|&t| t as usize >= self.config.vocab_size) {
             return Err(Error::from_reason(
@@ -2783,8 +2798,8 @@ impl Decoder {
         let can_async_ple = !self.in_mtp()
             && ((self.gguf() && self.weights.can_direct_inline(ple::GGUF_PLE_KEY))
                 || (!self.gguf() && self.can_async_safe_ple()));
-        let carry_next_norm =
-            self.gguf() && crate::engine::persistence::compiled_forward_backend_available();
+        let carry_next_norm = super::super::cuda_qwen4_fast_enabled()
+            || (self.gguf() && crate::engine::persistence::compiled_forward_backend_available());
         let embedding_key = self.embed_key();
 
         // Preserve per-chunk `HiddenTaps` state across layer groups so DFlash2
@@ -2823,6 +2838,31 @@ impl Decoder {
                 decoder.next_chunk_ple = None;
                 let mut prev_final_eval: Option<Vec<MxArray>> = None;
 
+                let overlap_next_read =
+                    cfg!(not(target_os = "macos")) && !is_first_group && !is_last_group;
+                let mut preloaded_stream: Option<MxArray> =
+                    if overlap_next_read && !chunks.is_empty() {
+                        let next_c = (1 < chunks.len()).then_some(1);
+                        Some(
+                            boundary
+                                .as_mut()
+                                .ok_or_else(|| {
+                                    Error::from_reason(
+                                        "Qwen4 SSD KV layer prefill missing boundary file",
+                                    )
+                                })?
+                                .read_chunk_and_prefetch(0, next_c)?,
+                        )
+                    } else {
+                        if !is_first_group
+                            && !chunks.is_empty()
+                            && let Some(bf) = boundary.as_mut()
+                        {
+                            bf.prefetch_chunk(0)?;
+                        }
+                        None
+                    };
+
                 for (c_idx, &(c_start, c_end)) in chunks.iter().enumerate() {
                     decoder.check_cancelled()?;
                     let chunk_tokens = &tokens[c_start..c_end];
@@ -2859,14 +2899,19 @@ impl Decoder {
                         if group_has_ple && !can_async_ple {
                             decoder.prefetch_current_window_rows(chunk_tokens, false)?;
                         }
-                        boundary
-                            .as_mut()
-                            .ok_or_else(|| {
-                                Error::from_reason(
-                                    "Qwen4 SSD KV layer prefill missing boundary file",
-                                )
-                            })?
-                            .read_chunk(c_idx)?
+                        if let Some(pre) = preloaded_stream.take() {
+                            pre
+                        } else {
+                            let next_c = (c_idx + 1 < chunks.len()).then_some(c_idx + 1);
+                            boundary
+                                .as_mut()
+                                .ok_or_else(|| {
+                                    Error::from_reason(
+                                        "Qwen4 SSD KV layer prefill missing boundary file",
+                                    )
+                                })?
+                                .read_chunk_and_prefetch(c_idx, next_c)?
+                        }
                     };
 
                     decoder.resume_taps(chunk_taps[c_idx].take());
@@ -3001,12 +3046,41 @@ impl Decoder {
                                 }
                             }
                         }
-                        MxArray::eval_arrays_with_context(
-                            &eval_refs,
-                            "qwen4::ssd_kv::layer_prefill_chunk",
-                        )?;
-                        if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
-                            ssd_kv.mark_pending_gpu_writes_submitted();
+                        if overlap_next_read && c_idx + 1 < chunks.len() {
+                            // Launch chunk `c_idx` on GPU asynchronously so the dedicated
+                            // reader worker + pooled CUDA H2D upload of chunk `c_idx + 1`
+                            // overlap 100% with GPU compute of chunk `c_idx`.
+                            MxArray::async_eval_arrays_with_context(
+                                &eval_refs,
+                                "qwen4::ssd_kv::layer_prefill_chunk",
+                            )?;
+                            if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                ssd_kv.mark_pending_gpu_writes_submitted();
+                            }
+                            decoder.check_cancelled()?;
+                            let next_next_c = (c_idx + 2 < chunks.len()).then_some(c_idx + 2);
+                            preloaded_stream = Some(
+                                boundary
+                                    .as_mut()
+                                    .ok_or_else(|| {
+                                        Error::from_reason(
+                                            "Qwen4 SSD KV layer prefill missing boundary file",
+                                        )
+                                    })?
+                                    .read_chunk_and_prefetch(c_idx + 1, next_next_c)?,
+                            );
+                            MxArray::eval_arrays_with_context(
+                                &eval_refs,
+                                "qwen4::ssd_kv::layer_prefill_chunk_wait",
+                            )?;
+                        } else {
+                            MxArray::eval_arrays_with_context(
+                                &eval_refs,
+                                "qwen4::ssd_kv::layer_prefill_chunk",
+                            )?;
+                            if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                                ssd_kv.mark_pending_gpu_writes_submitted();
+                            }
                         }
                         boundary
                             .as_mut()
@@ -3016,6 +3090,7 @@ impl Decoder {
                                 )
                             })?
                             .write_chunk(c_idx, &stream)?;
+                        drop(stream);
                         chunk_taps[c_idx] = paused_taps;
                     } else {
                         decoder.finish_taps(c_start)?;
@@ -3108,6 +3183,8 @@ impl Decoder {
                         .as_mut()
                         .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?
                         .exit_layer_prefill_and_warm(prompt_blocks, cancel_flag.as_deref())?;
+                } else if let Some(bf) = boundary.as_mut() {
+                    bf.finish_group()?;
                 }
             }
 
@@ -3170,21 +3247,31 @@ impl Decoder {
 }
 
 mod layer_boundary {
-    use std::fs::{File, OpenOptions};
+    use std::fs::File;
+    #[cfg(not(target_os = "windows"))]
+    use std::fs::OpenOptions;
     use std::io;
     #[cfg(not(unix))]
     use std::path::PathBuf;
+    #[cfg(not(target_os = "macos"))]
+    use std::sync::mpsc;
+    #[cfg(not(target_os = "macos"))]
+    use std::thread::{self, JoinHandle};
 
     use napi::{Error, Result};
     use uuid::Uuid;
 
     use crate::array::{DType, MxArray};
 
-    /// 16 KiB direct I/O alignment for `F_NOCACHE` on Apple Silicon.
+    /// 16 KiB direct I/O alignment for `F_NOCACHE` on Apple Silicon and
+    /// page-aligned chunk offsets on all platforms.
     const IO_ALIGN: usize = 16 * 1024;
-    /// Maximum host bounce buffer (`16 MiB`), guaranteeing O(1) host RAM.
+    /// Maximum host bounce buffer (`16 MiB`) on Apple Silicon unified memory,
+    /// guaranteeing O(1) RAM overhead on macOS.
+    #[cfg(target_os = "macos")]
     const MAX_BOUNCE_BYTES: usize = 16 * 1024 * 1024;
 
+    #[cfg(target_os = "macos")]
     const fn gcd_usize(mut a: usize, mut b: usize) -> usize {
         while b != 0 {
             let t = a % b;
@@ -3194,60 +3281,35 @@ mod layer_boundary {
         a
     }
 
+    #[cfg(target_os = "macos")]
     struct AlignedBounceBuf {
-        #[cfg(target_os = "macos")]
         ptr: std::ptr::NonNull<u8>,
-        #[cfg(target_os = "macos")]
         layout: std::alloc::Layout,
-        #[cfg(not(target_os = "macos"))]
-        buf: Vec<u8>,
     }
 
+    #[cfg(target_os = "macos")]
     impl AlignedBounceBuf {
         fn new(bytes: usize) -> Result<Self> {
             let aligned = bytes.max(IO_ALIGN).next_multiple_of(IO_ALIGN);
-            #[cfg(target_os = "macos")]
-            {
-                let layout = std::alloc::Layout::from_size_align(aligned, IO_ALIGN)
-                    .map_err(|e| Error::from_reason(format!("AlignedBounceBuf layout: {e}")))?;
-                // SAFETY: `aligned >= IO_ALIGN > 0` and `IO_ALIGN` is a power of two.
-                let raw = unsafe { std::alloc::alloc_zeroed(layout) };
-                let ptr = std::ptr::NonNull::new(raw).ok_or_else(|| {
-                    Error::from_reason(format!(
-                        "AlignedBounceBuf allocation failed ({aligned} bytes)"
-                    ))
-                })?;
-                Ok(Self { ptr, layout })
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                Ok(Self {
-                    buf: vec![0u8; aligned],
-                })
-            }
+            let layout = std::alloc::Layout::from_size_align(aligned, IO_ALIGN)
+                .map_err(|e| Error::from_reason(format!("AlignedBounceBuf layout: {e}")))?;
+            // SAFETY: `aligned >= IO_ALIGN > 0` and `IO_ALIGN` is a power of two.
+            let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+            let ptr = std::ptr::NonNull::new(raw).ok_or_else(|| {
+                Error::from_reason(format!(
+                    "AlignedBounceBuf allocation failed ({aligned} bytes)"
+                ))
+            })?;
+            Ok(Self { ptr, layout })
         }
 
         fn len(&self) -> usize {
-            #[cfg(target_os = "macos")]
-            {
-                self.layout.size()
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                self.buf.len()
-            }
+            self.layout.size()
         }
 
         fn as_mut_slice(&mut self) -> &mut [u8] {
-            #[cfg(target_os = "macos")]
-            {
-                // SAFETY: `self.ptr` is uniquely owned and valid for `self.layout.size()` bytes.
-                unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                &mut self.buf
-            }
+            // SAFETY: `self.ptr` is uniquely owned and valid for `self.layout.size()` bytes.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
         }
     }
 
@@ -3320,21 +3382,275 @@ mod layer_boundary {
         }
     }
 
-    /// Unlinked `0o600` direct-I/O (`F_NOCACHE=1`) boundary hidden-state file
-    /// backed by a single reusable `<= 16 MiB` 16 KiB-aligned bounce buffer.
+    #[cfg(not(target_os = "macos"))]
+    enum WriteCmd {
+        Write {
+            chunk_idx: usize,
+            offset: u64,
+            byte_len: usize,
+            buf: Vec<u16>,
+        },
+        Flush,
+        Shutdown,
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    enum ReadCmd {
+        Prefetch {
+            chunk_idx: usize,
+            offset: u64,
+            byte_len: usize,
+            buf: Vec<u16>,
+        },
+        Shutdown,
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn run_write_worker(
+        mut file: File,
+        cmd_rx: mpsc::Receiver<WriteCmd>,
+        write_done_tx: mpsc::Sender<std::result::Result<Vec<u16>, String>>,
+        flush_done_tx: mpsc::Sender<()>,
+    ) {
+        while let Ok(cmd) = cmd_rx.recv() {
+            match cmd {
+                WriteCmd::Write {
+                    chunk_idx,
+                    offset,
+                    byte_len,
+                    buf,
+                } => {
+                    let res = write_u16_chunk(&mut file, offset, byte_len, &buf).map_err(|e| {
+                        format!(
+                            "LayerBoundaryFile::write_chunk: pwrite failed (chunk={chunk_idx}, offset={offset}): {e}"
+                        )
+                    });
+                    let msg = res.map(|()| buf);
+                    if write_done_tx.send(msg).is_err() {
+                        break;
+                    }
+                }
+                WriteCmd::Flush => {
+                    if flush_done_tx.send(()).is_err() {
+                        break;
+                    }
+                }
+                WriteCmd::Shutdown => break,
+            }
+        }
+        // Explicitly drop `file` before worker exit so Windows
+        // `FILE_FLAG_DELETE_ON_CLOSE` releases this handle before `join()` returns.
+        drop(file);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn run_read_worker(
+        mut file: File,
+        cmd_rx: mpsc::Receiver<ReadCmd>,
+        read_done_tx: mpsc::Sender<(usize, std::result::Result<Vec<u16>, String>)>,
+    ) {
+        while let Ok(cmd) = cmd_rx.recv() {
+            match cmd {
+                ReadCmd::Prefetch {
+                    chunk_idx,
+                    offset,
+                    byte_len,
+                    mut buf,
+                } => {
+                    let res = read_u16_chunk(&mut file, offset, byte_len, &mut buf).map_err(|e| {
+                        format!(
+                            "LayerBoundaryFile::read_chunk: pread failed (chunk={chunk_idx}, offset={offset}): {e}"
+                        )
+                    });
+                    let msg = res.map(|()| buf);
+                    if read_done_tx.send((chunk_idx, msg)).is_err() {
+                        break;
+                    }
+                }
+                ReadCmd::Shutdown => break,
+            }
+        }
+        // Explicitly drop `file` before worker exit so Windows
+        // `FILE_FLAG_DELETE_ON_CLOSE` releases this handle before `join()` returns.
+        drop(file);
+    }
+
+    #[cfg(all(not(target_os = "macos"), windows))]
+    fn open_independent_read_handle(primary: &File) -> io::Result<File> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile,
+        };
+        // Re-open an independent read-only handle bound directly to the live
+        // kernel file object (immune to path re-resolution/TOCTOU). Include
+        // `FILE_SHARE_WRITE` because `primary` holds `GENERIC_WRITE`.
+        // SAFETY: `primary.as_raw_handle()` is a live Win32 file handle for the
+        // duration of this call.
+        let raw = unsafe {
+            ReOpenFile(
+                primary.as_raw_handle() as _,
+                FILE_GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                0,
+            )
+        };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a fresh owned Win32 file handle returned by `ReOpenFile`.
+        Ok(unsafe { File::from_raw_handle(raw as _) })
+    }
+
+    #[cfg(all(not(target_os = "macos"), unix))]
+    fn open_independent_read_handle(primary: &File) -> io::Result<File> {
+        primary.try_clone()
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(unix), not(windows)))]
+    fn open_independent_read_handle(path: &std::path::Path) -> io::Result<File> {
+        OpenOptions::new().read(true).open(path)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn write_u16_chunk(
+        file: &mut File,
+        offset: u64,
+        byte_len: usize,
+        buf: &[u16],
+    ) -> io::Result<()> {
+        debug_assert!(std::mem::size_of_val(buf) >= byte_len);
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `buf` is a live slice of `u16` with `buf.len() * 2 >= byte_len`,
+            // and little-endian native `u16` layout matches little-endian BF16 bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), byte_len) };
+            pwrite_all(file, offset, bytes)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut tmp = Vec::with_capacity(byte_len);
+            for &w in &buf[..byte_len / 2] {
+                tmp.extend_from_slice(&w.to_le_bytes());
+            }
+            pwrite_all(file, offset, &tmp)
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn read_u16_chunk(
+        file: &mut File,
+        offset: u64,
+        byte_len: usize,
+        buf: &mut [u16],
+    ) -> io::Result<()> {
+        debug_assert!(std::mem::size_of_val(buf) >= byte_len);
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `buf` is uniquely owned with `buf.len() * 2 >= byte_len`, and
+            // every arbitrary byte pattern is a valid `u16` value.
+            let bytes =
+                unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), byte_len) };
+            pread_exact(file, offset, bytes)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut tmp = vec![0u8; byte_len];
+            pread_exact(file, offset, &mut tmp)?;
+            for (dst, chunk) in buf[..byte_len / 2].iter_mut().zip(tmp.chunks_exact(2)) {
+                *dst = u16::from_le_bytes([chunk[0], chunk[1]]);
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn upload_bf16_host_slice(words: &[u16], shape: &[i64]) -> Result<MxArray> {
+        let byte_len = std::mem::size_of_val(words);
+        #[cfg(target_endian = "little")]
+        if crate::accelerator::active_backend() == crate::accelerator::ActiveBackend::CudaGpu
+            && byte_len > 8
+        {
+            // SAFETY: `words` is a live little-endian slice of `words.len()` BF16
+            // elements (`byte_len == words.len() * 2`), `shape` has `shape.len()`
+            // dimensions whose product equals `words.len()`, and `sync_after_copy = true`
+            // waits only on the isolated `cuda_alloc_stream()` copy event (never MLX's
+            // compute stream), so `words` can be recycled immediately upon return.
+            let handle = unsafe {
+                mlx_sys::mlx_array_from_host_bytes_cuda_pooled(
+                    words.as_ptr().cast::<std::ffi::c_void>(),
+                    byte_len,
+                    shape.as_ptr(),
+                    shape.len(),
+                    DType::BFloat16 as i32,
+                    true,
+                )
+            };
+            if !handle.is_null() {
+                return MxArray::from_handle(handle, "layer_boundary_cuda_upload");
+            }
+        }
+        MxArray::from_bfloat16(words, shape)
+    }
+
+    /// Unlinked `0o600` (or Windows private `FILE_FLAG_DELETE_ON_CLOSE`)
+    /// boundary hidden-state file.
+    ///
+    /// - On macOS unified memory: `F_NOCACHE=1` direct I/O backed by a single
+    ///   reusable `<= 16 MiB` 16 KiB-aligned bounce buffer (O(1) unified RAM).
+    /// - On CUDA / non-macOS: full-chunk zero-copy I/O overlapped across two
+    ///   dedicated background workers (`qwen4-boundary-wr` + `qwen4-boundary-rd`
+    ///   with independent file handles, bounded to 1 recycled write buffer + 1
+    ///   recycled prefetch read buffer in host RAM, zero extra VRAM) with pinned
+    ///   CUDA D2H (`mlx_cuda_kv_copy_d2h_batch`) and pooled pinned CUDA H2D
+    ///   (`mlx_array_from_host_bytes_cuda_pooled`).
     pub(super) struct LayerBoundaryFile {
-        file: File,
-        #[cfg(not(unix))]
-        path: PathBuf,
+        #[cfg(target_os = "macos")]
+        file: Option<File>,
+        #[cfg(target_os = "macos")]
         bounce: AlignedBounceBuf,
-        cols: usize,
-        row_bytes: usize,
+        #[cfg(target_os = "macos")]
         slice_rows: usize,
+        #[cfg(not(target_os = "macos"))]
+        write_tx: Option<mpsc::Sender<WriteCmd>>,
+        #[cfg(not(target_os = "macos"))]
+        write_done_rx: mpsc::Receiver<std::result::Result<Vec<u16>, String>>,
+        #[cfg(not(target_os = "macos"))]
+        flush_done_rx: mpsc::Receiver<()>,
+        #[cfg(not(target_os = "macos"))]
+        write_worker: Option<JoinHandle<()>>,
+        #[cfg(not(target_os = "macos"))]
+        read_tx: Option<mpsc::Sender<ReadCmd>>,
+        #[cfg(not(target_os = "macos"))]
+        read_done_rx: mpsc::Receiver<(usize, std::result::Result<Vec<u16>, String>)>,
+        #[cfg(not(target_os = "macos"))]
+        read_worker: Option<JoinHandle<()>>,
+        #[cfg(not(target_os = "macos"))]
+        write_buf: Option<Vec<u16>>,
+        #[cfg(not(target_os = "macos"))]
+        write_in_flight: bool,
+        #[cfg(not(target_os = "macos"))]
+        read_buf: Option<Vec<u16>>,
+        #[cfg(not(target_os = "macos"))]
+        read_in_flight: Option<usize>,
+        #[cfg(not(target_os = "macos"))]
+        sticky_err: Option<String>,
+        #[cfg(not(unix))]
+        #[cfg_attr(all(windows, not(any(test, feature = "test-hooks"))), allow(dead_code))]
+        path: PathBuf,
+        cols: usize,
+        #[cfg(target_os = "macos")]
+        row_bytes: usize,
         chunk_rows: Vec<usize>,
         chunk_offsets: Vec<u64>,
     }
 
     impl LayerBoundaryFile {
+        #[cfg(all(not(unix), any(test, feature = "test-hooks")))]
+        pub(super) fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+
         /// Create an unlinked boundary file sized for `chunk_rows` chunks of
         /// `[1, rows, cols]` BF16 tensors. Returns `Ok(None)` if the swap
         /// volume has less available space than `required_bytes + extra_required_bytes`
@@ -3348,39 +3664,65 @@ mod layer_boundary {
                 .checked_mul(2)
                 .filter(|&b| b > 0)
                 .ok_or_else(|| Error::from_reason("LayerBoundaryFile: invalid row_bytes"))?;
-            let max_rows = chunk_rows.iter().copied().max().unwrap_or(1).max(1);
-            let max_chunk_bytes = max_rows
-                .checked_mul(row_bytes)
-                .ok_or_else(|| Error::from_reason("LayerBoundaryFile: chunk byte overflow"))?;
 
-            let rows_per_align = IO_ALIGN / gcd_usize(row_bytes, IO_ALIGN);
-            let desired_bounce = max_chunk_bytes
-                .next_multiple_of(IO_ALIGN)
-                .min(MAX_BOUNCE_BYTES)
-                .max(row_bytes.next_multiple_of(IO_ALIGN));
-            let bounce_cap = desired_bounce.next_multiple_of(IO_ALIGN);
-            let max_slice_rows = (bounce_cap / row_bytes).max(1);
-            let slice_rows = if max_slice_rows >= rows_per_align {
-                (max_slice_rows / rows_per_align) * rows_per_align
-            } else {
-                max_slice_rows
+            #[cfg(target_os = "macos")]
+            let (bounce_cap, slice_rows, chunk_offsets, required_bytes) = {
+                let max_rows = chunk_rows.iter().copied().max().unwrap_or(1).max(1);
+                let max_chunk_bytes = max_rows
+                    .checked_mul(row_bytes)
+                    .ok_or_else(|| Error::from_reason("LayerBoundaryFile: chunk byte overflow"))?;
+
+                let rows_per_align = IO_ALIGN / gcd_usize(row_bytes, IO_ALIGN);
+                let desired_bounce = max_chunk_bytes
+                    .next_multiple_of(IO_ALIGN)
+                    .min(MAX_BOUNCE_BYTES)
+                    .max(row_bytes.next_multiple_of(IO_ALIGN));
+                let bounce_cap = desired_bounce.next_multiple_of(IO_ALIGN);
+                let max_slice_rows = (bounce_cap / row_bytes).max(1);
+                let slice_rows = if max_slice_rows >= rows_per_align {
+                    (max_slice_rows / rows_per_align) * rows_per_align
+                } else {
+                    max_slice_rows
+                };
+
+                let mut chunk_offsets = Vec::with_capacity(chunk_rows.len());
+                let mut cursor = 0u64;
+                for &rows in chunk_rows {
+                    chunk_offsets.push(cursor);
+                    let mut r0 = 0usize;
+                    while r0 < rows {
+                        let cur = (rows - r0).min(slice_rows);
+                        let aligned_len = (cur * row_bytes).next_multiple_of(IO_ALIGN) as u64;
+                        cursor = cursor.checked_add(aligned_len).ok_or_else(|| {
+                            Error::from_reason("LayerBoundaryFile: total byte size overflow")
+                        })?;
+                        r0 += cur;
+                    }
+                }
+                (bounce_cap, slice_rows, chunk_offsets, cursor)
             };
 
-            let mut chunk_offsets = Vec::with_capacity(chunk_rows.len());
-            let mut cursor = 0u64;
-            for &rows in chunk_rows {
-                chunk_offsets.push(cursor);
-                let mut r0 = 0usize;
-                while r0 < rows {
-                    let cur = (rows - r0).min(slice_rows);
-                    let aligned_len = (cur * row_bytes).next_multiple_of(IO_ALIGN) as u64;
+            #[cfg(not(target_os = "macos"))]
+            let (chunk_offsets, required_bytes) = {
+                let mut chunk_offsets = Vec::with_capacity(chunk_rows.len());
+                let mut cursor = 0u64;
+                for &rows in chunk_rows {
+                    chunk_offsets.push(cursor);
+                    let chunk_bytes = rows.checked_mul(row_bytes).ok_or_else(|| {
+                        Error::from_reason("LayerBoundaryFile: chunk byte overflow")
+                    })?;
+                    let aligned_len = (chunk_bytes as u64)
+                        .checked_next_multiple_of(IO_ALIGN as u64)
+                        .ok_or_else(|| {
+                            Error::from_reason("LayerBoundaryFile: total byte size overflow")
+                        })?;
                     cursor = cursor.checked_add(aligned_len).ok_or_else(|| {
                         Error::from_reason("LayerBoundaryFile: total byte size overflow")
                     })?;
-                    r0 += cur;
                 }
-            }
-            let required_bytes = cursor;
+                (chunk_offsets, cursor)
+            };
+
             let combined_required = required_bytes
                 .checked_add(extra_required_bytes)
                 .ok_or_else(|| {
@@ -3399,19 +3741,32 @@ mod layer_boundary {
                 std::process::id(),
                 Uuid::new_v4()
             ));
-            let mut open_opts = OpenOptions::new();
-            open_opts.read(true).write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                open_opts.mode(0o600);
-            }
-            let file = open_opts.open(&path).map_err(|e| {
+            #[cfg(target_os = "windows")]
+            let file = mlx_paged_attn::win_security::create_private_delete_on_close_file(
+                &path, true, false,
+            )
+            .map_err(|e| {
                 Error::from_reason(format!(
-                    "LayerBoundaryFile::create: failed to create {}: {e}",
+                    "LayerBoundaryFile::create: failed to create private boundary file {}: {e}",
                     path.display()
                 ))
             })?;
+            #[cfg(not(target_os = "windows"))]
+            let file = {
+                let mut open_opts = OpenOptions::new();
+                open_opts.read(true).write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    open_opts.mode(0o600);
+                }
+                open_opts.open(&path).map_err(|e| {
+                    Error::from_reason(format!(
+                        "LayerBoundaryFile::create: failed to create {}: {e}",
+                        path.display()
+                    ))
+                })?
+            };
             #[cfg(unix)]
             {
                 std::fs::remove_file(&path).map_err(|e| {
@@ -3439,20 +3794,209 @@ mod layer_boundary {
                     let _ = libc::fcntl(fd, libc::F_NOCACHE, 1);
                     let _ = libc::fcntl(fd, libc::F_RDAHEAD, 0);
                 }
+                let bounce = AlignedBounceBuf::new(bounce_cap)?;
+                Ok(Some(Self {
+                    file: Some(file),
+                    bounce,
+                    cols,
+                    row_bytes,
+                    slice_rows,
+                    chunk_rows: chunk_rows.to_vec(),
+                    chunk_offsets,
+                }))
             }
 
-            let bounce = AlignedBounceBuf::new(bounce_cap)?;
-            Ok(Some(Self {
-                file,
-                #[cfg(not(unix))]
-                path,
-                bounce,
-                cols,
-                row_bytes,
-                slice_rows,
-                chunk_rows: chunk_rows.to_vec(),
-                chunk_offsets,
-            }))
+            #[cfg(not(target_os = "macos"))]
+            {
+                #[cfg(any(unix, windows))]
+                let read_file = open_independent_read_handle(&file).map_err(|e| {
+                    Error::from_reason(format!(
+                        "LayerBoundaryFile::create: failed to open independent read handle: {e}"
+                    ))
+                })?;
+                #[cfg(all(not(unix), not(windows)))]
+                let read_file = open_independent_read_handle(&path).map_err(|e| {
+                    Error::from_reason(format!(
+                        "LayerBoundaryFile::create: failed to open independent read handle: {e}"
+                    ))
+                })?;
+
+                let (write_tx, write_rx) = mpsc::channel();
+                let (write_done_tx, write_done_rx) = mpsc::channel();
+                let (flush_done_tx, flush_done_rx) = mpsc::channel();
+                let write_worker = thread::Builder::new()
+                    .name("qwen4-boundary-wr".to_string())
+                    .spawn(move || {
+                        run_write_worker(file, write_rx, write_done_tx, flush_done_tx);
+                    })
+                    .map_err(|e| {
+                        Error::from_reason(format!(
+                            "LayerBoundaryFile::create: failed to spawn writer worker: {e}"
+                        ))
+                    })?;
+
+                let (read_tx, read_rx) = mpsc::channel();
+                let (read_done_tx, read_done_rx) = mpsc::channel();
+                let read_worker = match thread::Builder::new()
+                    .name("qwen4-boundary-rd".to_string())
+                    .spawn(move || {
+                        run_read_worker(read_file, read_rx, read_done_tx);
+                    }) {
+                    Ok(handle) => handle,
+                    Err(e) => {
+                        let _ = write_tx.send(WriteCmd::Shutdown);
+                        drop(write_tx);
+                        let _ = write_worker.join();
+                        return Err(Error::from_reason(format!(
+                            "LayerBoundaryFile::create: failed to spawn reader worker: {e}"
+                        )));
+                    }
+                };
+
+                Ok(Some(Self {
+                    write_tx: Some(write_tx),
+                    write_done_rx,
+                    flush_done_rx,
+                    write_worker: Some(write_worker),
+                    read_tx: Some(read_tx),
+                    read_done_rx,
+                    read_worker: Some(read_worker),
+                    write_buf: Some(Vec::new()),
+                    write_in_flight: false,
+                    read_buf: Some(Vec::new()),
+                    read_in_flight: None,
+                    sticky_err: None,
+                    #[cfg(not(unix))]
+                    path,
+                    cols,
+                    chunk_rows: chunk_rows.to_vec(),
+                    chunk_offsets,
+                }))
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        fn wait_write_in_flight(&mut self) -> Result<()> {
+            if !self.write_in_flight {
+                return Ok(());
+            }
+            self.write_in_flight = false;
+            match self.write_done_rx.recv() {
+                Ok(Ok(buf)) => {
+                    self.write_buf = Some(buf);
+                    Ok(())
+                }
+                Ok(Err(msg)) => {
+                    self.sticky_err = Some(msg.clone());
+                    Err(Error::from_reason(msg))
+                }
+                Err(_) => {
+                    let msg = "LayerBoundaryFile: I/O worker exited unexpectedly during write"
+                        .to_string();
+                    self.sticky_err = Some(msg.clone());
+                    Err(Error::from_reason(msg))
+                }
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        fn wait_read_in_flight(&mut self) -> Result<Option<(usize, Vec<u16>)>> {
+            let Some(expected_idx) = self.read_in_flight.take() else {
+                return Ok(None);
+            };
+            match self.read_done_rx.recv() {
+                Ok((got_idx, Ok(buf))) => {
+                    debug_assert_eq!(got_idx, expected_idx);
+                    Ok(Some((got_idx, buf)))
+                }
+                Ok((_, Err(msg))) => {
+                    self.sticky_err = Some(msg.clone());
+                    Err(Error::from_reason(msg))
+                }
+                Err(_) => {
+                    let msg =
+                        "LayerBoundaryFile: I/O worker exited unexpectedly during read".to_string();
+                    self.sticky_err = Some(msg.clone());
+                    Err(Error::from_reason(msg))
+                }
+            }
+        }
+
+        /// Kick off an overlapped background read of `chunk_idx` on non-macOS.
+        /// No-op on macOS (unified-memory O(1) bounce path).
+        pub(super) fn prefetch_chunk(&mut self, chunk_idx: usize) -> Result<()> {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = chunk_idx;
+                Ok(())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if self.read_in_flight.is_some() || chunk_idx >= self.chunk_rows.len() {
+                    return Ok(());
+                }
+                if let Some(err) = self.sticky_err.as_ref() {
+                    return Err(Error::from_reason(err.clone()));
+                }
+                let rows = self.chunk_rows[chunk_idx];
+                let n_elems = rows * self.cols;
+                let byte_len = n_elems * std::mem::size_of::<u16>();
+                let offset = self.chunk_offsets[chunk_idx];
+                let mut buf = self.read_buf.take().unwrap_or_default();
+                buf.resize(n_elems, 0);
+                let tx = self.read_tx.as_ref().ok_or_else(|| {
+                    Error::from_reason("LayerBoundaryFile::prefetch_chunk: reader worker closed")
+                })?;
+                tx.send(ReadCmd::Prefetch {
+                    chunk_idx,
+                    offset,
+                    byte_len,
+                    buf,
+                })
+                .map_err(|_| {
+                    Error::from_reason(
+                        "LayerBoundaryFile::prefetch_chunk: reader worker disconnected",
+                    )
+                })?;
+                self.read_in_flight = Some(chunk_idx);
+                Ok(())
+            }
+        }
+
+        /// Wait for any in-flight background writes (and reads) from the
+        /// finished layer group before the next group begins reading.
+        pub(super) fn finish_group(&mut self) -> Result<()> {
+            #[cfg(target_os = "macos")]
+            {
+                Ok(())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.wait_write_in_flight()?;
+                if let Some((_, buf)) = self.wait_read_in_flight()? {
+                    self.read_buf = Some(buf);
+                }
+                if let Some(err) = self.sticky_err.as_ref() {
+                    return Err(Error::from_reason(err.clone()));
+                }
+                let tx = self.write_tx.as_ref().ok_or_else(|| {
+                    Error::from_reason("LayerBoundaryFile::finish_group: writer worker closed")
+                })?;
+                tx.send(WriteCmd::Flush).map_err(|_| {
+                    Error::from_reason(
+                        "LayerBoundaryFile::finish_group: writer worker disconnected",
+                    )
+                })?;
+                self.flush_done_rx.recv().map_err(|_| {
+                    Error::from_reason(
+                        "LayerBoundaryFile::finish_group: writer worker exited during flush",
+                    )
+                })?;
+                if let Some(err) = self.sticky_err.as_ref() {
+                    return Err(Error::from_reason(err.clone()));
+                }
+                Ok(())
+            }
         }
 
         pub(super) fn write_chunk(&mut self, chunk_idx: usize, arr: &MxArray) -> Result<()> {
@@ -3478,133 +4022,269 @@ mod layer_boundary {
                 )));
             }
 
-            let mut file_off = self.chunk_offsets[chunk_idx];
-            let mut r0 = 0usize;
-            while r0 < rows {
-                let cur = (rows - r0).min(self.slice_rows);
-                let byte_len = cur * self.row_bytes;
-                let aligned_len = byte_len.next_multiple_of(IO_ALIGN);
-                if aligned_len > self.bounce.len() {
-                    return Err(Error::from_reason(format!(
-                        "LayerBoundaryFile::write_chunk: aligned_len {aligned_len} exceeds bounce cap {}",
-                        self.bounce.len()
-                    )));
-                }
-                let part = if r0 == 0 && cur == rows {
-                    bf16.clone()
-                } else {
-                    bf16.slice_axis(1, r0 as i64, (r0 + cur) as i64)?
-                };
-                let n_elems = cur * self.cols;
-                let bounce_slice = self.bounce.as_mut_slice();
-                // SAFETY: `bounce_slice` is 16 KiB-aligned on macOS (and at least
-                // 2-byte aligned on all platforms via `Vec<u8>`? Use `align_to_mut`
-                // check or safe copy when unaligned).
-                #[cfg(target_os = "macos")]
-                let ok = unsafe {
-                    mlx_sys::mlx_array_to_uint16(
-                        part.as_raw_ptr(),
-                        bounce_slice.as_mut_ptr().cast::<u16>(),
-                        n_elems,
-                    )
-                };
-                #[cfg(not(target_os = "macos"))]
-                let ok = {
-                    let vals = part.to_uint16_native()?;
-                    if vals.len() != n_elems {
-                        false
-                    } else {
-                        for (i, &w) in vals.iter().enumerate() {
-                            let bytes = w.to_ne_bytes();
-                            bounce_slice[i * 2] = bytes[0];
-                            bounce_slice[i * 2 + 1] = bytes[1];
-                        }
-                        true
+            #[cfg(target_os = "macos")]
+            {
+                let mut file_off = self.chunk_offsets[chunk_idx];
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let cur = (rows - r0).min(self.slice_rows);
+                    let byte_len = cur * self.row_bytes;
+                    let aligned_len = byte_len.next_multiple_of(IO_ALIGN);
+                    if aligned_len > self.bounce.len() {
+                        return Err(Error::from_reason(format!(
+                            "LayerBoundaryFile::write_chunk: aligned_len {aligned_len} exceeds bounce cap {}",
+                            self.bounce.len()
+                        )));
                     }
-                };
-                if !ok {
-                    return Err(Error::from_reason(
-                        "LayerBoundaryFile::write_chunk: mlx_array_to_uint16 failed",
-                    ));
-                }
-                if aligned_len > byte_len {
-                    bounce_slice[byte_len..aligned_len].fill(0);
-                }
-                pwrite_all(&mut self.file, file_off, &bounce_slice[..aligned_len]).map_err(
-                    |e| {
+                    let part = if r0 == 0 && cur == rows {
+                        bf16.clone()
+                    } else {
+                        bf16.slice_axis(1, r0 as i64, (r0 + cur) as i64)?
+                    };
+                    let n_elems = cur * self.cols;
+                    let bounce_slice = self.bounce.as_mut_slice();
+                    // SAFETY: `bounce_slice` is 16 KiB-aligned (`IO_ALIGN`), so
+                    // pointer alignment >= align_of::<u16>(), and `byte_len == n_elems * 2`.
+                    let ok = unsafe {
+                        mlx_sys::mlx_array_to_uint16(
+                            part.as_raw_ptr(),
+                            bounce_slice.as_mut_ptr().cast::<u16>(),
+                            n_elems,
+                        )
+                    };
+                    if !ok {
+                        return Err(Error::from_reason(
+                            "LayerBoundaryFile::write_chunk: mlx_array_to_uint16 failed",
+                        ));
+                    }
+                    if aligned_len > byte_len {
+                        bounce_slice[byte_len..aligned_len].fill(0);
+                    }
+                    let file = self.file.as_mut().ok_or_else(|| {
+                        Error::from_reason("LayerBoundaryFile::write_chunk: file already closed")
+                    })?;
+                    pwrite_all(file, file_off, &bounce_slice[..aligned_len]).map_err(|e| {
                         Error::from_reason(format!(
                             "LayerBoundaryFile::write_chunk: pwrite failed (chunk={chunk_idx}, offset={file_off}): {e}"
                         ))
-                    },
-                )?;
-                file_off += aligned_len as u64;
-                r0 += cur;
+                    })?;
+                    file_off += aligned_len as u64;
+                    r0 += cur;
+                }
+                Ok(())
             }
-            Ok(())
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.wait_write_in_flight()?;
+                if let Some(err) = self.sticky_err.as_ref() {
+                    return Err(Error::from_reason(err.clone()));
+                }
+                let n_elems = rows * self.cols;
+                let byte_len = n_elems * std::mem::size_of::<u16>();
+                let mut buf = self.write_buf.take().unwrap_or_default();
+                buf.resize(n_elems, 0);
+                let mut ok = false;
+                #[cfg(target_endian = "little")]
+                if crate::accelerator::active_backend()
+                    == crate::accelerator::ActiveBackend::CudaGpu
+                {
+                    if !bf16.is_available() {
+                        bf16.eval();
+                    }
+                    let src_ptr = bf16.as_raw_ptr() as *const mlx_sys::mlx_array;
+                    let src_off = 0usize;
+                    let dst_ptr = buf.as_mut_ptr().cast::<std::ffi::c_void>();
+                    // SAFETY: `bf16` is an evaluated BF16 `MxArray` of `byte_len` bytes,
+                    // `buf` is a live mutable `Vec<u16>` of `n_elems` elements
+                    // (`byte_len == n_elems * 2`), and `mlx_cuda_kv_copy_d2h_batch`
+                    // synchronizes MLX's default GPU compute stream before pinned D2H
+                    // and returns `false` if `bf16` is non-contiguous (falling back to
+                    // `mlx_array_to_uint16`).
+                    ok = unsafe {
+                        mlx_sys::mlx_cuda_kv_copy_d2h_batch(
+                            &src_ptr, &src_off, &dst_ptr, &byte_len, 1,
+                        )
+                    };
+                }
+                if !ok {
+                    // SAFETY: `bf16` is a live BF16 `MxArray` with `n_elems` elements and
+                    // `buf` is a live mutable slice of `n_elems` `u16`s.
+                    ok = unsafe {
+                        mlx_sys::mlx_array_to_uint16(bf16.as_raw_ptr(), buf.as_mut_ptr(), n_elems)
+                    };
+                }
+                if !ok {
+                    self.write_buf = Some(buf);
+                    return Err(Error::from_reason(
+                        "LayerBoundaryFile::write_chunk: D2H copy failed",
+                    ));
+                }
+                let offset = self.chunk_offsets[chunk_idx];
+                let tx = self.write_tx.as_ref().ok_or_else(|| {
+                    Error::from_reason("LayerBoundaryFile::write_chunk: writer worker closed")
+                })?;
+                if tx
+                    .send(WriteCmd::Write {
+                        chunk_idx,
+                        offset,
+                        byte_len,
+                        buf,
+                    })
+                    .is_err()
+                {
+                    return Err(Error::from_reason(
+                        "LayerBoundaryFile::write_chunk: writer worker disconnected",
+                    ));
+                }
+                self.write_in_flight = true;
+                Ok(())
+            }
         }
 
-        pub(super) fn read_chunk(&mut self, chunk_idx: usize) -> Result<MxArray> {
+        /// Read `chunk_idx` into a device BF16 tensor and (on non-macOS)
+        /// immediately overlap-prefetch `next_chunk_idx` on the background I/O
+        /// worker while the GPU computes `chunk_idx`.
+        pub(super) fn read_chunk_and_prefetch(
+            &mut self,
+            chunk_idx: usize,
+            next_chunk_idx: Option<usize>,
+        ) -> Result<MxArray> {
             let rows = *self.chunk_rows.get(chunk_idx).ok_or_else(|| {
                 Error::from_reason(format!(
                     "LayerBoundaryFile::read_chunk: chunk {chunk_idx} out of range"
                 ))
             })?;
-            let mut file_off = self.chunk_offsets[chunk_idx];
-            let mut parts: Vec<MxArray> = Vec::new();
-            let mut r0 = 0usize;
-            while r0 < rows {
-                let cur = (rows - r0).min(self.slice_rows);
-                let byte_len = cur * self.row_bytes;
-                let aligned_len = byte_len.next_multiple_of(IO_ALIGN);
-                if aligned_len > self.bounce.len() {
-                    return Err(Error::from_reason(format!(
-                        "LayerBoundaryFile::read_chunk: aligned_len {aligned_len} exceeds bounce cap {}",
-                        self.bounce.len()
-                    )));
-                }
-                let bounce_slice = self.bounce.as_mut_slice();
-                pread_exact(&mut self.file, file_off, &mut bounce_slice[..aligned_len]).map_err(
-                    |e| {
+
+            #[cfg(target_os = "macos")]
+            {
+                let _ = next_chunk_idx;
+                let mut file_off = self.chunk_offsets[chunk_idx];
+                let mut parts: Vec<MxArray> = Vec::new();
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let cur = (rows - r0).min(self.slice_rows);
+                    let byte_len = cur * self.row_bytes;
+                    let aligned_len = byte_len.next_multiple_of(IO_ALIGN);
+                    if aligned_len > self.bounce.len() {
+                        return Err(Error::from_reason(format!(
+                            "LayerBoundaryFile::read_chunk: aligned_len {aligned_len} exceeds bounce cap {}",
+                            self.bounce.len()
+                        )));
+                    }
+                    let bounce_slice = self.bounce.as_mut_slice();
+                    let file = self.file.as_mut().ok_or_else(|| {
+                        Error::from_reason("LayerBoundaryFile::read_chunk: file already closed")
+                    })?;
+                    pread_exact(file, file_off, &mut bounce_slice[..aligned_len]).map_err(|e| {
                         Error::from_reason(format!(
                             "LayerBoundaryFile::read_chunk: pread failed (chunk={chunk_idx}, offset={file_off}): {e}"
                         ))
-                    },
-                )?;
-                let n_elems = cur * self.cols;
-                let shape = [1i64, cur as i64, self.cols as i64];
-                #[cfg(target_os = "macos")]
-                let part = {
+                    })?;
+                    let n_elems = cur * self.cols;
+                    let shape = [1i64, cur as i64, self.cols as i64];
                     // SAFETY: `bounce_slice` is 16 KiB-aligned (`IO_ALIGN`), so
                     // pointer alignment >= align_of::<u16>(), and `byte_len == n_elems * 2`.
                     let u16_slice = unsafe {
                         std::slice::from_raw_parts(bounce_slice.as_ptr().cast::<u16>(), n_elems)
                     };
-                    MxArray::from_bfloat16(u16_slice, &shape)?
-                };
-                #[cfg(not(target_os = "macos"))]
-                let part = {
-                    let mut words = Vec::with_capacity(n_elems);
-                    for chunk in bounce_slice[..byte_len].chunks_exact(2) {
-                        words.push(u16::from_ne_bytes([chunk[0], chunk[1]]));
-                    }
-                    MxArray::from_bfloat16(&words, &shape)?
-                };
-                parts.push(part);
-                file_off += aligned_len as u64;
-                r0 += cur;
+                    let part = MxArray::from_bfloat16(u16_slice, &shape)?;
+                    parts.push(part);
+                    file_off += aligned_len as u64;
+                    r0 += cur;
+                }
+                if parts.len() == 1 {
+                    Ok(parts.remove(0))
+                } else {
+                    MxArray::concatenate_many(parts.iter().collect(), Some(1))
+                }
             }
-            if parts.len() == 1 {
-                Ok(parts.remove(0))
-            } else {
-                MxArray::concatenate_many(parts.iter().collect(), Some(1))
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                if let Some(err) = self.sticky_err.as_ref() {
+                    return Err(Error::from_reason(err.clone()));
+                }
+                let filled_buf = if self.read_in_flight == Some(chunk_idx) {
+                    self.wait_read_in_flight()?
+                        .ok_or_else(|| {
+                            Error::from_reason(
+                                "LayerBoundaryFile::read_chunk: missing in-flight prefetch",
+                            )
+                        })?
+                        .1
+                } else {
+                    if let Some((_, stale_buf)) = self.wait_read_in_flight()? {
+                        self.read_buf = Some(stale_buf);
+                    }
+                    self.prefetch_chunk(chunk_idx)?;
+                    self.wait_read_in_flight()?
+                        .ok_or_else(|| {
+                            Error::from_reason(
+                                "LayerBoundaryFile::read_chunk: missing synchronous read result",
+                            )
+                        })?
+                        .1
+                };
+                let n_elems = rows * self.cols;
+                let shape = [1i64, rows as i64, self.cols as i64];
+                let upload_res = upload_bf16_host_slice(&filled_buf[..n_elems], &shape);
+                self.read_buf = Some(filled_buf);
+                let arr = upload_res?;
+                if let Some(next_idx) = next_chunk_idx {
+                    self.prefetch_chunk(next_idx)?;
+                }
+                Ok(arr)
             }
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "macos"))]
     impl Drop for LayerBoundaryFile {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
+            if let Some(tx) = self.write_tx.take() {
+                let _ = tx.send(WriteCmd::Shutdown);
+            }
+            if let Some(tx) = self.read_tx.take() {
+                let _ = tx.send(ReadCmd::Shutdown);
+            }
+            if let Some(handle) = self.write_worker.take() {
+                let _ = handle.join();
+            }
+            if let Some(handle) = self.read_worker.take() {
+                let _ = handle.join();
+            }
+            // On Windows, `FILE_FLAG_DELETE_ON_CLOSE` already deleted the kernel
+            // file object once both workers dropped their handles before `join()` returned.
+            #[cfg(all(not(unix), not(windows)))]
+            {
+                let _ = std::fs::remove_file(&self.path);
+            }
         }
     }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub(in super::super) fn test_create_and_write_layer_boundary_file() -> Result<Box<dyn std::any::Any>>
+{
+    let mut boundary = layer_boundary::LayerBoundaryFile::create(&[4], 64, 0)?
+        .ok_or_else(|| Error::from_reason("LayerBoundaryFile::create returned None"))?;
+    let data = vec![1.0f32; 4 * 64];
+    let arr = MxArray::from_float32(&data, &[1, 4, 64])?.astype(DType::BFloat16)?;
+    boundary.write_chunk(0, &arr)?;
+    boundary.finish_group()?;
+    Ok(Box::new(boundary))
+}
+
+#[cfg(all(windows, any(test, feature = "test-hooks")))]
+pub(in super::super) fn test_create_and_write_layer_boundary_file_with_path()
+-> Result<(Box<dyn std::any::Any>, std::path::PathBuf)> {
+    let mut boundary = layer_boundary::LayerBoundaryFile::create(&[4], 64, 0)?
+        .ok_or_else(|| Error::from_reason("LayerBoundaryFile::create returned None"))?;
+    let data = vec![1.0f32; 4 * 64];
+    let arr = MxArray::from_float32(&data, &[1, 4, 64])?.astype(DType::BFloat16)?;
+    boundary.write_chunk(0, &arr)?;
+    boundary.finish_group()?;
+    let path = boundary.path().to_path_buf();
+    Ok((Box::new(boundary), path))
 }

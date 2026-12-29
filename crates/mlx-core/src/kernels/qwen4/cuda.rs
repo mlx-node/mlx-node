@@ -2745,3 +2745,371 @@ pub fn gdn_tree_batch_lanes_cuda(
         state_outs,
     }))
 }
+
+/// Standalone CUDA SSD-KV linear-index top-K selector (`mlx_qwen4_ssd_kv_index_select_cuda`,
+/// single-output `sel_all [Q_len, top_k_blocks]` Int32 ascending, `-1` padded when
+/// `complete < top_k_blocks`).
+///
+/// Reads linearly indexed `index_pool [num_idx_pages, 8, 128]` (or `[cap_blocks, 128]`)
+/// in either FP8 E4M3 (`Uint8`) or `BFloat16` with zero `block_table` indirection.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn ssd_kv_index_select_cuda(
+    iq: &MxArray,
+    iw: Option<&MxArray>,
+    index_pool: &MxArray,
+    base_pos: usize,
+    num_index_blocks: usize,
+    top_k_blocks: usize,
+) -> Result<Option<MxArray>> {
+    if active_backend() != ActiveBackend::CudaGpu
+        || base_pos > i32::MAX as usize
+        || num_index_blocks > i32::MAX as usize
+        || top_k_blocks == 0
+        || top_k_blocks > 512
+    {
+        return Ok(None);
+    }
+    let idx_fp8 = index_pool.dtype()? == DType::Uint8;
+    let iw_ptr = iw.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let mut out_sel = std::ptr::null_mut();
+    let ok = unsafe {
+        sys::mlx_qwen4_ssd_kv_index_select_cuda(
+            iq.as_raw_ptr(),
+            iw_ptr,
+            index_pool.as_raw_ptr(),
+            std::ptr::null_mut(),
+            base_pos as i32,
+            num_index_blocks as i32,
+            top_k_blocks as i32,
+            idx_fp8,
+            0.0,
+            &mut out_sel,
+            std::ptr::null_mut(),
+        )
+    };
+    if !ok || out_sel.is_null() {
+        if !out_sel.is_null() {
+            unsafe { sys::mlx_array_delete(out_sel) };
+        }
+        return Ok(None);
+    }
+    Ok(Some(MxArray::from_handle(
+        out_sel,
+        "qwen4_ssd_kv_index_select_cuda",
+    )?))
+}
+
+/// Dual-output CUDA SSD-KV linear-index top-K selector (`mlx_qwen4_ssd_kv_index_select_cuda`)
+/// returning `(sel_res [Q_len, top_k_blocks], sel_next [Q_len, top_k_blocks])` Int32 ascending:
+///
+/// - `sel_res`: strictly unbiased top-K among resident blocks (`resident_bits`), `-1` padded
+///   if fewer than `top_k_blocks` resident blocks exist.
+/// - `sel_next`: top-K across all `0..complete` blocks with MFlashKV adaptive residency bonus
+///   `delta = residency_bonus * max(mean, 0.1)` added to resident blocks when
+///   `residency_bonus > 0.0` (exact unbiased top-K when `residency_bonus == 0.0`).
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn ssd_kv_index_select_dual_cuda(
+    iq: &MxArray,
+    iw: Option<&MxArray>,
+    index_pool: &MxArray,
+    resident_bits: &MxArray,
+    base_pos: usize,
+    num_index_blocks: usize,
+    top_k_blocks: usize,
+    residency_bonus: f32,
+) -> Result<Option<(MxArray, MxArray)>> {
+    if active_backend() != ActiveBackend::CudaGpu
+        || base_pos > i32::MAX as usize
+        || num_index_blocks > i32::MAX as usize
+        || top_k_blocks == 0
+        || top_k_blocks > 512
+        || !residency_bonus.is_finite()
+        || residency_bonus < 0.0
+    {
+        return Ok(None);
+    }
+    let idx_fp8 = index_pool.dtype()? == DType::Uint8;
+    let iw_ptr = iw.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let mut out_res = std::ptr::null_mut();
+    let mut out_next = std::ptr::null_mut();
+    let ok = unsafe {
+        sys::mlx_qwen4_ssd_kv_index_select_cuda(
+            iq.as_raw_ptr(),
+            iw_ptr,
+            index_pool.as_raw_ptr(),
+            resident_bits.as_raw_ptr(),
+            base_pos as i32,
+            num_index_blocks as i32,
+            top_k_blocks as i32,
+            idx_fp8,
+            residency_bonus,
+            &mut out_res,
+            &mut out_next,
+        )
+    };
+    if !ok || out_res.is_null() || out_next.is_null() {
+        unsafe {
+            if !out_res.is_null() {
+                sys::mlx_array_delete(out_res);
+            }
+            if !out_next.is_null() {
+                sys::mlx_array_delete(out_next);
+            }
+        }
+        return Ok(None);
+    }
+    let sel_res = match MxArray::from_handle(out_res, "qwen4_ssd_kv_index_select_dual_cuda:res") {
+        Ok(arr) => arr,
+        Err(err) => {
+            unsafe { sys::mlx_array_delete(out_next) };
+            return Err(err);
+        }
+    };
+    let sel_next = MxArray::from_handle(out_next, "qwen4_ssd_kv_index_select_dual_cuda:next")?;
+    Ok(Some((sel_res, sel_next)))
+}
+
+/// 4-token (`page_size = 4`) CUDA SSD-KV prefill (`mlx_qwen4_ssd_kv_prefill_cuda`) over
+/// `SsdKvPlanes` (NVFP4+FP8 or BF16+BF16) with optional fused sigmoid gate (`qg`).
+///
+/// Supports 3 modes:
+/// 1. **Dense**: `preselected_block_ids = None` and `base_pos + Q_len <= top_k_blocks * 4`
+///    (or `num_index_blocks <= top_k_blocks`).
+/// 2. **Sparse with inline linear index**: `preselected_block_ids = None`, `iq = Some(..)`,
+///    `index_pool = Some(..)`.
+/// 3. **Sparse with pre-selected `block_ids`**: `preselected_block_ids = Some(ids)` with
+///    optional `sel_row_offset` for zero-copy sub-tiling (handles `-1` padding cleanly).
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn ssd_kv_prefill_cuda(
+    q: &MxArray,
+    iq: Option<&MxArray>,
+    iw: Option<&MxArray>,
+    k_pool: &MxArray,
+    v_pool: &MxArray,
+    k_scales: Option<&MxArray>,
+    v_scales: Option<&MxArray>,
+    index_pool: Option<&MxArray>,
+    block_table: &MxArray,
+    preselected_block_ids: Option<&MxArray>,
+    sel_row_offset: usize,
+    base_pos: usize,
+    num_index_blocks: Option<usize>,
+    scale: f32,
+    top_k_blocks: usize,
+    qg: Option<&MxArray>,
+) -> Result<Option<MxArray>> {
+    if active_backend() != ActiveBackend::CudaGpu
+        || sel_row_offset > i32::MAX as usize
+        || base_pos > i32::MAX as usize
+        || top_k_blocks == 0
+        || top_k_blocks > 512
+    {
+        return Ok(None);
+    }
+    let num_idx = match num_index_blocks {
+        Some(n) => {
+            if n > i32::MAX as usize {
+                return Ok(None);
+            }
+            n as i32
+        }
+        None => -1,
+    };
+    let iq_ptr = iq.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let iw_ptr = iw.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let ks_ptr = k_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let vs_ptr = v_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let ip_ptr = index_pool.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let presel_ptr = preselected_block_ids.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let qg_ptr = qg.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let handle = unsafe {
+        sys::mlx_qwen4_ssd_kv_prefill_cuda(
+            q.as_raw_ptr(),
+            iq_ptr,
+            iw_ptr,
+            k_pool.as_raw_ptr(),
+            v_pool.as_raw_ptr(),
+            ks_ptr,
+            vs_ptr,
+            ip_ptr,
+            block_table.as_raw_ptr(),
+            presel_ptr,
+            sel_row_offset as i32,
+            base_pos as i32,
+            num_idx,
+            scale,
+            top_k_blocks as i32,
+            qg_ptr,
+        )
+    };
+    if handle.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(MxArray::from_handle(
+        handle,
+        "qwen4_ssd_kv_prefill_cuda",
+    )?))
+}
+
+/// Single-lane (`L = 1`, `T_tot in 1..=32`) 4-token (`page_size = 4`) CUDA SSD-KV decode
+/// & linear verify attention (`mlx_qwen4_ssd_kv_attention_batch_cuda`).
+///
+/// Supports Dense (`preselected_block_ids = None` and `iq = None` or
+/// `num_index_blocks <= top_k_blocks`), Sparse with pre-selected `block_ids`
+/// (`preselected_block_ids = Some(..)`), and inline linear-index sparse
+/// (`iq = Some(..)`, `index_pool = Some(..)`).
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn ssd_kv_attention_batch_cuda(
+    q: &MxArray,
+    iq: Option<&MxArray>,
+    iw: Option<&MxArray>,
+    k_pool: &MxArray,
+    v_pool: &MxArray,
+    k_scales: Option<&MxArray>,
+    v_scales: Option<&MxArray>,
+    index_pool: Option<&MxArray>,
+    block_table: &MxArray,
+    query_ends: &MxArray,
+    preselected_block_ids: Option<&MxArray>,
+    num_index_blocks: usize,
+    scale: f32,
+    top_k_blocks: usize,
+) -> Result<Option<MxArray>> {
+    if active_backend() != ActiveBackend::CudaGpu
+        || num_index_blocks > i32::MAX as usize
+        || top_k_blocks == 0
+        || top_k_blocks > 512
+    {
+        return Ok(None);
+    }
+    let iq_ptr = iq.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let iw_ptr = iw.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let ks_ptr = k_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let vs_ptr = v_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let ip_ptr = index_pool.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let presel_ptr = preselected_block_ids.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let mut out_attn = std::ptr::null_mut();
+    let ok = unsafe {
+        sys::mlx_qwen4_ssd_kv_attention_batch_cuda(
+            q.as_raw_ptr(),
+            iq_ptr,
+            iw_ptr,
+            k_pool.as_raw_ptr(),
+            v_pool.as_raw_ptr(),
+            ks_ptr,
+            vs_ptr,
+            ip_ptr,
+            block_table.as_raw_ptr(),
+            query_ends.as_raw_ptr(),
+            presel_ptr,
+            std::ptr::null_mut(),
+            num_index_blocks as i32,
+            scale,
+            top_k_blocks as i32,
+            0.0,
+            &mut out_attn,
+            std::ptr::null_mut(),
+        )
+    };
+    if !ok || out_attn.is_null() {
+        if !out_attn.is_null() {
+            unsafe { sys::mlx_array_delete(out_attn) };
+        }
+        return Ok(None);
+    }
+    Ok(Some(MxArray::from_handle(
+        out_attn,
+        "qwen4_ssd_kv_attention_batch_cuda",
+    )?))
+}
+
+/// Fused dual-output step-ahead 4-token (`page_size = 4`) CUDA SSD-KV decode & linear verify
+/// (`mlx_qwen4_ssd_kv_attention_batch_cuda` with `resident_bits`):
+///
+/// Scores linear `index_pool` once, extracts unbiased resident-only `sel_res` for split-K
+/// TC SDPA + causal tail AND `sel_next` with MFlashKV adaptive residency bonus
+/// (`residency_bonus * max(mean, 0.1)` on resident blocks), and returns
+/// `(out [1, Hq, T_tot, 256] BF16, sel_next [T_tot, top_k_blocks] Int32)`.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn ssd_kv_attention_batch_dual_cuda(
+    q: &MxArray,
+    iq: &MxArray,
+    iw: Option<&MxArray>,
+    k_pool: &MxArray,
+    v_pool: &MxArray,
+    k_scales: Option<&MxArray>,
+    v_scales: Option<&MxArray>,
+    index_pool: &MxArray,
+    block_table: &MxArray,
+    query_ends: &MxArray,
+    resident_bits: &MxArray,
+    num_index_blocks: usize,
+    scale: f32,
+    top_k_blocks: usize,
+    residency_bonus: f32,
+) -> Result<Option<(MxArray, MxArray)>> {
+    if active_backend() != ActiveBackend::CudaGpu
+        || num_index_blocks > i32::MAX as usize
+        || top_k_blocks == 0
+        || top_k_blocks > 512
+        || !residency_bonus.is_finite()
+        || residency_bonus < 0.0
+    {
+        return Ok(None);
+    }
+    let iw_ptr = iw.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let ks_ptr = k_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let vs_ptr = v_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let mut out_attn = std::ptr::null_mut();
+    let mut out_sel_next = std::ptr::null_mut();
+    let ok = unsafe {
+        sys::mlx_qwen4_ssd_kv_attention_batch_cuda(
+            q.as_raw_ptr(),
+            iq.as_raw_ptr(),
+            iw_ptr,
+            k_pool.as_raw_ptr(),
+            v_pool.as_raw_ptr(),
+            ks_ptr,
+            vs_ptr,
+            index_pool.as_raw_ptr(),
+            block_table.as_raw_ptr(),
+            query_ends.as_raw_ptr(),
+            std::ptr::null_mut(),
+            resident_bits.as_raw_ptr(),
+            num_index_blocks as i32,
+            scale,
+            top_k_blocks as i32,
+            residency_bonus,
+            &mut out_attn,
+            &mut out_sel_next,
+        )
+    };
+    if !ok || out_attn.is_null() || out_sel_next.is_null() {
+        unsafe {
+            if !out_attn.is_null() {
+                sys::mlx_array_delete(out_attn);
+            }
+            if !out_sel_next.is_null() {
+                sys::mlx_array_delete(out_sel_next);
+            }
+        }
+        return Ok(None);
+    }
+    let attn = match MxArray::from_handle(out_attn, "qwen4_ssd_kv_attention_batch_dual_cuda:attn") {
+        Ok(arr) => arr,
+        Err(err) => {
+            unsafe { sys::mlx_array_delete(out_sel_next) };
+            return Err(err);
+        }
+    };
+    let sel_next = MxArray::from_handle(
+        out_sel_next,
+        "qwen4_ssd_kv_attention_batch_dual_cuda:sel_next",
+    )?;
+    Ok(Some((attn, sel_next)))
+}

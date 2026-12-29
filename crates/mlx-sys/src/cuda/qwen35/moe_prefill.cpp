@@ -2,6 +2,7 @@
 
 #ifdef MLX_NODE_CUDA_ENABLED
 
+#include "cuda/cuda_workspace_registry.h"
 #include "mlx_cuda_ops.h"
 #include "mlx/backend/gpu/copy.h"
 #include "mlx/primitives.h"
@@ -345,6 +346,25 @@ inline Qwen35MoeFewWorkspace& get_few_workspace(int dev, int stream_idx) {
   static std::mutex map_mu;
   // Intentionally leaked so GPU buffers are not destroyed during teardown.
   static auto* map = new std::unordered_map<uint64_t, Qwen35MoeFewWorkspace>();
+  static const bool registered = []() {
+    mlx_cuda_register_workspace_cleaner([]() {
+      std::vector<Qwen35MoeFewWorkspace*> entries;
+      {
+        std::lock_guard<std::mutex> lk(map_mu);
+        entries.reserve(map->size());
+        for (auto& kv : *map) {
+          entries.push_back(&kv.second);
+        }
+      }
+      for (auto* ws : entries) {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        ++ws->use_gen;
+        ws->reset_locked();
+      }
+    });
+    return true;
+  }();
+  (void)registered;
   const uint64_t key =
       (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
       static_cast<uint32_t>(stream_idx);
@@ -353,6 +373,8 @@ inline Qwen35MoeFewWorkspace& get_few_workspace(int dev, int stream_idx) {
 }
 
 // Persistent bucketed per-(device, stream) workspace for M >= 17 (prefill).
+// Keeps moderate prefill workspaces (<= 32 MiB) warm across turns, sheds
+// oversized bursts (> 32 MiB) on stream idle, and releases everything on unload.
 struct Qwen35MoePrefillWorkspace {
   std::mutex mu;
   uint64_t use_gen = 0;
@@ -447,6 +469,12 @@ struct Qwen35MoePrefillWorkspace {
     cap_tiles = 0;
     cap_h = 0;
     cap_i = 0;
+  }
+
+  void release_idle_locked() {
+    if (total_bytes_locked() > kIdleResidentBytes) {
+      reset_locked();
+    }
   }
 
   void ensure_locked(
@@ -666,6 +694,25 @@ inline Qwen35MoePrefillWorkspace& get_prefill_workspace(
   static std::mutex map_mu;
   static auto* map =
       new std::unordered_map<uint64_t, Qwen35MoePrefillWorkspace>();
+  static const bool registered = []() {
+    mlx_cuda_register_workspace_cleaner([]() {
+      std::vector<Qwen35MoePrefillWorkspace*> entries;
+      {
+        std::lock_guard<std::mutex> lk(map_mu);
+        entries.reserve(map->size());
+        for (auto& kv : *map) {
+          entries.push_back(&kv.second);
+        }
+      }
+      for (auto* ws : entries) {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        ++ws->use_gen;
+        ws->reset_locked();
+      }
+    });
+    return true;
+  }();
+  (void)registered;
   const uint64_t key =
       (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
       static_cast<uint32_t>(stream_idx);
@@ -1122,6 +1169,28 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
     const array& expert_ids = *ids_ref;
     const array& expert_weights = *wts_ref;
     const array& mid = *mid_ref;
+    encoder.add_temporary(expert_ids);
+    encoder.add_temporary(expert_weights);
+    encoder.add_temporary(mid);
+    if (rlog_ref) encoder.add_temporary(*rlog_ref);
+    if (dn_ref) encoder.add_temporary(*dn_ref);
+    if (need_i8_x) {
+      encoder.add_temporary(*xq_ref);
+      encoder.add_temporary(*xsc_ref);
+      encoder.add_temporary(*xqs_ref);
+    }
+    if (need_i8_mid) {
+      encoder.add_temporary(*mq_ref);
+      encoder.add_temporary(*msc_ref);
+      encoder.add_temporary(*mqs_ref);
+    }
+    if (use_plan) {
+      encoder.add_temporary(*ue_ref);
+      encoder.add_temporary(*bo_ref);
+      encoder.add_temporary(*pi_ref);
+      encoder.add_temporary(*pt_ref);
+      encoder.add_temporary(*nu_ref);
+    }
 
     // 1. Optional fused router GEMV/GEMM + softmax + top-K (+ optional renorm)
     if (router_is_weight_) {
@@ -1956,9 +2025,8 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
     if (pf_bytes > kIdleResidentBytes) {
       encoder.add_completed_handler([&ws, my_gen]() {
         std::lock_guard<std::mutex> lk(ws.mu);
-        if (ws.use_gen == my_gen &&
-            ws.total_bytes_locked() > kIdleResidentBytes) {
-          ws.reset_locked();
+        if (ws.use_gen == my_gen) {
+          ws.release_idle_locked();
         }
       });
     }
@@ -1973,6 +2041,45 @@ class Qwen35MoeCuda final : public UnaryPrimitive {
     const array& num_tiles = *nt_ref;
     const array& mid = *mid_ref;
     const array& down_out = *dn_ref;
+    encoder.add_temporary(expert_ids);
+    encoder.add_temporary(expert_weights);
+    encoder.add_temporary(sorted_pairs);
+    encoder.add_temporary(inv_perm);
+    encoder.add_temporary(tile_expert);
+    encoder.add_temporary(tile_begin);
+    encoder.add_temporary(tile_end);
+    encoder.add_temporary(num_tiles);
+    encoder.add_temporary(mid);
+    encoder.add_temporary(down_out);
+    if (rlog_ref) encoder.add_temporary(*rlog_ref);
+    if (need_i8_x) {
+      encoder.add_temporary(*xq_ref);
+      encoder.add_temporary(*xsc_ref);
+      encoder.add_temporary(*xqs_ref);
+    }
+    if (need_i8_mid) {
+      encoder.add_temporary(*mq_ref);
+      encoder.add_temporary(*msc_ref);
+      encoder.add_temporary(*mqs_ref);
+    }
+    if (need_fp4_x) {
+      encoder.add_temporary(*xfp4_ref);
+      encoder.add_temporary(*xfp4sc_ref);
+      encoder.add_temporary(*xinv_ref);
+    }
+    if (need_fp4_mid) {
+      encoder.add_temporary(*mfp4_ref);
+      encoder.add_temporary(*mfp4sc_ref);
+      encoder.add_temporary(*minv_ref);
+    }
+    if (need_mxfp8_x) {
+      encoder.add_temporary(*xmx_ref);
+      encoder.add_temporary(*xmxsc_ref);
+    }
+    if (need_mxfp8_mid) {
+      encoder.add_temporary(*mmx_ref);
+      encoder.add_temporary(*mmxsc_ref);
+    }
 
     // 1. Optional exact BF16-hi+lo Router GEMM + softmax + top-K (+ optional renorm)
     if (router_is_weight_) {

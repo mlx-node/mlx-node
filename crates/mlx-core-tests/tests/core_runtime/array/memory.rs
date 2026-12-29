@@ -1,12 +1,13 @@
 use mlx_core::array::memory::{
-    FreeReleasedSources, PAGED_PREFILL_CHUNK_SIZE_DEFAULT,
+    CUDA_IDLE_CACHE_TARGET_BYTES, FreeReleasedSources, PAGED_PREFILL_CHUNK_SIZE_DEFAULT,
     PRIVACY_FILTER_CACHE_CLEAR_INTERVAL_DEFAULT, SoftTrimPhase, TEST_CLEAR_CACHE_CALLS,
-    TEST_SOFT_TRIM_CALLS, TEST_TRIM_CACHE_CALLS, cuda_soft_trim_effective_cap, materialize_weights,
-    maybe_clear_cache_for_paged_step, metal_soft_trim_target, paged_decode_cache_clear_interval,
-    parse_chunk_size, parse_privacy_filter_cache_clear_interval,
+    TEST_SOFT_TRIM_CALLS, TEST_TRIM_CACHE_CALLS, compute_win_wddm_mempool_release_threshold,
+    cuda_idle_cache_target_bytes, cuda_memory_pressure_is_tight, cuda_soft_trim_effective_cap,
+    materialize_weights, maybe_clear_cache_for_paged_step, metal_soft_trim_target,
+    paged_decode_cache_clear_interval, parse_chunk_size, parse_privacy_filter_cache_clear_interval,
     should_clear_for_privacy_filter_call, soft_trim_bounds, soft_trim_bounds_for_cuda,
     soft_trim_bounds_for_metal_cap, soft_trim_cache, trim_cache, trim_cache_if_above,
-    trim_metal_cache_on_idle,
+    trim_cuda_cache_on_idle, trim_cuda_cache_on_reset, trim_metal_cache_on_idle,
 };
 use mlx_core::array::{DType, MxArray};
 use mlx_core::engine::governor::host::Pressure;
@@ -731,12 +732,193 @@ fn metal_soft_trim_target_respects_pressure_cap_and_phase_matrix() {
         }
     }
 
-    // 7. `trim_metal_cache_on_idle` never invokes nuclear `clear_cache`.
+    // 7. `trim_metal_cache_on_idle`, `trim_cuda_cache_on_idle`, and
+    //    `trim_cuda_cache_on_reset` never invoke nuclear `clear_cache`.
     let clears_before = TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get);
     let _ = trim_metal_cache_on_idle();
+    let _ = trim_cuda_cache_on_idle();
+    let _ = trim_cuda_cache_on_reset();
     assert_eq!(
         TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get),
         clears_before,
-        "trim_metal_cache_on_idle must never call nuclear clear_cache"
+        "idle/reset cache trimmers must never call nuclear clear_cache"
+    );
+}
+
+#[test]
+fn cuda_memory_pressure_is_tight_gates_idle_reclaim_on_headroom_and_caps() {
+    const MIB: u64 = 1u64 << 20;
+    const GIB: u64 = 1u64 << 30;
+
+    // 1. 128 GiB host: floor = min(max(12.8 GiB, 4 GiB), 12 GiB) = 12 GiB.
+    assert!(!cuda_memory_pressure_is_tight(
+        Some(64 * GIB),
+        128 * GIB,
+        Some(4 * GIB)
+    ));
+    assert!(!cuda_memory_pressure_is_tight(
+        Some(12 * GIB),
+        128 * GIB,
+        Some(4 * GIB)
+    ));
+    assert!(cuda_memory_pressure_is_tight(
+        Some(12 * GIB - 1),
+        128 * GIB,
+        Some(4 * GIB)
+    ));
+    assert!(cuda_memory_pressure_is_tight(
+        Some(8 * GIB),
+        128 * GIB,
+        None
+    ));
+
+    // 2. 24 GiB host: floor = min(max(2.4 GiB, 4 GiB), 12 GiB) = 4 GiB.
+    assert!(!cuda_memory_pressure_is_tight(
+        Some(10 * GIB),
+        24 * GIB,
+        Some(4 * GIB)
+    ));
+    assert!(!cuda_memory_pressure_is_tight(
+        Some(4 * GIB),
+        24 * GIB,
+        Some(4 * GIB)
+    ));
+    assert!(cuda_memory_pressure_is_tight(
+        Some(4 * GIB - 1),
+        24 * GIB,
+        Some(4 * GIB)
+    ));
+
+    // 3. 8 GiB host: floor = min(max(0.8 GiB, min(4 GiB, 2 GiB)), 12 GiB) = 2 GiB.
+    assert!(!cuda_memory_pressure_is_tight(
+        Some(3 * GIB),
+        8 * GIB,
+        Some(2 * GIB)
+    ));
+    assert!(!cuda_memory_pressure_is_tight(
+        Some(2 * GIB),
+        8 * GIB,
+        Some(2 * GIB)
+    ));
+    assert!(cuda_memory_pressure_is_tight(
+        Some(2 * GIB - 1),
+        8 * GIB,
+        Some(2 * GIB)
+    ));
+
+    // 4. Explicit / tight-fit active caps <= 1 GiB (including Some(0)) are
+    //    always treated as tight, even when free memory is abundant or unknown.
+    assert!(cuda_memory_pressure_is_tight(
+        Some(100 * GIB),
+        128 * GIB,
+        Some(0)
+    ));
+    assert!(cuda_memory_pressure_is_tight(None, 128 * GIB, Some(0)));
+    assert!(cuda_memory_pressure_is_tight(
+        Some(100 * GIB),
+        128 * GIB,
+        Some(512 * MIB)
+    ));
+    assert!(cuda_memory_pressure_is_tight(
+        Some(100 * GIB),
+        128 * GIB,
+        Some(GIB)
+    ));
+    assert!(!cuda_memory_pressure_is_tight(
+        Some(100 * GIB),
+        128 * GIB,
+        Some(GIB + 1)
+    ));
+
+    // 5. Unknown free memory (or zero total_bytes) with non-tight cap never
+    //    speculatively evicts warm CUDA pools.
+    assert!(!cuda_memory_pressure_is_tight(
+        None,
+        128 * GIB,
+        Some(4 * GIB)
+    ));
+    assert!(!cuda_memory_pressure_is_tight(None, 128 * GIB, None));
+    assert!(!cuda_memory_pressure_is_tight(
+        Some(512 * MIB),
+        0,
+        Some(4 * GIB)
+    ));
+}
+
+#[test]
+fn cuda_idle_cache_target_and_wddm_mempool_release_threshold_bounds() {
+    const MIB: u64 = 1u64 << 20;
+    const GIB: u64 = 1u64 << 30;
+
+    assert_eq!(CUDA_IDLE_CACHE_TARGET_BYTES, 256 * MIB);
+    assert_eq!(cuda_idle_cache_target_bytes(None), 256 * MIB);
+    assert_eq!(cuda_idle_cache_target_bytes(Some(4 * GIB)), 256 * MIB);
+    assert_eq!(cuda_idle_cache_target_bytes(Some(128 * MIB)), 128 * MIB);
+    assert_eq!(cuda_idle_cache_target_bytes(Some(0)), 0);
+
+    // Unloaded process returns 0 so WDDM releases unused segments cleanly.
+    assert_eq!(
+        compute_win_wddm_mempool_release_threshold(0, 0, Some(4 * GIB), 128 * GIB, None),
+        0
+    );
+    // Explicit env override in MiB always wins (including 0 to disable).
+    assert_eq!(
+        compute_win_wddm_mempool_release_threshold(
+            36 * GIB,
+            2 * GIB,
+            Some(4 * GIB),
+            128 * GIB,
+            Some(0)
+        ),
+        0
+    );
+    assert_eq!(
+        compute_win_wddm_mempool_release_threshold(
+            36 * GIB,
+            2 * GIB,
+            Some(4 * GIB),
+            128 * GIB,
+            Some(512)
+        ),
+        512 * MIB
+    );
+    // Steady-state threshold adds tightened 1.25x working_cap (+5 GiB at 4 GiB cap)
+    // instead of excessive +8 GiB slack.
+    assert_eq!(
+        compute_win_wddm_mempool_release_threshold(
+            36 * GIB,
+            2 * GIB,
+            Some(4 * GIB),
+            128 * GIB,
+            None
+        ),
+        36 * GIB + 2 * GIB + 5 * GIB
+    );
+    // Larger policy_cap_bytes still clamps working_cap to 4 GiB.
+    assert_eq!(
+        compute_win_wddm_mempool_release_threshold(
+            36 * GIB,
+            2 * GIB,
+            Some(32 * GIB),
+            128 * GIB,
+            None
+        ),
+        36 * GIB + 2 * GIB + 5 * GIB
+    );
+    // Tighter policy_cap_bytes scales slack proportionally (`working_cap + working_cap / 4`).
+    assert_eq!(
+        compute_win_wddm_mempool_release_threshold(20 * GIB, GIB, Some(2 * GIB), 128 * GIB, None),
+        20 * GIB + GIB + 2 * GIB + 512 * MIB
+    );
+    // Clamped to 85% of total_device_bytes when resident + slack would exceed it.
+    assert_eq!(
+        compute_win_wddm_mempool_release_threshold(
+            28 * GIB,
+            4 * GIB,
+            Some(4 * GIB),
+            32 * GIB,
+            None
+        ),
+        (32 * GIB / 20) * 17
     );
 }

@@ -3094,6 +3094,7 @@ fn make_longctx_ssd_plan(
     let hot_bytes =
         (num_layers as u64) * u64::from(hot_slots_per_layer) * (SSD_KV_RECORD_BYTES as u64);
     SsdKvPlan {
+        format: mlx_core::models::qwen4_exp::ssd_kv::SsdKvFormat::Int8,
         virtual_window_tokens,
         physical_window_tokens,
         num_layers,

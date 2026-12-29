@@ -1217,6 +1217,22 @@ impl Inner {
         self.probe_stored_media_ram(tokens, salt, spec)
     }
 
+    pub(super) fn turn_uses_ssd_kv(
+        &self,
+        prompt_tokens: usize,
+        explicit_output: usize,
+        warm: bool,
+    ) -> bool {
+        if self.ssd_kv_plan.is_none() {
+            return false;
+        }
+        let physical_limit = self.physical_context_limit();
+        let headroom = ssd_kv_exclusive_headroom(physical_limit);
+        prompt_tokens.saturating_add(headroom) > physical_limit
+            || prompt_tokens.saturating_add(explicit_output) > physical_limit
+            || (self.decoder.ssd_kv.is_some() && warm)
+    }
+
     fn prime_prefix_state_inner(
         &mut self,
         tokens: &[u32],
@@ -1305,12 +1321,8 @@ impl Inner {
             )));
         }
         if self.ssd_kv_plan.is_some() {
-            let physical_limit = self.physical_context_limit();
-            let headroom = ssd_kv_exclusive_headroom(physical_limit);
             let explicit_output = self.turn_explicit_max_new_tokens.unwrap_or(0);
-            let needs_ssd_kv = tokens.len().saturating_add(headroom) > physical_limit
-                || tokens.len().saturating_add(explicit_output) > physical_limit
-                || (self.decoder.ssd_kv.is_some() && warm);
+            let needs_ssd_kv = self.turn_uses_ssd_kv(tokens.len(), explicit_output, warm);
             if needs_ssd_kv {
                 if !warm && media_spec.is_some() {
                     if allow_media_fallback {
@@ -2199,6 +2211,9 @@ impl Inner {
             .map(|p| p.lane.window.maximum() as usize)
             .or_else(|| self.ssd_kv_plan.map(|s| s.physical_window_tokens as usize))
             .unwrap_or(self.decoder.context_window);
+        if let Some(ssd_plan) = self.ssd_kv_plan {
+            limit = limit.min(ssd_plan.physical_window_tokens as usize);
+        }
         if let Some(cap) = self.max_context {
             limit = limit.min(cap as usize);
         }
@@ -3855,6 +3870,46 @@ impl Inner {
     /// Disposable checkpoints never reach the SSD tier: one is retired only
     /// when a deeper intact text state covers its prefix, so the
     /// conversation's durable replay state still restores it.
+    /// Release completely free tail CUDA VMM extents above `runway_blocks`
+    /// once all turns have closed, independent of `self.disk`.
+    ///
+    /// Never evicts warm cached prefix blocks (`evict_cached = false`), so
+    /// warm-prefix hits stay 100% intact with zero overhead. Fast-paths to a
+    /// no-op without GPU sync when no tail extents are free.
+    pub(super) fn release_idle_vmm_pool_extents(&mut self) -> u64 {
+        if !self.open_turns.is_empty()
+            || self.exclusive_turn
+            || !self.prefix_states.decode_tracks.is_empty()
+            || !self.prefill_runs.is_empty()
+            || !self.media_specs.is_empty()
+            || !self.active_scheduled_seqs.is_empty()
+            || self.decoder.has_pending_tree_commit()
+            || self.decoder.ssd_kv.is_some()
+            || self.paged_restore_pending
+        {
+            return 0;
+        }
+        let Some(adapter) = self.decoder.paged.as_mut() else {
+            return 0;
+        };
+        if !adapter.layer_kv_pool().is_zero_copy_resizable() {
+            return 0;
+        }
+        let want = adapter.pool_allocated_bytes().unwrap_or(0);
+        if want == 0 {
+            return 0;
+        }
+        let freed = adapter.try_release_pool_extents(want, false);
+        if freed > 0 {
+            tracing::debug!(
+                target: "mlx_core::qwen4_exp::prefix",
+                released_pool_bytes = freed,
+                "unmapped free tail CUDA VMM KV extents on idle"
+            );
+        }
+        freed
+    }
+
     pub(super) fn maybe_demote_idle_prefixes(&mut self) -> bool {
         let Some(since) = self.prefix_states.idle_since() else {
             return false;
@@ -3884,6 +3939,9 @@ impl Inner {
             return false;
         }
         let Some(disk) = self.disk.as_ref() else {
+            if crate::array::cuda_memory_pressure_is_tight_now() {
+                self.release_idle_vmm_pool_extents();
+            }
             self.prefix_states.clear_idle();
             return false;
         };
@@ -3923,6 +3981,9 @@ impl Inner {
             .prefix_states
             .plan_idle_demotion(&|entry| disk.entry_ssd_intact(entry));
         if plan.durable.is_empty() && plan.checkpoints.is_empty() {
+            if crate::array::cuda_memory_pressure_is_tight_now() {
+                self.release_idle_vmm_pool_extents();
+            }
             self.prefix_states.clear_idle();
             if let Some(disk) = self.disk.as_ref() {
                 disk.set_wake_at(None);
@@ -6093,7 +6154,7 @@ impl Inner {
             }
         }
         if tracking && !tail.is_empty() {
-            let hidden = self.decoder.last_chunk_hidden.clone();
+            let hidden = std::mem::take(&mut self.decoder.last_chunk_hidden);
             self.observe_mtp_chunk(seq, tail, &hidden)?;
         }
         logits.ok_or_else(|| Error::from_reason("Qwen4 empty paged prefill"))
@@ -6171,7 +6232,9 @@ impl Inner {
             let is_media = self.media_prefill.is_some()
                 || self.decoder.has_media_rope()
                 || !self.decoder.media_digests.is_empty();
-            let allow_tiled = !is_media || self.decoder.metal_media_tiled_qsa_eligible();
+            let allow_tiled = !is_media
+                || self.decoder.metal_media_tiled_qsa_eligible()
+                || self.decoder.cuda_media_tiled_qsa_eligible();
             let window = self
                 .decoder
                 .prefill_rows_at_mode(self.decoder.history.len(), allow_tiled);
@@ -6274,7 +6337,7 @@ impl Inner {
             let ckpt_caches = self.decoder.take_prefill_ckpt();
             logits = Some(pass_res?);
             if self.mtp_tracking(seq) {
-                let hidden = self.decoder.last_chunk_hidden.clone();
+                let hidden = std::mem::take(&mut self.decoder.last_chunk_hidden);
                 self.observe_mtp_chunk(seq, chunk, &hidden)?;
             } else if self.mtp.has_owner(seq) {
                 self.observe_mtp(seq, chunk, &[])?;
@@ -7500,7 +7563,7 @@ impl HybridSchedulerBackend for Inner {
                                 .and_then(|turn| turn.interior_point(sub_start, sub_end));
                             let chunk = &source[sub_start..sub_end];
                             if self.mtp_tracking(seq) {
-                                let hidden = self.decoder.last_chunk_hidden.clone();
+                                let hidden = std::mem::take(&mut self.decoder.last_chunk_hidden);
                                 self.observe_mtp_chunk(seq, chunk, &hidden)?;
                                 // `observe_mtp_chunk` -> `draft_prefill_window` may
                                 // submit `async_eval` GPU work on Metal after
@@ -8874,11 +8937,12 @@ fn migrate_paged_to_ssd_kv(
                 // stream, and `&mut Decoder` guarantees no concurrent GPU or host thread
                 // mutates `page_ids` while staging reads them.
                 let staging = unsafe {
-                    super::ssd_kv::SsdKvStaging::extract_from_paged_cancellable(
+                    super::ssd_kv::SsdKvStaging::extract_from_paged_cancellable_with_format(
                         source_pool,
                         &page_ids,
                         ctx.decoder.history.len(),
                         plan.virtual_window_tokens,
+                        plan.format,
                         || ctx.decoder.check_cancelled(),
                     )
                 }
@@ -8887,9 +8951,10 @@ fn migrate_paged_to_ssd_kv(
                     .map_err(|err| (err, had_live_paged))
             })()
         } else {
-            super::ssd_kv::SsdKvPreflight::prepare_empty(
+            super::ssd_kv::SsdKvPreflight::prepare_empty_with_format(
                 plan.num_layers,
                 plan.virtual_window_tokens,
+                plan.format,
             )
             .map_err(|err| (err, had_live_paged && !tore_down_broken_ssd_kv))
         };
@@ -8916,7 +8981,7 @@ fn migrate_paged_to_ssd_kv(
     let expected_ssd_bytes = plan.index_bytes.saturating_add(
         (plan.num_layers as u64)
             .saturating_mul(u64::from(plan.hot_slots_per_layer))
-            .saturating_mul(super::ssd_kv::SSD_KV_RECORD_BYTES as u64),
+            .saturating_mul(plan.format.record_bytes() as u64),
     );
 
     // Serialize pre-drop cancellation/headroom checks -> drop-LayerKVPool ->
@@ -9018,6 +9083,7 @@ fn migrate_paged_to_ssd_kv(
         ctx.media_specs.clear();
         ctx.prefill_runs.clear();
         ctx.decoder.clear_scheduled_chunk_ple();
+        ctx.mtp.release(seq);
         for peer in peers {
             invalidate_parked_saved_history_slot(ctx.saved_history, peer);
             ctx.mtp.release(peer);
@@ -9115,7 +9181,8 @@ fn migrate_paged_to_ssd_kv(
     *ctx.ssd_kv_owner = Some((seq, salt));
     *ctx.paged_restore_pending = false;
     tracing::info!(
-        "Qwen4Exp ssd_kv: activated (migrated={}, hot_slots={}/layer, allocated={:.1} MiB)",
+        "Qwen4Exp ssd_kv: activated (format={:?}, migrated={}, hot_slots={}/layer, allocated={:.1} MiB)",
+        plan.format,
         migrated,
         plan.hot_slots_per_layer,
         allocated as f64 / (1024.0 * 1024.0),

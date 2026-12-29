@@ -1,13 +1,13 @@
 use std::sync::Mutex;
 
-use mlx_core::array::memory::SetCacheLimitError;
+use mlx_core::array::memory::{CUDA_AUTO_CACHE_LIMIT_BYTES, SetCacheLimitError};
 use mlx_core::cache_limit::{
     AppliedCacheLimit, ApplyLogLevel, CACHE_LIMIT_ENV, CacheLimitCoordinator,
     DECODE_CACHE_LIMIT_FLOOR, GIB, GPU_HEADROOM_ENV, MIN_FREELIST_BYTES, ModelCacheProfile,
-    ONE_GIB, PolicyOverride, apply_limit_with, cache_policy, compute_cache_limit,
-    compute_cache_limit_with_headroom_for_backend, coordinator, decode_cache_limit,
-    estimate_metal_overhead, estimate_user_headroom, memory_stats, metal_steady_cache_cap,
-    recompute_locked_with,
+    ONE_GIB, PolicyOverride, apply_cuda_auto_cache_cap, apply_limit_with, cache_policy,
+    compute_cache_limit, compute_cache_limit_with_headroom_for_backend, coordinator,
+    decode_cache_limit, estimate_metal_overhead, estimate_user_headroom, memory_stats,
+    metal_steady_cache_cap, recompute_locked_with,
 };
 
 /// Serializes tests that touch process-global env vars so one test
@@ -385,6 +385,20 @@ fn tight_fit_budget_below_steady_cap_is_never_raised() {
     // With 37.5 GB weights, budget_cap = 48 - 37.5 - 4 - 4.8 = 1.7 GB (< 3 GB).
     let cap = compute_cache_limit(37 * GB + GB / 2, 0, 48 * GB);
     approx_eq_gb(cap, 1.7);
+}
+
+#[test]
+fn apply_cuda_auto_cache_cap_clamps_all_cuda_hosts_to_4_gib_without_raising_tight_caps() {
+    assert_eq!(CUDA_AUTO_CACHE_LIMIT_BYTES, 4 * GB);
+    // CUDA (Windows WDDM and Linux CUDA) clamps auto budgets > 4 GiB down to 4 GiB.
+    assert_eq!(apply_cuda_auto_cache_cap(45 * GB, true), 4 * GB);
+    assert_eq!(apply_cuda_auto_cache_cap(4 * GB, true), 4 * GB);
+    // Tight-fit budgets below 4 GiB are never raised.
+    assert_eq!(apply_cuda_auto_cache_cap(2 * GB, true), 2 * GB);
+    assert_eq!(apply_cuda_auto_cache_cap(GB, true), GB);
+    // Non-CUDA hosts stay untouched.
+    assert_eq!(apply_cuda_auto_cache_cap(45 * GB, false), 45 * GB);
+    assert_eq!(apply_cuda_auto_cache_cap(2 * GB, false), 2 * GB);
 }
 
 #[test]

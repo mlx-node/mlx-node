@@ -13380,6 +13380,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             }
             if had_work_before_step && self.pending_restores.is_empty() {
                 crate::array::trim_metal_cache_on_idle();
+                crate::array::trim_cuda_cache_on_idle();
             }
         }
         if scheduler_idle

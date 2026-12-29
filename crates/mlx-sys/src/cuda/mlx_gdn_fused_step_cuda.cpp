@@ -67,8 +67,8 @@ inline array gdn_alloc_persistent(
 
 // Persistent per-(device, stream) workspace for the 3-stage BT=64 FLA GDN
 // prefill pipeline. OOM-safe staged reallocation + generation-gated idle
-// release when total bytes exceed 32 MiB (keeps small workspaces resident
-// for CUDA Graph pointer stability with zero per-layer cudaMallocAsync).
+// release when total bytes exceed 32 MiB (keeps moderate workspaces resident
+// across back-to-back prefills with zero per-layer cudaMallocAsync churn).
 struct GdnFlaWorkspace {
   std::mutex mu;
   uint64_t use_gen = 0;
@@ -115,6 +115,12 @@ struct GdnFlaWorkspace {
     chunk_k_scale.reset();
     cap_bhw = 0;
     cap_bhc = 0;
+  }
+
+  void release_idle_locked() {
+    if (total_bytes_locked() > kGdnFlaIdleResidentBytes) {
+      reset_locked();
+    }
   }
 
   static void retire(std::optional<array>& opt, cu::CommandEncoder& encoder) {
@@ -704,9 +710,8 @@ public:
       if (ws_bytes > kGdnFlaIdleResidentBytes) {
         encoder.add_completed_handler([&ws, my_gen]() {
           std::lock_guard<std::mutex> lk(ws.mu);
-          if (ws.use_gen == my_gen &&
-              ws.total_bytes_locked() > kGdnFlaIdleResidentBytes) {
-            ws.reset_locked();
+          if (ws.use_gen == my_gen) {
+            ws.release_idle_locked();
           }
         });
       }

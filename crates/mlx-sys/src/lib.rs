@@ -7028,6 +7028,60 @@ unsafe extern "C" {
         out_v_scales: *mut *mut mlx_array,
     ) -> bool;
 
+    pub fn mlx_qwen4_ssd_kv_index_select_cuda(
+        iq_h: *mut mlx_array,
+        iw_h: *mut mlx_array,
+        index_pool_h: *mut mlx_array,
+        resident_bits_h: *mut mlx_array,
+        base_pos: i32,
+        num_index_blocks: i32,
+        top_k_blocks: i32,
+        idx_fp8: bool,
+        residency_bonus: f32,
+        out_sel_a: *mut *mut mlx_array,
+        out_sel_b: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_ssd_kv_prefill_cuda(
+        q_h: *mut mlx_array,
+        iq_h: *mut mlx_array,
+        iw_h: *mut mlx_array,
+        k_pool_h: *mut mlx_array,
+        v_pool_h: *mut mlx_array,
+        k_scales_h: *mut mlx_array,
+        v_scales_h: *mut mlx_array,
+        index_pool_h: *mut mlx_array,
+        block_table_h: *mut mlx_array,
+        preselected_block_ids_h: *mut mlx_array,
+        sel_row_offset: i32,
+        base_pos: i32,
+        num_index_blocks: i32,
+        scale: f32,
+        top_k_blocks: i32,
+        qg_h: *mut mlx_array,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_ssd_kv_attention_batch_cuda(
+        q_h: *mut mlx_array,
+        iq_h: *mut mlx_array,
+        iw_h: *mut mlx_array,
+        k_pool_h: *mut mlx_array,
+        v_pool_h: *mut mlx_array,
+        k_scales_h: *mut mlx_array,
+        v_scales_h: *mut mlx_array,
+        index_pool_h: *mut mlx_array,
+        block_table_h: *mut mlx_array,
+        query_ends_h: *mut mlx_array,
+        preselected_block_ids_h: *mut mlx_array,
+        resident_bits_h: *mut mlx_array,
+        num_index_blocks: i32,
+        scale: f32,
+        top_k_blocks: i32,
+        residency_bonus: f32,
+        out_attn: *mut *mut mlx_array,
+        out_sel_next: *mut *mut mlx_array,
+    ) -> bool;
+
     pub fn mlx_qwen4_gdn_verify_batch_cuda(
         qkv_h: *mut mlx_array,
         z_h: *mut mlx_array,
@@ -8573,9 +8627,37 @@ unsafe extern "C-unwind" {
         nbytes: *const usize,
         count: usize,
     ) -> bool;
+    /// Batched device-to-host byte copies from CUDA KV plane arrays into
+    /// caller-owned host buffers on `cuda_alloc_stream()` WITHOUT synchronizing
+    /// MLX's default GPU compute stream.
+    ///
+    /// Safety contract: caller must have already synchronized all GPU streams
+    /// that read/write the source slices and ensure source slices are disjoint
+    /// from any concurrent work on MLX's default GPU compute stream.
+    pub fn mlx_cuda_kv_copy_d2h_batch_no_compute_sync(
+        srcs: *const *const mlx_array,
+        src_offsets: *const usize,
+        host_dsts: *const *mut std::ffi::c_void,
+        nbytes: *const usize,
+        count: usize,
+    ) -> bool;
     /// Batched, synchronized host-to-device byte copies from caller-owned host
     /// buffers into CUDA KV plane arrays.
     pub fn mlx_cuda_kv_copy_h2d_batch(
+        dsts: *const *mut mlx_array,
+        dst_offsets: *const usize,
+        host_srcs: *const *const std::ffi::c_void,
+        nbytes: *const usize,
+        count: usize,
+    ) -> bool;
+    /// Batched host-to-device byte copies from caller-owned host buffers into
+    /// CUDA KV plane arrays on `cuda_alloc_stream()` WITHOUT synchronizing
+    /// MLX's default GPU compute stream.
+    ///
+    /// Safety contract: caller must have already synchronized all GPU streams
+    /// that read/write the destination slices and ensure destination slices are
+    /// disjoint from any concurrent work on MLX's default GPU compute stream.
+    pub fn mlx_cuda_kv_copy_h2d_batch_no_compute_sync(
         dsts: *const *mut mlx_array,
         dst_offsets: *const usize,
         host_srcs: *const *const std::ffi::c_void,
