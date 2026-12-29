@@ -58,6 +58,11 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
         text: 'Choose how full a conversation gets before the agent summarizes it: set "Auto-compact at" in the Context panel. Each model has its own limit, for all its quants and conversations.',
         pr: 623,
       },
+      {
+        type: 'new',
+        text: 'When you choose your first model on a computer with 32 GB of memory or more, Muse Glimmer 1.5 has a card of its own with its download size, speed and coding score.',
+        pr: 645,
+      },
     ],
   },
 ];

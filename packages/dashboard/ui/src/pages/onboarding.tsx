@@ -5,27 +5,38 @@ import { useNavigate } from 'react-router-dom';
 import { ChoiceCard } from '../components/arc-x/choice-card/choice-card';
 import { LiveLabel } from '../components/arc-x/live-label/live-label';
 import { ModelLogo, prettyModelName } from '../components/arc-x/model-badge/model-logos';
+import { MuseCard, type MuseCardFigure } from '../components/arc-x/muse-card/muse-card';
 import { Panel } from '../components/arc-x/panel/panel';
 import { Steps } from '../components/arc-x/steps/steps';
 import { Alert } from '../components/arc/alert/alert';
 import { Badge } from '../components/arc/badge/badge';
 import { Button } from '../components/arc/button/button';
 import { EmptyState } from '../components/arc/empty-state/empty-state';
+import { progressPercent, useDownloadProgress } from '../components/download-progress';
 import { catalogItemsForHost, modelBlurb, modelPresent, onboardingBuild } from '../lib/catalog';
+import { formatBytes } from '../lib/format';
 import { storeText } from '../lib/gmail-view';
+import {
+  MUSE_BLURB,
+  MUSE_GLIMMER,
+  MUSE_SCORES,
+  MUSE_SCORES_NOTE,
+  museFigures,
+  museFitsOnboarding,
+} from '../lib/muse-glimmer';
 import { dismissOnboarding } from '../lib/onboarding';
 import type { CatalogBuildItem, CatalogItem, CatalogResponse, HostResponse, ModelsResponse } from '../lib/types';
 import type { AsyncState } from '../lib/use-api';
 import { WindowDragStrip } from '../shell/window-chrome';
-import { catalogActionState, hostNote, locateName } from './models/catalog';
-import type { ModelDownloadError } from './models/use-model-downloads';
+import { catalogActionState, hostNote, hostWarning, locateName } from './models/catalog';
+import type { ActiveJob, ModelDownloadError } from './models/use-model-downloads';
 
 interface OnboardingProps {
   catalog: AsyncState<CatalogResponse>;
   models: AsyncState<ModelsResponse>;
   host: AsyncState<HostResponse>;
-  /** The folders with a job this page follows. */
-  activeSlugs: string[];
+  /** The jobs this page follows, by folder. */
+  active: Readonly<Record<string, ActiveJob>>;
   downloadError: ModelDownloadError | null;
   downloadsLoading: boolean;
   downloadsError: Error | undefined;
@@ -61,11 +72,64 @@ function availability(build: CatalogBuildItem): string {
   }
 }
 
+interface MuseChoiceProps {
+  item: CatalogItem;
+  build: CatalogBuildItem;
+  job: ActiveJob | undefined;
+  host: HostResponse | undefined;
+  selected: string | undefined;
+  onChange: (label: string) => void;
+}
+
+/** Muse Glimmer 1.5 as the wide card; its mark fills with the download. */
+function MuseChoice({ item, build, job, host, selected, onChange }: MuseChoiceProps): ReactElement {
+  const percent = progressPercent(useDownloadProgress(job?.id, {}));
+  const size = `${build.sizeGb} GB`;
+  const warning = hostWarning(build, item.minMemoryGb ?? build.minMemoryGb, host);
+  let first: MuseCardFigure;
+  if (job !== undefined) first = { value: `${percent}%`, label: `of ${size}` };
+  else if (build.present) first = { value: size, label: 'On disk' };
+  else if (warning?.kind === 'disk') {
+    first = { value: size, label: `Only ${formatBytes(warning.free)} free`, warning: true };
+  } else {
+    const open = catalogActionState(build, { job: undefined, updateAvailable: false }) === 'install';
+    first = { value: size, label: open ? 'Download' : availability(build) };
+  }
+  return (
+    <MuseCard
+      name="first-model"
+      value={item.label}
+      checked={selected === item.label}
+      disabled={blocked(build)}
+      onChange={onChange}
+      title={prettyModelName(item.label)}
+      description={MUSE_BLURB}
+      descriptionId={`description-${build.slug}`}
+      badge={
+        modelPresent(item) ? (
+          <Badge tone="success" size="sm">
+            {storeText('On {device}')}
+          </Badge>
+        ) : (
+          <Badge tone="info" size="sm">
+            For coding
+          </Badge>
+        )
+      }
+      fill={job === undefined ? 1 : percent / 100}
+      figures={[first, ...museFigures(host?.platform)]}
+      scores={MUSE_SCORES}
+      scoresNote={MUSE_SCORES_NOTE}
+      selected={selected}
+    />
+  );
+}
+
 export default function Onboarding({
   catalog,
   models,
   host: hostState,
-  activeSlugs,
+  active,
   downloadError,
   downloadsLoading,
   downloadsError,
@@ -75,10 +139,18 @@ export default function Onboarding({
   const navigate = useNavigate();
   const [selectedLabel, setSelectedLabel] = useState<string | null>(null);
   const host = hostState.data;
+  const activeSlugs = Object.keys(active);
   const items = catalogItemsForHost(
     (catalog.data?.items ?? []).filter((item) => item.category !== 'systemone'),
     host,
+  ).filter(
+    (item) =>
+      item.label !== MUSE_GLIMMER ||
+      museFitsOnboarding(host) ||
+      item.builds.some((build) => build.present || activeSlugs.includes(build.slug)),
   );
+  const muse = items.find((item) => item.label === MUSE_GLIMMER);
+  const museBuild = muse === undefined ? undefined : onboardingBuild(muse, activeSlugs);
   const activeLabel = items.find(
     (item) =>
       item.builds.some((build) => activeSlugs.includes(build.slug)) ||
@@ -167,44 +239,55 @@ export default function Onboarding({
     );
   } else {
     section = (
-      <fieldset
-        disabled={downloading}
-        className="m-0 grid min-w-0 grid-cols-[repeat(auto-fit,minmax(min(100%,12.5rem),1fr))] gap-3 p-0"
-      >
+      <fieldset disabled={downloading} className="m-0 grid min-w-0 gap-3 p-0">
         <legend className="sr-only">Choose your first model</legend>
-        {items.map((item) => {
-          const build = onboardingBuild(item, activeSlugs);
-          const note = hostNote(build, item.minMemoryGb ?? build.minMemoryGb, host);
-          return (
-            <ChoiceCard
-              key={item.label}
-              name="first-model"
-              value={item.label}
-              checked={selected?.label === item.label}
-              disabled={blocked(build)}
-              onChange={setSelectedLabel}
-              ariaLabel={item.label}
-              describedBy={`description-${build.slug}`}
-              descriptionId={`description-${build.slug}`}
-              media={<ModelLogo model={item.label} className="size-7" />}
-              badge={
-                modelPresent(item) ? (
-                  <Badge tone="success" size="sm">
-                    {storeText('On {device}')}
-                  </Badge>
-                ) : item.isDefault === true ? (
-                  <Badge tone="info" size="sm">
-                    Recommended
-                  </Badge>
-                ) : undefined
-              }
-              title={prettyModelName(item.label)}
-              description={modelBlurb(item)}
-              meta={`~${build.sizeGb} GB · ${availability(build)}`}
-              warning={note ?? undefined}
-            />
-          );
-        })}
+        {muse !== undefined && museBuild !== undefined ? (
+          <MuseChoice
+            item={muse}
+            build={museBuild}
+            job={active[museBuild.slug]}
+            host={host}
+            selected={selected?.label}
+            onChange={setSelectedLabel}
+          />
+        ) : null}
+        <div className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(min(100%,12.5rem),1fr))] gap-3">
+          {items
+            .filter((item) => item !== muse)
+            .map((item) => {
+              const build = onboardingBuild(item, activeSlugs);
+              const note = hostNote(build, item.minMemoryGb ?? build.minMemoryGb, host);
+              return (
+                <ChoiceCard
+                  key={item.label}
+                  name="first-model"
+                  value={item.label}
+                  checked={selected?.label === item.label}
+                  disabled={blocked(build)}
+                  onChange={setSelectedLabel}
+                  ariaLabel={item.label}
+                  describedBy={`description-${build.slug}`}
+                  descriptionId={`description-${build.slug}`}
+                  media={<ModelLogo model={item.label} className="size-7" />}
+                  badge={
+                    modelPresent(item) ? (
+                      <Badge tone="success" size="sm">
+                        {storeText('On {device}')}
+                      </Badge>
+                    ) : item.isDefault === true ? (
+                      <Badge tone="info" size="sm">
+                        Recommended
+                      </Badge>
+                    ) : undefined
+                  }
+                  title={prettyModelName(item.label)}
+                  description={modelBlurb(item)}
+                  meta={`~${build.sizeGb} GB · ${availability(build)}`}
+                  warning={note ?? undefined}
+                />
+              );
+            })}
+        </div>
       </fieldset>
     );
   }

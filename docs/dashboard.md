@@ -777,6 +777,15 @@ sentence and the same **Clean up & update…**, **No access** with the reason, o
 sentence. The setup wizard asks for the build instead
 ([cli.md](cli.md#model-selection-and-first-run-wizard)).
 
+Muse-Glimmer-1.5-30B has a wide card above the other choices (`arc-x/muse-card`, still a radio of the same group). Onboarding
+offers it from 32 GB of RAM (`museFitsOnboarding`, `lib/muse-glimmer.ts`), or below that when a build is on disk or has a
+running job; the Models page keeps the catalog's floor of 24 GiB. Meta's mark on it is drawn in dots: all lit, or lit from
+the left by the percent of a running job. One band of light crosses the mark on hover and on selection, not under reduced
+motion. The first figure is the download: its size, the percent, "On disk", or in the warning color "Only 9.2 GB free" when
+the disk is short. The speed is the M5 Max's on a Mac and the DGX Spark's elsewhere, both measured by us; the coding
+scores are Meta's own for the full-size models, and the row of the selected model stands out. The recommended model stays
+the default choice.
+
 An entry with `minMemoryGb` is offered on Models and on Onboarding only once the host reading is in and the Mac's
 physical RAM reaches it (`offeredOnHost`); Qwen3.8-Flash-Next and Hy4-flash need 96 GiB, which a 96 GB Mac reports.
 The reading is `GET /api/host` (`{ totalMemBytes, diskFreeBytes, engineControl }`, `useHost`), a transport-thread

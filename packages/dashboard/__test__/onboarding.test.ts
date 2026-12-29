@@ -150,19 +150,19 @@ describe('first model onboarding', () => {
 
   it.each([
     [16, ['Inkling-2-Mini', 'Qwen3.8-27B'], 'Inkling-2-Mini'],
-    [24, ['Inkling-2-Mini', 'Qwen3.8-27B', 'Muse-Glimmer-1.5-30B'], 'Inkling-2-Mini'],
-    [32, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Muse-Glimmer-1.5-30B'], 'Qwen4-35B-A3B'],
-    [36, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Muse-Glimmer-1.5-30B'], 'Qwen4-35B-A3B'],
-    [48, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Muse-Glimmer-1.5-30B'], 'Qwen4-35B-A3B'],
-    [64, ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Muse-Glimmer-1.5-30B'], 'Qwen4-35B-A3B'],
+    [24, ['Inkling-2-Mini', 'Qwen3.8-27B'], 'Inkling-2-Mini'],
+    [32, ['Muse-Glimmer-1.5-30B', 'Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B'], 'Qwen4-35B-A3B'],
+    [36, ['Muse-Glimmer-1.5-30B', 'Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B'], 'Qwen4-35B-A3B'],
+    [48, ['Muse-Glimmer-1.5-30B', 'Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B'], 'Qwen4-35B-A3B'],
+    [64, ['Muse-Glimmer-1.5-30B', 'Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B'], 'Qwen4-35B-A3B'],
     [
       96,
-      ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Muse-Glimmer-1.5-30B', 'Qwen3.8-Flash-Next', 'Hy4-flash'],
+      ['Muse-Glimmer-1.5-30B', 'Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4-flash'],
       'Qwen4-35B-A3B',
     ],
     [
       128,
-      ['Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Muse-Glimmer-1.5-30B', 'Qwen3.8-Flash-Next', 'Hy4-flash'],
+      ['Muse-Glimmer-1.5-30B', 'Qwen4-35B-A3B', 'Inkling-2-Mini', 'Qwen3.8-27B', 'Qwen3.8-Flash-Next', 'Hy4-flash'],
       'Qwen4-35B-A3B',
     ],
   ])('on a %i GiB Mac offers the models whose memory floor is met', async (gib, expectedLabels, expectedDefault) => {
@@ -611,7 +611,11 @@ describe('first model onboarding', () => {
     });
     await mount();
     const radios = [...page!.container.querySelectorAll<HTMLInputElement>('input[type=radio]')];
-    expect(radios.map((radio) => radio.value)).toEqual(visible.map((item) => item.label));
+    const muse = 'Muse-Glimmer-1.5-30B';
+    expect(radios.map((radio) => radio.value)).toEqual([
+      muse,
+      ...visible.map((item) => item.label).filter((label) => label !== muse),
+    ]);
     const qwen4 = visible.find((item) => item.isDefault === true)!;
     expect(qwen4.label).toBe('Qwen4-35B-A3B');
     expect(qwen4.builds.length).toBeGreaterThan(1);
