@@ -196,6 +196,63 @@ inline uint qwen4_path_row(uint mask, uint k) {
   return ctz(rem);
 }
 
+// Barrier-free Phase-1 deferred fold: read prior accepted (k, v, g, beta)
+// directly from device memory (L1-cached across all SGs) instead of staging
+// into threadgroup SRAM with 2 cross-SG barriers per step on 32-SG TGs.
+inline void qwen4_gdn_fold_prev_direct(
+    const device bfloat* prev_k,
+    const device bfloat* prev_v,
+    const device float* prev_g,
+    const device float* prev_beta,
+    uint pmask,
+    int p_start,
+    uint HK,
+    uint HV,
+    uint hk,
+    uint hv,
+    uint v_base,
+    uint sg,
+    uint lane,
+    thread float4 (&sv)[4]) {
+  for (uint rem = pmask; rem != 0u; rem &= rem - 1u) {
+    const uint step_idx = ctz(rem);
+    const ulong prow = ulong(p_start) + ulong(step_idx);
+    const float decay = prev_g[prow * ulong(HV) + ulong(hv)];
+    const float beta = prev_beta[prow * ulong(HV) + ulong(hv)];
+    const ulong kbase = (prow * ulong(HK) + ulong(hk)) * 128ul + ulong(lane) * 4ul;
+    const float4 k4 = float4(
+        float(prev_k[kbase + 0ul]),
+        float(prev_k[kbase + 1ul]),
+        float(prev_k[kbase + 2ul]),
+        float(prev_k[kbase + 3ul]));
+    const ulong vbase = (prow * ulong(HV) + ulong(hv)) * 128ul + ulong(v_base + sg * 4u);
+    const float4 v4 = float4(
+        float(prev_v[vbase + 0ul]),
+        float(prev_v[vbase + 1ul]),
+        float(prev_v[vbase + 2ul]),
+        float(prev_v[vbase + 3ul]));
+    float memory[4];
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+      sv[r] = sv[r] * decay;
+      float m = 0.0f;
+      m += sv[r].x * k4.x;
+      m += sv[r].y * k4.y;
+      m += sv[r].z * k4.z;
+      m += sv[r].w * k4.w;
+      memory[r] = m;
+    }
+    memory[0] = (v4.x - simd_sum(memory[0])) * beta;
+    memory[1] = (v4.y - simd_sum(memory[1])) * beta;
+    memory[2] = (v4.z - simd_sum(memory[2])) * beta;
+    memory[3] = (v4.w - simd_sum(memory[3])) * beta;
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+      sv[r] = sv[r] + k4 * memory[r];
+    }
+  }
+}
+
 // ============================================================================
 // 1. AOT Multi-Lane / Solo Batched GDN Decode (`qwen4_gdn_decode_batch` + `_split`)
 //    Bit-exact match to `gdn_complete.metal.inc` across L >= 1 lanes & M1-M5+!
@@ -662,51 +719,9 @@ inline uint qwen4_path_row(uint mask, uint k) {
   const uint pmask = qwen4_decode_prev_mask(prev_keep[l], params.flags);
   const uint pk = popcount(pmask);
   const int p_start = prev_row_offsets[l];
-  for (uint rem = pmask; rem != 0u; rem &= rem - 1u) {
-    const uint step_idx = ctz(rem);
-    const ulong prow = ulong(p_start) + ulong(step_idx);
-    if (sg == 0u) {
-      const ulong kbase = (prow * ulong(HK) + ulong(hk)) * 128ul + ulong(lane) * 4ul;
-      for (uint i = 0; i < 4u; ++i) {
-        k_shared[lane * 4u + i] = float(prev_k[kbase + ulong(i)]);
-      }
-      if (lane == 0u) {
-        gates[0] = prev_g[prow * ulong(HV) + ulong(hv)];
-        gates[1] = prev_beta[prow * ulong(HV) + ulong(hv)];
-      }
-    } else if (sg == 1u) {
-      const ulong vbase = (prow * ulong(HV) + ulong(hv)) * 128ul + ulong(lane) * 4ul;
-      for (uint i = 0; i < 4u; ++i) {
-        v_shared[lane * 4u + i] = float(prev_v[vbase + ulong(i)]);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const float decay = gates[0];
-    const float beta = gates[1];
-    const float4 k4 = reinterpret_cast<const threadgroup float4*>(k_shared)[lane];
-    float memory[4];
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-      sv[r] = sv[r] * decay;
-      float m = 0.0f;
-      m += sv[r].x * k4.x;
-      m += sv[r].y * k4.y;
-      m += sv[r].z * k4.z;
-      m += sv[r].w * k4.w;
-      memory[r] = m;
-    }
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-      memory[r] = simd_sum(memory[r]);
-      memory[r] = (v_shared[sg * 4u + r] - memory[r]) * beta;
-    }
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-      sv[r] = sv[r] + k4 * memory[r];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+  qwen4_gdn_fold_prev_direct(
+      prev_k, prev_v, prev_g, prev_beta, pmask, p_start, HK, HV, hk, hv, 0u,
+      sg, lane, sv);
 
   #pragma unroll
   for (uint r = 0u; r < 4u; ++r) {
@@ -949,51 +964,9 @@ inline uint qwen4_path_row(uint mask, uint k) {
   const uint pmask = qwen4_decode_prev_mask(prev_keep[l], params.flags);
   const uint pk = popcount(pmask);
   const int p_start = prev_row_offsets[l];
-  for (uint rem = pmask; rem != 0u; rem &= rem - 1u) {
-    const uint step_idx = ctz(rem);
-    const ulong prow = ulong(p_start) + ulong(step_idx);
-    if (sg == 0u) {
-      const ulong kbase = (prow * ulong(HK) + ulong(hk)) * 128ul + ulong(lane) * 4ul;
-      for (uint i = 0; i < 4u; ++i) {
-        k_shared[lane * 4u + i] = float(prev_k[kbase + ulong(i)]);
-      }
-      if (lane == 0u) {
-        gates[0] = prev_g[prow * ulong(HV) + ulong(hv)];
-        gates[1] = prev_beta[prow * ulong(HV) + ulong(hv)];
-      }
-    } else if (sg == 1u) {
-      const ulong vbase = (prow * ulong(HV) + ulong(hv)) * 128ul + ulong(lane) * 4ul;
-      for (uint i = 0; i < 4u; ++i) {
-        v_shared[lane * 4u + i] = float(prev_v[vbase + ulong(i)]);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const float decay = gates[0];
-    const float beta = gates[1];
-    const float4 k4 = reinterpret_cast<const threadgroup float4*>(k_shared)[lane];
-    float memory[4];
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-      sv[r] = sv[r] * decay;
-      float m = 0.0f;
-      m += sv[r].x * k4.x;
-      m += sv[r].y * k4.y;
-      m += sv[r].z * k4.z;
-      m += sv[r].w * k4.w;
-      memory[r] = m;
-    }
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-      memory[r] = simd_sum(memory[r]);
-      memory[r] = (v_shared[v_base + sg * 4u + r] - memory[r]) * beta;
-    }
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-      sv[r] = sv[r] + k4 * memory[r];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+  qwen4_gdn_fold_prev_direct(
+      prev_k, prev_v, prev_g, prev_beta, pmask, p_start, HK, HV, hk, hv, v_base,
+      sg, lane, sv);
 
   #pragma unroll
   for (uint r = 0u; r < 4u; ++r) {
@@ -1242,49 +1215,9 @@ inline uint qwen4_path_row(uint mask, uint k) {
   const uint pmask = params.prev_masks[l];
   const uint pk = popcount(pmask);
   const int p_start = params.prev_row_offsets[l];
-  for (uint rem = pmask; rem != 0u; rem &= rem - 1u) {
-    const uint step_idx = ctz(rem);
-    const ulong prow = ulong(p_start) + ulong(step_idx);
-    if (sg == 0u) {
-      const ulong kbase = (prow * ulong(HK) + ulong(hk)) * 128ul + ulong(lane) * 4ul;
-      const bfloat4 kv = *reinterpret_cast<const device bfloat4*>(prev_k + kbase);
-      reinterpret_cast<threadgroup float4*>(k_shared)[lane] = float4(kv);
-      if (lane == 0u) {
-        gates[0] = prev_g[prow * ulong(HV) + ulong(hv)];
-        gates[1] = prev_beta[prow * ulong(HV) + ulong(hv)];
-      }
-    } else if (sg == 1u) {
-      const ulong vbase = (prow * ulong(HV) + ulong(hv)) * 128ul + ulong(lane) * 4ul;
-      const bfloat4 vv = *reinterpret_cast<const device bfloat4*>(prev_v + vbase);
-      reinterpret_cast<threadgroup float4*>(v_shared)[lane] = float4(vv);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const float decay = gates[0];
-    const float beta = gates[1];
-    const float4 k4 = reinterpret_cast<const threadgroup float4*>(k_shared)[lane];
-    float memory[4];
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-      sv[r] = sv[r] * decay;
-      float m = 0.0f;
-      m += sv[r].x * k4.x;
-      m += sv[r].y * k4.y;
-      m += sv[r].z * k4.z;
-      m += sv[r].w * k4.w;
-      memory[r] = m;
-    }
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-      memory[r] = simd_sum(memory[r]);
-      memory[r] = (v_shared[sg * 4u + r] - memory[r]) * beta;
-    }
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-      sv[r] = sv[r] + k4 * memory[r];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+  qwen4_gdn_fold_prev_direct(
+      prev_k, prev_v, prev_g, prev_beta, pmask, p_start, HK, HV, hk, hv, 0u,
+      sg, lane, sv);
 
   if ((params.write_state_mask & (1u << l)) != 0u) {
     #pragma unroll
@@ -1594,49 +1527,9 @@ inline uint qwen4_path_row(uint mask, uint k) {
   const uint pmask = params.prev_masks[l];
   const uint pk = popcount(pmask);
   const int p_start = params.prev_row_offsets[l];
-  for (uint rem = pmask; rem != 0u; rem &= rem - 1u) {
-    const uint step_idx = ctz(rem);
-    const ulong prow = ulong(p_start) + ulong(step_idx);
-    if (sg == 0u) {
-      const ulong kbase = (prow * ulong(HK) + ulong(hk)) * 128ul + ulong(lane) * 4ul;
-      const bfloat4 kv = *reinterpret_cast<const device bfloat4*>(prev_k + kbase);
-      reinterpret_cast<threadgroup float4*>(k_shared)[lane] = float4(kv);
-      if (lane == 0u) {
-        gates[0] = prev_g[prow * ulong(HV) + ulong(hv)];
-        gates[1] = prev_beta[prow * ulong(HV) + ulong(hv)];
-      }
-    } else if (sg == 1u) {
-      const ulong vbase = (prow * ulong(HV) + ulong(hv)) * 128ul + ulong(lane) * 4ul;
-      const bfloat4 vv = *reinterpret_cast<const device bfloat4*>(prev_v + vbase);
-      reinterpret_cast<threadgroup float4*>(v_shared)[lane] = float4(vv);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const float decay = gates[0];
-    const float beta = gates[1];
-    const float4 k4 = reinterpret_cast<const threadgroup float4*>(k_shared)[lane];
-    float memory[4];
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-      sv[r] = sv[r] * decay;
-      float m = 0.0f;
-      m += sv[r].x * k4.x;
-      m += sv[r].y * k4.y;
-      m += sv[r].z * k4.z;
-      m += sv[r].w * k4.w;
-      memory[r] = m;
-    }
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-      memory[r] = simd_sum(memory[r]);
-      memory[r] = (v_shared[v_base + sg * 4u + r] - memory[r]) * beta;
-    }
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-      sv[r] = sv[r] + k4 * memory[r];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+  qwen4_gdn_fold_prev_direct(
+      prev_k, prev_v, prev_g, prev_beta, pmask, p_start, HK, HV, hk, hv, v_base,
+      sg, lane, sv);
 
   if ((params.write_state_mask & (1u << l)) != 0u) {
     #pragma unroll
@@ -1888,7 +1781,6 @@ inline void qwen4_gdn_verify_tree_impl(
     threadgroup float* decay_all,
     threadgroup float* beta_all,
     threadgroup uint* paths,
-    threadgroup float* gates,
     uint3 tg_pos,
     uint sg,
     uint lane) {
@@ -1937,50 +1829,9 @@ inline void qwen4_gdn_verify_tree_impl(
 
   const uint pmask = prev_path_mask[0];
   const uint pk = popcount(pmask);
-  for (uint rem = pmask; rem != 0u; rem &= rem - 1u) {
-    const uint prow = ctz(rem);
-    if (sg == 0u) {
-      const ulong kbase = (ulong(prow) * ulong(HK) + ulong(hk)) * 128ul + ulong(lane) * 4ul;
-      for (uint i = 0u; i < 4u; ++i) {
-        qk_buf[lane * 4u + i] = float(prev_k[kbase + ulong(i)]);
-      }
-      if (lane == 0u) {
-        gates[0] = prev_g[ulong(prow) * ulong(HV) + ulong(hv)];
-        gates[1] = prev_beta[ulong(prow) * ulong(HV) + ulong(hv)];
-      }
-    } else if (sg == 1u) {
-      const ulong vbase = (ulong(prow) * ulong(HV) + ulong(hv)) * 128ul + ulong(lane) * 4ul;
-      for (uint i = 0u; i < 4u; ++i) {
-        qk_buf[128u + lane * 4u + i] = float(prev_v[vbase + ulong(i)]);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const float decay = gates[0];
-    const float beta = gates[1];
-    const float4 k4 = reinterpret_cast<const threadgroup float4*>(qk_buf)[lane];
-    float memory[4];
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-      sv[r] = sv[r] * decay;
-      float m = 0.0f;
-      m += sv[r].x * k4.x;
-      m += sv[r].y * k4.y;
-      m += sv[r].z * k4.z;
-      m += sv[r].w * k4.w;
-      memory[r] = m;
-    }
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-      memory[r] = simd_sum(memory[r]);
-      memory[r] = (qk_buf[128u + v_base + sg * 4u + r] - memory[r]) * beta;
-    }
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-      sv[r] = sv[r] + k4 * memory[r];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+  qwen4_gdn_fold_prev_direct(
+      prev_k, prev_v, prev_g, prev_beta, pmask, 0, HK, HV, hk, hv, v_base,
+      sg, lane, sv);
 
   // Write settled recurrent state ONCE (never touched again by tree speculation!).
   #pragma unroll
@@ -2653,13 +2504,12 @@ inline void qwen4_gdn_verify_tree_impl(
   threadgroup float decay_all[16];
   threadgroup float beta_all[16];
   threadgroup uint paths[16];
-  threadgroup float gates[2];
   qwen4_gdn_verify_tree_impl<true>(
       qkv, nullptr, a, b, conv_w, scale, dt, nullptr, state_in, conv_in,
       prev_qkv, prev_k, prev_v, prev_g, prev_beta, prev_path_mask,
       tree_ancestors, conv_taps, nullptr, state_out, conv_out,
       k_tape, v_tape, g_tape, beta_tape, y_tmp, params,
-      qk_buf, v_all, conv_y_buf, coeff, decay_all, beta_all, paths, gates,
+      qk_buf, v_all, conv_y_buf, coeff, decay_all, beta_all, paths,
       tg_pos, sg, lane);
 }
 
@@ -3592,10 +3442,6 @@ inline void qwen4_gdn_verify_tree_impl(
   const uint v_base = tg_pos.y * v_chunk;
   const bool is_primary = (tg_pos.y == 0u);
 
-  alignas(16) threadgroup float k_shared[128];
-  alignas(16) threadgroup float v_shared[128];
-  threadgroup float gates[2];
-
   const device float4* s_in4 = reinterpret_cast<const device float4*>(state_in);
   device float4* s_out4 = reinterpret_cast<device float4*>(state_out);
   const ulong state_base4 = (ulong(l) * ulong(HV) + ulong(hv)) * 4096ul;
@@ -3609,51 +3455,9 @@ inline void qwen4_gdn_verify_tree_impl(
   const uint pmask = qwen4_decode_prev_mask(prev_keep[l], params.flags);
   const uint pk = popcount(pmask);
   const int p_start = prev_row_offsets[l];
-  for (uint rem = pmask; rem != 0u; rem &= rem - 1u) {
-    const uint step_idx = ctz(rem);
-    const ulong prow = ulong(p_start) + ulong(step_idx);
-    if (sg == 0u) {
-      const ulong kbase = (prow * ulong(HK) + ulong(hk)) * 128ul + ulong(lane) * 4ul;
-      for (uint i = 0; i < 4u; ++i) {
-        k_shared[lane * 4u + i] = float(prev_k[kbase + ulong(i)]);
-      }
-      if (lane == 0u) {
-        gates[0] = prev_g[prow * ulong(HV) + ulong(hv)];
-        gates[1] = prev_beta[prow * ulong(HV) + ulong(hv)];
-      }
-    } else if (sg == 1u) {
-      const ulong vbase = (prow * ulong(HV) + ulong(hv)) * 128ul + ulong(lane) * 4ul;
-      for (uint i = 0; i < 4u; ++i) {
-        v_shared[lane * 4u + i] = float(prev_v[vbase + ulong(i)]);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const float decay = gates[0];
-    const float beta = gates[1];
-    const float4 k4 = reinterpret_cast<const threadgroup float4*>(k_shared)[lane];
-    float memory[4];
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-      sv[r] = sv[r] * decay;
-      float m = 0.0f;
-      m += sv[r].x * k4.x;
-      m += sv[r].y * k4.y;
-      m += sv[r].z * k4.z;
-      m += sv[r].w * k4.w;
-      memory[r] = m;
-    }
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-      memory[r] = simd_sum(memory[r]);
-      memory[r] = (v_shared[v_base + sg * 4u + r] - memory[r]) * beta;
-    }
-    #pragma unroll
-    for (uint r = 0u; r < 4u; ++r) {
-      sv[r] = sv[r] + k4 * memory[r];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+  qwen4_gdn_fold_prev_direct(
+      prev_k, prev_v, prev_g, prev_beta, pmask, p_start, HK, HV, hk, hv, v_base,
+      sg, lane, sv);
 
   #pragma unroll
   for (uint r = 0u; r < 4u; ++r) {

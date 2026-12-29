@@ -2226,6 +2226,315 @@ inline void nemochonk_dsa_paged_mqa_prefill_dense_nax_impl(
   }
 }
 
+struct NcDsaDenseDirectScratch {
+  alignas(16) float scores[kDsaNaxDenseM * kDsaNaxBk];   //  8,192 B
+  alignas(16) bfloat probs[kDsaNaxDenseM * kDsaNaxBk];   //  4,096 B
+  alignas(16) float row_max[kDsaNaxDenseM];              //    256 B
+  alignas(16) float row_sum[kDsaNaxDenseM];              //    256 B
+  alignas(16) float prev_scale[kDsaNaxDenseM];           //    256 B
+  atomic_uint rescale;                                   //      4 B
+};
+static_assert(sizeof(NcDsaDenseDirectScratch) <= 16384u,
+              "NcDsaDenseDirectScratch must stay <= 16 KiB for 2 TGs/core");
+
+// Direct-device BF16 dense prefill NAX: when each 32-token tile lies inside one
+// contiguous physical page (block_size % 32 == 0 or max_blocks == 1), read K/V
+// directly from device memory instead of staging 16 KiB into threadgroup SRAM.
+// Cuts TG memory from 29.7 KiB to 13.1 KiB (2 TGs/core) and barriers from 5 to 3/tile.
+inline void nemochonk_dsa_paged_mqa_prefill_dense_nax_bf16_direct_impl(
+    const device bfloat* q_in,
+    const device uchar* key_cache,
+    const device uchar* value_cache,
+    const device float* k_scales,
+    const device float* v_scales,
+    const device int32_t* block_tables,
+    const device int32_t* q_seq_ids,
+    const device int32_t* q_positions,
+    device bfloat* out,
+    constant NemochonkDsaMqaParams& p,
+    threadgroup NcDsaDenseDirectScratch& scratch,
+    uint tile_idx,
+    uint tid,
+    uint lane,
+    uint sg) {
+  const uint tile_q0 = tile_idx * kDsaNaxDenseBq;
+  if (tile_q0 >= p.Q) {
+    return;
+  }
+  const uint active_rows = metal::min(kDsaNaxDenseBq, p.Q - tile_q0);
+  const int32_t seq0 = q_seq_ids[tile_q0];
+  bool same_seq = (seq0 >= 0 && uint(seq0) < p.num_seqs);
+  int32_t q_pos_local[kDsaNaxDenseBq] = {-1, -1, -1, -1};
+  uint max_num_keys = 0u;
+  for (uint r = 0u; r < active_rows; ++r) {
+    if (q_seq_ids[tile_q0 + r] != seq0) {
+      same_seq = false;
+    }
+    const int32_t qp = q_positions[tile_q0 + r];
+    q_pos_local[r] = qp;
+    if (qp >= 0) {
+      max_num_keys = metal::max(max_num_keys, metal::min(uint(qp) + 1u, p.max_keys));
+    }
+  }
+
+  // Fallback for mixed-seq packed batches or invalid seq0: 8 SGs x 2 heads = 16 heads.
+  if (!same_seq) {
+    const uint h_base = sg * 2u;
+    for (uint r = 0u; r < active_rows; ++r) {
+      const uint q_idx = tile_q0 + r;
+      const int32_t sid = q_seq_ids[q_idx];
+      const int32_t qp = q_pos_local[r];
+      bfloat4 q_reg[2][2];
+      float o_acc[2][8];
+      float max_sc[2] = {-INFINITY, -INFINITY};
+      float sum_ex[2] = {0.0f, 0.0f};
+      float kvreg[8];
+#pragma unroll
+      for (uint h = 0u; h < 2u; ++h) {
+        const ulong q_off =
+            (ulong(q_idx) * ulong(kDsaNaxPrefillHq) + ulong(h_base + h)) * ulong(kDsaHeadDim) +
+            ulong(lane * 8u);
+        const device ushort4* qptr = reinterpret_cast<const device ushort4*>(q_in + q_off);
+        q_reg[h][0] = as_type<bfloat4>(qptr[0]);
+        q_reg[h][1] = as_type<bfloat4>(qptr[1]);
+#pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+          o_acc[h][j] = 0.0f;
+        }
+      }
+      if (qp >= 0 && sid >= 0 && uint(sid) < p.num_seqs) {
+        const uint nk = metal::min(uint(qp) + 1u, p.max_keys);
+        for (uint kp = 0u; kp < nk; ++kp) {
+          ulong slot = 0ul;
+          if (dsa_resolve_kv_slot(int32_t(kp), sid, block_tables, p, slot)) {
+            dsa_mqa_accum_key_2h<false>(
+                slot, key_cache, value_cache, k_scales, v_scales, p.sm_scale,
+                2u, q_reg, kvreg, o_acc, max_sc, sum_ex, lane);
+          }
+        }
+      }
+#pragma unroll
+      for (uint h = 0u; h < 2u; ++h) {
+        const float denom = sum_ex[h];
+        const ulong o_off =
+            (ulong(q_idx) * ulong(kDsaNaxPrefillHq) + ulong(h_base + h)) * ulong(kDsaHeadDim) +
+            ulong(lane * 8u);
+#pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+          out[o_off + ulong(j)] = bfloat(denom > 0.0f ? (o_acc[h][j] / denom) : 0.0f);
+        }
+      }
+    }
+    return;
+  }
+
+  if (max_num_keys == 0u) {
+    const uint total_out = active_rows * kDsaNaxPrefillHq * kDsaHeadDim;
+    device bfloat* o_base =
+        out + ulong(tile_q0) * ulong(kDsaNaxPrefillHq * kDsaHeadDim);
+    for (uint i = tid; i < total_out; i += 256u) {
+      o_base[i] = bfloat(0.0f);
+    }
+    return;
+  }
+
+  if (tid < kDsaNaxDenseM) {
+    scratch.row_max[tid] = -INFINITY;
+    scratch.row_sum[tid] = 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  constexpr ushort M = kDsaNaxDenseM;
+  constexpr ushort N = kDsaNaxBk;
+  constexpr ushort D = kDsaHeadDim;
+
+  device bfloat* q_tile_ptr =
+      const_cast<device bfloat*>(q_in) + ulong(tile_q0) * ulong(kDsaNaxPrefillHq * kDsaHeadDim);
+  const int active_m = int(active_rows * kDsaNaxPrefillHq);
+  auto qt_full = tensor(q_tile_ptr, extents<int, D, M>(), array<int, 2>{1, D});
+  tensor<device bfloat, dextents<int, 2>, tensor_inline> qt_dyn(
+      q_tile_ptr, dextents<int, 2>{D, active_m}, array<int, 2>{1, D});
+
+  auto st = tensor(scratch.scores, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+  auto pt = tensor(scratch.probs, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+  auto p0 = pt.template slice<N, M>(0, 0);
+
+  device bfloat* k_base_dev =
+      reinterpret_cast<device bfloat*>(const_cast<device uchar*>(key_cache));
+  device bfloat* v_base_dev =
+      reinterpret_cast<device bfloat*>(const_cast<device uchar*>(value_cache));
+  auto kv_proto = tensor(v_base_dev, extents<int, D, N>(), array<int, 2>{1, D});
+
+  constexpr auto qk_desc = matmul2d_descriptor(
+      M, N, D, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto pv_desc = matmul2d_descriptor(
+      M, D, N, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<qk_desc, execution_simdgroups<8>> qk;
+  matmul2d<pv_desc, execution_simdgroups<8>> pv;
+
+  auto running = pv.template get_destination_cooperative_tensor<
+      decltype(p0), decltype(kv_proto), float>();
+  const bool running_full = (uint(running.get_capacity()) * 256u) == (uint(M) * uint(D));
+#pragma unroll
+  for (ushort i = 0; i < running.get_capacity(); ++i) {
+    if (running_full || running.is_valid_element(i)) {
+      running[i] = 0.0f;
+    }
+  }
+
+  const uint fused_row = tid >> 2u;   // 0..63
+  const uint lane_in_row = tid & 3u;  // 0..3
+  const uint col0 = lane_in_row * 8u; // 8 keys per lane
+  const uint local_q = fused_row >> 4u;
+  const int32_t qp_self = (local_q < active_rows) ? q_pos_local[local_q] : -1;
+  const device int32_t* bt_row = block_tables + ulong(uint(seq0)) * ulong(p.max_blocks);
+
+  for (uint k_base = 0u; k_base < max_num_keys; k_base += kDsaNaxBk) {
+    const uint page_idx = k_base / p.block_size;
+    if (page_idx >= p.max_blocks) {
+      break;
+    }
+    const int32_t phys = bt_row[page_idx];
+    if (phys < 0 || uint(phys) >= p.num_pages) {
+      continue;
+    }
+    const uint page_off = k_base - page_idx * p.block_size;
+    const uint valid_k = metal::min(uint(N), max_num_keys - k_base);
+    const ulong page_elem_off =
+        (ulong(uint(phys)) * ulong(p.block_size) + ulong(page_off)) * ulong(D);
+    device bfloat* k_page = k_base_dev + page_elem_off;
+    device bfloat* v_page = v_base_dev + page_elem_off;
+
+    if (tid == 0u) {
+      atomic_store_explicit(&scratch.rescale, 0u, memory_order_relaxed);
+    }
+
+    if (valid_k == uint(N)) {
+      auto kt = tensor(k_page, extents<int, D, N>(), array<int, 2>{1, D});
+      if (active_rows == kDsaNaxDenseBq) {
+        auto step_scores = qk.template get_destination_cooperative_tensor<
+            decltype(qt_full), decltype(kt), float>();
+        qk.run(qt_full, kt, step_scores);
+        step_scores.store(st.template slice<N, M>(0, 0));
+      } else {
+        auto step_scores = qk.template get_destination_cooperative_tensor<
+            decltype(qt_dyn), decltype(kt), float>();
+        qk.run(qt_dyn, kt, step_scores);
+        step_scores.store(st.template slice<N, M>(0, 0));
+      }
+    } else {
+      tensor<device bfloat, dextents<int, 2>, tensor_inline> kt_dyn(
+          k_page, dextents<int, 2>{D, int(valid_k)}, array<int, 2>{1, D});
+      if (active_rows == kDsaNaxDenseBq) {
+        auto step_scores = qk.template get_destination_cooperative_tensor<
+            decltype(qt_full), decltype(kt_dyn), float>();
+        qk.run(qt_full, kt_dyn, step_scores);
+        step_scores.store(st.template slice<N, M>(0, 0));
+      } else {
+        auto step_scores = qk.template get_destination_cooperative_tensor<
+            decltype(qt_dyn), decltype(kt_dyn), float>();
+        qk.run(qt_dyn, kt_dyn, step_scores);
+        step_scores.store(st.template slice<N, M>(0, 0));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint allowed = 0u;
+    float sc[8];
+#pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+      const uint c = col0 + j;
+      const uint kp = k_base + c;
+      const bool ok =
+          (qp_self >= 0) && (kp <= uint(qp_self)) && (kp < p.max_keys);
+      if (ok) {
+        allowed |= (1u << j);
+        sc[j] = scratch.scores[fused_row * kDsaNaxBk + c] * p.sm_scale;
+      } else {
+        sc[j] = -INFINITY;
+      }
+    }
+
+    float local_max = -INFINITY;
+#pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+      local_max = metal::max(local_max, sc[j]);
+    }
+    local_max = metal::max(local_max, simd_shuffle_xor(local_max, ushort(1)));
+    local_max = metal::max(local_max, simd_shuffle_xor(local_max, ushort(2)));
+
+    const float prev_max = scratch.row_max[fused_row];
+    const float next_max = metal::max(prev_max, local_max);
+
+    float prob[8];
+    float local_sum = 0.0f;
+#pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+      prob[j] = ((allowed >> j) & 1u) ? metal::precise::exp(sc[j] - next_max) : 0.0f;
+      local_sum += prob[j];
+    }
+    local_sum += simd_shuffle_xor(local_sum, ushort(1));
+    local_sum += simd_shuffle_xor(local_sum, ushort(2));
+
+    if (lane_in_row == 0u) {
+      const float rsc =
+          (next_max == -INFINITY || prev_max == -INFINITY || next_max == prev_max)
+              ? 1.0f
+              : metal::precise::exp(prev_max - next_max);
+      scratch.prev_scale[fused_row] = rsc;
+      scratch.row_sum[fused_row] = scratch.row_sum[fused_row] * rsc + local_sum;
+      scratch.row_max[fused_row] = next_max;
+      if (rsc != 1.0f) {
+        atomic_store_explicit(&scratch.rescale, 1u, memory_order_relaxed);
+      }
+    }
+#pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+      scratch.probs[fused_row * kDsaNaxBk + col0 + j] = bfloat(prob[j]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (atomic_load_explicit(&scratch.rescale, memory_order_relaxed) != 0u) {
+#pragma unroll
+      for (ushort i = 0; i < running.get_capacity(); ++i) {
+        if (!running_full && !running.is_valid_element(i)) {
+          continue;
+        }
+        auto coords = running.get_multidimensional_index(i);
+        running[i] *= scratch.prev_scale[uint(coords[1])];
+      }
+    }
+    if (valid_k == uint(N)) {
+      auto vt = tensor(v_page, extents<int, D, N>(), array<int, 2>{1, D});
+      pv.run(p0, vt, running);
+    } else {
+      tensor<device bfloat, dextents<int, 2>, tensor_inline> vt_dyn(
+          v_page, dextents<int, 2>{D, int(valid_k)}, array<int, 2>{1, D});
+      pv.run(p0, vt_dyn, running);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+#pragma unroll
+  for (ushort i = 0; i < running.get_capacity(); ++i) {
+    if (!running_full && !running.is_valid_element(i)) {
+      continue;
+    }
+    auto coords = running.get_multidimensional_index(i);
+    const uint d = uint(coords[0]);
+    const uint frow = uint(coords[1]);
+    const uint lq = frow >> 4u;
+    if (lq >= active_rows) {
+      continue;
+    }
+    const uint head = frow & 15u;
+    const float denom = scratch.row_sum[frow];
+    const float val = (denom > 0.0f) ? (running[i] / denom) : 0.0f;
+    out[(ulong(tile_q0 + lq) * ulong(kDsaNaxPrefillHq) + ulong(head)) * ulong(kDsaHeadDim) +
+        ulong(d)] = bfloat(val);
+  }
+}
+
 struct NcDsaSparseNaxScratch {
   alignas(16) bfloat stage[kDsaNaxBk * kDsaHeadDim];        // 16,384 B
   alignas(16) float scores[kDsaNaxPrefillHq * kDsaNaxBk];   //  2,048 B
@@ -2598,6 +2907,28 @@ nemochonk_dsa_paged_mqa_prefill_dense_nax_bf16(
     uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup NcDsaDenseNaxScratch scratch;
   nemochonk_dsa_paged_mqa_prefill_dense_nax_impl<false>(
+      q_in, key_cache, value_cache, k_scales, v_scales, block_tables,
+      q_seq_ids, q_positions, out, p, scratch, tile_idx, tid, lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+nemochonk_dsa_paged_mqa_prefill_dense_nax_bf16_direct(
+    const device bfloat* q_in [[buffer(0)]],
+    const device uchar* key_cache [[buffer(1)]],
+    const device uchar* value_cache [[buffer(2)]],
+    const device float* k_scales [[buffer(3)]],
+    const device float* v_scales [[buffer(4)]],
+    const device int32_t* block_tables [[buffer(5)]],
+    const device int32_t* q_seq_ids [[buffer(6)]],
+    const device int32_t* q_positions [[buffer(7)]],
+    device bfloat* out [[buffer(8)]],
+    constant NemochonkDsaMqaParams& p [[buffer(9)]],
+    uint tile_idx [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup NcDsaDenseDirectScratch scratch;
+  nemochonk_dsa_paged_mqa_prefill_dense_nax_bf16_direct_impl(
       q_in, key_cache, value_cache, k_scales, v_scales, block_tables,
       q_seq_ids, q_positions, out, p, scratch, tile_idx, tid, lane, sg);
 }
