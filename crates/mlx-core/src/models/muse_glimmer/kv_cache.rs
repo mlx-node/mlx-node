@@ -691,30 +691,21 @@ fn build_governor_paged_pools_inner(
 }
 
 /// Ensure Group 1 (SWA) has free/evictable (or extent-grown) block headroom for
-/// `seq_id` to reach `target_total` logical tokens.
+/// `needed_blocks` newly allocated physical SWA blocks.
 ///
-/// Intended to be called inside each row's governor `Scope` (e.g. `claim_step_rows`
-/// or prefill chunk loops) so extent growth on Group 1 is admitted under that row's
-/// claim before any reclaim/deferral decision.
-pub fn ensure_swa_headroom_for_total(
+/// Intended to be called inside each row's governor `Scope` (e.g. `claim_step_rows`,
+/// prefill chunk loops, or state-anchor restore) so extent growth on Group 1 is
+/// admitted under that row's claim before any reclaim/deferral decision.
+pub fn ensure_swa_headroom_for_blocks(
     coordinator: &mut HybridKVCacheCoordinator,
-    seq_id: SeqId,
-    target_total: u32,
+    needed_blocks: u32,
 ) -> Result<()> {
-    let Some(swa) = coordinator.sliding_adapter_mut() else {
-        return Ok(());
-    };
-    let bs = swa.block_size();
-    if bs == 0 {
-        return Ok(());
-    }
-    let current_blocks = swa
-        .block_table_for(seq_id)
-        .map_or(0, |table| table.num_blocks() as u32);
-    let needed_blocks = target_total.div_ceil(bs).saturating_sub(current_blocks);
     if needed_blocks == 0 {
         return Ok(());
     }
+    let Some(swa) = coordinator.sliding_adapter_mut() else {
+        return Ok(());
+    };
     let tel = swa.block_telemetry().map_err(Error::from_reason)?;
     let available = tel.free_blocks.saturating_add(tel.evictable_blocks);
     if needed_blocks <= available {
@@ -725,4 +716,31 @@ pub fn ensure_swa_headroom_for_total(
         let _ = swa.try_grow_pool(shortfall);
     }
     Ok(())
+}
+
+/// Ensure Group 1 (SWA) has free/evictable (or extent-grown) block headroom for
+/// `seq_id` to reach `target_total` logical tokens.
+///
+/// Intended to be called inside each row's governor `Scope` (e.g. `claim_step_rows`
+/// or prefill chunk loops) so extent growth on Group 1 is admitted under that row's
+/// claim before any reclaim/deferral decision.
+pub fn ensure_swa_headroom_for_total(
+    coordinator: &mut HybridKVCacheCoordinator,
+    seq_id: SeqId,
+    target_total: u32,
+) -> Result<()> {
+    let needed_blocks = {
+        let Some(swa) = coordinator.sliding_adapter() else {
+            return Ok(());
+        };
+        let bs = swa.block_size();
+        if bs == 0 {
+            return Ok(());
+        }
+        let current_blocks = swa
+            .block_table_for(seq_id)
+            .map_or(0, |table| table.num_blocks() as u32);
+        target_total.div_ceil(bs).saturating_sub(current_blocks)
+    };
+    ensure_swa_headroom_for_blocks(coordinator, needed_blocks)
 }

@@ -3825,30 +3825,34 @@ mod state_disk_breakpoint_tests {
             contended_metal_window_layers, contended_window_known_heavy,
         };
 
-        // 52-layer Muse-Glimmer: heavy chunks (`> 1024` rows or deep `>= 16K`) use
-        // 2-layer windows so 2 overlapped windows execute 4 layers (one [S,S,S,F] cycle);
-        // smaller shallow chunks use 4-layer windows (8 layers per 2-window pass).
-        assert_eq!(contended_metal_window_layers(52, 2048, 2048), 2);
-        assert_eq!(contended_metal_window_layers(52, 2048, 65_536), 2);
-        assert_eq!(contended_metal_window_layers(52, 512, 16_384), 2);
+        // 52-layer Muse-Glimmer: keep 4-layer windows (one [S,S,S,F] cycle, 8 layers per
+        // 2-window double-buffered pass) through `sub_end < 98_304` (96K), dropping to
+        // 2-layer windows only for `sub_end >= 98_304` where 4 layers would approach ~240-300 ms.
+        assert_eq!(contended_metal_window_layers(52, 2048, 2048), 4);
+        assert_eq!(contended_metal_window_layers(52, 2048, 65_536), 4);
+        assert_eq!(contended_metal_window_layers(52, 512, 16_384), 4);
+        assert_eq!(contended_metal_window_layers(52, 2048, 98_303), 4);
+        assert_eq!(contended_metal_window_layers(52, 2048, 98_304), 2);
+        assert_eq!(contended_metal_window_layers(52, 512, 131_072), 2);
         assert_eq!(contended_metal_window_layers(52, 1024, 4096), 4);
         assert_eq!(contended_metal_window_layers(52, 512, 2048), 4);
         assert_eq!(contended_metal_window_layers(4, 32, 32), 1);
 
-        // `budget = 65 ms`: `double_buf_cap_ms = min(227.5, 275.0) = 227.5 ms`.
-        // Short/mid M=2048 (2 layers = ~74 ms) and 100K M=2048 (mean 2-layer window = ~100 ms)
-        // both double-buffer cleanly (4 layers = 148-200 ms) instead of collapsing into
-        // single-window sync drains!
-        assert!(!contended_window_known_heavy(1.0, Some(74.0), 65.0));
-        assert!(!contended_window_known_heavy(1.0, Some(100.0), 65.0));
+        // `budget = 120 ms`: `double_buf_cap_ms = min(420.0, 400.0) = 400.0 ms`.
+        // Short/mid M=2048 (4 layers = ~148 ms), 64K M=2048 (4 layers = ~180 ms), and
+        // 96K+ M=2048 (2 layers = ~140 ms) all double-buffer cleanly (~6-7 drains per 2K
+        // chunk) instead of collapsing into single-window sync drains.
+        assert!(!contended_window_known_heavy(1.0, Some(148.0), 120.0));
+        assert!(!contended_window_known_heavy(1.0, Some(180.0), 120.0));
 
-        // Extreme deep context (mean 2-layer window = 140 ms -> 2 windows = 281 ms >= 227.5 ms)
+        // Extreme deep context (window = 210 ms -> 2 windows = 421 ms >= 400 ms)
         // trips the safety valve and pauses after 1 window to avoid decode stalls.
-        assert!(contended_window_known_heavy(1.0, Some(140.0), 65.0));
+        assert!(contended_window_known_heavy(1.0, Some(210.0), 120.0));
 
-        // Zero budget or elapsed >= 0.75 * budget pauses immediately.
+        // Zero budget or elapsed >= 0.75 * budget (90 ms at budget = 120 ms) pauses immediately.
         assert!(contended_window_known_heavy(0.0, None, 0.0));
-        assert!(contended_window_known_heavy(49.0, Some(10.0), 65.0));
+        assert!(contended_window_known_heavy(90.0, Some(10.0), 120.0));
+        assert!(!contended_window_known_heavy(89.0, Some(10.0), 120.0));
     }
 
     #[test]
@@ -3857,28 +3861,28 @@ mod state_disk_breakpoint_tests {
             contended_window_known_heavy, scaled_contended_window_ms,
         };
 
-        // 1. Identical heavy full chunks (e.g. deep-context chunk 15 -> chunk 16,
+        // 1. Identical heavy full chunks (e.g. extreme deep-context chunk 15 -> chunk 16,
         //    both 2048 rows, 2 layers): timing carries forward verbatim so Window 0
         //    immediately knows it is heavy and does not double-queue Window 1.
-        let carried_heavy = scaled_contended_window_ms(Some(140.0), 2048, 2, 2048, 2);
-        assert_eq!(carried_heavy, Some(140.0));
-        assert!(contended_window_known_heavy(1.0, carried_heavy, 65.0));
+        let carried_heavy = scaled_contended_window_ms(Some(210.0), 2048, 2, 2048, 2);
+        assert_eq!(carried_heavy, Some(210.0));
+        assert!(contended_window_known_heavy(1.0, carried_heavy, 120.0));
 
         // 2. Heavy full chunk -> tiny tail (2048 -> 16 rows): scales down cleanly so
         //    the tiny tail never falsely trips `known_heavy`.
-        let scaled_tail_2l = scaled_contended_window_ms(Some(140.0), 2048, 2, 16, 2).unwrap();
-        assert!((scaled_tail_2l - (140.0 * 16.0 / 2048.0)).abs() < 1e-9);
+        let scaled_tail_2l = scaled_contended_window_ms(Some(210.0), 2048, 2, 16, 2).unwrap();
+        assert!((scaled_tail_2l - (210.0 * 16.0 / 2048.0)).abs() < 1e-9);
         assert!(!contended_window_known_heavy(
             1.0,
             Some(scaled_tail_2l),
-            65.0
+            120.0
         ));
-        let scaled_tail_4l = scaled_contended_window_ms(Some(140.0), 2048, 2, 16, 4).unwrap();
-        assert!((scaled_tail_4l - (140.0 * 32.0 / 2048.0)).abs() < 1e-9);
+        let scaled_tail_4l = scaled_contended_window_ms(Some(210.0), 2048, 2, 16, 4).unwrap();
+        assert!((scaled_tail_4l - (210.0 * 32.0 / 2048.0)).abs() < 1e-9);
         assert!(!contended_window_known_heavy(
             1.0,
             Some(scaled_tail_4l),
-            65.0
+            120.0
         ));
 
         // 3. Tiny sub-slice -> full chunk (e.g. 16 or 128 or 256 -> 2048 rows):
@@ -3998,10 +4002,10 @@ mod state_disk_breakpoint_tests {
                 inner.prefill_run_progress_for_test(seq_a).unwrap();
             assert_eq!((sub_start, next_layer), (32, 0));
 
-            // Inject heavy per-window timing (140 ms for 32 rows, 1 layer) and resume
-            // with `budget_ms = Some(65.0)`: must pause right after Window 0 (`next_layer == 2`)
+            // Inject heavy per-window timing (210 ms for 32 rows, 1 layer) and resume
+            // with `budget_ms = Some(120.0)`: must pause right after Window 0 (`next_layer == 2`)
             // rather than wiping `last_window_ms` and double-queuing Window 1!
-            assert!(inner.set_prefill_run_last_window_for_test(seq_a, Some(140.0), 32, 1));
+            assert!(inner.set_prefill_run_last_window_for_test(seq_a, Some(210.0), 32, 1));
             let resumed = inner
                 .run_scheduled_prefill_pass(
                     seq_a,
@@ -4011,7 +4015,7 @@ mod state_disk_breakpoint_tests {
                     64,
                     gpu_stream,
                     true,
-                    Some(65.0),
+                    Some(120.0),
                 )
                 .unwrap();
             assert!(
@@ -4028,7 +4032,7 @@ mod state_disk_breakpoint_tests {
             inner.scheduled_turn_closed(seq_a);
 
             // 6b. Heavy sub-slice `[0..32)` followed by tiny tail `[32..40)` (8 rows):
-            //     140 ms * (8 / 32) = 35 ms -> NOT heavy, so tiny tail completes cleanly!
+            //     210 ms * (8 / 32) = 52.5 ms -> NOT heavy, so tiny tail completes cleanly!
             let prompt_tail: Vec<u32> = (10..50).map(|t| (t % 55) as u32 + 1).collect();
             let seq_b = 41u32;
             inner.set_seq_prefix_breakpoints(seq_b, prompt_tail.len() as u32, &[32]);
@@ -4060,7 +4064,7 @@ mod state_disk_breakpoint_tests {
                     break;
                 }
             }
-            assert!(inner.set_prefill_run_last_window_for_test(seq_b, Some(140.0), 32, 1));
+            assert!(inner.set_prefill_run_last_window_for_test(seq_b, Some(210.0), 32, 1));
             let resumed_tail = inner
                 .run_scheduled_prefill_pass(
                     seq_b,
@@ -4070,12 +4074,12 @@ mod state_disk_breakpoint_tests {
                     prompt_tail.len(),
                     gpu_stream,
                     true,
-                    Some(65.0),
+                    Some(120.0),
                 )
                 .unwrap();
             assert!(
                 matches!(resumed_tail, ScheduledPrefillPass::Done(Some(_))),
-                "tiny 8-row tail must scale down 140 ms estimate to 35 ms and complete without false single-window pause"
+                "tiny 8-row tail must scale down 210 ms estimate to 52.5 ms and complete without false single-window pause"
             );
             inner.scheduled_turn_closed(seq_b);
 
@@ -4753,7 +4757,7 @@ mod state_disk_breakpoint_tests {
         let _guard = CheckpointIntervalGuard::set(Some(64));
 
         // 1. Contended prefill pacing + multi-lane decode share scaling.
-        assert_eq!(inner.measured_prefill_pass_ms(), 65);
+        assert_eq!(inner.measured_prefill_pass_ms(), 120);
         assert_eq!(inner.measured_decode_share_per_extra_lane(), 0.25);
 
         let work = std::env::temp_dir().join(format!(
@@ -6098,6 +6102,833 @@ mod state_disk_breakpoint_tests {
         );
 
         restarted.release_scheduled_cache(1).unwrap();
+        let _ = restarted.close_state_disk_for_test(Instant::now() + Duration::from_secs(10));
+        drop(restarted);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// Regression test for Issue 1 (Bug 2a + 2b):
+    /// 1. `install_state_hit_with_anchor` with deep `depth` where `depth / block_size`
+    ///    exceeds Group 1 SWA `max_total_blocks` (analogous to `depth = 36,320` -> `2,270`
+    ///    logical blocks vs `128` live SWA blocks) must request `live_swa_blocks(depth)`
+    ///    instead of `depth / block_size`, and must NOT skip headroom/reclaim!
+    /// 2. When Group 1 is short, `ensure_swa_headroom_for_blocks` must prune safe live
+    ///    peers' deferred expired SWA blocks (while never pruning a peer in `prefill_runs`)
+    ///    and reclaim idle owners when needed so the state hit installs cleanly.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn install_state_hit_deep_depth_uses_live_swa_blocks_and_prunes_safe_peer() {
+        use mlx_core::engine::hybrid_scheduler::ScheduledPrefillPass;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_inner;
+        use mlx_core::models::muse_glimmer::state_disk::MuseStateGeometry;
+
+        // Sanity-check production 30B geometry math (`depth = 36,320`, `bs = 16`, `sw = 2048`):
+        // logical blocks = 2,270 >> old max_blocks (657), while live_swa_blocks(36,320) == 128.
+        let prod_geom = MuseStateGeometry {
+            swa_layers: 39,
+            max_swa_blocks: 128,
+            swa_key_blob_bytes: 8192,
+            swa_value_blob_bytes: 8192,
+            swa_span_bytes: 39 * 128 * 16_384,
+            draft_window_width: 0,
+            draft_window_slots: 0,
+            draft_window_span_bytes: 0,
+            block_size: 16,
+            sliding_window: 2048,
+            kv_format: mlx_core::transformer::KvFormat::Int8,
+            global_block_bytes: 109_824,
+        };
+        assert_eq!(prod_geom.live_swa_blocks(36_320), 128);
+
+        let Some(mut inner) = seeded_inner(2074) else {
+            return;
+        };
+        inner
+            .expand_tiny_paged_runtime_with_swa_for_test(128, 64, 1024)
+            .unwrap();
+        let work = std::env::temp_dir().join(format!(
+            "mlx-muse-deep-swa-headroom-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let cache_dir = work.join("cache");
+        let model_dir = work.join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        assert_eq!(
+            inner
+                .attach_persistent_state_disk_for_test(&cache_dir, &model_dir)
+                .unwrap(),
+            0
+        );
+
+        // Persist an Ordinary anchor at `depth = 80` (`bs = 8`, `sliding_window = 16`):
+        // `depth / bs = 10` logical blocks, `live_swa_blocks(80) = 2`.
+        let prompt: Vec<u32> = (1..=85).map(|t| (t % 55) as u32 + 1).collect();
+        let _ = inner
+            .capture_ordinary_anchor_for_test(10, &prompt, 80, false)
+            .unwrap();
+        assert!(inner.close_state_disk_for_test(Instant::now() + Duration::from_secs(10)));
+        drop(inner);
+
+        // Restart with a tiny Group 1 SWA pool (`swa_blocks = 8`: 1 null + 7 usable) so
+        // `depth / bs = 10 > usable_max = 7` (exact structural reproduction of `depth = 36,320`
+        // overflowing Group 1 `max_blocks`), while `live_swa_blocks(80) = 2 <= 7`.
+        let mut restarted = seeded_inner(2074).unwrap();
+        restarted
+            .expand_tiny_paged_runtime_with_swa_for_test(128, 8, 1024)
+            .unwrap();
+        let adopted = restarted
+            .attach_persistent_state_disk_for_test(&cache_dir, &model_dir)
+            .unwrap();
+        assert_eq!(adopted, 1);
+
+        // Part A: Active safe peer `seq = 1` holds 6 unpruned SWA blocks (48 tokens =
+        // 4 expired + 2 live window blocks), leaving only 1 free block (< live_swa_blocks = 2).
+        // Because `seq = 1` is active (in `active_scheduled_seqs`), it cannot be evicted as idle,
+        // so `install_state_hit_with_anchor` MUST prune peer 1's 4 expired SWA blocks and install
+        // the full `depth = 80` cached prefix cleanly!
+        let peer_tokens: Vec<u32> = (100..148).map(|t| (t % 55) as u32 + 1).collect();
+        restarted
+            .reserve_swa_blocks_for_peer_for_test(1, &peer_tokens)
+            .unwrap();
+        assert_eq!(
+            restarted
+                .swa_block_telemetry_for_test()
+                .unwrap()
+                .free_blocks,
+            1
+        );
+        let admission_a = restarted
+            .prepare_scheduled_prefix(20, &prompt, &[], true, 0, 8)
+            .unwrap();
+        match admission_a {
+            ScheduledPrefixAdmission::Ready(prefix) => {
+                assert_eq!(
+                    prefix.effective_cached_prefix_len(),
+                    80,
+                    "deep state hit must prune safe active peer's deferred expired SWA blocks and install cleanly"
+                );
+            }
+            ScheduledPrefixAdmission::Waiting { .. } => {
+                panic!("expected synchronous Ready install after pruning safe peer")
+            }
+        }
+        assert_eq!(
+            restarted.request_token_counts_for_test(1),
+            (48, 48),
+            "safe active peer must remain live with its 2 in-window blocks after expired-block prune"
+        );
+        assert_eq!(
+            restarted
+                .swa_block_telemetry_for_test()
+                .unwrap()
+                .free_blocks,
+            3,
+            "7 usable - 2 peer live - 2 restored live == 3 free blocks"
+        );
+
+        // Part B: 3 idle owners (NOT in `active_scheduled_seqs`) each hold 2 live non-prunable
+        // blocks (6 blocks total, 1 free < 2). Because `depth / bs = 10 > usable_max = 7` while
+        // `live_swa_blocks(80) = 2 <= 7`, headroom must reclaim one idle owner instead of
+        // skipping the reclaim loop!
+        restarted.release_scheduled_cache(20).unwrap();
+        restarted.release_scheduled_cache(1).unwrap();
+        for (idx, idle_seq) in [2u32, 3, 4].into_iter().enumerate() {
+            let idle_toks: Vec<u32> = (0..16u32)
+                .map(|t| ((t + (idx as u32 + 1) * 11) % 55) + 1)
+                .collect();
+            restarted
+                .reserve_swa_blocks_for_peer_for_test(idle_seq, &idle_toks)
+                .unwrap();
+        }
+        restarted.set_active_scheduled_seqs(&[21]);
+        assert_eq!(
+            restarted
+                .swa_block_telemetry_for_test()
+                .unwrap()
+                .free_blocks,
+            1
+        );
+        let admission_b = restarted
+            .prepare_scheduled_prefix(21, &prompt, &[], true, 0, 8)
+            .unwrap();
+        match admission_b {
+            ScheduledPrefixAdmission::Ready(prefix) => {
+                assert_eq!(
+                    prefix.effective_cached_prefix_len(),
+                    80,
+                    "deep state hit with depth/bs > swa_max_blocks must reclaim idle SWA owner using live_swa_blocks(depth)"
+                );
+            }
+            ScheduledPrefixAdmission::Waiting { .. } => {
+                panic!("expected synchronous Ready install after reclaiming idle SWA owner")
+            }
+        }
+
+        // Part C: An active peer currently paused inside `prefill_runs` MUST NOT have its
+        // SWA blocks pruned by `ensure_swa_headroom_for_blocks`.
+        restarted.release_scheduled_cache(21).unwrap();
+        for seq in [2u32, 3, 4] {
+            let _ = restarted.release_scheduled_cache(seq);
+        }
+        restarted.set_active_scheduled_seqs(&[5]);
+        let prefill_prompt: Vec<u32> = (200..248).map(|t| (t % 55) as u32 + 1).collect();
+        let prefill_prefix = match restarted
+            .prepare_scheduled_prefix(5, &prefill_prompt, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Ready(p) => p,
+            ScheduledPrefixAdmission::Waiting { .. } => panic!("expected Ready"),
+        };
+        restarted.activate_paged_seq(5).unwrap();
+        let step = restarted
+            .run_scheduled_prefill_pass(
+                5,
+                &prefill_prompt,
+                &prefill_prefix,
+                0,
+                prefill_prompt.len(),
+                Stream::default(DeviceType::Gpu),
+                true,
+                Some(0.0),
+            )
+            .unwrap();
+        assert!(matches!(step, ScheduledPrefillPass::Paused));
+        assert!(restarted.has_active_prefill_run_for_test(5));
+        let free_before_unsafe_peer = restarted
+            .swa_block_telemetry_for_test()
+            .unwrap()
+            .free_blocks;
+        assert_eq!(free_before_unsafe_peer, 1);
+        restarted.set_active_scheduled_seqs(&[5, 22]);
+        let err = restarted.prepare_scheduled_prefix(22, &prompt, &[], true, 0, 8);
+        assert!(
+            err.is_err(),
+            "active peer paused inside prefill_runs must NOT be pruned by ensure_swa_headroom_for_blocks"
+        );
+        assert_eq!(
+            restarted
+                .swa_block_telemetry_for_test()
+                .unwrap()
+                .free_blocks,
+            1,
+            "paused prefill_runs peer must retain all 6 of its SWA blocks"
+        );
+
+        restarted.scheduled_turn_closed(5);
+        let _ = restarted.close_state_disk_for_test(Instant::now() + Duration::from_secs(10));
+        drop(restarted);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// Regression test for Issue 1 (Bug 3):
+    /// `land_parked_restore` must stay parked preserving `MuseBlobRestore::Ready` (zero SSD
+    /// re-read!) when active peers transiently hold all Group 1 SWA blocks, then land cleanly
+    /// with the full cached prefix as soon as a peer frees SWA — and only fall back to cold
+    /// prefill if solo or once `swa_wait_since` exceeds `RESOURCE_WAIT_SECONDS`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn land_parked_restore_preserves_ready_blob_on_transient_swa_block_and_lands_after_peer_frees()
+    {
+        use mlx_core::models::muse_glimmer::model::MuseGlimmerInner;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_inner;
+        use mlx_core::models::muse_glimmer::state_disk::{MuseBlobRestore, MuseRestorePhase};
+        use mlx_core::transformer::paged_kv_cache_adapter::RestoreUploadBudget;
+
+        let Some(mut inner) = seeded_inner(2075) else {
+            return;
+        };
+        inner
+            .expand_tiny_paged_runtime_with_swa_for_test(128, 64, 1024)
+            .unwrap();
+        let work = std::env::temp_dir().join(format!(
+            "mlx-muse-parked-swa-wait-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let cache_dir = work.join("cache");
+        let model_dir = work.join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        assert_eq!(
+            inner
+                .attach_persistent_state_disk_for_test(&cache_dir, &model_dir)
+                .unwrap(),
+            0
+        );
+
+        let prompt: Vec<u32> = (1..=85).map(|t| (t % 55) as u32 + 1).collect();
+        let _ = inner
+            .capture_ordinary_anchor_for_test(10, &prompt, 80, false)
+            .unwrap();
+        assert!(inner.close_state_disk_for_test(Instant::now() + Duration::from_secs(10)));
+        drop(inner);
+
+        // Restart fresh with `swa_blocks = 7` (1 null + 6 usable blocks) and seat 3 active
+        // peers holding 2 live non-prunable SWA blocks each (6/6 usable blocks occupied, 0 free).
+        let mut restarted = seeded_inner(2075).unwrap();
+        restarted
+            .expand_tiny_paged_runtime_with_swa_for_test(128, 7, 1024)
+            .unwrap();
+        let adopted = restarted
+            .attach_persistent_state_disk_for_test(&cache_dir, &model_dir)
+            .unwrap();
+        assert_eq!(adopted, 1);
+
+        for (idx, peer_seq) in [1u32, 2, 3].into_iter().enumerate() {
+            let peer_toks: Vec<u32> = (0..16u32)
+                .map(|t| ((t + (idx as u32 + 1) * 13) % 55) + 1)
+                .collect();
+            restarted
+                .reserve_swa_blocks_for_peer_for_test(peer_seq, &peer_toks)
+                .unwrap();
+        }
+        assert_eq!(
+            restarted
+                .swa_block_telemetry_for_test()
+                .unwrap()
+                .free_blocks,
+            0
+        );
+
+        // Part A (`MuseRestorePhase::Landed` + `MuseBlobRestore::Ready`):
+        let mut restore = match restarted
+            .prepare_contended_prefix(30, &prompt, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Waiting { restore, .. } => restore,
+            ScheduledPrefixAdmission::Ready(_) => {
+                panic!("contended cold SSD restore must park in WaitingForSsd")
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !MuseGlimmerInner::scheduled_restore_lands(&restore) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for off-thread KV + SWA blob restore"
+            );
+            let mut budget = RestoreUploadBudget::unlimited();
+            let _ = restarted
+                .poll_scheduled_restore(30, &mut restore, &mut budget, &prompt, &[], false)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(restore.phase, MuseRestorePhase::Landed(_)));
+        assert!(matches!(restore.blob, MuseBlobRestore::Ready { .. }));
+        let counters_before = restarted.state_disk_counters_for_test();
+        assert_eq!(counters_before.async_blob_reads, 1);
+        assert_eq!(counters_before.sync_blob_reads, 0);
+        assert_eq!(counters_before.ssd_hits, 0);
+
+        // Sync active peers + parked seq, then attempt landing twice while peers hold all 6 SWA blocks:
+        // must stay parked, keep `MuseBlobRestore::Ready`, arm `swa_retry_after`, and perform
+        // ZERO Group 0 installs and ZERO SSD re-reads!
+        restarted.set_active_scheduled_seqs(&[1, 2, 3, 30]);
+        for attempt in 1..=2 {
+            let landed = restarted
+                .land_scheduled_restore(30, &mut restore, &prompt, &[], false)
+                .unwrap();
+            assert!(
+                landed.is_none(),
+                "attempt {attempt}: transient SWA exhaustion with active peers must stay parked instead of nuking to cold"
+            );
+            assert!(
+                matches!(restore.phase, MuseRestorePhase::Landed(_)),
+                "attempt {attempt}: phase must remain Landed while waiting for peer SWA"
+            );
+            assert!(
+                matches!(restore.blob, MuseBlobRestore::Ready { .. }),
+                "attempt {attempt}: already-loaded SSD anchor must remain preserved in MuseBlobRestore::Ready"
+            );
+            assert!(
+                !MuseGlimmerInner::scheduled_restore_lands(&restore),
+                "attempt {attempt}: swa_retry_after backoff must prevent per-pass land_restores churn"
+            );
+            assert!(restore.swa_wait_since.is_some());
+            assert!(restore.swa_retry_after.is_some());
+            assert_eq!(restarted.state_hit_group0_attempts_for_test(), 0);
+            let counters = restarted.state_disk_counters_for_test();
+            assert_eq!(counters.async_blob_reads, 1);
+            assert_eq!(counters.sync_blob_reads, 0);
+            assert_eq!(counters.ssd_hits, 0);
+        }
+
+        // Peer 3 finishes and frees its 2 SWA blocks -> a single `poll_scheduled_restore`
+        // wakes the ticket immediately (without waiting out the 25ms backoff) and
+        // `land_scheduled_restore` succeeds with full 80-token prefix and ZERO SSD re-reads!
+        restarted.release_scheduled_cache(3).unwrap();
+        restarted.set_active_scheduled_seqs(&[1, 2, 30]);
+        let mut wake_budget = RestoreUploadBudget::unlimited();
+        assert!(
+            restarted
+                .poll_scheduled_restore(30, &mut restore, &mut wake_budget, &prompt, &[], false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            MuseGlimmerInner::scheduled_restore_lands(&restore),
+            "poll_scheduled_restore must wake ticket immediately once peer frees SWA headroom"
+        );
+        let landed = restarted
+            .land_scheduled_restore(30, &mut restore, &prompt, &[], false)
+            .unwrap()
+            .expect("parked restore must land cleanly once peer frees SWA blocks");
+        assert_eq!(landed.prefix.effective_cached_prefix_len(), 80);
+        assert_eq!(landed.prefix.prefix_match_source(), Some("ssd_state"));
+        assert_eq!(restarted.state_hit_group0_attempts_for_test(), 1);
+        let counters_after = restarted.state_disk_counters_for_test();
+        assert_eq!(
+            counters_after.async_blob_reads, 1,
+            "landing after transient SWA wait must reuse the preserved Ready blob with zero SSD re-reads"
+        );
+        assert_eq!(counters_after.sync_blob_reads, 0);
+        assert_eq!(counters_after.ssd_hits, 1);
+        restarted.scheduled_turn_closed(30);
+        restarted.release_scheduled_cache(30).unwrap();
+
+        // Part B (`MuseRestorePhase::StagingReady` + timeout cold fallback):
+        // Group 0 chain is now hot in RAM while the SWA blob remains disk-only.
+        let peer3_toks: Vec<u32> = (0..16u32).map(|t| ((t + 39) % 55) + 1).collect();
+        restarted
+            .reserve_swa_blocks_for_peer_for_test(3, &peer3_toks)
+            .unwrap();
+        let mut restore_b = match restarted
+            .prepare_contended_prefix(31, &prompt, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Waiting { restore, .. } => restore,
+            ScheduledPrefixAdmission::Ready(_) => {
+                panic!("hot-chain disk-only blob restore must still park for off-thread read")
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !MuseGlimmerInner::scheduled_restore_lands(&restore_b) {
+            assert!(Instant::now() < deadline);
+            let mut budget = RestoreUploadBudget::unlimited();
+            let _ = restarted
+                .poll_scheduled_restore(31, &mut restore_b, &mut budget, &prompt, &[], false)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(restore_b.phase, MuseRestorePhase::StagingReady));
+        assert!(matches!(restore_b.blob, MuseBlobRestore::Ready { .. }));
+
+        restarted.set_active_scheduled_seqs(&[1, 2, 3, 31]);
+        assert!(
+            restarted
+                .land_scheduled_restore(31, &mut restore_b, &prompt, &[], false)
+                .unwrap()
+                .is_none(),
+            "StagingReady restore must also stay parked preserving Ready blob while peers hold SWA"
+        );
+        assert!(matches!(restore_b.phase, MuseRestorePhase::StagingReady));
+        assert!(matches!(restore_b.blob, MuseBlobRestore::Ready { .. }));
+        assert!(restore_b.swa_wait_since.is_some());
+        assert!(!MuseGlimmerInner::scheduled_restore_lands(&restore_b));
+        assert_eq!(restarted.state_hit_group0_attempts_for_test(), 1);
+
+        // Once `swa_wait_since` exceeds `RESOURCE_WAIT_SECONDS`, `scheduled_restore_lands`
+        // wakes immediately and falls back cleanly to Cold without touching Group 0.
+        restore_b.swa_wait_since = Some(Instant::now() - Duration::from_secs(60));
+        assert!(MuseGlimmerInner::scheduled_restore_lands(&restore_b));
+        let timed_out = restarted
+            .land_scheduled_restore(31, &mut restore_b, &prompt, &[], false)
+            .unwrap()
+            .expect("restore past RESOURCE_WAIT_SECONDS must fall back cleanly to cold");
+        assert_eq!(timed_out.prefix.effective_cached_prefix_len(), 0);
+        assert_eq!(timed_out.prefix.prefix_match_source(), Some("none"));
+        assert_eq!(restarted.state_hit_group0_attempts_for_test(), 1);
+        let counters_final = restarted.state_disk_counters_for_test();
+        assert_eq!(counters_final.async_blob_reads, 2);
+        assert_eq!(counters_final.sync_blob_reads, 0);
+
+        for seq in [1u32, 2, 3, 31] {
+            let _ = restarted.release_scheduled_cache(seq);
+        }
+        let _ = restarted.close_state_disk_for_test(Instant::now() + Duration::from_secs(10));
+        drop(restarted);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// Regression test for adversarial review Findings 1 & 2:
+    /// 1. Decoded `MuseBlobRestore::Ready` anchors retained across SWA waits are charged
+    ///    into `HostBudgetAccount` (`CacheLimitCoordinator::registered_pool_bytes`) and
+    ///    `memory_accounts().states`, bounded to at most 1 retained SWA-wait anchor
+    ///    (`MAX_RETAINED_SWA_WAIT_BLOBS = 1`); a 2nd concurrent SWA-blocked ticket drops
+    ///    its decoded buffer (`DeferredForSwa`), never thrashes SSD while blocked, and
+    ///    re-reads off-thread once SWA frees up.
+    /// 2. Repeated scheduler passes while SWA remains full do ZERO Group 0 prefix installs
+    ///    (`state_hit_group0_attempts == 0`) — both during the `swa_retry_after` backoff
+    ///    and when the backoff elapses — and land immediately once a peer frees SWA.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn swa_blocked_parked_restores_bound_host_budget_and_skip_group0_work_during_backoff() {
+        use std::sync::Arc;
+
+        use mlx_core::cache_limit::CacheLimitCoordinator;
+        use mlx_core::models::muse_glimmer::model::MuseGlimmerInner;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_inner;
+        use mlx_core::models::muse_glimmer::state_disk::{MuseBlobRestore, MuseRestorePhase};
+        use mlx_core::transformer::paged_kv_cache_adapter::RestoreUploadBudget;
+
+        let Some(mut inner) = seeded_inner(2076) else {
+            return;
+        };
+        inner
+            .expand_tiny_paged_runtime_with_swa_for_test(128, 64, 1024)
+            .unwrap();
+        let work = std::env::temp_dir().join(format!(
+            "mlx-muse-swa-budget-backoff-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let cache_dir = work.join("cache");
+        let model_dir = work.join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        assert_eq!(
+            inner
+                .attach_persistent_state_disk_for_test(&cache_dir, &model_dir)
+                .unwrap(),
+            0
+        );
+
+        let prompt_a: Vec<u32> = (1..=85).map(|t| (t % 55) as u32 + 1).collect();
+        let prompt_b: Vec<u32> = (1..=85).map(|t| ((t * 3 + 7) % 55) as u32 + 1).collect();
+        let _ = inner
+            .capture_ordinary_anchor_for_test(10, &prompt_a, 80, false)
+            .unwrap();
+        let _ = inner
+            .capture_ordinary_anchor_for_test(11, &prompt_b, 80, false)
+            .unwrap();
+        assert!(inner.close_state_disk_for_test(Instant::now() + Duration::from_secs(10)));
+        drop(inner);
+
+        let mut restarted = seeded_inner(2076).unwrap();
+        restarted
+            .expand_tiny_paged_runtime_with_swa_for_test(128, 7, 1024)
+            .unwrap();
+        let hc = Arc::new(CacheLimitCoordinator::new_for_test());
+        restarted.attach_host_budget_to_for_test(Arc::clone(&hc));
+        let adopted = restarted
+            .attach_persistent_state_disk_for_test(&cache_dir, &model_dir)
+            .unwrap();
+        assert_eq!(adopted, 2);
+
+        let baseline_host = restarted.host_resident_bytes_for_test();
+        assert_eq!(hc.registered_pool_bytes(), baseline_host);
+        assert_eq!(restarted.retained_restore_bytes_for_test(), 0);
+        assert_eq!(restarted.retained_swa_wait_slots_for_test(), 0);
+        let baseline_states = restarted.memory_accounts().unwrap().states;
+
+        for (idx, peer_seq) in [1u32, 2, 3].into_iter().enumerate() {
+            let peer_toks: Vec<u32> = (0..16u32)
+                .map(|t| ((t + (idx as u32 + 1) * 13) % 55) + 1)
+                .collect();
+            restarted
+                .reserve_swa_blocks_for_peer_for_test(peer_seq, &peer_toks)
+                .unwrap();
+        }
+        assert_eq!(
+            restarted
+                .swa_block_telemetry_for_test()
+                .unwrap()
+                .free_blocks,
+            0
+        );
+
+        // Ticket 1 (`seq 30`, `prompt_a`) reads off-thread -> `Ready` is charged into host budget.
+        let mut restore_a = match restarted
+            .prepare_contended_prefix(30, &prompt_a, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Waiting { restore, .. } => restore,
+            ScheduledPrefixAdmission::Ready(_) => panic!("expected Waiting for ticket A"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !MuseGlimmerInner::scheduled_restore_lands(&restore_a) {
+            assert!(Instant::now() < deadline);
+            let mut budget = RestoreUploadBudget::unlimited();
+            let _ = restarted
+                .poll_scheduled_restore(30, &mut restore_a, &mut budget, &prompt_a, &[], false)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let one_anchor_bytes = restarted.retained_restore_bytes_for_test();
+        assert!(one_anchor_bytes > 0);
+        assert_eq!(
+            hc.registered_pool_bytes(),
+            baseline_host + one_anchor_bytes,
+            "Ready restore anchor must be charged into CacheLimitCoordinator host pool"
+        );
+        assert_eq!(
+            restarted.host_resident_bytes_for_test(),
+            baseline_host + one_anchor_bytes
+        );
+        assert_eq!(
+            restarted.memory_accounts().unwrap().states,
+            baseline_states + one_anchor_bytes,
+            "Ready restore anchor must be visible in Governor memory_accounts().states"
+        );
+
+        // Attempt landing Ticket 1 while peers hold all 6 SWA blocks:
+        // claims the 1 retained SWA-wait slot, keeps `Ready`, skips Group 0, and arms backoff.
+        restarted.set_active_scheduled_seqs(&[1, 2, 3, 30]);
+        assert!(
+            restarted
+                .land_scheduled_restore(30, &mut restore_a, &prompt_a, &[], false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(restore_a.blob, MuseBlobRestore::Ready { .. }));
+        assert_eq!(restarted.retained_swa_wait_slots_for_test(), 1);
+        assert_eq!(restarted.state_hit_group0_attempts_for_test(), 0);
+        assert!(!MuseGlimmerInner::scheduled_restore_lands(&restore_a));
+
+        // 10 consecutive passes while SWA stays 0 must neither wake nor rebuild Group 0.
+        for _ in 0..10 {
+            let mut budget = RestoreUploadBudget::unlimited();
+            assert!(
+                restarted
+                    .poll_scheduled_restore(30, &mut restore_a, &mut budget, &prompt_a, &[], false)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!MuseGlimmerInner::scheduled_restore_lands(&restore_a));
+            assert!(
+                restarted
+                    .land_scheduled_restore(30, &mut restore_a, &prompt_a, &[], false)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(restarted.state_hit_group0_attempts_for_test(), 0);
+        assert_eq!(restarted.state_disk_counters_for_test().async_blob_reads, 1);
+
+        // Even when the 25ms retry backoff expires while SWA is still 0, the SWA pre-check
+        // re-arms the backoff without ever rebuilding Group 0!
+        restore_a.swa_retry_after = Some(Instant::now() - Duration::from_millis(1));
+        assert!(MuseGlimmerInner::scheduled_restore_lands(&restore_a));
+        assert!(
+            restarted
+                .land_scheduled_restore(30, &mut restore_a, &prompt_a, &[], false)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(restarted.state_hit_group0_attempts_for_test(), 0);
+        assert!(!MuseGlimmerInner::scheduled_restore_lands(&restore_a));
+
+        // Ticket 2 (`seq 31`, `prompt_b`) concurrently hits SWA exhaustion while Ticket 1 holds
+        // the single retained-anchor slot: Ticket 2 must drop its decoded anchor (`DeferredForSwa`),
+        // keeping host-pool bytes capped to 1 anchor and performing zero SSD thrash!
+        let mut restore_b = match restarted
+            .prepare_contended_prefix(31, &prompt_b, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Waiting { restore, .. } => restore,
+            ScheduledPrefixAdmission::Ready(_) => panic!("expected Waiting for ticket B"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !MuseGlimmerInner::scheduled_restore_lands(&restore_b) {
+            assert!(Instant::now() < deadline);
+            let mut budget = RestoreUploadBudget::unlimited();
+            let _ = restarted
+                .poll_scheduled_restore(31, &mut restore_b, &mut budget, &prompt_b, &[], false)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(restarted.state_disk_counters_for_test().async_blob_reads, 2);
+        assert_eq!(
+            hc.registered_pool_bytes(),
+            baseline_host + 2 * one_anchor_bytes,
+            "both Ready blobs are charged into host budget before Ticket 2 parks"
+        );
+
+        restarted.set_active_scheduled_seqs(&[1, 2, 3, 30, 31]);
+        assert!(
+            restarted
+                .land_scheduled_restore(31, &mut restore_b, &prompt_b, &[], false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            matches!(restore_b.blob, MuseBlobRestore::DeferredForSwa { .. }),
+            "2nd concurrent SWA-blocked ticket must drop its decoded anchor into DeferredForSwa"
+        );
+        assert_eq!(restarted.retained_swa_wait_slots_for_test(), 1);
+        assert_eq!(
+            restarted.retained_restore_bytes_for_test(),
+            one_anchor_bytes
+        );
+        assert_eq!(
+            hc.registered_pool_bytes(),
+            baseline_host + one_anchor_bytes,
+            "host budget must drop immediately back to 1 retained anchor once Ticket 2 defers"
+        );
+        assert_eq!(restarted.state_hit_group0_attempts_for_test(), 0);
+
+        // Even after Ticket 2's retry backoff elapses while SWA is still 0, Ticket 2 must
+        // NOT re-read SSD or touch Group 0!
+        restore_b.swa_retry_after = Some(Instant::now() - Duration::from_millis(1));
+        assert!(
+            restarted
+                .land_scheduled_restore(31, &mut restore_b, &prompt_b, &[], false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            restore_b.blob,
+            MuseBlobRestore::DeferredForSwa { .. }
+        ));
+        assert_eq!(restarted.state_disk_counters_for_test().async_blob_reads, 2);
+        assert_eq!(restarted.state_hit_group0_attempts_for_test(), 0);
+
+        // Peer 3 frees 2 SWA blocks -> Ticket 1 wakes immediately and lands with 0 SSD re-reads,
+        // releasing its retained host-budget charge and SWA-wait slot!
+        restarted.release_scheduled_cache(3).unwrap();
+        restarted.set_active_scheduled_seqs(&[1, 2, 30, 31]);
+        let mut wake_budget = RestoreUploadBudget::unlimited();
+        let _ = restarted
+            .poll_scheduled_restore(30, &mut restore_a, &mut wake_budget, &prompt_a, &[], false)
+            .unwrap();
+        assert!(MuseGlimmerInner::scheduled_restore_lands(&restore_a));
+        let landed_a = restarted
+            .land_scheduled_restore(30, &mut restore_a, &prompt_a, &[], false)
+            .unwrap()
+            .expect("Ticket 1 must land immediately once Peer 3 frees SWA");
+        assert_eq!(landed_a.prefix.effective_cached_prefix_len(), 80);
+        assert_eq!(restarted.state_hit_group0_attempts_for_test(), 1);
+        assert_eq!(restarted.retained_swa_wait_slots_for_test(), 0);
+        assert_eq!(restarted.retained_restore_bytes_for_test(), 0);
+        assert_eq!(hc.registered_pool_bytes(), baseline_host);
+        assert_eq!(restarted.state_disk_counters_for_test().async_blob_reads, 2);
+
+        // Peer 2 frees 2 SWA blocks -> Ticket 2 wakes immediately, starts ONE off-thread blob
+        // read (`async_blob_reads == 3`) while PRESERVING its original `swa_wait_since` deadline!
+        let orig_b_wait_since = restore_b
+            .swa_wait_since
+            .expect("Ticket 2 must record original swa_wait_since");
+        restarted.release_scheduled_cache(2).unwrap();
+        restarted.set_active_scheduled_seqs(&[1, 30, 31]);
+        let _ = restarted
+            .poll_scheduled_restore(31, &mut restore_b, &mut wake_budget, &prompt_b, &[], false)
+            .unwrap();
+        assert!(MuseGlimmerInner::scheduled_restore_lands(&restore_b));
+        assert!(
+            restarted
+                .land_scheduled_restore(31, &mut restore_b, &prompt_b, &[], false)
+                .unwrap()
+                .is_none(),
+            "DeferredForSwa ticket must launch off-thread blob read once SWA headroom returns"
+        );
+        assert_eq!(restarted.state_disk_counters_for_test().async_blob_reads, 3);
+        assert_eq!(
+            restore_b.swa_wait_since,
+            Some(orig_b_wait_since),
+            "deferred reread must preserve original swa_wait_since absolute deadline"
+        );
+        assert_eq!(restore_b.swa_deferred_rereads, 1);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !MuseGlimmerInner::scheduled_restore_lands(&restore_b) {
+            assert!(Instant::now() < deadline);
+            let mut budget = RestoreUploadBudget::unlimited();
+            let _ = restarted
+                .poll_scheduled_restore(31, &mut restore_b, &mut budget, &prompt_b, &[], false)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(restore_b.phase, MuseRestorePhase::Landed(_)));
+        assert_eq!(
+            restore_b.swa_wait_since,
+            Some(orig_b_wait_since),
+            "original swa_wait_since must remain intact after deferred reread completes"
+        );
+
+        // If SWA headroom is snatched again before Ticket 2 lands, re-parking MUST keep the
+        // original `swa_wait_since` (never resetting the 30s clock); once expired, it falls
+        // back cleanly to cold without rereading SSD!
+        let peer4_toks: Vec<u32> = (0..16u32).map(|t| ((t + 51) % 55) + 1).collect();
+        restarted
+            .reserve_swa_blocks_for_peer_for_test(4, &peer4_toks)
+            .unwrap();
+        restarted.set_active_scheduled_seqs(&[1, 4, 30, 31]);
+        assert!(
+            restarted
+                .land_scheduled_restore(31, &mut restore_b, &prompt_b, &[], false)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            restore_b.swa_wait_since,
+            Some(orig_b_wait_since),
+            "re-parking after a deferred reread loses SWA headroom must preserve original deadline"
+        );
+
+        // Releasing peer 4 lets Ticket 2 land cleanly with its preserved Ready blob (0 extra SSD reads).
+        restarted.release_scheduled_cache(4).unwrap();
+        restarted.set_active_scheduled_seqs(&[1, 30, 31]);
+        let _ = restarted
+            .poll_scheduled_restore(31, &mut restore_b, &mut wake_budget, &prompt_b, &[], false)
+            .unwrap();
+        assert!(MuseGlimmerInner::scheduled_restore_lands(&restore_b));
+        let landed_b = restarted
+            .land_scheduled_restore(31, &mut restore_b, &prompt_b, &[], false)
+            .unwrap()
+            .expect("Ticket 2 must land cleanly with full cached prefix after deferred re-read");
+        assert_eq!(landed_b.prefix.effective_cached_prefix_len(), 80);
+        assert_eq!(restarted.state_hit_group0_attempts_for_test(), 2);
+        assert_eq!(restarted.retained_restore_bytes_for_test(), 0);
+        assert_eq!(restarted.retained_swa_wait_slots_for_test(), 0);
+        assert_eq!(hc.registered_pool_bytes(), baseline_host);
+        assert_eq!(restarted.state_disk_counters_for_test().async_blob_reads, 3);
+        assert_eq!(restarted.state_disk_counters_for_test().sync_blob_reads, 0);
+
+        // If a `DeferredForSwa` ticket's original `swa_wait_since` deadline has ALREADY expired
+        // when SWA headroom opens up, it must fall back directly to cold with ZERO SSD reread.
+        restarted.release_scheduled_cache(30).unwrap();
+        restarted.release_scheduled_cache(31).unwrap();
+        let mut restore_c = match restarted
+            .prepare_contended_prefix(32, &prompt_b, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Waiting { restore, .. } => restore,
+            ScheduledPrefixAdmission::Ready(_) => panic!("expected Waiting for ticket C"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !MuseGlimmerInner::scheduled_restore_lands(&restore_c) {
+            assert!(Instant::now() < deadline);
+            let mut budget = RestoreUploadBudget::unlimited();
+            let _ = restarted
+                .poll_scheduled_restore(32, &mut restore_c, &mut budget, &prompt_b, &[], false)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(restarted.state_disk_counters_for_test().async_blob_reads, 4);
+        let ready_id = match restore_c.blob {
+            MuseBlobRestore::Ready { id, depth, .. } => (id, depth),
+            _ => panic!("expected Ready blob for ticket C"),
+        };
+        // Simulate ticket C already deferred for SWA and past its 30s absolute deadline:
+        restore_c.blob = MuseBlobRestore::DeferredForSwa {
+            id: ready_id.0,
+            depth: ready_id.1,
+        };
+        restore_c.swa_wait_since = Some(Instant::now() - Duration::from_secs(60));
+        restarted.set_active_scheduled_seqs(&[1, 32]);
+        let expired_c = restarted
+            .land_scheduled_restore(32, &mut restore_c, &prompt_b, &[], false)
+            .unwrap()
+            .expect("expired DeferredForSwa ticket must fall back directly to cold");
+        assert_eq!(expired_c.prefix.effective_cached_prefix_len(), 0);
+        assert_eq!(expired_c.prefix.prefix_match_source(), Some("none"));
+        assert_eq!(
+            restarted.state_disk_counters_for_test().async_blob_reads,
+            4,
+            "expired DeferredForSwa must NOT launch an SSD reread before falling back to cold"
+        );
+        assert_eq!(restarted.state_disk_counters_for_test().sync_blob_reads, 0);
+
+        for seq in [1u32, 32] {
+            let _ = restarted.release_scheduled_cache(seq);
+        }
         let _ = restarted.close_state_disk_for_test(Instant::now() + Duration::from_secs(10));
         drop(restarted);
         let _ = std::fs::remove_dir_all(&work);

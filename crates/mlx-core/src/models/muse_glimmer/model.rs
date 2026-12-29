@@ -476,6 +476,8 @@ mod inner_vis {
         pub(crate) active_scheduled_seqs: HashSet<SeqId>,
         pub(crate) exclusive_turn_active: bool,
         pub(crate) last_active_disk_tick: Option<Instant>,
+        #[cfg(feature = "test-hooks")]
+        pub(crate) state_hit_group0_attempts: u64,
     }
 
     /// Settle basis for one [`MuseGlimmerInner::run_paged_layer_loop`] call.
@@ -619,6 +621,8 @@ impl MusePagedRuntime {
             active_scheduled_seqs: HashSet::new(),
             exclusive_turn_active: false,
             last_active_disk_tick: None,
+            #[cfg(feature = "test-hooks")]
+            state_hit_group0_attempts: 0,
         }
     }
 

@@ -261,17 +261,25 @@ enum HostBudgetTarget {
     Local(Arc<crate::cache_limit::CacheLimitCoordinator>),
 }
 
+/// Maximum number of SWA-blocked parked restores allowed to retain a decoded
+/// [`MuseStateAnchor`] concurrently (~78–85 MiB on Muse-Glimmer-30B), matching
+/// the single `state_staging_bytes` slot reserved in [`super::memory::MuseGlimmerPoolPlan`].
+pub const MAX_RETAINED_SWA_WAIT_BLOBS: usize = 1;
+
 struct HostBudgetAccountInner {
     target: Option<HostBudgetTarget>,
     guard: Option<crate::cache_limit::HostPoolCacheLimitGuard>,
     store_non_dw_bytes: u64,
     packed_dw_bytes: u64,
+    retained_restore_swa_bytes: u64,
+    retained_restore_total_bytes: u64,
+    swa_wait_retained_slots: usize,
     reported_bytes: u64,
 }
 
 /// Shared host-budget accounting owner charging [`MuseStateStore`]'s host-RAM
-/// buffers (lineage + SWA anchors + live [`TrackedPackedBytes`] draft windows)
-/// into [`crate::cache_limit::CacheLimitCoordinator`].
+/// buffers (lineage + SWA anchors + live [`TrackedPackedBytes`] draft windows +
+/// retained parked-restore anchors) into [`crate::cache_limit::CacheLimitCoordinator`].
 pub struct HostBudgetAccount {
     inner: Mutex<HostBudgetAccountInner>,
 }
@@ -284,6 +292,9 @@ impl HostBudgetAccount {
                 guard: None,
                 store_non_dw_bytes: 0,
                 packed_dw_bytes: 0,
+                retained_restore_swa_bytes: 0,
+                retained_restore_total_bytes: 0,
+                swa_wait_retained_slots: 0,
                 reported_bytes: 0,
             }),
         })
@@ -297,7 +308,8 @@ impl HostBudgetAccount {
         };
         let total = inner
             .store_non_dw_bytes
-            .saturating_add(inner.packed_dw_bytes);
+            .saturating_add(inner.packed_dw_bytes)
+            .saturating_add(inner.retained_restore_swa_bytes);
         if total == 0 {
             inner.guard = None;
             inner.reported_bytes = 0;
@@ -362,6 +374,38 @@ impl HostBudgetAccount {
         Self::sync_locked(&mut inner);
     }
 
+    fn add_retained_restore_bytes(&self, swa_bytes: u64, total_bytes: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.retained_restore_swa_bytes =
+            inner.retained_restore_swa_bytes.saturating_add(swa_bytes);
+        inner.retained_restore_total_bytes = inner
+            .retained_restore_total_bytes
+            .saturating_add(total_bytes);
+        Self::sync_locked(&mut inner);
+    }
+
+    fn sub_retained_restore_bytes(&self, swa_bytes: u64, total_bytes: u64, release_swa_slot: bool) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.retained_restore_swa_bytes =
+            inner.retained_restore_swa_bytes.saturating_sub(swa_bytes);
+        inner.retained_restore_total_bytes = inner
+            .retained_restore_total_bytes
+            .saturating_sub(total_bytes);
+        if release_swa_slot {
+            inner.swa_wait_retained_slots = inner.swa_wait_retained_slots.saturating_sub(1);
+        }
+        Self::sync_locked(&mut inner);
+    }
+
+    fn try_acquire_swa_wait_slot(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.swa_wait_retained_slots >= MAX_RETAINED_SWA_WAIT_BLOBS {
+            return false;
+        }
+        inner.swa_wait_retained_slots += 1;
+        true
+    }
+
     pub fn packed_dw_bytes(&self) -> u64 {
         self.inner
             .lock()
@@ -369,11 +413,86 @@ impl HostBudgetAccount {
             .packed_dw_bytes
     }
 
+    pub fn retained_restore_swa_bytes(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retained_restore_swa_bytes
+    }
+
+    pub fn retained_restore_total_bytes(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retained_restore_total_bytes
+    }
+
+    pub fn swa_wait_retained_slots(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .swa_wait_retained_slots
+    }
+
     pub fn total_bytes(&self) -> u64 {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .store_non_dw_bytes
             .saturating_add(inner.packed_dw_bytes)
+            .saturating_add(inner.retained_restore_swa_bytes)
+    }
+}
+
+/// RAII host-budget charge (and optional bounded SWA-wait retention slot permit)
+/// for a decoded [`MuseStateAnchor`] held inside [`MuseBlobRestore::Ready`].
+///
+/// Dropping the lease automatically subtracts its `swa_data` charge from
+/// [`HostBudgetAccount`] / [`crate::cache_limit::CacheLimitCoordinator`] and
+/// releases any claimed SWA-wait retention slot.
+pub struct RetainedRestoreLease {
+    account: Arc<HostBudgetAccount>,
+    swa_bytes: u64,
+    total_bytes: u64,
+    swa_wait_slot: bool,
+}
+
+impl RetainedRestoreLease {
+    pub(crate) fn acquire(account: Arc<HostBudgetAccount>, anchor: &MuseStateAnchor) -> Self {
+        if let Some(dw) = anchor.draft_window.as_ref() {
+            dw.attach_to(&account);
+        }
+        let swa_bytes = anchor.swa_data.len() as u64;
+        let total_bytes = anchor.state_bytes();
+        account.add_retained_restore_bytes(swa_bytes, total_bytes);
+        Self {
+            account,
+            swa_bytes,
+            total_bytes,
+            swa_wait_slot: false,
+        }
+    }
+
+    /// Claim the single bounded SWA-wait retention slot (idempotent if already held).
+    pub(crate) fn try_claim_swa_wait_slot(&mut self) -> bool {
+        if self.swa_wait_slot {
+            return true;
+        }
+        if self.account.try_acquire_swa_wait_slot() {
+            self.swa_wait_slot = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for RetainedRestoreLease {
+    fn drop(&mut self) {
+        self.account.sub_retained_restore_bytes(
+            self.swa_bytes,
+            self.total_bytes,
+            self.swa_wait_slot,
+        );
     }
 }
 
@@ -1899,7 +2018,7 @@ fn extra_keys_prefix_matches(prefix: &[Vec<u64>], full: &[Vec<u64>], prefix_bloc
 pub struct MuseStateStore {
     pub store: HybridStateStore<MuseStateAnchor>,
     pub disk: Option<MuseStateDisk>,
-    host_budget: Option<Arc<HostBudgetAccount>>,
+    host_budget: Arc<HostBudgetAccount>,
     /// Hard byte cap on RAM-resident state anchors (`ram_anchor_bytes()`).
     pub ram_cap: u64,
     /// Active state-blob geometry (39 SWA layers + optional DFlash2 draft context window).
@@ -1930,9 +2049,7 @@ pub struct MuseStateStore {
 
 impl Drop for MuseStateStore {
     fn drop(&mut self) {
-        if let Some(account) = self.host_budget.as_ref() {
-            account.set_store_non_dw_bytes(0);
-        }
+        self.host_budget.set_store_non_dw_bytes(0);
     }
 }
 
@@ -1944,7 +2061,7 @@ impl MuseStateStore {
         Self {
             store,
             disk: None,
-            host_budget: None,
+            host_budget: HostBudgetAccount::new(),
             ram_cap: MUSE_DEFAULT_RAM_CAP_BYTES,
             geometry: None,
             seq_checkpoints: HashMap::new(),
@@ -1964,10 +2081,7 @@ impl MuseStateStore {
     /// Wire this store to charge its resident host-RAM bytes into the process-wide
     /// [`crate::cache_limit::coordinator()`].
     pub fn attach_host_budget(&mut self) {
-        let account = self
-            .host_budget
-            .get_or_insert_with(HostBudgetAccount::new)
-            .clone();
+        let account = Arc::clone(&self.host_budget);
         account.attach_global();
         self.attach_existing_draft_windows(&account);
         self.sync_host_budget();
@@ -1977,17 +2091,14 @@ impl MuseStateStore {
     /// `BoundaryDraftWindow` buffers).
     pub fn attach_host_budget_account(&mut self, account: Arc<HostBudgetAccount>) {
         self.attach_existing_draft_windows(&account);
-        self.host_budget = Some(account);
+        self.host_budget = account;
         self.sync_host_budget();
     }
 
     /// Test-only: wire this store to an isolated [`crate::cache_limit::CacheLimitCoordinator`].
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn attach_host_budget_to(&mut self, coord: Arc<crate::cache_limit::CacheLimitCoordinator>) {
-        let account = self
-            .host_budget
-            .get_or_insert_with(HostBudgetAccount::new)
-            .clone();
+        let account = Arc::clone(&self.host_budget);
         account.attach_local(coord);
         self.attach_existing_draft_windows(&account);
         self.sync_host_budget();
@@ -2002,7 +2113,29 @@ impl MuseStateStore {
     }
 
     pub fn host_budget(&self) -> Option<&Arc<HostBudgetAccount>> {
-        self.host_budget.as_ref()
+        Some(&self.host_budget)
+    }
+
+    /// Charge a decoded parked-restore [`MuseStateAnchor`] into this store's
+    /// [`HostBudgetAccount`] (deduplicating its optional draft window) and return
+    /// an RAII [`RetainedRestoreLease`] that releases the charge on drop.
+    pub(crate) fn track_ready_restore_blob(
+        &self,
+        anchor: &MuseStateAnchor,
+    ) -> RetainedRestoreLease {
+        RetainedRestoreLease::acquire(Arc::clone(&self.host_budget), anchor)
+    }
+
+    /// Total host-RAM bytes (`swa_data + draft_window`) held by parked
+    /// `MuseBlobRestore::Ready` anchors outside `self.store`.
+    pub fn retained_restore_bytes(&self) -> u64 {
+        self.host_budget.retained_restore_total_bytes()
+    }
+
+    /// Number of SWA-blocked parked restores currently holding a retained
+    /// `MuseBlobRestore::Ready` anchor slot (bounded by [`MAX_RETAINED_SWA_WAIT_BLOBS`]).
+    pub fn swa_wait_retained_slots(&self) -> usize {
+        self.host_budget.swa_wait_retained_slots()
     }
 
     pub fn set_ram_cap(&mut self, cap_bytes: u64) {
@@ -2132,32 +2265,17 @@ impl MuseStateStore {
         total
     }
 
-    /// Exact deduplicated host-heap bytes accounted to this state store.
+    /// Exact deduplicated host-heap bytes accounted to this state store
+    /// (including any parked `MuseBlobRestore::Ready` anchors tracked by `self.host_budget`).
     pub fn host_resident_bytes(&self) -> u64 {
-        let non_dw = self.store_non_dw_host_bytes();
-        let dw_bytes = if let Some(account) = self.host_budget.as_ref() {
-            account.packed_dw_bytes()
-        } else {
-            let mut seen_ptrs: HashSet<*const u8> = HashSet::new();
-            let mut sum = 0u64;
-            for entry in self.store.entries() {
-                if let Some(dw) = entry.ram().and_then(|a| a.draft_window.as_ref())
-                    && !dw.bytes.is_empty()
-                    && seen_ptrs.insert(dw.ptr_id())
-                {
-                    sum = sum.saturating_add(dw.bytes.len() as u64);
-                }
-            }
-            sum
-        };
-        non_dw.saturating_add(dw_bytes)
+        self.store_non_dw_host_bytes()
+            .saturating_add(self.host_budget.packed_dw_bytes())
+            .saturating_add(self.host_budget.retained_restore_swa_bytes())
     }
 
     pub fn sync_host_budget(&mut self) {
-        if let Some(account) = self.host_budget.as_ref() {
-            let non_dw = self.store_non_dw_host_bytes();
-            account.set_store_non_dw_bytes(non_dw);
-        }
+        let non_dw = self.store_non_dw_host_bytes();
+        self.host_budget.set_store_non_dw_bytes(non_dw);
     }
 
     /// Number of entries currently holding a host-RAM anchor copy.
@@ -2654,10 +2772,8 @@ impl MuseStateStore {
             None => None,
         };
         let anchor = capture_muse_state_anchor(coordinator, seq_id, boundary, &geom, packed_dw)?;
-        if let Some(account) = self.host_budget.as_ref()
-            && let Some(dw) = anchor.draft_window.as_ref()
-        {
-            dw.attach_to(account);
+        if let Some(dw) = anchor.draft_window.as_ref() {
+            dw.attach_to(&self.host_budget);
         }
 
         // Detach any prior rolling checkpoint for `seq_id`; only retire when replacing it.
@@ -2919,10 +3035,8 @@ impl MuseStateStore {
                 .min_by_key(|entry| (entry.last_used(), entry.id()))
                 .map(Entry::id);
             if let Some(id) = superseded_victim {
-                if let Some(disk) = self.disk.as_mut()
-                    && disk.engine.chain.as_ref().is_some_and(|c| c.id == id)
-                {
-                    disk.engine.chain = None;
+                if let Some(disk) = self.disk.as_mut() {
+                    disk.engine.cancel_chain_for(id);
                 }
                 self.remove_entry_metadata(id);
                 self.store.remove(id);
@@ -3139,7 +3253,12 @@ impl MuseStateStore {
         let Some(disk) = self.disk.as_ref().filter(|d| d.tier.persistent) else {
             return HashMap::new();
         };
-        if !include_owed_chains && !disk.writing() && disk.engine.chain.is_none() {
+        let handed_off_ids = disk.engine.handed_off_chain_ids();
+        if !include_owed_chains
+            && !disk.writing()
+            && disk.engine.chain.is_none()
+            && handed_off_ids.is_empty()
+        {
             return HashMap::new();
         }
         let mut out = HashMap::new();
@@ -3168,6 +3287,9 @@ impl MuseStateStore {
         }
         if let Some(chain) = disk.engine.chain.as_ref() {
             maybe_insert(chain.id);
+        }
+        for handed_id in handed_off_ids {
+            maybe_insert(handed_id);
         }
         if include_owed_chains || disk.engine.has_pending_relabels() {
             for entry in self.store.entries() {
@@ -3412,7 +3534,7 @@ impl MuseStateStore {
             self.spill_backoff.insert(id, spill_retry_after());
             failed_ids.push(id);
         }
-        if let Some(id) = out.chain_failed_id {
+        for id in out.chain_failed_ids {
             self.spill_backoff.insert(id, spill_retry_after());
             if !failed_ids.contains(&id) {
                 failed_ids.push(id);
@@ -3566,7 +3688,7 @@ impl MuseStateStore {
             self.spill_backoff.insert(id, spill_retry_after());
             failed_ids.push(id);
         }
-        for id in out.chain_failed_ids.into_iter().flatten() {
+        for id in out.chain_failed_ids {
             self.spill_backoff.insert(id, spill_retry_after());
             if !failed_ids.contains(&id) {
                 failed_ids.push(id);
@@ -4230,10 +4352,8 @@ impl MuseStateStore {
         let has_dw_span = self
             .resolve_geometry()
             .is_some_and(|g| g.draft_window_span_bytes > 0);
-        if let Some(account) = self.host_budget.as_ref()
-            && let Some(dw) = anchor.draft_window.as_ref()
-        {
-            dw.attach_to(account);
+        if let Some(dw) = anchor.draft_window.as_ref() {
+            dw.attach_to(&self.host_budget);
         }
         if let Some(disk) = self.disk.as_mut() {
             disk.counters.ssd_hits += 1;
@@ -4397,12 +4517,18 @@ pub enum MuseBlobRestore {
         read_id: u64,
         cancel: Arc<AtomicBool>,
     },
-    /// Off-thread worker finished reading and decoding `id`'s anchor.
+    /// Off-thread worker finished reading and decoding `id`'s anchor; host bytes
+    /// are charged via `lease` into `HostBudgetAccount` until consumed or dropped.
     Ready {
         id: EntryId,
         depth: usize,
         anchor: MuseStateAnchor,
+        lease: Option<RetainedRestoreLease>,
     },
+    /// Decoded anchor was dropped while waiting for Group 1 SWA headroom because
+    /// another SWA-blocked restore already holds the single budgeted retained-anchor
+    /// slot; re-reads off-thread only once SWA headroom returns.
+    DeferredForSwa { id: EntryId, depth: usize },
     /// Off-thread blob read failed, timed out, or entry disappeared.
     Failed,
 }
@@ -4450,6 +4576,26 @@ pub struct MuseRestore {
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub read_wait_since: Option<f64>,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) swa_wait_since: Option<Instant>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub swa_wait_since: Option<Instant>,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) swa_retry_after: Option<Instant>,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub swa_retry_after: Option<Instant>,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) swa_needed_blocks: u32,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub swa_needed_blocks: u32,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) swa_deferred_rereads: u8,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub swa_deferred_rereads: u8,
 }
 
 impl Drop for MuseRestore {
@@ -4491,7 +4637,11 @@ impl MuseRestore {
             self.blob,
             MuseBlobRestore::WaitingForStaging { .. } | MuseBlobRestore::Reading { .. }
         );
-        kv_ready && blob_ready
+        let swa_timed_out = self.swa_wait_since.is_some_and(|since| {
+            since.elapsed().as_secs_f64() >= crate::engine::governor::wait::RESOURCE_WAIT_SECONDS
+        });
+        let swa_ready = swa_timed_out || self.swa_retry_after.is_none_or(|at| Instant::now() >= at);
+        kv_ready && blob_ready && swa_ready
     }
 
     pub(crate) fn cancel_blob_read(&mut self) -> Option<u64> {
@@ -4508,14 +4658,39 @@ impl MuseRestore {
         read_id
     }
 
-    pub(crate) fn take_ready_blob(&mut self) -> Option<(EntryId, usize, MuseStateAnchor)> {
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn take_ready_blob(
+        &mut self,
+    ) -> Option<(
+        EntryId,
+        usize,
+        MuseStateAnchor,
+        Option<RetainedRestoreLease>,
+    )> {
         if matches!(self.blob, MuseBlobRestore::Ready { .. }) {
-            let MuseBlobRestore::Ready { id, depth, anchor } =
+            let MuseBlobRestore::Ready {
+                id,
+                depth,
+                anchor,
+                lease,
+            } = std::mem::replace(&mut self.blob, MuseBlobRestore::NotNeeded)
+            else {
+                return None;
+            };
+            Some((id, depth, anchor, lease))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn take_deferred_for_swa(&mut self) -> Option<(EntryId, usize)> {
+        if matches!(self.blob, MuseBlobRestore::DeferredForSwa { .. }) {
+            let MuseBlobRestore::DeferredForSwa { id, depth } =
                 std::mem::replace(&mut self.blob, MuseBlobRestore::NotNeeded)
             else {
                 return None;
             };
-            Some((id, depth, anchor))
+            Some((id, depth))
         } else {
             None
         }
@@ -4563,6 +4738,10 @@ impl MuseRestore {
             parked_at: Instant::now(),
             read_wait: None,
             read_wait_since: None,
+            swa_wait_since: None,
+            swa_retry_after: None,
+            swa_needed_blocks: 0,
+            swa_deferred_rereads: 0,
         }
     }
 
@@ -4582,6 +4761,10 @@ impl MuseRestore {
             parked_at: Instant::now(),
             read_wait,
             read_wait_since,
+            swa_wait_since: None,
+            swa_retry_after: None,
+            swa_needed_blocks: 0,
+            swa_deferred_rereads: 0,
         }
     }
 
@@ -4606,6 +4789,10 @@ impl MuseRestore {
             parked_at: Instant::now(),
             read_wait,
             read_wait_since,
+            swa_wait_since: None,
+            swa_retry_after: None,
+            swa_needed_blocks: 0,
+            swa_deferred_rereads: 0,
         }
     }
 
@@ -4655,6 +4842,10 @@ impl MuseRestore {
             parked_at: Instant::now(),
             read_wait,
             read_wait_since: Some(read_wait_since),
+            swa_wait_since: None,
+            swa_retry_after: None,
+            swa_needed_blocks: 0,
+            swa_deferred_rereads: 0,
         }
     }
 }

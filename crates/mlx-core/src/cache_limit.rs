@@ -1295,18 +1295,20 @@ pub fn compute_cache_limit(weights: u64, pool_bytes: u64, wired: u64) -> u64 {
 /// cache policy when `MLX_CACHE_LIMIT_GB` is not explicitly set.
 ///
 /// - `wired == 0` → [`MIN_FREELIST_BYTES`] (1 GiB).
-/// - `wired > 0` → `(wired / 16).clamp(128 MiB, 4 GiB)`.
+/// - `wired > 0` → `(wired / 16).clamp(128 MiB, 8 GiB)`.
 ///
-/// For `wired >= 16 GiB` (24–512 GB Macs) this evaluates to the `[1 GiB, 4 GiB]`
+/// For `wired >= 16 GiB` (24–512 GB Macs) this evaluates to the `[1 GiB, 8 GiB]`
 /// band, preventing large unified-memory Macs from retaining tens of GiB of stale
-/// recycled buffers while preserving enough warm capacity for decode/prefill
-/// reuse. Below `16 GiB` (7–16 GB small-RAM Metal hosts) it scales down smoothly
-/// to 128 MiB. Tight-fit budgets below `steady_cap` are never raised.
+/// recycled buffers while preserving enough warm capacity for large-batch prefill
+/// and speculative decode reuse without continuous `MTLBuffer`/`ResidencySet`
+/// churn (e.g. 4.1–4.3 GiB freelist working set on 30B models at 2048-token
+/// prefill). Below `16 GiB` (7–16 GB small-RAM Metal hosts) it scales down
+/// smoothly to 128 MiB. Tight-fit budgets below `steady_cap` are never raised.
 pub fn metal_steady_cache_cap(wired: u64) -> u64 {
     if wired == 0 {
         return MIN_FREELIST_BYTES;
     }
-    (wired / 16).clamp(SMALL_METAL_MIN_FREELIST_BYTES, 4 * GIB)
+    (wired / 16).clamp(SMALL_METAL_MIN_FREELIST_BYTES, 8 * GIB)
 }
 
 /// Compute the freelist cap from total weight bytes, private pool bytes,
@@ -1321,8 +1323,8 @@ pub fn metal_steady_cache_cap(wired: u64) -> u64 {
 ///   - otherwise → `budget_cap = max(wired - reserved, MIN_FREELIST_BYTES)`.
 ///   - On Metal hosts (`crate::accelerator::host_has_metal()`), cap
 ///     `budget_cap` downward by [`metal_steady_cache_cap`] (`wired == 0` →
-///     `1 GiB`, `wired > 0` → `(wired / 16).clamp(128 MiB, 4 GiB)`). For
-///     `wired >= 16 GiB` this stays in `[1 GiB, 4 GiB]`; on small-RAM Metal
+///     `1 GiB`, `wired > 0` → `(wired / 16).clamp(128 MiB, 8 GiB)`). For
+///     `wired >= 16 GiB` this stays in `[1 GiB, 8 GiB]`; on small-RAM Metal
 ///     hosts (`wired < 16 GiB`) it caps tight-fit budgets smoothly below
 ///     `1 GiB` down to `128 MiB`. It never raises a tight-fit `budget_cap`,
 ///     leaves CPU-only and CUDA hosts untouched, and is bypassed by explicit

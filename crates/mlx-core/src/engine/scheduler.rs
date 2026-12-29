@@ -684,6 +684,10 @@ enum PrefillUnit {
         decode_share_per_extra_lane: f64,
         /// Target wall (ms) for each contended prefill pass (`StepPlan::prefill_pass_ms`).
         prefill_pass_ms: u32,
+        /// Maximum number of prefill lanes packed into one measured unit
+        /// (defaults to [`PREFILL_MAX_LANES`]; set to `1` for serial prefill
+        /// executors that run each lane in a separate forward pass).
+        max_prefill_lanes: usize,
         /// Splash `decodeDebtMilliseconds_`.
         decode_debt_ms: f64,
         /// The wall of the last step's decode rows.
@@ -1266,6 +1270,9 @@ pub enum SchedulerAction<P, Exclusive, Barrier> {
         planned: Vec<SeqId>,
         /// The step's prefill-phase wall (`StepResult`).
         prefill_wall_micros: u64,
+        /// Per-lane prefill durations (`RowStepResult::prefill_micros`) for
+        /// non-blocked, non-cancelled prefill rows that ran in this step.
+        prefill_lane_micros: Vec<(SeqId, u64)>,
         /// The step's decode-phase wall (`StepResult`).
         decode_wall_micros: u64,
     },
@@ -1354,9 +1361,28 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             decode_share: config.decode_share,
             decode_share_per_extra_lane: 0.0,
             prefill_pass_ms: PREFILL_PASS_MS,
+            max_prefill_lanes: PREFILL_MAX_LANES,
             decode_debt_ms: 0.0,
             last_decode_ms: 0.0,
         };
+        self
+    }
+
+    /// Limits how many prefill lanes [`Self::plan_unit`] packs into one
+    /// measured unit (clamped to `1..=PREFILL_MAX_LANES`; defaults to
+    /// [`PREFILL_MAX_LANES`]).
+    ///
+    /// Executors that run prefill rows serially (one full forward pass per
+    /// lane) should pass `1`: packing joiners into one step yields zero GPU
+    /// batching while stalling the leader's first-token decode behind every
+    /// joiner's serial forward pass.
+    pub fn with_measured_max_prefill_lanes(mut self, max_lanes: usize) -> Self {
+        if let PrefillUnit::Measured {
+            max_prefill_lanes, ..
+        } = &mut self.prefill
+        {
+            *max_prefill_lanes = max_lanes.clamp(1, PREFILL_MAX_LANES);
+        }
         self
     }
 
@@ -2331,7 +2357,13 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
         let contended = self.contended();
         let mut leader_cut = None;
         let mut prefill_pass_ms = None;
-        let unit = self.plan_unit(self.ready_lanes(&excluded), contended);
+        let max_prefill_lanes = match self.prefill {
+            PrefillUnit::Measured {
+                max_prefill_lanes, ..
+            } => max_prefill_lanes,
+            PrefillUnit::Fixed { .. } => PREFILL_MAX_LANES,
+        };
+        let unit = self.plan_unit(self.ready_lanes(&excluded), contended, max_prefill_lanes);
         // Splash `Scheduler::next`: decode runs while prefill owes it time. A
         // pass runs after this step's decode rows, which pay up to their
         // last wall of the debt first.
@@ -2483,8 +2515,14 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
 
     /// Splash `Scheduler::planPrefill`: the leader halves under the pair
     /// bound and takes the cut while a lane decodes; joiners take the rows
-    /// that spare them one of their own units, when they fit.
-    fn plan_unit(&self, mut ready: Vec<PrefillLane>, contended: bool) -> Option<PlannedUnit> {
+    /// that spare them one of their own units, when they fit (up to
+    /// `max_lanes`).
+    fn plan_unit(
+        &self,
+        mut ready: Vec<PrefillLane>,
+        contended: bool,
+        max_lanes: usize,
+    ) -> Option<PlannedUnit> {
         let PrefillUnit::Measured {
             chunk_rows,
             pair_bound,
@@ -2536,7 +2574,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
         let mut unit_rows = leader_rows;
         let mut unit_pairs = pairs(leader.processed, leader_rows);
         for &lane in joiners {
-            if lanes.len() == PREFILL_MAX_LANES || passes || leader.whole {
+            if lanes.len() == max_lanes || passes || leader.whole {
                 break;
             }
             if lane.started_rows.is_some() || lane.whole || (contended && lane.passes) {
@@ -2753,7 +2791,14 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             whole: false,
         };
         ready.push(candidate);
-        let Some(unit) = self.plan_unit(ready.clone(), contended) else {
+        // Admission keeps Splash's `PREFILL_MAX_LANES` joiner check: a short
+        // newcomer beside a leader that finishes its prompt in one slice is
+        // admitted immediately onto a scheduled lane (filling concurrent lanes,
+        // overlapping prefix prep/restore, and letting Auto multi-lane decode
+        // engage), while `build_measured_plan` honors `max_prefill_lanes` so
+        // serial executors never stall the leader's Token-0 decode behind a
+        // joiner's serial prefill in the same `StepPlan`.
+        let Some(unit) = self.plan_unit(ready.clone(), contended, PREFILL_MAX_LANES) else {
             return true;
         };
         let rows_of = |lane: &PrefillLane| {
@@ -2925,6 +2970,18 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                 "executor reported greedy epilogue occupancy {executed_greedy_epilogue_batch} for {executed_decode_batch} executed decode rows"
             )));
         }
+        let prefill_lane_micros: Vec<(SeqId, u64)> = plan
+            .rows
+            .iter()
+            .zip(&result.rows)
+            .filter(|(planned, output)| {
+                planned.kind == StepKind::Prefill
+                    && !planned.cancel_snapshot
+                    && !output.allocation_blocked
+                    && output.prefill_micros > 0
+            })
+            .map(|(planned, output)| (planned.seq_id, output.prefill_micros))
+            .collect();
         self.apply_result(&plan, result)
             .map_err(SchedulerError::InvalidResult)?;
         self.global_step = self.global_step.saturating_add(1);
@@ -3025,6 +3082,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
         Ok(SchedulerAction::Stepped {
             planned: plan.rows.iter().map(|row| row.seq_id).collect(),
             prefill_wall_micros,
+            prefill_lane_micros,
             decode_wall_micros,
             #[cfg(any(test, feature = "test-hooks"))]
             plan,

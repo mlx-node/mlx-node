@@ -38,7 +38,10 @@ mod types {
         StateRelabelLanded,
     };
 
-    use super::{ChainCursor, PendingRelabel, PendingReplacement, PendingWrite, Point, chain_keys};
+    use super::{
+        ChainCursor, HandedOffChain, PendingRelabel, PendingReplacement, PendingWrite, Point,
+        chain_keys,
+    };
     use crate::disk_tier::DiskTier;
     use crate::disk_tier::store::{Entry, EntryId, StateBytes};
 
@@ -85,7 +88,7 @@ mod types {
     }
 
     /// Counters and flags returned by [`StateDiskEngine::poll_offload`].
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct PollOutcome {
         pub landed: bool,
         pub state_landed_ok: u64,
@@ -93,12 +96,15 @@ mod types {
         pub resync: bool,
         /// Entry ID whose in-flight state blob write failed during this poll.
         pub state_failed_id: Option<EntryId>,
-        /// Entry ID whose in-flight KV chain block failed during this poll.
+        /// First entry ID whose in-flight KV chain block failed during this poll.
         pub chain_failed_id: Option<EntryId>,
+        /// All distinct entry IDs whose in-flight KV chain block failed during this poll
+        /// (including handed-off copy-ahead chains).
+        pub chain_failed_ids: Vec<EntryId>,
     }
 
     /// Combined outcome returned by [`StateDiskEngine::tick`].
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct EngineTickOutcome {
         pub progressed: bool,
         pub resync: bool,
@@ -108,8 +114,8 @@ mod types {
         pub offload_failures: u64,
         /// Entry ID whose in-flight state blob write failed during this tick.
         pub state_failed_id: Option<EntryId>,
-        /// Entry IDs whose KV chain failed during this tick (up to one per poll/chain sub-step).
-        pub chain_failed_ids: [Option<EntryId>; 3],
+        /// All distinct entry IDs whose KV chain failed during this tick.
+        pub chain_failed_ids: Vec<EntryId>,
     }
 
     /// What `persist` did with a point (Splash `PersistStatus`).
@@ -237,6 +243,10 @@ mod types {
         /// The chain the tier copies under a disk state (Splash
         /// `Cache::persisting_`).
         pub chain: Option<ChainCursor>,
+        /// Healthy copy-ahead KV block writes handed off in
+        /// `persist_with_chain_cap` so they stay cancellable on
+        /// discard/erase/strip/reclaim/drop and attributable on write failure.
+        pub(super) handed_off_chains: Vec<HandedOffChain>,
         /// Monotonic non-zero ID generator for [`ChainCursor::chain_id`],
         /// echoed in [`Landed::Block::tag`] so stale completions from
         /// aborted/replaced cursors are ignored regardless of channel order.
@@ -431,6 +441,30 @@ mod cursor_vis {
     }
 }
 
+/// Queued KV block writes handed off from a healthy copy-ahead [`ChainCursor`]
+/// in `persist_with_chain_cap`.
+///
+/// The eviction hold is released at handoff time, while `guard` stays owned
+/// here so `discard_state`, `erase`, `strip_disk_copies`, reclaim preemption,
+/// or `StateDiskEngine` drop immediately cancels any still-queued blocks, and
+/// `poll_offload` attributes block failures back to `id`.
+struct HandedOffChain {
+    id: EntryId,
+    chain_id: u64,
+    in_flight: HashSet<ColdCacheKey>,
+    guard: Arc<TrackedChainGuard>,
+}
+
+impl Drop for HandedOffChain {
+    fn drop(&mut self) {
+        if !self.in_flight.is_empty() {
+            self.guard.cancel();
+        } else {
+            self.guard.release_hold();
+        }
+    }
+}
+
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) use cursor_vis::ChainCursor;
 #[cfg(feature = "test-hooks")]
@@ -496,16 +530,24 @@ pub(crate) enum EntryLiveCheck {
     Unverified,
 }
 
+impl PollOutcome {
+    fn record_chain_failed(&mut self, id: EntryId) {
+        if self.chain_failed_id.is_none() {
+            self.chain_failed_id = Some(id);
+        }
+        if !self.chain_failed_ids.contains(&id) {
+            self.chain_failed_ids.push(id);
+        }
+    }
+}
+
 impl EngineTickOutcome {
     fn record_chain_failed(&mut self, id: Option<EntryId>) {
         let Some(id) = id else {
             return;
         };
-        if self.chain_failed_ids.contains(&Some(id)) {
-            return;
-        }
-        if let Some(slot) = self.chain_failed_ids.iter_mut().find(|s| s.is_none()) {
-            *slot = Some(id);
+        if !self.chain_failed_ids.contains(&id) {
+            self.chain_failed_ids.push(id);
         }
     }
 }
@@ -999,6 +1041,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
             relabel_retry_backoff: RELABEL_RETRY_BACKOFF,
             preserve_entry_on_state_failure: None,
             chain: None,
+            handed_off_chains: Vec::new(),
             next_chain_id: 1,
             read_waiters: Arc::new(AtomicU32::new(0)),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -1492,6 +1535,36 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         id
     }
 
+    fn cancel_handed_off_for(&mut self, id: EntryId) {
+        self.handed_off_chains.retain(|handed| handed.id != id);
+    }
+
+    /// Cancel any active or handed-off KV chain cursor for `id`.
+    pub fn cancel_chain_for(&mut self, id: EntryId) {
+        if self.chain.as_ref().is_some_and(|cursor| cursor.id == id) {
+            self.chain = None;
+        }
+        self.cancel_handed_off_for(id);
+    }
+
+    /// Entry IDs with handed-off in-flight KV chains still running on the writer.
+    pub(crate) fn handed_off_chain_ids(&self) -> Vec<EntryId> {
+        self.handed_off_chains
+            .iter()
+            .map(|handed| handed.id)
+            .collect()
+    }
+
+    fn cancel_copy_ahead_handed_off(
+        &mut self,
+        store: &HybridStateStore<C::State>,
+        keep_id: EntryId,
+    ) {
+        self.handed_off_chains.retain(|handed| {
+            handed.id == keep_id || store.get(handed.id).is_some_and(|e| e.ram().is_none())
+        });
+    }
+
     fn new_chain_cursor(
         &mut self,
         id: EntryId,
@@ -1687,13 +1760,15 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
             hold_keys.push(key);
             Some(self.tier.manager.hold_keys(hold_keys))
         };
-        if !keep_ram
-            && self
+        if !keep_ram {
+            if self
                 .chain
                 .as_ref()
                 .is_some_and(|c| c.id != id && store.get(c.id).is_some_and(|e| e.ram().is_some()))
-        {
-            self.chain = None;
+            {
+                self.chain = None;
+            }
+            self.cancel_copy_ahead_handed_off(store, id);
         }
         let label = label_of(entry);
         let copy = DiskCopy {
@@ -1844,31 +1919,56 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
             if self.chain.as_ref().is_some_and(|cursor| cursor.id == id) {
                 self.chain = None;
             }
+            self.cancel_handed_off_for(id);
             out.resync = true;
         }
         while let Ok(landing) = self.landed_rx.try_recv() {
             out.landed = true;
-            let (key, ok, payload) = match landing {
-                Landed::State { key, ok, payload } => (key, ok, payload),
-                Landed::Block { key, ok, tag } => {
-                    let Some(id) = self.chain.as_mut().and_then(|cursor| {
-                        (cursor.chain_id == tag && cursor.in_flight.remove(&key))
-                            .then_some(cursor.id)
-                    }) else {
-                        continue;
-                    };
-                    if ok {
+            let (key, ok, payload) =
+                match landing {
+                    Landed::State { key, ok, payload } => (key, ok, payload),
+                    Landed::Block { key, ok, tag } => {
+                        if let Some(id) = self.chain.as_mut().and_then(|cursor| {
+                            (cursor.chain_id == tag && cursor.in_flight.remove(&key))
+                                .then_some(cursor.id)
+                        }) {
+                            if ok {
+                                continue;
+                            }
+                            out.offload_failures += 1;
+                            self.verify_backoff.remove(&id);
+                            self.cancel_handed_off_for(id);
+                            drop_disk_copy(store, &self.tier, id);
+                            self.chain = None;
+                            out.record_chain_failed(id);
+                            out.resync = true;
+                            continue;
+                        }
+                        if let Some(pos) = self.handed_off_chains.iter_mut().position(|handed| {
+                            handed.chain_id == tag && handed.in_flight.remove(&key)
+                        }) {
+                            if ok {
+                                if self.handed_off_chains[pos].in_flight.is_empty() {
+                                    self.handed_off_chains.swap_remove(pos);
+                                }
+                                continue;
+                            }
+                            let failed = self.handed_off_chains.swap_remove(pos);
+                            failed.guard.cancel();
+                            let id = failed.id;
+                            self.cancel_handed_off_for(id);
+                            if self.chain.as_ref().is_some_and(|cursor| cursor.id == id) {
+                                self.chain = None;
+                            }
+                            out.offload_failures += 1;
+                            self.verify_backoff.remove(&id);
+                            drop_disk_copy(store, &self.tier, id);
+                            out.record_chain_failed(id);
+                            out.resync = true;
+                        }
                         continue;
                     }
-                    out.offload_failures += 1;
-                    self.verify_backoff.remove(&id);
-                    drop_disk_copy(store, &self.tier, id);
-                    self.chain = None;
-                    out.chain_failed_id = Some(id);
-                    out.resync = true;
-                    continue;
-                }
-            };
+                };
             self.staging = Some(payload);
             let Some(write) = self.pending.take_if(|write| write.key == key) else {
                 continue;
@@ -1908,6 +2008,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
                             {
                                 self.chain = None;
                             }
+                            self.cancel_handed_off_for(write.id);
                             if !outcome.missing.contains(&key) {
                                 self.tier.manager.remove(&key);
                             }
@@ -1973,6 +2074,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
             {
                 self.chain = None;
             }
+            self.cancel_handed_off_for(write.id);
             store.set_disk(write.id, None);
             if !preserve_on_failure
                 && store
@@ -2045,6 +2147,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
                             {
                                 self.chain = None;
                             }
+                            self.cancel_handed_off_for(relabel.id);
                             if !outcome.missing.contains(&landing.key) {
                                 self.tier.manager.remove(&landing.key);
                             }
@@ -2147,6 +2250,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
                 {
                     self.chain = None;
                 }
+                self.cancel_handed_off_for(relabel.id);
                 if store
                     .get(relabel.id)
                     .is_some_and(|entry| entry.disk().is_some_and(|copy| copy.key == landing.key))
@@ -2264,6 +2368,9 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
                 MakeRoom::Refuse
             };
             let next = self.new_chain_cursor(id, entry, copy.key, room);
+            if entry.ram().is_none() {
+                self.cancel_copy_ahead_handed_off(store, id);
+            }
             self.chain = Some(next);
         } else if let Some(cursor) = self.chain.as_mut()
             && !cursor.guard.has_hold()
@@ -2282,13 +2389,18 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         let mut in_flight = false;
         let mut touched_chain = false;
         let mut saw_present = false;
+        let handed_off = &self.handed_off_chains;
         if let Some(cursor) = self.chain.as_mut().filter(|_| !gone) {
             let block_size = entry.block_size() as usize;
             let mut from = cursor.landed;
             'walk: loop {
                 for index in from..cursor.keys.len() {
                     let key = cursor.keys[index];
-                    if cursor.in_flight.contains(&key) {
+                    if cursor.in_flight.contains(&key)
+                        || handed_off
+                            .iter()
+                            .any(|handed| handed.id == id && handed.in_flight.contains(&key))
+                    {
                         in_flight = true;
                         continue;
                     }
@@ -2391,6 +2503,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         }
         if lost || failed {
             self.verify_backoff.remove(&id);
+            self.cancel_handed_off_for(id);
             drop_disk_copy(store, &self.tier, id);
             self.chain = None;
             out.step.failed = true;
@@ -2428,6 +2541,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
                     // Confirmed missing or externally unlinked state blob, KV
                     // block, or part-page fragment: refuse to report durable.
                     self.verify_backoff.remove(&id);
+                    self.cancel_handed_off_for(id);
                     drop_disk_copy(store, &self.tier, id);
                     self.chain = None;
                     out.invalidations += 1;
@@ -2468,7 +2582,9 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         if first.state_failed_id.is_some() {
             out.state_failed_id = first.state_failed_id;
         }
-        out.record_chain_failed(first.chain_failed_id);
+        for failed_id in first.chain_failed_ids {
+            out.record_chain_failed(Some(failed_id));
+        }
 
         let deadline = match tick {
             Tick::Poll => None,
@@ -2496,7 +2612,9 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
                 if second.state_failed_id.is_some() {
                     out.state_failed_id = second.state_failed_id;
                 }
-                out.record_chain_failed(second.chain_failed_id);
+                for failed_id in second.chain_failed_ids {
+                    out.record_chain_failed(Some(failed_id));
+                }
             }
         }
         if matches!(tick, Tick::Full { .. }) {
@@ -2513,17 +2631,29 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         store: &HybridStateStore<C::State>,
         adapter: Option<&PagedKVCacheAdapter>,
     ) -> u32 {
-        let Some(entry) = self
+        let mut marks: Vec<u64> = Vec::new();
+        if let Some(entry) = self
             .chain
             .as_ref()
             .filter(|cursor| !cursor.in_flight.is_empty())
             .and_then(|cursor| store.get(cursor.id))
             .filter(|entry| entry.ram().is_none())
-        else {
+        {
+            marks.push(entry.mark());
+        }
+        for handed in &self.handed_off_chains {
+            if !handed.in_flight.is_empty()
+                && let Some(entry) = store.get(handed.id).filter(|entry| entry.ram().is_none())
+                && !marks.contains(&entry.mark())
+            {
+                marks.push(entry.mark());
+            }
+        }
+        if marks.is_empty() {
             return 0;
-        };
+        }
         adapter
-            .and_then(|adapter| adapter.freed_by_marks(&[entry.mark()]).first().copied())
+            .map(|adapter| adapter.freed_by_marks(&marks).into_iter().sum())
             .unwrap_or(0)
     }
 
@@ -2571,6 +2701,9 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         let settle = |engine: &mut Self, mut res: PersistStep, status: PersistStatus| {
             if engine.chain.as_ref().is_some_and(|cursor| cursor.id == id) {
                 engine.chain = None;
+            }
+            if status != PersistStatus::Durable {
+                engine.cancel_handed_off_for(id);
             }
             res.status = status;
             res
@@ -2693,9 +2826,36 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         if self.chain.as_ref().is_none_or(|cursor| cursor.id != id)
             && let Some(entry) = store.get(id)
         {
-            // Acquire the replacement cursor's hold BEFORE dropping the old
-            // cursor so shared prefix blocks stay continuously pinned.
+            // Acquire the replacement cursor's hold BEFORE releasing/dropping
+            // the old cursor so shared prefix blocks stay continuously pinned.
             let next = self.new_chain_cursor(id, entry, copy.key, room);
+            // Benign handoff in `WriteBehind`: when switching cursors from a
+            // healthy entry whose state blob is already landed and still owes
+            // its KV chain (and NOT preempted by a disk-only reclaim), release
+            // the old cursor's eviction hold and move its in-flight tracking
+            // and guard into `handed_off_chains`. That keeps the old cursor's
+            // already-enqueued KV blocks alive on the writer while keeping them
+            // cancellable on discard/erase/strip/reclaim/drop and attributable
+            // on block failure.
+            let hand_off_old = entry.ram().is_some()
+                && self.chain.as_ref().is_some_and(|old| {
+                    !old.in_flight.is_empty()
+                        && !self.verify_backed_off(old.id, now)
+                        && store
+                            .get(old.id)
+                            .and_then(|e| e.disk())
+                            .is_some_and(|d| d.landed && d.chain_owed)
+                });
+            if hand_off_old && let Some(old) = self.chain.as_mut() {
+                old.guard.release_hold();
+                let in_flight = std::mem::take(&mut old.in_flight);
+                self.handed_off_chains.push(HandedOffChain {
+                    id: old.id,
+                    chain_id: old.chain_id,
+                    in_flight,
+                    guard: Arc::clone(&old.guard),
+                });
+            }
             self.chain = Some(next);
         }
         let step = match kv {
@@ -2746,7 +2906,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
                 let _ = self.relabel_tx.send(landing);
                 return true;
             }
-            if self.pending.is_none() && self.chain.is_none() {
+            if self.pending.is_none() && self.chain.is_none() && self.handed_off_chains.is_empty() {
                 if let Ok(landing) = self
                     .relabel_rx
                     .recv_timeout((deadline - now).min(Duration::from_millis(50)))
@@ -2769,6 +2929,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
         }
         if self.pending.is_none()
             && self.chain.is_none()
+            && self.handed_off_chains.is_empty()
             && let Some(retry_at) = self.next_discard_cleanup_retry_at()
         {
             if retry_at <= now {
@@ -2847,9 +3008,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
             relabel.discarded = true;
             relabel._hold = None;
         }
-        if self.chain.as_ref().is_some_and(|cursor| cursor.id == id) {
-            self.chain = None;
-        }
+        self.cancel_chain_for(id);
         if let Some(copy) = store.get(id).and_then(|entry| entry.disk().copied())
             && copy.landed
         {
@@ -2871,9 +3030,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
             relabel.discarded = true;
             relabel._hold = None;
         }
-        if self.chain.as_ref().is_some_and(|cursor| cursor.id == id) {
-            self.chain = None;
-        }
+        self.cancel_chain_for(id);
         drop_disk_copy(store, &self.tier, id);
         true
     }
@@ -2893,6 +3050,7 @@ impl<C: StateDiskCodec> StateDiskEngine<C> {
             }
         }
         self.chain = None;
+        self.handed_off_chains.clear();
         self.pending_replacement = None;
         self.relabel_wanted.clear();
         self.relabel_retries.clear();

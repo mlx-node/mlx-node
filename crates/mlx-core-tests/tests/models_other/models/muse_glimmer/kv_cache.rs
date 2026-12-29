@@ -1609,8 +1609,9 @@ mod tests {
     }
 
     /// Group 1 (39 SWA layers) max blocks must scale linearly with concurrent
-    /// `lanes` so 4 and 8 concurrent sequences at a full 2048-token window plus
-    /// one active prefill chunk and the null sentinel never exhaust Group 1.
+    /// `lanes` — including per-lane prefill chunk headroom — so 4 and 8 concurrent
+    /// sequences with paused prefills, deferred SWA pruning, and parked restores at
+    /// full 2048-token window never exhaust Group 1.
     #[test]
     fn swa_pool_block_bounds_scales_linearly_with_lanes() {
         use mlx_core::models::muse_glimmer::memory::{
@@ -1637,16 +1638,19 @@ mod tests {
         assert_eq!(runway_8, runway_1);
         assert_eq!(max_1, runway_1);
 
-        // Each additional lane adds `win_blocks + 4` = 132 blocks linearly.
-        let per_lane = win_blocks + 4;
+        // Each additional lane adds `win_blocks + chunk_blocks + 4` = 260 blocks linearly.
+        let per_lane = win_blocks + chunk_blocks + 4;
+        assert_eq!(per_lane, 260);
         assert_eq!(max_4 - max_1, 3 * per_lane);
         assert_eq!(max_8 - max_4, 4 * per_lane);
-        assert_eq!(max_4, 1 + 4 * 128 + 128 + 4 * 4);
-        assert_eq!(max_8, 1 + 8 * 128 + 128 + 8 * 4);
+        assert_eq!(max_4, 1 + 4 * per_lane);
+        assert_eq!(max_4, 1041);
+        assert_eq!(max_8, 1 + 8 * per_lane);
+        assert_eq!(max_8, 2081);
 
-        // 4 and 8 concurrent lanes at full 2048 window + 1 chunk + 1 null block fit cleanly.
-        assert!(max_4 >= 1 + 4 * win_blocks + chunk_blocks);
-        assert!(max_8 >= 1 + 8 * win_blocks + chunk_blocks);
+        // 4 and 8 concurrent lanes at full 2048 window + full chunk per lane + 1 null block fit cleanly.
+        assert!(max_4 > 4 * (win_blocks + chunk_blocks));
+        assert!(max_8 > 8 * (win_blocks + chunk_blocks));
     }
 
     /// Evaluate Muse-Glimmer's unified `MemoryPlan` for a 1M-context config on

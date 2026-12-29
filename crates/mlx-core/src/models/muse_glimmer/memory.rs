@@ -203,11 +203,11 @@ pub fn state_blob_bytes(config: &MuseGlimmerConfig, block_size: u32) -> Result<u
 
 /// Compute the initial runway blocks and max ceiling blocks for Group 1 (39 SWA BF16 layers).
 ///
-/// Scales Group 1's max capacity linearly with `lanes` so concurrent sequences at full
-/// sliding window plus one active prefill chunk, per-lane lookahead cushion, and the
-/// reserved null sentinel block never livelock Group 1:
+/// Scales Group 1's max capacity linearly with `lanes` — including per-lane prefill chunk
+/// headroom — so concurrent paused prefills, deferred SWA pruning, and parked restores at
+/// full sliding window never livelock Group 1:
 /// - `runway = 1 + win_blocks + chunk_blocks + 4`
-/// - `max_blocks = (1 + win_blocks * lanes + chunk_blocks + lanes * 4).max(runway)`
+/// - `max_blocks = (1 + (win_blocks + chunk_blocks + 4) * lanes).max(runway)`
 pub fn swa_pool_block_bounds(
     config: &MuseGlimmerConfig,
     block_size: u32,
@@ -223,15 +223,11 @@ pub fn swa_pool_block_bounds(
     let chunk_blocks = max_chunk.max(bs).div_ceil(bs);
     let lanes_u32 = u32::try_from(lanes.max(1)).unwrap_or(u32::MAX);
     // Runway fits one full active sequence prefilling a chunk + 1 null sentinel + cushion.
-    let runway = 1u32
-        .saturating_add(win_blocks)
-        .saturating_add(chunk_blocks)
-        .saturating_add(4);
-    // Max fits `lanes` concurrent windows + 1 active prefill chunk + null sentinel + lookahead.
+    let per_lane = win_blocks.saturating_add(chunk_blocks).saturating_add(4);
+    let runway = 1u32.saturating_add(per_lane);
+    // Max fits `lanes` concurrent full windows + per-lane prefill chunk + lookahead + 1 null sentinel.
     let max_blocks = 1u32
-        .saturating_add(win_blocks.saturating_mul(lanes_u32))
-        .saturating_add(chunk_blocks)
-        .saturating_add(lanes_u32.saturating_mul(4))
+        .saturating_add(per_lane.saturating_mul(lanes_u32))
         .max(runway);
     (runway, max_blocks)
 }
@@ -354,7 +350,7 @@ pub fn resolve_decode_share(label: &str, raw: Option<f64>) -> Result<f64> {
 /// - Group 0 (13 Global layers, `kv_format`: INT8 default or BF16): elastic extent-grown pool
 ///   from a compact initial runway up to the dynamic budget remainder.
 /// - Group 1 (39 SWA layers, BF16): bounded extent-grown pool sized linearly for `lanes`
-///   concurrent sliding windows + one prefill chunk + null sentinel.
+///   concurrent sliding windows + per-lane prefill chunks + null sentinel.
 /// - Concurrent lanes: searches from `max_lanes` down to `1`, preserving the one-lane context
 ///   window (lanes give way before context shrinks).
 #[allow(clippy::too_many_arguments)]

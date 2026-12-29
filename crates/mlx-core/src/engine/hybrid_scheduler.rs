@@ -3028,7 +3028,7 @@ impl TurnClock {
     pub(crate) fn account_pass_holds(
         &mut self,
         now: f64,
-        holds: [(f64, Option<TtftPart>); 2],
+        holds: [(f64, Option<TtftPart>); 3],
         prefill_beside: f64,
         claim_waits: bool,
         emitted_before_prefill: bool,
@@ -3046,13 +3046,16 @@ impl TurnClock {
         if emitted_before_prefill {
             self.ttft.hold(holds[0].0, holds[0].1);
             self.gap.worked(0.0, claim_waits);
-            let token_at = (now - holds[1].0.max(0.0)).max(0.0);
+            let post_emission_s: f64 = holds[1..].iter().map(|(s, _)| s.max(0.0)).sum();
+            let token_at = (now - post_emission_s).max(0.0);
             let parts = self.ttft.first_tokens();
             let gap = self.gap.token(token_at, releases, replans);
             if let Some(gap) = gap {
                 self.record_gap(&gap);
             }
-            self.ttft.hold(holds[1].0, holds[1].1);
+            for &(hold_seconds, part) in &holds[1..] {
+                self.ttft.hold(hold_seconds, part);
+            }
             self.gap.worked(prefill_beside, claim_waits);
             return (parts, gap);
         }
@@ -3082,7 +3085,7 @@ impl TurnClock {
     ) -> (Option<TtftParts>, Option<Gap>) {
         self.account_pass_holds(
             now,
-            [(seconds, part), (0.0, None)],
+            [(seconds, part), (0.0, None), (0.0, None)],
             prefill_beside,
             claim_waits,
             false,
@@ -5631,11 +5634,16 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 inner.prompt_prerenderer()
             });
             if let Some(config) = inner.measured_prefill_cut() {
+                // `HybridStepExecutor::execute` runs each planned prefill row
+                // serially in its own forward pass, so packing joiners into one
+                // step gives zero GPU batching while stalling the leader's
+                // first-token decode behind every joiner's serial prefill.
                 scheduler = scheduler
                     .with_measured_prefill_cut(config)
                     .with_measured_chunk_rows(inner.scheduler_prefill_slice_tokens())
                     .with_prefill_pass_ms(inner.measured_prefill_pass_ms())
-                    .with_decode_share_per_extra_lane(inner.measured_decode_share_per_extra_lane());
+                    .with_decode_share_per_extra_lane(inner.measured_decode_share_per_extra_lane())
+                    .with_measured_max_prefill_lanes(1);
             }
             if let Some(governor) = inner.memory_governor() {
                 governor.register_scheduler(inner.memory_model(), scheduler.counters());
@@ -13410,11 +13418,16 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             completed,
             preempted,
             prefill_wall_micros,
+            prefill_lane_micros,
             decode_wall_micros,
             ..
         } = step
         {
             self.pass_work.prefill_seconds = *prefill_wall_micros as f64 / 1e6;
+            self.pass_work.prefill_lane_seconds = prefill_lane_micros
+                .iter()
+                .map(|&(seq_id, micros)| (seq_id, micros as f64 / 1e6))
+                .collect();
             self.pass_work.decode_seconds = *decode_wall_micros as f64 / 1e6;
             self.close_pass(completed, preempted.as_deref_mut().map(|p| &mut p.turn));
         }
@@ -14481,6 +14494,7 @@ mod turn_clock_perf_tests {
             progressed: true,
             planned: vec![1, 99],
             prefill_wall_micros: 200_000,
+            prefill_lane_micros: Vec::new(),
             decode_wall_micros: 0,
         };
         state.close_step_pass_impl(&mut step);
@@ -14519,6 +14533,7 @@ mod turn_clock_perf_tests {
             progressed: true,
             planned: vec![1, 99],
             prefill_wall_micros: 750_000,
+            prefill_lane_micros: Vec::new(),
             decode_wall_micros: 0,
         };
         state.close_step_pass_impl(&mut step2);
@@ -14718,6 +14733,7 @@ mod turn_clock_perf_tests {
             progressed: true,
             planned: vec![12, 10],
             prefill_wall_micros: 110_000,
+            prefill_lane_micros: vec![(10, 110_000)],
             decode_wall_micros: 40_000,
         };
         state.close_step_pass_impl(&mut step);
@@ -14827,6 +14843,104 @@ mod turn_clock_perf_tests {
         };
         assert!(plan.contended);
         assert_eq!(plan.prefill_pass_ms, Some(150));
+    }
+
+    #[test]
+    fn hybrid_scheduler_state_plans_at_most_one_uncontended_serial_prefill_lane() {
+        let (mut backend, _io) = PerfMockBackend::new();
+        backend.measured_cut = Some(MeasuredConfig {
+            native_window: 32_768,
+            decode_share: crate::engine::scheduler::DEFAULT_DECODE_SHARE,
+        });
+        let mut state = HybridSchedulerState::new(backend).expect("scheduler");
+
+        let (leader, _rx_a) = admit_turn(&mut state, 1, true);
+        let (joiner, _rx_b) = admit_turn(&mut state, 2, true);
+        state.scheduler.reinstate_running(leader);
+        state.scheduler.reinstate_running(joiner);
+
+        let Prepared::Plan(plan) = state.scheduler.prepare_step(None).expect("prepare") else {
+            panic!("expected a step plan");
+        };
+        assert!(!plan.contended);
+        let prefill_seqs: Vec<SeqId> = plan
+            .rows
+            .iter()
+            .filter(|row| row.kind == StepKind::Prefill)
+            .map(|row| row.seq_id)
+            .collect();
+        assert_eq!(
+            prefill_seqs,
+            vec![1],
+            "serial HybridStepExecutor must not pack joiner B into leader A's uncontended step"
+        );
+    }
+
+    #[test]
+    fn close_step_pass_splits_multi_lane_serial_prefill_own_vs_other() {
+        let (backend, io) = PerfMockBackend::new();
+        let mut state = HybridSchedulerState::scratch(backend).expect("scheduler");
+
+        let (lane_a, _rx_a) = admit_turn(&mut state, 10, true);
+        let (lane_b, _rx_b) = admit_turn(&mut state, 11, true);
+        state.scheduler.reinstate_running(lane_a);
+        state.scheduler.reinstate_running(lane_b);
+
+        state.pass_start = 0.0;
+        io.with(|s| s.now = 3.0);
+        state.pass_work.prefill.push(10);
+        state.pass_work.prefill.push(11);
+        let mut step = SchedulerAction::Stepped {
+            plan: StepPlan {
+                global_step: 1,
+                rows: Vec::new(),
+                contended: false,
+                leader_cut: None,
+                prefill_pass_ms: None,
+            },
+            completed: Vec::new(),
+            preempted: None,
+            blocked_alone: None,
+            blocked: Vec::new(),
+            progressed: true,
+            planned: vec![10, 11],
+            prefill_wall_micros: 3_000_000,
+            prefill_lane_micros: vec![(10, 1_000_000), (11, 2_000_000)],
+            decode_wall_micros: 0,
+        };
+        state.close_step_pass_impl(&mut step);
+
+        let parts_of = |seq_id: SeqId| {
+            state
+                .scheduler
+                .running()
+                .iter()
+                .find(|t| t.seq_id == seq_id)
+                .expect("running turn")
+                .payload
+                .clock
+                .perf_snapshot()
+                .0
+                .expect("ttft parts")
+        };
+        let parts_a = parts_of(10);
+        let parts_b = parts_of(11);
+        assert!(
+            (parts_a.own_prefill - 1000.0).abs() < 1e-6,
+            "lane A own_prefill: {parts_a:?}"
+        );
+        assert!(
+            (parts_a.other_prefill - 2000.0).abs() < 1e-6,
+            "lane A other_prefill: {parts_a:?}"
+        );
+        assert!(
+            (parts_b.own_prefill - 2000.0).abs() < 1e-6,
+            "lane B own_prefill: {parts_b:?}"
+        );
+        assert!(
+            (parts_b.other_prefill - 1000.0).abs() < 1e-6,
+            "lane B other_prefill: {parts_b:?}"
+        );
     }
 
     fn make_streaming_prepared_turn(
