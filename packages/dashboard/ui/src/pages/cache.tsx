@@ -55,6 +55,8 @@ import { ManageCache, type EvictDays } from './cache/manage-cache';
 
 type Pending = { kind: 'clear' } | { kind: 'evict'; days: EvictDays } | null;
 
+/** The page asks again this long after an answer without the recorded turns. */
+const TURNS_RETRY_MS = 10_000;
 const STATE_SCAN_BASE_DELAY_MS = STEP_GAP_MS;
 const STATE_SCAN_MAX_DELAY_MS = 5_000;
 const STATE_SCAN_MAX_BACKOFF_EXP = 5;
@@ -128,6 +130,8 @@ export default function Cache(): ReactElement {
   const data = held.data;
   const scope = data?.scope;
   const loading = data === undefined;
+  /** Why no number from recorded turns can be shown. */
+  const turnsMissing = data?.turnsMissing ?? null;
 
   const [evictDays, setEvictDays] = useState<EvictDays>(7);
   const [announced, setAnnounced] = useState('');
@@ -180,6 +184,12 @@ export default function Cache(): ReactElement {
     return () => {
       clearTimeout(timer);
     };
+  }, [cache.data, reloadCache]);
+
+  useEffect(() => {
+    if (cache.data?.turnsMissing == null) return;
+    const timer = setTimeout(reloadCache, TURNS_RETRY_MS);
+    return () => clearTimeout(timer);
   }, [cache.data, reloadCache]);
 
   useEffect(() => {
@@ -544,13 +554,15 @@ export default function Cache(): ReactElement {
 
   const scopeWord = scopeId === 'all' ? 'all caches' : 'this cache only';
   const hitHint =
-    lookups > 0
-      ? `${formatCountNoun(view.totals.hits, 'hit', 'hits', formatCount)} · ${formatCountNoun(view.totals.misses, 'miss', 'misses', formatCount)}`
-      : declines > 0
-        ? `${formatCount(declines)} ${plural(declines, 'restore', 'restores')} refused · no lookup was performed`
-        : scopeId === 'all'
-          ? 'no lookups recorded'
-          : 'no lookups recorded for this cache';
+    turnsMissing !== null
+      ? 'not known now'
+      : lookups > 0
+        ? `${formatCountNoun(view.totals.hits, 'hit', 'hits', formatCount)} · ${formatCountNoun(view.totals.misses, 'miss', 'misses', formatCount)}`
+        : declines > 0
+          ? `${formatCount(declines)} ${plural(declines, 'restore', 'restores')} refused · no lookup was performed`
+          : scopeId === 'all'
+            ? 'no lookups recorded'
+            : 'no lookups recorded for this cache';
 
   const restoreFamilies = data?.restoreFamilies ?? [];
   const ageEmptyHint = scopeId.startsWith('state:')
@@ -612,7 +624,7 @@ export default function Cache(): ReactElement {
   return (
     <Page busy={cache.loading || cache.refreshing}>
       {header}
-      <DiskCacheLine scope={scope} />
+      <DiskCacheLine scope={turnsMissing === null ? scope : undefined} />
       {cache.error !== undefined ? (
         <Alert tone="warning" title="Could not refresh">
           <span className="grid justify-items-start gap-2">
@@ -620,6 +632,14 @@ export default function Cache(): ReactElement {
             <Button variant="secondary" size="sm" onClick={cache.reload}>
               Try again
             </Button>
+          </span>
+        </Alert>
+      ) : null}
+      {turnsMissing !== null ? (
+        <Alert tone="warning" title="Numbers from recorded turns are missing">
+          <span className="grid">
+            <span>{turnsMissing}</span>
+            <span>The disk numbers below are complete.</span>
           </span>
         </Alert>
       ) : null}
@@ -671,11 +691,11 @@ export default function Cache(): ReactElement {
           />
           <StatTile
             label="Bytes restored"
-            value={restored.value}
-            unit={restored.unit}
+            value={turnsMissing === null ? restored.value : null}
+            unit={turnsMissing === null ? restored.unit : undefined}
             loading={loading}
             held={held.held}
-            hint={`${formatBytes(view.totals.bytesWritten)} landed`}
+            hint={turnsMissing === null ? `${formatBytes(view.totals.bytesWritten)} landed` : 'not known now'}
           />
           <StatTile
             label="Oldest object"
@@ -763,191 +783,202 @@ export default function Cache(): ReactElement {
             onReloadPrefix={prefix.reload}
           />
 
-          <ChartCard
-            className="col-span-12 @md:col-span-7"
-            title="Cache hit / miss trend"
-            height={200}
-            subtitle={
-              trendMode === 'lookups'
-                ? scopeId === 'all'
-                  ? `Lookups across all disk caches, per day · last ${windowDays} days`
-                  : `Lookups against this cache, per day · last ${windowDays} days`
-                : 'Hits ÷ lookups per day · % · axis does not start at 0'
-            }
-            state={chartState(lookupChart.inWindow === 0)}
-            empty={{
-              title:
-                scopeId === 'all' ? 'No hits or misses recorded yet.' : 'No hits or misses recorded for this cache.',
-              hint: trendEmptyHint,
-              action: trendEmptyAction,
-            }}
-            actions={
-              <SegmentedControl
-                label="View"
-                options={VIEW_OPTIONS}
-                value={trendMode}
-                onValueChange={(value) => {
-                  if (value === 'lookups' || value === 'rate') setTrendMode(value);
+          {turnsMissing === null ? (
+            <>
+              <ChartCard
+                className="col-span-12 @md:col-span-7"
+                title="Cache hit / miss trend"
+                height={200}
+                subtitle={
+                  trendMode === 'lookups'
+                    ? scopeId === 'all'
+                      ? `Lookups across all disk caches, per day · last ${windowDays} days`
+                      : `Lookups against this cache, per day · last ${windowDays} days`
+                    : 'Hits ÷ lookups per day · % · axis does not start at 0'
+                }
+                state={chartState(lookupChart.inWindow === 0)}
+                empty={{
+                  title:
+                    scopeId === 'all'
+                      ? 'No hits or misses recorded yet.'
+                      : 'No hits or misses recorded for this cache.',
+                  hint: trendEmptyHint,
+                  action: trendEmptyAction,
                 }}
-              />
-            }
-            footnote={`${formatCountNoun(view.totals.hits, 'hit', 'hits', formatCount)} · ${formatCountNoun(view.totals.misses, 'miss', 'misses', formatCount)} · ${scopeWord}`}
-          >
-            {trendMode === 'lookups' ? (
-              <StackedBarChart
-                label="Cache hit / miss trend"
-                unit="lookups"
-                data={lookupChart.lookupData}
-                series={LOOKUP_SERIES}
-                formatValue={formatNumber}
-                formatTick={formatCount}
-              />
-            ) : (
-              <TrendChart
-                label="Cache hit rate per day"
-                unit="%"
-                yMin="auto"
-                lowSampleBelow={5}
-                data={lookupChart.rateData}
-                series={[{ key: 'rate', label: 'Hit rate', color: 'var(--series-1)' }]}
-                formatValue={(value) => formatPercentValue(value / 100)}
-                formatTick={axisNumber}
-              />
-            )}
-          </ChartCard>
+                actions={
+                  <SegmentedControl
+                    label="View"
+                    options={VIEW_OPTIONS}
+                    value={trendMode}
+                    onValueChange={(value) => {
+                      if (value === 'lookups' || value === 'rate') setTrendMode(value);
+                    }}
+                  />
+                }
+                footnote={`${formatCountNoun(view.totals.hits, 'hit', 'hits', formatCount)} · ${formatCountNoun(view.totals.misses, 'miss', 'misses', formatCount)} · ${scopeWord}`}
+              >
+                {trendMode === 'lookups' ? (
+                  <StackedBarChart
+                    label="Cache hit / miss trend"
+                    unit="lookups"
+                    data={lookupChart.lookupData}
+                    series={LOOKUP_SERIES}
+                    formatValue={formatNumber}
+                    formatTick={formatCount}
+                  />
+                ) : (
+                  <TrendChart
+                    label="Cache hit rate per day"
+                    unit="%"
+                    yMin="auto"
+                    lowSampleBelow={5}
+                    data={lookupChart.rateData}
+                    series={[{ key: 'rate', label: 'Hit rate', color: 'var(--series-1)' }]}
+                    formatValue={(value) => formatPercentValue(value / 100)}
+                    formatTick={axisNumber}
+                  />
+                )}
+              </ChartCard>
 
-          <ChartCard
-            className="col-span-12 @md:col-span-5"
-            title="Bytes written and restored"
-            height={200}
-            subtitle={`Per day · ${bytesChart.unit}`}
-            state={chartState(bytesChart.written + bytesChart.restored === 0)}
-            empty={{
-              title: 'Nothing written or restored yet',
-              hint: 'Bytes move when a prompt prefix is saved to disk or read back.',
-            }}
-            footnote={`${formatBytes(bytesChart.written)} written · ${formatBytes(bytesChart.restored)} restored`}
-          >
-            <StackedBarChart
-              label="Bytes written and restored"
-              unit={bytesChart.unit}
-              mode="grouped"
-              data={bytesChart.data}
-              series={BYTES_SERIES}
-            />
-          </ChartCard>
+              <ChartCard
+                className="col-span-12 @md:col-span-5"
+                title="Bytes written and restored"
+                height={200}
+                subtitle={`Per day · ${bytesChart.unit}`}
+                state={chartState(bytesChart.written + bytesChart.restored === 0)}
+                empty={{
+                  title: 'Nothing written or restored yet',
+                  hint: 'Bytes move when a prompt prefix is saved to disk or read back.',
+                }}
+                footnote={`${formatBytes(bytesChart.written)} written · ${formatBytes(bytesChart.restored)} restored`}
+              >
+                <StackedBarChart
+                  label="Bytes written and restored"
+                  unit={bytesChart.unit}
+                  mode="grouped"
+                  data={bytesChart.data}
+                  series={BYTES_SERIES}
+                />
+              </ChartCard>
 
-          <Panel className="col-span-12" title="Cache health">
-            <div className="grid gap-3">
-              <Disclosure className="-mx-2.5" title="How to read these counters">
-                <p className="max-w-[72ch] text-body text-secondary">{HEALTH_HELP}</p>
-              </Disclosure>
-              <StatGroup label="Cache health">
-                <StatTile
-                  label="Corruptions"
-                  value={loading ? null : formatNumber(view.health.corruptions)}
-                  loading={loading}
-                  held={held.held}
-                  hint={
-                    <Alarm on={corruptionsSeen}>
-                      {corruptionsSeen
-                        ? `cumulative max ${formatNumber(view.health.corruptionsTotal)}: investigate`
-                        : 'none seen (acceptance bar: 0)'}
-                    </Alarm>
-                  }
-                />
-                <StatTile
-                  label="Queue drops"
-                  value={loading ? null : formatNumber(view.health.queueDrops)}
-                  loading={loading}
-                  held={held.held}
-                  hint={
-                    <Alarm on={view.health.queueDropsTotal > 0}>
-                      {view.showSidecarHealth
-                        ? `cumulative max ${formatNumber(view.health.queueDropsTotal)} · ${formatNumber(view.health.enqueued)} objects enqueued · ${formatNumber(sidecar.written)} ${plural(sidecar.written, 'sidecar', 'sidecars')} among them, ${formatNumber(sidecarQueueDrops)} of the drops`
-                        : `cumulative max ${formatNumber(view.health.queueDropsTotal)} · ${formatNumber(view.health.enqueued)} objects enqueued`}
-                    </Alarm>
-                  }
-                />
-                <StatTile
-                  label="Write errors"
-                  value={loading ? null : formatNumber(view.health.writeErrors)}
-                  loading={loading}
-                  held={held.held}
-                  hint={
-                    <Alarm on={writeErrorsSeen}>
-                      {writeErrorsSeen
-                        ? `cumulative max ${formatNumber(view.health.writeErrorsTotal)}: the cache folder is refusing writes`
-                        : 'none seen (writes are landing)'}
-                    </Alarm>
-                  }
-                />
-                <StatTile
-                  label="Restore declines"
-                  value={loading ? null : formatNumber(declines)}
-                  loading={loading}
-                  held={held.held}
-                  hint="refused before lookup · not counted as a lookup"
-                />
-                {showSidecarTiles ? (
-                  <>
+              <Panel className="col-span-12" title="Cache health">
+                <div className="grid gap-3">
+                  <Disclosure className="-mx-2.5" title="How to read these counters">
+                    <p className="max-w-[72ch] text-body text-secondary">{HEALTH_HELP}</p>
+                  </Disclosure>
+                  <StatGroup label="Cache health">
                     <StatTile
-                      label="Sidecar captures"
-                      value={loading ? null : formatNumber(sidecar.captures)}
+                      label="Corruptions"
+                      value={loading ? null : formatNumber(view.health.corruptions)}
                       loading={loading}
                       held={held.held}
-                      hint={<Alarm on={sidecar.stranded}>{capturesHint}</Alarm>}
-                      footer={
-                        loading ? (
-                          <Placeholder height={6} radius="pill" />
-                        ) : sidecar.captures > 0 && !sidecar.stranded ? (
-                          <SplitBar
-                            size="dense"
-                            legend={false}
-                            label="Capture outcomes"
-                            total={sidecar.captures}
-                            segments={[
-                              { key: 'written', label: 'Written', value: sidecar.written, color: SERIES_A },
-                              { key: 'persisted', label: 'Already on disk', value: sidecar.persisted, color: SERIES_B },
-                              {
-                                key: 'noAnchor',
-                                label: 'No anchor',
-                                value: sidecar.noAnchor,
-                                color: 'var(--model-other)',
-                              },
-                            ]}
-                          />
-                        ) : undefined
+                      hint={
+                        <Alarm on={corruptionsSeen}>
+                          {corruptionsSeen
+                            ? `cumulative max ${formatNumber(view.health.corruptionsTotal)}: investigate`
+                            : 'none seen (acceptance bar: 0)'}
+                        </Alarm>
                       }
                     />
                     <StatTile
-                      label="Sidecar installs"
-                      value={loading ? null : formatNumber(sidecar.installed)}
+                      label="Queue drops"
+                      value={loading ? null : formatNumber(view.health.queueDrops)}
                       loading={loading}
                       held={held.held}
-                      hint={<Alarm on={sidecar.replayed}>{installsHint}</Alarm>}
+                      hint={
+                        <Alarm on={view.health.queueDropsTotal > 0}>
+                          {view.showSidecarHealth
+                            ? `cumulative max ${formatNumber(view.health.queueDropsTotal)} · ${formatNumber(view.health.enqueued)} objects enqueued · ${formatNumber(sidecar.written)} ${plural(sidecar.written, 'sidecar', 'sidecars')} among them, ${formatNumber(sidecarQueueDrops)} of the drops`
+                            : `cumulative max ${formatNumber(view.health.queueDropsTotal)} · ${formatNumber(view.health.enqueued)} objects enqueued`}
+                        </Alarm>
+                      }
                     />
-                  </>
-                ) : null}
-                <StatTile
-                  label="Evictions"
-                  value={loading ? null : formatNumber(view.health.evictions)}
-                  loading={loading}
-                  held={held.held}
-                  hint="objects removed by quota pressure"
-                />
-                {scopeId === 'all' || scopeId === 'paged' ? (
-                  <StatTile
-                    label="Turns with cache off"
-                    value={loading ? null : formatNumber(scope?.disabledTurns ?? 0)}
-                    loading={loading}
-                    held={held.held}
-                    hint="ran without a persistent cache"
-                  />
-                ) : null}
-              </StatGroup>
-            </div>
-          </Panel>
+                    <StatTile
+                      label="Write errors"
+                      value={loading ? null : formatNumber(view.health.writeErrors)}
+                      loading={loading}
+                      held={held.held}
+                      hint={
+                        <Alarm on={writeErrorsSeen}>
+                          {writeErrorsSeen
+                            ? `cumulative max ${formatNumber(view.health.writeErrorsTotal)}: the cache folder is refusing writes`
+                            : 'none seen (writes are landing)'}
+                        </Alarm>
+                      }
+                    />
+                    <StatTile
+                      label="Restore declines"
+                      value={loading ? null : formatNumber(declines)}
+                      loading={loading}
+                      held={held.held}
+                      hint="refused before lookup · not counted as a lookup"
+                    />
+                    {showSidecarTiles ? (
+                      <>
+                        <StatTile
+                          label="Sidecar captures"
+                          value={loading ? null : formatNumber(sidecar.captures)}
+                          loading={loading}
+                          held={held.held}
+                          hint={<Alarm on={sidecar.stranded}>{capturesHint}</Alarm>}
+                          footer={
+                            loading ? (
+                              <Placeholder height={6} radius="pill" />
+                            ) : sidecar.captures > 0 && !sidecar.stranded ? (
+                              <SplitBar
+                                size="dense"
+                                legend={false}
+                                label="Capture outcomes"
+                                total={sidecar.captures}
+                                segments={[
+                                  { key: 'written', label: 'Written', value: sidecar.written, color: SERIES_A },
+                                  {
+                                    key: 'persisted',
+                                    label: 'Already on disk',
+                                    value: sidecar.persisted,
+                                    color: SERIES_B,
+                                  },
+                                  {
+                                    key: 'noAnchor',
+                                    label: 'No anchor',
+                                    value: sidecar.noAnchor,
+                                    color: 'var(--model-other)',
+                                  },
+                                ]}
+                              />
+                            ) : undefined
+                          }
+                        />
+                        <StatTile
+                          label="Sidecar installs"
+                          value={loading ? null : formatNumber(sidecar.installed)}
+                          loading={loading}
+                          held={held.held}
+                          hint={<Alarm on={sidecar.replayed}>{installsHint}</Alarm>}
+                        />
+                      </>
+                    ) : null}
+                    <StatTile
+                      label="Evictions"
+                      value={loading ? null : formatNumber(view.health.evictions)}
+                      loading={loading}
+                      held={held.held}
+                      hint="objects removed by quota pressure"
+                    />
+                    {scopeId === 'all' || scopeId === 'paged' ? (
+                      <StatTile
+                        label="Turns with cache off"
+                        value={loading ? null : formatNumber(scope?.disabledTurns ?? 0)}
+                        loading={loading}
+                        held={held.held}
+                        hint="ran without a persistent cache"
+                      />
+                    ) : null}
+                  </StatGroup>
+                </div>
+              </Panel>
+            </>
+          ) : null}
         </PageGrid>
       </PageStack>
 

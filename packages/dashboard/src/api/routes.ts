@@ -58,6 +58,7 @@ import {
   handlePersonalTyping,
 } from '../personal/routes.js';
 import type { Handler, MainApiContext, WorkerApiContext } from './context.js';
+import { toFailure } from './errors.js';
 import { handleAppUpdate, handleAppUpdateAction, handleWhatsNew, handleWhatsNewSeen } from './handlers/app.js';
 import { handleCacheDiskLimitGet, handleCacheDiskLimitPut } from './handlers/cache-disk-limit.js';
 import { handleCacheDelete, handleCacheGet } from './handlers/cache.js';
@@ -367,6 +368,25 @@ function workerRoute(
   return { thread: 'worker', method, segments: segmentsOf(pattern), handler, ...extra };
 }
 
+/** For a handler that reads the trace totals over a range. One turn by its id needs no totals. */
+function withTotals(handler: Handler<WorkerApiContext>): Handler<WorkerApiContext> {
+  return async (ctx, req) => {
+    if (!req.query.has('traceId')) await ctx.traceTotalsSettled?.();
+    return handler(ctx, req);
+  };
+}
+
+/** The Cache page is where a person frees space, so it answers without the turns when they cannot be read in time. */
+const cacheGet: Handler<WorkerApiContext> = async (ctx) => {
+  let missing: string | null = null;
+  try {
+    await ctx.traceTotalsSettled?.();
+  } catch (err) {
+    missing = toFailure(err).message;
+  }
+  return handleCacheGet(ctx, missing);
+};
+
 export const ROUTES: Route[] = [
   // Health answers from the worker deliberately: a supervisor pinging it wants to
   // know the thread that holds the database is still servicing messages, which a
@@ -394,21 +414,21 @@ export const ROUTES: Route[] = [
   mainRoute('POST', '/api/downloads/locate-plan', handleDownloadLocatePlan),
   mainRoute('DELETE', '/api/downloads/:id', handleDownloadCancel),
   mainRoute('GET', '/api/downloads/:id/events', handleDownloadEventsUnsupported, { stream: true }),
-  workerRoute('GET', '/api/metrics/models', handleMetricsModels),
-  workerRoute('GET', '/api/metrics/summary', handleMetricsSummary),
-  workerRoute('GET', '/api/metrics/timeseries', handleMetricsTimeseries),
-  workerRoute('GET', '/api/metrics/token-activity', handleTokenActivity),
+  workerRoute('GET', '/api/metrics/models', withTotals(handleMetricsModels)),
+  workerRoute('GET', '/api/metrics/summary', withTotals(handleMetricsSummary)),
+  workerRoute('GET', '/api/metrics/timeseries', withTotals(handleMetricsTimeseries)),
+  workerRoute('GET', '/api/metrics/token-activity', withTotals(handleTokenActivity)),
   workerRoute('GET', '/api/metrics/context-calls', handleContextCalls),
-  workerRoute('GET', '/api/metrics/distributions', handleMetricsDistributions),
-  workerRoute('GET', '/api/metrics/speculative', handleMetricsSpeculative),
-  workerRoute('GET', '/api/metrics/turns', handleMetricsTurns),
+  workerRoute('GET', '/api/metrics/distributions', withTotals(handleMetricsDistributions)),
+  workerRoute('GET', '/api/metrics/speculative', withTotals(handleMetricsSpeculative)),
+  workerRoute('GET', '/api/metrics/turns', withTotals(handleMetricsTurns)),
   workerRoute('GET', '/api/runtime/series', handleRuntimeSeries),
   // Small files read with async fs on the transport thread; no database involved.
   mainRoute('GET', '/api/runtime/live', handleRuntimeLive),
   // The desktop app's engine Start / Stop: a message to MAIN, never a wait on the worker.
   mainRoute('POST', '/api/engine/start', handleEngineStart),
   mainRoute('POST', '/api/engine/stop', handleEngineStop),
-  workerRoute('GET', '/api/cache', handleCacheGet),
+  workerRoute('GET', '/api/cache', cacheGet),
   workerRoute('DELETE', '/api/cache', handleCacheDelete),
   // The saved limit for the NEXT engine start: async fs on the transport thread, no database or scan involved, and
   // deliberately not part of the engine-reported quota on `/api/cache`.

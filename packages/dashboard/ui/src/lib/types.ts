@@ -473,6 +473,11 @@ export interface ColdTierHealth {
 
 export interface CacheResponse {
   disk: ColdCacheDiskInfo;
+  /**
+   * Why the numbers from recorded turns are not here: `trend`, `scope` and `health` are then 0 or empty and mean
+   * nothing, `disk` holds. Null when they are here; absent in payloads from older Remote Control hosts.
+   */
+  turnsMissing?: string | null;
   trend: CacheTrendRow[];
   scope: CacheScope;
   health: ColdTierHealth;

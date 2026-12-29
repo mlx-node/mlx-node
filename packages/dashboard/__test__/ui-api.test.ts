@@ -17,6 +17,7 @@ import type { LiveEvent } from '../src/live.js';
 import { serveRuntimeOverPort } from '../src/rpc/host.js';
 import { bindEventTargetPort, type RpcPort } from '../src/rpc/port.js';
 import type { ApiCall } from '../src/runtime.js';
+import { FILLING } from '../src/trace-totals/reason.js';
 import {
   connectDashboardApi,
   DashboardApiError,
@@ -128,6 +129,22 @@ describe('SPA api client', () => {
     expect(api.code).toBe('E_CONFLICT');
     expect(api.status).toBe(409);
     expect(api.message).toBe('Model is being written');
+  });
+
+  it('asks again while the runtime still adds up the trace totals, and for no other failure', async () => {
+    const answers = [
+      failure('E_UNAVAILABLE', 'Still adding up', FILLING),
+      failure('E_UNAVAILABLE', 'Still adding up', FILLING),
+    ];
+    const h = connect((call) =>
+      call.path === '/api/down'
+        ? failure('E_UNAVAILABLE', 'down')
+        : (answers.shift() ?? { ok: true, status: 200, body: 7 }),
+    );
+    await expect(getJson('/metrics/summary')).resolves.toBe(7);
+    expect(h.calls).toHaveLength(3);
+    await expect(getJson('/down')).rejects.toThrow('down');
+    expect(h.calls).toHaveLength(4);
   });
 
   it('distinguishes a 404 from a 400 by status, not just by message', async () => {
