@@ -9,9 +9,9 @@
   enum Demo {
     /// Opens the window that the arguments name.
     static func start() -> WaysIn {
-      let app = app()
+      let app = app(updates: .live())
       let ways = WaysIn(app: app)
-      NSApp.mainMenu = MainMenu.make(settings: { app.showSettings() })
+      NSApp.mainMenu = MainMenu.make(settings: { app.showSettings() }, updates: app.updates)
       switch DebugArguments.demoScreen {
       case "settings": app.showSettings()
       case "setup": app.showSetup()
@@ -23,6 +23,7 @@
     /// `pace`: the wait before each part of an answer. `change` sets what a picture needs.
     static func app(
       pace: Duration = .milliseconds(350), problem: WritingProblem? = nil, desk: DeskParts? = nil,
+      updates: Updates? = nil,
       _ change: (inout WritingSettings) -> Void = { _ in }
     ) -> DeskModel {
       let store = SettingsStore(file: nil)
@@ -40,7 +41,7 @@
         ? LiveWritingEngine(settings: store, keys: keys, vault: vault, localPortato: DebugArguments.localPortato)
         : PreviewWritingEngine(problem: problem, pace: pace)
       return DeskModel(
-        store: store, keys: keys, vault: vault, engine: engine, desk: desk ?? parts())
+        store: store, keys: keys, vault: vault, engine: engine, desk: desk ?? parts(), updates: updates)
     }
 
     static func parts(

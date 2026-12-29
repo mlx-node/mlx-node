@@ -14,7 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     NSApp.disableRelaunchOnLogin()
     let ways = WaysIn(app: .live())
     self.ways = ways
-    NSApp.mainMenu = MainMenu.make(settings: { ways.app.showSettings() })
+    NSApp.mainMenu = MainMenu.make(settings: { ways.app.showSettings() }, updates: ways.app.updates)
     ways.start()
     if !LoginItem.startedAtLogin { ways.open() }
   }

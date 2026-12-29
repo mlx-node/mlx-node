@@ -22,6 +22,7 @@
 		021FB3658A14FD9C6AE6B94E /* LegatoKit in Frameworks */ = {isa = PBXBuildFile; productRef = 116A88E558548078D9C5050E /* LegatoKit */; };
 		4B014DB9856C6BB5D63C98F0 /* LegatoDesk in Frameworks */ = {isa = PBXBuildFile; productRef = 0F169871FB86A11A4A7757C2 /* LegatoDesk */; };
 		A1C17EAC1DD216C6B36BDF63 /* PortatoKit in Frameworks */ = {isa = PBXBuildFile; productRef = 4DA735793B60B4ED44061B10 /* PortatoKit */; };
+		7E4B0C52D1A94F6E83B5A201 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 7E4B0C52D1A94F6E83B5A202 /* Sparkle */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -336,6 +337,7 @@
 				021FB3658A14FD9C6AE6B94E /* LegatoKit in Frameworks */,
 				4B014DB9856C6BB5D63C98F0 /* LegatoDesk in Frameworks */,
 				A1C17EAC1DD216C6B36BDF63 /* PortatoKit in Frameworks */,
+				7E4B0C52D1A94F6E83B5A201 /* Sparkle in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -515,6 +517,7 @@
 				116A88E558548078D9C5050E /* LegatoKit */,
 				0F169871FB86A11A4A7757C2 /* LegatoDesk */,
 				4DA735793B60B4ED44061B10 /* PortatoKit */,
+				7E4B0C52D1A94F6E83B5A202 /* Sparkle */,
 			);
 			productName = LegatoMac;
 			productReference = FD5A40C1A99891F44D6A4E66 /* Legato.app */;
@@ -558,6 +561,7 @@
 			packageReferences = (
 				8B6059B172AA16DDD2DAF95D /* XCLocalSwiftPackageReference "LegatoKit" */,
 				F605A7FF0C4B667872018FC1 /* XCLocalSwiftPackageReference "../ios/PortatoKit" */,
+				7E4B0C52D1A94F6E83B5A203 /* XCRemoteSwiftPackageReference "Sparkle" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 2F9A2EC8A532F293D2A35BE1 /* Products */;
@@ -1104,6 +1108,17 @@
 		};
 /* End XCLocalSwiftPackageReference section */
 
+/* Begin XCRemoteSwiftPackageReference section */
+		7E4B0C52D1A94F6E83B5A203 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {
+				kind = exactVersion;
+				version = 2.11.1;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
 /* Begin XCSwiftPackageProductDependency section */
 		9682389EB9AE00B7AE7889F0 /* LegatoKit */ = {
 			isa = XCSwiftPackageProductDependency;
@@ -1152,6 +1167,11 @@
 		4DA735793B60B4ED44061B10 /* PortatoKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = PortatoKit;
+		};
+		7E4B0C52D1A94F6E83B5A202 /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 7E4B0C52D1A94F6E83B5A203 /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
 		};
 /* End XCSwiftPackageProductDependency section */
 

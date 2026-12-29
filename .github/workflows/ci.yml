@@ -123,7 +123,7 @@ jobs:
                 crates/* | packages/core/* | packages/genui/* | vite.config.ts | fixtures/* | __test__/fixtures/*) ;;
                 # The apps, the TypeScript packages, the website and the docs.
                 apps/* | packages/* | website/* | docs/* | images/* | __test__/*) continue ;;
-                .github/workflows/desktop-release.yml | .github/workflows/ios-testflight.yml | .github/workflows/website.yml) continue ;;
+                .github/workflows/desktop-release.yml | .github/workflows/ios-testflight.yml | .github/workflows/legato*.yml | .github/workflows/website.yml) continue ;;
                 .github/*) ;;
                 LICENSE | THIRD_PARTY_NOTICES | *.ts | *.tsx | *.mts | *.cts | *.md | *.mdx) continue ;;
                 # Only the build tools below count: an app dependency is not native.

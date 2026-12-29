@@ -3,10 +3,11 @@ import AppKit
 /// The menu bar of the app while a window is open. Without it Copy, Paste and Undo have no keys in a text field, also
 /// when nobody sees the menus.
 enum MainMenu {
-  static func make(settings: @escaping () -> Void) -> NSMenu {
+  static func make(settings: @escaping () -> Void, updates: Updates?) -> NSMenu {
     let app = NSMenu()
     app.addItem(
       withTitle: "About Legato", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+    if let updates { app.addItem(updates.menuItem()) }
     app.addItem(.separator())
     app.addItem(.with("Settings…", key: ",", action: settings))
     app.addItem(.separator())

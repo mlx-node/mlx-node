@@ -3,7 +3,7 @@ name: Legato
 # Tests and builds the writing app (`apps/legato`): the iPhone app with its
 # keyboard and its two sheets, and the Mac app. On `main`, the `testflight` job
 # then signs the iPhone app and uploads it to App Store Connect. Pull requests
-# read no secret. The Mac app is not released yet.
+# read no secret. `legato-mac-release.yml` releases the Mac app.
 #
 # The upload works as the one of `ios-testflight.yml`, with the same secrets of
 # the `desktop-release` environment. The head of that file says why the archive
@@ -98,6 +98,15 @@ jobs:
             -destination 'generic/platform=macOS' \
             -derivedDataPath "$RUNNER_TEMP/derived-mac" \
             CODE_SIGNING_ALLOWED=NO
+
+      # The steps of a release that need no certificate, with an update key that nobody keeps.
+      - name: Package the Mac app
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+          SIGN_IDENTITY: '-'
+        run: |
+          UPDATE_KEY=$(openssl rand -base64 32) apps/legato/LegatoMacRelease/release.sh package \
+            "$RUNNER_TEMP/derived-mac/Build/Products/Release/Legato.app" "$RUNNER_TEMP/mac"
 
   testflight:
     name: Upload to TestFlight
