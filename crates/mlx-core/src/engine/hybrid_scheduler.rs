@@ -523,6 +523,14 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
     fn measured_prefill_pass_ms(&self) -> u32 {
         PREFILL_PASS_MS
     }
+    /// Maximum number of prefill lanes planned into one measured step when
+    /// [`Self::measured_prefill_cut`] is enabled. Defaults to
+    /// [`crate::engine::scheduler::PREFILL_MAX_LANES`] (Splash `planUnit`
+    /// joining); families whose serial prefill joiners delay a finishing
+    /// leader's first-token decode override this to `1`.
+    fn measured_max_prefill_lanes(&self) -> usize {
+        crate::engine::scheduler::PREFILL_MAX_LANES
+    }
     /// Additional decode share accrued per extra active decoding lane beyond
     /// the first when [`Self::measured_prefill_cut`] is enabled. Defaults to
     /// `0.0` (flat `decode_share`).
@@ -5634,16 +5642,12 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 inner.prompt_prerenderer()
             });
             if let Some(config) = inner.measured_prefill_cut() {
-                // `HybridStepExecutor::execute` runs each planned prefill row
-                // serially in its own forward pass, so packing joiners into one
-                // step gives zero GPU batching while stalling the leader's
-                // first-token decode behind every joiner's serial prefill.
                 scheduler = scheduler
                     .with_measured_prefill_cut(config)
                     .with_measured_chunk_rows(inner.scheduler_prefill_slice_tokens())
                     .with_prefill_pass_ms(inner.measured_prefill_pass_ms())
                     .with_decode_share_per_extra_lane(inner.measured_decode_share_per_extra_lane())
-                    .with_measured_max_prefill_lanes(1);
+                    .with_measured_max_prefill_lanes(inner.measured_max_prefill_lanes());
             }
             if let Some(governor) = inner.memory_governor() {
                 governor.register_scheduler(inner.memory_model(), scheduler.counters());
@@ -14143,6 +14147,7 @@ mod turn_clock_perf_tests {
         barrier_advance_secs: f64,
         measured_cut: Option<MeasuredConfig>,
         prefill_pass_ms: u32,
+        max_prefill_lanes: usize,
     }
 
     enum MockStepExecutor<'a> {
@@ -14195,6 +14200,7 @@ mod turn_clock_perf_tests {
                 barrier_advance_secs: 0.0,
                 measured_cut: None,
                 prefill_pass_ms: PREFILL_PASS_MS,
+                max_prefill_lanes: crate::engine::scheduler::PREFILL_MAX_LANES,
             };
             (backend, io)
         }
@@ -14304,6 +14310,9 @@ mod turn_clock_perf_tests {
         }
         fn measured_prefill_pass_ms(&self) -> u32 {
             self.prefill_pass_ms
+        }
+        fn measured_max_prefill_lanes(&self) -> usize {
+            self.max_prefill_lanes
         }
         fn scheduler_cache_available(&self) -> bool {
             true
@@ -14852,6 +14861,7 @@ mod turn_clock_perf_tests {
             native_window: 32_768,
             decode_share: crate::engine::scheduler::DEFAULT_DECODE_SHARE,
         });
+        backend.max_prefill_lanes = 1;
         let mut state = HybridSchedulerState::new(backend).expect("scheduler");
 
         let (leader, _rx_a) = admit_turn(&mut state, 1, true);

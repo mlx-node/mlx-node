@@ -5985,6 +5985,10 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
         }
     }
 
+    fn measured_max_prefill_lanes(&self) -> usize {
+        1
+    }
+
     fn measured_decode_share_per_extra_lane(&self) -> f64 {
         0.25
     }
