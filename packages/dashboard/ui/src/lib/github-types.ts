@@ -8,7 +8,7 @@ export type GhAuthKind = 'signed-in' | 'signed-out' | 'not-installed' | 'outdate
 /** `no-account` and `bad-token` go with 'signed-out'; `timeout`, `failed` and `unreadable` with 'error'. */
 export type GhAuthReason = 'no-account' | 'bad-token' | 'timeout' | 'failed' | 'unreadable';
 
-/** `GET /api/github/auth` and `POST /api/github/auth/recheck`. */
+/** What the GitHub CLI says about the sign-in. */
 export interface GhAuthState {
   kind: GhAuthKind;
   /** null for 'signed-in', 'not-installed' and 'outdated'. */
@@ -21,6 +21,14 @@ export interface GhAuthState {
   version: string | null;
   /** Epoch ms of the check that produced this state. */
   checkedAt: number;
+}
+
+/**
+ * `GET /api/github/auth`, `POST /api/github/auth/recheck` and `PUT /api/github/switches` (body `{ useInPersonal }`):
+ * the sign-in state, and whether Personal may read GitHub with it. Off until the user turns it on.
+ */
+export interface GhAuthAnswer extends GhAuthState {
+  useInPersonal: boolean;
 }
 
 export type GhPullStatus = 'open' | 'draft' | 'merged' | 'closed';

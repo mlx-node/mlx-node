@@ -13,6 +13,12 @@ enum PanelNotice: Error, Equatable {
 /// The answer of one model.
 @Observable
 final class PanelAnswer: Identifiable {
+  /// A text as it was on the screen.
+  struct Seen: Equatable {
+    var text: String
+    var language: String?
+  }
+
   static let mainId = "main"
 
   /// Nil: the model of the settings.
@@ -24,6 +30,9 @@ final class PanelAnswer: Identifiable {
   private(set) var isStarting = false
   /// The old and the new words, in the place of the new text.
   var showsChanges = false
+  /// What stands here until the first word comes: the last answer to the same text.
+  private(set) var old: Seen?
+  @ObservationIgnored private var language: String?
   @ObservationIgnored private var naming: Task<Void, Never>?
 
   init(pick: EnginePick?, engine: any WritingEngine) {
@@ -37,6 +46,14 @@ final class PanelAnswer: Identifiable {
   /// Half of an answer can be copied when the person stopped it. After a problem nobody sees that half.
   var canCopy: Bool { !run.isWorking && run.problem == nil && !run.answer.isEmpty }
   var canReplace: Bool { run.phase == .done && run.action?.result == .replace }
+
+  /// Nil: a problem stood there, or nothing.
+  var seen: Seen? {
+    if run.problem != nil { return nil }
+    return run.answer.isEmpty ? old : Seen(text: run.answer, language: language)
+  }
+
+  func stand(for old: Seen?, language: String?) { (self.old, self.language) = (old, language) }
 
   /// Keeps who gets the text now. A computer can load a model for this text, and only says a moment after the answer
   /// which one.
@@ -128,6 +145,8 @@ final class PanelWork: Identifiable {
   var compares: Bool
   private(set) var question: Question
   private var known: [Question: Answers] = [:]
+  /// The ones that were on the screen before those for ``question``.
+  @ObservationIgnored private var before: Answers?
 
   init(origin: DeskText, text: String, compares: Bool, question: Question) {
     self.origin = origin
@@ -145,11 +164,21 @@ final class PanelWork: Identifiable {
   /// Why the last question has no answer.
   var problem: WritingProblem? { answers.flatMap { $0.check?.problem ?? $0.main.run.problem } }
 
-  func show(_ question: Question) { self.question = question }
+  func show(_ question: Question) {
+    before = answers ?? before
+    self.question = question
+  }
+
+  /// What the same model answered last. Not in the place of a check, or after one: those show other things.
+  func before(_ answer: PanelAnswer) -> PanelAnswer.Seen? {
+    guard let before, before.check == nil else { return nil }
+    return ([before.main] + before.others).first { $0.id == answer.id }?.seen
+  }
 
   /// Forgets what was known for ``question``. `keeps`: but not the good answers of the compared models.
   func begin(_ engine: any WritingEngine, keeps: Bool) -> Answers {
     let new = Answers(main: PanelAnswer(pick: nil, engine: engine))
+    before = answers ?? before
     if keeps { new.others = answers?.others.filter { $0.run.phase == .done } ?? [] }
     known[question] = new
     return new

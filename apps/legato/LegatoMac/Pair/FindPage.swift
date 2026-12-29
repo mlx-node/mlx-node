@@ -177,11 +177,10 @@ private struct ByHand: View {
       open = open == way ? nil : way
     } label: {
       HStack(spacing: 10) {
-        Image(systemName: icon).iconColumn(20).foregroundStyle(Theme.secondary)
+        LegatoIcon(icon).foregroundStyle(Theme.secondary)
         Text(title)
         Spacer(minLength: 0)
-        Image(systemName: "chevron.down").font(.ui(.caption, .medium)).foregroundStyle(Theme.tertiary)
-          .rotationEffect(.degrees(open == way ? 180 : 0))
+        MenuChevron(isOpen: open == way)
       }
       .row()
     }

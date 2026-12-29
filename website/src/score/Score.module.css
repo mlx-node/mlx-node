@@ -13,6 +13,7 @@
 .sheet {
   --line: color-mix(in oklab, var(--foreground) 11%, transparent);
   --play: 15s;
+  --turn: calc(var(--play) / 3);
   position: relative;
   display: grid;
   justify-items: center;
@@ -32,9 +33,83 @@
   justify-items: center;
 }
 
+/* All models stand on one place, as wide as the longest name, so nothing moves when they change. */
+.models {
+  display: grid;
+}
+
+.one {
+  display: grid;
+  grid-area: 1 / 1;
+  justify-items: center;
+}
+
 .logo {
   width: 32px;
   height: 32px;
+}
+
+/* A model with no mark has its letters on a tile, as in the app, for twice the size. */
+.one span.logo {
+  display: block;
+  align-content: center;
+  border-radius: 23%;
+  background: color-mix(in oklab, var(--foreground) 12%, transparent);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1;
+  text-align: center;
+  text-box: trim-both cap alphabetic;
+}
+
+.letter {
+  display: inline-block;
+}
+
+/* One that waits is under the line, one that left is over it. Only these two moves take time, not the way back. */
+.one:not([data-now]) .logo {
+  opacity: 0;
+  filter: blur(3px);
+  transform: rotate(-70deg) scale(0.6);
+}
+
+.one:not([data-now]) .letter {
+  opacity: 0;
+  filter: blur(2px);
+  transform: translateY(0.5em);
+}
+
+.one[data-was] .logo {
+  transform: rotate(50deg) scale(0.6);
+}
+
+.one[data-was] .letter {
+  transform: translateY(-0.5em);
+}
+
+.one[data-was] :is(.logo, .letter) {
+  transition:
+    opacity 180ms var(--ease-standard),
+    filter 180ms var(--ease-standard),
+    transform 240ms var(--ease-standard);
+}
+
+.one[data-now] .logo {
+  transition:
+    opacity 240ms 120ms var(--ease-standard),
+    filter 240ms 120ms var(--ease-standard),
+    transform var(--duration-spring) 120ms var(--ease-spring);
+}
+
+.one[data-was] .letter {
+  transition-delay: calc(var(--place) * 9ms);
+}
+
+.one[data-now] .letter {
+  transition:
+    opacity 240ms calc(140ms + var(--place) * 16ms) var(--ease-standard),
+    filter 240ms calc(140ms + var(--place) * 16ms) var(--ease-standard),
+    transform 420ms calc(140ms + var(--place) * 16ms) var(--ease-spring);
 }
 
 .modelName {
@@ -57,12 +132,19 @@
   line-height: var(--leading-body);
 }
 
-.modelState::before {
+.modelState::before,
+.modelState::after {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--success);
   content: '';
+}
+
+/* The ring that goes out from the dot when a model is loaded. */
+.modelState::after {
+  position: absolute;
+  opacity: 0;
 }
 
 /* ---------- the brace ---------- */
@@ -363,8 +445,34 @@
 /* ---------- the day plays ---------- */
 
 /* Each note waits until the line reaches it: its delay is its place on the staff, so every layout keeps time. */
+.note,
+.slur {
+  transition:
+    opacity 500ms var(--ease-standard),
+    transform 500ms var(--ease-standard);
+}
+
+/* The moment before it plays: as the first frame of `sound`, so no note jumps when the line starts. */
+.figure[data-ready] .note {
+  opacity: 0.4;
+  transform: translateY(3px);
+}
+
+.figure[data-ready] .slur {
+  opacity: 0;
+}
+
 .figure[data-playing] .head {
   animation: go var(--play) linear both;
+}
+
+/* It moves nothing: the island loads the next model at each of its turns (ScorePlay.tsx). */
+.figure[data-playing] .models {
+  animation: turn var(--turn) linear 3;
+}
+
+.figure[data-playing] .modelState::after {
+  animation: ring var(--turn) var(--ease-standard) 3;
 }
 
 .figure[data-playing] .note {
@@ -381,7 +489,7 @@
   animation: draw calc(var(--play) * var(--len) / 100) calc(var(--play) * var(--at) / 100) var(--ease-in-out) both;
 }
 
-.figure[data-playing='paused'] :is(.head, .note, .note::before, .slur) {
+.figure[data-playing='paused'] :is(.head, .models, .modelState::after, .note, .note::before, .slur) {
   animation-play-state: paused;
 }
 
@@ -398,6 +506,26 @@
   100% {
     opacity: 0;
     transform: translateX(100%);
+  }
+}
+
+@keyframes turn {
+  to {
+    --turned: 1;
+  }
+}
+
+@keyframes ring {
+  0%,
+  6% {
+    opacity: 0.5;
+    transform: none;
+  }
+
+  24%,
+  100% {
+    opacity: 0;
+    transform: scale(3.2);
   }
 }
 
@@ -437,11 +565,13 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .staff {
+  .staff,
+  .note,
+  .slur {
     transition: none;
   }
 
-  .figure[data-playing] :is(.head, .note, .note::before, .slur) {
+  .figure[data-playing] :is(.head, .models, .modelState::after, .note, .note::before, .slur) {
     animation: none;
   }
 }

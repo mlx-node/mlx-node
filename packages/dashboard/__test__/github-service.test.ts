@@ -1016,6 +1016,60 @@ describe('a 401', () => {
   });
 });
 
+describe('request', () => {
+  const NOTIFICATIONS = { method: 'GET', url: 'https://api.github.com/notifications' } as const;
+
+  it('answers with the status, the body and when a refusal ends, on the sign-in the lookups use', async () => {
+    const headers = { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1764401000' };
+    const { gh, github } = service({ rest: () => json({ message: 'slow' }, 403, headers) });
+    await github.refs(['o/r/pull/1']);
+    expect(await github.request(NOTIFICATIONS)).toEqual({
+      kind: 'answer',
+      status: 403,
+      body: { message: 'slow' },
+      resetAt: 1_764_401_000_000,
+    });
+    expect([gh.authRuns(), gh.tokenRuns()]).toEqual([1, 1]);
+    expect(gh.requests.at(-1)!.headers.authorization).toBe(`Bearer ${TOKEN}`);
+  });
+
+  it('sends the token to api.github.com only', async () => {
+    const { gh, github } = service();
+    for (const url of ['https://github.com/o/r', 'http://api.github.com/x', 'https://api.github.com.evil.example/x']) {
+      expect(await github.request({ method: 'GET', url })).toEqual({ kind: 'failed' });
+    }
+    expect(gh.requests).toHaveLength(0);
+  });
+
+  it('asks again once after a 401, and then reads the token as refused', async () => {
+    let tokens = 0;
+    const { gh, github } = service({
+      token: () => exit(`${tokens++ === 0 ? TOKEN : TOKEN_2}\n`),
+      rest: (_url, request) => (request.headers.authorization === `Bearer ${TOKEN}` ? BAD_CREDENTIALS() : json([])),
+    });
+    expect(await github.request(NOTIFICATIONS)).toMatchObject({ status: 200, body: [] });
+    expect(gh.authRuns()).toBe(2);
+    const states: string[] = [];
+    const bad = service({ rest: BAD_CREDENTIALS });
+    bad.github.watchAuth((state) => states.push(`${state.kind} ${String(state.reason)}`));
+    expect(await bad.github.request(NOTIFICATIONS)).toEqual({ kind: 'unsigned', auth: 'signed-out' });
+    expect(states).toEqual(['signed-in null', 'signed-in null', 'signed-out bad-token']);
+    expect(await bad.github.request(NOTIFICATIONS)).toEqual({ kind: 'unsigned', auth: 'signed-out' });
+    expect(bad.gh.requests).toHaveLength(2);
+  });
+
+  it("ends with the caller's signal, and sends nothing for one that ended before", async () => {
+    const { gh, github } = service({ rest: (_url, request) => hang(request) });
+    const stop = new AbortController();
+    const reply = github.request(NOTIFICATIONS, stop.signal);
+    await vi.waitFor(() => expect(gh.requests).toHaveLength(1));
+    stop.abort();
+    expect(await reply).toEqual({ kind: 'failed' });
+    expect(await github.request(NOTIFICATIONS, stop.signal)).toEqual({ kind: 'failed' });
+    expect(gh.requests).toHaveLength(1);
+  });
+});
+
 describe('fallbacks', () => {
   it('asks nothing when signed out, and answers unasked for every key the scanner takes', async () => {
     const { gh, github } = service({ auth: () => signedOut() });
@@ -1118,6 +1172,8 @@ describe('the token', () => {
     await keep(() => github.refs(['o/r/pull/1', 'o/r/commit/abcdef0', ADVISORY_KEY]));
     await keep(() => github.recheck());
     await keep(() => github.refs(['o/r/issue/2']));
+    await keep(() => github.request({ method: 'GET', url: ADVISORY_URL }));
+    await keep(() => github.request({ method: 'POST', url: GRAPHQL_URL, body: '{"query":"x","variables":{}}' }));
     seen.push(inspect(github, { depth: 8, showHidden: true }));
     seen.push(JSON.stringify(github));
     for (const call of gh.calls) seen.push(JSON.stringify(call.env), call.args.join(' '));

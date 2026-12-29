@@ -40,6 +40,8 @@ struct SetupView: View {
   let portato: PortatoWatch
   @State var step = SetupStep.show
   @State private var isBack = false
+  @State private var watch: AccessWatch?
+  @Environment(DeskModel.self) private var app
   @Environment(\.accessibilityReduceMotion) private var reduce
 
   var body: some View {
@@ -55,23 +57,33 @@ struct SetupView: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .id(step)
-        .transition(isBack ? .opacity : .stage)
+        .transition(.page(from: CGSize(width: isBack ? -24 : 24, height: 0)))
       }
       .frame(maxHeight: .infinity)
       .clipped()
-      SetupBar(step: step, go: go)
+      SetupBar(step: step, isDone: isDone, go: go)
     }
     .font(.ui(.callout))
     .background(Theme.background)
     .environment(portato)
     .task { await portato.follow() }
+    .task(id: step) { if step == .control { await AccessWatch.follow($watch, of: app) } }
+  }
+
+  /// The page has nothing left to do, so the way on is its main button. Else the page has that one.
+  private var isDone: Bool {
+    switch step {
+    case .show, .test: true
+    case .model: app.isModelReady(portato)
+    case .control: (watch?.control ?? app.desk.access.control) != .none
+    }
   }
 
   @ViewBuilder private var content: some View {
     switch step {
     case .show: ShowStep()
     case .model: ModelStep()
-    case .control: ControlStep()
+    case .control: ControlStep(watch: watch)
     case .test: TryStep { go(.model) }
     }
   }
@@ -85,20 +97,19 @@ struct SetupView: View {
 /// Back, how far it is, and the way on.
 private struct SetupBar: View {
   let step: SetupStep
+  let isDone: Bool
   let go: (SetupStep) -> Void
   @Environment(DeskModel.self) private var app
-  @Environment(PortatoWatch.self) private var portato
 
   var body: some View {
-    let isReady = step != .model || app.isModelReady(portato)
     ZStack {
       HStack(spacing: 6) {
         ForEach(SetupStep.allCases, id: \.self) { one in
-          Capsule().fill(one == step ? Theme.foreground : Theme.borderStrong)
-            .frame(width: one == step ? 18 : 6, height: 6)
+          Capsule().fill(one.rawValue <= step.rawValue ? Theme.foreground : Theme.controlTrack)
+            .frame(width: one == step ? 28 : 14, height: 4)
         }
       }
-      .motion(Motion.press, value: step)
+      .motion(Motion.morph, value: step)
       .accessibilityElement()
       .accessibilityLabel("Step \(step.rawValue + 1) of \(SetupStep.allCases.count)")
       HStack {
@@ -106,17 +117,18 @@ private struct SetupBar: View {
           Button("Back") { go(last) }.buttonStyle(.portato(.plain, wide: false, scales: true))
         }
         Spacer(minLength: 0)
-        Button(step == .test ? "Done" : isReady ? "Continue" : "Skip") {
+        Button(step == .test ? "Done" : isDone ? "Continue" : "Skip") {
           if let next = SetupStep(rawValue: step.rawValue + 1) { go(next) } else { app.windows.close(.setup) }
         }
-        .buttonStyle(.portato(isReady ? .primary : .secondary, wide: false, scales: true))
+        .buttonStyle(.portato(isDone ? .primary : .secondary, wide: false, scales: true))
+        .motion(Motion.fast, value: isDone)
         // Return ends the writing of a key there.
         .keyboardShortcut(step == .model ? nil : .defaultAction)
       }
     }
     .padding(.horizontal, 24)
     .padding(.vertical, 16)
-    .overlay(alignment: .top) { RowLine() }
+    .overlay(alignment: .top) { Theme.border.frame(height: 1) }
   }
 }
 
@@ -141,12 +153,14 @@ private struct ModelStep: View {
       SetupTitle(
         title: "Where does the model run?",
         text: "A language model does the work. It can run on your own computer, or at a company with your own key.")
-      ModelChooser()
+      ModelChooser(isMain: true)
     }
   }
 }
 
 private struct ControlStep: View {
+  let watch: AccessWatch?
+
   var body: some View {
     VStack(alignment: .leading, spacing: 24) {
       SetupTitle(
@@ -155,7 +169,7 @@ private struct ControlStep: View {
           macOS asks for your permission before an app reads a selection in another one. Each level is fine, and you \
           can change it at any time.
           """)
-      ControlLevels()
+      ControlLevels(watch: watch, isMain: true)
     }
   }
 }

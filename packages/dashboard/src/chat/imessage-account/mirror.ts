@@ -47,6 +47,17 @@ export interface ResolvedIMessageTarget {
   isGroup: boolean;
 }
 
+export interface IMessageOwner {
+  name: string | null;
+  handles: string[];
+}
+
+/** The words that name the Mac owner as a recipient. */
+function isOwnerWord(target: string): boolean {
+  const lower = target.toLowerCase();
+  return lower === 'me' || lower === 'myself';
+}
+
 export interface IMessageSearchResult {
   message: IMessageMirroredMessage;
   chatName: string;
@@ -909,6 +920,13 @@ export class IMessageMirror {
       };
     }
 
+    if (isOwnerWord(trimmed)) {
+      // Only the newest login is the owner for sure: the Mac can have been signed in as somebody else before, and a chat
+      // with that person looks like one with the owner. Its own chat is found by the address, like any other one.
+      const own = this.owner().handles[0];
+      if (own !== undefined) return this.resolveTarget(own);
+    }
+
     const allChats = (
       db.prepare('SELECT * FROM chats ORDER BY last_message_at DESC, guid ASC').all() as Array<Record<string, unknown>>
     ).map(mapChatRow);
@@ -1152,6 +1170,28 @@ export class IMessageMirror {
       watching,
       lastError,
     };
+  }
+
+  /** The Mac owner's own iMessage addresses, the one of the newest chat first, and their name when Contacts has it. */
+  owner(): IMessageOwner {
+    const db = this.#requireDb();
+    const rows = db
+      .prepare(
+        "SELECT account_login FROM chats WHERE account_login <> '' GROUP BY account_login ORDER BY MAX(last_message_at) DESC, account_login ASC",
+      )
+      .all() as Array<Record<string, unknown>>;
+    const handles: string[] = [];
+    for (const row of rows) {
+      const own = stripAccountLoginPrefix(toStr(row.account_login));
+      if (own === null || (!looksLikeEmail(own) && normalizePhone(own).e164 === null)) continue;
+      const handle = normalizeHandle(own);
+      if (!handles.includes(handle)) handles.push(handle);
+    }
+    let name: string | null = null;
+    for (const handle of handles) {
+      name ??= this.#resolveExactContactName(handle);
+    }
+    return { name, handles };
   }
 
   detectedSelfChats(): IMessageDetectedSelfChat[] {

@@ -159,7 +159,7 @@ export const THREAD = {
     start: 'Start engine',
     models: 'Models',
     settings: 'Settings',
-    elsewhere: 'Your notes stay out of the engine of another computer',
+    elsewhere: 'Your notes and accounts stay out of the engine of another computer',
   },
 
   /** The words of the menu bar. */

@@ -165,6 +165,7 @@ export const READY_CHAT_HOST: ChatHostState = {
     },
     useInChat: false,
     useInWork: false,
+    useInPersonal: false,
     askBeforeWeb: true,
     sync: {
       chatCount: 0,

@@ -40,14 +40,57 @@ function isLineBreak(code: number): boolean {
   return code === 0x0a || code === 0x0d || code === 0x09 || code === 0x85 || code === 0x2028 || code === 0x2029;
 }
 
-export function cleanText(text: string): string {
+/** How many units a word joiner (U+2060) or a tag character (U+E0000 to U+E007F) at `i` takes; 0 for any other. */
+function hiddenAt(text: string, i: number): number {
+  const code = text.charCodeAt(i);
+  if (code === 0x2060) return 1;
+  const next = code === 0xdb40 ? text.charCodeAt(i + 1) : 0;
+  return next >= 0xdc00 && next <= 0xdc7f ? 2 : 0;
+}
+
+const isHalf = (code: number, first: number): boolean => code >= first && code < first + 0x400;
+
+/** Each half of a character that stands alone becomes U+FFFD. */
+function withoutHalves(text: string): string {
+  let out = '';
+  let from = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (isHalf(code, 0xd800) && isHalf(text.charCodeAt(i + 1), 0xdc00)) i += 1;
+    else if (isHalf(code, 0xd800) || isHalf(code, 0xdc00)) {
+      out += `${text.slice(from, i)}\ufffd`;
+      from = i + 1;
+    }
+  }
+  return from === 0 ? text : out + text.slice(from);
+}
+
+/** Nobody sees these characters, but a model can read instructions in them. The rest of the text stays as it is. */
+export function withoutHidden(given: string): string {
+  // Two halves of such a character must not meet when what stands between them goes.
+  const text = withoutHalves(given);
+  let out = '';
+  let from = 0;
+  for (let i = 0; i < text.length; i++) {
+    const size = hiddenAt(text, i);
+    if (size === 0) continue;
+    out += text.slice(from, i);
+    from = i + size;
+    i = from - 1;
+  }
+  return from === 0 ? text : out + text.slice(from);
+}
+
+export function cleanText(given: string): string {
+  const text = withoutHidden(given);
   let out = '';
   for (let i = 0; i < text.length; i++) if (!isRemoved(text.charCodeAt(i))) out += text[i];
   return out;
 }
 
 /** One line: each line break or tab becomes a space first, then the removed characters go, then space runs collapse. */
-export function oneLineField(text: string): string {
+export function oneLineField(given: string): string {
+  const text = withoutHidden(given);
   let out = '';
   let space = false;
   for (let i = 0; i < text.length; i++) {

@@ -2,9 +2,16 @@ import SwiftUI
 
 /// The switch of the desktop app: the label at the start of the line, and the switch at its end.
 struct DeskSwitch: ToggleStyle {
+  func makeBody(configuration: Configuration) -> some View { SwitchBody(configuration: configuration) }
+}
+
+private struct SwitchBody: View {
+  let configuration: ToggleStyleConfiguration
+  @FocusState private var isFocused: Bool
+  @State private var keyboard = KeyboardFocus.shared
   @Environment(\.accessibilityReduceMotion) private var reduce
 
-  func makeBody(configuration: Configuration) -> some View {
+  var body: some View {
     let isOn = configuration.isOn
     Button { configuration.isOn.toggle() } label: {
       HStack(spacing: 12) {
@@ -18,12 +25,15 @@ struct DeskSwitch: ToggleStyle {
             .padding(2)
         }
         .frame(width: 32, height: 18)
+        .ring(isFocused && keyboard.isUsed, radius: 9)
         .animation(Motion.pick(Motion.thumb, reduce: reduce), value: isOn)
       }
       .frame(minHeight: Theme.reach)
       .contentShape(.rect)
     }
     .buttonStyle(.plain)
+    .focused($isFocused)
+    .focusEffectDisabled()
     .accessibilityRepresentation { Toggle(isOn: configuration.$isOn) { configuration.label } }
   }
 }

@@ -136,7 +136,7 @@ function runInput(more: Partial<HostRunInput> = {}): HostRunInput {
     system: 'PERSONAL RUN SYSTEM',
     prompt: 'Job: look at the data.',
     addresses: [],
-    web: false,
+    reads: 'nothing',
     schema: RUN_SCHEMA,
     askAgain: 'Call StructuredOutput now.',
     maxTurns: 6,
@@ -372,9 +372,11 @@ describe.skipIf(BIN === undefined)('Personal on the real agent', () => {
               ],
             },
       );
-      expect(await runHost.run(runInput({ ...input, runId: 'run-5', web: true }))).toMatchObject({ error: 'no-web' });
+      expect(await runHost.run(runInput({ ...input, runId: 'run-5', reads: 'web' }))).toMatchObject({
+        error: 'no-web',
+      });
       await providers()!.select({ search: 'duckduckgo' });
-      const web = await runHost.run(runInput({ ...input, runId: 'run-4', web: true }));
+      const web = await runHost.run(runInput({ ...input, runId: 'run-4', reads: 'web' }));
       expect(web).toMatchObject({ outcome: 'completed', value: { result: 'failed' }, pages: [] });
       expect(said(seen.at(-1)!, 'mlx_web')).toBe(true);
 

@@ -54,16 +54,14 @@ struct PillPage: View {
   }
 }
 
-/// The ground of the pill and the panel on a page. Their own windows have glass there.
+/// The pill or the panel on a page, as it looks in its own window.
 struct FloatingGround<Content: View>: View {
   let radius: CGFloat
   @ViewBuilder let content: Content
 
   var body: some View {
-    let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
     content
-      .background(Theme.surface, in: shape)
-      .overlay { shape.strokeBorder(Theme.border).allowsHitTesting(false) }
+      .raised(radius: radius)
       .compositingGroup()
       .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
   }
@@ -86,25 +84,28 @@ private struct PlaceRow: View {
 
   var body: some View {
     let action = id.flatMap { id in app.settings.actions.first { $0.id == id } }
-    let check = ActionChoice.check
+    let choices =
+      app.settings.actions.filter { $0.isOffered || $0.id == id }.map(ActionChoice.action) + [.check]
+    let picked = choices.first { $0.id == id }
     let title = ["First", "Second", "Third"][place]
     SettingRow(
       title: title, detail: action.map { $0.isOffered ? nil : "\($0.shownName) is off on the page Actions." } ?? nil
     ) {
-      ChoiceMenu(
-        title: title, value: id == check.id ? check.name : action?.shownName ?? "Empty",
-        picked: Binding {
-          id
-        } set: {
-          app.settings.setPill($0, at: place)
-        }
+      SelectField(
+        title: title, value: picked?.name ?? "Empty", icon: picked?.symbol, tone: picked?.tone ?? .neutral,
+        search: "Find an action"
       ) {
-        ForEach(app.settings.actions.filter { $0.isOffered || $0.id == id }) { action in
-          Label(action.shownName, systemImage: action.symbol).tag(WritingAction.ID?.some(action.id))
-        }
-        Label(check.name, systemImage: check.symbol).tag(WritingAction.ID?.some(check.id))
-        Divider()
-        Text("Empty").tag(WritingAction.ID?.none)
+        [
+          MenuGroup(
+            choices.map { choice in
+              MenuRow(
+                id: choice.id, title: choice.name, icon: choice.symbol, tone: choice.tone, isPicked: choice.id == id
+              ) { app.settings.setPill(choice.id, at: place) }
+            }),
+          MenuGroup([
+            MenuRow(id: "", title: "Empty", isPicked: picked == nil) { app.settings.setPill(nil, at: place) }
+          ]),
+        ]
       }
     }
   }

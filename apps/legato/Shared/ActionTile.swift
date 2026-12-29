@@ -17,6 +17,19 @@ nonisolated extension WritingAction {
   }
 }
 
+/// ``IconTile`` with the drawing of Legato.
+struct ActionIconTile: View {
+  let symbol: String
+  @ScaledMetric(relativeTo: .body) private var side: CGFloat = 36
+
+  var body: some View {
+    LegatoIcon(symbol, size: 20)
+      .foregroundStyle(Tone.neutral.color)
+      .frame(width: side, height: side)
+      .background(Tone.neutral.fill, in: .rect(cornerRadius: 10, style: .continuous))
+  }
+}
+
 /// One action to start with a tap.
 struct ActionTile: View {
   let action: WritingAction
@@ -25,7 +38,7 @@ struct ActionTile: View {
   var body: some View {
     Button(action: start) {
       HStack(spacing: 10) {
-        Image(systemName: action.symbol).font(.ui(.subheadline)).iconColumn(24).foregroundStyle(Theme.secondary)
+        LegatoIcon(action.symbol, size: 18).iconColumn(24).foregroundStyle(Theme.secondary)
         Text(action.shownName).font(.ui(.subheadline, .medium)).foregroundStyle(Theme.foreground)
           .lines(2).multilineTextAlignment(.leading)
         Spacer(minLength: 0)

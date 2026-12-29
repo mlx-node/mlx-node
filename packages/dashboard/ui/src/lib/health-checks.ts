@@ -134,7 +134,7 @@ function cacheCheck(cache: CacheResponse | undefined): HealthCheck {
     to: '/cache',
   });
   const summary = combinedCacheSummary(cache);
-  if (summary === null) return row('neutral', NONE);
+  if (summary === null || cache?.turnsMissing != null) return row('neutral', NONE);
   const { health } = summary;
   if (health.writeErrors > 0 || health.writeErrorsTotal > 0) return row('danger', 'Refusing writes');
   if (health.corruptions > 0 || health.corruptionsTotal > 0) return row('danger', 'Corruption seen');

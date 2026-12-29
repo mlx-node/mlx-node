@@ -175,7 +175,7 @@ export function FontsSection(): ReactElement {
         settings={settings}
         list={list}
         onChange={change}
-        sample={<CodePanel code={FONTS.codeSample} />}
+        sample={<CodePanel code={FONTS.codeSample} language="typescript" ownText />}
       />
       <FontGroup
         role="ui"

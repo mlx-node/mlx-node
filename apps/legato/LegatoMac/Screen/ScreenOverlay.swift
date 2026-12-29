@@ -127,7 +127,7 @@ struct OverlayView: View {
   }
 }
 
-/// What to do, on glass over the picture.
+/// What to do, over the picture.
 private struct OverlayHint: View {
   let readAll: () -> Void
   let stop: () -> Void
@@ -135,23 +135,31 @@ private struct OverlayHint: View {
   var body: some View {
     HStack(spacing: 14) {
       HStack(spacing: 8) {
-        Image(systemName: "text.viewfinder").foregroundStyle(Theme.secondary).accessibilityHidden(true)
+        LegatoIcon("text.viewfinder").foregroundStyle(Theme.secondary)
         Text("Drag a frame around the text").font(.ui(.callout, .medium))
       }
       HStack(spacing: 8) {
-        Button("Whole screen (↩)", action: readAll).keyboardShortcut(.defaultAction)
+        Button(action: readAll) { words("Whole screen", "↩") }.keyboardShortcut(.defaultAction)
           .accessibilityLabel("Read the whole screen")
-        Button("Stop (esc)", action: stop).accessibilityLabel("Stop")
+        Button(action: stop) { words("Stop", "esc") }.accessibilityLabel("Stop")
       }
       .buttonStyle(.portato(.secondary, wide: false, scales: true))
     }
-    .padding(.leading, 16)
+    .padding(.leading, 18)
     .padding(.trailing, 8)
     .padding(.vertical, 8)
-    .card(radius: 14)
+    .environment(\.controlRadius, 12)
+    .raised(radius: Theme.cardRadius)
     .shadow(color: .black.opacity(0.25), radius: 16, y: 6)
     .fixedSize()
     .pointerStyle(.default)
+  }
+
+  private func words(_ name: String, _ keys: String) -> some View {
+    HStack(spacing: 8) {
+      Text(name)
+      QuietKeys(keys).foregroundStyle(Theme.tertiary)
+    }
   }
 }
 

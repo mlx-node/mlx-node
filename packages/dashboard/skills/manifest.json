@@ -90,13 +90,13 @@
       "files": [
         {
           "path": "skills/background-task/SKILL.md",
-          "sha256": "e10acc6b8059861f25afae723a1f5cdadd1903c18b47ddf83bc0c44513e02386",
-          "bytes": 1506
+          "sha256": "796de799731730103aa89939bdeeec775ffa87cd92e9f19ef0bdaeb6b093ad74",
+          "bytes": 1622
         },
         {
           "path": "skills/make-a-routine/SKILL.md",
-          "sha256": "66e0666f3b62339c126b060fc41ce2ae42dc1c8df57f657f1dcfd799253198b3",
-          "bytes": 1812
+          "sha256": "256e6781954de87ec2cc06f98c0c04a772d776fb473867d232636514b48bd952",
+          "bytes": 1902
         },
         {
           "path": "skills/plan-my-day/SKILL.md",

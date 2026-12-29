@@ -100,6 +100,7 @@ export class StateBoard {
       unread: works ? room.store.unread(UNREAD_MAX) : [],
       notSet: works ? this.parts.thread.notSet : null,
       engineElsewhere: core.deps.engineElsewhere() ? { allowed: notesElsewhere } : null,
+      sources: core.sources(),
       rev: { ...this.rev },
     };
   }

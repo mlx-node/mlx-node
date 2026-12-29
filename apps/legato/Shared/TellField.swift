@@ -36,7 +36,7 @@ struct TellField: View {
         }
         .padding(.vertical, Self.edge)
       Button(action: send) {
-        Image(systemName: "arrow.up").font(.ui(.subheadline, .bold))
+        LegatoIcon("arrow.up", size: Self.button * 0.56)
           .foregroundStyle(isEmpty ? Theme.tertiary : Theme.background)
           .frame(width: Self.button, height: Self.button)
           .background(isEmpty ? Theme.border : Theme.foreground, in: .circle)

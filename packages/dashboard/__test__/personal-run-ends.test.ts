@@ -39,7 +39,7 @@ const input = (more: Partial<HostRunInput> = {}): HostRunInput => ({
   system: 'PERSONAL RUN SYSTEM',
   prompt: 'Job',
   addresses: [],
-  web: false,
+  reads: 'nothing',
   schema: { type: 'object' },
   askAgain: 'Once more.',
   maxTurns: 6,
@@ -84,7 +84,7 @@ function played() {
   const host = {
     createSession: async (made: { run: { tap: RunTap } }) => {
       ({ tap } = made.run);
-      return { sessionId: 's-1', web: false };
+      return { sessionId: 's-1', web: false, accounts: { mail: false, messages: false, github: false } };
     },
     startTurn: (_id: string, text: string, _load: unknown, _files: unknown, options: { sendable(): boolean }) => {
       sent.push(text);

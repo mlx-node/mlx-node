@@ -41,9 +41,12 @@ enum MainMenu {
 
 extension NSMenuItem {
   /// An item with its own work.
-  static func with(_ title: String, key: String = "", action: @escaping () -> Void) -> NSMenuItem {
+  static func with(
+    _ title: String, image: NSImage? = nil, key: String = "", action: @escaping () -> Void
+  ) -> NSMenuItem {
     let work = MenuWork(action)
     let item = NSMenuItem(title: title, action: #selector(MenuWork.run), keyEquivalent: key)
+    item.image = image
     item.target = work
     // The target alone is weak.
     item.representedObject = work

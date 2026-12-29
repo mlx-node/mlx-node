@@ -10,7 +10,7 @@ import { DashboardApiError, mutate } from './api';
 import { fill } from './chat-strings';
 import { GMAIL } from './gmail-strings';
 import { GMAIL_ACCOUNTS_MAX, type GmailSignInPurpose, type GmailSignInReply, type GmailState } from './gmail-types';
-import { type ConnectFlow, type FlowOrigin, settleFlow, startedFlow, storeText } from './gmail-view';
+import { type ConnectFlow, type FlowOrigin, onWords, settleFlow, startedFlow, storeText } from './gmail-view';
 import { toast } from './toast';
 
 export interface ConnectSnapshot {
@@ -146,7 +146,11 @@ export function observeGmail(gmail: GmailState): void {
   if (flow !== snapshot.flow) set({ flow, reopening: false, note: null });
   if (done === null || done.kind === 'cancelled') return;
   const email = done.email ?? '';
-  if (done.kind === 'connected')
-    toast.success(fill(GMAIL.toastConnected, { email }), { description: GMAIL.toastConnectedText });
-  else toast.success(fill(GMAIL.toastSendAllowed, { email }));
+  if (done.kind === 'connected') {
+    // A new sign-in to an account keeps the switches the user had.
+    const account = gmail.accounts.find((one) => one.email === email);
+    const modes = account === undefined ? '' : onWords(account);
+    const description = modes === '' ? undefined : fill(GMAIL.toastConnectedText, { modes });
+    toast.success(fill(GMAIL.toastConnected, { email }), { description });
+  } else toast.success(fill(GMAIL.toastSendAllowed, { email }));
 }

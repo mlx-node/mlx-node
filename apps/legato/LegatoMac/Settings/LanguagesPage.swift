@@ -67,8 +67,14 @@ private struct LanguageRow: View {
 
   var body: some View {
     SettingRow(title: title, detail: detail) {
-      ChoiceMenu(title: title, value: picked.map(Languages.englishName) ?? none, picked: $picked) {
-        LanguageRows(none: none)
+      SelectField(title: title, value: picked.map(Languages.englishName) ?? none, search: "Find a language") {
+        [
+          MenuGroup([MenuRow(id: "", title: none, isPicked: picked == nil) { picked = nil }]),
+          MenuGroup(
+            LanguageChoices.all.map { language in
+              MenuRow.language(language.tag, language.name, isPicked: language.tag == picked) { picked = language.tag }
+            }),
+        ]
       }
     }
   }

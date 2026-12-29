@@ -57,10 +57,13 @@ enum AppList {
       .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
   }
 
-  nonisolated static func found(_ apps: [ExcludedApp], _ search: String, without known: [String]) -> [ExcludedApp] {
-    let search = search.trimmingCharacters(in: .whitespacesAndNewlines)
-    return apps.filter { app in
-      !known.contains(app.id) && (search.isEmpty || app.name.localizedStandardContains(search))
-    }
+  /// What a menu has: the `running` ones, and the others after them. An app that is in the list of the person already
+  /// is in neither.
+  nonisolated static func offers(_ running: [ExcludedApp], _ installed: [ExcludedApp], without known: [String])
+    -> (open: [ExcludedApp], others: [ExcludedApp])
+  {
+    let open = running.filter { !known.contains($0.id) }
+    let seen = Set(known + open.map(\.id))
+    return (open, installed.filter { !seen.contains($0.id) })
   }
 }

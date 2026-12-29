@@ -41,6 +41,7 @@ import {
   type IMessageSwitchesInput,
 } from '../../lib/imessage-types';
 import {
+  imessageOff,
   imessagePermissionSteps,
   imessageRemoteControlSummary,
   imessageRowModel,
@@ -53,7 +54,7 @@ import { toast } from '../../lib/toast';
 import { useJson } from '../../lib/use-api';
 import { useChatHost } from '../chat/use-chat-host';
 import rowStyles from './imessage-row.module.css';
-import { SwitchRow } from './integrations';
+import { InlineAction, SwitchRow } from './integrations';
 import styles from './integrations.module.css';
 
 const IMESSAGE_MARK = <MessageCircle size={18} strokeWidth={1.75} />;
@@ -146,16 +147,18 @@ function PermissionsChecklist(props: {
                   </Button>
                 ) : step.id === 'automation' ? (
                   <>
-                    <Button
-                      type="button"
-                      variant={step.primaryAction === 'prompt' ? 'secondary' : 'ghost'}
-                      size="sm"
-                      loading={promptBusy}
-                      disabled={disabled}
-                      onClick={() => props.onPrompt('automation')}
-                    >
-                      {IMESSAGE.allowAutomation}
-                    </Button>
+                    {step.status === 'granted' ? null : (
+                      <Button
+                        type="button"
+                        variant={step.primaryAction === 'prompt' ? 'secondary' : 'ghost'}
+                        size="sm"
+                        loading={promptBusy}
+                        disabled={disabled}
+                        onClick={() => props.onPrompt('automation')}
+                      >
+                        {IMESSAGE.allowAutomation}
+                      </Button>
+                    )}
                     <Button
                       type="button"
                       variant={step.primaryAction === 'open-settings' ? 'secondary' : 'ghost'}
@@ -169,16 +172,18 @@ function PermissionsChecklist(props: {
                   </>
                 ) : (
                   <>
-                    <Button
-                      type="button"
-                      variant={step.primaryAction === 'prompt' ? 'secondary' : 'ghost'}
-                      size="sm"
-                      loading={promptBusy}
-                      disabled={disabled}
-                      onClick={() => props.onPrompt('contacts')}
-                    >
-                      {IMESSAGE.allowContacts}
-                    </Button>
+                    {step.status === 'granted' ? null : (
+                      <Button
+                        type="button"
+                        variant={step.primaryAction === 'prompt' ? 'secondary' : 'ghost'}
+                        size="sm"
+                        loading={promptBusy}
+                        disabled={disabled}
+                        onClick={() => props.onPrompt('contacts')}
+                      >
+                        {IMESSAGE.allowContacts}
+                      </Button>
+                    )}
                     <Button
                       type="button"
                       variant={step.primaryAction === 'open-settings' ? 'secondary' : 'ghost'}
@@ -735,7 +740,7 @@ export function IMessageRow(): ReactElement {
       <ConnectorToggle
         label={label}
         ariaLabel={toggleAria(label, open)}
-        ok={state.status === 'ready' && state.permissions.automation === 'granted'}
+        ok={model.badge === IMESSAGE.badgeConnected}
         open={open}
         controls={detailsId}
         onToggle={() => setToggled(!open)}
@@ -748,6 +753,7 @@ export function IMessageRow(): ReactElement {
     const steps = imessagePermissionSteps(state.permissions);
     const useInChat = switchPending?.useInChat ?? state.useInChat;
     const useInWork = switchPending?.useInWork ?? state.useInWork;
+    const useInPersonal = switchPending?.useInPersonal ?? state.useInPersonal;
     const askBeforeWeb = switchPending?.askBeforeWeb ?? state.askBeforeWeb;
     const ready = state.status === 'ready';
     const canSync = ready || (state.status === 'error' && state.permissions.fullDiskAccess === 'granted');
@@ -761,9 +767,18 @@ export function IMessageRow(): ReactElement {
           <ConnectorChecks
             label={INTEGRATIONS.can}
             checks={CAPABILITIES}
-            layout={model.details === 'ready' ? 'line' : 'list'}
+            layout={model.details === 'ready' ? 'columns' : 'list'}
           />
         </div>
+        {ready && imessageOff(state) ? (
+          <InlineAction
+            text={IMESSAGE.offText}
+            label={IMESSAGE.turnOn}
+            ariaLabel={IMESSAGE.turnOnAria}
+            disabled={isRemoteSession || switchPending !== null}
+            onClick={() => writeSwitch({ useInChat: true, useInWork: true, useInPersonal: true })}
+          />
+        ) : null}
         <Rule />
         <PermissionsChecklist
           steps={steps}
@@ -797,6 +812,13 @@ export function IMessageRow(): ReactElement {
                 checked={useInWork}
                 disabled={isRemoteSession || switchPending !== null}
                 onChange={(next) => writeSwitch({ useInWork: next })}
+              />
+              <SwitchRow
+                title={IMESSAGE.useInPersonal}
+                note={IMESSAGE.useInPersonalNote}
+                checked={useInPersonal}
+                disabled={isRemoteSession || switchPending !== null}
+                onChange={(next) => writeSwitch({ useInPersonal: next })}
               />
               <SwitchRow
                 title={IMESSAGE.askBeforeWeb}

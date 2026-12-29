@@ -23,9 +23,13 @@ struct SuggestionCard: View {
           .fixedSize(horizontal: false, vertical: true)
           .frame(maxWidth: .infinity, alignment: .leading)
         if let close {
-          IconButton("Close", icon: "xmark", area: CGSize(width: 32, height: 32), action: close)
-            .font(.ui(.footnote, .medium)).foregroundStyle(Theme.tertiary)
-            .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
+          Button(action: close) {
+            LegatoIcon("xmark", size: 15).frame(width: 32, height: 32).contentShape(.rect)
+          }
+          .buttonStyle(.row)
+          .foregroundStyle(Theme.tertiary)
+          .accessibilityLabel("Close")
+          .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
         }
       }
       SuggestionReason(kind: kind, reason: reason).padding(.top, 8)
@@ -68,7 +72,7 @@ private struct KeepMenu: View {
         Button("Always keep “\(word)”", systemImage: "character.book.closed") { keep(word) }
       }
     } label: {
-      Image(systemName: "ellipsis").font(.ui(.body)).foregroundStyle(Theme.secondary)
+      LegatoIcon("ellipsis", size: 20).foregroundStyle(Theme.secondary)
         .frame(width: 44, height: 44, alignment: .leading).contentShape(.rect)
     }
     .accessibilityLabel("More")

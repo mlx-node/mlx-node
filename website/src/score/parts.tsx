@@ -1,15 +1,6 @@
+import { Explain, Translate } from '@/legato/icons';
 import { LegatoIcon } from '@/legato/Mark';
-import {
-  Check,
-  Camera,
-  FileText,
-  GitMerge,
-  Languages,
-  Lightbulb,
-  Image as Picture,
-  SquareTerminal,
-  Braces,
-} from 'lucide-react';
+import { Check, Camera, FileText, GitMerge, Image as Picture, SquareTerminal, Braces } from 'lucide-react';
 import type { ReactNode } from 'react';
 
 /** Where something stands on its staff, in percent of the staff's width: the start and the length. */
@@ -45,6 +36,9 @@ export interface Part {
   notes: Note[];
   slurs?: Slur[];
 }
+
+/** The models that take turns in the score, each with the mark of its maker. */
+export const MODELS = ['Qwen4-35B-A3B', 'Muse-Glimmer-30B', 'NemoChonk-Nano', 'Inkling-2-Mini', 'Hy4-flash'];
 
 const ICON = 32;
 const portato = <img src="/portato-icon.png" width={ICON} height={ICON} alt="" />;
@@ -125,7 +119,7 @@ export const PARTS: Part[] = [
       {
         id: 'coat',
         text: 'Bring a warm coat',
-        icon: <Languages {...glyph} />,
+        icon: <Translate size={15} />,
         tone: 'sky',
         places: { wide: [6, 20], middle: [4, 31], narrow: [2, 52] },
       },
@@ -138,7 +132,7 @@ export const PARTS: Part[] = [
       {
         id: 'explain',
         text: 'Explain “force majeure”',
-        icon: <Lightbulb {...glyph} />,
+        icon: <Explain size={15} />,
         tone: 'violet',
         places: { wide: [72, 24], middle: [64, 34] },
       },

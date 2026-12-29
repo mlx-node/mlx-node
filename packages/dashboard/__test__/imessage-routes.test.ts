@@ -541,11 +541,11 @@ describe('iMessage API routes through DashboardRuntime', () => {
     const swRes = await rt.call({
       method: 'PUT',
       path: '/api/imessage/switches',
-      body: { useInChat: true, useInWork: true, askBeforeWeb: false },
+      body: { useInChat: true, useInWork: true, useInPersonal: true, askBeforeWeb: false },
     });
     expect(swRes).toMatchObject({
       ok: true,
-      body: { useInChat: true, useInWork: true, askBeforeWeb: false },
+      body: { useInChat: true, useInWork: true, useInPersonal: true, askBeforeWeb: false },
     });
     expect((await rt.context.chat!.state()).imessage).toMatchObject({
       useInChat: true,
@@ -1817,6 +1817,96 @@ describe('ChatService + AgentHost + NoticeTracker + RemoteControl integration', 
     await until(() => shown().length >= 4, 5_000);
     expect(shown().map((n) => n.kind)).toEqual(['permission', 'imessage', 'permission', 'done']);
     watched.off();
+  }, 15_000);
+
+  it('sends a draft of Personal only for the Send of the user, and only when its chat made it', async () => {
+    const dir = makeTempDir('mlx-imsg-personal-');
+    const paths = chatPaths(join(dir, 'chat'));
+    const homeDir = join(dir, 'home');
+    const chatDb = join(homeDir, 'Library', 'Messages', 'chat.db');
+    createSyntheticChatDb(chatDb);
+    const mock = createMockExec();
+    const imessage = new IMessageService({
+      paths: {
+        settings: paths.imessage,
+        mirrorDb: paths.imessageMirror,
+        brokerDir: paths.imessageBroker,
+        drafts: paths.imessageDrafts,
+        chatDb,
+        homeDir,
+      },
+      platform: 'darwin',
+      execFile: mock.execFile,
+    });
+    imessageServices.push(imessage);
+    await imessage.start();
+    await imessage.setSwitches({ useInPersonal: true });
+
+    const target = { chatGuid: 'iMessage;-;+15551234567', handle: '+15551234567' };
+    const draft = (id: string): Json => ({
+      webCall: {
+        shape: 'use_tool',
+        id,
+        tool_name: 'mlx_imessage__send_message',
+        tool_input: { chat_id_or_handle: target.chatGuid, text: 'On my way!' },
+      },
+      onAllow: {
+        okayOutput: formatDraftText({ target: target.chatGuid, ...target, recipient: 'Alice', attachment: null }),
+      },
+    });
+    const END = [
+      { turnCompleted: { inputTokens: 10, outputTokens: 2 } },
+      { end: { stopReason: 'end_turn', meta: { structuredOutput: { result: 'silent', reason: 'x' } } } },
+    ];
+    const personal = new FakePersonal();
+    personal.accounts = { mail: false, messages: true, github: false };
+    const fake = fakeService('chat-basic', {
+      imessage,
+      personal,
+      mutate: (scenario) => {
+        scenario.personal = {
+          prompts: [{ steps: [draft('toolu_own'), { text: 'It waits.' }, ...END] }],
+          runs: [{ steps: [draft('toolu_run'), ...END] }],
+        };
+      },
+    });
+    fakeServices.push(fake);
+    const { threadHost, runHost } = fake.service;
+    const { conversationId: id } = await threadHost.create({ modelId: null, thinking: 'low', addresses: [] });
+    const view = page(fake.service, id);
+    await view.synced;
+    await threadHost.prompt(id, { text: 'Tell Alice', pasted: [], about: null }, null, false);
+    await view.ended(1);
+    view.off();
+    expect(mock.sends).toHaveLength(0);
+    const input = { target: target.chatGuid, ...target, text: 'On my way, really!', attachmentPath: null };
+    await expect(imessage.send(id, 'toolu_forged', input)).rejects.toMatchObject({ reason: 'not-found' });
+    expect(await imessage.send(id, 'toolu_own', input)).toMatchObject({ draft: { state: 'sent' } });
+    expect(mock.sends).toHaveLength(1);
+
+    // A background run may not draft, and nothing sends for a session of one.
+    let run = '';
+    await runHost.run({
+      runId: 'run-1',
+      modelId: 'qwen3.5-4b',
+      system: 'SYSTEM',
+      prompt: 'Job',
+      addresses: [],
+      reads: 'messages',
+      schema: { type: 'object' },
+      askAgain: 'Once more.',
+      maxTurns: 6,
+      maxMs: 20_000,
+      thinking: 'low',
+      signal: new AbortController().signal,
+      onSession: (session) => void (run = session),
+      onPrompt: () => {},
+      onText: () => {},
+      onStep: () => {},
+    });
+    expect(run).not.toBe('');
+    await expect(imessage.send(run, 'toolu_run', input)).rejects.toMatchObject({ reason: 'not-found' });
+    expect(mock.sends).toHaveLength(1);
   }, 15_000);
 
   it('RemoteControl hook runs a Chat turn via ChatService and sends the assistant reply back through Messages', async () => {

@@ -92,6 +92,7 @@ import type {
   TurnState,
 } from '../lib/chat-types';
 import { formatBytes, formatClock, formatCount } from '../lib/format';
+import { githubCallOf } from '../lib/github-tools';
 import { draftOf, gmailCallOf } from '../lib/gmail-tools';
 import { type RowWords, rowWords } from '../lib/helper-words';
 import { imessageCallOf, imessageDraftOf } from '../lib/imessage-tools';
@@ -161,6 +162,7 @@ import { HelperMarkLists, MarkLine } from './chat-permission-marks';
 import { MessageText, SENT_TEXT_STYLE } from './command-text';
 import { CompactionMark } from './compaction-mark';
 import { GithubText } from './github-text';
+import { GithubActivityRow } from './github-thread';
 import { GmailActivityRow, GmailDraftCard, GmailDraftsContext, useThreadDrafts } from './gmail-thread';
 import { RecapRow } from './history-mark';
 import {
@@ -1031,6 +1033,7 @@ const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
   const personal = personalCallOf(entry);
   const gmail = useMemo(() => gmailCallOf(entry), [entry]);
   const imessage = useMemo(() => imessageCallOf(entry), [entry]);
+  const github = useMemo(() => githubCallOf(entry), [entry]);
   const browser = useMemo(() => browserCallOf(entry), [entry]);
   const web = useMemo(() => webCallOf(entry), [entry]);
   const work = useMemo(() => (mode === 'work' ? workCallOf(entry, folder) : null), [mode, entry, folder]);
@@ -1066,6 +1069,12 @@ const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
     return (
       <EntryAnchor at={at}>
         <IMessageActivityRow entry={entry} call={imessage.call} result={imessage.result} live={props.live} />
+      </EntryAnchor>
+    );
+  if (github !== null)
+    return (
+      <EntryAnchor at={at}>
+        <GithubActivityRow entry={entry} call={github.call} result={github.result} live={props.live} />
       </EntryAnchor>
     );
   if (browser !== null)

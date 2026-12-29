@@ -171,7 +171,7 @@ Sidebar (drag right, or the menu button)     Page
 | Long press on a page in the sidebar       | Remove from this iPhone                                                                      |
 | Long press on a view in an answer         | Open as a page, and the menu of the answer                                                   |
 | The permission sheet                      | The "never allow" rules                                                                      |
-| An email draft                            | Edit, Send, Discard                                                                          |
+| An email draft, in Chat, Work, Personal   | Edit, Send, Discard                                                                          |
 | Settings                                  | Max output tokens of the open computer, for Chat and Work                                    |
 | Web search ("+" menu or Settings)         | The search provider, Firecrawl on or off, a new API key for Exa, DeepSeek, Brave, Firecrawl  |
 | A card in Personal                        | Answer, Done, Later, Less of this, read the report. Turn on, Change or Not now a proposal    |
@@ -290,6 +290,9 @@ PersonalStore ──► /api/personal/*  and the event `personal` of the compute
   stream does not ask for views (`ThreadStore.hasViews`), its rows have no `UiAct`, and a `ui` fence is a code block that
   Copy keeps.
 - The computer can have trouble with the data of Personal. The page then says it, and Turn off still works.
+- Personal's `gmail_draft` is the same card as in Chat, and a `mlx_github` call is a tool row with the GitHub mark. A
+  draft of iMessage has no card on the phone, and its row says to send it on the computer. What a job reads (mail, messages, GitHub too) shows in words; the phone
+  has no control to change it.
 - `GET /api/personal/state` answers 404 on an older computer, and the page says to update Portato there.
 - What the phone does not have: the settings of Personal, the Activity page, a search in the thread, new routines,
   monitors and tasks without words, and Delete everything, which the computer refuses to every paired device. A new

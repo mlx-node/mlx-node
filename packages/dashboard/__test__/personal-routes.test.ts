@@ -502,6 +502,10 @@ describe('a job', () => {
     ['a folder and the web', { ...watching, target: folder, reads: 'web' }],
     ['a routine that watches a page', { ...job, target: page }],
     ['a reminder that reads the web', { ...job, kind: 'reminder', task: '' }],
+    ['a reminder that reads mail', { ...job, kind: 'reminder', task: '', reads: 'mail' }],
+    ['a page and mail', { ...watching, reads: 'mail' }],
+    ['a page and the messages', { ...watching, reads: 'messages' }],
+    ['a folder and GitHub', { ...watching, target: folder, reads: 'github' }],
   ];
 
   it.each(CANNOT_WORK)('refuses %s, and the preview says so', async (_what, input) => {
@@ -511,6 +515,18 @@ describe('a job', () => {
     expect(personal.called).toEqual([]);
     const preview = await ask(personal, 'POST /jobs/preview', input);
     expect(preview).toMatchObject({ ok: true, body: { problem: added.ok ? '' : added.message } });
+  });
+
+  it('reads one account, and nothing that the app does not know', async () => {
+    const personal = side();
+    for (const reads of ['mail', 'messages', 'github'] as const) {
+      expect(await ask(personal, 'POST /jobs', { ...job, reads })).toMatchObject({ ok: true });
+      expect(personal.called.at(-1)).toEqual(['addJob', { ...job, reads }]);
+    }
+    for (const reads of ['calendar', 'mail,web', ['mail'], '']) {
+      expect(await ask(personal, 'POST /jobs', { ...job, reads })).toMatchObject({ ok: false });
+    }
+    expect(personal.called).toHaveLength(3);
   });
 
   it('needs words for the agent, but the preview does not wait for them', async () => {

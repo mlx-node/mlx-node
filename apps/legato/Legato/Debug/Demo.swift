@@ -98,6 +98,7 @@
       case "rules": (app.tab, app.settingsPath) = (.settings, [.rules])
       case "keyboard": (app.tab, app.settingsPath) = (.settings, [.keyboard])
       case "privacy": (app.tab, app.settingsPath) = (.settings, [.privacy])
+      case "licenses": (app.tab, app.settingsPath) = (.settings, [.licenses])
       case "setup-keyboard": app.setupStep = .keyboard
       case "setup-translate": app.setupStep = .translate
       default: break

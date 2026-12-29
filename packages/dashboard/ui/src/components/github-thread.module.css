@@ -1,0 +1,126 @@
+.body {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-3);
+}
+
+.body p {
+  margin: 0;
+}
+
+.section {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-1-5);
+}
+
+.sectionHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
+
+.sectionNote {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.list {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.row {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+/* One line box tall, so it sits on the first line. */
+.icon {
+  width: 0.875rem;
+  height: calc(var(--leading-body) * 1em);
+  flex: none;
+  color: var(--text-muted);
+}
+
+.icon[data-tone='success'] {
+  color: var(--success);
+}
+
+.icon[data-tone='violet'] {
+  color: var(--tone-violet);
+}
+
+.icon[data-tone='danger'] {
+  color: var(--danger);
+}
+
+.icon[data-tone='warning'] {
+  color: var(--warning);
+}
+
+.text {
+  display: grid;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.title {
+  color: var(--foreground);
+}
+
+.title[data-strong] {
+  font-weight: 500;
+}
+
+.meta {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  column-gap: var(--space-2);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.link {
+  color: var(--text-secondary);
+}
+
+.about {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.block {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-1);
+}
+
+.blockHead {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-1) var(--space-3);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.blockBy {
+  color: var(--foreground);
+  font-weight: 500;
+}

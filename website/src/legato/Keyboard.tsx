@@ -1,16 +1,7 @@
-import {
-  ArrowBigUp,
-  ArrowRight,
-  ChevronLeft,
-  Delete,
-  Globe,
-  Keyboard as Keys,
-  Mic,
-  RotateCw,
-  Sparkles,
-} from 'lucide-react';
+import { ArrowBigUp, ArrowRight, ChevronLeft, Delete, Globe, Keyboard as Keys, Mic, Sparkles } from 'lucide-react';
 import type { ReactNode } from 'react';
 
+import { Again } from './icons';
 import styles from './Keyboard.module.css';
 import { LegatoMark } from './Mark';
 import { Diff } from './Panel';
@@ -123,7 +114,7 @@ export function AnswerButtons() {
   return (
     <span className={styles.line}>
       <span className={styles.button}>
-        <RotateCw size={18} strokeWidth={1.7} />
+        <Again size={20} />
       </span>
       <span className={styles.button}>Copy</span>
       <span className={`${styles.button} ${styles.main}`}>Replace</span>

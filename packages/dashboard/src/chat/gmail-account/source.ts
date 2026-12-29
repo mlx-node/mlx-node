@@ -1,5 +1,6 @@
 /** What the agent hosts need from Gmail. Every member but `fresh` reads memory only. */
 
+import type { KeyUse } from '../key-use.js';
 import type { ChatMode } from '../types.js';
 
 export interface GmailSource {
@@ -12,8 +13,11 @@ export interface GmailSource {
   accounts(mode: ChatMode): string[];
   /** The host's socket path or pipe `mlx_gmail` asks for reads; '' until it is listening. */
   readonly endpoint: string;
-  /** A new key for one session of `mode` (its `mlx_gmail` env), or null while Gmail is off for it. */
-  issueKey(mode: ChatMode): string | null;
+  /**
+   * A new key for one session of `mode` (its `mlx_gmail` env), or null while Gmail is off for it. A key of a background
+   * run makes no draft.
+   */
+  issueKey(mode: ChatMode, use?: KeyUse): string | null;
   /** The session's `mlx_gmail` is gone: its key reads nothing more. */
   revokeKey(key: string | null): void;
   /**

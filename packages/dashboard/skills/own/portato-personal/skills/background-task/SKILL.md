@@ -15,6 +15,7 @@ A task runs once, without the user. The user gets a message with a report when i
 3. Choose "reads". A task has one source, never both:
    - web: search and read public pages. It does not see the user's notes, so put what it needs into "task". Leave out private details that a search does not need.
    - private: the user's notes, jobs and earlier talks.
+   - mail, messages, github: only if your tools list them for "reads". The task reads that one source, not the web.
    - nothing: it only writes.
 4. Start it:
    {"tool_name": "mlx_personal__task_start", "tool_input": {"title": "<2 to 5 words>", "task": "<text>", "reads": "web"}}

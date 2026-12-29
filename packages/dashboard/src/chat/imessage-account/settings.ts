@@ -1,7 +1,7 @@
 /**
- * `ROOT/imessage.json` (0600): the iMessage integration switches (`useInChat`, `useInWork`, `askBeforeWeb`) and
- * remote-control configuration (`mode`, `selfChatGuid`, `allowedHandles`, `triggerPrefix`, `debounceMs`,
- * `targetAgent`). A missing or unreadable file reads as the safe defaults (disabled everywhere, `askBeforeWeb: true`,
+ * `ROOT/imessage.json` (0600): the iMessage integration switches (`useInChat`, `useInWork`, `useInPersonal`,
+ * `askBeforeWeb`) and remote-control configuration (`mode`, `selfChatGuid`, `allowedHandles`, `triggerPrefix`,
+ * `debounceMs`, `targetAgent`). A missing or unreadable file reads as the safe defaults (disabled everywhere, `askBeforeWeb: true`,
  * remote control off in `self-only` mode).
  */
 
@@ -30,6 +30,7 @@ export interface IMessageSettings {
   version: 1;
   useInChat: boolean;
   useInWork: boolean;
+  useInPersonal: boolean;
   askBeforeWeb: boolean;
   remoteControl: IMessageRemoteControlConfig;
 }
@@ -51,6 +52,7 @@ export function defaultIMessageSettings(): IMessageSettings {
     version: 1,
     useInChat: false,
     useInWork: false,
+    useInPersonal: false,
     askBeforeWeb: true,
     remoteControl: defaultIMessageRemoteControl(),
   };
@@ -162,6 +164,7 @@ export function parseIMessageSettings(text: string): IMessageSettings {
     version: 1,
     useInChat: r.useInChat === true,
     useInWork: r.useInWork === true,
+    useInPersonal: r.useInPersonal === true,
     askBeforeWeb: r.askBeforeWeb !== false,
     remoteControl: sanitizeRemoteControlConfig(r.remoteControl),
   };
@@ -180,6 +183,7 @@ export async function writeIMessageSettings(path: string, settings: IMessageSett
     version: 1,
     useInChat: settings.useInChat === true,
     useInWork: settings.useInWork === true,
+    useInPersonal: settings.useInPersonal === true,
     askBeforeWeb: settings.askBeforeWeb !== false,
     remoteControl: sanitizeRemoteControlConfig(settings.remoteControl),
   };

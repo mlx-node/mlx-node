@@ -1,7 +1,7 @@
 /**
- * The HTTP layer of the link lookups. Every request goes to `https://api.github.com` only, with the token in its
- * `Authorization` header and nowhere else; a redirect is followed by hand, for a GET, at most twice, and only to
- * api.github.com. One deadline covers connect, headers and body of every hop.
+ * The HTTP layer of the link lookups and of the reads for Personal. Every request goes to `https://api.github.com`
+ * only, with the token in its `Authorization` header and nowhere else; a redirect is followed by hand, for a GET, at
+ * most twice, and only to api.github.com. One deadline covers connect, headers and body of every hop.
  */
 
 import { redactDeep } from '../chat/redact.js';
@@ -30,6 +30,8 @@ export interface ApiRequest {
   body?: string;
   token: string;
   timeoutMs: number;
+  /** Aborting ends the request: it answers `ok: false`. */
+  signal?: AbortSignal;
 }
 
 /** `https://api.github.com/…` on the default port, with no user or password. */
@@ -98,7 +100,8 @@ async function readCapped(response: Response, max: number): Promise<string | nul
 
 /** One request, never throwing: the answer's status, headers and JSON body (null when it does not read). */
 export async function apiCall(fetchFn: GhFetch, url: URL, request: ApiRequest): Promise<ApiReply> {
-  const signal = AbortSignal.timeout(request.timeoutMs);
+  const deadline = AbortSignal.timeout(request.timeoutMs);
+  const signal = request.signal === undefined ? deadline : AbortSignal.any([request.signal, deadline]);
   let current = url;
   for (let hop = 0; ; hop += 1) {
     if (!isApiUrl(current)) return { ok: false };

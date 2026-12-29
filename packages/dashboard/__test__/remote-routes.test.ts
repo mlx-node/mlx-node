@@ -1256,6 +1256,18 @@ describe('createRemoteScopedRuntime', () => {
     expect(forwarded).toHaveLength(7);
   });
 
+  it('lets a peer switch mail for Personal, and keeps the switches of GitHub and iMessage on the host', async () => {
+    const { stub, forwarded } = makeStubRuntime();
+    const scoped = createRemoteScopedRuntime(stub);
+    const put = (path: string) => scoped.call({ method: 'PUT', path, body: { useInPersonal: true } });
+    expect(await put('/api/gmail/switches')).toMatchObject({ ok: true });
+    expect(forwarded).toHaveLength(1);
+    for (const path of ['/api/github/switches', '/api/github/switches/', '/api/imessage/switches']) {
+      expect(await put(path), path).toMatchObject({ ok: false, code: 'E_FORBIDDEN', status: 403 });
+    }
+    expect(forwarded).toHaveLength(1);
+  });
+
   it('blocks every /api/onepassword route: a peer can neither read nor press Connect on the host', async () => {
     const { stub, forwarded } = makeStubRuntime();
     const scoped = createRemoteScopedRuntime(stub);

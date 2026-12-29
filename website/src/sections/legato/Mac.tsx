@@ -1,4 +1,4 @@
-import { Answer, Languages, Panel, Pill } from '@/legato/Panel';
+import { Answer, Language, Languages, MoreModels, Panel, Pill } from '@/legato/Panel';
 import { SHORT } from '@/legato/sample';
 import { FactTable, type FactColumn } from '@/ui/FactTable';
 import { Keys } from '@/ui/Keys';
@@ -89,20 +89,21 @@ export default function LegatoMac() {
           <Cell
             className={styles.tall}
             title="Compare the answers"
-            text="Ask up to three more models with one press, and take the answer you like. Each card says which model wrote it, and where that model runs."
+            text="Ask up to three more models with one press, and take the answer you like. Each answer says which model wrote it, and where that model runs."
             label="A Legato panel for Shorten with four answers: from Qwen4-35B-A3B on this Mac, Claude Sonnet 5.6, GPT-6.1 Terra and Gemini Helium."
           >
             <Panel action="shorten" source="Hi Sam, I went to the store yesterday but they were closed." compare>
-              <Answer>{SHORT}</Answer>
-              <Answer model="Claude Sonnet 5.6, Anthropic" cloud replace>
+              <Answer kind="rewrite">{SHORT}</Answer>
+              <Answer kind="rewrite" model="Claude Sonnet 5.6, Anthropic" cloud replace>
                 Hi Sam, the store was closed. What&apos;s the address? I&apos;ll go again tomorrow.
               </Answer>
-              <Answer model="GPT-6.1 Terra, OpenAI" cloud replace>
+              <Answer kind="rewrite" model="GPT-6.1 Terra, OpenAI" cloud replace>
                 Hi Sam, the store was closed yesterday. Could you send its address? I&apos;ll try again tomorrow.
               </Answer>
-              <Answer model="Gemini Helium, Google" cloud replace>
+              <Answer kind="rewrite" model="Gemini Helium, Google" cloud replace>
                 Hi Sam, no luck at the store yesterday. Can you send the address so I can go back tomorrow?
               </Answer>
+              <MoreModels />
             </Panel>
           </Cell>
           <Cell
@@ -128,16 +129,10 @@ export default function LegatoMac() {
               <i />
             </div>
             <div className={styles.under}>
-              <Panel
-                action="translate"
-                source="フェリーのりば 最終便 18:40"
-                languages={
-                  <Languages from="Japanese">
-                    <span>English</span>
-                  </Languages>
-                }
-                copy
-              >
+              <Panel action="translate" source="フェリーのりば 最終便 18:40" copy>
+                <Languages from="Japanese">
+                  <Language>English</Language>
+                </Languages>
                 <Answer>Ferry terminal. Last boat 18:40.</Answer>
               </Panel>
             </div>

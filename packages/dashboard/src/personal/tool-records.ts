@@ -6,7 +6,7 @@ import { inParts } from './job-data.js';
 import { storedOutput } from './output.js';
 import { nextTime, planLabel } from './plan.js';
 import type { JobRow, MessageRow } from './ports.js';
-import { answer, numberArg, refuse, textArg, type ToolContext } from './tool-context.js';
+import { answer, mayNotShow, numberArg, refuse, type Shown, textArg, type ToolContext } from './tool-context.js';
 import { jobOf, LIVE_STATES, localText, reminderCard, sameWords, whenLine } from './tool-jobs.js';
 import { quoted } from './tool-text.js';
 import { wantsSwitch, wantsSwitchOf } from './tool-wish.js';
@@ -31,7 +31,10 @@ export function jobsList(ctx: ToolContext & { isPaused: boolean }): string {
   const live = IN_ORDER.flatMap((state) =>
     jobs.filter((job) => job.state === state).sort((a, b) => (a.nextAt ?? Infinity) - (b.nextAt ?? Infinity)),
   );
-  const ended = ctx.store.endedJobs(ENDED_SHOWN).map((job) => `${jobHead(ctx, job)} ${quoted(job.title)}`);
+  const over = ctx.store.endedJobs(ENDED_SHOWN);
+  const kept = mayNotShow(ctx, { jobs: [...jobs, ...over].map((job) => job.id) });
+  if (kept !== null) return kept;
+  const ended = over.map((job) => `${jobHead(ctx, job)} ${quoted(job.title)}`);
   const { brief } = ctx.settings;
   const days = brief.days === 'daily' ? 'every day' : 'weekdays';
   return answer(
@@ -100,6 +103,8 @@ export function jobSet(ctx: ToolContext, args: PersonalArgs): string {
   }
   const job = jobOf(ctx.store, id) ?? jobByTitle(ctx, id);
   if (job === null) return refuse('not-found', 'No job has that id. Call jobs_list and use an id from its result.');
+  const kept = mayNotShow(ctx, { jobs: [job.id] });
+  if (kept !== null) return kept;
   if (!wantsSwitch(ctx, job.title)) {
     return notAsked(
       `the user can write what to do with it and name it, ${quoted(job.title)}, or use its switch on the Routines page`,
@@ -272,13 +277,13 @@ function setAnswer(
 
 /** What still runs beside the job that was just stopped, for the answer to the user. */
 function stillOn(ctx: ToolContext, but: string | null): string {
-  const titles = ctx.store
-    .jobs({ states: ['on'] })
-    .filter((job) => job.id !== but)
-    .map((job) => quoted(job.title, 60));
+  const jobs = ctx.store.jobs({ states: ['on'] }).filter((job) => job.id !== but);
+  // A title with text of an account is only counted: nobody asked for it here.
+  const open = jobs.filter((job) => ctx.deps.isSealedJob?.(job.id) !== true);
+  const titles = open.map((job) => quoted(job.title, 60));
   if (ctx.deps.settings().brief.on) titles.push('the morning brief');
-  if (titles.length === 0) return 'Nothing else is on.';
-  const more = titles.length - STILL_SHOWN;
+  if (titles.length === 0) return jobs.length === 0 ? 'Nothing else is on.' : `Still on: ${jobs.length} more.`;
+  const more = titles.length - STILL_SHOWN + jobs.length - open.length;
   return `Still on: ${titles.slice(0, STILL_SHOWN).join(', ')}${more > 0 ? ` and ${more} more` : ''}.`;
 }
 
@@ -293,11 +298,19 @@ export function activityRead(ctx: ToolContext, args: PersonalArgs): string {
     words === undefined ? startOfDay(addDays(dateIn(clock.now, clock.zone), -1), clock.zone) : readSince(words, clock);
   if (since === null) return refuse('day', 'Write "since" as today, yesterday, -7d or a date such as 2026-12-20.');
   const max = numberArg(args, 'max') ?? ACTIVITY_ITEMS;
-  const items = store.activity({ limit: max }).filter((item) => item.at >= since);
+  const items = store
+    .activity({ limit: max })
+    .filter((item) => item.at >= since)
+    .slice(0, max);
+  const kept = mayNotShow(ctx, {
+    jobs: items.map(({ run, looks }) => run?.jobId ?? looks?.jobId ?? null),
+    runs: items.flatMap(({ run }) => run?.id ?? []),
+  });
+  if (kept !== null) return kept;
   return answer(
-    { kind: 'activity', count: Math.min(items.length, max) },
+    { kind: 'activity', count: items.length },
     items.length === 0 ? 'Nothing happened since then.' : `Newest first. ${DATA_NOTE}`,
-    ...items.slice(0, max).map((item) => `- ${momentLabel(item.at, clock.zone)}, ${itemWords(ctx, item)}`),
+    ...items.map((item) => `- ${momentLabel(item.at, clock.zone)}, ${itemWords(ctx, item)}`),
     items.length === 0 ? null : 'For the whole text call activity_read with one id.',
   );
 }
@@ -332,6 +345,8 @@ function activityDetail(ctx: ToolContext, given: string, part: number): string {
     .replace(/^[\s"'[(#]+|[\s"'\]).,]+$/g, '')
     .replace(/^(?:run|message|job):/i, '')
     .toLowerCase();
+  const kept = mayNotShow(ctx, shownWith(ctx, id));
+  if (kept !== null) return kept;
   const text = detailText(ctx, id);
   if (text === null) {
     return refuse(
@@ -349,6 +364,16 @@ function activityDetail(ctx: ToolContext, given: string, part: number): string {
     shown,
     part < parts.length ? `For more call activity_read with the same id and "part": ${part + 1}.` : null,
   );
+}
+
+/** The records that the text of {@link detailText} has words of. */
+function shownWith({ store }: ToolContext, id: string): Shown {
+  const message = id.startsWith('m_') ? store.message(id) : null;
+  if (message !== null) return { messages: [message] };
+  const run = id.startsWith('r_') ? store.run(id) : null;
+  if (run !== null) return { jobs: [run.jobId], runs: [run.id] };
+  if (!id.startsWith('j_')) return {};
+  return { jobs: [id], runs: store.runsOf(id, RUNS_SHOWN).map((row) => row.id) };
 }
 
 function detailText(ctx: ToolContext, id: string): string | null {

@@ -23,7 +23,11 @@ struct RowGroup<Rows: View, Note: View>: View {
 }
 
 struct RowLine: View {
-  var body: some View { Divider().overlay(Theme.border) }
+  #if os(macOS)
+    var body: some View { Theme.borderSubtle.frame(height: 1).accessibilityHidden(true) }
+  #else
+    var body: some View { Divider().overlay(Theme.border) }
+  #endif
 }
 
 extension View {
@@ -46,6 +50,12 @@ struct ButtonRow: View {
   var tone = Theme.foreground
   let act: () -> Void
 
+  #if os(macOS)
+    private static let icon: CGFloat = 16
+  #else
+    private static let icon: CGFloat = 18
+  #endif
+
   init(_ title: String, symbol: String, tone: Color = Theme.foreground, act: @escaping () -> Void) {
     self.title = title
     self.symbol = symbol
@@ -56,7 +66,7 @@ struct ButtonRow: View {
   var body: some View {
     Button(action: act) {
       HStack(spacing: 12) {
-        Image(systemName: symbol).iconColumn(22)
+        LegatoIcon(symbol, size: Self.icon).iconColumn(22)
         Text(title)
       }
       .foregroundStyle(tone)

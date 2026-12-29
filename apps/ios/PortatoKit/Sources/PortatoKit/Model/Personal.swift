@@ -238,8 +238,8 @@ public enum MonitorTarget: Sendable, Equatable {
   }
 }
 
-/// What a run may read beside its own data. Never two of them.
-public enum JobReads: String, Sendable { case web, `private`, nothing }
+/// What a run may read beside its own data: one thing only.
+public enum JobReads: String, Sendable { case web, `private`, mail, messages, github, nothing }
 
 /// Where a result goes: a message, the next brief, or the Activity page of the computer only.
 public enum JobDelivery: String, Sendable { case message, brief, log }

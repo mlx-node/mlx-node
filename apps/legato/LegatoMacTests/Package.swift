@@ -16,7 +16,7 @@ let package = Package(
       ],
       exclude: [
         "Design/Keyboard.swift", "Design/KeyboardFold.swift", "Design/ModelMark.swift", "Shared/AppFonts.swift",
-        "Shared/TextSheet.swift", "Shared/TranslateNote.swift",
+        "Shared/Lucide-ISC.txt", "Shared/TextSheet.swift", "Shared/TranslateNote.swift",
       ],
       swiftSettings: [.defaultIsolation(MainActor.self), .enableUpcomingFeature("NonisolatedNonsendingByDefault")]),
     .testTarget(

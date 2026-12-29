@@ -11,7 +11,7 @@
  * the Password book (never a value), and `personal/`, which holds the store of Personal beside the home of its agent
  * ({@link personalPaths}); any other chat text is written only by the agent, into its own home
  * `chat-agent/`. No Google token is ever written here: `gmail/` holds only the local
- * socket `mlx_gmail` asks, and `logins/` only the local socket `mlx_logins` asks.
+ * socket `mlx_gmail` asks, `logins/` only the one `mlx_logins` asks, and `github/` only the one `mlx_github` asks.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -84,6 +84,10 @@ export interface ChatPaths {
   gmailBroker: string;
   /** Gmail: what became of the drafts of a conversation and its forks (`gmail-account/drafts.ts`), mode 0600. */
   gmailDrafts: string;
+  /** GitHub: the switch for Personal (`github-account/settings.ts`), mode 0600. */
+  github: string;
+  /** GitHub: the 0700 folder of the local socket `mlx_github` asks (`github-account/broker.ts`); no token. */
+  githubBroker: string;
   /** iMessage: switches and remote-control config (`imessage-account/settings.ts`), mode 0600. */
   imessage: string;
   /** iMessage: 0700 folder holding the local FTS5 mirror DB and broker socket folder. */
@@ -151,6 +155,8 @@ export function chatPaths(root: string = defaultChatRoot()): ChatPaths {
     gmail: join(root, 'gmail.json'),
     gmailBroker: join(root, 'gmail'),
     gmailDrafts: join(root, 'gmail-drafts'),
+    github: join(root, 'github.json'),
+    githubBroker: join(root, 'github'),
     imessage: join(root, 'imessage.json'),
     imessageDir: join(root, 'imessage'),
     imessageMirror: join(root, 'imessage', 'mirror.sqlite'),

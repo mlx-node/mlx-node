@@ -1,96 +1,102 @@
-import AppKit
 import LegatoKit
 import SwiftUI
 
 /// The action, the last texts, the pin and the close button.
 struct PanelHeader: View {
   let model: PanelModel
+  let entrance: PanelEntrance
   let close: () -> Void
 
   var body: some View {
-    HStack(spacing: 2) {
-      if model.page == .recent {
-        Button { model.page = .work } label: {
-          HStack(spacing: 6) {
-            Image(systemName: "chevron.backward").font(.ui(.footnote, .medium)).foregroundStyle(Theme.secondary)
-            Text("Last texts").font(.ui(.body, .medium))
+    HStack(spacing: 0) {
+      ZStack(alignment: .leading) {
+        if model.page == .recent {
+          Button { model.page = .work } label: {
+            HStack(spacing: 8) {
+              LegatoIcon("chevron.backward").foregroundStyle(Theme.secondary)
+              Text("Last texts").font(.ui(.body, .medium))
+            }
+            .padding(.horizontal, 10)
+            .frame(minHeight: 32)
           }
-          .padding(.horizontal, 8)
-          .frame(minHeight: Theme.reach)
-          .contentShape(.rect)
+          .buttonStyle(.quiet())
+          .accessibilityHint("Goes back")
+          .transition(.swap)
+        } else {
+          ActionMenu(model: model, entrance: entrance).transition(.swap)
         }
-        .buttonStyle(.row)
-        .accessibilityHint("Goes back")
-      } else {
-        ActionMenu(model: model)
       }
       Spacer(minLength: 8)
-      if model.page == .work, !model.recent.isEmpty {
-        PanelIcon("Last texts", icon: "clock.arrow.circlepath") { model.page = .recent }
+      GlideArea(radius: 10) {
+        HStack(spacing: 0) {
+          if model.page == .work, !model.recent.isEmpty {
+            PanelIcon("Last texts", icon: "clock.arrow.circlepath") { model.page = .recent }.transition(.opacity)
+          }
+          PinIcon(model: model)
+          PanelIcon("Close", icon: "xmark", keys: "esc", act: close)
+        }
       }
-      PanelIcon(
-        model.isPinned ? "Unpin" : "Keep open", icon: model.isPinned ? "pin.fill" : "pin",
-        tint: model.isPinned ? Theme.foreground : Theme.secondary
-      ) { model.isPinned.toggle() }
-      .accessibilityAddTraits(model.isPinned ? .isSelected : [])
-      PanelIcon("Close", icon: "xmark", keys: "esc", act: close)
+      .opacity(entrance.shown)
     }
-    .motion(Motion.fast, value: model.page)
+    .padding(.horizontal, 8)
+    .padding(.top, 8)
+    .padding(.bottom, 2)
+  }
+}
+
+/// The pin keeps its line, and only its solid part comes and goes.
+private struct PinIcon: View {
+  let model: PanelModel
+
+  var body: some View {
+    let isOn = model.isPinned
+    PanelIcon(
+      isOn ? "Unpin" : "Keep open", icon: "pin", part: "pin", tint: isOn ? Theme.foreground : Theme.secondary
+    ) {
+      model.isPinned.toggle()
+    } over: {
+      LegatoIcon("pin.fill").scaleEffect(isOn ? 1 : 0.6).opacity(isOn ? 1 : 0)
+    }
+    .motion(Motion.snappy, value: isOn)
+    .accessibilityAddTraits(isOn ? .isSelected : [])
   }
 }
 
 /// All actions, with their keys.
 private struct ActionMenu: View {
   let model: PanelModel
+  let entrance: PanelEntrance
   @Environment(DeskModel.self) private var app
 
   var body: some View {
     if let choice = model.choice {
-      Menu {
-        ForEach(Array(model.choices.enumerated()), id: \.element.id) { place, item in
-          let row = Toggle(isOn: Binding(get: { item.id == choice.id }, set: { _ in model.pick(item) })) {
-            Label { Text(item.name) } icon: { Image(nsImage: .symbol(item.symbol, item.tone)) }
-          }
-          if place < 9 {
-            row.keyboardShortcut(KeyEquivalent(Character("\(place + 1)")), modifiers: .command)
-          } else {
-            row
-          }
+      DeskMenu(title: "Action", value: choice.name, groups: { groups(choice) }) { isOpen in
+        HStack(spacing: 8) {
+          HeadLabel(choice: choice, entrance: entrance)
+          MenuChevron(isOpen: isOpen).opacity(entrance.shown)
         }
-        Divider()
-        Button("Change the actions") { app.showSettings(.actions) }
-      } label: {
-        HStack(spacing: 7) {
-          Image(systemName: choice.symbol).foregroundStyle(choice.tone.color)
-            .contentTransition(.symbolEffect(.replace))
-          Text(choice.name).font(.ui(.body, .medium)).multilineTextAlignment(.leading)
-          Image(systemName: "chevron.down").font(.ui(.caption2, .medium)).foregroundStyle(Theme.tertiary)
-        }
-        .font(.ui(.callout))
-        .padding(.horizontal, 8)
-        .frame(minHeight: Theme.reach)
-        .hoverGround()
-        .contentShape(.rect)
+        .modifier(PillWay(choice: choice, entrance: entrance))
+        .padding(.horizontal, 10)
+        .frame(minHeight: 32)
+        .motion(Motion.morph, value: choice.id)
       }
-      .menuStyle(.button)
-      .buttonStyle(.plain)
-      .menuIndicator(.hidden)
-      .motion(Motion.fast, value: choice)
-      .accessibilityLabel("Action")
-      .accessibilityValue(choice.name)
     }
   }
-}
 
-extension NSImage {
-  /// A symbol that keeps its color in a menu.
-  static func symbol(_ name: String, _ tone: Tone) -> NSImage {
-    let colors = NSImage.SymbolConfiguration(paletteColors: [NSColor(tone.color)])
-    let image =
-      NSImage(systemSymbolName: name, accessibilityDescription: nil)
-      ?? NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
-    let colored = image?.withSymbolConfiguration(colors) ?? NSImage()
-    colored.isTemplate = false
-    return colored
+  /// First what the person put into the pill, and Check.
+  private func groups(_ picked: ActionChoice) -> [MenuGroup] {
+    let rows = model.choices.enumerated().map { place, choice in
+      MenuRow(
+        id: choice.id, title: choice.name, icon: choice.symbol, tone: choice.tone,
+        keys: place < 9 ? "⌘\(place + 1)" : nil, isPicked: choice.id == picked.id
+      ) { model.pick(choice) }
+    }
+    let first = (model.choices.firstIndex(of: .check) ?? 0) + 1
+    return [
+      MenuGroup(Array(rows.prefix(first))), MenuGroup(Array(rows.dropFirst(first))),
+      MenuGroup([
+        MenuRow(id: "settings", title: "Change the actions", icon: "slider.horizontal.3") { app.showSettings(.actions) }
+      ]),
+    ]
   }
 }

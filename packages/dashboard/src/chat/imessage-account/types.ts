@@ -68,6 +68,7 @@ export interface IMessageState {
   permissions: IMessagePermissions;
   useInChat: boolean;
   useInWork: boolean;
+  useInPersonal: boolean;
   askBeforeWeb: boolean;
   sync: IMessageSyncStats;
   remoteControl: IMessageRemoteControlConfig;
@@ -79,6 +80,7 @@ export interface IMessageState {
 export interface IMessageSwitchesInput {
   useInChat?: boolean;
   useInWork?: boolean;
+  useInPersonal?: boolean;
   askBeforeWeb?: boolean;
 }
 

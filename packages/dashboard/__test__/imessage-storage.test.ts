@@ -833,6 +833,65 @@ describe('mirror.ts incremental SQLite FTS5 mirror', () => {
     }
   });
 
+  it('resolves "me" to the newest address of the Mac owner, and to the chat of that address when there is one', () => {
+    const dir = makeTempDir('imessage-owner-target-');
+    const chatDbPath = join(dir, 'chat.db');
+    const chatDb = createSyntheticChatDb(chatDbPath);
+    const addChat = (rowid: number, handle: string, login: string, dateMs: number): void => {
+      chatDb.prepare('INSERT INTO handle (ROWID, id) VALUES (?, ?)').run(rowid, handle);
+      chatDb
+        .prepare(
+          'INSERT INTO chat (ROWID, guid, chat_identifier, display_name, service_name, account_login, style) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(rowid, `iMessage;-;${handle}`, handle, '', 'iMessage', login, 45);
+      chatDb.prepare('INSERT INTO chat_handle_join VALUES (?, ?)').run(rowid, rowid);
+      chatDb
+        .prepare(
+          "INSERT INTO message (ROWID, guid, text, handle_id, date, is_from_me, service) VALUES (?, ?, 'Hi', ?, ?, 0, 'iMessage')",
+        )
+        .run(rowid, `m-${rowid}`, rowid, unixMsToAppleNs(dateMs));
+      chatDb.prepare('INSERT INTO chat_message_join VALUES (?, ?)').run(rowid, rowid);
+    };
+    const mirror = new IMessageMirror(join(dir, 'mirror.sqlite'));
+    mirror.open();
+    try {
+      const contacts = buildContactDirectory(
+        [{ displayName: 'Sam Doe', phones: ['+1 (555) 000-1111'], emails: [] }],
+        'addressbook-db',
+      );
+      addChat(1, '+15551230001', 'me', Date.UTC(2026, 5, 9));
+      addChat(2, '+15551230002', 'E:', Date.UTC(2026, 5, 8));
+      mirror.syncFromChatDb(chatDbPath, contacts, dir);
+      expect(mirror.owner()).toEqual({ name: null, handles: [] });
+      expect(mirror.resolveTarget('me')).toBeNull();
+
+      addChat(3, '+15551230003', 'E:Sam@Example.com', Date.UTC(2026, 5, 1));
+      addChat(4, '+15551230004', 'P:+15550001111', Date.UTC(2026, 5, 2));
+      mirror.syncFromChatDb(chatDbPath, contacts, dir);
+      expect(mirror.owner()).toEqual({ name: 'Sam Doe', handles: ['+15550001111', 'sam@example.com'] });
+      const own = { chatGuid: null, handle: '+15550001111', displayName: 'Sam Doe', service: null, isGroup: false };
+      expect(mirror.resolveTarget('me')).toEqual(own);
+      expect(mirror.resolveTarget(' Myself ')).toEqual(own);
+
+      // The Mac was signed in with this address before. It can be the one of somebody else, who the owner writes with.
+      addChat(5, 'sam@example.com', 'P:+15550001111', Date.UTC(2026, 5, 20));
+      mirror.syncFromChatDb(chatDbPath, contacts, dir);
+      expect(mirror.detectedSelfChats().map((chat) => chat.guid)).toEqual(['iMessage;-;sam@example.com']);
+      expect(mirror.resolveTarget('me')).toEqual(own);
+
+      addChat(6, '+15550001111', 'P:+15550001111', Date.UTC(2026, 5, 4));
+      mirror.syncFromChatDb(chatDbPath, contacts, dir);
+      expect(mirror.resolveTarget('me')).toMatchObject({
+        chatGuid: 'iMessage;-;+15550001111',
+        handle: '+15550001111',
+        isGroup: false,
+      });
+    } finally {
+      mirror.close();
+      chatDb.close();
+    }
+  });
+
   it('resolves plain contact names strictly via exact canonical contact handles and rejects ambiguous names/groups', () => {
     const dir = makeTempDir('imessage-name-target-');
     const chatDbPath = join(dir, 'chat.db');

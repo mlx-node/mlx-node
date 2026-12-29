@@ -83,7 +83,7 @@ struct AnswerPanel: View {
     }
 
     var body: some View {
-      Button(action: action) { Image(systemName: icon) }
+      Button(action: action) { LegatoIcon(icon, size: 20) }
         .buttonStyle(.portato(.secondary, wide: false, scales: true))
         .accessibilityLabel(name)
     }

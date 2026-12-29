@@ -118,16 +118,16 @@ struct LicensesSheet: View {
   @State private var picked = "Inter"
 
   private static let works = [
-    ("Inter", "Inter-OFL"), ("Geist and Geist Mono", "Geist-OFL"), ("Sparkle", "Sparkle-MIT"),
+    ("Inter", "Inter-OFL"), ("Geist and Geist Mono", "Geist-OFL"), ("Lucide", "Lucide-ISC"), ("Sparkle", "Sparkle-MIT"),
   ]
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
       Text("Licenses").font(.display(.title3)).accessibilityAddTraits(.isHeader)
-      Text("Legato uses these fonts, and Sparkle for its updates.").foregroundStyle(Theme.secondary)
+      Text("Legato uses these fonts, icons of Lucide, and Sparkle for its updates.").foregroundStyle(Theme.secondary)
       Segments(title: "License of", choices: Self.works.map { ($0.0, $0.0) }, picked: $picked)
       ScrollView {
-        Text(Self.text(Self.works.first { $0.0 == picked }?.1 ?? ""))
+        Text(LicenseText.read(Self.works.first { $0.0 == picked }?.1 ?? ""))
           .font(.ui(.footnote)).lineSpacing(3).textSelection(.enabled)
           .frame(maxWidth: .infinity, alignment: .leading)
           .padding(14)
@@ -145,10 +145,5 @@ struct LicensesSheet: View {
     .font(.ui(.callout))
     .background(Theme.background)
     .onExitCommand { dismiss() }
-  }
-
-  private static func text(_ file: String) -> String {
-    Bundle.main.url(forResource: file, withExtension: "txt").flatMap { try? String(contentsOf: $0, encoding: .utf8) }
-      ?? "This text is missing. You find it with the source of Legato."
   }
 }

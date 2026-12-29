@@ -567,6 +567,11 @@ describe('result-text format & parse round-trips', () => {
     const emptyText = formatChatsText([], 'nobody');
     expect(parseIMessageResultText(emptyText)).toEqual({ kind: 'chats', query: 'nobody', chats: [] });
 
+    const you = { name: 'Sam Doe', handles: ['+15550001111', 'sam@example.com'] };
+    const withYou = formatChatsText([], 'nobody', you);
+    expect(withYou).toBe('IMESSAGE_CHATS count=0\nyou: Sam Doe, +15550001111, sam@example.com\nquery: nobody');
+    expect(parseIMessageResultText(withYou)).toEqual({ kind: 'chats', query: 'nobody', chats: [] });
+
     const text = formatChatsText(
       [
         {

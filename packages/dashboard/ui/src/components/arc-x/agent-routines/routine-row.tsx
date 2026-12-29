@@ -5,6 +5,7 @@ import {
   Ellipsis,
   Folder,
   Globe,
+  Mail,
   MessageCircle,
   NotebookText,
   Pause,
@@ -42,6 +43,7 @@ import { Button } from '../../arc/button/button';
 import { motionTokens } from '../../arc/motion-tokens';
 import { Switch } from '../../arc/switch/switch';
 import { Tooltip } from '../../arc/tooltip/tooltip';
+import { GithubMark } from '../brand-mark/brand-mark';
 import { IconButton } from '../icon-button/icon-button';
 import { LiveLabel } from '../live-label/live-label';
 import { Menu, MenuItem, MenuList, MenuSeparator, MenuSub } from '../menu/menu';
@@ -53,6 +55,7 @@ import type {
   RoutineItem,
   RoutinePauseUntil,
   RoutinePlace,
+  RoutineReads,
   RoutineResult,
   RoutineRun,
   RoutineTarget,
@@ -78,6 +81,16 @@ const TARGET_ICONS: Record<RoutineTarget['type'], LucideIcon> = {
   search: Search,
   feed: Rss,
   folder: Folder,
+};
+
+const READ_MARK = { size: 14, strokeWidth: 1.75 } as const;
+const READ_ICONS: Record<RoutineReads, ReactNode> = {
+  web: <Globe {...READ_MARK} />,
+  private: <NotebookText {...READ_MARK} />,
+  mail: <Mail {...READ_MARK} />,
+  messages: <MessageCircle {...READ_MARK} />,
+  github: <GithubMark size={14} />,
+  nothing: null,
 };
 
 const GOES_ICONS: Record<RoutinePlace, LucideIcon> = {
@@ -160,7 +173,6 @@ function Marks(props: { item: RoutineItem; home: string | null; isBriefOff: bool
     ROUTINES.goesLine[place],
   ].filter((part) => part !== '');
   const TargetIcon = target === null ? null : TARGET_ICONS[target.type];
-  const ReadIcon = item.reads === 'web' ? Globe : NotebookText;
   return (
     <div className={styles.meta}>
       <span className={styles.srOnly}>{`${said.join('. ')}.`}</span>
@@ -174,7 +186,7 @@ function Marks(props: { item: RoutineItem; home: string | null; isBriefOff: bool
       ) : item.reads !== 'nothing' ? (
         <Tooltip content={ROUTINES.readsLine[item.reads]}>
           <span className={styles.mark} aria-hidden="true">
-            <ReadIcon size={14} strokeWidth={1.75} />
+            {READ_ICONS[item.reads]}
           </span>
         </Tooltip>
       ) : null}

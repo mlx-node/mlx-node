@@ -75,9 +75,7 @@ private struct SampleButton: View {
     Button {
       voice.speak(text, language: language, id: id, by: source)
     } label: {
-      Image(systemName: isSpeaking ? "stop.fill" : "play.fill")
-        .contentTransition(.symbolEffect(.replace))
-        .font(.ui(.footnote))
+      LegatoIcon(isSpeaking ? "stop.fill" : "play.fill", size: 14)
         .foregroundStyle(isSpeaking ? Theme.foreground : Theme.secondary)
         .opacity(isSpeaking && voice.isWaiting ? 0 : 1)
         .overlay { if isSpeaking, voice.isWaiting { Spinner() } }
@@ -126,10 +124,13 @@ private struct MacVoices: View {
       }
       RowLine()
       SettingRow(title: "Another language") {
-        MenuButton(title: "Another language", value: "Add a language") {
-          ForEach(Self.all.filter { !languages.contains($0.key) }, id: \.key) { choice in
-            Button(choice.name) { more.append(choice.key) }
-          }
+        SelectField(title: "Another language", value: "Add a language", search: "Find a language") {
+          [
+            MenuGroup(
+              Self.all.filter { !languages.contains($0.key) }.map { choice in
+                MenuRow.language(choice.key, choice.name, isPicked: false) { more.append(choice.key) }
+              })
+          ]
         }
       }
     } note: {
@@ -176,18 +177,23 @@ private struct MacVoiceRow: View {
     SettingRow(title: name, detail: choice?.voices.isEmpty == true ? "This Mac has no voice for it yet." : nil) {
       if !voices.isEmpty {
         HStack(spacing: 4) {
-          ChoiceMenu(
+          SelectField(
             title: "Voice for \(name)",
-            value: picked.map(words) ?? choice?.standard.map { "Automatic, \($0.name)" } ?? "Automatic",
-            picked: Binding {
-              picked?.id
-            } set: {
-              app.settings.mac.voice.systemVoices[language] = $0
-            }
+            value: picked.map { full($0) } ?? choice?.standard.map { "Automatic, \($0.name)" } ?? "Automatic",
+            search: "Find a voice"
           ) {
-            Text("Automatic").tag(String?.none)
-            Divider()
-            ForEach(voices) { voice in Text(words(voice)).tag(String?.some(voice.id)) }
+            [
+              MenuGroup([
+                MenuRow(id: "", title: "Automatic", note: choice?.standard?.name, isPicked: picked == nil) { pick(nil) }
+              ]),
+              MenuGroup(
+                voices.map { voice in
+                  MenuRow(
+                    id: voice.id, title: voice.name, note: note(voice), isPicked: voice.id == picked?.id,
+                    also: note(voice) ?? ""
+                  ) { pick(voice.id) }
+                }),
+            ]
           }
           SampleButton(name: name, text: VoiceSamples.text(language), language: language, source: .system)
         }
@@ -195,8 +201,14 @@ private struct MacVoiceRow: View {
     }
   }
 
+  private func pick(_ id: String?) { app.settings.mac.voice.systemVoices[language] = id }
+
+  private func full(_ voice: SystemVoice) -> String {
+    [voice.name, note(voice)].compactMap(\.self).joined(separator: ", ")
+  }
+
   /// Two regions can have a voice with the same name.
-  private func words(_ voice: SystemVoice) -> String {
+  private func note(_ voice: SystemVoice) -> String? {
     let region = Locale.Language(identifier: voice.language).region?.identifier
     let place = region.flatMap { Locale(identifier: "en").localizedString(forRegionCode: $0) }
     let quality: String? =
@@ -205,7 +217,8 @@ private struct MacVoiceRow: View {
       case .enhanced: "enhanced"
       case .normal: nil
       }
-    return ([voice.name] + [place, quality].compactMap(\.self)).joined(separator: ", ")
+    let words = [place, quality].compactMap(\.self)
+    return words.isEmpty ? nil : words.joined(separator: ", ")
   }
 }
 
@@ -219,8 +232,9 @@ private struct BetterVoices: View {
   var body: some View {
     RowGroup("Better voices for free") {
       VStack(alignment: .leading, spacing: 10) {
-        NumberedStep(number: 1, text: "In System Settings, open **Accessibility**, then **Read & Speak**.")
-        NumberedStep(number: 2, text: "Click the info button beside **System voice**.")
+        NumberedStep(
+          number: 1, text: "In System Settings, open \(name("Accessibility")), then \(name("Read & Speak")).")
+        NumberedStep(number: 2, text: "Click the info button beside \(name("System voice")).")
         NumberedStep(number: 3, text: "Pick a language, and download a voice that says Enhanced or Premium.")
         Button("Open System Settings") { if let page = Self.page { openURL(page) } }
           .buttonStyle(.portato(.secondary, wide: false, scales: true))
@@ -232,6 +246,9 @@ private struct BetterVoices: View {
       Text("Legato takes a better voice as soon as it is there, unless you picked another one.")
     }
   }
+
+  /// Not with `**`, which is bold.
+  private func name(_ words: String) -> Text { Text(words).font(.ui(.subheadline, .medium)) }
 }
 
 // MARK: Natural
@@ -241,7 +258,6 @@ private struct NaturalVoices: View {
   @State private var isConsentOpen = false
 
   var body: some View {
-    @Bindable var app = app
     if !app.keys.has(.gemini) {
       HintCard(text: "The natural voices need a Gemini key.") { PageLink(title: "Add a key", page: .model) }
     } else if !app.isAllowed(.gemini) {
@@ -259,8 +275,15 @@ private struct NaturalVoices: View {
     RowGroup("Voice for all languages") {
       SettingRow(title: "Voice", detail: "It finds the language of a text by itself.") {
         HStack(spacing: 4) {
-          ChoiceMenu(title: "Voice", value: words(speaker), picked: $app.settings.mac.voice.geminiVoice) {
-            ForEach(NaturalVoice.speakers) { Text(words($0)).tag($0.id) }
+          SelectField(title: "Voice", value: "\(speaker.id), \(speaker.detail.lowercased())", search: "Find a voice") {
+            [
+              MenuGroup(
+                NaturalVoice.speakers.map { voice in
+                  MenuRow(
+                    id: voice.id, title: voice.id, note: voice.detail, isPicked: voice == speaker, also: voice.detail
+                  ) { app.settings.mac.voice.geminiVoice = voice.id }
+                })
+            ]
           }
           SampleButton(name: speaker.id, text: VoiceSamples.text(language), language: language, source: .gemini)
             .disabled(!app.keys.has(.gemini) || !app.isAllowed(.gemini))
@@ -270,6 +293,4 @@ private struct NaturalVoices: View {
       VoiceProblemLine(source: .gemini)
     }
   }
-
-  private func words(_ speaker: NaturalVoice.Speaker) -> String { "\(speaker.id), \(speaker.detail.lowercased())" }
 }

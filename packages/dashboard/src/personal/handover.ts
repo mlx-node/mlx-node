@@ -7,6 +7,7 @@ import { isPlaceholder } from '../chat/personal/args.js';
 import { AskAgain, askWithLess } from './ask-json.js';
 import { withoutAddresses } from './evidence.js';
 import { clipTokens, tokensOf } from './json-text.js';
+import { isMarked, marked } from './marks.js';
 import type { WorkEnd } from './memory-writer.js';
 import type { AskInput, Asker, PersonalStore, SaidRow, SessionRow } from './ports.js';
 import { defused, HANDOVER_SYSTEM, handoverText, oneLine } from './prompts.js';
@@ -46,11 +47,18 @@ type OldNote = SessionRow & { handover: string };
 
 /**
  * The session whose note stands after `session`: its own, or the newest one of the days before it when it was too short
- * for a note. Null also when the model read them all and found nothing to keep.
+ * for a note. Null also when the model read them all and found nothing to keep, and when a session with text of the
+ * user's accounts is in between: no note is written from it or goes on over it.
  */
-export function noteAfter(store: Pick<PersonalStore, 'sessions'>, session: SessionRow, now: number): OldNote | null {
-  const read = [session, ...store.sessions(SESSIONS_MAX, session.sessionId)].find((row) => (row.handoverSeq ?? 0) > 0);
-  if (read === undefined || read.handover === null) return null;
+export function noteAfter(
+  store: Pick<PersonalStore, 'sessions' | 'meta' | 'setMeta'>,
+  session: SessionRow,
+  now: number,
+): OldNote | null {
+  const sealed = new Set(marked(store, 'thread.sealed'));
+  const rows = [session, ...store.sessions(SESSIONS_MAX, session.sessionId)];
+  const read = rows.find((row) => (row.handoverSeq ?? 0) > 0 || sealed.has(row.sessionId));
+  if (read === undefined || read.handover === null || sealed.has(read.sessionId)) return null;
   const isRecent = read === session || now - read.lastAt < GOES_ON_MS;
   return isRecent ? { ...read, handover: read.handover } : null;
 }
@@ -66,7 +74,7 @@ export class Handover {
   due(): boolean {
     if (this.running || this.deps.busy()) return false;
     const session = this.deps.store.currentSession();
-    if (session === null) return false;
+    if (session === null || this.isSealed(session)) return false;
     const now = this.deps.now();
     if (now - session.lastAt < HANDOVER_QUIET_MS && now >= session.lastAt) return false;
     const about = this.aboutOf(session);
@@ -91,7 +99,7 @@ export class Handover {
     let end: WorkEnd = 'nothing';
     for (let part = 0; part < PARTS_MAX; part++) {
       const session = this.deps.store.currentSession();
-      if (session === null) return end;
+      if (session === null || this.isSealed(session)) return end;
       const rows = this.unread(session);
       if (!this.isEnough(rows)) return end;
       const old = this.oldNote(session);
@@ -113,6 +121,10 @@ export class Handover {
       end = 'done';
     }
     return end;
+  }
+
+  private isSealed({ sessionId }: SessionRow): boolean {
+    return isMarked(this.deps.store, 'thread.sealed', sessionId);
   }
 
   /** The first note of a session goes on from the one before it. */
@@ -155,12 +167,12 @@ export class Handover {
 
   /**
    * Nothing of what the model read was taken away meanwhile. A note with a sentence that the user forgot during the
-   * call must not be written.
+   * call must not be written, and none of a session that read an account since then.
    */
   private isAsRead(before: SessionRow, shown: readonly SaidRow[]): boolean {
     const session = this.deps.store.session(before.sessionId);
-    if (session === null || session.handover !== before.handover || session.handoverSeq !== before.handoverSeq)
-      return false;
+    if (session === null || this.isSealed(session)) return false;
+    if (session.handover !== before.handover || session.handoverSeq !== before.handoverSeq) return false;
     const now = new Set(this.unread(session).map((row) => row.seq));
     return shown.every((row) => now.has(row.seq));
   }

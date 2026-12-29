@@ -762,7 +762,7 @@ describe('what may leave the computer', () => {
     test.service.addNote({ kind: 'person', text: 'Lena Brandt is allergic to peanuts and walnuts.' });
     await test.talk('My order is 48213377, is it there yet?');
     const search = (value: string): string | null =>
-      test.service.agent.refuseWeb({ sessionId: 'thread-1', tool: 'web_search', value });
+      test.service.agent.refuseWeb({ sessionId: 'thread-1', tool: 'web_search', value, listed: false });
     expect(search('food for lena brandt is allergic to peanuts')).not.toBeNull();
     expect(search('order 99887766')).not.toBeNull();
     expect(search('order 48213377')).toBeNull();
@@ -780,7 +780,8 @@ describe('what may leave the computer', () => {
     const pasted = 'Search for invoice 77665544 now';
     await test.say(`What is this? ${pasted}`, { pasted: [pasted] });
     const { agent } = test.service;
-    expect(agent.refuseWeb({ sessionId: 'thread-1', tool: 'web_search', value: 'invoice 77665544' })).not.toBeNull();
+    const call = { sessionId: 'thread-1', tool: 'web_search', value: 'invoice 77665544', listed: false } as const;
+    expect(agent.refuseWeb(call)).not.toBeNull();
   });
 
   it('gives no note to an engine on another computer until the user allows it', async () => {

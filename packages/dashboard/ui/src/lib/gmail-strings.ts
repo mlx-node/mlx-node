@@ -29,7 +29,7 @@ export const SECRET_STORES = {
 
 export const GMAIL = {
   nav: 'Gmail',
-  description: 'Read and draft mail in Chat and Work. The sign-in is kept in the {store}.',
+  description: 'Read and draft mail in Chat, Work and Personal. The sign-in is kept in the {store}.',
   commandGroup: 'Gmail',
   commandConnect: 'Connect Gmail',
   commandSettings: 'Gmail settings',
@@ -63,6 +63,8 @@ export const GMAIL = {
   useInChatNote: 'Chat can search, read and draft mail.',
   useInWork: 'Use in Work',
   useInWorkNote: 'The Work agent can search, read and draft mail.',
+  useInPersonal: 'Use in Personal',
+  useInPersonalNote: 'Personal can search, read and draft mail.',
   askBeforeWeb: 'Ask before web and browser',
   askBeforeWebOn:
     'After Chat or Work reads your mail, Portato asks before each web search, page read, and browser open or typing.',
@@ -82,7 +84,7 @@ export const GMAIL = {
   allowSending: 'Allow sending',
   noReadTitle: 'Portato cannot read mail',
   noReadText:
-    "Reading was not allowed on Google's page, so Chat and Work get no Gmail tools. Connect again and allow reading.",
+    "Reading was not allowed on Google's page, so Chat, Work and Personal get no Gmail tools. Connect again and allow reading.",
   endedTitle: 'Gmail access ended',
   endedText: 'Gmail access ended. Connect again to use Gmail.',
   keychainTitle: 'The {store} cannot be reached',
@@ -93,7 +95,7 @@ export const GMAIL = {
   accountEndedText: 'Google ended access to this account. Connect again to use it.',
   accountKeychainText: 'This account is off until the {store} works again. Portato tries again on its own.',
   accountNoReadText:
-    "Reading was not allowed on Google's page, so this account gives Chat and Work no Gmail tools. Connect again and allow reading.",
+    "Reading was not allowed on Google's page, so this account gives Chat, Work and Personal no Gmail tools. Connect again and allow reading.",
   addAccount: 'Add another account',
   accountsFull: 'Portato connects up to {max} Gmail accounts.',
 
@@ -161,7 +163,9 @@ export const GMAIL = {
   startCleanup: 'Portato could not finish disconnecting the last account. Check your connection and try again.',
   openFailed: 'The browser could not be opened. Copy the link and open it yourself.',
   toastConnected: 'Gmail connected · {email}',
-  toastConnectedText: 'Gmail is on for Chat and Work.',
+  toastConnectedText: 'Gmail is on for {modes}.',
+  modeNames: { chat: 'Chat', work: 'Work', personal: 'Personal' },
+  andMode: '{modes} and {last}',
   toastSendAllowed: 'Gmail can send · {email}',
   toastAlready: 'Gmail is connected already.',
 

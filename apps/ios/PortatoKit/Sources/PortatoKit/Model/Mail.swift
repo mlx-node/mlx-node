@@ -9,13 +9,14 @@ public struct GmailState: Sendable, Equatable {
     public var canSend: Bool
     public var useInChat: Bool
     public var useInWork: Bool
+    public var useInPersonal: Bool
     public var id: String { email }
 
     public func isOn(_ mode: ChatMode) -> Bool {
       switch mode {
       case .chat: useInChat
       case .work: useInWork
-      case .personal: false
+      case .personal: useInPersonal
       }
     }
   }
@@ -29,7 +30,7 @@ public struct GmailState: Sendable, Equatable {
       return Account(
         email: email, isConnected: account.status.string == "connected", canRead: account.canRead.bool ?? false,
         canSend: account.canSend.bool ?? false, useInChat: account.useInChat.bool ?? false,
-        useInWork: account.useInWork.bool ?? false)
+        useInWork: account.useInWork.bool ?? false, useInPersonal: account.useInPersonal.bool ?? false)
     }
     sendsEnded = json.sendsEnded.int ?? 0
   }

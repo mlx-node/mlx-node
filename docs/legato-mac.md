@@ -43,6 +43,8 @@ of them ("Override System Protections", after warnings). Legato never says that 
   the answer. Poll once a second, and only while a page that shows it is open.
 - On 27.3 the first call to an app that is on "Ask First" brings a system alert. So nothing automatic talks to an app that
   is not allowed yet. Only the shortcut and Replace, which the person starts, may do that.
+- A permission says "Not allowed", "Waits for you" after a click on its button (for two minutes), or "Allowed". The page
+  and the first steps share it (`PermissionState`).
 
 ## The selection
 
@@ -118,11 +120,14 @@ write, and again right before `⌘V`.
 - For one word or a short name, Explain becomes Define: one place, the right question.
 - It stands 8 pt under the end of the selection, or over it when there is no room, and never covers the selected line.
 - Delay 0, 0.5 or 1 s. Color or one tone. Names or icons only.
-- It is a panel that never takes the keys. It comes with a fade and a 4 pt rise, and a tap opens the panel from its place.
+- It is a panel that never takes the keys. It comes with a fade and a 4 pt rise. A tap opens the panel out of it.
+- The whole text of a page can need a moment after the tap. When the person selects another text meanwhile, that text
+  has the pill, and the late one opens nothing (`LatestWay`).
 
 ## The panel
 
-One view for all ways in. From the menu bar the text field is open and empty; from a selection it is folded to one line.
+One view for all ways in, on one solid ground with lines between its parts. From the menu bar the text field is open and
+empty; from a selection it is folded to one line.
 
 ```
 ┌───────────────────────────────────────────────┐
@@ -146,17 +151,18 @@ One view for all ways in. From the menu bar the text field is open and empty; fr
 | `⌘R`                       | Replace                                                   |
 | `⌘T`                       | Try again                                                 |
 | `⌘.`                       | Stop                                                      |
-| `⌘+` `⌘-` `⌘0`             | Text size                                                 |
+| `⌘+` `⌘-` `⌘0`             | Text size: 12 to 27 pt, 15 at first                       |
 | `⌘1` … `⌘9`                | Another action: those of the pill, Check, then the others |
 | `↩` in the text            | Start. `⇧↩` makes a new line                              |
 | `esc`, also `⌘W` `⌘Q` `⌘H` | Close                                                     |
 
-- 440 pt wide, as high as its text, up to two thirds of the screen; then the text scrolls. Glass (`NSGlassEffectView`)
-  under solid cards for the text.
+- 440 pt wide, as high as its text, up to two thirds of the screen; then the text scrolls.
 - It opens beside the selection and stays on the screen. A click outside closes it. Pinned, it stays, and the next selection
   opens in it.
 - An answer never moves the buttons under the pointer: the panel grows downward, and near the bottom of the screen upward.
 - Each answer names its model. That is also where the text went.
+- "Try again" and another action keep the old answer, paler, until the first new word. It cannot be copied or put in the
+  place of the text then.
 - A changed text is a new text. Copy, Replace and Compare wait until it has an answer.
 - An answer that was stopped can be copied, and not put in the place of the text.
 - **Compare** asks the picked models at once, each in its own row with Copy and Replace. The button is for the text that
@@ -172,6 +178,79 @@ One view for all ways in. From the menu bar the text field is open and empty; fr
 The keys work while the panel has them, and only then a help tag names them. A pinned panel that took a new selection
 leaves them with the app. The menu bar shows the app under the panel, so `⌘Q` there does not end Legato, and `⌘H` does
 not hide it.
+
+## Menus
+
+The menus of the panel and of the pill are Legato's own (`DeskMenu`), each in a window of its own over the panel. Only
+the menu of the mark in the menu bar is one of the system.
+
+```
+DeskMenu (trigger) ──► MenuCenter (one open menu, its window, keys and clicks) ──► MenuList (rows)
+                                                                                  MenuGround (VoiceOver)
+Menu/Model   what a menu decides without a view: its place, the next row, type to find, search
+```
+
+| Keys in an open menu  | What                                                    |
+| --------------------- | ------------------------------------------------------- |
+| `↑` `↓`, `↖` `↘`      | The next row, the first and the last one                |
+| `↩` or space          | Picks the row                                           |
+| Letters               | The next row that begins with them, or the search field |
+| `esc`, `⌘W` `⌘Q` `⌘H` | Closes only the menu                                    |
+
+- It hangs under its trigger, or over it when there is no room, and scrolls when it is higher than the screen. In the
+  settings it is at least as wide as its field, and ends where the field ends.
+- `look` is the trigger: `.field` with the value and an arrow (`SelectField`), `.main` for the one filled button, `.quiet`,
+  or `.part` of the pill. `.deskContextMenu` opens the same menu with a right click or `⌃` click, at the pointer.
+- It opens when the mouse goes down. Drag to a row and let go: that picks it. A click leaves the menu open.
+- `MenuPad` stands over the trigger, but only a press of the mouse finds it. Hover, the wheel and drops go to what is
+  below, and the keys and VoiceOver use the button of SwiftUI.
+- From nine rows on, a menu with `search` has a field, such as the languages.
+- `looking` is for rows that come later, such as the installed apps. The menu says that it still looks, has its whole size
+  and its field from the start, and puts the new rows under the ones that are there.
+- The questions before something is lost (Delete, Forget, Remove a key, Save) are alerts of the system.
+- A click outside closes the menu and nothing else: the panel stays.
+- A menu window is a child of the window of its trigger, and the key and click monitors of the panel ask `MenuCenter`
+  first. A new monitor must do that too.
+
+**An open menu has all keys** (`MenuKeyboard`), as a menu of the system. A key that goes past it writes in the app under
+it, and Return would put a new line in the place of the selection.
+
+| The window of the trigger               | The keys while the menu is open                 | After it                 |
+| --------------------------------------- | ----------------------------------------------- | ------------------------ |
+| Has the keys, and the menu has no field | Stay there, and the menu hears them first       | Stay there               |
+| Has the keys, and the menu has a field  | In the window of the menu                       | Back in that window      |
+| Has none, such as the pill              | In the window of the menu, also without a field | Back in the app under it |
+
+- The app under the pill stays in front and keeps its selection. It has the keys again a few milliseconds after the menu,
+  so WaysIn waits 60 ms before it asks that app for the whole text.
+- When another window gets the keys, such as the overlay for "Read text from the screen", the menu closes and gives
+  nothing back. Keys of other windows are never for the menu.
+
+## Look and motion
+
+| Part               | Where                                                                                        |
+| ------------------ | -------------------------------------------------------------------------------------------- |
+| Colors and corners | `Theme` in `apps/ios/Portato/Design`, with values for the Mac: `raised…`, `hover`, `focus`   |
+| Windows            | `DeskPanel` with a `DeskGround`: how they come, grow and leave                               |
+| Highlight          | `GlideArea`: buttons near each other share one, and it goes with the pointer                 |
+| Focus              | `focusRing`: Legato draws it, and only after Tab or an arrow key. The system ring is off     |
+| Buttons            | `.plainButton()`, never `.buttonStyle(.plain)` alone: that one has the ring of the system    |
+| Icons              | `LegatoIcon` in `Shared`, by the name of an SF Symbol, because the saved actions have those  |
+| Choices            | `SelectField` for many, `Segments` for a few short ones, `ChoiceRow` with a dot for the rest |
+| Settings           | A `RowGroup` card for each group. A page fades in and rises, the picked ground slides        |
+
+- The icons are paths in `IconTable`: some drawn for Legato, the others from [Lucide](https://lucide.dev). A name without
+  a drawing shows its SF Symbol. In the head, the icon of a new action draws itself. The license of Lucide
+  (`Shared/Lucide-ISC.txt`) is in General › Licenses, and on the iPhone in Settings › Licenses.
+- A page goes before the next one comes (`.page`), so no text stands over another.
+- From the pill, the window grows from the frame of the pill to that of the panel in 0.42 s, and the picked action goes
+  to the head. The content has its last size from the start, so nothing is laid out again on the way.
+- The request starts before the first frame, and the window takes keys and clicks at once.
+- New words fade in for 0.14 s. That is a color of the layout manager, so a long text is not laid out again.
+- `DeskPanel.fit` and a window that still comes share one `target`. Any other change of the frame must go through
+  `stand(at:)`, else the two fight.
+- With "Reduce motion" the windows and the pages only fade.
+- Nothing runs while the panel waits for the person.
 
 ## Languages
 
@@ -265,11 +344,14 @@ swift test --package-path apps/legato/LegatoKit            # engine, prompts, an
 swift test --package-path apps/legato/LegatoMacTests       # what the panel and the settings decide without a view
 swift test --package-path apps/legato/LegatoKeyboardTests  # what the keyboard of the iPhone decides without a view
 Legato.app/Contents/MacOS/Legato -shots <folder>           # every view as a picture, light and dark, without a window
+Legato.app/Contents/MacOS/Legato -frames <folder>          # each motion as pictures at several times
 ```
 
-A debug build has more arguments (`LegatoMac/Debug/DebugArguments.swift`): `-demo` runs on invented texts, and `-selfTest`
-sends one text through the panel to a test engine. No test can prove what needs a permission: a selection, Replace and the
-screen in real apps.
+`-only <word>` after one of them takes only those with this word in their name. The texts, the apps and the computers in
+the pictures are invented. Both also print a line for each picture with a control that the system would give its own focus
+ring; a good run prints none. A debug build has more arguments
+(`LegatoMac/Debug/DebugArguments.swift`): `-demo` runs on invented texts, and `-selfTest` sends one text through the panel
+to a test engine. No test can prove what needs a permission: a selection, Replace and the screen in real apps.
 
 ## Updates
 

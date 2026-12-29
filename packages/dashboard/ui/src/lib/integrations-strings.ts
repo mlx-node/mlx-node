@@ -1,10 +1,11 @@
 /** Every word of Settings, Integrations that Gmail and GitHub do not already have, and all of 1Password's. */
 export const INTEGRATIONS = {
   title: 'Integrations',
-  description: 'Apps Portato can use in Chat, Work and Peek. Each one talks to its own service from {device}.',
+  description:
+    'Apps Portato can use in Chat, Work, Personal and Peek. Each one talks to its own service from {device}.',
   label: 'Apps',
   footer:
-    'Gmail talks only to Google. GitHub link lookups go to api.github.com. 1Password talks only to the 1Password app on {device}. Portato has no server.',
+    'Gmail talks only to Google. GitHub requests go to api.github.com. 1Password talks only to the 1Password app on {device}. Portato has no server.',
   can: 'Portato can',
   connected: 'Connected',
   details: 'Details',
@@ -31,6 +32,7 @@ export const INTEGRATIONS = {
     allowSendingAria: 'Allow sending from {email}',
     useInChatAria: 'Use {email} in Chat',
     useInWorkAria: 'Use {email} in Work',
+    useInPersonalAria: 'Use {email} in Personal',
     connectAria: 'Connect Gmail',
     cancelAria: 'Cancel connecting Gmail',
     retryAria: 'Retry the Gmail sign-in',
@@ -43,6 +45,12 @@ export const INTEGRATIONS = {
   github: {
     name: 'GitHub',
     can: 'Read the title and state of GitHub links in conversations',
+    canPersonal: 'Read your reviews, pull requests, issues and checks for Personal, while it is on',
+    useInPersonal: 'Use in Personal',
+    useInPersonalNote: 'Personal can read your reviews, pull requests, issues and checks.',
+    useInPersonalAria: 'Use GitHub in Personal',
+    hostOnly: 'This can only be changed directly on the host computer.',
+    switchFailed: 'Portato could not change the setting.',
     signedIn: '{login} · github.com',
     signOut: 'Sign out with gh auth logout.',
     recheckAria: 'Recheck the GitHub CLI sign-in',

@@ -145,8 +145,12 @@ function sizeText(bytes: number): string {
 export function formatChatsText(
   chats: ReadonlyArray<Omit<IMessageChatListItem, 'n'>>,
   query: string | null = null,
+  you: { name: string | null; handles: readonly string[] } | null = null,
 ): string {
   const head = [`IMESSAGE_CHATS count=${chats.length}`];
+  if (you !== null && you.handles.length > 0) {
+    head.push(`you: ${oneLine([...(you.name === null ? [] : [you.name]), ...you.handles].join(', '))}`);
+  }
   if (query !== null && query !== '') head.push(`query: ${oneLine(query)}`);
   const blocks = chats.map((c, i) =>
     [
@@ -282,6 +286,7 @@ function parseChats(lines: readonly string[]): IMessageResult | null {
   const n = count(after(lines[0]!, 'IMESSAGE_CHATS count=') ?? '', true);
   if (n === null) return null;
   let at = 1;
+  if (after(lines[at] ?? '', 'you: ') !== null) at += 1;
   let query: string | null = null;
   const q = after(lines[at] ?? '', 'query: ');
   if (q !== null) {

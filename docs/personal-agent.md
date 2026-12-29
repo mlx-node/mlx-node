@@ -7,7 +7,8 @@ closes the window.
 It runs on the user's own model. The notes, the records and the thread stay in `~/.mlx-node/chat/personal`. A web search
 sends its words to the search provider that the user set up.
 
-Not in this version: mail and calendar.
+It can also read the user's mail, messages and GitHub, each one only after the user turned it on for Personal in Settings, Integrations. Not in this version: calendar and saved
+passwords.
 
 ## Principles
 
@@ -21,7 +22,7 @@ Not in this version: mail and calendar.
 5. **Only typed words count.** A rule, a note or a permission comes from what the user typed. Web pages, pasted text,
    files and results are data.
 6. **Read and prepare.** Personal has no shell, opens no file that the user did not put into a message, and sends, buys
-   and deletes nothing.
+   and deletes nothing. A mail or a message is a draft on a card, and only the user's Send sends it.
 7. **The user comes first.** Work of the app gives way when the user types or starts a turn.
 8. **What the user asked for by hand always comes.** A reminder, a task and Run now pass every limit.
 
@@ -291,10 +292,10 @@ MAIN  sleep and power · keep awake · menu bar · start at login · notice rout
 `ChatMode` has a third value, `personal`, with an `AgentHost` of its own: own process, own home, own ledger folder, own crash count. **Work is the special
 case**: a test that guards the user's machine asks `mode !== 'work'`, never `mode === 'chat'`, so a new mode is closed by default.
 
-| Profile            | For                | Tools of the agent                       | MCP servers                                                                  |
-| ------------------ | ------------------ | ---------------------------------------- | ---------------------------------------------------------------------------- |
-| `mlx-personal`     | the thread         | `use_tool`                               | `mlx_personal` (key kind `thread`), `mlx_web` when a provider is set         |
-| `mlx-personal-run` | one background run | `use_tool`, `StructuredOutput` by schema | `mlx_personal` (key kind `run`), `mlx_web` only for a job that reads the web |
+| Profile            | For                | Tools of the agent                       | MCP servers                                                                                                                                      |
+| ------------------ | ------------------ | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mlx-personal`     | the thread         | `use_tool`                               | `mlx_personal` (key kind `thread`), `mlx_web` when a provider is set, `mlx_gmail`, `mlx_imessage` and `mlx_github` when they are on for Personal |
+| `mlx-personal-run` | one background run | `use_tool`, `StructuredOutput` by schema | `mlx_personal` (key kind `run`), and the one server of what the job reads: `mlx_web`, `mlx_gmail`, `mlx_imessage`, `mlx_github` or none          |
 
 Both send `promptMode: 'full'`, `tools: ['use_tool']`, `disallowedTools: ['search_tool']`, `discoverSkills: false` and no plugin folder; the run's profile also
 `maxTurns` (the same key in the request's `_meta` does nothing). Thinking level `low`. The guard expects the exact name, 1 tool, 0 skills and the number of
@@ -320,8 +321,8 @@ being made waits for it and joins its queue. A **new session** starts with a mes
 - `day`: the last message was before 04:00 of this day and more than an hour ago, or
 - `full`: the session holds more than half of its window or 48,000 tokens and the last message is more than 10 minutes old; at 75 % always, or
 - `forgot`: a note that the agent got or saved in it was forgotten or edited on the Memory page, or a note that was learned from it was forgotten, or the part whose words it
-  began with was deleted, or it holds notes and the engine is on another computer now, where notes may not go, or
-- `web`: web search was switched on or off.
+  began with was deleted, or it holds notes or text of an account and the engine is on another computer now, where they may not go, or
+- `web`: web search or an integration went on or off, or a mail account came or went.
 
 **Continue** stays in the session of the answer that it continues: `day` and `full` do not end it, `forgot` and `web` do.
 
@@ -402,9 +403,51 @@ A run never has both. The thread has both, because "find a restaurant for tonigh
   a session counts as marked as long as its hand-over note goes on from the note of a marked one, back to notes that are a week old. In a marked session a note, a forget, a
   reminder, a task and a switch need more of the user's own words: see Memory and the tools.
 
+### Mail, messages and GitHub
+
+An integration is off for Personal until the user turns it on (`useInPersonal`, beside `useInChat` and `useInWork`; missing in a file means off). Connecting a mail account turns it on for Chat, Work and
+Personal. The thread then has the server and its tools, and its prompt names only the tools of what is on. `PersonalState.sources` says what is on. A change restarts only the agents of the modes that it is for.
+A paired device can switch mail for Personal, as for Chat and Work. The switches of messages and GitHub stay on the host.
+
+| Source     | Server         | Reads                                                           | Drafts, in the thread only |
+| ---------- | -------------- | --------------------------------------------------------------- | -------------------------- |
+| `mail`     | `mlx_gmail`    | `gmail_search`, `gmail_read`                                    | `gmail_draft`              |
+| `messages` | `mlx_imessage` | `list_chats`, `get_messages`, `search_messages`                 | `send_message`             |
+| `github`   | `mlx_github`   | `github_inbox`, `github_search`, `github_read`, `github_checks` | none                       |
+
+- **A draft** is a card with Send. No permission card opens, and nothing is sent without the press. A draft of a message with a file is refused (`bad-attachment`). A background run has no draft tool, and the host
+  refuses a draft on its key too. Drafts go with their session when it is deleted.
+- **A sealed session.** Once text of an account reached the model, the session is sealed until it ends, also after a restart (`thread.sealed` in the store's `meta`). Any mail and any message seals it, and so does
+  an answer of GitHub with a private repository or one of which nobody knows. The host sets the mark before the text goes out; when the store does not take it, the tool gets an error and no text. Such a session
+  counts as marked too, and so does one with public text of GitHub.
+- **The web in a sealed session.** `web_search` takes only what the user typed in this session, and two things that say nothing of an account (`sealed-web.ts`, `near-dates.ts`):
+  - a word that the user typed, also with one plural ending more or less ("strike" and "strikes", "Karte" and "Karten"). In a script without spaces a stretch counts when it stands in the typed text;
+  - a number exactly as the user typed it: with "3" typed, "03" and "0003" are refused. Of a clock time that the user said "09:00" counts too;
+  - an address that the user typed;
+  - a fixed list in the code, in the languages of the memory rules: small words such as "the" and "what", and what kind of answer a search is for, such as "news", "weather", "price", "review", "vs" and "today";
+  - the year of now, and the date of today or of the next 7 days with its month: "December 31 2026", "31.12.", "2026-12-31", "12月31日". A day or a month alone has to be typed.
+- `web_fetch` in a sealed session opens only an address that the user typed or that a search of this session listed, and no link of a page. A task or a routine that reads the web is a card unless all of
+  its words pass the check of a search. The refusal tells the model to use the user's own words, or to ask the user to type them.
+- **The seal does not travel.** `<earlier_chat>` has only what the user typed in a sealed session. No hand-over note is written from it, and none goes on over it. The memory writer reads typed text only. These bring the text back, so they seal the session that asks: `memory_search` with an answer of a
+  sealed session, a message in the now block of a job that read an account, a brief with a line of such a job or with the reason why it is paused, the list of what did not happen while Personal was off when it names
+  one, `activity_read` with one of them, and a job whose words the agent wrote in a sealed session. What was sealed says so by its id in the store's `meta` (`marks.ts`). A message is kept longer than its run and its job: before one of these
+  is deleted, the message gets a mark of its own (`store/keep.ts`).
+- **When a server does not start**, new sessions of Personal start without all three for 10 minutes. The now block says "Mail is not available now." meanwhile. This does not count as a wrong agent. The session that has its servers goes
+  on with them. One that started or loaded without them is followed by a new part after these minutes.
+- **Why a source cannot be read.** `sourceProblem` has a sentence of its own for "off for Personal" and for "needs you to sign in", and the run fails with it. While the app does not know (GitHub could not be asked, the keychain does not answer, the
+  copy of the messages does not open), nothing says that it is off: the run starts, finds no server (`no-source`) and is tried again after 1, 5 and 15 minutes.
+- **Hidden characters** (tags U+E0000 to U+E007F and the word joiner U+2060) leave each mail, message and web text before the model gets it.
+
+With an engine on another computer no session has the three servers, a job that reads one of them waits (`other-computer`), and a sealed session counts like one with notes, all until the user allows it.
+
+### When the engine is on another computer
+
 With an engine on another computer the notes stay here until the user allows it (`notesElsewhere`): no note is in the now block, `memory_search` is refused, and `activity_read` and the now block have no words of a
 note, of the brief, or of a job that reads the notes or is gone. `<earlier_chat>` has no hand-over note, and of a session with notes only what the user typed, without the words of a note. Runs and calls of the app wait
 (`other-computer`).
+
+One setting allows both, notes and accounts: with `notesElsewhere` on, a session has the servers of mail, messages and GitHub also then, and every mail, message and GitHub text that the agent reads in the thread goes to the engine on the
+other computer, as the notes do. A sealed session goes there too. The words of the setting have to say so (`memory.elsewhere…` in `ui/src/lib/personal/personal-settings-strings.ts`). Runs still wait.
 
 ### Memory
 
@@ -495,8 +538,8 @@ app quits, the agents of Chat and Work do not wait for this. Pause stops the run
 gone writes nothing. When Personal is on again, one silent message names the single times that passed and the tasks that Off stopped. It is written before the jobs move, so a
 write that fails loses no reminder.
 
-**Reads.** A run reads the web, or the user's own records, or nothing. **Never two of them.** The host enforces it by the run's key. A run that reads the web gets the writing style and the language of the settings, and no note, no name, no
-rule. In the text of a task that the agent writes, the user's own name becomes "the user", unless the user typed it in the message. A run with other access gets the rules too, but not one of a web job that runs without a provider: a later run gets what it told. A monitor of a page, a search or a feed takes `web` (when a provider is set) or `nothing`; a folder and a reminder take `nothing`. A `task_start` that reads the web and whose text has a private
+**Reads.** A run reads the web, or the user's own records (`private`), or the mail, or the messages, or GitHub, or nothing. **Never two of them.** The host enforces it by the run's key and by the one server that it gets. A run that reads mail, messages or GitHub has the read tools of that server and `job_data`, and no other tool. When its source is off, the run fails with "Mail is off for Personal. Turn it on in Settings, Integrations.", and such a job cannot be made. A value of `reads` that this version does not know never runs. A run that reads the web gets the writing style and the language of the settings, and no note, no name, no
+rule. In the text of a task that the agent writes, the user's own name becomes "the user", unless the user typed it in the message. A run with other access gets the rules too, but not one of a web job that runs without a provider: a later run gets what it told. A monitor of a page, a search or a feed takes `web` (when a provider is set) or `nothing`; a folder and a reminder take `nothing`. No monitor and no reminder reads an account. A `task_start` that reads the web and whose text has a private
 part (the check of the thread's web calls) becomes a draft with a card. When a job gets the web, its next runs get nothing of what its earlier runs told, and no answer to them.
 
 **A changed job.** With the id of a job that is on, a draft tool changes days, time and title at once; in a marked session only when the user plainly asks for it
@@ -631,18 +674,20 @@ Arguments are strings and numbers only, results are plain text of at most 16,000
 
 ## Safety
 
-| Risk                                          | Answer                                                                                                                                                                                                                                         |
-| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A page tells the agent to do something        | Results are data by rule; the thread's tools change only the user's own records; a routine or monitor needs a press; a note needs the user's words, and in a marked session so does a reminder, a task or a switch                             |
-| A page takes notes out                        | A run never has notes and web. The thread checks each web call in code. Links in a message do not work, only checked sources                                                                                                                   |
-| A monitor's page writes to the user           | The title comes from the app and names the job; the source is shown; links and addresses are taken out                                                                                                                                         |
-| The model promises and does nothing           | The row under the answer comes from the record. With no record, "Nothing was set" and a button that sets the reminder or saves the note                                                                                                        |
-| Too many messages                             | Gate, day limit, quiet hours, **Less of this**, pause                                                                                                                                                                                          |
-| A run in a loop                               | Limits for steps, time, runs a day and failures                                                                                                                                                                                                |
-| Someone else reads the store                  | Files 0600 in the user's home; never in a log; keys are taken out of texts; a paired device cannot delete everything                                                                                                                           |
-| A newer app wrote the store, or it is damaged | It is never overwritten, no agent starts, only `settings.json` is written (Off and the settings work); Personal says so and the rest of the app works. A damaged file can be set aside (`aside`: it gets another name) to start with a new one |
-| The Chat routes reach a Personal session      | They answer 409, see below                                                                                                                                                                                                                     |
-| A view in an answer speaks as the user        | Personal draws no views, and a `uiEvent` is refused                                                                                                                                                                                            |
+| Risk                                          | Answer                                                                                                                                                                                                                                                            |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A page tells the agent to do something        | Results are data by rule; the thread's tools change only the user's own records; a routine or monitor needs a press; a note needs the user's words, and in a marked session so does a reminder, a task or a switch                                                |
+| A page or a mail takes the user's mail out    | A session with text of an account is sealed: the web gets only words that the user typed, a fixed list and the dates of this week, and only a typed or listed address. Nothing but typed words goes into the next session. A run never has an account and the web |
+| A mail tells the agent to write to somebody   | A draft is a card, and only the user's Send sends it. A background run cannot draft                                                                                                                                                                               |
+| A page takes notes out                        | A run never has notes and web. The thread checks each web call in code. Links in a message do not work, only checked sources                                                                                                                                      |
+| A monitor's page writes to the user           | The title comes from the app and names the job; the source is shown; links and addresses are taken out                                                                                                                                                            |
+| The model promises and does nothing           | The row under the answer comes from the record. With no record, "Nothing was set" and a button that sets the reminder or saves the note                                                                                                                           |
+| Too many messages                             | Gate, day limit, quiet hours, **Less of this**, pause                                                                                                                                                                                                             |
+| A run in a loop                               | Limits for steps, time, runs a day and failures                                                                                                                                                                                                                   |
+| Someone else reads the store                  | Files 0600 in the user's home; never in a log; keys are taken out of texts; a paired device cannot delete everything                                                                                                                                              |
+| A newer app wrote the store, or it is damaged | It is never overwritten, no agent starts, only `settings.json` is written (Off and the settings work); Personal says so and the rest of the app works. A damaged file can be set aside (`aside`: it gets another name) to start with a new one                    |
+| The Chat routes reach a Personal session      | They answer 409, see below                                                                                                                                                                                                                                        |
+| A view in an answer speaks as the user        | Personal draws no views, and a `uiEvent` is refused                                                                                                                                                                                                               |
 
 ### Known limits
 
@@ -653,6 +698,8 @@ Arguments are strings and numbers only, results are plain text of at most 16,000
   count as a wish: "The recipe has no nuts any more" and "Delete the nuts from the recipe" for a note, "Read me the part on GPU prices" for the switch of a job with GPU in its
   title, "Stop reading" for a pause of everything. The answer shows a row for each of them, and all of them can be taken back.
 - A line of a page that the hand-over notes carry on for more than a week does not mark a session any more.
+- In a sealed session the agent can still choose which of the user's own words and of the fixed list to search for, in which order and case, and which result of a search to open. Each says very little.
+- The hidden characters that make the flags of England, Scotland and Wales go too, so these show as a black flag to the model.
 - While notes stay on this computer and the engine is on another one, the model does not get the messages of a job that reads nothing either.
 - When the engine moves to another computer between the last check and the send, that one message can still go there.
 - A page can learn a few letters by the names of its own subdomains, because the agent may open links that the page shows (at most 5 of one page in an answer, and 5 in a whole
@@ -775,6 +822,7 @@ The pages use the components of the app and these Arc and Arc Pro parts, vendore
 ## Tests
 
 - `packages/dashboard/__test__/personal-*.test.ts`: the store, plans over summer time, the clock after sleep, the gate line by line, monitors on a local server, the broker and each tool, prompts, routes, one run on the fake agent.
+- `personal-accounts.test.ts`, `personal-accounts-host.test.ts`, `personal-sealed-web.test.ts`: the sealed session, the servers of the accounts in each session, and what a search may hold.
 - `personal-e2e.test.ts`: the whole runtime over its routes with the fake agent, whose tool calls go through the real socket; `helpers/personal-app.ts` starts it with a clock that the test moves.
 - `personal-no-views.test.ts`: the whole runtime with the real engine of the views (project `addon`): the same answer is a view in Chat and text in Personal, and a run waits while a view is built.
 - `chat-agent-host*.test.ts`, `chat-guard.test.ts`: the third mode; `personal-real-agent.test.ts` and `personal-e2e-agent.test.ts` with a real `mlx-agent` (`MLX_AGENT_E2E_BIN`) and a scripted engine.
@@ -785,7 +833,7 @@ The pages use the components of the app and these Arc and Arc Pro parts, vendore
 
 ## Later
 
-Mail and calendar as sources and as kinds of monitors, voice, suggestions of routines from repeated requests, reminders that the phone keeps and tells by itself, standing permissions for actions, more than one agent.
+Monitors of mail, messages and GitHub, a calendar as a source, voice, suggestions of routines from repeated requests, reminders that the phone keeps and tells by itself, standing permissions for actions, more than one agent.
 
 Smaller, the most useful first. Each line says how it should be:
 

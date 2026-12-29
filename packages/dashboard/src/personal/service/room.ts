@@ -55,6 +55,7 @@ function furnish(core: PersonalCore, parts: RoomParts, store: Room['store']): Ro
     checker: parts.checker,
     mayRun: (options) => engine.gate.forRun(options),
     webRules: () => deps.webRules(),
+    sourceProblem: (source) => core.sourceProblem(source),
     secrets: () => [...deps.secrets(), ...parts.secrets()],
     ...(deps.locale === undefined ? {} : { locale: () => deps.locale!() }),
     onMove: () => core.moved(),

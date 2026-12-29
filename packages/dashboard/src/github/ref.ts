@@ -5,6 +5,8 @@
  * (`@scope/name@1.0.0`), which reaches a GraphQL variable only, never a path.
  */
 
+import { isItemNumber, isOwnerName, isRepoName } from '../chat/github/names.js';
+
 export type GhRefParts =
   | { kind: 'number'; owner: string; repo: string; number: string }
   | { kind: 'commit'; owner: string; repo: string; sha: string }
@@ -12,10 +14,6 @@ export type GhRefParts =
   | { kind: 'release'; owner: string; repo: string; tag: string };
 
 const KEY_MAX = 256;
-const OWNER_MAX = 39;
-const REPO_MAX = 100;
-const NUMBER_DIGITS_MAX = 10;
-const NUMBER_MAX = 2_147_483_647;
 const SHA_MIN = 7;
 const SHA_MAX = 40;
 const TAG_MAX = 100;
@@ -31,47 +29,11 @@ function isDigit(code: number): boolean {
   return code >= 0x30 && code <= 0x39;
 }
 
-function isLetter(code: number): boolean {
-  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
-}
-
 function isHex(code: number): boolean {
   return isDigit(code) || (code >= 0x41 && code <= 0x46) || (code >= 0x61 && code <= 0x66);
 }
 
 const HYPHEN = 0x2d;
-const UNDERSCORE = 0x5f;
-const DOT = 0x2e;
-
-function isOwner(text: string): boolean {
-  if (text.length < 1 || text.length > OWNER_MAX) return false;
-  const first = text.charCodeAt(0);
-  if (!isLetter(first) && !isDigit(first)) return false;
-  for (let i = 1; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (!isLetter(code) && !isDigit(code) && code !== HYPHEN && code !== UNDERSCORE) return false;
-  }
-  return true;
-}
-
-function isRepo(text: string): boolean {
-  if (text.length < 1 || text.length > REPO_MAX) return false;
-  if (text.charCodeAt(0) === HYPHEN) return false;
-  let dotsOnly = true;
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code !== DOT) dotsOnly = false;
-    if (!isLetter(code) && !isDigit(code) && code !== HYPHEN && code !== UNDERSCORE && code !== DOT) return false;
-  }
-  return !dotsOnly;
-}
-
-function isNumber(text: string): boolean {
-  if (text.length < 1 || text.length > NUMBER_DIGITS_MAX) return false;
-  if (text.charCodeAt(0) === 0x30) return false;
-  for (let i = 0; i < text.length; i += 1) if (!isDigit(text.charCodeAt(i))) return false;
-  return Number(text) <= NUMBER_MAX;
-}
 
 function isSha(text: string): boolean {
   if (text.length < SHA_MIN || text.length > SHA_MAX) return false;
@@ -117,7 +79,7 @@ export function parseRefKey(key: string): GhRefParts | null {
   const parts = key.split('/');
   if (parts.length < 4) return null;
   const [owner, repo, kind, id] = parts as [string, string, string, string];
-  if (!isOwner(owner) || !isRepo(repo)) return null;
+  if (!isOwnerName(owner) || !isRepoName(repo)) return null;
   if (kind === 'release') {
     const tag = parts.slice(3).join('/');
     return isTag(tag) ? { kind: 'release', owner, repo, tag } : null;
@@ -126,7 +88,7 @@ export function parseRefKey(key: string): GhRefParts | null {
   switch (kind) {
     case 'pull':
     case 'issue':
-      return isNumber(id) ? { kind: 'number', owner, repo, number: id } : null;
+      return isItemNumber(id) ? { kind: 'number', owner, repo, number: id } : null;
     case 'commit':
       return isSha(id) ? { kind: 'commit', owner, repo, sha: id.toLowerCase() } : null;
     case 'advisory':

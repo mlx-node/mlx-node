@@ -104,11 +104,26 @@ export type MonitorTarget =
   /** Names, sizes and times only. */
   | { type: 'folder'; path: string };
 
+/** The accounts of the user that Personal can read, each with a switch of its own. */
+export const ACCOUNT_SOURCES = ['mail', 'messages', 'github'] as const;
+export type AccountSource = (typeof ACCOUNT_SOURCES)[number];
+
+export const JOB_READS = ['web', 'private', ...ACCOUNT_SOURCES, 'nothing'] as const;
 /**
- * What a run may read beside its own data: public pages, or the user's notes and records, or neither. Never both. A
- * monitor of a page, a search or a feed takes `web` or `nothing`; one of a folder takes `nothing`; so does a reminder.
+ * What a run may read beside its own data, one thing only: public pages, the user's notes and records (`private`), one
+ * of their accounts, or nothing. A monitor of a page, a search or a feed takes `web` or `nothing`; one of a folder
+ * takes `nothing`; so does a reminder.
  */
-export type JobReads = 'web' | 'private' | 'nothing';
+export type JobReads = (typeof JOB_READS)[number];
+
+export function isAccountSource(value: string): value is AccountSource {
+  return (ACCOUNT_SOURCES as readonly string[]).includes(value);
+}
+
+/** False for a value that a newer version of the app wrote: it is never run. */
+export function isJobReads(value: string): value is JobReads {
+  return (JOB_READS as readonly string[]).includes(value);
+}
 
 /** Where a result goes: a message, the next brief, or the Activity page only. */
 export type JobDelivery = 'message' | 'brief' | 'log';
@@ -399,6 +414,8 @@ export interface PersonalState {
   notSet: { sessionId: string; text: string; at: number; wish?: 'reminder' | 'note' } | null;
   /** The engine of another computer answers the thread, and the notes stay away from it until the user allows it. */
   engineElsewhere: { allowed: boolean } | null;
+  /** The accounts that Personal may read: connected, and their switch for Personal is on. */
+  sources: Record<AccountSource, boolean>;
   /** They start at a time stamp, so a restart never repeats a number. Today is read again when any but `activity` moved. */
   rev: { thread: number; messages: number; jobs: number; notes: number; activity: number; settings: number };
 }
@@ -451,7 +468,10 @@ export interface ThreadPart {
   sessionId: string;
   startedAt: number;
   endedAt: number | null;
-  /** Why it began: the first one, a new day, the last one was full, a note was forgotten, web search went on or off. */
+  /**
+   * Why it began: the first one, a new day, the last one was full, a note was forgotten, web search or an integration
+   * went on or off.
+   */
   why: 'first' | 'day' | 'full' | 'forgot' | 'web';
   /** Names of files of the part before it that are no longer open here. */
   closedFiles: string[];

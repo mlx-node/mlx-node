@@ -50,7 +50,8 @@ export class EngineDesk {
   }
 
   private async run(input: HostRunInput): Promise<HostRunEnd> {
-    this.reading.set(input.runId, this.startsWith(input));
+    // The job can change while its run works, so its access is fixed here: it is what the session was made with.
+    this.reading.set(input.runId, input.reads);
     let session: string | null = null;
     const onSession = (id: string): void => {
       session = id;
@@ -63,15 +64,6 @@ export class EngineDesk {
       this.reading.delete(input.runId);
       if (session !== null) this.own.delete(session);
     }
-  }
-
-  /** The job can change while its run works, so its access is fixed here. A run with the web never has more. */
-  private startsWith({ runId, web }: HostRunInput): JobReads {
-    if (web) return 'web';
-    const store = this.core.room?.store;
-    const jobId = store?.run(runId)?.jobId ?? null;
-    const reads = jobId === null ? undefined : store?.job(jobId)?.reads;
-    return reads === 'private' ? 'private' : 'nothing';
   }
 
   // ---- The user --------------------------------------------------------------------------------------------------

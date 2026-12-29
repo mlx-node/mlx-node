@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   func applicationDidFinishLaunching(_ notification: Notification) {
     #if DEBUG
       if let folder = DebugArguments.shots { return ShotMaker.run(into: folder) }
+      if let folder = DebugArguments.frames { return FilmMaker.run(into: folder) }
       if let text = DebugArguments.selfTest { return SelfTest.run(on: text) }
       if DebugArguments.isDemo { return ways = Demo.start() }
     #endif
