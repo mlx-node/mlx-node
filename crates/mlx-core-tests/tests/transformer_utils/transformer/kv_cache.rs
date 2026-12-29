@@ -1470,7 +1470,7 @@ fn empty_kv_and_rotating_cache_rejected_first_append_does_not_publish_buffers() 
     growing_kv.update_and_fetch(&good_k, &good_v).unwrap();
     assert_eq!(growing_kv.get_offset(), 1);
     assert_eq!(growing_kv.capacity().unwrap(), 1);
-    let bad_v_same_width = MxArray::from_float32(&vec![-1.0; 24], &[1, 2, 3, 4]).unwrap();
+    let bad_v_same_width = MxArray::from_float32(&[-1.0; 24], &[1, 2, 3, 4]).unwrap();
     assert!(
         growing_kv
             .update_and_fetch(&good_k, &bad_v_same_width)

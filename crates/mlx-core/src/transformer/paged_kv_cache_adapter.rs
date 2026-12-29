@@ -1286,6 +1286,7 @@ mod paged_verify_multi_lane_spec {
     /// One request lane inside a single-dispatch Apple10 `M = 32` batched
     /// verify / verify-tree attention launch (`1..=8` lanes).
     #[derive(Clone, Copy)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub struct PagedVerifyMultiLaneSpec<'a> {
         pub seq_id: SeqId,
         pub committed: u32,

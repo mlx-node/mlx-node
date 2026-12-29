@@ -1268,7 +1268,7 @@ fn uniform_q4k_projection(n: i64, k: i64, seed: u64) -> Result<QuantizedLinear> 
     // Force all 8 sub-blocks of every 256-elem super-block to share sub-block 0's (sc, m)
     // so `try_compact_q4k_uniform` losslessly compacts into `q4ku@t64`.
     if let KQuantScales::Unsigned(ref mut sc) = arrays.scales {
-        for sb in sc.chunks_exact_mut(16) {
+        for sb in sc.as_chunks_mut::<16>().0 {
             let sc0 = sb[0];
             let m0 = sb[1];
             for sub in 1..8 {
@@ -2243,7 +2243,7 @@ fn clean_q4k_head_fixture(
         *b = 0x2400u16 + ((i as u16) & 0x01FFu16);
     }
     if uniform && let KQuantScales::Unsigned(ref mut sc) = arrays.scales {
-        for sb in sc.chunks_exact_mut(16) {
+        for sb in sc.as_chunks_mut::<16>().0 {
             let sc0 = sb[0];
             let m0 = sb[1];
             for sub in 1..8 {
@@ -2513,10 +2513,11 @@ fn q4k_and_q4ku_m1_m2_zero_dram_argmax_matches_reference() -> Result<()> {
     Ok(())
 }
 
-/// Wave 2-B: Fused zero-DRAM `Q4_K` & `Q4_KU` `softcap + suppressed_open_token
-/// + topk64 + dflash2_rows_tree_select_sparse` produces the **EXACT same drawn
-/// token IDs** as dense `try_q4k_head_f32 + inkling2_lm_head_softcap +
-/// mask_suppressed_token + submit_sampled_tree_rows[_batched]`.
+/// Wave 2-B: Fused zero-DRAM `Q4_K` & `Q4_KU` (`softcap` +
+/// `suppressed_open_token` + `topk64` + `dflash2_rows_tree_select_sparse`)
+/// produces the **EXACT same drawn token IDs** as dense
+/// `try_q4k_head_f32` + `inkling2_lm_head_softcap` + `mask_suppressed_token` +
+/// `submit_sampled_tree_rows[_batched]`.
 #[test]
 fn q4k_and_q4ku_fused_topk64_and_sparse_sampled_tree_exact_parity() -> Result<()> {
     use mlx_core::engine::penalties::mask_suppressed_token;
@@ -3155,7 +3156,7 @@ fn bench_m5_max_prefill_wave_a() -> Result<()> {
                         && t.name.contains("blk.")
                 })
                 .unwrap_or_else(|| panic!("expected real GGUF tensor of type {want_ty:?}"));
-            let loaded = load_gguf_tensor(&mut reader, &gguf, tinfo, opts.clone())?;
+            let loaded = load_gguf_tensor(&mut reader, &gguf, tinfo, opts)?;
             let stem = tinfo.name.strip_suffix(".weight").unwrap_or(&tinfo.name);
             let mut params: HashMap<String, MxArray> = HashMap::new();
             for (k, v) in loaded {
