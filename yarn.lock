@@ -2084,9 +2084,9 @@ __metadata:
     "@radix-ui/react-switch": "npm:1.4.8"
     "@radix-ui/react-tabs": "npm:1.2.8"
     "@radix-ui/react-tooltip": "npm:1.5.3"
-    "@shikijs/engine-javascript": "npm:4.8.2"
-    "@shikijs/langs": "npm:4.8.2"
-    "@shikijs/primitive": "npm:4.8.2"
+    "@shikijs/engine-javascript": "npm:4.8.3"
+    "@shikijs/langs": "npm:4.8.3"
+    "@shikijs/primitive": "npm:4.8.3"
     "@tailwindcss/vite": "npm:^4.3.5"
     "@types/node": "catalog:"
     "@types/react": "npm:^19.3.0"
@@ -5991,44 +5991,44 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@shikijs/engine-javascript@npm:4.8.2":
-  version: 4.8.2
-  resolution: "@shikijs/engine-javascript@npm:4.8.2"
+"@shikijs/engine-javascript@npm:4.8.3":
+  version: 4.8.3
+  resolution: "@shikijs/engine-javascript@npm:4.8.3"
   dependencies:
-    "@shikijs/types": "npm:4.8.2"
+    "@shikijs/types": "npm:4.8.3"
     "@shikijs/vscode-textmate": "npm:^10.1.0"
     oniguruma-to-es: "npm:^4.3.6"
-  checksum: 10c0/5c1048b2e32038458aa26b7daa64c90e4b93d01ed3751a5c621e46626623170c1cd989029df0094e422c0d2035b12baaae4f0a2fcd1f085924d6cc6a5c91b238
+  checksum: 10c0/133082182ded51453fb05c056b6f25b1118888474abfc5192a493fac590ab83e3371d1ef33393703d7ca21ca93c880cebbb83f5cd0502a29657e20b750b639f6
   languageName: node
   linkType: hard
 
-"@shikijs/langs@npm:4.8.2":
-  version: 4.8.2
-  resolution: "@shikijs/langs@npm:4.8.2"
+"@shikijs/langs@npm:4.8.3":
+  version: 4.8.3
+  resolution: "@shikijs/langs@npm:4.8.3"
   dependencies:
-    "@shikijs/types": "npm:4.8.2"
-  checksum: 10c0/b38dd2d5127ebcdec72335ee75252234ed84889e0ed67ed8161c8f83429dd21f3853ad65c6f4d5e91d7f8ffd3344fbcdaccb2eba431f5be01d7f9f19501c4ec8
+    "@shikijs/types": "npm:4.8.3"
+  checksum: 10c0/1e7af86a50e99127d48d9f2b8485b10c6cbeafd650dd9197c720e12ee88a82fccda419ddff49bbbb44e03bda75893ab957437c2233e09e1ca074b010f82973b3
   languageName: node
   linkType: hard
 
-"@shikijs/primitive@npm:4.8.2":
-  version: 4.8.2
-  resolution: "@shikijs/primitive@npm:4.8.2"
+"@shikijs/primitive@npm:4.8.3":
+  version: 4.8.3
+  resolution: "@shikijs/primitive@npm:4.8.3"
   dependencies:
-    "@shikijs/types": "npm:4.8.2"
+    "@shikijs/types": "npm:4.8.3"
     "@shikijs/vscode-textmate": "npm:^10.1.0"
     "@types/hast": "npm:^3.0.5"
-  checksum: 10c0/3f6cc6f7b2581a6e9038377777c3eee29bbdac8ec0cd404e7ac4ea5541514d07746f4e8019e321283b7e2d4966becfc923b7801a1eb4730c1d645cc17cc89ec9
+  checksum: 10c0/a828f50ba19139c252e9d4255c638fa8515aab6dcb3277f3801f5dd97d2d2a4c6b398098af3613440c5dffb222baf4f355c700d0d278da12be72685ed828fe4e
   languageName: node
   linkType: hard
 
-"@shikijs/types@npm:4.8.2":
-  version: 4.8.2
-  resolution: "@shikijs/types@npm:4.8.2"
+"@shikijs/types@npm:4.8.3":
+  version: 4.8.3
+  resolution: "@shikijs/types@npm:4.8.3"
   dependencies:
     "@shikijs/vscode-textmate": "npm:^10.1.0"
     "@types/hast": "npm:^3.0.5"
-  checksum: 10c0/0fe49a523da51727c93249ce36159c23d93c05ba24c5d1bf0cd815d5f0a97aab749c4cddd5bbe66f3a85c80e499f1f61be310d030ff926d5aad2c4da7ff50a88
+  checksum: 10c0/e203e84b1fcb1a0ac239bacdda941a5521e04c34a0f5a350edb7e5aab78c021c9cd81091246c1d7ced08fdcbcdc992e47df55506a2f17311c07792298cb3847b
   languageName: node
   linkType: hard
 
