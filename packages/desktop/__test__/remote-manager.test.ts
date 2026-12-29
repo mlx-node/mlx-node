@@ -236,6 +236,19 @@ function createMockMdnsBus(): MockMdnsBus {
  * Real event-loop turns until `predicate` holds: socket I/O runs, fake timers stay where they are. The deadline is on
  * the one clock no test here fakes.
  */
+/** A free port below the range the systems give out, so no other test gets it before the host opens it. */
+async function freePort(): Promise<number> {
+  for (;;) {
+    const port = 20_000 + Math.floor(Math.random() * 10_000);
+    const isFree = await new Promise<boolean>((resolve) => {
+      const probe = net.createServer();
+      probe.once('error', () => resolve(false));
+      probe.listen(port, '127.0.0.1', () => probe.close(() => resolve(true)));
+    });
+    if (isFree) return port;
+  }
+}
+
 async function waitFor(predicate: () => boolean, timeoutMs = 5_000, label = 'condition'): Promise<void> {
   const deadline = process.hrtime.bigint() + BigInt(timeoutMs) * 1_000_000n;
   while (!predicate()) {
@@ -1172,16 +1185,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     const snapBefore = air.manager.getRemoteEngineSnapshot()!;
     expect(snapBefore.localUrl).toBeTruthy();
 
-    // Pick a fresh ephemeral TCP port for Mac Studio to move to
-    const probeServer = http.createServer();
-    const secondPort = await new Promise<number>((resolve, reject) => {
-      probeServer.once('error', reject);
-      probeServer.listen(0, '127.0.0.1', () => {
-        const addr = probeServer.address() as AddressInfo;
-        const p = addr.port;
-        probeServer.close(() => resolve(p));
-      });
-    });
+    const secondPort = await freePort();
 
     // Move Mac Studio to `secondPort` -> Gateway restarts on `secondPort` and mDNS re-announces!
     const movedRes = await studio.manager.handleAction({
@@ -1614,14 +1618,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     cleanups.push(() => rpc.close());
 
     // Move Mac Studio to a new port while MacBook Air is connected in Mode 1 -> bridge updates address and reconnects!
-    const probe = http.createServer();
-    const newPort = await new Promise<number>((resolve, reject) => {
-      probe.once('error', reject);
-      probe.listen(0, '127.0.0.1', () => {
-        const p = (probe.address() as AddressInfo).port;
-        probe.close(() => resolve(p));
-      });
-    });
+    const newPort = await freePort();
 
     await studio.manager.handleAction({ action: 'update-host', payload: { port: newPort } });
     await waitFor(
@@ -2790,14 +2787,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     const bus = createMockMdnsBus();
 
     // Reserve an explicit free port so Studio can stop and restart on the exact same port.
-    const probe = http.createServer();
-    const fixedPort = await new Promise<number>((resolve, reject) => {
-      probe.once('error', reject);
-      probe.listen(0, '127.0.0.1', () => {
-        const p = (probe.address() as AddressInfo).port;
-        probe.close(() => resolve(p));
-      });
-    });
+    const fixedPort = await freePort();
 
     const studio = await createPeerHarness('Mac Studio', bus, {
       gatewayPortOverride: undefined,
@@ -4873,14 +4863,7 @@ describe('RemoteManager: through Cloudflare', () => {
     api.onUpload = (upload) => relay.setKeyHashes(upload);
     const viaRelay: RelaySocketConnector = (o) =>
       connectRelaySocket({ ...o, url: relay.url, allowInsecure: true, wsOptions: NO_KEEPALIVE });
-    const probe = http.createServer();
-    const port = await new Promise<number>((resolve, reject) => {
-      probe.once('error', reject);
-      probe.listen(0, '127.0.0.1', () => {
-        const p = (probe.address() as AddressInfo).port;
-        probe.close(() => resolve(p));
-      });
-    });
+    const port = await freePort();
     const sidecar = await createMockSidecar();
     const bus = createMockMdnsBus();
     const studio = await createPeerHarness('Mac Studio', bus, {

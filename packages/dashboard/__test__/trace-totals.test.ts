@@ -64,10 +64,10 @@ const STATE_ROOTS = ['a', 'b'].map((digit) => digit.repeat(32));
 function syntheticRows(count: number, from: number, spanMs: number, home: string, seed = 7): TraceRow[] {
   const next = random(seed);
   const pick = <T>(...values: T[]): T => values[Math.floor(next() * values.length)];
-  /** A missing value, a zero, or a skewed positive one. */
+  /** A missing value, a zero, or a skewed positive one in steps of 1/1024: the last bit of `Math.exp` depends on the CPU. */
   const real = (scale: number): number | null => {
     const kind = next();
-    return kind < 0.15 ? null : kind < 0.3 ? 0 : scale * Math.exp(3 * next() - 1.5);
+    return kind < 0.15 ? null : kind < 0.3 ? 0 : Math.round(scale * Math.exp(3 * next() - 1.5) * 1024) / 1024;
   };
   const whole = (scale: number): number | null => {
     const value = real(scale);
@@ -917,7 +917,7 @@ it('the revision goes up when the stored numbers change', () => {
     }
   }
   // When this fails: old totals no longer mean what the code reads. Raise REVISION in `store.ts`, then both values here.
-  expect([REVISION, digest.digest('hex').slice(0, 16)]).toEqual([1, '6604531721cccceb']);
+  expect([REVISION, digest.digest('hex').slice(0, 16)]).toEqual([1, 'e948577c4761d15a']);
 });
 
 it('a failure is read from its small table, and its row from `traces`', () => {
