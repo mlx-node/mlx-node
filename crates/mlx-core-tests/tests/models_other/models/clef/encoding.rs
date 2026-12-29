@@ -45,7 +45,7 @@ mod reference_tests {
     fn bpe_fragments_match_cloudflare_reference_exactly() {
         let root =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../__test__/fixtures/clef");
-        let tokenizer = tokenizers::Tokenizer::from_file(root.join("tokenizer.json")).unwrap();
+        let tokenizer = mlx_tokenizer::Tokenizer::from_file(root.join("tokenizer.json")).unwrap();
         let fixtures: Value =
             serde_json::from_str(&std::fs::read_to_string(root.join("encoding.json")).unwrap())
                 .unwrap();
@@ -58,7 +58,7 @@ mod reference_tests {
                         .encode_batch(frags.to_vec(), false)
                         .unwrap()
                         .iter()
-                        .map(|e| e.get_ids().to_vec())
+                        .map(|e| e.ids().to_vec())
                         .collect())
                 },
                 fixture["max_length"].as_u64().unwrap() as usize,

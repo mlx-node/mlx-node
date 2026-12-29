@@ -2670,7 +2670,7 @@ mod tests {
     /// Word-level tokenizer over a tiny fixed vocab (ids 0..=6) so the
     /// DecodeStream produces deterministic per-token text — same fixture as
     /// the `run_decode_loop` streaming tests.
-    fn tiny_tokenizer() -> tokenizers::Tokenizer {
+    fn tiny_tokenizer() -> mlx_tokenizer::Tokenizer {
         let json = r#"{
             "version": "1.0",
             "truncation": null,
@@ -2694,7 +2694,7 @@ mod tests {
                 "unk_token": "<unk>"
             }
         }"#;
-        tokenizers::Tokenizer::from_bytes(json.as_bytes())
+        mlx_tokenizer::Tokenizer::from_bytes(json.as_bytes())
             .unwrap_or_else(|e| panic!("tiny tokenizer build failed: {e}"))
     }
 

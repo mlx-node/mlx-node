@@ -5,9 +5,9 @@
 
 use super::{ar, errors::invalid_request, grounding};
 use crate::errors::Result;
+use mlx_tokenizer::Tokenizer;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
-use tokenizers::Tokenizer;
 
 fn is_truthy(value: Option<&Value>) -> bool {
     match value {
@@ -82,7 +82,7 @@ pub fn rewrite_media_evidence_ids(
     let roundtrip = tokenizer
         .encode(text.as_str(), false)
         .map_err(|e| invalid_request(format!("Media evidence prompt re-encode failed: {e}")))?;
-    if roundtrip.get_ids() != ids {
+    if roundtrip.ids() != ids {
         return Err(invalid_request(
             "Media evidence prompt must make a lossless tokenizer roundtrip",
         ));
@@ -96,7 +96,7 @@ pub fn rewrite_media_evidence_ids(
     let revised_enc = tokenizer
         .encode(revised.as_str(), false)
         .map_err(|e| invalid_request(format!("Media evidence revised encode failed: {e}")))?;
-    let revised_ids = revised_enc.get_ids().to_vec();
+    let revised_ids = revised_enc.ids().to_vec();
     let decoded_back = tokenizer
         .decode(&revised_ids, false)
         .map_err(|e| invalid_request(format!("Media evidence revised decode failed: {e}")))?;
@@ -321,7 +321,7 @@ mod tests {
         let ids = tokenizer
             .encode(prompt.as_str(), false)
             .unwrap()
-            .get_ids()
+            .ids()
             .to_vec();
 
         let revised_ids =

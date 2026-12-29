@@ -4,10 +4,8 @@ use mlx_core::tokenizer::{
     ChatMessage, FunctionDefinition, FunctionParameters, Qwen3Tokenizer, ToolCall, ToolDefinition,
 };
 use mlx_core::tools::inkling::MIN_STRUCTURAL_PREFIX_BREAKPOINT_TOKENS;
+use mlx_tokenizer::{AddedToken, TokenizerSpec, byte_level, byte_level_alphabet};
 use napi::bindgen_prelude::Uint8Array;
-use tokenizers::{
-    AddedToken, Tokenizer, normalizers::unicode::NFC, pre_tokenizers::byte_level::ByteLevel,
-};
 
 const QWEN38_TEMPLATE: &str =
     include_str!("../../../../mlx-core/src/tokenizer/fixtures/qwen3.8-27b/chat_template.jinja");
@@ -47,8 +45,8 @@ const GEMMA4_LIKE_TEMPLATE: &str = r#"{%- if messages and messages[0].role in ['
 /// (`NFC` normalizer + `ByteLevel` pre-tokenizer/post-processor with
 /// `trim_offsets: false` + real added special tokens and optional BPE merges).
 fn build_bpe_tokenizer(template: &str, extra_merges: &[(&str, &str)]) -> Qwen3Tokenizer {
-    let mut vocab: serde_json::Map<String, serde_json::Value> = ByteLevel::alphabet()
-        .into_iter()
+    let mut vocab: serde_json::Map<String, serde_json::Value> = byte_level_alphabet()
+        .iter()
         .enumerate()
         .map(|(id, c)| (c.to_string(), serde_json::json!(id)))
         .collect();
@@ -63,35 +61,31 @@ fn build_bpe_tokenizer(template: &str, extra_merges: &[(&str, &str)]) -> Qwen3To
         merges.push(serde_json::json!([a, b]));
     }
 
-    let model: tokenizers::models::bpe::BPE = serde_json::from_str(
-        &serde_json::json!({
-            "type": "BPE",
-            "vocab": vocab,
-            "merges": merges,
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let model = serde_json::json!({
+        "type": "BPE",
+        "vocab": vocab,
+        "merges": merges,
+    });
 
-    let mut tok = Tokenizer::new(model);
-    tok.with_normalizer(Some(NFC)).unwrap();
-    tok.with_pre_tokenizer(Some(ByteLevel::new(false, true, false)));
-    tok.with_post_processor(Some(ByteLevel::new(false, false, false)));
-    tok.with_decoder(Some(ByteLevel::default()));
-    tok.add_special_tokens([
-        AddedToken::from("<|im_start|>", true),
-        AddedToken::from("<|im_end|>", true),
-        AddedToken::from("<|endoftext|>", true),
-        AddedToken::from("<think>", true),
-        AddedToken::from("</think>", true),
-        AddedToken::from("<|turn>", true),
-        AddedToken::from("<turn|>", true),
-        AddedToken::from("<｜begin▁of▁sentence｜>", true),
-        AddedToken::from("<｜System｜>", true),
-        AddedToken::from("<｜User｜>", true),
-        AddedToken::from("<｜Assistant｜>", true),
-    ])
-    .unwrap();
+    let tok = TokenizerSpec::new(model)
+        .normalizer(serde_json::json!({ "type": "NFC" }))
+        .pre_tokenizer(byte_level(false))
+        .decoder(byte_level(true))
+        .added_tokens([
+            AddedToken::from("<|im_start|>", true),
+            AddedToken::from("<|im_end|>", true),
+            AddedToken::from("<|endoftext|>", true),
+            AddedToken::from("<think>", true),
+            AddedToken::from("</think>", true),
+            AddedToken::from("<|turn>", true),
+            AddedToken::from("<turn|>", true),
+            AddedToken::from("<｜begin▁of▁sentence｜>", true),
+            AddedToken::from("<｜System｜>", true),
+            AddedToken::from("<｜User｜>", true),
+            AddedToken::from("<｜Assistant｜>", true),
+        ])
+        .build()
+        .unwrap();
 
     Qwen3Tokenizer::from_tokenizer(tok, Some(template.to_string())).unwrap()
 }
@@ -136,10 +130,9 @@ fn config_with_tools(tools: Vec<ToolDefinition>) -> ChatConfig {
 fn special_token_offsets_and_byte_offset_to_token_count() {
     let tok = build_bpe_tokenizer(QWEN38_TEMPLATE, &[]);
     let text = "<|im_start|>system\nhello<|im_end|>\n<|im_start|>user\nworld<|im_end|>\n";
-    let encoding =
-        Qwen3Tokenizer::encode_internal(tok.inner_tokenizer_arc(), text, Some(false)).unwrap();
-    let ids = encoding.get_ids();
-    let offsets = encoding.get_offsets();
+    let encoding = tok.inner().encode_with_offsets(text, false).unwrap();
+    let ids = encoding.ids();
+    let offsets = encoding.offsets();
     let im_start_id = tok.inner().token_to_id("<|im_start|>").unwrap();
     let im_end_id = tok.inner().token_to_id("<|im_end|>").unwrap();
 

@@ -3098,14 +3098,14 @@ struct MuseGlimmerEmitter {
 }
 
 struct MuseGlimmerTurnObserver {
-    tokenizer: Arc<tokenizers::Tokenizer>,
+    tokenizer: Arc<mlx_tokenizer::Tokenizer>,
     guard: StreamGuard,
     observed_tokens: Vec<u32>,
     reasoning_tokens: u32,
 }
 
 impl MuseGlimmerTurnObserver {
-    fn new(tokenizer: Arc<tokenizers::Tokenizer>) -> Self {
+    fn new(tokenizer: Arc<mlx_tokenizer::Tokenizer>) -> Self {
         Self {
             guard: StreamGuard::new(tokenizer.clone(), 1024, usize::MAX, 4096),
             tokenizer,

@@ -14,13 +14,13 @@ use mlx_clairic::{
     },
     typed_prompt::EncodedRecord,
 };
+use mlx_tokenizer::Tokenizer;
 use napi::{Either, Error, Result};
 use serde_json::{Map, Value};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
 };
-use tokenizers::Tokenizer;
 
 pub use mlx_clairic::head_config::*;
 

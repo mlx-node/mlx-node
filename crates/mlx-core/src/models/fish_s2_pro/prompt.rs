@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
+use mlx_tokenizer::Tokenizer;
 use napi::{Error, Result};
-use tokenizers::Tokenizer;
 
 use crate::array::MxArray;
 
@@ -30,7 +30,7 @@ impl Modality {
     }
 }
 
-/// Wrapper around HuggingFace `tokenizers::Tokenizer` for Fish S2-Pro.
+/// Wrapper around HuggingFace `mlx_tokenizer::Tokenizer` for Fish S2-Pro.
 pub struct FishTokenizer {
     inner: Tokenizer,
     im_start_id: i32,
@@ -96,7 +96,7 @@ impl FishTokenizer {
             .inner
             .encode(text, false)
             .map_err(|e| Error::from_reason(format!("Tokenizer encode failed: {e}")))?;
-        Ok(enc.get_ids().iter().map(|&id| id as i32).collect())
+        Ok(enc.ids().iter().map(|&id| id as i32).collect())
     }
 
     /// Encode caller-supplied text (target speech, reference transcript, style

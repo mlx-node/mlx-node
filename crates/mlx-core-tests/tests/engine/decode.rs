@@ -411,10 +411,8 @@ mod run_decode_loop_tests {
 
     /// Word-level tokenizer over a tiny fixed vocab so the
     /// DecodeStream produces deterministic per-token text
-    /// (space-joined words; ids 0..=5). Built via the standard
-    /// tokenizer.json deserialization path (the builder API requires
-    /// tokenizers' internal AHashMap, which is not re-exported).
-    fn tiny_tokenizer() -> tokenizers::Tokenizer {
+    /// (space-joined words; ids 0..=5).
+    fn tiny_tokenizer() -> mlx_tokenizer::Tokenizer {
         let json = r#"{
             "version": "1.0",
             "truncation": null,
@@ -438,7 +436,7 @@ mod run_decode_loop_tests {
                 "unk_token": "<unk>"
             }
         }"#;
-        tokenizers::Tokenizer::from_bytes(json.as_bytes())
+        mlx_tokenizer::Tokenizer::from_bytes(json.as_bytes())
             .unwrap_or_else(|e| panic!("tiny tokenizer build failed: {e}"))
     }
 

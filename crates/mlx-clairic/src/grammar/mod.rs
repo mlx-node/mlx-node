@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use llguidance::api::{ParserLimits, TopLevelGrammar};
 use llguidance::{Matcher, ParserFactory};
+use mlx_tokenizer::Tokenizer;
 use sha2::{Digest, Sha256};
-use tokenizers::Tokenizer;
 use toktrie::{SimpleVob, TokEnv};
 
 use crate::errors::{ClairicError, Result};
@@ -201,7 +201,7 @@ pub struct GrammarEngine {
 }
 
 impl GrammarEngine {
-    /// Create a [`GrammarEngine`] directly from a HuggingFace `tokenizers::Tokenizer`.
+    /// Create a [`GrammarEngine`] directly from a HuggingFace `mlx_tokenizer::Tokenizer`.
     pub fn new(
         tokenizer: Arc<Tokenizer>,
         vocab_size: usize,

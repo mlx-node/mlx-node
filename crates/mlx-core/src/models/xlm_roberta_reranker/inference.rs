@@ -10,13 +10,13 @@ use crate::{
     },
     nn::{Embedding, LayerNorm},
 };
+use mlx_tokenizer::Tokenizer;
 use napi::{Error, Result};
 use serde_json::{Value, json};
 use std::{
     path::Path,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use tokenizers::{Encoding, Tokenizer};
 
 struct Layer {
     q: LinearProj,
@@ -46,7 +46,9 @@ pub struct Model {
 }
 pub struct Pair {
     pub index: usize,
-    pub encoding: Encoding,
+    /// Query and document with the special tokens of the pair template around them.
+    /// `Model::load` checks that this template uses token type 0 only.
+    pub ids: Vec<u32>,
 }
 pub struct Prepared {
     pub pairs: Vec<Pair>,
@@ -57,20 +59,6 @@ pub struct Prepared {
 }
 fn too_large(message: impl std::fmt::Display) -> Error {
     Error::from_reason(format!("rerank_input_too_large: {message}"))
-}
-fn prefix(e: &Encoding, n: usize) -> Encoding {
-    // Copy only retained tokens, without creating overflow encodings or decoding.
-    Encoding::new(
-        e.get_ids()[..n].to_vec(),
-        e.get_type_ids()[..n].to_vec(),
-        e.get_tokens()[..n].to_vec(),
-        e.get_word_ids()[..n].to_vec(),
-        e.get_offsets()[..n].to_vec(),
-        e.get_special_tokens_mask()[..n].to_vec(),
-        e.get_attention_mask()[..n].to_vec(),
-        vec![],
-        Default::default(),
-    )
 }
 pub fn sigmoid(logit: f32) -> Result<f64> {
     if !logit.is_finite() {
@@ -134,7 +122,7 @@ pub fn position_ids(ids: &[u32], pad: u32) -> Vec<u32> {
         .collect()
 }
 pub fn batch_end(pairs: &[Pair], start: usize, policy: &Policy) -> usize {
-    let longest = pairs[start].encoding.len();
+    let longest = pairs[start].ids.len();
     let count = policy
         .max_batch_size
         .min(policy.max_batch_tokens / longest)
@@ -161,8 +149,7 @@ impl Model {
         }
         if tokenizer
             .get_vocab(true)
-            .values()
-            .any(|&id| i64::from(id) >= config.vocab_size)
+            .any(|(_, id)| i64::from(id) >= config.vocab_size)
         {
             return Err(invalid("tokenizer vocabulary exceeds embedding dimensions"));
         }
@@ -180,16 +167,16 @@ impl Model {
             let q = tokenizer.encode("query", false).map_err(invalid)?;
             let d = tokenizer.encode(text, false).map_err(invalid)?;
             let pair = tokenizer
-                .post_process(q.clone(), Some(d.clone()), true)
+                .encode_pair("query", text, true)
                 .map_err(invalid)?;
             let mut expected = vec![config.bos_token_id];
-            expected.extend_from_slice(q.get_ids());
+            expected.extend_from_slice(q.ids());
             expected.extend([config.eos_token_id, config.eos_token_id]);
-            expected.extend_from_slice(d.get_ids());
+            expected.extend_from_slice(d.ids());
             expected.push(config.eos_token_id);
-            if pair.get_ids() != expected
-                || pair.get_type_ids().iter().any(|&v| v != 0)
-                || pair.get_attention_mask().iter().any(|&v| v != 1)
+            if pair.ids() != expected
+                || tokenizer.join_pair(q.ids(), d.ids()) != expected
+                || pair.type_ids().unwrap_or_default().iter().any(|&v| v != 0)
             {
                 return Err(invalid("unsupported XLM-R pair post-processor"));
             }
@@ -298,7 +285,7 @@ impl Model {
         if truncated_query && !request.truncate {
             return Err(too_large("query token limit exceeded"));
         }
-        let q = prefix(&q, q.len().min(self.policy.max_query_tokens));
+        let q = &q.ids()[..q.len().min(self.policy.max_query_tokens)];
         let doc_limit = self
             .policy
             .max_document_tokens
@@ -326,23 +313,16 @@ impl Model {
                 }
                 truncated_documents.push(index);
             }
-            let d = prefix(&d, d.len().min(doc_limit));
-            let encoding = self
+            let ids = self
                 .tokenizer
-                .post_process(q.clone(), Some(d), true)
-                .map_err(invalid)?;
-            if encoding.len() > self.policy.max_pair_tokens {
+                .join_pair(q, &d.ids()[..d.len().min(doc_limit)]);
+            if ids.len() > self.policy.max_pair_tokens {
                 return Err(invalid("post-processor exceeded validated pair overhead"));
             }
-            prompt_tokens += encoding.len();
-            pairs.push(Pair { index, encoding });
+            prompt_tokens += ids.len();
+            pairs.push(Pair { index, ids });
         }
-        pairs.sort_by(|a, b| {
-            b.encoding
-                .len()
-                .cmp(&a.encoding.len())
-                .then(a.index.cmp(&b.index))
-        });
+        pairs.sort_by(|a, b| b.ids.len().cmp(&a.ids.len()).then(a.index.cmp(&b.index)));
         Ok(Prepared {
             pairs,
             input_tokens,
@@ -394,30 +374,23 @@ impl Model {
         let batch = pairs.len() as i64;
         let length = pairs
             .iter()
-            .map(|p| p.encoding.len())
+            .map(|p| p.ids.len())
             .max()
             .ok_or_else(|| invalid("empty batch"))?;
         let mut ids = Vec::with_capacity(pairs.len() * length);
         let mut pos = Vec::with_capacity(ids.capacity());
-        let mut types = Vec::with_capacity(ids.capacity());
         let mut mask = Vec::with_capacity(ids.capacity());
         for p in pairs {
-            ids.extend_from_slice(p.encoding.get_ids());
-            pos.extend(position_ids(p.encoding.get_ids(), self.config.pad_token_id));
-            types.extend_from_slice(p.encoding.get_type_ids());
-            mask.extend(
-                p.encoding
-                    .get_attention_mask()
-                    .iter()
-                    .map(|&v| if v == 0 { f32::NEG_INFINITY } else { 0.0 }),
-            );
-            let pad = length - p.encoding.len();
+            ids.extend_from_slice(&p.ids);
+            pos.extend(position_ids(&p.ids, self.config.pad_token_id));
+            mask.extend(std::iter::repeat_n(0.0, p.ids.len()));
+            let pad = length - p.ids.len();
             ids.extend(std::iter::repeat_n(self.config.pad_token_id, pad));
             pos.extend(std::iter::repeat_n(self.config.pad_token_id, pad));
-            types.extend(std::iter::repeat_n(0, pad));
             mask.extend(std::iter::repeat_n(f32::NEG_INFINITY, pad));
         }
         let shape = [batch, length as i64];
+        let types = vec![0; ids.len()];
         // Match HF's addition order: word + token type, then position.
         let mut x = self.embedding_norm.forward(
             &self
@@ -495,7 +468,7 @@ impl Backend for Model {
         while start < prepared.pairs.len() {
             let end = batch_end(&prepared.pairs, start, &self.policy);
             let pairs = &prepared.pairs[start..end];
-            padded_tokens += pairs.len() * pairs[0].encoding.len();
+            padded_tokens += pairs.len() * pairs[0].ids.len();
             for (pair, logit) in pairs.iter().zip(self.forward(pairs, cancel, shutdown)?) {
                 results.push((pair.index, sigmoid(logit)?));
             }

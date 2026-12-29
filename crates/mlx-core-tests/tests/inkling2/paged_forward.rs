@@ -523,8 +523,8 @@ mod tests {
 mod stream_emitter_tests {
     use std::cell::RefCell;
 
+    use mlx_tokenizer::{AddedToken, TokenizerSpec};
     use serde_json::json;
-    use tokenizers::{AddedToken, Tokenizer};
 
     use super::{Inkling2StreamEmitter, finalize_inkling2_turn};
     use mlx_core::engine::backend::{ChunkSink, FinalizeArgs, StreamEmitter};
@@ -584,14 +584,14 @@ mod stream_emitter_tests {
                 "unk_token": "?"
             }
         });
-        let mut tok = Tokenizer::from_bytes(tokenizer_json.to_string().as_bytes())
-            .expect("build WordLevel tokenizer");
-        let added: Vec<AddedToken> = INKLING2_CONTROL_TOKENS
+        let added = INKLING2_CONTROL_TOKENS
             .iter()
-            .map(|&s| AddedToken::from(s, true))
-            .collect();
-        tok.add_special_tokens(added)
-            .expect("register Inkling2 special tokens");
+            .map(|&s| AddedToken::from(s, true));
+        let tok = TokenizerSpec::from_bytes(tokenizer_json.to_string())
+            .expect("parse tokenizer")
+            .added_tokens(added)
+            .build()
+            .expect("build WordLevel tokenizer");
         Qwen3Tokenizer::from_tokenizer(tok, None).expect("wrap Qwen3Tokenizer")
     }
 
@@ -973,7 +973,7 @@ mod stream_emitter_tests {
             .inner()
             .encode(raw_output, false)
             .expect("encode test output")
-            .get_ids()
+            .ids()
             .to_vec();
 
         for include_reasoning in [true, false] {
@@ -1095,14 +1095,14 @@ mod stream_emitter_tests {
                 "merges": []
             }
         });
-        let mut tok = Tokenizer::from_bytes(tokenizer_json.to_string().as_bytes())
-            .expect("build ByteLevel tokenizer");
-        let added: Vec<AddedToken> = INKLING2_CONTROL_TOKENS
+        let added = INKLING2_CONTROL_TOKENS
             .iter()
-            .map(|&s| AddedToken::from(s, true))
-            .collect();
-        tok.add_special_tokens(added)
-            .expect("register Inkling2 special tokens");
+            .map(|&s| AddedToken::from(s, true));
+        let tok = TokenizerSpec::from_bytes(tokenizer_json.to_string())
+            .expect("parse tokenizer")
+            .added_tokens(added)
+            .build()
+            .expect("build ByteLevel tokenizer");
         Qwen3Tokenizer::from_tokenizer(tok, None).expect("wrap Qwen3Tokenizer")
     }
 
@@ -1211,17 +1211,18 @@ mod stream_emitter_tests {
                 let mut decode_prefix = String::new();
                 let mut decode_prefix_index = 0usize;
                 for &tid in generated_tokens {
-                    let piece = tokenizers::step_decode_stream(
-                        tokenizer.inner(),
-                        vec![tid],
-                        skip_special,
-                        &mut decode_ids,
-                        &mut decode_prefix,
-                        &mut decode_prefix_index,
-                    )
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
+                    let piece = tokenizer
+                        .inner()
+                        .step_decode_stream(
+                            tid,
+                            skip_special,
+                            &mut decode_ids,
+                            &mut decode_prefix,
+                            &mut decode_prefix_index,
+                        )
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
                     emitter.on_token_id(tid, &piece, false, include_reasoning, &sink);
                 }
                 emitter.on_residual("MUST_NOT_APPEAR", false, include_reasoning, &sink);
@@ -1401,14 +1402,14 @@ mod stream_emitter_tests {
                 "unk_token": "?"
             }
         });
-        let mut tok = Tokenizer::from_bytes(tokenizer_json.to_string().as_bytes())
-            .expect("build synthetic Fuse WordLevel tokenizer");
-        let added: Vec<AddedToken> = INKLING2_CONTROL_TOKENS
+        let added = INKLING2_CONTROL_TOKENS
             .iter()
-            .map(|&s| AddedToken::from(s, true))
-            .collect();
-        tok.add_special_tokens(added)
-            .expect("register Inkling2 special tokens");
+            .map(|&s| AddedToken::from(s, true));
+        let tok = TokenizerSpec::from_bytes(tokenizer_json.to_string())
+            .expect("parse tokenizer")
+            .added_tokens(added)
+            .build()
+            .expect("build synthetic Fuse WordLevel tokenizer");
         let tokenizer = Qwen3Tokenizer::from_tokenizer(tok, None).expect("wrap Qwen3Tokenizer");
         assert!(
             (96..=111).contains(&tokenizer.inner().token_to_id(END_MESSAGE).unwrap()),
@@ -1425,7 +1426,7 @@ mod stream_emitter_tests {
             .inner()
             .encode(raw_output, false)
             .expect("encode")
-            .get_ids()
+            .ids()
             .to_vec();
 
         // Streaming via token-ID emitter on synthetic IDs (96..111)
@@ -1489,7 +1490,7 @@ mod stream_emitter_tests {
                 false,
             )
             .expect("encode")
-            .get_ids()
+            .ids()
             .to_vec();
         let finalized_bad = finalize_inkling2_turn(FinalizeArgs {
             tokenizer: &tokenizer,
@@ -1600,7 +1601,7 @@ mod stream_emitter_tests {
                 false,
             )
             .expect("encode")
-            .get_ids()
+            .ids()
             .to_vec();
         for expected in [false, true] {
             let result = finalize_inkling2_turn(FinalizeArgs {

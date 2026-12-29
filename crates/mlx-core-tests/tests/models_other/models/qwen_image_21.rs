@@ -2937,10 +2937,10 @@ fn test_pipeline_21_prompt_formatting_and_drop_prefix() {
     let syn_drop = compute_drop_prefix_21(&syn_tok).unwrap();
     assert!(syn_drop > 0, "drop_prefix must be > 0");
     let syn_full = syn_tok
-        .encode(format_t2i_prompt_21("hello"), false)
+        .encode(&format_t2i_prompt_21("hello"), false)
         .unwrap();
     assert_eq!(
-        syn_full.get_ids()[syn_drop],
+        syn_full.ids()[syn_drop],
         1,
         "first kept token after drop_prefix must be <|im_start|>"
     );
@@ -2956,9 +2956,9 @@ fn test_pipeline_21_prompt_formatting_and_drop_prefix() {
             drop_prefix, 14,
             "official Qwen3-VL tokenizer must tokenize QWEN_21_SYSTEM_PREFIX to 14 tokens"
         );
-        let full = tok.encode(format_t2i_prompt_21("test"), false).unwrap();
+        let full = tok.encode(&format_t2i_prompt_21("test"), false).unwrap();
         assert_eq!(
-            full.get_ids()[drop_prefix],
+            full.ids()[drop_prefix],
             151_644,
             "token at index 14 must be <|im_start|> (starting <|im_start|>user\\n)"
         );

@@ -26,7 +26,16 @@ thiserror = "2.0.20"
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "sync"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "json"] }
-tokenizers = { version = "0.23.1", default-features = false, features = ["onig", "progressbar"] }
+tokenizers = { version = "1.0.1", default-features = false, features = [
+  "bpe",
+  "convert",
+  "normalizers",
+  "parallelism",
+  "regex",
+  "unigram",
+  "wordlevel",
+  "wordpiece",
+] }
 minijinja = { version = "3.0", features = ["json", "preserve_order", "serde"] }
 uuid = { version = "1.26", features = ["v4"] }
 regex = "1.13"
@@ -91,6 +100,7 @@ mlx-db = { path = "crates/mlx-db" }
 mlx-tts = { path = "crates/mlx-tts" }
 mlx-audio = { path = "crates/mlx-audio" }
 mlx-clairic = { path = "crates/mlx-clairic" }
+mlx-tokenizer = { path = "crates/mlx-tokenizer" }
 
 [profile.release]
 lto = true

@@ -18,11 +18,11 @@ use super::{
     },
 };
 use bigdecimal::{BigDecimal, Zero};
+use mlx_tokenizer::Tokenizer;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use tokenizers::Tokenizer;
 
 pub const SPELL_END: &str = "\n";
 pub const SPELL_SEPARATOR: &str = " | ";

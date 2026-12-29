@@ -199,7 +199,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use tokenizers::Tokenizer;
+use mlx_tokenizer::Tokenizer;
 
 /// Held-back tail, in characters. Must be at least the longest entry of
 /// [`MARKER_LITERALS`] (currently `</atem:function_calls>` and
@@ -554,10 +554,8 @@ pub struct StreamGuard {
     /// the checkpoint's property, not this type's, and a variant tokenizer would
     /// silently un-gate the whole scan.
     authority_spans: Vec<Range<usize>>,
-    /// Detokenizer state, owned rather than borrowed. These are exactly the three
-    /// values `tokenizers::DecodeStream` keeps, passed to the free function
-    /// `tokenizers::step_decode_stream` instead — see [`Self::push_id`] for why
-    /// that matters.
+    /// Detokenizer state: the three values `Tokenizer::step_decode_stream` takes
+    /// by `&mut` in [`Self::push_id`].
     #[cfg(not(feature = "test-hooks"))]
     decode_ids: Vec<u32>,
     #[cfg(feature = "test-hooks")]
@@ -743,16 +741,10 @@ impl StreamGuard {
 
         self.tokens += 1;
 
-        // `tokenizers::step_decode_stream` is the same algorithm as
-        // `tokenizers::DecodeStream`, but as a free function taking its state by
-        // `&mut`. That is what keeps the state ownable: `DecodeStream<'tok, …>`
-        // holds `&'tok Tokenizer`, which would make this struct self-referential
-        // next to its `Arc<Tokenizer>` — and would have forced a lifetime onto the
-        // public type. `skip_special_tokens = false`: a control marker's characters
-        // are text the guard has to see.
-        let piece = match tokenizers::step_decode_stream(
-            &self.tokenizer,
-            vec![id],
+        // `skip_special_tokens = false`: a control marker's characters are text the
+        // guard has to see.
+        let piece = match self.tokenizer.step_decode_stream(
+            id,
             false,
             &mut self.decode_ids,
             &mut self.decode_prefix,

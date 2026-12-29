@@ -605,8 +605,8 @@ fn emit_sam_gbnf_rules(out: &mut String, prefix: &str, text: &str) {
 mod tests {
     use super::*;
     use crate::grammar::tok_env::build_tok_env;
+    use mlx_tokenizer::Tokenizer;
     use std::path::PathBuf;
-    use tokenizers::Tokenizer;
 
     fn load_clef_env() -> TokEnv {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

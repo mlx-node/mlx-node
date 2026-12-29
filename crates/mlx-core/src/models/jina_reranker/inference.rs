@@ -13,11 +13,11 @@ use crate::{
     nn::{Activations, Embedding, RMSNorm, RoPE},
     transformer::{KVCache, RotatingKVCache},
 };
+use mlx_tokenizer::Tokenizer;
 use napi::{Error, Result};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{path::Path, sync::atomic::AtomicBool};
-use tokenizers::Tokenizer;
 
 struct Layer {
     q: LinearProj,
@@ -127,8 +127,7 @@ impl Model {
         }
         if tokenizer
             .get_vocab(true)
-            .values()
-            .any(|&id| u64::from(id) >= config.vocab_size as u64)
+            .any(|(_, id)| u64::from(id) >= config.vocab_size as u64)
         {
             return Err(invalid("tokenizer vocabulary exceeds embedding dimensions"));
         }
@@ -225,7 +224,7 @@ impl Model {
             .tokenizer
             .encode(text, false)
             .map_err(invalid)?
-            .get_ids()
+            .ids()
             .to_vec())
     }
     pub fn text(

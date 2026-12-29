@@ -72,7 +72,7 @@ fn tiny_tokenizer() -> Arc<Qwen3Tokenizer> {
             }}
         }}"#
     );
-    let tokenizer = tokenizers::Tokenizer::from_bytes(json.as_bytes())
+    let tokenizer = mlx_tokenizer::Tokenizer::from_bytes(json.as_bytes())
         .unwrap_or_else(|error| panic!("fixture tokenizer: {error}"));
     Arc::new(
         Qwen3Tokenizer::from_tokenizer(
@@ -259,37 +259,31 @@ fn entry_id_for(inner: &Qwen35Inner, prefix: &[u32]) -> Option<EntryId> {
 
 #[test]
 fn render_prompt_with_breakpoints_dense_and_moe_extracts_bp1_and_bp2() -> Result<()> {
-    use tokenizers::{
-        AddedToken, normalizers::unicode::NFC, pre_tokenizers::byte_level::ByteLevel,
-    };
+    use mlx_tokenizer::{AddedToken, TokenizerSpec, byte_level, byte_level_alphabet};
 
-    let vocab: serde_json::Map<String, serde_json::Value> = ByteLevel::alphabet()
-        .into_iter()
+    let vocab: serde_json::Map<String, serde_json::Value> = byte_level_alphabet()
+        .iter()
         .enumerate()
         .map(|(id, c)| (c.to_string(), serde_json::json!(id)))
         .collect();
-    let model: tokenizers::models::bpe::BPE = serde_json::from_str(
-        &serde_json::json!({
-            "type": "BPE",
-            "vocab": vocab,
-            "merges": [],
-        })
-        .to_string(),
-    )
-    .expect("bpe model");
-    let mut tok = tokenizers::Tokenizer::new(model);
-    tok.with_normalizer(Some(NFC)).expect("nfc");
-    tok.with_pre_tokenizer(Some(ByteLevel::new(false, true, false)));
-    tok.with_post_processor(Some(ByteLevel::new(false, false, false)));
-    tok.with_decoder(Some(ByteLevel::default()));
-    tok.add_special_tokens([
-        AddedToken::from("<|im_start|>", true),
-        AddedToken::from("<|im_end|>", true),
-        AddedToken::from("<|endoftext|>", true),
-        AddedToken::from("<think>", true),
-        AddedToken::from("</think>", true),
-    ])
-    .expect("specials");
+    let model = serde_json::json!({
+        "type": "BPE",
+        "vocab": vocab,
+        "merges": [],
+    });
+    let tok = TokenizerSpec::new(model)
+        .normalizer(serde_json::json!({ "type": "NFC" }))
+        .pre_tokenizer(byte_level(false))
+        .decoder(byte_level(true))
+        .added_tokens([
+            AddedToken::from("<|im_start|>", true),
+            AddedToken::from("<|im_end|>", true),
+            AddedToken::from("<|endoftext|>", true),
+            AddedToken::from("<think>", true),
+            AddedToken::from("</think>", true),
+        ])
+        .build()
+        .expect("tokenizer");
     let qwen_tok = Qwen3Tokenizer::from_tokenizer(tok, Some(QWEN38_TEMPLATE.to_string()))?;
 
     let msg = |role: &str, content: &str| ChatMessage {

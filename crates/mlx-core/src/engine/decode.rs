@@ -97,13 +97,6 @@ pub(crate) fn trace_top2(logits_1d: &MxArray, vocab: i64) -> Result<Top2> {
     })
 }
 
-/// The incremental-detokenization stream type from the `tokenizers`
-/// crate, instantiated with the wrapper types `tokenizers::Tokenizer`
-/// uses. Kept as an alias to [`crate::tokenizer::HfDecodeStream`] for
-/// HF-only callers; backend-neutral callers use [`Qwen3DecodeStream`].
-#[allow(dead_code)]
-pub type TokDecodeStream<'t> = crate::tokenizer::HfDecodeStream<'t>;
-
 /// Required arguments of [`run_decode_loop`]. The turn-constant
 /// `embedding_weight` is captured by the [`DecodeStep`] impl at
 /// `begin_decode` time, and the per-step ops are the `step` trait
@@ -212,7 +205,7 @@ pub(crate) struct TurnStreaming<'t> {
 impl<'t> TurnStreaming<'t> {
     /// Build the turn's streaming state. `tokenizer` accepts either
     /// `&'t Qwen3Tokenizer` (recommended — supports both HF and Tekken) or
-    /// `&'t tokenizers::Tokenizer` (legacy HF-only callers);
+    /// `&'t mlx_tokenizer::Tokenizer` (legacy HF-only callers);
     /// `skip_special` is the family's
     /// [`ChatBackend::stream_skip_special_tokens`] (or the legacy cores'
     /// `true`); `last_is_reasoning` seeds at `thinking_enabled`,

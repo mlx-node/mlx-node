@@ -5426,14 +5426,15 @@ pub mod tests {
                 "unk_token": "?"
             }
         });
-        let mut tok = tokenizers::Tokenizer::from_bytes(tokenizer_json.to_string().as_bytes())
-            .expect("build WordLevel tokenizer");
-        let added: Vec<tokenizers::AddedToken> = crate::tools::inkling::INKLING2_CONTROL_TOKENS
+        let added: Vec<mlx_tokenizer::AddedToken> = crate::tools::inkling::INKLING2_CONTROL_TOKENS
             .iter()
-            .map(|&s| tokenizers::AddedToken::from(s, true))
+            .map(|&s| mlx_tokenizer::AddedToken::from(s, true))
             .collect();
-        tok.add_special_tokens(added)
-            .expect("register Inkling2 special tokens");
+        let tok = mlx_tokenizer::TokenizerSpec::from_bytes(tokenizer_json.to_string())
+            .expect("parse WordLevel tokenizer")
+            .added_tokens(added)
+            .build()
+            .expect("build WordLevel tokenizer");
         crate::tokenizer::Qwen3Tokenizer::from_tokenizer(tok, None).expect("wrap Qwen3Tokenizer")
     }
 

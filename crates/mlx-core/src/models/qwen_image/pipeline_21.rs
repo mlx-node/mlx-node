@@ -23,9 +23,9 @@ use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncode
 use image::imageops::FilterType;
 use image::{DynamicImage, ExtendedColorType, GenericImageView, ImageEncoder, RgbImage, RgbaImage};
 use mlx_sys as sys;
+use mlx_tokenizer::Tokenizer;
 use napi::bindgen_prelude::*;
 use rand::RngExt;
-use tokenizers::Tokenizer;
 use tracing::{info, warn};
 
 use crate::array::{DType, MxArray, clear_cache, synchronize_and_clear_cache};
@@ -220,7 +220,7 @@ pub fn compute_drop_prefix_21(tokenizer: &Tokenizer) -> Result<usize> {
                 "Failed to tokenize Qwen-Image 2.1 system prefix: {e}"
             ))
         })?;
-    let drop_prefix = encoding.get_ids().len();
+    let drop_prefix = encoding.ids().len();
     if drop_prefix == 0 {
         return Err(Error::new(
             Status::InvalidArg,

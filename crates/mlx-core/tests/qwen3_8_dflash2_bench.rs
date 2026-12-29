@@ -687,7 +687,7 @@ fn corpus_files(dir: &Path, files: &mut Vec<PathBuf>) {
 
 /// `tokens` tokens of the corpus files, in sorted order or reversed.
 fn corpus_text(
-    tokenizer: &tokenizers::Tokenizer,
+    tokenizer: &mlx_tokenizer::Tokenizer,
     root: &Path,
     tokens: usize,
     reversed: bool,
@@ -713,7 +713,7 @@ fn corpus_text(
     let encoding = tokenizer
         .encode(text.as_str(), false)
         .unwrap_or_else(|error| panic!("encode corpus: {error}"));
-    let ids = encoding.get_ids();
+    let ids = encoding.ids();
     assert!(
         ids.len() >= tokens,
         "corpus {} holds {} tokens, needs {tokens}",
@@ -781,7 +781,7 @@ async fn run_restore_case(case: RestoreCase) {
         .filter(|_| Path::new(&target).is_file())
         .unwrap_or(Path::new(&target));
     let tokenizer_path = target_dir.join("tokenizer.json");
-    let tokenizer = tokenizers::Tokenizer::from_file(&tokenizer_path)
+    let tokenizer = mlx_tokenizer::Tokenizer::from_file(&tokenizer_path)
         .unwrap_or_else(|error| panic!("load {}: {error}", tokenizer_path.display()));
     let corpus = std::env::var_os("MLX_BENCH_RESTORE_CORPUS").map_or_else(
         || Path::new(env!("CARGO_MANIFEST_DIR")).join("../mlx-sys/mlx/mlx"),
