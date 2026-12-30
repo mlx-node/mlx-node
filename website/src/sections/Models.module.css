@@ -169,7 +169,7 @@
 
 /* The note under the orbit keeps its link whole and has room for the sentence and the link on one line. */
 .block > .guide {
-  max-width: 80ch;
+  max-width: calc(80 * var(--ch));
 }
 
 .nowrap {

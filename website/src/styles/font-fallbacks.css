@@ -1,0 +1,86 @@
+/* What the page draws until Inter, Geist and Geist Mono have loaded: a font the device already has, resized to the web
+   font's widths and line metrics, so the text keeps its place when the web font takes over (font-display: swap).
+   Arial is on macOS, iOS and Windows (Liberation Sans and Arimo have its widths, for Linux), Roboto on Android. For code:
+   Menlo on macOS and iOS and Liberation Mono on Linux have nearly Geist Mono's width, Consolas on Windows is narrower.
+
+   size-adjust is the width of this site's own text in the web font, divided by its width in the local font, per weight
+   (the site sets 400 and 500). ascent- and descent-override are the web font's hhea values divided by size-adjust.
+   Measure them again when a web font changes. */
+@font-face {
+  font-family: 'Inter Fallback';
+  font-weight: 400;
+  src: local('Arial'), local('ArialMT'), local('Liberation Sans'), local('Arimo');
+  size-adjust: 106.05%;
+  ascent-override: 91.35%;
+  descent-override: 22.75%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: 'Inter Fallback';
+  font-weight: 500 900;
+  src: local('Arial'), local('ArialMT'), local('Liberation Sans'), local('Arimo');
+  size-adjust: 107.06%;
+  ascent-override: 90.49%;
+  descent-override: 22.53%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: 'Inter Fallback Roboto';
+  font-weight: 400;
+  src: local('Roboto'), local('Roboto-Regular');
+  size-adjust: 107.2%;
+  ascent-override: 90.37%;
+  descent-override: 22.5%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: 'Inter Fallback Roboto';
+  font-weight: 500 900;
+  src: local('Roboto'), local('Roboto-Regular');
+  size-adjust: 108.03%;
+  ascent-override: 89.67%;
+  descent-override: 22.33%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: 'Geist Fallback';
+  font-weight: 100 900;
+  src: local('Arial'), local('ArialMT'), local('Liberation Sans'), local('Arimo');
+  size-adjust: 104.29%;
+  ascent-override: 96.37%;
+  descent-override: 28.29%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: 'Geist Fallback Roboto';
+  font-weight: 100 900;
+  src: local('Roboto'), local('Roboto-Regular');
+  size-adjust: 105.27%;
+  ascent-override: 95.47%;
+  descent-override: 28.02%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: 'Geist Mono Fallback';
+  font-weight: 100 900;
+  src: local('Menlo'), local('Menlo-Regular'), local('Liberation Mono'), local('Cousine');
+  ascent-override: 100.5%;
+  descent-override: 29.5%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: 'Geist Mono Fallback Consolas';
+  font-weight: 100 900;
+  src: local('Consolas');
+  size-adjust: 109.13%;
+  ascent-override: 92.09%;
+  descent-override: 27.03%;
+  line-gap-override: 0%;
+}

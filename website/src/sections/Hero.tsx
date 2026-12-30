@@ -17,7 +17,7 @@ export default function Hero({ play }: { play: ReactNode }) {
     <HeroContent
       layout="centered"
       animateIn={false}
-      className="site-hero"
+      className={`site-hero ${styles.hero}`}
       announcement={null}
       title="Run local models on your own device"
       description="Portato keeps AI models in the memory of your own Mac, DGX Spark or RTX Spark. Chat with them, hand them coding work, let them fix what you write, or call them from your own code."

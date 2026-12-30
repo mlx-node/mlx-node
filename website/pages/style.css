@@ -27,10 +27,17 @@
 
 /* Fonts and the overrides of Arc's light tokens. */
 :root {
-  --font-geist: 'Geist Variable';
-  --font-inter: 'Inter Variable';
+  /* The Fallback faces (src/styles/font-fallbacks.css) hold the text's place until the web fonts load. */
+  --font-geist: 'Geist Variable', 'Geist Fallback', 'Geist Fallback Roboto';
+  --font-inter: 'Inter Variable', 'Inter Fallback', 'Inter Fallback Roboto';
   /* The code face of Portato's own components, so a sample and a picture of the app use one mono. */
-  --font-code: 'Geist Mono Variable', ui-monospace, 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace;
+  --font-code:
+    'Geist Mono Variable', 'Geist Mono Fallback', 'Geist Mono Fallback Consolas', ui-monospace, 'SFMono-Regular', Menlo,
+    Consolas, 'Liberation Mono', monospace;
+  /* The width of "0" in Inter 400 and in Geist 500. A text column is N of these wide, not N ch: ch is measured in the
+     font on the screen, so the column would change its width, and its line breaks, when the web font takes over. */
+  --ch: 0.63086em;
+  --ch-display: 0.673em;
   --text-muted: #6c6c6c;
   --accent: #a9501f;
   --accent-strong: #8a3f15;
@@ -434,7 +441,7 @@ table.measure .bar[data-runtime='mlx-node'] {
 
 /* Running text keeps its reading width; fences and tables use the whole article column (L7). */
 .void-md.docs-article > :is(p, ul, ol, .custom-block) {
-  max-width: 72ch;
+  max-width: calc(72 * var(--ch));
 }
 
 /* Lists keep their markers: Tailwind's base styles remove them and the markdown theme does not set them back. */
@@ -469,7 +476,7 @@ table.measure .bar[data-runtime='mlx-node'] {
 }
 
 .void-md.docs-article > .docs-lead {
-  max-width: 60ch;
+  max-width: calc(60 * var(--ch));
   margin: 0 0 var(--space-10);
   color: var(--text-secondary);
   font-size: var(--text-lg);
@@ -746,6 +753,10 @@ table.measure .bar[data-runtime='mlx-node'] {
    between two Arc blocks (112 px on a phone, 160 px at 1440). */
 .site-closing {
   margin-top: clamp(40px, 4vw, 56px);
+}
+/* Arc's 18ch, in the web font's own "0". */
+.site-closing h2 {
+  max-width: calc(18 * var(--ch-display));
 }
 
 /* On phones every section heading is 28px. The measured band and the closing card clamp their titles to 30px on their

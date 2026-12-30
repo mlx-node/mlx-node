@@ -198,6 +198,6 @@
     justify-self: end;
   }
   .sentence {
-    max-width: 60ch;
+    max-width: calc(60 * var(--ch));
   }
 }

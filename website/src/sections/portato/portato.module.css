@@ -53,7 +53,7 @@
 .list {
   display: grid;
   gap: var(--space-3);
-  max-width: 72ch;
+  max-width: calc(72 * var(--ch));
   margin: 0;
   padding-left: 1.25em;
   color: var(--foreground);
@@ -67,7 +67,7 @@
 }
 
 .prose {
-  max-width: 72ch;
+  max-width: calc(72 * var(--ch));
   margin: 0;
   color: var(--text-secondary);
   font-size: var(--text-base);

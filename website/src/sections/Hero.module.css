@@ -1,3 +1,8 @@
+/* Arc's 16ch, in the web font's own "0" (--ch-display in pages/style.css). */
+.hero h1 {
+  max-width: calc(16 * var(--ch-display));
+}
+
 /* The hero's media row has no gap above it in the centered layout; this spaces the score from the meta line. */
 .score {
   margin-top: var(--space-12);
