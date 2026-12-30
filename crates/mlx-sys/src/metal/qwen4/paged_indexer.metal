@@ -16,7 +16,7 @@ using namespace mpp::tensor_ops;
 
 struct PagedIndexerParams {
   uint32_t total_rows;           // rows in this tile (decode/verify: 1..16; prefill tile: <= 256)
-  uint32_t num_heads;            // 4 (indexer_n_heads)
+  uint32_t num_lanes;            // block_tables.shape(0) bounds guard (formerly unused num_heads; kIdxHeads = 4)
   uint32_t head_dim;             // 128 (indexer_head_dim)
   uint32_t topk;                 // 512 (sparse_top_k)
   uint32_t max_blocks;           // max(nb_per_row) across batch/tile
@@ -47,43 +47,17 @@ struct IndexerScoreTile {
 };
 static_assert(sizeof(IndexerScoreTile) == 12288, "IndexerScoreTile 12KB ABI");
 
-inline bool load_paged_index_key_ptr(
-    uint blk,
-    int lane_id,
-    const device bfloat* plane,
-    const device int* block_tables,
-    constant PagedIndexerParams& p,
-    thread const device bfloat*& out_ptr) {
-  if (lane_id < 0) {
-    return false;
-  }
-  const uint rpp = p.index_rows_per_page;
-  const bool pow2 = (rpp != 0u) && ((rpp & (rpp - 1u)) == 0u);
-  const uint page_idx = pow2 ? (blk >> metal::ctz(rpp)) : (blk / rpp);
-  if (page_idx >= p.max_pages_per_lane) {
-    return false;
-  }
-  const int phys_page =
-      block_tables[ulong(lane_id) * ulong(p.max_pages_per_lane) + ulong(page_idx)];
-  if (phys_page < 0 || uint(phys_page) >= p.num_pages) {
-    return false;
-  }
-  const uint slot = pow2 ? (blk & (rpp - 1u)) : (blk - page_idx * rpp);
-  out_ptr = plane + (ulong(phys_page) * ulong(rpp) + ulong(slot)) * ulong(kIdxDim);
-  return true;
-}
-
-// Resolve one logical index block to its BF16 row offset in the paged plane,
-// or `~0ul` when the block is past `max_nb`, its row has no lane, or its page
-// table entry is invalid. Shared by the per-thread K gather (which computes the
-// two block offsets it owns in registers) and the multi-sub-tile page lookup.
+// Resolve one logical index block to its element row offset in the paged plane
+// (BF16 elements or FP8 uint8 bytes, both strided by `kIdxDim = 128`), or `~0ul`
+// when the block is past `max_nb`, its row has no lane, or its page table entry
+// is invalid.
 inline ulong index_block_row_off(
     uint blk,
     uint max_nb,
     int lane_id,
     const device int* block_tables,
     constant PagedIndexerParams& p) {
-  if (lane_id < 0 || blk >= max_nb) {
+  if (lane_id < 0 || uint(lane_id) >= p.num_lanes || blk >= max_nb) {
     return ~0ul;
   }
   const uint rpp = p.index_rows_per_page;
@@ -93,7 +67,7 @@ inline ulong index_block_row_off(
     return ~0ul;
   }
   const int phys_page =
-      block_tables[ulong(lane_id) * ulong(p.max_pages_per_lane) + ulong(page_idx)];
+      block_tables[ulong(uint(lane_id)) * ulong(p.max_pages_per_lane) + ulong(page_idx)];
   if (phys_page < 0 || uint(phys_page) >= p.num_pages) {
     return ~0ul;
   }
@@ -101,36 +75,123 @@ inline ulong index_block_row_off(
   return (ulong(uint(phys_page)) * ulong(rpp) + ulong(slot)) * ulong(kIdxDim);
 }
 
+// Branchless 5-ALU zero-LUT FP8 E4M3FN decode (matches nemochonk):
+// exact E4M3FN value * 2^-8 for every finite normal and subnormal code
+// (0x00..0x7E, 0x80..0xFE; encoder never emits 0x7F/0xFF). The 2^8 factor is
+// folded into `p.scale = scale * 256.0f` for zero inner-loop overhead.
+inline half4 qwen4_fp8_e4m3_decode4_unscaled_h4(uint32_t word) {
+  const ushort4 b = ushort4(as_type<uchar4>(word));
+  const ushort4 v = b & ushort4(127u);
+  const ushort4 sign_bit = (b & ushort4(128u)) << 8u;
+  const ushort4 u = (v << 7u) | (((v + ushort4(1u)) >> 7u) << 14u) | sign_bit;
+  return as_type<half4>(u);
+}
+
+inline uint4 qwen4_fp8_e4m3_decode8_unscaled_bf16_u4(uint2 words) {
+  const bfloat4 v0 = bfloat4(qwen4_fp8_e4m3_decode4_unscaled_h4(words.x));
+  const bfloat4 v1 = bfloat4(qwen4_fp8_e4m3_decode4_unscaled_h4(words.y));
+  return uint4(as_type<uint2>(v0), as_type<uint2>(v1));
+}
+
+template <bool PlaneIsFp8>
+inline uint4 load_k_chunk_u4(
+    const device uchar* plane_raw,
+    ulong row_off,
+    uint chunk_col) {
+  if constexpr (PlaneIsFp8) {
+    return qwen4_fp8_e4m3_decode8_unscaled_bf16_u4(
+        reinterpret_cast<const device uint2*>(plane_raw + row_off)[chunk_col]);
+  } else {
+    return reinterpret_cast<const device uint4*>(
+        reinterpret_cast<const device bfloat*>(plane_raw) + row_off)[chunk_col];
+  }
+}
+
+template <bool PlaneIsFp8>
+inline float4 load_k_lane_f4(
+    const device uchar* plane_raw,
+    ulong row_off,
+    uint lane) {
+  if constexpr (PlaneIsFp8) {
+    const uint32_t word =
+        reinterpret_cast<const device uint32_t*>(plane_raw + row_off)[lane];
+    return float4(qwen4_fp8_e4m3_decode4_unscaled_h4(word));
+  } else {
+    const device bfloat* kptr =
+        reinterpret_cast<const device bfloat*>(plane_raw) + row_off;
+    return float4(*reinterpret_cast<const device bfloat4*>(kptr + lane * 4u));
+  }
+}
+
 // ============================================================================
-// 1. Apple10+ NAX Score Kernels (`qwen4_paged_indexer_score_nax[_qres]` [m8]
-//    and versioned `qwen4_paged_indexer_score_nax_m16[_qres]` [m16])
+// Resident-Masked Indexer Residency Params
+// Dedicated 16-byte `PagedIndexerResidencyParams` struct leaves
+// `PagedIndexerParams` (128 B) ABI completely unchanged.
+// ============================================================================
+struct PagedIndexerResidencyParams {
+  uint32_t res_words;       // words per lane (or total words in 1D mode)
+  float    bonus_scale;     // >= 0.0f; unused outside bias_resident_scores (0.0f)
+  uint32_t lane_res_words;  // 0 = 1D shared resident_bits[res_words]; >0 = 2D [num_lanes, lane_res_words]
+  uint32_t num_lanes;       // bounds check for 2D mode (0 in 1D mode)
+};
+static_assert(sizeof(PagedIndexerResidencyParams) == 16,
+              "PagedIndexerResidencyParams ABI");
+
+inline uint resident_word_masked(
+    uint w,
+    uint nb,
+    const device uint* resident_bits) {
+  uint rmask = resident_bits[w];
+  const uint rem = nb - (w << 5u);
+  if (rem < 32u) {
+    rmask &= ((1u << rem) - 1u);
+  }
+  return rmask;
+}
+
+inline const device uint* resolve_row_resident_bits(
+    uint row,
+    const device uint* resident_bits,
+    const device int* row_to_lane,
+    PagedIndexerResidencyParams rp,
+    thread uint& out_words) {
+  if (rp.lane_res_words == 0u) {
+    out_words = rp.res_words;
+    return resident_bits;
+  }
+  const int lane_id = row_to_lane[row];
+  if (lane_id < 0 || uint(lane_id) >= rp.num_lanes) {
+    out_words = 0u;
+    return resident_bits;
+  }
+  out_words = rp.lane_res_words;
+  return resident_bits + ulong(uint(lane_id)) * ulong(rp.lane_res_words);
+}
+
+// ============================================================================
+// 1. Apple10+ NAX Score Kernels (`qwen4_paged_indexer_score_nax[_m16][_qres][_fp8]`
+//    and `qwen4_paged_indexer_score_nax_resident[_fp8]`)
 //    Grid: (ceil(tile_rows / kMaxRows), grid_y, 1), TG: (256, 1, 1)
 //    Q-in-X / K-in-Y grid layout shares the same K block slice across adjacent
 //    X threadgroups in L2/SLC.
-//    16 KB TG SRAM: the Q-resident path keeps `tile.q` alongside a union of
-//    `tile.k` / `tile.products_k`; >8-row spans alias `tile.products_q` and
-//    `tile.k_row_off` onto `tile.q`. Two TGs fit in 32 KB either way.
-//    Lifts page-table lookup to 32 threads ONCE before the 512-chunk K gather,
-//    then loops in 8-row MPP matmul2d(32, 32, 128) sub-tiles when all active
-//    rows share a lane; falls back seamlessly to coalesced SIMD inside the TG
-//    when a tile spans multiple lanes or < 4 rows.
-//
-//    Decode/verify spans of <= 8 rows use the persistent q-resident path:
-//    each threadgroup loads `tile.q` ONCE, then walks its contiguous range of
-//    32-block K tiles with software-pipelined K prefetch into registers and
-//    products stored over the consumed K buffer. The score tile stays 16 KB,
-//    so both TGs per core stay resident. Pages/tie semantics are unchanged:
-//    the same MPP matmul2d(32, 32, 128) produces every score.
+//    12 KB TG SRAM: un-aliased `tile.k` (8 KB) + `tile.products` (4 KB) with
+//    direct-device Q reads from contiguous `iq_rot` (`[all_rows, 4, 128]` BF16,
+//    dynamic `dextents` on partial `< 8`-row spans), halving barriers to 2 per
+//    K-tile for `<= 8` rows and 4 total for `9..16` rows. Falls back seamlessly
+//    to coalesced SIMD inside the TG when a tile spans multiple lanes or `< 4`
+//    rows.
 // ============================================================================
-template <uint kMaxRows>
+template <uint kMaxRows, bool PlaneIsFp8, bool ResidentOnly>
 __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
     const device bfloat* iq_rot,
-    const device bfloat* plane,
+    const device uchar* plane_raw,
     const device int* block_tables,
     const device int* row_to_lane,
     const device int* nb_per_row,
     device float* scores,
     constant PagedIndexerParams& p,
+    const device uint* resident_bits,
+    PagedIndexerResidencyParams rp,
     threadgroup IndexerScoreTile& tile,
     uint2 group,
     uint tid,
@@ -175,10 +236,6 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
   if ((p.emit_scores == 0u && max_nb <= p.topk) || max_nb == 0u) {
     return;
   }
-  // Each threadgroup walks a contiguous range of 32-block tiles. Keeping the
-  // ranges contiguous preserves score/K locality across adjacent tiles and
-  // keeps the per-TG prefetch next to the tile it just consumed. When a legacy
-  // caller leaves `tile_stride == 0`, default to one tile per TG (`total_tiles`).
   const uint total_tiles = (max_nb + kIdxScoreBlocks - 1u) / kIdxScoreBlocks;
   const uint grid_stride = (p.tile_stride == 0u) ? total_tiles : p.tile_stride;
   const uint tiles_per_tg = (total_tiles + grid_stride - 1u) / grid_stride;
@@ -189,6 +246,31 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
   }
 
   if (same_lane && n_rows >= 4u) {
+    uint row_words = 0u;
+    const device uint* row_res = nullptr;
+    uint cur_tile = tile_begin;
+    uint cur_rmask = 0xFFFFFFFFu;
+    if constexpr (ResidentOnly) {
+      row_res = resolve_row_resident_bits(
+          row0, resident_bits, row_to_lane, rp, row_words);
+      if (row_words == 0u) {
+        return;
+      }
+      cur_rmask = 0u;
+      while (cur_tile < tile_end) {
+        cur_rmask = (cur_tile < row_words)
+            ? resident_word_masked(cur_tile, max_nb, row_res)
+            : 0u;
+        if (cur_rmask != 0u) {
+          break;
+        }
+        ++cur_tile;
+      }
+      if (cur_tile >= tile_end) {
+        return;
+      }
+    }
+
     constexpr ushort M = kIdxScoreRows * kIdxHeads;
     constexpr ushort N = kIdxScoreBlocks;
     constexpr ushort D = kIdxDim;
@@ -204,9 +286,16 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
     const uint b_lo = tid >> 4u;
     const uint b_hi = b_lo + 16u;
     const uint chunk_col = tid & 15u;
-    auto fetch_k_chunk = [&](uint block0, uint b) -> uint4 {
+    auto fetch_k_chunk = [&](uint block0, uint b, uint rmask) -> uint4 {
+      if constexpr (ResidentOnly) {
+        if (((rmask >> b) & 1u) == 0u) {
+          return uint4(0u);
+        }
+      } else {
+        (void)rmask;
+      }
       const uint blk = block0 + b;
-      if (lane0 < 0 || blk >= max_nb) {
+      if (lane0 < 0 || uint(lane0) >= p.num_lanes || blk >= max_nb) {
         return uint4(0u);
       }
       const ulong row_off =
@@ -214,14 +303,14 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
       if (row_off == ~0ul) {
         return uint4(0u);
       }
-      return reinterpret_cast<const device uint4*>(plane + row_off)[chunk_col];
+      return load_k_chunk_u4<PlaneIsFp8>(plane_raw, row_off, chunk_col);
     };
 
     // Direct-device Q (iq_rot is already contiguous [all_rows, 4, 128] BF16)
     // keeps `tile.k` (8 KB) and `tile.products` (4 KB) un-aliased, halving the
     // barrier count (2 barriers/K-tile for <=8 rows, 4 total for 9..16 rows).
-    uint4 cur0 = fetch_k_chunk(tile_begin * kIdxScoreBlocks, b_lo);
-    uint4 cur1 = fetch_k_chunk(tile_begin * kIdxScoreBlocks, b_hi);
+    uint4 cur0 = fetch_k_chunk(cur_tile * kIdxScoreBlocks, b_lo, cur_rmask);
+    uint4 cur1 = fetch_k_chunk(cur_tile * kIdxScoreBlocks, b_hi, cur_rmask);
     reinterpret_cast<threadgroup uint4*>(tile.k)[tid] = cur0;
     reinterpret_cast<threadgroup uint4*>(tile.k)[tid + kIdxScoreThreads] = cur1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -233,15 +322,29 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
       tensor<device bfloat, dextents<int, 2>, tensor_inline> qt_dyn(
           q_dev, dextents<int, 2>{D, int(n_rows * kIdxHeads)}, array<int, 2>{1, D});
 
-      for (uint tile_idx = tile_begin; tile_idx < tile_end; ++tile_idx) {
-        const uint block0 = tile_idx * kIdxScoreBlocks;
-        const bool has_next = tile_idx + 1u < tile_end;
+      while (true) {
+        const uint block0 = cur_tile * kIdxScoreBlocks;
+        uint next_tile = cur_tile + 1u;
+        uint next_rmask = 0xFFFFFFFFu;
+        if constexpr (ResidentOnly) {
+          next_rmask = 0u;
+          while (next_tile < tile_end) {
+            next_rmask = (next_tile < row_words)
+                ? resident_word_masked(next_tile, max_nb, row_res)
+                : 0u;
+            if (next_rmask != 0u) {
+              break;
+            }
+            ++next_tile;
+          }
+        }
+        const bool has_next = (next_tile < tile_end);
         uint4 pref0 = uint4(0u);
         uint4 pref1 = uint4(0u);
         if (has_next) {
-          const uint next_block0 = block0 + kIdxScoreBlocks;
-          pref0 = fetch_k_chunk(next_block0, b_lo);
-          pref1 = fetch_k_chunk(next_block0, b_hi);
+          const uint next_block0 = next_tile * kIdxScoreBlocks;
+          pref0 = fetch_k_chunk(next_block0, b_lo, next_rmask);
+          pref1 = fetch_k_chunk(next_block0, b_hi, next_rmask);
         }
 
         if (n_rows == kIdxScoreRows) {
@@ -269,6 +372,9 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
           const uint r = idx / kIdxScoreBlocks;
           const uint b = idx % kIdxScoreBlocks;
           if (r >= n_rows) continue;
+          if constexpr (ResidentOnly) {
+            if (((cur_rmask >> b) & 1u) == 0u) continue;
+          }
           const uint blk = block0 + b;
           const int nb_r = nb_per_row[row0 + r];
           if ((p.emit_scores == 0u && nb_r <= int(p.topk)) || nb_r <= 0) continue;
@@ -283,25 +389,42 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
               s * p.scale;
         }
 
-        if (has_next) {
-          // Barrier 2: next `tile.k` ready and `tile.products` fully consumed.
-          threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!has_next) {
+          break;
         }
+        // Barrier 2: next `tile.k` ready and `tile.products` fully consumed.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        cur_tile = next_tile;
+        cur_rmask = next_rmask;
       }
       return;
     }
 
-    // 9..16-row spans (> 8 rows, m16 only): two direct-device Q sub-tiles against
-    // the shared `tile.k` without Q staging or Q/product aliasing barriers.
-    for (uint tile_idx = tile_begin; tile_idx < tile_end; ++tile_idx) {
-      const uint block0 = tile_idx * kIdxScoreBlocks;
-      const bool has_next = tile_idx + 1u < tile_end;
+    // 9..16-row spans (> 8 rows, m16 / nax_resident): two direct-device Q sub-tiles
+    // against the shared `tile.k` without Q staging or Q/product aliasing barriers.
+    while (true) {
+      const uint block0 = cur_tile * kIdxScoreBlocks;
+      uint next_tile = cur_tile + 1u;
+      uint next_rmask = 0xFFFFFFFFu;
+      if constexpr (ResidentOnly) {
+        next_rmask = 0u;
+        while (next_tile < tile_end) {
+          next_rmask = (next_tile < row_words)
+              ? resident_word_masked(next_tile, max_nb, row_res)
+              : 0u;
+          if (next_rmask != 0u) {
+            break;
+          }
+          ++next_tile;
+        }
+      }
+      const bool has_next = (next_tile < tile_end);
       uint4 pref0 = uint4(0u);
       uint4 pref1 = uint4(0u);
       if (has_next) {
-        const uint next_block0 = block0 + kIdxScoreBlocks;
-        pref0 = fetch_k_chunk(next_block0, b_lo);
-        pref1 = fetch_k_chunk(next_block0, b_hi);
+        const uint next_block0 = next_tile * kIdxScoreBlocks;
+        pref0 = fetch_k_chunk(next_block0, b_lo, next_rmask);
+        pref1 = fetch_k_chunk(next_block0, b_hi, next_rmask);
       }
 
       for (uint sub = 0u; sub < n_rows; sub += kIdxScoreRows) {
@@ -339,6 +462,9 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
           const uint r = idx / kIdxScoreBlocks;
           const uint b = idx % kIdxScoreBlocks;
           if (r >= sub_rows) continue;
+          if constexpr (ResidentOnly) {
+            if (((cur_rmask >> b) & 1u) == 0u) continue;
+          }
           const uint r_off = sub + r;
           const uint blk = block0 + b;
           const int nb_r = nb_per_row[row0 + r_off];
@@ -354,9 +480,12 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
         }
       }
 
-      if (has_next) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (!has_next) {
+        break;
       }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      cur_tile = next_tile;
+      cur_rmask = next_rmask;
     }
     return;
   }
@@ -374,28 +503,62 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
       if (block0 >= nb) {
         continue;
       }
+      uint sg_m = 0xFu;
+      if constexpr (ResidentOnly) {
+        uint r_words = 0u;
+        const device uint* r_res = resolve_row_resident_bits(
+            row, resident_bits, row_to_lane, rp, r_words);
+        const uint rmask = (tile_idx < r_words)
+            ? resident_word_masked(tile_idx, nb, r_res)
+            : 0u;
+        sg_m = (rmask >> (sg * 4u)) & 0xFu;
+        if (sg_m == 0u) {
+          continue;
+        }
+      }
       const int row_lane = row_to_lane[row];
       const device bfloat* qbase = iq_rot + ulong(row) * ulong(kIdxHeads * kIdxDim);
       const float4 q0 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 0u * kIdxDim + lane * 4u));
       const float4 q1 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 1u * kIdxDim + lane * 4u));
       const float4 q2 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 2u * kIdxDim + lane * 4u));
       const float4 q3 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 3u * kIdxDim + lane * 4u));
-      for (uint bi = 0u; bi < 4u; ++bi) {
-        const uint blk = block0 + sg * 4u + bi;
-        if (blk >= nb) continue;
-        const device bfloat* kptr = nullptr;
-        float score = 0.0f;
-        if (load_paged_index_key_ptr(blk, row_lane, plane, block_tables, p, kptr)) {
-          const float4 kf =
-              float4(*reinterpret_cast<const device bfloat4*>(kptr + lane * 4u));
-          const float d0 = simd_sum(dot(q0, kf));
-          const float d1 = simd_sum(dot(q1, kf));
-          const float d2 = simd_sum(dot(q2, kf));
-          const float d3 = simd_sum(dot(q3, kf));
-          score = (max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f)) * p.scale;
+      if constexpr (ResidentOnly) {
+        while (sg_m != 0u) {
+          const uint bi = ctz(sg_m);
+          sg_m &= (sg_m - 1u);
+          const uint blk = block0 + sg * 4u + bi;
+          if (blk >= nb) continue;
+          const ulong row_off = index_block_row_off(blk, nb, row_lane, block_tables, p);
+          float score = 0.0f;
+          if (row_off != ~0ul) {
+            const float4 kf = load_k_lane_f4<PlaneIsFp8>(plane_raw, row_off, lane);
+            const float d0 = simd_sum(dot(q0, kf));
+            const float d1 = simd_sum(dot(q1, kf));
+            const float d2 = simd_sum(dot(q2, kf));
+            const float d3 = simd_sum(dot(q3, kf));
+            score = (max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f)) * p.scale;
+          }
+          if (lane == 0u) {
+            scores[ulong(r_local0 + r) * ulong(p.score_stride) + ulong(blk)] = score;
+          }
         }
-        if (lane == 0u) {
-          scores[ulong(r_local0 + r) * ulong(p.score_stride) + ulong(blk)] = score;
+      } else {
+        for (uint bi = 0u; bi < 4u; ++bi) {
+          const uint blk = block0 + sg * 4u + bi;
+          if (blk >= nb) continue;
+          const ulong row_off = index_block_row_off(blk, nb, row_lane, block_tables, p);
+          float score = 0.0f;
+          if (row_off != ~0ul) {
+            const float4 kf = load_k_lane_f4<PlaneIsFp8>(plane_raw, row_off, lane);
+            const float d0 = simd_sum(dot(q0, kf));
+            const float d1 = simd_sum(dot(q1, kf));
+            const float d2 = simd_sum(dot(q2, kf));
+            const float d3 = simd_sum(dot(q3, kf));
+            score = (max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f)) * p.scale;
+          }
+          if (lane == 0u) {
+            scores[ulong(r_local0 + r) * ulong(p.score_stride) + ulong(blk)] = score;
+          }
         }
       }
     }
@@ -415,9 +578,10 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup IndexerScoreTile tile;
-  qwen4_paged_indexer_score_nax_impl<8u>(
-      iq_rot, plane, block_tables, row_to_lane, nb_per_row, scores, p, tile,
-      group, tid, lane, sg);
+  qwen4_paged_indexer_score_nax_impl<8u, false, false>(
+      iq_rot, reinterpret_cast<const device uchar*>(plane), block_tables,
+      row_to_lane, nb_per_row, scores, p, nullptr,
+      PagedIndexerResidencyParams{0u, 0.0f, 0u, 0u}, tile, group, tid, lane, sg);
 }
 
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_m16(
@@ -433,9 +597,10 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup IndexerScoreTile tile;
-  qwen4_paged_indexer_score_nax_impl<16u>(
-      iq_rot, plane, block_tables, row_to_lane, nb_per_row, scores, p, tile,
-      group, tid, lane, sg);
+  qwen4_paged_indexer_score_nax_impl<16u, false, false>(
+      iq_rot, reinterpret_cast<const device uchar*>(plane), block_tables,
+      row_to_lane, nb_per_row, scores, p, nullptr,
+      PagedIndexerResidencyParams{0u, 0.0f, 0u, 0u}, tile, group, tid, lane, sg);
 }
 
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_qres(
@@ -451,9 +616,10 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup IndexerScoreTile tile;
-  qwen4_paged_indexer_score_nax_impl<8u>(
-      iq_rot, plane, block_tables, row_to_lane, nb_per_row, scores, p, tile,
-      group, tid, lane, sg);
+  qwen4_paged_indexer_score_nax_impl<8u, false, false>(
+      iq_rot, reinterpret_cast<const device uchar*>(plane), block_tables,
+      row_to_lane, nb_per_row, scores, p, nullptr,
+      PagedIndexerResidencyParams{0u, 0.0f, 0u, 0u}, tile, group, tid, lane, sg);
 }
 
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_m16_qres(
@@ -469,17 +635,85 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup IndexerScoreTile tile;
-  qwen4_paged_indexer_score_nax_impl<16u>(
-      iq_rot, plane, block_tables, row_to_lane, nb_per_row, scores, p, tile,
-      group, tid, lane, sg);
+  qwen4_paged_indexer_score_nax_impl<16u, false, false>(
+      iq_rot, reinterpret_cast<const device uchar*>(plane), block_tables,
+      row_to_lane, nb_per_row, scores, p, nullptr,
+      PagedIndexerResidencyParams{0u, 0.0f, 0u, 0u}, tile, group, tid, lane, sg);
 }
 
-// ============================================================================
-// 2. Non-NAX / Narrow-Batch SIMD Score Kernel (`qwen4_paged_indexer_score_simd`)
-//    Grid: (tile_rows, ceil(max_blocks / 32), 1), TG: (256, 1, 1)
-//    Zero MPP/NAX instructions — works on M1-M5+!
-// ============================================================================
-[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_simd(
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_fp8(
+    const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
+    const device uchar* plane [[buffer(1)]],         // [num_pages, index_rows_per_page, 128] FP8 E4M3FN
+    const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]
+    const device int* row_to_lane [[buffer(3)]],     // [all_rows]
+    const device int* nb_per_row [[buffer(4)]],      // [all_rows]
+    device float* scores [[buffer(5)]],              // [tile_rows, score_stride]
+    constant PagedIndexerParams& p [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup IndexerScoreTile tile;
+  qwen4_paged_indexer_score_nax_impl<8u, true, false>(
+      iq_rot, plane, block_tables, row_to_lane, nb_per_row, scores, p, nullptr,
+      PagedIndexerResidencyParams{0u, 0.0f, 0u, 0u}, tile, group, tid, lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_m16_fp8(
+    const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
+    const device uchar* plane [[buffer(1)]],         // [num_pages, index_rows_per_page, 128] FP8 E4M3FN
+    const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]
+    const device int* row_to_lane [[buffer(3)]],     // [all_rows]
+    const device int* nb_per_row [[buffer(4)]],      // [all_rows]
+    device float* scores [[buffer(5)]],              // [tile_rows, score_stride]
+    constant PagedIndexerParams& p [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup IndexerScoreTile tile;
+  qwen4_paged_indexer_score_nax_impl<16u, true, false>(
+      iq_rot, plane, block_tables, row_to_lane, nb_per_row, scores, p, nullptr,
+      PagedIndexerResidencyParams{0u, 0.0f, 0u, 0u}, tile, group, tid, lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_qres_fp8(
+    const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
+    const device uchar* plane [[buffer(1)]],         // [num_pages, index_rows_per_page, 128] FP8 E4M3FN
+    const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]
+    const device int* row_to_lane [[buffer(3)]],     // [all_rows]
+    const device int* nb_per_row [[buffer(4)]],      // [all_rows]
+    device float* scores [[buffer(5)]],              // [tile_rows, score_stride]
+    constant PagedIndexerParams& p [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup IndexerScoreTile tile;
+  qwen4_paged_indexer_score_nax_impl<8u, true, false>(
+      iq_rot, plane, block_tables, row_to_lane, nb_per_row, scores, p, nullptr,
+      PagedIndexerResidencyParams{0u, 0.0f, 0u, 0u}, tile, group, tid, lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_m16_qres_fp8(
+    const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
+    const device uchar* plane [[buffer(1)]],         // [num_pages, index_rows_per_page, 128] FP8 E4M3FN
+    const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]
+    const device int* row_to_lane [[buffer(3)]],     // [all_rows]
+    const device int* nb_per_row [[buffer(4)]],      // [all_rows]
+    device float* scores [[buffer(5)]],              // [tile_rows, score_stride]
+    constant PagedIndexerParams& p [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup IndexerScoreTile tile;
+  qwen4_paged_indexer_score_nax_impl<16u, true, false>(
+      iq_rot, plane, block_tables, row_to_lane, nb_per_row, scores, p, nullptr,
+      PagedIndexerResidencyParams{0u, 0.0f, 0u, 0u}, tile, group, tid, lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_resident(
     const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
     const device bfloat* plane [[buffer(1)]],        // [num_pages, index_rows_per_page, 128]
     const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]
@@ -487,11 +721,62 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
     const device int* nb_per_row [[buffer(4)]],      // [all_rows]
     device float* scores [[buffer(5)]],              // [tile_rows, score_stride]
     constant PagedIndexerParams& p [[buffer(6)]],
+    const device uint* resident_bits [[buffer(7)]],  // [res_words] or [num_lanes, lane_res_words]
+    constant PagedIndexerResidencyParams& rp [[buffer(8)]],
     uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup IndexerScoreTile tile;
+  qwen4_paged_indexer_score_nax_impl<16u, false, true>(
+      iq_rot, reinterpret_cast<const device uchar*>(plane), block_tables,
+      row_to_lane, nb_per_row, scores, p, resident_bits, rp, tile, group, tid,
+      lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_nax_resident_fp8(
+    const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
+    const device uchar* plane [[buffer(1)]],         // [num_pages, index_rows_per_page, 128] FP8 E4M3FN
+    const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]
+    const device int* row_to_lane [[buffer(3)]],     // [all_rows]
+    const device int* nb_per_row [[buffer(4)]],      // [all_rows]
+    device float* scores [[buffer(5)]],              // [tile_rows, score_stride]
+    constant PagedIndexerParams& p [[buffer(6)]],
+    const device uint* resident_bits [[buffer(7)]],  // [res_words] or [num_lanes, lane_res_words]
+    constant PagedIndexerResidencyParams& rp [[buffer(8)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup IndexerScoreTile tile;
+  qwen4_paged_indexer_score_nax_impl<16u, true, true>(
+      iq_rot, plane, block_tables, row_to_lane, nb_per_row, scores, p,
+      resident_bits, rp, tile, group, tid, lane, sg);
+}
+
+// ============================================================================
+// 2. Non-NAX / Narrow-Batch SIMD Score Kernels
+//    (`qwen4_paged_indexer_score_simd[_resident][_fp8]`)
+//    Grid: (tile_rows, ceil(max_blocks / 32), 1), TG: (256, 1, 1)
+//    Zero MPP/NAX instructions — works on M1-M5+!
+// ============================================================================
+template <bool PlaneIsFp8, bool ResidentOnly>
+__attribute__((always_inline)) inline void qwen4_paged_indexer_score_simd_impl(
+    const device bfloat* iq_rot,
+    const device uchar* plane_raw,
+    const device int* block_tables,
+    const device int* row_to_lane,
+    const device int* nb_per_row,
+    device float* scores,
+    constant PagedIndexerParams& p,
+    const device uint* resident_bits,
+    PagedIndexerResidencyParams rp,
+    uint2 group,
+    uint lane,
+    uint sg) {
   const uint r_local = group.x;
-  const uint block0 = group.y * kIdxScoreBlocks;
+  const uint tile_idx = group.y;
+  const uint block0 = tile_idx * kIdxScoreBlocks;
   if (r_local >= p.total_rows || block0 >= p.max_blocks) {
     return;
   }
@@ -504,8 +789,25 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
   if (block0 >= nb) {
     return;
   }
-  const int row_lane = row_to_lane[row];
 
+  uint sg_m = 0xFu;
+  if constexpr (ResidentOnly) {
+    uint row_words = 0u;
+    const device uint* row_res = resolve_row_resident_bits(
+        row, resident_bits, row_to_lane, rp, row_words);
+    const uint rmask = (tile_idx < row_words)
+        ? resident_word_masked(tile_idx, nb, row_res)
+        : 0u;
+    if (rmask == 0u) {
+      return;
+    }
+    sg_m = (rmask >> (sg * 4u)) & 0xFu;
+    if (sg_m == 0u) {
+      return;
+    }
+  }
+
+  const int row_lane = row_to_lane[row];
   const device bfloat* qbase = iq_rot + ulong(row) * ulong(kIdxHeads * kIdxDim);
   const float4 q0 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 0u * kIdxDim + lane * 4u));
   const float4 q1 = float4(*reinterpret_cast<const device bfloat4*>(qbase + 1u * kIdxDim + lane * 4u));
@@ -514,18 +816,17 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
 
   const uint blk0 = block0 + sg * 4u;
   const ulong out_row_base = ulong(r_local) * ulong(p.score_stride);
-  if (blk0 + 4u <= nb && p.index_rows_per_page >= 4u &&
+  if (sg_m == 0xFu && blk0 + 4u <= nb && p.index_rows_per_page >= 4u &&
       (p.index_rows_per_page & 3u) == 0u) {
-    // Fast path: blk0 is 4-aligned and index_rows_per_page is a multiple of 4,
-    // so all 4 blocks reside contiguously in the same physical page -> 1 page
-    // lookup, 4x in-flight key loads, and 1 coalesced float4 score store.
-    const device bfloat* kptr = nullptr;
+    // Fast path: all 4 blocks are active & reside contiguously in the same
+    // physical page -> 1 page lookup, 4x in-flight key loads, 1 float4 store.
+    const ulong row_off0 = index_block_row_off(blk0, nb, row_lane, block_tables, p);
     float4 out4 = float4(0.0f);
-    if (load_paged_index_key_ptr(blk0, row_lane, plane, block_tables, p, kptr)) {
-      const float4 kf0 = float4(*reinterpret_cast<const device bfloat4*>(kptr + 0u * kIdxDim + lane * 4u));
-      const float4 kf1 = float4(*reinterpret_cast<const device bfloat4*>(kptr + 1u * kIdxDim + lane * 4u));
-      const float4 kf2 = float4(*reinterpret_cast<const device bfloat4*>(kptr + 2u * kIdxDim + lane * 4u));
-      const float4 kf3 = float4(*reinterpret_cast<const device bfloat4*>(kptr + 3u * kIdxDim + lane * 4u));
+    if (row_off0 != ~0ul) {
+      const float4 kf0 = load_k_lane_f4<PlaneIsFp8>(plane_raw, row_off0 + 0ul * ulong(kIdxDim), lane);
+      const float4 kf1 = load_k_lane_f4<PlaneIsFp8>(plane_raw, row_off0 + 1ul * ulong(kIdxDim), lane);
+      const float4 kf2 = load_k_lane_f4<PlaneIsFp8>(plane_raw, row_off0 + 2ul * ulong(kIdxDim), lane);
+      const float4 kf3 = load_k_lane_f4<PlaneIsFp8>(plane_raw, row_off0 + 3ul * ulong(kIdxDim), lane);
 
       const float s0 = (max(simd_sum(dot(q0, kf0)), 0.0f) +
                         max(simd_sum(dot(q1, kf0)), 0.0f) +
@@ -551,50 +852,114 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
     return;
   }
 
-  for (uint bi = 0u; bi < 4u; ++bi) {
-    const uint blk = blk0 + bi;
-    if (blk >= nb) continue;
-    const device bfloat* kptr = nullptr;
-    float score = 0.0f;
-    if (load_paged_index_key_ptr(blk, row_lane, plane, block_tables, p, kptr)) {
-      const float4 kf =
-          float4(*reinterpret_cast<const device bfloat4*>(kptr + lane * 4u));
-      const float d0 = simd_sum(dot(q0, kf));
-      const float d1 = simd_sum(dot(q1, kf));
-      const float d2 = simd_sum(dot(q2, kf));
-      const float d3 = simd_sum(dot(q3, kf));
-      score = (max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f)) * p.scale;
+  if constexpr (ResidentOnly) {
+    while (sg_m != 0u) {
+      const uint bi = ctz(sg_m);
+      sg_m &= (sg_m - 1u);
+      const uint blk = blk0 + bi;
+      if (blk >= nb) continue;
+      const ulong row_off = index_block_row_off(blk, nb, row_lane, block_tables, p);
+      float score = 0.0f;
+      if (row_off != ~0ul) {
+        const float4 kf = load_k_lane_f4<PlaneIsFp8>(plane_raw, row_off, lane);
+        const float d0 = simd_sum(dot(q0, kf));
+        const float d1 = simd_sum(dot(q1, kf));
+        const float d2 = simd_sum(dot(q2, kf));
+        const float d3 = simd_sum(dot(q3, kf));
+        score = (max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f)) * p.scale;
+      }
+      if (lane == 0u) {
+        scores[out_row_base + ulong(blk)] = score;
+      }
     }
-    if (lane == 0u) {
-      scores[out_row_base + ulong(blk)] = score;
+  } else {
+    for (uint bi = 0u; bi < 4u; ++bi) {
+      const uint blk = blk0 + bi;
+      if (blk >= nb) continue;
+      const ulong row_off = index_block_row_off(blk, nb, row_lane, block_tables, p);
+      float score = 0.0f;
+      if (row_off != ~0ul) {
+        const float4 kf = load_k_lane_f4<PlaneIsFp8>(plane_raw, row_off, lane);
+        const float d0 = simd_sum(dot(q0, kf));
+        const float d1 = simd_sum(dot(q1, kf));
+        const float d2 = simd_sum(dot(q2, kf));
+        const float d3 = simd_sum(dot(q3, kf));
+        score = (max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f)) * p.scale;
+      }
+      if (lane == 0u) {
+        scores[out_row_base + ulong(blk)] = score;
+      }
     }
   }
 }
 
-// ============================================================================
-// 2b. Resident-Masked Indexer Residency Params
-//     Dedicated 16-byte `PagedIndexerResidencyParams` struct leaves
-//     `PagedIndexerParams` (128 B) ABI completely unchanged.
-// ============================================================================
-struct PagedIndexerResidencyParams {
-  uint32_t res_words;    // uint32 word count of resident_bits
-  uint32_t pad0;
-  uint32_t pad1;
-  uint32_t pad2;
-};
-static_assert(sizeof(PagedIndexerResidencyParams) == 16,
-              "PagedIndexerResidencyParams ABI");
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_simd(
+    const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
+    const device bfloat* plane [[buffer(1)]],        // [num_pages, index_rows_per_page, 128]
+    const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]
+    const device int* row_to_lane [[buffer(3)]],     // [all_rows]
+    const device int* nb_per_row [[buffer(4)]],      // [all_rows]
+    device float* scores [[buffer(5)]],              // [tile_rows, score_stride]
+    constant PagedIndexerParams& p [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  qwen4_paged_indexer_score_simd_impl<false, false>(
+      iq_rot, reinterpret_cast<const device uchar*>(plane), block_tables,
+      row_to_lane, nb_per_row, scores, p, nullptr,
+      PagedIndexerResidencyParams{0u, 0.0f, 0u, 0u}, group, lane, sg);
+}
 
-inline uint resident_word_masked(
-    uint w,
-    uint nb,
-    const device uint* resident_bits) {
-  uint rmask = resident_bits[w];
-  const uint rem = nb - (w << 5u);
-  if (rem < 32u) {
-    rmask &= ((1u << rem) - 1u);
-  }
-  return rmask;
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_simd_fp8(
+    const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
+    const device uchar* plane [[buffer(1)]],         // [num_pages, index_rows_per_page, 128] FP8 E4M3FN
+    const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]
+    const device int* row_to_lane [[buffer(3)]],     // [all_rows]
+    const device int* nb_per_row [[buffer(4)]],      // [all_rows]
+    device float* scores [[buffer(5)]],              // [tile_rows, score_stride]
+    constant PagedIndexerParams& p [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  qwen4_paged_indexer_score_simd_impl<true, false>(
+      iq_rot, plane, block_tables, row_to_lane, nb_per_row, scores, p, nullptr,
+      PagedIndexerResidencyParams{0u, 0.0f, 0u, 0u}, group, lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_simd_resident(
+    const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
+    const device bfloat* plane [[buffer(1)]],        // [num_pages, index_rows_per_page, 128]
+    const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]
+    const device int* row_to_lane [[buffer(3)]],     // [all_rows]
+    const device int* nb_per_row [[buffer(4)]],      // [all_rows]
+    device float* scores [[buffer(5)]],              // [tile_rows, score_stride]
+    constant PagedIndexerParams& p [[buffer(6)]],
+    const device uint* resident_bits [[buffer(7)]],  // [res_words] or [num_lanes, lane_res_words]
+    constant PagedIndexerResidencyParams& rp [[buffer(8)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  qwen4_paged_indexer_score_simd_impl<false, true>(
+      iq_rot, reinterpret_cast<const device uchar*>(plane), block_tables,
+      row_to_lane, nb_per_row, scores, p, resident_bits, rp, group, lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_simd_resident_fp8(
+    const device bfloat* iq_rot [[buffer(0)]],       // [all_rows, 4, 128]
+    const device uchar* plane [[buffer(1)]],         // [num_pages, index_rows_per_page, 128] FP8 E4M3FN
+    const device int* block_tables [[buffer(2)]],    // [num_lanes, max_pages_per_lane]
+    const device int* row_to_lane [[buffer(3)]],     // [all_rows]
+    const device int* nb_per_row [[buffer(4)]],      // [all_rows]
+    device float* scores [[buffer(5)]],              // [tile_rows, score_stride]
+    constant PagedIndexerParams& p [[buffer(6)]],
+    const device uint* resident_bits [[buffer(7)]],  // [res_words] or [num_lanes, lane_res_words]
+    constant PagedIndexerResidencyParams& rp [[buffer(8)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  qwen4_paged_indexer_score_simd_impl<true, true>(
+      iq_rot, plane, block_tables, row_to_lane, nb_per_row, scores, p,
+      resident_bits, rp, group, lane, sg);
 }
 
 // ============================================================================
@@ -1374,10 +1739,11 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_select_radix11_im
 [[kernel]] void qwen4_paged_indexer_select_radix11_resident(
     const device float* scores [[buffer(0)]],        // [tile_rows, score_stride]
     const device int* nb_per_row [[buffer(1)]],      // [all_rows]
-    const device uint* resident_bits [[buffer(2)]],  // [res_words]
+    const device uint* resident_bits [[buffer(2)]],  // [res_words] or [num_lanes, lane_res_words]
     device int* out_selected [[buffer(3)]],          // [all_rows, topk]
     constant PagedIndexerParams& p [[buffer(4)]],
     constant PagedIndexerResidencyParams& rp [[buffer(5)]],
+    const device int* row_to_lane [[buffer(6)]],     // [all_rows]
     uint r_local [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -1394,8 +1760,12 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_select_radix11_im
   const uint nb = min(nb_raw, p.max_blocks);
   device int* out_row = out_selected + ulong(row) * ulong(topk);
 
+  uint row_words = 0u;
+  const device uint* row_res = resolve_row_resident_bits(
+      row, resident_bits, row_to_lane, rp, row_words);
+
   const uint nb_words = (nb + 31u) >> 5u;
-  const uint eff_words = min(nb_words, rp.res_words);
+  const uint eff_words = min(nb_words, row_words);
   if (nb == 0u || eff_words == 0u) {
     for (uint i = tid; i < topk; i += tg_threads) {
       out_row[i] = -1;
@@ -1404,17 +1774,17 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_select_radix11_im
   }
 
   threadgroup Radix11SelectShared sh;
-  threadgroup uint tg_total_res;
+  threadgroup uint tg_total_res[1];
 
   const uint per = (eff_words + num_sgs - 1u) / num_sgs;
   const uint w0 = min(sg * per, eff_words);
   const uint w1 = min(w0 + per, eff_words);
   const uint n_words = w1 - w0;
 
-  // Step 1: Count total resident blocks strictly from `resident_bits` (zero score reads).
+  // Step 1: Count total resident blocks strictly from `row_res` (zero score reads).
   uint sg_res_local = 0u;
   for (uint wi = lane; wi < n_words; wi += 32u) {
-    sg_res_local += popcount(resident_word_masked(w0 + wi, nb, resident_bits));
+    sg_res_local += popcount(resident_word_masked(w0 + wi, nb, row_res));
   }
   const uint sg_res = simd_sum(sg_res_local);
   if (lane == 0u) {
@@ -1430,12 +1800,12 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_select_radix11_im
       sh.sg_counts_a[lane] = exc;
     }
     if (lane == 0u) {
-      tg_total_res = tot;
+      tg_total_res[0] = tot;
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const uint total_res = tg_total_res;
+  const uint total_res = tg_total_res[0];
 
   // Fast path: <= topk resident blocks -> emit all resident block IDs ascending,
   // padded with -1 to topk, without touching `scores`.
@@ -1443,7 +1813,7 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_select_radix11_im
     uint out_pos = sh.sg_counts_a[sg];
     for (uint wi = 0u; wi < n_words; ++wi) {
       const uint w = w0 + wi;
-      const uint rmask = resident_word_masked(w, nb, resident_bits);
+      const uint rmask = resident_word_masked(w, nb, row_res);
       if (rmask == 0u) continue;
       if (((rmask >> lane) & 1u) != 0u) {
         const uint dst = out_pos + popcount(rmask & ((1u << lane) - 1u));
@@ -1500,7 +1870,7 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_select_radix11_im
     } else if (high == 30 && cache_pass1) {
       for (uint wi = 0u; wi < n_words; ++wi) {
         const uint w = w0 + wi;
-        const uint rmask = resident_word_masked(w, nb, resident_bits);
+        const uint rmask = resident_word_masked(w, nb, row_res);
         if (rmask == 0u) {
           pass1_keys[wi] = 0u;
           continue;
@@ -1524,7 +1894,7 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_select_radix11_im
     } else {
       for (uint wi = 0u; wi < n_words; ++wi) {
         const uint w = w0 + wi;
-        const uint rmask = resident_word_masked(w, nb, resident_bits);
+        const uint rmask = resident_word_masked(w, nb, row_res);
         if (rmask == 0u) continue;
         const bool in_res = ((rmask >> lane) & 1u) != 0u;
         const uint b = (w << 5u) + lane;
@@ -1596,7 +1966,7 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_select_radix11_im
           match = in_res && ((v & prefix_mask) == prefix);
         } else {
           const uint w = w0 + wi;
-          const uint rmask = resident_word_masked(w, nb, resident_bits);
+          const uint rmask = resident_word_masked(w, nb, row_res);
           if (rmask != 0u) {
             const bool in_res = ((rmask >> lane) & 1u) != 0u;
             const uint b = (w << 5u) + lane;
@@ -1646,7 +2016,7 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_select_radix11_im
       e_m = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_eq)));
     } else {
       const uint w = w0 + wi;
-      const uint rmask = resident_word_masked(w, nb, resident_bits);
+      const uint rmask = resident_word_masked(w, nb, row_res);
       if (rmask != 0u) {
         const bool in_res = ((rmask >> lane) & 1u) != 0u;
         const uint b = (w << 5u) + lane;
@@ -1701,7 +2071,7 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_select_radix11_im
       is_gt = ((g_m >> lane) & 1u) != 0u;
       is_eq = ((eq_mask >> lane) & 1u) != 0u;
     } else {
-      const uint rmask = resident_word_masked(w, nb, resident_bits);
+      const uint rmask = resident_word_masked(w, nb, row_res);
       if (rmask == 0u) continue;
       const bool in_res = ((rmask >> lane) & 1u) != 0u;
       const uint v = in_res ? (indexer_score_key(s[b]) & prefix_mask) : 0u;
@@ -1720,6 +2090,848 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_select_radix11_im
     }
     out_pos += popcount(take_mask);
     eq_seen += popcount(eq_mask);
+  }
+}
+
+// ============================================================================
+// 3c-2. 2-Stage Parallel Chunked Resident-Masked 11-Bit Radix Top-K
+//       (`qwen4_paged_indexer_select_radix11_resident_part` +
+//        `qwen4_paged_indexer_select_radix11_resident_merge`)
+//       Stage 1: Grid = (tile_rows, num_parts, 1), TG = (tg_part <= 512, 1, 1)
+//         Partitions `eff_words = min((nb + 31) >> 5, row_words)` into
+//         `num_parts` strictly ascending word ranges `[pw0, pw1)`.
+//         - `chunk_res == 0`: fills `(-1, -1.0f)` with zero score reads.
+//         - `chunk_res <= topk`: scatters ascending resident `(int(b), s[b])`
+//           padded with `(-1, -1.0f)` (zero radix passes; zero score reads on
+//           unscored dense `nb <= topk` rows).
+//         - `chunk_res > topk`: 3-pass 11-bit radix top-k with register pass1
+//           cache (`kPass1CacheElems = 16`) and partition-local scatter mask
+//           cache (`kScatterTgMaxWords = 3072`).
+//       Stage 2: Grid = (tile_rows, 1, 1), TG = (tg_merge <= 1024, 1, 1)
+//         Counts valid candidates (`cand_ids >= 0`) across `num_parts * topk`:
+//         - `total_valid <= topk`: scatters ascending valid IDs + `-1` padding.
+//         - `total_valid > topk`: 3-pass 11-bit radix top-k strictly gated on
+//           `cand_ids >= 0`, earliest-ID tie-breaking -> 100% bit-exact parity
+//           with 1-stage `select_radix11_resident`.
+// ============================================================================
+[[kernel, max_total_threads_per_threadgroup(512)]] void qwen4_paged_indexer_select_radix11_resident_part(
+    const device float* scores [[buffer(0)]],        // [tile_rows, score_stride]
+    const device int* nb_per_row [[buffer(1)]],      // [all_rows]
+    const device uint* resident_bits [[buffer(2)]],  // [res_words] or [num_lanes, lane_res_words]
+    device int* cand_ids [[buffer(3)]],              // [tile_rows, num_parts * topk]
+    device float* cand_scores [[buffer(4)]],         // [tile_rows, num_parts * topk]
+    constant PagedIndexerParams& p [[buffer(5)]],
+    constant PagedIndexerResidencyParams& rp [[buffer(6)]],
+    const device int* row_to_lane [[buffer(7)]],     // [all_rows]
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint r_local = group.x;
+  const uint part = group.y;
+  if (r_local >= p.total_rows || part >= p.num_parts) {
+    return;
+  }
+  const uint row = p.row_offset + r_local;
+  const uint topk = p.topk;
+  const uint tg_threads = p.tg_threads;
+  const uint num_sgs = tg_threads >> 5u;
+  const int nb_i = nb_per_row[row];
+  const uint nb_raw = (nb_i > 0) ? uint(nb_i) : 0u;
+  const uint nb = min(nb_raw, p.max_blocks);
+
+  const ulong out_base =
+      (ulong(r_local) * ulong(p.num_parts) + ulong(part)) * ulong(topk);
+  device int* out_ids = cand_ids + out_base;
+  device float* out_sc = cand_scores + out_base;
+
+  uint row_words = 0u;
+  const device uint* row_res = resolve_row_resident_bits(
+      row, resident_bits, row_to_lane, rp, row_words);
+
+  const uint nb_words = (nb + 31u) >> 5u;
+  const uint eff_words = min(nb_words, row_words);
+  if (nb == 0u || eff_words == 0u) {
+    for (uint i = tid; i < topk; i += tg_threads) {
+      out_ids[i] = -1;
+      out_sc[i] = -1.0f;
+    }
+    return;
+  }
+
+  const uint words_per_part = (eff_words + p.num_parts - 1u) / p.num_parts;
+  const uint pw0 = min(part * words_per_part, eff_words);
+  const uint pw1 = min(pw0 + words_per_part, eff_words);
+  const uint part_words = pw1 - pw0;
+  if (part_words == 0u) {
+    for (uint i = tid; i < topk; i += tg_threads) {
+      out_ids[i] = -1;
+      out_sc[i] = -1.0f;
+    }
+    return;
+  }
+
+  threadgroup Radix11SelectShared sh;
+  threadgroup uint tg_chunk_res[1];
+
+  const uint per = (part_words + num_sgs - 1u) / num_sgs;
+  const uint local_w0 = min(sg * per, part_words);
+  const uint local_w1 = min(local_w0 + per, part_words);
+  const uint n_words = local_w1 - local_w0;
+  const uint w0 = pw0 + local_w0;
+
+  // Step 1: Count resident blocks in `[pw0, pw1)` strictly from `row_res` (zero score reads).
+  uint sg_res_local = 0u;
+  for (uint wi = lane; wi < n_words; wi += 32u) {
+    sg_res_local += popcount(resident_word_masked(w0 + wi, nb, row_res));
+  }
+  const uint sg_res = simd_sum(sg_res_local);
+  if (lane == 0u) {
+    sh.sg_counts_a[sg] = sg_res;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sg == 0u) {
+    const uint c = (lane < num_sgs) ? sh.sg_counts_a[lane] : 0u;
+    const uint exc = simd_prefix_exclusive_sum(c);
+    const uint tot = simd_sum(c);
+    if (lane < num_sgs) {
+      sh.sg_counts_a[lane] = exc;
+    }
+    if (lane == 0u) {
+      tg_chunk_res[0] = tot;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint chunk_res = tg_chunk_res[0];
+  if (chunk_res == 0u) {
+    for (uint i = tid; i < topk; i += tg_threads) {
+      out_ids[i] = -1;
+      out_sc[i] = -1.0f;
+    }
+    return;
+  }
+
+  const device float* s = scores + ulong(r_local) * ulong(p.score_stride);
+
+  // Fast path: <= topk resident blocks in this partition -> scatter all ascending
+  // with zero radix passes (and zero score reads on dense rows where `nb <= topk`).
+  if (chunk_res <= topk) {
+    const bool read_scores = (nb > topk) || (p.emit_scores != 0u);
+    uint out_pos = sh.sg_counts_a[sg];
+    for (uint wi = 0u; wi < n_words; ++wi) {
+      const uint w = w0 + wi;
+      const uint rmask = resident_word_masked(w, nb, row_res);
+      if (rmask == 0u) continue;
+      if (((rmask >> lane) & 1u) != 0u) {
+        const uint b = (w << 5u) + lane;
+        const uint dst = out_pos + popcount(rmask & ((1u << lane) - 1u));
+        out_ids[dst] = int(b);
+        out_sc[dst] = read_scores ? s[b] : 0.0f;
+      }
+      out_pos += popcount(rmask);
+    }
+    for (uint i = chunk_res + tid; i < topk; i += tg_threads) {
+      out_ids[i] = -1;
+      out_sc[i] = -1.0f;
+    }
+    return;
+  }
+
+  // Phase 1: 3-pass 11-bit radix threshold selection strictly over resident blocks in `[pw0, pw1)`.
+  const bool cache_pass1 = (per <= kPass1CacheElems);
+
+  threadgroup atomic_uint* hist =
+      reinterpret_cast<threadgroup atomic_uint*>(&sh.scratch[0]);
+  threadgroup uint* candidates = &sh.scratch[kRadixBins];
+  threadgroup atomic_uint& cand_count = sh.cand_count;
+  threadgroup uint* sg_counts_a = sh.sg_counts_a;
+  threadgroup uint* sg_counts_b = sh.sg_counts_b;
+  threadgroup uint* thresh_meta = sh.thresh_meta;
+
+  uint prefix = 0u;
+  uint prefix_mask = 0u;
+  uint wanted = topk;
+  bool all = false;
+  bool gathered = false;
+  uint pass1_keys[kPass1CacheElems];
+  uint pass1_valid_mask = 0u;
+
+  for (int high = 30; high >= 0 && !all; high -= int(kRadixBits)) {
+    const uint width = min(kRadixBits, uint(high) + 1u);
+    const uint shift = uint(high) + 1u - width;
+    const uint bins = 1u << width;
+    const uint bin_mask = bins - 1u;
+
+    for (uint i = tid; i < bins; i += tg_threads) {
+      atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (gathered) {
+      const uint count = atomic_load_explicit(&cand_count, memory_order_relaxed);
+      for (uint base = 0u; base < count; base += tg_threads) {
+        const uint idx = base + tid;
+        const bool in_range = idx < count;
+        const uint v = in_range ? candidates[idx] : 0u;
+        const bool active = in_range && ((v & prefix_mask) == prefix);
+        radix11_hist_add_simd(hist, active, (v >> shift) & bin_mask, lane);
+      }
+    } else if (high == 30 && cache_pass1) {
+      for (uint wi = 0u; wi < n_words; ++wi) {
+        const uint w = w0 + wi;
+        const uint rmask = resident_word_masked(w, nb, row_res);
+        if (rmask == 0u) {
+          pass1_keys[wi] = 0u;
+          continue;
+        }
+        const bool in_res = ((rmask >> lane) & 1u) != 0u;
+        const uint b = (w << 5u) + lane;
+        const uint v = in_res ? indexer_score_key(s[b]) : 0u;
+        pass1_keys[wi] = v;
+        if (in_res) {
+          pass1_valid_mask |= (1u << wi);
+        }
+        radix11_hist_add_simd(hist, in_res, (v >> shift) & bin_mask, lane);
+      }
+    } else if (cache_pass1) {
+      for (uint wi = 0u; wi < n_words; ++wi) {
+        const bool in_res = ((pass1_valid_mask >> wi) & 1u) != 0u;
+        const uint v = in_res ? pass1_keys[wi] : 0u;
+        const bool active = in_res && ((v & prefix_mask) == prefix);
+        radix11_hist_add_simd(hist, active, (v >> shift) & bin_mask, lane);
+      }
+    } else {
+      for (uint wi = 0u; wi < n_words; ++wi) {
+        const uint w = w0 + wi;
+        const uint rmask = resident_word_masked(w, nb, row_res);
+        if (rmask == 0u) continue;
+        const bool in_res = ((rmask >> lane) & 1u) != 0u;
+        const uint b = (w << 5u) + lane;
+        const uint v = in_res ? indexer_score_key(s[b]) : 0u;
+        const bool active = in_res && ((v & prefix_mask) == prefix);
+        radix11_hist_add_simd(hist, active, (v >> shift) & bin_mask, lane);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Descending prefix sum over `bins`.
+    const uint run_len = (bins + tg_threads - 1u) / tg_threads;
+    uint local = 0u;
+    for (uint j = 0u; j < run_len; ++j) {
+      const uint below = tid * run_len + j;
+      if (below < bins) {
+        local += atomic_load_explicit(&hist[bins - 1u - below], memory_order_relaxed);
+      }
+    }
+    const uint inclusive = simd_prefix_inclusive_sum(local);
+    if (lane == 31u) {
+      sg_counts_a[sg] = inclusive;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      const uint c = (lane < num_sgs) ? sg_counts_a[lane] : 0u;
+      const uint exc = simd_prefix_exclusive_sum(c);
+      if (lane < num_sgs) {
+        sg_counts_a[lane] = exc;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint above = (inclusive - local) + sg_counts_a[sg];
+    if (above < wanted && above + local >= wanted) {
+      for (uint j = 0u; j < run_len; ++j) {
+        const uint below = tid * run_len + j;
+        if (below < bins) {
+          const uint c = atomic_load_explicit(&hist[bins - 1u - below], memory_order_relaxed);
+          if (above + c >= wanted) {
+            thresh_meta[0] = bins - 1u - below;
+            thresh_meta[1] = wanted - above;
+            thresh_meta[2] = (c == wanted - above) ? 1u : 0u;
+            break;
+          }
+          above += c;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint t_bin = thresh_meta[0];
+    prefix |= t_bin << shift;
+    prefix_mask |= bin_mask << shift;
+    wanted = thresh_meta[1];
+    all = thresh_meta[2] != 0u;
+
+    if (!gathered && !all && shift > 0u &&
+        atomic_load_explicit(&hist[t_bin], memory_order_relaxed) <= kRadixCandidates) {
+      if (tid == 0u) {
+        atomic_store_explicit(&cand_count, 0u, memory_order_relaxed);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint wi = 0u; wi < n_words; ++wi) {
+        bool match = false;
+        uint v = 0u;
+        if (cache_pass1) {
+          const bool in_res = ((pass1_valid_mask >> wi) & 1u) != 0u;
+          v = in_res ? pass1_keys[wi] : 0u;
+          match = in_res && ((v & prefix_mask) == prefix);
+        } else {
+          const uint w = w0 + wi;
+          const uint rmask = resident_word_masked(w, nb, row_res);
+          if (rmask != 0u) {
+            const bool in_res = ((rmask >> lane) & 1u) != 0u;
+            const uint b = (w << 5u) + lane;
+            v = in_res ? indexer_score_key(s[b]) : 0u;
+            match = in_res && ((v & prefix_mask) == prefix);
+          }
+        }
+        const uint m_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(match)));
+        if (m_mask != 0u) {
+          const uint leader = ctz(m_mask);
+          uint sg_pos = 0u;
+          if (lane == leader) {
+            sg_pos = atomic_fetch_add_explicit(
+                &cand_count, popcount(m_mask), memory_order_relaxed);
+          }
+          sg_pos = simd_shuffle(sg_pos, ushort(leader));
+          if (match) {
+            const uint pos = sg_pos + popcount(m_mask & ((1u << lane) - 1u));
+            if (pos < kRadixCandidates) {
+              candidates[pos] = v;
+            }
+          }
+        }
+      }
+      gathered = true;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // Phase 2: Ascending scatter of `(int(b), s[b])` over `[pw0, pw1)` (earliest-ID tie-breaking).
+  // Partition-local indexing `local_w0 + wi < part_words <= kScatterTgMaxWords`.
+  threadgroup uint* tg_gt_masks = &sh.scratch[0];
+  threadgroup uint* tg_eq_masks = &sh.scratch[kScatterTgMaxWords];
+  const bool cache_scatter = (part_words <= kScatterTgMaxWords);
+
+  uint sg_gt = 0u;
+  uint sg_eq = 0u;
+  for (uint wi = 0u; wi < n_words; ++wi) {
+    uint g_m = 0u;
+    uint e_m = 0u;
+    if (cache_pass1) {
+      const bool in_res = ((pass1_valid_mask >> wi) & 1u) != 0u;
+      const uint raw_v = in_res ? pass1_keys[wi] : 0u;
+      const uint v = raw_v & prefix_mask;
+      const bool is_gt = in_res && (v > prefix);
+      const bool is_eq = in_res && (v == prefix);
+      g_m = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_gt)));
+      e_m = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_eq)));
+    } else {
+      const uint w = w0 + wi;
+      const uint rmask = resident_word_masked(w, nb, row_res);
+      if (rmask != 0u) {
+        const bool in_res = ((rmask >> lane) & 1u) != 0u;
+        const uint b = (w << 5u) + lane;
+        const uint raw_v = in_res ? indexer_score_key(s[b]) : 0u;
+        const uint v = raw_v & prefix_mask;
+        const bool is_gt = in_res && (v > prefix);
+        const bool is_eq = in_res && (v == prefix);
+        g_m = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_gt)));
+        e_m = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_eq)));
+      }
+    }
+    sg_gt += popcount(g_m);
+    sg_eq += popcount(e_m);
+    if (cache_scatter && lane == 0u) {
+      tg_gt_masks[local_w0 + wi] = g_m;
+      tg_eq_masks[local_w0 + wi] = e_m;
+    }
+  }
+  if (lane == 0u) {
+    sg_counts_a[sg] = sg_gt;
+    sg_counts_b[sg] = sg_eq;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    const uint ca = (lane < num_sgs) ? sg_counts_a[lane] : 0u;
+    const uint cb = (lane < num_sgs) ? sg_counts_b[lane] : 0u;
+    const uint exc_a = simd_prefix_exclusive_sum(ca);
+    const uint exc_b = simd_prefix_exclusive_sum(cb);
+    if (lane < num_sgs) {
+      sg_counts_a[lane] = exc_a;
+      sg_counts_b[lane] = exc_b;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint gt_before = sg_counts_a[sg];
+  const uint eq_before = sg_counts_b[sg];
+  const uint eq_taken_before = all ? eq_before : min(eq_before, wanted);
+  uint out_pos = gt_before + eq_taken_before;
+  uint eq_seen = eq_before;
+
+  for (uint wi = 0u; wi < n_words; ++wi) {
+    const uint lw = local_w0 + wi;
+    const uint w = w0 + wi;
+    const uint b = (w << 5u) + lane;
+    bool is_gt = false;
+    bool is_eq = false;
+    uint eq_mask = 0u;
+    if (cache_scatter) {
+      const uint g_m = tg_gt_masks[lw];
+      eq_mask = tg_eq_masks[lw];
+      if ((g_m | eq_mask) == 0u) continue;
+      is_gt = ((g_m >> lane) & 1u) != 0u;
+      is_eq = ((eq_mask >> lane) & 1u) != 0u;
+    } else {
+      const uint rmask = resident_word_masked(w, nb, row_res);
+      if (rmask == 0u) continue;
+      const bool in_res = ((rmask >> lane) & 1u) != 0u;
+      const uint v = in_res ? (indexer_score_key(s[b]) & prefix_mask) : 0u;
+      is_gt = in_res && (v > prefix);
+      is_eq = in_res && (v == prefix);
+      eq_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_eq)));
+    }
+    const uint eq_rank = popcount(eq_mask & ((1u << lane) - 1u));
+    const bool take = is_gt || (is_eq && (all || (eq_seen + eq_rank < wanted)));
+    const uint take_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(take)));
+    if (take) {
+      const uint dst_idx = out_pos + popcount(take_mask & ((1u << lane) - 1u));
+      if (dst_idx < topk) {
+        out_ids[dst_idx] = int(b);
+        out_sc[dst_idx] = s[b];
+      }
+    }
+    out_pos += popcount(take_mask);
+    eq_seen += popcount(eq_mask);
+  }
+}
+
+[[kernel]] void qwen4_paged_indexer_select_radix11_resident_merge(
+    const device int* cand_ids [[buffer(0)]],        // [tile_rows, num_parts * topk]
+    const device float* cand_scores [[buffer(1)]],   // [tile_rows, num_parts * topk]
+    const device int* nb_per_row [[buffer(2)]],      // [all_rows]
+    device int* out_selected [[buffer(3)]],          // [all_rows, topk]
+    constant PagedIndexerParams& p [[buffer(4)]],
+    uint r_local [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  if (r_local >= p.total_rows) {
+    return;
+  }
+  const uint row = p.row_offset + r_local;
+  const uint topk = p.topk;
+  const uint tg_threads = p.tg_threads;
+  const uint num_sgs = tg_threads >> 5u;
+  const int nb_i = nb_per_row[row];
+  const uint nb_raw = (nb_i > 0) ? uint(nb_i) : 0u;
+  const uint nb = min(nb_raw, p.max_blocks);
+  device int* out_row = out_selected + ulong(row) * ulong(topk);
+
+  if (nb == 0u || p.num_parts == 0u) {
+    for (uint i = tid; i < topk; i += tg_threads) {
+      out_row[i] = -1;
+    }
+    return;
+  }
+
+  const uint total_cands = p.num_parts * topk;
+  const ulong cand_base = ulong(r_local) * ulong(total_cands);
+  const device int* cand_ids_row = cand_ids + cand_base;
+  const device float* cand_scores_row = cand_scores + cand_base;
+
+  threadgroup Radix11SelectShared sh;
+  threadgroup uint tg_total_valid[1];
+
+  const uint num_words = (total_cands + 31u) >> 5u;
+  const uint per = (num_words + num_sgs - 1u) / num_sgs;
+  const uint w0 = min(sg * per, num_words);
+  const uint w1 = min(w0 + per, num_words);
+  const uint n_words = w1 - w0;
+  const bool cache_pass1 = (per <= kPass1CacheElems);
+
+  // Step 1: Count valid candidates (`cand_ids_row[idx] >= 0`) across all partitions
+  // using simdgroup + TG prefix sum (and cache validity bits for Pass 1..Scatter).
+  uint pass1_valid_mask = 0u;
+  uint sg_valid = 0u;
+  for (uint wi = 0u; wi < n_words; ++wi) {
+    const uint idx = ((w0 + wi) << 5u) + lane;
+    const bool valid = (idx < total_cands) && (cand_ids_row[idx] >= 0);
+    if (cache_pass1 && valid) {
+      pass1_valid_mask |= (1u << wi);
+    }
+    const uint v_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(valid)));
+    sg_valid += popcount(v_mask);
+  }
+  if (lane == 0u) {
+    sh.sg_counts_a[sg] = sg_valid;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sg == 0u) {
+    const uint c = (lane < num_sgs) ? sh.sg_counts_a[lane] : 0u;
+    const uint exc = simd_prefix_exclusive_sum(c);
+    const uint tot = simd_sum(c);
+    if (lane < num_sgs) {
+      sh.sg_counts_a[lane] = exc;
+    }
+    if (lane == 0u) {
+      tg_total_valid[0] = tot;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint total_valid = tg_total_valid[0];
+
+  // Fast path: <= topk valid candidates -> scatter all ascending and pad `-1`.
+  // Handles 0, < topk, == topk (including single-active-partition topk) bit-exact
+  // without reading `cand_scores`.
+  if (total_valid <= topk) {
+    if (total_valid > 0u) {
+      uint out_pos = sh.sg_counts_a[sg];
+      for (uint wi = 0u; wi < n_words; ++wi) {
+        const uint idx = ((w0 + wi) << 5u) + lane;
+        const bool valid = cache_pass1
+            ? (((pass1_valid_mask >> wi) & 1u) != 0u)
+            : ((idx < total_cands) && (cand_ids_row[idx] >= 0));
+        const uint v_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(valid)));
+        if (v_mask == 0u) continue;
+        if (valid) {
+          const uint dst = out_pos + popcount(v_mask & ((1u << lane) - 1u));
+          out_row[dst] = cand_ids_row[idx];
+        }
+        out_pos += popcount(v_mask);
+      }
+    }
+    for (uint i = total_valid + tid; i < topk; i += tg_threads) {
+      out_row[i] = -1;
+    }
+    return;
+  }
+
+  // Phase 1: 3-pass 11-bit radix threshold selection strictly over valid candidates.
+  threadgroup atomic_uint* hist =
+      reinterpret_cast<threadgroup atomic_uint*>(&sh.scratch[0]);
+  threadgroup uint* candidates = &sh.scratch[kRadixBins];
+  threadgroup atomic_uint& cand_count = sh.cand_count;
+  threadgroup uint* sg_counts_a = sh.sg_counts_a;
+  threadgroup uint* sg_counts_b = sh.sg_counts_b;
+  threadgroup uint* thresh_meta = sh.thresh_meta;
+
+  uint prefix = 0u;
+  uint prefix_mask = 0u;
+  uint wanted = topk;
+  bool all = false;
+  bool gathered = false;
+  uint pass1_keys[kPass1CacheElems];
+
+  for (int high = 30; high >= 0 && !all; high -= int(kRadixBits)) {
+    const uint width = min(kRadixBits, uint(high) + 1u);
+    const uint shift = uint(high) + 1u - width;
+    const uint bins = 1u << width;
+    const uint bin_mask = bins - 1u;
+
+    for (uint i = tid; i < bins; i += tg_threads) {
+      atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (gathered) {
+      const uint count = atomic_load_explicit(&cand_count, memory_order_relaxed);
+      for (uint base = 0u; base < count; base += tg_threads) {
+        const uint idx = base + tid;
+        const bool in_range = idx < count;
+        const uint v = in_range ? candidates[idx] : 0u;
+        const bool active = in_range && ((v & prefix_mask) == prefix);
+        radix11_hist_add_simd(hist, active, (v >> shift) & bin_mask, lane);
+      }
+    } else if (high == 30 && cache_pass1) {
+      for (uint wi = 0u; wi < n_words; ++wi) {
+        const bool in_range = ((pass1_valid_mask >> wi) & 1u) != 0u;
+        const uint idx = ((w0 + wi) << 5u) + lane;
+        const uint v = in_range ? indexer_score_key(cand_scores_row[idx]) : 0u;
+        pass1_keys[wi] = v;
+        radix11_hist_add_simd(hist, in_range, (v >> shift) & bin_mask, lane);
+      }
+    } else if (cache_pass1) {
+      for (uint wi = 0u; wi < n_words; ++wi) {
+        const bool in_range = ((pass1_valid_mask >> wi) & 1u) != 0u;
+        const uint v = in_range ? pass1_keys[wi] : 0u;
+        const bool active = in_range && ((v & prefix_mask) == prefix);
+        radix11_hist_add_simd(hist, active, (v >> shift) & bin_mask, lane);
+      }
+    } else {
+      for (uint wi = 0u; wi < n_words; ++wi) {
+        const uint idx = ((w0 + wi) << 5u) + lane;
+        const bool in_range = (idx < total_cands) && (cand_ids_row[idx] >= 0);
+        const uint v = in_range ? indexer_score_key(cand_scores_row[idx]) : 0u;
+        const bool active = in_range && ((v & prefix_mask) == prefix);
+        radix11_hist_add_simd(hist, active, (v >> shift) & bin_mask, lane);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint run_len = (bins + tg_threads - 1u) / tg_threads;
+    uint local = 0u;
+    for (uint j = 0u; j < run_len; ++j) {
+      const uint below = tid * run_len + j;
+      if (below < bins) {
+        local += atomic_load_explicit(&hist[bins - 1u - below], memory_order_relaxed);
+      }
+    }
+    const uint inclusive = simd_prefix_inclusive_sum(local);
+    if (lane == 31u) {
+      sg_counts_a[sg] = inclusive;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      const uint c = (lane < num_sgs) ? sg_counts_a[lane] : 0u;
+      const uint exc = simd_prefix_exclusive_sum(c);
+      if (lane < num_sgs) {
+        sg_counts_a[lane] = exc;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint above = (inclusive - local) + sg_counts_a[sg];
+    if (above < wanted && above + local >= wanted) {
+      for (uint j = 0u; j < run_len; ++j) {
+        const uint below = tid * run_len + j;
+        if (below < bins) {
+          const uint c = atomic_load_explicit(&hist[bins - 1u - below], memory_order_relaxed);
+          if (above + c >= wanted) {
+            thresh_meta[0] = bins - 1u - below;
+            thresh_meta[1] = wanted - above;
+            thresh_meta[2] = (c == wanted - above) ? 1u : 0u;
+            break;
+          }
+          above += c;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint t_bin = thresh_meta[0];
+    prefix |= t_bin << shift;
+    prefix_mask |= bin_mask << shift;
+    wanted = thresh_meta[1];
+    all = thresh_meta[2] != 0u;
+
+    if (!gathered && !all && shift > 0u &&
+        atomic_load_explicit(&hist[t_bin], memory_order_relaxed) <= kRadixCandidates) {
+      if (tid == 0u) {
+        atomic_store_explicit(&cand_count, 0u, memory_order_relaxed);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint wi = 0u; wi < n_words; ++wi) {
+        const uint idx = ((w0 + wi) << 5u) + lane;
+        const bool in_range = cache_pass1
+            ? (((pass1_valid_mask >> wi) & 1u) != 0u)
+            : ((idx < total_cands) && (cand_ids_row[idx] >= 0));
+        const uint v = in_range
+            ? (cache_pass1 ? pass1_keys[wi] : indexer_score_key(cand_scores_row[idx]))
+            : 0u;
+        const bool match = in_range && ((v & prefix_mask) == prefix);
+        const uint m_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(match)));
+        if (m_mask != 0u) {
+          const uint leader = ctz(m_mask);
+          uint sg_pos = 0u;
+          if (lane == leader) {
+            sg_pos = atomic_fetch_add_explicit(
+                &cand_count, popcount(m_mask), memory_order_relaxed);
+          }
+          sg_pos = simd_shuffle(sg_pos, ushort(leader));
+          if (match) {
+            const uint pos = sg_pos + popcount(m_mask & ((1u << lane) - 1u));
+            if (pos < kRadixCandidates) {
+              candidates[pos] = v;
+            }
+          }
+        }
+      }
+      gathered = true;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // Phase 2: Ascending scatter over `[0, total_cands)`. Valid `cand_ids_row` entries
+  // are strictly ascending across and within partitions -> exact earliest-ID tie-break.
+  threadgroup uint* tg_gt_masks = &sh.scratch[0];
+  threadgroup uint* tg_eq_masks = &sh.scratch[kScatterTgMaxWords];
+  const bool cache_scatter = (num_words <= kScatterTgMaxWords);
+
+  uint sg_gt = 0u;
+  uint sg_eq = 0u;
+  for (uint wi = 0u; wi < n_words; ++wi) {
+    const uint idx = ((w0 + wi) << 5u) + lane;
+    const bool valid = cache_pass1
+        ? (((pass1_valid_mask >> wi) & 1u) != 0u)
+        : ((idx < total_cands) && (cand_ids_row[idx] >= 0));
+    const uint raw_v = valid
+        ? (cache_pass1 ? pass1_keys[wi] : indexer_score_key(cand_scores_row[idx]))
+        : 0u;
+    const uint v = raw_v & prefix_mask;
+    const bool is_gt = valid && (v > prefix);
+    const bool is_eq = valid && (v == prefix);
+    const uint g_m = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_gt)));
+    const uint e_m = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_eq)));
+    sg_gt += popcount(g_m);
+    sg_eq += popcount(e_m);
+    if (cache_scatter && lane == 0u) {
+      tg_gt_masks[w0 + wi] = g_m;
+      tg_eq_masks[w0 + wi] = e_m;
+    }
+  }
+  if (lane == 0u) {
+    sg_counts_a[sg] = sg_gt;
+    sg_counts_b[sg] = sg_eq;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    const uint ca = (lane < num_sgs) ? sg_counts_a[lane] : 0u;
+    const uint cb = (lane < num_sgs) ? sg_counts_b[lane] : 0u;
+    const uint exc_a = simd_prefix_exclusive_sum(ca);
+    const uint exc_b = simd_prefix_exclusive_sum(cb);
+    if (lane < num_sgs) {
+      sg_counts_a[lane] = exc_a;
+      sg_counts_b[lane] = exc_b;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint gt_before = sg_counts_a[sg];
+  const uint eq_before = sg_counts_b[sg];
+  const uint eq_taken_before = all ? eq_before : min(eq_before, wanted);
+  uint out_pos = gt_before + eq_taken_before;
+  uint eq_seen = eq_before;
+
+  for (uint wi = 0u; wi < n_words; ++wi) {
+    const uint idx = ((w0 + wi) << 5u) + lane;
+    bool is_gt;
+    bool is_eq;
+    uint eq_mask;
+    if (cache_scatter) {
+      const uint g_m = tg_gt_masks[w0 + wi];
+      eq_mask = tg_eq_masks[w0 + wi];
+      if ((g_m | eq_mask) == 0u) continue;
+      is_gt = ((g_m >> lane) & 1u) != 0u;
+      is_eq = ((eq_mask >> lane) & 1u) != 0u;
+    } else {
+      const bool valid = (idx < total_cands) && (cand_ids_row[idx] >= 0);
+      const uint v = valid ? (indexer_score_key(cand_scores_row[idx]) & prefix_mask) : 0u;
+      is_gt = valid && (v > prefix);
+      is_eq = valid && (v == prefix);
+      eq_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(is_eq)));
+    }
+    const uint eq_rank = popcount(eq_mask & ((1u << lane) - 1u));
+    const bool take = is_gt || (is_eq && (all || (eq_seen + eq_rank < wanted)));
+    const uint take_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(take)));
+    if (take) {
+      const uint dst_idx = out_pos + popcount(take_mask & ((1u << lane) - 1u));
+      if (dst_idx < topk) {
+        out_row[dst_idx] = cand_ids_row[idx];
+      }
+    }
+    out_pos += popcount(take_mask);
+    eq_seen += popcount(eq_mask);
+  }
+}
+
+// ============================================================================
+// 3d. In-Place Resident Score Bias (`qwen4_paged_indexer_bias_resident_scores`)
+//     Grid: (tile_rows, 1, 1), TG: (tg_threads, 1, 1) (power of 2 <= 1024)
+//     Universal (non-NAX) kernel run as Step A.5 strictly AFTER Step A
+//     (`select_radix11_resident`, which stays 100% unbiased) and BEFORE Step B
+//     (`select_radix11` or `_part` + `_merge`) when `rp.bonus_scale > 0.0f`.
+//     Pass 1: computes row-wide mean over valid finite scores `max(v, 0.0f)`
+//             for `b in [0, nb)`.
+//     Pass 2: adds `delta = rp.bonus_scale * max(mean_valid, 0.1f)` strictly
+//             to resident blocks (`b < nb && resident_bits[b] == 1`).
+// ============================================================================
+[[kernel]] void qwen4_paged_indexer_bias_resident_scores(
+    device float* scores [[buffer(0)]],              // [tile_rows, score_stride]
+    const device int* nb_per_row [[buffer(1)]],      // [all_rows]
+    const device uint* resident_bits [[buffer(2)]],  // [res_words] or [num_lanes, lane_res_words]
+    constant PagedIndexerParams& p [[buffer(3)]],
+    constant PagedIndexerResidencyParams& rp [[buffer(4)]],
+    const device int* row_to_lane [[buffer(5)]],     // [all_rows]
+    uint r_local [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  if (r_local >= p.total_rows || !(rp.bonus_scale > 0.0f) || !isfinite(rp.bonus_scale)) {
+    return;
+  }
+  const uint row = p.row_offset + r_local;
+  const uint topk = p.topk;
+  const uint tg_threads = p.tg_threads;
+  const uint num_sgs = tg_threads >> 5u;
+  const int nb_i = nb_per_row[row];
+  const uint nb_raw = (nb_i > 0) ? uint(nb_i) : 0u;
+  const uint nb = min(nb_raw, p.max_blocks);
+  if (nb_raw <= topk || nb <= topk) {
+    return;
+  }
+  uint row_words = 0u;
+  const device uint* row_res = resolve_row_resident_bits(
+      row, resident_bits, row_to_lane, rp, row_words);
+  const uint nb_words = (nb + 31u) >> 5u;
+  const uint eff_words = min(nb_words, row_words);
+  if (eff_words == 0u) {
+    return;
+  }
+
+  device float* s = scores + ulong(r_local) * ulong(p.score_stride);
+
+  // Pass 1: Row-wide mean over valid finite scores `max(v, 0.0f)` in `[0, nb)`.
+  float local_sum = 0.0f;
+  uint local_cnt = 0u;
+  for (uint b = tid; b < nb; b += tg_threads) {
+    const float v = s[b];
+    if (isfinite(v)) {
+      local_sum += max(v, 0.0f);
+      local_cnt += 1u;
+    }
+  }
+  const float sg_sum = simd_sum(local_sum);
+  const uint sg_cnt = simd_sum(local_cnt);
+
+  threadgroup float sg_sums[32];
+  threadgroup uint sg_cnts[32];
+  threadgroup float tg_delta[1];
+  if (lane == 0u) {
+    sg_sums[sg] = sg_sum;
+    sg_cnts[sg] = sg_cnt;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sg == 0u) {
+    const float v_sum = (lane < num_sgs) ? sg_sums[lane] : 0.0f;
+    const uint v_cnt = (lane < num_sgs) ? sg_cnts[lane] : 0u;
+    const float tot_sum = simd_sum(v_sum);
+    const uint tot_cnt = simd_sum(v_cnt);
+    if (lane == 0u) {
+      const float mean_valid = (tot_cnt > 0u) ? (tot_sum / float(tot_cnt)) : 0.0f;
+      tg_delta[0] = rp.bonus_scale * max(mean_valid, 0.1f);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float delta = tg_delta[0];
+  if (!(delta > 0.0f) || !isfinite(delta)) {
+    return;
+  }
+
+  // Pass 2: Add `delta` strictly to resident blocks within `[0, nb)`.
+  for (uint w = sg; w < eff_words; w += num_sgs) {
+    const uint rmask = resident_word_masked(w, nb, row_res);
+    if (rmask == 0u) {
+      continue;
+    }
+    if (((rmask >> lane) & 1u) != 0u) {
+      const uint b = (w << 5u) + lane;
+      s[b] += delta;
+    }
   }
 }
 

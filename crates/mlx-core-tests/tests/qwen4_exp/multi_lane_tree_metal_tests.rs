@@ -412,6 +412,8 @@ fn make_metal_tree_inner(
         exclusive_turn: false,
         wired: None,
         prefix_states: prefix_state::States::new(Vec::new()),
+        ssd_prefix_cells: Default::default(),
+        ssd_kv_no_publish_seqs: Default::default(),
         prefill_runs: Default::default(),
         disk: None,
         telemetry: Arc::new(prefix_disk::Telemetry::default()),
@@ -2487,6 +2489,168 @@ fn metal_int8_decode_prefix_preemption_discards_rolling_checkpoint() {
     assert!(
         inner.prefix_states.store.entries().all(|e| e.id() != cp_id),
         "preemption must retire the rolling generated-token checkpoint"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `preempt_scheduled_cache_with_prompt`:
+/// 1. Discards short-reply rolling checkpoints (`depth < prompt_replay + 2048`).
+/// 2. Promotes long-reply rolling checkpoints (`depth >= prompt_replay + 2048`)
+///    to durable `Ordinary`, validates via `request_tokens_for(seq)` even while
+///    another peer seq is active, registers blocks, and releases victim's
+///    `BlockTable`.
+/// 3. Never fails victim release when a peer's pending Metal tree commit fails
+///    during preemption (quarantines the failing peer instead).
+#[test]
+fn metal_int8_decode_prefix_preemption_with_prompt_preserves_long_reply_and_discards_short() {
+    use mlx_core::disk_tier::prefix_disk::MINIMUM_ROWS;
+    use mlx_core::engine::hybrid_scheduler::{ScheduledVerifyCommit, ScheduledVerifyRow};
+    use mlx_core::engine::scheduler::PreemptionMode;
+    use mlx_core::models::qwen4_exp::paged;
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-decode-prefix-preempt-prompt-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("decode-prefix-preempt-prompt.gguf");
+    write_metal_tree_test_gguf(&gguf_path);
+
+    // Part 1: Short reply (< prompt_replay + 2048) must still be discarded.
+    let (mut inner, _) = make_metal_tree_inner(&gguf_path, KvFormat::Int8, true);
+    let cfg = inner.decoder.config.clone();
+    inner.decoder.paged = Some(paged::create_with_blocks(&cfg, 96, 96).unwrap());
+    inner.scheduled_turn_opened(1);
+    let vocab = inner.decoder.config.vocab_size;
+    let prompt: Vec<u32> = (0..30).map(|i| ((i * 5 + 9) % vocab) as u32).collect();
+    inner.activate_paged_seq(1).unwrap();
+    let prefix = inner.prime_prefix_state(&prompt, true, 32, &[], 0).unwrap();
+    let logits = f32_vec(
+        &inner
+            .paged_prefill(&prompt, &prefix, Stream::default(DeviceType::Gpu))
+            .unwrap(),
+    );
+    let anchor = argmax_u32(&logits);
+    let tokens = [
+        anchor,
+        (anchor + 1) % vocab as u32,
+        (anchor + 2) % vocab as u32,
+    ];
+    inner
+        .verify_mtp(&[ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: inner.decoder.history.len() as u32,
+            tokens: tokens.to_vec(),
+            speculative: true,
+        }])
+        .unwrap();
+    inner
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 3 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    let short_cp = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|e| e.depth() == 32 && e.checkpoint())
+        .expect("short-reply rolling checkpoint")
+        .id();
+    inner
+        .preempt_scheduled_cache_with_prompt(1, prompt.len() as u32, 0, PreemptionMode::Recompute)
+        .unwrap();
+    assert!(
+        inner.prefix_states.store.get(short_cp).is_none(),
+        "short reply (< prompt_replay + 2048) rolling checkpoint must be discarded"
+    );
+
+    // Part 2: Long reply (depth = 2048 >= prompt_replay (0) + 2048) while
+    // another peer seq 2 is the active adapter sequence.
+    inner.release_scheduled_recurrent_for(1);
+    inner.scheduled_turn_opened(1);
+    inner.activate_paged_seq(1).unwrap();
+    let seed32: Vec<u32> = (0..32).map(|i| ((i * 5 + 9) % vocab) as u32).collect();
+    let p2 = inner.prime_prefix_state(&seed32, true, 32, &[], 0).unwrap();
+    let _ = inner
+        .paged_prefill(&seed32, &p2, Stream::default(DeviceType::Gpu))
+        .unwrap();
+    let grid = inner.decoder.prefill_slice_size();
+    let long_cell = inner
+        .decoder
+        .cell(grid)
+        .unwrap()
+        .expect("32-token boundary must yield a valid Cell");
+    let long_depth = MINIMUM_ROWS; // 2048
+    let extra_tokens: Vec<u32> = (seed32.len()..long_depth)
+        .map(|i| ((i * 7 + 3) % vocab) as u32)
+        .collect();
+    {
+        let adapter = inner.decoder.paged.as_mut().unwrap();
+        adapter.reserve_rows(extra_tokens.len() as u32).unwrap();
+        adapter.record_tokens(&extra_tokens).unwrap();
+    }
+    inner.decoder.history.extend_from_slice(&extra_tokens);
+    inner
+        .store_bf16_decode_checkpoint_checked_for_test(1, long_depth, long_cell)
+        .unwrap();
+    let long_cp = inner
+        .prefix_states
+        .decode_tracks
+        .get(&1)
+        .and_then(|t| t.checkpoint)
+        .expect("long-reply rolling checkpoint must be tracked")
+        .0;
+    assert!(inner.prefix_states.store.get(long_cp).unwrap().checkpoint());
+
+    // Activate peer seq 2 so `adapter.active_seq_id() != Some(1)` during preemption.
+    inner.scheduled_turn_opened(2);
+    inner.activate_paged_seq(2).unwrap();
+    let peer_prompt: Vec<u32> = (0..16).map(|i| ((i * 3 + 1) % vocab) as u32).collect();
+    let p_peer = inner
+        .prime_prefix_state(&peer_prompt, true, 32, &[], 0)
+        .unwrap();
+    let _ = inner
+        .paged_prefill(&peer_prompt, &p_peer, Stream::default(DeviceType::Gpu))
+        .unwrap();
+    assert_eq!(inner.active_seq, Some(2));
+
+    inner
+        .preempt_scheduled_cache_with_prompt(1, prompt.len() as u32, 0, PreemptionMode::Recompute)
+        .unwrap();
+    assert!(
+        !inner.prefix_states.decode_tracks.contains_key(&1),
+        "promoted long-reply tracker must be removed on preemption"
+    );
+    let promoted = inner
+        .prefix_states
+        .store
+        .get(long_cp)
+        .expect("long-reply checkpoint must survive preemption");
+    assert!(
+        !promoted.checkpoint(),
+        "long-reply rolling checkpoint >= prompt_replay + 2048 must be promoted to Ordinary"
+    );
+    assert!(
+        inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_table_for(1)
+            .is_none(),
+        "victim seq 1's BlockTable must be released"
+    );
+    assert_eq!(
+        inner.decoder.paged.as_ref().unwrap().active_seq_id(),
+        Some(2),
+        "active peer seq 2 must be restored on adapter after victim preemption"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

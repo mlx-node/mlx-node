@@ -253,16 +253,21 @@ fn ssd_kv_override() -> Option<bool> {
 }
 
 /// Planned SSD-backed 4-token-block KV swap pool extending a physical KV
-/// pool budget up to [`super::ssd_kv::SSD_KV_MAX_CONTEXT_TOKENS`] (256K)
-/// without stealing any RAM from routed experts.
+/// pool budget up to [`super::ssd_kv::SSD_KV_MAX_CONTEXT_TOKENS`] (256K) per
+/// sequence and up to [`super::ssd_kv::SSD_KV_MAX_AGGREGATE_TOKENS`] (1M)
+/// aggregate tokens across concurrent sequences without stealing any RAM from
+/// routed experts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SsdKvPlan {
     pub format: super::ssd_kv::SsdKvFormat,
     pub virtual_window_tokens: u32,
     pub physical_window_tokens: u32,
+    pub aggregate_window_tokens: usize,
+    pub max_concurrent_lanes: usize,
     pub num_layers: usize,
     pub hot_slots_per_layer: u32,
     pub index_bytes: u64,
+    pub scale_sidecar_bytes: u64,
     pub budget_bytes: u64,
 }
 
@@ -371,22 +376,12 @@ impl SsdKvPlan {
         let num_layers = full_attention_layers(c);
         let budget_bytes =
             u64::from(pool_plan.max_blocks).saturating_mul(pool_plan.bytes_per_block);
-        let max_logical_blocks =
-            virtual_window_tokens.div_ceil(super::ssd_kv::SSD_KV_PAGE_TOKENS as u32);
-        let num_idx_pages =
-            max_logical_blocks.div_ceil(super::ssd_kv::SSD_KV_INDEX_ROWS_PER_PAGE as u32);
-        let index_bytes = (num_layers as u64)
-            .saturating_mul(u64::from(num_idx_pages))
-            .saturating_mul(format.index_page_bytes() as u64);
         let staging = super::ssd_kv::SSD_KV_WRITE_STAGING_BUDGET_BYTES;
-        let hot_kv_bytes = budget_bytes.checked_sub(index_bytes.saturating_add(staging))?;
         let bytes_per_slot_all_layers =
             (num_layers as u64).saturating_mul(format.record_bytes() as u64);
         if bytes_per_slot_all_layers == 0 {
             return None;
         }
-        let mut hot_slots_per_layer =
-            (hot_kv_bytes / bytes_per_slot_all_layers).min(u64::from(u32::MAX)) as u32;
         let topk =
             (c.indexer_budget / c.indexer_compress_ratio.max(1)).min(u32::MAX as usize) as u32;
         let tile_rows: u32 = if format == super::ssd_kv::SsdKvFormat::Int8 {
@@ -398,19 +393,134 @@ impl SsdKvPlan {
         };
         let min_tile_slots = tile_rows.saturating_mul(topk.saturating_add(1));
         let min_hot_slots = super::ssd_kv::SSD_KV_MIN_HOT_SLOTS_PER_LAYER.max(min_tile_slots);
-        if let Some(override_slots) = env_hot_slots {
-            if override_slots < min_hot_slots {
-                tracing::warn!(
-                    requested = override_slots,
-                    clamped = min_hot_slots,
-                    "MLX_QWEN4_SSD_KV_HOT_SLOTS below minimum tile slots; clamping up"
-                );
+
+        let (
+            aggregate_window_tokens,
+            max_concurrent_lanes,
+            index_bytes,
+            scale_sidecar_bytes,
+            hot_slots_per_layer,
+        ) = if format == super::ssd_kv::SsdKvFormat::Int8 {
+            let index_dtype = super::ssd_kv::default_ssd_kv_index_dtype();
+            let index_page_bytes = match index_dtype {
+                mlx_paged_attn::metal::MetalDtype::Fp8E4M3 => {
+                    super::ssd_kv::SSD_KV_INDEX_PAGE_BYTES_FP8 as u64
+                }
+                _ => super::ssd_kv::SSD_KV_INDEX_PAGE_BYTES_BF16 as u64,
+            };
+            let slab_blocks = super::ssd_kv::SSD_KV_SLAB_BLOCKS;
+            let slab_tokens = slab_blocks.saturating_mul(super::ssd_kv::SSD_KV_PAGE_TOKENS);
+            let slab_idx_pages = slab_blocks / super::ssd_kv::SSD_KV_INDEX_ROWS_PER_PAGE;
+            let index_bytes_per_slab = (num_layers as u64)
+                .saturating_mul(slab_idx_pages as u64)
+                .saturating_mul(index_page_bytes);
+            let scale_bytes_per_slab = (num_layers as u64)
+                .saturating_mul(slab_blocks as u64)
+                .saturating_mul(super::ssd_kv::SSD_KV_SCALE_BYTES_PER_BLOCK as u64);
+            let meta_bytes_per_slab = index_bytes_per_slab.saturating_add(scale_bytes_per_slab);
+
+            let min_logical_blocks =
+                virtual_window_tokens.div_ceil(super::ssd_kv::SSD_KV_PAGE_TOKENS as u32) as usize;
+            let min_slabs = min_logical_blocks.div_ceil(slab_blocks).max(1);
+            let max_aggregate_cap = super::MAX_LANES
+                .saturating_mul(virtual_window_tokens as usize)
+                .min(super::ssd_kv::SSD_KV_MAX_AGGREGATE_TOKENS as usize);
+            let max_slabs = (max_aggregate_cap / slab_tokens).max(min_slabs);
+
+            let base_index_bytes = (min_slabs as u64).saturating_mul(index_bytes_per_slab);
+            let base_scale_bytes = (min_slabs as u64).saturating_mul(scale_bytes_per_slab);
+            let base_meta_bytes = base_index_bytes.saturating_add(base_scale_bytes);
+            let base_hot_kv_bytes =
+                budget_bytes.checked_sub(base_meta_bytes.saturating_add(staging))?;
+            let base_hot_slots =
+                (base_hot_kv_bytes / bytes_per_slot_all_layers).min(u64::from(u32::MAX)) as u32;
+            if base_hot_slots < min_hot_slots {
+                return None;
             }
-            hot_slots_per_layer = hot_slots_per_layer.min(override_slots.max(min_hot_slots));
-        }
-        if hot_slots_per_layer < min_hot_slots {
-            return None;
-        }
+
+            // Scale aggregate virtual slab capacity beyond one sequence's window
+            // using at most 10% of excess hot-KV budget above `min_hot_slots` when
+            // the pool has comfortable headroom (>= 2x `min_hot_slots`). Tight
+            // floor pools keep 100% of their hot slots on `min_slabs`.
+            let aggregate_slabs = if base_hot_slots >= min_hot_slots.saturating_mul(2)
+                && max_slabs > min_slabs
+                && meta_bytes_per_slab > 0
+            {
+                let min_hot_bytes =
+                    u64::from(min_hot_slots).saturating_mul(bytes_per_slot_all_layers);
+                let excess_hot_bytes = base_hot_kv_bytes.saturating_sub(min_hot_bytes);
+                let extra_meta_cap = excess_hot_bytes / 10;
+                let extra_slabs = (extra_meta_cap / meta_bytes_per_slab)
+                    .min((max_slabs - min_slabs) as u64) as usize;
+                min_slabs.saturating_add(extra_slabs)
+            } else {
+                min_slabs
+            };
+            let aggregate_window_tokens = aggregate_slabs.saturating_mul(slab_tokens);
+            let index_bytes = (aggregate_slabs as u64).saturating_mul(index_bytes_per_slab);
+            let scale_sidecar_bytes = (aggregate_slabs as u64).saturating_mul(scale_bytes_per_slab);
+            let hot_kv_bytes = budget_bytes.checked_sub(
+                index_bytes
+                    .saturating_add(scale_sidecar_bytes)
+                    .saturating_add(staging),
+            )?;
+            let mut hot_slots_per_layer =
+                (hot_kv_bytes / bytes_per_slot_all_layers).min(u64::from(u32::MAX)) as u32;
+            if let Some(override_slots) = env_hot_slots {
+                if override_slots < min_hot_slots {
+                    tracing::warn!(
+                        requested = override_slots,
+                        clamped = min_hot_slots,
+                        "MLX_QWEN4_SSD_KV_HOT_SLOTS below minimum tile slots; clamping up"
+                    );
+                }
+                hot_slots_per_layer = hot_slots_per_layer.min(override_slots.max(min_hot_slots));
+            }
+            if hot_slots_per_layer < min_hot_slots {
+                return None;
+            }
+            let slots_per_lane = (topk as usize).saturating_add(4).max(1);
+            let max_concurrent_lanes =
+                ((hot_slots_per_layer as usize) / slots_per_lane).clamp(1, super::MAX_LANES);
+            (
+                aggregate_window_tokens,
+                max_concurrent_lanes,
+                index_bytes,
+                scale_sidecar_bytes,
+                hot_slots_per_layer,
+            )
+        } else {
+            let max_logical_blocks =
+                virtual_window_tokens.div_ceil(super::ssd_kv::SSD_KV_PAGE_TOKENS as u32);
+            let num_idx_pages =
+                max_logical_blocks.div_ceil(super::ssd_kv::SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+            let index_bytes = (num_layers as u64)
+                .saturating_mul(u64::from(num_idx_pages))
+                .saturating_mul(format.index_page_bytes() as u64);
+            let hot_kv_bytes = budget_bytes.checked_sub(index_bytes.saturating_add(staging))?;
+            let mut hot_slots_per_layer =
+                (hot_kv_bytes / bytes_per_slot_all_layers).min(u64::from(u32::MAX)) as u32;
+            if let Some(override_slots) = env_hot_slots {
+                if override_slots < min_hot_slots {
+                    tracing::warn!(
+                        requested = override_slots,
+                        clamped = min_hot_slots,
+                        "MLX_QWEN4_SSD_KV_HOT_SLOTS below minimum tile slots; clamping up"
+                    );
+                }
+                hot_slots_per_layer = hot_slots_per_layer.min(override_slots.max(min_hot_slots));
+            }
+            if hot_slots_per_layer < min_hot_slots {
+                return None;
+            }
+            (
+                virtual_window_tokens as usize,
+                1,
+                index_bytes,
+                0,
+                hot_slots_per_layer,
+            )
+        };
         if forced_spill && physical_window_tokens >= virtual_window_tokens {
             let forced_physical = hot_slots_per_layer
                 .saturating_mul(super::ssd_kv::SSD_KV_PAGE_TOKENS as u32)
@@ -424,9 +534,12 @@ impl SsdKvPlan {
             format,
             virtual_window_tokens,
             physical_window_tokens,
+            aggregate_window_tokens,
+            max_concurrent_lanes,
             num_layers,
             hot_slots_per_layer,
             index_bytes,
+            scale_sidecar_bytes,
             budget_bytes,
         })
     }
@@ -461,9 +574,10 @@ pub fn pool_input<'a>(
 /// before a load reads the process, so the plan finds them in the active
 /// bytes and `weights` is only reported (an estimate adds them itself).
 /// The lane holds one context (the draft follows one sequence), the layer
-/// outputs a tapped pass keeps until it ends (a drafted turn's passes are
-/// one prefill window at most: it starts only on filled banks), and the
-/// evaluated taps kept between cycles (the ring's rows and the last pass).
+/// outputs a tapped pass keeps until it ends (1 BF16 stream for
+/// `NextAttnMix`, `hc` BF16 streams for `StreamMean`), and the evaluated
+/// taps kept between cycles (bounded by runtime tail-slicing to the ring
+/// plus up to one [`super::MAX_PREFILL_CHUNK`] overhang).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DraftPrice {
     pub weights: u64,
@@ -477,11 +591,17 @@ impl DraftPrice {
         let taps = draft.target_layers.len() as u64;
         let pass = planned_chunk_for(c) as u64;
         let ring_rows = draft.sliding_window.saturating_sub(1) as u64;
+        let tap_row_bytes = if super::decoder::draft_reads_next_mix(c) {
+            c.hidden_size as u64 * 2
+        } else {
+            draft_hidden_row_bytes(c)
+        };
+        let kept_overhang = pass.min(super::MAX_PREFILL_CHUNK as u64);
         Self {
             weights,
             ring: draft.kv_ring_bytes(),
-            pass_taps: taps * pass * draft_hidden_row_bytes(c),
-            kept_taps: taps * (ring_rows + pass) * c.hidden_size as u64 * 2,
+            pass_taps: taps * pass * tap_row_bytes,
+            kept_taps: taps * (ring_rows + kept_overhang) * c.hidden_size as u64 * 2,
         }
     }
 
@@ -1321,19 +1441,19 @@ pub fn plan_engine_with_margin(
     Ok(plan)
 }
 
-/// Minimum explicit `--max-memory` cap (`64 GiB`) required for automatic
-/// unlocking above [`super::LANES`] (`4`) concurrent lanes on `>= 96 GiB`
+/// Minimum explicit `--max-memory` cap (`48 GiB`) required for automatic
+/// unlocking above [`super::LANES`] (`4`) concurrent lanes on `>= 64 GiB`
 /// Metal hosts. Tighter explicit budgets stay at [`super::LANES`] unless
 /// `MLX_QWEN4_MAX_LANES` is explicitly set.
-pub const AUTO_HIGH_LANES_MIN_MAX_MEMORY_BYTES: u64 = 64 << 30;
+pub const AUTO_HIGH_LANES_MIN_MAX_MEMORY_BYTES: u64 = 48 << 30;
 
 /// Resolve a Qwen4 load's concurrent scheduler lane capacity (`1..=MAX_LANES`)
 /// from the host/env ceiling and settled [`MemoryPlan`].
 ///
-/// - `<= 64 GiB` hosts, non-Metal backends (`ceiling <= LANES`), and explicit
+/// - `< 64 GiB` hosts, non-Metal backends (`ceiling <= LANES`), and explicit
 ///   `MLX_QWEN4_MAX_LANES` overrides return `ceiling` directly.
-/// - On `>= 96 GiB` Metal hosts (when `MLX_QWEN4_MAX_LANES` is unset):
-///   - Tight explicit `--max-memory` budgets below `64 GiB` stay safely at
+/// - On `>= 64 GiB` Metal hosts (when `MLX_QWEN4_MAX_LANES` is unset):
+///   - Tight explicit `--max-memory` budgets below `48 GiB` stay safely at
 ///     [`super::LANES`] (`4`).
 ///   - Otherwise steps down from `ceiling` (`8`) toward [`super::LANES`] (`4`)
 ///     until `lanes` concurrent recurrent states, speculative state (DFlash2

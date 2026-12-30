@@ -2741,6 +2741,8 @@ pub(super) fn inner_over(
         exclusive_turn: false,
         wired: None,
         prefix_states: prefix_state::States::new(Vec::new()),
+        ssd_prefix_cells: Default::default(),
+        ssd_kv_no_publish_seqs: Default::default(),
         prefill_runs: Default::default(),
         disk: None,
         telemetry: Arc::new(prefix_disk::Telemetry::default()),

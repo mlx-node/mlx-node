@@ -42,6 +42,15 @@ pub const MAX_SEQ_PREFIX_BREAKPOINTS: usize = 8;
 /// demoted to the model's SSD tier.
 const IDLE_DEMOTE_DELAY: Duration = Duration::from_secs(30);
 
+/// Seconds an individual closed owner (and its durable RAM prefix entries)
+/// stays idle before per-owner demotion to SSD while sibling turns remain open.
+pub const PER_OWNER_IDLE_DEMOTE_DELAY: Duration = Duration::from_secs(10);
+
+/// Rate-limiting interval between per-owner active-demotion checks inside
+/// `tick_state_disk` (bypassed when `per_owner_idle_demote_delay_override` is
+/// set in tests).
+const PER_OWNER_IDLE_DEMOTE_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Cached GDN recurrent matrix for one linear layer: per-32 symmetric INT8
 /// codes + BF16 scales (Splash StateCodec, 3.765x smaller), or FP32 fallback
 /// for tiny unit fixtures whose key head dimension is not a multiple of 32.
@@ -76,6 +85,15 @@ pub struct LayerCell {
 }
 
 impl LayerCell {
+    pub(super) fn clone_handles(&self) -> Self {
+        Self {
+            conv: self.conv.clone(),
+            recurrent: self.recurrent.clone(),
+            ple_conv: self.ple_conv.clone(),
+            index_blocks: self.index_blocks,
+        }
+    }
+
     pub(super) fn arrays(&self) -> impl Iterator<Item = &MxArray> {
         self.conv
             .iter()
@@ -136,6 +154,22 @@ pub struct Cell {
 }
 
 impl Cell {
+    /// Shallow handle clone of the pure-text recurrent layers (omitting native
+    /// MTP `draft` segments) for migrating live RAM prefix cells from
+    /// `LayerKVPool` into `SsdKvPool`'s `SsdPrefixCellStore`.
+    pub(super) fn clone_handles_without_draft(&self) -> Self {
+        Self {
+            grid: self.grid,
+            layers: self.layers.iter().map(LayerCell::clone_handles).collect(),
+            draft: None,
+            is_media: false,
+            rope_delta: 0,
+            media_digests: Vec::new(),
+            media_prompt_len: 0,
+            media_splits_image: false,
+        }
+    }
+
     pub fn is_media(&self) -> bool {
         self.is_media
             || !self.media_digests.is_empty()
@@ -655,6 +689,14 @@ fn pass_keys_inner(
 /// strictly disjoint.
 pub const IMAGE_TURN_EXTRA_KEY_DOMAIN_V1: u64 = u64::from_le_bytes(*b"Q4IMG001");
 
+/// Whether `extra_keys` carries pass-invariant pure-text keys (from
+/// [`bf16_text_keys`] or an empty key slice): zero key words per block,
+/// carrying neither pass-boundary hashes from [`pass_keys`] nor media domain
+/// markers from [`image_block_keys`] / [`pass_invariant_media_keys`].
+pub fn is_pass_invariant_text_keys(extra_keys: &[Vec<u64>]) -> bool {
+    extra_keys.iter().all(Vec::is_empty)
+}
+
 /// Whether `extra_keys` came from [`image_block_keys`] or
 /// [`pass_invariant_media_keys`] (a media-bearing lineage whose stored cell
 /// carries media metadata and no inline MTP draft history).
@@ -853,6 +895,7 @@ pub fn plan_points_with_anchors(
 pub(super) struct PassPlan {
     pub(super) cuts: Vec<usize>,
     pub(super) anchors: Vec<usize>,
+    pub(super) ssd_tip_anchor: Option<usize>,
     pub(super) ends: Vec<usize>,
     pub(super) keys: Vec<Vec<u64>>,
     pub(super) single_pass_ckpt: bool,
@@ -1307,6 +1350,15 @@ pub struct States {
     /// When all open turns closed and none opened since. The idle demotion
     /// delay starts here and a new turn clears it.
     idle_since: Option<Instant>,
+    /// Per-owner idle timestamp stamped when a scheduled turn closes/finalizes
+    /// and cleared when opened, activated, or removed.
+    row_idle_since: HashMap<SeqId, Instant>,
+    /// Per-entry last-used timestamp stamped on insert, promote, reuse, touch,
+    /// and `end_use`, cleaned up on drop/remove/clear.
+    entry_last_used_at: HashMap<EntryId, Instant>,
+    /// Last wall-clock time `maybe_demote_idle_owners_while_active` ran its
+    /// periodic scan.
+    last_per_owner_demote_check: Option<Instant>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub min_anchor_tokens: usize,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1315,6 +1367,8 @@ pub struct States {
     pub prune_checked_entries: u64,
     #[cfg(any(test, feature = "test-hooks"))]
     pub idle_demote_delay_override: Option<Duration>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub per_owner_idle_demote_delay_override: Option<Duration>,
 }
 
 impl States {
@@ -1342,6 +1396,9 @@ impl States {
             probed_text_chains: std::cell::RefCell::new(Vec::new()),
             last_pruned: None,
             idle_since: None,
+            row_idle_since: HashMap::new(),
+            entry_last_used_at: HashMap::new(),
+            last_per_owner_demote_check: None,
             #[cfg(any(test, feature = "test-hooks"))]
             min_anchor_tokens: crate::tools::inkling::MIN_STRUCTURAL_PREFIX_BREAKPOINT_TOKENS,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -1350,6 +1407,8 @@ impl States {
             prune_checked_entries: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             idle_demote_delay_override: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            per_owner_idle_demote_delay_override: None,
         }
     }
 
@@ -1934,6 +1993,138 @@ impl States {
         IDLE_DEMOTE_DELAY
     }
 
+    /// Delay before per-owner idle demotion runs while sibling turns are open.
+    pub(super) fn per_owner_idle_demote_delay(&self) -> Duration {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(delay) = self.per_owner_idle_demote_delay_override {
+            return delay;
+        }
+        PER_OWNER_IDLE_DEMOTE_DELAY
+    }
+
+    /// Stamp `seq` as idle starting at `now`.
+    pub(super) fn note_row_idle(&mut self, seq: SeqId, now: Instant) {
+        self.row_idle_since.insert(seq, now);
+    }
+
+    /// Clear `seq`'s per-owner idle timestamp.
+    pub(super) fn clear_row_idle(&mut self, seq: SeqId) {
+        self.row_idle_since.remove(&seq);
+    }
+
+    /// Instant when `seq` became idle, if tracked.
+    pub(super) fn row_idle_since(&self, seq: SeqId) -> Option<Instant> {
+        self.row_idle_since.get(&seq).copied()
+    }
+
+    /// Record `now` as the last-used wall-clock time for RAM entry `id`.
+    pub(super) fn touch_entry(&mut self, id: EntryId, now: Instant) {
+        self.entry_last_used_at.insert(id, now);
+    }
+
+    /// Last-used timestamp for RAM entry `id`, if tracked.
+    pub(super) fn entry_last_used(&self, id: EntryId) -> Option<Instant> {
+        self.entry_last_used_at.get(&id).copied()
+    }
+
+    /// Remove any tracked last-used timestamp for `id`.
+    pub(super) fn remove_entry_timestamp(&mut self, id: EntryId) {
+        self.entry_last_used_at.remove(&id);
+    }
+
+    /// Rate limiter for `maybe_demote_idle_owners_while_active`. Always
+    /// returns `true` when `per_owner_idle_demote_delay_override` is set so
+    /// unit tests run deterministically without sleeping 1 s.
+    pub(super) fn should_run_per_owner_demote_check(&mut self, now: Instant) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.per_owner_idle_demote_delay_override.is_some() {
+            self.last_per_owner_demote_check = Some(now);
+            return true;
+        }
+        if self.last_per_owner_demote_check.is_some_and(|last| {
+            now.saturating_duration_since(last) < PER_OWNER_IDLE_DEMOTE_INTERVAL
+        }) {
+            return false;
+        }
+        self.last_per_owner_demote_check = Some(now);
+        true
+    }
+
+    /// Select durable RAM entries (and covered disposable checkpoints) whose
+    /// per-entry idle age `>= delay` so `maybe_demote_idle_owners_while_active`
+    /// can demote them to SSD without touching entries in use, media entries,
+    /// or entries referenced by active `decode_tracks` / `turns`.
+    pub(super) fn plan_per_owner_ram_demotion(
+        &self,
+        now: Instant,
+        delay: Duration,
+        ssd_intact: &impl Fn(&Entry<Cell>) -> bool,
+    ) -> (Vec<EntryId>, Vec<EntryId>) {
+        let is_media = |entry: &Entry<Cell>| {
+            entry.ram().is_some_and(Cell::is_media) || is_media_extra_keys(entry.extra_keys())
+        };
+        let mut referenced: HashSet<EntryId> = HashSet::new();
+        for track in self.decode_tracks.values() {
+            if let Some((cid, _, _)) = track.checkpoint {
+                referenced.insert(cid);
+            }
+        }
+        for turn in self.turns.values() {
+            if let Some(cid) = turn.checkpoint {
+                referenced.insert(cid);
+            }
+            if let Some((rid, _)) = turn.replay {
+                referenced.insert(rid);
+            }
+        }
+        let intact_entries: Vec<(EntryId, usize, u64, Vec<u64>)> = self
+            .store
+            .entries()
+            .filter(|entry| !is_media(entry) && ssd_intact(entry))
+            .map(|entry| {
+                (
+                    entry.id(),
+                    entry.depth(),
+                    entry.salt(),
+                    entry.chain().to_vec(),
+                )
+            })
+            .collect();
+        let intact: HashSet<EntryId> = intact_entries.iter().map(|entry| entry.0).collect();
+        let mut durable = Vec::new();
+        let mut checkpoints = Vec::new();
+        for entry in self.store.entries() {
+            let id = entry.id();
+            if entry.ram().is_none()
+                || self.store.in_use(entry.mark())
+                || is_media(entry)
+                || referenced.contains(&id)
+            {
+                continue;
+            }
+            let Some(&last_used) = self.entry_last_used_at.get(&id) else {
+                continue;
+            };
+            if now.saturating_duration_since(last_used) < delay {
+                continue;
+            }
+            if intact.contains(&id) {
+                durable.push(id);
+            } else if entry.checkpoint()
+                && entry.disk().is_none()
+                && intact_entries.iter().any(|(_, depth, salt, chain)| {
+                    *depth > entry.depth()
+                        && *salt == entry.salt()
+                        && chain.len() >= entry.chain().len()
+                        && chain[..entry.chain().len()] == entry.chain()[..]
+                })
+            {
+                checkpoints.push(id);
+            }
+        }
+        (durable, checkpoints)
+    }
+
     /// Choose the inactive text states an idle sweep may release. A state is
     /// demoted only when it is not in use and its whole KV chain (and, with
     /// the MTP head, its draft segments) is already intact on the SSD tier.
@@ -2011,6 +2202,7 @@ impl States {
             return false;
         }
         self.entry_draft_windows.remove(&id);
+        self.entry_last_used_at.remove(&id);
         self.counters.retired = self.counters.retired.saturating_add(1);
         self.counters.dropped_memory = self.counters.dropped_memory.saturating_add(1);
         self.counters.ram_dropped = self.counters.ram_dropped.saturating_add(1);
@@ -2023,6 +2215,8 @@ impl States {
     /// goes.
     pub fn reset(&mut self, keep_durable: bool) {
         self.idle_since = None;
+        self.row_idle_since.clear();
+        self.last_per_owner_demote_check = None;
         self.last_pruned = None;
         self.probed_text_chains.borrow_mut().clear();
         self.decode_tracks.clear();
@@ -2041,6 +2235,7 @@ impl States {
                 .count();
             self.store.clear();
             self.entry_draft_windows.clear();
+            self.entry_last_used_at.clear();
             self.counters.ram_dropped = self.counters.ram_dropped.saturating_add(had_ram as u64);
             self.bump_probe_generation();
             return;
@@ -2057,11 +2252,13 @@ impl States {
                 if had_ram {
                     self.store.drop_ram(id);
                     self.entry_draft_windows.remove(&id);
+                    self.entry_last_used_at.remove(&id);
                     self.counters.ram_dropped = self.counters.ram_dropped.saturating_add(1);
                     changed = true;
                 }
             } else if self.store.remove(id) {
                 self.entry_draft_windows.remove(&id);
+                self.entry_last_used_at.remove(&id);
                 if had_ram {
                     self.counters.ram_dropped = self.counters.ram_dropped.saturating_add(1);
                 }
@@ -2129,10 +2326,12 @@ impl States {
             if kept {
                 self.store.drop_ram(id);
                 self.entry_draft_windows.remove(&id);
+                self.entry_last_used_at.remove(&id);
                 self.counters.ram_dropped = self.counters.ram_dropped.saturating_add(1);
                 changed = true;
             } else if self.store.remove(id) {
                 self.entry_draft_windows.remove(&id);
+                self.entry_last_used_at.remove(&id);
                 self.counters.dropped_kv += 1;
                 self.counters.ram_dropped = self.counters.ram_dropped.saturating_add(1);
                 changed = true;
@@ -2729,8 +2928,20 @@ impl States {
             if !turn.points.is_empty() && !turn.reached_replay {
                 self.counters.missed_replay += 1;
             }
-            for block in turn.uses {
-                self.store.end_use(block);
+            if !turn.uses.is_empty() {
+                let now = Instant::now();
+                let mut touched = Vec::new();
+                for block in turn.uses {
+                    self.store.end_use(block);
+                    for entry in self.store.entries() {
+                        if entry.mark() == block && entry.ram().is_some() {
+                            touched.push(entry.id());
+                        }
+                    }
+                }
+                for id in touched {
+                    self.entry_last_used_at.insert(id, now);
+                }
             }
         }
     }
@@ -2838,6 +3049,7 @@ impl States {
     /// stays there alone, any other goes.
     pub fn release(&mut self, id: EntryId) {
         self.entry_draft_windows.remove(&id);
+        self.entry_last_used_at.remove(&id);
         if release(&mut self.store, &mut self.counters, id) {
             self.bump_probe_generation();
         }

@@ -691,10 +691,13 @@ impl Decoder {
                         }
                         let block_slots = MxArray::from_int32(&slot_vals, &[blocks as i64]).ok()?;
                         Some((plane, block_slots))
-                    } else if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+                    } else if self.ssd_kv.is_some() {
+                        let seq_id = self.active_ssd_seq_id();
+                        let ssd_kv = self.ssd_kv.as_mut()?;
                         let plane = ssd_kv.index_pool_array(layer as usize).ok()?;
+                        let plane_dtype = plane.dtype().ok()?;
                         if plane.ndim().ok() != Some(3)
-                            || plane.dtype().ok() != Some(DType::BFloat16)
+                            || !matches!(plane_dtype, DType::BFloat16 | DType::Uint8)
                             || plane.shape_at(2).ok() != Some(id)
                             || plane.shape_at(1).ok()
                                 != Some(super::super::ssd_kv::SSD_KV_INDEX_ROWS_PER_PAGE as i64)
@@ -705,15 +708,15 @@ impl Decoder {
                         let total_rows = u64::try_from(plane.shape_at(0).ok()?)
                             .ok()?
                             .checked_mul(super::super::ssd_kv::SSD_KV_INDEX_ROWS_PER_PAGE as u64)?;
-                        let start_block = u32::try_from(cache.index_blocks).ok()?;
-                        let count_u32 = u32::try_from(blocks).ok()?;
-                        let end_block = u64::from(start_block).checked_add(u64::from(count_u32))?;
-                        if end_block > total_rows || end_block > i32::MAX as u64 {
-                            return None;
+                        let mut slot_vals = Vec::with_capacity(blocks);
+                        for b in 0..blocks {
+                            let local_b = u32::try_from(cache.index_blocks.checked_add(b)?).ok()?;
+                            let gb = ssd_kv.seq_global_block(seq_id, local_b)?;
+                            if u64::from(gb) >= total_rows || gb > i32::MAX as u32 {
+                                return None;
+                            }
+                            slot_vals.push(gb as i32);
                         }
-                        let slot_vals: Vec<i32> = (start_block..start_block + count_u32)
-                            .map(|b| b as i32)
-                            .collect();
                         let block_slots = MxArray::from_int32(&slot_vals, &[blocks as i64]).ok()?;
                         Some((plane, block_slots))
                     } else {
@@ -1382,12 +1385,19 @@ impl Decoder {
         let k_norm_w = self.qsa_k_norm_weight(i)?;
         let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
 
+        let seq_id = self.active_ssd_seq_id();
         let (write_bt, k_pool, v_pool, k_scales, v_scales) = {
             let ssd_kv = self
                 .ssd_kv
                 .as_mut()
                 .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
-            let (write_bt, _) = ssd_kv.prepare_write_blocks(layer, base, t)?;
+            let solo_primary = ssd_kv.in_layer_prefill() || ssd_kv.is_solo_identity_primary(seq_id);
+            let write_bt = if solo_primary {
+                ssd_kv.prepare_write_blocks(layer, base, t)?.0
+            } else {
+                let _ = ssd_kv.prepare_write_seq(seq_id, layer, base, t)?;
+                ssd_kv.build_lanes_kv_block_table(layer, &[seq_id])?
+            };
             let (k_pool, v_pool, k_scales, v_scales) = ssd_kv.kv_pool_arrays(layer)?;
             (write_bt, k_pool, v_pool, k_scales, v_scales)
         };
@@ -1455,7 +1465,13 @@ impl Decoder {
                     .as_mut()
                     .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
                 let plane = ssd_kv.index_pool_array(layer)?;
-                let idx_bt = ssd_kv.index_block_table().clone();
+                let idx_bt = if let Some(lp_idx_bt) = ssd_kv.layer_prefill_index_block_table() {
+                    lp_idx_bt
+                } else if ssd_kv.is_solo_identity_primary(seq_id) {
+                    ssd_kv.index_block_table().clone()
+                } else {
+                    ssd_kv.seq_index_block_table_array(seq_id)?
+                };
                 (plane, idx_bt)
             };
             let sel = if max_nb > 0
@@ -1488,7 +1504,7 @@ impl Decoder {
             && self
                 .ssd_kv
                 .as_ref()
-                .is_some_and(|pool| pool.has_cold_blocks(layer));
+                .is_some_and(|pool| pool.seq_has_cold_blocks(seq_id, layer));
         let gated = if !has_cold {
             let (attn_bt, kp, vp, ks, vs) = {
                 let ssd_kv = self
@@ -1497,10 +1513,13 @@ impl Decoder {
                     .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
                 // In layer-grouped prefill, `write_bt` is already the linear
                 // `[1, total_blocks]` identity mapping `[0..total_blocks)`.
+                let solo_primary = ssd_kv.is_solo_identity_primary(seq_id);
                 let attn_bt = if in_layer_prefill {
                     write_bt
-                } else {
+                } else if solo_primary {
                     ssd_kv.build_current_block_table(layer, total_blocks)?
+                } else {
+                    ssd_kv.build_lanes_kv_block_table(layer, &[seq_id])?
                 };
                 let (kp, vp, ks, vs) = ssd_kv.kv_pool_arrays(layer)?;
                 (attn_bt, kp, vp, ks, vs)
@@ -1603,11 +1622,18 @@ impl Decoder {
                         .ssd_kv
                         .as_mut()
                         .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
-                    let attn_bt = ssd_kv.ensure_blocks_resident_and_build_table(
-                        layer,
-                        &union_blocks,
-                        total_blocks,
-                    )?;
+                    let solo_primary = ssd_kv.is_solo_identity_primary(seq_id);
+                    let attn_bt = if solo_primary {
+                        ssd_kv.ensure_blocks_resident_and_build_table(
+                            layer,
+                            &union_blocks,
+                            total_blocks,
+                        )?
+                    } else {
+                        let _ = ssd_kv
+                            .ensure_blocks_resident_batch(layer, &[(seq_id, &union_blocks)])?;
+                        ssd_kv.build_lanes_kv_block_table(layer, &[seq_id])?
+                    };
                     let (kp, vp, ks, vs) = ssd_kv.fresh_kv_pool_arrays(layer)?;
                     (attn_bt, kp, vp, ks, vs)
                 };
@@ -1729,11 +1755,18 @@ impl Decoder {
                             .ssd_kv
                             .as_mut()
                             .ok_or_else(|| Error::from_reason("Qwen4 SSD KV pool missing"))?;
-                        let attn_bt = ssd_kv.ensure_blocks_resident_and_build_table(
-                            layer,
-                            &slice_blocks,
-                            sub_total_blocks,
-                        )?;
+                        let solo_primary = ssd_kv.is_solo_identity_primary(seq_id);
+                        let attn_bt = if solo_primary {
+                            ssd_kv.ensure_blocks_resident_and_build_table(
+                                layer,
+                                &slice_blocks,
+                                sub_total_blocks,
+                            )?
+                        } else {
+                            let _ = ssd_kv
+                                .ensure_blocks_resident_batch(layer, &[(seq_id, &slice_blocks)])?;
+                            ssd_kv.build_lanes_kv_block_table(layer, &[seq_id])?
+                        };
                         let (kp, vp, ks, vs) = ssd_kv.fresh_kv_pool_arrays(layer)?;
                         (attn_bt, kp, vp, ks, vs)
                     };

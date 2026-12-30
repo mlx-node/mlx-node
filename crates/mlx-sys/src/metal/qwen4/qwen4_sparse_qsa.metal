@@ -107,7 +107,8 @@ struct Qwen4BlockIndexerKPoolParams {
   float inv_freq_hi[128];
   float inv_freq_lo[128];
   uint32_t k_stride;            // row stride of k_rows in elements (0 defaults to head_dim)
-  uint32_t pad[3];
+  uint32_t plane_is_fp8;        // 1 = write uint8 FP8 E4M3FN into index_plane, 0 = BF16
+  uint32_t pad[2];
 };
 static_assert(sizeof(Qwen4BlockIndexerKPoolParams) == 1104, "Qwen4BlockIndexerKPoolParams ABI");
 
@@ -2278,6 +2279,37 @@ inline void qwen4_qsa_store_kv_row(
   }
 }
 
+// Round-to-nearest-even FP8 E4M3FN encoder (matches MLX `fp8.h::fp8_e4m3` /
+// `nc_fp8_e4m3_encode` and CUDA `kv_pack_f32x2_to_e4m3x2_rn`):
+//   - NaN (positive or negative) -> 0x00 (never emits 0x7F/0xFF)
+//   - Finite clamp to [-448.0f, 448.0f] (+Inf -> 0x7E, -Inf -> 0xFE)
+//   - Exact round-to-nearest-even across normals and subnormals
+//   - Zero magnitude (including -0.0f and negative underflow) -> 0x00
+inline uint8_t qwen4_fp8_e4m3_encode(float v) {
+  const uint32_t fp8_max = 543u << 21u;     // 448.0f (0x43E00000)
+  const uint32_t denorm_mask = 141u << 23u; // 2^14   (0x46800000)
+  uint32_t f_bits = as_type<uint32_t>(v);
+  const uint32_t sign = f_bits & 0x80000000u;
+  f_bits ^= sign;
+  if (f_bits > 0x7F800000u) {
+    return 0x00u;
+  }
+  uint8_t bits;
+  if (f_bits >= fp8_max) {
+    bits = 0x7Eu;
+  } else if (f_bits < (121u << 23u)) {
+    f_bits = as_type<uint32_t>(
+        as_type<float>(f_bits) + as_type<float>(denorm_mask));
+    bits = static_cast<uint8_t>(f_bits - denorm_mask);
+  } else {
+    const uint8_t mant_odd = static_cast<uint8_t>((f_bits >> 20u) & 1u);
+    f_bits += (static_cast<uint32_t>(7 - 127) << 23u) + 0x7FFFFu;
+    f_bits += mant_odd;
+    bits = static_cast<uint8_t>(f_bits >> 20u);
+  }
+  return (bits == 0u) ? 0x00u : static_cast<uint8_t>(bits | (sign >> 24u));
+}
+
 } // namespace
 
 // Kernel 1: Fused Q/K RMSNorm + partial RoPE + Q staging + Paged Int8/BF16 KV write.
@@ -3122,7 +3154,7 @@ qwen4_block_indexer_k_pool_store(
     const device bfloat* sin_tbl [[buffer(5)]],
     const device uchar* block_slots_raw [[buffer(6)]],
     device bfloat* out_keys [[buffer(7)]],
-    device bfloat* index_plane [[buffer(8)]],
+    device uchar* index_plane_raw [[buffer(8)]],
     constant Qwen4BlockIndexerKPoolParams& p [[buffer(9)]],
     uint b [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
@@ -3172,7 +3204,12 @@ qwen4_block_indexer_k_pool_store(
         ? reinterpret_cast<const device long*>(block_slots_raw)[b]
         : long(reinterpret_cast<const device int*>(block_slots_raw)[b]);
     if (slot >= 0l && ulong(slot) < ulong(p.plane_capacity_rows)) {
-      index_plane[ulong(slot) * ulong(D) + ulong(tid)] = out_val;
+      const ulong dst_idx = ulong(slot) * ulong(D) + ulong(tid);
+      if (p.plane_is_fp8 != 0u) {
+        index_plane_raw[dst_idx] = qwen4_fp8_e4m3_encode(float(out_val));
+      } else {
+        reinterpret_cast<device bfloat*>(index_plane_raw)[dst_idx] = out_val;
+      }
     }
   }
 }
@@ -3193,7 +3230,7 @@ qwen4_block_indexer_k_pool_store_tail(
     const device bfloat* sin_tbl [[buffer(5)]],
     const device uchar* block_slots_raw [[buffer(6)]],
     device bfloat* out_keys [[buffer(7)]],
-    device bfloat* index_plane [[buffer(8)]],
+    device uchar* index_plane_raw [[buffer(8)]],
     constant Qwen4BlockIndexerKPoolParams& p [[buffer(9)]],
     const device bfloat* tail0 [[buffer(10)]],
     const device bfloat* tail1 [[buffer(11)]],
@@ -3264,7 +3301,12 @@ qwen4_block_indexer_k_pool_store_tail(
         ? reinterpret_cast<const device long*>(block_slots_raw)[b]
         : long(reinterpret_cast<const device int*>(block_slots_raw)[b]);
     if (slot >= 0l && ulong(slot) < ulong(p.plane_capacity_rows)) {
-      index_plane[ulong(slot) * ulong(D) + ulong(tid)] = out_val;
+      const ulong dst_idx = ulong(slot) * ulong(D) + ulong(tid);
+      if (p.plane_is_fp8 != 0u) {
+        index_plane_raw[dst_idx] = qwen4_fp8_e4m3_encode(float(out_val));
+      } else {
+        reinterpret_cast<device bfloat*>(index_plane_raw)[dst_idx] = out_val;
+      }
     }
   }
 }

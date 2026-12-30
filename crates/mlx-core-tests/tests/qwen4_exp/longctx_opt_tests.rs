@@ -447,6 +447,500 @@ fn paged_indexer_two_stage_nax_m16_and_393k_scatter_alias_bit_exact() {
     );
 }
 
+#[test]
+fn paged_indexer_two_stage_resident_topk_bit_exact() {
+    if !metal_ready() {
+        return;
+    }
+
+    let heads = 4usize;
+    let dim = 128usize;
+    let topk = 512usize;
+    let rows_per_page = 8usize;
+    let scale = 1.0f32 / (dim as f32).sqrt();
+
+    // Build a 3,840-page plane (= 30,720 blocks >= 30,600) with small integer
+    // entries so 128-dim dot products are 0-ULP exact across NAX, SIMD, and CPU.
+    // Includes negative blocks (ReLU-zero ties), high equal-score tie tiers,
+    // and varied integer blocks across the full 30,600-block span.
+    let num_pages = 3_840usize;
+    let total_blocks = num_pages * rows_per_page;
+    let mut rng = SplitMix(0xA110_3060_2026_0077);
+    let mut plane_vals = vec![0.0f32; total_blocks * dim];
+    for b in 0..total_blocks {
+        let base = b * dim;
+        if b.is_multiple_of(5) {
+            // ReLU-zero under all-positive Q; high positive tie under all-negative Q.
+            plane_vals[base..base + dim].fill(-1.0f32);
+        } else if b % 37 == 3 {
+            // Equal-score high tie tier across all partitions -> exercises exact
+            // earliest-block-ID ascending tie-breaking across partition boundaries.
+            plane_vals[base..base + dim].fill(3.0f32);
+        } else if b % 29 == 7 {
+            // Second equal-score tie tier right around the cutoff.
+            plane_vals[base..base + dim].fill(2.0f32);
+        } else {
+            for slot in &mut plane_vals[base..base + dim] {
+                *slot = ((rng.next_u32() % 5) as i32 - 2) as f32;
+            }
+        }
+    }
+
+    let plane = MxArray::from_float32(
+        &plane_vals,
+        &[num_pages as i64, rows_per_page as i64, dim as i64],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    let plane_f32 = plane.to_float32().unwrap().to_vec();
+
+    // 4 lanes with distinct coprime page permutations (gcd(173, 3840) == 1,
+    // gcd(197, 3840) == 1, gcd(211, 3840) == 1, gcd(227, 3840) == 1).
+    let num_lanes = 4usize;
+    let lane_strides = [173usize, 197, 211, 227];
+    let mut bt_vals = vec![0i32; num_lanes * num_pages];
+    for l in 0..num_lanes {
+        let stride = lane_strides[l];
+        let offset = l * 53 + 17;
+        for p in 0..num_pages {
+            bt_vals[l * num_pages + p] = ((p * stride + offset) % num_pages) as i32;
+        }
+    }
+    let bt_1lane = MxArray::from_int32(&bt_vals[..num_pages], &[1, num_pages as i64]).unwrap();
+    let bt_4lanes = MxArray::from_int32(&bt_vals, &[num_lanes as i64, num_pages as i64]).unwrap();
+
+    let cpu_row_scores = |q_row: &[f32], lane: i32, nb: usize| -> Vec<f32> {
+        let mut scores = vec![0.0f32; nb];
+        if lane < 0 || (lane as usize) >= num_lanes {
+            return scores;
+        }
+        let bt_lane = &bt_vals[(lane as usize) * num_pages..(lane as usize + 1) * num_pages];
+        for (blk, slot_out) in scores.iter_mut().enumerate() {
+            let phys = bt_lane[blk / rows_per_page] as usize;
+            let slot = blk % rows_per_page;
+            let k_off = (phys * rows_per_page + slot) * dim;
+            let k = &plane_f32[k_off..k_off + dim];
+            let mut s = 0.0f32;
+            for h in 0..heads {
+                let q = &q_row[h * dim..(h + 1) * dim];
+                let mut dot = 0.0f32;
+                for (&qv, &kv) in q.iter().zip(k) {
+                    dot += qv * kv;
+                }
+                if dot > 0.0 {
+                    s += dot;
+                }
+            }
+            *slot_out = s * scale;
+        }
+        scores
+    };
+
+    let cpu_topk_masked = |scores: &[f32], active: &[bool], k_limit: usize| -> Vec<i32> {
+        let mut items: Vec<(u32, usize)> = scores
+            .iter()
+            .enumerate()
+            .filter(|&(b, _)| active[b])
+            .map(|(b, &sc)| (indexer_score_key(sc), b))
+            .collect();
+        if items.len() <= k_limit {
+            let mut out: Vec<i32> = items.into_iter().map(|(_, b)| b as i32).collect();
+            out.sort_unstable();
+            out.resize(k_limit, -1);
+            return out;
+        }
+        items.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut chosen: Vec<i32> = items[..k_limit].iter().map(|&(_, b)| b as i32).collect();
+        chosen.sort_unstable();
+        chosen
+    };
+
+    let make_bitmap_from_indices = |nb: usize, indices: &[usize], poison_tail: bool| -> Vec<u32> {
+        let words = nb.div_ceil(32);
+        let mut bm = vec![0u32; words];
+        for &b in indices {
+            if b < nb {
+                bm[b >> 5] |= 1u32 << (b & 31);
+            }
+        }
+        // Set all bits past `nb` in the final word to prove masking works in 2-stage `_part`.
+        if poison_tail {
+            let rem = nb & 31;
+            if rem != 0
+                && let Some(last) = bm.last_mut()
+            {
+                *last |= !((1u32 << rem) - 1u32);
+            }
+        }
+        bm
+    };
+
+    let spread_indices = |nb: usize, count: usize, start_offset: usize| -> Vec<usize> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let usable = nb.saturating_sub(start_offset);
+        assert!(count <= usable);
+        if count == usable {
+            return (start_offset..nb).collect();
+        }
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let b = start_offset + (i * usable) / count;
+            out.push(b);
+        }
+        out.sort_unstable();
+        out.dedup();
+        assert_eq!(out.len(), count);
+        out
+    };
+
+    let build_q = |rows: usize, seed: u64, force_pattern: Option<usize>| -> (MxArray, Vec<f32>) {
+        let mut qr = SplitMix(seed);
+        let mut q_vals = vec![0.0f32; rows * heads * dim];
+        for r in 0..rows {
+            let slice = &mut q_vals[r * heads * dim..(r + 1) * heads * dim];
+            let pat = force_pattern.unwrap_or(r % 4);
+            match pat {
+                0 => slice.fill(1.0f32),  // high equal-score ties + ReLU-zero ties
+                1 => slice.fill(0.0f32),  // 100% all-zero tie row (earliest resident IDs MUST win)
+                2 => slice.fill(-1.0f32), // flips -1 blocks to positive ties
+                _ => {
+                    for v in slice.iter_mut() {
+                        *v = ((qr.next_u32() % 5) as i32 - 2) as f32;
+                    }
+                }
+            }
+        }
+        let arr = MxArray::from_float32(&q_vals, &[rows as i64, heads as i64, dim as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let host = arr.to_float32().unwrap().to_vec();
+        (arr, host)
+    };
+
+    let verify_batch = |label: &str,
+                        iq: &MxArray,
+                        iq_f32: &[f32],
+                        bt: &MxArray,
+                        r2l_vals: &[i32],
+                        nb_vals: &[i32],
+                        res_arr: &MxArray,
+                        res_flat: &[u32],
+                        lane_res_words: usize, // 0 => 1D shared
+                        max_blocks: usize,
+                        bonus: f32| {
+        let rows = nb_vals.len();
+        let r2l = MxArray::from_int32(r2l_vals, &[rows as i64]).unwrap();
+        let nb_arr = MxArray::from_int32(nb_vals, &[rows as i64]).unwrap();
+
+        let (dual_res, dual_all) = km::paged_indexer_select_dual_with_bonus(
+            iq, &plane, bt, &r2l, &nb_arr, res_arr, topk, max_blocks, bonus,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("{label}: paged_indexer_select_dual_with_bonus returned None"));
+
+        let res_only = km::paged_indexer_select_resident_only(
+            iq, &plane, bt, &r2l, &nb_arr, res_arr, topk, max_blocks,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("{label}: paged_indexer_select_resident_only returned None"));
+
+        MxArray::eval_arrays(&[&dual_res, &dual_all, &res_only]).unwrap();
+        let got_res = dual_res.to_int32().unwrap().to_vec();
+        let got_all = dual_all.to_int32().unwrap().to_vec();
+        let got_only = res_only.to_int32().unwrap().to_vec();
+
+        // `select_resident_only` MUST match `select_dual_with_bonus(...).0` 100% bit-exact
+        // (and `sel_res` MUST remain 100% unbiased even when `bonus > 0`).
+        assert_eq!(
+            got_only, got_res,
+            "{label}: resident_only diverged from dual.0 (bonus={bonus})"
+        );
+
+        for r in 0..rows {
+            let lane = r2l_vals[r];
+            let nb = (nb_vals[r].max(0) as usize).min(max_blocks);
+            let q_row = &iq_f32[r * heads * dim..(r + 1) * heads * dim];
+            let raw_scores = cpu_row_scores(q_row, lane, nb);
+
+            let lane_bm: &[u32] = if lane_res_words == 0 {
+                res_flat
+            } else if lane >= 0 && (lane as usize) < num_lanes {
+                let l = lane as usize;
+                &res_flat[l * lane_res_words..(l + 1) * lane_res_words]
+            } else {
+                &[]
+            };
+            let active_res: Vec<bool> = (0..nb)
+                .map(|b| {
+                    let w = b >> 5;
+                    w < lane_bm.len() && ((lane_bm[w] >> (b & 31)) & 1) != 0
+                })
+                .collect();
+
+            let want_res = cpu_topk_masked(&raw_scores, &active_res, topk);
+            assert_eq!(
+                &got_res[r * topk..(r + 1) * topk],
+                want_res.as_slice(),
+                "{label}: row {r} (lane={lane}, nb={nb}, bonus={bonus}) sel_res diverged from CPU ref"
+            );
+
+            let want_all = if nb <= topk {
+                let mut v: Vec<i32> = (0..nb).map(|b| b as i32).collect();
+                v.resize(topk, -1);
+                v
+            } else if bonus > 0.0 && !lane_bm.is_empty() {
+                let sum_valid: f64 = raw_scores
+                    .iter()
+                    .filter(|s| s.is_finite())
+                    .map(|&s| f64::from(s.max(0.0)))
+                    .sum();
+                let mean_valid = (sum_valid / (nb as f64)) as f32;
+                let delta = bonus * mean_valid.max(0.1f32);
+                let biased: Vec<f32> = raw_scores
+                    .iter()
+                    .enumerate()
+                    .map(|(b, &sc)| if active_res[b] { sc + delta } else { sc })
+                    .collect();
+                let all_active = vec![true; nb];
+                cpu_topk_masked(&biased, &all_active, topk)
+            } else {
+                let all_active = vec![true; nb];
+                cpu_topk_masked(&raw_scores, &all_active, topk)
+            };
+            assert_eq!(
+                &got_all[r * topk..(r + 1) * topk],
+                want_all.as_slice(),
+                "{label}: row {r} (lane={lane}, nb={nb}, bonus={bonus}) sel_all diverged from CPU ref"
+            );
+        }
+    };
+
+    // ------------------------------------------------------------------------
+    // Part 1: 1D `resident_bits` across `nb = 4096` and `nb = 30600` (solo T=1
+    //         AND multi-row T=4 with tie rows), covering:
+    //           total_res = 0, 17, topk - 1, topk, topk + 1, ~10_000 (or ~2500 at 4096),
+    //           plus single-active-partition concentration (`chunk_res = 600 > topk`
+    //           in part 0 while all other partitions are empty!),
+    //           and both `bonus = 0.0` and `bonus = 0.5`.
+    // ------------------------------------------------------------------------
+    for &nb in &[4_096usize, 30_600usize] {
+        let large_res = if nb == 30_600 {
+            10_000usize
+        } else {
+            2_500usize
+        };
+        let res_counts: &[(&str, Vec<usize>)] = &[
+            ("res_0", Vec::new()),
+            ("res_17", spread_indices(nb, 17, 37)),
+            ("res_topk_m1", spread_indices(nb, topk - 1, 19)),
+            ("res_topk", spread_indices(nb, topk, 13)),
+            ("res_topk_p1", spread_indices(nb, topk + 1, 11)),
+            ("res_large", spread_indices(nb, large_res, 5)),
+            // 100% resident: forces every partition in Stage 1 into `chunk_res > topk`
+            // (all 32 partitions at T=1, nb=30600) and feeds Stage 2 with the exact
+            // `total_valid = num_parts * topk = 16,384` (`per == kPass1CacheElems`) boundary.
+            ("res_all", (0..nb).collect()),
+            // Concentrated strictly in the first 700 blocks (all inside partition 0
+            // when `nb = 30_600`, or first two partitions at `nb = 4_096`):
+            // exercises `chunk_res > topk` inside Stage 1 AND `total_valid == topk`
+            // fast path inside Stage 2!
+            ("res_part0_concentrated", (0..600).collect()),
+        ];
+
+        for (tag, indices) in res_counts {
+            let bm = make_bitmap_from_indices(nb, indices, /*poison_tail=*/ true);
+            let res_arr = MxArray::from_uint32(&bm, &[bm.len() as i64]).unwrap();
+
+            for &bonus in &[0.0f32, 0.5f32] {
+                // Solo decode (T = 1, SIMD score + 2-stage resident top-k with max num_parts)
+                // on BOTH equal-score high ties (pat 0) and all-zero tie (pat 1).
+                for &(pat_name, pat) in &[("ties", 0usize), ("allzero", 1usize)] {
+                    let (iq1, iq1_f32) = build_q(1, 0x7100 + nb as u64, Some(pat));
+                    verify_batch(
+                        &format!("1d_t1_nb{nb}_{tag}_{pat_name}_b{bonus}"),
+                        &iq1,
+                        &iq1_f32,
+                        &bt_1lane,
+                        &[0],
+                        &[nb as i32],
+                        &res_arr,
+                        &bm,
+                        0,
+                        nb,
+                        bonus,
+                    );
+                }
+
+                // Multi-row T = 4 (NAX score + 2-stage resident top-k, mixed tie patterns).
+                let (iq4, iq4_f32) = build_q(4, 0x7200 + nb as u64, None);
+                verify_batch(
+                    &format!("1d_t4_nb{nb}_{tag}_b{bonus}"),
+                    &iq4,
+                    &iq4_f32,
+                    &bt_1lane,
+                    &[0, 0, 0, 0],
+                    &[nb as i32; 4],
+                    &res_arr,
+                    &bm,
+                    0,
+                    nb,
+                    bonus,
+                );
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 2: 2D `[num_lanes, lane_res_words]` `resident_bits` at BOTH `nb = 4096`
+    //         and `nb = 30600` with ragged rows (dense `nb = 0`, `250`, `512` mixed
+    //         with long rows in the SAME 2-stage tile!), OOB lane IDs (`-1`, `4`),
+    //         and both `bonus = 0.0` and `bonus = 0.5`.
+    // ------------------------------------------------------------------------
+    for &max_nb in &[4_096usize, 30_600usize] {
+        let lane_res_words = max_nb.div_ceil(32);
+        let lane_counts = [
+            0usize,
+            topk - 1,
+            topk + 1,
+            if max_nb == 30_600 { 10_000 } else { 2_500 },
+        ];
+        let mut res_2d_flat = vec![0u32; num_lanes * lane_res_words];
+        for (l, &cnt) in lane_counts.iter().enumerate() {
+            let bm = make_bitmap_from_indices(
+                max_nb,
+                &spread_indices(max_nb, cnt, 7 + l * 13),
+                /*poison_tail=*/ true,
+            );
+            res_2d_flat[l * lane_res_words..l * lane_res_words + bm.len()].copy_from_slice(&bm);
+        }
+        let res_2d =
+            MxArray::from_uint32(&res_2d_flat, &[num_lanes as i64, lane_res_words as i64]).unwrap();
+
+        // Batch A: T = 8 covering all 4 lanes with ragged `nb` (dense 0, 250, 512 + full max_nb).
+        let r2l_ragged = [0i32, 0, 1, 1, 2, 2, 3, 3];
+        let nb_ragged = [
+            max_nb as i32,
+            250,
+            max_nb as i32,
+            512,
+            max_nb as i32,
+            0,
+            max_nb as i32,
+            max_nb as i32,
+        ];
+        let (iq8, iq8_f32) = build_q(8, 0x8100 + max_nb as u64, None);
+        for &bonus in &[0.0f32, 0.5f32] {
+            verify_batch(
+                &format!("2d_t8_ragged_nb{max_nb}_b{bonus}"),
+                &iq8,
+                &iq8_f32,
+                &bt_4lanes,
+                &r2l_ragged,
+                &nb_ragged,
+                &res_2d,
+                &res_2d_flat,
+                lane_res_words,
+                max_nb,
+                bonus,
+            );
+        }
+
+        // Batch B: T = 4 with OOB lane IDs (`-1`, `num_lanes`) alongside valid lanes
+        // through the 2-stage resident kernel (verified under `MTL_SHADER_VALIDATION=1`).
+        let r2l_oob = [-1i32, 2, num_lanes as i32, 3];
+        let nb_oob = [max_nb as i32; 4];
+        let (iq4, iq4_f32) = build_q(4, 0x8200 + max_nb as u64, None);
+        for &bonus in &[0.0f32, 0.5f32] {
+            verify_batch(
+                &format!("2d_t4_oob_nb{max_nb}_b{bonus}"),
+                &iq4,
+                &iq4_f32,
+                &bt_4lanes,
+                &r2l_oob,
+                &nb_oob,
+                &res_2d,
+                &res_2d_flat,
+                lane_res_words,
+                max_nb,
+                bonus,
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 3: Short 1D `resident_bits` (`row_words < ceil(nb / 32)`) at nb = 30600
+    //         to verify `eff_words = min(nb_words, row_words)` never reads past
+    //         `resident_bits` under `MTL_SHADER_VALIDATION=1`.
+    // ------------------------------------------------------------------------
+    {
+        let nb = 30_600usize;
+        let short_blocks = 1_200usize; // 38 words << 957 words
+        let bm_short = make_bitmap_from_indices(short_blocks, &(0..700).collect::<Vec<_>>(), false);
+        let res_short = MxArray::from_uint32(&bm_short, &[bm_short.len() as i64]).unwrap();
+        let (iq1, iq1_f32) = build_q(1, 0x8300, Some(0));
+        verify_batch(
+            "1d_short_bitmap_nb30600",
+            &iq1,
+            &iq1_f32,
+            &bt_1lane,
+            &[0],
+            &[nb as i32],
+            &res_short,
+            &bm_short,
+            0,
+            nb,
+            0.5,
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 4: Prefill-sized tile (`T = 40 > 32`, `nb = 30_600 > 8_192`) to
+    //         exercise the non-decode (`is_decode_tile == false`) 2-stage
+    //         resident top-k path alongside NAX m16 scoring.
+    // ------------------------------------------------------------------------
+    {
+        let nb = 30_600usize;
+        let t = 40usize;
+        let bm = make_bitmap_from_indices(nb, &spread_indices(nb, 10_000, 3), true);
+        let res_arr = MxArray::from_uint32(&bm, &[bm.len() as i64]).unwrap();
+        let (iq40, iq40_f32) = build_q(t, 0x8400, None);
+        let r2l_40 = vec![0i32; t];
+        let mut nb_40 = vec![nb as i32; t];
+        nb_40[0] = 250; // ragged dense row inside prefill 2-stage tile
+        nb_40[17] = 512;
+        verify_batch(
+            "1d_t40_prefill_nb30600_b0",
+            &iq40,
+            &iq40_f32,
+            &bt_1lane,
+            &r2l_40,
+            &nb_40,
+            &res_arr,
+            &bm,
+            0,
+            nb,
+            0.0,
+        );
+        verify_batch(
+            "1d_t40_prefill_nb30600_b0.5",
+            &iq40,
+            &iq40_f32,
+            &bt_1lane,
+            &r2l_40,
+            &nb_40,
+            &res_arr,
+            &bm,
+            0,
+            nb,
+            0.5,
+        );
+    }
+}
+
 // ============================================================================
 // Area 2: `qwen4_moe_router_proj_f32_m16` parity across `M = 1..=17`
 // ============================================================================
@@ -3087,20 +3581,34 @@ fn make_longctx_ssd_plan(
     hot_slots_per_layer: u32,
 ) -> SsdKvPlan {
     let num_layers = full_attention_layers(c);
-    let max_logical_blocks = virtual_window_tokens.div_ceil(SSD_KV_PAGE_TOKENS as u32);
-    let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+    let slab_tokens = mlx_core::models::qwen4_exp::ssd_kv::SSD_KV_SLAB_BLOCKS * SSD_KV_PAGE_TOKENS;
+    let aggregate_window_tokens = (virtual_window_tokens as usize)
+        .div_ceil(slab_tokens)
+        .max(1)
+        .saturating_mul(slab_tokens);
+    let max_logical_blocks = aggregate_window_tokens / SSD_KV_PAGE_TOKENS;
+    let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE);
     let index_bytes =
-        (num_layers as u64) * u64::from(num_idx_pages) * (SSD_KV_INDEX_PAGE_BYTES as u64);
+        (num_layers as u64) * (num_idx_pages as u64) * (SSD_KV_INDEX_PAGE_BYTES as u64);
+    let scale_sidecar_bytes = (num_layers as u64)
+        * (max_logical_blocks as u64)
+        * (mlx_core::models::qwen4_exp::ssd_kv::SSD_KV_SCALE_BYTES_PER_BLOCK as u64);
     let hot_bytes =
         (num_layers as u64) * u64::from(hot_slots_per_layer) * (SSD_KV_RECORD_BYTES as u64);
+    let topk = c.indexer_budget / c.indexer_compress_ratio.max(1);
+    let max_concurrent_lanes = ((hot_slots_per_layer as usize) / (topk + 4).max(1))
+        .clamp(1, mlx_core::models::qwen4_exp::MAX_LANES);
     SsdKvPlan {
         format: mlx_core::models::qwen4_exp::ssd_kv::SsdKvFormat::Int8,
         virtual_window_tokens,
         physical_window_tokens,
+        aggregate_window_tokens,
+        max_concurrent_lanes,
         num_layers,
         hot_slots_per_layer,
         index_bytes,
-        budget_bytes: index_bytes + hot_bytes + (16 << 20),
+        scale_sidecar_bytes,
+        budget_bytes: index_bytes + scale_sidecar_bytes + hot_bytes + (16 << 20),
     }
 }
 
@@ -5190,4 +5698,1676 @@ fn resumable_prefill_ple_wait_accounting_drains_cleanly_across_pauses() {
     inner.scheduled_turn_closed(1);
     inner.release_scheduled_cache(1).unwrap();
     inner.release_scheduled_recurrent_for(1);
+}
+
+// ============================================================================
+// Area 8: Codex Round 1 — Group C multi-seq SSD KV scheduler regressions:
+// 1. Failed post-drop SSD promotion recovers `LayerKVPool` & rewinds live peers
+// 2. Non-OOM `gpu_fault` detaches poisoned `SsdKvPool` & restores `LayerKVPool`
+// 3. Exhausting SSD virtual slabs reclaims idle owners instead of aborting
+// 4. Parked idle completed image session is evicted before long-text promotion
+// ============================================================================
+
+fn build_scheduled_multi_ssd_inner(
+    gguf_path: &Path,
+    tok: &Arc<Qwen3Tokenizer>,
+    initial_blocks: u32,
+    max_blocks: u32,
+    physical_window: u32,
+    virtual_window: u32,
+    aggregate_window_tokens: usize,
+    hot_slots_per_layer: u32,
+    multimodal: bool,
+) -> Inner {
+    let mut inner = if multimodal {
+        open_direct_metal_mm_inner(gguf_path, virtual_window as usize)
+    } else {
+        open_direct_metal_inner(gguf_path, virtual_window as usize)
+    };
+    {
+        let cfg = Arc::make_mut(&mut inner.decoder.config);
+        cfg.kv_format = KvFormat::Int8;
+        cfg.eos_token_id = 60_001;
+        cfg.max_position_embeddings = cfg.max_position_embeddings.max(virtual_window as usize);
+    }
+    let c = inner.decoder.config.as_ref().clone();
+    let adapter = paged::create_with_blocks(&c, initial_blocks, max_blocks).unwrap();
+    let bytes_per_block = adapter.bytes_per_block().unwrap();
+    inner.decoder.paged = Some(adapter);
+    inner.decoder.context_window = virtual_window as usize;
+    inner.tokenizer = Arc::clone(tok);
+
+    let mut memory_plan = MemoryPlan::with_dynamic(memory::WORKING_BYTES);
+    memory_plan.pool = Some(PoolPlan {
+        max_blocks,
+        runway_blocks: initial_blocks,
+        initial_blocks,
+        bytes_per_block,
+        lane: LanePlan {
+            window: ContextBounds {
+                window: c.served_context_tokens().max(physical_window),
+                resident: physical_window,
+            },
+            lane_bytes: memory::row_state_bytes(&c),
+            extent_pages: 0,
+            capacity_pages: u64::from(max_blocks),
+            kv_bytes: u64::from(max_blocks) * bytes_per_block,
+            transient_bytes: 0,
+            minimum_bytes: 0,
+        },
+        lanes: 1,
+    });
+    inner.memory_plan = memory_plan;
+    let mut plan = make_longctx_ssd_plan(&c, virtual_window, physical_window, hot_slots_per_layer);
+    plan.aggregate_window_tokens = aggregate_window_tokens;
+    inner.ssd_kv_plan = Some(plan);
+    inner.in_chat_barrier = false;
+    inner
+}
+
+fn text_words(count: usize, seed: usize) -> String {
+    (0..count)
+        .map(|i| format!("t{}", 10 + ((i + seed * 7) % 50)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn small_vocab_session_tokenizer(dir: &Path) -> Arc<Qwen3Tokenizer> {
+    let mut vocab = serde_json::Map::new();
+    for i in 0..64u32 {
+        let tok = match i {
+            0 => "<|im_start|>".to_string(),
+            3 => "user".to_string(),
+            4 => "assistant".to_string(),
+            5 => "describe".to_string(),
+            7 => "<unk>".to_string(),
+            _ => format!("t{i}"),
+        };
+        vocab.insert(tok, serde_json::json!(i));
+    }
+    // Keep both `<|im_end|>` (used as `Qwen4Exp`'s stop token via `im_end_id()`)
+    // and `<eos>` outside the 64-entry fixture vocab so synthetic turns always
+    // run their full `max_new_tokens` budget without premature EOS, while the
+    // chat template emits only in-vocab tokens (`0..64`).
+    vocab.insert("<|im_end|>".to_string(), serde_json::json!(60_000u32));
+    vocab.insert("<eos>".to_string(), serde_json::json!(60_001u32));
+    let added = serde_json::json!([
+        {"id": 0, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 60_000, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 60_001, "content": "<eos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+    ]);
+    let tokenizer_json = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added,
+        "normalizer": null,
+        "pre_tokenizer": {"type": "WhitespaceSplit"},
+        "post_processor": null,
+        "decoder": {"type": "WordPiece", "prefix": "##", "cleanup": false},
+        "model": {
+            "type": "WordLevel",
+            "vocab": vocab,
+            "unk_token": "<unk>"
+        }
+    });
+    let template = "{% for message in messages %}<|im_start|> {{ message.role }} {{ message.content }} t2 {% endfor %}{% if add_generation_prompt %}<|im_start|> assistant {% endif %}";
+    std::fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "chat_template": template,
+            "eos_token": "<|im_end|>"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let tok_path = dir.join("tokenizer.json");
+    std::fs::write(&tok_path, serde_json::to_vec(&tokenizer_json).unwrap()).unwrap();
+    Arc::new(Qwen3Tokenizer::load_from_file_sync(tok_path.to_str().unwrap()).unwrap())
+}
+
+fn drive_nonblocking_step(
+    state: &mut mlx_core::engine::hybrid_scheduler::HybridSchedulerState<Inner>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<
+        mlx_core::engine::model_command::ModelCommand<
+            <Inner as mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend>::FamilyCommand,
+        >,
+    >,
+) -> bool {
+    if !state.has_turns() && rx.is_empty() {
+        return false;
+    }
+    assert!(matches!(
+        state.drive(rx),
+        mlx_core::model_thread::LoopControl::Continue
+    ));
+    true
+}
+
+fn make_scheduled_text_start_cmd(
+    owner: &str,
+    text: String,
+    max_new_tokens: i32,
+) -> (
+    mlx_core::engine::cmd::ChatCmd,
+    tokio::sync::oneshot::Receiver<napi::Result<mlx_core::engine::types::ChatResult>>,
+) {
+    let msg: ChatMessage =
+        serde_json::from_value(serde_json::json!({"role": "user", "content": text})).unwrap();
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    let cmd = mlx_core::engine::cmd::ChatCmd::SessionStart {
+        messages: vec![msg],
+        config: ChatConfig {
+            cache_owner_id: Some(owner.to_string()),
+            max_new_tokens: Some(max_new_tokens),
+            temperature: Some(0.0),
+            enable_mtp: Some(false),
+            max_consecutive_tokens: Some(0),
+            max_ngram_repeats: Some(0),
+            reuse_cache: Some(true),
+            ..Default::default()
+        },
+        reply,
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    (cmd, rx)
+}
+
+fn make_scheduled_text_continue_cmd(
+    owner: &str,
+    text: String,
+    max_new_tokens: i32,
+) -> (
+    mlx_core::engine::cmd::ChatCmd,
+    tokio::sync::oneshot::Receiver<napi::Result<mlx_core::engine::types::ChatResult>>,
+) {
+    let msg: ChatMessage =
+        serde_json::from_value(serde_json::json!({"role": "user", "content": text})).unwrap();
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    let cmd = mlx_core::engine::cmd::ChatCmd::SessionContinue {
+        messages: vec![msg],
+        config: ChatConfig {
+            cache_owner_id: Some(owner.to_string()),
+            max_new_tokens: Some(max_new_tokens),
+            temperature: Some(0.0),
+            enable_mtp: Some(false),
+            max_consecutive_tokens: Some(0),
+            max_ngram_repeats: Some(0),
+            reuse_cache: Some(true),
+            ..Default::default()
+        },
+        reply,
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    (cmd, rx)
+}
+
+#[test]
+fn multi_seq_ssd_promotion_failure_recovers_layer_kv_and_rewinds_live_peers() {
+    use mlx_core::engine::hybrid_scheduler::HybridSchedulerState;
+    use mlx_core::engine::model_command::ModelCommand;
+
+    if !metal_ready() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let tok_dir = TempDir::new("qwen4-longctx-promo-fail-tok");
+    let tok = small_vocab_session_tokenizer(tok_dir.path());
+
+    // Reference output for the live sibling peer (`owner-live`, 40 words, 8 tokens).
+    let live_text = text_words(40, 3);
+    let ref_live_text = {
+        let ref_inner =
+            build_scheduled_multi_ssd_inner(&gguf_path, &tok, 8, 8, 256, 1024, 2048, 48, false);
+        let mut ref_state = HybridSchedulerState::new(ref_inner).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cmd, mut out_rx) = make_scheduled_text_start_cmd("owner-live", live_text.clone(), 8);
+        tx.send(ModelCommand::from_chat(cmd)).unwrap();
+        let mut got = None;
+        for _ in 0..64 {
+            if !drive_nonblocking_step(&mut ref_state, &mut rx) {
+                break;
+            }
+            if let Ok(r) = out_rx.try_recv() {
+                got = Some(r.unwrap());
+                break;
+            }
+        }
+        let got = got.expect("reference live peer must complete");
+        assert_eq!(got.num_tokens, 8, "reference live peer token count");
+        got.text
+    };
+
+    for (label, stage) in [
+        (
+            "post_drop_alloc",
+            paged::MultiSeqSsdPromoteFaultStage::PostDropAlloc,
+        ),
+        (
+            "post_drop_hydrate",
+            paged::MultiSeqSsdPromoteFaultStage::PostDropHydrate,
+        ),
+    ] {
+        // Physical ceiling = 6 blocks = 192 tokens (`physical_window = 185`).
+        let inner =
+            build_scheduled_multi_ssd_inner(&gguf_path, &tok, 6, 6, 185, 1024, 2048, 48, false);
+        let mut state = HybridSchedulerState::new(inner).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // 1. Complete and park an idle owner (`owner-parked`) on `LayerKVPool`.
+        let (parked_cmd, mut parked_rx) =
+            make_scheduled_text_start_cmd("owner-parked", text_words(24, 1), 2);
+        tx.send(ModelCommand::from_chat(parked_cmd)).unwrap();
+        let mut parked_done = false;
+        for _ in 0..64 {
+            if !drive_nonblocking_step(&mut state, &mut rx) {
+                break;
+            }
+            if let Ok(res) = parked_rx.try_recv() {
+                res.expect("parked idle owner turn 1 must succeed");
+                parked_done = true;
+                break;
+            }
+        }
+        assert!(parked_done, "{label}: parked owner must finish turn 1");
+        let seq_parked = *state
+            .owner_sequences
+            .get("owner-parked")
+            .expect("parked owner must be registered");
+        assert!(
+            state.owner_last_used.contains_key(&seq_parked),
+            "{label}: parked owner should have live timestamp before failed promotion"
+        );
+
+        // 2. Start a live sibling peer (`owner-live`, 8 decode tokens) and drive
+        //    it partway into decode so its `rows[seq]` & `LayerKVPool` advance.
+        let (live_cmd, mut live_rx) =
+            make_scheduled_text_start_cmd("owner-live", live_text.clone(), 8);
+        tx.send(ModelCommand::from_chat(live_cmd)).unwrap();
+        let mut live_advanced = false;
+        for _ in 0..8 {
+            if !drive_nonblocking_step(&mut state, &mut rx) {
+                break;
+            }
+            let live_seq = state.owner_sequences.get("owner-live").copied();
+            if state.running_len_for_test() == 1
+                && live_seq
+                    .and_then(|seq| state.turn_mut(seq))
+                    .is_some_and(|t| t.num_computed_tokens >= 40)
+            {
+                live_advanced = true;
+                break;
+            }
+        }
+        assert!(
+            live_advanced,
+            "{label}: live sibling peer must be mid-decode before promotion triggers"
+        );
+        assert!(
+            live_rx.try_recv().is_err(),
+            "{label}: live sibling peer must still be running when promotion triggers"
+        );
+
+        // 3. Inject a post-drop promotion failure and admit a long text turn
+        //    (> 192 physical tokens) that drops `LayerKVPool` and fails!
+        let (long_cmd, mut long_rx) =
+            make_scheduled_text_start_cmd("owner-long", text_words(210, 9), 4);
+        let mut long_res = None;
+        let mut live_res = None;
+        {
+            let _fault = paged::scoped_fail_multi_seq_ssd_promote_for_test(
+                stage,
+                "injected_post_drop_ssd_promote_fault",
+            );
+            tx.send(ModelCommand::from_chat(long_cmd)).unwrap();
+            for _tick in 0..128 {
+                if !drive_nonblocking_step(&mut state, &mut rx) {
+                    break;
+                }
+                if long_res.is_none()
+                    && let Ok(r) = long_rx.try_recv()
+                {
+                    long_res = Some(r);
+                }
+                if live_res.is_none()
+                    && let Ok(r) = live_rx.try_recv()
+                {
+                    live_res = Some(r);
+                }
+                if long_res.is_some() && live_res.is_some() {
+                    break;
+                }
+            }
+        }
+
+        let long_err = long_res
+            .unwrap_or_else(|| panic!("{label}: triggering long turn must report result"))
+            .expect_err("triggering turn must fail with injected promotion error");
+        assert!(
+            long_err
+                .reason
+                .contains("injected_post_drop_ssd_promote_fault"),
+            "{label}: unexpected long turn error: {}",
+            long_err.reason
+        );
+        assert!(
+            state.inner.decoder.paged.is_some()
+                && state.inner.decoder.ssd_kv.is_none()
+                && !state.inner.paged_restore_pending,
+            "{label}: LayerKVPool must be cleanly recovered after failed post-drop promotion"
+        );
+        assert!(
+            state.scheduler_stats().preemptions >= 1,
+            "{label}: live sibling peer must rewind via preemption replay after LayerKVPool recovery"
+        );
+        let live_out = live_res
+            .unwrap_or_else(|| panic!("{label}: live sibling peer must complete after rewind"))
+            .unwrap_or_else(|e| {
+                panic!("{label}: live sibling peer must NOT fail with frontier mismatch: {e}")
+            });
+        assert_eq!(live_out.num_tokens, 8, "{label}: live peer token count");
+        assert_eq!(
+            live_out.text, ref_live_text,
+            "{label}: rewound live peer output must match untouched reference"
+        );
+
+        // 4. Parked idle owner must have downgraded cleanly to history-only and
+        //    succeed on a follow-up `SessionContinue` on the recovered `LayerKVPool`.
+        assert!(
+            !state.owner_last_used.contains_key(&seq_parked),
+            "{label}: parked idle owner live-table timestamp must be cleared on pool loss"
+        );
+        assert!(
+            state.owner_sequences.contains_key("owner-parked")
+                && state.owner_states.contains_key("owner-parked"),
+            "{label}: parked idle owner must retain history-only owner entries"
+        );
+        let (cont_cmd, mut cont_rx) =
+            make_scheduled_text_continue_cmd("owner-parked", text_words(12, 13), 3);
+        tx.send(ModelCommand::from_chat(cont_cmd)).unwrap();
+        let mut cont_res = None;
+        for _ in 0..64 {
+            if !drive_nonblocking_step(&mut state, &mut rx) {
+                break;
+            }
+            if let Ok(r) = cont_rx.try_recv() {
+                cont_res = Some(r);
+                break;
+            }
+        }
+        let cont_out = cont_res
+            .unwrap_or_else(|| panic!("{label}: parked owner continuation must finish"))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{label}: parked owner continuation must succeed on recovered LayerKVPool: {e}"
+                )
+            });
+        assert_eq!(cont_out.num_tokens, 3);
+    }
+}
+
+#[test]
+fn multi_seq_ssd_non_oom_gpu_fault_detaches_poisoned_pool_and_recovers() {
+    use mlx_core::engine::hybrid_scheduler::{HybridSchedulerBackend, HybridSchedulerState};
+    use mlx_core::engine::model_command::ModelCommand;
+
+    if !metal_ready() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let tok_dir = TempDir::new("qwen4-longctx-gpu-fault-tok");
+    let tok = small_vocab_session_tokenizer(tok_dir.path());
+
+    // Physical ceiling = 6 blocks = 192 tokens (`physical_window = 185`).
+    // `hot_slots = 48` allows 2 concurrent lanes (`topk=16, per_lane=20 => 48/20 = 2`).
+    let inner = build_scheduled_multi_ssd_inner(&gguf_path, &tok, 6, 6, 185, 1024, 4096, 48, false);
+    let mut state = HybridSchedulerState::new(inner).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. Admit a long text turn (`owner-long`, ~210 tokens -> promotes to multi-seq
+    //    `SsdKvPool`) and a short sibling peer (`owner-short`, ~36 tokens).
+    let (long_cmd, mut long_rx) =
+        make_scheduled_text_start_cmd("owner-long", text_words(210, 2), 6);
+    let (short_cmd, mut short_rx) =
+        make_scheduled_text_start_cmd("owner-short", text_words(36, 5), 6);
+    tx.send(ModelCommand::from_chat(long_cmd)).unwrap();
+    tx.send(ModelCommand::from_chat(short_cmd)).unwrap();
+
+    // Drive until `SsdKvPool` is active and BOTH lanes are actively running.
+    let mut both_running_on_ssd = false;
+    for _ in 0..32 {
+        if !drive_nonblocking_step(&mut state, &mut rx) {
+            break;
+        }
+        if state.inner.decoder.ssd_kv.is_some()
+            && state.inner.ssd_kv_owner.is_none()
+            && state.running_len_for_test() == 2
+        {
+            assert_eq!(
+                HybridSchedulerBackend::ssd_kv_max_active_lanes(&state.inner),
+                Some(2)
+            );
+            both_running_on_ssd = true;
+            break;
+        }
+    }
+    assert!(
+        both_running_on_ssd,
+        "both lanes must be concurrently running on multi-seq SsdKvPool before latching gpu_fault (long_rx={:?}, short_rx={:?}, running={})",
+        long_rx.try_recv(),
+        short_rx.try_recv(),
+        state.running_len_for_test(),
+    );
+
+    // 2. Latch a non-OOM `gpu_fault` directly on the active shared `SsdKvPool`
+    //    (simulating an SSD KV layer sync failure). Previously `release_seq`
+    //    rejected cleanup, the abort path discarded the error, and the poisoned
+    //    `SsdKvPool` remained stranded forever rejecting all future requests.
+    {
+        let ssd_kv = state.inner.decoder.ssd_kv.as_mut().unwrap();
+        ssd_kv.inject_next_commit_sync_error_for_test("injected_non_oom_ssd_kv_gpu_sync_fault");
+        let sync_err = ssd_kv
+            .sync_all_layers_for_commit("test_non_oom_gpu_fault")
+            .expect_err("injected non-OOM sync fault must fail and latch gpu_fault");
+        assert!(
+            sync_err
+                .reason
+                .contains("injected_non_oom_ssd_kv_gpu_sync_fault")
+        );
+        assert!(
+            ssd_kv.is_gpu_faulted(),
+            "SsdKvPool must have gpu_fault latched before scheduler recovery"
+        );
+    }
+
+    // 3. Drive the scheduler: the faulted step / abort path must detach and
+    //    drop the poisoned `SsdKvPool` and restore a fresh `LayerKVPool`.
+    let mut long_res = None;
+    let mut short_res = None;
+    for _tick in 0..128 {
+        if !drive_nonblocking_step(&mut state, &mut rx) {
+            break;
+        }
+        if long_res.is_none()
+            && let Ok(r) = long_rx.try_recv()
+        {
+            long_res = Some(r);
+        }
+        if short_res.is_none()
+            && let Ok(r) = short_rx.try_recv()
+        {
+            short_res = Some(r);
+        }
+        if long_res.is_some() && short_res.is_some() {
+            break;
+        }
+    }
+    assert!(
+        long_res.is_some() && short_res.is_some(),
+        "both in-flight turns must terminate cleanly after poisoned SsdKvPool teardown (long={:?}, short={:?})",
+        long_res,
+        short_res
+    );
+    assert!(
+        state.inner.decoder.ssd_kv.is_none(),
+        "poisoned SsdKvPool must be detached and dropped (never stranded)"
+    );
+    assert!(
+        state.inner.decoder.paged.is_some() && !state.inner.paged_restore_pending,
+        "fresh LayerKVPool must be restored after poisoned SsdKvPool teardown"
+    );
+
+    // 4. Subsequent scheduled request MUST succeed cleanly on the recovered
+    //    scheduler (proving the poisoned `SsdKvPool` did not strand the engine).
+    let (next_cmd, mut next_rx) =
+        make_scheduled_text_start_cmd("owner-post-fault", text_words(32, 11), 4);
+    tx.send(ModelCommand::from_chat(next_cmd)).unwrap();
+    let mut next_res = None;
+    for _ in 0..64 {
+        if !drive_nonblocking_step(&mut state, &mut rx) {
+            break;
+        }
+        if let Ok(r) = next_rx.try_recv() {
+            next_res = Some(r);
+            break;
+        }
+    }
+    let next_out = next_res
+        .expect("post-fault scheduled request must complete")
+        .expect("post-fault scheduled request must succeed on recovered LayerKVPool");
+    assert_eq!(next_out.num_tokens, 4);
+
+    // 5. Direct `release_scheduled_cache` path: promote to multi-seq `SsdKvPool`
+    //    with 1 sequence, latch non-OOM `gpu_fault`, and call
+    //    `release_scheduled_cache(seq)` — must detach poisoned pool & restore
+    //    `LayerKVPool` instead of failing `release_seq` and stranding the pool.
+    let (long2_cmd, mut long2_rx) =
+        make_scheduled_text_start_cmd("owner-long-2", text_words(210, 17), 2);
+    tx.send(ModelCommand::from_chat(long2_cmd)).unwrap();
+    let mut long2_done = false;
+    for _ in 0..64 {
+        if !drive_nonblocking_step(&mut state, &mut rx) {
+            break;
+        }
+        if let Ok(r) = long2_rx.try_recv() {
+            r.expect("re-promoted healthy SsdKvPool turn must succeed");
+            long2_done = true;
+            break;
+        }
+    }
+    assert!(long2_done && state.inner.decoder.ssd_kv.is_some());
+    let seq_long2 = *state.owner_sequences.get("owner-long-2").unwrap();
+    {
+        let ssd_kv = state.inner.decoder.ssd_kv.as_mut().unwrap();
+        ssd_kv.inject_next_commit_sync_error_for_test("injected_release_path_gpu_fault");
+        let _ = ssd_kv.sync_all_layers_for_commit("test_release_fault");
+        assert!(ssd_kv.is_gpu_faulted());
+    }
+    state
+        .inner
+        .release_scheduled_cache(seq_long2)
+        .expect("release_scheduled_cache must recover poisoned SsdKvPool cleanly");
+    assert!(
+        state.inner.decoder.ssd_kv.is_none()
+            && state.inner.decoder.paged.is_some()
+            && !state.inner.paged_restore_pending,
+        "release_scheduled_cache on poisoned SsdKvPool must drop it and restore LayerKVPool"
+    );
+}
+
+#[test]
+fn multi_seq_ssd_slab_exhaustion_reclaims_idle_owner_instead_of_aborting() {
+    use mlx_core::engine::hybrid_scheduler::HybridSchedulerState;
+    use mlx_core::engine::model_command::ModelCommand;
+
+    if !metal_ready() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let tok_dir = TempDir::new("qwen4-longctx-slab-reclaim-tok");
+    let tok = small_vocab_session_tokenizer(tok_dir.path());
+
+    // Configure a 2-slab multi-seq `SsdKvPool` (`aggregate_window_tokens = 2048`
+    // = 2 slabs of 1,024 tokens = 64 scheduler blocks of 32 tokens).
+    // `physical_window = 185` (6 blocks = 192 tokens) so a ~210-token prompt
+    // promotes to `SsdKvPool`.
+    let inner = build_scheduled_multi_ssd_inner(&gguf_path, &tok, 6, 6, 185, 2048, 2048, 48, false);
+    let mut state = HybridSchedulerState::new(inner).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. Run idle completed Owner A (~210 tokens, 2 decode tokens) so it promotes
+    //    into the 2-slab `SsdKvPool` and parks idle holding slab 0 (32 sched blocks).
+    let (idle_cmd, mut idle_rx) =
+        make_scheduled_text_start_cmd("owner-idle-slab", text_words(210, 4), 2);
+    tx.send(ModelCommand::from_chat(idle_cmd)).unwrap();
+    let mut idle_done = false;
+    for _ in 0..64 {
+        if !drive_nonblocking_step(&mut state, &mut rx) {
+            break;
+        }
+        if let Ok(r) = idle_rx.try_recv() {
+            r.expect("idle slab holder turn must succeed");
+            idle_done = true;
+            break;
+        }
+    }
+    assert!(idle_done);
+    let seq_idle = *state.owner_sequences.get("owner-idle-slab").unwrap();
+    {
+        let ssd_kv = state
+            .inner
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .expect("multi-seq SsdKvPool must be active");
+        assert_eq!(ssd_kv.total_slab_count(), 2);
+        assert_eq!(ssd_kv.free_slab_count(), 1);
+        assert_eq!(ssd_kv.seq_slab_count(seq_idle), 1);
+        assert_eq!(
+            state.inner.scheduler_materialized_blocks(seq_idle),
+            32,
+            "scheduler_materialized_blocks must report slab-rounded 32 sched blocks/slab"
+        );
+        let snap = state.inner.scheduler_cache_snapshot().unwrap().unwrap();
+        assert_eq!(snap.blocks.total_blocks, 64);
+        assert_eq!(snap.blocks.allocated_blocks, 32);
+        assert_eq!(snap.blocks.free_blocks, 32);
+    }
+
+    // 2. Admit active Owner B inside the single remaining free slab so BOTH
+    //    slabs are occupied (`free_slab_count == 0`, idle Owner A STILL parked
+    //    holding slab 0), then grow Owner B across the 1,024-token slab boundary!
+    //    Pick a prompt length that fits inside the 32 free scheduler blocks
+    //    alongside watermark + recurrent state so admission keeps Owner A alive.
+    let snap = state.inner.scheduler_cache_snapshot().unwrap().unwrap();
+    let rec_blocks = state
+        .inner
+        .recurrent_state_bytes()
+        .div_ceil(snap.bytes_per_block.max(1)) as usize;
+    // Leave comfortable headroom for 5% watermark (4 blocks) + recurrent state + 1 booking block.
+    let max_admit_blocks = 32usize.saturating_sub(rec_blocks + 6).clamp(4, 24);
+    let prompt_words = max_admit_blocks * 32 - 8;
+    // Generate enough tokens to cross 1,024 tokens (into slab 2!).
+    let tokens_to_cross = 1024usize.saturating_sub(prompt_words) + 12;
+
+    let (grow_cmd, mut grow_rx) = make_scheduled_text_start_cmd(
+        "owner-grow-slab",
+        text_words(prompt_words, 19),
+        tokens_to_cross as i32,
+    );
+    tx.send(ModelCommand::from_chat(grow_cmd)).unwrap();
+
+    let mut saw_zero_free_with_idle_alive = false;
+    let mut saw_idle_reclaimed = false;
+    let mut grow_res = None;
+    for _tick in 0..2048 {
+        if !drive_nonblocking_step(&mut state, &mut rx) {
+            break;
+        }
+        if let Some(ssd_kv) = state.inner.decoder.ssd_kv.as_ref() {
+            if ssd_kv.free_slab_count() == 0 && ssd_kv.has_seq(seq_idle) {
+                saw_zero_free_with_idle_alive = true;
+            }
+            if saw_zero_free_with_idle_alive && !ssd_kv.has_seq(seq_idle) {
+                saw_idle_reclaimed = true;
+            }
+        }
+        if let Ok(r) = grow_rx.try_recv() {
+            grow_res = Some(r);
+            break;
+        }
+    }
+
+    assert!(
+        saw_zero_free_with_idle_alive,
+        "active Owner B must run alongside parked idle Owner A with 0 free slabs before crossing 1,024 tokens"
+    );
+    assert!(
+        saw_idle_reclaimed,
+        "HybridScheduler must reclaim idle Owner A's slab when Owner B crosses the 1,024-token boundary"
+    );
+    let grow_out = grow_res
+        .expect("growing turn must finish")
+        .expect("growing turn must succeed instead of aborting with 'virtual slab pool exhausted'");
+    assert_eq!(grow_out.num_tokens as usize, tokens_to_cross);
+    let seq_grow = *state.owner_sequences.get("owner-grow-slab").unwrap();
+    let ssd_kv = state.inner.decoder.ssd_kv.as_ref().unwrap();
+    assert_eq!(
+        ssd_kv.seq_slab_count(seq_grow),
+        2,
+        "completed turn past 1,024 tokens must now own both slabs"
+    );
+    assert_eq!(state.inner.scheduler_materialized_blocks(seq_grow), 64);
+
+    // 3. Verify reactive typed capacity refusal classification matches
+    //    `SsdKvPool::is_slab_exhausted_error`.
+    let synthetic_err = napi::Error::from_reason(format!(
+        "test: {}",
+        mlx_core::models::qwen4_exp::ssd_kv::SSD_KV_SLAB_EXHAUSTED_MSG
+    ));
+    assert!(
+        state.inner.is_kv_capacity_error(&synthetic_err),
+        "is_kv_capacity_error must classify SSD virtual slab exhaustion as recoverable capacity error"
+    );
+}
+
+#[test]
+fn long_text_admission_evicts_parked_idle_image_owner_and_promotes_immediately() {
+    use mlx_core::engine::hybrid_scheduler::{HybridSchedulerState, ScheduledSsdKvPromotion};
+    use mlx_core::engine::model_command::ModelCommand;
+
+    if !metal_ready() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let (_dir, gguf_path) = build_metal_single_pass_mm_fixture();
+    let tok_dir = TempDir::new("qwen4-longctx-idle-media-evict-tok");
+    let tok = mm_session_tokenizer(tok_dir.path());
+
+    // Physical ceiling = 6 blocks = 192 tokens (`physical_window = 185`).
+    let inner = build_scheduled_multi_ssd_inner(&gguf_path, &tok, 6, 6, 185, 1024, 2048, 32, true);
+    let mut state = HybridSchedulerState::new(inner).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. Run a real image turn (`owner-img`) to completion on `LayerKVPool`
+    //    so its completed media row (`media_digests` populated, turn closed)
+    //    stays parked idle in `Inner`.
+    let png = encode_solid_png(32, 32, [210, 40, 40]);
+    let (img_reply, mut img_rx) = tokio::sync::oneshot::channel();
+    let img_cmd = mlx_core::engine::cmd::ChatCmd::SessionStart {
+        messages: vec![image_user_msg(&png, "describe t10 t11 t12 t13")],
+        config: ChatConfig {
+            cache_owner_id: Some("owner-img".to_string()),
+            max_new_tokens: Some(2),
+            temperature: Some(0.0),
+            enable_mtp: Some(false),
+            max_consecutive_tokens: Some(0),
+            max_ngram_repeats: Some(0),
+            reuse_cache: Some(true),
+            ..Default::default()
+        },
+        reply: img_reply,
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    tx.send(ModelCommand::from_chat(img_cmd)).unwrap();
+    let mut img_done = false;
+    for _ in 0..64 {
+        if !drive_nonblocking_step(&mut state, &mut rx) {
+            break;
+        }
+        if let Ok(r) = img_rx.try_recv() {
+            let out = r.expect("image turn must succeed on LayerKVPool");
+            assert_eq!(out.num_tokens, 2);
+            img_done = true;
+            break;
+        }
+    }
+    assert!(
+        img_done,
+        "image turn must complete before long text arrives"
+    );
+    let seq_img = *state
+        .owner_sequences
+        .get("owner-img")
+        .expect("image owner must be recorded");
+    assert!(
+        state.inner.seq_has_media(seq_img),
+        "completed image owner must leave parked media state in Inner"
+    );
+    assert!(
+        !state.inner.open_turns.contains(&seq_img),
+        "completed image owner turn must be closed"
+    );
+    assert!(
+        state.inner.decoder.paged.is_some() && state.inner.decoder.ssd_kv.is_none(),
+        "image turn must finish on LayerKVPool"
+    );
+
+    // 2. Verify safety invariant while media turn is *active*: if `seq_img` is
+    //    marked open (`open_turns`), promotion MUST legitimately `Defer`, AND
+    //    if `seq_img` itself is the triggering turn, `prepare_scheduled_ssd_kv_for_turn`
+    //    must return `NotNeeded` (never loop in `Defer`).
+    assert_eq!(
+        state
+            .inner
+            .prepare_scheduled_ssd_kv_for_turn(seq_img, 250, None, true)
+            .unwrap(),
+        ScheduledSsdKvPromotion::NotNeeded,
+        "media-bearing triggering turn itself must stay on LayerKVPool (NotNeeded, not Defer)"
+    );
+    state.inner.open_turns.insert(seq_img);
+    assert_eq!(
+        state.inner.promote_paged_to_multi_seq_ssd_kv().unwrap(),
+        ScheduledSsdKvPromotion::Defer,
+        "actively open media turn must still Defer promotion until it completes"
+    );
+    state.inner.open_turns.remove(&seq_img);
+
+    // 3. Now admit a long plain-text turn (`owner-long-text`, ~215 words > 192
+    //    physical ceiling) while `owner-img` is parked IDLE. Promotion MUST
+    //    evict the idle image row immediately and complete without stalling!
+    let (text_cmd, mut text_rx) =
+        make_scheduled_text_start_cmd("owner-long-text", text_words(215, 7), 4);
+    tx.send(ModelCommand::from_chat(text_cmd)).unwrap();
+    let mut text_res = None;
+    for _tick in 0..64 {
+        if !drive_nonblocking_step(&mut state, &mut rx) {
+            break;
+        }
+        if let Ok(r) = text_rx.try_recv() {
+            text_res = Some(r);
+            break;
+        }
+    }
+    let text_out = text_res
+        .expect("long text turn must NOT stall behind parked idle image session")
+        .expect("long text turn must promote and succeed cleanly");
+    assert_eq!(text_out.num_tokens, 4);
+    assert!(
+        state.inner.decoder.ssd_kv.is_some() && state.inner.ssd_kv_owner.is_none(),
+        "long text turn must have promoted cleanly to multi-seq SsdKvPool"
+    );
+    assert!(
+        !state.inner.seq_has_media(seq_img),
+        "parked idle image row must have been evicted before promotion"
+    );
+    assert!(
+        !state.owner_last_used.contains_key(&seq_img),
+        "evicted idle image owner must have its live-table timestamp cleared"
+    );
+    assert!(
+        state.owner_sequences.contains_key("owner-img")
+            && state.owner_states.contains_key("owner-img"),
+        "evicted idle image owner must remain cleanly recorded as history-only"
+    );
+}
+
+#[test]
+fn multi_seq_ssd_poisoned_pool_during_idle_slab_reclaim_aborts_stale_plan_and_replays_cleanly() {
+    use mlx_core::engine::hybrid_scheduler::HybridSchedulerState;
+    use mlx_core::engine::model_command::ModelCommand;
+
+    if !metal_ready() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let tok_dir = TempDir::new("qwen4-longctx-poison-reclaim-tok");
+    let tok = small_vocab_session_tokenizer(tok_dir.path());
+
+    // Measure a prompt length that admits into 1 slab alongside an idle owner
+    // holding slab 0 on a 2-slab `SsdKvPool` (`aggregate_window_tokens = 2048`),
+    // then crosses the 1,024-token slab boundary by 12 tokens.
+    let (prompt_words, tokens_to_cross) = {
+        let probe =
+            build_scheduled_multi_ssd_inner(&gguf_path, &tok, 6, 6, 185, 2048, 2048, 48, false);
+        let snap = probe.scheduler_cache_snapshot().unwrap().unwrap();
+        let rec_blocks = probe
+            .recurrent_state_bytes()
+            .div_ceil(snap.bytes_per_block.max(1)) as usize;
+        let max_admit_blocks = 32usize.saturating_sub(rec_blocks + 6).clamp(4, 24);
+        let pw = max_admit_blocks * 32 - 8;
+        (pw, 1024usize.saturating_sub(pw) + 12)
+    };
+    let grow_prompt = text_words(prompt_words, 23);
+
+    // 1. Fault-free reference token stream for `owner-grow`.
+    let ref_out = {
+        let ref_inner =
+            build_scheduled_multi_ssd_inner(&gguf_path, &tok, 6, 6, 185, 2048, 2048, 48, false);
+        let mut ref_state = HybridSchedulerState::new(ref_inner).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cmd, mut out_rx) = make_scheduled_text_start_cmd(
+            "owner-grow",
+            grow_prompt.clone(),
+            tokens_to_cross as i32,
+        );
+        tx.send(ModelCommand::from_chat(cmd)).unwrap();
+        let mut got = None;
+        for _ in 0..2048 {
+            if !drive_nonblocking_step(&mut ref_state, &mut rx) {
+                break;
+            }
+            if let Ok(r) = out_rx.try_recv() {
+                got = Some(r.expect("reference run must succeed"));
+                break;
+            }
+        }
+        got.expect("reference run must finish")
+    };
+    assert_eq!(ref_out.num_tokens as usize, tokens_to_cross);
+
+    // 2. Run on a 2-slab `SsdKvPool` with idle Owner A holding slab 0 and
+    //    active Owner B occupying slab 1 (`free_slab_count == 0`).
+    let inner = build_scheduled_multi_ssd_inner(&gguf_path, &tok, 6, 6, 185, 2048, 2048, 48, false);
+    let mut state = HybridSchedulerState::new(inner).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let (idle_cmd, mut idle_rx) =
+        make_scheduled_text_start_cmd("owner-idle", text_words(210, 4), 2);
+    tx.send(ModelCommand::from_chat(idle_cmd)).unwrap();
+    let mut idle_done = false;
+    for _ in 0..64 {
+        if !drive_nonblocking_step(&mut state, &mut rx) {
+            break;
+        }
+        if let Ok(r) = idle_rx.try_recv() {
+            r.expect("idle slab holder turn must succeed");
+            idle_done = true;
+            break;
+        }
+    }
+    assert!(idle_done);
+    let seq_idle = *state.owner_sequences.get("owner-idle").unwrap();
+
+    let (grow_cmd, mut grow_rx) =
+        make_scheduled_text_start_cmd("owner-grow", grow_prompt, tokens_to_cross as i32);
+    tx.send(ModelCommand::from_chat(grow_cmd)).unwrap();
+
+    // Drive until Owner B sits at the exact 1,024-token slab boundary while
+    // `free_slab_count == 0` and idle Owner A still occupies slab 0.
+    let mut at_slab_boundary = false;
+    for _ in 0..2048 {
+        if !drive_nonblocking_step(&mut state, &mut rx) {
+            break;
+        }
+        let seq_grow = state.owner_sequences.get("owner-grow").copied();
+        if let (Some(seq_grow), Some(ssd_kv)) = (seq_grow, state.inner.decoder.ssd_kv.as_ref())
+            && ssd_kv.free_slab_count() == 0
+            && ssd_kv.has_seq(seq_idle)
+            && state
+                .turn_mut(seq_grow)
+                .is_some_and(|t| t.num_computed_tokens == 1024)
+        {
+            at_slab_boundary = true;
+            break;
+        }
+    }
+    assert!(
+        at_slab_boundary,
+        "active turn must reach exact 1,024-token slab boundary while idle owner holds slab 0"
+    );
+    let seq_grow = *state.owner_sequences.get("owner-grow").unwrap();
+    let gen_len_before_fault = state
+        .turn_mut(seq_grow)
+        .expect("active turn must still be live")
+        .payload
+        .generated_tokens
+        .len();
+
+    // 3. Latch a non-OOM `gpu_fault` right before the slab-crossing step.
+    //    `step()` will plan `owner-grow` (1024 -> 1025), enter the idle-slab
+    //    reclaim loop, release `owner-idle`, detect the poisoned `SsdKvPool`,
+    //    and tear it down to an empty `LayerKVPool`. `step()` MUST abort the
+    //    stale claimed plan WITHOUT running any decode against the empty pool!
+    {
+        let ssd_kv = state.inner.decoder.ssd_kv.as_mut().unwrap();
+        ssd_kv.inject_next_commit_sync_error_for_test("injected_reclaim_boundary_gpu_fault");
+        let _ = ssd_kv.sync_all_layers_for_commit("test_reclaim_boundary_fault");
+        assert!(ssd_kv.is_gpu_faulted());
+    }
+
+    assert!(
+        drive_nonblocking_step(&mut state, &mut rx),
+        "scheduler must stay alive on the fault-triggered slab reclaim tick"
+    );
+    assert!(
+        grow_rx.try_recv().is_err(),
+        "surviving turn must rewind for replay instead of failing on the reclaim tick"
+    );
+    assert!(
+        state.scheduler_stats().preemptions >= 1,
+        "poisoned pool teardown during idle-slab reclaim must rewind active peer into preemption replay"
+    );
+    assert_eq!(
+        state
+            .turn_mut(seq_grow)
+            .expect("rewound turn must remain in scheduler")
+            .payload
+            .generated_tokens
+            .len(),
+        gen_len_before_fault,
+        "stale claimed plan must NEVER sample a garbage token against the empty replacement LayerKVPool"
+    );
+    assert!(
+        state
+            .inner
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .is_none_or(|pool| !pool.is_gpu_faulted()),
+        "poisoned SsdKvPool must be detached immediately on the reclaim tick"
+    );
+
+    // 4. Drive to completion: surviving turn replays its full prompt+prefix
+    //    context on a fresh healthy `SsdKvPool` and produces the exact same
+    //    token stream as the fault-free reference!
+    let mut grow_res = None;
+    for _ in 0..2048 {
+        if !drive_nonblocking_step(&mut state, &mut rx) {
+            break;
+        }
+        if let Ok(r) = grow_rx.try_recv() {
+            grow_res = Some(r);
+            break;
+        }
+    }
+    let grow_out = grow_res
+        .expect("replayed turn must finish")
+        .expect("replayed turn must succeed cleanly");
+    assert_eq!(grow_out.num_tokens, ref_out.num_tokens);
+    assert_eq!(
+        grow_out.text, ref_out.text,
+        "replayed turn after poisoned idle-slab reclaim must match fault-free reference token stream exactly"
+    );
+}
+
+#[test]
+fn multi_seq_ssd_repetition_cutoff_at_slab_boundary_finishes_without_evicting_or_preempting() {
+    use mlx_core::engine::hybrid_scheduler::HybridSchedulerState;
+    use mlx_core::engine::model_command::ModelCommand;
+
+    if !metal_ready() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let tok_dir = TempDir::new("qwen4-longctx-rep-boundary-tok");
+    let tok = small_vocab_session_tokenizer(tok_dir.path());
+
+    // Helper: arm repetition cutoff on `seq_id`'s un-emitted decode anchor so
+    // the next step terminates BEFORE forwarding (allocating zero KV).
+    let arm_anchor_repetition_cutoff = |state: &mut HybridSchedulerState<Inner>, seq_id: u32| {
+        let turn = state
+            .turn_mut(seq_id)
+            .expect("target turn must be active when arming repetition cutoff");
+        assert!(
+            !turn.payload.pending_token_emitted,
+            "decode anchor must be un-emitted at boundary"
+        );
+        let anchor = *turn
+            .token_history
+            .last()
+            .expect("decode turn must have pending anchor");
+        turn.payload.params.max_consecutive_tokens = 2;
+        let last_emitted = turn
+            .payload
+            .generated_tokens
+            .last_mut()
+            .expect("decode turn at 1,024 tokens must already have emitted tokens");
+        *last_emitted = anchor;
+    };
+
+    // Part A: Solo terminal turn at exact 1,024-token slab boundary with a
+    // parked idle owner holding the only other slab (`free_slab_count == 0`).
+    // The terminal turn MUST finish immediately without evicting the idle owner
+    // or triggering preemption!
+    {
+        let inner =
+            build_scheduled_multi_ssd_inner(&gguf_path, &tok, 6, 6, 185, 2048, 2048, 48, false);
+        let mut state = HybridSchedulerState::new(inner).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let (idle_cmd, mut idle_rx) =
+            make_scheduled_text_start_cmd("owner-idle-rep", text_words(210, 4), 2);
+        tx.send(ModelCommand::from_chat(idle_cmd)).unwrap();
+        let mut idle_done = false;
+        for _ in 0..64 {
+            if !drive_nonblocking_step(&mut state, &mut rx) {
+                break;
+            }
+            if let Ok(r) = idle_rx.try_recv() {
+                r.expect("idle owner turn must succeed");
+                idle_done = true;
+                break;
+            }
+        }
+        assert!(idle_done);
+        let seq_idle = *state.owner_sequences.get("owner-idle-rep").unwrap();
+
+        let snap = state.inner.scheduler_cache_snapshot().unwrap().unwrap();
+        let rec_blocks = state
+            .inner
+            .recurrent_state_bytes()
+            .div_ceil(snap.bytes_per_block.max(1)) as usize;
+        let max_admit_blocks = 32usize.saturating_sub(rec_blocks + 6).clamp(4, 24);
+        let prompt_words = max_admit_blocks * 32 - 8;
+        let max_new = 1024usize.saturating_sub(prompt_words) + 20;
+
+        let (rep_cmd, mut rep_rx) = make_scheduled_text_start_cmd(
+            "owner-rep-solo",
+            text_words(prompt_words, 11),
+            max_new as i32,
+        );
+        tx.send(ModelCommand::from_chat(rep_cmd)).unwrap();
+
+        let mut reached_boundary = false;
+        for _ in 0..2048 {
+            if !drive_nonblocking_step(&mut state, &mut rx) {
+                break;
+            }
+            let seq_rep = state.owner_sequences.get("owner-rep-solo").copied();
+            if let (Some(seq_rep), Some(ssd_kv)) = (seq_rep, state.inner.decoder.ssd_kv.as_ref())
+                && ssd_kv.free_slab_count() == 0
+                && ssd_kv.has_seq(seq_idle)
+                && state
+                    .turn_mut(seq_rep)
+                    .is_some_and(|t| t.num_computed_tokens == 1024)
+            {
+                reached_boundary = true;
+                break;
+            }
+        }
+        assert!(
+            reached_boundary,
+            "Part A: solo turn must reach 1,024-token boundary with 0 free slabs and idle owner alive"
+        );
+        let seq_rep = *state.owner_sequences.get("owner-rep-solo").unwrap();
+        arm_anchor_repetition_cutoff(&mut state, seq_rep);
+
+        assert!(drive_nonblocking_step(&mut state, &mut rx));
+        let rep_out = rep_rx
+            .try_recv()
+            .expect("Part A: repetition-cutoff turn must finish immediately on the boundary tick")
+            .expect("Part A: repetition-cutoff turn must succeed cleanly");
+        assert_eq!(rep_out.finish_reason, "repetition");
+        let ssd_kv = state.inner.decoder.ssd_kv.as_ref().unwrap();
+        assert!(
+            ssd_kv.has_seq(seq_idle),
+            "Part A: terminal repetition-cutoff turn must NOT evict parked idle owner"
+        );
+        assert_eq!(
+            ssd_kv.seq_slab_count(seq_rep),
+            1,
+            "Part A: terminal repetition-cutoff turn must NOT allocate a second slab"
+        );
+        assert_eq!(
+            state.scheduler_stats().preemptions,
+            0,
+            "Part A: zero preemptions expected"
+        );
+    }
+
+    // Part B: Two live concurrent turns on a full 2-slab `SsdKvPool` (0 free
+    // slabs, 0 idle owners). Both hit the 1,024-token boundary together:
+    // - `owner-peer` (older) needs slab 2,
+    // - `owner-rep-peer` (newer) triggers repetition cutoff (needs 0 KV).
+    // `owner-rep-peer` MUST settle immediately without being preempted, freeing
+    // its slab so `owner-peer` continues with ZERO preemptions!
+    {
+        let inner =
+            build_scheduled_multi_ssd_inner(&gguf_path, &tok, 6, 6, 185, 2048, 2048, 48, false);
+        let mut state = HybridSchedulerState::new(inner).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let prompt_words = 215usize;
+        let max_new = (1024usize - prompt_words + 16) as i32;
+        let (peer_cmd, mut peer_rx) =
+            make_scheduled_text_start_cmd("owner-peer-grow", text_words(prompt_words, 5), max_new);
+        let (rep_cmd, mut rep_rx) =
+            make_scheduled_text_start_cmd("owner-rep-peer", text_words(prompt_words, 17), max_new);
+        tx.send(ModelCommand::from_chat(peer_cmd)).unwrap();
+        tx.send(ModelCommand::from_chat(rep_cmd)).unwrap();
+
+        let mut both_at_boundary = false;
+        for _ in 0..2048 {
+            if !drive_nonblocking_step(&mut state, &mut rx) {
+                break;
+            }
+            let seq_peer = state.owner_sequences.get("owner-peer-grow").copied();
+            let seq_rep = state.owner_sequences.get("owner-rep-peer").copied();
+            if let (Some(seq_peer), Some(seq_rep), Some(ssd_kv)) =
+                (seq_peer, seq_rep, state.inner.decoder.ssd_kv.as_ref())
+                && ssd_kv.free_slab_count() == 0
+                && state.running_len_for_test() == 2
+                && state
+                    .turn_mut(seq_peer)
+                    .is_some_and(|t| t.num_computed_tokens == 1024)
+                && state
+                    .turn_mut(seq_rep)
+                    .is_some_and(|t| t.num_computed_tokens == 1024)
+            {
+                both_at_boundary = true;
+                break;
+            }
+        }
+        assert!(
+            both_at_boundary,
+            "Part B: both live turns must concurrently reach 1,024-token boundary with 0 free slabs"
+        );
+        let seq_peer = *state.owner_sequences.get("owner-peer-grow").unwrap();
+        let seq_rep = *state.owner_sequences.get("owner-rep-peer").unwrap();
+        arm_anchor_repetition_cutoff(&mut state, seq_rep);
+
+        // On the exact boundary step, `owner-rep-peer` must settle immediately
+        // via repetition cutoff while `owner-peer-grow` is reinstated into the
+        // freed slab with ZERO preemptions!
+        assert!(drive_nonblocking_step(&mut state, &mut rx));
+        let rep_out = rep_rx
+            .try_recv()
+            .expect("Part B: repetition-cutoff peer must finish immediately on the boundary tick")
+            .expect("Part B: repetition-cutoff peer must succeed cleanly");
+        assert_eq!(rep_out.finish_reason, "repetition");
+        assert_eq!(
+            state.scheduler_stats().preemptions,
+            0,
+            "Part B: neither terminal peer nor growing sibling may be preempted"
+        );
+
+        // Drive `owner-peer-grow` to completion past 1,024 tokens into slab 2.
+        let mut peer_res = None;
+        for _ in 0..256 {
+            if !drive_nonblocking_step(&mut state, &mut rx) {
+                break;
+            }
+            if let Ok(r) = peer_rx.try_recv() {
+                peer_res = Some(r);
+                break;
+            }
+        }
+        let peer_out = peer_res
+            .expect("Part B: growing peer must complete")
+            .expect("Part B: growing peer must succeed after terminal peer freed its slab");
+        assert_eq!(peer_out.num_tokens, max_new as u32);
+        assert_eq!(
+            state.scheduler_stats().preemptions,
+            0,
+            "Part B: growing peer must complete with ZERO preemptions"
+        );
+        assert_eq!(
+            state
+                .inner
+                .decoder
+                .ssd_kv
+                .as_ref()
+                .unwrap()
+                .seq_slab_count(seq_peer),
+            2
+        );
+    }
+}
+
+#[test]
+fn multi_seq_ssd_completion_poison_teardown_rewinds_detached_sibling_instead_of_reinstating() {
+    use mlx_core::engine::hybrid_scheduler::HybridSchedulerState;
+    use mlx_core::engine::model_command::ModelCommand;
+
+    if !metal_ready() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let _multi_on = paged::scoped_ssd_kv_multi_seq_override(Some(true));
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let tok_dir = TempDir::new("qwen4-longctx-complete-poison-tok");
+    let tok = small_vocab_session_tokenizer(tok_dir.path());
+
+    let prompt_words = 215usize;
+    let max_new = (1024usize - prompt_words + 16) as i32;
+    let peer_prompt = text_words(prompt_words, 5);
+    let rep_prompt = text_words(prompt_words, 17);
+
+    // 1. Fault-free reference token stream for Lane B (`owner-peer-grow`).
+    let ref_peer_out = {
+        let ref_inner =
+            build_scheduled_multi_ssd_inner(&gguf_path, &tok, 6, 6, 185, 2048, 2048, 48, false);
+        let mut ref_state = HybridSchedulerState::new(ref_inner).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cmd, mut out_rx) =
+            make_scheduled_text_start_cmd("owner-peer-grow", peer_prompt.clone(), max_new);
+        tx.send(ModelCommand::from_chat(cmd)).unwrap();
+        let mut got = None;
+        for _ in 0..2048 {
+            if !drive_nonblocking_step(&mut ref_state, &mut rx) {
+                break;
+            }
+            if let Ok(r) = out_rx.try_recv() {
+                got = Some(r.expect("reference run must succeed"));
+                break;
+            }
+        }
+        got.expect("reference run must finish")
+    };
+    assert_eq!(ref_peer_out.num_tokens, max_new as u32);
+
+    // 2. Run two concurrent live lanes on a full 2-slab `SsdKvPool` (0 free
+    //    slabs, 0 idle owners) until both sit at the 1,024-token slab boundary:
+    //    - Lane B (`owner-peer-grow`, older) needs slab 2 (will be denied by
+    //      slab gate and detached into `outcome.preempted`),
+    //    - Lane A (`owner-rep-peer`, newer) hits repetition cutoff (0 growth,
+    //      completes in `finish_step` and enters `finish_completed`).
+    let inner = build_scheduled_multi_ssd_inner(&gguf_path, &tok, 6, 6, 185, 2048, 2048, 48, false);
+    let mut state = HybridSchedulerState::new(inner).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let (peer_cmd, mut peer_rx) =
+        make_scheduled_text_start_cmd("owner-peer-grow", peer_prompt, max_new);
+    let (rep_cmd, mut rep_rx) =
+        make_scheduled_text_start_cmd("owner-rep-peer", rep_prompt, max_new);
+    tx.send(ModelCommand::from_chat(peer_cmd)).unwrap();
+    tx.send(ModelCommand::from_chat(rep_cmd)).unwrap();
+
+    let mut both_at_boundary = false;
+    for _ in 0..2048 {
+        if !drive_nonblocking_step(&mut state, &mut rx) {
+            break;
+        }
+        let seq_peer = state.owner_sequences.get("owner-peer-grow").copied();
+        let seq_rep = state.owner_sequences.get("owner-rep-peer").copied();
+        if let (Some(seq_peer), Some(seq_rep), Some(ssd_kv)) =
+            (seq_peer, seq_rep, state.inner.decoder.ssd_kv.as_ref())
+            && ssd_kv.free_slab_count() == 0
+            && state.running_len_for_test() == 2
+            && state
+                .turn_mut(seq_peer)
+                .is_some_and(|t| t.num_computed_tokens == 1024)
+            && state
+                .turn_mut(seq_rep)
+                .is_some_and(|t| t.num_computed_tokens == 1024)
+        {
+            both_at_boundary = true;
+            break;
+        }
+    }
+    assert!(
+        both_at_boundary,
+        "both lanes must reach 1,024-token boundary concurrently with 0 free slabs"
+    );
+    let seq_peer = *state.owner_sequences.get("owner-peer-grow").unwrap();
+    let seq_rep = *state.owner_sequences.get("owner-rep-peer").unwrap();
+
+    // Arm Lane A's repetition cutoff right on its un-emitted boundary anchor.
+    {
+        let turn_rep = state.turn_mut(seq_rep).unwrap();
+        assert!(!turn_rep.payload.pending_token_emitted);
+        let anchor = *turn_rep.token_history.last().unwrap();
+        turn_rep.payload.params.max_consecutive_tokens = 2;
+        *turn_rep.payload.generated_tokens.last_mut().unwrap() = anchor;
+    }
+    let peer_gen_before = state
+        .turn_mut(seq_peer)
+        .unwrap()
+        .payload
+        .generated_tokens
+        .len();
+
+    // 3. Latch non-OOM `gpu_fault` right before the boundary step:
+    //    - 0 idle owners exist, so `step()`'s slab reclaim loop exits without
+    //      touching the poisoned pool.
+    //    - Slab gate grants Lane A (0 growth) and denies Lane B (detached into
+    //      `outcome.preempted`).
+    //    - `finish_completed(Lane A)` calls `finalize_paged_turn`, detects the
+    //      poisoned `SsdKvPool`, tears it down to an empty `LayerKVPool`, and
+    //      wipes Lane B's KV & recurrent state.
+    //    - `settle_step_impl` MUST rewind Lane B via preemption replay instead
+    //      of reinstating Lane B in place at token 1,024 against empty KV!
+    {
+        let ssd_kv = state.inner.decoder.ssd_kv.as_mut().unwrap();
+        ssd_kv.inject_next_commit_sync_error_for_test("injected_completion_finalize_gpu_fault");
+        let _ = ssd_kv.sync_all_layers_for_commit("test_completion_finalize_fault");
+        assert!(ssd_kv.is_gpu_faulted());
+    }
+
+    assert!(
+        drive_nonblocking_step(&mut state, &mut rx),
+        "scheduler must stay alive across poisoned completion teardown"
+    );
+    let rep_out = rep_rx
+        .try_recv()
+        .expect("Lane A must complete immediately on the boundary step")
+        .expect("Lane A must terminate cleanly via repetition cutoff");
+    assert_eq!(rep_out.finish_reason, "repetition");
+    assert!(
+        peer_rx.try_recv().is_err(),
+        "Lane B must rewind for replay instead of failing on poisoned completion"
+    );
+    assert_eq!(
+        state.running_len_for_test(),
+        0,
+        "detached Lane B must NOT be reinstated into running after poisoned pool teardown"
+    );
+    assert!(
+        state.scheduler_stats().preemptions >= 1,
+        "Lane B must be rewound through preemption replay after its KV was destroyed"
+    );
+    let peer_turn = state
+        .turn_mut(seq_peer)
+        .expect("rewound Lane B must remain in scheduler preempted queue");
+    assert_eq!(
+        peer_turn.num_computed_tokens, 0,
+        "rewound Lane B must reset computed frontier to 0 for full prompt+prefix replay"
+    );
+    assert_eq!(
+        peer_turn.payload.generated_tokens.len(),
+        peer_gen_before,
+        "Lane B must NOT sample any token against an empty replacement KV table"
+    );
+    assert!(
+        state.inner.decoder.ssd_kv.is_none()
+            && state.inner.decoder.paged.is_some()
+            && !state.inner.paged_restore_pending,
+        "poisoned SsdKvPool must be torn down to a fresh LayerKVPool before Lane B resumes"
+    );
+
+    // 4. Drive Lane B to completion: it must re-promote a fresh healthy
+    //    `SsdKvPool`, replay its full context, and produce the EXACT same token
+    //    stream as the fault-free reference run!
+    let mut peer_res = None;
+    for _ in 0..2048 {
+        if !drive_nonblocking_step(&mut state, &mut rx) {
+            break;
+        }
+        if let Ok(r) = peer_rx.try_recv() {
+            peer_res = Some(r);
+            break;
+        }
+    }
+    let peer_out = peer_res
+        .expect("rewound Lane B must finish")
+        .expect("rewound Lane B must succeed cleanly");
+    assert_eq!(peer_out.num_tokens, ref_peer_out.num_tokens);
+    assert_eq!(
+        peer_out.text, ref_peer_out.text,
+        "Lane B replayed after completion-triggered poison teardown must match fault-free reference exactly"
+    );
+}
+
+#[test]
+fn multi_lane_ssd_kv_decode_lanes_preserves_step_ahead_and_uses_async_read_wave() {
+    use mlx_core::models::qwen4_exp::ssd_kv::SsdKvPool;
+    use mlx_paged_attn::metal::MetalDtype;
+
+    if !metal_ready() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+
+    // 20-layer direct-Metal fixture: 5 QSA layers (`FULL_ATTN_INTERVAL = 4`),
+    // native `indexer_n_heads = 4`, `indexer_head_dim = 128`, `ratio = 4`,
+    // `indexer_budget = 64` (`topk = 16` 4-token blocks per lane).
+    let (_dir, gguf_path) = build_metal_single_pass_fixture_layers(20);
+    let mut cand = open_direct_metal_inner(&gguf_path, 1024);
+    {
+        let cfg = Arc::make_mut(&mut cand.decoder.config);
+        cfg.kv_format = KvFormat::Int8;
+        cfg.max_position_embeddings = cfg.max_position_embeddings.max(1024);
+    }
+    let c = cand.decoder.config.as_ref().clone();
+    let num_qsa_layers = full_attention_layers(&c);
+    assert_eq!(num_qsa_layers, 5);
+
+    // 3 asymmetric prompts crossing `indexer_budget = 64` (`nb = 24, 27, 30`,
+    // total 81 4-token blocks) sharing ONE tight `hot_slots = 60` pool:
+    // - 81 > 60 forces cold blocks on SSD across all 5 QSA layers,
+    // - 3 * (topk 16 + 1 write block) = 51 <= 60 fits inside one multi-lane
+    //   `ReadWave` per layer!
+    let seq_ids = [101u32, 202u32, 303u32];
+    let prompts: Vec<Vec<u32>> = [
+        (96usize, 0x1111_2222_3333_4444u64),
+        (108usize, 0x5555_6666_7777_8888u64),
+        (120usize, 0x9999_AAAA_BBBB_CCCCu64),
+    ]
+    .into_iter()
+    .map(|(len, seed)| {
+        let mut rng = SplitMix(seed);
+        (0..len)
+            .map(|_| 8 + (rng.next_u32() % ((c.vocab_size as u32).saturating_sub(8))))
+            .collect()
+    })
+    .collect();
+
+    // Independent solo in-RAM `LayerKVPool` references (same Int8 KV geometry).
+    let mut refs: Vec<Inner> = (0..3)
+        .map(|idx| {
+            let mut r = open_direct_metal_inner(&gguf_path, 1024);
+            {
+                let cfg = Arc::make_mut(&mut r.decoder.config);
+                cfg.kv_format = KvFormat::Int8;
+                cfg.max_position_embeddings = cfg.max_position_embeddings.max(1024);
+            }
+            let rc = r.decoder.config.as_ref().clone();
+            r.decoder.paged = Some(paged::create_with_blocks(&rc, 16, 16).unwrap());
+            r.decoder.context_window = 1024;
+            r.activate_paged_seq(seq_ids[idx]).unwrap();
+            let _ = r.decoder.prefill_chunk(&prompts[idx], None, true).unwrap();
+            r
+        })
+        .collect();
+
+    cand.decoder.paged = None;
+    cand.decoder.ssd_kv = Some(
+        SsdKvPool::new_multi(num_qsa_layers, 60, 4096, MetalDtype::BFloat16)
+            .expect("SsdKvPool::new_multi must succeed"),
+    );
+    cand.decoder.context_window = 1024;
+    cand.decoder.set_ssd_kv_prefetch_for_test(Some(true));
+
+    // Prefill all 3 sequences into the shared `SsdKvPool` and capture initial
+    // greedy tokens via the exact `activate_paged_seq` + `park_row` lifecycle.
+    let mut next_tokens = Vec::with_capacity(3);
+    for (idx, &seq) in seq_ids.iter().enumerate() {
+        cand.activate_paged_seq(seq).unwrap();
+        let mut prefill_logits = None;
+        for chunk in prompts[idx].chunks(32) {
+            prefill_logits = Some(cand.decoder.prefill_chunk(chunk, None, true).unwrap());
+        }
+        next_tokens.push(argmax(&f32s(prefill_logits.as_ref().unwrap())));
+    }
+
+    {
+        let ssd_kv = cand.decoder.ssd_kv.as_ref().unwrap();
+        assert!(
+            ssd_kv.stats().evictions > 0,
+            "tight hot_slots=60 across 81 blocks must evict cold blocks to SSD"
+        );
+        for q in 0..num_qsa_layers {
+            assert!(
+                seq_ids.iter().any(|&s| ssd_kv.seq_has_cold_blocks(s, q)),
+                "QSA layer {q} must have cold blocks on SSD before multi-lane decode"
+            );
+        }
+    }
+
+    // Run 5 consecutive multi-lane `decode_lanes` steps via
+    // `Inner::run_paged_decode_step_batched` (which calls `activate_paged_seq`
+    // -> `park_row` -> `take_active_state` -> `Decoder::take_state` for every
+    // lane on every step!).
+    //
+    // - Step 0 (cold): warms `step_ahead_by_seq` via on-demand faulting
+    //   (`num_qsa_layers = 5` layer syncs).
+    // - Steps 1..4 (warm): `take_state()` MUST preserve `step_ahead_by_seq`, so
+    //   each step launches ONE async `ReadWave` (`layer_ready == true`), enters
+    //   the zero-mid-sync dual-select fast path, and incurs at most 1 `gpu_sync`
+    //   per step (NOT 5 `gpu_syncs/step`!).
+    let mut step0_syncs = 0u64;
+    let mut warm_syncs = Vec::new();
+    let mut warm_ssd_reads = 0u64;
+    for step in 0..5 {
+        let batch: Vec<(u32, u32)> = seq_ids
+            .iter()
+            .copied()
+            .zip(next_tokens.iter().copied())
+            .collect();
+        let before = cand.decoder.ssd_kv.as_ref().unwrap().stats().clone();
+        let batch_logits = cand
+            .run_paged_decode_step_batched(&batch)
+            .unwrap_or_else(|e| panic!("multi-lane decode_lanes step {step} failed: {e}"));
+        let batch_f32 = f32s(&batch_logits);
+        let after = cand.decoder.ssd_kv.as_ref().unwrap().stats();
+        let delta_syncs = after.gpu_syncs.saturating_sub(before.gpu_syncs);
+        let delta_reads = after.ssd_reads.saturating_sub(before.ssd_reads);
+
+        // Every lane MUST retain all `num_qsa_layers` step-ahead predictions
+        // even after `decode_lanes` ran `activate_paged_seq` / `park_row`!
+        for &seq in &seq_ids {
+            assert_eq!(
+                cand.decoder.ssd_kv_step_ahead_len_for_test(seq),
+                num_qsa_layers,
+                "step {step}: seq {seq} lost step_ahead_by_seq after decode_lanes / take_state"
+            );
+        }
+
+        if step == 0 {
+            step0_syncs = delta_syncs;
+        } else {
+            warm_syncs.push(delta_syncs);
+            warm_ssd_reads = warm_ssd_reads.saturating_add(delta_reads);
+            assert!(
+                delta_syncs <= 1,
+                "step {step}: warm multi-lane decode_lanes must use async ReadWave with <= 1 gpu_sync/step, got {delta_syncs} (num_qsa_layers={num_qsa_layers})"
+            );
+        }
+
+        // Verify coherent finite logits matching solo in-RAM references.
+        let vocab = c.vocab_size;
+        assert_eq!(batch_f32.len(), 3 * vocab);
+        for idx in 0..3 {
+            let ref_logits = refs[idx].decoder.step(next_tokens[idx]).unwrap();
+            let ref_f32 = f32s(&ref_logits);
+            let lane_f32 = &batch_f32[idx * vocab..(idx + 1) * vocab];
+            let max_diff = lane_f32
+                .iter()
+                .zip(ref_f32.iter())
+                .map(|(&a, &b)| {
+                    assert!(a.is_finite(), "step {step} lane {idx}: non-finite logit");
+                    (a - b).abs()
+                })
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1.0,
+                "step {step} lane {idx}: max logit diff {max_diff} vs reference too large"
+            );
+            next_tokens[idx] = argmax(&ref_f32);
+        }
+    }
+
+    assert!(
+        step0_syncs >= num_qsa_layers as u64,
+        "step 0 cold bootstrap should fault all {num_qsa_layers} QSA layers on-demand (got {step0_syncs})"
+    );
+    assert!(
+        warm_syncs.iter().all(|&s| s <= 1),
+        "steps 1..4 must stay at <= 1 gpu_sync/step, got {warm_syncs:?}"
+    );
+    assert!(
+        warm_ssd_reads > 0,
+        "steps 1..4 must actually execute async ReadWave SSD reads on cold blocks (got 0)"
+    );
+
+    // Also verify `decode_lanes_greedy` preserves `step_ahead_by_seq` and stays
+    // at <= 1 gpu_sync/step across a follow-up greedy multi-lane step!
+    let greedy_batch: Vec<(u32, u32)> = seq_ids
+        .iter()
+        .copied()
+        .zip(next_tokens.iter().copied())
+        .collect();
+    let before_greedy = cand.decoder.ssd_kv.as_ref().unwrap().stats().clone();
+    let greedy_ids =
+        HybridSchedulerBackend::run_scheduled_decode_greedy(&mut cand, &greedy_batch).unwrap();
+    let _ = greedy_ids.to_int32().unwrap();
+    let after_greedy = cand.decoder.ssd_kv.as_ref().unwrap().stats();
+    let greedy_syncs = after_greedy
+        .gpu_syncs
+        .saturating_sub(before_greedy.gpu_syncs);
+    assert!(
+        greedy_syncs <= 1,
+        "warm multi-lane decode_lanes_greedy must incur <= 1 gpu_sync, got {greedy_syncs}"
+    );
+    for &seq in &seq_ids {
+        assert_eq!(
+            cand.decoder.ssd_kv_step_ahead_len_for_test(seq),
+            num_qsa_layers,
+            "seq {seq} must retain step_ahead_by_seq after decode_lanes_greedy"
+        );
+    }
+
+    // Direct contract check: `take_state()` preserves `step_ahead_by_seq`, while
+    // true `reset()` still clears the active sequence's prefetch history!
+    cand.activate_paged_seq(seq_ids[0]).unwrap();
+    let parked = cand.decoder.take_state();
+    assert_eq!(
+        cand.decoder.ssd_kv_step_ahead_len_for_test(seq_ids[0]),
+        num_qsa_layers,
+        "Decoder::take_state() must preserve step_ahead_by_seq for the parked sequence"
+    );
+    cand.decoder.restore_state(parked);
+    cand.decoder.reset();
+    assert_eq!(
+        cand.decoder.ssd_kv_step_ahead_len_for_test(seq_ids[0]),
+        0,
+        "Decoder::reset() must still clear step_ahead_by_seq for the active sequence"
+    );
+    assert_eq!(
+        cand.decoder.ssd_kv_step_ahead_len_for_test(seq_ids[1]),
+        num_qsa_layers,
+        "Decoder::reset() on active seq 0 must still preserve sibling sequences' step_ahead_by_seq"
+    );
 }

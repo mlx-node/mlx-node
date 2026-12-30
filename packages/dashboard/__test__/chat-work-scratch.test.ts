@@ -12,7 +12,6 @@ import { afterEach, describe, expect, it } from 'vite-plus/test';
 import { ApiError } from '../src/api/errors.js';
 import { createConversationInput, draftPermissionModeInput, workHooksQuery } from '../src/chat/route-input.js';
 import {
-  isOwned,
   makeScratch,
   readScratchRecordsSync,
   removeIfEmpty,
@@ -108,13 +107,29 @@ describe('the scratch folders', () => {
     expect(records.get(made)).toEqual({ path: made, dev: String(id.dev), ino: String(id.ino) });
     const picked = join(realpathSync(scratchRoot(h)), 'my-project');
     mkdirSync(picked);
-    expect(isOwned(picked, records)).toBe(false);
+    expect([folders.has(picked), folders.owns(picked)]).toEqual([false, false]);
     renameSync(kept, `${kept}-moved`);
     mkdirSync(kept);
-    expect([isOwned(kept, records), folders.owns(kept)]).toEqual([false, false]);
+    expect([folders.has(kept), folders.owns(kept)]).toEqual([true, false]);
     await folders.drop(made);
     expect([...readScratchRecordsSync(file).keys()]).toEqual([kept]);
     expect(new ScratchFolders(file).owns(made)).toBe(false);
+  });
+
+  // Mutation: the device compared → after a restart of the Mac the app does not know the folders it made.
+  it('a folder is the same one after a restart gave its volume another device number', async () => {
+    const h = home();
+    const file = join(base, 'scratch-folders.json');
+    const made = (await makeScratch(scratchRoot(h), AT))!;
+    const id = statSync(made, { bigint: true });
+    writeFileSync(
+      file,
+      JSON.stringify({ version: 1, folders: [{ path: made, dev: String(id.dev + 2n), ino: String(id.ino) }] }),
+    );
+    const folders = new ScratchFolders(file);
+    expect([folders.has(made), folders.owns(made)]).toEqual([true, true]);
+    rmSync(made, { recursive: true });
+    expect([folders.has(made), folders.owns(made)]).toEqual([true, false]);
   });
 
   // Mutation: a failed write left in memory → a folder the app removed reads as its own.

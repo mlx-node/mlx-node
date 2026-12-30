@@ -98,9 +98,9 @@ describe('GET /api/chat/conversations: forks', () => {
 describe('GET /api/chat/conversations: Work without a folder', () => {
   const req = { method: 'GET', path: '', params: {}, body: null, query: new URLSearchParams('mode=work') };
 
-  // Mutation: the parent folder read in place of the record → a folder picked in ~/Portato reads as No folder; the
-  // record read by path alone → a new folder at a recorded path does too.
-  it('marks a row only when its folder has a record and is still the folder recorded', async () => {
+  // Mutations: the parent folder read in place of the record → a folder picked in ~/Portato reads as No folder; the
+  // folder on disk compared with the record → a row turns into a project when its folder is removed or replaced.
+  it('marks each row whose folder has a record, whatever became of the folder', async () => {
     const base = mkdtempSync(join(tmpdir(), 'mlx-work-list-'));
     try {
       const root = join(base, 'home', 'Portato');
@@ -111,16 +111,20 @@ describe('GET /api/chat/conversations: Work without a folder', () => {
       };
       const own = folder('2026-11-26-2057');
       const replaced = folder('2026-11-26-2058');
+      const removed = folder('2026-11-26-2059');
       const picked = folder('my-project');
       const file = join(base, 'chat', 'scratch-folders.json');
       const records = new ScratchFolders(file);
       await records.add(own);
       await records.add(replaced);
+      await records.add(removed);
+      rmSync(removed, { recursive: true });
       renameSync(replaced, `${replaced}-old`);
       mkdirSync(replaced);
       const cwds: Array<[string, string]> = [
         ['own', own],
         ['replaced', replaced],
+        ['removed', removed],
         ['picked', picked],
         ['elsewhere', '/Users/me/code'],
       ];
@@ -139,7 +143,8 @@ describe('GET /api/chat/conversations: Work without a folder', () => {
       };
       expect(await marks(file)).toEqual([
         ['own', true],
-        ['replaced', undefined],
+        ['replaced', true],
+        ['removed', true],
         ['picked', undefined],
         ['elsewhere', undefined],
       ]);

@@ -2529,7 +2529,29 @@ fn m3_pro_36gb_qwen4_35b_ssd_kv_reaches_256k_without_stealing_expert_ram() {
             assert_eq!(ssd_kv.virtual_window_tokens, SSD_KV_MAX_CONTEXT_TOKENS);
             assert_eq!(ssd_kv.physical_window_tokens, pool.lane.window.maximum());
             assert_eq!(ssd_kv.num_layers, 10);
-            assert_eq!(ssd_kv.index_bytes, 160 * MIB);
+            assert!(
+                ssd_kv.aggregate_window_tokens >= SSD_KV_MAX_CONTEXT_TOKENS as usize
+                    && ssd_kv.aggregate_window_tokens.is_multiple_of(
+                        mlx_core::models::qwen4_exp::ssd_kv::SSD_KV_SLAB_BLOCKS * 4
+                    ),
+                "aggregate_window_tokens ({}) must be >= 256K and a multiple of 1024",
+                ssd_kv.aggregate_window_tokens
+            );
+            assert!(
+                ssd_kv.max_concurrent_lanes >= 1,
+                "expected max_concurrent_lanes >= 1, got {}",
+                ssd_kv.max_concurrent_lanes
+            );
+            // FP8 index (128 B/blk) + exact F32 scale sidecar (64 B/blk) = 192 B/blk
+            // (25% less resident RAM per token than legacy 256 B/blk BF16-only index).
+            let expected_idx_bytes = 10u64
+                * (ssd_kv.aggregate_window_tokens as u64 / 32)
+                * mlx_core::models::qwen4_exp::ssd_kv::SSD_KV_INDEX_PAGE_BYTES_FP8 as u64;
+            let expected_scale_bytes = 10u64
+                * (ssd_kv.aggregate_window_tokens as u64 / 4)
+                * mlx_core::models::qwen4_exp::ssd_kv::SSD_KV_SCALE_BYTES_PER_BLOCK as u64;
+            assert_eq!(ssd_kv.index_bytes, expected_idx_bytes);
+            assert_eq!(ssd_kv.scale_sidecar_bytes, expected_scale_bytes);
             assert!(
                 ssd_kv.hot_slots_per_layer >= 18_000,
                 "expected >= 18,000 hot slots/layer on 36 GiB + DFlash2, got {}",
@@ -2537,6 +2559,7 @@ fn m3_pro_36gb_qwen4_35b_ssd_kv_reaches_256k_without_stealing_expert_ram() {
             );
             assert!(
                 ssd_kv.index_bytes
+                    + ssd_kv.scale_sidecar_bytes
                     + SSD_KV_WRITE_STAGING_BUDGET_BYTES
                     + u64::from(ssd_kv.hot_slots_per_layer) * 10 * SSD_KV_RECORD_BYTES as u64
                     <= ssd_kv.budget_bytes,
@@ -3040,19 +3063,31 @@ fn ssd_kv_admission_enforces_full_native_query_tile_hot_slot_floor() {
     }
     use mlx_core::engine::memory_plan::{ContextBounds, LanePlan, PoolPlan};
     use mlx_core::models::qwen4_exp::ssd_kv::{
-        SSD_KV_INDEX_PAGE_BYTES, SSD_KV_INDEX_ROWS_PER_PAGE, SSD_KV_MAX_CONTEXT_TOKENS,
-        SSD_KV_PAGE_TOKENS, SSD_KV_RECORD_BYTES, SSD_KV_WRITE_STAGING_BUDGET_BYTES,
+        SSD_KV_INDEX_PAGE_BYTES_BF16, SSD_KV_INDEX_PAGE_BYTES_FP8, SSD_KV_INDEX_ROWS_PER_PAGE,
+        SSD_KV_MAX_CONTEXT_TOKENS, SSD_KV_PAGE_TOKENS, SSD_KV_RECORD_BYTES,
+        SSD_KV_SCALE_BYTES_PER_BLOCK, SSD_KV_WRITE_STAGING_BUDGET_BYTES,
+        default_ssd_kv_index_dtype,
     };
 
     let _ssd_on = scoped_ssd_kv_override(Some(true));
 
+    // Updated for Phase 2.3B pricing: resident metadata per 4-token block is
+    // FP8 index (128 B/blk = 1,024 B/page) + exact F32 scale sidecar (64 B/blk)
+    // = 192 B/blk (or 256 + 64 = 320 B/blk when BF16 index is forced).
     let pool_for_hot_slots = |c: &Config, target_slots: u32| -> PoolPlan {
         let num_layers = full_attention_layers(c) as u64;
         let max_logical_blocks = SSD_KV_MAX_CONTEXT_TOKENS.div_ceil(SSD_KV_PAGE_TOKENS as u32);
         let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE as u32);
-        let index_bytes = num_layers * u64::from(num_idx_pages) * SSD_KV_INDEX_PAGE_BYTES as u64;
+        let index_page_bytes = match default_ssd_kv_index_dtype() {
+            mlx_paged_attn::metal::MetalDtype::Fp8E4M3 => SSD_KV_INDEX_PAGE_BYTES_FP8 as u64,
+            _ => SSD_KV_INDEX_PAGE_BYTES_BF16 as u64,
+        };
+        let index_bytes = num_layers * u64::from(num_idx_pages) * index_page_bytes;
+        let scale_bytes =
+            num_layers * u64::from(max_logical_blocks) * SSD_KV_SCALE_BYTES_PER_BLOCK as u64;
         let bytes_per_slot_all_layers = num_layers * SSD_KV_RECORD_BYTES as u64;
         let budget_bytes = index_bytes
+            + scale_bytes
             + SSD_KV_WRITE_STAGING_BUDGET_BYTES
             + u64::from(target_slots) * bytes_per_slot_all_layers;
         PoolPlan {
@@ -3113,6 +3148,142 @@ fn ssd_kv_admission_enforces_full_native_query_tile_hot_slot_floor() {
     let resolved_16 = SsdKvPlan::resolve(&c16, &pool_16_ok, false, true, None, true)
         .expect("16-head config must admit hot_slots=2052");
     assert_eq!(resolved_16.hot_slots_per_layer, 2_052);
+}
+
+/// Phase 2.3B: Verify `SsdKvPlan::resolve` FP8 (`128 B/blk`) + exact F32 scale
+/// sidecar (`64 B/blk`) = `192 B/blk` pricing (25% less than legacy `256 B/blk`
+/// BF16-only), BF16 override pricing (`320 B/blk`), multi-sequence
+/// `aggregate_window_tokens` slab rounding and scaling up to 1M tokens, and
+/// `max_concurrent_lanes = (hot_slots / (topk + 4)).clamp(1, MAX_LANES)`.
+#[test]
+fn ssd_kv_plan_fp8_index_scale_sidecar_and_aggregate_capacity() {
+    if !mlx_core::accelerator::host_has_metal() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    use mlx_core::engine::memory_plan::{ContextBounds, LanePlan, PoolPlan};
+    use mlx_core::models::qwen4_exp::MAX_LANES;
+    use mlx_core::models::qwen4_exp::ssd_kv::{
+        SSD_KV_INDEX_PAGE_BYTES_BF16, SSD_KV_INDEX_PAGE_BYTES_FP8, SSD_KV_MAX_AGGREGATE_TOKENS,
+        SSD_KV_MAX_CONTEXT_TOKENS, SSD_KV_RECORD_BYTES, SSD_KV_SCALE_BYTES_PER_BLOCK,
+        SSD_KV_SLAB_BLOCKS, SSD_KV_WRITE_STAGING_BUDGET_BYTES, scoped_ssd_kv_index_fp8_override,
+    };
+
+    let _ssd_on = scoped_ssd_kv_override(Some(true));
+    let c = qwen4_35b_ud_q4_k_xl_config();
+    let num_layers = full_attention_layers(&c) as u64;
+    let topk = c.indexer_budget / c.indexer_compress_ratio;
+    let make_pool = |budget_bytes: u64| PoolPlan {
+        max_blocks: 1,
+        runway_blocks: 1,
+        initial_blocks: 1,
+        bytes_per_block: budget_bytes,
+        lane: LanePlan {
+            window: ContextBounds {
+                window: SSD_KV_MAX_CONTEXT_TOKENS,
+                resident: 65_536,
+            },
+            lane_bytes: 0,
+            extent_pages: 1,
+            capacity_pages: 1,
+            kv_bytes: budget_bytes,
+            transient_bytes: 0,
+            minimum_bytes: 0,
+        },
+        lanes: MAX_LANES as u32,
+    };
+
+    // 1. Tight 256K pool (`min_slabs = 256`): FP8 uses 80 MiB index + 40 MiB scales = 120 MiB
+    //    (25% less than legacy 160 MiB BF16-only), yielding strictly more hot slots than BF16.
+    let tight_budget = 260 * MIB;
+    let fp8_tight = {
+        let _fp8 = scoped_ssd_kv_index_fp8_override(Some(true));
+        SsdKvPlan::resolve(&c, &make_pool(tight_budget), false, true, None, true)
+            .expect("FP8 tight budget must resolve")
+    };
+    assert_eq!(fp8_tight.virtual_window_tokens, SSD_KV_MAX_CONTEXT_TOKENS);
+    assert_eq!(
+        fp8_tight.aggregate_window_tokens,
+        SSD_KV_MAX_CONTEXT_TOKENS as usize
+    );
+    assert_eq!(fp8_tight.index_bytes, 80 * MIB);
+    assert_eq!(fp8_tight.scale_sidecar_bytes, 40 * MIB);
+    assert_eq!(
+        fp8_tight.index_bytes + fp8_tight.scale_sidecar_bytes,
+        120 * MIB
+    );
+    assert_eq!(
+        fp8_tight.max_concurrent_lanes,
+        (fp8_tight.hot_slots_per_layer as usize / (topk + 4)).clamp(1, MAX_LANES)
+    );
+
+    // 2. BF16 override on the same 260 MiB tight pool cannot fit (needs 200 MiB meta + 16 MiB
+    //    staging + 81 MiB min hot slots > 260 MiB); on 320 MiB it resolves with 160 MiB index
+    //    + 40 MiB scales and fewer hot slots than FP8.
+    let med_budget = 340 * MIB;
+    let (fp8_med, bf16_med) = {
+        let fp8 = {
+            let _fp8 = scoped_ssd_kv_index_fp8_override(Some(true));
+            SsdKvPlan::resolve(&c, &make_pool(med_budget), false, true, None, true)
+                .expect("FP8 340 MiB must resolve")
+        };
+        let bf16 = {
+            let _bf16 = scoped_ssd_kv_index_fp8_override(Some(false));
+            SsdKvPlan::resolve(&c, &make_pool(med_budget), false, true, None, true)
+                .expect("BF16 340 MiB must resolve")
+        };
+        (fp8, bf16)
+    };
+    assert_eq!(
+        bf16_med.index_bytes,
+        num_layers
+            * (bf16_med.aggregate_window_tokens as u64 / 32)
+            * SSD_KV_INDEX_PAGE_BYTES_BF16 as u64
+    );
+    assert_eq!(
+        fp8_med.index_bytes,
+        num_layers
+            * (fp8_med.aggregate_window_tokens as u64 / 32)
+            * SSD_KV_INDEX_PAGE_BYTES_FP8 as u64
+    );
+    assert!(
+        fp8_med.hot_slots_per_layer > bf16_med.hot_slots_per_layer,
+        "FP8 index must leave strictly more hot slots than BF16 ({} vs {})",
+        fp8_med.hot_slots_per_layer,
+        bf16_med.hot_slots_per_layer
+    );
+
+    // 3. Generous budget scales `aggregate_window_tokens` cleanly up to 1M tokens
+    //    (multiple of `SSD_KV_SLAB_BLOCKS * 4 = 1024`) while preserving 256K per sequence.
+    let big_budget = 6 * GIB;
+    let fp8_big = {
+        let _fp8 = scoped_ssd_kv_index_fp8_override(Some(true));
+        SsdKvPlan::resolve(&c, &make_pool(big_budget), false, true, None, true)
+            .expect("FP8 6 GiB must resolve")
+    };
+    assert_eq!(fp8_big.virtual_window_tokens, SSD_KV_MAX_CONTEXT_TOKENS);
+    assert_eq!(
+        fp8_big.aggregate_window_tokens,
+        SSD_KV_MAX_AGGREGATE_TOKENS as usize
+    );
+    assert!(
+        fp8_big
+            .aggregate_window_tokens
+            .is_multiple_of(SSD_KV_SLAB_BLOCKS * 4)
+    );
+    assert_eq!(fp8_big.max_concurrent_lanes, MAX_LANES);
+    assert_eq!(
+        fp8_big.scale_sidecar_bytes,
+        num_layers
+            * (fp8_big.aggregate_window_tokens as u64 / 4)
+            * SSD_KV_SCALE_BYTES_PER_BLOCK as u64
+    );
+    assert!(
+        fp8_big.index_bytes
+            + fp8_big.scale_sidecar_bytes
+            + SSD_KV_WRITE_STAGING_BUDGET_BYTES
+            + u64::from(fp8_big.hot_slots_per_layer) * num_layers * SSD_KV_RECORD_BYTES as u64
+            <= fp8_big.budget_bytes
+    );
 }
 
 #[test]
@@ -3292,19 +3463,24 @@ fn nvfp4_kv_format_respects_exact_and_strict_precision_plans() {
 fn qwen4_lane_ceiling_and_plan_max_lanes_scale_by_memory_tier_and_budget() {
     use mlx_core::models::qwen4_exp::{
         HIGH_RAM_LANES_PHYSICAL_BYTES, LANES, MAX_LANES, lane_ceiling_for,
+        load_plan::AUTO_HIGH_LANES_MIN_MAX_MEMORY_BYTES,
     };
 
     assert_eq!(LANES, 4);
     assert_eq!(MAX_LANES, 8);
-    assert_eq!(HIGH_RAM_LANES_PHYSICAL_BYTES, 96 * GIB);
+    assert_eq!(HIGH_RAM_LANES_PHYSICAL_BYTES, 64 * GIB);
+    assert_eq!(AUTO_HIGH_LANES_MIN_MAX_MEMORY_BYTES, 48 * GIB);
 
-    // Host-tier ceiling: <= 64 GiB stays at 4; >= 96 GiB Metal unlocks 8; CUDA/CPU stay at 4.
+    // Host-tier ceiling: < 64 GiB stays at 4; >= 64 GiB Metal unlocks 8; CUDA/CPU stay at 4.
     assert_eq!(lane_ceiling_for(Some(32 * GIB), true, None), 4);
-    assert_eq!(lane_ceiling_for(Some(64 * GIB), true, None), 4);
+    assert_eq!(lane_ceiling_for(Some(36 * GIB), true, None), 4);
+    assert_eq!(lane_ceiling_for(Some(48 * GIB), true, None), 4);
+    assert_eq!(lane_ceiling_for(Some(64 * GIB), true, None), 8);
     assert_eq!(lane_ceiling_for(Some(96 * GIB), true, None), 8);
     assert_eq!(lane_ceiling_for(Some(128 * GIB), true, None), 8);
     assert_eq!(lane_ceiling_for(Some(192 * GIB), true, None), 8);
     assert_eq!(lane_ceiling_for(None, true, None), 4);
+    assert_eq!(lane_ceiling_for(Some(64 * GIB), false, None), 4);
     assert_eq!(lane_ceiling_for(Some(128 * GIB), false, None), 4);
 
     // Explicit `MLX_QWEN4_MAX_LANES` override clamps to 1..=8 on Metal and 1..=4 on CUDA/CPU.
@@ -3325,23 +3501,26 @@ fn qwen4_lane_ceiling_and_plan_max_lanes_scale_by_memory_tier_and_budget() {
         kept_taps: 150 * MIB,
     };
 
-    // 1. 64 GiB Mac (working_set ~48 GiB, Qwen4-35B ~22 GiB active): ceiling=4 -> stays at 4.
+    // 1. 64 GiB Mac (working_set ~48 GiB, Qwen4-35B ~22 GiB active): ceiling=8 and ample
+    //    headroom unlock all 8 lanes; 36 GiB Mac stays at 4 lanes.
     let live_64 = LiveMemory {
         working_set_bytes: 48 * GIB,
         active_bytes: 22 * GIB,
         registered_pool_bytes: 0,
     };
-    let plan_64 = plan_engine(
-        "Qwen4Exp",
-        &c35b,
-        live_64,
-        0,
-        None,
-        false,
-        true,
-        draft,
-        states_reserve(&c35b, false, 65_536),
-    )
+    let plan_64 = memory::with_tiled_metal_prefill_scratch(true, || {
+        plan_engine(
+            "Qwen4Exp",
+            &c35b,
+            live_64,
+            0,
+            None,
+            false,
+            true,
+            draft,
+            states_reserve(&c35b, false, 65_536),
+        )
+    })
     .expect("64 GiB 35B plan must succeed");
     assert_eq!(
         plan_max_lanes(
@@ -3352,8 +3531,20 @@ fn qwen4_lane_ceiling_and_plan_max_lanes_scale_by_memory_tier_and_budget() {
             lane_ceiling_for(Some(64 * GIB), true, None),
             false,
         ),
+        8,
+        "64 GiB host with Qwen4-35B headroom must unlock 8 lanes"
+    );
+    assert_eq!(
+        plan_max_lanes(
+            &c35b,
+            &plan_64,
+            draft,
+            false,
+            lane_ceiling_for(Some(36 * GIB), true, None),
+            false,
+        ),
         4,
-        "64 GiB host must stay at 4 lanes"
+        "36 GiB host must stay at 4 lanes"
     );
 
     // 2. 128 GiB Mac (working_set ~96 GiB): both Qwen4-35B (~22 GiB) and
@@ -3418,7 +3609,7 @@ fn qwen4_lane_ceiling_and_plan_max_lanes_scale_by_memory_tier_and_budget() {
         "128 GiB Mac with ample headroom must unlock 8 lanes for Flash-Next"
     );
 
-    // 3. 128 GiB Mac with tight explicit `--max-memory 32 GiB` (< 64 GiB) stays safely at 4.
+    // 3. Tight explicit `--max-memory 32 GiB` (< 48 GiB) stays safely at 4 on 128 GiB hosts.
     let plan_128_tight_cap = plan_engine(
         "Qwen4Exp",
         &c35b,
@@ -3441,7 +3632,7 @@ fn qwen4_lane_ceiling_and_plan_max_lanes_scale_by_memory_tier_and_budget() {
             false,
         ),
         4,
-        "tight --max-memory (< 64 GiB) on 128 GiB host must stay safely at 4 lanes"
+        "tight --max-memory (< 48 GiB) on 128 GiB host must stay safely at 4 lanes"
     );
 
     // 4. 128 GiB Mac with `--max-memory 69 GiB` on 65 GiB Flash-Next (tight post-transient
@@ -3599,6 +3790,220 @@ fn qwen4_lane_ceiling_and_plan_max_lanes_scale_by_memory_tier_and_budget() {
 }
 
 #[test]
+fn qwen4_35b_draft_price_next_attn_mix_and_64gb_eight_lane_unlock() {
+    use mlx_core::models::qwen4_exp::lane_ceiling_for;
+
+    let c35b = qwen4_35b_ud_q4_k_xl_config();
+    let cfn = int8_config();
+    let draft_cfg = qwen4_35b_draft_config();
+    assert!(mlx_core::models::qwen4_exp::decoder::draft_reads_next_mix(
+        &c35b
+    ));
+    assert!(!mlx_core::models::qwen4_exp::decoder::draft_reads_next_mix(
+        &cfn
+    ));
+
+    // Exact `DraftPrice::of` accounting for `Qwen4-35B-A3B` (`NextAttnMix`, 5 taps,
+    // `hidden = 2048`, `sliding_window = 2048`, `5L/2KV/128D` draft ring with
+    // `DFLASH2_DRAFT_PROPOSALS = 7` -> `2048 + 7 + 1 = 2056` ring rows):
+    // - `ring = 5 * 2 * 2 * 128 * 2 * 2056 = 10,526,720 B` (~10.04 MiB)
+    // - `kept_taps = 5 * (2047 + min(pass, 1024)) * 2048 * 2 = 62,894,080 B` (~59.98 MiB)
+    // - At `chunk = 4096` (>= 64 GiB Metal): `pass_taps = 5 * 4096 * 2048 * 2 = 83,886,080 B` (80 MiB),
+    //   `lane() = 157,306,880 B` (~150.02 MiB; down 300 MiB from 450 MiB).
+    let expected_ring = 5u64 * 2 * 2 * 128 * 2 * (2048 + 7 + 1);
+    let expected_kept = 5u64 * (2047 + 1024) * 2048 * 2;
+    assert_eq!(expected_ring, 10_526_720);
+    assert_eq!(expected_kept, 62_894_080);
+
+    let price_35b = if std::env::var_os("MLX_QWEN4_PREFILL_CHUNK").is_none()
+        && mlx_core::accelerator::host_has_metal()
+        && !mlx_core::accelerator::cuda_ops_available()
+    {
+        let _host_64 = memory::scoped_test_host(memory::HostMemory {
+            physical: 64 * GIB,
+            free: 40 * GIB,
+            ..Default::default()
+        });
+        let _ignore = memory::scoped_ignore_other_apps_host_memory(true);
+        assert_eq!(mlx_core::models::qwen4_exp::prefill_chunk_for(&c35b), 4096);
+        let p = DraftPrice::of(&c35b, &draft_cfg, 1_100_000_000);
+        assert_eq!(p.ring, expected_ring);
+        assert_eq!(p.pass_taps, 80 * MIB);
+        assert_eq!(p.kept_taps, expected_kept);
+        assert_eq!(p.lane(), expected_ring + 80 * MIB + expected_kept);
+        assert_eq!(p.lane(), 157_306_880);
+        p
+    } else {
+        let p = DraftPrice::of(&c35b, &draft_cfg, 1_100_000_000);
+        assert_eq!(p.ring, expected_ring);
+        assert_eq!(p.kept_taps, expected_kept);
+        p
+    };
+
+    // On < 64 GiB Metal host (`chunk = 1024`), `NextAttnMix` still prices 1 stream
+    // (`20 MiB` `pass_taps`) and identical `kept_taps`.
+    if std::env::var_os("MLX_QWEN4_PREFILL_CHUNK").is_none()
+        && mlx_core::accelerator::host_has_metal()
+        && !mlx_core::accelerator::cuda_ops_available()
+    {
+        let _host_36 = memory::scoped_test_host(memory::HostMemory {
+            physical: 36 * GIB,
+            free: 20 * GIB,
+            ..Default::default()
+        });
+        let _ignore = memory::scoped_ignore_other_apps_host_memory(true);
+        assert_eq!(mlx_core::models::qwen4_exp::prefill_chunk_for(&c35b), 1024);
+        let p36 = DraftPrice::of(&c35b, &draft_cfg, 1_100_000_000);
+        assert_eq!(p36.ring, expected_ring);
+        assert_eq!(p36.pass_taps, 20 * MIB);
+        assert_eq!(p36.kept_taps, expected_kept);
+        assert_eq!(p36.lane(), expected_ring + 20 * MIB + expected_kept);
+    }
+
+    // 64 GiB Mac (`ws = 48 GiB`, Metal) lane-unlock matrix with production
+    // tiled Metal prefill scratch and `Margin::Ledger`:
+    let _host_64 = memory::scoped_test_host(memory::HostMemory {
+        physical: 64 * GIB,
+        free: 40 * GIB,
+        ..Default::default()
+    });
+    let _ignore = memory::scoped_ignore_other_apps_host_memory(true);
+    let ceil_64 = lane_ceiling_for(Some(64 * GIB), true, None);
+    let ceil_36 = lane_ceiling_for(Some(36 * GIB), true, None);
+    assert_eq!(ceil_64, 8);
+    assert_eq!(ceil_36, 4);
+    let margin = mlx_core::engine::memory_plan::Margin::Ledger;
+
+    memory::with_tiled_metal_prefill_scratch(true, || {
+        // 1. 64 GiB Mac + Qwen4-35B-A3B UD-Q4_K_XL (~22 GiB active + draft) -> 8 lanes
+        //    (both default and explicit `--max-memory 48 GiB`).
+        let live_64_q4 = LiveMemory {
+            working_set_bytes: 48 * GIB,
+            active_bytes: 22 * GIB + price_35b.weights,
+            registered_pool_bytes: 0,
+        };
+        for max_mem in [None, Some(48 * GIB)] {
+            let plan = plan_engine_with_margin(
+                "Qwen4Exp",
+                &c35b,
+                live_64_q4,
+                0,
+                max_mem,
+                false,
+                true,
+                price_35b,
+                states_reserve(&c35b, false, 65_536),
+                margin,
+            )
+            .expect("64 GiB UD-Q4_K_XL plan must succeed");
+            assert_eq!(
+                plan_max_lanes(&c35b, &plan, price_35b, false, ceil_64, false),
+                8,
+                "64 GiB Mac + Qwen4-35B UD-Q4_K_XL (max_mem={max_mem:?}) must unlock 8 lanes"
+            );
+        }
+
+        // 2. 64 GiB Mac + Qwen4-35B-A3B UD-Q6_K (~27.7 GiB active incl. draft + ~0.9 GiB mmproj) -> 8 lanes.
+        let inv_q6 = qwen4_35b_ud_q6_k_inventory(&c35b, false, true);
+        let active_q6 = inv_q6.store_fixed_bytes + inv_q6.experts.all + price_35b.weights;
+        let live_64_q6 = LiveMemory {
+            working_set_bytes: 48 * GIB,
+            active_bytes: active_q6,
+            registered_pool_bytes: 0,
+        };
+        let plan_64_q6 = plan_engine_with_margin(
+            "Qwen4Exp",
+            &c35b,
+            live_64_q6,
+            inv_q6.vision_bytes,
+            None,
+            false,
+            true,
+            price_35b,
+            states_reserve(&c35b, false, 65_536),
+            margin,
+        )
+        .expect("64 GiB UD-Q6_K plan must succeed");
+        assert_eq!(
+            plan_max_lanes(&c35b, &plan_64_q6, price_35b, false, ceil_64, false),
+            8,
+            "64 GiB Mac + Qwen4-35B UD-Q6_K must unlock 8 lanes"
+        );
+
+        // 3. 36 GiB Mac + Qwen4-35B-A3B -> stays at 4 lanes.
+        let live_36_q4 = LiveMemory {
+            working_set_bytes: 27 * GIB,
+            active_bytes: 22 * GIB + price_35b.weights,
+            registered_pool_bytes: 0,
+        };
+        let plan_36_q4 = plan_engine_with_margin(
+            "Qwen4Exp",
+            &c35b,
+            live_36_q4,
+            0,
+            None,
+            false,
+            true,
+            price_35b,
+            states_reserve(&c35b, false, 65_536),
+            margin,
+        )
+        .expect("36 GiB UD-Q4_K_XL plan must succeed");
+        assert_eq!(
+            plan_max_lanes(&c35b, &plan_36_q4, price_35b, false, ceil_36, false),
+            4,
+            "36 GiB Mac + Qwen4-35B must stay at 4 lanes"
+        );
+
+        // 4. 64 GiB Mac + tight `--max-memory 32 GiB` (< 48 GiB) -> stays at 4 lanes.
+        let plan_64_tight_cap = plan_engine_with_margin(
+            "Qwen4Exp",
+            &c35b,
+            live_64_q4,
+            0,
+            Some(32 * GIB),
+            false,
+            true,
+            price_35b,
+            states_reserve(&c35b, false, 65_536),
+            margin,
+        )
+        .expect("64 GiB UD-Q4_K_XL with 32 GiB max-memory must succeed");
+        assert_eq!(
+            plan_max_lanes(&c35b, &plan_64_tight_cap, price_35b, false, ceil_64, false),
+            4,
+            "64 GiB Mac with tight --max-memory 32 GiB must stay at 4 lanes"
+        );
+
+        // 5. 64 GiB Mac + tight Flash-Next dynamic headroom -> steps down to 4 lanes.
+        let fn_draft = DraftPrice::of(&cfn, &flash_next_draft_config(), 547_000_000);
+        let live_64_fn_tight = LiveMemory {
+            working_set_bytes: 48 * GIB,
+            active_bytes: 44 * GIB,
+            registered_pool_bytes: 0,
+        };
+        let plan_64_fn_tight = plan_engine_with_margin(
+            "Qwen4Exp",
+            &cfn,
+            live_64_fn_tight,
+            0,
+            None,
+            false,
+            true,
+            fn_draft,
+            states_reserve(&cfn, false, 65_536),
+            margin,
+        )
+        .expect("64 GiB tight Flash-Next plan must succeed");
+        assert_eq!(
+            plan_max_lanes(&cfn, &plan_64_fn_tight, fn_draft, false, ceil_64, false),
+            4,
+            "64 GiB Mac with tight Flash-Next budget must step down to 4 lanes"
+        );
+    });
+}
+
+#[test]
 fn fit_initial_pool_plan_falls_back_to_runway_blocks_when_upfront_exceeds_resident_budget() {
     use mlx_core::models::qwen4_exp::load_plan::{
         check_initial_pool_resident_budget, fit_initial_pool_plan,
@@ -3661,51 +4066,6 @@ fn fit_initial_pool_plan_falls_back_to_runway_blocks_when_upfront_exceeds_reside
     assert_eq!(stepped.runway_blocks, pool.runway_blocks);
     assert_eq!(stepped.max_blocks, pool.max_blocks);
 }
-
-#[test]
-fn fit_initial_pool_plan_clamps_to_runway_blocks_when_zero_copy_cuda_vmm_active() {
-    use mlx_core::models::qwen4_exp::load_plan::fit_initial_pool_plan_with_zero_copy_vmm;
-
-    let cfn = int8_config();
-    let live_128_fn = LiveMemory {
-        working_set_bytes: 96 * GIB,
-        active_bytes: 65 * GIB,
-        registered_pool_bytes: 0,
-    };
-    let plan = plan_engine(
-        "Qwen4Exp",
-        &cfn,
-        live_128_fn,
-        0,
-        None,
-        false,
-        true,
-        DraftPrice::default(),
-        states_reserve(&cfn, false, 65_536),
-    )
-    .expect("128 GiB Flash-Next plan must succeed");
-    let pool = plan.pool.expect("plan has pool");
-    assert!(
-        pool.initial_blocks > pool.runway_blocks,
-        "MemoryPlan::evaluate must still scale initial_blocks ({}) above runway_blocks ({})",
-        pool.initial_blocks,
-        pool.runway_blocks
-    );
-
-    // Non-VMM (Metal / legacy CUDA) keeps scaled `initial_blocks`.
-    let non_vmm =
-        fit_initial_pool_plan_with_zero_copy_vmm("Qwen4Exp", &cfn, &plan, false).expect("pool");
-    assert_eq!(non_vmm.initial_blocks, pool.initial_blocks);
-
-    // Zero-copy CUDA VMM clamps `initial_blocks` down to `runway_blocks` even
-    // under abundant dynamic budget, preserving `max_blocks` for on-demand growth.
-    let vmm =
-        fit_initial_pool_plan_with_zero_copy_vmm("Qwen4Exp", &cfn, &plan, true).expect("pool");
-    assert_eq!(vmm.initial_blocks, pool.runway_blocks);
-    assert_eq!(vmm.runway_blocks, pool.runway_blocks);
-    assert_eq!(vmm.max_blocks, pool.max_blocks);
-}
-
 const QWEN4_35B_UD_Q6_K_PLE_Q8_0_BYTES: u64 = 21_760_487_424; // 20.266 GiB
 
 /// Real `Qwen4-35B-A3B UD-Q6_K` inventory on macOS:
@@ -5036,4 +5396,48 @@ fn ple_pin_active_memory_jump_between_validation_and_settle_unpins_before_cap_re
         );
         assert!(lowered_plan.dynamic_budget_bytes >= streamed_dec.allowance);
     });
+}
+
+#[test]
+fn fit_initial_pool_plan_clamps_to_runway_blocks_when_zero_copy_cuda_vmm_active() {
+    use mlx_core::models::qwen4_exp::load_plan::fit_initial_pool_plan_with_zero_copy_vmm;
+
+    let cfn = int8_config();
+    let live_128_fn = LiveMemory {
+        working_set_bytes: 96 * GIB,
+        active_bytes: 65 * GIB,
+        registered_pool_bytes: 0,
+    };
+    let plan = plan_engine(
+        "Qwen4Exp",
+        &cfn,
+        live_128_fn,
+        0,
+        None,
+        false,
+        true,
+        DraftPrice::default(),
+        states_reserve(&cfn, false, 65_536),
+    )
+    .expect("128 GiB Flash-Next plan must succeed");
+    let pool = plan.pool.expect("plan has pool");
+    assert!(
+        pool.initial_blocks > pool.runway_blocks,
+        "MemoryPlan::evaluate must still scale initial_blocks ({}) above runway_blocks ({})",
+        pool.initial_blocks,
+        pool.runway_blocks
+    );
+
+    // Non-VMM (Metal / legacy CUDA) keeps scaled `initial_blocks`.
+    let non_vmm =
+        fit_initial_pool_plan_with_zero_copy_vmm("Qwen4Exp", &cfn, &plan, false).expect("pool");
+    assert_eq!(non_vmm.initial_blocks, pool.initial_blocks);
+
+    // Zero-copy CUDA VMM clamps `initial_blocks` down to `runway_blocks` even
+    // under abundant dynamic budget, preserving `max_blocks` for on-demand growth.
+    let vmm =
+        fit_initial_pool_plan_with_zero_copy_vmm("Qwen4Exp", &cfn, &plan, true).expect("pool");
+    assert_eq!(vmm.initial_blocks, pool.runway_blocks);
+    assert_eq!(vmm.runway_blocks, pool.runway_blocks);
+    assert_eq!(vmm.max_blocks, pool.max_blocks);
 }

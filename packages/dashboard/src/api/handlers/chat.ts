@@ -49,7 +49,7 @@ import {
 import type { ChatService } from '../../chat/service.js';
 import { agentTitle } from '../../chat/titles.js';
 import type { ChatMode, ConversationRow } from '../../chat/types.js';
-import { isOwned, readScratchRecordsSync, type ScratchRecord } from '../../chat/work-scratch.js';
+import { readScratchRecordsSync, type ScratchRecord } from '../../chat/work-scratch.js';
 import type { ApiRequest, MainApiContext, WorkerApiContext } from '../context.js';
 import { requireBody } from '../context.js';
 import { ApiError } from '../errors.js';
@@ -79,7 +79,7 @@ function conversationRow(
     mode,
     title: agentTitle(row.title),
     cwd: mode === 'work' ? row.cwd : null,
-    ...(mode === 'work' && isOwned(row.cwd, scratch) ? { noFolder: true as const } : {}),
+    ...(mode === 'work' && scratch.has(row.cwd) ? { noFolder: true as const } : {}),
     modelId: row.model ?? '',
     createdAt: epochOf(row.createdAt),
     updatedAt: epochOf(row.lastActiveAt),

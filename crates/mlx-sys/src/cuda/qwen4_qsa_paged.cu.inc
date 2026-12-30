@@ -13,6 +13,57 @@ __device__ __forceinline__ float pqsa_exp2f(float x) {
   return ptx_ex2_approx_ftz(x);
 }
 
+// Branch-skipped online-softmax tile rescale for m16n8k16 two-row fragments.
+// When `new_m <= m_row` (tile max did not exceed running max, ~90-99% of tiles),
+// skips both `pqsa_exp2f` and the `accO *= alpha` loop (`alpha == 1.0f`).
+// On the first non-empty tile (`l_row == 0.0f`), `accO` is already 0 so both
+// `pqsa_exp2f` and `accO` rescaling are skipped, and empty/masked tiles
+// (`new_m == m_row` even if `-INFINITY`) never evaluate `-INF - (-INF)` NaN.
+template <int ACC_TILES>
+__device__ __forceinline__ void pqsa_online_softmax_rescale(
+    float new_m0,
+    float new_m1,
+    float local_sum0,
+    float local_sum1,
+    float (&accO)[ACC_TILES][4],
+    float& m_row0,
+    float& m_row1,
+    float& l_row0,
+    float& l_row1) {
+  if (new_m0 > m_row0) {
+    if (l_row0 > 0.0f) {
+      const float alpha0 = pqsa_exp2f(m_row0 - new_m0);
+#pragma unroll
+      for (int t = 0; t < ACC_TILES; ++t) {
+        accO[t][0] *= alpha0;
+        accO[t][1] *= alpha0;
+      }
+      l_row0 = fmaf(l_row0, alpha0, local_sum0);
+    } else {
+      l_row0 = local_sum0;
+    }
+    m_row0 = new_m0;
+  } else {
+    l_row0 += local_sum0;
+  }
+  if (new_m1 > m_row1) {
+    if (l_row1 > 0.0f) {
+      const float alpha1 = pqsa_exp2f(m_row1 - new_m1);
+#pragma unroll
+      for (int t = 0; t < ACC_TILES; ++t) {
+        accO[t][2] *= alpha1;
+        accO[t][3] *= alpha1;
+      }
+      l_row1 = fmaf(l_row1, alpha1, local_sum1);
+    } else {
+      l_row1 = local_sum1;
+    }
+    m_row1 = new_m1;
+  } else {
+    l_row1 += local_sum1;
+  }
+}
+
 __device__ __forceinline__ void pqsa_mma_m16n8k16_bf16(
     float& d0, float& d1, float& d2, float& d3,
     unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
@@ -804,8 +855,6 @@ R"cuda(
     const float new_m1 = fmaxf(m_row1, local_max1);
     const float safe_m0 = (new_m0 > -1e20f) ? new_m0 : 0.0f;
     const float safe_m1 = (new_m1 > -1e20f) ? new_m1 : 0.0f;
-    const float alpha0 = (m_row0 > -1e20f) ? pqsa_exp2f(m_row0 - new_m0) : 0.0f;
-    const float alpha1 = (m_row1 > -1e20f) ? pqsa_exp2f(m_row1 - new_m1) : 0.0f;
 
     float local_sum0 = 0.0f;
     float local_sum1 = 0.0f;
@@ -834,17 +883,9 @@ R"cuda(
     local_sum1 += __shfl_xor_sync(0xffffffffu, local_sum1, 1);
     local_sum1 += __shfl_xor_sync(0xffffffffu, local_sum1, 2);
 
-#pragma unroll
-    for (int t = 0; t < 32; ++t) {
-      accO[t][0] *= alpha0;
-      accO[t][1] *= alpha0;
-      accO[t][2] *= alpha1;
-      accO[t][3] *= alpha1;
-    }
-    l_row0 = l_row0 * alpha0 + local_sum0;
-    l_row1 = l_row1 * alpha1 + local_sum1;
-    m_row0 = new_m0;
-    m_row1 = new_m1;
+    pqsa_online_softmax_rescale<32>(
+        new_m0, new_m1, local_sum0, local_sum1,
+        accO, m_row0, m_row1, l_row0, l_row1);
 
     if constexpr (!IS_NVFP4) ptx_cp_wait<0>();
     __syncthreads();
@@ -1947,8 +1988,6 @@ R"cuda(
       const float new_m1 = fmaxf(m_row1, local_max1);
       const float safe_m0 = (new_m0 > -1e20f) ? new_m0 : 0.0f;
       const float safe_m1 = (new_m1 > -1e20f) ? new_m1 : 0.0f;
-      const float alpha0 = (m_row0 > -1e20f) ? pqsa_exp2f(m_row0 - new_m0) : 0.0f;
-      const float alpha1 = (m_row1 > -1e20f) ? pqsa_exp2f(m_row1 - new_m1) : 0.0f;
 
       float local_sum0 = 0.0f, local_sum1 = 0.0f;
 #pragma unroll
@@ -1974,17 +2013,9 @@ R"cuda(
       local_sum1 += __shfl_xor_sync(0xffffffffu, local_sum1, 1);
       local_sum1 += __shfl_xor_sync(0xffffffffu, local_sum1, 2);
 
-#pragma unroll
-      for (int t = 0; t < 32; ++t) {
-        accO[t][0] *= alpha0;
-        accO[t][1] *= alpha0;
-        accO[t][2] *= alpha1;
-        accO[t][3] *= alpha1;
-      }
-      l_row0 = l_row0 * alpha0 + local_sum0;
-      l_row1 = l_row1 * alpha1 + local_sum1;
-      m_row0 = new_m0;
-      m_row1 = new_m1;
+      pqsa_online_softmax_rescale<32>(
+          new_m0, new_m1, local_sum0, local_sum1,
+          accO, m_row0, m_row1, l_row0, l_row1);
     }
 
     if constexpr (!IS_NVFP4) ptx_cp_wait<0>();
@@ -2130,8 +2161,6 @@ R"cuda(
       const float new_m1 = fmaxf(m_row1, local_max1);
       const float safe_m0 = (new_m0 > -1e20f) ? new_m0 : 0.0f;
       const float safe_m1 = (new_m1 > -1e20f) ? new_m1 : 0.0f;
-      const float alpha0 = (m_row0 > -1e20f) ? pqsa_exp2f(m_row0 - new_m0) : 0.0f;
-      const float alpha1 = (m_row1 > -1e20f) ? pqsa_exp2f(m_row1 - new_m1) : 0.0f;
 
       const float p00 = pqsa_exp2f(s00 - safe_m0), p01 = pqsa_exp2f(s01 - safe_m0);
       const float p10 = pqsa_exp2f(s02 - safe_m1), p11 = pqsa_exp2f(s03 - safe_m1);
@@ -2148,17 +2177,9 @@ R"cuda(
       const unsigned int pf2 = pqsa_pack_bf16x2(p02, p03);
       const unsigned int pf3 = pqsa_pack_bf16x2(p12, p13);
 
-#pragma unroll
-      for (int t = 0; t < 32; ++t) {
-        accO[t][0] *= alpha0;
-        accO[t][1] *= alpha0;
-        accO[t][2] *= alpha1;
-        accO[t][3] *= alpha1;
-      }
-      l_row0 = l_row0 * alpha0 + local_sum0;
-      l_row1 = l_row1 * alpha1 + local_sum1;
-      m_row0 = new_m0;
-      m_row1 = new_m1;
+      pqsa_online_softmax_rescale<32>(
+          new_m0, new_m1, local_sum0, local_sum1,
+          accO, m_row0, m_row1, l_row0, l_row1);
 
 #pragma unroll
       for (int dt = 0; dt < 16; ++dt) {
@@ -2499,8 +2520,6 @@ R"cuda(
     const float new_m1 = fmaxf(m_row1, local_max1);
     const float safe_m0 = (new_m0 > -1e20f) ? new_m0 : 0.0f;
     const float safe_m1 = (new_m1 > -1e20f) ? new_m1 : 0.0f;
-    const float alpha0 = (m_row0 > -1e20f) ? pqsa_exp2f(m_row0 - new_m0) : 0.0f;
-    const float alpha1 = (m_row1 > -1e20f) ? pqsa_exp2f(m_row1 - new_m1) : 0.0f;
 
     const float p00 = pqsa_exp2f(s00 - safe_m0), p01 = pqsa_exp2f(s01 - safe_m0);
     const float p10 = pqsa_exp2f(s02 - safe_m1), p11 = pqsa_exp2f(s03 - safe_m1);
@@ -2517,17 +2536,9 @@ R"cuda(
     const unsigned int pf2 = pqsa_pack_bf16x2(p02, p03);
     const unsigned int pf3 = pqsa_pack_bf16x2(p12, p13);
 
-#pragma unroll
-    for (int t = 0; t < 32; ++t) {
-      accO[t][0] *= alpha0;
-      accO[t][1] *= alpha0;
-      accO[t][2] *= alpha1;
-      accO[t][3] *= alpha1;
-    }
-    l_row0 = l_row0 * alpha0 + local_sum0;
-    l_row1 = l_row1 * alpha1 + local_sum1;
-    m_row0 = new_m0;
-    m_row1 = new_m1;
+    pqsa_online_softmax_rescale<32>(
+        new_m0, new_m1, local_sum0, local_sum1,
+        accO, m_row0, m_row1, l_row0, l_row1);
 
     if constexpr (!IS_NVFP4) ptx_cp_wait<0>();
     __syncwarp();
@@ -3487,8 +3498,6 @@ R"cuda(
 
     const float new_m0 = fmaxf(m_row0, local_max0);
     const float new_m1 = fmaxf(m_row1, local_max1);
-    const float alpha0 = (m_row0 > -1e20f) ? pqsa_exp2f(m_row0 - new_m0) : 0.0f;
-    const float alpha1 = (m_row1 > -1e20f) ? pqsa_exp2f(m_row1 - new_m1) : 0.0f;
 
     float local_sum0 = 0.0f;
     float local_sum1 = 0.0f;
@@ -3517,17 +3526,9 @@ R"cuda(
     local_sum1 += __shfl_xor_sync(0xffffffffu, local_sum1, 1);
     local_sum1 += __shfl_xor_sync(0xffffffffu, local_sum1, 2);
 
-#pragma unroll
-    for (int t = 0; t < 8; ++t) {
-      accO[t][0] *= alpha0;
-      accO[t][1] *= alpha0;
-      accO[t][2] *= alpha1;
-      accO[t][3] *= alpha1;
-    }
-    l_row0 = l_row0 * alpha0 + local_sum0;
-    l_row1 = l_row1 * alpha1 + local_sum1;
-    m_row0 = new_m0;
-    m_row1 = new_m1;
+    pqsa_online_softmax_rescale<8>(
+        new_m0, new_m1, local_sum0, local_sum1,
+        accO, m_row0, m_row1, l_row0, l_row1);
 
 #pragma unroll
     for (int ks = 0; ks < 2; ++ks) {
