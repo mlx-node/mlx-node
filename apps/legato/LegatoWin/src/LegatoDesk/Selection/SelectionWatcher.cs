@@ -59,6 +59,7 @@ public sealed class SelectionWatcher : ISelectionWatcher
 
     private SelectionKey? _knownKey;
     private bool _isShown;
+    private bool _pendingResetOnly;
     private long _turn;
     private long _suppressUntilTick;
 
@@ -94,6 +95,7 @@ public sealed class SelectionWatcher : ISelectionWatcher
             {
                 _knownKey = null;
                 _isShown = false;
+                _pendingResetOnly = false;
             }
             _pointerIsDown = false;
             _clickCount = 0;
@@ -166,6 +168,7 @@ public sealed class SelectionWatcher : ISelectionWatcher
             _turn++;
             _isShown = false;
             _knownKey = null;
+            _pendingResetOnly = false;
         }
 
         var tid = _hookThreadId;
@@ -424,7 +427,11 @@ public sealed class SelectionWatcher : ISelectionWatcher
     private void ScheduleRead(int delayMs, bool resetKnownOnly)
     {
         long mine;
-        lock (_turnLock) mine = ++_turn;
+        lock (_turnLock)
+        {
+            mine = ++_turn;
+            _pendingResetOnly = resetKnownOnly;
+        }
         var source = _selectionSource;
         if (source is null) return;
 
@@ -456,6 +463,7 @@ public sealed class SelectionWatcher : ISelectionWatcher
                 lock (_turnLock)
                 {
                     if (!_isWatching || _turn != mine) return;
+                    _pendingResetOnly = false;
                     if (detected is null)
                     {
                         _knownKey = null;
@@ -496,6 +504,11 @@ public sealed class SelectionWatcher : ISelectionWatcher
         lock (_turnLock)
         {
             _turn++;
+            if (_pendingResetOnly)
+            {
+                _pendingResetOnly = false;
+                _knownKey = null;
+            }
             shouldDismiss = _isShown;
             _isShown = false;
         }
