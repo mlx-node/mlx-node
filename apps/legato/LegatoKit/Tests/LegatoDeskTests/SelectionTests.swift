@@ -64,7 +64,7 @@
             now: { [mac] in mac.time }, presses: { [mac] in mac.presses },
             isCommandDown: { [mac] in mac.isCommandDown }), electron: { [mac] _ in mac.electron }),
         clipboard: mac.fake.clipboard,
-        pace: .init(answer: .seconds(5), focus: time, tick: .milliseconds(5)))
+        pace: .init(answer: .seconds(5), focus: time, tick: .milliseconds(5), again: .milliseconds(5)))
     }
 
     func problem(isAsked: Bool) async -> SelectionProblem? {
@@ -227,6 +227,41 @@
         try? await Task.sleep(for: .milliseconds(5))
       }
       // A second time would tell VS Code that a screen reader is there.
+      #expect(desk.root.state.withLock(\.switched) == ["AXManualAccessibility"])
+    }
+
+    /// It comes to the front some time before it answers, and a person can stay in it from then on.
+    @Test func anAppThatOnlyStartsIsAskedUntilItAnswers() async {
+      let desk = Desk(FakeField())
+      desk.mac.electron = .init(pid: notes.pid, start: .now)
+      desk.root.state.withLock { $0.problem = .silent }
+      async let isOpen = desk.selection.openPages(of: notes, switches: true, waits: true)
+      for _ in 0..<1000 where desk.root.asked.count < 3 { try? await Task.sleep(for: .milliseconds(5)) }
+      // A switch that comes late would be a second one.
+      #expect(desk.root.state.withLock(\.switched).isEmpty)
+      desk.root.state.withLock { $0.problem = nil }
+      #expect(await isOpen)
+      #expect(desk.root.state.withLock(\.switched) == ["AXManualAccessibility"])
+    }
+
+    @Test func anAppThatIsNotInFrontAnyMoreIsLeftAlone() async {
+      let desk = Desk(FakeField())
+      desk.root.state.withLock { $0.problem = .silent }
+      async let isOpen = desk.selection.openPages(of: notes, switches: true, waits: true)
+      for _ in 0..<1000 where desk.root.asked.isEmpty { try? await Task.sleep(for: .milliseconds(5)) }
+      desk.mac.front = mail
+      #expect(await !isOpen)
+    }
+
+    /// An app can need a second to take the switch, and the person goes on meanwhile.
+    @Test func anAppThatLeavesDuringTheSwitchIsLeftAlone() async {
+      let desk = Desk(FakeField())
+      let mac = desk.mac
+      mac.electron = .init(pid: notes.pid, start: .now)
+      desk.root.state.withLock { state in
+        state.onSwitch = { DispatchQueue.main.sync { MainActor.assumeIsolated { mac.front = mail } } }
+      }
+      #expect(await !desk.selection.openPages(of: notes, switches: true, waits: true))
       #expect(desk.root.state.withLock(\.switched) == ["AXManualAccessibility"])
     }
 

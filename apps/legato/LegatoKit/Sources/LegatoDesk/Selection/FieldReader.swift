@@ -99,6 +99,10 @@
         place = .range(range)
         frame = try field.frame("AXBoundsForRange", for: .range(range))
       }
+      // The parts of a page around a text know its range, and give an empty frame for it.
+      if frame?.isEmpty != false, let marker {
+        frame = try field.frame("AXBoundsForTextMarkerRange", for: .marker(marker)) ?? frame
+      }
       // Nobody could say later whether the same words in another place are selected.
       let canChange = try place == .unknown ? false : isEditable(field)
       return .selection(

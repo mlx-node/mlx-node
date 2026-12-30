@@ -12,24 +12,35 @@ struct BarMiddle: View {
     let kind = kind
     ZStack {
       switch kind {
-      case .prompt: if let line = model.prompt { PromptLine(line: line) }
-      case .notice: NoticeLine(model: model)
+      case .prompt: if let line = model.prompt { PromptLine(line: line).transition(Self.rise) }
+      case .notice: NoticeLine(model: model).transition(Self.rise)
       case .offer:
         if let action = model.offer {
           BarButton(title: action.shownName, icon: action.symbol, isMain: true) { model.startOffer() }
+            .id(kind).transition(Self.rise)
         }
-      case .words: WordRow(words: model.words) { model.pick($0) }
-      case .copyOld: CopyOldButton(model: model)
-      case .undo: BarButton(title: "Undo", icon: "arrow.uturn.backward") { model.undo() }
-      case .fix: if let first = model.corrections.first { FixChip(correction: first, model: model) }
+      // The row stands still, and only its letters move.
+      case .words: WordRow(words: model.words) { model.pick($0) }.transition(.opacity)
+      case .copyOld: CopyOldButton(model: model).transition(Self.rise)
+      case .undo:
+        BarButton(title: "Undo", icon: "arrow.uturn.backward") { model.undo() }.transition(Self.rise)
+      case .fix:
+        if let first = model.corrections.first {
+          FixChip(correction: first, model: model).id(kind).transition(Self.rise)
+        }
       case .empty: Color.clear.accessibilityHidden(true)
       }
     }
-    .id(kind)
-    .transition(AnyTransition(Travel(enter: CGSize(width: 0, height: 10), leave: CGSize(width: 0, height: -10))))
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .clipped()
-    .motion(Motion.snappy, value: kind)
+    .motion(Motion.standard, value: kind)
+  }
+
+  /// The old one is gone before the new one stands.
+  private static var rise: AnyTransition {
+    .asymmetric(
+      insertion: AnyTransition(Travel(enter: CGSize(width: 0, height: 5), leave: .zero)),
+      removal: .opacity.animation(.easeOut(duration: 0.1)))
   }
 
   private var kind: Kind {
@@ -38,45 +49,48 @@ struct BarMiddle: View {
     if let offer = model.offer { return .offer(offer.id) }
     if model.words.candidates.count > 1 { return .words }
     if model.oldText != nil { return .copyOld }
+    if model.keepsWords { return .words }
     if model.canUndo { return .undo }
     if let first = model.corrections.first { return .fix(first.place) }
     return .empty
   }
 }
 
-/// The word that a person types and two others, as on the system keyboard.
+/// The word that a person types and two others. It looks and moves as the bar of the system keyboard.
 private struct WordRow: View {
   let words: WordSuggestions
   let pick: (WordSuggestions.Candidate) -> Void
 
   var body: some View {
+    let sure = words.candidates.firstIndex { $0.kind != .typed && $0.text == words.replacement }
     HStack(spacing: 0) {
       // Always three places, so that the middle one stays under the thumb.
       ForEach(0..<3, id: \.self) { place in
-        if place > 0 { Rectangle().fill(Theme.foreground.opacity(0.14)).frame(width: 1, height: 22) }
-        if words.candidates.indices.contains(place) { cell(words.candidates[place]) } else {
-          Color.clear.accessibilityHidden(true)
+        if place > 0 {
+          Rectangle().fill(Theme.foreground.opacity(0.09)).frame(width: 1, height: 24)
+            .opacity(sure == place || sure == place - 1 ? 0 : 1)
         }
+        cell(words.candidates.indices.contains(place) ? words.candidates[place] : nil, isSure: sure == place)
       }
     }
-    // The words change with each letter, so they do not move.
-    .transaction { $0.animation = nil }
+    .motion(Motion.instant, value: sure)
   }
 
-  private func cell(_ candidate: WordSuggestions.Candidate) -> some View {
-    let isSure = candidate.kind != .typed && candidate.text == words.replacement
-    return Button { pick(candidate) } label: {
-      Text(candidate.kind == .typed ? "“\(candidate.text)”" : candidate.text)
-        .font(.system(size: 17)).lineLimit(1).minimumScaleFactor(0.7)
-        .padding(.horizontal, 6)
-        .frame(maxWidth: .infinity, minHeight: 34)
-        .background(isSure ? Theme.picked : .clear, in: .rect(cornerRadius: 9, style: .continuous))
-        .padding(.horizontal, 3)
+  private func cell(_ candidate: WordSuggestions.Candidate?, isSure: Bool) -> some View {
+    Button { if let candidate { pick(candidate) } } label: {
+      MorphingWord(text: candidate.map { $0.kind == .typed ? "“\($0.text)”" : $0.text } ?? "")
+        .opacity(isSure ? 1 : 0.72)
+        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity)
+        .frame(height: 34)
+        .background(.white.opacity(isSure ? 0.33 : 0), in: .capsule)
         .frame(maxHeight: .infinity)
         .contentShape(.rect)
     }
     .buttonStyle(.row)
-    .accessibilityLabel(candidate.text)
+    .disabled(candidate == nil)
+    .accessibilityHidden(candidate == nil)
+    .accessibilityLabel(candidate?.text ?? "")
     .accessibilityHint(isSure ? "The space bar takes it" : "")
   }
 }

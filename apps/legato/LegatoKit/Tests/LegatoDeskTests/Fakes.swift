@@ -19,6 +19,8 @@
       var asked: [String] = []
       var writes = 0
       var switched: [String] = []
+      /// While the app takes a switch.
+      var onSwitch: (@Sendable () -> Void)?
     }
     let state: Mutex<State>
 
@@ -102,7 +104,11 @@
     }
 
     func switchOn(_ name: String) -> Bool {
-      state.withLock { $0.switched.append(name) }
+      let onSwitch = state.withLock { state in
+        state.switched.append(name)
+        return state.onSwitch
+      }
+      onSwitch?()
       return true
     }
 

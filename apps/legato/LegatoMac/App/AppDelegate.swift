@@ -9,6 +9,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       if let folder = DebugArguments.shots { return ShotMaker.run(into: folder) }
       if let folder = DebugArguments.frames { return FilmMaker.run(into: folder) }
       if let text = DebugArguments.selfTest { return SelfTest.run(on: text) }
+      if let id = DebugArguments.lookAt {
+        NSApp.setActivationPolicy(.prohibited)
+        Task {
+          await SelectionReport.run(on: id, switches: DebugArguments.isSwitching)
+          exit(0)
+        }
+        return
+      }
       if DebugArguments.isDemo { return ways = Demo.start() }
     #endif
     // "Reopen windows" at login would start it a second time, and like a person: with its panel.

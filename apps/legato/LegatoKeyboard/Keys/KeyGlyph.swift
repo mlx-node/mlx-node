@@ -4,6 +4,8 @@ import UIKit
 /// The letter or the symbol on a key, as a picture. One picture for each, because a keyboard has little memory.
 enum KeyGlyph: Hashable {
   case text(String, CGFloat)
+  /// In a popup all letters stand on one line, small ones and capitals.
+  case popup(String, CGFloat)
   case symbol(String, CGFloat)
 
   /// What stands on a key. Nil: nothing, as on the space bar.
@@ -40,6 +42,8 @@ enum KeyGlyph: Hashable {
     }
   }
 
+  private var isPopup: Bool { if case .popup = self { true } else { false } }
+
   func image(_ color: UIColor, scale: CGFloat) -> CGImage? {
     let format = UIGraphicsImageRendererFormat()
     format.scale = scale
@@ -50,11 +54,11 @@ enum KeyGlyph: Hashable {
         .withTintColor(color, renderingMode: .alwaysOriginal)
       else { return nil }
       return UIGraphicsImageRenderer(size: image.size, format: format).image { _ in image.draw(at: .zero) }.cgImage
-    case .text(let text, let size):
+    case .text(let text, let size), .popup(let text, let size):
       let font = UIFont.systemFont(ofSize: size, weight: .regular)
       let string = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
       // As on the system keyboard: the body of a small letter stands on the middle of the key, and so does a capital.
-      let isSmall = text.count == 1 && text.first?.isLowercase == true
+      let isSmall = !isPopup && text.count == 1 && text.first?.isLowercase == true
       let body = isSmall ? font.xHeight : font.capHeight
       let half = ceil(max(body / 2 - font.descender, font.ascender - body / 2))
       let bounds = CGSize(width: ceil(string.size().width) + 2, height: half * 2)

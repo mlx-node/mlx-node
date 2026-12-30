@@ -181,7 +181,6 @@ public struct Autocorrect: Sendable {
   }
 
   private func completions(of word: String, _ spelling: some SpellingSource) -> [WordSuggestions.Candidate] {
-    guard word.count > 1 else { return [] }
     let key = Self.fold(word)
     // iOS sorts them by how often people use them.
     return spelling.completions(for: word).lazy.filter { Self.fold($0) != key }.prefix(3)

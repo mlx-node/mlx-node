@@ -30,6 +30,15 @@ struct TypingTests {
     #expect(desk.page.text == "I saw it. And|")
   }
 
+  @Test func theRowOfWordsStaysBetweenTwoWords() {
+    let desk = Desk("", app: .native)
+    #expect(!desk.model.keepsWords)
+    desk.type("I saw ")
+    #expect(desk.model.keepsWords && desk.model.words.candidates.isEmpty)
+    desk.model.disappear()
+    #expect(!desk.model.keepsWords)
+  }
+
   /// The first space asks the app for its text, and the other keys wait behind it.
   @Test(arguments: [Page.Habit.native, .web]) func theKeysStayInTheirOrder(_ app: Page.Habit) async {
     let desk = Desk("", app: app)

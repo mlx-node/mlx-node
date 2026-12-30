@@ -89,6 +89,7 @@ extension KeyboardModel {
 
   private func typed(_ before: String) {
     if notice != nil { notice = nil }
+    keepWords()
     followText(before)
     guard prompt == nil else { return }
     let now = document.snapshot
@@ -184,6 +185,17 @@ extension KeyboardModel {
     // A slow app sends its text back when the next letter is typed already, and "it" is "i" again for a moment.
     guard word == ownWord else { return nil }
     return (words.typed == word ? words : suggestions(before)).replacement(before: ending)
+  }
+
+  /// From the first letter until a pause.
+  private func keepWords() {
+    guard typingField.corrects, keepsWords || !ownWord.isEmpty else { return }
+    if !keepsWords { keepsWords = true }
+    keepWait?.cancel()
+    keepWait = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(1.2))
+      if !Task.isCancelled { self?.keepsWords = false }
+    }
   }
 
   private func quoted(_ word: String) -> String { rules.smartQuotes ? word.replacing("'", with: "’") : word }

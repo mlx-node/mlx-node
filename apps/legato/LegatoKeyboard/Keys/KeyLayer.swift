@@ -45,9 +45,9 @@ final class KeyPopup {
 
   init() {
     layer.cornerCurve = .continuous
-    layer.cornerRadius = 14
+    layer.cornerRadius = 16
     layer.shadowColor = UIColor.black.cgColor
-    layer.shadowOpacity = 0.2
+    layer.shadowOpacity = 0.14
     layer.shadowRadius = 12
     layer.shadowOffset = CGSize(width: 0, height: 5)
     // Over the keys that change while it stands there.
@@ -58,6 +58,8 @@ final class KeyPopup {
   }
 
   private static let pad: CGFloat = 5
+  /// Between the key and the popup.
+  private static let gap: CGFloat = 3
 
   /// `key`: the face of the key. `top`: how far the popup can go up. `width`: of the keyboard.
   func show(
@@ -68,15 +70,18 @@ final class KeyPopup {
     let goesLeft = key.midX > width / 2
     // A long row gets narrow cells, because a row that moves away from the edge has another sign under the finger.
     let room = ((goesLeft ? key.midX : width - key.midX) - side - 4) / (CGFloat(signs.count) - 0.5)
+    // The popup of a letter is as large as the one of the system. Over the first row it ends at the top of the
+    // keyboard, because iOS shows nothing of a keyboard above that.
+    let space = min(key.height * 1.54, key.minY - Self.gap - top) - side * 2
     let cell = isPick ? CGSize(width: min(room, max(38, min(48, key.width + 4))), height: 44)
-      : CGSize(width: max(40, key.width + 8), height: 42)
+      : CGSize(width: max(key.width + 8, min(58, key.width + 24)) - side * 2, height: space)
     let size = CGSize(width: cell.width * CGFloat(signs.count) + side * 2, height: cell.height + side * 2)
     // The sign of the key stands over the key, and the others go to the side with more room.
     let own = key.midX - cell.width / 2 - side
     let x = goesLeft ? own - cell.width * CGFloat(signs.count - 1) : own
     layer.frame = CGRect(
-      x: min(max(4, x), max(4, width - size.width - 4)), y: max(top, key.minY - size.height - 6), width: size.width,
-      height: size.height)
+      x: min(max(4, x), max(4, width - size.width - 4)), y: max(top, key.minY - size.height - Self.gap),
+      width: size.width, height: size.height)
     layer.shadowPath = UIBezierPath(roundedRect: layer.bounds, cornerRadius: layer.cornerRadius).cgPath
     for cell in cells { cell.removeFromSuperlayer() }
     let shown = goesLeft ? Array(signs.reversed()) : signs

@@ -17,7 +17,7 @@ struct AutocorrectTests {
       "goverment": ["government"], "haruto": ["Naruto"], "tomek": ["Tomsk", "tome"], "linh": ["Ling", "line"],
       "podés": ["podes", "podrás"], "núñez": ["Nunez"], "tambien": ["también"], "rapído": ["rápido"],
     ],
-    completions: ["hel": ["hel", "hello", "help", "held"], "tomor": ["tomorrow", "tomorrow's"]])
+    completions: ["h": ["he", "his"], "hel": ["hel", "hello", "help", "held"], "tomor": ["tomorrow", "tomorrow's"]])
 
   private func fix(_ word: String, _ autocorrect: Autocorrect = Autocorrect(), isNameLike: Bool = false) -> String? {
     autocorrect.suggestions(for: word, isNameLike: isNameLike, spelling: spelling).replacement
@@ -78,6 +78,8 @@ struct AutocorrectTests {
     #expect(part.candidates.map(\.text) == ["Hel", "Hello", "Help"])
     #expect(part.replacement == nil)
     #expect(Autocorrect().suggestions(for: "tomor", spelling: spelling).candidates[1].text == "tomorrow")
+    // From the first letter on, as on the system keyboard.
+    #expect(Autocorrect().suggestions(for: "h", spelling: spelling).candidates.map(\.text) == ["h", "he", "his"])
     #expect(Autocorrect().suggestions(for: "", spelling: spelling).candidates.isEmpty)
   }
 

@@ -73,7 +73,9 @@
       let owner = Owner(pointer: Unmanaged.passUnretained(self).toOpaque())
       // The other app has to answer, so it is not asked from here.
       let made = await Elsewhere.run(within: .seconds(2), late: Made?.none) { Self.make(pid, owner) }
-      guard let made, self.pid == pid, observer == nil else { return }
+      guard self.pid == pid, observer == nil else { return }
+      // The next time this app comes to the front tries again.
+      guard let made else { return self.pid = 0 }
       observer = made.observer
       CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(made.observer), .commonModes)
     }

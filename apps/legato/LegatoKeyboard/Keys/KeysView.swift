@@ -17,6 +17,10 @@ final class KeysView: UIView {
   private var faces: [KeyFace] = []
   private var pictures: [KeyGlyph: CGImage] = [:]
   private var presses: [Press] = []
+  /// Fingers that just left. Their keys still look pressed for a moment.
+  private var leaving: [Press] = []
+  /// As on the system keyboard. A fast tap is too short to be seen without it.
+  private static let rest = 0.04
   private var isSliding = false
   private let feedback = UIImpactFeedbackGenerator(style: .light)
   private let tick = UISelectionFeedbackGenerator()
@@ -44,6 +48,9 @@ final class KeysView: UIView {
     state = new
     if isSame { paint() } else { arrange() }
   }
+
+  /// The first tap after a pause would come late without it.
+  func wake() { if hasHaptics { feedback.prepare() } }
 
   /// Frees the pictures. They come back with the next change.
   func shrink() { pictures = [:] }
@@ -75,9 +82,10 @@ final class KeysView: UIView {
 
   private func paint(_ index: Int) {
     let (key, face) = (frames[index].key, faces[index])
-    let isPressed = presses.contains { $0.key == key && !$0.isReleased }
+    let isPressed = (presses + leaving).contains { $0.key == key && !$0.isReleased }
     let isMain = key.action == .enter && state.returnKey != .enter
-    let color = isPressed ? KeyColors.pressed : isMain ? KeyColors.main : KeyColors.face
+    let pressed = hasPreview && key.text != nil ? KeyColors.pressedLetter : KeyColors.pressed
+    let color = isPressed ? pressed : isMain ? KeyColors.main : KeyColors.face
     face.layer.backgroundColor = color.resolvedColor(with: traitCollection).cgColor
     face.layer.cornerRadius = state.size.corner
     let hasEdge = traitCollection.accessibilityContrast == .high
@@ -86,6 +94,9 @@ final class KeysView: UIView {
     let ink = isMain && !isPressed ? KeyColors.mainText : KeyColors.text
     face.show(KeyGlyph.of(key, state).flatMap { picture($0, ink, keeps: ink === KeyColors.text) }, scale: scale)
   }
+
+  /// A letter comes up over its key.
+  private var hasPreview: Bool { state.showsPreview && state.size.shape == .phone }
 
   private var scale: CGFloat { max(1, traitCollection.displayScale) }
 
@@ -129,11 +140,15 @@ final class KeysView: UIView {
   }
 
   override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+    for press in leaving { release(press) }
     for touch in touches.sorted(by: { $0.timestamp < $1.timestamp }) {
       let point = touch.location(in: self)
       guard let index = frames.index(at: point) else { continue }
       // Two thumbs overlap. The first letter counts when the second finger comes down, so the order is right.
-      for other in presses where !other.isDone && other.mode == .key { finish(other) }
+      for other in presses where !other.isDone && other.mode == .key {
+        finish(other)
+        release(other)
+      }
       let press = Press(touch, frames[index].key)
       presses.append(press)
       click()
@@ -202,13 +217,15 @@ final class KeysView: UIView {
 
   private func up(_ press: Press) {
     if !press.isDone { finish(press) }
-    release(press)
+    press.timer?.cancel()
     presses.removeAll { $0 === press }
     if press.isShift, !presses.contains(where: \.isShift) { model.releaseShift() }
-    paint(press.key)
+    guard !press.isReleased else { return paint(press.key) }
+    leaving.append(press)
+    after(Self.rest, press) { [weak self] in self?.release(press) }
   }
 
-  /// Does what the key says.
+  /// Does what the key says. The look of the key is the work of ``release(_:)``.
   private func finish(_ press: Press) {
     press.isDone = true
     switch press.mode {
@@ -229,11 +246,11 @@ final class KeysView: UIView {
       case .shift, .delete, .globe, .page: break
       }
     }
-    release(press)
   }
 
   private func release(_ press: Press) {
     press.isReleased = true
+    leaving.removeAll { $0 === press }
     press.timer?.cancel()
     press.popup?.layer.removeFromSuperlayer()
     press.popup = nil
@@ -327,7 +344,7 @@ final class KeysView: UIView {
   private func showPreview(_ press: Press) {
     press.popup?.layer.removeFromSuperlayer()
     press.popup = nil
-    guard state.showsPreview, state.size.shape == .phone, let sign = sign(of: press.key) else { return }
+    guard hasPreview, let sign = sign(of: press.key) else { return }
     showPopup(press, [sign], isPick: false)
   }
 
@@ -336,10 +353,10 @@ final class KeysView: UIView {
     let popup = press.popup ?? KeyPopup()
     press.popup = popup
     popup.paint(traitCollection)
-    let size = state.size.letter * (isPick ? 0.96 : 1.2)
+    let size = state.size.letter * (isPick ? 0.96 : 1.5)
     popup.show(
       signs, above: frame.face, top: 2 - roomAbove, width: bounds.width, isPick: isPick,
-      image: { picture(.text($0, $0.count > 1 ? size * 0.66 : size), KeyColors.text, keeps: false) }, scale: scale)
+      image: { picture(.popup($0, $0.count > 1 ? size * 0.66 : size), KeyColors.text, keeps: false) }, scale: scale)
     layer.addSublayer(popup.layer)
   }
 
@@ -349,13 +366,15 @@ final class KeysView: UIView {
 
   private func click() {
     if model.settings.keyboard.clicks { UIDevice.current.playInputClick() }
-    if hasHaptics { feedback.impactOccurred(intensity: 0.7) }
+    guard hasHaptics else { return }
+    feedback.impactOccurred(intensity: 0.7)
+    feedback.prepare()
   }
 
   /// Ends all touches, for example when a panel covers the keys.
   func letGo() {
     if isSliding { fade(false) }
-    for press in presses {
+    for press in presses + leaving {
       press.isDone = true
       release(press)
     }
