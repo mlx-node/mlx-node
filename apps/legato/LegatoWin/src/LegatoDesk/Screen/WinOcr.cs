@@ -137,15 +137,20 @@ public sealed class WinOcr : IScreenText
         CancellationToken ct)
     {
         var pixelCount = (long)capture.Width * capture.Height;
-        var shouldUpscaleFirst = pixelCount <= UpscalePixelThreshold;
         var maxDim = (int)OcrEngine.MaxImageDimension;
+        var fitsNative = capture.Width <= maxDim && capture.Height <= maxDim;
+        var shouldUpscaleFirst = pixelCount <= UpscalePixelThreshold;
+        var canNativeRetry = shouldUpscaleFirst && fitsNative;
         var canUpscaleRetry = !shouldUpscaleFirst && capture.Width * 2 <= maxDim && capture.Height * 2 <= maxDim;
         var canDownscaleRetry = !shouldUpscaleFirst && capture.Width > MaxWidthForRetry;
 
         using var firstBitmap = shouldUpscaleFirst
             ? await ScaleBitmapAsync(capture, 2.0, ct).ConfigureAwait(false)
-            : CreateSoftwareBitmap(capture.BgraPixels, capture.Width, capture.Height);
+            : (fitsNative
+                ? CreateSoftwareBitmap(capture.BgraPixels, capture.Width, capture.Height)
+                : await ScaleBitmapAsync(capture, 1.0, ct).ConfigureAwait(false));
 
+        SoftwareBitmap? nativeBitmap = null;
         SoftwareBitmap? upscaledBitmap = null;
         SoftwareBitmap? downscaledBitmap = null;
 
@@ -158,6 +163,14 @@ public sealed class WinOcr : IScreenText
                 var text = await RunEngineAsync(engine, firstBitmap, ct).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(text))
                     return text;
+
+                if (canNativeRetry)
+                {
+                    nativeBitmap ??= CreateSoftwareBitmap(capture.BgraPixels, capture.Width, capture.Height);
+                    text = await RunEngineAsync(engine, nativeBitmap, ct).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(text))
+                        return text;
+                }
 
                 if (canUpscaleRetry)
                 {
@@ -180,6 +193,7 @@ public sealed class WinOcr : IScreenText
         }
         finally
         {
+            nativeBitmap?.Dispose();
             upscaledBitmap?.Dispose();
             downscaledBitmap?.Dispose();
         }
@@ -279,8 +293,10 @@ public sealed class WinOcr : IScreenText
     private static async Task<SoftwareBitmap> ScaleBitmapAsync(ScreenCaptureResult capture, double factor, CancellationToken ct)
     {
         var maxDim = (double)OcrEngine.MaxImageDimension;
-        var scaledW = Math.Clamp((uint)Math.Round(capture.Width * factor), 1u, (uint)maxDim);
-        var scaledH = Math.Clamp((uint)Math.Round(capture.Height * factor), 1u, (uint)maxDim);
+        var maxUniformFactor = Math.Min(maxDim / capture.Width, maxDim / capture.Height);
+        var effectiveFactor = Math.Min(factor, maxUniformFactor);
+        var scaledW = Math.Clamp((uint)Math.Round(capture.Width * effectiveFactor), 1u, (uint)maxDim);
+        var scaledH = Math.Clamp((uint)Math.Round(capture.Height * effectiveFactor), 1u, (uint)maxDim);
 
         ct.ThrowIfCancellationRequested();
 

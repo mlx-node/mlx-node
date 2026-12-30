@@ -96,9 +96,8 @@ public sealed class WaysIn : IDisposable
             else if (name == ShortcutName.ScreenText) ReadScreen();
         });
 
-        App.Desk.SelectionWatcher.SelectionDetected += text =>
+        App.Desk.SelectionWatcher.SelectionDetected += (text, gen) =>
         {
-            long gen = App.Desk.SelectionWatcher.ReadGeneration;
             OnUi(() =>
             {
                 if (App.Desk.SelectionWatcher.ReadGeneration != gen) return;

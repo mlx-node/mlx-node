@@ -322,7 +322,7 @@ public interface IPortatoLauncher
 
 public interface ISelectionWatcher : IDisposable
 {
-    event Action<DeskText>? SelectionDetected;
+    event Action<DeskText, long>? SelectionDetected;
     event Action? SelectionDismissed;
 
     bool IsWatching { get; }
@@ -658,7 +658,7 @@ public sealed class PreviewPortatoLauncher : IPortatoLauncher
 
 public sealed class PreviewSelectionWatcher : ISelectionWatcher
 {
-    public event Action<DeskText>? SelectionDetected;
+    public event Action<DeskText, long>? SelectionDetected;
     public event Action? SelectionDismissed;
     public bool IsWatching { get; private set; }
     public long ReadGeneration => _generation;
@@ -667,7 +667,7 @@ public sealed class PreviewSelectionWatcher : ISelectionWatcher
     public void Start(ISelectionSource selectionSource) => IsWatching = true;
     public void Stop() => IsWatching = false;
     public void CancelPendingRead() => Interlocked.Increment(ref _generation);
-    public void SimulateSelection(DeskText text) => SelectionDetected?.Invoke(text);
+    public void SimulateSelection(DeskText text) => SelectionDetected?.Invoke(text, _generation);
     public void SimulateDismiss() => SelectionDismissed?.Invoke();
 
     public IReadOnlyList<MonitorInfo> GetMonitors() =>

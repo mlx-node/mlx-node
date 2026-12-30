@@ -61,7 +61,7 @@ public sealed class SelectionWatcher : ISelectionWatcher
     private long _turn;
     private long _suppressUntilTick;
 
-    public event Action<DeskText>? SelectionDetected;
+    public event Action<DeskText, long>? SelectionDetected;
     public event Action? SelectionDismissed;
 
     public bool IsWatching => _isWatching;
@@ -429,7 +429,7 @@ public sealed class SelectionWatcher : ISelectionWatcher
 
             _knownKey = newKey;
             _isShown = true;
-            try { SelectionDetected?.Invoke(detected); }
+            try { SelectionDetected?.Invoke(detected, mine); }
             catch { }
         });
     }
