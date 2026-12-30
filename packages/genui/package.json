@@ -1,6 +1,6 @@
 {
   "name": "@mlx-node/genui",
-  "version": "0.0.38",
+  "version": "0.0.39",
   "private": true,
   "description": "Generated UI engine for the Portato Control Panel (native addon, loaded by the app only)",
   "license": "MIT",
