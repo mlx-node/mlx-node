@@ -862,7 +862,7 @@ pub fn pick_cuda_paged_lanes(
 /// collide with [`Store::hard_budget`] (which already excludes the OS memory
 /// reserve, while `fixed_bytes` already includes dense, experts, compute
 /// scratch, fixed per-lane state, and ladder).
-pub const POOL_HEADROOM_CUSHION_BYTES: u64 = 1 * GIB;
+pub const POOL_HEADROOM_CUSHION_BYTES: u64 = GIB;
 
 /// Maximum paged KV pool bytes `Paged::open` can grow to for `ctx` tokens
 /// across `lanes` lanes (`(ctx.div_ceil(BLOCK) + lanes + 1) * page_bytes`).
@@ -882,8 +882,8 @@ pub fn paged_pool_max_bytes(page_bytes: u64, ctx: usize, lanes: usize) -> u64 {
 /// (direct-residency extent-grown pools where `initial_blocks < max_blocks`)
 /// and `lanes > 1`, expands up to
 /// `multi_lane_blocks = (ctx * lanes).div_ceil(BLOCK) + lanes + 1` using spare
-/// headroom below `hard_budget` after reserving `fixed_bytes` (dense + experts
-/// + prefill scratch + per-lane fixed state + ladder) plus
+/// headroom below `hard_budget` after reserving `fixed_bytes` (dense, experts,
+/// prefill scratch, per-lane fixed state, and ladder) plus
 /// [`POOL_HEADROOM_CUSHION_BYTES`], charging BOTH `page_bytes` and the paired
 /// incremental MTP draft state (`2 * mtp_row_bytes * BLOCK`) per block.
 #[allow(clippy::too_many_arguments)]

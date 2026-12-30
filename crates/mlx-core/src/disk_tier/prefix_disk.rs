@@ -8118,7 +8118,7 @@ mod tests {
     }
 
     impl DraftRecordingCodec {
-        fn encode_tag(seg: &Vec<u8>) -> Vec<u8> {
+        fn encode_tag(seg: &[u8]) -> Vec<u8> {
             let mut out = Vec::with_capacity(seg.len() + 4);
             out.extend_from_slice(b"SEG:");
             out.extend_from_slice(seg);
