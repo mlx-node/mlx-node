@@ -708,8 +708,8 @@ function DrawnTick(): ReactElement {
         strokeWidth={2.5}
         strokeLinecap="round"
         strokeLinejoin="round"
-        initial={still ? false : { pathLength: 0 }}
-        animate={{ pathLength: 1 }}
+        initial={still ? false : { pathLength: 0, pathSpacing: 1 }}
+        animate={{ pathLength: 1, pathSpacing: 1 }}
         transition={still ? INSTANT : { duration: motionTokens.duration.standard, ease: motionTokens.ease.enter }}
       />
     </svg>

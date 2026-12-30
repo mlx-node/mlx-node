@@ -28,7 +28,7 @@ const resize = { type: "spring", visualDuration: .22, bounce: 0 } as const;
 /** The success tick draws itself in one short stroke. */
 function DrawnCheck({ reduced }: { reduced: boolean }) {
   return <svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round">
-    <motion.path d="M4 12l5 5L20 6" initial={reduced ? false : { pathLength: 0 }} animate={{ pathLength: 1 }} transition={{ duration: .22, ease, delay: .04 }} />
+    <motion.path d="M4 12l5 5L20 6" initial={reduced ? false : { pathLength: 0, pathSpacing: 1 }} animate={{ pathLength: 1, pathSpacing: 1 }} transition={{ duration: .22, ease, delay: .04 }} />
   </svg>;
 }
 

@@ -148,8 +148,8 @@ function StatusGlyph({ state }: { state: AgentPlanState }): ReactElement {
         <motion.path
           d={state === 'on' ? 'M5 8.25 7.1 10.3 11 6' : 'M3.5 8.5 6.5 11.5 12.5 4.75'}
           className={state === 'on' ? styles.ink : styles.quietCheck}
-          initial={{ pathLength: still ? 1 : 0 }}
-          animate={{ pathLength: 1 }}
+          initial={{ pathLength: still ? 1 : 0, pathSpacing: 1 }}
+          animate={{ pathLength: 1, pathSpacing: 1 }}
           transition={
             still
               ? { duration: 0 }

@@ -127,6 +127,9 @@ outside the six Pro folders.
   needs both) and an optional `icon` before its label (the Microsoft Store link). `meta` takes nodes, not only strings,
   for the link to all builds, and so does `title`, for the slur in the title of `/legato`. Without them the hero renders as shipped.
 
+- `copy-button/copy-button.tsx`: the drawn check sets `pathSpacing: 1` beside each `pathLength`: motion 15 makes the gap
+  `1 - pathLength` without it, and a half-drawn check then shows a stray dot at its far end.
+
 - `blocks/site-footer/site-footer.module.css`: one rule added at the end, so a wide footer holds its six link columns
   in one row beside the brand instead of three plus three. Nothing upstream is changed.
 
