@@ -46,7 +46,7 @@ import {
   useFreshness,
 } from '../lib/sessions';
 import type { SessionDetail as SessionDetailData, SessionDetailResponse } from '../lib/types';
-import { useJson } from '../lib/use-api';
+import { LIVE_REFETCH_FAST_MS, useJson } from '../lib/use-api';
 import { type AppCommand, useCommands } from '../shell/commands';
 import { Page, PageHeader } from '../shell/page';
 import { askedAlias, servedModel } from './engine/flight-section';
@@ -57,8 +57,6 @@ import { INSPECTOR_ID } from './session-detail/turn-inspector';
 type Tab = 'activity' | 'transcript';
 
 const CRUMBS = [{ label: 'Sessions', to: '/sessions' }] as const;
-/** Poll interval while a session is live so mid-turn tool calls stream in without waiting for turn completion. */
-const LIVE_DETAIL_POLL_MS = 2000;
 
 function isSubagentKind(kind: string | null): boolean {
   return kind !== null && kind.startsWith('subagent');
@@ -271,7 +269,9 @@ export default function SessionDetail(): ReactElement {
   const activeTurn = activeTurns[0] ?? null;
   // Live refetching only while the session runs (on disk or in an active engine turn).
   const [liveQuery, setLiveQuery] = useState(false);
-  const detail = useJson<SessionDetailResponse>(`/sessions/${encodeURIComponent(id)}`, { live: liveQuery });
+  const detail = useJson<SessionDetailResponse>(`/sessions/${encodeURIComponent(id)}`, {
+    live: liveQuery ? { minIntervalMs: LIVE_REFETCH_FAST_MS } : false,
+  });
   const data = detail.data;
   const bodyLive = data?.session.live === true;
   const liveActive = bodyLive || activeTurn !== null;
@@ -284,17 +284,17 @@ export default function SessionDetail(): ReactElement {
     return () => window.removeEventListener('focus', reloadDetail);
   }, [reloadDetail]);
 
-  const detailBusyRef = useRef(false);
-  detailBusyRef.current = detail.loading || detail.refreshing;
+  // Refetch session detail whenever the active engine turn transitions (e.g. a new model call
+  // after a tool step or turn completion), driven by SSE without any setInterval timer.
+  const liveTurnKey = activeTurns.map((entry) => entry.turn.traceId).join(',');
+  const prevLiveTurnRef = useRef<{ id: string; key: string } | null>(null);
   useEffect(() => {
-    if (!liveActive) return;
-    const handle = setInterval(() => {
-      if (detailBusyRef.current) return;
-      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+    const prev = prevLiveTurnRef.current;
+    prevLiveTurnRef.current = { id, key: liveTurnKey };
+    if (prev !== null && prev.id === id && prev.key !== liveTurnKey) {
       reloadDetail();
-    }, LIVE_DETAIL_POLL_MS);
-    return () => clearInterval(handle);
-  }, [liveActive, reloadDetail]);
+    }
+  }, [id, liveTurnKey, reloadDetail]);
 
   const turns = data?.turns ?? [];
   const groups = useMemo(() => groupTurns(data?.transcript ?? [], data?.turns ?? []), [data]);

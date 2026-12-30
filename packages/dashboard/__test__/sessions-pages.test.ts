@@ -2194,52 +2194,70 @@ describe('Delegate sessions and live engine metrics on the Sessions pages', () =
     expect(mounted!.text()).toContain('Run bounded delegate check');
   });
 
-  it('polls session detail every 2 s while live and visible, and pauses while hidden', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-    const origVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
-    let vis: DocumentVisibilityState = 'visible';
-    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => vis });
-    try {
-      await mountDetail(
-        DELEGATE_ID,
-        {
-          [`GET /sessions/${DELEGATE_ID}`]: [
-            { body: detailBody({ id: DELEGATE_ID, origin: 'delegate', kind: 'headless', live: true }) },
-            {
-              body: detailBody({
-                id: DELEGATE_ID,
-                origin: 'delegate',
-                kind: 'headless',
-                live: true,
-                title: 'Updated mid-turn',
-              }),
-            },
+  it('refetches session detail over SSE when live engine turns advance or finish', async () => {
+    await mountDetail(
+      DELEGATE_ID,
+      {
+        [`GET /sessions/${DELEGATE_ID}`]: [
+          { body: detailBody({ id: DELEGATE_ID, origin: 'delegate', kind: 'headless', live: true }) },
+          {
+            body: detailBody({
+              id: DELEGATE_ID,
+              origin: 'delegate',
+              kind: 'headless',
+              live: true,
+              title: 'Updated mid-turn',
+            }),
+          },
+          {
+            body: detailBody({
+              id: DELEGATE_ID,
+              origin: 'delegate',
+              kind: 'headless',
+              live: false,
+              title: 'Finished delegate run',
+            }),
+          },
+        ],
+      },
+      'Per turn',
+    );
+    const detailGets = (): number => calls.filter((c) => c.path === `/api/sessions/${DELEGATE_ID}`).length;
+    expect(detailGets()).toBe(1);
+
+    // First active engine turn arrives via SSE → triggers refetch.
+    const now = Date.now();
+    const activeSnap = liveSnapshot({
+      now,
+      processes: [
+        liveProcess({
+          pid: 901,
+          port: 52114,
+          turns: [
+            liveTurn('del-live-1', {
+              model: 'qwen3.8-27b',
+              clientSession: DELEGATE_ID,
+              clientSource: 'delegate',
+              phase: 'decode',
+              startedAt: now - 1_000,
+            }),
           ],
-        },
-        'Per turn',
-      );
-      const detailGets = (): number => calls.filter((c) => c.path === `/api/sessions/${DELEGATE_ID}`).length;
-      expect(detailGets()).toBe(1);
+        }),
+      ],
+    });
+    await emitRuntime(activeSnap);
+    await waitFor(() => detailGets() === 2);
+    expect(mounted!.container.querySelector('h1')?.textContent).toBe('Updated mid-turn');
 
-      // While visible, advancing 2 s triggers a mid-turn refetch.
-      await act(async () => {
-        vi.advanceTimersByTime(2_000);
-      });
-      await waitFor(() => detailGets() === 2);
-      expect(mounted!.container.querySelector('h1')?.textContent).toBe('Updated mid-turn');
+    // Same traceId progressing does not spam redundant detail refetches.
+    await emitRuntime(activeSnap);
+    await settle();
+    expect(detailGets()).toBe(2);
 
-      // While hidden, advancing 4 s triggers no refetches.
-      vis = 'hidden';
-      await act(async () => {
-        vi.advanceTimersByTime(4_000);
-      });
-      await settle();
-      expect(detailGets()).toBe(2);
-    } finally {
-      if (origVisibility !== undefined) Object.defineProperty(document, 'visibilityState', origVisibility);
-      else delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState;
-      vi.useRealTimers();
-    }
+    // Turn finishes (activeTurns clears) → refetches final session state.
+    await emitRuntime(liveSnapshot({ now: now + 2_000, processes: [] }));
+    await waitFor(() => detailGets() === 3);
+    expect(mounted!.container.querySelector('h1')?.textContent).toBe('Finished delegate run');
   });
 });
 

@@ -50,18 +50,22 @@ export const APP_ENTRIES: Readonly<Record<string, WorkspaceFile>> = {
  * the path it has in its package, so `app/` stands where the package root stands: `runtime.js` reads
  * `../package.json` (the app manifest) and starts `./worker/db-worker.js`, `chat/service.js` hands the agent
  * `./web/server.js`, `./gmail/server.js`, `./imessage/server.js`, `./github/server.js`, `./browser/server.js`,
- * `./logins/server.js` and `./personal/server.js`, and `chat/skills/manifest.js` reads `../../../skills/`.
+ * `./logins/server.js` and `./personal/server.js`, `chat/skills/manifest.js` reads `../../../skills/`, and
+ * `commands/delegate.js` reads `../../assets/mlx-delegate.md`.
  */
 export const APP_PINNED_MODULES: Readonly<Record<string, WorkspaceFile>> = {
   runtime: { package: '@mlx-node/dashboard', file: 'dist/runtime.js' },
   'chat/service': { package: '@mlx-node/dashboard', file: 'dist/chat/service.js' },
   'chat/skills/manifest': { package: '@mlx-node/dashboard', file: 'dist/chat/skills/manifest.js' },
+  'commands/delegate': { package: '@mlx-node/cli', file: 'dist/commands/delegate.js' },
 };
 
 /** Directories copied into the app as files, keyed by their path under `app/`. */
 export const APP_ASSET_DIRS: Readonly<Record<string, WorkspaceFile>> = {
   // sha256-checked against skills/manifest.json by chat/skills/manifest.js.
   skills: { package: '@mlx-node/dashboard', file: 'skills' },
+  // Bundled read-only agent profile loaded by `mlx delegate` via commands/delegate.js.
+  assets: { package: '@mlx-node/cli', file: 'assets' },
 };
 
 export interface KeptPackage {
@@ -118,6 +122,7 @@ export const APP_RUNTIME_FILES: readonly string[] = [
   ...Object.keys(APP_ENTRIES).map((name) => `dist/${name}.js`),
   ...Object.keys(APP_PINNED_MODULES).map((name) => `dist/${name}.js`),
   'skills/manifest.json',
+  'assets/mlx-delegate.md',
   ...Object.keys(APP_KEPT_PACKAGES).map((name) => `node_modules/${name}/package.json`),
   'node_modules/@mlx-node/core/index.cjs',
   'node_modules/@mlx-node/genui/index.cjs',
