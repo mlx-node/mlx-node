@@ -22,7 +22,8 @@ public sealed record PillPick(
     ActionChoice Choice,
     IReadOnlyList<ActionChoice> Choices,
     RectF Frame,
-    RectF? LabelFrame = null);
+    RectF? LabelFrame = null,
+    IntPtr MonitorHandle = 0);
 
 /// <summary>
 /// Manages the non-activating floating pill beside newly selected text.
@@ -141,9 +142,10 @@ public sealed class PillController : IDisposable
 
         PointF pointer = DeskPanelWindow.GetCursorPositionDip();
         RectF anchor = text.SelectionRect ?? new RectF(pointer.X, pointer.Y, 0, 0);
-        IntPtr sourceMonitor = text.SelectionRect is not null
-            ? DeskPanelWindow.GetMonitorForWindow(text.Source.WindowHandle)
-            : IntPtr.Zero;
+        // Prefer the monitor resolved directly from the physical selection rect (accurate for multi-monitor spanning windows).
+        IntPtr sourceMonitor = text.MonitorHandle != 0
+            ? text.MonitorHandle
+            : (text.SelectionRect is null ? DeskPanelWindow.GetMonitorForWindow(text.Source.WindowHandle) : IntPtr.Zero);
         RectF rawWorkArea = DeskPanelWindow.GetWorkAreaDip(anchor, sourceMonitor);
         var insetArea = new RectF(
             rawWorkArea.MinX + 4.0,
@@ -167,7 +169,7 @@ public sealed class PillController : IDisposable
                 RectF? resolvedLabel = places.Frames.ContainsKey(choice.Id) && !labelFrame.IsEmpty
                     ? labelFrame
                     : null;
-                var pick = new PillPick(choice, choices, window.DipFrame, resolvedLabel);
+                var pick = new PillPick(choice, choices, window.DipFrame, resolvedLabel, window.AnchorMonitor);
                 OnPick?.Invoke(text, pick);
                 Picked?.Invoke(text, pick);
             },

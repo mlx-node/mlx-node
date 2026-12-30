@@ -200,10 +200,18 @@ public sealed class PanelController : IDisposable
             _ => null,
         };
 
-        IntPtr sourceMonitor = placement.Kind is PanelPlaceKind.Beside or PanelPlaceKind.Pill
-            && Model.Origin?.Source.WindowHandle is { } srcHwnd and not 0
-                ? DeskPanelWindow.GetMonitorForWindow(srcHwnd)
-                : IntPtr.Zero;
+        // Prefer monitor resolved directly from the physical selection rect or pill window (handles spanning windows cleanly).
+        IntPtr sourceMonitor = IntPtr.Zero;
+        if (placement.Kind == PanelPlaceKind.Pill && placement.PillPick is { MonitorHandle: not 0 } pp)
+        {
+            sourceMonitor = pp.MonitorHandle;
+        }
+        else if (placement.Kind is PanelPlaceKind.Beside or PanelPlaceKind.Pill && Model.Origin is { } origin)
+        {
+            sourceMonitor = origin.MonitorHandle != 0
+                ? origin.MonitorHandle
+                : (origin.SelectionRect is null ? DeskPanelWindow.GetMonitorForWindow(origin.Source.WindowHandle) : IntPtr.Zero);
+        }
 
         RectF rawWorkArea = DeskPanelWindow.GetWorkAreaDip(anchor, sourceMonitor);
         var area = new RectF(

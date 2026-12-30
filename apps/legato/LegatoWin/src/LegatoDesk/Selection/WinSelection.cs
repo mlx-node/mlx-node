@@ -67,6 +67,7 @@ public sealed class WinSelection : ISelectionSource, IDisposable
         UiaReadStatus Status,
         string Text = "",
         RectF? Bounds = null,
+        nint MonitorHandle = 0,
         bool IsEditable = false,
         bool IsWeb = false,
         bool IsWholeValueField = false,
@@ -180,7 +181,8 @@ public sealed class WinSelection : ISelectionSource, IDisposable
                     IsEditable: snapshot.IsEditable && !isWeb,
                     IsWeb: isWeb,
                     NeedsCompletion: isWeb,
-                    SelectionId: selectionId);
+                    SelectionId: selectionId,
+                    MonitorHandle: snapshot.MonitorHandle);
 
                 RememberOrigin(new StoredOrigin(
                     SelectionId: selectionId,
@@ -264,7 +266,8 @@ public sealed class WinSelection : ISelectionSource, IDisposable
             IsEditable = now.IsEditable,
             IsWeb = now.IsWeb,
             NeedsCompletion = false,
-            SelectionId = selectionId
+            SelectionId = selectionId,
+            MonitorHandle = now.MonitorHandle != 0 ? now.MonitorHandle : text.MonitorHandle
         };
 
         RememberOrigin(new StoredOrigin(
@@ -698,7 +701,7 @@ public sealed class WinSelection : ISelectionSource, IDisposable
 
                         if (!string.IsNullOrWhiteSpace(text))
                         {
-                            var bounds = MergeBoundingRects(firstRange.GetBoundingRectangles());
+                            var (bounds, monitorHandle) = MergeBoundingRects(firstRange.GetBoundingRectangles());
                             var isEditable = DetermineTextEditable(firstRange, controlType, valueEditable, isEnabled);
                             var isWholeField = valuePattern is not null
                                 && NormalizeLineEndings(valuePattern.CurrentValue ?? "") == NormalizeLineEndings(text);
@@ -707,6 +710,7 @@ public sealed class WinSelection : ISelectionSource, IDisposable
                                 Status: UiaReadStatus.Selection,
                                 Text: text,
                                 Bounds: bounds,
+                                MonitorHandle: monitorHandle,
                                 IsEditable: isEditable,
                                 IsWeb: isWeb,
                                 IsWholeValueField: isWholeField,
@@ -761,9 +765,9 @@ public sealed class WinSelection : ISelectionSource, IDisposable
         return controlType is UiaConstants.UIA_EditControlTypeId or UiaConstants.UIA_ComboBoxControlTypeId;
     }
 
-    private static RectF? MergeBoundingRects(double[]? raw)
+    private static (RectF? Bounds, nint MonitorHandle) MergeBoundingRects(double[]? raw)
     {
-        if (raw is null || raw.Length < 4) return null;
+        if (raw is null || raw.Length < 4) return (null, 0);
 
         var minX = double.MaxValue;
         var minY = double.MaxValue;
@@ -788,8 +792,9 @@ public sealed class WinSelection : ISelectionSource, IDisposable
             valid = true;
         }
 
-        if (!valid) return null;
-        return ScreenCapture.PhysicalRectToDip(minX, minY, maxX - minX, maxY - minY);
+        if (!valid) return (null, 0);
+        var (dip, hMon) = ScreenCapture.PhysicalRectToDipWithMonitor(minX, minY, maxX - minX, maxY - minY);
+        return (dip, hMon);
     }
 
     private static Task<T> RunUiaWithTimeoutAsync<T>(Func<T> work, T fallback, int timeoutMs, CancellationToken ct)

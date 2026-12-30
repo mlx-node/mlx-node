@@ -99,8 +99,8 @@ public static class ScreenCapture
         return new PointF(pt.X / scale, pt.Y / scale);
     }
 
-    /// <summary>Converts a physical-pixel rectangle to DIPs using the DPI scale of the monitor containing it.</summary>
-    public static RectF PhysicalRectToDip(double x, double y, double width, double height)
+    /// <summary>Converts a physical-pixel rectangle to DIPs using the DPI scale of the monitor containing it, and returns that monitor handle.</summary>
+    public static (RectF DipRect, nint MonitorHandle) PhysicalRectToDipWithMonitor(double x, double y, double width, double height)
     {
         var rect = new Win32.RECT
         {
@@ -112,8 +112,12 @@ public static class ScreenCapture
         var hMon = Win32.MonitorFromRect(ref rect, Win32.MONITOR_DEFAULTTONEAREST);
         var scale = GetMonitorDpiScale(hMon);
         if (scale <= 0) scale = 1.0;
-        return new RectF(x / scale, y / scale, width / scale, height / scale);
+        return (new RectF(x / scale, y / scale, width / scale, height / scale), hMon);
     }
+
+    /// <summary>Converts a physical-pixel rectangle to DIPs using the DPI scale of the monitor containing it.</summary>
+    public static RectF PhysicalRectToDip(double x, double y, double width, double height) =>
+        PhysicalRectToDipWithMonitor(x, y, width, height).DipRect;
 
     public static Task<IReadOnlyList<ScreenCaptureResult>> CaptureAllDisplaysAsync(CancellationToken ct = default) =>
         Task.Run(() =>

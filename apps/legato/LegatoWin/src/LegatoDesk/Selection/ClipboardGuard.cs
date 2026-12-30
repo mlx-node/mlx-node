@@ -83,15 +83,15 @@ public sealed class ClipboardGuard : IDisposable
     public Task<string?> ReadTextAsync(CancellationToken ct = default) =>
         Task.Run(() => ReadTextAndSequenceCore().Text, ct);
 
-    /// <summary>Atomically reads current Unicode text and clipboard sequence number under a single clipboard lock.</summary>
-    public Task<(string? Text, uint Sequence, bool Opened)> ReadTextAndSequenceAsync(CancellationToken ct = default) =>
+    /// <summary>Atomically reads current Unicode text and clipboard sequence (before and after GetClipboardData for delayed rendering) under a single clipboard lock.</summary>
+    public Task<(string? Text, uint SeqBefore, uint SeqAfter, bool Opened)> ReadTextAndSequenceAsync(CancellationToken ct = default) =>
         Task.Run(ReadTextAndSequenceCore, ct);
 
     /// <summary>
     /// Atomically writes <paramref name="text"/> as <c>CF_UNICODETEXT</c> under <see cref="_gate"/> and the Win32
     /// clipboard lock only if <c>GetClipboardSequenceNumber()</c> still equals <paramref name="expectedSequence"/>.
-    /// Pre-allocates the HGLOBAL and backs up current formats under lock before clearing so publication failure
-    /// never leaves the clipboard erased.
+    /// Pre-allocates both the new HGLOBAL and restore HGLOBALs for every backed-up format before clearing so
+    /// publication failure never leaves the clipboard erased or incomplete.
     /// </summary>
     public bool TryWriteTextIfUnchanged(string text, uint expectedSequence)
     {
@@ -107,12 +107,12 @@ public sealed class ClipboardGuard : IDisposable
         var modified = false;
         nint ownerHwnd = 0;
         nint hMem = 0;
+        List<(uint Format, nint Handle)>? restoreHandles = null;
         try
         {
             if (Win32.GetClipboardSequenceNumber() != expectedSequence)
                 return false;
 
-            // Prepare HGLOBAL before opening/clearing the clipboard so OOM never erases existing data.
             var textBytes = Encoding.Unicode.GetBytes(text + "\0");
             hMem = AllocateGlobalBytes(textBytes);
             if (hMem == 0)
@@ -136,6 +136,16 @@ public sealed class ClipboardGuard : IDisposable
                 if (backup is null)
                     return false;
 
+                // Pre-allocate native HGLOBALs for every backed-up format BEFORE EmptyClipboard so rollback cannot fail on OOM.
+                restoreHandles = new List<(uint Format, nint Handle)>(backup.Formats.Count);
+                foreach (var entry in backup.Formats)
+                {
+                    var hRestore = AllocateGlobalBytes(entry.Data);
+                    if (hRestore == 0)
+                        return false;
+                    restoreHandles.Add((entry.Format, hRestore));
+                }
+
                 _isTaken = true;
                 CancelLateCopyUndo();
 
@@ -149,9 +159,13 @@ public sealed class ClipboardGuard : IDisposable
                     return true;
                 }
 
-                // Publication failed after EmptyClipboard: restore previous formats under the same lock.
-                foreach (var entry in backup.Formats)
-                    SetClipboardBytes(entry.Format, entry.Data);
+                // Publication failed after EmptyClipboard: restore pre-allocated handles under the same lock.
+                for (var i = 0; i < restoreHandles.Count; i++)
+                {
+                    var (fmt, hRestore) = restoreHandles[i];
+                    if (Win32.SetClipboardData(fmt, hRestore) != 0)
+                        restoreHandles[i] = (fmt, 0); // Ownership transferred back to Windows clipboard.
+                }
                 return false;
             }
             finally
@@ -162,6 +176,13 @@ public sealed class ClipboardGuard : IDisposable
         finally
         {
             if (hMem != 0) Win32.GlobalFree(hMem);
+            if (restoreHandles is not null)
+            {
+                foreach (var (_, hRestore) in restoreHandles)
+                {
+                    if (hRestore != 0) Win32.GlobalFree(hRestore);
+                }
+            }
             if (ownerHwnd != 0) Win32.DestroyWindow(ownerHwnd);
             if (modified)
                 Interlocked.Increment(ref _uses);
@@ -305,11 +326,11 @@ public sealed class ClipboardGuard : IDisposable
         {
             var seenSeq = SequenceNumber;
             await Task.Delay(15, CancellationToken.None).ConfigureAwait(false);
-            var (text, lockedSeq, opened) = await Task.Run(ReadTextAndSequenceCore, CancellationToken.None).ConfigureAwait(false);
-            if (opened && text is not null && seenSeq == lockedSeq)
-                return (text, lockedSeq);
+            var (text, seqBefore, seqAfter, opened) = await Task.Run(ReadTextAndSequenceCore, CancellationToken.None).ConfigureAwait(false);
+            if (opened && text is not null && seenSeq == seqBefore)
+                return (text, seqAfter);
             if (Environment.TickCount64 >= settleDeadline)
-                return (text, opened && seenSeq == lockedSeq ? lockedSeq : null);
+                return (text, opened && seenSeq == seqBefore ? seqAfter : null);
         }
     }
 
@@ -340,17 +361,17 @@ public sealed class ClipboardGuard : IDisposable
                     {
                         var seenSeq = SequenceNumber;
                         await Task.Delay(15, CancellationToken.None).ConfigureAwait(false);
-                        var (text, lockedSeq, opened) = ReadTextAndSequenceCore();
-                        if (opened && text is not null && seenSeq == lockedSeq)
+                        var (text, seqBefore, seqAfter, opened) = ReadTextAndSequenceCore();
+                        if (opened && text is not null && seenSeq == seqBefore)
                         {
                             lateText = text;
-                            lateSeq = lockedSeq;
+                            lateSeq = seqAfter;
                             break;
                         }
                         if (Environment.TickCount64 >= settleDeadline)
                         {
                             lateText = text;
-                            lateSeq = opened && seenSeq == lockedSeq ? lockedSeq : null;
+                            lateSeq = opened && seenSeq == seqBefore ? seqAfter : null;
                             break;
                         }
                     }
@@ -411,23 +432,24 @@ public sealed class ClipboardGuard : IDisposable
         return false;
     }
 
-    private static (string? Text, uint Sequence, bool Opened) ReadTextAndSequenceCore()
+    private static (string? Text, uint SeqBefore, uint SeqAfter, bool Opened) ReadTextAndSequenceCore()
     {
-        if (!TryOpenClipboard()) return (null, 0, false);
+        if (!TryOpenClipboard()) return (null, 0, 0, false);
         try
         {
-            var seq = Win32.GetClipboardSequenceNumber();
-            if (IsConcealedOpenClipboard()) return (null, seq, true);
-            if (!Win32.IsClipboardFormatAvailable(Win32.CF_UNICODETEXT)) return (null, seq, true);
+            var seqBefore = Win32.GetClipboardSequenceNumber();
+            if (IsConcealedOpenClipboard()) return (null, seqBefore, seqBefore, true);
+            if (!Win32.IsClipboardFormatAvailable(Win32.CF_UNICODETEXT)) return (null, seqBefore, seqBefore, true);
 
             var handle = Win32.GetClipboardData(Win32.CF_UNICODETEXT);
-            if (handle == 0) return (null, seq, true);
+            var seqAfter = Win32.GetClipboardSequenceNumber();
+            if (handle == 0) return (null, seqBefore, seqAfter, true);
 
             var ptr = Win32.GlobalLock(handle);
-            if (ptr == 0) return (null, seq, true);
+            if (ptr == 0) return (null, seqBefore, seqAfter, true);
             try
             {
-                return (Marshal.PtrToStringUni(ptr), seq, true);
+                return (Marshal.PtrToStringUni(ptr), seqBefore, seqAfter, true);
             }
             finally
             {

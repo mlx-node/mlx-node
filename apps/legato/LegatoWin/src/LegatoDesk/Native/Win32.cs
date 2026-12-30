@@ -384,6 +384,9 @@ internal static class Win32
     public static extern bool DestroyWindow(nint hWnd);
 
     [DllImport("user32.dll")]
+    public static extern nint GetClipboardOwner();
+
+    [DllImport("user32.dll")]
     public static extern nint DefWindowProcW(nint hWnd, uint msg, nuint wParam, nint lParam);
 
     [DllImport("user32.dll", SetLastError = true)]

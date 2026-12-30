@@ -258,13 +258,29 @@ public sealed class DoubleCopyWatcher : IDoubleCopyWatcher
             return;
         }
 
-        // Always record user's latest copy for the 120s fallback.
-        _selection.RecordUserCopy(app, seq);
-
-        // Must correspond to a recent Ctrl+C press (within 350ms).
+        // Only attribute clipboard updates to an explicit user Ctrl+C press within SettleMs,
+        // and reject updates whose clipboard owner belongs to another (or excluded) process.
         var lastKeyMs = Interlocked.Read(ref _lastCtrlCKeyMs);
         if (lastKeyMs == 0 || nowMs - lastKeyMs > SettleMs)
             return;
+
+        var ownerHwnd = Win32.GetClipboardOwner();
+        if (ownerHwnd != 0)
+        {
+            _ = Win32.GetWindowThreadProcessId(ownerHwnd, out var ownerPid);
+            if (ownerPid != 0 && (int)ownerPid != app.ProcessId)
+            {
+                var ownerExe = Win32.GetProcessExecutablePath((int)ownerPid);
+                if (string.IsNullOrEmpty(ownerExe) || _selection.IsExcluded(AppListService.NormalizeAppId(ownerExe)))
+                {
+                    _firstCopyMs = 0;
+                    return;
+                }
+            }
+        }
+
+        // Record verified user Ctrl+C copy for the 120s fallback.
+        _selection.RecordUserCopy(app, seq);
 
         var isDouble = false;
         if (_firstCopyMs == 0 || nowMs - _firstCopyMs > WindowMs)
@@ -305,19 +321,20 @@ public sealed class DoubleCopyWatcher : IDoubleCopyWatcher
                 if (token.IsCancellationRequested || !IsEnabled || _selection.IsExcluded(app.Id)) return;
 
                 string? copied = null;
-                uint readSeq = 0;
+                uint seqAfterRender = seq;
                 for (var attempt = 0; attempt < 8 && copied is null && !token.IsCancellationRequested; attempt++)
                 {
                     if (ClipboardGuard.SequenceNumber != seq)
                         return;
 
-                    var (text, lockedSeq, opened) = await _clipboard.ReadTextAndSequenceAsync(token).ConfigureAwait(false);
+                    var (text, seqBefore, seqAfter, opened) = await _clipboard.ReadTextAndSequenceAsync(token).ConfigureAwait(false);
                     if (opened)
                     {
-                        if (lockedSeq != seq)
+                        // Accept delayed-render advance (seqAfter >= seqBefore) as long as we opened the triggering copy (seqBefore == seq).
+                        if (seqBefore != seq)
                             return;
                         copied = text;
-                        readSeq = lockedSeq;
+                        seqAfterRender = seqAfter;
                     }
                     if (copied is null)
                         await Task.Delay(20, token).ConfigureAwait(false);
@@ -325,12 +342,11 @@ public sealed class DoubleCopyWatcher : IDoubleCopyWatcher
 
                 if (token.IsCancellationRequested
                     || string.IsNullOrWhiteSpace(copied)
-                    || readSeq != seq
-                    || ClipboardGuard.SequenceNumber != seq
+                    || ClipboardGuard.SequenceNumber != seqAfterRender
                     || _selection.IsExcluded(app.Id))
                     return;
 
-                _selection.RecordUserCopy(app, seq, copied);
+                _selection.RecordUserCopy(app, seqAfterRender, copied);
                 var ptr = GetPointer();
                 var deskText = new DeskText(
                     Text: copied,

@@ -45,7 +45,8 @@ public sealed record DeskText(
     bool NeedsCompletion,
     string? SelectionId,
     bool LacksClipboard = false,
-    DeskTextWay Way = DeskTextWay.Selection)
+    DeskTextWay Way = DeskTextWay.Selection,
+    nint MonitorHandle = 0)
 {
     public static DeskText Preview { get; } = new(
         Text: "Bring a warm coat, because the wind is strong on the upper deck.",
