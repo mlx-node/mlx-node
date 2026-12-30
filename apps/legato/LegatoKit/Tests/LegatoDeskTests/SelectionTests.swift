@@ -253,6 +253,18 @@
       #expect(await !isOpen)
     }
 
+    /// An app can need a second to take the switch, and the person goes on meanwhile.
+    @Test func anAppThatLeavesDuringTheSwitchIsLeftAlone() async {
+      let desk = Desk(FakeField())
+      let mac = desk.mac
+      mac.electron = .init(pid: notes.pid, start: .now)
+      desk.root.state.withLock { state in
+        state.onSwitch = { DispatchQueue.main.sync { MainActor.assumeIsolated { mac.front = mail } } }
+      }
+      #expect(await !desk.selection.openPages(of: notes, switches: true, waits: true))
+      #expect(desk.root.state.withLock(\.switched) == ["AXManualAccessibility"])
+    }
+
     @Test func aSecretOnTheClipboardIsTheReason() async {
       let desk = Desk()
       desk.mac.fake.copySecret()

@@ -382,12 +382,14 @@
     func openPages(of app: SourceApp, switches isWanted: Bool, waits: Bool = false) async -> Bool {
       let root = system.root
       let end = ContinuousClock.now + pace.start
+      // After each question, because the person goes on while the app takes its time.
+      let hasLeft = { [system] in waits && (Task.isCancelled || system.front()?.pid != app.pid) }
       while true {
         let isAwake = await Elsewhere.run(within: .seconds(1), late: false) {
           do throws(ElementProblem) { _ = try root(app).value("AXRole") } catch { return error != .silent }
           return true
         }
-        if waits, Task.isCancelled || system.front()?.pid != app.pid { return false }
+        if hasLeft() { return false }
         if isAwake { break }
         guard waits, ContinuousClock.now < end else { return false }
         await Elsewhere.pause(pace.again)
@@ -396,7 +398,7 @@
       guard isWanted, let electron = system.electron(app), switches.begin(electron) else { return true }
       let isOn = await Elsewhere.run(within: .seconds(1), late: false) { root(app).switchOn("AXManualAccessibility") }
       if !isOn { switches.failed(electron) }
-      return true
+      return !hasLeft()
     }
   }
 
