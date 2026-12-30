@@ -128,8 +128,9 @@ export function MetricTicker(props: MetricTickerProps): ReactElement {
   const live = props.live !== false;
   const [resting, setResting] = useState(!live);
   const drift = overflow && rich && !stale && !resting;
-  if (live ? resting : !resting && !drift) setResting(!live);
-  const moving = drift && inView && !hovered && !focused && openKey === null;
+  const held = hovered || focused || openKey !== null;
+  if (live ? resting && !held : !resting && !drift) setResting(!live);
+  const moving = drift && inView && !held;
   const openItem = openKey === null ? undefined : items.find((item) => item.key === openKey);
 
   useLayoutEffect(() => {
