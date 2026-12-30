@@ -59,6 +59,7 @@ public sealed class SelectionWatcher : ISelectionWatcher
     private SelectionKey? _knownKey;
     private bool _isShown;
     private long _turn;
+    private long _suppressUntilTick;
 
     public event Action<DeskText>? SelectionDetected;
     public event Action? SelectionDismissed;
@@ -116,6 +117,12 @@ public sealed class SelectionWatcher : ISelectionWatcher
     {
         lock (_stateLock)
             StopInternalLocked();
+    }
+
+    public void CancelPendingRead()
+    {
+        Volatile.Write(ref _suppressUntilTick, Environment.TickCount64 + 350);
+        Interlocked.Increment(ref _turn);
     }
 
     public IReadOnlyList<MonitorInfo> GetMonitors() => ScreenCapture.GetMonitors();
@@ -313,6 +320,7 @@ public sealed class SelectionWatcher : ISelectionWatcher
             case HookEventKind.LeftUp:
                 if (!_pointerIsDown) break;
                 _pointerIsDown = false;
+                if (Environment.TickCount64 <= Volatile.Read(ref _suppressUntilTick)) break;
 
                 var upPoint = new PointF(ev.X, ev.Y);
                 var dragDist = double.Hypot(upPoint.X - _downPoint.X, upPoint.Y - _downPoint.Y);
@@ -379,7 +387,8 @@ public sealed class SelectionWatcher : ISelectionWatcher
         _ = Task.Run(async () =>
         {
             await Task.Delay(delayMs).ConfigureAwait(false);
-            if (!_isWatching || Interlocked.Read(ref _turn) != mine) return;
+            if (!_isWatching || Interlocked.Read(ref _turn) != mine ||
+                Environment.TickCount64 <= Volatile.Read(ref _suppressUntilTick)) return;
 
             DeskText? detected = null;
             try
@@ -391,7 +400,8 @@ public sealed class SelectionWatcher : ISelectionWatcher
                 detected = null;
             }
 
-            if (!_isWatching || Interlocked.Read(ref _turn) != mine) return;
+            if (!_isWatching || Interlocked.Read(ref _turn) != mine ||
+                Environment.TickCount64 <= Volatile.Read(ref _suppressUntilTick)) return;
 
             if (resetKnownOnly)
             {

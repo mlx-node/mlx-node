@@ -328,6 +328,7 @@ public interface ISelectionWatcher : IDisposable
     bool IsWatching { get; }
     void Start(ISelectionSource selectionSource);
     void Stop();
+    void CancelPendingRead();
 
     IReadOnlyList<MonitorInfo> GetMonitors();
     MonitorInfo? MonitorAt(PointF point);
@@ -662,6 +663,7 @@ public sealed class PreviewSelectionWatcher : ISelectionWatcher
 
     public void Start(ISelectionSource selectionSource) => IsWatching = true;
     public void Stop() => IsWatching = false;
+    public void CancelPendingRead() { }
     public void SimulateSelection(DeskText text) => SelectionDetected?.Invoke(text);
     public void SimulateDismiss() => SelectionDismissed?.Invoke();
 

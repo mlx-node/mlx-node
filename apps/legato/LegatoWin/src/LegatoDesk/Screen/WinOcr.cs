@@ -4,6 +4,7 @@ using LegatoCore.Text;
 using Windows.Graphics.Imaging;
 using Windows.Media.Ocr;
 using Windows.Storage.Streams;
+using Windows.System.UserProfile;
 
 namespace LegatoDesk;
 
@@ -51,15 +52,15 @@ public sealed class WinOcr : IScreenText
         if (capture.Width <= 0 || capture.Height <= 0 || capture.BgraPixels.Length < capture.Width * capture.Height * 4)
             throw new PictureProblemException(PictureProblemKind.NoText);
 
-        var engine = CreateOcrEngine();
-        if (engine is null)
+        var engines = CreateCandidateEngines();
+        if (engines.Count == 0)
             throw new PictureProblemException(PictureProblemKind.Failed, "No Windows OCR language pack is installed.");
 
         cancellationToken.ThrowIfCancellationRequested();
 
         try
         {
-            var rawText = await RecognizeWithScalingAsync(engine, capture, cancellationToken).ConfigureAwait(false);
+            var rawText = await RecognizeWithScalingAsync(engines, capture, cancellationToken).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(rawText))
                 throw new PictureProblemException(PictureProblemKind.NoText);
 
@@ -84,21 +85,54 @@ public sealed class WinOcr : IScreenText
         }
     }
 
-    private static OcrEngine? CreateOcrEngine()
+    private static List<OcrEngine> CreateCandidateEngines()
     {
-        var engine = OcrEngine.TryCreateFromUserProfileLanguages();
-        if (engine is not null) return engine;
+        var engines = new List<OcrEngine>();
+        var seenTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void TryAdd(OcrEngine? engine)
+        {
+            if (engine is null) return;
+            if (seenTags.Add(engine.RecognizerLanguage.LanguageTag))
+                engines.Add(engine);
+        }
+
+        TryAdd(OcrEngine.TryCreateFromUserProfileLanguages());
 
         var available = OcrEngine.AvailableRecognizerLanguages;
-        if (available is null || available.Count == 0) return null;
+        if (available is null || available.Count == 0)
+            return engines;
 
-        var preferred = available.FirstOrDefault(l => l.LanguageTag.StartsWith("en", StringComparison.OrdinalIgnoreCase))
-            ?? available[0];
-        return OcrEngine.TryCreateFromLanguage(preferred);
+        // Follow the user's Windows preferred language order before falling back to alphabetical OCR packs
+        // so e.g. Simplified Chinese isn't misread by an alphabetically earlier Japanese recognizer.
+        IReadOnlyList<string>? profileLanguages = null;
+        try { profileLanguages = GlobalizationPreferences.Languages; }
+        catch { }
+
+        if (profileLanguages is not null)
+        {
+            foreach (var pref in profileLanguages)
+            {
+                var match = available.FirstOrDefault(l =>
+                    string.Equals(l.LanguageTag, pref, StringComparison.OrdinalIgnoreCase))
+                    ?? available.FirstOrDefault(l =>
+                        Languages.IsSame(l.LanguageTag, pref));
+                if (match is not null && !seenTags.Contains(match.LanguageTag))
+                    TryAdd(OcrEngine.TryCreateFromLanguage(match));
+            }
+        }
+
+        foreach (var lang in available)
+        {
+            if (!seenTags.Contains(lang.LanguageTag))
+                TryAdd(OcrEngine.TryCreateFromLanguage(lang));
+        }
+
+        return engines;
     }
 
     private static async Task<string> RecognizeWithScalingAsync(
-        OcrEngine engine,
+        IReadOnlyList<OcrEngine> engines,
         ScreenCaptureResult capture,
         CancellationToken ct)
     {
@@ -109,7 +143,7 @@ public sealed class WinOcr : IScreenText
             ? await ScaleBitmapAsync(capture, 2.0, ct).ConfigureAwait(false)
             : CreateSoftwareBitmap(capture.BgraPixels, capture.Width, capture.Height);
 
-        var text = await RunEngineAsync(engine, firstBitmap, ct).ConfigureAwait(false);
+        var text = await RunEnginesAsync(engines, firstBitmap, ct).ConfigureAwait(false);
         if (!string.IsNullOrWhiteSpace(text))
             return text;
 
@@ -120,7 +154,7 @@ public sealed class WinOcr : IScreenText
             if (capture.Width * 2 <= maxDim && capture.Height * 2 <= maxDim)
             {
                 using var upscaled = await ScaleBitmapAsync(capture, 2.0, ct).ConfigureAwait(false);
-                text = await RunEngineAsync(engine, upscaled, ct).ConfigureAwait(false);
+                text = await RunEnginesAsync(engines, upscaled, ct).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(text))
                     return text;
             }
@@ -129,11 +163,25 @@ public sealed class WinOcr : IScreenText
             {
                 var scale = (double)MaxWidthForRetry / capture.Width;
                 using var downscaled = await ScaleBitmapAsync(capture, scale, ct).ConfigureAwait(false);
-                text = await RunEngineAsync(engine, downscaled, ct).ConfigureAwait(false);
+                text = await RunEnginesAsync(engines, downscaled, ct).ConfigureAwait(false);
             }
         }
 
         return text;
+    }
+
+    private static async Task<string> RunEnginesAsync(
+        IReadOnlyList<OcrEngine> engines,
+        SoftwareBitmap bitmap,
+        CancellationToken ct)
+    {
+        foreach (var engine in engines)
+        {
+            var text = await RunEngineAsync(engine, bitmap, ct).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(text))
+                return text;
+        }
+        return "";
     }
 
     private static async Task<string> RunEngineAsync(OcrEngine engine, SoftwareBitmap bitmap, CancellationToken ct)

@@ -43,6 +43,7 @@ public sealed class TryStep : UserControl
     private bool _suppressSwitch;
     private bool _isPointerDown;
     private uint? _activePointerId;
+    private Microsoft.UI.Input.PointerDeviceType _activePointerDeviceType;
 
     public TryStep(DeskModel app, PortatoWatch portato, Action onOpenModel)
     {
@@ -73,6 +74,7 @@ public sealed class TryStep : UserControl
         {
             _isPointerDown = true;
             _activePointerId = e.Pointer.PointerId;
+            _activePointerDeviceType = e.Pointer.PointerDeviceType;
             _recorder.Stop(_app);
         }), true);
 
@@ -108,11 +110,14 @@ public sealed class TryStep : UserControl
 
         _practiceBox.SelectionChanged += (_, _) =>
         {
-            int primaryVk = GetSystemMetrics(SmSwapButton) != 0 ? VkRButton : VkLButton;
-            if (_isPointerDown && (GetAsyncKeyState(primaryVk) & 0x8000) == 0)
+            if (_isPointerDown && _activePointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse)
             {
-                _isPointerDown = false;
-                _activePointerId = null;
+                int primaryVk = GetSystemMetrics(SmSwapButton) != 0 ? VkRButton : VkLButton;
+                if ((GetAsyncKeyState(primaryVk) & 0x8000) == 0)
+                {
+                    _isPointerDown = false;
+                    _activePointerId = null;
+                }
             }
             if (!_isPointerDown)
             {

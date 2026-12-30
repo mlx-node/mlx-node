@@ -34,6 +34,7 @@ public static class LicensesDialog
             XamlRoot = xamlRoot,
             MaxWidth = 600,
         };
+        dialog.Resources["ContentDialogMaxWidth"] = 600.0;
 
         var title = new TextBlock
         {
@@ -98,7 +99,8 @@ public static class LicensesDialog
         {
             Orientation = Orientation.Vertical,
             Spacing = 16,
-            Width = 512,
+            MinWidth = 460,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
         };
         stack.Children.Add(title);
         stack.Children.Add(intro);

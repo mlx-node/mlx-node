@@ -1,5 +1,7 @@
+using System.Text;
 using LegatoCore.Check;
 using LegatoCore.Model;
+using LegatoCore.Store;
 using LegatoCore.Text;
 using Xunit;
 
@@ -39,5 +41,31 @@ public class RegressionTests
 
         var german = Sentence.Split("Er sagte: „Ich komme morgen.“ Dann ging er.");
         Assert.Equal(["Er sagte: „Ich komme morgen.“", "Dann ging er."], german.Select(s => s.Text).ToArray());
+    }
+
+    [Fact]
+    public void SettingsStoreStripsUtf8BomAndFallsBackOnCorruptJson()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "legato-reg-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var path = Path.Combine(dir, "settings.json");
+            var json = "{\"provider\":\"portato\",\"hostId\":\"this-pc\",\"rules\":\"Rule 1\\nRule 2\"}";
+            File.WriteAllBytes(path, [0xEF, 0xBB, 0xBF, .. Encoding.UTF8.GetBytes(json)]);
+
+            var bomStore = new SettingsStore(path);
+            Assert.Equal(Provider.Portato, bomStore.Settings.Provider);
+            Assert.Equal("this-pc", bomStore.Settings.HostId);
+            Assert.Equal("Rule 1\nRule 2", bomStore.Settings.Rules);
+
+            File.WriteAllText(path, "{ \"provider\": \"portato\", truncated");
+            var corruptStore = new SettingsStore(path);
+            Assert.Null(corruptStore.Settings.Provider);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
     }
 }

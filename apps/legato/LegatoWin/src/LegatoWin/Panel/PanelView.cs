@@ -764,12 +764,14 @@ public sealed class PanelView : UserControl
     private async void OnDrop(object sender, DragEventArgs e)
     {
         _bounds.IsTarget = false;
+        _app.Desk.SelectionWatcher.CancelPendingRead();
         DragOperationDeferral deferral = e.GetDeferral();
         try
         {
             GivenText? given = await GivenText.FromDataPackageAsync(e.DataView);
             if (given is not null)
             {
+                _app.Desk.SelectionWatcher.CancelPendingRead();
                 _model.Take(given);
             }
         }

@@ -112,7 +112,12 @@ public sealed class SettingsStore
         try
         {
             var bytes = File.ReadAllBytes(path);
-            return JsonSerializer.Deserialize<WritingSettings>(bytes, JsonOptions);
+            ReadOnlySpan<byte> span = bytes;
+            if (span.Length >= 3 && span[0] == 0xEF && span[1] == 0xBB && span[2] == 0xBF)
+            {
+                span = span[3..];
+            }
+            return JsonSerializer.Deserialize<WritingSettings>(span, JsonOptions);
         }
         catch
         {
