@@ -1720,11 +1720,6 @@ export class ChatService {
     return false;
   }
 
-  /** A Work folder the app made for a conversation started without a folder, and still the folder it made. */
-  private isScratchFolder(cwd: string): boolean {
-    return this.scratchFolders.owns(cwd);
-  }
-
   /** Where a none pick is read before its folder exists: a child of the scratch root that is not made. */
   private scratchStandIn(): string {
     return join(realFolder(this.scratch), stampName(this.now()));
@@ -4484,7 +4479,7 @@ export class ChatService {
       this.hostStarts.delete(id);
       this.originChanged(id, null);
       const cwd = conversation.info.cwd;
-      if (cwd !== null && this.isScratchFolder(cwd) && !this.cwdInUse(cwd, id)) await this.removeScratch(cwd);
+      if (cwd !== null && this.scratchFolders.owns(cwd) && !this.cwdInUse(cwd, id)) await this.removeScratch(cwd);
       this.emitHost({ type: 'conversations-changed' });
       return {};
     } catch (error) {
@@ -5352,7 +5347,7 @@ export class ChatService {
     return new Conversation(info, {
       needles: () => this.needles(),
       flushMs: this.opts.flushMs,
-      noFolder: (cwd) => this.isScratchFolder(cwd),
+      noFolder: (cwd) => this.scratchFolders.has(cwd),
       shotBytes: (callId) =>
         this.shotSizes.get(info.id)?.get(callId) ?? statBrowserShot(this.opts.paths.browserShots, info.id, callId),
     });
