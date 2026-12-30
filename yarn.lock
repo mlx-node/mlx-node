@@ -1287,17 +1287,17 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@fontsource-variable/geist-mono@npm:6.0.1":
-  version: 6.0.1
-  resolution: "@fontsource-variable/geist-mono@npm:6.0.1"
-  checksum: 10c0/cbda6c21e8de0bb48c5e12cea800b86c9dfeeb7159b1d4998f2b5792e00b97b456607891bdb4ebb14e3dc3ac1ac6af015b9c30b9ede604d06b3c99968450c736
+"@fontsource-variable/geist-mono@npm:6.0.2":
+  version: 6.0.2
+  resolution: "@fontsource-variable/geist-mono@npm:6.0.2"
+  checksum: 10c0/df915877aa33e6034ef4221fe026ea41d37c1e7e64ef6242dbb6dc3dbf546e7a5a5573e0b1aca8e0ee8b0154c647182ec77d7aebdb28b16e8842ede90cec4bdd
   languageName: node
   linkType: hard
 
-"@fontsource-variable/geist@npm:6.0.1":
-  version: 6.0.1
-  resolution: "@fontsource-variable/geist@npm:6.0.1"
-  checksum: 10c0/9015feec1cb0a43df71f6f3e1081aef360daffb1cdc4262eafe7445d8645e54d4798b84452be227a46b6f7420385b40373766971cbfd9975d9cffb9be1e66378
+"@fontsource-variable/geist@npm:6.0.2":
+  version: 6.0.2
+  resolution: "@fontsource-variable/geist@npm:6.0.2"
+  checksum: 10c0/08d4948d7a8199588cc1a54370f84fae8d42bc6db4fd292086ce141aa2b058d0be12563b9ec3675d1bade429dce3bf145f1c4b181f78156644f98e89e1855f70
   languageName: node
   linkType: hard
 
@@ -1308,10 +1308,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@fontsource/geist@npm:6.0.1":
-  version: 6.0.1
-  resolution: "@fontsource/geist@npm:6.0.1"
-  checksum: 10c0/c0d6d6678457dd275ed2598936e7cb861358effdefcd0ef36f149aee00fc5e3429b794d249fbc60a8557379df185ef1ff57f4ea1db2ca7e983538dec26828e0a
+"@fontsource/geist@npm:6.0.2":
+  version: 6.0.2
+  resolution: "@fontsource/geist@npm:6.0.2"
+  checksum: 10c0/6946c982a7d9a7cc139bbf93f4979ac98a46c7baf4d7cf91718d5436ba037e7680fcd2d97382cb861e7d1e4dabd10a0905421df2d4cfa35e59285b7e26aacff1
   languageName: node
   linkType: hard
 
@@ -2059,8 +2059,8 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@mlx-node/dashboard@workspace:packages/dashboard"
   dependencies:
-    "@fontsource-variable/geist": "npm:6.0.1"
-    "@fontsource-variable/geist-mono": "npm:6.0.1"
+    "@fontsource-variable/geist": "npm:6.0.2"
+    "@fontsource-variable/geist-mono": "npm:6.0.2"
     "@fontsource-variable/inter": "npm:6.0.1"
     "@huggingface/hub": "npm:^2.17.10"
     "@mlx-node/agent": "workspace:*"
@@ -10735,10 +10735,10 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "mlx-node-website@workspace:website"
   dependencies:
-    "@fontsource-variable/geist": "npm:6.0.1"
-    "@fontsource-variable/geist-mono": "npm:6.0.1"
+    "@fontsource-variable/geist": "npm:6.0.2"
+    "@fontsource-variable/geist-mono": "npm:6.0.2"
     "@fontsource-variable/inter": "npm:6.0.1"
-    "@fontsource/geist": "npm:6.0.1"
+    "@fontsource/geist": "npm:6.0.2"
     "@fontsource/inter": "npm:6.0.1"
     "@radix-ui/react-portal": "npm:1.3.3"
     "@radix-ui/react-tabs": "npm:1.2.8"
