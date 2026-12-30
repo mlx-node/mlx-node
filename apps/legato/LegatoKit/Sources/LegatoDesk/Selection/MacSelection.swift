@@ -31,6 +31,9 @@
       var tick = Duration.milliseconds(25)
       /// A shortcut takes a copy of the person that is not older than this, when the app itself says nothing.
       var copyAge = 120.0
+      /// An app that only starts answers after a few seconds. So long it is asked again, with this pause.
+      var start = Duration.seconds(20)
+      var again = Duration.milliseconds(300)
     }
 
     public var excluded: Set<String> = []
@@ -50,6 +53,7 @@
     private var observer: SelectionObserver?
     private var activation: (any NSObjectProtocol)?
     private var switches: ElectronSwitches
+    private var opening: Task<Void, Never>?
 
     /// Make one, and keep it as long as the app runs.
     public convenience init(access: any DeskAccess) {
@@ -351,6 +355,7 @@
 
     private func cameToFront() {
       events?.hearKeys(access.control != .none)
+      opening?.cancel()
       guard let app = system.front(), app.pid != getpid(), !excluded.contains(app.bundleId),
         access.mayControl(app.bundleId)
       else {
@@ -358,9 +363,8 @@
         return
       }
       let isWatching = watcher != nil
-      Task {
-        await openPages(of: app, switches: isWatching)
-        if system.front()?.pid == app.pid { await observer?.observe(app.pid) }
+      opening = Task {
+        if await openPages(of: app, switches: isWatching, waits: true) { await observer?.observe(app.pid) }
       }
     }
 
@@ -371,17 +375,28 @@
 
     /// Chrome makes its pages readable when somebody asks for the role of the app, and Electron with a switch of its
     /// own. Both need up to two seconds. `AXEnhancedUserInterface` would do it too, and breaks window managers.
-    private func openPages(of app: SourceApp, switches isWanted: Bool) async {
-      let electron = isWanted ? system.electron(app) : nil
-      let switchesOn = electron.map { switches.begin($0) } ?? false
+    ///
+    /// An app comes to the front before it answers, and nothing says when it does. With `waits` Legato asks again while
+    /// the app stays in front. False: it did not answer, or it is not in front any more.
+    @discardableResult
+    func openPages(of app: SourceApp, switches isWanted: Bool, waits: Bool = false) async -> Bool {
       let root = system.root
-      let isOn = await Elsewhere.run(within: .seconds(1), late: false) {
-        let root = root(app)
-        let isOn = switchesOn ? root.switchOn("AXManualAccessibility") : true
-        _ = try? root.value("AXRole")
-        return isOn
+      let end = ContinuousClock.now + pace.start
+      while true {
+        let isAwake = await Elsewhere.run(within: .seconds(1), late: false) {
+          do throws(ElementProblem) { _ = try root(app).value("AXRole") } catch { return error != .silent }
+          return true
+        }
+        if waits, Task.isCancelled || system.front()?.pid != app.pid { return false }
+        if isAwake { break }
+        guard waits, ContinuousClock.now < end else { return false }
+        await Elsewhere.pause(pace.again)
       }
-      if let electron, switchesOn, !isOn { switches.failed(electron) }
+      // Only to an app that answers: a busy one would take the switch late, and a second one after it.
+      guard isWanted, let electron = system.electron(app), switches.begin(electron) else { return true }
+      let isOn = await Elsewhere.run(within: .seconds(1), late: false) { root(app).switchOn("AXManualAccessibility") }
+      if !isOn { switches.failed(electron) }
+      return true
     }
   }
 

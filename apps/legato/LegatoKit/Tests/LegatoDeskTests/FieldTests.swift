@@ -38,6 +38,17 @@
       #expect(selection(FieldReader.read(in: FakeField.app(field)))?.isWeb == true)
     }
 
+    /// The focus in Claude is on the part around the text.
+    @Test func aPartOfAPageWithAnEmptyFrameGivesTheOneOfItsMarkers() {
+      let field = FakeField.web("Bring a warm coat.", selected: "warm coat")
+      let real = CGRect(x: 40, y: 60, width: 120, height: 18)
+      field.state.withLock {
+        $0.values["AXBoundsForRange"] = .frame(CGRect(x: 0, y: 967, width: 0, height: 0))
+        $0.values["AXBoundsForTextMarkerRange"] = .frame(real)
+      }
+      #expect(selection(FieldReader.read(in: FakeField.app(field)))?.frame == real)
+    }
+
     @Test func aFieldThatKnowsOnlyItsRangeGivesTheTextToo() {
       let field = FakeField.native("Bring a warm coat.", selected: "warm coat")
       field.state.withLock { $0.values["AXSelectedText"] = .text("") }

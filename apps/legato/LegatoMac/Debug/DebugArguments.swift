@@ -10,6 +10,9 @@
   ///     -frames <folder> [-only <word>] draws each ``Film`` at several times to PNG files, and quits.
   ///     -selfTest <text>               sends the text through three actions and prints what came of them, without a
   ///                                    window. It needs the next argument, and one of the last two.
+  ///     -lookAt <bundle id>            prints what Legato can read in that app, as roles and lengths, and quits.
+  ///                                    `-switch` asks an Electron app for its pages first. Start it with `open`, or
+  ///                                    macOS takes the permission of the terminal.
   ///     -settingsFolder <folder>       `settings.json` is there. Keys and pairings are in memory.
   ///     -endpointFile <file>           stands in for the file that Portato writes for programs on this Mac.
   ///     -engineURL <address>           an engine on this Mac without a token, in the place of each Portato.
@@ -21,6 +24,8 @@
     static let only = value(of: "-only")
     static let wait = value(of: "-wait").flatMap(Double.init).map { Duration.seconds($0) }
     static let selfTest = value(of: "-selfTest")
+    static let lookAt = value(of: "-lookAt")
+    static let isSwitching = all.contains("-switch")
     static let settingsFolder = file("-settingsFolder")
     static let localPortato = file("-endpointFile").map { LocalPortato(file: $0) { true } } ?? LocalPortato()
     /// The demo and the shots get their answers from an engine.

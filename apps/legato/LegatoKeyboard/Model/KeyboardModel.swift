@@ -23,6 +23,8 @@ import UIKit
   var field = Field()
   var hasGlobe = false
   var words = WordSuggestions()
+  /// The place of the words stays between two words, so that the bar does not change with each space.
+  var keepsWords = false
   var review: Review?
   var problem: WritingProblem?
   /// The card that is just fixed, by ``Correction/place``.
@@ -81,6 +83,7 @@ import UIKit
   @ObservationIgnored var checkWait: Task<Void, Never>?
   @ObservationIgnored var checkWork: Task<Void, Never>?
   @ObservationIgnored var wordsWork: Task<Void, Never>?
+  @ObservationIgnored var keepWait: Task<Void, Never>?
   @ObservationIgnored var undoWait: Task<Void, Never>?
   @ObservationIgnored var noticeWait: Task<Void, Never>?
   @ObservationIgnored var oldTextWait: Task<Void, Never>?
@@ -113,6 +116,7 @@ import UIKit
 
   /// Heavy work for after the first frame.
   func settle() {
+    spelling.warmUp()
     if hasFullAccess {
       KeyboardNote.write()
       // It reads the model and the keys again, and the first check needs them.
@@ -122,11 +126,12 @@ import UIKit
   }
 
   func disappear() {
-    for work in [checkWait, checkWork, wordsWork, undoWait, noticeWait, oldTextWait, cleanWait] { work?.cancel() }
+    let work = [checkWait, checkWork, wordsWork, keepWait, undoWait, noticeWait, oldTextWait, cleanWait]
+    work.forEach { $0?.cancel() }
     run.clear()
     waitingKeys.clear()
     closePrompt()
-    (panel, phase, words, review, problem) = (.keys, .quiet, WordSuggestions(), nil, nil)
+    (panel, phase, words, keepsWords, review, problem) = (.keys, .quiet, WordSuggestions(), false, nil, nil)
     (offer, canUndo, notice, oldText, source, fixing) = (nil, false, nil, nil, nil, nil)
     gate.forget()
     (documentID, proof) = (nil, TextProof())
@@ -275,7 +280,7 @@ import UIKit
   }
 
   func showUndo() {
-    canUndo = true
+    (canUndo, keepsWords) = (true, false)
     undoWait?.cancel()
     undoWait = Task { [weak self] in
       try? await Task.sleep(for: .seconds(6))

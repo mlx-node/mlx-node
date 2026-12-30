@@ -62,6 +62,13 @@ final class DeviceSpelling: SpellingSource {
     languages = [first] + own.filter { $0 != first }
   }
 
+  /// iOS reads its lists at the first question, and the first letter of a person would wait for that.
+  func warmUp() {
+    _ = isKnown("a")
+    _ = completions(for: "a")
+    _ = guesses(for: "teh")
+  }
+
   func isKnown(_ word: String) -> Bool {
     let range = NSRange(location: 0, length: word.utf16.count)
     return languages.contains {

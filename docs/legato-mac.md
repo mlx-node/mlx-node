@@ -71,6 +71,10 @@ excluded app? ─► password field or secure input? ─► allowed? ─► Acce
   waits for selections, or after the first text that the person takes there. A second one tells VS Code that a screen
   reader is there, so Legato keeps the list also when it starts again. `AXEnhancedUserInterface` never: window managers
   break with it.
+- An app that only starts does not answer yet, and Electron then refuses the switch. So Legato asks again each 0.3 s, for
+  20 s, while the app stays in front. Before the first answer it sends no switch.
+- The place of a web text comes from `AXBoundsForTextMarkerRange` when `AXBoundsForRange` gives an empty frame, as Claude
+  does for a text over more than one line.
 - Accessibility calls block, so they run off the main thread, with a short timeout.
 - An app that does not answer, or that Legato may not control: the shortcut takes what the person copied there with `⌘C`
   in the last two minutes.
@@ -352,6 +356,16 @@ the pictures are invented. Both also print a line for each picture with a contro
 ring; a good run prints none. A debug build has more arguments
 (`LegatoMac/Debug/DebugArguments.swift`): `-demo` runs on invented texts, and `-selfTest` sends one text through the panel
 to a test engine. No test can prove what needs a permission: a selection, Replace and the screen in real apps.
+
+When the pill does not come in an app, `-lookAt` prints what Legato can read there, as roles and lengths and never a text.
+`-switch` asks an Electron app for its pages first.
+
+```bash
+open -n -W --stdout <file> Legato.app --args -lookAt <bundle id>
+```
+
+Start a build that needs a permission with `open`. macOS takes the permission of the program that starts it, so from a
+terminal without Accessibility Legato has none, and the pill comes in no app.
 
 ## Updates
 

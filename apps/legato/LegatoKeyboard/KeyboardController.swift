@@ -79,6 +79,7 @@ final class KeyboardController: UIInputViewController {
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
     touchAtOnce()
+    keys.wake()
     // The first frame comes before all work that can wait.
     Task { [weak self] in
       await Task.yield()

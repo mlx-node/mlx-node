@@ -202,7 +202,12 @@ and a newer pairing stays as it is.
 
 - It checks 0.9 s after the last key, when the text has 3 words or more. It never checks a field for an email address, a
   web address, a search, a number, a user name or a code.
-- The first fix stands in the bar, and a tap applies it. While a word is typed, the bar has the word suggestions.
+- The first fix stands in the bar, and a tap applies it. While a word is typed, the bar has the word suggestions, from the
+  first letter on. Between two words the row stays, empty, and it leaves 1.2 s after the last key, so the bar does not
+  change with each space.
+- The words change as on the system keyboard (`LegatoKeyboard/Views/MorphingWord`): the letters that both words have slide
+  to their new place, the others fade from left to right, all in about 0.3 s. A word in a script without single letters,
+  such as Chinese, fades as one piece. With Reduce Motion nothing slides or grows.
 - In a password field, and in a field right above one, iOS offers only its own keyboards. It takes such a field for a user
   name.
 - Review has a card for each sentence: removed words struck in red, new words in green, the reason under it, Skip and Fix.
@@ -225,6 +230,9 @@ and a newer pairing stays as it is.
 - Without Full Access iOS gives a keyboard no network. Then the keys, the autocorrect, the spelling and the own words work,
   and the mark says what Full Access adds.
 - The keys use the system font and the look of the system keyboard. The background is clear, because iOS 26 draws the glass.
+  The colors, the sizes and the times of a pressed key come from films of the system keyboard in the simulator: a letter
+  has its preview 3 pt above the key, and it stays 0.04 s after the finger leaves, so a fast tap is seen too.
+  Limit: iOS lets a keyboard draw nothing above its own top edge, so the preview of the first row is lower.
 - Only `LegatoKeys/DocumentEditor` changes the text of an app. It reads the text again before a change, changes the
   smallest part, and checks the result. When the text is not the one it knows, it does nothing and says so. When the
   text around the words has changed, it looks for them again, and does nothing when they stand there twice.

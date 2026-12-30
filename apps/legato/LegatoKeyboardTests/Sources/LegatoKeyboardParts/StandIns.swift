@@ -14,6 +14,7 @@ struct DeviceSpelling: SpellingSource {
   init(_ layout: LegatoKeys.Letters, english: EnglishVariant) {}
 
   func follow(_ text: String) {}
+  func warmUp() {}
   func isKnown(_ word: String) -> Bool { Self.known.contains(word.lowercased()) }
   func guesses(for word: String) -> [String] { Self.guesses[word.lowercased()].map { [$0] } ?? [] }
   func completions(for part: String) -> [String] { Self.endings[part.lowercased()].map { [$0] } ?? [] }
