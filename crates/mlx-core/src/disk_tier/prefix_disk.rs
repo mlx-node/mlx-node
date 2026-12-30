@@ -8197,7 +8197,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(segments.iter().map(|s| s[0]).collect());
-            Ok(Some(segments.iter().map(Self::encode_tag).collect()))
+            Ok(Some(segments.iter().map(|s| Self::encode_tag(s)).collect()))
         }
 
         fn decode_segment(&self, bytes: &[u8]) -> Option<Vec<u8>> {
