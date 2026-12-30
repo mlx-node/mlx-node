@@ -152,7 +152,7 @@ export function MetricTicker(props: MetricTickerProps): ReactElement {
   }, [slots.length, stale]);
 
   useLayoutEffect(() => {
-    if (drift && viewportRef.current !== null) viewportRef.current.scrollLeft = 0;
+    if (viewportRef.current !== null) viewportRef.current.scrollLeft = 0;
   }, [drift]);
 
   useEffect(() => () => window.clearTimeout(hoverTimer.current), []);
