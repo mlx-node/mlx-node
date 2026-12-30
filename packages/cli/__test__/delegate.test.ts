@@ -2,7 +2,10 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import type { DesktopEndpoint } from '@mlx-node/server/host/desktop-endpoint';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
+
+import { scanAgentArgs } from '../src/commands/agent/args.js';
 
 // No test invokes the production first-run download wizard.
 vi.mock('../src/commands/download-model.js', () => ({
@@ -31,11 +34,21 @@ import {
 const FAKE_PROFILE = '/tmp/test-mlx-delegate.md';
 
 function baseDeps(launch: NonNullable<DelegateRunDeps['launch']>): DelegateRunDeps {
+  const endpoint: DesktopEndpoint = {
+    version: 1,
+    pid: 4242,
+    url: 'http://127.0.0.1:59999',
+    token: 'desktop-test-token',
+    models: [{ name: 'local', path: '/models/local', base: 'local', variant: 'q4', format: 'gguf', kind: 'chat' }],
+    startModel: 'local',
+  };
   return {
     resolveModelsDir: () => '/models',
     discoverModels: async () => [{ name: 'local' }],
     readPersistedDefault: () => ({ modelId: 'local' }),
-    readDesktopEndpoint: async () => null,
+    readDesktopEndpoint: async () => endpoint,
+    probeDesktopHealth: async () => ({ pid: endpoint.pid, models: { resident: ['local'] } }),
+    preloadDesktopModel: async () => true,
     profilePath: FAKE_PROFILE,
     ensureProfile: (p) => p ?? FAKE_PROFILE,
     launch,
@@ -105,64 +118,40 @@ describe('delegate agent arguments', () => {
   });
 
   it.each([
-    [['--kv-format', 'bf16', 'Check PR #148']],
-    [['--kv-format=bf16', 'Check PR #148']],
-    [['-p', 'Check PR #148', '--kv-format', 'bf16']],
-    [['--kv-format', 'bf16', '-p', 'Check PR #148']],
-    [['-p', 'Check PR #148', '--kv-format=bf16']],
-    [['github', '--repo', 'owner/repo', '--kv-format', 'bf16', 'Check PR #148']],
-  ])('reads the --kv-format value, not the prompt: %j', async (argv) => {
-    const launch = vi.fn<NonNullable<DelegateRunDeps['launch']>>(async () => 0);
-    await run(argv, baseDeps(launch));
-    expect(launch).toHaveBeenCalledOnce();
-    const options = launch.mock.calls[0]![0];
-    expect(options).toMatchObject({ kvFormat: 'bf16' });
-    expect(options.argv[options.argv.indexOf('-p') + 1]).toBe('Check PR #148');
-    expect(options.argv.filter((arg) => arg.startsWith('--kv-format'))).toEqual([]);
-    expect(options.argv).not.toContain('bf16');
-  });
+    [['--kv-format', 'bf16', 'Check PR #148'], '--kv-format', 'bf16'],
+    [['--kv-format=bf16', 'Check PR #148'], '--kv-format', 'bf16'],
+    [['-p', 'Check PR #148', '--kv-format', 'bf16'], '--kv-format', 'bf16'],
+    [['--kv-format', 'bf16', '-p', 'Check PR #148'], '--kv-format', 'bf16'],
+    [['-p', 'Check PR #148', '--kv-format=bf16'], '--kv-format', 'bf16'],
+    [['github', '--repo', 'owner/repo', '--kv-format', 'bf16', 'Check PR #148'], '--kv-format', 'bf16'],
+    [['--max-memory', '28G', 'Check PR #148'], '--max-memory', '28G'],
+    [['-p', 'Check PR #148', '--max-memory', '28G'], '--max-memory', '28G'],
+    [['github', '--repo', 'owner/repo', '--max-memory', '28G', 'Check PR #148'], '--max-memory', '28G'],
+    [['--max-context', '100K', 'Check PR #148'], '--max-context', '100K'],
+    [['-p', 'Check PR #148', '--max-context', '100K'], '--max-context', '100K'],
+    [['github', '--repo', 'owner/repo', '--max-context', '100K', 'Check PR #148'], '--max-context', '100K'],
+    [['--idle-release', '30m', 'Check PR #148'], '--idle-release', '30m'],
+    [['-p', 'Check PR #148', '--idle-release', '30m'], '--idle-release', '30m'],
+  ])(
+    'parses standalone engine flag %s without swallowing its value into -p, and refuses it under Desktop-only delegate: %j',
+    async (argv, flagName, flagValue) => {
+      const parsed = parseDelegateArgs(argv, { profilePath: FAKE_PROFILE }).args;
+      const scanned = scanAgentArgs(parsed);
+      expect(scanned.passthrough[scanned.passthrough.indexOf('-p') + 1]).toBe('Check PR #148');
+      expect(scanned.passthrough).not.toContain(flagValue);
 
-  it.each([
-    [['--max-memory', '28G', 'Check PR #148']],
-    [['-p', 'Check PR #148', '--max-memory', '28G']],
-    [['github', '--repo', 'owner/repo', '--max-memory', '28G', 'Check PR #148']],
-  ])('reads the --max-memory value, not the prompt: %j', async (argv) => {
-    const launch = vi.fn<NonNullable<DelegateRunDeps['launch']>>(async () => 0);
-    await run(argv, baseDeps(launch));
-    expect(launch).toHaveBeenCalledOnce();
-    const options = launch.mock.calls[0]![0];
-    expect(options).toMatchObject({ maxMemoryBytes: 30_064_771_072 });
-    expect(options.argv[options.argv.indexOf('-p') + 1]).toBe('Check PR #148');
-    expect(options.argv.filter((arg) => arg.startsWith('--max-memory'))).toEqual([]);
-    expect(options.argv).not.toContain('28G');
-  });
-
-  it.each([
-    [['--max-context', '100K', 'Check PR #148']],
-    [['-p', 'Check PR #148', '--max-context', '100K']],
-    [['github', '--repo', 'owner/repo', '--max-context', '100K', 'Check PR #148']],
-  ])('reads the --max-context value, not the prompt: %j', async (argv) => {
-    const launch = vi.fn<NonNullable<DelegateRunDeps['launch']>>(async () => 0);
-    await run(argv, baseDeps(launch));
-    expect(launch).toHaveBeenCalledOnce();
-    const options = launch.mock.calls[0]![0];
-    expect(options).toMatchObject({ maxContextTokens: 102_400 });
-    expect(options.argv[options.argv.indexOf('-p') + 1]).toBe('Check PR #148');
-    expect(options.argv.filter((arg) => arg.startsWith('--max-context'))).toEqual([]);
-    expect(options.argv).not.toContain('100K');
-  });
-
-  it.each([[['--idle-release', '30m', 'Check PR #148']], [['-p', 'Check PR #148', '--idle-release', '30m']]])(
-    'reads the --idle-release value, not the prompt: %j',
-    async (argv) => {
       const launch = vi.fn<NonNullable<DelegateRunDeps['launch']>>(async () => 0);
-      await run(argv, baseDeps(launch));
-      expect(launch).toHaveBeenCalledOnce();
-      const options = launch.mock.calls[0]![0];
-      expect(options).toMatchObject({ idleReleaseSeconds: 1800 });
-      expect(options.argv[options.argv.indexOf('-p') + 1]).toBe('Check PR #148');
-      expect(options.argv.filter((arg) => arg.startsWith('--idle-release'))).toEqual([]);
-      expect(options.argv).not.toContain('30m');
+      const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const prev = process.exitCode;
+      try {
+        process.exitCode = undefined;
+        await run(argv, baseDeps(launch));
+        expect(process.exitCode).toBe(1);
+        expect(launch).not.toHaveBeenCalled();
+        expect(stderr).toHaveBeenCalledWith(expect.stringContaining(flagName));
+      } finally {
+        process.exitCode = prev;
+      }
     },
   );
 
@@ -181,7 +170,11 @@ describe('delegate agent arguments', () => {
     );
     expect(launch).toHaveBeenCalledOnce();
     const options = launch.mock.calls[0]![0];
-    expect(options).toMatchObject({ modelsDir: '/models', outputGuard: 'plain' });
+    expect(options).toMatchObject({
+      serveUrl: 'http://127.0.0.1:59999/v1',
+      serveToken: 'desktop-test-token',
+      outputGuard: 'plain',
+    });
     expect(options.argv).toContain('--permission-mode');
     expect(options.argv[options.argv.indexOf('--permission-mode') + 1]).toBe(mode);
     expect(options.argv).not.toContain('--caller-approved');

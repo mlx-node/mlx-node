@@ -522,18 +522,20 @@ export function configureAgentTracing(
   return logFile;
 }
 
-const SESSION_CARRIER_ARGS: ReadonlySet<string> = new Set([
+const SESSION_RESUME_ARGS: ReadonlySet<string> = new Set([
   '-c',
   '--continue',
   '-r',
   '--resume',
-  '-s',
-  '--session-id',
   '--fork-session',
   '--load',
 ]);
 
-const SESSION_CARRIER_EQ_PREFIXES = ['--resume=', '--session-id=', '--load='] as const;
+const SESSION_RESUME_EQ_PREFIXES = ['--resume=', '--load='] as const;
+
+const SESSION_CARRIER_ARGS: ReadonlySet<string> = new Set([...SESSION_RESUME_ARGS, '-s', '--session-id']);
+
+const SESSION_CARRIER_EQ_PREFIXES = [...SESSION_RESUME_EQ_PREFIXES, '--session-id='] as const;
 
 const MODEL_OR_SESSION_CARRIER_ARGS: ReadonlySet<string> = new Set(['-m', '--model', ...SESSION_CARRIER_ARGS]);
 
@@ -550,7 +552,26 @@ function collectAgentOptionNames(argv: readonly string[]): Set<string> {
   return optionNames;
 }
 
-/** Whether `argv` carries a session flag (`--resume`, `--continue`, `--load`, etc.) that keeps a saved session's model. */
+/**
+ * Whether `argv` resumes or continues an existing saved session (`--resume`,
+ * `--continue`, `--load`, `--fork-session`), as opposed to `-s`/`--session-id`
+ * which names a brand-new conversation.
+ */
+export function hasSessionResumeArg(argv: readonly string[]): boolean {
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]!;
+    if (token === '--') return false;
+    if (SESSION_RESUME_ARGS.has(token) || SESSION_RESUME_EQ_PREFIXES.some((prefix) => token.startsWith(prefix))) {
+      return true;
+    }
+    if (agentOptionConsumesNext(argv, i)) {
+      i++;
+    }
+  }
+  return false;
+}
+
+/** Whether `argv` carries a session flag (`--resume`, `--continue`, `--load`, `--session-id`, etc.). */
 export function hasSessionCarrierArg(argv: readonly string[]): boolean {
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i]!;
@@ -563,6 +584,41 @@ export function hasSessionCarrierArg(argv: readonly string[]): boolean {
     }
   }
   return false;
+}
+
+/**
+ * Extract the explicit session ID carried by `-r`/`--resume`/`--load`, when
+ * present and unambiguous (no `-c`/`--continue` or multiple conflicting IDs).
+ */
+export function sessionResumeIdArg(argv: readonly string[]): string | undefined {
+  let resumeId: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]!;
+    if (token === '--') break;
+    if (token === '-c' || token === '--continue') return undefined;
+    let candidate: string | undefined;
+    if (token.startsWith('--resume=')) {
+      candidate = token.slice('--resume='.length);
+    } else if (token.startsWith('--load=')) {
+      candidate = token.slice('--load='.length);
+    } else if (token === '-r' || token === '--resume' || token === '--load') {
+      const next = argv[i + 1];
+      if (next !== undefined && next !== '' && !next.startsWith('-')) {
+        candidate = next;
+        i++;
+      } else {
+        // Optional-value `--resume` without an ID resumes the most recent session.
+        return undefined;
+      }
+    } else {
+      if (agentOptionConsumesNext(argv, i)) i++;
+      continue;
+    }
+    if (candidate === '') return undefined;
+    if (resumeId !== undefined && resumeId !== candidate) return undefined;
+    resumeId = candidate;
+  }
+  return resumeId;
 }
 
 export function withDefaultModel(passthrough: string[], defaultModelId: string): string[] {

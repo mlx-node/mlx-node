@@ -33,7 +33,8 @@
     "@mlx-node/rerank": "workspace:*",
     "@mlx-node/server": "workspace:*",
     "@mlx-node/tts": "workspace:*",
-    "@napi-rs/keyring": "^2.1.2"
+    "@napi-rs/keyring": "^2.1.2",
+    "smol-toml": "^1.9.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.6"

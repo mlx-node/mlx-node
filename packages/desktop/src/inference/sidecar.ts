@@ -427,7 +427,7 @@ export interface SidecarDeps {
    * Publish private CLI discovery after listening, and again after each refresh; release only after the host closes.
    * Any of the returned functions removes the newest file of this process.
    */
-  publishEndpoint?(url: string, models: SidecarHost['models']): Promise<() => Promise<void>>;
+  publishEndpoint?(url: string, models: SidecarHost['models'], modelsDir: string): Promise<() => Promise<void>>;
   /**
    * The bearer token `createHost` was configured with.
    *
@@ -482,7 +482,7 @@ export async function runSidecar(deps: SidecarDeps): Promise<void> {
   let published: Promise<void> = Promise.resolve();
   const publish = (live: SidecarHost): Promise<void> => {
     const write = published.then(async () => {
-      if (!stopping) releaseEndpoint = await deps.publishEndpoint?.(live.url, live.models);
+      if (!stopping) releaseEndpoint = await deps.publishEndpoint?.(live.url, live.models, live.modelsDir);
     });
     published = write.catch(() => undefined);
     return write;

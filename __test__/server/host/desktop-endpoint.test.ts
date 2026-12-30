@@ -143,9 +143,9 @@ it('reads a model with valid reasoningEfforts and refuses malformed entries', as
   }
 });
 
-it('carries the other device and the start model, and refuses a wrong one', async () => {
+it('carries the other device, modelsDir, and the start model, and refuses a wrong one', async () => {
   const path = await location();
-  const whole = { ...endpoint, ...remoteField(' Studio Mac '), startModel: 'local' };
+  const whole = { ...endpoint, ...remoteField(' Studio Mac '), modelsDir: '/models', startModel: 'local' };
   expect(whole.remote).toEqual({ name: 'Studio Mac' });
   expect(remoteField(' ')).toEqual({});
   await publishDesktopEndpoint(whole, path);
@@ -158,6 +158,9 @@ it('carries the other device and the start model, and refuses a wrong one', asyn
     { remote: null },
     { remote: {} },
     { remote: { name: '' } },
+    { modelsDir: '' },
+    { modelsDir: 'relative/models' },
+    { modelsDir: 123 },
     { startModel: 1 },
   ]) {
     await writeRaw(path, JSON.stringify({ ...endpoint, ...bad }));

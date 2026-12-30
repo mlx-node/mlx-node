@@ -66,13 +66,14 @@ void runSidecar({
     return createInferenceHost(options);
   },
   authToken: hostOptions.authToken,
-  publishEndpoint: async (url, hostModels) => {
+  publishEndpoint: async (url, hostModels, modelsDir) => {
     const models = endpointModels(hostModels);
     return publishDesktopEndpoint({
       version: 1,
       pid: process.pid,
       url,
       models,
+      modelsDir,
       token: hostOptions.authToken,
       ...(await startModelField(models)),
     });

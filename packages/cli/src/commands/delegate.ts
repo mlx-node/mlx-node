@@ -533,9 +533,9 @@ export async function run(argv: string[], deps: DelegateRunDeps = {}): Promise<v
     console.log(`Usage: mlx delegate [--caller-approved] [agent options] 'PROMPT'
        mlx delegate github [--repo OWNER/REPO] [--pr NUMBER] [--caller-approved] [--allow-write] [agent options] 'TASK'
 
-Uses MLX Agent (the local coding agent for mlx-node). Reuses the running
-Portato Desktop local inference host and its loaded model when available, or
-spawns a local mlx serve otherwise.
+Uses MLX Agent (the local coding agent for mlx-node). Requires a running
+Portato Desktop local inference host so workers share one loaded model
+instead of loading a separate server per worker.
 The worker runs headless (-p) using the isolated mlx-delegate profile
 (no project/global CLAUDE.md or skills, no subagents) with read_file +
 run_terminal_cmd tools. Explicit agent prompt/tool options still apply.
@@ -556,7 +556,7 @@ All mlx agent options follow:`);
   }
 
   if (precheck.isPassthroughCommand) {
-    await runAgentCli(args, deps);
+    await runAgentCli(args, { ...deps, requireDesktop: deps.requireDesktop ?? true });
     return;
   }
 
@@ -572,6 +572,7 @@ All mlx agent options follow:`);
 
   await runAgentCli(finalArgs, {
     ...deps,
+    requireDesktop: deps.requireDesktop ?? true,
     extraEnv: { ...buildDelegateEnv(process.env), ...deps.extraEnv },
     outputGuard: deps.outputGuard ?? outputFormat,
   });
