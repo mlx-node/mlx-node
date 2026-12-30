@@ -83,6 +83,8 @@ excluded app? ─► password field or secure input? ─► allowed? ─► Acce
 - A Copy saves every item of the clipboard, waits 0.4 s for the change, and puts the clipboard back only when nobody else
   wrote to it. A Copy that comes later is undone only when it is the text that Accessibility told. For a web text Legato
   looks at the selection once more right before `⌘C`: another one was not asked for, so nothing is copied.
+- `⌘C` and `⌘V` go only to the app of the text (`postToPid`), never to the whole system: a screen recorder that shows the
+  keys, such as CleanShot, would show a key that nobody pressed.
 - A clipboard that could not come back is left alone, so there is no Copy and no paste: a secret, a promise of a file, more
   than 20 MB, or an app that does not give what it copied within a second.
 - With no selection, VS Code and its relatives copy the line of the caret, and mark that Copy. Legato takes no text from

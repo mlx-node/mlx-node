@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/LegatoCore/LegatoCore.csproj" />
+    <Project Path="src/LegatoDesk/LegatoDesk.csproj" />
+    <Project Path="src/LegatoWin/LegatoWin.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/LegatoWinTests/LegatoWinTests.csproj" />
+  </Folder>
+</Solution>
