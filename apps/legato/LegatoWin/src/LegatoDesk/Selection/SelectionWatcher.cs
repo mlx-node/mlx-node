@@ -34,6 +34,7 @@ public sealed class SelectionWatcher : ISelectionWatcher
     private readonly record struct HookEvent(HookEventKind Kind, int X, int Y, bool IsShift, long TimestampMs, bool IsOwnWindow = false);
 
     private readonly object _stateLock = new();
+    private readonly object _turnLock = new();
     private readonly Win32.LowLevelHookProc _mouseHookDelegate;
     private readonly Win32.LowLevelHookProc _keyboardHookDelegate;
     private readonly Win32.WinEventProc _winEventDelegate;
@@ -65,7 +66,13 @@ public sealed class SelectionWatcher : ISelectionWatcher
     public event Action? SelectionDismissed;
 
     public bool IsWatching => _isWatching;
-    public long ReadGeneration => Interlocked.Read(ref _turn);
+    public long ReadGeneration
+    {
+        get
+        {
+            lock (_turnLock) return _turn;
+        }
+    }
 
     public SelectionWatcher()
     {
@@ -83,8 +90,11 @@ public sealed class SelectionWatcher : ISelectionWatcher
 
             _selectionSource = selectionSource;
             _isWatching = true;
-            _knownKey = null;
-            _isShown = false;
+            lock (_turnLock)
+            {
+                _knownKey = null;
+                _isShown = false;
+            }
             _pointerIsDown = false;
             _clickCount = 0;
 
@@ -122,16 +132,18 @@ public sealed class SelectionWatcher : ISelectionWatcher
 
     public void CancelPendingRead()
     {
-        Volatile.Write(ref _suppressUntilTick, Environment.TickCount64 + 350);
-        Interlocked.Increment(ref _turn);
+        lock (_turnLock)
+        {
+            _suppressUntilTick = Math.Max(_suppressUntilTick, Environment.TickCount64 + 350);
+            _turn++;
+        }
     }
 
     public bool TryAcceptRead(long generation, DeskText text)
     {
-        lock (_stateLock)
+        lock (_turnLock)
         {
-            if (!_isWatching || Interlocked.Read(ref _turn) != generation ||
-                Environment.TickCount64 <= Volatile.Read(ref _suppressUntilTick))
+            if (!_isWatching || _turn != generation || Environment.TickCount64 <= _suppressUntilTick)
             {
                 return false;
             }
@@ -149,7 +161,12 @@ public sealed class SelectionWatcher : ISelectionWatcher
     {
         if (!_isWatching) return;
         _isWatching = false;
-        Interlocked.Increment(ref _turn);
+        lock (_turnLock)
+        {
+            _turn++;
+            _isShown = false;
+            _knownKey = null;
+        }
 
         var tid = _hookThreadId;
         _hookThreadId = 0;
@@ -336,7 +353,9 @@ public sealed class SelectionWatcher : ISelectionWatcher
             case HookEventKind.LeftUp:
                 if (!_pointerIsDown) break;
                 _pointerIsDown = false;
-                if (Environment.TickCount64 <= Volatile.Read(ref _suppressUntilTick)) break;
+                bool suppressed;
+                lock (_turnLock) suppressed = Environment.TickCount64 <= _suppressUntilTick;
+                if (suppressed) break;
 
                 var upPoint = new PointF(ev.X, ev.Y);
                 var dragDist = double.Hypot(upPoint.X - _downPoint.X, upPoint.Y - _downPoint.Y);
@@ -355,13 +374,21 @@ public sealed class SelectionWatcher : ISelectionWatcher
                 var isSelectionGesture = _clickCount >= 2 || _downWasShift || dragDist >= MinDragDistancePx;
                 if (isSelectionGesture)
                 {
-                    if (_clickCount >= 2) _knownKey = null;
+                    if (_clickCount >= 2)
+                    {
+                        lock (_turnLock) _knownKey = null;
+                    }
                     ScheduleRead(PointerDebounceMs, resetKnownOnly: false);
                 }
-                else if (_knownKey is not null)
+                else
                 {
-                    // Plain click may have cleared the previous selection.
-                    ScheduleRead(PointerDebounceMs, resetKnownOnly: true);
+                    bool hasKnown;
+                    lock (_turnLock) hasKnown = _knownKey is not null;
+                    if (hasKnown)
+                    {
+                        // Plain click may have cleared the previous selection.
+                        ScheduleRead(PointerDebounceMs, resetKnownOnly: true);
+                    }
                 }
                 break;
 
@@ -376,7 +403,7 @@ public sealed class SelectionWatcher : ISelectionWatcher
 
             case HookEventKind.Scroll:
                 if (!ev.IsOwnWindow)
-                    HideIfShown();
+                    EndActive();
                 break;
 
             case HookEventKind.KeyCopies:
@@ -396,15 +423,21 @@ public sealed class SelectionWatcher : ISelectionWatcher
 
     private void ScheduleRead(int delayMs, bool resetKnownOnly)
     {
-        var mine = Interlocked.Increment(ref _turn);
+        long mine;
+        lock (_turnLock) mine = ++_turn;
         var source = _selectionSource;
         if (source is null) return;
+
+        bool IsCurrent()
+        {
+            lock (_turnLock)
+                return _isWatching && _turn == mine && Environment.TickCount64 > _suppressUntilTick;
+        }
 
         _ = Task.Run(async () =>
         {
             await Task.Delay(delayMs).ConfigureAwait(false);
-            if (!_isWatching || Interlocked.Read(ref _turn) != mine ||
-                Environment.TickCount64 <= Volatile.Read(ref _suppressUntilTick)) return;
+            if (!IsCurrent()) return;
 
             DeskText? detected = null;
             try
@@ -416,13 +449,13 @@ public sealed class SelectionWatcher : ISelectionWatcher
                 detected = null;
             }
 
-            if (!_isWatching || Interlocked.Read(ref _turn) != mine ||
-                Environment.TickCount64 <= Volatile.Read(ref _suppressUntilTick)) return;
+            if (!IsCurrent()) return;
 
             if (resetKnownOnly)
             {
-                lock (_stateLock)
+                lock (_turnLock)
                 {
+                    if (!_isWatching || _turn != mine) return;
                     if (detected is null)
                     {
                         _knownKey = null;
@@ -438,14 +471,18 @@ public sealed class SelectionWatcher : ISelectionWatcher
 
             if (detected is null)
             {
-                lock (_stateLock) { _knownKey = null; }
+                lock (_turnLock)
+                {
+                    if (_isWatching && _turn == mine) _knownKey = null;
+                }
                 return;
             }
 
             var newKey = new SelectionKey(detected.Source.ProcessId, detected.Text, detected.SelectionRect);
-            lock (_stateLock)
+            lock (_turnLock)
             {
-                if (_knownKey == newKey) return;
+                if (!_isWatching || _turn != mine || Environment.TickCount64 <= _suppressUntilTick || _knownKey == newKey)
+                    return;
             }
 
             try { SelectionDetected?.Invoke(detected, mine); }
@@ -455,16 +492,18 @@ public sealed class SelectionWatcher : ISelectionWatcher
 
     private void EndActive()
     {
-        Interlocked.Increment(ref _turn);
-        HideIfShown();
-    }
-
-    private void HideIfShown()
-    {
-        if (!_isShown) return;
-        _isShown = false;
-        try { SelectionDismissed?.Invoke(); }
-        catch { }
+        bool shouldDismiss;
+        lock (_turnLock)
+        {
+            _turn++;
+            shouldDismiss = _isShown;
+            _isShown = false;
+        }
+        if (shouldDismiss)
+        {
+            try { SelectionDismissed?.Invoke(); }
+            catch { }
+        }
     }
 
     private static bool IsPointInOwnProcess(int x, int y)
