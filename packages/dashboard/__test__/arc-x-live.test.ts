@@ -7,6 +7,7 @@ import { join } from 'node:path';
 
 import { act, createElement, type ReactElement } from 'react';
 import { createRoot } from 'react-dom/client';
+import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { CellGrid } from '../ui/src/components/arc-x/cell-grid/cell-grid.js';
@@ -383,6 +384,33 @@ describe('LiveTurnRow', () => {
       }),
     );
     expect(rowOf(container).textContent).toContain('5,120 tok/s');
+  });
+
+  it('renders a clickable session link and sourceBadge while keeping alias as the last model child', () => {
+    const { container } = mount(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(LiveTurnList, {
+          label: 'In flight',
+          children: createElement(LiveTurnRow, {
+            ...BASE,
+            model: 'qwen3-8b',
+            alias: 'claude-haiku-x',
+            dispatchLabel: 'continue',
+            sourceBadge: 'Delegate',
+            to: '/sessions/sess-42',
+          }),
+        }),
+      ),
+    );
+    const row = rowOf(container);
+    const link = row.querySelector('a');
+    expect(link?.getAttribute('href')).toBe('/sessions/sess-42');
+    expect(link?.getAttribute('aria-label')).toContain('qwen3-8b, delegate, decode');
+    expect(row.textContent).toContain('Delegate');
+    const badge = row.querySelector('[data-model="qwen3-8b"]');
+    expect(badge?.parentElement?.lastElementChild?.getAttribute('title')).toBe('claude-haiku-x');
   });
 });
 

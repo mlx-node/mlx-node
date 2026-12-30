@@ -965,10 +965,13 @@ It loads the default model before Claude Code starts and, when the loaded model 
 ## `mlx delegate`
 
 A focused local worker for bounded investigations. It runs on the same
-`mlx agent` runtime — the grok-build binary against a locally spawned
-`mlx serve` — folded into headless print mode with a focused system prompt
-and `read_file` + `run_terminal_command` tools, without project instructions,
-skills or nested agents.
+`mlx agent` runtime — reusing the running Portato Desktop inference host and its
+loaded chat model when available, or spawning a local `mlx serve` otherwise —
+folded into headless print mode (`-p`) using the isolated `mlx-delegate`
+profile (`agentsMd: false`, `discoverSkills: false`, `read_file` +
+`run_terminal_cmd` tools, no subagents, and Claude/Cursor vendor compatibility
+turned off so global `~/.claude/CLAUDE.md` and project `CLAUDE.md` do not leak
+into the worker).
 
 From a regular terminal, Claude Code, Grok or another caller, approve the bounded
 task and its tool execution before passing `--caller-approved`. This also applies
@@ -976,8 +979,13 @@ when resuming a session. After approving these read-only investigations:
 
 ```bash
 mlx delegate github --caller-approved --repo owner/repo 'Inspect PR #42. Return failed checks, exact head SHA and evidence URLs.'
-mlx delegate --caller-approved --session SESSION 'Which failure applies to the current head? Return its evidence only.'
+mlx delegate --caller-approved -r SESSION 'Which failure applies to the current head? Return its evidence only.'
 ```
+
+Without `--caller-approved`, tool calls are auto-reviewed (`--permission-mode auto`).
+If a permission check cancels or blocks a turn (or auto-review blocks tool execution
+and no answer is produced), `mlx delegate` prints the blocker to stderr and exits
+non-zero instead of returning an empty exit-0 success.
 
 Supply the PR, issue or run number, the requested fields, and any query budget
 or conditional steps. For a small status check, ask for only the exact values
@@ -986,21 +994,25 @@ result directly, avoid repeated facts, and skip conditional comparisons when
 the SHAs match. These are model instructions, not enforced output limits;
 requested evidence, uncertainty and incomplete work still belong in the answer.
 
-Consume the final print-mode handoff once. While waiting, check process
-completion rather than loading the worker's transcript. `--output-format json` exposes
-the full event stream for debugging; returning its reasoning and raw tool
-results to the caller can erase any token savings. Resolve a specific gap with
-a focused follow-up or the relevant evidence excerpt.
+Delegate runs are tagged as `Delegate` sessions in `~/.mlx-agent/sessions` and
+send `x-mlx-client: delegate` so Portato Desktop shows them in **Sessions**
+alongside live prefill/decode metrics in **Overview**, **Engine**, and the
+**Session Inspector**.
 
-Codex delegates can omit `--caller-approved`: tool execution inherits the caller's
-process sandbox. The flag does not copy another coding agent's tool approval rules.
-`--allow-write` supplies authorization context for GitHub changes already
-approved in the task; neither flag grants extra sandbox access. Failed or
-incomplete work returns a handoff for the caller to continue.
+Consume the final print-mode output once. While waiting, check process
+completion rather than dumping worker transcripts. `--output-format json` exposes
+the structured JSON output for debugging; returning its reasoning and raw tool
+results to the caller can erase any token savings. Resolve a specific gap with
+a focused follow-up (`-r SESSION`) or the relevant evidence excerpt.
+
+`--caller-approved` switches the worker to `--permission-mode bypassPermissions`;
+it does not copy another coding agent's tool approval rules. `--allow-write`
+supplies authorization context for GitHub changes already approved in the task;
+neither flag grants extra sandbox access.
 
 ## `mlx agent`
 
-A fully-local coding agent — MLX Agent, MLX-Node's all-in-one local coding agent (`mlx-agent`, a standalone Rust binary built from the `mlx` branch of `mlx-node/grok-build`) running against a freshly spawned `mlx serve --port 0 --auth-token <token>`. The binary discovers models from the spawned host's `/v1/models` and speaks the Anthropic Messages wire protocol — the same path `mlx launch claude` uses — wired via `GROK_MODELS_BASE_URL` / `GROK_CLI_CHAT_PROXY_BASE_URL` / `GROK_XAI_API_BASE_URL` plus the `XAI_API_KEY` bearer. Both children die when `mlx agent` exits; only the agent binary owns the terminal. Requires Node.js ≥ 22.19.
+A fully-local coding agent — MLX Agent, MLX-Node's all-in-one local coding agent (`mlx-agent`, a standalone Rust binary built from the `mlx` branch of `mlx-node/grok-build`). When Portato Desktop's inference host is already running (and no standalone server flags like `--models-dir` or `--kv-format` are passed), `mlx agent` and `mlx delegate` reuse its authenticated loopback endpoint (`~/.mlx-node/desktop/inference.json`) and prefer its already-loaded chat model; otherwise they spawn a fresh `mlx serve --port 0 --auth-token <token>`. The binary discovers models from the host's `/v1/models` and speaks the Anthropic Messages wire protocol — the same path `mlx launch claude` uses — wired via `GROK_MODELS_BASE_URL` / `GROK_CLI_CHAT_PROXY_BASE_URL` / `GROK_XAI_API_BASE_URL` plus the `XAI_API_KEY` bearer. When spawned standalone, both children die when `mlx agent` exits; only the agent binary owns the terminal. Requires Node.js ≥ 22.19.
 
 ```bash
 mlx agent                       # interactive session (first run: setup wizard)
@@ -1011,15 +1023,9 @@ mlx agent --models-dir ./models # use a specific local models directory
 
 Almost every flag belongs to the agent binary and is forwarded verbatim; `mlx agent` only handles the options below before handing off (`--models-dir`, `--trace`/`--trace-dir`, `--kv-format`, `--max-memory`, `--max-context`, `--decode-share`, `--idle-release`, `--no-persist-cache`, `--max-cache-disk`, `--cache-dir`, and mlx-side help). `--kv-format int8|bf16` is passed to the spawned `mlx serve`, and so are `--max-memory <size>` (as bytes), `--max-context <tokens>` (as a token count), `--decode-share <share>`, `--idle-release <duration>` (as seconds, or `off`) and the two SSD state tier flags; a bad size, count, share, duration or cache flag is a usage error before anything starts. The paged KV disk cache is on by default, as serve's: the agent resolves `--no-persist-cache` > `MLX_PERSIST_PAGED_CACHE` > on and hands the spawned serve an explicit `--persist-cache` or `--no-persist-cache`. A signaled `mlx serve` gets 15 s (Splash `kStop`: its 5 s server close plus its 6 s cache flush) before the agent kills it. The spawned serve also always gets `--persist-whole-prompt`: with the cache on, one turn of the restore-allowlisted families writes the whole prompt prefix to the cold tier (up to 63,125 blocks within 10 s; `MLX_COLD_CAPTURE_BLOCKS_PER_TURN` / `MLX_COLD_CAPTURE_BUDGET_MS` win when set), so a restarted engine restores it instead of prefilling. The turn ends after that write.
 
-Because the backend is the local `mlx serve`, `mlx agent` always passes `--disable-web-search` (the upstream server-side `web_search` tool is unavailable offline) and sets `GROK_IMAGE_GEN=0`, `GROK_IMAGE_EDIT=0` and `GROK_VIDEO_GEN=0` unless you exported them yourself. It also starts `mlx serve` with `--preload <model>` for the `-m` model and starts the agent only once that model is resident (or its load failed), because `mlx-agent` reads the served window from `/v1/models` once at boot.
+Because the backend is the local inference host, `mlx agent` always passes `--disable-web-search` (the upstream server-side `web_search` tool is unavailable offline) and sets `GROK_IMAGE_GEN=0`, `GROK_IMAGE_EDIT=0` and `GROK_VIDEO_GEN=0` unless you exported them yourself. When spawning a standalone `mlx serve`, it passes `--preload <model>` for the `-m` model and starts the agent only once that model is resident (or its load failed), because `mlx-agent` reads the served window from `/v1/models` once at boot.
 
-For local Qwen3.8 models, `--thinking low`, `medium`, and `xhigh` select the
-checkpoint's reasoning effort. `minimal` aliases `low`; `high` and `max` alias
-`xhigh`. Only `--thinking off` disables reasoning. Independently,
-`--thinking-budget 2048` limits generated reasoning to 2,048 tokens per model
-turn, including when speculative decoding is enabled. `0` closes the thinking
-block immediately. An omitted cap leaves Qwen's reasoning uncapped within the
-overall output limit. These options also work with `mlx delegate`.
+Use `--reasoning-effort` (alias `--effort`) with `mlx agent` and `mlx delegate` to select reasoning effort for models that support it.
 
 ### Model selection and first-run wizard
 

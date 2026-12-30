@@ -99,7 +99,7 @@ describe('packaged Windows app', () => {
     expect(() => readPackagedWindowsApp(app)).toThrow(file);
   });
 
-  it.each(['mlx-agent-v0.5.1', 'v99.0.0', ' \n'])('rejects a bundled agent with the tag %j', (tag) => {
+  it.each(['mlx-agent-v0.5.2', 'v99.0.0', ' \n'])('rejects a bundled agent with the tag %j', (tag) => {
     write('resources/native/mlx-agent.exe.tag', tag);
     expect(() => readPackagedWindowsApp(app)).toThrow(MLX_AGENT_MIN_RELEASE);
   });

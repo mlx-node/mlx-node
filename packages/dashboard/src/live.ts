@@ -93,6 +93,8 @@ export interface RuntimeLiveTurn {
   generatedTokens: number | null;
   /** The session the client named on the request (`x-grok-session-id`); null when it named none or the engine is older. */
   clientSession: string | null;
+  /** Optional client source tag (e.g. `'delegate'` for `mlx delegate`); omitted when absent or unrecognized. */
+  clientSource?: 'delegate';
 }
 
 /** One model load in flight; the step counts are null when native reports no progress for it. */
@@ -564,6 +566,7 @@ function parseTurn(value: unknown): RuntimeLiveTurn | null {
       value.clientSession.length <= CLIENT_SESSION_MAX
         ? value.clientSession
         : null,
+    ...(value.clientSource === 'delegate' ? { clientSource: 'delegate' as const } : {}),
   };
 }
 

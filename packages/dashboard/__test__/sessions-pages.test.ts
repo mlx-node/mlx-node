@@ -19,10 +19,12 @@ import { PREFILL_MIN_TOKENS } from '@/lib/prefill';
 import { LIVE_FRESH_MS, LIVE_HINT, prefillAverage, turnPrefill, turnTokenBars } from '@/lib/sessions';
 import { toast } from '@/lib/toast';
 import type {
+  RuntimeLive,
   SessionDeleteResponse,
   SessionDetail as SessionDetailData,
   SessionDetailResponse,
   SessionListResponse,
+  SessionOrigin,
   SessionPictureResponse,
   SessionRenameResponse,
   SessionRow,
@@ -48,6 +50,7 @@ import type { ApiCall } from '../src/runtime.js';
 import { connectDashboardApi, disconnectDashboardApi } from '../ui/src/lib/api.js';
 import { finishedRun, workflowRun } from './helpers/chat-thread-fixtures.js';
 import { cssRules, cssValue } from './helpers/css-rules.js';
+import { live as liveSnapshot, liveTurn, process as liveProcess } from './helpers/observability-fixtures.js';
 import { HIDDEN_TEXT, wokenParentText, wokenTimeline } from './helpers/woken-turn.js';
 import { allByRole, byLabel, byRole, chartTable, renderPage, type RenderedPage, statValue, waitFor } from './render.js';
 
@@ -354,6 +357,13 @@ const liveWatchers = new Set<(event: LiveEvent) => void>();
 async function emitData(): Promise<void> {
   await act(async () => {
     for (const listener of liveWatchers) listener({ type: 'data', version: 1, traces: false, runtime: false });
+  });
+}
+
+/** Push a runtime live snapshot to every mounted live subscriber. */
+async function emitRuntime(snapshot: RuntimeLive): Promise<void> {
+  await act(async () => {
+    for (const listener of liveWatchers) listener({ type: 'runtime', snapshot: snapshot as never });
   });
 }
 
@@ -1988,9 +1998,255 @@ describe('App conversations on the Sessions pages', () => {
   });
 });
 
+describe('Delegate sessions and live engine metrics on the Sessions pages', () => {
+  const DELEGATE_ID = 'd-0000000000000001';
+  const FRESH_DELEGATE_ID = 'd-0000000000000002';
+
+  it('shows Delegate badge, inline live speed, Live now count, and refetches on unseen live clientSession', async () => {
+    const firstList: SessionListResponse = {
+      sessions: [
+        row({ id: PARENT_ID, title: 'Refactor the planner', live: false }),
+        row({
+          id: DELEGATE_ID,
+          origin: 'delegate',
+          kind: 'headless',
+          title: 'Bounded delegate fix',
+          live: false,
+          subagentCount: 0,
+        }),
+      ],
+      total: 2,
+      cwds: ['/work/mlx-node'],
+    };
+    const secondList: SessionListResponse = {
+      sessions: [
+        row({
+          id: FRESH_DELEGATE_ID,
+          origin: 'delegate',
+          kind: 'headless',
+          title: 'Brand new delegate run',
+          live: true,
+          subagentCount: 0,
+        }),
+        ...firstList.sessions,
+      ],
+      total: 3,
+      cwds: ['/work/mlx-node'],
+    };
+    await mountList({ 'GET /sessions': [{ body: firstList }, { body: secondList }] });
+
+    const delegateRow = rowOf(DELEGATE_ID);
+    expect(delegateRow.textContent).toContain('Delegate');
+    expect(delegateRow.textContent).not.toContain('Live');
+    expect(statValue(mounted!.container, 'Live now')).toBe('0');
+
+    // Emit an active engine turn matching DELEGATE_ID (decode: 401 tokens in 8000 ms = 50.0 tok/s).
+    const now = Date.now();
+    await emitRuntime(
+      liveSnapshot({
+        now,
+        processes: [
+          liveProcess({
+            turns: [
+              liveTurn('del-1', {
+                model: 'qwen3.8-27b',
+                clientSession: DELEGATE_ID,
+                clientSource: 'delegate',
+                phase: 'decode',
+                generatedTokens: 401,
+                decodeElapsedMs: 8_000,
+                startedAt: now - 10_000,
+              }),
+            ],
+          }),
+        ],
+      }),
+    );
+
+    await waitFor(() => rowOf(DELEGATE_ID).textContent?.includes('50.0 tok/s') === true);
+    expect(rowOf(DELEGATE_ID).textContent).toContain('Live');
+    expect(rowOf(DELEGATE_ID).textContent).toContain('Decode');
+    expect(statValue(mounted!.container, 'Live now')).toBe('1');
+    expect(isOff(actionIn(rowOf(DELEGATE_ID), 'Rename'))).toBe(true);
+    expect(isOff(actionIn(rowOf(DELEGATE_ID), 'Delete'))).toBe(true);
+
+    // Emit a brand-new unseen clientSession ID -> triggers a refetch of /sessions so it appears live.
+    expect(listGets()).toBe(1);
+    await emitRuntime(
+      liveSnapshot({
+        now: now + 1000,
+        processes: [
+          liveProcess({
+            turns: [
+              liveTurn('del-2', {
+                model: 'qwen3.8-27b',
+                clientSession: FRESH_DELEGATE_ID,
+                clientSource: 'delegate',
+                phase: 'prefill',
+                prefillDone: 2_000,
+                prefillTotal: 8_000,
+                prefillElapsedMs: 2_000,
+                generatedTokens: null,
+                decodeElapsedMs: null,
+                startedAt: now - 2_000,
+              }),
+            ],
+          }),
+        ],
+      }),
+    );
+
+    await waitFor(() => mounted!.container.querySelector(`tr[data-session-id="${FRESH_DELEGATE_ID}"]`) !== null);
+    expect(listGets()).toBe(2);
+    const freshRow = rowOf(FRESH_DELEGATE_ID);
+    expect(freshRow.textContent).toContain('Delegate');
+    expect(freshRow.textContent).toContain('Prefill');
+    expect(freshRow.textContent).toContain('2,000 / 8,000');
+    expect(freshRow.textContent).toContain('1,000 tok/s');
+  });
+
+  it('shows Delegate badge (omitting headless), live engine metrics on Activity and Transcript, and live TurnInspector progress', async () => {
+    const ts = Date.now() - 5_000;
+    const openTranscript: TranscriptEntry[] = [
+      { kind: 'user', ts, text: 'Run bounded delegate check', promptIndex: 0 },
+      { kind: 'tool', ts: ts + 500, id: 't1', name: 'read_file', title: 'index.ts', status: 'in_progress' },
+    ];
+    const body: SessionDetailResponse = {
+      ...detailBody(
+        {
+          id: DELEGATE_ID,
+          origin: 'delegate',
+          kind: 'headless',
+          agentName: 'mlx-delegate',
+          title: 'Bounded delegate check',
+          live: false,
+          subagents: [],
+          subagentCount: 0,
+        },
+        openTranscript,
+      ),
+      turns: [],
+    };
+    await mountDetail(
+      DELEGATE_ID,
+      {
+        [`GET /sessions/${DELEGATE_ID}`]: { body },
+        [`GET /sessions/${DELEGATE_ID}/timeline`]: { body: { ...openTimeline(Date.now()), turn: 1, turns: 0 } },
+      },
+      'Bounded delegate check',
+      '?tab=activity',
+    );
+
+    const header = mounted!.container.querySelector('header')!;
+    expect(header.textContent).toContain('Delegate');
+    expect(header.textContent).not.toContain('headless');
+    expect(byRole(mounted!.container, 'region', 'Live engine metrics')).toBeNull();
+
+    // Emit an active engine turn matching DELEGATE_ID.
+    const now = Date.now();
+    await emitRuntime(
+      liveSnapshot({
+        now,
+        processes: [
+          liveProcess({
+            pid: 901,
+            port: 52114,
+            turns: [
+              liveTurn('del-live-1', {
+                model: 'qwen3.8-27b',
+                clientSession: DELEGATE_ID,
+                clientSource: 'delegate',
+                phase: 'prefill',
+                promptTokens: 20_000,
+                cachedTokens: 12_000,
+                prefillDone: 4_000,
+                prefillTotal: 8_000,
+                prefillElapsedMs: 4_000,
+                generatedTokens: null,
+                decodeElapsedMs: null,
+                ctxWindow: 100_000,
+                startedAt: now - 4_000,
+              }),
+            ],
+          }),
+        ],
+      }),
+    );
+
+    await waitFor(() => byRole(mounted!.container, 'region', 'Live engine metrics') !== null);
+    expect(header.textContent).toContain('Live');
+    const liveCard = byRole(mounted!.container, 'region', 'Live engine metrics')!;
+    expect(liveCard.textContent).toContain('Portato · :52114 · pid 901');
+    expect(liveCard.textContent).toContain('12K cached tokens');
+    expect(liveCard.textContent).toContain('Prefill');
+    expect(liveCard.textContent).toContain('4,000 of 8,000 tokens');
+    expect(liveCard.textContent).toContain('1,000 tok/s');
+    expect(liveCard.textContent).toContain('20%');
+
+    // Open TurnInspector also shows live progress rather than a blank "in progress" box.
+    const inspector = byRole(mounted!.container, 'region', 'Turn 1 · in progress')!;
+    expect(inspector.textContent).toContain('Prefill');
+    expect(inspector.textContent).toContain('4,000 of 8,000 tokens');
+
+    // Switching to Transcript keeps the Live engine metrics strip visible.
+    await showTab('Transcript');
+    expect(byRole(mounted!.container, 'region', 'Live engine metrics')).not.toBeNull();
+    expect(mounted!.text()).toContain('Run bounded delegate check');
+  });
+
+  it('polls session detail every 2 s while live and visible, and pauses while hidden', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const origVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    let vis: DocumentVisibilityState = 'visible';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => vis });
+    try {
+      await mountDetail(
+        DELEGATE_ID,
+        {
+          [`GET /sessions/${DELEGATE_ID}`]: [
+            { body: detailBody({ id: DELEGATE_ID, origin: 'delegate', kind: 'headless', live: true }) },
+            {
+              body: detailBody({
+                id: DELEGATE_ID,
+                origin: 'delegate',
+                kind: 'headless',
+                live: true,
+                title: 'Updated mid-turn',
+              }),
+            },
+          ],
+        },
+        'Per turn',
+      );
+      const detailGets = (): number => calls.filter((c) => c.path === `/api/sessions/${DELEGATE_ID}`).length;
+      expect(detailGets()).toBe(1);
+
+      // While visible, advancing 2 s triggers a mid-turn refetch.
+      await act(async () => {
+        vi.advanceTimersByTime(2_000);
+      });
+      await waitFor(() => detailGets() === 2);
+      expect(mounted!.container.querySelector('h1')?.textContent).toBe('Updated mid-turn');
+
+      // While hidden, advancing 4 s triggers no refetches.
+      vis = 'hidden';
+      await act(async () => {
+        vi.advanceTimersByTime(4_000);
+      });
+      await settle();
+      expect(detailGets()).toBe(2);
+    } finally {
+      if (origVisibility !== undefined) Object.defineProperty(document, 'visibilityState', origVisibility);
+      else delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState;
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('UI session types', () => {
   it('mirror the server contract exactly', () => {
     // Checked by `tsc`: a field added to or changed on either side fails the typecheck.
+    expectTypeOf<SessionOrigin>().toEqualTypeOf<Server.SessionOrigin>();
     expectTypeOf<SessionRow>().toEqualTypeOf<Server.SessionRow>();
     expectTypeOf<SessionDetailData>().toEqualTypeOf<Server.SessionDetail>();
     expectTypeOf<TranscriptEntry>().toEqualTypeOf<Server.TranscriptEntry>();

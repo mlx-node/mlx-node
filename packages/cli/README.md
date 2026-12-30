@@ -67,60 +67,42 @@ conversion and measured performance.
 
 ```bash
 mlx delegate 'Review this project and explain the next steps'
-mlx delegate --mode json 'Investigate the failing tests'
+mlx delegate --output-format json 'Investigate the failing tests'
 mlx delegate github --caller-approved --repo owner/repo --pr 123 'Explain the failed checks with evidence'
 ```
 
-Runs the same runtime as `mlx agent --print`, with the same local model selection,
-settings, sampling and thinking defaults, cache policy, session storage, and metrics.
-The worker uses a focused task prompt and `read`/`bash` tools, without built-in
-subagents or the local agent's project instructions and skills. The calling agent
-supplies the relevant task context. Agent options pass through, including explicit
-`--system-prompt`/`--tools` overrides, `--thinking`, `--thinking-budget`, `--model`, `--session`, and `--trace`.
+Runs on the same `mlx agent` runtime in headless print mode (`-p`), reusing the
+running Portato Desktop inference host and its loaded chat model when available
+(or spawning a local `mlx serve` otherwise). The worker runs with the isolated
+`mlx-delegate` profile (`agentsMd: false`, `discoverSkills: false`,
+`read_file` + `run_terminal_cmd` tools, no subagents, and Claude/Cursor vendor
+compatibility disabled) so global `~/.claude/CLAUDE.md` and project `CLAUDE.md`
+do not leak into the worker. Explicit agent options pass through, including
+`--system-prompt-override`, `--append-system-prompt`, `--tools`, `--model`,
+`--reasoning-effort`, `-r`/`--resume`, and `--trace`.
 
-`--thinking low` enables brief reasoning. For Qwen3.8, `medium` and `xhigh` use
-the checkpoint's corresponding modes; `minimal` aliases `low`, and `high`/`max`
-alias `xhigh`. `--thinking off` disables reasoning. An optional
-`--thinking-budget 2048` caps reasoning tokens per model turn, independently of
-effort, across ordinary and speculative decoding. A cap of `0` closes reasoning
-immediately; omitting it adds no explicit cap for Qwen models. The overall output
-limit still includes reasoning and answer tokens.
+The default output is the agent's text answer. `--output-format json` (or
+`streaming-json` / `streaming-messages-json`) emits structured output. Delegate
+sessions appear in Portato Desktop's **Sessions** page with a `Delegate` badge,
+live prefill/decode metrics in the **Session Inspector**, and clickable links
+from **Overview** and **Engine** in-flight lanes, and can be resumed with
+`-r`/`--resume`.
 
-The default output is the agent's text answer. `--mode json` emits its JSON event
-stream. Sessions appear in Portato's Sessions page and can be resumed with
-`--session`; `--no-session` opts out as it does for `mlx agent`. Each process owns
-its model, just like `mlx agent`; it does not reuse the desktop inference host.
-There is no separate 16-step limit, 120-second request timeout, or JSON action loop.
+The `github` form adds repository, PR, and read-only task context to the worker
+system prompt (merged cleanly even if `--system-prompt-override` or
+`--append-system-prompt` is also given). `--allow-write` expresses authorization
+only for GitHub changes requested by the task; it does not grant sandbox access.
+GitHub access uses the normal bash tool and an authenticated
+[GitHub CLI](https://cli.github.com/).
 
-The `github` form remains compatible with installed global instructions. It adds
-repository, PR, and read-only task context to the worker system prompt.
-`--allow-write` expresses authorization only for GitHub changes requested by the
-task; it does not grant sandbox access. GitHub access uses the normal bash tool
-and an authenticated [GitHub CLI](https://cli.github.com/).
-
-When Codex launches the command, delegation inherits the caller's process sandbox,
-filesystem restrictions, network environment and credentials. `CODEX_THREAD_ID`
-identifies the caller; `CODEX_PERMISSION_PROFILE` and older `CODEX_SANDBOX` markers
-provide optional metadata. Delegation does not read a possibly different global
-config or set `MLX_AGENT_AUTO_APPROVE`. Codex authorizes the outer command; the worker
-does not open a second approval UI. This is process permission inheritance, not a
-bridge to Codex's per-command approval dialogs or exec-policy rules. Additional
-access must be requested by the calling agent. A sandbox, network or authentication
-block ends the worker with a saved handoff, its evidence-session path, a diagnostic on stderr and a nonzero
-exit status instead of repeated inference or recursive delegation.
-Worker bash scripts use `set -e -o pipefail` so later commands or output pipelines
-cannot silently turn ordinary command failures into success.
-
-Outside a recognized Codex invocation, approval-requiring tools still need an
-explicit caller opt-in: pass `--caller-approved` after the calling agent approves
-this bounded task and its tool execution. Portato installs this invocation for
-Claude Code, Codex, and Grok; existing directives without the flag are offered an
-update. This flag applies only to the current worker, does not set global approval
-variables, and does not copy another agent's tool approval rules or grant OS access.
-`--allow-write` is still required for authorized GitHub changes. Without a recognized
-caller or opt-in, the worker returns an immediate handoff. The existing explicit
-`MLX_AGENT_AUTO_APPROVE=1` opt-in remains supported. Normal `mlx agent` permissions
-remain unchanged.
+Without `--caller-approved`, tool calls are auto-reviewed
+(`--permission-mode auto`). If a permission check cancels or blocks a turn (or
+auto-review blocks a command and no answer is produced), `mlx delegate` writes
+the blocker to stderr and exits non-zero. Pass `--caller-approved` only after
+the calling agent approves the bounded task and its tool execution; it switches
+the worker to `--permission-mode bypassPermissions`, applies only to the current
+worker, and does not copy another agent's tool approval rules or grant extra OS
+access.
 
 Portato's **Coding Agents** page can add the short routing instruction to a
 global agent file. It writes the instruction between

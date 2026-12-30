@@ -201,11 +201,15 @@ describe('launchFromProbe', () => {
     expect(launchFromProbe({ source: 'managed', path: '/m', effectiveTag: 'mlx-agent-v0.4.3' })).toEqual({
       failure: 'agent-too-old',
     });
+    // Mutation: the minimum left at v0.5.2 → delegate profiles lack mcpInheritance: none and headless permission blocks exit 0.
     expect(launchFromProbe({ source: 'managed', path: '/m', effectiveTag: 'mlx-agent-v0.5.2' })).toEqual({
+      failure: 'agent-too-old',
+    });
+    expect(launchFromProbe({ source: 'managed', path: '/m', effectiveTag: 'mlx-agent-v0.5.3' })).toEqual({
       command: '/m',
       args: ['--disable-web-search', 'agent', '--no-leader', 'stdio'],
       source: 'managed',
-      tag: 'mlx-agent-v0.5.2',
+      tag: 'mlx-agent-v0.5.3',
       versionVerified: true,
     });
     expect(launchFromProbe({ source: 'env', path: '/e' })).toMatchObject({

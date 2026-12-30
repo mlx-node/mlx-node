@@ -1547,7 +1547,14 @@ export function takeSnapshot(sources: SnapshotSources, sessionId: string, host: 
     const ref: SessionRef | undefined = index.sessions.get(sessionId);
     if (ref !== undefined) {
       pick = { reader, index, ref };
-      origin = reader === sources.chatSessions ? 'chat' : sources.workIds.has(sessionId) ? 'work' : 'agent';
+      origin =
+        reader === sources.chatSessions
+          ? 'chat'
+          : sources.workIds.has(sessionId)
+            ? 'work'
+            : ref.isDelegate
+              ? 'delegate'
+              : 'agent';
       break;
     }
   }

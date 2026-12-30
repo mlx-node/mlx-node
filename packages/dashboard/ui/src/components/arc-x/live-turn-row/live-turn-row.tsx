@@ -1,5 +1,6 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { Children, isValidElement, type ReactElement, type ReactNode } from 'react';
+import { Link } from 'react-router-dom';
 
 import { fill } from '../../../lib/chat-strings';
 import { formatCount, formatCountNoun, formatNumber, formatPercent, formatTps, NO_VALUE } from '../../../lib/format';
@@ -59,6 +60,10 @@ export interface LiveTurnRowProps {
   alias?: string;
   /** "start" | "continue" | "continue_tool" -> small muted word after the model. */
   dispatchLabel?: string;
+  /** Optional short source label rendered as an outline badge after the model (e.g. `'Delegate'`). */
+  sourceBadge?: string;
+  /** Optional route to navigate to when clicking the row (e.g. `/sessions/:id`). */
+  to?: string;
   /** 44 px | 36 px; compact hides the context meter below 640 px. */
   density?: 'default' | 'compact';
   /** False when the snapshot is stale (the process stopped answering): no shimmer, no shine. Default true. */
@@ -408,6 +413,7 @@ export function LiveTurnRow(props: LiveTurnRowProps): ReactElement {
   const speed = laneSpeedText(props);
   const name = [
     parseModelDisplay(props.model).name,
+    ...(props.sourceBadge === undefined ? [] : [props.sourceBadge.toLowerCase()]),
     word.toLowerCase(),
     progress,
     ...(speed === null ? [] : [speed]),
@@ -419,6 +425,11 @@ export function LiveTurnRow(props: LiveTurnRowProps): ReactElement {
     <>
       <span className={styles.model}>
         <ModelBadge name={props.model} size="sm" className={styles.modelName} />
+        {props.sourceBadge !== undefined ? (
+          <Badge size="sm" outline className={styles.sourceBadge}>
+            {props.sourceBadge}
+          </Badge>
+        ) : null}
         {props.dispatchLabel !== undefined ? (
           <span className={styles.dispatch} title={props.dispatchLabel}>
             {props.dispatchLabel}
@@ -440,6 +451,15 @@ export function LiveTurnRow(props: LiveTurnRowProps): ReactElement {
       <ContextFill {...props} />
     </>
   );
+
+  const inner =
+    props.to !== undefined ? (
+      <Link to={props.to} className={`${styles.inner} ${styles.link}`} aria-label={name}>
+        {content}
+      </Link>
+    ) : (
+      <span className={styles.inner}>{content}</span>
+    );
 
   const shared = {
     className: styles.root,
@@ -463,15 +483,11 @@ export function LiveTurnRow(props: LiveTurnRowProps): ReactElement {
         }}
         transition={motionX.spring.expand}
       >
-        <span className={styles.inner}>{content}</span>
+        {inner}
       </motion.li>
     );
   }
-  return (
-    <li {...shared}>
-      <span className={styles.inner}>{content}</span>
-    </li>
-  );
+  return <li {...shared}>{inner}</li>;
 }
 
 /** <ul aria-label>. Children 9+ sit in a closed MotionGate: the same words and numbers without shimmer or wheels. */

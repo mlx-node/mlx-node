@@ -13,6 +13,8 @@ import {
 import { ModelBadge } from '../../components/arc-x/model-badge/model-badge';
 import { Panel } from '../../components/arc-x/panel/panel';
 import { SwapText } from '../../components/arc-x/swap-text/swap-text';
+import { Badge } from '../../components/arc/badge/badge';
+import { sessionUrl } from '../../components/session-dialogs';
 import { dispatchWord } from '../../lib/engine-view';
 import { formatClock, formatCountNoun } from '../../lib/format';
 import { useLiveLanes, visibleLanes, type LiveLane, type LiveTurn } from '../../lib/live-lanes';
@@ -81,6 +83,8 @@ export function TurnRowFor({
       {...laneFields(lane)}
       model={servedModel(turn)}
       alias={askedAlias(turn)}
+      sourceBadge={turn.clientSource === 'delegate' ? 'Delegate' : undefined}
+      to={lane.session !== null ? sessionUrl(lane.session) : undefined}
       elapsedMs={Math.max(0, now - (lane.endedAt ?? turn.startedAt))}
       promptTokens={turn.promptTokens}
       cachedTokens={turn.cachedTokens}
@@ -112,7 +116,7 @@ export function FlightSection({ process, now }: { process: RuntimeProcessLive; n
       truncate: true,
       cell: ({ turn }) => {
         const alias = askedAlias(turn);
-        return (
+        const badge = (
           <ModelBadge
             name={servedModel(turn)}
             size="sm"
@@ -125,6 +129,15 @@ export function FlightSection({ process, now }: { process: RuntimeProcessLive; n
               )
             }
           />
+        );
+        if (turn.clientSource !== 'delegate') return badge;
+        return (
+          <span className="flex min-w-0 items-center gap-1.5">
+            {badge}
+            <Badge size="sm" outline className="shrink-0">
+              Delegate
+            </Badge>
+          </span>
         );
       },
     },
@@ -191,6 +204,7 @@ export function FlightSection({ process, now }: { process: RuntimeProcessLive; n
         rows={lanes}
         rowKey={(lane) => lane.key}
         rowAttrs={(lane) => ({ 'data-trace-id': lane.turn.traceId })}
+        rowTo={(lane) => (lane.session !== null ? sessionUrl(lane.session) : undefined)}
         footer={process.turns.length >= TURN_CAP ? `Showing the first ${String(TURN_CAP)}.` : undefined}
       />
     </Panel>

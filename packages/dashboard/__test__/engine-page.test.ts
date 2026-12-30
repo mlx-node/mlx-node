@@ -806,6 +806,43 @@ describe('Engine page', () => {
     expect(byRole(page.container, 'table', 'Turns in flight')?.querySelector('[data-model-detail]')).toBeNull();
   });
 
+  it('links in-flight turns with a clientSession to their session page and marks delegate turns with a Delegate badge', async () => {
+    const page = await mountEngine();
+    const now = Date.now();
+    await push(
+      live({
+        now,
+        processes: [
+          process({
+            turns: [
+              liveTurn('del-turn', {
+                model: 'qwen3-8b',
+                clientSession: '019a0000-0000-7000-8000-0000000000aa',
+                clientSource: 'delegate',
+                startedAt: now - 10_000,
+              }),
+              liveTurn('plain-turn', {
+                model: 'qwen3-8b',
+                clientSession: null,
+                startedAt: now - 5_000,
+              }),
+            ],
+          }),
+        ],
+      }),
+      (text) => text.includes('Delegate'),
+    );
+    const table = byRole(page.container, 'table', 'Turns in flight')!;
+    const delegateRow = table.querySelector('tr[data-trace-id="del-turn"]')!;
+    const plainRow = table.querySelector('tr[data-trace-id="plain-turn"]')!;
+    expect(delegateRow.querySelector('a[data-row-link]')?.getAttribute('href')).toBe(
+      '/sessions/019a0000-0000-7000-8000-0000000000aa',
+    );
+    expect(delegateRow.textContent).toContain('Delegate');
+    expect(plainRow.querySelector('a[data-row-link]')).toBeNull();
+    expect(plainRow.textContent).not.toContain('Delegate');
+  });
+
   it('shows waiting for active turns when a slot-waiting turn carries slotReason exclusive', async () => {
     const page = await mountEngine();
     const now = Date.now();

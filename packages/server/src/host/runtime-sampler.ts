@@ -47,6 +47,7 @@ import {
   RUNTIME_RETENTION_DAYS,
   RuntimeTrace,
   THERMAL_STATES,
+  type ClientSource,
   type HostFormFactor,
   type HostKind,
   type RuntimeCapability,
@@ -572,6 +573,13 @@ const SLOT_REASONS: readonly RuntimeSlotReason[] = ['exclusive', 'coalesce', 'pr
 function liveSlotReason(value: unknown): RuntimeSlotReason | null {
   for (const reason of SLOT_REASONS) if (reason === value) return reason;
   return null;
+}
+
+const CLIENT_SOURCES: readonly ClientSource[] = ['delegate'];
+
+function liveClientSource(value: unknown): ClientSource | undefined {
+  for (const source of CLIENT_SOURCES) if (source === value) return source;
+  return undefined;
 }
 
 function warmupFields(report: WarmupReport): Partial<RuntimeLoadRecord> {
@@ -1730,6 +1738,7 @@ class Sampler implements RuntimeSampler {
       const cached = p?.cachedTokens ?? null;
       const prefillTotal = p?.prefillTotal ?? null;
       const slotDetail = phase === 'slot' ? liveSlotReason(p?.slotReason) : null;
+      const clientSource = liveClientSource(turn.clientSource);
       return {
         traceId: turn.traceId,
         model: turn.model,
@@ -1753,6 +1762,7 @@ class Sampler implements RuntimeSampler {
         prefillDone: p?.prefillDone ?? null,
         generatedTokens: p?.generatedTokens ?? null,
         clientSession: turn.clientSession,
+        ...(clientSource !== undefined ? { clientSource } : {}),
       };
     });
   }

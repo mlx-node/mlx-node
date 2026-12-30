@@ -64,6 +64,7 @@ import {
 } from '@mlx-node/server/host/persist-cache';
 import { STOP_MS } from '@mlx-node/server/supervision';
 
+import { createDelegateOutputGuard, type DelegateOutputMode } from '../delegate-output.js';
 import { withLoopbackNoProxy } from '../loopback-env.js';
 
 /** Release repo the prebuilt binary downloads from. */
@@ -127,6 +128,14 @@ interface GrokAgentLaunchBase {
   serveUrl?: string;
   /** Test seam: serve auth token to use with `serveUrl`. */
   serveToken?: string;
+  /** Extra environment variables layered onto the spawned `mlx-agent` process. */
+  extraEnv?: Readonly<Record<string, string>>;
+  /**
+   * When set (used by `mlx delegate`), inspect `mlx-agent` stdout so blocked,
+   * cancelled, or empty turns exit non-zero with a stderr diagnostic instead of
+   * silently exiting 0.
+   */
+  outputGuard?: DelegateOutputMode;
 }
 
 /**
@@ -1894,7 +1903,7 @@ export async function launchGrokAgent(opts: GrokAgentLaunchOptions): Promise<num
       serve = { url: await waitForInferenceServer(spawned.child, spawned.token, opts), token: spawned.token };
     }
 
-    const env = { ...process.env };
+    const env: NodeJS.ProcessEnv = { ...process.env, ...opts.extraEnv };
     // grok's exit hint prints this as the resume command; the bare `grok` is not on PATH.
     env.GROK_RESUME_COMMAND ??= 'mlx agent';
     // An inherited GROK_HOME, GROK_AUTH_PATH or GROK_CONFIG_PATH is grok-build's own.
@@ -1902,8 +1911,25 @@ export async function launchGrokAgent(opts: GrokAgentLaunchOptions): Promise<num
     for (const name of GROK_BUILD_ENV_REMOVED) delete env[name];
     if (serve) {
       env.GROK_MODELS_BASE_URL = serve.url;
+      // Pin GROK_MODELS_LIST_URL too: in mlx-agent it takes precedence over
+      // GROK_MODELS_BASE_URL and sends XAI_API_KEY as a bearer token, so an
+      // inherited external URL would leak the local/Desktop auth token.
+      env.GROK_MODELS_LIST_URL = `${serve.url}/models`;
       env.GROK_CLI_CHAT_PROXY_BASE_URL = serve.url;
       env.GROK_XAI_API_BASE_URL = serve.url;
+      for (const name of [
+        'GROK_FEEDBACK_BASE_URL',
+        'GROK_TRACE_UPLOAD_URL',
+        'GROK_MANAGED_CONFIG_URL',
+        'GROK_CODE_WEB_URL',
+        'GROK_CONVERSATIONS_BASE_URL',
+        'GROK_TELEMETRY_EVENTS_URL',
+        'GROK_GATEWAY_URL',
+        'GROK_WS_URL',
+        'GROK_WS_ORIGIN',
+      ]) {
+        delete env[name];
+      }
       env.XAI_API_KEY = serve.token || 'mlx-local';
       env.GROK_LOOPBACK_CONNECT_MAX_ATTEMPTS ??= LOOPBACK_CONNECT_ATTEMPTS;
       for (const name of LOCAL_BACKEND_DISABLED_TOOL_ENV) env[name] ??= '0';
@@ -1920,10 +1946,47 @@ export async function launchGrokAgent(opts: GrokAgentLaunchOptions): Promise<num
       throw new Error(`mlx serve exited unexpectedly (${reason}) before starting agent`);
     }
     const spawnAgent = opts.spawnAgent ?? ((b, a, so) => spawn(b, a, so));
-    const spawnedAgent = spawnAgent(bin, opts.argv, { stdio: 'inherit', env: withLoopbackNoProxy(env) });
+    const guard = opts.outputGuard !== undefined ? createDelegateOutputGuard(opts.outputGuard) : undefined;
+    const spawnedAgent = spawnAgent(bin, opts.argv, {
+      stdio: guard ? ['inherit', 'pipe', 'inherit'] : 'inherit',
+      env: withLoopbackNoProxy(env),
+    });
     agent = spawnedAgent;
     let agentSettled = false;
     let serveCrashed = false;
+    let stdoutDone: Promise<void> | undefined;
+    let stdoutBroken = false;
+    let stdoutErrorCode: string | undefined;
+    const handleBrokenStdout = (err?: NodeJS.ErrnoException): void => {
+      if (stdoutBroken) return;
+      stdoutBroken = true;
+      stdoutErrorCode = err?.code;
+      spawnedAgent.stdout?.destroy();
+      if (!agentSettled && !agentStopping) {
+        agentStopping = stopServe(spawnedAgent, 'SIGTERM', opts.serveStopGraceMs);
+      }
+    };
+    const onProcessStdoutError = (err: NodeJS.ErrnoException): void => {
+      handleBrokenStdout(err);
+    };
+    if (guard) {
+      process.stdout.on('error', onProcessStdoutError);
+    }
+    if (guard && spawnedAgent.stdout) {
+      spawnedAgent.stdout.on('data', (chunk: Buffer | string) => {
+        if (stdoutBroken) return;
+        try {
+          guard.onStdoutChunk(chunk);
+        } catch (err) {
+          handleBrokenStdout(err as NodeJS.ErrnoException);
+        }
+      });
+      stdoutDone = new Promise<void>((resolveStdout) => {
+        spawnedAgent.stdout!.once('end', () => resolveStdout());
+        spawnedAgent.stdout!.once('close', () => resolveStdout());
+        spawnedAgent.stdout!.once('error', () => resolveStdout());
+      });
+    }
     const onServeExit = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
       if (tearingDown || agentSettled) return;
       serveCrashed = true;
@@ -1945,9 +2008,25 @@ export async function launchGrokAgent(opts: GrokAgentLaunchOptions): Promise<num
           reject(err);
         });
       });
+      if (stdoutDone) await stdoutDone;
+      if (agentStopping) await agentStopping;
+      if (stdoutBroken) {
+        code = stdoutErrorCode === 'EPIPE' ? 141 : 1;
+      } else if (guard && !serveCrashed) {
+        try {
+          code = guard.finish(code);
+        } catch (err) {
+          handleBrokenStdout(err as NodeJS.ErrnoException);
+          code = stdoutErrorCode === 'EPIPE' ? 141 : 1;
+        }
+      }
       if (serveCrashed && code === 0) code = 1;
     } finally {
+      if (guard) process.stdout.removeListener('error', onProcessStdoutError);
       serveChild?.removeListener('exit', onServeExit);
+      if (stdoutBroken && serveChild && serveChild.exitCode == null && serveChild.signalCode == null) {
+        await stopServe(serveChild, 'SIGTERM', opts.serveStopGraceMs);
+      }
     }
   } finally {
     // A signal ends the launcher once serve is gone; returning or throwing

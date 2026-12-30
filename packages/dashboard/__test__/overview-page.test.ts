@@ -197,6 +197,34 @@ describe('Overview engine panel', () => {
     expect(turns?.querySelectorAll('[title="qwen3-8b"]')).toHaveLength(0);
   });
 
+  it('links in-flight delegate turns to their session page with a Delegate badge while keeping alias last', async () => {
+    const page = await mountOverview();
+    await push(
+      live({
+        processes: [
+          process({
+            turns: [
+              liveTurn('del-1', {
+                model: 'claude-haiku-x',
+                modelId: 'qwen3-8b',
+                clientSession: '019a0000-0000-7000-8000-0000000000bb',
+                clientSource: 'delegate',
+              }),
+            ],
+          }),
+        ],
+      }),
+      (text) => text.includes('Delegate'),
+    );
+    const turns = byRole(page.container, 'list', 'Turns in flight')!;
+    const item = turns.querySelector('li')!;
+    const link = item.querySelector('a');
+    expect(link?.getAttribute('href')).toBe('/sessions/019a0000-0000-7000-8000-0000000000bb');
+    expect(item.textContent).toContain('Delegate');
+    const badge = item.querySelector('[data-model="qwen3-8b"]');
+    expect(badge?.parentElement?.lastElementChild?.getAttribute('title')).toBe('claude-haiku-x');
+  });
+
   it('says idle and when the last turn ended', async () => {
     const page = await mountOverview();
     await push(

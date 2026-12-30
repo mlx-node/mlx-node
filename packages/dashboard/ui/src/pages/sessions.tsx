@@ -6,6 +6,7 @@ import { CompactField } from '../components/arc-x/compact-field/compact-field';
 import { DataTable, type DataColumn } from '../components/arc-x/data-table/data-table';
 import { IconButton } from '../components/arc-x/icon-button/icon-button';
 import { LiveDot } from '../components/arc-x/live-dot/live-dot';
+import { LaneSpeed, laneSpeed, PhaseBadge } from '../components/arc-x/live-turn-row/live-turn-row';
 import { ModelBadge } from '../components/arc-x/model-badge/model-badge';
 import { Panel } from '../components/arc-x/panel/panel';
 import { PathText } from '../components/arc-x/path-text/path-text';
@@ -23,14 +24,24 @@ import { storeText } from '../lib/gmail-view';
 import { useHeld } from '../lib/held';
 import { useHomeDir } from '../lib/home-dir';
 import { truncateMiddle } from '../lib/labels';
+import { useRuntimeLive } from '../lib/live';
 import { parseModelDisplay } from '../lib/model-display';
 import { tildePath } from '../lib/paths';
-import { AGENT_MESSAGES_TIP, isoMs, LIVE_HINT, sessionTitle, sessionTitleTip } from '../lib/sessions';
+import {
+  activeSessionTurns,
+  type ActiveSessionTurn,
+  AGENT_MESSAGES_TIP,
+  isoMs,
+  LIVE_HINT,
+  sessionTitle,
+  sessionTitleTip,
+} from '../lib/sessions';
 import type { SessionListResponse, SessionRow, SessionTokens } from '../lib/types';
 import { useJson } from '../lib/use-api';
 import { type AppCommand, useCommands } from '../shell/commands';
 import { usePageSearch } from '../shell/hotkeys';
 import { Page, PageHeader, PageStack } from '../shell/page';
+import { servedModel } from './engine/flight-section';
 
 /** The server's cap; asked for explicitly so the footnote below is the only truncation. */
 export const SESSIONS_LIST_LIMIT = 500;
@@ -46,6 +57,9 @@ export function sessionsPath({ query, cwd }: { query: string; cwd: string }): st
 
 const SEARCH_DEBOUNCE_MS = 250;
 const ALL_DIRECTORIES = 'all';
+const UNSEEN_SESSION_THROTTLE_MS = 2000;
+const UNSEEN_SESSION_RETRY_MS = 3000;
+const UNSEEN_SESSION_MAX_ATTEMPTS = 2;
 
 /** The list without the sessions the runtime just deleted, so their rows leave at once. */
 export function withoutSessions(body: SessionListResponse, deleted: readonly string[]): SessionListResponse {
@@ -116,22 +130,60 @@ function TokenCell({ row, max }: { row: SessionRow; max: number }): ReactElement
   );
 }
 
-function SessionCell({ row }: { row: SessionRow }): ReactElement {
+function SessionLiveInline({ active }: { active: ActiveSessionTurn }): ReactElement {
+  const { turn } = active;
+  const speedFields = {
+    phase: turn.phase,
+    prefillDone: turn.prefillDone,
+    prefillTotal: turn.prefillTotal,
+    generatedTokens: turn.generatedTokens,
+    prefillElapsedMs: turn.prefillElapsedMs,
+    prefillOwnMs: turn.prefillOwnMs ?? null,
+    decodeElapsedMs: turn.decodeElapsedMs,
+  };
+  const hasSpeed = laneSpeed(speedFields) !== null;
+  const prefillCount =
+    turn.phase === 'prefill' && turn.prefillDone !== null && turn.prefillTotal !== null && turn.prefillTotal > 0
+      ? `${formatCount(turn.prefillDone)} / ${formatCount(turn.prefillTotal)}`
+      : null;
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1.5" data-live-metrics="">
+      <PhaseBadge phase={turn.phase} live={active.process.status === 'running'} />
+      {prefillCount !== null ? <span className="text-caption text-secondary tabular-nums">{prefillCount}</span> : null}
+      {hasSpeed ? (
+        <span className="text-caption text-secondary tabular-nums">
+          <LaneSpeed {...speedFields} />
+        </span>
+      ) : turn.phase === 'decode' && turn.generatedTokens !== null ? (
+        <span className="text-caption text-secondary tabular-nums">{`${formatCount(turn.generatedTokens)} tok`}</span>
+      ) : null}
+    </span>
+  );
+}
+
+function SessionCell({ row, active }: { row: SessionRow; active?: ActiveSessionTurn }): ReactElement {
   const title = sessionTitle(row);
+  const isLive = row.live || active !== undefined;
   return (
     <span className="flex min-w-0 items-center gap-1.5">
       <span className="min-w-0 truncate font-medium text-foreground" title={sessionTitleTip(row)}>
         {title}
       </span>
-      {row.live ? (
+      {isLive ? (
         <Badge tone="success" size="sm" title={LIVE_HINT}>
           <LiveDot tone="success" label="Live" size={6} />
           Live
         </Badge>
       ) : null}
+      {active !== undefined ? <SessionLiveInline active={active} /> : null}
       {row.origin === 'chat' || row.origin === 'work' ? (
         <Badge size="sm" outline>
           {row.origin === 'work' ? CHAT.modeWork : CHAT.modeChat}
+        </Badge>
+      ) : null}
+      {row.origin === 'delegate' ? (
+        <Badge size="sm" outline>
+          Delegate
         </Badge>
       ) : null}
       {row.kind === 'fork' ? (
@@ -187,8 +239,10 @@ export default function Sessions(): ReactElement {
   }, [query, urlQuery]);
 
   const path = useMemo(() => sessionsPath({ query: urlQuery, cwd }), [urlQuery, cwd]);
-  const sessions = useJson<SessionListResponse>(path);
+  const sessions = useJson<SessionListResponse>(path, { live: true });
   const held = useHeld(sessions);
+  const runtimeLive = useRuntimeLive();
+  const activeTurns = useMemo(() => activeSessionTurns(runtimeLive), [runtimeLive]);
 
   // A delete can empty the selected directory; the Select would then show a blank trigger while the request still
   // filters by it.
@@ -200,11 +254,12 @@ export default function Sessions(): ReactElement {
     }
   }, [cwd, servedCwds]);
 
+  const isRowLive = (row: SessionRow): boolean => row.live || activeTurns.has(row.id);
   const listed = sessions.data?.sessions ?? [];
-  const rows = liveOnly ? listed.filter((row) => row.live) : listed;
+  const rows = liveOnly ? listed.filter(isRowLive) : listed;
   const heldRows = held.data?.sessions ?? [];
-  const heldVisible = liveOnly ? heldRows.filter((row) => row.live) : heldRows;
-  const liveCount = heldRows.filter((row) => row.live).length;
+  const heldVisible = liveOnly ? heldRows.filter(isRowLive) : heldRows;
+  const liveCount = heldRows.filter(isRowLive).length;
   const sums = sumTokens(heldVisible);
   const total = held.data?.total;
   const capped = held.data !== undefined && held.data.total > held.data.sessions.length;
@@ -222,6 +277,54 @@ export default function Sessions(): ReactElement {
     window.addEventListener('focus', reload);
     return () => window.removeEventListener('focus', reload);
   }, [reload]);
+
+  const listBusyRef = useRef(false);
+  listBusyRef.current = sessions.loading || sessions.refreshing;
+  const unseenAttemptsRef = useRef(new Map<string, number>());
+  const lastUnseenReloadRef = useRef(0);
+  const missingKey = useMemo(() => {
+    const data = sessions.data;
+    if (data === undefined || urlQuery !== '' || cwd !== ALL_DIRECTORIES) return '';
+    const listedIds = new Set(data.sessions.map((row) => row.id));
+    const missing: string[] = [];
+    for (const id of activeTurns.keys()) {
+      if (!listedIds.has(id)) missing.push(id);
+    }
+    missing.sort();
+    return missing.join(',');
+  }, [activeTurns, sessions.data, urlQuery, cwd]);
+
+  useEffect(() => {
+    const missing = missingKey === '' ? [] : missingKey.split(',');
+    const missingSet = new Set(missing);
+    for (const id of unseenAttemptsRef.current.keys()) {
+      if (!missingSet.has(id)) unseenAttemptsRef.current.delete(id);
+    }
+    const eligible = missing.filter((id) => (unseenAttemptsRef.current.get(id) ?? 0) < UNSEEN_SESSION_MAX_ATTEMPTS);
+    if (eligible.length === 0) return;
+
+    const trigger = (): void => {
+      if (listBusyRef.current) return;
+      for (const id of eligible) {
+        unseenAttemptsRef.current.set(id, (unseenAttemptsRef.current.get(id) ?? 0) + 1);
+      }
+      lastUnseenReloadRef.current = Date.now();
+      reload();
+    };
+
+    const elapsed = Date.now() - lastUnseenReloadRef.current;
+    const anyRetried = eligible.some((id) => (unseenAttemptsRef.current.get(id) ?? 0) > 0);
+    const delay = anyRetried
+      ? Math.max(UNSEEN_SESSION_RETRY_MS, UNSEEN_SESSION_THROTTLE_MS - elapsed)
+      : Math.max(0, UNSEEN_SESSION_THROTTLE_MS - elapsed);
+
+    if (delay === 0 && !listBusyRef.current) {
+      trigger();
+      return;
+    }
+    const handle = setTimeout(trigger, delay > 0 ? delay : UNSEEN_SESSION_RETRY_MS);
+    return () => clearTimeout(handle);
+  }, [missingKey, sessions.data, reload]);
 
   const commands = useMemo((): AppCommand[] => {
     const list: AppCommand[] = [
@@ -276,7 +379,7 @@ export default function Sessions(): ReactElement {
     {
       id: 'session',
       header: 'Session',
-      cell: (row) => <SessionCell row={row} />,
+      cell: (row) => <SessionCell row={row} active={activeTurns.get(row.id)} />,
       sortValue: (row) => sessionTitle(row).toLowerCase(),
       placeholderWidth: '70%',
     },
@@ -291,17 +394,20 @@ export default function Sessions(): ReactElement {
     {
       id: 'model',
       header: 'Model',
-      cell: (row) =>
-        row.model !== null ? (
+      cell: (row) => {
+        const active = activeTurns.get(row.id);
+        const model = row.model ?? (active !== undefined ? servedModel(active.turn) : null);
+        return model !== null ? (
           <ModelBadge
-            name={row.model}
+            name={model}
             size="sm"
             maxChars={20}
-            to={parseModelDisplay(row.model).preview ? sessionUrl(row.id) : undefined}
+            to={parseModelDisplay(model).preview ? sessionUrl(row.id) : undefined}
           />
         ) : (
           <span className="text-secondary">—</span>
-        ),
+        );
+      },
       sortValue: (row) => row.model,
       width: 160,
       minTableWidth: 700,
@@ -351,7 +457,7 @@ export default function Sessions(): ReactElement {
       header: '',
       cell: (row) => (
         <SessionActions
-          session={row}
+          session={isRowLive(row) && !row.live ? { ...row, live: true } : row}
           compact
           onRenamed={(title) => sessions.patch((body) => withTitle(body, row.id, title))}
           onDeleted={(deleted) => sessions.patch((body) => withoutSessions(body, deleted))}
