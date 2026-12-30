@@ -7159,7 +7159,7 @@ mod tree_verify_tests {
                 raw0[small_v + v] = f32::NEG_INFINITY;
             }
             let logits0 = MxArray::from_float32(&raw0, &[2, 1, small_v as i64]).unwrap();
-            let mut props0 = vec![
+            let mut props0 = [
                 make_dense_proposal(0, 0, small_v, false),
                 make_dense_proposal(1, 0, small_v, false),
             ];
@@ -7196,7 +7196,7 @@ mod tree_verify_tests {
                 raw1[2 * small_v + v] = f32::NEG_INFINITY;
             }
             let logits1 = MxArray::from_float32(&raw1, &[3, 1, small_v as i64]).unwrap();
-            let mut props1 = vec![
+            let mut props1 = [
                 make_dense_proposal(0, 1, small_v, false),
                 make_dense_proposal(2, 0, small_v, false),
             ];
