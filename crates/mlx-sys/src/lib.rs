@@ -9874,6 +9874,32 @@ unsafe extern "C" {
         out_index_scales: *mut *mut mlx_array,
     ) -> bool;
 
+    /// Decoupled in-place CUDA store for SSD-KV: writes KV to hot paged planes via
+    /// `kv_slot_mapping` and optionally writes linear indexer keys (`k_idx != null`)
+    /// to linear VRAM planes via `idx_slot_mapping`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_dsa_kv_index_store_decoupled_cuda(
+        k: *mut mlx_array,
+        v: *mut mlx_array,
+        k_idx: *mut mlx_array,
+        kv_slot_mapping: *mut mlx_array,
+        idx_slot_mapping: *mut mlx_array,
+        key_cache: *mut mlx_array,
+        value_cache: *mut mlx_array,
+        k_scales: *mut mlx_array,
+        v_scales: *mut mlx_array,
+        index_cache: *mut mlx_array,
+        index_scales: *mut mlx_array,
+        kv_fmt: u32,
+        fp8_round_idx: bool,
+        out_key_cache: *mut *mut mlx_array,
+        out_value_cache: *mut *mut mlx_array,
+        out_k_scales: *mut *mut mlx_array,
+        out_v_scales: *mut *mut mlx_array,
+        out_index_cache: *mut *mut mlx_array,
+        out_index_scales: *mut *mut mlx_array,
+    ) -> bool;
+
     /// Fused DSA paged Lightning Indexer score + GPU 11-bit radix top-k -> `[Q, topk]` Int32.
     #[allow(clippy::too_many_arguments)]
     pub fn mlx_nemochonk_dsa_indexer_topk(
@@ -9889,6 +9915,42 @@ unsafe extern "C" {
         fp8_round_q: bool,
         max_seq_len_hint: u32,
     ) -> *mut mlx_array;
+
+    /// Fused DSA linear-index Lightning Indexer score + GPU 11-bit radix top-k -> `[Q, topk]` Int32.
+    /// Reads linear `index_cache [max_tokens, 128]` (or `[1, max_tokens, 128]`) directly with zero
+    /// `block_tables` indirection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_dsa_indexer_topk_linear_cuda(
+        q_idx: *mut mlx_array,
+        weights: *mut mlx_array,
+        index_cache: *mut mlx_array,
+        index_scales: *mut mlx_array,
+        q_positions: *mut mlx_array,
+        topk: u32,
+        scale: f32,
+        fp8_round_q: bool,
+        max_seq_len_hint: u32,
+    ) -> *mut mlx_array;
+
+    /// Fused DSA linear-index single-score dual-output 11-bit radix top-k for SSD-KV ReadWave
+    /// decode: emits `(sel_res [Q, topk] Int32, sel_next [Q, topk] Int32)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_dsa_indexer_dual_topk_linear_cuda(
+        q_idx: *mut mlx_array,
+        weights: *mut mlx_array,
+        index_cache: *mut mlx_array,
+        index_scales: *mut mlx_array,
+        q_positions: *mut mlx_array,
+        res_bits: *mut mlx_array,
+        block_size: u32,
+        max_keys: u32,
+        topk: u32,
+        scale: f32,
+        fp8_round_q: bool,
+        residency_bonus: f32,
+        out_sel_res: *mut *mut mlx_array,
+        out_sel_next: *mut *mut mlx_array,
+    ) -> bool;
 
     /// Fused DSA Lightning Indexer score + GPU 11-bit radix top-k with optional flat overlay
     /// index keys (`[ov_len, 128]` BF16/U8, nullable) -> `[Q, topk]` Int32.
@@ -9926,6 +9988,27 @@ unsafe extern "C" {
         use_sparse: bool,
         max_seq_len_hint: u32,
     ) -> *mut mlx_array;
+
+    /// Fused DSA paged sparse prefill MQA with exact online-softmax LSE stats:
+    /// emits `(out [Q, H_q, 256] F32, out_m [Q, H_q] F32, out_l [Q, H_q] F32)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_dsa_paged_mqa_prefill_sparse_lse_cuda(
+        q: *mut mlx_array,
+        key_cache: *mut mlx_array,
+        value_cache: *mut mlx_array,
+        k_scales: *mut mlx_array,
+        v_scales: *mut mlx_array,
+        block_tables: *mut mlx_array,
+        q_seq_ids: *mut mlx_array,
+        q_positions: *mut mlx_array,
+        topk_indices: *mut mlx_array,
+        sm_scale: f32,
+        kv_fmt: u32,
+        max_seq_len_hint: u32,
+        out: *mut *mut mlx_array,
+        out_m: *mut *mut mlx_array,
+        out_l: *mut *mut mlx_array,
+    ) -> bool;
 
     /// Vectorized `bf16(max(0, round(scale * tanh(x / scale)))^2)`.
     pub fn mlx_nemochonk_clamped_relu2(

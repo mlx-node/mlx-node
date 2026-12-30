@@ -1854,6 +1854,458 @@ pub fn dsa_kv_index_store(
     )
 }
 
+/// Outputs of [`dsa_kv_index_store_decoupled_cuda`].
+pub struct DsaKvIndexStoreDecoupledOutputs {
+    pub key_cache: MxArray,
+    pub value_cache: MxArray,
+    pub k_scales: Option<MxArray>,
+    pub v_scales: Option<MxArray>,
+    pub index_cache: Option<MxArray>,
+    pub index_scales: Option<MxArray>,
+}
+
+/// Decoupled in-place CUDA store for SSD-KV:
+/// - Writes `k`/`v` to hot paged KV planes `[hot_slots, 1, block_size, 256]` via `kv_slot_mapping [N]`.
+/// - Optionally (`k_idx.is_some()` for `DsaMode::Full` layers; `None` for `DsaMode::Shared` layers)
+///   writes `k_idx` to linear VRAM `index_cache [max_tokens, 128]` (or `[1, max_tokens, 128]`)
+///   and optional `index_scales [max_tokens]` via `idx_slot_mapping [N]`.
+#[allow(clippy::too_many_arguments)]
+pub fn dsa_kv_index_store_decoupled_cuda(
+    k: &MxArray,
+    v: &MxArray,
+    k_idx: Option<&MxArray>,
+    kv_slot_mapping: &MxArray,
+    idx_slot_mapping: Option<&MxArray>,
+    key_cache: &MxArray,
+    value_cache: &MxArray,
+    k_scales: Option<&MxArray>,
+    v_scales: Option<&MxArray>,
+    index_cache: Option<&MxArray>,
+    index_scales: Option<&MxArray>,
+    fp8_round_idx: bool,
+) -> Result<DsaKvIndexStoreDecoupledOutputs> {
+    if kv_slot_mapping.ndim()? != 1
+        || kv_slot_mapping.dtype()? != DType::Int32
+        || kv_slot_mapping.shape_at(0)? < 1
+    {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_kv_index_store_decoupled_cuda: kv_slot_mapping must be 1D Int32 [N >= 1]",
+        ));
+    }
+    let t_dim_i64 = kv_slot_mapping.shape_at(0)?;
+    let t_dim = t_dim_i64 as usize;
+    let valid_src = |a: &MxArray, d: i64| -> Result<bool> {
+        let nd = a.ndim()?;
+        Ok(
+            (nd == 2 && a.shape_at(0)? == t_dim_i64 && a.shape_at(1)? == d)
+                || (nd == 3
+                    && a.shape_at(0)? == t_dim_i64
+                    && a.shape_at(1)? == 1
+                    && a.shape_at(2)? == d),
+        )
+    };
+    if !valid_src(k, 256)? || !valid_src(v, 256)? {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_kv_index_store_decoupled_cuda: k and v must be [N, 256] or [N, 1, 256]",
+        ));
+    }
+    if key_cache.ndim()? != 4 || value_cache.ndim()? != 4 {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_kv_index_store_decoupled_cuda: key_cache/value_cache must be 4D [hot_slots, 1, bs, 256]",
+        ));
+    }
+    let nb = key_cache.shape_at(0)?;
+    let bs = key_cache.shape_at(2)?;
+    if nb < 1
+        || key_cache.shape_at(1)? != 1
+        || bs < 1
+        || key_cache.shape_at(3)? != 256
+        || value_cache.shape_at(0)? != nb
+        || value_cache.shape_at(1)? != 1
+        || value_cache.shape_at(2)? != bs
+        || value_cache.shape_at(3)? != 256
+        || value_cache.dtype()? != key_cache.dtype()?
+    {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_kv_index_store_decoupled_cuda: key_cache/value_cache shape or dtype mismatch",
+        ));
+    }
+    let kv_fmt: u32 = match key_cache.dtype()? {
+        DType::BFloat16 => 0,
+        DType::Int8 => 1,
+        DType::Uint8 => 2,
+        other => {
+            return Err(Error::from_reason(format!(
+                "nemochonk::dsa_kv_index_store_decoupled_cuda: unsupported KV cache dtype {other:?}"
+            )));
+        }
+    };
+    let has_kv_scales = kv_fmt != 0;
+    if kv_fmt == 1 {
+        let (Some(ks), Some(vs)) = (k_scales, v_scales) else {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_kv_index_store_decoupled_cuda: INT8 KV cache requires k_scales and v_scales",
+            ));
+        };
+        if ks.dtype()? != DType::Float32
+            || vs.dtype()? != DType::Float32
+            || ks.ndim()? != 3
+            || vs.ndim()? != 3
+            || ks.shape_at(0)? != nb
+            || ks.shape_at(1)? != 1
+            || ks.shape_at(2)? != bs
+            || vs.shape_at(0)? != nb
+            || vs.shape_at(1)? != 1
+            || vs.shape_at(2)? != bs
+        {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_kv_index_store_decoupled_cuda: INT8 k_scales/v_scales must be [hot_slots, 1, bs] Float32",
+            ));
+        }
+    } else if kv_fmt == 2 {
+        let (Some(ks), Some(vs)) = (k_scales, v_scales) else {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_kv_index_store_decoupled_cuda: FP8 KV cache requires k_scales and v_scales",
+            ));
+        };
+        let expected_sc = (nb as u64).saturating_mul(bs as u64).saturating_mul(2);
+        if ks.dtype()? != DType::Uint8
+            || vs.dtype()? != DType::Uint8
+            || ks.size()? != expected_sc
+            || vs.size()? != expected_sc
+        {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_kv_index_store_decoupled_cuda: FP8 k_scales/v_scales must be Uint8 with hot_slots * bs * 2 elements",
+            ));
+        }
+    } else if k_scales.is_some() || v_scales.is_some() {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_kv_index_store_decoupled_cuda: BF16 KV cache must not pass k_scales/v_scales",
+        ));
+    }
+
+    let has_index = k_idx.is_some();
+    let mut index_is_fp8 = false;
+    let mut idx_max_tokens: i64 = 0;
+    let mut ic_shape: Vec<i64> = Vec::new();
+    let mut is_shape: Vec<i64> = Vec::new();
+    if let Some(ki) = k_idx {
+        let (Some(ism), Some(ic)) = (idx_slot_mapping, index_cache) else {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_kv_index_store_decoupled_cuda: k_idx requires idx_slot_mapping and index_cache",
+            ));
+        };
+        if !valid_src(ki, 128)? {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_kv_index_store_decoupled_cuda: k_idx must be [N, 128] or [N, 1, 128]",
+            ));
+        }
+        if ism.ndim()? != 1 || ism.dtype()? != DType::Int32 || ism.shape_at(0)? != t_dim_i64 {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_kv_index_store_decoupled_cuda: idx_slot_mapping must be 1D Int32 [N]",
+            ));
+        }
+        ic_shape = ic.shape()?.to_vec();
+        idx_max_tokens = match ic_shape.as_slice() {
+            [mt, 128] if *mt >= 1 => *mt,
+            [1, mt, 128] if *mt >= 1 => *mt,
+            _ => {
+                return Err(Error::from_reason(
+                    "nemochonk::dsa_kv_index_store_decoupled_cuda: index_cache must be [max_tokens, 128] or [1, max_tokens, 128]",
+                ));
+            }
+        };
+        match ic.dtype()? {
+            DType::Uint8 => {
+                index_is_fp8 = true;
+                let is = index_scales.ok_or_else(|| {
+                    Error::from_reason(
+                        "nemochonk::dsa_kv_index_store_decoupled_cuda: FP8 Uint8 index_cache requires index_scales",
+                    )
+                })?;
+                if is.dtype()? != DType::Uint8 {
+                    return Err(Error::from_reason(
+                        "nemochonk::dsa_kv_index_store_decoupled_cuda: FP8 index_scales must be Uint8",
+                    ));
+                }
+                is_shape = is.shape()?.to_vec();
+                let valid_is = matches!(
+                    is_shape.as_slice(),
+                    [mt] if *mt == idx_max_tokens
+                ) || matches!(
+                    is_shape.as_slice(),
+                    [mt, 1] if *mt == idx_max_tokens
+                ) || matches!(
+                    is_shape.as_slice(),
+                    [1, mt] if *mt == idx_max_tokens
+                ) || matches!(
+                    is_shape.as_slice(),
+                    [1, mt, 1] if *mt == idx_max_tokens
+                );
+                if !valid_is {
+                    return Err(Error::from_reason(
+                        "nemochonk::dsa_kv_index_store_decoupled_cuda: FP8 index_scales shape mismatch",
+                    ));
+                }
+            }
+            DType::BFloat16 => {
+                if index_scales.is_some() {
+                    return Err(Error::from_reason(
+                        "nemochonk::dsa_kv_index_store_decoupled_cuda: BF16 index_cache must not pass index_scales",
+                    ));
+                }
+            }
+            other => {
+                return Err(Error::from_reason(format!(
+                    "nemochonk::dsa_kv_index_store_decoupled_cuda: unsupported index_cache dtype {other:?}"
+                )));
+            }
+        }
+    } else if idx_slot_mapping.is_some() || index_cache.is_some() || index_scales.is_some() {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_kv_index_store_decoupled_cuda: index args provided with k_idx=None",
+        ));
+    }
+
+    if cuda_kernels_available() {
+        let mut out_kc = std::ptr::null_mut();
+        let mut out_vc = std::ptr::null_mut();
+        let mut out_ks = std::ptr::null_mut();
+        let mut out_vs = std::ptr::null_mut();
+        let mut out_ic = std::ptr::null_mut();
+        let mut out_is = std::ptr::null_mut();
+        let ok = unsafe {
+            sys::mlx_nemochonk_dsa_kv_index_store_decoupled_cuda(
+                k.as_raw_ptr(),
+                v.as_raw_ptr(),
+                k_idx.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                kv_slot_mapping.as_raw_ptr(),
+                idx_slot_mapping.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                key_cache.as_raw_ptr(),
+                value_cache.as_raw_ptr(),
+                k_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                v_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                index_cache.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                index_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                kv_fmt,
+                fp8_round_idx,
+                &mut out_kc,
+                &mut out_vc,
+                &mut out_ks,
+                &mut out_vs,
+                &mut out_ic,
+                &mut out_is,
+            )
+        };
+        if !ok
+            || out_kc.is_null()
+            || out_vc.is_null()
+            || (has_kv_scales && (out_ks.is_null() || out_vs.is_null()))
+            || (has_index && out_ic.is_null())
+            || (index_is_fp8 && out_is.is_null())
+        {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_kv_index_store_decoupled_cuda: native in-place CUDA store failed",
+            ));
+        }
+        return Ok(DsaKvIndexStoreDecoupledOutputs {
+            key_cache: MxArray::from_handle(out_kc, "nemochonk::dsa_kv_store_decoupled:k")?,
+            value_cache: MxArray::from_handle(out_vc, "nemochonk::dsa_kv_store_decoupled:v")?,
+            k_scales: if has_kv_scales {
+                Some(MxArray::from_handle(
+                    out_ks,
+                    "nemochonk::dsa_kv_store_decoupled:ks",
+                )?)
+            } else {
+                None
+            },
+            v_scales: if has_kv_scales {
+                Some(MxArray::from_handle(
+                    out_vs,
+                    "nemochonk::dsa_kv_store_decoupled:vs",
+                )?)
+            } else {
+                None
+            },
+            index_cache: if has_index {
+                Some(MxArray::from_handle(
+                    out_ic,
+                    "nemochonk::dsa_kv_store_decoupled:idx",
+                )?)
+            } else {
+                None
+            },
+            index_scales: if index_is_fp8 {
+                Some(MxArray::from_handle(
+                    out_is,
+                    "nemochonk::dsa_kv_store_decoupled:idx_scales",
+                )?)
+            } else {
+                None
+            },
+        });
+    }
+
+    // Host fallback off CUDA
+    let kv_slots = kv_slot_mapping.to_int32()?;
+    let k_f32 = k.astype(DType::Float32)?.to_float32_vec()?;
+    let v_f32 = v.astype(DType::Float32)?.to_float32_vec()?;
+    let kv_total_slots = (nb as usize) * (bs as usize);
+
+    let (ic_out, is_out) = if let (Some(ki), Some(ism), Some(ic)) =
+        (k_idx, idx_slot_mapping, index_cache)
+    {
+        let idx_slots = ism.to_int32()?;
+        let mut ki_f32 = ki.astype(DType::Float32)?.to_float32_vec()?;
+        let idx_total = idx_max_tokens as usize;
+        if index_is_fp8 {
+            let is_in = index_scales.ok_or_else(|| Error::from_reason("missing index_scales"))?;
+            let mut ic_u8 = ic.to_uint8()?;
+            let mut is_u8 = is_in.to_uint8()?;
+            for (t, &slot_i) in idx_slots.iter().enumerate().take(t_dim) {
+                if slot_i < 0 || (slot_i as usize) >= idx_total {
+                    continue;
+                }
+                let slot = slot_i as usize;
+                is_u8[slot] = fp8_quantize_128_row_host(
+                    &ki_f32[t * 128..(t + 1) * 128],
+                    &mut ic_u8[slot * 128..(slot + 1) * 128],
+                );
+            }
+            (
+                Some(MxArray::from_uint8(&ic_u8, &ic_shape)?),
+                Some(MxArray::from_uint8(&is_u8, &is_shape)?),
+            )
+        } else {
+            let mut ic_f32 = ic.astype(DType::Float32)?.to_float32_vec()?;
+            for (t, &slot_i) in idx_slots.iter().enumerate().take(t_dim) {
+                if slot_i < 0 || (slot_i as usize) >= idx_total {
+                    continue;
+                }
+                let slot = slot_i as usize;
+                let src = &mut ki_f32[t * 128..(t + 1) * 128];
+                if fp8_round_idx {
+                    fp8_roundtrip_128_host(src);
+                }
+                ic_f32[slot * 128..(slot + 1) * 128].copy_from_slice(src);
+            }
+            (
+                Some(MxArray::from_float32(&ic_f32, &ic_shape)?.astype(DType::BFloat16)?),
+                None,
+            )
+        }
+    } else {
+        (None, None)
+    };
+
+    if kv_fmt == 0 {
+        let mut kc_f32 = key_cache.astype(DType::Float32)?.to_float32_vec()?;
+        let mut vc_f32 = value_cache.astype(DType::Float32)?.to_float32_vec()?;
+        for (t, &slot_i) in kv_slots.iter().enumerate().take(t_dim) {
+            if slot_i < 0 || (slot_i as usize) >= kv_total_slots {
+                continue;
+            }
+            let slot = slot_i as usize;
+            kc_f32[slot * 256..(slot + 1) * 256].copy_from_slice(&k_f32[t * 256..(t + 1) * 256]);
+            vc_f32[slot * 256..(slot + 1) * 256].copy_from_slice(&v_f32[t * 256..(t + 1) * 256]);
+        }
+        return Ok(DsaKvIndexStoreDecoupledOutputs {
+            key_cache: MxArray::from_float32(&kc_f32, &[nb, 1, bs, 256])?
+                .astype(DType::BFloat16)?,
+            value_cache: MxArray::from_float32(&vc_f32, &[nb, 1, bs, 256])?
+                .astype(DType::BFloat16)?,
+            k_scales: None,
+            v_scales: None,
+            index_cache: ic_out,
+            index_scales: is_out,
+        });
+    }
+
+    if kv_fmt == 2 {
+        let ks_in = k_scales.ok_or_else(|| Error::from_reason("missing k_scales"))?;
+        let vs_in = v_scales.ok_or_else(|| Error::from_reason("missing v_scales"))?;
+        let ks_shape = ks_in.shape()?.to_vec();
+        let vs_shape = vs_in.shape()?.to_vec();
+        let mut kc_u8 = key_cache.to_uint8()?;
+        let mut vc_u8 = value_cache.to_uint8()?;
+        let mut ks_u8 = ks_in.to_uint8()?;
+        let mut vs_u8 = vs_in.to_uint8()?;
+        for (t, &slot_i) in kv_slots.iter().enumerate().take(t_dim) {
+            if slot_i < 0 || (slot_i as usize) >= kv_total_slots {
+                continue;
+            }
+            let slot = slot_i as usize;
+            ks_u8[slot * 2] = fp8_quantize_128_row_host(
+                &k_f32[t * 256..t * 256 + 128],
+                &mut kc_u8[slot * 256..slot * 256 + 128],
+            );
+            ks_u8[slot * 2 + 1] = fp8_quantize_128_row_host(
+                &k_f32[t * 256 + 128..(t + 1) * 256],
+                &mut kc_u8[slot * 256 + 128..(slot + 1) * 256],
+            );
+            vs_u8[slot * 2] = fp8_quantize_128_row_host(
+                &v_f32[t * 256..t * 256 + 128],
+                &mut vc_u8[slot * 256..slot * 256 + 128],
+            );
+            vs_u8[slot * 2 + 1] = fp8_quantize_128_row_host(
+                &v_f32[t * 256 + 128..(t + 1) * 256],
+                &mut vc_u8[slot * 256 + 128..(slot + 1) * 256],
+            );
+        }
+        return Ok(DsaKvIndexStoreDecoupledOutputs {
+            key_cache: MxArray::from_uint8(&kc_u8, &[nb, 1, bs, 256])?,
+            value_cache: MxArray::from_uint8(&vc_u8, &[nb, 1, bs, 256])?,
+            k_scales: Some(MxArray::from_uint8(&ks_u8, &ks_shape)?),
+            v_scales: Some(MxArray::from_uint8(&vs_u8, &vs_shape)?),
+            index_cache: ic_out,
+            index_scales: is_out,
+        });
+    }
+
+    let ks_in = k_scales.ok_or_else(|| Error::from_reason("missing k_scales"))?;
+    let vs_in = v_scales.ok_or_else(|| Error::from_reason("missing v_scales"))?;
+    let mut kc_i8 = key_cache.to_int8()?;
+    let mut vc_i8 = value_cache.to_int8()?;
+    let mut ks_f32 = ks_in.to_float32_vec()?;
+    let mut vs_f32 = vs_in.to_float32_vec()?;
+    let quant_row = |src: &[f32], dst: &mut [i8]| -> f32 {
+        let mut amax = 0.0f32;
+        for &val in src {
+            amax = amax.max(val.abs());
+        }
+        if amax == 0.0 {
+            dst.fill(0);
+            return 0.0;
+        }
+        for (d, &val) in dst.iter_mut().zip(src.iter()) {
+            *d = (val * 127.0 / amax).round_ties_even().clamp(-127.0, 127.0) as i8;
+        }
+        amax / 127.0
+    };
+    for (t, &slot_i) in kv_slots.iter().enumerate().take(t_dim) {
+        if slot_i < 0 || (slot_i as usize) >= kv_total_slots {
+            continue;
+        }
+        let slot = slot_i as usize;
+        ks_f32[slot] = quant_row(
+            &k_f32[t * 256..(t + 1) * 256],
+            &mut kc_i8[slot * 256..(slot + 1) * 256],
+        );
+        vs_f32[slot] = quant_row(
+            &v_f32[t * 256..(t + 1) * 256],
+            &mut vc_i8[slot * 256..(slot + 1) * 256],
+        );
+    }
+    Ok(DsaKvIndexStoreDecoupledOutputs {
+        key_cache: MxArray::from_int8(&kc_i8, &[nb, 1, bs, 256])?,
+        value_cache: MxArray::from_int8(&vc_i8, &[nb, 1, bs, 256])?,
+        k_scales: Some(MxArray::from_float32(&ks_f32, &[nb, 1, bs])?),
+        v_scales: Some(MxArray::from_float32(&vs_f32, &[nb, 1, bs])?),
+        index_cache: ic_out,
+        index_scales: is_out,
+    })
+}
+
 /// Test hook: invoke the shared validation + host fallback path for
 /// [`dsa_kv_index_store`] directly on macOS Metal hosts.
 #[cfg(feature = "test-hooks")]
@@ -2622,6 +3074,471 @@ fn dsa_indexer_topk_fallback(
     MxArray::from_int32(&out, &[q_count as i64, topk_u as i64])
 }
 
+/// Fused DSA linear-index Lightning Indexer score + GPU 11-bit radix top-k for SSD-KV:
+/// reads linear `index_cache [max_tokens, 128]` (or `[1, max_tokens, 128]`) directly with zero
+/// `block_tables` indirection. Returns `[Q, topk]` Int32 (strictly ascending, `-1` padded).
+#[allow(clippy::too_many_arguments)]
+pub fn dsa_indexer_topk_linear_cuda(
+    q_idx: &MxArray,
+    weights: &MxArray,
+    index_cache: &MxArray,
+    index_scales: Option<&MxArray>,
+    q_positions: &MxArray,
+    topk: u32,
+    scale: f32,
+    fp8_round_q: bool,
+    max_seq_len_hint: Option<u32>,
+) -> Result<MxArray> {
+    if topk == 0 || !scale.is_finite() {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_indexer_topk_linear_cuda: topk must be >= 1 and scale must be finite",
+        ));
+    }
+    if q_idx.ndim()? != 3 {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_indexer_topk_linear_cuda: q_idx must be 3D [Q, H_idx, 128]",
+        ));
+    }
+    let q_count = q_idx.shape_at(0)?;
+    let h_idx = q_idx.shape_at(1)?;
+    if q_count < 1 || h_idx < 1 || q_idx.shape_at(2)? != 128 {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_indexer_topk_linear_cuda: q_idx must have shape [Q >= 1, H_idx >= 1, 128]",
+        ));
+    }
+    if weights.ndim()? != 2 || weights.shape_at(0)? != q_count || weights.shape_at(1)? != h_idx {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_indexer_topk_linear_cuda: weights must be 2D [Q, H_idx]",
+        ));
+    }
+    let ic_shape = index_cache.shape()?.to_vec();
+    let max_tokens = match ic_shape.as_slice() {
+        [mt, 128] if *mt >= 1 => *mt,
+        [1, mt, 128] if *mt >= 1 => *mt,
+        _ => {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_indexer_topk_linear_cuda: index_cache must be [max_tokens, 128] or [1, max_tokens, 128]",
+            ));
+        }
+    };
+    let index_is_fp8 = index_cache.dtype()? == DType::Uint8;
+    if index_is_fp8 {
+        let is = index_scales.ok_or_else(|| {
+            Error::from_reason(
+                "nemochonk::dsa_indexer_topk_linear_cuda: FP8 Uint8 index_cache requires index_scales",
+            )
+        })?;
+        if is.dtype()? != DType::Uint8 {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_indexer_topk_linear_cuda: FP8 index_scales must be Uint8",
+            ));
+        }
+        let is_shape = is.shape()?.to_vec();
+        let ok = matches!(is_shape.as_slice(), [mt] if *mt == max_tokens)
+            || matches!(is_shape.as_slice(), [mt, 1] if *mt == max_tokens)
+            || matches!(is_shape.as_slice(), [1, mt] if *mt == max_tokens)
+            || matches!(is_shape.as_slice(), [1, mt, 1] if *mt == max_tokens);
+        if !ok {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_indexer_topk_linear_cuda: FP8 index_scales shape mismatch",
+            ));
+        }
+    } else if index_scales.is_some() {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_indexer_topk_linear_cuda: non-FP8 index_cache must not pass index_scales",
+        ));
+    }
+    if q_positions.ndim()? != 1
+        || q_positions.dtype()? != DType::Int32
+        || q_positions.shape_at(0)? != q_count
+    {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_indexer_topk_linear_cuda: q_positions must be 1D Int32 [Q]",
+        ));
+    }
+
+    if cuda_kernels_available() {
+        let is_ptr = index_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+        let raw = unsafe {
+            sys::mlx_nemochonk_dsa_indexer_topk_linear_cuda(
+                q_idx.as_raw_ptr(),
+                weights.as_raw_ptr(),
+                index_cache.as_raw_ptr(),
+                is_ptr,
+                q_positions.as_raw_ptr(),
+                topk,
+                scale,
+                fp8_round_q,
+                max_seq_len_hint.unwrap_or(0),
+            )
+        };
+        if !raw.is_null() {
+            return MxArray::from_handle(raw, "nemochonk::dsa_indexer_topk_linear_cuda");
+        }
+    }
+
+    // Host fallback off CUDA
+    let q_u = q_count as usize;
+    let h_u = h_idx as usize;
+    let cap_keys = max_tokens as usize;
+    let max_keys = match max_seq_len_hint {
+        Some(h) if h > 0 => cap_keys.min(h as usize),
+        _ => cap_keys,
+    };
+    let topk_u = topk as usize;
+
+    let mut q_f32 = q_idx.astype(DType::Float32)?.to_float32_vec()?;
+    let w_f32 = weights.astype(DType::Float32)?.to_float32_vec()?;
+    let ic_f32 = if index_is_fp8 {
+        let is = index_scales.ok_or_else(|| Error::from_reason("missing index_scales"))?;
+        let q_u8 = index_cache.to_uint8()?;
+        let s_u8 = is.to_uint8()?;
+        let mut out = vec![0.0f32; cap_keys * 128];
+        for (r, &sb) in s_u8.iter().enumerate().take(cap_keys) {
+            let sc = e8m0_decode_host(sb);
+            let base = r * 128;
+            for d in 0..128 {
+                out[base + d] = e4m3_decode_host(q_u8[base + d]) * sc;
+            }
+        }
+        out
+    } else {
+        index_cache.astype(DType::Float32)?.to_float32_vec()?
+    };
+    let qpos = q_positions.to_int32()?;
+    let mut out = vec![-1i32; q_u * topk_u];
+    for q in 0..q_u {
+        let pos = qpos[q];
+        if pos < 0 {
+            continue;
+        }
+        let num_keys = (pos as usize).saturating_add(1).min(max_keys);
+        if num_keys <= topk_u {
+            for i in 0..num_keys {
+                out[q * topk_u + i] = i as i32;
+            }
+            continue;
+        }
+        if fp8_round_q {
+            for h in 0..h_u {
+                let off = (q * h_u + h) * 128;
+                fp8_roundtrip_128_host(&mut q_f32[off..off + 128]);
+            }
+        }
+        let mut scored: Vec<(f32, usize)> = Vec::with_capacity(num_keys);
+        for s in 0..num_keys {
+            let k_slice = &ic_f32[s * 128..(s + 1) * 128];
+            let mut total = 0.0f32;
+            for h in 0..h_u {
+                let q_off = (q * h_u + h) * 128;
+                let mut dot = 0.0f32;
+                for d in 0..128 {
+                    dot += q_f32[q_off + d] * k_slice[d];
+                }
+                if dot > 0.0 {
+                    total += (w_f32[q * h_u + h] * scale) * dot;
+                }
+            }
+            scored.push((total, s));
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut chosen: Vec<usize> = scored.into_iter().take(topk_u).map(|(_, s)| s).collect();
+        chosen.sort_unstable();
+        for (i, s) in chosen.into_iter().enumerate() {
+            out[q * topk_u + i] = s as i32;
+        }
+    }
+    MxArray::from_int32(&out, &[q_count, topk_u as i64])
+}
+
+/// Outputs of [`dsa_indexer_dual_topk_linear_cuda`].
+pub struct DsaDualTopkOutputs {
+    /// Unbiased resident-only top-K token indices `[Q, topk]` Int32 (ascending, `-1` padded).
+    pub sel_res: MxArray,
+    /// All-tokens top-K token indices `[Q, topk]` Int32 (ascending, `-1` padded, with optional
+    /// MFlashKV residency bonus applied to resident tokens).
+    pub sel_next: MxArray,
+}
+
+/// Fused DSA linear-index single-score dual-output 11-bit radix top-k for SSD-KV ReadWave decode:
+/// computes token scores ONCE and emits `(sel_res, sel_next)` in `[Q, topk]` Int32.
+#[allow(clippy::too_many_arguments)]
+pub fn dsa_indexer_dual_topk_linear_cuda(
+    q_idx: &MxArray,
+    weights: &MxArray,
+    index_cache: &MxArray,
+    index_scales: Option<&MxArray>,
+    q_positions: &MxArray,
+    res_bits: &MxArray,
+    block_size: u32,
+    max_keys: u32,
+    topk: u32,
+    scale: f32,
+    fp8_round_q: bool,
+    residency_bonus: f32,
+) -> Result<DsaDualTopkOutputs> {
+    if block_size == 0 || !block_size.is_power_of_two() {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_indexer_dual_topk_linear_cuda: block_size must be a positive power of 2",
+        ));
+    }
+    if max_keys == 0
+        || topk == 0
+        || !scale.is_finite()
+        || !residency_bonus.is_finite()
+        || residency_bonus < 0.0
+    {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_indexer_dual_topk_linear_cuda: invalid max_keys, topk, scale, or residency_bonus",
+        ));
+    }
+    if q_idx.ndim()? != 3 {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_indexer_dual_topk_linear_cuda: q_idx must be 3D [Q, H_idx, 128]",
+        ));
+    }
+    let q_count = q_idx.shape_at(0)?;
+    let h_idx = q_idx.shape_at(1)?;
+    if q_count < 1 || h_idx < 1 || q_idx.shape_at(2)? != 128 {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_indexer_dual_topk_linear_cuda: q_idx must have shape [Q >= 1, H_idx >= 1, 128]",
+        ));
+    }
+    if weights.ndim()? != 2 || weights.shape_at(0)? != q_count || weights.shape_at(1)? != h_idx {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_indexer_dual_topk_linear_cuda: weights must be 2D [Q, H_idx]",
+        ));
+    }
+    let ic_shape = index_cache.shape()?.to_vec();
+    let max_tokens = match ic_shape.as_slice() {
+        [mt, 128] if *mt >= 1 => *mt,
+        [1, mt, 128] if *mt >= 1 => *mt,
+        _ => {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_indexer_dual_topk_linear_cuda: index_cache must be [max_tokens, 128] or [1, max_tokens, 128]",
+            ));
+        }
+    };
+    let index_is_fp8 = index_cache.dtype()? == DType::Uint8;
+    if index_is_fp8 {
+        let is = index_scales.ok_or_else(|| {
+            Error::from_reason(
+                "nemochonk::dsa_indexer_dual_topk_linear_cuda: FP8 Uint8 index_cache requires index_scales",
+            )
+        })?;
+        if is.dtype()? != DType::Uint8 {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_indexer_dual_topk_linear_cuda: FP8 index_scales must be Uint8",
+            ));
+        }
+        let is_shape = is.shape()?.to_vec();
+        let ok = matches!(is_shape.as_slice(), [mt] if *mt == max_tokens)
+            || matches!(is_shape.as_slice(), [mt, 1] if *mt == max_tokens)
+            || matches!(is_shape.as_slice(), [1, mt] if *mt == max_tokens)
+            || matches!(is_shape.as_slice(), [1, mt, 1] if *mt == max_tokens);
+        if !ok {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_indexer_dual_topk_linear_cuda: FP8 index_scales shape mismatch",
+            ));
+        }
+    } else if index_scales.is_some() {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_indexer_dual_topk_linear_cuda: non-FP8 index_cache must not pass index_scales",
+        ));
+    }
+    if q_positions.ndim()? != 1
+        || q_positions.dtype()? != DType::Int32
+        || q_positions.shape_at(0)? != q_count
+    {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_indexer_dual_topk_linear_cuda: q_positions must be 1D Int32 [Q]",
+        ));
+    }
+    if res_bits.ndim()? != 1
+        || !matches!(res_bits.dtype()?, DType::Uint32 | DType::Int32)
+        || res_bits.shape_at(0)? < 1
+    {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_indexer_dual_topk_linear_cuda: res_bits must be 1D Uint32/Int32 [res_words >= 1]",
+        ));
+    }
+
+    if cuda_kernels_available() {
+        let is_ptr = index_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+        let mut out_res = std::ptr::null_mut();
+        let mut out_next = std::ptr::null_mut();
+        let ok = unsafe {
+            sys::mlx_nemochonk_dsa_indexer_dual_topk_linear_cuda(
+                q_idx.as_raw_ptr(),
+                weights.as_raw_ptr(),
+                index_cache.as_raw_ptr(),
+                is_ptr,
+                q_positions.as_raw_ptr(),
+                res_bits.as_raw_ptr(),
+                block_size,
+                max_keys,
+                topk,
+                scale,
+                fp8_round_q,
+                residency_bonus,
+                &mut out_res,
+                &mut out_next,
+            )
+        };
+        if ok && !out_res.is_null() && !out_next.is_null() {
+            return Ok(DsaDualTopkOutputs {
+                sel_res: MxArray::from_handle(
+                    out_res,
+                    "nemochonk::dsa_indexer_dual_topk_linear_cuda:sel_res",
+                )?,
+                sel_next: MxArray::from_handle(
+                    out_next,
+                    "nemochonk::dsa_indexer_dual_topk_linear_cuda:sel_next",
+                )?,
+            });
+        }
+    }
+
+    // Host fallback off CUDA
+    let q_u = q_count as usize;
+    let h_u = h_idx as usize;
+    let cap_keys = max_tokens as usize;
+    let eff_max_keys = cap_keys.min(max_keys as usize);
+    let topk_u = topk as usize;
+    let b_shift = block_size.trailing_zeros();
+
+    let mut q_f32 = q_idx.astype(DType::Float32)?.to_float32_vec()?;
+    let w_f32 = weights.astype(DType::Float32)?.to_float32_vec()?;
+    let ic_f32 = if index_is_fp8 {
+        let is = index_scales.ok_or_else(|| Error::from_reason("missing index_scales"))?;
+        let q_u8 = index_cache.to_uint8()?;
+        let s_u8 = is.to_uint8()?;
+        let mut out = vec![0.0f32; cap_keys * 128];
+        for (r, &sb) in s_u8.iter().enumerate().take(cap_keys) {
+            let sc = e8m0_decode_host(sb);
+            let base = r * 128;
+            for d in 0..128 {
+                out[base + d] = e4m3_decode_host(q_u8[base + d]) * sc;
+            }
+        }
+        out
+    } else {
+        index_cache.astype(DType::Float32)?.to_float32_vec()?
+    };
+    let qpos = q_positions.to_int32()?;
+    let rb: Vec<u32> = if res_bits.dtype()? == DType::Uint32 {
+        res_bits.to_uint32()?.to_vec()
+    } else {
+        res_bits.to_int32()?.iter().map(|&v| v as u32).collect()
+    };
+    let is_res = |k: usize| -> bool {
+        let blk = k >> b_shift;
+        let w = blk >> 5;
+        w < rb.len() && (((rb[w] >> (blk & 31)) & 1) != 0)
+    };
+
+    let mut sel_res = vec![-1i32; q_u * topk_u];
+    let mut sel_next = vec![-1i32; q_u * topk_u];
+    for q in 0..q_u {
+        let pos = qpos[q];
+        if pos < 0 {
+            continue;
+        }
+        let num_keys = (pos as usize).saturating_add(1).min(eff_max_keys);
+        if num_keys <= topk_u {
+            let mut r_pos = 0usize;
+            for s in 0..num_keys {
+                sel_next[q * topk_u + s] = s as i32;
+                if is_res(s) && r_pos < topk_u {
+                    sel_res[q * topk_u + r_pos] = s as i32;
+                    r_pos += 1;
+                }
+            }
+            continue;
+        }
+        if fp8_round_q {
+            for h in 0..h_u {
+                let off = (q * h_u + h) * 128;
+                fp8_roundtrip_128_host(&mut q_f32[off..off + 128]);
+            }
+        }
+        let mut raw_scores = Vec::with_capacity(num_keys);
+        let mut sum_f64 = 0.0f64;
+        for s in 0..num_keys {
+            let k_slice = &ic_f32[s * 128..(s + 1) * 128];
+            let mut total = 0.0f32;
+            for h in 0..h_u {
+                let q_off = (q * h_u + h) * 128;
+                let mut dot = 0.0f32;
+                for d in 0..128 {
+                    dot += q_f32[q_off + d] * k_slice[d];
+                }
+                if dot > 0.0 {
+                    total += (w_f32[q * h_u + h] * scale) * dot;
+                }
+            }
+            if total.is_finite() {
+                sum_f64 += f64::from(total);
+            }
+            raw_scores.push(total);
+        }
+
+        // Pass A: resident-only unbiased top-K
+        let mut res_scored: Vec<(f32, usize)> = raw_scores
+            .iter()
+            .enumerate()
+            .filter(|&(s, _)| is_res(s))
+            .map(|(s, &v)| (v, s))
+            .collect();
+        res_scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut chosen_res: Vec<usize> = res_scored
+            .into_iter()
+            .take(topk_u)
+            .map(|(_, s)| s)
+            .collect();
+        chosen_res.sort_unstable();
+        for (i, s) in chosen_res.into_iter().enumerate() {
+            sel_res[q * topk_u + i] = s as i32;
+        }
+
+        // Pass B: all-tokens top-K with optional residency bonus
+        let delta = if residency_bonus > 0.0 {
+            let mean = (sum_f64 / (num_keys as f64)) as f32;
+            let d = residency_bonus * mean.max(0.1);
+            if d.is_finite() { d } else { 0.0 }
+        } else {
+            0.0
+        };
+        let mut next_scored: Vec<(f32, usize)> = raw_scores
+            .into_iter()
+            .enumerate()
+            .map(|(s, v)| {
+                let eff = if delta > 0.0 && v.is_finite() && is_res(s) {
+                    v + delta
+                } else {
+                    v
+                };
+                (eff, s)
+            })
+            .collect();
+        next_scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut chosen_next: Vec<usize> = next_scored
+            .into_iter()
+            .take(topk_u)
+            .map(|(_, s)| s)
+            .collect();
+        chosen_next.sort_unstable();
+        for (i, s) in chosen_next.into_iter().enumerate() {
+            sel_next[q * topk_u + i] = s as i32;
+        }
+    }
+
+    Ok(DsaDualTopkOutputs {
+        sel_res: MxArray::from_int32(&sel_res, &[q_count, topk_u as i64])?,
+        sel_next: MxArray::from_int32(&sel_next, &[q_count, topk_u as i64])?,
+    })
+}
+
 /// Fused DSA paged sparse/dense MQA (`H_kv = 1, D = 256`, BF16, INT8, or FP8 E4M3FN+UE8M0).
 /// Returns `[Q, H_q, 256]` BF16.
 #[allow(clippy::too_many_arguments)]
@@ -2950,6 +3867,336 @@ fn dsa_paged_mqa_fallback(
         }
     }
     MxArray::from_float32(&out, &[q_count as i64, h_q as i64, 256])?.astype(DType::BFloat16)
+}
+
+/// Fused DSA paged sparse prefill MQA with exact online-softmax LSE statistics
+/// (`H_kv = 1, D = 256`, BF16, INT8, or FP8 E4M3FN+UE8M0) for KV-Partitioned
+/// Flash-SSD Prefill.
+///
+/// Returns `(out [Q, H_q, 256] F32, out_m [Q, H_q] F32, out_l [Q, H_q] F32)`.
+/// Emitting normalized FP32 `out` directly eliminates inter-partition BF16
+/// quantization error and avoids an extra `astype(F32)` cast on every partition.
+/// When all selected keys for a query row are masked out (`block_tables[blk] < 0`),
+/// `out` is `0.0`, `out_m` is `-inf`, and `out_l` is `0.0`.
+#[allow(clippy::too_many_arguments)]
+pub fn dsa_paged_mqa_prefill_sparse_lse_cuda(
+    q: &MxArray,
+    key_cache: &MxArray,
+    value_cache: &MxArray,
+    k_scales: Option<&MxArray>,
+    v_scales: Option<&MxArray>,
+    block_tables: &MxArray,
+    q_seq_ids: &MxArray,
+    q_positions: &MxArray,
+    topk_indices: &MxArray,
+    sm_scale: f32,
+    max_seq_len_hint: Option<u32>,
+) -> Result<(MxArray, MxArray, MxArray)> {
+    if !sm_scale.is_finite() {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_paged_mqa_prefill_sparse_lse_cuda: sm_scale must be finite",
+        ));
+    }
+    if q.ndim()? != 3 {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_paged_mqa_prefill_sparse_lse_cuda: q must be 3D [Q, H_q, 256]",
+        ));
+    }
+    let q_count = q.shape_at(0)?;
+    let h_q = q.shape_at(1)?;
+    if q_count < 1 || h_q < 1 || q.shape_at(2)? != 256 {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_paged_mqa_prefill_sparse_lse_cuda: q must have shape [Q >= 1, H_q >= 1, 256]",
+        ));
+    }
+    if key_cache.ndim()? != 4 || value_cache.ndim()? != 4 {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_paged_mqa_prefill_sparse_lse_cuda: key_cache and value_cache must be 4D [nb, 1, bs, 256]",
+        ));
+    }
+    let nb = key_cache.shape_at(0)?;
+    let bs = key_cache.shape_at(2)?;
+    if nb < 1
+        || key_cache.shape_at(1)? != 1
+        || bs < 1
+        || key_cache.shape_at(3)? != 256
+        || value_cache.shape_at(0)? != nb
+        || value_cache.shape_at(1)? != 1
+        || value_cache.shape_at(2)? != bs
+        || value_cache.shape_at(3)? != 256
+        || value_cache.dtype()? != key_cache.dtype()?
+    {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_paged_mqa_prefill_sparse_lse_cuda: key_cache and value_cache must share shape [nb >= 1, 1, bs >= 1, 256] and dtype",
+        ));
+    }
+    let kv_fmt: u32 = match key_cache.dtype()? {
+        DType::BFloat16 => 0,
+        DType::Int8 => 1,
+        DType::Uint8 => 2,
+        other => {
+            return Err(Error::from_reason(format!(
+                "nemochonk::dsa_paged_mqa_prefill_sparse_lse_cuda: key_cache must be BFloat16, Int8, or Uint8 (FP8), got {other:?}"
+            )));
+        }
+    };
+    if kv_fmt == 1 {
+        let (Some(ks), Some(vs)) = (k_scales, v_scales) else {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_paged_mqa_prefill_sparse_lse_cuda: INT8 cache requires k_scales and v_scales",
+            ));
+        };
+        let expected_slots = (nb as u64).saturating_mul(bs as u64);
+        if ks.dtype()? != DType::Float32
+            || vs.dtype()? != DType::Float32
+            || ks.size()? != expected_slots
+            || vs.size()? != expected_slots
+        {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_paged_mqa_prefill_sparse_lse_cuda: INT8 k_scales and v_scales must be Float32 with nb * bs elements",
+            ));
+        }
+    } else if kv_fmt == 2 {
+        let (Some(ks), Some(vs)) = (k_scales, v_scales) else {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_paged_mqa_prefill_sparse_lse_cuda: FP8 cache requires k_scales and v_scales",
+            ));
+        };
+        let expected_scales = (nb as u64).saturating_mul(bs as u64).saturating_mul(2);
+        if ks.dtype()? != DType::Uint8
+            || vs.dtype()? != DType::Uint8
+            || ks.size()? != expected_scales
+            || vs.size()? != expected_scales
+        {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_paged_mqa_prefill_sparse_lse_cuda: FP8 k_scales and v_scales must be Uint8 with nb * bs * 2 elements",
+            ));
+        }
+    }
+    if block_tables.ndim()? != 2
+        || block_tables.dtype()? != DType::Int32
+        || block_tables.shape_at(0)? < 1
+        || block_tables.shape_at(1)? < 1
+    {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_paged_mqa_prefill_sparse_lse_cuda: block_tables must be 2D Int32 [num_seqs >= 1, max_blocks >= 1]",
+        ));
+    }
+    if q_seq_ids.ndim()? != 1
+        || q_seq_ids.dtype()? != DType::Int32
+        || q_seq_ids.shape_at(0)? != q_count
+    {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_paged_mqa_prefill_sparse_lse_cuda: q_seq_ids must be 1D Int32 [Q]",
+        ));
+    }
+    if q_positions.ndim()? != 1
+        || q_positions.dtype()? != DType::Int32
+        || q_positions.shape_at(0)? != q_count
+    {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_paged_mqa_prefill_sparse_lse_cuda: q_positions must be 1D Int32 [Q]",
+        ));
+    }
+    if topk_indices.ndim()? != 2
+        || topk_indices.dtype()? != DType::Int32
+        || topk_indices.shape_at(0)? != q_count
+        || topk_indices.shape_at(1)? < 1
+    {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_paged_mqa_prefill_sparse_lse_cuda: topk_indices must be 2D Int32 [Q, topk >= 1]",
+        ));
+    }
+
+    if cuda_kernels_available() {
+        let mut out_ptr = std::ptr::null_mut();
+        let mut out_m_ptr = std::ptr::null_mut();
+        let mut out_l_ptr = std::ptr::null_mut();
+        let ok = unsafe {
+            sys::mlx_nemochonk_dsa_paged_mqa_prefill_sparse_lse_cuda(
+                q.as_raw_ptr(),
+                key_cache.as_raw_ptr(),
+                value_cache.as_raw_ptr(),
+                k_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                v_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                block_tables.as_raw_ptr(),
+                q_seq_ids.as_raw_ptr(),
+                q_positions.as_raw_ptr(),
+                topk_indices.as_raw_ptr(),
+                sm_scale,
+                kv_fmt,
+                max_seq_len_hint.unwrap_or(0),
+                &mut out_ptr,
+                &mut out_m_ptr,
+                &mut out_l_ptr,
+            )
+        };
+        if ok && !out_ptr.is_null() && !out_m_ptr.is_null() && !out_l_ptr.is_null() {
+            return Ok((
+                MxArray::from_handle(
+                    out_ptr,
+                    "nemochonk::dsa_paged_mqa_prefill_sparse_lse_cuda:out",
+                )?,
+                MxArray::from_handle(
+                    out_m_ptr,
+                    "nemochonk::dsa_paged_mqa_prefill_sparse_lse_cuda:out_m",
+                )?,
+                MxArray::from_handle(
+                    out_l_ptr,
+                    "nemochonk::dsa_paged_mqa_prefill_sparse_lse_cuda:out_l",
+                )?,
+            ));
+        }
+        unsafe {
+            if !out_ptr.is_null() {
+                sys::mlx_array_delete(out_ptr);
+            }
+            if !out_m_ptr.is_null() {
+                sys::mlx_array_delete(out_m_ptr);
+            }
+            if !out_l_ptr.is_null() {
+                sys::mlx_array_delete(out_l_ptr);
+            }
+        }
+    }
+
+    // Host fallback off CUDA
+    let q_u = q_count as usize;
+    let h_u = h_q as usize;
+    let nb_u = nb as usize;
+    let bs_u = bs as usize;
+    let num_seqs = block_tables.shape_at(0)? as usize;
+    let max_blocks = block_tables.shape_at(1)? as usize;
+    let tk_len = topk_indices.shape_at(1)? as usize;
+
+    let q_f32 = q.astype(DType::Float32)?.to_float32_vec()?;
+    let (k_f32, v_f32) = if kv_fmt == 1 {
+        let ks = k_scales.ok_or_else(|| Error::from_reason("missing k_scales"))?;
+        let vs = v_scales.ok_or_else(|| Error::from_reason("missing v_scales"))?;
+        let ks_4d = ks.reshape(&[nb, 1, bs, 1])?;
+        let vs_4d = vs.reshape(&[nb, 1, bs, 1])?;
+        let kf = key_cache
+            .astype(DType::Float32)?
+            .mul(&ks_4d)?
+            .astype(DType::BFloat16)?
+            .astype(DType::Float32)?
+            .to_float32_vec()?;
+        let vf = value_cache
+            .astype(DType::Float32)?
+            .mul(&vs_4d)?
+            .astype(DType::BFloat16)?
+            .astype(DType::Float32)?
+            .to_float32_vec()?;
+        (kf, vf)
+    } else if kv_fmt == 2 {
+        let ks = k_scales.ok_or_else(|| Error::from_reason("missing k_scales"))?;
+        let vs = v_scales.ok_or_else(|| Error::from_reason("missing v_scales"))?;
+        let kc_u8 = key_cache.to_uint8()?;
+        let vc_u8 = value_cache.to_uint8()?;
+        let ks_u8 = ks.to_uint8()?;
+        let vs_u8 = vs.to_uint8()?;
+        let total_slots = nb_u * bs_u;
+        let mut kf = vec![0.0f32; total_slots * 256];
+        let mut vf = vec![0.0f32; total_slots * 256];
+        for slot in 0..total_slots {
+            let ks0 = e8m0_decode_host(ks_u8[slot * 2]);
+            let ks1 = e8m0_decode_host(ks_u8[slot * 2 + 1]);
+            let vs0 = e8m0_decode_host(vs_u8[slot * 2]);
+            let vs1 = e8m0_decode_host(vs_u8[slot * 2 + 1]);
+            let base = slot * 256;
+            for d in 0..128 {
+                kf[base + d] = e4m3_decode_host(kc_u8[base + d]) * ks0;
+                kf[base + 128 + d] = e4m3_decode_host(kc_u8[base + 128 + d]) * ks1;
+                vf[base + d] = e4m3_decode_host(vc_u8[base + d]) * vs0;
+                vf[base + 128 + d] = e4m3_decode_host(vc_u8[base + 128 + d]) * vs1;
+            }
+        }
+        (kf, vf)
+    } else {
+        (
+            key_cache.astype(DType::Float32)?.to_float32_vec()?,
+            value_cache.astype(DType::Float32)?.to_float32_vec()?,
+        )
+    };
+    let bt = block_tables.to_int32()?;
+    let sids = q_seq_ids.to_int32()?;
+    let qpos = q_positions.to_int32()?;
+    let tk_vals = topk_indices.to_int32()?;
+
+    let mut out = vec![0.0f32; q_u * h_u * 256];
+    let mut out_m = vec![f32::NEG_INFINITY; q_u * h_u];
+    let mut out_l = vec![0.0f32; q_u * h_u];
+
+    for qi in 0..q_u {
+        let seq_id = sids[qi];
+        let pos = qpos[qi];
+        if seq_id < 0 || (seq_id as usize) >= num_seqs || pos < 0 {
+            continue;
+        }
+        let seq_u = seq_id as usize;
+        let slots: Vec<usize> = tk_vals[qi * tk_len..(qi + 1) * tk_len]
+            .iter()
+            .filter_map(|&kp| {
+                if kp < 0 || kp > pos {
+                    return None;
+                }
+                let kp_u = kp as usize;
+                let pi = kp_u / bs_u;
+                if pi >= max_blocks {
+                    return None;
+                }
+                let phys = bt[seq_u * max_blocks + pi];
+                if phys < 0 || (phys as usize) >= nb_u {
+                    return None;
+                }
+                Some((phys as usize) * bs_u + (kp_u % bs_u))
+            })
+            .collect();
+        if slots.is_empty() {
+            continue;
+        }
+        for h in 0..h_u {
+            let ml_idx = qi * h_u + h;
+            let q_off = ml_idx * 256;
+            let q_vec = &q_f32[q_off..q_off + 256];
+            let mut max_s = f32::NEG_INFINITY;
+            let mut scores = Vec::with_capacity(slots.len());
+            for &sl in &slots {
+                let k_vec = &k_f32[sl * 256..(sl + 1) * 256];
+                let mut dot = 0.0f32;
+                for d in 0..256 {
+                    dot += q_vec[d] * k_vec[d];
+                }
+                let sc = dot * sm_scale;
+                max_s = max_s.max(sc);
+                scores.push(sc);
+            }
+            let mut sum_e = 0.0f32;
+            let mut acc = [0.0f32; 256];
+            for (&sl, &sc) in slots.iter().zip(scores.iter()) {
+                let w = (sc - max_s).exp();
+                sum_e += w;
+                let v_vec = &v_f32[sl * 256..(sl + 1) * 256];
+                for d in 0..256 {
+                    acc[d] += w * v_vec[d];
+                }
+            }
+            out_m[ml_idx] = max_s;
+            out_l[ml_idx] = sum_e;
+            if sum_e > 0.0 {
+                let dst = &mut out[q_off..q_off + 256];
+                for d in 0..256 {
+                    dst[d] = acc[d] / sum_e;
+                }
+            }
+        }
+    }
+
+    Ok((
+        MxArray::from_float32(&out, &[q_count, h_q, 256])?,
+        MxArray::from_float32(&out_m, &[q_count, h_q])?,
+        MxArray::from_float32(&out_l, &[q_count, h_q])?,
+    ))
 }
 
 /// Single-dispatch flat base + overlay split-K MQA for MTP draft steps (`D = 256`, BF16).

@@ -617,6 +617,33 @@ impl NemoChonkGdpDeferredTape {
 /// Step granularity (in tokens) for growing preallocated flat DSA KV/index slabs.
 pub const FLAT_DSA_CACHE_STEP: usize = 256;
 
+/// Maximum per-growth token overshoot for preallocated flat DSA KV/index slabs
+/// so long sequences (`>= 8K`) grow in bounded 4096-token increments instead of
+/// doubling `32768 -> 65536`.
+pub(crate) const FLAT_DSA_MAX_GROWTH_STEP: usize = 4096;
+
+/// Compute the next slab capacity (multiple of [`FLAT_DSA_CACHE_STEP`])
+/// for a flat DSA cache growing from `cur_cap` to hold at least `needed` rows.
+///
+/// Doubles `cur_cap` up to a maximum per-growth overshoot of
+/// [`FLAT_DSA_MAX_GROWTH_STEP`] tokens (floored at `needed`) and rounds up to
+/// `FLAT_DSA_CACHE_STEP`, yielding `256 -> 512 -> 1024 -> 2048 -> 4096 -> 8192
+/// -> 12288 -> 16384 -> ... -> 32768 -> 36864`.
+#[inline]
+pub fn next_flat_dsa_slab_capacity(cur_cap: usize, needed: usize) -> usize {
+    if needed <= cur_cap {
+        return cur_cap;
+    }
+    let step_target = if cur_cap == 0 {
+        needed
+    } else {
+        let doubled = cur_cap.saturating_mul(2);
+        let capped = doubled.min(cur_cap.saturating_add(FLAT_DSA_MAX_GROWTH_STEP));
+        capped.max(needed)
+    };
+    step_target.next_multiple_of(FLAT_DSA_CACHE_STEP)
+}
+
 /// Ensure a step-grown `[cap, dim]` slab has at least `cap` rows (preserving
 /// rows `[0..start)` when growing) without writing rows `[start..end)` yet.
 fn ensure_slab_capacity(
@@ -697,6 +724,9 @@ pub struct NemoChonkFlatDsaLayerCache {
     base_index_scales: Option<MxArray>,
     base_len: usize,
     base_cap: usize,
+    /// Optional pre-sized capacity hint (rounded up to [`FLAT_DSA_CACHE_STEP`])
+    /// applied on the next slab growth so cold prefills allocate once upfront.
+    reserved_cap: usize,
     /// When `true`, indexer keys are stored natively as FP8 E4M3FN (`UInt8`) + UE8M0 (`UInt8`).
     use_fp8_index: bool,
     /// When `true`, `base_*` is immutable (read-only snapshot) and appends land in `overlay_*`.
@@ -748,6 +778,17 @@ impl NemoChonkFlatDsaLayerCache {
     #[inline]
     pub fn capacity(&self) -> usize {
         self.base_cap
+    }
+
+    /// Record a minimum target slab capacity (rounded up to [`FLAT_DSA_CACHE_STEP`])
+    /// to apply on the next slab allocation/growth (e.g. cold prefill upfront sizing).
+    #[inline]
+    pub fn reserve_capacity(&mut self, target_tokens: usize) {
+        if target_tokens > 0 {
+            self.reserved_cap = self
+                .reserved_cap
+                .max(target_tokens.next_multiple_of(FLAT_DSA_CACHE_STEP));
+        }
     }
 
     #[inline]
@@ -907,7 +948,7 @@ impl NemoChonkFlatDsaLayerCache {
         let start = self.base_len;
         let end = start + n;
         let target_cap = if end > self.base_cap {
-            end.next_multiple_of(FLAT_DSA_CACHE_STEP)
+            next_flat_dsa_slab_capacity(self.base_cap, end.max(self.reserved_cap))
         } else {
             self.base_cap
         };
@@ -1032,7 +1073,7 @@ impl NemoChonkFlatDsaLayerCache {
             let start = cache.base_len;
             let end = start + n;
             let target_cap = if end > cache.base_cap {
-                end.next_multiple_of(FLAT_DSA_CACHE_STEP)
+                next_flat_dsa_slab_capacity(cache.base_cap, end.max(cache.reserved_cap))
             } else {
                 cache.base_cap
             };
@@ -1197,6 +1238,7 @@ impl NemoChonkFlatDsaLayerCache {
         self.base_index_scales = None;
         self.base_len = 0;
         self.base_cap = 0;
+        self.reserved_cap = 0;
         self.is_overlay = false;
         self.overlay_keys = None;
         self.overlay_values = None;
@@ -1236,6 +1278,7 @@ impl NemoChonkFlatDsaLayerCache {
             base_index_scales,
             base_len: self.base_len,
             base_cap: self.base_len,
+            reserved_cap: 0,
             use_fp8_index: self.use_fp8_index,
             is_overlay: true,
             overlay_keys: self.overlay_keys.clone(),
@@ -1396,4 +1439,68 @@ pub fn create_nemochonk_paged_adapter(
         kv_format,
         Arc::new(CacheRecency::new()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FLAT_DSA_CACHE_STEP, FLAT_DSA_MAX_GROWTH_STEP, NemoChonkFlatDsaLayerCache,
+        next_flat_dsa_slab_capacity,
+    };
+    use crate::array::{DType, MxArray};
+
+    #[test]
+    fn flat_dsa_slab_capacity_grows_geometrically_with_capped_overshoot() {
+        assert_eq!(next_flat_dsa_slab_capacity(0, 0), 0);
+        assert_eq!(next_flat_dsa_slab_capacity(0, 1), FLAT_DSA_CACHE_STEP);
+        assert_eq!(next_flat_dsa_slab_capacity(256, 256), 256);
+        assert_eq!(next_flat_dsa_slab_capacity(256, 257), 512);
+        assert_eq!(next_flat_dsa_slab_capacity(512, 513), 1024);
+        assert_eq!(next_flat_dsa_slab_capacity(1024, 1025), 2048);
+        assert_eq!(next_flat_dsa_slab_capacity(2048, 4096), 4096);
+        assert_eq!(next_flat_dsa_slab_capacity(4096, 6144), 8192);
+        // Once doubling exceeds `FLAT_DSA_MAX_GROWTH_STEP` (4096), overshoot is capped.
+        assert_eq!(
+            next_flat_dsa_slab_capacity(8192, 10240),
+            8192 + FLAT_DSA_MAX_GROWTH_STEP
+        );
+        assert_eq!(next_flat_dsa_slab_capacity(32_768, 32_769), 36_864);
+        assert_eq!(next_flat_dsa_slab_capacity(32_768, 40_000), 40_192);
+        assert_eq!(next_flat_dsa_slab_capacity(0, 2048), 2048);
+        assert_eq!(next_flat_dsa_slab_capacity(256, 3000), 3072);
+    }
+
+    #[test]
+    fn flat_dsa_layer_cache_geometric_growth_and_reserve_capacity() {
+        let mut cache = NemoChonkFlatDsaLayerCache::new();
+        let k2048 = MxArray::zeros(&[2048, 16], Some(DType::BFloat16)).expect("k2048");
+        let v2048 = MxArray::zeros(&[2048, 16], Some(DType::BFloat16)).expect("v2048");
+
+        // Chunked 2048-token appends grow geometrically: 2048 -> 4096 -> 8192 -> 8192.
+        cache.append(&k2048, &v2048, None).expect("chunk 1");
+        assert_eq!(cache.len(), 2048);
+        assert_eq!(cache.capacity(), 2048);
+
+        cache.append(&k2048, &v2048, None).expect("chunk 2");
+        assert_eq!(cache.len(), 4096);
+        assert_eq!(cache.capacity(), 4096);
+
+        cache.append(&k2048, &v2048, None).expect("chunk 3");
+        assert_eq!(cache.len(), 6144);
+        assert_eq!(cache.capacity(), 8192);
+
+        cache.append(&k2048, &v2048, None).expect("chunk 4");
+        assert_eq!(cache.len(), 8192);
+        assert_eq!(cache.capacity(), 8192);
+
+        // `reserve_capacity` pre-sizes on the very first append after reset.
+        cache.reset();
+        assert_eq!(cache.capacity(), 0);
+        cache.reserve_capacity(5000);
+        let k64 = MxArray::zeros(&[64, 16], Some(DType::BFloat16)).expect("k64");
+        let v64 = MxArray::zeros(&[64, 16], Some(DType::BFloat16)).expect("v64");
+        cache.append(&k64, &v64, None).expect("reserved append");
+        assert_eq!(cache.len(), 64);
+        assert_eq!(cache.capacity(), 5120);
+    }
 }

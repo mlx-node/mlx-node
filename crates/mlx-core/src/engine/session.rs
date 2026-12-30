@@ -1633,6 +1633,12 @@ fn run_admitted_turn<B: ChatBackend>(
             .max_new_tokens
             .min(i32::try_from(max_output).unwrap_or(i32::MAX));
         // The whole-turn cores re-extract their params from the config.
+        // Preserve omitted-vs-explicit provenance so downstream routers
+        // (e.g. SSD-KV admission in `run_paged_turn`) do not mistake the
+        // rest-of-window cap for an explicit caller output budget.
+        if config.max_new_tokens.is_none() {
+            config.max_new_tokens_is_default = Some(true);
+        }
         config.max_new_tokens = Some(p.max_new_tokens);
     }
     let thinking = admitted.thinking;

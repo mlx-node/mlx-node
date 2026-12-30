@@ -11,6 +11,7 @@ pub mod memory;
 pub mod model;
 pub mod mtp;
 pub mod persist;
+pub(crate) mod ssd_kv;
 pub mod vision;
 pub mod weights;
 
@@ -41,6 +42,12 @@ pub use forward::{
     forward_decode_paged_batched_device, forward_decode_paged_batched_greedy, forward_flat,
     forward_prefill_paged,
 };
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use forward::{
+    NemoChonkSsdDecodeOutputs, NemoChonkSsdPrefillChunkOutputs,
+    forward_ssd_kv_decode_step_for_test, forward_ssd_kv_prefill_chunk_for_test,
+};
 pub use model::{NemoChonkEngine, NemoChonkInner, NemoChonkPrefixInfo};
 pub use mtp::{
     MtpBatchProposalLane, NemoChonkMtpState, forward_mtp_draft_step_greedy, forward_mtp_kv_only,
@@ -48,6 +55,13 @@ pub use mtp::{
     forward_mtp_trunk_batched, propose_draft_tokens, propose_mtp_batch_lazy,
 };
 pub use persist::{NemoChonkDisk, NemoChonkPrefixCodec, NemoChonkPrefixState};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use ssd_kv::{
+    NEMOCHONK_SSD_KV_PAGE_TOKENS, NemoChonkSsdIndexFormat, NemoChonkSsdKvFormat,
+    NemoChonkSsdKvPlan, NemoChonkSsdKvPool, NemoChonkSsdKvPreflight, NemoChonkSsdKvStats,
+    NemoChonkSwapDirOverrideGuard, ResidencyBonusConfig, quantize_residency_bonus,
+};
 pub use vision::{
     encode_images, merge_image_embeddings, preprocess_mistral_dynamic_image,
     preprocess_mistral_image,
