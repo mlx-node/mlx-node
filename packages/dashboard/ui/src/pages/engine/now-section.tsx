@@ -141,7 +141,8 @@ export function NowTicker({
     );
   }, [live, process, history]);
   const stale = process?.status === 'unresponsive' ? `${formatDuration(process.ageMs)} ago` : undefined;
-  return <MetricTicker label="Now" items={items} loading={live === undefined} stale={stale} />;
+  const turns = process !== null && process.models.some((model) => model.inFlight > 0);
+  return <MetricTicker label="Now" items={items} loading={live === undefined} stale={stale} live={turns} />;
 }
 
 export function RateAndMemory({

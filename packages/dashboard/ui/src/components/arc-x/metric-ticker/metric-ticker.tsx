@@ -54,6 +54,8 @@ export interface MetricTickerProps {
   loading?: boolean;
   /** Set when the values are a last heartbeat, e.g. "12 s ago": shown first in the strip; nothing rolls or flashes. */
   stale?: string;
+  /** False while nothing runs: the strip ends its pass, then rests at its start and scrolls by hand. Default true. */
+  live?: boolean;
   className?: string;
 }
 
@@ -123,8 +125,12 @@ export function MetricTicker(props: MetricTickerProps): ReactElement {
     loading && items.length === 0
       ? Array.from({ length: LOADING_SLOTS }, (_, index) => ({ key: `slot-${String(index)}`, label: '', value: null }))
       : items;
-  const drift = overflow && rich && !stale;
-  const moving = drift && inView && !hovered && !focused && openKey === null;
+  const live = props.live !== false;
+  const [resting, setResting] = useState(!live);
+  const drift = overflow && rich && !stale && !resting;
+  const held = hovered || focused || openKey !== null;
+  if (live ? resting && !held : !resting && !drift) setResting(!live);
+  const moving = drift && inView && !held;
   const openItem = openKey === null ? undefined : items.find((item) => item.key === openKey);
 
   useLayoutEffect(() => {
@@ -144,6 +150,10 @@ export function MetricTicker(props: MetricTickerProps): ReactElement {
     observer.observe(group);
     return () => observer.disconnect();
   }, [slots.length, stale]);
+
+  useLayoutEffect(() => {
+    if (viewportRef.current !== null) viewportRef.current.scrollLeft = 0;
+  }, [drift]);
 
   useEffect(() => () => window.clearTimeout(hoverTimer.current), []);
 
@@ -211,7 +221,7 @@ export function MetricTicker(props: MetricTickerProps): ReactElement {
       className={cn(styles.root, props.className)}
       data-mode={overflow ? 'drift' : 'fit'}
       data-moving={moving ? '' : undefined}
-      data-static={rich ? undefined : ''}
+      data-static={rich && !resting ? undefined : ''}
       data-stale={stale ? '' : undefined}
       onPointerEnter={() => setHovered(true)}
       onPointerLeave={() => {
@@ -228,7 +238,13 @@ export function MetricTicker(props: MetricTickerProps): ReactElement {
       }}
     >
       <div ref={viewportRef} className={styles.viewport}>
-        <div ref={trackRef} className={styles.track}>
+        <div
+          ref={trackRef}
+          className={styles.track}
+          onAnimationIteration={(event) => {
+            if (!live && event.target === event.currentTarget) setResting(true);
+          }}
+        >
           {stale ? (
             <div className={styles.stale}>
               <LiveDot tone="warning" size={8} label="Last heartbeat" showLabel />

@@ -125,7 +125,7 @@ function SessionCell({ row }: { row: SessionRow }): ReactElement {
       </span>
       {row.live ? (
         <Badge tone="success" size="sm" title={LIVE_HINT}>
-          <LiveDot tone="success" pulse label="Live" size={6} />
+          <LiveDot tone="success" label="Live" size={6} />
           Live
         </Badge>
       ) : null}
