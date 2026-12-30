@@ -1976,7 +1976,8 @@ struct Qwen4BlockIndexerKPoolParams {
   float inv_freq_hi[128];
   float inv_freq_lo[128];
   uint32_t k_stride;
-  uint32_t pad[3];
+  uint32_t plane_is_fp8;
+  uint32_t pad[2];
 };
 static_assert(
     sizeof(Qwen4BlockIndexerKPoolParams) == 1104,
@@ -2508,7 +2509,8 @@ class Qwen4BlockIndexerKPoolStore final : public fast::Custom {
       bool write_plane,
       float eps,
       float weight_offset,
-      uint32_t tail_len = 0u)
+      uint32_t tail_len = 0u,
+      bool plane_is_fp8 = false)
       : Custom(
             stream,
             [](std::vector<array>) -> std::vector<array> {
@@ -2528,7 +2530,8 @@ class Qwen4BlockIndexerKPoolStore final : public fast::Custom {
         write_plane_(write_plane),
         eps_(eps),
         weight_offset_(weight_offset),
-        tail_len_(tail_len) {}
+        tail_len_(tail_len),
+        plane_is_fp8_(plane_is_fp8) {}
 
   DEFINE_NAME(Qwen4BlockIndexerKPoolStore)
 
@@ -2544,7 +2547,7 @@ class Qwen4BlockIndexerKPoolStore final : public fast::Custom {
         has_cos_sin_ == o.has_cos_sin_ && has_positions_ == o.has_positions_ &&
         write_out_keys_ == o.write_out_keys_ && write_plane_ == o.write_plane_ &&
         eps_ == o.eps_ && weight_offset_ == o.weight_offset_ &&
-        tail_len_ == o.tail_len_;
+        tail_len_ == o.tail_len_ && plane_is_fp8_ == o.plane_is_fp8_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
@@ -2605,6 +2608,11 @@ class Qwen4BlockIndexerKPoolStore final : public fast::Custom {
     if (write_plane_) {
       block_slots = metal_helpers::ensure_aligned_contiguous(inputs[idx++], s, enc);
       index_plane_in = &inputs[idx++];
+      if (index_plane_in->dtype() != bfloat16 &&
+          index_plane_in->dtype() != uint8) {
+        throw std::invalid_argument(
+            "Qwen4BlockIndexerKPoolStore: index_plane must be bfloat16 or uint8");
+      }
     }
 
     size_t out_idx = 0;
@@ -2641,6 +2649,8 @@ class Qwen4BlockIndexerKPoolStore final : public fast::Custom {
     p.eps = eps_;
     p.weight_offset = weight_offset_;
     p.k_stride = k_stride;
+    p.plane_is_fp8 =
+        (write_plane_ && index_plane_in->dtype() == uint8) ? 1u : 0u;
     if (!has_cos_sin_) {
       fill_rope_inv_freq(p.inv_freq_hi, p.inv_freq_lo, rope_dims_, rope_theta_);
     }
@@ -2728,6 +2738,7 @@ class Qwen4BlockIndexerKPoolStore final : public fast::Custom {
   float eps_;
   float weight_offset_;
   uint32_t tail_len_;
+  bool plane_is_fp8_;
 };
 
 #endif // MLX_NODE_METAL_ENABLED
@@ -4630,6 +4641,7 @@ static bool qwen4_block_indexer_k_pool_store_impl(
 
     std::vector<Shape> shapes;
     std::vector<Dtype> dtypes;
+    bool plane_is_fp8 = false;
     if (write_out_keys) {
       shapes.push_back(Shape{num_blocks, head_dim});
       dtypes.push_back(bfloat16);
@@ -4639,15 +4651,17 @@ static bool qwen4_block_indexer_k_pool_store_impl(
       const auto& plane = *reinterpret_cast<array*>(index_plane_h);
       if ((slots.dtype() != int32 && slots.dtype() != int64) ||
           slots.size() != static_cast<size_t>(num_blocks) ||
-          plane.dtype() != bfloat16 || plane.ndim() < 2 ||
+          (plane.dtype() != bfloat16 && plane.dtype() != uint8) ||
+          plane.ndim() < 2 ||
           plane.shape(-1) != head_dim || !plane.flags().row_contiguous ||
           plane.offset() != 0) {
         return false;
       }
+      plane_is_fp8 = (plane.dtype() == uint8);
       inputs.push_back(slots);
       inputs.push_back(plane);
       shapes.push_back(plane.shape());
-      dtypes.push_back(bfloat16);
+      dtypes.push_back(plane.dtype());
     }
 
     auto stream = default_stream(Device::gpu);
@@ -4669,7 +4683,8 @@ static bool qwen4_block_indexer_k_pool_store_impl(
             write_plane,
             eps,
             weight_offset,
-            static_cast<uint32_t>(tail_len)),
+            static_cast<uint32_t>(tail_len),
+            plane_is_fp8),
         std::move(inputs));
     size_t out_i = 0;
     if (write_out_keys) {

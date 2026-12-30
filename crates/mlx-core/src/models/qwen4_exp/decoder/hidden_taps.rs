@@ -241,10 +241,22 @@ impl HiddenTaps {
                 }
             }
         }
-        let end = first + hidden[0].shape_at(1)? as usize;
+        let rows = hidden[0].shape_at(1)? as usize;
+        if rows > 1 {
+            // Only single-token decode passes (`decode_layers_head` ->
+            // `replay_from_layer`) replay from an interior layer without
+            // calling `begin()`. Drop `running` clones after multi-row passes
+            // so oversized prefill tap buffers can be freed immediately after
+            // tail-slicing and pass-end eval.
+            self.running.iter_mut().for_each(|tap| *tap = None);
+        }
+        let end = first + rows;
         self.passes.push(TappedRows { first, hidden });
         if let Some(keep) = self.keep {
-            let floor = end.saturating_sub(keep);
+            let mut floor = end.saturating_sub(keep);
+            if let Some(skip_before) = self.skip_before_row {
+                floor = floor.min(skip_before);
+            }
             let mut dropped = 0;
             for pass in &self.passes {
                 if pass.first + pass.rows()? > floor {
@@ -253,6 +265,40 @@ impl HiddenTaps {
                 dropped += 1;
             }
             self.passes.drain(..dropped);
+            // Tail-slice the oldest surviving pass only when retained rows exceed
+            // `keep + MAX_PREFILL_CHUNK` (matching `DraftPrice::of`'s `kept_taps`
+            // overhang cap). Oversized 2048/4096/8192-row prefill passes are trimmed
+            // down to `keep` rows (releasing the oversized backing buffer via
+            // `deep_copy`), while `<= MAX_PREFILL_CHUNK` prefill chunks and
+            // speculative verify passes (including small `sliding_window = 8` test
+            // drafts where `verify_rows = 8 > keep = 7`) are left intact so anchor
+            // rows are never dropped before verify commit.
+            let max_retained = keep.saturating_add(super::super::MAX_PREFILL_CHUNK);
+            let multiple_passes = self.passes.len() > 1;
+            if let Some(oldest) = self.passes.first_mut()
+                && oldest.first < floor
+                && end.saturating_sub(oldest.first) > max_retained
+            {
+                let oldest_rows = oldest.rows()?;
+                let trim = floor - oldest.first;
+                if trim > 0 && trim < oldest_rows {
+                    let sources_ready =
+                        multiple_passes && oldest.hidden.iter().all(MxArray::is_available);
+                    let mut sliced = Vec::with_capacity(oldest.hidden.len());
+                    for tap in &oldest.hidden {
+                        sliced.push(
+                            tap.slice_axis(1, trim as i64, oldest_rows as i64)?
+                                .deep_copy()?,
+                        );
+                    }
+                    oldest.hidden = sliced;
+                    oldest.first += trim;
+                    if sources_ready {
+                        let refs: Vec<&MxArray> = oldest.hidden.iter().collect();
+                        MxArray::async_eval_arrays_with_context(&refs, "qwen4::taps::trim_oldest")?;
+                    }
+                }
+            }
         }
         // Every pass-end flush/eval (`prefill_group_inner`, `decode_layers`,
         // `verify_chunk`, `verify_lanes`, `check_device_pass`, and direct-mode
@@ -273,6 +319,15 @@ impl HiddenTaps {
         &self.passes
     }
 
+    /// Bytes of the finished passes' records (excluding in-flight `running` taps).
+    pub(super) fn passes_bytes(&self) -> u64 {
+        self.passes
+            .iter()
+            .flat_map(|pass| &pass.hidden)
+            .map(|tap| tap.nbytes() as u64)
+            .sum()
+    }
+
     /// Bytes of the running taps and the finished passes' records.
     pub(super) fn held_bytes(&self) -> u64 {
         self.running
@@ -281,6 +336,26 @@ impl HiddenTaps {
             .chain(self.passes.iter().flat_map(|pass| &pass.hidden))
             .map(|tap| tap.nbytes() as u64)
             .sum()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn keep_rows_for_test(&mut self, rows: Option<usize>) {
+        self.keep_rows(rows);
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_skip_before_row_for_test(&mut self, row: Option<usize>) {
+        self.set_skip_before_row(row);
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn held_bytes_for_test(&self) -> u64 {
+        self.held_bytes()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn passes_bytes_for_test(&self) -> u64 {
+        self.passes_bytes()
     }
 
     /// The finished passes since the last take.

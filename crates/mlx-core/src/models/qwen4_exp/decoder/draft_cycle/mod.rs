@@ -1261,7 +1261,57 @@ pub(super) fn push_bounded_taps(
             drop_count += 1;
         }
         pending.drain(..drop_count);
+        // Mirror `HiddenTaps::finish`: tail-slice the oldest surviving pass only
+        // when retained rows exceed `keep + MAX_PREFILL_CHUNK` (matching
+        // `DraftPrice::of`'s `kept_taps` overhang cap), detaching oversized
+        // backing buffers via `deep_copy` without adding copy overhead to normal
+        // `<= MAX_PREFILL_CHUNK` chunks or decode passes.
+        let max_retained = keep.saturating_add(super::super::MAX_PREFILL_CHUNK);
+        if let Some(oldest) = pending.first_mut()
+            && oldest.first < floor
+            && end.saturating_sub(oldest.first) > max_retained
+            && let Ok(oldest_rows) = oldest.rows()
+        {
+            let trim = floor - oldest.first;
+            if trim > 0 && trim < oldest_rows {
+                let sources_ready = oldest.hidden.iter().all(MxArray::is_available);
+                let mut sliced = Vec::with_capacity(oldest.hidden.len());
+                let mut ok = true;
+                for tap in &oldest.hidden {
+                    match tap
+                        .slice_axis(1, trim as i64, oldest_rows as i64)
+                        .and_then(|s| s.deep_copy())
+                    {
+                        Ok(s) => sliced.push(s),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    oldest.hidden = sliced;
+                    oldest.first += trim;
+                    if sources_ready {
+                        let refs: Vec<&MxArray> = oldest.hidden.iter().collect();
+                        let _ = MxArray::async_eval_arrays_with_context(
+                            &refs,
+                            "qwen4::draft::trim_pending_taps",
+                        );
+                    }
+                }
+            }
+        }
     }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn push_bounded_taps_for_test(
+    pending: &mut Vec<TappedRows>,
+    passes: Vec<TappedRows>,
+    keep: usize,
+) {
+    push_bounded_taps(pending, passes, keep);
 }
 
 /// Calibration state either borrowed from [`DraftSlot`] (persisting across
@@ -3087,21 +3137,13 @@ impl super::super::Inner {
 
     /// Live ring + pending tap bytes held for `seq` (including unread finished
     /// passes in `self.decoder.hidden_taps` while `seq` is active, excluding
-    /// the duplicate `running` clone covered by `pass_taps`).
+    /// in-flight `running` taps covered by `pass_taps`).
     fn draft_lane_live_bytes(&self, seq: SeqId, lane: &DraftLane) -> u64 {
         let active_taps = if self.active_seq == Some(seq) {
-            self.decoder.hidden_taps.as_ref().map_or(0, |taps| {
-                let last: u64 = taps
-                    .last_pass_arrays()
-                    .iter()
-                    .map(|a| a.nbytes() as u64)
-                    .sum();
-                if last == 0 {
-                    0
-                } else {
-                    taps.held_bytes().saturating_sub(last)
-                }
-            })
+            self.decoder
+                .hidden_taps
+                .as_ref()
+                .map_or(0, hidden_taps::HiddenTaps::passes_bytes)
         } else {
             0
         };

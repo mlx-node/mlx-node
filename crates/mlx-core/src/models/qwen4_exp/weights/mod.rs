@@ -53,6 +53,38 @@ pub const CACHE_BYTES: u64 = 8 << 30;
 pub const MAX_READ_BYTES: u64 = 64 << 20;
 const MAX_HEADER_BYTES: u64 = 64 << 20;
 
+/// Expected 40-layer Qwen4-35B-A3B QSA layer indices targeted by
+/// `qwen4-index.safetensors` (`scope="qsa"`, `shared="residual"`, `lead="3"`).
+pub const QWEN4_INDEX_OVERLAY_QSA_LAYERS: [usize; 10] = [3, 7, 11, 15, 19, 23, 27, 31, 35, 39];
+const QWEN4_INDEX_OVERLAY_NUM_LAYERS: usize = 40;
+const QWEN4_INDEX_OVERLAY_HIDDEN_SIZE: usize = 2048;
+const QWEN4_INDEX_OVERLAY_HC_COUNT: usize = 4;
+const QWEN4_INDEX_OVERLAY_HC_LOWRANK: usize = 256;
+const QWEN4_INDEX_OVERLAY_INDEXER_N_HEADS: usize = 4;
+const QWEN4_INDEX_OVERLAY_INDEXER_KV_HEADS: usize = 1;
+const QWEN4_INDEX_OVERLAY_INDEXER_HEAD_DIM: usize = 128;
+const QWEN4_INDEX_OVERLAY_LEAD: usize = 3;
+const QWEN4_INDEX_OVERLAY_QK_Q_ROWS: usize =
+    QWEN4_INDEX_OVERLAY_INDEXER_N_HEADS * QWEN4_INDEX_OVERLAY_INDEXER_HEAD_DIM;
+const QWEN4_INDEX_OVERLAY_QK_K_ROWS: usize =
+    QWEN4_INDEX_OVERLAY_INDEXER_KV_HEADS * QWEN4_INDEX_OVERLAY_INDEXER_HEAD_DIM;
+const QWEN4_INDEX_OVERLAY_QK_ROWS: usize =
+    QWEN4_INDEX_OVERLAY_QK_Q_ROWS + QWEN4_INDEX_OVERLAY_QK_K_ROWS;
+const QWEN4_INDEX_OVERLAY_QK_COLS: usize = QWEN4_INDEX_OVERLAY_HIDDEN_SIZE;
+const QWEN4_INDEX_OVERLAY_QK_BYTES: u64 =
+    (QWEN4_INDEX_OVERLAY_QK_ROWS * QWEN4_INDEX_OVERLAY_QK_COLS * 2) as u64;
+const QWEN4_INDEX_OVERLAY_QK_Q_BYTES: u64 =
+    (QWEN4_INDEX_OVERLAY_QK_Q_ROWS * QWEN4_INDEX_OVERLAY_QK_COLS * 2) as u64;
+const QWEN4_INDEX_OVERLAY_UP_ROWS: usize =
+    QWEN4_INDEX_OVERLAY_HC_COUNT * QWEN4_INDEX_OVERLAY_HIDDEN_SIZE;
+const QWEN4_INDEX_OVERLAY_UP_COLS: usize = QWEN4_INDEX_OVERLAY_HC_LOWRANK;
+const QWEN4_INDEX_OVERLAY_UP_BYTES: u64 =
+    (QWEN4_INDEX_OVERLAY_UP_ROWS * QWEN4_INDEX_OVERLAY_UP_COLS * 2) as u64;
+const QWEN4_INDEX_OVERLAY_EXPECTED_PAYLOAD_BYTES: u64 = (QWEN4_INDEX_OVERLAY_QSA_LAYERS.len()
+    as u64)
+    * (QWEN4_INDEX_OVERLAY_QK_BYTES + QWEN4_INDEX_OVERLAY_UP_BYTES);
+const QWEN4_INDEX_OVERLAY_MAX_PADDING_BYTES: u64 = 1 << 20;
+
 /// Process-wide host-pinned GGUF PLE bytes that share the device's unified
 /// memory pool (`0` on non-Unix/Windows or discrete GPUs).
 #[inline]
@@ -1730,6 +1762,20 @@ pub struct Store {
     pub peak_cache_bytes: u64,
     pub gguf_source: Option<DirectGgufSource>,
     safe_identity: Option<String>,
+    /// Lead-step count from an attached `qwen4-index.safetensors` overlay
+    /// (`Some(3)` when attached, `None` otherwise).
+    index_overlay_lead: Option<usize>,
+    /// Full-file SHA-256 hex digest of an attached `qwen4-index.safetensors`
+    /// overlay, if any.
+    index_overlay_digest: Option<String>,
+    /// Combined checkpoint identity folding the base checkpoint identity and
+    /// attached `qwen4-index.safetensors` overlay digest without mutating
+    /// `gguf_source.identity` (which guards direct GGUF shard reads).
+    checkpoint_identity_with_overlay: Option<String>,
+    /// Immutable validated in-memory snapshot `(canonical_path, raw_bytes)` of
+    /// an attached `qwen4-index.safetensors` overlay so tensor loads never
+    /// reopen or re-read the overlay file from disk after validation (no TOCTOU).
+    index_overlay_snapshot: Option<(PathBuf, Arc<Vec<u8>>)>,
     slot_fill: Option<expert_slots::SlotFill>,
     /// A slot fill whose reads run while the GPU computes the experts that
     /// hold slots; the next slot fill finishes or abandons it.
@@ -1845,13 +1891,38 @@ struct SafeDescriptor {
 
 impl Store {
     /// The digest of every main checkpoint shard's path, size, and metadata
-    /// (GGUF split set or safetensors shards); `None` if no checkpoint shards
+    /// (GGUF split set or safetensors shards), folded with any attached
+    /// `qwen4-index.safetensors` overlay digest; `None` if no checkpoint shards
     /// were indexed.
     pub fn checkpoint_identity(&self) -> Option<&str> {
-        self.gguf_source
-            .as_ref()
-            .map(|source| source.identity.as_str())
+        self.checkpoint_identity_with_overlay
+            .as_deref()
+            .or_else(|| {
+                self.gguf_source
+                    .as_ref()
+                    .map(|source| source.identity.as_str())
+            })
             .or(self.safe_identity.as_deref())
+    }
+
+    /// Lead-step count (`lead` metadata, e.g. `Some(3)`) when a
+    /// `qwen4-index.safetensors` overlay is attached.
+    #[inline]
+    pub fn index_overlay_lead(&self) -> Option<usize> {
+        self.index_overlay_lead
+    }
+
+    /// True when a `qwen4-index.safetensors` overlay has been attached.
+    #[inline]
+    pub fn has_index_overlay(&self) -> bool {
+        self.index_overlay_lead.is_some()
+    }
+
+    /// Full-file SHA-256 hex digest of the attached `qwen4-index.safetensors`
+    /// overlay, if any.
+    #[inline]
+    pub fn index_overlay_digest(&self) -> Option<&str> {
+        self.index_overlay_digest.as_deref()
     }
 
     /// Domain separation tag for vision execution precision so Metal BF16
@@ -2237,6 +2308,10 @@ impl Store {
             peak_cache_bytes: self.peak_cache_bytes,
             gguf_source: self.gguf_source.clone(),
             safe_identity: self.safe_identity.clone(),
+            index_overlay_lead: self.index_overlay_lead,
+            index_overlay_digest: self.index_overlay_digest.clone(),
+            checkpoint_identity_with_overlay: self.checkpoint_identity_with_overlay.clone(),
+            index_overlay_snapshot: self.index_overlay_snapshot.clone(),
             slot_fill: None,
             pending_fill: None,
             no_fill_ahead: false,
@@ -3233,6 +3308,10 @@ impl Store {
             peak_cache_bytes: 0,
             gguf_source: None,
             safe_identity: None,
+            index_overlay_lead: None,
+            index_overlay_digest: None,
+            checkpoint_identity_with_overlay: None,
+            index_overlay_snapshot: None,
             slot_fill: None,
             pending_fill: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -4609,6 +4688,440 @@ impl Store {
         }
         Ok(())
     }
+
+    /// Validate and atomically attach a `qwen4-index.safetensors` BF16 overlay
+    /// (verified against `saladday1/Qwen4-35B-A3B-MFlashKV`: 40-layer Qwen4-35B-A3B
+    /// QSA geometry, `__metadata__` `{"scope": "qsa", "shared": "residual", "lead": "3"}`,
+    /// 20 finite BF16 tensors across QSA layers `{3, 7, ..., 39}`).
+    ///
+    /// On GGUF checkpoints, replaces `blk.{L}.indexer.q_proj.weight` (rows `0..512`
+    /// of `index_qk_proj.weight`) and `blk.{L}.hc_attn_up.weight` with
+    /// `Encoding::Safe("BF16")` descriptors pointing at the canonical overlay path,
+    /// leaving `blk.{L}.indexer.k_proj.weight` untouched.
+    ///
+    /// On SafeTensors checkpoints (whose `model.` prefix is stripped during
+    /// `index_safe`), replaces `layers.{L}.self_attn.indexer.index_qk_proj.weight`
+    /// (`[640, 2048]`, or only `layers.{L}.self_attn.indexer.q_proj.weight` when
+    /// split) and `layers.{L}.attn_hyper_connection.input_mix_weight_up.weight`
+    /// (`[8192, 256]`) with `Encoding::Safe("BF16")` descriptors.
+    ///
+    /// Fails closed without mutating `self` on any validation, I/O, or non-finite
+    /// weight error.
+    pub fn attach_qwen4_index_overlay(
+        &mut self,
+        overlay_path: &Path,
+        config: &super::config::Config,
+    ) -> Result<()> {
+        if self.index_overlay_lead.is_some() {
+            return Err(err("Qwen4 index overlay is already attached to this store"));
+        }
+        if !self.banks.is_empty()
+            || !self.cache.is_empty()
+            || !self.paired_banks.is_empty()
+            || !self.dense_cache.is_empty()
+        {
+            return Err(err(
+                "Qwen4 index overlay must be attached before loading weights or banks",
+            ));
+        }
+
+        validate_qwen4_index_overlay_config(config)?;
+
+        let canon_path = overlay_path.canonicalize().map_err(|e| {
+            err(format!(
+                "Failed to resolve Qwen4 index overlay '{}': {e}",
+                overlay_path.display()
+            ))
+        })?;
+        let mut file = File::open(&canon_path).map_err(|e| {
+            err(format!(
+                "Failed to open Qwen4 index overlay '{}': {e}",
+                canon_path.display()
+            ))
+        })?;
+        let meta = file.metadata().map_err(err)?;
+        if !meta.is_file() {
+            return Err(err(format!(
+                "Qwen4 index overlay '{}' is not a regular file",
+                canon_path.display()
+            )));
+        }
+        let file_len = meta.len();
+        if file_len < 8 {
+            return Err(err(format!(
+                "Qwen4 index overlay '{}' is truncated ({file_len} bytes)",
+                canon_path.display()
+            )));
+        }
+
+        let mut len_bytes = [0u8; 8];
+        file.read_exact(&mut len_bytes).map_err(|e| {
+            err(format!(
+                "Failed to read Qwen4 index overlay header length '{}': {e}",
+                canon_path.display()
+            ))
+        })?;
+        let header_len = u64::from_le_bytes(len_bytes);
+        if header_len == 0 || header_len > MAX_HEADER_BYTES {
+            return Err(err(format!(
+                "Qwen4 index overlay header length {header_len} exceeds metadata budget"
+            )));
+        }
+        let data_base = 8u64
+            .checked_add(header_len)
+            .ok_or_else(|| err("Qwen4 index overlay header length overflow"))?;
+        if data_base > file_len {
+            return Err(err(format!(
+                "Qwen4 index overlay '{}' is truncated: header ends at {data_base}, file length is {file_len}",
+                canon_path.display()
+            )));
+        }
+
+        let mut header_buf = vec![0u8; header_len as usize];
+        file.read_exact(&mut header_buf).map_err(|e| {
+            err(format!(
+                "Failed to read Qwen4 index overlay header '{}': {e}",
+                canon_path.display()
+            ))
+        })?;
+        let header = parse_qwen4_index_overlay_header(&header_buf)?;
+
+        let meta_map = header
+            .metadata
+            .ok_or_else(|| err("Qwen4 index overlay is missing __metadata__ header"))?;
+        let scope = meta_map.get("scope").map(String::as_str);
+        if scope != Some("qsa") {
+            return Err(err(format!(
+                "Qwen4 index overlay __metadata__.scope must be \"qsa\", got {scope:?}"
+            )));
+        }
+        let shared = meta_map.get("shared").map(String::as_str);
+        if shared != Some("residual") {
+            return Err(err(format!(
+                "Qwen4 index overlay __metadata__.shared must be \"residual\", got {shared:?}"
+            )));
+        }
+        let lead_raw = meta_map.get("lead").map(String::as_str);
+        if lead_raw != Some("3") {
+            return Err(err(format!(
+                "Qwen4 index overlay __metadata__.lead must be \"3\", got {lead_raw:?}"
+            )));
+        }
+
+        const EXPECTED_TENSOR_COUNT: usize = QWEN4_INDEX_OVERLAY_QSA_LAYERS.len() * 2;
+        if header.tensors.len() != EXPECTED_TENSOR_COUNT {
+            return Err(err(format!(
+                "Qwen4 index overlay must contain exactly {EXPECTED_TENSOR_COUNT} tensors, found {}",
+                header.tensors.len()
+            )));
+        }
+
+        let max_file_len = data_base
+            .checked_add(QWEN4_INDEX_OVERLAY_EXPECTED_PAYLOAD_BYTES)
+            .and_then(|v| v.checked_add(QWEN4_INDEX_OVERLAY_MAX_PADDING_BYTES))
+            .ok_or_else(|| err("Qwen4 index overlay expected file size overflow"))?;
+        if file_len > max_file_len {
+            return Err(err(format!(
+                "Qwen4 index overlay '{}' exceeds expected payload size ({file_len} > {max_file_len} bytes)",
+                canon_path.display()
+            )));
+        }
+
+        let mut layer_offsets = Vec::with_capacity(QWEN4_INDEX_OVERLAY_QSA_LAYERS.len());
+        let mut spans: Vec<(u64, u64, String)> = Vec::with_capacity(EXPECTED_TENSOR_COUNT);
+        for layer in QWEN4_INDEX_OVERLAY_QSA_LAYERS {
+            let qk_name = format!("layers.{layer}.self_attn.indexer.index_qk_proj.weight");
+            let qk_desc = header.tensors.get(&qk_name).ok_or_else(|| {
+                err(format!(
+                    "Qwen4 index overlay is missing required tensor '{qk_name}'"
+                ))
+            })?;
+            let qk_start = validate_overlay_bf16_descriptor(
+                &qk_name,
+                qk_desc,
+                [QWEN4_INDEX_OVERLAY_QK_ROWS, QWEN4_INDEX_OVERLAY_QK_COLS],
+                QWEN4_INDEX_OVERLAY_QK_BYTES,
+                data_base,
+                file_len,
+            )?;
+            let qk_end = qk_start + QWEN4_INDEX_OVERLAY_QK_BYTES;
+
+            let up_name =
+                format!("layers.{layer}.attn_hyper_connection.input_mix_weight_up.weight");
+            let up_desc = header.tensors.get(&up_name).ok_or_else(|| {
+                err(format!(
+                    "Qwen4 index overlay is missing required tensor '{up_name}'"
+                ))
+            })?;
+            let up_start = validate_overlay_bf16_descriptor(
+                &up_name,
+                up_desc,
+                [QWEN4_INDEX_OVERLAY_UP_ROWS, QWEN4_INDEX_OVERLAY_UP_COLS],
+                QWEN4_INDEX_OVERLAY_UP_BYTES,
+                data_base,
+                file_len,
+            )?;
+            let up_end = up_start + QWEN4_INDEX_OVERLAY_UP_BYTES;
+
+            layer_offsets.push((layer, qk_start, up_start));
+            spans.push((qk_start, qk_end, qk_name));
+            spans.push((up_start, up_end, up_name));
+        }
+
+        spans.sort_unstable_by_key(|(start, end, _)| (*start, *end));
+        for pair in spans.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(err(format!(
+                    "Qwen4 index overlay tensors '{}' and '{}' have overlapping byte ranges",
+                    pair[0].2, pair[1].2
+                )));
+            }
+        }
+
+        // Validate target store keys and stage all descriptor replacements before
+        // scanning the 65 MiB payload so store mismatches fail fast and atomically.
+        let mut replacements: Vec<(String, Tensor)> = Vec::with_capacity(EXPECTED_TENSOR_COUNT);
+        for &(layer, qk_start, up_start) in &layer_offsets {
+            if self.gguf {
+                let q_key = format!("blk.{layer}.indexer.q_proj.weight");
+                let existing_q = self.tensors.get(&q_key).ok_or_else(|| {
+                    err(format!(
+                        "GGUF checkpoint is missing '{q_key}' required by Qwen4 index overlay"
+                    ))
+                })?;
+                if existing_q.shape != [QWEN4_INDEX_OVERLAY_QK_Q_ROWS, QWEN4_INDEX_OVERLAY_QK_COLS]
+                {
+                    return Err(err(format!(
+                        "GGUF tensor '{q_key}' has shape {:?}, expected [{}, {}]",
+                        existing_q.shape,
+                        QWEN4_INDEX_OVERLAY_QK_Q_ROWS,
+                        QWEN4_INDEX_OVERLAY_QK_COLS
+                    )));
+                }
+
+                let k_key = format!("blk.{layer}.indexer.k_proj.weight");
+                let existing_k = self.tensors.get(&k_key).ok_or_else(|| {
+                    err(format!(
+                        "GGUF checkpoint is missing '{k_key}' required by Qwen4 index overlay"
+                    ))
+                })?;
+                if existing_k.shape != [QWEN4_INDEX_OVERLAY_QK_K_ROWS, QWEN4_INDEX_OVERLAY_QK_COLS]
+                {
+                    return Err(err(format!(
+                        "GGUF tensor '{k_key}' has shape {:?}, expected [{}, {}]",
+                        existing_k.shape,
+                        QWEN4_INDEX_OVERLAY_QK_K_ROWS,
+                        QWEN4_INDEX_OVERLAY_QK_COLS
+                    )));
+                }
+
+                let up_key = format!("blk.{layer}.hc_attn_up.weight");
+                let existing_up = self.tensors.get(&up_key).ok_or_else(|| {
+                    err(format!(
+                        "GGUF checkpoint is missing '{up_key}' required by Qwen4 index overlay"
+                    ))
+                })?;
+                if existing_up.shape != [QWEN4_INDEX_OVERLAY_UP_ROWS, QWEN4_INDEX_OVERLAY_UP_COLS] {
+                    return Err(err(format!(
+                        "GGUF tensor '{up_key}' has shape {:?}, expected [{}, {}]",
+                        existing_up.shape, QWEN4_INDEX_OVERLAY_UP_ROWS, QWEN4_INDEX_OVERLAY_UP_COLS
+                    )));
+                }
+
+                replacements.push((
+                    q_key,
+                    Tensor {
+                        path: canon_path.clone(),
+                        shape: vec![QWEN4_INDEX_OVERLAY_QK_Q_ROWS, QWEN4_INDEX_OVERLAY_QK_COLS],
+                        offset: qk_start,
+                        bytes: QWEN4_INDEX_OVERLAY_QK_Q_BYTES,
+                        encoding: Encoding::Safe("BF16".to_owned()),
+                    },
+                ));
+                replacements.push((
+                    up_key,
+                    Tensor {
+                        path: canon_path.clone(),
+                        shape: vec![QWEN4_INDEX_OVERLAY_UP_ROWS, QWEN4_INDEX_OVERLAY_UP_COLS],
+                        offset: up_start,
+                        bytes: QWEN4_INDEX_OVERLAY_UP_BYTES,
+                        encoding: Encoding::Safe("BF16".to_owned()),
+                    },
+                ));
+            } else {
+                let fused_key = format!("layers.{layer}.self_attn.indexer.index_qk_proj.weight");
+                let split_q_key = format!("layers.{layer}.self_attn.indexer.q_proj.weight");
+                let split_k_key = format!("layers.{layer}.self_attn.indexer.k_proj.weight");
+                let has_fused = self.tensors.contains_key(&fused_key);
+                let has_split_q = self.tensors.contains_key(&split_q_key);
+                let has_split_k = self.tensors.contains_key(&split_k_key);
+
+                if has_fused {
+                    if has_split_q || has_split_k {
+                        return Err(err(format!(
+                            "SafeTensors checkpoint has ambiguous fused '{fused_key}' and split indexer weights for layer {layer}"
+                        )));
+                    }
+                    let existing = self.tensors.get(&fused_key).ok_or_else(|| {
+                        err(format!("SafeTensors checkpoint is missing '{fused_key}'"))
+                    })?;
+                    if existing.shape != [QWEN4_INDEX_OVERLAY_QK_ROWS, QWEN4_INDEX_OVERLAY_QK_COLS]
+                    {
+                        return Err(err(format!(
+                            "SafeTensors tensor '{fused_key}' has shape {:?}, expected [{}, {}]",
+                            existing.shape,
+                            QWEN4_INDEX_OVERLAY_QK_ROWS,
+                            QWEN4_INDEX_OVERLAY_QK_COLS
+                        )));
+                    }
+                    replacements.push((
+                        fused_key,
+                        Tensor {
+                            path: canon_path.clone(),
+                            shape: vec![QWEN4_INDEX_OVERLAY_QK_ROWS, QWEN4_INDEX_OVERLAY_QK_COLS],
+                            offset: qk_start,
+                            bytes: QWEN4_INDEX_OVERLAY_QK_BYTES,
+                            encoding: Encoding::Safe("BF16".to_owned()),
+                        },
+                    ));
+                } else if has_split_q && has_split_k {
+                    let existing_q = self.tensors.get(&split_q_key).ok_or_else(|| {
+                        err(format!("SafeTensors checkpoint is missing '{split_q_key}'"))
+                    })?;
+                    if existing_q.shape
+                        != [QWEN4_INDEX_OVERLAY_QK_Q_ROWS, QWEN4_INDEX_OVERLAY_QK_COLS]
+                    {
+                        return Err(err(format!(
+                            "SafeTensors tensor '{split_q_key}' has shape {:?}, expected [{}, {}]",
+                            existing_q.shape,
+                            QWEN4_INDEX_OVERLAY_QK_Q_ROWS,
+                            QWEN4_INDEX_OVERLAY_QK_COLS
+                        )));
+                    }
+                    let existing_k = self.tensors.get(&split_k_key).ok_or_else(|| {
+                        err(format!("SafeTensors checkpoint is missing '{split_k_key}'"))
+                    })?;
+                    if existing_k.shape
+                        != [QWEN4_INDEX_OVERLAY_QK_K_ROWS, QWEN4_INDEX_OVERLAY_QK_COLS]
+                    {
+                        return Err(err(format!(
+                            "SafeTensors tensor '{split_k_key}' has shape {:?}, expected [{}, {}]",
+                            existing_k.shape,
+                            QWEN4_INDEX_OVERLAY_QK_K_ROWS,
+                            QWEN4_INDEX_OVERLAY_QK_COLS
+                        )));
+                    }
+                    replacements.push((
+                        split_q_key,
+                        Tensor {
+                            path: canon_path.clone(),
+                            shape: vec![QWEN4_INDEX_OVERLAY_QK_Q_ROWS, QWEN4_INDEX_OVERLAY_QK_COLS],
+                            offset: qk_start,
+                            bytes: QWEN4_INDEX_OVERLAY_QK_Q_BYTES,
+                            encoding: Encoding::Safe("BF16".to_owned()),
+                        },
+                    ));
+                } else {
+                    return Err(err(format!(
+                        "SafeTensors checkpoint is missing indexer weights for QSA layer {layer} (expected '{fused_key}' or split '{split_q_key}' + '{split_k_key}')"
+                    )));
+                }
+
+                let up_key =
+                    format!("layers.{layer}.attn_hyper_connection.input_mix_weight_up.weight");
+                let existing_up = self.tensors.get(&up_key).ok_or_else(|| {
+                    err(format!(
+                        "SafeTensors checkpoint is missing '{up_key}' required by Qwen4 index overlay"
+                    ))
+                })?;
+                if existing_up.shape != [QWEN4_INDEX_OVERLAY_UP_ROWS, QWEN4_INDEX_OVERLAY_UP_COLS] {
+                    return Err(err(format!(
+                        "SafeTensors tensor '{up_key}' has shape {:?}, expected [{}, {}]",
+                        existing_up.shape, QWEN4_INDEX_OVERLAY_UP_ROWS, QWEN4_INDEX_OVERLAY_UP_COLS
+                    )));
+                }
+                replacements.push((
+                    up_key,
+                    Tensor {
+                        path: canon_path.clone(),
+                        shape: vec![QWEN4_INDEX_OVERLAY_UP_ROWS, QWEN4_INDEX_OVERLAY_UP_COLS],
+                        offset: up_start,
+                        bytes: QWEN4_INDEX_OVERLAY_UP_BYTES,
+                        encoding: Encoding::Safe("BF16".to_owned()),
+                    },
+                ));
+            }
+        }
+
+        // Precompute updated hot_bytes before scanning/mutating so overflow fails cleanly.
+        let updated_hot_bytes = if self.plan.hot_bytes != 0 {
+            let replacement_map: HashMap<&str, &Tensor> =
+                replacements.iter().map(|(k, t)| (k.as_str(), t)).collect();
+            let tensor_bytes = self
+                .tensors
+                .iter()
+                .filter(|(name, _)| self.is_hot(name))
+                .try_fold(0u64, |acc, (name, orig)| {
+                    let tensor = replacement_map.get(name.as_str()).copied().unwrap_or(orig);
+                    acc.checked_add(tensor.bank_bytes(name)?)
+                        .ok_or_else(|| err("Hot weight inventory overflow"))
+                })?;
+            Some(
+                tensor_bytes
+                    .checked_add(self.nvfp4_expert_bytes())
+                    .ok_or_else(|| err("Hot weight inventory overflow"))?,
+            )
+        } else {
+            None
+        };
+
+        // Read the validated overlay file ONCE into an immutable in-memory
+        // snapshot, verify every BF16 weight across all 20 tensor spans on
+        // that exact buffer, and compute the full-file SHA-256 over it so
+        // subsequent tensor loads never reopen the file on disk (no TOCTOU).
+        let (overlay_bytes, overlay_sha256) = read_and_validate_qwen4_index_overlay(
+            &mut file,
+            &canon_path,
+            len_bytes,
+            &header_buf,
+            data_base,
+            file_len,
+            &spans,
+        )?;
+        let overlay_digest_hex: String =
+            overlay_sha256.iter().map(|b| format!("{b:02x}")).collect();
+        let base_identity = self
+            .gguf_source
+            .as_ref()
+            .map(|source| source.identity.as_str())
+            .or(self.safe_identity.as_deref());
+        let combined_identity = base_identity.map(|base_id| {
+            let mut hasher = Sha256::new();
+            hasher.update(b"qwen4-checkpoint-with-index-overlay-v1");
+            hasher.update((base_id.len() as u64).to_le_bytes());
+            hasher.update(base_id.as_bytes());
+            hasher.update((QWEN4_INDEX_OVERLAY_LEAD as u64).to_le_bytes());
+            hasher.update(overlay_sha256);
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        });
+
+        // Commit atomically: every fallible check above has succeeded.
+        for (key, tensor) in replacements {
+            self.tensors.insert(key, tensor);
+        }
+        if let Some(hot_bytes) = updated_hot_bytes {
+            self.plan.hot_bytes = hot_bytes;
+        }
+        self.index_overlay_lead = Some(QWEN4_INDEX_OVERLAY_LEAD);
+        self.index_overlay_digest = Some(overlay_digest_hex);
+        self.checkpoint_identity_with_overlay = combined_identity;
+        self.index_overlay_snapshot = Some((canon_path, overlay_bytes));
+        Ok(())
+    }
     pub fn read(&mut self, name: &str, start: usize, rows: usize) -> Result<Arc<Weight>> {
         self.read_impl(name, start, rows, false)
     }
@@ -4654,11 +5167,41 @@ impl Store {
         arc
     }
 
-    /// Import `rows` rows of `d`: bytes a reader thread fetched for a single
+    fn overlay_rows_slice<'a>(
+        &'a self,
+        d: &Tensor,
+        start: usize,
+        rows: usize,
+    ) -> Result<Option<&'a [u8]>> {
+        let Some((overlay_path, overlay_bytes)) = &self.index_overlay_snapshot else {
+            return Ok(None);
+        };
+        if d.path != *overlay_path {
+            return Ok(None);
+        }
+        let (offset, bytes) = d.range(start, rows)?;
+        let start_idx = usize::try_from(offset)
+            .map_err(|_| err("Qwen4 index overlay byte offset exceeds usize"))?;
+        let byte_len = usize::try_from(bytes)
+            .map_err(|_| err("Qwen4 index overlay byte span exceeds usize"))?;
+        let end_idx = start_idx
+            .checked_add(byte_len)
+            .ok_or_else(|| err("Qwen4 index overlay byte span overflow"))?;
+        let slice = overlay_bytes.get(start_idx..end_idx).ok_or_else(|| {
+            err("Qwen4 index overlay descriptor span exceeds immutable snapshot length")
+        })?;
+        Ok(Some(slice))
+    }
+
+    /// Import `rows` rows of `d`: immutable overlay snapshot when `d` belongs to
+    /// an attached index overlay, bytes a reader thread fetched for a single
     /// row, else a `pread` through the shared descriptor. A reader's error is
     /// dropped, never returned: it may be older than this lookup, and only the
     /// read done now says whether the row is readable.
     fn import_rows(&mut self, d: &Tensor, name: &str, start: usize, rows: usize) -> Result<Weight> {
+        if let Some(bytes) = self.overlay_rows_slice(d, start, rows)? {
+            return d.import_bytes(bytes, rows);
+        }
         if let Encoding::SafeMxfp8(sc) = &d.encoding {
             let weight_file = self.file(&d.path)?;
             let scale_file = self.file(&sc.path)?;
@@ -5225,4 +5768,267 @@ pub fn routed_expert_tensor(name: &str) -> Option<(usize, usize)> {
     .iter()
     .position(|p| *p == rest)?;
     Some((layer, part))
+}
+
+struct Qwen4IndexOverlayHeader {
+    metadata: Option<HashMap<String, String>>,
+    tensors: HashMap<String, SafeDescriptor>,
+}
+
+fn validate_qwen4_index_overlay_config(config: &super::config::Config) -> Result<()> {
+    if config.num_hidden_layers != QWEN4_INDEX_OVERLAY_NUM_LAYERS
+        || config.hidden_size != QWEN4_INDEX_OVERLAY_HIDDEN_SIZE
+        || config.hc_count != QWEN4_INDEX_OVERLAY_HC_COUNT
+        || config.hc_lowrank != QWEN4_INDEX_OVERLAY_HC_LOWRANK
+        || config.indexer_n_heads != QWEN4_INDEX_OVERLAY_INDEXER_N_HEADS
+        || config.indexer_kv_heads != QWEN4_INDEX_OVERLAY_INDEXER_KV_HEADS
+        || config.indexer_head_dim != QWEN4_INDEX_OVERLAY_INDEXER_HEAD_DIM
+    {
+        return Err(err(format!(
+            "Qwen4 index overlay requires 40-layer Qwen4-35B-A3B geometry \
+             (layers={QWEN4_INDEX_OVERLAY_NUM_LAYERS}, hidden={QWEN4_INDEX_OVERLAY_HIDDEN_SIZE}, \
+             hc_count={QWEN4_INDEX_OVERLAY_HC_COUNT}, hc_lowrank={QWEN4_INDEX_OVERLAY_HC_LOWRANK}, \
+             indexer_n_heads={QWEN4_INDEX_OVERLAY_INDEXER_N_HEADS}, \
+             indexer_kv_heads={QWEN4_INDEX_OVERLAY_INDEXER_KV_HEADS}, \
+             indexer_head_dim={QWEN4_INDEX_OVERLAY_INDEXER_HEAD_DIM}), got \
+             (layers={}, hidden={}, hc_count={}, hc_lowrank={}, indexer_n_heads={}, \
+             indexer_kv_heads={}, indexer_head_dim={})",
+            config.num_hidden_layers,
+            config.hidden_size,
+            config.hc_count,
+            config.hc_lowrank,
+            config.indexer_n_heads,
+            config.indexer_kv_heads,
+            config.indexer_head_dim,
+        )));
+    }
+    if !config.layer_types.is_empty()
+        && (config.layer_types.len() != QWEN4_INDEX_OVERLAY_NUM_LAYERS
+            || config.layer_types.iter().any(|kind| {
+                !matches!(
+                    kind.as_str(),
+                    "linear_attention" | "full_attention" | "qwen_sparse_attention"
+                )
+            }))
+    {
+        return Err(err(
+            "Qwen4 index overlay rejected invalid config.layer_types",
+        ));
+    }
+    let qsa_layers: Vec<usize> = (0..config.num_hidden_layers)
+        .filter(|&layer| !config.linear(layer))
+        .collect();
+    if qsa_layers != QWEN4_INDEX_OVERLAY_QSA_LAYERS {
+        return Err(err(format!(
+            "Qwen4 index overlay requires QSA layers {:?}, got {qsa_layers:?}",
+            QWEN4_INDEX_OVERLAY_QSA_LAYERS
+        )));
+    }
+    Ok(())
+}
+
+fn parse_qwen4_index_overlay_header(header_buf: &[u8]) -> Result<Qwen4IndexOverlayHeader> {
+    struct UniqueStringMap(HashMap<String, String>);
+
+    impl<'de> Deserialize<'de> for UniqueStringMap {
+        fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct MapVisitor;
+            impl<'de> serde::de::Visitor<'de> for MapVisitor {
+                type Value = UniqueStringMap;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a safetensors __metadata__ string map")
+                }
+
+                fn visit_map<M>(self, mut map: M) -> std::result::Result<Self::Value, M::Error>
+                where
+                    M: serde::de::MapAccess<'de>,
+                {
+                    let mut out = HashMap::new();
+                    while let Some((k, v)) = map.next_entry::<String, String>()? {
+                        if out.insert(k.clone(), v).is_some() {
+                            return Err(serde::de::Error::custom(format!(
+                                "Duplicate __metadata__ key '{k}' in Qwen4 index overlay header"
+                            )));
+                        }
+                    }
+                    Ok(UniqueStringMap(out))
+                }
+            }
+            deserializer.deserialize_map(MapVisitor)
+        }
+    }
+
+    struct OverlayHeaderVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OverlayHeaderVisitor {
+        type Value = Qwen4IndexOverlayHeader;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a safetensors JSON header object")
+        }
+
+        fn visit_map<M>(self, mut map: M) -> std::result::Result<Self::Value, M::Error>
+        where
+            M: serde::de::MapAccess<'de>,
+        {
+            let mut metadata = None;
+            let mut tensors = HashMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "__metadata__" {
+                    if metadata.is_some() {
+                        return Err(serde::de::Error::custom(
+                            "Duplicate __metadata__ in Qwen4 index overlay header",
+                        ));
+                    }
+                    metadata = Some(map.next_value::<UniqueStringMap>()?.0);
+                } else {
+                    let desc = map.next_value::<SafeDescriptor>()?;
+                    if tensors.insert(key.clone(), desc).is_some() {
+                        return Err(serde::de::Error::custom(format!(
+                            "Duplicate tensor '{key}' in Qwen4 index overlay header"
+                        )));
+                    }
+                }
+            }
+            Ok(Qwen4IndexOverlayHeader { metadata, tensors })
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(header_buf);
+    let parsed =
+        serde::Deserializer::deserialize_map(&mut de, OverlayHeaderVisitor).map_err(|e| {
+            err(format!(
+                "Invalid Qwen4 index overlay safetensors header: {e}"
+            ))
+        })?;
+    de.end().map_err(|e| {
+        err(format!(
+            "Invalid trailing data in Qwen4 index overlay header: {e}"
+        ))
+    })?;
+    Ok(parsed)
+}
+
+fn validate_overlay_bf16_descriptor(
+    name: &str,
+    desc: &SafeDescriptor,
+    expected_shape: [usize; 2],
+    expected_bytes: u64,
+    data_base: u64,
+    file_len: u64,
+) -> Result<u64> {
+    if desc.dtype != "BF16" {
+        return Err(err(format!(
+            "Qwen4 index overlay tensor '{name}' has dtype '{}', expected \"BF16\"",
+            desc.dtype
+        )));
+    }
+    if desc.shape != expected_shape {
+        return Err(err(format!(
+            "Qwen4 index overlay tensor '{name}' has shape {:?}, expected {expected_shape:?}",
+            desc.shape
+        )));
+    }
+    if desc.data_offsets[1].checked_sub(desc.data_offsets[0]) != Some(expected_bytes) {
+        return Err(err(format!(
+            "Qwen4 index overlay tensor '{name}' has invalid byte span {:?} (expected {expected_bytes} bytes)",
+            desc.data_offsets
+        )));
+    }
+    let abs_start = data_base
+        .checked_add(desc.data_offsets[0])
+        .ok_or_else(|| err(format!("Qwen4 index overlay offset overflow for '{name}'")))?;
+    let abs_end = abs_start.checked_add(expected_bytes).ok_or_else(|| {
+        err(format!(
+            "Qwen4 index overlay end offset overflow for '{name}'"
+        ))
+    })?;
+    if abs_end > file_len {
+        return Err(err(format!(
+            "Qwen4 index overlay tensor '{name}' ends at {abs_end}, beyond file length {file_len}"
+        )));
+    }
+    Ok(abs_start)
+}
+
+fn read_and_validate_qwen4_index_overlay(
+    file: &mut File,
+    canon_path: &Path,
+    len_bytes: [u8; 8],
+    header_buf: &[u8],
+    data_base: u64,
+    file_len: u64,
+    spans: &[(u64, u64, String)],
+) -> Result<(Arc<Vec<u8>>, [u8; 32])> {
+    let total_len = usize::try_from(file_len)
+        .map_err(|_| err("Qwen4 index overlay file length exceeds usize"))?;
+    let expected_payload_len = file_len
+        .checked_sub(data_base)
+        .ok_or_else(|| err("Qwen4 index overlay payload length underflow"))?;
+
+    let mut raw_bytes = Vec::with_capacity(total_len);
+    raw_bytes.extend_from_slice(&len_bytes);
+    raw_bytes.extend_from_slice(header_buf);
+
+    // Bound the read to `expected_payload_len + 1` so both truncation and
+    // concurrent growth past `file_len` fail closed without unbounded growth.
+    let read_cap = expected_payload_len.saturating_add(1);
+    file.take(read_cap)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| {
+            err(format!(
+                "Failed to read Qwen4 index overlay '{}': {e}",
+                canon_path.display()
+            ))
+        })?;
+
+    if raw_bytes.len() as u64 != file_len {
+        return Err(err(format!(
+            "Qwen4 index overlay '{}' changed size or was truncated during verification (read {} of {file_len} bytes)",
+            canon_path.display(),
+            raw_bytes.len()
+        )));
+    }
+
+    // Validate every BF16 weight across all 20 tensor spans directly on the
+    // exact immutable snapshot buffer that serves all subsequent tensor loads.
+    for &(span_start, span_end, ref span_name) in spans {
+        let start = usize::try_from(span_start).map_err(|_| {
+            err(format!(
+                "Qwen4 index overlay span start overflow for '{span_name}'"
+            ))
+        })?;
+        let end = usize::try_from(span_end).map_err(|_| {
+            err(format!(
+                "Qwen4 index overlay span end overflow for '{span_name}'"
+            ))
+        })?;
+        let slice = raw_bytes.get(start..end).ok_or_else(|| {
+            err(format!(
+                "Qwen4 index overlay tensor '{span_name}' span [{start}, {end}) exceeds buffer length {}",
+                raw_bytes.len()
+            ))
+        })?;
+        let (pairs, rem) = slice.as_chunks::<2>();
+        if !rem.is_empty() {
+            return Err(err(format!(
+                "Qwen4 index overlay tensor '{span_name}' has odd byte length"
+            )));
+        }
+        for &[lo, hi] in pairs {
+            let bits = u16::from_le_bytes([lo, hi]);
+            if (bits & 0x7f80) == 0x7f80 {
+                return Err(err(format!(
+                    "Qwen4 index overlay tensor '{span_name}' contains non-finite BF16 weight (bits=0x{bits:04x})"
+                )));
+            }
+        }
+    }
+
+    let overlay_sha256: [u8; 32] = Sha256::digest(&raw_bytes).into();
+    Ok((Arc::new(raw_bytes), overlay_sha256))
 }

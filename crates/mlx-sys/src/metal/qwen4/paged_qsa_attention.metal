@@ -282,6 +282,48 @@ inline bool load_paged_kv(
 //    Grid: (total_rows, num_kv_heads * head_groups, k_splits), TG: (256, 1, 1)
 // ============================================================================
 
+// SIMD-uniform online-softmax single-key update.
+// Callers guarantee `score`, `max_score`, and `sum_exp_score` are uniform
+// across all 32 SIMD lanes, and `max_score` starts at -FLT_MAX (never
+// `-INFINITY`), so `score - max_score` never evaluates `-INF - (-INF)` NaN.
+//   - First finite token (`sum_exp_score == 0`): 0 exp, 0 fma.
+//   - New running max (`score > max_score`):     1 exp, 1 fma per dim.
+//   - Common path (`score <= max_score`):        1 exp, 1 fma per dim
+//     (skips second exp and accumulator rescaling).
+template <int PER_THREAD>
+inline void paged_qsa_online_softmax_update(
+    float score,
+    const thread float (&vreg)[PER_THREAD],
+    thread float (&o)[PER_THREAD],
+    thread float& max_score,
+    thread float& sum_exp_score) {
+  if (score > max_score) {
+    if (sum_exp_score == 0.0f) {
+      max_score = score;
+      sum_exp_score = 1.0f;
+#pragma unroll
+      for (int j = 0; j < PER_THREAD; ++j) {
+        o[j] = vreg[j];
+      }
+    } else {
+      const float factor = fast::exp(max_score - score);
+      max_score = score;
+      sum_exp_score = fma(sum_exp_score, factor, 1.0f);
+#pragma unroll
+      for (int j = 0; j < PER_THREAD; ++j) {
+        o[j] = fma(o[j], factor, vreg[j]);
+      }
+    }
+  } else {
+    const float exp_score = fast::exp(score - max_score);
+    sum_exp_score += exp_score;
+#pragma unroll
+    for (int j = 0; j < PER_THREAD; ++j) {
+      o[j] = fma(exp_score, vreg[j], o[j]);
+    }
+  }
+}
+
 template <typename KV_T, bool IS_INT8>
 inline void paged_qsa_h4_accum_key(
     ulong si,
@@ -314,17 +356,8 @@ inline void paged_qsa_h4_accum_key(
   load_paged_one<KV_T, IS_INT8, 8>(v_pool, v_scales, si, ki, kvreg);
 #pragma unroll
   for (int h = 0; h < 4; ++h) {
-    const float score = scores[h];
-    const float new_max = max(max_score[h], score);
-    const float factor =
-        (sum_exp_score[h] > 0.0f) ? fast::exp(max_score[h] - new_max) : 0.0f;
-    const float exp_score = fast::exp(score - new_max);
-    max_score[h] = new_max;
-    sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      o[h][j] = o[h][j] * factor + exp_score * kvreg[j];
-    }
+    paged_qsa_online_softmax_update<8>(
+        scores[h], kvreg, o[h], max_score[h], sum_exp_score[h]);
   }
 }
 
@@ -619,22 +652,16 @@ inline void paged_qsa_splitk_impl(
             key_pos, kv_head, lane_id, k_pool, v_pool, k_scales, v_scales,
             block_tables, simd_lid, params, kreg, vreg);
       }
-      for (int h = 0; h < HEADS; ++h) {
-        if (!valid) continue;
-        U score = 0.0f;
+      if (valid) {
+        for (int h = 0; h < HEADS; ++h) {
+          U score = 0.0f;
 #pragma unroll
-        for (int j = 0; j < PER_THREAD; ++j) {
-          score += q[h][j] * kreg[j];
-        }
-        score = simd_sum(score);
-        U new_max = max(max_score[h], score);
-        U factor = (sum_exp_score[h] > 0.0f) ? fast::exp(max_score[h] - new_max) : U(0);
-        U exp_score = fast::exp(score - new_max);
-        max_score[h] = new_max;
-        sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
-#pragma unroll
-        for (int j = 0; j < PER_THREAD; ++j) {
-          o[h][j] = o[h][j] * factor + exp_score * vreg[j];
+          for (int j = 0; j < PER_THREAD; ++j) {
+            score += q[h][j] * kreg[j];
+          }
+          score = simd_sum(score);
+          paged_qsa_online_softmax_update<PER_THREAD>(
+              score, vreg, o[h], max_score[h], sum_exp_score[h]);
         }
       }
     }
@@ -661,22 +688,16 @@ inline void paged_qsa_splitk_impl(
             key_pos, kv_head, lane_id, k_pool, v_pool, k_scales, v_scales,
             block_tables, simd_lid, params, kreg, vreg);
       }
-      for (int h = 0; h < HEADS; ++h) {
-        if (!valid) continue;
-        U score = 0.0f;
+      if (valid) {
+        for (int h = 0; h < HEADS; ++h) {
+          U score = 0.0f;
 #pragma unroll
-        for (int j = 0; j < PER_THREAD; ++j) {
-          score += q[h][j] * kreg[j];
-        }
-        score = simd_sum(score);
-        U new_max = max(max_score[h], score);
-        U factor = (sum_exp_score[h] > 0.0f) ? fast::exp(max_score[h] - new_max) : U(0);
-        U exp_score = fast::exp(score - new_max);
-        max_score[h] = new_max;
-        sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
-#pragma unroll
-        for (int j = 0; j < PER_THREAD; ++j) {
-          o[h][j] = o[h][j] * factor + exp_score * vreg[j];
+          for (int j = 0; j < PER_THREAD; ++j) {
+            score += q[h][j] * kreg[j];
+          }
+          score = simd_sum(score);
+          paged_qsa_online_softmax_update<PER_THREAD>(
+              score, vreg, o[h], max_score[h], sum_exp_score[h]);
         }
       }
     }
@@ -702,15 +723,8 @@ inline void paged_qsa_splitk_impl(
               score += q[h][j] * kreg[j];
             }
             score = simd_sum(score);
-            U new_max = max(max_score[h], score);
-            U factor = (sum_exp_score[h] > 0.0f) ? fast::exp(max_score[h] - new_max) : U(0);
-            U exp_score = fast::exp(score - new_max);
-            max_score[h] = new_max;
-            sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
-#pragma unroll
-            for (int j = 0; j < PER_THREAD; ++j) {
-              o[h][j] = o[h][j] * factor + exp_score * vreg[j];
-            }
+            paged_qsa_online_softmax_update<PER_THREAD>(
+                score, vreg, o[h], max_score[h], sum_exp_score[h]);
           }
         }
       }
@@ -1008,27 +1022,18 @@ inline void paged_qsa_attention_impl(
 
   if (is_dense) {
     for (int key_pos = int(simd_gid); key_pos < query_end; key_pos += BN) {
-      const bool valid = load_paged_kv<KV_T, IS_INT8, D_SIZE, qk_per_thread>(
-          key_pos, kv_head, lane_id, k_pool, v_pool, k_scales, v_scales,
-          block_tables, simd_lid, params, kreg, vreg);
+      if (!load_paged_kv<KV_T, IS_INT8, D_SIZE, qk_per_thread>(
+              key_pos, kv_head, lane_id, k_pool, v_pool, k_scales, v_scales,
+              block_tables, simd_lid, params, kreg, vreg)) {
+        continue;
+      }
       for (int h = 0; h < HEADS; ++h) {
-        U score = -3.4028234663852886e38f;
-        if (valid) {
-          score = 0;
-          for (int j = 0; j < qk_per_thread; ++j) score += q[h][j] * kreg[j];
-          score = simd_sum(score);
-        }
-        U new_max = max(max_score[h], score);
-        U factor = fast::exp(max_score[h] - new_max);
-        U exp_score = valid ? fast::exp(score - new_max) : U(0);
-        max_score[h] = new_max;
-        sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
-        if (valid) {
-          for (int j = 0; j < v_per_thread; ++j)
-            o[h][j] = o[h][j] * factor + exp_score * vreg[j];
-        } else {
-          for (int j = 0; j < v_per_thread; ++j) o[h][j] *= factor;
-        }
+        U score = 0;
+#pragma unroll
+        for (int j = 0; j < qk_per_thread; ++j) score += q[h][j] * kreg[j];
+        score = simd_sum(score);
+        paged_qsa_online_softmax_update<v_per_thread>(
+            score, vreg, o[h], max_score[h], sum_exp_score[h]);
       }
     }
   } else {
@@ -1048,24 +1053,14 @@ inline void paged_qsa_attention_impl(
             key_pos, kv_head, lane_id, k_pool, v_pool, k_scales, v_scales,
             block_tables, simd_lid, params, kreg, vreg);
       }
+      if (!valid) continue;
       for (int h = 0; h < HEADS; ++h) {
-        U score = -3.4028234663852886e38f;
-        if (valid) {
-          score = 0;
-          for (int j = 0; j < qk_per_thread; ++j) score += q[h][j] * kreg[j];
-          score = simd_sum(score);
-        }
-        U new_max = max(max_score[h], score);
-        U factor = fast::exp(max_score[h] - new_max);
-        U exp_score = valid ? fast::exp(score - new_max) : U(0);
-        max_score[h] = new_max;
-        sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
-        if (valid) {
-          for (int j = 0; j < v_per_thread; ++j)
-            o[h][j] = o[h][j] * factor + exp_score * vreg[j];
-        } else {
-          for (int j = 0; j < v_per_thread; ++j) o[h][j] *= factor;
-        }
+        U score = 0;
+#pragma unroll
+        for (int j = 0; j < qk_per_thread; ++j) score += q[h][j] * kreg[j];
+        score = simd_sum(score);
+        paged_qsa_online_softmax_update<v_per_thread>(
+            score, vreg, o[h], max_score[h], sum_exp_score[h]);
       }
     }
 
@@ -1077,15 +1072,11 @@ inline void paged_qsa_attention_impl(
               block_tables, simd_lid, params, kreg, vreg)) {
         for (int h = 0; h < HEADS; ++h) {
           U score = 0;
+#pragma unroll
           for (int j = 0; j < qk_per_thread; ++j) score += q[h][j] * kreg[j];
           score = simd_sum(score);
-          U new_max = max(max_score[h], score);
-          U factor = fast::exp(max_score[h] - new_max);
-          U exp_score = fast::exp(score - new_max);
-          max_score[h] = new_max;
-          sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
-          for (int j = 0; j < v_per_thread; ++j)
-            o[h][j] = o[h][j] * factor + exp_score * vreg[j];
+          paged_qsa_online_softmax_update<v_per_thread>(
+              score, vreg, o[h], max_score[h], sum_exp_score[h]);
         }
       }
     }
@@ -1099,10 +1090,11 @@ inline void paged_qsa_attention_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    U lane_max = max_scores[simd_lid];
-    U new_max = simd_max(lane_max);
-    U factor = fast::exp(lane_max - new_max);
-    U total_sum = simd_sum(sum_exp_scores[simd_lid] * factor);
+    const U lane_l = sum_exp_scores[simd_lid];
+    const U lane_m = (lane_l > U(0)) ? max_scores[simd_lid] : -3.4028234663852886e38f;
+    const U new_max = simd_max(lane_m);
+    const U factor = (lane_l > U(0)) ? fast::exp(lane_m - new_max) : U(0);
+    const U total_sum = simd_sum(lane_l * factor);
 
     for (int i = 0; i < v_per_thread; ++i) {
       outputs[simd_lid * BD + simd_gid] = o[h][i];

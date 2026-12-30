@@ -1573,6 +1573,56 @@ pub fn paged_qsa_attention_batch(
     }
 }
 
+/// Same as [`paged_qsa_attention_batch`], passing an explicit `logical_max_pages`
+/// width hint (`0` = use `block_tables.shape(1)`) so padded row-contiguous shared
+/// block tables keep exact split-K dispatch parity with exact-width dense tables.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn paged_qsa_attention_batch_with_logical_pages(
+    queries: &MxArray,
+    k_pool: &MxArray,
+    v_pool: &MxArray,
+    k_scales: &MxArray,
+    v_scales: &MxArray,
+    block_tables: &MxArray,
+    row_to_lane: &MxArray,
+    query_ends: &MxArray,
+    selected_blocks: &MxArray,
+    dense_mode: &MxArray,
+    scale: f32,
+    page_size: usize,
+    block_size: usize,
+    logical_max_pages: usize,
+) -> Result<Option<MxArray>> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if FORCE_PAGED_QSA_BATCH_DECLINE.with(std::cell::Cell::get) {
+        return Ok(None);
+    }
+    let raw = unsafe {
+        sys::mlx_qwen4_paged_qsa_attention_batch_strided(
+            queries.as_raw_ptr(),
+            k_pool.as_raw_ptr(),
+            v_pool.as_raw_ptr(),
+            k_scales.as_raw_ptr(),
+            v_scales.as_raw_ptr(),
+            block_tables.as_raw_ptr(),
+            row_to_lane.as_raw_ptr(),
+            query_ends.as_raw_ptr(),
+            selected_blocks.as_raw_ptr(),
+            dense_mode.as_raw_ptr(),
+            scale,
+            page_size as i32,
+            block_size as i32,
+            logical_max_pages.min(i32::MAX as usize) as i32,
+        )
+    };
+    if raw.is_null() {
+        Ok(None)
+    } else {
+        MxArray::from_handle(raw, "Qwen4 batched paged QSA attention").map(Some)
+    }
+}
+
 /// AOT batched paged QSA tree attention (`mlx_qwen4_paged_qsa_attention_tree_batch`):
 /// reads directly from token-major KV pools (`int8` with scales or `bf16`) with
 /// per-row tree ancestor bitmasks (`tree_ancestors`) and tree anchors (`tree_anchors`).
@@ -1736,6 +1786,110 @@ pub fn paged_indexer_select_dual(
         MxArray::from_handle(out_resident, "Qwen4 paged indexer select dual resident")?,
         MxArray::from_handle(out_all, "Qwen4 paged indexer select dual all")?,
     )))
+}
+
+/// Dual-output AOT paged QSA indexer select with optional in-place cache-hit
+/// residency bonus on `sel_all` (`mlx_qwen4_paged_indexer_select_dual_biased`).
+///
+/// `sel_resident` (output 0) is ALWAYS selected from raw unbiased scores.
+/// When `residency_bonus == 0.0`, delegates directly to
+/// [`paged_indexer_select_dual`] with zero extra dispatches or barriers.
+/// Returns `Ok(None)` when `residency_bonus` is negative or non-finite, or when
+/// Metal / the bias AOT kernel is unavailable.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn paged_indexer_select_dual_with_bonus(
+    iq_rot: &MxArray,
+    plane: &MxArray,
+    block_tables: &MxArray,
+    row_to_lane: &MxArray,
+    nb_per_row: &MxArray,
+    resident_bits: &MxArray,
+    topk: usize,
+    max_blocks: usize,
+    residency_bonus: f32,
+) -> Result<Option<(MxArray, MxArray)>> {
+    if !residency_bonus.is_finite() || residency_bonus < 0.0 {
+        return Ok(None);
+    }
+    if residency_bonus == 0.0 {
+        return paged_indexer_select_dual(
+            iq_rot,
+            plane,
+            block_tables,
+            row_to_lane,
+            nb_per_row,
+            resident_bits,
+            topk,
+            max_blocks,
+        );
+    }
+    let (mut out_resident, mut out_all) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let ok = unsafe {
+        sys::mlx_qwen4_paged_indexer_select_dual_biased(
+            iq_rot.as_raw_ptr(),
+            plane.as_raw_ptr(),
+            block_tables.as_raw_ptr(),
+            row_to_lane.as_raw_ptr(),
+            nb_per_row.as_raw_ptr(),
+            resident_bits.as_raw_ptr(),
+            topk as i32,
+            max_blocks as i32,
+            residency_bonus,
+            &mut out_resident,
+            &mut out_all,
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    Ok(Some((
+        MxArray::from_handle(
+            out_resident,
+            "Qwen4 paged indexer select dual biased resident",
+        )?,
+        MxArray::from_handle(out_all, "Qwen4 paged indexer select dual biased all")?,
+    )))
+}
+
+/// Resident-only AOT paged QSA indexer select
+/// (`mlx_qwen4_paged_indexer_select_resident_only`): scores ONLY resident blocks
+/// (skipping cold 32-block tiles and cold 4-block nibbles with zero page/key
+/// loads) and returns ascending `sel_resident [M, topk]` Int32 matching
+/// `paged_indexer_select_dual(...).0` bit-for-bit.
+///
+/// Supports both BF16 and uint8 FP8 E4M3FN index planes, as well as 1D
+/// `[res_words]` and 2D `[num_lanes, lane_res_words]` `resident_bits`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn paged_indexer_select_resident_only(
+    iq_rot: &MxArray,
+    plane: &MxArray,
+    block_tables: &MxArray,
+    row_to_lane: &MxArray,
+    nb_per_row: &MxArray,
+    resident_bits: &MxArray,
+    topk: usize,
+    max_blocks: usize,
+) -> Result<Option<MxArray>> {
+    let mut out_resident = std::ptr::null_mut();
+    let ok = unsafe {
+        sys::mlx_qwen4_paged_indexer_select_resident_only(
+            iq_rot.as_raw_ptr(),
+            plane.as_raw_ptr(),
+            block_tables.as_raw_ptr(),
+            row_to_lane.as_raw_ptr(),
+            nb_per_row.as_raw_ptr(),
+            resident_bits.as_raw_ptr(),
+            topk as i32,
+            max_blocks as i32,
+            &mut out_resident,
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    MxArray::from_handle(out_resident, "Qwen4 paged indexer select resident only").map(Some)
 }
 
 /// Fused 1-TG-per-row Metal Regime 3 sparse tree top-k merge (`mlx_qwen4_merge_sparse_tree_topk`)
@@ -3386,6 +3540,61 @@ pub fn paged_qsa_attention_gated_batch(
             block_size as i32,
             gate_buf.as_raw_ptr(),
             gate_mode,
+        )
+    };
+    if raw.is_null() {
+        Ok(None)
+    } else {
+        MxArray::from_handle(raw, "Qwen4 batched paged QSA gated attention").map(Some)
+    }
+}
+
+/// Same as [`paged_qsa_attention_gated_batch`], passing an explicit
+/// `logical_max_pages` width hint (`0` = use `block_tables.shape(1)`) so padded
+/// row-contiguous shared block tables keep exact split-K dispatch parity with
+/// exact-width dense tables.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn paged_qsa_attention_gated_batch_with_logical_pages(
+    queries: &MxArray,
+    k_pool: &MxArray,
+    v_pool: &MxArray,
+    k_scales: &MxArray,
+    v_scales: &MxArray,
+    block_tables: &MxArray,
+    row_to_lane: &MxArray,
+    query_ends: &MxArray,
+    selected_blocks: &MxArray,
+    dense_mode: &MxArray,
+    scale: f32,
+    page_size: usize,
+    block_size: usize,
+    gate_buf: &MxArray,
+    gate_mode: i32,
+    logical_max_pages: usize,
+) -> Result<Option<MxArray>> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if FORCE_PAGED_QSA_BATCH_DECLINE.with(std::cell::Cell::get) {
+        return Ok(None);
+    }
+    let raw = unsafe {
+        sys::mlx_qwen4_paged_qsa_attention_gated_batch_strided(
+            queries.as_raw_ptr(),
+            k_pool.as_raw_ptr(),
+            v_pool.as_raw_ptr(),
+            k_scales.as_raw_ptr(),
+            v_scales.as_raw_ptr(),
+            block_tables.as_raw_ptr(),
+            row_to_lane.as_raw_ptr(),
+            query_ends.as_raw_ptr(),
+            selected_blocks.as_raw_ptr(),
+            dense_mode.as_raw_ptr(),
+            scale,
+            page_size as i32,
+            block_size as i32,
+            gate_buf.as_raw_ptr(),
+            gate_mode,
+            logical_max_pages.min(i32::MAX as usize) as i32,
         )
     };
     if raw.is_null() {

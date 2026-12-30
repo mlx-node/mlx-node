@@ -525,17 +525,24 @@ class KvStoreWindowTailBatched final : public fast::Custom {
 
 // The pooled index keys of complete blocks into a page pool's index plane
 // (Splash `block_indexer_pool` through `indexer_index_keys`): row r goes to
-// plane row `slots[r]` of the `[blocks * index_rows, dim]` 2-byte (bf16 or
-// f16) plane, in place: the kernel copies element bits. Inputs: plane, rows `[n, dim]`, int32 slots `[n]`. The output
-// aliases the plane.
+// plane row `slots[r]` of the `[blocks * index_rows, dim]` plane, in place:
+//   - 2-byte plane (bf16 or f16) with matching rows: copies element bits.
+//   - 1-byte plane (uint8 FP8 E4M3FN) with bf16 rows: round-to-nearest-even
+//     FP8 E4M3FN encode (clamp [-448, 448], NaN -> 0x00, zero -> 0x00).
+// Inputs: plane, rows `[n, dim]`, int32 slots `[n]`. The output aliases the
+// plane.
 class PagedIndexStore final : public fast::Custom {
  public:
-  explicit PagedIndexStore(Stream stream)
+  explicit PagedIndexStore(Stream stream, bool is_fp8 = false)
       : Custom(stream, [](std::vector<array>) -> std::vector<array> {
           throw std::runtime_error("PagedIndexStore has no fallback");
-        }) {}
+        }),
+        is_fp8_(is_fp8) {}
   DEFINE_NAME(PagedIndexStore)
-  bool is_equivalent(const Primitive&) const override { return true; }
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const PagedIndexStore*>(&other);
+    return rhs && rhs->is_fp8_ == is_fp8_;
+  }
   std::vector<Shape> output_shapes(const std::vector<array>& in) override {
     return {in[0].shape()};
   }
@@ -546,20 +553,62 @@ class PagedIndexStore final : public fast::Custom {
     const auto& plane = in[0];
     const auto& rows = in[1];
     const auto& slots = in[2];
-    const int64_t capacity = plane.size() / rows.shape(1);
-    const int32_t* ids = slots.data<int32_t>();
-    for (size_t i = 0; i < slots.size(); ++i) {
-      if (ids[i] < 0 || ids[i] >= capacity) {
-        throw std::invalid_argument(
-            "PagedIndexStore: an index slot lies outside the plane");
+    const bool is_fp8 = (plane.dtype() == uint8);
+    if (is_fp8 && rows.dtype() != bfloat16) {
+      throw std::invalid_argument(
+          "PagedIndexStore: uint8 FP8 plane requires bfloat16 rows");
+    }
+    const uint32_t dim = static_cast<uint32_t>(rows.shape(1));
+    const uint32_t count = static_cast<uint32_t>(rows.shape(0));
+    if (count > 0u && dim == 0u) {
+      throw std::invalid_argument(
+          "PagedIndexStore: non-empty rows with dim == 0");
+    }
+    if (count > 0u) {
+      const int64_t capacity = static_cast<int64_t>(plane.size()) / dim;
+      const int32_t* ids = slots.data<int32_t>();
+      for (size_t i = 0; i < slots.size(); ++i) {
+        if (ids[i] < 0 || ids[i] >= capacity) {
+          throw std::invalid_argument(
+              "PagedIndexStore: an index slot lies outside the plane");
+        }
       }
     }
     out[0].copy_shared_buffer(plane);
+    if (count == 0u || dim == 0u) {
+      return;
+    }
     auto& device = metal::device(stream().device);
     auto* library = device.get_library("mlx_node_paged_index_store", [] {
       return std::string(R"(
 #include <metal_stdlib>
 using namespace metal;
+
+inline uint8_t qwen4_fp8_e4m3_encode(float v) {
+  const uint32_t fp8_max = 543u << 21u;
+  const uint32_t denorm_mask = 141u << 23u;
+  uint32_t f_bits = as_type<uint32_t>(v);
+  const uint32_t sign = f_bits & 0x80000000u;
+  f_bits ^= sign;
+  if (f_bits > 0x7F800000u) {
+    return 0x00u;
+  }
+  uint8_t bits;
+  if (f_bits >= fp8_max) {
+    bits = 0x7Eu;
+  } else if (f_bits < (121u << 23u)) {
+    f_bits = as_type<uint32_t>(
+        as_type<float>(f_bits) + as_type<float>(denorm_mask));
+    bits = static_cast<uint8_t>(f_bits - denorm_mask);
+  } else {
+    const uint8_t mant_odd = static_cast<uint8_t>((f_bits >> 20u) & 1u);
+    f_bits += (static_cast<uint32_t>(7 - 127) << 23u) + 0x7FFFFu;
+    f_bits += mant_odd;
+    bits = static_cast<uint8_t>(f_bits >> 20u);
+  }
+  return (bits == 0u) ? 0x00u : static_cast<uint8_t>(bits | (sign >> 24u));
+}
+
 [[kernel]] void mlx_node_paged_index_store(
     device ushort* plane [[buffer(0)]],
     const device ushort* rows [[buffer(1)]],
@@ -570,19 +619,33 @@ using namespace metal;
   if (i >= count * dim) return;
   plane[ulong(slots[i / dim]) * dim + i % dim] = rows[i];
 }
+
+[[kernel]] void mlx_node_paged_index_store_fp8(
+    device uchar* plane [[buffer(0)]],
+    const device bfloat* rows [[buffer(1)]],
+    const device int* slots [[buffer(2)]],
+    constant uint& dim [[buffer(3)]],
+    constant uint& count [[buffer(4)]],
+    uint i [[thread_position_in_grid]]) {
+  if (ulong(i) >= ulong(count) * ulong(dim)) return;
+  const uint r = i / dim;
+  const uint d = i % dim;
+  plane[ulong(slots[r]) * ulong(dim) + ulong(d)] =
+      qwen4_fp8_e4m3_encode(float(rows[i]));
+}
 )");
     });
     auto& encoder = metal::get_command_encoder(stream());
-    encoder.set_compute_pipeline_state(
-        device.get_kernel("mlx_node_paged_index_store", library));
+    const char* kernel_name = is_fp8
+        ? "mlx_node_paged_index_store_fp8"
+        : "mlx_node_paged_index_store";
+    encoder.set_compute_pipeline_state(device.get_kernel(kernel_name, library));
     // Bind persistent index plane in-place without charging full pool size to
     // CommandEncoder::buffer_sizes_, while preserving intra-encoder WAW/WAR/RAW
     // barriers (`prev_outputs_` & `prev_inputs_`), cross-CB fences, and residency.
     bind_inplace_output(encoder, out[0], 0);
     encoder.set_input_array(rows, 1);
     encoder.set_input_array(slots, 2);
-    const uint32_t dim = rows.shape(1);
-    const uint32_t count = rows.shape(0);
     encoder.set_bytes(dim, 3);
     encoder.set_bytes(count, 4);
     encoder.dispatch_threads(MTL::Size(size_t(dim) * count, 1, 1),
@@ -592,6 +655,9 @@ using namespace metal;
                          const std::vector<int>&, const std::vector<array>&) override {
     throw std::runtime_error("PagedIndexStore is inference-only");
   }
+
+ private:
+  bool is_fp8_;
 };
 
 // Mirrors `Q4KEmbedParams` in `q4k_embed.metal.inc`.
@@ -1313,10 +1379,11 @@ extern "C" bool mlx_kv_store_window_tail_batched(
 #endif
 }
 
-// Store `rows` (`[n, dim]`, the plane's dtype) into the index plane `plane`
-// (bf16 or f16, its last axis `dim`) at plane rows `slots` (int32 `[n]`), in
-// place. `out` receives the plane handle to adopt (same buffer). False
-// (message on stderr) without Metal or on a contract violation.
+// Store `rows` (`[n, dim]`) into the index plane `plane` (bf16/f16 with
+// matching rows, or uint8 FP8 E4M3FN with bf16 rows; its last axis `dim`) at
+// plane rows `slots` (int32 `[n]`), in place. `out` receives the plane handle
+// to adopt (same buffer). False (message on stderr) without Metal or on a
+// contract violation.
 extern "C" bool mlx_paged_index_store(mlx_array* plane, mlx_array* rows,
                                       mlx_array* slots, mlx_array** out) {
   if (out) *out = nullptr;
@@ -1328,19 +1395,22 @@ extern "C" bool mlx_paged_index_store(mlx_array* plane, mlx_array* rows,
     const auto& p = *reinterpret_cast<array*>(plane);
     const auto r = contiguous(*reinterpret_cast<array*>(rows));
     const auto& s = *reinterpret_cast<array*>(slots);
+    const bool is_fp8 = (p.dtype() == uint8 && r.dtype() == bfloat16);
+    const bool is_16bit =
+        ((p.dtype() == bfloat16 || p.dtype() == float16) &&
+         r.dtype() == p.dtype());
     if (!metal::is_available() || !(default_device() == Device::gpu) ||
-        (p.dtype() != bfloat16 && p.dtype() != float16) ||
-        r.dtype() != p.dtype() || r.ndim() != 2 ||
+        (!is_fp8 && !is_16bit) || r.ndim() != 2 ||
         p.ndim() < 2 || p.shape(p.ndim() - 1) != r.shape(1) || s.ndim() != 1 ||
         s.dtype() != int32 || s.shape(0) != r.shape(0) ||
         !p.flags().row_contiguous || p.offset() != 0) {
       throw std::invalid_argument(
-          "a bf16 or f16 plane, [n, dim] rows of its dtype and int32 [n] "
-          "slots");
+          "a bf16/f16 plane (matching rows) or uint8 FP8 plane (bf16 rows), "
+          "[n, dim] rows, and int32 [n] slots");
     }
     auto outputs = array::make_arrays(
         {p.shape()}, {p.dtype()},
-        std::make_shared<PagedIndexStore>(default_stream(Device::gpu)),
+        std::make_shared<PagedIndexStore>(default_stream(Device::gpu), is_fp8),
         {p, r, s});
     *out = reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
     return true;

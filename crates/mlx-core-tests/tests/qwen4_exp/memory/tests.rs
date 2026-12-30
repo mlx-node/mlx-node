@@ -1393,3 +1393,52 @@ fn metal_sparse_qsa_prefill_supported_matches_metallib_and_gates_scratch() {
         });
     });
 }
+
+/// `live_state_room` stays positive under 4+ active subagents while the live
+/// KV pool is small, preserves 1:1 linearity in `dynamic_budget_bytes` and
+/// `-held`, and leaves static `memory::state_room` unchanged.
+#[test]
+fn live_state_room_stays_positive_under_four_subagents_with_small_live_pool() {
+    let c = flash_next_config();
+    let pool_small = PoolCharge {
+        total_blocks: 64,
+        max_blocks: 8_192,
+        physical_block_bytes: 423_936,
+        growth_copy_bytes: 64 * 423_936 / 12,
+    };
+    let pool_full = PoolCharge {
+        total_blocks: 8_192,
+        max_blocks: 8_192,
+        physical_block_bytes: 423_936,
+        growth_copy_bytes: 0,
+    };
+    let held_4_rows = 4 * row_state_bytes(&c);
+    let transient = 5_746_196_480u64;
+    let tight_dynamic = transient + pool_full.bytes() + 2 * row_state_bytes(&c);
+    assert_eq!(
+        state_room(tight_dynamic, transient, &pool_small, held_4_rows),
+        0,
+        "legacy static state_room must remain unchanged and charge max_blocks"
+    );
+    let live_room = live_state_room(tight_dynamic, transient, &pool_small, held_4_rows);
+    assert!(
+        live_room > 2u64 << 30,
+        "live_state_room with small live pool must stay generously positive under 4 subagents (got {live_room} B)"
+    );
+    let delta = 123_456_789u64;
+    assert_eq!(
+        live_state_room(tight_dynamic + delta, transient, &pool_small, held_4_rows),
+        live_room + delta,
+        "live_state_room must remain 1:1 linear in dynamic_budget_bytes"
+    );
+    assert_eq!(
+        live_state_room(tight_dynamic, transient, &pool_small, held_4_rows + delta),
+        live_room - delta,
+        "live_state_room must remain 1:1 linear in -held"
+    );
+    assert_eq!(
+        live_state_room(tight_dynamic, transient, &pool_full, row_state_bytes(&c)),
+        state_room(tight_dynamic, transient, &pool_full, row_state_bytes(&c)),
+        "at total_blocks == max_blocks, live_state_room matches state_room"
+    );
+}

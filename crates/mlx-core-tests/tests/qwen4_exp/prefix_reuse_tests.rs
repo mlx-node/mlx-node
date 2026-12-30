@@ -1590,3 +1590,83 @@ fn prefix_match_source_tracks_none_warm_live_ram_state_and_ssd_state() {
     assert_eq!(p_ssd.effective_cached_prefix_len(), 96);
     assert_eq!(p_ssd.prefix_match_source(), Some("ssd_state"));
 }
+
+/// `Inner::state_room()` and `Inner::projected_state_room_excluding()` use
+/// `live_state_room` so 4+ active subagents retain positive state room while
+/// the live KV pool is small, preserve 1:1 linearity in `dynamic_budget_bytes`
+/// and `-held`, and `reclaim_prefix_states_for_pool_growth` trims RAM prefix
+/// states ahead of pool growth.
+#[test]
+fn inner_live_state_room_stays_positive_under_four_subagents_and_pre_grow_trims() {
+    use mlx_core::engine::memory_plan::MemoryPlan;
+    use mlx_core::models::qwen4_exp::paged;
+
+    let _host = memory::scoped_fixture_host();
+    let mut inner = reuse_inner();
+    let cfg = inner.decoder.config.clone();
+    inner.decoder.paged = Some(paged::create_with_blocks(&cfg, 8, 64).unwrap());
+    let phys = inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .bytes_per_block()
+        .unwrap();
+    let row = memory::row_state_bytes(&cfg);
+
+    let a = prompt(100, 1);
+    let _ = turn(&mut inner, 1, &a);
+    finish(&mut inner);
+    for seq in 2..=4u32 {
+        inner.activate_paged_seq(seq).unwrap();
+    }
+    assert_eq!(
+        inner.rows.len() + usize::from(inner.active_seq.is_some()),
+        4
+    );
+    let stored_bytes = inner.prefix_states.bytes();
+    assert!(stored_bytes > 0);
+
+    let transient = memory::prefill_scratch(
+        &cfg,
+        inner.decoder.prefill_chunk_size,
+        inner.decoder.context_window,
+    );
+    let full_layers = load_plan::full_attention_layers(&cfg).max(1) as u64;
+    let live_pool_charge = memory::PoolCharge {
+        total_blocks: 8,
+        max_blocks: 64,
+        physical_block_bytes: phys,
+        growth_copy_bytes: 8 * phys / full_layers,
+    };
+    let max_pool_bytes = 64 * phys;
+    let margin = stored_bytes + 4096;
+    let dynamic_for_live = transient + live_pool_charge.bytes() + 4 * row + margin;
+    assert!(
+        dynamic_for_live < transient + max_pool_bytes + 4 * row,
+        "fixture dynamic budget must be below worst-case max_blocks + 4 rows"
+    );
+    inner.memory_plan = MemoryPlan::with_dynamic(dynamic_for_live);
+    assert_eq!(
+        inner.state_room(),
+        margin,
+        "Inner::state_room() must stay positive and exact under 4 active subagents"
+    );
+    assert_eq!(
+        inner.projected_state_room_excluding(&[2]),
+        margin + row,
+        "projected_state_room_excluding must preserve 1:1 linearity in -held"
+    );
+    assert_eq!(
+        memory::state_room(dynamic_for_live, transient, &live_pool_charge, 4 * row),
+        0,
+        "legacy static memory::state_room remains unchanged"
+    );
+
+    let freed = inner.reclaim_prefix_states_for_pool_growth(32);
+    assert!(
+        freed > 0,
+        "reclaim_prefix_states_for_pool_growth must reclaim RAM prefix states ahead of pool growth"
+    );
+    assert_eq!(inner.prefix_states.bytes(), 0);
+}

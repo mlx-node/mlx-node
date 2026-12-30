@@ -30,18 +30,18 @@ pub mod weights;
 
 pub const MAX_PREFILL_CHUNK: usize = 1024;
 /// Default sequences the continuous-batching scheduler runs at once on
-/// `<= 64 GiB` hosts, non-Metal backends, and bounded test fixtures.
+/// `< 64 GiB` hosts, non-Metal backends, and bounded test fixtures.
 pub const LANES: usize = 4;
 
 /// Maximum concurrent sequences supported across Qwen4 Metal kernels,
-/// `DraftSlot`, and `WaveCostModel` (unlocked on `>= 96 GiB` Metal hosts
+/// `DraftSlot`, and `WaveCostModel` (unlocked on `>= 64 GiB` Metal hosts
 /// when memory headroom supports it, or via `MLX_QWEN4_MAX_LANES`).
 pub const MAX_LANES: usize = 8;
 
-/// Host physical RAM threshold (`96 GiB`) from which Metal Qwen4 loads unlock
+/// Host physical RAM threshold (`64 GiB`) from which Metal Qwen4 loads unlock
 /// up to [`MAX_LANES`] (`8`) concurrent scheduler lanes when the memory plan
 /// headroom comfortably supports them.
-pub const HIGH_RAM_LANES_PHYSICAL_BYTES: u64 = 96 << 30;
+pub const HIGH_RAM_LANES_PHYSICAL_BYTES: u64 = 64 << 30;
 
 /// Optional explicit override for Qwen4's concurrent lane ceiling via
 /// `MLX_QWEN4_MAX_LANES` (positive integer, clamped to `1..=MAX_LANES`).
@@ -58,8 +58,8 @@ pub(crate) fn env_max_lanes() -> Option<usize> {
 ///   on Metal (`metal_only == true`), or `1..=LANES` (`4`) on non-Metal
 ///   backends (CUDA/CPU) where multi-lane `VerifyTree` and CUDA GDN cap at
 ///   [`LANES`].
-/// - On Metal (`metal_only == true`) with `>= 96 GiB` physical RAM: [`MAX_LANES`] (`8`).
-/// - Otherwise (`<= 64 GiB` hosts, unreadable RAM, CUDA, CPU): [`LANES`] (`4`).
+/// - On Metal (`metal_only == true`) with `>= 64 GiB` physical RAM: [`MAX_LANES`] (`8`).
+/// - Otherwise (`< 64 GiB` hosts, unreadable RAM, CUDA, CPU): [`LANES`] (`4`).
 pub fn lane_ceiling_for(
     physical_bytes: Option<u64>,
     metal_only: bool,
@@ -470,6 +470,14 @@ pub struct Inner {
     pub wired: Option<Arc<crate::stream::WiredResidency>>,
     /// Stored states for warm prefix reuse and the running turns' points.
     pub prefix_states: prefix_state::States,
+    /// Bounded RAM store of recurrent `prefix_state::Cell`s paired with sealed
+    /// 1,024-token content-addressed slabs inside multi-sequence `SsdKvPool`.
+    pub ssd_prefix_cells: paged::SsdPrefixCellStore,
+    /// Sequences whose current turn opted out of prefix-cache reuse/publication
+    /// (`reuse_cache = false`), suppressing `SsdKvPool` slab sealing, recurrent
+    /// `Cell` publication, and promotion slab sealing until turn end/release.
+    pub ssd_kv_no_publish_seqs:
+        std::collections::HashSet<crate::transformer::paged_kv_cache_adapter::SeqId>,
     /// Active layer-sliced resumable prefill runs paused across ~100ms budgets.
     pub prefill_runs: std::collections::HashMap<u32, decoder::ResumablePrefill>,
     /// The stored states' disk tier; `None` when it is off.
@@ -679,6 +687,10 @@ impl Inner {
                 .prefix_states
                 .note_turns_closed(std::time::Instant::now());
             disk.set_wake_at(Some(due));
+        } else if self.decoder.ssd_kv.is_some() && self.ssd_kv_owner.is_none() {
+            let _ = self
+                .prefix_states
+                .note_turns_closed(std::time::Instant::now());
         }
     }
     /// The bytes of this model the host holds that its ledgers count: the
@@ -702,6 +714,7 @@ impl Inner {
             .ledgered_bytes()
             .saturating_add(pool)
             .saturating_add(self.prefix_states.bytes())
+            .saturating_add(self.ssd_prefix_cells.bytes())
             .saturating_add(self.prefix_states.live_draft_windows_bytes())
             .saturating_add(self.draft_bytes_held());
         // Cap against the process's actual physical footprint on macOS so
@@ -1253,6 +1266,8 @@ impl ChatBackend for Inner {
             self.prefill_runs.clear();
             self.reset_all_draft_lanes();
             self.prefix_states.reset(self.disk.is_some());
+            self.ssd_prefix_cells.clear();
+            self.ssd_kv_no_publish_seqs.clear();
             if let Some(disk) = &mut self.disk {
                 disk.reset();
             }
@@ -1273,6 +1288,9 @@ impl ChatBackend for Inner {
             self.decoder.weights.trim_idle_safe_ple_buffers();
             crate::array::trim_cuda_cache_on_reset();
             return Ok(());
+        }
+        if let Some(seq) = self.active_seq {
+            self.ssd_kv_no_publish_seqs.remove(&seq);
         }
         self.decoder.reset();
         self.clear_saved_history();
@@ -1391,6 +1409,47 @@ pub struct Qwen4ExpLoadOptions {
     /// The persistent cache's root (`--cache-dir`), default
     /// `~/.cache/mlx-node/prefix-cache`; needs `persistPagedCache`.
     pub cache_dir: Option<String>,
+    /// Optional path to a trained Qwen4-35B-A3B `qwen4-index.safetensors`
+    /// lookahead overlay (`scope="qsa"`, `shared="residual"`, `lead="3"`).
+    /// Falls back to `MLX_QWEN4_INDEX_OVERLAY` when unset.
+    pub index_overlay_path: Option<String>,
+}
+
+/// Resolve the optional Qwen4 index overlay path from explicit load options
+/// (`options.index_overlay_path`) or the `MLX_QWEN4_INDEX_OVERLAY` env var.
+pub fn resolve_index_overlay_path(options: &Qwen4ExpLoadOptions) -> Option<String> {
+    resolve_index_overlay_path_with_env(
+        options,
+        std::env::var("MLX_QWEN4_INDEX_OVERLAY").ok().as_deref(),
+    )
+}
+
+/// Pure helper backing [`resolve_index_overlay_path`] (testable without
+/// mutating process environment variables).
+pub fn resolve_index_overlay_path_with_env(
+    options: &Qwen4ExpLoadOptions,
+    env: Option<&str>,
+) -> Option<String> {
+    options
+        .index_overlay_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| env.filter(|s| !s.trim().is_empty()).map(str::to_owned))
+}
+
+/// Resolve and attach an optional Qwen4 index overlay onto `weights` before
+/// `load_plan` and weight loading. Returns `Ok(true)` if an overlay was attached.
+pub fn attach_index_overlay_from_options(
+    weights: &mut weights::Store,
+    config: &config::Config,
+    options: &Qwen4ExpLoadOptions,
+) -> Result<bool> {
+    if let Some(overlay) = resolve_index_overlay_path(options) {
+        weights.attach_qwen4_index_overlay(Path::new(&overlay), config)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Load-time residency decision (the budget is admitted before payload
@@ -1800,6 +1859,13 @@ pub struct Qwen4ExpModel {
     pub live_pool: Arc<crate::engine::hybrid_scheduler::LivePoolSnapshot>,
     #[napi(skip)]
     pub max_lanes: usize,
+    /// Lead distance (`Some(3)`) when a validated `qwen4-index.safetensors`
+    /// lookahead overlay is attached to this model; `None` otherwise.
+    #[napi(skip)]
+    pub index_overlay_lead: Option<usize>,
+    /// Checkpoint identity (including any attached index overlay digest).
+    #[napi(skip)]
+    pub checkpoint_identity: Option<String>,
 }
 #[napi]
 impl Qwen4ExpModel {
@@ -1831,6 +1897,10 @@ impl Qwen4ExpModel {
                 let path = PathBuf::from(model_path);
                 let mut weights = weights::Store::open(&path)?;
                 let mut config = load_plan::checkpoint_config(&weights, &path)?;
+                let overlay_path = resolve_index_overlay_path(&options);
+                if let Some(ref overlay) = overlay_path {
+                    weights.attach_qwen4_index_overlay(Path::new(overlay), &config)?;
+                }
                 let assets = if weights.gguf {
                     let a = gguf::assets(&path, &weights, &config)?;
                     *leased_assets_init
@@ -2011,6 +2081,12 @@ impl Qwen4ExpModel {
                             None => {
                                 let mut reopened = weights::Store::open(&path)?;
                                 let mut cfg_copy = config.clone();
+                                if let Some(ref overlay) = overlay_path {
+                                    reopened.attach_qwen4_index_overlay(
+                                        Path::new(overlay),
+                                        &cfg_copy,
+                                    )?;
+                                }
                                 let _ = load_plan::attach_auxiliary(
                                     &mut reopened,
                                     &mut cfg_copy,
@@ -2674,6 +2750,8 @@ impl Qwen4ExpModel {
                     exclusive_turn: false,
                     wired: None,
                     prefix_states: prefix_state::States::with_user_open(open, user_open),
+                    ssd_prefix_cells: paged::SsdPrefixCellStore::default(),
+                    ssd_kv_no_publish_seqs: std::collections::HashSet::new(),
                     prefill_runs: std::collections::HashMap::new(),
                     disk: None,
                     telemetry: Arc::clone(&telemetry),
@@ -2713,6 +2791,12 @@ impl Qwen4ExpModel {
                         .hold_resident()
                         .map_err(Error::from_reason)?;
                 }
+                let index_overlay_lead = inner.decoder.index_overlay_lead();
+                let checkpoint_identity = inner
+                    .decoder
+                    .weights
+                    .checkpoint_identity()
+                    .map(str::to_owned);
                 let wired_bytes = inner.wired_bytes();
                 inner.wired = Some(crate::stream::WiredResidency::new(move || wired_bytes));
                 let scheduler_state =
@@ -2737,6 +2821,8 @@ impl Qwen4ExpModel {
                         state_tier,
                         live_pool,
                         planned_lanes,
+                        index_overlay_lead,
+                        checkpoint_identity,
                     ),
                 ))
             },
@@ -2759,6 +2845,8 @@ impl Qwen4ExpModel {
             state_tier,
             live_pool,
             max_lanes,
+            index_overlay_lead,
+            checkpoint_identity,
         ) = match ready.await {
             Ok(Ok(init)) => init,
             Ok(Err(error)) => {
@@ -2813,6 +2901,8 @@ impl Qwen4ExpModel {
             state_tier,
             live_pool,
             max_lanes,
+            index_overlay_lead,
+            checkpoint_identity,
         })
     }
     /// Closes the stored states' SSD cache at a clean stop: on a persistent

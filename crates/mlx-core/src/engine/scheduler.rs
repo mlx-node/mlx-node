@@ -1041,6 +1041,8 @@ fn is_paged_allocation_blocked_impl(reason: &str) -> bool {
         || reason.contains("paged cache could not reserve")
         || reason.contains("could allocate only")
         || reason.contains("are free or reclaimable")
+        || reason.contains("virtual slab pool exhausted")
+        || reason.contains("active sequence count reached cap")
 }
 
 #[cfg(feature = "test-hooks")]

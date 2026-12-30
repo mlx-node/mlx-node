@@ -5451,3 +5451,396 @@ fn temporary_tier_without_demand_does_not_rearm_idle_wake() {
     );
     assert!(root.temp_objects(".safetensors").is_empty());
 }
+
+/// While a sibling turn remains open in `open_turns`, closing seq 1 on a
+/// `StorageModeShared` pool whose `max_pinned_blocks` is smaller than seq 1's
+/// block count pins only the first batch in `step_now` (marking
+/// `synced_after_close = true`) and drains all remaining blocks via
+/// `poll_disk_landings()` with ZERO GPU sync (`PoolBlocks::begin`) calls.
+#[test]
+fn closed_cursor_drains_via_poll_disk_landings_with_zero_gpu_sync_while_sibling_open() {
+    use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
+    use mlx_core::models::qwen4_exp::paged;
+
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let mut inner = reuse_inner();
+    let cfg = inner.decoder.config.clone();
+    // 16-block pool -> `max_pinned_blocks = (16 / 4).max(1) = 4`.
+    inner.decoder.paged = Some(paged::create_with_blocks(&cfg, 16, 16).unwrap());
+    inner.decoder.adopt_plan(256, 256);
+    if !inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .layer_kv_pool()
+        .is_all_shared()
+    {
+        return;
+    }
+    let mut inner = on_disk(inner, &root);
+    assert_eq!(
+        disk(&inner).delay,
+        prefix_disk::DELAY,
+        "keep full 10s DELAY so multi-subagent expedite is exercised"
+    );
+
+    // Open sibling seq 2 and keep it in `open_turns` throughout.
+    inner.scheduled_turn_opened(2);
+    inner.scheduled_turn_opened(1);
+    // 200 tokens -> 6 full 32-token blocks (> max_pinned_blocks = 4).
+    let a = prompt(200, 31);
+    turn(&mut inner, 1, &a);
+    let entry_id = entry_at(&inner, 192).id();
+
+    // Hold parker during turn close so `step_now` pins batch 1 (4 blocks) and
+    // leaves blocks 4..6 on the closed synced cursor.
+    inner.scheduled_turn_closed(1);
+    inner.finalize_paged_turn(true, 0);
+    inner.save_paged_history(&[], &[], false, true).unwrap();
+    assert!(inner.open_turns.contains(&2));
+    assert!(
+        disk(&inner).encoded >= 1,
+        "closing seq 1 while sibling seq 2 is open must expedite seq 1 past DELAY"
+    );
+
+    // Inject a fault on `prefix_disk_pool_blocks_begin`: any GPU sync inside
+    // `poll_disk_landings` would immediately abort pinning and prevent the
+    // remaining blocks 4..6 from landing on SSD.
+    let step_runs_before = disk(&inner).step_runs;
+    let _no_gpu_sync = mlx_core::array::fail_native_call_at(
+        "prefix_disk_pool_blocks_begin",
+        "poll_disk_landings must not call PoolBlocks::begin",
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut intact = false;
+    while Instant::now() < deadline {
+        inner.poll_disk_landings();
+        if let Some(entry) = inner.prefix_states.store.get(entry_id)
+            && inner.entry_durable_intact(entry)
+        {
+            intact = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        disk(&inner).step_runs,
+        step_runs_before,
+        "poll_disk_landings must not invoke PrefixDisk::pass / top_up_all"
+    );
+    assert!(
+        intact,
+        "seq 1's 6-block prefix must become SSD-intact via poll_disk_landings with ZERO PoolBlocks::begin GPU syncs while seq 2 stays open"
+    );
+    assert!(inner.open_turns.contains(&2));
+}
+
+/// While sibling `seq 2` stays open in `open_turns`, per-owner idle demotion
+/// unpins closed idle `seq 1` (releasing its `BlockTable`, `rows[1]`, and
+/// durable RAM `prefix_states`, and evicting its `ref_count == 1` cached KV
+/// blocks back to `free_blocks`) while keeping `seq 2`'s live `BlockTable` and
+/// blocks completely untouched.
+#[test]
+fn per_owner_idle_demotion_unpins_idle_owner_and_frees_blocks_while_sibling_open() {
+    use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let mut inner = on_disk(reuse_inner(), &root);
+
+    // Subagent 1 runs and closes cleanly.
+    inner.scheduled_turn_opened(1);
+    let a = prompt(100, 17);
+    turn(&mut inner, 1, &a);
+    inner.scheduled_turn_closed(1);
+    inner.finalize_paged_turn(true, 0);
+    inner.save_paged_history(&[], &[], false, true).unwrap();
+
+    // Subagent 2 opens and stays active in `open_turns` with distinct prompt B.
+    inner.scheduled_turn_opened(2);
+    let b = prompt(100, 53);
+    turn(&mut inner, 2, &b);
+    assert!(inner.open_turns.contains(&2));
+    assert!(!inner.open_turns.contains(&1));
+
+    // Settle seq 1's SSD copy while seq 2 remains open.
+    let seq1_id = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|e| e.depth() == 96 && e.tokens() == &a[..96])
+        .expect("seq 1 replay entry")
+        .id();
+    let seq2_id = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|e| e.depth() == 96 && e.tokens() == &b[..96])
+        .expect("seq 2 replay entry")
+        .id();
+    let seq1_chain = inner
+        .prefix_states
+        .store
+        .get(seq1_id)
+        .unwrap()
+        .chain()
+        .to_vec();
+    let seq2_chain = inner
+        .prefix_states
+        .store
+        .get(seq2_id)
+        .unwrap()
+        .chain()
+        .to_vec();
+    settle(&mut inner);
+    assert!(
+        inner.entry_durable_intact(inner.prefix_states.store.get(seq1_id).unwrap()),
+        "seq 1 prefix must be SSD-intact before per-owner demotion"
+    );
+
+    // Before the 10s per-owner idle delay elapses, `tick` must NOT demote seq 1.
+    tick(&mut inner);
+    assert!(
+        inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_table_for(1)
+            .is_some(),
+        "seq 1 must stay live before PER_OWNER_IDLE_DEMOTE_DELAY elapses"
+    );
+    assert!(
+        inner
+            .prefix_states
+            .store
+            .get(seq1_id)
+            .unwrap()
+            .ram()
+            .is_some(),
+        "seq 1 RAM cell must stay resident before per-owner delay elapses"
+    );
+
+    let free_before = inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .block_telemetry()
+        .unwrap()
+        .free_blocks;
+
+    // Now expire the per-owner idle delay while seq 2 is STILL open in `open_turns`.
+    inner.prefix_states.per_owner_idle_demote_delay_override = Some(Duration::ZERO);
+    tick(&mut inner);
+
+    let adapter = inner.decoder.paged.as_ref().unwrap();
+    assert!(
+        adapter.block_table_for(1).is_none(),
+        "per-owner idle demotion must release idle seq 1's BlockTable"
+    );
+    assert!(
+        !inner.rows.contains_key(&1) && inner.active_seq != Some(1),
+        "per-owner idle demotion must drop idle seq 1's recurrent DecoderState"
+    );
+    assert!(
+        inner
+            .prefix_states
+            .store
+            .get(seq1_id)
+            .unwrap()
+            .ram()
+            .is_none(),
+        "per-owner idle demotion must drop seq 1's durable RAM cell"
+    );
+    assert!(
+        inner.entry_durable_intact(inner.prefix_states.store.get(seq1_id).unwrap()),
+        "seq 1 must remain SSD-intact as a disk-only entry"
+    );
+    assert!(
+        seq1_chain.iter().all(|&h| !adapter.prefix_cached(h)),
+        "seq 1's unique cached KV blocks must be evicted back to free_blocks"
+    );
+    let free_after = adapter.block_telemetry().unwrap().free_blocks;
+    assert!(
+        free_after > free_before,
+        "evicting seq 1's blocks must increase free_blocks ({free_before} -> {free_after})"
+    );
+
+    // Active sibling seq 2 must be completely untouched.
+    assert!(adapter.block_table_for(2).is_some());
+    assert_eq!(inner.active_seq, Some(2));
+    assert!(
+        seq2_chain.iter().all(|&h| adapter.prefix_cached(h)),
+        "active sibling seq 2's KV blocks must remain cached and pinned"
+    );
+    assert!(
+        inner
+            .prefix_states
+            .store
+            .get(seq2_id)
+            .unwrap()
+            .ram()
+            .is_some(),
+        "active sibling seq 2's in-use RAM entry must stay resident"
+    );
+
+    // Close seq 2, then verify seq 1's conversation restores cleanly from SSD.
+    inner.scheduled_turn_closed(2);
+    inner.finalize_paged_turn(true, 0);
+    let a_follow = fork(&a, 98, 110, 77);
+    let (cached, logits) = turn(&mut inner, 1, &a_follow);
+    assert_eq!(cached, 96);
+    assert_eq!(count(&inner.telemetry.disk_restored), 1);
+    assert_eq!(logits, cold_logits_on(reuse_inner(), &a_follow));
+    finish(&mut inner);
+}
+
+/// `preempt_scheduled_cache_with_prompt` preserves mid-prefill rolling
+/// checkpoints (`depth >= MINIMUM_ROWS = 2048`), promotes `Checkpoint ->
+/// Ordinary`, and expedites them to SSD before releasing `BlockTable`.
+#[test]
+fn preempt_scheduled_cache_with_prompt_preserves_mid_prefill_checkpoint_and_expedites_to_ssd() {
+    use mlx_core::disk_tier::prefix_disk::MINIMUM_ROWS;
+    use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
+    use mlx_core::engine::scheduler::PreemptionMode;
+    use mlx_core::models::qwen3_5::dflash2_state::store::{Lineage, StateClass};
+    use mlx_core::models::qwen4_exp::paged;
+
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let mut inner = reuse_inner();
+    inner.has_mtp = false;
+    let cfg = inner.decoder.config.clone();
+    inner.decoder.paged = Some(paged::create_with_blocks(&cfg, 96, 96).unwrap());
+    let mut inner = on_disk(inner, &root);
+    assert_eq!(disk(&inner).delay, prefix_disk::DELAY);
+    disk_mut(&mut inner).minimum = MINIMUM_ROWS;
+
+    // Capture a valid tiny Cell from a short prefill, then wire a synthetic
+    // mid-prefill Turn for seq 1 with a Checkpoint at depth = MINIMUM_ROWS (2048)
+    // and no replay point yet.
+    let seed_prompt = prompt(64, 9);
+    turn(&mut inner, 99, &seed_prompt);
+    let base_cell = inner.decoder.cell(GRID).unwrap().unwrap();
+    finish(&mut inner);
+    inner.release_scheduled_cache(99).unwrap();
+    inner.release_scheduled_recurrent_for(99);
+
+    let depth = MINIMUM_ROWS; // 2048
+    let blocks = depth / prefix_state::BLOCK_ROWS;
+    let tokens: Vec<u32> = (0..depth + 64)
+        .map(|i| 3 + ((i * 11 + 7) % 59) as u32)
+        .collect();
+    let keys: Vec<Vec<u64>> = vec![Vec::new(); blocks];
+    let chain = inner.prefix_states.store.compute_chain(Lineage {
+        tokens: &tokens[..depth],
+        extra_keys: &keys,
+        salt: 0,
+    });
+    assert_eq!(chain.len(), blocks);
+
+    inner.scheduled_turn_opened(1);
+    {
+        let adapter = inner.decoder.paged.as_mut().unwrap();
+        adapter.begin_request(1).unwrap();
+        adapter.reserve_rows((depth + 32) as u32).unwrap();
+        adapter.record_tokens(&tokens[..depth]).unwrap();
+        assert!(
+            adapter
+                .register_committed_blocks_with_chain(depth, &keys, 0, &chain)
+                .unwrap()
+                .is_registered()
+        );
+    }
+    let cp_id = inner
+        .prefix_states
+        .store
+        .insert(
+            Lineage {
+                tokens: &tokens[..depth],
+                extra_keys: &keys,
+                salt: 0,
+            },
+            base_cell,
+            StateClass::Checkpoint,
+        )
+        .unwrap()
+        .id;
+    assert!(inner.prefix_states.store.get(cp_id).unwrap().checkpoint());
+    inner.prefix_states.turns.insert(
+        1,
+        prefix_state::Turn {
+            salt: 0,
+            prompt_len: tokens.len(),
+            publish: true,
+            is_media: false,
+            resume: 0,
+            last_end: depth,
+            ends: vec![depth, tokens.len()],
+            lineage: tokens[..depth].to_vec(),
+            chain: chain.clone(),
+            keys: keys.clone(),
+            points: vec![prefix_state::Point {
+                row: depth,
+                checkpoint: true,
+                head: false,
+            }],
+            dynamic_points: std::collections::HashSet::new(),
+            cursor: 1,
+            reached_replay: false,
+            canonical: true,
+            uses: Vec::new(),
+            checkpoint: Some(cp_id),
+            replay: None,
+            single_pass_ckpt: false,
+        },
+    );
+    disk_mut(&mut inner).start(1, &tokens[..depth], &keys, &chain, 0, GRID);
+
+    let started = Instant::now();
+    inner
+        .preempt_scheduled_cache_with_prompt(1, tokens.len() as u32, 0, PreemptionMode::Recompute)
+        .unwrap();
+
+    // Mid-prefill checkpoint must be promoted from Checkpoint -> Ordinary,
+    // expedited past DELAY = 10s, and seq 1's BlockTable must be released.
+    assert!(
+        inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_table_for(1)
+            .is_none(),
+        "preemption must release victim seq 1's BlockTable"
+    );
+    assert!(
+        !inner.prefix_states.store.get(cp_id).unwrap().checkpoint(),
+        "mid-prefill checkpoint >= 2048 must be promoted to Ordinary on preemption"
+    );
+    assert!(
+        disk(&inner).encoded >= 1,
+        "promoted mid-prefill checkpoint must be expedited onto SSD immediately on preemption"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut intact = false;
+    while Instant::now() < deadline {
+        inner.step_disk_now();
+        if let Some(entry) = inner.prefix_states.store.get(cp_id)
+            && inner.entry_durable_intact(entry)
+        {
+            intact = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        intact,
+        "promoted mid-prefill checkpoint must land intact on SSD"
+    );
+    assert!(started.elapsed() < prefix_disk::DELAY);
+}

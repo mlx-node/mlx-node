@@ -1171,6 +1171,157 @@ impl WaveQsaLayout {
         Ok((a_src, a_pos, a_slots))
     }
 
+    /// Return a cached `Int32[num_blocks]` array of flat global index-plane row
+    /// slots for `seq`'s seq-local index blocks `first_block..first_block + num_blocks`
+    /// inside an [`super::super::ssd_kv::SsdKvPool`], resolving each block
+    /// through `seq`'s virtual slabs.
+    pub(super) fn index_write_slots_array_ssd(
+        &self,
+        ssd_kv: &super::super::ssd_kv::SsdKvPool,
+        seq: crate::transformer::paged_kv_cache_adapter::SeqId,
+        first_block: u32,
+        num_blocks: u32,
+        index_rows: u32,
+    ) -> Result<Option<MxArray>> {
+        let key = (seq, first_block, num_blocks, index_rows);
+        {
+            let guard = self.index_write_slots_cache.borrow();
+            if let Some((_, arr)) = guard.iter().find(|(k, _)| *k == key) {
+                return Ok(Some(arr.clone()));
+            }
+        }
+        let mut slot_vals = Vec::with_capacity(num_blocks as usize);
+        for b in 0..num_blocks {
+            let Some(local_block) = first_block.checked_add(b) else {
+                return Ok(None);
+            };
+            let Some(gb) = ssd_kv.seq_global_block(seq, local_block) else {
+                return Ok(None);
+            };
+            let Ok(slot_i32) = i32::try_from(gb) else {
+                return Ok(None);
+            };
+            slot_vals.push(slot_i32);
+        }
+        let arr = MxArray::from_int32(&slot_vals, &[num_blocks as i64])?;
+        self.index_write_slots_cache
+            .borrow_mut()
+            .push((key, arr.clone()));
+        Ok(Some(arr))
+    }
+
+    fn build_ssd_kv<'a>(
+        ssd_kv: &super::super::ssd_kv::SsdKvPool,
+        lanes: impl Iterator<
+            Item = (
+                crate::transformer::paged_kv_cache_adapter::SeqId,
+                &'a DecoderState,
+                usize,
+            ),
+        >,
+        num_lanes: usize,
+        total_rows: usize,
+    ) -> Result<Self> {
+        let page_size = super::super::ssd_kv::SSD_KV_PAGE_TOKENS;
+        let mut seq_ids: Vec<u32> = Vec::with_capacity(num_lanes);
+        let mut all_positions: Vec<[i64; 3]> = Vec::with_capacity(total_rows);
+        let mut positions_1d_vals: Vec<i32> = Vec::with_capacity(total_rows);
+        let mut all_1d = true;
+        let mut any_media = false;
+        let mut row_to_lane = Vec::with_capacity(total_rows);
+        let mut query_ends = Vec::with_capacity(total_rows);
+
+        for (l_idx, (seq, state, r_l)) in lanes.enumerate() {
+            seq_ids.push(seq);
+            let base = state.history.len();
+            let lane_media = !state.positions.is_empty() || state.rope_delta != 0;
+            any_media |= lane_media;
+            for j in 0..r_l {
+                let pos = base + j;
+                let p3 = if lane_media {
+                    state
+                        .positions
+                        .get(pos)
+                        .copied()
+                        .unwrap_or([pos as i64 + state.rope_delta; 3])
+                } else {
+                    [pos as i64; 3]
+                };
+                if all_1d {
+                    if p3[0] == p3[1]
+                        && p3[1] == p3[2]
+                        && let Ok(p_i32) = i32::try_from(p3[0])
+                    {
+                        positions_1d_vals.push(p_i32);
+                    } else {
+                        all_1d = false;
+                    }
+                }
+                all_positions.push(p3);
+                row_to_lane.push(l_idx as i32);
+                query_ends.push((pos + 1) as i32);
+            }
+        }
+
+        let block_tables = ssd_kv.build_lanes_index_block_table(&seq_ids)?;
+        let max_pages = block_tables.shape_at(1)? as usize;
+        let row_to_lane = MxArray::from_int32(&row_to_lane, &[total_rows as i64])?;
+        let query_ends = MxArray::from_int32(&query_ends, &[total_rows as i64])?;
+        let slot_mapping = MxArray::from_int64(&vec![0i64; total_rows], &[total_rows as i64])?;
+        let positions_1d = if all_1d {
+            Some(MxArray::from_int32(
+                &positions_1d_vals,
+                &[total_rows as i64],
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            page_size,
+            max_pages,
+            all_positions,
+            any_media,
+            block_tables,
+            row_to_lane,
+            query_ends,
+            slot_mapping,
+            slot_mapping_i32: None,
+            positions_1d,
+            lane_nb_cache: std::cell::RefCell::new(None),
+            sparse_r2l_cache: std::cell::RefCell::new(None),
+            sparse_nb_cache: std::cell::RefCell::new(None),
+            dense_mode_cache: std::cell::RefCell::new(None),
+            dense_selected_zeros_cache: std::cell::RefCell::new(None),
+            index_write_slots_cache: std::cell::RefCell::new(Vec::new()),
+            cuda_index_batch_cache: std::cell::RefCell::new(None),
+        })
+    }
+
+    pub(super) fn from_ssd_kv_verify_lanes(
+        ssd_kv: &super::super::ssd_kv::SsdKvPool,
+        lanes: &[VerifyLane],
+    ) -> Result<Self> {
+        let total_rows: usize = lanes.iter().map(|l| l.tokens.len()).sum();
+        Self::build_ssd_kv(
+            ssd_kv,
+            lanes.iter().map(|l| (l.seq, &l.state, l.tokens.len())),
+            lanes.len(),
+            total_rows,
+        )
+    }
+
+    pub(super) fn from_ssd_kv_step_lanes(
+        ssd_kv: &super::super::ssd_kv::SsdKvPool,
+        lanes: &[Lane],
+    ) -> Result<Self> {
+        Self::build_ssd_kv(
+            ssd_kv,
+            lanes.iter().map(|l| (l.seq, &l.state, 1usize)),
+            lanes.len(),
+            lanes.len(),
+        )
+    }
+
     pub(super) fn from_verify_lanes(
         adapter: &crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter,
         lanes: &[VerifyLane],
@@ -3222,7 +3373,7 @@ impl Decoder {
             && c.num_key_value_heads > 0
             && (c.num_attention_heads / c.num_key_value_heads) <= 16
             && (self.yarn.is_none() || self.cuda_yarn_params.is_some());
-        self.paged.is_some()
+        (self.paged.is_some() || (self.ssd_kv.is_some() && metal_ok))
             && self.position_override.is_none()
             && (metal_ok || cuda_ok)
             && dtype == DType::BFloat16
@@ -3472,41 +3623,74 @@ impl Decoder {
         //    `index_plane` (`emit_keys = false`) — zero `concatenate_many` AND
         //    zero `mlx_paged_index_store`!
         let direct_meta = (|| -> Result<Option<(MxArray, MxArray)>> {
-            let Some(adapter) = self.paged.as_ref() else {
-                return Ok(None);
-            };
-            let Ok(plane) = adapter.index_pool_array(layer) else {
-                return Ok(None);
-            };
-            if plane.ndim()? != 3 || plane.dtype()? != DType::BFloat16 || plane.shape_at(2)? != id {
-                return Ok(None);
+            if let Some(adapter) = self.paged.as_ref() {
+                let Ok(plane) = adapter.index_pool_array(layer) else {
+                    return Ok(None);
+                };
+                if plane.ndim()? != 3
+                    || plane.dtype()? != DType::BFloat16
+                    || plane.shape_at(2)? != id
+                {
+                    return Ok(None);
+                }
+                let Ok(index_rows) = u32::try_from(plane.shape_at(1)?) else {
+                    return Ok(None);
+                };
+                let page_size = adapter.block_size();
+                if index_rows == 0
+                    || !page_size.is_multiple_of(index_rows)
+                    || (page_size / index_rows) as usize != ratio
+                {
+                    return Ok(None);
+                }
+                let (Ok(first_block_u32), Ok(num_blocks_u32)) =
+                    (u32::try_from(first_block), u32::try_from(num_blocks))
+                else {
+                    return Ok(None);
+                };
+                let Some(block_slots) = layout.index_write_slots_array(
+                    adapter,
+                    seq,
+                    first_block_u32,
+                    num_blocks_u32,
+                    index_rows,
+                )?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some((plane, block_slots)))
+            } else if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+                let Ok(plane) = ssd_kv.index_pool_array(layer as usize) else {
+                    return Ok(None);
+                };
+                let plane_dtype = plane.dtype()?;
+                if plane.ndim()? != 3
+                    || !matches!(plane_dtype, DType::BFloat16 | DType::Uint8)
+                    || plane.shape_at(2)? != id
+                    || plane.shape_at(1)? != super::super::ssd_kv::SSD_KV_INDEX_ROWS_PER_PAGE as i64
+                    || ratio != super::super::ssd_kv::SSD_KV_PAGE_TOKENS
+                {
+                    return Ok(None);
+                }
+                let (Ok(first_block_u32), Ok(num_blocks_u32)) =
+                    (u32::try_from(first_block), u32::try_from(num_blocks))
+                else {
+                    return Ok(None);
+                };
+                let Some(block_slots) = layout.index_write_slots_array_ssd(
+                    ssd_kv,
+                    seq,
+                    first_block_u32,
+                    num_blocks_u32,
+                    super::super::ssd_kv::SSD_KV_INDEX_ROWS_PER_PAGE as u32,
+                )?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some((plane, block_slots)))
+            } else {
+                Ok(None)
             }
-            let Ok(index_rows) = u32::try_from(plane.shape_at(1)?) else {
-                return Ok(None);
-            };
-            let page_size = adapter.block_size();
-            if index_rows == 0
-                || !page_size.is_multiple_of(index_rows)
-                || (page_size / index_rows) as usize != ratio
-            {
-                return Ok(None);
-            }
-            let (Ok(first_block_u32), Ok(num_blocks_u32)) =
-                (u32::try_from(first_block), u32::try_from(num_blocks))
-            else {
-                return Ok(None);
-            };
-            let Some(block_slots) = layout.index_write_slots_array(
-                adapter,
-                seq,
-                first_block_u32,
-                num_blocks_u32,
-                index_rows,
-            )?
-            else {
-                return Ok(None);
-            };
-            Ok(Some((plane, block_slots)))
         })()?;
 
         if let Some((plane, block_slots)) = direct_meta {
@@ -3551,13 +3735,13 @@ impl Decoder {
                 )?
             };
             if let Some((_, Some(written_plane))) = direct_res {
-                let adapter = self
-                    .paged
-                    .as_mut()
-                    .ok_or_else(|| Error::from_reason("Qwen4 batched QSA lost paged cache"))?;
-                adapter
-                    .commit_native_index_write(layer, written_plane.clone())
-                    .map_err(Error::from_reason)?;
+                if let Some(adapter) = self.paged.as_mut() {
+                    adapter
+                        .commit_native_index_write(layer, written_plane.clone())
+                        .map_err(Error::from_reason)?;
+                } else if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+                    ssd_kv.commit_native_index_write(layer as usize, written_plane.clone())?;
+                }
                 return Ok(Some(written_plane));
             }
         }
@@ -3587,15 +3771,21 @@ impl Decoder {
                     true,
                 )?
         {
-            let adapter = self
-                .paged
-                .as_mut()
-                .ok_or_else(|| Error::from_reason("Qwen4 batched QSA lost paged cache"))?;
-            adapter.activate_request(seq).map_err(Error::from_reason)?;
-            let plane = adapter
-                .store_index_rows(layer, &blocks_all, first_block as u32)
-                .map_err(Error::from_reason)?;
-            return Ok(Some(plane));
+            if let Some(adapter) = self.paged.as_mut() {
+                adapter.activate_request(seq).map_err(Error::from_reason)?;
+                let plane = adapter
+                    .store_index_rows(layer, &blocks_all, first_block as u32)
+                    .map_err(Error::from_reason)?;
+                return Ok(Some(plane));
+            } else if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+                let plane = ssd_kv.store_index_rows_seq(
+                    seq,
+                    layer as usize,
+                    &blocks_all,
+                    first_block as u32,
+                )?;
+                return Ok(Some(plane));
+            }
         }
 
         Ok(None)
@@ -3736,6 +3926,9 @@ impl Decoder {
         wave_layout: Option<&WaveQsaLayout>,
     ) -> Result<MxArray> {
         let dtype = mixed.dtype()?;
+        if self.ssd_kv.is_some() {
+            return self.qsa_verify_lanes_layer_ssd_kv(mixed, projections, lanes, i, wave_layout);
+        }
         if !self.can_use_paged_qsa_batch(dtype) {
             return self.qsa_verify_lanes_fallback(mixed, projections, lanes, i);
         }
@@ -4742,6 +4935,9 @@ impl Decoder {
         wave_layout: Option<&WaveQsaLayout>,
     ) -> Result<Option<MxArray>> {
         let dtype = mixed.dtype()?;
+        if self.ssd_kv.is_some() {
+            return self.qsa_lanes_step_layer_ssd_kv(mixed, projections, lanes, i, wave_layout);
+        }
         if !self.can_use_paged_qsa_batch(dtype) {
             return Ok(None);
         }
@@ -5480,5 +5676,1477 @@ impl Decoder {
             lane.state.caches[i].index_tail = next_tail;
         }
         Ok(Some(out))
+    }
+
+    /// Multi-lane autoregressive decode QSA layer backed by shared-LRU
+    /// [`super::super::ssd_kv::SsdKvPool`]:
+    /// 1. `prepare_write_batch` pins all lanes' write slots together.
+    /// 2. ONE `metal_qsa_qkv_prep_store_indexed` writes directly into `SsdKvPlanes`.
+    /// 3. Per-lane index tail compression via `metal_block_indexer_k_pool_tail_store`
+    ///    (supporting both BF16 and FP8 `uint8` planes).
+    /// 4. Batched 2D `resident_bits` dual selection (`paged_indexer_select_dual_with_bonus`)
+    ///    when prefetched (zero mid-pass GPU sync), or batched `paged_indexer_select`
+    ///    + ONE `ensure_blocks_resident_batch` fault on cold misses.
+    /// 5. ONE `paged_qsa_attention_gated_batch` (`page_size = 4`) across all lanes,
+    ///    followed by `record_kv_reader` + `unpin_layer`.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_lanes_step_layer_ssd_kv(
+        &mut self,
+        mixed: &MxArray,
+        projections: &AttentionProjections,
+        lanes: &mut [Lane],
+        i: usize,
+        wave_layout: Option<&WaveQsaLayout>,
+    ) -> Result<Option<MxArray>> {
+        let dtype = mixed.dtype()?;
+        if !self.can_use_paged_qsa_batch(dtype) {
+            return Ok(None);
+        }
+        let c = self.config.clone();
+        let hd = c.head_dim as i64;
+        let nh = c.num_attention_heads as i64;
+        let ih = c.indexer_n_heads as i64;
+        let id = c.indexer_head_dim as i64;
+        let ratio = c.indexer_compress_ratio;
+        let topk = c.indexer_budget / ratio;
+        let page_size = super::super::ssd_kv::SSD_KV_PAGE_TOKENS;
+        let num_lanes = lanes.len();
+        let layer = self.pool_layer(i);
+        let layer_idx = layer as usize;
+        let scale = (c.head_dim as f32).powf(-0.5);
+
+        let owned_layout;
+        let layout = match wave_layout {
+            Some(l) => l,
+            None => {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_ref()
+                    .ok_or_else(|| Error::from_reason("Qwen4 lanes_step QSA missing SSD KV"))?;
+                owned_layout = WaveQsaLayout::from_ssd_kv_step_lanes(ssd_kv, lanes)?;
+                &owned_layout
+            }
+        };
+
+        let seq_ids: Vec<u32> = lanes.iter().map(|l| l.seq).collect();
+        let lane_writes: Vec<(u32, usize, usize)> = lanes
+            .iter()
+            .map(|l| (l.seq, l.state.history.len(), 1))
+            .collect();
+        let slot_vec: Vec<i32> = {
+            let ssd_kv = self
+                .ssd_kv
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 lanes_step QSA missing SSD KV"))?;
+            let prepared = ssd_kv.prepare_write_batch(layer_idx, &lane_writes)?;
+            let mut slots = Vec::with_capacity(num_lanes);
+            for pw in prepared {
+                slots.extend_from_slice(&pw.slot_mapping);
+            }
+            slots
+        };
+        let slot_mapping = MxArray::from_int32(&slot_vec, &[num_lanes as i64])?;
+        let q_all = self
+            .metal_qsa_qkv_prep_store_indexed(
+                i,
+                layer,
+                &projections.qg,
+                &projections.k,
+                &projections.v,
+                &slot_mapping,
+                &layout.all_positions,
+                layout.any_media,
+                layout.positions_1d.as_ref(),
+            )?
+            .ok_or_else(|| {
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                Error::from_reason(
+                    "Qwen4 SSD KV lanes_step: Metal sparse_qsa_qkv_prep_store_indexed unavailable",
+                )
+            })?;
+
+        let mut dense_mode = vec![1i32; num_lanes];
+        let mut per_row_selected: Vec<Option<MxArray>> = (0..num_lanes).map(|_| None).collect();
+        let mut any_sparse = false;
+        let mut next_index_states: Vec<(usize, Vec<MxArray>)> = Vec::with_capacity(num_lanes);
+        let mut pending_planes: Vec<MxArray> = Vec::new();
+        let defer_planes = self.index_planes.is_some();
+
+        for (l_idx, lane) in lanes.iter_mut().enumerate() {
+            let pos = lane.state.history.len();
+            let lo = l_idx as i64;
+            let hi = lo + 1;
+            let ik_view = projections.ik.slice_axis(1, lo, hi)?;
+            let ik = if ik_view.ndim()? == 3 && ik_view.shape_at(0)? == 1 {
+                ik_view.squeeze(Some(&[0]))?
+            } else {
+                ik_view.reshape(&[1, id])?
+            };
+
+            let mut cur_blocks = lane.state.caches[i].index_blocks;
+            let pre_tail_len = lane.state.caches[i].index_tail.len();
+            let cur_tail = if pre_tail_len + 1 == ratio {
+                let block_pos = pos + 1 - ratio;
+                let lane_media = !lane.state.positions.is_empty() || lane.state.rope_delta != 0;
+                let p3 = if lane_media {
+                    lane.state
+                        .positions
+                        .get(block_pos)
+                        .copied()
+                        .unwrap_or([block_pos as i64 + lane.state.rope_delta; 3])
+                } else {
+                    [block_pos as i64; 3]
+                };
+                let plane = if let Some(written) = self.metal_block_indexer_k_pool_tail_store(
+                    i,
+                    layer,
+                    lane.seq,
+                    layout,
+                    &ik,
+                    &lane.state.caches[i].index_tail,
+                    cur_blocks,
+                    1,
+                    ratio,
+                    &[p3],
+                    lane_media,
+                )? {
+                    written
+                } else {
+                    let tail_cat = {
+                        let mut parts: Vec<&MxArray> = Vec::with_capacity(ratio);
+                        parts.extend(lane.state.caches[i].index_tail.iter());
+                        parts.push(&ik);
+                        MxArray::concatenate_many(parts, Some(0))?
+                    };
+                    let block = if let Some(fused) = self.metal_block_indexer_k_pool_explicit(
+                        i,
+                        &tail_cat,
+                        None,
+                        1,
+                        ratio,
+                        &[p3],
+                        lane_media,
+                    )? {
+                        fused
+                    } else {
+                        let raw = tail_cat
+                            .astype(DType::Float32)?
+                            .mean(Some(&[0]), Some(true))?
+                            .astype(dtype)?;
+                        let raw = self.qsa_norm_ik(&raw, i)?;
+                        self.as_seq_state(lane.seq, &mut lane.state, false, |d| {
+                            d.rope(&raw, block_pos)
+                        })?
+                    };
+                    let ssd_kv = self
+                        .ssd_kv
+                        .as_mut()
+                        .ok_or_else(|| Error::from_reason("Qwen4 lanes_step QSA lost SSD KV"))?;
+                    ssd_kv.store_index_rows_seq(lane.seq, layer_idx, &block, cur_blocks as u32)?
+                };
+                cur_blocks += 1;
+                pending_planes.push(plane.clone());
+                if !defer_planes {
+                    self.submit_state(&[&plane], "qwen4::decoder::block")?;
+                }
+                Vec::new()
+            } else {
+                let mut next_tail = lane.state.caches[i].index_tail.clone();
+                next_tail.push(ik);
+                next_tail
+            };
+            next_index_states.push((cur_blocks, cur_tail));
+        }
+
+        let mut sparse_lanes: Vec<(usize, usize, [i64; 3])> = Vec::new();
+        let mut any_sparse_media = false;
+        let mut max_nb_all = 0usize;
+        for (l_idx, (nb, _)) in next_index_states.iter().enumerate() {
+            if *nb > topk {
+                any_sparse = true;
+                dense_mode[l_idx] = 0;
+                max_nb_all = max_nb_all.max(*nb);
+                let pos = lanes[l_idx].state.history.len();
+                let lane_media =
+                    !lanes[l_idx].state.positions.is_empty() || lanes[l_idx].state.rope_delta != 0;
+                let p3 = if lane_media {
+                    any_sparse_media = true;
+                    lanes[l_idx]
+                        .state
+                        .positions
+                        .get(pos)
+                        .copied()
+                        .unwrap_or([pos as i64 + lanes[l_idx].state.rope_delta; 3])
+                } else {
+                    [pos as i64; 3]
+                };
+                sparse_lanes.push((l_idx, *nb, p3));
+            }
+        }
+        let all_sparse = sparse_lanes.len() == num_lanes;
+        let any_cold = self.ssd_kv.as_ref().is_some_and(|pool| {
+            seq_ids
+                .iter()
+                .any(|&s| pool.seq_has_cold_blocks(s, layer_idx))
+        });
+        let prefetch_enabled = self.ssd_kv_prefetch_enabled();
+        let layer_ready = self.ssd_kv_prefetch.layer_ready == Some(layer_idx);
+        let dense_arr = layout.dense_mode_array(&dense_mode)?;
+
+        let dispatch_attn = |q_in: &MxArray,
+                             qg_in: &MxArray,
+                             n_rows: usize,
+                             kp: &MxArray,
+                             vp: &MxArray,
+                             ks: &MxArray,
+                             vs: &MxArray,
+                             bt: &MxArray,
+                             bt_logical_cols: usize,
+                             r2l_in: &MxArray,
+                             qends_in: &MxArray,
+                             sel_in: &MxArray,
+                             dense_in: &MxArray|
+         -> Result<MxArray> {
+            if let Some(gated) =
+                crate::kernels::qwen4::metal::paged_qsa_attention_gated_batch_with_logical_pages(
+                    q_in,
+                    kp,
+                    vp,
+                    ks,
+                    vs,
+                    bt,
+                    r2l_in,
+                    qends_in,
+                    sel_in,
+                    dense_in,
+                    scale,
+                    page_size,
+                    ratio,
+                    qg_in,
+                    crate::kernels::qwen4::metal::PAGED_QSA_GATE_INTERLEAVED_QG,
+                    bt_logical_cols,
+                )?
+            {
+                return Ok(gated);
+            }
+            if let Some(attn) =
+                crate::kernels::qwen4::metal::paged_qsa_attention_batch_with_logical_pages(
+                    q_in,
+                    kp,
+                    vp,
+                    ks,
+                    vs,
+                    bt,
+                    r2l_in,
+                    qends_in,
+                    sel_in,
+                    dense_in,
+                    scale,
+                    page_size,
+                    ratio,
+                    bt_logical_cols,
+                )?
+            {
+                let qg_4d = qg_in.reshape(&[1, n_rows as i64, nh, 2 * hd])?;
+                return math::attention_output(&attn, &qg_4d);
+            }
+            Err(Error::from_reason(
+                "Qwen4 SSD KV lanes_step: Metal paged_qsa_attention_batch unavailable",
+            ))
+        };
+
+        // Precompute `iq_rot_bf16` once for all sparse lanes.
+        let iq_rot_bf16_opt = if !sparse_lanes.is_empty() {
+            let s_count = sparse_lanes.len();
+            let iq_cat = if s_count == num_lanes {
+                projections.iq.clone()
+            } else if sparse_lanes.windows(2).all(|w| w[1].0 == w[0].0 + 1) {
+                let lo = sparse_lanes[0].0 as i64;
+                projections.iq.slice_axis(1, lo, lo + s_count as i64)?
+            } else {
+                let iq_rows: Vec<MxArray> = sparse_lanes
+                    .iter()
+                    .map(|&(l_idx, _, _)| {
+                        projections.iq.slice_axis(1, l_idx as i64, l_idx as i64 + 1)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                MxArray::concatenate_many(iq_rows.iter().collect(), Some(1))?
+            };
+            let sparse_pos: Vec<[i64; 3]> = sparse_lanes.iter().map(|&(_, _, p3)| p3).collect();
+            let prebuilt_pos = (s_count == num_lanes)
+                .then_some(layout.positions_1d.as_ref())
+                .flatten();
+            let iq_rot = if let Some(q_prep) = self.metal_block_indexer_q_prep_explicit(
+                i,
+                &iq_cat,
+                &sparse_pos,
+                any_sparse_media,
+                prebuilt_pos,
+                None,
+            )? {
+                q_prep
+            } else {
+                let iq_4d = iq_cat
+                    .reshape(&[1, s_count as i64, ih, id])?
+                    .transpose(Some(&[0, 2, 1, 3]))?;
+                let iq_norm = self.qsa_norm_iq(&iq_4d, i)?;
+                self.apply_rotary_explicit(&iq_norm, sparse_pos, any_sparse_media)?
+                    .transpose(Some(&[0, 2, 1, 3]))?
+                    .reshape(&[s_count as i64, ih, id])?
+            };
+            Some(iq_rot)
+        } else {
+            None
+        };
+
+        // Fast zero-mid-sync dual-selection path when prefetched and all lanes sparse.
+        if any_cold
+            && all_sparse
+            && prefetch_enabled
+            && layer_ready
+            && dtype == DType::BFloat16
+            && c.indexer_n_heads == 4
+            && c.indexer_head_dim == 128
+            && let Some(iq_rot_bf16) = iq_rot_bf16_opt.as_ref()
+        {
+            let nb_vals: Vec<i32> = sparse_lanes.iter().map(|&(_, nb, _)| nb as i32).collect();
+            let nb_arr = layout.sparse_nb_array(&nb_vals)?;
+            let (plane, res_bits, residency_bonus) = {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 lanes_step QSA lost SSD KV"))?;
+                let plane = ssd_kv.index_pool_array(layer_idx)?;
+                let res_bits = ssd_kv.build_lanes_resident_bits(layer_idx, &seq_ids)?;
+                let bonus = ssd_kv.layer_cache_bonus(layer_idx);
+                (plane, res_bits, bonus)
+            };
+            let dual = match crate::kernels::qwen4::metal::paged_indexer_select_dual_with_bonus(
+                iq_rot_bf16,
+                &plane,
+                &layout.block_tables,
+                &layout.row_to_lane,
+                &nb_arr,
+                &res_bits,
+                topk,
+                max_nb_all,
+                residency_bonus,
+            )? {
+                Some(pair) => Some(pair),
+                None if residency_bonus > 0.0 => {
+                    crate::kernels::qwen4::metal::paged_indexer_select_dual(
+                        iq_rot_bf16,
+                        &plane,
+                        &layout.block_tables,
+                        &layout.row_to_lane,
+                        &nb_arr,
+                        &res_bits,
+                        topk,
+                        max_nb_all,
+                    )?
+                }
+                None => None,
+            };
+            if let Some((sel_res, sel_next)) = dual {
+                for (l_idx, &seq_id) in seq_ids.iter().enumerate() {
+                    let row = sel_next.slice_axis(0, l_idx as i64, l_idx as i64 + 1)?;
+                    self.set_step_ahead_ids_for(seq_id, layer_idx, row);
+                }
+                let (kv_bt, bt_logical_cols, kp, vp, ks, vs) = {
+                    let ssd_kv = self
+                        .ssd_kv
+                        .as_mut()
+                        .ok_or_else(|| Error::from_reason("Qwen4 lanes_step QSA lost SSD KV"))?;
+                    let (bt, logical_cols) =
+                        ssd_kv.lanes_kv_block_table_shared(layer_idx, &seq_ids)?;
+                    let (kp, vp, ks, vs) = ssd_kv.kv_pool_arrays(layer_idx)?;
+                    (bt, logical_cols, kp, vp, ks, vs)
+                };
+                let out = dispatch_attn(
+                    &q_all,
+                    &projections.qg,
+                    num_lanes,
+                    &kp,
+                    &vp,
+                    &ks,
+                    &vs,
+                    &kv_bt,
+                    bt_logical_cols,
+                    &layout.row_to_lane,
+                    &layout.query_ends,
+                    &sel_res,
+                    &dense_arr,
+                )?;
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.record_kv_reader(layer_idx, &out);
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                if let Some(planes) = &mut self.index_planes {
+                    planes.extend(pending_planes);
+                }
+                for (lane, (next_blocks, next_tail)) in lanes.iter_mut().zip(next_index_states) {
+                    lane.state.caches[i].index_blocks = next_blocks;
+                    lane.state.caches[i].index_tail = next_tail;
+                }
+                return Ok(Some(out));
+            }
+        }
+
+        // Standard / on-demand selection path.
+        let mut selected_blocks_fast: Option<MxArray> = None;
+        if let Some(iq_rot_bf16) = iq_rot_bf16_opt.as_ref() {
+            let s_count = sparse_lanes.len();
+            let mut used_fused = false;
+            if dtype == DType::BFloat16
+                && c.indexer_n_heads == 4
+                && c.indexer_head_dim == 128
+                && let Some(plane) = self
+                    .ssd_kv
+                    .as_mut()
+                    .and_then(|p| p.index_pool_array(layer_idx).ok())
+            {
+                let owned_r2l;
+                let r2l_arr = if s_count == num_lanes {
+                    &layout.row_to_lane
+                } else {
+                    let r2l_vals: Vec<i32> =
+                        sparse_lanes.iter().map(|&(l, _, _)| l as i32).collect();
+                    owned_r2l = layout.sparse_r2l_array(&r2l_vals)?;
+                    &owned_r2l
+                };
+                let nb_vals: Vec<i32> = sparse_lanes.iter().map(|&(_, nb, _)| nb as i32).collect();
+                let nb_arr = layout.sparse_nb_array(&nb_vals)?;
+                if let Some(sel_all) = crate::kernels::qwen4::metal::paged_indexer_select(
+                    iq_rot_bf16,
+                    &plane,
+                    &layout.block_tables,
+                    r2l_arr,
+                    &nb_arr,
+                    topk,
+                    max_nb_all,
+                )? {
+                    used_fused = true;
+                    if s_count == num_lanes {
+                        selected_blocks_fast = Some(sel_all);
+                    } else {
+                        for (idx, &(l_idx, _, _)) in sparse_lanes.iter().enumerate() {
+                            per_row_selected[l_idx] =
+                                Some(sel_all.slice_axis(0, idx as i64, idx as i64 + 1)?);
+                        }
+                    }
+                }
+            }
+            if !used_fused {
+                let iq_rot_f32 = iq_rot_bf16.astype(DType::Float32)?;
+                for (idx, &(l_idx, nb, _)) in sparse_lanes.iter().enumerate() {
+                    let index_keys =
+                        self.ssd_kv_index_rows_for_seq(layer_idx, lanes[l_idx].seq, nb)?;
+                    let iq_row = iq_rot_f32
+                        .slice_axis(0, idx as i64, idx as i64 + 1)?
+                        .reshape(&[ih, id])?;
+                    let blocks_t = index_keys.astype(DType::Float32)?.transpose(None)?;
+                    let scores = iq_row
+                        .matmul(&blocks_t)?
+                        .clip(Some(0.0), None)?
+                        .sum(Some(&[0]), Some(false))?
+                        .div_scalar((c.indexer_head_dim as f64).sqrt())?
+                        .reshape(&[1, nb as i64])?;
+                    let topk_ids = scores
+                        .argpartition(-(topk as i32), Some(-1))?
+                        .slice_axis(1, nb as i64 - topk as i64, nb as i64)?
+                        .astype(DType::Int32)?
+                        .sort(Some(1))?;
+                    per_row_selected[l_idx] = Some(topk_ids);
+                }
+            }
+        }
+
+        let selected_blocks = if let Some(fast) = selected_blocks_fast {
+            fast
+        } else if any_sparse {
+            let pad = MxArray::full(&[1, topk as i64], napi::Either::A(-1.0), Some(DType::Int32))?;
+            let rows: Vec<MxArray> = per_row_selected
+                .into_iter()
+                .map(|opt| opt.unwrap_or_else(|| pad.clone()))
+                .collect();
+            MxArray::concatenate_many(rows.iter().collect(), Some(0))?
+        } else {
+            layout.dense_selected_zeros(num_lanes)?
+        };
+
+        let out = if !any_cold {
+            let (kv_bt, bt_logical_cols, kp, vp, ks, vs) = {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 lanes_step QSA lost SSD KV"))?;
+                let (bt, logical_cols) = ssd_kv.lanes_kv_block_table_shared(layer_idx, &seq_ids)?;
+                let (kp, vp, ks, vs) = ssd_kv.kv_pool_arrays(layer_idx)?;
+                (bt, logical_cols, kp, vp, ks, vs)
+            };
+            let gated = dispatch_attn(
+                &q_all,
+                &projections.qg,
+                num_lanes,
+                &kp,
+                &vp,
+                &ks,
+                &vs,
+                &kv_bt,
+                bt_logical_cols,
+                &layout.row_to_lane,
+                &layout.query_ends,
+                &selected_blocks,
+                &dense_arr,
+            )?;
+            if let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.record_kv_reader(layer_idx, &gated);
+                ssd_kv.unpin_layer(layer_idx);
+            }
+            gated
+        } else {
+            let sel_vals = {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 lanes_step QSA lost SSD KV"))?;
+                if any_sparse {
+                    ssd_kv.eval_with_layer_sync(layer_idx, &[&selected_blocks])?;
+                    Some(selected_blocks.to_int32()?)
+                } else {
+                    ssd_kv.sync_layer_before_cpu_touch(layer_idx)?;
+                    None
+                }
+            };
+            let mut lane_needed: Vec<Vec<u32>> = Vec::with_capacity(num_lanes);
+            let mut total_needed = 0usize;
+            for (l_idx, lane) in lanes.iter().enumerate() {
+                let pos = lane.state.history.len();
+                let total_b = (pos + 1).div_ceil(page_size);
+                let mut blocks: Vec<u32> = Vec::new();
+                if dense_mode[l_idx] != 0 {
+                    blocks.extend(0..total_b as u32);
+                } else if let Some(ref vals) = sel_vals {
+                    let slice = &vals[l_idx * topk..(l_idx + 1) * topk];
+                    for &b in slice {
+                        if b >= 0 && (b as usize) < total_b {
+                            blocks.push(b as u32);
+                        }
+                    }
+                    blocks.push((pos / page_size) as u32);
+                    blocks.sort_unstable();
+                    blocks.dedup();
+                }
+                total_needed = total_needed.saturating_add(blocks.len());
+                lane_needed.push(blocks);
+            }
+            let hot_slots = self
+                .ssd_kv
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Qwen4 lanes_step QSA lost SSD KV"))?
+                .hot_slots() as usize;
+
+            if total_needed <= hot_slots {
+                let reqs: Vec<(u32, &[u32])> = seq_ids
+                    .iter()
+                    .zip(lane_needed.iter())
+                    .map(|(&s, v)| (s, v.as_slice()))
+                    .collect();
+                let (kv_bt, bt_logical_cols, kp, vp, ks, vs) = {
+                    let ssd_kv = self
+                        .ssd_kv
+                        .as_mut()
+                        .ok_or_else(|| Error::from_reason("Qwen4 lanes_step QSA lost SSD KV"))?;
+                    let _ = ssd_kv.ensure_blocks_resident_batch(layer_idx, &reqs)?;
+                    let (bt, logical_cols) =
+                        ssd_kv.lanes_kv_block_table_shared(layer_idx, &seq_ids)?;
+                    let (kp, vp, ks, vs) = ssd_kv.fresh_kv_pool_arrays(layer_idx)?;
+                    (bt, logical_cols, kp, vp, ks, vs)
+                };
+                let gated = dispatch_attn(
+                    &q_all,
+                    &projections.qg,
+                    num_lanes,
+                    &kp,
+                    &vp,
+                    &ks,
+                    &vs,
+                    &kv_bt,
+                    bt_logical_cols,
+                    &layout.row_to_lane,
+                    &layout.query_ends,
+                    &selected_blocks,
+                    &dense_arr,
+                )?;
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.record_kv_reader(layer_idx, &gated);
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                gated
+            } else {
+                // Defensive per-lane fallback when combined blocks exceed `hot_slots`
+                // (e.g., tight synthetic `hot_slots` test).
+                let r2l_1 = MxArray::from_int32(&[0], &[1])?;
+                let mut lane_outs = Vec::with_capacity(num_lanes);
+                for (l_idx, (&seq_id, blocks)) in seq_ids.iter().zip(lane_needed.iter()).enumerate()
+                {
+                    let (kv_bt, kp, vp, ks, vs) = {
+                        let ssd_kv = self.ssd_kv.as_mut().ok_or_else(|| {
+                            Error::from_reason("Qwen4 lanes_step QSA lost SSD KV")
+                        })?;
+                        let _ = ssd_kv.ensure_blocks_resident_batch(
+                            layer_idx,
+                            &[(seq_id, blocks.as_slice())],
+                        )?;
+                        let bt = ssd_kv.build_lanes_kv_block_table(layer_idx, &[seq_id])?;
+                        let (kp, vp, ks, vs) = ssd_kv.fresh_kv_pool_arrays(layer_idx)?;
+                        (bt, kp, vp, ks, vs)
+                    };
+                    let li = l_idx as i64;
+                    let q_l = q_all.slice_axis(2, li, li + 1)?;
+                    let qg_l = projections.qg.slice_axis(1, li, li + 1)?;
+                    let qends_l = layout.query_ends.slice_axis(0, li, li + 1)?;
+                    let sel_l = selected_blocks.slice_axis(0, li, li + 1)?;
+                    let dense_l = dense_arr.slice_axis(0, li, li + 1)?;
+                    let out_l = dispatch_attn(
+                        &q_l, &qg_l, 1, &kp, &vp, &ks, &vs, &kv_bt, 0, &r2l_1, &qends_l, &sel_l,
+                        &dense_l,
+                    )?;
+                    if let Some(ssd_kv) = &mut self.ssd_kv {
+                        ssd_kv.record_kv_reader(layer_idx, &out_l);
+                    }
+                    lane_outs.push(out_l);
+                }
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                MxArray::concatenate_many(lane_outs.iter().collect(), Some(1))?
+            }
+        };
+
+        // Step-0 bootstrap for multi-lane step-ahead prefetch.
+        if prefetch_enabled && any_cold && all_sparse {
+            for (l_idx, &seq_id) in seq_ids.iter().enumerate() {
+                let row = selected_blocks.slice_axis(0, l_idx as i64, l_idx as i64 + 1)?;
+                self.set_step_ahead_ids_for(seq_id, layer_idx, row);
+            }
+        }
+
+        if let Some(planes) = &mut self.index_planes {
+            planes.extend(pending_planes);
+        }
+        for (lane, (next_blocks, next_tail)) in lanes.iter_mut().zip(next_index_states) {
+            lane.state.caches[i].index_blocks = next_blocks;
+            lane.state.caches[i].index_tail = next_tail;
+        }
+        Ok(Some(out))
+    }
+
+    /// Multi-lane linear speculative verification QSA layer backed by shared-LRU
+    /// [`super::super::ssd_kv::SsdKvPool`]: preserves zero-clone `VerifyLaneTicket`
+    /// semantics while running ONE batched KV write, ONE batched 2D `resident_bits`
+    /// dual selection (or batched `ensure_blocks_resident_batch`), and ONE
+    /// `paged_qsa_attention_gated_batch` (`page_size = 4`) across all lanes.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_verify_lanes_layer_ssd_kv(
+        &mut self,
+        mixed: &MxArray,
+        projections: &AttentionProjections,
+        lanes: &mut [VerifyLane],
+        i: usize,
+        wave_layout: Option<&WaveQsaLayout>,
+    ) -> Result<MxArray> {
+        let dtype = mixed.dtype()?;
+        let c = self.config.clone();
+        let hd = c.head_dim as i64;
+        let nh = c.num_attention_heads as i64;
+        let ih = c.indexer_n_heads as i64;
+        let id = c.indexer_head_dim as i64;
+        let ratio = c.indexer_compress_ratio;
+        let topk = c.indexer_budget / ratio;
+        let page_size = super::super::ssd_kv::SSD_KV_PAGE_TOKENS;
+        let total_rows: usize = lanes.iter().map(|l| l.tokens.len()).sum();
+        let num_lanes = lanes.len();
+        let layer = self.pool_layer(i);
+        let layer_idx = layer as usize;
+        let scale = (c.head_dim as f32).powf(-0.5);
+
+        let owned_layout;
+        let layout = match wave_layout {
+            Some(l) => l,
+            None => {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_ref()
+                    .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes QSA missing SSD KV"))?;
+                owned_layout = WaveQsaLayout::from_ssd_kv_verify_lanes(ssd_kv, lanes)?;
+                &owned_layout
+            }
+        };
+
+        let seq_ids: Vec<u32> = lanes.iter().map(|l| l.seq).collect();
+        let lane_writes: Vec<(u32, usize, usize)> = lanes
+            .iter()
+            .map(|l| (l.seq, l.state.history.len(), l.tokens.len()))
+            .collect();
+        let slot_vec: Vec<i32> = {
+            let ssd_kv = self
+                .ssd_kv
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes QSA missing SSD KV"))?;
+            let prepared = ssd_kv.prepare_write_batch(layer_idx, &lane_writes)?;
+            let mut slots = Vec::with_capacity(total_rows);
+            for pw in prepared {
+                slots.extend_from_slice(&pw.slot_mapping);
+            }
+            slots
+        };
+        let slot_mapping = MxArray::from_int32(&slot_vec, &[total_rows as i64])?;
+        let q_all = self
+            .metal_qsa_qkv_prep_store_indexed(
+                i,
+                layer,
+                &projections.qg,
+                &projections.k,
+                &projections.v,
+                &slot_mapping,
+                &layout.all_positions,
+                layout.any_media,
+                layout.positions_1d.as_ref(),
+            )?
+            .ok_or_else(|| {
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                Error::from_reason(
+                    "Qwen4 SSD KV verify_lanes: Metal sparse_qsa_qkv_prep_store_indexed unavailable",
+                )
+            })?;
+
+        let ik_all = projections.ik.reshape(&[total_rows as i64, id])?;
+        let mut dense_mode = vec![1i32; total_rows];
+        let mut per_row_selected: Vec<Option<MxArray>> = (0..total_rows).map(|_| None).collect();
+        let mut any_sparse = false;
+        let mut pending_planes: Vec<MxArray> = Vec::new();
+        let mut pending_qsa_tapes: Vec<QsaVerifyTape> = Vec::with_capacity(num_lanes);
+        let defer_planes = self.index_planes.is_some();
+        let mut lane_nb_after_row: Vec<(usize, usize, Vec<usize>, bool)> =
+            Vec::with_capacity(num_lanes);
+        let mut offset = 0usize;
+
+        for lane in lanes.iter() {
+            let r_l = lane.tokens.len();
+            let base = lane.state.history.len();
+            let lo = offset as i64;
+            let hi = (offset + r_l) as i64;
+            let ik_rows = if num_lanes == 1 {
+                ik_all.clone()
+            } else {
+                ik_all.slice_axis(0, lo, hi)?
+            };
+            let pre_index_blocks = lane.state.caches[i].index_blocks;
+            let pre_index_tail = lane.state.caches[i].index_tail.clone();
+            let tail_len = pre_index_tail.len();
+            let total_blocks_new = (tail_len + r_l) / ratio;
+            let lane_media = !lane.state.positions.is_empty() || lane.state.rope_delta != 0;
+            let nb_after_row: Vec<usize> = (0..r_l)
+                .map(|j| pre_index_blocks + (tail_len + j + 1) / ratio)
+                .collect();
+            if total_blocks_new > 0 {
+                let block_positions: Vec<[i64; 3]> = (0..total_blocks_new)
+                    .map(|b| {
+                        let pos_idx = base - tail_len + b * ratio;
+                        if lane_media {
+                            lane.state
+                                .positions
+                                .get(pos_idx)
+                                .copied()
+                                .unwrap_or([pos_idx as i64 + lane.state.rope_delta; 3])
+                        } else {
+                            [pos_idx as i64; 3]
+                        }
+                    })
+                    .collect();
+                let plane = if let Some(written) = self.metal_block_indexer_k_pool_tail_store(
+                    i,
+                    layer,
+                    lane.seq,
+                    layout,
+                    &ik_rows,
+                    &pre_index_tail,
+                    pre_index_blocks,
+                    total_blocks_new,
+                    ratio,
+                    &block_positions,
+                    lane_media,
+                )? {
+                    written
+                } else {
+                    let raw = if tail_len == 0 {
+                        ik_rows.clone()
+                    } else {
+                        let mut parts: Vec<&MxArray> = pre_index_tail.iter().collect();
+                        parts.push(&ik_rows);
+                        MxArray::concatenate_many(parts, Some(0))?
+                    };
+                    let blocks_all = if let Some(fused) = self.metal_block_indexer_k_pool_explicit(
+                        i,
+                        &raw,
+                        None,
+                        total_blocks_new,
+                        ratio,
+                        &block_positions,
+                        lane_media,
+                    )? {
+                        fused
+                    } else {
+                        let used = (total_blocks_new * ratio) as i64;
+                        let means = raw
+                            .slice_axis(0, 0, used)?
+                            .reshape(&[total_blocks_new as i64, ratio as i64, id])?
+                            .astype(DType::Float32)?
+                            .mean(Some(&[1]), Some(false))?
+                            .astype(dtype)?;
+                        let normed = self.qsa_norm_ik(&means, i)?;
+                        self.apply_rotary_explicit(
+                            &normed.reshape(&[1, 1, total_blocks_new as i64, id])?,
+                            block_positions,
+                            lane_media,
+                        )?
+                        .reshape(&[total_blocks_new as i64, id])?
+                    };
+                    let ssd_kv = self
+                        .ssd_kv
+                        .as_mut()
+                        .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes QSA lost SSD KV"))?;
+                    ssd_kv.store_index_rows_seq(
+                        lane.seq,
+                        layer_idx,
+                        &blocks_all,
+                        pre_index_blocks as u32,
+                    )?
+                };
+                pending_planes.push(plane.clone());
+                if !defer_planes {
+                    self.submit_state(&[&plane], "qwen4::decoder::block")?;
+                }
+            }
+            lane_nb_after_row.push((offset, base, nb_after_row, lane_media));
+            pending_qsa_tapes.push(QsaVerifyTape {
+                pre_index_blocks,
+                pre_index_tail,
+                ik_rows,
+                flat_fallback: None,
+            });
+            offset += r_l;
+        }
+
+        struct SsdSparseRowInfo {
+            lane_idx: usize,
+            global_row: usize,
+            nb: usize,
+            pos: [i64; 3],
+        }
+        let mut sparse_rows: Vec<SsdSparseRowInfo> = Vec::new();
+        let mut any_sparse_media = false;
+        let mut max_nb_all = 0usize;
+        for (l_idx, (lane_offset, base, nb_after_row, lane_media)) in
+            lane_nb_after_row.iter().enumerate()
+        {
+            for (j, &nb) in nb_after_row.iter().enumerate() {
+                if nb > topk {
+                    any_sparse = true;
+                    let r = lane_offset + j;
+                    dense_mode[r] = 0;
+                    max_nb_all = max_nb_all.max(nb);
+                    let pos_idx = base + j;
+                    let pos = if *lane_media {
+                        any_sparse_media = true;
+                        lanes[l_idx]
+                            .state
+                            .positions
+                            .get(pos_idx)
+                            .copied()
+                            .unwrap_or([pos_idx as i64 + lanes[l_idx].state.rope_delta; 3])
+                    } else {
+                        [pos_idx as i64; 3]
+                    };
+                    sparse_rows.push(SsdSparseRowInfo {
+                        lane_idx: l_idx,
+                        global_row: r,
+                        nb,
+                        pos,
+                    });
+                }
+            }
+        }
+        let all_sparse = sparse_rows.len() == total_rows;
+        let any_cold = self.ssd_kv.as_ref().is_some_and(|pool| {
+            seq_ids
+                .iter()
+                .any(|&s| pool.seq_has_cold_blocks(s, layer_idx))
+        });
+        let prefetch_enabled = self.ssd_kv_prefetch_enabled();
+        let layer_ready = self.ssd_kv_prefetch.layer_ready == Some(layer_idx);
+        let dense_arr = layout.dense_mode_array(&dense_mode)?;
+
+        let dispatch_attn = |q_in: &MxArray,
+                             qg_in: &MxArray,
+                             n_rows: usize,
+                             kp: &MxArray,
+                             vp: &MxArray,
+                             ks: &MxArray,
+                             vs: &MxArray,
+                             bt: &MxArray,
+                             bt_logical_cols: usize,
+                             r2l_in: &MxArray,
+                             qends_in: &MxArray,
+                             sel_in: &MxArray,
+                             dense_in: &MxArray|
+         -> Result<MxArray> {
+            if let Some(gated) =
+                crate::kernels::qwen4::metal::paged_qsa_attention_gated_batch_with_logical_pages(
+                    q_in,
+                    kp,
+                    vp,
+                    ks,
+                    vs,
+                    bt,
+                    r2l_in,
+                    qends_in,
+                    sel_in,
+                    dense_in,
+                    scale,
+                    page_size,
+                    ratio,
+                    qg_in,
+                    crate::kernels::qwen4::metal::PAGED_QSA_GATE_INTERLEAVED_QG,
+                    bt_logical_cols,
+                )?
+            {
+                return Ok(gated);
+            }
+            if let Some(attn) =
+                crate::kernels::qwen4::metal::paged_qsa_attention_batch_with_logical_pages(
+                    q_in,
+                    kp,
+                    vp,
+                    ks,
+                    vs,
+                    bt,
+                    r2l_in,
+                    qends_in,
+                    sel_in,
+                    dense_in,
+                    scale,
+                    page_size,
+                    ratio,
+                    bt_logical_cols,
+                )?
+            {
+                let qg_4d = qg_in.reshape(&[1, n_rows as i64, nh, 2 * hd])?;
+                return math::attention_output(&attn, &qg_4d);
+            }
+            Err(Error::from_reason(
+                "Qwen4 SSD KV verify_lanes: Metal paged_qsa_attention_batch unavailable",
+            ))
+        };
+
+        let iq_rot_bf16_opt = if !sparse_rows.is_empty() {
+            let s_count = sparse_rows.len();
+            let iq_cat = if s_count == total_rows {
+                projections.iq.clone()
+            } else if sparse_rows
+                .windows(2)
+                .all(|w| w[1].global_row == w[0].global_row + 1)
+            {
+                let lo = sparse_rows[0].global_row as i64;
+                projections.iq.slice_axis(1, lo, lo + s_count as i64)?
+            } else {
+                let iq_rows_list: Vec<MxArray> = sparse_rows
+                    .iter()
+                    .map(|s| {
+                        projections
+                            .iq
+                            .slice_axis(1, s.global_row as i64, s.global_row as i64 + 1)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                MxArray::concatenate_many(iq_rows_list.iter().collect(), Some(1))?
+            };
+            let sparse_pos: Vec<[i64; 3]> = sparse_rows.iter().map(|s| s.pos).collect();
+            let prebuilt_pos = (s_count == total_rows)
+                .then_some(layout.positions_1d.as_ref())
+                .flatten();
+            let iq_rot = if let Some(q_prep) = self.metal_block_indexer_q_prep_explicit(
+                i,
+                &iq_cat,
+                &sparse_pos,
+                any_sparse_media,
+                prebuilt_pos,
+                None,
+            )? {
+                q_prep
+            } else {
+                let iq_4d = iq_cat
+                    .reshape(&[1, s_count as i64, ih, id])?
+                    .transpose(Some(&[0, 2, 1, 3]))?;
+                let iq_norm = self.qsa_norm_iq(&iq_4d, i)?;
+                self.apply_rotary_explicit(&iq_norm, sparse_pos, any_sparse_media)?
+                    .transpose(Some(&[0, 2, 1, 3]))?
+                    .reshape(&[s_count as i64, ih, id])?
+            };
+            Some(iq_rot)
+        } else {
+            None
+        };
+
+        // Fast zero-mid-sync dual-selection path when prefetched and all rows sparse.
+        if any_cold
+            && all_sparse
+            && prefetch_enabled
+            && layer_ready
+            && dtype == DType::BFloat16
+            && c.indexer_n_heads == 4
+            && c.indexer_head_dim == 128
+            && let Some(iq_rot_bf16) = iq_rot_bf16_opt.as_ref()
+        {
+            let nb_vals: Vec<i32> = sparse_rows.iter().map(|s| s.nb as i32).collect();
+            let nb_arr = layout.sparse_nb_array(&nb_vals)?;
+            let (plane, res_bits, residency_bonus) = {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes QSA lost SSD KV"))?;
+                let plane = ssd_kv.index_pool_array(layer_idx)?;
+                let mut rb = ssd_kv.build_lanes_resident_bits(layer_idx, &seq_ids)?;
+                if num_lanes == 1 {
+                    rb = rb.reshape(&[-1])?;
+                }
+                let bonus = ssd_kv.layer_cache_bonus(layer_idx);
+                (plane, rb, bonus)
+            };
+            let dual = match crate::kernels::qwen4::metal::paged_indexer_select_dual_with_bonus(
+                iq_rot_bf16,
+                &plane,
+                &layout.block_tables,
+                &layout.row_to_lane,
+                &nb_arr,
+                &res_bits,
+                topk,
+                max_nb_all,
+                residency_bonus,
+            )? {
+                Some(pair) => Some(pair),
+                None if residency_bonus > 0.0 => {
+                    crate::kernels::qwen4::metal::paged_indexer_select_dual(
+                        iq_rot_bf16,
+                        &plane,
+                        &layout.block_tables,
+                        &layout.row_to_lane,
+                        &nb_arr,
+                        &res_bits,
+                        topk,
+                        max_nb_all,
+                    )?
+                }
+                None => None,
+            };
+            if let Some((sel_res, sel_next)) = dual {
+                let mut row_off = 0i64;
+                for lane in lanes.iter() {
+                    let r_l = lane.tokens.len() as i64;
+                    let slice = if num_lanes == 1 {
+                        sel_next.clone()
+                    } else {
+                        sel_next.slice_axis(0, row_off, row_off + r_l)?
+                    };
+                    self.set_step_ahead_ids_for(lane.seq, layer_idx, slice);
+                    row_off += r_l;
+                }
+                let (kv_bt, bt_logical_cols, kp, vp, ks, vs) = {
+                    let ssd_kv = self
+                        .ssd_kv
+                        .as_mut()
+                        .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes QSA lost SSD KV"))?;
+                    let (bt, logical_cols) =
+                        ssd_kv.lanes_kv_block_table_shared(layer_idx, &seq_ids)?;
+                    let (kp, vp, ks, vs) = ssd_kv.kv_pool_arrays(layer_idx)?;
+                    (bt, logical_cols, kp, vp, ks, vs)
+                };
+                let out = dispatch_attn(
+                    &q_all,
+                    &projections.qg,
+                    total_rows,
+                    &kp,
+                    &vp,
+                    &ks,
+                    &vs,
+                    &kv_bt,
+                    bt_logical_cols,
+                    &layout.row_to_lane,
+                    &layout.query_ends,
+                    &sel_res,
+                    &dense_arr,
+                )?;
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.record_kv_reader(layer_idx, &out);
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                if let Some(planes) = &mut self.index_planes {
+                    planes.extend(pending_planes);
+                }
+                for (lane, tape) in lanes.iter_mut().zip(pending_qsa_tapes) {
+                    if let Some(ticket) = lane.ticket.as_mut() {
+                        ticket.qsa_tapes[i] = Some(tape);
+                    }
+                }
+                return Ok(out);
+            }
+        }
+
+        // Standard / on-demand selection path.
+        let mut selected_blocks_fast: Option<MxArray> = None;
+        if let Some(iq_rot_bf16) = iq_rot_bf16_opt.as_ref() {
+            let s_count = sparse_rows.len();
+            let mut used_fused = false;
+            if dtype == DType::BFloat16
+                && c.indexer_n_heads == 4
+                && c.indexer_head_dim == 128
+                && let Some(plane) = self
+                    .ssd_kv
+                    .as_mut()
+                    .and_then(|p| p.index_pool_array(layer_idx).ok())
+            {
+                let owned_r2l;
+                let r2l_arr = if s_count == total_rows {
+                    &layout.row_to_lane
+                } else {
+                    let r2l_vals: Vec<i32> =
+                        sparse_rows.iter().map(|s| s.lane_idx as i32).collect();
+                    owned_r2l = layout.sparse_r2l_array(&r2l_vals)?;
+                    &owned_r2l
+                };
+                let nb_vals: Vec<i32> = sparse_rows.iter().map(|s| s.nb as i32).collect();
+                let nb_arr = layout.sparse_nb_array(&nb_vals)?;
+                if let Some(sel_all) = crate::kernels::qwen4::metal::paged_indexer_select(
+                    iq_rot_bf16,
+                    &plane,
+                    &layout.block_tables,
+                    r2l_arr,
+                    &nb_arr,
+                    topk,
+                    max_nb_all,
+                )? {
+                    used_fused = true;
+                    if s_count == total_rows {
+                        selected_blocks_fast = Some(sel_all);
+                    } else {
+                        for (idx, s) in sparse_rows.iter().enumerate() {
+                            per_row_selected[s.global_row] =
+                                Some(sel_all.slice_axis(0, idx as i64, idx as i64 + 1)?);
+                        }
+                    }
+                }
+            }
+            if !used_fused {
+                let iq_rot_f32 = iq_rot_bf16.astype(DType::Float32)?;
+                for (l_idx, lane) in lanes.iter().enumerate() {
+                    let lane_sparse: Vec<(usize, &SsdSparseRowInfo)> = sparse_rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| s.lane_idx == l_idx)
+                        .collect();
+                    if lane_sparse.is_empty() {
+                        continue;
+                    }
+                    let max_nb = lane_sparse.iter().map(|(_, s)| s.nb).max().unwrap_or(0);
+                    let index_keys = self.ssd_kv_index_rows_for_seq(layer_idx, lane.seq, max_nb)?;
+                    let blocks_t = index_keys.astype(DType::Float32)?.transpose(None)?;
+                    for (idx, s) in lane_sparse {
+                        let nb_j = s.nb as i64;
+                        let iq_j = iq_rot_f32.slice_axis(0, idx as i64, idx as i64 + 1)?;
+                        let scores = iq_j
+                            .matmul(&blocks_t)?
+                            .clip(Some(0.0), None)?
+                            .sum(Some(&[1]), Some(false))?
+                            .div_scalar((c.indexer_head_dim as f64).sqrt())?
+                            .slice_axis(1, 0, nb_j)?;
+                        let topk_j = scores
+                            .argpartition(-(topk as i32), Some(-1))?
+                            .slice_axis(1, nb_j - topk as i64, nb_j)?
+                            .astype(DType::Int32)?
+                            .sort(Some(1))?;
+                        per_row_selected[s.global_row] = Some(topk_j);
+                    }
+                }
+            }
+        }
+
+        let selected_blocks = if let Some(fast) = selected_blocks_fast {
+            fast
+        } else if any_sparse {
+            let pad = MxArray::full(&[1, topk as i64], napi::Either::A(-1.0), Some(DType::Int32))?;
+            let rows: Vec<MxArray> = per_row_selected
+                .into_iter()
+                .map(|opt| opt.unwrap_or_else(|| pad.clone()))
+                .collect();
+            if rows.len() == 1 {
+                rows[0].clone()
+            } else {
+                MxArray::concatenate_many(rows.iter().collect(), Some(0))?
+            }
+        } else {
+            layout.dense_selected_zeros(total_rows)?
+        };
+
+        let out = if !any_cold {
+            let (kv_bt, bt_logical_cols, kp, vp, ks, vs) = {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes QSA lost SSD KV"))?;
+                let (bt, logical_cols) = ssd_kv.lanes_kv_block_table_shared(layer_idx, &seq_ids)?;
+                let (kp, vp, ks, vs) = ssd_kv.kv_pool_arrays(layer_idx)?;
+                (bt, logical_cols, kp, vp, ks, vs)
+            };
+            let gated = dispatch_attn(
+                &q_all,
+                &projections.qg,
+                total_rows,
+                &kp,
+                &vp,
+                &ks,
+                &vs,
+                &kv_bt,
+                bt_logical_cols,
+                &layout.row_to_lane,
+                &layout.query_ends,
+                &selected_blocks,
+                &dense_arr,
+            )?;
+            if let Some(ssd_kv) = &mut self.ssd_kv {
+                ssd_kv.record_kv_reader(layer_idx, &gated);
+                ssd_kv.unpin_layer(layer_idx);
+            }
+            gated
+        } else {
+            let sel_vals = {
+                let ssd_kv = self
+                    .ssd_kv
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes QSA lost SSD KV"))?;
+                if any_sparse {
+                    ssd_kv.eval_with_layer_sync(layer_idx, &[&selected_blocks])?;
+                    Some(selected_blocks.to_int32()?)
+                } else {
+                    ssd_kv.sync_layer_before_cpu_touch(layer_idx)?;
+                    None
+                }
+            };
+            let mut lane_needed: Vec<Vec<u32>> = Vec::with_capacity(num_lanes);
+            let mut total_needed = 0usize;
+            let mut row_base = 0usize;
+            for lane in lanes.iter() {
+                let r_l = lane.tokens.len();
+                let base = lane.state.history.len();
+                let total_b = (base + r_l).div_ceil(page_size);
+                let mut blocks: Vec<u32> = Vec::new();
+                let mut any_dense_in_lane = false;
+                for j in 0..r_l {
+                    if dense_mode[row_base + j] != 0 {
+                        any_dense_in_lane = true;
+                        let end_b = (base + j + 1).div_ceil(page_size).min(total_b);
+                        blocks.extend(0..end_b as u32);
+                    } else if let Some(ref vals) = sel_vals {
+                        let r_idx = row_base + j;
+                        let slice = &vals[r_idx * topk..(r_idx + 1) * topk];
+                        for &b in slice {
+                            if b >= 0 && (b as usize) < total_b {
+                                blocks.push(b as u32);
+                            }
+                        }
+                    }
+                }
+                if !any_dense_in_lane {
+                    for b in (base / page_size)..total_b {
+                        blocks.push(b as u32);
+                    }
+                }
+                blocks.sort_unstable();
+                blocks.dedup();
+                total_needed = total_needed.saturating_add(blocks.len());
+                lane_needed.push(blocks);
+                row_base += r_l;
+            }
+            let hot_slots = self
+                .ssd_kv
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes QSA lost SSD KV"))?
+                .hot_slots() as usize;
+
+            if total_needed <= hot_slots {
+                let reqs: Vec<(u32, &[u32])> = seq_ids
+                    .iter()
+                    .zip(lane_needed.iter())
+                    .map(|(&s, v)| (s, v.as_slice()))
+                    .collect();
+                let (kv_bt, bt_logical_cols, kp, vp, ks, vs) = {
+                    let ssd_kv = self
+                        .ssd_kv
+                        .as_mut()
+                        .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes QSA lost SSD KV"))?;
+                    let _ = ssd_kv.ensure_blocks_resident_batch(layer_idx, &reqs)?;
+                    let (bt, logical_cols) =
+                        ssd_kv.lanes_kv_block_table_shared(layer_idx, &seq_ids)?;
+                    let (kp, vp, ks, vs) = ssd_kv.fresh_kv_pool_arrays(layer_idx)?;
+                    (bt, logical_cols, kp, vp, ks, vs)
+                };
+                let gated = dispatch_attn(
+                    &q_all,
+                    &projections.qg,
+                    total_rows,
+                    &kp,
+                    &vp,
+                    &ks,
+                    &vs,
+                    &kv_bt,
+                    bt_logical_cols,
+                    &layout.row_to_lane,
+                    &layout.query_ends,
+                    &selected_blocks,
+                    &dense_arr,
+                )?;
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.record_kv_reader(layer_idx, &gated);
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                gated
+            } else {
+                // Sub-batch fallback when combined verify union exceeds `hot_slots`:
+                // dispatch 1 lane (if it fits) or 1 row at a time.
+                let r2l_1 = MxArray::from_int32(&[0], &[1])?;
+                let mut out_parts: Vec<MxArray> = Vec::with_capacity(total_rows);
+                let mut r_off = 0usize;
+                for (l_idx, lane) in lanes.iter().enumerate() {
+                    let r_l = lane.tokens.len();
+                    let base = lane.state.history.len();
+                    if lane_needed[l_idx].len() <= hot_slots {
+                        let (kv_bt, kp, vp, ks, vs) = {
+                            let ssd_kv = self.ssd_kv.as_mut().ok_or_else(|| {
+                                Error::from_reason("Qwen4 verify_lanes QSA lost SSD KV")
+                            })?;
+                            let _ = ssd_kv.ensure_blocks_resident_batch(
+                                layer_idx,
+                                &[(lane.seq, lane_needed[l_idx].as_slice())],
+                            )?;
+                            let bt = ssd_kv.build_lanes_kv_block_table(layer_idx, &[lane.seq])?;
+                            let (kp, vp, ks, vs) = ssd_kv.fresh_kv_pool_arrays(layer_idx)?;
+                            (bt, kp, vp, ks, vs)
+                        };
+                        let lo = r_off as i64;
+                        let hi = (r_off + r_l) as i64;
+                        let q_l = q_all.slice_axis(2, lo, hi)?;
+                        let qg_l = projections.qg.slice_axis(1, lo, hi)?;
+                        let r2l_l = MxArray::zeros(&[r_l as i64], Some(DType::Int32))?;
+                        let qends_l = layout.query_ends.slice_axis(0, lo, hi)?;
+                        let sel_l = selected_blocks.slice_axis(0, lo, hi)?;
+                        let dense_l = dense_arr.slice_axis(0, lo, hi)?;
+                        let out_l = dispatch_attn(
+                            &q_l, &qg_l, r_l, &kp, &vp, &ks, &vs, &kv_bt, 0, &r2l_l, &qends_l,
+                            &sel_l, &dense_l,
+                        )?;
+                        if let Some(ssd_kv) = &mut self.ssd_kv {
+                            ssd_kv.record_kv_reader(layer_idx, &out_l);
+                        }
+                        out_parts.push(out_l);
+                    } else {
+                        for j in 0..r_l {
+                            let pos = base + j;
+                            let row_total_b = (pos + 1).div_ceil(page_size);
+                            let mut row_needed: Vec<u32> = Vec::new();
+                            let r_idx = r_off + j;
+                            if dense_mode[r_idx] != 0 {
+                                row_needed.extend(0..row_total_b as u32);
+                            } else if let Some(ref vals) = sel_vals {
+                                let slice = &vals[r_idx * topk..(r_idx + 1) * topk];
+                                for &b in slice {
+                                    if b >= 0 && (b as usize) < row_total_b {
+                                        row_needed.push(b as u32);
+                                    }
+                                }
+                                row_needed.push((pos / page_size) as u32);
+                                row_needed.sort_unstable();
+                                row_needed.dedup();
+                            }
+                            let (kv_bt, kp, vp, ks, vs) = {
+                                let ssd_kv = self.ssd_kv.as_mut().ok_or_else(|| {
+                                    Error::from_reason("Qwen4 verify_lanes QSA lost SSD KV")
+                                })?;
+                                let _ = ssd_kv.ensure_blocks_resident_batch(
+                                    layer_idx,
+                                    &[(lane.seq, row_needed.as_slice())],
+                                )?;
+                                let bt =
+                                    ssd_kv.build_lanes_kv_block_table(layer_idx, &[lane.seq])?;
+                                let (kp, vp, ks, vs) = ssd_kv.fresh_kv_pool_arrays(layer_idx)?;
+                                (bt, kp, vp, ks, vs)
+                            };
+                            let ri = r_idx as i64;
+                            let q_r = q_all.slice_axis(2, ri, ri + 1)?;
+                            let qg_r = projections.qg.slice_axis(1, ri, ri + 1)?;
+                            let qends_r = layout.query_ends.slice_axis(0, ri, ri + 1)?;
+                            let sel_r = selected_blocks.slice_axis(0, ri, ri + 1)?;
+                            let dense_r = dense_arr.slice_axis(0, ri, ri + 1)?;
+                            let out_r = dispatch_attn(
+                                &q_r, &qg_r, 1, &kp, &vp, &ks, &vs, &kv_bt, 0, &r2l_1, &qends_r,
+                                &sel_r, &dense_r,
+                            )?;
+                            if let Some(ssd_kv) = &mut self.ssd_kv {
+                                ssd_kv.record_kv_reader(layer_idx, &out_r);
+                            }
+                            out_parts.push(out_r);
+                        }
+                    }
+                    r_off += r_l;
+                }
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.unpin_layer(layer_idx);
+                }
+                if out_parts.len() == 1 {
+                    out_parts.pop().ok_or_else(|| {
+                        Error::from_reason("Qwen4 SSD KV verify_lanes lost output")
+                    })?
+                } else {
+                    MxArray::concatenate_many(out_parts.iter().collect(), Some(1))?
+                }
+            }
+        };
+
+        // Step-0 bootstrap for multi-lane step-ahead verify prefetch.
+        if prefetch_enabled && any_cold && all_sparse {
+            let mut row_off = 0i64;
+            for lane in lanes.iter() {
+                let r_l = lane.tokens.len() as i64;
+                let slice = if num_lanes == 1 {
+                    selected_blocks.clone()
+                } else {
+                    selected_blocks.slice_axis(0, row_off, row_off + r_l)?
+                };
+                self.set_step_ahead_ids_for(lane.seq, layer_idx, slice);
+                row_off += r_l;
+            }
+        }
+
+        if let Some(planes) = &mut self.index_planes {
+            planes.extend(pending_planes);
+        }
+        for (lane, tape) in lanes.iter_mut().zip(pending_qsa_tapes) {
+            if let Some(ticket) = lane.ticket.as_mut() {
+                ticket.qsa_tapes[i] = Some(tape);
+            }
+        }
+        Ok(out)
     }
 }

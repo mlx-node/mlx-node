@@ -191,16 +191,27 @@ impl Decoder {
         pages: bool,
         run: impl FnOnce(&mut Self) -> Result<R>,
     ) -> Result<R> {
+        let prev_ssd_seq = self.active_ssd_seq;
         if pages {
-            self.paged
-                .as_mut()
-                .ok_or_else(|| Error::from_reason("Qwen4 lane step has no paged cache"))?
-                .activate_request(seq)
-                .map_err(Error::from_reason)?;
+            if let Some(adapter) = self.paged.as_mut() {
+                adapter.activate_request(seq).map_err(Error::from_reason)?;
+            } else if let Some(ssd_kv) = self.ssd_kv.as_ref() {
+                if !ssd_kv.has_seq(seq) {
+                    return Err(Error::from_reason(format!(
+                        "Qwen4 lane step seq {seq} is not registered in SSD KV pool"
+                    )));
+                }
+                self.active_ssd_seq = Some(seq);
+            } else {
+                return Err(Error::from_reason("Qwen4 lane step has no paged cache"));
+            }
         }
         self.swap_lane(state);
         let out = run(self);
         self.swap_lane(state);
+        if pages {
+            self.active_ssd_seq = prev_ssd_seq;
+        }
         out
     }
 
@@ -284,6 +295,7 @@ impl Decoder {
                 self.lane_steps += 1;
             }
         } else {
+            self.abort_ssd_kv_prefetch();
             crate::array::synchronize();
             if let Some(adapter) = &mut self.paged {
                 adapter.discard_pending_pool_writes();
@@ -291,6 +303,18 @@ impl Decoder {
                     if adapter.activate_request(seq).is_ok() {
                         let _ = adapter.rollback_last_tokens(count as u32);
                     }
+                }
+            } else if self.ssd_kv.is_some() {
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.discard_pending_gpu_writes();
+                    for &(seq, count) in &recorded {
+                        if let Some(cur) = ssd_kv.seq_len(seq) {
+                            let _ = ssd_kv.rollback_seq_to_len(seq, cur.saturating_sub(count));
+                        }
+                    }
+                }
+                for (seq, _) in recorded {
+                    self.clear_ssd_kv_prefetch_for_seq(seq);
                 }
             }
         }
@@ -343,15 +367,29 @@ impl Decoder {
             }
             self.begin_async_ple_lanes(&ple_specs[..n])?
         };
-        let wave_qsa_layout = match &self.paged {
-            Some(adapter) if self.can_use_paged_qsa_batch(x.dtype()?) => {
+        let ssd_seq_ids: Vec<u32> = lanes.iter().map(|l| l.seq).collect();
+        if self.ssd_kv.is_some() {
+            let prefetch_lanes: Vec<(u32, usize, usize)> = lanes
+                .iter()
+                .zip(base_positions.iter())
+                .map(|(l, &base)| (l.seq, base, 1))
+                .collect();
+            self.begin_ssd_kv_prefetch_pass_lanes(&prefetch_lanes)?;
+        }
+        let wave_qsa_layout = if self.can_use_paged_qsa_batch(x.dtype()?) {
+            if let Some(adapter) = &self.paged {
                 Some(WaveQsaLayout::from_step_lanes(
                     adapter,
                     lanes,
                     Some(&mut self.gather_block_cache.borrow_mut()),
                 )?)
+            } else if let Some(ssd_kv) = &self.ssd_kv {
+                Some(WaveQsaLayout::from_ssd_kv_step_lanes(ssd_kv, lanes)?)
+            } else {
+                None
             }
-            _ => None,
+        } else {
+            None
         };
         let wave_gdn_layout = WaveGdnLayout::from_step_lanes(lanes.len())?;
         let direct_metal = self
@@ -365,6 +403,7 @@ impl Decoder {
         let layers = self.config.num_hidden_layers;
         let mut next_normed: Option<MxArray> = None;
         for i in 0..layers {
+            self.finish_ssd_kv_prefetch_for_layer(i)?;
             let want_mix = !tap_layers.is_empty()
                 && tap_mode == hidden_taps::TapMode::NextAttnMix
                 && i > 0
@@ -379,6 +418,7 @@ impl Decoder {
                 want_mix,
                 &mut pending_ple,
             )?;
+            self.clear_ssd_kv_layer_ready();
             if !tap_layers.is_empty() {
                 match tap_mode {
                     hidden_taps::TapMode::StreamMean => {
@@ -417,7 +457,7 @@ impl Decoder {
                 direct_metal,
                 direct_cuda,
                 ple_ready,
-            );
+            ) || self.ssd_kv_prefetch_pre_wait_submit_due(i);
             if should_submit {
                 if let Some(ref normed) = carried_normed {
                     let extra = Self::carried_hc_prologue_arrays(normed);
@@ -437,6 +477,7 @@ impl Decoder {
             x = next;
             next_normed = carried_normed;
         }
+        self.finish_ssd_kv_prefetch_pass_lanes(&ssd_seq_ids, true)?;
         let (mixed, _) = self.hyper_rows_output(&x, next_normed.as_ref())?;
         let logits = if greedy_argmax {
             if let Some(ids) = self.lm_head_greedy(&mixed)? {
@@ -476,16 +517,20 @@ impl Decoder {
         let planes = self.index_planes.take().unwrap_or_default();
         if routes.is_none() && direct_metal {
             // Direct-mode Metal: ONE merged barrier flushing dirty KV/index pool
-            // writes + recurrent/conv states + taps + index planes (plus `&logits`
-            // for pure-greedy argmax which has no post-head sampling ops). Mark
-            // pool writes clean ONLY after submission returns `Ok(())`.
-            let pool_writes = self
-                .paged
-                .as_ref()
-                .ok_or_else(|| Error::from_reason("Qwen4 lane step has no paged cache"))?
-                .pending_pool_write_arrays_for_eval();
+            // writes + recurrent/conv states + taps + index planes + SSD prefetch
+            // arrays (plus `&logits` for pure-greedy argmax which has no post-head
+            // sampling ops). Mark pool writes clean ONLY after submission returns `Ok(())`.
+            let pool_writes = if let Some(adapter) = self.paged.as_ref() {
+                adapter.pending_pool_write_arrays_for_eval()
+            } else if let Some(ssd_kv) = self.ssd_kv.as_ref() {
+                ssd_kv.pending_gpu_write_arrays()
+            } else {
+                return Err(Error::from_reason("Qwen4 lane step has no paged cache"));
+            };
+            let ssd_prefetch = self.pending_ssd_kv_prefetch_arrays();
             let mut state_and_planes: Vec<&MxArray> = std::iter::once(&x)
                 .chain(pool_writes.iter())
+                .chain(ssd_prefetch.iter())
                 .chain(
                     lanes
                         .iter()
@@ -500,6 +545,8 @@ impl Decoder {
             MxArray::flush_graph_barrier_with_context(&state_and_planes, "qwen4::decoder::lanes")?;
             if let Some(adapter) = self.paged.as_mut() {
                 adapter.mark_pending_pool_writes_submitted();
+            } else if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+                ssd_kv.mark_pending_gpu_writes_submitted();
             }
         } else if routes.is_none() && direct_cuda {
             // Direct-mode CUDA: bundle dirty KV/index pool writes + lane states +
@@ -533,8 +580,10 @@ impl Decoder {
                     MxArray::concatenate_many(routes.iter().map(|(_, ids)| ids).collect(), Some(0))
                 })
                 .transpose()?;
+            let ssd_prefetch = self.pending_ssd_kv_prefetch_arrays();
             let completed: Vec<_> = std::iter::once(&logits)
                 .chain(std::iter::once(&x))
+                .chain(ssd_prefetch.iter())
                 .chain(
                     lanes
                         .iter()
@@ -547,11 +596,15 @@ impl Decoder {
             MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::lanes")?;
             // The K/V writes are inputs of the last row's page reads and the
             // index stores are in `completed`: this only clears their marks.
-            self.paged
-                .as_mut()
-                .ok_or_else(|| Error::from_reason("Qwen4 lane step has no paged cache"))?
-                .eval_pending_pool_writes()
-                .map_err(Error::from_reason)?;
+            if let Some(adapter) = self.paged.as_mut() {
+                adapter
+                    .eval_pending_pool_writes()
+                    .map_err(Error::from_reason)?;
+            } else if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+                ssd_kv.eval_pending_gpu_writes()?;
+            } else {
+                return Err(Error::from_reason("Qwen4 lane step has no paged cache"));
+            }
             if let (Some(routes), Some(tape)) = (routes, tape) {
                 let layers: Vec<_> = routes.iter().map(|(layer, _)| *layer).collect();
                 if !self.weights.commit_device_routes(
@@ -1666,6 +1719,7 @@ impl Decoder {
                     self.mark_tree_commit_failed(lane.seq, reason.clone());
                 }
             }
+            self.abort_ssd_kv_prefetch();
             crate::array::synchronize();
             if let Some(adapter) = &mut self.paged {
                 adapter.discard_pending_pool_writes();
@@ -1673,6 +1727,18 @@ impl Decoder {
                     if adapter.activate_request(seq).is_ok() {
                         let _ = adapter.rollback_last_tokens(count as u32);
                     }
+                }
+            } else if self.ssd_kv.is_some() {
+                if let Some(ssd_kv) = &mut self.ssd_kv {
+                    ssd_kv.discard_pending_gpu_writes();
+                    for &(seq, count) in &recorded {
+                        if let Some(cur) = ssd_kv.seq_len(seq) {
+                            let _ = ssd_kv.rollback_seq_to_len(seq, cur.saturating_sub(count));
+                        }
+                    }
+                }
+                for (seq, _) in recorded {
+                    self.clear_ssd_kv_prefetch_for_seq(seq);
                 }
             }
         }
@@ -1730,19 +1796,26 @@ impl Decoder {
                 ));
             }
             self.paged_chunk_start = base;
-            let adapter = self
-                .paged
-                .as_mut()
-                .ok_or_else(|| Error::from_reason("Qwen4 verify lane has no paged cache"))?;
-            adapter
-                .activate_request(lane.seq)
-                .map_err(Error::from_reason)?;
-            if adapter.request_tokens() != lane.state.history.as_slice() {
-                return Err(Error::from_reason("Qwen4 verify lane frontier mismatch"));
+            if let Some(adapter) = self.paged.as_mut() {
+                adapter
+                    .activate_request(lane.seq)
+                    .map_err(Error::from_reason)?;
+                if adapter.request_tokens() != lane.state.history.as_slice() {
+                    return Err(Error::from_reason("Qwen4 verify lane frontier mismatch"));
+                }
+                adapter
+                    .record_tokens(&lane.tokens)
+                    .map_err(Error::from_reason)?;
+            } else if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+                if ssd_kv.seq_tokens(lane.seq) != Some(lane.state.history.as_slice()) {
+                    return Err(Error::from_reason(
+                        "Qwen4 SSD KV verify lane frontier mismatch",
+                    ));
+                }
+                ssd_kv.record_seq_tokens(lane.seq, &lane.tokens)?;
+            } else {
+                return Err(Error::from_reason("Qwen4 verify lane has no paged cache"));
             }
-            adapter
-                .record_tokens(&lane.tokens)
-                .map_err(Error::from_reason)?;
             // Register rollback IMMEDIATELY after `record_tokens` succeeds so a
             // subsequent prefetch or embedding lookup failure rolls back this lane.
             recorded.push((lane.seq, lane.tokens.len()));
@@ -1774,15 +1847,29 @@ impl Decoder {
             .lookup_rows(&emb_key, &all_token_rows)?
             .reshape(&[1, total_rows as i64, self.config.hidden_size as i64])?;
         let mut x = MxArray::tile(&emb, &[1, 1, self.config.hc_count as i32])?;
-        let wave_qsa_layout = match &self.paged {
-            Some(adapter) if self.can_use_paged_qsa_batch(x.dtype()?) => {
+        let ssd_seq_ids: Vec<u32> = lanes.iter().map(|l| l.seq).collect();
+        if self.ssd_kv.is_some() {
+            let prefetch_lanes: Vec<(u32, usize, usize)> = lanes
+                .iter()
+                .zip(base_positions.iter())
+                .map(|(l, &base)| (l.seq, base, l.tokens.len()))
+                .collect();
+            self.begin_ssd_kv_prefetch_pass_lanes(&prefetch_lanes)?;
+        }
+        let wave_qsa_layout = if self.can_use_paged_qsa_batch(x.dtype()?) {
+            if let Some(adapter) = &self.paged {
                 Some(WaveQsaLayout::from_verify_lanes(
                     adapter,
                     lanes,
                     Some(&mut self.gather_block_cache.borrow_mut()),
                 )?)
+            } else if let Some(ssd_kv) = &self.ssd_kv {
+                Some(WaveQsaLayout::from_ssd_kv_verify_lanes(ssd_kv, lanes)?)
+            } else {
+                None
             }
-            _ => None,
+        } else {
+            None
         };
         let first_linear = (0..layers).find(|&l| self.config.linear(l));
         let wave_gdn_layout = WaveGdnLayout::from_verify_lanes(lanes, first_linear)?;
@@ -1792,6 +1879,7 @@ impl Decoder {
             self.weights.direct_identity_ready(layers) && super::super::cuda_qwen4_fast_enabled();
         let mut next_normed: Option<MxArray> = None;
         for i in 0..layers {
+            self.finish_ssd_kv_prefetch_for_layer(i)?;
             let want_mix = !tap_layers.is_empty()
                 && tap_mode == hidden_taps::TapMode::NextAttnMix
                 && i > 0
@@ -1806,6 +1894,7 @@ impl Decoder {
                 want_mix,
                 &mut pending_ple,
             )?;
+            self.clear_ssd_kv_layer_ready();
             if !tap_layers.is_empty() {
                 match tap_mode {
                     hidden_taps::TapMode::StreamMean => {
@@ -1857,7 +1946,7 @@ impl Decoder {
                 direct_metal,
                 direct_cuda,
                 ple_ready,
-            );
+            ) || self.ssd_kv_prefetch_pre_wait_submit_due(i);
             if should_submit {
                 if let Some(ref normed) = carried_normed {
                     let extra = Self::carried_hc_prologue_arrays(normed);
@@ -1877,6 +1966,7 @@ impl Decoder {
             x = next;
             next_normed = carried_normed;
         }
+        self.finish_ssd_kv_prefetch_pass_lanes(&ssd_seq_ids, false)?;
         let (mixed, _) = self.hyper_rows_output(&x, next_normed.as_ref())?;
         let logits = if greedy_argmax {
             if let Some(ids) = self.lm_head_greedy(&mixed)? {
@@ -1938,21 +2028,29 @@ impl Decoder {
         if routes.is_none() && direct_metal {
             // Direct-mode Metal: ONE merged barrier flushing dirty KV/index pool
             // writes + unevaluated pre-wave states + deduplicated tiny tapes +
-            // taps + planes + `&logits` (LAST, mirroring CUDA `verify_lanes`) so
-            // `output_hc + lm_head` co-schedule in CB #1 with zero redundant
-            // second pool-write barrier. Mark pool writes clean ONLY after
-            // submission succeeds.
-            let pool_writes = self
-                .paged
-                .as_ref()
-                .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes has no paged cache"))?
-                .pending_pool_write_arrays_for_eval();
+            // taps + planes + SSD prefetch arrays + `&logits` (LAST, mirroring
+            // CUDA `verify_lanes`) so `output_hc + lm_head` co-schedule in CB #1
+            // with zero redundant second pool-write barrier. Mark pool writes
+            // clean ONLY after submission succeeds.
+            let pool_writes = if let Some(adapter) = self.paged.as_ref() {
+                adapter.pending_pool_write_arrays_for_eval()
+            } else if let Some(ssd_kv) = self.ssd_kv.as_ref() {
+                ssd_kv.pending_gpu_write_arrays()
+            } else {
+                return Err(Error::from_reason("Qwen4 verify_lanes has no paged cache"));
+            };
+            let ssd_prefetch = self.pending_ssd_kv_prefetch_arrays();
             let mut state_and_taps: Vec<&MxArray> = Vec::with_capacity(64 + lanes.len() * 96);
             let mut seen: std::collections::HashSet<usize> =
                 std::collections::HashSet::with_capacity(128 + lanes.len() * 192);
             seen.insert(x.as_raw_ptr() as usize);
             state_and_taps.push(&x);
             for a in &pool_writes {
+                if seen.insert(a.as_raw_ptr() as usize) {
+                    state_and_taps.push(a);
+                }
+            }
+            for a in &ssd_prefetch {
                 if seen.insert(a.as_raw_ptr() as usize) {
                     state_and_taps.push(a);
                 }
@@ -1974,6 +2072,8 @@ impl Decoder {
             MxArray::flush_graph_barrier_with_context(&state_and_taps, finish_ctx)?;
             if let Some(adapter) = self.paged.as_mut() {
                 adapter.mark_pending_pool_writes_submitted();
+            } else if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+                ssd_kv.mark_pending_gpu_writes_submitted();
             }
         } else if routes.is_none() && direct_cuda {
             // Direct-mode CUDA: submit dirty KV/index pool writes + unevaluated
@@ -2023,6 +2123,7 @@ impl Decoder {
                     MxArray::concatenate_many(routes.iter().map(|(_, ids)| ids).collect(), Some(0))
                 })
                 .transpose()?;
+            let ssd_prefetch = self.pending_ssd_kv_prefetch_arrays();
             let mut completed: Vec<&MxArray> = Vec::with_capacity(64 + lanes.len() * 96);
             let mut seen: std::collections::HashSet<usize> =
                 std::collections::HashSet::with_capacity(128 + lanes.len() * 192);
@@ -2030,6 +2131,11 @@ impl Decoder {
             completed.push(&logits);
             if seen.insert(x.as_raw_ptr() as usize) {
                 completed.push(&x);
+            }
+            for a in &ssd_prefetch {
+                if seen.insert(a.as_raw_ptr() as usize) {
+                    completed.push(a);
+                }
             }
             for lane in lanes.iter() {
                 for cache in &lane.state.caches {
@@ -2048,11 +2154,15 @@ impl Decoder {
                 push_unique_unevaluated(p, &mut completed, &mut seen);
             }
             MxArray::eval_arrays_with_context(&completed, finish_ctx)?;
-            self.paged
-                .as_mut()
-                .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes has no paged cache"))?
-                .eval_pending_pool_writes()
-                .map_err(Error::from_reason)?;
+            if let Some(adapter) = self.paged.as_mut() {
+                adapter
+                    .eval_pending_pool_writes()
+                    .map_err(Error::from_reason)?;
+            } else if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+                ssd_kv.eval_pending_gpu_writes()?;
+            } else {
+                return Err(Error::from_reason("Qwen4 verify_lanes has no paged cache"));
+            }
             if let (Some(routes), Some(tape)) = (routes, tape) {
                 let layers: Vec<_> = routes.iter().map(|(layer, _)| *layer).collect();
                 if !self.weights.commit_device_routes(
@@ -2518,16 +2628,21 @@ impl Decoder {
             ));
         }
         self.paged_chunk_start = base;
-        let adapter = self
-            .paged
-            .as_mut()
-            .ok_or_else(|| Error::from_reason("Qwen4 lane step has no paged cache"))?;
-        if adapter.request_tokens() != self.history {
-            return Err(Error::from_reason("Qwen4 lane frontier mismatch"));
+        if let Some(adapter) = self.paged.as_mut() {
+            if adapter.request_tokens() != self.history {
+                return Err(Error::from_reason("Qwen4 lane frontier mismatch"));
+            }
+            adapter
+                .record_tokens(&[token])
+                .map_err(Error::from_reason)?;
+        } else if let Some(ssd_kv) = self.ssd_kv.as_mut() {
+            if ssd_kv.seq_tokens(seq) != Some(self.history.as_slice()) {
+                return Err(Error::from_reason("Qwen4 SSD KV lane frontier mismatch"));
+            }
+            ssd_kv.record_seq_tokens(seq, &[token])?;
+        } else {
+            return Err(Error::from_reason("Qwen4 lane step has no paged cache"));
         }
-        adapter
-            .record_tokens(&[token])
-            .map_err(Error::from_reason)?;
         // Register rollback IMMEDIATELY after `record_tokens` succeeds so a
         // subsequent prefetch or embedding lookup failure rolls back this lane.
         recorded.push((seq, 1));

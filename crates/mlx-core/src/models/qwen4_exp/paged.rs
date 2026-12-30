@@ -9,10 +9,10 @@ use crate::engine::hybrid_scheduler::{
     CachedMediaPrefixOutcome, HybridSchedulerBackend, HybridStepExecutor, NoRestoreTicket,
     ScheduledMultiLaneTreeCommit, ScheduledMultiLaneTreeLaneRequest, ScheduledPrefillPass,
     ScheduledPrefixAdmission, ScheduledSoloTreeVerifyRequest, ScheduledSoloTreeVerifyResult,
-    ScheduledStateCapacity,
+    ScheduledSsdKvPromotion, ScheduledStateCapacity, SchedulerCacheSnapshot,
 };
 use crate::engine::paged_stepper::PagedStepper;
-use crate::engine::scheduler::MeasuredConfig;
+use crate::engine::scheduler::{BlockTelemetry, MeasuredConfig};
 use crate::models::qwen3_5::dflash2_state::store::{EntryId, StoreHit};
 use crate::stream::{DeviceType, Stream};
 use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
@@ -63,6 +63,144 @@ fn metal_prefill_pass_ms() -> f64 {
 /// route to the exclusive `SsdKvPool` so generation has plenty of headroom
 /// without hitting the physical `LayerKVPool` limit.
 const SSD_KV_EXCLUSIVE_HEADROOM_TOKENS: usize = 8_192;
+
+/// Policy governing optional post-prefill proactive flushing of completed
+/// 4-block (16 KiB) aligned dirty SSD KV groups when a prompt finishes.
+#[derive(Clone, Copy, Debug)]
+enum SsdKvFinalFlushPolicy {
+    /// Uncontended / non-scheduled prefill: flush all completed aligned dirty
+    /// groups without a time cap or non-blocking staging fallback.
+    Unbounded,
+    /// Contended scheduled prefill (`budget_ms.is_some()`): flush only while
+    /// `Instant::now() < deadline`, using non-blocking staging reservation and
+    /// deferring immediately if GPU writes/readers are still in flight.
+    BudgetedNonBlocking { deadline: std::time::Instant },
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MultiSeqSsdPromoteFaultStage {
+    /// Fail immediately after dropping `LayerKVPool`, before `allocate_from_preflight`.
+    PostDropAlloc,
+    /// Fail immediately after `allocate_from_preflight`, during `hydrate_from_staging`.
+    PostDropHydrate,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static TEST_SSD_KV_MULTI_SEQ_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_PASS_INVARIANT_TEXT_KEYS_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_MULTI_SEQ_SSD_PROMOTE_FAULT: std::cell::RefCell<
+        Option<(MultiSeqSsdPromoteFaultStage, String)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only guard injecting a one-shot failure at `stage` during
+/// [`Inner::promote_paged_to_multi_seq_ssd_kv`].
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct MultiSeqSsdPromoteFaultGuard(Option<(MultiSeqSsdPromoteFaultStage, String)>);
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for MultiSeqSsdPromoteFaultGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        TEST_MULTI_SEQ_SSD_PROMOTE_FAULT.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn scoped_fail_multi_seq_ssd_promote_for_test(
+    stage: MultiSeqSsdPromoteFaultStage,
+    reason: &str,
+) -> MultiSeqSsdPromoteFaultGuard {
+    let prev = TEST_MULTI_SEQ_SSD_PROMOTE_FAULT
+        .with(|cell| cell.borrow_mut().replace((stage, reason.to_string())));
+    MultiSeqSsdPromoteFaultGuard(prev)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn take_test_multi_seq_ssd_promote_fault(stage: MultiSeqSsdPromoteFaultStage) -> Option<Error> {
+    TEST_MULTI_SEQ_SSD_PROMOTE_FAULT.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().is_some_and(|(s, _)| *s == stage) {
+            slot.take().map(|(_, msg)| Error::from_reason(msg))
+        } else {
+            None
+        }
+    })
+}
+
+/// Test-only guard overriding `MLX_QWEN4_SSD_KV_MULTI_SEQ` on the current thread
+/// so unit tests can exercise both scheduled multi-sequence `SsdKvPool` routing
+/// (`Some(true)`) and legacy exclusive-barrier routing (`Some(false)`).
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct SsdKvMultiSeqOverrideGuard(Option<bool>);
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for SsdKvMultiSeqOverrideGuard {
+    fn drop(&mut self) {
+        TEST_SSD_KV_MULTI_SEQ_OVERRIDE.with(|cell| cell.set(self.0));
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn scoped_ssd_kv_multi_seq_override(value: Option<bool>) -> SsdKvMultiSeqOverrideGuard {
+    let prev = TEST_SSD_KV_MULTI_SEQ_OVERRIDE.with(|cell| {
+        let prev = cell.get();
+        cell.set(value);
+        prev
+    });
+    SsdKvMultiSeqOverrideGuard(prev)
+}
+
+/// Test-only guard overriding [`Inner::pass_invariant_text_keys_enabled`] on
+/// the current thread so synthetic safetensors fixtures can exercise both
+/// pass-invariant (`Some(true)`) and pass-keyed (`None` / `Some(false)`)
+/// `LayerKVPool -> SsdKvPool` promotion paths.
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct PassInvariantTextKeysOverrideGuard(Option<bool>);
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for PassInvariantTextKeysOverrideGuard {
+    fn drop(&mut self) {
+        TEST_PASS_INVARIANT_TEXT_KEYS_OVERRIDE.with(|cell| cell.set(self.0));
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn scoped_pass_invariant_text_keys_override(
+    value: Option<bool>,
+) -> PassInvariantTextKeysOverrideGuard {
+    let prev = TEST_PASS_INVARIANT_TEXT_KEYS_OVERRIDE.with(|cell| {
+        let prev = cell.get();
+        cell.set(value);
+        prev
+    });
+    PassInvariantTextKeysOverrideGuard(prev)
+}
+
+/// Whether scheduled multi-sequence `SsdKvPool` routing is enabled. Defaults to
+/// `true`; set `MLX_QWEN4_SSD_KV_MULTI_SEQ=0|false|no|off` to fall back to the
+/// legacy exclusive-barrier SSD KV lane for A/B benchmarking.
+pub(super) fn ssd_kv_multi_seq_enabled() -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(v) = TEST_SSD_KV_MULTI_SEQ_OVERRIDE.with(std::cell::Cell::get) {
+        return v;
+    }
+    !matches!(
+        std::env::var("MLX_QWEN4_SSD_KV_MULTI_SEQ")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("0" | "false" | "no" | "off")
+    )
+}
 
 /// Effective exclusive-routing headroom for a physical in-RAM window.
 /// Production pools (`physical_limit > 8_192`) keep the full 8,192-token
@@ -335,6 +473,49 @@ fn get_last_prefill_slice_synchronized(inner: &Inner) -> bool {
     })
 }
 
+static INVALIDATED_SSD_KV_SEQS: std::sync::OnceLock<
+    Mutex<
+        std::collections::HashMap<
+            usize,
+            (std::sync::Weak<super::prefix_disk::Telemetry>, Vec<SeqId>),
+        >,
+    >,
+> = std::sync::OnceLock::new();
+
+fn record_invalidated_ssd_kv_seqs(inner: &Inner, seqs: &[SeqId]) {
+    if seqs.is_empty() {
+        return;
+    }
+    let key = Arc::as_ptr(&inner.telemetry) as usize;
+    let map = INVALIDATED_SSD_KV_SEQS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, (weak, _)| weak.strong_count() > 0);
+    let entry = guard
+        .entry(key)
+        .or_insert_with(|| (Arc::downgrade(&inner.telemetry), Vec::new()));
+    if entry.0.as_ptr() != Arc::as_ptr(&inner.telemetry) {
+        *entry = (Arc::downgrade(&inner.telemetry), Vec::new());
+    }
+    for &seq in seqs {
+        if !entry.1.contains(&seq) {
+            entry.1.push(seq);
+        }
+    }
+}
+
+fn take_invalidated_ssd_kv_seqs_for(inner: &Inner) -> Vec<SeqId> {
+    let key = Arc::as_ptr(&inner.telemetry) as usize;
+    let Some(map) = INVALIDATED_SSD_KV_SEQS.get() else {
+        return Vec::new();
+    };
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, (weak, _)| weak.strong_count() > 0);
+    match guard.remove(&key) {
+        Some((weak, seqs)) if weak.as_ptr() == Arc::as_ptr(&inner.telemetry) => seqs,
+        _ => Vec::new(),
+    }
+}
+
 fn record_base_gpu_stream(stream: Stream) {
     let generation = Stream::generation();
     if stream.inner.index != generation.inner.index {
@@ -430,6 +611,449 @@ pub fn gather_selected(
     crate::kernels::qwen4::gather_pages(&k, &v, &ks, &vs, &slots, heads, dim, bs)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SsdPrefixCellKey {
+    salt: u64,
+    row: usize,
+    slab_hash: [u8; 32],
+}
+
+struct SsdPrefixCellEntry {
+    cell: Arc<prefix_state::Cell>,
+    bytes: u64,
+    last_used: u64,
+    slab_chain: Vec<(u32, u64)>,
+    is_anchor: bool,
+    hits: u32,
+}
+
+/// Bounded in-RAM LRU store of recurrent [`prefix_state::Cell`] snapshots paired
+/// with content-addressed 1,024-token sealed slabs inside multi-sequence
+/// [`super::ssd_kv::SsdKvPool`].
+#[derive(Default)]
+pub struct SsdPrefixCellStore {
+    entries: std::collections::HashMap<SsdPrefixCellKey, SsdPrefixCellEntry>,
+    total_bytes: u64,
+    clock: u64,
+    last_eviction_epoch: u64,
+}
+
+impl SsdPrefixCellStore {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.last_eviction_epoch = 0;
+    }
+
+    /// Deepest cached prefix row (in tokens) currently stored, or `0` if empty.
+    pub fn max_cached_row(&self) -> usize {
+        self.entries.keys().map(|k| k.row).max().unwrap_or(0)
+    }
+
+    /// All physical `(global_slab, slab_gen)` pairs referenced by at least one
+    /// live cached prefix cell.
+    pub fn referenced_slabs(&self) -> std::collections::HashSet<(u32, u64)> {
+        let mut out = std::collections::HashSet::new();
+        for entry in self.entries.values() {
+            out.extend(entry.slab_chain.iter().copied());
+        }
+        out
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn cached_rows_for_test(&self) -> Vec<usize> {
+        let mut rows: Vec<usize> = self.entries.keys().map(|k| k.row).collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn anchor_rows_for_test(&self) -> Vec<usize> {
+        let mut rows: Vec<usize> = self
+            .entries
+            .iter()
+            .filter_map(|(k, e)| e.is_anchor.then_some(k.row))
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// Pick the next LRU eviction victim.
+    ///
+    /// When a proven shared anchor (`is_anchor && hits > 0`, e.g. a shared
+    /// subagent system prompt hit by multiple sessions) exists, un-hit secondary
+    /// anchors (`is_anchor && hits == 0`, e.g. a solo orchestrator prompt) are
+    /// evicted FIRST (tier 0), followed by regular tips (tier 1), and proven
+    /// shared anchors LAST (tier 2). Before any anchor has been hit, anchors
+    /// retain protection above regular tips.
+    fn pick_lru_victim(&self) -> Option<SsdPrefixCellKey> {
+        let has_proven_anchor = self.entries.values().any(|e| e.is_anchor && e.hits > 0);
+        self.entries
+            .iter()
+            .min_by_key(|(_, e)| {
+                let tier: u8 = if has_proven_anchor {
+                    if e.is_anchor && e.hits > 0 {
+                        2
+                    } else if !e.is_anchor {
+                        1
+                    } else {
+                        0
+                    }
+                } else if e.is_anchor {
+                    2
+                } else {
+                    1
+                };
+                (tier, e.last_used)
+            })
+            .map(|(k, _)| *k)
+    }
+
+    /// Remove superseded non-anchor tip entries belonging to the exact same
+    /// sequence lineage (`salt`, strictly shallower `row`, and `slab_chain`
+    /// starts with `entry.slab_chain`), returning total bytes freed.
+    pub fn retire_strict_non_anchor_ancestors(
+        &mut self,
+        salt: u64,
+        row: usize,
+        slab_chain: &[(u32, u64)],
+    ) -> u64 {
+        let victims: Vec<SsdPrefixCellKey> = self
+            .entries
+            .iter()
+            .filter_map(|(&key, entry)| {
+                (key.salt == salt
+                    && !entry.is_anchor
+                    && key.row < row
+                    && slab_chain.starts_with(&entry.slab_chain))
+                .then_some(key)
+            })
+            .collect();
+        let mut freed = 0u64;
+        for key in victims {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                freed = freed.saturating_add(removed.bytes);
+            }
+        }
+        freed
+    }
+
+    /// Prune entries whose physical `(gslab, slab_gen)` chain was evicted,
+    /// unsealed, or replaced in `ssd_kv`. Runs in O(1) whenever
+    /// `ssd_kv.slab_eviction_epoch()` has not advanced since the last sweep.
+    pub fn prune_dead(&mut self, ssd_kv: &super::ssd_kv::SsdKvPool) -> usize {
+        let epoch = ssd_kv.slab_eviction_epoch();
+        if epoch == self.last_eviction_epoch {
+            return 0;
+        }
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, entry| ssd_kv.slab_chain_live(&entry.slab_chain));
+        self.total_bytes = self.entries.values().map(|e| e.bytes).sum();
+        self.last_eviction_epoch = epoch;
+        before.saturating_sub(self.entries.len())
+    }
+
+    /// If `(salt, row, slab_hash)` ALREADY has a live entry whose bound
+    /// physical `(global_slab, slab_gen)` chain is live & sealed for `hashes`
+    /// in `ssd_kv`, touch its LRU clock (optionally upgrading `is_anchor`) and
+    /// return `true`.
+    ///
+    /// Prevents a cold sibling from overwriting an already-live shared anchor
+    /// (e.g. `10,240`) on a different physical slab while still allowing the
+    /// sibling to seal & publish its own unique deeper tip on its own slabs.
+    pub fn touch_if_live(
+        &mut self,
+        salt: u64,
+        row: usize,
+        slab_hash: [u8; 32],
+        hashes: &[[u8; 32]],
+        ssd_kv: &super::ssd_kv::SsdKvPool,
+        is_anchor: bool,
+    ) -> bool {
+        let key = SsdPrefixCellKey {
+            salt,
+            row,
+            slab_hash,
+        };
+        if let Some(existing) = self.entries.get_mut(&key)
+            && ssd_kv.slab_chain_live_for_hashes(&existing.slab_chain, hashes)
+        {
+            self.clock = self.clock.wrapping_add(1).max(1);
+            existing.last_used = self.clock;
+            existing.is_anchor |= is_anchor;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Check whether `(salt, row, slab_hash)` is currently stored with the exact
+    /// physical `(global_slab, slab_gen)` lineage `expected_chain` without
+    /// modifying its LRU timestamp.
+    pub fn contains_verified(
+        &self,
+        salt: u64,
+        row: usize,
+        slab_hash: [u8; 32],
+        expected_chain: &[(u32, u64)],
+    ) -> bool {
+        let key = SsdPrefixCellKey {
+            salt,
+            row,
+            slab_hash,
+        };
+        self.entries
+            .get(&key)
+            .is_some_and(|e| e.slab_chain.as_slice() == expected_chain)
+    }
+
+    /// Mark an existing `(salt, row, slab_hash)` entry matching `expected_chain`
+    /// as recently used, optionally upgrading `is_anchor` when the caller
+    /// identifies it as a shared prefix anchor.
+    pub fn touch_verified(
+        &mut self,
+        salt: u64,
+        row: usize,
+        slab_hash: [u8; 32],
+        expected_chain: &[(u32, u64)],
+        is_anchor: bool,
+    ) -> bool {
+        let key = SsdPrefixCellKey {
+            salt,
+            row,
+            slab_hash,
+        };
+        if let Some(existing) = self.entries.get_mut(&key)
+            && existing.slab_chain.as_slice() == expected_chain
+        {
+            self.clock = self.clock.wrapping_add(1).max(1);
+            existing.last_used = self.clock;
+            existing.is_anchor |= is_anchor;
+            existing.hits = existing.hits.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Look up `(salt, row, slab_hash)` verifying its recorded physical slab
+    /// chain equals `expected_chain`, touching its LRU clock on hit.
+    pub fn get_verified(
+        &mut self,
+        salt: u64,
+        row: usize,
+        slab_hash: [u8; 32],
+        expected_chain: &[(u32, u64)],
+    ) -> Option<Arc<prefix_state::Cell>> {
+        let key = SsdPrefixCellKey {
+            salt,
+            row,
+            slab_hash,
+        };
+        if let Some(existing) = self.entries.get_mut(&key)
+            && existing.slab_chain.as_slice() == expected_chain
+        {
+            self.clock = self.clock.wrapping_add(1).max(1);
+            existing.last_used = self.clock;
+            return Some(Arc::clone(&existing.cell));
+        }
+        None
+    }
+
+    /// Insert or deduplicate a recurrent `cell` at `(salt, row, slab_hash)` bound
+    /// to its exact physical `(global_slab, slab_gen)` lineage `slab_chain`,
+    /// evicting oldest LRU entries (non-anchor tips before shared anchors) as
+    /// needed so `total_bytes <= max_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert(
+        &mut self,
+        salt: u64,
+        row: usize,
+        slab_hash: [u8; 32],
+        slab_chain: Vec<(u32, u64)>,
+        cell: Arc<prefix_state::Cell>,
+        is_anchor: bool,
+        max_bytes: u64,
+    ) -> bool {
+        let cell_bytes = cell.bytes();
+        if max_bytes == 0
+            || cell_bytes > max_bytes
+            || slab_chain.is_empty()
+            || slab_chain
+                .len()
+                .saturating_mul(super::ssd_kv::SSD_KV_SLAB_TOKENS)
+                != row
+        {
+            return false;
+        }
+        let key = SsdPrefixCellKey {
+            salt,
+            row,
+            slab_hash,
+        };
+        self.clock = self.clock.wrapping_add(1).max(1);
+        if let Some(existing) = self.entries.get_mut(&key) {
+            if existing.slab_chain == slab_chain {
+                existing.last_used = self.clock;
+                existing.is_anchor |= is_anchor;
+                return true;
+            }
+            if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        while self.total_bytes.saturating_add(cell_bytes) > max_bytes && !self.entries.is_empty() {
+            let Some(victim_key) = self.pick_lru_victim() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        if self.total_bytes.saturating_add(cell_bytes) > max_bytes {
+            return false;
+        }
+        self.entries.insert(
+            key,
+            SsdPrefixCellEntry {
+                cell,
+                bytes: cell_bytes,
+                last_used: self.clock,
+                slab_chain,
+                is_anchor,
+                hits: 0,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_add(cell_bytes);
+        true
+    }
+
+    /// Find the deepest slab count `d` in `1..=slab_hashes.len()` whose
+    /// recurrent `Cell` is cached for `(salt, d * SSD_KV_SLAB_TOKENS, slab_hashes[d - 1])`
+    /// AND whose OWN bound physical `(global_slab, slab_gen)` chain is still
+    /// live & sealed for `slab_hashes[..d]` in `ssd_kv`, touching its LRU clock
+    /// on hit.
+    pub fn find_deepest_match_live(
+        &mut self,
+        salt: u64,
+        slab_hashes: &[[u8; 32]],
+        ssd_kv: &super::ssd_kv::SsdKvPool,
+    ) -> Option<(usize, Vec<(u32, u64)>, Arc<prefix_state::Cell>)> {
+        for d in (1..=slab_hashes.len()).rev() {
+            let row = d * super::ssd_kv::SSD_KV_SLAB_TOKENS;
+            let key = SsdPrefixCellKey {
+                salt,
+                row,
+                slab_hash: slab_hashes[d - 1],
+            };
+            if let Some(entry) = self.entries.get_mut(&key)
+                && ssd_kv.slab_chain_live_for_hashes(&entry.slab_chain, &slab_hashes[..d])
+            {
+                self.clock = self.clock.wrapping_add(1).max(1);
+                entry.last_used = self.clock;
+                entry.hits = entry.hits.saturating_add(1);
+                return Some((d, entry.slab_chain.clone(), Arc::clone(&entry.cell)));
+            }
+        }
+        None
+    }
+
+    /// Read-only deepest live match (in tokens) directly verifying each
+    /// candidate cell's own bound physical `(global_slab, slab_gen)` chain
+    /// against `slab_hashes[..d]` in `ssd_kv`, for scheduler prefix probing.
+    pub fn find_deepest_match_readonly_live(
+        &self,
+        salt: u64,
+        slab_hashes: &[[u8; 32]],
+        ssd_kv: &super::ssd_kv::SsdKvPool,
+    ) -> Option<usize> {
+        for d in (1..=slab_hashes.len()).rev() {
+            let row = d * super::ssd_kv::SSD_KV_SLAB_TOKENS;
+            let key = SsdPrefixCellKey {
+                salt,
+                row,
+                slab_hash: slab_hashes[d - 1],
+            };
+            if let Some(entry) = self.entries.get(&key)
+                && ssd_kv.slab_chain_live_for_hashes(&entry.slab_chain, &slab_hashes[..d])
+            {
+                return Some(row);
+            }
+        }
+        None
+    }
+
+    /// Find the deepest slab count `d` in `1..=matched_hashes.len()` whose
+    /// recurrent `Cell` is cached for `(salt, d * SSD_KV_SLAB_TOKENS, matched_hashes[d - 1])`
+    /// AND matches the exact live physical `(global_slab, slab_gen)` chain
+    /// `matched_chain[..d]`, touching its LRU clock on hit.
+    pub fn find_deepest_match_verified(
+        &mut self,
+        salt: u64,
+        matched_hashes: &[[u8; 32]],
+        matched_chain: &[(u32, u64)],
+    ) -> Option<(usize, Arc<prefix_state::Cell>)> {
+        let limit = matched_hashes.len().min(matched_chain.len());
+        for d in (1..=limit).rev() {
+            let row = d * super::ssd_kv::SSD_KV_SLAB_TOKENS;
+            if let Some(cell) =
+                self.get_verified(salt, row, matched_hashes[d - 1], &matched_chain[..d])
+            {
+                return Some((d, cell));
+            }
+        }
+        None
+    }
+
+    /// Read-only deepest match (tokens) verifying exact physical slab lineage
+    /// for scheduler prefix probing.
+    pub fn find_deepest_match_readonly_verified(
+        &self,
+        salt: u64,
+        matched_hashes: &[[u8; 32]],
+        matched_chain: &[(u32, u64)],
+    ) -> Option<usize> {
+        let limit = matched_hashes.len().min(matched_chain.len());
+        for d in (1..=limit).rev() {
+            let row = d * super::ssd_kv::SSD_KV_SLAB_TOKENS;
+            if self.contains_verified(salt, row, matched_hashes[d - 1], &matched_chain[..d]) {
+                return Some(row);
+            }
+        }
+        None
+    }
+
+    /// Reclaim at least `shortfall` bytes by evicting oldest LRU entries
+    /// (preferring non-anchor tips before shared anchors).
+    pub fn reclaim(&mut self, shortfall: u64) -> u64 {
+        let mut freed = 0u64;
+        while freed < shortfall && !self.entries.is_empty() {
+            let Some(victim_key) = self.pick_lru_victim() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                freed = freed.saturating_add(removed.bytes);
+            }
+        }
+        freed
+    }
+}
+
 pub struct Prefix {
     pub cached: usize,
     pub suffix: usize,
@@ -479,8 +1103,15 @@ impl PagedBackend for Inner {
     }
     fn paged_prefill(&mut self, tokens: &[u32], _: &Prefix, stream: Stream) -> Result<MxArray> {
         let total_prompt_len = self.decoder.history.len() + tokens.len();
-        self.paged_prefill_with_options(tokens, &[], true, total_prompt_len, stream)?
-            .ok_or_else(|| Error::from_reason("Qwen4 paged prefill produced no logits"))
+        self.paged_prefill_with_options(
+            tokens,
+            &[],
+            true,
+            total_prompt_len,
+            stream,
+            SsdKvFinalFlushPolicy::Unbounded,
+        )?
+        .ok_or_else(|| Error::from_reason("Qwen4 paged prefill produced no logits"))
     }
     fn begin_paged_decode(&mut self) -> Result<Self::PagedDecode<'_>> {
         Ok(PagedStepper(Step(self)))
@@ -609,6 +1240,7 @@ impl PagedBackend for Inner {
         self.preserve_warm_ssd_on_abort = None;
         self.turn_explicit_max_new_tokens = None;
         let seq = self.active_seq.unwrap_or(0);
+        self.ssd_kv_no_publish_seqs.remove(&seq);
         self.prefix_states.clear_seq_prefix_breakpoints(seq);
         self.decoder.clear_scheduled_chunk_ple_for(seq);
         if self.exclusive_draft_armed {
@@ -713,10 +1345,16 @@ impl PagedBackend for Inner {
                 self.clear_saved_history();
             }
         } else if self.decoder.ssd_kv.is_some() {
-            let owns_ssd_kv = self
+            let exclusive_owner = self
                 .ssd_kv_owner
                 .is_some_and(|(owner_seq, _)| owner_seq == seq);
-            if owns_ssd_kv {
+            let multi_seq_member = self.ssd_kv_owner.is_none()
+                && self
+                    .decoder
+                    .ssd_kv
+                    .as_ref()
+                    .is_some_and(|ssd_kv| ssd_kv.has_seq(seq));
+            if exclusive_owner {
                 if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
                     ssd_kv.log_phase_delta("turn_end");
                 }
@@ -734,9 +1372,15 @@ impl PagedBackend for Inner {
                 } else {
                     let sync_res = self.decoder.ssd_kv.as_mut().map(|ssd_kv| {
                         ssd_kv.eval_pending_gpu_writes()?;
-                        crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
-                            "qwen4::ssd_kv::finalize_paged_turn",
-                        )?;
+                        if let Err(err) =
+                            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                                "qwen4::ssd_kv::finalize_paged_turn",
+                            )
+                        {
+                            ssd_kv.latch_gpu_fault(&err);
+                            return Err(err);
+                        }
+                        ssd_kv.note_gpu_streams_synced_checked();
                         ssd_kv.check_writer_health()?;
                         if !ssd_kv.has_normal_kv_planes() {
                             return Err(Error::from_reason(
@@ -758,9 +1402,137 @@ impl PagedBackend for Inner {
                         keep_reuse = false;
                     }
                 }
-            } else if !keep_reuse {
-                self.decoder.reset();
-                self.clear_saved_history();
+            } else if multi_seq_member {
+                if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                    ssd_kv.log_phase_delta("turn_end");
+                }
+                self.try_restore_retryable_ssd_kv_planes();
+                if self.decoder.ssd_kv.as_ref().is_none_or(|s| !s.has_seq(seq)) {
+                    keep_reuse = false;
+                }
+                if self.ssd_kv_is_poisoned() {
+                    let _ = self.recover_poisoned_ssd_kv_pool();
+                    keep_reuse = false;
+                } else if !keep_reuse {
+                    self.decoder.clear_ssd_kv_prefetch_for_seq(seq);
+                    self.decoder.reset();
+                    self.clear_saved_history();
+                    if self.decoder.active_ssd_seq == Some(seq) {
+                        self.decoder.active_ssd_seq = None;
+                    }
+                    let mut should_restore = false;
+                    let mut poisoned_after = false;
+                    if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                        let _ = ssd_kv.eval_pending_gpu_writes();
+                        let rel = ssd_kv.release_seq(seq);
+                        if rel.is_err()
+                            || ssd_kv.is_gpu_faulted()
+                            || !ssd_kv.has_normal_kv_planes()
+                            || ssd_kv.check_writer_health().is_err()
+                        {
+                            poisoned_after = true;
+                        } else {
+                            self.ssd_prefix_cells.prune_dead(ssd_kv);
+                        }
+                    }
+                    if !poisoned_after {
+                        self.prune_orphaned_ssd_kv_slabs();
+                        if self.ssd_kv_is_poisoned() {
+                            poisoned_after = true;
+                        } else if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() {
+                            should_restore = ssd_kv.active_seq_count() == 0
+                                && self.open_turns.is_empty()
+                                && (ssd_kv.cached_unpinned_slab_count() == 0
+                                    || self.ssd_prefix_cells.is_empty());
+                        }
+                    }
+                    if poisoned_after {
+                        let _ = self.recover_poisoned_ssd_kv_pool();
+                    } else if should_restore {
+                        let _ = self.deactivate_ssd_kv_and_restore_paged();
+                    }
+                } else {
+                    let sync_res = self.decoder.ssd_kv.as_mut().map(|ssd_kv| {
+                        ssd_kv.eval_pending_gpu_writes()?;
+                        if let Err(err) =
+                            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                                "qwen4::ssd_kv::finalize_paged_turn_multi",
+                            )
+                        {
+                            ssd_kv.latch_gpu_fault(&err);
+                            return Err(err);
+                        }
+                        ssd_kv.note_gpu_streams_synced_checked();
+                        ssd_kv.check_writer_health()?;
+                        if !ssd_kv.has_normal_kv_planes() {
+                            return Err(Error::from_reason(
+                                "SsdKvPool missing normal KV planes on turn close",
+                            ));
+                        }
+                        Ok(())
+                    });
+                    if let Some(Err(err)) = sync_res {
+                        tracing::warn!(
+                            target: "mlx_core::qwen4_exp::ssd_kv",
+                            seq,
+                            error = %err,
+                            "failed to flush/sync multi-seq SSD KV writes on turn close; releasing sequence"
+                        );
+                        self.decoder.clear_ssd_kv_prefetch_for_seq(seq);
+                        self.decoder.reset();
+                        self.clear_saved_history();
+                        if self.ssd_kv_is_poisoned() {
+                            self.clear_ssd_prefix_cells();
+                            let _ = self.recover_poisoned_ssd_kv_pool();
+                        } else {
+                            let mut should_restore = false;
+                            let mut poisoned_after = false;
+                            if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                                let rel = ssd_kv.release_seq(seq);
+                                if rel.is_err()
+                                    || ssd_kv.is_gpu_faulted()
+                                    || !ssd_kv.has_normal_kv_planes()
+                                    || ssd_kv.check_writer_health().is_err()
+                                {
+                                    poisoned_after = true;
+                                } else {
+                                    self.ssd_prefix_cells.prune_dead(ssd_kv);
+                                }
+                            }
+                            if !poisoned_after {
+                                self.prune_orphaned_ssd_kv_slabs();
+                                if self.ssd_kv_is_poisoned() {
+                                    poisoned_after = true;
+                                } else if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() {
+                                    should_restore = ssd_kv.active_seq_count() == 0
+                                        && self.open_turns.is_empty()
+                                        && (ssd_kv.cached_unpinned_slab_count() == 0
+                                            || self.ssd_prefix_cells.is_empty());
+                                }
+                            }
+                            if poisoned_after {
+                                let _ = self.recover_poisoned_ssd_kv_pool();
+                            } else if should_restore {
+                                let _ = self.deactivate_ssd_kv_and_restore_paged();
+                            }
+                        }
+                        keep_reuse = false;
+                    }
+                }
+            } else {
+                let restored_ssd_kv = self.try_restore_retryable_ssd_kv_planes();
+                if self.ssd_kv_is_poisoned() {
+                    let _ = self.recover_poisoned_ssd_kv_pool();
+                    keep_reuse = false;
+                } else if restored_ssd_kv && self.should_deactivate_idle_multi_seq_ssd_kv() {
+                    self.decoder.reset();
+                    self.clear_saved_history();
+                    let _ = self.deactivate_ssd_kv_and_restore_paged();
+                    keep_reuse = false;
+                } else if !keep_reuse {
+                    self.decoder.reset();
+                    self.clear_saved_history();
+                }
             }
         } else if !keep_reuse {
             self.decoder.reset();
@@ -769,6 +1541,10 @@ impl PagedBackend for Inner {
         if !keep_reuse {
             self.decoder.clear_gather_block_cache();
             self.reset_draft_lane(seq);
+            self.prefix_states.clear_row_idle(seq);
+        } else if !self.open_turns.contains(&seq) {
+            self.prefix_states
+                .note_row_idle(seq, std::time::Instant::now());
         }
         if let Some(adapter) = self.decoder.paged.as_ref() {
             self.decoder
@@ -796,6 +1572,7 @@ impl PagedBackend for Inner {
         set_last_prefill_slice_synchronized(self, false);
         self.turn_explicit_max_new_tokens = None;
         let seq = self.active_seq.unwrap_or(0);
+        self.ssd_kv_no_publish_seqs.remove(&seq);
         self.prefix_states.clear_seq_prefix_breakpoints(seq);
         self.decoder.clear_scheduled_chunk_ple_for(seq);
         let preserve_warm_paged = std::mem::take(&mut self.preserve_warm_paged_on_abort);
@@ -824,7 +1601,9 @@ impl PagedBackend for Inner {
             return;
         }
         if preserve_warm_ssd == Some(seq)
-            && self.ssd_kv_owner.is_some_and(|(owner, _)| owner == seq)
+            && (self.ssd_kv_owner.is_some_and(|(owner, _)| owner == seq)
+                || (self.ssd_kv_owner.is_none()
+                    && self.decoder.ssd_kv.as_ref().is_some_and(|s| s.has_seq(seq))))
             && self
                 .decoder
                 .ssd_kv
@@ -890,19 +1669,71 @@ impl PagedBackend for Inner {
             }
         }
         self.decoder.clear_tree_commit_failed(seq);
+        self.prefix_states.clear_row_idle(seq);
         self.discard_bf16_decode_checkpoint(seq);
         self.close_prefix_turn(seq);
         let owns_ssd_kv = self
             .ssd_kv_owner
             .is_some_and(|(owner_seq, _)| owner_seq == seq);
+        let multi_seq_member = self.ssd_kv_owner.is_none()
+            && self
+                .decoder
+                .ssd_kv
+                .as_ref()
+                .is_some_and(|ssd_kv| ssd_kv.has_seq(seq));
         if let Some(adapter) = &mut self.decoder.paged {
             drain_paged_writes_before_release(adapter);
             let _ = adapter.release_request();
         } else if self.decoder.ssd_kv.is_some() {
-            if owns_ssd_kv {
+            let restored_ssd_kv = self.try_restore_retryable_ssd_kv_planes();
+            if self.ssd_kv_is_poisoned() {
+                let _ = self.recover_poisoned_ssd_kv_pool();
+            } else if owns_ssd_kv {
                 if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
                     ssd_kv.discard_pending_gpu_writes();
                 }
+                self.decoder.reset();
+                self.clear_saved_history();
+                let _ = self.deactivate_ssd_kv_and_restore_paged();
+            } else if multi_seq_member {
+                self.decoder.clear_ssd_kv_prefetch_for_seq(seq);
+                if self.decoder.active_ssd_seq == Some(seq) {
+                    self.decoder.active_ssd_seq = None;
+                }
+                let mut should_restore = false;
+                let mut poisoned_after = false;
+                if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                    let _ = ssd_kv.eval_pending_gpu_writes();
+                    let rel = ssd_kv.release_seq(seq);
+                    if rel.is_err()
+                        || ssd_kv.is_gpu_faulted()
+                        || !ssd_kv.has_normal_kv_planes()
+                        || ssd_kv.check_writer_health().is_err()
+                    {
+                        poisoned_after = true;
+                    } else {
+                        self.ssd_prefix_cells.prune_dead(ssd_kv);
+                    }
+                }
+                if !poisoned_after {
+                    self.prune_orphaned_ssd_kv_slabs();
+                    if self.ssd_kv_is_poisoned() {
+                        poisoned_after = true;
+                    } else if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() {
+                        should_restore = ssd_kv.active_seq_count() == 0
+                            && self.open_turns.is_empty()
+                            && (ssd_kv.cached_unpinned_slab_count() == 0
+                                || self.ssd_prefix_cells.is_empty());
+                    }
+                }
+                self.decoder.reset();
+                self.clear_saved_history();
+                if poisoned_after {
+                    let _ = self.recover_poisoned_ssd_kv_pool();
+                } else if should_restore {
+                    let _ = self.deactivate_ssd_kv_and_restore_paged();
+                }
+            } else if restored_ssd_kv && self.should_deactivate_idle_multi_seq_ssd_kv() {
                 self.decoder.reset();
                 self.clear_saved_history();
                 let _ = self.deactivate_ssd_kv_and_restore_paged();
@@ -912,7 +1743,7 @@ impl PagedBackend for Inner {
         }
         self.reset_draft_lane(seq);
         let _ = self.decoder.take_prefill_ckpt();
-        if self.decoder.ssd_kv.is_some() && !owns_ssd_kv {
+        if self.decoder.ssd_kv.is_some() && !owns_ssd_kv && !multi_seq_member {
             // A non-owner aborted before acquiring `decoder.ssd_kv`: clear only
             // its active transient state while leaving the current SSD KV
             // owner's warm pool and parked `DecoderState` in `self.rows` intact.
@@ -1054,7 +1885,7 @@ impl Inner {
         prompt_tokens: u32,
         breakpoints: &[u32],
     ) {
-        if self.decoder.paged.is_none() {
+        if self.decoder.paged.is_none() && self.decoder.ssd_kv.is_none() {
             self.prefix_states.clear_seq_prefix_breakpoints(seq);
             return;
         }
@@ -1069,15 +1900,29 @@ impl Inner {
         tokens_identity: Option<&Arc<()>>,
         cache_salt: u64,
     ) -> u32 {
-        if tokens.len() < prefix_state::BLOCK_ROWS
-            || self.prefix_states.store.entries().next().is_none()
-            || tokens.contains(&(IMAGE_TOKEN_ID as u32))
-        {
+        if tokens.len() < prefix_state::BLOCK_ROWS || tokens.contains(&(IMAGE_TOKEN_ID as u32)) {
             return 0;
         }
         let Some(adapter) = self.decoder.paged.as_ref() else {
+            if self.ssd_kv_prefix_publish_capable()
+                && let Some(ssd_kv) = self.decoder.ssd_kv.as_ref()
+                && tokens.len() > super::ssd_kv::SSD_KV_SLAB_TOKENS
+                && !self.ssd_prefix_cells.is_empty()
+            {
+                let slab_hashes = super::ssd_kv::ssd_kv_slab_hashes_for_tokens(
+                    cache_salt,
+                    &tokens[..tokens.len() - 1],
+                );
+                return self
+                    .ssd_prefix_cells
+                    .find_deepest_match_readonly_live(cache_salt, &slab_hashes, ssd_kv)
+                    .unwrap_or(0) as u32;
+            }
             return 0;
         };
+        if self.prefix_states.store.entries().next().is_none() {
+            return 0;
+        }
         let grid = self.decoder.prefill_slice_size();
         let pass_invariant = self.pass_invariant_text_keys_enabled();
         let keys = if pass_invariant {
@@ -1251,12 +2096,19 @@ impl Inner {
         }
         self.ensure_kv_pool_restored()?;
         let seq = self.active_seq.unwrap_or(0);
+        if reuse {
+            self.ssd_kv_no_publish_seqs.remove(&seq);
+        } else {
+            self.ssd_kv_no_publish_seqs.insert(seq);
+        }
         self.activate_row(seq)?;
         if let Some(media) = self.media_prefill.as_mut() {
             media.cache_salt = salt;
         }
         let mut media_spec = self.media_specs.get(&seq).cloned();
-        let healthy_warm_ssd_owner = self.ssd_kv_owner.is_some_and(|(owner, _)| owner == seq)
+        let healthy_warm_ssd_owner = (self.ssd_kv_owner.is_some_and(|(owner, _)| owner == seq)
+            || (self.ssd_kv_owner.is_none()
+                && self.decoder.ssd_kv.as_ref().is_some_and(|s| s.has_seq(seq))))
             && self
                 .decoder
                 .ssd_kv
@@ -1276,9 +2128,12 @@ impl Inner {
             (None, None) => true,
         };
         let adapter_warm = if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() {
-            self.ssd_kv_owner == Some((seq, salt))
-                && ssd_kv.check_writer_health().is_ok()
-                && ssd_kv.has_normal_kv_planes()
+            let seq_matches = if self.ssd_kv_owner.is_some() {
+                self.ssd_kv_owner == Some((seq, salt))
+            } else {
+                ssd_kv.has_seq(seq) && ssd_kv.seq_salt(seq) == Some(salt)
+            };
+            seq_matches && ssd_kv.check_writer_health().is_ok() && ssd_kv.has_normal_kv_planes()
         } else {
             self.decoder.paged.as_ref().is_none_or(|adapter| {
                 adapter.is_live_for_continue_for(seq)
@@ -1319,6 +2174,255 @@ impl Inner {
                 "context_length_exceeded: prompt ({}) exceeds effective context window ({effective_context})",
                 tokens.len()
             )));
+        }
+        // Scheduled multi-sequence `SsdKvPool` path: when `SsdKvPool` is active
+        // in multi-seq mode (`!in_chat_barrier && ssd_kv_owner.is_none()`),
+        // register/reset ONLY `seq` without tearing down `SsdKvPool` or
+        // disturbing any sibling sequence sharing the pool. If the pool is
+        // poisoned (e.g. latched non-OOM `gpu_fault`), tear it down and restore
+        // a healthy `LayerKVPool` before continuing.
+        if !self.in_chat_barrier && self.decoder.ssd_kv.is_some() && self.ssd_kv_owner.is_none() {
+            self.try_restore_retryable_ssd_kv_planes();
+            if self.ssd_kv_is_poisoned() {
+                let _ = self.recover_poisoned_ssd_kv_pool();
+                self.activate_row(seq)?;
+                if !reuse {
+                    self.ssd_kv_no_publish_seqs.insert(seq);
+                }
+                warm = false;
+                if self.decoder.paged.is_some() && self.supports_scheduled_ssd_kv() {
+                    let physical_limit = self.physical_context_limit();
+                    let headroom = ssd_kv_exclusive_headroom(physical_limit);
+                    let explicit_output = self.turn_explicit_max_new_tokens.unwrap_or(0);
+                    let needs_ssd_kv = tokens.len().saturating_add(headroom) > physical_limit
+                        || tokens.len().saturating_add(explicit_output) > physical_limit;
+                    if needs_ssd_kv && media_spec.is_none() && self.media_prefill.is_none() {
+                        let _ = self.promote_paged_to_multi_seq_ssd_kv_for(Some(seq))?;
+                        if !reuse {
+                            self.ssd_kv_no_publish_seqs.insert(seq);
+                        }
+                    }
+                }
+            } else if warm
+                && self
+                    .decoder
+                    .ssd_kv
+                    .as_ref()
+                    .is_some_and(|ssd_kv| !ssd_kv.has_seq(seq))
+            {
+                warm = false;
+            }
+        }
+        if !self.in_chat_barrier && self.decoder.ssd_kv.is_some() && self.ssd_kv_owner.is_none() {
+            if !warm && media_spec.is_some() {
+                if allow_media_fallback {
+                    return Ok(PrimePrefixOutcome::FallbackExclusive);
+                }
+                if healthy_warm_ssd_owner {
+                    self.preserve_warm_ssd_on_abort = Some(seq);
+                }
+                return Err(Error::from_reason(
+                    "Qwen4 scheduled cached-media turn requires LayerKVPool and cannot cold-prefill image placeholders on SsdKvPool",
+                ));
+            }
+            if let Err(err) = self.decoder.check_cancelled() {
+                if healthy_warm_ssd_owner {
+                    self.preserve_warm_ssd_on_abort = Some(seq);
+                }
+                return Err(err);
+            }
+            self.close_prefix_turn(seq);
+            let mut fell_back_to_paged_disk = false;
+            if !warm {
+                // 1. Content-addressed 1,024-token slab prefix cache lookup &
+                //    zero-I/O refcounted restore.
+                if reuse
+                    && self.ssd_kv_prefix_publish_capable()
+                    && media_spec.is_none()
+                    && self.media_prefill.is_none()
+                    && tokens.len() > super::ssd_kv::SSD_KV_SLAB_TOKENS
+                    && !self.ssd_prefix_cells.is_empty()
+                {
+                    let matched_hit = if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() {
+                        if self.ssd_prefix_cells.prune_dead(ssd_kv) > 0 {
+                            self.prefix_states.bump_probe_generation();
+                        }
+                        let slab_hashes = super::ssd_kv::ssd_kv_slab_hashes_for_tokens(
+                            salt,
+                            &tokens[..tokens.len() - 1],
+                        );
+                        self.ssd_prefix_cells
+                            .find_deepest_match_live(salt, &slab_hashes, ssd_kv)
+                    } else {
+                        None
+                    };
+                    if let Some((d, matched_chain, cell)) = matched_hit {
+                        let cached_len = d * super::ssd_kv::SSD_KV_SLAB_TOKENS;
+                        self.decoder.clear_ssd_kv_prefetch_for_seq(seq);
+                        self.ensure_ssd_kv_seq_slot_for(seq)?;
+                        let mut setup_err: Option<Error> = None;
+                        if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                            if ssd_kv.has_seq(seq)
+                                && let Err(err) = ssd_kv
+                                    .eval_pending_gpu_writes()
+                                    .and_then(|()| ssd_kv.release_seq(seq))
+                            {
+                                setup_err = Some(err);
+                            }
+                            if setup_err.is_none()
+                                && let Err(err) = ssd_kv.begin_seq_with_prefix_chain(
+                                    seq,
+                                    salt,
+                                    &tokens[..cached_len],
+                                    &matched_chain,
+                                )
+                            {
+                                setup_err = Some(err);
+                            }
+                        }
+                        if let Some(err) = setup_err {
+                            if self.ssd_kv_is_poisoned() {
+                                let _ = self.recover_poisoned_ssd_kv_pool();
+                            }
+                            return Err(err);
+                        }
+                        self.prune_orphaned_ssd_kv_slabs();
+                        // Set `active_ssd_seq` BEFORE resetting/restoring so
+                        // `reset_sequence_fields_inner` clears only `seq`'s
+                        // prefetch state and preserves live siblings' prefetch.
+                        self.decoder.active_ssd_seq = Some(seq);
+                        self.reset_decoder_preserving_peer_commit_quarantine(
+                            Some(seq),
+                            "qwen4::decoder::prime_prefix_restore_multi_ssd",
+                        );
+                        if let Err(err) = self
+                            .decoder
+                            .restore_cell_shared(&cell, &tokens[..cached_len])
+                        {
+                            if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                                let _ = ssd_kv.release_seq(seq);
+                            }
+                            self.prune_orphaned_ssd_kv_slabs();
+                            self.decoder.active_ssd_seq = None;
+                            return Err(err);
+                        }
+                        self.clear_saved_history();
+                        self.reset_draft_lane_context(seq);
+                        self.prefix_states.clear_seq_draft_window(seq);
+                        if self.has_mtp {
+                            self.mtp.forget(seq);
+                        }
+                        self.prefix_states.counters.restored += 1;
+                        self.telemetry.sync(&self.prefix_states);
+                        tracing::debug!(
+                            target: "mlx_core::qwen4_exp::ssd_kv",
+                            seq,
+                            cached = cached_len,
+                            prompt = tokens.len(),
+                            "restored multi-seq SsdKvPool prefix from slab cache"
+                        );
+                        return Ok(PrimePrefixOutcome::Ready(Prefix {
+                            cached: cached_len,
+                            suffix: tokens.len() - cached_len,
+                            match_source: "ram_state",
+                        }));
+                    }
+                }
+
+                // 2. Idle fallback to `LayerKVPool` durable `ssd_state`: if
+                //    `SsdKvPool` missed, no sibling turn/seq is active, and
+                //    the prompt fits comfortably inside `LayerKVPool` with an
+                //    intact `prefix_disk` match, deactivate `SsdKvPool` and
+                //    fall through to `LayerKVPool`'s `ssd_state` restore.
+                let physical_limit = self.physical_context_limit();
+                let headroom = ssd_kv_exclusive_headroom(physical_limit);
+                let explicit_output = self.turn_explicit_max_new_tokens.unwrap_or(0);
+                let fits_paged = tokens.len().saturating_add(headroom) <= physical_limit
+                    && tokens.len().saturating_add(explicit_output) <= physical_limit;
+                let idle_for_fallback = self.open_turns.iter().all(|&id| id == seq)
+                    && self.rows.keys().all(|&id| id == seq)
+                    && self
+                        .decoder
+                        .ssd_kv
+                        .as_ref()
+                        .is_some_and(|s| s.active_seq_ids().iter().all(|&id| id == seq));
+                if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref()
+                    && self.ssd_prefix_cells.prune_dead(ssd_kv) > 0
+                {
+                    self.prefix_states.bump_probe_generation();
+                }
+                if reuse
+                    && allow_disk
+                    && fits_paged
+                    && idle_for_fallback
+                    && media_spec.is_none()
+                    && self.media_prefill.is_none()
+                    && !tokens.contains(&(IMAGE_TOKEN_ID as u32))
+                    && self.intact_disk_text_match_depth(seq, tokens, salt)
+                        > self.ssd_prefix_cells.max_cached_row()
+                {
+                    match self.deactivate_ssd_kv_for_incoming_turn() {
+                        Ok(()) if self.decoder.paged.is_some() => {
+                            fell_back_to_paged_disk = true;
+                        }
+                        Ok(()) => {}
+                        Err(err) if self.decoder.ssd_kv.is_some() => {
+                            tracing::debug!(
+                                target: "mlx_core::qwen4_exp::ssd_kv",
+                                seq,
+                                error = %err,
+                                "SsdKvPool idle fallback to LayerKVPool prefix_disk declined pre-commit; proceeding cold on SsdKvPool"
+                            );
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+
+                if !fell_back_to_paged_disk {
+                    self.decoder.clear_ssd_kv_prefetch_for_seq(seq);
+                    self.ensure_ssd_kv_seq_slot_for(seq)?;
+                    let mut setup_err: Option<Error> = None;
+                    if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                        if ssd_kv.has_seq(seq)
+                            && let Err(err) = ssd_kv
+                                .eval_pending_gpu_writes()
+                                .and_then(|()| ssd_kv.release_seq(seq))
+                        {
+                            setup_err = Some(err);
+                        }
+                        if setup_err.is_none()
+                            && let Err(err) = ssd_kv.begin_seq(seq, salt, &[])
+                        {
+                            setup_err = Some(err);
+                        }
+                    }
+                    if let Some(err) = setup_err {
+                        if self.ssd_kv_is_poisoned() {
+                            let _ = self.recover_poisoned_ssd_kv_pool();
+                        }
+                        return Err(err);
+                    }
+                    self.prune_orphaned_ssd_kv_slabs();
+                    self.decoder.active_ssd_seq = Some(seq);
+                    self.reset_decoder_preserving_peer_commit_quarantine(
+                        Some(seq),
+                        "qwen4::decoder::prime_prefix_reset_multi_ssd",
+                    );
+                    self.clear_saved_history();
+                    self.reset_draft_lane_context(seq);
+                    self.prefix_states.clear_seq_draft_window(seq);
+                }
+            }
+            if !fell_back_to_paged_disk {
+                self.decoder.active_ssd_seq = Some(seq);
+                let cached = if warm { self.decoder.history.len() } else { 0 };
+                let match_source = if cached > 0 { "warm_live" } else { "none" };
+                return Ok(PrimePrefixOutcome::Ready(Prefix {
+                    cached,
+                    suffix: tokens.len() - cached,
+                    match_source,
+                }));
+            }
         }
         if self.ssd_kv_plan.is_some() {
             let explicit_output = self.turn_explicit_max_new_tokens.unwrap_or(0);
@@ -1439,6 +2543,9 @@ impl Inner {
                     }
                     return Err(err);
                 }
+                if !reuse {
+                    self.ssd_kv_no_publish_seqs.insert(seq);
+                }
                 warm = false;
                 self.reset_decoder_preserving_peer_commit_quarantine(
                     Some(seq),
@@ -1527,21 +2634,58 @@ impl Inner {
         // Design B `cuda_gdn_batch` + `ple_gate_conv_cuda_ckpt`).
         let text_single_pass_eligible = text && self.single_pass_prefix_enabled();
         let mut precomputed_chain: Option<Vec<u64>> = None;
-        let (cuts, anchors, mut ends, keys) = if text {
+        let (cuts, anchors, ssd_tip_anchor, mut ends, keys) = if text {
             let cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
-            let anchors = self.prefix_states.anchors_for_seq(Some(seq), tokens);
+            let mut anchors = self.prefix_states.anchors_for_seq(Some(seq), tokens);
+            let pass_invariant = self.pass_invariant_text_keys_enabled();
+            let mut ssd_tip_anchor = None;
+            if publish
+                && pass_invariant
+                && self.supports_scheduled_ssd_kv()
+                && tokens.len() > super::ssd_kv::SSD_KV_SLAB_TOKENS
+            {
+                let slab = super::ssd_kv::SSD_KV_SLAB_TOKENS;
+                let replay_cap = cuts
+                    .last()
+                    .copied()
+                    .unwrap_or_else(|| tokens.len().saturating_sub(1));
+                let shared_anchor = anchors
+                    .iter()
+                    .filter_map(|&a| {
+                        let floored = (a / slab) * slab;
+                        (floored >= slab && floored <= replay_cap).then_some(floored)
+                    })
+                    .max()
+                    .or_else(|| (tokens.len() > 10_240 && replay_cap >= 10_240).then_some(10_240));
+                if let Some(shared) = shared_anchor
+                    && !anchors.contains(&shared)
+                {
+                    anchors.push(shared);
+                    anchors.sort_unstable();
+                    anchors.dedup();
+                }
+                if tokens.len() >= 16_384 {
+                    let aligned_1024 = (replay_cap / slab) * slab;
+                    if aligned_1024 >= slab && !anchors.contains(&aligned_1024) {
+                        ssd_tip_anchor = Some(aligned_1024);
+                    }
+                }
+            }
             let ends = if text_single_pass_eligible {
                 // Recomputed below once prefix lookup, pool allocation, and
                 // checkpoint headroom resolve; pass-invariant text keys do not
                 // depend on `ends`.
                 Vec::new()
             } else {
-                let pass_cuts = prefix_state::merge_cuts(&cuts, &anchors);
+                let mut pass_anchors = anchors.clone();
+                if let Some(tip) = ssd_tip_anchor {
+                    pass_anchors.push(tip);
+                }
+                let pass_cuts = prefix_state::merge_cuts(&cuts, &pass_anchors);
                 prefix_state::pass_ends(tokens.len(), &pass_cuts, |row| {
                     self.decoder.prefill_rows_at(row)
                 })
             };
-            let pass_invariant = self.pass_invariant_text_keys_enabled();
             let keys = if !publish {
                 Vec::new()
             } else if pass_invariant {
@@ -1558,7 +2702,7 @@ impl Inner {
                     &keys,
                 );
             }
-            (cuts, anchors, ends, keys)
+            (cuts, anchors, ssd_tip_anchor, ends, keys)
         } else if is_media {
             let matched_plan = if publish && self.media_prefill.is_none() {
                 let pass_invariant = self.pass_invariant_text_keys_enabled();
@@ -1594,13 +2738,14 @@ impl Inner {
                 match Arc::try_unwrap(plan_arc) {
                     Ok(plan) => {
                         precomputed_chain = Some(plan.chain);
-                        (plan.cuts, Vec::new(), plan.ends, plan.keys)
+                        (plan.cuts, Vec::new(), None, plan.ends, plan.keys)
                     }
                     Err(plan_arc) => {
                         precomputed_chain = Some(plan_arc.chain.clone());
                         (
                             plan_arc.cuts.clone(),
                             Vec::new(),
+                            None,
                             plan_arc.ends.clone(),
                             plan_arc.keys.clone(),
                         )
@@ -1622,10 +2767,10 @@ impl Inner {
                 };
                 let (cuts, ends, keys) =
                     self.media_pass_plan_and_keys(tokens, runs, positions, publish);
-                (cuts, Vec::new(), ends, keys)
+                (cuts, Vec::new(), None, ends, keys)
             }
         } else {
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), None, Vec::new(), Vec::new())
         };
         let chain = if publish {
             Some(precomputed_chain.unwrap_or_else(|| {
@@ -2043,6 +3188,8 @@ impl Inner {
             }
             let mark = entry.mark();
             self.prefix_states.store.touch(hit.id);
+            self.prefix_states
+                .touch_entry(hit.id, std::time::Instant::now());
             self.prefix_states.counters.restored += 1;
             if !restored_cell_is_media && cached > 0 {
                 self.restore_draft_window_for_hit(seq, hit.id, cached, &tokens[..cached]);
@@ -2109,7 +3256,13 @@ impl Inner {
                         .prefill_rows_at_mode(row, self.decoder.metal_media_tiled_qsa_eligible())
                 })
             } else {
-                prefix_state::pass_ends_from(cached, tokens.len(), &anchors, |row| {
+                let mut pass_anchors = anchors.clone();
+                if let Some(tip) = ssd_tip_anchor {
+                    pass_anchors.push(tip);
+                    pass_anchors.sort_unstable();
+                    pass_anchors.dedup();
+                }
+                prefix_state::pass_ends_from(cached, tokens.len(), &pass_anchors, |row| {
                     self.decoder.prefill_rows_at(row)
                 })
             };
@@ -2117,7 +3270,11 @@ impl Inner {
             // Tight-fit host fallback: split at assistant openings and anchors
             // so checkpoints publish at pass boundaries with zero extra
             // `prefill_ckpt` frontier retained.
-            let pass_cuts = prefix_state::merge_cuts(&cuts, &anchors);
+            let mut pass_anchors = anchors.clone();
+            if let Some(tip) = ssd_tip_anchor {
+                pass_anchors.push(tip);
+            }
+            let pass_cuts = prefix_state::merge_cuts(&cuts, &pass_anchors);
             ends = prefix_state::pass_ends(tokens.len(), &pass_cuts, |row| {
                 self.decoder.prefill_rows_at(row)
             });
@@ -2129,6 +3286,7 @@ impl Inner {
                 prefix_state::PassPlan {
                     cuts,
                     anchors,
+                    ssd_tip_anchor,
                     ends,
                     keys,
                     single_pass_ckpt,
@@ -2410,7 +3568,9 @@ impl Inner {
             );
             match reset_res {
                 Ok(super::ssd_kv::SsdKvResetOutcome::Reset) => {
+                    self.clear_ssd_prefix_cells();
                     self.ssd_kv_owner = Some((seq, salt));
+                    self.decoder.active_ssd_seq = None;
                     self.evict_parked_peers_for_ssd_kv(seq);
                     return Ok(());
                 }
@@ -2434,6 +3594,7 @@ impl Inner {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         let prev_owner = self.ssd_kv_owner.take();
+                        self.clear_ssd_prefix_cells();
                         self.paged_restore_pending = true;
                         self.decoder.ssd_kv = None;
                         if let Some((owner_seq, _)) = prev_owner
@@ -2496,6 +3657,9 @@ impl Inner {
         };
         for peer in evicted_peers {
             self.reset_draft_lane(peer);
+        }
+        if res.is_ok() {
+            self.clear_ssd_prefix_cells();
         }
         res
     }
@@ -2573,10 +3737,17 @@ impl Inner {
                 &self._pool_guard,
             )?;
             let old_ssd = self.decoder.ssd_kv.take();
+            let old_ssd_seqs: Vec<SeqId> = old_ssd
+                .as_ref()
+                .map(super::ssd_kv::SsdKvPool::active_seq_ids)
+                .unwrap_or_default();
             if let Some(ssd_kv) = old_ssd.as_ref() {
                 log_ssd_kv_deactivating(ssd_kv.stats());
             }
             let prev_owner = self.ssd_kv_owner.take();
+            self.clear_ssd_prefix_cells();
+            self.ssd_kv_no_publish_seqs.clear();
+            self.decoder.active_ssd_seq = None;
             self.paged_restore_pending = true;
             detached_io = old_ssd.map(super::ssd_kv::SsdKvPool::detach_io);
             if let Some((owner_seq, _)) = prev_owner
@@ -2585,6 +3756,16 @@ impl Inner {
                 self.release_scheduled_recurrent_for(owner_seq);
                 if self.in_chat_barrier {
                     self.evicted_barrier_seqs.push(owner_seq);
+                }
+            }
+            for peer_seq in old_ssd_seqs {
+                if self.active_seq != Some(peer_seq)
+                    && prev_owner.is_none_or(|(owner, _)| owner != peer_seq)
+                {
+                    self.release_scheduled_recurrent_for(peer_seq);
+                    if self.in_chat_barrier {
+                        self.evicted_barrier_seqs.push(peer_seq);
+                    }
                 }
             }
             if let Some(guard) = &self._pool_guard {
@@ -2601,8 +3782,11 @@ impl Inner {
     /// double-allocation so multi-lane concurrent scheduling resumes.
     pub fn deactivate_ssd_kv_and_restore_paged(&mut self) -> Result<()> {
         self.decoder.abort_ssd_kv_prefetch();
+        self.clear_ssd_prefix_cells();
+        self.ssd_kv_no_publish_seqs.clear();
         if self.decoder.ssd_kv.is_none() {
             self.ssd_kv_owner = None;
+            self.decoder.active_ssd_seq = None;
             return self.ensure_kv_pool_restored();
         }
         // Quiesce GPU streams and join `WriteBehind` + `ReadPool` threads
@@ -2618,6 +3802,13 @@ impl Inner {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let prev_owner = self.ssd_kv_owner.take();
+        let old_ssd_seqs: Vec<SeqId> = self
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .map(super::ssd_kv::SsdKvPool::active_seq_ids)
+            .unwrap_or_default();
+        self.decoder.active_ssd_seq = None;
         self.paged_restore_pending = true;
         self.decoder.ssd_kv = None;
         if let Some((owner_seq, _)) = prev_owner
@@ -2628,11 +3819,1021 @@ impl Inner {
                 self.evicted_barrier_seqs.push(owner_seq);
             }
         }
+        for peer_seq in old_ssd_seqs {
+            if self.active_seq != Some(peer_seq)
+                && prev_owner.is_none_or(|(owner, _)| owner != peer_seq)
+            {
+                self.release_scheduled_recurrent_for(peer_seq);
+                if self.in_chat_barrier {
+                    self.evicted_barrier_seqs.push(peer_seq);
+                }
+            }
+        }
         if let Some(guard) = &self._pool_guard {
             crate::cache_limit::coordinator().update_pool(guard.id(), 0);
         }
         crate::array::memory::clear_cache();
         self.restore_paged_pool_locked()
+    }
+
+    /// Whether the active `SsdKvPool` is poisoned by a latched GPU sync fault,
+    /// missing normal KV planes, or a sticky background writer error.
+    pub(super) fn ssd_kv_is_poisoned(&self) -> bool {
+        self.decoder.ssd_kv.as_ref().is_some_and(|ssd_kv| {
+            ssd_kv.is_gpu_faulted()
+                || !ssd_kv.has_normal_kv_planes()
+                || ssd_kv.check_writer_health().is_err()
+        })
+    }
+
+    /// Retry sibling-preserving normal KV plane restoration when `SsdKvPool`
+    /// is neither GPU-faulted nor writer-faulted, only waiting in retryable
+    /// `WarmIncomplete` after a transient plane allocation failure. Returns
+    /// `true` iff normal KV planes were restored and the pool is now healthy.
+    fn try_restore_retryable_ssd_kv_planes(&mut self) -> bool {
+        let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() else {
+            return false;
+        };
+        if ssd_kv.is_gpu_faulted()
+            || ssd_kv.check_writer_health().is_err()
+            || !ssd_kv.is_layer_prefill_warm_incomplete()
+        {
+            return false;
+        }
+        crate::array::memory::clear_cache();
+        if ssd_kv.abort_layer_prefill().is_ok()
+            && ssd_kv.has_normal_kv_planes()
+            && !ssd_kv.is_gpu_faulted()
+            && ssd_kv.check_writer_health().is_ok()
+        {
+            if let Some(active) = self.decoder.active_ssd_seq
+                && !ssd_kv.has_seq(active)
+            {
+                self.decoder.active_ssd_seq = None;
+            }
+            self.decoder.abort_ssd_kv_prefetch();
+            self.decoder.clear_gather_block_cache();
+            return true;
+        }
+        false
+    }
+
+    /// Clear every live recurrent, draft, MTP, prefix-turn, and cached-media
+    /// state for `affected_seqs` after their backing KV pool (`LayerKVPool` or
+    /// `SsdKvPool`) was dropped or torn down, and publish `affected_seqs` so
+    /// `HybridScheduler` rewinds active peers into preemption replay and drops
+    /// idle owners' live-table timestamps.
+    fn invalidate_peers_after_pool_loss(&mut self, affected_seqs: &[SeqId]) {
+        self.decoder.abort_ssd_kv_prefetch();
+        self.decoder.clear_ssd_kv_prefetch_history();
+        self.decoder.active_ssd_seq = None;
+        self.ssd_kv_owner = None;
+        self.clear_ssd_prefix_cells();
+        self.ssd_kv_no_publish_seqs.clear();
+        self.prefill_runs.clear();
+        self.media_specs.clear();
+        self.decoder.clear_scheduled_chunk_ple();
+        self.decoder.clear_gather_block_cache();
+        for &seq in affected_seqs {
+            self.release_scheduled_recurrent_for(seq);
+        }
+        self.prefix_states.turns.clear();
+        self.prefix_states.decode_tracks.clear();
+        self.decoder.reset();
+        self.active_seq = None;
+        self.clear_saved_history();
+        record_invalidated_ssd_kv_seqs(self, affected_seqs);
+    }
+
+    /// Tear down a poisoned `SsdKvPool` (e.g. after a non-OOM GPU sync fault
+    /// latches `gpu_fault`), restore a fresh runway `LayerKVPool`, clear all
+    /// affected sequences' recurrent/draft/MTP/prefix state, and return every
+    /// affected `SeqId` (also queued for [`HybridSchedulerBackend::take_invalidated_ssd_kv_seqs`]).
+    pub fn recover_poisoned_ssd_kv_pool(&mut self) -> Vec<SeqId> {
+        if !self.ssd_kv_is_poisoned() || self.try_restore_retryable_ssd_kv_planes() {
+            return Vec::new();
+        }
+        let mut affected: Vec<SeqId> = self
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .map(super::ssd_kv::SsdKvPool::active_seq_ids)
+            .unwrap_or_default();
+        if let Some((owner, _)) = self.ssd_kv_owner {
+            affected.push(owner);
+        }
+        affected.extend(self.rows.keys().copied());
+        if let Some(active) = self.active_seq {
+            affected.push(active);
+        }
+        affected.extend(self.open_turns.iter().copied());
+        affected.extend(self.active_scheduled_seqs.iter().copied());
+        affected.sort_unstable();
+        affected.dedup();
+
+        let gpu_faulted = self
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .is_some_and(super::ssd_kv::SsdKvPool::is_gpu_faulted);
+        tracing::warn!(
+            target: "mlx_core::qwen4_exp::ssd_kv",
+            gpu_faulted,
+            affected = ?affected,
+            "recovering poisoned SsdKvPool: detaching pool, restoring LayerKVPool, and invalidating affected peers"
+        );
+
+        self.decoder.abort_ssd_kv_prefetch();
+        self.decoder.clear_ssd_kv_prefetch_history();
+        self.decoder.clear_gather_block_cache();
+        if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+            log_ssd_kv_deactivating(ssd_kv.stats());
+            ssd_kv.discard_pending_gpu_writes();
+            synchronize_gpu_streams();
+            ssd_kv.shutdown_io();
+        }
+        {
+            let _growth_guard = crate::cache_limit::pool_growth_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.ssd_kv_owner = None;
+            self.clear_ssd_prefix_cells();
+            self.ssd_kv_no_publish_seqs.clear();
+            self.decoder.active_ssd_seq = None;
+            self.paged_restore_pending = true;
+            self.decoder.ssd_kv = None;
+            if let Some(guard) = &self._pool_guard {
+                crate::cache_limit::coordinator().update_pool(guard.id(), 0);
+            }
+            crate::array::memory::clear_cache();
+            if let Err(restore_err) = self.restore_paged_pool_locked() {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::ssd_kv",
+                    error = %restore_err,
+                    "best-effort LayerKVPool restore after poisoned SsdKvPool teardown failed; paged_restore_pending remains armed"
+                );
+            }
+        }
+        self.invalidate_peers_after_pool_loss(&affected);
+        affected
+    }
+
+    /// Verify that an active multi-sequence `SsdKvPool` has enough free
+    /// 256-block slabs for `growths` (`(seq_id, target_tokens)`) BEFORE
+    /// entering `Decoder` (where a non-`is_paged_allocation_blocked` error
+    /// would reset decoder state). Returns a typed slab-exhaustion error when
+    /// slabs are insufficient so `HybridScheduler` can reclaim idle owners or
+    /// preempt and retry cleanly.
+    fn check_ssd_kv_slab_headroom(&self, growths: &[(SeqId, usize)], ctx: &str) -> Result<()> {
+        let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() else {
+            return Ok(());
+        };
+        if self.ssd_kv_owner.is_some() || growths.is_empty() {
+            return Ok(());
+        }
+        let mut max_target: Vec<(SeqId, usize)> = Vec::with_capacity(growths.len());
+        for &(seq_id, target_tokens) in growths {
+            if let Some(entry) = max_target.iter_mut().find(|(s, _)| *s == seq_id) {
+                entry.1 = entry.1.max(target_tokens);
+            } else {
+                max_target.push((seq_id, target_tokens));
+            }
+        }
+        let needed_slabs: usize = max_target
+            .iter()
+            .map(|&(seq_id, target_tokens)| ssd_kv.slabs_needed_for_len(seq_id, target_tokens))
+            .sum();
+        let avail_slabs = ssd_kv.free_and_reclaimable_slab_count();
+        if needed_slabs > avail_slabs {
+            return Err(Error::from_reason(format!(
+                "{ctx}: {} (need {needed_slabs} more slabs, {} free + {} cached reclaimable of {})",
+                super::ssd_kv::SSD_KV_SLAB_EXHAUSTED_MSG,
+                ssd_kv.free_slab_count(),
+                ssd_kv.cached_unpinned_slab_count(),
+                ssd_kv.total_slab_count(),
+            )));
+        }
+        let new_seqs = max_target
+            .iter()
+            .filter(|&&(seq_id, _)| !ssd_kv.has_seq(seq_id))
+            .count();
+        if new_seqs > ssd_kv.free_seq_slot_count() {
+            return Err(Error::from_reason(format!(
+                "{ctx}: {} ({} {}, need {new_seqs} new seq slots, {} free)",
+                super::ssd_kv::SSD_KV_SLAB_EXHAUSTED_MSG,
+                super::ssd_kv::SSD_KV_SEQ_SLOT_EXHAUSTED_MSG,
+                super::ssd_kv::MAX_CONCURRENT_SEQS,
+                ssd_kv.free_seq_slot_count(),
+            )));
+        }
+        Ok(())
+    }
+
+    /// Promote a live `LayerKVPool` into a shared-LRU multi-sequence
+    /// [`super::ssd_kv::SsdKvPool`] at a clean step boundary, migrating ALL
+    /// live sequences in `LayerKVPool` via
+    /// [`super::ssd_kv::SsdKvStaging::extract_from_paged_multi`] with **ZERO
+    /// active-peer eviction** and **ZERO GPU double-allocation**.
+    pub fn promote_paged_to_multi_seq_ssd_kv(&mut self) -> Result<ScheduledSsdKvPromotion> {
+        self.promote_paged_to_multi_seq_ssd_kv_for(None)
+    }
+
+    fn promote_paged_to_multi_seq_ssd_kv_for(
+        &mut self,
+        triggering_seq: Option<SeqId>,
+    ) -> Result<ScheduledSsdKvPromotion> {
+        if self.decoder.ssd_kv.is_some() {
+            self.try_restore_retryable_ssd_kv_planes();
+            if self.ssd_kv_is_poisoned() {
+                let _ = self.recover_poisoned_ssd_kv_pool();
+            } else {
+                return Ok(if self.ssd_kv_owner.is_none() {
+                    ScheduledSsdKvPromotion::Active
+                } else {
+                    ScheduledSsdKvPromotion::Defer
+                });
+            }
+        }
+        if !self.supports_scheduled_ssd_kv() {
+            return Ok(ScheduledSsdKvPromotion::NotNeeded);
+        }
+        let Some(plan) = self.ssd_kv_plan else {
+            return Ok(ScheduledSsdKvPromotion::NotNeeded);
+        };
+        if self.decoder.paged.is_none() {
+            return Ok(ScheduledSsdKvPromotion::NotNeeded);
+        }
+        // Never swap out `LayerKVPool` while any peer is paused mid-layer in a
+        // resumable prefill chunk.
+        if self
+            .prefill_runs
+            .values()
+            .any(|paused| !paused.is_between_chunks())
+        {
+            return Ok(ScheduledSsdKvPromotion::Defer);
+        }
+
+        // Partition media-holding sequences into:
+        // 1. Active / non-evictable media turns -> legitimately `Defer` until
+        //    they finish and unblock promotion.
+        // 2. Idle completed media rows -> proactively evict them right here so
+        //    a parked finished image owner never stalls long text admission.
+        let mut media_seqs: Vec<SeqId> = self.media_specs.keys().copied().collect();
+        for (&s, turn) in &self.prefix_states.turns {
+            if turn.is_media {
+                media_seqs.push(s);
+            }
+        }
+        for (&s, state) in &self.rows {
+            if state.has_media() {
+                media_seqs.push(s);
+            }
+        }
+        if let Some(active) = self.active_seq {
+            if self.decoder.has_media_rope() || !self.decoder.media_digests.is_empty() {
+                media_seqs.push(active);
+            }
+        } else if (self.decoder.has_media_rope() || !self.decoder.media_digests.is_empty())
+            && !self.open_turns.is_empty()
+        {
+            return Ok(ScheduledSsdKvPromotion::Defer);
+        }
+        media_seqs.sort_unstable();
+        media_seqs.dedup();
+
+        let keep_seq = triggering_seq.unwrap_or(SeqId::MAX);
+        if media_seqs
+            .iter()
+            .any(|&s| !self.is_evictable_idle_victim(s, keep_seq))
+        {
+            return Ok(ScheduledSsdKvPromotion::Defer);
+        }
+        if !media_seqs.is_empty() {
+            let mut evicted_idle_media = Vec::with_capacity(media_seqs.len());
+            for victim in media_seqs {
+                let _ = self.evict_idle_row(victim, false);
+                if self.seq_has_media(victim) {
+                    if !evicted_idle_media.is_empty() {
+                        record_invalidated_ssd_kv_seqs(self, &evicted_idle_media);
+                    }
+                    return Ok(ScheduledSsdKvPromotion::Defer);
+                }
+                evicted_idle_media.push(victim);
+            }
+            record_invalidated_ssd_kv_seqs(self, &evicted_idle_media);
+        }
+        if self.active_seq.is_none()
+            && (self.decoder.has_media_rope() || !self.decoder.media_digests.is_empty())
+        {
+            self.decoder.reset();
+            self.clear_saved_history();
+        }
+
+        // Confirm pending tree commits and settle all deferred GDN states
+        // across active + parked peers BEFORE reading `LayerKVPool` pages.
+        self.confirm_pending_tree_commit_for_peer(None, "qwen4::ssd_kv::promote_multi")?;
+        self.decoder.settle_metal_pending_gdn()?;
+        self.decoder.settle_cuda_pending_gdn()?;
+        let parked_seqs: Vec<SeqId> = self.rows.keys().copied().collect();
+        let saved_active = self.active_seq;
+        for peer in parked_seqs {
+            if self
+                .rows
+                .get(&peer)
+                .is_some_and(|s| s.pending_gdn_count() > 0)
+            {
+                self.activate_row(peer)?;
+                self.decoder.settle_metal_pending_gdn()?;
+                self.decoder.settle_cuda_pending_gdn()?;
+            }
+        }
+        if let Some(active) = saved_active
+            && self.active_seq != Some(active)
+        {
+            let _ = self.activate_row(active);
+        }
+        let _ = self.mtp.sync_open_wave_checked(
+            self.decoder.paged.as_mut(),
+            "qwen4::mtp::ssd_kv_promote_multi_eval",
+            "qwen4::mtp::ssd_kv_promote_multi_sync",
+        );
+
+        // Reclaim excess idle parked rows when `LayerKVPool` holds more than
+        // `MAX_CONCURRENT_SEQS` live sequences so multi-seq promotion never
+        // trips the 64-slot sequence registry cap on idle owners.
+        while self
+            .decoder
+            .paged
+            .as_ref()
+            .is_some_and(|a| a.live_seq_ids().len() > super::ssd_kv::MAX_CONCURRENT_SEQS)
+        {
+            let Some(victim) = self.evictable_idle_victim(keep_seq) else {
+                break;
+            };
+            if !self.evict_idle_row(victim, false) {
+                break;
+            }
+        }
+
+        // Collect all live sequences in `LayerKVPool` whose recurrent state
+        // is alive in `self.active_seq` / `self.rows`.
+        let mut sources_owned: Vec<(u32, u64, Vec<u32>, Vec<u32>)> = Vec::new();
+        let mut empty_live_seqs: Vec<(u32, u64)> = Vec::new();
+        {
+            let adapter =
+                self.decoder.paged.as_mut().ok_or_else(|| {
+                    Error::from_reason("Qwen4 multi-seq SSD promotion missing paged")
+                })?;
+            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                "qwen4::ssd_kv::promote_multi_pre_flush",
+            )?;
+            if let Err(err) = adapter.eval_pending_pool_writes() {
+                adapter.discard_pending_pool_writes();
+                return Err(Error::from_reason(err));
+            }
+            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                "qwen4::ssd_kv::promote_multi_sync",
+            )?;
+            for seq_id in adapter.live_seq_ids() {
+                let history_opt: Option<&[u32]> = if self.active_seq == Some(seq_id) {
+                    Some(self.decoder.history.as_slice())
+                } else {
+                    self.rows.get(&seq_id).map(|s| s.history())
+                };
+                let Some(history) = history_opt else {
+                    continue;
+                };
+                let salt = adapter.request_cache_salt_for(seq_id).unwrap_or(0);
+                let Some(table) = adapter.block_table_for(seq_id) else {
+                    continue;
+                };
+                let req_tokens = adapter.request_tokens_for(seq_id).unwrap_or(&[]);
+                if history.is_empty() || req_tokens != history {
+                    if history.is_empty() && req_tokens.is_empty() {
+                        empty_live_seqs.push((seq_id, salt));
+                    }
+                    continue;
+                }
+                sources_owned.push((seq_id, salt, table.block_ids(), history.to_vec()));
+            }
+        }
+
+        let slab_tokens = super::ssd_kv::SSD_KV_SLAB_TOKENS;
+        let needed_agg_tokens: usize = sources_owned
+            .iter()
+            .map(|(_, _, _, toks)| {
+                toks.len()
+                    .div_ceil(slab_tokens)
+                    .max(1)
+                    .saturating_mul(slab_tokens)
+            })
+            .sum();
+        let max_aggregate_tokens =
+            plan.aggregate_window_tokens
+                .max(plan.virtual_window_tokens as usize)
+                .max(needed_agg_tokens)
+                .min(super::ssd_kv::SSD_KV_MAX_AGGREGATE_TOKENS as usize) as u32;
+        let max_per_seq_tokens =
+            max_aggregate_tokens.min(super::ssd_kv::SSD_KV_MAX_CONTEXT_TOKENS) as usize;
+        let agg_blocks = max_aggregate_tokens.div_ceil(super::ssd_kv::SSD_KV_PAGE_TOKENS as u32);
+        let total_slabs = (agg_blocks
+            .max(1)
+            .next_multiple_of(super::ssd_kv::SSD_KV_SLAB_BLOCKS as u32)
+            as usize)
+            / super::ssd_kv::SSD_KV_SLAB_BLOCKS;
+
+        // Collect live RAM-resident 1,024-aligned `prefix_states` cells FIRST
+        // (ordered by recency then depth, capped at 6 entries and 256 MiB /
+        // slab headroom) whose `LayerKVPool` pages are still live and
+        // identity-verified in the prefix cache, ONLY when `LayerKVPool` runs
+        // in pass-invariant text key mode.
+        //
+        // Recording ONLY accepted `prefix_candidates`' slabs in
+        // `seen_sealed_hashes` enforces the strict invariant that NO orphaned
+        // slabs without a backing migrated `SsdPrefixCellStore` `Cell` are
+        // ever sealed into `SsdKvPool::hash_to_slabs` during promotion.
+        let allow_prefix_migration = self.pass_invariant_text_keys_enabled();
+        let pages_per_slab = super::ssd_kv::SSD_KV_SLAB_INDEX_PAGES;
+        let mut seen_sealed_hashes: std::collections::HashMap<[u8; 32], (u32, Vec<u32>)> =
+            std::collections::HashMap::new();
+        let mut used_slabs: usize = sources_owned
+            .iter()
+            .map(|(_, _, _, toks)| {
+                toks.len()
+                    .div_ceil(super::ssd_kv::SSD_KV_PAGE_TOKENS)
+                    .div_ceil(super::ssd_kv::SSD_KV_SLAB_BLOCKS)
+            })
+            .sum();
+
+        // Precompute chained 1,024-token slab digests for eligible live
+        // sequences so we can both accurately account for slabs already covered
+        // by live sequences and attach each live sequence's maximal matching
+        // leading prefix to `prefix_candidates`' canonical slabs without
+        // duplicating them.
+        let live_raw_hashes: Vec<Vec<[u8; 32]>> = sources_owned
+            .iter()
+            .map(|(seq_id, salt, _, tokens)| {
+                if !allow_prefix_migration || self.ssd_kv_no_publish_seqs.contains(seq_id) {
+                    Vec::new()
+                } else {
+                    super::ssd_kv::ssd_kv_slab_hashes_for_tokens(*salt, tokens)
+                }
+            })
+            .collect();
+
+        // Collect 1,024-floored structural/explicit anchor rows across live
+        // sequences so migrated anchor cells preserve `is_anchor = true`.
+        let mut live_anchor_rows: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        for (seq_id, _, _, tokens) in &sources_owned {
+            if let Some(row) =
+                self.ssd_kv_shared_anchor_row(*seq_id, tokens.len(), Some(tokens.as_slice()))
+            {
+                live_anchor_rows.insert(row);
+            }
+        }
+
+        const MAX_MIGRATED_PREFIX_CELLS: usize = 6;
+        let idx_page_bytes = if super::ssd_kv::default_ssd_kv_index_dtype()
+            == mlx_paged_attn::metal::MetalDtype::Fp8E4M3
+        {
+            super::ssd_kv::SSD_KV_INDEX_PAGE_BYTES_FP8
+        } else {
+            super::ssd_kv::SSD_KV_INDEX_PAGE_BYTES_BF16
+        };
+        let prospective_index_bytes = plan.index_bytes.max(
+            (plan.num_layers as u64)
+                .saturating_mul(total_slabs as u64)
+                .saturating_mul(super::ssd_kv::SSD_KV_SLAB_INDEX_PAGES as u64)
+                .saturating_mul(idx_page_bytes as u64),
+        );
+        let prospective_sidecar_bytes = plan.scale_sidecar_bytes.max(
+            (plan.num_layers as u64)
+                .saturating_mul(total_slabs as u64)
+                .saturating_mul(
+                    (super::ssd_kv::SSD_KV_SLAB_BLOCKS
+                        * super::ssd_kv::SSD_KV_SCALE_BYTES_PER_BLOCK) as u64,
+                ),
+        );
+        let prospective_ssd_bytes = prospective_index_bytes
+            .saturating_add(
+                (plan.num_layers as u64)
+                    .saturating_mul(u64::from(plan.hot_slots_per_layer))
+                    .saturating_mul(super::ssd_kv::SSD_KV_RECORD_BYTES as u64),
+            )
+            .saturating_add(prospective_sidecar_bytes);
+        let max_migrated_cell_bytes =
+            self.ssd_prefix_cell_budget_bytes_for_plan(prospective_ssd_bytes);
+        struct MigratedPrefixCandidate {
+            id: EntryId,
+            salt: u64,
+            row: usize,
+            page_ids: Vec<u32>,
+            slab_hashes: Vec<[u8; 32]>,
+            is_anchor: bool,
+        }
+        let mut prefix_candidates: Vec<MigratedPrefixCandidate> = Vec::new();
+        let grid = self.decoder.prefill_slice_size();
+        if allow_prefix_migration
+            && max_migrated_cell_bytes > 0
+            && let Some(adapter) = self.decoder.paged.as_ref()
+        {
+            self.prefix_states.prune(adapter, grid);
+            let raw_candidates: Vec<(
+                EntryId,
+                u64,
+                usize,
+                u64,
+                Option<std::time::Instant>,
+                Vec<u32>,
+                Vec<[u8; 32]>,
+                bool,
+            )> = adapter.with_prefix_cache_probe(|alloc| {
+                self.prefix_states
+                    .store
+                    .entries()
+                    .filter_map(|entry| {
+                        let cell = entry.ram()?;
+                        let row = entry.depth();
+                        if cell.is_media()
+                            || !prefix_state::is_pass_invariant_text_keys(entry.extra_keys())
+                            || cell.grid != grid
+                            || row < slab_tokens
+                            || !row.is_multiple_of(slab_tokens)
+                            || row > max_per_seq_tokens
+                            || entry.tokens().len() != row
+                            || entry.chain().len() != row / prefix_state::BLOCK_ROWS
+                            || entry.extra_keys().len() > entry.chain().len()
+                        {
+                            return None;
+                        }
+                        let tokens = entry.tokens();
+                        let extra_keys = entry.extra_keys();
+                        let chain = entry.chain();
+                        let salt = entry.salt();
+                        let mut page_ids = Vec::with_capacity(chain.len());
+                        let mut prev_hash = 0u64;
+                        for (block_idx, &hash) in chain.iter().enumerate() {
+                            let start = block_idx * prefix_state::BLOCK_ROWS;
+                            let end = start + prefix_state::BLOCK_ROWS;
+                            let block_tokens = tokens.get(start..end)?;
+                            let parent_hash = if block_idx == 0 { 0 } else { prev_hash };
+                            let block_extra =
+                                extra_keys.get(block_idx).map_or(&[][..], Vec::as_slice);
+                            let block = alloc.cached_block_verified(
+                                hash,
+                                block_tokens,
+                                parent_hash,
+                                block_extra,
+                                salt,
+                                block_idx,
+                            )?;
+                            page_ids.push(block.block_id);
+                            prev_hash = hash;
+                        }
+                        let slab_hashes =
+                            super::ssd_kv::ssd_kv_slab_hashes_for_tokens(salt, tokens);
+                        if slab_hashes.len() != row / slab_tokens {
+                            return None;
+                        }
+                        let is_anchor = row == 10_240
+                            || row == 8_192
+                            || live_anchor_rows.contains(&row)
+                            || self
+                                .prefix_states
+                                .structural_anchors(tokens)
+                                .iter()
+                                .any(|&a| (a / slab_tokens) * slab_tokens == row);
+                        Some((
+                            entry.id(),
+                            salt,
+                            row,
+                            cell.bytes(),
+                            self.prefix_states.entry_last_used(entry.id()),
+                            page_ids,
+                            slab_hashes,
+                            is_anchor,
+                        ))
+                    })
+                    .collect()
+            });
+            let mut sorted = raw_candidates;
+            sorted.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| b.2.cmp(&a.2)));
+            let mut total_cell_bytes = 0u64;
+            for (id, salt, row, cell_bytes, _last_used, page_ids, slab_hashes, is_anchor) in sorted
+            {
+                if prefix_candidates.len() >= MAX_MIGRATED_PREFIX_CELLS {
+                    break;
+                }
+                if cell_bytes == 0
+                    || total_cell_bytes.saturating_add(cell_bytes) > max_migrated_cell_bytes
+                {
+                    continue;
+                }
+                // Skip superseded non-anchor ancestor tips when a deeper tip of
+                // the same lineage was already selected.
+                if !is_anchor
+                    && prefix_candidates.iter().any(|acc| {
+                        acc.salt == salt
+                            && acc.row > row
+                            && acc.slab_hashes.starts_with(&slab_hashes)
+                    })
+                {
+                    continue;
+                }
+                let mut conflict = false;
+                let mut new_slabs = 0usize;
+                let mut local_seen: std::collections::HashMap<[u8; 32], (u32, &[u32])> =
+                    std::collections::HashMap::new();
+                for (k, &digest) in slab_hashes.iter().enumerate() {
+                    let p_lo = k * pages_per_slab;
+                    let p_hi = p_lo + pages_per_slab;
+                    let Some(cand_slab_pages) = page_ids.get(p_lo..p_hi) else {
+                        conflict = true;
+                        break;
+                    };
+                    if let Some((prev_k, prev_pages)) = seen_sealed_hashes.get(&digest) {
+                        if *prev_k != k as u32 || prev_pages.as_slice() != cand_slab_pages {
+                            conflict = true;
+                            break;
+                        }
+                    } else if let Some(&(prev_k, prev_pages)) = local_seen.get(&digest) {
+                        if prev_k != k as u32 || prev_pages != cand_slab_pages {
+                            conflict = true;
+                            break;
+                        }
+                    } else {
+                        local_seen.insert(digest, (k as u32, cand_slab_pages));
+                        let covered_by_live = sources_owned.iter().zip(live_raw_hashes.iter()).any(
+                            |((_, _, live_pages, _), raw_h)| {
+                                raw_h.len() > k
+                                    && live_pages.len() >= p_hi
+                                    && raw_h[..=k] == slab_hashes[..=k]
+                                    && live_pages[..p_hi] == page_ids[..p_hi]
+                            },
+                        );
+                        if !covered_by_live {
+                            new_slabs += 1;
+                        }
+                    }
+                }
+                if conflict || used_slabs.saturating_add(new_slabs) > total_slabs {
+                    continue;
+                }
+                for (k, &digest) in slab_hashes.iter().enumerate() {
+                    let p_lo = k * pages_per_slab;
+                    let p_hi = p_lo + pages_per_slab;
+                    seen_sealed_hashes
+                        .entry(digest)
+                        .or_insert_with(|| (k as u32, page_ids[p_lo..p_hi].to_vec()));
+                }
+                used_slabs = used_slabs.saturating_add(new_slabs);
+                total_cell_bytes = total_cell_bytes.saturating_add(cell_bytes);
+                prefix_candidates.push(MigratedPrefixCandidate {
+                    id,
+                    salt,
+                    row,
+                    page_ids,
+                    slab_hashes,
+                    is_anchor,
+                });
+            }
+        }
+
+        // For each live sequence in `sources_owned`, pass ONLY the maximal
+        // leading prefix of `slab_hashes` whose `(local_k, 32-page page_ids)`
+        // exactly match an accepted `prefix_candidate`'s canonical slabs. Any
+        // un-backed tail slabs (or all slabs when `prefix_candidates` is empty)
+        // stay unsealed so promotion NEVER seals orphaned slabs into `hash_to_slabs`.
+        let mut seq_slab_hashes_owned: Vec<Vec<[u8; 32]>> = Vec::with_capacity(sources_owned.len());
+        for ((_, _, page_ids, _), raw_hashes) in sources_owned.iter().zip(live_raw_hashes.iter()) {
+            if raw_hashes.is_empty() || seen_sealed_hashes.is_empty() {
+                seq_slab_hashes_owned.push(Vec::new());
+                continue;
+            }
+            let mut accepted: Vec<[u8; 32]> = Vec::with_capacity(raw_hashes.len());
+            for (k, &digest) in raw_hashes.iter().enumerate() {
+                let p_lo = k * pages_per_slab;
+                let p_hi = p_lo + pages_per_slab;
+                if p_hi > page_ids.len() {
+                    break;
+                }
+                let slab_pages = &page_ids[p_lo..p_hi];
+                let Some((canon_k, canon_pages)) = seen_sealed_hashes.get(&digest) else {
+                    break;
+                };
+                if *canon_k != k as u32 || canon_pages.as_slice() != slab_pages {
+                    break;
+                }
+                accepted.push(digest);
+            }
+            seq_slab_hashes_owned.push(accepted);
+        }
+
+        // Preflight staging & swap file OUTSIDE `pool_growth_lock()` before
+        // touching `LayerKVPool` or any peer state. Any failure here leaves
+        // `LayerKVPool` and every active peer completely intact.
+        let preflight = if !sources_owned.is_empty() || !prefix_candidates.is_empty() {
+            let source_pool = self
+                .decoder
+                .paged
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Qwen4 multi-seq SSD promotion missing paged"))?
+                .layer_kv_pool();
+            let sources: Vec<super::ssd_kv::SsdKvPagedSeqSource<'_>> = sources_owned
+                .iter()
+                .map(
+                    |(seq_id, salt, page_ids, tokens)| super::ssd_kv::SsdKvPagedSeqSource {
+                        seq_id: *seq_id,
+                        salt: *salt,
+                        page_ids: page_ids.as_slice(),
+                        tokens: tokens.as_slice(),
+                    },
+                )
+                .collect();
+            let seq_hashes_slices: Vec<&[[u8; 32]]> =
+                seq_slab_hashes_owned.iter().map(Vec::as_slice).collect();
+            let prefix_specs: Vec<super::ssd_kv::StagedPrefixSpec<'_>> = prefix_candidates
+                .iter()
+                .map(|c| super::ssd_kv::StagedPrefixSpec {
+                    page_ids: c.page_ids.as_slice(),
+                    slab_hashes: c.slab_hashes.as_slice(),
+                })
+                .collect();
+            // SAFETY: `eval_pending_pool_writes` + `synchronize_gpu_streams_checked`
+            // completed every prior GPU write on all streams above, and `&mut self`
+            // guarantees exclusive access while staging reads `source_pool`.
+            let staging = unsafe {
+                super::ssd_kv::SsdKvStaging::extract_from_paged_multi_with_prefixes(
+                    source_pool,
+                    &sources,
+                    &seq_hashes_slices,
+                    &prefix_specs,
+                    max_aggregate_tokens,
+                    || self.decoder.check_cancelled(),
+                )?
+            };
+            super::ssd_kv::SsdKvPreflight::from_staging(staging)?
+        } else {
+            super::ssd_kv::SsdKvPreflight::prepare_empty_multi(
+                plan.num_layers,
+                max_aggregate_tokens,
+            )?
+        };
+
+        let expected_ssd_bytes = prospective_ssd_bytes;
+        let alloc_tokens =
+            if sources_owned.len() == 1 && sources_owned[0].0 == super::ssd_kv::PRIMARY_SEQ_ID {
+                sources_owned[0].3.clone()
+            } else {
+                Vec::new()
+            };
+
+        let mut preflight = Some(preflight);
+        let mut affected_seqs: Vec<SeqId> = Vec::new();
+        let mut migrated_cells: Vec<(u64, usize, Vec<[u8; 32]>, Arc<prefix_state::Cell>, bool)> =
+            Vec::new();
+        let alloc_outcome = {
+            let _growth_guard = crate::cache_limit::pool_growth_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.decoder.check_cancelled()?;
+            if let Some(err) = check_ssd_kv_headroom_parts(
+                &self.memory_plan,
+                &self._pool_guard,
+                expected_ssd_bytes,
+            ) {
+                return Err(err);
+            }
+
+            // Commit boundary: collect every sequence whose KV/recurrent state
+            // depends on `LayerKVPool` BEFORE dropping it so post-drop recovery
+            // never leaves any peer with stale `rows[seq]` or scheduler state
+            // pointing at an empty restored `LayerKVPool`.
+            if let Some(adapter) = &self.decoder.paged {
+                affected_seqs.extend(adapter.live_seq_ids());
+            }
+            affected_seqs.extend(self.rows.keys().copied());
+            if let Some(active) = self.active_seq {
+                affected_seqs.push(active);
+            }
+            affected_seqs.extend(self.open_turns.iter().copied());
+            affected_seqs.extend(self.active_scheduled_seqs.iter().copied());
+            affected_seqs.sort_unstable();
+            affected_seqs.dedup();
+
+            // Extract shallow handle clones of selected live RAM prefix cells
+            // BEFORE `self.prefix_states.reset(...)` drops RAM copies.
+            for candidate in &prefix_candidates {
+                if !candidate.slab_hashes.is_empty()
+                    && let Some(entry) = self.prefix_states.store.get(candidate.id)
+                    && let Some(cell) = entry.ram()
+                {
+                    migrated_cells.push((
+                        candidate.salt,
+                        candidate.row,
+                        candidate.slab_hashes.clone(),
+                        Arc::new(cell.clone_handles_without_draft()),
+                        candidate.is_anchor,
+                    ));
+                }
+            }
+
+            if let Some(adapter) = &mut self.decoder.paged {
+                drain_paged_writes_before_release(adapter);
+                let live_seqs = adapter.live_seq_ids();
+                if let Some(disk) = self.disk.as_mut() {
+                    for s in &live_seqs {
+                        disk.close(*s);
+                    }
+                    for &s in self.prefix_states.turns.keys() {
+                        disk.close(s);
+                    }
+                }
+                self.prefix_states.reset(self.disk.is_some());
+                self.telemetry.sync(&self.prefix_states);
+                for &s in &live_seqs {
+                    let _ = adapter.release_request_for(s);
+                }
+                let _ = adapter.release_request_and_purge_prefix_cache();
+                self.decoder
+                    .weights
+                    .live
+                    .sync_prefix_cache_evictions(adapter.prefix_cache_evictions());
+            }
+            self.paged_restore_pending = true;
+            self.decoder.paged = None;
+            self.decoder.clear_gather_block_cache();
+            self.prefill_runs.clear();
+            self.decoder.clear_scheduled_chunk_ple();
+            if let Some(guard) = &self._pool_guard {
+                crate::cache_limit::coordinator().update_pool(guard.id(), 0);
+            }
+            synchronize_gpu_streams();
+            crate::array::memory::clear_cache();
+
+            #[cfg(any(test, feature = "test-hooks"))]
+            let injected_alloc_err =
+                take_test_multi_seq_ssd_promote_fault(MultiSeqSsdPromoteFaultStage::PostDropAlloc);
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let injected_alloc_err: Option<Error> = None;
+
+            let alloc_res = if let Some(err) = injected_alloc_err {
+                Err(err)
+            } else if let Some(err) = check_ssd_kv_headroom_parts(
+                &self.memory_plan,
+                &self._pool_guard,
+                expected_ssd_bytes,
+            ) {
+                Err(err)
+            } else if let Some(pf) = preflight.take() {
+                super::ssd_kv::SsdKvPool::allocate_from_preflight(
+                    pf,
+                    plan.hot_slots_per_layer,
+                    alloc_tokens,
+                )
+            } else {
+                Err(Error::from_reason(
+                    "Qwen4 multi-seq SSD KV preflight missing",
+                ))
+            };
+            match alloc_res {
+                Ok((mut ssd_kv, hydration)) => {
+                    let allocated = ssd_kv.allocated_bytes();
+                    if let Some(guard) = &self._pool_guard {
+                        ssd_kv.attach_memory_coordinator(guard, self.memory_plan.ceiling_bytes());
+                    }
+                    Ok((ssd_kv, hydration, allocated))
+                }
+                Err(err) => {
+                    if let Err(restore_err) = self.restore_paged_pool_locked() {
+                        tracing::warn!(
+                            target: "mlx_core::qwen4_exp::ssd_kv",
+                            error = %restore_err,
+                            "best-effort LayerKVPool restore after failed multi-seq SSD allocation also failed"
+                        );
+                    }
+                    Err(err)
+                }
+            }
+        };
+        let (mut ssd_kv, hydration, allocated) = match alloc_outcome {
+            Ok(triple) => triple,
+            Err(err) => {
+                self.invalidate_peers_after_pool_loss(&affected_seqs);
+                return Err(err);
+            }
+        };
+
+        #[cfg(any(test, feature = "test-hooks"))]
+        let injected_hydrate_err =
+            take_test_multi_seq_ssd_promote_fault(MultiSeqSsdPromoteFaultStage::PostDropHydrate);
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let injected_hydrate_err: Option<Error> = None;
+
+        let post_alloc_err: Option<Error> = if let Some(err) = injected_hydrate_err {
+            Some(err)
+        } else if let Some(hydration) = hydration
+            && let Err(err) = ssd_kv.hydrate_from_staging(hydration)
+        {
+            Some(err)
+        } else {
+            let mut begin_err = None;
+            for (seq_id, salt) in empty_live_seqs {
+                if !ssd_kv.has_seq(seq_id)
+                    && let Err(err) = ssd_kv.begin_seq(seq_id, salt, &[])
+                {
+                    begin_err = Some(err);
+                    break;
+                }
+            }
+            begin_err
+        };
+
+        if let Some(err) = post_alloc_err {
+            ssd_kv.shutdown_io();
+            {
+                let _growth_guard = crate::cache_limit::pool_growth_lock()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                drop(ssd_kv);
+                if let Some(guard) = &self._pool_guard {
+                    crate::cache_limit::coordinator().update_pool(guard.id(), 0);
+                }
+                synchronize_gpu_streams();
+                crate::array::memory::clear_cache();
+                if let Err(restore_err) = self.restore_paged_pool_locked() {
+                    tracing::warn!(
+                        target: "mlx_core::qwen4_exp::ssd_kv",
+                        error = %restore_err,
+                        "best-effort LayerKVPool restore after failed multi-seq SSD hydration also failed"
+                    );
+                }
+            }
+            self.invalidate_peers_after_pool_loss(&affected_seqs);
+            return Err(err);
+        }
+
+        let active_seq = self.active_seq;
+        let active_in_ssd = active_seq.filter(|&s| ssd_kv.has_seq(s));
+        let migrated_count = sources_owned.len();
+        self.decoder.ssd_kv = Some(ssd_kv);
+        self.decoder.active_ssd_seq = active_in_ssd;
+        self.ssd_kv_owner = None;
+        self.paged_restore_pending = false;
+        self.ssd_prefix_cells.clear();
+        if !migrated_cells.is_empty() {
+            let max_bytes = self.ssd_prefix_cell_budget_bytes();
+            if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() {
+                // Insert oldest-first so the most recent entries stay freshest in LRU.
+                for (salt, row, slab_hashes, cell, is_anchor) in migrated_cells.into_iter().rev() {
+                    let Some(&last_hash) = slab_hashes.last() else {
+                        continue;
+                    };
+                    let matched_chain = ssd_kv.match_prefix_slabs_with_gens(&slab_hashes);
+                    if matched_chain.len() == slab_hashes.len() {
+                        let _ = self.ssd_prefix_cells.insert(
+                            salt,
+                            row,
+                            last_hash,
+                            matched_chain,
+                            cell,
+                            is_anchor,
+                            max_bytes,
+                        );
+                    }
+                }
+            }
+        }
+        // Unseal any pinned (`refcount >= 1`) or unpinned (`refcount == 0`)
+        // slabs that were sealed during hydration without a retained `Cell` in
+        // `self.ssd_prefix_cells` (e.g., if actual post-promotion budget
+        // rejected or evicted a migrated cell).
+        if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut()
+            && ssd_kv.sealed_slab_count() > 0
+        {
+            let live_chains = self.ssd_prefix_cells.referenced_slabs();
+            let unsealed_pinned = ssd_kv.unseal_unbacked_pinned_slabs(&live_chains);
+            if unsealed_pinned > 0 {
+                tracing::debug!(
+                    target: "mlx_core::qwen4_exp::ssd_kv",
+                    unsealed_pinned,
+                    "unsealed unbacked pinned SsdKvPool slabs after promotion"
+                );
+            }
+        }
+        self.prune_orphaned_ssd_kv_slabs();
+        let migrated_prefix_cells_count = self.ssd_prefix_cells.len();
+        self.prefix_states.bump_probe_generation();
+        tracing::info!(
+            "Qwen4Exp ssd_kv: promoted LayerKVPool -> multi-seq SsdKvPool (migrated_seqs={}, migrated_prefix_cells={}, agg_window={}, hot_slots={}/layer, allocated={:.1} MiB)",
+            migrated_count,
+            migrated_prefix_cells_count,
+            max_aggregate_tokens,
+            plan.hot_slots_per_layer,
+            allocated as f64 / (1024.0 * 1024.0),
+        );
+        Ok(ScheduledSsdKvPromotion::Active)
     }
 
     /// Whether `entry` is still genuinely durable on SSD (its state object,
@@ -2769,12 +4970,115 @@ impl Inner {
                 let _ = adapter.activate_request(keep);
             }
         }
-        let had_row = self.rows.contains_key(&victim) || self.active_seq == Some(victim);
+        let mut had_ssd_seq = false;
+        if self.decoder.ssd_kv.is_some()
+            && self.ssd_kv_owner.is_none()
+            && !self.open_turns.contains(&victim)
+            && self
+                .decoder
+                .ssd_kv
+                .as_ref()
+                .is_some_and(|ssd_kv| ssd_kv.has_seq(victim))
+        {
+            had_ssd_seq = true;
+            self.decoder.abort_ssd_kv_prefetch();
+            self.decoder.clear_ssd_kv_prefetch_for_seq(victim);
+            if self.decoder.active_ssd_seq == Some(victim) {
+                self.decoder.active_ssd_seq = None;
+            }
+            let release_res = if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                ssd_kv
+                    .eval_pending_gpu_writes()
+                    .and_then(|()| ssd_kv.release_seq(victim))
+            } else {
+                Ok(())
+            };
+            if let Err(err) = release_res {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::ssd_kv",
+                    victim,
+                    error = %err,
+                    "qwen4_exp: could not release idle SSD KV owner during eviction"
+                );
+                if self.ssd_kv_is_poisoned() {
+                    let _ = self.recover_poisoned_ssd_kv_pool();
+                }
+                return false;
+            }
+            self.prune_orphaned_ssd_kv_slabs();
+            self.ssd_kv_no_publish_seqs.remove(&victim);
+        }
+        let had_row = self.rows.contains_key(&victim)
+            || self.active_seq == Some(victim)
+            || self.media_specs.contains_key(&victim)
+            || self.prefix_states.turns.contains_key(&victim);
         self.release_scheduled_recurrent_for(victim);
         if record_barrier_eviction {
             self.evicted_barrier_seqs.push(victim);
         }
-        had_table || had_row
+        had_table || had_ssd_seq || had_row
+    }
+
+    /// Ensure multi-sequence `SsdKvPool` has a free sequence registry slot for
+    /// `seq` (out of `MAX_CONCURRENT_SEQS = 64`), reclaiming an idle finished
+    /// owner when the registry is full while preserving all of its sealed
+    /// 1,024-token prefix slabs warm in `cached_lru`.
+    ///
+    /// If all 64 slots are genuinely occupied by live/open turns, returns a
+    /// typed capacity error matching `is_paged_allocation_blocked` and
+    /// `SsdKvPool::is_slab_exhausted_error` so the scheduler defers and retries
+    /// cleanly instead of hard-failing.
+    fn ensure_ssd_kv_seq_slot_for(&mut self, seq: SeqId) -> Result<()> {
+        if self.ssd_kv_owner.is_some() {
+            return Ok(());
+        }
+        loop {
+            let (already_registered, has_room, active_ids) = {
+                let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() else {
+                    return Ok(());
+                };
+                if ssd_kv.has_seq(seq) {
+                    (true, true, Vec::new())
+                } else if ssd_kv.free_seq_slot_count() > 0 {
+                    (false, true, Vec::new())
+                } else {
+                    (false, false, ssd_kv.active_seq_ids())
+                }
+            };
+            if already_registered || has_room {
+                return Ok(());
+            }
+            let victim = active_ids
+                .into_iter()
+                .filter(|&id| self.is_evictable_idle_victim(id, seq))
+                .min_by_key(|&id| {
+                    let has_row =
+                        usize::from(self.rows.contains_key(&id) || self.active_seq == Some(id));
+                    let last_used = self.row_last_used.get(&id).copied().unwrap_or(0);
+                    (has_row, last_used, id)
+                });
+            let Some(victim) = victim else {
+                return Err(Error::from_reason(format!(
+                    "qwen4::ssd_kv::seq_slot: {} ({} {})",
+                    super::ssd_kv::SSD_KV_SLAB_EXHAUSTED_MSG,
+                    super::ssd_kv::SSD_KV_SEQ_SLOT_EXHAUSTED_MSG,
+                    super::ssd_kv::MAX_CONCURRENT_SEQS,
+                )));
+            };
+            if !self.evict_idle_row(victim, false) {
+                if self.decoder.ssd_kv.is_none() {
+                    return Err(Error::from_reason(
+                        "qwen4::ssd_kv::seq_slot: SsdKvPool became unavailable while reclaiming idle sequence slot",
+                    ));
+                }
+                return Err(Error::from_reason(format!(
+                    "qwen4::ssd_kv::seq_slot: {} ({} {}, could not release idle owner {victim})",
+                    super::ssd_kv::SSD_KV_SLAB_EXHAUSTED_MSG,
+                    super::ssd_kv::SSD_KV_SEQ_SLOT_EXHAUSTED_MSG,
+                    super::ssd_kv::MAX_CONCURRENT_SEQS,
+                )));
+            }
+        }
     }
 
     /// Inside an exclusive chat barrier, ensure `keep_seq` has enough free or
@@ -2826,8 +5130,8 @@ impl Inner {
         let mut prev_shortfall = None;
         let mut unfulfillable = false;
         loop {
-            let step = {
-                let adapter = self.decoder.paged.as_mut().ok_or_else(|| {
+            let required = {
+                let adapter = self.decoder.paged.as_ref().ok_or_else(|| {
                     (
                         Error::from_reason("Qwen4 barrier KV check has no paged cache"),
                         false,
@@ -2843,7 +5147,16 @@ impl Inner {
                 if needed == 0 {
                     break;
                 }
-                let required = needed.saturating_add(adapter.held_blocks());
+                needed.saturating_add(adapter.held_blocks())
+            };
+            self.reclaim_prefix_states_for_pool_growth(required);
+            let step = {
+                let adapter = self.decoder.paged.as_mut().ok_or_else(|| {
+                    (
+                        Error::from_reason("Qwen4 barrier KV check has no paged cache"),
+                        false,
+                    )
+                })?;
                 let victims = collect_idle_kv_victims_lru(
                     adapter,
                     &self.rows,
@@ -2943,8 +5256,8 @@ impl Inner {
         if !is_kv_refusal {
             return false;
         }
-        let (step, before_blocks, after_blocks) = {
-            let Some(adapter) = self.decoder.paged.as_mut() else {
+        let required = {
+            let Some(adapter) = self.decoder.paged.as_ref() else {
                 return false;
             };
             let needed = refusal.map_or_else(
@@ -2955,7 +5268,13 @@ impl Inner {
                 },
                 |r| r.additional,
             );
-            let required = needed.saturating_add(adapter.held_blocks());
+            needed.saturating_add(adapter.held_blocks())
+        };
+        self.reclaim_prefix_states_for_pool_growth(required);
+        let (step, before_blocks, after_blocks) = {
+            let Some(adapter) = self.decoder.paged.as_mut() else {
+                return false;
+            };
             let before_blocks = adapter.block_telemetry().map_or(0, |t| t.total_blocks);
             let victims = collect_idle_kv_victims_lru(
                 adapter,
@@ -3147,7 +5466,7 @@ impl Inner {
             + self
                 .prefix_states
                 .live_draft_windows_bytes_excluding(excluded);
-        super::memory::state_room(
+        super::memory::live_state_room(
             self.memory_plan.dynamic_budget_bytes,
             super::memory::prefill_scratch(
                 c,
@@ -3338,6 +5657,19 @@ impl Inner {
 
     /// The pool's share of the dynamic budget at `total_blocks` blocks.
     fn pool_charge_for_blocks(&self, total_blocks: u32) -> super::memory::PoolCharge {
+        if self.decoder.paged.is_none()
+            && let Some(ssd_kv) = self.decoder.ssd_kv.as_ref()
+        {
+            let ssd_bytes = ssd_kv
+                .allocated_bytes()
+                .saturating_add(ssd_kv.scale_sidecar_bytes());
+            return super::memory::PoolCharge {
+                total_blocks: 1,
+                max_blocks: 1,
+                physical_block_bytes: ssd_bytes,
+                growth_copy_bytes: 0,
+            };
+        }
         let c = &self.decoder.config;
         let (max_blocks, physical) = self
             .decoder
@@ -3355,6 +5687,19 @@ impl Inner {
 
     /// The pool's share of the dynamic budget now.
     fn pool_charge(&self) -> super::memory::PoolCharge {
+        if self.decoder.paged.is_none()
+            && let Some(ssd_kv) = self.decoder.ssd_kv.as_ref()
+        {
+            let ssd_bytes = ssd_kv
+                .allocated_bytes()
+                .saturating_add(ssd_kv.scale_sidecar_bytes());
+            return super::memory::PoolCharge {
+                total_blocks: 1,
+                max_blocks: 1,
+                physical_block_bytes: ssd_bytes,
+                growth_copy_bytes: 0,
+            };
+        }
         let c = &self.decoder.config;
         let (telemetry, physical) = self
             .decoder
@@ -3522,6 +5867,7 @@ impl Inner {
         }
         self.row_access_seq = self.row_access_seq.wrapping_add(1);
         self.row_last_used.insert(seq, self.row_access_seq);
+        self.prefix_states.clear_row_idle(seq);
         self.sync_saved_history_from_decoder();
         Ok(())
     }
@@ -3598,20 +5944,44 @@ impl Inner {
         let prefix_state::PassPlan {
             cuts,
             anchors,
+            ssd_tip_anchor,
             ends,
             mut keys,
             single_pass_ckpt,
         } = passes;
         let points = if publish {
             let replay = prefix_state::replay_row(&cuts, &ends, tokens.len());
-            prefix_state::plan_points_with_anchors(
+            let mut pts = prefix_state::plan_points_with_anchors(
                 resume,
                 replay,
                 &ends,
                 grid,
                 states.interval,
                 &anchors,
-            )
+            );
+            if let Some(tip) = ssd_tip_anchor
+                && tip > resume
+                && tip < replay
+                && tip.is_multiple_of(prefix_state::BLOCK_ROWS)
+                && ends.binary_search(&tip).is_ok()
+            {
+                match pts.binary_search_by_key(&tip, |point| point.row) {
+                    Ok(idx) => {
+                        if pts[idx].checkpoint {
+                            pts[idx].checkpoint = false;
+                        }
+                    }
+                    Err(idx) => pts.insert(
+                        idx,
+                        prefix_state::Point {
+                            row: tip,
+                            checkpoint: false,
+                            head: false,
+                        },
+                    ),
+                }
+            }
+            pts
         } else {
             Vec::new()
         };
@@ -3749,11 +6119,27 @@ impl Inner {
     }
 
     /// Ends `seq`'s turn, optionally expediting its final state (`final_id`)
-    /// onto a persistent SSD tier on CUDA so concurrent worker turns never
-    /// starve `DFlash2State` persistence behind `DELAY = 10s` or active peers.
+    /// onto a persistent SSD tier when decode checkpoints are active, while
+    /// sibling turns remain open in `self.open_turns`, or on live CUDA fast
+    /// mode so concurrent turns never starve `DFlash2State` persistence behind
+    /// `DELAY = 10s`.
     fn close_prefix_turn_with_final(&mut self, seq: SeqId, final_id: Option<EntryId>) {
+        self.close_prefix_turn_with_final_opts(seq, final_id, false);
+    }
+
+    fn close_prefix_turn_with_final_opts(
+        &mut self,
+        seq: SeqId,
+        final_id: Option<EntryId>,
+        force_expedite: bool,
+    ) {
+        let persistent_disk_open = self
+            .disk
+            .as_ref()
+            .is_some_and(|disk| disk.is_open() && disk.is_persistent());
         let expedite = final_id.filter(|_| {
             self.decode_checkpoint_enabled()
+                || ((force_expedite || !self.open_turns.is_empty()) && persistent_disk_open)
                 || (!cfg!(any(test, feature = "test-hooks"))
                     && !crate::accelerator::host_has_metal()
                     && crate::accelerator::cuda_ops_available()
@@ -3933,9 +6319,25 @@ impl Inner {
             || !self.media_specs.is_empty()
             || !self.active_scheduled_seqs.is_empty()
             || self.decoder.has_pending_tree_commit()
-            || self.decoder.ssd_kv.is_some()
             || self.paged_restore_pending
         {
+            return false;
+        }
+        if self.decoder.ssd_kv.is_some() {
+            if self.ssd_kv_owner.is_none()
+                && self
+                    .decoder
+                    .ssd_kv
+                    .as_ref()
+                    .is_some_and(|ssd_kv| ssd_kv.active_seq_count() == 0)
+            {
+                let _ = self.deactivate_ssd_kv_and_restore_paged();
+                self.prefix_states.clear_idle();
+                if let Some(disk) = self.disk.as_ref() {
+                    disk.set_wake_at(None);
+                }
+                return true;
+            }
             return false;
         }
         let Some(disk) = self.disk.as_ref() else {
@@ -4017,6 +6419,195 @@ impl Inner {
             evicted_blocks = evicted,
             released_pool_bytes = freed,
             "demoted inactive prefix states to the SSD tier"
+        );
+        true
+    }
+
+    /// Pure in-memory check whether `seq`'s latest block boundary already has
+    /// an SSD-intact non-media prefix entry covering its committed tokens.
+    fn seq_prefix_ssd_intact(&self, seq: SeqId) -> bool {
+        let Some(disk) = self.disk.as_ref() else {
+            return false;
+        };
+        let Some(adapter) = self.decoder.paged.as_ref() else {
+            return false;
+        };
+        let tokens: &[u32] = if let Some(req_tokens) = adapter.request_tokens_for(seq) {
+            req_tokens
+        } else if self.active_seq == Some(seq) {
+            &self.decoder.history
+        } else if let Some(state) = self.rows.get(&seq) {
+            state.history()
+        } else {
+            return false;
+        };
+        let min_required_depth =
+            (tokens.len().saturating_sub(1) / prefix_state::BLOCK_ROWS) * prefix_state::BLOCK_ROWS;
+        if min_required_depth == 0 {
+            return false;
+        }
+        let salt = adapter.request_cache_salt_for(seq).unwrap_or(0);
+        let grid = self.decoder.prefill_slice_size();
+        self.prefix_states.store.entries().any(|entry| {
+            let is_media = entry.ram().is_some_and(prefix_state::Cell::is_media)
+                || prefix_state::is_media_extra_keys(entry.extra_keys());
+            !is_media
+                && entry.salt() == salt
+                && entry.depth() >= min_required_depth
+                && entry.depth() <= tokens.len()
+                && entry.ram().is_none_or(|cell| cell.grid == grid)
+                && entry.tokens() == &tokens[..entry.depth()]
+                && disk.entry_ssd_intact(entry)
+        })
+    }
+
+    /// Rate-limited, non-blocking per-owner idle demotion while sibling turns
+    /// remain open in `self.open_turns`.
+    ///
+    /// - **Step 1**: Unpins any closed idle non-media owner whose per-owner
+    ///   idle delay elapsed, whose disk cursor owes no blocks, and whose latest
+    ///   block boundary is already SSD-intact (`entry_ssd_intact`) — releasing
+    ///   its `BlockTable`, `rows[seq]`, `DraftLane`, and `mtp` state while
+    ///   leaving history-only scheduler owner entries intact.
+    /// - **Step 2**: Releases durable RAM `prefix_states` (and covered
+    ///   disposable checkpoints) whose `entry_last_used_at` elapsed, then
+    ///   evicts `ref_count == 1` cached KV prefix blocks outside the active
+    ///   keep set (remaining RAM states, media entries, `chain_owed` entries,
+    ///   and open/owing disk cursor chains) so freed blocks return directly to
+    ///   `free_blocks` for active siblings.
+    ///
+    /// Strictly non-blocking: never calls `disk.drain_writer`,
+    /// `adapter.try_release_pool_extents`, or `adapter.eval_pending_pool_writes`.
+    pub fn maybe_demote_idle_owners_while_active(&mut self) -> bool {
+        if self.exclusive_turn
+            || self.decoder.ssd_kv.is_some()
+            || self.paged_restore_pending
+            || self.decoder.has_pending_tree_commit()
+            || self.mtp.needs_checked_wave_sync()
+        {
+            return false;
+        }
+        let Some(disk) = self.disk.as_ref() else {
+            return false;
+        };
+        if !disk.is_open() {
+            return false;
+        }
+        let Some(adapter) = self.decoder.paged.as_ref() else {
+            return false;
+        };
+        if !adapter.pending_pool_write_arrays_for_eval().is_empty() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if !self.prefix_states.should_run_per_owner_demote_check(now) {
+            return false;
+        }
+        let delay = self.prefix_states.per_owner_idle_demote_delay();
+
+        // Step 1: Unpin idle closed subagents whose prefix is SSD-intact.
+        let mut candidate_seqs: Vec<SeqId> = self.rows.keys().copied().collect();
+        if let Some(active) = self.active_seq
+            && !candidate_seqs.contains(&active)
+        {
+            candidate_seqs.push(active);
+        }
+        for seq in adapter.live_seq_ids() {
+            if !candidate_seqs.contains(&seq) {
+                candidate_seqs.push(seq);
+            }
+        }
+        let idle_owners: Vec<SeqId> = candidate_seqs
+            .into_iter()
+            .filter(|&seq| {
+                self.is_evictable_idle_victim(seq, u32::MAX)
+                    && !self.seq_has_media(seq)
+                    && !self.prefix_states.turns.contains_key(&seq)
+                    && !self.prefix_states.decode_tracks.contains_key(&seq)
+                    && self
+                        .prefix_states
+                        .row_idle_since(seq)
+                        .is_some_and(|since| now.saturating_duration_since(since) >= delay)
+                    && !disk.owes_seq(seq)
+                    && !disk.has_open_cursor(seq)
+                    && self.seq_prefix_ssd_intact(seq)
+            })
+            .collect();
+
+        let mut unpinned_owners = 0usize;
+        for seq in idle_owners {
+            let mut released_ok = true;
+            if let Some(adapter) = self.decoder.paged.as_mut()
+                && adapter.block_table_for(seq).is_some()
+            {
+                if let Err(err) = adapter.release_request_for(seq) {
+                    tracing::warn!(
+                        target: "mlx_core::qwen4_exp::prefix",
+                        seq,
+                        error = %err,
+                        "could not release idle owner block table during active per-owner demotion"
+                    );
+                    released_ok = false;
+                }
+                if let Some(keep) = self.active_seq
+                    && keep != seq
+                    && adapter.block_table_for(keep).is_some()
+                    && adapter.active_seq_id() != Some(keep)
+                {
+                    let _ = adapter.activate_request(keep);
+                }
+            }
+            if released_ok {
+                self.release_scheduled_recurrent_for(seq);
+                unpinned_owners += 1;
+            }
+        }
+
+        // Step 2: Drop durable RAM prefix_states (and covered disposable
+        // checkpoints) whose per-entry idle time elapsed, then evict
+        // ref_count == 1 cached KV blocks outside the active keep set.
+        let (durable, checkpoints) = {
+            let Some(disk) = self.disk.as_ref() else {
+                return unpinned_owners > 0;
+            };
+            self.prefix_states
+                .plan_per_owner_ram_demotion(now, delay, &|entry| disk.entry_ssd_intact(entry))
+        };
+        for &id in &durable {
+            self.prefix_states.release(id);
+        }
+        for &id in &checkpoints {
+            let _ = self.prefix_states.retire_checkpoint(id);
+        }
+
+        if unpinned_owners == 0 && durable.is_empty() && checkpoints.is_empty() {
+            return false;
+        }
+
+        let mut keep = std::collections::HashSet::new();
+        for entry in self.prefix_states.store.entries() {
+            let is_media = entry.ram().is_some_and(prefix_state::Cell::is_media)
+                || prefix_state::is_media_extra_keys(entry.extra_keys());
+            let chain_owed = entry.disk().is_some_and(|copy| copy.chain_owed);
+            if entry.ram().is_some() || is_media || chain_owed {
+                keep.extend(entry.chain().iter().copied());
+            }
+        }
+        if let Some(disk) = self.disk.as_ref() {
+            disk.extend_active_cursor_hot_hashes(&mut keep);
+        }
+        let evicted = self.decoder.paged.as_mut().map_or(0, |adapter| {
+            adapter.evict_cached_prefix_blocks_outside(&keep)
+        });
+
+        self.telemetry.sync(&self.prefix_states);
+        tracing::info!(
+            target: "mlx_core::qwen4_exp::prefix",
+            unpinned_owners,
+            durable_states = durable.len(),
+            disposable_checkpoints = checkpoints.len(),
+            evicted_blocks = evicted,
+            "demoted idle owner(s) and durable prefix states to SSD while siblings remain active"
         );
         true
     }
@@ -4355,6 +6946,7 @@ impl Inner {
                     self.prefix_states.counters.disk_read_failed += 1;
                     self.prefix_states.store.remove(id);
                     self.prefix_states.remove_entry_draft_window(id);
+                    self.prefix_states.remove_entry_timestamp(id);
                     continue;
                 }
             };
@@ -4433,6 +7025,8 @@ impl Inner {
         if !self.prefix_states.store.promote(id, staged.cell) {
             return None;
         }
+        self.prefix_states
+            .touch_entry(id, std::time::Instant::now());
         if let Some(draft_window) = staged.draft_window {
             self.prefix_states.set_entry_draft_window(id, draft_window);
         }
@@ -4479,25 +7073,56 @@ impl Inner {
                 .unwrap_or_default();
             adapter.prefix_cached_len(&hot)
         };
-        adapter.grow_for(u32::try_from(blocks - cached.min(blocks)).unwrap_or(u32::MAX));
+        let additional = u32::try_from(blocks - cached.min(blocks)).unwrap_or(u32::MAX);
+        self.reclaim_prefix_states_for_pool_growth(additional);
+        let adapter = self.decoder.paged.as_mut()?;
+        adapter.grow_for(additional);
         Some(())
     }
 
-    /// What stored states may hold now (see [`super::memory::state_room`]).
+    fn live_state_held_bytes(&self) -> u64 {
+        let c = &self.decoder.config;
+        (self.rows.len() + usize::from(self.active_seq.is_some())) as u64
+            * super::memory::row_state_bytes(c)
+            + self.mtp.held_bytes(c)
+            + self.reserved_draft_lane_bytes()
+            + self.extra_draft_state_bytes()
+            + self.prefill_ckpt_held_bytes()
+            + self.prefix_states.live_draft_windows_bytes()
+    }
+
+    /// Reclaim durable RAM `prefix_states` ahead of growing the KV pool by
+    /// `additional_blocks` blocks so projected `live_state_room` and active
+    /// memory headroom stay within budget before `adapter.grow_for` /
+    /// `try_grow_pool` probes active memory.
+    pub fn reclaim_prefix_states_for_pool_growth(&mut self, additional_blocks: u32) -> u64 {
+        let held = self.live_state_held_bytes();
+        let Some(adapter) = self.decoder.paged.as_ref() else {
+            return 0;
+        };
+        reclaim_prefix_states_for_pool_growth_parts(
+            &self.decoder.config,
+            self.decoder.prefill_chunk_size,
+            self.decoder.context_window,
+            &self.memory_plan,
+            adapter,
+            held,
+            additional_blocks,
+            &mut self.prefix_states,
+            self.disk.as_ref(),
+            &self.telemetry,
+        )
+    }
+
+    /// What stored states may hold now (see [`super::memory::live_state_room`]).
     pub fn state_room(&self) -> u64 {
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(room) = self.prefix_states.room_override {
             return room;
         }
         let c = &self.decoder.config;
-        let held = (self.rows.len() + usize::from(self.active_seq.is_some())) as u64
-            * super::memory::row_state_bytes(c)
-            + self.mtp.held_bytes(c)
-            + self.reserved_draft_lane_bytes()
-            + self.extra_draft_state_bytes()
-            + self.prefill_ckpt_held_bytes()
-            + self.prefix_states.live_draft_windows_bytes();
-        super::memory::state_room(
+        let held = self.live_state_held_bytes();
+        super::memory::live_state_room(
             self.memory_plan.dynamic_budget_bytes,
             super::memory::prefill_scratch(
                 c,
@@ -4881,8 +7506,10 @@ impl Inner {
             turn.uses.push(mark);
             turn.replay = Some((id, row));
         }
+        states.touch_entry(id, std::time::Instant::now());
         if let Some(old) = retired_old {
             states.remove_entry_draft_window(old);
+            states.remove_entry_timestamp(old);
         }
         if let Some((width, slots, fusion_fp)) = draft_capture
             && let Some((stored_dw, submitted_dw)) =
@@ -5101,9 +7728,58 @@ impl Inner {
     }
 
     pub fn pass_invariant_text_keys_enabled(&self) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(v) = TEST_PASS_INVARIANT_TEXT_KEYS_OVERRIDE.with(std::cell::Cell::get) {
+            return v
+                && self.decoder.paged.is_some()
+                && !self.has_mtp
+                && self
+                    .decoder
+                    .weights
+                    .live
+                    .promotions
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == 0;
+        }
         self.design_b_bf16_enabled()
             || self.metal_single_pass_prefix_enabled()
             || self.metal_int8_decode_prefix_capable()
+    }
+
+    /// Whether an active multi-sequence `SsdKvPool` is eligible to publish and
+    /// reuse pass-invariant 1,024-token content-addressed prefix slabs & cells.
+    ///
+    /// Note: [`Self::pass_invariant_text_keys_enabled`] requires
+    /// `self.decoder.paged.is_some()` (for `LayerKVPool` keying and migration),
+    /// whereas an active `SsdKvPool` has `decoder.paged == None` and runs on
+    /// Metal `KvFormat::Int8` (per-token/per-head quantization). Fails closed
+    /// when weight residency was degraded/promoted, `host_prefill_scratch` is
+    /// active, native MTP is enabled, or KV format is not Metal `Int8`.
+    fn ssd_kv_prefix_publish_capable(&self) -> bool {
+        crate::accelerator::host_has_metal()
+            && self.decoder.ssd_kv.is_some()
+            && self.ssd_kv_owner.is_none()
+            && !self.has_mtp
+            && matches!(
+                self.decoder.config.kv_format,
+                crate::transformer::KvFormat::Int8
+            )
+            && !self.decoder.weights.plan.partial_direct_gate
+            && self
+                .decoder
+                .weights
+                .live
+                .promotions
+                .load(std::sync::atomic::Ordering::Acquire)
+                == 0
+            && self.decoder.host_prefill_scratch.is_none()
+            && self.decoder.prefill_slice_size() > 0
+            && self
+                .decoder
+                .prefill_slice_size()
+                .is_multiple_of(prefix_state::BLOCK_ROWS)
+            && self.decoder.config.indexer_compress_ratio > 0
+            && prefix_state::BLOCK_ROWS.is_multiple_of(self.decoder.config.indexer_compress_ratio)
     }
 
     fn rolling_checkpoint_referenced(
@@ -5169,6 +7845,7 @@ impl Inner {
         });
         if should_remove && self.prefix_states.store.remove(id) {
             self.prefix_states.remove_entry_draft_window(id);
+            self.prefix_states.remove_entry_timestamp(id);
             if had_ram {
                 self.prefix_states.counters.ram_dropped =
                     self.prefix_states.counters.ram_dropped.saturating_add(1);
@@ -5344,6 +8021,8 @@ impl Inner {
             }
             drop(cell);
             self.prefix_states.store.reuse(existing_id, true);
+            self.prefix_states
+                .touch_entry(existing_id, std::time::Instant::now());
             let old = self
                 .prefix_states
                 .decode_tracks
@@ -5471,6 +8150,7 @@ impl Inner {
                 }
             }
         };
+        states.touch_entry(id, std::time::Instant::now());
         if let Some((width, slots, fusion_fp)) = draft_capture
             && let Some((stored_dw, _)) =
                 detach_stored_draft_window_at(states, seq, depth, width, slots, fusion_fp)
@@ -5869,6 +8549,8 @@ impl Inner {
         }
         // Promote disposable Checkpoint -> durable Ordinary RAM state.
         self.prefix_states.store.reuse(cp_id, false);
+        self.prefix_states
+            .touch_entry(cp_id, std::time::Instant::now());
         self.prefix_states.bump_probe_generation();
         let grid = self.decoder.prefill_slice_size();
         if let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) {
@@ -5918,6 +8600,71 @@ impl Inner {
         lone.then_some(limit)
     }
 
+    /// Whether a lone scheduled multi-seq `SsdKvPool` turn (`seq`) can run
+    /// zero-extra-RAM whole-prompt layer-grouped prefill.
+    pub(super) fn eligible_scheduled_ssd_kv_layer_prefill(
+        &self,
+        seq: SeqId,
+        prompt_tokens: u32,
+        cached_prefix: u32,
+    ) -> bool {
+        if cached_prefix != 0 || prompt_tokens == 0 {
+            return false;
+        }
+        let lone = !self.exclusive_turn && self.open_turns.iter().all(|&id| id == seq);
+        if !lone || self.ssd_kv_owner.is_some() {
+            return false;
+        }
+        let seq_history_empty = if self.active_seq == Some(seq) {
+            self.decoder.history.is_empty()
+        } else {
+            self.rows
+                .get(&seq)
+                .is_none_or(|state| state.history().is_empty())
+        };
+        if !seq_history_empty {
+            return false;
+        }
+        if self.media_prefill.is_some()
+            || self.media_specs.contains_key(&seq)
+            || self.mtp_tracking(seq)
+            || self.mtp.has_owner(seq)
+            || self.prefix_states.turns.contains_key(&seq)
+        {
+            return false;
+        }
+        self.decoder
+            .ssd_kv_layer_prefill_eligible_for(seq, prompt_tokens as usize)
+    }
+
+    fn flush_ssd_kv_final_dirty(
+        &mut self,
+        seq: SeqId,
+        flush_policy: SsdKvFinalFlushPolicy,
+    ) -> Result<()> {
+        if self.ssd_kv_owner.is_none()
+            && let Some(ssd_kv) = &mut self.decoder.ssd_kv
+            && ssd_kv.has_seq(seq)
+        {
+            match flush_policy {
+                SsdKvFinalFlushPolicy::Unbounded => {
+                    ssd_kv.flush_completed_dirty_aligned_for_seq(seq)?;
+                }
+                SsdKvFinalFlushPolicy::BudgetedNonBlocking { deadline } => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if !remaining.is_zero() {
+                        ssd_kv.flush_completed_dirty_aligned_for_seq_budgeted(
+                            seq,
+                            Some(remaining),
+                            true,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn paged_prefill_with_options(
         &mut self,
         tokens: &[u32],
@@ -5925,6 +8672,7 @@ impl Inner {
         project_final: bool,
         total_prompt_len: usize,
         stream: Stream,
+        flush_policy: SsdKvFinalFlushPolicy,
     ) -> Result<Option<MxArray>> {
         record_base_gpu_stream(Stream::default(DeviceType::Gpu));
         self.confirm_pending_tree_commit_for_peer(
@@ -6036,6 +8784,7 @@ impl Inner {
                                 run_next,
                                 project_final,
                                 total_prompt_len,
+                                flush_policy,
                             )?
                         });
                     }
@@ -6053,6 +8802,7 @@ impl Inner {
                         next_hint,
                         project_final,
                         total_prompt_len,
+                        flush_policy,
                     )?
                 };
                 self.close_prefill_owner(seq);
@@ -6070,16 +8820,37 @@ impl Inner {
             if let Some(turn) = self.prefix_states.turns.get_mut(&seq) {
                 turn.single_pass_ckpt = false;
             }
-            stream.synchronize();
             if let Some(adapter) = &mut self.decoder.paged {
+                stream.synchronize();
                 drain_paged_writes_before_release(adapter);
-            } else {
+                stream.synchronize();
+            } else if self.decoder.ssd_kv.is_some() {
+                if let Err(sync_err) =
+                    crate::transformer::paged_kv_cache_adapter::synchronize_stream_checked(
+                        stream,
+                        "qwen4::paged_prefill::error_cleanup_stream",
+                    )
+                    .and_then(|()| {
+                        crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                            "qwen4::paged_prefill::error_cleanup",
+                        )
+                    })
+                {
+                    if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                        ssd_kv.latch_gpu_fault(&sync_err);
+                    }
+                    self.clear_ssd_prefix_cells();
+                }
                 if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
                     ssd_kv.discard_pending_gpu_writes();
                 }
                 synchronize_gpu_streams();
+                stream.synchronize();
+            } else {
+                stream.synchronize();
+                synchronize_gpu_streams();
+                stream.synchronize();
             }
-            stream.synchronize();
             self.prefix_states
                 .discard_unverified_device_draft_windows_for_stream(stream);
             self.prefix_states
@@ -6173,6 +8944,676 @@ impl Inner {
         Ok(logits)
     }
 
+    /// Clear `ssd_prefix_cells` and bump `probe_generation` if any entry went.
+    fn clear_ssd_prefix_cells(&mut self) {
+        if !self.ssd_prefix_cells.is_empty() {
+            self.ssd_prefix_cells.clear();
+            self.prefix_states.bump_probe_generation();
+        }
+    }
+
+    /// RAM budget for `SsdPrefixCellStore`: up to `state_room().min(256 MiB)`.
+    /// `state_room()` already excludes weights, prefill scratch, `SsdKvPool`,
+    /// and all active lanes' recurrent states (while `prefix_states` is empty
+    /// whenever `SsdKvPool` is active), so `--max-memory 31G` with 4 concurrent
+    /// lanes fits all 4 subagent tips + 1 shared anchor simultaneously while
+    /// `reclaim_for_scheduled_state` still reclaims on demand.
+    pub fn ssd_prefix_cell_budget_bytes(&self) -> u64 {
+        let room = self.state_room();
+        if room == 0 {
+            return 0;
+        }
+        room.min(256 << 20)
+    }
+
+    /// Prospective RAM budget for `SsdPrefixCellStore` under the target
+    /// `SsdKvPool` plan before `LayerKVPool` is swapped out. Mirrors
+    /// [`Self::ssd_prefix_cell_budget_bytes`] (including honoring test
+    /// `room_override`), capped at `256 MiB`.
+    fn ssd_prefix_cell_budget_bytes_for_plan(&self, expected_ssd_total_bytes: u64) -> u64 {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(room) = self.prefix_states.room_override {
+            return room.min(256 << 20);
+        }
+        let c = &self.decoder.config;
+        let held = self.live_state_held_bytes();
+        let pool = super::memory::PoolCharge {
+            total_blocks: 1,
+            max_blocks: 1,
+            physical_block_bytes: expected_ssd_total_bytes,
+            growth_copy_bytes: 0,
+        };
+        super::memory::live_state_room(
+            self.memory_plan.dynamic_budget_bytes,
+            super::memory::prefill_scratch(
+                c,
+                self.decoder.prefill_chunk_size,
+                self.decoder.context_window,
+            ),
+            &pool,
+            held,
+        )
+        .min(256 << 20)
+    }
+
+    /// Unseal any sealed slabs in `SsdKvPool` (both unpinned cached slabs AND
+    /// pinned slabs whose cell was evicted under memory reclaim) that are no
+    /// longer referenced by any live entry in `ssd_prefix_cells`.
+    /// Prunes dead cells FIRST so orphaned tail slabs of a partially-reclaimed
+    /// chain are not shielded by a dead multi-slab cell.
+    /// O(1) fast path with zero GPU syncs when no sealed slabs exist.
+    fn prune_orphaned_ssd_kv_slabs(&mut self) {
+        if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref()
+            && self.ssd_prefix_cells.prune_dead(ssd_kv) > 0
+        {
+            self.prefix_states.bump_probe_generation();
+        }
+        let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() else {
+            return;
+        };
+        if ssd_kv.sealed_slab_count() == 0
+            || ssd_kv.is_gpu_faulted()
+            || ssd_kv.in_layer_prefill()
+            || !ssd_kv.has_normal_kv_planes()
+        {
+            return;
+        }
+        let live_slabs = self.ssd_prefix_cells.referenced_slabs();
+        let unsealed_pinned = ssd_kv.unseal_unbacked_pinned_slabs(&live_slabs);
+        if unsealed_pinned > 0 {
+            tracing::debug!(
+                target: "mlx_core::qwen4_exp::ssd_kv",
+                unsealed_pinned,
+                "unsealed pinned SsdKvPool slabs with no backing prefix cell"
+            );
+            self.prefix_states.bump_probe_generation();
+        }
+        if ssd_kv.cached_unpinned_slab_count() == 0 {
+            return;
+        }
+        match ssd_kv.unseal_orphaned_cached_slabs(&live_slabs) {
+            Ok(unsealed) if unsealed > 0 => {
+                tracing::debug!(
+                    target: "mlx_core::qwen4_exp::ssd_kv",
+                    unsealed,
+                    "unsealed orphaned cached SsdKvPool slabs with no backing prefix cell"
+                );
+                self.prefix_states.bump_probe_generation();
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::ssd_kv",
+                    error = %err,
+                    "failed to unseal orphaned cached SsdKvPool slabs"
+                );
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn prune_orphaned_ssd_kv_slabs_for_test(&mut self) {
+        self.prune_orphaned_ssd_kv_slabs();
+    }
+
+    /// Whether an active idle multi-sequence `SsdKvPool` has neither live
+    /// sequences nor usable cached prefix slabs+cells and should tear down back
+    /// to `LayerKVPool`.
+    fn should_deactivate_idle_multi_seq_ssd_kv(&mut self) -> bool {
+        if self.ssd_kv_owner.is_some() || !self.open_turns.is_empty() {
+            return false;
+        }
+        let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() else {
+            return false;
+        };
+        if self.ssd_prefix_cells.prune_dead(ssd_kv) > 0 {
+            self.prefix_states.bump_probe_generation();
+        }
+        ssd_kv.active_seq_count() == 0
+            && (ssd_kv.cached_unpinned_slab_count() == 0 || self.ssd_prefix_cells.is_empty())
+    }
+
+    /// Pure in-memory read-only lookup returning the deepest intact durable
+    /// non-media text prefix entry in `self.disk` (`prefix_disk`) covering a
+    /// strict prefix of `tokens` under `salt` (`0` if none matches). Used when
+    /// an idle multi-seq `SsdKvPool` misses so we only deactivate `SsdKvPool`
+    /// back to `LayerKVPool` when an intact `ssd_state` match strictly deeper
+    /// than `self.ssd_prefix_cells.max_cached_row()` awaits.
+    fn intact_disk_text_match_depth(&self, seq: SeqId, tokens: &[u32], salt: u64) -> usize {
+        let Some(disk) = self.disk.as_ref() else {
+            return 0;
+        };
+        if !disk.is_open() || disk.skips() || tokens.len() <= prefix_state::BLOCK_ROWS {
+            return 0;
+        }
+        let mut best_depth = 0usize;
+        let mut pass_keys_lazy: Option<Vec<Vec<u64>>> = None;
+        for entry in self.prefix_states.store.entries() {
+            let depth = entry.depth();
+            if depth <= best_depth
+                || entry.salt() != salt
+                || entry.ram().is_some()
+                || entry.disk().is_none()
+                || depth >= tokens.len()
+                || prefix_state::is_media_extra_keys(entry.extra_keys())
+                || !disk.entry_ssd_intact(entry)
+                || !tokens.starts_with(entry.tokens())
+            {
+                continue;
+            }
+            if entry.extra_keys().iter().all(Vec::is_empty) {
+                best_depth = depth;
+                continue;
+            }
+            let keys = pass_keys_lazy.get_or_insert_with(|| {
+                let grid = self.decoder.prefill_slice_size();
+                let cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
+                let anchors = self.prefix_states.anchors_for_seq(Some(seq), tokens);
+                let pass_cuts = prefix_state::merge_cuts(&cuts, &anchors);
+                let ends = prefix_state::pass_ends(tokens.len(), &pass_cuts, |row| {
+                    self.decoder.prefill_rows_at(row)
+                });
+                prefix_state::pass_keys(tokens, &ends, grid)
+            });
+            let blocks = depth / prefix_state::BLOCK_ROWS;
+            if keys.len() >= blocks && keys[..blocks] == entry.extra_keys()[..blocks] {
+                best_depth = depth;
+            }
+        }
+        best_depth
+    }
+
+    /// Single shared 1,024-token-aligned anchor row for multi-seq `SsdKvPool`:
+    /// deepest explicit/structural prefix breakpoint floored to 1,024 strictly
+    /// below `aligned_end` (or equal to `aligned_end` if none lies below),
+    /// else `10_240` when `aligned_end >= 10_240`, else `8_192` when
+    /// `8_192 <= aligned_end < 10_240`.
+    fn ssd_kv_shared_anchor_row(
+        &self,
+        seq: SeqId,
+        total_prompt_len: usize,
+        full_prompt: Option<&[u32]>,
+    ) -> Option<usize> {
+        let slab = super::ssd_kv::SSD_KV_SLAB_TOKENS;
+        let aligned_end = (total_prompt_len.saturating_sub(1) / slab) * slab;
+        if aligned_end < slab {
+            return None;
+        }
+        let mut best_below_end: Option<usize> = None;
+        let mut has_at_end = false;
+        let mut consider = |row: usize| {
+            let floored = (row / slab) * slab;
+            if floored >= slab && floored < aligned_end {
+                best_below_end = Some(best_below_end.map_or(floored, |cur| cur.max(floored)));
+            } else if floored == aligned_end {
+                has_at_end = true;
+            }
+        };
+        for &bp in self.prefix_states.seq_prefix_breakpoints(seq) {
+            consider(bp as usize);
+        }
+        if let Some(full) = full_prompt {
+            for anchor in self.prefix_states.structural_anchors(full) {
+                consider(anchor);
+            }
+        }
+        if let Some(row) = best_below_end {
+            return Some(row);
+        }
+        if has_at_end {
+            return Some(aligned_end);
+        }
+        if aligned_end >= 10_240 {
+            Some(10_240)
+        } else if aligned_end >= 8_192 {
+            Some(8_192)
+        } else {
+            None
+        }
+    }
+
+    /// Collect the next 1,024-token slab-aligned publish cut in `(base, aligned_end]`
+    /// for multi-seq `SsdKvPool` prefill: at most ONE shared early anchor plus
+    /// `aligned_end` (the turn's latest tip).
+    fn ssd_kv_next_publish_cut(
+        &self,
+        seq: SeqId,
+        base: usize,
+        total_prompt_len: usize,
+        full_prompt: Option<&[u32]>,
+    ) -> Option<usize> {
+        if !self.ssd_kv_prefix_publish_capable()
+            || self.ssd_kv_no_publish_seqs.contains(&seq)
+            || self.media_prefill.is_some()
+            || self.media_specs.contains_key(&seq)
+        {
+            return None;
+        }
+        let slab = super::ssd_kv::SSD_KV_SLAB_TOKENS;
+        let aligned_end = (total_prompt_len.saturating_sub(1) / slab) * slab;
+        if aligned_end < slab || base >= aligned_end {
+            return None;
+        }
+        let mut next = aligned_end;
+        if let Some(anchor) = self.ssd_kv_shared_anchor_row(seq, total_prompt_len, full_prompt)
+            && anchor > base
+            && anchor < next
+        {
+            next = anchor;
+        }
+        Some(next)
+    }
+
+    fn should_publish_ssd_kv_prefix_at(
+        &self,
+        seq: SeqId,
+        reached: usize,
+        total_prompt_len: usize,
+        full_prompt: Option<&[u32]>,
+    ) -> bool {
+        if !self.ssd_kv_prefix_publish_capable()
+            || self.ssd_kv_no_publish_seqs.contains(&seq)
+            || self.media_prefill.is_some()
+            || self.media_specs.contains_key(&seq)
+        {
+            return false;
+        }
+        let slab = super::ssd_kv::SSD_KV_SLAB_TOKENS;
+        if reached < slab || !reached.is_multiple_of(slab) {
+            return false;
+        }
+        let aligned_end = (total_prompt_len.saturating_sub(1) / slab) * slab;
+        if reached > aligned_end {
+            return false;
+        }
+        reached == aligned_end
+            || self.ssd_kv_shared_anchor_row(seq, total_prompt_len, full_prompt) == Some(reached)
+    }
+
+    fn ssd_kv_layer_prefill_capture_rows(&self, seq: SeqId, tokens: &[u32]) -> Vec<usize> {
+        if !self.ssd_kv_prefix_publish_capable()
+            || self.ssd_kv_no_publish_seqs.contains(&seq)
+            || self.media_prefill.is_some()
+            || self.media_specs.contains_key(&seq)
+        {
+            return Vec::new();
+        }
+        let budget = self.ssd_prefix_cell_budget_bytes();
+        let est_cell_bytes = self.decoder.estimated_ssd_prefix_cell_bytes().max(1);
+        if budget < est_cell_bytes {
+            return Vec::new();
+        }
+        // Bound transient captured cells during layer-grouped prefill by both
+        // the 2-point cap (`[shared_anchor, aligned_end]`) AND remaining
+        // `ssd_prefix_cell_budget_bytes` headroom (since transient captures
+        // coexist in RAM alongside existing `self.ssd_prefix_cells` right
+        // through `exit_layer_prefill_and_warm()`).
+        const MAX_LAYER_PREFILL_CAPTURES: usize = 2;
+        let transient_room = budget.saturating_sub(self.ssd_prefix_cells.bytes());
+        let max_captures =
+            (transient_room / est_cell_bytes).min(MAX_LAYER_PREFILL_CAPTURES as u64) as usize;
+        if max_captures == 0 {
+            return Vec::new();
+        }
+        let slab = super::ssd_kv::SSD_KV_SLAB_TOKENS;
+        let aligned_end = (tokens.len().saturating_sub(1) / slab) * slab;
+        if aligned_end < slab {
+            return Vec::new();
+        }
+        let mut rows = Vec::with_capacity(2);
+        if let Some(anchor) = self.ssd_kv_shared_anchor_row(seq, tokens.len(), Some(tokens))
+            && anchor < aligned_end
+            && max_captures >= 2
+        {
+            rows.push(anchor);
+        }
+        rows.push(aligned_end);
+        rows
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn ssd_kv_layer_prefill_capture_rows_for_test(
+        &self,
+        seq: SeqId,
+        tokens: &[u32],
+    ) -> Vec<usize> {
+        self.ssd_kv_layer_prefill_capture_rows(seq, tokens)
+    }
+
+    /// Seal `0..row` complete 1,024-token prefix slabs of `seq` in multi-seq
+    /// `SsdKvPool` and capture its exact recurrent [`prefix_state::Cell`] into
+    /// `self.ssd_prefix_cells` ONLY AFTER both the KV/index GPU writes and the
+    /// captured `Cell` arrays have completed a checked GPU sync.
+    ///
+    /// Returns `Ok(true)` iff slabs/cell were newly published (already
+    /// synchronously verified on GPU), `Ok(false)` when skipped or already
+    /// cached, or `Err(err)` if GPU eval/checked sync failed (after latching
+    /// `ssd_kv.gpu_fault` and clearing `ssd_prefix_cells` without sealing or
+    /// inserting).
+    fn publish_ssd_kv_prefix_point(
+        &mut self,
+        seq: SeqId,
+        row: usize,
+        is_anchor: bool,
+    ) -> Result<bool> {
+        if !self.ssd_kv_prefix_publish_capable()
+            || self.ssd_kv_no_publish_seqs.contains(&seq)
+            || self.media_prefill.is_some()
+            || self.media_specs.contains_key(&seq)
+            || row < super::ssd_kv::SSD_KV_SLAB_TOKENS
+            || !row.is_multiple_of(super::ssd_kv::SSD_KV_SLAB_TOKENS)
+            || self.decoder.history.len() != row
+            || self.decoder.has_media_rope()
+            || !self.decoder.media_digests.is_empty()
+        {
+            return Ok(false);
+        }
+        let Some(salt) = self
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .and_then(|ssd_kv| ssd_kv.seq_salt(seq))
+        else {
+            return Ok(false);
+        };
+        let hashes =
+            super::ssd_kv::ssd_kv_slab_hashes_for_tokens(salt, &self.decoder.history[..row]);
+        let Some(&last_hash) = hashes.last() else {
+            return Ok(false);
+        };
+        let max_bytes = self.ssd_prefix_cell_budget_bytes();
+        let est_cell_bytes = self.decoder.estimated_ssd_prefix_cell_bytes().max(1);
+        if max_bytes < est_cell_bytes {
+            return Ok(false);
+        }
+        if self
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .is_some_and(|s| s.cached_unpinned_slab_count() > 0)
+        {
+            self.prune_orphaned_ssd_kv_slabs();
+        }
+        let expected_chain = if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() {
+            if ssd_kv.is_gpu_faulted()
+                || !ssd_kv.has_normal_kv_planes()
+                || ssd_kv.check_writer_health().is_err()
+            {
+                return Ok(false);
+            }
+            if self.ssd_prefix_cells.prune_dead(ssd_kv) > 0 {
+                self.prefix_states.bump_probe_generation();
+            }
+            if self
+                .ssd_prefix_cells
+                .touch_if_live(salt, row, last_hash, &hashes, ssd_kv, is_anchor)
+            {
+                return Ok(false);
+            }
+            let Some((_, expected_chain)) = ssd_kv.seq_prefix_slab_lineage(seq, &hashes) else {
+                return Ok(false);
+            };
+            expected_chain
+        } else {
+            return Ok(false);
+        };
+        let mut evicted_or_retired = false;
+        let needed_total = self.ssd_prefix_cells.bytes().saturating_add(est_cell_bytes);
+        if needed_total > max_bytes {
+            // Retire THIS sequence's own superseded non-anchor tip FIRST so
+            // advancing a subagent reuses its own slot instead of evicting
+            // sibling subagents or the shared anchor.
+            let retired = self.ssd_prefix_cells.retire_strict_non_anchor_ancestors(
+                salt,
+                row,
+                &expected_chain,
+            );
+            if retired > 0 {
+                self.prefix_states.bump_probe_generation();
+                evicted_or_retired = true;
+            }
+            let remaining_total = self.ssd_prefix_cells.bytes().saturating_add(est_cell_bytes);
+            if remaining_total > max_bytes {
+                let freed = self.ssd_prefix_cells.reclaim(remaining_total - max_bytes);
+                if freed > 0 {
+                    self.prefix_states.bump_probe_generation();
+                    evicted_or_retired = true;
+                }
+            }
+        }
+        let grid = self.decoder.prefill_slice_size();
+        let cell = match self.decoder.cell_for_ssd_kv(grid) {
+            Ok(Some(cell)) => cell,
+            Ok(None) => {
+                if evicted_or_retired {
+                    self.prune_orphaned_ssd_kv_slabs();
+                }
+                return Ok(false);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "mlx_core::qwen4_exp::ssd_kv",
+                    seq,
+                    row,
+                    error = %err,
+                    "failed to capture SsdKvPool recurrent prefix cell; latching GPU fault"
+                );
+                if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                    ssd_kv.latch_gpu_fault(&err);
+                }
+                self.clear_ssd_prefix_cells();
+                return Err(err);
+            }
+        };
+        let cell_refs: Vec<&MxArray> = cell.arrays().collect();
+        if !cell_refs.is_empty()
+            && let Err(err) =
+                MxArray::eval_arrays_with_context(&cell_refs, "qwen4::ssd_kv::publish_prefix_cell")
+        {
+            if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                ssd_kv.latch_gpu_fault(&err);
+            }
+            self.clear_ssd_prefix_cells();
+            return Err(err);
+        }
+        let commit_sync_res = if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+            ssd_kv.sync_all_layers_for_commit("qwen4::ssd_kv::publish_prefix")
+        } else {
+            return Ok(false);
+        };
+        if let Err(err) = commit_sync_res {
+            if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                ssd_kv.latch_gpu_fault(&err);
+            }
+            self.clear_ssd_prefix_cells();
+            return Err(err);
+        }
+        let slab_chain = if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+            if ssd_kv.check_writer_health().is_err() {
+                return Ok(false);
+            }
+            match ssd_kv.seal_seq_prefix_slabs(seq, &hashes) {
+                Ok(Some(chain)) => chain,
+                Ok(None) => {
+                    if evicted_or_retired {
+                        self.prune_orphaned_ssd_kv_slabs();
+                    }
+                    return Ok(false);
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        target: "mlx_core::qwen4_exp::ssd_kv",
+                        seq,
+                        row,
+                        error = %err,
+                        "skipping SsdKvPool prefix slab seal"
+                    );
+                    if evicted_or_retired {
+                        self.prune_orphaned_ssd_kv_slabs();
+                    }
+                    return Ok(false);
+                }
+            }
+        } else {
+            return Ok(false);
+        };
+        let retired =
+            self.ssd_prefix_cells
+                .retire_strict_non_anchor_ancestors(salt, row, &slab_chain);
+        if retired > 0 {
+            evicted_or_retired = true;
+        }
+        let len_before = self.ssd_prefix_cells.len();
+        let inserted = self.ssd_prefix_cells.insert(
+            salt,
+            row,
+            last_hash,
+            slab_chain,
+            Arc::new(cell),
+            is_anchor,
+            max_bytes,
+        );
+        if inserted {
+            if self.ssd_prefix_cells.len() <= len_before {
+                evicted_or_retired = true;
+            }
+            self.prefix_states.counters.published += 1;
+            self.telemetry.sync(&self.prefix_states);
+            self.prefix_states.bump_probe_generation();
+        } else {
+            evicted_or_retired = true;
+        }
+        if evicted_or_retired {
+            self.prune_orphaned_ssd_kv_slabs();
+        }
+        Ok(inserted)
+    }
+
+    /// Seal slabs and insert recurrent cells captured during
+    /// `try_prefill_ssd_kv_layer_grouped_with_captures`.
+    fn publish_captured_ssd_kv_layer_prefill_cells(
+        &mut self,
+        seq: SeqId,
+        anchor_row: Option<usize>,
+    ) {
+        let captured = self.decoder.take_layer_prefill_ssd_cells();
+        if captured.is_empty()
+            || !self.ssd_kv_prefix_publish_capable()
+            || self.ssd_kv_no_publish_seqs.contains(&seq)
+            || self.media_prefill.is_some()
+            || self.media_specs.contains_key(&seq)
+        {
+            return;
+        }
+        let Some(salt) = self
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .and_then(|ssd_kv| ssd_kv.seq_salt(seq))
+        else {
+            return;
+        };
+        let max_bytes = self.ssd_prefix_cell_budget_bytes();
+        if max_bytes == 0 {
+            return;
+        }
+        let mut sync_failed = false;
+        if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+            if ssd_kv.is_gpu_faulted()
+                || !ssd_kv.has_normal_kv_planes()
+                || ssd_kv.check_writer_health().is_err()
+            {
+                return;
+            }
+            if ssd_kv.any_layer_gpu_busy()
+                && let Err(err) =
+                    ssd_kv.sync_all_layers_for_commit("qwen4::ssd_kv::publish_layer_prefill_cells")
+            {
+                ssd_kv.latch_gpu_fault(&err);
+                sync_failed = true;
+            }
+        } else {
+            return;
+        }
+        if sync_failed {
+            self.clear_ssd_prefix_cells();
+            return;
+        }
+        if self
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .is_some_and(|s| s.cached_unpinned_slab_count() > 0)
+        {
+            self.prune_orphaned_ssd_kv_slabs();
+        }
+        let mut any_published = false;
+        let mut evicted_or_retired = false;
+        for (row, cell) in captured {
+            if row < super::ssd_kv::SSD_KV_SLAB_TOKENS
+                || !row.is_multiple_of(super::ssd_kv::SSD_KV_SLAB_TOKENS)
+                || row > self.decoder.history.len()
+            {
+                continue;
+            }
+            let hashes =
+                super::ssd_kv::ssd_kv_slab_hashes_for_tokens(salt, &self.decoder.history[..row]);
+            let Some(&last_hash) = hashes.last() else {
+                continue;
+            };
+            let is_anchor = anchor_row == Some(row);
+            let sealed_chain = if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                if self.ssd_prefix_cells.prune_dead(ssd_kv) > 0 {
+                    self.prefix_states.bump_probe_generation();
+                }
+                if self
+                    .ssd_prefix_cells
+                    .touch_if_live(salt, row, last_hash, &hashes, ssd_kv, is_anchor)
+                {
+                    continue;
+                }
+                ssd_kv.seal_seq_prefix_slabs(seq, &hashes).ok().flatten()
+            } else {
+                None
+            };
+            if let Some(slab_chain) = sealed_chain {
+                let retired = self.ssd_prefix_cells.retire_strict_non_anchor_ancestors(
+                    salt,
+                    row,
+                    &slab_chain,
+                );
+                if retired > 0 {
+                    evicted_or_retired = true;
+                }
+                let len_before = self.ssd_prefix_cells.len();
+                if self.ssd_prefix_cells.insert(
+                    salt,
+                    row,
+                    last_hash,
+                    slab_chain,
+                    Arc::new(cell),
+                    is_anchor,
+                    max_bytes,
+                ) {
+                    if self.ssd_prefix_cells.len() <= len_before {
+                        evicted_or_retired = true;
+                    }
+                    self.prefix_states.counters.published += 1;
+                    any_published = true;
+                } else {
+                    evicted_or_retired = true;
+                }
+            }
+        }
+        if evicted_or_retired {
+            self.prune_orphaned_ssd_kv_slabs();
+        }
+        if any_published {
+            self.telemetry.sync(&self.prefix_states);
+            self.prefix_states.bump_probe_generation();
+        }
+    }
+
     /// `tokens[from..to]` one pass at a time, each ending at the turn's next
     /// pass end or where the admitted window, read before every pass, stops
     /// it; the logits of the last pass.
@@ -6186,6 +9627,7 @@ impl Inner {
         next_hint: &[u32],
         project_final: bool,
         total_prompt_len: usize,
+        flush_policy: SsdKvFinalFlushPolicy,
     ) -> Result<MxArray> {
         if from == 0
             && to == tokens.len()
@@ -6194,24 +9636,57 @@ impl Inner {
             && !self.mtp_tracking(seq)
             && !self.mtp.has_owner(seq)
             && !self.prefix_states.turns.contains_key(&seq)
+            && (self.ssd_kv_owner.is_some()
+                || (!self.exclusive_turn && self.open_turns.iter().all(|&id| id == seq)))
             && self.decoder.can_use_ssd_kv_layer_prefill(tokens)
         {
             let chunk_skip =
                 self.draft_tap_skip_before_row_for_range(seq, 0, Some(total_prompt_len));
             self.decoder.set_hidden_taps_skip_before_row(chunk_skip);
+            if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref()
+                && self.ssd_prefix_cells.prune_dead(ssd_kv) > 0
+            {
+                self.prefix_states.bump_probe_generation();
+            }
+            if self.ssd_kv_prefix_publish_capable()
+                && !self.ssd_kv_no_publish_seqs.contains(&seq)
+                && tokens.len() > super::ssd_kv::SSD_KV_SLAB_TOKENS
+            {
+                let budget = self.ssd_prefix_cell_budget_bytes();
+                let est_cell_bytes = self.decoder.estimated_ssd_prefix_cell_bytes().max(1);
+                if budget >= est_cell_bytes && !self.ssd_prefix_cells.is_empty() {
+                    let transient_room = budget.saturating_sub(self.ssd_prefix_cells.bytes());
+                    if transient_room < est_cell_bytes {
+                        let need_free = est_cell_bytes.saturating_sub(transient_room);
+                        if self.ssd_prefix_cells.reclaim(need_free) > 0 {
+                            self.prefix_states.bump_probe_generation();
+                            self.prune_orphaned_ssd_kv_slabs();
+                        }
+                    }
+                }
+            }
+            let capture_rows = self.ssd_kv_layer_prefill_capture_rows(seq, tokens);
+            let anchor_row = self.ssd_kv_shared_anchor_row(seq, tokens.len(), Some(tokens));
             if let Some(logits) = self
                 .decoder
-                .try_prefill_ssd_kv_layer_grouped(tokens, project_final)?
+                .try_prefill_ssd_kv_layer_grouped_with_captures(
+                    tokens,
+                    project_final,
+                    &capture_rows,
+                )?
             {
                 // Layer-grouped SSD KV prefill only runs when `seq` has no
                 // active prefix-state turn, so hidden taps stay in
                 // `self.decoder` for `draft_stepper()` to drain into the lane.
+                self.publish_captured_ssd_kv_layer_prefill_cells(seq, anchor_row);
                 if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
                     ssd_kv.log_phase_delta("prefill_end");
                 }
                 return Ok(logits);
             }
         }
+        let full_prompt =
+            (self.decoder.history.is_empty() && from == 0 && to == tokens.len()).then_some(tokens);
         let mut logits = None;
         let mut start = from;
         while start < to {
@@ -6231,7 +9706,15 @@ impl Inner {
                 .get(&seq)
                 .and_then(|turn| turn.next_end(base))
                 .map_or(window, |end| (end - base).min(window));
-            let end = (start + planned.max(1)).min(to);
+            let mut end = (start + planned.max(1)).min(to);
+            if let Some(cut) =
+                self.ssd_kv_next_publish_cut(seq, base, total_prompt_len, full_prompt)
+            {
+                let cut_local = start.saturating_add(cut - base);
+                if cut_local > start && cut_local < end {
+                    end = cut_local;
+                }
+            }
             let chunk = &tokens[start..end];
             let next = if end < tokens.len() {
                 &tokens[end..(end + window).min(tokens.len())]
@@ -6322,6 +9805,12 @@ impl Inner {
             );
             let ckpt_caches = self.decoder.take_prefill_ckpt();
             logits = Some(pass_res?);
+            if project_final && end == tokens.len() {
+                // Flush completed aligned dirty KV blocks at the post-target-eval
+                // boundary BEFORE post-eval MTP/prefix/draft async GPU work is
+                // queued on the active stream.
+                self.flush_ssd_kv_final_dirty(seq, flush_policy)?;
+            }
             if self.mtp_tracking(seq) {
                 let hidden = std::mem::take(&mut self.decoder.last_chunk_hidden);
                 self.observe_mtp_chunk(seq, chunk, &hidden)?;
@@ -6375,9 +9864,17 @@ impl Inner {
                 }
                 self.reach_prefix_point(seq, reached, cut_ok);
             }
+            if self.should_publish_ssd_kv_prefix_at(seq, reached, total_prompt_len, full_prompt) {
+                let is_anchor = self.ssd_kv_shared_anchor_row(seq, total_prompt_len, full_prompt)
+                    == Some(reached);
+                let _ = self.publish_ssd_kv_prefix_point(seq, reached, is_anchor)?;
+            }
             start = end;
         }
-        if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+        if project_final
+            && to == tokens.len()
+            && let Some(ssd_kv) = &mut self.decoder.ssd_kv
+        {
             ssd_kv.log_phase_delta("prefill_end");
         }
         logits.ok_or_else(|| Error::from_reason("Qwen4 empty paged prefill"))
@@ -6404,6 +9901,7 @@ impl Inner {
     /// whole unchanged. Multi-chunk slices prefer the turn's next canonical
     /// pass end `turn.next_end(sub_start)` when it fits within `max_resumable`,
     /// falling back to `min(slice_end, sub_start + max_resumable)`.
+    #[allow(clippy::too_many_arguments)]
     fn next_resumable_subchunk_end(
         &self,
         seq: SeqId,
@@ -6411,22 +9909,39 @@ impl Inner {
         sub_start: usize,
         slice_end: usize,
         max_resumable: usize,
+        total_prompt_len: usize,
+        full_prompt: Option<&[u32]>,
     ) -> usize {
-        if slice_end.saturating_sub(slice_start) <= max_resumable {
-            return slice_end;
-        }
-        let max_end = slice_end.min(sub_start.saturating_add(max_resumable.max(1)));
-        if let Some(canonical_end) = self
-            .prefix_states
-            .turns
-            .get(&seq)
-            .and_then(|turn| turn.next_end(sub_start))
-            && canonical_end > sub_start
-            && canonical_end <= max_end
-        {
-            canonical_end
+        let effective_max = if self.decoder.ssd_kv.is_some() {
+            max_resumable.min(self.decoder.prefill_rows_at(sub_start).max(1))
         } else {
-            max_end
+            max_resumable
+        };
+        let base_end = if slice_end.saturating_sub(slice_start) <= effective_max {
+            slice_end
+        } else {
+            let max_end = slice_end.min(sub_start.saturating_add(effective_max.max(1)));
+            if let Some(canonical_end) = self
+                .prefix_states
+                .turns
+                .get(&seq)
+                .and_then(|turn| turn.next_end(sub_start))
+                && canonical_end > sub_start
+                && canonical_end <= max_end
+            {
+                canonical_end
+            } else {
+                max_end
+            }
+        };
+        if let Some(cut) =
+            self.ssd_kv_next_publish_cut(seq, sub_start, total_prompt_len, full_prompt)
+            && cut > sub_start
+            && cut < base_end
+        {
+            cut
+        } else {
+            base_end
         }
     }
 
@@ -6450,6 +9965,66 @@ impl Inner {
                 source_len.min(end.saturating_add(self.decoder.prefill_slice_size()))
             })
             .min(source_len)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_scheduled_prefill_slice_with_flush_policy(
+        &mut self,
+        seq_id: SeqId,
+        source: &[u32],
+        _base: &Prefix,
+        start: usize,
+        end: usize,
+        generation_stream: Stream,
+        _first_chunk: bool,
+        flush_policy: SsdKvFinalFlushPolicy,
+    ) -> Result<Option<MxArray>> {
+        set_last_prefill_slice_synchronized(self, false);
+        self.decoder.last_prefill_ple_wait_ns = 0;
+        self.check_ssd_kv_slab_headroom(&[(seq_id, end)], "Qwen4::run_scheduled_prefill_slice")?;
+        if let Some((owner, pf)) = self.decoder.take_scheduled_chunk_ple()
+            && owner == seq_id
+            && end.saturating_sub(start) > 1
+        {
+            self.decoder.install_next_chunk_ple(pf);
+        }
+        let next_end = self
+            .next_scheduled_prefill_end(seq_id, source.len(), end)
+            .min(end.saturating_add(self.decoder.prefill_rows_at(end).max(1)));
+        let next = &source[end..next_end];
+        let project_final = end == source.len();
+        let res = self.paged_prefill_with_options(
+            &source[start..end],
+            next,
+            project_final,
+            source.len(),
+            generation_stream,
+            flush_policy,
+        );
+        match &res {
+            Ok(_) => {
+                if end < source.len() {
+                    if let Some(pf) = self.decoder.take_next_chunk_ple() {
+                        self.decoder.set_scheduled_chunk_ple(seq_id, pf);
+                    }
+                } else {
+                    let _ = self.decoder.take_next_chunk_ple();
+                    self.decoder.clear_scheduled_chunk_ple_for(seq_id);
+                }
+            }
+            Err(_) => {
+                let _ = self.decoder.take_next_chunk_ple();
+                self.decoder.clear_scheduled_chunk_ple_for(seq_id);
+            }
+        }
+        if res.is_ok()
+            && !crate::accelerator::host_has_metal()
+            && !crate::engine::persistence::compiled_forward_backend_available()
+            && super::cuda_qwen4_fast_enabled()
+        {
+            set_last_prefill_slice_synchronized(self, true);
+        }
+        res
     }
 
     /// The model's wired lease: the store's budget and the plan's dynamic
@@ -6478,6 +10053,86 @@ impl HybridSchedulerBackend for Inner {
     }
     fn paged_adapter_mut(&mut self) -> Option<&mut PagedKVCacheAdapter> {
         self.decoder.paged.as_mut()
+    }
+    fn scheduler_cache_available(&self) -> bool {
+        self.decoder.paged.is_some() || self.decoder.ssd_kv.is_some()
+    }
+    fn scheduler_block_size(&self) -> Result<u32> {
+        if let Some(adapter) = self.decoder.paged.as_ref() {
+            return Ok(adapter.block_size());
+        }
+        if self.decoder.ssd_kv.is_some() {
+            return Ok(prefix_state::BLOCK_ROWS as u32);
+        }
+        Err(Error::from_reason(format!(
+            "{} cache manager is unavailable",
+            Self::SCHEDULER_NAME
+        )))
+    }
+    fn scheduler_cache_snapshot(&self) -> Result<Option<SchedulerCacheSnapshot>> {
+        if let Some(adapter) = self.decoder.paged.as_ref() {
+            let blocks = adapter.block_telemetry().map_err(Error::from_reason)?;
+            let bytes_per_block = adapter.bytes_per_block().map_err(Error::from_reason)?;
+            return Ok(Some(SchedulerCacheSnapshot {
+                blocks: BlockTelemetry {
+                    total_blocks: blocks.total_blocks,
+                    free_blocks: blocks.free_blocks,
+                    reclaimable_blocks: blocks.evictable_blocks,
+                    allocated_blocks: blocks.allocated_blocks,
+                },
+                max_total_blocks: blocks.max_total_blocks,
+                bytes_per_block,
+            }));
+        }
+        if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() {
+            const SUBBLOCKS_PER_SCHED_BLOCK: usize =
+                prefix_state::BLOCK_ROWS / super::ssd_kv::SSD_KV_PAGE_TOKENS;
+            let total_32 = (ssd_kv.virtual_capacity_blocks() / SUBBLOCKS_PER_SCHED_BLOCK) as u32;
+            let alloc_32 = (ssd_kv.allocated_virtual_blocks() / SUBBLOCKS_PER_SCHED_BLOCK) as u32;
+            let free_32 = total_32.saturating_sub(alloc_32);
+            let reclaimable_32 = ((ssd_kv
+                .cached_unpinned_slab_count()
+                .saturating_mul(super::ssd_kv::SSD_KV_SLAB_BLOCKS))
+                / SUBBLOCKS_PER_SCHED_BLOCK) as u32;
+            let bytes_per_block = self
+                .memory_plan
+                .pool
+                .as_ref()
+                .map(|pool| pool.bytes_per_block)
+                .unwrap_or_else(|| {
+                    (ssd_kv.num_layers() as u64)
+                        .saturating_mul(SUBBLOCKS_PER_SCHED_BLOCK as u64)
+                        .saturating_mul(super::ssd_kv::SSD_KV_RECORD_BYTES as u64)
+                })
+                .max(1);
+            return Ok(Some(SchedulerCacheSnapshot {
+                blocks: BlockTelemetry {
+                    total_blocks: total_32,
+                    free_blocks: free_32,
+                    reclaimable_blocks: reclaimable_32,
+                    allocated_blocks: alloc_32,
+                },
+                max_total_blocks: total_32,
+                bytes_per_block,
+            }));
+        }
+        Ok(None)
+    }
+    fn scheduler_materialized_blocks(&self, seq_id: SeqId) -> u32 {
+        if let Some(adapter) = self.decoder.paged.as_ref() {
+            return adapter
+                .block_table_for(seq_id)
+                .map(|table| table.num_blocks() as u32)
+                .unwrap_or(0);
+        }
+        if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() {
+            const SCHED_BLOCKS_PER_SLAB: usize = super::ssd_kv::SSD_KV_SLAB_BLOCKS
+                / (prefix_state::BLOCK_ROWS / super::ssd_kv::SSD_KV_PAGE_TOKENS);
+            return ssd_kv
+                .seq_slab_count(seq_id)
+                .saturating_mul(SCHED_BLOCKS_PER_SLAB) as u32;
+        }
+        0
     }
     fn supports_scheduled_speculation(&self) -> bool {
         self.has_mtp || self.draft.is_some()
@@ -6544,16 +10199,24 @@ impl HybridSchedulerBackend for Inner {
     }
     fn reserve_scheduled_speculation(&mut self, seq: SeqId, queries: usize) -> Result<bool> {
         self.activate_paged_seq(seq)?;
-        if self.decoder.history.len() + queries > self.decoder.context_window {
+        if self.decoder.history.len() + queries > self.effective_context_limit() {
             return Ok(false);
         }
-        Ok(self
-            .decoder
-            .paged
-            .as_mut()
-            .ok_or_else(|| Error::from_reason("Qwen4 speculative reservation has no paged cache"))?
-            .reserve_rows(queries as u32)
-            .is_ok())
+        if let Some(adapter) = self.decoder.paged.as_mut() {
+            return Ok(adapter.reserve_rows(queries as u32).is_ok());
+        }
+        if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() {
+            let cur_len = ssd_kv.seq_len(seq).unwrap_or(self.decoder.history.len());
+            let next_len = cur_len.saturating_add(queries);
+            if next_len > ssd_kv.max_tokens() as usize {
+                return Ok(false);
+            }
+            return Ok(ssd_kv.slabs_needed_for_len(seq, next_len)
+                <= ssd_kv.free_and_reclaimable_slab_count());
+        }
+        Err(Error::from_reason(
+            "Qwen4 speculative reservation has no paged cache",
+        ))
     }
     fn propose_scheduled(
         &mut self,
@@ -6616,6 +10279,16 @@ impl HybridSchedulerBackend for Inner {
         &mut self,
         rows: &[crate::engine::hybrid_scheduler::ScheduledVerifyRow],
     ) -> Result<MxArray> {
+        let growths: Vec<(SeqId, usize)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.seq_id,
+                    (r.first_position as usize).saturating_add(r.tokens.len()),
+                )
+            })
+            .collect();
+        self.check_ssd_kv_slab_headroom(&growths, "Qwen4::run_scheduled_verify")?;
         self.in_decode_pass(|inner| inner.verify_mtp(rows))
     }
     fn run_scheduled_verify_device(
@@ -6629,6 +10302,16 @@ impl HybridSchedulerBackend for Inner {
                 "qwen4_exp does not support device-resident draft IDs in scheduled verify",
             ));
         }
+        let growths: Vec<(SeqId, usize)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.seq_id,
+                    (r.first_position as usize).saturating_add(r.tokens.len()),
+                )
+            })
+            .collect();
+        self.check_ssd_kv_slab_headroom(&growths, "Qwen4::run_scheduled_verify_device")?;
         if greedy_argmax {
             self.in_decode_pass(|inner| inner.verify_mtp_greedy(rows))
         } else {
@@ -6762,6 +10445,7 @@ impl HybridSchedulerBackend for Inner {
         self.max_lanes.clamp(1, super::MAX_LANES)
     }
     fn scheduled_turn_opened(&mut self, seq: SeqId) {
+        self.prefix_states.clear_row_idle(seq);
         self.draft_peer_opened(seq);
         if self.open_turns.insert(seq) {
             self.open_turn();
@@ -6792,6 +10476,8 @@ impl HybridSchedulerBackend for Inner {
         self.end_draft_turn(seq);
         self.open_turns.remove(&seq);
         self.active_scheduled_seqs.remove(&seq);
+        self.prefix_states
+            .note_row_idle(seq, std::time::Instant::now());
         // Defer `close_prefix_turn(seq)` until `finalize_paged_turn` when a
         // Design B BF16 decode track is open OR when `seq` still owns an
         // unconfirmed deferred Metal solo tree commit (so `PrefixDisk::step_now`
@@ -6802,7 +10488,12 @@ impl HybridSchedulerBackend for Inner {
         if !self.prefix_states.decode_tracks.contains_key(&seq)
             && !self.decoder.pending_tree_commit_owns(seq)
         {
-            self.close_prefix_turn(seq);
+            let replay_id = self
+                .prefix_states
+                .turns
+                .get(&seq)
+                .and_then(|turn| turn.replay.map(|(id, _)| id));
+            self.close_prefix_turn_with_final(seq, replay_id);
         }
     }
     fn set_active_scheduled_seqs(&mut self, active: &[SeqId]) {
@@ -6814,9 +10505,20 @@ impl HybridSchedulerBackend for Inner {
     }
     fn on_scheduled_prefill_sync_failed(&mut self, stream: Stream) {
         self.discard_unverified_device_draft_windows_after_gpu_failure(Some(stream));
+        if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+            ssd_kv.latch_gpu_fault(&Error::from_reason("scheduled prefill GPU sync failed"));
+        }
+        if self.decoder.ssd_kv.is_some() {
+            self.clear_ssd_prefix_cells();
+        }
     }
     fn scheduled_prefix_probe_generation(&self) -> u64 {
-        self.prefix_states.probe_generation
+        let ssd_epoch = self
+            .decoder
+            .ssd_kv
+            .as_ref()
+            .map_or(0, super::ssd_kv::SsdKvPool::slab_eviction_epoch);
+        self.prefix_states.probe_generation.wrapping_add(ssd_epoch)
     }
     fn scheduled_prefix_probe(&self, tokens: &[u32], cache_salt: u64) -> u32 {
         self.scheduled_prefix_probe_text(None, tokens, None, cache_salt)
@@ -7223,56 +10925,22 @@ impl HybridSchedulerBackend for Inner {
         &mut self,
         seq_id: SeqId,
         source: &[u32],
-        _base: &Self::PrefixState,
+        base: &Self::PrefixState,
         start: usize,
         end: usize,
         generation_stream: Stream,
-        _first_chunk: bool,
+        first_chunk: bool,
     ) -> Result<Option<MxArray>> {
-        set_last_prefill_slice_synchronized(self, false);
-        self.decoder.last_prefill_ple_wait_ns = 0;
-        if let Some((owner, pf)) = self.decoder.take_scheduled_chunk_ple()
-            && owner == seq_id
-            && end.saturating_sub(start) > 1
-        {
-            self.decoder.install_next_chunk_ple(pf);
-        }
-        let next_end = self
-            .next_scheduled_prefill_end(seq_id, source.len(), end)
-            .min(end.saturating_add(self.decoder.prefill_rows_at(end).max(1)));
-        let next = &source[end..next_end];
-        let project_final = end == source.len();
-        let res = self.paged_prefill_with_options(
-            &source[start..end],
-            next,
-            project_final,
-            source.len(),
+        self.run_scheduled_prefill_slice_with_flush_policy(
+            seq_id,
+            source,
+            base,
+            start,
+            end,
             generation_stream,
-        );
-        match &res {
-            Ok(_) => {
-                if end < source.len() {
-                    if let Some(pf) = self.decoder.take_next_chunk_ple() {
-                        self.decoder.set_scheduled_chunk_ple(seq_id, pf);
-                    }
-                } else {
-                    let _ = self.decoder.take_next_chunk_ple();
-                    self.decoder.clear_scheduled_chunk_ple_for(seq_id);
-                }
-            }
-            Err(_) => {
-                let _ = self.decoder.take_next_chunk_ple();
-                self.decoder.clear_scheduled_chunk_ple_for(seq_id);
-            }
-        }
-        if res.is_ok()
-            && !crate::accelerator::host_has_metal()
-            && !crate::engine::persistence::compiled_forward_backend_available()
-            && super::cuda_qwen4_fast_enabled()
-        {
-            set_last_prefill_slice_synchronized(self, true);
-        }
-        res
+            first_chunk,
+            SsdKvFinalFlushPolicy::Unbounded,
+        )
     }
     fn take_last_prefill_host_io_wait_micros(&mut self) -> u64 {
         std::mem::take(&mut self.decoder.last_prefill_ple_wait_ns) / 1_000
@@ -7304,8 +10972,23 @@ impl HybridSchedulerBackend for Inner {
         {
             return;
         }
+        if start == 0
+            && end == source.len()
+            && let Ok(prompt_tokens) = u32::try_from(source.len())
+            && self.eligible_scheduled_ssd_kv_layer_prefill(seq, prompt_tokens, 0)
+        {
+            return;
+        }
         let max_resumable = self.max_resumable_prefill_chunk();
-        let chunk_end = self.next_resumable_subchunk_end(seq, start, start, end, max_resumable);
+        let chunk_end = self.next_resumable_subchunk_end(
+            seq,
+            start,
+            start,
+            end,
+            max_resumable,
+            source.len(),
+            Some(source),
+        );
         if chunk_end <= start + 1 || chunk_end > source.len() {
             return;
         }
@@ -7352,6 +11035,7 @@ impl HybridSchedulerBackend for Inner {
         first_chunk: bool,
         budget_ms: Option<f64>,
     ) -> Result<ScheduledPrefillPass> {
+        let pass_started = std::time::Instant::now();
         set_last_prefill_slice_synchronized(self, false);
         self.decoder.last_prefill_ple_wait_ns = 0;
         self.confirm_pending_tree_commit_for_peer(Some(seq), "qwen4::decoder::scheduled_prefill")?;
@@ -7359,40 +11043,6 @@ impl HybridSchedulerBackend for Inner {
         let has_paused = self.prefill_runs.contains_key(&seq);
         let slice_len = end.saturating_sub(start);
         let max_resumable = self.max_resumable_prefill_chunk();
-        // Uncontended single-shot slices, single-token slices, or partial-image
-        // tail slices whose range overlaps an image run (needing spliced
-        // `cached_features`) run directly through the existing slice path
-        // (`paged_prefill_with_options` -> `prefill_windows`) with zero
-        // resumable-pass overhead. Contended multi-chunk slices
-        // (`slice_len > max_resumable`) stay resumable by iterating sub-chunks
-        // cleanly so decoding peers are never blocked behind an entire prompt.
-        if (budget_ms.is_none() && !has_paused)
-            || (!has_paused && slice_len <= 1)
-            || (!has_paused && self.seq_needs_spliced_media_embeddings(seq, start, end))
-        {
-            let res = self.run_scheduled_prefill_slice(
-                seq,
-                source,
-                base,
-                start,
-                end,
-                stream,
-                first_chunk,
-            );
-            return res.map(ScheduledPrefillPass::Done);
-        }
-
-        record_base_gpu_stream(Stream::default(DeviceType::Gpu));
-        crate::transformer::paged_kv_cache_adapter::record_base_gpu_stream_if_default();
-        self.activate_paged_seq(seq)?;
-        let skip_before = self.draft_tap_skip_before_row_for_range(seq, start, Some(source.len()));
-        self.decoder.set_hidden_taps_skip_before_row(skip_before);
-        let capture_mode = if self.mtp_tracking(seq) {
-            super::decoder::ChunkHiddenCapture::ContiguousWindow
-        } else {
-            super::decoder::ChunkHiddenCapture::Off
-        };
-        let prev_capture = self.decoder.set_capture_chunk_hidden(capture_mode);
         let budget = match budget_ms {
             Some(ms)
                 if super::cuda_qwen4_fast_enabled()
@@ -7411,8 +11061,58 @@ impl HybridSchedulerBackend for Inner {
             Some(ms) => ms,
             None => 0.0,
         };
+        let flush_policy = if budget_ms.is_some() {
+            let deadline = if budget > 0.0 && budget.is_finite() {
+                std::time::Duration::try_from_secs_f64(budget / 1000.0)
+                    .ok()
+                    .and_then(|d| pass_started.checked_add(d))
+                    .unwrap_or(pass_started)
+            } else {
+                pass_started
+            };
+            SsdKvFinalFlushPolicy::BudgetedNonBlocking { deadline }
+        } else {
+            SsdKvFinalFlushPolicy::Unbounded
+        };
+        // Uncontended single-shot slices, single-token slices, or partial-image
+        // tail slices whose range overlaps an image run (needing spliced
+        // `cached_features`) run directly through the existing slice path
+        // (`paged_prefill_with_options` -> `prefill_windows`) with zero
+        // resumable-pass overhead. Contended multi-chunk slices
+        // (`slice_len > max_resumable`) stay resumable by iterating sub-chunks
+        // cleanly so decoding peers are never blocked behind an entire prompt.
+        if (budget_ms.is_none() && !has_paused)
+            || (!has_paused && slice_len <= 1)
+            || (!has_paused && self.seq_needs_spliced_media_embeddings(seq, start, end))
+        {
+            let res = self.run_scheduled_prefill_slice_with_flush_policy(
+                seq,
+                source,
+                base,
+                start,
+                end,
+                stream,
+                first_chunk,
+                flush_policy,
+            );
+            return res.map(ScheduledPrefillPass::Done);
+        }
+
+        record_base_gpu_stream(Stream::default(DeviceType::Gpu));
+        crate::transformer::paged_kv_cache_adapter::record_base_gpu_stream_if_default();
+        if !has_paused {
+            self.check_ssd_kv_slab_headroom(&[(seq, end)], "Qwen4::run_scheduled_prefill_pass")?;
+        }
+        self.activate_paged_seq(seq)?;
+        let skip_before = self.draft_tap_skip_before_row_for_range(seq, start, Some(source.len()));
+        self.decoder.set_hidden_taps_skip_before_row(skip_before);
+        let capture_mode = if self.mtp_tracking(seq) {
+            super::decoder::ChunkHiddenCapture::ContiguousWindow
+        } else {
+            super::decoder::ChunkHiddenCapture::Off
+        };
+        let prev_capture = self.decoder.set_capture_chunk_hidden(capture_mode);
         let mut pass_ple_wait_ns: u64 = 0;
-        let pass_started = std::time::Instant::now();
         let mut post_eval_async_work = false;
         let outcome = {
             let _cuda_graphs_guard = (end.saturating_sub(start) > 1
@@ -7472,7 +11172,19 @@ impl HybridSchedulerBackend for Inner {
                                 "Qwen4 resumable prefill history cursor {s} outside [{start}..{end})"
                             )));
                         }
-                        let e = self.next_resumable_subchunk_end(seq, start, s, end, max_resumable);
+                        let e = self.next_resumable_subchunk_end(
+                            seq,
+                            start,
+                            s,
+                            end,
+                            max_resumable,
+                            source.len(),
+                            Some(source),
+                        );
+                        self.check_ssd_kv_slab_headroom(
+                            &[(seq, e)],
+                            "Qwen4::run_scheduled_prefill_pass_subchunk",
+                        )?;
                         if let Some((owner, pf)) = self.decoder.take_scheduled_chunk_ple()
                             && owner == seq
                             && e.saturating_sub(s) > 1
@@ -7488,7 +11200,15 @@ impl HybridSchedulerBackend for Inner {
                             };
                         let chunk = &source[s..e];
                         let next_end = if e < end {
-                            self.next_resumable_subchunk_end(seq, start, e, end, max_resumable)
+                            self.next_resumable_subchunk_end(
+                                seq,
+                                start,
+                                e,
+                                end,
+                                max_resumable,
+                                source.len(),
+                                Some(source),
+                            )
                         } else {
                             let next_slice_end =
                                 self.next_scheduled_prefill_end(seq, source.len(), end);
@@ -7499,6 +11219,8 @@ impl HybridSchedulerBackend for Inner {
                                     end,
                                     next_slice_end,
                                     max_resumable,
+                                    source.len(),
+                                    Some(source),
                                 )
                             } else {
                                 end
@@ -7542,6 +11264,13 @@ impl HybridSchedulerBackend for Inner {
                         }
                         super::decoder::ResumablePrefillOutcome::Done(logits) => {
                             let ckpt_caches = self.decoder.take_prefill_ckpt();
+                            if sub_end == end && end == source.len() {
+                                // Flush completed aligned dirty KV blocks at the
+                                // already-confirmed post-target-eval boundary
+                                // BEFORE post-eval MTP/prefix/draft async GPU
+                                // work is queued on `stream`.
+                                self.flush_ssd_kv_final_dirty(seq, flush_policy)?;
+                            }
                             let interior = self
                                 .prefix_states
                                 .turns
@@ -7612,15 +11341,36 @@ impl HybridSchedulerBackend for Inner {
                                     post_eval_async_work = true;
                                 }
                             }
+                            if self.should_publish_ssd_kv_prefix_at(
+                                seq,
+                                sub_end,
+                                source.len(),
+                                Some(source),
+                            ) {
+                                let is_anchor =
+                                    self.ssd_kv_shared_anchor_row(seq, source.len(), Some(source))
+                                        == Some(sub_end);
+                                let _ =
+                                    self.publish_ssd_kv_prefix_point(seq, sub_end, is_anchor)?;
+                            }
                             subchunks_in_pass += 1;
                             if sub_end < end {
                                 let elapsed = pass_started.elapsed().as_secs_f64() * 1000.0;
                                 if budget > 0.0 && budget.is_finite() && elapsed >= budget * 0.5 {
-                                    if post_eval_async_work {
-                                        crate::transformer::paged_kv_cache_adapter::synchronize_stream_checked(
-                                            stream,
-                                            "qwen4::prefill::between_chunks::sync",
-                                        )?;
+                                    if post_eval_async_work
+                                        && let Err(err) =
+                                            crate::transformer::paged_kv_cache_adapter::synchronize_stream_checked(
+                                                stream,
+                                                "qwen4::prefill::between_chunks::sync",
+                                            )
+                                    {
+                                        if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                                            ssd_kv.latch_gpu_fault(&err);
+                                        }
+                                        if self.decoder.ssd_kv.is_some() {
+                                            self.clear_ssd_prefix_cells();
+                                        }
+                                        return Err(err);
                                     }
                                     if let Some(pf) = self.decoder.take_next_chunk_ple() {
                                         self.decoder.set_scheduled_chunk_ple(seq, pf);
@@ -7642,6 +11392,9 @@ impl HybridSchedulerBackend for Inner {
                             if end == source.len() {
                                 let _ = self.decoder.take_next_chunk_ple();
                                 self.decoder.clear_scheduled_chunk_ple_for(seq);
+                                if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                                    ssd_kv.log_phase_delta("prefill_end");
+                                }
                                 return Ok(ScheduledPrefillPass::Done(Some(
                                     logits.squeeze(Some(&[1]))?,
                                 )));
@@ -7660,30 +11413,76 @@ impl HybridSchedulerBackend for Inner {
         crate::transformer::paged_kv_cache_adapter::record_base_gpu_stream_if_default();
         self.decoder.set_capture_chunk_hidden(prev_capture);
         self.decoder.set_hidden_taps_skip_before_row(None);
-        if outcome.is_err() {
+        if let Err(ref err) = outcome {
+            let is_capacity_err = self.is_kv_capacity_error(err);
             let _ = self.decoder.take_prefill_ckpt();
             let _ = self.decoder.take_next_chunk_ple();
             self.decoder.clear_scheduled_chunk_ple_for(seq);
             self.prefill_runs.remove(&seq);
-            if let Some(turn) = self.prefix_states.turns.get_mut(&seq) {
-                turn.single_pass_ckpt = false;
+            if !is_capacity_err {
+                if let Some(turn) = self.prefix_states.turns.get_mut(&seq) {
+                    turn.single_pass_ckpt = false;
+                }
+                let _ = self.decoder.pause_taps();
+                if let Some(adapter) = &mut self.decoder.paged {
+                    stream.synchronize();
+                    drain_paged_writes_before_release(adapter);
+                    stream.synchronize();
+                } else if self.decoder.ssd_kv.is_some() {
+                    if let Err(sync_err) =
+                        crate::transformer::paged_kv_cache_adapter::synchronize_stream_checked(
+                            stream,
+                            "qwen4::scheduled_prefill::error_cleanup_stream",
+                        )
+                        .and_then(|()| {
+                            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                                "qwen4::scheduled_prefill::error_cleanup",
+                            )
+                        })
+                    {
+                        if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                            ssd_kv.latch_gpu_fault(&sync_err);
+                        }
+                        self.clear_ssd_prefix_cells();
+                    }
+                    if self.ssd_kv_is_poisoned() {
+                        let _ = self.recover_poisoned_ssd_kv_pool();
+                    } else {
+                        if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                            ssd_kv.discard_pending_gpu_writes();
+                        }
+                        synchronize_gpu_streams();
+                    }
+                    stream.synchronize();
+                } else {
+                    stream.synchronize();
+                    synchronize_gpu_streams();
+                    stream.synchronize();
+                }
+                self.prefix_states
+                    .discard_unverified_device_draft_windows_for_stream(stream);
+                self.prefix_states
+                    .discard_unverified_device_draft_windows_for_stream(Stream::default(
+                        crate::accelerator::default_stream_device(),
+                    ));
+                self.prefix_states
+                    .discard_unverified_device_draft_windows_for_stream(Stream::generation());
+            } else if post_eval_async_work
+                && let Err(sync_err) =
+                    crate::transformer::paged_kv_cache_adapter::synchronize_stream_checked(
+                        stream,
+                        "qwen4::scheduled_prefill::capacity_err_async_sync",
+                    )
+            {
+                if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                    ssd_kv.latch_gpu_fault(&sync_err);
+                }
+                if self.decoder.ssd_kv.is_some() {
+                    self.clear_ssd_prefix_cells();
+                }
+                self.prefix_states
+                    .discard_unverified_device_draft_windows_for_stream(stream);
             }
-            let _ = self.decoder.pause_taps();
-            stream.synchronize();
-            if let Some(adapter) = &mut self.decoder.paged {
-                drain_paged_writes_before_release(adapter);
-            } else {
-                synchronize_gpu_streams();
-            }
-            stream.synchronize();
-            self.prefix_states
-                .discard_unverified_device_draft_windows_for_stream(stream);
-            self.prefix_states
-                .discard_unverified_device_draft_windows_for_stream(Stream::default(
-                    crate::accelerator::default_stream_device(),
-                ));
-            self.prefix_states
-                .discard_unverified_device_draft_windows_for_stream(Stream::generation());
         } else if matches!(outcome, Ok(ScheduledPrefillPass::Done(_))) {
             if !crate::accelerator::host_has_metal()
                 && !crate::engine::persistence::compiled_forward_backend_available()
@@ -7750,6 +11549,12 @@ impl HybridSchedulerBackend for Inner {
                                 "qwen4::resumable_prefill::prefill_stream",
                             )
                         {
+                            if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                                ssd_kv.latch_gpu_fault(&err);
+                            }
+                            if self.decoder.ssd_kv.is_some() {
+                                self.clear_ssd_prefix_cells();
+                            }
                             self.prefix_states
                                 .discard_unverified_device_draft_windows_for_stream(stream);
                             crate::array::clear_cache();
@@ -7763,6 +11568,12 @@ impl HybridSchedulerBackend for Inner {
                                     "qwen4::resumable_prefill::gen_stream",
                                 )
                         {
+                            if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                                ssd_kv.latch_gpu_fault(&err);
+                            }
+                            if self.decoder.ssd_kv.is_some() {
+                                self.clear_ssd_prefix_cells();
+                            }
                             self.prefix_states
                                 .discard_unverified_device_draft_windows_for_stream(thread_gen);
                             crate::array::clear_cache();
@@ -7773,6 +11584,12 @@ impl HybridSchedulerBackend for Inner {
                                 "qwen4::resumable_prefill::default_stream",
                             )
                         {
+                            if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                                ssd_kv.latch_gpu_fault(&err);
+                            }
+                            if self.decoder.ssd_kv.is_some() {
+                                self.clear_ssd_prefix_cells();
+                            }
                             self.prefix_states
                                 .discard_unverified_device_draft_windows_for_stream(default_gpu);
                             crate::array::clear_cache();
@@ -7791,6 +11608,12 @@ impl HybridSchedulerBackend for Inner {
                         if let Err(err) = crate::array::memory::synchronize_checked(
                             "qwen4::resumable_prefill::default_stream",
                         ) {
+                            if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                                ssd_kv.latch_gpu_fault(&err);
+                            }
+                            if self.decoder.ssd_kv.is_some() {
+                                self.clear_ssd_prefix_cells();
+                            }
                             self.prefix_states
                                 .discard_unverified_device_draft_windows_for_stream(default_gpu);
                             crate::array::clear_cache();
@@ -7857,19 +11680,154 @@ impl HybridSchedulerBackend for Inner {
         true
     }
     fn planned_turn_window(&self, _speculative: bool) -> Option<u32> {
-        let window = self
-            .memory_plan
-            .pool
-            .as_ref()
-            .map(|pool| pool.lane.window.maximum())
-            .or_else(|| self.ssd_kv_plan.map(|ssd| ssd.physical_window_tokens))?;
+        let window = if self.decoder.ssd_kv.is_some() || self.supports_scheduled_ssd_kv() {
+            self.ssd_kv_plan
+                .map(|ssd| ssd.virtual_window_tokens)
+                .or_else(|| {
+                    self.memory_plan
+                        .pool
+                        .as_ref()
+                        .map(|pool| pool.lane.window.maximum())
+                })?
+        } else {
+            self.memory_plan
+                .pool
+                .as_ref()
+                .map(|pool| pool.lane.window.maximum())
+                .or_else(|| self.ssd_kv_plan.map(|ssd| ssd.physical_window_tokens))?
+        };
         Some(window.min(self.context_cap()))
     }
     fn supports_exclusive_ssd_kv(&self) -> bool {
         self.ssd_kv_plan.is_some()
     }
+    fn supports_scheduled_ssd_kv(&self) -> bool {
+        let Some(plan) = self.ssd_kv_plan else {
+            return false;
+        };
+        !self.paged_restore_pending
+            && !self.exclusive_turn
+            && self.ssd_kv_owner.is_none()
+            && plan.max_concurrent_lanes >= 1
+            && cfg!(target_os = "macos")
+            && crate::accelerator::host_has_metal()
+            && !super::cuda_qwen4_fast_enabled()
+            && ssd_kv_multi_seq_enabled()
+    }
+    fn ssd_kv_max_active_lanes(&self) -> Option<usize> {
+        if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() {
+            let c = &self.decoder.config;
+            let topk = c.indexer_budget / c.indexer_compress_ratio.max(1);
+            return Some(
+                ssd_kv
+                    .max_concurrent_lanes(topk, 4)
+                    .clamp(1, self.scheduler_capacity()),
+            );
+        }
+        self.ssd_kv_plan
+            .filter(|_| self.supports_scheduled_ssd_kv())
+            .map(|plan| {
+                plan.max_concurrent_lanes
+                    .clamp(1, self.scheduler_capacity())
+            })
+    }
+    fn prepare_scheduled_ssd_kv_for_turn(
+        &mut self,
+        seq_id: SeqId,
+        prompt_tokens: usize,
+        explicit_max_new: Option<i32>,
+        force_promote: bool,
+    ) -> Result<ScheduledSsdKvPromotion> {
+        if self.decoder.ssd_kv.is_some() {
+            self.try_restore_retryable_ssd_kv_planes();
+            if self.ssd_kv_is_poisoned() {
+                let _ = self.recover_poisoned_ssd_kv_pool();
+            } else {
+                return Ok(if self.ssd_kv_owner.is_none() {
+                    ScheduledSsdKvPromotion::Active
+                } else {
+                    ScheduledSsdKvPromotion::Defer
+                });
+            }
+        }
+        if !self.supports_scheduled_ssd_kv() {
+            return Ok(ScheduledSsdKvPromotion::NotNeeded);
+        }
+        // If the triggering turn itself carries live media, keep it on
+        // `LayerKVPool` (or exclusive fallback) rather than looping in `Defer`.
+        if self.seq_has_media(seq_id) {
+            return Ok(ScheduledSsdKvPromotion::NotNeeded);
+        }
+        let needs_promotion = force_promote
+            || self.turn_requires_exclusive_ssd_kv(
+                seq_id,
+                prompt_tokens.min(u32::MAX as usize) as u32,
+                explicit_max_new,
+            );
+        if !needs_promotion {
+            return Ok(ScheduledSsdKvPromotion::NotNeeded);
+        }
+        self.promote_paged_to_multi_seq_ssd_kv_for(Some(seq_id))
+    }
     fn has_active_ssd_kv(&self) -> bool {
         self.decoder.ssd_kv.is_some() || self.paged_restore_pending
+    }
+    fn extra_live_kv_seq_ids(&self) -> Vec<SeqId> {
+        if self.ssd_kv_owner.is_none()
+            && let Some(ssd_kv) = self.decoder.ssd_kv.as_ref()
+        {
+            return ssd_kv.active_seq_ids();
+        }
+        Vec::new()
+    }
+    fn ensure_scheduled_ssd_slab_room(&mut self, growths: &[(SeqId, usize)]) -> usize {
+        let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() else {
+            return 0;
+        };
+        if self.ssd_kv_owner.is_some() || growths.is_empty() {
+            return 0;
+        }
+        let mut max_target: Vec<(SeqId, usize)> = Vec::with_capacity(growths.len());
+        for &(seq_id, target_tokens) in growths {
+            if let Some(entry) = max_target.iter_mut().find(|(s, _)| *s == seq_id) {
+                entry.1 = entry.1.max(target_tokens);
+            } else {
+                max_target.push((seq_id, target_tokens));
+            }
+        }
+        let needed_slabs: usize = max_target
+            .iter()
+            .map(|&(seq_id, target_tokens)| ssd_kv.slabs_needed_for_len(seq_id, target_tokens))
+            .sum();
+        let avail_slabs = ssd_kv.free_and_reclaimable_slab_count();
+        let missing_slabs = needed_slabs.saturating_sub(avail_slabs);
+        let new_seqs = max_target
+            .iter()
+            .filter(|&&(seq_id, _)| !ssd_kv.has_seq(seq_id))
+            .count();
+        let missing_seq_slots = new_seqs.saturating_sub(ssd_kv.free_seq_slot_count());
+        const SCHED_BLOCKS_PER_SLAB: usize = super::ssd_kv::SSD_KV_SLAB_BLOCKS
+            / (prefix_state::BLOCK_ROWS / super::ssd_kv::SSD_KV_PAGE_TOKENS);
+        missing_slabs
+            .saturating_mul(SCHED_BLOCKS_PER_SLAB)
+            .max(missing_seq_slots)
+    }
+    fn is_kv_capacity_error(&self, error: &Error) -> bool {
+        crate::engine::scheduler::is_paged_allocation_blocked(&error.reason)
+            || super::ssd_kv::SsdKvPool::is_slab_exhausted_error(error)
+    }
+    fn recover_poisoned_ssd_kv_if_needed(&mut self) {
+        if self.ssd_kv_is_poisoned() {
+            let _ = self.recover_poisoned_ssd_kv_pool();
+        } else if self.paged_restore_pending
+            && self.decoder.paged.is_none()
+            && self.decoder.ssd_kv.is_none()
+        {
+            let _ = self.ensure_kv_pool_restored();
+        }
+    }
+    fn take_invalidated_ssd_kv_seqs(&mut self) -> Vec<SeqId> {
+        take_invalidated_ssd_kv_seqs_for(self)
     }
     fn turn_requires_exclusive_ssd_kv(
         &self,
@@ -7892,6 +11850,15 @@ impl HybridSchedulerBackend for Inner {
     }
     fn scheduler_whole_prompt_prefill(&self, prompt_tokens: u32, cached_prefix: u32) -> bool {
         self.scheduled_group(prompt_tokens, cached_prefix).is_some()
+    }
+    fn scheduler_whole_prompt_prefill_for(
+        &self,
+        seq: SeqId,
+        prompt_tokens: u32,
+        cached_prefix: u32,
+    ) -> bool {
+        self.scheduled_group(prompt_tokens, cached_prefix).is_some()
+            || self.eligible_scheduled_ssd_kv_layer_prefill(seq, prompt_tokens, cached_prefix)
     }
     fn max_position_embeddings(&self) -> i32 {
         self.context_cap() as i32
@@ -7918,7 +11885,8 @@ impl HybridSchedulerBackend for Inner {
                 + self.extra_draft_state_bytes()
                 + self.prefill_ckpt_held_bytes()
                 + self.prefix_states.live_draft_windows_bytes()
-                + self.prefix_states.bytes(),
+                + self.prefix_states.bytes()
+                + self.ssd_prefix_cells.bytes(),
         })
     }
     fn scheduled_state_budget_at_pool_blocks(&self, total_blocks: u32) -> Option<u64> {
@@ -7934,6 +11902,22 @@ impl HybridSchedulerBackend for Inner {
             disk.is_some_and(|disk| disk.entry_ssd_intact(entry))
         }) > 0
         {
+            return true;
+        }
+        let mut ssd_freed = 0u64;
+        if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() {
+            let before = self.ssd_prefix_cells.bytes();
+            if self.ssd_prefix_cells.prune_dead(ssd_kv) > 0 {
+                ssd_freed = before.saturating_sub(self.ssd_prefix_cells.bytes());
+            }
+        }
+        let remaining = shortfall.saturating_sub(ssd_freed);
+        if remaining > 0 {
+            ssd_freed = ssd_freed.saturating_add(self.ssd_prefix_cells.reclaim(remaining));
+        }
+        if ssd_freed > 0 {
+            self.prefix_states.bump_probe_generation();
+            self.prune_orphaned_ssd_kv_slabs();
             return true;
         }
         if shortfall == 0 {
@@ -8028,15 +12012,31 @@ impl HybridSchedulerBackend for Inner {
     }
     fn activate_paged_seq(&mut self, seq: SeqId) -> Result<()> {
         self.activate_row(seq)?;
-        let Some(adapter) = self.decoder.paged.as_mut() else {
-            return Ok(());
-        };
-        if adapter.block_table_for(seq).is_some() {
-            adapter.activate_request(seq)
-        } else {
-            adapter.begin_request(seq)
+        if let Some(adapter) = self.decoder.paged.as_mut() {
+            return if adapter.block_table_for(seq).is_some() {
+                adapter.activate_request(seq)
+            } else {
+                adapter.begin_request(seq)
+            }
+            .map_err(Error::from_reason);
         }
-        .map_err(Error::from_reason)
+        if self.decoder.ssd_kv.is_some() {
+            if self.ssd_kv_owner.is_some() {
+                // Exclusive single-owner `SsdKvPool` stores its sole sequence
+                // under `PRIMARY_SEQ_ID = 0`.
+                self.decoder.active_ssd_seq = None;
+            } else {
+                self.ensure_ssd_kv_seq_slot_for(seq)?;
+                self.decoder.active_ssd_seq = Some(seq);
+                if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut()
+                    && !ssd_kv.has_seq(seq)
+                {
+                    let salt = self.pending_turn_salt.get().unwrap_or(0);
+                    ssd_kv.begin_seq(seq, salt, &[])?;
+                }
+            }
+        }
+        Ok(())
     }
     fn park_active_scheduled_recurrent(&mut self) -> Result<()> {
         self.park_row()
@@ -8044,6 +12044,7 @@ impl HybridSchedulerBackend for Inner {
     fn release_scheduled_cache(&mut self, seq: SeqId) -> Result<()> {
         set_last_prefill_slice_synchronized(self, false);
         self.active_scheduled_seqs.remove(&seq);
+        self.ssd_kv_no_publish_seqs.remove(&seq);
         self.prefill_runs.remove(&seq);
         self.prefix_states.clear_seq_prefix_breakpoints(seq);
         self.decoder.clear_scheduled_chunk_ple_for(seq);
@@ -8107,11 +12108,62 @@ impl HybridSchedulerBackend for Inner {
             }
         }
         self.decoder.clear_tree_commit_failed(seq);
+        self.prefix_states.clear_row_idle(seq);
         self.discard_bf16_decode_checkpoint(seq);
         self.close_prefix_turn(seq);
         if self.ssd_kv_owner.is_some_and(|(s, _)| s == seq) {
             self.decoder.clear_gather_block_cache();
             self.deactivate_ssd_kv_and_restore_paged()?;
+            return Ok(());
+        }
+        if self.decoder.ssd_kv.is_some() && self.ssd_kv_owner.is_none() {
+            self.decoder.abort_ssd_kv_prefetch();
+            self.decoder.clear_ssd_kv_prefetch_for_seq(seq);
+            self.decoder.clear_gather_block_cache();
+            if self.decoder.active_ssd_seq == Some(seq) {
+                self.decoder.active_ssd_seq = None;
+            }
+            self.try_restore_retryable_ssd_kv_planes();
+            if self.ssd_kv_is_poisoned() {
+                let _ = self.recover_poisoned_ssd_kv_pool();
+                return Ok(());
+            }
+            let mut should_restore = false;
+            let mut poisoned_after = false;
+            if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                if ssd_kv.has_seq(seq) {
+                    let _ = ssd_kv.eval_pending_gpu_writes();
+                    if ssd_kv.release_seq(seq).is_err() {
+                        poisoned_after = true;
+                    }
+                }
+                if !poisoned_after {
+                    if ssd_kv.is_gpu_faulted()
+                        || !ssd_kv.has_normal_kv_planes()
+                        || ssd_kv.check_writer_health().is_err()
+                    {
+                        poisoned_after = true;
+                    } else {
+                        self.ssd_prefix_cells.prune_dead(ssd_kv);
+                    }
+                }
+            }
+            if !poisoned_after {
+                self.prune_orphaned_ssd_kv_slabs();
+                if self.ssd_kv_is_poisoned() {
+                    poisoned_after = true;
+                } else if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() {
+                    should_restore = ssd_kv.active_seq_count() == 0
+                        && self.open_turns.is_empty()
+                        && (ssd_kv.cached_unpinned_slab_count() == 0
+                            || self.ssd_prefix_cells.is_empty());
+                }
+            }
+            if poisoned_after {
+                let _ = self.recover_poisoned_ssd_kv_pool();
+            } else if should_restore {
+                self.deactivate_ssd_kv_and_restore_paged()?;
+            }
             return Ok(());
         }
         let Some(adapter) = self.decoder.paged.as_mut() else {
@@ -8133,17 +12185,32 @@ impl HybridSchedulerBackend for Inner {
         self.decoder.clear_gather_block_cache();
         Ok(())
     }
-    /// A preempted turn's blocks go back without publication: its rows past
-    /// the last stored state include decode rows, which are not what a cold
-    /// prefill writes. Its replay resumes from its stored states.
+    /// A preempted turn's blocks go back without publishing unverified tail
+    /// rows: its replay resumes from its stored states, while
+    /// [`Self::preempt_scheduled_cache_with_prompt`] preserves substantial
+    /// mid-prefill (`>= 2048`) and long-reply (`>= prompt_replay + 2048`)
+    /// rolling checkpoints onto SSD on a best-effort basis.
     fn preempt_scheduled_cache(
         &mut self,
         seq: SeqId,
-        _: u64,
-        _: crate::engine::scheduler::PreemptionMode,
+        cache_salt: u64,
+        mode: crate::engine::scheduler::PreemptionMode,
+    ) -> Result<()> {
+        self.preempt_scheduled_cache_with_prompt(seq, u32::MAX, cache_salt, mode)
+    }
+
+    fn preempt_scheduled_cache_with_prompt(
+        &mut self,
+        seq: SeqId,
+        prompt_tokens: u32,
+        _cache_salt: u64,
+        _mode: crate::engine::scheduler::PreemptionMode,
     ) -> Result<()> {
         set_last_prefill_slice_synchronized(self, false);
+        let victim_has_media = self.seq_has_media(seq);
+        let mut victim_gpu_failed = self.decoder.check_tree_commit_failed(seq).is_err();
         self.media_specs.remove(&seq);
+        self.ssd_kv_no_publish_seqs.remove(&seq);
         self.prefill_runs.remove(&seq);
         self.prefix_states.clear_seq_prefix_breakpoints(seq);
         self.decoder.clear_scheduled_chunk_ple_for(seq);
@@ -8167,6 +12234,7 @@ impl HybridSchedulerBackend for Inner {
                 .flush_pending_tree_commit("qwen4::decoder::preempt_cache")
                 .is_err()
             {
+                victim_gpu_failed = true;
                 crate::array::synchronize();
                 self.discard_unverified_device_draft_windows_after_gpu_failure(None);
             }
@@ -8190,6 +12258,9 @@ impl HybridSchedulerBackend for Inner {
                     error = %err,
                     "live owner's pending Metal tree commit failed during peer preemption; quarantining surviving owners and releasing victim"
                 );
+                if owners.is_empty() || owners.contains(&seq) {
+                    victim_gpu_failed = true;
+                }
                 crate::array::synchronize();
                 self.discard_unverified_device_draft_windows_after_gpu_failure(None);
                 self.decoder.discard_pending_tree_commit();
@@ -8201,12 +12272,223 @@ impl HybridSchedulerBackend for Inner {
                 }
             }
         }
+        if self.decoder.check_tree_commit_failed(seq).is_err()
+            || self
+                .decoder
+                .paged
+                .as_ref()
+                .is_some_and(PagedKVCacheAdapter::is_gpu_sync_faulted)
+        {
+            victim_gpu_failed = true;
+        }
         self.decoder.clear_tree_commit_failed(seq);
+        self.prefix_states.clear_row_idle(seq);
+
+        // Best-effort SSD preservation BEFORE releasing `BlockTable` or
+        // `rows[seq]`. Strictly skips GPU allocation/quantization work during
+        // preemption (promotes already-captured rolling checkpoints only, which
+        // are captured every 512 tokens in live decode) and never blocks
+        // `release_request_for(seq)`.
+        let mut expedite_id: Option<EntryId> = None;
+        if !victim_gpu_failed {
+            // (A) Mid-prefill progress in `prefix_states.turns[seq]`.
+            if let Some(turn) = self.prefix_states.turns.get(&seq) {
+                if let Some((id, _)) = turn.replay {
+                    expedite_id = Some(id);
+                } else if turn.publish
+                    && !turn.is_media
+                    && !victim_has_media
+                    && let Some(cp_id) = turn.checkpoint
+                    && let Some(depth) = self
+                        .prefix_states
+                        .store
+                        .get(cp_id)
+                        .filter(|e| {
+                            e.ram().is_some()
+                                && e.depth() >= crate::disk_tier::prefix_disk::MINIMUM_ROWS
+                        })
+                        .map(|e| e.depth())
+                {
+                    self.prefix_states.store.reuse(cp_id, false);
+                    self.prefix_states
+                        .touch_entry(cp_id, std::time::Instant::now());
+                    self.prefix_states.bump_probe_generation();
+                    if let Some(turn_mut) = self.prefix_states.turns.get_mut(&seq) {
+                        turn_mut.checkpoint = None;
+                    }
+                    if let Some(disk) = self.disk.as_mut() {
+                        let draft = self
+                            .prefix_states
+                            .store
+                            .get(cp_id)
+                            .and_then(|e| e.ram())
+                            .and_then(|cell| cell.draft.as_ref());
+                        disk.drops(memory_drops(&self.prefix_states.counters));
+                        disk.published(
+                            &self.prefix_states.store,
+                            seq,
+                            depth,
+                            draft,
+                            Some(cp_id),
+                            false,
+                        );
+                    }
+                    expedite_id = Some(cp_id);
+                }
+            }
+
+            // (B) Long-reply decode progress (`>= prompt_replay + MINIMUM_ROWS`):
+            // promote the existing rolling checkpoint to durable Ordinary and
+            // expedite to SSD without any GPU cell allocation during preemption.
+            if !victim_has_media
+                && self.decode_checkpoint_enabled()
+                && prompt_tokens != u32::MAX
+                && let Some(track) = self.prefix_states.decode_tracks.get(&seq).copied()
+                && track.reuse
+                && !track.is_media
+                && let Some((cp_id, cp_pub, depth)) = track.checkpoint
+            {
+                let prompt_replay = (prompt_tokens.saturating_sub(1) as usize
+                    / prefix_state::BLOCK_ROWS)
+                    * prefix_state::BLOCK_ROWS;
+                let threshold =
+                    prompt_replay.saturating_add(crate::disk_tier::prefix_disk::MINIMUM_ROWS);
+                if depth >= threshold && depth > 0 && depth.is_multiple_of(prefix_state::BLOCK_ROWS)
+                {
+                    let valid_meta = (|| {
+                        let entry = self.prefix_states.store.get(cp_id)?;
+                        if entry.publication() != cp_pub
+                            || entry.salt() != track.salt
+                            || entry.depth() != depth
+                            || entry.ram().is_none()
+                        {
+                            return None;
+                        }
+                        let adapter = self.decoder.paged.as_ref()?;
+                        let req_tokens = adapter.request_tokens_for(seq)?;
+                        if req_tokens.len() < depth || &req_tokens[..depth] != entry.tokens() {
+                            return None;
+                        }
+                        let blocks = depth / prefix_state::BLOCK_ROWS;
+                        let mut extra_keys = entry.extra_keys().to_vec();
+                        if extra_keys.len() > blocks {
+                            return None;
+                        }
+                        extra_keys.resize(blocks, Vec::new());
+                        Some((
+                            entry.tokens().to_vec(),
+                            extra_keys,
+                            entry.chain().to_vec(),
+                            entry.salt(),
+                        ))
+                    })();
+                    if let Some((tokens, extra_keys, chain, salt)) = valid_meta {
+                        let registered = self.decoder.paged.as_mut().is_some_and(|adapter| {
+                            let prev_active = adapter.active_seq_id();
+                            let ok = if adapter.activate_request(seq).is_ok() {
+                                register_committed_blocks_incremental(
+                                    adapter,
+                                    depth,
+                                    &extra_keys,
+                                    salt,
+                                    &chain,
+                                )
+                            } else {
+                                false
+                            };
+                            if let Some(prev) = prev_active
+                                && prev != seq
+                                && adapter.block_table_for(prev).is_some()
+                            {
+                                let _ = adapter.activate_request(prev);
+                            }
+                            ok
+                        });
+                        if registered {
+                            self.prefix_states.decode_tracks.remove(&seq);
+                            self.prefix_states.store.reuse(cp_id, false);
+                            self.prefix_states
+                                .touch_entry(cp_id, std::time::Instant::now());
+                            self.prefix_states.bump_probe_generation();
+                            let grid = self.decoder.prefill_slice_size();
+                            if let Some(disk) = self.disk.as_mut() {
+                                disk.drops(memory_drops(&self.prefix_states.counters));
+                                disk.start(seq, &tokens, &extra_keys, &chain, salt, grid);
+                                disk.published(
+                                    &self.prefix_states.store,
+                                    seq,
+                                    depth,
+                                    None,
+                                    Some(cp_id),
+                                    false,
+                                );
+                            }
+                            expedite_id = Some(cp_id);
+                        }
+                    }
+                }
+            }
+        }
+
         self.discard_bf16_decode_checkpoint(seq);
         let _ = self.decoder.pause_taps();
         self.decoder.clear_rotary_tables();
-        self.close_prefix_turn(seq);
+        self.close_prefix_turn_with_final_opts(seq, expedite_id, true);
         self.reset_draft_lane(seq);
+        if self.decoder.ssd_kv.is_some() {
+            self.decoder.abort_ssd_kv_prefetch();
+            self.decoder.clear_ssd_kv_prefetch_for_seq(seq);
+            self.decoder.clear_gather_block_cache();
+            self.try_restore_retryable_ssd_kv_planes();
+            if self.ssd_kv_is_poisoned() {
+                let _ = self.recover_poisoned_ssd_kv_pool();
+                return Ok(());
+            }
+            if self.ssd_kv_owner.is_some_and(|(s, _)| s == seq) {
+                self.deactivate_ssd_kv_and_restore_paged()?;
+                return Ok(());
+            }
+            if self.decoder.active_ssd_seq == Some(seq) {
+                self.decoder.active_ssd_seq = None;
+            }
+            let mut should_restore = false;
+            let mut poisoned_after = false;
+            if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                if ssd_kv.has_seq(seq) {
+                    let _ = ssd_kv.eval_pending_gpu_writes();
+                    if ssd_kv.release_seq(seq).is_err() {
+                        poisoned_after = true;
+                    }
+                }
+                if !poisoned_after {
+                    if ssd_kv.is_gpu_faulted()
+                        || !ssd_kv.has_normal_kv_planes()
+                        || ssd_kv.check_writer_health().is_err()
+                    {
+                        poisoned_after = true;
+                    } else {
+                        self.ssd_prefix_cells.prune_dead(ssd_kv);
+                    }
+                }
+            }
+            if !poisoned_after {
+                self.prune_orphaned_ssd_kv_slabs();
+                if self.ssd_kv_is_poisoned() {
+                    poisoned_after = true;
+                } else if let Some(ssd_kv) = self.decoder.ssd_kv.as_ref() {
+                    should_restore = ssd_kv.active_seq_count() == 0
+                        && self.open_turns.is_empty()
+                        && (ssd_kv.cached_unpinned_slab_count() == 0
+                            || self.ssd_prefix_cells.is_empty());
+                }
+            }
+            if poisoned_after {
+                let _ = self.recover_poisoned_ssd_kv_pool();
+            } else if should_restore {
+                self.deactivate_ssd_kv_and_restore_paged()?;
+            }
+            return Ok(());
+        }
         let adapter = self.decoder.paged.as_mut().ok_or_else(|| {
             Error::from_reason("qwen4_exp cache manager is unavailable during preemption")
         })?;
@@ -8287,6 +12569,7 @@ impl HybridSchedulerBackend for Inner {
         self.rows.remove(&seq);
         self.invalidate_parked_saved_history(seq);
         self.row_last_used.remove(&seq);
+        self.prefix_states.clear_row_idle(seq);
         self.mtp.release(seq);
         self.decoder.clear_gather_block_cache();
         if self.active_seq == Some(seq) {
@@ -8324,10 +12607,18 @@ impl HybridSchedulerBackend for Inner {
             && (crate::accelerator::host_has_metal() || super::cuda_qwen4_fast_enabled())
             && (!self.open_turns.is_empty() || self.exclusive_turn)
         {
-            return self.poll_disk_landings();
+            let landed = self.poll_disk_landings();
+            if !self.exclusive_turn && !self.open_turns.is_empty() {
+                self.maybe_demote_idle_owners_while_active();
+            }
+            return landed;
         }
         let landed = self.top_up_disk();
-        self.maybe_demote_idle_prefixes();
+        if !self.open_turns.is_empty() {
+            self.maybe_demote_idle_owners_while_active();
+        } else {
+            self.maybe_demote_idle_prefixes();
+        }
         landed
     }
     fn replace_cached_token_history(&mut self, history: Vec<u32>) {
@@ -8606,6 +12897,78 @@ fn plan_barrier_kv_step(
         }
     }
     BarrierHeadroom::Evict(victims[0])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reclaim_prefix_states_for_pool_growth_parts(
+    c: &super::config::Config,
+    prefill_chunk_size: usize,
+    context_window: usize,
+    memory_plan: &crate::engine::memory_plan::MemoryPlan,
+    adapter: &PagedKVCacheAdapter,
+    held: u64,
+    additional_blocks: u32,
+    prefix_states: &mut prefix_state::States,
+    disk: Option<&super::prefix_disk::Disk>,
+    telemetry: &super::prefix_disk::Telemetry,
+) -> u64 {
+    if additional_blocks == 0 || prefix_states.bytes() == 0 {
+        return 0;
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    if prefix_states.room_override.is_some() {
+        return 0;
+    }
+    let Ok(telem) = adapter.block_telemetry() else {
+        return 0;
+    };
+    if telem.total_blocks >= telem.max_total_blocks || telem.free_blocks >= additional_blocks {
+        return 0;
+    }
+    let Ok(physical) = adapter.bytes_per_block() else {
+        return 0;
+    };
+    let grow_blocks = additional_blocks
+        .saturating_sub(telem.free_blocks)
+        .min(telem.max_total_blocks.saturating_sub(telem.total_blocks));
+    if grow_blocks == 0 {
+        return 0;
+    }
+    let projected_total = telem
+        .total_blocks
+        .saturating_add(grow_blocks)
+        .min(telem.max_total_blocks);
+    let projected_pool =
+        Inner::build_pool_charge(c, projected_total, telem.max_total_blocks, physical);
+    let projected_room = super::memory::live_state_room(
+        memory_plan.dynamic_budget_bytes,
+        super::memory::prefill_scratch(c, prefill_chunk_size, context_window),
+        &projected_pool,
+        held,
+    );
+    let room_shortfall = prefix_states.bytes().saturating_sub(projected_room);
+    let grow_bytes = u64::from(grow_blocks).saturating_mul(physical);
+    let live_shortfall = if memory_plan.ceiling_bytes() > 0 {
+        super::memory::live_memory().map_or(0, |live| {
+            live.active_bytes
+                .saturating_add(live.registered_pool_bytes)
+                .saturating_add(grow_bytes)
+                .saturating_sub(memory_plan.ceiling_bytes())
+        })
+    } else {
+        0
+    };
+    let shortfall = room_shortfall.max(live_shortfall);
+    if shortfall == 0 {
+        return 0;
+    }
+    let freed = prefix_states.reclaim_with(shortfall, &|entry| {
+        disk.is_some_and(|disk| disk.entry_ssd_intact(entry))
+    });
+    if freed > 0 {
+        telemetry.sync(prefix_states);
+    }
+    freed
 }
 
 struct SsdKvMigrationCtx<'a> {
@@ -9103,7 +13466,7 @@ fn migrate_paged_to_ssd_kv(
         } else {
             Err(Error::from_reason("Qwen4 SSD KV preflight missing"))
         };
-        let (ssd_kv, hydration) = match alloc_res {
+        let (mut ssd_kv, hydration) = match alloc_res {
             Ok(pair) => pair,
             Err(err) => {
                 ctx.decoder.reset();
@@ -9124,7 +13487,7 @@ fn migrate_paged_to_ssd_kv(
         };
         let allocated = ssd_kv.allocated_bytes();
         if let Some(guard) = ctx.pool_guard.as_ref() {
-            crate::cache_limit::coordinator().update_pool(guard.id(), allocated);
+            ssd_kv.attach_memory_coordinator(guard, ctx.memory_plan.ceiling_bytes());
         }
         (ssd_kv, hydration, allocated)
     };
@@ -9164,6 +13527,7 @@ fn migrate_paged_to_ssd_kv(
     }
 
     ctx.decoder.ssd_kv = Some(ssd_kv);
+    ctx.decoder.active_ssd_seq = None;
     *ctx.ssd_kv_owner = Some((seq, salt));
     *ctx.paged_restore_pending = false;
     tracing::info!(
@@ -9277,8 +13641,8 @@ impl BarrierKvReclaimer<'_> {
         let mut prev_shortfall = None;
         let mut unfulfillable = false;
         loop {
-            let step = {
-                let adapter = decoder.paged.as_mut().ok_or_else(|| {
+            let required = {
+                let adapter = decoder.paged.as_ref().ok_or_else(|| {
                     Error::from_reason("Qwen4 barrier KV check has no paged cache")
                 })?;
                 let have = adapter
@@ -9291,7 +13655,30 @@ impl BarrierKvReclaimer<'_> {
                 if needed == 0 {
                     break;
                 }
-                let required = needed.saturating_add(adapter.held_blocks());
+                needed.saturating_add(adapter.held_blocks())
+            };
+            if let Some(adapter) = decoder.paged.as_ref() {
+                let c = &decoder.config;
+                let held = (self.rows.len() + 1) as u64 * super::memory::row_state_bytes(c)
+                    + self.mtp.held_bytes(c)
+                    + self.prefix_states.live_draft_windows_bytes();
+                reclaim_prefix_states_for_pool_growth_parts(
+                    c,
+                    decoder.prefill_chunk_size,
+                    decoder.context_window,
+                    self.memory_plan,
+                    adapter,
+                    held,
+                    required,
+                    self.prefix_states,
+                    self.disk.as_ref(),
+                    self.telemetry,
+                );
+            }
+            let step = {
+                let adapter = decoder.paged.as_mut().ok_or_else(|| {
+                    Error::from_reason("Qwen4 barrier KV check has no paged cache")
+                })?;
                 let victims = collect_idle_kv_victims_lru(
                     adapter,
                     self.rows,
@@ -9343,6 +13730,7 @@ impl BarrierKvReclaimer<'_> {
                     let had_row = self.rows.remove(&victim).is_some();
                     invalidate_parked_saved_history_slot(self.saved_history, victim);
                     self.row_last_used.remove(&victim);
+                    self.prefix_states.clear_row_idle(victim);
                     self.media_specs.remove(&victim);
                     self.prefill_runs.remove(&victim);
                     decoder.clear_scheduled_chunk_ple_for(victim);
@@ -10239,7 +14627,9 @@ impl Inner {
             ));
         }
         if rows.len() > 1 {
-            if rows.len() <= super::decoder::LANE_ROWS && self.decoder.weights.plan.direct {
+            if rows.len() <= super::decoder::LANE_ROWS
+                && (self.decoder.weights.plan.direct || self.decoder.ssd_kv.is_some())
+            {
                 return self.decode_lanes_greedy(rows);
             }
             let logits = self.decode_shared_layers(rows)?;
@@ -10252,6 +14642,10 @@ impl Inner {
         self.confirm_pending_tree_commit_for_peer(Some(seq), "qwen4::decoder::decode_step_greedy")?;
         self.decoder.check_tree_commit_failed(seq)?;
         self.activate_paged_seq(seq)?;
+        self.check_ssd_kv_slab_headroom(
+            &[(seq, self.decoder.history.len().saturating_add(1))],
+            "Qwen4::decode_step_rows_greedy",
+        )?;
         let tok = self.decoder.step_greedy(token)?;
         if self.mtp.has_owner(seq) {
             let hidden = self.decoder.last_chunk_hidden.clone();
@@ -10313,6 +14707,11 @@ impl Inner {
                     state: self.take_active_state(seq),
                 });
             }
+            let growths: Vec<(SeqId, usize)> = lanes
+                .iter()
+                .map(|lane| (lane.seq, lane.state.history().len().saturating_add(1)))
+                .collect();
+            self.check_ssd_kv_slab_headroom(&growths, "Qwen4::decode_lanes_greedy")?;
             self.decoder
                 .lanes_step_greedy_with_taps(&mut lanes, capture_taps)
         })();
@@ -10374,24 +14773,39 @@ impl Inner {
                 Ok(tokens)
             }
             Err(err) => {
-                // `is_paged_allocation_blocked` fails atomically in
-                // `lane_start` before layer 0 runs, and `lanes_step_inner`
-                // already rolled back any earlier lanes' `record_tokens` —
-                // preserve every lane's KV table and recurrent state so the
-                // scheduler can reclaim/preempt a peer and retry cleanly.
-                if !crate::engine::scheduler::is_paged_allocation_blocked(&err.reason) {
-                    if let Some(adapter) = &mut self.decoder.paged {
-                        drain_paged_writes_before_release(adapter);
+                // `is_kv_capacity_error` (paged block or SSD virtual slab
+                // exhaustion) fails atomically before layer 0 runs, and
+                // `lanes_step_inner` already rolled back any earlier lanes'
+                // `record_tokens` — preserve every lane's KV table and
+                // recurrent state so the scheduler can reclaim/preempt a peer
+                // and retry cleanly.
+                if !self.is_kv_capacity_error(&err) {
+                    if self.ssd_kv_is_poisoned() {
+                        let _ = self.recover_poisoned_ssd_kv_pool();
                     } else {
-                        synchronize_gpu_streams();
-                    }
-                    for &(seq, _) in rows {
-                        if let Some(adapter) = &mut self.decoder.paged
-                            && adapter.activate_request(seq).is_ok()
-                        {
-                            let _ = adapter.release_request();
+                        if let Some(adapter) = &mut self.decoder.paged {
+                            drain_paged_writes_before_release(adapter);
+                        } else {
+                            if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                                ssd_kv.discard_pending_gpu_writes();
+                            }
+                            synchronize_gpu_streams();
                         }
-                        self.release_scheduled_recurrent_for(seq);
+                        for &(seq, _) in rows {
+                            if let Some(adapter) = &mut self.decoder.paged
+                                && adapter.activate_request(seq).is_ok()
+                            {
+                                let _ = adapter.release_request();
+                            } else if let Some(ssd_kv) = &mut self.decoder.ssd_kv
+                                && self.ssd_kv_owner.is_none()
+                                && ssd_kv.has_seq(seq)
+                            {
+                                let _ = ssd_kv.release_seq(seq);
+                                self.decoder.clear_ssd_kv_prefetch_for_seq(seq);
+                            }
+                            self.release_scheduled_recurrent_for(seq);
+                        }
+                        self.prune_orphaned_ssd_kv_slabs();
                     }
                 }
                 Err(err)
@@ -10413,7 +14827,9 @@ impl Inner {
         if rows.len() > 1 {
             // Read at every step: a turn's close can move the store up to
             // whole (`promote_store`).
-            if rows.len() <= super::decoder::LANE_ROWS && self.decoder.weights.plan.direct {
+            if rows.len() <= super::decoder::LANE_ROWS
+                && (self.decoder.weights.plan.direct || self.decoder.ssd_kv.is_some())
+            {
                 return self.decode_lanes(rows);
             }
             return self.decode_shared_layers(rows);
@@ -10422,6 +14838,10 @@ impl Inner {
         self.confirm_pending_tree_commit_for_peer(Some(seq), "qwen4::decoder::decode_step")?;
         self.decoder.check_tree_commit_failed(seq)?;
         self.activate_paged_seq(seq)?;
+        self.check_ssd_kv_slab_headroom(
+            &[(seq, self.decoder.history.len().saturating_add(1))],
+            "Qwen4::decode_step_rows",
+        )?;
         // The shared scheduler slices [batch, 1, vocabulary] before sampling
         // each row; retain the singleton token dimension. On CUDA fast mode,
         // keep `logits` lazy while submitting pending states + dirty pool
@@ -10502,6 +14922,11 @@ impl Inner {
                     state: self.take_active_state(seq),
                 });
             }
+            let growths: Vec<(SeqId, usize)> = lanes
+                .iter()
+                .map(|lane| (lane.seq, lane.state.history().len().saturating_add(1)))
+                .collect();
+            self.check_ssd_kv_slab_headroom(&growths, "Qwen4::decode_lanes")?;
             self.decoder.lanes_step(&mut lanes)
         })();
         let mut hidden = Vec::with_capacity(lanes.len());
@@ -10552,24 +14977,38 @@ impl Inner {
             }
         }
         if let Err(ref err) = result {
-            // `is_paged_allocation_blocked` fails atomically in `lane_start`
+            // `is_kv_capacity_error` fails atomically in `lane_start`
             // before layer 0 runs, and `lanes_step_inner` already rolled back
             // earlier lanes' `record_tokens` — preserve every lane for retry.
-            if !crate::engine::scheduler::is_paged_allocation_blocked(&err.reason) {
-                // Flush lazy pool writes and drain both GPU streams before releasing KV blocks / state.
-                if let Some(adapter) = &mut self.decoder.paged {
-                    drain_paged_writes_before_release(adapter);
+            if !self.is_kv_capacity_error(err) {
+                if self.ssd_kv_is_poisoned() {
+                    let _ = self.recover_poisoned_ssd_kv_pool();
                 } else {
-                    synchronize_gpu_streams();
-                }
-                // A failed layer has no trusted frontier in any participating row.
-                for &(seq, _) in rows {
-                    if let Some(adapter) = &mut self.decoder.paged
-                        && adapter.activate_request(seq).is_ok()
-                    {
-                        let _ = adapter.release_request();
+                    // Flush lazy pool writes and drain both GPU streams before releasing KV blocks / state.
+                    if let Some(adapter) = &mut self.decoder.paged {
+                        drain_paged_writes_before_release(adapter);
+                    } else {
+                        if let Some(ssd_kv) = &mut self.decoder.ssd_kv {
+                            ssd_kv.discard_pending_gpu_writes();
+                        }
+                        synchronize_gpu_streams();
                     }
-                    self.release_scheduled_recurrent_for(seq);
+                    // A failed layer has no trusted frontier in any participating row.
+                    for &(seq, _) in rows {
+                        if let Some(adapter) = &mut self.decoder.paged
+                            && adapter.activate_request(seq).is_ok()
+                        {
+                            let _ = adapter.release_request();
+                        } else if let Some(ssd_kv) = &mut self.decoder.ssd_kv
+                            && self.ssd_kv_owner.is_none()
+                            && ssd_kv.has_seq(seq)
+                        {
+                            let _ = ssd_kv.release_seq(seq);
+                            self.decoder.clear_ssd_kv_prefetch_for_seq(seq);
+                        }
+                        self.release_scheduled_recurrent_for(seq);
+                    }
+                    self.prune_orphaned_ssd_kv_slabs();
                 }
             }
         } else {
@@ -10614,7 +15053,7 @@ impl Inner {
             MxArray::concatenate_many(logits.iter().collect(), Some(0))
         })();
         if let Err(ref err) = result {
-            if crate::engine::scheduler::is_paged_allocation_blocked(&err.reason) {
+            if self.is_kv_capacity_error(err) {
                 if let Some(adapter) = &mut self.decoder.paged {
                     for seq in recorded {
                         if adapter.activate_request(seq).is_ok() {
@@ -10622,6 +15061,8 @@ impl Inner {
                         }
                     }
                 }
+            } else if self.ssd_kv_is_poisoned() {
+                let _ = self.recover_poisoned_ssd_kv_pool();
             } else {
                 // Flush lazy pool writes and drain both GPU streams before releasing KV blocks / state.
                 if let Some(adapter) = &mut self.decoder.paged {

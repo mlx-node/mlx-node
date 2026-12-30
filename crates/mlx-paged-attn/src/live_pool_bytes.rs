@@ -47,6 +47,8 @@ pub fn live_kv_pool_bytes() -> u64 {
 #[derive(Debug)]
 pub(crate) struct KvPoolBytesGuard {
     tracked: u64,
+    #[cfg(target_os = "macos")]
+    extra_counter: Option<std::sync::Arc<AtomicU64>>,
     #[cfg(test)]
     counter: &'static AtomicU64,
 }
@@ -63,20 +65,25 @@ impl KvPoolBytesGuard {
         self.counter
     }
 
-    /// Create a new guard and immediately record `bytes` into
-    /// [`LIVE_KV_POOL_BYTES`].
+    /// Create a new guard recording `bytes` into [`LIVE_KV_POOL_BYTES`] and,
+    /// when `extra_counter` is `Some`, also mirroring the exact buffer lifetime
+    /// into that per-pool atomic byte counter.
     #[cfg(target_os = "macos")]
-    pub(crate) fn new(bytes: u64) -> Self {
-        #[cfg(not(test))]
-        {
-            if bytes > 0 {
-                LIVE_KV_POOL_BYTES.fetch_add(bytes, Ordering::AcqRel);
+    pub(crate) fn new_with_extra(
+        bytes: u64,
+        extra_counter: Option<std::sync::Arc<AtomicU64>>,
+    ) -> Self {
+        if bytes > 0 {
+            LIVE_KV_POOL_BYTES.fetch_add(bytes, Ordering::AcqRel);
+            if let Some(ref extra) = extra_counter {
+                extra.fetch_add(bytes, Ordering::AcqRel);
             }
-            Self { tracked: bytes }
         }
-        #[cfg(test)]
-        {
-            Self::new_with_counter(&LIVE_KV_POOL_BYTES, bytes)
+        Self {
+            tracked: bytes,
+            extra_counter,
+            #[cfg(test)]
+            counter: &LIVE_KV_POOL_BYTES,
         }
     }
 
@@ -87,6 +94,8 @@ impl KvPoolBytesGuard {
         }
         Self {
             tracked: bytes,
+            #[cfg(target_os = "macos")]
+            extra_counter: None,
             counter,
         }
     }
@@ -116,6 +125,10 @@ impl Drop for KvPoolBytesGuard {
         let bytes = std::mem::replace(&mut self.tracked, 0);
         if bytes > 0 {
             self.counter().fetch_sub(bytes, Ordering::AcqRel);
+            #[cfg(target_os = "macos")]
+            if let Some(ref extra) = self.extra_counter {
+                extra.fetch_sub(bytes, Ordering::AcqRel);
+            }
         }
     }
 }
@@ -166,8 +179,19 @@ impl TrackedMetalBuffer {
     /// Wrap a freshly allocated Metal KV buffer and immediately record its
     /// exact `buffer.length()` into [`LIVE_KV_POOL_BYTES`].
     pub(crate) fn new(buffer: metal::Buffer) -> Self {
+        Self::new_with_extra_counter(buffer, None)
+    }
+
+    /// Wrap a freshly allocated Metal KV buffer and record its exact
+    /// `buffer.length()` into [`LIVE_KV_POOL_BYTES`] plus an optional per-pool
+    /// live-bytes counter that stays charged across pool reset/drop until the
+    /// final external MLX view releases the underlying `MTLBuffer`.
+    pub(crate) fn new_with_extra_counter(
+        buffer: metal::Buffer,
+        extra_counter: Option<std::sync::Arc<AtomicU64>>,
+    ) -> Self {
         let bytes = buffer.length();
-        let _live_bytes = KvPoolBytesGuard::new(bytes);
+        let _live_bytes = KvPoolBytesGuard::new_with_extra(bytes, extra_counter);
         Self {
             inner: std::sync::Arc::new(TrackedMetalBufferInner {
                 buffer,
@@ -186,6 +210,14 @@ impl TrackedMetalBuffer {
     #[cfg(test)]
     pub(crate) fn tracked_bytes(&self) -> u64 {
         self.inner._live_bytes.tracked()
+    }
+
+    /// Returns `true` iff this handle is the sole remaining strong reference to
+    /// the underlying Metal buffer (i.e., no external `MxArray` views or
+    /// unevaluated MLX graph nodes still retain it). Uses `Arc::get_mut` for
+    /// proper acquire-synchronized uniqueness checking.
+    pub(crate) fn is_uniquely_owned(&mut self) -> bool {
+        std::sync::Arc::get_mut(&mut self.inner).is_some()
     }
 
     /// Wrap this buffer as a zero-copy MLX `array` view whose final C++
