@@ -13,7 +13,7 @@ import { agentConfigDir } from '@mlx-node/agent/paths';
 import { readDesktopEndpoint, type DesktopEndpoint } from '@mlx-node/server/host/desktop-endpoint';
 import { resolvePersistPagedCache } from '@mlx-node/server/host/persist-cache';
 
-import { agentModelArg, type AgentArgScan, type PersistedGrokDefault } from './args.js';
+import { agentModelArg, hasSessionCarrierArg, type AgentArgScan, type PersistedGrokDefault } from './args.js';
 
 /** Minimal authenticated `/health` shape needed to verify liveness and pick a resident model. */
 export interface DesktopHealthSnapshot {
@@ -360,6 +360,11 @@ export function preloadDesktopModel(
  */
 export async function resolveDesktopReuse(opts: ResolveDesktopReuseOptions): Promise<DesktopReuseResult | null> {
   if (hasStandaloneServerOverrides(opts.scan, opts.env)) return null;
+  // When resuming/continuing a session without an explicit `-m`, `withDefaultModel`
+  // leaves the session's saved model intact; keep the standalone path instead of
+  // attaching to Desktop without validating that Desktop serves the saved model.
+  const explicitModel = agentModelArg(opts.scan.passthrough);
+  if (explicitModel === undefined && hasSessionCarrierArg(opts.scan.passthrough)) return null;
   if (hasConflictingAgentEndpointsConfig(opts.agentHome, opts.cwd)) return null;
 
   const endpoint = await (opts.readEndpoint ?? readDesktopEndpoint)();
@@ -378,7 +383,6 @@ export async function resolveDesktopReuse(opts: ResolveDesktopReuseOptions): Pro
   }
 
   const chatNames = new Set(chatModels.map((m) => m.name));
-  const explicitModel = agentModelArg(opts.scan.passthrough);
 
   let modelId: string | undefined;
   if (explicitModel !== undefined) {

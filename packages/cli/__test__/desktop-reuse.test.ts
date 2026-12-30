@@ -414,6 +414,65 @@ describe('agent & delegate attach to running Desktop engine without spawning mlx
     }
   });
 
+  it('skips Desktop reuse for resume/continue session-carrier flags without an explicit -m', async () => {
+    const readEndpoint = vi.fn(async () => makeEndpoint());
+    const probeHealth = vi.fn(async () => ({ pid: 4242, models: { resident: ['model-b'] } }));
+    const preloadModel = vi.fn(async () => true);
+
+    for (const argv of [
+      ['--resume', 'sess-123'],
+      ['-r', 'sess-123'],
+      ['--resume=sess-123'],
+      ['--continue'],
+      ['-c'],
+      ['--load', 'sess-123'],
+      ['--load=sess-123'],
+      ['--session-id', 'sess-123'],
+      ['--session-id=sess-123'],
+      ['--fork-session'],
+    ]) {
+      const result = await resolveDesktopReuse({
+        scan: scanAgentArgs(argv),
+        readEndpoint,
+        probeHealth,
+        preloadModel,
+      });
+      expect(result, `expected null for ${argv.join(' ')}`).toBeNull();
+    }
+    expect(readEndpoint).not.toHaveBeenCalled();
+    expect(probeHealth).not.toHaveBeenCalled();
+    expect(preloadModel).not.toHaveBeenCalled();
+  });
+
+  it('still reuses Desktop for --resume when an explicit -m matches Desktop catalog, and ignores flags after --', async () => {
+    const endpoint = makeEndpoint();
+    const health = { pid: 4242, models: { resident: ['model-b'] } };
+
+    const withExplicit = await resolveDesktopReuse({
+      scan: scanAgentArgs(['--resume', 'sess-123', '-m', 'model-b']),
+      readEndpoint: async () => endpoint,
+      probeHealth: async () => health,
+      preloadModel: async () => true,
+    });
+    expect(withExplicit?.modelId).toBe('model-b');
+
+    const withUnknownExplicit = await resolveDesktopReuse({
+      scan: scanAgentArgs(['--resume', 'sess-123', '-m', 'local-only-model']),
+      readEndpoint: async () => endpoint,
+      probeHealth: async () => health,
+      preloadModel: async () => true,
+    });
+    expect(withUnknownExplicit).toBeNull();
+
+    const afterSeparator = await resolveDesktopReuse({
+      scan: scanAgentArgs(['-p', '--', '--resume', 'not-a-flag']),
+      readEndpoint: async () => endpoint,
+      probeHealth: async () => health,
+      preloadModel: async () => true,
+    });
+    expect(afterSeparator?.modelId).toBe('model-b');
+  });
+
   it('pins GROK_MODELS_LIST_URL and strips external GROK_*_URL overrides so inherited URLs never receive the Desktop token', async () => {
     const capturedEnvs: NodeJS.ProcessEnv[] = [];
     const fakeBinDir = mkdtempSync(join(tmpdir(), 'mlx-fake-agent-bin-'));
